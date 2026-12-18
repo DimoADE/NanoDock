@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use crate::os_services::thread_pool::submit_mta;
 
 use shell_ui::{
     DownloadsStackAction, ShellAction, UiLocale, parse_downloads_stack_action,
@@ -38,7 +38,7 @@ fn dispatch_shell_power_or_window_action(
 ) -> bool {
     match shell_action {
         ShellAction::OpenSystemInfo => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_system_information() {
                     eprintln!("[shell-app] open_system_information failed: {err}");
                 }
@@ -59,21 +59,21 @@ fn dispatch_shell_power_or_window_action(
             });
         }
         ShellAction::Restart { .. } => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = restart_system() {
                     eprintln!("[shell-app] restart_system failed: {err}");
                 }
             });
         }
         ShellAction::ShutDown { .. } => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = shutdown_system() {
                     eprintln!("[shell-app] shutdown_system failed: {err}");
                 }
             });
         }
         ShellAction::SignOut { .. } => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = sign_out_user() {
                     eprintln!("[shell-app] sign_out_user failed: {err}");
                 }
@@ -139,7 +139,7 @@ fn dispatch_shell_action(shell_action: ShellAction, runtime: &Arc<ShellRuntime>)
                     shift: false,
                 };
                 let rt_hide = Arc::clone(runtime);
-                thread::spawn(move || {
+                submit_mta(move || {
                     let mut ops = Win32WindowActionOps;
                     if let Err(err) = execute_dock_click(&mut ops, &input) {
                         log_warn(format!(
@@ -159,70 +159,70 @@ fn dispatch_shell_action(shell_action: ShellAction, runtime: &Arc<ShellRuntime>)
 fn dispatch_apple_system_tool_action(action_id: &str, runtime: &Arc<ShellRuntime>) -> bool {
     match action_id {
         "apple:settings" | "ws:settings" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_system_settings() {
                     eprintln!("[shell-app] open_system_settings failed: {err}");
                 }
             });
         }
         "apple:installed_apps" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_installed_apps() {
                     eprintln!("[shell-app] open_installed_apps failed: {err}");
                 }
             });
         }
         "apple:power_options" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_power_options() {
                     eprintln!("[shell-app] open_power_options failed: {err}");
                 }
             });
         }
         "apple:system_about" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_system_about_settings() {
                     eprintln!("[shell-app] open_system_about_settings failed: {err}");
                 }
             });
         }
         "apple:network_connections" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_network_connections() {
                     eprintln!("[shell-app] open_network_connections failed: {err}");
                 }
             });
         }
         "apple:network_adapters" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_network_adapters_cpl() {
                     eprintln!("[shell-app] open_network_adapters_cpl failed: {err}");
                 }
             });
         }
         "apple:device_manager" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_device_manager() {
                     eprintln!("[shell-app] open_device_manager failed: {err}");
                 }
             });
         }
         "apple:disk_management" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_disk_management() {
                     eprintln!("[shell-app] open_disk_management failed: {err}");
                 }
             });
         }
         "apple:event_viewer" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_event_viewer() {
                     eprintln!("[shell-app] open_event_viewer failed: {err}");
                 }
             });
         }
         "apple:computer_management" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_computer_management() {
                     eprintln!("[shell-app] open_computer_management failed: {err}");
                 }
@@ -240,7 +240,7 @@ fn dispatch_apple_system_tool_action(action_id: &str, runtime: &Arc<ShellRuntime
             if use_monitor {
                 runtime.open_monitor_window(None);
             } else {
-                thread::spawn(|| {
+                submit_mta(|| {
                     if let Err(err) = open_task_manager() {
                         eprintln!("[shell-app] open_task_manager failed: {err}");
                     }
@@ -251,7 +251,7 @@ fn dispatch_apple_system_tool_action(action_id: &str, runtime: &Arc<ShellRuntime
             if runtime.should_route_dock_finder_to_files() {
                 runtime.open_files(None);
             } else {
-                thread::spawn(|| {
+                submit_mta(|| {
                     if let Err(err) = open_file_explorer() {
                         eprintln!("[shell-app] open_file_explorer failed: {err}");
                     }
@@ -259,35 +259,35 @@ fn dispatch_apple_system_tool_action(action_id: &str, runtime: &Arc<ShellRuntime
             }
         }
         "apple:terminal" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_terminal(false) {
                     eprintln!("[shell-app] open_terminal failed: {err}");
                 }
             });
         }
         "apple:terminal_admin" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_terminal(true) {
                     eprintln!("[shell-app] open_terminal(admin) failed: {err}");
                 }
             });
         }
         "apple:win_search" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_windows_search() {
                     eprintln!("[shell-app] open_windows_search failed: {err}");
                 }
             });
         }
         "apple:run" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_run_dialog() {
                     eprintln!("[shell-app] open_run_dialog failed: {err}");
                 }
             });
         }
         "apple:desktop" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = toggle_show_desktop() {
                     eprintln!("[shell-app] toggle_show_desktop failed: {err}");
                 }
@@ -330,21 +330,21 @@ fn dispatch_apple_power_and_workspace_action(
             });
         }
         "apple:restart" | "apple:restart_direct" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = restart_system() {
                     eprintln!("[shell-app] restart_system failed: {err}");
                 }
             });
         }
         "apple:shutdown" | "apple:shutdown_direct" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = shutdown_system() {
                     eprintln!("[shell-app] shutdown_system failed: {err}");
                 }
             });
         }
         "apple:sign_out" | "apple:sign_out_direct" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = sign_out_user() {
                     eprintln!("[shell-app] sign_out_user failed: {err}");
                 }
@@ -481,7 +481,7 @@ fn dispatch_dock_config_and_special_action(
 ) -> bool {
     match action_id {
         "trash:open" => {
-            thread::spawn(|| {
+            submit_mta(|| {
                 if let Err(err) = open_recycle_bin() {
                     eprintln!("[shell-app] open_recycle_bin failed: {err}");
                 }
@@ -489,7 +489,7 @@ fn dispatch_dock_config_and_special_action(
         }
         "trash:empty" => {
             let rt = Arc::clone(runtime);
-            thread::spawn(move || {
+            submit_mta(move || {
                 if let Err(err) = empty_recycle_bin() {
                     eprintln!("[shell-app] empty_recycle_bin failed: {err}");
                 }
@@ -502,7 +502,7 @@ fn dispatch_dock_config_and_special_action(
                 let dir = resolve_downloads_folder(folder_override.as_deref());
                 runtime.open_files(dir);
             } else {
-                thread::spawn(move || {
+                submit_mta(move || {
                     if let Some(dir) = resolve_downloads_folder(folder_override.as_deref())
                         && let Err(err) = open_path_safely(&dir)
                     {
@@ -658,7 +658,7 @@ pub(super) fn dispatch_menu_action(
             }
             DownloadsStackAction::OpenItem(path) | DownloadsStackAction::OpenFolder(path) => {
                 if !path.trim().is_empty() {
-                    thread::spawn(move || {
+                    submit_mta(move || {
                         if let Err(err) = open_path_safely(Path::new(&path)) {
                             eprintln!("[shell-app] open_path_safely failed: {err}");
                         }

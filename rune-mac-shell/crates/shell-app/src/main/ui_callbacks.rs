@@ -134,7 +134,7 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
         let apps_ui = Arc::clone(&apps_bd_sync);
         let hud_ui = Arc::clone(&hud_bd_sync);
         let rt_ui = Arc::clone(&rt_live);
-        rt_live.menubar_handle.update(move |_, _| {
+        rt_live.menubar_handle.update_if(move |_, _| {
             if let Ok(mut pop) = pop_ui.lock() {
                 pop.sync_reduce_transparency_backdrop(reduce_tp, &rt_ui);
             }
@@ -145,8 +145,8 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
             if let Ok(mut hud) = hud_ui.lock() {
                 hud.sync_reduce_transparency_backdrop(reduce_tp);
             }
+            false
         });
-        rt_live.wake_menubar_surface();
     }));
 
     // 1. Popover callbacks (including Window Fan card selection)
@@ -189,11 +189,12 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
             ctrl.sync_submenu_geometry(open_idx, &rt_sub);
         }
     });
-    surface.popover_handle.update(move |state, _| {
+    surface.popover_handle.update_if(move |state, _| {
         state.callbacks = pop_cbs;
         state.set_on_window_fan_select(Some(on_window_fan_select));
         state.on_window_fan_preview = Some(on_window_fan_preview);
         state.set_on_submenu_changed(Some(on_submenu_changed));
+        false
     });
 
     // 2. Spotlight callbacks
@@ -202,8 +203,9 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
         Arc::clone(&hosts.popover_controller),
         Arc::clone(&hosts.spotlight_controller),
     );
-    surface.spotlight_handle.update(move |state, _| {
+    surface.spotlight_handle.update_if(move |state, _| {
         state.callbacks = sp_cbs;
+        false
     });
 
     // 2b. Apps Launcher callbacks
@@ -211,8 +213,9 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
         Arc::clone(runtime),
         Arc::clone(&hosts.apps_launcher_controller),
     );
-    surface.apps_launcher_handle.update(move |state, _| {
+    surface.apps_launcher_handle.update_if(move |state, _| {
         state.callbacks = apps_cbs;
+        false
     });
 
     // 2c. Desktop Widgets callbacks
@@ -221,8 +224,9 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
         Arc::clone(&surface.desktop_widgets_controller),
         Arc::clone(&hosts.popover_controller),
     );
-    surface.desktop_widgets_handle.update(move |state, _| {
+    surface.desktop_widgets_handle.update_if(move |state, _| {
         state.callbacks = widgets_cbs;
+        false
     });
 }
 
@@ -285,12 +289,12 @@ fn wire_dock_click_and_trash_callbacks(
             return;
         }
         let rt_ui = Arc::clone(&rt_live);
-        rt_live.menubar_handle.update(move |_, _| {
+        rt_live.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = pop_live.lock() {
                 ctrl.refresh_recycle_bin_if_open(&rt_ui, &pop_live);
             }
+            false
         });
-        rt_live.wake_menubar_surface();
     }));
 
     let rt_trash = Arc::clone(runtime);
@@ -564,14 +568,14 @@ fn wire_nanoshot_controller(
         };
         let task_slot = Arc::new(Mutex::new(Some(task)));
         let task_ui = Arc::clone(&task_slot);
-        rt_live.menubar_handle.update(move |_, _| {
+        rt_live.menubar_handle.update_if(move |_, _| {
             if let Ok(mut guard) = task_ui.lock()
                 && let Some(job) = guard.take()
             {
                 job();
             }
+            false
         });
-        rt_live.wake_menubar_surface();
     });
     let shot_ctrl = NanoShotController::new(Arc::clone(&runtime), ui_dispatcher);
     if let Some(tb_ctrl) = surface.toast_banner_controller.as_ref() {

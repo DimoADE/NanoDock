@@ -414,6 +414,7 @@ impl OverlaySessionHost {
             }
         }
         drop(sess);
+        shell_capture::clear_render_caches();
     }
 
     pub(super) fn handle_pointer_down(&self, mon_idx: usize, x_dip: f32, y_dip: f32) {

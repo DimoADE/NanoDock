@@ -122,9 +122,9 @@ pub fn kickoff_safely_remove_scan(
         });
         let rt_ui = Arc::clone(&rt_bg);
         let pop_ui = Arc::clone(&pop_bg);
-        rt_bg.menubar_handle.update(move |_, _| {
+        rt_bg.menubar_handle.update_if(move |_, _| {
             if SAFELY_REMOVE_REQ_GEN.load(Ordering::Acquire) != req {
-                return;
+                return false;
             }
             if let Ok(mut ctrl) = pop_ui.lock()
                 && ctrl.active_source == Some(ActivePopoverSource::TraySafelyRemove)
@@ -142,8 +142,8 @@ pub fn kickoff_safely_remove_scan(
                     &pop_ui,
                 );
             }
+            false
         });
-        rt_bg.wake_menubar_surface();
     });
 }
 

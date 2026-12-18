@@ -39,6 +39,7 @@ use super::window_fan_hover::{WindowFanTickCtx, tick_window_fan_hover};
 
 const CURSOR_ACTIVE_TICK_MS: u64 = 20;
 const CURSOR_IDLE_TICK_MS: u64 = 60;
+const CURSOR_QUIET_TICK_MS: u64 = 250;
 
 struct PollerServices {
     stop_flag: Arc<AtomicBool>,
@@ -59,6 +60,7 @@ struct PollerLoopState {
     started_at: Instant,
     display_burst_until_ms: u64,
     last_cursor: Option<(i32, i32)>,
+    last_activity_ms: u64,
     prev_cursor_speed: Option<(i32, i32, u64)>,
     ecology: WindowEcologyState,
     mb_fs: PrimaryMenubarFsState,
@@ -140,6 +142,7 @@ fn run_autohide_poller_loop(svc: PollerServices) {
         started_at: Instant::now(),
         display_burst_until_ms: 0,
         last_cursor: None,
+        last_activity_ms: 0,
         prev_cursor_speed: None,
         ecology: WindowEcologyState::new(),
         mb_fs: PrimaryMenubarFsState::new(),
@@ -149,6 +152,12 @@ fn run_autohide_poller_loop(svc: PollerServices) {
         screenshot_yield: ScreenshotYieldController::new(),
     };
 
+    let rt_mouse = Arc::downgrade(&svc.runtime);
+    let _buttons = shell_compositor::subscribe_raw_mouse_buttons(Arc::new(move |_, _| {
+        if let Some(rt) = rt_mouse.upgrade() {
+            rt.notify_autohide_poller();
+        }
+    }));
     let rt_screenshot_wake = Arc::clone(&svc.runtime);
     set_screenshot_overlay_wake_callback(Some(Arc::new(move || {
         rt_screenshot_wake.notify_autohide_poller();
@@ -193,6 +202,7 @@ fn run_autohide_poller_loop(svc: PollerServices) {
                 true,
             );
             state.last_cursor = frame.cursor_opt;
+            state.last_activity_ms = now_ms;
             svc.runtime
                 .wait_autohide_poller_tick(Duration::from_millis(CURSOR_ACTIVE_TICK_MS));
             continue;
@@ -275,8 +285,8 @@ fn tick_hot_corners(
     let rt = Arc::clone(&svc.runtime);
     let popovers = Arc::clone(&svc.popovers);
     let spotlight = Arc::clone(&svc.spotlight);
-    svc.runtime.menubar_handle.update(move |_, _| {
-        if rt.is_screenshot_yield_active() { return; }
+    svc.runtime.menubar_handle.update_if(move |_, _| {
+        if rt.is_screenshot_yield_active() { return false; }
         match action {
             HotCornerAction::Off => (),
             HotCornerAction::Launcher => rt.toggle_apps_launcher(Some(display.metrics)),
@@ -305,8 +315,8 @@ fn tick_hot_corners(
                 handle_menubar_trigger_on_monitor(trigger, Some(ctx), &rt, &popovers, &spotlight);
             }
         }
+        false
     });
-    svc.runtime.wake_menubar_surface();
 }
 
 fn tick_dock_and_overlay_surfaces(
@@ -434,20 +444,27 @@ fn tick_dock_and_overlay_surfaces(
     state.last_cursor = frame.cursor_opt;
     let any_active_motion =
         is_migrating || mb_fs_active || dock_res.active_motion || sec_active;
-    if hi_fast_tick {
-        10
-    } else if cursor_moved
+    let active = hi_fast_tick
+        || cursor_moved
         || dirty
+        || frame.mouse_button_down
+        || frame.window_movesize_active
+        || svc.volume_hud_visible.load(Ordering::Acquire)
         || state.ecology.topmost_coalescer.has_pending()
         || any_active_motion
         || dock_res.dock_drag_active
         || dock_res.dock_hold_visible
-        || (!state.hitting_widget_monitors.is_empty() && frame.mouse_button_down)
         || fan_hover_active
         || pending_mm_reconcile
-        || state.corners.is_armed()
+        || state.corners.is_armed();
+    if active {
+        state.last_activity_ms = now_ms;
+        if hi_fast_tick { 10 } else { CURSOR_ACTIVE_TICK_MS }
+    } else if now_ms.saturating_sub(state.last_activity_ms) >= 500
+        && state.hitting_widget_monitors.is_empty()
+        && now_ms >= state.display_burst_until_ms
     {
-        CURSOR_ACTIVE_TICK_MS
+        CURSOR_QUIET_TICK_MS
     } else {
         CURSOR_IDLE_TICK_MS
     }
@@ -465,9 +482,8 @@ fn sync_desktop_widgets_click_through(
         hitting_monitors.clear();
         return;
     }
-    let mut live_keys = HashSet::with_capacity(surfaces.len());
+    hitting_monitors.retain(|key| surfaces.iter().any(|(live, _, _)| live == key));
     for (surf_key, wake, handle_opt) in surfaces {
-        live_keys.insert(surf_key);
         let hitting = wake.sync_click_through_from_live_cursor(
             cursor_opt,
             mouse_button_down,
@@ -492,7 +508,6 @@ fn sync_desktop_widgets_click_through(
             hitting_monitors.remove(&surf_key);
         }
     }
-    hitting_monitors.retain(|k| live_keys.contains(k));
 }
 
 fn poll_display_change_burst(
@@ -596,7 +611,7 @@ fn sample_cursor_and_motion_frame(
     let cursor_opt = sync_cursor_screen_point();
     let mono_now_ms = monotonic_now_ms();
     if let Some((cx, cy)) = cursor_opt {
-        runtime.publish_cursor_sample(cx, cy, mono_now_ms);
+        runtime.record_cursor_sample(cx, cy, mono_now_ms);
     }
     let motion_cfg = runtime.current_motion_config();
     let wake_dwell_ms = u64::from(motion_cfg.measured.dock_autohide_delay_ms);

@@ -149,11 +149,11 @@ fn dispatch_window_fan_action(
                 runtime.mark_window_fan_opened(monitor_hmonitor, app_id.clone());
                 let rt_ui = Arc::clone(runtime);
                 let pop_ui = Arc::clone(popovers);
-                runtime.menubar_handle.update(move |_, _| {
+                runtime.menubar_handle.update_if(move |_, _| {
                     if !rt_ui.active_window_fan_target().is_some_and(|(monitor, id)| {
                         monitor == monitor_hmonitor && id == app_id
                     }) {
-                        return;
+                        return false;
                     }
                     if !open_window_fan_on_monitor(
                         &app_id,
@@ -164,19 +164,19 @@ fn dispatch_window_fan_action(
                     ) {
                         rt_ui.dismiss_window_fan_visit();
                     }
+                    false
                 });
-                runtime.wake_menubar_surface();
             }
         }
         WindowFanAction::Close => {
             let rt_ui = Arc::clone(runtime);
             let pop_ui = Arc::clone(popovers);
-            runtime.menubar_handle.update(move |_, _| {
+            runtime.menubar_handle.update_if(move |_, _| {
                 if let Ok(mut ctrl) = pop_ui.lock() {
                     ctrl.close_window_fan_only(&rt_ui);
                 }
+                false
             });
-            runtime.wake_menubar_surface();
         }
         WindowFanAction::None => {}
     }

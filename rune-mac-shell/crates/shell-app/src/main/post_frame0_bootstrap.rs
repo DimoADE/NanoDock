@@ -263,10 +263,10 @@ fn start_cycle_and_winx_hotkeys(ctx: &BootstrapContext, services_arc: &Arc<Mutex
             let rt_ui = Arc::clone(&rt_winx);
             let pop_ui = Arc::clone(&pop_winx);
             let sp_ui = Arc::clone(&sp_winx);
-            rt_winx.menubar_handle.update(move |_, _| {
+            rt_winx.menubar_handle.update_if(move |_, _| {
                 toggle_apple_menu_from_hotkey(&rt_ui, &pop_ui, &sp_ui);
+                false
             });
-            rt_winx.wake_menubar_surface();
         })) {
             Ok(guard) => {
                 if !ctx.stop_boot.load(Ordering::Acquire)
@@ -675,7 +675,6 @@ fn sync_menubar_foreground_from_snapshot(
                 true
             }
         });
-        rt_tracker.wake_all_menubar_surfaces();
     }
 }
 
@@ -884,25 +883,6 @@ fn start_genie_services(ctx: &BootstrapContext, services_arc: &Arc<Mutex<LiveSer
     match GenieActorGuard::start_with_animations_disabled(Arc::clone(&anim_disabled_flag)) {
         Ok((guard, client)) => {
             ctx.rt_boot.set_genie_client(Some(client.clone()));
-            if !ctx.rt_boot.are_window_animations_disabled()
-                && let Ok(entries) = ctx.rt_boot.dock_entries.read()
-            {
-                let mut pre_count = 0usize;
-                for entry in entries.iter() {
-                    for win in &entry.windows {
-                        if !win.is_minimized && win.hwnd != 0 {
-                            client.pre_capture(win.hwnd);
-                            pre_count += 1;
-                            if pre_count >= 12 {
-                                break;
-                            }
-                        }
-                    }
-                    if pre_count >= 12 {
-                        break;
-                    }
-                }
-            }
             if ctx.stop_boot.load(Ordering::Acquire) {
                 ctx.rt_boot.set_genie_client(None);
                 return;
@@ -969,6 +949,9 @@ fn finish_deferred_spotlight_and_benchmark(ctx: &BootstrapContext) {
         if let Some(ref idx) = ctx.rt_boot.spotlight_indexer { idx.trigger_scan_after(delay); }
         let (gate, stop) = (Arc::clone(&ctx.gate_boot), Arc::clone(&ctx.stop_boot));
         crate::apps_launcher::spawn_deferred_prewarm(&ctx.rt_boot, ctx.benchmark_startup_ms.is_none(), move |d| gate.sleep_or_stop(&stop, d), delay);
+    }
+    if ctx.gate_boot.sleep_or_stop(&ctx.stop_boot, Duration::from_millis(250)) {
+        crate::search_window::start_indexing(&ctx.rt_boot);
     }
 
     // 8. Optional `--benchmark-startup[=MS]`: let background services settle,

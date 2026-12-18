@@ -144,8 +144,11 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
         _ => dock.blur_percent = next,
     });
     if let Some(blur) = popover_blur {
-        rt.popover_handle.update(move |pop, _| {
+        let visible = rt.is_popover_open();
+        rt.popover_handle.update_if(move |pop, _| {
+            let changed = pop.blur_percent != blur;
             pop.blur_percent = blur;
+            visible && changed
         });
         if let Some(gallery) = std::sync::OnceLock::get(&rt.widget_gallery) {
             gallery.update(move |g, _| {
@@ -413,9 +416,10 @@ pub fn window_spec(
         let (Some(rt), Some(pop), Some(spot)) = (weak.upgrade(), pop_ref.upgrade(), spot_ref.upgrade())
             else { return };
         let ui = rt.menubar_handle.clone();
-        ui.update(move |_, _| {
+        ui.update_if(move |_, _| {
             let spec = settings_spec(&rt, &pop, &spot, true, page, false);
             rune::open_window(spec).focus();
+            false
         });
     }));
     settings_spec(runtime, pop, spot, visible, None, true).boxed()

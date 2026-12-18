@@ -137,6 +137,7 @@ impl AppMgrWindowController {
         self.window_handle = None;
         self.hwnd = 0;
         self.open = false;
+        self.release_enrichment();
         if old != 0
             && let Some(rt) = self.runtime.as_ref().and_then(Weak::upgrade)
         {
@@ -191,8 +192,20 @@ impl AppMgrWindowController {
     /// Hides the NanoAppManager window and suppresses backdrop rendering.
     pub(super) fn hide_window(&mut self) {
         self.open = false;
+        self.release_enrichment();
         self.sync_backdrop();
         self.handle.hide();
+    }
+
+    fn release_enrichment(&mut self) {
+        self.cache.enrich_gen = self.cache.enrich_gen.wrapping_add(1);
+        self.cache.icons.clear();
+        self.handle.update_if(|state, _| {
+            for app in &mut state.apps {
+                app.icon_pixels = None;
+            }
+            false
+        });
     }
 
     /// Synchronizes theme, transparency, motion, locale, and sidebar style into the UI state.
@@ -356,7 +369,7 @@ impl AppMgrWindowController {
             }
         }
 
-        if !self.headless {
+        if self.open && !self.headless {
             let apps_for_icons: Vec<AppRecord> = self
                 .cache
                 .apps

@@ -98,9 +98,9 @@ fn handle_hub_and_dialog_action(
                 st.recents.clear();
             }
         }
-        ArchiveAction::QueuePause(id) => { let _ = ctrl.queue.pause_task(id); }
-        ArchiveAction::QueueResume(id) => { let _ = ctrl.queue.resume_task(id); }
-        ArchiveAction::QueueCancel(id) => { let _ = ctrl.queue.cancel_task(id); }
+        ArchiveAction::QueuePause(id) => { let _ = ctrl.queue().pause_task(id); }
+        ArchiveAction::QueueResume(id) => { let _ = ctrl.queue().resume_task(id); }
+        ArchiveAction::QueueCancel(id) => { let _ = ctrl.queue().cancel_task(id); }
         ArchiveAction::QueueRevealFolder(dir) if !dir.is_empty() => {
             ctrl.open_folder_destination(Path::new(&dir));
         }
@@ -260,6 +260,7 @@ pub(super) fn handle_window_control(
         }
         ArchiveWindowControl::Close => {
             ctrl.archive_open = false;
+            ctrl.index_cache.clear();
             ctrl.archive_handle.hide();
             ctrl.maybe_quit_standalone();
         }
@@ -543,7 +544,7 @@ fn handle_dialog_confirm_password(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Archive".to_owned());
-            let task_id = enqueue_extract(&ctrl.queue, archive, options);
+            let task_id = enqueue_extract(ctrl.queue(), archive, options);
             if show_hud {
                 ctrl.active_hud_task_id = Some(task_id);
                 ctrl.hud_status = ProgressHudStatus::Running;

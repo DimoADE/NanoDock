@@ -118,7 +118,7 @@ pub fn open_folder_stack(
         };
         let rt_ui = Arc::clone(&rt_bg);
         let pop_ui = Arc::clone(&pop_bg);
-        rt_bg.menubar_handle.update(move |_, _| {
+        rt_bg.menubar_handle.update_if(move |_, _| {
             let anchor = monitor_ctx.dock_anchor(anchor_x_dip);
             if REQUEST.load(Ordering::Acquire) == request
                 && let Ok(mut ctrl) = pop_ui.lock()
@@ -133,8 +133,8 @@ pub fn open_folder_stack(
                     &pop_ui,
                 );
             }
+            false
         });
-        rt_bg.wake_menubar_surface();
     });
 }
 

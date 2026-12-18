@@ -291,6 +291,7 @@ fn archive_controller_compress_extract_and_queue_controls_never_deadlock() {
         false,
     )));
     ArchiveWindowController::bind_queue_observer(&controller);
+    assert!(std::sync::OnceLock::get(&controller.lock().unwrap().queue).is_none());
 
     let dir = std::env::temp_dir().join(format!(
         "nanoarchive_deadlock_reg_{}_{}",
@@ -310,7 +311,7 @@ fn archive_controller_compress_extract_and_queue_controls_never_deadlock() {
         let mut ctrl = controller.lock().expect("lock controller for quick compress");
         ctrl.start_quick_compress(vec![src_file.clone()], false);
         let id = ctrl.active_hud_task_id.expect("quick compress sets active_hud_task_id");
-        (id, Arc::clone(&ctrl.queue))
+        (id, Arc::clone(ctrl.queue()))
     };
     let snap = queue.wait_task(compress_id).expect("quick compress task snapshot");
     assert_eq!(snap.state, TaskState::Completed, "quick compress error: {:?}", snap.error_message);
@@ -353,9 +354,9 @@ fn archive_controller_compress_extract_and_queue_controls_never_deadlock() {
     // 4. Pause / resume / cancel queue state mutations while holding the controller mutex.
     {
         let ctrl = controller.lock().expect("lock controller for queue mutations");
-        let _ = ctrl.queue.pause_task(panel_id);
-        let _ = ctrl.queue.resume_task(panel_id);
-        let _ = ctrl.queue.cancel_task(panel_id);
+        let _ = ctrl.queue().pause_task(panel_id);
+        let _ = ctrl.queue().resume_task(panel_id);
+        let _ = ctrl.queue().cancel_task(panel_id);
     }
 
     let _ = fs::remove_dir_all(&dir);

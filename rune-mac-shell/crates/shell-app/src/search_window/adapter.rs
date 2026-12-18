@@ -1,7 +1,7 @@
 //! Type conversions between `shell-search`, `shell-ui::search`, `shell-win32`, and `shell-files`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -166,12 +166,12 @@ pub(super) fn map_hits_to_rows(hits: &[SearchHit], locale: UiLocale) -> Vec<Nano
 
 /// Bridges NanoSearch's live `SearchEngine` into `shell-files` for millisecond subdirectory search.
 pub struct NanoFilesSearchAdapter {
-    engine: Arc<SearchEngine>,
+    engine: Arc<OnceLock<Arc<SearchEngine>>>,
     enabled: Arc<AtomicBool>,
 }
 
 impl NanoFilesSearchAdapter {
-    pub fn new(engine: Arc<SearchEngine>, enabled: Arc<AtomicBool>) -> Self {
+    pub fn new(engine: Arc<OnceLock<Arc<SearchEngine>>>, enabled: Arc<AtomicBool>) -> Self {
         Self { engine, enabled }
     }
 }
@@ -181,7 +181,7 @@ impl IndexSearchProvider for NanoFilesSearchAdapter {
         if !self.enabled.load(Ordering::Acquire) {
             return None;
         }
-        let hits = self.engine.query_under_directory(
+        let hits = OnceLock::get(&self.engine)?.query_under_directory(
             root,
             &options.filter.query,
             options.max_results.max(1),

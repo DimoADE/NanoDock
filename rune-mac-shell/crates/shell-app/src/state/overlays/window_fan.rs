@@ -143,13 +143,15 @@ impl DiagonalCorridorState {
     }
 }
 
+type SafeTriangle = ((i32, i32), (i32, i32), (i32, i32), i32);
+
 fn safe_triangle_for_card(
     (ax, ay): (i32, i32),
     (cx, cy): (i32, i32),
     [left, top, right, bottom]: [i32; 4],
     apex_pad: i32,
     edge_pad: i32,
-) -> Option<((i32, i32), (i32, i32), (i32, i32), i32)> {
+) -> Option<SafeTriangle> {
     if ay > bottom {
         // Bottom Dock: preview card sits above the Dock icon.
         Some((

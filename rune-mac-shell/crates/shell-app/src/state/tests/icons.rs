@@ -74,6 +74,11 @@ fn ui_icon_store_prunes_dead_dock_and_tray_pixels_on_one_for_one_replacement() {
         assert_eq!(guard.len(), 4);
         assert!(!guard.contains_key("d"));
     }
+    let many: Vec<_> = (0..100).map(|n| mk_dock(&format!("app-{n}"))).collect();
+    assert_eq!(store.build_dock_items(&many).len(), many.len());
+    assert_eq!(store.dock_pixels.lock().unwrap().len(), 96);
+    store.build_dock_items(&[]);
+    assert!(store.dock_pixels.lock().unwrap().is_empty());
 
     let _ = store.build_tray_items(&[mk_tray("t1"), mk_tray("t2"), mk_tray("t3")]);
     assert_eq!(store.tray_pixel_cache_len(), 3);

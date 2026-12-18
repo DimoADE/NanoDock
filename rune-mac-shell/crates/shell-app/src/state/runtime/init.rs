@@ -301,6 +301,7 @@ impl ShellRuntime {
             monitor_shutdown_cb: Default::default(),
             search_window: Default::default(),
             search_engine: Default::default(),
+            search_ready_cb: Default::default(),
             open_search_cb: Default::default(),
             search_prefs_sync_cb: Default::default(),
             search_appearance_sync_cb: Default::default(),

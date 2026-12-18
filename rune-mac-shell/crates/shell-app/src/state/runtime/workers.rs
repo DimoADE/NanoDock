@@ -75,6 +75,14 @@ impl ShellRuntime {
 
     /// Publishes the latest physical cursor sample `(x_px, y_px, monotonic_ms)` for velocity checks.
     pub fn publish_cursor_sample(&self, x_px: i32, y_px: i32, now_ms: u64) {
+        let moved = self.last_cursor_sample().is_none_or(|(x, y, _)| (x, y) != (x_px, y_px));
+        self.record_cursor_sample(x_px, y_px, now_ms);
+        if moved {
+            self.notify_autohide_poller();
+        }
+    }
+
+    pub(crate) fn record_cursor_sample(&self, x_px: i32, y_px: i32, now_ms: u64) {
         self.home_indicator
             .last_cursor_sample_x
             .store(x_px, Ordering::Relaxed);

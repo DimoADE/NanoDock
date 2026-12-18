@@ -161,7 +161,7 @@ impl PopoverController {
             let content = build_downloads_stack_content(folder_override.as_deref(), locale);
             let rt_ui = Arc::clone(&rt_bg);
             let pop_ui = Arc::clone(&pop_bg);
-            rt_bg.menubar_handle.update(move |_, _| {
+            rt_bg.menubar_handle.update_if(move |_, _| {
                 if let Ok(mut ctrl) = pop_ui.lock()
                     && ctrl.active_source == Some(ActivePopoverSource::DockDownloadsStack)
                     && let Some(cur_anchor) = ctrl.last_anchor
@@ -178,8 +178,8 @@ impl PopoverController {
                         &pop_ui,
                     );
                 }
+                false
             });
-            rt_bg.wake_menubar_surface();
         });
     }
 

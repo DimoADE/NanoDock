@@ -52,7 +52,7 @@ pub struct UiIconStore {
     pub dock_style: std::sync::Mutex<(bool,bool)>,
     async_loader: Mutex<Option<Arc<AsyncDockIconLoader>>>,
     pub(in crate::state) dock_pixels: Mutex<HashMap<String, CachedDockIcon>>,
-    pub(super) dock_fallback_rgba: Mutex<HashMap<String, RgbaImage>>,
+    pub(super) pending_overflow: Mutex<HashMap<String, CachedDockIcon>>,
     /// `app_id -> (next_retry_at, failed_attempts)` for Dock slots whose icon could not be resolved
     /// yet (cold-starting apps, late `WM_SETICON`, slow AppsFolder registration), so a transient
     /// failure never pins a monogram placeholder for the lifetime of the slot.
@@ -73,8 +73,8 @@ impl Default for UiIconStore {
             dock_style:std::sync::Mutex::new((false,true)),
             async_loader: Mutex::new(None),
             dock_pixels: Mutex::new(HashMap::new()),
-            dock_fallback_rgba: Mutex::new(HashMap::new()),
             dock_icon_retry: Mutex::new(HashMap::new()),
+            pending_overflow: Mutex::new(HashMap::new()),
             launcher_icons: Mutex::new(LauncherIconLru::new(APPS_LAUNCHER_ICON_CACHE_CAPACITY)),
             tray_pixels: Mutex::new(TrayPixelCache::new()),
             spotlight_lru: Mutex::new(SpotlightIconLru::new(SPOTLIGHT_ICON_LRU_CAPACITY)),
@@ -124,11 +124,8 @@ impl UiIconStore {
         }
         let mut map = self.dock_pixels.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|k, _| !k.eq_ignore_ascii_case(target));
-        let mut fb = self
-            .dock_fallback_rgba
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        fb.retain(|k, _| !k.eq_ignore_ascii_case(target));
+        self.pending_overflow.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !k.eq_ignore_ascii_case(target));
         if let Some(loader) = self.async_loader() {
             loader.clear_in_flight();
         }
@@ -140,10 +137,7 @@ impl UiIconStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.dock_fallback_rgba
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.pending_overflow.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(loader) = self.async_loader() {
             loader.clear_in_flight();
         }
@@ -169,17 +163,19 @@ impl UiIconStore {
             .is_some_and(|slot| slot.load_state == DockIconLoadState::Resolved)
     }
 
-    /// Returns a cached straight-alpha [`RgbaImage`] for `app_id` with zero disk/GDI I/O so
-    /// Window Fan frame-0 placeholder/fallback cards render crisply without blocking the UI thread.
+    /// Materialize straight RGBA only for consumers such as notifications and window fans.
     pub fn dock_fallback_rgba(&self, app_id: &str) -> Option<RgbaImage> {
-        let fb = self
-            .dock_fallback_rgba
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        fb.get(app_id).cloned().or_else(|| {
-            fb.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(app_id))
-                .map(|(_, v)| v.clone())
-        })
+        let pixels = {
+            let icons = self.dock_pixels.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = icons.get(app_id).or_else(|| {
+                icons.iter().find(|(key, _)| key.eq_ignore_ascii_case(app_id)).map(|(_, slot)| slot)
+            })?;
+            if slot.load_state != DockIconLoadState::Resolved {
+                return None;
+            }
+            slot.pixels.clone()
+        };
+        let (width, height, rgba) = pixels.to_rgba()?;
+        RgbaImage::new(width, height, rgba)
     }
 }

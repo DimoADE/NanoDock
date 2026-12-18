@@ -238,12 +238,26 @@ impl ShellRuntime {
         F: FnMut(&mut MenuBarState) -> bool + Send + Sync + Clone + 'static,
     {
         let mut f_primary = f.clone();
-        self.menubar_handle
-            .update_if(move |state, _| f_primary(state));
+        let primary_wake = self.core_callbacks.menubar_wake_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.menubar_handle.update_if(move |state, _| {
+            let changed = f_primary(state);
+            if changed && let Some(wake) = primary_wake {
+                wake();
+            }
+            changed
+        });
         for (_, handle, wake, _) in self.snapshot_secondary_menubar_handles() {
             let mut f_sec = f.clone();
-            handle.update_if(move |state, _| f_sec(state));
-            wake();
+            handle.update_if(move |state, _| {
+                let changed = f_sec(state);
+                if changed {
+                    wake();
+                }
+                changed
+            });
         }
     }
 

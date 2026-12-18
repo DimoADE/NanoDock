@@ -108,12 +108,13 @@ impl FilesWindowController {
             }
             if saved {
                 let weak = Arc::downgrade(&runtime);
-                runtime.menubar_handle.update(move |_, _| {
+                runtime.menubar_handle.update_if(move |_, _| {
                     if let Some(runtime) = weak.upgrade()
                         && let Some(sync) = std::sync::OnceLock::get(&runtime.files_prefs_sync_cb)
                     {
                         sync(&runtime.files_preferences());
                     }
+                    false
                 });
             }
             runtime.refresh_settings_window();

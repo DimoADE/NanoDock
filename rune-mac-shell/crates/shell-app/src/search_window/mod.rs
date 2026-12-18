@@ -7,3 +7,4 @@ mod scenes;
 
 pub use adapter::NanoFilesSearchAdapter;
 pub use host::window_spec;
+pub(crate) use host::start_indexing;

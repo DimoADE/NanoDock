@@ -108,9 +108,19 @@ impl ArchiveWindowController {
             ExtractModeOption::Here => ExtractMode::Here,
         };
         let conflict_policy = ConflictPolicy::from_pref_index(panel.conflict.to_pref());
-        if self.prefs.zip_bomb_guard
-            && let Some(idx) = self.index_cache.get(&archive)
-            && let Err(alert) = check_zip_bomb(idx, &dest_parent)
+        let inspected = if self.prefs.zip_bomb_guard {
+            match self.archive_index(&archive) {
+                Ok(index) => Some(index),
+                Err(_) => {
+                    self.open_archive(archive, None);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(idx) = inspected
+            && let Err(alert) = check_zip_bomb(&idx, &dest_parent)
         {
             self.pending_bomb_archive = Some(archive.clone());
             let name = file_name_str(&archive);
@@ -144,7 +154,7 @@ impl ArchiveWindowController {
             inherit_motw_zone: self.prefs.inherit_motw_zone,
             external_7z_path: self.prefs.external_7z_path.as_ref().map(PathBuf::from),
         };
-        let task_id = enqueue_extract(&self.queue, archive, options);
+        let task_id = enqueue_extract(self.queue(), archive, options);
         self.active_panel_task_id = Some(task_id);
         self.panel_open_after_extract = panel.open_after;
         self.archive_handle.update(move |state, _| {
@@ -170,10 +180,7 @@ impl ArchiveWindowController {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
         });
-        let mut open_probe = self.index_cache.get(&archive).cloned().map(Ok).unwrap_or_else(|| {
-            let pw = self.tab_passwords.get(&archive).map(String::as_str);
-            open_archive(&archive, pw, self.locale.code()).map(Arc::new)
-        });
+        let mut open_probe = self.archive_index(&archive);
         if matches!(
             open_probe,
             Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword)
@@ -258,7 +265,7 @@ impl ArchiveWindowController {
             inherit_motw_zone: self.prefs.inherit_motw_zone,
             external_7z_path: self.prefs.external_7z_path.as_ref().map(PathBuf::from),
         };
-        let task_id = enqueue_extract(&self.queue, archive.clone(), options);
+        let task_id = enqueue_extract(self.queue(), archive.clone(), options);
         if show_hud {
             self.active_hud_task_id = Some(task_id);
             self.hud_status = ProgressHudStatus::Running;
@@ -330,7 +337,7 @@ impl ArchiveWindowController {
             .unwrap_or(&spec.output_path)
             .to_string_lossy()
             .into_owned();
-        let task_id = enqueue_compress(&self.queue, spec);
+        let task_id = enqueue_compress(self.queue(), spec);
         if show_hud {
             self.active_hud_task_id = Some(task_id);
             self.hud_status = ProgressHudStatus::Running;
@@ -497,8 +504,8 @@ impl ArchiveWindowController {
         let password = self.tab_passwords.get(&archive).cloned();
         let archive_reload = archive.clone();
         let weak = Weak::clone(self_weak);
-        let task_id = enqueue_edit(&self.queue, archive, ops, password);
-        let queue = Arc::clone(&self.queue);
+        let task_id = enqueue_edit(self.queue(), archive, ops, password);
+        let queue = Arc::clone(self.queue());
         let _ = std::thread::Builder::new()
             .name("nanoarchive-edit-reload".into())
             .spawn(move || {
@@ -536,7 +543,7 @@ impl ArchiveWindowController {
                 flatten_roots: false,
             };
             let pw = self.tab_passwords.get(&src).cloned();
-            let _ = enqueue_convert(&self.queue, src, spec, pw, codepage);
+            let _ = enqueue_convert(self.queue(), src, spec, pw, codepage);
         }
         self.archive_handle.update(|state, _| {
             state.mode = ArchiveWindowMode::Hub;

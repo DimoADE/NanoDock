@@ -16,9 +16,7 @@ use shell_ui::app_manager::{AppMgrSheet, UninstallStep, format_mb};
 use super::controller::AppMgrWindowController;
 use super::projection::{bytes_to_mb, project_leftover_items};
 
-fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) {
-    let _ = std::thread::Builder::new().name(name.into()).spawn(f);
-}
+use crate::os_services::thread_pool::submit_mta;
 
 fn finish_with_toast_and_refresh(weak: &Weak<Mutex<AppMgrWindowController>>, msg: Option<String>) {
     if let Some(arc) = weak.upgrade()
@@ -50,7 +48,7 @@ pub(super) fn spawn_clean_caches(
     paths: Vec<AppDataPath>,
     locale: UiLocale,
 ) {
-    spawn_worker("nanoappmgr-clean-cache", move || {
+    submit_mta(move || {
         let msg = match shell_appmgr::data_mgr::clean_app_cache(&paths) {
             Ok(bytes) => {
                 let mb = bytes_to_mb(bytes);
@@ -72,7 +70,7 @@ pub(super) fn spawn_toggle_startup(
     entries: Vec<StartupEntry>,
     enabled: bool,
 ) {
-    spawn_worker("nanoappmgr-startup", move || {
+    submit_mta(move || {
         let mut last_err: Option<String> = None;
         for entry in entries {
             match shell_appmgr::startup::set_startup_entry_enabled(&entry, enabled) {
@@ -100,7 +98,7 @@ pub(super) fn spawn_toggle_run_as_admin(
     exe_path: PathBuf,
     enabled: bool,
 ) {
-    spawn_worker("nanoappmgr-runasadmin", move || {
+    submit_mta(move || {
         let res = shell_appmgr::permissions::set_run_as_admin(&exe_path, enabled);
         if res.is_ok()
             && let Some(arc) = weak.upgrade()
@@ -123,7 +121,7 @@ pub(super) fn spawn_toggle_firewall(
     exe_path: PathBuf,
     blocked: bool,
 ) {
-    spawn_worker("nanoappmgr-firewall", move || {
+    submit_mta(move || {
         let msg = match shell_appmgr::permissions::set_app_firewall_block(&app_id, &exe_path, blocked) {
             Ok(_) => None,
             Err(AppMgrError::ElevationRequired(_)) => {
@@ -148,7 +146,7 @@ pub(super) fn spawn_toggle_permission(
     cap: PrivacyCapability,
     allowed: bool,
 ) {
-    spawn_worker("nanoappmgr-privacy", move || {
+    submit_mta(move || {
         if let Some(pfn) = app.as_ref().and_then(|a| a.package_family_name.as_deref())
             && !pfn.trim().is_empty()
         {
@@ -162,7 +160,7 @@ pub(super) fn spawn_toggle_permission(
 }
 
 pub(super) fn spawn_kill_processes(weak: Weak<Mutex<AppMgrWindowController>>, pids: Vec<u32>) {
-    spawn_worker("nanoappmgr-kill-proc", move || {
+    submit_mta(move || {
         let msg = shell_appmgr::process_bridge::terminate_app_processes_gracefully(&pids)
             .err()
             .map(|e| e.to_string());
@@ -175,7 +173,7 @@ pub(super) fn spawn_set_process_eco(
     pid: u32,
     eco: bool,
 ) {
-    spawn_worker("nanoappmgr-eco-proc", move || {
+    submit_mta(move || {
         let msg = shell_appmgr::process_bridge::set_process_eco_qos(pid, eco)
             .err()
             .map(|e| e.to_string());
@@ -188,7 +186,7 @@ pub(super) fn spawn_set_process_frozen(
     pid: u32,
     frozen: bool,
 ) {
-    spawn_worker("nanoappmgr-freeze-proc", move || {
+    submit_mta(move || {
         let msg = shell_appmgr::process_bridge::suspend_or_resume_process(pid, frozen)
             .err()
             .map(|e| e.to_string());
@@ -203,7 +201,7 @@ pub(super) fn spawn_uninstall_stage(
     close_locks: bool,
     skip_uninstaller: bool,
 ) {
-    spawn_worker("nanoappmgr-uninstall", move || {
+    submit_mta(move || {
         if !skip_uninstaller {
             let locks = app
                 .install_dir
@@ -288,7 +286,7 @@ pub(super) fn spawn_commit_quarantine(
     selected_items: Vec<LeftoverItem>,
     retention_days: u32,
 ) {
-    spawn_worker("nanoappmgr-quarantine", move || {
+    submit_mta(move || {
         let msg = if selected_items.is_empty() {
             None
         } else {
@@ -316,7 +314,7 @@ pub(super) fn spawn_commit_quarantine(
 }
 
 pub(super) fn spawn_migration(weak: Weak<Mutex<AppMgrWindowController>>, plan: MigrationPlan) {
-    spawn_worker("nanoappmgr-migrate", move || {
+    submit_mta(move || {
         let app_id = plan.app_id.clone();
         let weak_prog = Weak::clone(&weak);
         let result = shell_appmgr::data_mgr::migrate_directory_atomic(&plan, move |prog| {
@@ -370,7 +368,7 @@ pub(super) fn spawn_revert_migration(
     junction_dir: PathBuf,
     locale: UiLocale,
 ) {
-    spawn_worker("nanoappmgr-revert", move || {
+    submit_mta(move || {
         let msg = match shell_appmgr::data_mgr::revert_migrated_directory(&junction_dir, |_| {}) {
             Ok(_) => Some(if locale.is_chinese() {
                 "已还原数据目录到原路径".to_owned()
@@ -388,7 +386,7 @@ pub(super) fn spawn_restore_quarantine(
     batch_id: String,
     locale: UiLocale,
 ) {
-    spawn_worker("nanoappmgr-restore-q", move || {
+    submit_mta(move || {
         let msg = match shell_appmgr::uninstall::restore_quarantine_batch(&batch_id) {
             Ok(res) => Some(if locale.is_chinese() {
                 format!("已还原 {} 个文件与 {} 项注册表", res.restored_files, res.restored_registry_keys)
@@ -407,7 +405,7 @@ pub(super) fn spawn_restore_quarantine(
 }
 
 pub(super) fn spawn_empty_quarantine(weak: Weak<Mutex<AppMgrWindowController>>, locale: UiLocale) {
-    spawn_worker("nanoappmgr-empty-q", move || {
+    submit_mta(move || {
         let msg = match shell_appmgr::uninstall::empty_quarantine() {
             Ok(n) => Some(if locale.is_chinese() {
                 format!("已清空隔离区（共 {n} 个批次）")
@@ -424,7 +422,7 @@ pub(super) fn spawn_clean_broken_entry(
     weak: Weak<Mutex<AppMgrWindowController>>,
     registry_key_path: String,
 ) {
-    spawn_worker("nanoappmgr-clean-broken", move || {
+    submit_mta(move || {
         let msg = match shell_appmgr::uninstall::delete_registry_key_safely(&registry_key_path) {
             Ok(()) => None,
             Err(AppMgrError::ElevationRequired(_)) => {

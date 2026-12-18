@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{AnyWindowSpec, AppHandle, AppSpec, WindowSpec};
 use shell_search::service::{SearchEngine, SearchQueryRequest};
@@ -31,6 +31,7 @@ use super::scenes::SCENES;
 const MAX_UI_QUERY_RESULTS: usize = 2_000;
 
 type CachedRows = Arc<Mutex<Vec<(u32, PathBuf, bool)>>>;
+type SharedEngine = Arc<OnceLock<Arc<SearchEngine>>>;
 
 #[derive(Clone)]
 struct LiveQueryParams {
@@ -57,14 +58,27 @@ impl Default for LiveQueryParams {
     }
 }
 
-/// Builds the standalone `"search"` [`AnyWindowSpec`] and starts the shared `SearchEngine`.
-pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec {
+/// Snapshot loading runs on the joined post-frame bootstrap worker.
+pub(crate) fn start_indexing(runtime: &ShellRuntime) {
+    let engine = runtime.search_engine.get_or_init(|| {
+        SearchEngine::new(build_engine_config(&runtime.search_preferences(), runtime.is_headless))
+    });
     let prefs = runtime.search_preferences();
-    let engine = SearchEngine::new(build_engine_config(&prefs, runtime.is_headless));
-    if !runtime.is_headless && prefs.enabled {
+    engine.update_config(build_engine_config(&prefs, runtime.is_headless));
+    if prefs.enabled && !runtime.is_headless {
         engine.start_background_indexing();
     }
-    let _ = runtime.search_engine.set(Arc::clone(&engine));
+    if let Some(ready) = OnceLock::get(&runtime.search_ready_cb) {
+        ready();
+    }
+}
+
+pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec {
+    let prefs = runtime.search_preferences();
+    let engine = Arc::clone(&runtime.search_engine);
+    if runtime.is_headless {
+        start_indexing(runtime);
+    }
 
     let logical = (NANOSEARCH_DEFAULT_WIDTH_DIP, NANOSEARCH_DEFAULT_HEIGHT_DIP);
     let spec = AppSpec {
@@ -116,6 +130,19 @@ pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec 
 
     register_runtime_hooks(runtime, &engine, &handle, &query_params, &cached_rows);
 
+    let rt_ready = Arc::downgrade(runtime);
+    let hwnd_ready = Arc::clone(&tracked_hwnd);
+    let h_ready = handle.clone();
+    let qp_ready = Arc::clone(&query_params);
+    let rows_ready = Arc::clone(&cached_rows);
+    let _ = runtime.search_ready_cb.set(Arc::new(move || {
+        if hwnd_ready.load(Ordering::Acquire) != 0
+            && let Some(rt) = rt_ready.upgrade()
+        {
+            sync_status_and_requery(&rt, &rt.search_engine, &h_ready, &qp_ready, &rows_ready);
+        }
+    }));
+
     if !runtime.is_headless {
         let rt_open = Arc::clone(runtime);
         let rt_closed = Arc::clone(runtime);
@@ -161,7 +188,7 @@ pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec 
 
 fn register_runtime_hooks(
     runtime: &Arc<ShellRuntime>,
-    engine: &Arc<SearchEngine>,
+    engine: &SharedEngine,
     handle: &AppHandle<NanoSearchState>,
     query_params: &Arc<Mutex<LiveQueryParams>>,
     cached_rows: &CachedRows,
@@ -204,7 +231,12 @@ fn register_runtime_hooks(
     let h_prefs = handle.clone();
     let is_headless = runtime.is_headless;
     let _ = runtime.search_prefs_sync_cb.set(Arc::new(move |prefs| {
-        eng_prefs.update_config(build_engine_config(prefs, is_headless));
+        if let Some(engine) = OnceLock::get(&eng_prefs) {
+            engine.update_config(build_engine_config(prefs, is_headless));
+            if prefs.enabled && !is_headless {
+                engine.start_background_indexing();
+            }
+        }
         let compact = prefs.compact_rows;
         let show_preview = prefs.show_preview_pane;
         h_prefs.update(move |st, _| {
@@ -227,7 +259,7 @@ fn register_runtime_hooks(
 
 fn build_callbacks(
     runtime: &Arc<ShellRuntime>,
-    engine: &Arc<SearchEngine>,
+    engine: &SharedEngine,
     handle: &AppHandle<NanoSearchState>,
     tracked_hwnd: &Arc<AtomicIsize>,
     query_params: &Arc<Mutex<LiveQueryParams>>,
@@ -308,7 +340,7 @@ fn build_callbacks(
 fn bind_row_action_callbacks(
     cbs: &mut NanoSearchCallbacks,
     runtime: &Arc<ShellRuntime>,
-    engine: &Arc<SearchEngine>,
+    engine: &SharedEngine,
     handle: &AppHandle<NanoSearchState>,
     query_params: &Arc<Mutex<LiveQueryParams>>,
     cached_rows: &CachedRows,
@@ -381,8 +413,10 @@ fn bind_row_action_callbacks(
                 .unwrap_or_else(|e| e.into_inner())
                 .get(idx)
                 .cloned();
-            if let Some((_, path, is_dir)) = entry {
-                open_result_path(&rt, &eng, path, is_dir);
+            if let Some((_, path, is_dir)) = entry
+                && let Some(engine) = OnceLock::get(&eng)
+            {
+                open_result_path(&rt, engine, path, is_dir);
                 if rt.search_preferences().close_on_open {
                     h.hide();
                 }
@@ -465,7 +499,7 @@ fn bind_row_action_callbacks(
 fn bind_window_and_service_callbacks(
     cbs: &mut NanoSearchCallbacks,
     runtime: &Arc<ShellRuntime>,
-    engine: &Arc<SearchEngine>,
+    engine: &SharedEngine,
     handle: &AppHandle<NanoSearchState>,
     tracked_hwnd: &Arc<AtomicIsize>,
     query_params: &Arc<Mutex<LiveQueryParams>>,
@@ -490,7 +524,8 @@ fn bind_window_and_service_callbacks(
             let h_c = h.clone();
             let locale = rt.locale();
             crate::os_services::thread_pool::submit_mta(move || {
-                let hydrated = eng_c.hydrate_paths(&node_ids);
+                let Some(engine) = OnceLock::get(&eng_c) else { return };
+                let hydrated = engine.hydrate_paths(&node_ids);
                 if hydrated.is_empty() {
                     return;
                 }
@@ -531,7 +566,9 @@ fn bind_window_and_service_callbacks(
             let rows_c = Arc::clone(&rows);
             crate::os_services::thread_pool::submit_mta(move || {
                 if install_or_start_service_elevated().is_ok() {
-                    eng_c.rebuild_index();
+                    if let Some(engine) = OnceLock::get(&eng_c) {
+                        engine.rebuild_index();
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     sync_status_and_requery(&rt_c, &eng_c, &h_c, &qp_c, &rows_c);
                     rt_c.refresh_settings_window();
@@ -570,12 +607,13 @@ fn bind_window_and_service_callbacks(
 
 fn sync_status_and_requery(
     runtime: &Arc<ShellRuntime>,
-    engine: &Arc<SearchEngine>,
+    engine: &SharedEngine,
     handle: &AppHandle<NanoSearchState>,
     query_params: &Arc<Mutex<LiveQueryParams>>,
     cached_rows: &CachedRows,
 ) {
-    let status = engine.status();
+    let Some(ready) = OnceLock::get(engine) else { return };
+    let status = ready.status();
     let tier = map_tier(status.tier);
     let volume_count = status.volume_count;
     let total_indexed = status.total_entries;
@@ -593,7 +631,7 @@ fn sync_status_and_requery(
 
 fn dispatch_async_query(
     runtime: &Arc<ShellRuntime>,
-    engine: &Arc<SearchEngine>,
+    engine: &SharedEngine,
     handle: &AppHandle<NanoSearchState>,
     query_params: &Arc<Mutex<LiveQueryParams>>,
     cached_rows: &CachedRows,
@@ -601,7 +639,7 @@ fn dispatch_async_query(
     let params = query_params.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let show_hidden = runtime.search_preferences().show_hidden_files;
     let locale = runtime.locale();
-    let eng = Arc::clone(engine);
+    let Some(eng) = OnceLock::get(engine).cloned() else { return };
     let h = handle.clone();
     let rows_slot = Arc::clone(cached_rows);
 

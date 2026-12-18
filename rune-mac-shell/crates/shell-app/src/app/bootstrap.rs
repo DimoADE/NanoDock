@@ -859,14 +859,14 @@ pub(crate) fn enqueue_volume_hud_show(
     let hud_ref = Arc::clone(volume_hud);
     let rt_hud = Arc::clone(runtime);
     let shown_ms = monotonic_now_ms();
-    runtime.menubar_handle.update(move |_, _| {
+    runtime.menubar_handle.update_if(move |_, _| {
         if !rt_hud.is_control_center_open()
             && let Ok(mut hud) = hud_ref.lock()
         {
             hud.show(vol, muted, &rt_hud, shown_ms);
         }
+        false
     });
-    runtime.wake_menubar_surface();
 }
 
 pub(crate) fn push_control_center_update_if_open(

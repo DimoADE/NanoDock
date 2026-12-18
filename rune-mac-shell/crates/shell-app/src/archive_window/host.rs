@@ -394,6 +394,7 @@ fn attach_live_archive_lifecycle(
                 ctrl.archive_hwnd = 0;
                 ctrl.archive_open = false;
                 ctrl.drop_target = None;
+                ctrl.index_cache.clear();
                 if old != 0
                     && let Some(rt) = ctrl.runtime.as_ref().and_then(Weak::upgrade)
                 {

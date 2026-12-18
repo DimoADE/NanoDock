@@ -105,11 +105,12 @@ fn handle_primary_menubar_fs_event(
         }
         FullscreenTransitionEvent::FinishHide => {
             let menu_comp_ui = Arc::clone(ctx.menubar_compositor);
-            ctx.runtime.menubar_handle.update(move |_state, _| {
+            ctx.runtime.menubar_handle.update_if(move |_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 if let Ok(mut comp) = menu_comp_ui.lock() {
                     comp.finish_fullscreen_hide();
                 }
+                false
             });
         }
         FullscreenTransitionEvent::BeginShow => {
@@ -126,11 +127,12 @@ fn handle_primary_menubar_fs_event(
         }
         FullscreenTransitionEvent::FinishShow => {
             let menu_comp_ui = Arc::clone(ctx.menubar_compositor);
-            ctx.runtime.menubar_handle.update(move |_state, _| {
+            ctx.runtime.menubar_handle.update_if(move |_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 if let Ok(mut comp) = menu_comp_ui.lock() {
                     comp.finish_fullscreen_show();
                 }
+                false
             });
         }
     }
@@ -324,10 +326,11 @@ fn handle_secondary_menubar_fs_event(
         }
         FullscreenTransitionEvent::FinishHide => {
             let comp_ui = Arc::clone(sec_comp);
-            sec_rt.app_handle.update(move |_, _| {
+            sec_rt.app_handle.update_if(move |_, _| {
                 if let Ok(mut c) = comp_ui.lock() {
                     c.finish_fullscreen_hide();
                 }
+                false
             });
         }
         FullscreenTransitionEvent::BeginShow => {
@@ -346,10 +349,11 @@ fn handle_secondary_menubar_fs_event(
         }
         FullscreenTransitionEvent::FinishShow => {
             let comp_ui = Arc::clone(sec_comp);
-            sec_rt.app_handle.update(move |_, _| {
+            sec_rt.app_handle.update_if(move |_, _| {
                 if let Ok(mut c) = comp_ui.lock() {
                     c.finish_fullscreen_show();
                 }
+                false
             });
         }
     }

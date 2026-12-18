@@ -213,18 +213,18 @@ fn wire_runtime_callbacks(
         let Some(runtime) = owner.upgrade() else { return };
         let rt = runtime.clone();
         let primary = primary.clone();
-        runtime.menubar_handle.update(move |_, _| {
+        runtime.menubar_handle.update_if(move |_, _| {
             let target = instances::preferred(&primary);
-            let Some(host) = target.upgrade() else { return };
-            let Ok(mut ctrl) = host.lock() else { return };
+            let Some(host) = target.upgrade() else { return false };
+            let Ok(mut ctrl) = host.lock() else { return false };
             if ctrl.is_open && (path.is_none() || !ctrl.prefs.open_in_new_tab) {
                 drop(ctrl);
                 instances::spawn_on_ui(&rt, path);
             } else {
                 ctrl.open_window(&target, path);
             }
+            false
         });
-        runtime.wake_menubar_surface();
     }));
 
     let reveal_primary = Arc::downgrade(controller);
@@ -233,18 +233,18 @@ fn wire_runtime_callbacks(
         let Some(runtime) = reveal_owner.upgrade() else { return };
         let rt = runtime.clone();
         let primary = reveal_primary.clone();
-        runtime.menubar_handle.update(move |_, _| {
+        runtime.menubar_handle.update_if(move |_, _| {
             let target = instances::preferred(&primary);
-            let Some(host) = target.upgrade() else { return };
-            let Ok(mut ctrl) = host.lock() else { return };
+            let Some(host) = target.upgrade() else { return false };
+            let Ok(mut ctrl) = host.lock() else { return false };
             if ctrl.is_open && !ctrl.prefs.open_in_new_tab {
                 drop(ctrl);
                 instances::spawn_on_ui_reveal(&rt, dir, select);
             } else {
                 ctrl.reveal_in_window(&target, dir, select);
             }
+            false
         });
-        runtime.wake_menubar_surface();
     }));
 
     let external = Arc::downgrade(controller);

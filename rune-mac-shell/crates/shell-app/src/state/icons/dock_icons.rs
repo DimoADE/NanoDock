@@ -1,13 +1,13 @@
 //! Dock, Downloads Stack, and Recycle Bin icon loading, async hot-swap, retry backoff,
 //! and catalog-aware Dock item building.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rune::Pixels;
 use shell_ui::{
-    DockItemState, MipmapIconHandle, RgbaImage, is_virtual_apps_launcher_id,
+    DockItemState, MipmapIconHandle, is_virtual_apps_launcher_id,
     load_straight_rgba_synced,
 };
 use shell_win32::{
@@ -250,7 +250,6 @@ fn note_async_dock_failure(
 
 struct DockIconCaches<'a> {
     map: &'a mut HashMap<String, CachedDockIcon>,
-    fb: &'a mut HashMap<String, RgbaImage>,
     retry: &'a mut HashMap<String, (Instant, u32)>,
     now: Instant,
 }
@@ -262,18 +261,6 @@ struct DockSlotResolveCtx<'a> {
     custom_path: Option<&'a Path>,
     style_hash: u64,
     source_hash: u64,
-}
-
-fn record_dock_fallback_rgba(
-    fb: &mut HashMap<String, RgbaImage>,
-    app_id: &str,
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-) {
-    if let Some(img) = RgbaImage::new(width, height, pixels.to_vec()) {
-        fb.insert(app_id.to_string(), img);
-    }
 }
 
 fn resolve_dock_slot_async(
@@ -307,13 +294,6 @@ fn resolve_dock_slot_async(
                     style_hash,
                 ) {
                     DockIconLookup::Hit(straight) => {
-                        record_dock_fallback_rgba(
-                            caches.fb,
-                            &entry.app_id,
-                            straight.width,
-                            straight.height,
-                            &straight.pixels,
-                        );
                         let ok = load_straight_rgba_synced(
                             &slot.pixels,
                             &slot.gpu_icon,
@@ -330,9 +310,6 @@ fn resolve_dock_slot_async(
                         note_dock_icon_result(caches.retry, entry, ok, caches.now);
                     }
                     DockIconLookup::Pending(placeholder) => {
-                        if style_changed {
-                            caches.fb.remove(&entry.app_id);
-                        }
                         if style_changed || !slot.has_icon {
                             slot.has_icon = load_straight_rgba_synced(
                                 &slot.pixels,
@@ -361,13 +338,6 @@ fn resolve_dock_slot_async(
                 style_hash,
             ) {
                 DockIconLookup::Hit(straight) => {
-                    record_dock_fallback_rgba(
-                        caches.fb,
-                        &entry.app_id,
-                        straight.width,
-                        straight.height,
-                        &straight.pixels,
-                    );
                     let ok = load_straight_rgba_synced(
                         &pixels,
                         &gpu_icon,
@@ -435,13 +405,6 @@ fn resolve_dock_slot_sync(
                     resolve_dock_entry_icon_rgba(effective_entry, style, custom_path)
                 {
                     let straight = icon.to_straight_rgba();
-                    record_dock_fallback_rgba(
-                        caches.fb,
-                        &entry.app_id,
-                        icon.width,
-                        icon.height,
-                        &straight,
-                    );
                     load_straight_rgba_synced(
                         &slot.pixels,
                         &slot.gpu_icon,
@@ -450,7 +413,6 @@ fn resolve_dock_slot_sync(
                         straight,
                     )
                 } else {
-                    caches.fb.remove(&entry.app_id);
                     false
                 };
                 slot.has_icon = ok;
@@ -472,13 +434,6 @@ fn resolve_dock_slot_sync(
                 resolve_dock_entry_icon_rgba(effective_entry, style, custom_path)
             {
                 let straight = icon.to_straight_rgba();
-                record_dock_fallback_rgba(
-                    caches.fb,
-                    &entry.app_id,
-                    icon.width,
-                    icon.height,
-                    &straight,
-                );
                 load_straight_rgba_synced(&pixels, &gpu_icon, icon.width, icon.height, straight)
             } else {
                 false
@@ -514,21 +469,20 @@ impl UiIconStore {
     ) -> bool {
         let mut map = self.dock_pixels.lock().unwrap_or_else(|e| e.into_inner());
         let Some(slot) = map.get_mut(&app_id) else {
-            return false;
+            let mut pending = self.pending_overflow.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.get(&app_id).is_none_or(|slot| slot.style_hash != style_hash) {
+                return false;
+            }
+            let Some(slot) = pending.remove(&app_id) else { return false };
+            return icon.is_some_and(|icon| load_straight_rgba_synced(
+                &slot.pixels, &slot.gpu_icon, icon.width, icon.height, icon.pixels,
+            ));
         };
         if slot.style_hash != style_hash {
             return false;
         }
         match icon {
             Some(straight) => {
-                if let Some(img) =
-                    RgbaImage::new(straight.width, straight.height, straight.pixels.clone())
-                {
-                    self.dock_fallback_rgba
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(app_id.clone(), img);
-                }
                 if load_straight_rgba_synced(
                     &slot.pixels,
                     &slot.gpu_icon,
@@ -625,17 +579,12 @@ impl UiIconStore {
     ) -> Vec<DockItemState> {
         let loader_opt = self.async_loader();
         let mut map = self.dock_pixels.lock().unwrap_or_else(|e| e.into_inner());
-        let mut fb = self
-            .dock_fallback_rgba
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let mut retry = self
             .dock_icon_retry
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut caches = DockIconCaches {
             map: &mut map,
-            fb: &mut fb,
             retry: &mut retry,
             now: Instant::now(),
         };
@@ -691,15 +640,24 @@ impl UiIconStore {
             })
             .collect();
 
-        if !map.is_empty() {
-            map.retain(|k, _| entries.iter().any(|e| &e.app_id == k));
+        const MAX_DOCK_ICONS: usize = 96;
+        let retained: HashSet<_> = entries.iter()
+            .take(MAX_DOCK_ICONS)
+            .map(|entry| entry.app_id.as_str())
+            .collect();
+        // Overflow placeholders still need their original handles until the loader completes.
+        let mut pending = self.pending_overflow.lock().unwrap_or_else(|e| e.into_inner());
+        pending.clear();
+        for entry in entries.iter().skip(MAX_DOCK_ICONS) {
+            if !retained.contains(entry.app_id.as_str())
+                && let Some((id, slot)) = map.remove_entry(&entry.app_id)
+                && slot.load_state == DockIconLoadState::Pending
+            {
+                pending.insert(id, slot);
+            }
         }
-        if !fb.is_empty() {
-            fb.retain(|k, _| entries.iter().any(|e| &e.app_id == k));
-        }
-        if !retry.is_empty() {
-            retry.retain(|k, _| entries.iter().any(|e| &e.app_id == k));
-        }
+        map.retain(|key, _| retained.contains(key.as_str()));
+        retry.retain(|key, _| retained.contains(key.as_str()));
         items
     }
 }

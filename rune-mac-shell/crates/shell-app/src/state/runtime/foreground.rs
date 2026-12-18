@@ -138,9 +138,9 @@ impl ShellRuntime {
     /// Marks window state dirty so the read-only Smart Dodge poller refreshes immediately.
     #[inline]
     pub fn mark_window_event_dirty(&self) {
-        self.core_flags
-            .window_event_dirty
-            .store(true, Ordering::Release);
+        if !self.core_flags.window_event_dirty.swap(true, Ordering::AcqRel) {
+            self.notify_autohide_poller();
+        }
     }
 
     /// Atomically consumes the window-event dirty flag.

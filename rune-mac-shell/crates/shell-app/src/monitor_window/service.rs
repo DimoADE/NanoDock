@@ -666,7 +666,7 @@ fn run_background_governor_tick(
         include_services: false,
         include_cpu_temp: false,
     };
-    let snap = sampler.sample_l1(opts);
+    let snap = sampler.sample_l1_with_network(opts, false);
     let e_mask = Some(sampler.topology().e_core_mask).filter(|&m| m != 0);
     let gov_cfg = GovernorConfig::from_preferences(&tick.prefs, e_mask);
     let fg_pid = foreground_window_pid();

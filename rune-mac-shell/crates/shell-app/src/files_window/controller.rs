@@ -181,11 +181,9 @@ impl FilesWindowController {
             });
             match FilesEngine::new(Some(wake_cb)) {
                 Ok(mut engine) => {
-                    if let Some(rt) = self.runtime.upgrade()
-                        && let Some(search_eng) = rt.search_engine()
-                    {
+                if let Some(rt) = self.runtime.upgrade() {
                         let adapter = crate::search_window::NanoFilesSearchAdapter::new(
-                            search_eng,
+                        Arc::clone(&rt.search_engine),
                             Arc::clone(&rt.search_accelerate_files),
                         );
                         engine.set_index_search_provider(Some(Arc::new(adapter)));
@@ -389,6 +387,7 @@ impl FilesWindowController {
         self.thumb_pixels.clear();
         for pane in &mut self.panes {
             for tab in &mut pane.tabs {
+                tab.raw_entries = Vec::new();
                 tab.expanded_children.clear();
                 // A new engine restarts both generation counters at one.
                 tab.generation = 0;

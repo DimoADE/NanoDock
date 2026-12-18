@@ -102,6 +102,15 @@ impl ConnectionAlerts {
             self.paired = None;
             return;
         }
+        if let Some(previous) = &self.paired {
+            let connected = devices.paired.iter().filter(|device| device.connected)
+                .map(|device| device.container_id.as_ref().unwrap_or(&device.id));
+            if connected.clone().all(|id| previous.contains(id))
+                && previous.iter().all(|id| connected.clone().any(|current| current == id))
+            {
+                return;
+            }
+        }
         let mut connected = HashSet::new();
         let mut arrivals = Vec::new();
         for device in devices.paired.iter().filter(|d| d.connected) {

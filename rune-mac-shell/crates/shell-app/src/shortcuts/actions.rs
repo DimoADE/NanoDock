@@ -144,8 +144,9 @@ fn trigger_open_notifications(
     let rt = Arc::clone(runtime);
     let pop = Arc::clone(popovers);
     let spot = Arc::clone(spotlight);
-    runtime.menubar_handle.update(move |_, _| {
+    runtime.menubar_handle.update_if(move |_, _| {
         toggle_notification_center_from_hotkey(&rt, &pop, &spot);
+        false
     });
 }
 

@@ -35,6 +35,7 @@ pub(crate) fn spawn_status_and_media_poller(
             let mut desktop_stamps = Vec::new();
             let mut devices = super::device_alerts::ConnectionAlerts::default();
             let mut working_set_trimmer = IdleWorkingSetTrimPolicy::new();
+            let mut widgets_active = false;
             while !stop_flag.load(Ordering::Acquire) {
                 if tick_count == 1 {
                     runtime.refresh_brightness_only();
@@ -63,14 +64,21 @@ pub(crate) fn spawn_status_and_media_poller(
                     crate::popovers::kickoff_battery_popover_refresh(&runtime, &popovers);
                 }
 
-                if let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&runtime) {
+                let widget_summary = runtime.widget_summary_snapshot();
+                let desktop_visible = widget_summary.show_desktop_widgets
+                    && widget_summary.has_visible_desktop_widgets;
+                let active = desktop_visible || (runtime.is_notification_center_open()
+                    && !widget_summary.accessory_items.is_empty());
+                // Give the controller a final tick to unmount workers when cards disappear.
+                if (active || widgets_active)
+                    && let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&runtime)
+                {
                     crate::widgets::DesktopWidgetsController::push_telemetry_from_background(
                         &ctrl_arc, &runtime,
                     );
                 }
-                let widget_summary = runtime.widget_summary_snapshot();
-                if widget_summary.show_desktop_widgets && widget_summary.has_visible_desktop_widgets
-                {
+                widgets_active = active;
+                if desktop_visible {
                     for (_key, wake, _) in runtime.desktop_widgets_surfaces_snapshot() {
                         let dw_hwnd = wake.hwnd();
                         if dw_hwnd != 0
@@ -121,7 +129,7 @@ fn poll_deferred_tooltip_release(
     {
         let rt_tip = Arc::clone(runtime);
         let pop_tip = Arc::clone(popovers);
-        runtime.popover_handle.update(move |_, _| {
+        runtime.popover_handle.update_if(move |_, _| {
             let _stage = enter_ui_stage(UiStage::WindowLifecycle);
             rt_tip
                 .tooltip_release_ui_pending
@@ -129,6 +137,7 @@ fn poll_deferred_tooltip_release(
             if let Ok(mut p) = pop_tip.try_lock() {
                 p.poll_deferred_release(&rt_tip);
             }
+            false
         });
     }
 }
@@ -261,7 +270,6 @@ fn has_any_overlay_open(runtime: &ShellRuntime) -> bool {
         || runtime.is_window_fan_open()
         || runtime.menubar_popover_open.load(Ordering::Acquire)
         || runtime.is_apps_launcher_open()
-        || runtime.apps_launcher_hwnd() != 0
         || runtime.spotlight_hwnd() != 0
         || !runtime.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
         || !runtime.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()

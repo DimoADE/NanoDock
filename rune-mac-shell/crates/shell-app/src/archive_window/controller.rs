@@ -1,9 +1,9 @@
 //! Core `ArchiveWindowController` coordinating `shell-archive` codecs, task queue, cached indices,
 //! DPAPI password vault, Per-User associations, and Silent Operation HUD.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rune::{AppHandle, WindowHandle};
 use shell_archive::codecs::open_archive;
@@ -38,6 +38,33 @@ use super::projection::{
 use super::temp_edit::TempEditManager;
 
 const MAX_RECENTS: usize = 16;
+const MAX_CACHED_INDEXES: usize = 8;
+
+#[derive(Default)]
+pub(super) struct IndexCache(VecDeque<Arc<ArchiveIndex>>);
+
+impl IndexCache {
+    fn get(&mut self, path: &Path) -> Option<Arc<ArchiveIndex>> {
+        let pos = self.0.iter().position(|idx| idx.archive_path == path)?;
+        let index = self.0.remove(pos)?;
+        self.0.push_front(Arc::clone(&index));
+        Some(index)
+    }
+
+    pub(super) fn remove(&mut self, path: &Path) {
+        self.0.retain(|idx| idx.archive_path != path);
+    }
+
+    fn insert(&mut self, index: Arc<ArchiveIndex>) {
+        self.remove(&index.archive_path);
+        self.0.push_front(index);
+        self.0.truncate(MAX_CACHED_INDEXES);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 /// High-level command targeting the NanoArchive host controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,8 +175,9 @@ pub struct ArchiveWindowController {
     pub(super) headless: bool,
     pub(super) is_standalone: bool,
 
-    pub(super) queue: Arc<ArchiveTaskQueue>,
-    pub(super) index_cache: HashMap<PathBuf, Arc<ArchiveIndex>>,
+    pub(super) queue: OnceLock<Arc<ArchiveTaskQueue>>,
+    observer: Weak<Mutex<Self>>,
+    pub(super) index_cache: IndexCache,
     pub(super) tab_passwords: HashMap<PathBuf, String>,
     pub(super) pending_password: Option<PendingPasswordOp>,
     pub(super) pending_bomb_archive: Option<PathBuf>,
@@ -188,9 +216,6 @@ impl ArchiveWindowController {
         headless: bool,
         is_standalone: bool,
     ) -> Self {
-        let queue = Arc::new(ArchiveTaskQueue::new(
-            prefs.max_parallel_tasks.clamp(1, 3) as usize,
-        ));
         let panel_open_after_extract = prefs.open_dest_after_extract;
         Self {
             archive_handle,
@@ -204,8 +229,9 @@ impl ArchiveWindowController {
             tiled_sidebar,
             headless,
             is_standalone,
-            queue,
-            index_cache: HashMap::new(),
+            queue: OnceLock::new(),
+            observer: Weak::new(),
+            index_cache: IndexCache::default(),
             tab_passwords: HashMap::new(),
             pending_password: None,
             pending_bomb_archive: None,
@@ -231,30 +257,47 @@ impl ArchiveWindowController {
     }
 
     pub fn bind_queue_observer(self_arc: &Arc<Mutex<Self>>) {
-        let weak = Arc::downgrade(self_arc);
-        let (queue, archive_handle) = {
-            let Ok(ctrl) = self_arc.lock() else { return };
-            (Arc::clone(&ctrl.queue), ctrl.archive_handle.clone())
-        };
-        queue.set_on_update(Arc::new(move |snap| {
-            // Never lock `self_arc` synchronously here: `ArchiveTaskQueue::submit`, `pause_task`,
-            // `resume_task`, and `cancel_task` invoke this observer on the caller's thread while
-            // the UI thread may already hold `Mutex<ArchiveWindowController>` (same-thread
-            // re-entrancy deadlock). Dispatching via `AppHandle::update` is non-blocking, runs
-            // FIFO on the UI thread even when the archive window is windowless/hidden, and ensures
-            // `active_hud_task_id` / `active_panel_task_id` are assigned before `on_task_snapshot`.
-            let weak_ui = Weak::clone(&weak);
-            archive_handle.update(move |state, _| {
-                let open_action = {
-                    let Some(arc) = weak_ui.upgrade() else { return };
-                    let Ok(mut ctrl) = arc.lock() else { return };
-                    ctrl.on_task_snapshot(state, snap)
-                };
-                if let Some(action) = open_action {
-                    action.execute();
-                }
-            });
-        }));
+        if let Ok(mut ctrl) = self_arc.lock() {
+            ctrl.observer = Arc::downgrade(self_arc);
+        }
+    }
+
+    pub(super) fn queue(&self) -> &Arc<ArchiveTaskQueue> {
+        self.queue.get_or_init(|| {
+            let queue = Arc::new(ArchiveTaskQueue::new(
+                self.prefs.max_parallel_tasks.clamp(1, 3) as usize,
+            ));
+            let weak = self.observer.clone();
+            let archive_handle = self.archive_handle.clone();
+            queue.set_on_update(Arc::new(move |snap| {
+                // Never lock `self_arc` synchronously here: `ArchiveTaskQueue::submit`, `pause_task`,
+                // `resume_task`, and `cancel_task` invoke this observer on the caller's thread while
+                // the UI thread may already hold `Mutex<ArchiveWindowController>` (same-thread
+                // re-entrancy deadlock). Dispatching via `AppHandle::update` is non-blocking, runs
+                // FIFO on the UI thread even when the archive window is windowless/hidden, and ensures
+                // `active_hud_task_id` / `active_panel_task_id` are assigned before `on_task_snapshot`.
+                let weak_ui = Weak::clone(&weak);
+                archive_handle.update(move |state, _| {
+                    let open_action = {
+                        let Some(arc) = weak_ui.upgrade() else { return };
+                        let Ok(mut ctrl) = arc.lock() else { return };
+                        ctrl.on_task_snapshot(state, snap)
+                    };
+                    if let Some(action) = open_action {
+                        action.execute();
+                    }
+                });
+            }));
+            queue
+        })
+    }
+
+    pub(super) fn archive_index(&mut self, path: &Path) -> Result<Arc<ArchiveIndex>, ArchiveError> {
+        if let Some(index) = self.index_cache.get(path) {
+            return Ok(index);
+        }
+        let password = self.tab_passwords.get(path).map(String::as_str);
+        open_archive(path, password, self.locale.code()).map(Arc::new)
     }
 
     pub fn dispatch_host_command(&mut self, cmd: ArchiveHostCommand, self_weak: &Weak<Mutex<Self>>) {
@@ -462,7 +505,7 @@ impl ArchiveWindowController {
                     self.tab_passwords.insert(path.clone(), pw);
                 }
                 let index_arc = Arc::new(index);
-                self.index_cache.insert(path.clone(), Arc::clone(&index_arc));
+                self.index_cache.insert(Arc::clone(&index_arc));
                 let tab_id = self.next_tab_id;
                 self.next_tab_id += 1;
                 let tab = build_tab_from_index(tab_id, &index_arc);
@@ -532,14 +575,13 @@ impl ArchiveWindowController {
     }
 
     pub fn redecode_tab_codepage(&mut self, archive_path: &Path, cp_opt: ArchiveCodepageOption) {
-        let Some(cached) = self.index_cache.get(archive_path) else {
+        let Ok(cached) = self.archive_index(archive_path) else {
             return;
         };
-        let mut updated = (**cached).clone();
+        let mut updated = Arc::unwrap_or_clone(cached);
         redecode_index(&mut updated, ui_to_engine_codepage(cp_opt));
         let arc = Arc::new(updated);
-        self.index_cache
-            .insert(archive_path.to_path_buf(), Arc::clone(&arc));
+        self.index_cache.insert(Arc::clone(&arc));
         let path_str = archive_path.to_string_lossy().into_owned();
         let rows = build_entry_rows(&arc);
         let tree = build_tree_nodes(&arc);

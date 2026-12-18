@@ -67,12 +67,12 @@ pub(super) fn open_new(runtime: &Weak<ShellRuntime>) -> bool {
         return false;
     }
     let runtime = runtime.clone();
-    rt.menubar_handle.update(move |_, _| {
+    rt.menubar_handle.update_if(move |_, _| {
         if let Some(runtime) = runtime.upgrade() {
             spawn_on_ui(&runtime, None);
         }
+        false
     });
-    rt.wake_menubar_surface();
     true
 }
 

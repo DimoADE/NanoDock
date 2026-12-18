@@ -23,13 +23,9 @@ pub(crate) fn bump_launchpad_layout_cache_epoch() {
     LAUNCHPAD_LAYOUT_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Number of most-recently-used Apps Launcher icons retained in RAM after the Launcher closes
-/// and stays idle (covers multiple fullscreen Launchpad pages; any evicted icons reload quickly
-/// from the `RNICON01` disk cache when reopened).
-pub const APPS_LAUNCHER_IDLE_RETAIN_ICONS: usize = 256;
-
-/// Idle duration (5 minutes) after closing Apps Launcher before trimming excess cached tile icons.
-pub const APPS_LAUNCHER_IDLE_TRIM_DELAY_MS: u64 = 300_000;
+/// Keep the most recently used launcher tiles warm for quick reopens.
+pub const APPS_LAUNCHER_IDLE_RETAIN_ICONS: usize = 64;
+pub const APPS_LAUNCHER_IDLE_TRIM_DELAY_MS: u64 = 60_000;
 
 impl ShellRuntime {
     /// Publishes whether the Apps Launcher overlay is currently open, cancelling any pending

@@ -490,12 +490,13 @@ impl FilesWindowController {
             if saved {
                 runtime.record_self_settings_write();
                 let weak = std::sync::Arc::downgrade(&runtime);
-                runtime.menubar_handle.update(move |_, _| {
+                runtime.menubar_handle.update_if(move |_, _| {
                     if let Some(rt) = weak.upgrade()
                         && let Some(sync) = std::sync::OnceLock::get(&rt.files_prefs_sync_cb)
                     {
                         sync(&rt.files_preferences());
                     }
+                    false
                 });
             }
             runtime.refresh_settings_window();

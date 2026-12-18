@@ -222,8 +222,7 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
                 }
             }
             if options.memory && now >= next_metrics {
-                let sample = shell_win32::sample_fast_cpu_memory_battery();
-                values.memory = Some(sample.memory_load_percent.min(100) as u8);
+                    values.memory = shell_win32::sample_memory_percent_only();
             }
             if now >= next_metrics {
                 next_metrics = now + Duration::from_secs(1);
