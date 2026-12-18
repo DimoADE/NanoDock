@@ -108,8 +108,9 @@ impl TrayState {
         }
         self.proxy_visuals.remove(&proxy_key);
 
-        let transient_rereg =
-            within_taskbar_created_grace(monotonic_ms_now()) && !explorer_tray_is_rendering();
+        let transient_rereg = !self.hermetic_nis_cache
+            && within_taskbar_created_grace(monotonic_ms_now())
+            && !explorer_tray_is_rendering();
         if transient_rereg {
             crate::log_info_fmt!(
                 "tray tap NIM_DELETE hwnd=0x{hwnd:x} uid={uid} exe='{exe_name}' treated as TaskbarCreated re-registration (registry row kept)",

@@ -551,7 +551,7 @@ mod tests {
         assert!(single.width_dip >= PILL_MIN_WIDTH_DIP && single.width_dip <= PILL_MAX_WIDTH_DIP);
         assert_eq!(single.height_dip, PILL_HEIGHT_DIP);
         assert_eq!(single.rgba.len(), (single.width_px * single.height_px * 4) as usize);
-        assert!(single.rgba.chunks_exact(4).any(|px| px[3] > 200));
+        assert!(single.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
 
         let multi = render_compact_drag_ghost_pill("VeryLongFolderNameForTestingDragGhostTruncation", 5, true, true, 2.0)
             .expect("multi drag pill renders");

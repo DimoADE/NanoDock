@@ -486,8 +486,9 @@ impl TrayState {
         nis_metas: Vec<NisItemMeta>,
         merged_rows: &mut Vec<(TrayIconEntry, Option<usize>, bool)>,
     ) {
-        let tap_authoritative =
-            self.tap_active && !within_taskbar_created_grace(monotonic_ms_now());
+        // Hermetic snapshots are independent of broadcasts from other tracker instances.
+        let tap_authoritative = self.tap_active
+            && (self.hermetic_nis_cache || !within_taskbar_created_grace(monotonic_ms_now()));
         for meta in nis_metas {
             if self.is_entry_tombstoned(&meta.entry) {
                 continue;

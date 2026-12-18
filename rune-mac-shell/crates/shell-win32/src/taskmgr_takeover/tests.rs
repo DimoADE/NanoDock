@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG};
@@ -9,8 +9,6 @@ use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG};
 use super::ifeo::{IfeoAction, classify_debugger_value, decode_helper_exit, parse_ifeo_helper_request};
 use super::wake::signal_named_event;
 use super::*;
-
-static GLOBAL_WAKE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn format_ifeo_debugger_value_quotes_path_with_open_monitor_flag() {
@@ -121,23 +119,20 @@ fn ifeo_helper_argument_parsing_and_commit_magic_validation() {
 
 #[test]
 fn monitor_wake_listener_receives_multiple_signals_and_cleans_up_on_drop() {
-    let _guard = GLOBAL_WAKE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    // End-to-end test using the real production Named Event `Local\NanoDock_OpenMonitor_v1`.
+    // Use a process-local name so an existing NanoDock listener cannot consume our signal.
+    let event_name = format!(r"Local\NanoDock_OpenMonitor_Test_{}", std::process::id());
     let (tx, rx) = mpsc::sync_channel::<usize>(8);
     let count = Arc::new(AtomicUsize::new(0));
     let count_cb = Arc::clone(&count);
 
-    let listener = MonitorWakeListener::start(move || {
+    let listener = MonitorWakeListener::start_with_event_name(&event_name, move || {
         let n = count_cb.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = tx.try_send(n);
     })
     .expect("start MonitorWakeListener");
 
     assert!(
-        signal_open_monitor_in_running_instance(),
+        signal_named_event(&event_name),
         "signaling running listener must return true"
     );
     assert_eq!(
@@ -147,7 +142,7 @@ fn monitor_wake_listener_receives_multiple_signals_and_cleans_up_on_drop() {
     );
 
     assert!(
-        signal_open_monitor_in_running_instance(),
+        signal_named_event(&event_name),
         "second signal must also wake the running listener"
     );
     assert_eq!(
@@ -160,7 +155,7 @@ fn monitor_wake_listener_receives_multiple_signals_and_cleans_up_on_drop() {
     // Drop must signal stop event, join worker cleanly, and close kernel event handles.
     drop(listener);
     assert!(
-        !signal_open_monitor_in_running_instance(),
+        !signal_named_event(&event_name),
         "named event handle must be closed after listener drop (zero leak)"
     );
 }
