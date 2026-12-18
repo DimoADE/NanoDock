@@ -17,7 +17,7 @@ use shell_widget_ir::{
 use crate::builtins::find_builtin_source;
 use crate::compiler::{CompiledWidget, compile_widget_source};
 use crate::host::{HostAction, HostLogBuffer, HostTelemetrySnapshot, SwrNetService, WidgetKvStore};
-use crate::sandbox::{SandboxEvalRequest, eval_widget_sandboxed};
+use crate::sandbox::{SandboxEvalRequest, eval_with_vm};
 
 const HOT_RELOAD_DEBOUNCE: Duration = Duration::from_millis(100);
 const MAX_COMPILED_CACHE_ENTRIES: usize = 64;
@@ -93,6 +93,7 @@ struct InstanceSlot {
     last_published_gen: u64,
     wake_seq: u64,
     compiled: Option<Arc<CompiledWidget>>,
+    vm: Option<rune_script::Vm>,
     compile_errors: Vec<WidgetCompileError>,
     dirty_reload: bool,
     dirty_eval: bool,
@@ -109,7 +110,6 @@ struct InstanceSlot {
 pub struct WidgetRuntimeHandle {
     tx: mpsc::Sender<WidgetCommand>,
     net_service: Arc<SwrNetService>,
-    _watcher: Option<RecommendedWatcher>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -127,21 +127,21 @@ impl WidgetRuntimeHandle {
             let _ = tx_net.send(WidgetCommand::SingleStepTick(instance_id));
         })));
 
-        let watcher = start_scripts_watcher(&scripts_dir, tx.clone());
+        let watcher_tx = tx.clone();
         let net_w = Arc::clone(&net_service);
         let kv_store = Arc::new(WidgetKvStore::with_dir(kv_dir));
 
         let join_handle = thread::Builder::new()
             .name("widget-worker".to_string())
             .spawn(move || {
-                run_worker_loop(rx, net_w, kv_store, dev_mode, on_update);
+                let mut state = WorkerState::new(net_w, kv_store, dev_mode, on_update);
+                run_worker_loop(rx, &mut state, scripts_dir, watcher_tx);
             })
             .ok();
 
         Self {
             tx,
             net_service,
-            _watcher: watcher,
             join_handle: Mutex::new(join_handle),
         }
     }
@@ -229,6 +229,7 @@ struct WorkerState {
     compiled_cache: CompiledCache,
     instances: HashMap<u64, InstanceSlot>,
     active_instances: Option<HashSet<u64>>,
+    pending_mounts: Vec<u64>,
     wake_heap: BinaryHeap<Reverse<ScheduledWake>>,
     next_wake_seq: u64,
     last_reload_at: Option<Instant>,
@@ -237,31 +238,47 @@ struct WorkerState {
     on_update: Arc<dyn Fn(Vec<WidgetInstanceUpdate>) + Send + Sync>,
 }
 
+impl WorkerState {
+    fn new(
+        net_service: Arc<SwrNetService>,
+        kv_store: Arc<WidgetKvStore>,
+        dev_mode: bool,
+        on_update: Arc<dyn Fn(Vec<WidgetInstanceUpdate>) + Send + Sync>,
+    ) -> Self {
+        Self {
+            dev_mode,
+            telemetry: Arc::new(HostTelemetrySnapshot::default()),
+            kv_store,
+            net_service,
+            compiled_cache: HashMap::new(),
+            instances: HashMap::new(),
+            active_instances: None,
+            pending_mounts: Vec::new(),
+            wake_heap: BinaryHeap::new(),
+            next_wake_seq: 1,
+            last_reload_at: None,
+            pending_reload_all: false,
+            pending_reload_paths: HashSet::new(),
+            on_update,
+        }
+    }
+}
+
 fn run_worker_loop(
     rx: mpsc::Receiver<WidgetCommand>,
-    net_service: Arc<SwrNetService>,
-    kv_store: Arc<WidgetKvStore>,
-    dev_mode: bool,
-    on_update: Arc<dyn Fn(Vec<WidgetInstanceUpdate>) + Send + Sync>,
+    state: &mut WorkerState,
+    scripts_dir: PathBuf,
+    watcher_tx: mpsc::Sender<WidgetCommand>,
 ) {
-    let mut state = WorkerState {
-        dev_mode,
-        telemetry: Arc::new(HostTelemetrySnapshot::default()),
-        kv_store,
-        net_service,
-        compiled_cache: HashMap::new(),
-        instances: HashMap::new(),
-        active_instances: None,
-        wake_heap: BinaryHeap::new(),
-        next_wake_seq: 1,
-        last_reload_at: None,
-        pending_reload_all: false,
-        pending_reload_paths: HashSet::new(),
-        on_update,
+    let mut watching = state.dev_mode;
+    let mut watcher = if watching {
+        start_scripts_watcher(&scripts_dir, watcher_tx.clone())
+    } else {
+        None
     };
 
     loop {
-        let timeout = next_sleep_duration(&mut state);
+        let timeout = next_sleep_duration(state);
         let first_cmd = match timeout {
             Some(dur) => match rx.recv_timeout(dur) {
                 Ok(cmd) => Some(cmd),
@@ -277,13 +294,31 @@ fn run_worker_loop(
         let mut batch = Vec::new();
         let mut should_stop = false;
         if let Some(cmd) = first_cmd {
-            should_stop |= process_command(&mut state, cmd, &mut batch);
+            should_stop |= process_command(state, cmd, &mut batch);
         }
         while !should_stop {
             let Ok(cmd) = rx.try_recv() else {
                 break;
             };
-            should_stop |= process_command(&mut state, cmd, &mut batch);
+            should_stop |= process_command(state, cmd, &mut batch);
+        }
+
+        if watching != state.dev_mode {
+            watching = state.dev_mode;
+            watcher = if watching {
+                start_scripts_watcher(&scripts_dir, watcher_tx.clone())
+            } else {
+                None
+            };
+        }
+        // The host sends its initial visibility set immediately after mounting.
+        // Clients without visibility tracking still get a first render in this batch.
+        while let Some(id) = state.pending_mounts.pop() {
+            if state.active_instances.is_none()
+                && state.instances.get(&id).is_some_and(|slot| slot.generation == 0)
+            {
+                eval_and_push_slot(state, id, None, None, &mut batch);
+            }
         }
 
         if let Some(ts) = state.last_reload_at
@@ -294,14 +329,14 @@ fn run_worker_loop(
             let changed_paths: Vec<PathBuf> = state.pending_reload_paths.drain().collect();
             if reload_all {
                 state.compiled_cache.clear();
-                reload_matching_instances(&mut state, None, &mut batch);
+                reload_matching_instances(state, None, &mut batch);
             } else if !changed_paths.is_empty() {
                 invalidate_cache_for_paths(&mut state.compiled_cache, &changed_paths);
-                reload_matching_instances(&mut state, Some(&changed_paths), &mut batch);
+                reload_matching_instances(state, Some(&changed_paths), &mut batch);
             }
         }
 
-        drain_due_wakes(&mut state, &mut batch);
+        drain_due_wakes(state, &mut batch);
         state.kv_store.flush_if_due(should_stop);
 
         if !batch.is_empty() {
@@ -311,6 +346,7 @@ fn run_worker_loop(
             break;
         }
     }
+    drop(watcher);
     state.kv_store.flush_if_due(true);
 }
 
@@ -456,13 +492,19 @@ fn eval_and_push_slot(
     let Some(slot) = state.instances.get_mut(&instance_id) else {
         return;
     };
+    if !is_active && slot.generation == 0 {
+        return;
+    }
     if slot.dirty_reload {
         slot.dirty_reload = false;
         slot.generation = slot.generation.wrapping_add(1);
-        slot.logs.push_info(
-            "reload",
-            format!("recompiled `{}` (gen {})", slot.spec.widget_id, slot.generation),
-        );
+        if slot.generation > 1 {
+            slot.logs.push_info(
+                "reload",
+                format!("recompiled `{}` (gen {})", slot.spec.widget_id, slot.generation),
+            );
+        }
+        slot.vm = None;
         compile_slot(slot, state.dev_mode, &mut state.compiled_cache);
     }
     slot.dirty_eval = false;
@@ -559,8 +601,12 @@ fn handle_update_telemetry_tick(
             || has_clip
             || perms.iter().any(|p| p == "sys.metrics")
             || (slot.last_refresh_secs <= 2 && perms.iter().any(|p| p == "time"));
-        let cadence = Duration::from_secs(slot.last_refresh_secs.clamp(1, 5))
-            .saturating_sub(Duration::from_millis(120));
+        let cadence = Duration::from_secs(slot.last_refresh_secs.max(1));
+        let cadence = if slot.last_refresh_secs <= 5 {
+            cadence.saturating_sub(Duration::from_millis(120))
+        } else {
+            cadence
+        };
         if wants_live_tel && now.duration_since(slot.last_eval_at) >= cadence {
             ids_to_tick.push(id);
         }
@@ -577,16 +623,17 @@ fn mount_instance(
 ) {
     let logs = HostLogBuffer::new(state.dev_mode);
     let settings_arc = Arc::new(spec.settings.clone());
-    let mut slot = InstanceSlot {
+    let slot = InstanceSlot {
         spec,
         settings_arc,
-        generation: 1,
+        generation: 0,
         last_published_gen: 0,
         wake_seq: 0,
         compiled: None,
+        vm: None,
         compile_errors: Vec::new(),
-        dirty_reload: false,
-        dirty_eval: false,
+        dirty_reload: true,
+        dirty_eval: true,
         logs,
         dev_override: WidgetDevOverride::default(),
         last_tree: None,
@@ -595,25 +642,12 @@ fn mount_instance(
         last_eval_at: Instant::now() - Duration::from_secs(60),
         last_refresh_secs: 60,
     };
-    compile_slot(&mut slot, state.dev_mode, &mut state.compiled_cache);
     let id = slot.spec.instance_id;
-    let is_active = is_instance_active(&state.active_instances, id);
-    let upd = evaluate_slot(
-        id,
-        &mut slot,
-        state.dev_mode,
-        is_active,
-        None,
-        None,
-        &state.telemetry,
-        &state.kv_store,
-        &state.net_service,
-        &mut state.wake_heap,
-        &mut state.next_wake_seq,
-    );
     state.instances.insert(id, slot);
-    if let Some(upd) = upd {
-        batch.push(upd);
+    if state.active_instances.is_none() {
+        state.pending_mounts.push(id);
+    } else if is_instance_active(&state.active_instances, id) {
+        eval_and_push_slot(state, id, None, None, batch);
     }
 }
 
@@ -791,7 +825,7 @@ fn evaluate_slot(
 ) -> Option<WidgetInstanceUpdate> {
     let effective_size = slot.dev_override.size.unwrap_or(slot.spec.size);
     if let Some(compiled) = &slot.compiled {
-        let eval = eval_widget_sandboxed(SandboxEvalRequest {
+        let request = SandboxEvalRequest {
             compiled,
             instance_id,
             generation: slot.generation,
@@ -804,7 +838,8 @@ fn evaluate_slot(
             net_service: Arc::clone(net_service),
             logs: slot.logs.clone(),
             action_slot,
-        });
+        };
+        let eval = eval_with_vm(request, &mut slot.vm);
         slot.last_eval_at = Instant::now();
 
         let mut tree = eval.tree;
@@ -914,5 +949,52 @@ fn evaluate_slot(
             actions: Vec::new(),
             dev_snapshot,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weather_air_waits_for_activation_and_ignores_five_second_ticks() {
+        let mut state = WorkerState::new(
+            Arc::new(SwrNetService::new_headless()),
+            Arc::new(WidgetKvStore::in_memory()),
+            false,
+            Arc::new(|_| {}),
+        );
+        state.active_instances = Some(HashSet::new());
+        let mut batch = Vec::new();
+        let spec = WidgetMountSpec {
+            instance_id: 1,
+            widget_id: "weather_air".into(),
+            script_path: PathBuf::new(),
+            size: WidgetSize::Small,
+            settings: BTreeMap::new(),
+        };
+        mount_instance(&mut state, spec, &mut batch);
+        process_command(&mut state, WidgetCommand::SingleStepTick(1), &mut batch);
+        assert!(state.compiled_cache.is_empty());
+        assert!(batch.is_empty());
+
+        let activate = WidgetCommand::SetActiveInstances(HashSet::from([1]));
+        process_command(&mut state, activate, &mut batch);
+        let slot = &state.instances[&1];
+        assert_eq!(slot.last_refresh_secs, 600);
+        assert_eq!(slot.generation, 1);
+        let first_wake = slot.wake_seq;
+        let tel = Arc::clone(&state.telemetry);
+        for seconds in (5..600).step_by(5) {
+            state.instances.get_mut(&1).unwrap().last_eval_at =
+                Instant::now() - Duration::from_secs(seconds);
+            handle_update_telemetry_tick(&mut state, Arc::clone(&tel), &mut batch);
+            // An unchanged tree can suppress publication even when the VM ran.
+            assert_eq!(state.instances[&1].wake_seq, first_wake);
+        }
+        state.instances.get_mut(&1).unwrap().last_eval_at =
+            Instant::now() - Duration::from_secs(600);
+        handle_update_telemetry_tick(&mut state, tel, &mut batch);
+        assert_ne!(state.instances[&1].wake_seq, first_wake);
     }
 }

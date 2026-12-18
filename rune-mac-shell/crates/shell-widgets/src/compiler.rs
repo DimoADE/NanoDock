@@ -93,7 +93,7 @@ pub fn compile_widget_source(
 
     Ok(CompiledWidget {
         script_name: script_name.to_string(),
-        source_text: source_text.to_string(),
+        source_text: if dev_mode { source_text.to_owned() } else { String::new() },
         unit,
         sources: Arc::new(sources),
         runtime,

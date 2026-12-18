@@ -394,10 +394,10 @@ impl TrayState {
                 requested_visible
                     && !prev.is_some_and(|p| p.is_blank_frame)
                     && prev.and_then(|e| e.icon.as_ref()).is_none()
-                    && !self
+                    && self
                         .proxy_visuals
                         .get(key)
-                        .is_some_and(|v| v.ghost_hold_since_ms.is_some())
+                        .is_none_or(|v| v.ghost_hold_since_ms.is_none())
             }
             Some(TrayIconFrame::Visible(_)) | Some(TrayIconFrame::IntentionalBlank) => false,
         };

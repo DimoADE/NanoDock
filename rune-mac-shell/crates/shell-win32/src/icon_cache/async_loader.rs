@@ -22,8 +22,8 @@ use super::disk_cache::DiskIconCache;
 
 /// Bounded channel capacities for [`AsyncDockIconLoader`] request & completion queues.
 const ICON_LOADER_CHANNEL_CAPACITY: usize = 256;
-/// Upper bound on in-memory LRU straight-alpha icon pixels held by [`AsyncDockIconLoader`] (`24 MiB`).
-const MEM_ICON_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Upper bound on in-memory LRU straight-alpha icon pixels held by [`AsyncDockIconLoader`] (`12 MiB`).
+const MEM_ICON_LRU_MAX_BYTES: usize = 12 * 1024 * 1024;
 /// Short TTL for per-path `fs::metadata` stat cache avoiding repeated `GetFileAttributesExW` calls.
 const STAT_CACHE_TTL: Duration = Duration::from_secs(2);
 const STAT_CACHE_MAX_ENTRIES: usize = 512;

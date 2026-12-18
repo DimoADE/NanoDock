@@ -175,6 +175,14 @@ struct TrackerLoopCtx<'a> {
 }
 
 impl TrackerLoopCtx<'_> {
+    fn poll_interval_ms(&self) -> u32 {
+        if self.tap_active_flag.load(Ordering::Acquire) {
+            TRAY_TAP_ACTIVE_FAST_POLL_MS
+        } else {
+            TRAY_POLL_INTERVAL_MS
+        }
+    }
+
     fn run_periodic_poll(&mut self) {
         let tap_is_active = self.tap_active_flag.load(Ordering::Acquire);
         let eff_heavy = if tap_is_active {
@@ -364,18 +372,14 @@ fn run_tracker_reg_watch_loop(
     reg_key: Key,
     reg_event: OwnedHandle,
 ) {
-    let fast_poll_interval = Duration::from_millis(TRAY_POLL_INTERVAL_MS as u64);
-    let tap_fast_poll_interval = Duration::from_millis(TRAY_TAP_ACTIVE_FAST_POLL_MS as u64);
     let handles = [reg_event.0];
     let mut quit = false;
     let mut deferred_reg_rescan_deadline: Option<Instant> = None;
 
     while !quit && !ctx.stop_flag.load(Ordering::Acquire) {
-        let active_poll_ms = if ctx.tap_active_flag.load(Ordering::Acquire) {
-            TRAY_TAP_ACTIVE_FAST_POLL_MS
-        } else {
-            TRAY_POLL_INTERVAL_MS
-        };
+        let interval = Duration::from_millis(ctx.poll_interval_ms().into());
+        let active_poll_ms = interval.saturating_sub(ctx.last_fast_poll_tick.elapsed())
+            .as_millis().max(1) as u32;
         let wait_timeout_ms = if let Some(deadline) = deferred_reg_rescan_deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
             (rem.as_millis().min(active_poll_ms as u128) as u32).max(1)
@@ -461,11 +465,7 @@ fn run_tracker_reg_watch_loop(
             }
         }
 
-        let eff_fast_interval = if ctx.tap_active_flag.load(Ordering::Acquire) {
-            tap_fast_poll_interval
-        } else {
-            fast_poll_interval
-        };
+        let eff_fast_interval = Duration::from_millis(ctx.poll_interval_ms().into());
         if !quit
             && !ctx.stop_flag.load(Ordering::Acquire)
             && ((wait_res == WAIT_TIMEOUT && deferred_reg_rescan_deadline.is_none())
@@ -476,11 +476,18 @@ fn run_tracker_reg_watch_loop(
     }
 }
 
-fn run_tracker_msg_fallback_loop(ctx: &mut TrackerLoopCtx<'_>) {
+fn run_tracker_msg_fallback_loop(ctx: &mut TrackerLoopCtx<'_>, timer_id: usize) {
     let mut msg = MSG::default();
+    let mut interval = TRAY_POLL_INTERVAL_MS;
     unsafe {
         while !ctx.stop_flag.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool()
         {
+            // A tap status message wakes the loop on both connection and loss.
+            let next = ctx.poll_interval_ms();
+            if timer_id != 0 && next != interval {
+                SetTimer(None, timer_id, next, None);
+                interval = next;
+            }
             if ctx.handle_control_msg(&msg) {
                 continue;
             }
@@ -702,7 +709,7 @@ pub(super) fn run_tray_tracker_thread(
         if let Some((reg_key, reg_event)) = reg_watch {
             run_tracker_reg_watch_loop(&mut loop_ctx, reg_key, reg_event);
         } else {
-            run_tracker_msg_fallback_loop(&mut loop_ctx);
+            run_tracker_msg_fallback_loop(&mut loop_ctx, timer_id);
         }
     }
 

@@ -445,6 +445,20 @@ pub struct FastTelemetrySample {
     pub is_charging: bool,
 }
 
+fn memory_status() -> Option<MEMORYSTATUSEX> {
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut mem) }.ok()?;
+    Some(mem)
+}
+
+/// Reads physical memory load without sampling disk, battery or CPU counters.
+pub fn sample_memory_percent_only() -> Option<u8> {
+    memory_status().map(|mem| mem.dwMemoryLoad.min(100) as u8)
+}
+
 fn sample_power_and_memory() -> (bool, Option<u8>, bool, u32, u64, u64) {
     let mut sps = SYSTEM_POWER_STATUS::default();
     let (has_battery, battery_percent, is_charging) =
@@ -461,12 +475,8 @@ fn sample_power_and_memory() -> (bool, Option<u8>, bool, u32, u64, u64) {
             (false, None, false)
         };
 
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
     let (memory_load_percent, memory_used_mb, memory_total_mb) =
-        if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+        if let Some(mem) = memory_status() {
             let total_mb = mem.ullTotalPhys / (1024 * 1024);
             let avail_mb = mem.ullAvailPhys / (1024 * 1024);
             (mem.dwMemoryLoad, total_mb.saturating_sub(avail_mb), total_mb)

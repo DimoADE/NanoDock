@@ -9,12 +9,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{Result, ShellWin32Error, is_process_shutting_down};
-use crate::dock_store::{atomic_write_json_file, json_escape_str};
+use crate::Result;
+use crate::dock_store::{DebouncedJsonWriter, atomic_write_json_file, json_escape_str};
 
 const FILETIME_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 const BADGE_SEEN_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -523,209 +522,6 @@ pub fn friendly_app_name_from_primary_id(primary_id: &str) -> String {
     }
 }
 
-struct AsyncBadgeWriterInner {
-    pending_json: Option<String>,
-    scheduled_gen: u64,
-    written_gen: u64,
-    deadline: Option<Instant>,
-    flush_requested: bool,
-    shutdown: bool,
-    worker_started: bool,
-    last_error: Option<ShellWin32Error>,
-}
-
-struct AsyncBadgeWriterState {
-    path: PathBuf,
-    debounce: Duration,
-    inner: Mutex<AsyncBadgeWriterInner>,
-    cv: Condvar,
-}
-
-struct AsyncBadgeDiskWriter {
-    state: Arc<AsyncBadgeWriterState>,
-    worker_handle: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl std::fmt::Debug for AsyncBadgeDiskWriter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AsyncBadgeDiskWriter")
-            .field("path", &self.state.path)
-            .field("debounce_ms", &self.state.debounce.as_millis())
-            .finish()
-    }
-}
-
-impl AsyncBadgeDiskWriter {
-    fn new(path: PathBuf, debounce: Duration) -> Self {
-        Self {
-            state: Arc::new(AsyncBadgeWriterState {
-                path,
-                debounce,
-                inner: Mutex::new(AsyncBadgeWriterInner {
-                    pending_json: None,
-                    scheduled_gen: 0,
-                    written_gen: 0,
-                    deadline: None,
-                    flush_requested: false,
-                    shutdown: false,
-                    worker_started: false,
-                    last_error: None,
-                }),
-                cv: Condvar::new(),
-            }),
-            worker_handle: Mutex::new(None),
-        }
-    }
-
-    fn ensure_worker_started_locked(&self, guard: &mut AsyncBadgeWriterInner) {
-        if guard.worker_started || guard.shutdown {
-            return;
-        }
-        let state_clone = Arc::clone(&self.state);
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("shell-win32-badge-seen-writer".into())
-            .spawn(move || run_badge_writer_loop(state_clone))
-        {
-            guard.worker_started = true;
-            if let Ok(mut slot) = self.worker_handle.lock() {
-                *slot = Some(handle);
-            }
-        }
-    }
-
-    fn schedule_write(&self, json: String) {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending_json = Some(json);
-        guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
-        guard.deadline = Some(Instant::now() + self.state.debounce);
-        self.ensure_worker_started_locked(&mut guard);
-        self.state.cv.notify_all();
-    }
-
-    fn flush(&self) -> Result<()> {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let target_gen = guard.scheduled_gen;
-        if guard.pending_json.is_none() && guard.written_gen >= target_gen {
-            return guard.last_error.clone().map_or(Ok(()), Err);
-        }
-        if !guard.worker_started {
-            if let Some(json) = guard.pending_json.take() {
-                guard.deadline = None;
-                drop(guard);
-                let res = atomic_write_json_file(&self.state.path, &json, "badge_seen.json");
-                let mut g = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.written_gen = g.written_gen.max(target_gen);
-                g.last_error = res.as_ref().err().cloned();
-                self.state.cv.notify_all();
-                return res;
-            }
-            return Ok(());
-        }
-        guard.flush_requested = true;
-        self.state.cv.notify_all();
-        while guard.written_gen < target_gen && !guard.shutdown {
-            guard = self.state.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        guard.last_error.clone().map_or(Ok(()), Err)
-    }
-
-    fn save_now(&self, json: String) -> Result<()> {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.worker_started {
-            guard.pending_json = None;
-            guard.deadline = None;
-            guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
-            let target_gen = guard.scheduled_gen;
-            drop(guard);
-            let res = atomic_write_json_file(&self.state.path, &json, "badge_seen.json");
-            let mut g = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.written_gen = g.written_gen.max(target_gen);
-            g.last_error = res.as_ref().err().cloned();
-            return res;
-        }
-        guard.pending_json = Some(json);
-        guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
-        guard.deadline = None;
-        guard.flush_requested = true;
-        let target_gen = guard.scheduled_gen;
-        self.state.cv.notify_all();
-        while guard.written_gen < target_gen && !guard.shutdown {
-            guard = self.state.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        guard.last_error.clone().map_or(Ok(()), Err)
-    }
-}
-
-impl Drop for AsyncBadgeDiskWriter {
-    fn drop(&mut self) {
-        if is_process_shutting_down() {
-            let pending = {
-                let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.shutdown = true;
-                guard.pending_json.take()
-            };
-            if let Some(json) = pending {
-                let _ = atomic_write_json_file(&self.state.path, &json, "badge_seen.json");
-            }
-            return;
-        }
-        {
-            let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.shutdown = true;
-            guard.flush_requested = true;
-            self.state.cv.notify_all();
-        }
-        if let Ok(mut slot) = self.worker_handle.lock()
-            && let Some(handle) = slot.take()
-        {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn run_badge_writer_loop(state: Arc<AsyncBadgeWriterState>) {
-    loop {
-        let (json, target_gen) = {
-            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if guard.pending_json.is_none() {
-                    if guard.shutdown {
-                        return;
-                    }
-                    guard = state.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                if !guard.flush_requested
-                    && !guard.shutdown
-                    && let Some(deadline) = guard.deadline
-                {
-                    let now = Instant::now();
-                    if now < deadline {
-                        let (g, _) = state
-                            .cv
-                            .wait_timeout(guard, deadline - now)
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = g;
-                        continue;
-                    }
-                }
-                let Some(json) = guard.pending_json.take() else {
-                    continue;
-                };
-                let target_gen = guard.scheduled_gen;
-                guard.deadline = None;
-                guard.flush_requested = false;
-                break (json, target_gen);
-            }
-        };
-        let res = atomic_write_json_file(&state.path, &json, "badge_seen.json");
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.written_gen = guard.written_gen.max(target_gen);
-        guard.last_error = res.err();
-        state.cv.notify_all();
-    }
-}
-
 /// Persistent per-app "last viewed" FILETIME watermark store preventing historical toasts from
 /// leaving permanent phantom badges on Dock icons.
 #[derive(Debug, Clone)]
@@ -733,7 +529,7 @@ pub struct BadgeSeenStore {
     path: PathBuf,
     seen_map: HashMap<String, i64>,
     baseline_filetime: i64,
-    writer: Option<Arc<AsyncBadgeDiskWriter>>,
+    writer: Option<Arc<DebouncedJsonWriter>>,
 }
 
 impl Default for BadgeSeenStore {
@@ -792,8 +588,9 @@ impl BadgeSeenStore {
         let writer = if path.as_os_str().is_empty() {
             None
         } else {
-            Some(Arc::new(AsyncBadgeDiskWriter::new(
+            Some(Arc::new(DebouncedJsonWriter::new(
                 path.clone(),
+                "badge_seen.json",
                 BADGE_SEEN_SAVE_DEBOUNCE,
             )))
         };

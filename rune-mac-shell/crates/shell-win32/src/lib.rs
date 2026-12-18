@@ -399,7 +399,7 @@ pub use window_tracker::{
     rect_covers_monitor, rect_covers_monitor_with_tolerance, rect_overlaps_dock_resting_zone,
     rect_spans_workarea_height, register_backdrop_win_event_listener,
     resolve_flash_event_for_snapshot, resolve_shortcut_target_meta,
-    restore_window_preserve_others, sample_fast_cpu_memory_battery, select_next_cycle_window,
+    restore_window_preserve_others, sample_fast_cpu_memory_battery, sample_memory_percent_only, select_next_cycle_window,
     set_screenshot_overlay_active_hint, set_screenshot_overlay_wake_callback,
     set_tray_hover_winevent_watch, set_tray_hover_winevent_watch_with_pids,
     should_accept_winevent_entry, should_dispatch_tray_hover_winevent, squirrel_stub_matches,

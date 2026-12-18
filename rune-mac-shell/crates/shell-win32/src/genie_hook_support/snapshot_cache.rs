@@ -14,7 +14,7 @@ use crate::tray::{decode_png_bytes_wic, encode_bgra_png_wic};
 use super::snapshot::{WindowBgraSnapshot, rgba_to_bgra_opaque};
 
 const DEFAULT_CACHE_MAX_ENTRIES: usize = 16;
-const DEFAULT_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+const DEFAULT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DISK_CACHE_FILES: usize = 32;
 
 struct AsyncDiskPersistInner {

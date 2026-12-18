@@ -128,6 +128,15 @@ impl SysmonSampler {
 
     /// Full L1 sampling pass with differential process rows, hardware counters, and optional tabs.
     pub fn sample_l1(&mut self, opts: SampleOptions) -> SystemSnapshot {
+        self.sample_l1_with_network(opts, true)
+    }
+
+    /// Set `include_network` to false for Governor passes that need neither traffic nor ports.
+    pub fn sample_l1_with_network(
+        &mut self,
+        opts: SampleOptions,
+        include_network: bool,
+    ) -> SystemSnapshot {
         let now = Instant::now();
         let elapsed_secs = self
             .prev_sample_instant
@@ -189,12 +198,16 @@ impl SysmonSampler {
             active_percent: estimate_disk_active_percent(totals.disk_read_bps, totals.disk_write_bps),
             drives,
         };
-        let pid_names: HashMap<u32, String> = if opts.include_ports {
-            processes.iter().map(|p| (p.pid, p.name.clone())).collect()
+        let network = if include_network {
+            let pid_names = if opts.include_ports {
+                processes.iter().map(|p| (p.pid, p.name.clone())).collect()
+            } else {
+                HashMap::new()
+            };
+            self.net_probe.sample(opts.include_ports, &pid_names)
         } else {
-            HashMap::new()
+            crate::model::NetworkMetrics::default()
         };
-        let network = self.net_probe.sample(opts.include_ports, &pid_names);
         let startup_apps = if opts.include_startup {
             query_startup_apps()
         } else {

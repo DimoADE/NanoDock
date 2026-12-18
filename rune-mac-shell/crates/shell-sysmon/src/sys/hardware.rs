@@ -9,8 +9,7 @@ use std::sync::OnceLock;
 use shell_win32::{get_about_pc_summary, nt_query_system_information};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
     PdhOpenQueryW,
 };
 use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
@@ -154,6 +153,7 @@ const THERMAL_PDH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// Permanently caches unsupported systems on first failure to guarantee zero retry overhead.
 pub struct CpuThermalProbe {
     state: ThermalProbeState,
+    buffer: Vec<u8>,
     last_collect: Option<std::time::Instant>,
     cached_celsius: Option<f32>,
 }
@@ -193,6 +193,7 @@ impl CpuThermalProbe {
     pub fn new() -> Self {
         Self {
             state: ThermalProbeState::Uninitialized,
+            buffer: Vec::new(),
             last_collect: None,
             cached_celsius: None,
         }
@@ -215,7 +216,7 @@ impl CpuThermalProbe {
         }
         self.last_collect = Some(now);
         if unsafe { PdhCollectQueryData(query) } == ERROR_SUCCESS.0 {
-            self.cached_celsius = read_thermal_counter_celsius(counter);
+            self.cached_celsius = read_thermal_counter_celsius(counter, &mut self.buffer);
         }
         self.cached_celsius
     }
@@ -244,41 +245,8 @@ fn init_thermal_pdh_query() -> ThermalProbeState {
     ThermalProbeState::Supported { query, counter }
 }
 
-fn read_thermal_counter_celsius(counter: PDH_HCOUNTER) -> Option<f32> {
-    let mut buf_size = 0u32;
-    let mut item_count = 0u32;
-    let first = unsafe {
-        PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_size,
-            &mut item_count,
-            None,
-        )
-    };
-    if first != PDH_MORE_DATA || buf_size == 0 {
-        return None;
-    }
-    let mut raw = vec![0u8; buf_size as usize + 128];
-    let mut actual_size = raw.len() as u32;
-    let second = unsafe {
-        PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut actual_size,
-            &mut item_count,
-            Some(raw.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>()),
-        )
-    };
-    if second != ERROR_SUCCESS.0 || item_count == 0 {
-        return None;
-    }
-    let items = unsafe {
-        std::slice::from_raw_parts(
-            raw.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
-            item_count as usize,
-        )
-    };
+fn read_thermal_counter_celsius(counter: PDH_HCOUNTER, buffer: &mut Vec<u8>) -> Option<f32> {
+    let items = super::thermal::thermal_items(counter, buffer)?;
     let mut hottest: Option<f32> = None;
     for item in items {
         if item.FmtValue.CStatus != 0 {

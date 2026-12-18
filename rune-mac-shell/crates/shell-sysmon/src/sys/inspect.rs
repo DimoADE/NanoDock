@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use shell_win32::{
@@ -114,7 +114,43 @@ struct UnicodeStringHeader {
     buffer: *const u16,
 }
 
-/// Inspects a single process on a dedicated worker thread bounded by `timeout_ms` (clamped 100..=2000ms).
+struct Inspection {
+    pid: u32,
+    data: Arc<Mutex<ProcessInspectorData>>,
+    cancelled: Arc<AtomicBool>,
+    done: mpsc::Sender<()>,
+}
+
+/// At most one slow OS call and one queued request, even after caller timeouts.
+fn submit_inspection(job: Inspection) -> bool {
+    static WORKER: OnceLock<Mutex<Option<mpsc::SyncSender<Inspection>>>> = OnceLock::new();
+    let mut worker = WORKER.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    let job = if let Some(tx) = worker.as_ref() {
+        match tx.try_send(job) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(_)) => return false,
+            Err(mpsc::TrySendError::Disconnected(job)) => job,
+        }
+    } else {
+        job
+    };
+    let (tx, rx) = mpsc::sync_channel::<Inspection>(1);
+    let started = std::thread::Builder::new()
+        .name("sysmon-inspect".into())
+        .spawn(move || {
+            for request in rx {
+                collect_process_inspection_into(request.pid, &request.data, &request.cancelled);
+                let _ = request.done.send(());
+            }
+        });
+    if started.is_err() || tx.try_send(job).is_err() {
+        return false;
+    }
+    *worker = Some(tx);
+    true
+}
+
+/// Inspects a single process on a shared worker with a timeout clamped to 100..=2000ms.
 /// Never blocks the caller beyond `timeout_ms`; completed fast tabs are preserved even if a slow
 /// tab (such as handle table or WCT) hits the timeout budget.
 pub fn inspect_process(
@@ -129,20 +165,16 @@ pub fn inspect_process(
         creation_time_100ns,
         started,
     )));
-    let worker_shared = Arc::clone(&shared);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let worker_cancelled = Arc::clone(&cancelled);
     let (tx, rx) = mpsc::channel();
-
-    let spawn_res = std::thread::Builder::new()
-        .name(format!("sysmon-inspect-{pid}"))
-        .spawn(move || {
-            collect_process_inspection_into(pid, &worker_shared, &worker_cancelled);
-            let _ = tx.send(());
-        });
-
-    if spawn_res.is_ok()
-        && rx.recv_timeout(Duration::from_millis(clamped_ms)).is_err()
+    let submitted = submit_inspection(Inspection {
+        pid,
+        data: Arc::clone(&shared),
+        cancelled: Arc::clone(&cancelled),
+        done: tx,
+    });
+    let remaining = Duration::from_millis(clamped_ms).saturating_sub(started.elapsed());
+    if !submitted || rx.recv_timeout(remaining).is_err()
     {
         cancelled.store(true, Ordering::Release);
     }
@@ -600,8 +632,19 @@ fn query_handles_single_process(pid: u32, cancelled: &AtomicBool) -> Option<Vec<
 
 fn query_handles_global_fallback(pid: u32, cancelled: &AtomicBool) -> InspectorField<Vec<HandleInfo>> {
     let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let result = read_global_handles(pid, cancelled, &mut buf);
+    buf.clear();
+    buf.shrink_to(0);
+    result
+}
+
+fn read_global_handles(
+    pid: u32,
+    cancelled: &AtomicBool,
+    buf: &mut Vec<u8>,
+) -> InspectorField<Vec<HandleInfo>> {
     let Ok(written) =
-        nt_query_system_information(SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS, &mut buf)
+        nt_query_system_information(SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS, buf)
     else {
         return InspectorField::AccessDenied;
     };

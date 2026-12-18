@@ -48,6 +48,11 @@ pub struct SandboxEvalRequest<'a> {
 /// Evaluates `on_action(ctx, slot_id)` (when `action_slot` is `Some`) followed by `render(ctx)`
 /// inside strict instruction budget (`250k`) + heap allocation (`4 MiB`) bounds.
 pub fn eval_widget_sandboxed(req: SandboxEvalRequest<'_>) -> SandboxEvalResult {
+    eval_with_vm(req, &mut None)
+}
+
+/// Each worker slot owns its VM. Rebuild it on a unit change or after a trap.
+pub(crate) fn eval_with_vm(req: SandboxEvalRequest<'_>, cached: &mut Option<Vm>) -> SandboxEvalResult {
     let start = Instant::now();
     let actions_out = Arc::new(Mutex::new(Vec::new()));
     let locale = req.telemetry.locale.clone();
@@ -74,7 +79,14 @@ pub fn eval_widget_sandboxed(req: SandboxEvalRequest<'_>) -> SandboxEvalResult {
         if req.stress_once == Some(WidgetStressKind::InfiniteLoopBudget) {
             trigger_budget_stress_trap(req.compiled)
         } else {
-            execute_widget_entry(
+            if cached.as_ref().is_some_and(|vm| !Arc::ptr_eq(vm.unit(), &req.compiled.unit)) {
+                *cached = None;
+            }
+            let vm = cached.get_or_insert_with(|| {
+                Vm::new(Arc::clone(&req.compiled.runtime), Arc::clone(&req.compiled.unit))
+            });
+            let result = execute_widget_entry(
+                vm,
                 req.compiled,
                 req.size,
                 req.instance_id,
@@ -83,7 +95,13 @@ pub fn eval_widget_sandboxed(req: SandboxEvalRequest<'_>) -> SandboxEvalResult {
                 dark_mode,
                 reduce_transparency,
                 req.action_slot,
-            )
+            );
+            if result.is_ok() {
+                vm.clear();
+            } else {
+                *cached = None;
+            }
+            result
         }
     };
 
@@ -141,6 +159,7 @@ pub fn eval_widget_sandboxed(req: SandboxEvalRequest<'_>) -> SandboxEvalResult {
 
 #[allow(clippy::too_many_arguments)]
 fn execute_widget_entry(
+    vm: &mut Vm,
     compiled: &CompiledWidget,
     size: WidgetSize,
     instance_id: u64,
@@ -175,12 +194,11 @@ fn execute_widget_entry(
     let outcome = budget::with(
         WIDGET_OP_BUDGET,
         limit::with(WIDGET_HEAP_LIMIT_BYTES, || {
-            let mut vm = Vm::new(Arc::clone(&compiled.runtime), Arc::clone(&compiled.unit));
             if let Some(slot_id) = action_slot
                 && let Some(action_ctx) = ctx_action
             {
                 let res = run_vm_call(
-                    &mut vm,
+                    vm,
                     &["on_action"],
                     (action_ctx, slot_id.to_string()),
                     &compiled.sources,
@@ -190,7 +208,7 @@ fn execute_widget_entry(
                     return res;
                 }
             }
-            let res = run_vm_call(&mut vm, &["render"], (ctx_render,), &compiled.sources);
+            let res = run_vm_call(vm, &["render"], (ctx_render,), &compiled.sources);
             heap_used = WIDGET_HEAP_LIMIT_BYTES.saturating_sub(limit::get());
             res
         }),

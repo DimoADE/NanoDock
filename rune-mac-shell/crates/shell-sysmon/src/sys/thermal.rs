@@ -8,6 +8,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use shell_win32::{OwnedHandle, OwnedLibrary};
@@ -115,6 +116,7 @@ enum AcpiPdhState {
 
 struct AcpiThermalBackend {
     state: AcpiPdhState,
+    buffer: Vec<u8>,
 }
 
 // SAFETY: `AcpiThermalBackend` is exclusively owned and accessed via `&mut self`.
@@ -136,12 +138,13 @@ impl AcpiThermalBackend {
     fn new() -> Self {
         Self {
             state: AcpiPdhState::Uninitialized,
+            buffer: Vec::new(),
         }
     }
 
     fn sample(&mut self) -> Option<f32> {
         if matches!(self.state, AcpiPdhState::Uninitialized) {
-            self.state = init_acpi_pdh();
+            self.state = init_acpi_pdh(&mut self.buffer);
         }
         let AcpiPdhState::Supported { query, counter } = self.state else {
             return None;
@@ -149,11 +152,11 @@ impl AcpiThermalBackend {
         if unsafe { PdhCollectQueryData(query) } != ERROR_SUCCESS.0 {
             return None;
         }
-        read_pdh_thermal_max(counter)
+        read_pdh_thermal_max(counter, &mut self.buffer)
     }
 }
 
-fn init_acpi_pdh() -> AcpiPdhState {
+fn init_acpi_pdh(buffer: &mut Vec<u8>) -> AcpiPdhState {
     let paths: [PCWSTR; 2] = [
         w!(r"\Thermal Zone Information(*)\High Precision Temperature"),
         w!(r"\Thermal Zone Information(*)\Temperature"),
@@ -167,7 +170,7 @@ fn init_acpi_pdh() -> AcpiPdhState {
         let added = unsafe { PdhAddEnglishCounterW(query, path, 0, &mut counter) };
         if added == ERROR_SUCCESS.0
             && unsafe { PdhCollectQueryData(query) } == ERROR_SUCCESS.0
-            && read_pdh_thermal_max(counter).is_some()
+            && read_pdh_thermal_max(counter, buffer).is_some()
         {
             return AcpiPdhState::Supported { query, counter };
         }
@@ -178,7 +181,10 @@ fn init_acpi_pdh() -> AcpiPdhState {
     AcpiPdhState::Unsupported
 }
 
-fn read_pdh_thermal_max(counter: PDH_HCOUNTER) -> Option<f32> {
+pub(super) fn thermal_items(
+    counter: PDH_HCOUNTER,
+    raw: &mut Vec<u8>,
+) -> Option<&[PDH_FMT_COUNTERVALUE_ITEM_W]> {
     let mut buf_size = 0u32;
     let mut item_count = 0u32;
     let first = unsafe {
@@ -193,7 +199,11 @@ fn read_pdh_thermal_max(counter: PDH_HCOUNTER) -> Option<f32> {
     if first != PDH_MORE_DATA || buf_size == 0 || buf_size > 1_048_576 {
         return None;
     }
-    let mut raw = vec![0u8; buf_size as usize + 128];
+    // Reserve alignment padding even on allocators with byte-aligned u8 storage.
+    let alignment = std::mem::align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    raw.resize(buf_size as usize + 128 + alignment, 0);
+    let offset = raw.as_ptr().align_offset(alignment);
+    let raw = &mut raw[offset..];
     let mut actual_size = raw.len() as u32;
     let second = unsafe {
         PdhGetFormattedCounterArrayW(
@@ -207,14 +217,16 @@ fn read_pdh_thermal_max(counter: PDH_HCOUNTER) -> Option<f32> {
     if second != ERROR_SUCCESS.0 || item_count == 0 {
         return None;
     }
-    let max_items = actual_size as usize / size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-    let count = (item_count as usize).min(max_items);
-    let items = unsafe {
-        std::slice::from_raw_parts(
-            raw.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
-            count,
-        )
-    };
+    let count = item_count as usize;
+    if count > raw.len().min(actual_size as usize) / size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>() {
+        return None;
+    }
+    // SAFETY: PDH initialized count aligned entries in this buffer on success.
+    Some(unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), count) })
+}
+
+fn read_pdh_thermal_max(counter: PDH_HCOUNTER, buffer: &mut Vec<u8>) -> Option<f32> {
+    let items = thermal_items(counter, buffer)?;
     let mut hottest: Option<f32> = None;
     for item in items {
         if item.FmtValue.CStatus > 1 {
@@ -243,7 +255,7 @@ struct NvmlRuntime {
     devices: Vec<*mut c_void>,
 }
 
-// SAFETY: NVML device handles are opaque driver tokens safe to query from one owning thread.
+// SAFETY: NVML permits cross-thread calls. The shared mutex serializes access to its handles.
 unsafe impl Send for NvmlRuntime {}
 
 impl Drop for NvmlRuntime {
@@ -255,14 +267,15 @@ impl Drop for NvmlRuntime {
 }
 
 enum NvmlState {
-    Uninitialized,
     Supported(NvmlRuntime),
     Unsupported,
 }
 
-/// Persistent unprivileged NVIDIA NVML GPU temperature probe (`nvml.dll`).
+static NVML: OnceLock<Mutex<NvmlState>> = OnceLock::new();
+
+/// Lightweight handle to the process-wide NVIDIA driver session.
 pub struct NvmlThermalProbe {
-    state: NvmlState,
+    runtime: &'static OnceLock<Mutex<NvmlState>>,
 }
 
 impl Default for NvmlThermalProbe {
@@ -273,16 +286,13 @@ impl Default for NvmlThermalProbe {
 
 impl NvmlThermalProbe {
     pub fn new() -> Self {
-        Self {
-            state: NvmlState::Uninitialized,
-        }
+        Self { runtime: &NVML }
     }
 
     pub fn sample_celsius(&mut self) -> Option<f32> {
-        if matches!(self.state, NvmlState::Uninitialized) {
-            self.state = init_nvml_runtime();
-        }
-        let NvmlState::Supported(ref nvml) = self.state else {
+        let state = self.runtime.get_or_init(|| Mutex::new(init_nvml_runtime()));
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let NvmlState::Supported(nvml) = &*guard else {
             return None;
         };
         let mut hottest: Option<f32> = None;
@@ -385,67 +395,43 @@ fn init_nvml_runtime() -> NvmlState {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DriveTempCap {
-    Unknown,
-    DeviceProp,
-    AdapterProp,
-    Unsupported,
-}
+const STORAGE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
+#[derive(Default)]
 struct StorageThermalBackend {
-    caps: [DriveTempCap; MAX_STORAGE_DRIVES as usize],
+    drives: Vec<(u32, STORAGE_PROPERTY_ID)>,
+    last_poll: Option<Instant>,
+    cached: Option<f32>,
 }
 
 impl StorageThermalBackend {
-    fn new() -> Self {
-        Self {
-            caps: [DriveTempCap::Unknown; MAX_STORAGE_DRIVES as usize],
-        }
-    }
-
     fn sample(&mut self) -> Option<f32> {
-        let mut hottest: Option<f32> = None;
-        for idx in 0..MAX_STORAGE_DRIVES {
-            let slot = idx as usize;
-            let cap = self.caps[slot];
-            if cap == DriveTempCap::Unsupported {
-                continue;
-            }
-            let Some(handle) = open_physical_drive_metadata(idx) else {
-                self.caps[slot] = DriveTempCap::Unsupported;
-                continue;
-            };
-            let sampled = match cap {
-                DriveTempCap::DeviceProp => {
-                    query_storage_temp_prop(&handle, StorageDeviceTemperatureProperty)
-                }
-                DriveTempCap::AdapterProp => {
-                    query_storage_temp_prop(&handle, StorageAdapterTemperatureProperty)
-                }
-                DriveTempCap::Unknown => {
-                    if let Some(c) =
-                        query_storage_temp_prop(&handle, StorageDeviceTemperatureProperty)
-                    {
-                        self.caps[slot] = DriveTempCap::DeviceProp;
-                        Some(c)
-                    } else if let Some(c) =
-                        query_storage_temp_prop(&handle, StorageAdapterTemperatureProperty)
-                    {
-                        self.caps[slot] = DriveTempCap::AdapterProp;
-                        Some(c)
-                    } else {
-                        self.caps[slot] = DriveTempCap::Unsupported;
-                        None
-                    }
-                }
-                DriveTempCap::Unsupported => None,
-            };
-            if let Some(c) = sampled {
-                hottest = Some(hottest.map_or(c, |prev| prev.max(c)));
-            }
+        let now = Instant::now();
+        if self.last_poll.is_some_and(|t| now.duration_since(t) < STORAGE_POLL_INTERVAL) {
+            return self.cached;
         }
-        hottest
+        let discover = self.last_poll.is_none();
+        self.last_poll = Some(now);
+        self.cached = if discover {
+            (0..MAX_STORAGE_DRIVES)
+                .filter_map(|idx| {
+                    let handle = open_physical_drive_metadata(idx)?;
+                    for prop in [StorageDeviceTemperatureProperty, StorageAdapterTemperatureProperty] {
+                        if let Some(c) = query_storage_temp_prop(&handle, prop) {
+                            self.drives.push((idx, prop));
+                            return Some(c);
+                        }
+                    }
+                    None
+                })
+                .reduce(f32::max)
+        } else {
+            self.drives.iter().filter_map(|&(idx, prop)| {
+                let handle = open_physical_drive_metadata(idx)?;
+                query_storage_temp_prop(&handle, prop)
+            }).reduce(f32::max)
+        };
+        self.cached
     }
 }
 
@@ -521,7 +507,7 @@ impl SystemThermalProbe {
         Self {
             acpi: AcpiThermalBackend::new(),
             nvml: NvmlThermalProbe::new(),
-            storage: StorageThermalBackend::new(),
+            storage: StorageThermalBackend::default(),
             last_sample: None,
             cached: None,
         }

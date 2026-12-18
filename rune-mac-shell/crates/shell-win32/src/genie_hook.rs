@@ -21,18 +21,23 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CHILDID_SELF, CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_MINIMIZESTART,
-    GA_ROOT, GetAncestor, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HHOOK, HOOKPROC,
-    HTMINBUTTON, IsIconic, IsWindow, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
+    GA_ROOT, GWL_STYLE, GetAncestor, GetMessageW, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, HHOOK, HOOKPROC,
+    HTMINBUTTON, IsIconic, IsWindow, IsZoomed, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
     PostThreadMessageW, SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_SETANIMATION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetWindowsHookExW,
     SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
     WINEVENT_OUTOFCONTEXT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_NCHITTEST, WM_QUIT, WindowFromPoint,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_QUIT, WS_CAPTION, WindowFromPoint,
 };
 
 #[cfg(test)]
@@ -238,6 +243,42 @@ unsafe extern "system" fn genie_minimize_winevent_proc(
 }
 
 fn query_nchittest_at(hwnd: HWND, x: i32, y: i32) -> Option<isize> {
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let band = (64 * dpi / 96) as i32;
+    if x < rc.left || x >= rc.right || y < rc.top || y >= rc.bottom || y >= rc.top.saturating_add(band) {
+        return None;
+    }
+    // Fullscreen and borderless windows lack the standard caption frame.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    if style & WS_CAPTION.0 != WS_CAPTION.0 {
+        return None;
+    }
+
+    // Browsers can retain WS_CAPTION in F11 mode. Reuse the tracker's
+    // maximized-window exclusion before sending a synchronous message.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        let screen = info.rcMonitor;
+        let bounds = (rc.left, rc.top, rc.right, rc.bottom);
+        if crate::window_tracker::is_true_fullscreen_window_on_monitor(
+            false,
+            bounds,
+            Some(bounds),
+            (screen.left, screen.top, screen.right, screen.bottom),
+            info.rcWork.top,
+            0,
+            unsafe { IsZoomed(hwnd) }.as_bool(),
+            style,
+        ) {
+            return None;
+        }
+    }
     let packed_lparam = (((y as i16 as u16 as u32) << 16) | (x as i16 as u16 as u32)) as isize;
     let mut hit_res: usize = 0;
     let res = unsafe {
@@ -295,14 +336,6 @@ fn is_eligible_min_button_target(x: i32, y: i32, self_pid: u32) -> Option<HWND> 
     if !is_eligible_root_window(root, self_pid) {
         return None;
     }
-    let mut rc = RECT::default();
-    if unsafe { GetWindowRect(root, &mut rc) }.is_ok() {
-        let height = (rc.bottom - rc.top).max(0);
-        let caption_band_max_y = rc.top.saturating_add((height / 3).max(96));
-        if x < rc.left || x >= rc.right || y < rc.top.saturating_sub(8) || y > caption_band_max_y {
-            return None;
-        }
-    }
     if query_nchittest_at(root, x, y) == Some(HTMINBUTTON as isize) {
         Some(root)
     } else {
@@ -334,9 +367,8 @@ impl GenieHookWorkerOps for Win32GenieHookWorkerOps {
 
     fn is_min_button_or_iconic(&mut self, hwnd: isize, x: i32, y: i32) -> bool {
         let root = HWND(hwnd as *mut c_void);
-        let still_min_btn = query_nchittest_at(root, x, y) == Some(HTMINBUTTON as isize);
-        let already_iconic = unsafe { IsIconic(root) }.as_bool();
-        still_min_btn || already_iconic
+        unsafe { IsIconic(root) }.as_bool()
+            || query_nchittest_at(root, x, y) == Some(HTMINBUTTON as isize)
     }
 
     fn is_eligible_root(&mut self, hwnd: isize) -> bool {
@@ -638,6 +670,7 @@ fn spawn_genie_pump_thread(
                     0,
                 )
             });
+            // Managed in-process app windows also use Genie (see is_own_app_window).
             let win_hook = unsafe {
                 SetWinEventHook(
                     EVENT_SYSTEM_MINIMIZESTART,

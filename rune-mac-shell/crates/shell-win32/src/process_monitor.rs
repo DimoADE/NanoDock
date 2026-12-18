@@ -403,6 +403,19 @@ fn run_shard_loop(
             }
         }
 
+        if active.is_empty() {
+            let Some(inner) = inner_weak.upgrade() else {
+                break;
+            };
+            // Registration and retirement share this lock. An Add queued after
+            // draining the inbox must keep the shard alive for the next pass.
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shards.get(&shard_id).is_none_or(|slot| slot.tracked_pids.is_empty()) {
+                guard.shards.remove(&shard_id);
+                break;
+            }
+        }
+
         wait_handles.clear();
         wait_handles.push(wake_event.raw());
         for (_, h) in &active {
@@ -561,6 +574,13 @@ mod tests {
         assert!(monitor.unwatch_pid(pid));
         assert!(!monitor.is_watching(pid));
         assert_eq!(monitor.watched_count(), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while monitor.shard_count() != 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(monitor.shard_count(), 0);
+        assert!(monitor.watch_pid(pid));
+        assert!(monitor.unwatch_pid(pid));
 
         let _ = child.kill();
         let _ = child.wait();

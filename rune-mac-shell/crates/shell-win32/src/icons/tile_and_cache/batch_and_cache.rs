@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 use super::super::extract::extract_icon_for_app;
 use super::super::normalize::{
@@ -94,11 +94,60 @@ pub fn normalize_icons_batch_parallel(
         .collect()
 }
 
-/// Thread-safe cache of premultiplied RGBA8 icons keyed by `app_id`.
+const ICON_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Default)]
+struct IconEntries {
+    entries: HashMap<Arc<str>, (u64, Arc<IconRgba>)>,
+    order: BTreeMap<u64, Arc<str>>,
+    clock: u64,
+    bytes: usize,
+}
+
+impl IconEntries {
+    fn get(&mut self, id: &str) -> Option<Arc<IconRgba>> {
+        let (tick, icon) = self.entries.get_mut(id)?;
+        let key = self.order.remove(tick)?;
+        self.clock = self.clock.wrapping_add(1);
+        *tick = self.clock;
+        self.order.insert(*tick, key);
+        Some(Arc::clone(icon))
+    }
+
+    fn remove(&mut self, id: &str) {
+        if let Some((tick, icon)) = self.entries.remove(id) {
+            self.order.remove(&tick);
+            self.bytes -= icon.pixels.capacity();
+        }
+    }
+
+    fn insert(&mut self, id: String, icon: Arc<IconRgba>) {
+        self.remove(&id);
+        let bytes = icon.pixels.capacity();
+        if bytes == 0 || bytes > ICON_CACHE_MAX_BYTES {
+            return;
+        }
+        while self.bytes + bytes > ICON_CACHE_MAX_BYTES {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, evicted)) = self.entries.remove(&oldest) {
+                self.bytes -= evicted.pixels.capacity();
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let key: Arc<str> = id.into();
+        self.order.insert(self.clock, Arc::clone(&key));
+        self.entries.insert(key, (self.clock, icon));
+        self.bytes += bytes;
+    }
+}
+
+/// Thread-safe LRU of premultiplied RGBA8 icons with a 12 MiB pixel budget.
 #[derive(Clone)]
 pub struct IconCache {
     icon_size: u32,
-    entries: Arc<RwLock<HashMap<String, Arc<IconRgba>>>>,
+    entries: Arc<Mutex<IconEntries>>,
 }
 
 impl Default for IconCache {
@@ -112,7 +161,7 @@ impl IconCache {
     pub fn new(icon_size: u32) -> Self {
         Self {
             icon_size: icon_size.max(16),
-            entries: Arc::new(RwLock::new(HashMap::new())),
+            entries: Arc::default(),
         }
     }
 
@@ -124,10 +173,9 @@ impl IconCache {
     /// Looks up a cached icon by `app_id`.
     pub fn get(&self, app_id: &str) -> Option<Arc<IconRgba>> {
         self.entries
-            .read()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(app_id)
-            .cloned()
     }
 
     /// Returns the cached icon for `entry.app_id`, or extracts and caches it on miss.
@@ -143,7 +191,7 @@ impl IconCache {
     pub fn insert(&self, app_id: impl Into<String>, icon: IconRgba) -> Arc<IconRgba> {
         let arc = Arc::new(icon);
         self.entries
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(app_id.into(), Arc::clone(&arc));
         arc
@@ -152,24 +200,22 @@ impl IconCache {
     /// Removes a single entry from the cache.
     pub fn invalidate(&self, app_id: &str) {
         self.entries
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(app_id);
     }
 
     /// Clears all cached icons.
     pub fn clear(&self) {
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = IconEntries::default();
     }
 
     /// Returns the number of cached icons.
     pub fn len(&self) -> usize {
         self.entries
-            .read()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .len()
     }
 
@@ -177,4 +223,25 @@ impl IconCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+#[cfg(test)]
+#[test]
+fn icon_cache_evicts_cold_pixels_and_removes_oversized_replacements() {
+    let cache = IconCache::default();
+    let icon = |side: u32| IconRgba {
+        width: side,
+        height: side,
+        pixels: vec![0; side as usize * side as usize * 4],
+    };
+    for key in ["a", "b", "c"] {
+        cache.insert(key, icon(1024));
+    }
+    let held = cache.get("a").unwrap();
+    cache.insert("d", icon(1024));
+    assert!(cache.get("b").is_none());
+    assert!(Arc::ptr_eq(&held, &cache.get("a").unwrap()));
+    cache.insert("a", icon(1800));
+    assert!(cache.get("a").is_none());
+    assert_eq!(cache.len(), 2);
 }

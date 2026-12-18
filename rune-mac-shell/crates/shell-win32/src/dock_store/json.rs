@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 use windows::core::HSTRING;
@@ -45,6 +47,117 @@ pub(crate) fn atomic_write_json_file(path: &Path, json: &str, fallback_name: &st
     }
 
     Ok(())
+}
+
+#[derive(Debug, Default)]
+struct PendingWrite {
+    json: Option<String>,
+    deadline: Option<Instant>,
+    running: bool,
+    scheduled: u64,
+    written: u64,
+    last_error: Option<ShellWin32Error>,
+}
+
+#[derive(Debug)]
+struct WriterState {
+    path: PathBuf,
+    fallback_name: &'static str,
+    pending: Mutex<PendingWrite>,
+    changed: Condvar,
+}
+
+/// One pool task per burst. Transitions to idle under the same lock as enqueue.
+#[derive(Debug)]
+pub(crate) struct DebouncedJsonWriter {
+    state: Arc<WriterState>,
+    debounce: Duration,
+}
+
+impl DebouncedJsonWriter {
+    pub(crate) fn new(path: PathBuf, fallback_name: &'static str, debounce: Duration) -> Self {
+        Self {
+            state: Arc::new(WriterState {
+                path,
+                fallback_name,
+                pending: Mutex::default(),
+                changed: Condvar::new(),
+            }),
+            debounce,
+        }
+    }
+
+    pub(crate) fn schedule_write(&self, json: String) {
+        let mut pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // A flush already waiting on this batch must not be postponed by later writes.
+        if pending.json.is_none() || pending.deadline.is_some() {
+            pending.deadline = Some(Instant::now() + self.debounce);
+        }
+        pending.json = Some(json);
+        pending.scheduled += 1;
+        if !pending.running {
+            pending.running = true;
+            drop(pending);
+            let state = Arc::clone(&self.state);
+            windows_threading::submit(move || state.drain());
+        }
+    }
+
+    pub(crate) fn save_now(&self, json: String) -> Result<()> {
+        self.schedule_write(json);
+        self.flush()
+    }
+
+    pub(crate) fn flush(&self) -> Result<()> {
+        let mut pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let target = pending.scheduled;
+        pending.deadline = None;
+        self.state.changed.notify_all();
+        while pending.written < target {
+            pending = self.state.changed.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+        pending.last_error.clone().map_or(Ok(()), Err)
+    }
+}
+
+impl WriterState {
+    fn drain(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while pending.json.is_some() {
+            if let Some(deadline) = pending.deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    (pending, _) = self.changed.wait_timeout(pending, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+            }
+            let json = pending.json.take().expect("pending payload");
+            let generation = pending.scheduled;
+            drop(pending);
+            let result = atomic_write_json_file(&self.path, &json, self.fallback_name);
+            pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.written = generation;
+            pending.last_error = result.err();
+            self.changed.notify_all();
+        }
+        pending.running = false;
+    }
+}
+
+impl Drop for DebouncedJsonWriter {
+    fn drop(&mut self) {
+        if crate::is_process_shutting_down() {
+            // Windows may already have stopped pool threads during process teardown.
+            if let Ok(mut pending) = self.state.pending.try_lock()
+                && let Some(json) = pending.json.take()
+            {
+                let _ = atomic_write_json_file(&self.state.path, &json, self.state.fallback_name);
+            }
+        } else {
+            let _ = self.flush();
+        }
+    }
 }
 
 pub(crate) fn json_escape_str(s: &str, out: &mut String) {

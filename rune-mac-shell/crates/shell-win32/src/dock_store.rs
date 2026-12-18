@@ -33,7 +33,7 @@ mod tests;
 pub use icon_overrides::{
     IconOverrideStore, decode_icon_overrides_json, encode_icon_overrides_json,
 };
-pub(crate) use json::{atomic_write_json_file, json_escape_str};
+pub(crate) use json::{DebouncedJsonWriter, atomic_write_json_file, json_escape_str};
 pub use pins::{PinStore, decode_pins_json, encode_pins_json};
 pub use recents::{
     APPS_LAUNCHER_APP_ID, AppsRecentRecord, AppsRecentStore, MAX_APPS_LAUNCHER_RECENTS,

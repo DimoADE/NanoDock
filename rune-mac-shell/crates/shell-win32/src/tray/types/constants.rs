@@ -58,12 +58,12 @@ pub(in crate::tray) const WM_TRAY_PROCESS_EXITED: u32 = WM_USER + 0x317;
 /// Posted by the targeted `EVENT_OBJECT_DESTROY` WinEvent hook only when an exact known tray
 /// owner `HWND` is destroyed (never on unrelated top-level windows).
 pub(in crate::tray) const WM_TRAY_OWNER_DESTROYED: u32 = WM_USER + 0x318;
-/// Relaxed fast-tick interval (`1000 ms`) while `tray_tap.dll` is actively pushing real-time
+/// Relaxed fast-tick interval (`5 s`) while `tray_tap.dll` is actively pushing real-time
 /// `Shell_NotifyIconW` updates (still advances Ghost Hold & blink idle timers without 8.3 Hz scans).
-pub(in crate::tray) const TRAY_TAP_ACTIVE_FAST_POLL_MS: u32 = 1_000;
-/// Relaxed heavy `NotifyIconSettings` liveness sweep cadence (`10 s`) while `tray_tap.dll` is
+pub(in crate::tray) const TRAY_TAP_ACTIVE_FAST_POLL_MS: u32 = 5_000;
+/// Relaxed heavy `NotifyIconSettings` liveness sweep cadence (`30 s`) while `tray_tap.dll` is
 /// active (`RegNotifyChangeKeyValue` still triggers immediate event-driven refreshes).
-pub(in crate::tray) const TRAY_TAP_ACTIVE_HEAVY_LIVENESS_MS: u64 = 10_000;
+pub(in crate::tray) const TRAY_TAP_ACTIVE_HEAVY_LIVENESS_MS: u64 = 30_000;
 
 /// 64-bit pixel hash sentinel representing an intentional transparent blink-off or ghost-held
 /// blank frame (`0` never collides with any visible frame hash).

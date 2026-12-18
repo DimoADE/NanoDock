@@ -35,8 +35,8 @@ use crate::{ComGuard, is_process_shutting_down};
 use super::cache_key::IconCacheKey;
 use super::disk_cache::DiskIconCache;
 
-/// Default hard memory cap for the in-memory thumbnail & file-icon LRU cache (`64 MiB`).
-pub const DEFAULT_THUMBNAIL_LRU_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Default hard memory cap for the in-memory thumbnail & file-icon LRU cache (`20 MiB`).
+pub const DEFAULT_THUMBNAIL_LRU_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum number of concurrent background decoding workers.
 pub const MAX_THUMBNAIL_WORKERS: usize = 2;
 /// Maximum number of queued background requests awaiting a worker slot.
