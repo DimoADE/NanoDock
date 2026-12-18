@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo};
 use windows_core::IInspectable;
 
-use super::super::d3d11::{create_bgra_d3d11_device, wrap_d3d11_as_winrt_device};
+use super::super::d3d11::shared_bgra_d3d11_device;
 use super::super::frame::AcquiredWgcFrame;
 use super::Target;
 use super::composite::run_persistent_window_compositor;
@@ -24,9 +24,14 @@ use super::crop::same_capture_session;
 use super::source::{OpenedSource, Source};
 
 pub(super) const MOTION_TAIL: Duration = Duration::from_millis(260);
-pub(super) const ACTIVE_CONTENT_TAIL: Duration = Duration::from_millis(150);
+/// Must stay strictly below the idle cadence (`Idle20` = 50ms) so a single idle-cadence change
+/// cannot self-sustain `Active60`: with 45ms, an idle frame arrives after the tail expires and
+/// drops the stream back down, while a genuinely 60 FPS-changing target keeps refreshing it.
+pub(super) const ACTIVE_CONTENT_TAIL: Duration = Duration::from_millis(45);
 pub(super) const WINDOW_DRAG_POLL_INTERVAL: Duration = Duration::from_millis(8);
-pub(super) const WINDOW_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// WinEvents (`ZOrderOrVisibility` / `WindowMoved`) already nudge the compositor immediately on
+/// Z-order and geometry changes, so the full Z-order walk only needs a slow safety-net cadence.
+pub(super) const WINDOW_RECHECK_INTERVAL: Duration = Duration::from_millis(2000);
 pub(super) const MAX_DRAIN_FRAMES: usize = 8;
 
 pub(super) enum StreamExit {
@@ -62,16 +67,24 @@ impl Drop for Session {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RateMode {
-    Idle30,
+    /// Warm/inactive pooled WGC sessions: ~15 FPS so idle sessions consume negligible DWM work.
+    Idle15,
+    /// Active-but-static idle cadence: 20 FPS.
+    Idle20,
+    /// Content inside the capture rect is actively changing: 60 FPS.
     Active60,
+    /// Active drag / motion: uncapped, follows DWM VSync natively.
     Realtime,
 }
 
 impl RateMode {
     pub(super) fn min_interval(self) -> TimeSpan {
         match self {
-            Self::Idle30 => TimeSpan {
-                Duration: 10_000_000 / 30,
+            Self::Idle15 => TimeSpan {
+                Duration: 10_000_000 / 15,
+            },
+            Self::Idle20 => TimeSpan {
+                Duration: 10_000_000 / 20,
             },
             Self::Active60 => TimeSpan {
                 Duration: 10_000_000 / 60,
@@ -85,7 +98,8 @@ impl RateMode {
     /// early never sleeps across a VSync boundary. Disabled completely during active drags.
     fn software_guard(self) -> Option<Duration> {
         match self {
-            Self::Idle30 => Some(Duration::from_millis(28)),
+            Self::Idle15 => Some(Duration::from_millis(58)),
+            Self::Idle20 => Some(Duration::from_millis(44)),
             Self::Active60 => Some(Duration::from_millis(13)),
             Self::Realtime => None,
         }
@@ -101,7 +115,12 @@ fn intersects([x, y, w, h]: [u32; 4], rect: RectInt32) -> bool {
         && rect.Y.saturating_add(rect.Height) > y as i32
 }
 
-fn changed(frame: &Direct3D11CaptureFrame, crop: [u32; 4]) -> windows_core::Result<bool> {
+/// Returns `true` when the frame's reported dirty regions intersect `crop` (in frame-local
+/// coordinates), or when the OS reports no dirty regions at all (conservative: treat as changed).
+pub(super) fn changed(
+    frame: &Direct3D11CaptureFrame,
+    crop: [u32; 4],
+) -> windows_core::Result<bool> {
     let regions = frame.DirtyRegions()?;
     let count = regions.Size()?;
     for i in 0..count {
@@ -133,7 +152,7 @@ pub(super) fn select_rate_mode(motion_active: bool, content_active: bool) -> Rat
     } else if content_active {
         RateMode::Active60
     } else {
-        RateMode::Idle30
+        RateMode::Idle20
     }
 }
 
@@ -165,9 +184,11 @@ struct CaptureRig {
 
 fn setup_capture_rig(item: GraphicsCaptureItem, size: SizeInt32) -> Result<CaptureRig, String> {
     let win_error = |err: windows_core::Error| err.to_string();
-    let (device, context) = create_bgra_d3d11_device()?;
+    let shared = shared_bgra_d3d11_device()?;
+    let device = shared.device;
+    let context = shared.context;
+    let wrapped = shared.wrapped;
     let bridge = D3d11FrameBridge::new(&device)?;
-    let wrapped = wrap_d3d11_as_winrt_device(&device)?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &wrapped,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -221,7 +242,7 @@ fn setup_capture_rig(item: GraphicsCaptureItem, size: SizeInt32) -> Result<Captu
     );
     let _ = session
         .capture
-        .SetMinUpdateInterval(RateMode::Idle30.min_interval());
+        .SetMinUpdateInterval(RateMode::Idle20.min_interval());
     session.capture.StartCapture().map_err(win_error)?;
     Ok(CaptureRig {
         _device: device,
@@ -276,7 +297,7 @@ fn run_monitor_stream(
     io: StreamIo<'_>,
 ) -> Result<StreamExit, String> {
     let win_error = |err: windows_core::Error| err.to_string();
-    let mut mode = RateMode::Idle30;
+    let mut mode = RateMode::Idle20;
     let mut serial = 0u64;
     let mut last_change = Instant::now();
     let mut earliest = last_change;
@@ -429,6 +450,14 @@ mod tests {
         assert_eq!(RateMode::Realtime.min_interval().Duration, 0);
         assert!(RateMode::Realtime.software_guard().is_none());
         assert_eq!(select_rate_mode(false, true), RateMode::Active60);
-        assert_eq!(select_rate_mode(false, false), RateMode::Idle30);
+        assert_eq!(select_rate_mode(false, false), RateMode::Idle20);
+        assert!(RateMode::Idle15.min_interval().Duration > RateMode::Idle20.min_interval().Duration);
+        assert!(RateMode::Idle20.min_interval().Duration > RateMode::Active60.min_interval().Duration);
+        // The content tail must be shorter than the idle cadence so idle mode cannot
+        // self-sustain Active60. (`TimeSpan::Duration` is in 100-nanosecond ticks.)
+        assert!(
+            ACTIVE_CONTENT_TAIL
+                < Duration::from_nanos(RateMode::Idle20.min_interval().Duration as u64 * 100)
+        );
     }
 }

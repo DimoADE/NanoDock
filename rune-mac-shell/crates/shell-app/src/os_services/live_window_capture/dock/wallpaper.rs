@@ -5,8 +5,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -42,25 +41,43 @@ enum WallpaperFit {
     Span,
 }
 
+/// Lightweight fingerprint of everything that affects the rendered wallpaper crop. When it is
+/// unchanged, [`capture_wallpaper_texture_if_changed`] skips decoding, CPU resampling, GPU upload,
+/// and `wallpaper_gen` bumps completely.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DecodedWallpaperKey {
-    path: PathBuf,
-    modified: Option<SystemTime>,
-    len: u64,
+pub(super) struct WallpaperFingerprint {
+    path: Option<PathBuf>,
+    file_len: u64,
+    file_modified: Option<SystemTime>,
+    fit: WallpaperFit,
+    bg_bgr: [u8; 3],
+    canvas: (i32, i32, i32, i32),
+    target_pos: (i32, i32),
+    target_size: (i32, i32),
 }
 
-struct CachedDecodedWallpaper {
-    key: DecodedWallpaperKey,
-    width: u32,
-    height: u32,
-    /// Straight RGBA8 pixels decoded once via WIC.
-    rgba: Arc<Vec<u8>>,
-}
-
-static DECODED_WALLPAPER_CACHE: OnceLock<Mutex<Option<CachedDecodedWallpaper>>> = OnceLock::new();
-
-fn decoded_cache() -> &'static Mutex<Option<CachedDecodedWallpaper>> {
-    DECODED_WALLPAPER_CACHE.get_or_init(|| Mutex::new(None))
+fn wallpaper_fingerprint(spec: &MonitorWallpaperSpec, target: Target) -> WallpaperFingerprint {
+    let (file_len, file_modified) = spec
+        .path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| (m.len(), m.modified().ok()))
+        .unwrap_or((0, None));
+    WallpaperFingerprint {
+        path: spec.path.clone(),
+        file_len,
+        file_modified,
+        fit: spec.fit,
+        bg_bgr: spec.bg_bgr,
+        canvas: (
+            spec.canvas_rect.left,
+            spec.canvas_rect.top,
+            spec.canvas_rect.right,
+            spec.canvas_rect.bottom,
+        ),
+        target_pos: target.pos,
+        target_size: target.size,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -239,33 +256,14 @@ fn query_via_spi_fallback(target: Target) -> MonitorWallpaperSpec {
     }
 }
 
-fn load_decoded_wallpaper_cached(path: &Path) -> Option<(u32, u32, Arc<Vec<u8>>)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let key = DecodedWallpaperKey {
-        path: path.to_path_buf(),
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    };
-    if let Ok(guard) = decoded_cache().lock()
-        && let Some(cached) = guard.as_ref()
-        && cached.key == key
-    {
-        return Some((cached.width, cached.height, Arc::clone(&cached.rgba)));
-    }
+/// Decodes `path` once via WIC; the returned RGBA buffer is owned by the caller and dropped right
+/// after the GPU upload so multi-megabyte CPU pixel buffers are never pinned in a static cache.
+fn decode_wallpaper(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
     let decoded = shell_win32::decode_photo_file_rgba(path, 3840).ok()?;
     if decoded.width == 0 || decoded.height == 0 {
         return None;
     }
-    let rgba = Arc::new(decoded.rgba);
-    if let Ok(mut guard) = decoded_cache().lock() {
-        *guard = Some(CachedDecodedWallpaper {
-            key,
-            width: decoded.width,
-            height: decoded.height,
-            rgba: Arc::clone(&rgba),
-        });
-    }
-    Some((decoded.width, decoded.height, rgba))
+    Some((decoded.width, decoded.height, decoded.rgba))
 }
 
 /// Computes `(src_origin, dst_origin, copy_size)` for intersecting `target` with `desktop_rc`.
@@ -411,24 +409,31 @@ fn render_wallpaper_crop_bgra(
 }
 
 /// Captures the wallpaper region beneath `target` into a default-usage BGRA8 GPU texture purely
-/// from `IDesktopWallpaper` / `SPI_GETDESKWALLPAPER` + cached WIC decode (never invoking
-/// `PrintWindow` on `Progman` / `SHELLDLL_DefView`, eliminating desktop icon flicker on minimize/close).
-pub(super) fn capture_wallpaper_texture(
+/// from `IDesktopWallpaper` / `SPI_GETDESKWALLPAPER` + WIC decode (never invoking `PrintWindow` on
+/// `Progman` / `SHELLDLL_DefView`, eliminating desktop icon flicker on minimize/close).
+///
+/// Returns `Ok(None)` when the wallpaper fingerprint is unchanged from `last_fingerprint`, skipping
+/// WIC decode, the scalar CPU resample loop, the GPU upload, and the caller's `wallpaper_gen` bump.
+pub(super) fn capture_wallpaper_texture_if_changed(
     device: &ID3D11Device,
     target: Target,
     _desktop_hwnd: HWND,
-) -> Result<ID3D11Texture2D, String> {
+    last_fingerprint: &mut Option<WallpaperFingerprint>,
+) -> Result<Option<ID3D11Texture2D>, String> {
     let spec = query_via_desktop_wallpaper_com(target)
         .unwrap_or_else(|| query_via_spi_fallback(target));
-    let decoded = spec
-        .path
-        .as_deref()
-        .and_then(load_decoded_wallpaper_cached);
+    let fingerprint = wallpaper_fingerprint(&spec, target);
+    if last_fingerprint.as_ref() == Some(&fingerprint) {
+        return Ok(None);
+    }
+    // Decode into a local buffer (no static cache); dropped right after the GPU upload below.
+    let decoded = spec.path.as_deref().and_then(decode_wallpaper);
     let img_ref = decoded
         .as_ref()
         .map(|(w, h, buf)| (*w, *h, buf.as_slice()));
     let bgra = render_wallpaper_crop_bgra(target, spec.canvas_rect, img_ref, spec.fit, spec.bg_bgr)
         .ok_or_else(|| "desktop wallpaper crop unavailable".to_string())?;
+    drop(decoded);
     let (w, h) = (target.size.0 as u32, target.size.1 as u32);
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
@@ -453,7 +458,10 @@ pub(super) fn capture_wallpaper_texture(
     let mut tex = None;
     unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }
         .map_err(|e| format!("create D3D11 wallpaper texture: {e}"))?;
-    tex.ok_or_else(|| "create D3D11 wallpaper texture: null".to_string())
+    drop(bgra);
+    let tex = tex.ok_or_else(|| "create D3D11 wallpaper texture: null".to_string())?;
+    *last_fingerprint = Some(fingerprint);
+    Ok(Some(tex))
 }
 
 #[cfg(test)]

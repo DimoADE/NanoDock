@@ -148,11 +148,35 @@ pub(super) fn sync_widget_backdrop_capture(
         max_y = max_y.max(b);
     }
     let lens = (min_x < max_x && min_y < max_y).then_some([min_x, min_y, max_x, max_y]);
+    let Some([l, t, r, b]) = lens else {
+        // No active liquid-glass card: stop capture entirely (0 backdrop thread / 0 VRAM).
+        capture.stop();
+        return;
+    };
+    // Crop the capture target to the union bounding box of active widget cards whenever cards
+    // cover less than the whole screen, so wallpaper capture + GPU composite work on e.g. a
+    // 1200x500 card union instead of the full 4K monitor surface.
+    let cl = l.max(win_rect.left);
+    let ct = t.max(win_rect.top);
+    let cr = r.min(win_rect.right);
+    let cb = b.min(win_rect.bottom);
+    if cr <= cl || cb <= ct {
+        capture.stop();
+        return;
+    }
+    let cropped_pos = (cl, ct);
+    let cropped_size = (cr - cl, cb - ct);
+    let full_size = (win_rect.width(), win_rect.height());
+    let (pos, size) = if cropped_pos == (win_rect.left, win_rect.top) && cropped_size == full_size {
+        ((win_rect.left, win_rect.top), full_size)
+    } else {
+        (cropped_pos, cropped_size)
+    };
     capture.sync_with_lens(
         surf.hwnd(),
-        (win_rect.left, win_rect.top),
-        (win_rect.width(), win_rect.height()),
-        lens,
+        pos,
+        size,
+        Some([pos.0, pos.1, pos.0 + size.0, pos.1 + size.1]),
         true,
         true,
     );
@@ -718,13 +742,8 @@ impl DesktopWidgetsController {
         }
     }
 
-    /// Computes and pushes the live set of visible/active widget instances to `widget-worker`
-    /// so hidden stack pages, unplugged monitor cards, and closed Notification Center slots sleep at 0 Hz.
-    pub(crate) fn sync_active_worker_instances(&mut self, nc_open: bool) {
-        self.last_nc_open_for_worker = nc_open;
-        let Some(handle) = &self.runtime_handle else {
-            return;
-        };
+    /// Computes the live set of visible/active widget instances for the `widget-worker`.
+    pub(crate) fn compute_active_worker_instances(&self, nc_open: bool) -> HashSet<u64> {
         let mut active = HashSet::new();
         if self.layout.show_desktop_widgets {
             let displays = self.active_displays();
@@ -769,6 +788,17 @@ impl DesktopWidgetsController {
                 active.insert(acc.instance_id);
             }
         }
+        active
+    }
+
+    /// Computes and pushes the live set of visible/active widget instances to `widget-worker`
+    /// so hidden stack pages, unplugged monitor cards, and closed Notification Center slots sleep at 0 Hz.
+    pub(crate) fn sync_active_worker_instances(&mut self, nc_open: bool) {
+        self.last_nc_open_for_worker = nc_open;
+        let Some(handle) = &self.runtime_handle else {
+            return;
+        };
+        let active = self.compute_active_worker_instances(nc_open);
         if active != self.last_active_worker_instances {
             self.last_active_worker_instances = active.clone();
             handle.send(WidgetCommand::SetActiveInstances(active));

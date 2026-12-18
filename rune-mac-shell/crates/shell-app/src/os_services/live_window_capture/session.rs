@@ -25,7 +25,7 @@ use super::super::raii_handles::is_process_shutting_down;
 use super::super::thread_pool::MtaComGuard;
 use super::super::version::OsBuildInfo;
 use super::d3d11::{
-    create_bgra_d3d11_device, enable_d3d11_multithread, resolve_initial_pool_size,
+    enable_d3d11_multithread, resolve_initial_pool_size, shared_bgra_d3d11_device,
     wrap_d3d11_as_winrt_device,
 };
 use super::frame::{
@@ -95,14 +95,19 @@ impl LiveWindowCapture {
             return Err("Windows.Graphics.Capture is not supported on this OS".to_string());
         }
 
-        let device = match d3d_device {
+        let (device, direct3d_device) = match d3d_device {
             Some(existing) => {
                 enable_d3d11_multithread(existing);
-                existing.clone()
+                let wrapped = wrap_d3d11_as_winrt_device(existing)?;
+                (existing.clone(), wrapped)
             }
-            None => create_bgra_d3d11_device()?.0,
+            None => {
+                // Reuse the process-wide shared device instead of spawning another driver
+                // device instance (each independent `ID3D11Device` costs ~12-16 NVIDIA threads).
+                let shared = shared_bgra_d3d11_device()?;
+                (shared.device, shared.wrapped)
+            }
         };
-        let direct3d_device = wrap_d3d11_as_winrt_device(&device)?;
         let agile_device = AgileReference::new(&direct3d_device)
             .map_err(|e| format!("AgileReference<IDirect3DDevice> failed: {e}"))?;
 

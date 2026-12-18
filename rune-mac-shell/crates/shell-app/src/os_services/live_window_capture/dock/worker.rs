@@ -21,7 +21,16 @@ const IDLE_WINEVENT_MIN_GAP: Duration = Duration::from_millis(16);
 
 pub(crate) struct BackdropCapture {
     target: Option<Target>,
-    control: Sender<Option<Target>>,
+    control: Option<Sender<Option<Target>>>,
+    /// Surface + wake retained until the first active target is synced, so hidden overlays
+    /// (`popover`, `apps_launcher`, empty desktop widgets) spawn zero `glass-background` threads
+    /// and zero D3D11/WGC resources while idle.
+    pending: Option<PendingSpawn>,
+}
+
+struct PendingSpawn {
+    surface: NativeSurface,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl BackdropCapture {
@@ -29,30 +38,48 @@ impl BackdropCapture {
         surface: NativeSurface,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Option<Self> {
-        let (control, updates) = unbounded::<Option<Target>>();
-        std::thread::Builder::new()
-            .name("glass-background".into())
-            .spawn(move || {
-                let _com = MtaComGuard::enter();
-                surface.set_waker(Arc::new(wake));
-                let (ev_tx, win_events) = bounded::<BackdropWinEventKind>(4);
-                let _win_event_guard = register_backdrop_win_event_listener(Arc::new(
-                    move |kind, _hwnd| {
-                        let _ = ev_tx.try_send(kind);
-                    },
-                ));
-                run_worker_loop(surface, updates, win_events);
-            })
-            .ok()?;
         Some(Self {
             target: None,
-            control,
+            control: None,
+            pending: Some(PendingSpawn {
+                surface,
+                wake: Arc::new(wake),
+            }),
         })
     }
 
+    fn ensure_spawned(&mut self) -> Option<&Sender<Option<Target>>> {
+        if self.control.is_none() {
+            let pending = self.pending.take()?;
+            let (control, updates) = unbounded::<Option<Target>>();
+            let surface = pending.surface;
+            let wake = pending.wake;
+            let spawned = std::thread::Builder::new()
+                .name("glass-background".into())
+                .spawn(move || {
+                    let _com = MtaComGuard::enter();
+                    surface.set_waker(wake);
+                    let (ev_tx, win_events) = bounded::<BackdropWinEventKind>(4);
+                    let _win_event_guard = register_backdrop_win_event_listener(Arc::new(
+                        move |kind, _hwnd| {
+                            let _ = ev_tx.try_send(kind);
+                        },
+                    ));
+                    run_worker_loop(surface, updates, win_events);
+                });
+            match spawned {
+                Ok(_) => self.control = Some(control),
+                Err(_) => return None,
+            }
+        }
+        self.control.as_ref()
+    }
+
     pub(crate) fn stop(&mut self) {
-        if self.target.take().is_some() {
-            let _ = self.control.send(None);
+        if self.target.take().is_some()
+            && let Some(control) = &self.control
+        {
+            let _ = control.send(None);
         }
     }
 
@@ -93,7 +120,18 @@ impl BackdropCapture {
         });
         if target != self.target {
             self.target = target;
-            let _ = self.control.send(target);
+            match target {
+                Some(active) => {
+                    if let Some(control) = self.ensure_spawned() {
+                        let _ = control.send(Some(active));
+                    }
+                }
+                None => {
+                    if let Some(control) = &self.control {
+                        let _ = control.send(None);
+                    }
+                }
+            }
         }
     }
 }

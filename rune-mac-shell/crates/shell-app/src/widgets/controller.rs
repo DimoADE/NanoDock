@@ -325,19 +325,44 @@ impl DesktopWidgetsController {
         );
         handle.send(WidgetCommand::UpdateTelemetry(Arc::new(snap)));
 
-        self.mount_desktop_cards(&handle);
+        // Collect mount specs BEFORE publishing `runtime_handle` so the active-instance set can be
+        // sent first: inactive/hidden stack pages and closed Notification Center accessory slots
+        // then never eagerly compile/eval at startup.
+        let mut mounts: Vec<WidgetMountSpec> = Vec::new();
+        for card in &self.layout.cards {
+            for item in &card.entries {
+                mounts.push(WidgetMountSpec {
+                    instance_id: item.instance_id,
+                    widget_id: item.widget_id.clone(),
+                    script_path: script_path_for(&self.scripts_dir, &item.widget_id),
+                    size: card.size,
+                    settings: item.settings.clone(),
+                });
+            }
+        }
         for acc in &self.layout.accessory_slots {
-            handle.send(WidgetCommand::Mount(WidgetMountSpec {
+            mounts.push(WidgetMountSpec {
                 instance_id: acc.instance_id,
                 widget_id: acc.widget_id.clone(),
                 script_path: script_path_for(&self.scripts_dir, &acc.widget_id),
                 size: acc.size,
                 settings: acc.settings.clone(),
-            }));
+            });
         }
 
         self.runtime_handle = Some(handle);
-        self.sync_active_worker_instances(runtime.is_notification_center_open());
+        let nc_open = runtime.is_notification_center_open();
+        let active = self.compute_active_worker_instances(nc_open);
+        self.last_nc_open_for_worker = nc_open;
+        self.last_active_worker_instances = active.clone();
+        if let Some(handle) = &self.runtime_handle {
+            // Always send explicitly (even when empty) so the worker never falls back to
+            // evaluating every mounted instance in its `active_instances == None` state.
+            handle.send(WidgetCommand::SetActiveInstances(active));
+            for spec in mounts {
+                handle.send(WidgetCommand::Mount(spec));
+            }
+        }
         self.sync_runtime_summary(&runtime);
         self.sync_ui_and_surface();
     }
@@ -484,9 +509,28 @@ impl DesktopWidgetsController {
         self.apply_telemetry_sample(sample, true);
     }
 
+    /// Propagates desktop-widgets occlusion (buried below foreground windows / hidden) into every
+    /// mounted `DesktopWidgetsState` so continuous sweep-hand clocks and skeleton shimmer drop to
+    /// 0 fps while occluded. Runs on the background status ticker (no UI-thread blocking).
+    pub fn sync_occlusion_from_runtime(runtime: &ShellRuntime) {
+        for (_key, wake, handle) in runtime.desktop_widgets_surfaces_snapshot() {
+            let Some(handle) = handle else {
+                continue;
+            };
+            let hwnd = wake.hwnd();
+            let occluded = hwnd != 0 && shell_compositor::is_desktop_widgets_buried_or_hidden(hwnd);
+            handle.update(move |st, tx| {
+                if st.set_occluded(occluded) {
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+            });
+        }
+    }
+
     /// Samples OS telemetry OUTSIDE any controller lock and applies updates non-blockingly (`try_lock`).
     /// Skips kernel/network/clipboard syscalls completely while no worker is running or no widgets are visible.
     pub fn push_telemetry_from_background(ctrl_arc: &Arc<Mutex<Self>>, runtime: &ShellRuntime) {
+        Self::sync_occlusion_from_runtime(runtime);
         let nc_open = runtime.is_notification_center_open();
         let clip_hint = {
             let Ok(mut ctrl) = ctrl_arc.try_lock() else {

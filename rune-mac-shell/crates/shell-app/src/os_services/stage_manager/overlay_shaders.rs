@@ -2,27 +2,21 @@
 //! overlay, mirroring `crates/shell-ui/src/stage_manager/shaders/` 1:1 plus `512x384` crop-blit
 //! and anti-mouseleave catch-pad / RDP guide pill solid shaders.
 
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D11_SRV_DIMENSION_BUFFER,
-};
-use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
+use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_BUFFER;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
     D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
-    D3D11_BUFFER_SRV, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-    D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_BUFFER_SRV, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
     D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11CreateDevice,
-    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RasterizerState, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11VertexShader,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11BlendState,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
-use windows_core::Interface;
 
 /// Precompiled DXBC bytecode for `shaders/card_3d.hlsl` (`vs_5_0` / `ps_5_0`).
 const CARD_3D_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stage_card_3d_vs.dxbc"));
@@ -107,41 +101,13 @@ fn create_shader_pair(
     Ok((vs, ps))
 }
 
+/// Returns the process-wide shared multithread-protected BGRA D3D11 device + immediate context so
+/// Stage Manager, WGC capture sessions, and Dock/overlay backdrop capture never each spawn a
+/// separate driver device (and its ~12-16 NVIDIA `nvwgf2umx.dll` threads).
 pub(super) fn create_multithreaded_d3d11_device()
 -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
-    let mut last_err = String::new();
-    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-        let mut dev_opt = None;
-        let mut ctx_opt = None;
-        let res = unsafe {
-            D3D11CreateDevice(
-                None,
-                driver,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut dev_opt),
-                None,
-                Some(&mut ctx_opt),
-            )
-        };
-        match res {
-            Ok(()) => {
-                if let (Some(dev), Some(ctx)) = (dev_opt, ctx_opt) {
-                    if let Ok(mt) = dev.cast::<ID3D10Multithread>() {
-                        unsafe {
-                            let _ = mt.SetMultithreadProtected(true);
-                        }
-                    }
-                    return Ok((dev, ctx));
-                }
-            }
-            Err(e) => last_err = format!("D3D11CreateDevice({driver:?}): {e}"),
-        }
-    }
-    Err(last_err)
+    let shared = crate::os_services::live_window_capture::shared_bgra_d3d11_device()?;
+    Ok((shared.device, shared.context))
 }
 
 pub(super) fn create_sampler(

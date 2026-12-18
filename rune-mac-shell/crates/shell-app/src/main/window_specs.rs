@@ -520,10 +520,11 @@ fn configure_windowless_overlays(
     let apps_drawn = Arc::clone(&hosts.apps_launcher_controller);
     let apps_released = Arc::clone(&hosts.apps_launcher_controller);
     let rt_apps_released = Arc::clone(runtime);
-    // Keep the Apps Launcher HWND + DX12 SwapChain + HostBackdropController warm while hidden
-    // (0 FPS / 0% CPU when closed) so reopening fullscreen Launchpad has near-zero latency.
+    // Release the hidden Launchpad's DX12 SwapChain + HostBackdrop VRAM when closed (W1-A's
+    // SharedOpticalCache eviction keeps reopening fast); reopening lazily recreates the window.
     let apps_launcher_app = apps_launcher_app
         .windowless()
+        .release_gpu_when_closed()
         .on_window(move |handle| {
             if let Some(hwnd) = extract_win32_hwnd(handle)
                 && let Ok(mut ctrl) = apps_created.lock()

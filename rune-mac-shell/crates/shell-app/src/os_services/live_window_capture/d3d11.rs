@@ -1,6 +1,8 @@
 //! D3D11 BGRA device creation, multithread protection, WinRT device wrapping, WGC pool sizing,
 //! and staging-texture allocation helpers.
 
+use std::sync::{Mutex, OnceLock};
+
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::SizeInt32;
 use windows::Graphics::Capture::GraphicsCaptureItem;
@@ -143,6 +145,51 @@ pub(super) fn wrap_d3d11_as_winrt_device(device: &ID3D11Device) -> Result<IDirec
     inspectable
         .cast::<IDirect3DDevice>()
         .map_err(|e| format!("IInspectable -> IDirect3DDevice cast failed: {e}"))
+}
+
+/// Cloneable handle to the process-wide shared BGRA D3D11 device, its immediate context, and the
+/// WinRT `IDirect3DDevice` wrapper used by WGC frame pools.
+#[derive(Clone)]
+pub(crate) struct SharedD3d11Device {
+    pub(crate) device: ID3D11Device,
+    pub(crate) context: ID3D11DeviceContext,
+    pub(crate) wrapped: IDirect3DDevice,
+}
+
+// SAFETY: The shared device is created with `SetMultithreadProtected(true)` (D3D10/D3D11
+// multithread protection) so concurrent access to the immediate context is serialized by the
+// runtime, and the WinRT `IDirect3DDevice` is only consumed by free-threaded WGC frame pools.
+unsafe impl Send for SharedD3d11Device {}
+unsafe impl Sync for SharedD3d11Device {}
+
+static SHARED_D3D11_DEVICE: OnceLock<Mutex<Option<SharedD3d11Device>>> = OnceLock::new();
+
+fn shared_device_slot() -> &'static Mutex<Option<SharedD3d11Device>> {
+    SHARED_D3D11_DEVICE.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns the process-wide shared BGRA D3D11 device, creating it on first use and transparently
+/// recreating it if the previous device was lost (`GetDeviceRemovedReason` failed).
+pub(crate) fn shared_bgra_d3d11_device() -> Result<SharedD3d11Device, String> {
+    let mut guard = shared_device_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        if unsafe { existing.device.GetDeviceRemovedReason() }.is_ok() {
+            return Ok(existing.clone());
+        }
+        // Device lost: drop the stale device before recreating so driver resources are released.
+        *guard = None;
+    }
+    let (device, context) = create_bgra_d3d11_device()?;
+    let wrapped = wrap_d3d11_as_winrt_device(&device)?;
+    let shared = SharedD3d11Device {
+        device,
+        context,
+        wrapped,
+    };
+    *guard = Some(shared.clone());
+    Ok(shared)
 }
 
 pub(super) fn resolve_initial_pool_size(

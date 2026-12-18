@@ -124,8 +124,10 @@ impl StageFlightCanvasWindow {
         Ok(win)
     }
 
-    /// Hides the flight HWND and detaches its DComp visual tree so DWM performs 0 compositing
-    /// work at rest or during external window dragging. Returns `true` if DComp state changed.
+    /// Hides the flight HWND, detaches its DComp visual tree, and shrinks the full-screen
+    /// swapchain back to a minimal 1x1 buffer (dropping the RTV first) so DWM performs 0
+    /// compositing work and 32-64 MB of VRAM per monitor is released while hidden.
+    /// `render_frame`/`prepare_swap_geometry` resizes it back to the monitor on the next flight.
     pub(super) fn hide(&mut self) -> bool {
         let mut changed = false;
         if self.visual_attached {
@@ -140,6 +142,23 @@ impl StageFlightCanvasWindow {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.visible = false;
+            changed = true;
+        }
+        if self.size_phys != (1, 1) || self.rtv.is_some() {
+            // Release the render-target view before ResizeBuffers (DXGI requires zero buffer refs).
+            self.rtv = None;
+            unsafe {
+                let _ = self.swap.ResizeBuffers(
+                    2,
+                    1,
+                    1,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                );
+            }
+            // Keep `size_phys` in sync with the shrunk swapchain so `prepare_swap_geometry`
+            // detects the size change and resizes back to the monitor on the next render.
+            self.size_phys = (1, 1);
             changed = true;
         }
         changed
@@ -179,9 +198,14 @@ impl StageFlightCanvasWindow {
         icon_array_srv: &ID3D11ShaderResourceView,
         input: &StageFlightRenderInput,
     ) -> Result<(), String> {
-        if input.cards.is_empty() && input.badge_groups.is_empty() && input.solid_pills.is_empty() {
+            if input.cards.is_empty() && input.badge_groups.is_empty() && input.solid_pills.is_empty() {
             let _ = self.hide();
             return Ok(());
+        }
+        // A hidden canvas has a 1x1 swapchain; restore `size_phys` to the monitor before
+        // `prepare_swap_geometry` so it resizes the swapchain back up for this flight.
+        if self.size_phys == (1, 1) && self.rtv.is_none() {
+            self.size_phys = input.size_phys;
         }
         let was_visible = self.visible;
         // Frame-0-First invariant: resize & draw BEFORE attaching DComp visual or calling

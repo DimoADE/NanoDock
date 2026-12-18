@@ -13,7 +13,8 @@ use rune::NativeSurface;
 use rune::native_surface::windows::D3d11FrameBridge;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode, GraphicsCaptureItem,
+    GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -25,8 +26,10 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows_core::IInspectable;
 
-use super::super::d3d11::{create_bgra_d3d11_device, wrap_d3d11_as_winrt_device};
-use super::super::frame::AcquiredWgcFrame;
+use super::super::d3d11::shared_bgra_d3d11_device;
+use super::super::frame::{
+    AcquiredWgcFrame, compute_visible_crop, query_window_raw_and_extended_rects,
+};
 use super::Target;
 use super::crop::{
     CopyPlan, WindowComposer, blit_window_layer, copy_and_clamp_edges, ensure_bgra_texture,
@@ -35,13 +38,15 @@ use super::crop::{
 use super::source::Source;
 use super::stream::{
     ACTIVE_CONTENT_TAIL, MAX_DRAIN_FRAMES, MOTION_TAIL, RateMode, StreamExit, StreamIo,
-    WINDOW_DRAG_POLL_INTERVAL, WINDOW_RECHECK_INTERVAL, apply_rate_mode_to_session,
+    WINDOW_DRAG_POLL_INTERVAL, WINDOW_RECHECK_INTERVAL, apply_rate_mode_to_session, changed,
     drain_target_updates, drain_win_events, is_drag_active, is_left_button_down, select_rate_mode,
 };
-use super::wallpaper::capture_wallpaper_texture;
+use super::wallpaper::{WallpaperFingerprint, capture_wallpaper_texture_if_changed};
 
 /// Refresh wallpaper crop periodically while on desktop so wallpaper slideshows / changes appear.
-const WALLPAPER_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
+/// The fingerprint check inside `capture_wallpaper_texture_if_changed` makes unchanged refreshes
+/// a cheap metadata comparison instead of a full CPU resample + GPU upload.
+const WALLPAPER_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Keep recently-seen WGC window sessions warm for rapid back-and-forth drags across the Dock.
 const SESSION_POOL_IDLE_TTL: Duration = Duration::from_secs(3);
 /// Cap total warm WGC sessions (active + idle) so VRAM stays bounded.
@@ -60,6 +65,7 @@ struct LayerSession {
     size: SizeInt32,
     composer: WindowComposer,
     mode: RateMode,
+    dirty: bool,
     frame_gen: u64,
     opened_at: Instant,
     last_used: Instant,
@@ -114,6 +120,7 @@ impl LayerSession {
             size,
             composer: WindowComposer::new(),
             mode: initial_mode,
+            dirty: false,
             frame_gen: 0,
             opened_at: now,
             last_used: now,
@@ -124,6 +131,13 @@ impl LayerSession {
             .SetIsCursorCaptureEnabled(false)
             .map_err(win_error)?;
         layer.capture.SetIsBorderRequired(false).map_err(win_error)?;
+        // Report-only dirty regions let `drain_frames` skip frames whose changes do not touch the
+        // Dock pill. Older Windows builds without `IGraphicsCaptureSession4` fall back to
+        // `dirty = false` (every frame treated as relevant).
+        layer.dirty = layer
+            .capture
+            .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
+            .is_ok();
         layer.arrived = Some(
             layer
                 .pool
@@ -161,9 +175,11 @@ impl LayerSession {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         wrapped: &IDirect3DDevice,
+        target: Target,
     ) -> Result<bool, String> {
         let win_error = |err: windows_core::Error| err.to_string();
         let mut newest: Option<(AcquiredWgcFrame, SizeInt32)> = None;
+        let has_cached = self.composer.cached_texture().is_some();
         for _ in 0..MAX_DRAIN_FRAMES {
             let Ok(frame) = self.pool.TryGetNextFrame() else {
                 break;
@@ -172,6 +188,21 @@ impl LayerSession {
             if content.Width <= 0 || content.Height <= 0 {
                 let _ = frame.Close();
                 return Err("capture dimensions invalid".into());
+            }
+            // Dirty-region filtering: when the OS reports dirty rects and none intersect the
+            // target capture rect (window-local pixels), drop the frame without copying it,
+            // without bumping `frame_gen`, and without waking the Dock UI.
+            let relevant = !self.dirty
+                || !has_cached
+                || target_crop_in_frame(
+                    self.hwnd,
+                    target,
+                    [content.Width as u32, content.Height as u32],
+                )
+                .is_some_and(|crop| changed(&frame, crop).unwrap_or(true));
+            if !relevant {
+                let _ = frame.Close();
+                continue;
             }
             newest = Some((
                 AcquiredWgcFrame {
@@ -214,6 +245,43 @@ impl LayerSession {
         }
         Ok(false)
     }
+}
+
+/// Maps the screen-space capture `target` rect into window-frame-local pixel coordinates for
+/// dirty-region intersection tests. Returns `None` when the target does not overlap the window.
+fn target_crop_in_frame(hwnd: HWND, target: Target, frame_size: [u32; 2]) -> Option<[u32; 4]> {
+    if frame_size[0] == 0 || frame_size[1] == 0 || target.size.0 <= 0 || target.size.1 <= 0 {
+        return None;
+    }
+    let (raw, visible) = query_window_raw_and_extended_rects(hwnd)?;
+    let (vx, vy, _, _) = compute_visible_crop(raw, visible, frame_size[0], frame_size[1])?;
+    let origin_x = visible.left - vx as i32;
+    let origin_y = visible.top - vy as i32;
+    let fw = frame_size[0] as i32;
+    let fh = frame_size[1] as i32;
+    let x0 = target.pos.0.saturating_sub(origin_x).clamp(0, fw);
+    let y0 = target.pos.1.saturating_sub(origin_y).clamp(0, fh);
+    let x1 = target
+        .pos
+        .0
+        .saturating_add(target.size.0)
+        .saturating_sub(origin_x)
+        .clamp(0, fw);
+    let y1 = target
+        .pos
+        .1
+        .saturating_add(target.size.1)
+        .saturating_sub(origin_y)
+        .clamp(0, fh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    ])
 }
 
 /// Returns `true` when the active scene has enough cached frames to composite without flashing a
@@ -267,7 +335,6 @@ pub(super) fn select_idle_evictions(
 
 type LayerSignature = (isize, u64, Option<CopyPlan>);
 type CompositeSignature = (Option<isize>, u64, Vec<LayerSignature>);
-type WallpaperKey = (isize, (i32, i32), (i32, i32));
 
 struct PersistentCompositor {
     device: ID3D11Device,
@@ -277,7 +344,10 @@ struct PersistentCompositor {
     interop: IGraphicsCaptureItemInterop,
     frame_tx: Sender<()>,
     closed_tx: Sender<isize>,
-    wallpaper_key: Option<WallpaperKey>,
+    wallpaper_fp: Option<WallpaperFingerprint>,
+    wallpaper_hwnd: Option<isize>,
+    wallpaper_target_pos: (i32, i32),
+    wallpaper_target_size: (i32, i32),
     wallpaper_tex: Option<ID3D11Texture2D>,
     wallpaper_gen: u64,
     last_wallpaper_refresh: Instant,
@@ -311,7 +381,7 @@ impl PersistentCompositor {
         let initial_mode = if moving {
             RateMode::Realtime
         } else {
-            RateMode::Idle30
+            RateMode::Idle20
         };
         for &raw_hwnd in &self.active_windows {
             if let Some(layer) = self.pool.get_mut(&raw_hwnd) {
@@ -331,16 +401,16 @@ impl PersistentCompositor {
                 self.pool.insert(raw_hwnd, layer);
             }
         }
-        // Throttle idle warm sessions to Idle30 so they consume negligible DWM/GPU work.
+        // Throttle idle warm sessions to Idle15 so they consume negligible DWM/GPU work.
         for layer in self.pool.values_mut() {
             if !layer.active {
-                apply_rate_mode_to_session(&layer.capture, &mut layer.mode, RateMode::Idle30);
+                apply_rate_mode_to_session(&layer.capture, &mut layer.mode, RateMode::Idle15);
             }
         }
         self.evict_idle_sessions(now);
 
         if let Some(wp_hwnd) = self.active_wallpaper {
-            self.ensure_wallpaper(target, wp_hwnd, false);
+            self.ensure_wallpaper(target, wp_hwnd, false, false);
         }
 
         if self.active_wallpaper.is_none() && self.active_windows.is_empty() {
@@ -361,24 +431,50 @@ impl PersistentCompositor {
         }
     }
 
-    fn ensure_wallpaper(&mut self, target: Target, wp_hwnd: isize, periodic_refresh: bool) {
-        let key: WallpaperKey = (wp_hwnd, target.pos, target.size);
-        let needs_capture = self.wallpaper_tex.is_none()
-            || self.wallpaper_key != Some(key)
-            || (periodic_refresh
-                && self.last_wallpaper_refresh.elapsed() >= WALLPAPER_REFRESH_INTERVAL);
+    fn ensure_wallpaper(
+        &mut self,
+        target: Target,
+        wp_hwnd: isize,
+        periodic_refresh: bool,
+        force_query: bool,
+    ) {
+        let geom_matches = self.wallpaper_hwnd == Some(wp_hwnd)
+            && self.wallpaper_target_pos == target.pos
+            && self.wallpaper_target_size == target.size;
+        let periodic_due = periodic_refresh
+            && self.last_wallpaper_refresh.elapsed() >= WALLPAPER_REFRESH_INTERVAL;
+        let needs_capture =
+            self.wallpaper_tex.is_none() || !geom_matches || force_query || periodic_due;
         if !needs_capture {
             return;
         }
         self.last_wallpaper_refresh = Instant::now();
-        if let Ok(tex) = capture_wallpaper_texture(&self.device, target, HWND(wp_hwnd as *mut c_void))
-        {
-            self.wallpaper_key = Some(key);
-            self.wallpaper_tex = Some(tex);
-            self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
-        } else if self.wallpaper_key != Some(key) {
-            self.wallpaper_key = None;
-            self.wallpaper_tex = None;
+        match capture_wallpaper_texture_if_changed(
+            &self.device,
+            target,
+            HWND(wp_hwnd as *mut c_void),
+            &mut self.wallpaper_fp,
+        ) {
+            Ok(Some(tex)) => {
+                self.wallpaper_tex = Some(tex);
+                self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
+                self.wallpaper_hwnd = Some(wp_hwnd);
+                self.wallpaper_target_pos = target.pos;
+                self.wallpaper_target_size = target.size;
+            }
+            Ok(None) => {
+                // Wallpaper fingerprint unchanged: keep the existing GPU texture AND
+                // `wallpaper_gen`, so the composite signature does not change and no
+                // re-composite / UI wake happens.
+                self.wallpaper_hwnd = Some(wp_hwnd);
+                self.wallpaper_target_pos = target.pos;
+                self.wallpaper_target_size = target.size;
+            }
+            Err(_) => {
+                if self.wallpaper_tex.is_none() {
+                    self.wallpaper_fp = None;
+                }
+            }
         }
     }
 
@@ -390,11 +486,11 @@ impl PersistentCompositor {
         }
     }
 
-    fn drain_all_frames(&mut self) -> bool {
+    fn drain_all_frames(&mut self, target: Target) -> bool {
         let mut any_active_new = false;
         let mut broken = Vec::new();
         for (&hwnd, layer) in &mut self.pool {
-            match layer.drain_frames(&self.device, &self.context, &self.wrapped) {
+            match layer.drain_frames(&self.device, &self.context, &self.wrapped, target) {
                 Ok(true) if layer.active => any_active_new = true,
                 Ok(_) => {}
                 Err(_) => broken.push(hwnd),
@@ -523,9 +619,11 @@ pub(super) fn run_persistent_window_compositor(
     io: StreamIo<'_>,
 ) -> Result<StreamExit, String> {
     let win_error = |err: windows_core::Error| err.to_string();
-    let (device, context) = create_bgra_d3d11_device()?;
+    let shared = shared_bgra_d3d11_device()?;
+    let device = shared.device;
+    let context = shared.context;
+    let wrapped = shared.wrapped;
     let bridge = D3d11FrameBridge::new(&device)?;
-    let wrapped = wrap_d3d11_as_winrt_device(&device)?;
     let interop = windows_core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
         .map_err(win_error)?;
 
@@ -541,7 +639,10 @@ pub(super) fn run_persistent_window_compositor(
         interop,
         frame_tx,
         closed_tx,
-        wallpaper_key: None,
+        wallpaper_fp: None,
+        wallpaper_hwnd: None,
+        wallpaper_target_pos: (0, 0),
+        wallpaper_target_size: (0, 0),
         wallpaper_tex: None,
         wallpaper_gen: 0,
         last_wallpaper_refresh: now,
@@ -603,7 +704,10 @@ pub(super) fn run_persistent_window_compositor(
                 }
             }
             recv(frames_rx) -> _ => {
-                if st.drain_all_frames() {
+                if st.drain_all_frames(target) {
+                    // Only escalate to Active60 while changed frames keep composing within
+                    // ACTIVE_CONTENT_TAIL (< idle cadence), so idle mode can never self-sustain
+                    // 60 FPS and always decays back down once content stops changing.
                     let content_active =
                         st.serial > 0 && st.last_change.elapsed() < ACTIVE_CONTENT_TAIL;
                     let motion_active = Instant::now() < st.motion_until || is_drag_active();
@@ -616,11 +720,15 @@ pub(super) fn run_persistent_window_compositor(
                 st.compose_and_push(target, io.surface)?;
             }
             recv(recheck) -> _ => {
-                st.sync_scene(target, io.surface, moving);
-                if let Some(wp_hwnd) = st.active_wallpaper {
-                    st.ensure_wallpaper(target, wp_hwnd, true);
+                // The worker loop exits this stream while the target is hidden/paused; guard
+                // defensively so a paused target never triggers a Z-order walk or wallpaper query.
+                if target.active {
+                    st.sync_scene(target, io.surface, moving);
+                    if let Some(wp_hwnd) = st.active_wallpaper {
+                        st.ensure_wallpaper(target, wp_hwnd, true, false);
+                    }
+                    st.compose_and_push(target, io.surface)?;
                 }
-                st.compose_and_push(target, io.surface)?;
             }
         }
     }

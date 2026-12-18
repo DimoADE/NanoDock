@@ -305,7 +305,11 @@ impl HomeIndicatorHost {
                 let h_dip = (geom.physical_size.1 as f32) / scale;
                 state.set_window_size((w_dip, h_dip));
                 (prev_size.0 - w_dip).abs() > 0.25 || (prev_size.1 - h_dip).abs() > 0.25
-            });
+            })
+            // Hidden per-monitor Home Indicator windows must not hold permanent DX12 surfaces
+            // and renderers while no fullscreen app is active.
+            .windowless()
+            .release_gpu_when_closed();
 
         let ui_handle = app.handle();
         let inst_arc = Arc::new(Mutex::new(HomeIndicatorInstance::new(

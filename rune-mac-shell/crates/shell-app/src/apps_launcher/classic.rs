@@ -65,12 +65,13 @@ pub(crate) fn prewarm_layout_cache(runtime: &ShellRuntime) {
     let _ = load_cached_layout(&path);
 }
 
-/// Triggers deferred UWP discovery, Launchpad layout cache warmup, silent hidden HWND prewarm,
-/// and Page 1 disk-cache (`RNICON01`) icon prewarm so the very first Launchpad open is instant.
+/// Triggers deferred UWP discovery, Launchpad layout cache warmup, and Page 1 disk-cache
+/// (`RNICON01`) icon prewarm so the very first Launchpad open is instant, WITHOUT eagerly
+/// spawning a hidden fullscreen DX12 window (the Launchpad window is created lazily on open).
 #[allow(dead_code)]
 pub(crate) fn spawn_deferred_prewarm(
     runtime: &Arc<ShellRuntime>,
-    prewarm_hwnd: bool,
+    _prewarm_hwnd: bool,
     sleep: impl Fn(std::time::Duration) -> bool + Send + 'static,
     initial_delay: std::time::Duration,
 ) {
@@ -83,9 +84,6 @@ pub(crate) fn spawn_deferred_prewarm(
             }
             rt.ensure_uwp_discovery_started();
             prewarm_layout_cache(&rt);
-            if prewarm_hwnd && !rt.is_headless && !rt.is_apps_launcher_open() {
-                rt.prewarm_apps_launcher_window();
-            }
             // Wait briefly for the background Spotlight scan + UWP catalog to settle, then
             // pre-warm Page 1 icons from the `RNICON01` disk cache into RAM (zero COM/WinRT).
             for _ in 0..40 {

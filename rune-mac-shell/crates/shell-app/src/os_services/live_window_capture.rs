@@ -35,6 +35,7 @@ pub use readback::check_frame_has_visible_content;
 pub use session::{
     LiveWindowCapture, capture_single_bgra_frame, capture_single_bgra_frame_with_device,
 };
+pub(crate) use d3d11::shared_bgra_d3d11_device;
 
 // Items shared with the test module (crate/super-visible, not part of the public API).
 #[cfg(test)]
