@@ -1033,8 +1033,14 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let p_b = p - n_out * (shift * (1.0 - (N_DISP_B - 1.0) * disp_gain));
 
     let use_blur = has_blur && (u.shape_params.z > 0.0);
+    // Flat interior fast path: past the curved meniscus (`u_bevel >= 0.999`, where the Snell edge
+    // factor is exactly zero) with no dispersion, all three chromatic rays coincide with `p`, and
+    // `blur_mix` is already 1.0. One backdrop tap replaces the 3- or 6-tap RGB dispersion loop.
+    let flat_interior = u_bevel >= 0.999 && eff_disp <= 0.001;
     var glass: vec4<f32>;
-    if (use_blur) {
+    if (flat_interior) {
+        glass = sample_backdrop_srgba(p, use_blur);
+    } else if (use_blur) {
         // Dual-texture physical glass composition (`iyinchao/liquid-glass-studio` getTextureDispersion):
         // curved outer meniscus stays optically crisper (`blur_mix -> 0.18`), smoothly transitioning
         // into deep frosted interior blur (`blur_mix -> 1.0`) as glass thickness levels off.
@@ -1071,8 +1077,10 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let tilt = bend_slope(u_bevel, splay);
     let fres = fresnel_dielectric(cos(tilt), ior);
     let lint = u.light_shadow.y;
-    if (lint > 0.0) {
-        let fres_range = max(bevel_px * 0.92, 6.0 * s);
+    // Every Fresnel/glare/specular term below falls to zero at `h_in >= fres_range`, so flat
+    // interior pixels skip the whole block (and its `pow`/`atan2`/OKLCH work).
+    let fres_range = max(bevel_px * 0.92, 6.0 * s);
+    if (lint > 0.0 && h_in < fres_range) {
         let fres_geo = pow(clamp(1.0 - h_in / fres_range, 0.0, 1.0), 4.5);
         let fres_w = clamp(fres_geo * (0.28 + 0.55 * fres) * lint * 1.45 * u.shape_params.w, 0.0, 0.65);
         if (fres_w > 1e-4) {

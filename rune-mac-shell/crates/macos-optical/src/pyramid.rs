@@ -16,6 +16,11 @@ pub(crate) const SLOT: u64 = 256;
 pub(crate) const SLOTS: usize = MIPS as usize + 1;
 pub(crate) const STEP: u32 = 1 << (MIPS - 1);
 pub(crate) const SIGMAS: [f32; MIPS as usize] = [1.58, 4.53, 9.62, 19.51, 39.15, 78.36, 156.2];
+// Kept at 16-bit float rather than `Rgba8Unorm`: the 7-level dual-filter pyramid averages and
+// crossfades levels in display-encoded space, and its alpha feeds premultiplied glass compositing
+// over transparent DirectComposition surfaces. Eight-bit intermediates quantise those averages
+// (visible banding in dark-mode gradients and halos in translucent edges), so the 8 B/px
+// precision is required for identical Light/Dark/Reduce Transparency output.
 pub(crate) const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]

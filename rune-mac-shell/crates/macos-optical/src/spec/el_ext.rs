@@ -47,10 +47,14 @@ impl MacosOpticalElExt for rune::El {
             self = self.continuous_corners();
         }
         let handle = intern_liquid_glass(spec);
-        // Always set `effect_backdrop(true)` so Rune emits the slot before fill/border/shadows
-        // and punches the outer-shadow interior hole even under `reduce_transparency`.
+        // Emit the slot under fill/border/shadows (and punch the outer-shadow interior hole) via
+        // `effect_under_fill`, independently of whether Rune must copy the in-window backdrop.
+        // `reduce_transparency` never reads the backdrop, and desktop lenses sample the external
+        // `lens_source`; `OpticalCompositor::render` clears the backdrop request for those slots
+        // so Rune neither splits the pass nor drops partial-frame redraws.
         self.effect(MARK_LIQUID_GLASS)
-            .effect_backdrop(true)
+            .effect_under_fill(true)
+            .effect_backdrop(spec.needs_backdrop())
             .effect_applies_opacity(true)
             .effect_bleed(spec.bleed_pt())
             .effect_data([f32::from_bits(handle), 0.0, 0.0, 0.0])
@@ -59,7 +63,8 @@ impl MacosOpticalElExt for rune::El {
     fn progressive_blur(self, spec: ProgressiveBlurSpec) -> Self {
         let handle = intern_progressive_blur(spec);
         self.effect(spec.mark())
-            .effect_backdrop(true)
+            .effect_under_fill(true)
+            .effect_backdrop(spec.needs_backdrop())
             .effect_applies_opacity(true)
             .effect_data([f32::from_bits(handle), 0.0, 0.0, 0.0])
     }

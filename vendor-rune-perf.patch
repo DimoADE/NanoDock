@@ -1,0 +1,427 @@
+diff --git a/crates/rune/src/compose.rs b/crates/rune/src/compose.rs
+index 8d115c6f93..039b40fa12 100644
+--- a/crates/rune/src/compose.rs
++++ b/crates/rune/src/compose.rs
+@@ -100,6 +100,12 @@ pub trait Compositor<S: 'static>: 'static {
+     /// keep building without changes.
+     fn release_gpu(&mut self) {}
+ 
++    /// Called when the window goes to rest: `all` is true when it is hidden or fully out of sight
++    /// (`GiveBackAll`), false on an ordinary idle rest (`GiveBackUnused`). A compositor drops
++    /// idle GPU scratch it can rebuild lazily on the next render (blur pyramids, temporary
++    /// textures) while keeping cheap pipelines and state. The default does nothing.
++    fn on_rest(&mut self, _all: bool) {}
++
+     /// True while something the compositor draws moves on its own: the window keeps its display
+     /// link running. False lets it go idle (no frames at rest) and rest: a due `wake_after`
+     /// runs `poll` alone and draws only when that poll changed something.
+diff --git a/crates/rune/src/el/effect.rs b/crates/rune/src/el/effect.rs
+index 2833133651..47518c5836 100644
+--- a/crates/rune/src/el/effect.rs
++++ b/crates/rune/src/el/effect.rs
+@@ -20,6 +20,9 @@ pub(crate) struct EffectSlot {
+     pub bleed: f32,
+     /// Asks for a backdrop copy (`El::effect_backdrop`).
+     pub backdrop: bool,
++    /// Emits the slot ahead of the element's own fill, border and shadows (`El::effect_under_fill`)
++    /// without asking for a backdrop copy.
++    pub under_fill: bool,
+     /// The compositor applies `EffectSite::opacity` itself (`El::effect_applies_opacity`).
+     pub applies_opacity: bool,
+     /// The app's payload (`El::effect_data`).
+@@ -33,6 +36,7 @@ impl PartialEq for EffectSlot {
+     fn eq(&self, o: &Self) -> bool {
+         self.bleed == o.bleed
+             && self.backdrop == o.backdrop
++            && self.under_fill == o.under_fill
+             && self.applies_opacity == o.applies_opacity
+             && self.data.map(f32::to_bits) == o.data.map(f32::to_bits)
+             && self.fallback == o.fallback
+@@ -94,6 +98,19 @@ impl El {
+         self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop = on;
+         self
+     }
++    /// Emits this effect slot ahead of the element's own fill, border and shadows, punching the
++    /// same outer-shadow interior hole as [`El::effect_backdrop(true)`](Self::effect_backdrop),
++    /// without requesting a backdrop copy. Combined with
++    /// [`El::effect_applies_opacity(true)`](Self::effect_applies_opacity) this keeps a glass
++    /// compositor painting under the element's own paint while leaving the slot inside the open
++    /// render pass: no full-target `copy_texture_to_texture`, and partial frames
++    /// ([`Compositor::partial_frames`](crate::Compositor::partial_frames)) still redraw in place.
++    /// Use it for compositors that read their own backdrop (such as an external desktop capture)
++    /// or ignore the backdrop entirely (such as `reduce_transparency`).
++    pub fn effect_under_fill(mut self, on: bool) -> Self {
++        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).under_fill = on;
++        self
++    }
+     /// Tell Rune that this effect slot's compositor applies `EffectSite::opacity` (and
+     /// `compose::EffectSlot::opacity`) itself, instead of relying on Rune to wrap a self-fading
+     /// slot in an isolated layer.
+diff --git a/crates/rune/src/platform/win32/dcomp_handover.rs b/crates/rune/src/platform/win32/dcomp_handover.rs
+index 83d5c03e08..1033be9e20 100644
+--- a/crates/rune/src/platform/win32/dcomp_handover.rs
++++ b/crates/rune/src/platform/win32/dcomp_handover.rs
+@@ -11,11 +11,59 @@
+ 
+ #![allow(unsafe_code)]
+ 
++use std::cell::RefCell;
+ use std::sync::OnceLock;
+ 
+ use windows::Win32::Graphics::DirectComposition::{IDCompositionDevice, IDCompositionTarget, IDCompositionVisual};
+ use windows::core::{GUID, HRESULT, Interface};
+ 
++thread_local! {
++    /// One `IDCompositionDevice` shared by every `Handover` made on this thread (the UI thread):
++    /// DirectComposition devices are thread-affine in practice and expensive to create, and one
++    /// device can own targets/visuals for many windows. Cleared and recreated if it is lost.
++    static SHARED_DEVICE: RefCell<Option<IDCompositionDevice>> = const { RefCell::new(None) };
++}
++
++/// `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET` / `DXGI_ERROR_DEVICE_HUNG`.
++const DXGI_ERROR_DEVICE_HUNG: i32 = 0x887A_0006u32 as i32;
++const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
++const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007u32 as i32;
++/// `DCOMPOSITION_ERROR_*` share the `0x8899_00xx` facility range.
++const DCOMPOSITION_ERROR_FACILITY: u32 = 0x8899_0000;
++
++fn is_device_lost(err: &windows::core::Error) -> bool {
++    let code = err.code().0;
++    matches!(code, DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
++        || (code as u32 & 0xFFFF_0000) == DCOMPOSITION_ERROR_FACILITY
++}
++
++/// Returns the thread's shared `IDCompositionDevice`, creating it on first use.
++fn shared_device() -> Result<IDCompositionDevice, String> {
++    SHARED_DEVICE.with(|slot| {
++        if let Some(device) = slot.borrow().as_ref() {
++            return Ok(device.clone());
++        }
++        let created = create_device()?;
++        *slot.borrow_mut() = Some(created.clone());
++        Ok(created)
++    })
++}
++
++/// Drops the thread's cached device (when it is `device`, or always when `device` is `None`) so
++/// the next `shared_device` creates a fresh one after device loss.
++fn clear_shared_device(device: Option<&IDCompositionDevice>) {
++    SHARED_DEVICE.with(|slot| {
++        let mut slot = slot.borrow_mut();
++        let matches = match (slot.as_ref(), device) {
++            (Some(cached), Some(lost)) => cached.as_raw() == lost.as_raw(),
++            _ => true,
++        };
++        if matches {
++            *slot = None;
++        }
++    });
++}
++
+ pub(crate) struct Handover {
+     /// The UI's visual, which the wgpu surface goes on.
+     visual: IDCompositionVisual,
+@@ -43,23 +91,41 @@ impl Handover {
+     /// A device, a target for `hwnd` in either the non-topmost (`false`) or topmost (`true`)
+     /// DirectComposition slot, and a root visual holding the UI's, uncommitted.
+     pub(crate) fn new_with_topmost(hwnd: isize, topmost: bool) -> Result<Handover, String> {
+-        let device = create_device()?;
+-        // SAFETY: COM calls on objects made here, for a window of this process.
+-        unsafe {
+-            let target = device
+-                .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)
+-                .map_err(|e| format!("CreateTargetForHwnd(topmost={topmost}): {e}"))?;
+-            let root = device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
+-            let visual = device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
+-            root.AddVisual(&visual, true, None).map_err(|e| format!("AddVisual: {e}"))?;
+-            target.SetRoot(&root).map_err(|e| format!("SetRoot: {e}"))?;
+-            Ok(Handover {
+-                device,
+-                target,
+-                root,
+-                visual,
+-                topmost,
+-            })
++        // Two attempts: if the shared device was lost, drop it and retry with a fresh one.
++        let mut attempt = 0;
++        loop {
++            let device = shared_device()?;
++            // SAFETY: COM calls on objects made here, for a window of this process.
++            let built = unsafe {
++                (|| -> Result<Handover, windows::core::Error> {
++                    let target = device
++                        .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)?;
++                    let root = device.CreateVisual()?;
++                    let visual = device.CreateVisual()?;
++                    root.AddVisual(&visual, true, None)?;
++                    target.SetRoot(&root)?;
++                    Ok(Handover {
++                        device: device.clone(),
++                        target,
++                        root,
++                        visual,
++                        topmost,
++                    })
++                })()
++            };
++            match built {
++                Ok(handover) => return Ok(handover),
++                Err(e) => {
++                    let lost = is_device_lost(&e);
++                    if lost {
++                        clear_shared_device(Some(&device));
++                    }
++                    if !lost || attempt > 0 {
++                        return Err(format!("Handover(topmost={topmost}): {e}"));
++                    }
++                    attempt += 1;
++                }
++            }
+         }
+     }
+ 
+@@ -106,7 +172,14 @@ impl Handover {
+     /// at DWM's next composition.
+     pub(crate) fn commit(&self) -> Result<(), String> {
+         // SAFETY: a COM call on our device.
+-        unsafe { self.device.Commit() }.map_err(|e| format!("IDCompositionDevice::Commit: {e}"))
++        unsafe { self.device.Commit() }.map_err(|e| {
++            if is_device_lost(&e) {
++                // The shared device is dead: drop the thread's cache so the next Handover builds
++                // on a fresh device instead of failing again.
++                clear_shared_device(Some(&self.device));
++            }
++            format!("IDCompositionDevice::Commit: {e}")
++        })
+     }
+ 
+     /// A visual under the UI's that shows the DirectComposition surface `handle` (a playing clip's
+diff --git a/crates/rune/src/render/image_tests.rs b/crates/rune/src/render/image_tests.rs
+index 5366c2c6e9..76f2c9a134 100644
+--- a/crates/rune/src/render/image_tests.rs
++++ b/crates/rune/src/render/image_tests.rs
+@@ -336,7 +336,7 @@ fn clear_for_park_drops_image_textures_and_reuploads_cleanly() {
+     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (4, 4));
+     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+     assert!(renderer.has_images());
+-    renderer.clear_for_park();
++    renderer.clear_for_park(&gpu.device);
+     assert!(!renderer.has_images(), "parking a renderer drops its image textures");
+     rt.images.invalidate();
+     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (4, 4));
+diff --git a/crates/rune/src/render/pass.rs b/crates/rune/src/render/pass.rs
+index 3ad2354c14..89e159aba8 100644
+--- a/crates/rune/src/render/pass.rs
++++ b/crates/rune/src/render/pass.rs
+@@ -282,7 +282,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
+         scissor: [u32; 4],
+         hook: &mut EffectBackdropHook<'_>,
+     ) -> Option<&'r wgpu::TextureView> {
+-        let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
++        let bd = self.split(renderer, format, origin, size, in_layer, Some(&[instance.layer_bounds()]), |encoder, bd| {
+             let site = EffectSite {
+                 index: at,
+                 instance,
+diff --git a/crates/rune/src/render/upload.rs b/crates/rune/src/render/upload.rs
+index 2b6075fc37..b269b2b744 100644
+--- a/crates/rune/src/render/upload.rs
++++ b/crates/rune/src/render/upload.rs
+@@ -53,6 +53,9 @@ pub(super) struct Uploads {
+     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
+     /// even when zero new glyphs upload on the same frame.
+     atlas_resets: u64,
++    /// Forces the next `prepare` to resend every atlas row and outline record (after parking
++    /// dropped the per-window atlas pages and shrank the outline texture).
++    resend: bool,
+     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
+     pub(super) next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
+     /// The last `prepare` wrote only a loop-only frame's slots.
+@@ -78,7 +81,7 @@ pub(super) struct Uploads {
+ impl Default for Uploads {
+     fn default() -> Uploads {
+         static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
+-        Uploads { staging: None, #[cfg(not(target_arch = "wasm32"))] device: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
++        Uploads { staging: None, #[cfg(not(target_arch = "wasm32"))] device: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, resend: false, next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
+     }
+ }
+@@ -99,6 +102,12 @@ impl Uploads {
+         if self.baseline.heap_bytes() != prev { self.sync_gauge(); }
+     }
+ 
++    /// Asks the next `prepare` to resend all atlas rows and outline records (used after parking
++    /// dropped secondary atlas pages or shrank the outline texture).
++    pub(super) fn request_resend(&mut self) {
++        self.resend = true;
++    }
++
+     #[inline]
+     pub(super) fn shadow_instances(&self) -> Option<&[Instance]> { self.baseline.shadow_instances() }
+ 
+@@ -456,8 +465,9 @@ impl Renderer {
+             crate::frame::stage::StageGuard::default()
+         };
+         let bindings_before = self.layers.binding_generation();
+-        let atlas_reset = self.uploads.atlas_resets != atlas.resets();
++        let atlas_reset = self.uploads.resend || self.uploads.atlas_resets != atlas.resets();
+         if atlas_reset {
++            self.uploads.resend = false;
+             self.uploads.atlas_resets = atlas.resets();
+         }
+         let mut atlas_mutated = false;
+diff --git a/crates/rune/src/render/warm.rs b/crates/rune/src/render/warm.rs
+index 80f07ce85b..dcf2bcc4c8 100644
+--- a/crates/rune/src/render/warm.rs
++++ b/crates/rune/src/render/warm.rs
+@@ -296,7 +296,7 @@ pub(super) fn made() -> bool {
+ /// already waits in the slot, this one goes; so does a device that died while it was hidden.
+ pub(crate) fn park(gpu: Gpu, mut renderer: Renderer, linger: Duration) {
+     if gpu.is_lost() || SLOT.is_stopped() { return; }
+-    renderer.clear_for_park();
++    renderer.clear_for_park(&gpu.device);
+     gpu.queue.submit(std::iter::empty());
+     rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+     let Some(renderer) = renderer.into_warm() else { return };
+diff --git a/crates/rune/src/render/warmup.rs b/crates/rune/src/render/warmup.rs
+index 6089fd5ee6..90b55346a5 100644
+--- a/crates/rune/src/render/warmup.rs
++++ b/crates/rune/src/render/warmup.rs
+@@ -188,7 +188,7 @@ impl Renderer {
+     /// future surface (`warm::park` or a released window whose shared `Gpu` stays alive on a
+     /// sibling), keeping compiled pipelines and the glyph atlas.
+     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+-    pub(crate) fn clear_for_park(&mut self) {
++    pub(crate) fn clear_for_park(&mut self, device: &wgpu::Device) {
+         self.clear_images();
+         self.layers.clear_all();
+         self.backdrops.clear();
+@@ -202,6 +202,25 @@ impl Renderer {
+         self.image_batches.clear();
+         self.count = 0;
+         self.effects.clear();
++        // Secondary glyph atlas pages and the outline texture are per-window GPU copies of
++        // state the shared `Atlas` keeps: drop/shrink them while parked and make the next
++        // `prepare` resend every atlas row and outline record so they rebuild without missing
++        // glyphs.
++        if !self.atlas_pages.is_empty() {
++            self.atlas_pages.clear();
++            self.uploads.request_resend();
++        }
++        if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber
++            && outlines.height() > super::outlines::MIN_ROWS
++        {
++            *outlines = Self::outline_texture(device, super::outlines::MIN_ROWS);
++            self.uploads.request_resend();
++            self.rebind_all(device);
++        }
++        // A large instance buffer from a busy frame shrinks to its floor while parked.
++        if self.instances.shrink_if_oversized(device, 0, 0) {
++            self.uploads.forget_instances();
++        }
+         self.disarm_pose();
+         self.release_damage_retained();
+         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+diff --git a/crates/rune/src/runtime/paint/build/layers.rs b/crates/rune/src/runtime/paint/build/layers.rs
+index ca6c013b85..bea9d8e07b 100644
+--- a/crates/rune/src/runtime/paint/build/layers.rs
++++ b/crates/rune/src/runtime/paint/build/layers.rs
+@@ -608,8 +608,8 @@ impl RuntimeCore {
+         let mut effect_emitted = false;
+         if !own_layer_is_non_opacity
+             && let Some(effect) = n.vis.effect
+-            && effect.backdrop
+             && effect.applies_opacity
++            && (effect.backdrop || effect.under_fill)
+         {
+             effect_emitted = true;
+             let slot_o = (paint_own * pinh.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
+diff --git a/crates/rune/src/runtime/paint/build/snapshot/layers.rs b/crates/rune/src/runtime/paint/build/snapshot/layers.rs
+index b83f91a56c..93a6c96e16 100644
+--- a/crates/rune/src/runtime/paint/build/snapshot/layers.rs
++++ b/crates/rune/src/runtime/paint/build/snapshot/layers.rs
+@@ -231,7 +231,7 @@ impl RuntimeCore {
+             && visible
+             && effective_opacity > 0.001
+             && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001;
+-        let backdrop_effect = n.vis.effect.is_some_and(|e| e.backdrop && e.applies_opacity)
++        let backdrop_effect = n.vis.effect.is_some_and(|e| (e.backdrop || e.under_fill) && e.applies_opacity)
+             && !skip_paint
+             && visible
+             && effective_opacity > 0.001;
+diff --git a/crates/rune/src/runtime/paint/slots.rs b/crates/rune/src/runtime/paint/slots.rs
+index 6d71b8a800..9200626586 100644
+--- a/crates/rune/src/runtime/paint/slots.rs
++++ b/crates/rune/src/runtime/paint/slots.rs
+@@ -72,7 +72,7 @@ pub(in crate::runtime) fn push_backdrop_effect(
+         radii: if continuous { radii.map(|v| -v) } else { radii },
+         fill: [fb_rgb[0], fb_rgb[1], fb_rgb[2], o.clamp(0.0, 1.0)],
+         border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, fb_bw],
+-        params: [1.0, KIND_EFFECT, effect.bleed * k_px, k_px],
++        params: [if effect.backdrop { 1.0 } else { 0.0 }, KIND_EFFECT, effect.bleed * k_px, k_px],
+         uv: effect.data,
+         clip,
+         fade: crate::render::pack_fade(fade, fade_origin, clip),
+diff --git a/crates/rune/src/window/host/app.rs b/crates/rune/src/window/host/app.rs
+index b1e087b0ac..beb94de60b 100644
+--- a/crates/rune/src/window/host/app.rs
++++ b/crates/rune/src/window/host/app.rs
+@@ -103,6 +103,8 @@ pub(crate) trait WindowApp {
+     fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate>;
+     fn compositor_offscreen_wake_finished(&mut self);
+     fn release_compositor_gpu(&mut self);
++    /// `Compositor::on_rest`.
++    fn compositor_on_rest(&mut self, _all: bool) {}
+     fn inspect_frame(&mut self);
+     fn text_idle_owed(&self) -> bool;
+     fn text_idle_turn(&mut self) -> bool;
+@@ -800,6 +802,12 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
+         }
+     }
+ 
++    fn compositor_on_rest(&mut self, all: bool) {
++        if let Some(c) = self.comp.as_mut() {
++            c.on_rest(all);
++        }
++    }
++
+     fn inspect_frame(&mut self) {
+         if let Some(hook) = self.on_frame_drawn.as_mut() {
+             self.rt.with_runtime_mut(|rt| hook(rt));
+diff --git a/crates/rune/src/window/host/lifecycle.rs b/crates/rune/src/window/host/lifecycle.rs
+index 4b8ccefaaa..f694854a54 100644
+--- a/crates/rune/src/window/host/lifecycle.rs
++++ b/crates/rune/src/window/host/lifecycle.rs
+@@ -779,6 +779,7 @@ impl Host {
+         if super::app::give_back_app(&mut *self.app, all, launcher) {
+             self.request_active_redraw();
+         }
++        self.app.compositor_on_rest(all);
+         if let Some((gpu, renderer)) = &mut self.gpu {
+             // Out of sight, what the last frame used goes too, and the staging chunks, without
+             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
+diff --git a/crates/rune/src/window/host/lifecycle/close.rs b/crates/rune/src/window/host/lifecycle/close.rs
+index 5b65630bc4..4969de3693 100644
+--- a/crates/rune/src/window/host/lifecycle/close.rs
++++ b/crates/rune/src/window/host/lifecycle/close.rs
+@@ -552,7 +552,7 @@ impl Host {
+                 self.terminal_loss.prepare_clean_gpu_drop(Some(&gpu));
+                 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+                 if can_park {
+-                    renderer.clear_for_park();
++                    renderer.clear_for_park(&gpu.device);
+                     super::super::gpu_loss::publish_gpu_snapshots(&renderer, self.app.rt(), &self.native_handle);
+                     self.retire.retire_now(&gpu, crate::time::now());
+                     self.parked_gpu = Some((gpu, renderer));
+diff --git a/crates/rune/src/window/host/park_gpu_tests.rs b/crates/rune/src/window/host/park_gpu_tests.rs
+index f360077fea..daebc8eb28 100644
+--- a/crates/rune/src/window/host/park_gpu_tests.rs
++++ b/crates/rune/src/window/host/park_gpu_tests.rs
+@@ -192,7 +192,7 @@ fn clear_for_park_drops_surface_textures_while_preserving_renderer_for_reopen()
+     assert!(renderer.has_images());
+     assert!(renderer.has_retained_damage());
+ 
+-    renderer.clear_for_park();
++    renderer.clear_for_park(&gpu.device);
+     assert!(!renderer.has_images(), "clear_for_park must drop image textures");
+     assert!(!renderer.has_retained_damage(), "clear_for_park must drop retained damage texture");
+     assert_eq!(renderer.device_key(), original_key, "reused renderer keeps its identity and compiled pipelines");

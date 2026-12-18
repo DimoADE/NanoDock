@@ -295,6 +295,17 @@ impl OpticalPass {
         }
     }
 
+    /// Releases the blur pyramid's GPU textures (and bind groups that sample them) when the
+    /// window rests or is hidden. The next `prepare_sites` recreates the pyramid on demand.
+    pub(crate) fn release_pyramid(&mut self) {
+        self.pyramid = None;
+        self.lens_blur_ready = false;
+        self.lens_region = None;
+        self.lens_pyramid = None;
+        self.lg_binds.clear();
+        self.pb_binds.clear();
+    }
+
     pub(super) fn ensure_buf(
         device: &wgpu::Device,
         buf: &mut Option<wgpu::Buffer>,

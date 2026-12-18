@@ -1064,6 +1064,44 @@ fn squircle_icon_generation_encoding_changes_and_stays_finite() {
 }
 
 #[test]
+fn release_gpu_keeps_shared_cache_for_other_compositors() {
+    use std::sync::Arc;
+
+    use rune::compose::Compositor;
+
+    use crate::OpticalCompositor;
+    use crate::compositor::shared_cache_for_compositor;
+
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    evict_device_cache(&gpu.device);
+    let shared_a = shared_cache_for_compositor(&gpu.device);
+    let shared_b = shared_cache_for_compositor(&gpu.device);
+    assert!(
+        Arc::ptr_eq(&shared_a, &shared_b),
+        "compositors on the same device share one optical cache"
+    );
+
+    let mut closing = OpticalCompositor::new();
+    closing.attach_device_for_test(&gpu.device);
+    <OpticalCompositor as Compositor<()>>::release_gpu(&mut closing);
+
+    let still_live = shared_cache_for_compositor(&gpu.device);
+    assert!(
+        Arc::ptr_eq(&shared_a, &still_live),
+        "releasing one compositor's GPU state must not evict another compositor's shared cache"
+    );
+
+    drop(shared_a);
+    drop(shared_b);
+    drop(still_live);
+    let recreated = shared_cache_for_compositor(&gpu.device);
+    assert!(!recreated.lg.is_compiled());
+    evict_device_cache(&gpu.device);
+}
+
+#[test]
 fn pyramid_pass_evicts_vram_after_idle_frames_and_rebuilds_on_demand() {
     use std::sync::Arc;
 
