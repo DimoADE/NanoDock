@@ -210,15 +210,21 @@ index 5366c2c6e9..76f2c9a134 100644
      rt.images.invalidate();
      renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (4, 4));
 diff --git a/crates/rune/src/render/pass.rs b/crates/rune/src/render/pass.rs
-index 3ad2354c14..89e159aba8 100644
+index 3ad2354c14..56b896aae1 100644
 --- a/crates/rune/src/render/pass.rs
 +++ b/crates/rune/src/render/pass.rs
-@@ -282,7 +282,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
+@@ -282,7 +282,13 @@ impl<'a, 'p> ActivePass<'a, 'p> {
          scissor: [u32; 4],
          hook: &mut EffectBackdropHook<'_>,
      ) -> Option<&'r wgpu::TextureView> {
 -        let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
-+        let bd = self.split(renderer, format, origin, size, in_layer, Some(&[instance.layer_bounds()]), |encoder, bd| {
++        // Include a blur-filter halo around the slot bounds so multi-level dual-filter pyramids
++        // sample authentic surrounding pixels instead of uncopied border texels, while still
++        // avoiding full-viewport copies for small local glass controls on large windows.
++        let b = instance.layer_bounds();
++        let halo = (128.0 * instance.params[3].max(1.0)).max(instance.params[2]);
++        let copy_rect = [b[0] - halo, b[1] - halo, b[2] + halo, b[3] + halo];
++        let bd = self.split(renderer, format, origin, size, in_layer, Some(&[copy_rect]), |encoder, bd| {
              let site = EffectSite {
                  index: at,
                  instance,
