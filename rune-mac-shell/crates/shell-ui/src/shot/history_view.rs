@@ -6,14 +6,16 @@
 //! Each row exposes a top-right 3-dot trigger (`⋮`) and right-click context menu sharing the same
 //! Liquid Glass action sheet.
 
+use std::cell::Cell;
+
 use macos_kit::containers::MacScrollArea;
 use macos_kit::controls::{ButtonRole, MacIconButton};
 use macos_kit::icons::MacIcon;
 use macos_kit::overlays::{MacMenu, MacMenuItem};
 use macos_kit::tokens::glass::ScrollEdgeStyle;
 use macos_kit::tokens::typography::{MacTextRole, MacTypography};
-use macos_kit::{ControlSize, MacTextStyleExt, MacTheme};
-use rune::{Color, El, PointerPress, Spring, SurfaceFit, Transition, Tx, col, el, icon, row, spacer, text};
+use macos_kit::{ControlSize, MacTextStyleExt, MacTheme, VirtualViewportSpec, compute_virtual_slice};
+use rune::{Color, El, PointerPress, ScrollPos, Spring, SurfaceFit, Transition, Tx, col, el, icon, row, spacer, text};
 
 use crate::colors::{shot_annotation_swatches, shot_palette};
 
@@ -28,14 +30,109 @@ pub const HISTORY_RAIL_RADIUS_DIP: f32 = 20.0;
 pub const HISTORY_RAIL_WIDTH_DIP: f32 = 304.0;
 
 const HISTORY_LIST_PAD_DIP: f32 = 8.0;
+const HISTORY_ROW_GAP_DIP: f32 = 4.0;
 const HISTORY_ROW_RADIUS_DIP: f32 = 12.0;
 const HISTORY_THUMB_W_DIP: f32 = 96.0;
 const HISTORY_THUMB_H_DIP: f32 = 60.0;
+const HISTORY_ROW_EST_H_DIP: f32 = HISTORY_THUMB_H_DIP + 16.0;
 const HISTORY_NESTED_THUMB_W_DIP: f32 = 64.0;
 const HISTORY_NESTED_THUMB_H_DIP: f32 = 40.0;
+const HISTORY_NESTED_ROW_EST_H_DIP: f32 = HISTORY_NESTED_THUMB_H_DIP + 10.0;
+const HISTORY_NESTED_ROW_GAP_DIP: f32 = 3.0;
 const HISTORY_MENU_W_DIP: f32 = 164.0;
 const HISTORY_MENU_EST_H_DIP: f32 = 186.0;
 const HISTORY_MENU_MARGIN_DIP: f32 = 8.0;
+
+thread_local! {
+    /// `(scroll_y_dip, viewport_h_dip, rendered_start, rendered_end)` tracked per UI thread so
+    /// [`ShotHistoryState`] preserves its public struct layout while virtualizing long lists.
+    static HISTORY_VIRTUAL_SCROLL: Cell<(f32, f32, usize, usize)> =
+        const { Cell::new((0.0, 0.0, 0, 0)) };
+}
+
+fn estimated_history_item_height(item: &ShotHistoryItemView, state: &ShotHistoryState) -> f32 {
+    let ann_count = item.annotated_children.len();
+    let is_expanded = !state.show_annotated_directly && ann_count > 0 && state.is_expanded(&item.id);
+    if !is_expanded {
+        HISTORY_ROW_EST_H_DIP
+    } else {
+        let nested_h = ann_count as f32 * HISTORY_NESTED_ROW_EST_H_DIP
+            + ann_count.saturating_sub(1) as f32 * HISTORY_NESTED_ROW_GAP_DIP
+            + 6.0;
+        HISTORY_ROW_EST_H_DIP + nested_h
+    }
+}
+
+fn compute_history_virtual_window(
+    state: &ShotHistoryState,
+    scroll_y: f32,
+    viewport_h: f32,
+) -> (usize, usize, f32, f32) {
+    let n = state.items.len();
+    if n == 0 {
+        return (0, 0, 0.0, 0.0);
+    }
+    let has_expanded = !state.show_annotated_directly
+        && !state.expanded_ids.is_empty()
+        && state
+            .items
+            .iter()
+            .any(|it| !it.annotated_children.is_empty() && state.is_expanded(&it.id));
+    if !has_expanded {
+        let stride = HISTORY_ROW_EST_H_DIP + HISTORY_ROW_GAP_DIP;
+        let slice = compute_virtual_slice(VirtualViewportSpec::new(n, stride, scroll_y, viewport_h));
+        let top_spacer = if slice.start > 0 {
+            (slice.top_spacer_height - HISTORY_ROW_GAP_DIP).max(0.0)
+        } else {
+            0.0
+        };
+        let bottom_spacer = if slice.end < n {
+            (slice.bottom_spacer_height - HISTORY_ROW_GAP_DIP).max(0.0)
+        } else {
+            0.0
+        };
+        return (slice.start, slice.end, top_spacer, bottom_spacer);
+    }
+
+    let mut offsets: Vec<(f32, f32)> = Vec::with_capacity(n);
+    let mut y = 0.0f32;
+    for (i, item) in state.items.iter().enumerate() {
+        let h = estimated_history_item_height(item, state);
+        offsets.push((y, h));
+        y += h;
+        if i + 1 < n {
+            y += HISTORY_ROW_GAP_DIP;
+        }
+    }
+    let total_h = y;
+    let avg_stride = (total_h / n as f32).max(HISTORY_ROW_EST_H_DIP + HISTORY_ROW_GAP_DIP);
+    let base = compute_virtual_slice(VirtualViewportSpec::new(n, avg_stride, scroll_y, viewport_h));
+    let overscan_px = avg_stride * 4.0;
+    let vis_top = (scroll_y - overscan_px).max(0.0);
+    let vis_bot = scroll_y + viewport_h + overscan_px;
+
+    let mut start = base.start.min(n - 1);
+    while start > 0 && offsets[start].0 > vis_top {
+        start -= 1;
+    }
+    let mut end = base.end.min(n);
+    while end < n && offsets[end].0 <= vis_bot {
+        end += 1;
+    }
+    let end = end.max(start + 1).min(n);
+    let top_spacer = if start > 0 {
+        (offsets[start].0 - HISTORY_ROW_GAP_DIP).max(0.0)
+    } else {
+        0.0
+    };
+    let rendered_end_y = offsets[end - 1].0 + offsets[end - 1].1;
+    let bottom_spacer = if end < n {
+        (total_h - rendered_end_y - HISTORY_ROW_GAP_DIP).max(0.0)
+    } else {
+        0.0
+    };
+    (start, end, top_spacer, bottom_spacer)
+}
 
 fn source_app_dot_color(source_app: &str, fallback: Color) -> Color {
     let trimmed = source_app.trim();
@@ -615,20 +712,69 @@ pub fn shot_history_view(state: &ShotHistoryState) -> El {
     let scroll_body = if state.items.is_empty() {
         build_empty_state(state)
     } else {
+        let (saved_y, saved_vh, _, _) = HISTORY_VIRTUAL_SCROLL.with(Cell::get);
+        let viewport_h = if saved_vh > 40.0 {
+            saved_vh
+        } else {
+            (state.panel_height_dip - 48.0).max(240.0)
+        };
+        let (start, end, top_spacer, bottom_spacer) =
+            compute_history_virtual_window(state, saved_y, viewport_h);
+        HISTORY_VIRTUAL_SCROLL.with(|c| c.set((saved_y, viewport_h, start, end)));
+
         let mut list = col()
             .key("shot-history-list")
             .w_full()
             .padding(HISTORY_LIST_PAD_DIP)
-            .gap(4.0);
-        for item in &state.items {
+            .gap(HISTORY_ROW_GAP_DIP);
+        if top_spacer > 0.0 {
+            list = list.child(
+                el().key("shot-history-vtop")
+                    .w_full()
+                    .h(top_spacer)
+                    .a11y_hidden(),
+            );
+        }
+        for item in &state.items[start..end] {
             list = list.child(build_history_row(item, state));
         }
-        list
+        if bottom_spacer > 0.0 {
+            list = list.child(
+                el().key("shot-history-vbot")
+                    .w_full()
+                    .h(bottom_spacer)
+                    .a11y_hidden(),
+            );
+        }
+        list.on_mount(|_st: &mut ShotHistoryState, tx: &mut Tx| {
+            HISTORY_VIRTUAL_SCROLL.with(|c| c.set((0.0, 0.0, 0, 0)));
+            tx.live_only();
+        })
+        .on_layout_tx(|st: &mut ShotHistoryState, _rect, tx: &mut Tx| {
+            let (cur_y, cur_vh, prev_start, prev_end) = HISTORY_VIRTUAL_SCROLL.with(Cell::get);
+            let eff_vh = if cur_vh > 40.0 {
+                cur_vh
+            } else {
+                (st.panel_height_dip - 48.0).max(240.0)
+            };
+            let (next_start, next_end, _, _) = compute_history_virtual_window(st, cur_y, eff_vh);
+            if (next_start, next_end) != (prev_start, prev_end) {
+                HISTORY_VIRTUAL_SCROLL.with(|c| c.set((cur_y, eff_vh, next_start, next_end)));
+            } else {
+                tx.live_only();
+            }
+        })
     };
 
     let scrollable = MacScrollArea::new("shot-history-scroll", scroll_body)
         .edge_style(ScrollEdgeStyle::Soft)
         .grow(1.0)
+        .on_scroll_offset(|pos: ScrollPos| {
+            HISTORY_VIRTUAL_SCROLL.with(|c| {
+                let (_, _, s, e) = Cell::get(c);
+                c.set((pos.offset[1].max(0.0), pos.viewport[1].max(0.0), s, e));
+            });
+        })
         .build(&theme);
 
     let panel = col()
@@ -668,8 +814,9 @@ pub fn shot_history_view(state: &ShotHistoryState) -> El {
         .w_full()
         .h_full()
         .motion(Spring::NONE)
-        .on_pointer_move(|st: &mut ShotHistoryState, pt: PointerPress| {
+        .on_pointer_move_local(|st: &mut ShotHistoryState, pt, tx: &mut Tx| {
             st.last_pointer_dip = (pt.x, pt.y);
+            tx.live_only();
         })
         .child(glass_panel);
 

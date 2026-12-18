@@ -715,7 +715,7 @@ impl PopoverState {
     pub fn close(&mut self) {
         self.clear_window_fan_hover(None);
         self.flush_confirm_flash_action();
-        self.clear_photo_cache();
+        self.clear_cached_textures();
         self.is_open = false;
         self.drag_out_dimmed = false;
         self.hover_switch_instant = false;
@@ -747,7 +747,7 @@ impl PopoverState {
     pub fn hard_hide(&mut self) {
         self.clear_window_fan_hover(None);
         self.flush_confirm_flash_action();
-        self.clear_photo_cache();
+        self.clear_cached_textures();
         self.is_open = false;
         self.drag_out_dimmed = false;
         self.hover_switch_instant = false;
@@ -778,6 +778,10 @@ impl PopoverState {
 
     /// Snaps the entrance spring directly to its settled pose (`scale = 1.0`, `opacity = 1.0`).
     pub fn snap_open_settled(&mut self) {
+        self.sync_photo_cache_for_content();
+        self.sync_window_fan_textures();
+        self.sync_downloads_stack_icons();
+        self.sync_notification_icons();
         self.is_open = true;
         self.confirm_flash = None;
         self.hovered_menu_index = None;

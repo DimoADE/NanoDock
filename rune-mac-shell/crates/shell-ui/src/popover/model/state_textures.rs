@@ -13,13 +13,41 @@ use super::state::PopoverState;
 /// handle so repeated refreshes skip redundant `rgba.clone()` and GPU texture uploads.
 pub(crate) type CachedTextureSig = (u32, u32, u64);
 
-/// Fast deterministic content hash for an [`RgbaImage`] (FNV-1a 64-bit over dimensions + pixels).
+/// Fast O(1) deterministic content fingerprint for an [`RgbaImage`].
+///
+/// Small icons (`<= 1024` bytes) are hashed in full; larger thumbnails/images hash `(width, height,
+/// len)` plus the first 256 bytes, 32 evenly strided 16-byte interior slices, and the last 256
+/// bytes (~1 KB max) in 8-byte words so texture sync takes microseconds instead of scanning
+/// multi-megabyte buffers byte-by-byte.
 pub(crate) fn rgba_image_sig(img: &RgbaImage) -> CachedTextureSig {
+    const FULL_HASH_MAX_BYTES: usize = 1024;
+    const EDGE_SAMPLE_BYTES: usize = 256;
+    const STRIDE_SAMPLES: usize = 32;
+    const STRIDE_CHUNK_BYTES: usize = 16;
+
     let mut hasher = Fnv1a64::new();
     img.width.hash(&mut hasher);
     img.height.hash(&mut hasher);
-    img.rgba.len().hash(&mut hasher);
-    hasher.write(&img.rgba);
+    let bytes = img.rgba.as_slice();
+    bytes.len().hash(&mut hasher);
+    if bytes.len() <= FULL_HASH_MAX_BYTES {
+        hasher.write_words(bytes);
+    } else {
+        hasher.write_words(&bytes[..EDGE_SAMPLE_BYTES]);
+        let mid_start = EDGE_SAMPLE_BYTES;
+        let mid_end = bytes.len() - EDGE_SAMPLE_BYTES;
+        let mid_span = mid_end.saturating_sub(mid_start);
+        if mid_span >= STRIDE_CHUNK_BYTES {
+            let step = (mid_span - STRIDE_CHUNK_BYTES) / STRIDE_SAMPLES.max(1);
+            for i in 0..STRIDE_SAMPLES {
+                let off = mid_start + (i * step).min(mid_span - STRIDE_CHUNK_BYTES);
+                hasher.write_words(&bytes[off..off + STRIDE_CHUNK_BYTES]);
+            }
+        } else {
+            hasher.write_words(&bytes[mid_start..mid_end]);
+        }
+        hasher.write_words(&bytes[mid_end..]);
+    }
     (img.width, img.height, hasher.finish())
 }
 
@@ -29,6 +57,21 @@ impl Fnv1a64 {
     #[inline]
     fn new() -> Self {
         Self(0xcbf29ce484222325)
+    }
+
+    #[inline]
+    fn write_words(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h ^= u64::from_le_bytes(chunk);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for &b in remainder {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
     }
 }
 
@@ -40,16 +83,39 @@ impl Hasher for Fnv1a64 {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        self.0 = h;
+        self.write_words(bytes);
     }
 }
 
 impl PopoverState {
+    /// Releases all GPU texture handles (`window_fan_*`, `downloads_stack_*`, `notification_icons`,
+    /// `photo_cache`, `gallery_drag_tree`) and large cached preview trees without altering
+    /// `self.content` variant identity.
+    pub fn clear_cached_textures(&mut self) {
+        self.clear_photo_cache();
+        self.window_fan_thumbs.clear();
+        self.window_fan_thumb_sigs.clear();
+        self.window_fan_icons.clear();
+        self.window_fan_icon_sigs.clear();
+        self.downloads_stack_icons.clear();
+        self.downloads_stack_icon_sigs.clear();
+        self.notification_icons.clear();
+        self.gallery_drag_tree = None;
+        if let PopoverContent::WidgetGallery(gal) = &mut self.content {
+            gal.preview_cache.clear();
+            gal.active_drag = None;
+        }
+    }
+
+    /// Releases cached textures and resets `self.content` to a lightweight empty default when the
+    /// popover is closed, freeing large backing payloads between show cycles.
+    pub fn clear_hidden_content(&mut self) {
+        self.clear_cached_textures();
+        if !self.is_open {
+            self.content = PopoverContent::default();
+        }
+    }
+
     pub(crate) fn sync_window_fan_textures(&mut self) {
         let PopoverContent::WindowFan { ref windows, .. } = self.content else {
             self.window_fan_thumbs.clear();

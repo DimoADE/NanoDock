@@ -346,6 +346,10 @@ fn build_virtual_rows(
 
     let total_rows = state.rows.len();
     let on_hydrate = callbacks.on_request_viewport_hydrate.clone();
+    let last_hydrated = std::sync::Arc::new((
+        std::sync::atomic::AtomicUsize::new(slice.start_index),
+        std::sync::atomic::AtomicUsize::new(slice.end_index),
+    ));
 
     col()
         .key(RESULT_SCROLL_KEY)
@@ -361,7 +365,17 @@ fn build_virtual_rows(
                     pos.offset[1],
                     body_h,
                 ));
-                cb(next.start_index, next.end_index);
+                let prev_start = last_hydrated.0.load(std::sync::atomic::Ordering::Relaxed);
+                let prev_end = last_hydrated.1.load(std::sync::atomic::Ordering::Relaxed);
+                if next.start_index != prev_start || next.end_index != prev_end {
+                    last_hydrated
+                        .0
+                        .store(next.start_index, std::sync::atomic::Ordering::Relaxed);
+                    last_hydrated
+                        .1
+                        .store(next.end_index, std::sync::atomic::Ordering::Relaxed);
+                    cb(next.start_index, next.end_index);
+                }
             }
         })
         .child(list)

@@ -1,5 +1,7 @@
 //! 28pt Explorer bottom bar: clickable archive breadcrumbs, selection summary, and savings stats.
 
+use std::collections::HashSet;
+
 use macos_kit::icons::MacIcon;
 use macos_kit::{MacTextStyleExt, MacTheme};
 use rune::{El, TextStyle, col, el, icon, row, spacer, text};
@@ -165,10 +167,11 @@ fn build_selection_summary(
         return None;
     }
     let count = tab.selected_ids.len();
+    let selected_set: HashSet<&str> = tab.selected_ids.iter().map(String::as_str).collect();
     let total_sel_bytes: u64 = tab
         .entries
         .iter()
-        .filter(|e| tab.selected_ids.iter().any(|id| id == &e.id))
+        .filter(|e| selected_set.contains(e.id.as_str()))
         .map(|e| e.size_bytes)
         .sum();
     let summary = format!(

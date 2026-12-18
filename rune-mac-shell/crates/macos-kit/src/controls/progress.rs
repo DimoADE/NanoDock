@@ -974,7 +974,7 @@ impl MacSpinner {
                     phase,
                     stops: SPINNER_STOPS,
                     still,
-                    fps: Cycle::DISPLAY_RATE,
+                    fps: 24.0,
                 })
             };
             root = root.child(blade);

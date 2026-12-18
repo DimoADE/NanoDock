@@ -8,9 +8,9 @@ const MAX_SUBSTEP_SECS: f32 = 0.008;
 /// Maximum delta time processed in a single tick (`64 ms`).
 const MAX_FRAME_DT_SECS: f32 = 0.064;
 /// Settling position threshold for normalized `0..1` scalar springs (opacity, scale, progress).
-const SETTLE_POS_EPS: f32 = 0.0005;
+const SETTLE_POS_EPS: f32 = 0.002;
 /// Settling velocity threshold for normalized `0..1` scalar springs.
-const SETTLE_VEL_EPS: f32 = 0.005;
+const SETTLE_VEL_EPS: f32 = 0.02;
 /// Settling position threshold for DIP/pixel-space springs (`slot_y`, `drop_pos`).
 pub const SETTLE_PX_POS_EPS: f32 = 0.05;
 /// Settling velocity threshold (DIP/s) for DIP/pixel-space springs (`slot_y`, `drop_pos`).

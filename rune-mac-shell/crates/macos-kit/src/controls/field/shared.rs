@@ -108,5 +108,5 @@ pub(super) const CARET_BREATHE_CYCLE: Cycle = Cycle {
         (1.0000, 1.0000),
     ],
     still: 1.0,
-    fps: Cycle::DISPLAY_RATE,
+    fps: 24.0,
 };

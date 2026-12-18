@@ -1,6 +1,9 @@
 //! Virtualized Explorer entry table: 28pt sticky sortable header, r=8pt accent selected capsule,
 //! lock icon, 28×4pt compression ratio micro-bar, temp-edit banner, and drag-over drop prompt.
 
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+
 use macos_kit::controls::{ButtonRole, MacButton};
 use macos_kit::icons::MacIcon;
 use macos_kit::tokens::MacAccent;
@@ -155,28 +158,52 @@ fn build_virtual_list(
     state: &NanoArchiveState, tab: &ArchiveTabState, rows: &[&ArchiveEntryRow],
     body_h: f32, theme: &MacTheme, colors: &FilesColors,
 ) -> El {
-    let slice = compute_virtual_slice(VirtualViewportSpec::new(rows.len(), ROW_HEIGHT_DIP, tab.scroll_offset, body_h));
+    let total_rows = rows.len();
+    let slice = compute_virtual_slice(VirtualViewportSpec::new(total_rows, ROW_HEIGHT_DIP, tab.scroll_offset, body_h));
+    let selected_set: HashSet<&str> = tab.selected_ids.iter().map(String::as_str).collect();
     let mut list = col().key("archive-virtual-rows").role("list").w_full().py(4.0);
     if slice.top_spacer_height > 0.0 {
         list = list.child(el().key("archive-vtop").w_full().h(slice.top_spacer_height).a11y_hidden());
     }
     for idx in slice.range() {
-        list = list.child(build_entry_row(state, tab, rows[idx], idx, theme, colors));
+        let entry = rows[idx];
+        let selected = selected_set.contains(entry.id.as_str());
+        list = list.child(build_entry_row(state, selected, entry, idx, theme, colors));
     }
     if slice.bottom_spacer_height > 0.0 {
         list = list.child(el().key("archive-vbot").w_full().h(slice.bottom_spacer_height).a11y_hidden());
     }
+    let rendered_win = (slice.start, slice.end);
+    let scroll_bits = state.live_scroll_y_bits.clone();
     col()
         .key("archive-table-scroll").w_full().grow(1.0).min_h(0.0)
-        .scroll(ScrollSpec::default()).on_scroll_offset(|_: ScrollPos| {}).child(list)
+        .scroll(ScrollSpec::default())
+        .on_scroll_offset(move |pos: ScrollPos| {
+            scroll_bits.store(pos.offset[1].max(0.0).to_bits(), Ordering::Relaxed);
+        })
+        .child(list.on_layout_tx(move |st: &mut NanoArchiveState, _rect, tx: &mut Tx| {
+            let live_y = f32::from_bits(st.live_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
+            let next_slice = compute_virtual_slice(VirtualViewportSpec::new(
+                total_rows,
+                ROW_HEIGHT_DIP,
+                live_y,
+                body_h,
+            ));
+            let window_changed = (next_slice.start, next_slice.end) != rendered_win;
+            if let Some(tab_mut) = st.active_tab_mut() {
+                tab_mut.scroll_offset = live_y;
+            }
+            if !window_changed {
+                tx.live_only();
+            }
+        }))
 }
 
 fn build_entry_row(
-    state: &NanoArchiveState, tab: &ArchiveTabState, entry: &ArchiveEntryRow,
+    state: &NanoArchiveState, selected: bool, entry: &ArchiveEntryRow,
     idx: usize, theme: &MacTheme, colors: &FilesColors,
 ) -> El {
     let p = theme.palette();
-    let selected = tab.selected_ids.iter().any(|id| id == &entry.id);
     let active_sel = selected && state.window_active;
     let bg = if active_sel { colors.row_selected_bg }
         else if selected { colors.row_selected_inactive_bg }

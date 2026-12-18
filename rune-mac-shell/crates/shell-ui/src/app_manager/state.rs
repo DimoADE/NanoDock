@@ -2,6 +2,8 @@
 //! keyboard shortcuts for NanoAppManager.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use rune::{Key, Mods, TextEdit};
 
@@ -52,6 +54,11 @@ pub struct NanoAppManagerState {
 
     pub on_action: Option<AppMgrActionCallback>,
     pub on_window_control: Option<AppMgrWindowControlCallback>,
+    pub list_scroll_offset: f32,
+    #[doc(hidden)]
+    pub list_scroll_y_bits: Arc<AtomicU32>,
+    #[doc(hidden)]
+    pub list_viewport_h_bits: Arc<AtomicU32>,
 }
 
 impl Default for NanoAppManagerState {
@@ -85,6 +92,9 @@ impl Default for NanoAppManagerState {
             toast_message: None,
             on_action: None,
             on_window_control: None,
+            list_scroll_offset: 0.0,
+            list_scroll_y_bits: Arc::new(AtomicU32::new(0)),
+            list_viewport_h_bits: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -413,19 +423,53 @@ fn matches_app_filter(app: &AppEntry, filter: AppFilter) -> bool {
 }
 
 fn matches_search_query(app: &AppEntry, q: &str) -> bool {
-    app.name.to_lowercase().contains(q)
-        || app.publisher.to_lowercase().contains(q)
-        || app.search_keywords.to_lowercase().contains(q)
-        || app.kind_label.to_lowercase().contains(q)
+    contains_ignore_case(&app.name, q)
+        || contains_ignore_case(&app.publisher, q)
+        || contains_ignore_case(&app.search_keywords, q)
+        || contains_ignore_case(&app.kind_label, q)
 }
 
 fn compare_apps(a: &AppEntry, b: &AppEntry, sort: AppSortMode) -> Ordering {
     match sort {
         AppSortMode::Size => b.total_mb().cmp(&a.total_mb()),
         AppSortMode::Cache => b.cache_mb.cmp(&a.cache_mb),
-        AppSortMode::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        AppSortMode::Name => cmp_ignore_case(&a.name, &b.name),
     }
-    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    .then_with(|| cmp_ignore_case(&a.name, &b.name))
+}
+
+#[inline]
+fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ba, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+#[inline]
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        return h.len() >= n.len()
+            && h.windows(n.len())
+                .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b));
+    }
+    if !haystack.chars().any(char::is_uppercase) {
+        return haystack.contains(needle_lower);
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 fn build_initial_wizard(app: &AppEntry, mode: UninstallMode, has_locks: bool) -> UninstallWizardState {

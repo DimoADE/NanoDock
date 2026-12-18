@@ -496,9 +496,9 @@ impl NanoMonitorState {
             .iter()
             .filter(|item| {
                 query.is_empty()
-                    || item.name.to_ascii_lowercase().contains(&query)
-                    || item.publisher.to_ascii_lowercase().contains(&query)
-                    || item.source_label.to_ascii_lowercase().contains(&query)
+                    || contains_ascii_ignore_case(&item.name, &query)
+                    || contains_ascii_ignore_case(&item.publisher, &query)
+                    || contains_ascii_ignore_case(&item.source_label, &query)
             })
             .collect()
     }
@@ -515,8 +515,8 @@ impl NanoMonitorState {
             })
             .filter(|svc| {
                 query.is_empty()
-                    || svc.name.to_ascii_lowercase().contains(&query)
-                    || svc.display_name.to_ascii_lowercase().contains(&query)
+                    || contains_ascii_ignore_case(&svc.name, &query)
+                    || contains_ascii_ignore_case(&svc.display_name, &query)
                     || (svc.pid > 0 && svc.pid.to_string().contains(&query))
             })
             .collect()
@@ -532,9 +532,9 @@ impl NanoMonitorState {
                     || port.local_port.to_string().contains(&query)
                     || port.remote_port.to_string().contains(&query)
                     || port.pid.to_string().contains(&query)
-                    || port.process_name.to_ascii_lowercase().contains(&query)
-                    || port.protocol.to_ascii_lowercase().contains(&query)
-                    || port.local_addr.to_ascii_lowercase().contains(&query)
+                    || contains_ascii_ignore_case(&port.process_name, &query)
+                    || contains_ascii_ignore_case(&port.protocol, &query)
+                    || contains_ascii_ignore_case(&port.local_addr, &query)
             })
             .collect()
     }
@@ -558,14 +558,14 @@ fn matches_process_query(p: &MonitorProcessItem, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    if p.name.to_ascii_lowercase().contains(query)
-        || p.app_group.to_ascii_lowercase().contains(query)
+    if contains_ascii_ignore_case(&p.name, query)
+        || contains_ascii_ignore_case(&p.app_group, query)
         || p.pid.to_string().contains(query)
     {
         return true;
     }
     if let Some(exe) = &p.exe_path
-        && exe.to_ascii_lowercase().contains(query)
+        && contains_ascii_ignore_case(exe, query)
     {
         return true;
     }
@@ -593,10 +593,7 @@ fn compare_processes(
     dir: SortDir,
 ) -> Ordering {
     let base = match col {
-        MonitorSortColumn::Name => a
-            .name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase()),
+        MonitorSortColumn::Name => cmp_ascii_ignore_case(&a.name, &b.name),
         MonitorSortColumn::Pid => a.pid.cmp(&b.pid),
         MonitorSortColumn::Cpu => cmp_f32(a.cpu_percent, b.cpu_percent),
         MonitorSortColumn::Memory => a.memory_working_set_bytes.cmp(&b.memory_working_set_bytes),
@@ -620,4 +617,29 @@ fn cmp_f32(a: f32, b: f32) -> Ordering {
     let na = if a.is_finite() { a } else { 0.0 };
     let nb = if b.is_finite() { b } else { 0.0 };
     na.partial_cmp(&nb).unwrap_or(Ordering::Equal)
+}
+
+#[inline]
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if hay.len() < needle.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|w| w.iter().zip(needle).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }

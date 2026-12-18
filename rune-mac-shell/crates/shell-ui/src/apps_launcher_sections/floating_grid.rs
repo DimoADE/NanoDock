@@ -2,7 +2,6 @@
 //! drag-to-merge `"未命名"` folders, scroll/paging mode, mouse drag scroll/swipe, and folder modal)
 //! for the Floating Apps Launcher card.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use rune::{Color, Drag, El, Phase, Spring, TextStyle, Tx, col, el, row, text, text_input};
@@ -20,7 +19,6 @@ use crate::tokens::{
 };
 
 use super::menus::{jiggle_sequence, remove_badge_el, untitled_folder_name};
-use super::model::AppsLauncherItem;
 use super::sections::LauncherThemeCtx;
 use super::state::{AppsLauncherState, FloatingTileDrag};
 
@@ -86,12 +84,7 @@ impl FloatingGridGeom {
     }
 }
 
-fn folder_mini_preview(
-    s: &AppsLauncherState,
-    catalog: &HashMap<&str, &AppsLauncherItem>,
-    members: &[String],
-    size: f32,
-) -> El {
+fn folder_mini_preview(s: &AppsLauncherState, members: &[String], size: f32) -> El {
     let side = size * 0.88;
     let cell = side * 0.29;
     let inset = (side - 3.0 * cell) * 0.5;
@@ -104,7 +97,7 @@ fn folder_mini_preview(
         s.reduce_transparency,
     );
     for (i, id) in members.iter().take(9).enumerate() {
-        if let Some(app) = catalog.get(id.as_str()) {
+        if let Some(app) = s.app_by_id(id.as_str()) {
             let x = inset + (i % 3) as f32 * cell;
             let y = inset + (i / 3) as f32 * cell;
             box_el = box_el.child(app.classic_icon(cell, "flt-fold").absolute(x, y));
@@ -116,7 +109,6 @@ fn folder_mini_preview(
 #[allow(clippy::too_many_arguments)]
 fn build_tile_el(
     s: &AppsLauncherState,
-    catalog: &HashMap<&str, &AppsLauncherItem>,
     entry: &Tile,
     index: usize,
     merge_highlight: bool,
@@ -126,7 +118,7 @@ fn build_tile_el(
 ) -> El {
     let (name, mut visual, app_id_opt) = match entry {
         Tile::App(id) => {
-            let Some(app) = catalog.get(id.as_str()) else {
+            let Some(app) = s.app_by_id(id.as_str()) else {
                 return el();
             };
             (
@@ -137,7 +129,7 @@ fn build_tile_el(
         }
         Tile::Folder { name, members } => (
             name.as_str(),
-            folder_mini_preview(s, catalog, members, APPS_LAUNCHER_TILE_ICON_SIZE_DIP),
+            folder_mini_preview(s, members, APPS_LAUNCHER_TILE_ICON_SIZE_DIP),
             None,
         ),
     };
@@ -360,7 +352,6 @@ fn handle_floating_drag(
 fn populate_floating_stage(
     mut stage: El,
     s: &AppsLauncherState,
-    catalog: &HashMap<&str, &AppsLauncherItem>,
     geom: FloatingGridGeom,
     lifted: Option<&FloatingTileDrag>,
     merge_target: Option<usize>,
@@ -383,7 +374,6 @@ fn populate_floating_stage(
             let is_lifted = lifted.is_some_and(|g| g.index == idx);
             let tile_el = build_tile_el(
                 s,
-                catalog,
                 entry,
                 idx,
                 merge_target == Some(idx),
@@ -422,7 +412,6 @@ fn populate_floating_stage(
             let is_lifted = lifted.is_some_and(|g| g.index == idx);
             let tile_el = build_tile_el(
                 s,
-                catalog,
                 entry,
                 idx,
                 merge_target == Some(idx),
@@ -443,7 +432,7 @@ fn populate_floating_stage(
         && let Some(entry) = s.floating_tiles.get(g.index)
     {
         stage = stage.child(
-            build_tile_el(s, catalog, entry, g.index, false, false, ctx, "flt-lift")
+            build_tile_el(s, entry, g.index, false, false, ctx, "flt-lift")
                 .absolute(
                     g.point[0] - APPS_LAUNCHER_TILE_WIDTH_DIP * 0.5,
                     g.point[1] - APPS_LAUNCHER_TILE_HEIGHT_DIP * 0.5,
@@ -480,8 +469,6 @@ pub(super) fn build_floating_editable_grid(
     ctx: &LauncherThemeCtx,
 ) -> El {
     let geom = FloatingGridGeom::for_state(s);
-    let catalog: HashMap<&str, &AppsLauncherItem> =
-        s.all_apps.iter().map(|a| (a.id.as_str(), a)).collect();
     let len = s.floating_tiles.len();
     let grid_top_in_card =
         APPS_LAUNCHER_HEIGHT_DIP - APPS_LAUNCHER_PADDING_DIP - s.grid_viewport_height_dip();
@@ -556,7 +543,7 @@ pub(super) fn build_floating_editable_grid(
             }
         });
 
-    let stage = populate_floating_stage(stage, s, &catalog, geom, lifted, merge_target, ctx);
+    let stage = populate_floating_stage(stage, s, geom, lifted, merge_target, ctx);
     if s.scroll_mode {
         stage
     } else {
@@ -578,8 +565,6 @@ pub(super) fn build_floating_folder_overlay(
     let Tile::Folder { members, .. } = s.floating_tiles.get(folder_idx)? else {
         return None;
     };
-    let catalog: HashMap<&str, &AppsLauncherItem> =
-        s.all_apps.iter().map(|a| (a.id.as_str(), a)).collect();
     let panel_w = 420.0_f32;
     let panel_h = 340.0_f32;
     let px = (APPS_LAUNCHER_WIDTH_DIP - panel_w) * 0.5;
@@ -609,7 +594,6 @@ pub(super) fn build_floating_folder_overlay(
             let ctx_id = app_id.clone();
             let mut tile_el = build_tile_el(
                 s,
-                &catalog,
                 &entry,
                 member_idx,
                 false,

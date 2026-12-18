@@ -22,6 +22,7 @@ mod stack_editor;
 mod stack_editor_carousel;
 mod widget_gallery;
 pub mod gallery_window;
+mod gallery_window_nav;
 pub mod gallery_workshop;
 mod widget_gallery_grid;
 mod widget_inspector;

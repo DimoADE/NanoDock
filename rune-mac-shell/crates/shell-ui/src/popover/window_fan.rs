@@ -366,11 +366,13 @@ pub(super) fn window_fan_body(
         .key("popover-window-fan")
         .size(layout.stage_w, layout.stage_h)
         .on_pointer_move_local(|state: &mut PopoverState, ev, tx| {
-            state.update_window_fan_pointer(ev.x, ev.y, Some(tx));
+            if !state.update_window_fan_pointer(ev.x, ev.y, Some(tx)) {
+                tx.live_only();
+            }
         })
         .on_hover_change(|state: &mut PopoverState, inside, tx| {
-            if !inside {
-                state.clear_window_fan_hover(Some(tx));
+            if inside || !state.clear_window_fan_hover(Some(tx)) {
+                tx.live_only();
             }
         });
 

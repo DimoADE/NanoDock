@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use rune::{Key, Mods, TextEdit};
 
@@ -58,6 +59,10 @@ pub struct NanoArchiveState {
 
     pub on_action: Option<Arc<dyn Fn(ArchiveAction) + Send + Sync>>,
     pub on_window_control: Option<Arc<dyn Fn(ArchiveWindowControl) + Send + Sync>>,
+    /// Lock-free live scroll offset bits mirrored from Rune's scroll viewport so virtual slicing
+    /// updates `tab.scroll_offset` without forcing per-pixel full-tree rebuilds.
+    #[doc(hidden)]
+    pub live_scroll_y_bits: Arc<AtomicU32>,
 }
 
 impl Default for NanoArchiveState {
@@ -105,6 +110,7 @@ impl Default for NanoArchiveState {
             inline_rename_edit: TextEdit::default(),
             on_action: None,
             on_window_control: None,
+            live_scroll_y_bits: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -189,6 +195,11 @@ impl NanoArchiveState {
         };
         let query = self.search.text.trim().to_ascii_lowercase();
         let cur_dir = tab.current_dir.trim_matches('/');
+        let cur_dir_prefix = if cur_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{cur_dir}/")
+        };
         let global = !query.is_empty() || tab.quick_filter != ArchiveQuickFilter::All;
 
         let mut rows: Vec<&ArchiveEntryRow> = tab
@@ -196,7 +207,7 @@ impl NanoArchiveState {
             .iter()
             .filter(|e| {
                 if global {
-                    if !cur_dir.is_empty() && !e.full_path.starts_with(&format!("{cur_dir}/")) {
+                    if !cur_dir_prefix.is_empty() && !e.full_path.starts_with(&cur_dir_prefix) {
                         return false;
                     }
                     if e.is_dir && tab.quick_filter != ArchiveQuickFilter::All {
@@ -207,8 +218,8 @@ impl NanoArchiveState {
                 }
                 matches_quick_filter(e, tab.quick_filter)
                     && (query.is_empty()
-                        || e.name.to_ascii_lowercase().contains(&query)
-                        || e.full_path.to_ascii_lowercase().contains(&query))
+                        || contains_ascii_ignore_case(&e.name, &query)
+                        || contains_ascii_ignore_case(&e.full_path, &query))
             })
             .collect();
 
@@ -289,6 +300,8 @@ impl NanoArchiveState {
             tab.focused_index = None;
             tab.scroll_offset = 0.0;
         }
+        self.live_scroll_y_bits
+            .store(0.0f32.to_bits(), AtomicOrdering::Relaxed);
         self.emit(ArchiveAction::SelectTreeDir(clean));
     }
 
@@ -410,14 +423,39 @@ fn compare_entries(
         return b.is_dir.cmp(&a.is_dir);
     }
     let base = match field {
-        ArchiveSortField::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+        ArchiveSortField::Name => cmp_ascii_ignore_case(&a.name, &b.name),
         ArchiveSortField::Size => a.size_bytes.cmp(&b.size_bytes),
         ArchiveSortField::Packed => a.packed_bytes.cmp(&b.packed_bytes),
         ArchiveSortField::Ratio => a.compression_ratio_pct().total_cmp(&b.compression_ratio_pct()),
         ArchiveSortField::Modified => a.modified_epoch.cmp(&b.modified_epoch),
     };
     let oriented = if dir == ArchiveSortDir::Asc { base } else { base.reverse() };
-    oriented.then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    oriented.then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
+}
+
+#[inline]
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if hay.len() < needle.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|w| w.iter().zip(needle).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }
 
 fn default_assoc_chips() -> Vec<AssocExtChip> {

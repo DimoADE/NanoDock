@@ -1,13 +1,16 @@
 //! Middle 286 DIP application list pane: search + multi-select toggle, single-row Filter & Sort
 //! dropdown triggers (no flat filter chips!), compact health strip, scrollable app rows, and batch bar.
 
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+
 use macos_kit::controls::{ButtonRole, CheckState, MacButton, MacCheckbox};
 use macos_kit::icons::MacIcon;
 use macos_kit::tokens::ControlSize;
-use macos_kit::{MacTextStyleExt, MacTheme};
+use macos_kit::{MacTextStyleExt, MacTheme, VirtualViewportSpec, compute_virtual_slice};
 use rune::{
-    Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row,
-    spacer, text, text_input,
+    Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, TextStyle, Tx, col, el,
+    icon, row, spacer, text, text_input,
 };
 
 use crate::colors::{FilesColors, MonitorPalette};
@@ -340,6 +343,10 @@ fn build_health_strip(
     )
 }
 
+const APPMGR_ROW_HEIGHT_DIP: f32 = 48.0;
+const APPMGR_ROW_GAP_DIP: f32 = 2.0;
+const APPMGR_ROW_STRIDE_DIP: f32 = APPMGR_ROW_HEIGHT_DIP + APPMGR_ROW_GAP_DIP;
+
 fn build_scrollable_list(
     state: &NanoAppManagerState,
     filtered: &[&AppEntry],
@@ -349,23 +356,107 @@ fn build_scrollable_list(
     mon: &MonitorPalette,
 ) -> El {
     let selected_id = state.selected_app().map(|a| a.id.as_str()).unwrap_or("");
-    let mut list = col().key("appmgr-app-list-items").w_full().px(6.0).py(6.0).gap(2.0);
+    let total_rows = filtered.len();
+    let mut list = col()
+        .key("appmgr-app-list-items")
+        .w_full()
+        .px(6.0)
+        .py(6.0)
+        .gap(APPMGR_ROW_GAP_DIP);
+
     if filtered.is_empty() {
         list = list.child(row().w_full().py(36.0).center().child(
             text(s.list_empty).font(TextStyle::new(12.0, 480.0)).color(theme.palette().label_secondary),
         ));
+        return col()
+            .key("appmgr-app-list-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(list);
+    }
+
+    let measured_vh = f32::from_bits(state.list_viewport_h_bits.load(Ordering::Relaxed));
+    let viewport_h = if measured_vh > 40.0 { measured_vh } else { 520.0 };
+    let slice = compute_virtual_slice(VirtualViewportSpec::new(
+        total_rows,
+        APPMGR_ROW_STRIDE_DIP,
+        state.list_scroll_offset,
+        viewport_h,
+    ));
+    let batch_selected: HashSet<&str> = if state.batch_mode {
+        state.batch_selected_ids.iter().map(String::as_str).collect()
     } else {
-        for app in filtered {
-            list = list.child(build_app_row(state, app, app.id == selected_id, s, theme, colors, mon));
+        HashSet::new()
+    };
+
+    if slice.start > 0 {
+        let top_h = (slice.top_spacer_height - APPMGR_ROW_GAP_DIP).max(0.0);
+        if top_h > 0.0 {
+            list = list.child(el().key("appmgr-vtop").w_full().h(top_h).a11y_hidden());
         }
     }
-    col().key("appmgr-app-list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list)
+    for app in &filtered[slice.range()] {
+        let checked = state.batch_mode && batch_selected.contains(app.id.as_str());
+        list = list.child(build_app_row(
+            state,
+            app,
+            app.id == selected_id,
+            checked,
+            s,
+            theme,
+            colors,
+            mon,
+        ));
+    }
+    if slice.end < total_rows {
+        let bot_h = (slice.bottom_spacer_height - APPMGR_ROW_GAP_DIP).max(0.0);
+        if bot_h > 0.0 {
+            list = list.child(el().key("appmgr-vbot").w_full().h(bot_h).a11y_hidden());
+        }
+    }
+
+    let rendered_win = (slice.start, slice.end);
+    let scroll_bits = state.list_scroll_y_bits.clone();
+    let vh_bits = state.list_viewport_h_bits.clone();
+
+    col()
+        .key("appmgr-app-list-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .on_scroll_offset(move |pos: ScrollPos| {
+            scroll_bits.store(pos.offset[1].max(0.0).to_bits(), Ordering::Relaxed);
+            if pos.viewport[1] > 40.0 {
+                vh_bits.store(pos.viewport[1].to_bits(), Ordering::Relaxed);
+            }
+        })
+        .child(list.on_layout_tx(move |st: &mut NanoAppManagerState, _rect, tx: &mut Tx| {
+            let live_y = f32::from_bits(st.list_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
+            let live_vh = f32::from_bits(st.list_viewport_h_bits.load(Ordering::Relaxed));
+            let eff_vh = if live_vh > 40.0 { live_vh } else { viewport_h };
+            let next = compute_virtual_slice(VirtualViewportSpec::new(
+                total_rows,
+                APPMGR_ROW_STRIDE_DIP,
+                live_y,
+                eff_vh,
+            ));
+            let changed = (next.start, next.end) != rendered_win;
+            st.list_scroll_offset = live_y;
+            if !changed {
+                tx.live_only();
+            }
+        }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_app_row(
     state: &NanoAppManagerState,
     app: &AppEntry,
     selected: bool,
+    batch_checked: bool,
     s: &AppMgrStrings,
     theme: &MacTheme,
     colors: &FilesColors,
@@ -407,9 +498,8 @@ fn build_app_row(
 
     if state.batch_mode {
         let chk_id = app.id.clone();
-        let checked = state.is_batch_selected(&app.id);
         row_el = row_el.child(
-            MacCheckbox::new(if checked { CheckState::Checked } else { CheckState::Unchecked })
+            MacCheckbox::new(if batch_checked { CheckState::Checked } else { CheckState::Unchecked })
                 .key(format!("appmgr-batch-chk-{}", app.id))
                 .size(ControlSize::Small)
                 .on_toggle(move |st: &mut NanoAppManagerState| st.toggle_batch_selected(&chk_id))

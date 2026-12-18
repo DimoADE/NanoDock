@@ -1,5 +1,6 @@
 //! Independent widget library. Only Save hands the edited order and card styles to the shell.
 use super::{
+    gallery_window_nav::gallery_navigation,
     gallery_workshop::{WorkshopState, render_workshop_pane},
     widget_gallery::localized_size_label,
     widget_gallery_grid::render_widget_preview_card_styled,
@@ -11,32 +12,41 @@ use crate::{
     },
     dock::DEFAULT_DOCK_BLUR_PERCENT,
     settings_window::{Label, window_frame_with_controls},
-    widget_renderer::{WidgetGalleryTemplate, icon_for_sf_symbol},
+    widget_renderer::WidgetGalleryTemplate,
     win_controls::{
         WIN_CTRL_GROUP_W_DIP, WinControlsStyle, build_caption_controls, pin_top_right_controls,
     },
 };
 use macos_kit::{
-    MacTheme,
-    chrome::{MacSidebarItem, MacToolbar, MacWindowChrome, WindowChromeConfig},
+    MacTheme, VirtualViewportSpec,
+    chrome::{MacToolbar, MacWindowChrome, WindowChromeConfig},
+    compute_virtual_slice,
     controls::MacSegmentedControl,
     icons::MacIcon,
     tokens::sizes::ControlSize,
 };
-use macos_optical::{MacosOpticalElExt, ProgressiveBlurSpec};
 use rune::{
-    Color, Cx, Drag, El, Icon, Live, Phase, ScrollFade, ScrollSpec, TextStyle, Tx, col, el,
+    Color, Cx, Drag, El, Live, Phase, ScrollFade, ScrollPos, ScrollSpec, TextStyle, Tx, col, el,
     icon, row, spacer, text,
 };
-use shell_widget_ir::{SfSymbol, WidgetCardStyle, WidgetCategory, WidgetSize, WidgetTree};
-use std::{collections::BTreeMap, sync::Arc};
+use shell_widget_ir::{WidgetCardStyle, WidgetCategory, WidgetSize, WidgetTree};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+const LIBRARY_CARD_H: f32 = 176.;
+const LIBRARY_ROW_STRIDE: f32 = LIBRARY_CARD_H + GAP;
 
 pub const SIZE: (f32, f32) = (1040., 658.);
-const SIDEBAR_W: f32 = 204.;
+pub(super) const SIDEBAR_W: f32 = 204.;
 const PREVIEW_W: f32 = 376.;
 const DIVIDER: f32 = SIZE.0 - PREVIEW_W;
 const GAP: f32 = 12.;
-const SIDEBAR_TOP_INSET: f32 = 16.;
+pub(super) const SIDEBAR_TOP_INSET: f32 = 16.;
 
 const ALL_CATEGORIES: [WidgetCategory; 8] = [
     WidgetCategory::Clock,
@@ -87,6 +97,14 @@ pub struct Gallery {
     pub nc_expanded: bool,
     pub error: Option<String>,
     pub dragging: Option<(Item, Option<usize>, [f32; 2])>,
+    /// GPU-live drag ghost offset `[x, y]` updated via `tx.live_only()` so dragging does not
+    /// rebuild the entire preview grid on every mouse pixel.
+    #[doc(hidden)]
+    pub drag_offset: Live<[f32; 2]>,
+    #[doc(hidden)]
+    pub library_scroll_y_bits: Arc<AtomicU32>,
+    #[doc(hidden)]
+    pub library_visible_rows: (usize, usize),
     pub positions: Vec<[f32; 4]>,
     pub query: rune::TextEdit,
     pub workshop: WorkshopState,
@@ -114,6 +132,9 @@ impl Default for Gallery {
             nc_expanded: true,
             error: None,
             dragging: None,
+            drag_offset: Live::new([0.0, 0.0]),
+            library_scroll_y_bits: Arc::new(AtomicU32::new(0)),
+            library_visible_rows: (0, 12),
             positions: Vec::new(),
             query: rune::TextEdit::default(),
             workshop: WorkshopState::default(),
@@ -128,8 +149,12 @@ impl Gallery {
         self.category = category;
         self.query = Default::default();
         self.dragging = None;
+        self.library_scroll_y_bits
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.library_visible_rows = (0, 12);
         self.positions.clear();
         self.error = None;
+        self.bound_preview_caches();
     }
 
     pub fn active_card_style(&self) -> WidgetCardStyle {
@@ -178,7 +203,7 @@ impl Gallery {
         if self.locale.is_chinese() { cn } else { en }
     }
 
-    fn desktop_label(&self) -> &'static str {
+    pub(super) fn desktop_label(&self) -> &'static str {
         match self.locale {
             UiLocale::ZhCn => "桌面组件",
             UiLocale::ZhTw | UiLocale::ZhHk => "桌面小工具",
@@ -212,7 +237,7 @@ impl Gallery {
         }
     }
 
-    fn category_name(&self, category: WidgetCategory) -> &'static str {
+    pub(super) fn category_name(&self, category: WidgetCategory) -> &'static str {
         let strings = self.locale.strings();
         match category {
             WidgetCategory::Clock => strings.widget_cat_clock,
@@ -226,7 +251,7 @@ impl Gallery {
         }
     }
 
-    fn categories_for(&self, nc: bool) -> Vec<WidgetCategory> {
+    pub(super) fn categories_for(&self, nc: bool) -> Vec<WidgetCategory> {
         ALL_CATEGORIES
             .iter()
             .copied()
@@ -247,16 +272,64 @@ impl Gallery {
             .unwrap_or(self.items().len())
     }
 
-    fn drag(&mut self, d: &Drag, item: &Item, from: Option<usize>, divider_x: f32, win_size: (f32, f32)) {
+    fn preview_drop_slot(&self, point: [f32; 2], divider_x: f32, win_size: (f32, f32)) -> Option<usize> {
+        if point[0] >= divider_x && (SIDEBAR_TOP_INSET..win_size.1 - 50.).contains(&point[1]) {
+            Some(self.drop_index(point))
+        } else {
+            None
+        }
+    }
+
+    fn drag(
+        &mut self,
+        d: &Drag,
+        item: &Item,
+        from: Option<usize>,
+        divider_x: f32,
+        win_size: (f32, f32),
+        tx: &mut Tx,
+    ) {
         let point = d.window_point();
         if d.cancelled() {
-            self.dragging = None;
+            if self.dragging.take().is_none() {
+                tx.live_only();
+            }
             return;
         }
-        if d.phase == Phase::Move && d.dx.hypot(d.dy) > 5. {
-            self.dragging = Some((item.clone(), from, point));
+        if d.phase == Phase::Move {
+            if d.dx.hypot(d.dy) <= 5. {
+                tx.live_only();
+                return;
+            }
+            self.drag_offset.snap([point[0] - 57., point[1] - 40.]);
+            let prev_slot = self.dragging.as_ref().and_then(|(_, prev_from, prev_pt)| {
+                prev_from
+                    .is_none()
+                    .then(|| self.preview_drop_slot(*prev_pt, divider_x, win_size))
+                    .flatten()
+            });
+            let next_slot = if from.is_none() {
+                self.preview_drop_slot(point, divider_x, win_size)
+            } else {
+                None
+            };
+            let was_dragging = self.dragging.is_some();
+            if let Some(active) = &mut self.dragging {
+                active.2 = point;
+            } else {
+                self.dragging = Some((item.clone(), from, point));
+            }
+            if was_dragging && prev_slot == next_slot {
+                tx.live_only();
+            }
+            return;
         }
-        if d.phase != Phase::Up || self.dragging.take().is_none() {
+        if d.phase != Phase::Up {
+            tx.live_only();
+            return;
+        }
+        if self.dragging.take().is_none() {
+            tx.live_only();
             return;
         }
         if !(SIDEBAR_W..win_size.0).contains(&point[0])
@@ -334,7 +407,7 @@ impl Gallery {
             .continuous_corners()
             .clip_rounded(12.)
             .hit()
-            .on_drag(move |s: &mut Self, d, _| s.drag(d, &item, None, divider_x, win_size));
+            .on_drag(move |s: &mut Self, d, tx| s.drag(d, &item, None, divider_x, win_size, tx));
         let stage = if self.active_card_style().is_liquid_glass() {
             let (g_top, g_bot) = gallery_liquid_stage_gradient(self.dark, self.reduced);
             stage_base.gradient(g_top, g_bot)
@@ -417,14 +490,29 @@ impl Gallery {
             }
         }
         let card_w = ((lib_w - 36. - GAP) * 0.5).floor().max(150.);
+        let total_rows = options.len().div_ceil(2);
+        let scroll_y = f32::from_bits(self.library_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
+        let grid_viewport_h = (body_h - 62.).max(LIBRARY_ROW_STRIDE);
+        let slice = compute_virtual_slice(
+            VirtualViewportSpec::new(total_rows, LIBRARY_ROW_STRIDE, scroll_y, grid_viewport_h)
+                .with_overscan(3),
+        );
         // Keep bottom padding inside the measured scroll content so the final row never clips.
         let mut grid_inner = col().w_full().gap(GAP).pb(20.);
-        for (i, pair) in options.chunks(2).enumerate() {
+        if slice.start > 0 {
+            let top_h = (slice.top_spacer_height - GAP).max(0.0);
+            if top_h > 0.0 {
+                grid_inner = grid_inner.child(el().key("gallery-lib-vtop").w_full().h(top_h).a11y_hidden());
+            }
+        }
+        for row_idx in slice.range() {
+            let start_item = row_idx * 2;
+            let end_item = (start_item + 2).min(options.len());
             let mut line = row().w_full().gap(GAP);
-            for (j, item) in pair.iter().enumerate() {
+            for (j, item) in options[start_item..end_item].iter().enumerate() {
                 line = line.child(self.library_card(
                     item.clone(),
-                    i * 2 + j,
+                    start_item + j,
                     card_w,
                     divider_x,
                     win_size,
@@ -432,6 +520,12 @@ impl Gallery {
                 ));
             }
             grid_inner = grid_inner.child(line);
+        }
+        if slice.end < total_rows {
+            let bot_h = (slice.bottom_spacer_height - GAP).max(0.0);
+            if bot_h > 0.0 {
+                grid_inner = grid_inner.child(el().key("gallery-lib-vbot").w_full().h(bot_h).a11y_hidden());
+            }
         }
         if options.is_empty() {
             grid_inner = grid_inner.child(
@@ -442,6 +536,8 @@ impl Gallery {
                     .child(text(strings.widget_gallery_empty).color(fg_secondary(self.dark))),
             );
         }
+        let scroll_bits_write = self.library_scroll_y_bits.clone();
+        let rendered_rows = (slice.start, slice.end);
         let grid_scroll = col()
             .key(format!(
                 "gallery-grid-{:?}-{}-{}",
@@ -452,7 +548,22 @@ impl Gallery {
             .min_h(0.)
             .scroll(ScrollSpec::default())
             .scroll_fade(ScrollFade::feather(14.))
-            .child(grid_inner);
+            .on_scroll_offset(move |pos: ScrollPos| {
+                scroll_bits_write.store(pos.offset[1].max(0.0).to_bits(), Ordering::Relaxed);
+            })
+            .child(grid_inner.on_layout_tx(move |st: &mut Self, _rect, tx: &mut Tx| {
+                let cur_y = f32::from_bits(st.library_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
+                let next = compute_virtual_slice(
+                    VirtualViewportSpec::new(total_rows, LIBRARY_ROW_STRIDE, cur_y, grid_viewport_h)
+                        .with_overscan(3),
+                );
+                let next_win = (next.start, next.end);
+                if next_win != rendered_rows {
+                    st.library_visible_rows = next_win;
+                } else {
+                    tx.live_only();
+                }
+            }));
         let search = row()
             .w_full()
             .h(34.)
@@ -535,7 +646,7 @@ impl Gallery {
         card.child(
             el().size(156., size)
                 .hit()
-                .on_drag(move |s: &mut Self, d, _| s.drag(d, &value, Some(index), divider_x, win_size))
+                .on_drag(move |s: &mut Self, d, tx| s.drag(d, &value, Some(index), divider_x, win_size, tx))
                 .child(self.face(item, &key, index as u64 + 2000, 156., size)),
         )
         .child(
@@ -731,163 +842,6 @@ impl Gallery {
     }
 }
 
-fn category_icon(category: WidgetCategory) -> &'static Icon {
-    match category {
-        WidgetCategory::Clock => icon_for_sf_symbol(SfSymbol::Clock),
-        WidgetCategory::Weather => icon_for_sf_symbol(SfSymbol::CloudSun),
-        WidgetCategory::Productivity => icon_for_sf_symbol(SfSymbol::CheckCircle),
-        WidgetCategory::System => icon_for_sf_symbol(SfSymbol::Cpu),
-        WidgetCategory::Media => icon_for_sf_symbol(SfSymbol::MusicNote),
-        WidgetCategory::Finance => icon_for_sf_symbol(SfSymbol::ChartLineUp),
-        WidgetCategory::Photos => icon_for_sf_symbol(SfSymbol::Photo),
-        WidgetCategory::Utilities => icon_for_sf_symbol(SfSymbol::Wrench),
-    }
-}
-
-fn build_sidebar_group(s: &Gallery, mut list: El, nc: bool, theme: &MacTheme) -> El {
-    let (key, label, root_icon, expanded) = if nc {
-        (
-            "gallery-nc",
-            Label::Notifications.text(s.locale),
-            &MacIcon::BELL,
-            s.nc_expanded,
-        )
-    } else {
-        (
-            "gallery-desktop",
-            s.desktop_label(),
-            icon_for_sf_symbol(SfSymbol::Layers),
-            s.desktop_expanded,
-        )
-    };
-    let cats = s.categories_for(nc);
-    let mut root_item = MacSidebarItem::new(key, label)
-        .icon(root_icon)
-        .selected(!s.workshop.active && s.notifications == nc && s.category.is_none())
-        .on_select(move |g: &mut Gallery| g.select(nc, None));
-    if !cats.is_empty() {
-        root_item = root_item.expanded(expanded).on_toggle_expand(move |g: &mut Gallery, _| {
-            if nc {
-                g.nc_expanded = !g.nc_expanded;
-            } else {
-                g.desktop_expanded = !g.desktop_expanded;
-            }
-        });
-    }
-    list = list.child(root_item.build(theme));
-    if expanded {
-        let prefix = if nc { "gallery-nc" } else { "gallery-desktop" };
-        for category in cats {
-            let item = MacSidebarItem::new(
-                format!("{prefix}-{category:?}"),
-                s.category_name(category),
-            )
-            .icon(category_icon(category))
-            .depth(1)
-            .selected(!s.workshop.active && s.notifications == nc && s.category == Some(category))
-            .on_select(move |g: &mut Gallery| g.select(nc, Some(category)));
-            list = list.child(item.build(theme));
-        }
-    }
-    list
-}
-
-fn gallery_navigation(s: &Gallery, theme: &MacTheme) -> El {
-    use macos_kit::tokens::glass::SCROLL_EDGE_SOFT_FEATHER_DIP;
-
-    let mut list = col()
-        .key("gallery-sidebar-list")
-        .role("list")
-        .focus_group()
-        .w_full()
-        .px(14.)
-        .pt(SIDEBAR_TOP_INSET)
-        .pb(20.)
-        .gap(2.);
-    list = build_sidebar_group(s, list, false, theme);
-    list = list.child(el().h(10.));
-    list = build_sidebar_group(s, list, true, theme);
-    list = list.child(el().h(10.));
-    let ws_label = match s.locale {
-        UiLocale::ZhCn => "创意工坊",
-        UiLocale::ZhTw | UiLocale::ZhHk => "創意工坊",
-        UiLocale::EnUs => "Workshop",
-    };
-    list = list.child(
-        MacSidebarItem::new("gallery-workshop", ws_label)
-            .icon(icon_for_sf_symbol(SfSymbol::Sparkles))
-            .selected(s.workshop.active)
-            .on_select(|g: &mut Gallery| g.select_workshop())
-            .build(theme),
-    );
-
-    let stops = if theme.reduce_transparency {
-        [(0.72, 0.), (0.82, 0.04), (0.90, 0.62)]
-    } else {
-        [(0.30, 0.), (0.70, 0.18), (0.86, 0.56)]
-    };
-    let fade = ScrollFade::strength(SIDEBAR_TOP_INSET)
-        .stops(&stops)
-        .with_end(ScrollFade::feather(SCROLL_EDGE_SOFT_FEATHER_DIP));
-    let mut scroll = col()
-        .key("gallery-sidebar-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.)
-        .scroll(ScrollSpec::default())
-        .scroll_margin(SIDEBAR_TOP_INSET)
-        .scroll_fade(fade)
-        .child(list);
-
-    let header = el()
-        .key("gallery-sidebar-header")
-        .absolute(0., 0.)
-        .w_full()
-        .h(SIDEBAR_TOP_INSET)
-        .window_drag()
-        .wheel_passes_below();
-
-    let mut panel = el()
-        .key("gallery-sidebar-panel")
-        .w_full()
-        .h_full()
-        .min_h(0.)
-        .fill(theme.window_bg());
-    if !theme.reduce_transparency {
-        let opacity = Live::new(0.);
-        let blur = el()
-            .pin(Some(10.), Some(0.), Some(10.), None)
-            .h(SIDEBAR_TOP_INSET)
-            .live_opacity(&opacity)
-            .progressive_blur(ProgressiveBlurSpec {
-                axis_end_frac: [0.5, 0.3],
-                end_sigma: 7.,
-                screen_alpha: 0.,
-                ..Default::default()
-            })
-            .a11y_hidden();
-        scroll = scroll.on_scroll_offset(move |pos| {
-            opacity.snap((pos.offset[1] / 14.).clamp(0., 1.));
-        });
-        panel = panel.child(scroll).child(blur);
-    } else {
-        panel = panel.child(scroll);
-    }
-    let panel = panel.child(header);
-    let sidebar = el()
-        .key("gallery-sidebar")
-        .w(SIDEBAR_W)
-        .h_full()
-        .min_h(0.);
-    if s.tiled_sidebar {
-        return sidebar.child(crate::win_controls::settings_tiled_sidebar_surface(
-            panel, theme, true,
-        ));
-    }
-    let island = crate::win_controls::settings_floating_sidebar_surface(panel, theme, 14.);
-    sidebar.padding(8.).child(island)
-}
-
 pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
     let (raw_w, raw_h) = cx.window_size();
     let width = if raw_w > 100. { raw_w } else { SIZE.0 };
@@ -947,8 +901,11 @@ pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
     );
     let mut layers = Vec::new();
     if let Some((item, _, [x, y])) = &s.dragging {
+        s.drag_offset.snap([x - 57., y - 40.]);
         layers.push(
-            el().absolute(x - 57., y - 40.)
+            el().key("gallery-drag-ghost")
+                .absolute(0., 0.)
+                .live_offset(&s.drag_offset)
                 .size(114., 80.)
                 .inert()
                 .opacity(0.89)

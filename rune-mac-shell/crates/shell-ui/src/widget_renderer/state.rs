@@ -100,7 +100,7 @@ impl DesktopWidgetCardView {
 
     /// True when two or more enabled pages can be flipped through on the desktop.
     pub fn has_multiple_enabled_pages(&self) -> bool {
-        self.enabled_entry_indices().len() > 1
+        self.entries.iter().filter(|e| e.enabled).take(2).count() > 1
     }
 }
 
@@ -195,6 +195,9 @@ pub struct DesktopWidgetsState {
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
     pub aod_mode: bool,
+    /// True when the desktop widgets canvas is completely covered by a foreground window,
+    /// suspending continuous sweep clock ticks and skeleton shimmer (`0 fps`).
+    pub occluded: bool,
     pub dev_mode: bool,
     pub wireframe_on: bool,
     pub locale: UiLocale,
@@ -203,6 +206,9 @@ pub struct DesktopWidgetsState {
     pub local_utc_offset_secs: i32,
     pub clock_live_enabled: bool,
     pub live_clock_secs_of_day: Option<f64>,
+    pub(crate) cached_clock_mode: Option<ClockTickMode>,
+    pub(crate) has_skeleton_loading: bool,
+    pub(crate) cards_cache_synced: bool,
     pub(crate) live_clock_sweep_hands: LiveClockHands,
     pub(crate) live_clock_tick_hands: LiveClockHands,
     pub(crate) skeleton_shimmer: LiveSkeletonShimmer,
@@ -238,6 +244,7 @@ impl DesktopWidgetsState {
             reduce_transparency,
             reduce_motion: false,
             aod_mode: false,
+            occluded: false,
             dev_mode: false,
             wireframe_on: false,
             locale: UiLocale::ZhCn,
@@ -246,6 +253,9 @@ impl DesktopWidgetsState {
             local_utc_offset_secs: 0,
             clock_live_enabled: false,
             live_clock_secs_of_day: None,
+            cached_clock_mode: None,
+            has_skeleton_loading: false,
+            cards_cache_synced: false,
             live_clock_sweep_hands: LiveClockHands::default(),
             live_clock_tick_hands: LiveClockHands::default(),
             skeleton_shimmer: LiveSkeletonShimmer::default(),
@@ -265,6 +275,24 @@ impl DesktopWidgetsState {
             last_elements: Vec::new(),
             callbacks: DesktopWidgetsCallbacks::default(),
         }
+    }
+
+    /// Updates whether the desktop widgets canvas is fully occluded by foreground windows.
+    ///
+    /// Returns `true` when the occlusion state changed. While occluded, continuous sweep-hand
+    /// clock ticks and skeleton shimmer wakeups are completely suspended (`0 fps`).
+    pub fn set_occluded(&mut self, occluded: bool) -> bool {
+        if self.occluded == occluded {
+            return false;
+        }
+        self.occluded = occluded;
+        true
+    }
+
+    pub(crate) fn refresh_card_poll_cache(&mut self) {
+        self.cached_clock_mode = compute_cards_clock_mode(&self.cards);
+        self.has_skeleton_loading = compute_any_card_skeleton_loading(&self.cards);
+        self.cards_cache_synced = true;
     }
 
     /// Returns the propagated global surface material style for desktop widgets.
@@ -384,6 +412,7 @@ impl DesktopWidgetsState {
             .retain(|id, _| live_card_ids.contains(id));
         self.value_springs.retain(|k, _| live_val_keys.contains(k));
         self.cards = next_cards;
+        self.refresh_card_poll_cache();
     }
 
     /// Returns the live DIP rectangle for `card`, reflecting in-flight drags or snap springs.
@@ -526,10 +555,16 @@ impl DesktopWidgetsState {
     }
 }
 
-/// Exact-deadline poll driving real-time VSync clock sweep, spring grid snap, stack flip,
+/// Target wake interval for [`ClockTickMode::Sweep`] (~30 fps instead of 120–240 fps VSync).
+const SWEEP_CLOCK_WAKE_INTERVAL_SECS: f64 = 0.033;
+
+/// Exact-deadline poll driving 30 fps clock sweep, spring grid snap, stack flip,
 /// smooth metric bars, Smart Stack dot auto-hide (`1.8s`), and Dev Mode 2Hz flash blink with
-/// **0 idle wakeups** once springs settle and no live sweep clock is active.
+/// **0 idle wakeups** once springs settle, occluded, or no live clock is active.
 pub fn desktop_widgets_poll(s: &mut DesktopWidgetsState, now: f64, tx: &mut Tx) -> bool {
+    if !s.cards_cache_synced && !s.cards.is_empty() {
+        s.refresh_card_poll_cache();
+    }
     let prev_now = s.now_s;
     s.now_s = now;
     let dt = if prev_now > 0.0 && now > prev_now {
@@ -539,20 +574,18 @@ pub fn desktop_widgets_poll(s: &mut DesktopWidgetsState, now: f64, tx: &mut Tx) 
     };
     let mut dirty = step_motion_springs(s, dt);
     let vsync_needed = springs_active(s);
-    let mut live_frame_needed = false;
-    if !s.reduce_motion && !s.aod_mode && any_card_skeleton_loading(s) {
+    let mut shimmer_needed = false;
+    if !s.reduce_motion && !s.aod_mode && !s.occluded && s.has_skeleton_loading {
         s.skeleton_shimmer.update(now, false);
-        live_frame_needed = true;
+        shimmer_needed = true;
     }
 
-    let expired_dots: Vec<u64> = s
-        .dots_visible_until
-        .iter()
-        .filter_map(|(id, &until)| (now > until).then_some(*id))
-        .collect();
-    for id in expired_dots {
-        s.dots_visible_until.remove(&id);
-        dirty = true;
+    if !s.dots_visible_until.is_empty() {
+        let before = s.dots_visible_until.len();
+        s.dots_visible_until.retain(|_, &mut until| now <= until);
+        if s.dots_visible_until.len() != before {
+            dirty = true;
+        }
     }
 
     let mut next_wake: Option<f64> = s.dots_visible_until.values().copied().fold(None, |acc, t| {
@@ -585,7 +618,8 @@ pub fn desktop_widgets_poll(s: &mut DesktopWidgetsState, now: f64, tx: &mut Tx) 
                 s.live_clock_secs_of_day = Some(sod);
                 s.live_clock_sweep_hands.update_from_sod(sod, true);
                 s.live_clock_tick_hands.update_from_sod(sod, false);
-                live_frame_needed = true;
+                let sweep_wake = now + SWEEP_CLOCK_WAKE_INTERVAL_SECS;
+                next_wake = Some(next_wake.map_or(sweep_wake, |cur| cur.min(sweep_wake)));
             }
             ClockTickMode::Sweep | ClockTickMode::Second => {
                 let floored = sod.floor();
@@ -614,7 +648,7 @@ pub fn desktop_widgets_poll(s: &mut DesktopWidgetsState, now: f64, tx: &mut Tx) 
         s.live_clock_secs_of_day = None;
     }
 
-    if vsync_needed || live_frame_needed {
+    if vsync_needed || shimmer_needed {
         if dirty {
             tx.instant();
         } else {
@@ -708,16 +742,21 @@ fn step_motion_springs(s: &mut DesktopWidgetsState, dt: f32) -> bool {
     s.stack_relay_transitions
         .retain(|_, tr| !tr.spring.settled);
 
-    let dot_targets: Vec<(u64, f32)> = s
-        .cards
-        .iter()
-        .filter(|c| c.is_stack())
-        .map(|c| (c.card_id, if s.should_show_stack_dots(c) { 1.0 } else { 0.0 }))
-        .collect();
-    for (id, target) in dot_targets {
+    for card in &s.cards {
+        if !card.is_stack() {
+            continue;
+        }
+        let show_dots = card.has_multiple_enabled_pages()
+            && (s.hovered_card_id == Some(card.card_id)
+                || s.dots_hovered_card_id == Some(card.card_id)
+                || s.dots_visible_until
+                    .get(&card.card_id)
+                    .is_some_and(|&until| s.now_s <= until)
+                || s.stack_relay_transitions.contains_key(&card.card_id));
+        let target = if show_dots { 1.0 } else { 0.0 };
         let sp = s
             .stack_dots_opacity
-            .entry(id)
+            .entry(card.card_id)
             .or_insert_with(|| AnalyticSpring1D::normalized(0.0));
         if reduce {
             if (sp.pos - target).abs() > 0.0 || !sp.settled {
@@ -752,8 +791,8 @@ fn springs_active(s: &DesktopWidgetsState) -> bool {
         || s.value_springs.values().any(|sp| !sp.settled)
 }
 
-fn any_card_skeleton_loading(s: &DesktopWidgetsState) -> bool {
-    s.cards.iter().any(|card| {
+fn compute_any_card_skeleton_loading(cards: &[DesktopWidgetCardView]) -> bool {
+    cards.iter().any(|card| {
         card.active_entry().is_some_and(|entry| {
             matches!(
                 entry.health,
@@ -766,19 +805,23 @@ fn any_card_skeleton_loading(s: &DesktopWidgetsState) -> bool {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ClockTickMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ClockTickMode {
     Minute,
     Second,
     Sweep,
 }
 
 fn active_live_clock_mode(s: &DesktopWidgetsState) -> Option<ClockTickMode> {
-    if !s.clock_live_enabled || s.aod_mode {
+    if !s.clock_live_enabled || s.aod_mode || s.occluded {
         return None;
     }
+    s.cached_clock_mode
+}
+
+fn compute_cards_clock_mode(cards: &[DesktopWidgetCardView]) -> Option<ClockTickMode> {
     let mut best: Option<ClockTickMode> = None;
-    for card in &s.cards {
+    for card in cards {
         if let Some(entry) = card.active_entry()
             && let Some(tree) = &entry.tree
             && let Some(mode) = tree_live_clock_mode(&tree.root)
@@ -902,9 +945,28 @@ mod tests {
             tx.wake_after(Duration::ZERO);
         });
         rt.frame(1.0 / 60.0);
-        let sweep_due = rt.wake_deadline().expect("sweep clock requests immediate VSync wake");
-        assert!(sweep_due <= rt.clock + 0.025);
+        rt.frame(0.0);
+        let sweep_due = rt.wake_deadline().expect("sweep clock schedules ~30fps wake");
+        let sweep_delta = sweep_due - rt.clock;
+        assert!(
+            (0.030..=0.036).contains(&sweep_delta),
+            "expected ~33ms sweep wake delta, got {sweep_delta:.4}s"
+        );
         assert!(rt.state.live_clock_secs_of_day.is_some());
+
+        rt.update(|s, _| {
+            assert!(s.set_occluded(true));
+            assert!(!s.set_occluded(true));
+        });
+        rt.frame(0.05);
+        assert_eq!(rt.wake_deadline(), None, "occluded sweep clock suspends to 0 fps");
+        assert_eq!(rt.state.live_clock_secs_of_day, None);
+
+        rt.update(|s, _| {
+            assert!(s.set_occluded(false));
+        });
+        rt.frame(0.05);
+        assert!(rt.wake_deadline().is_some(), "uncovering resumes sweep clock");
 
         rt.update(|s, _| {
             s.sync_cards_preserving_motion(vec![make_clock_card(false, 40.0)]);
