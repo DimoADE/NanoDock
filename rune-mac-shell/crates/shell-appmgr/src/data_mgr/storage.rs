@@ -135,14 +135,14 @@ fn measure_tree(root: &Path, max_depth: usize, discover_caches: bool) -> TreeMea
         let parent_two_part = frame.two_part_leaf;
         let parent_cache_root = frame.cache_root;
         let parent_dir = frame.dir;
-        let stop = std::cell::Cell::new(false);
+        let stop = std::sync::atomic::AtomicBool::new(false);
 
         for_each_dir_entry(&parent_dir, |name, is_dir, is_reparse, size| {
-            if stop.get() {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
             if visited >= MAX_MEASURE_ENTRIES || started.elapsed() > MAX_MEASURE_TIME {
-                stop.set(true);
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
             visited += 1;
@@ -199,7 +199,7 @@ fn measure_tree(root: &Path, max_depth: usize, discover_caches: bool) -> TreeMea
                 two_part_leaf: child_two_part,
                 cache_root: child_cache_root,
             });
-        }, || stop.get());
+        }, || stop.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     measure

@@ -210,8 +210,8 @@ pub fn extract_tar_or_stream(
     result
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn extract_tar_single_pass(
+#[allow(clippy::too_many_arguments)]
+fn stage_tar_entries(
     path: &Path,
     format: ArchiveFormat,
     options: &ExtractOptions,
@@ -219,9 +219,8 @@ fn extract_tar_single_pass(
     pause: &PauseFlag,
     progress: &mut ProgressReporter,
     archive_file_bytes: u64,
-    volume_count: usize,
     staging_dir: &Path,
-) -> ArchiveResult<ExtractSummary> {
+) -> ArchiveResult<(Vec<ArchiveEntry>, Vec<StagedTarItem>)> {
     let mut tar = tar::Archive::new(open_decompressed_reader(path, format)?);
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut items: Vec<StagedTarItem> = Vec::new();
@@ -238,13 +237,7 @@ fn extract_tar_single_pass(
         let is_dir = entry_type.is_dir();
         let is_symlink = entry_type.is_symlink() || entry_type.is_hard_link();
         let symlink_target = is_symlink
-            .then(|| {
-                entry
-                    .link_name()
-                    .ok()
-                    .flatten()
-                    .map(|p| p.to_string_lossy().into_owned())
-            })
+            .then(|| entry.link_name().ok().flatten().map(|p| p.to_string_lossy().into_owned()))
             .flatten();
         let size_bytes = entry.header().size().unwrap_or(0);
         let mtime = entry.header().mtime().unwrap_or(0) as i64;
@@ -272,23 +265,11 @@ fn extract_tar_single_pass(
         if options.zip_bomb_guard {
             check_bomb_incremental(path, archive_file_bytes, total_uncompressed, &options.dest_parent)?;
         }
-
-        if is_symlink {
+        if is_symlink || is_dir {
             items.push(StagedTarItem {
-                is_dir: false,
-                is_link: true,
-                link_target: symlink_target,
-                staged_file: None,
-                size_bytes,
-                mtime,
-            });
-            continue;
-        }
-        if is_dir {
-            items.push(StagedTarItem {
-                is_dir: true,
-                is_link: false,
-                link_target: None,
+                is_dir,
+                is_link: is_symlink,
+                link_target: if is_symlink { symlink_target } else { None },
                 staged_file: None,
                 size_bytes,
                 mtime,
@@ -319,40 +300,25 @@ fn extract_tar_single_pass(
             mtime,
         });
     }
-    drop(tar);
+    Ok((entries, items))
+}
 
-    let detected = detect_codepage(&entries, "zh-CN");
-    let stats = compute_stats(&entries, archive_file_bytes, true, false, volume_count);
-    let mut index = ArchiveIndex {
-        archive_path: path.to_path_buf(),
-        format,
-        detected_codepage: detected,
-        active_codepage: Codepage::Auto,
-        comment: None,
-        volume_paths: Vec::new(),
-        stats,
-        entries,
-    };
-    redecode_index(&mut index, options.codepage);
-    if options.zip_bomb_guard {
-        check_zip_bomb(&index, &options.dest_parent)
-            .map_err(|a| ArchiveError::SecurityBlocked(Box::new(a)))?;
-    }
-    let plan = plan_smart_extract(
-        path,
-        &index.entries,
-        options.mode,
-        &options.dest_parent,
-        options.ignore_os_junk,
-    );
-    fs::create_dir_all(&plan.target_dir)?;
-    progress.set_totals(index.entries.len(), index.stats.total_uncompressed_bytes);
-
+#[allow(clippy::too_many_arguments)]
+fn promote_staged_tar_items(
+    archive_path: &Path,
+    target_dir: &Path,
+    entries: &[ArchiveEntry],
+    items: Vec<StagedTarItem>,
+    options: &ExtractOptions,
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+    progress: &mut ProgressReporter,
+) -> ArchiveResult<ExtractSummary> {
     let mut summary = ExtractSummary {
-        output_dir: plan.target_dir.clone(),
+        output_dir: target_dir.to_path_buf(),
         ..ExtractSummary::default()
     };
-    for (meta, staged) in index.entries.iter().zip(items) {
+    for (meta, staged) in entries.iter().zip(items) {
         pause.wait_or_cancel(cancel)?;
         let Some(rel_str) = should_extract_entry(&meta.path, options) else {
             if let Some(staged_path) = staged.staged_file {
@@ -361,14 +327,10 @@ fn extract_tar_single_pass(
             progress.advance_item(&meta.path);
             continue;
         };
-        let target = resolve_safe_extract_path(&plan.target_dir, &rel_str)?;
+        let target = resolve_safe_extract_path(target_dir, &rel_str)?;
         if staged.is_link {
             let link_target = staged.link_target.unwrap_or_default();
-            if !is_safe_symlink_target(
-                &plan.target_dir,
-                target.parent().unwrap_or(&plan.target_dir),
-                &link_target,
-            ) {
+            if !is_safe_symlink_target(target_dir, target.parent().unwrap_or(target_dir), &link_target) {
                 summary.blocked_symlinks += 1;
             }
             progress.advance_item(&rel_str);
@@ -401,13 +363,73 @@ fn extract_tar_single_pass(
             let _ = fs::remove_file(&staged_path);
         }
         summary.extracted_bytes = summary.extracted_bytes.saturating_add(staged.size_bytes);
-        if options.inherit_motw_zone && inherit_motw_zone(path, &write_path) {
+        if options.inherit_motw_zone && inherit_motw_zone(archive_path, &write_path) {
             summary.motw_tagged_files += 1;
         }
         summary.extracted_files += 1;
         progress.advance_item(&rel_str);
     }
     Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_tar_single_pass(
+    path: &Path,
+    format: ArchiveFormat,
+    options: &ExtractOptions,
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+    progress: &mut ProgressReporter,
+    archive_file_bytes: u64,
+    volume_count: usize,
+    staging_dir: &Path,
+) -> ArchiveResult<ExtractSummary> {
+    let (entries, items) = stage_tar_entries(
+        path,
+        format,
+        options,
+        cancel,
+        pause,
+        progress,
+        archive_file_bytes,
+        staging_dir,
+    )?;
+    let detected = detect_codepage(&entries, "zh-CN");
+    let stats = compute_stats(&entries, archive_file_bytes, true, false, volume_count);
+    let mut index = ArchiveIndex {
+        archive_path: path.to_path_buf(),
+        format,
+        detected_codepage: detected,
+        active_codepage: Codepage::Auto,
+        comment: None,
+        volume_paths: Vec::new(),
+        stats,
+        entries,
+    };
+    redecode_index(&mut index, options.codepage);
+    if options.zip_bomb_guard {
+        check_zip_bomb(&index, &options.dest_parent)
+            .map_err(|a| ArchiveError::SecurityBlocked(Box::new(a)))?;
+    }
+    let plan = plan_smart_extract(
+        path,
+        &index.entries,
+        options.mode,
+        &options.dest_parent,
+        options.ignore_os_junk,
+    );
+    fs::create_dir_all(&plan.target_dir)?;
+    progress.set_totals(index.entries.len(), index.stats.total_uncompressed_bytes);
+    promote_staged_tar_items(
+        path,
+        &plan.target_dir,
+        &index.entries,
+        items,
+        options,
+        cancel,
+        pause,
+        progress,
+    )
 }
 
 /// Creates a `.tar`, `.tar.gz`, or `.tar.xz` archive from `spec`.
