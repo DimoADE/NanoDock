@@ -583,7 +583,7 @@ fn launcher_icon_cache_keys_are_deterministic_and_invalidate_on_source_change() 
 
 #[test]
 fn byte_bounded_lru_cache_enforces_hard_byte_ceiling_and_lru_eviction() {
-    assert_eq!(DEFAULT_THUMBNAIL_LRU_MAX_BYTES, 64 * 1024 * 1024);
+    assert_eq!(DEFAULT_THUMBNAIL_LRU_MAX_BYTES, 20 * 1024 * 1024);
 
     // Budget = 2 icons of 16x16 RGBA (1024 bytes each => 2048 bytes total).
     let mut lru = ByteBoundedLruCache::new(2048);
@@ -636,7 +636,7 @@ fn file_thumbnail_loader_deduplicates_extensions_caps_workers_pauses_and_clears_
     // Requesting >2 workers must clamp to MAX_THUMBNAIL_WORKERS (2).
     let loader = FileThumbnailLoader::start_with_config(
         DiskIconCache::new(dir.join("disk")),
-        64 * 1024 * 1024,
+        DEFAULT_THUMBNAIL_LRU_MAX_BYTES,
         8,
     );
     assert_eq!(loader.worker_count(), MAX_THUMBNAIL_WORKERS);

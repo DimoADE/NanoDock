@@ -286,7 +286,7 @@ pub struct FileThumbnailLoader {
 
 impl FileThumbnailLoader {
     /// Starts a loader backed by `%LOCALAPPDATA%\rune-mac-shell\icon_cache\file_thumbnails`,
-    /// `64 MiB` memory LRU limit, and `2` background STA workers.
+    /// `20 MiB` memory LRU limit, and `2` background STA workers.
     pub fn start_default() -> Self {
         let cache = DiskIconCache::open_default_file_thumbnails().unwrap_or_else(|| {
             DiskIconCache::new(std::env::temp_dir().join("rune-mac-shell-file-thumbnails"))
@@ -294,7 +294,7 @@ impl FileThumbnailLoader {
         Self::start_with_cache(cache)
     }
 
-    /// Starts a loader using `cache`, the default `64 MiB` memory LRU limit, and `2` workers.
+    /// Starts a loader using `cache`, the default `20 MiB` memory LRU limit, and `2` workers.
     pub fn start_with_cache(cache: DiskIconCache) -> Self {
         Self::start_with_config(cache, DEFAULT_THUMBNAIL_LRU_MAX_BYTES, MAX_THUMBNAIL_WORKERS)
     }
