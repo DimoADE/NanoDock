@@ -20,6 +20,10 @@ use crate::colors::{
 
 /// Default blur strength percentage shared by Dock, cards, and overlays.
 pub const DEFAULT_SURFACE_BLUR_PERCENT: u32 = 25;
+/// Upper bound on internal optical blur percentage for Liquid Glass cards and popovers
+/// (`<= 11.2 DIP`), matching Dock clarity so high global `blur = 100` never washes Liquid Glass
+/// cards into flat frosted slabs.
+pub const LIQUID_GLASS_MAX_CARD_BLUR_PERCENT: u32 = 28;
 
 /// Global surface material mode selected in Settings -> Global Style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -408,7 +412,13 @@ impl SurfaceMaterial {
     /// including `Clear` / `Tinted` and `blur_percent`, unless explicitly overridden.
     pub fn liquid_glass_spec(&self) -> LiquidGlassSpec {
         self.liquid_spec_override.unwrap_or_else(|| {
-            base_liquid_glass_spec(self.dark, self.style.glass_tinted, self.style.blur_percent)
+            let effective_blur = match self.role {
+                SurfaceRole::Dock => self.style.blur_percent,
+                SurfaceRole::Card | SurfaceRole::Popover(_) => {
+                    self.style.blur_percent.min(LIQUID_GLASS_MAX_CARD_BLUR_PERCENT)
+                }
+            };
+            base_liquid_glass_spec(self.dark, self.style.glass_tinted, effective_blur)
         })
     }
 
@@ -548,15 +558,25 @@ mod tests {
 
     #[test]
     fn surface_material_inherits_and_allows_override() {
-        let style = GlobalSurfaceStyle::from_flags(false, true, 40);
+        let style = GlobalSurfaceStyle::from_flags(false, true, 20);
         let base = SurfaceMaterial::card(style, true, false);
         let base_spec = base.liquid_glass_spec();
-        assert!((base_spec.frost_radius - frost_radius_for_blur(40)).abs() < 1e-4);
+        assert!((base_spec.frost_radius - frost_radius_for_blur(20)).abs() < 1e-4);
 
-        let overridden = base
-            .clone()
-            .with_blur_percent(80)
-            .map_liquid_spec(|spec| spec.corner_smoothing = 0.85);
+        // High global blur (`100%`) is capped on Liquid Glass cards so optical clarity stays
+        // cohesive with the Dock instead of washing into a flat frosted slab.
+        let high_blur = SurfaceMaterial::card(GlobalSurfaceStyle::from_flags(false, true, 100), true, false);
+        assert!(
+            (high_blur.liquid_glass_spec().frost_radius
+                - frost_radius_for_blur(LIQUID_GLASS_MAX_CARD_BLUR_PERCENT))
+            .abs()
+                < 1e-4
+        );
+
+        let overridden = base.clone().map_liquid_spec(|spec| {
+            spec.frost_radius = frost_radius_for_blur(80);
+            spec.corner_smoothing = 0.85;
+        });
         let over_spec = overridden.liquid_glass_spec();
         assert!((over_spec.frost_radius - frost_radius_for_blur(80)).abs() < 1e-4);
         assert!((over_spec.corner_smoothing - 0.85).abs() < 1e-4);

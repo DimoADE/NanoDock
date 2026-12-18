@@ -89,36 +89,35 @@ fn classic_launchpad_grid_and_folder_three_appearances() {
             app
         })
         .collect();
-    let mut tiles = vec![Tile::Folder {
-        name: "实用程序与工具".into(),
-        members: apps.iter().take(27).map(|app| app.id.clone()).collect(),
-    }];
-    tiles.extend(apps.iter().skip(27).map(|app| Tile::App(app.id.clone())));
+    let mut tiles = vec![
+        Tile::Folder {
+            name: "实用程序与工具".into(),
+            members: apps.iter().take(15).map(|app| app.id.clone()).collect(),
+        },
+        Tile::Folder {
+            name: "全部工具 (滚动)".into(),
+            members: apps.iter().take(34).map(|app| app.id.clone()).collect(),
+        },
+    ];
+    tiles.extend(apps.iter().skip(15).map(|app| Tile::App(app.id.clone())));
     for (theme, dark, reduced) in [
         ("dark", true, false),
         ("light", false, false),
         ("rt", true, true),
     ] {
-        for opened in [false, true] {
+        for (name, folder_idx) in [("grid", None), ("folder", Some(0)), ("folder_scroll", Some(1))] {
             let mut state = AppsLauncherState::default();
             state.dark = dark;
             state.set_reduce_transparency(reduced);
             state.set_all_apps(apps.clone());
             let mut classic = ClassicState::new(7, 5, tiles.clone(), None);
-            if opened {
-                classic.open_folder(0);
+            if let Some(fi) = folder_idx {
+                classic.open_folder(fi);
             }
             state.classic = Some(classic);
             state.snap_open_settled();
             let mut rt = Runtime::new(state, scene, (1280.0, 800.0), Env::new(dark, 1.0));
             rt.frame(0.0);
-            if opened {
-                // Click the middle (2nd) page dot to exercise multi-page folder paging animation.
-                rt.click("classic-dot-folder-1");
-                for _ in 0..60 {
-                    rt.frame(1.0 / 60.0);
-                }
-            }
             macos_optical::render_runtime_to_offscreen(
                 &mut renderer,
                 &gpu.device,
@@ -126,7 +125,6 @@ fn classic_launchpad_grid_and_folder_three_appearances() {
                 &target,
                 &mut rt,
             );
-            let name = if opened { "folder" } else { "grid" };
             write_png(
                 &dir.join(format!("launchpad_{name}_{theme}.png")),
                 1280,
@@ -217,6 +215,97 @@ fn add_apps_dialog_and_launchpad_edit_menus_three_appearances() {
             1280,
             800,
             &pixels,
+        );
+    }
+}
+
+#[test]
+fn start_menu_floating_three_appearances() {
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("skipping Start Menu snapshots: no headless GPU adapter");
+        return;
+    };
+    let dir = snapshot_output_dir("shell-ui-snapshots");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let w = (shell_ui::APPS_LAUNCHER_WIDTH_DIP + 40.0) as u32;
+    let h = (shell_ui::APPS_LAUNCHER_HEIGHT_DIP + 40.0) as u32;
+    let target = Offscreen::new(&gpu.device, w, h);
+
+    let names = [
+        ("NanoFiles", AppsLauncherCategory::Utilities),
+        ("NanoMonitor", AppsLauncherCategory::System),
+        ("NanoSearch", AppsLauncherCategory::Utilities),
+        ("NanoShot", AppsLauncherCategory::Media),
+        ("NanoArchive", AppsLauncherCategory::Utilities),
+        ("NanoAppManager", AppsLauncherCategory::System),
+        ("VS Code", AppsLauncherCategory::Developer),
+        ("Terminal", AppsLauncherCategory::Developer),
+        ("Browser", AppsLauncherCategory::Productivity),
+        ("Notes", AppsLauncherCategory::Productivity),
+        ("Music", AppsLauncherCategory::Media),
+        ("Chat", AppsLauncherCategory::Social),
+        ("Steam", AppsLauncherCategory::Games),
+        ("Calculator", AppsLauncherCategory::Utilities),
+        ("Calendar", AppsLauncherCategory::Productivity),
+        ("Photos", AppsLauncherCategory::Media),
+        ("Settings", AppsLauncherCategory::System),
+        ("Mail", AppsLauncherCategory::Social),
+    ];
+    let apps: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, (name, cat))| {
+            let mut app = AppsLauncherItem::new(format!("app-{i}"), *name, *cat);
+            let seed = (i * 53 % 150) as u8;
+            app.set_straight_rgba(
+                96,
+                96,
+                make_demo_icon_rgba(
+                    [56 + seed, 195 - seed / 2, 238],
+                    [38 + seed / 2, 150 - seed / 2, 200 - seed / 3],
+                    [250, 252, 255],
+                    i as u8,
+                ),
+            );
+            app
+        })
+        .collect();
+    let recents = apps.iter().take(6).cloned().collect::<Vec<_>>();
+    let tiles: Vec<Tile> = apps.iter().map(|a| Tile::App(a.id.clone())).collect();
+
+    for (theme, dark, reduced, power_open) in [
+        ("dark", true, false, false),
+        ("light", false, false, false),
+        ("rt", true, true, false),
+        ("power_dark", true, false, true),
+    ] {
+        let mut state = AppsLauncherState::default();
+        state.set_locale(shell_ui::UiLocale::ZhCn);
+        state.dark = dark;
+        state.set_reduce_transparency(reduced);
+        state.set_shadow_margin_dip(20.0);
+        state.user_name = "Xiricth Sayers".to_owned();
+        state.show_shortcut = true;
+        state.set_all_apps(apps.clone());
+        state.set_recent_apps(recents.clone());
+        state.set_floating_layout(tiles.clone(), None);
+        state.power_menu_open = power_open;
+        state.snap_open_settled();
+
+        let mut rt = Runtime::new(state, scene, (w as f32, h as f32), Env::new(dark, 1.0));
+        rt.frame(0.0);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        write_png(
+            &dir.join(format!("start_menu_{theme}.png")),
+            w,
+            h,
+            &target.read(&gpu.device),
         );
     }
 }

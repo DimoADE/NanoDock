@@ -773,3 +773,22 @@ pub fn reveal_in_explorer(path: &Path) -> Result<()> {
     let arg = format!("/select,\"{}\"", path.display());
     shell_execute("explorer.exe", Some(&arg))
 }
+
+/// Returns the current Windows account display name for the Nano Start Menu footer.
+pub fn current_windows_user_display_name() -> String {
+    if let Ok(name) = std::env::var("USERNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && let Some(leaf) = Path::new(&profile).file_name().and_then(|s| s.to_str())
+    {
+        let trimmed = leaf.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "User".to_owned()
+}

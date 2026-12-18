@@ -118,13 +118,12 @@ fn build_virtual_rows(
     theme: &MacTheme,
     colors: &FilesColors,
 ) -> El {
+    const LIST_PRELOAD_OVERSCAN_ROWS: usize = 36;
     let row_h = list_row_height_dip(state.compact_rows);
-    let slice = compute_virtual_slice(VirtualViewportSpec::new(
-        tab.entries.len(),
-        row_h,
-        tab.scroll_offset,
-        body_h,
-    ));
+    let slice = compute_virtual_slice(
+        VirtualViewportSpec::new(tab.entries.len(), row_h, tab.scroll_offset, body_h)
+            .with_overscan(LIST_PRELOAD_OVERSCAN_ROWS),
+    );
 
     let mut content = col()
         .key(format!("nanofiles-list-virtual-p{pane_idx}"))
@@ -191,12 +190,10 @@ fn build_virtual_rows(
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |pos: ScrollPos| {
             let offset_y = pos.offset[1].max(0.0);
-            let next = compute_virtual_slice(VirtualViewportSpec::new(
-                entry_count,
-                row_h,
-                offset_y,
-                body_h,
-            ));
+            let next = compute_virtual_slice(
+                VirtualViewportSpec::new(entry_count, row_h, offset_y, body_h)
+                    .with_overscan(LIST_PRELOAD_OVERSCAN_ROWS),
+            );
             let next_win = (next.start, next.end);
             let mut prev_win = last_window.lock().unwrap_or_else(|e| e.into_inner());
             if *prev_win != next_win {

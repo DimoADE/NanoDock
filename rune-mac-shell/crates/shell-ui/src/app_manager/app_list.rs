@@ -377,14 +377,18 @@ fn build_scrollable_list(
             .child(list);
     }
 
+    const APPMGR_PRELOAD_OVERSCAN_ROWS: usize = 24;
     let measured_vh = f32::from_bits(state.list_viewport_h_bits.load(Ordering::Relaxed));
     let viewport_h = if measured_vh > 40.0 { measured_vh } else { 520.0 };
-    let slice = compute_virtual_slice(VirtualViewportSpec::new(
-        total_rows,
-        APPMGR_ROW_STRIDE_DIP,
-        state.list_scroll_offset,
-        viewport_h,
-    ));
+    let slice = compute_virtual_slice(
+        VirtualViewportSpec::new(
+            total_rows,
+            APPMGR_ROW_STRIDE_DIP,
+            state.list_scroll_offset,
+            viewport_h,
+        )
+        .with_overscan(APPMGR_PRELOAD_OVERSCAN_ROWS),
+    );
     let batch_selected: HashSet<&str> = if state.batch_mode {
         state.batch_selected_ids.iter().map(String::as_str).collect()
     } else {
@@ -437,12 +441,10 @@ fn build_scrollable_list(
             let live_y = f32::from_bits(st.list_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
             let live_vh = f32::from_bits(st.list_viewport_h_bits.load(Ordering::Relaxed));
             let eff_vh = if live_vh > 40.0 { live_vh } else { viewport_h };
-            let next = compute_virtual_slice(VirtualViewportSpec::new(
-                total_rows,
-                APPMGR_ROW_STRIDE_DIP,
-                live_y,
-                eff_vh,
-            ));
+            let next = compute_virtual_slice(
+                VirtualViewportSpec::new(total_rows, APPMGR_ROW_STRIDE_DIP, live_y, eff_vh)
+                    .with_overscan(APPMGR_PRELOAD_OVERSCAN_ROWS),
+            );
             let changed = (next.start, next.end) != rendered_win;
             st.list_scroll_offset = live_y;
             if !changed {

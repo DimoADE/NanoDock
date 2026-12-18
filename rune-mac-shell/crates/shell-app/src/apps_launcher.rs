@@ -35,7 +35,9 @@ pub use catalog::{
 #[allow(unused_imports)]
 pub(crate) use classic::{invalidate_layout_cache, prewarm_layout_cache, spawn_deferred_prewarm};
 #[allow(unused_imports)]
-pub use controller::{AppsLauncherController, build_apps_launcher_callbacks};
+pub use actions::build_apps_launcher_callbacks;
+#[allow(unused_imports)]
+pub use controller::AppsLauncherController;
 #[allow(unused_imports)]
 pub use window::compute_apps_launcher_card_rect_px;
 #[allow(unused_imports)]

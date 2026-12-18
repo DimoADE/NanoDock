@@ -43,7 +43,8 @@ pub use desktop_widgets::{
     DesktopWidgetsSurfaceController, DesktopWidgetsSurfaceTarget, DesktopWidgetsSurfaceWakeHandle,
     DesktopWidgetsZOrderPlan, TopLevelZEntry, WM_APP_DESKTOP_WIDGETS_SYNC,
     compute_desktop_widgets_zorder_plan, configure_desktop_widgets_window,
-    is_desktop_widgets_buried_or_hidden, post_desktop_widgets_zorder_sync,
+    is_desktop_widgets_above_normal_app, is_desktop_widgets_buried_or_hidden,
+    is_desktop_widgets_zorder_misplaced, post_desktop_widgets_zorder_sync,
     widget_backdrop_specs_to_regions, widget_hit_rects_dip_to_px,
 };
 pub use genie::{

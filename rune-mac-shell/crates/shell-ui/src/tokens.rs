@@ -368,11 +368,14 @@ pub const BATTERY_POPOVER_BAR_HEIGHT_DIP: f32 = 6.0;
 // Apps Launcher Floating Window Tokens
 // ---------------------------------------------------------------------------
 
-/// Fixed logical width of the macOS 26-style frosted-glass Apps Launcher card in DIPs
+/// Fixed logical width of the Nano Start Menu floating frosted-glass card in DIPs
 /// (`10*2 + 6*104 + 5*8 + 14(scrollbar gutter) = 698.0 DIP`).
 pub const APPS_LAUNCHER_WIDTH_DIP: f32 = 698.0;
-/// Fixed logical height of the Apps Launcher card in DIPs.
-pub const APPS_LAUNCHER_HEIGHT_DIP: f32 = 540.0;
+/// Fixed logical height of the Nano Start Menu floating card in DIPs (includes the persistent
+/// `44 DIP` Start Menu footer + `8 DIP` gap while preserving the full app grid viewport).
+pub const APPS_LAUNCHER_HEIGHT_DIP: f32 = 592.0;
+/// Persistent bottom footer bar height inside the Nano Start Menu card in DIPs.
+pub const START_MENU_FOOTER_HEIGHT_DIP: f32 = 44.0;
 /// Outer corner radius of the Apps Launcher glass card (`10 + 10 = 20 DIP`).
 pub const APPS_LAUNCHER_CORNER_RADIUS_DIP: f32 = 20.0;
 /// Outer inner padding inside the Apps Launcher glass card (`10.0 DIP`).

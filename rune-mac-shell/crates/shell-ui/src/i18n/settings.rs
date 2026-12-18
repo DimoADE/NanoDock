@@ -1,9 +1,8 @@
 use super::UiLocale;
 
-#[path = "settings_appmgr.rs"]
-mod settings_appmgr;
-#[path = "settings_archive.rs"]
-mod settings_archive;
+#[path = "settings_appmgr.rs"] mod settings_appmgr;
+#[path = "settings_archive.rs"] mod settings_archive;
+#[path = "settings_updater.rs"] mod settings_updater;
 
 #[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -514,7 +513,10 @@ pub enum Label {
     AppMgrRetentionDays, AppMgrProtectSystemPaths, AppMgrMigrationRoot, AppMgrShowSystemComponents,
     AppMgrInterceptLaunchpad, AppMgrIndexSpotlight, AppMgrConfirmForceUninstall, AppMgrOpenWindow,
     AppMgrEmptyQuarantine, ShortcutOpenAppManager, RadialBuiltinAppManager,
-    ImportTaskbar, TaskbarFrequent, DockManualOnly, LauncherStartStore,
+    ImportTaskbar, TaskbarFrequent, DockManualOnly, LauncherStartStore, StartMenuWinKey,
+    ReopenOnboarding,
+    UpdateSection, AutoCheckUpdates, UpdateStatus, CheckForUpdates, DownloadAndInstallUpdate,
+    SkipThisVersion, OpenReleasePage,
 }
 
 #[rustfmt::skip]
@@ -991,6 +993,7 @@ impl Label {
             return row[locale.to_u8() as usize];
         }
         settings_appmgr::appmgr_label_text(self, locale)
+            .or_else(|| settings_updater::updater_label_text(self, locale))
             .unwrap_or_else(|| settings_archive::archive_label_text(self, locale))
     }
 }

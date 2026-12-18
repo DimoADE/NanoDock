@@ -2,11 +2,13 @@
 //! indicator, O(1) visible-window virtual slicing, `r = 8pt` zebra & accent capsules, and
 //! UTF-8-safe multi-span match highlighting for both filename and path columns.
 
+use std::borrow::Cow;
+
+use macos_kit::MacTheme;
 use macos_kit::icons::MacIcon;
-use macos_kit::{MacTheme, VirtualViewportSpec, compute_virtual_slice};
 use macos_optical::{MacosOpticalElExt, SquircleIconSpec};
 use rune::{
-    Color, El, Icon, PointerPress, ScrollPos, ScrollSpec, TextStyle, Tx, col, el, icon, row,
+    Color, El, GrowthSpec, Icon, PointerPress, ScrollSpec, TextStyle, Tx, col, el, icon, row,
     spacer, text,
 };
 
@@ -111,13 +113,12 @@ pub(crate) fn build_result_table(
 ) -> El {
     let s = search_strings(state.locale);
     let header = build_sticky_header(state, callbacks, &s, theme, colors);
-    let body_h = (viewport_h - NANOSEARCH_TABLE_HEADER_HEIGHT_DIP).max(1.0);
-
     let body = if state.rows.is_empty() {
         build_empty_state(state, &s, theme)
     } else {
-        build_virtual_rows(state, callbacks, body_h, theme, colors)
+        build_virtual_rows(state, theme, colors)
     };
+    let _ = viewport_h;
 
     let mut table = col()
         .key("nanosearch-result-table")
@@ -300,56 +301,55 @@ fn build_header_cell(
 
 fn build_virtual_rows(
     state: &NanoSearchState,
-    callbacks: &NanoSearchCallbacks,
-    body_h: f32,
     theme: &MacTheme,
     colors: &SearchColors,
 ) -> El {
-    let row_h = search_row_height_dip(state.compact_rows);
-    let slice = compute_virtual_slice(VirtualViewportSpec::new(
-        state.rows.len(),
-        row_h,
-        state.scroll_offset,
-        body_h,
-    ));
+    const PRELOAD_HYDRATE_BEFORE: usize = 64;
+    const PRELOAD_HYDRATE_AFTER: usize = 128;
+    const LAZY_LOAD_PREFETCH_MARGIN: usize = 160;
 
-    let mut list = col()
+    let row_h = search_row_height_dip(state.compact_rows);
+    let theme_row = *theme;
+    let colors_row = *colors;
+    let rows_version = state.rows_version;
+
+    let list = col()
         .key("nanosearch-virtual-list")
         .role("list")
         .w_full()
-        .py(4.0);
-
-    if slice.top_spacer_height > 0.0 {
-        list = list.child(
-            el().key("nanosearch-vtop")
-                .w_full()
-                .h(slice.top_spacer_height)
-                .a11y_hidden(),
-        );
-    }
-
-    for idx in slice.range() {
-        let item = &state.rows[idx];
-        list = list.child(build_result_row(
-            state, callbacks, item, idx, row_h, theme, colors,
-        ));
-    }
-
-    if slice.bottom_spacer_height > 0.0 {
-        list = list.child(
-            el().key("nanosearch-vbot")
-                .w_full()
-                .h(slice.bottom_spacer_height)
-                .a11y_hidden(),
-        );
-    }
-
-    let total_rows = state.rows.len();
-    let on_hydrate = callbacks.on_request_viewport_hydrate.clone();
-    let last_hydrated = std::sync::Arc::new((
-        std::sync::atomic::AtomicUsize::new(slice.start_index),
-        std::sync::atomic::AtomicUsize::new(slice.end_index),
-    ));
+        .py(4.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            state.rows.len(),
+            row_h,
+            |_st: &NanoSearchState, idx| Cow::Owned(format!("nanosearch-row-{idx}")),
+            move |st: &NanoSearchState, idx| {
+                let item = &st.rows[idx];
+                build_result_row(st, &st.callbacks, item, idx, row_h, &theme_row, &colors_row)
+            },
+        )
+        .virtual_rows_version(rows_version)
+        .virtual_rows_append_only()
+        .virtual_overscan(2.5, 1.5)
+        .on_visible_rows(|st: &mut NanoSearchState, visible: std::ops::Range<usize>| {
+            let total = st.rows.len();
+            if total > 0 && visible.start < total {
+                if let Some(cb) = &st.callbacks.on_request_viewport_hydrate {
+                    let pre_start = visible.start.saturating_sub(PRELOAD_HYDRATE_BEFORE);
+                    let pre_end = visible.end.saturating_add(PRELOAD_HYDRATE_AFTER).min(total);
+                    cb(pre_start, pre_end);
+                }
+                if !st.loading_more
+                    && total < st.total_matched
+                    && visible.end.saturating_add(LAZY_LOAD_PREFETCH_MARGIN) >= total
+                    && let Some(cb) = st.callbacks.on_load_more.clone()
+                {
+                    st.loading_more = true;
+                    cb();
+                }
+            }
+            false
+        });
 
     col()
         .key(RESULT_SCROLL_KEY)
@@ -357,27 +357,6 @@ fn build_virtual_rows(
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .on_scroll_offset(move |pos: ScrollPos| {
-            if let Some(cb) = &on_hydrate {
-                let next = compute_virtual_slice(VirtualViewportSpec::new(
-                    total_rows,
-                    row_h,
-                    pos.offset[1],
-                    body_h,
-                ));
-                let prev_start = last_hydrated.0.load(std::sync::atomic::Ordering::Relaxed);
-                let prev_end = last_hydrated.1.load(std::sync::atomic::Ordering::Relaxed);
-                if next.start_index != prev_start || next.end_index != prev_end {
-                    last_hydrated
-                        .0
-                        .store(next.start_index, std::sync::atomic::Ordering::Relaxed);
-                    last_hydrated
-                        .1
-                        .store(next.end_index, std::sync::atomic::Ordering::Relaxed);
-                    cb(next.start_index, next.end_index);
-                }
-            }
-        })
         .child(list)
 }
 

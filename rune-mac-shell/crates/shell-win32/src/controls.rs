@@ -54,7 +54,8 @@ mod shell_actions;
 use shell_actions::{extract_process_id_and_close, should_use_parent_working_dir};
 pub use shell_actions::{
     LaunchResult, allow_set_foreground_window_any, allow_set_foreground_window_pid,
-    current_os_version, has_file_association, lock_workstation, open_computer_management,
+    current_os_version, current_windows_user_display_name, has_file_association, lock_workstation,
+    open_computer_management,
     open_control_panel, open_device_manager, open_disk_management, open_event_viewer,
     open_file_explorer,
     open_installed_apps, open_network_adapters_cpl, open_network_connections, open_path_safely,

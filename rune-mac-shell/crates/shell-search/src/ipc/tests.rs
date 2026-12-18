@@ -121,7 +121,7 @@ fn protocol_constants_match_frozen_contract() {
     assert_eq!(PIPE_NAME, r"\\.\pipe\NanoDock.NanoSearch.v1");
     assert_eq!(SERVICE_NAME, "NanoSearchService");
     assert_eq!(PIPE_SDDL, "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
-    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(MAX_FRAME_BYTES, 16 * 1024 * 1024);
 }
 
@@ -173,6 +173,7 @@ fn client_and_server_frames_roundtrip() {
             records: vec![PackedMftRecord {
                 fid: Fid::from_ntfs(5),
                 parent_fid: Fid::from_ntfs(5),
+                usn: 128,
                 file_attributes: file_attr::DIRECTORY,
                 name: "项目计划.docx".into(),
             }],
@@ -189,6 +190,7 @@ fn client_and_server_frames_roundtrip() {
                 fid: Fid::from_ntfs(77),
                 parent_fid: Fid::from_ntfs(5),
                 usn: 512,
+                timestamp_100ns: 133_500_000_000_000_000,
                 reason: reason::FILE_CREATE | reason::CLOSE,
                 file_attributes: 0,
                 name: "readme.md".into(),
@@ -304,6 +306,7 @@ fn ipc_client_named_pipe_handshake_mft_and_timeout_loopback() {
                 records: vec![PackedMftRecord {
                     fid: Fid::from_ntfs(10),
                     parent_fid: Fid::from_ntfs(5),
+                    usn: 100,
                     file_attributes: 0,
                     name: "a.rs".into(),
                 }],
@@ -315,6 +318,7 @@ fn ipc_client_named_pipe_handshake_mft_and_timeout_loopback() {
                 records: vec![PackedMftRecord {
                     fid: Fid::from_ntfs(11),
                     parent_fid: Fid::from_ntfs(5),
+                    usn: 110,
                     file_attributes: 0,
                     name: "b.rs".into(),
                 }],

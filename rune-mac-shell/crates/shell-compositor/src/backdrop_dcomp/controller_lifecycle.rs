@@ -16,6 +16,24 @@ use super::super::{
 use super::HostBackdropController;
 
 impl HostBackdropController {
+    /// Updates the DirectComposition root visual opacity in `[0.0, 1.0]` so behind-window DWM
+    /// blur fades smoothly in lockstep with Rune open/close transitions.
+    pub fn set_opacity(&mut self, opacity: f32) -> Result<()> {
+        if !opacity.is_finite() {
+            return Ok(());
+        }
+        let clamped = opacity.clamp(0.0, 1.0);
+        if (self.last_opacity - clamped).abs() < 1e-3 {
+            return Ok(());
+        }
+        self.root
+            .SetOpacity(clamped)
+            .map_err(|e| CompositorError::win32("ContainerVisual::SetOpacity", e.to_string()))?;
+        self.last_opacity = clamped;
+        self.request_commit();
+        Ok(())
+    }
+
     /// Change the single-surface blur without recreating the window target or its clip.
     pub fn set_blur_sigma(&mut self, sigma: f32) -> Result<()> {
         if !sigma.is_finite() {

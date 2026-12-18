@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
-use macos_optical::FigmaBlendMode;
 use rune::{Anim, Color, Cx, El, Spring, TextStyle, col, el, icon, row, text, text_input};
 
-use super::gestures::{self, FOLDER_CAPACITY, Grid};
+use super::gestures;
+use super::grid::{FOLDER_MAX_VISIBLE_ROWS, FolderLayout, Grid, tile_icon_side};
 use super::{AppsLauncherState, ClassicState, Tile, folder_name};
 use crate::AppsLauncherItem;
 use crate::apps_launcher::menus::{
@@ -17,8 +18,8 @@ use crate::colors::{
     launchpad_folder_dim_alpha, launchpad_gray_mask, launchpad_surface, launchpad_vignette_edge,
 };
 use crate::motion::{
-    SPRING_LAUNCHPAD_DROP, SPRING_LAUNCHPAD_ENTER, SPRING_LAUNCHPAD_LIFT, SPRING_LAUNCHPAD_PAGE,
-    SPRING_LAUNCHPAD_REORDER, ShellMotionProfile, spring_for_motion,
+    SPRING_LAUNCHPAD_DROP, SPRING_LAUNCHPAD_LIFT, SPRING_LAUNCHPAD_PAGE,
+    SPRING_LAUNCHPAD_REORDER, spring_for_motion,
 };
 use crate::surface_material::{SurfaceMaterial, SurfaceShadow};
 
@@ -44,6 +45,9 @@ enum LaunchpadGlassRole {
     FolderPanel,
 }
 
+/// Applies the project's canonical Liquid Glass (`SurfaceMaterial` -> `base_liquid_glass_spec`)
+/// for Launchpad search bar, folder preview tiles, and expanded folder panels, with automatic
+/// Frosted and Reduce Transparency fallbacks.
 fn launchpad_glass(
     base: El,
     s: &AppsLauncherState,
@@ -63,11 +67,9 @@ fn launchpad_glass(
     }
 
     let shadow = match role {
-        LaunchpadGlassRole::SearchBar => SurfaceShadow::Card,
-        LaunchpadGlassRole::FolderTile => SurfaceShadow::Card,
+        LaunchpadGlassRole::SearchBar | LaunchpadGlassRole::FolderTile => SurfaceShadow::Card,
         LaunchpadGlassRole::FolderPanel => SurfaceShadow::Dock,
     };
-    let tinted = s.surface_style.glass_tinted;
     SurfaceMaterial::card(s.surface_style, dark, false)
         .with_dpi_scale(scale)
         .with_shadow(shadow)
@@ -76,65 +78,34 @@ fn launchpad_glass(
             spec.lip_bezel = true;
             spec.corner_smoothing = 0.6;
             spec.inside_stroke = None;
+            // Ensure positive optical frost radius so `OpticalPass` activates the full desktop
+            // Liquid Glass refraction pyramid (matching Dock & Control Center cards).
+            let min_frost = match role {
+                LaunchpadGlassRole::FolderPanel => 8.0,
+                LaunchpadGlassRole::SearchBar | LaunchpadGlassRole::FolderTile => 6.0,
+            };
+            spec.frost_radius = spec.frost_radius.max(min_frost);
             if let Some(physical) = &mut spec.physical {
                 match role {
                     LaunchpadGlassRole::SearchBar => {
-                        physical.frost_mix = 0.0;
                         physical.bezel_width_pt = 10.0;
-                        physical.glass_thickness_pt = 18.0;
-                        physical.specular_opacity = if dark { 0.86 } else { 0.88 };
-                        physical.opposite_rim_gain = if dark { 0.48 } else { 0.50 };
-                        physical.tint_alpha = if dark { 0.04 } else { 0.07 };
+                        physical.glass_thickness_pt = 16.0;
+                        physical.specular_opacity = if dark { 0.84 } else { 0.88 };
+                        physical.opposite_rim_gain = 0.48;
                     }
                     LaunchpadGlassRole::FolderTile => {
-                        physical.frost_mix = 0.0;
                         physical.bezel_width_pt = 9.0;
-                        physical.glass_thickness_pt = 16.0;
+                        physical.glass_thickness_pt = 15.0;
                         physical.specular_opacity = if dark { 0.82 } else { 0.85 };
-                        physical.opposite_rim_gain = if dark { 0.44 } else { 0.46 };
-                        physical.tint_alpha = if dark { 0.04 } else { 0.06 };
+                        physical.opposite_rim_gain = 0.45;
                     }
                     LaunchpadGlassRole::FolderPanel => {
-                        // Expanded folder floats over the blurred desktop grid: enable optical
-                        // blur-pyramid refraction so app icons behind the glass visibly refract.
-                        spec.frost_radius = spec.frost_radius.max(12.0);
-                        physical.frost_mix = 0.45;
                         physical.bezel_width_pt = 16.0;
-                        physical.glass_thickness_pt = 24.0;
-                        physical.specular_opacity = if dark { 0.88 } else { 0.90 };
-                        physical.opposite_rim_gain = if dark { 0.50 } else { 0.52 };
-                        physical.tint_alpha = if dark { 0.05 } else { 0.08 };
+                        physical.glass_thickness_pt = 22.0;
+                        physical.specular_opacity = if dark { 0.88 } else { 0.92 };
+                        physical.opposite_rim_gain = 0.50;
                     }
                 }
-            }
-            if dark {
-                let (lum_alpha, sheen_alpha) = match (role, tinted) {
-                    (LaunchpadGlassRole::FolderPanel, true) => (0.11, 0.08),
-                    (LaunchpadGlassRole::FolderPanel, false) => (0.06, 0.05),
-                    (LaunchpadGlassRole::SearchBar, true) => (0.10, 0.07),
-                    (LaunchpadGlassRole::SearchBar, false) => (0.05, 0.045),
-                    (LaunchpadGlassRole::FolderTile, true) => (0.10, 0.075),
-                    (LaunchpadGlassRole::FolderTile, false) => (0.05, 0.045),
-                };
-                spec.base_fills[0] = (
-                    [236.0 / 255.0, 240.0 / 255.0, 250.0 / 255.0, lum_alpha],
-                    FigmaBlendMode::Luminosity,
-                );
-                spec.base_fills[1] = ([1.0, 1.0, 1.0, sheen_alpha], FigmaBlendMode::Normal);
-            } else {
-                let (lum_alpha, frost_alpha) = match (role, tinted) {
-                    (LaunchpadGlassRole::FolderPanel, true) => (0.24, 0.25),
-                    (LaunchpadGlassRole::FolderPanel, false) => (0.14, 0.16),
-                    (LaunchpadGlassRole::SearchBar, true) => (0.22, 0.28),
-                    (LaunchpadGlassRole::SearchBar, false) => (0.14, 0.18),
-                    (LaunchpadGlassRole::FolderTile, true) => (0.20, 0.22),
-                    (LaunchpadGlassRole::FolderTile, false) => (0.12, 0.14),
-                };
-                spec.base_fills[0] = (
-                    [246.0 / 255.0, 248.0 / 255.0, 252.0 / 255.0, lum_alpha],
-                    FigmaBlendMode::Luminosity,
-                );
-                spec.base_fills[1] = ([1.0, 1.0, 1.0, frost_alpha], FigmaBlendMode::Normal);
             }
         })
         .apply(base)
@@ -227,7 +198,7 @@ fn tile(
     prefix: &str,
 ) -> El {
     let (w, h) = cell;
-    let side = (h * 0.70).min(h - 36.0).min(w * 0.66).clamp(16.0, 106.0);
+    let side = tile_icon_side(cell);
     let (name, mut image, app_id_for_delete) = match entry {
         Tile::App(id) => {
             let Some(app) = catalog.get_app(id.as_str()) else {
@@ -300,7 +271,7 @@ fn tile(
 
 fn drop_slot_guide(cell: (f32, f32), dark: bool) -> El {
     let (w, h) = cell;
-    let side = (h * 0.70).min(h - 36.0).min(w * 0.66).clamp(16.0, 106.0) * 0.90;
+    let side = tile_icon_side(cell) * 0.90;
     let ink = if dark { Color::WHITE } else { Color::BLACK };
     col().size(w, h).center().pb(22.0).inert().child(
         el().size(side, side)
@@ -347,6 +318,26 @@ fn dots(
         );
     }
     group
+}
+
+fn folder_scrollbar(fl: FolderLayout, scroll_y: f32, max_y: f32, dark: bool) -> El {
+    let track_h = (fl.grid.h - 12.0).max(24.0);
+    let content_h = fl.grid.h + max_y;
+    let thumb_h = ((fl.grid.h / content_h) * track_h).clamp(28.0, track_h);
+    let ratio = (scroll_y / max_y).clamp(0.0, 1.0);
+    let thumb_y = fl.grid.y + 6.0 + ratio * (track_h - thumb_h);
+    let thumb_x = fl.panel_x + fl.panel_w - 14.0;
+    let ink = if dark {
+        Color::WHITE.alpha(0.36)
+    } else {
+        Color::BLACK.alpha(0.28)
+    };
+    el().key("classic-folder-scrollbar")
+        .absolute(thumb_x, thumb_y)
+        .size(4.5, thumb_h)
+        .radius(2.25)
+        .fill(ink)
+        .inert()
 }
 
 struct GridSprings {
@@ -449,27 +440,38 @@ impl Scene<'_> {
         }
     }
 
-    fn grid_scroll(&self, items: &[Tile], ctx: &GridRenderCtx<'_>) -> El {
+    fn grid_scroll(&self, items: &[Tile], ctx: &GridRenderCtx<'_>, folder: bool) -> El {
         let s = self.state;
+        let axis = if folder {
+            &self.classic.folder_scroll
+        } else {
+            &self.classic.scroll
+        };
+        let scroll_y = axis.y;
         let (_, cell_h) = ctx.grid.cell();
-        let first_row = ((self.classic.scroll_y / cell_h).floor() as isize - 1).max(0) as usize;
+        let first_row = ((scroll_y / cell_h).floor() as isize - 1).max(0) as usize;
         let visible_rows = (ctx.grid.h / cell_h).ceil() as usize + 3;
         let first = first_row * ctx.grid.columns;
         let last = ((first_row + visible_rows) * ctx.grid.columns).min(items.len());
-        self.classic
-            .scroll_live_offset
-            .snap([0.0, -self.classic.scroll_y]);
+        axis.live_offset.snap([0.0, -scroll_y]);
+
+        let clip_x = if folder { ctx.viewport_origin.0 } else { 0.0 };
+        let clip_w = if folder {
+            ctx.page_stride.0
+        } else {
+            self.size.0
+        };
         let mut canvas = el()
             .absolute(0.0, 0.0)
-            .size(self.size.0, self.size.1)
-            .live_offset(&self.classic.scroll_live_offset);
+            .size(clip_w, ctx.grid.h)
+            .live_offset(&axis.live_offset);
 
         if let Some(slot) = ctx.preview_target {
             let (gx, raw_gy) = ctx.grid.position(slot);
             canvas = canvas.child(
                 drop_slot_guide(ctx.grid.cell(), s.dark)
                     .key(format!("classic-drop-guide-{}", ctx.prefix))
-                    .absolute(gx, raw_gy - ctx.grid.y)
+                    .absolute(gx - clip_x, raw_gy - ctx.grid.y)
                     .frame_motion(ctx.springs.reorder)
                     .paint_order(-1),
             );
@@ -477,21 +479,48 @@ impl Scene<'_> {
 
         let dragged_idx = ctx.gesture.map(|g| g.index);
         for index in first..last {
+            if folder && dragged_idx == Some(index) {
+                continue;
+            }
             if let Some(entry) = items.get(index) {
-                canvas = self.append_scroll_tile(canvas, ctx, entry, index);
+                canvas = self.append_scroll_tile(canvas, ctx, entry, index, clip_x, scroll_y);
             }
         }
-        if let Some(di) = dragged_idx
+        if !folder
+            && let Some(di) = dragged_idx
             && !(first..last).contains(&di)
             && let Some(entry) = items.get(di)
         {
-            canvas = self.append_scroll_tile(canvas, ctx, entry, di);
+            canvas = self.append_scroll_tile(canvas, ctx, entry, di, clip_x, scroll_y);
         }
 
-        el().absolute(0.0, ctx.grid.y)
-            .size(self.size.0, ctx.grid.h)
-            .clip_y()
-            .child(canvas)
+        let clipped = el()
+            .absolute(clip_x, ctx.grid.y)
+            .size(clip_w, ctx.grid.h)
+            .clip_soft(0.0)
+            .child(canvas);
+
+        if folder
+            && let Some(di) = dragged_idx
+            && let Some(entry) = items.get(di)
+            && let Some(g) = ctx.gesture
+        {
+            // Render actively dragged folder tile above and outside the clipped folder viewport
+            // so extracting an app out of the folder onto the desktop is never clipped.
+            let lifted = self.build_tile_node(
+                ctx,
+                entry,
+                di,
+                (g.point[0] - g.grab_offset[0], g.point[1] - g.grab_offset[1]),
+                Anim::INSTANT,
+            );
+            return el()
+                .absolute(0.0, 0.0)
+                .size(self.size.0, self.size.1)
+                .child(clipped)
+                .child(lifted);
+        }
+        clipped
     }
 
     fn append_scroll_tile(
@@ -500,12 +529,14 @@ impl Scene<'_> {
         ctx: &GridRenderCtx<'_>,
         entry: &Tile,
         index: usize,
+        clip_x: f32,
+        scroll_y: f32,
     ) -> El {
         let is_lifted = ctx.gesture.is_some_and(|g| g.index == index);
         let (x, y, frame_anim) = if let Some(g) = ctx.gesture.filter(|_| is_lifted) {
             (
-                g.point[0] - g.grab_offset[0],
-                g.point[1] - ctx.grid.y + self.classic.scroll_y - g.grab_offset[1],
+                g.point[0] - clip_x - g.grab_offset[0],
+                g.point[1] - ctx.grid.y + scroll_y - g.grab_offset[1],
                 Anim::INSTANT,
             )
         } else {
@@ -520,7 +551,7 @@ impl Scene<'_> {
             } else {
                 ctx.springs.reorder
             };
-            (sx, raw_y - ctx.grid.y, spring.into())
+            (sx - clip_x, raw_y - ctx.grid.y, spring.into())
         };
         canvas.child(self.build_tile_node(ctx, entry, index, (x, y), frame_anim))
     }
@@ -576,29 +607,15 @@ impl Scene<'_> {
         layer.child(self.build_tile_node(ctx, entry, index, (x, y), frame_anim))
     }
 
-    fn grid(&self, items: &[Tile], grid: Grid, page: usize, folder: bool) -> El {
+    fn grid(&self, items: &[Tile], grid: Grid, page: usize, folder_panel: Option<FolderLayout>) -> El {
+        let folder = folder_panel.is_some();
         let capacity = grid.columns * grid.rows;
         let s = self.state;
-        let scroll_mode = !folder && s.scroll_mode;
-        let (viewport_origin, viewport_size, page_stride) = if folder {
-            // Clip folder icons strictly to the rounded glass folder panel and slide pages by
-            // panel width rather than full monitor width so multi-page icons never overflow.
-            let panel_x = grid.x - 28.0;
-            let panel_w = grid.w + 56.0;
-            let clip_y = grid.y - 12.0;
-            let clip_h = grid.h + 24.0;
-            ((panel_x, clip_y), (panel_w, clip_h), (panel_w, clip_h))
-        } else {
-            ((0.0, 0.0), self.size, self.size)
+        let scroll_mode = folder || s.scroll_mode;
+        let (viewport_origin, page_stride) = match folder_panel {
+            Some(fl) => ((fl.panel_x, fl.grid.y), (fl.panel_w, fl.grid.h)),
+            None => ((0.0, 0.0), self.size),
         };
-        let mut layer = el()
-            .absolute(viewport_origin.0, viewport_origin.1)
-            .size(viewport_size.0, viewport_size.1);
-        if folder {
-            // `clip_x()` and `clip_y()` overwrite `clip_axes` with a single axis; use
-            // `clip_soft(0.0)` so both X and Y clip crisply to the folder panel viewport.
-            layer = layer.clip_soft(0.0);
-        }
         let active = self.classic.folder.is_some() == folder;
         let gesture = self
             .classic
@@ -632,26 +649,25 @@ impl Scene<'_> {
         };
 
         if scroll_mode {
-            return layer.child(self.grid_scroll(items, &ctx));
+            return self.grid_scroll(items, &ctx, folder);
         }
 
+        let mut layer = el().absolute(0.0, 0.0).size(self.size.0, self.size.1);
         let first = page.saturating_sub(1) * capacity;
         let last = ((page + 2) * capacity).min(items.len());
 
         if let Some(slot) = ctx.preview_target {
             let (gx, gy) = grid.position(slot % capacity);
             let dx = (slot / capacity) as f32 - page as f32;
-            let local_x = gx - ctx.viewport_origin.0;
-            let local_y = gy - ctx.viewport_origin.1;
             let px = if s.vertical_pages {
-                local_x
+                gx
             } else {
-                local_x + ctx.page_stride.0 * dx + ctx.swipe
+                gx + self.size.0 * dx + ctx.swipe
             };
             let py = if s.vertical_pages {
-                local_y + ctx.page_stride.1 * dx + ctx.swipe
+                gy + self.size.1 * dx + ctx.swipe
             } else {
-                local_y
+                gy
             };
             layer = layer.child(
                 drop_slot_guide(grid.cell(), s.dark)
@@ -664,38 +680,15 @@ impl Scene<'_> {
 
         let dragged_idx = ctx.gesture.map(|g| g.index);
         for index in first..last {
-            if folder && dragged_idx == Some(index) {
-                continue;
-            }
             if let Some(entry) = items.get(index) {
                 layer = self.append_paged_tile(layer, &ctx, entry, index);
             }
         }
-        if !folder
-            && let Some(di) = dragged_idx
+        if let Some(di) = dragged_idx
             && !(first..last).contains(&di)
             && let Some(entry) = items.get(di)
         {
             layer = self.append_paged_tile(layer, &ctx, entry, di);
-        }
-
-        if folder
-            && let Some(di) = dragged_idx
-            && let Some(entry) = items.get(di)
-        {
-            // Render the actively dragged folder tile above and outside the clipped panel viewport
-            // so extracting an app out of the folder onto the desktop is never clipped.
-            let lifted_layer = self.append_paged_tile(
-                el().absolute(0.0, 0.0).size(self.size.0, self.size.1),
-                &ctx,
-                entry,
-                di,
-            );
-            return el()
-                .absolute(0.0, 0.0)
-                .size(self.size.0, self.size.1)
-                .child(layer)
-                .child(lifted_layer);
         }
         layer
     }
@@ -704,14 +697,13 @@ impl Scene<'_> {
         let (w, h) = self.size;
         let s = self.state;
         let c = self.classic;
-        let grid = Grid::folder(self.size);
-        let width = grid.w.min(320.0);
-        let page_spring = spring_for_motion(SPRING_LAUNCHPAD_PAGE, s.reduce_motion);
+        let fl = Grid::folder_layout(self.size, c, members.len(), s.search_bottom);
+        let [tx, ty, tw, th] = fl.title_rect;
         let input = text_input(&c.title, TextStyle::new(22.0, 580.0))
             .key("classic-folder-name")
             .label(folder_name(s.locale))
-            .absolute((w - width) * 0.5, grid.y - 52.0)
-            .size(width, 34.0)
+            .absolute(tx, ty)
+            .size(tw, th)
             .align(rune::Align::Center)
             .single_line()
             .color(fg_primary(s.dark))
@@ -725,41 +717,41 @@ impl Scene<'_> {
             });
         let items: Vec<_> = members.iter().cloned().map(Tile::App).collect();
         let panel = launchpad_glass(
-            el().absolute(grid.x - 28.0, grid.y - 72.0)
-                .size(grid.w + 56.0, grid.h + 122.0)
-                .radius(36.0),
+            el().key("classic-folder-panel")
+                .absolute(fl.panel_x, fl.panel_y)
+                .size(fl.panel_w, fl.panel_h)
+                .radius(34.0),
             s,
             self.scale,
             LaunchpadGlassRole::FolderPanel,
         );
-        let content = el()
+        let max_scroll_y = fl.max_scroll_y(members.len());
+        let mut content = el()
+            .key("classic-folder-content")
             .absolute(0.0, 0.0)
             .size(w, h)
             .origin(0.5, 0.5)
+            .live_offset(&c.folder_live_offset)
             .live_scale(&c.folder_live_scale)
             .live_opacity(&c.folder_live_opacity)
             .child(panel)
-            .child(self.grid(&items, grid, c.folder_page, true))
-            .child(input)
-            .child(dots(
-                c.folder_page,
-                items.len().div_ceil(FOLDER_CAPACITY),
-                w,
-                grid.y + grid.h + 10.0,
+            .child(self.grid(&items, fl.grid, 0, Some(fl)))
+            .child(input);
+        if fl.total_rows > FOLDER_MAX_VISIBLE_ROWS && max_scroll_y > 0.5 {
+            content = content.child(folder_scrollbar(
+                fl,
+                c.folder_scroll.y,
+                max_scroll_y,
                 s.dark,
-                "folder",
-                page_spring,
             ));
-        let mut backdrop_veil = el()
+        }
+        let backdrop_veil = el()
             .key("classic-folder-blur-veil")
             .absolute(0.0, 0.0)
             .size(w, h)
             .fill(Color::BLACK.alpha(launchpad_folder_dim_alpha(s.dark)))
             .live_opacity(&c.folder_backdrop_live_opacity)
             .inert();
-        if !s.reduce_transparency {
-            backdrop_veil = backdrop_veil.backdrop_blur(9.0);
-        }
         el().absolute(0.0, 0.0)
             .size(w, h)
             .child(backdrop_veil)
@@ -807,12 +799,9 @@ pub(super) fn fullscreen(
         size,
         scale: cx.env().scale,
     };
-    let motion_profile = ShellMotionProfile::from_config(&s.motion_config, s.reduce_motion);
-    let enter_scale_spring = motion_profile.spring_or_instant(SPRING_LAUNCHPAD_ENTER);
-    let enter_opacity_spring = motion_profile.opacity_spring(SPRING_LAUNCHPAD_ENTER);
     let page_spring = spring_for_motion(SPRING_LAUNCHPAD_PAGE, s.reduce_motion);
 
-    let mut grid = scene.grid(tiles, Grid::desktop(size, c, s.search_bottom), c.page, false);
+    let mut grid = scene.grid(tiles, Grid::desktop(size, c, s.search_bottom), c.page, None);
     if tiles.is_empty() && searching {
         grid = grid.center().child(
             text(s.locale.strings().apps_empty_search)
@@ -820,24 +809,21 @@ pub(super) fn fullscreen(
                 .color(fg_primary(s.dark)),
         );
     }
-    let grid = grid
-        .origin(0.5, 0.5)
-        .live_scale(s.enter_scale.smooth(enter_scale_spring));
 
     let surface = launchpad_surface(s.dark);
     let mut root = el()
         .key(format!("classic-root-{}", s.open_generation))
         .size(w, h)
         .clip_soft(0.0)
+        .live_opacity(&s.enter_opacity)
         .focusable(true)
         .no_focus_ring()
-        .on_mount(|state: &mut AppsLauncherState, _| {
-            if state.is_open {
-                state.enter_scale.set(1.0);
-                state.enter_opacity.set(1.0);
+        .on_mount(|state: &mut AppsLauncherState, tx| {
+            if !state.open_anim.settled {
+                tx.wake_after(Duration::ZERO);
             }
         })
-        .on_key_preview(gestures::key)
+        .on_key_preview(move |s: &mut AppsLauncherState, ev, tx| gestures::key(s, ev, size, tx))
         .on_wheel(move |s: &mut AppsLauncherState, e, tx| {
             gestures::wheel(s, e.dy, tx.clock(), size, tx)
         })
@@ -857,38 +843,60 @@ pub(super) fn fullscreen(
                 .fill(launchpad_gray_mask(s.dark))
                 .inert()
         }))
-        .child(el().absolute(0.0, 0.0).size(w, h).radial_gradient(
-            [0.5, 0.5],
-            [w * 0.72, h * 0.72],
-            [
-                (0.16, Color::TRANSPARENT),
-                (1.0, launchpad_vignette_edge(s.dark)),
-            ],
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(w, h)
+                .radial_gradient(
+                    [0.5, 0.5],
+                    [w * 0.72, h * 0.72],
+                    [
+                        (0.16, Color::TRANSPARENT),
+                        (1.0, launchpad_vignette_edge(s.dark)),
+                    ],
+                )
+                .inert(),
+        );
+
+    let folder_presented = c.presented_folder();
+    let mut desktop_layer = el()
+        .key("classic-desktop-layer")
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .origin(0.5, 0.5)
+        .child(grid)
+        .child(search_bar(s, w, h, scene.scale));
+    if !s.scroll_mode {
+        desktop_layer = desktop_layer.child(dots(
+            c.page,
+            tiles.len().div_ceil(c.capacity()),
+            w,
+            if s.search_bottom { 14.0 } else { h - 36.0 },
+            s.dark,
+            "desktop",
+            page_spring,
         ));
+    }
+
     let mut foreground = el()
         .key(format!("classic-fg-{}", s.open_generation))
         .absolute(0.0, 0.0)
         .size(w, h)
-        .live_opacity(s.enter_opacity.smooth(enter_opacity_spring));
-    if let Some((_, members, _progress)) = c.presented_folder() {
+        .origin(0.5, 0.5)
+        .live_scale(&s.enter_scale);
+
+    if let Some((_, members, _progress)) = folder_presented {
         c.sync_folder_live(s.reduce_motion);
+        desktop_layer = desktop_layer
+            .live_scale(&c.grid_live_scale)
+            .live_opacity(&c.grid_live_opacity)
+            .inert();
         foreground = foreground
-            .child(grid.live_opacity(&c.grid_live_opacity))
+            .child(desktop_layer)
             .child(scene.folder(members));
     } else {
-        foreground = foreground.child(grid).child(search_bar(s, w, h, scene.scale));
-        if !s.scroll_mode {
-            foreground = foreground.child(dots(
-                c.page,
-                tiles.len().div_ceil(c.capacity()),
-                w,
-                if s.search_bottom { 14.0 } else { h - 36.0 },
-                s.dark,
-                "desktop",
-                page_spring,
-            ));
-        }
+        foreground = foreground.child(desktop_layer);
     }
+
     root = root.child(foreground);
     if s.toolbar_menu_open {
         let (sx, sy, sw) = search_bar_rect(w, h, s.search_bottom);

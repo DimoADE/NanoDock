@@ -22,24 +22,38 @@ use windows_core::{Error, Result};
 use windows_registry::{CURRENT_USER, Key};
 
 const DEFAULT_VERB_CLASSES: [&str; 2] = [r"Directory\shell", r"Drive\shell"];
-const COMMAND_OVERRIDES: [(&str, &str, bool); 5] = [
-    (r"Folder\shell", "open", false),
-    (r"Folder\shell", "explore", false),
-    (r"Directory\shell", "open", false),
-    (r"Drive\shell", "open", false),
+const FOLDER_COMMAND_OVERRIDES: [(&str, &str); 11] = [
+    (r"Folder\shell", "open"),
+    (r"Folder\shell", "explore"),
+    (r"Folder\shell", "opennewwindow"),
+    (r"Folder\shell", "opennewprocess"),
+    (r"Folder\shell", "opennewtab"),
+    (r"Directory\shell", "open"),
+    (r"Directory\shell", "explore"),
+    (r"Directory\shell", "opennewwindow"),
+    (r"Drive\shell", "open"),
+    (r"Drive\shell", "explore"),
+    (r"Drive\shell", "opennewwindow"),
+];
+const CLSID_COMMAND_OVERRIDES: [(&str, &str); 2] = [
     (
         r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell",
         "opennewwindow",
-        true,
+    ),
+    (
+        r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell",
+        "open",
     ),
 ];
-const CLEANUP_PARENTS: [&str; 6] = [
-    r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell",
-    r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}",
+const FOLDER_CLEANUP_PARENTS: [&str; 4] = [
     r"Folder\shell",
     r"Folder",
     r"Directory\shell",
     r"Drive\shell",
+];
+const CLSID_CLEANUP_PARENTS: [&str; 2] = [
+    r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell",
+    r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}",
 ];
 
 const ROOT: &str = r"Software\Classes";
@@ -230,7 +244,7 @@ fn prune_empty_key_if_empty(root: &Key, rel_path: &str) {
     }
 }
 
-fn undo_all(root: &Key) -> Result<bool> {
+fn undo_folders(root: &Key) -> Result<bool> {
     let mut changed = false;
     let mut error = None;
     for class in DEFAULT_VERB_CLASSES {
@@ -246,7 +260,7 @@ fn undo_all(root: &Key) -> Result<bool> {
             error = Some(e);
         }
     }
-    for (shell_path, verb_name, _) in COMMAND_OVERRIDES {
+    for (shell_path, verb_name) in FOLDER_COMMAND_OVERRIDES {
         match undo_command_override(root, shell_path, verb_name) {
             Ok(true) => changed = true,
             Ok(false) => {}
@@ -254,31 +268,90 @@ fn undo_all(root: &Key) -> Result<bool> {
         }
     }
     if changed {
-        for parent in CLEANUP_PARENTS {
+        for parent in FOLDER_CLEANUP_PARENTS {
             prune_empty_key_if_empty(root, parent);
         }
     }
     error.map_or(Ok(changed), Err)
 }
 
-fn apply(root: &Key, folder_cmd: &str, open_cmd: &str) -> Result<()> {
+fn undo_clsid(root: &Key) -> Result<bool> {
+    let mut changed = false;
+    let mut error = None;
+    for (shell_path, verb_name) in CLSID_COMMAND_OVERRIDES {
+        match undo_command_override(root, shell_path, verb_name) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(e) => error = Some(e),
+        }
+    }
+    if changed {
+        for parent in CLSID_CLEANUP_PARENTS {
+            prune_empty_key_if_empty(root, parent);
+        }
+    }
+    error.map_or(Ok(changed), Err)
+}
+
+fn undo_all(root: &Key) -> Result<bool> {
+    let folders = undo_folders(root);
+    let clsid = undo_clsid(root);
+    match (folders, clsid) {
+        (Ok(a), Ok(b)) => Ok(a || b),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
+
+fn apply_folders(root: &Key, folder_cmd: &str) -> Result<()> {
     for class in DEFAULT_VERB_CLASSES {
         if let Err(e) = root
             .create(class)
             .and_then(|key| install_default_verb(&key, folder_cmd))
         {
-            let _ = undo_all(root);
+            let _ = undo_folders(root);
             return Err(e);
         }
     }
-    for (shell_path, verb_name, uses_open_cmd) in COMMAND_OVERRIDES {
-        let cmd = if uses_open_cmd { open_cmd } else { folder_cmd };
-        if let Err(e) = install_command_override(root, shell_path, verb_name, cmd) {
-            let _ = undo_all(root);
+    for (shell_path, verb_name) in FOLDER_COMMAND_OVERRIDES {
+        if let Err(e) = install_command_override(root, shell_path, verb_name, folder_cmd) {
+            let _ = undo_folders(root);
             return Err(e);
         }
     }
     Ok(())
+}
+
+fn apply_clsid(root: &Key, open_cmd: &str) -> Result<()> {
+    for (shell_path, verb_name) in CLSID_COMMAND_OVERRIDES {
+        if let Err(e) = install_command_override(root, shell_path, verb_name, open_cmd) {
+            let _ = undo_clsid(root);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn apply(root: &Key, folder_cmd: &str, open_cmd: &str) -> Result<()> {
+    apply_folders(root, folder_cmd)?;
+    if let Err(e) = apply_clsid(root, open_cmd) {
+        let _ = undo_all(root);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn clsid_registered_for(open_cmd: &str) -> bool {
+    CLSID_COMMAND_OVERRIDES.iter().all(|(shell_path, verb_name)| {
+        CURRENT_USER
+            .open(format!(r"{ROOT}\{shell_path}\{verb_name}\command"))
+            .is_ok_and(|cmd_key| {
+                cmd_key.get_string("").is_ok_and(|v| v == open_cmd)
+                    && cmd_key
+                        .get_string(DELEGATE_EXECUTE)
+                        .is_ok_and(|v| v.is_empty())
+            })
+    })
 }
 
 pub fn registered() -> bool {
@@ -299,43 +372,50 @@ pub fn registered() -> bool {
     if !default_verbs_ok {
         return false;
     }
-    COMMAND_OVERRIDES
-        .iter()
-        .all(|(shell_path, verb_name, uses_open_cmd)| {
-            let expected = if *uses_open_cmd {
-                &open_cmd
-            } else {
-                &folder_cmd
-            };
-            CURRENT_USER
-                .open(format!(r"{ROOT}\{shell_path}\{verb_name}\command"))
-                .is_ok_and(|cmd_key| {
-                    cmd_key.get_string("").is_ok_and(|v| v == *expected)
-                        && cmd_key
-                            .get_string(DELEGATE_EXECUTE)
-                            .is_ok_and(|v| v.is_empty())
-                })
-        })
+    let folders_ok = FOLDER_COMMAND_OVERRIDES.iter().all(|(shell_path, verb_name)| {
+        CURRENT_USER
+            .open(format!(r"{ROOT}\{shell_path}\{verb_name}\command"))
+            .is_ok_and(|cmd_key| {
+                cmd_key.get_string("").is_ok_and(|v| v == folder_cmd)
+                    && cmd_key
+                        .get_string(DELEGATE_EXECUTE)
+                        .is_ok_and(|v| v.is_empty())
+            })
+    });
+    folders_ok && clsid_registered_for(&open_cmd)
 }
 
-pub(super) fn set(enabled: bool) -> Result<()> {
+pub(super) fn any_registered() -> bool {
+    if registered() {
+        return true;
+    }
+    open_command().is_ok_and(|open_cmd| clsid_registered_for(&open_cmd))
+}
+
+pub(super) fn sync(folders: bool, explorer_clsid: bool) -> Result<()> {
     let _guard = CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-    change(enabled)
+    change_split(folders, explorer_clsid)
 }
 
-fn change(enabled: bool) -> Result<()> {
-    let changed = if enabled {
-        apply(
-            &CURRENT_USER.create(ROOT)?,
-            &folder_command()?,
-            &open_command()?,
-        )?;
-        true
+fn change_split(folders: bool, explorer_clsid: bool) -> Result<()> {
+    let mut changed = false;
+    if folders || explorer_clsid {
+        let root = CURRENT_USER.create(ROOT)?;
+        if folders {
+            apply_folders(&root, &folder_command()?)?;
+            changed = true;
+        } else if undo_folders(&root)? {
+            changed = true;
+        }
+        if explorer_clsid {
+            apply_clsid(&root, &open_command()?)?;
+            changed = true;
+        } else if undo_clsid(&root)? {
+            changed = true;
+        }
     } else if let Some(root) = optional(CURRENT_USER.open(ROOT))? {
-        undo_all(&root)?
-    } else {
-        false
-    };
+        changed = undo_all(&root)?;
+    }
     if changed {
         unsafe {
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -347,12 +427,12 @@ fn change(enabled: bool) -> Result<()> {
 pub(super) fn emergency_restore() {
     // A panic hook can run on the same thread that was updating the registry.
     if let Ok(_guard) = CHANGE.try_lock() {
-        let _ = change(false);
+        let _ = change_split(false, false);
     }
 }
 
 pub fn restore() {
-    if let Err(err) = set(false) {
+    if let Err(err) = sync(false, false) {
         crate::log_warn(format!(
             "NanoFiles could not restore folder associations: {err}"
         ));
@@ -411,6 +491,26 @@ mod tests {
                 .unwrap(),
             open_cmd
         );
+        assert_eq!(
+            root.open(r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            open_cmd
+        );
+        for extra_folder_key in [
+            r"Folder\shell\opennewwindow\command",
+            r"Folder\shell\opennewprocess\command",
+            r"Folder\shell\opennewtab\command",
+            r"Directory\shell\explore\command",
+            r"Directory\shell\opennewwindow\command",
+            r"Drive\shell\explore\command",
+            r"Drive\shell\opennewwindow\command",
+        ] {
+            let k = root.open(extra_folder_key).unwrap();
+            assert_eq!(k.get_string("").unwrap(), folder_cmd_2);
+            assert_eq!(k.get_string(DELEGATE_EXECUTE).unwrap(), "");
+        }
 
         undo_all(&root).unwrap();
         assert_eq!(dir_shell.get_string("").unwrap(), "OtherManager");
@@ -439,6 +539,30 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "CLSID override created by NanoDock must be completely pruned on restore"
+        );
+        assert!(
+            optional(root.open(r"Folder\shell\opennewwindow"))
+                .unwrap()
+                .is_none(),
+            "newly created Folder verbs must be pruned on restore"
+        );
+
+        // CLSID-only registration (Win+E takeover without default folder handler) must not touch
+        // Directory/Drive/Folder verbs and must prune cleanly on undo_clsid.
+        apply_clsid(&root, open_cmd).unwrap();
+        assert_eq!(dir_shell.get_string("").unwrap(), "OtherManager");
+        assert_eq!(
+            root.open(r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            open_cmd
+        );
+        undo_clsid(&root).unwrap();
+        assert!(
+            optional(root.open(r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}"))
+                .unwrap()
+                .is_none()
         );
 
         // User changes default handler later -> undo_all preserves the user's later choice.

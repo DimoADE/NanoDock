@@ -48,6 +48,7 @@ mod ui_callbacks;
 mod window_specs;
 mod monitor_window;
 mod multi_monitor;
+mod onboarding_window;
 pub mod os_services;
 mod popovers;
 mod radial_menu;
@@ -59,6 +60,7 @@ mod shot_window;
 mod startup_metrics;
 mod state;
 mod tray_diag;
+mod updater;
 mod watchdog;
 mod widgets;
 

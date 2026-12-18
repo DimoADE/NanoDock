@@ -10,6 +10,8 @@ mod snapshot_cache;
 mod window_rect;
 #[path = "genie_hook_support/win_e_state.rs"]
 mod win_e_state;
+#[path = "genie_hook_support/win_start_state.rs"]
+mod win_start_state;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -742,7 +744,8 @@ fn install_low_level_keyboard_hook(proc: HOOKPROC) -> Result<HHOOK> {
 }
 
 pub use win_e_state::{
-    CtrlShiftEscHook, WinEHotkeyHook, emergency_uninstall_win_e_hook, is_ctrl_shift_esc_chord,
+    CtrlShiftEscHook, WinEHotkeyHook, WinStartMenuHook, emergency_uninstall_win_e_hook,
+    is_ctrl_shift_esc_chord,
 };
 #[cfg(test)]
 use win_e_state::{

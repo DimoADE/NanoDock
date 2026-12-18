@@ -1,6 +1,9 @@
 //! Active & listening TCP/UDP port occupancy table with live search filtering,
 //! quick inspector trigger, and safe port release (terminate owning process).
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use macos_kit::containers::{MacTable, MacTableCell, MacTableColumn, MacTableRow};
 use macos_kit::controls::{ButtonRole, MacButton};
 use macos_kit::tokens::typography::{MacTextRole, MacTypography};
@@ -13,16 +16,16 @@ use super::state::NanoMonitorState;
 use super::strings::MonitorLabel;
 
 const PORT_ROW_HEIGHT_DIP: f32 = 30.0;
-const PORT_OVERSCAN_ROWS: usize = 6;
 
 pub(super) fn build_ports_view(
     s: &NanoMonitorState,
     theme: &MacTheme,
     viewport_height_dip: f32,
 ) -> El {
+    let _ = viewport_height_dip;
     let locale = s.locale;
-    let ports = s.filtered_ports();
-    if ports.is_empty() {
+    let port_indices = s.filtered_port_indices();
+    if port_indices.is_empty() {
         return col()
             .key("monitor-ports-empty")
             .w_full()
@@ -50,34 +53,31 @@ pub(super) fn build_ports_view(
         MacTableColumn::new("actions", MonitorLabel::ColActions.text(locale)).width(156.0),
     ];
 
-    let table_h = viewport_height_dip.max(120.0);
-    let scroll_y = s.ports_scroll_state.current_offset_y();
+    let count = port_indices.len();
+    let indices = Arc::new(port_indices);
+    let keys_idx = Arc::clone(&indices);
+    let build_idx = Arc::clone(&indices);
+    let theme_owned = *theme;
     let table_el = MacTable::new()
         .key("monitor-ports-table")
         .columns(columns)
         .row_height(PORT_ROW_HEIGHT_DIP)
         .first_column_inset(14.0)
         .window_active(s.window_active)
-        .build_lazy_virtual(
-            &ports,
-            scroll_y,
-            table_h,
-            PORT_OVERSCAN_ROWS,
+        .build_native_virtual_rows(
+            count,
+            move |st: &NanoMonitorState, i| {
+                let port_num = st.ports.get(keys_idx[i]).map_or(0, |x| x.local_port);
+                Cow::Owned(format!("port-row-{i}-{port_num}"))
+            },
+            move |st: &NanoMonitorState, i| {
+                let port = &st.ports[build_idx[i]];
+                build_port_row(i, port, locale, &theme_owned)
+            },
             theme,
-            |&port, idx| build_port_row(idx, port, locale, theme),
         );
 
-    wrap_virtual_scroll_area(
-        "monitor-ports-scroll",
-        table_el,
-        &s.ports_scroll_state,
-        ports.len(),
-        PORT_ROW_HEIGHT_DIP,
-        table_h,
-        PORT_OVERSCAN_ROWS,
-        |st| &st.ports_scroll_state,
-        theme,
-    )
+    wrap_virtual_scroll_area("monitor-ports-scroll", table_el, &s.ports_scroll_state, theme)
 }
 
 fn build_port_row(

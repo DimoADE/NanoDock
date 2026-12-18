@@ -98,11 +98,12 @@ pub(super) fn render_card_face_for_entry(
         if material.is_frosted() {
             material.with_auto_frosted_fill(true).apply(base)
         } else {
-            let themed_base = if matches!(bg, WidgetBackground::SystemGlass) {
-                base.fill(material.backdrop_fill())
-            } else {
-                base.gradient(palette.bg_top, palette.bg_bottom)
-            };
+            let themed_base =
+                if matches!(bg, WidgetBackground::SystemGlass) || mode == WidgetRenderMode::Clear {
+                    base.fill(material.backdrop_fill())
+                } else {
+                    base.gradient(palette.bg_top, palette.bg_bottom)
+                };
             material.apply(themed_base)
         }
     } else {

@@ -317,3 +317,80 @@ fn benchmark_50k_parent_substring_and_snapshot_memory() {
         eprintln!("{query} us: {times:?}");
     }
 }
+
+#[test]
+fn empty_query_modified_sort_and_pagination_offset() {
+    let mut vol = VolumeIndex::new(
+        0,
+        r"D:\".to_string(),
+        r"\\?\Volume{mtime}\".to_string(),
+        "Data".to_string(),
+        VolumeFsKind::FallbackWalk,
+    );
+    let root = vol.push_resolved_record(
+        Fid::from_ntfs(1),
+        PARENT_ROOT,
+        "Docs",
+        file_attr::DIRECTORY,
+        None,
+    );
+    vol.set_node_known_meta(root, 0, 1_700_000_000);
+
+    for (i, ts) in [
+        (10u64, 1_700_000_100i64),
+        (11, 1_700_000_500),
+        (12, 1_700_000_300),
+        (13, 1_700_000_900),
+    ] {
+        let id = vol.push_resolved_record(Fid::from_ntfs(i), root, &format!("doc_{i}.txt"), 0, None);
+        vol.set_node_known_meta(id, i * 100, ts);
+    }
+
+    let vols = [Arc::new(vol.read_snapshot())];
+    let frecency = FrecencyStore::new();
+    let gen_c = AtomicU64::new(1);
+
+    let page1 = execute_query(
+        &vols,
+        &SearchQueryRequest {
+            query: String::new(),
+            sort_by: SearchSortColumn::Modified,
+            sort_asc: false,
+            offset: 0,
+            limit: 2,
+            ..Default::default()
+        },
+        &frecency,
+        true,
+        &gen_c,
+        1,
+    );
+    assert_eq!(page1.total_matched, 5);
+    assert!(page1.truncated);
+    assert_eq!(page1.hits.len(), 2);
+    assert_eq!(page1.hits[0].name, "doc_13.txt");
+    assert_eq!(page1.hits[1].name, "doc_11.txt");
+    assert_eq!(page1.hits[0].modified_epoch_secs, Some(1_700_000_900));
+
+    let page2 = execute_query(
+        &vols,
+        &SearchQueryRequest {
+            query: String::new(),
+            sort_by: SearchSortColumn::Modified,
+            sort_asc: false,
+            offset: 2,
+            limit: 3,
+            ..Default::default()
+        },
+        &frecency,
+        true,
+        &gen_c,
+        1,
+    );
+    assert_eq!(page2.total_matched, 5);
+    assert!(!page2.truncated);
+    assert_eq!(page2.hits.len(), 3);
+    assert_eq!(page2.hits[0].name, "doc_12.txt");
+    assert_eq!(page2.hits[1].name, "doc_10.txt");
+    assert_eq!(page2.hits[2].name, "Docs");
+}

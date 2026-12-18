@@ -3,6 +3,9 @@
 //! Displays auto-start apps from Registry Run keys and Startup folders with publisher info,
 //! source location, boot impact severity badge, and a live `MacSwitch` toggle.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use macos_kit::containers::{MacTable, MacTableCell, MacTableColumn, MacTableRow};
 use macos_kit::controls::MacSwitch;
 use macos_kit::tokens::typography::{MacTextRole, MacTypography};
@@ -17,17 +20,17 @@ use super::state::NanoMonitorState;
 use super::strings::MonitorLabel;
 
 const STARTUP_ROW_HEIGHT_DIP: f32 = 32.0;
-const STARTUP_OVERSCAN_ROWS: usize = 6;
 
 pub(super) fn build_startup_view(
     s: &NanoMonitorState,
     theme: &MacTheme,
     viewport_height_dip: f32,
 ) -> El {
+    let _ = viewport_height_dip;
     let locale = s.locale;
     let pal = monitor_palette(s.dark, s.reduce_transparency);
-    let apps = s.filtered_startup_apps();
-    if apps.is_empty() {
+    let app_indices = s.filtered_startup_app_indices();
+    if app_indices.is_empty() {
         return col()
             .key("monitor-startup-empty")
             .w_full()
@@ -50,32 +53,38 @@ pub(super) fn build_startup_view(
             .align(Align::End),
     ];
 
-    let table_h = viewport_height_dip.max(120.0);
-    let scroll_y = s.startup_scroll_state.current_offset_y();
+    let count = app_indices.len();
+    let indices = Arc::new(app_indices);
+    let keys_idx = Arc::clone(&indices);
+    let build_idx = Arc::clone(&indices);
+    let pal_owned = pal;
+    let theme_owned = *theme;
     let table_el = MacTable::new()
         .key("monitor-startup-table")
         .columns(columns)
         .row_height(STARTUP_ROW_HEIGHT_DIP)
         .first_column_inset(14.0)
         .window_active(s.window_active)
-        .build_lazy_virtual(
-            &apps,
-            scroll_y,
-            table_h,
-            STARTUP_OVERSCAN_ROWS,
+        .build_native_virtual_rows(
+            count,
+            move |st: &NanoMonitorState, i| {
+                let id = st
+                    .startup_apps
+                    .get(keys_idx[i])
+                    .map_or("", |a| a.id.as_str());
+                Cow::Owned(format!("startup-row-{i}-{id}"))
+            },
+            move |st: &NanoMonitorState, i| {
+                let app = &st.startup_apps[build_idx[i]];
+                build_startup_row(i, app, &pal_owned, &theme_owned)
+            },
             theme,
-            |&app, idx| build_startup_row(idx, app, &pal, theme),
         );
 
     wrap_virtual_scroll_area(
         "monitor-startup-scroll",
         table_el,
         &s.startup_scroll_state,
-        apps.len(),
-        STARTUP_ROW_HEIGHT_DIP,
-        table_h,
-        STARTUP_OVERSCAN_ROWS,
-        |st| &st.startup_scroll_state,
         theme,
     )
 }

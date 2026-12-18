@@ -4,5 +4,5 @@ mod explorer;
 mod service;
 
 pub use association::{registered, restore};
-pub(crate) use explorer::on_created;
+pub(crate) use explorer::{on_created, on_shown};
 pub use service::{FolderHandler, FolderOpen, dispatch_helper, queue_win_e, update};

@@ -450,6 +450,7 @@ pub struct ShellRuntime {
     pub settings_store: Mutex<ShellSettingsStore>,
     pub widget_gallery:OnceLock<AppHandle<shell_ui::popover::gallery_window::Gallery>>,
     pub add_apps_dialog: OnceLock<AppHandle<shell_ui::add_apps_dialog::AddAppsDialogState>>,
+    pub onboarding_window: OnceLock<AppHandle<shell_ui::onboarding::OnboardingState>>,
     pub settings_window: OnceLock<AppHandle<shell_ui::settings_window::SettingsState>>,
     pub monitor_window: OnceLock<AppHandle<shell_ui::monitor::NanoMonitorState>>,
     pub monitor_service_ctrl: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
@@ -516,6 +517,7 @@ pub struct ShellRuntime {
     pub spotlight_indexer: Option<SpotlightIndexer>,
     pub(in crate::state) apps_launcher_handle: Mutex<Option<AppHandle<AppsLauncherState>>>,
     pub(in crate::state) apps_launcher_toggle_cb: Mutex<Option<AppsLauncherToggleFn>>,
+    pub(in crate::state) start_menu_toggle_cb: Mutex<Option<AppsLauncherToggleFn>>,
     pub(in crate::state) wpn_notifications:
         RwLock<HashMap<u32, crate::os_services::wpn::WpnNotification>>,
     pub(in crate::state) secondary_menubar_handles:

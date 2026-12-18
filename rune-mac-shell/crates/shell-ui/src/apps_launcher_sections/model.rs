@@ -240,12 +240,29 @@ pub enum LauncherToolbarAction {
     OpenSettings,
 }
 
+/// Actions triggered from the persistent bottom footer and power menu of the Nano Start Menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartMenuAction {
+    OpenFiles,
+    OpenLaunchpad,
+    OpenSystemSettings,
+    OpenNanoSettings,
+    OpenAccountSettings,
+    Lock,
+    Sleep,
+    Restart,
+    Shutdown,
+    SignOut,
+}
+
 /// Callback receiving a string identifier (e.g. launched app ID).
 pub type AppsLauncherStringCallback = Arc<dyn Fn(&str) + Send + Sync>;
 /// Callback invoked when renaming an application `(app_id, new_title)`.
 pub type AppsLauncherRenameCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Callback invoked when picking an action from the search-bar `⋮` menu.
 pub type AppsLauncherToolbarCallback = Arc<dyn Fn(LauncherToolbarAction) + Send + Sync>;
+/// Callback invoked when clicking a Start Menu footer or power-menu action.
+pub type StartMenuActionCallback = Arc<dyn Fn(StartMenuAction) + Send + Sync>;
 /// Callback invoked when the search query or selected category changes.
 pub type AppsLauncherQueryCallback = Arc<dyn Fn(&str, AppsLauncherCategory) + Send + Sync>;
 /// Synchronous query/category callback returning updated launcher items inline on the UI thread.
@@ -257,6 +274,9 @@ pub type AppsLauncherPinCallback = Arc<dyn Fn(&str, bool) + Send + Sync>;
 pub type AppsLauncherSimpleCallback = Arc<dyn Fn() + Send + Sync>;
 /// Callback invoked with the first visible grid item index when scrolling changes the viewport.
 pub type AppsLauncherVisibleStartCallback = Arc<dyn Fn(usize) + Send + Sync>;
+/// Callback invoked with normalized open/close progress in `0.0..=1.0` so native DWM backdrop
+/// opacity fades smoothly in lockstep with the Rune window animation.
+pub type AppsLauncherProgressCallback = Arc<dyn Fn(f32) + Send + Sync>;
 
 /// Action callbacks emitted by [`super::apps_launcher_view`].
 #[derive(Clone, Default)]
@@ -283,8 +303,14 @@ pub struct AppsLauncherCallbacks {
     pub on_uninstall_app: Option<AppsLauncherStringCallback>,
     /// Fired when selecting an item from the search-bar rightmost `⋮` menu.
     pub on_toolbar_action: Option<AppsLauncherToolbarCallback>,
+    /// Fired when clicking a Start Menu footer or power-menu action.
+    pub on_start_menu_action: Option<StartMenuActionCallback>,
     /// Fired when `Escape` dismisses the Apps Launcher window.
     pub on_dismiss: Option<AppsLauncherSimpleCallback>,
     /// Fired with the first visible grid item index when wheel/keyboard scrolling moves the grid.
     pub on_visible_range_change: Option<AppsLauncherVisibleStartCallback>,
+    /// Fired with normalized open/close progress (`0.0..=1.0`) while opening/closing animates.
+    pub on_open_progress: Option<AppsLauncherProgressCallback>,
+    /// Fired once the fast close animation finishes so the host can hide the HWND cleanly.
+    pub on_close_animation_complete: Option<AppsLauncherSimpleCallback>,
 }

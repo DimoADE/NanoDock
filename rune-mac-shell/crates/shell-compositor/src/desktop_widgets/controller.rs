@@ -40,7 +40,7 @@ use crate::window_style::{
 use crate::{CompositorError, Result};
 
 use super::wake::{DesktopWidgetsSurfaceTarget, DesktopWidgetsSurfaceWakeHandle, WM_APP_DESKTOP_WIDGETS_SYNC};
-use super::zorder::{is_desktop_widgets_buried_or_hidden, resolve_zorder_insert_after};
+use super::zorder::{is_desktop_widgets_zorder_misplaced, resolve_zorder_insert_after};
 
 static NEXT_WIDGET_SUBCLASS_ID: AtomicUsize = AtomicUsize::new(0x5348_5747);
 
@@ -155,20 +155,24 @@ pub fn configure_desktop_widgets_window(hwnd: isize) -> Result<()> {
         SetWindowLongPtrW(hwnd_win, GWL_EXSTYLE, new_ex_style as isize);
         let _ = SetLayeredWindowAttributes(hwnd_win, COLORREF(0), 255, LWA_ALPHA);
 
-        let insert_after = resolve_zorder_insert_after(hwnd).unwrap_or(windows::Win32::UI::WindowsAndMessaging::HWND_TOP);
+        let insert_after = resolve_zorder_insert_after(hwnd);
+        let mut swp_flags = SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOACTIVATE
+            | SWP_FRAMECHANGED
+            | SWP_NOOWNERZORDER
+            | SWP_HIDEWINDOW;
+        if insert_after.is_none() {
+            swp_flags |= SWP_NOZORDER;
+        }
         SetWindowPos(
             hwnd_win,
-            Some(insert_after),
+            insert_after,
             0,
             0,
             0,
             0,
-            SWP_NOMOVE
-                | SWP_NOSIZE
-                | SWP_NOACTIVATE
-                | SWP_FRAMECHANGED
-                | SWP_NOOWNERZORDER
-                | SWP_HIDEWINDOW,
+            swp_flags,
         )
         .map_err(|e| {
             CompositorError::win32("SetWindowPos(configure_desktop_widgets_window)", e.to_string())
@@ -662,7 +666,7 @@ impl DesktopWidgetsSurfaceController {
             let check_z = t.force_zorder_check
                 || zorder_dirty
                 || !self.visible
-                || is_desktop_widgets_buried_or_hidden(self.hwnd);
+                || is_desktop_widgets_zorder_misplaced(self.hwnd);
             if !self.visible || self.last_rect_px != Some(t.rect_px) || check_z {
                 let insert_after = if check_z {
                     resolve_zorder_insert_after(self.hwnd)
@@ -683,9 +687,9 @@ impl DesktopWidgetsSurfaceController {
             && self.visible
             && let Some(rect) = self.last_rect_px
         {
-            let buried = is_desktop_widgets_buried_or_hidden(self.hwnd);
+            let misplaced = is_desktop_widgets_zorder_misplaced(self.hwnd);
             let insert_after = resolve_zorder_insert_after(self.hwnd);
-            if buried || insert_after.is_some() {
+            if misplaced || insert_after.is_some() {
                 show_desktop_widgets_window(self.hwnd, rect, insert_after)?;
                 self.subclass
                     .state

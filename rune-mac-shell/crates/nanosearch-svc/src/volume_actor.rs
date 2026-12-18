@@ -18,7 +18,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use shell_search::ipc::{IpcVolumeInfo, PackedMftRecord, PackedUsnRecord};
-use shell_search::usn::Usn;
+use shell_search::usn::{Usn, VolumeFsKind, VolumeHandle, list_local_volumes, usn_error};
+
+const DEFAULT_JOURNAL_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const DEFAULT_JOURNAL_ALLOC_DELTA: u64 = 4 * 1024 * 1024;
+const MFT_STREAM_CHUNK_SIZE: usize = 2_048;
+
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_PATH_NOT_FOUND: i32 = 3;
+const ERROR_INVALID_HANDLE: i32 = 6;
+const ERROR_BAD_UNIT: i32 = 20;
+const ERROR_NOT_READY: i32 = 21;
+const ERROR_OPERATION_ABORTED: i32 = 995;
+const ERROR_NO_MEDIA_IN_DRIVE: i32 = 1112;
+const ERROR_DEVICE_NOT_CONNECTED: i32 = 1167;
 
 /// Summary metadata returned after completing a volume MFT stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,97 +91,369 @@ pub trait ServiceVolumeSource: Send + Sync {
     fn cancel_all(&self);
 }
 
-/// Placeholder live volume source ready for Wave 3 wiring to `shell_search::usn::VolumeHandle`.
-///
-/// Tracks per-volume cancellation flags so `SERVICE_CONTROL_DEVICEEVENT` (`DBT_DEVICEQUERYREMOVE`)
-/// and service shutdown already propagate cleanly through the service lifecycle.
-#[derive(Default)]
-pub struct StubLiveVolumeSource {
-    volume_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+struct ActiveVolumeOp {
+    cancel: Arc<AtomicBool>,
+    handle: Arc<VolumeHandle>,
 }
 
-impl StubLiveVolumeSource {
-    /// Creates a new stub live volume source.
+/// Production read-only live volume source backed by `shell_search::usn::VolumeHandle`.
+///
+/// Tracks per-volume active handles and cancellation tokens so `SERVICE_CONTROL_DEVICEEVENT`
+/// (`DBT_DEVICEQUERYREMOVE`) and service shutdown immediately cancel in-flight overlapped
+/// `DeviceIoControl` calls and release handles in <1ms.
+#[derive(Default)]
+pub struct LiveVolumeSource {
+    all_cancelled: AtomicBool,
+    active_ops: Mutex<HashMap<String, Vec<ActiveVolumeOp>>>,
+    usn_handles: Mutex<HashMap<String, Arc<VolumeHandle>>>,
+}
+
+impl LiveVolumeSource {
+    /// Creates a new production live volume source.
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn cancel_flag_for(&self, volume_guid: &str) -> Arc<AtomicBool> {
-        let key = volume_guid.to_ascii_lowercase();
-        let mut map = self
-            .volume_cancels
+    fn register_op(
+        &self,
+        key: &str,
+        op_cancel: Arc<AtomicBool>,
+        handle: Arc<VolumeHandle>,
+    ) -> ActiveOpGuard<'_> {
+        let mut map = self.active_ops.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key.to_owned()).or_default().push(ActiveVolumeOp {
+            cancel: Arc::clone(&op_cancel),
+            handle: Arc::clone(&handle),
+        });
+        ActiveOpGuard {
+            source: self,
+            key: key.to_owned(),
+            op_cancel,
+        }
+    }
+
+    fn get_or_open_usn_handle(&self, key: &str, volume_guid: &str) -> io::Result<Arc<VolumeHandle>> {
+        if let Some(existing) = self
+            .usn_handles
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.entry(key)
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let opened = Arc::new(VolumeHandle::open_read_only(volume_guid)?);
+        let mut map = self.usn_handles.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::clone(&opened));
+        Ok(Arc::clone(entry))
+    }
+
+    fn drop_usn_handle(&self, key: &str) {
+        if let Some(handle) = self
+            .usn_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+        {
+            let _ = handle.cancel_io();
+        }
     }
 }
 
-impl ServiceVolumeSource for StubLiveVolumeSource {
-    fn list_volumes(&self, _include_removable: bool) -> io::Result<Vec<IpcVolumeInfo>> {
-        // Wave 3 wiring: delegate to `shell_search::usn::list_local_volumes(include_removable)`
-        // and enrich each volume with `VolumeHandle::query_usn_journal()`.
-        Ok(Vec::new())
+struct ActiveOpGuard<'a> {
+    source: &'a LiveVolumeSource,
+    key: String,
+    op_cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveOpGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .source
+            .active_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get_mut(&self.key) {
+            list.retain(|op| !Arc::ptr_eq(&op.cancel, &self.op_cancel));
+            if list.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn query_or_create_usn_journal(
+    handle: &VolumeHandle,
+) -> io::Result<shell_search::usn::UsnJournalInfo> {
+    match handle.query_usn_journal() {
+        Ok(info) => Ok(info),
+        Err(err) if err.raw_os_error() == Some(usn_error::JOURNAL_NOT_ACTIVE) => {
+            handle.create_usn_journal(DEFAULT_JOURNAL_MAX_BYTES, DEFAULT_JOURNAL_ALLOC_DELTA)?;
+            handle.query_usn_journal()
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_volume_removed_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            ERROR_FILE_NOT_FOUND
+                | ERROR_PATH_NOT_FOUND
+                | ERROR_INVALID_HANDLE
+                | ERROR_BAD_UNIT
+                | ERROR_NOT_READY
+                | ERROR_NO_MEDIA_IN_DRIVE
+                | ERROR_DEVICE_NOT_CONNECTED
+        )
+    )
+}
+
+fn is_journal_invalidated_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            usn_error::JOURNAL_ENTRY_DELETED
+                | usn_error::JOURNAL_NOT_ACTIVE
+                | usn_error::JOURNAL_DELETE_IN_PROGRESS
+        )
+    )
+}
+
+impl ServiceVolumeSource for LiveVolumeSource {
+    fn list_volumes(&self, include_removable: bool) -> io::Result<Vec<IpcVolumeInfo>> {
+        let descriptors = list_local_volumes(include_removable)?;
+        let mut out = Vec::new();
+        for desc in descriptors {
+            if !matches!(desc.fs_kind, VolumeFsKind::Ntfs | VolumeFsKind::Refs) {
+                continue;
+            }
+            let Ok(handle) = VolumeHandle::open_read_only(&desc.volume_guid) else {
+                continue;
+            };
+            let (journal_id, lowest_valid_usn, next_usn) = match query_or_create_usn_journal(&handle)
+            {
+                Ok(info) => (info.usn_journal_id, info.lowest_valid_usn, info.next_usn),
+                Err(_) => (0, 0, 0),
+            };
+            out.push(IpcVolumeInfo {
+                mount_point: desc.mount_point,
+                volume_guid: desc.volume_guid,
+                label: desc.label,
+                fs_kind: desc.fs_kind,
+                is_removable: desc.is_removable,
+                usn_journal_id: journal_id,
+                lowest_valid_usn,
+                next_usn,
+            });
+        }
+        Ok(out)
     }
 
     fn stream_mft_chunks(
         &self,
         volume_guid: &str,
         cancel: &AtomicBool,
-        _on_chunk: &mut dyn FnMut(Vec<PackedMftRecord>) -> io::Result<()>,
+        on_chunk: &mut dyn FnMut(Vec<PackedMftRecord>) -> io::Result<()>,
     ) -> io::Result<MftStreamSummary> {
-        let vol_cancel = self.cancel_flag_for(volume_guid);
-        if cancel.load(Ordering::Acquire) || vol_cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || self.all_cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "volume MFT stream cancelled",
             ));
         }
-        // Wave 3 wiring: open `VolumeHandle::open_read_only(volume_guid)` and batch
-        // `for_each_mft_record` callbacks into `PackedMftRecord` chunks.
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("live VolumeHandle not wired yet for {volume_guid}"),
-        ))
+
+        let key = volume_guid.to_ascii_lowercase();
+        let handle = Arc::new(VolumeHandle::open_read_only(volume_guid)?);
+        let op_cancel = Arc::new(AtomicBool::new(false));
+        let _guard = self.register_op(&key, Arc::clone(&op_cancel), Arc::clone(&handle));
+
+        let journal_id = query_or_create_usn_journal(&handle)
+            .map(|info| info.usn_journal_id)
+            .unwrap_or(0);
+
+        let mut batch = Vec::<PackedMftRecord>::with_capacity(MFT_STREAM_CHUNK_SIZE);
+        let mut chunk_err: Option<io::Error> = None;
+
+        let enum_res = handle.for_each_mft_record(&op_cancel, |rec| {
+            if chunk_err.is_some() {
+                return;
+            }
+            if cancel.load(Ordering::Acquire) || self.all_cancelled.load(Ordering::Acquire) {
+                op_cancel.store(true, Ordering::Release);
+                return;
+            }
+            let name = String::from_utf16_lossy(rec.name_utf16);
+            if name.is_empty() {
+                return;
+            }
+            batch.push(PackedMftRecord {
+                fid: rec.fid,
+                parent_fid: rec.parent_fid,
+                usn: rec.usn,
+                file_attributes: rec.file_attributes,
+                name,
+            });
+            if batch.len() >= MFT_STREAM_CHUNK_SIZE {
+                let to_send = std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(MFT_STREAM_CHUNK_SIZE),
+                );
+                if let Err(err) = on_chunk(to_send) {
+                    chunk_err = Some(err);
+                    op_cancel.store(true, Ordering::Release);
+                    let _ = handle.cancel_io();
+                }
+            }
+        });
+
+        if let Some(err) = chunk_err {
+            return Err(err);
+        }
+        let next_usn = enum_res?;
+        if !batch.is_empty() {
+            on_chunk(batch)?;
+        }
+        Ok(MftStreamSummary {
+            journal_id,
+            next_usn,
+        })
     }
 
     fn poll_usn_batch(
         &self,
         volume_guid: &str,
-        _journal_id: u64,
-        _start_usn: Usn,
+        journal_id: u64,
+        start_usn: Usn,
         cancel: &AtomicBool,
     ) -> UsnPollOutcome {
-        let vol_cancel = self.cancel_flag_for(volume_guid);
-        if cancel.load(Ordering::Acquire) || vol_cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || self.all_cancelled.load(Ordering::Acquire) {
             return UsnPollOutcome::Idle;
         }
-        // Wave 3 wiring: call `VolumeHandle::read_usn_journal_batch(...)`.
-        UsnPollOutcome::Error {
-            code: 50,
-            message: format!("live USN journal reader not wired yet for {volume_guid}"),
+        let key = volume_guid.to_ascii_lowercase();
+        let handle = match self.get_or_open_usn_handle(&key, volume_guid) {
+            Ok(h) => h,
+            Err(err) if is_volume_removed_error(&err) => return UsnPollOutcome::VolumeRemoved,
+            Err(err) => {
+                return UsnPollOutcome::Error {
+                    code: err.raw_os_error().unwrap_or(1) as u32,
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        let op_cancel = Arc::new(AtomicBool::new(false));
+        let _guard = self.register_op(&key, Arc::clone(&op_cancel), Arc::clone(&handle));
+
+        let mut cursor = start_usn;
+        let mut records = Vec::<PackedUsnRecord>::with_capacity(128);
+        loop {
+            if cancel.load(Ordering::Acquire)
+                || op_cancel.load(Ordering::Acquire)
+                || self.all_cancelled.load(Ordering::Acquire)
+            {
+                return UsnPollOutcome::Idle;
+            }
+            records.clear();
+            let res = handle.read_usn_journal_batch(
+                journal_id,
+                cursor,
+                true,
+                cancel,
+                |rec| {
+                    let name = String::from_utf16_lossy(rec.name_utf16);
+                    records.push(PackedUsnRecord {
+                        fid: rec.fid,
+                        parent_fid: rec.parent_fid,
+                        usn: rec.usn,
+                        timestamp_100ns: rec.timestamp_100ns,
+                        reason: rec.reason,
+                        file_attributes: rec.file_attributes,
+                        name,
+                    });
+                },
+            );
+            match res {
+                Ok(next_usn) => {
+                    if !records.is_empty() {
+                        return UsnPollOutcome::Batch { next_usn, records };
+                    }
+                    if next_usn > cursor {
+                        cursor = next_usn;
+                        continue;
+                    }
+                    return UsnPollOutcome::Idle;
+                }
+                Err(err) if is_journal_invalidated_error(&err) => {
+                    self.drop_usn_handle(&key);
+                    return UsnPollOutcome::JournalInvalidated {
+                        reason: err.to_string(),
+                    };
+                }
+                Err(err) if is_volume_removed_error(&err) => {
+                    self.drop_usn_handle(&key);
+                    return UsnPollOutcome::VolumeRemoved;
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || err.raw_os_error() == Some(ERROR_OPERATION_ABORTED) =>
+                {
+                    return UsnPollOutcome::Idle;
+                }
+                Err(err) => {
+                    self.drop_usn_handle(&key);
+                    return UsnPollOutcome::Error {
+                        code: err.raw_os_error().unwrap_or(1) as u32,
+                        message: err.to_string(),
+                    };
+                }
+            }
         }
     }
 
     fn cancel_volume(&self, volume_guid: &str) {
         let key = volume_guid.to_ascii_lowercase();
-        let map = self
-            .volume_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(flag) = map.get(&key) {
+        let ops: Vec<(Arc<AtomicBool>, Arc<VolumeHandle>)> = {
+            let map = self.active_ops.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&key)
+                .map(|list| {
+                    list.iter()
+                        .map(|op| (Arc::clone(&op.cancel), Arc::clone(&op.handle)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for (flag, handle) in ops {
             flag.store(true, Ordering::Release);
+            let _ = handle.cancel_io();
         }
+        self.drop_usn_handle(&key);
     }
 
     fn cancel_all(&self) {
-        let map = self
-            .volume_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for flag in map.values() {
+        self.all_cancelled.store(true, Ordering::Release);
+        let ops: Vec<(Arc<AtomicBool>, Arc<VolumeHandle>)> = {
+            let map = self.active_ops.lock().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .flat_map(|list| {
+                    list.iter()
+                        .map(|op| (Arc::clone(&op.cancel), Arc::clone(&op.handle)))
+                })
+                .collect()
+        };
+        for (flag, handle) in ops {
             flag.store(true, Ordering::Release);
+            let _ = handle.cancel_io();
+        }
+        let handles: Vec<Arc<VolumeHandle>> = {
+            let mut map = self.usn_handles.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for h in handles {
+            let _ = h.cancel_io();
         }
     }
 }

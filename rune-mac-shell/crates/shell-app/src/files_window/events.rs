@@ -149,7 +149,9 @@ impl FilesWindowController {
                     known_folders,
                 } => {
                     self.volumes = volumes;
-                    self.known_folders = known_folders;
+                    if !known_folders.is_empty() {
+                        self.known_folders = known_folders;
+                    }
                     state.sidebar_items = build_sidebar_entries(
                         &self.known_folders,
                         &self.volumes,

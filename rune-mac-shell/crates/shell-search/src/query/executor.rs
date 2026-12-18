@@ -26,6 +26,7 @@ const PARALLEL_CHUNK_SIZE: usize = 32_768;
 const CANCEL_CHECK_MASK: usize = 4_095;
 const MAX_RESULT_CAP: usize = 200_000;
 const MAX_META_HYDRATE_CANDIDATES: usize = 20_000;
+const FAST_MODIFIED_HYDRATE_BUDGET: usize = 2_048;
 
 #[derive(Debug, Clone, Copy)]
 struct ScoredCandidate {
@@ -130,7 +131,9 @@ fn execute_filtered(
     };
 
     let limit = req.limit.clamp(1, MAX_RESULT_CAP);
-    let partial_limit = (!needs_meta && frecency.is_empty()).then_some(limit);
+    let offset = req.offset.min(MAX_RESULT_CAP);
+    let end_limit = offset.saturating_add(limit).min(MAX_RESULT_CAP);
+    let partial_limit = (!needs_meta && frecency.is_empty()).then_some(end_limit);
     let (mut candidates, omitted) = scan_all_volumes(
         volumes,
         prefilters,
@@ -150,35 +153,60 @@ fn execute_filtered(
     // Phase A on-demand metadata hydration for `size:` / `dm:` / size+date sorting.
     let mut needs_hydration = false;
     let mut metadata = Metadata::default();
+    let mut total_matched_override: Option<usize> = None;
     if needs_meta {
-        let strict_opts = MatchOptions {
-            optimistic_missing_meta: false,
-            ..scan_opts
-        };
-        let mut scratch = MatchScratch::default();
-        let mut path = String::new();
-        let mut remaining = MAX_META_HYDRATE_CANDIDATES;
-        let strict = expr.needs_metadata();
-        candidates.retain(|cand| {
-            let vol = &volumes[cand.vol_idx];
-            let id = cand.local_id;
-            // Keep sort keys and result metadata even after eviction from the viewport LRU.
-            let meta = vol.meta_of(id).or_else(|| {
-                if remaining == 0 {
-                    return None;
+        if !expr.needs_metadata() && req.sort_by == SearchSortColumn::Modified {
+            total_matched_override = Some(candidates.len() + omitted);
+            hydrate_modified_sort_pool(
+                volumes,
+                &mut candidates,
+                req.sort_asc,
+                end_limit,
+                &mut metadata,
+                generation_counter,
+                my_generation,
+                deadline,
+            );
+        } else {
+            let strict_opts = MatchOptions {
+                optimistic_missing_meta: false,
+                ..scan_opts
+            };
+            let mut scratch = MatchScratch::default();
+            let mut path = String::new();
+            let mut remaining = MAX_META_HYDRATE_CANDIDATES;
+            let strict = expr.needs_metadata();
+            let mut checked = 0usize;
+            candidates.retain(|cand| {
+                checked += 1;
+                if (checked & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
+                    return false;
                 }
-                remaining -= 1;
-                build_full_path(vol, id, &mut path);
-                let meta = query_file_meta(Path::new(&path))?;
-                vol.set_meta(id, meta);
-                Some(meta)
+                let vol = &volumes[cand.vol_idx];
+                let id = cand.local_id;
+                // Keep sort keys and result metadata even after eviction from the viewport LRU.
+                let meta = vol.meta_of(id).or_else(|| {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    remaining -= 1;
+                    build_full_path(vol, id, &mut path);
+                    let meta = query_file_meta(Path::new(&path))?;
+                    vol.set_meta(id, meta);
+                    Some(meta)
+                });
+                if let Some(meta) = meta {
+                    metadata.insert((cand.vol_idx, id), meta);
+                }
+                !strict
+                    || eval_compiled(vol, id, &plans[cand.vol_idx], strict_opts, &mut scratch)
+                        .matched
             });
-            if let Some(meta) = meta {
-                metadata.insert((cand.vol_idx, id), meta);
-            }
-            !strict
-                || eval_compiled(vol, id, &plans[cand.vol_idx], strict_opts, &mut scratch).matched
-        });
+        }
+    }
+
+    if is_cancelled(generation_counter, my_generation, deadline) {
+        return empty_response(my_generation, started);
     }
 
     // Apply frecency boost on top candidates when store is non-empty.
@@ -186,9 +214,9 @@ fn execute_filtered(
         apply_frecency_boost(volumes, &mut candidates, frecency);
     }
 
-    let total_matched = candidates.len() + omitted;
-    let truncated = total_matched > limit;
-    let take_n = total_matched.min(limit);
+    let total_matched = total_matched_override.unwrap_or(candidates.len() + omitted);
+    let take_n = candidates.len().min(end_limit);
+    let truncated = total_matched > take_n;
 
     sort_candidates(
         volumes,
@@ -198,6 +226,7 @@ fn execute_filtered(
         take_n,
         &metadata,
     );
+    let slice_start = offset.min(take_n);
     let span_opts = MatchOptions {
         match_case: req.match_case,
         match_pinyin,
@@ -206,7 +235,7 @@ fn execute_filtered(
     };
     let hits = materialize_hits(
         volumes,
-        &candidates[..take_n],
+        &candidates[slice_start..take_n],
         &plans,
         &metadata,
         span_opts,
@@ -525,11 +554,27 @@ fn candidate_order<'a>(
                 pa.cmp(&pb)
             }
             SearchSortColumn::Size => meta(a)
-                .map_or(0, |m| m.size_bytes)
-                .cmp(&meta(b).map_or(0, |m| m.size_bytes)),
-            SearchSortColumn::Modified => meta(a)
-                .map_or(i64::MIN, |m| m.modified_epoch_secs)
-                .cmp(&meta(b).map_or(i64::MIN, |m| m.modified_epoch_secs)),
+                .map(|m| m.size_bytes)
+                .or_else(|| va.size_bytes_of(a.local_id))
+                .unwrap_or(0)
+                .cmp(
+                    &meta(b)
+                        .map(|m| m.size_bytes)
+                        .or_else(|| vb.size_bytes_of(b.local_id))
+                        .unwrap_or(0),
+                ),
+            SearchSortColumn::Modified => {
+                let ma = meta(a)
+                    .map(|m| m.modified_epoch_secs)
+                    .or_else(|| va.modified_epoch_of(a.local_id))
+                    .unwrap_or(i64::MIN);
+                let mb = meta(b)
+                    .map(|m| m.modified_epoch_secs)
+                    .or_else(|| vb.modified_epoch_of(b.local_id))
+                    .unwrap_or(i64::MIN);
+                ma.cmp(&mb)
+                    .then_with(|| va.node_usn_of(a.local_id).cmp(&vb.node_usn_of(b.local_id)))
+            }
         };
         let ord = if sort_asc { ord } else { ord.reverse() };
         ord.then_with(|| (a.vol_idx, a.local_id).cmp(&(b.vol_idx, b.local_id)))
@@ -562,7 +607,16 @@ fn materialize_hits(
             .get(&(cand.vol_idx, local_id))
             .copied()
             .or_else(|| vol.meta_of(local_id));
-        if meta.is_none() && !is_dir {
+        let size_bytes = if is_dir {
+            None
+        } else {
+            meta.map(|m| m.size_bytes)
+                .or_else(|| vol.size_bytes_of(local_id))
+        };
+        let modified_epoch_secs = meta
+            .map(|m| m.modified_epoch_secs)
+            .or_else(|| vol.modified_epoch_of(local_id));
+        if modified_epoch_secs.is_none() || (!is_dir && size_bytes.is_none()) {
             *needs_hydration = true;
         }
 
@@ -580,8 +634,8 @@ fn materialize_hits(
             extension: ext,
             is_dir,
             is_hidden: vol.is_hidden_or_system(local_id),
-            size_bytes: meta.map(|m| m.size_bytes),
-            modified_epoch_secs: meta.map(|m| m.modified_epoch_secs),
+            size_bytes,
+            modified_epoch_secs,
             score: cand.score,
             run_count: cand.run_count,
             name_spans: eval.name_spans,
@@ -607,5 +661,86 @@ fn empty_response(generation: u64, started: Instant) -> SearchResponse {
         elapsed_us: started.elapsed().as_micros() as u64,
         truncated: false,
         needs_hydration: false,
+    }
+}
+
+/// Zero-syscall pre-selection + bounded hydration for `SortColumn::Modified` queries.
+///
+/// For Tier C volumes (which already carry `modified_secs` from `FindNextFileW`), zero syscalls
+/// are issued and all candidates stay intact. For large NTFS/ReFS MFT volumes where timestamps
+/// are lazily hydrated, we pre-select the highest-recency candidates per volume using in-memory
+/// `(modified_epoch_of, node_usn_of)` before hydrating only a compact top pool.
+#[allow(clippy::too_many_arguments)]
+fn hydrate_modified_sort_pool(
+    volumes: &[Arc<VolumeIndex>],
+    candidates: &mut Vec<ScoredCandidate>,
+    sort_asc: bool,
+    end_limit: usize,
+    metadata: &mut Metadata,
+    generation_counter: &AtomicU64,
+    my_generation: u64,
+    deadline: Option<Instant>,
+) {
+    let mut unhydrated_count = 0usize;
+    for cand in candidates.iter() {
+        if volumes[cand.vol_idx]
+            .modified_epoch_of(cand.local_id)
+            .is_none()
+        {
+            unhydrated_count += 1;
+        }
+    }
+    if unhydrated_count == 0 {
+        return;
+    }
+
+    if unhydrated_count > FAST_MODIFIED_HYDRATE_BUDGET {
+        let per_vol_cap = end_limit.saturating_add(512).clamp(512, 4_096);
+        let mut by_vol: Vec<Vec<ScoredCandidate>> = vec![Vec::new(); volumes.len()];
+        for cand in candidates.drain(..) {
+            by_vol[cand.vol_idx].push(cand);
+        }
+        for (vol_idx, mut bucket) in by_vol.into_iter().enumerate() {
+            if bucket.len() > per_vol_cap {
+                let vol = &volumes[vol_idx];
+                let mut cmp = |a: &ScoredCandidate, b: &ScoredCandidate| {
+                    let ka = (
+                        vol.modified_epoch_of(a.local_id).unwrap_or(i64::MIN),
+                        vol.node_usn_of(a.local_id),
+                    );
+                    let kb = (
+                        vol.modified_epoch_of(b.local_id).unwrap_or(i64::MIN),
+                        vol.node_usn_of(b.local_id),
+                    );
+                    let ord = ka.cmp(&kb);
+                    if sort_asc { ord } else { ord.reverse() }
+                };
+                bucket.select_nth_unstable_by(per_vol_cap, &mut cmp);
+                bucket.truncate(per_vol_cap);
+            }
+            candidates.extend(bucket);
+        }
+    }
+
+    let mut path = String::with_capacity(260);
+    let mut remaining = FAST_MODIFIED_HYDRATE_BUDGET;
+    for (idx, cand) in candidates.iter().enumerate() {
+        if (idx & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
+            break;
+        }
+        let vol = &volumes[cand.vol_idx];
+        let id = cand.local_id;
+        if vol.modified_epoch_of(id).is_some() {
+            continue;
+        }
+        if remaining == 0 {
+            break;
+        }
+        remaining -= 1;
+        build_full_path(vol, id, &mut path);
+        if let Some(meta) = query_file_meta(Path::new(&path)) {
+            vol.set_meta(id, meta);
+            metadata.insert((cand.vol_idx, id), meta);
+        }
     }
 }

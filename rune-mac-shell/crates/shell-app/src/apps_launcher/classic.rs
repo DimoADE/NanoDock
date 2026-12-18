@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use shell_ui::apps_launcher_classic::{ClassicState, Edit, EditHandler, Tile};
 use shell_ui::{AppsLauncherCategory, AppsLauncherItem, GlobalSurfaceStyle, LauncherSortMode, UiLocale};
-use shell_win32::dock_store::{GlassStyle, LauncherMode};
+use shell_win32::dock_store::GlassStyle;
 use shell_win32::dock_store::launchpad_layout::{
     FILE_NAME, Item, LauncherSortMode as StoreSortMode, Layout,
 };
@@ -71,7 +71,7 @@ pub(crate) fn prewarm_layout_cache(runtime: &ShellRuntime) {
 #[allow(dead_code)]
 pub(crate) fn spawn_deferred_prewarm(
     runtime: &Arc<ShellRuntime>,
-    _prewarm_hwnd: bool,
+    prewarm_hwnd: bool,
     sleep: impl Fn(std::time::Duration) -> bool + Send + 'static,
     initial_delay: std::time::Duration,
 ) {
@@ -99,6 +99,11 @@ pub(crate) fn spawn_deferred_prewarm(
                 }
             }
             prewarm_first_page_icons_from_disk(&rt);
+            if prewarm_hwnd {
+                // Lazily create and settle the compact hidden Floating Start Menu HWND at 0 FPS
+                // once startup is idle so even the very first `Win` press reveals in ~1 frame.
+                rt.prewarm_apps_launcher_window();
+            }
         });
 }
 
@@ -426,10 +431,11 @@ pub(super) fn wire_refresh(
                 state.search_bottom = prefs.search_position == 1;
                 state.set_surface_style(surface_style);
             });
-            let config = Config::for_runtime(&ui);
-            let switch_mode = ctrl.fullscreen != config.is_some();
+            let config = ctrl
+                .fullscreen
+                .then(|| Config::for_launchpad(&ui));
             ctrl.classic_config = config.clone();
-            ctrl.fullscreen = config.is_some();
+            let switch_mode = false;
             let complete = ui.spotlight_indexer.as_ref().is_some_and(|i| i.is_ready())
                 && ui.uwp_discovery_complete();
             let margin = if ctrl.release_on_close && !ctrl.fullscreen {
@@ -535,17 +541,17 @@ pub(super) struct Config {
 }
 
 impl Config {
-    pub(super) fn for_runtime(runtime: &ShellRuntime) -> Option<Self> {
+    pub(super) fn for_launchpad(runtime: &ShellRuntime) -> Self {
         let store = runtime
             .settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let settings = store.settings();
-        (settings.launcher_mode == LauncherMode::ClassicFullscreen).then(|| Self {
+        Self {
             columns: settings.launcher_columns.clamp(4, 10),
             rows: settings.launcher_rows.clamp(3, 8),
             path: store.path().with_file_name(FILE_NAME),
-        })
+        }
     }
 }
 

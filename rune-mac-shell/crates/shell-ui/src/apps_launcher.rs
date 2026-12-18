@@ -12,7 +12,6 @@ use crate::colors::{
     apply_popover_dual_hairline_bezel_with_accessibility, fg_muted, fg_primary, fg_secondary,
     popover_card_border, popover_card_fill, popover_hover_fill, popover_separator,
 };
-use crate::motion::{SPRING_PANEL_POP, ShellMotionProfile};
 pub use crate::tokens::{
     APPS_LAUNCHER_CHIPS_HEIGHT_DIP, APPS_LAUNCHER_CORNER_RADIUS_DIP, APPS_LAUNCHER_GRID_COLUMNS,
     APPS_LAUNCHER_HEIGHT_DIP, APPS_LAUNCHER_INNER_RADIUS_DIP, APPS_LAUNCHER_MAX_RECENT,
@@ -21,11 +20,13 @@ pub use crate::tokens::{
     APPS_LAUNCHER_SECTION_HEADER_HEIGHT_DIP, APPS_LAUNCHER_TILE_GAP_DIP,
     APPS_LAUNCHER_TILE_HEIGHT_DIP, APPS_LAUNCHER_TILE_ICON_SIZE_DIP, APPS_LAUNCHER_TILE_WIDTH_DIP,
     APPS_LAUNCHER_WIDTH_DIP, POPOVER_SHADOW_MARGIN_DIP, POPOVER_SOFT_CLIP_BOTTOM_DIP,
-    POPOVER_SOFT_CLIP_EDGE_DIP,
+    POPOVER_SOFT_CLIP_EDGE_DIP, START_MENU_FOOTER_HEIGHT_DIP,
 };
 
 #[path = "apps_launcher_sections/floating_grid.rs"]
 mod floating_grid;
+#[path = "apps_launcher_sections/footer.rs"]
+mod footer;
 #[path = "apps_launcher_sections/menus.rs"]
 pub(crate) mod menus;
 #[path = "apps_launcher_sections/model.rs"]
@@ -39,9 +40,10 @@ mod state;
 
 pub use model::{
     AppsLauncherCallbacks, AppsLauncherCategory, AppsLauncherItem, AppsLauncherPinCallback,
-    AppsLauncherQueryCallback, AppsLauncherRenameCallback, AppsLauncherSimpleCallback,
-    AppsLauncherStringCallback, AppsLauncherSyncQueryCallback, AppsLauncherToolbarCallback,
-    AppsLauncherVisibleStartCallback, LauncherSortMode, LauncherToolbarAction,
+    AppsLauncherProgressCallback, AppsLauncherQueryCallback, AppsLauncherRenameCallback,
+    AppsLauncherSimpleCallback, AppsLauncherStringCallback, AppsLauncherSyncQueryCallback,
+    AppsLauncherToolbarCallback, AppsLauncherVisibleStartCallback, LauncherSortMode,
+    LauncherToolbarAction, StartMenuAction, StartMenuActionCallback,
 };
 pub use state::AppsLauncherState;
 
@@ -81,10 +83,6 @@ pub(super) fn scrollbar_thumb_tint_spring(reduce_motion: bool) -> Spring {
 }
 
 fn build_launcher_card(s: &AppsLauncherState, clipped_content: El, dark: bool, scale: f32) -> El {
-    let motion_profile = ShellMotionProfile::from_config(&s.motion_config, s.reduce_motion);
-    let scale_spring = motion_profile.spring_or_instant(SPRING_PANEL_POP);
-    let opacity_spring = motion_profile.opacity_spring(SPRING_PANEL_POP);
-
     let margin = s.shadow_margin_dip.max(0.0);
     let material = crate::surface_material::SurfaceMaterial::popover(
         GlassMaterialVariant::Regular,
@@ -122,12 +120,11 @@ fn build_launcher_card(s: &AppsLauncherState, clipped_content: El, dark: bool, s
     };
     framed
         .origin(0.5, 0.0)
-        .live_scale(s.enter_scale.smooth(scale_spring))
-        .live_opacity(s.enter_opacity.smooth(opacity_spring))
-        .on_mount(|state: &mut AppsLauncherState, _tx: &mut Tx| {
-            if state.is_open {
-                state.enter_scale.set(1.0);
-                state.enter_opacity.set(1.0);
+        .live_scale(&s.enter_scale)
+        .live_opacity(&s.enter_opacity)
+        .on_mount(|state: &mut AppsLauncherState, tx: &mut Tx| {
+            if !state.open_anim.settled {
+                tx.wake_after(std::time::Duration::ZERO);
             }
         })
         .child(clipped_content)
@@ -145,7 +142,10 @@ fn wrap_launcher_root(card: El, margin: f32) -> El {
                 Key::Escape => {
                     if state.renaming_app.is_some() {
                         state.cancel_rename_dialog();
-                    } else if state.context_menu_app_id.is_some() || state.toolbar_menu_open {
+                    } else if state.power_menu_open
+                        || state.context_menu_app_id.is_some()
+                        || state.toolbar_menu_open
+                    {
                         state.dismiss_tile_context_menu();
                     } else if state.floating_folder.is_some() {
                         if let Some(fi) = state.floating_folder {
@@ -282,9 +282,12 @@ pub fn apps_launcher_view(s: &AppsLauncherState, cx: &mut Cx<AppsLauncherState>)
     };
 
     inner = inner.child(section_header).child(grid_container);
-    if s.search_bottom { inner=inner.child(search_bar()); }
+    if s.search_bottom {
+        inner = inner.child(search_bar());
+    }
+    inner = inner.child(footer::build_start_menu_footer(s, &ctx));
 
-    // 5. Wrap card content + optional folder modal, toolbar `⋮` menu, context menu, and rename dialog.
+    // 5. Wrap card content + optional folder modal, toolbar `⋮` menu, power menu, context menu, and rename dialog.
     let mut clipped_content = el()
         .key("apps-launcher-card-clip")
         .w_full()
@@ -298,7 +301,12 @@ pub fn apps_launcher_view(s: &AppsLauncherState, cx: &mut Cx<AppsLauncherState>)
     }
     if s.toolbar_menu_open {
         let anchor_y = if s.search_bottom {
-            APPS_LAUNCHER_HEIGHT_DIP - APPS_LAUNCHER_PADDING_DIP - APPS_LAUNCHER_SEARCH_HEIGHT_DIP - 6.0
+            APPS_LAUNCHER_HEIGHT_DIP
+                - APPS_LAUNCHER_PADDING_DIP
+                - START_MENU_FOOTER_HEIGHT_DIP
+                - 8.0
+                - APPS_LAUNCHER_SEARCH_HEIGHT_DIP
+                - 6.0
         } else {
             APPS_LAUNCHER_PADDING_DIP + APPS_LAUNCHER_SEARCH_HEIGHT_DIP + 4.0
         };
@@ -308,6 +316,9 @@ pub fn apps_launcher_view(s: &AppsLauncherState, cx: &mut Cx<AppsLauncherState>)
             (APPS_LAUNCHER_WIDTH_DIP, APPS_LAUNCHER_HEIGHT_DIP),
             scale,
         ));
+    }
+    if s.power_menu_open {
+        clipped_content = clipped_content.child(footer::build_power_dropdown_menu(s, &ctx));
     }
     if let Some(ref target_id) = s.context_menu_app_id {
         clipped_content = clipped_content.child(build_tile_context_menu(s, target_id, &ctx));

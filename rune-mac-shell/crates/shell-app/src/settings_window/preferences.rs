@@ -7,7 +7,7 @@ use shell_ui::{
 };
 use shell_win32::{
     DockEdge, ShellSettings,
-    dock_store::{AutostartMode, GlassStyle, HotCornerAction, LauncherMode, MinimizeEffect},
+    dock_store::{AutostartMode, GlassStyle, HotCornerAction, MinimizeEffect},
 };
 
 pub(super) const ACTIONS: [(HotCornerAction, Label); 6] = [
@@ -525,6 +525,7 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
     let on = v != 0;
     match label {
         Material => cfg.preferences.frosted = on,
+        AutoCheckUpdates => cfg.preferences.auto_check_updates = on,
         Blur => cfg.preferences.blur = v,
         UiScale => cfg.preferences.scale = v,
         Theme => cfg.preferences.theme = v,
@@ -653,13 +654,7 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
         Ime => cfg.show_ime = on,
         Lyrics => cfg.show_lyrics = on,
         Visible => cfg.show_apps_launcher = on,
-        Mode => {
-            cfg.launcher_mode = if on {
-                LauncherMode::ClassicFullscreen
-            } else {
-                LauncherMode::FloatingMacOS26
-            }
-        }
+        StartMenuWinKey => cfg.preferences.intercept_win_start_menu = on,
         Rows => cfg.launcher_rows = v,
         Columns => cfg.launcher_columns = v,
         other => {

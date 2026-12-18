@@ -483,7 +483,7 @@ fn apply_config_change(st: &mut OrchestratorState, new_cfg: StageManagerConfig, 
         st.bus.set_wgc_drag_paused(false);
         let eff = st.engine.disable_all();
         apply_effects(st, eff);
-        if st.overlays.hide_all() {
+        if st.overlays.hide_all(&st.gpu) {
             st.gpu.commit_dcomp();
         }
         st.wgc.close_all();

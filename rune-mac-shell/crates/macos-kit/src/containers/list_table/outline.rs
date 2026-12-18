@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{El, Icon, Key, KeyEvent, PointerEvent, PointerPress, Spring, Tx, col, el};
@@ -20,7 +21,8 @@ use super::virtual_viewport::{VirtualViewportSlice, compute_virtual_window};
 #[path = "outline_rows.rs"]
 mod rows;
 use rows::{
-    OutlineRowCfg, build_lazy_outline_body, build_outline_row, flatten_outline_entries,
+    NativeOutlineBodySpec, OutlineRowCfg, build_lazy_outline_body,
+    build_native_virtual_outline_body, build_outline_row, flatten_outline_entries,
     flatten_outline_meta,
 };
 
@@ -665,6 +667,77 @@ impl MacOutlineView {
             theme,
             row_factory,
         )
+    }
+
+    /// Builds the outline view using Rune's native [`El::virtual_rows`] engine inside an
+    /// enclosing scroll viewport (such as [`crate::containers::MacScrollArea`]).
+    ///
+    /// `row_fn(state, flat_index)` returns `(node, depth, has_children)` for each visible
+    /// flattened row index in `0..count`.
+    pub fn build_native_virtual_rows<S: 'static>(
+        self,
+        count: usize,
+        key_fn: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        row_fn: impl Fn(&S, usize) -> (MacOutlineNode, usize, bool) + 'static,
+        theme: &MacTheme,
+    ) -> El {
+        let active_focused = resolve_list_focus(
+            self.window_active,
+            self.focused_override,
+            self.manager_focused_id.as_ref(),
+            self.key.as_deref(),
+        );
+        let body_key = format!(
+            "{}-vbody",
+            self.key.as_deref().unwrap_or("mac-outline")
+        );
+        let mut root = col().w_full().role("tree").focusable(true).no_focus_ring();
+        if let Some(k) = self.key {
+            root = root.key(k);
+        }
+        if let Some(kb) = self.key_binder {
+            root = kb(root);
+        }
+
+        if !self.columns.is_empty() {
+            let sort_ref = self.sort.as_ref().map(|(id, dir)| (id.as_str(), *dir));
+            root = root.child(build_header_with_binder(
+                &self.columns,
+                self.header_height,
+                self.first_column_inset,
+                sort_ref,
+                self.column_separators,
+                self.sticky_header_edge,
+                self.sticky_header_height,
+                self.sort_binder.as_ref(),
+                self.resize_binder.as_ref(),
+                theme,
+            ));
+        }
+
+        let body = build_native_virtual_outline_body(
+            NativeOutlineBodySpec {
+                body_key,
+                columns: self.columns,
+                row_height: self.row_height,
+                selection_radius: self.selection_radius,
+                indent_per_level: self.indent_per_level,
+                alternating_rows: self.alternating_rows,
+                column_separators: self.column_separators,
+                active_focused,
+                chev_spring: if theme.reduce_motion {
+                    Spring::NONE
+                } else {
+                    OUTLINE_DISCLOSURE_SPRING
+                },
+            },
+            count,
+            key_fn,
+            row_fn,
+            *theme,
+        );
+
+        root.child(body)
     }
 
     fn build_lazy_inner<T>(

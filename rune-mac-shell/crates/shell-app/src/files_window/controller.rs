@@ -162,7 +162,10 @@ impl FilesWindowController {
         }
         if self.engine.is_none() {
             let weak_ev = Weak::clone(self_weak);
-            let flag = Arc::clone(&self.event_drain_scheduled);
+            // Allocate a fresh wake gate per engine instance so a stale/dropped update from a
+            // previous close cycle can never leave the new engine permanently stuck.
+            let flag = Arc::new(AtomicBool::new(false));
+            self.event_drain_scheduled = Arc::clone(&flag);
             let handle = self.handle.clone();
             let wake_cb: shell_files::FilesWakeCallback = Arc::new(move || {
                 if flag.swap(true, Ordering::AcqRel) {
@@ -198,7 +201,8 @@ impl FilesWindowController {
         if self.thumb_loader.is_none() {
             let loader = FileThumbnailLoader::start_default();
             let weak_th = Weak::clone(self_weak);
-            let flag = Arc::clone(&self.thumb_drain_scheduled);
+            let flag = Arc::new(AtomicBool::new(false));
+            self.thumb_drain_scheduled = Arc::clone(&flag);
             let handle = self.handle.clone();
             loader.set_on_ready_wake(Arc::new(move || {
                 if flag.swap(true, Ordering::AcqRel) {
@@ -247,6 +251,12 @@ impl FilesWindowController {
                 .tiled_sidebar;
         }
 
+        if self.known_folders.is_empty() {
+            // Known folders come from fast local Shell APIs (`SHGetKnownFolderPath`) with zero
+            // volume/network I/O. Seed them synchronously before Frame 0 so the Bookmarks section
+            // is always present immediately even if a disconnected network drive slows `enumerate_volumes`.
+            self.known_folders = shell_files::win_shell::enumerate_known_folders();
+        }
         self.ensure_services_started(self_weak);
     }
 
@@ -343,14 +353,22 @@ impl FilesWindowController {
             self.reload_active_pane(pane);
         }
 
-        let snapshot = self.build_ui_sync_snapshot();
-        let viewport = self.window_size_dip.1;
+        // Build and apply the UI snapshot *inside* the queued UI closure after draining any
+        // already-completed engine events (`VolumesRefreshed`, `DirLoaded`). Capturing a snapshot
+        // eagerly before `handle.update(...)` races with `wake_cb` and can overwrite already-loaded
+        // bookmarks and directory entries back to empty + `loading = true`.
+        let weak_ui = Weak::clone(self_weak);
         self.handle.update(move |state, _| {
-            snapshot.apply_to(state);
-            if navigating {
-                Self::reset_navigation_ui(state);
+            if let Some(arc) = weak_ui.upgrade()
+                && let Ok(mut ctrl) = arc.lock()
+            {
+                ctrl.drain_engine_events(state, &weak_ui);
+                ctrl.build_ui_sync_snapshot().apply_to(state);
+                if navigating {
+                    Self::reset_navigation_ui(state);
+                }
+                ctrl.sync_viewport_height(state);
             }
-            Self::update_viewport_height(viewport, state);
         });
         self.present_window();
     }
@@ -394,6 +412,8 @@ impl FilesWindowController {
                 tab.search_generation = 0;
             }
         }
+        self.event_drain_scheduled = Arc::new(AtomicBool::new(false));
+        self.thumb_drain_scheduled = Arc::new(AtomicBool::new(false));
         if let Some(mut engine) = self.engine.take() {
             engine.stop_watching();
             let loader = self.thumb_loader.take();
@@ -557,8 +577,10 @@ impl FilesWindowController {
                 }
                 tab.loading = true;
             }
-            if tab.location == BrowseLocation::Home {
-                tab.raw_entries.clear();
+            if tab.location == BrowseLocation::Home || gen_id == 0 {
+                if tab.location == BrowseLocation::Home {
+                    tab.raw_entries.clear();
+                }
                 tab.loading = false;
             }
             tab.search_generation = 0;

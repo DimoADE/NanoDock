@@ -78,9 +78,13 @@ fn compute_history_virtual_window(
             .items
             .iter()
             .any(|it| !it.annotated_children.is_empty() && state.is_expanded(&it.id));
+    const HISTORY_PRELOAD_OVERSCAN_ROWS: usize = 20;
     if !has_expanded {
         let stride = HISTORY_ROW_EST_H_DIP + HISTORY_ROW_GAP_DIP;
-        let slice = compute_virtual_slice(VirtualViewportSpec::new(n, stride, scroll_y, viewport_h));
+        let slice = compute_virtual_slice(
+            VirtualViewportSpec::new(n, stride, scroll_y, viewport_h)
+                .with_overscan(HISTORY_PRELOAD_OVERSCAN_ROWS),
+        );
         let top_spacer = if slice.start > 0 {
             (slice.top_spacer_height - HISTORY_ROW_GAP_DIP).max(0.0)
         } else {
@@ -106,8 +110,11 @@ fn compute_history_virtual_window(
     }
     let total_h = y;
     let avg_stride = (total_h / n as f32).max(HISTORY_ROW_EST_H_DIP + HISTORY_ROW_GAP_DIP);
-    let base = compute_virtual_slice(VirtualViewportSpec::new(n, avg_stride, scroll_y, viewport_h));
-    let overscan_px = avg_stride * 4.0;
+    let base = compute_virtual_slice(
+        VirtualViewportSpec::new(n, avg_stride, scroll_y, viewport_h)
+            .with_overscan(HISTORY_PRELOAD_OVERSCAN_ROWS),
+    );
+    let overscan_px = avg_stride * 12.0;
     let vis_top = (scroll_y - overscan_px).max(0.0);
     let vis_bot = scroll_y + viewport_h + overscan_px;
 

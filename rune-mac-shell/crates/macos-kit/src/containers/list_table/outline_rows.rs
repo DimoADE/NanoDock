@@ -1,9 +1,10 @@
 //! Flattening helpers, lazy virtual body rendering, and single-row composition for
 //! [`super::MacOutlineView`].
 
+use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 
-use rune::{Align, Anim, Color, El, Spring, Transition, col, el, icon, row, text};
+use rune::{Align, Anim, Color, El, GrowthSpec, Spring, Transition, col, el, icon, row, text};
 
 use crate::icons::MacIcon;
 use crate::theme::MacTheme;
@@ -20,6 +21,51 @@ use super::{
     Apply, FlatOutlineItem, FlatOutlineMeta, MacOutlineNode, MacOutlineNodeMeta, OutlineBodyCfg,
     OutlineEntry,
 };
+
+pub(super) struct NativeOutlineBodySpec {
+    pub(super) body_key: String,
+    pub(super) columns: Vec<MacTableColumn>,
+    pub(super) row_height: f32,
+    pub(super) selection_radius: f32,
+    pub(super) indent_per_level: f32,
+    pub(super) alternating_rows: bool,
+    pub(super) column_separators: bool,
+    pub(super) active_focused: bool,
+    pub(super) chev_spring: Spring,
+}
+
+pub(super) fn build_native_virtual_outline_body<S: 'static>(
+    spec: NativeOutlineBodySpec,
+    count: usize,
+    key_fn: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+    row_fn: impl Fn(&S, usize) -> (MacOutlineNode, usize, bool) + 'static,
+    theme: MacTheme,
+) -> El {
+    let hairline = theme.hairline_dip();
+    let stride = (spec.row_height + 1.0).max(1.0);
+    col()
+        .key(spec.body_key)
+        .w_full()
+        .py(TABLE_HEADER_BODY_GAP_DIP)
+        .gap(1.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(count, stride, key_fn, move |st: &S, idx| {
+            let (node, depth, has_children) = row_fn(st, idx);
+            let row_cfg = OutlineRowCfg {
+                columns: &spec.columns,
+                row_height: spec.row_height,
+                selection_radius: spec.selection_radius,
+                indent_per_level: spec.indent_per_level,
+                alternating_rows: spec.alternating_rows,
+                column_separators: spec.column_separators,
+                active_focused: spec.active_focused,
+                hairline,
+                chev_spring: spec.chev_spring,
+            };
+            build_outline_row(node, depth, idx, has_children, &row_cfg, &theme)
+        })
+        .virtual_overscan(2.5, 1.5)
+}
 
 pub(super) fn build_lazy_outline_body<T>(
     flat_meta: &[FlatOutlineMeta<'_, T>],

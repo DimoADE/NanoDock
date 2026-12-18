@@ -88,8 +88,16 @@ static WIN_E_PRESSES: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
 // Track last low-level hook Win+E timestamp so if Windows also fires the
 // CLSID opennewwindow verb for the same press we never open two windows.
 static LAST_HOOK_WIN_E: Mutex<Option<Instant>> = Mutex::new(None);
-const HOME_MATCH_WINDOW: Duration = Duration::from_millis(750);
-const SHELL_NEW_WINDOW_DEDUP: Duration = Duration::from_millis(400);
+const HOME_MATCH_WINDOW: Duration = Duration::from_millis(1200);
+const SHELL_NEW_WINDOW_DEDUP: Duration = Duration::from_millis(150);
+
+pub(super) fn has_recent_win_e_press() -> bool {
+    WIN_E_PRESSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|started| started.elapsed() < HOME_MATCH_WINDOW)
+}
 
 pub(super) fn consume_win_e_home(created: Instant) -> bool {
     let mut presses = WIN_E_PRESSES.lock().unwrap_or_else(|e| e.into_inner());
@@ -208,10 +216,16 @@ pub fn update(prefs: &NanoFilesPreferences) -> windows_core::Result<()> {
     }
     let next = flags(prefs);
     let before = FLAGS.swap(next, Ordering::AcqRel);
-    if (next ^ before) & DEFAULT != 0
-        && let Err(err) = association::set(next & DEFAULT != 0)
+    let prev_folders = before & DEFAULT != 0;
+    let next_folders = next & DEFAULT != 0;
+    let prev_clsid = before & (DEFAULT | WIN_E) != 0;
+    let next_clsid = next & (DEFAULT | WIN_E) != 0;
+    if (prev_folders != next_folders || prev_clsid != next_clsid)
+        && let Err(err) = association::sync(next_folders, next_clsid)
     {
-        FLAGS.fetch_and(!DEFAULT, Ordering::AcqRel);
+        if next_folders {
+            FLAGS.fetch_and(!DEFAULT, Ordering::AcqRel);
+        }
         return Err(err);
     }
     Ok(())
@@ -518,7 +532,7 @@ fn forward_new_window(shift: bool) -> bool {
 fn recover_if_abandoned() {
     // A forced stop can bypass Drop and the panic hook. Only undo our own
     // command, and never undo a live registration on a timeout or Shift bypass.
-    if association::registered()
+    if association::any_registered()
         && unsafe { FindWindowExW(Some(HWND_MESSAGE), None, CLASS, CLASS) }.is_err()
     {
         association::restore();

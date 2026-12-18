@@ -3,6 +3,9 @@
 //! Provides status filter chips (`All` / `Running` / `Stopped`), service name & display name,
 //! status pill badge, live PID, startup type, and quick Start / Stop control buttons.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use macos_kit::containers::{MacTable, MacTableCell, MacTableColumn, MacTableRow};
 use macos_kit::controls::MacButton;
 use macos_kit::tokens::typography::{MacTextRole, MacTypography};
@@ -17,21 +20,19 @@ use super::state::NanoMonitorState;
 use super::strings::MonitorLabel;
 
 const SERVICE_ROW_HEIGHT_DIP: f32 = 30.0;
-const SERVICE_SUBBAR_HEIGHT_DIP: f32 = 38.0;
-const SERVICE_OVERSCAN_ROWS: usize = 6;
 
 pub(super) fn build_services_view(
     s: &NanoMonitorState,
     theme: &MacTheme,
     viewport_height_dip: f32,
 ) -> El {
+    let _ = viewport_height_dip;
     let locale = s.locale;
     let pal = monitor_palette(s.dark, s.reduce_transparency);
     let subbar = build_services_subbar(s, &pal, theme);
-    let services = s.filtered_services();
-    let table_h = (viewport_height_dip - SERVICE_SUBBAR_HEIGHT_DIP).max(120.0);
+    let service_indices = s.filtered_service_indices();
 
-    let body = if services.is_empty() {
+    let body = if service_indices.is_empty() {
         col()
             .key("monitor-services-empty")
             .w_full()
@@ -55,31 +56,38 @@ pub(super) fn build_services_view(
                 .width(96.0)
                 .align(Align::End),
         ];
-        let scroll_y = s.services_scroll_state.current_offset_y();
+        let count = service_indices.len();
+        let indices = Arc::new(service_indices);
+        let keys_idx = Arc::clone(&indices);
+        let build_idx = Arc::clone(&indices);
+        let pal_owned = pal;
+        let theme_owned = *theme;
         let table_el = MacTable::new()
             .key("monitor-services-table")
             .columns(columns)
             .row_height(SERVICE_ROW_HEIGHT_DIP)
             .first_column_inset(14.0)
             .window_active(s.window_active)
-            .build_lazy_virtual(
-                &services,
-                scroll_y,
-                table_h,
-                SERVICE_OVERSCAN_ROWS,
+            .build_native_virtual_rows(
+                count,
+                move |st: &NanoMonitorState, i| {
+                    let name = st
+                        .services
+                        .get(keys_idx[i])
+                        .map_or("", |svc| svc.name.as_str());
+                    Cow::Owned(format!("svc-row-{i}-{name}"))
+                },
+                move |st: &NanoMonitorState, i| {
+                    let svc = &st.services[build_idx[i]];
+                    build_service_row(i, svc, locale, &pal_owned, &theme_owned)
+                },
                 theme,
-                |&svc, idx| build_service_row(idx, svc, locale, &pal, theme),
             );
 
         wrap_virtual_scroll_area(
             "monitor-services-scroll",
             table_el,
             &s.services_scroll_state,
-            services.len(),
-            SERVICE_ROW_HEIGHT_DIP,
-            table_h,
-            SERVICE_OVERSCAN_ROWS,
-            |st| &st.services_scroll_state,
             theme,
         )
     };

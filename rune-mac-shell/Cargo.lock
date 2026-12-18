@@ -4073,12 +4073,14 @@ version = "0.1.6"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
+ "image",
  "macos-optical",
  "mimalloc",
  "notify",
  "rune 0.0.1",
  "serde",
  "serde_json",
+ "sha2",
  "shell-appmgr",
  "shell-archive",
  "shell-capture",
@@ -4090,6 +4092,7 @@ dependencies = [
  "shell-widget-ir",
  "shell-widgets",
  "shell-win32",
+ "ureq",
  "windows",
  "windows-collections",
  "windows-core 0.62.2",
@@ -4198,6 +4201,7 @@ name = "shell-ui"
 version = "0.1.6"
 dependencies = [
  "bytemuck",
+ "image",
  "macos-kit",
  "macos-optical",
  "png",

@@ -9,7 +9,8 @@ use rune::{Color, Live, ScrollPos, TextEdit};
 
 use crate::i18n::UiLocale;
 use crate::motion::{
-    LAUNCHPAD_ENTER_INITIAL_OPACITY, LAUNCHPAD_ENTER_INITIAL_SCALE, PANEL_POP_INITIAL_SCALE,
+    AnalyticSpring1D, LAUNCHPAD_ENTER_INITIAL_OPACITY, LAUNCHPAD_ENTER_INITIAL_SCALE,
+    PANEL_POP_INITIAL_SCALE,
 };
 use crate::motion_config::MotionConfig;
 use crate::surface_material::GlobalSurfaceStyle;
@@ -18,7 +19,7 @@ use crate::tokens::{
     APPS_LAUNCHER_MAX_RECENT, APPS_LAUNCHER_PADDING_DIP, APPS_LAUNCHER_RECENT_SECTION_HEIGHT_DIP,
     APPS_LAUNCHER_SEARCH_HEIGHT_DIP, APPS_LAUNCHER_SECTION_HEADER_HEIGHT_DIP,
     APPS_LAUNCHER_TILE_GAP_DIP, APPS_LAUNCHER_TILE_HEIGHT_DIP, APPS_LAUNCHER_WIDTH_DIP,
-    POPOVER_SHADOW_MARGIN_DIP,
+    POPOVER_SHADOW_MARGIN_DIP, START_MENU_FOOTER_HEIGHT_DIP,
 };
 
 use super::model::{
@@ -75,6 +76,8 @@ pub struct AppsLauncherState {
     pub context_menu_anchor_dip: [f32; 2],
     pub editing: bool,
     pub toolbar_menu_open: bool,
+    pub power_menu_open: bool,
+    pub user_name: String,
     pub renaming_app: Option<(String, TextEdit)>,
     pub sort_mode: LauncherSortMode,
     /// `true` = continuous scrolling mode, `false` = paged mode.
@@ -90,6 +93,10 @@ pub struct AppsLauncherState {
     pub floating_entered_edit: bool,
     pub callbacks: AppsLauncherCallbacks,
     pub(crate) open_generation: u64,
+    pub(crate) open_anim: AnalyticSpring1D,
+    pub(crate) closing: bool,
+    pub(crate) last_open_poll_at: Option<f64>,
+    pub(crate) last_reported_open_progress: f32,
     pub(crate) enter_scale: Live<f32>,
     pub(crate) enter_opacity: Live<f32>,
     pub(super) live_scroll_pos: Arc<Mutex<ScrollPos>>,
@@ -145,6 +152,8 @@ impl AppsLauncherState {
             context_menu_anchor_dip: [0.0, 0.0],
             editing: false,
             toolbar_menu_open: false,
+            power_menu_open: false,
+            user_name: String::from("User"),
             renaming_app: None,
             sort_mode: LauncherSortMode::Manual,
             scroll_mode: false,
@@ -159,6 +168,10 @@ impl AppsLauncherState {
             floating_entered_edit: false,
             callbacks,
             open_generation: 0,
+            open_anim: AnalyticSpring1D::normalized(1.0),
+            closing: false,
+            last_open_poll_at: None,
+            last_reported_open_progress: 1.0,
             enter_scale: Live::new(1.0),
             enter_opacity: Live::new(1.0),
             live_scroll_pos: Arc::new(Mutex::new(ScrollPos::default())),
@@ -488,6 +501,7 @@ impl AppsLauncherState {
         self.context_menu_app_id = None;
         self.editing = false;
         self.toolbar_menu_open = false;
+        self.power_menu_open = false;
         self.renaming_app = None;
         self.floating_folder = None;
         self.floating_drag = None;
@@ -497,14 +511,12 @@ impl AppsLauncherState {
         self.floating_swipe_offset = 0.0;
         self.reset_scroll_tracking();
         self.is_open = true;
+        self.closing = false;
+        self.last_open_poll_at = None;
         self.open_generation = self.open_generation.wrapping_add(1);
-        let init_scale = if self.reduce_motion {
-            1.0
-        } else {
-            PANEL_POP_INITIAL_SCALE
-        };
-        self.enter_scale.snap(init_scale);
-        self.enter_opacity.snap(0.0);
+        self.open_anim.snap(0.0);
+        self.open_anim.retarget(1.0);
+        self.sync_open_live(false);
     }
 
     /// Updates the global surface material style (Liquid Glass vs Frosted, Clear/Tinted, blur).
@@ -512,21 +524,60 @@ impl AppsLauncherState {
         self.surface_style = style;
     }
 
-    /// Arms a snappy, immediately visible Frame 0 entrance for fullscreen Launchpad so opening
-    /// never wastes a blank transparent first frame.
+    /// Arms a snappy, clearly animated Frame 0 entrance for fullscreen Launchpad (`0.08 -> 1.0`).
     pub fn arm_classic_fast_enter(&mut self) {
+        self.closing = false;
+        self.last_open_poll_at = None;
+        self.open_anim.snap(0.0);
+        self.open_anim.retarget(1.0);
+        self.sync_open_live(true);
+    }
+
+    /// Starts the fast Launchpad close animation (`1.0 -> 0.0`). Returns `true` when animating out.
+    pub fn begin_close_animation(&mut self) -> bool {
+        if !self.is_open && !self.closing {
+            return false;
+        }
+        self.closing = true;
+        self.context_menu_app_id = None;
+        self.toolbar_menu_open = false;
+        self.power_menu_open = false;
+        self.renaming_app = None;
+        self.last_open_poll_at = None;
+        self.open_anim.retarget(0.0);
+        true
+    }
+
+    /// Cancels an in-flight close animation and smoothly reverses back toward `1.0`.
+    pub fn resume_open_from_closing(&mut self) {
+        self.closing = false;
+        self.is_open = true;
+        self.last_open_poll_at = None;
+        self.open_anim.retarget(1.0);
+        self.sync_open_live(self.classic.is_some());
+    }
+
+    /// Synchronizes `enter_opacity` and `enter_scale` Live handles from `open_anim.pos`.
+    pub(crate) fn sync_open_live(&mut self, is_classic: bool) {
+        let p = self.open_anim.pos.clamp(0.0, 1.0);
         let init_scale = if self.reduce_motion {
             1.0
-        } else {
+        } else if is_classic {
             LAUNCHPAD_ENTER_INITIAL_SCALE
-        };
-        let init_opacity = if self.reduce_motion {
-            0.70
         } else {
-            LAUNCHPAD_ENTER_INITIAL_OPACITY
+            PANEL_POP_INITIAL_SCALE
         };
-        self.enter_scale.snap(init_scale);
-        self.enter_opacity.snap(init_opacity);
+        let init_alpha = if self.is_open && !self.closing && is_classic {
+            if self.reduce_motion {
+                0.35
+            } else {
+                LAUNCHPAD_ENTER_INITIAL_OPACITY
+            }
+        } else {
+            0.0
+        };
+        self.enter_scale.snap(init_scale + (1.0 - init_scale) * p);
+        self.enter_opacity.snap(init_alpha + (1.0 - init_alpha) * p);
     }
 
     /// Marks the Apps Launcher closed and clears transient menu/search state.
@@ -536,6 +587,7 @@ impl AppsLauncherState {
         self.context_menu_app_id = None;
         self.editing = false;
         self.toolbar_menu_open = false;
+        self.power_menu_open = false;
         self.renaming_app = None;
         self.floating_folder = None;
         self.floating_drag = None;
@@ -545,17 +597,20 @@ impl AppsLauncherState {
         self.selected_index = 0;
         self.reset_scroll_tracking();
         self.is_open = false;
-        self.enter_scale.snap(if self.reduce_motion {
-            1.0
-        } else {
-            PANEL_POP_INITIAL_SCALE
-        });
-        self.enter_opacity.snap(0.0);
+        self.closing = false;
+        self.last_open_poll_at = None;
+        self.open_anim.snap(0.0);
+        self.last_reported_open_progress = 0.0;
+        self.sync_open_live(false);
     }
 
     /// Immediately settles entrance scale and opacity to `1.0` for deterministic headless snapshots.
     pub fn snap_open_settled(&mut self) {
         self.is_open = true;
+        self.closing = false;
+        self.last_open_poll_at = None;
+        self.open_anim.snap(1.0);
+        self.last_reported_open_progress = 1.0;
         self.enter_scale.snap(1.0);
         self.enter_opacity.snap(1.0);
         if let Some(classic) = &mut self.classic {
@@ -582,6 +637,7 @@ impl AppsLauncherState {
         self.context_menu_app_id = None;
         self.editing = false;
         self.toolbar_menu_open = false;
+        self.power_menu_open = false;
         self.renaming_app = None;
         self.floating_folder = None;
         self.floating_drag = None;
@@ -603,6 +659,7 @@ impl AppsLauncherState {
         self.context_menu_app_id = None;
         self.editing = false;
         self.toolbar_menu_open = false;
+        self.power_menu_open = false;
         self.renaming_app = None;
         self.floating_folder = None;
         self.floating_drag = None;
@@ -656,7 +713,9 @@ impl AppsLauncherState {
             + APPS_LAUNCHER_CHIPS_HEIGHT_DIP
             + 8.0
             + APPS_LAUNCHER_SECTION_HEADER_HEIGHT_DIP
-            + 6.0;
+            + 6.0
+            + START_MENU_FOOTER_HEIGHT_DIP
+            + 8.0;
         if self.should_show_recent_row() {
             used += APPS_LAUNCHER_RECENT_SECTION_HEIGHT_DIP + 10.0;
         }
@@ -831,6 +890,7 @@ impl AppsLauncherState {
     pub fn dismiss_tile_context_menu(&mut self) {
         self.context_menu_app_id = None;
         self.toolbar_menu_open = false;
+        self.power_menu_open = false;
         self.query.focused = true;
     }
 

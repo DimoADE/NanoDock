@@ -48,19 +48,23 @@ pub fn register_widgets_controller(
             guard.set_surface_style(style);
         }
     }));
-    let initial_style = {
+    let (initial_style, allow_screenshots) = {
         let store = runtime
             .settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let cfg = store.settings();
-        shell_ui::GlobalSurfaceStyle::from_flags(
-            cfg.preferences.frosted,
-            cfg.glass_style == shell_win32::dock_store::GlassStyle::Tinted,
-            cfg.preferences.blur,
+        (
+            shell_ui::GlobalSurfaceStyle::from_flags(
+                cfg.preferences.frosted,
+                cfg.glass_style == shell_win32::dock_store::GlassStyle::Tinted,
+                cfg.preferences.blur,
+            ),
+            cfg.dock_allow_screenshots,
         )
     };
     if let Ok(mut c) = ctrl.lock() {
+        c.allow_screenshots = allow_screenshots;
         c.set_surface_style(initial_style);
         runtime.set_desktop_widgets_surface_wake(c.surface_wake());
         if let Some(h) = c.app_handle.clone() {
@@ -96,6 +100,7 @@ pub struct DesktopWidgetsController {
     pub(crate) dev_mode: bool,
     pub(crate) wireframe_on: bool,
     pub(crate) surface_style: shell_ui::GlobalSurfaceStyle,
+    pub(crate) allow_screenshots: bool,
     pub(crate) locale: shell_ui::UiLocale,
     pub(crate) cards: Vec<DesktopWidgetCardView>,
     pub(crate) accessory_items: Vec<DesktopWidgetItemView>,
@@ -159,6 +164,7 @@ impl DesktopWidgetsController {
             dev_mode,
             wireframe_on: false,
             surface_style: shell_ui::GlobalSurfaceStyle::default(),
+            allow_screenshots: true,
             locale: shell_ui::UiLocale::ZhCn,
             cards: Vec::new(),
             accessory_items: Vec::new(),

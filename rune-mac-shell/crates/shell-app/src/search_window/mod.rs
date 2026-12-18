@@ -3,6 +3,7 @@
 mod actions;
 mod adapter;
 mod host;
+mod query;
 mod scenes;
 
 pub use adapter::NanoFilesSearchAdapter;

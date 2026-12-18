@@ -153,6 +153,12 @@ struct VolumeWriteState {
 const COMPAT_PAGE: usize = 256;
 type LowercasePage = OnceLock<Box<[OnceLock<Box<str>>]>>;
 
+/// Sentinel meaning a node's modified timestamp has not been populated yet.
+pub const UNKNOWN_MODIFIED_SECS: i64 = i64::MIN;
+
+/// Sentinel meaning a node's byte size has not been populated yet.
+pub const UNKNOWN_SIZE_BYTES: u64 = u64::MAX;
+
 /// Compact Structure-of-Arrays memory index for a single volume.
 pub struct VolumeIndex {
     pub volume_id: u8,
@@ -174,6 +180,14 @@ pub struct VolumeIndex {
     pub ext_table: ExtTable,
     pub ext_ids: Vec<u16>,
     pub attr_bits: Vec<u16>,
+    /// Optional per-node last observed USN (allocated lazily on NTFS/ReFS MFT scans).
+    pub node_usns: Vec<Usn>,
+    /// Optional dense modified UTC epoch seconds (allocated lazily on Tier C scans).
+    pub modified_secs: Vec<i64>,
+    /// Optional dense file size in bytes (allocated lazily on Tier C scans).
+    pub size_bytes: Vec<u64>,
+    /// Sparse live modified timestamps from incremental USN records (avoids dense alloc on NTFS).
+    live_modified_secs: FxHashMap<u32, i64>,
 
     writer: Option<Box<VolumeWriteState>>,
     // Sparse pinyin initials (populated only for filenames containing CJK ideographs).
@@ -210,6 +224,10 @@ impl VolumeIndex {
             ext_table: ExtTable::new(),
             ext_ids: Vec::new(),
             attr_bits: Vec::new(),
+            node_usns: Vec::new(),
+            modified_secs: Vec::new(),
+            size_bytes: Vec::new(),
+            live_modified_secs: FxHashMap::default(),
             writer: Some(Box::default()),
             pinyin_arena: StringArena::default(),
             pinyin_spans: FxHashMap::default(),
@@ -236,6 +254,10 @@ impl VolumeIndex {
             ext_table: self.ext_table.clone(),
             ext_ids: self.ext_ids.clone(),
             attr_bits: self.attr_bits.clone(),
+            node_usns: self.node_usns.clone(),
+            modified_secs: self.modified_secs.clone(),
+            size_bytes: self.size_bytes.clone(),
+            live_modified_secs: self.live_modified_secs.clone(),
             pinyin_arena: self.pinyin_arena.clone(),
             pinyin_spans: self.pinyin_spans.clone(),
             live_count: self.live_count,
@@ -310,6 +332,15 @@ impl VolumeIndex {
         self.parent_ids.push(parent);
         self.ext_ids.push(ext);
         self.attr_bits.push(attrs);
+        if !self.node_usns.is_empty() {
+            self.node_usns.push(0);
+        }
+        if !self.modified_secs.is_empty() {
+            self.modified_secs.push(UNKNOWN_MODIFIED_SECS);
+        }
+        if !self.size_bytes.is_empty() {
+            self.size_bytes.push(UNKNOWN_SIZE_BYTES);
+        }
         let w = self.writer();
         w.node_fids.write().push(fid);
         w.fid_to_node.insert(fid, id);
@@ -420,6 +451,18 @@ impl VolumeIndex {
                 self.attr_bits[idx],
                 self.pinyin_of(old),
             );
+            let usn = self.node_usn_of(old);
+            if usn != 0 {
+                compact.set_node_usn(new_id, usn);
+            }
+            if let (Some(sz), Some(mt)) = (
+                self.size_bytes.get(idx).copied().filter(|&v| v != UNKNOWN_SIZE_BYTES),
+                self.modified_secs.get(idx).copied().filter(|&v| v != UNKNOWN_MODIFIED_SECS),
+            ) {
+                compact.set_node_known_meta(new_id, sz, mt);
+            } else if let Some(&mt) = self.live_modified_secs.get(&old) {
+                compact.set_node_modified_secs(new_id, mt);
+            }
             if let Some(meta) = self.meta_cache.get_mut().get(old) {
                 compact.set_meta(new_id, meta);
             }
@@ -505,7 +548,20 @@ impl VolumeIndex {
 
     #[inline]
     pub fn meta_of(&self, local_id: u32) -> Option<LazyMeta> {
-        self.meta_cache.lock().get(local_id)
+        if let Some(meta) = self.meta_cache.lock().get(local_id) {
+            return Some(meta);
+        }
+        let idx = local_id as usize;
+        let modified = *self.modified_secs.get(idx)?;
+        let size = *self.size_bytes.get(idx)?;
+        if modified != UNKNOWN_MODIFIED_SECS && size != UNKNOWN_SIZE_BYTES {
+            Some(LazyMeta {
+                size_bytes: size,
+                modified_epoch_secs: modified,
+            })
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -516,6 +572,85 @@ impl VolumeIndex {
     #[inline]
     pub fn invalidate_meta(&self, local_id: u32) {
         self.meta_cache.lock().remove(local_id);
+    }
+
+    #[inline]
+    pub fn invalidate_known_meta(&mut self, local_id: u32) {
+        self.meta_cache.lock().remove(local_id);
+        if let Some(slot) = self.size_bytes.get_mut(local_id as usize) {
+            *slot = UNKNOWN_SIZE_BYTES;
+        }
+    }
+
+    #[inline]
+    pub fn set_node_usn(&mut self, local_id: u32, usn: Usn) {
+        let idx = local_id as usize;
+        if idx >= self.len() || (usn == 0 && self.node_usns.is_empty()) {
+            return;
+        }
+        if self.node_usns.len() < self.len() {
+            self.node_usns.resize(self.len(), 0);
+        }
+        self.node_usns[idx] = usn;
+    }
+
+    #[inline]
+    pub fn set_node_modified_secs(&mut self, local_id: u32, secs: i64) {
+        let idx = local_id as usize;
+        if idx >= self.len() || secs == UNKNOWN_MODIFIED_SECS {
+            return;
+        }
+        if !self.modified_secs.is_empty() {
+            if self.modified_secs.len() < self.len() {
+                self.modified_secs.resize(self.len(), UNKNOWN_MODIFIED_SECS);
+            }
+            self.modified_secs[idx] = secs;
+        } else {
+            self.live_modified_secs.insert(local_id, secs);
+        }
+    }
+
+    #[inline]
+    pub fn set_node_known_meta(&mut self, local_id: u32, size: u64, modified_epoch_secs: i64) {
+        let idx = local_id as usize;
+        if idx >= self.len() {
+            return;
+        }
+        if self.size_bytes.len() < self.len() {
+            self.size_bytes.resize(self.len(), UNKNOWN_SIZE_BYTES);
+        }
+        if self.modified_secs.len() < self.len() {
+            self.modified_secs.resize(self.len(), UNKNOWN_MODIFIED_SECS);
+        }
+        self.size_bytes[idx] = size;
+        self.modified_secs[idx] = modified_epoch_secs;
+        self.live_modified_secs.remove(&local_id);
+    }
+
+    #[inline]
+    pub fn node_usn_of(&self, local_id: u32) -> Usn {
+        self.node_usns.get(local_id as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn modified_epoch_of(&self, local_id: u32) -> Option<i64> {
+        if let Some(meta) = self.meta_cache.lock().get(local_id) {
+            return Some(meta.modified_epoch_secs);
+        }
+        if let Some(&secs) = self.live_modified_secs.get(&local_id) {
+            return (secs != UNKNOWN_MODIFIED_SECS).then_some(secs);
+        }
+        let secs = *self.modified_secs.get(local_id as usize)?;
+        (secs != UNKNOWN_MODIFIED_SECS).then_some(secs)
+    }
+
+    #[inline]
+    pub fn size_bytes_of(&self, local_id: u32) -> Option<u64> {
+        if let Some(meta) = self.meta_cache.lock().get(local_id) {
+            return Some(meta.size_bytes);
+        }
+        let size = *self.size_bytes.get(local_id as usize)?;
+        (size != UNKNOWN_SIZE_BYTES).then_some(size)
     }
 
     /// Marks a node deleted and decrements `live_count` if it was previously live.
@@ -529,7 +664,7 @@ impl VolumeIndex {
             let fid = w.node_fids.read()[local_id as usize];
             w.fid_to_node.remove(&fid);
             self.retire_name(local_id);
-            self.invalidate_meta(local_id);
+            self.invalidate_known_meta(local_id);
             self.compact_if_needed();
         }
     }
@@ -591,7 +726,7 @@ impl VolumeIndex {
         self.attr_bits[idx] = attrs;
         self.parent_ids[idx] = parent_local_id;
         self.ext_ids[idx] = ext;
-        self.invalidate_meta(local_id);
+        self.invalidate_known_meta(local_id);
         self.compact_if_needed();
     }
 
@@ -604,9 +739,10 @@ impl VolumeIndex {
         writer
             + (self.name_offsets.capacity() + self.parent_ids.capacity()) * 4
             + (self.name_lens.capacity() + self.attr_bits.capacity() + self.ext_ids.capacity()) * 2
+            + (self.node_usns.capacity() + self.modified_secs.capacity() + self.size_bytes.capacity()) * 8
             + self.arena.capacity_bytes()
             + self.pinyin_arena.capacity_bytes()
-            + (self.folded.capacity() + self.pinyin_spans.capacity()) * 16
+            + (self.folded.capacity() + self.pinyin_spans.capacity() + self.live_modified_secs.capacity()) * 16
             + self.meta_cache.lock().estimated_bytes()
             + self.ext_table.estimated_bytes()
     }

@@ -94,12 +94,14 @@ fn loopback_handshake_list_volumes_and_mft_chunk_streaming() {
                 PackedMftRecord {
                     fid: Fid::from_ntfs(5),
                     parent_fid: Fid::from_ntfs(5),
+                    usn: 100,
                     file_attributes: file_attr::DIRECTORY,
                     name: "Projects".into(),
                 },
                 PackedMftRecord {
                     fid: Fid::from_ntfs(10),
                     parent_fid: Fid::from_ntfs(5),
+                    usn: 200,
                     file_attributes: 0,
                     name: "报告2026.docx".into(),
                 },
@@ -107,6 +109,7 @@ fn loopback_handshake_list_volumes_and_mft_chunk_streaming() {
             vec![PackedMftRecord {
                 fid: Fid::from_ntfs(11),
                 parent_fid: Fid::from_ntfs(5),
+                usn: 300,
                 file_attributes: 0,
                 name: "Cargo.toml".into(),
             }],
@@ -172,6 +175,7 @@ fn loopback_usn_incremental_batches_and_journal_invalidation() {
                 fid: Fid::from_ntfs(42),
                 parent_fid: Fid::from_ntfs(5),
                 usn: 600,
+                timestamp_100ns: 133_500_000_000_000_000,
                 reason: reason::FILE_CREATE | reason::CLOSE,
                 file_attributes: 0,
                 name: "notes.md".into(),

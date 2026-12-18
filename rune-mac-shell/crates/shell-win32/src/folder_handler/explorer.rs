@@ -1,18 +1,23 @@
-//! Inspect only newly created folder windows. Keep the original until NanoFiles
-//! acknowledges the exact directory and selection, and verify both again before closing.
+//! Inspect only newly created folder windows. Pre-cloak fresh Explorer `CabinetWClass` frames
+//! synchronously on `EVENT_OBJECT_CREATE` (0-alpha layered + DWM transitions disabled) so
+//! third-party folder/reveal launches and Win+E fallbacks never flash native Explorer on screen.
+//! Every rejected, bypassed, virtual-namespace, or Shift-held path drops the RAII pre-cloak guard
+//! immediately, restoring Explorer untouched.
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
     Folder2, IShellFolderViewDual, IShellWindows, IWebBrowser2, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+    GetClassNameW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
 };
 use windows_core::Interface;
 
@@ -20,7 +25,93 @@ use super::service::{self, FLAGS, FOLDERS, REVEAL, SHIFT, WIN_E};
 
 static BYPASS: Mutex<Vec<(Instant, PathBuf)>> = Mutex::new(Vec::new());
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
+static IN_FLIGHT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static IN_FLIGHT_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+
 pub(super) const REDIRECT_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(12);
+const HOME_SETTLE_DELAY: Duration = Duration::from_millis(120);
+const SELECT_WAIT_DELAY: Duration = Duration::from_millis(150);
+const REVEAL_ONLY_NO_SELECTION_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_CONCURRENT_WORKERS: usize = 12;
+
+fn in_flight_slot() -> &'static Mutex<HashSet<isize>> {
+    IN_FLIGHT_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightGuard(isize);
+
+impl InFlightGuard {
+    fn try_claim(raw: isize) -> Option<Self> {
+        let mut set = in_flight_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(raw) {
+            return None;
+        }
+        IN_FLIGHT_COUNT.store(set.len(), Ordering::Release);
+        Some(Self(raw))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut set = in_flight_slot().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
+        IN_FLIGHT_COUNT.store(set.len(), Ordering::Release);
+    }
+}
+
+fn set_dwm_transitions_disabled(raw: isize, disabled: bool) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let val: i32 = i32::from(disabled);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const val).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+/// RAII zero-flash pre-cloak for a newly created `CabinetWClass` window.
+///
+/// Combines `DWMWA_TRANSITIONS_FORCEDISABLED` (zero DWM open/close animation ghosting) with
+/// `WS_EX_LAYERED` + `LWA_ALPHA = 0` tracked in the global emergency-restore ledger. Dropping
+/// this guard cleanly restores both attributes whenever the window is allowed through; if the
+/// window is closed after handoff, dropping it after close leaves zero visual flash.
+struct PreCloakGuard {
+    raw: isize,
+    layered: Option<crate::LayeredRestoreToken>,
+    dwm_transitions_disabled: bool,
+}
+
+impl PreCloakGuard {
+    fn engage(raw: isize) -> Self {
+        let dwm_transitions_disabled = set_dwm_transitions_disabled(raw, true);
+        let layered = crate::genie_guards::try_cloak_via_layered_zero_alpha(raw);
+        Self {
+            raw,
+            layered,
+            dwm_transitions_disabled,
+        }
+    }
+}
+
+impl Drop for PreCloakGuard {
+    fn drop(&mut self) {
+        self.layered.take();
+        if self.dwm_transitions_disabled {
+            let _ = set_dwm_transitions_disabled(self.raw, false);
+        }
+    }
+}
 
 pub(super) fn bypass_once(path: PathBuf) {
     let mut paths = BYPASS.lock().unwrap_or_else(|e| e.into_inner());
@@ -54,6 +145,25 @@ fn is_folder_window(hwnd: HWND, pid: u32) -> bool {
             .iter()
             .copied()
             .eq("CabinetWClass".encode_utf16())
+}
+
+fn is_explorer_process(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if let Some(tray) = crate::explorer_guard::find_explorer_primary_tray_hwnd() {
+        let mut tray_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(tray, Some(&mut tray_pid));
+        }
+        if tray_pid != 0 && tray_pid == pid {
+            return true;
+        }
+    }
+    let (exe, _) = crate::window_tracker::query_process_exe_and_aumid(pid);
+    exe.as_deref()
+        .and_then(std::path::Path::file_name)
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,11 +249,11 @@ fn read_location(raw: isize) -> Option<(IWebBrowser2, Location)> {
 }
 
 fn wait_for_close(hwnd: HWND, pid: u32) -> bool {
-    for _ in 0..20 {
+    for _ in 0..25 {
         if !is_folder_window(hwnd, pid) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(12));
     }
     !is_folder_window(hwnd, pid)
 }
@@ -179,28 +289,21 @@ fn close_transferred_view(raw: isize, pid: u32, location: &Location) {
     crate::log_warn("[NanoFiles] Transferred Explorer view did not close");
 }
 
-fn redirect(raw: isize, pid: u32, created: Instant) {
+fn redirect(raw: isize, pid: u32, created: Instant, mut cloak: Option<PreCloakGuard>) {
     let _com = crate::ComGuard::init_sta();
     let hwnd = HWND(raw as *mut _);
-    if crate::raii::is_window_uipi_elevated(raw) {
-        return;
-    }
-    let (exe, _) = crate::window_tracker::query_process_exe_and_aumid(pid);
-    if !exe
-        .as_deref()
-        .and_then(std::path::Path::file_name)
-        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
-    {
-        return;
-    }
     if !is_folder_window(hwnd, pid) {
         return;
     }
     let mut previous = None;
-    let mut cloak = None;
+    let mut first_poll = true;
     // Explorer registers its automation object and applies /select after creating the HWND.
     while created.elapsed() < REDIRECT_TIMEOUT {
-        std::thread::sleep(Duration::from_millis(35));
+        if first_poll {
+            first_poll = false;
+        } else {
+            std::thread::sleep(POLL_INTERVAL);
+        }
         let flags = FLAGS.load(Ordering::Acquire);
         if flags & (FOLDERS | REVEAL | WIN_E) == 0
             || !is_folder_window(hwnd, pid)
@@ -210,6 +313,10 @@ fn redirect(raw: isize, pid: u32, created: Instant) {
         }
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             continue;
+        }
+        // Reassert zero-alpha in case Explorer reset window styles on ShowWindow.
+        if cloak.is_some() {
+            crate::genie_guards::reassert_layered_zero_alpha(raw);
         }
         let Some((_, location)) = read_location(raw) else {
             continue;
@@ -224,31 +331,42 @@ fn redirect(raw: isize, pid: u32, created: Instant) {
                 previous = Some(location);
                 continue;
             }
-            if created.elapsed() < Duration::from_millis(250) {
+            if created.elapsed() < HOME_SETTLE_DELAY {
                 continue;
             }
             if flags & (FOLDERS | WIN_E) != 0 && service::consume_win_e_home(created) {
+                let _home_cloak = (cloak.is_none() && is_folder_window(hwnd, pid))
+                    .then(|| PreCloakGuard::engage(raw));
                 close_transferred_view(raw, pid, &location);
             }
             return;
         }
         if location.selection.is_empty() && flags & FOLDERS == 0 {
-            // A slow /select may arrive well after the directory first becomes visible.
+            // A slow /select may arrive after the directory first becomes visible.
+            // Stop waiting early once it is clear no selection is coming so a plain
+            // Explorer window uncloaks promptly.
+            if created.elapsed() >= REVEAL_ONLY_NO_SELECTION_TIMEOUT {
+                return;
+            }
             continue;
         }
         if !location.accepted(flags) {
             return;
         }
+        if cloak.is_none() && is_folder_window(hwnd, pid) {
+            cloak = Some(PreCloakGuard::engage(raw));
+        }
         if previous.as_ref() != Some(&location) {
-            // Keep Explorer live for COM selection and rollback. Dropping this
-            // token restores its original appearance on every rejected path.
-            if cloak.is_none() && is_folder_window(hwnd, pid) {
-                cloak = crate::try_cloak_via_layered_alpha(raw);
-            }
             previous = Some(location);
             continue;
         }
-        if location.selection.is_empty() && created.elapsed() < Duration::from_millis(240) {
+        // When both FOLDERS and REVEAL are active and selection is still empty, give
+        // `/select` or `SHOpenFolderAndSelectItems` a brief window to apply the selection.
+        // Once a selection is already present, hand off immediately with zero extra wait.
+        if location.selection.is_empty()
+            && flags & REVEAL != 0
+            && created.elapsed() < SELECT_WAIT_DELAY
+        {
             continue;
         }
         if location.dir.is_dir()
@@ -268,9 +386,16 @@ pub(crate) fn on_created(hwnd: HWND, pid: u32) {
     {
         return;
     }
+    let raw = hwnd.0 as isize;
+    if crate::raii::is_window_uipi_elevated(raw) || !is_explorer_process(pid) {
+        return;
+    }
+    let Some(in_flight) = InFlightGuard::try_claim(raw) else {
+        return;
+    };
     if WORKERS
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < 4).then_some(n + 1)
+            (n < MAX_CONCURRENT_WORKERS).then_some(n + 1)
         })
         .is_err()
     {
@@ -283,14 +408,38 @@ pub(crate) fn on_created(hwnd: HWND, pid: u32) {
         }
     }
     let guard = Worker;
-    let raw = hwnd.0 as isize;
+    // Engage zero-alpha pre-cloak *synchronously* on EVENT_OBJECT_CREATE before Explorer calls
+    // ShowWindow, eliminating the visible native-Explorer flash on third-party folder/reveal
+    // launches and any Win+E fallback.
+    let should_pre_cloak = (flags & (FOLDERS | REVEAL) != 0)
+        || (flags & WIN_E != 0 && service::has_recent_win_e_press());
+    let pre_cloak = should_pre_cloak.then(|| PreCloakGuard::engage(raw));
     let created = Instant::now();
+    // On spawn failure the moved closure (along with pre_cloak, in_flight, and guard) drops immediately.
     let _ = std::thread::Builder::new()
         .name("nanofiles-explorer".into())
         .spawn(move || {
             let _guard = guard;
-            redirect(raw, pid, created);
+            let _in_flight = in_flight;
+            redirect(raw, pid, created, pre_cloak);
         });
+}
+
+/// Fast-path reinforcement on `EVENT_OBJECT_SHOW`: only acts on fresh `CabinetWClass` HWNDs
+/// already owned by an active `on_created` worker so existing/restored Explorer windows are
+/// never touched.
+pub(crate) fn on_shown(hwnd: HWND, _pid: u32) {
+    if IN_FLIGHT_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    let tracked = in_flight_slot()
+        .try_lock()
+        .is_ok_and(|set| set.contains(&raw));
+    if tracked {
+        let _ = set_dwm_transitions_disabled(raw, true);
+        crate::genie_guards::reassert_layered_zero_alpha(raw);
+    }
 }
 
 #[cfg(test)]

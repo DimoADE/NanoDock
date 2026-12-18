@@ -163,12 +163,11 @@ fn build_single_column(
         tab_scroll_offset,
         use_tab_scroll,
     );
-    let slice = compute_virtual_slice(VirtualViewportSpec::new(
-        entries.len(),
-        MILLER_ROW_STRIDE_DIP,
-        scroll_y,
-        viewport_h,
-    ));
+    const COLUMN_PRELOAD_OVERSCAN_ROWS: usize = 36;
+    let slice = compute_virtual_slice(
+        VirtualViewportSpec::new(entries.len(), MILLER_ROW_STRIDE_DIP, scroll_y, viewport_h)
+            .with_overscan(COLUMN_PRELOAD_OVERSCAN_ROWS),
+    );
 
     let mut list = col()
         .key(format!("nanofiles-col-list-p{pane_idx}-{level_idx}"))
@@ -231,12 +230,10 @@ fn build_single_column(
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |pos: ScrollPos| {
             let offset_y = pos.offset[1].max(0.0);
-            let next = compute_virtual_slice(VirtualViewportSpec::new(
-                entry_count,
-                MILLER_ROW_STRIDE_DIP,
-                offset_y,
-                viewport_h,
-            ));
+            let next = compute_virtual_slice(
+                VirtualViewportSpec::new(entry_count, MILLER_ROW_STRIDE_DIP, offset_y, viewport_h)
+                    .with_overscan(COLUMN_PRELOAD_OVERSCAN_ROWS),
+            );
             let next_win = (next.start, next.end);
             let mut prev_win = last_window.lock().unwrap_or_else(|e| e.into_inner());
             if *prev_win != next_win {

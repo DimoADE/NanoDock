@@ -111,11 +111,20 @@ impl ShellRuntime {
     }
 
     /// Installs the UI-thread callback invoked when the `rune:apps` Dock icon is clicked or
-    /// right-click `"apps:open"` is dispatched.
+    /// right-click `"apps:open"` is dispatched (opens fullscreen Launchpad).
     #[allow(dead_code)]
     pub fn set_apps_launcher_toggle(&self, cb: AppsLauncherToggleFn) {
         *self
             .apps_launcher_toggle_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    /// Installs the UI-thread callback invoked when the solo `Win` key toggles the Nano Start Menu.
+    #[allow(dead_code)]
+    pub fn set_start_menu_toggle(&self, cb: AppsLauncherToggleFn) {
+        *self
+            .start_menu_toggle_cb
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
@@ -144,10 +153,23 @@ impl ShellRuntime {
         }
     }
 
-    /// Toggles the floating frosted-glass Apps Launcher centered above the triggering display.
+    /// Toggles fullscreen Launchpad on the triggering display.
     pub fn toggle_apps_launcher(&self, monitor: Option<MonitorMetrics>) {
         let cb = self
             .apps_launcher_toggle_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned();
+        if let Some(cb) = cb {
+            cb(monitor);
+        }
+    }
+
+    /// Toggles the floating Nano Start Menu centered above the Dock on the triggering display.
+    pub fn toggle_start_menu(&self, monitor: Option<MonitorMetrics>) {
+        let cb = self
+            .start_menu_toggle_cb
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -210,6 +232,18 @@ impl ShellRuntime {
             .clone()
         {
             h.show();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn wake_apps_launcher_window(&self) {
+        if let Some(h) = self
+            .apps_launcher_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            h.wake();
         }
     }
 

@@ -422,13 +422,13 @@ impl OverlayHostSet {
         self.flights.retain(|k, _| active.iter().any(|a| a == k));
     }
 
-    pub(super) fn hide_all(&mut self) -> bool {
+    pub(super) fn hide_all(&mut self, gpu: &StageGpuShared) -> bool {
         let mut dcomp_changed = false;
         for s in self.sidebars.values_mut() {
             s.hide();
         }
         for f in self.flights.values_mut() {
-            if f.hide() {
+            if f.hide(gpu) {
                 dcomp_changed = true;
             }
         }

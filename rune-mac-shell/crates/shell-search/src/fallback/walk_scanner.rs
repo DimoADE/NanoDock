@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use crate::hydrate::worker::filetime_u64_to_epoch_secs;
 use crate::index::volume_index::{ExcludeFilter, PARENT_ROOT, VolumeIndex};
 use crate::query::pinyin::{extract_pinyin_initials_string, has_cjk_ideograph};
 use crate::usn::types::{Fid, VolumeFsKind, file_attr};
@@ -222,6 +223,10 @@ fn scan_single_mount(
             };
 
             let local_id = vol.push_resolved_record(fid, parent_id, &name, attrs, py.as_deref());
+            if let Some(m) = meta.as_ref() {
+                let mtime = filetime_u64_to_epoch_secs(m.last_write_time());
+                vol.set_node_known_meta(local_id, m.file_size(), mtime);
+            }
 
             // Do not traverse symlink / junction reparse points to prevent directory cycles.
             if is_dir && !is_reparse {

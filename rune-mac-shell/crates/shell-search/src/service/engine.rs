@@ -49,6 +49,8 @@ impl Default for EngineState {
     }
 }
 
+type IndexChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared handle passed to Tier A/B/C background loops to publish snapshots and telemetry.
 #[derive(Clone)]
 pub(crate) struct BackendSink {
@@ -56,15 +58,24 @@ pub(crate) struct BackendSink {
     cached_for_resume: Arc<RwLock<Vec<VolumeIndex>>>,
     state: Arc<RwLock<EngineState>>,
     config: Arc<RwLock<SearchEngineConfig>>,
+    on_change: Arc<RwLock<Option<IndexChangeCallback>>>,
 }
 
 impl BackendSink {
+    pub(crate) fn notify_change(&self) {
+        let cb = self.on_change.read().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     pub(crate) fn take_cached_volumes(&self) -> Vec<VolumeIndex> {
         std::mem::take(&mut *self.cached_for_resume.write())
     }
 
     pub(crate) fn publish_volumes(&self, vols: Vec<PublishedVolume>) {
         *self.volumes.write() = vols;
+        self.notify_change();
     }
 
     pub(crate) fn replace_single_volume(&self, updated: PublishedVolume) {
@@ -78,20 +89,25 @@ impl BackendSink {
             guard.push(updated);
             guard.sort_by_key(|v| v.volume_id);
         }
+        drop(guard);
+        self.notify_change();
     }
 
     pub(crate) fn remove_volume(&self, guid: &str) {
         self.volumes
             .write()
             .retain(|v| !v.volume_guid.eq_ignore_ascii_case(guid));
+        self.notify_change();
     }
 
     pub(crate) fn set_tier(&self, tier: IndexBackendTier) {
         self.state.write().tier = tier;
+        self.notify_change();
     }
 
     pub(crate) fn set_scanning(&self, scanning: bool) {
         self.state.write().is_scanning = scanning;
+        self.notify_change();
     }
 
     pub(crate) fn set_last_error(&self, err: Option<String>) {
@@ -138,6 +154,7 @@ pub struct SearchEngine {
     query_generation: AtomicU64,
     worker_cancel: RwLock<Arc<AtomicBool>>,
     started: AtomicBool,
+    on_change: Arc<RwLock<Option<IndexChangeCallback>>>,
 }
 
 impl SearchEngine {
@@ -169,7 +186,13 @@ impl SearchEngine {
             query_generation: AtomicU64::new(0),
             worker_cancel: RwLock::new(Arc::new(AtomicBool::new(false))),
             started: AtomicBool::new(false),
+            on_change: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// Registers a callback invoked whenever index volumes, tier, or scanning state change.
+    pub fn set_on_change<F: Fn() + Send + Sync + 'static>(&self, cb: F) {
+        *self.on_change.write() = Some(Arc::new(cb));
     }
 
     /// Starts the background indexing & live change monitoring worker (idempotent).
@@ -232,6 +255,7 @@ impl SearchEngine {
             show_hidden: cfg.show_hidden_files,
             sort_by: SearchSortColumn::Relevance,
             sort_asc: false,
+            offset: 0,
             limit,
             timeout_ms: Some(timeout_ms),
             parent_filter: None,
@@ -272,6 +296,7 @@ impl SearchEngine {
             show_hidden,
             sort_by: SearchSortColumn::Relevance,
             sort_asc: false,
+            offset: 0,
             limit: max_results,
             timeout_ms: Some(150),
             parent_filter: Some(root.to_path_buf()),
@@ -403,6 +428,7 @@ impl SearchEngine {
             cached_for_resume: Arc::clone(&self.cached_for_resume),
             state: Arc::clone(&self.state),
             config: Arc::clone(&self.config),
+            on_change: Arc::clone(&self.on_change),
         }
     }
 
@@ -508,6 +534,7 @@ fn run_tier_c_loop(sink: &BackendSink, cfg: &SearchEngineConfig, cancel: &Atomic
             }
             drop(guard);
             sink_cb.mark_dirty();
+            sink_cb.notify_change();
         }
     });
 

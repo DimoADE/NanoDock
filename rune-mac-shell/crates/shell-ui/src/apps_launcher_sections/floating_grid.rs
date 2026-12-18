@@ -14,8 +14,9 @@ use crate::colors::{
 use crate::motion::SPRING_WIDGET_GRID_SNAP;
 use crate::tokens::{
     APPS_LAUNCHER_GRID_COLUMNS, APPS_LAUNCHER_HEIGHT_DIP, APPS_LAUNCHER_PADDING_DIP,
-    APPS_LAUNCHER_TILE_GAP_DIP, APPS_LAUNCHER_TILE_HEIGHT_DIP, APPS_LAUNCHER_TILE_ICON_SIZE_DIP,
-    APPS_LAUNCHER_TILE_WIDTH_DIP, APPS_LAUNCHER_WIDTH_DIP,
+    APPS_LAUNCHER_SEARCH_HEIGHT_DIP, APPS_LAUNCHER_TILE_GAP_DIP, APPS_LAUNCHER_TILE_HEIGHT_DIP,
+    APPS_LAUNCHER_TILE_ICON_SIZE_DIP, APPS_LAUNCHER_TILE_WIDTH_DIP, APPS_LAUNCHER_WIDTH_DIP,
+    START_MENU_FOOTER_HEIGHT_DIP,
 };
 
 use super::menus::{jiggle_sequence, remove_badge_el, untitled_folder_name};
@@ -470,8 +471,16 @@ pub(super) fn build_floating_editable_grid(
 ) -> El {
     let geom = FloatingGridGeom::for_state(s);
     let len = s.floating_tiles.len();
+    let bottom_reserved = APPS_LAUNCHER_PADDING_DIP
+        + START_MENU_FOOTER_HEIGHT_DIP
+        + 8.0
+        + if s.search_bottom {
+            APPS_LAUNCHER_SEARCH_HEIGHT_DIP + 8.0
+        } else {
+            0.0
+        };
     let grid_top_in_card =
-        APPS_LAUNCHER_HEIGHT_DIP - APPS_LAUNCHER_PADDING_DIP - s.grid_viewport_height_dip();
+        APPS_LAUNCHER_HEIGHT_DIP - bottom_reserved - s.grid_viewport_height_dip();
     let lifted = s
         .floating_drag
         .as_ref()
@@ -556,6 +565,37 @@ pub(super) fn build_floating_editable_grid(
     }
 }
 
+fn build_floating_folder_panel_material(
+    s: &AppsLauncherState,
+    ctx: &LauncherThemeCtx,
+) -> crate::surface_material::SurfaceMaterial {
+    crate::surface_material::SurfaceMaterial::card(
+        s.surface_style,
+        ctx.dark,
+        ctx.reduce_transparency,
+    )
+    .with_dpi_scale(ctx.scale)
+    .with_shadow(crate::surface_material::SurfaceShadow::Dock)
+    .map_liquid_spec(|spec| {
+        let mut s_spec = crate::surface_material::base_liquid_glass_spec_with_backdrop(
+            ctx.dark,
+            s.surface_style.glass_tinted,
+            s.surface_style
+                .blur_percent
+                .clamp(20, crate::surface_material::LIQUID_GLASS_MAX_CARD_BLUR_PERCENT),
+            macos_kit::theme::GlassBackdropMode::InWindowBlur,
+        );
+        s_spec.frost_radius = s_spec.frost_radius.max(10.0);
+        if let Some(physical) = &mut s_spec.physical {
+            physical.bezel_width_pt = 14.0;
+            physical.glass_thickness_pt = 20.0;
+            physical.specular_opacity = if ctx.dark { 0.86 } else { 0.90 };
+            physical.opposite_rim_gain = 0.48;
+        }
+        *spec = s_spec;
+    })
+}
+
 /// Renders the open-folder modal overlay inside the Floating Apps Launcher card.
 pub(super) fn build_floating_folder_overlay(
     s: &AppsLauncherState,
@@ -565,7 +605,13 @@ pub(super) fn build_floating_folder_overlay(
     let Tile::Folder { members, .. } = s.floating_tiles.get(folder_idx)? else {
         return None;
     };
-    let panel_w = 420.0_f32;
+    const FOLDER_COLS: usize = 4;
+    const FOLDER_PAD_DIP: f32 = 16.0;
+    const FOLDER_GAP_DIP: f32 = 8.0;
+    let panel_w = (FOLDER_COLS as f32 * APPS_LAUNCHER_TILE_WIDTH_DIP
+        + (FOLDER_COLS - 1) as f32 * FOLDER_GAP_DIP
+        + FOLDER_PAD_DIP * 2.0)
+        .min(APPS_LAUNCHER_WIDTH_DIP - 40.0);
     let panel_h = 340.0_f32;
     let px = (APPS_LAUNCHER_WIDTH_DIP - panel_w) * 0.5;
     let py = (APPS_LAUNCHER_HEIGHT_DIP - panel_h) * 0.5;
@@ -584,11 +630,11 @@ pub(super) fn build_floating_folder_overlay(
             }
         });
 
-    let mut rows_col = col().w_full().gap(8.0);
-    for (r_idx, chunk) in members.chunks(4).enumerate() {
-        let mut r = row().w_full().gap(6.0);
+    let mut rows_col = col().w_full().gap(FOLDER_GAP_DIP);
+    for (r_idx, chunk) in members.chunks(FOLDER_COLS).enumerate() {
+        let mut r = row().w_full().gap(FOLDER_GAP_DIP);
         for (c_idx, app_id) in chunk.iter().enumerate() {
-            let member_idx = r_idx * 4 + c_idx;
+            let member_idx = r_idx * FOLDER_COLS + c_idx;
             let entry = Tile::App(app_id.clone());
             let launch_id = app_id.clone();
             let ctx_id = app_id.clone();
@@ -639,13 +685,7 @@ pub(super) fn build_floating_folder_overlay(
         rows_col = rows_col.child(r);
     }
 
-    let panel_mat = crate::surface_material::SurfaceMaterial::popover(
-        GlassMaterialVariant::Regular,
-        s.surface_style,
-        ctx.dark,
-        ctx.reduce_transparency,
-    )
-    .with_dpi_scale(ctx.scale);
+    let panel_mat = build_floating_folder_panel_material(s, ctx);
     let panel_is_liquid = panel_mat.is_liquid_glass();
     let panel_base = apply_floating_elevation_shadow(
         panel_mat.apply(
@@ -653,7 +693,7 @@ pub(super) fn build_floating_folder_overlay(
                 .key("flt-folder-panel")
                 .absolute(px, py)
                 .size(panel_w, panel_h)
-                .padding(16.0)
+                .padding(FOLDER_PAD_DIP)
                 .gap(10.0)
                 .radius(22.0)
                 .continuous_corners(),
@@ -675,9 +715,11 @@ pub(super) fn build_floating_folder_overlay(
     .on_press(|_: &mut AppsLauncherState| {})
     .child(row().w_full().center().child(title_input))
     .child(
-        el().w_full()
+        el().key("flt-folder-scroll")
+            .w_full()
             .grow(1.0)
             .min_h(0.0)
+            .clip_rounded(10.0)
             .scroll(rune::ScrollSpec::default())
             .child(rows_col),
     );

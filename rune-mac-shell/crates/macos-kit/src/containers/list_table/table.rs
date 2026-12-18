@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{
-    Align, Anim, Color, El, KeyEvent, PointerEvent, PointerPress, Spring, Transition, Tx, col, el,
-    row,
+    Align, Anim, Color, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, Spring, Transition,
+    Tx, col, el, row,
 };
 
 use crate::overlay_host::FocusManager;
@@ -450,6 +451,89 @@ impl MacTable {
             theme,
             row_factory,
         )
+    }
+
+    /// Builds the table using Rune's native [`El::virtual_rows`] engine inside an enclosing
+    /// scroll viewport (such as [`crate::containers::MacScrollArea`]).
+    ///
+    /// Unlike manual spacer slicing, Rune remounts visible rows and a generous 2.5-viewport
+    /// overscan buffer in the same frame as wheel deceleration, scrollbar dragging, or jumps,
+    /// preventing blank gaps during rapid scrolling.
+    pub fn build_native_virtual_rows<S: 'static>(
+        self,
+        count: usize,
+        key_fn: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        row_fn: impl Fn(&S, usize) -> MacTableRow + 'static,
+        theme: &MacTheme,
+    ) -> El {
+        let active_focused = resolve_list_focus(
+            self.window_active,
+            self.focused_override,
+            self.manager_focused_id.as_ref(),
+            self.key.as_deref(),
+        );
+        let body_key = format!(
+            "{}-vbody",
+            self.key.as_deref().unwrap_or("mac-table")
+        );
+        let mut root = col().w_full().role("table").focusable(true).no_focus_ring();
+        if let Some(k) = self.key {
+            root = root.key(k);
+        }
+        if let Some(kb) = self.key_binder {
+            root = kb(root);
+        }
+
+        if !self.columns.is_empty() {
+            let sort_ref = self.sort.as_ref().map(|(id, dir)| (id.as_str(), *dir));
+            root = root.child(build_header_with_binder(
+                &self.columns,
+                self.header_height,
+                self.first_column_inset,
+                sort_ref,
+                self.column_separators,
+                self.sticky_header_edge,
+                self.sticky_header_height,
+                self.sort_binder.as_ref(),
+                self.resize_binder.as_ref(),
+                theme,
+            ));
+        }
+
+        let columns = self.columns;
+        let fallback_col = MacTableColumn::new("col", "");
+        let row_height = self.row_height;
+        let selection_radius = self.selection_radius;
+        let first_column_inset = self.first_column_inset;
+        let alternating_rows = self.alternating_rows;
+        let column_separators = self.column_separators;
+        let hairline = theme.hairline_dip();
+        let theme_owned = *theme;
+        let stride = (row_height + 1.0).max(1.0);
+
+        let body = col()
+            .key(body_key)
+            .w_full()
+            .py(TABLE_HEADER_BODY_GAP_DIP)
+            .gap(1.0)
+            .growth(GrowthSpec::default())
+            .virtual_rows(count, stride, key_fn, move |st: &S, idx| {
+                let row_cfg = TableRowCfg {
+                    columns: &columns,
+                    fallback_col: &fallback_col,
+                    row_height,
+                    selection_radius,
+                    first_column_inset,
+                    alternating_rows,
+                    column_separators,
+                    active_focused,
+                    hairline,
+                };
+                build_table_row(row_fn(st, idx), idx, &row_cfg, &theme_owned)
+            })
+            .virtual_overscan(2.5, 1.5);
+
+        root.child(body)
     }
 
     fn build_lazy_inner<T>(

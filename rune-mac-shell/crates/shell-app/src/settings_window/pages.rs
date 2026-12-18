@@ -104,6 +104,7 @@ impl ShellRuntime {
                     vec![System.text(locale), "Segoe UI", "Microsoft YaHei"],
                 ),
             ),
+            (ReopenOnboarding, Command),
         ]);
         let count = self.current_monitor_topology().len().max(1) as u32;
         pages[9] = vec![
@@ -310,10 +311,7 @@ impl ShellRuntime {
         let prefs = &cfg.preferences;
         pages[3] = vec![
             (Visible, Switch(cfg.show_apps_launcher)),
-            (
-                Mode,
-                choice(cfg.launcher_mode as usize, &[Floating, Classic]),
-            ),
+            (StartMenuWinKey, Switch(prefs.intercept_win_start_menu)),
             (Rows, Step(cfg.launcher_rows, 3, 8, 1)),
             (Columns, Step(cfg.launcher_columns, 4, 10, 1)),
             (HideLabels, Switch(prefs.hide_labels)),
@@ -496,13 +494,28 @@ impl ShellRuntime {
                 choice(prefs.zone as usize, &[System, Beijing, London, Washington]),
             ),
         ];
-        pages[7] = vec![
+        let locale = self.locale();
+        let (update_summary, has_available_update, update_is_error) =
+            self.updater_ui_snapshot(locale);
+        let mut about_rows = vec![
             (Version, Detail(env!("CARGO_PKG_VERSION").into())),
             (Repo, Link("github.com/DimoADE/NanoDock".into())),
-            (License, Link("MIT".into())),
+            (License, Link("GPL-3.0".into())),
             (Changelog, Command),
             (Contact, Link("xiexing1001@gmail.com".into())),
+            (UpdateSection, Section),
+            (AutoCheckUpdates, Switch(prefs.auto_check_updates)),
+            (UpdateStatus, Detail(update_summary)),
+            (CheckForUpdates, Command),
         ];
+        if has_available_update {
+            about_rows.push((DownloadAndInstallUpdate, Command));
+            about_rows.push((SkipThisVersion, Command));
+            about_rows.push((OpenReleasePage, Command));
+        } else if update_is_error {
+            about_rows.push((OpenReleasePage, Command));
+        }
+        pages[7] = about_rows;
         pages[13] = vec![
             (Schema, Detail(cfg.schema_version.to_string())),
             (OpenFolder, Command),

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use rune::WindowHandle;
 use shell_compositor::{FocusDismissSubclass, HostBackdropController, MenuSurfaceSubclass};
 use shell_ui::{
-    AppsLauncherCallbacks, AppsLauncherCategory, AppsLauncherItem, AppsLauncherState,
-    GlobalSurfaceStyle, POPOVER_SHADOW_MARGIN_DIP, UiLocale,
+    AppsLauncherCategory, AppsLauncherItem, AppsLauncherState, GlobalSurfaceStyle,
+    POPOVER_SHADOW_MARGIN_DIP, UiLocale,
 };
 use shell_win32::dock_store::GlassStyle;
 use shell_win32::{
@@ -50,6 +50,7 @@ pub struct AppsLauncherController {
     pub(super) allow_screenshots: bool,
     pub(super) focus_subclass: Option<FocusDismissSubclass>,
     pub(super) is_open: bool,
+    pub(super) closing_anim: bool,
     pub(super) is_open_flag: Arc<AtomicBool>,
     pub(super) reduce_transparency: bool,
     pub(super) query_gen: Arc<AtomicU64>,
@@ -82,6 +83,7 @@ impl AppsLauncherController {
             allow_screenshots: true,
             focus_subclass: None,
             is_open: false,
+            closing_anim: false,
             is_open_flag: Arc::new(AtomicBool::new(false)),
             reduce_transparency: false,
             query_gen: Arc::new(AtomicU64::new(0)),
@@ -143,8 +145,8 @@ impl AppsLauncherController {
         }
     }
 
-    /// Toggles Apps Launcher directly inside the `"apps_launcher"` host turn, mutating `state`
-    /// in place so state population, hidden HWND positioning, and `Request::Open` land in one turn.
+    /// Toggles fullscreen Launchpad directly inside the `"apps_launcher"` host turn, mutating
+    /// `state` in place so state population, hidden HWND positioning, and `Request::Open` land in one turn.
     pub fn toggle_with_state(
         &mut self,
         state: &mut AppsLauncherState,
@@ -152,14 +154,42 @@ impl AppsLauncherController {
         runtime: &Arc<ShellRuntime>,
         popovers: &Arc<Mutex<PopoverController>>,
     ) {
+        self.toggle_surface_with_state(state, monitor, runtime, popovers, true);
+    }
+
+    /// Toggles the floating Nano Start Menu directly inside the `"apps_launcher"` host turn.
+    pub fn toggle_start_menu_with_state(
+        &mut self,
+        state: &mut AppsLauncherState,
+        monitor: Option<MonitorMetrics>,
+        runtime: &Arc<ShellRuntime>,
+        popovers: &Arc<Mutex<PopoverController>>,
+    ) {
+        self.toggle_surface_with_state(state, monitor, runtime, popovers, false);
+    }
+
+    fn toggle_surface_with_state(
+        &mut self,
+        state: &mut AppsLauncherState,
+        monitor: Option<MonitorMetrics>,
+        runtime: &Arc<ShellRuntime>,
+        popovers: &Arc<Mutex<PopoverController>>,
+        fullscreen: bool,
+    ) {
         if self.is_open {
-            self.close_with_state(state, runtime);
+            let same_surface = self.fullscreen == fullscreen;
+            if same_surface {
+                self.close_with_state(state, runtime);
+            } else {
+                self.close_immediate_with_state(state, runtime);
+                self.open_impl(Some(state), monitor, runtime, popovers, fullscreen);
+            }
         } else {
-            self.open_impl(Some(state), monitor, runtime, popovers);
+            self.open_impl(Some(state), monitor, runtime, popovers, fullscreen);
         }
     }
 
-    /// Opens Apps Launcher on `monitor`, populating immediately from the in-memory `SpotlightIndexer`
+    /// Opens fullscreen Launchpad on `monitor`, populating immediately from the in-memory `SpotlightIndexer`
     /// snapshot (zero disk scan) and spawning a bounded background icon hydration batch.
     pub fn open(
         &mut self,
@@ -167,7 +197,18 @@ impl AppsLauncherController {
         runtime: &Arc<ShellRuntime>,
         popovers: &Arc<Mutex<PopoverController>>,
     ) {
-        self.open_impl(None, monitor, runtime, popovers);
+        self.open_impl(None, monitor, runtime, popovers, true);
+    }
+
+    /// Opens the floating Nano Start Menu on `monitor`.
+    #[allow(dead_code)]
+    pub fn open_start_menu(
+        &mut self,
+        monitor: Option<MonitorMetrics>,
+        runtime: &Arc<ShellRuntime>,
+        popovers: &Arc<Mutex<PopoverController>>,
+    ) {
+        self.open_impl(None, monitor, runtime, popovers, false);
     }
 
     fn load_open_preferences(
@@ -216,20 +257,23 @@ impl AppsLauncherController {
         monitor: Option<MonitorMetrics>,
         runtime: &Arc<ShellRuntime>,
         popovers: &Arc<Mutex<PopoverController>>,
+        want_fullscreen: bool,
     ) {
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
         if self.hwnd == 0 && !self.release_on_close {
             return;
         }
         let open_started = Instant::now();
+        let was_closing_same_surface = self.closing_anim && self.fullscreen == want_fullscreen;
+        self.closing_anim = false;
         if let Ok(mut pop) = popovers.lock() {
             pop.close(runtime);
         }
 
         let (preferences, surface_style) = self.load_open_preferences(runtime);
-        let classic = classic::Config::for_runtime(runtime);
+        let classic = want_fullscreen.then(|| classic::Config::for_launchpad(runtime));
         self.classic_config = classic.clone();
-        self.fullscreen = classic.is_some();
+        self.fullscreen = want_fullscreen;
         self.target_monitor = if self.fullscreen && !runtime.is_headless {
             Some(classic::cursor_monitor())
         } else {
@@ -312,12 +356,20 @@ impl AppsLauncherController {
             None => (None, Some((built_tiles, edit_handler))),
         };
         let is_classic = classic_state.is_some();
+        let user_name = if is_classic {
+            String::new()
+        } else {
+            shell_win32::current_windows_user_display_name()
+        };
         let apply_state = move |state: &mut AppsLauncherState| {
             state.hide_labels = preferences.hide_labels;
             state.search_bottom = preferences.search_position == 1;
             state.allow_folders = preferences.folders;
             state.vertical_pages = preferences.paging == 1;
             state.show_shortcut = preferences.shortcut;
+            if !user_name.is_empty() {
+                state.user_name = user_name;
+            }
             state.set_locale(locale);
             if !is_headless {
                 state.dark = dark;
@@ -327,9 +379,13 @@ impl AppsLauncherController {
             state.set_reduce_transparency(rt_flag);
             state.set_surface_style(surface_style);
             state.set_shadow_margin_dip(shadow_margin);
-            state.reset_for_open();
-            if is_classic {
-                state.arm_classic_fast_enter();
+            if was_closing_same_surface {
+                state.resume_open_from_closing();
+            } else {
+                state.reset_for_open();
+                if is_classic {
+                    state.arm_classic_fast_enter();
+                }
             }
             state.sort_mode = sort_mode;
             state.scroll_mode = scroll_mode;
@@ -346,7 +402,13 @@ impl AppsLauncherController {
             runtime.update_apps_launcher(apply_state);
         }
 
-        self.show_or_request_open(runtime);
+        if was_closing_same_surface && self.hwnd != 0 {
+            self.set_open_state(true);
+            self.pending_reveal_focus = true;
+            runtime.wake_apps_launcher_window();
+        } else {
+            self.show_or_request_open(runtime);
+        }
         runtime.set_apps_launcher_open(true);
         runtime.icon_store.prioritize_launcher_icon_lru(&priority_ids);
         if waiting_for_initial_scan {
@@ -701,13 +763,15 @@ impl AppsLauncherController {
                 rt.icon_store.prioritize_launcher_icon_lru(&priority_ids);
                 let sort_mode = classic::map_store_sort(final_layout.sort_mode());
                 let generation = Arc::clone(&gen_ref);
+                let want_classic = classic.is_some();
                 let latest = Arc::clone(&rt);
                 rt.update_apps_launcher(move |state| {
                     if !state.is_open || generation.load(Ordering::Acquire) != expected_gen {
                         return;
                     }
                     state.sort_mode = sort_mode;
-                    if let Some(cfg) = classic::Config::for_runtime(&latest) {
+                    if want_classic {
+                        let cfg = classic::Config::for_launchpad(&latest);
                         state.classic = Some(shell_ui::apps_launcher_classic::ClassicState::new(
                             cfg.columns,
                             cfg.rows,
@@ -816,9 +880,14 @@ impl AppsLauncherController {
         );
     }
 
-    pub fn close_with_state(&mut self, state: &mut AppsLauncherState, runtime: &ShellRuntime) {
+    fn close_immediate_with_state(
+        &mut self,
+        state: &mut AppsLauncherState,
+        runtime: &ShellRuntime,
+    ) {
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
         self.set_open_state(false);
+        self.closing_anim = false;
         runtime.set_apps_launcher_open(false);
         self.query_gen.fetch_add(1, Ordering::AcqRel);
         self.pending_open = false;
@@ -829,136 +898,73 @@ impl AppsLauncherController {
         clear_closed_launcher_state(state);
     }
 
+    pub fn finish_close_animation(
+        &mut self,
+        state: &mut AppsLauncherState,
+        runtime: &ShellRuntime,
+    ) {
+        if self.is_open || !self.closing_anim {
+            return;
+        }
+        self.closing_anim = false;
+        self.hide_and_release_native(runtime);
+        clear_closed_launcher_state(state);
+    }
+
+    pub fn close_with_state(&mut self, state: &mut AppsLauncherState, runtime: &ShellRuntime) {
+        if runtime.is_headless || self.hwnd == 0 {
+            self.close_immediate_with_state(state, runtime);
+            return;
+        }
+        let _stage = enter_ui_stage(UiStage::SpotlightToggle);
+        self.set_open_state(false);
+        runtime.set_apps_launcher_open(false);
+        self.query_gen.fetch_add(1, Ordering::AcqRel);
+        self.pending_open = false;
+        self.pending_reveal_focus = false;
+        if let Some(sub) = self.focus_subclass.as_ref() {
+            sub.set_enabled(false);
+        }
+        self.last_query.clear();
+        self.last_category = AppsLauncherCategory::All;
+        self.clear_closed_catalog();
+        if state.begin_close_animation() {
+            self.closing_anim = true;
+            runtime.wake_apps_launcher_window();
+        } else {
+            self.closing_anim = false;
+            self.hide_and_release_native(runtime);
+            clear_closed_launcher_state(state);
+        }
+    }
+
     pub fn close(&mut self, runtime: &ShellRuntime) {
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
         let was_open = self.is_open || self.pending_open || self.hwnd != 0;
         self.set_open_state(false);
         self.query_gen.fetch_add(1, Ordering::AcqRel);
         self.pending_open = false;
+        self.pending_reveal_focus = false;
+        if let Some(sub) = self.focus_subclass.as_ref() {
+            sub.set_enabled(false);
+        }
         self.last_query.clear();
         self.last_category = AppsLauncherCategory::All;
         self.clear_closed_catalog();
-        if was_open {
-            runtime.set_apps_launcher_open(false);
+        if !was_open {
+            return;
+        }
+        runtime.set_apps_launcher_open(false);
+        if runtime.is_headless || self.hwnd == 0 {
+            self.closing_anim = false;
             self.hide_and_release_native(runtime);
             runtime.update_apps_launcher(clear_closed_launcher_state);
+            return;
         }
-    }
-}
-
-/// Builds [`AppsLauncherCallbacks`] routing search/category filtering, launch + recent tracking,
-/// live Pin/Unpin, and Escape dismissal into `AppsLauncherController` and `ShellRuntime`.
-pub fn build_apps_launcher_callbacks(
-    runtime: Arc<ShellRuntime>,
-    controller: Arc<Mutex<AppsLauncherController>>,
-) -> AppsLauncherCallbacks {
-    classic::wire_refresh(&runtime, &controller);
-    if let Ok(mut ctrl) = controller.lock() {
-        ctrl.self_weak = Some(Arc::downgrade(&controller));
-    }
-
-    let rt_q = Arc::clone(&runtime);
-    let ctrl_q = Arc::clone(&controller);
-    let on_query_or_category_change_sync = Arc::new(move |query: &str, cat: AppsLauncherCategory| {
-        if let Ok(mut ctrl) = ctrl_q.lock() {
-            ctrl.apply_query_or_category_sync(query, cat, &rt_q)
-        } else {
-            Vec::new()
-        }
-    });
-
-    let rt_launch = Arc::clone(&runtime);
-    let ctrl_launch = Arc::clone(&controller);
-    let on_launch_app = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_launch.lock() {
-            ctrl.launch_app_by_id(app_id, &rt_launch);
-        }
-    });
-
-    let rt_pin = Arc::clone(&runtime);
-    let ctrl_pin = Arc::clone(&controller);
-    let on_toggle_pin_app = Arc::new(move |app_id: &str, should_pin: bool| {
-        if let Ok(ctrl) = ctrl_pin.lock() {
-            ctrl.toggle_pin_app(app_id, should_pin, &rt_pin);
-        }
-    });
-
-    let rt_dismiss = Arc::clone(&runtime);
-    let ctrl_dismiss = Arc::clone(&controller);
-    let on_dismiss = Arc::new(move || {
-        if let Ok(mut ctrl) = ctrl_dismiss.lock() {
-            ctrl.close(&rt_dismiss);
-        }
-    });
-
-    let visible_start = controller
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .visible_start_handle();
-    let on_visible_range_change = Arc::new(move |first_idx: usize| {
-        visible_start.store(first_idx, Ordering::Relaxed);
-    });
-
-    let rt_folder = Arc::clone(&runtime);
-    let ctrl_folder = Arc::clone(&controller);
-    let on_open_in_folder = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_folder.lock() {
-            ctrl.open_app_in_folder(app_id, &rt_folder);
-        }
-    });
-
-    let rt_rename = Arc::clone(&runtime);
-    let ctrl_rename = Arc::clone(&controller);
-    let on_rename_app = Arc::new(move |app_id: &str, new_name: &str| {
-        if let Ok(mut ctrl) = ctrl_rename.lock() {
-            ctrl.rename_app(app_id, new_name, &rt_rename);
-        }
-    });
-
-    let rt_remove = Arc::clone(&runtime);
-    let ctrl_remove = Arc::clone(&controller);
-    let on_remove_app = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_remove.lock() {
-            ctrl.remove_app_from_launcher(app_id, &rt_remove);
-        }
-    });
-
-    let rt_props = Arc::clone(&runtime);
-    let ctrl_props = Arc::clone(&controller);
-    let on_show_properties = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_props.lock() {
-            ctrl.show_app_properties(app_id, &rt_props);
-        }
-    });
-
-    let rt_uninstall = Arc::clone(&runtime);
-    let ctrl_uninstall = Arc::clone(&controller);
-    let on_uninstall_app = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_uninstall.lock() {
-            ctrl.uninstall_app(app_id, &rt_uninstall);
-        }
-    });
-
-    let rt_toolbar = Arc::clone(&runtime);
-    let ctrl_toolbar = Arc::clone(&controller);
-    let on_toolbar_action = Arc::new(move |action: shell_ui::LauncherToolbarAction| {
-        if let Ok(mut ctrl) = ctrl_toolbar.lock() {
-            ctrl.handle_toolbar_action(action, &rt_toolbar);
-        }
-    });
-
-    AppsLauncherCallbacks {
-        on_query_or_category_change: None,
-        on_query_or_category_change_sync: Some(on_query_or_category_change_sync),
-        on_launch_app: Some(on_launch_app),
-        on_toggle_pin_app: Some(on_toggle_pin_app),
-        on_open_in_folder: Some(on_open_in_folder),
-        on_rename_app: Some(on_rename_app),
-        on_remove_app: Some(on_remove_app),
-        on_show_properties: Some(on_show_properties),
-        on_uninstall_app: Some(on_uninstall_app),
-        on_toolbar_action: Some(on_toolbar_action),
-        on_dismiss: Some(on_dismiss),
-        on_visible_range_change: Some(on_visible_range_change),
+        self.closing_anim = true;
+        runtime.update_apps_launcher(|state| {
+            let _ = state.begin_close_animation();
+        });
+        runtime.wake_apps_launcher_window();
     }
 }

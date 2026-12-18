@@ -273,6 +273,11 @@ impl ShellRuntime {
                 tx.set_font_families(font, "Consolas");
             });
         }
+        if let Some(handle) = std::sync::OnceLock::get(&self.onboarding_window) {
+            handle.update(move |_, tx| {
+                tx.set_font_families(font, "Consolas");
+            });
+        }
         if let Some(handle) = self
             .core_flags
             .toast_banner_handle

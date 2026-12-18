@@ -232,7 +232,7 @@ pub(super) fn handle_move_size_start(st: &mut OrchestratorState, hwnd: isize) {
     st.pending_post_drag_wgc_hwnd = None;
     let mut hid_flight = false;
     for fw in st.overlays.flights.values_mut() {
-        hid_flight |= fw.hide();
+        hid_flight |= fw.hide(&st.gpu);
     }
     if hid_flight {
         st.gpu.commit_dcomp();

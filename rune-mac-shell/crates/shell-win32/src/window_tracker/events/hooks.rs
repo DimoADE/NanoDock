@@ -556,6 +556,8 @@ unsafe fn win_event_proc_inner(event: u32, hwnd: HWND) {
     }
     if !own_process && event == EVENT_OBJECT_CREATE {
         crate::folder_handler::on_created(hwnd, pid);
+    } else if !own_process && event == EVENT_OBJECT_SHOW {
+        crate::folder_handler::on_shown(hwnd, pid);
     }
     if !own_process
         && matches!(

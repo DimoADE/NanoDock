@@ -2,18 +2,19 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use windows::Graphics::{Capture::GraphicsCaptureItem, SizeInt32};
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumChildWindows, FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE, GetClassNameW,
+    GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{BOOL, PCWSTR, w};
 
 use super::super::frame::query_window_raw_and_extended_rects;
 use super::Target;
@@ -23,6 +24,8 @@ use super::crop::{crop_rect, effective_lens};
 /// frame stops a few pixels shy of the outer pill edge stay eligible and are smoothly clamped.
 const LENS_EDGE_TOLERANCE_PX: i32 = 4;
 const MAX_ZORDER_WALK_STEPS: usize = 4096;
+/// Upper bound on trailing desktop sibling hops when checking for classic Win10/23H2 split `WorkerW` hosts.
+const MAX_DESKTOP_SIBLING_SCAN_STEPS: usize = 64;
 /// Upper bound on concurrent WGC window layers in a multi-window composite behind the Dock.
 const MAX_COMPOSITE_WINDOWS: usize = 4;
 /// `LWA_ALPHA` threshold at or below which a layered window is treated as visually transparent
@@ -146,6 +149,154 @@ fn is_desktop_wallpaper_class(class_name: &str) -> bool {
     matches!(class_name, "Progman" | "WorkerW")
 }
 
+/// Pure predicate identifying a visible third-party live wallpaper child window hosted inside
+/// `Progman` or `WorkerW` (e.g. Wallpaper Engine `WPEDesktopDX11Window`, Lively Wallpaper,
+/// Sucrose) that overlaps `lens`.
+///
+/// Native Explorer desktop windows (`SHELLDLL_DefView`, `SysListView32`, `WorkerW`, etc.) share
+/// `desktop_pid` and are ignored; NanoDock's own windows share `self_pid` and are also ignored.
+pub(super) fn is_live_wallpaper_child_candidate(
+    child_pid: u32,
+    desktop_pid: u32,
+    self_pid: u32,
+    class_name: &str,
+    rect: RECT,
+    lens: [i32; 4],
+) -> bool {
+    if child_pid == 0 || child_pid == desktop_pid || child_pid == self_pid {
+        return false;
+    }
+    if is_non_occluding_transient_class(class_name) || is_desktop_wallpaper_class(class_name) {
+        return false;
+    }
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return false;
+    }
+    rect_intersects_lens(rect, lens)
+}
+
+struct LiveWallpaperProbeCtx {
+    desktop_pid: u32,
+    self_pid: u32,
+    lens: [i32; 4],
+    found: bool,
+}
+
+unsafe extern "system" fn enum_live_wallpaper_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *(lparam.0 as *mut LiveWallpaperProbeCtx) };
+        if ctx.found {
+            return BOOL(0);
+        }
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let mut child_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut child_pid)) };
+        if child_pid == 0 || child_pid == ctx.desktop_pid || child_pid == ctx.self_pid {
+            return BOOL(1);
+        }
+        if is_dwm_cloaked(hwnd) {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return BOOL(1);
+        }
+        let class_name = read_class_name(hwnd);
+        if is_live_wallpaper_child_candidate(
+            child_pid,
+            ctx.desktop_pid,
+            ctx.self_pid,
+            &class_name,
+            rect,
+            ctx.lens,
+        ) {
+            ctx.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }))
+    .unwrap_or(BOOL(0))
+}
+
+fn desktop_host_has_live_wallpaper_child(host: HWND, lens: [i32; 4], self_pid: u32) -> bool {
+    if host.0.is_null() || !unsafe { IsWindowVisible(host) }.as_bool() {
+        return false;
+    }
+    let mut desktop_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(host, Some(&mut desktop_pid)) };
+    if desktop_pid == 0 {
+        return false;
+    }
+    let mut ctx = LiveWallpaperProbeCtx {
+        desktop_pid,
+        self_pid,
+        lens,
+        found: false,
+    };
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(host),
+            Some(enum_live_wallpaper_child_proc),
+            LPARAM((&mut ctx as *mut LiveWallpaperProbeCtx) as isize),
+        )
+    };
+    ctx.found
+}
+
+/// Detects whether a third-party live wallpaper engine (Wallpaper Engine, Lively, Sucrose, etc.)
+/// is actively rendering behind `lens` under either:
+/// - Windows 11 24H2+ `Progman -> WorkerW (WS_CHILD) -> WPEDesktopDX11Window`, or
+/// - Windows 10 / 11 23H2 split top-level `WorkerW` behind the `SHELLDLL_DefView` `WorkerW`.
+///
+/// Static `IDesktopWallpaper` reads the hidden native Windows wallpaper file and cannot see these
+/// cross-process `WS_CHILD | WS_EX_NOREDIRECTIONBITMAP` swapchains (which WGC `CreateForWindow`
+/// also rejects with `E_INVALIDARG`). Returning `true` lets the Dock/Overlay yield to Windows
+/// DirectComposition `HostBackdropController`, compositing the real live wallpaper at native VSync
+/// while keeping `allow_screenshots = true` and zero desktop icon flicker.
+fn detect_live_wallpaper_for_lens(
+    encountered_desktop: Option<isize>,
+    progman: Option<isize>,
+    lens: [i32; 4],
+    self_pid: u32,
+) -> bool {
+    let mut hosts: Vec<isize> = Vec::with_capacity(4);
+    let push_unique = |list: &mut Vec<isize>, raw: isize| {
+        if raw != 0 && !list.contains(&raw) {
+            list.push(raw);
+        }
+    };
+    if let Some(first) = encountered_desktop {
+        push_unique(&mut hosts, first);
+        // Walk trailing siblings at the bottom of Z-order to catch Win10/23H2 split `WorkerW`
+        // placed behind the `SHELLDLL_DefView` `WorkerW`.
+        let mut cursor = HWND(first as *mut c_void);
+        for _ in 0..MAX_DESKTOP_SIBLING_SCAN_STEPS {
+            let Ok(next) = (unsafe { GetWindow(cursor, GW_HWNDNEXT) }) else {
+                break;
+            };
+            cursor = next;
+            if cursor.0.is_null() {
+                break;
+            }
+            if !unsafe { IsWindowVisible(cursor) }.as_bool() {
+                continue;
+            }
+            let cls = read_class_name(cursor);
+            if is_desktop_wallpaper_class(&cls) {
+                push_unique(&mut hosts, cursor.0 as isize);
+            }
+        }
+    }
+    if let Some(pm) = progman {
+        push_unique(&mut hosts, pm);
+    }
+    hosts
+        .into_iter()
+        .any(|raw| desktop_host_has_live_wallpaper_child(HWND(raw as *mut c_void), lens, self_pid))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ZOrderCandidate {
     hwnd: isize,
@@ -157,6 +308,7 @@ fn plan_zorder_scene(
     lens: [i32; 4],
     candidates_front_to_back: &[ZOrderCandidate],
     fallback_desktop: Option<isize>,
+    live_wallpaper_visible: bool,
 ) -> Option<Source> {
     let mut front_to_back_windows: Vec<isize> = Vec::new();
     let mut desktop_hwnd: Option<isize> = None;
@@ -192,6 +344,13 @@ fn plan_zorder_scene(
     let wallpaper = if covered_by_base {
         None
     } else {
+        if live_wallpaper_visible {
+            // Desktop background is exposed behind `lens` and owned by a live wallpaper engine
+            // (e.g. Wallpaper Engine). Yield to DirectComposition `HostBackdropController` so
+            // DWM composites the real animated wallpaper (plus any partial windows) instead of
+            // overwriting it with the hidden native Windows static wallpaper file.
+            return None;
+        }
         desktop_hwnd.or(fallback_desktop)
     };
     if wallpaper.is_none() && front_to_back_windows.is_empty() {
@@ -268,7 +427,14 @@ impl Source {
                 break;
             }
         }
-        plan_zorder_scene(lens, &candidates, find_progman_hwnd())
+        let covered_by_app = candidates
+            .iter()
+            .any(|c| !c.is_desktop && covers_lens(c.visible, lens));
+        let encountered_desktop = candidates.iter().find(|c| c.is_desktop).map(|c| c.hwnd);
+        let progman = find_progman_hwnd();
+        let live_wallpaper_visible = !covered_by_app
+            && detect_live_wallpaper_for_lens(encountered_desktop, progman, lens, self_pid);
+        plan_zorder_scene(lens, &candidates, progman, live_wallpaper_visible)
     }
 
     pub(super) fn open(&self, target: Target) -> Result<OpenedSource, String> {
@@ -367,7 +533,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_zorder_scene(lens, &candidates, Some(99)),
+            plan_zorder_scene(lens, &candidates, Some(99), false),
             Some(Source::Window { hwnd: 20 })
         );
 
@@ -385,7 +551,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_zorder_scene(lens, &partial_over_browser, Some(99)),
+            plan_zorder_scene(lens, &partial_over_browser, Some(99), false),
             Some(Source::Composite {
                 wallpaper: None,
                 windows: vec![20, 10],
@@ -411,7 +577,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_zorder_scene(lens, &split_screen, Some(99)),
+            plan_zorder_scene(lens, &split_screen, Some(99), false),
             Some(Source::Composite {
                 wallpaper: Some(99),
                 windows: vec![12, 11],
@@ -432,12 +598,46 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_zorder_scene(lens, &desktop_only, Some(99)),
+            plan_zorder_scene(lens, &desktop_only, Some(99), false),
             Some(Source::Composite {
                 wallpaper: Some(99),
                 windows: vec![],
             })
         );
+
+        // 5. Live wallpaper engine active behind exposed desktop (pure or split) -> yield to DWM
+        //    HostBackdrop (`None`), while maximized/covering apps still keep WGC refraction!
+        assert_eq!(plan_zorder_scene(lens, &desktop_only, Some(99), true), None);
+        assert_eq!(plan_zorder_scene(lens, &split_screen, Some(99), true), None);
+        assert_eq!(
+            plan_zorder_scene(lens, &candidates, Some(99), true),
+            Some(Source::Window { hwnd: 20 })
+        );
+        assert_eq!(
+            plan_zorder_scene(lens, &partial_over_browser, Some(99), true),
+            Some(Source::Composite {
+                wallpaper: None,
+                windows: vec![20, 10],
+            })
+        );
+    }
+
+    #[test]
+    fn live_wallpaper_child_candidate_filters_explorer_self_and_offscreen_windows() {
+        let lens = [720, 2040, 3120, 2152];
+        let (exp, me, wpe) = (9464, 6052, 10068);
+        let full = rc(0, 0, 3840, 2160);
+        let cases = [
+            (wpe, "WPEDesktopDX11Window", full, true),
+            (exp, "SHELLDLL_DefView", full, false),
+            (exp, "WorkerW", full, false),
+            (me, "RuneWindow", full, false),
+            (wpe, "Default IME", full, false),
+            (wpe, "WPEDesktopDX11Window", rc(-1920, 0, 0, 1080), false),
+        ];
+        for (pid, cls, rect, expected) in cases {
+            assert_eq!(is_live_wallpaper_child_candidate(pid, exp, me, cls, rect, lens), expected);
+        }
     }
 
     #[test]

@@ -704,7 +704,7 @@ fn run_t4_orchestrator(
         reveal_incoming_group_atomically(&lingering, None, &mut st.cloaks, st.wal.as_ref());
     }
     st.proc_watch.clear_all();
-    if st.overlays.hide_all() {
+    if st.overlays.hide_all(&st.gpu) {
         st.gpu.commit_dcomp();
     }
     st.wgc.close_all();
@@ -792,7 +792,11 @@ fn run_t4_event_loop(st: &mut OrchestratorState) {
         {
             prune_dead_windows(st);
         }
-        let dt = now.saturating_duration_since(last_tick).as_secs_f32().clamp(0.001, 0.064);
+        let dt = if animating {
+            now.saturating_duration_since(last_tick).as_secs_f32().clamp(0.001, 0.064)
+        } else {
+            0.001
+        };
         last_tick = now;
 
         drain_pending_cloaks_after_frame0(st, now);

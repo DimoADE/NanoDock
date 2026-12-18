@@ -12,7 +12,8 @@ use shell_ui::UiLocale;
 use shell_ui::settings_window::{Change, Label, ShortcutStatus};
 use shell_win32::{
     ParsedShortcut, SHORTCUT_ACTION_COUNT, ShortcutAction, ShortcutSettings, ShortcutTrigger,
-    WinEHotkeyHook, allow_set_foreground_window_any, log_warn, parse_shortcut_chord,
+    WinEHotkeyHook, WinStartMenuHook, allow_set_foreground_window_any, get_cursor_pos_px, log_warn,
+    parse_shortcut_chord,
 };
 
 use crate::popovers::PopoverController;
@@ -120,6 +121,7 @@ pub struct ShortcutManager {
     lifecycle_lock: Mutex<()>,
     keyboard_guard: Mutex<Option<GlobalHotkeyGuard>>,
     win_e_guard: Mutex<Option<WinEHotkeyHook>>,
+    win_start_guard: Mutex<Option<WinStartMenuHook>>,
     _raw_mouse_sub: Option<RawMouseSubscription>,
     statuses: Mutex<[ShortcutStatus; SHORTCUT_ACTION_COUNT]>,
     radial_middle_chord: Arc<Mutex<Option<ParsedShortcut>>>,
@@ -202,6 +204,7 @@ impl ShortcutManager {
             lifecycle_lock: Mutex::new(()),
             keyboard_guard: Mutex::new(None),
             win_e_guard: Mutex::new(None),
+            win_start_guard: Mutex::new(None),
             _raw_mouse_sub: raw_sub,
             statuses: Mutex::new(empty_statuses()),
             radial_middle_chord,
@@ -244,6 +247,9 @@ impl ShortcutManager {
         if let Ok(mut win_e_slot) = self.win_e_guard.lock() {
             *win_e_slot = None;
         }
+        if let Ok(mut win_start_slot) = self.win_start_guard.lock() {
+            *win_start_slot = None;
+        }
     }
 
     pub fn statuses_snapshot(&self) -> [ShortcutStatus; SHORTCUT_ACTION_COUNT] {
@@ -278,6 +284,9 @@ impl ShortcutManager {
         }
         if let Ok(mut win_e_slot) = self.win_e_guard.lock() {
             *win_e_slot = None;
+        }
+        if let Ok(mut win_start_slot) = self.win_start_guard.lock() {
+            *win_start_slot = None;
         }
         if let Ok(mut mid_slot) = self.radial_middle_chord.lock() {
             *mid_slot = None;
@@ -355,6 +364,16 @@ impl ShortcutManager {
         if files_prefs.enabled && files_prefs.intercept_win_e && !runtime.is_headless {
             self.install_win_e_hook();
         }
+        let intercept_win_start = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .intercept_win_start_menu;
+        if intercept_win_start && !runtime.is_headless {
+            self.install_win_start_menu_hook();
+        }
 
         if let Ok(mut slot) = self.statuses.lock() {
             *slot = statuses;
@@ -385,6 +404,33 @@ impl ShortcutManager {
             }
             Err(err) => {
                 log_warn(format!("[shell-app] WinEHotkeyHook::install failed: {err}"));
+            }
+        }
+    }
+
+    fn install_win_start_menu_hook(&self) {
+        let rt_w = Weak::clone(&self.runtime);
+        let rec_slot = Arc::clone(&self.recording_action);
+        match WinStartMenuHook::install(Arc::new(move || {
+            if rec_slot.load(Ordering::Acquire) != RECORDING_NONE {
+                return;
+            }
+            if let Some(rt) = rt_w.upgrade() {
+                allow_set_foreground_window_any();
+                let topology = rt.current_monitor_topology();
+                let monitor = get_cursor_pos_px()
+                    .and_then(|(cx, cy)| topology.monitor_at_point(cx, cy))
+                    .map(|m| m.metrics);
+                rt.toggle_start_menu(monitor);
+            }
+        })) {
+            Ok(hook) => {
+                if let Ok(mut slot) = self.win_start_guard.lock() {
+                    *slot = Some(hook);
+                }
+            }
+            Err(err) => {
+                log_warn(format!("[shell-app] WinStartMenuHook::install failed: {err}"));
             }
         }
     }

@@ -21,7 +21,20 @@ const TICKS_PER_SEC: i64 = 10_000_000;
 #[inline]
 pub const fn filetime_to_epoch_secs(low: u32, high: u32) -> i64 {
     let ticks = (((high as u64) << 32) | (low as u64)) as i64;
+    filetime_100ns_to_epoch_secs(ticks)
+}
+
+/// Converts raw Win32 `FILETIME` 100-nanosecond ticks (`i64`) to Unix epoch seconds.
+#[inline]
+pub const fn filetime_100ns_to_epoch_secs(ticks: i64) -> i64 {
     (ticks - WINDOWS_TO_UNIX_EPOCH_100NS) / TICKS_PER_SEC
+}
+
+/// Converts raw Win32 `FILETIME` 100-nanosecond ticks (`u64`, e.g. `MetadataExt::last_write_time`)
+/// to Unix epoch seconds.
+#[inline]
+pub const fn filetime_u64_to_epoch_secs(ticks: u64) -> i64 {
+    filetime_100ns_to_epoch_secs(ticks as i64)
 }
 
 /// Queries file size and modified UTC epoch seconds for a single path using `GetFileAttributesExW`.

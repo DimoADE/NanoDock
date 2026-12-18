@@ -27,7 +27,13 @@ pub struct NanoSearchState {
     pub use_regex: bool,
     pub sort_by: NanoSearchSortColumn,
     pub sort_asc: bool,
+    /// True once the user explicitly clicks a column header to override automatic sort selection.
+    pub user_sort_override: bool,
     pub rows: Vec<NanoSearchRowItem>,
+    /// Incremented whenever a fresh query replaces `rows` (unchanged when appending lazy pages).
+    pub rows_version: u64,
+    /// True while a lazy-loaded next page is in flight.
+    pub loading_more: bool,
     pub selected_index: Option<usize>,
     pub scroll_offset: f32,
     pub total_matched: usize,
@@ -63,9 +69,12 @@ impl Default for NanoSearchState {
             match_case: false,
             match_path: false,
             use_regex: false,
-            sort_by: NanoSearchSortColumn::Relevance,
+            sort_by: NanoSearchSortColumn::Modified,
             sort_asc: false,
+            user_sort_override: false,
             rows: Vec::new(),
+            rows_version: 0,
+            loading_more: false,
             selected_index: None,
             scroll_offset: 0.0,
             total_matched: 0,
@@ -99,13 +108,30 @@ impl NanoSearchState {
         let next = value.into();
         self.query = next.clone();
         self.query_edit.replace_text(next);
+        self.sync_default_sort_for_query();
     }
 
     /// Clears the current search query and resets selection to the top.
     pub fn clear_query(&mut self) {
         self.query.clear();
         self.query_edit.clear();
+        self.sync_default_sort_for_query();
         self.selected_index = if self.rows.is_empty() { None } else { Some(0) };
+    }
+
+    /// Synchronizes default sort column when the user has not manually overridden sorting:
+    /// empty query sorts by modified time descending; active search sorts by relevance descending.
+    pub fn sync_default_sort_for_query(&mut self) {
+        if self.user_sort_override {
+            return;
+        }
+        if self.query.trim().is_empty() {
+            self.sort_by = NanoSearchSortColumn::Modified;
+            self.sort_asc = false;
+        } else {
+            self.sort_by = NanoSearchSortColumn::Relevance;
+            self.sort_asc = false;
+        }
     }
 
     /// Appends a syntax recipe snippet into the query string separated by a space when non-empty.
@@ -169,6 +195,7 @@ impl NanoSearchState {
 
     /// Toggles sorting on `column`, flipping direction if already active.
     pub fn toggle_sort(&mut self, column: NanoSearchSortColumn) {
+        self.user_sort_override = true;
         if self.sort_by == column {
             self.sort_asc = !self.sort_asc;
         } else {

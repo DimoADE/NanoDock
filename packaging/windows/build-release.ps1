@@ -235,6 +235,24 @@ foreach ($doc in @("README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE")) {
     Copy-Item -Path $docSrc -Destination $stageDir -Force
 }
 
+$onboardingAssetDir = Join-Path $stageDir "assets\onboarding"
+New-Item -ItemType Directory -Force -Path $onboardingAssetDir | Out-Null
+$srcImagesDir = Join-Path $RepoRoot "src\images"
+foreach ($imgName in @(
+    "demo-dock-menubar.webp",
+    "demo-launchpad.webp",
+    "NanoShot_20261218_171332.png",
+    "all.png",
+    "NanoShot.png",
+    "NanoArchive.png",
+    "NanoAppManager.png"
+)) {
+    $imgSrc = Join-Path $srcImagesDir $imgName
+    if (Test-Path $imgSrc) {
+        Copy-Item -Path $imgSrc -Destination $onboardingAssetDir -Force
+    }
+}
+
 $versionedZip = Join-Path $absOutputDir "NanoDock-$safeLabel-x64-portable.zip"
 $latestZip = Join-Path $absOutputDir "NanoDock-x64-portable.zip"
 Compress-Archive -Path "$stageDir\*" -DestinationPath $versionedZip -CompressionLevel Optimal
@@ -277,9 +295,11 @@ $artifactsToHash.Add($latestZip)
 Remove-Item -Recurse -Force $stageDir
 
 $sumsPath = Join-Path $absOutputDir "SHA256SUMS.txt"
+$artifactHashes = @{}
 $sumLines = $artifactsToHash | ForEach-Object {
     $hash = (Get-FileHash -Path $_ -Algorithm SHA256).Hash.ToLowerInvariant()
     $name = [System.IO.Path]::GetFileName($_)
+    $artifactHashes[$name] = $hash
     "$hash  $name"
 }
 Set-Content -Path $sumsPath -Value $sumLines -Encoding ascii
@@ -314,6 +334,49 @@ if ([string]::IsNullOrWhiteSpace($notesBody)) {
     $notesBody = "NanoDock $safeLabel release build for Windows 11 x64.`n`nSee [CHANGELOG.md](CHANGELOG.md) for detailed release notes."
 }
 Set-Content -Path $notesPath -Value $notesBody -Encoding utf8
+
+# Generate machine-readable auto-update manifest (dist/latest.json) for NanoDock built-in updater.
+$repoSlug = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_REPOSITORY)) {
+    $env:GITHUB_REPOSITORY
+} else {
+    "DimoADE/NanoDock"
+}
+$releaseBaseUrl = "https://github.com/$repoSlug/releases/download/$safeLabel"
+$portableName = [System.IO.Path]::GetFileName($versionedZip)
+$portableObj = [ordered]@{
+    filename        = $portableName
+    latest_filename = "NanoDock-x64-portable.zip"
+    url             = "$releaseBaseUrl/$portableName"
+    sha256          = $artifactHashes[$portableName]
+    size_bytes      = (Get-Item -Path $versionedZip).Length
+}
+
+$installerObj = $null
+if (-not $PortableOnly -and $versionedSetup -and (Test-Path $versionedSetup)) {
+    $setupName = [System.IO.Path]::GetFileName($versionedSetup)
+    $installerObj = [ordered]@{
+        filename        = $setupName
+        latest_filename = "NanoDock-x64-Setup.exe"
+        url             = "$releaseBaseUrl/$setupName"
+        sha256          = $artifactHashes[$setupName]
+        size_bytes      = (Get-Item -Path $versionedSetup).Length
+    }
+}
+
+$manifestObj = [ordered]@{
+    schema_version = 1
+    version        = $numericVersion
+    tag            = $safeLabel
+    published_at   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    release_url    = "https://github.com/$repoSlug/releases/tag/$safeLabel"
+    notes          = $notesBody
+    installer      = $installerObj
+    portable       = $portableObj
+}
+$manifestPath = Join-Path $absOutputDir "latest.json"
+$manifestJson = $manifestObj | ConvertTo-Json -Depth 5
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", $utf8NoBom)
 
 Write-Host ""
 Write-Host "=== NanoDock Release Artifacts Ready ===" -ForegroundColor Green

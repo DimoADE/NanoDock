@@ -10,12 +10,14 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use parking_lot::RwLock;
 
-use crate::index::volume_index::{PARENT_ROOT, VolumeIndex, node_attr};
+use crate::index::volume_index::{
+    PARENT_ROOT, UNKNOWN_MODIFIED_SECS, UNKNOWN_SIZE_BYTES, VolumeIndex, node_attr,
+};
 use crate::snapshot::crc32::crc32_ieee;
 use crate::usn::types::{Fid, VolumeFsKind};
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"NSIDX02\0";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 pub const SNAPSHOT_HEADER_BYTES: usize = 64;
 const FLAG_DEFLATE: u32 = 1;
 const MAX_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
@@ -133,6 +135,11 @@ fn encode_volume(out: &mut impl Write, vol: &PublishedVolume) -> io::Result<()> 
         out.write_all(&fid.raw().to_le_bytes())?;
         out.write_all(&parent.to_le_bytes())?;
         out.write_all(&vol.attr_bits[i].to_le_bytes())?;
+        out.write_all(&vol.node_usn_of(id).to_le_bytes())?;
+        let modified_secs = vol.modified_epoch_of(id).unwrap_or(UNKNOWN_MODIFIED_SECS);
+        let size_bytes = vol.size_bytes_of(id).unwrap_or(UNKNOWN_SIZE_BYTES);
+        out.write_all(&modified_secs.to_le_bytes())?;
+        out.write_all(&size_bytes.to_le_bytes())?;
         write_str(out, vol.name_of(id))?;
         write_str(out, vol.pinyin_of(id).unwrap_or_default())?;
     }
@@ -200,8 +207,8 @@ fn decode_volume(r: &mut io::Take<impl Read>) -> Option<VolumeIndex> {
     vol.usn_journal_id = u64::from_le_bytes(read_array(r)?);
     vol.last_usn = i64::from_le_bytes(read_array(r)?);
     let count = u32::from_le_bytes(read_array(r)?);
-    // Every row has at least 16 + 4 + 2 + 2 + 2 bytes.
-    if u64::from(count) * 26 > r.limit() {
+    // Every row has at least 16 + 4 + 2 + 8 + 8 + 8 + 2 + 2 = 50 bytes.
+    if u64::from(count) * 50 > r.limit() {
         return None;
     }
     vol.reserve((count as usize).min(16_000_000));
@@ -209,6 +216,9 @@ fn decode_volume(r: &mut io::Take<impl Read>) -> Option<VolumeIndex> {
         let fid = Fid(u128::from_le_bytes(read_array(r)?));
         let parent = u32::from_le_bytes(read_array(r)?);
         let bits = u16::from_le_bytes(read_array(r)?);
+        let node_usn = i64::from_le_bytes(read_array(r)?);
+        let modified_secs = i64::from_le_bytes(read_array(r)?);
+        let size_bytes = u64::from_le_bytes(read_array(r)?);
         let text = read_str(r, &mut name)?;
         let initials = read_str(r, &mut py)?;
         if (parent != PARENT_ROOT && parent >= count)
@@ -217,7 +227,15 @@ fn decode_volume(r: &mut io::Take<impl Read>) -> Option<VolumeIndex> {
         {
             return None;
         }
-        vol.push_encoded(fid, parent, text, bits, Some(initials));
+        let id = vol.push_encoded(fid, parent, text, bits, Some(initials));
+        if node_usn != 0 {
+            vol.set_node_usn(id, node_usn);
+        }
+        if modified_secs != UNKNOWN_MODIFIED_SECS && size_bytes != UNKNOWN_SIZE_BYTES {
+            vol.set_node_known_meta(id, size_bytes, modified_secs);
+        } else if modified_secs != UNKNOWN_MODIFIED_SECS {
+            vol.set_node_modified_secs(id, modified_secs);
+        }
     }
     Some(vol)
 }

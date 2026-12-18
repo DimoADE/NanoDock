@@ -54,6 +54,10 @@ pub(crate) fn run_tier_a_loop(
         .take(64)
         .collect();
 
+    if filtered.is_empty() {
+        return Err("service returned no indexable volumes".to_string());
+    }
+
     let (mut active_vols, vol_ids) =
         sync_initial_volumes(&mut client, sink, cfg, &filtered, &exclude, cancel)?;
 
@@ -92,6 +96,9 @@ fn sync_initial_volumes(
 
     sink.set_scanning(true);
 
+    let mut pending_subscriptions: Vec<(String, u64, i64)> = Vec::new();
+    let mut last_enum_err: Option<String> = None;
+
     for info in filtered {
         if cancel.load(Ordering::Acquire) {
             sink.set_scanning(false);
@@ -114,28 +121,51 @@ fn sync_initial_volumes(
             active_vols.insert(guid_key, cached);
             pair
         } else {
-            let built = enumerate_volume_over_ipc(
+            match enumerate_volume_over_ipc(
                 client,
                 info,
                 vol_id,
                 exclude,
                 cfg.match_pinyin_initials,
                 cancel,
-            )?;
-            let pair = (built.usn_journal_id, built.last_usn);
-            active_vols.insert(guid_key, built);
-            pair
+            ) {
+                Ok(built) => {
+                    let pair = (built.usn_journal_id, built.last_usn);
+                    active_vols.insert(guid_key, built);
+                    pair
+                }
+                Err(err) => {
+                    if cancel.load(Ordering::Acquire) {
+                        sink.set_scanning(false);
+                        return Ok((active_vols, vol_ids));
+                    }
+                    last_enum_err = Some(err);
+                    continue;
+                }
+            }
         };
 
         if journal_id != 0 {
-            client
-                .send(&ClientFrame::SubscribeUsn {
-                    volume_guid: info.volume_guid.clone(),
-                    journal_id,
-                    start_usn,
-                })
-                .map_err(|e| format!("ipc subscribe: {e}"))?;
+            pending_subscriptions.push((info.volume_guid.clone(), journal_id, start_usn));
         }
+    }
+
+    if active_vols.is_empty() {
+        sink.set_scanning(false);
+        return Err(last_enum_err
+            .unwrap_or_else(|| "service enumerated zero indexable volumes".to_string()));
+    }
+
+    // Subscribe to live USN deltas only after all initial MFT enumerations finish so
+    // `UsnBatch` frames never interleave with `MftChunk` responses and get discarded.
+    for (volume_guid, journal_id, start_usn) in pending_subscriptions {
+        client
+            .send(&ClientFrame::SubscribeUsn {
+                volume_guid,
+                journal_id,
+                start_usn,
+            })
+            .map_err(|e| format!("ipc subscribe: {e}"))?;
     }
 
     publish_all(sink, &active_vols);
@@ -170,6 +200,7 @@ fn stream_live_usn_events(
                             fid: r.fid,
                             parent_fid: r.parent_fid,
                             usn: r.usn,
+                            timestamp_100ns: r.timestamp_100ns,
                             reason: r.reason,
                             file_attributes: r.file_attributes,
                             name: r.name,
@@ -279,13 +310,16 @@ fn enumerate_volume_over_ipc(
                 }
                 for rec in records {
                     let py = compute_pinyin_opt(&rec.name, match_pinyin);
-                    vol.push_bulk_record(
+                    let id = vol.push_bulk_record(
                         rec.fid,
                         rec.parent_fid,
                         &rec.name,
                         rec.file_attributes,
                         py.as_deref(),
                     );
+                    if rec.usn > 0 {
+                        vol.set_node_usn(id, rec.usn);
+                    }
                 }
             }
             Ok(ServerFrame::MftDone {

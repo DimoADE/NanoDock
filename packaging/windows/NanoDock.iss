@@ -107,6 +107,7 @@ Source: "{#MyStageDir}\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\archive-*.ico"; DestDir: "{app}\icons"; Flags: ignoreversion
+Source: "{#MyStageDir}\assets\onboarding\*"; DestDir: "{app}\assets\onboarding"; Flags: ignoreversion skipifsourcedoesntexist
 
 [InstallDelete]
 ; Remove legacy sibling tray_tap.dll from older installs so NanoDock.exe always loads its up-to-date embedded DLL.
@@ -131,6 +132,7 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--archive-register-assoc"; Tasks
 Filename: "{sys}\sc.exe"; Parameters: "create NanoSearchService binPath= ""\""{app}\nanosearch-svc.exe\"""" start= auto DisplayName= ""NanoDock NanoSearch NTFS Index Service"""; Tasks: nanosearchsvc; Check: IsAdminInstallMode; Flags: runhidden
 Filename: "{sys}\sc.exe"; Parameters: "start NanoSearchService"; Tasks: nanosearchsvc; Check: IsAdminInstallMode; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall; Check: ShouldRelaunchAfterAutoUpdate
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--restore-archive-assoc"; Flags: runhidden skipifdoesntexist; RunOnceId: "RestoreArchiveAssocBeforeUninstall"
@@ -194,6 +196,11 @@ end;
 function ShouldInstallNanoSearchSvc(): Boolean;
 begin
   Result := not SkipNanoSearchSvcInstall;
+end;
+
+function ShouldRelaunchAfterAutoUpdate(): Boolean;
+begin
+  Result := WizardSilent and (CompareText(ExpandConstant('{param:AUTOUPDATE|0}'), '1') = 0);
 end;
 
 procedure PrepareNanoSearchServiceForUpgrade();

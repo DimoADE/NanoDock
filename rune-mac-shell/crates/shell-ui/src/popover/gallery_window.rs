@@ -493,9 +493,10 @@ impl Gallery {
         let total_rows = options.len().div_ceil(2);
         let scroll_y = f32::from_bits(self.library_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
         let grid_viewport_h = (body_h - 62.).max(LIBRARY_ROW_STRIDE);
+        const GALLERY_PRELOAD_OVERSCAN_ROWS: usize = 10;
         let slice = compute_virtual_slice(
             VirtualViewportSpec::new(total_rows, LIBRARY_ROW_STRIDE, scroll_y, grid_viewport_h)
-                .with_overscan(3),
+                .with_overscan(GALLERY_PRELOAD_OVERSCAN_ROWS),
         );
         // Keep bottom padding inside the measured scroll content so the final row never clips.
         let mut grid_inner = col().w_full().gap(GAP).pb(20.);
@@ -555,7 +556,7 @@ impl Gallery {
                 let cur_y = f32::from_bits(st.library_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
                 let next = compute_virtual_slice(
                     VirtualViewportSpec::new(total_rows, LIBRARY_ROW_STRIDE, cur_y, grid_viewport_h)
-                        .with_overscan(3),
+                        .with_overscan(GALLERY_PRELOAD_OVERSCAN_ROWS),
                 );
                 let next_win = (next.start, next.end);
                 if next_win != rendered_rows {

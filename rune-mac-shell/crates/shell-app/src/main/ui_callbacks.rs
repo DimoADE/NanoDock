@@ -79,7 +79,7 @@ pub(super) fn wire_all_ui_callbacks(
     tray_hover_session
 }
 
-fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &ShellHostBundle) {
+fn wire_launcher_and_start_menu_toggles(surface: &ShellSurfaceApps, hosts: &ShellHostBundle) {
     let runtime = &surface.runtime;
     runtime.set_apps_launcher_handle(surface.apps_launcher_handle.clone());
     let rt_apps_toggle = Arc::downgrade(runtime);
@@ -106,6 +106,34 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
             }
         });
     }));
+
+    let rt_start_toggle = Arc::downgrade(runtime);
+    let start_toggle_ctrl = Arc::clone(&hosts.apps_launcher_controller);
+    let pop_start_toggle = Arc::clone(&hosts.popover_controller);
+    let sp_start_toggle = Arc::clone(&hosts.spotlight_controller);
+    runtime.set_start_menu_toggle(Arc::new(move |mon_opt| {
+        let Some(rt_live) = rt_start_toggle.upgrade() else {
+            return;
+        };
+        let rt_ui = Arc::clone(&rt_live);
+        let apps_ui = Arc::clone(&start_toggle_ctrl);
+        let pop_ui = Arc::clone(&pop_start_toggle);
+        let sp_ui = Arc::clone(&sp_start_toggle);
+        rt_live.update_apps_launcher(move |state| {
+            let spotlight_open = sp_ui.lock().is_ok_and(|sp| sp.is_open());
+            if spotlight_open {
+                SpotlightController::close_arc(&sp_ui, &rt_ui);
+            }
+            if let Ok(mut ctrl) = apps_ui.lock() {
+                ctrl.toggle_start_menu_with_state(state, mon_opt, &rt_ui, &pop_ui);
+            }
+        });
+    }));
+}
+
+fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &ShellHostBundle) {
+    let runtime = &surface.runtime;
+    wire_launcher_and_start_menu_toggles(surface, hosts);
 
     let rt_apps_close = Arc::downgrade(runtime);
     let apps_close_ctrl = Arc::clone(&hosts.apps_launcher_controller);

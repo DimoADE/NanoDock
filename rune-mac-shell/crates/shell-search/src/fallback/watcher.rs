@@ -14,6 +14,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::fallback::walk_scanner::{
     ensure_ancestor_chain, normalize_root_mount, path_to_synthetic_fid, strip_verbatim_prefix,
 };
+use crate::hydrate::worker::filetime_u64_to_epoch_secs;
 use crate::index::volume_index::{ExcludeFilter, PARENT_ROOT, VolumeIndex};
 use crate::query::pinyin::{extract_pinyin_initials_string, has_cjk_ideograph};
 
@@ -150,15 +151,20 @@ pub fn apply_fallback_path_event(
         None
     };
 
-    if let Some(existing) = vol.node_for_fid(fid) {
+    let local_id = if let Some(existing) = vol.node_for_fid(fid) {
         let safe_parent = if parent_id == existing {
             PARENT_ROOT
         } else {
             parent_id
         };
         vol.update_node_in_place(existing, safe_parent, &name, attrs, py.as_deref());
+        existing
     } else {
-        vol.push_resolved_record(fid, parent_id, &name, attrs, py.as_deref());
+        vol.push_resolved_record(fid, parent_id, &name, attrs, py.as_deref())
+    };
+    if let Some(m) = meta.as_ref() {
+        let mtime = filetime_u64_to_epoch_secs(m.last_write_time());
+        vol.set_node_known_meta(local_id, m.file_size(), mtime);
     }
 
     true

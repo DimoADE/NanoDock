@@ -542,7 +542,7 @@ pub fn build_toast_banner_callbacks(
     let rt_act = Arc::clone(&runtime);
     let ctrl_act = Arc::clone(&controller);
     let on_activate = Arc::new(move |id: u32| {
-        if rt_act.try_handle_shot_toast_click(id) {
+        if rt_act.try_handle_shot_toast_click(id) || rt_act.try_handle_updater_toast_click(id) {
             return;
         }
         if let Some(notif) = rt_act.lookup_wpn_notification(id) {

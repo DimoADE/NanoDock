@@ -258,6 +258,7 @@ Prebuilt binaries run on Windows 11 x64 (22H2–25H2) with a DirectX 12 GPU and 
   Extract anywhere and run `NanoDock.exe` (includes sibling `tray_tap.dll`, `README`, `CHANGELOG.md`, and `LICENSE`).
 - **Releases & Changelog**: [GitHub Releases](https://github.com/DimoADE/NanoDock/releases) | [CHANGELOG.md](CHANGELOG.md)
   Browse tagged builds (`NanoDock-vX.Y.Z-x64-*`) and verify checksums with `SHA256SUMS.txt`.
+- **Built-in Auto-Update & Reminders**: NanoDock checks GitHub Releases (`latest.json`) silently in the background and surfaces a native Liquid Glass update reminder toast whenever a newer version is available. Open **Settings → About → Software Update** to check manually, skip a version, or download and apply a **SHA-256-verified** silent upgrade with automatic relaunch (supports both Installer and Portable editions). Pushing a `v*` tag automatically runs the GitHub Actions CI/CD pipeline to test, package, publish `latest.json`, and create a GitHub Release.
 
 ### Quick Safety Notes
 

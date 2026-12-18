@@ -1,10 +1,13 @@
 // Real OS actions for Launchpad right-click icon menu & search-bar `⋮` toolbar menu.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use shell_ui::LauncherToolbarAction;
+use shell_ui::{
+    AppsLauncherCallbacks, AppsLauncherCategory, LauncherToolbarAction, StartMenuAction,
+};
 use shell_win32::dock_store::launchpad_layout::LauncherSortMode as StoreSortMode;
 use shell_win32::{
     AppCategory, SpotlightEntry, SpotlightItemKind, find_win32_uninstall_command, log_warn,
@@ -342,5 +345,236 @@ impl AppsLauncherController {
                 state.set_floating_layout(next_tiles, Some(next_edit));
             }
         });
+    }
+
+    /// Executes an action from the persistent Nano Start Menu footer or upward power menu.
+    pub fn handle_start_menu_action(
+        &mut self,
+        action: StartMenuAction,
+        runtime: &Arc<ShellRuntime>,
+    ) {
+        if action == StartMenuAction::OpenLaunchpad {
+            let mon = self.target_monitor;
+            self.close(runtime);
+            runtime.toggle_apps_launcher(mon);
+            return;
+        }
+        self.close(runtime);
+        match action {
+            StartMenuAction::OpenFiles => {
+                if runtime.files_preferences().enabled
+                    && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
+                {
+                    cb(None);
+                } else {
+                    crate::os_services::thread_pool::submit_mta(|| {
+                        if let Err(err) = shell_win32::open_file_explorer() {
+                            log_warn(format!("StartMenu open_file_explorer failed: {err}"));
+                        }
+                    });
+                }
+            }
+            StartMenuAction::OpenLaunchpad => unreachable!(),
+            StartMenuAction::OpenSystemSettings => {
+                crate::os_services::thread_pool::submit_mta(|| {
+                    if let Err(err) = shell_win32::open_system_settings() {
+                        log_warn(format!("StartMenu open_system_settings failed: {err}"));
+                    }
+                });
+            }
+            StartMenuAction::OpenNanoSettings => {
+                runtime.open_settings_page(3);
+            }
+            StartMenuAction::OpenAccountSettings => {
+                crate::os_services::thread_pool::submit_mta(|| {
+                    if let Err(err) = shell_win32::open_settings_uri("ms-settings:yourinfo") {
+                        log_warn(format!("StartMenu open account settings failed: {err}"));
+                    }
+                });
+            }
+            StartMenuAction::Lock => {
+                crate::os_services::thread_pool::submit_mta(|| {
+                    if let Err(err) = shell_win32::lock_workstation() {
+                        log_warn(format!("StartMenu lock_workstation failed: {err}"));
+                    }
+                });
+            }
+            StartMenuAction::Sleep => {
+                crate::os_services::thread_pool::submit_mta(|| {
+                    if let Err(err) = shell_win32::sleep_system() {
+                        log_warn(format!("StartMenu sleep_system failed: {err}"));
+                    }
+                });
+            }
+            StartMenuAction::Restart => {
+                crate::os_services::thread_pool::submit_mta(|| {
+                    if let Err(err) = shell_win32::restart_system() {
+                        log_warn(format!("StartMenu restart_system failed: {err}"));
+                    }
+                });
+            }
+            StartMenuAction::Shutdown => {
+                crate::os_services::thread_pool::submit_mta(|| {
+                    if let Err(err) = shell_win32::shutdown_system() {
+                        log_warn(format!("StartMenu shutdown_system failed: {err}"));
+                    }
+                });
+            }
+            StartMenuAction::SignOut => {
+                crate::os_services::thread_pool::submit_mta(|| {
+                    if let Err(err) = shell_win32::sign_out_user() {
+                        log_warn(format!("StartMenu sign_out_user failed: {err}"));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Builds [`AppsLauncherCallbacks`] routing search/category filtering, launch + recent tracking,
+/// live Pin/Unpin, Start Menu footer/power actions, and Escape dismissal into
+/// `AppsLauncherController` and `ShellRuntime`.
+pub fn build_apps_launcher_callbacks(
+    runtime: Arc<ShellRuntime>,
+    controller: Arc<Mutex<AppsLauncherController>>,
+) -> AppsLauncherCallbacks {
+    super::classic::wire_refresh(&runtime, &controller);
+    if let Ok(mut ctrl) = controller.lock() {
+        ctrl.self_weak = Some(Arc::downgrade(&controller));
+    }
+
+    let rt_q = Arc::clone(&runtime);
+    let ctrl_q = Arc::clone(&controller);
+    let on_query_or_category_change_sync = Arc::new(move |query: &str, cat: AppsLauncherCategory| {
+        if let Ok(mut ctrl) = ctrl_q.lock() {
+            ctrl.apply_query_or_category_sync(query, cat, &rt_q)
+        } else {
+            Vec::new()
+        }
+    });
+
+    let rt_launch = Arc::clone(&runtime);
+    let ctrl_launch = Arc::clone(&controller);
+    let on_launch_app = Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_launch.lock() {
+            ctrl.launch_app_by_id(app_id, &rt_launch);
+        }
+    });
+
+    let rt_pin = Arc::clone(&runtime);
+    let ctrl_pin = Arc::clone(&controller);
+    let on_toggle_pin_app = Arc::new(move |app_id: &str, should_pin: bool| {
+        if let Ok(ctrl) = ctrl_pin.lock() {
+            ctrl.toggle_pin_app(app_id, should_pin, &rt_pin);
+        }
+    });
+
+    let rt_dismiss = Arc::clone(&runtime);
+    let ctrl_dismiss = Arc::clone(&controller);
+    let on_dismiss = Arc::new(move || {
+        if let Ok(mut ctrl) = ctrl_dismiss.lock() {
+            ctrl.close(&rt_dismiss);
+        }
+    });
+
+    let visible_start = controller
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .visible_start_handle();
+    let on_visible_range_change = Arc::new(move |first_idx: usize| {
+        visible_start.store(first_idx, Ordering::Relaxed);
+    });
+
+    let rt_folder = Arc::clone(&runtime);
+    let ctrl_folder = Arc::clone(&controller);
+    let on_open_in_folder = Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_folder.lock() {
+            ctrl.open_app_in_folder(app_id, &rt_folder);
+        }
+    });
+
+    let rt_rename = Arc::clone(&runtime);
+    let ctrl_rename = Arc::clone(&controller);
+    let on_rename_app = Arc::new(move |app_id: &str, new_name: &str| {
+        if let Ok(mut ctrl) = ctrl_rename.lock() {
+            ctrl.rename_app(app_id, new_name, &rt_rename);
+        }
+    });
+
+    let rt_remove = Arc::clone(&runtime);
+    let ctrl_remove = Arc::clone(&controller);
+    let on_remove_app = Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_remove.lock() {
+            ctrl.remove_app_from_launcher(app_id, &rt_remove);
+        }
+    });
+
+    let rt_props = Arc::clone(&runtime);
+    let ctrl_props = Arc::clone(&controller);
+    let on_show_properties = Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_props.lock() {
+            ctrl.show_app_properties(app_id, &rt_props);
+        }
+    });
+
+    let rt_uninstall = Arc::clone(&runtime);
+    let ctrl_uninstall = Arc::clone(&controller);
+    let on_uninstall_app = Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_uninstall.lock() {
+            ctrl.uninstall_app(app_id, &rt_uninstall);
+        }
+    });
+
+    let rt_toolbar = Arc::clone(&runtime);
+    let ctrl_toolbar = Arc::clone(&controller);
+    let on_toolbar_action = Arc::new(move |action: LauncherToolbarAction| {
+        if let Ok(mut ctrl) = ctrl_toolbar.lock() {
+            ctrl.handle_toolbar_action(action, &rt_toolbar);
+        }
+    });
+
+    let rt_start = Arc::clone(&runtime);
+    let ctrl_start = Arc::clone(&controller);
+    let on_start_menu_action = Arc::new(move |action: StartMenuAction| {
+        if let Ok(mut ctrl) = ctrl_start.lock() {
+            ctrl.handle_start_menu_action(action, &rt_start);
+        }
+    });
+
+    let ctrl_progress = Arc::clone(&controller);
+    let on_open_progress = Arc::new(move |progress: f32| {
+        if let Ok(mut ctrl) = ctrl_progress.lock() {
+            ctrl.sync_backdrop_opacity(progress);
+        }
+    });
+
+    let rt_close_done = Arc::clone(&runtime);
+    let ctrl_close_done = Arc::clone(&controller);
+    let on_close_animation_complete = Arc::new(move || {
+        let rt_ui = Arc::clone(&rt_close_done);
+        let ctrl_ui = Arc::clone(&ctrl_close_done);
+        rt_close_done.update_apps_launcher(move |state| {
+            if let Ok(mut ctrl) = ctrl_ui.lock() {
+                ctrl.finish_close_animation(state, &rt_ui);
+            }
+        });
+    });
+
+    AppsLauncherCallbacks {
+        on_query_or_category_change: None,
+        on_query_or_category_change_sync: Some(on_query_or_category_change_sync),
+        on_launch_app: Some(on_launch_app),
+        on_toggle_pin_app: Some(on_toggle_pin_app),
+        on_open_in_folder: Some(on_open_in_folder),
+        on_rename_app: Some(on_rename_app),
+        on_remove_app: Some(on_remove_app),
+        on_show_properties: Some(on_show_properties),
+        on_uninstall_app: Some(on_uninstall_app),
+        on_toolbar_action: Some(on_toolbar_action),
+        on_start_menu_action: Some(on_start_menu_action),
+        on_dismiss: Some(on_dismiss),
+        on_visible_range_change: Some(on_visible_range_change),
+        on_open_progress: Some(on_open_progress),
+        on_close_animation_complete: Some(on_close_animation_complete),
     }
 }

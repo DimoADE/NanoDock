@@ -367,7 +367,7 @@ pub(super) fn render_all_monitors(st: &mut OrchestratorState) {
         for mon in mons {
             super::service_sidebar_input::clear_monitor_sidebar_hover_state(st, &mon);
         }
-        if st.overlays.hide_all() {
+        if st.overlays.hide_all(&st.gpu) {
             st.gpu.commit_dcomp();
         }
         st.dirty_monitors.clear();
@@ -398,7 +398,7 @@ pub(super) fn render_all_monitors(st: &mut OrchestratorState) {
             && !has_flights
             && flight_vis
             && let Some(fw) = st.overlays.flights.get_mut(&m.device)
-            && fw.hide()
+            && fw.hide(&st.gpu)
         {
             any_gpu_updated = true;
         }
@@ -661,7 +661,7 @@ pub(super) fn render_monitor_flight(
         return false;
     };
     if cards_cmd.is_empty() && badge_groups.is_empty() && solid_pills.is_empty() {
-        return flight_win.hide();
+        return flight_win.hide(&st.gpu);
     }
 
     let size_phys = compute_physical_swapchain_size(

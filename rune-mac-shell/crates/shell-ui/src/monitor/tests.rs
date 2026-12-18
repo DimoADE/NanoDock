@@ -311,6 +311,25 @@ fn virtual_viewport_lazily_materializes_large_services_ports_and_startup_tables(
     assert!(rt.presented("monitor-startup-table").is_some());
     assert!(rt.presented("startup-row-0-app-000").is_some());
     assert!(rt.presented("startup-row-120-app-120").is_none());
+
+    // Rapid wheel scrolling in Services tab mounts deep rows immediately (never blank spacer).
+    rt.update(|st, _| st.active_tab = MonitorTab::Services);
+    rt.frame(0.032);
+    let (sx, sy) = rt
+        .find("monitor-services-scroll")
+        .expect("services scroll container");
+    for _ in 0..24 {
+        rt.wheel(sx, sy, -340.0);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..16 {
+        rt.frame(1.0 / 60.0);
+    }
+    let any_deep_service = (180..300).any(|i| rt.presented(&format!("svc-row-{i}-svc-{i:03}")).is_some());
+    assert!(
+        any_deep_service,
+        "expected deep service rows to mount immediately during rapid scrolling"
+    );
 }
 
 #[test]

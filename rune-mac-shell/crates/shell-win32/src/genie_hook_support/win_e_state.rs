@@ -9,7 +9,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -20,11 +22,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use super::win_start_state::{
+    SoloWinAction, VK_MASKED_START_SUPPRESS, evaluate_solo_win_event, is_win_vk,
+    mark_solo_win_dirty, reset_solo_win_tracking, send_start_menu_suppress_and_release_win,
+};
 use crate::{Result, ShellWin32Error};
 
 pub(super) const VK_E_CODE: u32 = b'E' as u32;
 pub(super) const VK_ESCAPE_CODE: u32 = 0x1B;
-const VK_MASKED_START_SUPPRESS: u16 = 0xFF;
 
 /// Returns `true` iff `vk_code` can participate in `Win+E` or `Ctrl+Shift+Esc` handling.
 /// All other keys short-circuit with 0 `GetAsyncKeyState` syscalls.
@@ -41,8 +46,9 @@ static WIN_E_RWIN_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_E_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_E_KEY_DOWN_AT: AtomicU32 = AtomicU32::new(0);
 static WIN_CONFIRMED_AT: AtomicU32 = AtomicU32::new(0);
-const WIN_GRACE_MS: u32 = 750;
+const WIN_GRACE_MS: u32 = 1_200;
 const WIN_E_KEY_STALE_MS: u32 = 4_000;
+const KBD_LL_RENEWAL_INTERVAL_MS: u32 = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WinEKeyAction {
@@ -190,7 +196,9 @@ pub(super) fn evaluate_ctrl_shift_esc_event(msg: u32, vk_code: u32) -> bool {
 static CTRL_SHIFT_ESC_TX: OnceLock<std::sync::Mutex<Option<SyncSender<()>>>> = OnceLock::new();
 pub(super) static ACTIVE_CTRL_SHIFT_ESC_HOOKS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_WIN_E_HOOKS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_WIN_START_HOOKS: AtomicUsize = AtomicUsize::new(0);
 static WIN_E_HOOK_TX: OnceLock<std::sync::Mutex<Option<mpsc::Sender<()>>>> = OnceLock::new();
+static WIN_START_HOOK_TX: OnceLock<std::sync::Mutex<Option<mpsc::Sender<u16>>>> = OnceLock::new();
 pub(super) static WIN_E_PUMP_TID: AtomicU32 = AtomicU32::new(0);
 pub(super) static WIN_E_HOOK_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
@@ -221,6 +229,10 @@ fn win_e_tx_slot() -> &'static std::sync::Mutex<Option<mpsc::Sender<()>>> {
     WIN_E_HOOK_TX.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+fn win_start_tx_slot() -> &'static std::sync::Mutex<Option<mpsc::Sender<u16>>> {
+    WIN_START_HOOK_TX.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 /// Unified `WH_KEYBOARD_LL` callback shared by [`CtrlShiftEscHook`] and [`WinEHotkeyHook`].
 ///
 /// Fast-path invariants:
@@ -243,12 +255,9 @@ unsafe extern "system" fn shared_kbd_ll_proc(
     let vk = kb.vkCode;
     if !is_watched_kbd_ll_vk(vk) {
         let msg = wparam.0 as u32;
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-            && vk != u32::from(VK_MASKED_START_SUPPRESS)
-            && (WIN_E_LWIN_DOWN.load(Ordering::Acquire) || WIN_E_RWIN_DOWN.load(Ordering::Acquire))
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk != u32::from(VK_MASKED_START_SUPPRESS)
         {
-            WIN_E_LWIN_DOWN.store(false, Ordering::Release);
-            WIN_E_RWIN_DOWN.store(false, Ordering::Release);
+            mark_solo_win_dirty();
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
@@ -256,6 +265,9 @@ unsafe extern "system" fn shared_kbd_ll_proc(
     let suppress = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let msg = wparam.0 as u32;
         if vk == VK_ESCAPE_CODE {
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                mark_solo_win_dirty();
+            }
             if ACTIVE_CTRL_SHIFT_ESC_HOOKS.load(Ordering::Acquire) > 0
                 && evaluate_ctrl_shift_esc_event(msg, vk)
                 && let Ok(guard) = ctrl_shift_esc_tx_slot().try_lock()
@@ -266,15 +278,30 @@ unsafe extern "system" fn shared_kbd_ll_proc(
             }
             return false;
         }
+        if vk == VK_E_CODE && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+            mark_solo_win_dirty();
+        }
+        let mut suppress_start = false;
+        if is_win_vk(vk) && ACTIVE_WIN_START_HOOKS.load(Ordering::Acquire) > 0 {
+            let (win_already_down, other) = query_async_win_and_other_mods();
+            if let SoloWinAction::TriggerAndSuppress(win_vk) =
+                evaluate_solo_win_event(msg, vk, win_already_down, other, kb.time)
+            {
+                let sent = win_start_tx_slot().try_lock().is_ok_and(|slot| {
+                    slot.as_ref().is_some_and(|tx| tx.send(win_vk).is_ok())
+                });
+                suppress_start = sent;
+            }
+        }
         if ACTIVE_WIN_E_HOOKS.load(Ordering::Acquire) == 0 {
-            return false;
+            return suppress_start;
         }
         let (win, other) = if vk == VK_E_CODE {
             query_async_win_and_other_mods()
         } else {
             (false, false)
         };
-        match evaluate_win_e_key_event(msg, vk, win, other, kb.time) {
+        let suppress_win_e = match evaluate_win_e_key_event(msg, vk, win, other, kb.time) {
             WinEKeyAction::PassThrough => false,
             WinEKeyAction::Suppress => true,
             WinEKeyAction::TriggerAndSuppress => {
@@ -286,7 +313,8 @@ unsafe extern "system" fn shared_kbd_ll_proc(
                 }
                 sent
             }
-        }
+        };
+        suppress_start || suppress_win_e
     }))
     .unwrap_or(false);
 
@@ -298,6 +326,12 @@ unsafe extern "system" fn shared_kbd_ll_proc(
 }
 
 fn run_shared_kbd_ll_pump(ready_tx: SyncSender<Result<()>>) {
+    // Elevate the low-level keyboard hook thread to time-critical priority so rapid Win+E bursts
+    // (which spawn concurrent GPU/DX12 windows) never delay WH_KEYBOARD_LL past Windows'
+    // LowLevelHooksTimeout and leak a keypress to explorer.exe.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
     let mut msg = MSG::default();
     unsafe {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
@@ -316,8 +350,8 @@ fn run_shared_kbd_ll_pump(ready_tx: SyncSender<Result<()>>) {
     let _ = ready_tx.send(Ok(()));
 
     use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, WM_TIMER};
-    // Renew low-level hook periodically so Windows timeout detachment self-heals.
-    let timer = unsafe { SetTimer(None, 0, 120_000, None) };
+    // Renew low-level hook periodically so Windows timeout detachment self-heals promptly.
+    let timer = unsafe { SetTimer(None, 0, KBD_LL_RENEWAL_INTERVAL_MS, None) };
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if timer != 0 && msg.message == WM_TIMER && msg.wParam.0 == timer {
             match super::install_low_level_keyboard_hook(Some(shared_kbd_ll_proc)) {
@@ -517,11 +551,12 @@ impl Drop for CtrlShiftEscHook {
     }
 }
 
-/// Immediately and idempotently uninstalls any active [`WinEHotkeyHook`].
+/// Immediately and idempotently uninstalls any active [`WinEHotkeyHook`] and [`WinStartMenuHook`].
 pub fn emergency_uninstall_win_e_hook() {
     WIN_E_HOOK_HANDLE.store(0, Ordering::Release);
     WIN_E_PUMP_TID.store(0, Ordering::Release);
     ACTIVE_WIN_E_HOOKS.store(0, Ordering::Release);
+    ACTIVE_WIN_START_HOOKS.store(0, Ordering::Release);
     let raw_hook = SHARED_KBD_HOOK_HANDLE.swap(0, Ordering::AcqRel);
     if raw_hook != 0 {
         unsafe {
@@ -537,7 +572,11 @@ pub fn emergency_uninstall_win_e_hook() {
     if let Ok(mut slot) = win_e_tx_slot().try_lock() {
         *slot = None;
     }
+    if let Ok(mut slot) = win_start_tx_slot().try_lock() {
+        *slot = None;
+    }
     reset_win_e_key_tracking();
+    reset_solo_win_tracking();
 }
 
 /// Reversible low-level keyboard hook (`WH_KEYBOARD_LL`) that intercepts `Win+E` before `explorer.exe`.
@@ -610,5 +649,73 @@ impl Drop for WinEHotkeyHook {
             let _ = handle.join();
         }
         reset_win_e_key_tracking();
+    }
+}
+
+/// Reversible low-level keyboard hook (`WH_KEYBOARD_LL`) that intercepts solo `LWin`/`RWin` taps
+/// to toggle the Nano Start Menu while leaving all `Win+<key>` system chords untouched.
+pub struct WinStartMenuHook {
+    dispatch_tx: Option<mpsc::Sender<u16>>,
+    dispatch_thread: Option<JoinHandle<()>>,
+}
+
+impl WinStartMenuHook {
+    /// Installs the shared low-level keyboard hook and asynchronous solo-`Win` dispatch thread.
+    pub fn install(on_trigger: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
+        reset_solo_win_tracking();
+        let (tx, rx) = mpsc::channel::<u16>();
+        let dispatch_thread = std::thread::Builder::new()
+            .name("win-start-menu-dispatch".to_owned())
+            .spawn(move || {
+                while let Ok(win_vk) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        send_start_menu_suppress_and_release_win(win_vk);
+                        on_trigger();
+                    }));
+                }
+            })
+            .map_err(|e| {
+                ShellWin32Error::InvalidState(format!("spawn win-start-menu-dispatch: {e}"))
+            })?;
+        *win_start_tx_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+        ACTIVE_WIN_START_HOOKS.fetch_add(1, Ordering::AcqRel);
+        if let Err(err) = acquire_shared_kbd_ll_pump(false) {
+            if ACTIVE_WIN_START_HOOKS.fetch_sub(1, Ordering::AcqRel) <= 1
+                && let Ok(mut slot) = win_start_tx_slot().lock()
+            {
+                *slot = None;
+            }
+            drop(tx);
+            let handle = dispatch_thread;
+            let _ = handle.join();
+            return Err(err);
+        }
+        Ok(Self {
+            dispatch_tx: Some(tx),
+            dispatch_thread: Some(dispatch_thread),
+        })
+    }
+}
+
+impl Drop for WinStartMenuHook {
+    fn drop(&mut self) {
+        let prev = ACTIVE_WIN_START_HOOKS.load(Ordering::Acquire);
+        if prev > 0 && ACTIVE_WIN_START_HOOKS.fetch_sub(1, Ordering::AcqRel) <= 1 {
+            if let Ok(mut slot) = win_start_tx_slot().lock() {
+                *slot = None;
+            }
+        } else if prev == 0
+            && let Ok(mut slot) = win_start_tx_slot().lock()
+        {
+            *slot = None;
+        }
+        release_shared_kbd_ll_pump(false);
+        let _ = self.dispatch_tx.take();
+        if let Some(handle) = self.dispatch_thread.take() {
+            let _ = handle.join();
+        }
+        reset_solo_win_tracking();
     }
 }

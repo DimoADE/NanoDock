@@ -274,3 +274,104 @@ fn quicklook_opens_with_space_and_closes_with_space_or_escape_across_focus_state
     let recorded = toggles.lock().unwrap().clone();
     assert_eq!(recorded, vec![true, false, true, false, true, false, true]);
 }
+
+#[test]
+fn default_sort_uses_modified_when_unsearched_and_relevance_when_searching() {
+    use super::{NanoSearchSortColumn, NanoSearchState};
+
+    let mut st = NanoSearchState::default();
+    assert_eq!(st.sort_by, NanoSearchSortColumn::Modified);
+    assert!(!st.sort_asc);
+
+    st.set_query("report");
+    assert_eq!(st.sort_by, NanoSearchSortColumn::Relevance);
+    assert!(!st.sort_asc);
+
+    st.clear_query();
+    assert_eq!(st.sort_by, NanoSearchSortColumn::Modified);
+    assert!(!st.sort_asc);
+
+    // Explicit user sort override sticks across query changes.
+    st.toggle_sort(NanoSearchSortColumn::Name);
+    assert_eq!(st.sort_by, NanoSearchSortColumn::Name);
+    assert!(st.sort_asc);
+    st.set_query("abc");
+    assert_eq!(st.sort_by, NanoSearchSortColumn::Name);
+    st.clear_query();
+    assert_eq!(st.sort_by, NanoSearchSortColumn::Name);
+}
+
+#[test]
+fn native_virtual_rows_scroll_deep_without_blanking_and_trigger_lazy_load() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use super::{NanoSearchRowItem, NanoSearchState};
+
+    let load_more_hits = Arc::new(AtomicUsize::new(0));
+    let hydrate_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut state = NanoSearchState::default();
+    state.total_matched = 2_000;
+    state.rows = (0..220u32)
+        .map(|i| NanoSearchRowItem {
+            node_id: i + 1,
+            name: format!("file_{i:04}.rs"),
+            parent_path: r"C:\Work".into(),
+            full_path: format!(r"C:\Work\file_{i:04}.rs"),
+            extension: "rs".into(),
+            is_dir: false,
+            is_hidden: false,
+            size_bytes: Some(1024),
+            modified_label: "今天 10:00".into(),
+            run_count: 0,
+            name_spans: Vec::new(),
+            path_spans: Vec::new(),
+            icon: None,
+        })
+        .collect();
+    state.callbacks.on_load_more = Some({
+        let c = Arc::clone(&load_more_hits);
+        Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    state.callbacks.on_request_viewport_hydrate = Some({
+        let c = Arc::clone(&hydrate_calls);
+        Arc::new(move |_s, _e| {
+            c.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+
+    let mut rt = Runtime::new(
+        state,
+        nanosearch_view,
+        (NANOSEARCH_DEFAULT_WIDTH_DIP, NANOSEARCH_DEFAULT_HEIGHT_DIP),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("nanosearch-row-0").is_some());
+    assert!(hydrate_calls.load(Ordering::Relaxed) >= 1);
+
+    // Rapid wheel scrolling deep into the list mounts deep rows immediately (never blank spacer)
+    // and triggers on_load_more when approaching the loaded tail.
+    let (sx, sy) = rt
+        .find("nanosearch-result-scroll")
+        .expect("result scroll container");
+    for _ in 0..24 {
+        rt.wheel(sx, sy, -320.0);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..16 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.presented("nanosearch-row-200").is_some()
+            || rt.presented("nanosearch-row-180").is_some()
+            || rt.presented("nanosearch-row-150").is_some(),
+        "expected deep rows to be mounted after rapid scrolling"
+    );
+    assert!(
+        load_more_hits.load(Ordering::Relaxed) >= 1,
+        "expected on_load_more lazy-load trigger near end of loaded rows"
+    );
+}

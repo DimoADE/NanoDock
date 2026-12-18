@@ -141,10 +141,7 @@ pub(super) fn build_shell_surface_apps(
     );
     let dock_app = dock_app.ambient_fps(fps);
     let menubar_app = menubar_app.ambient_fps(fps);
-    let apps_launcher_initial_size_dip = if !is_headless
-        && dock_prep.settings_store.settings().launcher_mode
-            == shell_win32::dock_store::LauncherMode::ClassicFullscreen
-    {
+    let apps_launcher_initial_size_dip = if !is_headless {
         let (w_px, h_px) = dock_prep.layout.monitor_size_px;
         let scale = (dock_prep.layout.scale as f32).max(0.5);
         ((w_px as f32 / scale).max(1.0), (h_px as f32 / scale).max(1.0))
@@ -846,6 +843,12 @@ fn bind_runtime_compositor_hooks(
                 && let Ok(mut apps) = apps.lock()
             {
                 apps.set_allow_screenshots(allow, rt_opt.as_deref());
+            }
+            if let Some(rt) = rt_opt.as_deref()
+                && let Some(widgets_arc) = crate::widgets::resolve_widgets_controller(rt)
+                && let Ok(mut widgets) = widgets_arc.lock()
+            {
+                widgets.set_allow_screenshots(allow);
             }
         })
     });

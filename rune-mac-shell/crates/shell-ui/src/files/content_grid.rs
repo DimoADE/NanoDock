@@ -70,14 +70,18 @@ pub fn build_grid_view(
             );
     }
 
+    const GRID_PRELOAD_OVERSCAN_ROWS: usize = 12;
     let cols = grid_columns(content_width);
     let total_rows = tab.entries.len().div_ceil(cols);
-    let slice = compute_virtual_slice(VirtualViewportSpec::new(
-        total_rows,
-        GRID_ROW_STRIDE_DIP,
-        tab.scroll_offset,
-        viewport_h.max(1.0),
-    ));
+    let slice = compute_virtual_slice(
+        VirtualViewportSpec::new(
+            total_rows,
+            GRID_ROW_STRIDE_DIP,
+            tab.scroll_offset,
+            viewport_h.max(1.0),
+        )
+        .with_overscan(GRID_PRELOAD_OVERSCAN_ROWS),
+    );
 
     let mut grid_col = col()
         .key(format!("nanofiles-grid-rows-p{pane_idx}"))
@@ -153,12 +157,10 @@ pub fn build_grid_view(
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |pos: ScrollPos| {
             let offset_y = pos.offset[1].max(0.0);
-            let next = compute_virtual_slice(VirtualViewportSpec::new(
-                total_rows,
-                GRID_ROW_STRIDE_DIP,
-                offset_y,
-                vp_h,
-            ));
+            let next = compute_virtual_slice(
+                VirtualViewportSpec::new(total_rows, GRID_ROW_STRIDE_DIP, offset_y, vp_h)
+                    .with_overscan(GRID_PRELOAD_OVERSCAN_ROWS),
+            );
             let next_win = (next.start, next.end);
             let mut prev_win = last_window.lock().unwrap_or_else(|e| e.into_inner());
             if *prev_win != next_win {

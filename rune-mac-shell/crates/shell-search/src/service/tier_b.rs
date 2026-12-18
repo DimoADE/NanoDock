@@ -191,13 +191,16 @@ fn scan_volume_mft(
             return;
         }
         let py = compute_pinyin_opt(&utf8_buf, match_pinyin);
-        vol.push_bulk_record(
+        let id = vol.push_bulk_record(
             rec.fid,
             rec.parent_fid,
             &utf8_buf,
             rec.file_attributes,
             py.as_deref(),
         );
+        if rec.usn > 0 {
+            vol.set_node_usn(id, rec.usn);
+        }
     })?;
 
     vol.usn_journal_id = journal_id;
@@ -225,6 +228,7 @@ fn watch_single_volume(
                     fid: rec.fid,
                     parent_fid: rec.parent_fid,
                     usn: rec.usn,
+                    timestamp_100ns: rec.timestamp_100ns,
                     reason: rec.reason,
                     file_attributes: rec.file_attributes,
                     name,

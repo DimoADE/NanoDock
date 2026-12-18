@@ -16,7 +16,7 @@ env:
 
 jobs:
   windows-ci:
-    name: Windows Clippy, Tests & Release Build
+    name: Windows Clippy, Unit Tests & Release Verification
     runs-on: windows-latest
     defaults:
       run:
@@ -29,11 +29,22 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Verify rune submodule checkout
+      - name: Verify rune submodule & packaging script syntax
         working-directory: .
         run: |
           if (-not (Test-Path "rune-mac-shell/vendor/rune/crates/rune/Cargo.toml")) {
             throw "Missing rune submodule checkout at rune-mac-shell/vendor/rune"
+          }
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "packaging/windows/build-release.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            throw "PowerShell syntax error(s) in packaging/windows/build-release.ps1"
           }
 
       - name: Setup Rust stable toolchain
@@ -56,8 +67,20 @@ jobs:
       - name: Run architecture lints
         run: cargo test -p shell-app --test architecture_lints
 
-      - name: Run tray-tap-dll tests
-        run: cargo test -p tray-tap-dll
+      - name: Run core pure-Rust & headless unit tests
+        run: |
+          cargo test -p tray-tap-dll
+          cargo test -p shell-widget-ir
+          cargo test -p shell-widgets
+          cargo test -p shell-archive
+          cargo test -p shell-search
+          cargo test -p shell-sysmon
+          cargo test -p shell-capture
+          cargo test -p shell-appmgr
+          cargo test -p shell-files
+          cargo test -p shell-win32 --lib dock_store
+          cargo test -p shell-ui --lib
+          cargo test -p shell-app --bin shell-app updater::
 
       - name: Run macos-optical CPU/layout tests
         run: |
@@ -65,14 +88,19 @@ jobs:
           cargo test -p macos-optical --lib cpu_boot_flags
           cargo test -p macos-optical --lib vibrant_blend
 
-      - name: Verify Release binaries build
+      - name: Verify Release binaries build (matching build-release.ps1)
         env:
           CARGO_INCREMENTAL: "0"
         run: |
           cargo build --release -p tray-tap-dll
+          cargo build --release -p shell-search --features ntfs-service --bin nanosearch-svc
           $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = (Resolve-Path "target/release/tray_tap.dll").Path
-          cargo build --release -p shell-app
-          foreach ($bin in @("target/release/shell-app.exe", "target/release/tray_tap.dll")) {
+          cargo build --release --no-default-features -p shell-app
+          foreach ($bin in @(
+            "target/release/shell-app.exe",
+            "target/release/tray_tap.dll",
+            "target/release/nanosearch-svc.exe"
+          )) {
             if (-not (Test-Path $bin)) {
               throw "Expected release binary not found: $bin"
             }

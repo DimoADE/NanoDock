@@ -158,8 +158,12 @@ fn build_virtual_list(
     state: &NanoArchiveState, tab: &ArchiveTabState, rows: &[&ArchiveEntryRow],
     body_h: f32, theme: &MacTheme, colors: &FilesColors,
 ) -> El {
+    const ARCHIVE_PRELOAD_OVERSCAN_ROWS: usize = 36;
     let total_rows = rows.len();
-    let slice = compute_virtual_slice(VirtualViewportSpec::new(total_rows, ROW_HEIGHT_DIP, tab.scroll_offset, body_h));
+    let slice = compute_virtual_slice(
+        VirtualViewportSpec::new(total_rows, ROW_HEIGHT_DIP, tab.scroll_offset, body_h)
+            .with_overscan(ARCHIVE_PRELOAD_OVERSCAN_ROWS),
+    );
     let selected_set: HashSet<&str> = tab.selected_ids.iter().map(String::as_str).collect();
     let mut list = col().key("archive-virtual-rows").role("list").w_full().py(4.0);
     if slice.top_spacer_height > 0.0 {
@@ -183,12 +187,10 @@ fn build_virtual_list(
         })
         .child(list.on_layout_tx(move |st: &mut NanoArchiveState, _rect, tx: &mut Tx| {
             let live_y = f32::from_bits(st.live_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
-            let next_slice = compute_virtual_slice(VirtualViewportSpec::new(
-                total_rows,
-                ROW_HEIGHT_DIP,
-                live_y,
-                body_h,
-            ));
+            let next_slice = compute_virtual_slice(
+                VirtualViewportSpec::new(total_rows, ROW_HEIGHT_DIP, live_y, body_h)
+                    .with_overscan(ARCHIVE_PRELOAD_OVERSCAN_ROWS),
+            );
             let window_changed = (next_slice.start, next_slice.end) != rendered_win;
             if let Some(tab_mut) = st.active_tab_mut() {
                 tab_mut.scroll_offset = live_y;

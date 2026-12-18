@@ -289,3 +289,64 @@ fn widget_workshop_visual_snapshots() {
         write_png(&dir.join(filename), w, h, &pixels);
     }
 }
+
+#[test]
+fn snapshot_settings_about_updater_modes() {
+    use shell_ui::settings_window::{self, Control, Label, SettingsState};
+
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("skipping settings_about_updater snapshots: no headless GPU adapter");
+        return;
+    };
+    let dir = snapshot_output_dir("shell-ui-snapshots");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let size = settings_window::SIZE;
+    let (w, h) = (size.0 as u32, size.1 as u32);
+
+    let variants = [
+        ("settings_about_updater_light.png", false, false),
+        ("settings_about_updater_dark.png", true, false),
+        ("settings_about_updater_rt.png", true, true),
+    ];
+
+    for (filename, dark, reduced) in variants {
+        let mut state = SettingsState {
+            page: 7,
+            ..Default::default()
+        };
+        state.data.locale = UiLocale::ZhCn;
+        state.data.dark = dark;
+        state.data.reduce_transparency = reduced;
+        state.data.pages[7] = vec![
+            (Label::Version, Control::Detail("0.1.6".into())),
+            (Label::Repo, Control::Link("github.com/DimoADE/NanoDock".into())),
+            (Label::License, Control::Link("GPL-3.0".into())),
+            (Label::Changelog, Control::Command),
+            (Label::Contact, Control::Link("xiexing1001@gmail.com".into())),
+            (Label::UpdateSection, Control::Section),
+            (Label::AutoCheckUpdates, Control::Switch(true)),
+            (
+                Label::UpdateStatus,
+                Control::Detail("发现新版本 v0.1.7（当前 v0.1.6）".into()),
+            ),
+            (Label::CheckForUpdates, Control::Command),
+            (Label::DownloadAndInstallUpdate, Control::Command),
+            (Label::SkipThisVersion, Control::Command),
+            (Label::OpenReleasePage, Control::Command),
+        ];
+
+        let mut rt = Runtime::new(state, settings_window::view, size, Env::new(dark, 1.0));
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, w, h);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        let pixels = target.read(&gpu.device);
+        write_png(&dir.join(filename), w, h, &pixels);
+    }
+}

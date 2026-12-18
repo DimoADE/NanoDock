@@ -295,6 +295,16 @@ impl<O: LayeredWindowOps + Send + Sync + 'static> LayeredCloakLedger<O> {
     /// - **UIPI rollback:** If adding `WS_EX_LAYERED` succeeds but `SetLayeredWindowAttributes`
     ///   fails, rolls back `GWL_EXSTYLE` to `orig_ex_style` and returns `None`.
     pub fn try_cloak(self: &Arc<Self>, hwnd: isize) -> Option<LayeredRestoreGuard<O>> {
+        self.try_cloak_with_alpha(hwnd, CLOAK_LAYERED_ALPHA)
+    }
+
+    /// Attempts to cloak `hwnd` to an arbitrary `LWA_ALPHA = alpha` (e.g. `1` for WGC capture or
+    /// `0` for completely invisible Explorer handoff pre-cloaking).
+    pub(crate) fn try_cloak_with_alpha(
+        self: &Arc<Self>,
+        hwnd: isize,
+        alpha: u8,
+    ) -> Option<LayeredRestoreGuard<O>> {
         if hwnd == 0 || !self.ops.is_window(hwnd) {
             return None;
         }
@@ -344,7 +354,7 @@ impl<O: LayeredWindowOps + Send + Sync + 'static> LayeredCloakLedger<O> {
             if !self.ops.set_layered_attributes(
                 hwnd,
                 saved.color_key,
-                CLOAK_LAYERED_ALPHA,
+                alpha,
                 (saved.flags & LWA_COLORKEY_FLAG) | LWA_ALPHA_FLAG,
             ) {
                 return None;
@@ -361,7 +371,7 @@ impl<O: LayeredWindowOps + Send + Sync + 'static> LayeredCloakLedger<O> {
             }
             if !self
                 .ops
-                .set_layered_attributes(hwnd, 0, CLOAK_LAYERED_ALPHA, LWA_ALPHA_FLAG)
+                .set_layered_attributes(hwnd, 0, alpha, LWA_ALPHA_FLAG)
             {
                 // UIPI / unexpected failure after adding WS_EX_LAYERED: roll back cleanly.
                 let _ = self.ops.set_ex_style(hwnd, orig_ex_style);
@@ -595,6 +605,39 @@ pub fn try_cloak_via_layered_alpha(hwnd: isize) -> Option<LayeredRestoreToken> {
     global_layered_cloak_ledger()
         .try_cloak(hwnd)
         .map(|inner| LayeredRestoreToken { inner })
+}
+
+/// Attempts to cloak `hwnd` to full transparency (`LWA_ALPHA = 0`) so fresh Explorer windows
+/// remain 100% invisible (zero flash, zero shadow) during handoff while staying live for COM
+/// automation and tracked in the emergency restoration ledger.
+pub(crate) fn try_cloak_via_layered_zero_alpha(hwnd: isize) -> Option<LayeredRestoreToken> {
+    global_layered_cloak_ledger()
+        .try_cloak_with_alpha(hwnd, 0)
+        .map(|inner| LayeredRestoreToken { inner })
+}
+
+/// Re-applies `WS_EX_LAYERED` + `LWA_ALPHA = 0` for an `hwnd` already tracked in the global cloak
+/// ledger (for example if Explorer strips `WS_EX_LAYERED` during `ShowWindow`). Performs zero
+/// Win32 calls if `hwnd` is not currently cloaked.
+pub(crate) fn reassert_layered_zero_alpha(hwnd: isize) {
+    let ledger = global_layered_cloak_ledger();
+    let record = ledger.active_record(hwnd);
+    let Some(record) = record else {
+        return;
+    };
+    if !ledger.ops.is_window(hwnd) {
+        return;
+    }
+    if let Some(cur_ex) = ledger.ops.get_ex_style(hwnd)
+        && (cur_ex & WS_EX_LAYERED_BIT) == 0
+    {
+        let _ = ledger.ops.set_ex_style(hwnd, cur_ex | WS_EX_LAYERED_BIT);
+    }
+    let (color_key, flags) = match record.original_layered {
+        Some(saved) => (saved.color_key, (saved.flags & LWA_COLORKEY_FLAG) | LWA_ALPHA_FLAG),
+        None => (0, LWA_ALPHA_FLAG),
+    };
+    let _ = ledger.ops.set_layered_attributes(hwnd, color_key, 0, flags);
 }
 
 /// Immediately and idempotently restores every window currently cloaked by

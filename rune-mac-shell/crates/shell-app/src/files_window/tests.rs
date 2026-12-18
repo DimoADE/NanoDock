@@ -473,6 +473,58 @@ fn expired_shell_open_does_not_create_a_window_or_reuse_an_old_generation() {
 }
 
 #[test]
+fn opening_folder_does_not_overwrite_fast_engine_events_with_stale_loading_snapshot() {
+    let dir = std::env::temp_dir().join(format!("nf-race-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hello.txt"), "ok").unwrap();
+
+    let ctrl_arc = make_test_controller(false);
+    let weak = Arc::downgrade(&ctrl_arc);
+    let mut state = NanoFilesState::default();
+    {
+        let mut ctrl = ctrl_arc.lock().unwrap();
+        ctrl.open_window(&weak, Some(dir.clone()));
+        // Known folders must already be seeded synchronously before VolumesRefreshed even arrives.
+        assert!(
+            !ctrl.known_folders.is_empty(),
+            "known_folders should be populated synchronously on open"
+        );
+    }
+
+    // Wait for both refresh_volumes() and navigate(dir) worker jobs to finish and enqueue events.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        {
+            let mut ctrl = ctrl_arc.lock().unwrap();
+            ctrl.drain_engine_events(&mut state, &weak);
+            // Simulate the queued UI closure running *after* wake_cb already drained events:
+            // rebuilding the snapshot from live controller state must preserve bookmarks & entries.
+            ctrl.build_ui_sync_snapshot().apply_to(&mut state);
+        }
+        let has_bookmarks = state
+            .sidebar_items
+            .iter()
+            .any(|it| it.section == FilesSidebarSectionKind::Bookmarks);
+        let loaded = state
+            .active_tab()
+            .is_some_and(|tab| !tab.loading && tab.entries.iter().any(|e| e.name == "hello.txt"));
+        if has_bookmarks && loaded {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected bookmarks and directory listing to settle; bookmarks={has_bookmarks}, loading={:?}",
+            state.active_tab().map(|t| (t.loading, t.entries.len()))
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    ctrl_arc.lock().unwrap().on_window_closed();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn quick_access_ranks_visits_and_filtered_selection_stays_visible() {
     use shell_ui::files::{FilesAction, FilesFilter};
 

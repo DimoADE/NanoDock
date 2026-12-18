@@ -125,14 +125,20 @@ pub const SPRING_WIDGET_VALUE_SMOOTH: Spring = Spring::new(0.24, 0.0);
 /// Desktop widget subtle hover elevation & scale spring (`T = 0.14s`, critically damped).
 pub const SPRING_WIDGET_HOVER_SCALE: Spring = Spring::new(0.14, 0.0);
 
-/// Fullscreen Launchpad open zoom & fade entrance spring (`T = 0.14s`, critically damped for instant response).
-pub const SPRING_LAUNCHPAD_ENTER: Spring = Spring::new(0.14, 0.0);
+/// Fullscreen Launchpad open zoom & fade entrance spring (`T = 0.16s`, critically damped, fast & crisp).
+pub const SPRING_LAUNCHPAD_ENTER: Spring = Spring::new(0.16, 0.0);
 
-/// Initial scale for fullscreen Launchpad open zoom (`0.97 -> 1.0`, crisp with zero perceived lag).
-pub const LAUNCHPAD_ENTER_INITIAL_SCALE: f32 = 0.97;
+/// Fullscreen & Floating Launchpad fast close zoom-out & fade exit spring (`T = 0.10s`, critically damped).
+pub const SPRING_LAUNCHPAD_EXIT: Spring = Spring::new(0.10, 0.0);
 
-/// Initial opacity for fullscreen Launchpad Frame 0 (`0.40 -> 1.0` so Frame 0 is immediately visible).
-pub const LAUNCHPAD_ENTER_INITIAL_OPACITY: f32 = 0.40;
+/// Pure-opacity Launchpad fade spring when `Reduce Motion` is enabled (`<= 80ms`, scale stays `1.0`).
+pub const SPRING_LAUNCHPAD_REDUCE_MOTION_FADE: Spring = Spring::new(0.045, 0.0);
+
+/// Initial scale for fullscreen Launchpad open zoom (`0.92 -> 1.0`, crisp & clearly visible).
+pub const LAUNCHPAD_ENTER_INITIAL_SCALE: f32 = 0.92;
+
+/// Initial opacity for fullscreen Launchpad Frame 0 (`0.08 -> 1.0` so opening visibly fades in fast).
+pub const LAUNCHPAD_ENTER_INITIAL_OPACITY: f32 = 0.08;
 
 /// Fullscreen Launchpad page flip & swipe settle spring (`T = 0.32s`, `bounce = 0.04`).
 pub const SPRING_LAUNCHPAD_PAGE: Spring = Spring::new(0.32, 0.04);

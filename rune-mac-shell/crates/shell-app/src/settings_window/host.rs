@@ -115,6 +115,21 @@ fn handle_change(
         Change::Command(Label::AppMgrOpenWindow) => {
             rt.open_app_manager_window(None, false);
         }
+        Change::Command(Label::CheckForUpdates) => {
+            crate::updater::check_for_updates_manual(rt);
+        }
+        Change::Command(Label::DownloadAndInstallUpdate) => {
+            crate::updater::download_and_install_update(rt)?;
+        }
+        Change::Command(Label::SkipThisVersion) => {
+            crate::updater::skip_available_version(rt)?;
+        }
+        Change::Command(Label::OpenReleasePage) => {
+            crate::updater::open_release_page();
+        }
+        Change::Command(Label::ReopenOnboarding) => {
+            crate::onboarding_window::open_onboarding_window(rt);
+        }
         other => return rt.change_preference(other),
     }
     rt.refresh_settings_window();
@@ -191,6 +206,11 @@ fn handled_by_window(change: &Change) -> bool {
                     | Label::MonitorOpenNow
                     | Label::ArchiveOpenDefaultApps
                     | Label::AppMgrOpenWindow
+                    | Label::CheckForUpdates
+                    | Label::DownloadAndInstallUpdate
+                    | Label::SkipThisVersion
+                    | Label::OpenReleasePage
+                    | Label::ReopenOnboarding
             )
     )
 }

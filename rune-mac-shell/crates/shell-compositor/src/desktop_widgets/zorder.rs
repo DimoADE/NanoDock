@@ -6,7 +6,7 @@ use std::mem::size_of;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetWindow,
+    EnumWindows, FindWindowExW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetWindow,
     GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOP, IsIconic, IsWindow, IsWindowVisible,
     WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
@@ -90,22 +90,56 @@ unsafe fn is_desktop_host_hwnd(hwnd: HWND) -> bool {
         return false;
     }
     let cls = &buf[..7];
-    if cls != PROGMAN_UTF16 && cls != WORKERW_UTF16 {
-        return false;
-    }
-    let has_defview = unsafe {
-        FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-            .is_ok_and(|h| !h.0.is_null())
-    };
-    if has_defview {
+    if cls == PROGMAN_UTF16 {
         return true;
     }
-    let mut rc = RECT::default();
-    unsafe {
-        GetWindowRect(hwnd, &mut rc).is_ok()
-            && (rc.right - rc.left) >= 320
-            && (rc.bottom - rc.top) >= 240
+    if cls != WORKERW_UTF16 {
+        return false;
     }
+    // Only treat a `WorkerW` that actually hosts `SHELLDLL_DefView` as the authoritative desktop
+    // boundary. Stray/auxiliary `WorkerW` windows without `SHELLDLL_DefView` can appear above
+    // normal app windows on Windows 11, which would otherwise truncate Z-order enumeration early
+    // and hoist desktop widgets on top of normal application windows.
+    unsafe {
+        FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+            .is_ok_and(|h| !h.0.is_null())
+    }
+}
+
+unsafe fn is_blocking_normal_app_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOPMOST.0) != 0 {
+        return false;
+    }
+    if unsafe { is_desktop_host_hwnd(hwnd) } {
+        return false;
+    }
+    let ghost_layered =
+        (ex_style & WS_EX_TRANSPARENT.0) != 0 && (ex_style & WS_EX_LAYERED.0) != 0;
+    if ghost_layered || unsafe { IsIconic(hwnd).as_bool() } {
+        return false;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc).is_err() }
+        || (rc.right - rc.left) <= 1
+        || (rc.bottom - rc.top) <= 1
+    {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+    };
+    !(ok && cloaked != 0)
 }
 
 struct ZProbeCtx {
@@ -225,4 +259,42 @@ pub fn is_desktop_widgets_buried_or_hidden(hwnd: isize) -> bool {
         }
     }
     false
+}
+
+/// Fast lock-free check returning `true` when `hwnd` is alive and floating **above** any visible
+/// normal (non-topmost, non-cloaked, non-minimized) application window in Z-order.
+pub fn is_desktop_widgets_above_normal_app(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd_win = HWND(hwnd as *mut _);
+    // SAFETY: `IsWindow` validates `hwnd_win`; walking `GW_HWNDNEXT` is read-only and bounded.
+    unsafe {
+        if !IsWindow(Some(hwnd_win)).as_bool() || !IsWindowVisible(hwnd_win).as_bool() {
+            return false;
+        }
+        let mut cur = hwnd_win;
+        for _ in 0..512 {
+            let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            if is_desktop_host_hwnd(next) {
+                return false;
+            }
+            if is_blocking_normal_app_hwnd(next) {
+                return true;
+            }
+            cur = next;
+        }
+    }
+    false
+}
+
+/// Returns `true` when desktop widgets are either buried below the desktop host, hidden, or
+/// accidentally elevated above any normal application window.
+pub fn is_desktop_widgets_zorder_misplaced(hwnd: isize) -> bool {
+    is_desktop_widgets_buried_or_hidden(hwnd) || is_desktop_widgets_above_normal_app(hwnd)
 }

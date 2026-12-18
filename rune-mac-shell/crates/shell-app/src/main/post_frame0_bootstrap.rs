@@ -869,6 +869,10 @@ fn start_background_pollers(
             let _ = handle.join();
         }
     }
+
+    if ctx.benchmark_startup_ms.is_none() && !ctx.stop_boot.load(Ordering::Acquire) {
+        crate::updater::start_background_updater(&ctx.rt_boot, ctx.toast_banner_boot.clone(), Arc::clone(svc_stop_flag));
+    }
 }
 
 fn start_genie_services(ctx: &BootstrapContext, services_arc: &Arc<Mutex<LiveServices>>) {
@@ -949,6 +953,7 @@ fn finish_deferred_spotlight_and_benchmark(ctx: &BootstrapContext) {
         if let Some(ref idx) = ctx.rt_boot.spotlight_indexer { idx.trigger_scan_after(delay); }
         let (gate, stop) = (Arc::clone(&ctx.gate_boot), Arc::clone(&ctx.stop_boot));
         crate::apps_launcher::spawn_deferred_prewarm(&ctx.rt_boot, ctx.benchmark_startup_ms.is_none(), move |d| gate.sleep_or_stop(&stop, d), delay);
+        crate::onboarding_window::maybe_open_on_first_run(&ctx.rt_boot, ctx.benchmark_startup_ms.is_some());
     }
     if ctx.gate_boot.sleep_or_stop(&ctx.stop_boot, Duration::from_millis(250)) {
         crate::search_window::start_indexing(&ctx.rt_boot);

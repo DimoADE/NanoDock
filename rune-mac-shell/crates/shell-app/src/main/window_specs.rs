@@ -168,6 +168,10 @@ pub(super) fn build_all_window_specs(
         &runtime,
         launch_cfg.targeted_window.as_deref() == Some("add_apps_dialog"),
     ));
+    windows.push(crate::onboarding_window::window_spec(
+        &runtime,
+        launch_cfg.targeted_window.as_deref() == Some("onboarding"),
+    ));
     windows.push(crate::radial_menu::radial_menu_window_spec(
         &runtime,
         is_headless,
@@ -520,11 +524,11 @@ fn configure_windowless_overlays(
     let apps_drawn = Arc::clone(&hosts.apps_launcher_controller);
     let apps_released = Arc::clone(&hosts.apps_launcher_controller);
     let rt_apps_released = Arc::clone(runtime);
-    // Release the hidden Launchpad's DX12 SwapChain + HostBackdrop VRAM when closed (W1-A's
-    // SharedOpticalCache eviction keeps reopening fast); reopening lazily recreates the window.
+    // Keep the hidden Apps Launcher / Floating Start Menu HWND warm at 0 FPS / 0% CPU once created
+    // (stopping BackdropCapture + hiding HostBackdrop + shrinking fullscreen buffers on close) so
+    // `Win`-key wakeups avoid per-open HWND + DX12 SwapChain recreation latency.
     let apps_launcher_app = apps_launcher_app
         .windowless()
-        .release_gpu_when_closed()
         .on_window(move |handle| {
             if let Some(hwnd) = extract_win32_hwnd(handle)
                 && let Ok(mut ctrl) = apps_created.lock()

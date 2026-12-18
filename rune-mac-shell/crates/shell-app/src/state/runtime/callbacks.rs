@@ -439,4 +439,45 @@ impl ShellRuntime {
             engine.shutdown();
         }
     }
+
+    /// Queries the live updater UI snapshot `(summary_text, has_available_update, is_error)`
+    /// without coupling `state` / `settings_window` / integration test harnesses to `crate::updater`.
+    pub fn updater_ui_snapshot(&self, locale: shell_ui::UiLocale) -> (String, bool, bool) {
+        if let Some(provider) = UPDATER_STATUS_PROVIDER.get() {
+            return provider(locale);
+        }
+        let ver = env!("CARGO_PKG_VERSION");
+        let summary = match locale {
+            shell_ui::UiLocale::ZhCn => format!("当前版本 v{ver}（尚未检查）"),
+            shell_ui::UiLocale::ZhTw | shell_ui::UiLocale::ZhHk => {
+                format!("目前版本 v{ver}（尚未檢查）")
+            }
+            shell_ui::UiLocale::EnUs => format!("Current v{ver} (not checked yet)"),
+        };
+        (summary, false, false)
+    }
+
+    /// Dispatches clicks on update-reminder Toast Banners to the registered updater handler.
+    pub fn try_handle_updater_toast_click(&self, id: u32) -> bool {
+        UPDATER_TOAST_CLICK_HANDLER
+            .get()
+            .is_some_and(|handler| handler(id, self))
+    }
+}
+
+pub type UpdaterUiSnapshotFn = fn(shell_ui::UiLocale) -> (String, bool, bool);
+pub type UpdaterToastClickFn = fn(u32, &ShellRuntime) -> bool;
+
+static UPDATER_STATUS_PROVIDER: std::sync::OnceLock<UpdaterUiSnapshotFn> =
+    std::sync::OnceLock::new();
+static UPDATER_TOAST_CLICK_HANDLER: std::sync::OnceLock<UpdaterToastClickFn> =
+    std::sync::OnceLock::new();
+
+#[allow(dead_code)]
+pub fn register_updater_hooks(
+    status_fn: UpdaterUiSnapshotFn,
+    toast_click_fn: UpdaterToastClickFn,
+) {
+    let _ = UPDATER_STATUS_PROVIDER.set(status_fn);
+    let _ = UPDATER_TOAST_CLICK_HANDLER.set(toast_click_fn);
 }

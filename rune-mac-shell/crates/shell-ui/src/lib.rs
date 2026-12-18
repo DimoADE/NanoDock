@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), warn(clippy::too_many_lines))]
 
 pub mod add_apps_dialog;
+pub mod onboarding;
 pub mod app_manager;
 pub mod apps_launcher;
 pub mod apps_launcher_classic;
@@ -63,9 +64,11 @@ pub use apps_launcher::{
     APPS_LAUNCHER_TILE_GAP_DIP, APPS_LAUNCHER_TILE_HEIGHT_DIP, APPS_LAUNCHER_TILE_ICON_SIZE_DIP,
     APPS_LAUNCHER_TILE_WIDTH_DIP, APPS_LAUNCHER_WIDTH_DIP, AppsLauncherCallbacks,
     AppsLauncherCategory, AppsLauncherItem, AppsLauncherPinCallback, AppsLauncherQueryCallback,
-    AppsLauncherRenameCallback, AppsLauncherSimpleCallback, AppsLauncherState,
-    AppsLauncherStringCallback, AppsLauncherSyncQueryCallback, AppsLauncherToolbarCallback,
-    AppsLauncherVisibleStartCallback, LauncherSortMode, LauncherToolbarAction, apps_launcher_view,
+    AppsLauncherProgressCallback, AppsLauncherRenameCallback, AppsLauncherSimpleCallback,
+    AppsLauncherState, AppsLauncherStringCallback, AppsLauncherSyncQueryCallback,
+    AppsLauncherToolbarCallback, AppsLauncherVisibleStartCallback, LauncherSortMode,
+    LauncherToolbarAction,
+    START_MENU_FOOTER_HEIGHT_DIP, StartMenuAction, StartMenuActionCallback, apps_launcher_view,
 };
 pub use dock::{
     DOCK_APPS_LAUNCHER_APP_ID, DOCK_ATTENTION_BOUNCE_CYCLE_SECS, DOCK_ATTENTION_BOUNCE_HOP_SECS,

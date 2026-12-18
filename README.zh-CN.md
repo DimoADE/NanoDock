@@ -256,6 +256,7 @@
   解压至任意目录即可运行 `NanoDock.exe`（同目录附带 `tray_tap.dll`、`README`、`CHANGELOG.md` 与 `LICENSE`）。
 - **历史版本与更新日志**：[GitHub Releases](https://github.com/DimoADE/NanoDock/releases) | [CHANGELOG.md](CHANGELOG.md)
   浏览历史标签版本（`NanoDock-vX.Y.Z-x64-*`），并通过 `SHA256SUMS.txt` 校验文件完整性。
+- **内置自动更新与更新提醒**：NanoDock 启动后自动在后台检查 GitHub Releases 的 `latest.json` 更新清单，发现新版本时弹出原生液态玻璃更新提醒横幅；也可在 **设置 → 关于与帮助 → 软件更新** 中手动检查、跳过版本，或一键下载并通过 **SHA-256 完整性校验** 后自动静默升级重启（同时支持安装版与绿色便携版）。推送 `v*` 标签即可由 GitHub Actions CI/CD 自动完成测试、打包、生成 `latest.json` 与发布。
 
 ### 快速安全体验提示
 

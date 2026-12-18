@@ -25,6 +25,7 @@ pub use layered_cloak::{
     WS_EX_LAYERED_BIT, Win32LayeredWindowOps, emergency_restore_all_layered_cloaks,
     try_cloak_via_layered_alpha, try_cloak_via_layered_alpha_with_ops,
 };
+pub(crate) use layered_cloak::{reassert_layered_zero_alpha, try_cloak_via_layered_zero_alpha};
 pub use min_animate::{
     DEFAULT_MIN_ANIMATE_RESTORE_DELAY, MinAnimateGuard, MinAnimateOps, MinAnimateState,
     MinAnimateSuppressor, Win32MinAnimateOps, emergency_restore_min_animate,

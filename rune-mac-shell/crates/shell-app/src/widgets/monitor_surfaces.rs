@@ -153,9 +153,12 @@ pub(super) fn sync_widget_backdrop_capture(
         capture.stop();
         return;
     };
-    // Crop the capture target to the union bounding box of active widget cards whenever cards
-    // cover less than the whole screen, so wallpaper capture + GPU composite work on e.g. a
-    // 1200x500 card union instead of the full 4K monitor surface.
+    // Keep `pos` and `size` aligned 1:1 with the full desktop widgets window viewport so
+    // `OpticalCompositor` samples `lens_surface` at exact window pixel coordinates, while
+    // passing the tight card union `[cl, ct, cr, cb]` as the optical lens probe rect.
+    // Respect `state.allow_screenshots` so live wallpaper engines (e.g. Wallpaper Engine)
+    // refract cleanly via monitor capture when screenshot exclusion is enabled, and static
+    // wallpapers refract without `WDA_EXCLUDEFROMCAPTURE` when screenshots are allowed.
     let cl = l.max(win_rect.left);
     let ct = t.max(win_rect.top);
     let cr = r.min(win_rect.right);
@@ -164,21 +167,13 @@ pub(super) fn sync_widget_backdrop_capture(
         capture.stop();
         return;
     }
-    let cropped_pos = (cl, ct);
-    let cropped_size = (cr - cl, cb - ct);
-    let full_size = (win_rect.width(), win_rect.height());
-    let (pos, size) = if cropped_pos == (win_rect.left, win_rect.top) && cropped_size == full_size {
-        ((win_rect.left, win_rect.top), full_size)
-    } else {
-        (cropped_pos, cropped_size)
-    };
     capture.sync_with_lens(
         surf.hwnd(),
-        pos,
-        size,
-        Some([pos.0, pos.1, pos.0 + size.0, pos.1 + size.1]),
+        (win_rect.left, win_rect.top),
+        (win_rect.width(), win_rect.height()),
+        Some([cl, ct, cr, cb]),
         true,
-        true,
+        state.allow_screenshots,
     );
 }
 
@@ -538,6 +533,15 @@ impl DesktopWidgetsController {
         self.sync_all_monitor_surfaces(false);
     }
 
+    /// Updates whether desktop widget Liquid Glass capture must remain screenshot-visible.
+    pub fn set_allow_screenshots(&mut self, allow: bool) {
+        if self.allow_screenshots == allow {
+            return;
+        }
+        self.allow_screenshots = allow;
+        self.sync_all_monitor_surfaces(false);
+    }
+
     /// Publishes updated `DesktopWidgetsState` and Win32 `DesktopWidgetsSurfaceTarget` across
     /// primary and all connected secondary monitors.
     pub(crate) fn sync_all_monitor_surfaces(&mut self, force_zorder_check: bool) {
@@ -546,6 +550,7 @@ impl DesktopWidgetsController {
         let policy = self.layout.appearance_policy;
         let card_style = self.layout.desktop_card_style;
         let surface_style = self.surface_style;
+        let allow_screenshots = self.allow_screenshots;
         let dark = self.dark;
         let rt_trans = self.reduce_transparency;
         let r_motion = self.reduce_motion;
@@ -574,6 +579,7 @@ impl DesktopWidgetsController {
                 st.blur_percent = surface_style.blur_percent;
                 st.glass_tinted = surface_style.glass_tinted;
                 st.frosted = surface_style.is_frosted();
+                st.allow_screenshots = allow_screenshots;
                 st.dark = dark;
                 st.reduce_transparency = rt_trans;
                 st.desktop_focused = focused;
@@ -630,6 +636,7 @@ impl DesktopWidgetsController {
         let policy = self.layout.appearance_policy;
         let card_style = self.layout.desktop_card_style;
         let surface_style = self.surface_style;
+        let allow_screenshots = self.allow_screenshots;
         let dark = self.dark;
         let rt_trans = self.reduce_transparency;
         let r_motion = self.reduce_motion;
@@ -717,6 +724,7 @@ impl DesktopWidgetsController {
                 st.blur_percent = surface_style.blur_percent;
                 st.glass_tinted = surface_style.glass_tinted;
                 st.frosted = surface_style.is_frosted();
+                st.allow_screenshots = allow_screenshots;
                 st.dark = dark;
                 st.reduce_transparency = rt_trans;
                 st.desktop_focused = focused;

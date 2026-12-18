@@ -2,6 +2,7 @@
 
 use rustc_hash::FxHashMap;
 
+use crate::hydrate::worker::filetime_100ns_to_epoch_secs;
 use crate::index::volume_index::{ExcludeFilter, PARENT_ROOT, VolumeIndex, node_attr};
 use crate::usn::types::{Fid, Usn, reason};
 
@@ -11,6 +12,7 @@ pub struct UsnChangeRecord {
     pub fid: Fid,
     pub parent_fid: Fid,
     pub usn: Usn,
+    pub timestamp_100ns: i64,
     pub reason: u32,
     pub file_attributes: u32,
     pub name: String,
@@ -23,15 +25,21 @@ pub enum CoalescedOp {
         parent_fid: Fid,
         file_attributes: u32,
         name: String,
+        usn: Usn,
+        timestamp_100ns: i64,
     },
     Delete,
     RenameOrMove {
         parent_fid: Fid,
         file_attributes: u32,
         name: String,
+        usn: Usn,
+        timestamp_100ns: i64,
     },
     MetadataInvalidate {
         file_attributes: u32,
+        usn: Usn,
+        timestamp_100ns: i64,
     },
 }
 
@@ -102,6 +110,8 @@ impl UsnCoalescer {
                     parent_fid: rec.parent_fid,
                     file_attributes: rec.file_attributes,
                     name: rec.name.clone(),
+                    usn: rec.usn,
+                    timestamp_100ns: rec.timestamp_100ns,
                 },
             );
             return;
@@ -113,11 +123,15 @@ impl UsnCoalescer {
                     parent_fid: rec.parent_fid,
                     file_attributes: rec.file_attributes,
                     name: rec.name.clone(),
+                    usn: rec.usn,
+                    timestamp_100ns: rec.timestamp_100ns,
                 },
                 _ => CoalescedOp::RenameOrMove {
                     parent_fid: rec.parent_fid,
                     file_attributes: rec.file_attributes,
                     name: rec.name.clone(),
+                    usn: rec.usn,
+                    timestamp_100ns: rec.timestamp_100ns,
                 },
             };
             if !self.ops.contains_key(&rec.fid) {
@@ -130,16 +144,34 @@ impl UsnCoalescer {
         if is_meta_change {
             match self.ops.get_mut(&rec.fid) {
                 Some(CoalescedOp::Create {
-                    file_attributes, ..
+                    file_attributes,
+                    usn,
+                    timestamp_100ns,
+                    ..
                 })
                 | Some(CoalescedOp::RenameOrMove {
-                    file_attributes, ..
+                    file_attributes,
+                    usn,
+                    timestamp_100ns,
+                    ..
                 }) => {
                     *file_attributes = rec.file_attributes;
+                    *usn = (*usn).max(rec.usn);
+                    if rec.timestamp_100ns > 0 {
+                        *timestamp_100ns = rec.timestamp_100ns;
+                    }
                 }
                 Some(CoalescedOp::Delete) => {}
-                Some(CoalescedOp::MetadataInvalidate { file_attributes }) => {
+                Some(CoalescedOp::MetadataInvalidate {
+                    file_attributes,
+                    usn,
+                    timestamp_100ns,
+                }) => {
                     *file_attributes = rec.file_attributes;
+                    *usn = (*usn).max(rec.usn);
+                    if rec.timestamp_100ns > 0 {
+                        *timestamp_100ns = rec.timestamp_100ns;
+                    }
                 }
                 None => {
                     self.order.push(rec.fid);
@@ -147,6 +179,8 @@ impl UsnCoalescer {
                         rec.fid,
                         CoalescedOp::MetadataInvalidate {
                             file_attributes: rec.file_attributes,
+                            usn: rec.usn,
+                            timestamp_100ns: rec.timestamp_100ns,
                         },
                     );
                 }
@@ -216,11 +250,15 @@ fn apply_single_op<F>(
             parent_fid,
             file_attributes,
             name,
+            usn,
+            timestamp_100ns,
         }
         | CoalescedOp::RenameOrMove {
             parent_fid,
             file_attributes,
             name,
+            usn,
+            timestamp_100ns,
         } => {
             let lower_seg = name.to_lowercase();
             let parent_local_id = vol.node_for_fid(parent_fid).unwrap_or(PARENT_ROOT);
@@ -238,7 +276,7 @@ fn apply_single_op<F>(
                 None
             };
 
-            if let Some(existing) = vol.node_for_fid(fid) {
+            let local_id = if let Some(existing) = vol.node_for_fid(fid) {
                 let safe_parent = if parent_local_id == existing {
                     PARENT_ROOT
                 } else {
@@ -251,6 +289,7 @@ fn apply_single_op<F>(
                     file_attributes,
                     py.as_deref(),
                 );
+                existing
             } else {
                 vol.push_resolved_record(
                     fid,
@@ -258,12 +297,34 @@ fn apply_single_op<F>(
                     &name,
                     file_attributes,
                     py.as_deref(),
+                )
+            };
+            if usn > 0 {
+                vol.set_node_usn(local_id, usn);
+            }
+            if timestamp_100ns > 0 {
+                vol.set_node_modified_secs(
+                    local_id,
+                    filetime_100ns_to_epoch_secs(timestamp_100ns),
                 );
             }
         }
-        CoalescedOp::MetadataInvalidate { file_attributes } => {
+        CoalescedOp::MetadataInvalidate {
+            file_attributes,
+            usn,
+            timestamp_100ns,
+        } => {
             if let Some(local_id) = vol.node_for_fid(fid) {
-                vol.invalidate_meta(local_id);
+                vol.invalidate_known_meta(local_id);
+                if usn > 0 {
+                    vol.set_node_usn(local_id, usn);
+                }
+                if timestamp_100ns > 0 {
+                    vol.set_node_modified_secs(
+                        local_id,
+                        filetime_100ns_to_epoch_secs(timestamp_100ns),
+                    );
+                }
                 if let Some(bits) = vol.attr_bits.get_mut(local_id as usize) {
                     let preserved = *bits & (node_attr::DELETED | node_attr::NON_ASCII);
                     let updated = crate::index::volume_index::encode_attr_bits(file_attributes, true);

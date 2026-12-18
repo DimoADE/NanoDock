@@ -456,17 +456,19 @@ impl NanoMonitorState {
         false
     }
 
-    /// Returns filtered and sorted processes, honoring `frozen_order` while order is locked.
-    pub fn filtered_sorted_processes(&self) -> Vec<&MonitorProcessItem> {
+    /// Returns indices into `self.processes` matching active filters and sort order.
+    pub fn filtered_sorted_process_indices(&self) -> Vec<usize> {
         let query = self.search.text.trim().to_ascii_lowercase();
         let apply_chip = self.active_tab == MonitorTab::Processes;
-        let mut rows: Vec<&MonitorProcessItem> = self
+        let mut indices: Vec<usize> = self
             .processes
             .iter()
-            .filter(|p| p.pid != 0 && !p.name.eq_ignore_ascii_case("System Idle Process"))
-            .filter(|p| self.show_system_processes || !p.is_system)
-            .filter(|p| !apply_chip || matches_filter_chip(p, self.proc_filter))
-            .filter(|p| matches_process_query(p, &query))
+            .enumerate()
+            .filter(|(_, p)| p.pid != 0 && !p.name.eq_ignore_ascii_case("System Idle Process"))
+            .filter(|(_, p)| self.show_system_processes || !p.is_system)
+            .filter(|(_, p)| !apply_chip || matches_filter_chip(p, self.proc_filter))
+            .filter(|(_, p)| matches_process_query(p, &query))
+            .map(|(i, _)| i)
             .collect();
 
         if let Some(frozen) = &self.frozen_order {
@@ -475,59 +477,90 @@ impl NanoMonitorState {
                 .enumerate()
                 .map(|(idx, &pid)| (pid, idx))
                 .collect();
-            rows.sort_by(|a, b| {
+            indices.sort_by(|&ai, &bi| {
+                let a = &self.processes[ai];
+                let b = &self.processes[bi];
                 let ia = order_index.get(&a.pid).copied().unwrap_or(usize::MAX);
                 let ib = order_index.get(&b.pid).copied().unwrap_or(usize::MAX);
                 ia.cmp(&ib).then_with(|| a.pid.cmp(&b.pid))
             });
-            return rows;
+            return indices;
         }
 
         let col = self.sort_col;
         let dir = self.sort_dir;
-        rows.sort_by(|a, b| compare_processes(a, b, col, dir));
-        rows
+        indices.sort_by(|&ai, &bi| compare_processes(&self.processes[ai], &self.processes[bi], col, dir));
+        indices
     }
 
-    /// Returns startup applications filtered by the toolbar search query.
-    pub fn filtered_startup_apps(&self) -> Vec<&MonitorStartupItem> {
+    /// Returns filtered and sorted processes, honoring `frozen_order` while order is locked.
+    pub fn filtered_sorted_processes(&self) -> Vec<&MonitorProcessItem> {
+        self.filtered_sorted_process_indices()
+            .into_iter()
+            .map(|i| &self.processes[i])
+            .collect()
+    }
+
+    /// Returns indices into `self.startup_apps` filtered by the toolbar search query.
+    pub fn filtered_startup_app_indices(&self) -> Vec<usize> {
         let query = self.search.text.trim().to_ascii_lowercase();
         self.startup_apps
             .iter()
-            .filter(|item| {
+            .enumerate()
+            .filter(|(_, item)| {
                 query.is_empty()
                     || contains_ascii_ignore_case(&item.name, &query)
                     || contains_ascii_ignore_case(&item.publisher, &query)
                     || contains_ascii_ignore_case(&item.source_label, &query)
             })
+            .map(|(i, _)| i)
             .collect()
     }
 
-    /// Returns Windows services filtered by status chip (`0=All, 1=Running, 2=Stopped`) and search.
-    pub fn filtered_services(&self) -> Vec<&MonitorServiceItem> {
+    /// Returns startup applications filtered by the toolbar search query.
+    pub fn filtered_startup_apps(&self) -> Vec<&MonitorStartupItem> {
+        self.filtered_startup_app_indices()
+            .into_iter()
+            .map(|i| &self.startup_apps[i])
+            .collect()
+    }
+
+    /// Returns indices into `self.services` filtered by status chip and search query.
+    pub fn filtered_service_indices(&self) -> Vec<usize> {
         let query = self.search.text.trim().to_ascii_lowercase();
         self.services
             .iter()
-            .filter(|svc| match self.service_filter {
+            .enumerate()
+            .filter(|(_, svc)| match self.service_filter {
                 1 => svc.status.eq_ignore_ascii_case("running"),
                 2 => svc.status.eq_ignore_ascii_case("stopped"),
                 _ => true,
             })
-            .filter(|svc| {
+            .filter(|(_, svc)| {
                 query.is_empty()
                     || contains_ascii_ignore_case(&svc.name, &query)
                     || contains_ascii_ignore_case(&svc.display_name, &query)
                     || (svc.pid > 0 && svc.pid.to_string().contains(&query))
             })
+            .map(|(i, _)| i)
             .collect()
     }
 
-    /// Returns ports filtered by the toolbar search query.
-    pub fn filtered_ports(&self) -> Vec<&MonitorPortItem> {
+    /// Returns Windows services filtered by status chip (`0=All, 1=Running, 2=Stopped`) and search.
+    pub fn filtered_services(&self) -> Vec<&MonitorServiceItem> {
+        self.filtered_service_indices()
+            .into_iter()
+            .map(|i| &self.services[i])
+            .collect()
+    }
+
+    /// Returns indices into `self.ports` filtered by the toolbar search query.
+    pub fn filtered_port_indices(&self) -> Vec<usize> {
         let query = self.search.text.trim().to_ascii_lowercase();
         self.ports
             .iter()
-            .filter(|port| {
+            .enumerate()
+            .filter(|(_, port)| {
                 query.is_empty()
                     || port.local_port.to_string().contains(&query)
                     || port.remote_port.to_string().contains(&query)
@@ -536,6 +569,15 @@ impl NanoMonitorState {
                     || contains_ascii_ignore_case(&port.protocol, &query)
                     || contains_ascii_ignore_case(&port.local_addr, &query)
             })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Returns ports filtered by the toolbar search query.
+    pub fn filtered_ports(&self) -> Vec<&MonitorPortItem> {
+        self.filtered_port_indices()
+            .into_iter()
+            .map(|i| &self.ports[i])
             .collect()
     }
 }

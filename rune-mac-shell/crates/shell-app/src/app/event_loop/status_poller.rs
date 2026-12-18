@@ -83,7 +83,7 @@ pub(crate) fn spawn_status_and_media_poller(
                         let dw_hwnd = wake.hwnd();
                         if dw_hwnd != 0
                             && wake.is_expected_visible()
-                            && shell_compositor::is_desktop_widgets_buried_or_hidden(dw_hwnd)
+                            && shell_compositor::is_desktop_widgets_zorder_misplaced(dw_hwnd)
                         {
                             let _ = shell_compositor::post_desktop_widgets_zorder_sync(dw_hwnd);
                         }
@@ -275,4 +275,5 @@ fn has_any_overlay_open(runtime: &ShellRuntime) -> bool {
         || !runtime.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
         || std::sync::OnceLock::get(&runtime.widget_gallery).is_some_and(|w| w.is_visible())
         || std::sync::OnceLock::get(&runtime.add_apps_dialog).is_some_and(|w| w.is_visible())
+        || std::sync::OnceLock::get(&runtime.onboarding_window).is_some_and(|w| w.is_visible())
 }

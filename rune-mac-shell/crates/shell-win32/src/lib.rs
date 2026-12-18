@@ -65,7 +65,7 @@ pub use controls::{
     AboutPcInfo, LaunchResult, MediaStatus, TileMode, WifiStatus, WindowAction,
     allow_set_foreground_window_any, allow_set_foreground_window_pid, are_desktop_icons_visible,
     center_window_75_percent, close_window, compute_tiled_rect, current_os_version,
-    execute_window_action, focus_specific_hwnd, force_quit_window_process, get_about_pc_summary,
+    current_windows_user_display_name, execute_window_action, focus_specific_hwnd, force_quit_window_process, get_about_pc_summary,
     has_file_association, is_protected_system_process, is_window_minimized, is_window_topmost,
     lock_workstation,
     maximize_window, minimize_window, open_computer_management, open_control_panel,
@@ -181,7 +181,8 @@ pub use genie_fsm::{
 };
 pub use genie_hook::{
     CtrlShiftEscHook, GenieMinimizeHook, GenieMinimizeTrigger, GenieRawMouseFeed,
-    GenieSnapshotCache, LowLevelMouseHook, WinEHotkeyHook, WindowBgraSnapshot, bgra_to_rgba_bytes,
+    GenieSnapshotCache, LowLevelMouseHook, WinEHotkeyHook, WinStartMenuHook, WindowBgraSnapshot,
+    bgra_to_rgba_bytes,
     capture_window_bgra, capture_window_bgra_with_max_width, capture_window_rgba_thumbnail,
     downscale_bgra_to_rgba_thumbnail,
     emergency_uninstall_win_e_hook, is_ctrl_shift_esc_chord, is_live_window,

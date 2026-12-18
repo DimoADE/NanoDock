@@ -4,12 +4,13 @@
 //!   table supporting Grouped (by app), Flat, and Tree modes.
 //! - 5 Hardware Device tabs: focused compact tables sized for the right-hand telemetry drawer.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use macos_kit::containers::{
-    MacOutlineNode, MacOutlineNodeMeta, MacOutlineView, MacScrollArea, MacScrollState, MacTable,
-    MacTableCell, MacTableColumn, MacTableRow, SortDirection, compute_virtual_window,
-    count_visible_outline_meta,
+    MacOutlineNode, MacOutlineView, MacScrollArea, MacScrollState, MacTable, MacTableCell,
+    MacTableColumn, MacTableRow, SortDirection,
 };
 use macos_kit::controls::MacSwitch;
 use macos_kit::icons::MacIcon;
@@ -30,7 +31,6 @@ use super::strings::MonitorLabel;
 
 const ROW_HEIGHT_DIP: f32 = 28.0;
 const SUBBAR_HEIGHT_DIP: f32 = 38.0;
-const OVERSCAN_ROWS: usize = 6;
 const MIB: u64 = 1024 * 1024;
 const KIB: u64 = 1024;
 
@@ -39,53 +39,30 @@ pub(super) fn build_process_table_area(
     theme: &MacTheme,
     viewport_height_dip: f32,
 ) -> El {
+    let _ = viewport_height_dip;
     let pal = monitor_palette(s.dark, s.reduce_transparency);
     let show_subbar = s.active_tab == MonitorTab::Processes;
-    let table_h = if show_subbar {
-        (viewport_height_dip - SUBBAR_HEIGHT_DIP).max(120.0)
-    } else {
-        viewport_height_dip.max(120.0)
-    };
 
-    let rows = s.filtered_sorted_processes();
-    let body = if rows.is_empty() {
+    let row_indices = s.filtered_sorted_process_indices();
+    let body = if row_indices.is_empty() {
         build_empty_state(MonitorLabel::ProcessEmpty.text(s.locale), theme)
     } else {
         let columns = columns_for_tab(s.active_tab, s.locale);
-        let scroll_y = s.scroll_state.current_offset_y();
-        let (table_el, visible_total) = if s.active_tab == MonitorTab::Processes {
+        let table_el = if s.active_tab == MonitorTab::Processes {
             match s.effective_proc_view_mode() {
                 ProcessViewMode::Grouped => {
-                    build_grouped_outline(s, &rows, columns, scroll_y, table_h, &pal, theme)
+                    build_grouped_outline(s, &row_indices, columns, &pal, theme)
                 }
-                ProcessViewMode::Tree => {
-                    build_tree_outline(s, &rows, columns, scroll_y, table_h, &pal, theme)
-                }
-                ProcessViewMode::Flat => (
-                    build_flat_table(s, &rows, columns, scroll_y, table_h, &pal, theme),
-                    rows.len(),
-                ),
+                ProcessViewMode::Tree => build_tree_outline(s, &row_indices, columns, &pal, theme),
+                ProcessViewMode::Flat => build_flat_table(s, row_indices, columns, &pal, theme),
             }
         } else if s.tree_mode {
-            build_tree_outline(s, &rows, columns, scroll_y, table_h, &pal, theme)
+            build_tree_outline(s, &row_indices, columns, &pal, theme)
         } else {
-            (
-                build_flat_table(s, &rows, columns, scroll_y, table_h, &pal, theme),
-                rows.len(),
-            )
+            build_flat_table(s, row_indices, columns, &pal, theme)
         };
 
-        wrap_virtual_scroll_area(
-            "monitor-proc-scroll",
-            table_el,
-            &s.scroll_state,
-            visible_total,
-            ROW_HEIGHT_DIP,
-            table_h,
-            OVERSCAN_ROWS,
-            |st| &st.scroll_state,
-            theme,
-        )
+        wrap_virtual_scroll_area("monitor-proc-scroll", table_el, &s.scroll_state, theme)
     };
 
     let mut pane = col()
@@ -209,60 +186,33 @@ fn filter_chip(
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn wrap_virtual_scroll_area(
     scroll_key: &'static str,
     table_el: El,
     scroll_state: &MacScrollState,
-    total_rows: usize,
-    row_height: f32,
-    viewport_h: f32,
-    overscan: usize,
-    scroll_getter: fn(&NanoMonitorState) -> &MacScrollState,
     theme: &MacTheme,
 ) -> El {
-    let scroll_y = scroll_state.current_offset_y();
-    let rendered = compute_virtual_window(total_rows, row_height, scroll_y, viewport_h, overscan);
-    let area = MacScrollArea::new(scroll_key, table_el)
+    MacScrollArea::new(scroll_key, table_el)
         .state(scroll_state)
         .edge_style(ScrollEdgeStyle::Soft)
         .grow(1.0)
-        .build(theme);
-    if rendered.start == 0 && rendered.end >= total_rows {
-        return area;
-    }
-    area.on_wheel(move |state: &mut NanoMonitorState, ev, tx: &mut Tx| {
-        let cur_y = scroll_getter(state).current_offset_y();
-        let cur_slice =
-            compute_virtual_window(total_rows, row_height, cur_y, viewport_h, overscan);
-        let est_sub =
-            compute_virtual_window(total_rows, row_height, (cur_y - ev.dy).max(0.0), viewport_h, overscan);
-        let est_add =
-            compute_virtual_window(total_rows, row_height, (cur_y + ev.dy).max(0.0), viewport_h, overscan);
-        let unchanged = cur_slice.start == rendered.start
-            && cur_slice.end == rendered.end
-            && est_sub.start == rendered.start
-            && est_sub.end == rendered.end
-            && est_add.start == rendered.start
-            && est_add.end == rendered.end;
-        if unchanged {
-            tx.live_only();
-        } else {
-            tx.wake_after(std::time::Duration::ZERO);
-        }
-        false
-    })
+        .build(theme)
 }
 
 fn build_flat_table(
     s: &NanoMonitorState,
-    rows: &[&MonitorProcessItem],
+    row_indices: Vec<usize>,
     columns: Vec<MacTableColumn>,
-    scroll_y: f32,
-    viewport_h: f32,
     pal: &MonitorPalette,
     theme: &MacTheme,
 ) -> El {
+    let count = row_indices.len();
+    let indices = Arc::new(row_indices);
+    let keys_idx = Arc::clone(&indices);
+    let build_idx = Arc::clone(&indices);
+    let pal_owned = *pal;
+    let theme_owned = *theme;
+
     MacTable::new()
         .key("monitor-proc-table")
         .columns(columns)
@@ -275,13 +225,20 @@ fn build_flat_table(
                 state.toggle_sort(col);
             }
         })
-        .build_lazy_virtual(
-            rows,
-            scroll_y,
-            viewport_h,
-            OVERSCAN_ROWS,
+        .build_native_virtual_rows(
+            count,
+            move |st: &NanoMonitorState, i| {
+                let pid = st
+                    .processes
+                    .get(keys_idx[i])
+                    .map_or(i as u32, |p| p.pid);
+                Cow::Owned(format!("proc-row-{pid}"))
+            },
+            move |st: &NanoMonitorState, i| {
+                let p = &st.processes[build_idx[i]];
+                build_flat_row(st, p, &pal_owned, &theme_owned)
+            },
             theme,
-            |&proc_item, _| build_flat_row(s, proc_item, pal, theme),
         )
 }
 
@@ -315,26 +272,31 @@ fn build_flat_row(
         })
 }
 
-enum GroupedRowMeta<'a> {
-    Leaf(&'a MonitorProcessItem),
+enum FlatGroupedRow {
+    Leaf {
+        proc_idx: usize,
+        depth: usize,
+        key: String,
+    },
     Group {
         name: String,
-        items: Vec<&'a MonitorProcessItem>,
+        key: String,
+        proc_indices: Vec<usize>,
+        expanded: bool,
     },
 }
 
 fn build_grouped_outline(
     s: &NanoMonitorState,
-    rows: &[&MonitorProcessItem],
+    row_indices: &[usize],
     columns: Vec<MacTableColumn>,
-    scroll_y: f32,
-    viewport_h: f32,
     pal: &MonitorPalette,
     theme: &MacTheme,
-) -> (El, usize) {
+) -> El {
     let mut group_order: Vec<String> = Vec::new();
-    let mut grouped: HashMap<String, Vec<&MonitorProcessItem>> = HashMap::new();
-    for &p in rows {
+    let mut grouped: HashMap<String, Vec<usize>> = HashMap::new();
+    for &idx in row_indices {
+        let p = &s.processes[idx];
         let key = if p.app_group.trim().is_empty() {
             p.name.clone()
         } else {
@@ -343,58 +305,51 @@ fn build_grouped_outline(
         if !grouped.contains_key(&key) {
             group_order.push(key.clone());
         }
-        grouped.entry(key).or_default().push(p);
+        grouped.entry(key).or_default().push(idx);
     }
 
-    let mut roots: Vec<MacOutlineNodeMeta<GroupedRowMeta<'_>>> =
-        Vec::with_capacity(group_order.len());
+    let mut flat: Vec<FlatGroupedRow> = Vec::with_capacity(row_indices.len());
     for group_name in group_order {
         let Some(items) = grouped.remove(&group_name) else {
             continue;
         };
         if items.len() == 1 {
-            let p = items[0];
-            let selected = s.selected_pid.is_some_and(|(pid, _)| pid == p.pid);
-            roots.push(
-                MacOutlineNodeMeta::new(format!("proc-node-{}", p.pid), GroupedRowMeta::Leaf(p))
-                    .selected(selected),
-            );
+            let proc_idx = items[0];
+            let pid = s.processes[proc_idx].pid;
+            flat.push(FlatGroupedRow::Leaf {
+                proc_idx,
+                depth: 0,
+                key: format!("proc-node-{pid}"),
+            });
         } else {
             let expanded = s.expanded_groups.contains(&group_name);
-            let child_metas: Vec<MacOutlineNodeMeta<GroupedRowMeta<'_>>> = if expanded {
-                items
-                    .iter()
-                    .map(|&child| {
-                        let selected = s.selected_pid.is_some_and(|(pid, _)| pid == child.pid);
-                        MacOutlineNodeMeta::new(
-                            format!("proc-node-{}", child.pid),
-                            GroupedRowMeta::Leaf(child),
-                        )
-                        .selected(selected)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
             let node_id = format!("proc-group-{group_name}");
-            let mut meta = MacOutlineNodeMeta::new(
-                node_id,
-                GroupedRowMeta::Group {
-                    name: group_name,
-                    items,
-                },
-            )
-            .expanded(expanded)
-            .has_children(true);
-            if !child_metas.is_empty() {
-                meta = meta.children(child_metas);
+            let child_indices = if expanded { items.clone() } else { Vec::new() };
+            flat.push(FlatGroupedRow::Group {
+                name: group_name,
+                key: node_id,
+                proc_indices: items,
+                expanded,
+            });
+            for child_idx in child_indices {
+                let pid = s.processes[child_idx].pid;
+                flat.push(FlatGroupedRow::Leaf {
+                    proc_idx: child_idx,
+                    depth: 1,
+                    key: format!("proc-node-{pid}"),
+                });
             }
-            roots.push(meta);
         }
     }
 
-    let visible_total = count_visible_outline_meta(&roots);
-    let el = MacOutlineView::new()
+    let count = flat.len();
+    let flat_arc = Arc::new(flat);
+    let keys_arc = Arc::clone(&flat_arc);
+    let build_arc = Arc::clone(&flat_arc);
+    let pal_owned = *pal;
+    let theme_owned = *theme;
+
+    MacOutlineView::new()
         .key("monitor-proc-grouped")
         .columns(columns)
         .sort(s.sort_col.id(), to_kit_dir(s.sort_dir))
@@ -406,20 +361,38 @@ fn build_grouped_outline(
                 state.toggle_sort(col);
             }
         })
-        .build_lazy_virtual(
-            &roots,
-            scroll_y,
-            viewport_h,
-            OVERSCAN_ROWS,
-            theme,
-            |meta, _| match &meta.data {
-                GroupedRowMeta::Leaf(p) => build_leaf_outline_node(s, p, pal, theme),
-                GroupedRowMeta::Group { name, items } => {
-                    build_app_group_row(s, name, items, meta.expanded, pal, theme)
+        .build_native_virtual_rows(
+            count,
+            move |_st: &NanoMonitorState, i| match &keys_arc[i] {
+                FlatGroupedRow::Leaf { key, .. } | FlatGroupedRow::Group { key, .. } => {
+                    Cow::Owned(key.clone())
                 }
             },
-        );
-    (el, visible_total)
+            move |st: &NanoMonitorState, i| match &build_arc[i] {
+                FlatGroupedRow::Leaf { proc_idx, depth, .. } => (
+                    build_leaf_outline_node(st, &st.processes[*proc_idx], &pal_owned, &theme_owned),
+                    *depth,
+                    false,
+                ),
+                FlatGroupedRow::Group {
+                    name,
+                    proc_indices,
+                    expanded,
+                    ..
+                } => {
+                    let items: Vec<&MonitorProcessItem> = proc_indices
+                        .iter()
+                        .filter_map(|&pi| st.processes.get(pi))
+                        .collect();
+                    (
+                        build_app_group_row(st, name, &items, *expanded, &pal_owned, &theme_owned),
+                        0,
+                        true,
+                    )
+                }
+            },
+            theme,
+        )
 }
 
 fn build_app_group_row(
@@ -495,34 +468,47 @@ fn build_leaf_outline_node(
         })
 }
 
+struct FlatTreeRow {
+    proc_idx: usize,
+    pid: u32,
+    depth: usize,
+    has_children: bool,
+    expanded: bool,
+}
+
 fn build_tree_outline(
     s: &NanoMonitorState,
-    rows: &[&MonitorProcessItem],
+    row_indices: &[usize],
     columns: Vec<MacTableColumn>,
-    scroll_y: f32,
-    viewport_h: f32,
     pal: &MonitorPalette,
     theme: &MacTheme,
-) -> (El, usize) {
-    let visible_pids: HashSet<u32> = rows.iter().map(|p| p.pid).collect();
-    let mut children_by_parent: HashMap<u32, Vec<&MonitorProcessItem>> = HashMap::new();
-    let mut root_items: Vec<&MonitorProcessItem> = Vec::new();
-    for &p in rows {
+) -> El {
+    let visible_pids: HashSet<u32> = row_indices.iter().map(|&i| s.processes[i].pid).collect();
+    let mut children_by_parent: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut root_indices: Vec<usize> = Vec::new();
+    for &idx in row_indices {
+        let p = &s.processes[idx];
         if p.parent_pid != p.pid && visible_pids.contains(&p.parent_pid) {
-            children_by_parent.entry(p.parent_pid).or_default().push(p);
+            children_by_parent.entry(p.parent_pid).or_default().push(idx);
         } else {
-            root_items.push(p);
+            root_indices.push(idx);
         }
     }
 
     let mut visited = HashSet::new();
-    let roots: Vec<MacOutlineNodeMeta<&MonitorProcessItem>> = root_items
-        .into_iter()
-        .map(|root| build_tree_meta_rec(s, root, &children_by_parent, &mut visited))
-        .collect();
-    let visible_total = count_visible_outline_meta(&roots);
+    let mut flat = Vec::with_capacity(row_indices.len());
+    for root_idx in root_indices {
+        flatten_tree_rec(s, root_idx, 0, &children_by_parent, &mut visited, &mut flat);
+    }
 
-    let el = MacOutlineView::new()
+    let count = flat.len();
+    let flat_arc = Arc::new(flat);
+    let keys_arc = Arc::clone(&flat_arc);
+    let build_arc = Arc::clone(&flat_arc);
+    let pal_owned = *pal;
+    let theme_owned = *theme;
+
+    MacOutlineView::new()
         .key("monitor-proc-outline")
         .columns(columns)
         .sort(s.sort_col.id(), to_kit_dir(s.sort_dir))
@@ -534,52 +520,56 @@ fn build_tree_outline(
                 state.toggle_sort(col);
             }
         })
-        .build_lazy_virtual(
-            &roots,
-            scroll_y,
-            viewport_h,
-            OVERSCAN_ROWS,
-            theme,
-            |meta, _| {
-                let p = meta.data;
+        .build_native_virtual_rows(
+            count,
+            move |_st: &NanoMonitorState, i| Cow::Owned(format!("proc-node-{}", keys_arc[i].pid)),
+            move |st: &NanoMonitorState, i| {
+                let row_meta = &build_arc[i];
+                let p = &st.processes[row_meta.proc_idx];
                 let pid = p.pid;
-                build_leaf_outline_node(s, p, pal, theme)
-                    .expanded(meta.expanded)
+                let node = build_leaf_outline_node(st, p, &pal_owned, &theme_owned)
+                    .expanded(row_meta.expanded)
                     .on_toggle(move |state: &mut NanoMonitorState| {
                         if !state.expanded_pids.remove(&pid) {
                             state.expanded_pids.insert(pid);
                         }
-                    })
+                    });
+                (node, row_meta.depth, row_meta.has_children)
             },
-        );
-    (el, visible_total)
+            theme,
+        )
 }
 
-fn build_tree_meta_rec<'a>(
+fn flatten_tree_rec(
     s: &NanoMonitorState,
-    p: &'a MonitorProcessItem,
-    children_by_parent: &HashMap<u32, Vec<&'a MonitorProcessItem>>,
+    proc_idx: usize,
+    depth: usize,
+    children_by_parent: &HashMap<u32, Vec<usize>>,
     visited: &mut HashSet<u32>,
-) -> MacOutlineNodeMeta<&'a MonitorProcessItem> {
-    visited.insert(p.pid);
-    let pid = p.pid;
+    out: &mut Vec<FlatTreeRow>,
+) {
+    let pid = s.processes[proc_idx].pid;
+    if !visited.insert(pid) {
+        return;
+    }
     let expanded = s.expanded_pids.contains(&pid);
-    let selected = s.selected_pid.is_some_and(|(spid, _)| spid == pid);
     let kids = children_by_parent.get(&pid);
-    let has_kids = kids.is_some_and(|list| list.iter().any(|k| !visited.contains(&k.pid)));
-    let mut meta = MacOutlineNodeMeta::new(format!("proc-node-{pid}"), p)
-        .expanded(expanded)
-        .selected(selected)
-        .has_children(has_kids);
-
+    let has_children =
+        kids.is_some_and(|list| list.iter().any(|&ki| !visited.contains(&s.processes[ki].pid)));
+    out.push(FlatTreeRow {
+        proc_idx,
+        pid,
+        depth,
+        has_children,
+        expanded,
+    });
     if expanded && let Some(list) = kids {
-        for &kid in list {
-            if !visited.contains(&kid.pid) {
-                meta = meta.child(build_tree_meta_rec(s, kid, children_by_parent, visited));
+        for &kid_idx in list {
+            if !visited.contains(&s.processes[kid_idx].pid) {
+                flatten_tree_rec(s, kid_idx, depth + 1, children_by_parent, visited, out);
             }
         }
     }
-    meta
 }
 
 fn columns_for_tab(tab: MonitorTab, locale: crate::UiLocale) -> Vec<MacTableColumn> {

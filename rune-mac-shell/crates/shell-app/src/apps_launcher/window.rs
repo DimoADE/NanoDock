@@ -187,7 +187,19 @@ impl AppsLauncherController {
             // focus-dismiss arm inside `on_frame_drawn` right after `cloak.lift()`.
             self.prepare_on_monitor_for_reveal(mon, runtime.current_dock_pill_height_dip(), true);
         } else if !self.is_open {
+            let mon = self.resolved_monitor(runtime);
+            let (compact_rect, _) =
+                launcher_rects(mon, runtime.current_dock_pill_height_dip(), false);
             let _ = hide_overlay_window(hwnd, self.backdrop.as_mut());
+            let _reposition_guard = RepositionGuard::enter(hwnd);
+            if position_overlay_window_hidden(hwnd, compact_rect).is_ok() {
+                let _ = notify_window_geometry_sync(
+                    hwnd,
+                    compact_rect.width(),
+                    compact_rect.height(),
+                    None,
+                );
+            }
             runtime.hide_apps_launcher_window();
         }
     }
@@ -201,6 +213,7 @@ impl AppsLauncherController {
             sub.set_enabled(false);
         }
         self.pending_reveal_focus = false;
+        self.closing_anim = false;
         if let Some(capture) = self.capture.as_mut() {
             capture.stop();
         }
@@ -253,24 +266,37 @@ impl AppsLauncherController {
         runtime.open_apps_launcher_window();
     }
 
+    pub(super) fn sync_backdrop_opacity(&mut self, opacity: f32) {
+        if self.reduce_transparency {
+            return;
+        }
+        if let Some(bd) = self.backdrop.as_mut() {
+            let _ = bd.set_opacity(opacity);
+        }
+    }
+
     fn update_backdrop_for_monitor(&mut self, monitor: MonitorMetrics, dock_pill_height_dip: f32) {
-        let want_liquid =
-            !self.fullscreen && !self.reduce_transparency && self.surface_style.is_liquid_glass();
+        let want_liquid = !self.reduce_transparency && self.surface_style.is_liquid_glass();
         let (outer_rect, inner_card_client) =
             launcher_rects(monitor, dock_pill_height_dip, self.fullscreen);
         if want_liquid && self.hwnd != 0 {
-            let card_rect = compute_apps_launcher_card_rect_px(monitor, dock_pill_height_dip);
+            let lens = if self.fullscreen {
+                None
+            } else {
+                let card_rect = compute_apps_launcher_card_rect_px(monitor, dock_pill_height_dip);
+                Some([
+                    card_rect.left,
+                    card_rect.top,
+                    card_rect.right,
+                    card_rect.bottom,
+                ])
+            };
             if let Some(capture) = self.capture.as_mut() {
                 capture.sync_with_lens(
                     self.hwnd,
                     (outer_rect.left, outer_rect.top),
                     (outer_rect.width(), outer_rect.height()),
-                    Some([
-                        card_rect.left,
-                        card_rect.top,
-                        card_rect.right,
-                        card_rect.bottom,
-                    ]),
+                    lens,
                     true,
                     self.allow_screenshots,
                 );
@@ -348,56 +374,91 @@ impl AppsLauncherController {
         if let Some(sub) = self.focus_subclass.as_ref() {
             sub.set_enabled(false);
         }
-        // Position and size atomically under `RepositionGuard` while hidden or DWM-cloaked WITHOUT
-        // `WindowHandle::resize_instant` (which clamps to `rcWork` and clips the bottom strip in
-        // fullscreen mode), then synchronize winit/Rune DPI & swapchain dimensions before Frame 0.
-        let pos_res = {
-            let _reposition_guard = RepositionGuard::enter(self.hwnd);
-            if keep_visible_while_cloaked {
-                position_overlay_window_cloaked(self.hwnd, outer_rect)
-            } else {
-                position_overlay_window_hidden(self.hwnd, outer_rect)
+        let already_positioned =
+            !keep_visible_while_cloaked && !needs_dpi_sync && get_window_rect_px(self.hwnd) == Some(outer_rect);
+        if !already_positioned {
+            // Position and size atomically under `RepositionGuard` while hidden or DWM-cloaked WITHOUT
+            // `WindowHandle::resize_instant` (which clamps to `rcWork` and clips the bottom strip in
+            // fullscreen mode), then synchronize winit/Rune DPI & swapchain dimensions before Frame 0.
+            let pos_res = {
+                let _reposition_guard = RepositionGuard::enter(self.hwnd);
+                if keep_visible_while_cloaked {
+                    position_overlay_window_cloaked(self.hwnd, outer_rect)
+                } else {
+                    position_overlay_window_hidden(self.hwnd, outer_rect)
+                }
+            };
+            if let Err(err) = pos_res {
+                eprintln!("[shell-app] AppsLauncher position_overlay_window failed: {err}");
+                return;
             }
-        };
-        if let Err(err) = pos_res {
-            eprintln!("[shell-app] AppsLauncher position_overlay_window failed: {err}");
-            return;
-        }
-        let target_w = outer_rect.width();
-        let target_h = outer_rect.height();
-        let _ = notify_window_geometry_sync(
-            self.hwnd,
-            target_w,
-            target_h,
-            needs_dpi_sync.then_some(monitor.dpi),
-        );
-        if needs_dpi_sync && get_window_rect_px(self.hwnd) != Some(outer_rect) {
-            let _ = reposition_window_px_atomic(
+            let target_w = outer_rect.width();
+            let target_h = outer_rect.height();
+            let _ = notify_window_geometry_sync(
                 self.hwnd,
-                outer_rect.left,
-                outer_rect.top,
                 target_w,
                 target_h,
+                needs_dpi_sync.then_some(monitor.dpi),
             );
-            let _ = notify_window_geometry_sync(self.hwnd, target_w, target_h, None);
+            if needs_dpi_sync && get_window_rect_px(self.hwnd) != Some(outer_rect) {
+                let _ = reposition_window_px_atomic(
+                    self.hwnd,
+                    outer_rect.left,
+                    outer_rect.top,
+                    target_w,
+                    target_h,
+                );
+                let _ = notify_window_geometry_sync(self.hwnd, target_w, target_h, None);
+            }
         }
         self.update_backdrop_for_monitor(monitor, dock_pill_height_dip);
+        if let Some(bd) = self.backdrop.as_mut()
+            && !self.reduce_transparency
+        {
+            let init_alpha = if self.fullscreen {
+                shell_ui::motion::LAUNCHPAD_ENTER_INITIAL_OPACITY
+            } else {
+                0.08
+            };
+            let _ = bd.set_opacity(init_alpha);
+        }
         self.pending_reveal_focus = true;
         self.set_open_state(true);
     }
 
     pub(super) fn hide_and_release_native(&mut self, runtime: &ShellRuntime) {
         self.pending_reveal_focus = false;
+        self.closing_anim = false;
         if let Some(capture) = self.capture.as_mut() {
             capture.stop();
         }
         if let Some(sub) = self.focus_subclass.as_ref() {
             sub.set_enabled(false);
         }
-        if self.hwnd != 0
-            && let Err(err) = hide_overlay_window(self.hwnd, self.backdrop.as_mut())
-        {
-            eprintln!("[shell-app] AppsLauncher hide_overlay_window failed: {err}");
+        if self.hwnd != 0 {
+            if let Some(bd) = self.backdrop.as_mut() {
+                let _ = bd.set_opacity(1.0);
+            }
+            if let Err(err) = hide_overlay_window(self.hwnd, self.backdrop.as_mut()) {
+                eprintln!("[shell-app] AppsLauncher hide_overlay_window failed: {err}");
+            }
+            // When closing a fullscreen Launchpad while keeping the HWND warm for fast floating
+            // Start Menu wakeups, shrink the hidden surface back to compact floating size so no
+            // fullscreen swapchain lingers in VRAM.
+            if self.fullscreen {
+                let mon = self.resolved_monitor(runtime);
+                let (compact_rect, _) =
+                    launcher_rects(mon, runtime.current_dock_pill_height_dip(), false);
+                let _reposition_guard = RepositionGuard::enter(self.hwnd);
+                if position_overlay_window_hidden(self.hwnd, compact_rect).is_ok() {
+                    let _ = notify_window_geometry_sync(
+                        self.hwnd,
+                        compact_rect.width(),
+                        compact_rect.height(),
+                        None,
+                    );
+                }
+            }
         }
         runtime.hide_apps_launcher_window();
     }

@@ -20,5 +20,6 @@ pub use wake::{
 };
 pub use zorder::{
     DesktopWidgetsZOrderPlan, TopLevelZEntry, compute_desktop_widgets_zorder_plan,
-    is_desktop_widgets_buried_or_hidden,
+    is_desktop_widgets_above_normal_app, is_desktop_widgets_buried_or_hidden,
+    is_desktop_widgets_zorder_misplaced,
 };

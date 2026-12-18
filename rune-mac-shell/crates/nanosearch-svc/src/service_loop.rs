@@ -37,7 +37,7 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 
 use crate::pipe_server::PipeServer;
 use crate::security::encode_wide;
-use crate::volume_actor::StubLiveVolumeSource;
+use crate::volume_actor::LiveVolumeSource;
 
 const SERVICE_DISPLAY_NAME: &str = "NanoDock NanoSearch Indexing Service";
 const SERVICE_DESCRIPTION_TEXT: &str =
@@ -227,7 +227,7 @@ fn wait_until_stopped(svc: SC_HANDLE, max_wait: Duration) {
 /// Runs the Named Pipe server interactively in the foreground console (`--console`).
 pub fn run_console() -> io::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
-    let source = Arc::new(StubLiveVolumeSource::new());
+    let source = Arc::new(LiveVolumeSource::new());
     let server = Arc::new(PipeServer::new(PIPE_NAME, source, Arc::clone(&stop))?);
 
     eprintln!(
@@ -273,7 +273,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     report_status(status_handle, SERVICE_START_PENDING, 0, 0);
 
     let stop = Arc::new(AtomicBool::new(false));
-    let source = Arc::new(StubLiveVolumeSource::new());
+    let source = Arc::new(LiveVolumeSource::new());
     let server = match PipeServer::new(PIPE_NAME, source, stop) {
         Ok(s) => Arc::new(s.with_production_idle_wait()),
         Err(_) => {

@@ -99,6 +99,15 @@ impl WindowEcologyState {
 
         if modes_refreshed {
             self.sync_primary_modes_and_menubar_backdrop(runtime, menubar_compositor);
+            for (_key, wake, _) in runtime.desktop_widgets_surfaces_snapshot() {
+                let dw_hwnd = wake.hwnd();
+                if dw_hwnd != 0
+                    && wake.is_expected_visible()
+                    && shell_compositor::is_desktop_widgets_zorder_misplaced(dw_hwnd)
+                {
+                    let _ = shell_compositor::post_desktop_widgets_zorder_sync(dw_hwnd);
+                }
+            }
         }
         modes_refreshed
     }

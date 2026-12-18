@@ -124,7 +124,7 @@ impl LiveServices {
             }
         };
         let prefs = runtime.files_preferences();
-        if !prefs.enabled || !prefs.default_file_manager {
+        if !prefs.enabled || (!prefs.default_file_manager && !prefs.intercept_win_e) {
             restore();
         }
         if let Err(err) = update(&prefs) {

@@ -219,6 +219,8 @@ pub struct NanoSearchCallbacks {
     pub on_open_settings: Option<NanoSearchSimpleCallback>,
     pub on_upgrade_service: Option<NanoSearchSimpleCallback>,
     pub on_request_viewport_hydrate: Option<NanoSearchHydrateCallback>,
+    /// Callback requesting lazy-loading of the next result page when scrolling near the end.
+    pub on_load_more: Option<NanoSearchSimpleCallback>,
     pub on_window_close: Option<NanoSearchSimpleCallback>,
     pub on_window_minimize: Option<NanoSearchSimpleCallback>,
     pub on_window_maximize: Option<NanoSearchSimpleCallback>,

@@ -8,6 +8,8 @@ mod gpu_panels;
 mod finder;
 mod helpers;
 mod launchpad;
+mod liquid_glass_widgets_and_launcher;
 mod notifications;
 mod unit_interactions;
 mod widget_gallery;
+mod onboarding;

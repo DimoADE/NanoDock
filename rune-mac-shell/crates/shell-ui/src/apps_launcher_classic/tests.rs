@@ -221,8 +221,16 @@ fn classic_rubber_band_scroll_momentum_and_folder_anim_settle_cleanly() {
     let g1080 = gestures::Grid::desktop((1920.0, 1080.0), &c, false);
     assert!(g1080.w > 1700.0, "1080p desktop grid should use wide area, got {}", g1080.w);
     assert!(g1080.h > 920.0, "1080p desktop grid should use tall area, got {}", g1080.h);
-    let gf = gestures::Grid::folder((1920.0, 1080.0));
-    assert!(gf.w >= 600.0 && gf.h >= 480.0);
+    let gf = gestures::Grid::folder_layout((1920.0, 1080.0), &c, 15, false);
+    assert_eq!(gf.grid.columns, 7);
+    assert_eq!(gf.grid.rows, 3);
+    assert_eq!(gf.total_rows, 3);
+    assert!(gf.grid.w >= 900.0 && gf.grid.h >= 360.0);
+    let gf_overflow = gestures::Grid::folder_layout((1920.0, 1080.0), &c, 35, false);
+    assert_eq!(gf_overflow.grid.columns, 7);
+    assert_eq!(gf_overflow.grid.rows, 4);
+    assert_eq!(gf_overflow.total_rows, 5);
+    assert!(gf_overflow.max_scroll_y(35) > 0.0);
 
     // Folder open/close spring animates smoothly and settles with zero lingering closing folder.
     let mut s = fixture();
@@ -268,10 +276,10 @@ fn classic_rubber_band_scroll_momentum_and_folder_anim_settle_cleanly() {
     s.scroll_mode = true;
     {
         let c = s.classic.as_mut().unwrap();
-        c.scroll_max_y = 600.0;
-        c.scroll_y = -60.0;
-        c.scroll_spring.pos = -60.0;
-        c.scroll_spring.retarget(0.0);
+        c.scroll.max_y = 600.0;
+        c.scroll.y = -60.0;
+        c.scroll.spring.pos = -60.0;
+        c.scroll.spring.retarget(0.0);
         let _ = c.sync_scroll_live();
     }
     let mut scroll_rebuilds = 0usize;
@@ -284,8 +292,8 @@ fn classic_rubber_band_scroll_momentum_and_folder_anim_settle_cleanly() {
         }
     }
     assert_eq!(scroll_rebuilds, 0, "in-row overscroll rebound should animate via Live offset with 0 rebuilds");
-    assert!(s.classic.as_ref().unwrap().scroll_spring.settled);
-    assert_eq!(s.classic.as_ref().unwrap().scroll_y, 0.0);
+    assert!(s.classic.as_ref().unwrap().scroll.spring.settled);
+    assert_eq!(s.classic.as_ref().unwrap().scroll.y, 0.0);
     assert!(s.classic.as_ref().unwrap().last_poll_at.is_none());
 }
 
@@ -298,8 +306,8 @@ fn classic_fast_enter_and_liquid_glass_materials_cover_search_and_folders() {
     s.reset_for_open();
     s.arm_classic_fast_enter();
     assert!(
-        s.enter_opacity.get() >= crate::motion::LAUNCHPAD_ENTER_INITIAL_OPACITY - 1e-4,
-        "Frame 0 fullscreen Launchpad opacity should be immediately visible"
+        (s.enter_opacity.get() - crate::motion::LAUNCHPAD_ENTER_INITIAL_OPACITY).abs() < 1e-4,
+        "Frame 0 fullscreen Launchpad opacity should start at fast-enter initial alpha"
     );
     assert!(
         (s.enter_scale.get() - crate::motion::LAUNCHPAD_ENTER_INITIAL_SCALE).abs() < 1e-4
@@ -347,24 +355,30 @@ fn classic_fast_enter_and_liquid_glass_materials_cover_search_and_folders() {
 }
 
 #[test]
-fn classic_multipage_folder_icons_stay_centered_inside_panel_across_pages_and_dpi() {
-    for (size, scale) in [((1280.0, 800.0), 1.0), ((1536.0, 864.0), 1.25), ((1280.0, 720.0), 1.5)] {
+fn classic_folder_nxm_scroll_expand_gap_dismiss_and_no_blue_pin_badge() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (size, scale) in [((1280.0, 800.0), 1.0), ((1536.0, 864.0), 1.25)] {
         let mut s = AppsLauncherState::default();
         s.set_all_apps(
-            (0..45)
+            (0..35)
                 .map(|i| {
                     AppsLauncherItem::new(
                         i.to_string(),
                         format!("Utility App {i}"),
                         AppsLauncherCategory::Utilities,
                     )
+                    .with_pinned(true)
                 })
                 .collect(),
         );
-        let tiles = vec![Tile::Folder {
-            name: "实用程序与工具".into(),
-            members: (0..45).map(|i| i.to_string()).collect(),
-        }];
+        let tiles = vec![
+            Tile::Folder {
+                name: "实用程序与工具".into(),
+                members: (0..35).map(|i| i.to_string()).collect(),
+            },
+            Tile::App("0".into()),
+        ];
         s.classic = Some(ClassicState::new(7, 5, tiles, None));
         s.set_reduce_motion(false);
         s.snap_open_settled();
@@ -372,12 +386,20 @@ fn classic_multipage_folder_icons_stay_centered_inside_panel_across_pages_and_dp
         let mut rt = Runtime::new(s, launcher_view, size, Env::new(false, scale));
         rt.frame(0.0);
 
-        // Open folder with live animation and settle.
-        rt.update(|st, _| {
-            if let Some(c) = &mut st.classic {
-                c.open_folder_with_motion(0, false);
-            }
-        });
+        // No blue top-right pin badge on Launchpad icons even when `is_pinned == true`.
+        assert!(rt.presented("desktop-pinned-dot-0").is_none());
+        assert!(rt.presented("apps-grid-pinned-dot-0").is_none());
+
+        // Clicking folder tile expands it from its tile origin to Launchpad center and hides desktop icons.
+        let (fx, fy) = rt.find("classic-desktop-folder-0").expect("folder tile");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+        let origin = rt.state.classic.as_ref().unwrap().folder_origin_offset;
+        assert!(
+            origin[0].hypot(origin[1]) > 50.0,
+            "folder should animate from its off-center desktop tile position, got {origin:?}"
+        );
         let mut t = 0.0;
         let mut tx = rune::Tx::default();
         for _ in 0..90 {
@@ -385,31 +407,107 @@ fn classic_multipage_folder_icons_stay_centered_inside_panel_across_pages_and_dp
             launcher_poll(&mut rt.state, t, &mut tx);
             rt.frame(1.0 / 60.0);
         }
+        let c_ref = rt.state.classic.as_ref().unwrap();
+        assert_eq!(c_ref.grid_live_opacity.get(), 0.0, "other desktop icons must hide while folder is open");
+        assert!(rt.presented("classic-folder-panel").is_some());
+        assert!(rt.presented("classic-folder-scrollbar").is_some());
 
-        // Flip to Page 3 (index 2 of 5) and settle spring.
-        rt.update(|st, _| gestures::page(st, 2));
-        for _ in 0..90 {
+        // Verify 7-column layout & vertical scroll down reveals row 5 (index 28..35).
+        let fl = gestures::Grid::folder_layout(size, c_ref, 35, false);
+        assert_eq!(fl.grid.columns, 7);
+        assert_eq!(fl.grid.rows, 4);
+        let (x0, y0) = rt.find("classic-folder-0").expect("col 0 row 0");
+        let (x1, _y1) = rt.find("classic-folder-1").expect("col 1 row 0");
+        assert!(x1 > x0 + 60.0);
+
+        // Clicking folder title must NOT dismiss folder.
+        let (tx_pos, ty_pos) = rt.find("classic-folder-name").expect("folder title");
+        rt.pointer_down(tx_pos, ty_pos);
+        rt.pointer_up(tx_pos, ty_pos);
+        rt.frame(0.02);
+        assert!(rt.state.classic.as_ref().unwrap().folder.is_some());
+
+        // Wheel scroll down smoothly advances folder_scroll.y to reveal row 5.
+        rt.update(|st, tx| {
+            gestures::wheel(st, -180.0, 1.0, size, tx);
+        });
+        for _ in 0..60 {
+            t += 1.0 / 60.0;
+            launcher_poll(&mut rt.state, t, &mut tx);
             rt.frame(1.0 / 60.0);
         }
-
-        let grid = gestures::Grid::folder(size);
-        let (cell_w, _) = grid.cell();
-        let (x0, _) = rt.find("classic-folder-18").expect("col 0 on page 3");
-        let (x1, _) = rt.find("classic-folder-19").expect("col 1 on page 3");
-        let (x2, _) = rt.find("classic-folder-20").expect("col 2 on page 3");
-
-        let expected_c0 = grid.x + 0.5 * cell_w;
-        let expected_c1 = grid.x + 1.5 * cell_w;
-        let expected_c2 = grid.x + 2.5 * cell_w;
         assert!(
-            (x0 - expected_c0).abs() < 2.0
-                && (x1 - expected_c1).abs() < 2.0
-                && (x2 - expected_c2).abs() < 2.0,
-            "folder page 3 icons must stay strictly centered inside panel for size={size:?} scale={scale}: got=({x0:.1}, {x1:.1}, {x2:.1}) expected=({expected_c0:.1}, {expected_c1:.1}, {expected_c2:.1})"
+            rt.state.classic.as_ref().unwrap().folder_scroll.y > 40.0,
+            "wheel scrolling must scroll >4-row folder vertically"
         );
+        assert!(rt.presented("classic-folder-34").is_some());
+
+        // Clicking the empty gap between icon 0 and icon 1 inside the folder shrinks the folder back!
+        let gap_x = (x0 + x1) * 0.5;
+        rt.pointer_down(gap_x, y0);
+        rt.pointer_up(gap_x, y0);
+        rt.frame(0.02);
         assert!(
-            (x1 - size.0 * 0.5).abs() < 2.0,
-            "middle column must align with window/panel horizontal center"
+            rt.state.classic.as_ref().unwrap().folder.is_none(),
+            "clicking gap between folder icons must shrink/close the folder"
+        );
+        for _ in 0..90 {
+            t += 1.0 / 60.0;
+            launcher_poll(&mut rt.state, t, &mut tx);
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (rt.state.classic.as_ref().unwrap().grid_live_opacity.get() - 1.0).abs() < 1e-3,
+            "desktop icons must reappear after folder shrinks back"
         );
     }
+
+    // Fast Launchpad open & close animation lifecycle (and mid-close reopen reversal).
+    let mut s = fixture();
+    s.set_reduce_motion(false);
+    let close_done = Arc::new(AtomicUsize::new(0));
+    let close_done_cb = Arc::clone(&close_done);
+    let last_prog = Arc::new(Mutex::new(0.0f32));
+    let last_prog_cb = Arc::clone(&last_prog);
+    s.callbacks.on_close_animation_complete = Some(Arc::new(move || {
+        close_done_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    s.callbacks.on_open_progress = Some(Arc::new(move |p| {
+        *last_prog_cb.lock().unwrap() = p;
+    }));
+    s.reset_for_open();
+    s.arm_classic_fast_enter();
+    let mut tx = rune::Tx::default();
+    let mut t = 0.0;
+    for _ in 0..60 {
+        t += 1.0 / 60.0;
+        launcher_poll(&mut s, t, &mut tx);
+    }
+    assert!(s.open_anim.settled && (s.enter_opacity.get() - 1.0).abs() < 1e-3);
+    assert!((*last_prog.lock().unwrap() - 1.0).abs() < 1e-3);
+
+    // Mid-close reopen reverses cleanly without firing close completion.
+    assert!(s.begin_close_animation());
+    t += 1.0 / 60.0;
+    launcher_poll(&mut s, t, &mut tx);
+    assert!(s.closing && s.enter_opacity.get() < 1.0);
+    s.resume_open_from_closing();
+    for _ in 0..60 {
+        t += 1.0 / 60.0;
+        launcher_poll(&mut s, t, &mut tx);
+    }
+    assert_eq!(close_done.load(Ordering::SeqCst), 0);
+    assert!((s.enter_opacity.get() - 1.0).abs() < 1e-3);
+
+    // Full fast close completes and fires `on_close_animation_complete`.
+    assert!(s.begin_close_animation());
+    for _ in 0..60 {
+        t += 1.0 / 60.0;
+        launcher_poll(&mut s, t, &mut tx);
+        if close_done.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert_eq!(close_done.load(Ordering::SeqCst), 1);
+    assert!(!s.is_open && !s.closing && s.enter_opacity.get() <= 0.001);
 }

@@ -50,8 +50,7 @@ impl ShellRuntime {
         }
         self.apply_dock_changes(Some(previous), cfg);
         self.apply_service_settings(previous, cfg);
-        if previous.launcher_mode != cfg.launcher_mode
-            || previous.launcher_rows != cfg.launcher_rows
+        if previous.launcher_rows != cfg.launcher_rows
             || previous.launcher_columns != cfg.launcher_columns
             || previous.excluded_processes != cfg.excluded_processes
             || before.source != after.source
@@ -84,6 +83,7 @@ impl ShellRuntime {
             self.notify_status_worker();
         }
         if (before.shortcuts != after.shortcuts
+            || before.intercept_win_start_menu != after.intercept_win_start_menu
             || before.files.enabled != after.files.enabled
             || before.files.intercept_win_e != after.files.intercept_win_e)
             && let Some(cb) = std::sync::OnceLock::get(&self.shortcut_reload_cb)

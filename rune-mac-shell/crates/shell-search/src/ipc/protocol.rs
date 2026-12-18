@@ -16,8 +16,8 @@ pub const SERVICE_NAME: &str = "NanoSearchService";
 /// Strict SDDL DACL: LocalSystem (SY) full, Administrators (BA) full, local INTERACTIVE (IU) RW.
 pub const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
-/// Current binary framing protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Current binary framing protocol version (v2 adds MFT `usn` and USN `timestamp_100ns`).
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum accepted single frame size (16 MiB) to guard against malformed payloads.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -40,6 +40,7 @@ pub struct IpcVolumeInfo {
 pub struct PackedMftRecord {
     pub fid: Fid,
     pub parent_fid: Fid,
+    pub usn: Usn,
     pub file_attributes: u32,
     pub name: String,
 }
@@ -50,6 +51,7 @@ pub struct PackedUsnRecord {
     pub fid: Fid,
     pub parent_fid: Fid,
     pub usn: Usn,
+    pub timestamp_100ns: i64,
     pub reason: u32,
     pub file_attributes: u32,
     pub name: String,
@@ -306,6 +308,7 @@ pub fn encode_server_frame(frame: &ServerFrame) -> io::Result<Vec<u8>> {
             for r in records {
                 body.extend_from_slice(&r.fid.raw().to_le_bytes());
                 body.extend_from_slice(&r.parent_fid.raw().to_le_bytes());
+                body.extend_from_slice(&r.usn.to_le_bytes());
                 body.extend_from_slice(&r.file_attributes.to_le_bytes());
                 write_str(&mut body, &r.name)?;
             }
@@ -335,6 +338,7 @@ pub fn encode_server_frame(frame: &ServerFrame) -> io::Result<Vec<u8>> {
                 body.extend_from_slice(&r.fid.raw().to_le_bytes());
                 body.extend_from_slice(&r.parent_fid.raw().to_le_bytes());
                 body.extend_from_slice(&r.usn.to_le_bytes());
+                body.extend_from_slice(&r.timestamp_100ns.to_le_bytes());
                 body.extend_from_slice(&r.reason.to_le_bytes());
                 body.extend_from_slice(&r.file_attributes.to_le_bytes());
                 write_str(&mut body, &r.name)?;
@@ -430,11 +434,13 @@ fn decode_mft_chunk(c: &mut Cursor<'_>) -> io::Result<ServerFrame> {
     for _ in 0..count {
         let fid = Fid(c.read_u128()?);
         let parent_fid = Fid(c.read_u128()?);
+        let usn = c.read_i64()?;
         let file_attributes = c.read_u32()?;
         let name = c.read_str()?;
         records.push(PackedMftRecord {
             fid,
             parent_fid,
+            usn,
             file_attributes,
             name,
         });
@@ -454,6 +460,7 @@ fn decode_usn_batch(c: &mut Cursor<'_>) -> io::Result<ServerFrame> {
         let fid = Fid(c.read_u128()?);
         let parent_fid = Fid(c.read_u128()?);
         let usn = c.read_i64()?;
+        let timestamp_100ns = c.read_i64()?;
         let reason = c.read_u32()?;
         let file_attributes = c.read_u32()?;
         let name = c.read_str()?;
@@ -461,6 +468,7 @@ fn decode_usn_batch(c: &mut Cursor<'_>) -> io::Result<ServerFrame> {
             fid,
             parent_fid,
             usn,
+            timestamp_100ns,
             reason,
             file_attributes,
             name,

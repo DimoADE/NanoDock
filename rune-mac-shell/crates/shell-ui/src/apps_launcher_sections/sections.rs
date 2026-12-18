@@ -6,8 +6,8 @@ use macos_kit::icons::MacIcon;
 use macos_kit::tokens::sizes::SCROLLBAR_INSET_DIP;
 use macos_optical::{MacosOpticalElExt, SquircleIconSpec};
 use rune::{
-    Align, Anim, Color, El, Icon, Key, KeyEvent, ScrollFade, ScrollPos, ScrollSpec, Shadow,
-    SurfaceFit, TextStyle, Tx, col, el, icon, row, spacer, text, text_input,
+    Align, Anim, Color, El, Key, KeyEvent, ScrollFade, ScrollPos, ScrollSpec, Shadow, SurfaceFit,
+    TextStyle, Tx, col, el, icon, row, spacer, text, text_input,
 };
 
 use crate::colors::{
@@ -20,7 +20,7 @@ use crate::tokens::{
     APPS_LAUNCHER_RECENT_SECTION_HEIGHT_DIP, APPS_LAUNCHER_SCROLLBAR_GUTTER_DIP,
     APPS_LAUNCHER_SEARCH_HEIGHT_DIP, APPS_LAUNCHER_SECTION_HEADER_HEIGHT_DIP,
     APPS_LAUNCHER_TILE_GAP_DIP, APPS_LAUNCHER_TILE_HEIGHT_DIP, APPS_LAUNCHER_TILE_ICON_SIZE_DIP,
-    APPS_LAUNCHER_TILE_WIDTH_DIP,
+    APPS_LAUNCHER_TILE_WIDTH_DIP, START_MENU_FOOTER_HEIGHT_DIP,
 };
 
 use super::APPS_LAUNCHER_SCROLL_KEY;
@@ -30,12 +30,6 @@ use super::scrollbar::{
     compute_scrollbar_thumb_metrics, first_visible_item_index_for_offset, scrollbar_thumb_rect_for,
 };
 use super::state::AppsLauncherState;
-
-static LAUNCHER_PIN_ICON: Icon = Icon {
-    name: "apps-launcher-pin",
-    view: 16.0,
-    body: r#"<path d="M5.5 2.5h5l-.8 4.2 2.1 2.1v1.2H8.6v3.5L8 14.5l-.6-1V10H4.2V8.8l2.1-2.1-.8-4.2z" fill="currentColor"/>"#,
-};
 
 pub(super) struct LauncherThemeCtx {
     pub(super) dark: bool,
@@ -68,7 +62,7 @@ fn launcher_tile_icon(item: &AppsLauncherItem, size_dip: f32, key_prefix: &str) 
     // exact same 88% visual footprint centered inside `size_dip x size_dip` so every tile aligns.
     let visual_sq = (size_dip * 0.88).round();
     let radius = (visual_sq * 10.0 / 44.0).clamp(6.0, 12.0);
-    let base = if item.has_icon {
+    if item.has_icon {
         let icon_el = el()
             .key(format!("{key_prefix}-img-{}", item.id))
             .size(size_dip, size_dip);
@@ -107,21 +101,6 @@ fn launcher_tile_icon(item: &AppsLauncherItem, size_dip: f32, key_prefix: &str) 
                             .color(Color::WHITE.alpha(0.95)),
                     ),
             )
-    };
-    if item.is_pinned {
-        let inset = (size_dip - visual_sq) * 0.5;
-        base.child(
-            el().key(format!("{key_prefix}-pinned-dot-{}", item.id))
-                .absolute(size_dip - inset - 11.0, (inset - 2.0).max(-1.0))
-                .size(13.0, 13.0)
-                .center()
-                .radius(6.5)
-                .fill(accent_blue().alpha(0.95))
-                .border(1.0, Color::WHITE.alpha(0.45))
-                .child(icon(&LAUNCHER_PIN_ICON, 8.0).color(Color::WHITE)),
-        )
-    } else {
-        base
     }
 }
 
@@ -159,7 +138,10 @@ pub(super) fn build_search_bar(s: &AppsLauncherState, ctx: &LauncherThemeCtx) ->
                     true
                 }
                 Key::Escape => {
-                    if state.context_menu_app_id.is_some() {
+                    if state.power_menu_open
+                        || state.context_menu_app_id.is_some()
+                        || state.toolbar_menu_open
+                    {
                         state.dismiss_tile_context_menu();
                     } else if let Some(cb) = &state.callbacks.on_dismiss {
                         cb();
@@ -195,7 +177,7 @@ pub(super) fn build_search_bar(s: &AppsLauncherState, ctx: &LauncherThemeCtx) ->
         .child(icon(&MacIcon::SEARCH, 16.0).color(ctx.secondary))
         .child(search_input)
         .children(s.show_shortcut.then(|| {
-            text("Ctrl+Shift+L")
+            text("Win")
                 .font(TextStyle::new(11.0, 470.0))
                 .color(ctx.muted)
         }))
@@ -291,8 +273,6 @@ pub(super) fn build_recent_section(s: &AppsLauncherState, ctx: &LauncherThemeCtx
             .center()
             .radius(APPS_LAUNCHER_INNER_RADIUS_DIP)
             .continuous_corners()
-            .fill(ctx.card_well)
-            .border(1.0, ctx.card_border)
             .hover(ctx.hover_bg)
             .hit()
             .on_press(move |state: &mut AppsLauncherState| {
@@ -449,7 +429,15 @@ pub(super) fn build_grid_scroll_viewport(
     ctx: &LauncherThemeCtx,
 ) -> El {
     let viewport_h = s.grid_viewport_height_dip();
-    let grid_top_in_card = APPS_LAUNCHER_HEIGHT_DIP - APPS_LAUNCHER_PADDING_DIP - viewport_h;
+    let bottom_reserved = APPS_LAUNCHER_PADDING_DIP
+        + START_MENU_FOOTER_HEIGHT_DIP
+        + 8.0
+        + if s.search_bottom {
+            APPS_LAUNCHER_SEARCH_HEIGHT_DIP + 8.0
+        } else {
+            0.0
+        };
+    let grid_top_in_card = APPS_LAUNCHER_HEIGHT_DIP - bottom_reserved - viewport_h;
 
     let watch_pos = Arc::clone(&s.live_scroll_pos);
     let watch_vis_idx = Arc::clone(&s.last_reported_vis_idx);

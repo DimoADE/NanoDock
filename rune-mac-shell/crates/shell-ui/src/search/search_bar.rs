@@ -105,6 +105,7 @@ pub(crate) fn build_search_capsule(
         .on_edit(|st: &mut NanoSearchState| &mut st.query_edit)
         .on_input_change(move |st: &mut NanoSearchState, _tx: &mut Tx| {
             st.query = st.query_edit.text.clone();
+            st.sync_default_sort_for_query();
             if let Some(cb) = &on_query_edit {
                 cb(&st.query);
             }

@@ -663,6 +663,11 @@ pub struct Preferences {
     pub folders: bool,
     pub shortcut: bool,
     pub paging: u32,
+    pub intercept_win_start_menu: bool,
+    /// `false` on fresh install so the first-launch component onboarding window opens once;
+    /// legacy `settings.json` files without this key deserialize as `true` to avoid re-prompting.
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
     pub tray_height: u32,
     pub tray_spacing: u32,
     pub collapse: bool,
@@ -708,6 +713,14 @@ pub struct Preferences {
     pub archive: NanoArchivePreferences,
     #[serde(default)]
     pub app_manager: NanoAppManagerPreferences,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: String,
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 impl Default for Preferences {
@@ -749,6 +762,8 @@ impl Default for Preferences {
             folders: true,
             shortcut: true,
             paging: 0,
+            intercept_win_start_menu: true,
+            onboarding_completed: false,
             tray_height: 28,
             tray_spacing: 5,
             collapse: true,
@@ -790,6 +805,8 @@ impl Default for Preferences {
             search: NanoSearchPreferences::default(),
             archive: NanoArchivePreferences::default(),
             app_manager: NanoAppManagerPreferences::default(),
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -868,5 +885,6 @@ impl Preferences {
         self.search.normalize();
         self.archive.normalize();
         self.app_manager.normalize();
+        self.skipped_update_version = self.skipped_update_version.trim().to_owned();
     }
 }
