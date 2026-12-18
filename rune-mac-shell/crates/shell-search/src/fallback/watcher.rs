@@ -89,7 +89,7 @@ impl Drop for FallbackWatcher {
     fn drop(&mut self) {
         let _ = self.stop.send(());
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = thread::JoinHandle::join(worker);
         }
     }
 }

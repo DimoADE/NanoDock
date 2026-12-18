@@ -374,7 +374,7 @@ fn worker_queue() -> &'static mpsc::Sender<Job> {
     POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = Arc::new(parking_lot::Mutex::new(rx));
-        let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let count = std::thread::available_parallelism().map_or(1, |n| usize::from(n).min(4));
         for i in 0..count {
             let inbox = Arc::clone(&rx);
             let _ = std::thread::Builder::new()
