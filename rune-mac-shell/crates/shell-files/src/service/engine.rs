@@ -1,10 +1,10 @@
 //! Core `FilesEngine` facade: navigation, generation gating, watcher, search, sizing, preview,
 //! volumes, and Drop Shelf accessors.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -33,6 +33,89 @@ struct PreviewSlot {
     cv: Condvar,
 }
 
+/// Small bounded reusable worker pool replacing per-navigation/search/size/volume `spawn` calls.
+/// Jobs share a FIFO queue across a fixed number of named threads and are joined on `Drop`.
+const ENGINE_WORKER_THREADS: usize = 4;
+
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct WorkerPoolShared {
+    queue: Mutex<VecDeque<PoolJob>>,
+    cv: Condvar,
+    shutdown: AtomicBool,
+}
+
+struct WorkerPool {
+    shared: Arc<WorkerPoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn new(threads: usize) -> Self {
+        let shared = Arc::new(WorkerPoolShared {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+        });
+        let workers = (0..threads.max(1))
+            .filter_map(|idx| {
+                let shared = Arc::clone(&shared);
+                thread::Builder::new()
+                    .name(format!("nanofiles-worker-{idx}"))
+                    .spawn(move || worker_pool_loop(&shared))
+                    .ok()
+            })
+            .collect();
+        Self { shared, workers }
+    }
+
+    fn submit(&self, job: impl FnOnce() + Send + 'static) {
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut queue) = self.shared.queue.lock() {
+            queue.push_back(Box::new(job));
+            self.shared.cv.notify_one();
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.cv.notify_all();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_pool_loop(shared: &WorkerPoolShared) {
+    loop {
+        let job = {
+            let Ok(mut queue) = shared.queue.lock() else {
+                return;
+            };
+            loop {
+                if let Some(job) = queue.pop_front() {
+                    break Some(job);
+                }
+                if shared.shutdown.load(Ordering::Acquire) {
+                    break None;
+                }
+                let Ok(next) = shared.cv.wait(queue) else {
+                    return;
+                };
+                queue = next;
+            }
+        };
+        let Some(job) = job else {
+            return;
+        };
+        job();
+    }
+}
+
 /// High-level facade for all NanoFiles background I/O and system integrations.
 pub struct FilesEngine {
     pub(super) generation: Arc<AtomicU64>,
@@ -41,6 +124,7 @@ pub struct FilesEngine {
     pub(super) next_preview_id: Arc<AtomicU64>,
     preview_slot: Arc<PreviewSlot>,
     preview_worker: Mutex<Option<JoinHandle<()>>>,
+    worker_pool: WorkerPool,
     pub(super) active_list_cancel: Option<CancelToken>,
     pub(super) active_search_cancel: Option<CancelToken>,
     pub(super) task_cancels: Arc<Mutex<HashMap<u64, CancelToken>>>,
@@ -79,6 +163,7 @@ impl FilesEngine {
                 cv: Condvar::new(),
             }),
             preview_worker: Mutex::new(None),
+            worker_pool: WorkerPool::new(ENGINE_WORKER_THREADS),
             active_list_cancel: None,
             active_search_cancel: None,
             task_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -159,9 +244,7 @@ impl FilesEngine {
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
         let provider = self.index_provider.clone();
-        let _ = thread::Builder::new()
-            .name("nanofiles-navigate".into())
-            .spawn(move || {
+        self.worker_pool.submit(move || {
                 let result = match &location {
                     BrowseLocation::Home => Ok(crate::model::DirSnapshot::empty(generation, BrowseLocation::Home)),
                     BrowseLocation::Network => {
@@ -232,9 +315,7 @@ impl FilesEngine {
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
         let provider = self.index_provider.clone();
-        let _ = thread::Builder::new()
-            .name("nanofiles-engine-search".into())
-            .spawn(move || {
+        self.worker_pool.submit(move || {
                 let res = search_directory_with_provider(
                     &root,
                     &options,
@@ -274,9 +355,7 @@ impl FilesEngine {
         let worker_cancel = cancel.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
-        let _ = thread::Builder::new()
-            .name("nanofiles-engine-size".into())
-            .spawn(move || {
+        self.worker_pool.submit(move || {
                 if let Ok(result) = calculate_folder_size(&path, &worker_cancel) {
                     emit(&tx, &wake, FilesEvent::FolderSizeComputed(result));
                 }
@@ -313,9 +392,7 @@ impl FilesEngine {
     pub fn refresh_volumes(&self) {
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
-        let _ = thread::Builder::new()
-            .name("nanofiles-volumes".into())
-            .spawn(move || {
+        self.worker_pool.submit(move || {
                 let volumes = enumerate_volumes();
                 let known_folders = enumerate_known_folders();
                 emit(
@@ -341,6 +418,7 @@ impl FilesEngine {
 
 impl Drop for FilesEngine {
     fn drop(&mut self) {
+        self.stop_watching();
         if let Ok(mut state) = self.preview_slot.state.lock() {
             state.shutdown = true;
             state.pending = None;

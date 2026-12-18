@@ -4,6 +4,7 @@
 mod bridge;
 mod detect;
 
+pub(crate) use bridge::open_archive_index_cached;
 pub use bridge::{
     ArchiveIndex, Codepage, ExtractMode, ExtractSummary, create_zip_from_paths, extract_archive,
     list_archive_dir, list_archive_dir_from_index, list_archive_dir_with_codepage,

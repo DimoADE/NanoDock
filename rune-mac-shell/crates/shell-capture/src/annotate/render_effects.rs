@@ -1,8 +1,36 @@
+use std::cell::RefCell;
+
 use tiny_skia::{
-    BlendMode, Color, FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    BlendMode, Color, FillRule, IntSize, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 use crate::model::{AnnotationItem, PointF, RectF, RgbaBuffer, RgbaColor};
+
+/// Reusable per-thread scratch buffers for effect rendering (spotlight mask + blur RGB temps).
+#[derive(Default)]
+struct EffectScratch {
+    mask_data: Vec<u8>,
+    buf_a: Vec<u8>,
+    buf_b: Vec<u8>,
+    col_sum: Vec<u32>,
+    spotlight_rects: Vec<RectF>,
+}
+
+thread_local! {
+    static EFFECT_SCRATCH: RefCell<EffectScratch> = RefCell::new(EffectScratch::default());
+}
+
+/// Releases effect scratch buffers for the calling thread (called from `clear_render_caches`).
+pub(crate) fn clear_effect_scratch_caches() {
+    EFFECT_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.mask_data = Vec::new();
+        scratch.buf_a = Vec::new();
+        scratch.buf_b = Vec::new();
+        scratch.col_sum = Vec::new();
+        scratch.spotlight_rects = Vec::new();
+    });
+}
 
 fn clip_rect_to_u32(rect: RectF, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
     let r = rect.normalized();
@@ -18,27 +46,38 @@ fn clip_rect_to_u32(rect: RectF, width: u32, height: u32) -> Option<(u32, u32, u
 
 /// Applies all `Spotlight` regions as a unified cutout mask over a dimmed full-canvas veil.
 pub(crate) fn apply_spotlights(pixmap: &mut Pixmap, items: &[AnnotationItem]) {
-    let mut rects = Vec::new();
-    let mut max_dim = 0.0f32;
-    for item in items {
-        if let AnnotationItem::Spotlight {
-            rect, dim_opacity, ..
-        } = item
-        {
-            rects.push(rect.normalized());
-            max_dim = max_dim.max(dim_opacity.clamp(0.05, 0.92));
-        }
-    }
-    if rects.is_empty() {
-        return;
-    }
-
     let w = pixmap.width();
     let h = pixmap.height();
-    let Some(mut mask) = Mask::new(w, h) else {
+    let Some(mask_size) = IntSize::from_wh(w, h) else {
         return;
     };
-    mask.data_mut().fill(255);
+    let mask_len = (w as usize).saturating_mul(h as usize);
+    let mut max_dim = 0.0f32;
+
+    let Some((mut mask, rects)) = EFFECT_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.spotlight_rects.clear();
+        for item in items {
+            if let AnnotationItem::Spotlight {
+                rect, dim_opacity, ..
+            } = item
+            {
+                scratch.spotlight_rects.push(rect.normalized());
+                max_dim = max_dim.max(dim_opacity.clamp(0.05, 0.92));
+            }
+        }
+        if scratch.spotlight_rects.is_empty() {
+            return None;
+        }
+        scratch.mask_data.resize(mask_len, 0);
+        scratch.mask_data.fill(255);
+        let mask_data = std::mem::take(&mut scratch.mask_data);
+        let mask = Mask::from_vec(mask_data, mask_size)?;
+        let rects = scratch.spotlight_rects.clone();
+        Some((mask, rects))
+    }) else {
+        return;
+    };
 
     for r in &rects {
         if let Some((x0, y0, x1, y1)) = clip_rect_to_u32(*r, w, h) {
@@ -62,6 +101,14 @@ pub(crate) fn apply_spotlights(pixmap: &mut Pixmap, items: &[AnnotationItem]) {
             Some(&mask),
         );
     }
+
+    // Reclaim the mask allocation into the thread-local scratch for the next repaint.
+    let mask_data = mask.take();
+    EFFECT_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.spotlight_rects.clear();
+        scratch.mask_data = mask_data;
+    });
 
     // Draw a subtle highlight rim around each illuminated spotlight cutout.
     let mut rim_paint = Paint {
@@ -170,69 +217,79 @@ pub(crate) fn apply_blur(pixmap: &mut Pixmap, source: &RgbaBuffer, rect: RectF, 
     let rh = (y1 - y0) as usize;
     let r = (radius.clamp(2, 32) as usize).min(rw.max(rh));
 
-    let mut buf_a = vec![0u8; rw * rh * 3];
-    let mut buf_b = vec![0u8; rw * rh * 3];
-    let mut col_sum = vec![0u32; rw * 3];
+    // Reuse thread-local RGB scratch buffers instead of reallocating up to tens of MB per repaint.
+    EFFECT_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let EffectScratch {
+            buf_a,
+            buf_b,
+            col_sum,
+            ..
+        } = &mut *scratch;
+        buf_a.resize(rw * rh * 3, 0);
+        buf_b.resize(rw * rh * 3, 0);
+        col_sum.resize(rw * 3, 0);
 
-    let src_w = source.width as usize;
-    let src_h = source.height as usize;
-    if source.pixels.len() >= src_w.saturating_mul(src_h).saturating_mul(4) {
+        let src_w = source.width as usize;
+        let src_h = source.height as usize;
+        if source.pixels.len() >= src_w.saturating_mul(src_h).saturating_mul(4) {
+            let x0_u = x0 as usize;
+            let y0_u = y0 as usize;
+            for y in 0..rh {
+                let src_start = ((y0_u + y) * src_w + x0_u) * 4;
+                let src_row = &source.pixels[src_start..src_start + rw * 4];
+                let dst_row = &mut buf_a[y * rw * 3..(y + 1) * rw * 3];
+                for (sp, dp) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+                {
+                    dp[0] = sp[0];
+                    dp[1] = sp[1];
+                    dp[2] = sp[2];
+                }
+            }
+        } else {
+            for y in 0..rh {
+                for x in 0..rw {
+                    let px = source
+                        .pixel_at(x0 + x as u32, y0 + y as u32)
+                        .unwrap_or([0, 0, 0, 255]);
+                    let off = (y * rw + x) * 3;
+                    buf_a[off] = px[0];
+                    buf_a[off + 1] = px[1];
+                    buf_a[off + 2] = px[2];
+                }
+            }
+        }
+
+        for _ in 0..3 {
+            box_blur_h(buf_a, buf_b, rw, rh, r);
+            box_blur_v(buf_b, buf_a, rw, rh, r, col_sum);
+        }
+
+        let dst_w = pixmap.width() as usize;
+        let dst = pixmap.data_mut();
         let x0_u = x0 as usize;
         let y0_u = y0 as usize;
         for y in 0..rh {
-            let src_start = ((y0_u + y) * src_w + x0_u) * 4;
-            let src_row = &source.pixels[src_start..src_start + rw * 4];
-            let dst_row = &mut buf_a[y * rw * 3..(y + 1) * rw * 3];
+            let src_row = &buf_a[y * rw * 3..(y + 1) * rw * 3];
+            let dst_start = ((y0_u + y) * dst_w + x0_u) * 4;
+            let dst_row = &mut dst[dst_start..dst_start + rw * 4];
             for (sp, dp) in src_row
-                .as_chunks::<4>()
+                .as_chunks::<3>()
                 .0
                 .iter()
-                .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
             {
                 dp[0] = sp[0];
                 dp[1] = sp[1];
                 dp[2] = sp[2];
+                dp[3] = 255;
             }
         }
-    } else {
-        for y in 0..rh {
-            for x in 0..rw {
-                let px = source
-                    .pixel_at(x0 + x as u32, y0 + y as u32)
-                    .unwrap_or([0, 0, 0, 255]);
-                let off = (y * rw + x) * 3;
-                buf_a[off] = px[0];
-                buf_a[off + 1] = px[1];
-                buf_a[off + 2] = px[2];
-            }
-        }
-    }
-
-    for _ in 0..3 {
-        box_blur_h(&buf_a, &mut buf_b, rw, rh, r);
-        box_blur_v(&buf_b, &mut buf_a, rw, rh, r, &mut col_sum);
-    }
-
-    let dst_w = pixmap.width() as usize;
-    let dst = pixmap.data_mut();
-    let x0_u = x0 as usize;
-    let y0_u = y0 as usize;
-    for y in 0..rh {
-        let src_row = &buf_a[y * rw * 3..(y + 1) * rw * 3];
-        let dst_start = ((y0_u + y) * dst_w + x0_u) * 4;
-        let dst_row = &mut dst[dst_start..dst_start + rw * 4];
-        for (sp, dp) in src_row
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-        {
-            dp[0] = sp[0];
-            dp[1] = sp[1];
-            dp[2] = sp[2];
-            dp[3] = 255;
-        }
-    }
+    });
 }
 
 /// Computes `ceil(2^24 / div)` so `((sum * inv) >> 24)` equals `sum / div` exactly for all

@@ -221,17 +221,73 @@ fn item_samples_base(item: &AnnotationItem) -> bool {
     )
 }
 
-fn hash_rgba_pixels(pixels: &[u8]) -> u64 {
+/// Fixed-size O(1) identity + sparse-sample fingerprint of a captured base buffer.
+///
+/// Replaces full-bitmap byte hashing on every pointer-move repaint. Pointer/len/dims catch buffer
+/// replacement immediately; the sparse sample catches in-place pixel mutation on large buffers,
+/// while small buffers (tests, thumbnails) are still hashed in full because it is cheap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaseFingerprint {
+    ptr: usize,
+    len: usize,
+    width: u32,
+    height: u32,
+    sample: u64,
+}
+
+/// Buffers up to this size are fingerprinted in full; larger buffers use a sparse 64-byte sample
+/// at fixed anchor offsets so the per-move cost stays constant (~sub-microsecond) for 4K+ frames.
+const FULL_FINGERPRINT_MAX_BYTES: usize = 65_536;
+const SPARSE_SAMPLE_BYTES: usize = 64;
+
+fn mix_fingerprint_word(h: &mut u64, word: u64) {
+    *h = (*h ^ word).wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+fn sample_rgba_pixels(pixels: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (pixels.len() as u64);
-    let (chunks, rem) = pixels.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_ne_bytes(*chunk);
-        h = (h ^ word).wrapping_mul(0x0000_0100_0000_01B3);
+    if pixels.len() <= FULL_FINGERPRINT_MAX_BYTES {
+        let (chunks, rem) = pixels.as_chunks::<8>();
+        for chunk in chunks {
+            mix_fingerprint_word(&mut h, u64::from_ne_bytes(*chunk));
+        }
+        for &b in rem {
+            mix_fingerprint_word(&mut h, u64::from(b));
+        }
+        return h;
     }
-    for &b in rem {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    let len = pixels.len();
+    let anchors = [
+        0usize,
+        len / 8,
+        len / 4,
+        len / 2,
+        (len / 8) * 5,
+        (len / 4) * 3,
+        (len / 8) * 7,
+        len.saturating_sub(SPARSE_SAMPLE_BYTES),
+    ];
+    for start in anchors {
+        let end = (start + SPARSE_SAMPLE_BYTES).min(len);
+        let (chunks, rem) = pixels[start..end].as_chunks::<8>();
+        for chunk in chunks {
+            mix_fingerprint_word(&mut h, u64::from_ne_bytes(*chunk));
+        }
+        for &b in rem {
+            mix_fingerprint_word(&mut h, u64::from(b));
+        }
     }
     h
+}
+
+fn base_fingerprint(base: &RgbaBuffer) -> BaseFingerprint {
+    BaseFingerprint {
+        ptr: base.pixels.as_ptr() as usize,
+        len: base.pixels.len(),
+        width: base.width,
+        height: base.height,
+        sample: sample_rgba_pixels(&base.pixels),
+    }
 }
 
 fn render_pass2_items(
@@ -328,7 +384,7 @@ struct LayerRenderCache {
     cached_items: Vec<AnnotationItem>,
     cached_width: u32,
     cached_height: u32,
-    cached_base_hash: Option<u64>,
+    cached_base_fp: Option<BaseFingerprint>,
 }
 
 impl LayerRenderCache {
@@ -346,9 +402,9 @@ impl LayerRenderCache {
         if self.cached_width != base.width || self.cached_height != base.height {
             return false;
         }
-        match self.cached_base_hash {
+        match self.cached_base_fp {
             None => true,
-            Some(expected) => hash_rgba_pixels(&base.pixels) == expected,
+            Some(expected) => base_fingerprint(base) == expected,
         }
     }
 
@@ -391,10 +447,10 @@ impl LayerRenderCache {
         self.cached_items.extend_from_slice(static_slice);
         self.cached_width = w;
         self.cached_height = h;
-        self.cached_base_hash = static_slice
+        self.cached_base_fp = static_slice
             .iter()
             .any(item_samples_base)
-            .then(|| hash_rgba_pixels(&base.pixels));
+            .then(|| base_fingerprint(base));
 
         if split_live_tail {
             let static_data = self.static_pixmap.as_ref()?.data();
@@ -410,6 +466,24 @@ impl LayerRenderCache {
 
 thread_local! {
     static LAYER_RENDER_CACHE: RefCell<LayerRenderCache> = RefCell::new(LayerRenderCache::default());
+}
+
+/// Releases every thread-local annotation render cache owned by the calling thread: the cached
+/// static/work pixmaps (tens of MB for 4K captures), the cached text glyph alpha masks, and the
+/// effect scratch buffers. Call when closing the annotation editor / pin window or under memory
+/// pressure. Additive helper; all rendering functions remain unchanged.
+pub fn clear_render_caches() {
+    LAYER_RENDER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.static_pixmap = None;
+        cache.work_pixmap = None;
+        cache.cached_items = Vec::new();
+        cache.cached_width = 0;
+        cache.cached_height = 0;
+        cache.cached_base_fp = None;
+    });
+    super::render_text::clear_text_mask_cache();
+    super::render_effects::clear_effect_scratch_caches();
 }
 
 /// Composites all non-destructive annotations onto a copy of `base` and returns the final RGBA image.

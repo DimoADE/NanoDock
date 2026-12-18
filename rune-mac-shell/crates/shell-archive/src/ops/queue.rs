@@ -11,6 +11,9 @@ use crate::model::{ArchiveError, ArchiveResult, TaskKind, TaskSnapshot, TaskStat
 
 const DEFAULT_THROTTLE_MS: u64 = 50;
 const PAUSE_POLL_TIMEOUT_MS: u64 = 100;
+/// Maximum number of completed/cancelled/failed task records retained for snapshot queries.
+/// Older terminal records are evicted so `records` never grows without bound.
+const MAX_COMPLETED_RECORDS: usize = 128;
 
 /// Cooperative cancellation handle shared between UI and background archive workers.
 #[derive(Debug, Clone, Default)]
@@ -369,6 +372,30 @@ fn empty_snapshot(task_id: u64, kind: TaskKind, title: String, subtitle: String,
     }
 }
 
+fn evict_old_terminal_records(st: &mut QueueState) {
+    let is_terminal = |rec: &TaskRecord| {
+        matches!(
+            rec.snapshot.state,
+            TaskState::Completed | TaskState::Cancelled | TaskState::Failed
+        )
+    };
+    let terminal_count = st.records.values().filter(|rec| is_terminal(rec)).count();
+    if terminal_count <= MAX_COMPLETED_RECORDS {
+        return;
+    }
+    let mut terminal_ids: Vec<u64> = st
+        .records
+        .iter()
+        .filter(|(_, rec)| is_terminal(rec))
+        .map(|(&id, _)| id)
+        .collect();
+    terminal_ids.sort_unstable();
+    let to_remove = terminal_count - MAX_COMPLETED_RECORDS;
+    for id in terminal_ids.into_iter().take(to_remove) {
+        st.records.remove(&id);
+    }
+}
+
 fn worker_loop(inner: Arc<QueueInner>) {
     loop {
         let job = {
@@ -409,6 +436,9 @@ fn execute_job(inner: &Arc<QueueInner>, job: QueuedJob) {
 
     if job.pause.wait_or_cancel(&job.cancel).is_err() {
         reporter.finish_cancelled();
+        if let Ok(mut st) = inner.state.lock() {
+            evict_old_terminal_records(&mut st);
+        }
         inner.done_cv.notify_all();
         return;
     }
@@ -417,6 +447,9 @@ fn execute_job(inner: &Arc<QueueInner>, job: QueuedJob) {
         Ok(out) => reporter.finish_ok(out),
         Err(ArchiveError::Cancelled) => reporter.finish_cancelled(),
         Err(err) => reporter.finish_err(err.to_string()),
+    }
+    if let Ok(mut st) = inner.state.lock() {
+        evict_old_terminal_records(&mut st);
     }
     inner.done_cv.notify_all();
 }

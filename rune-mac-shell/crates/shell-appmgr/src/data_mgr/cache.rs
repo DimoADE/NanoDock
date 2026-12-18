@@ -108,6 +108,9 @@ pub fn clean_app_cache(paths: &[AppDataPath]) -> AppMgrResult<u64> {
 
 /// Discovers allowlisted cache/log subdirectories under `base_dir` (including nested Chromium /
 /// Electron / AppX profile containers such as `User Data\Default\Cache` or `LocalCache`).
+/// Standalone cache-subdirectory discovery. Storage measurement now performs an equivalent
+/// fused single-pass walk, so this helper is retained for internal reuse/diagnostics.
+#[allow(dead_code)]
 pub(crate) fn discover_cache_subdirs(base_dir: &Path) -> Vec<(PathBuf, AppDataPathKind)> {
     let mut found = Vec::new();
     discover_cache_subdirs_depth(base_dir, 0, &mut found);
@@ -157,6 +160,31 @@ fn is_profile_container_dir(lower_name: &str) -> bool {
         lower_name,
         "user data" | "default" | "localcache" | "localstate" | "tempstate" | "cache"
     ) || lower_name.starts_with("profile ")
+}
+
+/// Classifies a lower-cased directory leaf name as an allowlisted cache or log directory.
+/// Shared by single-pass storage measurement so cache discovery matches cleanup safety rules.
+pub(crate) fn cache_leaf_kind(lower_name: &str) -> Option<AppDataPathKind> {
+    if ALLOWED_CACHE_LEAF_NAMES.contains(&lower_name) {
+        Some(AppDataPathKind::Cache)
+    } else if ALLOWED_LOG_LEAF_NAMES.contains(&lower_name) {
+        Some(AppDataPathKind::Logs)
+    } else {
+        None
+    }
+}
+
+/// Returns the expected nested leaf name when `lower_name` is the parent of an allowlisted
+/// two-segment cache tail (e.g. `crashpad` -> `reports`, `service worker` -> `cachestorage`).
+pub(crate) fn two_part_cache_leaf(lower_name: &str) -> Option<&'static str> {
+    ALLOWED_TWO_PART_TAILS
+        .iter()
+        .find_map(|&(parent, leaf)| (lower_name == parent).then_some(leaf))
+}
+
+/// Returns `true` when discovery may descend into `lower_name` as a profile container.
+pub(crate) fn is_cache_profile_container(lower_name: &str) -> bool {
+    is_profile_container_dir(lower_name)
 }
 
 fn matches_cache_whitelist(segments: &[String]) -> bool {

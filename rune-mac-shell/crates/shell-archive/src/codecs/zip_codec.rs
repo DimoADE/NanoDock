@@ -67,7 +67,9 @@ pub fn open_zip(path: &Path, preferred_locale: &str) -> ArchiveResult<ArchiveInd
         });
     }
 
-    let mut raw_reader = archive.into_inner();
+    // Buffer central-directory reads so scanning the UTF-8 flag costs ~1 buffered read instead
+    // of one raw `seek + read_exact(2)` syscall pair per non-UTF-8 entry.
+    let mut raw_reader = std::io::BufReader::with_capacity(64 * 1024, archive.into_inner());
     for (entry, &cd_offset) in entries.iter_mut().zip(&header_offsets) {
         if !entry.name_is_utf8 && read_central_dir_utf8_flag(&mut raw_reader, cd_offset) {
             entry.name_is_utf8 = true;

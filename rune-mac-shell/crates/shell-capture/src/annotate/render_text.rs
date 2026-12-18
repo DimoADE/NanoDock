@@ -77,6 +77,15 @@ thread_local! {
     static TEXT_MASK_CACHE: RefCell<MaskLruCache> = RefCell::new(MaskLruCache::new());
 }
 
+/// Drops all cached glyph alpha masks for the calling thread (called from `clear_render_caches`).
+pub(crate) fn clear_text_mask_cache() {
+    TEXT_MASK_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
+    });
+}
+
 struct MemDc(HDC);
 impl Drop for MemDc {
     fn drop(&mut self) {

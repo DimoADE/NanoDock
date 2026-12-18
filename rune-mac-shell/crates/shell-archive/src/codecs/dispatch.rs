@@ -193,6 +193,10 @@ pub(crate) struct ParsedEditPlan {
     pub added_dirs: Vec<String>,
     pub added_inputs: Vec<SourceInput>,
     pub new_comment: Option<String>,
+    /// Precomputed `"{deleted}/"` prefixes so subtree checks allocate nothing per entry.
+    deleted_prefixes: Vec<String>,
+    /// Precomputed `("{old}/", "{new}/")` pairs for subtree renames.
+    renamed_prefixes: Vec<(String, String)>,
 }
 
 impl ParsedEditPlan {
@@ -200,6 +204,7 @@ impl ParsedEditPlan {
         let mut plan = Self {
             deleted: BTreeSet::new(), renamed: BTreeMap::new(), updated: BTreeMap::new(),
             added_dirs: Vec::new(), added_inputs: Vec::new(), new_comment: None,
+            deleted_prefixes: Vec::new(), renamed_prefixes: Vec::new(),
         };
         for op in ops {
             match op {
@@ -227,22 +232,27 @@ impl ParsedEditPlan {
                 EditOperation::SetComment { comment } => plan.new_comment = Some(comment.clone()),
             }
         }
+        plan.deleted_prefixes = plan.deleted.iter().map(|d| format!("{d}/")).collect();
+        plan.renamed_prefixes = plan
+            .renamed
+            .iter()
+            .map(|(old, new)| (format!("{old}/"), format!("{new}/")))
+            .collect();
         Ok(plan)
     }
 
     pub fn is_deleted(&self, norm: &str) -> bool {
-        self.deleted
-            .iter()
-            .any(|d| norm == d || norm.starts_with(&format!("{d}/")))
+        self.deleted.contains(norm)
+            || self.deleted_prefixes.iter().any(|prefix| norm.starts_with(prefix))
     }
 
     pub fn resolve_rename(&self, norm: &str) -> Option<String> {
         if let Some(exact) = self.renamed.get(norm) {
             return Some(exact.clone());
         }
-        self.renamed.iter().find_map(|(old, new)| {
-            norm.strip_prefix(&format!("{old}/"))
-                .map(|rest| format!("{new}/{rest}"))
+        self.renamed_prefixes.iter().find_map(|(old_prefix, new_prefix)| {
+            norm.strip_prefix(old_prefix)
+                .map(|rest| format!("{new_prefix}{rest}"))
         })
     }
 }
@@ -300,7 +310,7 @@ pub(crate) fn should_extract_entry(entry_path: &str, options: &ExtractOptions) -
     if let Some(selected) = &options.selected_entries
         && !selected.iter().any(|sel| {
             let s = normalize_decoded_path(sel);
-            norm == s || norm.starts_with(&format!("{s}/"))
+            norm == s || is_under_dir_prefix(&norm, &s)
         })
     {
         return None;
@@ -309,12 +319,21 @@ pub(crate) fn should_extract_entry(entry_path: &str, options: &ExtractOptions) -
         let p = normalize_decoded_path(prefix);
         if !p.is_empty() {
             return norm
-                .strip_prefix(&format!("{p}/"))
+                .strip_prefix(p.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
         }
     }
     Some(norm)
+}
+
+/// Zero-allocation `norm.starts_with(&format!("{dir}/"))` check.
+#[inline]
+fn is_under_dir_prefix(norm: &str, dir: &str) -> bool {
+    norm.len() > dir.len()
+        && norm.as_bytes()[dir.len()] == b'/'
+        && norm.starts_with(dir)
 }
 
 #[allow(clippy::too_many_arguments)]

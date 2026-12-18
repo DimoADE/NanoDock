@@ -3,12 +3,20 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::data_mgr::cache::discover_cache_subdirs;
+use crate::data_mgr::cache::{
+    cache_leaf_kind, is_cache_profile_container, two_part_cache_leaf,
+};
 use crate::data_mgr::reparse::read_directory_junction;
 use crate::model::{AppDataPath, AppDataPathKind, AppRecord, AppStorageBreakdown};
 
 const DEFAULT_MAX_DEPTH: usize = 32;
+/// Entry cap for a single measurement pass so huge app trees (WeChat/Chrome/VS Code) cannot
+/// trigger hundreds of thousands of syscalls on the background storage worker.
+const MAX_MEASURE_ENTRIES: usize = 65_536;
+/// Wall-clock cap for a single measurement pass; remaining entries are skipped gracefully.
+const MAX_MEASURE_TIME: Duration = Duration::from_secs(10);
 
 /// Generic/system folder names that must not be heuristically matched as an app's AppData folder.
 const GENERIC_FOLDER_NAMES: &[&str] = &[
@@ -25,11 +33,7 @@ const GENERIC_FOLDER_NAMES: &[&str] = &[
     "roaming",
 ];
 
-/// Returns `true` if `path` exists and is an NTFS reparse point (Junction/Symlink) or symlink.
-pub fn is_directory_junction_or_reparse(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
+fn metadata_is_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -45,47 +49,293 @@ pub fn is_directory_junction_or_reparse(path: &Path) -> bool {
     }
 }
 
-/// Measures the total byte size of a file or directory tree without recursing into NTFS reparse
-/// points / symlinks or exceeding `max_depth`.
-pub fn measure_dir_size_safe(path: &Path, max_depth: usize) -> u64 {
-    let Ok(root_meta) = fs::symlink_metadata(path) else {
-        return 0;
+/// Returns `true` if `path` exists and is an NTFS reparse point (Junction/Symlink) or symlink.
+pub fn is_directory_junction_or_reparse(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| metadata_is_reparse(&meta))
+}
+
+#[derive(Debug)]
+struct CacheRootStat {
+    path: PathBuf,
+    kind: AppDataPathKind,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct TreeMeasure {
+    total_bytes: u64,
+    cache_roots: Vec<CacheRootStat>,
+}
+
+struct WalkFrame {
+    dir: PathBuf,
+    depth: usize,
+    /// `Some(d)` while this directory is still on the cache-discovery frontier at depth `d`.
+    disc_depth: Option<usize>,
+    /// When the directory is an allowlisted two-segment cache parent (e.g. `crashpad`), the
+    /// nested leaf name to look for (`reports`).
+    two_part_leaf: Option<&'static str>,
+    /// Index into `TreeMeasure::cache_roots` when already inside a discovered cache subtree.
+    cache_root: Option<usize>,
+}
+
+fn register_cache_root(
+    measure: &mut TreeMeasure,
+    path: PathBuf,
+    kind: AppDataPathKind,
+) -> usize {
+    let idx = measure.cache_roots.len();
+    measure.cache_roots.push(CacheRootStat {
+        path,
+        kind,
+        size_bytes: 0,
+    });
+    idx
+}
+
+/// Single-pass directory tree measurement.
+///
+/// Uses `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` on Windows so file size,
+/// directory bit and reparse-point bit arrive in one batch per directory (no per-entry
+/// `symlink_metadata` calls). When `discover_caches` is enabled, allowlisted cache/log
+/// subdirectories are identified during the same walk and their bytes are accumulated separately
+/// so `UserData` totals and cache attribution need no second or third traversal.
+fn measure_tree(root: &Path, max_depth: usize, discover_caches: bool) -> TreeMeasure {
+    let mut measure = TreeMeasure::default();
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return measure;
     };
-    if is_directory_junction_or_reparse(path) || root_meta.file_type().is_symlink() {
-        return 0;
+    if metadata_is_reparse(&root_meta) {
+        return measure;
     }
     if root_meta.is_file() {
-        return root_meta.len();
+        measure.total_bytes = root_meta.len();
+        return measure;
     }
     if !root_meta.is_dir() {
-        return 0;
+        return measure;
     }
 
-    let mut total = 0u64;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0)];
+    let started = Instant::now();
+    let mut visited = 0usize;
+    let mut stack = vec![WalkFrame {
+        dir: root.to_path_buf(),
+        depth: 0,
+        disc_depth: discover_caches.then_some(0usize),
+        two_part_leaf: None,
+        cache_root: None,
+    }];
 
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
+    while let Some(frame) = stack.pop() {
+        if visited >= MAX_MEASURE_ENTRIES || started.elapsed() > MAX_MEASURE_TIME {
+            break;
+        }
+        let parent_depth = frame.depth;
+        let parent_disc = frame.disc_depth;
+        let parent_two_part = frame.two_part_leaf;
+        let parent_cache_root = frame.cache_root;
+        let parent_dir = frame.dir;
+        let stop = std::cell::Cell::new(false);
 
-        for entry in entries.flatten() {
-            let entry_path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
-            if is_directory_junction_or_reparse(&entry_path) || meta.file_type().is_symlink() {
-                continue;
+        for_each_dir_entry(&parent_dir, |name, is_dir, is_reparse, size| {
+            if stop.get() {
+                return;
             }
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() && depth < max_depth {
-                stack.push((entry_path, depth + 1));
+            if visited >= MAX_MEASURE_ENTRIES || started.elapsed() > MAX_MEASURE_TIME {
+                stop.set(true);
+                return;
+            }
+            visited += 1;
+            if is_reparse {
+                return;
+            }
+            if !is_dir {
+                measure.total_bytes = measure.total_bytes.saturating_add(size);
+                if let Some(idx) = parent_cache_root {
+                    measure.cache_roots[idx].size_bytes =
+                        measure.cache_roots[idx].size_bytes.saturating_add(size);
+                }
+                return;
+            }
+            if parent_depth >= max_depth {
+                return;
+            }
+
+            let child_path = parent_dir.join(name);
+            let mut child_cache_root = parent_cache_root;
+            let mut child_disc = None;
+            let mut child_two_part = None;
+
+            if parent_cache_root.is_none() {
+                if let Some(leaf) = parent_two_part {
+                    if name.eq_ignore_ascii_case(leaf) && is_safe_cache_child(&child_path) {
+                        child_cache_root =
+                            Some(register_cache_root(&mut measure, child_path.clone(), AppDataPathKind::Cache));
+                    }
+                } else if let Some(d) = parent_disc {
+                    let lower = name.to_ascii_lowercase();
+                    let mut matched_cache_leaf = false;
+                    if let Some(kind) = cache_leaf_kind(&lower)
+                        && is_safe_cache_child(&child_path)
+                    {
+                        child_cache_root =
+                            Some(register_cache_root(&mut measure, child_path.clone(), kind));
+                        matched_cache_leaf = true;
+                    }
+                    if !matched_cache_leaf {
+                        if let Some(leaf) = two_part_cache_leaf(&lower) {
+                            child_two_part = Some(leaf);
+                        } else if d < 2 && is_cache_profile_container(&lower) {
+                            child_disc = Some(d + 1);
+                        }
+                    }
+                }
+            }
+
+            stack.push(WalkFrame {
+                dir: child_path,
+                depth: parent_depth + 1,
+                disc_depth: child_disc,
+                two_part_leaf: child_two_part,
+                cache_root: child_cache_root,
+            });
+        }, || stop.get());
+    }
+
+    measure
+}
+
+fn is_safe_cache_child(path: &Path) -> bool {
+    crate::data_mgr::cache::is_safe_cache_dir(path)
+}
+
+/// Enumerates one directory via `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`
+/// on Windows, yielding `(name, is_dir, is_reparse, size_bytes)` without per-entry stat calls.
+#[cfg(windows)]
+fn for_each_dir_entry(
+    dir: &Path,
+    mut visit: impl FnMut(&str, bool, bool, u64),
+    should_stop: impl Fn() -> bool,
+) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        WIN32_FIND_DATAW,
+    };
+    use windows::core::PCWSTR;
+
+    struct FindHandle(HANDLE);
+    impl Drop for FindHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: handle came from FindFirstFileExW and is closed exactly once.
+                unsafe {
+                    let _ = FindClose(self.0);
+                }
             }
         }
     }
 
-    total
+    let pattern = dir.join("*");
+    let wide = build_extended_wide(&pattern);
+    let mut find_data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `find_data` is valid writable memory.
+    let Ok(handle) = (unsafe {
+        FindFirstFileExW(
+            PCWSTR(wide.as_ptr()),
+            FindExInfoBasic,
+            std::ptr::from_mut(&mut find_data).cast(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    }) else {
+        return;
+    };
+    let _guard = FindHandle(handle);
+
+    loop {
+        if should_stop() {
+            return;
+        }
+        let nul = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let name_utf16 = &find_data.cFileName[..nul];
+        let is_dot = (nul == 1 && name_utf16[0] == u16::from(b'.'))
+            || (nul == 2
+                && name_utf16[0] == u16::from(b'.')
+                && name_utf16[1] == u16::from(b'.'));
+        if !is_dot {
+            let name = String::from_utf16_lossy(name_utf16);
+            let attrs = find_data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            let size = (u64::from(find_data.nFileSizeHigh) << 32) | u64::from(find_data.nFileSizeLow);
+            visit(&name, is_dir, is_reparse, size);
+        }
+        // SAFETY: `handle` is valid and `find_data` is writable for the next entry.
+        if unsafe { FindNextFileW(handle, &mut find_data) }.is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn build_extended_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let text = path.to_string_lossy();
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    if path.is_absolute() && !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\") {
+        if text.starts_with(r"\\") && raw.len() >= 2 {
+            out.extend(r"\\?\UNC\".encode_utf16());
+            out.extend_from_slice(&raw[2..]);
+        } else {
+            out.extend(r"\\?\".encode_utf16());
+            out.extend_from_slice(&raw);
+        }
+    } else {
+        out.extend_from_slice(&raw);
+    }
+    out.push(0);
+    out
+}
+
+#[cfg(not(windows))]
+fn for_each_dir_entry(
+    dir: &Path,
+    mut visit: impl FnMut(&str, bool, bool, u64),
+    should_stop: impl Fn() -> bool,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if should_stop() {
+            return;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        visit(
+            &name,
+            meta.is_dir(),
+            metadata_is_reparse(&meta),
+            if meta.is_file() { meta.len() } else { 0 },
+        );
+    }
+}
+
+/// Measures the total byte size of a file or directory tree without recursing into NTFS reparse
+/// points / symlinks or exceeding `max_depth`.
+pub fn measure_dir_size_safe(path: &Path, max_depth: usize) -> u64 {
+    measure_tree(path, max_depth, false).total_bytes
 }
 
 /// Computes the three-tier storage breakdown (`program_bytes`, `user_data_bytes`, `cache_bytes`)
@@ -147,45 +397,69 @@ fn process_data_path_candidate(
     discovered: &mut Vec<AppDataPath>,
     seen: &mut HashSet<String>,
 ) {
-    let mut entry = inspect_path_entry(label, path, kind);
-
     match kind {
         AppDataPathKind::InstallDir => {
+            let entry = inspect_path_entry(label, path, kind);
             breakdown.program_bytes = breakdown.program_bytes.saturating_add(entry.size_bytes);
             discovered.push(entry);
         }
         AppDataPathKind::Cache | AppDataPathKind::Logs => {
+            let entry = inspect_path_entry(label, path, kind);
             breakdown.cache_bytes = breakdown.cache_bytes.saturating_add(entry.size_bytes);
             discovered.push(entry);
         }
         AppDataPathKind::UserData | AppDataPathKind::Migrated => {
-            let scan_root = entry.junction_target.as_deref().unwrap_or(path);
+            // Single fused pass: measure the whole tree AND identify allowlisted cache/log
+            // subdirectories at the same time (no second discovery walk, no re-measurement).
+            let is_junction = is_directory_junction_or_reparse(path);
+            let junction_target = if is_junction {
+                read_directory_junction(path).ok().flatten()
+            } else {
+                None
+            };
+            let scan_root = junction_target.as_deref().unwrap_or(path);
+            let measured = if is_junction && junction_target.is_none() {
+                TreeMeasure::default()
+            } else {
+                measure_tree(scan_root, DEFAULT_MAX_DEPTH, true)
+            };
+
             let mut sub_cache_total = 0u64;
             let mut cache_entries = Vec::new();
-
-            for (sub_path, sub_kind) in discover_cache_subdirs(scan_root) {
-                if !mark_seen(seen, &sub_path) {
+            for root in measured.cache_roots {
+                if !mark_seen(seen, &root.path) {
                     continue;
                 }
-                let sub_label = sub_path
+                let sub_label = root
+                    .path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("Cache")
                     .to_string();
-                let sub_size = measure_dir_size_safe(&sub_path, DEFAULT_MAX_DEPTH);
-                sub_cache_total = sub_cache_total.saturating_add(sub_size);
+                sub_cache_total = sub_cache_total.saturating_add(root.size_bytes);
                 cache_entries.push(AppDataPath {
                     label: sub_label,
-                    path: sub_path,
-                    kind: sub_kind,
-                    size_bytes: sub_size,
+                    path: root.path,
+                    kind: root.kind,
+                    size_bytes: root.size_bytes,
                     is_junction: false,
                     junction_target: None,
                 });
             }
 
-            let net_user_data = entry.size_bytes.saturating_sub(sub_cache_total);
-            entry.size_bytes = net_user_data;
+            let net_user_data = measured.total_bytes.saturating_sub(sub_cache_total);
+            let entry = AppDataPath {
+                label: label.to_string(),
+                path: path.to_path_buf(),
+                kind: if is_junction && junction_target.is_some() {
+                    AppDataPathKind::Migrated
+                } else {
+                    kind
+                },
+                size_bytes: net_user_data,
+                is_junction,
+                junction_target,
+            };
             breakdown.user_data_bytes = breakdown.user_data_bytes.saturating_add(net_user_data);
             breakdown.cache_bytes = breakdown.cache_bytes.saturating_add(sub_cache_total);
             discovered.push(entry);

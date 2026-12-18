@@ -11,6 +11,9 @@ use crate::model::{AnnotationItem, ExportFormat, RgbaBuffer};
 
 pub const MAX_COLOR_HISTORY: usize = 10;
 pub const MAX_PIN_ARCHIVE: usize = 12;
+/// Total compressed-PNG byte budget for the closed-pin recovery stack (16 MiB) so a dozen
+/// full-resolution 4K captures cannot pin ~100 MB of RAM indefinitely.
+pub const MAX_PIN_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Single persisted eyedropper color entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,7 @@ impl ColorHistoryStore {
 #[derive(Default)]
 pub struct PinArchiveStack {
     entries: Vec<ArchivedPin>,
+    total_bytes: usize,
 }
 
 struct ArchivedPin {
@@ -108,6 +112,7 @@ impl PinArchiveStack {
         let Ok(png_bytes) = encode_image(base, ExportFormat::Png, 100) else {
             return;
         };
+        let added_bytes = png_bytes.len();
         self.entries.push(ArchivedPin {
             png_bytes,
             annotations,
@@ -115,6 +120,14 @@ impl PinArchiveStack {
             origin_px,
             dpi_scale,
         });
+        self.total_bytes = self.total_bytes.saturating_add(added_bytes);
+        // Enforce both the entry-count cap and the byte budget, always retaining the newest entry.
+        while self.entries.len() > 1
+            && (self.entries.len() > MAX_PIN_ARCHIVE || self.total_bytes > MAX_PIN_ARCHIVE_BYTES)
+        {
+            let removed = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.png_bytes.len());
+        }
         if self.entries.len() > MAX_PIN_ARCHIVE {
             self.entries.remove(0);
         }
@@ -122,6 +135,7 @@ impl PinArchiveStack {
 
     pub fn pop(&mut self) -> Option<RestoredPinPayload> {
         let entry = self.entries.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.png_bytes.len());
         let img = image::load_from_memory(&entry.png_bytes).ok()?.to_rgba8();
         let buf = RgbaBuffer {
             width: img.width(),

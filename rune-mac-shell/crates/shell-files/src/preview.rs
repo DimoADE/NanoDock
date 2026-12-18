@@ -6,10 +6,10 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use shell_archive::codecs::open_archive;
 use shell_archive::{ArchiveError, ArchiveFormat, ArchiveIndex, Codepage};
 
 use crate::archive::detect_archive_format;
+use crate::archive::open_archive_index_cached;
 use crate::model::{ArchivePreviewEntry, FileKind, PreviewContent, classify_extension};
 
 /// Maximum bytes read when previewing a text or source code file (64 KiB).
@@ -19,7 +19,6 @@ pub const MAX_ARCHIVE_PREVIEW_ENTRIES: usize = 30;
 /// Maximum filesystem items visited during a bounded directory Quick Look summary.
 const MAX_DIR_PREVIEW_ITEMS: usize = 4_096;
 const MAX_DIR_PREVIEW_DEPTH: usize = 6;
-const DEFAULT_PREVIEW_LOCALE: &str = "zh-CN";
 
 /// Rich archive summary produced from `shell_archive::codecs::open_archive` for Quick Look cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +52,7 @@ pub fn load_archive_preview_metadata(path: &Path) -> io::Result<ArchivePreviewMe
         )
     })?;
 
-    match open_archive(path, None, DEFAULT_PREVIEW_LOCALE) {
+    match open_archive_index_cached(path) {
         Ok(index) => Ok(build_archive_preview_metadata(&index)),
         Err(ArchiveError::PasswordRequired) => {
             let archive_file_bytes = fs::metadata(path).map_or(0, |m| m.len());

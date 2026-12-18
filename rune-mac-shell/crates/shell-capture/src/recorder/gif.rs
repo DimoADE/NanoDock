@@ -1,14 +1,18 @@
 //! Zero-dependency 256-color GIF89a LZW animation encoder & recording configuration ported from
 //! RustPin (`rustpin-recorder/src/lib.rs`).
 
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::cell::RefCell;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 const LZW_TABLE_SIZE: usize = 8192;
 const LZW_TABLE_MASK: usize = LZW_TABLE_SIZE - 1;
+const STREAM_WRITER_CAPACITY: usize = 256 * 1024;
+static NEXT_GIF_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Region screen-recording output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -51,6 +55,36 @@ impl Default for RecordConfig {
 struct CompressedFrame {
     lzw_subblocks: Vec<u8>,
     delay_cs: u16,
+}
+
+/// Where encoded GIF frames live between `push_bgra_frame` and `save_gif`/`encode_gif`.
+///
+/// Primary path streams each encoded frame straight to a temporary file so a 900-frame 1080p
+/// recording never pins 45–180 MB in RAM; the in-memory variant is only a fallback when the
+/// temp file cannot be created.
+enum FrameBacking {
+    File {
+        path: PathBuf,
+        writer: RefCell<Option<BufWriter<File>>>,
+        frame_byte_lens: Vec<usize>,
+    },
+    Memory(Vec<CompressedFrame>),
+}
+
+impl FrameBacking {
+    fn frame_count(&self) -> usize {
+        match self {
+            Self::File { frame_byte_lens, .. } => frame_byte_lens.len(),
+            Self::Memory(frames) => frames.len(),
+        }
+    }
+
+    fn frame_byte_len(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::File { frame_byte_lens, .. } => frame_byte_lens.get(index).copied(),
+            Self::Memory(frames) => frames.get(index).map(|f| f.lzw_subblocks.len()),
+        }
+    }
 }
 
 /// Fixed-size open-addressing LZW dictionary (`(key, code, generation)`) supporting O(1) clear.
@@ -106,30 +140,104 @@ pub struct GifRecorder {
     width: u16,
     height: u16,
     config: RecordConfig,
-    frames: Vec<CompressedFrame>,
+    backing: FrameBacking,
     lzw_table: LzwTable,
+    scratch_subblocks: Vec<u8>,
+}
+
+fn write_gif_header<W: Write>(w: &mut W, width: u16, height: u16) -> io::Result<()> {
+    w.write_all(b"GIF89a")?;
+    w.write_all(&width.to_le_bytes())?;
+    w.write_all(&height.to_le_bytes())?;
+    w.write_all(&[0xF7, 0x00, 0x00])?;
+    let palette = build_global_palette();
+    w.write_all(&palette)?;
+    // NETSCAPE2.0 infinite-loop application extension.
+    w.write_all(&[
+        0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
+        0x03, 0x01, 0x00, 0x00, 0x00,
+    ])
+}
+
+fn write_gif_frame<W: Write>(
+    w: &mut W,
+    width: u16,
+    height: u16,
+    delay_cs: u16,
+    lzw_subblocks: &[u8],
+) -> io::Result<()> {
+    w.write_all(&[0x21, 0xF9, 0x04, 0x04])?;
+    w.write_all(&delay_cs.to_le_bytes())?;
+    w.write_all(&[0x00, 0x00])?;
+    w.write_all(&[0x2C])?;
+    w.write_all(&0u16.to_le_bytes())?;
+    w.write_all(&0u16.to_le_bytes())?;
+    w.write_all(&width.to_le_bytes())?;
+    w.write_all(&height.to_le_bytes())?;
+    w.write_all(&[0x00])?;
+    w.write_all(&[8u8])?;
+    w.write_all(lzw_subblocks)?;
+    w.write_all(&[0x00])
+}
+
+fn create_stream_backing(width: u16, height: u16) -> Option<FrameBacking> {
+    let id = NEXT_GIF_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "nanoshot_gif_stream_{}_{}.tmp",
+        std::process::id(),
+        id
+    ));
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    let mut writer = BufWriter::with_capacity(STREAM_WRITER_CAPACITY, file);
+    if write_gif_header(&mut writer, width, height).is_err() || writer.flush().is_err() {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    Some(FrameBacking::File {
+        path,
+        writer: RefCell::new(Some(writer)),
+        frame_byte_lens: Vec::new(),
+    })
 }
 
 impl GifRecorder {
     #[must_use]
     pub fn new(width: u32, height: u32, config: RecordConfig) -> Self {
+        let width = width.min(u32::from(u16::MAX)) as u16;
+        let height = height.min(u32::from(u16::MAX)) as u16;
+        let backing = create_stream_backing(width, height)
+            .unwrap_or_else(|| FrameBacking::Memory(Vec::new()));
         Self {
-            width: width.min(u32::from(u16::MAX)) as u16,
-            height: height.min(u32::from(u16::MAX)) as u16,
+            width,
+            height,
             config,
-            frames: Vec::new(),
+            backing,
             lzw_table: LzwTable::new(),
+            scratch_subblocks: Vec::new(),
         }
     }
 
     #[must_use]
     pub fn frame_count(&self) -> usize {
-        self.frames.len()
+        self.backing.frame_count()
+    }
+
+    /// Returns the encoded LZW subblock byte length of the `index`-th buffered frame (for tests
+    /// and diagnostics without holding the compressed frames in memory).
+    #[must_use]
+    pub fn encoded_frame_len(&self, index: usize) -> Option<usize> {
+        self.backing.frame_byte_len(index)
     }
 
     /// Quantizes and LZW-compresses one top-down BGRA8 frame; returns `false` once `max_frames` is reached.
     pub fn push_bgra_frame(&mut self, bgra: &[u8], width: u32, height: u32, delay_ms: u32) -> bool {
-        if self.frames.len() >= self.config.max_frames {
+        if self.backing.frame_count() >= self.config.max_frames {
             return false;
         }
         if width as u16 != self.width || height as u16 != self.height {
@@ -140,20 +248,46 @@ impl GifRecorder {
             return false;
         }
 
-        let mut lzw_subblocks = Vec::with_capacity((pixel_count / 8).clamp(256, 65_536));
+        let mut lzw_subblocks = std::mem::take(&mut self.scratch_subblocks);
+        lzw_subblocks.clear();
+        lzw_subblocks.reserve((pixel_count / 8).clamp(256, 65_536));
         encode_lzw_subblocks_bgra(
             &mut lzw_subblocks,
             &bgra[..pixel_count * 4],
             &mut self.lzw_table,
         );
-        lzw_subblocks.shrink_to_fit();
 
         let delay_cs = ((delay_ms + 5) / 10).clamp(2, 600) as u16;
-        self.frames.push(CompressedFrame {
-            lzw_subblocks,
-            delay_cs,
-        });
-        true
+        let frame_len = lzw_subblocks.len();
+        let pushed = match &mut self.backing {
+            FrameBacking::File {
+                writer,
+                frame_byte_lens,
+                ..
+            } => {
+                let write_res = writer.borrow_mut().as_mut().map_or(Err(()), |w| {
+                    write_gif_frame(w, self.width, self.height, delay_cs, &lzw_subblocks)
+                        .map_err(|_| ())
+                });
+                if write_res.is_ok() {
+                    frame_byte_lens.push(frame_len);
+                    true
+                } else {
+                    false
+                }
+            }
+            FrameBacking::Memory(frames) => {
+                let mut stored = lzw_subblocks.clone();
+                stored.shrink_to_fit();
+                frames.push(CompressedFrame {
+                    lzw_subblocks: stored,
+                    delay_cs,
+                });
+                true
+            }
+        };
+        self.scratch_subblocks = lzw_subblocks;
+        pushed
     }
 
     /// Saves all buffered frames as a looping GIF89a file.
@@ -166,39 +300,56 @@ impl GifRecorder {
 
     /// Encodes all buffered frames to GIF89a bytes.
     pub fn encode_gif<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        w.write_all(b"GIF89a")?;
-        w.write_all(&self.width.to_le_bytes())?;
-        w.write_all(&self.height.to_le_bytes())?;
-        w.write_all(&[0xF7, 0x00, 0x00])?;
-
-        let palette = build_global_palette();
-        w.write_all(&palette)?;
-
-        // NETSCAPE2.0 infinite-loop application extension.
-        w.write_all(&[
-            0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
-            0x03, 0x01, 0x00, 0x00, 0x00,
-        ])?;
-
-        for frame in &self.frames {
-            w.write_all(&[0x21, 0xF9, 0x04, 0x04])?;
-            w.write_all(&frame.delay_cs.to_le_bytes())?;
-            w.write_all(&[0x00, 0x00])?;
-
-            w.write_all(&[0x2C])?;
-            w.write_all(&0u16.to_le_bytes())?;
-            w.write_all(&0u16.to_le_bytes())?;
-            w.write_all(&self.width.to_le_bytes())?;
-            w.write_all(&self.height.to_le_bytes())?;
-            w.write_all(&[0x00])?;
-
-            w.write_all(&[8u8])?;
-            w.write_all(&frame.lzw_subblocks)?;
-            w.write_all(&[0x00])?;
+        match &self.backing {
+            FrameBacking::File { path, writer, .. } => {
+                let flush_res = {
+                    let mut guard = writer.borrow_mut();
+                    match guard.as_mut() {
+                        Some(buf_writer) => buf_writer.flush(),
+                        None => Ok(()),
+                    }
+                };
+                flush_res?;
+                let mut file = File::open(path)?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    w.write_all(&buf[..n])?;
+                }
+                w.write_all(&[0x3B])?;
+                Ok(())
+            }
+            FrameBacking::Memory(frames) => {
+                write_gif_header(w, self.width, self.height)?;
+                for frame in frames {
+                    write_gif_frame(
+                        w,
+                        self.width,
+                        self.height,
+                        frame.delay_cs,
+                        &frame.lzw_subblocks,
+                    )?;
+                }
+                w.write_all(&[0x3B])?;
+                Ok(())
+            }
         }
+    }
+}
 
-        w.write_all(&[0x3B])?;
-        Ok(())
+impl Drop for GifRecorder {
+    fn drop(&mut self) {
+        if let FrameBacking::File { path, writer, .. } = &self.backing {
+            if let Ok(mut guard) = writer.try_borrow_mut()
+                && let Some(mut buf_writer) = guard.take()
+            {
+                let _ = buf_writer.flush();
+            }
+            let _ = fs::remove_file(path);
+        }
     }
 }
 

@@ -335,9 +335,9 @@ fn rewrite_sevenz_to_temp(
         if entry.is_directory {
             let _ = writer.push_archive_entry(SzEntry::new_directory(&out_name), None::<Cursor<Vec<u8>>>);
         } else {
-            let mut data = Vec::with_capacity(entry.size as usize);
-            stream.read_to_end(&mut data)?;
-            if let Err(e) = writer.push_archive_entry(SzEntry::new_file(&out_name), Some(Cursor::new(data))) {
+            // Stream the decompressed entry straight into the 7z encoder (push_archive_entry reads
+            // incrementally in 4 KiB chunks) instead of materializing multi-GB entries in RAM.
+            if let Err(e) = writer.push_archive_entry(SzEntry::new_file(&out_name), Some(&mut *stream)) {
                 abort_err = Some(map_sevenz_err(e, false));
                 return Ok(false);
             }

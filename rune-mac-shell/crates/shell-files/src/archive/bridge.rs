@@ -1,11 +1,12 @@
 //! Thin bridge delegating archive indexing, browsing, extraction, creation, and preview
 //! operations from `shell-files` to the shared `shell-archive` engine.
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub use shell_archive::{ArchiveIndex, Codepage, ExtractMode, ExtractSummary};
 
@@ -32,6 +33,64 @@ use super::detect::{RawArchiveEntry, aggregate_direct_children};
 
 const DEFAULT_LOCALE: &str = "zh-CN";
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Maximum parsed archive indexes kept in the shared LRU cache.
+const MAX_CACHED_ARCHIVES: usize = 8;
+
+struct CachedArchive {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    index: Arc<ArchiveIndex>,
+}
+
+fn archive_index_cache() -> &'static Mutex<VecDeque<CachedArchive>> {
+    static CACHE: OnceLock<Mutex<VecDeque<CachedArchive>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Opens an archive via `shell-archive`, reusing a bounded LRU cache keyed by
+/// `(path, mtime, len)` so browsing subdirectories or Quick Look previews never re-decompress
+/// `.tar.gz`/`.tar.xz`/`.zip` archives on every click.
+pub(crate) fn open_archive_index_cached(
+    archive_path: &Path,
+) -> Result<Arc<ArchiveIndex>, ArchiveError> {
+    let meta = match std::fs::metadata(archive_path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            // Let shell-archive produce its canonical error mapping for unreadable paths.
+            let _ = err;
+            return open_archive(archive_path, None, DEFAULT_LOCALE).map(Arc::new);
+        }
+    };
+    let modified = meta.modified().ok();
+    let len = meta.len();
+
+    if let Ok(mut cache) = archive_index_cache().lock() {
+        if let Some(pos) = cache.iter().position(|entry| {
+            entry.path == archive_path && entry.modified == modified && entry.len == len
+        }) {
+            let hit = cache.remove(pos).expect("cache position came from position()");
+            let index = Arc::clone(&hit.index);
+            cache.push_back(hit);
+            return Ok(index);
+        }
+        cache.retain(|entry| entry.path != archive_path);
+    }
+
+    let index = Arc::new(open_archive(archive_path, None, DEFAULT_LOCALE)?);
+    if let Ok(mut cache) = archive_index_cache().lock() {
+        while cache.len() >= MAX_CACHED_ARCHIVES {
+            cache.pop_front();
+        }
+        cache.push_back(CachedArchive {
+            path: archive_path.to_path_buf(),
+            modified,
+            len,
+            index: Arc::clone(&index),
+        });
+    }
+    Ok(index)
+}
 
 /// Opens an archive via `shell-archive` and returns a shared `Arc<ArchiveIndex>` suitable for
 /// zero-reparse handoff between NanoFiles and NanoArchive windows.
@@ -39,6 +98,9 @@ pub fn open_shared_archive_index(
     archive_path: &Path,
     password: Option<&str>,
 ) -> io::Result<Arc<ArchiveIndex>> {
+    if password.is_none() {
+        return open_archive_index_cached(archive_path).map_err(archive_error_to_io);
+    }
     let index = open_archive(archive_path, password, DEFAULT_LOCALE).map_err(archive_error_to_io)?;
     Ok(Arc::new(index))
 }
@@ -71,14 +133,18 @@ pub fn list_archive_dir_with_codepage(
     filter: &FilterSpec,
     generation: u64,
 ) -> io::Result<DirSnapshot> {
-    let mut index =
-        open_archive(&uri.archive_path, None, DEFAULT_LOCALE).map_err(archive_error_to_io)?;
-    if codepage != Codepage::Auto {
+    let cached = open_archive_index_cached(&uri.archive_path).map_err(archive_error_to_io)?;
+    if codepage == Codepage::Auto {
+        Ok(list_archive_dir_from_index(
+            uri, &cached, sort, filter, generation,
+        ))
+    } else {
+        let mut index = (*cached).clone();
         redecode_index(&mut index, codepage);
+        Ok(list_archive_dir_from_index(
+            uri, &index, sort, filter, generation,
+        ))
     }
-    Ok(list_archive_dir_from_index(
-        uri, &index, sort, filter, generation,
-    ))
 }
 
 /// Lists direct children of `uri` across any format supported by `shell-archive` with automatic
@@ -97,14 +163,14 @@ pub fn preview_archive_entries(
     archive_path: &Path,
     max_entries: usize,
 ) -> io::Result<(Vec<ArchivePreviewEntry>, usize)> {
-    let index = open_archive(archive_path, None, DEFAULT_LOCALE).map_err(archive_error_to_io)?;
+    let index = open_archive_index_cached(archive_path).map_err(archive_error_to_io)?;
     let total = index.entries.len();
     let entries = index
         .entries
-        .into_iter()
+        .iter()
         .take(max_entries)
         .map(|entry| ArchivePreviewEntry {
-            path: entry.path,
+            path: entry.path.clone(),
             is_dir: entry.is_dir,
             size_bytes: entry.size_bytes,
             compressed_bytes: entry.compressed_bytes,

@@ -2,7 +2,7 @@
 //! (`.gz`, `.xz`, `.zst`, `.bz2`) codec.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, Cursor, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -21,11 +21,14 @@ use crate::detect::strip_archive_stem;
 use crate::encoding::{detect_codepage, normalize_decoded_path, redecode_index};
 use crate::model::{
     ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveIndex, ArchiveResult, Codepage,
-    CompressFormat, CompressSpec, EditOperation, ExtractOptions, ExtractSummary, TestIssue,
-    TestReport,
+    CompressFormat, CompressSpec, EditOperation, ExtractOptions, ExtractSummary, SecurityAlert,
+    TestIssue, TestReport,
 };
 use crate::ops::queue::{CancelToken, PauseFlag, ProgressReporter};
-use crate::security::{check_zip_bomb, is_safe_symlink_target, resolve_safe_extract_path};
+use crate::security::{
+    ZIP_BOMB_RATIO_THRESHOLD, ZIP_BOMB_SIZE_THRESHOLD_BYTES, available_disk_space,
+    check_zip_bomb, inherit_motw_zone, is_safe_symlink_target, resolve_safe_extract_path,
+};
 use crate::smart_extract::{ConflictResolution, plan_smart_extract, resolve_conflict_path};
 use crate::volumes::MultiVolumeReader;
 
@@ -112,7 +115,69 @@ pub fn read_tar_or_stream_bytes(
     Err(ArchiveError::Other(format!("TAR entry not found: {target}")))
 }
 
+struct StagedTarItem {
+    is_dir: bool,
+    is_link: bool,
+    link_target: Option<String>,
+    staged_file: Option<PathBuf>,
+    size_bytes: u64,
+    mtime: i64,
+}
+
+fn create_staging_dir(dest_parent: &Path) -> io::Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = dest_parent.join(format!(
+        ".nanoarchive-staging-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn check_bomb_incremental(
+    archive_path: &Path,
+    archive_file_bytes: u64,
+    total_uncompressed: u64,
+    dest_parent: &Path,
+) -> ArchiveResult<()> {
+    let compressed = archive_file_bytes.max(1);
+    let ratio = total_uncompressed as f64 / compressed as f64;
+    let available = available_disk_space(dest_parent);
+    let is_bomb = total_uncompressed > ZIP_BOMB_SIZE_THRESHOLD_BYTES
+        && ratio > ZIP_BOMB_RATIO_THRESHOLD;
+    let exceeds_disk = available.is_some_and(|free| total_uncompressed > free);
+    if is_bomb || exceeds_disk {
+        let reason = if is_bomb {
+            format!(
+                "Zip Bomb suspected: {total_uncompressed} uncompressed bytes ({ratio:.1}:1 expansion ratio)"
+            )
+        } else {
+            format!(
+                "Uncompressed size ({total_uncompressed} bytes) exceeds available disk space ({} bytes)",
+                available.unwrap_or(0)
+            )
+        };
+        return Err(ArchiveError::SecurityBlocked(Box::new(SecurityAlert {
+            archive_path: archive_path.to_path_buf(),
+            compressed_bytes: compressed,
+            estimated_uncompressed_bytes: total_uncompressed,
+            expansion_ratio: ratio,
+            available_disk_bytes: available,
+            unsafe_path_count: 0,
+            symlink_escape_count: 0,
+            reason,
+        })));
+    }
+    Ok(())
+}
+
 /// Extracts a TAR archive or single-file stream with smart planning and 4-layer security guards.
+///
+/// Container archives are decompressed exactly once: entries stream into a same-volume staging
+/// folder while metadata is collected, then paths are codepage-decoded, the smart-extract plan
+/// and Zip-Bomb guard are applied, and staged files are promoted into the final target.
 pub fn extract_tar_or_stream(
     path: &Path,
     format: ArchiveFormat,
@@ -124,54 +189,222 @@ pub fn extract_tar_or_stream(
     if !format.is_container() {
         return extract_single_stream(path, format, options, cancel, pause, progress);
     }
-    let mut index = open_tar_or_stream(path, format, "zh-CN")?;
+    let (vol_reader, volumes) = MultiVolumeReader::open_discovered(path)?;
+    let archive_file_bytes = vol_reader.total_len();
+    drop(vol_reader);
+
+    fs::create_dir_all(&options.dest_parent)?;
+    let staging_dir = create_staging_dir(&options.dest_parent)?;
+    let result = extract_tar_single_pass(
+        path,
+        format,
+        options,
+        cancel,
+        pause,
+        progress,
+        archive_file_bytes,
+        volumes.len(),
+        &staging_dir,
+    );
+    let _ = fs::remove_dir_all(&staging_dir);
+    result
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn extract_tar_single_pass(
+    path: &Path,
+    format: ArchiveFormat,
+    options: &ExtractOptions,
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+    progress: &mut ProgressReporter,
+    archive_file_bytes: u64,
+    volume_count: usize,
+    staging_dir: &Path,
+) -> ArchiveResult<ExtractSummary> {
+    let mut tar = tar::Archive::new(open_decompressed_reader(path, format)?);
+    let mut entries: Vec<ArchiveEntry> = Vec::new();
+    let mut items: Vec<StagedTarItem> = Vec::new();
+    let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut total_uncompressed = 0u64;
+    let mut next_staged_id = 0u64;
+    let mut entry_index = 0usize;
+
+    for item in tar.entries()? {
+        pause.wait_or_cancel(cancel)?;
+        let mut entry = item?;
+        let raw_bytes = entry.path_bytes().into_owned();
+        let entry_type = entry.header().entry_type();
+        let is_dir = entry_type.is_dir();
+        let is_symlink = entry_type.is_symlink() || entry_type.is_hard_link();
+        let symlink_target = is_symlink
+            .then(|| {
+                entry
+                    .link_name()
+                    .ok()
+                    .flatten()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .flatten();
+        let size_bytes = entry.header().size().unwrap_or(0);
+        let mtime = entry.header().mtime().unwrap_or(0) as i64;
+        let path_str = normalize_decoded_path(&String::from_utf8_lossy(&raw_bytes));
+        if path_str.is_empty() {
+            continue;
+        }
+        entries.push(ArchiveEntry {
+            index: entry_index,
+            path: path_str,
+            raw_name_bytes: raw_bytes,
+            name_is_utf8: false,
+            is_dir,
+            is_symlink,
+            symlink_target: symlink_target.clone(),
+            size_bytes,
+            compressed_bytes: None,
+            modified_unix_secs: mtime,
+            is_encrypted: false,
+            crc32: None,
+            method: format.badge().to_string(),
+        });
+        entry_index += 1;
+        total_uncompressed = total_uncompressed.saturating_add(size_bytes);
+        if options.zip_bomb_guard {
+            check_bomb_incremental(path, archive_file_bytes, total_uncompressed, &options.dest_parent)?;
+        }
+
+        if is_symlink {
+            items.push(StagedTarItem {
+                is_dir: false,
+                is_link: true,
+                link_target: symlink_target,
+                staged_file: None,
+                size_bytes,
+                mtime,
+            });
+            continue;
+        }
+        if is_dir {
+            items.push(StagedTarItem {
+                is_dir: true,
+                is_link: false,
+                link_target: None,
+                staged_file: None,
+                size_bytes,
+                mtime,
+            });
+            continue;
+        }
+
+        // Stream the file payload straight to a numbered staging file (never buffered in RAM).
+        let staged_path = staging_dir.join(format!("{next_staged_id:016x}.bin"));
+        next_staged_id += 1;
+        let mut out = File::create(&staged_path)?;
+        loop {
+            pause.wait_or_cancel(cancel)?;
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            progress.add_bytes(n as u64);
+        }
+        out.flush()?;
+        items.push(StagedTarItem {
+            is_dir: false,
+            is_link: false,
+            link_target: None,
+            staged_file: Some(staged_path),
+            size_bytes,
+            mtime,
+        });
+    }
+    drop(tar);
+
+    let detected = detect_codepage(&entries, "zh-CN");
+    let stats = compute_stats(&entries, archive_file_bytes, true, false, volume_count);
+    let mut index = ArchiveIndex {
+        archive_path: path.to_path_buf(),
+        format,
+        detected_codepage: detected,
+        active_codepage: Codepage::Auto,
+        comment: None,
+        volume_paths: Vec::new(),
+        stats,
+        entries,
+    };
     redecode_index(&mut index, options.codepage);
     if options.zip_bomb_guard {
         check_zip_bomb(&index, &options.dest_parent)
             .map_err(|a| ArchiveError::SecurityBlocked(Box::new(a)))?;
     }
-    let plan = plan_smart_extract(path, &index.entries, options.mode, &options.dest_parent, options.ignore_os_junk);
+    let plan = plan_smart_extract(
+        path,
+        &index.entries,
+        options.mode,
+        &options.dest_parent,
+        options.ignore_os_junk,
+    );
     fs::create_dir_all(&plan.target_dir)?;
     progress.set_totals(index.entries.len(), index.stats.total_uncompressed_bytes);
 
-    let mut tar = tar::Archive::new(open_decompressed_reader(path, format)?);
-    let mut summary = ExtractSummary { output_dir: plan.target_dir.clone(), ..ExtractSummary::default() };
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
-
-    for item in tar.entries()? {
+    let mut summary = ExtractSummary {
+        output_dir: plan.target_dir.clone(),
+        ..ExtractSummary::default()
+    };
+    for (meta, staged) in index.entries.iter().zip(items) {
         pause.wait_or_cancel(cancel)?;
-        let mut entry = item?;
-        let raw_name = normalize_decoded_path(&String::from_utf8_lossy(&entry.path_bytes()));
-        let Some(rel_str) = should_extract_entry(&raw_name, options) else { continue };
+        let Some(rel_str) = should_extract_entry(&meta.path, options) else {
+            if let Some(staged_path) = staged.staged_file {
+                let _ = fs::remove_file(staged_path);
+            }
+            progress.advance_item(&meta.path);
+            continue;
+        };
         let target = resolve_safe_extract_path(&plan.target_dir, &rel_str)?;
-        let etype = entry.header().entry_type();
-
-        if etype.is_symlink() || etype.is_hard_link() {
-            let link_target = entry.link_name().ok().flatten().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            if !is_safe_symlink_target(&plan.target_dir, target.parent().unwrap_or(&plan.target_dir), &link_target) {
+        if staged.is_link {
+            let link_target = staged.link_target.unwrap_or_default();
+            if !is_safe_symlink_target(
+                &plan.target_dir,
+                target.parent().unwrap_or(&plan.target_dir),
+                &link_target,
+            ) {
                 summary.blocked_symlinks += 1;
             }
             progress.advance_item(&rel_str);
             continue;
         }
-        if etype.is_dir() {
+        if staged.is_dir {
             fs::create_dir_all(&target)?;
             summary.extracted_dirs += 1;
             progress.advance_item(&rel_str);
             continue;
         }
-        let mtime = entry.header().mtime().unwrap_or(0) as i64;
-        let write_path = match resolve_conflict_path(&target, options.conflict_policy, mtime) {
+        let Some(staged_path) = staged.staged_file else {
+            progress.advance_item(&rel_str);
+            continue;
+        };
+        let write_path = match resolve_conflict_path(&target, options.conflict_policy, staged.mtime) {
             ConflictResolution::Write(p) => p,
             ConflictResolution::Skip | ConflictResolution::AskUser => {
+                let _ = fs::remove_file(&staged_path);
                 summary.skipped_conflicts += 1;
                 progress.advance_item(&rel_str);
                 continue;
             }
         };
-        write_stream_checked(
-            path, &write_path, &mut entry, &mut buf, options.inherit_motw_zone, cancel, pause, progress, &mut summary,
-        )?;
+        if let Some(parent) = write_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::rename(&staged_path, &write_path).is_err() {
+            fs::copy(&staged_path, &write_path)?;
+            let _ = fs::remove_file(&staged_path);
+        }
+        summary.extracted_bytes = summary.extracted_bytes.saturating_add(staged.size_bytes);
+        if options.inherit_motw_zone && inherit_motw_zone(path, &write_path) {
+            summary.motw_tagged_files += 1;
+        }
+        summary.extracted_files += 1;
         progress.advance_item(&rel_str);
     }
     Ok(summary)
@@ -300,13 +533,13 @@ fn rewrite_tar_to_temp(
         }
         let out_name = plan.resolve_rename(&norm).unwrap_or(norm);
         let mut header = entry.header().clone();
-        let mut data = Vec::new();
         if !header.entry_type().is_dir() {
-            entry.read_to_end(&mut data)?;
-            header.set_size(data.len() as u64);
+            let entry_size = entry.header().size().unwrap_or(0);
+            header.set_size(entry_size);
         }
         header.set_cksum();
-        builder.append_data(&mut header, &out_name, Cursor::new(data))?;
+        // Stream the entry payload directly into the output tar instead of buffering it in a Vec.
+        builder.append_data(&mut header, &out_name, &mut entry)?;
         progress.advance_item(&out_name);
     }
     drop(src_tar);

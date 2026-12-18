@@ -171,7 +171,7 @@ fn lzw_open_addressing_roundtrips_high_entropy_and_compresses_desktop_frames() {
     );
     assert!(rec.push_bgra_frame(&frame0, w, h, 33));
     // Compressed desktop-like frame should be far smaller than raw 12288-byte index frame.
-    assert!(rec.frames[0].lzw_subblocks.len() < (w * h) as usize / 8);
+    assert!(rec.encoded_frame_len(0).is_some_and(|len| len < (w * h) as usize / 8));
 
     // Frame 1: pseudo-random high-entropy frame forcing multiple LZW dictionary clears (>4096 codes).
     let mut frame1 = vec![0u8; (w * h * 4) as usize];

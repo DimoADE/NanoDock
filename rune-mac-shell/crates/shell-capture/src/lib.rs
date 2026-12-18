@@ -13,8 +13,8 @@ pub mod recorder;
 pub mod stitch;
 
 pub use annotate::{
-    AnnotationDocument, composite_annotations, hit_test_items, hit_test_items_scaled,
-    item_bounding_rect, render_annotation_layer, snap_angle_45,
+    AnnotationDocument, clear_render_caches, composite_annotations, hit_test_items,
+    hit_test_items_scaled, item_bounding_rect, render_annotation_layer, snap_angle_45,
 };
 pub use export::{
     ClipboardPinContent, copy_image_to_clipboard, copy_text_to_clipboard, default_save_directory,

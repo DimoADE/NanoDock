@@ -399,9 +399,10 @@ pub(crate) fn expand_common_env_vars(raw: &str) -> String {
         "USERPROFILE",
     ] {
         let token = format!("%{var}%");
-        if let Some(pos) = find_ascii_case_insensitive(&out, &token)
-            && let Ok(val) = std::env::var(var)
-        {
+        let Some(pos) = find_ascii_case_insensitive(&out, &token) else {
+            continue;
+        };
+        if let Ok(val) = std::env::var(var) {
             out.replace_range(pos..pos + token.len(), &val);
         }
     }
@@ -409,10 +410,31 @@ pub(crate) fn expand_common_env_vars(raw: &str) -> String {
 }
 
 fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.to_ascii_lowercase();
-    let n = needle.to_ascii_lowercase();
-    let idx = h.find(&n)?;
-    (haystack.is_char_boundary(idx) && haystack.is_char_boundary(idx + needle.len())).then_some(idx)
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || needle_bytes.len() > haystack.len() {
+        return None;
+    }
+    let hay_bytes = haystack.as_bytes();
+    let first = needle_bytes[0].to_ascii_lowercase();
+    let last_start = hay_bytes.len() - needle_bytes.len();
+    for start in 0..=last_start {
+        if hay_bytes[start].to_ascii_lowercase() != first {
+            continue;
+        }
+        let candidate = &hay_bytes[start..start + needle_bytes.len()];
+        if candidate
+            .iter()
+            .zip(needle_bytes)
+            .all(|(h, n)| h.eq_ignore_ascii_case(n))
+        {
+            // Preserve UTF-8 char boundaries when replacing the matched ASCII token.
+            if haystack.is_char_boundary(start) && haystack.is_char_boundary(start + needle.len()) {
+                return Some(start);
+            }
+            return None;
+        }
+    }
+    None
 }
 
 fn normalize_install_date(raw: &str) -> String {
