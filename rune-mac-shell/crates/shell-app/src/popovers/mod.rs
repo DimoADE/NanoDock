@@ -48,7 +48,7 @@ pub use menu::{
     open_recycle_bin_context_menu_on_monitor, show_menubar_network_hover_tooltip_on_monitor,
     show_tray_tooltip_bubble, show_tray_tooltip_bubble_on_monitor, switch_menubar_menu_in_place,
     switch_menubar_menu_in_place_on_monitor, toggle_apple_menu_from_hotkey,
-    toggle_notification_center_from_hotkey,
+    toggle_menubar_trigger_settled_on_monitor, toggle_notification_center_from_hotkey,
 };
 #[allow(unused_imports)]
 pub use notification_center::build_notification_center_state;

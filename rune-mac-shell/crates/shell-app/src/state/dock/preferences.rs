@@ -83,7 +83,7 @@ impl ShellRuntime {
     }
 
     /// Toggles offline `n = 4.0` squircle icon tile normalization, persists to `settings.json`,
-    /// invalidates all cached Dock icon textures, and hot-reloads them immediately.
+    /// invalidates all cached Dock & Launchpad icon textures, and hot-reloads them immediately.
     pub fn set_icon_tiles_enabled(&self, enabled: bool) {
         let prev = self.icon_tiles.swap(enabled, Ordering::AcqRel);
         if !self.is_headless
@@ -93,9 +93,19 @@ impl ShellRuntime {
             eprintln!("[shell-app] ShellSettingsStore::set_icon_tiles failed: {err}");
         }
         self.record_self_settings_write();
-        if prev != enabled {
+        let dark_tiles = self
+            .icon_store
+            .dock_style
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        let launcher_changed = self
+            .icon_store
+            .set_launcher_tile_style(enabled, dark_tiles);
+        if prev != enabled || launcher_changed {
             self.icon_store.invalidate_all_dock_icons();
             self.rebuild_and_push_dock_items();
+            self.refresh_apps_launcher();
         }
     }
 
@@ -139,6 +149,9 @@ impl ShellRuntime {
             self.schedule_multi_monitor_reconcile_immediate();
         }
         *self.icon_store.dock_style.lock().unwrap_or_else(|e|e.into_inner())=(p.dark_tiles,p.mac_icons);
+        let _ = self
+            .icon_store
+            .set_launcher_tile_style(settings.icon_tiles, p.dark_tiles);
         let dock_blur_percent = p.effective_dock_blur();
         let global_blur_percent = p.blur;
         let glass_tinted = settings.glass_style == shell_win32::dock_store::GlassStyle::Tinted;
@@ -402,9 +415,15 @@ impl ShellRuntime {
                 self.request_tracker_refresh(true);
             }
         }
+        let launcher_style_changed = self
+            .icon_store
+            .set_launcher_tile_style(norm.icon_tiles, p.dark_tiles);
         let icons_changed = prev_tiles != norm.icon_tiles || style_changed;
         if icons_changed {
             self.icon_store.invalidate_all_dock_icons();
+        }
+        if icons_changed || launcher_style_changed {
+            self.refresh_apps_launcher();
         }
         if icons_changed || badges_changed || previous.is_none_or(|old| dock_items_changed(old, norm)) {
             self.rebuild_and_push_dock_items();

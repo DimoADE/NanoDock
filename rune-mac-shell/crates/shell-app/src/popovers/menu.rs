@@ -28,7 +28,7 @@ pub use menubar_triggers::{
     handle_menubar_hover_switch, handle_menubar_hover_switch_on_monitor, handle_menubar_trigger,
     handle_menubar_trigger_on_monitor, switch_menubar_menu_in_place,
     switch_menubar_menu_in_place_on_monitor, toggle_apple_menu_from_hotkey,
-    toggle_notification_center_from_hotkey,
+    toggle_menubar_trigger_settled_on_monitor, toggle_notification_center_from_hotkey,
 };
 #[allow(unused_imports)]
 pub(crate) use tooltips::cursor_within_tray_icon;

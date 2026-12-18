@@ -199,7 +199,17 @@ fn collect_agent_doc_and_skill_paths(repo_root: &Path) -> Vec<String> {
     collect_markdown_files_under(
         repo_root,
         &repo_root.join("docs"),
-        &["docs/assets", "docs/macos27-audit"],
+        &[
+            "docs/assets",
+            "docs/macos27-audit",
+            "docs/widget-workshop-guide.md",
+            "docs/nanoappmanager-integration-plan.md",
+            "docs/nanoarchive-integration-plan.md",
+            "docs/nanofiles-integration-plan.md",
+            "docs/nanomonitor-integration-plan.md",
+            "docs/nanosearch-integration-plan.md",
+            "docs/nanoshot-integration-plan.md",
+        ],
         &mut paths,
     );
     paths.sort();

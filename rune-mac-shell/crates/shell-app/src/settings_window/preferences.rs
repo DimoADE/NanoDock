@@ -3,7 +3,8 @@ use crate::state::{ShellRuntime, ShotTriggerAction};
 use Label::*;
 use shell_ui::{
     UiLocale,
-    settings_window::{Change, Label},
+    onboarding::OnboardingSelection,
+    settings_window::{Change, Label, PAGE_COMPONENTS},
 };
 use shell_win32::{
     DockEdge, ShellSettings,
@@ -35,6 +36,43 @@ impl ShellRuntime {
         Some(shell_ui::settings_window::ArchiveRecommendPrompt { detected_tools })
     }
 
+    pub fn is_onboarding_completed(&self) -> bool {
+        self.settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .onboarding_completed
+    }
+
+    pub fn complete_first_run_with_all_enabled(&self) {
+        if self.is_onboarding_completed() {
+            return;
+        }
+        let _ = self.change_preference(Change::DismissFirstRunSetup);
+    }
+
+    pub fn open_first_run_components_settings(&self) {
+        if let Some(window) = std::sync::OnceLock::get(&self.settings_window) {
+            let data = self.settings_data();
+            let already_done = data.onboarding_completed;
+            window.update(move |s, _| {
+                s.data = data;
+                if already_done {
+                    s.first_run_setup_locked = false;
+                    s.lock_notice = None;
+                    s.component_draft = s.data.components;
+                } else {
+                    s.enter_first_run_components();
+                }
+            });
+            shell_win32::allow_set_foreground_window_any();
+            window.open();
+            window.show();
+            window.focus();
+        }
+    }
+
     pub fn refresh_settings_window(&self) {
         let windows = self.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if windows.is_empty() { return; }
@@ -46,7 +84,18 @@ impl ShellRuntime {
         for window in windows.into_values() {
             let data = data.clone();
             window.update(move |s, _| {
+                let completed = data.onboarding_completed;
+                let components = data.components;
                 s.data = data;
+                if completed {
+                    if s.first_run_setup_locked {
+                        s.first_run_setup_locked = false;
+                        s.lock_notice = None;
+                        s.component_draft = components;
+                    } else if s.page != PAGE_COMPONENTS {
+                        s.component_draft = components;
+                    }
+                }
                 if clear_prompt {
                     s.archive_recommend_prompt = None;
                 }
@@ -63,6 +112,10 @@ impl ShellRuntime {
     }
 
     fn show_settings_window(&self, page: Option<usize>) {
+        if !self.is_onboarding_completed() && !self.is_headless {
+            self.open_first_run_components_settings();
+            return;
+        }
         if let Some(window) = std::sync::OnceLock::get(&self.settings_window) {
             if window.is_visible() && let Some(open) = std::sync::OnceLock::get(&self.new_settings_cb) {
                 open(page);
@@ -71,8 +124,14 @@ impl ShellRuntime {
             let data = self.settings_data();
             let prompt = self.pending_archive_recommend_prompt();
             window.update(move |s, _| {
+                s.first_run_setup_locked = false;
+                s.lock_notice = None;
+                s.components_saved_feedback = false;
+                s.component_draft = data.components;
                 if let Some(page) = page.filter(|&i| i < data.pages.len()) {
                     s.page = page;
+                } else if s.page == PAGE_COMPONENTS {
+                    s.page = 0;
                 }
                 s.data = data;
                 s.archive_recommend_prompt = prompt;
@@ -158,6 +217,10 @@ impl ShellRuntime {
         let restore_files = matches!(change, Change::Command(FilesRestoreExplorer));
         let restore_archive = matches!(change, Change::Command(ArchiveRestoreAssoc));
         let clear_all = matches!(change, Change::Command(ClearData));
+        let components_changed = matches!(
+            change,
+            Change::SaveComponents(_) | Change::DismissFirstRunSetup
+        );
         let chosen = if matches!(
             change,
             Change::Command(Exclusions | DockBlock | NotificationBlock | CustomTray)
@@ -409,6 +472,18 @@ impl ShellRuntime {
             Change::ArchiveDismissRecommendation => {
                 cfg.preferences.archive.onboarding_prompt_dismissed = true;
             }
+            Change::SaveComponents(sel) => {
+                apply_component_selection_to_settings(&mut cfg, sel);
+            }
+            Change::DismissFirstRunSetup => {
+                if cfg.preferences.onboarding_completed {
+                    return Ok(());
+                }
+                apply_component_selection_to_settings(
+                    &mut cfg,
+                    OnboardingSelection::all_enabled(),
+                );
+            }
             Change::ToggleTray(..) => return Ok(()),
         }
         if let Err(err) = store.update(cfg) {
@@ -465,6 +540,8 @@ impl ShellRuntime {
             let result = self.clear_app_data();
             self.refresh_settings_window();
             result?;
+        } else if components_changed {
+            self.refresh_settings_window();
         }
         Ok(())
     }
@@ -769,4 +846,58 @@ fn add_tray_apps(cfg: &mut ShellSettings, paths: Vec<std::path::PathBuf>) -> Res
             .push(path.to_string_lossy().into_owned());
     }
     Ok(())
+}
+
+pub(super) fn current_component_selection(cfg: &ShellSettings) -> OnboardingSelection {
+    let p = &cfg.preferences;
+    OnboardingSelection {
+        nanodock_taskbar: p.hide_taskbar,
+        nanocenter_start_menu: p.intercept_win_start_menu,
+        nanofiles: p.files.enabled,
+        nanomonitor: p.nano_monitor.enabled,
+        nanoshot: p.shot.enabled,
+        nanoarchive: p.archive.enabled,
+        nanoappmanager: p.app_manager.enabled,
+    }
+}
+
+fn apply_component_selection_to_settings(cfg: &mut ShellSettings, sel: OnboardingSelection) {
+    cfg.preferences.onboarding_completed = true;
+    cfg.preferences.hide_taskbar = sel.nanodock_taskbar;
+    cfg.preferences.intercept_win_start_menu = sel.nanocenter_start_menu;
+    cfg.preferences.files.enabled = sel.nanofiles;
+    cfg.preferences.files.intercept_dock_finder = sel.nanofiles;
+    cfg.preferences.files.intercept_radial_explorer = sel.nanofiles;
+    cfg.preferences.files.intercept_win_e = sel.nanofiles;
+    cfg.preferences.nano_monitor.enabled = sel.nanomonitor;
+    cfg.preferences.nano_monitor.intercept_ctrl_shift_esc = sel.nanomonitor;
+    cfg.preferences.shot.enabled = sel.nanoshot;
+    cfg.preferences.archive.enabled = sel.nanoarchive;
+    cfg.preferences.app_manager.enabled = sel.nanoappmanager;
+}
+
+#[cfg(test)]
+mod component_selection_tests {
+    use super::*;
+
+    #[test]
+    fn component_selection_nanofiles_enables_win_e_takeover_and_disables_cleanly() {
+        let mut cfg = ShellSettings::default();
+        assert!(!cfg.preferences.files.intercept_win_e);
+
+        apply_component_selection_to_settings(&mut cfg, OnboardingSelection::all_enabled());
+        assert!(cfg.preferences.onboarding_completed);
+        assert!(cfg.preferences.files.enabled);
+        assert!(cfg.preferences.files.intercept_dock_finder);
+        assert!(cfg.preferences.files.intercept_radial_explorer);
+        assert!(cfg.preferences.files.intercept_win_e);
+
+        let mut off = OnboardingSelection::all_enabled();
+        off.nanofiles = false;
+        apply_component_selection_to_settings(&mut cfg, off);
+        assert!(!cfg.preferences.files.enabled);
+        assert!(!cfg.preferences.files.intercept_dock_finder);
+        assert!(!cfg.preferences.files.intercept_radial_explorer);
+        assert!(!cfg.preferences.files.intercept_win_e);
+    }
 }

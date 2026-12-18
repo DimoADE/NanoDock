@@ -364,7 +364,7 @@ fn dispatch_apple_power_and_workspace_action(
             let target = !runtime.desktop_icons_visible.load(Ordering::Acquire);
             let rt = Arc::clone(runtime);
             crate::os_services::thread_pool::submit_mta(move || match set_desktop_icons_visible(target) {
-                Ok(vis) => rt.desktop_icons_visible.store(vis, Ordering::Release),
+                Ok(vis) => rt.persist_desktop_icons_visible_toggle(vis),
                 Err(err) => eprintln!("[shell-app] set_desktop_icons_visible failed: {err}"),
             });
         }

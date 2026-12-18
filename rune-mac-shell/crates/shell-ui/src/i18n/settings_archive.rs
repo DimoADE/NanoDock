@@ -46,7 +46,7 @@ static ARCHIVE_TRANSLATIONS: [[&str; 4]; 43] = [
     ["仅手动管理", "僅手動管理", "僅手動管理", "Manual only"],
     ["开始菜单与商店应用", "開始功能表與商店 App", "開始功能表與商店 App", "Start Menu & Store apps"],
     ["按 Win 键打开开始菜单", "按 Win 鍵開啟開始功能表", "按 Win 鍵開啟開始功能表", "Open Start Menu with Win key"],
-    ["重新打开首次使用引导", "重新開啟首次使用引導", "重新開啟首次使用引導", "Reopen First-Launch Guide"],
+    ["组件管理", "組件管理", "組件管理", "Components"],
 ];
 
 const fn archive_label_index(label: Label) -> Option<usize> {
@@ -93,7 +93,7 @@ const fn archive_label_index(label: Label) -> Option<usize> {
         Label::DockManualOnly => 39,
         Label::LauncherStartStore => 40,
         Label::StartMenuWinKey => 41,
-        Label::ReopenOnboarding => 42,
+        Label::Components => 42,
         _ => return None,
     };
     Some(idx)
@@ -154,7 +154,7 @@ mod tests {
             Label::DockManualOnly,
             Label::LauncherStartStore,
             Label::StartMenuWinKey,
-            Label::ReopenOnboarding,
+            Label::Components,
         ];
         assert_eq!(labels.len(), ARCHIVE_TRANSLATIONS.len());
         for lbl in labels {

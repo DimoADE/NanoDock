@@ -39,10 +39,56 @@ impl<'a> Catalog<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LaunchpadGlassRole {
+pub(super) enum LaunchpadGlassRole {
     SearchBar,
     FolderTile,
     FolderPanel,
+}
+
+pub(super) fn configure_launchpad_liquid_spec(
+    spec: &mut macos_optical::LiquidGlassSpec,
+    dark: bool,
+    role: LaunchpadGlassRole,
+) {
+    spec.directional_specular_rim = true;
+    // Fullscreen Launchpad sits atop its own `HostBackdropController` blur + dimmed veil;
+    // keep `lip_bezel = false` so `OpticalPass` never routes Launchpad chrome or expanded
+    // folder panels to an external raw-desktop `lens_source` (which would punch straight
+    // through the Launchpad backdrop).
+    spec.lip_bezel = false;
+    spec.corner_smoothing = 0.6;
+    spec.inside_stroke = None;
+    spec.frost_radius = match role {
+        LaunchpadGlassRole::FolderPanel => spec.frost_radius.max(12.0),
+        LaunchpadGlassRole::SearchBar | LaunchpadGlassRole::FolderTile => 0.0,
+    };
+    if let Some(physical) = &mut spec.physical {
+        match role {
+            LaunchpadGlassRole::SearchBar => {
+                physical.frost_mix = 0.0;
+                physical.bezel_width_pt = 10.0;
+                physical.glass_thickness_pt = 16.0;
+                physical.specular_opacity = if dark { 0.84 } else { 0.88 };
+                physical.opposite_rim_gain = 0.48;
+            }
+            LaunchpadGlassRole::FolderTile => {
+                physical.frost_mix = 0.0;
+                physical.bezel_width_pt = 9.0;
+                physical.glass_thickness_pt = 15.0;
+                physical.specular_opacity = if dark { 0.82 } else { 0.85 };
+                physical.opposite_rim_gain = 0.45;
+            }
+            LaunchpadGlassRole::FolderPanel => {
+                // Sample & blur the in-window Launchpad backdrop so fading desktop tiles
+                // softly refract beneath the expanded folder without ever leaking raw desktop.
+                physical.frost_mix = 0.45;
+                physical.bezel_width_pt = 16.0;
+                physical.glass_thickness_pt = 22.0;
+                physical.specular_opacity = if dark { 0.88 } else { 0.92 };
+                physical.opposite_rim_gain = 0.50;
+            }
+        }
+    }
 }
 
 /// Applies the project's canonical Liquid Glass (`SurfaceMaterial` -> `base_liquid_glass_spec`)
@@ -73,41 +119,7 @@ fn launchpad_glass(
     SurfaceMaterial::card(s.surface_style, dark, false)
         .with_dpi_scale(scale)
         .with_shadow(shadow)
-        .map_liquid_spec(|spec| {
-            spec.directional_specular_rim = true;
-            spec.lip_bezel = true;
-            spec.corner_smoothing = 0.6;
-            spec.inside_stroke = None;
-            // Ensure positive optical frost radius so `OpticalPass` activates the full desktop
-            // Liquid Glass refraction pyramid (matching Dock & Control Center cards).
-            let min_frost = match role {
-                LaunchpadGlassRole::FolderPanel => 8.0,
-                LaunchpadGlassRole::SearchBar | LaunchpadGlassRole::FolderTile => 6.0,
-            };
-            spec.frost_radius = spec.frost_radius.max(min_frost);
-            if let Some(physical) = &mut spec.physical {
-                match role {
-                    LaunchpadGlassRole::SearchBar => {
-                        physical.bezel_width_pt = 10.0;
-                        physical.glass_thickness_pt = 16.0;
-                        physical.specular_opacity = if dark { 0.84 } else { 0.88 };
-                        physical.opposite_rim_gain = 0.48;
-                    }
-                    LaunchpadGlassRole::FolderTile => {
-                        physical.bezel_width_pt = 9.0;
-                        physical.glass_thickness_pt = 15.0;
-                        physical.specular_opacity = if dark { 0.82 } else { 0.85 };
-                        physical.opposite_rim_gain = 0.45;
-                    }
-                    LaunchpadGlassRole::FolderPanel => {
-                        physical.bezel_width_pt = 16.0;
-                        physical.glass_thickness_pt = 22.0;
-                        physical.specular_opacity = if dark { 0.88 } else { 0.92 };
-                        physical.opposite_rim_gain = 0.50;
-                    }
-                }
-            }
-        })
+        .map_liquid_spec(|spec| configure_launchpad_liquid_spec(spec, dark, role))
         .apply(base)
 }
 
@@ -177,7 +189,7 @@ fn folder_preview(
         if let Some(app) = catalog.get_app(id.as_str()) {
             let x = inset + (i % 3) as f32 * cell;
             let y = inset + (i / 3) as f32 * cell;
-            preview = preview.child(app.classic_icon(cell, prefix).absolute(x, y));
+            preview = preview.child(app.classic_icon(cell, prefix, s.icon_tiles).absolute(x, y));
         }
     }
     el().size(size, size).center().child(preview)
@@ -206,7 +218,7 @@ fn tile(
             };
             (
                 app.title.as_str(),
-                app.classic_icon(side, prefix),
+                app.classic_icon(side, prefix, s.icon_tiles),
                 Some(id.clone()),
             )
         }

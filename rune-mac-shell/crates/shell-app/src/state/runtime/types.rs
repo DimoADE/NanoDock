@@ -606,6 +606,8 @@ pub struct ShellRuntime {
     pub fullscreen_active: AtomicBool,
     /// Live desktop icon visibility state.
     pub desktop_icons_visible: AtomicBool,
+    /// Set when `--hide-desktop-icons` was explicitly passed on the CLI.
+    pub(in crate::state) cli_hide_desktop_icons: AtomicBool,
 
     pub(in crate::state) core_callbacks: RuntimeCoreCallbacks,
     pub(in crate::state) tray_local_layout_sync_cb: Mutex<Option<TrayLocalLayoutSyncFn>>,

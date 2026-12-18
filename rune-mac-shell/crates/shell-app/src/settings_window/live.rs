@@ -19,6 +19,21 @@ impl ShellRuntime {
         if before.hide_taskbar != after.hide_taskbar {
             self.sync_taskbar_visibility(after.hide_taskbar);
         }
+        if !self.is_headless && before.hide_desktop != after.hide_desktop {
+            if !after.hide_desktop {
+                self.set_cli_hide_desktop_icons(false);
+            }
+            let want_visible = !after.hide_desktop;
+            if shell_win32::are_desktop_icons_visible() != want_visible {
+                if let Ok(vis) = shell_win32::set_desktop_icons_visible(want_visible) {
+                    self.desktop_icons_visible
+                        .store(vis, std::sync::atomic::Ordering::Release);
+                }
+            } else {
+                self.desktop_icons_visible
+                    .store(want_visible, std::sync::atomic::Ordering::Release);
+            }
+        }
         // Note: `preferences.renderer` (wgpu adapter power preference) and `preferences.refresh_rate`
         // (`rune::App::ambient_fps`, configured at App construction) take effect on next restart.
         if before.tray_visibility != after.tray_visibility

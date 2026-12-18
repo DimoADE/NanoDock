@@ -32,6 +32,20 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Apply vendor-rune-perf.patch to rune submodule
+        run: |
+          if (Test-Path "vendor-rune-perf.patch") {
+            $patchPath = (Resolve-Path "vendor-rune-perf.patch").Path
+            git -C rune-mac-shell/vendor/rune apply --check $patchPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to verify vendor-rune-perf.patch against rune submodule"
+            }
+            git -C rune-mac-shell/vendor/rune apply $patchPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to apply vendor-rune-perf.patch to rune submodule"
+            }
+          }
+
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -113,7 +127,7 @@ jobs:
         with:
           name: "NanoDock ${{ github.ref_name }}"
           body_path: dist/RELEASE_NOTES.md
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             dist/NanoDock-*.exe
             dist/NanoDock-*.zip

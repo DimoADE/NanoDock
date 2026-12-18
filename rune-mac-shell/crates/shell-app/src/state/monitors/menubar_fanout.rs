@@ -179,7 +179,9 @@ impl ShellRuntime {
         self.menubar_handle.update_if(move |state, tx| {
             let mut dirty = false;
             if state.monitor_id != primary_id {
+                let prev_id = state.monitor_id;
                 state.monitor_id = primary_id;
+                shell_ui::menubar::migrate_menubar_trigger_rects(prev_id, primary_id);
                 dirty = true;
             }
             if state.is_active_monitor != primary_active {

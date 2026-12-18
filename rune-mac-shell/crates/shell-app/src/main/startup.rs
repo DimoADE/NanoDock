@@ -31,6 +31,7 @@ pub(super) struct StartupLaunchConfig {
     pub(super) benchmark_startup_ms: Option<u64>,
     pub(super) enforce_menubar_workarea: bool,
     pub(super) want_hide_taskbar: bool,
+    pub(super) cli_hide_desktop_icons: bool,
     pub(super) widget_dev: bool,
     pub(super) open_monitor_on_start: bool,
 }
@@ -173,6 +174,7 @@ pub(super) fn resolve_launch_config(cli: &ShellCliArgs) -> StartupLaunchConfig {
         benchmark_startup_ms: cli.benchmark_startup_ms,
         enforce_menubar_workarea: cli.should_register_appbar(),
         want_hide_taskbar: cli.should_engage_explorer_guard() && !cli.keep_taskbar,
+        cli_hide_desktop_icons: !cli.is_headless() && cli.hide_desktop_icons,
         widget_dev: cli.widget_dev,
         open_monitor_on_start: cli.open_monitor,
     }

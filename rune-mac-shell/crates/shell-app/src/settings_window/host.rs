@@ -127,9 +127,6 @@ fn handle_change(
         Change::Command(Label::OpenReleasePage) => {
             crate::updater::open_release_page();
         }
-        Change::Command(Label::ReopenOnboarding) => {
-            crate::onboarding_window::open_onboarding_window(rt);
-        }
         other => return rt.change_preference(other),
     }
     rt.refresh_settings_window();
@@ -210,7 +207,6 @@ fn handled_by_window(change: &Change) -> bool {
                     | Label::DownloadAndInstallUpdate
                     | Label::SkipThisVersion
                     | Label::OpenReleasePage
-                    | Label::ReopenOnboarding
             )
     )
 }
@@ -231,6 +227,39 @@ const SETTINGS_SCENES: &[SettingsScene] = &[
         s.data.reduce_transparency = true;
     }),
     ("settings-general", |s: &mut SettingsState| s.page = 0),
+    ("settings-components-first-run-dark", |s: &mut SettingsState| {
+        s.data.dark = true;
+        s.data.reduce_transparency = false;
+        s.enter_first_run_components();
+    }),
+    ("settings-components-first-run-light", |s: &mut SettingsState| {
+        s.data.dark = false;
+        s.data.reduce_transparency = false;
+        s.enter_first_run_components();
+    }),
+    ("settings-components-first-run-rt", |s: &mut SettingsState| {
+        s.data.dark = true;
+        s.data.reduce_transparency = true;
+        s.enter_first_run_components();
+    }),
+    ("settings-components-dark", |s: &mut SettingsState| {
+        s.data.dark = true;
+        s.data.reduce_transparency = false;
+        s.first_run_setup_locked = false;
+        s.page = settings_window::PAGE_COMPONENTS;
+    }),
+    ("settings-components-light", |s: &mut SettingsState| {
+        s.data.dark = false;
+        s.data.reduce_transparency = false;
+        s.first_run_setup_locked = false;
+        s.page = settings_window::PAGE_COMPONENTS;
+    }),
+    ("settings-components-rt", |s: &mut SettingsState| {
+        s.data.dark = true;
+        s.data.reduce_transparency = true;
+        s.first_run_setup_locked = false;
+        s.page = settings_window::PAGE_COMPONENTS;
+    }),
     ("settings-dock", |s: &mut SettingsState| s.page = 1),
     ("settings-dock-apps", |s: &mut SettingsState| s.page = 8),
     ("settings-search", |s: &mut SettingsState| {
@@ -504,9 +533,25 @@ fn settings_spec(
     let preview = rt.clone();
     let rec_rt = rt.clone();
     let data = runtime.settings_data();
-    let archive_recommend_prompt = runtime.pending_archive_recommend_prompt();
+    let first_run_locked = !data.onboarding_completed && !runtime.is_headless;
+    let archive_recommend_prompt = if first_run_locked {
+        None
+    } else {
+        runtime.pending_archive_recommend_prompt()
+    };
+    let component_draft = if first_run_locked {
+        shell_ui::onboarding::OnboardingSelection::all_enabled()
+    } else {
+        data.components
+    };
     let initial = SettingsState {
-        page: page.filter(|&i| i < data.pages.len()).unwrap_or_default(),
+        page: if first_run_locked {
+            settings_window::PAGE_COMPONENTS
+        } else {
+            page.filter(|&i| i < data.pages.len()).unwrap_or_default()
+        },
+        component_draft,
+        first_run_setup_locked: first_run_locked,
         data,
         archive_recommend_prompt,
         on_recording_changed: Some(Arc::new(move |action| {
@@ -579,6 +624,12 @@ fn settings_spec(
                         rt.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).remove(&prev);
                         if let Some(cb) = OnceLock::get(&rt.shortcut_recording_cb) {
                             cb(None);
+                        }
+                        if !rt.is_onboarding_completed() {
+                            let rt_done = Arc::clone(&rt);
+                            crate::os_services::thread_pool::submit_mta(move || {
+                                rt_done.complete_first_run_with_all_enabled();
+                            });
                         }
                         rt.request_tracker_refresh(false);
                     }

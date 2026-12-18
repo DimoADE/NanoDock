@@ -511,3 +511,36 @@ fn classic_folder_nxm_scroll_expand_gap_dismiss_and_no_blue_pin_badge() {
     assert_eq!(close_done.load(Ordering::SeqCst), 1);
     assert!(!s.is_open && !s.closing && s.enter_opacity.get() <= 0.001);
 }
+
+#[test]
+fn fullscreen_launchpad_folder_panel_never_uses_external_desktop_lens_passthrough() {
+    use super::view::{LaunchpadGlassRole, configure_launchpad_liquid_spec};
+    use crate::surface_material::{GlobalSurfaceStyle, SurfaceMaterial};
+
+    // Launchpad defaults to native icons (no forced squircle mask), matching Dock's default.
+    assert!(!AppsLauncherState::default().icon_tiles);
+
+    for dark in [true, false] {
+        for tinted in [true, false] {
+            let style = GlobalSurfaceStyle::default().with_tinted(tinted);
+            for role in [
+                LaunchpadGlassRole::SearchBar,
+                LaunchpadGlassRole::FolderTile,
+                LaunchpadGlassRole::FolderPanel,
+            ] {
+                let mut spec = SurfaceMaterial::card(style, dark, false).liquid_glass_spec();
+                configure_launchpad_liquid_spec(&mut spec, dark, role);
+                assert!(
+                    !spec.lip_bezel,
+                    "fullscreen Launchpad {role:?} (dark={dark}, tinted={tinted}) must keep lip_bezel=false so OpticalPass never bypasses the Launchpad backdrop with raw desktop capture"
+                );
+                if role == LaunchpadGlassRole::FolderPanel {
+                    assert!(spec.frost_radius >= 12.0);
+                    assert!(spec.physical.expect("physical params").frost_mix > 0.0);
+                } else {
+                    assert_eq!(spec.frost_radius, 0.0);
+                }
+            }
+        }
+    }
+}

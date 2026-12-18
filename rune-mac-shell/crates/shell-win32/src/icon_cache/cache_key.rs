@@ -289,18 +289,40 @@ impl IconCacheKey {
     }
 
     /// Computes a deterministic disk-cache key for an Apps Launcher / Launchpad shortcut tile
-    /// (`icon_path` + `launch_path` fallback), automatically invalidating whenever either source
-    /// file changes its modification time or byte size.
+    /// in native-icon mode (`icon_tiles = false, dark_tiles = false`).
     pub fn for_launcher_paths(
         app_id: &str,
         icon_path: Option<&Path>,
         launch_path: Option<&Path>,
         target_px: u32,
     ) -> Self {
+        Self::for_launcher_paths_with_style(app_id, icon_path, launch_path, target_px, false, false)
+    }
+
+    /// Computes a deterministic disk-cache key for an Apps Launcher / Launchpad shortcut tile
+    /// keyed by Dock's icon mask setting (`icon_tiles`, `dark_tiles`), automatically invalidating
+    /// whenever either source file or the icon mask style changes.
+    pub fn for_launcher_paths_with_style(
+        app_id: &str,
+        icon_path: Option<&Path>,
+        launch_path: Option<&Path>,
+        target_px: u32,
+        icon_tiles: bool,
+        dark_tiles: bool,
+    ) -> Self {
         let mut h = DualLaneHasher::new();
-        h.write_bytes(b"launcher-shortcut-v1");
+        let tag: &[u8] = if !icon_tiles {
+            b"launcher-shortcut-native-v2"
+        } else if dark_tiles {
+            b"launcher-shortcut-tile-dark-v2"
+        } else {
+            b"launcher-shortcut-tile-light-v2"
+        };
+        h.write_bytes(tag);
         h.write_str_lower(app_id.trim());
         h.write_u32(target_px.max(16));
+        h.write_bool(icon_tiles);
+        h.write_bool(icon_tiles && dark_tiles);
         let norm_icon = icon_path.map(normalize_shell_parsing_path);
         let norm_launch = launch_path.map(normalize_shell_parsing_path);
         if let Some(ref ip) = norm_icon {
@@ -324,13 +346,35 @@ impl IconCacheKey {
         Self(h.finish())
     }
 
-    /// Computes a deterministic disk-cache key for a packaged UWP/MSIX Apps Launcher logo.
+    /// Computes a deterministic disk-cache key for a packaged UWP/MSIX Apps Launcher logo
+    /// in native-icon mode (`icon_tiles = false, dark_tiles = false`).
     pub fn for_launcher_uwp(app_id: &str, aumid: &str, target_px: u32) -> Self {
+        Self::for_launcher_uwp_with_style(app_id, aumid, target_px, false, false)
+    }
+
+    /// Computes a deterministic disk-cache key for a packaged UWP/MSIX Apps Launcher logo
+    /// keyed by Dock's icon mask setting (`icon_tiles`, `dark_tiles`).
+    pub fn for_launcher_uwp_with_style(
+        app_id: &str,
+        aumid: &str,
+        target_px: u32,
+        icon_tiles: bool,
+        dark_tiles: bool,
+    ) -> Self {
         let mut h = DualLaneHasher::new();
-        h.write_bytes(b"launcher-uwp-v1");
+        let tag: &[u8] = if !icon_tiles {
+            b"launcher-uwp-native-v2"
+        } else if dark_tiles {
+            b"launcher-uwp-tile-dark-v2"
+        } else {
+            b"launcher-uwp-tile-light-v2"
+        };
+        h.write_bytes(tag);
         h.write_str_lower(app_id.trim());
         h.write_str_lower(aumid.trim());
         h.write_u32(target_px.max(16));
+        h.write_bool(icon_tiles);
+        h.write_bool(icon_tiles && dark_tiles);
         Self(h.finish())
     }
 

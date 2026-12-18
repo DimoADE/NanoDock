@@ -61,6 +61,8 @@ impl ShellRuntime {
             tiled_sidebar: cfg.preferences.tiled_sidebar,
             dark: self.effective_dark_theme(),
             reduce_transparency: self.effective_reduce_transparency(),
+            components: super::settings_preferences::current_component_selection(&cfg),
+            onboarding_completed: cfg.preferences.onboarding_completed,
             pages,
         }
     }
@@ -104,7 +106,6 @@ impl ShellRuntime {
                     vec![System.text(locale), "Segoe UI", "Microsoft YaHei"],
                 ),
             ),
-            (ReopenOnboarding, Command),
         ]);
         let count = self.current_monitor_topology().len().max(1) as u32;
         pages[9] = vec![

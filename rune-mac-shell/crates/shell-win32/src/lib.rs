@@ -208,7 +208,7 @@ pub use icons::{
     default_placeholder_app_icon_straight, default_placeholder_folder_icon_straight,
     default_placeholder_recycle_bin_icon_straight, downscale_2x2_box_rgba,
     downscale_icon_rgba_fast, extract_icon_for_app, extract_icon_for_app_native,
-    extract_icon_for_shortcut,
+    extract_icon_for_shortcut, extract_icon_for_shortcut_native,
     extract_icon_from_apps_folder, extract_icon_from_hwnd, extract_icon_from_path,
     extract_open_with_app_icon, extract_uwp_unplated_icon, fit_custom_icon,
     load_custom_icon_from_path,

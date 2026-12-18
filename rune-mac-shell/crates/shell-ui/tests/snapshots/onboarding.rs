@@ -1,17 +1,12 @@
-use std::path::PathBuf;
-
-use image::imageops::{FilterType, resize};
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-use rune::{Cx, El, Env, Pixels, Runtime, el};
+use rune::{Cx, El, Env, Runtime, el};
 use shell_ui::UiLocale;
-use shell_ui::onboarding::{
-    ONBOARDING_SIZE_DIP, OnboardingComponent, OnboardingPhase, OnboardingPreviewFrame,
-    OnboardingSelection, OnboardingState, onboarding_view,
-};
+use shell_ui::onboarding::{ONBOARDING_SIZE_DIP, OnboardingState, onboarding_view};
+use shell_ui::settings_window::{self, PAGE_COMPONENTS, SettingsState};
 
 use crate::helpers::{snapshot_output_dir, wallpaper_backdrop, write_png};
 
-fn scene(s: &OnboardingState, cx: &mut Cx<OnboardingState>) -> El {
+fn welcome_scene(s: &OnboardingState, cx: &mut Cx<OnboardingState>) -> El {
     el().w_full()
         .h_full()
         .child(wallpaper_backdrop())
@@ -23,82 +18,99 @@ fn scene(s: &OnboardingState, cx: &mut Cx<OnboardingState>) -> El {
         )
 }
 
-fn load_repo_preview(comp: OnboardingComponent) -> Vec<OnboardingPreviewFrame> {
-    let images_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("..")
-        .join("src")
-        .join("images");
-    let path = images_dir.join(comp.preview_filename());
-    let Ok(dyn_img) = image::open(&path) else {
-        return Vec::new();
-    };
-    let rgba = dyn_img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let pixels = if w > 960 && h > 0 {
-        let nw = 960;
-        let nh = ((h as f64 * (960.0 / w as f64)).round() as u32).max(1);
-        let scaled = resize(&rgba, nw, nh, FilterType::Triangle);
-        Pixels::from_rgba(nw, nh, scaled.into_raw())
-    } else {
-        Pixels::from_rgba(w, h, rgba.into_raw())
-    };
-    vec![OnboardingPreviewFrame {
-        pixels,
-        duration_ms: 0,
-    }]
+fn settings_scene(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
+    el().w_full()
+        .h_full()
+        .child(wallpaper_backdrop())
+        .child(
+            el().w_full().h_full().center().child(
+                el().size(settings_window::SIZE.0, settings_window::SIZE.1)
+                    .child(settings_window::view(s, cx)),
+            ),
+        )
 }
 
 #[test]
-fn onboarding_wizard_three_appearances_and_all_seven_demos() {
+fn welcome_splash_and_components_settings_three_appearances() {
     let Some(gpu) = Gpu::test_headless() else {
         eprintln!("skipping onboarding snapshots: no headless GPU adapter");
         return;
     };
     let dir = snapshot_output_dir("shell-ui-snapshots");
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    // 1. Borderless "Hello Nano's World" with light-blue mist in dark, light, and RT.
     let w = (ONBOARDING_SIZE_DIP.0 + 40.0) as u32;
     let h = (ONBOARDING_SIZE_DIP.1 + 40.0) as u32;
-    let target = Offscreen::new(&gpu.device, w, h);
-
-    for (name, dark, reduced, comp, phase) in [
-        ("dark", true, false, OnboardingComponent::NanoDock, OnboardingPhase::Setup),
-        ("light", false, false, OnboardingComponent::NanoFiles, OnboardingPhase::Setup),
-        ("rt", true, true, OnboardingComponent::NanoMonitor, OnboardingPhase::Setup),
-        ("shot_dark", true, false, OnboardingComponent::NanoShot, OnboardingPhase::Setup),
-        ("archive_dark", true, false, OnboardingComponent::NanoArchive, OnboardingPhase::Setup),
-        ("appmgr_dark", true, false, OnboardingComponent::NanoAppManager, OnboardingPhase::Setup),
-        ("welcome_dark", true, false, OnboardingComponent::NanoDock, OnboardingPhase::Welcome { elapsed: 1.15 }),
-        ("welcome_light", false, false, OnboardingComponent::NanoDock, OnboardingPhase::Welcome { elapsed: 1.15 }),
+    let welcome_target = Offscreen::new(&gpu.device, w, h);
+    for (name, dark, reduced) in [
+        ("welcome_dark", true, false),
+        ("welcome_light", false, false),
+        ("welcome_rt", true, true),
     ] {
         let mut st = OnboardingState::default();
-        st.reset_for_open(
-            UiLocale::ZhCn,
-            dark,
-            reduced,
-            false,
-            OnboardingSelection::all_enabled(),
-        );
-        st.selected = comp;
-        st.phase = phase;
-        if matches!(phase, OnboardingPhase::Setup) {
-            st.set_preview_frames(comp, load_repo_preview(comp));
-        }
-        let mut rt = Runtime::new(st, scene, (w as f32, h as f32), Env::new(dark, 1.0));
+        st.reset_for_open(UiLocale::ZhCn, dark, reduced, false);
+        st.elapsed = 1.25;
+        let mut rt = Runtime::new(st, welcome_scene, (w as f32, h as f32), Env::new(dark, 1.0));
         rt.frame(0.0);
         macos_optical::render_runtime_to_offscreen(
             &mut renderer,
             &gpu.device,
             &gpu.queue,
-            &target,
+            &welcome_target,
             &mut rt,
         );
         write_png(
             &dir.join(format!("onboarding_{name}.png")),
             w,
             h,
-            &target.read(&gpu.device),
+            &welcome_target.read(&gpu.device),
+        );
+    }
+
+    // 2. Settings -> "组件管理" (first-run locked + lock prompt, and normal unlocked) in dark/light/RT.
+    let sw = (settings_window::SIZE.0 + 40.0) as u32;
+    let sh = (settings_window::SIZE.1 + 40.0) as u32;
+    let settings_target = Offscreen::new(&gpu.device, sw, sh);
+    for (name, dark, reduced, first_run) in [
+        ("components_first_run_dark", true, false, true),
+        ("components_first_run_light", false, false, true),
+        ("components_first_run_rt", true, true, true),
+        ("components_normal_dark", true, false, false),
+        ("components_normal_light", false, false, false),
+        ("components_normal_rt", true, true, false),
+    ] {
+        let mut st = SettingsState::default();
+        st.data.locale = UiLocale::ZhCn;
+        st.data.dark = dark;
+        st.data.reduce_transparency = reduced;
+        if first_run {
+            st.enter_first_run_components();
+            st.navigate(0); // Trigger the lock prompt banner for visual verification.
+        } else {
+            st.page = PAGE_COMPONENTS;
+            st.first_run_setup_locked = false;
+            st.component_draft.nanoshot = false;
+        }
+        let mut rt = Runtime::new(
+            st,
+            settings_scene,
+            (sw as f32, sh as f32),
+            Env::new(dark, 1.0),
+        );
+        rt.frame(0.0);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &settings_target,
+            &mut rt,
+        );
+        write_png(
+            &dir.join(format!("settings_{name}.png")),
+            sw,
+            sh,
+            &settings_target.read(&gpu.device),
         );
     }
 }

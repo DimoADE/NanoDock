@@ -67,6 +67,7 @@ pub struct AppsLauncherController {
     pub(super) last_query: String,
     pub(super) last_category: AppsLauncherCategory,
     pub(super) session_icons: SessionIconHandles,
+    pub(super) session_icon_epoch: u64,
     pub(super) warm_priority_ids: Vec<String>,
 }
 
@@ -100,7 +101,20 @@ impl AppsLauncherController {
             last_query: String::new(),
             last_category: AppsLauncherCategory::All,
             session_icons: Arc::new(Mutex::new(HashMap::new())),
+            session_icon_epoch: 0,
             warm_priority_ids: Vec::new(),
+        }
+    }
+
+    /// Drops warm GPU icon handles whenever Dock's icon mask setting (`icon_tiles` / `dark_tiles`)
+    /// has changed since this controller last populated `session_icons`.
+    pub(super) fn sync_session_icon_epoch(&mut self, runtime: &ShellRuntime) {
+        let epoch = runtime.icon_store.launcher_icon_epoch();
+        if self.session_icon_epoch != epoch {
+            self.session_icon_epoch = epoch;
+            if let Ok(mut session) = self.session_icons.lock() {
+                session.clear();
+            }
         }
     }
 
@@ -271,6 +285,11 @@ impl AppsLauncherController {
         }
 
         let (preferences, surface_style) = self.load_open_preferences(runtime);
+        let icon_tiles = runtime.icon_tiles_enabled();
+        let _ = runtime
+            .icon_store
+            .set_launcher_tile_style(icon_tiles, preferences.dark_tiles);
+        self.sync_session_icon_epoch(runtime);
         let classic = want_fullscreen.then(|| classic::Config::for_launchpad(runtime));
         self.classic_config = classic.clone();
         self.fullscreen = want_fullscreen;
@@ -363,6 +382,7 @@ impl AppsLauncherController {
         };
         let apply_state = move |state: &mut AppsLauncherState| {
             state.hide_labels = preferences.hide_labels;
+            state.icon_tiles = icon_tiles;
             state.search_bottom = preferences.search_position == 1;
             state.allow_folders = preferences.folders;
             state.vertical_pages = preferences.paging == 1;

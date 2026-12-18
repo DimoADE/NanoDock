@@ -403,58 +403,12 @@ fn build_ocr_specimen(state: &StudioState, tex: &NanoShotSpecimenTextures) -> El
     )
 }
 
-fn build_pin_and_history_specimen(state: &StudioState, tex: &NanoShotSpecimenTextures) -> El {
+fn build_history_specimen_states(
+    state: &StudioState,
+    locale: UiLocale,
+    tex: &NanoShotSpecimenTextures,
+) -> (ShotHistoryState, ShotHistoryState) {
     let theme = &state.theme;
-    let locale = studio_locale(theme.language);
-    let hud_label = if theme.language == MacLanguage::Zh {
-        "125% · 透明度 90%".to_owned()
-    } else {
-        "125% · Opacity 90%".to_owned()
-    };
-
-    let pin_hover = ShotPinState {
-        image_pixels: Some(tex.pin_preview.clone()),
-        width_dip: 340.0,
-        height_dip: 204.0,
-        zoom_percent: 125,
-        opacity_percent: 90,
-        keep_shadow: true,
-        hovered: true,
-        hud_text: Some(hud_label),
-        menu_open: false,
-        theme_dark: theme.dark,
-        reduce_transparency: theme.reduce_transparency,
-        locale,
-        ..ShotPinState::default()
-    };
-
-    let pin_with_menu = ShotPinState {
-        image_pixels: Some(tex.history_thumbs[1].clone()),
-        width_dip: 340.0,
-        height_dip: 204.0,
-        zoom_percent: 100,
-        opacity_percent: 100,
-        keep_shadow: true,
-        hovered: false,
-        hud_text: None,
-        menu_open: true,
-        menu_pos_dip: (110.0, 14.0),
-        theme_dark: theme.dark,
-        reduce_transparency: theme.reduce_transparency,
-        locale,
-        ..ShotPinState::default()
-    };
-
-    let pin_row = row()
-        .key("nanoshot-specimen-pin-row")
-        .w_full()
-        .padding(24.0)
-        .gap(32.0)
-        .flex_wrap()
-        .items_start()
-        .child(el().key("nanoshot-pin-hover-slot").child(shot_pin_view(&pin_hover)))
-        .child(el().key("nanoshot-pin-menu-slot").child(shot_pin_view(&pin_with_menu)));
-
     let history_nested = ShotHistoryState {
         items: vec![
             ShotHistoryItemView {
@@ -569,6 +523,15 @@ fn build_pin_and_history_specimen(state: &StudioState, tex: &NanoShotSpecimenTex
         ..ShotHistoryState::default()
     };
 
+    (history_nested, history_flat)
+}
+
+fn build_pro_specimen_row(
+    state: &StudioState,
+    locale: UiLocale,
+    tex: &NanoShotSpecimenTextures,
+) -> El {
+    let theme = &state.theme;
     let stitch_state = ShotStitchState {
         frame_count: 6,
         output_width: 420,
@@ -632,7 +595,7 @@ fn build_pin_and_history_specimen(state: &StudioState, tex: &NanoShotSpecimenTex
         )
         .child(shot_stitch_view(&stitch_state));
 
-    let pro_row = row()
+    row()
         .key("nanoshot-specimen-pro-row")
         .w_full()
         .gap(16.0)
@@ -651,7 +614,63 @@ fn build_pin_and_history_specimen(state: &StudioState, tex: &NanoShotSpecimenTex
                         .clip_rounded(12.0)
                         .child(shot_record_hud_view(&hud_state)),
                 ),
-        );
+        )
+}
+
+fn build_pin_and_history_specimen(state: &StudioState, tex: &NanoShotSpecimenTextures) -> El {
+    let theme = &state.theme;
+    let locale = studio_locale(theme.language);
+    let hud_label = if theme.language == MacLanguage::Zh {
+        "125% · 透明度 90%".to_owned()
+    } else {
+        "125% · Opacity 90%".to_owned()
+    };
+
+    let pin_hover = ShotPinState {
+        image_pixels: Some(tex.pin_preview.clone()),
+        width_dip: 340.0,
+        height_dip: 204.0,
+        zoom_percent: 125,
+        opacity_percent: 90,
+        keep_shadow: true,
+        hovered: true,
+        hud_text: Some(hud_label),
+        menu_open: false,
+        theme_dark: theme.dark,
+        reduce_transparency: theme.reduce_transparency,
+        locale,
+        ..ShotPinState::default()
+    };
+
+    let pin_with_menu = ShotPinState {
+        image_pixels: Some(tex.history_thumbs[1].clone()),
+        width_dip: 340.0,
+        height_dip: 204.0,
+        zoom_percent: 100,
+        opacity_percent: 100,
+        keep_shadow: true,
+        hovered: false,
+        hud_text: None,
+        menu_open: true,
+        menu_pos_dip: (110.0, 14.0),
+        theme_dark: theme.dark,
+        reduce_transparency: theme.reduce_transparency,
+        locale,
+        ..ShotPinState::default()
+    };
+
+    let pin_row = row()
+        .key("nanoshot-specimen-pin-row")
+        .w_full()
+        .padding(24.0)
+        .gap(32.0)
+        .flex_wrap()
+        .items_start()
+        .child(el().key("nanoshot-pin-hover-slot").child(shot_pin_view(&pin_hover)))
+        .child(el().key("nanoshot-pin-menu-slot").child(shot_pin_view(&pin_with_menu)));
+
+    let (history_nested, history_flat) = build_history_specimen_states(state, locale, tex);
+    let pro_row = build_pro_specimen_row(state, locale, tex);
 
     let body = col()
         .w_full()

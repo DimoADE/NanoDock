@@ -7,6 +7,8 @@ mod guard;
 mod hotkeys;
 #[cfg(test)]
 pub(crate) mod tests;
+mod tray_cloak;
+mod tray_discovery;
 mod tray_guard;
 mod workarea;
 
@@ -21,10 +23,15 @@ pub use hotkeys::{
     is_previous_shell_instance_active, parse_hotkey_spec, register_escape_hotkey,
     signal_previous_shell_instance, unregister_escape_hotkey,
 };
-pub use tray_guard::{find_explorer_primary_tray_hwnd, shell_owner_pid, workarea_epoch};
+pub(crate) use tray_cloak::{is_tray_hwnd_cloaked, restore_tray_cloak_or_orphaned};
+pub use tray_guard::{
+    find_explorer_primary_tray_hwnd, notify_display_topology_changed, shell_owner_pid,
+    workarea_epoch,
+};
 pub(crate) use tray_guard::{
     is_discoverable_explorer_tray_hwnd, is_native_tray_borrowed, is_own_process_hwnd,
-    rehide_visible_taskbars, wait_for_native_taskbar_autohide_settled, with_native_tray_borrow,
+    rehide_visible_taskbars, suppress_discovered_tray_hwnd,
+    wait_for_native_taskbar_autohide_settled, with_native_tray_borrow,
 };
 pub use workarea::{
     DesktopRestoreReport, MonitorWorkAreaApplyReport, MonitorWorkAreaTarget, WorkAreaDriftReason,
@@ -48,12 +55,17 @@ pub(crate) use workarea::{
 
 #[cfg(test)]
 #[allow(unused_imports)]
+use tray_cloak::{cloak_tray_window, cloaked_tray_count};
+#[cfg(test)]
+#[allow(unused_imports)]
+use tray_discovery::is_explorer_exe_path;
+#[cfg(test)]
+#[allow(unused_imports)]
 use tray_guard::{
     TRAY_GUARD_LOCATION_PID, TRAY_GUARD_SKIP_OWN_PROCESS, TRAY_WIN_EVENT_PROMOTE_CALLS,
-    TaskbarKeepHiddenGuard, clear_tracked_tray_hwnds, hide_native_trays_now, is_explorer_exe_path,
-    is_tracked_tray_hwnd, record_tracked_tray_hwnd, resolve_root_tray_target_hwnd,
-    resolve_tray_target_hwnd, tray_keep_hidden_win_event_proc,
-    verify_tracked_taskbars_hidden_fast,
+    TaskbarKeepHiddenGuard, clear_tracked_tray_hwnds, hide_native_trays_now, is_tracked_tray_hwnd,
+    record_tracked_tray_hwnd, resolve_root_tray_target_hwnd, resolve_tray_target_hwnd,
+    tray_keep_hidden_win_event_proc, verify_tracked_taskbars_hidden_fast,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

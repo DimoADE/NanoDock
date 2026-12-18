@@ -101,7 +101,7 @@ fn folder_mini_preview(s: &AppsLauncherState, members: &[String], size: f32) -> 
         if let Some(app) = s.app_by_id(id.as_str()) {
             let x = inset + (i % 3) as f32 * cell;
             let y = inset + (i / 3) as f32 * cell;
-            box_el = box_el.child(app.classic_icon(cell, "flt-fold").absolute(x, y));
+            box_el = box_el.child(app.classic_icon(cell, "flt-fold", s.icon_tiles).absolute(x, y));
         }
     }
     el().size(size, size).center().child(box_el)
@@ -124,7 +124,7 @@ fn build_tile_el(
             };
             (
                 app.title.as_str(),
-                app.classic_icon(APPS_LAUNCHER_TILE_ICON_SIZE_DIP, prefix),
+                app.classic_icon(APPS_LAUNCHER_TILE_ICON_SIZE_DIP, prefix, s.icon_tiles),
                 Some(id.clone()),
             )
         }

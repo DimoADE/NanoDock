@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use shell_win32::{RecycleBinStatus, are_desktop_icons_visible, query_recycle_bin};
+use shell_win32::{
+    RecycleBinStatus, are_desktop_icons_visible, query_recycle_bin, set_desktop_icons_visible,
+};
 
 use super::types::{
     DockAutoHideSyncFn, DockLayoutReconfigureFn, RefreshTrackerFn, ShellRuntime, ShotTriggerAction,
@@ -238,10 +240,75 @@ impl ShellRuntime {
         }
     }
 
-    /// Refreshes `desktop_icons_visible` off the UI startup critical path.
-    pub fn sync_desktop_icons_visible_from_os(&self) {
+    pub fn set_cli_hide_desktop_icons(&self, hide: bool) {
+        self.cli_hide_desktop_icons.store(hide, Ordering::Release);
+        if hide {
+            self.desktop_icons_visible.store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` when desktop icons must stay hidden (via `preferences.hide_desktop`
+    /// or CLI `--hide-desktop-icons`) in live desktop mode.
+    pub fn should_hide_desktop_icons(&self) -> bool {
+        if self.is_headless {
+            return false;
+        }
+        if self.cli_hide_desktop_icons.load(Ordering::Acquire) {
+            return true;
+        }
+        self.settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .hide_desktop
+    }
+
+    /// Refreshes `desktop_icons_visible` off the UI startup critical path and enforces
+    /// `preferences.hide_desktop` if Explorer created or re-showed `SysListView32` after startup.
+    pub fn enforce_desktop_icons_preference(&self) {
+        if self.is_headless {
+            return;
+        }
+        let want_hide = self.should_hide_desktop_icons();
+        let currently_visible = are_desktop_icons_visible();
+        if want_hide && currently_visible {
+            match set_desktop_icons_visible(false) {
+                Ok(vis) => self.desktop_icons_visible.store(vis, Ordering::Release),
+                Err(_) => self.desktop_icons_visible.store(currently_visible, Ordering::Release),
+            }
+        } else {
+            self.desktop_icons_visible
+                .store(currently_visible, Ordering::Release);
+        }
+    }
+
+    /// Persists an explicit user desktop-icon visibility toggle (Control Center / MenuBar)
+    /// into `preferences.hide_desktop` so Settings and background enforcement stay in sync.
+    pub fn persist_desktop_icons_visible_toggle(&self, now_visible: bool) {
+        let hide_desktop = !now_visible;
+        if !hide_desktop {
+            self.cli_hide_desktop_icons.store(false, Ordering::Release);
+        }
         self.desktop_icons_visible
-            .store(are_desktop_icons_visible(), Ordering::Release);
+            .store(now_visible, Ordering::Release);
+        let changed = {
+            let mut store = self
+                .settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut cfg = store.settings().clone();
+            if cfg.preferences.hide_desktop == hide_desktop {
+                false
+            } else {
+                cfg.preferences.hide_desktop = hide_desktop;
+                store.update(cfg).is_ok()
+            }
+        };
+        if changed {
+            self.record_self_settings_write();
+            self.refresh_settings_window();
+        }
     }
 
     /// Queries the live Recycle Bin status & updates the Dock Recycle Bin view only when changed,
@@ -443,7 +510,7 @@ impl ShellRuntime {
     /// Queries the live updater UI snapshot `(summary_text, has_available_update, is_error)`
     /// without coupling `state` / `settings_window` / integration test harnesses to `crate::updater`.
     pub fn updater_ui_snapshot(&self, locale: shell_ui::UiLocale) -> (String, bool, bool) {
-        if let Some(provider) = UPDATER_STATUS_PROVIDER.get() {
+        if let Some(provider) = std::sync::OnceLock::get(&UPDATER_STATUS_PROVIDER) {
             return provider(locale);
         }
         let ver = env!("CARGO_PKG_VERSION");
@@ -459,8 +526,7 @@ impl ShellRuntime {
 
     /// Dispatches clicks on update-reminder Toast Banners to the registered updater handler.
     pub fn try_handle_updater_toast_click(&self, id: u32) -> bool {
-        UPDATER_TOAST_CLICK_HANDLER
-            .get()
+        std::sync::OnceLock::get(&UPDATER_TOAST_CLICK_HANDLER)
             .is_some_and(|handler| handler(id, self))
     }
 }

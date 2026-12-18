@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use shell_ui::{MipmapIconPayload, build_straight_rgba_mip_payload};
 use shell_win32::{
-    DiskIconCache, IconCacheKey, IconRgba, StraightIconRgba, apply_squircle_tile_bleed,
-    extract_icon_for_shortcut,
+    DiskIconCache, IconCacheKey, IconRgba, StraightIconRgba, extract_icon_for_shortcut,
+    extract_icon_for_shortcut_native, icons::apply_dock_tile,
 };
 
 use super::store::UiIconStore;
@@ -103,15 +103,18 @@ impl UiIconStore {
         if self.get_cached_launcher_icon_mips(app_id).is_some() {
             return true;
         }
+        let (icon_tiles, dark_tiles) = self.launcher_tile_style();
         if (icon_path.is_some() || launch_path.is_some())
             && self
                 .load_launcher_icon_from_disk(
                     app_id,
-                    IconCacheKey::for_launcher_paths(
+                    IconCacheKey::for_launcher_paths_with_style(
                         app_id,
                         icon_path,
                         launch_path,
                         LAUNCHER_ICON_TILE_PX,
+                        icon_tiles,
+                        dark_tiles,
                     ),
                 )
                 .is_some()
@@ -122,7 +125,13 @@ impl UiIconStore {
             && self
                 .load_launcher_icon_from_disk(
                     app_id,
-                    IconCacheKey::for_launcher_uwp(app_id, aumid, LAUNCHER_ICON_TILE_PX),
+                    IconCacheKey::for_launcher_uwp_with_style(
+                        app_id,
+                        aumid,
+                        LAUNCHER_ICON_TILE_PX,
+                        icon_tiles,
+                        dark_tiles,
+                    ),
                 )
                 .is_some()
         {
@@ -140,11 +149,10 @@ impl UiIconStore {
             .trim_to(retain)
     }
 
-    /// Decodes a `256x256` source icon on a background STA worker using Explorer's shortcut icon
-    /// resolution (`icon_path` + `launch_path` fallback), normalizes it onto a uniform `128x128`
-    /// continuous macOS squircle tile (`apply_squircle_tile`, stripping oversized transparent
-    /// margins from legacy icons and framing sharp/irregular icons identically), persists it to
-    /// the binary `RNICON01` disk cache, and caches its mip chain in RAM.
+    /// Decodes a `128x128` icon on a background STA worker using Explorer's shortcut icon
+    /// resolution (`icon_path` + `launch_path` fallback), honoring Dock's icon mask setting
+    /// (native transparent silhouette by default, or light/dark squircle tile via `apply_dock_tile`),
+    /// persists it to the binary `RNICON01` disk cache, and caches its mip chain in RAM.
     pub fn extract_and_cache_launcher_icon_for_paths(
         &self,
         app_id: &str,
@@ -154,13 +162,24 @@ impl UiIconStore {
         if let Some(cached) = self.get_cached_launcher_icon(app_id) {
             return Some(cached);
         }
-        let disk_key =
-            IconCacheKey::for_launcher_paths(app_id, icon_path, launch_path, LAUNCHER_ICON_TILE_PX);
+        let (icon_tiles, dark_tiles) = self.launcher_tile_style();
+        let disk_key = IconCacheKey::for_launcher_paths_with_style(
+            app_id,
+            icon_path,
+            launch_path,
+            LAUNCHER_ICON_TILE_PX,
+            icon_tiles,
+            dark_tiles,
+        );
         if let Some(from_disk) = self.load_launcher_icon_from_disk(app_id, disk_key) {
             return Some(from_disk);
         }
-        let raw = extract_icon_for_shortcut(icon_path, launch_path, 256).ok()?;
-        let icon = apply_squircle_tile_bleed(&raw, LAUNCHER_ICON_TILE_PX);
+        let icon = if icon_tiles {
+            let raw = extract_icon_for_shortcut(icon_path, launch_path, 256).ok()?;
+            apply_dock_tile(&raw, LAUNCHER_ICON_TILE_PX, dark_tiles)
+        } else {
+            extract_icon_for_shortcut_native(icon_path, launch_path, LAUNCHER_ICON_TILE_PX).ok()?
+        };
         let straight = icon.to_straight_rgba();
         self.persist_launcher_icon_to_disk(disk_key, icon.width, icon.height, &straight);
         Some(self.insert_launcher_icon_entry(app_id, icon.width, icon.height, straight))
@@ -176,9 +195,10 @@ impl UiIconStore {
         self.extract_and_cache_launcher_icon_for_paths(app_id, Some(icon_path), None)
     }
 
-    /// Decodes a high-DPI UWP/MSIX logo (`GetLogo(256)` + `normalize_icon_to_square` +
-    /// `apply_squircle_tile`) strictly on an **MTA** worker thread, persists it to `DiskIconCache`,
-    /// converts premultiplied RGBA to straight-alpha RGBA, and stores it in `launcher_icons`.
+    /// Decodes a high-DPI UWP/MSIX logo strictly on an **MTA** worker thread honoring Dock's
+    /// icon mask setting (native transparent silhouette by default, or light/dark squircle tile),
+    /// persists it to `DiskIconCache`, converts premultiplied RGBA to straight-alpha RGBA, and
+    /// stores it in `launcher_icons`.
     ///
     /// **NEVER** call on a dedicated STA thread (use `submit_mta` exclusively).
     pub fn cache_launcher_uwp_logo_on_mta(
@@ -189,11 +209,23 @@ impl UiIconStore {
         if let Some(cached) = self.get_cached_launcher_icon(app_id) {
             return Some(cached);
         }
-        let disk_key = IconCacheKey::for_launcher_uwp(app_id, aumid, LAUNCHER_ICON_TILE_PX);
+        let (icon_tiles, dark_tiles) = self.launcher_tile_style();
+        let disk_key = IconCacheKey::for_launcher_uwp_with_style(
+            app_id,
+            aumid,
+            LAUNCHER_ICON_TILE_PX,
+            icon_tiles,
+            dark_tiles,
+        );
         if let Some(from_disk) = self.load_launcher_icon_from_disk(app_id, disk_key) {
             return Some(from_disk);
         }
-        let (w, h, premul) = crate::os_services::extract_uwp_logo_on_mta(aumid, LAUNCHER_ICON_TILE_PX)?;
+        let (w, h, premul) = crate::os_services::extract_uwp_logo_on_mta_with_style(
+            aumid,
+            LAUNCHER_ICON_TILE_PX,
+            icon_tiles,
+            dark_tiles,
+        )?;
         let straight = IconRgba {
             width: w,
             height: h,

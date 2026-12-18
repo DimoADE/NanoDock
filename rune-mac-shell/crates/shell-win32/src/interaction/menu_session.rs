@@ -263,13 +263,20 @@ impl MenuSessionFsm {
                     MenuSessionAction::SwitchPopover { trigger }
                 }
             }
-            MenuSessionState::OpeningPress { .. } => {
+            MenuSessionState::OpeningPress {
+                initial_trigger, ..
+            } => {
                 self.active_drag = None;
-                self.state = MenuSessionState::OpeningPress {
-                    initial_trigger: trigger,
-                    entered_popover: false,
-                };
-                MenuSessionAction::SwitchPopover { trigger }
+                if initial_trigger == trigger {
+                    self.state = MenuSessionState::ClosingPress;
+                    MenuSessionAction::ClosePopover
+                } else {
+                    self.state = MenuSessionState::OpeningPress {
+                        initial_trigger: trigger,
+                        entered_popover: false,
+                    };
+                    MenuSessionAction::SwitchPopover { trigger }
+                }
             }
             MenuSessionState::ClosingPress => MenuSessionAction::NoOp,
         }
@@ -383,6 +390,59 @@ impl MenuSessionFsm {
                     MenuSessionAction::NoOp
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reclicking_control_center_or_notification_center_closes_from_sticky_and_opening_press() {
+        for trigger in [
+            MenuSessionTrigger::ControlCenter,
+            MenuSessionTrigger::NotificationCenter,
+        ] {
+            // Normal cycle: press -> release -> StickyOpen -> press again -> ClosePopover -> release -> Idle.
+            let mut fsm = MenuSessionFsm::new();
+            assert_eq!(
+                fsm.handle(MenuSessionEvent::PressMenuBarTrigger { trigger }),
+                MenuSessionAction::OpenPopover { trigger }
+            );
+            assert_eq!(
+                fsm.handle(MenuSessionEvent::ReleasePointer {
+                    on_menubar_trigger: Some(trigger),
+                    in_menubar: true,
+                    popover_hit: None,
+                }),
+                MenuSessionAction::SettleSticky { trigger }
+            );
+            assert_eq!(
+                fsm.handle(MenuSessionEvent::PressMenuBarTrigger { trigger }),
+                MenuSessionAction::ClosePopover
+            );
+            assert_eq!(fsm.state(), MenuSessionState::ClosingPress);
+            assert_eq!(
+                fsm.handle(MenuSessionEvent::ReleasePointer {
+                    on_menubar_trigger: Some(trigger),
+                    in_menubar: true,
+                    popover_hit: None,
+                }),
+                MenuSessionAction::NoOp
+            );
+            assert_eq!(fsm.state(), MenuSessionState::Idle);
+
+            // Missed release cycle: press -> OpeningPress -> press same trigger again -> ClosePopover.
+            assert_eq!(
+                fsm.handle(MenuSessionEvent::PressMenuBarTrigger { trigger }),
+                MenuSessionAction::OpenPopover { trigger }
+            );
+            assert_eq!(
+                fsm.handle(MenuSessionEvent::PressMenuBarTrigger { trigger }),
+                MenuSessionAction::ClosePopover
+            );
+            assert_eq!(fsm.state(), MenuSessionState::ClosingPress);
         }
     }
 }

@@ -244,6 +244,57 @@ pub fn handle_menubar_trigger_on_monitor(
     dispatch_menubar_trigger_on_monitor(trigger, monitor_ctx, runtime, popovers, spotlight);
 }
 
+/// Toggles a MenuBar trigger (such as Control Center or Notification Center) from a non-pointer
+/// entry point (global shortcut or Hot Corner), settling `MenuSessionFsm` cleanly into
+/// `StickyOpen` so both clicking outside and re-clicking the MenuBar button close it reliably.
+pub fn toggle_menubar_trigger_settled_on_monitor(
+    trigger: MenuBarPopoverTrigger,
+    monitor_ctx: PopoverMonitorContext,
+    runtime: &Arc<ShellRuntime>,
+    popovers: &Arc<Mutex<PopoverController>>,
+    spotlight: &Arc<Mutex<SpotlightController>>,
+) {
+    let kind = trigger.kind();
+    if let Ok(mut ctrl) = popovers.lock()
+        && ctrl.active_menubar_trigger() == Some(kind)
+    {
+        ctrl.close(runtime);
+        return;
+    }
+    let fsm_trig = match kind {
+        MenuBarTriggerKind::AppleMenu => MenuSessionTrigger::Apple,
+        MenuBarTriggerKind::Application { index, overflow } => {
+            MenuSessionTrigger::Application { index, overflow }
+        }
+        MenuBarTriggerKind::WindowMenu => MenuSessionTrigger::Window,
+        MenuBarTriggerKind::WorkspaceMenu => MenuSessionTrigger::Workspace,
+        MenuBarTriggerKind::Widgets => MenuSessionTrigger::Widgets,
+        MenuBarTriggerKind::Network => MenuSessionTrigger::Network,
+        MenuBarTriggerKind::Battery => MenuSessionTrigger::Battery,
+        MenuBarTriggerKind::Ime => MenuSessionTrigger::Ime,
+        MenuBarTriggerKind::ControlCenter => MenuSessionTrigger::ControlCenter,
+        MenuBarTriggerKind::Clock => MenuSessionTrigger::NotificationCenter,
+    };
+    cancel_previous_tray_menu_owner();
+    runtime.close_apps_launcher();
+    runtime.set_active_focus_monitor(monitor_ctx.monitor_id);
+    if runtime.menu_session_state() != MenuSessionState::Idle {
+        runtime.force_close_menu_session();
+    }
+    let _ = runtime.handle_menu_session(MenuSessionEvent::PressMenuBarTrigger {
+        trigger: fsm_trig,
+    });
+    dispatch_menubar_trigger_on_monitor(trigger, Some(monitor_ctx), runtime, popovers, spotlight);
+    let _ = runtime.handle_menu_session(MenuSessionEvent::ReleasePointer {
+        on_menubar_trigger: Some(fsm_trig),
+        in_menubar: true,
+        popover_hit: None,
+    });
+    if let Ok(ctrl) = popovers.lock() {
+        ctrl.sync_dismiss_guard_paused(runtime);
+    }
+}
+
 /// Toggles Notification Center directly from a global shortcut without interpreting held `Alt`
 /// as an Option-click Do Not Disturb toggle.
 pub fn toggle_notification_center_from_hotkey(
@@ -264,9 +315,9 @@ pub fn toggle_notification_center_from_hotkey(
         })
         .unwrap_or_else(|| PopoverMonitorContext::primary(runtime));
     let anchor_x_dip = (monitor_ctx.dock_layout.menubar_size_dip.0 - 40.0).max(16.0);
-    dispatch_menubar_trigger_on_monitor(
+    toggle_menubar_trigger_settled_on_monitor(
         MenuBarPopoverTrigger::Clock { anchor_x_dip },
-        Some(monitor_ctx),
+        monitor_ctx,
         runtime,
         popovers,
         spotlight,

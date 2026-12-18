@@ -13,7 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use shell_win32::icons::{
-    DOCK_ICON_SIZE, IconRgba, apply_squircle_tile_bleed, normalize_icon_to_square,
+    DOCK_ICON_SIZE, IconRgba, apply_dock_tile, downscale_icon_rgba_fast,
+    normalize_icon_to_square, normalize_icon_to_square_native,
 };
 use windows::ApplicationModel::Core::AppListEntry;
 use windows::ApplicationModel::Package;
@@ -287,6 +288,17 @@ pub(crate) fn extract_app_display_logo_straight_rgba_on_mta(
 
 /// Extracts and normalizes a `256x256` squircle logo from a live WinRT [`AppListEntry`] on MTA.
 pub fn extract_uwp_logo_from_entry(entry: &AppListEntry, out_px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    extract_uwp_logo_from_entry_with_style(entry, out_px, true, false)
+}
+
+/// Extracts a UWP/MSIX logo honoring Dock's icon mask setting (`icon_tiles = false` preserves pure
+/// native transparency without a squircle plate; `icon_tiles = true` applies light/dark `apply_dock_tile`).
+fn extract_uwp_logo_from_entry_with_style(
+    entry: &AppListEntry,
+    out_px: u32,
+    icon_tiles: bool,
+    dark_tiles: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     let display_info = entry.DisplayInfo().ok()?;
     let stream_ref = display_info
         .GetLogo(Size {
@@ -298,12 +310,29 @@ pub fn extract_uwp_logo_from_entry(entry: &AppListEntry, out_px: u32) -> Option<
     let decoded = decode_winrt_stream_to_rgba(&stream, None);
     let _ = stream.Close();
     let raw_icon = decoded?;
-    let normalized = normalize_icon_to_square(raw_icon.width, raw_icon.height, raw_icon.pixels);
-    let tiled = apply_squircle_tile_bleed(&normalized, out_px.max(16));
-    Some((tiled.width, tiled.height, tiled.pixels))
+    let target = out_px.max(16);
+    if icon_tiles {
+        let normalized = normalize_icon_to_square(raw_icon.width, raw_icon.height, raw_icon.pixels);
+        let tiled = apply_dock_tile(&normalized, target, dark_tiles);
+        Some((tiled.width, tiled.height, tiled.pixels))
+    } else {
+        let normalized =
+            normalize_icon_to_square_native(raw_icon.width, raw_icon.height, raw_icon.pixels);
+        let final_icon = if normalized.width == target && normalized.height == target {
+            normalized
+        } else {
+            downscale_icon_rgba_fast(normalized, target)
+        };
+        Some((final_icon.width, final_icon.height, final_icon.pixels))
+    }
 }
 
-fn extract_uwp_logo_by_aumid_on_mta(aumid: &str, out_px: u32) -> Option<(u32, u32, Vec<u8>)> {
+fn extract_uwp_logo_by_aumid_on_mta(
+    aumid: &str,
+    out_px: u32,
+    icon_tiles: bool,
+    dark_tiles: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     let clean = strip_aumid_prefix(aumid)?;
     let pm = PackageManager::new().ok()?;
 
@@ -326,7 +355,12 @@ fn extract_uwp_logo_by_aumid_on_mta(aumid: &str, out_px: u32) -> Option<(u32, u3
                         && let Ok(id) = entry.AppUserModelId()
                         && id.to_string().eq_ignore_ascii_case(clean)
                     {
-                        return extract_uwp_logo_from_entry(&entry, out_px);
+                        return extract_uwp_logo_from_entry_with_style(
+                            &entry,
+                            out_px,
+                            icon_tiles,
+                            dark_tiles,
+                        );
                     }
                 }
             }
@@ -351,7 +385,12 @@ fn extract_uwp_logo_by_aumid_on_mta(aumid: &str, out_px: u32) -> Option<(u32, u3
                 && let Ok(id) = entry.AppUserModelId()
                 && id.to_string().eq_ignore_ascii_case(clean)
             {
-                return extract_uwp_logo_from_entry(&entry, out_px);
+                return extract_uwp_logo_from_entry_with_style(
+                    &entry,
+                    out_px,
+                    icon_tiles,
+                    dark_tiles,
+                );
             }
         }
     }
@@ -362,8 +401,19 @@ fn extract_uwp_logo_by_aumid_on_mta(aumid: &str, out_px: u32) -> Option<(u32, u3
 /// **current MTA thread** (entering `MtaComGuard` defensively, without spawning a nested pool
 /// task). Intended for workers already executing inside `thread_pool::submit_mta`.
 pub fn extract_uwp_logo_on_mta(aumid: &str, out_px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    extract_uwp_logo_on_mta_with_style(aumid, out_px, true, false)
+}
+
+/// Extracts a premultiplied RGBA UWP/MSIX logo directly on the caller's current MTA thread,
+/// honoring Dock's icon mask style (`icon_tiles`, `dark_tiles`).
+pub fn extract_uwp_logo_on_mta_with_style(
+    aumid: &str,
+    out_px: u32,
+    icon_tiles: bool,
+    dark_tiles: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     let _com = super::thread_pool::MtaComGuard::enter();
-    extract_uwp_logo_by_aumid_on_mta(aumid, out_px)
+    extract_uwp_logo_by_aumid_on_mta(aumid, out_px, icon_tiles, dark_tiles)
 }
 
 /// Extracts a high-DPI (`256x256`) normalized macOS-squircle RGBA icon for `aumid` via WinRT
@@ -379,7 +429,7 @@ pub fn extract_uwp_logo_rgba_sized(aumid: &str, out_px: u32) -> Option<(u32, u32
     if owned.is_empty() {
         return None;
     }
-    run_mta_blocking(move || extract_uwp_logo_by_aumid_on_mta(&owned, out_px)).flatten()
+    run_mta_blocking(move || extract_uwp_logo_by_aumid_on_mta(&owned, out_px, true, false)).flatten()
 }
 
 /// Decodes UWP logos in parallel across the Windows MTA thread pool (`for_each_mut_mta`), keeping
@@ -393,7 +443,7 @@ pub fn hydrate_uwp_logos_parallel(
         .map(|id| (id.clone(), None))
         .collect();
     for_each_mut_mta(&mut results, |slot| {
-        slot.1 = extract_uwp_logo_by_aumid_on_mta(&slot.0, out_px);
+        slot.1 = extract_uwp_logo_by_aumid_on_mta(&slot.0, out_px, true, false);
     });
     results
 }

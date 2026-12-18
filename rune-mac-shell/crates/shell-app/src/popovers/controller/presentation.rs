@@ -460,6 +460,7 @@ impl PopoverController {
         self.deferred_release_at = None;
         runtime.set_tooltip_release_delay(None);
         self.consumed_toggle = false;
+        self.last_outside_menubar_dismiss = None;
 
         // When Hover-to-Switch or in-place resize updates an already-open popover with an active
         // dismiss guard, reuse that guard in-place via `update_target` without tearing down and

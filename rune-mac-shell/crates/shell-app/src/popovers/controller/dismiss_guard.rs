@@ -46,12 +46,40 @@ fn build_menubar_dismiss_target(
             }
         }
     };
-    let per_mon = menubar_trigger_rects_dip_for_monitor(trigger_monitor_id, kind, anchor_x_dip);
-    let trigger_local_rects_dip = if per_mon.is_empty() {
-        menubar_trigger_rects_dip(kind, anchor_x_dip)
+    let bar_h = base
+        .layout
+        .menubar_size_dip
+        .1
+        .max(shell_ui::MENUBAR_HEIGHT_DIP);
+    // Query measured per-monitor layout rects FIRST (passing `f32::NAN` so missing fields do NOT
+    // prematurely synthesize a hardcoded guess), then fall back to primary default (`monitor_id = 0`)
+    // before finally synthesizing from `anchor_x_dip`.
+    let allow_default_fallback = trigger_monitor_id == 0 || base.layout.monitor_origin == (0, 0);
+    let measured = menubar_trigger_rects_dip_for_monitor(trigger_monitor_id, kind, f32::NAN);
+    let raw_rects_dip = if !measured.is_empty() {
+        measured
+    } else if allow_default_fallback {
+        let default_measured = menubar_trigger_rects_dip(kind, f32::NAN);
+        if !default_measured.is_empty() {
+            default_measured
+        } else {
+            menubar_trigger_rects_dip(kind, anchor_x_dip)
+        }
     } else {
-        per_mon
+        menubar_trigger_rects_dip_for_monitor(trigger_monitor_id, kind, anchor_x_dip)
     };
+    // Expand MenuBar trigger protection across the full vertical MenuBar height (matching Fitts's
+    // Law hit-testing) with 2 DIP horizontal tolerance so minor clock-width jitter never causes
+    // `OutsideClickDismissGuard` to race with a re-click on the active trigger button.
+    let bar_w = base.layout.menubar_size_dip.0.max(1.0);
+    let trigger_local_rects_dip: Vec<[f32; 4]> = raw_rects_dip
+        .into_iter()
+        .map(|r| {
+            let x0 = (r[0] - 2.0).max(0.0);
+            let x1 = (r[0] + r[2] + 2.0).min(bar_w);
+            [x0, 0.0, (x1 - x0).max(r[2]), bar_h]
+        })
+        .collect();
     let fallback_owner = RectPx::new(
         base.layout.menubar_pos_px.0,
         base.layout.menubar_pos_px.1,
@@ -228,7 +256,15 @@ fn build_outside_click_guard(
                 && let Ok(mut ctrl) = ctrl_arc.lock()
                 && ctrl.dismiss_generation == expected_gen
             {
+                let dismissed_menubar_kind = if escape_pressed {
+                    None
+                } else {
+                    ctrl.active_menubar_trigger()
+                };
                 ctrl.close_with_state(state, &rt_ui);
+                if let Some(kind) = dismissed_menubar_kind {
+                    ctrl.record_outside_menubar_dismiss(kind);
+                }
             }
         });
     });

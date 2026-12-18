@@ -86,6 +86,19 @@ pub fn compute_apps_launcher_card_rect_px(
     RectPx::new(x, y, x + w_px, y + h_px)
 }
 
+/// Fullscreen Launchpad renders its own fullscreen `HostBackdropController` blur + dimmed veil;
+/// binding raw desktop `BackdropCapture` (`lens_source`) in fullscreen mode would let `OpticalPass`
+/// desktop lenses inside expanded folders sample raw unblurred desktop pixels straight through the
+/// Launchpad backdrop. Restrict live desktop lens capture strictly to the floating Start Menu card.
+#[inline]
+fn wants_desktop_lens_capture(
+    fullscreen: bool,
+    reduce_transparency: bool,
+    surface_style: shell_ui::GlobalSurfaceStyle,
+) -> bool {
+    !fullscreen && !reduce_transparency && surface_style.is_liquid_glass()
+}
+
 fn launcher_rects(
     monitor: MonitorMetrics,
     pill_height: f32,
@@ -117,6 +130,18 @@ fn classic_covers_negative_origin_monitor_and_floating_keeps_shadow_margin() {
             mon.scale,
         )
     );
+}
+
+#[test]
+fn fullscreen_launchpad_disables_raw_desktop_lens_capture() {
+    let liquid = shell_ui::GlobalSurfaceStyle::default();
+    let frosted = liquid.with_frosted(true);
+    assert!(!wants_desktop_lens_capture(true, false, liquid));
+    assert!(!wants_desktop_lens_capture(true, true, liquid));
+    assert!(!wants_desktop_lens_capture(true, false, frosted));
+    assert!(wants_desktop_lens_capture(false, false, liquid));
+    assert!(!wants_desktop_lens_capture(false, true, liquid));
+    assert!(!wants_desktop_lens_capture(false, false, frosted));
 }
 
 impl AppsLauncherController {
@@ -276,27 +301,23 @@ impl AppsLauncherController {
     }
 
     fn update_backdrop_for_monitor(&mut self, monitor: MonitorMetrics, dock_pill_height_dip: f32) {
-        let want_liquid = !self.reduce_transparency && self.surface_style.is_liquid_glass();
+        let want_liquid =
+            wants_desktop_lens_capture(self.fullscreen, self.reduce_transparency, self.surface_style);
         let (outer_rect, inner_card_client) =
             launcher_rects(monitor, dock_pill_height_dip, self.fullscreen);
         if want_liquid && self.hwnd != 0 {
-            let lens = if self.fullscreen {
-                None
-            } else {
-                let card_rect = compute_apps_launcher_card_rect_px(monitor, dock_pill_height_dip);
-                Some([
-                    card_rect.left,
-                    card_rect.top,
-                    card_rect.right,
-                    card_rect.bottom,
-                ])
-            };
+            let card_rect = compute_apps_launcher_card_rect_px(monitor, dock_pill_height_dip);
             if let Some(capture) = self.capture.as_mut() {
                 capture.sync_with_lens(
                     self.hwnd,
                     (outer_rect.left, outer_rect.top),
                     (outer_rect.width(), outer_rect.height()),
-                    lens,
+                    Some([
+                        card_rect.left,
+                        card_rect.top,
+                        card_rect.right,
+                        card_rect.bottom,
+                    ]),
                     true,
                     self.allow_screenshots,
                 );

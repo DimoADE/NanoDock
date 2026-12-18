@@ -4,8 +4,9 @@ use shell_ui::{
     popover::gallery_window::{self, Gallery},
     radial_menu_view,
     settings_window::{
-        self, Change, Control, Label, PAGE_MONITOR_GENERAL, PAGE_MONITOR_GOVERNOR, PAGES,
-        RadialOptionData, SettingsState, ShortcutControlData, ShortcutStatus, key_event_to_chord,
+        self, Change, Control, Label, PAGE_COMPONENTS, PAGE_MONITOR_GENERAL,
+        PAGE_MONITOR_GOVERNOR, PAGES, RadialOptionData, SettingsState, ShortcutControlData,
+        ShortcutStatus, key_event_to_chord,
     },
     widget_renderer::WidgetGalleryTemplate,
 };
@@ -403,7 +404,7 @@ fn radial_menu_view_renders_sectors_and_hub_across_appearances() {
 fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
     // Pages 0..17 remain strictly immutable; 18..=20 are NanoFiles, 21..=22 are NanoShot,
     // 23..=24 are NanoMonitor, 25..=26 are NanoSearch, 27..=28 are NanoArchive, and 29 is NanoAppManager.
-    assert_eq!(settings_window::PAGES.len(), 30);
+    assert_eq!(settings_window::PAGES.len(), 31);
     assert_eq!(settings_window::PAGES[0], Label::General);
     assert_eq!(settings_window::PAGES[17], Label::Shortcuts);
     assert_eq!(settings_window::PAGES[18], Label::FilesGeneral);
@@ -418,6 +419,7 @@ fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
     assert_eq!(settings_window::PAGES[27], Label::ArchiveGeneral);
     assert_eq!(settings_window::PAGES[28], Label::ArchiveAssociation);
     assert_eq!(settings_window::PAGES[29], Label::AppMgrGeneral);
+    assert_eq!(settings_window::PAGES[PAGE_COMPONENTS], Label::Components);
 
     // Every new NanoFiles label translates cleanly across all 4 locales with no layout units.
     for &locale in UiLocale::ALL {
@@ -545,7 +547,7 @@ fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
 
 #[test]
 fn settings_nanomonitor_pages_render_and_dispatch_changes() {
-    assert_eq!(PAGES.len(), 30);
+    assert_eq!(PAGES.len(), 31);
     assert_eq!(PAGE_MONITOR_GENERAL, 23);
     assert_eq!(PAGE_MONITOR_GOVERNOR, 24);
     assert_eq!(settings_window::PAGE_SEARCH_GENERAL, 25);
@@ -976,4 +978,90 @@ fn gallery_workshop_tab_creates_reviews_and_adds_custom_widget() {
     click(&mut rt, "ws-review-confirm");
     assert!(rt.state.workshop.pending_review.is_none());
     assert_eq!(actions.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&events);
+    let mut state = SettingsState {
+        on_change: Some(Arc::new(move |ev| log.lock().unwrap().push(ev))),
+        ..Default::default()
+    };
+    state.data.locale = UiLocale::ZhCn;
+    state.data.pages[0] = vec![(Label::Animations, Control::Switch(true))];
+    state.enter_first_run_components();
+
+    let mut rt = Runtime::new(
+        state,
+        settings_window::view,
+        settings_window::SIZE,
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // First-run entry lands on PAGE_COMPONENTS above Global Style (page 0) with intro text.
+    assert_eq!(rt.state.page, PAGE_COMPONENTS);
+    assert!(rt.find("settings-tab-30").is_some());
+    assert!(rt.find("settings-components-first-run-header").is_some());
+    assert!(rt.find("settings-components-lock-notice").is_none());
+    assert!(rt.find("settings-component-switch-nanofiles").is_some());
+    assert!(rt.find("settings-components-save").is_some());
+
+    // Clicking another sidebar menu while locked keeps PAGE_COMPONENTS and shows lock prompt.
+    click(&mut rt, "settings-tab-0");
+    assert_eq!(rt.state.page, PAGE_COMPONENTS);
+    assert_eq!(
+        rt.state.lock_notice.as_deref(),
+        Some("请先选择启用的组件并点击 保存并启用")
+    );
+    assert!(rt.find("settings-components-lock-notice").is_some());
+
+    // Toggling NanoFiles updates draft without dispatching SaveComponents yet.
+    click(&mut rt, "settings-component-switch-nanofiles");
+    assert!(!rt.state.component_draft.nanofiles);
+    assert!(events.lock().unwrap().is_empty());
+
+    // Clicking "保存并启用" dispatches SaveComponents, unlocks tabs, and hides first-run text.
+    click(&mut rt, "settings-components-save");
+    assert!(!rt.state.first_run_setup_locked);
+    assert!(rt.state.lock_notice.is_none());
+    assert!(rt.find("settings-components-first-run-header").is_none());
+    {
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            Change::SaveComponents(sel) => {
+                assert!(sel.nanodock_taskbar);
+                assert!(!sel.nanofiles);
+            }
+            other => panic!("expected Change::SaveComponents, got {other:?}"),
+        }
+    }
+
+    // After unlocking, navigating to Global Style (page 0) succeeds normally.
+    click(&mut rt, "settings-tab-0");
+    assert_eq!(rt.state.page, 0);
+
+    // Direct close during first-run locked mode emits DismissFirstRunSetup.
+    let close_events = Arc::new(Mutex::new(Vec::new()));
+    let close_log = Arc::clone(&close_events);
+    let mut locked_state = SettingsState {
+        on_change: Some(Arc::new(move |ev| close_log.lock().unwrap().push(ev))),
+        ..Default::default()
+    };
+    locked_state.enter_first_run_components();
+    let mut rt_close = Runtime::new(
+        locked_state,
+        settings_window::view,
+        settings_window::SIZE,
+        Env::new(false, 1.0),
+    );
+    rt_close.frame(0.0);
+    click(&mut rt_close, "settings-win-close");
+    assert!(!rt_close.state.first_run_setup_locked);
+    assert!(matches!(
+        close_events.lock().unwrap().as_slice(),
+        [Change::DismissFirstRunSetup]
+    ));
 }

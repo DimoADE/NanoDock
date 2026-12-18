@@ -15,15 +15,16 @@ use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotific
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, SMTO_ABORTIFHUNG, SMTO_NORMAL, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageTimeoutW, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
-    WINDOWPLACEMENT, WM_SETTINGCHANGE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    IsWindowVisible, IsZoomed, SMTO_ABORTIFHUNG, SMTO_NORMAL, SPI_SETWORKAREA, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageTimeoutW, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT,
+    WM_SETTINGCHANGE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
-use crate::explorer_guard::{are_shell_taskbars_hidden, find_all_tray_hwnds, register_hidden_hwnd};
+use crate::explorer_guard::{
+    are_shell_taskbars_hidden, find_all_tray_hwnds, suppress_discovered_tray_hwnd,
+};
 
 use super::geometry::is_preexisting_floating_overlap_candidate;
 use super::subclass::menubar_appbar_registry;
@@ -97,33 +98,8 @@ pub(super) fn hide_all_native_taskbars_exhaustively() -> usize {
     }
 
     for raw in trays {
-        if raw == 0 {
-            continue;
-        }
-        register_hidden_hwnd(raw);
-        let hwnd = HWND(raw as *mut c_void);
-        unsafe {
-            if IsWindow(Some(hwnd)).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_HIDE);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_HIDEWINDOW
-                        | SWP_NOMOVE
-                        | SWP_NOSIZE
-                        | SWP_NOZORDER
-                        | SWP_NOACTIVATE
-                        | SWP_ASYNCWINDOWPOS,
-                );
-                if IsWindowVisible(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-                hidden_count += 1;
-            }
+        if suppress_discovered_tray_hwnd(raw) {
+            hidden_count += 1;
         }
     }
     hidden_count

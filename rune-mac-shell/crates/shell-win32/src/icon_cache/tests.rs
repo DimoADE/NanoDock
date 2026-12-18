@@ -578,6 +578,24 @@ fn launcher_icon_cache_keys_are_deterministic_and_invalidate_on_source_change() 
     assert_eq!(u1, u2);
     assert_ne!(u1, u3);
 
+    // Icon mask style (Native vs Light tile vs Dark tile) must produce distinct launcher cache keys.
+    let k_native = IconCacheKey::for_launcher_paths_with_style("App.Tool", Some(&exe), None, 128, false, false);
+    let k_native_dark_ignored = IconCacheKey::for_launcher_paths_with_style("App.Tool", Some(&exe), None, 128, false, true);
+    let k_light = IconCacheKey::for_launcher_paths_with_style("App.Tool", Some(&exe), None, 128, true, false);
+    let k_dark = IconCacheKey::for_launcher_paths_with_style("App.Tool", Some(&exe), None, 128, true, true);
+    assert_eq!(k_native, k_native_dark_ignored);
+    assert_ne!(k_native, k_light);
+    assert_ne!(k_native, k_dark);
+    assert_ne!(k_light, k_dark);
+
+    let u_native = IconCacheKey::for_launcher_uwp_with_style("uwp:demo", "Vendor.Demo_123!App", 128, false, false);
+    let u_light = IconCacheKey::for_launcher_uwp_with_style("uwp:demo", "Vendor.Demo_123!App", 128, true, false);
+    let u_dark = IconCacheKey::for_launcher_uwp_with_style("uwp:demo", "Vendor.Demo_123!App", 128, true, true);
+    assert_eq!(u1, u_native);
+    assert_ne!(u_native, u_light);
+    assert_ne!(u_native, u_dark);
+    assert_ne!(u_light, u_dark);
+
     let _ = fs::remove_dir_all(&dir);
 }
 

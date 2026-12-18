@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, FindWindowExW,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId,
     GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, LWA_ALPHA,
-    PostMessageW, SC_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    PostMessageW, SC_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindowAsync,
     WINDOWPLACEMENT, WM_SYSCOMMAND, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
@@ -376,22 +376,28 @@ pub fn force_activate_stage_leader(raw_hwnd: isize) {
     }
 }
 
-/// Pre-warms `IsIconic` standard windows invisibly at flight launch (`alpha = 1 | WS_EX_TRANSPARENT`)
-/// so Chromium/Electron swapchains finish presenting before landing. Returns `NonPrewarmableHold180ms`
-/// for `UpdateLayeredWindow`/UIPI windows.
+/// Classifies the incoming flight handoff policy for `raw_hwnd` without restoring it early.
+///
+/// Minimized (`IsIconic`) windows are NEVER un-minimized before or mid-flight because their
+/// DComp/GPU swapchains or uncloaked frames would appear at the desktop target before the 3D
+/// flight card lands. Instead, they stay minimized until landing (`tc == 1.0`), restore directly
+/// underneath the 1:1 full-size opaque landed flight card, and use `NonPrewarmableHold180ms` so
+/// the landed cover holds briefly until WGC detects a fresh live frame (capped at `80 ms`).
 pub fn pre_warm_incoming_iconic_window(
     raw_hwnd: isize,
-    table: &mut WindowCloakTable,
-    wal: Option<&WatchdogShmGuard>,
+    _table: &mut WindowCloakTable,
+    _wal: Option<&WatchdogShmGuard>,
 ) -> FlightHandoffPolicy {
     if raw_hwnd == 0 {
         return FlightHandoffPolicy::PreWarmedStandard;
     }
-    let is_elevated_uipi = is_window_uipi_elevated(raw_hwnd);
-    if is_elevated_uipi {
+    if is_window_uipi_elevated(raw_hwnd) {
         return FlightHandoffPolicy::NonPrewarmableHold180ms;
     }
     let hwnd = HWND(raw_hwnd as *mut c_void);
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return FlightHandoffPolicy::NonPrewarmableHold180ms;
+    }
     let ops = Win32LayeredWindowOps;
     let Some(orig_ex_style) = ops.get_ex_style(raw_hwnd) else {
         return FlightHandoffPolicy::NonPrewarmableHold180ms;
@@ -400,98 +406,14 @@ pub fn pre_warm_incoming_iconic_window(
     let saved_lwa = had_layered
         .then(|| ops.get_layered_attributes(raw_hwnd))
         .flatten();
-    let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
     let dcomp_unreliable = window_has_unreliable_layered_dcomp(hwnd);
-    let policy = choose_flight_handoff_policy_for_surface(
+    choose_flight_handoff_policy_for_surface(
         orig_ex_style,
         saved_lwa.is_some(),
         false,
         dcomp_unreliable,
-        is_iconic,
-    );
-    if policy == FlightHandoffPolicy::PreWarmedStandard && is_iconic {
-        if !cloak_prewarm_layered(raw_hwnd, hwnd, orig_ex_style, had_layered, saved_lwa, table, wal) {
-            return FlightHandoffPolicy::NonPrewarmableHold180ms;
-        }
-        let _min_sup = MinAnimateSuppressor::acquire();
-        unsafe {
-            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_BOTTOM),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-    policy
-}
-
-fn cloak_prewarm_layered(
-    raw_hwnd: isize,
-    hwnd: HWND,
-    orig_ex_style: isize,
-    had_layered: bool,
-    saved_lwa: Option<SavedLayeredAttributes>,
-    table: &mut WindowCloakTable,
-    wal: Option<&WatchdogShmGuard>,
-) -> bool {
-    let ops = Win32LayeredWindowOps;
-    let base_ex = if let Some(existing) = table.entries.get(&raw_hwnd) {
-        match existing.method {
-            CloakMethod::LayeredAlpha { orig_ex_style, .. } => {
-                sanitize_captured_orig_ex_style(orig_ex_style)
-            }
-            _ => table
-                .clean_orig_ex_styles
-                .get(&raw_hwnd)
-                .map_or_else(|| sanitize_captured_orig_ex_style(orig_ex_style), |&(ex, _)| ex),
-        }
-    } else if let Some(&(clean_ex, _)) = table.clean_orig_ex_styles.get(&raw_hwnd) {
-        clean_ex
-    } else {
-        sanitize_captured_orig_ex_style(orig_ex_style)
-    };
-    let clean_lwa = saved_lwa
-        .filter(|s| s.alpha > 2)
-        .or_else(|| table.clean_orig_ex_styles.get(&raw_hwnd).and_then(|&(_, lwa)| lwa));
-    let base_had_layered = (base_ex & WS_EX_LAYERED_BIT) != 0 || had_layered;
-    let wal_flags = if base_had_layered {
-        CLOAK_FLAG_HAD_LAYERED
-    } else {
-        CLOAK_FLAG_ADDED_LAYERED
-    };
-    let packed_lwa = clean_lwa
-        .map(|s| (s.alpha as u32) | ((s.flags & 0xFF) << 8))
-        .unwrap_or(255);
-    if let Some(shm) = wal {
-        shm.table().wal_arm_slot(raw_hwnd, base_ex as i32, wal_flags, packed_lwa);
-    }
-    let transparent_ex = base_ex | WS_EX_LAYERED_BIT | (WS_EX_TRANSPARENT.0 as isize);
-    if !ops.set_ex_style(raw_hwnd, transparent_ex) {
-        return false;
-    }
-    let ok = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), CLOAK_LAYERED_ALPHA, LWA_ALPHA) }
-        .is_ok();
-    if ok && !table.entries.contains_key(&raw_hwnd) {
-        table.entries.insert(
-            raw_hwnd,
-            WindowCloakEntry {
-                hwnd: raw_hwnd,
-                method: CloakMethod::LayeredAlpha {
-                    orig_ex_style: base_ex,
-                    orig_layered: clean_lwa,
-                },
-            },
-        );
-    }
-    ok
+        false,
+    )
 }
 
 pub fn cloak_window_zero_flicker(
@@ -797,28 +719,6 @@ pub fn reveal_incoming_group_atomically(
 
     if let Some(fh) = focus_hwnd.filter(|h| live.contains(h)) {
         force_activate_stage_leader(fh);
-    }
-}
-
-/// Pre-warms a `MinimizedFallback` / Chromium / WinUI3 incoming window in the background while
-/// still covered underneath the `TOPMOST` `StageFlightCanvasWindow` (`tc >= 0.72`) so its DComp
-/// swapchain finishes presenting BEFORE flight landing, eliminating the post-landing static hold.
-pub fn pre_warm_non_prewarmable_window_under_flight(raw_hwnd: isize, table: &WindowCloakTable) {
-    if raw_hwnd == 0 || is_window_uipi_elevated(raw_hwnd) {
-        return;
-    }
-    let hwnd = HWND(raw_hwnd as *mut c_void);
-    if !unsafe { IsWindow(Some(hwnd)).as_bool() } || !unsafe { IsIconic(hwnd).as_bool() } {
-        return;
-    }
-    let was_maximized = matches!(
-        table.entries.get(&raw_hwnd).map(|e| e.method),
-        Some(CloakMethod::MinimizedFallback { was_maximized: true, .. })
-    );
-    let _min_sup = MinAnimateSuppressor::acquire();
-    unsafe {
-        let cmd = if was_maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE };
-        let _ = ShowWindowAsync(hwnd, cmd);
     }
 }
 

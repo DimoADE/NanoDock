@@ -409,7 +409,7 @@ pub(super) fn wire_refresh(
             if !ctrl.is_open {
                 return;
             }
-            let (prefs, surface_style) = {
+            let (prefs, surface_style, icon_tiles) = {
                 let store = ui
                     .settings_store
                     .lock()
@@ -421,10 +421,15 @@ pub(super) fn wire_refresh(
                     settings.glass_style == GlassStyle::Tinted,
                     p.blur,
                 );
-                (p, style)
+                (p, style, settings.icon_tiles)
             };
+            let _ = ui
+                .icon_store
+                .set_launcher_tile_style(icon_tiles, prefs.dark_tiles);
+            ctrl.sync_session_icon_epoch(&ui);
             ui.update_apps_launcher(move |state| {
                 state.hide_labels = prefs.hide_labels;
+                state.icon_tiles = icon_tiles;
                 state.allow_folders = prefs.folders;
                 state.vertical_pages = prefs.paging == 1;
                 state.show_shortcut = prefs.shortcut;

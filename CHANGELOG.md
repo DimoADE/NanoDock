@@ -4,6 +4,70 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.2.2] - 2026-12-19
+
+# NanoDock v0.2.2 发布公告
+
+## 亮点更新
+
+- **全新轻量化首次引导与内置更新器**：重构首次启动欢迎向导为纯矢量界面，引导阶段启用 NanoFiles 时将自动开启 `Win+E` 与快捷入口接管；内置应用内自动检查更新与 SHA-256 校验分发流程。
+- **小组件创意工坊（Widget Workshop）**：支持在桌面小组件库中一键创建本地 `.rn` DIY 小组件、热重载实时调试与社区作品安全导入，同时完善安全弹出外接设备与 NanoFiles 文件管理体验。
+- **全屏启动台液态玻璃与交互重塑**：
+  - 分组展开全面升级为项目真实的液态玻璃材质，支持从原位丝滑展开至启动台中心并自动淡出背景图标，点击任意空白处（含分组图标间隙）即优雅回缩。
+  - 分组网格升级为动态 `n×m` 布局（每行上限同步启动台列数设置，最多展示 4 行，超出可平滑向下滚动）。
+  - 为启动台打开与关闭补齐快速过渡动画，移除应用图标右上角多余的蓝色标记，右键卸载直接联动 NanoAppManager，不再跳转系统设置。
+
+## 重点修复与体验优化
+
+- **托盘控制中心与通知中心支持再次点击关闭**：修复主屏触发区坐标迁移缺失、时钟缺少捕获区域及外部点击守卫竞态问题；现在再次点击托盘中的控制中心或通知中心图标（含屏幕最顶部边缘）可直接关闭，通过快捷键或触发角打开后也可流畅点击关闭。
+- **应用发现、图标去重与通知角标修复**：统一 Dock 与启动台的应用扫描、图标提取与去重策略，解决 Finder/Explorer 及部分应用图标重复、启动台部分应用点击无法打开、Dock 应用通知角标丢失以及窗口最小化/关闭导致桌面图标闪刷等问题。
+- **台前调度（Stage Manager）与系统接管稳定性提升**：
+  - 消除台前调度切窗与从 Dock 启动新应用时的闪黑与卡顿，后台窗口自然退回侧栏、目标窗口顺滑呈现。
+  - 修复部分环境下 Windows 原生任务栏未能持续自动隐藏的问题，新增借用结束回扫与稳态看门狗守护。
+  - 重构 `Win` 键延迟按下拦截状态机与 NanoFiles `Win+E` / 外部打开接管机制，大幅提升单按 `Win` 键接管稳定性，不再与原生开始菜单或资源管理器交替冲突。
+- **性能与安装包体积优化**：
+  - 全工作区渲染、捕获与后台服务深度减负：共享 D3D11 与光学设备缓存、WGC 脏区捕获、空闲显存与窗口缓存回收，以及 NanoSearch / NanoArchive / NanoFiles 引擎热路径提速。
+  - 清理旧版冗余引导预览资源，显著缩减安装程序与绿色便携包体积。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.2.2-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.2.2-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.2.2 Release Notes
+
+## Highlights
+
+- **Streamlined First-Run Onboarding & Built-In Updater**: Rebuilt the onboarding experience with crisp vector visuals and automatic `Win+E` / radial NanoFiles takeover when enabled during setup, alongside an in-app updater verified by SHA-256 manifests.
+- **Widget Workshop & Productivity Suite Polish**: Create, live hot-reload, and safely import `.rn` DIY desktop widgets directly from the Widget Gallery, paired with improved external drive Safe Eject and NanoFiles desktop integration.
+- **Liquid Glass Fullscreen Launchpad Overhaul**:
+  - Expanded folders now render with real Liquid Glass material, smoothly animating from their grid position to the center while dimming background icons, and collapsing cleanly when clicking any empty space (including gaps between folder icons).
+  - Replaced the fixed 3×3 folder layout with a responsive `n×m` grid matching your Launchpad column setting (up to 4 visible rows with smooth vertical scrolling for larger groups).
+  - Added fast open/close transitions, removed the extraneous blue corner badge on app icons, and routed Launchpad right-click uninstall directly through NanoAppManager instead of Windows Settings.
+
+## Key Fixes & Improvements
+
+- **Re-Click to Close Control Center & Notification Center**: Fixed trigger-rect migration on the primary monitor, missing Clock capture regions, and outside-click dismiss races. Clicking Control Center or Notification Center again—even along the very top screen edge—now toggles the panel closed cleanly, including panels opened via shortcuts or Hot Corners.
+- **App Discovery, Icon Deduplication & Dock Badges**: Unified app scanning and icon resolution across Dock and Launchpad to eliminate duplicate Finder/Explorer and app icons, fix unlaunchable Launchpad entries, restore missing Dock notification badges, and prevent desktop icon flicker when minimizing or closing windows.
+- **Stage Manager & Windows Shell Takeover Hardening**:
+  - Eliminated black-frame flashes and stutter when switching windows in Stage Manager or launching another app from the Dock.
+  - Strengthened native Windows taskbar auto-hide protection with post-borrow reconciliation and a steady-state watchdog.
+  - Reworked solo `Win`-key interception with deferred key-down handling and strengthened NanoFiles `Win+E` / folder takeover for rock-solid reliability without fighting the native Start Menu or File Explorer.
+- **Performance & Slimmer Packages**:
+  - Delivered broad CPU, GPU, and memory optimizations across the workspace: shared D3D11/optical device caches, dirty-rect WGC capture, idle swapchain/cache reclamation, and faster search/archive/files engines.
+  - Removed legacy bundled onboarding preview images to significantly reduce both installer and portable archive sizes.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.2.2-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.2.2-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.1.6] - 2026-12-12
 
 ### 全 10 Crate 系统底层与内存安全加固 / Workspace-Wide Memory & Win32 Safety Hardening

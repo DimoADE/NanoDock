@@ -514,7 +514,7 @@ pub enum Label {
     AppMgrInterceptLaunchpad, AppMgrIndexSpotlight, AppMgrConfirmForceUninstall, AppMgrOpenWindow,
     AppMgrEmptyQuarantine, ShortcutOpenAppManager, RadialBuiltinAppManager,
     ImportTaskbar, TaskbarFrequent, DockManualOnly, LauncherStartStore, StartMenuWinKey,
-    ReopenOnboarding,
+    Components,
     UpdateSection, AutoCheckUpdates, UpdateStatus, CheckForUpdates, DownloadAndInstallUpdate,
     SkipThisVersion, OpenReleasePage,
 }

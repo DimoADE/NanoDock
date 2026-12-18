@@ -327,7 +327,9 @@ fn handle_menubar_window_created(
         }
     });
     rt_menu_created.menubar_handle.update(move |mb, _| {
+        let prev_id = mb.monitor_id;
         mb.monitor_id = primary_hmon;
+        shell_ui::menubar::migrate_menubar_trigger_rects(prev_id, primary_hmon);
     });
     if primary_hmon != 0 {
         rt_menu_created.set_active_focus_monitor(primary_hmon);
@@ -405,6 +407,7 @@ fn create_menubar_display_change_callback(
         };
         rt_ui.mark_display_dirty();
         rt_ui.schedule_multi_monitor_reconcile();
+        shell_win32::explorer_guard::notify_display_topology_changed();
         let rt_bar = Arc::clone(&rt_ui);
         let reason = format!("wm:{kind:?}");
         rt_bar.menubar_handle.update(move |mb_state, _| {

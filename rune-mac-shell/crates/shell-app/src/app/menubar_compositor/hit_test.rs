@@ -60,7 +60,8 @@ pub(super) fn sync_menubar_title_capture_regions_for_monitor(
     is_primary: bool,
     scale: f32,
 ) {
-    let mut rects = Vec::with_capacity(9);
+    let bar_h = shell_ui::tokens::tray_height().max(MENUBAR_HEIGHT_DIP);
+    let mut rects = Vec::with_capacity(12);
     for kind in [
         MenuBarTriggerKind::AppleMenu,
         MenuBarTriggerKind::WindowMenu,
@@ -70,9 +71,10 @@ pub(super) fn sync_menubar_title_capture_regions_for_monitor(
         MenuBarTriggerKind::Network,
         MenuBarTriggerKind::Battery,
         MenuBarTriggerKind::ControlCenter,
+        MenuBarTriggerKind::Clock,
     ] {
         for r in trigger_rects_for_monitor(monitor_id, is_primary, kind) {
-            rects.push(RectPx::from_dip(r[0], r[1], r[2], r[3], scale));
+            rects.push(RectPx::from_dip(r[0], 0.0, r[2], bar_h, scale));
         }
     }
     let mut application = shell_ui::menubar::application_trigger_rects(monitor_id);
@@ -80,7 +82,7 @@ pub(super) fn sync_menubar_title_capture_regions_for_monitor(
         application = shell_ui::menubar::application_trigger_rects(0);
     }
     for r in application {
-        rects.push(RectPx::from_dip(r[0], r[1], r[2], r[3], scale));
+        rects.push(RectPx::from_dip(r[0], 0.0, r[2], bar_h, scale));
     }
     regions.set_regions(&rects);
 }

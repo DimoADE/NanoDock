@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const NAVIGATION: [(Label, &[usize]); 10] = [
-    (GlobalSettings, &[0, 9, 10, 17]),
+    (GlobalSettings, &[PAGE_COMPONENTS, 0, 9, 10, 17]),
     (Dock, &[1, 4, 16, 3]),
     (Menu, &[2, 11, 5, 12]),
     (NanoFiles, &[18, 19, 20]),
@@ -47,6 +47,7 @@ pub(super) fn navigation_sections(s: &SettingsState, mut list: El, theme: &MacTh
         &MacIcon::ARCHIVE_BOX,
         &MacIcon::SHIELD_CHECK,
         &MacIcon::APP_BADGE,
+        &MacIcon::APP_GRID,
     ];
     let page = s.page.min(PAGES.len() - 1);
     let selected = parent(page).unwrap_or(page);
@@ -56,14 +57,110 @@ pub(super) fn navigation_sections(s: &SettingsState, mut list: El, theme: &MacTh
             .first_section(index == 0)
             .reveal_chevron(false);
         for &i in *pages {
-            section = section.item(
-                MacSidebarItem::new(format!("settings-tab-{i}"), PAGES[i].text(locale))
-                    .icon(icons[i])
-                    .selected(selected == i)
-                    .on_select(move |s: &mut SettingsState| s.navigate(i)),
-            );
+            let locked = s.first_run_setup_locked && i != PAGE_COMPONENTS;
+            let mut item = MacSidebarItem::new(format!("settings-tab-{i}"), PAGES[i].text(locale))
+                .icon(icons[i])
+                .selected(selected == i)
+                .on_select(move |s: &mut SettingsState| s.navigate(i));
+            if locked {
+                item = item.trailing(
+                    rune::icon(&MacIcon::LOCK, 11.5).color(theme.palette().label_tertiary),
+                );
+            }
+            section = section.item(item);
         }
         list = list.child(section.build(theme));
     }
     list
+}
+
+pub(super) fn navigation(s: &SettingsState, theme: &MacTheme) -> El {
+    use macos_kit::chrome::sidebar::{
+        SIDEBAR_SEARCH_BOTTOM_GAP_DIP, SIDEBAR_SEARCH_HEIGHT_DIP, SIDEBAR_SEARCH_MARGIN_X_DIP,
+    };
+    use macos_kit::tokens::glass::SCROLL_EDGE_SOFT_FEATHER_DIP;
+    use macos_optical::{MacosOpticalElExt, ProgressiveBlurSpec};
+    use rune::{Live, ScrollFade, el};
+
+    const SEARCH_TOP_Y: f32 = 12.;
+    const HEADER: f32 = SEARCH_TOP_Y + SIDEBAR_SEARCH_HEIGHT_DIP;
+    const LIST_TOP: f32 = HEADER + SIDEBAR_SEARCH_BOTTOM_GAP_DIP;
+    let list = col()
+        .key("settings-sidebar-list")
+        .role("list")
+        .focus_group()
+        .w_full()
+        .px(14.)
+        .pt(LIST_TOP)
+        .pb(10.);
+    let list = if s.query.text.trim().is_empty() {
+        navigation_sections(s, list, theme)
+    } else {
+        search::results(s, list, theme)
+    };
+    // Only the rows fade. Keep the window controls clear and the search field sharp.
+    let stops = if theme.reduce_transparency {
+        [(0.72, 0.), (0.82, 0.04), (0.90, 0.62)]
+    } else {
+        [(0.30, 0.), (0.70, 0.18), (0.86, 0.56)]
+    };
+    let fade = ScrollFade::strength(LIST_TOP)
+        .stops(&stops)
+        .with_end(ScrollFade::feather(SCROLL_EDGE_SOFT_FEATHER_DIP));
+    let mut scroll = col()
+        .key("settings-sidebar-scroll")
+        .w_full()
+        .h_full()
+        .min_h(0.)
+        .scroll(ScrollSpec::default())
+        .scroll_margin(LIST_TOP)
+        .scroll_fade(fade)
+        .child(list);
+    // The entire fixed header owns pointer presses, including the margins around the input.
+    let header = col()
+        .key("settings-sidebar-header")
+        .absolute(0., 0.)
+        .w_full()
+        .h(LIST_TOP)
+        .pt(SEARCH_TOP_Y)
+        .px(SIDEBAR_SEARCH_MARGIN_X_DIP)
+        .window_drag()
+        .wheel_passes_below()
+        .child(search::field(s, theme).no_window_drag());
+    let mut panel = el()
+        .key("settings-sidebar-panel")
+        .w_full()
+        .h_full()
+        .min_h(0.)
+        .fill(theme.window_bg());
+    if !theme.reduce_transparency {
+        // Sample only behind the header. A SCREEN glow here would tint the empty space.
+        let opacity = Live::new(0.);
+        let blur = el()
+            .pin(Some(10.), Some(0.), Some(10.), None)
+            .h(LIST_TOP)
+            .live_opacity(&opacity)
+            .progressive_blur(ProgressiveBlurSpec {
+                axis_end_frac: [0.5, 0.3],
+                end_sigma: 7.,
+                screen_alpha: 0.,
+                ..Default::default()
+            })
+            .a11y_hidden();
+        scroll = scroll.on_scroll_offset(move |pos| {
+            opacity.snap((pos.offset[1] / SIDEBAR_SEARCH_BOTTOM_GAP_DIP).clamp(0., 1.));
+        });
+        panel = panel.child(scroll).child(blur);
+    } else {
+        panel = panel.child(scroll);
+    }
+    let panel = panel.child(header);
+    let sidebar = el().key("settings-sidebar").w(216.);
+    if s.data.tiled_sidebar {
+        return sidebar.child(crate::win_controls::settings_tiled_sidebar_surface(
+            panel, theme, true,
+        ));
+    }
+    let island = crate::win_controls::settings_floating_sidebar_surface(panel, theme, 14.);
+    sidebar.padding(8.).child(island)
 }

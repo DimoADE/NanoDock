@@ -2,11 +2,11 @@
 ; Built via packaging/windows/build-release.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.6"
+  #define MyAppVersion "0.2.2"
 #endif
 
 #ifndef MyAppVersionLabel
-  #define MyAppVersionLabel "0.1.6"
+  #define MyAppVersionLabel "v0.2.2"
 #endif
 
 #ifndef MyStageDir
@@ -107,11 +107,12 @@ Source: "{#MyStageDir}\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\archive-*.ico"; DestDir: "{app}\icons"; Flags: ignoreversion
-Source: "{#MyStageDir}\assets\onboarding\*"; DestDir: "{app}\assets\onboarding"; Flags: ignoreversion skipifsourcedoesntexist
 
 [InstallDelete]
 ; Remove legacy sibling tray_tap.dll from older installs so NanoDock.exe always loads its up-to-date embedded DLL.
 Type: files; Name: "{app}\tray_tap.dll"
+; Remove legacy onboarding preview assets left over from older installs.
+Type: filesandordirs; Name: "{app}\assets\onboarding"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"

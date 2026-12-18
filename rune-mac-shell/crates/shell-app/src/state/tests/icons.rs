@@ -210,6 +210,40 @@ fn launcher_icon_priority_protects_page_one_and_disk_cache_warms_without_com() {
         "tail page tile must evict before Page 1"
     );
 
+    // Changing Dock's icon mask style (`原生图标` -> `亮色背景` -> `暗色背景`) must clear RAM cache,
+    // bump invalidation epoch, and prevent stale cross-style disk hits.
+    assert_eq!(store.launcher_tile_style(), (false, false));
+    let epoch0 = store.launcher_icon_epoch();
+    assert!(!store.set_launcher_tile_style(false, true), "dark_tiles has no effect when icon_tiles=false");
+    assert_eq!(store.launcher_icon_epoch(), epoch0);
+    assert!(store.set_launcher_tile_style(true, false));
+    assert_eq!(store.launcher_tile_style(), (true, false));
+    assert_eq!(store.launcher_icon_epoch(), epoch0 + 1);
+    assert!(
+        store.get_cached_launcher_icon_mips("app-page1-0").is_none(),
+        "style switch must evict cached native icons from RAM"
+    );
+    assert!(
+        !store.try_warm_launcher_icon_from_disk("app-page1-0", Some(&fake_exe), None, None),
+        "light-tile mode must not reuse native disk-cached icon"
+    );
+    let light_key = IconCacheKey::for_launcher_paths_with_style(
+        "app-page1-0",
+        Some(&fake_exe),
+        None,
+        128,
+        true,
+        false,
+    );
+    DiskIconCache::new(dir.clone())
+        .write_straight(light_key, &cached_img)
+        .expect("write light tile cache");
+    assert!(store.try_warm_launcher_icon_from_disk("app-page1-0", Some(&fake_exe), None, None));
+    assert!(store.set_launcher_tile_style(true, true));
+    assert_eq!(store.launcher_tile_style(), (true, true));
+    assert_eq!(store.launcher_icon_epoch(), epoch0 + 2);
+    assert!(store.get_cached_launcher_icon_mips("app-page1-0").is_none());
+
     let _ = fs::remove_dir_all(&dir);
 }
 

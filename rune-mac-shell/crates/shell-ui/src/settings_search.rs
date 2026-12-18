@@ -346,6 +346,9 @@ fn reveal(s: &mut SettingsState, tx: &mut Tx, page: usize, index: usize) {
     let label = s.data.pages[page][index].0;
     s.query = TextEdit::default();
     s.navigate(page);
+    if s.page != page {
+        return;
+    }
     s.search_target = Some((page, index));
     tx.scroll_into_view(format!("settings-tab-{}", parent(page).unwrap_or(page)));
     tx.scroll_into_view(format!("settings-{label:?}-{index}"));
@@ -369,10 +372,14 @@ pub(super) fn results(s: &SettingsState, mut list: El, theme: &MacTheme) -> El {
         for (page_idx, item_idx, title) in group {
             let page = *page_idx;
             let index = *item_idx;
-            section = section.item(
-                MacSidebarItem::new(format!("settings-hit-{page}-{index}"), title.as_ref())
-                    .on_select_tx(move |s: &mut SettingsState, tx| reveal(s, tx, page, index)),
-            );
+            let mut item = MacSidebarItem::new(format!("settings-hit-{page}-{index}"), title.as_ref())
+                .on_select_tx(move |s: &mut SettingsState, tx| reveal(s, tx, page, index));
+            if s.first_run_setup_locked && page != PAGE_COMPONENTS {
+                item = item.trailing(
+                    icon(&MacIcon::LOCK, 11.5).color(theme.palette().label_tertiary),
+                );
+            }
+            section = section.item(item);
         }
         list = list.child(section.build(theme));
     }

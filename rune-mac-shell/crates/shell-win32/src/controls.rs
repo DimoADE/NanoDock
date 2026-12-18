@@ -35,8 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
     SC_MINIMIZE, SPI_GETWORKAREA, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-    ShowWindowAsync, SystemParametersInfoW, WM_SYSCOMMAND, WS_EX_TOPMOST, WS_SYSMENU,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetWindowPos, ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_SYSCOMMAND,
+    WS_EX_TOPMOST, WS_SYSMENU,
 };
 use windows_registry::LOCAL_MACHINE;
 
@@ -225,6 +226,17 @@ pub fn set_desktop_icons_visible(visible: bool) -> Result<bool> {
     if visible {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
         unregister_hidden_hwnd(lv);
     } else {
@@ -233,6 +245,17 @@ pub fn set_desktop_icons_visible(visible: bool) -> Result<bool> {
         register_hidden_hwnd(lv);
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 

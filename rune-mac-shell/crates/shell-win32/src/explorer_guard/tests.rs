@@ -1119,3 +1119,214 @@ fn runtime_taskbar_visibility_hot_toggle_is_idempotent_and_restorable() {
     assert!(!guard.are_taskbars_hidden());
     assert!(!guard.set_taskbar_hidden_with_finder(true, || vec![dummy_raw], false, false));
 }
+
+#[test]
+fn tray_cloak_sets_alpha_zero_transparent_across_primary_and_secondary_and_restores_losslessly() {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SetLayeredWindowAttributes, WS_CHILD,
+        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    let _gui_serial = crate::raii::PROCESS_GUI_SINGLETON_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _state_guard = lock_test_state();
+
+    struct Cleanup(HWND, HWND);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            HID_SHELL_WINDOWS.store(false, Ordering::Release);
+            clear_tracked_tray_hwnds();
+            for h in [self.0, self.1] {
+                let raw = h.0 as isize;
+                let _ = restore_tray_cloak_or_orphaned(raw);
+                unregister_hidden_hwnd(raw);
+                unsafe {
+                    if !h.0.is_null() {
+                        let _ = DestroyWindow(h);
+                    }
+                }
+            }
+        }
+    }
+
+    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let make_top = |title| unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            title,
+            WS_POPUP,
+            -32000,
+            -32000,
+            16,
+            16,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .expect("CreateWindowExW dummy tray")
+    };
+    let primary = make_top(w!("shell-win32-primary-cloak-test"));
+    let secondary = make_top(w!("shell-win32-secondary-cloak-test"));
+    let child = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("shell-win32-child-no-cloak"),
+            WS_CHILD,
+            0,
+            0,
+            8,
+            8,
+            Some(primary),
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .expect("CreateWindowExW child")
+    };
+    let _cleanup = Cleanup(primary, secondary);
+    let primary_orig_ex = unsafe { GetWindowLongPtrW(primary, GWL_EXSTYLE) };
+    let secondary_orig_ex = unsafe { GetWindowLongPtrW(secondary, GWL_EXSTYLE) };
+
+    // Child windows (e.g. SysListView32) must never be cloaked.
+    assert!(!cloak_tray_window(child));
+    assert!(!is_tray_hwnd_cloaked(child));
+
+    let guard = ExplorerGuard::engage(ExplorerGuardOptions {
+        hide_taskbar: true,
+        hide_desktop_icons: false,
+        defer_taskbar_hide: true,
+    })
+    .expect("engage");
+    let (p_raw, s_raw) = (primary.0 as isize, secondary.0 as isize);
+    assert!(guard.hide_taskbars_with_finder(|| vec![p_raw, s_raw], false, false));
+
+    for h in [primary, secondary] {
+        assert!(is_tracked_tray_hwnd(h.0 as isize));
+        assert!(is_tray_hwnd_cloaked(h));
+        let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+        assert_ne!(ex & WS_EX_LAYERED.0 as isize, 0);
+        assert_ne!(ex & WS_EX_TRANSPARENT.0 as isize, 0);
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        unsafe {
+            GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags))
+                .expect("GetLayeredWindowAttributes");
+        }
+        assert_eq!(alpha, 0);
+        assert_ne!(flags.0 & LWA_ALPHA.0, 0);
+    }
+
+    // Even if Explorer synchronously calls SW_SHOW on the secondary taskbar during primary-screen
+    // app open/close, the window remains alpha=0 + WS_EX_TRANSPARENT (0 visible pixels).
+    unsafe {
+        let _ = ShowWindow(secondary, SW_SHOW);
+    }
+    let mut sec_alpha = 255u8;
+    unsafe {
+        GetLayeredWindowAttributes(secondary, None, Some(&mut sec_alpha), None)
+            .expect("secondary LWA after SW_SHOW");
+    }
+    assert_eq!(sec_alpha, 0);
+
+    // Simulated Explorer alpha drift is repaired without overwriting saved orig_ex_style.
+    unsafe {
+        let _ = SetLayeredWindowAttributes(secondary, COLORREF(0), 255, LWA_ALPHA);
+    }
+    assert!(cloak_tray_window(secondary));
+    unsafe {
+        GetLayeredWindowAttributes(secondary, None, Some(&mut sec_alpha), None)
+            .expect("secondary LWA after re-cloak");
+    }
+    assert_eq!(sec_alpha, 0);
+
+    // Lossless restore returns exact pre-cloak GWL_EXSTYLE and visibility.
+    guard.restore_now();
+    assert!(!is_tray_hwnd_cloaked(primary));
+    assert!(!is_tray_hwnd_cloaked(secondary));
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(primary, GWL_EXSTYLE) },
+        primary_orig_ex
+    );
+    assert_eq!(
+        unsafe { GetWindowLongPtrW(secondary, GWL_EXSTYLE) },
+        secondary_orig_ex
+    );
+    assert!(unsafe { IsWindowVisible(primary) }.as_bool());
+    assert!(unsafe { IsWindowVisible(secondary) }.as_bool());
+}
+
+#[test]
+fn suppress_discovered_tray_hwnd_tracks_cloaks_hides_and_emergency_restores() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let _gui_serial = crate::raii::PROCESS_GUI_SINGLETON_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _state_guard = lock_test_state();
+
+    struct Cleanup(HWND);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            HID_SHELL_WINDOWS.store(false, Ordering::Release);
+            clear_tracked_tray_hwnds();
+            let raw = self.0.0 as isize;
+            let _ = restore_tray_cloak_or_orphaned(raw);
+            unregister_hidden_hwnd(raw);
+            unsafe {
+                if !self.0.0.is_null() {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let sec = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("shell-win32-sec-discover-test"),
+            WS_POPUP,
+            -32000,
+            -32000,
+            16,
+            16,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .expect("CreateWindowExW sec")
+    };
+    let _cleanup = Cleanup(sec);
+    let orig_ex = unsafe { GetWindowLongPtrW(sec, GWL_EXSTYLE) };
+    let sec_raw = sec.0 as isize;
+    clear_tracked_tray_hwnds();
+    unsafe {
+        let _ = ShowWindow(sec, SW_SHOW);
+    }
+    assert!(suppress_discovered_tray_hwnd(sec_raw));
+    assert!(is_tracked_tray_hwnd(sec_raw));
+    assert!(is_tray_hwnd_cloaked(sec));
+    assert_ne!(
+        unsafe { GetWindowLongPtrW(sec, GWL_EXSTYLE) } & WS_EX_LAYERED.0 as isize,
+        0
+    );
+
+    emergency_restore_all();
+    assert_eq!(cloaked_tray_count(), 0);
+    assert!(!is_tray_hwnd_cloaked(sec));
+    assert_eq!(unsafe { GetWindowLongPtrW(sec, GWL_EXSTYLE) }, orig_ex);
+    assert!(unsafe { IsWindowVisible(sec) }.as_bool());
+}

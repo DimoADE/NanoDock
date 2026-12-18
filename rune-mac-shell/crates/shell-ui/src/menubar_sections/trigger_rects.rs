@@ -130,6 +130,68 @@ pub(super) fn clear_battery_trigger_rect_for(monitor_id: isize) {
     }
 }
 
+/// Copies any valid trigger rects from `from_monitor_id` into `to_monitor_id` for fields not yet
+/// measured on `to_monitor_id`.
+///
+/// Primary `MenuBarState` lays out Frame 0 with `monitor_id == 0` before `on_created` assigns the
+/// live `HMONITOR`. Because right-aligned triggers (`ControlCenter`, `Clock`) rarely move after
+/// Frame 0, Rune's `on_layout_tx` will not re-fire for them; migrating preserves those measured
+/// rects under the live `HMONITOR` key instead of leaving zeroed slots.
+pub fn migrate_menubar_trigger_rects(from_monitor_id: isize, to_monitor_id: isize) {
+    if from_monitor_id == to_monitor_id || to_monitor_id == 0 {
+        return;
+    }
+    let src = if from_monitor_id == 0 {
+        *trigger_rects_lock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    } else {
+        let map = trigger_rects_by_monitor_lock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(&snap) = map.get(&from_monitor_id) else {
+            return;
+        };
+        snap
+    };
+    let mut map = trigger_rects_by_monitor_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let dst = map.entry(to_monitor_id).or_default();
+    if !is_valid_rect(dst.apple) && is_valid_rect(src.apple) {
+        dst.apple = src.apple;
+    }
+    if !is_valid_rect(dst.window) && is_valid_rect(src.window) {
+        dst.window = src.window;
+    }
+    if !is_valid_rect(dst.workspace) && is_valid_rect(src.workspace) {
+        dst.workspace = src.workspace;
+    }
+    if !is_valid_rect(dst.widgets) && is_valid_rect(src.widgets) {
+        dst.widgets = src.widgets;
+    }
+    if !is_valid_rect(dst.ime) && is_valid_rect(src.ime) {
+        dst.ime = src.ime;
+    }
+    if !is_valid_rect(dst.network) && is_valid_rect(src.network) {
+        dst.network = src.network;
+    }
+    if !is_valid_rect(dst.battery) && is_valid_rect(src.battery) {
+        dst.battery = src.battery;
+    }
+    if !is_valid_rect(dst.control_center) && is_valid_rect(src.control_center) {
+        dst.control_center = src.control_center;
+    }
+    if !is_valid_rect(dst.clock) && is_valid_rect(src.clock) {
+        dst.clock = src.clock;
+    }
+    for (dst_slot, src_slot) in dst.application.iter_mut().zip(src.application.iter()) {
+        if !is_valid_rect(dst_slot.0) && is_valid_rect(src_slot.0) {
+            *dst_slot = *src_slot;
+        }
+    }
+}
+
 /// Removes cached layout trigger rects when a secondary display is disconnected.
 pub fn clear_menubar_trigger_rects_for_monitor(monitor_id: isize) {
     if monitor_id != 0 {
@@ -241,7 +303,7 @@ pub fn menubar_trigger_rects_dip_for_monitor(
             (anchor_x_dip - fallback_w * 0.5).max(0.0),
             0.0,
             fallback_w,
-            MENUBAR_HEIGHT_DIP,
+            crate::tokens::tray_height().max(MENUBAR_HEIGHT_DIP),
         ]);
     }
     out
@@ -266,24 +328,22 @@ pub fn is_clock_hit_dip(x_dip: f32, y_dip: f32) -> bool {
 }
 
 /// Hit-tests `(x_dip, y_dip)` in MenuBar-window DIPs for a specific `monitor_id`.
+///
+/// Honors Fitts's Law across the full vertical MenuBar height (`0.0..=tray_height()`) so clicks
+/// slammed against the top screen edge (`y = 0..3 DIP`) or lower margin hit the trigger capsule
+/// cleanly instead of missing its inner `22 DIP` pill vertically.
 pub fn hit_test_menubar_trigger_dip_for_monitor(
     monitor_id: isize,
     x_dip: f32,
     y_dip: f32,
 ) -> Option<MenuBarPopoverTrigger> {
-    if !x_dip.is_finite()
-        || !y_dip.is_finite()
-        || !(0.0..=MENUBAR_HEIGHT_DIP).contains(&y_dip)
-    {
+    let bar_h = crate::tokens::tray_height().max(MENUBAR_HEIGHT_DIP);
+    if !x_dip.is_finite() || !y_dip.is_finite() || !(0.0..=bar_h).contains(&y_dip) {
         return None;
     }
     let snap = read_trigger_rects_snapshot(monitor_id);
     let rect_contains = |r: [f32; 4]| -> bool {
-        is_valid_rect(r)
-            && x_dip >= r[0]
-            && x_dip <= r[0] + r[2]
-            && y_dip >= r[1]
-            && y_dip <= r[1] + r[3]
+        is_valid_rect(r) && x_dip >= r[0] && x_dip <= r[0] + r[2]
     };
     let anchor = |r: [f32; 4]| r[0] + r[2] * 0.5;
 

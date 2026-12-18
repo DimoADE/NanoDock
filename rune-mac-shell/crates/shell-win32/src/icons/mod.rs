@@ -24,6 +24,7 @@ pub use extract::{
     AppExecLinkTarget, UrlShortcutFields, apply_process_icon_to_hwnd,
     decode_largest_ico_or_image_bytes, expand_env_strings,
     extract_icon_for_app, extract_icon_for_app_native, extract_icon_for_shortcut,
+    extract_icon_for_shortcut_native,
     extract_icon_from_apps_folder, extract_icon_from_hwnd, extract_icon_from_path,
     extract_open_with_app_icon, extract_uwp_unplated_icon, normalize_shell_parsing_path,
     parse_app_exec_link_buffer,

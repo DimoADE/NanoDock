@@ -1057,11 +1057,103 @@ fn snap_layouts_xaml_island_excluded_drag_cloak_deferred_and_hold_budget_tight()
         true
     ));
 
-    // Landing hold stays tight & early pre-warm activates before landing.
+    // Landing hold stays tight (incoming windows are never restored mid-flight before landing).
     const {
         assert!(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS <= 80);
     }
+}
+
+#[test]
+fn incoming_flight_never_reveals_before_landing_and_holds_cover_briefly_at_landing() {
+    let Ok(gpu) = super::overlay_scene::StageGpuShared::new() else {
+        return;
+    };
+    let Ok(bus) = LockFreeShellBus::new() else {
+        return;
+    };
+    let wgc = super::wgc_capture::WgcCapturePool::new(bus);
+    let mut ctrl = super::flight_ctrl::ActiveFlightController::default();
+
+    let hwnd = 0x1234isize;
+    let slot = Rect2D::from_xywh(12.0, 120.0, 208.0, 140.0);
+    let desk = Rect2D::from_xywh(320.0, 80.0, 1080.0, 820.0);
+    let cards = [shell_ui::StageCardInput {
+        hwnd,
+        desktop_rect_dip: desk,
+    }];
+    let mut policies = HashMap::new();
+    policies.insert(hwnd, FlightHandoffPolicy::NonPrewarmableHold180ms);
+    let srvs = HashMap::new();
+    ctrl.launch_group_flight(
+        "MON1",
+        slot,
+        SidebarEdge::Left,
+        0.0,
+        true,
+        &cards,
+        &[hwnd],
+        &[],
+        &srvs,
+        &policies,
+        &gpu.fallback_card_srv,
+        super::flight_ctrl::FlightLaunchStyle {
+            spring_preset: StageSpringPreset::Apple,
+            arc_amp: 1.0,
+            is_single_extract: false,
+        },
+        false,
+        None,
+    );
+
+    let mut now = std::time::Instant::now();
+    let mut saw_mid_flight = false;
+    let mut arrived_at = None;
+    for _ in 0..240 {
+        now += std::time::Duration::from_millis(8);
+        let out = ctrl.tick(0.008, false, &wgc, now);
+        if out.arrived_in_by_mon.is_empty() {
+            let progress = ctrl.flights.first().map(|f| f.spring.value).unwrap_or(0.0);
+            if (0.55..0.99).contains(&progress) {
+                saw_mid_flight = true;
+            }
+        } else {
+            assert_eq!(out.arrived_in_by_mon.len(), 1);
+            assert_eq!(out.arrived_in_by_mon[0].0, "MON1");
+            assert_eq!(out.arrived_in_by_mon[0].1, vec![hwnd]);
+            let progress = ctrl.flights.first().map(|f| f.spring.value).unwrap_or(0.0);
+            assert!(
+                (progress - 1.0).abs() < 0.01,
+                "incoming window must only reveal once flight card reaches landing (got tc={progress})"
+            );
+            arrived_at = Some(now);
+            break;
+        }
+    }
     assert!(
-        (0.55..0.90).contains(&super::flight_ctrl::EARLY_PREWARM_PROGRESS_THRESHOLD)
+        saw_mid_flight,
+        "incoming spring should traverse mid-flight (>=0.55) without premature reveal"
+    );
+    let landed = arrived_at.expect("incoming flight must eventually land");
+    assert!(
+        ctrl.is_animating(),
+        "landed NonPrewarmableHold180ms card must remain held briefly while real window repaints"
+    );
+
+    // Advance past the 80ms post-landing hold budget and confirm the landed cover releases cleanly.
+    let mut released = false;
+    for _ in 0..20 {
+        now += std::time::Duration::from_millis(10);
+        let out = ctrl.tick(0.010, false, &wgc, now);
+        assert!(out.arrived_in_by_mon.is_empty());
+        if !ctrl.is_animating() {
+            released = true;
+            break;
+        }
+    }
+    assert!(released, "post-landing cover must release within hold budget");
+    assert!(
+        now.duration_since(landed).as_millis()
+            >= u128::from(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS),
+        "cover should not drop before hold deadline when no fresh WGC frame arrived"
     );
 }

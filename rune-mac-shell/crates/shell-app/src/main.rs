@@ -214,21 +214,23 @@ fn main() {
         launch_cfg.wpn_takeover_enabled && preferences.notifications,
     );
 
-    let _explorer_guard: Option<Arc<ExplorerGuard>> = if cli.should_engage_explorer_guard() {
-        match ExplorerGuard::engage(ExplorerGuardOptions {
-            hide_taskbar: launch_cfg.want_hide_taskbar,
-            hide_desktop_icons: cli.hide_desktop_icons || preferences.hide_desktop,
-            defer_taskbar_hide: true,
-        }) {
-            Ok(guard) => Some(Arc::new(guard)),
-            Err(err) => {
-                eprintln!("[shell-app] ExplorerGuard::engage failed: {err}");
-                None
+    let want_hide_desktop_icons = !is_headless && (cli.hide_desktop_icons || preferences.hide_desktop);
+    let _explorer_guard: Option<Arc<ExplorerGuard>> =
+        if cli.should_engage_explorer_guard() || want_hide_desktop_icons {
+            match ExplorerGuard::engage(ExplorerGuardOptions {
+                hide_taskbar: launch_cfg.want_hide_taskbar,
+                hide_desktop_icons: want_hide_desktop_icons,
+                defer_taskbar_hide: true,
+            }) {
+                Ok(guard) => Some(Arc::new(guard)),
+                Err(err) => {
+                    eprintln!("[shell-app] ExplorerGuard::engage failed: {err}");
+                    None
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let explorer_guard_for_frame0 = (!cli.keep_taskbar)
         .then(|| _explorer_guard.as_ref().map(Arc::downgrade))
         .flatten();

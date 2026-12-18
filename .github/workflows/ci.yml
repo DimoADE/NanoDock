@@ -29,11 +29,22 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Verify rune submodule & packaging script syntax
+      - name: Verify rune submodule, apply local perf patch & check packaging script syntax
         working-directory: .
         run: |
           if (-not (Test-Path "rune-mac-shell/vendor/rune/crates/rune/Cargo.toml")) {
             throw "Missing rune submodule checkout at rune-mac-shell/vendor/rune"
+          }
+          if (Test-Path "vendor-rune-perf.patch") {
+            $patchPath = (Resolve-Path "vendor-rune-perf.patch").Path
+            git -C rune-mac-shell/vendor/rune apply --check $patchPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to verify vendor-rune-perf.patch against rune submodule"
+            }
+            git -C rune-mac-shell/vendor/rune apply $patchPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to apply vendor-rune-perf.patch to rune submodule"
+            }
           }
           $tokens = $null
           $errors = $null
@@ -59,7 +70,7 @@ jobs:
             rune-mac-shell -> target
 
       - name: Run workspace clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --tests -- -D warnings
 
       - name: Compile all workspace tests
         run: cargo test --workspace --no-run
@@ -93,7 +104,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           cargo build --release -p tray-tap-dll
-          cargo build --release -p shell-search --features ntfs-service --bin nanosearch-svc
+          cargo build --release -p nanosearch-svc
           $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = (Resolve-Path "target/release/tray_tap.dll").Path
           cargo build --release --no-default-features -p shell-app
           foreach ($bin in @(

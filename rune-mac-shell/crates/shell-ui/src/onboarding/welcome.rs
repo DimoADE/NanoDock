@@ -1,16 +1,16 @@
-//! Luminous blue English cursive-script ("Hello Nano's World") welcome splash shown after
-//! clicking "开始使用 NanoDock". Uses Windows built-in calligraphic script typography with
-//! progressive write-on reveal, layered sapphire-to-cyan hues, sweeping light sheen, flowing
-//! calligraphic underline flourish, and feathered ambient glow.
+//! Borderless, containerless luminous blue cursive-script ("Hello Nano's World") welcome
+//! splash floating directly at screen center over a soft light-blue misty atmospheric cloud.
 
-use rune::{Color, El, Icon, Shadow, TextStyle, Tx, col, el, icon, row, spacer, text};
+use std::sync::OnceLock;
+
+use rune::{Color, El, Icon, Pixels, SurfaceFit, TextStyle, Tx, col, el, icon, row, spacer, text};
 
 use super::model::{ONBOARDING_SIZE_DIP, OnboardingState, WELCOME_DURATION_SECS};
 
 static BLUE_RIBBON_FLOURISH: Icon = Icon {
     name: "onboarding-welcome-ribbon",
     view: 420.0,
-    body: r##"<path d="M18 214 C104 190, 214 188, 316 206 C362 214, 390 212, 406 200" fill="none" stroke="#38BDF8" stroke-width="5.5" stroke-linecap="round" stroke-opacity="0.34"/><path d="M22 212 C108 191, 216 189, 318 205 C362 212, 388 210, 404 199" fill="none" stroke="#0A84FF" stroke-width="2.8" stroke-linecap="round"/><path d="M126 196 C192 191, 260 195, 322 205" fill="none" stroke="#BAE6FD" stroke-width="1.3" stroke-linecap="round" stroke-opacity="0.88"/>"##,
+    body: r##"<path d="M18 214 C104 190, 214 188, 316 206 C362 214, 390 212, 406 200" fill="none" stroke="#38BDF8" stroke-width="5.5" stroke-linecap="round" stroke-opacity="0.42"/><path d="M22 212 C108 191, 216 189, 318 205 C362 212, 388 210, 404 199" fill="none" stroke="#0A84FF" stroke-width="2.8" stroke-linecap="round"/><path d="M126 196 C192 191, 260 195, 322 205" fill="none" stroke="#E0F2FE" stroke-width="1.3" stroke-linecap="round" stroke-opacity="0.92"/>"##,
 };
 
 static SPARKLE_STAR: Icon = Icon {
@@ -31,8 +31,79 @@ fn ease_in_out(x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Renders one cursive word in `Segoe Script` with preserved intra-word ligatures/kerning,
-/// subtle sapphire depth glow, staggered bloom, and traveling ice-cyan sheen.
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Generates a seamless, edge-free multi-lobe Gaussian light-blue mist texture once.
+/// All lobes feather smoothly to exact alpha `0` well before the canvas boundary so there
+/// are never any hard shapes, borders, or container outlines.
+fn light_blue_mist_pixels() -> &'static Pixels {
+    static MIST: OnceLock<Pixels> = OnceLock::new();
+    MIST.get_or_init(|| {
+        const W: usize = 320;
+        const H: usize = 140;
+        let mut rgba = vec![0u8; W * H * 4];
+
+        // Overlapping organic mist lobes: (cx, cy, rx, ry, weight, [r, g, b])
+        const LOBES: [(f32, f32, f32, f32, f32, [f32; 3]); 5] = [
+            // Broad outer sky-blue atmospheric mist
+            (0.50, 0.50, 0.34, 0.30, 0.52, [0.58, 0.85, 1.00]),
+            // Left pale baby-blue cloud wisp
+            (0.32, 0.46, 0.24, 0.25, 0.42, [0.70, 0.90, 1.00]),
+            // Right airy azure cloud wisp
+            (0.68, 0.53, 0.25, 0.24, 0.40, [0.52, 0.82, 1.00]),
+            // Upper-center soft ice mist
+            (0.47, 0.41, 0.22, 0.19, 0.32, [0.80, 0.94, 1.00]),
+            // Luminous inner frost-blue core behind "Hello Nano's World"
+            (0.50, 0.50, 0.24, 0.17, 0.46, [0.86, 0.96, 1.00]),
+        ];
+
+        for y in 0..H {
+            let ny = (y as f32 + 0.5) / H as f32;
+            let ey = smoothstep(0.0, 0.16, ny) * smoothstep(0.0, 0.16, 1.0 - ny);
+            for x in 0..W {
+                let nx = (x as f32 + 0.5) / W as f32;
+                let ex = smoothstep(0.0, 0.10, nx) * smoothstep(0.0, 0.10, 1.0 - nx);
+                let edge_env = ex * ey;
+
+                let mut weight_sum = 0.0f32;
+                let mut r_acc = 0.0f32;
+                let mut g_acc = 0.0f32;
+                let mut b_acc = 0.0f32;
+                let mut remain = 1.0f32;
+
+                for &(cx, cy, rx, ry, w, col) in &LOBES {
+                    let dx = (nx - cx) / rx;
+                    let dy = (ny - cy) / ry;
+                    let d2 = dx * dx + dy * dy;
+                    let g = (-d2 * 1.45).exp() * w;
+                    weight_sum += g;
+                    r_acc += col[0] * g;
+                    g_acc += col[1] * g;
+                    b_acc += col[2] * g;
+                    remain *= 1.0 - g.min(0.95);
+                }
+
+                let alpha = ((1.0 - remain) * 0.82 * edge_env).clamp(0.0, 1.0);
+                let idx = (y * W + x) * 4;
+                if weight_sum > 1e-5 && alpha > 1e-4 {
+                    let inv = 1.0 / weight_sum;
+                    rgba[idx] = ((r_acc * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    rgba[idx + 1] = ((g_acc * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    rgba[idx + 2] = ((b_acc * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    rgba[idx + 3] = (alpha * 255.0).round() as u8;
+                }
+            }
+        }
+        Pixels::from_rgba(W as u32, H as u32, rgba)
+    })
+}
+
+/// Renders one cursive word in `Segoe Script` with preserved ligatures/kerning,
+/// subtle depth shadow for legibility on any wallpaper, and traveling ice-cyan sheen.
 fn build_cursive_word(
     word: &'static str,
     idx: usize,
@@ -57,18 +128,17 @@ fn build_cursive_word(
         (1.0 - dist.clamp(0.0, 1.0)).powi(2)
     };
 
-    let style = TextStyle::new(56.0, 700.0).family(rune::Family::Named("Segoe Script"));
-    let glow_color = Color::p3(0.10, 0.56, 1.0).alpha(if dark { 0.34 } else { 0.20 } * enter);
-    let highlight_color = Color::p3(0.70, 0.94, 1.0).alpha((0.14 + 0.68 * sheen) * enter);
+    let style = TextStyle::new(58.0, 700.0).family(rune::Family::Named("Segoe Script"));
+    let depth_color = Color::p3(0.03, 0.24, 0.68).alpha(if dark { 0.44 } else { 0.28 } * enter);
+    let highlight_color = Color::p3(0.86, 0.97, 1.0).alpha((0.18 + 0.62 * sheen) * enter);
     let main_color = base_color.alpha(enter);
 
-    el().h(94.0)
+    el().h(98.0)
         .pt(y_lift)
         .child(
-            // Core cursive word with layered subtle depth & top ice-cyan specular highlight.
             el().child(
                 el().absolute(0.0, 2.6)
-                    .child(text(word).font(style).color(glow_color)),
+                    .child(text(word).font(style).color(depth_color)),
             )
             .child(text(word).font(style).color(main_color))
             .child(
@@ -78,8 +148,9 @@ fn build_cursive_word(
         )
 }
 
-/// Builds the full-window blue English cursive ("Hello Nano's World") welcome animation view.
-pub(super) fn build_welcome_view(s: &OnboardingState, elapsed: f32) -> El {
+/// Builds the borderless, containerless `Hello Nano's World` welcome splash view.
+pub(super) fn build_welcome_view(s: &OnboardingState) -> El {
+    let elapsed = s.elapsed;
     let w = ONBOARDING_SIZE_DIP.0;
     let h = ONBOARDING_SIZE_DIP.1;
 
@@ -91,14 +162,22 @@ pub(super) fn build_welcome_view(s: &OnboardingState, elapsed: f32) -> El {
     let bg_bloom = if s.reduce_motion {
         1.0
     } else {
-        ease_out_cubic(elapsed / 0.65)
+        ease_out_cubic(elapsed / 0.58)
     };
 
-    let words = [
-        ("Hello", Color::p3(0.20, 0.74, 1.00)),
-        ("Nano's", Color::p3(0.06, 0.54, 1.00)),
-        ("World", Color::p3(0.24, 0.40, 0.98)),
-    ];
+    let words = if s.dark {
+        [
+            ("Hello", Color::p3(0.10, 0.62, 1.00)),
+            ("Nano's", Color::p3(0.04, 0.48, 0.98)),
+            ("World", Color::p3(0.16, 0.38, 0.94)),
+        ]
+    } else {
+        [
+            ("Hello", Color::p3(0.04, 0.48, 0.95)),
+            ("Nano's", Color::p3(0.02, 0.36, 0.90)),
+            ("World", Color::p3(0.12, 0.28, 0.86)),
+        ]
+    };
 
     let mut word_row = row().center_y().gap(18.0);
     for (i, (word, col_c)) in words.into_iter().enumerate() {
@@ -118,14 +197,14 @@ pub(super) fn build_welcome_view(s: &OnboardingState, elapsed: f32) -> El {
     } else {
         ease_in_out((elapsed - 0.04) / 1.12)
     };
-    let phrase_w = 720.0;
+    let phrase_w = 740.0;
     let revealed_phrase = el()
-        .size(phrase_w, 98.0)
+        .size(phrase_w, 102.0)
         .center()
         .child(
-            el().size((phrase_w * write_reveal).max(1.0), 98.0)
+            el().size((phrase_w * write_reveal).max(1.0), 102.0)
                 .clip_x()
-                .child(el().size(phrase_w, 98.0).center().child(word_row)),
+                .child(el().size(phrase_w, 102.0).center().child(word_row)),
         );
 
     // Calligraphic sapphire ribbon sweeps cleanly from left to right underneath the script.
@@ -147,15 +226,6 @@ pub(super) fn build_welcome_view(s: &OnboardingState, elapsed: f32) -> El {
                 ),
         );
 
-    let brand_in = if s.reduce_motion {
-        1.0
-    } else {
-        ease_out_cubic((elapsed - 0.80) / 0.48)
-    };
-    let brand_sub = text("N A N O D O C K")
-        .font(TextStyle::new(12.5, 650.0))
-        .color(Color::p3(0.22, 0.66, 1.0).alpha(0.84 * brand_in));
-
     let sparkle_a = if s.reduce_motion {
         0.85
     } else {
@@ -167,31 +237,14 @@ pub(super) fn build_welcome_view(s: &OnboardingState, elapsed: f32) -> El {
         ease_out_cubic((elapsed - 0.74) / 0.45) * (0.72 + 0.28 * (elapsed * 5.0 + 1.8).sin())
     };
 
-    let mut stage = el()
-        .key("onboarding-welcome-stage")
-        .w_full()
-        .h_full()
-        .opacity(fade_out)
-        .hit()
-        .on_press(|_st: &mut OnboardingState, tx: &mut Tx| {
-            tx.close_window();
-        });
-
-    if !s.reduced {
-        let glow_alpha = if s.dark { 0.26 } else { 0.16 } * bg_bloom;
-        stage = stage.child(
-            el().absolute(w * 0.5 - 240.0, h * 0.5 - 48.0)
-                .size(480.0, 96.0)
-                .radius(48.0)
-                .fill(Color::p3(0.10, 0.56, 1.0).alpha(glow_alpha * 0.16))
-                .box_shadow(Shadow::core_animation(
-                    0.0,
-                    0.0,
-                    104.0,
-                    Color::p3(0.08, 0.54, 1.0).alpha(glow_alpha),
-                )),
-        );
-    }
+    let mist_opacity = if s.reduced { 0.80 } else { 0.94 } * bg_bloom;
+    let mist_backdrop = el()
+        .key("onboarding-welcome-mist")
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .opacity(mist_opacity)
+        .pixels_fit(light_blue_mist_pixels(), SurfaceFit::Fill)
+        .a11y_hidden();
 
     let center_block = col()
         .w_full()
@@ -199,7 +252,7 @@ pub(super) fn build_welcome_view(s: &OnboardingState, elapsed: f32) -> El {
         .center()
         .child(spacer())
         .child(
-            el().size(740.0, 140.0)
+            el().size(760.0, 144.0)
                 .child(
                     col()
                         .w_full()
@@ -210,24 +263,32 @@ pub(super) fn build_welcome_view(s: &OnboardingState, elapsed: f32) -> El {
                         .child(ribbon),
                 )
                 .child(
-                    el().absolute(38.0, 8.0)
+                    el().absolute(42.0, 8.0)
                         .opacity(sparkle_a)
                         .child(icon(&SPARKLE_STAR, 18.0)),
                 )
                 .child(
-                    el().absolute(688.0, 14.0)
+                    el().absolute(704.0, 14.0)
                         .opacity(sparkle_b)
                         .child(icon(&SPARKLE_STAR, 13.0)),
                 )
                 .child(
-                    el().absolute(664.0, 96.0)
+                    el().absolute(676.0, 98.0)
                         .opacity(sparkle_a * 0.8)
                         .child(icon(&SPARKLE_STAR, 10.0)),
                 ),
         )
-        .child(el().h(10.0))
-        .child(brand_sub)
         .child(spacer());
 
-    stage.child(center_block)
+    el().key("onboarding-welcome-stage")
+        .w_full()
+        .h_full()
+        .opacity(fade_out)
+        .hit()
+        .on_press(|st: &mut OnboardingState, tx: &mut Tx| {
+            st.finish_once();
+            tx.close_window();
+        })
+        .child(mist_backdrop)
+        .child(center_block)
 }

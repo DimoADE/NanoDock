@@ -121,6 +121,7 @@ fn collapse_overflow_flyout_now() {
 pub(super) struct NativeTrayShow {
     primary: HWND,
     primary_ex_style: isize,
+    primary_managed_by_guard: bool,
     pub(super) primary_was_visible: bool,
     overflow_orig_ex_style: Option<(HWND, isize)>,
     /// Island host children we showed ourselves (hidden again on drop).
@@ -132,10 +133,12 @@ impl NativeTrayShow {
     pub(super) fn enter() -> Option<Self> {
         let primary = find_explorer_primary_tray_hwnd()?;
         let primary_ex_style = unsafe { GetWindowLongPtrW(primary, GWL_EXSTYLE) };
+        let primary_managed_by_guard = crate::explorer_guard::is_tray_hwnd_cloaked(primary);
         let primary_was_visible = unsafe { IsWindowVisible(primary) }.as_bool();
         let mut ctx = Self {
             primary,
             primary_ex_style,
+            primary_managed_by_guard,
             primary_was_visible,
             overflow_orig_ex_style: None,
             content_bridge_shown: None,
@@ -417,13 +420,28 @@ impl Drop for NativeTrayShow {
             {
                 let _ = ShowWindow(bridge, SW_HIDE);
             }
-            // Hide `Shell_TrayWnd` BEFORE restoring `alpha = 255` so DWM never composites a 1-frame
-            // opaque native taskbar flash, then restore layered alpha and original `GWL_EXSTYLE`.
-            if !self.primary_was_visible {
-                let _ = ShowWindow(self.primary, SW_HIDE);
+            if self.primary_managed_by_guard {
+                if crate::explorer_guard::are_shell_taskbars_hidden() {
+                    if !self.primary_was_visible {
+                        let _ = ShowWindow(self.primary, SW_HIDE);
+                    }
+                    // Keep ExplorerGuard's alpha-0 cloak intact; ExplorerGuard owns orig_ex_style restore.
+                    let _ = SetLayeredWindowAttributes(self.primary, COLORREF(0), 0, LWA_ALPHA);
+                } else {
+                    // Guard was disarmed mid-borrow; never overwrite with stale cloaked ex_style.
+                    let _ = crate::explorer_guard::restore_tray_cloak_or_orphaned(
+                        self.primary.0 as isize,
+                    );
+                }
+            } else {
+                // Hide `Shell_TrayWnd` BEFORE restoring `alpha = 255` so DWM never composites a 1-frame
+                // opaque native taskbar flash, then restore layered alpha and original `GWL_EXSTYLE`.
+                if !self.primary_was_visible {
+                    let _ = ShowWindow(self.primary, SW_HIDE);
+                }
+                let _ = SetLayeredWindowAttributes(self.primary, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongPtrW(self.primary, GWL_EXSTYLE, self.primary_ex_style);
             }
-            let _ = SetLayeredWindowAttributes(self.primary, COLORREF(0), 255, LWA_ALPHA);
-            SetWindowLongPtrW(self.primary, GWL_EXSTYLE, self.primary_ex_style);
         }
     }
 }

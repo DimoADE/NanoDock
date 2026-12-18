@@ -60,6 +60,7 @@ pub use app_discovery::{
     ActivationCallback, CatalogCandidate, DecodedRgbaLogo, MergedAppEntry, activate_application,
     activate_application_async, activate_application_with_args, deduplicate_app_catalog,
     discover_uwp_apps_async, discover_uwp_apps_blocking, extract_uwp_logo_on_mta,
+    extract_uwp_logo_on_mta_with_style,
     extract_uwp_logo_rgba, extract_uwp_logo_rgba_sized, hydrate_uwp_logos_parallel,
     strip_aumid_prefix,
 };

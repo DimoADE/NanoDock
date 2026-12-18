@@ -232,13 +232,21 @@ fn handle_menubar_mouse_down(
                     .handle_menu_session(MenuSessionEvent::PressMenuBarTrigger { trigger: fsm_trig });
                 match action {
                     MenuSessionAction::OpenPopover { .. } => {
-                        handle_menubar_trigger_on_monitor(
-                            trig,
-                            Some(mb_ctx),
-                            ctx.rt,
-                            ctx.pop,
-                            ctx.sp,
-                        );
+                        let just_outside_dismissed = ctx
+                            .pop
+                            .lock()
+                            .is_ok_and(|mut p| p.take_recent_outside_dismiss_for(trig.kind()));
+                        if just_outside_dismissed {
+                            ctx.rt.force_close_menu_session();
+                        } else {
+                            handle_menubar_trigger_on_monitor(
+                                trig,
+                                Some(mb_ctx),
+                                ctx.rt,
+                                ctx.pop,
+                                ctx.sp,
+                            );
+                        }
                     }
                     MenuSessionAction::SwitchPopover { .. } => {
                         switch_menubar_menu_in_place_on_monitor(

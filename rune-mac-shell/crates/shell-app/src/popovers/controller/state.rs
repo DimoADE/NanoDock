@@ -68,6 +68,7 @@ pub struct PopoverController {
     pub(super) pending_show: Option<PendingPopoverShow>,
     pub(super) launcher_hotkey_label: String,
     pub(super) pause_dismiss_guard_override: bool,
+    pub(super) last_outside_menubar_dismiss: Option<(MenuBarTriggerKind, Instant)>,
 }
 
 impl PopoverController {
@@ -120,6 +121,7 @@ impl PopoverController {
             pending_show: None,
             launcher_hotkey_label,
             pause_dismiss_guard_override: false,
+            last_outside_menubar_dismiss: None,
         }
     }
 
@@ -335,6 +337,23 @@ impl PopoverController {
     pub fn set_dismiss_guard_override(&mut self, paused: bool, runtime: &crate::state::ShellRuntime) {
         self.pause_dismiss_guard_override = paused;
         self.sync_dismiss_guard_paused(runtime);
+    }
+
+    /// Records that `OutsideClickDismissGuard` just dismissed an open MenuBar popover via a
+    /// mouse click so a racing `WM_LBUTTONDOWN` on the same MenuBar trigger milliseconds later
+    /// does not immediately re-open it.
+    pub(crate) fn record_outside_menubar_dismiss(&mut self, kind: MenuBarTriggerKind) {
+        self.last_outside_menubar_dismiss = Some((kind, Instant::now()));
+    }
+
+    /// Consumes a recent (`<= 120 ms`) outside-click dismiss for `kind`, returning `true` when an
+    /// arriving `WM_LBUTTONDOWN` on the same MenuBar trigger belongs to that closing click.
+    pub(crate) fn take_recent_outside_dismiss_for(&mut self, kind: MenuBarTriggerKind) -> bool {
+        const OUTSIDE_DISMISS_REOPEN_GUARD_MS: u128 = 120;
+        let Some((prev_kind, at)) = self.last_outside_menubar_dismiss.take() else {
+            return false;
+        };
+        prev_kind == kind && at.elapsed().as_millis() <= OUTSIDE_DISMISS_REOPEN_GUARD_MS
     }
 
     /// Returns `true` when physical screen coordinate `(sx, sy)` falls inside any open popover card.

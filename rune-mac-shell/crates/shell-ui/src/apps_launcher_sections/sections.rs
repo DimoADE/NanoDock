@@ -35,6 +35,7 @@ pub(super) struct LauncherThemeCtx {
     pub(super) dark: bool,
     pub(super) scale: f32,
     pub(super) reduce_transparency: bool,
+    pub(super) icon_tiles: bool,
     pub(super) strings: &'static I18nStrings,
     pub(super) primary: Color,
     pub(super) secondary: Color,
@@ -51,12 +52,17 @@ pub(super) fn reveal_selected_row(state: &AppsLauncherState, tx: &mut Tx) {
 }
 
 impl AppsLauncherItem {
-    pub(crate) fn classic_icon(&self, size: f32, prefix: &str) -> El {
-        launcher_tile_icon(self, size, prefix)
+    pub(crate) fn classic_icon(&self, size: f32, prefix: &str, use_squircle_mask: bool) -> El {
+        launcher_tile_icon(self, size, prefix, use_squircle_mask)
     }
 }
 
-fn launcher_tile_icon(item: &AppsLauncherItem, size_dip: f32, key_prefix: &str) -> El {
+fn launcher_tile_icon(
+    item: &AppsLauncherItem,
+    size_dip: f32,
+    key_prefix: &str,
+    use_squircle_mask: bool,
+) -> El {
     // `apply_squircle_tile` renders the macOS continuous squircle at 88% of its canvas (`r = 0.44`)
     // leaving symmetric shadow headroom around the perimeter. Match fallback monogram tiles to the
     // exact same 88% visual footprint centered inside `size_dip x size_dip` so every tile aligns.
@@ -68,7 +74,7 @@ fn launcher_tile_icon(item: &AppsLauncherItem, size_dip: f32, key_prefix: &str) 
             .size(size_dip, size_dip);
         if item.gpu_icon.generation() > 0 {
             icon_el.squircle_icon(
-                SquircleIconSpec::new(item.gpu_icon.clone()).with_squircle_mask(true),
+                SquircleIconSpec::new(item.gpu_icon.clone()).with_squircle_mask(use_squircle_mask),
             )
         } else {
             icon_el
@@ -284,7 +290,7 @@ pub(super) fn build_recent_section(s: &AppsLauncherState, ctx: &LauncherThemeCtx
             .on_secondary_press(move |state: &mut AppsLauncherState, _pt, _| {
                 state.open_tile_context_menu(app_id_sec.clone(), anchor_x, anchor_y);
             })
-            .child(launcher_tile_icon(item, 38.0, "apps-recent"))
+            .child(launcher_tile_icon(item, 38.0, "apps-recent", ctx.icon_tiles))
             .child(
                 text(if s.hide_labels { "" } else { item.title.as_str() })
                     .truncate()
@@ -413,6 +419,7 @@ fn build_grid_tile(
             item,
             APPS_LAUNCHER_TILE_ICON_SIZE_DIP,
             "apps-grid",
+            ctx.icon_tiles,
         ))
         .child(
             text(if hide_labels { "" } else { item.title.as_str() })

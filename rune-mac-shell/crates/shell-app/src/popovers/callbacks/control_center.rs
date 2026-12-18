@@ -176,8 +176,7 @@ pub(super) fn wire_system_toggle_callbacks(
         let rt = Arc::clone(&rt_desk);
         crate::os_services::thread_pool::submit_mta(move || match set_desktop_icons_visible(target) {
             Ok(now_visible) => {
-                rt.desktop_icons_visible
-                    .store(now_visible, Ordering::Release);
+                rt.persist_desktop_icons_visible_toggle(now_visible);
                 let next_cc = build_control_center_state(&rt);
                 push_control_center_if_changed(&rt, next_cc);
             }

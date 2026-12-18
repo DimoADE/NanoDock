@@ -59,6 +59,8 @@ pub struct AppsLauncherState {
     pub dark: bool,
     pub is_open: bool,
     pub hide_labels: bool,
+    /// Mirrors Dock's icon mask setting (`false` default = native icons, `true` = squircle tile mask).
+    pub icon_tiles: bool,
     pub search_bottom: bool,
     pub allow_folders: bool,
     pub vertical_pages:bool,
@@ -137,6 +139,7 @@ impl AppsLauncherState {
             dark: true,
             is_open: true,
             hide_labels:false,
+            icon_tiles: false,
             search_bottom:false,
             allow_folders:true,
             vertical_pages:false,

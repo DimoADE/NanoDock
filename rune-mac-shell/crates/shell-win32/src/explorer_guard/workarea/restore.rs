@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use super::super::guard::find_all_tray_hwnds;
+use super::super::tray_cloak::{restore_all_cloaked_trays, restore_tray_cloak_or_orphaned};
 use super::super::tray_guard::{
     TRAY_GUARD_RUNNING, TRAY_GUARD_THREAD_ID, WORKAREA_EPOCH, clear_tracked_tray_hwnds,
     find_explorer_primary_tray_hwnd, mark_autohide_settled,
@@ -340,6 +341,7 @@ pub fn emergency_restore_all() {
             restore_single_hwnd(raw);
         }
     }
+    restore_all_cloaked_trays();
 
     // Hand the tray back: every application registered its icon with OUR (now destroyed)
     // `Shell_TrayWnd` proxy, so Explorer's native tray is empty until they re-register. One
@@ -379,8 +381,9 @@ pub fn restore_desktop_environment_now() -> DesktopRestoreReport {
     for raw in find_all_tray_hwnds() {
         let hwnd = HWND(raw as *mut c_void);
         let was_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        let restored_cloak = restore_tray_cloak_or_orphaned(raw);
         restore_single_hwnd(raw);
-        if !was_visible {
+        if !was_visible || restored_cloak {
             report.shown_tray_hwnds += 1;
         }
     }
@@ -415,6 +418,9 @@ pub(in crate::explorer_guard) fn restore_single_hwnd(raw: isize) {
         return;
     }
     let hwnd = HWND(raw as *mut c_void);
+    // Restore pre-cloak opacity and GWL_EXSTYLE BEFORE SW_SHOW so the restored taskbar appears
+    // immediately opaque and interactive (never alpha-0 or click-through).
+    let _ = restore_tray_cloak_or_orphaned(raw);
     unsafe {
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOW);

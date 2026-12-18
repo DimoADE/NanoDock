@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 #[path = "settings_archive_prompt.rs"]
 mod archive_prompt;
+#[path = "settings_components.rs"]
+mod components;
 #[path = "settings_nav.rs"]
 mod nav;
 #[path = "settings_search.rs"]
@@ -37,8 +39,9 @@ pub const PAGE_SEARCH_INDEX: usize = 26;
 pub const PAGE_ARCHIVE_GENERAL: usize = 27;
 pub const PAGE_ARCHIVE_ASSOCIATION: usize = 28;
 pub const PAGE_APPMGR_GENERAL: usize = 29;
+pub const PAGE_COMPONENTS: usize = 30;
 // Keep the original scene and deep-link indices stable.
-pub const PAGES: [Label; 30] = [
+pub const PAGES: [Label; 31] = [
     General,
     Common,
     Common,
@@ -69,6 +72,7 @@ pub const PAGES: [Label; 30] = [
     ArchiveGeneral,
     ArchiveAssociation,
     AppMgrGeneral,
+    Components,
 ];
 
 fn parent(page: usize) -> Option<usize> {
@@ -102,6 +106,8 @@ pub enum Change {
     RemoveMonitorRule(String),
     ArchiveEnableAndReplace,
     ArchiveDismissRecommendation,
+    SaveComponents(crate::onboarding::OnboardingSelection),
+    DismissFirstRunSetup,
     Command(Label),
 }
 
@@ -172,6 +178,8 @@ pub struct SettingsData {
     pub tiled_sidebar: bool,
     pub dark: bool,
     pub reduce_transparency: bool,
+    pub components: crate::onboarding::OnboardingSelection,
+    pub onboarding_completed: bool,
     pub pages: [Vec<(Label, Control)>; PAGES.len()],
 }
 
@@ -192,9 +200,28 @@ pub struct SettingsState {
     pub recording_shortcut: Option<usize>,
     pub on_recording_changed: Option<Arc<dyn Fn(Option<usize>) + Send + Sync>>,
     pub archive_recommend_prompt: Option<ArchiveRecommendPrompt>,
+    pub component_draft: crate::onboarding::OnboardingSelection,
+    pub first_run_setup_locked: bool,
+    pub lock_notice: Option<String>,
+    pub components_saved_feedback: bool,
 }
 
 impl SettingsState {
+    pub fn enter_first_run_components(&mut self) {
+        self.page = PAGE_COMPONENTS;
+        self.first_run_setup_locked = true;
+        self.component_draft = crate::onboarding::OnboardingSelection::all_enabled();
+        self.lock_notice = None;
+        self.components_saved_feedback = false;
+        self.query = rune::TextEdit::default();
+        self.search_target = None;
+        self.confirming = None;
+        self.open_list = None;
+        self.sliding = None;
+        self.error = None;
+        self.archive_recommend_prompt = None;
+    }
+
     pub fn set_recording_shortcut(&mut self, action: Option<usize>) {
         if self.recording_shortcut != action {
             self.recording_shortcut = action;
@@ -212,7 +239,12 @@ impl SettingsState {
         }
     }
 
-    fn navigate(&mut self, page: usize) {
+    pub fn navigate(&mut self, page: usize) {
+        if self.first_run_setup_locked && page != PAGE_COMPONENTS {
+            self.lock_notice = Some(components::locked_prompt_text(self.data.locale).to_owned());
+            self.page = PAGE_COMPONENTS;
+            return;
+        }
         self.cancel_preview();
         self.set_recording_shortcut(None);
         self.page = page;
@@ -221,6 +253,10 @@ impl SettingsState {
         self.open_list = None;
         self.sliding = None;
         self.error = None;
+        self.lock_notice = None;
+        if page == PAGE_COMPONENTS {
+            self.components_saved_feedback = false;
+        }
     }
 
     fn send(&mut self, change: Change) {
@@ -714,18 +750,13 @@ impl SettingsState {
     }
 }
 
-pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
-    cx.zoom(crate::tokens::shell_scale() as f32);
+fn build_standard_page_content(
+    s: &SettingsState,
+    page: usize,
+    theme: &MacTheme,
+    layer: &mut Vec<El>,
+) -> El {
     let locale = s.data.locale;
-    let theme = MacTheme {
-        dark: s.data.dark,
-        dpi_scale: cx.env().scale,
-        reduce_transparency: s.data.reduce_transparency,
-        ..Default::default()
-    };
-    let page = s.page.min(PAGES.len() - 1);
-    let mut layer = Vec::new();
-    let title = search::page_name(page, locale);
     let mut viewport = col()
         .key(format!("settings-page-{page}"))
         .w_full()
@@ -758,7 +789,7 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                     .key("settings-parent")
                     .on_press(move |s: &mut SettingsState| s.navigate(up)),
                 )
-                .build(&theme),
+                .build(theme),
         );
     }
     if let Some(error) = &s.error {
@@ -766,7 +797,7 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             MacGroupedForm::new()
                 .key("settings-error")
                 .row(MacFormRow::new(Failed.text(locale)).subtitle(error.clone()))
-                .build(&theme),
+                .build(theme),
         );
     }
     let mut form = MacGroupedForm::new().key(format!("settings-form-{page}"));
@@ -774,14 +805,14 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     for (i, (label, control)) in s.data.pages[page].iter().enumerate() {
         if matches!(control, Control::Section) {
             if filled {
-                content = content.child(form.build(&theme));
+                content = content.child(form.build(theme));
             }
             form = MacGroupedForm::new()
                 .key(format!("settings-group-{page}-{label:?}"))
                 .header(label.text(locale));
             filled = false;
         } else {
-            let mut row = s.form_row(*label, control, &theme, i, &mut layer);
+            let mut row = s.form_row(*label, control, theme, i, layer);
             if s.search_target == Some((page, i)) {
                 row = row.leading(rune::el().size(4., 18.).radius(2.).fill(theme.accent_color()));
             }
@@ -790,16 +821,40 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         }
     }
     if filled {
-        content = content.child(form.build(&theme));
+        content = content.child(form.build(theme));
     }
+    viewport.child(content)
+}
+
+pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
+    cx.zoom(crate::tokens::shell_scale() as f32);
+    let locale = s.data.locale;
+    let theme = MacTheme {
+        dark: s.data.dark,
+        dpi_scale: cx.env().scale,
+        reduce_transparency: s.data.reduce_transparency,
+        ..Default::default()
+    };
+    let page = if s.first_run_setup_locked {
+        PAGE_COMPONENTS
+    } else {
+        s.page.min(PAGES.len() - 1)
+    };
+    let mut layer = Vec::new();
+    let title = search::page_name(page, locale);
+    let main_content = if page == PAGE_COMPONENTS {
+        components::build_components_content(s, &theme)
+    } else {
+        build_standard_page_content(s, page, &theme, &mut layer)
+    };
     let chrome = MacWindowChrome::new(WindowChromeConfig::UnifiedToolbar)
         .key("settings-window")
         .title(title)
         .shadow_headroom(Some(0.))
         .hide_traffic_lights(true)
         .toolbar(MacToolbar::new().trailing_inset(crate::win_controls::WIN_CTRL_GROUP_W_DIP))
-        .sidebar(navigation(s, &theme).h_full().min_h(0.))
-        .content(viewport.child(content))
+        .sidebar(nav::navigation(s, &theme).h_full().min_h(0.))
+        .content(main_content)
         .build(&theme);
     let win_controls = crate::win_controls::pin_top_right_controls(
         "settings-win-controls-top-right",
@@ -816,11 +871,18 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             |s: &mut SettingsState, tx: &mut Tx| {
                 s.cancel_preview();
                 s.set_recording_shortcut(None);
+                if s.first_run_setup_locked {
+                    s.first_run_setup_locked = false;
+                    s.lock_notice = None;
+                    s.send(Change::DismissFirstRunSetup);
+                }
                 tx.close_window();
             },
         ),
     );
-    if let Some(modal) = archive_prompt::build_overlay(s, &theme) {
+    if !s.first_run_setup_locked
+        && let Some(modal) = archive_prompt::build_overlay(s, &theme)
+    {
         layer.push(modal);
     }
     window_frame_with_controls(chrome, win_controls, layer, &theme)
@@ -872,101 +934,6 @@ pub(crate) fn window_frame_with_controls(
         .child(window_outline(theme))
 }
 
-fn navigation(s: &SettingsState, theme: &MacTheme) -> El {
-    use macos_kit::chrome::sidebar::{
-        SIDEBAR_SEARCH_BOTTOM_GAP_DIP, SIDEBAR_SEARCH_HEIGHT_DIP, SIDEBAR_SEARCH_MARGIN_X_DIP,
-    };
-    use macos_kit::tokens::glass::SCROLL_EDGE_SOFT_FEATHER_DIP;
-    use macos_optical::{MacosOpticalElExt, ProgressiveBlurSpec};
-    use rune::{Live, ScrollFade, el};
-
-    const SEARCH_TOP_Y: f32 = 12.;
-    const HEADER: f32 = SEARCH_TOP_Y + SIDEBAR_SEARCH_HEIGHT_DIP;
-    const LIST_TOP: f32 = HEADER + SIDEBAR_SEARCH_BOTTOM_GAP_DIP;
-    let list = col()
-        .key("settings-sidebar-list")
-        .role("list")
-        .focus_group()
-        .w_full()
-        .px(14.)
-        .pt(LIST_TOP)
-        .pb(10.);
-    let list = if s.query.text.trim().is_empty() {
-        navigation_sections(s, list, theme)
-    } else {
-        search::results(s, list, theme)
-    };
-    // Only the rows fade. Keep the window controls clear and the search field sharp.
-    let stops = if theme.reduce_transparency {
-        [(0.72, 0.), (0.82, 0.04), (0.90, 0.62)]
-    } else {
-        [(0.30, 0.), (0.70, 0.18), (0.86, 0.56)]
-    };
-    let fade = ScrollFade::strength(LIST_TOP)
-        .stops(&stops)
-        .with_end(ScrollFade::feather(SCROLL_EDGE_SOFT_FEATHER_DIP));
-    let mut scroll = col()
-        .key("settings-sidebar-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.)
-        .scroll(ScrollSpec::default())
-        .scroll_margin(LIST_TOP)
-        .scroll_fade(fade)
-        .child(list);
-    // The entire fixed header owns pointer presses, including the margins around the input.
-    let header = col()
-        .key("settings-sidebar-header")
-        .absolute(0., 0.)
-        .w_full()
-        .h(LIST_TOP)
-        .pt(SEARCH_TOP_Y)
-        .px(SIDEBAR_SEARCH_MARGIN_X_DIP)
-        .window_drag()
-        .wheel_passes_below()
-        .child(search::field(s, theme).no_window_drag());
-    let mut panel = el()
-        .key("settings-sidebar-panel")
-        .w_full()
-        .h_full()
-        .min_h(0.)
-        .fill(theme.window_bg());
-    if !theme.reduce_transparency {
-        // Sample only behind the header. A SCREEN glow here would tint the empty space.
-        let opacity = Live::new(0.);
-        let blur = el()
-            .pin(Some(10.), Some(0.), Some(10.), None)
-            .h(LIST_TOP)
-            .live_opacity(&opacity)
-            .progressive_blur(ProgressiveBlurSpec {
-                axis_end_frac: [0.5, 0.3],
-                end_sigma: 7.,
-                screen_alpha: 0.,
-                ..Default::default()
-            })
-            .a11y_hidden();
-        scroll = scroll.on_scroll_offset(move |pos| {
-            opacity.snap((pos.offset[1] / SIDEBAR_SEARCH_BOTTOM_GAP_DIP).clamp(0., 1.));
-        });
-        panel = panel.child(scroll).child(blur);
-    } else {
-        panel = panel.child(scroll);
-    }
-    let panel = panel.child(header);
-    let sidebar = el().key("settings-sidebar").w(216.);
-    if s.data.tiled_sidebar {
-        return sidebar.child(crate::win_controls::settings_tiled_sidebar_surface(
-            panel, theme, true,
-        ));
-    }
-    let island = crate::win_controls::settings_floating_sidebar_surface(panel, theme, 14.);
-    sidebar.padding(8.).child(island)
-}
-
-fn navigation_sections(s: &SettingsState, list: El, theme: &MacTheme) -> El {
-    nav::navigation_sections(s, list, theme)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,7 +951,7 @@ mod tests {
 
     #[test]
     fn nanoshot_pages_preserve_existing_indices_and_support_choice_owned() {
-        assert_eq!(PAGES.len(), 30);
+        assert_eq!(PAGES.len(), 31);
         assert_eq!(PAGES[0], Label::General);
         assert_eq!(PAGES[17], Label::Shortcuts);
         assert_eq!(PAGES[18], Label::FilesGeneral);
@@ -997,6 +964,7 @@ mod tests {
         assert_eq!(PAGES[PAGE_ARCHIVE_GENERAL], Label::ArchiveGeneral);
         assert_eq!(PAGES[PAGE_ARCHIVE_ASSOCIATION], Label::ArchiveAssociation);
         assert_eq!(PAGES[PAGE_APPMGR_GENERAL], Label::AppMgrGeneral);
+        assert_eq!(PAGES[PAGE_COMPONENTS], Label::Components);
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&events);

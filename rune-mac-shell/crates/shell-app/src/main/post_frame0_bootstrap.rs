@@ -290,7 +290,13 @@ fn start_cycle_and_winx_hotkeys(ctx: &BootstrapContext, services_arc: &Arc<Mutex
 }
 
 fn start_recycle_workarea_and_wallpaper(ctx: &BootstrapContext) {
-    // 1c. Low-priority asynchronous `SHQueryRecycleBinW` (updates Dock Trash silently)
+    // 1c. Enforce `hide_desktop` right after Frame 0 in case Explorer finished initializing
+    //     or a previous replacing instance restored desktop icons during startup handoff.
+    if !ctx.stop_boot.load(Ordering::Acquire) {
+        ctx.rt_boot.enforce_desktop_icons_preference();
+    }
+
+    // 1c-2. Low-priority asynchronous `SHQueryRecycleBinW` (updates Dock Trash silently)
     if !ctx.stop_boot.load(Ordering::Acquire) {
         let rt_rb = Arc::clone(&ctx.rt_boot);
         query_recycle_bin_async(move |status| {

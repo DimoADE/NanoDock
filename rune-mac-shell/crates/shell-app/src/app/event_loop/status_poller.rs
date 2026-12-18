@@ -27,8 +27,8 @@ pub(crate) fn spawn_status_and_media_poller(
         .name("shell-app-status-ticker".into())
         .spawn(move || {
             let _com = ComGuard::init_mta();
-            // Sync desktop icon visibility off the Frame-0 critical path immediately on startup.
-            runtime.sync_desktop_icons_visible_from_os();
+            // Enforce `hide_desktop` (or sync OS visibility) immediately off Frame 0.
+            runtime.enforce_desktop_icons_preference();
 
             let mut last_clock_sig: Option<(UiLocale, String)> = None;
             let mut tick_count: u64 = 0;
@@ -41,6 +41,11 @@ pub(crate) fn spawn_status_and_media_poller(
                     runtime.refresh_brightness_only();
                 } else if tick_count == 2 {
                     runtime.warm_about_pc_cache();
+                }
+                if tick_count <= 10
+                    || (tick_count.is_multiple_of(5) && runtime.should_hide_desktop_icons())
+                {
+                    runtime.enforce_desktop_icons_preference();
                 }
                 if tick_count.is_multiple_of(5) {
                     sync_desktop_apps(&runtime, &mut desktop_stamps);

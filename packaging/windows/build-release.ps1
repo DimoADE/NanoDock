@@ -235,24 +235,6 @@ foreach ($doc in @("README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE")) {
     Copy-Item -Path $docSrc -Destination $stageDir -Force
 }
 
-$onboardingAssetDir = Join-Path $stageDir "assets\onboarding"
-New-Item -ItemType Directory -Force -Path $onboardingAssetDir | Out-Null
-$srcImagesDir = Join-Path $RepoRoot "src\images"
-foreach ($imgName in @(
-    "demo-dock-menubar.webp",
-    "demo-launchpad.webp",
-    "NanoShot_20261218_171332.png",
-    "all.png",
-    "NanoShot.png",
-    "NanoArchive.png",
-    "NanoAppManager.png"
-)) {
-    $imgSrc = Join-Path $srcImagesDir $imgName
-    if (Test-Path $imgSrc) {
-        Copy-Item -Path $imgSrc -Destination $onboardingAssetDir -Force
-    }
-}
-
 $versionedZip = Join-Path $absOutputDir "NanoDock-$safeLabel-x64-portable.zip"
 $latestZip = Join-Path $absOutputDir "NanoDock-x64-portable.zip"
 Compress-Archive -Path "$stageDir\*" -DestinationPath $versionedZip -CompressionLevel Optimal

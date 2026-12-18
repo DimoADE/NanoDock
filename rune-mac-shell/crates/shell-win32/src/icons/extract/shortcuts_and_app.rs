@@ -470,6 +470,18 @@ pub fn extract_icon_for_shortcut(
     ))
 }
 
+/// Native-icon variant of [`extract_icon_for_shortcut`] that preserves pure transparency without
+/// adding a silver-mist squircle backing plate behind legacy small (`<= 64px`) icons.
+pub fn extract_icon_for_shortcut_native(
+    icon_path: Option<&Path>,
+    launch_path: Option<&Path>,
+    size: u32,
+) -> Result<IconRgba> {
+    super::super::normalize::with_native_icon_normalization(|| {
+        extract_icon_for_shortcut(icon_path, launch_path, size)
+    })
+}
+
 /// Extracts the best available High-DPI (`256x256`) icon for a [`DockAppEntry`], enforcing:
 /// 1. Explicit `app_id` / window `PKEY_AppUserModel_ID` (`SHGetPropertyStoreForWindow`) UWP/MSIX
 ///    `altform-unplated` MRT assets & `shell:AppsFolder\<AUMID>`

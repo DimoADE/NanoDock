@@ -139,6 +139,11 @@ impl LauncherIconLru {
         );
     }
 
+    pub(in crate::state) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
     #[cfg(test)]
     pub(in crate::state) fn len(&self) -> usize {
         self.entries.len()

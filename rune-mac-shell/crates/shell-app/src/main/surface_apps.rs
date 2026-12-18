@@ -240,6 +240,10 @@ fn prepare_initial_dock_state(
     let prefs=&initial_settings.preferences;
     shell_ui::tokens::configure_spacing(prefs.spacing,prefs.tray_spacing,prefs.dock_offset);
     *icon_store.dock_style.lock().unwrap_or_else(|e|e.into_inner())=(initial_settings.preferences.dark_tiles,initial_settings.preferences.mac_icons);
+    icon_store.set_launcher_tile_style(
+        initial_settings.icon_tiles,
+        initial_settings.preferences.dark_tiles,
+    );
     if !is_headless {
         let _ = sync_apps_launcher_pin(
             &mut pin_store,
@@ -688,6 +692,7 @@ fn create_and_bind_runtime(
     ));
     runtime.set_enforce_menubar_workarea(launch_cfg.enforce_menubar_workarea);
     runtime.set_hide_native_taskbars(launch_cfg.want_hide_taskbar);
+    runtime.set_cli_hide_desktop_icons(launch_cfg.cli_hide_desktop_icons);
     let cfg=runtime.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().clone();
     runtime.apply_surface_preferences(&cfg);
 

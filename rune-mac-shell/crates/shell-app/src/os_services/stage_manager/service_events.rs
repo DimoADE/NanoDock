@@ -20,8 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::bus::{BusEvent, rect_phys_to_dip};
 use super::cloak::{
     FlightHandoffPolicy, cloak_window_zero_flicker, pre_warm_incoming_iconic_window,
-    pre_warm_non_prewarmable_window_under_flight, reveal_incoming_group_atomically,
-    self_heal_cloaked_window_before_remove,
+    reveal_incoming_group_atomically, self_heal_cloaked_window_before_remove,
 };
 use super::drag_freeze::{
     handle_move_size_end, handle_move_size_start, should_defer_cloak_purge_during_drag,
@@ -587,7 +586,6 @@ fn execute_begin_flight(
 
     let mut policies = HashMap::new();
     for &h in incoming_hwnds {
-        st.wgc.unfreeze_thumbnail(h);
         let p = pre_warm_incoming_iconic_window(h, &mut st.cloaks, st.wal.as_ref());
         policies.insert(h, p);
     }
@@ -795,12 +793,8 @@ pub(super) fn process_flight_arrivals(
     let FlightTickOutput {
         arrived_in_by_mon,
         arrived_out,
-        early_prewarm_hwnds,
         monitors_with_arrived_out,
     } = tick_out;
-    for h in early_prewarm_hwnds {
-        pre_warm_non_prewarmable_window_under_flight(h, &st.cloaks);
-    }
     let now_ms = now_epoch_ms();
     for (mon, in_hwnds) in arrived_in_by_mon {
         if !in_hwnds.is_empty() {

@@ -13,6 +13,7 @@ use windows::core::{BOOL, PCWSTR, w};
 
 use crate::{Result, utf16_slice_to_string};
 
+use super::tray_cloak::restore_all_cloaked_trays;
 use super::tray_guard::{
     TaskbarKeepHiddenGuard, clear_tracked_tray_hwnds, hide_tray_window_async,
     is_explorer_exe_hwnd, is_own_process_hwnd, is_tray_window_class, is_valid_explorer_tray_hwnd,
@@ -125,7 +126,7 @@ impl ExplorerGuard {
             && let Some(listview) = find_desktop_listview_hwnd()
         {
             let mut inner = guard.inner.lock().unwrap_or_else(|e| e.into_inner());
-            hide_and_track(listview, &mut inner.hidden_hwnds);
+            hide_desktop_listview_and_track(listview, &mut inner.hidden_hwnds);
         }
 
         Ok(guard)
@@ -243,6 +244,7 @@ impl ExplorerGuard {
         for raw in tray_extras {
             restore_single_hwnd(raw);
         }
+        restore_all_cloaked_trays();
 
         if enable_autohide && !crate::tray::has_active_tray_proxy() {
             crate::tray::broadcast_taskbar_created();
@@ -327,6 +329,7 @@ impl ExplorerGuard {
             for raw in tray_extras {
                 restore_single_hwnd(raw);
             }
+            restore_all_cloaked_trays();
         }
 
         // Tray hand-back on the normal exit path: once no `Shell_TrayWnd` proxy remains, the
@@ -418,6 +421,15 @@ fn hide_and_track(raw: isize, local: &mut Vec<isize>) {
     local.push(raw);
     let hwnd = HWND(raw as *mut c_void);
     hide_tray_window_async(hwnd);
+}
+
+fn hide_desktop_listview_and_track(raw: isize, local: &mut Vec<isize>) {
+    if raw == 0 || local.contains(&raw) {
+        return;
+    }
+    register_hidden_hwnd(raw);
+    local.push(raw);
+    let _ = crate::controls::set_desktop_icons_visible(false);
 }
 
 /// Pure offline descriptor of a discovered top-level window for multi-monitor Explorer tray
@@ -652,15 +664,36 @@ pub fn capture_desktop_wallpaper_bgra(target_w: u32, target_h: u32) -> Option<Ve
     Some(bgra)
 }
 
-/// Locates the desktop icon `SysListView32` window (`Progman -> SHELLDLL_DefView -> SysListView32`,
-/// falling back to enumerating top-level `WorkerW -> SHELLDLL_DefView -> SysListView32`).
+/// Locates the desktop icon `SysListView32` window:
+/// 1. Direct `Progman -> SHELLDLL_DefView -> SysListView32`
+/// 2. Child `Progman -> WorkerW -> SHELLDLL_DefView -> SysListView32` (Win11 24H2+ / live wallpaper)
+/// 3. Top-level `WorkerW -> SHELLDLL_DefView -> SysListView32` (classic Win10/11 layout)
 pub fn find_desktop_listview_hwnd() -> Option<isize> {
     unsafe {
         if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null())
             && !progman.0.is_null()
-            && let Some(lv) = find_defview_listview(progman)
         {
-            return Some(lv);
+            if let Some(lv) = find_defview_listview(progman) {
+                return Some(lv);
+            }
+            // Win11 24H2+ / live wallpaper tools can host `SHELLDLL_DefView` inside a child `WorkerW`.
+            let mut child_worker = HWND::default();
+            loop {
+                let next = FindWindowExW(
+                    Some(progman),
+                    (!child_worker.0.is_null()).then_some(child_worker),
+                    w!("WorkerW"),
+                    PCWSTR::null(),
+                );
+                let Ok(w) = next else { break };
+                if w.0.is_null() {
+                    break;
+                }
+                if let Some(lv) = find_defview_listview(w) {
+                    return Some(lv);
+                }
+                child_worker = w;
+            }
         }
 
         let mut found: isize = 0;

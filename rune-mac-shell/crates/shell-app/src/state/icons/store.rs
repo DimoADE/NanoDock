@@ -1,6 +1,7 @@
 //! `UiIconStore` struct definition, constructors, invalidation, and fallback accessors.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -50,6 +51,10 @@ pub(super) struct CachedSpecialIcon {
 pub struct UiIconStore {
     pub tray_launchers: Mutex<Vec<(String,Pixels)>>,
     pub dock_style: std::sync::Mutex<(bool,bool)>,
+    /// Launchpad icon mask style `(icon_tiles, dark_tiles)`, synced with Dock's icon mask setting
+    /// (`(false, false)` default = native icons without squircle mask).
+    pub(super) launcher_tile_style: Mutex<(bool, bool)>,
+    launcher_icon_epoch: AtomicU64,
     async_loader: Mutex<Option<Arc<AsyncDockIconLoader>>>,
     pub(in crate::state) dock_pixels: Mutex<HashMap<String, CachedDockIcon>>,
     pub(super) pending_overflow: Mutex<HashMap<String, CachedDockIcon>>,
@@ -71,6 +76,8 @@ impl Default for UiIconStore {
         Self {
             tray_launchers:Mutex::new(Vec::new()),
             dock_style:std::sync::Mutex::new((false,true)),
+            launcher_tile_style: Mutex::new((false, false)),
+            launcher_icon_epoch: AtomicU64::new(0),
             async_loader: Mutex::new(None),
             dock_pixels: Mutex::new(HashMap::new()),
             dock_icon_retry: Mutex::new(HashMap::new()),
@@ -141,6 +148,54 @@ impl UiIconStore {
         if let Some(loader) = self.async_loader() {
             loader.clear_in_flight();
         }
+    }
+
+    /// Returns the active Launchpad icon mask style `(icon_tiles, dark_tiles)`.
+    #[inline]
+    pub fn launcher_tile_style(&self) -> (bool, bool) {
+        *self
+            .launcher_tile_style
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Monotonic generation bumped whenever Launchpad icon caches are invalidated due to a Dock
+    /// icon mask change (`原生图标` / `亮色背景` / `暗色背景`).
+    #[inline]
+    pub fn launcher_icon_epoch(&self) -> u64 {
+        self.launcher_icon_epoch.load(Ordering::Acquire)
+    }
+
+    /// Updates Launchpad's `(icon_tiles, dark_tiles)` mask style, clearing cached Launchpad icons
+    /// and bumping [`Self::launcher_icon_epoch`] whenever the effective style changes.
+    pub fn set_launcher_tile_style(&self, icon_tiles: bool, dark_tiles: bool) -> bool {
+        let next = (icon_tiles, icon_tiles && dark_tiles);
+        let changed = {
+            let mut guard = self
+                .launcher_tile_style
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == next {
+                false
+            } else {
+                *guard = next;
+                true
+            }
+        };
+        if changed {
+            self.invalidate_all_launcher_icons();
+        }
+        changed
+    }
+
+    /// Clears all in-memory Launchpad icon mip caches and bumps the invalidation epoch so open or
+    /// warm Launchpad sessions reload icons cleanly under the updated Dock icon mask style.
+    pub fn invalidate_all_launcher_icons(&self) {
+        self.launcher_icons
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.launcher_icon_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns `true` if `app_id` currently has a cached Dock slot marked as `Failed`.

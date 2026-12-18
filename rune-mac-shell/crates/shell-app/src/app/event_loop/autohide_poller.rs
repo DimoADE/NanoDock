@@ -253,7 +253,7 @@ fn tick_hot_corners(
 ) {
     use shell_win32::dock_store::HotCornerAction;
     use shell_ui::MenuBarPopoverTrigger;
-    use crate::popovers::{PopoverMonitorContext, handle_menubar_trigger_on_monitor};
+    use crate::popovers::{PopoverMonitorContext, toggle_menubar_trigger_settled_on_monitor};
 
     let actions = svc.runtime.hot_corners();
     if actions == [HotCornerAction::Off; 4] {
@@ -312,7 +312,7 @@ fn tick_hot_corners(
                 } else {
                     MenuBarPopoverTrigger::Clock { anchor_x_dip }
                 };
-                handle_menubar_trigger_on_monitor(trigger, Some(ctx), &rt, &popovers, &spotlight);
+                toggle_menubar_trigger_settled_on_monitor(trigger, ctx, &rt, &popovers, &spotlight);
             }
         }
         false

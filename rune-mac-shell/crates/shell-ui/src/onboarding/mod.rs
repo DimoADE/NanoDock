@@ -1,14 +1,12 @@
-//! First-launch component onboarding wizard (`NanoDock Setup`): lets new users pick which
-//! NanoDock ecosystem components to enable with real product screenshots/recordings from
-//! `src/images`, followed by an animated blue artistic-typography welcome splash.
+//! Borderless first-launch welcome splash (`Hello Nano's World`) and shared 7-component
+//! selection model used by the Settings "组件管理" page.
 
 mod model;
 mod view;
 mod welcome;
 
 pub use model::{
-    ONBOARDING_SIZE_DIP, OnboardingCompleteCallback, OnboardingComponent, OnboardingPhase,
-    OnboardingPreviewFrame, OnboardingSelection, OnboardingState, WELCOME_DURATION_SECS,
-    onboarding_poll,
+    ONBOARDING_SIZE_DIP, OnboardingComponent, OnboardingSelection, OnboardingState,
+    WELCOME_DURATION_SECS, WelcomeFinishCallback, onboarding_poll,
 };
 pub use view::onboarding_view;

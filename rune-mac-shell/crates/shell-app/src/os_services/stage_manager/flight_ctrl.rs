@@ -23,22 +23,19 @@ pub(super) struct CustomCardFlightSpec {
     pub(super) badges: Vec<StageBadgeLayout>,
 }
 
-/// Maximum hold window after flight arrival for non-prewarmable (ULW / elevated UIPI / GPUI /
-/// Chromium / WinUI3) windows before releasing the flight cover if WGC has not yet emitted a
-/// fresh post-restore frame. Combined with earlier pre-warming (`0.55`), this gives slow-repaint
-/// windows generous cover without exceeding the tight 80ms post-landing responsiveness budget.
+/// Maximum hold window after flight arrival for non-prewarmable or minimized (`IsIconic`) windows
+/// before releasing the 1:1 landed flight cover if WGC has not yet emitted a fresh post-restore
+/// frame. Incoming windows are never restored mid-flight so no static/live frame can bleed through
+/// at the destination before the 3D card lands; post-landing cover releases immediately on the
+/// first fresh WGC frame or at most `80 ms`.
 pub const NON_PREWARMABLE_HOLD_MAX_MS: u64 = 80;
-const NON_PREWARMABLE_HOLD_MAX_FRAMES: u8 = 6;
-/// Normalized incoming flight progress (`0.55`) at which `NonPrewarmableHold180ms` windows begin
-/// background `SW_SHOWNOACTIVATE` / `SW_SHOWMAXIMIZED` pre-warming underneath the flight canvas.
-pub const EARLY_PREWARM_PROGRESS_THRESHOLD: f32 = 0.55;
+const NON_PREWARMABLE_HOLD_MAX_FRAMES: u8 = 12;
 
 /// Pure per-tick outputs produced by [`ActiveFlightController::tick`].
 #[derive(Default)]
 pub(super) struct FlightTickOutput {
     pub(super) arrived_in_by_mon: Vec<(String, Vec<isize>)>,
     pub(super) arrived_out: Vec<isize>,
-    pub(super) early_prewarm_hwnds: Vec<isize>,
     pub(super) monitors_with_arrived_out: Vec<String>,
 }
 
@@ -65,7 +62,6 @@ pub(super) struct ActiveFlightWindow {
     pub(super) has_thumbnail: bool,
     pub(super) badges: Vec<StageBadgeLayout>,
     pub(super) finished_committed: bool,
-    pub(super) early_prewarmed: bool,
     pub(super) landed_at: Option<Instant>,
     pub(super) hold_until: Option<Instant>,
 }
@@ -172,7 +168,6 @@ impl ActiveFlightController {
                     existing.has_thumbnail = true;
                 }
                 existing.finished_committed = false;
-                existing.early_prewarmed = false;
                 existing.landed_at = None;
                 existing.hold_until = None;
                 let sp = Spring1D::flight_for_preset(
@@ -219,7 +214,6 @@ impl ActiveFlightController {
                 has_thumbnail,
                 badges: card_badges,
                 finished_committed: false,
-                early_prewarmed: false,
                 landed_at: None,
                 hold_until: None,
             });
@@ -235,7 +229,6 @@ impl ActiveFlightController {
     ) -> FlightTickOutput {
         let mut arrived_in_by_mon: HashMap<String, Vec<isize>> = HashMap::new();
         let mut arrived_out = Vec::new();
-        let mut early_prewarm_hwnds = Vec::new();
         let mut monitors_with_arrived_out: HashSet<String> = HashSet::new();
 
         for f in &self.flights {
@@ -266,16 +259,6 @@ impl ActiveFlightController {
             {
                 f.spring.snap(f.spring.target);
                 moving = false;
-            }
-            if !f.finished_committed
-                && f.is_incoming
-                && !f.early_prewarmed
-                && f.policy == FlightHandoffPolicy::NonPrewarmableHold180ms
-                && (reduce_motion || f.spring.value >= EARLY_PREWARM_PROGRESS_THRESHOLD)
-            {
-                f.early_prewarmed = true;
-                early_prewarm_hwnds.push(f.hwnd);
-                early_prewarm_hwnds.extend_from_slice(&f.companion_hwnds);
             }
             if !f.finished_committed {
                 if f.is_incoming {
@@ -322,9 +305,9 @@ impl ActiveFlightController {
                 f.finished_committed = true;
                 f.landed_at = Some(now);
                 if f.policy == FlightHandoffPolicy::NonPrewarmableHold180ms && !reduce_motion {
-                    let hold_frames = if f.early_prewarmed { 4 } else { NON_PREWARMABLE_HOLD_MAX_FRAMES };
                     f.hold_until = Some(now + Duration::from_millis(NON_PREWARMABLE_HOLD_MAX_MS));
-                    self.hold_frames_after_commit.insert(f.hwnd, hold_frames);
+                    self.hold_frames_after_commit
+                        .insert(f.hwnd, NON_PREWARMABLE_HOLD_MAX_FRAMES);
                 } else {
                     // Hold 2 compositor ticks after uncloak so DWM latches the restored window
                     // before the opaque flight cover detaches (eliminating handoff flicker).
@@ -354,7 +337,6 @@ impl ActiveFlightController {
         FlightTickOutput {
             arrived_in_by_mon: arrived_in_by_mon.into_iter().collect(),
             arrived_out,
-            early_prewarm_hwnds,
             monitors_with_arrived_out: monitors_with_arrived_out.into_iter().collect(),
         }
     }

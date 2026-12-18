@@ -309,25 +309,27 @@ fn native_virtual_rows_scroll_deep_without_blanking_and_trigger_lazy_load() {
     let load_more_hits = Arc::new(AtomicUsize::new(0));
     let hydrate_calls = Arc::new(AtomicUsize::new(0));
 
-    let mut state = NanoSearchState::default();
-    state.total_matched = 2_000;
-    state.rows = (0..220u32)
-        .map(|i| NanoSearchRowItem {
-            node_id: i + 1,
-            name: format!("file_{i:04}.rs"),
-            parent_path: r"C:\Work".into(),
-            full_path: format!(r"C:\Work\file_{i:04}.rs"),
-            extension: "rs".into(),
-            is_dir: false,
-            is_hidden: false,
-            size_bytes: Some(1024),
-            modified_label: "今天 10:00".into(),
-            run_count: 0,
-            name_spans: Vec::new(),
-            path_spans: Vec::new(),
-            icon: None,
-        })
-        .collect();
+    let mut state = NanoSearchState {
+        total_matched: 2_000,
+        rows: (0..220u32)
+            .map(|i| NanoSearchRowItem {
+                node_id: i + 1,
+                name: format!("file_{i:04}.rs"),
+                parent_path: r"C:\Work".into(),
+                full_path: format!(r"C:\Work\file_{i:04}.rs"),
+                extension: "rs".into(),
+                is_dir: false,
+                is_hidden: false,
+                size_bytes: Some(1024),
+                modified_label: "今天 10:00".into(),
+                run_count: 0,
+                name_spans: Vec::new(),
+                path_spans: Vec::new(),
+                icon: None,
+            })
+            .collect(),
+        ..Default::default()
+    };
     state.callbacks.on_load_more = Some({
         let c = Arc::clone(&load_more_hits);
         Arc::new(move || {

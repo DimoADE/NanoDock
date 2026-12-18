@@ -221,6 +221,7 @@ pub fn apps_launcher_view(s: &AppsLauncherState, cx: &mut Cx<AppsLauncherState>)
         dark,
         scale,
         reduce_transparency: s.reduce_transparency,
+        icon_tiles: s.icon_tiles,
         strings: s.locale.strings(),
         primary: fg_primary(dark),
         secondary: fg_secondary(dark),
