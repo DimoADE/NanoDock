@@ -5,6 +5,7 @@ pub mod actions;
 pub mod audit_cli;
 pub mod controller;
 pub mod dev_mode;
+pub(crate) mod display_helpers;
 pub mod drag_handoff;
 pub mod layout_store;
 pub mod gallery;

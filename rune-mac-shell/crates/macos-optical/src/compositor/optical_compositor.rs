@@ -166,18 +166,23 @@ impl<S: 'static> Compositor<S> for OpticalCompositor {
         }
         pass.lens_backdrop_tint = lens_tint;
         // Desktop lenses read the external `lens_source`, not Rune's in-window backdrop copy.
-        // Clear their backdrop request before `f.ui.prepare` so Rune keeps them inside the open
-        // render pass (no full-target `copy_texture_to_texture`, partial frames still redraw in
-        // place). The lens pyramid is encoded ahead of the main pass below instead.
-        if pass.lens_source.is_some() {
-            for instance in &mut f.rt.instances {
-                if instance.effect_mark() != Some(MARK_LIQUID_GLASS) {
-                    continue;
-                }
-                let handle = instance.uv[0].to_bits();
-                if lookup_liquid_glass(handle).is_some_and(|spec| is_desktop_lens(&spec)) {
-                    instance.params[0] = 0.0;
-                }
+        // Clear their backdrop request while a live `lens_source` is bound so Rune keeps them
+        // inside the open render pass (no full-target `copy_texture_to_texture`, partial frames
+        // still redraw in place), and restore it when `lens_source` is cleared without a UI rebuild.
+        let has_lens = pass.lens_source.is_some();
+        for instance in &mut f.rt.instances {
+            if instance.effect_mark() != Some(MARK_LIQUID_GLASS) {
+                continue;
+            }
+            let handle = instance.uv[0].to_bits();
+            if let Some(spec) = lookup_liquid_glass(handle)
+                && is_desktop_lens(&spec)
+            {
+                instance.params[0] = if has_lens || !spec.needs_backdrop() {
+                    0.0
+                } else {
+                    1.0
+                };
             }
         }
         let clear = f.rt.clear_color();
