@@ -74,8 +74,8 @@
 ### 2. 悬浮程序坞（Dock）、顶部菜单栏与实时系统托盘
 
 <div align="center">
-  <img src="src/images/demo-dock-menubar.webp" alt="液态玻璃悬浮 Dock、窗口扇形预览、下载堆叠与顶部菜单栏系统托盘动态演示" width="96%" />
-  <p><em>高保真液态玻璃动态演示 — Dock 高斯鱼眼放大、Window Fan 多窗口扇形预览、图标物理弹跳、Downloads Stack 下载堆叠展开，以及顶部菜单栏托盘与电池浮窗。（<a href="docs/demo/liquid-glass-showcase.html">在浏览器中打开交互式 HTML 演示页</a>）</em></p>
+  <img src="src/images/demo-dock-menubar.webp" alt="液态玻璃悬浮 Dock 与顶部菜单栏实机演示" width="96%" />
+  <p><em>Windows 11 实机录制 — 悬浮液态玻璃 Dock 自动浮现、实时高斯鱼眼悬停放大、悬浮标签提示、下载堆叠及顶部通透菜单栏。</em></p>
 </div>
 
 - **悬浮液态玻璃程序坞（Dock）**：
@@ -92,8 +92,8 @@
 ### 3. Bento 控制中心与 WPN 系统通知中心
 
 <div align="center">
-  <img src="src/images/demo-control-notification.webp" alt="Bento 液态玻璃控制中心与 WPN 通知中心动态演示" width="96%" />
-  <p><em>高保真液态玻璃动态演示 — Bento 控制中心模块微动效、亮度与音量液态滑块联动、GSMTC 实时媒体播放卡、WPN 液态玻璃悬浮 Toast 横幅，以及通知中心分组展开与级联一键清除。</em></p>
+  <img src="src/images/demo-control-notification.webp" alt="WPN 通知中心、Bento 液态玻璃控制中心与无线网络浮窗实机演示" width="96%" />
+  <p><em>Windows 11 实机录制 — WPN 通知中心与附属小组件、通透折射 Bento 液态玻璃控制中心，以及顶部菜单栏实时无线网络浮窗。</em></p>
 </div>
 
 - **Bento 风格控制中心**：
@@ -110,8 +110,8 @@
 ### 4. 全屏与悬浮启动台（Launchpad）
 
 <div align="center">
-  <img src="src/images/demo-launchpad.webp" alt="全屏液态玻璃启动台动态演示" width="96%" />
-  <p><em>高保真液态玻璃动态演示 — 高斯模糊液态玻璃背景进场、图标网格径向弹性汇聚、通透玻璃文件夹展开、橡皮筋惯性换页，以及实时关键词与拼音首字母筛选。</em></p>
+  <img src="src/images/demo-launchpad.webp" alt="全屏与悬浮双形态液态玻璃启动台实机演示" width="96%" />
+  <p><em>Windows 11 实机录制 — 全屏折射磨砂液态玻璃启动台与悬浮分类式液态玻璃启动台双形态切换展示。</em></p>
 </div>
 
 - **全屏与悬浮双形态**：从 Dock 或快捷键唤起，桌面背景实时平滑过渡为深邃液态玻璃高斯模糊层，应用网格以径向物理弹簧动效汇聚成型。
@@ -122,6 +122,11 @@
 ---
 
 ### 5. Spotlight 聚焦搜索、台前调度与沙盒桌面小组件
+
+<div align="center">
+  <img src="src/images/demo-widgets.webp" alt="沙盒桌面小组件与小组件库实机演示" width="96%" />
+  <p><em>Windows 11 实机录制 — 实时桌面小组件（天气、日历、CPU/内存实时曲线遥测）、液态玻璃右键菜单与内置小组件库实时预览。</em></p>
+</div>
 
 - **Spotlight 聚焦搜索（`Alt + Space`）**：全局一键呼出液态玻璃搜索栏，覆盖已安装应用启动、已打开窗口切换、内联算式计算、系统快捷指令，并与 **NanoSearch** 联动实时呈现全盘文件结果。
 - **台前调度（Stage Manager）**：硬件加速 3D 窗口分组侧栏，基于 Windows Graphics Capture（`WGC`）实时渲染活动窗口缩略图，支持可打断飞行过渡动画与多种布局预设。

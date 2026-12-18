@@ -22,3 +22,6 @@ desktop.ini
 
 # Local Figma reference renders & JSON trees (excluded from public repo for size & IP)
 docs/macos27-audit/
+
+# Raw local screen-recording source videos (too large for git; converted demos live in src/images/)
+src/video/

@@ -74,8 +74,8 @@ NanoDock renders translucent glass surfaces through dedicated optical contracts 
 ### 2. Floating Dock, Top MenuBar & Live System Tray
 
 <div align="center">
-  <img src="src/images/demo-dock-menubar.webp" alt="Liquid Glass Floating Dock, Window Fan, Downloads Stack & Top MenuBar Demo" width="96%" />
-  <p><em>High-fidelity interactive demo — Gaussian Dock magnification, Window Fan previews, spring bounce, Downloads Stack fan-out, and Top MenuBar system tray popovers. (<a href="docs/demo/liquid-glass-showcase.html">Open interactive HTML showcase</a>)</em></p>
+  <img src="src/images/demo-dock-menubar.webp" alt="Liquid Glass Floating Dock & Top MenuBar Real Capture" width="96%" />
+  <p><em>Real Windows 11 capture — Liquid Glass Floating Dock reveal, real-time Gaussian hover magnification, floating tooltips, Downloads Stack, and transparent Top MenuBar.</em></p>
 </div>
 
 - **Floating Liquid Glass Dock**:
@@ -93,8 +93,8 @@ NanoDock renders translucent glass surfaces through dedicated optical contracts 
 ### 3. Bento Control Center & WPN Notification Center
 
 <div align="center">
-  <img src="src/images/demo-control-notification.webp" alt="Liquid Glass Bento Control Center & WPN Notification Center Demo" width="96%" />
-  <p><em>High-fidelity interactive demo — Bento Control Center sliders &amp; toggles, GSMTC media controls, floating WPN Liquid Glass Toast banner, and grouped Notification Center with cascade clear.</em></p>
+  <img src="src/images/demo-control-notification.webp" alt="Liquid Glass Bento Control Center, Wi-Fi Sheet & WPN Notification Center Real Capture" width="96%" />
+  <p><em>Real Windows 11 capture — WPN Notification Center with accessory widgets, translucent Bento Liquid Glass Control Center, and live Top MenuBar Wi-Fi network popover.</em></p>
 </div>
 
 - **Bento-Style Control Center**:
@@ -112,8 +112,8 @@ NanoDock renders translucent glass surfaces through dedicated optical contracts 
 ### 4. Fullscreen & Floating Launchpad
 
 <div align="center">
-  <img src="src/images/demo-launchpad.webp" alt="Liquid Glass Fullscreen Launchpad Demo" width="96%" />
-  <p><em>High-fidelity interactive demo — Radial spring icon convergence, translucent Liquid Glass folder expansion, rubber-band pagination, and real-time search &amp; Pinyin filtering.</em></p>
+  <img src="src/images/demo-launchpad.webp" alt="Fullscreen and Floating Liquid Glass Launchpad Real Capture" width="96%" />
+  <p><em>Real Windows 11 capture — Dual-mode Launchpad switching seamlessly between Fullscreen frosted Liquid Glass and Floating categorized glass drawer.</em></p>
 </div>
 
 - **Fullscreen & Floating Dual Modes**: Launch directly from the Dock or hotkey with frosted Liquid Glass backdrop blur and radial spring icon convergence.
@@ -124,6 +124,11 @@ NanoDock renders translucent glass surfaces through dedicated optical contracts 
 ---
 
 ### 5. Spotlight Search, Stage Manager & Sandboxed Desktop Widgets
+
+<div align="center">
+  <img src="src/images/demo-widgets.webp" alt="Sandboxed Desktop Widgets & Widget Gallery Real Capture" width="96%" />
+  <p><em>Real Windows 11 capture — Live Desktop Widgets (Weather, Calendar, System Telemetry with real-time curves), Liquid Glass context menus, and the built-in Widget Gallery.</em></p>
+</div>
 
 - **Spotlight Search (`Alt + Space`)**: Instant global search bar for installed applications, open windows, inline math expressions, built-in commands, and seamless **NanoSearch** file results.
 - **Stage Manager**: Hardware-accelerated 3D window grouping sidebar powered by Windows Graphics Capture (`WGC`) live thumbnails, interruptible flight transitions, and customizable layout presets.
