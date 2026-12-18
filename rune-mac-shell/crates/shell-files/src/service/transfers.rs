@@ -1,0 +1,398 @@
+//! `FilesEngine` async file transfers, mutations, undo/redo, and STA Windows Shell actions.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::archive::{create_zip_from_paths, extract_archive};
+use crate::model::{
+    BatchRenameItem, BatchRenameRule, ConflictPolicy, ShellMenuItem, TerminalKind, TransferKind,
+    TransferProgress, UndoRecord,
+};
+use crate::ops::{
+    CancelToken, UndoStack, apply_batch_rename, copy_items, create_directory, create_new_file,
+    move_items, permanent_delete, safe_rename,
+};
+
+use super::engine::{FilesEngine, emit};
+use super::events::{FilesEvent, FilesWakeCallback};
+
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(60);
+
+struct ThrottledProgressEmitter<'a> {
+    tx: &'a mpsc::Sender<FilesEvent>,
+    wake: &'a Option<FilesWakeCallback>,
+    last_emit: Option<Instant>,
+}
+
+impl<'a> ThrottledProgressEmitter<'a> {
+    fn new(tx: &'a mpsc::Sender<FilesEvent>, wake: &'a Option<FilesWakeCallback>) -> Self {
+        Self {
+            tx,
+            wake,
+            last_emit: None,
+        }
+    }
+
+    fn emit_progress(&mut self, progress: TransferProgress) {
+        let now = Instant::now();
+        let force = self.last_emit.is_none()
+            || progress.finished
+            || progress.cancelled
+            || progress.error.is_some();
+        if force
+            || self
+                .last_emit
+                .is_some_and(|prev| now.duration_since(prev) >= PROGRESS_THROTTLE)
+        {
+            self.last_emit = Some(now);
+            emit(self.tx, self.wake, FilesEvent::TransferUpdated(progress));
+        }
+    }
+}
+
+impl FilesEngine {
+    /// Starts an asynchronous 256 KiB buffered copy task, returning its `task_id`.
+    pub fn copy_items_async(
+        &self,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+    ) -> u64 {
+        let (task_id, cancel) = self.register_task();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+        let undo = Arc::clone(&self.undo_stack);
+        let cancels = Arc::clone(&self.task_cancels);
+
+        let _ = thread::Builder::new()
+            .name("nanofiles-copy".into())
+            .spawn(move || {
+                let mut throttled = ThrottledProgressEmitter::new(&tx, &wake);
+                let res = copy_items(task_id, &sources, &dest_dir, policy, &cancel, |p| {
+                    throttled.emit_progress(p);
+                });
+                finish_transfer_task(task_id, TransferKind::Copy, res, &undo, &cancels, &tx, &wake);
+            });
+        task_id
+    }
+
+    /// Starts an asynchronous move task, returning its `task_id`.
+    pub fn move_items_async(
+        &self,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+    ) -> u64 {
+        let (task_id, cancel) = self.register_task();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+        let undo = Arc::clone(&self.undo_stack);
+        let cancels = Arc::clone(&self.task_cancels);
+
+        let _ = thread::Builder::new()
+            .name("nanofiles-move".into())
+            .spawn(move || {
+                let mut throttled = ThrottledProgressEmitter::new(&tx, &wake);
+                let res = move_items(task_id, &sources, &dest_dir, policy, &cancel, |p| {
+                    throttled.emit_progress(p);
+                });
+                finish_transfer_task(task_id, TransferKind::Move, res, &undo, &cancels, &tx, &wake);
+            });
+        task_id
+    }
+
+    /// Moves `paths` into the Windows Recycle Bin on the isolated STA Shell worker.
+    pub fn delete_to_trash_async(&self, paths: Vec<PathBuf>) -> u64 {
+        let (task_id, _cancel) = self.register_task();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+        let sta = Arc::clone(&self.sta_worker);
+        let cancels = Arc::clone(&self.task_cancels);
+
+        let _ = thread::Builder::new()
+            .name("nanofiles-trash".into())
+            .spawn(move || {
+                let total = paths.len();
+                let mut progress =
+                    TransferProgress::started(task_id, TransferKind::DeleteToTrash, total, 0);
+                emit(&tx, &wake, FilesEvent::TransferUpdated(progress.clone()));
+                match sta.delete_to_trash(paths) {
+                    Ok(()) => {
+                        progress.items_done = total;
+                        progress.finished = true;
+                    }
+                    Err(err) => {
+                        progress.finished = true;
+                        progress.error = Some(err.to_string());
+                    }
+                }
+                emit(&tx, &wake, FilesEvent::TransferUpdated(progress));
+                if let Ok(mut map) = cancels.lock() {
+                    map.remove(&task_id);
+                }
+            });
+        task_id
+    }
+
+    /// Permanently deletes `paths` off the UI thread.
+    pub fn permanent_delete_async(&self, paths: Vec<PathBuf>) -> u64 {
+        let (task_id, cancel) = self.register_task();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+        let cancels = Arc::clone(&self.task_cancels);
+
+        let _ = thread::Builder::new()
+            .name("nanofiles-delete".into())
+            .spawn(move || {
+                let mut throttled = ThrottledProgressEmitter::new(&tx, &wake);
+                let res = permanent_delete(task_id, &paths, &cancel, |p| {
+                    throttled.emit_progress(p);
+                });
+                if let Err(err) = res
+                    && err.kind() != io::ErrorKind::Interrupted
+                {
+                    emit_transfer_error(task_id, TransferKind::PermanentDelete, err, &tx, &wake);
+                }
+                if let Ok(mut map) = cancels.lock() {
+                    map.remove(&task_id);
+                }
+            });
+        task_id
+    }
+
+    /// Extracts an archive off the UI thread with Zip Slip protection and progress reporting.
+    pub fn extract_archive_async(&self, archive_path: PathBuf, dest_dir: PathBuf) -> u64 {
+        let (task_id, cancel) = self.register_task();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+        let cancels = Arc::clone(&self.task_cancels);
+
+        let _ = thread::Builder::new()
+            .name("nanofiles-extract".into())
+            .spawn(move || {
+                let mut throttled = ThrottledProgressEmitter::new(&tx, &wake);
+                let res = extract_archive(&archive_path, &dest_dir, task_id, &cancel, |p| {
+                    throttled.emit_progress(p);
+                });
+                if let Err(err) = res
+                    && err.kind() != io::ErrorKind::Interrupted
+                {
+                    emit_transfer_error(task_id, TransferKind::ExtractArchive, err, &tx, &wake);
+                }
+                if let Ok(mut map) = cancels.lock() {
+                    map.remove(&task_id);
+                }
+            });
+        task_id
+    }
+
+    /// Creates a `.zip` archive from `sources` off the UI thread.
+    pub fn create_zip_async(&self, sources: Vec<PathBuf>, output_zip: PathBuf) -> u64 {
+        let (task_id, cancel) = self.register_task();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+        let cancels = Arc::clone(&self.task_cancels);
+
+        let _ = thread::Builder::new()
+            .name("nanofiles-zip".into())
+            .spawn(move || {
+                let mut throttled = ThrottledProgressEmitter::new(&tx, &wake);
+                let res = create_zip_from_paths(&sources, &output_zip, task_id, &cancel, |p| {
+                    throttled.emit_progress(p);
+                });
+                if let Err(err) = res
+                    && err.kind() != io::ErrorKind::Interrupted
+                {
+                    emit_transfer_error(task_id, TransferKind::CreateZip, err, &tx, &wake);
+                }
+                if let Ok(mut map) = cancels.lock() {
+                    map.remove(&task_id);
+                }
+            });
+        task_id
+    }
+
+    /// Cancels a running background transfer task by `task_id`.
+    pub fn cancel_task(&self, task_id: u64) -> bool {
+        if let Ok(map) = self.task_cancels.lock()
+            && let Some(tok) = map.get(&task_id)
+        {
+            tok.cancel();
+            return true;
+        }
+        false
+    }
+
+    /// Creates a directory and records it on the undo stack.
+    pub fn create_directory(&self, parent: &Path, name: &str) -> io::Result<PathBuf> {
+        let (path, record) = create_directory(parent, name)?;
+        self.push_undo(record);
+        Ok(path)
+    }
+
+    /// Creates a new empty file of the requested type (auto-incrementing duplicate names),
+    /// pushes an undo entry, and notifies UI listeners to refresh `parent`.
+    pub fn create_new_file(
+        &self,
+        parent: PathBuf,
+        stem: String,
+        extension: String,
+    ) -> io::Result<PathBuf> {
+        let path = create_new_file(&parent, &stem, &extension)?;
+        self.push_undo(UndoRecord::CreateFile { path: path.clone() });
+        emit(&self.event_tx, &self.wake_cb, FilesEvent::DirectoryChanged(parent));
+        Ok(path)
+    }
+
+    /// Safely renames a single item and records it on the undo stack.
+    pub fn rename_item(&self, path: &Path, new_name: &str) -> io::Result<PathBuf> {
+        let (target, record) = safe_rename(path, new_name)?;
+        self.push_undo(record);
+        Ok(target)
+    }
+
+    /// Applies a batch rename and records it on the undo stack.
+    pub fn batch_rename(
+        &self,
+        paths: &[PathBuf],
+        rule: &BatchRenameRule,
+    ) -> io::Result<Vec<BatchRenameItem>> {
+        let (items, record) = apply_batch_rename(paths, rule)?;
+        self.push_undo(record);
+        Ok(items)
+    }
+
+    /// Undoes the last reversible file mutation.
+    pub fn undo(&self) -> io::Result<Option<UndoRecord>> {
+        let mut guard = self
+            .undo_stack
+            .lock()
+            .map_err(|_| io::Error::other("undo stack lock poisoned"))?;
+        let res = guard.undo()?;
+        let (can_undo, can_redo) = (guard.can_undo(), guard.can_redo());
+        drop(guard);
+        emit(
+            &self.event_tx,
+            &self.wake_cb,
+            FilesEvent::UndoStackChanged { can_undo, can_redo },
+        );
+        Ok(res)
+    }
+
+    /// Redoes the last undone file mutation.
+    pub fn redo(&self) -> io::Result<Option<UndoRecord>> {
+        let mut guard = self
+            .undo_stack
+            .lock()
+            .map_err(|_| io::Error::other("undo stack lock poisoned"))?;
+        let res = guard.redo()?;
+        let (can_undo, can_redo) = (guard.can_undo(), guard.can_redo());
+        drop(guard);
+        emit(
+            &self.event_tx,
+            &self.wake_cb,
+            FilesEvent::UndoStackChanged { can_undo, can_redo },
+        );
+        Ok(res)
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.undo_stack.lock().is_ok_and(|g| g.can_undo())
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.undo_stack.lock().is_ok_and(|g| g.can_redo())
+    }
+
+    pub fn open_file(&self, path: PathBuf) -> io::Result<()> {
+        self.sta_worker.open_file(path)
+    }
+
+    pub fn open_with_dialog(&self, path: PathBuf) -> io::Result<()> {
+        self.sta_worker.open_with_dialog(path)
+    }
+
+    pub fn show_properties(&self, path: PathBuf) -> io::Result<()> {
+        self.sta_worker.show_properties(path)
+    }
+
+    pub fn open_in_terminal(&self, dir: PathBuf, terminal: TerminalKind) -> io::Result<()> {
+        self.sta_worker.open_in_terminal(dir, terminal)
+    }
+
+    pub fn query_system_context_menu(&self, path: PathBuf) -> io::Result<Vec<ShellMenuItem>> {
+        self.sta_worker.query_system_context_menu(path)
+    }
+
+    pub fn invoke_system_context_menu(&self, path: PathBuf, command_id: u32) -> io::Result<()> {
+        self.sta_worker.invoke_system_context_menu(path, command_id)
+    }
+
+    fn register_task(&self) -> (u64, CancelToken) {
+        let task_id = self.next_task_id.fetch_add(1, Ordering::AcqRel);
+        let cancel = CancelToken::new();
+        if let Ok(mut map) = self.task_cancels.lock() {
+            map.insert(task_id, cancel.clone());
+        }
+        (task_id, cancel)
+    }
+
+    fn push_undo(&self, record: UndoRecord) {
+        if let Ok(mut guard) = self.undo_stack.lock() {
+            guard.push(record);
+            let (can_undo, can_redo) = (guard.can_undo(), guard.can_redo());
+            drop(guard);
+            emit(
+                &self.event_tx,
+                &self.wake_cb,
+                FilesEvent::UndoStackChanged { can_undo, can_redo },
+            );
+        }
+    }
+}
+
+fn finish_transfer_task(
+    task_id: u64,
+    kind: TransferKind,
+    res: io::Result<UndoRecord>,
+    undo: &Arc<Mutex<UndoStack>>,
+    cancels: &Arc<Mutex<HashMap<u64, CancelToken>>>,
+    tx: &mpsc::Sender<FilesEvent>,
+    wake: &Option<FilesWakeCallback>,
+) {
+    match res {
+        Ok(record) => {
+            if let Ok(mut guard) = undo.lock() {
+                guard.push(record);
+                let (can_undo, can_redo) = (guard.can_undo(), guard.can_redo());
+                drop(guard);
+                emit(tx, wake, FilesEvent::UndoStackChanged { can_undo, can_redo });
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+        Err(err) => emit_transfer_error(task_id, kind, err, tx, wake),
+    }
+    if let Ok(mut map) = cancels.lock() {
+        map.remove(&task_id);
+    }
+}
+
+fn emit_transfer_error(
+    task_id: u64,
+    kind: TransferKind,
+    err: io::Error,
+    tx: &mpsc::Sender<FilesEvent>,
+    wake: &Option<FilesWakeCallback>,
+) {
+    let mut progress = TransferProgress::started(task_id, kind, 0, 0);
+    progress.finished = true;
+    progress.error = Some(err.to_string());
+    emit(tx, wake, FilesEvent::TransferUpdated(progress));
+}

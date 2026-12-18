@@ -1,0 +1,528 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::annotate::composite_annotations;
+use crate::model::{AnnotationItem, HistoryEntryMeta, HistoryRecord, RgbaBuffer};
+
+/// Maximum number of screenshot history entries retained in the ring store.
+pub const MAX_HISTORY_ENTRIES: usize = 20;
+
+const THUMB_MAX_EDGE: u32 = 240;
+const INDEX_FILE_NAME: &str = "index.json";
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Disk-backed ring store persisting lossless original PNGs, non-destructive vector annotation
+/// JSON, and low-memory thumbnails (longest edge <= 240 px).
+#[derive(Debug, Clone)]
+pub struct ShotHistoryStore {
+    root_dir: PathBuf,
+    max_entries: usize,
+}
+
+impl ShotHistoryStore {
+    /// Creates a store rooted at `%LOCALAPPDATA%\rune-mac-shell\shot-history`.
+    #[must_use]
+    pub fn default_store() -> Self {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        Self {
+            root_dir: base.join("rune-mac-shell").join("shot-history"),
+            max_entries: MAX_HISTORY_ENTRIES,
+        }
+    }
+
+    /// Creates a store rooted at a caller-supplied directory (ideal for isolated tests).
+    #[must_use]
+    pub fn with_dir(root_dir: PathBuf) -> Self {
+        Self {
+            root_dir,
+            max_entries: MAX_HISTORY_ENTRIES,
+        }
+    }
+
+    /// Creates a store rooted at `root_dir` with a custom ring capacity.
+    #[must_use]
+    pub fn with_dir_and_limit(root_dir: PathBuf, max_entries: usize) -> Self {
+        Self {
+            root_dir,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Saves a screenshot's raw base image, vector annotation nodes, and a <=240px thumbnail.
+    /// Automatically evicts the oldest entries once `max_entries` is exceeded.
+    pub fn save_entry(
+        &self,
+        base_image: &RgbaBuffer,
+        annotations: &[AnnotationItem],
+    ) -> Result<HistoryEntryMeta, String> {
+        self.save_entry_with_meta(base_image, annotations, None, None)
+    }
+
+    /// Saves a screenshot or derived annotated image along with optional source application name
+    /// and parent capture ID. When annotations are non-empty, the thumbnail renders the composited
+    /// annotated image while preserving the lossless base PNG and vector annotations for re-editing.
+    pub fn save_entry_with_meta(
+        &self,
+        base_image: &RgbaBuffer,
+        annotations: &[AnnotationItem],
+        source_app: Option<&str>,
+        parent_id: Option<&str>,
+    ) -> Result<HistoryEntryMeta, String> {
+        if base_image.is_empty() {
+            return Err("cannot save empty image to history".to_string());
+        }
+        fs::create_dir_all(&self.root_dir)
+            .map_err(|e| format!("failed to create history dir: {e}"))?;
+
+        let now_ms = current_unix_ms();
+        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("shot_{now_ms}_{seq}");
+
+        let image_file = format!("{id}.png");
+        let annotations_file = format!("{id}.ann.json");
+        let thumb_file = format!("{id}.thumb.png");
+
+        let thumb = if annotations.is_empty() {
+            downscale_thumbnail(base_image, THUMB_MAX_EDGE)
+        } else {
+            let composited = composite_annotations(base_image, annotations);
+            downscale_thumbnail(&composited, THUMB_MAX_EDGE)
+        };
+
+        write_png_file(&self.root_dir.join(&image_file), base_image)?;
+        write_png_file(&self.root_dir.join(&thumb_file), &thumb)?;
+        let ann_json = serde_json::to_vec_pretty(annotations)
+            .map_err(|e| format!("failed to serialize annotations: {e}"))?;
+        atomic_write(&self.root_dir.join(&annotations_file), &ann_json)?;
+
+        let clean_app = source_app.map(str::trim).unwrap_or("").to_owned();
+        let clean_parent = parent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let meta = HistoryEntryMeta {
+            id,
+            created_unix_ms: now_ms,
+            width: base_image.width,
+            height: base_image.height,
+            annotation_count: annotations.len(),
+            image_file,
+            annotations_file,
+            thumb_file,
+            source_app: clean_app,
+            parent_id: clean_parent,
+        };
+
+        let mut index = self.read_index();
+        index.insert(0, meta.clone());
+
+        // Enforce ring capacity on root (non-derived) captures and cascade-evict their children.
+        loop {
+            let root_count = index.iter().filter(|m| m.parent_id.is_none()).count();
+            if root_count <= self.max_entries {
+                break;
+            }
+            let Some(oldest_root_pos) = index.iter().rposition(|m| m.parent_id.is_none()) else {
+                break;
+            };
+            let evicted_root = index.remove(oldest_root_pos);
+            let evicted_id = evicted_root.id.clone();
+            self.remove_entry_files(&evicted_root);
+            index.retain(|entry| {
+                if entry.parent_id.as_deref() == Some(evicted_id.as_str()) {
+                    self.remove_entry_files(entry);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        // Also cap total derived entries so disk usage stays bounded.
+        let total_cap = self.max_entries.saturating_mul(4).max(self.max_entries);
+        while index.len() > total_cap {
+            if let Some(oldest_child_pos) = index.iter().rposition(|m| m.parent_id.is_some()) {
+                let evicted = index.remove(oldest_child_pos);
+                self.remove_entry_files(&evicted);
+            } else if let Some(evicted) = index.pop() {
+                self.remove_entry_files(&evicted);
+            }
+        }
+
+        self.write_index(&index)?;
+        Ok(meta)
+    }
+
+    /// Looks up persisted metadata for a single history entry without loading pixel buffers.
+    #[must_use]
+    pub fn load_entry_meta(&self, id: &str) -> Option<HistoryEntryMeta> {
+        self.read_index().into_iter().find(|m| m.id == id)
+    }
+
+    /// Updates persisted vector annotations for an existing history entry after re-editing
+    /// and refreshes its cached thumbnail.
+    pub fn update_annotations(
+        &self,
+        id: &str,
+        annotations: &[AnnotationItem],
+    ) -> Result<(), String> {
+        let mut index = self.read_index();
+        let Some(meta) = index.iter_mut().find(|m| m.id == id) else {
+            return Err(format!("history entry `{id}` not found"));
+        };
+        let ann_json = serde_json::to_vec_pretty(annotations)
+            .map_err(|e| format!("failed to serialize annotations: {e}"))?;
+        atomic_write(&self.root_dir.join(&meta.annotations_file), &ann_json)?;
+        if let Ok(base) = read_png_file(&self.root_dir.join(&meta.image_file)) {
+            let thumb = if annotations.is_empty() {
+                downscale_thumbnail(&base, THUMB_MAX_EDGE)
+            } else {
+                let composited = composite_annotations(&base, annotations);
+                downscale_thumbnail(&composited, THUMB_MAX_EDGE)
+            };
+            let _ = write_png_file(&self.root_dir.join(&meta.thumb_file), &thumb);
+        }
+        meta.annotation_count = annotations.len();
+        self.write_index(&index)
+    }
+
+    /// Lists history records in reverse chronological order with thumbnails and annotations only
+    /// (full-resolution PNGs are NOT loaded into memory).
+    #[must_use]
+    pub fn list_entries(&self) -> Vec<HistoryRecord> {
+        let index = self.read_index();
+        index
+            .into_iter()
+            .map(|meta| {
+                let annotations = self.read_annotations_file(&meta.annotations_file);
+                let thumbnail = read_png_file(&self.root_dir.join(&meta.thumb_file)).ok();
+                HistoryRecord {
+                    meta,
+                    annotations,
+                    thumbnail,
+                }
+            })
+            .collect()
+    }
+
+    /// Loads the full-resolution lossless base image and vector annotations for re-editing.
+    pub fn load_full_image(&self, id: &str) -> Result<(RgbaBuffer, Vec<AnnotationItem>), String> {
+        let index = self.read_index();
+        let Some(meta) = index.into_iter().find(|m| m.id == id) else {
+            return Err(format!("history entry `{id}` not found"));
+        };
+        let image = read_png_file(&self.root_dir.join(&meta.image_file))?;
+        let annotations = self.read_annotations_file(&meta.annotations_file);
+        Ok((image, annotations))
+    }
+
+    /// Deletes a single history entry (and any derived annotated children) from disk.
+    pub fn delete_entry(&self, id: &str) -> Result<(), String> {
+        self.delete_entry_with_children(id, true)
+    }
+
+    /// Deletes a history entry. When `cascade_children` is `true`, derived annotated images
+    /// pointing to `id` are also deleted; when `false`, derived images are promoted to standalone
+    /// top-level entries so flat-mode deletion never silently removes another visible row.
+    pub fn delete_entry_with_children(&self, id: &str, cascade_children: bool) -> Result<(), String> {
+        let mut index = self.read_index();
+        let Some(pos) = index.iter().position(|m| m.id == id) else {
+            return Ok(());
+        };
+        let removed = index.remove(pos);
+        self.remove_entry_files(&removed);
+        if cascade_children {
+            index.retain(|entry| {
+                if entry.parent_id.as_deref() == Some(id) {
+                    self.remove_entry_files(entry);
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            for entry in &mut index {
+                if entry.parent_id.as_deref() == Some(id) {
+                    entry.parent_id = None;
+                }
+            }
+        }
+        self.write_index(&index)
+    }
+
+    /// Deletes all history entries and resets the persisted index.
+    pub fn clear_all(&self) -> Result<(), String> {
+        let index = self.read_index();
+        for entry in &index {
+            self.remove_entry_files(entry);
+        }
+        if self.root_dir.exists() {
+            self.write_index(&[])?;
+        }
+        Ok(())
+    }
+
+    fn read_index(&self) -> Vec<HistoryEntryMeta> {
+        let path = self.root_dir.join(INDEX_FILE_NAME);
+        let Ok(bytes) = fs::read(path) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn write_index(&self, entries: &[HistoryEntryMeta]) -> Result<(), String> {
+        fs::create_dir_all(&self.root_dir)
+            .map_err(|e| format!("failed to create history dir: {e}"))?;
+        let data = serde_json::to_vec_pretty(entries)
+            .map_err(|e| format!("failed to serialize history index: {e}"))?;
+        atomic_write(&self.root_dir.join(INDEX_FILE_NAME), &data)
+    }
+
+    fn read_annotations_file(&self, file_name: &str) -> Vec<AnnotationItem> {
+        let Ok(bytes) = fs::read(self.root_dir.join(file_name)) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn remove_entry_files(&self, meta: &HistoryEntryMeta) {
+        let _ = fs::remove_file(self.root_dir.join(&meta.image_file));
+        let _ = fs::remove_file(self.root_dir.join(&meta.annotations_file));
+        let _ = fs::remove_file(self.root_dir.join(&meta.thumb_file));
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn atomic_write(dest: &Path, data: &[u8]) -> Result<(), String> {
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.tmp",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("history"),
+        seq
+    );
+    let tmp_path = dest.with_file_name(tmp_name);
+    fs::write(&tmp_path, data).map_err(|e| format!("failed to write temp file: {e}"))?;
+
+    if fs::rename(&tmp_path, dest).is_err() {
+        let _ = fs::remove_file(dest);
+        fs::rename(&tmp_path, dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("failed to replace `{}`: {e}", dest.display())
+        })?;
+    }
+    Ok(())
+}
+
+fn downscale_thumbnail(src: &RgbaBuffer, max_edge: u32) -> RgbaBuffer {
+    if src.width <= max_edge && src.height <= max_edge {
+        return src.clone();
+    }
+    let scale = (max_edge as f32) / (src.width.max(src.height) as f32);
+    let tw = ((src.width as f32) * scale).round().max(1.0) as u32;
+    let th = ((src.height as f32) * scale).round().max(1.0) as u32;
+
+    let src_w = src.width as usize;
+    let src_h = src.height as usize;
+    let dst_w = tw as usize;
+    let dst_h = th as usize;
+    let mut pixels = vec![0u8; dst_w * dst_h * 4];
+    let (src_px, _) = src.pixels.as_chunks::<4>();
+    let (dst_px, _) = pixels.as_chunks_mut::<4>();
+
+    if src_px.len() < src_w.saturating_mul(src_h) {
+        return RgbaBuffer {
+            width: tw,
+            height: th,
+            pixels,
+        };
+    }
+
+    let mut x_ranges = Vec::with_capacity(dst_w);
+    for tx in 0..tw {
+        let sx0 = ((u64::from(tx) * u64::from(src.width)) / u64::from(tw)) as usize;
+        let sx1 = (((u64::from(tx + 1) * u64::from(src.width)) / u64::from(tw)) as usize)
+            .max(sx0 + 1)
+            .min(src_w);
+        x_ranges.push((sx0, sx1));
+    }
+
+    for ty in 0..th {
+        let sy0 = ((u64::from(ty) * u64::from(src.height)) / u64::from(th)) as usize;
+        let sy1 = (((u64::from(ty + 1) * u64::from(src.height)) / u64::from(th)) as usize)
+            .max(sy0 + 1)
+            .min(src_h);
+        let dst_row = &mut dst_px[(ty as usize) * dst_w..(ty as usize + 1) * dst_w];
+
+        for (tx, &(sx0, sx1)) in x_ranges.iter().enumerate() {
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut sum_a = 0u64;
+            for sy in sy0..sy1 {
+                let row_slice = &src_px[sy * src_w + sx0..sy * src_w + sx1];
+                for &[r, g, b, a] in row_slice {
+                    sum_r += u64::from(r);
+                    sum_g += u64::from(g);
+                    sum_b += u64::from(b);
+                    sum_a += u64::from(a);
+                }
+            }
+            let count = ((sy1 - sy0) as u64) * ((sx1 - sx0) as u64);
+            dst_row[tx] = [
+                (sum_r / count) as u8,
+                (sum_g / count) as u8,
+                (sum_b / count) as u8,
+                (sum_a / count) as u8,
+            ];
+        }
+    }
+
+    RgbaBuffer {
+        width: tw,
+        height: th,
+        pixels,
+    }
+}
+
+fn write_png_file(path: &Path, image: &RgbaBuffer) -> Result<(), String> {
+    let encoded = crate::export::file_export::encode_png_fast(image)?;
+    atomic_write(path, &encoded)
+}
+
+fn read_png_file(path: &Path) -> Result<RgbaBuffer, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read PNG `{}`: {e}", path.display()))?;
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG decode header error: {e}"))?;
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG output buffer size unavailable".to_string())?;
+    let mut raw = vec![0u8; buf_size];
+    let info = reader
+        .next_frame(&mut raw)
+        .map_err(|e| format!("PNG decode frame error: {e}"))?;
+    let frame = &raw[..info.buffer_size()];
+
+    let pixels = match info.color_type {
+        png::ColorType::Rgba => frame.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            for px in frame.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            for px in frame.as_chunks::<2>().0 {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            for &g in frame {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        other => return Err(format!("unsupported decoded PNG color type: {other:?}")),
+    };
+
+    RgbaBuffer::from_raw(info.width, info.height, pixels)
+        .ok_or_else(|| "decoded PNG pixel buffer size mismatch".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_downscale_thumbnail(src: &RgbaBuffer, max_edge: u32) -> RgbaBuffer {
+        if src.width <= max_edge && src.height <= max_edge {
+            return src.clone();
+        }
+        let scale = (max_edge as f32) / (src.width.max(src.height) as f32);
+        let tw = ((src.width as f32) * scale).round().max(1.0) as u32;
+        let th = ((src.height as f32) * scale).round().max(1.0) as u32;
+        let mut pixels = vec![0u8; (tw as usize) * (th as usize) * 4];
+        for ty in 0..th {
+            let sy0 = ((u64::from(ty) * u64::from(src.height)) / u64::from(th)) as u32;
+            let sy1 = (((u64::from(ty + 1) * u64::from(src.height)) / u64::from(th)) as u32)
+                .max(sy0 + 1)
+                .min(src.height);
+            for tx in 0..tw {
+                let sx0 = ((u64::from(tx) * u64::from(src.width)) / u64::from(tw)) as u32;
+                let sx1 = (((u64::from(tx + 1) * u64::from(src.width)) / u64::from(tw)) as u32)
+                    .max(sx0 + 1)
+                    .min(src.width);
+                let mut sum = [0u64; 4];
+                let mut count = 0u64;
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        if let Some(px) = src.pixel_at(sx, sy) {
+                            for c in 0..4 {
+                                sum[c] += u64::from(px[c]);
+                            }
+                            count += 1;
+                        }
+                    }
+                }
+                let off = ((ty as usize) * (tw as usize) + (tx as usize)) * 4;
+                for c in 0..4 {
+                    pixels[off + c] = (sum[c] / count) as u8;
+                }
+            }
+        }
+        RgbaBuffer {
+            width: tw,
+            height: th,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn row_sliced_downscale_thumbnail_matches_naive_reference() {
+        let mut src = RgbaBuffer::new_filled(513, 337, [0, 0, 0, 255]);
+        for y in 0..src.height {
+            for x in 0..src.width {
+                src.set_pixel(
+                    x,
+                    y,
+                    [
+                        ((x * 7 + y) % 256) as u8,
+                        ((y * 11 + x) % 256) as u8,
+                        ((x ^ y) % 256) as u8,
+                        255,
+                    ],
+                );
+            }
+        }
+        assert_eq!(
+            downscale_thumbnail(&src, 240),
+            naive_downscale_thumbnail(&src, 240)
+        );
+    }
+}

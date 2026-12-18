@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. v0.1.6)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build & Package NanoDock Windows x64 Installer
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rune-mac-shell -> target
+
+      - name: Run release gate checks
+        working-directory: rune-mac-shell
+        run: |
+          cargo test -p shell-app --test architecture_lints
+          cargo test -p tray-tap-dll
+
+      - name: Build & Package NanoDock Installer and Portable Bundle
+        env:
+          CARGO_INCREMENTAL: "0"
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          IS_TAG_REF: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          $versionArg = if ($env:IS_TAG_REF -eq "true") {
+            $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $env:INPUT_VERSION
+          } else {
+            ""
+          }
+
+          $params = @{
+            TargetDir = "target"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($versionArg)) {
+            $params.Version = $versionArg
+          }
+
+          & .\packaging\windows\build-release.ps1 @params
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NanoDock-release-package
+          path: |
+            dist/NanoDock-*.exe
+            dist/NanoDock-*.zip
+            dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "NanoDock ${{ github.ref_name }}"
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
+          files: |
+            dist/NanoDock-*.exe
+            dist/NanoDock-*.zip
+            dist/SHA256SUMS.txt

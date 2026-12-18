@@ -1,0 +1,213 @@
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+
+use rune::Pixels;
+
+use crate::state::load_straight_rgba;
+use crate::tokens::{DOWNLOADS_STACK_MAX_ITEMS, WINDOW_FAN_MAX_CARDS};
+
+use super::content::{PopoverContent, RgbaImage};
+use super::state::PopoverState;
+
+/// Cached texture entry storing `(width, height, content_hash)` alongside the uploaded [`Pixels`]
+/// handle so repeated refreshes skip redundant `rgba.clone()` and GPU texture uploads.
+pub(crate) type CachedTextureSig = (u32, u32, u64);
+
+/// Fast deterministic content hash for an [`RgbaImage`] (FNV-1a 64-bit over dimensions + pixels).
+pub(crate) fn rgba_image_sig(img: &RgbaImage) -> CachedTextureSig {
+    let mut hasher = Fnv1a64::new();
+    img.width.hash(&mut hasher);
+    img.height.hash(&mut hasher);
+    img.rgba.len().hash(&mut hasher);
+    hasher.write(&img.rgba);
+    (img.width, img.height, hasher.finish())
+}
+
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    #[inline]
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for Fnv1a64 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+impl PopoverState {
+    pub(crate) fn sync_window_fan_textures(&mut self) {
+        let PopoverContent::WindowFan { ref windows, .. } = self.content else {
+            self.window_fan_thumbs.clear();
+            self.window_fan_thumb_sigs.clear();
+            self.window_fan_icons.clear();
+            self.window_fan_icon_sigs.clear();
+            return;
+        };
+        let visible = &windows[..windows.len().min(WINDOW_FAN_MAX_CARDS)];
+        let live_hwnds: HashSet<isize> = visible.iter().map(|c| c.hwnd).collect();
+        self.window_fan_thumbs
+            .retain(|hwnd, _| live_hwnds.contains(hwnd));
+        self.window_fan_thumb_sigs
+            .retain(|hwnd, _| live_hwnds.contains(hwnd));
+        self.window_fan_icons
+            .retain(|hwnd, _| live_hwnds.contains(hwnd));
+        self.window_fan_icon_sigs
+            .retain(|hwnd, _| live_hwnds.contains(hwnd));
+
+        for card in visible {
+            if let Some(ref thumb) = card.thumbnail
+                && thumb.is_valid()
+            {
+                let sig = rgba_image_sig(thumb);
+                if self.window_fan_thumb_sigs.get(&card.hwnd) != Some(&sig)
+                    || !self.window_fan_thumbs.contains_key(&card.hwnd)
+                {
+                    let px = self.window_fan_thumbs.entry(card.hwnd).or_default();
+                    px.set(thumb.width, thumb.height, thumb.rgba.clone());
+                    self.window_fan_thumb_sigs.insert(card.hwnd, sig);
+                }
+            } else {
+                self.window_fan_thumbs.remove(&card.hwnd);
+                self.window_fan_thumb_sigs.remove(&card.hwnd);
+            }
+
+            if let Some(ref icon_img) = card.app_icon
+                && icon_img.is_valid()
+            {
+                let sig = rgba_image_sig(icon_img);
+                if self.window_fan_icon_sigs.get(&card.hwnd) != Some(&sig)
+                    || !self.window_fan_icons.contains_key(&card.hwnd)
+                {
+                    let px = self.window_fan_icons.entry(card.hwnd).or_default();
+                    let _ = load_straight_rgba(
+                        px,
+                        icon_img.width,
+                        icon_img.height,
+                        icon_img.rgba.clone(),
+                    );
+                    self.window_fan_icon_sigs.insert(card.hwnd, sig);
+                }
+            } else {
+                self.window_fan_icons.remove(&card.hwnd);
+                self.window_fan_icon_sigs.remove(&card.hwnd);
+            }
+        }
+    }
+
+    pub(crate) fn sync_downloads_stack_icons(&mut self) {
+        let PopoverContent::DownloadsStack { ref items, .. } = self.content else {
+            self.downloads_stack_icons.clear();
+            self.downloads_stack_icon_sigs.clear();
+            return;
+        };
+        let visible = &items[..items.len().min(DOWNLOADS_STACK_MAX_ITEMS)];
+        let mut live_paths: HashSet<&str> = HashSet::with_capacity(visible.len());
+        for item in visible {
+            if item.icon.as_ref().is_some_and(RgbaImage::is_valid) {
+                live_paths.insert(item.full_path.as_str());
+            }
+        }
+        self.downloads_stack_icons
+            .retain(|k, _| live_paths.contains(k.as_str()));
+        self.downloads_stack_icon_sigs
+            .retain(|k, _| live_paths.contains(k.as_str()));
+
+        for item in visible {
+            let Some(ref img) = item.icon else {
+                continue;
+            };
+            if !img.is_valid() {
+                continue;
+            }
+            let sig = rgba_image_sig(img);
+            if self.downloads_stack_icon_sigs.get(&item.full_path) == Some(&sig)
+                && self.downloads_stack_icons.contains_key(&item.full_path)
+            {
+                continue;
+            }
+            let px = self
+                .downloads_stack_icons
+                .entry(item.full_path.clone())
+                .or_default();
+            if load_straight_rgba(px, img.width, img.height, img.rgba.clone()) {
+                self.downloads_stack_icon_sigs
+                    .insert(item.full_path.clone(), sig);
+            } else {
+                self.downloads_stack_icons.remove(&item.full_path);
+                self.downloads_stack_icon_sigs.remove(&item.full_path);
+            }
+        }
+    }
+
+    pub(crate) fn sync_notification_icons(&mut self) {
+        let PopoverContent::NotificationCenter(ref nc) = self.content else {
+            self.notification_icons.clear();
+            return;
+        };
+        let mut live_keys: HashSet<&str> = HashSet::new();
+        for item in &nc.items {
+            if !item.icon_key.is_empty() && item.icon.as_ref().is_some_and(RgbaImage::is_valid) {
+                live_keys.insert(item.icon_key.as_str());
+            }
+        }
+        self.notification_icons
+            .retain(|k, _| live_keys.contains(k.as_str()));
+
+        for item in &nc.items {
+            if item.icon_key.is_empty() {
+                continue;
+            }
+            if let Some(ref img) = item.icon
+                && img.is_valid()
+                && !self.notification_icons.contains_key(&item.icon_key)
+            {
+                let px = Pixels::new();
+                if load_straight_rgba(&px, img.width, img.height, img.rgba.clone()) {
+                    self.notification_icons.insert(item.icon_key.clone(), px);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_sheet_live_handles(&self) {
+        let progress = self.sheet_anim.pos.clamp(0.0, 1.0);
+        let reduce_motion =
+            crate::motion::ShellMotionProfile::from_config(&self.motion_config, self.reduce_motion)
+                .reduce_motion;
+        let (_, card_h) = super::super::layout::compute_popover_size_dip(&self.content);
+        let [ox, oy, ow, oh] = self.sheet_origin_rect_dip;
+        let remaining = if reduce_motion { 0.0 } else { 1.0 - progress };
+        let dx = (ox + ow * 0.5 - crate::tokens::CONTROL_CENTER_WIDTH_DIP * 0.5) * remaining;
+        let dy = (oy + oh * 0.5 - card_h * 0.5) * remaining + self.sheet_push_up_dy.min(0.0) * 0.65;
+        let zoom = 1.0 - 0.48 * remaining;
+        let raw_opacity = ((progress - 0.15) / 0.7).clamp(0.0, 1.0);
+        let sheet_opacity = if raw_opacity >= 0.99 { 1.0 } else { raw_opacity };
+        let bento_opacity = (1.0 - progress / 0.45).max(0.0);
+        let bento_scale = if reduce_motion {
+            1.0
+        } else {
+            1.0 - progress * 0.12
+        };
+
+        self.sheet_live_offset.snap([dx, dy]);
+        self.sheet_live_scale.snap(zoom);
+        self.sheet_live_opacity.snap(sheet_opacity);
+        self.bento_live_opacity.snap(bento_opacity);
+        self.bento_live_scale.snap(bento_scale);
+    }
+}

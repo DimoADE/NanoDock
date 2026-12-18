@@ -1,0 +1,119 @@
+//! Live Windows Taskbar Window Model, Shell Hook / WinEvent Tracking, Pinned `.lnk`
+//! Shortcut Merging, Window Activation/Minimize Toggle, and System Status APIs.
+
+mod actions;
+mod enumerate;
+mod events;
+mod fullscreen;
+mod geometry;
+mod own_apps;
+mod registry;
+pub mod dock_status;
+mod system_status;
+
+pub use actions::{
+    CycleWindowCandidate, activate_or_toggle_app, close_all_windows,
+    close_all_windows_for_app_hwnd, cycle_foreground_app_windows, force_grant_window_foreground,
+    force_quit_app, force_quit_app_by_hwnd, launch_new_window, launch_new_window_with_result,
+    launch_path_deelevated, launch_path_deelevated_with_result, minimize_all_windows,
+    minimize_all_windows_for_app_hwnd, promote_launched_window_to_foreground, quit_app,
+    quit_pids_safely, restore_window_preserve_others, select_next_cycle_window,
+};
+pub(crate) use actions::{
+    activate_non_minimized_hwnd, focus_window_hwnd, post_polite_close_to_hwnd,
+};
+
+pub use enumerate::{
+    BackgroundWindowProbe, DockAppEntry, DockOrderTracker, DockSnapshot, DockWindowItem,
+    ForegroundInfo, ForegroundWindowProps, PinnedShortcut, RunningWindowInfo, ShortcutTargetMeta,
+    WindowFilterInput, best_pinned_match, canonical_app_family_stem, enumerate_taskbar_windows,
+    extract_app_install_dirs, extract_msix_package_family_name, extract_profile_directory_arg,
+    extract_squirrel_process_start_arg, get_foreground_info, has_tasklist_deleted_prop,
+    ignore_background_processes_enabled, is_background_placeholder_class,
+    is_background_placeholder_window, is_eligible_foreground_menubar_window,
+    is_empty_immersive_shell_host, is_manageable_foreground_window,
+    is_shell_desktop_or_taskbar_class, is_taskbar_eligible_window,
+    is_taskbar_eligible_window_with_props, load_pinned_shortcuts_from_dir,
+    load_pinned_taskbar_shortcuts, merge_pinned_and_running, normalize_helper_exe_path,
+    normalize_path_key, pinned_match_score, resolve_shortcut_target_meta,
+    set_ignore_background_processes, squirrel_stub_matches,
+};
+pub(crate) use enumerate::{
+    aumid_family_stem, has_window_title_nonblocking, is_explorer_file_manager,
+    known_alias_family_stem, normalize_app_id, query_process_exe_and_aumid, query_window_aumid,
+};
+#[allow(unused_imports)]
+pub(crate) use enumerate::read_window_title_nonblocking;
+
+pub use events::{
+    BackdropWinEventCallback, BackdropWinEventGuard, BackdropWinEventKind, CoalescedWinEventBatch,
+    HSHELL_FLASH_CODE, ScreenshotWakeCallback, TrayHoverWinEventCallback,
+    WINEVENT_FRAME_COALESCE_MS, WinEventFrameCoalescer, WindowFlashEvent, WindowTracker,
+    dispatch_win_event_for_test, is_focus_or_minimize_win_event, is_foreground_location_dirty,
+    is_screenshot_overlay_dirty, is_shell_flash_code, is_window_movesize_active,
+    register_backdrop_win_event_listener, resolve_flash_event_for_snapshot,
+    set_screenshot_overlay_active_hint, set_screenshot_overlay_wake_callback,
+    set_tray_hover_winevent_watch, set_tray_hover_winevent_watch_with_pids,
+    should_accept_winevent_entry,
+    should_dispatch_tray_hover_winevent, take_external_foreground_zorder_dirty,
+    take_foreground_location_dirty, take_pending_genie_recapture_hwnd,
+    take_screenshot_overlay_dirty,
+};
+pub(crate) use events::current_process_id_cached;
+
+pub use fullscreen::{
+    FullscreenMonitorWindow, ImmersiveHideInput, MonitorWindowMode, MonitorWindowProbe, MonitorWindowSnapshot,
+    ScreenshotOverlayProbe, ScreenshotOverlayState, classify_monitor_window_modes,
+    detect_active_screenshot_overlay, evaluate_fullscreen_monitor_ids, evaluate_immersive_hide,
+    fullscreen_monitor_ids, fullscreen_monitor_ids_ignoring, is_bottom_aero_snap_rect,
+    is_clip_rect_confined_to_window, is_foreground_maximized_on_primary,
+    is_fullscreen_window_candidate, is_known_screenshot_tool_exe, is_monitor_fullscreen,
+    is_native_popup_menu_open, is_primary_monitor_fullscreen, is_screenshot_or_overlay_exe,
+    is_screenshot_overlay_class, is_screenshot_overlay_hwnd_still_active,
+    is_transient_unreserved_maximized_window, is_true_fullscreen_window_on_monitor,
+    probe_foreground_window_mode, probe_foreground_window_mode_with_maximized,
+    query_active_focus_monitor, query_active_screenshot_overlay, query_monitor_window_modes_with_maximized,
+    query_immersive_hide_snapshot, query_monitor_window_modes, query_monitor_window_snapshot, rect_covers_monitor,
+    rect_covers_monitor_with_tolerance,
+};
+pub(crate) use fullscreen::is_wallpaper_engine_or_lively_exe;
+
+pub use geometry::{
+    DEFAULT_WINDOW_RESIZE_MAX_MS, DEFAULT_WINDOW_RESIZE_MIN_MS, DesktopWindowPlacement,
+    DockDodgeContext, DodgeWindowCandidate, OFFICIAL_WINDOW_RESIZE_SEC_PER_150PX, ScreenRectPx,
+    VisibleWindowRect, WindowResizeAnimator, apply_window_placement_on_usable_desktop,
+    compute_usable_desktop_window_rect, compute_window_resize_duration_ms,
+    compute_window_resize_duration_ms_from_rects, enumerate_visible_window_rects,
+    evaluate_should_dodge_maximized_windows, evaluate_should_dodge_windows,
+    find_window_rect_at_point, get_cursor_pos_px, interpolate_window_rect,
+    is_bottom_dock_obstructed, query_primary_usable_desktop_rect,
+    query_should_dodge_maximized_windows, query_should_dodge_windows,
+    query_usable_desktop_rect_for_hwnd, query_usable_desktop_rect_for_hwnd_on_active_dock,
+    rect_overlaps_dock_resting_zone, rect_spans_workarea_height, resolve_window_app_name,
+    usable_desktop_rect, usable_desktop_rect_for_monitor,
+};
+
+pub use own_apps::{
+    OWN_APP_ID_FILES, OWN_APP_ID_MONITOR, OWN_APP_ID_SEARCH, OWN_APP_ID_SETTINGS,
+    OWN_APP_ID_WIDGETS, OwnAppWindowSpec,
+    is_own_app_window, is_own_managed_app_id, own_app_hwnds_for_id, own_app_window_spec,
+    register_own_app_window, unregister_own_app_window,
+};
+pub(crate) use own_apps::is_own_shell_overlay_hwnd;
+
+pub use registry::{
+    TrackedWindowRecord, WindowLifecycleCallback, WindowLifecycleEvent, WindowRegistry,
+    WindowUpsertOutcome,
+};
+
+pub use system_status::{
+    FastTelemetrySample, SystemLocale, SystemStatus, detect_system_locale,
+    detect_system_locale_is_zh, format_macos_datetime, format_macos_datetime_for_locale,
+    format_macos_datetime_localized, format_macos_datetime_parts,
+    format_macos_datetime_parts_for_locale, get_system_status, get_system_status_for_locale,
+    get_system_status_localized, local_timezone_city_label, local_utc_offset_secs,
+    query_user_preferred_ui_languages, sample_fast_cpu_memory_battery,
+};
+
+#[cfg(test)]
+mod tests;

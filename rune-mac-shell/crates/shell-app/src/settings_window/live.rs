@@ -1,0 +1,110 @@
+//! Apply a committed settings snapshot after releasing the store lock.
+use crate::state::ShellRuntime;
+use shell_ui::UiLocale;
+use shell_win32::{NanoFilesPreferences, ShellSettings};
+
+impl ShellRuntime {
+    pub fn notify_files_preferences_changed(&self, prefs: &NanoFilesPreferences) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.files_prefs_sync_cb) {
+            cb(prefs);
+        }
+    }
+
+    pub(crate) fn apply_settings_changes(&self, previous: &ShellSettings, cfg: &ShellSettings) {
+        if previous == cfg {
+            return;
+        }
+        let before = &previous.preferences;
+        let after = &cfg.preferences;
+        if before.hide_taskbar != after.hide_taskbar {
+            self.sync_taskbar_visibility(after.hide_taskbar);
+        }
+        // Note: `preferences.renderer` (wgpu adapter power preference) and `preferences.refresh_rate`
+        // (`rune::App::ambient_fps`, configured at App construction) take effect on next restart.
+        if before.tray_visibility != after.tray_visibility {
+            self.mark_window_event_dirty();
+            self.notify_autohide_poller();
+        }
+        if before.theme != after.theme {
+            self.apply_personalize_snapshot(self.personalize_snapshot());
+            self.sync_search_appearance();
+            if let Some(cb) = std::sync::OnceLock::get(&self.radial_backdrop_sync_cb) {
+                cb(self.effective_reduce_transparency());
+            }
+        }
+        if before.tiled_sidebar != after.tiled_sidebar {
+            self.sync_files_appearance();
+            self.sync_monitor_appearance();
+            self.sync_archive_appearance();
+            self.sync_appmgr_appearance();
+            self.sync_widget_gallery_appearance();
+        }
+        if previous.language != cfg.language
+            && let Some(locale) = UiLocale::from_code(&cfg.language)
+            && locale != self.locale()
+        {
+            self.set_locale(locale);
+        }
+        self.apply_dock_changes(Some(previous), cfg);
+        self.apply_service_settings(previous, cfg);
+        if previous.launcher_mode != cfg.launcher_mode
+            || previous.launcher_rows != cfg.launcher_rows
+            || previous.launcher_columns != cfg.launcher_columns
+            || previous.excluded_processes != cfg.excluded_processes
+            || before.source != after.source
+            || before.folders != after.folders
+            || before.hide_labels != after.hide_labels
+            || before.search_position != after.search_position
+            || before.shortcut != after.shortcut
+            || before.paging != after.paging
+            || before.scale != after.scale
+        {
+            self.refresh_apps_launcher();
+        }
+        if previous.global_menu != cfg.global_menu
+            || previous.show_network_speed != cfg.show_network_speed
+            || previous.show_cpu != cfg.show_cpu
+            || previous.show_memory != cfg.show_memory
+            || previous.show_temperature != cfg.show_temperature
+            || previous.show_ime != cfg.show_ime
+            || previous.show_lyrics != cfg.show_lyrics
+            || before.monitor_icon != after.monitor_icon
+            || before.hardware != after.hardware
+            || before.media != after.media
+        {
+            self.refresh_finder_services();
+        }
+        if before.date_style != after.date_style
+            || before.twelve_hour != after.twelve_hour
+            || before.zone != after.zone
+        {
+            self.notify_status_worker();
+        }
+        if (before.shortcuts != after.shortcuts
+            || before.files.enabled != after.files.enabled
+            || before.files.intercept_win_e != after.files.intercept_win_e)
+            && let Some(cb) = std::sync::OnceLock::get(&self.shortcut_reload_cb)
+        {
+            cb();
+        }
+        if before.files != after.files {
+            if !self.is_headless && let Err(err) = shell_win32::folder_handler::update(&after.files) {
+                shell_win32::log_warn(format!("NanoFiles folder registration failed: {err}"));
+            }
+            self.notify_files_preferences_changed(&after.files);
+        }
+        if before.shot != after.shot {
+            self.notify_shot_prefs_changed(after.shot.clone());
+        }
+        if before.nano_monitor != after.nano_monitor {
+            self.sync_monitor_preferences();
+        }
+        if before.search != after.search {
+            self.notify_search_preferences_changed(&after.search);
+        }
+        if before.app_manager != after.app_manager {
+            self.sync_appmgr_prefs(&after.app_manager);
+        }
+        self.refresh_settings_window();
+    }
+}

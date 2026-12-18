@@ -1,0 +1,19 @@
+//! Asynchronous Win32 directory listing, natural sorting, filtering, search, and folder sizing.
+
+mod natural_sort;
+mod search;
+mod win32_enum;
+
+pub use natural_sort::{
+    CompiledFilter, build_expanded_tree, filter_entries, matches_filter, natural_cmp, sort_entries,
+    wildcard_match,
+};
+pub use search::{
+    FolderSizeResult, IndexSearchProvider, SearchOptions, calculate_folder_size,
+    calculate_folder_size_async, search_directory, search_directory_async,
+    search_directory_async_with_provider, search_directory_with_provider,
+};
+pub use win32_enum::{
+    RawFindItem, enumerate_raw_dir, enumerate_raw_dir_stream, filetime_to_unix_secs,
+    is_network_path, list_directory, list_directory_async,
+};

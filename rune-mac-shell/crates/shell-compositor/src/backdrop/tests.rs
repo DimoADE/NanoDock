@@ -1,0 +1,972 @@
+use super::*;
+use windows_core::w;
+
+#[test]
+fn backdrop_region_scales_and_clamps_corner_radius() {
+    let region = BackdropRegion::new(200.0, 62.0, 560.0, 64.0, 16.0);
+    let px = region.to_physical_px(1.5);
+    assert!((px.x - 300.0).abs() < 1e-4);
+    assert!((px.y - 93.0).abs() < 1e-4);
+    assert!((px.width - 840.0).abs() < 1e-4);
+    assert!((px.height - 96.0).abs() < 1e-4);
+    assert!((px.corner_radius - 24.0).abs() < 1e-4);
+    assert!(!px.is_empty());
+
+    // Oversized corner radius clamps to min(width, height) / 2.
+    let oversized = BackdropRegion::new(0.0, 0.0, 100.0, 40.0, 99.0).to_physical_px(2.0);
+    assert!((oversized.corner_radius - 40.0).abs() < 1e-4);
+
+    // Invalid scale falls back to 1.0; negative width clamps to 0 (empty).
+    let bad = BackdropRegion::new(10.0, 20.0, -5.0, 30.0, 8.0).to_physical_px(-2.0);
+    assert!(bad.is_empty());
+    assert_eq!(bad.width, 0.0);
+    assert_eq!(bad.corner_radius, 0.0);
+}
+
+#[test]
+fn squircle_contour_satisfies_n4_equation_bounds_and_symmetry() {
+    let w = 400.0_f32;
+    let h = 64.0_f32;
+    let r = 16.0_f32;
+    let pts = generate_squircle_contour(w, h, r, 16);
+
+    // 4 corners * (2 * 16 + 1) points = 132 distinct vertices on a non-square pill.
+    assert!(pts.len() >= 120, "expected dense smooth contour, got {}", pts.len());
+
+    // Every vertex stays strictly inside [0, w] x [0, h].
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &[x, y] in &pts {
+        assert!(x >= -1e-4 && x <= w + 1e-4, "x out of bounds: {x}");
+        assert!(y >= -1e-4 && y <= h + 1e-4, "y out of bounds: {y}");
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+
+        // Check exact n = 4.0 superellipse SDF = 0 at every corner vertex.
+        let dx = ((x - w * 0.5).abs() - (w * 0.5 - r)).max(0.0);
+        let dy = ((y - h * 0.5).abs() - (h * 0.5 - r)).max(0.0);
+        let norm4 = (dx.powi(4) + dy.powi(4)).powf(0.25);
+        assert!(
+            (norm4 - r).abs() < 1e-3,
+            "point ({x}, {y}) deviates from n=4 squircle: norm4={norm4}, expected {r}"
+        );
+    }
+
+    // Exact bounding box extents touch all four sides.
+    assert!(min_x.abs() < 1e-4);
+    assert!((max_x - w).abs() < 1e-4);
+    assert!(min_y.abs() < 1e-4);
+    assert!((max_y - h).abs() < 1e-4);
+
+    // Horizontal and vertical mirror symmetry: every point's reflections exist in the contour.
+    for &[x, y] in &pts {
+        let has_mirror_x = pts
+            .iter()
+            .any(|&[mx, my]| (mx - (w - x)).abs() < 1e-3 && (my - y).abs() < 1e-3);
+        let has_mirror_y = pts
+            .iter()
+            .any(|&[mx, my]| (mx - x).abs() < 1e-3 && (my - (h - y)).abs() < 1e-3);
+        assert!(has_mirror_x, "missing X-mirror for ({x}, {y})");
+        assert!(has_mirror_y, "missing Y-mirror for ({x}, {y})");
+    }
+}
+
+#[test]
+fn squircle_contour_handles_zero_radius_and_degenerate_sizes() {
+    let rect = generate_squircle_contour(120.0, 28.0, 0.0, 16);
+    assert_eq!(
+        rect,
+        vec![[0.0, 0.0], [120.0, 0.0], [120.0, 28.0], [0.0, 28.0]]
+    );
+
+    assert!(generate_squircle_contour(0.0, 28.0, 10.0, 16).is_empty());
+    assert!(generate_squircle_contour(120.0, -4.0, 10.0, 16).is_empty());
+    assert!(generate_squircle_contour(f32::NAN, 28.0, 10.0, 16).is_empty());
+
+    // Square with full corner radius (r = w/2 = h/2) produces clean deduplicated superellipse.
+    let sq = generate_squircle_contour(60.0, 60.0, 50.0, 8);
+    assert!(sq.len() >= 60);
+    for pair in sq.windows(2) {
+        let dist = (pair[0][0] - pair[1][0]).hypot(pair[0][1] - pair[1][1]);
+        assert!(dist > 1e-4, "unexpected duplicate consecutive vertex");
+    }
+}
+
+#[test]
+fn saturation_color_matrix_invariants() {
+    // Saturation = 1.0 must be exact 5x4 identity.
+    let id = saturation_color_matrix(1.0);
+    let expected_id = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    for (a, b) in id.iter().zip(expected_id.iter()) {
+        assert!((a - b).abs() < 1e-6);
+    }
+
+    // Neutral gray (v, v, v) must stay invariant under any saturation boost.
+    let boosted = saturation_color_matrix(1.38);
+    let v = 0.6_f32;
+    let out_r = v * boosted[0] + v * boosted[4] + v * boosted[8];
+    let out_g = v * boosted[1] + v * boosted[5] + v * boosted[9];
+    let out_b = v * boosted[2] + v * boosted[6] + v * boosted[10];
+    assert!((out_r - v).abs() < 1e-5);
+    assert!((out_g - v).abs() < 1e-5);
+    assert!((out_b - v).abs() < 1e-5);
+
+    // Pure red becomes more saturated (red > 1.0, green/blue < 0.0 before clamp).
+    assert!(boosted[0] > 1.0);
+    assert!(boosted[1] < 0.0);
+}
+
+#[test]
+fn attach_rejects_null_hwnd() {
+    assert!(matches!(
+        HostBackdropController::attach(0),
+        Err(CompositorError::InvalidHwnd(0))
+    ));
+}
+
+#[test]
+fn public_handles_meet_thread_safety_bounds() {
+    fn assert_send<T: Send>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send::<HostBackdropController>();
+    assert_send::<crate::ClickThroughSubclass>();
+    assert_send_sync::<crate::InteractiveHitRegions>();
+}
+
+#[test]
+fn live_hwnd_host_backdrop_effect_squircle_and_120hz_spring_sync() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    // Create a temporary hidden WS_POPUP HWND with WS_EX_NOREDIRECTIONBITMAP (matching Rune's
+    // transparent DirectComposition window setup).
+    let hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-backdrop"),
+            WS_POPUP,
+            0,
+            0,
+            1000,
+            160,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let mut controller =
+        HostBackdropController::attach(hwnd.0 as isize).expect("HostBackdropController::attach");
+    assert!(
+        controller.uses_effect_brush(),
+        "expected D2D1 GaussianBlur + ColorMatrix effect brush, fallback={:?}",
+        controller.last_fallback_reason()
+    );
+    assert!(
+        controller.last_fallback_reason().is_none(),
+        "unexpected attach fallback: {:?}",
+        controller.last_fallback_reason()
+    );
+
+    // Initial Dock pill update: continuous n=4.0 squircle clip must activate cleanly.
+    controller
+        .update_region(BackdropRegion::new(220.0, 62.0, 560.0, 64.0, 16.0), 1.5)
+        .expect("initial squircle update_region");
+    assert!(
+        controller.uses_squircle_clip(),
+        "expected continuous n=4.0 squircle CompositionPath clip, fallback={:?}",
+        controller.last_fallback_reason()
+    );
+    assert!(
+        controller.last_fallback_reason().is_none(),
+        "unexpected squircle fallback: {:?}",
+        controller.last_fallback_reason()
+    );
+
+    // Simulate 120 frames of 120 Hz spring expansion/contraction (in-place SetPath updates).
+    for frame in 0..120 {
+        let phase = (frame as f32 / 120.0) * std::f32::consts::TAU;
+        let expand = (phase.sin() * 0.5 + 0.5) * 64.0;
+        let width = 560.0 + expand;
+        let x = (1000.0 - width) * 0.5;
+        controller
+            .update_region(BackdropRegion::new(x, 62.0, width, 64.0, 16.0), 1.5)
+            .expect("120Hz spring update_region");
+        assert!(controller.uses_squircle_clip());
+    }
+    assert!(controller.last_fallback_reason().is_none());
+
+    // Transition to zero-radius MenuBar strip, hide, and return to squircle clip.
+    controller
+        .update_region(BackdropRegion::new(0.0, 0.0, 1000.0, 28.0, 0.0), 1.5)
+        .expect("menubar strip update_region");
+    assert!(!controller.uses_squircle_clip());
+
+    controller.hide().expect("hide");
+    controller
+        .update_region(BackdropRegion::new(220.0, 62.0, 560.0, 64.0, 16.0), 1.5)
+        .expect("restore squircle update_region");
+    assert!(controller.uses_squircle_clip());
+
+    drop(controller);
+    // SAFETY: Test-owned temporary window cleanup.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn backdrop_style_presets_match_macos_vibrancy_specs_and_attach_cleanly() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    const POPOVER_STYLE: BackdropStyle = BackdropStyle::popover();
+    const DOCK_MENUBAR_STYLE: BackdropStyle = BackdropStyle::dock_and_menubar();
+
+    assert_eq!(POPOVER_STYLE, BackdropStyle::regular_glass());
+    assert_eq!(DOCK_MENUBAR_STYLE, BackdropStyle::clear_glass());
+    assert_eq!(
+        POPOVER_STYLE,
+        BackdropStyle {
+            blur_sigma: 26.0,
+            saturation: 1.50,
+            use_effect_brush: true,
+        }
+    );
+    assert_eq!(
+        DOCK_MENUBAR_STYLE,
+        BackdropStyle {
+            blur_sigma: 20.0,
+            saturation: 1.42,
+            use_effect_brush: true,
+        }
+    );
+
+    let hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-popover-vibrancy"),
+            WS_POPUP,
+            0,
+            0,
+            320,
+            420,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let mut controller =
+        HostBackdropController::attach_with_style(hwnd.0 as isize, POPOVER_STYLE)
+            .expect("attach_with_style(BackdropStyle::popover())");
+    assert!(
+        controller.uses_effect_brush(),
+        "expected D2D1 effect brush for popover vibrancy preset, fallback={:?}",
+        controller.last_fallback_reason()
+    );
+    assert!(controller.last_fallback_reason().is_none());
+
+    controller
+        .update_region(BackdropRegion::new(0.0, 0.0, 320.0, 420.0, 16.0), 1.5)
+        .expect("popover squircle update_region");
+    assert!(controller.is_visible());
+    assert!(controller.uses_squircle_clip());
+
+    drop(controller);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn saturation_color_matrix_effect_clamps_output_property() {
+    let source_param: IGraphicsEffectSource =
+        CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))
+            .expect("CompositionEffectSourceParameter::Create")
+            .cast()
+            .expect("cast IGraphicsEffectSource");
+    let effect: IGraphicsEffectD2D1Interop = SaturationColorMatrixEffect {
+        name: RefCell::new(HSTRING::from("TestBackdropSaturation")),
+        source: source_param,
+        matrix: saturation_color_matrix(1.38),
+    }
+    .into();
+
+    let clamp_prop = unsafe { effect.GetProperty(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32) }
+        .expect("GetProperty(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT)");
+    assert!(
+        clamp_prop.GetBoolean().expect("GetBoolean"),
+        "SaturationColorMatrixEffect must clamp output channels to [0.0, 1.0]"
+    );
+
+    assert!(parse_raw_host_backdrop_env(Some("1")));
+    assert!(parse_raw_host_backdrop_env(Some("true")));
+    assert!(parse_raw_host_backdrop_env(Some("TRUE")));
+    assert!(parse_raw_host_backdrop_env(Some("yes")));
+    assert!(parse_raw_host_backdrop_env(Some("YES")));
+    assert!(parse_raw_host_backdrop_env(Some(" 1 ")));
+    assert!(!parse_raw_host_backdrop_env(None));
+    assert!(!parse_raw_host_backdrop_env(Some("")));
+    assert!(!parse_raw_host_backdrop_env(Some("0")));
+    assert!(!parse_raw_host_backdrop_env(Some("false")));
+}
+
+#[test]
+fn live_hwnd_zero_radius_menubar_maintains_explicit_clip_across_hide_show() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-menubar-zero-radius-clip"),
+            WS_POPUP,
+            0,
+            0,
+            2560,
+            28,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let mut controller = HostBackdropController::attach_with_style(
+        hwnd.0 as isize,
+        BackdropStyle::dock_and_menubar(),
+    )
+    .expect("attach_with_style");
+
+    let strip = BackdropRegion::new(0.0, 0.0, 2560.0, 28.0, 0.0);
+    controller
+        .update_region(strip, 1.0)
+        .expect("initial zero-radius MenuBar update_region");
+    assert!(controller.is_visible());
+    assert!(!controller.uses_squircle_clip());
+    assert!(controller.last_fallback_reason().is_none());
+
+    let initial_geo_ptr = match &controller.clip {
+        ActiveClip::RoundedRect(_, geo) => {
+            let sz = geo.Size().expect("geo.Size");
+            let r = geo.CornerRadius().expect("geo.CornerRadius");
+            assert!((sz.X - 2560.0).abs() < 1e-3);
+            assert!((sz.Y - 28.0).abs() < 1e-3);
+            assert_eq!(r.X, 0.0);
+            assert_eq!(r.Y, 0.0);
+            geo.as_raw()
+        }
+        _ => panic!("expected explicit ActiveClip::RoundedRect for zero-radius MenuBar strip"),
+    };
+
+    // Repeated identical update hits the early-return cache without replacing the clip.
+    controller
+        .update_region(strip, 1.0)
+        .expect("cached zero-radius MenuBar update_region");
+    match &controller.clip {
+        ActiveClip::RoundedRect(_, geo) => assert_eq!(geo.as_raw(), initial_geo_ptr),
+        _ => panic!("expected cached ActiveClip::RoundedRect"),
+    }
+
+    // Hiding shrinks the same RoundedRect clip in place to 0x0.
+    controller.hide().expect("hide zero-radius MenuBar");
+    assert!(!controller.is_visible());
+    assert!(!controller.uses_squircle_clip());
+    assert!(controller.last_fallback_reason().is_none());
+    match &controller.clip {
+        ActiveClip::RoundedRect(_, geo) => {
+            assert_eq!(
+                geo.as_raw(),
+                initial_geo_ptr,
+                "hide() must reuse existing RoundedRect geometry without COM churn"
+            );
+            let sz = geo.Size().expect("geo.Size after hide");
+            assert_eq!(sz.X, 0.0);
+            assert_eq!(sz.Y, 0.0);
+        }
+        _ => panic!("expected ActiveClip::RoundedRect to remain attached after hide"),
+    }
+
+    // Showing again restores the explicit 2560x28 r=0 clip in place with zero COM churn.
+    controller
+        .update_region(strip, 1.0)
+        .expect("restore zero-radius MenuBar update_region");
+    assert!(controller.is_visible());
+    assert!(!controller.uses_squircle_clip());
+    assert!(controller.last_fallback_reason().is_none());
+    match &controller.clip {
+        ActiveClip::RoundedRect(_, geo) => {
+            assert_eq!(
+                geo.as_raw(),
+                initial_geo_ptr,
+                "update_region() after hide() must reuse RoundedRect geometry in place"
+            );
+            let sz = geo.Size().expect("geo.Size after restore");
+            let r = geo.CornerRadius().expect("geo.CornerRadius after restore");
+            assert!((sz.X - 2560.0).abs() < 1e-3);
+            assert!((sz.Y - 28.0).abs() < 1e-3);
+            assert_eq!(r.X, 0.0);
+            assert_eq!(r.Y, 0.0);
+        }
+        _ => panic!("expected ActiveClip::RoundedRect after restore"),
+    }
+
+    drop(controller);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn apple_continuous_contour_matches_rune_sd_continuous_and_stays_inside_n4_squircle() {
+    let w = 600.0_f32;
+    let h = 64.0_f32;
+    let r = 18.0_f32;
+    let pts = generate_apple_continuous_contour(w, h, r, 32);
+    assert!(pts.len() >= 120, "expected smooth contour, got {}", pts.len());
+
+    let half_x = w * 0.5;
+    let half_y = h * 0.5;
+    let e = APPLE_CONTINUOUS_K * r;
+    let mut apple_corner_diag = f32::INFINITY;
+
+    for &[x, y] in &pts {
+        assert!((-1e-4..=w + 1e-4).contains(&x), "x out of bounds: {x}");
+        assert!((-1e-4..=h + 1e-4).contains(&y), "y out of bounds: {y}");
+
+        // Evaluate Rune's exact `sd_continuous` from `clip.wgsl`.
+        let px = (x - half_x).abs();
+        let py = (y - half_y).abs();
+        let qx = half_x - px;
+        let qy = half_y - py;
+        let vx = e - qx;
+        let vy = e - qy;
+        let sd = if vx <= 0.0 || vy <= 0.0 {
+            (-qx).max(-qy)
+        } else {
+            let theta = vy.atan2(vx);
+            vx.hypot(vy) - apple_continuous_rho(e, theta)
+        };
+        assert!(
+            sd.abs() < 0.04,
+            "vertex ({x}, {y}) drifted from Rune sd_continuous: sd={sd}"
+        );
+
+        if x >= half_x && y <= half_y {
+            apple_corner_diag = apple_corner_diag.min((w - x).hypot(y));
+        }
+    }
+
+    // Compare top-right diagonal inset against legacy `u^4 + v^4 = 1` superellipse:
+    // Apple's curve pulls inward by ~7.38 DIP vs ~4.05 DIP (~3.33 DIP difference), proving
+    // the old curve protruded outside Rune's corners while the new contour tracks it exactly.
+    let legacy = generate_squircle_contour(w, h, r, 16);
+    let legacy_corner_diag = legacy
+        .iter()
+        .filter(|&&[x, y]| x >= half_x && y <= half_y)
+        .map(|&[x, y]| (w - x).hypot(y))
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        apple_corner_diag - legacy_corner_diag > 3.0,
+        "expected Apple continuous corner inset ({apple_corner_diag}) > legacy n=4 ({legacy_corner_diag}) by > 3.0 DIP"
+    );
+
+    // Full-height pill where `e > half_y` must stay smoothly bounded with zero NaN/overshoot.
+    let full_pill = generate_apple_continuous_contour(200.0, 40.0, 20.0, 24);
+    assert!(full_pill.len() >= 80);
+    for &[x, y] in &full_pill {
+        assert!(x.is_finite() && y.is_finite());
+        assert!((-1e-4..=200.0 + 1e-4).contains(&x));
+        assert!((-1e-4..=40.0 + 1e-4).contains(&y));
+    }
+}
+
+#[test]
+fn figma_squircle_contour_tracks_liquid_glass_wgsl_across_smoothing_0_06_10() {
+    let w = 320.0_f32;
+    let h = 96.0_f32;
+    let r = 18.0_f32;
+    let half_x = w * 0.5;
+    let half_y = h * 0.5;
+
+    for sm in [0.0_f32, 0.3, FIGMA_CORNER_SMOOTHING_DEFAULT, 0.8, FIGMA_CORNER_SMOOTHING_FULL] {
+        let pts = generate_figma_squircle_contour(w, h, r, sm, 32);
+        assert!(pts.len() >= 120, "sm={sm}: expected smooth contour, got {}", pts.len());
+        for &[x, y] in &pts {
+            assert!((-1e-4..=w + 1e-4).contains(&x), "sm={sm}: x out of bounds: {x}");
+            assert!((-1e-4..=h + 1e-4).contains(&y), "sm={sm}: y out of bounds: {y}");
+            let sd = eval_figma_squircle_sdf(x - half_x, y - half_y, half_x, half_y, r, sm);
+            assert!(
+                sd.abs() < 0.04,
+                "sm={sm}: vertex ({x}, {y}) drifted from liquid_glass.wgsl sd_figma_squircle: sd={sd}"
+            );
+        }
+
+        // Mirror symmetry across both axes.
+        for &[x, y] in &pts {
+            assert!(pts
+                .iter()
+                .any(|&[mx, my]| (mx - (w - x)).abs() < 1e-3 && (my - y).abs() < 1e-3));
+            assert!(pts
+                .iter()
+                .any(|&[mx, my]| (mx - x).abs() < 1e-3 && (my - (h - y)).abs() < 1e-3));
+        }
+    }
+
+    // `sm = 0.6` must match `generate_apple_continuous_contour` vertex-for-vertex.
+    assert_eq!(
+        generate_figma_squircle_contour(w, h, r, FIGMA_CORNER_SMOOTHING_DEFAULT, 32),
+        generate_apple_continuous_contour(w, h, r, 32)
+    );
+
+    // Verify exact geometric signature across `sm = 0.0 / 0.6 / 1.0`:
+    // - `sm = 0.0` (circular): diagonal inset == `r * (sqrt(2) - 1)` (~7.456 DIP at r=18)
+    // - `sm = 0.6` (Apple `CONTINUOUS_K`): slightly squarer apex (~7.380 DIP) with extended `K*r` run-in
+    // - `sm = 1.0` (`K=2.0, n=2.75` full superellipse): deep diagonal inset (~11.34 DIP, > +3.0 DIP vs 0.6)
+    let diag_inset = |pts: &[[f32; 2]]| -> f32 {
+        pts.iter()
+            .filter(|&&[x, y]| x >= half_x && y <= half_y)
+            .map(|&[x, y]| (w - x).hypot(y))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let d0 = diag_inset(&generate_figma_squircle_contour(w, h, r, 0.0, 32));
+    let d06 = diag_inset(&generate_figma_squircle_contour(w, h, r, 0.6, 32));
+    let d10 = diag_inset(&generate_figma_squircle_contour(w, h, r, 1.0, 32));
+    let expected_circ = r * (std::f32::consts::SQRT_2 - 1.0);
+    assert!(
+        (d0 - expected_circ).abs() < 0.05,
+        "sm=0.0 diagonal inset must match circle r*(sqrt(2)-1)={expected_circ}, got {d0}"
+    );
+    assert!(
+        d06 < d0 && (d0 - d06) < 0.2,
+        "sm=0.6 Apple continuous corner must sit ~0.08 DIP squarer than circle: d0={d0}, d0.6={d06}"
+    );
+    assert!(
+        d10 > d06 + 3.0,
+        "sm=1.0 full superellipse must pull diagonal > 3.0 DIP further inward than sm=0.6: d0.6={d06}, d1.0={d10}"
+    );
+
+    // Full-height capsule with `sm = 1.0` must stay finite and bounded.
+    let cap = generate_figma_squircle_contour(200.0, 40.0, 20.0, FIGMA_CORNER_SMOOTHING_FULL, 24);
+    assert!(cap.len() >= 80);
+    for &[x, y] in &cap {
+        assert!(x.is_finite() && y.is_finite());
+        assert!((-1e-4..=200.0 + 1e-4).contains(&x));
+        assert!((-1e-4..=40.0 + 1e-4).contains(&y));
+    }
+}
+
+#[test]
+fn pure_translation_skips_squircle_path_geometry_rebuild() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-translation"),
+            WS_POPUP,
+            0,
+            0,
+            600,
+            400,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let Ok(mut controller) = HostBackdropController::attach(hwnd.0 as isize) else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    };
+    controller
+        .update_region(BackdropRegion::new(100.0, 200.0, 344.0, 92.0, 20.0), 1.5)
+        .expect("initial squircle region");
+    let initial_clip_ptr = match &controller.clip {
+        ActiveClip::Squircle(clip, _) => clip.as_raw(),
+        _ => {
+            drop(controller);
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        }
+    };
+    let initial_geo_ptr = match &controller.clip {
+        ActiveClip::Squircle(_, geo) => geo.as_raw(),
+        _ => unreachable!(),
+    };
+
+    // Translate X/Y with identical width, height, and corner radius: must keep the exact same
+    // clip and CompositionPathGeometry without calling SetPath / recreating COM objects.
+    controller
+        .update_region(BackdropRegion::new(118.0, 224.0, 344.0, 92.0, 20.0), 1.5)
+        .expect("pure translation update");
+    match &controller.clip {
+        ActiveClip::Squircle(clip, geo) => {
+            assert_eq!(clip.as_raw(), initial_clip_ptr);
+            assert_eq!(geo.as_raw(), initial_geo_ptr);
+        }
+        _ => panic!("expected squircle clip to be preserved on pure translation"),
+    }
+
+    drop(controller);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn attach_center_mist_uses_colorless_translucent_blur_without_gray_veil() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows_core::w;
+
+    let hinstance = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            w!("STATIC"),
+            w!("NanoDockCenterMistUnitTest"),
+            WS_POPUP,
+            -32000,
+            -32000,
+            640,
+            720,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let controller = HostBackdropController::attach_center_mist(hwnd.0 as isize, 640, 720)
+        .expect("attach_center_mist");
+    assert!(controller.uses_effect_brush());
+    assert_eq!(controller.style().blur_sigma, 40.0);
+    assert_eq!(
+        controller.style().saturation,
+        1.0,
+        "center mist must preserve original backdrop chroma without gray desaturation"
+    );
+    assert_eq!(
+        controller.root.Children().unwrap().Count().unwrap(),
+        1,
+        "center mist must not stack a gray-tinted veil visual above the blur surface"
+    );
+    let mask = controller.mist_alpha_mask().expect("mist_alpha_mask");
+    let stops = mask.ColorStops().expect("ColorStops");
+    let first = stops.GetAt(0).unwrap().Color().unwrap();
+    let last = stops.GetAt(stops.Size().unwrap() - 1).unwrap().Color().unwrap();
+    assert_eq!((first.R, first.G, first.B), (255, 255, 255));
+    assert!(
+        (160..=220).contains(&first.A),
+        "center mist peak alpha should stay semi-transparent, got {}",
+        first.A
+    );
+    assert_eq!(last.A, 0, "center mist must fade smoothly to fully transparent");
+
+    drop(controller);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn tinted_center_mist_matrix_aligns_with_dock_clear_tinted_and_frosted() {
+    let neutral = tinted_saturation_color_matrix(1.0, [0.5, 0.5, 0.5, 0.0]);
+    assert_eq!(neutral, saturation_color_matrix(1.0));
+
+    let dark_tinted = CenterMistStyle {
+        dark: true,
+        frosted: false,
+        tinted: true,
+        blur_percent: 25,
+    };
+    let dark_clear = CenterMistStyle {
+        tinted: false,
+        ..dark_tinted
+    };
+    let dark_frosted = CenterMistStyle {
+        frosted: true,
+        ..dark_tinted
+    };
+    let light_tinted = CenterMistStyle {
+        dark: false,
+        frosted: false,
+        tinted: true,
+        blur_percent: 25,
+    };
+    let light_clear = CenterMistStyle {
+        tinted: false,
+        ..light_tinted
+    };
+    let light_frosted = CenterMistStyle {
+        frosted: true,
+        ..light_tinted
+    };
+    let m_dt = dark_tinted.color_matrix();
+    let m_dc = dark_clear.color_matrix();
+    let m_df = dark_frosted.color_matrix();
+    let m_lt = light_tinted.color_matrix();
+    let m_lc = light_clear.color_matrix();
+    let m_lf = light_frosted.color_matrix();
+    let apply_white = |m: [f32; 20]| m[0] + m[4] + m[8] + m[16];
+    let apply_black = |m: [f32; 20]| m[16];
+    assert!(apply_white(m_dt) < 0.35, "dark tinted mist should strongly darken bright backdrops");
+    assert!(apply_white(m_df) < 0.40, "dark frosted mist should clearly darken bright backdrops");
+    assert!(apply_white(m_dt) < apply_white(m_dc));
+    assert!(apply_white(m_dc) < 0.46, "dark clear mist should noticeably darken bright backdrops");
+    assert!(apply_white(m_lt) < apply_white(m_lc));
+    assert!(apply_white(m_lt) < 0.38, "light tinted mist must darken bright backdrops for white card text");
+    assert!(apply_white(m_lf) < 0.42, "light frosted mist must darken bright backdrops for white card text");
+    assert!(apply_white(m_lc) < 0.48, "light clear mist must darken bright backdrops for white card text");
+    assert!(apply_black(m_dt) < 0.06, "dark mist must keep dark wallpapers deeply dark");
+    assert!(apply_black(m_lt) < 0.08, "light mist must stay dark rather than casting light-gray haze");
+    assert!(apply_black(m_lc) < 0.08, "light clear mist must deepen dark wallpapers without milky gray lift");
+    assert!(dark_tinted.blur_sigma() > 24.0);
+}
+
+#[test]
+fn set_blur_sigma_updates_animatable_property_in_place_without_rebuilding_brush() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-blur-sigma-inplace"),
+            WS_POPUP,
+            0,
+            0,
+            320,
+            240,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let mut controller =
+        HostBackdropController::attach_with_style(hwnd.0 as isize, BackdropStyle::clear_glass())
+            .expect("attach_with_style");
+    assert!(controller.uses_effect_brush());
+    assert!(
+        controller.is_blur_sigma_animatable(),
+        "BackdropBlur.StandardDeviation should register via CreateEffectFactoryWithProperties"
+    );
+    let initial_brush_ptr = controller.active_brush_raw_ptr();
+
+    for sigma in [12.0_f32, 28.5, 42.0, 20.0] {
+        controller.set_blur_sigma(sigma).expect("set_blur_sigma");
+        assert!((controller.style().blur_sigma - sigma).abs() < 1e-4);
+        assert_eq!(
+            controller.active_brush_raw_ptr(),
+            initial_brush_ptr,
+            "set_blur_sigma({sigma}) should update scalar property in place without rebuilding brush"
+        );
+    }
+
+    // Also verify single-pass attach_center_mist_styled attaches cleanly and supports live sigma updates.
+    drop(controller);
+    let mut mist = HostBackdropController::attach_center_mist_styled(
+        hwnd.0 as isize,
+        320,
+        240,
+        CenterMistStyle::default(),
+    )
+    .expect("attach_center_mist_styled");
+    assert!(mist.uses_effect_brush());
+    assert!(mist.is_blur_sigma_animatable());
+    let mist_brush_ptr = mist.active_brush_raw_ptr();
+    mist.set_blur_sigma(48.0).expect("mist set_blur_sigma");
+    assert_eq!(mist.active_brush_raw_ptr(), mist_brush_ptr);
+    drop(mist);
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn accelerated_figma_squircle_contour_matches_reference_24_step_bisection() {
+    fn reference_bisection_quarter(
+        width: f32,
+        height: f32,
+        corner_radius: f32,
+        sm: f32,
+        steps: usize,
+    ) -> Vec<[f32; 2]> {
+        let half_x = width * 0.5;
+        let half_y = height * 0.5;
+        let r = corner_radius.clamp(0.0, half_x.min(half_y));
+        let k_eff = if sm <= 0.001 {
+            1.0
+        } else if sm <= 0.601 {
+            APPLE_CONTINUOUS_K
+        } else {
+            let t = ((sm - 0.6) / 0.4).clamp(0.0, 1.0);
+            APPLE_CONTINUOUS_K + (2.0 - APPLE_CONTINUOUS_K) * t
+        };
+        let ex = (k_eff * r).min(half_x);
+        let ey = (k_eff * r).min(half_y);
+        let ox = half_x - ex;
+        let oy = half_y - ey;
+        let rho_hi = ex.hypot(ey) + 1.0;
+
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let frac = i as f32 / steps as f32;
+            let theta = std::f32::consts::FRAC_PI_2 * (1.0 - frac);
+            let cos_t = theta.cos();
+            let sin_t = theta.sin();
+            let mut lo = 0.0_f32;
+            let mut hi = rho_hi;
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                if eval_figma_squircle_sdf(
+                    ox + mid * cos_t,
+                    oy + mid * sin_t,
+                    half_x,
+                    half_y,
+                    r,
+                    sm,
+                ) <= 0.0
+                {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let rho = 0.5 * (lo + hi);
+            let px = (ox + rho * cos_t).clamp(0.0, half_x);
+            let py = (oy + rho * sin_t).clamp(0.0, half_y);
+            let qx = (half_x - px).clamp(0.0, half_x);
+            let qy = (half_y - py).clamp(0.0, half_y);
+            pts.push([width - qx, qy]);
+        }
+        pts
+    }
+
+    fn point_to_polyline_dist(p: [f32; 2], poly: &[[f32; 2]]) -> f32 {
+        let mut best = f32::INFINITY;
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            let abx = b[0] - a[0];
+            let aby = b[1] - a[1];
+            let len2 = abx * abx + aby * aby;
+            let t = if len2 > 1e-12 {
+                (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let proj_x = a[0] + t * abx;
+            let proj_y = a[1] + t * aby;
+            best = best.min((p[0] - proj_x).hypot(p[1] - proj_y));
+        }
+        best
+    }
+
+    let cases = [
+        (320.0_f32, 96.0_f32, 18.0_f32),
+        (560.0, 64.0, 16.0),
+        (200.0, 40.0, 20.0), // full-height pill
+        (120.0, 120.0, 24.0), // square card
+    ];
+    let smoothings = [0.0_f32, 0.15, 0.3, 0.45, 0.75, 0.85, 0.95, 1.0];
+
+    for (w, h, r) in cases {
+        let half_x = w * 0.5;
+        let half_y = h * 0.5;
+        for sm in smoothings {
+            let fast = generate_figma_squircle_contour(w, h, r, sm, 32);
+            let ref_q = reference_bisection_quarter(w, h, r, sm, 32);
+            assert!(fast.len() >= 60, "sm={sm} ({w}x{h} r={r}): len={}", fast.len());
+
+            let exact_analytic = sm <= 0.001 || (sm - 1.0).abs() <= 0.001;
+            let sdf_tol = if exact_analytic { 1e-4 } else { 0.04 };
+            for &[x, y] in &fast {
+                let sd = eval_figma_squircle_sdf(x - half_x, y - half_y, half_x, half_y, r, sm);
+                assert!(
+                    sd.abs() < sdf_tol,
+                    "sm={sm} ({w}x{h} r={r}): vertex ({x},{y}) sdf={sd} exceeds tolerance {sdf_tol}"
+                );
+            }
+            // Verify strict parity against the original 24-step bisection solver:
+            // - Intermediate `sm` (Newton): exact vertex-to-vertex match within `< 1e-4` px (~f32 ULP).
+            // - Exact analytic closed-form (`sm = 0.0, 1.0`): exact geometric curve match against the
+            //   closed contour polyline (collinear straight-edge vertices are not redundantly sampled).
+            for &[rx, ry] in &ref_q {
+                if exact_analytic {
+                    let dist = point_to_polyline_dist([rx, ry], &fast);
+                    assert!(
+                        dist < 0.02,
+                        "sm={sm} ({w}x{h} r={r}): analytic contour drifted {dist} px from 24-step bisection at ({rx},{ry})"
+                    );
+                } else {
+                    let min_dist = fast
+                        .iter()
+                        .map(|&[fx, fy]| (fx - rx).hypot(fy - ry))
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(
+                        min_dist < 1e-4,
+                        "sm={sm} ({w}x{h} r={r}): Newton contour drifted {min_dist} px from 24-step bisection at ({rx},{ry})"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-ci:
+    name: Windows Clippy, Tests & Release Build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rune-mac-shell
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify rune submodule checkout
+        working-directory: .
+        run: |
+          if (-not (Test-Path "rune-mac-shell/vendor/rune/crates/rune/Cargo.toml")) {
+            throw "Missing rune submodule checkout at rune-mac-shell/vendor/rune"
+          }
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rune-mac-shell -> target
+
+      - name: Run workspace clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Compile all workspace tests
+        run: cargo test --workspace --no-run
+
+      - name: Run architecture lints
+        run: cargo test -p shell-app --test architecture_lints
+
+      - name: Run tray-tap-dll tests
+        run: cargo test -p tray-tap-dll
+
+      - name: Run macos-optical CPU/layout tests
+        run: |
+          cargo test -p macos-optical --lib uniform_sizes
+          cargo test -p macos-optical --lib cpu_boot_flags
+          cargo test -p macos-optical --lib vibrant_blend
+
+      - name: Verify Release binaries build
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo build --release -p tray-tap-dll
+          $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = (Resolve-Path "target/release/tray_tap.dll").Path
+          cargo build --release -p shell-app
+          foreach ($bin in @("target/release/shell-app.exe", "target/release/tray_tap.dll")) {
+            if (-not (Test-Path $bin)) {
+              throw "Expected release binary not found: $bin"
+            }
+          }

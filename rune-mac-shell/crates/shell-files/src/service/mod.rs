@@ -1,0 +1,8 @@
+//! Unified `FilesEngine` service facade and asynchronous UI event protocol.
+
+mod engine;
+mod events;
+mod transfers;
+
+pub use engine::FilesEngine;
+pub use events::{FilesEvent, FilesWakeCallback};

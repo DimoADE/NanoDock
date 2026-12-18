@@ -1,0 +1,47 @@
+//! Taskbar window enumeration, foreground inspection, `.lnk` shortcuts, and Dock slot merging.
+
+mod filter;
+mod identity;
+mod live_windows;
+mod matching;
+mod merge;
+mod shortcuts;
+mod types;
+
+pub use filter::{
+    BackgroundWindowProbe, ForegroundWindowProps, WindowFilterInput, has_tasklist_deleted_prop,
+    ignore_background_processes_enabled, is_background_placeholder_class,
+    is_background_placeholder_window, is_eligible_foreground_menubar_window,
+    is_empty_immersive_shell_host, is_manageable_foreground_window,
+    is_shell_desktop_or_taskbar_class, is_taskbar_eligible_window,
+    is_taskbar_eligible_window_with_props, set_ignore_background_processes,
+};
+pub use identity::{
+    canonical_app_family_stem, extract_app_install_dirs, extract_msix_package_family_name,
+    extract_profile_directory_arg, extract_squirrel_process_start_arg, normalize_helper_exe_path,
+    normalize_path_key, squirrel_stub_matches,
+};
+pub(crate) use identity::{
+    aumid_family_stem, is_explorer_file_manager, known_alias_family_stem, normalize_app_id,
+};
+
+pub use live_windows::{enumerate_taskbar_windows, get_foreground_info};
+pub(crate) use live_windows::{
+    has_window_title_nonblocking, query_process_exe_and_aumid, query_window_aumid,
+    read_window_title_nonblocking,
+};
+pub(super) use live_windows::{
+    enumerate_taskbar_window_records, query_single_taskbar_window_record, read_dwm_cloaked,
+    read_window_class, resolve_effective_pid,
+};
+
+pub use matching::{best_pinned_match, pinned_match_score};
+pub use merge::{DockOrderTracker, merge_pinned_and_running};
+pub use shortcuts::{
+    load_pinned_shortcuts_from_dir, load_pinned_taskbar_shortcuts, resolve_shortcut_target_meta,
+};
+pub(super) use shortcuts::resolve_lnk_if_existing;
+pub use types::{
+    DockAppEntry, DockSnapshot, DockWindowItem, ForegroundInfo, PinnedShortcut, RunningWindowInfo,
+    ShortcutTargetMeta,
+};

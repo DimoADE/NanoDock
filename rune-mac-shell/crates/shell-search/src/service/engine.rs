@@ -1,0 +1,492 @@
+//! High-level `SearchEngine` coordinator managing tiered backends, queries, snapshots, and frecency.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
+
+use crate::fallback::walk_scanner::{default_fallback_roots, scan_fallback_roots};
+use crate::fallback::watcher::{FallbackWatcher, apply_fallback_path_event};
+use crate::hydrate::worker::hydrate_nodes;
+use crate::index::tree_path::{find_node_by_path, normalize_win_path_lower};
+use crate::index::volume_index::{ExcludeFilter, VolumeIndex};
+use crate::query::executor::execute_query;
+use crate::query::frecency::FrecencyStore;
+use crate::service::tier_a::{clone_volume_for_publish, run_tier_a_loop};
+use crate::service::tier_b::run_tier_b_loop;
+use crate::service::types::{
+    IndexBackendTier, IndexStatusSnapshot, SearchCategory, SearchEngineConfig, SearchHit,
+    SearchQueryRequest, SearchResponse, SearchSortColumn, VolumeStatusEntry,
+};
+use crate::snapshot::store::{load_snapshot, save_snapshot_atomic};
+use crate::usn::types::VolumeFsKind;
+use crate::usn::volume::is_process_elevated;
+
+const PERIODIC_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+struct EngineState {
+    tier: IndexBackendTier,
+    is_scanning: bool,
+    last_error: Option<String>,
+    dirty_since_snapshot: bool,
+    last_snapshot_at: Instant,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            tier: IndexBackendTier::TierCPortableFallback,
+            is_scanning: false,
+            last_error: None,
+            dirty_since_snapshot: false,
+            last_snapshot_at: Instant::now(),
+        }
+    }
+}
+
+/// Shared handle passed to Tier A/B/C background loops to publish snapshots and telemetry.
+#[derive(Clone)]
+pub(crate) struct BackendSink {
+    volumes: Arc<RwLock<Vec<Arc<VolumeIndex>>>>,
+    cached_for_resume: Arc<RwLock<Vec<VolumeIndex>>>,
+    state: Arc<RwLock<EngineState>>,
+    config: Arc<RwLock<SearchEngineConfig>>,
+}
+
+impl BackendSink {
+    pub(crate) fn take_cached_volumes(&self) -> Vec<VolumeIndex> {
+        std::mem::take(&mut *self.cached_for_resume.write())
+    }
+
+    pub(crate) fn publish_volumes(&self, vols: Vec<Arc<VolumeIndex>>) {
+        *self.volumes.write() = vols;
+    }
+
+    pub(crate) fn replace_single_volume(&self, updated: Arc<VolumeIndex>) {
+        let mut guard = self.volumes.write();
+        if let Some(slot) = guard
+            .iter_mut()
+            .find(|v| v.volume_guid.eq_ignore_ascii_case(&updated.volume_guid))
+        {
+            *slot = updated;
+        } else {
+            guard.push(updated);
+            guard.sort_by_key(|v| v.volume_id);
+        }
+    }
+
+    pub(crate) fn set_tier(&self, tier: IndexBackendTier) {
+        self.state.write().tier = tier;
+    }
+
+    pub(crate) fn set_scanning(&self, scanning: bool) {
+        self.state.write().is_scanning = scanning;
+    }
+
+    pub(crate) fn set_last_error(&self, err: Option<String>) {
+        self.state.write().last_error = err;
+    }
+
+    pub(crate) fn mark_dirty(&self) {
+        self.state.write().dirty_since_snapshot = true;
+    }
+
+    pub(crate) fn maybe_periodic_save(&self) {
+        let should_save = {
+            let st = self.state.read();
+            st.dirty_since_snapshot && st.last_snapshot_at.elapsed() >= PERIODIC_SNAPSHOT_INTERVAL
+        };
+        if should_save {
+            self.save_snapshot_now();
+        }
+    }
+
+    pub(crate) fn save_snapshot_now(&self) {
+        let Some(path) = self.config.read().snapshot_path.clone() else {
+            return;
+        };
+        let vols = self.volumes.read().clone();
+        if vols.is_empty() {
+            return;
+        }
+        if save_snapshot_atomic(&path, &vols).is_ok() {
+            let mut st = self.state.write();
+            st.dirty_since_snapshot = false;
+            st.last_snapshot_at = Instant::now();
+        }
+    }
+}
+
+/// Top-level NanoSearch engine serving the standalone window, Spotlight, and NanoFiles.
+pub struct SearchEngine {
+    volumes: Arc<RwLock<Vec<Arc<VolumeIndex>>>>,
+    cached_for_resume: Arc<RwLock<Vec<VolumeIndex>>>,
+    config: Arc<RwLock<SearchEngineConfig>>,
+    frecency: Arc<RwLock<FrecencyStore>>,
+    state: Arc<RwLock<EngineState>>,
+    query_generation: AtomicU64,
+    worker_cancel: RwLock<Arc<AtomicBool>>,
+    started: AtomicBool,
+}
+
+impl SearchEngine {
+    /// Creates a new `SearchEngine`, eagerly hydrating any persisted frecency and snapshot data.
+    pub fn new(config: SearchEngineConfig) -> Arc<Self> {
+        let frecency = config
+            .frecency_path
+            .as_deref()
+            .map(FrecencyStore::load_from_file)
+            .unwrap_or_default();
+
+        let mut initial_published = Vec::new();
+        let mut resume_cache = Vec::new();
+        if let Some(snap_path) = config.snapshot_path.as_deref()
+            && let Ok(Some(loaded)) = load_snapshot(snap_path)
+        {
+            for vol in loaded {
+                initial_published.push(Arc::new(clone_volume_for_publish(&vol)));
+                resume_cache.push(vol);
+            }
+        }
+
+        Arc::new(Self {
+            volumes: Arc::new(RwLock::new(initial_published)),
+            cached_for_resume: Arc::new(RwLock::new(resume_cache)),
+            config: Arc::new(RwLock::new(config)),
+            frecency: Arc::new(RwLock::new(frecency)),
+            state: Arc::new(RwLock::new(EngineState::default())),
+            query_generation: AtomicU64::new(0),
+            worker_cancel: RwLock::new(Arc::new(AtomicBool::new(false))),
+            started: AtomicBool::new(false),
+        })
+    }
+
+    /// Starts the background indexing & live change monitoring worker (idempotent).
+    pub fn start_background_indexing(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.spawn_worker_thread();
+    }
+
+    /// Applies updated engine preferences live.
+    pub fn update_config(&self, config: SearchEngineConfig) {
+        *self.config.write() = config;
+    }
+
+    /// Cancels any active backend worker, drops resume cache, and starts a clean index rebuild.
+    pub fn rebuild_index(self: &Arc<Self>) {
+        self.cancel_active_worker();
+        self.cached_for_resume.write().clear();
+        self.started.store(true, Ordering::Release);
+        self.spawn_worker_thread();
+    }
+
+    /// Executes a general query against the current in-memory index snapshot.
+    pub fn query(&self, req: &SearchQueryRequest) -> SearchResponse {
+        let my_gen = self.query_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let vols = self.volumes.read().clone();
+        let match_pinyin = self.config.read().match_pinyin_initials;
+        let frecency = self.frecency.read();
+        execute_query(&vols, req, &frecency, match_pinyin, &self.query_generation, my_gen)
+    }
+
+    /// Fast bounded query tailored for Spotlight (`Alt+Q`) file results.
+    pub fn query_spotlight(&self, query: &str, limit: usize, timeout_ms: u64) -> SearchResponse {
+        let trimmed = query.trim();
+        if trimmed.len() < 2 || limit == 0 {
+            return SearchResponse {
+                generation: self.query_generation.load(Ordering::Acquire),
+                hits: Vec::new(),
+                total_matched: 0,
+                elapsed_us: 0,
+                truncated: false,
+                needs_hydration: false,
+            };
+        }
+        let cfg = self.config.read().clone();
+        let req = SearchQueryRequest {
+            query: trimmed.to_string(),
+            category: SearchCategory::All,
+            match_case: cfg.match_case_default,
+            match_path: cfg.match_path_default,
+            use_regex: false,
+            show_hidden: cfg.show_hidden_files,
+            sort_by: SearchSortColumn::Relevance,
+            sort_asc: false,
+            limit,
+            timeout_ms: Some(timeout_ms),
+            parent_filter: None,
+            max_depth: None,
+        };
+        let vols = self.volumes.read().clone();
+        // Use a dedicated local generation counter so Spotlight queries never cancel an active window query.
+        let local_gen = AtomicU64::new(1);
+        let frecency = self.frecency.read();
+        execute_query(&vols, &req, &frecency, cfg.match_pinyin_initials, &local_gen, 1)
+    }
+
+    /// Accelerated directory-scoped search for NanoFiles (`parent:<root>`).
+    ///
+    /// Returns `None` if `root` is not covered by a healthy indexed volume (caller falls back to BFS).
+    pub fn query_under_directory(
+        &self,
+        root: &Path,
+        query: &str,
+        max_results: usize,
+        max_depth: usize,
+        show_hidden: bool,
+    ) -> Option<Vec<SearchHit>> {
+        if !self.is_path_indexed(root) {
+            return None;
+        }
+        let cfg = self.config.read().clone();
+        let req = SearchQueryRequest {
+            query: query.to_string(),
+            category: SearchCategory::All,
+            match_case: false,
+            match_path: false,
+            use_regex: false,
+            show_hidden,
+            sort_by: SearchSortColumn::Relevance,
+            sort_asc: false,
+            limit: max_results,
+            timeout_ms: Some(150),
+            parent_filter: Some(root.to_path_buf()),
+            max_depth: Some(max_depth),
+        };
+        let vols = self.volumes.read().clone();
+        let local_gen = AtomicU64::new(1);
+        let frecency = self.frecency.read();
+        let resp = execute_query(&vols, &req, &frecency, cfg.match_pinyin_initials, &local_gen, 1);
+        Some(resp.hits)
+    }
+
+    /// Returns `true` when `path` belongs to a mounted, non-empty indexed volume and its directory exists in the tree.
+    pub fn is_path_indexed(&self, path: &Path) -> bool {
+        let vols = self.volumes.read();
+        if vols.is_empty() {
+            return false;
+        }
+        let path_str = path.to_string_lossy();
+        let norm_lower = normalize_win_path_lower(&path_str);
+        for vol in vols.iter() {
+            let mount_lower = vol.mount_point.to_ascii_lowercase();
+            let mount_trim = mount_lower.trim_end_matches('\\');
+            if !norm_lower.starts_with(mount_trim) {
+                continue;
+            }
+            if norm_lower == mount_lower || norm_lower == mount_trim {
+                return vol.live_count > 0 && vol.fs_kind != VolumeFsKind::FallbackWalk;
+            }
+            if find_node_by_path(vol, path).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Batch-hydrates size and modified timestamps for visible UI rows.
+    pub fn hydrate_paths(&self, node_ids: &[u32]) -> Vec<(u32, Option<u64>, Option<i64>)> {
+        let vols = self.volumes.read().clone();
+        hydrate_nodes(&vols, node_ids)
+    }
+
+    /// Records a file open to boost its future frecency ranking and persists the store.
+    pub fn record_open(&self, full_path: &Path) {
+        let (track, frecency_path) = {
+            let cfg = self.config.read();
+            (cfg.track_run_frequency, cfg.frecency_path.clone())
+        };
+        if !track {
+            return;
+        }
+        let store = self.frecency.read();
+        store.record_open(full_path);
+        if let Some(path) = frecency_path {
+            let _ = store.save_to_file(&path);
+        }
+    }
+
+    /// Clears persisted frecency scores and removes any on-disk `NSIDX01` snapshot.
+    pub fn clear_frecency_and_snapshot(&self) {
+        self.frecency.write().clear();
+        let (frecency_path, snapshot_path) = {
+            let cfg = self.config.read();
+            (cfg.frecency_path.clone(), cfg.snapshot_path.clone())
+        };
+        if let Some(fp) = frecency_path {
+            let _ = fs::remove_file(fp);
+        }
+        if let Some(sp) = snapshot_path {
+            let _ = fs::remove_file(sp);
+        }
+    }
+
+    /// Returns an aggregate status snapshot for the UI status bar and Settings page.
+    pub fn status(&self) -> IndexStatusSnapshot {
+        let vols = self.volumes.read();
+        let st = self.state.read();
+        let mut total_entries = 0usize;
+        let mut indexed_bytes_estimate = 0usize;
+        let mut volume_entries = Vec::with_capacity(vols.len());
+        for v in vols.iter() {
+            total_entries = total_entries.saturating_add(v.live_count);
+            indexed_bytes_estimate = indexed_bytes_estimate.saturating_add(v.estimated_memory_bytes());
+            volume_entries.push(VolumeStatusEntry {
+                mount_point: v.mount_point.clone(),
+                volume_guid: v.volume_guid.clone(),
+                label: v.label.clone(),
+                fs_kind: v.fs_kind,
+                entry_count: v.live_count,
+                usn_active: v.usn_journal_id != 0,
+                is_scanning: st.is_scanning,
+            });
+        }
+        IndexStatusSnapshot {
+            tier: st.tier,
+            volume_count: vols.len(),
+            total_entries,
+            indexed_bytes_estimate,
+            is_scanning: st.is_scanning,
+            last_error: st.last_error.clone(),
+            volumes: volume_entries,
+        }
+    }
+
+    /// Immediately persists the current in-memory volumes to `config.snapshot_path` if configured.
+    pub fn save_snapshot_now(&self) {
+        self.sink().save_snapshot_now();
+    }
+
+    /// Cancels background indexing workers and flushes snapshot & frecency state before exit.
+    pub fn shutdown(&self) {
+        self.cancel_active_worker();
+        self.save_snapshot_now();
+        if let Some(path) = self.config.read().frecency_path.clone() {
+            let _ = self.frecency.read().save_to_file(&path);
+        }
+    }
+
+    fn sink(&self) -> BackendSink {
+        BackendSink {
+            volumes: Arc::clone(&self.volumes),
+            cached_for_resume: Arc::clone(&self.cached_for_resume),
+            state: Arc::clone(&self.state),
+            config: Arc::clone(&self.config),
+        }
+    }
+
+    fn cancel_active_worker(&self) {
+        self.worker_cancel.read().store(true, Ordering::Release);
+    }
+
+    fn spawn_worker_thread(self: &Arc<Self>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = self.worker_cancel.write();
+            slot.store(true, Ordering::Release);
+            *slot = Arc::clone(&cancel);
+        }
+        let sink = self.sink();
+        let cfg = self.config.read().clone();
+        let _ = thread::Builder::new()
+            .name("nanosearch-coordinator".to_string())
+            .spawn(move || run_tiered_coordinator(sink, cfg, cancel));
+    }
+}
+
+fn run_tiered_coordinator(sink: BackendSink, cfg: SearchEngineConfig, cancel: Arc<AtomicBool>) {
+    // Tier A: Elevated NanoSearchService over local Named Pipe.
+    if cfg.prefer_ntfs_service {
+        sink.set_tier(IndexBackendTier::TierANtfsService);
+        match run_tier_a_loop(&sink, &cfg, &cancel) {
+            Ok(()) => return,
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                sink.set_last_error(Some(err));
+            }
+        }
+    }
+
+    // Tier B: Direct in-process NTFS/ReFS MFT & USN when process is elevated.
+    if is_process_elevated() {
+        sink.set_tier(IndexBackendTier::TierBDirectUsn);
+        sink.set_last_error(None);
+        match run_tier_b_loop(&sink, &cfg, &cancel) {
+            Ok(()) => return,
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                sink.set_last_error(Some(err));
+            }
+        }
+    }
+
+    // Tier C: Non-elevated portable directory walker + notify incremental watcher.
+    sink.set_tier(IndexBackendTier::TierCPortableFallback);
+    sink.set_last_error(None);
+    run_tier_c_loop(&sink, &cfg, &cancel);
+}
+
+fn run_tier_c_loop(sink: &BackendSink, cfg: &SearchEngineConfig, cancel: &AtomicBool) {
+    let roots: Vec<PathBuf> = if cfg.fallback_roots.is_empty() {
+        default_fallback_roots()
+    } else {
+        cfg.fallback_roots.iter().map(PathBuf::from).collect()
+    };
+    let exclude = Arc::new(ExcludeFilter::from_patterns(&cfg.excluded_patterns));
+    let match_pinyin = cfg.match_pinyin_initials;
+
+    sink.set_scanning(true);
+    let scanned = scan_fallback_roots(&roots, &exclude, cancel, match_pinyin);
+    sink.set_scanning(false);
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+
+    let published: Vec<Arc<VolumeIndex>> = scanned
+        .iter()
+        .map(|v| Arc::new(clone_volume_for_publish(v)))
+        .collect();
+    sink.publish_volumes(published);
+    sink.mark_dirty();
+
+    let live_vols = Arc::new(RwLock::new(scanned));
+    let live_vols_cb = Arc::clone(&live_vols);
+    let sink_cb = sink.clone();
+    let exclude_cb = Arc::clone(&exclude);
+
+    let _watcher = FallbackWatcher::start(&roots, move |events| {
+        let mut vols = live_vols_cb.write();
+        let mut changed = false;
+        for (path, is_remove) in events {
+            for vol in vols.iter_mut() {
+                if apply_fallback_path_event(vol, &path, is_remove, &exclude_cb, match_pinyin) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            let next_pub: Vec<Arc<VolumeIndex>> = vols
+                .iter()
+                .map(|v| Arc::new(clone_volume_for_publish(v)))
+                .collect();
+            sink_cb.publish_volumes(next_pub);
+            sink_cb.mark_dirty();
+        }
+    });
+
+    while !cancel.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(250));
+        sink.maybe_periodic_save();
+    }
+}

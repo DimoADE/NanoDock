@@ -1,0 +1,349 @@
+//! Tests for 256 KiB streaming copy/move, conflict policies (Overwrite/Skip/KeepBoth/Ask),
+//! safe rename, batch rename, permanent delete, cancellation, and Undo/Redo stack.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use shell_files::ops::{
+    STREAM_BUFFER_SIZE, apply_batch_rename, copy_items, create_directory, create_new_file,
+    move_items, permanent_delete, preview_batch_rename, safe_rename, unique_keep_both_path,
+};
+use shell_files::{
+    BatchRenameRule, CancelToken, ConflictPolicy, FilesEngine, FilesEvent, UndoRecord, UndoStack,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "nanofiles-ops-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn transfers_reject_recursive_destinations_and_self_overwrite_before_writing() {
+    let tmp = TempDir::new("recursive");
+    let source = tmp.path().join("parent");
+    let child = source.join("child");
+    fs::create_dir_all(&child).unwrap();
+    let file = source.join("test.txt");
+    fs::write(&file, "original").unwrap();
+    let token = CancelToken::new();
+    let sources = std::slice::from_ref(&source);
+    let err = copy_items(1, sources, &child, ConflictPolicy::KeepBoth, &token, |_| {}).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    let err = move_items(2, sources, &child, ConflictPolicy::KeepBoth, &token, |_| {}).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    let err = copy_items(3, std::slice::from_ref(&file), &source, ConflictPolicy::Overwrite, &token, |_| {}).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    let new_dest = tmp.path().join("new").join("nested");
+    copy_items(4, &[file], &new_dest, ConflictPolicy::KeepBoth, &token, |_| {}).unwrap();
+    assert_eq!(fs::read_to_string(new_dest.join("test.txt")).unwrap(), "original");
+}
+
+#[test]
+fn streaming_copy_conflict_policies_and_keep_both() {
+    let tmp = TempDir::new("copy-conflict");
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // Create a file larger than 2x STREAM_BUFFER_SIZE (256 KiB) to test multi-chunk streaming.
+    let payload: Vec<u8> = (0..(STREAM_BUFFER_SIZE * 2 + 1234))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let src_file = src_dir.join("report.bin");
+    fs::write(&src_file, &payload).unwrap();
+
+    let mut progress_events = Vec::new();
+    let rec = copy_items(
+        1,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::Ask,
+        &CancelToken::new(),
+        |p| progress_events.push(p),
+    )
+    .expect("initial copy");
+
+    assert_eq!(fs::read(dst_dir.join("report.bin")).unwrap(), payload);
+    assert!(progress_events.last().unwrap().finished);
+    assert_eq!(
+        progress_events.last().unwrap().bytes_done,
+        payload.len() as u64
+    );
+
+    // Ask on existing file -> AlreadyExists.
+    let err = copy_items(
+        2,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::Ask,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect_err("Ask must error on conflict");
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+
+    // Skip preserves modified destination.
+    fs::write(dst_dir.join("report.bin"), b"existing").unwrap();
+    copy_items(
+        3,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::Skip,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst_dir.join("report.bin")).unwrap(), b"existing");
+
+    // KeepBoth creates `report (2).bin`, then `report (3).bin`.
+    assert_eq!(
+        unique_keep_both_path(&dst_dir.join("report.bin")),
+        dst_dir.join("report (2).bin")
+    );
+    copy_items(
+        4,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::KeepBoth,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst_dir.join("report (2).bin")).unwrap(), payload);
+
+    copy_items(
+        5,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::KeepBoth,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst_dir.join("report (3).bin")).unwrap(), payload);
+
+    // Overwrite replaces destination.
+    copy_items(
+        6,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::Overwrite,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst_dir.join("report.bin")).unwrap(), payload);
+
+    // Undo original copy removes copied file.
+    let mut stack = UndoStack::new();
+    stack.push(rec);
+    stack.undo().unwrap();
+    assert!(!dst_dir.join("report.bin").exists());
+}
+
+#[test]
+fn rename_create_move_batch_rename_and_undo_redo_stack() {
+    let tmp = TempDir::new("undo-stack");
+    let mut stack = UndoStack::new();
+
+    // 1. CreateDir + undo + redo.
+    let (created_dir, rec_dir) = create_directory(tmp.path(), "Projects").unwrap();
+    assert!(created_dir.is_dir());
+    stack.push(rec_dir);
+    stack.undo().unwrap();
+    assert!(!created_dir.exists());
+    stack.redo().unwrap();
+    assert!(created_dir.is_dir());
+
+    // 2. Safe rename (including illegal char rejection + undo/redo).
+    let file_a = tmp.path().join("draft.txt");
+    fs::write(&file_a, b"v1").unwrap();
+    assert!(safe_rename(&file_a, "bad:name.txt").is_err());
+
+    let (file_b, rec_rename) = safe_rename(&file_a, "final.txt").unwrap();
+    assert!(file_b.is_file() && !file_a.exists());
+    stack.push(rec_rename);
+    stack.undo().unwrap();
+    assert!(file_a.is_file() && !file_b.exists());
+    stack.redo().unwrap();
+    assert!(file_b.is_file());
+
+    // 3. Move + undo + redo.
+    let rec_move = move_items(
+        10,
+        std::slice::from_ref(&file_b),
+        &created_dir,
+        ConflictPolicy::Ask,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let moved_path = created_dir.join("final.txt");
+    assert!(moved_path.is_file() && !file_b.exists());
+    stack.push(rec_move);
+    stack.undo().unwrap();
+    assert!(file_b.is_file() && !moved_path.exists());
+    stack.redo().unwrap();
+    assert!(moved_path.is_file());
+
+    // 4. Batch rename with sequence template + undo + redo.
+    let p1 = created_dir.join("a.png");
+    let p2 = created_dir.join("b.png");
+    fs::write(&p1, b"1").unwrap();
+    fs::write(&p2, b"2").unwrap();
+    let rule = BatchRenameRule {
+        prefix: "shot_".to_string(),
+        sequence_template: Some("{n}".to_string()),
+        start_index: 1,
+        zero_pad_width: 3,
+        ..BatchRenameRule::default()
+    };
+    let preview = preview_batch_rename(&[p1.clone(), p2.clone()], &rule);
+    assert_eq!(preview[0].new_name, "shot_001.png");
+    assert_eq!(preview[1].new_name, "shot_002.png");
+
+    let (_, rec_batch) = apply_batch_rename(&[p1.clone(), p2.clone()], &rule).unwrap();
+    assert!(created_dir.join("shot_001.png").is_file());
+    assert!(created_dir.join("shot_002.png").is_file());
+    stack.push(rec_batch);
+    stack.undo().unwrap();
+    assert!(p1.is_file() && p2.is_file());
+    stack.redo().unwrap();
+    assert!(created_dir.join("shot_001.png").is_file());
+
+    // 5. Permanent delete + pre-cancelled token check.
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let cancelled = permanent_delete(
+        20,
+        &[created_dir.join("shot_001.png")],
+        &cancel,
+        |_| {},
+    );
+    assert_eq!(cancelled.unwrap_err().kind(), ErrorKind::Interrupted);
+
+    let removed = permanent_delete(
+        21,
+        &[created_dir.join("shot_001.png")],
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(removed, 1);
+    assert!(!created_dir.join("shot_001.png").exists());
+}
+
+#[test]
+fn create_new_file_auto_increments_and_supports_undo_redo_and_engine_notifications() {
+    let tmp = TempDir::new("create-new-file");
+
+    // 1. Direct ops::create_new_file creates empty files and auto-increments collisions.
+    let first = create_new_file(tmp.path(), "新建文本文档", "txt").expect("create first");
+    assert_eq!(first, tmp.path().join("新建文本文档.txt"));
+    assert!(first.is_file());
+    assert_eq!(fs::metadata(&first).unwrap().len(), 0);
+
+    let second = create_new_file(tmp.path(), "新建文本文档", ".txt").expect("create second");
+    assert_eq!(second, tmp.path().join("新建文本文档 (2).txt"));
+    assert!(second.is_file());
+
+    let third = create_new_file(tmp.path(), "新建文本文档", "txt").expect("create third");
+    assert_eq!(third, tmp.path().join("新建文本文档 (3).txt"));
+    assert!(third.is_file());
+
+    // Rejects empty stem or illegal Windows characters.
+    assert!(create_new_file(tmp.path(), "   ", "txt").is_err());
+    assert!(create_new_file(tmp.path(), "bad:name", "txt").is_err());
+
+    // 2. UndoStack handles UndoRecord::CreateFile undo & redo and protects non-empty files.
+    let mut stack = UndoStack::new();
+    stack.push(UndoRecord::CreateFile {
+        path: third.clone(),
+    });
+    assert!(matches!(
+        stack.undo().unwrap(),
+        Some(UndoRecord::CreateFile { ref path }) if path == &third
+    ));
+    assert!(!third.exists());
+    assert!(matches!(
+        stack.redo().unwrap(),
+        Some(UndoRecord::CreateFile { ref path }) if path == &third
+    ));
+    assert!(third.is_file());
+    assert_eq!(fs::metadata(&third).unwrap().len(), 0);
+
+    // Writing content prevents destructive Undo of CreateFile.
+    fs::write(&third, b"user content").unwrap();
+    assert!(stack.undo().is_err());
+    assert!(third.is_file());
+
+    // 3. FilesEngine::create_new_file records undo, notifies DirectoryChanged, and supports undo/redo.
+    let engine = FilesEngine::new(None).expect("create FilesEngine");
+    let created = engine
+        .create_new_file(
+            tmp.path().to_path_buf(),
+            "新建 Markdown 文档".to_string(),
+            "md".to_string(),
+        )
+        .expect("engine create_new_file");
+    assert_eq!(created, tmp.path().join("新建 Markdown 文档.md"));
+    assert!(created.is_file());
+    assert!(engine.can_undo());
+
+    let events = engine.poll_events();
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        FilesEvent::UndoStackChanged {
+            can_undo: true,
+            can_redo: false
+        }
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        FilesEvent::DirectoryChanged(dir) if dir == tmp.path()
+    )));
+
+    // Duplicate via engine increments to `新建 Markdown 文档 (2).md`.
+    let created2 = engine
+        .create_new_file(
+            tmp.path().to_path_buf(),
+            "新建 Markdown 文档".to_string(),
+            "md".to_string(),
+        )
+        .expect("engine create duplicate");
+    assert_eq!(created2, tmp.path().join("新建 Markdown 文档 (2).md"));
+    assert!(created2.is_file());
+
+    // Engine undo removes `created2`, redo recreates it.
+    engine.undo().expect("engine undo create_new_file");
+    assert!(!created2.exists());
+    assert!(engine.can_redo());
+    engine.redo().expect("engine redo create_new_file");
+    assert!(created2.is_file());
+}

@@ -1,0 +1,227 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, bounded, select_biased, unbounded};
+use rune::NativeSurface;
+use shell_win32::{BackdropWinEventKind, register_backdrop_win_event_listener};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
+
+use super::Target;
+use super::crop::same_capture_session;
+use super::source::Source;
+use super::stream::{StreamExit, stream};
+use crate::os_services::thread_pool::MtaComGuard;
+
+const FAILED_SOURCE_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
+const IDLE_RESCAN_INTERVAL: Duration = Duration::from_millis(350);
+const IDLE_WINEVENT_MIN_GAP: Duration = Duration::from_millis(16);
+
+pub(crate) struct BackdropCapture {
+    target: Option<Target>,
+    control: Sender<Option<Target>>,
+}
+
+impl BackdropCapture {
+    pub(crate) fn start(
+        surface: NativeSurface,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Option<Self> {
+        let (control, updates) = unbounded::<Option<Target>>();
+        std::thread::Builder::new()
+            .name("glass-background".into())
+            .spawn(move || {
+                let _com = MtaComGuard::enter();
+                surface.set_waker(Arc::new(wake));
+                let (ev_tx, win_events) = bounded::<BackdropWinEventKind>(4);
+                let _win_event_guard = register_backdrop_win_event_listener(Arc::new(
+                    move |kind, _hwnd| {
+                        let _ = ev_tx.try_send(kind);
+                    },
+                ));
+                run_worker_loop(surface, updates, win_events);
+            })
+            .ok()?;
+        Some(Self {
+            target: None,
+            control,
+        })
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if self.target.take().is_some() {
+            let _ = self.control.send(None);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync(
+        &mut self,
+        hwnd: isize,
+        pos: (i32, i32),
+        size: (i32, i32),
+        visible: bool,
+        allow_screenshots: bool,
+    ) {
+        self.sync_with_lens(hwnd, pos, size, None, visible, allow_screenshots);
+    }
+
+    pub(crate) fn sync_with_lens(
+        &mut self,
+        hwnd: isize,
+        pos: (i32, i32),
+        size: (i32, i32),
+        lens: Option<[i32; 4]>,
+        visible: bool,
+        allow_screenshots: bool,
+    ) {
+        let resolved_lens = lens.unwrap_or([
+            pos.0,
+            pos.1,
+            pos.0.saturating_add(size.0),
+            pos.1.saturating_add(size.1),
+        ]);
+        let target = (hwnd != 0).then_some(Target {
+            active: visible && size.0 > 0 && size.1 > 0,
+            allow_screenshots,
+            hwnd,
+            pos,
+            size,
+            lens: resolved_lens,
+        });
+        if target != self.target {
+            self.target = target;
+            let _ = self.control.send(target);
+        }
+    }
+}
+
+fn wait_for_idle_retry(
+    target: Option<Target>,
+    updates: &Receiver<Option<Target>>,
+    win_events: &Receiver<BackdropWinEventKind>,
+    last_probe: Instant,
+) -> Option<Option<Target>> {
+    select_biased! {
+        recv(updates) -> update => update.ok(),
+        recv(win_events) -> _ => {
+            for _ in win_events.try_iter() {}
+            if let Some(gap) = IDLE_WINEVENT_MIN_GAP.checked_sub(last_probe.elapsed()) {
+                select_biased! {
+                    recv(updates) -> update => return update.ok(),
+                    default(gap) => {}
+                }
+            }
+            Some(target)
+        }
+        default(IDLE_RESCAN_INTERVAL) => Some(target),
+    }
+}
+
+fn run_worker_loop(
+    surface: NativeSurface,
+    updates: Receiver<Option<Target>>,
+    win_events: Receiver<BackdropWinEventKind>,
+) {
+    let mut exclusion: Option<Exclusion> = None;
+    let mut failed_source: Option<(Target, Source, Instant)> = None;
+    let mut next = updates.recv().ok();
+    while let Some(mut target) = next {
+        for latest in updates.try_iter() {
+            target = latest;
+        }
+        let Some(active) = target.filter(|t| t.active) else {
+            drop(exclusion.take());
+            failed_source = None;
+            surface.clear();
+            next = updates.recv().ok();
+            continue;
+        };
+        let probe_at = Instant::now();
+        // Drain stale WinEvents before resolving Z-order so any change arriving during
+        // `Source::resolve` or `Source::open` wakes the stream immediately.
+        for _ in win_events.try_iter() {}
+        let candidate = Source::resolve(active);
+        if candidate.is_none() {
+            failed_source = None;
+            surface.clear();
+        }
+        let is_cooling_down = |s: &Source| {
+            failed_source.as_ref().is_some_and(|(ft, fs, at)| {
+                same_capture_session(*ft, active)
+                    && fs == s
+                    && at.elapsed() < FAILED_SOURCE_RETRY_COOLDOWN
+            })
+        };
+        let Some(source) = candidate.filter(|s| !is_cooling_down(s)) else {
+            next = wait_for_idle_retry(target, &updates, &win_events, probe_at);
+            continue;
+        };
+        let exclude = (source == Source::Monitor).then_some(HWND(active.hwnd as *mut _));
+        if exclusion.as_ref().map(|e| e.0) != exclude {
+            drop(exclusion.take());
+            if let Some(hwnd) = exclude {
+                match Exclusion::apply(hwnd) {
+                    Ok(guard) => exclusion = Some(guard),
+                    Err(err) => {
+                        eprintln!("[Glass] cannot exclude window from screenshots: {err}");
+                        surface.clear();
+                        failed_source = Some((active, source, Instant::now()));
+                        next = wait_for_idle_retry(target, &updates, &win_events, probe_at);
+                        continue;
+                    }
+                }
+            }
+        }
+        failed_source = None;
+        match stream(active, source.clone(), &updates, &win_events, &surface) {
+            Ok(StreamExit::Update(updated)) => {
+                let keep_frame = updated
+                    .is_some_and(|u| u.active && u.hwnd == active.hwnd && u.size == active.size);
+                if !keep_frame {
+                    surface.clear();
+                }
+                next = Some(updated);
+            }
+            Err(err) => {
+                eprintln!("[Glass] using system backdrop: {err}");
+                surface.clear();
+                if source == Source::Monitor {
+                    // Release display affinity during cooldown so screenshots are never stuck
+                    // excluded while display capture recovers transiently.
+                    drop(exclusion.take());
+                }
+                failed_source = Some((active, source, Instant::now()));
+                next = Some(Some(active));
+            }
+        }
+    }
+    surface.clear();
+}
+
+struct Exclusion(HWND);
+
+impl Exclusion {
+    fn apply(hwnd: HWND) -> windows_core::Result<Self> {
+        let mut previous = 0;
+        unsafe {
+            if GetWindowDisplayAffinity(hwnd, &mut previous).is_ok() && previous != WDA_NONE.0 {
+                return Err(windows_core::Error::from(
+                    windows::Win32::Foundation::E_ACCESSDENIED,
+                ));
+            }
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+        }
+        Ok(Self(hwnd))
+    }
+}
+
+impl Drop for Exclusion {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(self.0, WDA_NONE);
+        }
+    }
+}
