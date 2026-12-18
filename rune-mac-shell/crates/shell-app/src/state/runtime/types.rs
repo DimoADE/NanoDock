@@ -74,8 +74,17 @@ pub type ArchiveExtractFn =
 pub type ArchiveQuickCompressFn = Arc<dyn Fn(Vec<PathBuf>, bool) + Send + Sync>;
 /// Callback triggering archive integrity verification (`path`).
 pub type ArchiveTestFn = Arc<dyn Fn(PathBuf) + Send + Sync>;
-/// Callback opening NanoAppManager with optional `(focus_app, start_uninstall)`.
-pub type AppMgrOpenFn = Arc<dyn Fn(Option<String>, bool) + Send + Sync>;
+/// Multi-signal focus/uninstall target handed from Launchpad / Dock / Spotlight to NanoAppManager.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppMgrFocusTarget {
+    pub title: String,
+    pub app_id: Option<String>,
+    pub exe_path: Option<PathBuf>,
+    pub aumid: Option<String>,
+}
+
+/// Callback opening NanoAppManager with optional `(focus_target, start_uninstall)`.
+pub type AppMgrOpenFn = Arc<dyn Fn(Option<AppMgrFocusTarget>, bool) + Send + Sync>;
 /// Callback pushing updated `NanoAppManagerPreferences` into the mounted NanoAppManager controller.
 pub type AppMgrPrefsSyncFn = Arc<dyn Fn(&shell_win32::NanoAppManagerPreferences) + Send + Sync>;
 /// Callback synchronizing NanoAppManager appearance `(dark, reduce_transparency, reduce_motion, locale, tiled_sidebar)`.
@@ -630,6 +639,8 @@ pub struct ShellRuntime {
     pub(in crate::state) volume_override: Mutex<VolumeOverrideTracker>,
     pub(in crate::state) badge_seen: Mutex<BadgeSeenStore>,
     pub(in crate::state) latest_toasts: RwLock<Vec<ActionCenterToast>>,
+    pub(in crate::state) latest_wpn_badges:
+        RwLock<Vec<crate::os_services::wpn::wpndb::ActionCenterBadge>>,
     pub(in crate::state) dock_badges_enabled: AtomicBool,
     pub(in crate::state) genie_enabled: AtomicBool,
     pub(in crate::state) click_guards: DockClickGuardState,

@@ -21,7 +21,9 @@ use super::controller::DesktopWidgetsController;
 use super::layout_store::monitor_key_for_descriptor;
 use super::monitor_surfaces::SecondaryWidgetSurfaceEntry;
 use super::popover_routing::build_desktop_widgets_callbacks_for_monitor;
-use super::window_wire::{build_desktop_widgets_app, shell_desktop_widgets_window_options};
+use super::window_wire::{
+    build_desktop_widgets_app_with_lens, shell_desktop_widgets_window_options,
+};
 
 static SECONDARY_WIDGETS_WINDOW_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -176,8 +178,14 @@ impl SecondaryDesktopWidgetsHost {
             )
         });
 
-        let (mut sec_app, sec_handle) =
-            build_desktop_widgets_app(dev_mode, work_area_dip, dark, rt_trans);
+        let lens_surface = rune::NativeSurface::new();
+        let (mut sec_app, sec_handle) = build_desktop_widgets_app_with_lens(
+            dev_mode,
+            work_area_dip,
+            dark,
+            rt_trans,
+            Some(lens_surface.clone()),
+        );
         let cbs = build_desktop_widgets_callbacks_for_monitor(
             Some(hmon),
             Arc::clone(runtime),
@@ -190,17 +198,26 @@ impl SecondaryDesktopWidgetsHost {
 
         let surface_slot: Arc<Mutex<Option<DesktopWidgetsSurfaceController>>> =
             Arc::new(Mutex::new(None));
+        let wake_handle = sec_handle.clone();
+        let capture_slot = Arc::new(Mutex::new(
+            crate::os_services::live_window_capture::dock::worker::BackdropCapture::start(
+                lens_surface,
+                move || wake_handle.wake(),
+            ),
+        ));
         let surface_wake = DesktopWidgetsSurfaceWakeHandle::new(scale);
 
         let ctrl_drawn = Arc::clone(controller);
         let slot_drawn = Arc::clone(&surface_slot);
         let wake_drawn = surface_wake.clone();
+        let cap_drawn = Arc::clone(&capture_slot);
         sec_app = sec_app.on_frame_drawn(move |rt| {
             DesktopWidgetsController::handle_desktop_widgets_frame_drawn(
                 rt,
                 &ctrl_drawn,
                 &slot_drawn,
                 &wake_drawn,
+                &cap_drawn,
             );
         });
 

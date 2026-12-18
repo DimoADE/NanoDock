@@ -389,7 +389,7 @@ fn all_tabs_inspector_tabs_and_overlays_render_cleanly_in_three_themes() {
 
         // 4. Right-click context menu + confirmation alert + status banner + interval popup
         rt.update(|st, _| {
-            st.status_banner = Some(("Operation completed".to_owned(), false));
+            st.status_banner = Some(("已结束进程 PID 21572".to_owned(), false));
             st.open_interval_popup = true;
             st.context_menu = Some(MonitorContextMenuState {
                 pid: 4120,
@@ -412,7 +412,15 @@ fn all_tabs_inspector_tabs_and_overlays_render_cleanly_in_three_themes() {
             });
         });
         rt.frame(0.048);
-        assert!(rt.presented("monitor-status-banner").is_some());
+        let (banner_rect, _opacity) = rt
+            .presented("monitor-status-banner")
+            .expect("status banner presented");
+        assert!(
+            banner_rect[2] > banner_rect[3] * 2.5
+                && banner_rect[2] >= 140.0
+                && banner_rect[3] <= 60.0,
+            "status banner must lay out horizontally without 1-char vertical wrap: rect={banner_rect:?}"
+        );
         assert!(rt.presented("monitor-confirm-alert").is_some());
         assert!(rt.presented("monitor-proc-context-menu").is_some());
     }
@@ -506,4 +514,60 @@ fn monitor_drawer_white_interval_bottom_left_search_left_of_inspector_and_inspec
         (anchor_after[1] - (anchor_before[1] - 36.0)).abs() < 2.0,
         "inspector Y should move up by 36pt: before={anchor_before:?}, after={anchor_after:?}"
     );
+}
+
+#[test]
+fn idle_process_excluded_and_status_banner_gpu_snapshots_three_themes() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    use std::fs::File;
+    use std::io::BufWriter;
+
+    let mut state = demo_state(UiLocale::ZhCn, false, false);
+    let mut idle = state.processes[0].clone();
+    idle.pid = 0;
+    idle.name = "System Idle Process".to_owned();
+    idle.cpu_percent = 81.0;
+    state.processes.insert(0, idle);
+    let visible = state.filtered_sorted_processes();
+    assert!(
+        visible.iter().all(|p| p.pid != 0 && !p.name.eq_ignore_ascii_case("System Idle Process")),
+        "PID 0 / System Idle Process must never appear in filtered process list"
+    );
+
+    let Ok(out_dir) = std::env::var("SHELL_UI_SNAPSHOT_DIR") else {
+        return;
+    };
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let out_path = std::path::PathBuf::from(out_dir);
+    let _ = std::fs::create_dir_all(&out_path);
+
+    for (tag, dark, reduce_transparency) in [
+        ("light", false, false),
+        ("dark", true, false),
+        ("reduce_transparency", false, true),
+    ] {
+        let mut st = demo_state(UiLocale::ZhCn, dark, reduce_transparency);
+        st.active_tab = MonitorTab::Processes;
+        st.status_banner = Some(("已结束进程 PID 21572".to_owned(), false));
+        let mut rt = Runtime::new(st, view, SIZE, Env::new(dark, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let (rect, _) = rt.presented("monitor-status-banner").expect("banner");
+        assert!(
+            rect[2] > rect[3] * 2.5 && rect[2] >= 140.0 && rect[3] <= 60.0,
+            "{tag}: horizontal banner expected, got {rect:?}"
+        );
+
+        let target = Offscreen::new(&gpu.device, SIZE.0 as u32, SIZE.1 as u32);
+        macos_optical::render_runtime_to_offscreen(&mut renderer, &gpu.device, &gpu.queue, &target, &mut rt);
+        let rgba = target.read(&gpu.device);
+        let file = File::create(out_path.join(format!("monitor_banner_{tag}.png"))).expect("create png");
+        let mut encoder = png::Encoder::new(BufWriter::new(file), SIZE.0 as u32, SIZE.1 as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().expect("hdr").write_image_data(&rgba).expect("data");
+    }
 }

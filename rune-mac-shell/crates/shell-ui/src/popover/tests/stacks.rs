@@ -616,3 +616,110 @@ fn widget_settings_popover_renders_themes_and_emits_weather_and_reminder_actions
     assert!(matches!(log[1], WidgetSettingsAction::RemoveReminderTask { instance_id: 33, index: 0 }));
 }
 
+#[test]
+fn safely_remove_popover_renders_themes_and_dispatches_all_actions() {
+    let content = PopoverContent::SafelyRemove(SafelyRemoveState {
+        locale: UiLocale::ZhCn,
+        loading: false,
+        devices: vec![
+            SafelyRemoveDeviceItem {
+                device_instance_id: r"USB\VID_1234&PID_0001\AIC".into(),
+                name: "AIC 8800D80".into(),
+                kind: SafelyRemoveDeviceKind::UsbDevice,
+                volumes: vec![],
+                ejecting: false,
+            },
+            SafelyRemoveDeviceItem {
+                device_instance_id: r"USB\VID_5678&PID_0002\KMFU".into(),
+                name: "KMFU CDROM".into(),
+                kind: SafelyRemoveDeviceKind::OpticalDrive,
+                volumes: vec![SafelyRemoveVolumeItem {
+                    drive_letter: "D:".into(),
+                    root_path: r"D:\".into(),
+                    label: "USBCrossShare".into(),
+                    is_optical: true,
+                }],
+                ejecting: false,
+            },
+        ],
+        feedback: None,
+    });
+    let (w, h) = compute_popover_size_dip(&content);
+    assert_eq!(w, SAFELY_REMOVE_POPOVER_WIDTH_DIP);
+    assert!(h > 180.0);
+
+    let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+    let actions_cb = Arc::clone(&actions);
+    let dismissed = Arc::new(AtomicUsize::new(0));
+    let dismissed_cb = Arc::clone(&dismissed);
+    let cbs = PopoverCallbacks {
+        on_menu_action: Some(Arc::new(move |id| {
+            actions_cb.lock().unwrap().push(id.to_string());
+        })),
+        on_dismiss: Some(Arc::new(move || {
+            dismissed_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+        ..Default::default()
+    };
+
+    for (dark, frosted, reduced) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let mut st = PopoverState::new(content.clone(), cbs.clone());
+        st.dark = dark;
+        st.frosted = frosted;
+        st.set_reduce_transparency(reduced);
+        st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
+        st.snap_open_settled();
+        let win_sz = st.window_size_dip();
+        let mut rt = rune::Runtime::new(st, popover_view, win_sz, rune::Env::new(dark, 1.5));
+        rt.frame(0.0);
+        assert!(rt.presented("popover-safely-remove").is_some());
+        assert!(rt.presented("safely-remove-eject-0").is_some());
+        assert!(rt.presented("safely-remove-vol-1-0").is_some());
+        assert!(rt.presented("safely-remove-open-devices").is_some());
+    }
+
+    let mut st = PopoverState::new(content, cbs);
+    st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
+    st.snap_open_settled();
+    let win_sz = st.window_size_dip();
+    let mut rt = rune::Runtime::new(st, popover_view, win_sz, rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    for key in [
+        "safely-remove-eject-0",
+        "safely-remove-vol-1-0",
+        "safely-remove-refresh-btn",
+        "safely-remove-open-devices",
+    ] {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+    }
+    let log = actions.lock().unwrap().clone();
+    assert_eq!(log.len(), 4);
+    assert_eq!(
+        parse_safely_remove_action(&log[0]),
+        Some(SafelyRemoveAction::Eject(r"USB\VID_1234&PID_0001\AIC".into()))
+    );
+    assert_eq!(
+        parse_safely_remove_action(&log[1]),
+        Some(SafelyRemoveAction::OpenDrive(r"D:\".into()))
+    );
+    assert_eq!(
+        parse_safely_remove_action(&log[2]),
+        Some(SafelyRemoveAction::Refresh)
+    );
+    assert_eq!(
+        parse_safely_remove_action(&log[3]),
+        Some(SafelyRemoveAction::OpenDevicesAndPrinters)
+    );
+    assert_eq!(dismissed.load(Ordering::SeqCst), 1);
+}
+
+

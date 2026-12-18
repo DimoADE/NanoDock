@@ -30,6 +30,7 @@ use super::model::{
     AboutPcState, PopoverContent, PopoverMenuItem, PopoverState, popover_corner_radius_dip,
 };
 use super::notification::notification_center_body;
+use super::safely_remove::safely_remove_body;
 use super::folder_stack::downloads_stack_body;
 use super::stack_editor::stack_editor_body;
 use super::widget_gallery::widget_gallery_body;
@@ -149,25 +150,31 @@ fn build_popover_card_chrome(
         clip_body.live_opacity(s.content_opacity.smooth_with(content_open_anim))
     };
 
-    let card_shell = crate::surface_material::SurfaceMaterial::popover(
+    let material = crate::surface_material::SurfaceMaterial::popover(
         glass_variant,
         s.surface_style(),
         dark,
         s.reduce_transparency,
     )
-    .apply(col().key(key).radius(radius).continuous_corners());
+    .with_dpi_scale(scale);
+    let is_liquid_glass = material.is_liquid_glass();
+    let card_shell = material.apply(col().key(key).radius(radius).continuous_corners());
     let card_shell = if let Some((cw, ch)) = fixed_size_dip {
         apply_floating_elevation_shadow(card_shell.size(cw, ch), elevation, dark)
     } else {
         card_shell.w_full().h_full()
     };
 
-    let mut card = apply_popover_dual_hairline_bezel_with_accessibility(
-        card_shell,
-        scale,
-        dark,
-        s.reduce_transparency,
-    )
+    let mut card = if is_liquid_glass {
+        card_shell
+    } else {
+        apply_popover_dual_hairline_bezel_with_accessibility(
+            card_shell,
+            scale,
+            dark,
+            s.reduce_transparency,
+        )
+    }
     .origin(0.5, 0.0)
     .live_scale(s.enter_scale.smooth(scale_spring))
     .on_mount(|state: &mut PopoverState, _tx: &mut Tx| {
@@ -373,6 +380,7 @@ fn build_popover_body(
         PopoverContent::Ime(ime) => {
             ime_popover_body(ime, dark, scale, s.surface_style(), s.reduce_transparency)
         }
+        PopoverContent::SafelyRemove(sr) => safely_remove_body(sr, dark, s.reduce_transparency),
         PopoverContent::AboutPc(about) => about_pc_body(about, dark),
         PopoverContent::Tooltip(label) => tooltip_body(label, dark),
         PopoverContent::VolumeHud {
@@ -434,6 +442,7 @@ pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
             | PopoverContent::NotificationCenter(_)
             | PopoverContent::Battery(_)
             | PopoverContent::Ime(_)
+            | PopoverContent::SafelyRemove(_)
             | PopoverContent::AboutPc(_)
             | PopoverContent::WidgetGallery(_)
             | PopoverContent::StackEditor(_)

@@ -70,6 +70,13 @@ fn core_load_diff_separates_idle_from_kernel_and_detects_single_core_peak() {
     // Process consuming 1 full core on 4-core CPU = 25%
     let proc_pct = compute_process_cpu_percent(10_000_000, 10_000_000, 4);
     assert!((proc_pct - 25.0).abs() < 0.01);
+
+    // Windows synthetic PID 0 ("System Idle Process") tracks free CPU cycles, not workload.
+    assert!(shell_sysmon::is_synthetic_idle_process(0, "System Idle Process"));
+    assert!(shell_sysmon::is_synthetic_idle_process(0, ""));
+    assert!(shell_sysmon::is_synthetic_idle_process(99, "Idle"));
+    assert!(!shell_sysmon::is_synthetic_idle_process(4, "System"));
+    assert!(!shell_sysmon::is_synthetic_idle_process(1234, "NanoDock.exe"));
 }
 
 #[test]

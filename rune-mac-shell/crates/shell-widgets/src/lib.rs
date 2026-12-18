@@ -13,6 +13,8 @@ pub mod ir_decode;
 pub mod manifest;
 pub mod sandbox;
 pub mod worker;
+pub mod workshop;
+pub mod workshop_templates;
 
 pub use builtins::{BuiltinWidgetSpec, builtin_widgets, find_builtin_source};
 pub use compiler::{CompiledWidget, compile_widget_source};
@@ -31,3 +33,12 @@ pub use sandbox::{
 };
 pub use shell_widget_ir as ir;
 pub use worker::{WidgetCommand, WidgetInstanceUpdate, WidgetMountSpec, WidgetRuntimeHandle};
+pub use workshop::{
+    CustomWidgetDiskEntry, DEFAULT_WORKSHOP_REGISTRY_URL, WorkshopSecurityReport,
+    create_starter_widget, delete_custom_widget, fetch_workshop_registry, fetch_workshop_script,
+    import_widget_file, inspect_widget_source, install_widget_source, is_builtin_widget_id,
+    scan_custom_widgets, validate_custom_widget_id,
+};
+pub use workshop_templates::{
+    WorkshopCatalogEntry, WorkshopTemplateKind, bundled_workshop_catalog,
+};

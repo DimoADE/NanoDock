@@ -369,6 +369,8 @@ impl GridSprings {
 
 struct GridRenderCtx<'a> {
     grid: Grid,
+    viewport_origin: (f32, f32),
+    page_stride: (f32, f32),
     page: usize,
     capacity: usize,
     swipe: f32,
@@ -545,15 +547,17 @@ impl Scene<'_> {
             };
             let (sx, sy) = ctx.grid.position(vis % ctx.capacity);
             let dx = (vis / ctx.capacity) as f32 - ctx.page as f32;
+            let local_x = sx - ctx.viewport_origin.0;
+            let local_y = sy - ctx.viewport_origin.1;
             let px = if s.vertical_pages {
-                sx
+                local_x
             } else {
-                sx + self.size.0 * dx + ctx.swipe
+                local_x + ctx.page_stride.0 * dx + ctx.swipe
             };
             let py = if s.vertical_pages {
-                sy + self.size.1 * dx + ctx.swipe
+                local_y + ctx.page_stride.1 * dx + ctx.swipe
             } else {
-                sy
+                local_y
             };
             let anim = if ctx.swipe.abs() > 0.5 {
                 Anim::INSTANT
@@ -576,7 +580,25 @@ impl Scene<'_> {
         let capacity = grid.columns * grid.rows;
         let s = self.state;
         let scroll_mode = !folder && s.scroll_mode;
-        let mut layer = el().absolute(0.0, 0.0).size(self.size.0, self.size.1);
+        let (viewport_origin, viewport_size, page_stride) = if folder {
+            // Clip folder icons strictly to the rounded glass folder panel and slide pages by
+            // panel width rather than full monitor width so multi-page icons never overflow.
+            let panel_x = grid.x - 28.0;
+            let panel_w = grid.w + 56.0;
+            let clip_y = grid.y - 12.0;
+            let clip_h = grid.h + 24.0;
+            ((panel_x, clip_y), (panel_w, clip_h), (panel_w, clip_h))
+        } else {
+            ((0.0, 0.0), self.size, self.size)
+        };
+        let mut layer = el()
+            .absolute(viewport_origin.0, viewport_origin.1)
+            .size(viewport_size.0, viewport_size.1);
+        if folder {
+            // `clip_x()` and `clip_y()` overwrite `clip_axes` with a single axis; use
+            // `clip_soft(0.0)` so both X and Y clip crisply to the folder panel viewport.
+            layer = layer.clip_soft(0.0);
+        }
         let active = self.classic.folder.is_some() == folder;
         let gesture = self
             .classic
@@ -595,9 +617,11 @@ impl Scene<'_> {
         };
         let ctx = GridRenderCtx {
             grid,
+            viewport_origin,
+            page_stride,
             page,
             capacity,
-            swipe: if folder { 0.0 } else { self.classic.swipe_offset },
+            swipe: if active { self.classic.swipe_offset } else { 0.0 },
             prefix: if folder { "folder" } else { "desktop" },
             active,
             gesture,
@@ -617,15 +641,17 @@ impl Scene<'_> {
         if let Some(slot) = ctx.preview_target {
             let (gx, gy) = grid.position(slot % capacity);
             let dx = (slot / capacity) as f32 - page as f32;
+            let local_x = gx - ctx.viewport_origin.0;
+            let local_y = gy - ctx.viewport_origin.1;
             let px = if s.vertical_pages {
-                gx
+                local_x
             } else {
-                gx + self.size.0 * dx + ctx.swipe
+                local_x + ctx.page_stride.0 * dx + ctx.swipe
             };
             let py = if s.vertical_pages {
-                gy + self.size.1 * dx + ctx.swipe
+                local_y + ctx.page_stride.1 * dx + ctx.swipe
             } else {
-                gy
+                local_y
             };
             layer = layer.child(
                 drop_slot_guide(grid.cell(), s.dark)
@@ -638,15 +664,38 @@ impl Scene<'_> {
 
         let dragged_idx = ctx.gesture.map(|g| g.index);
         for index in first..last {
+            if folder && dragged_idx == Some(index) {
+                continue;
+            }
             if let Some(entry) = items.get(index) {
                 layer = self.append_paged_tile(layer, &ctx, entry, index);
             }
         }
-        if let Some(di) = dragged_idx
+        if !folder
+            && let Some(di) = dragged_idx
             && !(first..last).contains(&di)
             && let Some(entry) = items.get(di)
         {
             layer = self.append_paged_tile(layer, &ctx, entry, di);
+        }
+
+        if folder
+            && let Some(di) = dragged_idx
+            && let Some(entry) = items.get(di)
+        {
+            // Render the actively dragged folder tile above and outside the clipped panel viewport
+            // so extracting an app out of the folder onto the desktop is never clipped.
+            let lifted_layer = self.append_paged_tile(
+                el().absolute(0.0, 0.0).size(self.size.0, self.size.1),
+                &ctx,
+                entry,
+                di,
+            );
+            return el()
+                .absolute(0.0, 0.0)
+                .size(self.size.0, self.size.1)
+                .child(layer)
+                .child(lifted_layer);
         }
         layer
     }
@@ -779,8 +828,7 @@ pub(super) fn fullscreen(
     let mut root = el()
         .key(format!("classic-root-{}", s.open_generation))
         .size(w, h)
-        .clip_x()
-        .clip_y()
+        .clip_soft(0.0)
         .focusable(true)
         .no_focus_ring()
         .on_mount(|state: &mut AppsLauncherState, _| {

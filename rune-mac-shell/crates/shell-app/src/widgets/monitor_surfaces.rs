@@ -98,7 +98,77 @@ pub(crate) fn hidden_widget_surface_rect_px(origin_px: (i32, i32)) -> RectPx {
     RectPx::new(origin_px.0, origin_px.1, origin_px.0 + 2, origin_px.1 + 2)
 }
 
+/// Synchronizes the wallpaper-only Liquid Glass [`BackdropCapture`] for a desktop widgets surface.
+///
+/// Because `desktop_widgets` sits at desktop Z-order right above `Progman`/`WorkerW` (behind all
+/// normal windows), `allow_screenshots = true` resolves strictly to the desktop wallpaper without
+/// capturing user app windows or setting `WDA_EXCLUDEFROMCAPTURE`.
+pub(super) fn sync_widget_backdrop_capture(
+    state: &DesktopWidgetsState,
+    surf: &shell_compositor::DesktopWidgetsSurfaceController,
+    backdrop_specs_dip: &[([f32; 4], f32, bool)],
+    dpi_scale: f32,
+    capture_slot: &std::sync::Arc<
+        std::sync::Mutex<
+            Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>,
+        >,
+    >,
+) {
+    let Ok(mut guard) = capture_slot.try_lock() else {
+        return;
+    };
+    let Some(capture) = guard.as_mut() else {
+        return;
+    };
+    let want_liquid = surf.is_visible()
+        && !state.reduce_transparency
+        && !state.frosted
+        && state.card_style.is_liquid_glass()
+        && backdrop_specs_dip.iter().any(|(_, _, skip)| !*skip);
+    let Some(win_rect) = surf.last_rect_px().filter(|_| want_liquid && surf.hwnd() != 0) else {
+        capture.stop();
+        return;
+    };
+    let scale = dpi_scale.max(0.5);
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for &(r, _, skip) in backdrop_specs_dip {
+        if skip {
+            continue;
+        }
+        let l = win_rect.left + (r[0] * scale).floor() as i32;
+        let t = win_rect.top + (r[1] * scale).floor() as i32;
+        let ri = win_rect.left + ((r[0] + r[2]) * scale).ceil() as i32;
+        let b = win_rect.top + ((r[1] + r[3]) * scale).ceil() as i32;
+        min_x = min_x.min(l);
+        min_y = min_y.min(t);
+        max_x = max_x.max(ri);
+        max_y = max_y.max(b);
+    }
+    let lens = (min_x < max_x && min_y < max_y).then_some([min_x, min_y, max_x, max_y]);
+    capture.sync_with_lens(
+        surf.hwnd(),
+        (win_rect.left, win_rect.top),
+        (win_rect.width(), win_rect.height()),
+        lens,
+        true,
+        true,
+    );
+}
+
 impl DesktopWidgetsController {
+    #[inline]
+    pub(crate) fn primary_backdrop_capture_slot(
+        &self,
+    ) -> std::sync::Arc<
+        std::sync::Mutex<
+            Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>,
+        >,
+    > {
+        std::sync::Arc::clone(&self.primary_backdrop_capture)
+    }
     /// Synthesizes the [`DisplayDescriptor`] for the primary display from live controller geometry.
     pub fn primary_display_descriptor(&self) -> DisplayDescriptor {
         let scale = self.dpi_scale.max(0.5);

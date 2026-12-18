@@ -256,7 +256,7 @@ fn ole_drop_effect_and_snap_scenes_are_deterministic() {
         FilesDropEffect::Copy
     );
 
-    assert_eq!(FILES_SCENES.len(), 14);
+    assert_eq!(FILES_SCENES.len(), 18);
     let mut st = NanoFilesState::default();
     apply_initial_scene(&mut st, "files-context-archive-enabled");
     assert!(st.archive_enabled && st.context_menu.open);
@@ -558,11 +558,15 @@ fn default_home_and_cloud_shortcuts_respect_preferences_and_local_roots() {
         id: "quark".into(), label: "夸克网盘 (Q:)".into(), path: PathBuf::from(r"Q:\"),
         kind: VolumeKind::CloudDrive, total_bytes: 0, free_bytes: 0,
     };
-    assert!(build_sidebar_entries(&[], &[], &[], UiLocale::ZhCn).is_empty());
+    let empty_items = build_sidebar_entries(&[], &[], &[], UiLocale::ZhCn);
+    assert!(empty_items.iter().all(|it| it.section == FilesSidebarSectionKind::Network));
     let items = build_sidebar_entries(&[], &[mounted], &[], UiLocale::ZhCn);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].path, r"Q:\");
-    assert_eq!(items[0].section, FilesSidebarSectionKind::Cloud);
+    let cloud_items: Vec<_> = items
+        .iter()
+        .filter(|it| it.section == FilesSidebarSectionKind::Cloud)
+        .collect();
+    assert_eq!(cloud_items.len(), 1);
+    assert_eq!(cloud_items[0].path, r"Q:\");
     let ctrl = make_test_controller(true);
     let mut state = NanoFilesState::default();
     ctrl.lock().unwrap().handle_action(FilesAction::ToggleCloud, &mut state, &Arc::downgrade(&ctrl));
@@ -826,4 +830,85 @@ fn outbound_drag_blocks_self_and_recursive_drops_and_prunes_moved_shelf_items() 
 
     let _ = std::fs::remove_file(kept);
     let _ = std::fs::remove_dir(dir);
+}
+
+#[test]
+fn cut_state_and_permanent_delete_dont_ask_again_sync_with_controller() {
+    use shell_ui::files::{FilesAction, FilesDialogState};
+
+    let ctrl_arc = make_test_controller(true);
+    let weak = Arc::downgrade(&ctrl_arc);
+    let mut ctrl = ctrl_arc.lock().unwrap();
+    let mut state = NanoFilesState::sample_state(false, false, false);
+    let target = r"C:\Work\sample.txt".to_owned();
+
+    ctrl.copy_paths(vec![PathBuf::from(&target)], true, &mut state);
+    assert_eq!(state.cut_paths, vec![target.clone()]);
+
+    ctrl.handle_action(FilesAction::ClearCut, &mut state, &weak);
+    assert!(state.cut_paths.is_empty());
+
+    ctrl.copy_paths(vec![PathBuf::from(&target)], true, &mut state);
+    assert_eq!(state.cut_paths, vec![target.clone()]);
+    ctrl.copy_paths(vec![PathBuf::from(&target)], false, &mut state);
+    assert!(state.cut_paths.is_empty());
+
+    assert!(ctrl.prefs.confirm_permanent_delete);
+    ctrl.request_delete(vec![PathBuf::from(&target)], true, &mut state);
+    assert!(matches!(
+        state.dialog,
+        FilesDialogState::ConfirmDelete {
+            permanent: true,
+            dont_ask_again: false,
+            ..
+        }
+    ));
+    ctrl.handle_action(
+        FilesAction::ConfirmDelete {
+            dont_ask_again: true,
+        },
+        &mut state,
+        &weak,
+    );
+    assert!(!ctrl.prefs.confirm_permanent_delete);
+    assert_eq!(state.dialog, FilesDialogState::None);
+}
+
+#[test]
+fn sidebar_always_exposes_network_root_and_disk_usage_metadata() {
+    let volumes = vec![shell_files::VolumeInfo {
+        id: "C".into(),
+        label: "Windows (C:)".into(),
+        path: PathBuf::from(r"C:\"),
+        kind: shell_files::VolumeKind::LocalFixed,
+        total_bytes: 500 * 1024 * 1024 * 1024,
+        free_bytes: 150 * 1024 * 1024 * 1024,
+    }];
+    let entries = build_sidebar_entries(&[], &volumes, &[], UiLocale::ZhCn);
+    let net_root = entries
+        .iter()
+        .find(|e| e.id == "net-root")
+        .expect("network root always present");
+    assert_eq!(net_root.path, shell_files::NETWORK_LOCATION_URI);
+    assert_eq!(net_root.section, shell_ui::files::FilesSidebarSectionKind::Network);
+
+    let c_vol = entries
+        .iter()
+        .find(|e| e.id == "vol-C")
+        .expect("C volume entry");
+    let usage = c_vol.disk_usage.as_ref().expect("disk usage populated");
+    assert_eq!(usage.used_percent(), 70);
+
+    let net_crumbs = build_breadcrumbs(&BrowseLocation::Network, UiLocale::ZhCn);
+    assert_eq!(net_crumbs.len(), 1);
+    assert_eq!(net_crumbs[0].path, shell_files::NETWORK_LOCATION_URI);
+
+    let unc_crumbs = build_breadcrumbs(
+        &BrowseLocation::Local(PathBuf::from(r"\\NAS\Media\Photos")),
+        UiLocale::ZhCn,
+    );
+    assert_eq!(unc_crumbs.len(), 4);
+    assert_eq!(unc_crumbs[0].path, shell_files::NETWORK_LOCATION_URI);
+    assert_eq!(unc_crumbs[1].path, r"\\NAS");
+    assert_eq!(unc_crumbs[2].path, r"\\NAS\Media");
 }

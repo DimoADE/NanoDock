@@ -26,6 +26,6 @@ pub(super) use types::{
 };
 #[allow(unused_imports)]
 pub use types::{
-    DockAutoHideSyncFn, DockLayoutReconfigureFn, HomeIndicatorWakeRequest, RefreshTrackerFn,
-    ShellRuntime, ShotTriggerAction, SurfaceWakeFn, WidgetRuntimeSummary,
+    AppMgrFocusTarget, DockAutoHideSyncFn, DockLayoutReconfigureFn, HomeIndicatorWakeRequest,
+    RefreshTrackerFn, ShellRuntime, ShotTriggerAction, SurfaceWakeFn, WidgetRuntimeSummary,
 };

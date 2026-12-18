@@ -222,7 +222,14 @@ impl AppActivationBackend for Win32AppActivationBackend<'_> {
                 }
                 Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                let msg = format!(
+                    "{} activate_uwp_aumid('{aumid}') failed: {err}; falling back to shell launch",
+                    self.source
+                );
+                shell_win32::log_warn(&msg);
+                Err(err)
+            }
         }
     }
 }
@@ -354,6 +361,14 @@ fn launch_shell_path_deelevated_with_result_and_url_fallback(
     match launch_path_deelevated_with_result(path) {
         Ok(res) => Ok(res),
         Err(err) => {
+            let raw = path.to_string_lossy();
+            let trimmed = raw.trim();
+            if crate::state::is_virtual_uwp_launch_path(path) {
+                return shell_win32::shell_execute_with_result(None, "explorer.exe", Some(trimmed))
+                    .map_err(|exp_err| {
+                        format!("{err}; explorer.exe '{trimmed}' fallback failed: {exp_err}")
+                    });
+            }
             let is_url = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -364,6 +379,21 @@ fn launch_shell_path_deelevated_with_result_and_url_fallback(
                 return open_settings_uri(&uri)
                     .map(|()| LaunchResult { pid: None })
                     .map_err(|uri_err| format!("{err}; .url fallback '{uri}' failed: {uri_err}"));
+            }
+            let is_lnk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            if is_lnk
+                && let Some(target_exe) = shell_win32::resolve_shortcut_target_path(path)
+                && target_exe.exists()
+            {
+                return launch_path_deelevated_with_result(&target_exe).map_err(|exe_err| {
+                    format!(
+                        "{err}; .lnk target '{}' fallback failed: {exe_err}",
+                        target_exe.display()
+                    )
+                });
             }
             Err(err.to_string())
         }

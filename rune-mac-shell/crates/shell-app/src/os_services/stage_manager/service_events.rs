@@ -11,6 +11,7 @@ use shell_ui::{
 };
 use shell_win32::read_apps_use_light_theme;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, IsIconic, IsWindow, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetWindowPos,
@@ -621,6 +622,13 @@ fn execute_begin_flight(
         let u2 = render_monitor_sidebar(st, &m, dark, reduce_transparency, anchors);
         if u1 || u2 {
             st.gpu.commit_dcomp();
+            if !outgoing_hwnds.is_empty() && !reduce_motion {
+                // Ensure DWM has composited Frame 0 of the flight overlay onto the screen
+                // before any outgoing real window is cloaked (zero black/empty-frame gap).
+                unsafe {
+                    let _ = DwmFlush();
+                }
+            }
         }
     }
     if reduce_motion {
@@ -728,7 +736,7 @@ pub(super) fn drain_pending_cloaks_after_frame0(st: &mut OrchestratorState, now:
     let mut keep = Vec::new();
     let items = std::mem::take(&mut st.pending_cloak_after_frame0);
     for (mon, hwnds, armed_at) in items {
-        if now.saturating_duration_since(armed_at) >= Duration::from_millis(4) {
+        if now.saturating_duration_since(armed_at) >= Duration::from_millis(16) {
             for h in hwnds {
                 let _ = cloak_and_freeze_if_minimized(st, h);
             }

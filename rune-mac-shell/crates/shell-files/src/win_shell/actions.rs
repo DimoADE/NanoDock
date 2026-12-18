@@ -166,10 +166,18 @@ fn collect_assoc_handlers(
                 continue;
             }
             let is_rec = recommended_pass || unsafe { handler.IsRecommended() }.is_ok();
+            let mut icon_path_ptr = PWSTR::null();
+            let mut icon_index = 0i32;
+            let icon_path = unsafe { handler.GetIconLocation(&mut icon_path_ptr, &mut icon_index) }
+                .ok()
+                .map(|()| take_com_pwstr(icon_path_ptr))
+                .filter(|s| !s.is_empty());
             out.push(OpenWithApp {
                 id,
                 name: display_name,
                 recommended: is_rec,
+                icon_path,
+                icon_index,
             });
             if out.len() >= limit {
                 break;

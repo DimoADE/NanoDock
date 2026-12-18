@@ -106,6 +106,12 @@ pub struct OpenWithApp {
     pub name: String,
     /// Whether Windows marks this handler as recommended for the file extension.
     pub recommended: bool,
+    /// Optional icon resource path or indirect resource string from `IAssocHandler::GetIconLocation`.
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    /// Resource index paired with [`Self::icon_path`].
+    #[serde(default)]
+    pub icon_index: i32,
 }
 
 /// Context menu action item returned by NanoFiles default actions or Windows Shell query.

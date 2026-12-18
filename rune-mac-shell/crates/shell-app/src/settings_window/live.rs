@@ -21,7 +21,10 @@ impl ShellRuntime {
         }
         // Note: `preferences.renderer` (wgpu adapter power preference) and `preferences.refresh_rate`
         // (`rune::App::ambient_fps`, configured at App construction) take effect on next restart.
-        if before.tray_visibility != after.tray_visibility {
+        if before.tray_visibility != after.tray_visibility
+            || before.tray_delay != after.tray_delay
+            || before.hide_delay != after.hide_delay
+        {
             self.mark_window_event_dirty();
             self.notify_autohide_poller();
         }

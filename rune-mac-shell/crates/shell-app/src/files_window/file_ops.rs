@@ -92,7 +92,18 @@ impl FilesWindowController {
                 self.run_context_command(*pane, paths, *command, state);
             }
             FilesAction::CopySelected(pane) | FilesAction::CutSelected(pane) => {
-                self.copy_paths(self.selected_paths_in(*pane), matches!(action, FilesAction::CutSelected(_)));
+                self.copy_paths(
+                    self.selected_paths_in(*pane),
+                    matches!(action, FilesAction::CutSelected(_)),
+                    state,
+                );
+            }
+            FilesAction::ClearCut => {
+                if self.clipboard_cut {
+                    self.clipboard_cut = false;
+                    self.clipboard_paths.clear();
+                }
+                state.cut_paths.clear();
             }
             FilesAction::Paste(pane) => self.paste_into_pane(*pane, state),
             FilesAction::DeleteSelected { pane, permanent } => {
@@ -151,30 +162,7 @@ impl FilesWindowController {
                 find,
                 replace,
                 start_index,
-            } => {
-                let pbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-                let rule = BatchRenameRule {
-                    prefix: prefix.clone(),
-                    suffix: suffix.clone(),
-                    find: find.clone(),
-                    replace: replace.clone(),
-                    start_index: *start_index as usize,
-                    ..BatchRenameRule::default()
-                };
-                if let Some(eng) = self.engine.as_mut()
-                    && let Ok(items) = eng.batch_rename(&pbufs, &rule)
-                {
-                    let renamed: Vec<_> = items.into_iter()
-                        .filter(|item| item.changed && eng.shelf_mut().remove(&item.original))
-                        .map(|item| item.target)
-                        .collect();
-                    if !renamed.is_empty() {
-                        eng.shelf_mut().add_many(renamed);
-                        state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
-                    }
-                    self.reload_active_pane(self.active_pane);
-                }
-            }
+            } => self.submit_batch_rename(paths, prefix, suffix, find, replace, *start_index, state),
             FilesAction::OpenNewFolder(_pane) => {
                 state.dialog = FilesDialogState::NewFolder {
                     name: String::new(),
@@ -197,7 +185,10 @@ impl FilesWindowController {
             FilesAction::MoveSelectedToDir(pane) => {
                 self.move_selected_to_dir(*pane, self_weak);
             }
-            FilesAction::ConfirmDialog => self.confirm_pending_delete(state),
+            FilesAction::ConfirmDialog => self.confirm_pending_delete(false, state),
+            FilesAction::ConfirmDelete { dont_ask_again } => {
+                self.confirm_pending_delete(*dont_ask_again, state);
+            }
             FilesAction::CancelDialog => {
                 self.pending_delete = None;
                 self.pending_conflict = None;
@@ -217,23 +208,7 @@ impl FilesWindowController {
                 }
             }
             FilesAction::OutboundDragEnded { paths, moved, .. } => {
-                self.set_shelf_hover(false);
-                if *moved {
-                    if let Some(eng) = self.engine.as_mut() {
-                        let mut shelf_changed = false;
-                        for raw in paths {
-                            let p = Path::new(raw);
-                            if !p.exists() && eng.shelf_mut().remove(p) {
-                                shelf_changed = true;
-                            }
-                        }
-                        if shelf_changed {
-                            state.shelf_items =
-                                eng.shelf().items().iter().map(map_shelf_item).collect();
-                        }
-                    }
-                    self.reload_active_pane(self.active_pane);
-                }
+                self.handle_outbound_drag_ended(paths, *moved, state);
             }
             FilesAction::ToggleQuickLook(pane) => self.toggle_quick_look(*pane, state),
             FilesAction::CloseQuickLook => {
@@ -415,6 +390,7 @@ impl FilesWindowController {
                 eng.move_items_async(sources, dest_dir, ConflictPolicy::KeepBoth);
                 self.clipboard_paths.clear();
                 self.clipboard_cut = false;
+                state.cut_paths.clear();
             } else {
                 eng.copy_items_async(sources, dest_dir, ConflictPolicy::KeepBoth);
             }
@@ -436,6 +412,7 @@ impl FilesWindowController {
                 eng.move_items_async(pending.sources, pending.dest_dir, policy);
                 self.clipboard_paths.clear();
                 self.clipboard_cut = false;
+                state.cut_paths.clear();
             } else {
                 eng.copy_items_async(pending.sources, pending.dest_dir, policy);
             }
@@ -460,6 +437,7 @@ impl FilesWindowController {
             state.dialog = FilesDialogState::ConfirmDelete {
                 paths: path_strs,
                 permanent: true,
+                dont_ask_again: false,
             };
             return;
         }
@@ -472,17 +450,55 @@ impl FilesWindowController {
         }
     }
 
-    fn confirm_pending_delete(&mut self, state: &mut NanoFilesState) {
+    fn confirm_pending_delete(&mut self, dont_ask_again: bool, state: &mut NanoFilesState) {
         state.dialog = FilesDialogState::None;
         let Some((paths, permanent)) = self.pending_delete.take() else {
             return;
         };
+        if permanent && dont_ask_again {
+            self.disable_permanent_delete_confirmation();
+        }
         if let Some(eng) = self.engine.as_ref() {
             if permanent {
                 eng.permanent_delete_async(paths);
             } else {
                 eng.delete_to_trash_async(paths);
             }
+        }
+    }
+
+    fn disable_permanent_delete_confirmation(&mut self) {
+        self.prefs.confirm_permanent_delete = false;
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        let mut store = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = store.settings().clone();
+        if cfg.preferences.files.confirm_permanent_delete {
+            cfg.preferences.files.confirm_permanent_delete = false;
+            let saved = store
+                .update(cfg)
+                .map_err(|err| {
+                    eprintln!("[NanoFiles] Failed to save confirm_permanent_delete: {err}");
+                })
+                .is_ok();
+            self.prefs = store.settings().preferences.files.clone();
+            drop(store);
+            if saved {
+                runtime.record_self_settings_write();
+                let weak = std::sync::Arc::downgrade(&runtime);
+                runtime.menubar_handle.update(move |_, _| {
+                    if let Some(rt) = weak.upgrade()
+                        && let Some(sync) = std::sync::OnceLock::get(&rt.files_prefs_sync_cb)
+                    {
+                        sync(&rt.files_preferences());
+                    }
+                });
+            }
+            runtime.refresh_settings_window();
         }
     }
 
@@ -536,5 +552,66 @@ impl FilesWindowController {
                     eng.move_items_async(sources, dest_dir, ConflictPolicy::KeepBoth);
                 }
             });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_batch_rename(
+        &mut self,
+        paths: &[String],
+        prefix: &str,
+        suffix: &str,
+        find: &str,
+        replace: &str,
+        start_index: u32,
+        state: &mut NanoFilesState,
+    ) {
+        let pbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let rule = BatchRenameRule {
+            prefix: prefix.to_owned(),
+            suffix: suffix.to_owned(),
+            find: find.to_owned(),
+            replace: replace.to_owned(),
+            start_index: start_index as usize,
+            ..BatchRenameRule::default()
+        };
+        if let Some(eng) = self.engine.as_mut()
+            && let Ok(items) = eng.batch_rename(&pbufs, &rule)
+        {
+            let renamed: Vec<_> = items
+                .into_iter()
+                .filter(|item| item.changed && eng.shelf_mut().remove(&item.original))
+                .map(|item| item.target)
+                .collect();
+            if !renamed.is_empty() {
+                eng.shelf_mut().add_many(renamed);
+                state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+            }
+            self.reload_active_pane(self.active_pane);
+        }
+    }
+
+    fn handle_outbound_drag_ended(
+        &mut self,
+        paths: &[String],
+        moved: bool,
+        state: &mut NanoFilesState,
+    ) {
+        self.set_shelf_hover(false);
+        if !moved {
+            return;
+        }
+        if let Some(eng) = self.engine.as_mut() {
+            let mut shelf_changed = false;
+            for raw in paths {
+                let p = Path::new(raw);
+                if !p.exists() && eng.shelf_mut().remove(p) {
+                    shelf_changed = true;
+                }
+            }
+            if shelf_changed {
+                state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+            }
+        }
+        self.reload_active_pane(self.active_pane);
     }
 }

@@ -23,15 +23,15 @@ pub(super) struct CustomCardFlightSpec {
     pub(super) badges: Vec<StageBadgeLayout>,
 }
 
-/// Maximum hold window after flight arrival for non-prewarmable (ULW / elevated UIPI / GPUI) windows
-/// before releasing the flight cover if WGC has not yet emitted a fresh post-restore frame.
-/// Kept ultra-tight (`64 ms` / `5` frames max; `2` frames when early-prewarmed under the flight
-/// canvas) so restored windows become crisp and interactive immediately with zero perceived stall.
-pub const NON_PREWARMABLE_HOLD_MAX_MS: u64 = 64;
-const NON_PREWARMABLE_HOLD_MAX_FRAMES: u8 = 5;
-/// Normalized incoming flight progress (`0.72`) at which `NonPrewarmableHold180ms` windows begin
+/// Maximum hold window after flight arrival for non-prewarmable (ULW / elevated UIPI / GPUI /
+/// Chromium / WinUI3) windows before releasing the flight cover if WGC has not yet emitted a
+/// fresh post-restore frame. Combined with earlier pre-warming (`0.55`), this gives slow-repaint
+/// windows generous cover without exceeding the tight 80ms post-landing responsiveness budget.
+pub const NON_PREWARMABLE_HOLD_MAX_MS: u64 = 80;
+const NON_PREWARMABLE_HOLD_MAX_FRAMES: u8 = 6;
+/// Normalized incoming flight progress (`0.55`) at which `NonPrewarmableHold180ms` windows begin
 /// background `SW_SHOWNOACTIVATE` / `SW_SHOWMAXIMIZED` pre-warming underneath the flight canvas.
-pub const EARLY_PREWARM_PROGRESS_THRESHOLD: f32 = 0.72;
+pub const EARLY_PREWARM_PROGRESS_THRESHOLD: f32 = 0.55;
 
 /// Pure per-tick outputs produced by [`ActiveFlightController::tick`].
 #[derive(Default)]
@@ -322,11 +322,13 @@ impl ActiveFlightController {
                 f.finished_committed = true;
                 f.landed_at = Some(now);
                 if f.policy == FlightHandoffPolicy::NonPrewarmableHold180ms && !reduce_motion {
-                    let hold_frames = if f.early_prewarmed { 2 } else { NON_PREWARMABLE_HOLD_MAX_FRAMES };
+                    let hold_frames = if f.early_prewarmed { 4 } else { NON_PREWARMABLE_HOLD_MAX_FRAMES };
                     f.hold_until = Some(now + Duration::from_millis(NON_PREWARMABLE_HOLD_MAX_MS));
                     self.hold_frames_after_commit.insert(f.hwnd, hold_frames);
                 } else {
-                    self.hold_frames_after_commit.insert(f.hwnd, 1);
+                    // Hold 2 compositor ticks after uncloak so DWM latches the restored window
+                    // before the opaque flight cover detaches (eliminating handoff flicker).
+                    self.hold_frames_after_commit.insert(f.hwnd, 2);
                 }
                 extra_back_companions.extend_from_slice(&f.companion_hwnds);
             }

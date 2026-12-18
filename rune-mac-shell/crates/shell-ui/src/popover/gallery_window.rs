@@ -1,6 +1,8 @@
 //! Independent widget library. Only Save hands the edited order and card styles to the shell.
 use super::{
-    widget_gallery::localized_size_label, widget_gallery_grid::render_widget_preview_card_styled,
+    gallery_workshop::{WorkshopState, render_workshop_pane},
+    widget_gallery::localized_size_label,
+    widget_gallery_grid::render_widget_preview_card_styled,
 };
 use crate::{
     UiLocale,
@@ -87,6 +89,7 @@ pub struct Gallery {
     pub dragging: Option<(Item, Option<usize>, [f32; 2])>,
     pub positions: Vec<[f32; 4]>,
     pub query: rune::TextEdit,
+    pub workshop: WorkshopState,
 }
 
 impl Default for Gallery {
@@ -113,12 +116,14 @@ impl Default for Gallery {
             dragging: None,
             positions: Vec::new(),
             query: rune::TextEdit::default(),
+            workshop: WorkshopState::default(),
         }
     }
 }
 
 impl Gallery {
     pub fn select(&mut self, nc: bool, category: Option<WidgetCategory>) {
+        self.workshop.active = false;
         self.notifications = nc;
         self.category = category;
         self.query = Default::default();
@@ -758,7 +763,7 @@ fn build_sidebar_group(s: &Gallery, mut list: El, nc: bool, theme: &MacTheme) ->
     let cats = s.categories_for(nc);
     let mut root_item = MacSidebarItem::new(key, label)
         .icon(root_icon)
-        .selected(s.notifications == nc && s.category.is_none())
+        .selected(!s.workshop.active && s.notifications == nc && s.category.is_none())
         .on_select(move |g: &mut Gallery| g.select(nc, None));
     if !cats.is_empty() {
         root_item = root_item.expanded(expanded).on_toggle_expand(move |g: &mut Gallery, _| {
@@ -779,7 +784,7 @@ fn build_sidebar_group(s: &Gallery, mut list: El, nc: bool, theme: &MacTheme) ->
             )
             .icon(category_icon(category))
             .depth(1)
-            .selected(s.notifications == nc && s.category == Some(category))
+            .selected(!s.workshop.active && s.notifications == nc && s.category == Some(category))
             .on_select(move |g: &mut Gallery| g.select(nc, Some(category)));
             list = list.child(item.build(theme));
         }
@@ -802,6 +807,19 @@ fn gallery_navigation(s: &Gallery, theme: &MacTheme) -> El {
     list = build_sidebar_group(s, list, false, theme);
     list = list.child(el().h(10.));
     list = build_sidebar_group(s, list, true, theme);
+    list = list.child(el().h(10.));
+    let ws_label = match s.locale {
+        UiLocale::ZhCn => "创意工坊",
+        UiLocale::ZhTw | UiLocale::ZhHk => "創意工坊",
+        UiLocale::EnUs => "Workshop",
+    };
+    list = list.child(
+        MacSidebarItem::new("gallery-workshop", ws_label)
+            .icon(icon_for_sf_symbol(SfSymbol::Sparkles))
+            .selected(s.workshop.active)
+            .on_select(|g: &mut Gallery| g.select_workshop())
+            .build(theme),
+    );
 
     let stops = if theme.reduce_transparency {
         [(0.72, 0.), (0.82, 0.04), (0.90, 0.62)]
@@ -891,12 +909,17 @@ pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
         ..Default::default()
     };
     let strings = s.locale.strings();
+    let main_pane = if s.workshop.active {
+        render_workshop_pane(s, lib_w, body_h, &theme)
+    } else {
+        s.library(lib_w, body_h, divider_x, win_size, &theme)
+    };
     let content = row()
         .w_full()
         .h_full()
         .grow(1.0)
         .min_h(0.)
-        .child(s.library(lib_w, body_h, divider_x, win_size, &theme))
+        .child(main_pane)
         .child(s.preview(preview_w, body_h, divider_x, win_size, &theme));
     let chrome = MacWindowChrome::new(WindowChromeConfig::UnifiedToolbar)
         .title(strings.widget_gallery_title)

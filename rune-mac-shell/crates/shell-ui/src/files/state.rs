@@ -9,7 +9,7 @@ use crate::i18n::files::files_strings;
 
 use super::model::{
     FilesAction, FilesColumnPreview, FilesContextMenuState, FilesCustomSidebarGroup,
-    FilesDialogState, FilesInternalDrag, FilesNewTemplateItem, FilesPaneState,
+    FilesDialogState, FilesInternalDrag, FilesMarqueeState, FilesNewTemplateItem, FilesPaneState,
     FilesQuickLookState, FilesShelfItem, FilesSidebarEntry, FilesSortDir, FilesSortField,
     FilesTabState, FilesToolbarMenu, FilesTransferStatus, FilesViewMode,
 };
@@ -38,6 +38,8 @@ pub fn default_new_file_templates(locale: UiLocale) -> Vec<FilesNewTemplateItem>
 }
 
 pub type WindowDrop = Arc<dyn Fn((i32, i32), &[String], bool) -> bool + Send + Sync>;
+pub type DragGhostBuilder =
+    Arc<dyn Fn(&str, usize, bool, bool, f32) -> Option<rune::DragImage> + Send + Sync>;
 
 /// Top-level pure UI state for a NanoFiles window.
 pub struct NanoFilesState {
@@ -63,6 +65,7 @@ pub struct NanoFilesState {
     pub tab_bounds: std::collections::HashMap<u64, [f32; 4]>,
     pub tab_drag: Option<(u64, u64)>,
     pub on_window_drop: Option<WindowDrop>,
+    pub on_build_drag_ghost: Option<DragGhostBuilder>,
     pub show_quick_access: bool,
     pub quick_access: Vec<String>,
     pub show_hidden_files: bool,
@@ -88,8 +91,12 @@ pub struct NanoFilesState {
     pub shelf_items: Vec<FilesShelfItem>,
     pub shelf_drag_hover: bool,
     pub drop_bounds: super::FilesDropBounds,
+    pub content_viewport_rect: rune::Live<[f32; 4]>,
+    pub marquee: Option<FilesMarqueeState>,
+    pub marquee_base_ids: Vec<String>,
     pub internal_drag: Option<FilesInternalDrag>,
     pub outbound_drag_paths: Vec<String>,
+    pub cut_paths: Vec<String>,
     pub transfers: Vec<FilesTransferStatus>,
     pub show_transfer_popover: bool,
     pub quick_look: FilesQuickLookState,
@@ -135,6 +142,7 @@ impl Default for NanoFilesState {
             tab_bounds: Default::default(),
             tab_drag: None,
             on_window_drop: None,
+            on_build_drag_ghost: None,
             show_quick_access: true,
             quick_access: Vec::new(),
             show_hidden_files: false,
@@ -160,8 +168,12 @@ impl Default for NanoFilesState {
             shelf_items: Vec::new(),
             shelf_drag_hover: false,
             drop_bounds: super::FilesDropBounds::default(),
+            content_viewport_rect: rune::Live::new([0.0; 4]),
+            marquee: None,
+            marquee_base_ids: Vec::new(),
             internal_drag: None,
             outbound_drag_paths: Vec::new(),
+            cut_paths: Vec::new(),
             transfers: Vec::new(),
             show_transfer_popover: false,
             quick_look: FilesQuickLookState::default(),

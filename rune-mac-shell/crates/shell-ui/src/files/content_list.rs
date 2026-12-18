@@ -17,13 +17,12 @@ use rune::{
 use crate::colors::FilesColors;
 use crate::i18n::files::files_strings;
 
-use super::drag::{
-    OUTBOUND_DRAG_SOURCE_OPACITY, attach_entry_drag, is_outbound_dragging_path,
-};
+use super::drag::{attach_entry_drag, entry_dim_opacity};
 use super::entry_icon::build_entry_icon_slot;
 use super::list_header::{
     COL_KIND_W_DIP, COL_MODIFIED_W_DIP, COL_SIZE_W_DIP, ROW_INSET_X_DIP, build_sticky_header,
 };
+use super::marquee::{clear_pane_selection, handle_list_marquee_drag};
 use super::model::{
     FilesAction, FilesContextMenuState, FilesEntryItem, FilesTabState,
     NANOFILES_LIST_HEADER_HEIGHT_DIP, NANOFILES_OUTLINE_INDENT_DIP,
@@ -176,6 +175,19 @@ fn build_virtual_rows(
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .drawn_rect_into(&state.content_viewport_rect)
+        .hit()
+        .no_window_drag()
+        .click_slop(4.0)
+        .on_press(move |st: &mut NanoFilesState, tx: &mut Tx| {
+            let mods = tx.mods();
+            if !(mods.ctrl || mods.cmd || mods.shift) {
+                clear_pane_selection(st, pane_idx);
+            }
+        })
+        .on_drag(move |st: &mut NanoFilesState, d, tx| {
+            handle_list_marquee_drag(st, d, tx, pane_idx);
+        })
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |pos: ScrollPos| {
             let offset_y = pos.offset[1].max(0.0);
@@ -354,7 +366,27 @@ fn build_list_row(
     let entry_id = entry.id.clone();
     let drag_id = entry.id.clone();
     let drag_is_dir = entry.is_dir;
-    let is_dragging = is_outbound_dragging_path(state, &entry.path);
+    let dim_opacity = entry_dim_opacity(state, &entry.path);
+
+    let meta_slot = if is_selected {
+        row()
+            .center_y()
+            .child(modified_col)
+            .child(size_col)
+            .child(kind_col)
+    } else {
+        row()
+            .center_y()
+            .hit()
+            .no_window_drag()
+            .click_slop(4.0)
+            .on_drag(move |st: &mut NanoFilesState, d, tx| {
+                handle_list_marquee_drag(st, d, tx, pane_idx);
+            })
+            .child(modified_col)
+            .child(size_col)
+            .child(kind_col)
+    };
 
     let pill = attach_entry_drag(
         row()
@@ -367,11 +399,7 @@ fn build_list_row(
             .continuous_corners()
             .center_y()
             .fill(bg)
-            .opacity(if is_dragging {
-                OUTBOUND_DRAG_SOURCE_OPACITY
-            } else {
-                1.0
-            })
+            .opacity(dim_opacity)
             .hover(if is_selected { bg } else { colors.row_hover_bg })
             .hit()
             .no_window_drag(),
@@ -413,9 +441,7 @@ fn build_list_row(
             },
         )
         .child(name_col)
-        .child(modified_col)
-        .child(size_col)
-        .child(kind_col);
+        .child(meta_slot);
 
     row()
         .key(format!("nanofiles-row-wrap-p{pane_idx}-{entry_idx}"))

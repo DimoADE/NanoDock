@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use macos_kit::MacTheme;
 use macos_kit::icons::MacIcon;
 use rune::{
-    Color, Drag, DragItem, DragOperation, DragOutcome, El, Phase, Spring, TextStyle, Transition,
-    Tx, el, icon, row, text,
+    Color, Drag, DragImage, DragItem, DragOperation, DragOutcome, El, Phase, Spring, TextStyle,
+    Transition, Tx, el, icon, row, text,
 };
 
 use crate::colors::FilesColors;
@@ -22,6 +22,7 @@ const DRAG_PILL_MAX_W_DIP: f32 = 220.0;
 const DRAG_PILL_H_DIP: f32 = 30.0;
 const DRAG_PILL_OFFSET_DIP: f32 = 12.0;
 pub(super) const OUTBOUND_DRAG_SOURCE_OPACITY: f32 = 0.55;
+pub(super) const CUT_ITEM_OPACITY: f32 = 0.48;
 
 /// Snapshot of an active outbound OS drag started from NanoFiles, shared synchronously with the
 /// Win32 OLE `IDropTarget` so self-drops (same directory or shelf-onto-shelf) can be rejected
@@ -133,6 +134,11 @@ impl FilesDropBounds {
         let bounds = self.0.lock().unwrap_or_else(|e| e.into_inner());
         contains(bounds.pane, point_px).then_some(0)
     }
+
+    pub fn scale(&self) -> f32 {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner()).scale;
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    }
 }
 
 /// Normalizes a NanoFiles path string into a real Win32 filesystem `PathBuf` suitable for OLE
@@ -173,6 +179,61 @@ fn build_drag_item_from_paths(paths: &[PathBuf]) -> Option<DragItem> {
     Some(item)
 }
 
+fn build_fallback_compact_drag_image(label: &str, count: usize, dark: bool) -> Option<DragImage> {
+    let char_count = label.chars().count().clamp(4, 24) as f32;
+    let extra_badge = if count > 1 { 26.0 } else { 0.0 };
+    let w_dip = (44.0 + char_count * 7.5 + extra_badge).clamp(92.0, DRAG_PILL_MAX_W_DIP);
+    let h_dip = DRAG_PILL_H_DIP;
+    let w = w_dip.round() as u32;
+    let h = h_dip.round() as u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let bg = if dark { [38u8, 40, 48, 236] } else { [248u8, 250, 254, 240] };
+    let border = if dark { [64u8, 156, 255, 165] } else { [0u8, 122, 255, 130] };
+    let r = h as f32 * 0.5;
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let hw = (cx - 0.5).max(1.0);
+    let hh = (cy - 0.5).max(1.0);
+    for y in 0..h {
+        for x in 0..w {
+            let qx = ((x as f32 + 0.5) - cx).abs() - (hw - r);
+            let qy = ((y as f32 + 0.5) - cy).abs() - (hh - r);
+            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let is_edge = d > -1.2;
+            let c = if is_edge { border } else { bg };
+            let idx = ((y * w + x) * 4) as usize;
+            rgba[idx] = c[0];
+            rgba[idx + 1] = c[1];
+            rgba[idx + 2] = c[2];
+            rgba[idx + 3] = (f32::from(c[3]) * cov).round() as u8;
+        }
+    }
+    Some(DragImage::rgba(w, h, &rgba)?.size(w_dip, h_dip).hotspot(20.0, h_dip * 0.5))
+}
+
+fn attach_compact_drag_image(
+    state: &NanoFilesState,
+    item: DragItem,
+    label: &str,
+    count: usize,
+    is_dir: bool,
+) -> DragItem {
+    let scale = state.drop_bounds.scale();
+    let img = state
+        .on_build_drag_ghost
+        .as_ref()
+        .and_then(|builder| builder(label, count, is_dir, state.dark, scale))
+        .or_else(|| build_fallback_compact_drag_image(label, count, state.dark));
+    match img {
+        Some(image) => item.image(image),
+        None => item,
+    }
+}
+
 /// Builds a native OS [`DragItem`] for dragging a file/directory entry (or active multi-selection)
 /// out of `pane_idx`, returning `None` during inline rename or inside virtual archive views.
 pub(super) fn build_entry_drag_item(
@@ -180,6 +241,7 @@ pub(super) fn build_entry_drag_item(
     pane_idx: usize,
     entry_id: &str,
     entry_path: &str,
+    is_dir: bool,
 ) -> Option<DragItem> {
     if state.inline_rename_path.is_some() {
         return None;
@@ -197,15 +259,28 @@ pub(super) fn build_entry_drag_item(
         .filter_map(|p| normalize_drag_out_path(p))
         .collect();
     let item = build_drag_item_from_paths(&paths)?;
+    let label = state
+        .pane(pane_idx)
+        .current_tab()
+        .and_then(|tab| tab.entries.iter().find(|e| e.id == entry_id))
+        .map(|e| e.display_name.as_str())
+        .unwrap_or_else(|| basename_of(entry_path));
+    let item = attach_compact_drag_image(state, item, label, paths.len(), is_dir);
     state.drop_bounds.set_outbound_drag(paths, false);
     Some(item)
 }
 
 /// Builds a native OS [`DragItem`] for dragging a staged file/directory out of the Drop Shelf.
-pub(super) fn build_shelf_drag_item(state: &NanoFilesState, item_path: &str) -> Option<DragItem> {
+pub(super) fn build_shelf_drag_item(
+    state: &NanoFilesState,
+    item_path: &str,
+    is_dir: bool,
+) -> Option<DragItem> {
     let path = normalize_drag_out_path(item_path)?;
     let paths = vec![path];
     let item = build_drag_item_from_paths(&paths)?;
+    let label = basename_of(item_path);
+    let item = attach_compact_drag_image(state, item, label, paths.len(), is_dir);
     state.drop_bounds.set_outbound_drag(paths, true);
     Some(item)
 }
@@ -218,6 +293,28 @@ pub(super) fn is_outbound_dragging_path(state: &NanoFilesState, path: &str) -> b
             .outbound_drag_paths
             .iter()
             .any(|p| p.eq_ignore_ascii_case(path))
+}
+
+/// Returns `true` when `path` is currently staged for a Cut (`Ctrl+X`) move operation.
+#[inline]
+pub(super) fn is_cut_path(state: &NanoFilesState, path: &str) -> bool {
+    !state.cut_paths.is_empty()
+        && state
+            .cut_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(path))
+}
+
+/// Resolves row/tile opacity for active cut or outbound-drag dimming feedback.
+#[inline]
+pub(super) fn entry_dim_opacity(state: &NanoFilesState, path: &str) -> f32 {
+    if is_cut_path(state, path) {
+        CUT_ITEM_OPACITY
+    } else if is_outbound_dragging_path(state, path) {
+        OUTBOUND_DRAG_SOURCE_OPACITY
+    } else {
+        1.0
+    }
 }
 
 /// Attaches native OS outbound drag-out (active on live OS windows) plus headless `on_drag`
@@ -238,7 +335,7 @@ pub(super) fn attach_entry_drag(
     el.click_slop(DRAG_THRESHOLD_DIP)
         .drag_threshold(DRAG_THRESHOLD_DIP)
         .drag_out(move |st: &NanoFilesState| {
-            build_entry_drag_item(st, pane_idx, &out_id, &out_path)
+            build_entry_drag_item(st, pane_idx, &out_id, &out_path, is_dir)
         })
         .on_drag_start(move |st: &mut NanoFilesState, _| {
             st.dismiss_popups();
@@ -278,7 +375,7 @@ pub(super) fn attach_shelf_item_drag(el: El, item_path: String, is_dir: bool) ->
     let end_path = item_path.clone();
     el.click_slop(DRAG_THRESHOLD_DIP)
         .drag_threshold(DRAG_THRESHOLD_DIP)
-        .drag_out(move |st: &NanoFilesState| build_shelf_drag_item(st, &out_path))
+        .drag_out(move |st: &NanoFilesState| build_shelf_drag_item(st, &out_path, is_dir))
         .on_drag_start(move |st: &mut NanoFilesState, _| {
             st.dismiss_popups();
             let normalized = normalize_drag_out_path(&start_path).into_iter().collect();

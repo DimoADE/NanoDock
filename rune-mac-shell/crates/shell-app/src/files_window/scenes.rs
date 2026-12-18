@@ -33,6 +33,10 @@ pub(super) const FILES_SCENES: &[FilesSceneEntry] = &[
     }),
     ("files-quicklook-dark", scene_files_quicklook_dark),
     ("files-multitab-dark", scene_files_multitab_dark),
+    ("files-ux-light", |state| scene_ux_showcase(state, false, false)),
+    ("files-ux-dark", |state| scene_ux_showcase(state, true, false)),
+    ("files-ux-rt", |state| scene_ux_showcase(state, true, true)),
+    ("files-delete-confirm-dark", scene_delete_confirm_dark),
 ];
 
 /// Applies a named `--scene` preset when starting in headless single-window mode.
@@ -241,4 +245,56 @@ fn scene_home(state: &mut NanoFilesState, dark: bool, reduced: bool) {
         }).collect();
     *tab = FilesTabState { title: title.into(), path: shell_ui::files::HOME_PATH.into(), is_home: true, ..Default::default() };
     state.recent_files = recent_files;
+}
+
+fn scene_ux_showcase(state: &mut NanoFilesState, dark: bool, reduce: bool) {
+    *state = NanoFilesState::sample_state(dark, reduce, false);
+    state.show_drop_shelf = false;
+    state.sidebar_items.retain(|item| {
+        matches!(
+            item.section,
+            shell_ui::files::FilesSidebarSectionKind::Locations
+                | shell_ui::files::FilesSidebarSectionKind::Network
+        ) || item.id == "qa-home"
+            || item.id == "qa-downloads"
+    });
+    if let Some(tab) = state.primary_pane.current_tab_mut() {
+        tab.path = r"C:\".into();
+    }
+    state.cut_paths = vec![r"C:\Users\Alex\Downloads\orca-macos-26.2-arm64.dmg".into()];
+    state.open_context_submenu = Some("open-with");
+    state.context_menu = shell_ui::files::FilesContextMenuState {
+        open: true,
+        x_dip: 320.0,
+        y_dip: 92.0,
+        target_paths: vec![r"C:\Users\Alex\Downloads\profile-config.yaml".into()],
+        open_with_apps: vec![
+            shell_ui::files::FilesOpenWithApp {
+                id: r"C:\Apps\Code.exe".into(),
+                name: "Visual Studio Code".into(),
+                icon: Some(build_procedural_gradient_pixels(32, 32)),
+            },
+            shell_ui::files::FilesOpenWithApp {
+                id: r"C:\Windows\notepad.exe".into(),
+                name: "记事本".into(),
+                icon: Some(build_procedural_gradient_pixels(32, 32)),
+            },
+        ],
+        ..Default::default()
+    };
+}
+
+fn scene_delete_confirm_dark(state: &mut NanoFilesState) {
+    *state = NanoFilesState::sample_state(true, false, false);
+    if let Some(tab) = state.primary_pane.current_tab_mut() {
+        tab.path = r"C:\".into();
+    }
+    state.dialog = shell_ui::files::FilesDialogState::ConfirmDelete {
+        paths: vec![
+            r"C:\Users\Alex\Downloads\profile-config.yaml".into(),
+            r"C:\Users\Alex\Downloads\nanodock-assets.zip".into(),
+        ],
+        permanent: true,
+        dont_ask_again: true,
+    };
 }

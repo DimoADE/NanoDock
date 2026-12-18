@@ -111,20 +111,32 @@ impl ArchiveUri {
     }
 }
 
+/// Virtual URI identifying the NanoFiles LAN Network root ("网络").
+pub const NETWORK_LOCATION_URI: &str = "nanofiles:network";
+
 /// Active browsing location in a NanoFiles tab or pane.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BrowseLocation {
     Home,
+    Network,
     Local(PathBuf),
     Archive(ArchiveUri),
     SearchResults { root: PathBuf, query: String },
 }
 
 impl BrowseLocation {
-    /// Parses a user-entered path, automatically turning archive paths into `BrowseLocation::Archive`
-    /// when `browse_archives` is enabled.
+    /// Parses a user-entered path, automatically turning network roots into `BrowseLocation::Network`
+    /// and archive paths into `BrowseLocation::Archive` when `browse_archives` is enabled.
     #[must_use]
     pub fn from_user_path(path: PathBuf, browse_archives: bool) -> Self {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case(NETWORK_LOCATION_URI)
+            || trimmed.eq_ignore_ascii_case("shell:NetworkPlacesFolder")
+            || trimmed == r"\\"
+        {
+            return Self::Network;
+        }
         if browse_archives && let Some(uri) = ArchiveUri::parse_penetration_path(&path) {
             return Self::Archive(uri);
         }
@@ -135,7 +147,7 @@ impl BrowseLocation {
     #[must_use]
     pub fn local_path(&self) -> Option<&Path> {
         match self {
-            Self::Home => None,
+            Self::Home | Self::Network => None,
             Self::Local(p) => Some(p.as_path()),
             Self::Archive(uri) => uri.archive_path.parent(),
             Self::SearchResults { root, .. } => Some(root.as_path()),
@@ -147,6 +159,7 @@ impl fmt::Display for BrowseLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Home => f.write_str("nanofiles:home"),
+            Self::Network => f.write_str(NETWORK_LOCATION_URI),
             Self::Local(p) => write!(f, "{}", p.display()),
             Self::Archive(uri) => write!(f, "{}", uri.display_path().display()),
             Self::SearchResults { root, query } => {

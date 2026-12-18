@@ -26,8 +26,8 @@ use windows_core::w;
 
 use super::overlay_scene::{
     StageBadgeGroupDrawCmd, StageCardDrawCmd, StageGpuShared, clear_swap_transparent,
-    create_dcomp_swap_chain, draw_stage_scene, ensure_swap_geometry,
-    position_stage_window_below_shell_overlays, recreate_swap_rtv,
+    create_dcomp_swap_chain, draw_stage_scene, position_stage_window_below_shell_overlays,
+    prepare_swap_geometry, recreate_swap_rtv, reveal_stage_window,
 };
 use shell_ui::Rect2D;
 
@@ -183,13 +183,10 @@ impl StageFlightCanvasWindow {
             let _ = self.hide();
             return Ok(());
         }
-        if !self.visual_attached {
-            unsafe {
-                let _ = self.target.SetRoot(&self.visual);
-            }
-            self.visual_attached = true;
-        }
-        ensure_swap_geometry(
+        let was_visible = self.visible;
+        // Frame-0-First invariant: resize & draw BEFORE attaching DComp visual or calling
+        // ShowWindow so DWM never composites an uninitialized/black swapchain buffer.
+        prepare_swap_geometry(
             self.hwnd,
             gpu,
             &self.swap,
@@ -199,10 +196,9 @@ impl StageFlightCanvasWindow {
             input.origin_phys,
             input.size_phys,
             &input.shell_anchors,
-            !self.visible,
+            was_visible,
             true,
         )?;
-        self.visible = true;
 
         let rtv = match &self.rtv {
             Some(r) => r,
@@ -224,6 +220,24 @@ impl StageFlightCanvasWindow {
             &input.cards,
             &input.badge_groups,
         );
+
+        if !self.visual_attached {
+            unsafe {
+                let _ = self.target.SetRoot(&self.visual);
+            }
+            self.visual_attached = true;
+            gpu.commit_dcomp();
+        }
+        if !was_visible {
+            reveal_stage_window(
+                self.hwnd,
+                self.origin_phys,
+                self.size_phys,
+                &input.shell_anchors,
+                true,
+            );
+            self.visible = true;
+        }
         Ok(())
     }
 }

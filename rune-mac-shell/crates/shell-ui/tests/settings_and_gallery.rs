@@ -884,3 +884,96 @@ fn settings_nanomonitor_pages_render_and_dispatch_changes() {
         }
     }
 }
+
+#[test]
+fn gallery_workshop_tab_creates_reviews_and_adds_custom_widget() {
+    use shell_ui::popover::gallery_workshop::{
+        CustomWidgetStatusView, WorkshopAction, WorkshopCatalogItemView, WorkshopPendingReview,
+        WorkshopState, WorkshopSyncResult,
+    };
+
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&actions);
+    let mut state = Gallery {
+        locale: UiLocale::ZhCn,
+        workshop: WorkshopState {
+            catalog: vec![WorkshopCatalogItemView {
+                id: "workshop_habit_counter".into(),
+                name: "习惯打卡计数器".into(),
+                description: "本地持久化打卡".into(),
+                author: "NanoDock".into(),
+                version: "1.0.0".into(),
+                permissions: vec!["storage.kv".into()],
+                allow_domains: Vec::new(),
+                sizes: vec![WidgetSize::Small],
+                installed: false,
+                script_url: "https://example.com/counter.rn".into(),
+            }],
+            on_action: Some(Arc::new(move |act| {
+                log.lock().unwrap().push(act.clone());
+                match act {
+                    WorkshopAction::CreateStarter { .. } => Ok(WorkshopSyncResult {
+                        custom_widgets: Some(vec![CustomWidgetStatusView {
+                            widget_id: "diy_habit_counter".into(),
+                            display_name: "打卡计数器".into(),
+                            description: "DIY 模板".into(),
+                            sizes: vec![WidgetSize::Small],
+                            permissions: vec!["storage.kv".into()],
+                            compile_error: None,
+                        }]),
+                        notice: Some("已创建".into()),
+                        ..Default::default()
+                    }),
+                    WorkshopAction::ReviewCatalogItem { catalog_id } => Ok(WorkshopSyncResult {
+                        pending_review: Some(WorkshopPendingReview {
+                            widget_id: catalog_id.clone(),
+                            display_name: "习惯打卡计数器".into(),
+                            author: "NanoDock".into(),
+                            description: "本地持久化打卡".into(),
+                            permissions: vec!["storage.kv".into()],
+                            allow_domains: Vec::new(),
+                            source_ref: catalog_id,
+                            is_url: false,
+                        }),
+                        ..Default::default()
+                    }),
+                    WorkshopAction::ConfirmInstall { .. } => Ok(WorkshopSyncResult {
+                        clear_review: true,
+                        notice: Some("已安全安装".into()),
+                        ..Default::default()
+                    }),
+                    _ => Ok(WorkshopSyncResult::default()),
+                }
+            })),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    state.select(false, None);
+
+    let mut rt = Runtime::new(
+        state,
+        gallery_window::view,
+        gallery_window::SIZE,
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    click(&mut rt, "gallery-workshop");
+    assert!(rt.state.workshop.active);
+    assert!(rt.find("gallery-workshop-pane").is_some());
+
+    click(&mut rt, "ws-new-tpl-0");
+    assert_eq!(rt.state.workshop.custom_widgets.len(), 1);
+
+    click(&mut rt, "ws-add-custom-0");
+    assert_eq!(rt.state.draft.desktop.len(), 1);
+    assert_eq!(rt.state.draft.desktop[0].widget, "diy_habit_counter");
+
+    click(&mut rt, "ws-install-cat-0");
+    assert!(rt.state.workshop.pending_review.is_some());
+    assert!(rt.find("ws-security-review").is_some());
+
+    click(&mut rt, "ws-review-confirm");
+    assert!(rt.state.workshop.pending_review.is_none());
+    assert_eq!(actions.lock().unwrap().len(), 3);
+}

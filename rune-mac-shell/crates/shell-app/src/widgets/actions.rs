@@ -33,7 +33,8 @@ use super::layout_store::{
 use super::popover_routing::{
     resolve_effective_trigger_monitor_id, show_popover_content_on_monitor,
 };
-use super::smart_stack::{collect_cached_builtin_templates, evaluate_cached_preview_tree};
+use super::smart_stack::evaluate_cached_preview_tree;
+use super::workshop_host::evaluate_preview_tree_with_disk;
 
 impl DesktopWidgetsController {
     /// Updates active visible page of Smart Stack `card_id`.
@@ -532,7 +533,7 @@ impl DesktopWidgetsController {
 
     /// Collects available built-in widget templates localized for `locale` from the precompiled cache.
     pub fn collect_templates(&self, locale: UiLocale) -> Vec<WidgetGalleryTemplate> {
-        collect_cached_builtin_templates(locale)
+        self.collect_merged_templates(locale)
     }
 
     /// Evaluates a live preview tree synchronously for Widget Gallery / drag preview.
@@ -542,7 +543,7 @@ impl DesktopWidgetsController {
         size: WidgetSize,
         locale: UiLocale,
     ) -> Option<WidgetTree> {
-        evaluate_cached_preview_tree(widget_id, size, locale)
+        evaluate_preview_tree_with_disk(&self.scripts_dir, widget_id, size, locale)
     }
 
     /// Evaluates a built-in widget script synchronously against precompiled bytecode without holding controller locks.

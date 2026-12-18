@@ -255,7 +255,7 @@ impl StageManagerEngine {
             {
                 g.windows.push(hwnd);
             }
-            return self.switch_monitor_to_stage(&device, existing_sid, None, false);
+            return self.switch_monitor_to_stage_immediate_incoming(&device, existing_sid, hwnd);
         }
 
         if ws.active_stage.is_none() {
@@ -278,7 +278,8 @@ impl StageManagerEngine {
             return effects;
         }
 
-        // Open as a new foreground stage and push the previous active stage to sidebar slot 0.
+        // Open as a new foreground stage immediately (zero black proxy card over newly launched B)
+        // while smoothly flying the previous active stage A back to sidebar slot 0.
         let sid = self.alloc_stage_id();
         let Some(ws) = self.workspaces.get_mut(&device) else {
             return effects;
@@ -291,7 +292,7 @@ impl StageManagerEngine {
                 windows: vec![hwnd],
             },
         );
-        self.switch_monitor_to_stage(&device, sid, None, false)
+        self.switch_monitor_to_stage_immediate_incoming(&device, sid, hwnd)
     }
 
     fn find_or_create_group_id_for_upsert(&mut self, device: &str, app_key: &str) -> StageId {

@@ -10,6 +10,7 @@ mod drag;
 mod entry_icon;
 mod home;
 mod list_header;
+mod marquee;
 mod menus;
 mod model;
 mod quick_look;
@@ -30,8 +31,9 @@ pub use drag::{FilesDropBounds, OutboundDragSnapshot, normalize_drag_out_path};
 pub use home::HOME_PATH;
 pub use model::{
     FilesAction, FilesFilter, FilesBreadcrumbItem, FilesColumnLevel, FilesColumnPreview, FilesContextCommand, FilesContextMenuState,
-    FilesCustomSidebarGroup, FilesDialogState, FilesEntryIconKind, FilesEntryItem,
-    HomeItem, HomeSection, FilesInternalDrag, FilesNewTemplateItem, FilesPaneState, FilesQuickLookState, FilesShelfItem,
+    FilesCustomSidebarGroup, FilesDialogState, FilesDiskUsage, FilesEntryIconKind, FilesEntryItem,
+    HomeItem, HomeSection, FilesInternalDrag, FilesMarqueeState, FilesNewTemplateItem,
+    FilesOpenWithApp, FilesPaneState, FilesQuickLookState, FilesShelfItem,
     FilesSidebarEntry, FilesSidebarIcon, FilesSidebarSectionKind, FilesSortDir, FilesSortField,
     FilesTabState, FilesToolbarMenu, FilesTransferStatus, FilesViewMode,
     NANOFILES_BOTTOM_BAR_HEIGHT_DIP, NANOFILES_COMMAND_BAR_HEIGHT_DIP, NANOFILES_DEFAULT_SIZE,

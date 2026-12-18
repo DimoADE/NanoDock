@@ -142,6 +142,14 @@ pub(super) fn build_window(
     initial_state.on_window_drop = Some(Arc::new(move |point, paths, move_items| {
         super::windows::drop_at(&source, point, paths, move_items)
     }));
+    initial_state.on_build_drag_ghost = Some(Arc::new(move |label, count, is_dir, dark, scale| {
+        let bmp = shell_win32::render_compact_drag_ghost_pill(label, count, is_dir, dark, scale)?;
+        let img = rune::DragImage::rgba(bmp.width_px, bmp.height_px, &bmp.rgba)?;
+        Some(
+            img.size(bmp.width_dip, bmp.height_dip)
+                .hotspot(bmp.hotspot_dip.0, bmp.hotspot_dip.1),
+        )
+    }));
     let ctrl_act = Arc::downgrade(&controller);
     let handle_act = handle.clone();
     initial_state.on_action = Some(Arc::new(move |action| {
@@ -169,6 +177,11 @@ pub(super) fn build_window(
                 state.window_active = focused;
                 if focused && let Some(key) = tx.window_key() {
                     instances::focus(key);
+                    if let Some(arc) = instances::find(key)
+                        && let Ok(mut ctrl) = arc.try_lock()
+                    {
+                        ctrl.refresh_cut_state_from_clipboard(state);
+                    }
                 }
             })
             .on_window(move |wh| {

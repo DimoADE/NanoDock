@@ -643,6 +643,10 @@ pub(super) fn dispatch_menu_action(
         handle_window_fan_select_action(fan_action.hwnd, fan_action.is_minimized, runtime);
         return;
     }
+    if let Some(sr_action) = shell_ui::parse_safely_remove_action(action_id) {
+        crate::popovers::handle_safely_remove_action(sr_action, runtime, popovers);
+        return;
+    }
     if let Some(stack_action) = parse_downloads_stack_action(action_id) {
         match stack_action {
             DownloadsStackAction::OpenFolder(path)

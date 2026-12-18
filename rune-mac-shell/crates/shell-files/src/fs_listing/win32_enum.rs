@@ -275,6 +275,9 @@ pub fn list_directory(
     generation: u64,
     cancel: Option<&CancelToken>,
 ) -> io::Result<DirSnapshot> {
+    if crate::win_shell::is_unc_server_root(dir) {
+        return crate::win_shell::enumerate_unc_server_shares(dir, sort, filter, generation);
+    }
     let compiled = CompiledFilter::new(filter);
     let mut entries = Vec::with_capacity(128);
     enumerate_raw_dir_stream(dir, cancel, |item| {

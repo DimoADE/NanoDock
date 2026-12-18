@@ -73,11 +73,7 @@ impl TabMeta {
     }
 
     pub(super) fn can_go_up(&self) -> bool {
-        match &self.location {
-            BrowseLocation::Home => false,
-            BrowseLocation::Local(p) => p.parent().is_some(),
-            BrowseLocation::Archive(_) | BrowseLocation::SearchResults { .. } => true,
-        }
+        shell_files::parent_browse_location(&self.location).is_some()
     }
 
     pub(super) fn push_location(&mut self, next: BrowseLocation) {
@@ -341,7 +337,10 @@ impl FilesWindowController {
         };
         let folder = self.drop_bounds.folder_at(point).map(PathBuf::from);
         let dest = match &tab.location {
-            BrowseLocation::Home => folder.as_deref(),
+            BrowseLocation::Home | BrowseLocation::Network => folder.as_deref(),
+            BrowseLocation::Local(current) if shell_files::is_unc_server_root(current) => {
+                folder.as_deref()
+            }
             BrowseLocation::Local(current) => Some(folder.as_deref().unwrap_or(current)),
             _ => None,
         };
@@ -459,8 +458,21 @@ impl FilesWindowController {
                     && let Ok(apps) = sta.query_open_with_apps(target_clone.clone())
                     && !apps.is_empty()
                 {
-                    let mapped: Vec<(String, String)> =
-                        apps.into_iter().map(|a| (a.id, a.name)).collect();
+                    let mapped: Vec<shell_ui::files::FilesOpenWithApp> = apps
+                        .into_iter()
+                        .map(|a| {
+                            let icon = load_cached_open_with_icon(
+                                &a.id,
+                                a.icon_path.as_deref(),
+                                a.icon_index,
+                            );
+                            shell_ui::files::FilesOpenWithApp {
+                                id: a.id,
+                                name: a.name,
+                                icon,
+                            }
+                        })
+                        .collect();
                     let weak_apps = Weak::clone(&weak);
                     let target_apps = target.clone();
                     handle.update(move |st, _| {
@@ -505,4 +517,37 @@ impl FilesWindowController {
                 });
             });
     }
+}
+
+fn load_cached_open_with_icon(
+    handler_id: &str,
+    icon_path: Option<&str>,
+    icon_index: i32,
+) -> Option<rune::Pixels> {
+    use std::sync::OnceLock;
+    type CacheMap = HashMap<String, Option<rune::Pixels>>;
+    static ICON_CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
+
+    let key = format!(
+        "{}|{}|{icon_index}",
+        handler_id.to_ascii_lowercase(),
+        icon_path.unwrap_or("").to_ascii_lowercase()
+    );
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+
+    let extracted = shell_win32::extract_open_with_app_icon(handler_id, icon_path, icon_index, 32)
+        .map(|raw| rune::Pixels::from_rgba(raw.width, raw.height, raw.pixels));
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key, extracted.clone());
+    }
+    extracted
 }

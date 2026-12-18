@@ -152,7 +152,10 @@ pub fn launch_path_deelevated(path: &Path) -> Result<()> {
 /// [`LaunchResult`] (with `pid` extracted via `SEE_MASK_NOCLOSEPROCESS` on the non-elevated
 /// direct `ShellExecuteExW` path, which NEVER routes through `explorer.exe`).
 pub fn launch_path_deelevated_with_result(path: &Path) -> Result<LaunchResult> {
-    if crate::raii::is_current_process_elevated() {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    let is_virtual_or_uri = trimmed.contains(':') && !path.is_absolute();
+    if crate::raii::is_current_process_elevated() && (is_virtual_or_uri || path.exists()) {
         match launch_path_via_explorer_shell_dispatch(path) {
             Ok(()) => return Ok(LaunchResult { pid: None }),
             Err(err) => {

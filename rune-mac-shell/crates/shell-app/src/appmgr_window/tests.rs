@@ -18,7 +18,7 @@ use shell_ui::app_manager::{
 use shell_win32::NanoAppManagerPreferences;
 
 use super::actions::handle_appmgr_action;
-use super::controller::match_app_id;
+use super::controller::{match_app_id, match_app_record_id};
 use super::host::build_app_and_controller;
 use super::projection::{
     bytes_to_mb, derive_brand_tone, project_inventory_snapshot, project_leftover_items,
@@ -271,4 +271,76 @@ fn headless_controller_routes_actions_without_blocking() {
         &weak,
     );
     assert!(!ctrl.prefs.auto_quarantine_before_delete);
+}
+
+#[test]
+fn launchpad_uninstall_target_matches_by_aumid_exe_path_install_dir_and_bilingual_title() {
+    let records = vec![
+        AppRecord {
+            id: "win32:wechat".into(),
+            name: "WeChat".into(),
+            kind: AppKind::Win32Registry,
+            install_dir: Some(PathBuf::from(r"C:\Program Files\Tencent\WeChat")),
+            executable_path: Some(PathBuf::from(r"C:\Program Files\Tencent\WeChat\WeChat.exe")),
+            ..AppRecord::default()
+        },
+        AppRecord {
+            id: "appx:outlook".into(),
+            name: "Outlook (new)".into(),
+            kind: AppKind::AppxStore,
+            package_family_name: Some("Microsoft.OutlookForWindows_8wekyb3d8bbwe".into()),
+            ..AppRecord::default()
+        },
+        AppRecord {
+            id: "win32:chrome".into(),
+            name: "Google Chrome".into(),
+            kind: AppKind::Win32Registry,
+            install_dir: Some(PathBuf::from(r"C:\Program Files\Google\Chrome\Application")),
+            ..AppRecord::default()
+        },
+    ];
+
+    // 1. Localized Launchpad shortcut title "微信" matches English registry entry "WeChat" via exe/install_dir.
+    assert_eq!(
+        match_app_record_id(
+            &records,
+            &crate::state::AppMgrFocusTarget {
+                title: "微信".into(),
+                app_id: Some(r"c:\users\demo\desktop\微信.lnk".into()),
+                exe_path: Some(PathBuf::from(r"C:\Program Files\Tencent\WeChat\Weixin.exe")),
+                aumid: None,
+            }
+        ),
+        Some("win32:wechat".into())
+    );
+
+    // 2. UWP Launchpad item matches by AUMID -> PackageFamilyName even when title differs.
+    assert_eq!(
+        match_app_record_id(
+            &records,
+            &crate::state::AppMgrFocusTarget {
+                title: "邮件".into(),
+                app_id: Some("uwp:Microsoft.OutlookForWindows_8wekyb3d8bbwe!App".into()),
+                exe_path: None,
+                aumid: Some("Microsoft.OutlookForWindows_8wekyb3d8bbwe!App".into()),
+            }
+        ),
+        Some("appx:outlook".into())
+    );
+
+    // 3. Install-directory containment matches when exe_path isn't recorded on AppRecord.
+    assert_eq!(
+        match_app_record_id(
+            &records,
+            &crate::state::AppMgrFocusTarget {
+                title: "Chrome".into(),
+                app_id: None,
+                exe_path: Some(PathBuf::from(
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+                )),
+                aumid: None,
+            }
+        ),
+        Some("win32:chrome".into())
+    );
 }

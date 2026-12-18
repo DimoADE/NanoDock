@@ -16,9 +16,9 @@ use super::context_menu::clamp_menu_origin;
 use super::quick_look::format_quick_look_meta;
 use super::{
     FilesAction, FilesContextCommand, FilesContextMenuState, FilesCustomSidebarGroup, FilesDialogState,
-    FilesEntryIconKind, FilesEntryItem, FilesNewTemplateItem, FilesQuickLookState, FilesShelfItem,
-    FilesToolbarMenu, FilesTransferStatus, FilesViewMode, NANOFILES_DEFAULT_SIZE, NanoFilesState,
-    QuickLookPreviewKind, default_new_file_templates, files_view,
+    FilesEntryIconKind, FilesEntryItem, FilesNewTemplateItem, FilesOpenWithApp, FilesQuickLookState,
+    FilesShelfItem, FilesToolbarMenu, FilesTransferStatus, FilesViewMode, NANOFILES_DEFAULT_SIZE,
+    NanoFilesState, QuickLookPreviewKind, default_new_file_templates, files_view,
 };
 
 fn make_entry(idx: usize) -> FilesEntryItem {
@@ -493,6 +493,7 @@ fn containerless_quick_look_and_context_menu_clamping() {
         s.dialog = FilesDialogState::ConfirmDelete {
             paths: vec![r"C:\Users\Alex\Downloads\profile-config.yaml".into()],
             permanent: false,
+            dont_ask_again: false,
         };
     });
     rt.frame(1.0 / 60.0);
@@ -1070,7 +1071,7 @@ fn outbound_drag_item_carries_files_dirs_multiselect_and_marks_all_views() {
         tab.selected_ids = vec![e0.id.clone(), e1.id.clone()];
         (e0.id, e0.path, e1.id, e1.path)
     };
-    let item = build_entry_drag_item(&st, 0, &id0, &path0).expect("multi-select drag item");
+    let item = build_entry_drag_item(&st, 0, &id0, &path0, false).expect("multi-select drag item");
     assert_eq!(item.paths(), &[PathBuf::from(&path0), PathBuf::from(&path1)]);
     assert!(item.offers(rune::DragOperation::Copy));
     assert!(item.offers(rune::DragOperation::Move));
@@ -1083,14 +1084,14 @@ fn outbound_drag_item_carries_files_dirs_multiselect_and_marks_all_views() {
 
     // Inline rename and virtual archive views suppress outbound OS drag.
     st.inline_rename_path = Some(path0.clone());
-    assert!(build_entry_drag_item(&st, 0, &id0, &path0).is_none());
+    assert!(build_entry_drag_item(&st, 0, &id0, &path0, false).is_none());
     st.inline_rename_path = None;
     st.pane_mut(0).current_tab_mut().unwrap().is_archive_view = true;
-    assert!(build_entry_drag_item(&st, 0, &id0, &path0).is_none());
+    assert!(build_entry_drag_item(&st, 0, &id0, &path0, false).is_none());
     st.pane_mut(0).current_tab_mut().unwrap().is_archive_view = false;
 
     // Shelf item drag builds OS DragItem and marks from_shelf=true.
-    let shelf_item = build_shelf_drag_item(&st, r"C:\Work\Docs").expect("shelf dir drag");
+    let shelf_item = build_shelf_drag_item(&st, r"C:\Work\Docs", true).expect("shelf dir drag");
     assert_eq!(shelf_item.paths(), &[PathBuf::from(r"C:\Work\Docs")]);
     assert!(st.drop_bounds.outbound_drag_snapshot().unwrap().from_shelf);
 
@@ -1231,14 +1232,26 @@ fn context_menu_exposes_copy_path_and_open_with_submenu() {
         y_dip: 160.0,
         target_paths: vec![file_path.clone()],
         open_with_apps: vec![
-            (r"C:\Windows\notepad.exe".into(), "Notepad".into()),
-            (r"C:\Apps\code.exe".into(), "VS Code".into()),
+            FilesOpenWithApp {
+                id: r"C:\Windows\notepad.exe".into(),
+                name: "Notepad".into(),
+                icon: Some(rune::Pixels::from_rgba(4, 4, vec![255; 64])),
+            },
+            FilesOpenWithApp {
+                id: r"C:\Apps\code.exe".into(),
+                name: "VS Code".into(),
+                icon: None,
+            },
         ],
         ..Default::default()
     };
 
     let mut rt = Runtime::new(st, files_view, NANOFILES_DEFAULT_SIZE, Env::new(false, 1.0));
     rt.frame(0.0);
+
+    // Explicit "Delete Immediately" item sits directly below "Move to Trash".
+    assert!(rt.presented("nf-ctx-item-trash").is_some());
+    assert!(rt.presented("nf-ctx-item-delete-perm").is_some());
 
     // Click "Open With" -> opens inline submenu right beside it without closing context menu.
     click_key(&mut rt, "nf-ctx-item-open-with");
@@ -1260,7 +1273,151 @@ fn context_menu_exposes_copy_path_and_open_with_submenu() {
     click_key(&mut rt, "nf-ctx-item-copy-path");
     assert!(emitted.lock().unwrap().contains(&FilesAction::ContextCommand {
         pane: 0,
-        paths: vec![file_path],
+        paths: vec![file_path.clone()],
         command: FilesContextCommand::CopyPath,
     }));
+
+    // Reopen context menu and click Delete Immediately -> dispatches Delete { permanent: true }.
+    rt.update(|s, _| {
+        s.context_menu.open = true;
+        s.context_menu.target_paths = vec![file_path.clone()];
+    });
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "nf-ctx-item-delete-perm");
+    assert!(emitted.lock().unwrap().contains(&FilesAction::ContextCommand {
+        pane: 0,
+        paths: vec![file_path],
+        command: FilesContextCommand::Delete { permanent: true },
+    }));
+}
+
+#[test]
+fn cut_dimming_compact_drag_image_and_escape_clear() {
+    let emitted: Arc<Mutex<Vec<FilesAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = emitted.clone();
+    let mut st = NanoFilesState::sample_state(false, false, false);
+    st.on_action = Some(Arc::new(move |act| sink.lock().unwrap().push(act)));
+    let target_path = r"C:\Users\Alex\Downloads\profile-config.yaml";
+    st.cut_paths = vec![target_path.into()];
+
+    // Cut item dims to CUT_ITEM_OPACITY while non-cut items stay opaque.
+    assert!(super::drag::is_cut_path(&st, target_path));
+    assert!(super::drag::entry_dim_opacity(&st, target_path) < 0.6);
+    assert_eq!(
+        super::drag::entry_dim_opacity(&st, r"C:\Users\Alex\Downloads\nanodock-assets.zip"),
+        1.0
+    );
+
+    // Outbound drag item attaches a compact pill DragImage instead of leaving None (full row).
+    let drag_item = super::drag::build_entry_drag_item(&st, 0, "dl-yaml", target_path, false)
+        .expect("drag item builds");
+    let drag_img = drag_item.drag_image().expect("compact drag image attached");
+    let (w, h) = drag_img.points().expect("compact image has DIP size");
+    assert!((84.0..=240.0).contains(&w));
+    assert_eq!(h, 30.0);
+
+    // Pressing Escape clears cut highlight and emits ClearCut.
+    let mut rt = Runtime::new(st, files_view, NANOFILES_DEFAULT_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.cut_paths.is_empty());
+    assert!(emitted.lock().unwrap().contains(&FilesAction::ClearCut));
+}
+
+#[test]
+fn permanent_delete_dialog_checkbox_toggles_dont_ask_again() {
+    let emitted: Arc<Mutex<Vec<FilesAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = emitted.clone();
+    let mut st = NanoFilesState::sample_state(false, false, false);
+    st.on_action = Some(Arc::new(move |act| sink.lock().unwrap().push(act)));
+    st.dialog = FilesDialogState::ConfirmDelete {
+        paths: vec![r"C:\Users\Alex\Downloads\profile-config.yaml".into()],
+        permanent: true,
+        dont_ask_again: false,
+    };
+
+    let mut rt = Runtime::new(st, files_view, NANOFILES_DEFAULT_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("nanofiles-delete-dont-ask").is_some());
+
+    click_key(&mut rt, "nanofiles-delete-dont-ask");
+    assert!(matches!(
+        rt.state.dialog,
+        FilesDialogState::ConfirmDelete {
+            dont_ask_again: true,
+            ..
+        }
+    ));
+
+    click_key(&mut rt, "nf-del-btn-1");
+    assert!(
+        emitted
+            .lock()
+            .unwrap()
+            .contains(&FilesAction::ConfirmDelete {
+                dont_ask_again: true
+            })
+    );
+}
+
+#[test]
+fn selected_sidebar_disk_displays_usage_bar_only_for_active_disk() {
+    let mut st = NanoFilesState::sample_state(false, false, false);
+    if let Some(tab) = st.primary_pane.current_tab_mut() {
+        tab.path = r"C:\".into();
+    }
+    let mut rt = Runtime::new(st, files_view, NANOFILES_DEFAULT_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    assert!(rt.presented("nanofiles-disk-usage-loc-c").is_some());
+    assert!(rt.presented("nanofiles-disk-usage-loc-d").is_none());
+
+    // Switching to D:\ moves the usage bar to D:\.
+    rt.update(|s, _| {
+        if let Some(tab) = s.primary_pane.current_tab_mut() {
+            tab.path = r"D:\".into();
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("nanofiles-disk-usage-loc-c").is_none());
+    assert!(rt.presented("nanofiles-disk-usage-loc-d").is_some());
+}
+
+#[test]
+fn mouse_marquee_drag_selects_multiple_entries_in_list_and_grid_views() {
+    let emitted: Arc<Mutex<Vec<FilesAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = emitted.clone();
+    let mut st = NanoFilesState::sample_state(false, false, false);
+    st.on_action = Some(Arc::new(move |act| sink.lock().unwrap().push(act)));
+    // Start with nothing selected so row 0..3 metadata columns accept marquee drags.
+    st.primary_pane.current_tab_mut().unwrap().selected_ids.clear();
+
+    let mut rt = Runtime::new(st, files_view, NANOFILES_DEFAULT_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let scroll = rune::Live::get(&rt.state.content_viewport_rect);
+    assert!(scroll[2] > 100.0 && scroll[3] > 100.0);
+    let start_x = scroll[0] + scroll[2] - 40.0;
+    let start_y = scroll[1] + 14.0;
+    let end_y = scroll[1] + 92.0;
+
+    rt.pointer_down(start_x, start_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(start_x - 30.0, end_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("nanofiles-marquee-box").is_some());
+    assert!(rt.state.primary_pane.current_tab().unwrap().selected_ids.len() >= 3);
+
+    rt.pointer_up(start_x - 30.0, end_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("nanofiles-marquee-box").is_none());
+    assert!(
+        emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| matches!(a, FilesAction::SetSelectionPaths { paths, .. } if paths.len() >= 3))
+    );
 }

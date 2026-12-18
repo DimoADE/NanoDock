@@ -762,7 +762,7 @@ impl Default for Preferences {
             background: 0,
             tray_visibility: 1,
             hide_delay: 500,
-            tray_delay: 100,
+            tray_delay: 200,
             left_icon: 0,
             drive_alert: true,
             bluetooth_alert: true,

@@ -179,6 +179,15 @@ impl ShellRuntime {
         if let Some(cb) = std::sync::OnceLock::get(&self.surface_style_sync_cb) {
             cb(global_surface_style);
         }
+        if let Some(cb) = self
+            .core_callbacks
+            .overlay_backdrop_sync_cb
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            cb(self.effective_reduce_transparency());
+        }
         self.spotlight_handle.update(move |_, tx| {
             tx.set_font_families(font, "Consolas");
         });
@@ -193,6 +202,43 @@ impl ShellRuntime {
                 s.set_surface_style(global_surface_style);
             });
         }
+        self.apply_font_to_auxiliary_surfaces(font, tiled_sidebar);
+        let (search, brightness, monitor_icon, colored, background) = (
+            p.spotlight,
+            p.brightness,
+            p.monitor_icon,
+            p.colored,
+            p.background,
+        );
+        let menubar_blur_percent = global_blur_percent.min(100);
+        let launchers = self.tray_launchers(&p.tray_apps);
+        let apple_icon = p.left_icon == 1;
+        let (network, controls, clock, collapse) = (
+            p.network,
+            p.control_center,
+            p.notification_center,
+            p.collapse,
+        );
+        self.broadcast_to_all_menubars_if_tx(move |s, tx| {
+            tx.set_font_families(font, "Consolas");
+            s.spotlight_icon = search;
+            s.brightness_icon = brightness;
+            s.monitor_icon = monitor_icon;
+            s.blur_percent = menubar_blur_percent;
+            s.color_icons = colored;
+            s.tray_background = background;
+            s.tray_launchers = launchers.clone();
+            s.apple_icon = apple_icon;
+            s.show_network = network;
+            s.show_controls = controls;
+            s.show_clock = clock;
+            s.collapse_tray = collapse;
+            true
+        });
+        self.wake_menubar_surface();
+    }
+
+    fn apply_font_to_auxiliary_surfaces(&self, font: &'static str, tiled_sidebar: bool) {
         for handle in self.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
             handle.update(move |_, tx| {
                 tx.set_font_families(font, "Consolas");
@@ -249,39 +295,6 @@ impl ShellRuntime {
                 tx.set_font_families(font, "Consolas");
             });
         }
-        let (search, brightness, monitor_icon, colored, background) = (
-            p.spotlight,
-            p.brightness,
-            p.monitor_icon,
-            p.colored,
-            p.background,
-        );
-        let menubar_blur_percent = global_blur_percent.min(100);
-        let launchers = self.tray_launchers(&p.tray_apps);
-        let apple_icon = p.left_icon == 1;
-        let (network, controls, clock, collapse) = (
-            p.network,
-            p.control_center,
-            p.notification_center,
-            p.collapse,
-        );
-        self.broadcast_to_all_menubars_if_tx(move |s, tx| {
-            tx.set_font_families(font, "Consolas");
-            s.spotlight_icon = search;
-            s.brightness_icon = brightness;
-            s.monitor_icon = monitor_icon;
-            s.blur_percent = menubar_blur_percent;
-            s.color_icons = colored;
-            s.tray_background = background;
-            s.tray_launchers = launchers.clone();
-            s.apple_icon = apple_icon;
-            s.show_network = network;
-            s.show_controls = controls;
-            s.show_clock = clock;
-            s.collapse_tray = collapse;
-            true
-        });
-        self.wake_menubar_surface();
     }
 
     #[allow(dead_code)]

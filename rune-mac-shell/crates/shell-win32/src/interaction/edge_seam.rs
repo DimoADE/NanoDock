@@ -2,6 +2,10 @@
 pub const PEEK_WAKE_STRIP_DIP: f32 = 4.0;
 /// Top screen edge trigger thickness in DIPs for fullscreen MenuBar overlay peek (`2.0 DIP`).
 pub const MENU_PEEK_STRIP_DIP: f32 = 2.0;
+/// Right-edge top-strip exclusion width in DIPs protecting Windows caption controls
+/// (Minimize, Maximize/Restore, and Close `×`, ~138 DIP + margin) whenever a maximized or
+/// fullscreen window covers the top of the monitor.
+pub const MENU_PEEK_CAPTION_GUARD_RIGHT_DIP: f32 = 152.0;
 /// Bottom screen edge trigger thickness in DIPs for fullscreen/auto-hide Dock peek (`4.0 DIP`).
 pub const DOCK_PEEK_STRIP_DIP: f32 = 4.0;
 /// Default configurable Dock auto-hide wake dwell delay (`200ms`, configurable down to `0ms`).
@@ -65,6 +69,36 @@ pub fn is_cursor_at_top_wake_edge(
         && cursor_px.0 < monitor_right
         && cursor_px.1 >= monitor_top
         && cursor_px.1 < monitor_top.saturating_add(strip_px)
+}
+
+/// Like [`is_cursor_at_top_wake_edge`], but optionally excludes `right_guard_dip` DIPs at the
+/// top-right corner of the monitor (capped at one third of the monitor width) so slamming the
+/// cursor into a maximized/fullscreen window's Minimize/Maximize/Close buttons never drops the
+/// hidden MenuBar on top of the close button.
+#[inline]
+pub fn is_cursor_at_top_wake_edge_with_right_guard(
+    cursor_px: (i32, i32),
+    monitor_left: i32,
+    monitor_right: i32,
+    monitor_top: i32,
+    scale: f32,
+    right_guard_dip: f32,
+) -> bool {
+    if !is_cursor_at_top_wake_edge(cursor_px, monitor_left, monitor_right, monitor_top, scale) {
+        return false;
+    }
+    if !right_guard_dip.is_finite() || right_guard_dip <= 0.0 {
+        return true;
+    }
+    let effective_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let width_px = monitor_right.saturating_sub(monitor_left);
+    let max_guard_px = width_px / 3;
+    let guard_px = ((right_guard_dip * effective_scale).round() as i32).min(max_guard_px);
+    cursor_px.0 < monitor_right.saturating_sub(guard_px)
 }
 
 /// Returns `true` if global physical cursor `cursor_px` rests on the bottom `4 DIP` screen edge

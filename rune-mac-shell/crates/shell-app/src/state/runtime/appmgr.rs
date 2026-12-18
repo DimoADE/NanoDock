@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use super::types::ShellRuntime;
+use super::types::{AppMgrFocusTarget, ShellRuntime};
 
 impl ShellRuntime {
     /// Returns a cloned snapshot of persisted `NanoAppManagerPreferences`.
@@ -20,8 +20,24 @@ impl ShellRuntime {
     /// Opens or focuses NanoAppManager, optionally focusing `focus_app` and jumping directly
     /// into its Uninstall Wizard when `start_uninstall` is `true`.
     pub fn open_app_manager_window(&self, focus_app: Option<String>, start_uninstall: bool) {
+        let target = focus_app.map(|title| AppMgrFocusTarget {
+            title,
+            ..Default::default()
+        });
         if let Some(cb) = OnceLock::get(&self.appmgr_open_cb) {
-            cb(focus_app, start_uninstall);
+            cb(target, start_uninstall);
+        }
+    }
+
+    /// Opens or focuses NanoAppManager directly into the Uninstall Wizard using full Launchpad /
+    /// Dock identity hints (`title`, `app_id`, resolved `exe_path`, `aumid`). Returns `true` when
+    /// NanoAppManager handled the request.
+    pub fn open_app_manager_for_uninstall(&self, target: AppMgrFocusTarget) -> bool {
+        if let Some(cb) = OnceLock::get(&self.appmgr_open_cb) {
+            cb(Some(target), true);
+            true
+        } else {
+            false
         }
     }
 

@@ -16,11 +16,13 @@ mod model;
 mod notification;
 mod notification_widgets;
 mod render;
+mod safely_remove;
 mod folder_stack;
 mod stack_editor;
 mod stack_editor_carousel;
 mod widget_gallery;
 pub mod gallery_window;
+pub mod gallery_workshop;
 mod widget_gallery_grid;
 mod widget_inspector;
 mod widget_settings;
@@ -36,6 +38,13 @@ pub use ime::{
     IME_ACTION_CYCLE_NEXT, IME_ACTION_OPEN_SETTINGS, IME_ACTION_SELECT_PREFIX,
     IME_ACTION_TOGGLE_FULLSHAPE, IME_ACTION_TOGGLE_NATIVE, IME_ACTION_TOGGLE_PUNCTUATION,
     IME_POPOVER_WIDTH_DIP, ImePopoverState, ImeProfileViewItem, compute_ime_popover_height_dip,
+};
+pub use safely_remove::{
+    SAFELY_REMOVE_ACTION_EJECT_PREFIX, SAFELY_REMOVE_ACTION_OPEN_DEVICES,
+    SAFELY_REMOVE_ACTION_OPEN_DRIVE_PREFIX, SAFELY_REMOVE_ACTION_REFRESH,
+    SAFELY_REMOVE_MAX_DEVICES, SAFELY_REMOVE_POPOVER_WIDTH_DIP, SafelyRemoveAction,
+    SafelyRemoveDeviceItem, SafelyRemoveDeviceKind, SafelyRemoveFeedback, SafelyRemoveState,
+    SafelyRemoveVolumeItem, compute_safely_remove_popover_height_dip, parse_safely_remove_action,
 };
 pub use crate::tokens::{
     ABOUT_PC_HEIGHT_DIP, ABOUT_PC_WIDTH_DIP, BATTERY_POPOVER_BAR_HEIGHT_DIP,

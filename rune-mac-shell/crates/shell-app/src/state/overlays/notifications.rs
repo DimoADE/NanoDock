@@ -234,7 +234,8 @@ impl ShellRuntime {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(id);
             }
-            crate::os_services::wpn::WpnEvent::Deleted(None) => {}
+            crate::os_services::wpn::WpnEvent::Deleted(None)
+            | crate::os_services::wpn::WpnEvent::BadgeChanged => {}
         }
 
         let snap = crate::os_services::record_wpn_event_in_history(

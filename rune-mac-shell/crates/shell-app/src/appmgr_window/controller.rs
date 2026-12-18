@@ -6,9 +6,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, Weak};
 
-use rune::{AppHandle, Pixels, WindowHandle};
+use rune::{AppHandle, Pixels, TextEdit, WindowHandle};
 use shell_appmgr::{
-    AppId, AppPrivacyEntry, AppProcessEntry, AppRecord, FirewallRuleState, LeftoverItem,
+    AppId, AppKind, AppPrivacyEntry, AppProcessEntry, AppRecord, FirewallRuleState, LeftoverItem,
     MigrationVolume, QuarantineBatch, StartupEntry,
 };
 use shell_compositor::{BackdropRegion, BackdropStyle, HostBackdropController, get_hwnd_dpi_scale};
@@ -16,9 +16,9 @@ use shell_ui::UiLocale;
 use shell_ui::app_manager::{
     AppMgrNav, NANOAPPMGR_DEFAULT_SIZE, NanoAppManagerState, UninstallMode,
 };
-use shell_win32::NanoAppManagerPreferences;
+use shell_win32::{NanoAppManagerPreferences, normalize_path_key};
 
-use crate::state::ShellRuntime;
+use crate::state::{AppMgrFocusTarget, ShellRuntime};
 
 use super::enricher;
 use super::projection::{
@@ -74,7 +74,7 @@ pub struct AppMgrWindowController {
     pub(super) open: bool,
     pub(super) scan_in_flight: bool,
     pub(super) has_loaded_once: bool,
-    pub(super) pending_focus_app: Option<(String, bool)>,
+    pub(super) pending_focus_app: Option<(AppMgrFocusTarget, bool)>,
     pub(super) cache: AppMgrInventoryCache,
 }
 
@@ -163,7 +163,7 @@ impl AppMgrWindowController {
     /// Opens or focuses NanoAppManager, optionally focusing an app and launching its Uninstall Wizard.
     pub(super) fn open_window(
         &mut self,
-        focus_app: Option<String>,
+        focus_app: Option<AppMgrFocusTarget>,
         start_uninstall: bool,
         self_weak: &Weak<Mutex<Self>>,
     ) {
@@ -175,7 +175,9 @@ impl AppMgrWindowController {
 
         if let Some(target) = focus_app {
             if self.has_loaded_once {
-                self.apply_focus_request(&target, start_uninstall, self_weak);
+                if !self.apply_focus_request(&target, start_uninstall) {
+                    self.pending_focus_app = Some((target, start_uninstall));
+                }
             } else {
                 self.pending_focus_app = Some((target, start_uninstall));
             }
@@ -312,13 +314,45 @@ impl AppMgrWindowController {
             state.selected_app_id = state.apps.first().map(|a| a.id.clone()).unwrap_or_default();
         }
 
-        if let Some((target, start_uninstall)) = self.pending_focus_app.take()
-            && let Some(matched_id) = match_app_id(&state.apps, &target)
-        {
-            state.nav = AppMgrNav::Apps;
-            state.selected_app_id = matched_id.clone();
-            if start_uninstall {
-                state.open_uninstall_wizard(&matched_id, UninstallMode::Standard);
+        if let Some((target, start_uninstall)) = self.pending_focus_app.take() {
+            let matched = match_app_record_id(&self.cache.apps, &target)
+                .or_else(|| match_app_id(&state.apps, &target.title));
+            if let Some(matched_id) = matched {
+                state.nav = AppMgrNav::Apps;
+                state.search = TextEdit::new("");
+                state.selected_app_id = matched_id.clone();
+                if start_uninstall {
+                    state.open_uninstall_wizard(&matched_id, UninstallMode::Standard);
+                }
+            } else if start_uninstall
+                && let Some(portable_id) = self.synthesize_portable_record_if_safe(&target, state)
+            {
+                state.nav = AppMgrNav::Apps;
+                state.search = TextEdit::new("");
+                state.selected_app_id = portable_id.clone();
+                state.open_uninstall_wizard(&portable_id, UninstallMode::Standard);
+            } else {
+                state.nav = AppMgrNav::Apps;
+                if !target.title.trim().is_empty() {
+                    state.search = TextEdit::new(target.title.trim());
+                }
+                if start_uninstall {
+                    let is_protected = target
+                        .exe_path
+                        .as_deref()
+                        .is_some_and(shell_appmgr::uninstall::is_protected_system_path);
+                    state.toast_message = Some(if is_protected {
+                        if self.locale.is_chinese() {
+                            format!("“{}”属于受保护的系统组件，无法卸载", target.title)
+                        } else {
+                            format!("'{}' is a protected system component and cannot be uninstalled", target.title)
+                        }
+                    } else if self.locale.is_chinese() {
+                        format!("未在已安装列表中精确匹配到“{}”，已为你填入搜索框", target.title)
+                    } else {
+                        format!("No exact installed record matched '{}'; filtered in search", target.title)
+                    });
+                }
             }
         }
 
@@ -397,22 +431,61 @@ impl AppMgrWindowController {
         self.open = false;
     }
 
-    fn apply_focus_request(
-        &self,
-        target: &str,
-        start_uninstall: bool,
-        _self_weak: &Weak<Mutex<Self>>,
-    ) {
-        let query = target.to_owned();
+    fn apply_focus_request(&mut self, target: &AppMgrFocusTarget, start_uninstall: bool) -> bool {
+        let Some(matched_id) = match_app_record_id(&self.cache.apps, target) else {
+            return false;
+        };
         self.handle.update(move |state, _| {
-            if let Some(matched_id) = match_app_id(&state.apps, &query) {
-                state.nav = AppMgrNav::Apps;
-                state.selected_app_id = matched_id.clone();
-                if start_uninstall {
-                    state.open_uninstall_wizard(&matched_id, UninstallMode::Standard);
-                }
+            state.nav = AppMgrNav::Apps;
+            state.search = TextEdit::new("");
+            state.selected_app_id = matched_id.clone();
+            if start_uninstall {
+                state.open_uninstall_wizard(&matched_id, UninstallMode::Standard);
             }
         });
+        true
+    }
+
+    fn synthesize_portable_record_if_safe(
+        &mut self,
+        target: &AppMgrFocusTarget,
+        state: &mut NanoAppManagerState,
+    ) -> Option<String> {
+        let exe = target.exe_path.as_ref()?.clone();
+        if !exe.exists() || shell_appmgr::uninstall::is_protected_system_path(&exe) {
+            return None;
+        }
+        let install_dir = exe.parent()?.to_path_buf();
+        if shell_appmgr::uninstall::is_protected_system_path(&install_dir) {
+            return None;
+        }
+        let id = format!("portable:{}", normalize_path_key(&exe));
+        let name = if target.title.trim().is_empty() {
+            exe.file_stem()?.to_string_lossy().into_owned()
+        } else {
+            target.title.trim().to_owned()
+        };
+        let mut record = AppRecord {
+            id: id.clone(),
+            name,
+            kind: AppKind::Portable,
+            install_dir: Some(install_dir),
+            executable_path: Some(exe),
+            ..AppRecord::default()
+        };
+        record.data_paths = shell_appmgr::inventory::discover_app_data_paths(&record);
+        self.cache.apps.push(record);
+        state.apps = project_inventory_snapshot(
+            &self.cache.apps,
+            &self.cache.startups,
+            &self.cache.privacy,
+            &self.cache.blocked,
+            &self.cache.processes,
+            &self.cache.icons,
+            &self.cache.run_as_admin,
+            self.locale,
+        );
+        Some(id)
     }
 }
 
@@ -461,6 +534,104 @@ fn query_client_size_dip(hwnd: isize, scale: f32) -> Option<(f32, f32)> {
     (w > 1.0 && h > 1.0).then_some((w, h))
 }
 
+/// Finds the best matching domain [`AppRecord`] ID using multi-tier Launchpad/Dock hints
+/// (exact `app_id`, UWP `package_family_name`/`aumid`, resolved `executable_path` or
+/// `install_dir` containment, and exact / bidirectional substring / exe-stem display-name match).
+pub(super) fn match_app_record_id(
+    records: &[AppRecord],
+    target: &AppMgrFocusTarget,
+) -> Option<String> {
+    if let Some(ref raw_id) = target.app_id {
+        let id_clean = raw_id.trim();
+        if !id_clean.is_empty()
+            && let Some(r) = records.iter().find(|r| r.id.eq_ignore_ascii_case(id_clean))
+        {
+            return Some(r.id.clone());
+        }
+    }
+    if let Some(ref raw_aumid) = target.aumid {
+        let clean = crate::os_services::strip_aumid_prefix(raw_aumid)
+            .unwrap_or(raw_aumid)
+            .trim()
+            .to_ascii_lowercase();
+        let pfn = clean.split_once('!').map(|(p, _)| p).unwrap_or(&clean);
+        if !pfn.is_empty()
+            && let Some(r) = records.iter().find(|r| {
+                r.package_family_name
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(pfn))
+                    || r.package_full_name
+                        .as_deref()
+                        .is_some_and(|f| f.to_ascii_lowercase().starts_with(pfn))
+                    || r.id.to_ascii_lowercase().contains(pfn)
+            })
+        {
+            return Some(r.id.clone());
+        }
+    }
+    if let Some(ref exe) = target.exe_path {
+        let norm_exe = normalize_path_key(exe);
+        if !norm_exe.is_empty() {
+            if let Some(r) = records.iter().find(|r| {
+                r.executable_path
+                    .as_deref()
+                    .is_some_and(|p| normalize_path_key(p) == norm_exe)
+            }) {
+                return Some(r.id.clone());
+            }
+            if let Some(r) = records.iter().find(|r| {
+                r.install_dir.as_deref().is_some_and(|dir| {
+                    let norm_dir = normalize_path_key(dir);
+                    !norm_dir.is_empty()
+                        && (norm_exe == norm_dir || norm_exe.starts_with(&format!("{norm_dir}\\")))
+                })
+            }) {
+                return Some(r.id.clone());
+            }
+            if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()).map(str::trim)
+                && stem.len() >= 2
+            {
+                let stem_lower = stem.to_ascii_lowercase();
+                if let Some(r) = records.iter().find(|r| {
+                    r.executable_path
+                        .as_deref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| {
+                            let s_lo = s.to_ascii_lowercase();
+                            s_lo == stem_lower
+                                || (stem_lower == "weixin" && s_lo == "wechat")
+                                || (stem_lower == "wechat" && s_lo == "weixin")
+                        })
+                }) {
+                    return Some(r.id.clone());
+                }
+            }
+        }
+    }
+    let q = target.title.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(r) = records
+        .iter()
+        .find(|r| r.id.eq_ignore_ascii_case(q) || r.name.eq_ignore_ascii_case(q))
+    {
+        return Some(r.id.clone());
+    }
+    let lower = q.to_lowercase();
+    if let Some(r) = records.iter().find(|r| r.name.to_lowercase().contains(&lower)) {
+        return Some(r.id.clone());
+    }
+    records
+        .iter()
+        .find(|r| {
+            let n = r.name.trim().to_lowercase();
+            n.chars().count() >= 2 && lower.contains(&n)
+        })
+        .map(|r| r.id.clone())
+}
+
 /// Finds the best matching UI app ID by exact ID, exact name, or substring name match.
 pub(super) fn match_app_id(
     apps: &[shell_ui::app_manager::AppEntry],
@@ -478,6 +649,9 @@ pub(super) fn match_app_id(
     }
     let lower = q.to_lowercase();
     apps.iter()
-        .find(|a| a.name.to_lowercase().contains(&lower))
+        .find(|a| {
+            let n = a.name.to_lowercase();
+            n.contains(&lower) || (n.chars().count() >= 2 && lower.contains(&n))
+        })
         .map(|a| a.id.clone())
 }

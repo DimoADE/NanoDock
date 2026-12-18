@@ -82,13 +82,19 @@ pub(super) fn render_card_face_for_entry(
             false,
         )
         .with_shadow(crate::surface_material::SurfaceShadow::None);
+        let clipped_body = col()
+            .w_full()
+            .h_full()
+            .radius(outer_r)
+            .continuous_corners()
+            .clip_rounded(outer_r)
+            .child(body);
         let base = col()
             .w(w)
             .h(h)
             .radius(outer_r)
             .continuous_corners()
-            .clip_rounded(outer_r)
-            .child(body);
+            .child(clipped_body);
         if material.is_frosted() {
             material.with_auto_frosted_fill(true).apply(base)
         } else {

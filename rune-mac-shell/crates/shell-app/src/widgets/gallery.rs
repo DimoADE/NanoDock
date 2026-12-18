@@ -71,15 +71,14 @@ impl DesktopWidgetsController {
             frosted,
             notifications: nc,
             templates: self.collect_templates(locale),
+            workshop: self.build_workshop_state(rt),
             ..Default::default()
         };
         gallery.draft.desktop_style = self.layout.desktop_card_style;
         gallery.draft.nc_style = self.layout.nc_card_style;
         for t in &gallery.templates {
             for &size in &t.supported_sizes {
-                if let Some(tree) =
-                    Self::evaluate_preview_tree_standalone(&t.widget_id, size, locale)
-                {
+                if let Some(tree) = self.evaluate_preview_tree(&t.widget_id, size, locale) {
                     gallery.trees.insert((t.widget_id.clone(), size), tree);
                 }
             }

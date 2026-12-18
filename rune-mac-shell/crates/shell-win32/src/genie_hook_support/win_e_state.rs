@@ -39,8 +39,10 @@ pub(super) const fn is_watched_kbd_ll_vk(vk_code: u32) -> bool {
 static WIN_E_LWIN_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_E_RWIN_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_E_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_E_KEY_DOWN_AT: AtomicU32 = AtomicU32::new(0);
 static WIN_CONFIRMED_AT: AtomicU32 = AtomicU32::new(0);
 const WIN_GRACE_MS: u32 = 750;
+const WIN_E_KEY_STALE_MS: u32 = 4_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WinEKeyAction {
@@ -54,6 +56,7 @@ pub(super) fn reset_win_e_key_tracking() {
     WIN_E_LWIN_DOWN.store(false, Ordering::Release);
     WIN_E_RWIN_DOWN.store(false, Ordering::Release);
     WIN_E_KEY_DOWN.store(false, Ordering::Release);
+    WIN_E_KEY_DOWN_AT.store(0, Ordering::Release);
 }
 
 #[inline]
@@ -99,7 +102,10 @@ pub(super) fn evaluate_win_e_key_event(
         // E-up ends just this press. Win may still be held while focus moves
         // to a new window and the next asynchronous modifier sample lags.
         let swallowed = WIN_E_KEY_DOWN.swap(false, Ordering::AcqRel);
-        if swallowed && async_win_down {
+        WIN_E_KEY_DOWN_AT.store(0, Ordering::Release);
+        let tracked_win =
+            WIN_E_LWIN_DOWN.load(Ordering::Acquire) || WIN_E_RWIN_DOWN.load(Ordering::Acquire);
+        if swallowed && (async_win_down || tracked_win) {
             WIN_CONFIRMED_AT.store(timestamp, Ordering::Release);
         }
         return if swallowed {
@@ -111,22 +117,33 @@ pub(super) fn evaluate_win_e_key_event(
     if !is_down {
         return WinEKeyAction::PassThrough;
     }
-    // Auto-repeat belongs to the original E press even after Win-up.
-    if WIN_E_KEY_DOWN.load(Ordering::Acquire) {
-        return WinEKeyAction::Suppress;
-    }
     let tracked_win =
         WIN_E_LWIN_DOWN.load(Ordering::Acquire) || WIN_E_RWIN_DOWN.load(Ordering::Acquire);
+    // Auto-repeat belongs to the original E press even after Win-up, but heal a missed E-up
+    // after a generous ceiling so a dropped keyup across focus/UAC transitions never wedges Win+E.
+    if WIN_E_KEY_DOWN.load(Ordering::Acquire) {
+        let down_at = WIN_E_KEY_DOWN_AT.load(Ordering::Acquire);
+        let stale = !tracked_win
+            && !async_win_down
+            && timestamp.wrapping_sub(down_at) > WIN_E_KEY_STALE_MS;
+        if stale {
+            WIN_E_KEY_DOWN.store(false, Ordering::Release);
+            WIN_E_KEY_DOWN_AT.store(0, Ordering::Release);
+        } else {
+            return WinEKeyAction::Suppress;
+        }
+    }
     let recent_win = tracked_win
         && timestamp.wrapping_sub(WIN_CONFIRMED_AT.load(Ordering::Acquire)) <= WIN_GRACE_MS;
     if async_other_mods_down || !(async_win_down || recent_win) {
         reset_win_e_key_tracking();
         return WinEKeyAction::PassThrough;
     }
-    if async_win_down {
-        WIN_CONFIRMED_AT.store(timestamp, Ordering::Release);
-    }
+    // Always refresh confirmation timestamp on trigger (including when GetAsyncKeyState lags
+    // right after a NanoFiles focus handoff) so repeated Win+E presses never alternate to Explorer.
+    WIN_CONFIRMED_AT.store(timestamp, Ordering::Release);
     WIN_E_KEY_DOWN.store(true, Ordering::Release);
+    WIN_E_KEY_DOWN_AT.store(timestamp, Ordering::Release);
     WinEKeyAction::TriggerAndSuppress
 }
 

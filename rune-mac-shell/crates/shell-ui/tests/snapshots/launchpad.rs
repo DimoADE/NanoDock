@@ -90,10 +90,10 @@ fn classic_launchpad_grid_and_folder_three_appearances() {
         })
         .collect();
     let mut tiles = vec![Tile::Folder {
-        name: "Productivity".into(),
-        members: apps.iter().take(9).map(|app| app.id.clone()).collect(),
+        name: "实用程序与工具".into(),
+        members: apps.iter().take(27).map(|app| app.id.clone()).collect(),
     }];
-    tiles.extend(apps.iter().skip(9).map(|app| Tile::App(app.id.clone())));
+    tiles.extend(apps.iter().skip(27).map(|app| Tile::App(app.id.clone())));
     for (theme, dark, reduced) in [
         ("dark", true, false),
         ("light", false, false),
@@ -112,6 +112,13 @@ fn classic_launchpad_grid_and_folder_three_appearances() {
             state.snap_open_settled();
             let mut rt = Runtime::new(state, scene, (1280.0, 800.0), Env::new(dark, 1.0));
             rt.frame(0.0);
+            if opened {
+                // Click the middle (2nd) page dot to exercise multi-page folder paging animation.
+                rt.click("classic-dot-folder-1");
+                for _ in 0..60 {
+                    rt.frame(1.0 / 60.0);
+                }
+            }
             macos_optical::render_runtime_to_offscreen(
                 &mut renderer,
                 &gpu.device,

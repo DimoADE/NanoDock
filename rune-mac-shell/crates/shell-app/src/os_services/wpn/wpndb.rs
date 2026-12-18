@@ -607,6 +607,106 @@ pub fn query_action_center_toasts_at(src_db: &Path) -> Vec<ActionCenterToast> {
     .unwrap_or_default()
 }
 
+/// Active WPN `Type = 'badge'` record queried from `wpndatabase.db` (the exact backing store
+/// rendered by the Windows Taskbar for UWP/MSIX/modern app numeric and glyph badges).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionCenterBadge {
+    pub app_id: String,
+    pub count: u32,
+}
+
+/// Parses a Windows WPN badge XML payload (`<badge value="5"/>`, `<badge value="newMessage"/>`,
+/// `<badge value="none"/>`) into a numeric Dock unread badge count (`0..=999`).
+pub fn parse_badge_xml_count(payload: &str) -> u32 {
+    let lower = payload.to_ascii_lowercase();
+    let Some(val_idx) = lower.find("value=") else {
+        return 0;
+    };
+    let rest = payload[val_idx + 6..].trim_start();
+    let Some(quote) = rest.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') else {
+        return 0;
+    };
+    let inner = &rest[1..];
+    let Some(end) = inner.find(quote as char) else {
+        return 0;
+    };
+    let raw = inner[..end].trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") || raw == "0" {
+        return 0;
+    }
+    if let Ok(n) = raw.parse::<u32>() {
+        return n.min(999);
+    }
+    // Non-numeric Windows badge glyphs (`newMessage`, `alert`, `attention`, `activity`, `error`,
+    // `alarm`, `invite`, etc.) display an indicator on the Windows Taskbar -> show `1`.
+    match raw.to_ascii_lowercase().as_str() {
+        "none" | "unavailable" | "away" | "busy" | "paused" | "playing" => 0,
+        _ => 1,
+    }
+}
+
+/// Queries live non-expired WPN `Type = 'badge'` rows (latest per `PrimaryId`) at `src_db`.
+pub fn query_action_center_badges_at(src_db: &Path) -> Vec<ActionCenterBadge> {
+    let now_ft = current_windows_filetime();
+    let sql_with_expiry = format!(
+        "SELECT nh.PrimaryId, COALESCE(n.Payload, '') \
+         FROM Notification n \
+         JOIN NotificationHandler nh ON nh.RecordId = n.HandlerId \
+         WHERE n.Type = 'badge' \
+           AND (n.ExpiryTime IS NULL OR n.ExpiryTime = 0 OR n.ExpiryTime > {now_ft}) \
+         ORDER BY n.Id DESC"
+    );
+    let sql_fallback = "SELECT nh.PrimaryId, COALESCE(n.Payload, '') \
+         FROM Notification n \
+         JOIN NotificationHandler nh ON nh.RecordId = n.HandlerId \
+         WHERE n.Type = 'badge' \
+         ORDER BY n.Id DESC";
+    with_db_ro_at(src_db, |api, db| unsafe {
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        let c_primary = CString::new(sql_with_expiry.as_str()).map_err(|_| -1)?;
+        let mut rc = (api.prepare_v2)(db, c_primary.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        if rc != SQLITE_OK || stmt.is_null() {
+            let c_fb = CString::new(sql_fallback).map_err(|_| -1)?;
+            rc = (api.prepare_v2)(db, c_fb.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        }
+        if rc != SQLITE_OK || stmt.is_null() {
+            return Err(rc);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let final_rc = loop {
+            let step_rc = (api.step)(stmt);
+            if step_rc == SQLITE_ROW {
+                let app_id = read_utf8_col(api, stmt, 0).trim().to_ascii_lowercase();
+                if app_id.is_empty() || !seen.insert(app_id.clone()) {
+                    continue;
+                }
+                let payload = read_utf8_col(api, stmt, 1);
+                let count = parse_badge_xml_count(&payload);
+                if count > 0 {
+                    out.push(ActionCenterBadge { app_id, count });
+                }
+            } else {
+                break step_rc;
+            }
+        };
+        (api.finalize)(stmt);
+        if final_rc == SQLITE_DONE {
+            Ok(out)
+        } else {
+            Err(final_rc)
+        }
+    })
+    .unwrap_or_default()
+}
+
+/// Queries live non-expired WPN `Type = 'badge'` rows against the system `wpndatabase.db`.
+pub fn query_action_center_badges() -> Vec<ActionCenterBadge> {
+    default_wpndatabase_path()
+        .map(|p| query_action_center_badges_at(&p))
+        .unwrap_or_default()
+}
+
 /// Full summary query against the system `wpndatabase.db`.
 pub fn query_action_center_toasts() -> Vec<ActionCenterToast> {
     default_wpndatabase_path()

@@ -24,12 +24,13 @@ pub use edge_seam::{
     COVERED_SEAM_STRIP_DIP, CURSOR_VELOCITY_MAX_DT_MS, CoveredSeamMotion, CoveredSeamRecallConfig,
     DEFAULT_DOCK_AUTOHIDE_DELAY_MS, DOCK_FISHEYE_HEADROOM_DIP, DOCK_PEEK_STRIP_DIP,
     HOME_INDICATOR_DOCK_HIDE_DELAY_MS, HOME_INDICATOR_FAST_FLING_VY_DIP_PER_SEC,
-    HOME_INDICATOR_KEEP_OPEN_MARGIN_DIP, HOME_INDICATOR_SEAM_RECHECK_MS, MENU_PEEK_STRIP_DIP,
-    PEEK_HIDE_DELAY_MS, PEEK_KEEP_OPEN_BUFFER_DIP, PEEK_WAKE_DWELL_MS, PEEK_WAKE_STRIP_DIP,
+    HOME_INDICATOR_KEEP_OPEN_MARGIN_DIP, HOME_INDICATOR_SEAM_RECHECK_MS,
+    MENU_PEEK_CAPTION_GUARD_RIGHT_DIP, MENU_PEEK_STRIP_DIP, PEEK_HIDE_DELAY_MS, PEEK_KEEP_OPEN_BUFFER_DIP, PEEK_WAKE_DWELL_MS, PEEK_WAKE_STRIP_DIP,
     SEAM_PASSTHROUGH_MIN_VY_DIP_PER_SEC, SEAM_RECALL_DWELL_MS, SEAM_RECALL_MAX_ABS_VX_DIP_PER_SEC,
     SEAM_RECALL_MAX_ABS_VY_DIP_PER_SEC, classify_covered_seam_motion,
     classify_covered_seam_motion_with_config, compute_cursor_velocity_dip_per_sec,
-    is_cursor_at_bottom_wake_edge, is_cursor_at_top_wake_edge, is_cursor_in_covered_seam_band,
+    is_cursor_at_bottom_wake_edge, is_cursor_at_top_wake_edge,
+    is_cursor_at_top_wake_edge_with_right_guard, is_cursor_in_covered_seam_band,
     is_cursor_in_covered_seam_band_with_dip,
 };
 pub use edge_summon::{

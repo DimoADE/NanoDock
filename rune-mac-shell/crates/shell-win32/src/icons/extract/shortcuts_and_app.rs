@@ -551,3 +551,103 @@ pub fn extract_icon_for_app(entry: &DockAppEntry, size: u32) -> Result<IconRgba>
 pub fn extract_icon_for_app_native(entry: &DockAppEntry, size: u32) -> Result<IconRgba> {
     super::super::normalize::with_native_icon_normalization(|| extract_icon_for_app(entry, size))
 }
+
+/// Resolves a Windows Shell indirect resource string (e.g. `@{PackageFullName?ms-resource://...}`)
+/// to a concrete file path on disk via `SHLoadIndirectString`.
+fn resolve_indirect_icon_string(raw: &str) -> Option<String> {
+    if !raw.starts_with("@{") {
+        return None;
+    }
+    let wide = HSTRING::from(raw);
+    let mut out = [0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `out` is valid writable storage.
+    let hr = unsafe { windows::Win32::UI::Shell::SHLoadIndirectString(&wide, &mut out, None) };
+    if hr.is_err() {
+        return None;
+    }
+    let resolved = utf16_slice_to_string(&out);
+    let trimmed = resolved.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn split_icon_location_str(raw: &str) -> (String, i32) {
+    let trimmed = raw.trim();
+    if let Some((left, right)) = trimmed.rsplit_once(',')
+        && let Ok(idx) = right.trim().parse::<i32>()
+    {
+        return (left.trim().trim_matches('"').to_owned(), idx);
+    }
+    (trimmed.trim_matches('"').to_owned(), 0)
+}
+
+/// Extracts a clean straight-alpha menu icon (`target_px × target_px`) for an associated
+/// application returned by Windows Shell `IAssocHandler` ("Open With" menu).
+///
+/// Handles Win32 `.exe`/`.dll` resource icon locations (`path,index`), `.ico`/`.png` files,
+/// Windows 11 MSIX/Packaged app indirect strings (`@{...}`), AppExecutionAliases, and AUMIDs.
+pub fn extract_open_with_app_icon(
+    handler_id: &str,
+    icon_path: Option<&str>,
+    icon_index: i32,
+    target_px: u32,
+) -> Option<crate::StraightIconRgba> {
+    let size = target_px.clamp(16, 64);
+    let to_straight = |ic: IconRgba| crate::StraightIconRgba::from_premultiplied(&ic);
+    super::super::normalize::with_native_icon_normalization(|| {
+        let _com = ComGuard::init_sta();
+
+        if let Some(raw_icon) = icon_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let resolved = resolve_indirect_icon_string(raw_icon)
+                .unwrap_or_else(|| expand_env_strings(raw_icon));
+            let (clean_path, parsed_idx) = if icon_index == 0 {
+                split_icon_location_str(&resolved)
+            } else {
+                (resolved.trim().trim_matches('"').to_owned(), icon_index)
+            };
+            if !clean_path.is_empty() {
+                let p = PathBuf::from(normalize_shell_parsing_path(Path::new(&clean_path)));
+                if let Some(raw) = extract_icon_source_raw(&p, parsed_idx, 64.max(size)) {
+                    return Some(to_straight(finalize_app_icon(raw, size)));
+                }
+                if let Some(raw) = extract_pe_or_jumbo_raw(&p, None) {
+                    return Some(to_straight(finalize_app_icon(raw, size)));
+                }
+            }
+        }
+
+        let trimmed_id = handler_id.trim().trim_matches('"');
+        if trimmed_id.is_empty() {
+            return None;
+        }
+        if looks_like_aumid(trimmed_id) {
+            if let Some(uwp) = extract_uwp_unplated_icon(trimmed_id, size) {
+                return Some(to_straight(uwp));
+            }
+            if let Ok(ic) = extract_icon_from_apps_folder(trimmed_id, size) {
+                return Some(to_straight(ic));
+            }
+        }
+
+        let expanded_id = expand_env_strings(trimmed_id);
+        let id_path = PathBuf::from(normalize_shell_parsing_path(Path::new(&expanded_id)));
+        if let Some(alias) = resolve_app_exec_alias(&id_path) {
+            if !alias.aumid.is_empty()
+                && let Some(uwp) = extract_uwp_unplated_icon(&alias.aumid, size)
+            {
+                return Some(to_straight(uwp));
+            }
+            if let Ok(ic) = extract_icon_from_path(&alias.exe_path, size) {
+                return Some(to_straight(ic));
+            }
+        }
+        if let Some(raw) = extract_icon_source_raw(&id_path, 0, 64.max(size)) {
+            return Some(to_straight(finalize_app_icon(raw, size)));
+        }
+        if let Ok(ic) = extract_icon_from_path(&id_path, size) {
+            return Some(to_straight(ic));
+        }
+        extract_icon_from_apps_folder(trimmed_id, size)
+            .ok()
+            .map(to_straight)
+    })
+}

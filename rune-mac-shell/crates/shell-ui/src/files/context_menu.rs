@@ -103,7 +103,7 @@ pub fn build_context_menu_overlay(
         let menu = populate_item_context_menu(base, pane, ctx, state, s);
         (
             append_system_extensions(menu, &ctx.extra_shell_items, s),
-            14,
+            15,
             5,
         )
     };
@@ -214,20 +214,23 @@ fn build_open_with_submenu_entries(
     s: &FilesStrings,
 ) -> Vec<MacMenuEntry> {
     let mut entries = Vec::new();
-    for (idx, (app_id, app_name)) in ctx.open_with_apps.iter().enumerate() {
+    for (idx, app) in ctx.open_with_apps.iter().enumerate() {
         let p = single_path.to_owned();
-        let id = app_id.clone();
-        entries.push(MacMenuEntry::Item(
-            MacMenuItem::new(format!("open-with-app-{idx}"), app_name)
-                .icon(&MacIcon::APP_GRID)
-                .on_select(move |st: &mut NanoFilesState| {
-                    st.dismiss_popups();
-                    st.dispatch(FilesAction::OpenWithApp {
-                        path: p.clone(),
-                        app_id: id.clone(),
-                    });
-                }),
-        ));
+        let id = app.id.clone();
+        let mut item = MacMenuItem::new(format!("open-with-app-{idx}"), &app.name).on_select(
+            move |st: &mut NanoFilesState| {
+                st.dismiss_popups();
+                st.dispatch(FilesAction::OpenWithApp {
+                    path: p.clone(),
+                    app_id: id.clone(),
+                });
+            },
+        );
+        item = match &app.icon {
+            Some(px) => item.icon_pixels(px.clone()),
+            None => item.icon(&MacIcon::APP_GRID),
+        };
+        entries.push(MacMenuEntry::Item(item));
     }
     if !entries.is_empty() {
         entries.push(MacMenuEntry::Separator(MacMenuSeparator));
@@ -513,13 +516,18 @@ fn append_item_edit_and_file_commands(
         MacMenuItem::new("trash", s.ctx_move_to_trash)
             .icon(&MacIcon::TRASH)
             .destructive(true)
-            .alt("delete-perm", s.ctx_delete_permanently)
-            .alt_destructive(true)
             .shortcut("Del")
-            .alt_shortcut("Shift+Del")
             .on_select(move |st: &mut NanoFilesState| {
-                let permanent = st.option_alt_held;
-                dispatch_item_command(st, pane, FilesContextCommand::Delete { permanent });
+                dispatch_item_command(st, pane, FilesContextCommand::Delete { permanent: false });
+            }),
+    )
+    .item(
+        MacMenuItem::new("delete-perm", s.ctx_delete_permanently)
+            .icon(&MacIcon::TRASH)
+            .destructive(true)
+            .shortcut("Shift+Del")
+            .on_select(move |st: &mut NanoFilesState| {
+                dispatch_item_command(st, pane, FilesContextCommand::Delete { permanent: true });
             }),
     )
 }

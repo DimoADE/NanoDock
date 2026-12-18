@@ -39,6 +39,9 @@ pub enum WpnEvent {
     Updated(WpnNotification),
     /// `Some(id)` for single-item deletion; `None` for batch clear (`count > 1`).
     Deleted(Option<u32>),
+    /// Event-driven WAL signal indicating `Type = 'badge'` rows in `wpndatabase.db` may have
+    /// changed (e.g. silent UWP/MSIX/Teams/Outlook/WhatsApp taskbar badge updates without toasts).
+    BadgeChanged,
 }
 
 /// Active backend transport driving [`WpnServiceHandle`].

@@ -4,13 +4,15 @@ use std::path::{Path, PathBuf};
 
 use rune::Pixels;
 use shell_files::{
-    BrowseLocation, FileEntry, FileKind, KnownFolderInfo, KnownFolderKind, PreviewContent,
-    ShelfItem, TransferKind, TransferProgress, VolumeInfo, VolumeKind,
+    BrowseLocation, FileEntry, FileKind, KnownFolderInfo, KnownFolderKind, NETWORK_LOCATION_URI,
+    PreviewContent, ShelfItem, TransferKind, TransferProgress, VolumeInfo, VolumeKind,
+    unc_server_name,
 };
 use shell_ui::UiLocale;
 use shell_ui::files::{
-    FilesBreadcrumbItem, FilesEntryIconKind, FilesEntryItem, FilesShelfItem, FilesSidebarEntry,
-    FilesSidebarIcon, FilesSidebarSectionKind, FilesTransferStatus, QuickLookPreviewKind,
+    FilesBreadcrumbItem, FilesDiskUsage, FilesEntryIconKind, FilesEntryItem, FilesShelfItem,
+    FilesSidebarEntry, FilesSidebarIcon, FilesSidebarSectionKind, FilesTransferStatus,
+    QuickLookPreviewKind,
 };
 use shell_ui::i18n::files::files_strings;
 
@@ -184,11 +186,17 @@ pub fn map_file_entry(
 
 /// Builds clickable bottom-bar breadcrumbs for a local folder, virtual archive URI, or search root.
 pub fn build_breadcrumbs(location: &BrowseLocation, locale: UiLocale) -> Vec<FilesBreadcrumbItem> {
+    let s = files_strings(locale);
     match location {
         BrowseLocation::Home => Vec::new(),
-        BrowseLocation::Local(path) => build_local_breadcrumbs(path),
+        BrowseLocation::Network => vec![FilesBreadcrumbItem {
+            label: s.section_network.to_owned(),
+            path: NETWORK_LOCATION_URI.to_owned(),
+            is_archive_root: false,
+        }],
+        BrowseLocation::Local(path) => build_local_breadcrumbs(path, s.section_network),
         BrowseLocation::Archive(uri) => {
-            let mut items = build_local_breadcrumbs(&uri.archive_path);
+            let mut items = build_local_breadcrumbs(&uri.archive_path, s.section_network);
             if let Some(last) = items.last_mut() {
                 last.is_archive_root = true;
             }
@@ -204,8 +212,7 @@ pub fn build_breadcrumbs(location: &BrowseLocation, locale: UiLocale) -> Vec<Fil
             items
         }
         BrowseLocation::SearchResults { root, query } => {
-            let mut items = build_local_breadcrumbs(root);
-            let s = files_strings(locale);
+            let mut items = build_local_breadcrumbs(root, s.section_network);
             items.push(FilesBreadcrumbItem {
                 label: format!("{}: {query}", s.search_placeholder),
                 path: root.to_string_lossy().into_owned(),
@@ -216,14 +223,18 @@ pub fn build_breadcrumbs(location: &BrowseLocation, locale: UiLocale) -> Vec<Fil
     }
 }
 
-fn build_local_breadcrumbs(path: &Path) -> Vec<FilesBreadcrumbItem> {
+fn build_local_breadcrumbs(path: &Path, network_label: &str) -> Vec<FilesBreadcrumbItem> {
     let raw = path.to_string_lossy().replace('/', "\\");
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
     if let Some(unc_body) = trimmed.strip_prefix("\\\\") {
-        let mut out = Vec::new();
+        let mut out = vec![FilesBreadcrumbItem {
+            label: network_label.to_owned(),
+            path: NETWORK_LOCATION_URI.to_owned(),
+            is_archive_root: false,
+        }];
         let mut acc = String::from("\\\\");
         for (idx, part) in unc_body.split('\\').filter(|s| !s.is_empty()).enumerate() {
             if idx > 0 {
@@ -304,6 +315,7 @@ pub fn build_sidebar_entries(
             icon,
             section: FilesSidebarSectionKind::Bookmarks,
             badge: None,
+            disk_usage: None,
         });
     }
 
@@ -324,8 +336,19 @@ pub fn build_sidebar_entries(
             icon: FilesSidebarIcon::Folder,
             section: FilesSidebarSectionKind::Bookmarks,
             badge: None,
+            disk_usage: None,
         });
     }
+
+    items.push(FilesSidebarEntry {
+        id: "net-root".to_owned(),
+        path: NETWORK_LOCATION_URI.to_owned(),
+        label: s.section_network.to_owned(),
+        icon: FilesSidebarIcon::Network,
+        section: FilesSidebarSectionKind::Network,
+        badge: None,
+        disk_usage: None,
+    });
 
     for vol in volumes {
         let (section, icon) = match vol.kind {
@@ -339,6 +362,20 @@ pub fn build_sidebar_entries(
             }
         };
         let badge = (vol.total_bytes > 0).then(|| format_file_size(Some(vol.free_bytes)));
+        let disk_usage = (vol.total_bytes > 0).then(|| {
+            let used = vol.total_bytes.saturating_sub(vol.free_bytes);
+            FilesDiskUsage {
+                total_bytes: vol.total_bytes,
+                free_bytes: vol.free_bytes,
+                summary_label: format!(
+                    "{} {} / {}",
+                    s.disk_used,
+                    format_file_size(Some(used)),
+                    format_file_size(Some(vol.total_bytes)),
+                ),
+                free_label: format!("{} {}", s.disk_free, format_file_size(Some(vol.free_bytes))),
+            }
+        });
         items.push(FilesSidebarEntry {
             id: format!("vol-{}", vol.id),
             path: vol.path.to_string_lossy().into_owned(),
@@ -346,6 +383,7 @@ pub fn build_sidebar_entries(
             icon,
             section,
             badge,
+            disk_usage,
         });
     }
 
@@ -476,11 +514,13 @@ pub fn tab_title_for_location(location: &BrowseLocation, locale: UiLocale) -> St
     let s = files_strings(locale);
     match location {
         BrowseLocation::Home => s.home_folder.to_owned(),
-        BrowseLocation::Local(p) => p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+        BrowseLocation::Network => s.section_network.to_owned(),
+        BrowseLocation::Local(p) => unc_server_name(p).unwrap_or_else(|| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned())
+        }),
         BrowseLocation::Archive(uri) => {
             if uri.inner_path.is_empty() {
                 uri.archive_path

@@ -871,10 +871,14 @@ impl DataSinkGuard {
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "wpn-datasink-mta thread failed to initialize".to_string())?;
 
-        // Always start the lightweight overlapped WAL/directory watcher (fallback + 26200 watchdog).
+        // Always start the lightweight overlapped WAL/directory watcher (fallback + 26200 watchdog
+        // + event-driven WPN `Type = 'badge'` refresh on silent taskbar badge updates).
+        let on_event = Arc::new(on_event);
         let raw_tx_wal = raw_tx.clone();
+        let on_badge_event = Arc::clone(&on_event);
         let watcher = match WpnDirWatcher::start_default(DEFAULT_WATCHER_DEBOUNCE, move || {
             let _ = raw_tx_wal.send(RawEvent::WalActivity);
+            on_badge_event(WpnEvent::BadgeChanged);
         }) {
             Ok(w) => Some(w),
             Err(err) => {
@@ -890,7 +894,7 @@ impl DataSinkGuard {
             baseline_id,
             remove_native_after_read,
             raw_rx,
-            on_event,
+            move |ev| on_event(ev),
         )?;
 
         Ok(Self {

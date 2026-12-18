@@ -345,3 +345,71 @@ fn classic_fast_enter_and_liquid_glass_materials_cover_search_and_folders() {
         assert!(rt.presented("classic-folder-name").is_some());
     }
 }
+
+#[test]
+fn classic_multipage_folder_icons_stay_centered_inside_panel_across_pages_and_dpi() {
+    for (size, scale) in [((1280.0, 800.0), 1.0), ((1536.0, 864.0), 1.25), ((1280.0, 720.0), 1.5)] {
+        let mut s = AppsLauncherState::default();
+        s.set_all_apps(
+            (0..45)
+                .map(|i| {
+                    AppsLauncherItem::new(
+                        i.to_string(),
+                        format!("Utility App {i}"),
+                        AppsLauncherCategory::Utilities,
+                    )
+                })
+                .collect(),
+        );
+        let tiles = vec![Tile::Folder {
+            name: "实用程序与工具".into(),
+            members: (0..45).map(|i| i.to_string()).collect(),
+        }];
+        s.classic = Some(ClassicState::new(7, 5, tiles, None));
+        s.set_reduce_motion(false);
+        s.snap_open_settled();
+
+        let mut rt = Runtime::new(s, launcher_view, size, Env::new(false, scale));
+        rt.frame(0.0);
+
+        // Open folder with live animation and settle.
+        rt.update(|st, _| {
+            if let Some(c) = &mut st.classic {
+                c.open_folder_with_motion(0, false);
+            }
+        });
+        let mut t = 0.0;
+        let mut tx = rune::Tx::default();
+        for _ in 0..90 {
+            t += 1.0 / 60.0;
+            launcher_poll(&mut rt.state, t, &mut tx);
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Flip to Page 3 (index 2 of 5) and settle spring.
+        rt.update(|st, _| gestures::page(st, 2));
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let grid = gestures::Grid::folder(size);
+        let (cell_w, _) = grid.cell();
+        let (x0, _) = rt.find("classic-folder-18").expect("col 0 on page 3");
+        let (x1, _) = rt.find("classic-folder-19").expect("col 1 on page 3");
+        let (x2, _) = rt.find("classic-folder-20").expect("col 2 on page 3");
+
+        let expected_c0 = grid.x + 0.5 * cell_w;
+        let expected_c1 = grid.x + 1.5 * cell_w;
+        let expected_c2 = grid.x + 2.5 * cell_w;
+        assert!(
+            (x0 - expected_c0).abs() < 2.0
+                && (x1 - expected_c1).abs() < 2.0
+                && (x2 - expected_c2).abs() < 2.0,
+            "folder page 3 icons must stay strictly centered inside panel for size={size:?} scale={scale}: got=({x0:.1}, {x1:.1}, {x2:.1}) expected=({expected_c0:.1}, {expected_c1:.1}, {expected_c2:.1})"
+        );
+        assert!(
+            (x1 - size.0 * 0.5).abs() < 2.0,
+            "middle column must align with window/panel horizontal center"
+        );
+    }
+}

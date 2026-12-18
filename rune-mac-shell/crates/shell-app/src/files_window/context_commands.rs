@@ -39,7 +39,7 @@ impl FilesWindowController {
                 }
             }
             FilesContextCommand::Copy | FilesContextCommand::Cut => {
-                self.copy_paths(sources(), command == FilesContextCommand::Cut);
+                self.copy_paths(sources(), command == FilesContextCommand::Cut, state);
             }
             FilesContextCommand::CopyPath => {
                 let text = paths
@@ -130,7 +130,7 @@ impl FilesWindowController {
         }
     }
 
-    pub(super) fn copy_paths(&mut self, paths: Vec<PathBuf>, cut: bool) {
+    pub(super) fn copy_paths(&mut self, paths: Vec<PathBuf>, cut: bool, state: &mut NanoFilesState) {
         if paths.is_empty() {
             return;
         }
@@ -140,6 +140,30 @@ impl FilesWindowController {
         self.clipboard_sequence = shell_win32::clipboard_sequence_number();
         self.clipboard_paths = paths;
         self.clipboard_cut = cut;
+        self.sync_cut_paths_to_ui(state);
+    }
+
+    pub(super) fn sync_cut_paths_to_ui(&self, state: &mut NanoFilesState) {
+        state.cut_paths = if self.clipboard_cut {
+            self.clipboard_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+
+    pub(super) fn refresh_cut_state_from_clipboard(&mut self, state: &mut NanoFilesState) {
+        let sequence = shell_win32::clipboard_sequence_number();
+        if self.clipboard_sequence == sequence {
+            return;
+        }
+        let (paths, cut) = shell_win32::read_clipboard_file_transfer();
+        self.clipboard_sequence = sequence;
+        self.clipboard_paths = paths;
+        self.clipboard_cut = cut;
+        self.sync_cut_paths_to_ui(state);
     }
 
     pub(super) fn open_batch_rename(paths: Vec<String>, state: &mut NanoFilesState) {

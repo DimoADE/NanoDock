@@ -237,11 +237,27 @@ impl ShellRuntime {
     where
         F: Fn() -> G + Send + Sync + Clone + 'static,
     {
+        let prev_blinking: Vec<String> = self
+            .tray_entries_snapshot()
+            .into_iter()
+            .filter(|e| e.is_blinking)
+            .map(|e| e.exe_name.to_ascii_lowercase())
+            .collect();
         let prev_resident = self.pinned_background_resident_app_ids();
         let (_ordered, ui_items, persisted_expanded) = self.apply_live_tray_entries(raw_items);
         let next_resident = self.pinned_background_resident_app_ids();
         if prev_resident != next_resident {
             self.rebuild_and_push_dock_items();
+        } else {
+            let next_blinking: Vec<String> = self
+                .tray_entries_snapshot()
+                .into_iter()
+                .filter(|e| e.is_blinking)
+                .map(|e| e.exe_name.to_ascii_lowercase())
+                .collect();
+            if prev_blinking != next_blinking {
+                self.resync_dock_badges_in_place();
+            }
         }
         let next_sig = build_tray_ui_sigs(&ui_items);
         {
@@ -330,6 +346,7 @@ impl ShellRuntime {
         if cleared_ids.is_empty() {
             return false;
         }
+        self.resync_dock_badges_in_place();
 
         {
             let mut sig_guard = self

@@ -133,6 +133,7 @@ NanoDock renders translucent glass surfaces through dedicated optical contracts 
 - **Spotlight Search (`Alt + Space`)**: Instant global search bar for installed applications, open windows, inline math expressions, built-in commands, and seamless **NanoSearch** file results.
 - **Stage Manager**: Hardware-accelerated 3D window grouping sidebar powered by Windows Graphics Capture (`WGC`) live thumbnails, interruptible flight transitions, and customizable layout presets.
 - **Sandboxed Desktop Widgets (`shell-widget-ir` & `shell-widgets`)**: Pure-Rust `rune-script` sandboxed widget runtime shipping with **11 built-in `.rn` widgets** (Clock, Open-Meteo Weather, Batteries, Reminders, System Telemetry, Pomodoro, Desk Hub, Stocks, Photos, Shortcuts, and Notes), supporting Smart Stacks, Widget Gallery, multi-monitor desktop canvases, and 5 appearance modes (`Auto`, `FullColor`, `Vibrant`, `Clear`, `Tinted`).
+- **DIY Widget Workshop (创意工坊)**: Open **Widget Gallery -> Workshop** to scaffold new `.rn` DIY widgets in one click, edit locally with `100ms` live hot-reload and `Ctrl + Shift + D` Dev Mode Inspector, or browse/import community widgets via HTTPS with mandatory pre-install sandbox permission & domain review. See the complete guide: **[Widget Workshop & DIY Tutorial](docs/widget-workshop-guide.md)**.
 
 ---
 

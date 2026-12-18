@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "widgets": [
+    {
+      "id": "workshop_habit_counter",
+      "name": "习惯打卡计数器",
+      "name_en": "Habit Counter",
+      "description": "点击 +1 / 重置记录每日喝水、提交代码或专注次数，数据本地持久化。",
+      "description_en": "Tap +1 or reset to track daily habits with local KV persistence.",
+      "author": "NanoDock Community",
+      "version": "1.0.0",
+      "category": "productivity",
+      "sizes": ["small", "medium", "acc_rect"],
+      "permissions": ["storage.kv"],
+      "allow_domains": [],
+      "script_url": "https://raw.githubusercontent.com/DimoADE/NanoDock/main/docs/widget-workshop/samples/workshop_habit_counter.rn"
+    },
+    {
+      "id": "workshop_year_progress",
+      "name": "年度进度与倒计时",
+      "name_en": "Year Progress",
+      "description": "以液态玻璃渐变卡片与环形仪表实时追踪年度时间进度。",
+      "description_en": "Track annual time progress with a Liquid Glass gradient card and ring gauge.",
+      "author": "NanoDock Community",
+      "version": "1.0.0",
+      "category": "clock",
+      "sizes": ["small", "medium", "acc_rect"],
+      "permissions": ["time"],
+      "allow_domains": [],
+      "script_url": "https://raw.githubusercontent.com/DimoADE/NanoDock/main/docs/widget-workshop/samples/workshop_year_progress.rn"
+    },
+    {
+      "id": "workshop_github_pulse",
+      "name": "GitHub 仓库星标看板",
+      "name_en": "GitHub Repo Pulse",
+      "description": "通过域名白名单拉取 GitHub 公开仓库的 Star、Fork 与状态数据。",
+      "description_en": "Fetch public GitHub stars and forks via allowlisted HTTPS.",
+      "author": "NanoDock Community",
+      "version": "1.0.0",
+      "category": "utilities",
+      "sizes": ["small", "medium"],
+      "permissions": ["net.http", "deep_link"],
+      "allow_domains": ["api.github.com"],
+      "script_url": "https://raw.githubusercontent.com/DimoADE/NanoDock/main/docs/widget-workshop/samples/workshop_github_pulse.rn"
+    }
+  ]
+}

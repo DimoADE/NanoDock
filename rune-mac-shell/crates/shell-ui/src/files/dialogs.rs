@@ -2,7 +2,7 @@
 //! mounted in `DualPlaneOverlayHost`.
 
 use macos_kit::MacTheme;
-use macos_kit::controls::{ButtonRole, MacButton};
+use macos_kit::controls::{ButtonRole, CheckState, MacButton, MacCheckbox};
 use macos_kit::icons::MacIcon;
 use macos_kit::overlays::{AlertAction, AlertLayout, MacAlert, MacSheet};
 use rune::{El, TextEdit, TextStyle, Tx, col, row, spacer, text, text_input};
@@ -42,9 +42,18 @@ pub fn build_dialog_overlay(
             Some(col().w_full().h_full().fill(colors.modal_scrim).center().child(alert.build(theme)))
         }
         FilesDialogState::Rename { .. } => Some(build_new_folder_sheet(state, s, theme, colors)),
-        FilesDialogState::ConfirmDelete { paths, permanent } => {
-            Some(build_delete_alert(paths.len(), *permanent, s, theme, colors))
-        }
+        FilesDialogState::ConfirmDelete {
+            paths,
+            permanent,
+            dont_ask_again,
+        } => Some(build_delete_alert(
+            paths.len(),
+            *permanent,
+            *dont_ask_again,
+            s,
+            theme,
+            colors,
+        )),
         FilesDialogState::Conflict {
             source_name,
             dest_path,
@@ -69,6 +78,7 @@ pub fn build_dialog_overlay(
 fn build_delete_alert(
     count: usize,
     permanent: bool,
+    dont_ask_again: bool,
     s: &FilesStrings,
     theme: &MacTheme,
     colors: &FilesColors,
@@ -93,7 +103,7 @@ fn build_delete_alert(
         s.ctx_move_to_trash
     };
 
-    let alert = MacAlert::new(title, body)
+    let mut alert = MacAlert::new(title, body)
         .key("nanofiles-delete-alert")
         .key_prefix("nf-del")
         .icon(&MacIcon::TRASH)
@@ -102,11 +112,38 @@ fn build_delete_alert(
             st.dialog = FilesDialogState::None;
             st.dispatch(FilesAction::CancelDialog);
         }))
-        .action(AlertAction::destructive(confirm_label).on_press(|st: &mut NanoFilesState| {
+        .action(AlertAction::destructive(confirm_label).on_press(move |st: &mut NanoFilesState| {
+            let suppress = matches!(
+                st.dialog,
+                FilesDialogState::ConfirmDelete {
+                    dont_ask_again: true,
+                    ..
+                }
+            );
             st.dialog = FilesDialogState::None;
-            st.dispatch(FilesAction::ConfirmDialog);
-        }))
+            st.dispatch(FilesAction::ConfirmDelete {
+                dont_ask_again: suppress,
+            });
+        }));
+
+    if permanent {
+        let checkbox = MacCheckbox::new(if dont_ask_again {
+            CheckState::Checked
+        } else {
+            CheckState::Unchecked
+        })
+        .key("nanofiles-delete-dont-ask")
+        .label(s.dlg_dont_ask_again)
+        .on_toggle(|st: &mut NanoFilesState| {
+            if let FilesDialogState::ConfirmDelete { dont_ask_again, .. } = &mut st.dialog {
+                *dont_ask_again = !*dont_ask_again;
+            }
+        })
         .build(theme);
+        alert = alert.accessory(row().w_full().center_y().pt(2.0).child(checkbox));
+    }
+
+    let alert = alert.build(theme);
 
     col().key("nanofiles-delete-scrim")
         .w_full()

@@ -99,6 +99,11 @@ pub(super) fn parse_cli_or_exit(raw_args: Vec<String>) -> Option<ShellCliArgs> {
             }
         }
     }
+    if cli.restore_explorer {
+        shell_win32::folder_handler::restore();
+        println!("Restored native Windows Explorer folder and Win+E associations.");
+        return None;
+    }
     if cli.restore_desktop {
         shell_win32::folder_handler::restore();
         let _ = shell_archive::win_assoc::restore_all_associations();

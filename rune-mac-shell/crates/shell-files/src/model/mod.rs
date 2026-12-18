@@ -9,7 +9,7 @@ pub use entries::{
     DirSnapshot, FileEntry, FileKind, FilterSpec, SortColumn, SortOrder, SortSpec,
     classify_extension, extract_lowercase_ext, is_archive_extension,
 };
-pub use location::{ArchiveUri, BrowseLocation};
+pub use location::{ArchiveUri, BrowseLocation, NETWORK_LOCATION_URI};
 pub use operations::{
     BatchRenameItem, BatchRenameRule, ConflictPolicy, ShelfItem, TransferKind, TransferProgress,
     UndoRecord,

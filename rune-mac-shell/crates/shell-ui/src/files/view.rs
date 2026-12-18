@@ -14,6 +14,7 @@ use super::content_list::build_list_view;
 use super::context_menu::{build_context_menu_overlay, dispatch_item_command};
 use super::dialogs::build_dialog_overlay;
 use super::drag::build_internal_drag_overlay;
+use super::marquee::build_marquee_overlay;
 use super::menus::build_toolbar_menu_overlay;
 use super::model::{
     FilesAction, FilesContextCommand, FilesDialogState, FilesViewMode, NANOFILES_COMMAND_BAR_HEIGHT_DIP,
@@ -116,6 +117,9 @@ pub fn files_view(state: &NanoFilesState, cx: &mut Cx<NanoFilesState>) -> El {
     }
     if let Some(ctx_el) = build_context_menu_overlay(state, win_w, win_h, &theme) {
         overlays.push_topmost(ctx_el);
+    }
+    if let Some(marquee_el) = build_marquee_overlay(state, &colors) {
+        overlays.push_topmost(marquee_el);
     }
     if let Some(drag_el) = build_internal_drag_overlay(state, win_w, win_h, &theme, &colors) {
         overlays.push_topmost(drag_el);
@@ -503,6 +507,11 @@ fn handle_escape_shortcut(state: &mut NanoFilesState, tx: &mut Tx) -> bool {
         tx.cancel_pointer();
         return true;
     }
+    if state.marquee.take().is_some() {
+        tx.cancel_pointer();
+        state.marquee_base_ids.clear();
+        return true;
+    }
     if state.internal_drag.is_some() {
         tx.cancel_pointer();
         state.internal_drag = None;
@@ -538,6 +547,11 @@ fn handle_escape_shortcut(state: &mut NanoFilesState, tx: &mut Tx) -> bool {
     if state.quick_look.visible {
         state.quick_look.visible = false;
         state.dispatch(FilesAction::CloseQuickLook);
+        return true;
+    }
+    if !state.cut_paths.is_empty() {
+        state.cut_paths.clear();
+        state.dispatch(FilesAction::ClearCut);
         return true;
     }
     false

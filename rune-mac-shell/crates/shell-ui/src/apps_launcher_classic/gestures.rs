@@ -624,9 +624,17 @@ fn drag_move(
     let mut scroll_live_only = false;
     {
         let Some(c) = &mut s.classic else { return };
-        let capacity = c.capacity();
+        let capacity = if c.folder.is_some() {
+            FOLDER_CAPACITY
+        } else {
+            c.capacity()
+        };
         let last_page = len.saturating_sub(1) / capacity;
-        let current_page = c.page;
+        let current_page = if c.folder.is_some() {
+            c.folder_page
+        } else {
+            c.page
+        };
         let in_folder = c.folder.is_some();
         let Some(g) = &mut c.drag else { return };
 
@@ -655,48 +663,46 @@ fn drag_move(
         }
         if !entered_edit_now && g.moving {
             if g.is_background {
-                if !in_folder {
-                    if scroll_mode {
-                        let max_y = desktop.max_scroll_y(len);
-                        let cell_h = desktop.cell().1;
-                        let desired = g.start_scroll_y - (point[1] - g.start[1]);
-                        let damped = if desired < 0.0 {
-                            rubber_band(desired, SCROLL_RUBBER_LIMIT_DIP)
-                        } else if desired > max_y {
-                            max_y + rubber_band(desired - max_y, SCROLL_RUBBER_LIMIT_DIP)
-                        } else {
-                            desired
-                        };
-                        c.scroll_y = damped;
-                        c.scroll_spring.snap(damped);
-                        c.scroll_max_y = max_y;
-                        c.scroll_cell_h = cell_h;
-                        c.scroll_viewport_h = desktop.h;
-                        let window_changed = c.sync_scroll_live();
-                        if !window_changed {
-                            scroll_live_only = true;
-                        }
-                        if cell_h > 1.0 {
-                            let vis = (damped.max(0.0) / cell_h).floor() as usize * c.columns;
-                            if vis != c.last_visible_reported {
-                                c.last_visible_reported = vis;
-                                notify_vis = Some(vis);
-                            }
-                        }
+                if !in_folder && scroll_mode {
+                    let max_y = desktop.max_scroll_y(len);
+                    let cell_h = desktop.cell().1;
+                    let desired = g.start_scroll_y - (point[1] - g.start[1]);
+                    let damped = if desired < 0.0 {
+                        rubber_band(desired, SCROLL_RUBBER_LIMIT_DIP)
+                    } else if desired > max_y {
+                        max_y + rubber_band(desired - max_y, SCROLL_RUBBER_LIMIT_DIP)
                     } else {
-                        let raw = if vertical_pages {
-                            point[1] - g.start[1]
-                        } else {
-                            point[0] - g.start[0]
-                        };
-                        let overscrolling = (current_page == 0 && raw > 0.0)
-                            || (current_page >= last_page && raw < 0.0);
-                        c.swipe_offset = if overscrolling {
-                            rubber_band(raw, SWIPE_RUBBER_LIMIT_DIP)
-                        } else {
-                            raw
-                        };
+                        desired
+                    };
+                    c.scroll_y = damped;
+                    c.scroll_spring.snap(damped);
+                    c.scroll_max_y = max_y;
+                    c.scroll_cell_h = cell_h;
+                    c.scroll_viewport_h = desktop.h;
+                    let window_changed = c.sync_scroll_live();
+                    if !window_changed {
+                        scroll_live_only = true;
                     }
+                    if cell_h > 1.0 {
+                        let vis = (damped.max(0.0) / cell_h).floor() as usize * c.columns;
+                        if vis != c.last_visible_reported {
+                            c.last_visible_reported = vis;
+                            notify_vis = Some(vis);
+                        }
+                    }
+                } else if !in_folder || last_page > 0 {
+                    let raw = if vertical_pages {
+                        point[1] - g.start[1]
+                    } else {
+                        point[0] - g.start[0]
+                    };
+                    let overscrolling = (current_page == 0 && raw > 0.0)
+                        || (current_page >= last_page && raw < 0.0);
+                    c.swipe_offset = if overscrolling {
+                        rubber_band(raw, SWIPE_RUBBER_LIMIT_DIP)
+                    } else {
+                        raw
+                    };
                 }
             } else if !in_folder && !searching {
                 update_drag_edge_scroll(
@@ -820,10 +826,8 @@ fn drag_up(
     let Some(g) = gesture else { return };
     if g.is_background {
         if g.moving {
-            if scroll_mode {
-                if let Some(c) = &mut s.classic
-                    && c.folder.is_none()
-                {
+            if scroll_mode && s.classic.as_ref().is_none_or(|c| c.folder.is_none()) {
+                if let Some(c) = &mut s.classic {
                     let max_y = desktop.max_scroll_y(len);
                     c.scroll_max_y = max_y;
                     c.scroll_cell_h = desktop.cell().1;
@@ -846,8 +850,13 @@ fn drag_up(
                         tx.wake_after(Duration::ZERO);
                     }
                 }
-            } else if s.classic.as_ref().is_some_and(|c| c.folder.is_none()) {
-                let cur_page = s.classic.as_ref().map_or(0, |c| c.page);
+            } else if let Some(cur_page) = s.classic.as_ref().map(|c| {
+                if c.folder.is_some() {
+                    c.folder_page
+                } else {
+                    c.page
+                }
+            }) {
                 let axis_vel = if vertical_pages {
                     g.velocity[1]
                 } else {

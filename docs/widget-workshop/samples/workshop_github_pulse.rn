@@ -1,0 +1,67 @@
+pub fn manifest() {
+    #{
+        id: "workshop_github_pulse",
+        name: "GitHub 仓库星标看板",
+        description: "通过域名白名单拉取 GitHub 公开仓库的 Star 与 Fork 实时数据。",
+        author: "NanoDock Community",
+        category: "utilities",
+        icon: "sparkles",
+        accent_rgb: [48, 209, 88],
+        sizes: ["small", "medium"],
+        permissions: ["net.http", "deep_link"],
+        allow_domains: ["api.github.com"],
+        default_refresh_secs: 600,
+    }
+}
+
+pub fn on_action(slot_id, _ctx) {
+    if slot_id == "open_repo" {
+        ::host::actions::open_uri("https://github.com/DimoADE/NanoDock");
+    }
+}
+
+pub fn render(_ctx) {
+    let url = "https://api.github.com/repos/DimoADE/NanoDock";
+    let resp = ::host::net::get_json_cached(url, 600);
+    let stars = "--";
+    let forks = "--";
+    let status = ::host::i18n::tr("同步中…", "同步中…", "Syncing...");
+
+    if resp.data_json.len() > 0 {
+        if let Ok(data) = json::from_string(resp.data_json) {
+            if let Some(s) = data.get("stargazers_count") {
+                stars = `${s}`;
+            }
+            if let Some(f) = data.get("forks_count") {
+                forks = `${f}`;
+            }
+            status = ::host::i18n::tr("实时已同步", "即時已同步", "Live synced");
+        }
+    }
+
+    let root = ::ui::col("root", 8.0, 14.0, "start", [
+        ::ui::row("hdr", 6.0, 0.0, "center", [
+            ::ui::icon("ico", "sparkles", 14.0, "accent"),
+            ::ui::text("title", ::host::i18n::tr("GitHub 看板", "GitHub 看板", "GitHub Pulse"), "display", 13.0, "primary"),
+        ]),
+        ::ui::text("repo", "DimoADE/NanoDock", "mono", 11.5, "secondary"),
+        ::ui::row("stats", 14.0, 0.0, "center", [
+            ::ui::col("s_col", 2.0, 0.0, "start", [
+                ::ui::text("s_val", stars, "display", 22.0, "primary"),
+                ::ui::text("s_lbl", "Stars", "body", 10.5, "secondary"),
+            ]),
+            ::ui::col("f_col", 2.0, 0.0, "start", [
+                ::ui::text("f_val", forks, "display", 22.0, "primary"),
+                ::ui::text("f_lbl", "Forks", "body", 10.5, "secondary"),
+            ]),
+        ]),
+        ::ui::spacer("sp", 2.0),
+        ::ui::row("foot", 6.0, 0.0, "center", [
+            ::ui::text("st", status, "body", 10.5, "secondary"),
+            ::ui::spacer("sp2", 4.0),
+            ::ui::button("open", ::host::i18n::tr("打开", "開啟", "Open"), "open_repo", "accent", "arrow.up.right"),
+        ]),
+    ]);
+
+    ::ui::tree(::ui::gradient([14, 78, 66], [30, 148, 120], 140.0), 600, 0.65, root)
+}

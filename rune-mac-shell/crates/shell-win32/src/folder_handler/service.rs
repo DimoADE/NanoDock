@@ -28,10 +28,13 @@ const CLASS: PCWSTR = w!("NanoDock.NanoFiles.FolderHandler.1");
 const CLASS: PCWSTR = w!("NanoDock.Tests.NanoFiles.FolderHandler.1");
 const OPEN: usize = 0x4e464f50;
 const SHIFT_OPEN: usize = OPEN + 1;
+const OPEN_NEW_WINDOW: usize = OPEN + 2;
+const SHIFT_OPEN_NEW_WINDOW: usize = OPEN + 3;
 const DEFAULT: u8 = 1;
 pub(super) const FOLDERS: u8 = 2;
 pub(super) const REVEAL: u8 = 4;
 pub(super) const SHIFT: u8 = 8;
+pub(super) const WIN_E: u8 = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FolderOpen {
@@ -82,7 +85,11 @@ static LAST_OPEN: Mutex<Option<FolderRequest>> = Mutex::new(None);
 // Explorer reports Home only after its window has settled. Another Win+E
 // can arrive in that interval, so keep each accepted press separately.
 static WIN_E_PRESSES: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+// Track last low-level hook Win+E timestamp so if Windows also fires the
+// CLSID opennewwindow verb for the same press we never open two windows.
+static LAST_HOOK_WIN_E: Mutex<Option<Instant>> = Mutex::new(None);
 const HOME_MATCH_WINDOW: Duration = Duration::from_millis(750);
+const SHELL_NEW_WINDOW_DEDUP: Duration = Duration::from_millis(400);
 
 pub(super) fn consume_win_e_home(created: Instant) -> bool {
     let mut presses = WIN_E_PRESSES.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,12 +122,27 @@ pub fn queue_win_e() -> bool {
     let started = Instant::now();
     let callback = CALLBACK.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let accepted = callback.is_some_and(|cb| cb(FolderOpen::NewWindow));
-    if accepted && FLAGS.load(Ordering::Acquire) & FOLDERS != 0 {
-        let mut presses = WIN_E_PRESSES.lock().unwrap_or_else(|e| e.into_inner());
-        presses.retain(|time| time.elapsed() < HOME_MATCH_WINDOW + explorer::REDIRECT_TIMEOUT);
-        presses.push_back(started);
+    if accepted {
+        *LAST_HOOK_WIN_E.lock().unwrap_or_else(|e| e.into_inner()) = Some(started);
+        if FLAGS.load(Ordering::Acquire) & (FOLDERS | WIN_E) != 0 {
+            let mut presses = WIN_E_PRESSES.lock().unwrap_or_else(|e| e.into_inner());
+            presses.retain(|time| time.elapsed() < HOME_MATCH_WINDOW + explorer::REDIRECT_TIMEOUT);
+            presses.push_back(started);
+        }
     }
     accepted
+}
+
+fn queue_shell_new_window() -> bool {
+    let recently_opened_by_hook = LAST_HOOK_WIN_E
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() <= SHELL_NEW_WINDOW_DEDUP);
+    if recently_opened_by_hook {
+        return true;
+    }
+    let callback = CALLBACK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    callback.is_some_and(|cb| cb(FolderOpen::NewWindow))
 }
 
 pub(super) fn handoff(path: PathBuf, selection: Vec<PathBuf>, started: Instant) -> bool {
@@ -172,6 +194,9 @@ fn flags(p: &NanoFilesPreferences) -> u8 {
     }
     if p.shift_bypass {
         flags |= SHIFT;
+    }
+    if p.intercept_win_e {
+        flags |= WIN_E;
     }
     flags
 }
@@ -281,6 +306,7 @@ impl Receiver {
             .map_err(|_| windows_core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))??;
         LAST_OPEN.lock().unwrap_or_else(|e| e.into_inner()).take();
         WIN_E_PRESSES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        LAST_HOOK_WIN_E.lock().unwrap_or_else(|e| e.into_inner()).take();
         *CALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(callback);
         *VERB_QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
         Ok(Self {
@@ -347,6 +373,15 @@ unsafe extern "system" fn handler_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
     let ok = std::panic::catch_unwind(|| {
         // SAFETY: Windows marshals WM_COPYDATA and keeps its bytes live for this call.
         let data = unsafe { &*(l.0 as *const COPYDATASTRUCT) };
+        let flags = FLAGS.load(Ordering::Acquire);
+        if matches!(data.dwData, OPEN_NEW_WINDOW | SHIFT_OPEN_NEW_WINDOW) {
+            if flags & (DEFAULT | WIN_E) == 0
+                || (data.dwData == SHIFT_OPEN_NEW_WINDOW && flags & SHIFT != 0)
+            {
+                return false;
+            }
+            return queue_shell_new_window();
+        }
         if !matches!(data.dwData, OPEN | SHIFT_OPEN)
             || data.lpData.is_null()
             || !(2..=65534).contains(&data.cbData)
@@ -369,7 +404,6 @@ unsafe extern "system" fn handler_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
         if !valid_folder(&path) {
             return false;
         }
-        let flags = FLAGS.load(Ordering::Acquire);
         if flags & DEFAULT != 0
             && !(data.dwData == SHIFT_OPEN && flags & SHIFT != 0)
             && queue_folder(Source::Verb(path.clone()))
@@ -381,6 +415,29 @@ unsafe extern "system" fn handler_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
     })
     .unwrap_or(false);
     LRESULT(isize::from(ok))
+}
+
+pub(super) fn is_home_or_this_pc_spec(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed == "." || trimmed == r"\." {
+        return true;
+    }
+    let normalized = trimmed
+        .strip_prefix("shell:::")
+        .or_else(|| trimmed.strip_prefix("SHELL:::"))
+        .unwrap_or(trimmed);
+    [
+        "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}", // Home
+        "{F874310E-B6B7-47DC-BC84-B9E6B38F5903}",
+        "::{679F85CB-0220-4080-B29B-5540CC05AAB6}", // Quick access
+        "{679F85CB-0220-4080-B29B-5540CC05AAB6}",
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // This PC
+        "{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        "::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}", // File Explorer CLSID
+        "{52205FD8-5DFB-447D-801A-D0B52F2E83E1}",
+    ]
+    .iter()
+    .any(|id| normalized.eq_ignore_ascii_case(id))
 }
 
 pub(super) fn valid_folder(path: &Path) -> bool {
@@ -425,6 +482,39 @@ fn forward(path: &Path, shift: bool) -> bool {
     }
 }
 
+fn forward_new_window(shift: bool) -> bool {
+    let packet = COPYDATASTRUCT {
+        dwData: if shift {
+            SHIFT_OPEN_NEW_WINDOW
+        } else {
+            OPEN_NEW_WINDOW
+        },
+        cbData: 0,
+        lpData: std::ptr::null_mut(),
+    };
+    unsafe {
+        let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, CLASS, CLASS) else {
+            return false;
+        };
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let mut accepted = 0;
+        let result = SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM((&raw const packet) as isize),
+            SMTO_ABORTIFHUNG,
+            5500,
+            Some(&mut accepted),
+        );
+        result.0 != 0 && accepted == 1
+    }
+}
+
 fn recover_if_abandoned() {
     // A forced stop can bypass Drop and the panic hook. Only undo our own
     // command, and never undo a live registration on a timeout or Shift bypass.
@@ -438,25 +528,55 @@ fn recover_if_abandoned() {
 /// Run before the normal single-instance handoff so a shell verb never replaces the live Dock.
 pub fn dispatch_helper() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
-    if args.next()?.as_os_str() != "--nanofiles-folder" {
+    let flag = args.next()?;
+    let is_open_verb = flag.as_os_str() == "--nanofiles-open";
+    let is_folder_verb = flag.as_os_str() == "--nanofiles-folder";
+    if !is_open_verb && !is_folder_verb {
         return None;
     }
-    let Some(arg) = args.next() else {
+    let shift = shift_down();
+    let raw_arg = args.next();
+    if args.next().is_some() {
+        return Some(2);
+    }
+    let raw_str = raw_arg
+        .as_ref()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    // Home / Quick Access / This PC / empty opennewwindow invocation -> open new NanoFiles window.
+    if is_home_or_this_pc_spec(&raw_str) {
+        if forward_new_window(shift) {
+            return Some(0);
+        }
+        recover_if_abandoned();
+        return Some(i32::from(!open_raw_in_explorer(raw_arg.as_deref())));
+    }
+
+    let Some(arg) = raw_arg else {
         return Some(2);
     };
-    let shift = shift_down();
     let path: PathBuf = Path::new(&arg).components().collect();
-    if args.next().is_some() || !valid_folder(&path) || !path.is_dir() {
-        return Some(2);
+    if valid_folder(&path) && path.is_dir() {
+        if forward(&path, shift) {
+            return Some(0);
+        }
+        recover_if_abandoned();
+        return Some(i32::from(!open_in_explorer(&path)));
     }
-    if forward(&path, shift) {
-        return Some(0);
-    }
-    recover_if_abandoned();
-    Some(i32::from(!open_in_explorer(&path)))
+
+    // Virtual shell namespaces (Control Panel, Network, Printers, etc.) cannot be browsed
+    // natively by NanoFiles — seamlessly hand them back to Windows Explorer like Arke does.
+    let raw_trimmed = raw_str.trim_end_matches(r"\.");
+    let fallback_arg = if raw_trimmed.is_empty() {
+        None
+    } else {
+        Some(std::ffi::OsStr::new(raw_trimmed))
+    };
+    Some(i32::from(!open_raw_in_explorer(fallback_arg)))
 }
 
-fn open_in_explorer(path: &Path) -> bool {
+fn open_raw_in_explorer(arg: Option<&std::ffi::OsStr>) -> bool {
     let mut windows_dir = [0u16; 32768];
     let len = unsafe {
         windows::Win32::System::SystemInformation::GetWindowsDirectoryW(Some(&mut windows_dir))
@@ -465,10 +585,17 @@ fn open_in_explorer(path: &Path) -> bool {
         return false;
     }
     let explorer = PathBuf::from(OsString::from_wide(&windows_dir[..len])).join("explorer.exe");
-    std::process::Command::new(explorer)
-        .arg(path)
-        .spawn()
-        .is_ok()
+    let mut cmd = std::process::Command::new(explorer);
+    if let Some(target) = arg
+        && !target.is_empty()
+    {
+        cmd.arg(target);
+    }
+    cmd.spawn().is_ok()
+}
+
+fn open_in_explorer(path: &Path) -> bool {
+    open_raw_in_explorer(Some(path.as_os_str()))
 }
 
 #[cfg(test)]
@@ -569,6 +696,30 @@ mod tests {
             let path: PathBuf = Path::new(&arg).components().collect();
             assert_eq!(path, Path::new(raw));
             assert!(valid_folder(&path));
+        }
+    }
+
+    #[test]
+    fn home_and_this_pc_specs_route_to_new_window_while_control_panel_falls_back() {
+        for home in [
+            "",
+            ".",
+            r"\.",
+            "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}",
+            "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+            "::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}",
+        ] {
+            assert!(is_home_or_this_pc_spec(home), "expected home spec: {home}");
+        }
+        for other in [
+            r"C:\Users",
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}", // Control Panel
+            "::{645FF040-5081-101B-9F08-00AA002F954E}", // Recycle Bin
+        ] {
+            assert!(
+                !is_home_or_this_pc_spec(other),
+                "unexpected home spec: {other}"
+            );
         }
     }
 }

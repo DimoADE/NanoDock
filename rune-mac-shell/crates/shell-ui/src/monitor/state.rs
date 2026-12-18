@@ -463,6 +463,7 @@ impl NanoMonitorState {
         let mut rows: Vec<&MonitorProcessItem> = self
             .processes
             .iter()
+            .filter(|p| p.pid != 0 && !p.name.eq_ignore_ascii_case("System Idle Process"))
             .filter(|p| self.show_system_processes || !p.is_system)
             .filter(|p| !apply_chip || matches_filter_chip(p, self.proc_filter))
             .filter(|p| matches_process_query(p, &query))

@@ -350,8 +350,12 @@ pub(super) fn position_stage_window_below_shell_overlays(
     }
 }
 
+/// Positions and resizes the offscreen/hidden or already-visible stage HWND and its DXGI
+/// SwapChain WITHOUT revealing a hidden window yet. Call [`reveal_stage_window`] strictly AFTER
+/// Frame 0 has been rendered, presented, and committed to DirectComposition so an uninitialized
+/// or freshly resized swapchain never flashes black on screen.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn ensure_swap_geometry(
+pub(super) fn prepare_swap_geometry(
     hwnd: HWND,
     gpu: &StageGpuShared,
     swap: &IDXGISwapChain1,
@@ -361,14 +365,14 @@ pub(super) fn ensure_swap_geometry(
     origin_phys: (i32, i32),
     size_phys: (u32, u32),
     shell_anchors: &[isize],
-    needs_show: bool,
+    already_visible: bool,
     allow_zorder_check: bool,
 ) -> Result<(), String> {
     let w = size_phys.0.max(8);
     let h = size_phys.1.max(8);
     let size_changed = *cur_size != (w, h);
-    if *cur_origin != origin_phys || size_changed || needs_show {
-        if allow_zorder_check {
+    if *cur_origin != origin_phys || size_changed {
+        if already_visible && allow_zorder_check {
             position_stage_window_below_shell_overlays(
                 hwnd,
                 shell_anchors,
@@ -376,18 +380,20 @@ pub(super) fn ensure_swap_geometry(
                 origin_phys.1,
                 w as i32,
                 h as i32,
-                needs_show,
+                false,
             );
         } else {
-            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
-            if needs_show {
-                flags |= SWP_SHOWWINDOW;
-            }
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
             unsafe {
-                let _ = SetWindowPos(hwnd, None, origin_phys.0, origin_phys.1, w as i32, h as i32, flags);
-                if needs_show {
-                    let _ = ShowWindow(hwnd, SW_SHOWNA);
-                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    origin_phys.0,
+                    origin_phys.1,
+                    w as i32,
+                    h as i32,
+                    flags,
+                );
             }
         }
         *cur_origin = origin_phys;
@@ -404,6 +410,36 @@ pub(super) fn ensure_swap_geometry(
         *rtv_slot = Some(recreate_swap_rtv(swap, &gpu.device)?);
     }
     Ok(())
+}
+
+/// Reveals a previously hidden stage HWND strictly AFTER Frame 0 has been drawn, presented,
+/// and committed to DirectComposition.
+pub(super) fn reveal_stage_window(
+    hwnd: HWND,
+    origin_phys: (i32, i32),
+    size_phys: (u32, u32),
+    shell_anchors: &[isize],
+    allow_zorder_check: bool,
+) {
+    let w = size_phys.0.max(8) as i32;
+    let h = size_phys.1.max(8) as i32;
+    if allow_zorder_check {
+        position_stage_window_below_shell_overlays(
+            hwnd,
+            shell_anchors,
+            origin_phys.0,
+            origin_phys.1,
+            w,
+            h,
+            true,
+        );
+    } else {
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, origin_phys.0, origin_phys.1, w, h, flags);
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

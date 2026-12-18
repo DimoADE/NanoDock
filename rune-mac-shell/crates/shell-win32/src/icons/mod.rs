@@ -25,7 +25,8 @@ pub use extract::{
     decode_largest_ico_or_image_bytes, expand_env_strings,
     extract_icon_for_app, extract_icon_for_app_native, extract_icon_for_shortcut,
     extract_icon_from_apps_folder, extract_icon_from_hwnd, extract_icon_from_path,
-    extract_uwp_unplated_icon, normalize_shell_parsing_path, parse_app_exec_link_buffer,
+    extract_open_with_app_icon, extract_uwp_unplated_icon, normalize_shell_parsing_path,
+    parse_app_exec_link_buffer,
     parse_url_icon_location, parse_url_shortcut_fields, resolve_app_exec_alias,
     resolve_squirrel_wrapper_targets, select_best_mrt_logo_candidate,
 };

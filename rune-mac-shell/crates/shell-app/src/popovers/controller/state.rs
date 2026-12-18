@@ -128,8 +128,12 @@ impl PopoverController {
     pub(crate) fn set_allow_screenshots(&mut self, allow: bool, reduce_transparency: bool, runtime: Option<&crate::state::ShellRuntime>) {
         if self.allow_screenshots != allow {
             self.allow_screenshots = allow;
-            if self.hwnd != 0 && self.active_source.is_some() {
-                let _ = self.sync_floating_backdrop(reduce_transparency, runtime);
+            if self.hwnd != 0
+                && self.active_source.is_some()
+                && !self.sync_floating_backdrop(reduce_transparency, runtime)
+                && let Some(rt) = runtime
+            {
+                self.sync_reduce_transparency_backdrop(reduce_transparency, rt);
             }
         }
     }
@@ -287,6 +291,16 @@ impl PopoverController {
     /// Returns the monitor metrics associated with the currently open popover, if any.
     pub fn active_monitor_metrics(&self) -> Option<MonitorMetrics> {
         self.last_monitor_ctx.map(|c| c.monitor)
+    }
+
+    #[inline]
+    pub(crate) fn last_anchor(&self) -> Option<PopoverAnchor> {
+        self.last_anchor
+    }
+
+    #[inline]
+    pub(crate) fn last_monitor_ctx(&self) -> Option<PopoverMonitorContext> {
+        self.last_monitor_ctx
     }
 
     /// Returns the `HMONITOR` handle associated with the currently open popover, if any.

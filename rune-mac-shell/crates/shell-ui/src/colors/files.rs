@@ -52,6 +52,10 @@ pub struct FilesColors {
     pub grid_selected_border: Color,
     /// Grid card thumbnail well background.
     pub grid_thumb_bg: Color,
+    /// Mouse rubber-band marquee selection fill.
+    pub marquee_fill: Color,
+    /// Mouse rubber-band marquee selection border.
+    pub marquee_border: Color,
 
     /// Active pane indicator border in dual-pane mode.
     pub active_pane_border: Color,
@@ -119,6 +123,14 @@ pub struct FilesColors {
     pub transfer_error_fg: Color,
     /// Destructive action red tint.
     pub destructive_fg: Color,
+    /// Sidebar selected disk usage bar track fill.
+    pub disk_bar_track: Color,
+    /// Sidebar selected disk usage bar normal fill (< 80%).
+    pub disk_bar_fill_normal: Color,
+    /// Sidebar selected disk usage bar warning fill (80%..90%).
+    pub disk_bar_fill_warn: Color,
+    /// Sidebar selected disk usage bar critical fill (>= 90%).
+    pub disk_bar_fill_high: Color,
 
     /// File-type semantic icon tints.
     pub icon_folder: Color,
@@ -179,6 +191,8 @@ fn light_files_colors(reduce_transparency: bool) -> FilesColors {
         row_selected_inactive_bg: srgb_rgba(142, 142, 147, 0.24),
         grid_selected_border: srgb_rgba(0, 122, 255, 0.90),
         grid_thumb_bg: srgb_rgba(0, 0, 0, if reduce_transparency { 0.045 } else { 0.03 }),
+        marquee_fill: srgb_rgba(0, 122, 255, if reduce_transparency { 0.20 } else { 0.14 }),
+        marquee_border: srgb_rgba(0, 122, 255, 0.80),
 
         active_pane_border: srgb_rgba(0, 122, 255, 0.45),
         inactive_pane_border: srgb_rgba(0, 0, 0, 0.08),
@@ -240,6 +254,10 @@ fn light_files_colors(reduce_transparency: bool) -> FilesColors {
         transfer_track_bg: srgb_rgba(0, 0, 0, 0.09),
         transfer_error_fg: srgb_rgba(215, 38, 34, 1.0),
         destructive_fg: srgb_rgba(220, 38, 38, 1.0),
+        disk_bar_track: srgb_rgba(0, 0, 0, if reduce_transparency { 0.14 } else { 0.10 }),
+        disk_bar_fill_normal: srgb_rgba(0, 122, 255, 0.92),
+        disk_bar_fill_warn: srgb_rgba(245, 158, 11, 0.95),
+        disk_bar_fill_high: srgb_rgba(239, 68, 68, 0.95),
 
         icon_folder: srgb_rgba(28, 146, 244, 1.0),
         icon_archive: srgb_rgba(217, 119, 6, 1.0),
@@ -291,6 +309,8 @@ fn dark_files_colors(reduce_transparency: bool) -> FilesColors {
         row_selected_inactive_bg: srgb_rgba(255, 255, 255, 0.16),
         grid_selected_border: srgb_rgba(64, 156, 255, 0.95),
         grid_thumb_bg: srgb_rgba(255, 255, 255, if reduce_transparency { 0.07 } else { 0.05 }),
+        marquee_fill: srgb_rgba(10, 132, 255, if reduce_transparency { 0.28 } else { 0.22 }),
+        marquee_border: srgb_rgba(64, 156, 255, 0.88),
 
         active_pane_border: srgb_rgba(10, 132, 255, 0.55),
         inactive_pane_border: srgb_rgba(255, 255, 255, 0.09),
@@ -352,6 +372,10 @@ fn dark_files_colors(reduce_transparency: bool) -> FilesColors {
         transfer_track_bg: srgb_rgba(255, 255, 255, 0.14),
         transfer_error_fg: srgb_rgba(255, 86, 82, 1.0),
         destructive_fg: srgb_rgba(255, 69, 58, 1.0),
+        disk_bar_track: srgb_rgba(255, 255, 255, if reduce_transparency { 0.20 } else { 0.14 }),
+        disk_bar_fill_normal: srgb_rgba(10, 132, 255, 0.94),
+        disk_bar_fill_warn: srgb_rgba(255, 159, 10, 0.96),
+        disk_bar_fill_high: srgb_rgba(255, 69, 58, 0.96),
 
         icon_folder: srgb_rgba(74, 174, 255, 1.0),
         icon_archive: srgb_rgba(245, 158, 11, 1.0),

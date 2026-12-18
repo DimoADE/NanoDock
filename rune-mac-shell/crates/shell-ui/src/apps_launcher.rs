@@ -8,7 +8,7 @@
 use rune::{Cx, El, Key, KeyEvent, Spring, Tx, col, el};
 
 use crate::colors::{
-    FloatingElevation, GlassMaterialVariant, apply_floating_elevation_shadow, apply_glass_surface,
+    FloatingElevation, GlassMaterialVariant, apply_floating_elevation_shadow,
     apply_popover_dual_hairline_bezel_with_accessibility, fg_muted, fg_primary, fg_secondary,
     popover_card_border, popover_card_fill, popover_hover_fill, popover_separator,
 };
@@ -86,13 +86,19 @@ fn build_launcher_card(s: &AppsLauncherState, clipped_content: El, dark: bool, s
     let opacity_spring = motion_profile.opacity_spring(SPRING_PANEL_POP);
 
     let margin = s.shadow_margin_dip.max(0.0);
-    let mut card_shell = apply_glass_surface(
-        col()
-            .key(format!("apps-launcher-card-{}", s.open_generation))
-            .radius(APPS_LAUNCHER_CORNER_RADIUS_DIP),
+    let material = crate::surface_material::SurfaceMaterial::popover(
         GlassMaterialVariant::Regular,
+        s.surface_style,
         dark,
         s.reduce_transparency,
+    )
+    .with_dpi_scale(scale);
+    let is_liquid_glass = material.is_liquid_glass();
+    let mut card_shell = material.apply(
+        col()
+            .key(format!("apps-launcher-card-{}", s.open_generation))
+            .radius(APPS_LAUNCHER_CORNER_RADIUS_DIP)
+            .continuous_corners(),
     );
     card_shell = if margin > 0.0 {
         apply_floating_elevation_shadow(
@@ -104,22 +110,27 @@ fn build_launcher_card(s: &AppsLauncherState, clipped_content: El, dark: bool, s
         card_shell.w_full().h_full()
     };
 
-    apply_popover_dual_hairline_bezel_with_accessibility(
-        card_shell,
-        scale,
-        dark,
-        s.reduce_transparency,
-    )
-    .origin(0.5, 0.0)
-    .live_scale(s.enter_scale.smooth(scale_spring))
-    .live_opacity(s.enter_opacity.smooth(opacity_spring))
-    .on_mount(|state: &mut AppsLauncherState, _tx: &mut Tx| {
-        if state.is_open {
-            state.enter_scale.set(1.0);
-            state.enter_opacity.set(1.0);
-        }
-    })
-    .child(clipped_content)
+    let framed = if is_liquid_glass {
+        card_shell
+    } else {
+        apply_popover_dual_hairline_bezel_with_accessibility(
+            card_shell,
+            scale,
+            dark,
+            s.reduce_transparency,
+        )
+    };
+    framed
+        .origin(0.5, 0.0)
+        .live_scale(s.enter_scale.smooth(scale_spring))
+        .live_opacity(s.enter_opacity.smooth(opacity_spring))
+        .on_mount(|state: &mut AppsLauncherState, _tx: &mut Tx| {
+            if state.is_open {
+                state.enter_scale.set(1.0);
+                state.enter_opacity.set(1.0);
+            }
+        })
+        .child(clipped_content)
 }
 
 fn wrap_launcher_root(card: El, margin: f32) -> El {

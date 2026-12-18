@@ -23,6 +23,7 @@ pub enum ActivePopoverSource {
     DockSettings,
     AboutPc,
     TrayTooltip(String),
+    TraySafelyRemove,
     WidgetGallery,
     WidgetStackEditor(u64),
     WidgetInspector(u64),
@@ -73,6 +74,7 @@ impl ActivePopoverSource {
             | Self::DockRecycleBin
             | Self::DockSettings
             | Self::TrayTooltip(_)
+            | Self::TraySafelyRemove
             | Self::WidgetGallery
             | Self::WidgetStackEditor(_)
             | Self::WidgetInspector(_)

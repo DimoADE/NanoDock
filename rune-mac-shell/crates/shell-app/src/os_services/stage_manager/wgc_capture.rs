@@ -525,6 +525,13 @@ impl WgcCapturePool {
             }
         }
 
+        // Fast zero-stutter path: when the active window already has a warm 1:1 GPU frame
+        // from live WGC capture, reuse it directly instead of stalling the window and T4
+        // with a synchronous cross-process GDI PrintWindow call.
+        if entry.has_frame && entry.has_full_res && entry.full_res_srv.is_some() {
+            return true;
+        }
+
         if let Some(snap) = capture_window_bgra_with_max_width(hwnd, STAGE_FULL_RES_MAX_EDGE_PX)
             && snap.width > 0
             && snap.height > 0

@@ -128,6 +128,10 @@ impl PopoverController {
                 };
                 content
             }
+            ActivePopoverSource::TraySafelyRemove => {
+                super::super::safely_remove::kickoff_safely_remove_scan(None, runtime, self_arc);
+                return;
+            }
             ActivePopoverSource::TrayTooltip(_) => {
                 return;
             }

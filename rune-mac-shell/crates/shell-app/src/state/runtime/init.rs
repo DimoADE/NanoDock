@@ -451,6 +451,7 @@ impl ShellRuntime {
             volume_override: Mutex::new(VolumeOverrideTracker::default()),
             badge_seen: Mutex::new(boot.stores.badge_seen),
             latest_toasts: RwLock::new(Vec::new()),
+            latest_wpn_badges: RwLock::new(Vec::new()),
             dock_badges_enabled: AtomicBool::new(cfg.dock_badges_enabled),
             genie_enabled: AtomicBool::new(cfg.genie_enabled && cfg.preferences.animations),
             click_guards: DockClickGuardState::default(),

@@ -8,6 +8,7 @@ mod controller;
 mod ime;
 mod menu;
 mod notification_center;
+mod safely_remove;
 mod toast_banner;
 mod volume_hud;
 mod window_fan;
@@ -51,6 +52,10 @@ pub use menu::{
 };
 #[allow(unused_imports)]
 pub use notification_center::build_notification_center_state;
+#[allow(unused_imports)]
+pub use safely_remove::{
+    handle_safely_remove_action, kickoff_safely_remove_scan, open_or_toggle_safely_remove_popover,
+};
 #[allow(unused_imports)]
 pub use toast_banner::{
     ToastBannerController, allocate_tray_balloon_id, build_toast_banner_callbacks, build_toast_banner_input,

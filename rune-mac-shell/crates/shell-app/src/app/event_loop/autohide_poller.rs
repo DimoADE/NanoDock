@@ -324,13 +324,14 @@ fn tick_dock_and_overlay_surfaces(
         pending_mm_reconcile,
     } = flags;
 
-    tick_primary_menubar_fullscreen(
+    let mb_fs_armed = tick_primary_menubar_fullscreen(
         &mut state.mb_fs,
         PrimaryMenubarFsCtx {
             now_ms,
             mb_fs_exit_delay_ms: frame.mb_fs_exit_delay_ms,
             wake_dwell_ms: frame.wake_dwell_ms,
             cursor_opt: frame.cursor_opt,
+            mouse_button_down: frame.mouse_button_down,
             layout: &frame.layout,
             runtime: &svc.runtime,
             menubar_compositor: &svc.menubar_compositor,
@@ -360,8 +361,9 @@ fn tick_dock_and_overlay_surfaces(
     });
 
     let is_migrating = state.migration_ctrl.is_migrating();
-    let mb_fs_active =
-        state.mb_fs.machine.has_delayed_show() || state.mb_fs.machine.is_transitioning();
+    let mb_fs_active = mb_fs_armed
+        || state.mb_fs.machine.has_delayed_show()
+        || state.mb_fs.machine.is_transitioning();
     let dock_res = tick_dock_fullscreen_and_autohide(
         &mut state.dock_state,
         &DockAutohideTickCtx {
@@ -403,6 +405,7 @@ fn tick_dock_and_overlay_surfaces(
         mb_fs_exit_delay_ms: frame.mb_fs_exit_delay_ms,
         wake_dwell_ms: frame.wake_dwell_ms,
         cursor_opt: frame.cursor_opt,
+        mouse_button_down: frame.mouse_button_down,
         runtime: &svc.runtime,
         secondary_menubar_host: &svc.secondary_menubar_host,
     });

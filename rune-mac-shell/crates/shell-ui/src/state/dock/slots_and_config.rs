@@ -498,6 +498,24 @@ impl DockState {
         changed
     }
 
+    /// Updates `unread_count` badges by stable `app_id` rather than positional slot index so
+    /// leaving tombstones, separators, or minimized previews never shift or clear app badges.
+    pub fn sync_unread_counts_by_app_id(&mut self, counts: &[(String, u32)]) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            let next_count = counts
+                .iter()
+                .find(|(id, _)| id == &item.app_id || id.eq_ignore_ascii_case(&item.app_id))
+                .map(|(_, c)| *c)
+                .unwrap_or(0);
+            if item.unread_count != next_count {
+                item.unread_count = next_count;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Stores the active physical DPI scale factor metadata (`> 0.0`). Dock geometry remains
     /// pure unrounded `f32` subpixel coordinates across all DPI scales.
     pub fn set_pixel_scale(&mut self, scale: f32) {

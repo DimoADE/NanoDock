@@ -23,6 +23,9 @@ use super::notification::{
     compute_notification_center_list_height_dip,
 };
 use super::notification_widgets::compute_nc_accessory_section_height_dip;
+use super::safely_remove::{
+    SAFELY_REMOVE_POPOVER_WIDTH_DIP, compute_safely_remove_popover_height_dip,
+};
 use super::stack_editor::stack_editor_size_dip;
 use super::widget_gallery::{WIDGET_GALLERY_HEIGHT_DIP, WIDGET_GALLERY_WIDTH_DIP};
 use super::widget_inspector::{WIDGET_INSPECTOR_HEIGHT_DIP, WIDGET_INSPECTOR_WIDTH_DIP};
@@ -252,6 +255,10 @@ pub fn compute_popover_size_dip(content: &PopoverContent) -> (f32, f32) {
             compute_battery_popover_height_dip(b),
         ),
         PopoverContent::Ime(ime) => (IME_POPOVER_WIDTH_DIP, compute_ime_popover_height_dip(ime)),
+        PopoverContent::SafelyRemove(sr) => (
+            SAFELY_REMOVE_POPOVER_WIDTH_DIP,
+            compute_safely_remove_popover_height_dip(sr),
+        ),
         PopoverContent::AboutPc(_) => (ABOUT_PC_WIDTH_DIP, ABOUT_PC_HEIGHT_DIP),
         PopoverContent::Tooltip(label) => {
             let width = (estimate_text_width_dip(label, 12.0) + 22.0)

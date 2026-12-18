@@ -10,6 +10,7 @@ use crate::tokens::{
 use super::super::battery::BatteryPopoverState;
 use super::super::ime::ImePopoverState;
 use super::super::notification::NotificationCenterState;
+use super::super::safely_remove::SafelyRemoveState;
 use super::super::stack_editor::{StackEditorAction, StackEditorState};
 use super::super::widget_gallery::WidgetGalleryState;
 use super::super::widget_inspector::WidgetDevInspectorState;
@@ -164,6 +165,8 @@ pub enum PopoverContent {
     Battery(BatteryPopoverState),
     /// MenuBar Input Method (IME) switcher & CJK mode control floating sheet.
     Ime(ImePopoverState),
+    /// NanoDock-styled Safely Remove Hardware & Eject Media tray popover.
+    SafelyRemove(SafelyRemoveState),
     AboutPc(AboutPcState),
     /// Lightweight macOS-style floating tooltip bubble (e.g. MenuBar system tray hover tooltip).
     Tooltip(String),
@@ -226,6 +229,7 @@ pub fn popover_corner_radius_dip(content: &PopoverContent) -> f32 {
         | PopoverContent::Ime(_) => crate::tokens::CC_PANEL_RADIUS_DIP,
         PopoverContent::NotificationCenter(_)
         | PopoverContent::Battery(_)
+        | PopoverContent::SafelyRemove(_)
         | PopoverContent::AboutPc(_)
         | PopoverContent::WidgetGallery(_)
         | PopoverContent::StackEditor(_)

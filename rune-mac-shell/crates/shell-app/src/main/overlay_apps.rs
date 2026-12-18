@@ -192,6 +192,7 @@ pub(super) fn build_secondary_overlay_apps(
         is_headless,
         initial_locale,
         apps_launcher_initial_size_dip,
+        hosts,
     );
     let (volume_hud_app, volume_hud_handle, volume_hud_controller, volume_hud_visible) =
         build_volume_hud_app_and_controller(is_headless, initial_locale, hosts);
@@ -300,6 +301,7 @@ fn build_apps_launcher_app(
     is_headless: bool,
     initial_locale: UiLocale,
     initial_size_dip: (f32, f32),
+    hosts: &ShellHostBundle,
 ) -> (App<AppsLauncherState>, AppHandle<AppsLauncherState>) {
     // Dock Apps Launcher window (lazily created on first open and kept warm while hidden for
     // near-zero reopen latency). Initialized at fullscreen display size in ClassicFullscreen mode
@@ -313,8 +315,13 @@ fn build_apps_launcher_app(
             shell_ui::apps_launcher_classic::launcher_view,
         )
     };
+    let mut optics = macos_optical::OpticalCompositor::new();
+    let surface = (!is_headless).then(rune::NativeSurface::new);
+    if let Some(surface) = &surface {
+        optics = optics.with_lens_surface(surface.clone());
+    }
     let apps_launcher_app = App::new(apps_launcher_spec)
-        .compositor(macos_optical::OpticalCompositor::new())
+        .compositor(optics)
         .frame_latency(1)
         .init(move || {
             let mut st = AppsLauncherState::new(AppsLauncherCallbacks::default());
@@ -325,6 +332,16 @@ fn build_apps_launcher_app(
             st
         });
     let apps_launcher_handle = apps_launcher_app.handle();
+    if let Some(surface) = surface
+        && let Ok(mut controller) = hosts.apps_launcher_controller.lock()
+    {
+        let wake = apps_launcher_handle.clone();
+        controller.capture =
+            crate::os_services::live_window_capture::dock::worker::BackdropCapture::start(
+                surface,
+                move || wake.wake(),
+            );
+    }
     (apps_launcher_app, apps_launcher_handle)
 }
 

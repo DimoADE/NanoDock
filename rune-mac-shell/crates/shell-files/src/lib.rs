@@ -14,8 +14,9 @@ pub use fs_listing::IndexSearchProvider;
 pub use model::{
     ArchivePreviewEntry, ArchiveUri, BatchRenameItem, BatchRenameRule, BrowseLocation,
     ConflictPolicy, DirSnapshot, FileEntry, FileKind, FilterSpec, KnownFolderInfo,
-    KnownFolderKind, OpenWithApp, PreviewContent, ShelfItem, ShellMenuItem, SortColumn, SortOrder,
-    SortSpec, TerminalKind, TransferKind, TransferProgress, UndoRecord, VolumeInfo, VolumeKind,
+    KnownFolderKind, NETWORK_LOCATION_URI, OpenWithApp, PreviewContent, ShelfItem, ShellMenuItem,
+    SortColumn, SortOrder, SortSpec, TerminalKind, TransferKind, TransferProgress, UndoRecord,
+    VolumeInfo, VolumeKind,
 };
 pub use ops::{CancelToken, UndoStack};
 pub use preview::{
@@ -24,4 +25,6 @@ pub use preview::{
 pub use service::{FilesEngine, FilesEvent, FilesWakeCallback};
 pub use shelf::{DropShelf, ShelfTransferPlan};
 pub use watcher::DebouncedDirWatcher;
-pub use win_shell::StaShellWorker;
+pub use win_shell::{
+    StaShellWorker, is_unc_server_root, parent_browse_location, unc_server_name,
+};

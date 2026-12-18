@@ -273,3 +273,45 @@ pub(super) static CC_STAGE_MANAGER_ICON: Icon = Icon {
     view: 24.0,
     body: r#"<rect x="8.5" y="4.5" width="12.5" height="15" rx="2.4" fill="currentColor"/><rect x="3" y="5.5" width="3.5" height="3.2" rx="0.9" fill="currentColor" opacity="0.88"/><rect x="3" y="10.4" width="3.5" height="3.2" rx="0.9" fill="currentColor" opacity="0.72"/><rect x="3" y="15.3" width="3.5" height="3.2" rx="0.9" fill="currentColor" opacity="0.56"/>"#,
 };
+
+/// Crisp `16×16` macOS eject symbol (`⏏`: triangle over bar).
+pub(super) static EJECT_GLYPH_ICON: Icon = Icon {
+    name: "safely-remove-eject",
+    view: 16.0,
+    body: r#"<path d="M8 3.2L13 9.4H3L8 3.2z" fill="currentColor"/><rect x="3" y="11.2" width="10" height="1.9" rx="0.85" fill="currentColor"/>"#,
+};
+
+/// Crisp `24×24` USB flash drive icon for removable storage rows.
+pub(super) static USB_DRIVE_ICON: Icon = Icon {
+    name: "safely-remove-usb-drive",
+    view: 24.0,
+    body: r#"<rect x="7" y="3.2" width="10" height="5.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M10 5.4v1.2M14 5.4v1.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><rect x="5.5" y="8.4" width="13" height="12.4" rx="2.6" fill="currentColor" opacity="0.22"/><rect x="5.5" y="8.4" width="13" height="12.4" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+};
+
+/// Crisp `24×24` optical disc icon for CD/DVD/virtual CD-ROM drives.
+pub(super) static OPTICAL_DISC_ICON: Icon = Icon {
+    name: "safely-remove-optical-disc",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="8.8" fill="currentColor" opacity="0.16"/><circle cx="12" cy="12" r="8.8" fill="none" stroke="currentColor" stroke-width="1.75"/><circle cx="12" cy="12" r="2.7" fill="none" stroke="currentColor" stroke-width="1.75"/>"#,
+};
+
+/// Crisp `24×24` external disk enclosure icon.
+pub(super) static EXTERNAL_DISK_ICON: Icon = Icon {
+    name: "safely-remove-external-disk",
+    view: 24.0,
+    body: r#"<rect x="3.5" y="6.2" width="17" height="11.6" rx="2.8" fill="currentColor" opacity="0.18"/><rect x="3.5" y="6.2" width="17" height="11.6" rx="2.8" fill="none" stroke="currentColor" stroke-width="1.75"/><circle cx="16.5" cy="12" r="1.35" fill="currentColor"/><path d="M6.8 12h5.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+};
+
+/// Crisp `24×24` generic USB peripheral emblem.
+pub(super) static USB_DEVICE_ICON: Icon = Icon {
+    name: "safely-remove-usb-device",
+    view: 24.0,
+    body: r#"<path d="M12 4v14.2M12 4l-2.4 2.8h4.8L12 4z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M12 14.5l-4.5-2.6V9.2M12 12.2l4.5-2.4V8" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><circle cx="7.5" cy="8.2" r="1.5" fill="currentColor"/><rect x="15.2" y="6.2" width="2.6" height="2.6" rx="0.6" fill="currentColor"/><circle cx="12" cy="19.2" r="2.1" fill="currentColor"/>"#,
+};
+
+/// Crisp `16×16` circular refresh arrow for re-scanning removable hardware.
+pub(super) static REFRESH_ARROWS_ICON: Icon = Icon {
+    name: "safely-remove-refresh",
+    view: 16.0,
+    body: r#"<path d="M13 8a5 5 0 1 1-1.4-3.5L13 6" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><path d="M13 3.2V6h-2.8" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

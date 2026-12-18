@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE};
+use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, HANDLE};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::{
@@ -51,8 +51,22 @@ pub fn has_file_association(path: &Path) -> bool {
         || ext.eq_ignore_ascii_case("url")
         || ext.eq_ignore_ascii_case("bat")
         || ext.eq_ignore_ascii_case("cmd")
+        || ext.eq_ignore_ascii_case("com")
         || ext.eq_ignore_ascii_case("msi")
+        || ext.eq_ignore_ascii_case("msix")
+        || ext.eq_ignore_ascii_case("appx")
         || ext.eq_ignore_ascii_case("appref-ms")
+        || ext.eq_ignore_ascii_case("msc")
+        || ext.eq_ignore_ascii_case("cpl")
+        || ext.eq_ignore_ascii_case("vbs")
+        || ext.eq_ignore_ascii_case("vbe")
+        || ext.eq_ignore_ascii_case("wsf")
+        || ext.eq_ignore_ascii_case("wsh")
+        || ext.eq_ignore_ascii_case("ps1")
+        || ext.eq_ignore_ascii_case("hta")
+        || ext.eq_ignore_ascii_case("chm")
+        || ext.eq_ignore_ascii_case("jar")
+        || ext.eq_ignore_ascii_case("scr")
     {
         return true;
     }
@@ -152,7 +166,30 @@ pub fn open_path_safely_with_result(path: &Path) -> Result<LaunchResult> {
             "open_path_safely path cannot be empty".into(),
         ));
     }
-    shell_execute_with_result(None, trimmed, None)
+    match shell_execute_with_result(None, trimmed, None) {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            if trimmed
+                .get(..17)
+                .is_some_and(|p| p.eq_ignore_ascii_case("shell:appsfolder\\"))
+            {
+                return shell_execute_with_result(None, "explorer.exe", Some(trimmed));
+            }
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                && let Some(target) = crate::resolve_shortcut_target_path(path)
+                && target.exists()
+            {
+                let target_str = target.to_string_lossy();
+                if let Ok(res) = shell_execute_with_result(None, target_str.trim(), None) {
+                    return Ok(res);
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 fn shell_execute(file: &str, params: Option<&str>) -> Result<()> {
@@ -221,8 +258,24 @@ fn shell_execute_with_verb(
             return Err(ShellWin32Error::win32("ShellExecuteExW", err));
         }
         sei.lpVerb = w!("open");
-        unsafe { ShellExecuteExW(&mut sei) }
-            .map_err(|e| ShellWin32Error::win32("ShellExecuteExW", e))?;
+        if let Err(open_err) = unsafe { ShellExecuteExW(&mut sei) } {
+            let _ = OwnedHandle::from_raw(sei.hProcess);
+            sei.hProcess = HANDLE::default();
+            if err.code() == ERROR_ELEVATION_REQUIRED.to_hresult()
+                || open_err.code() == ERROR_ELEVATION_REQUIRED.to_hresult()
+            {
+                sei.lpVerb = w!("runas");
+                if let Err(runas_err) = unsafe { ShellExecuteExW(&mut sei) } {
+                    let _ = OwnedHandle::from_raw(sei.hProcess);
+                    if runas_err.code() == ERROR_CANCELLED.to_hresult() {
+                        return Ok(LaunchResult::default());
+                    }
+                    return Err(ShellWin32Error::win32("ShellExecuteExW(runas)", runas_err));
+                }
+            } else {
+                return Err(ShellWin32Error::win32("ShellExecuteExW", open_err));
+            }
+        }
     }
     let pid = extract_process_id_and_close(sei.hProcess);
     Ok(LaunchResult { pid })

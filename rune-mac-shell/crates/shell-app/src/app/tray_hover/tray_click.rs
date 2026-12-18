@@ -54,9 +54,6 @@ fn handle_tray_click_event(
     let ctx = monitor_ctx_provider();
     runtime.set_active_focus_monitor(ctx.monitor_id);
     hard_hide_tray_tooltip_bubble(runtime, popovers);
-    if let Ok(mut ctrl) = popovers.lock() {
-        ctrl.close(runtime);
-    }
     runtime.broadcast_to_all_menubars_if(|state| {
         let _ = state.on_tray_mouse_button_down();
         false
@@ -71,6 +68,9 @@ fn handle_tray_click_event(
         guard.iter().find(|t| t.id == tray_id).cloned()
     };
     let Some(entry) = entry_opt else {
+        if let Ok(mut ctrl) = popovers.lock() {
+            ctrl.close(runtime);
+        }
         return;
     };
 
@@ -96,6 +96,26 @@ fn handle_tray_click_event(
             )
         }
     });
+
+    // Replace Windows' legacy `#32768` Safely Remove Hardware menu with NanoDock's native glass popover.
+    if shell_win32::is_safely_remove_hardware_tray_entry(&entry) {
+        let icon_center_x_px = stored_rect
+            .map(|r| (r.left + r.right) as f32 * 0.5)
+            .unwrap_or(click_pt_phys.0 as f32);
+        let icon_center_x_dip =
+            (icon_center_x_px - layout.menubar_pos_px.0 as f32) / ctx.dpi_scale().max(0.5);
+        crate::popovers::open_or_toggle_safely_remove_popover(
+            icon_center_x_dip,
+            ctx,
+            runtime,
+            popovers,
+        );
+        return;
+    }
+
+    if let Ok(mut ctrl) = popovers.lock() {
+        ctrl.close(runtime);
+    }
     // Tray callback protocol (WM_CONTEXTMENU / NOTIFYICON_VERSION_4 wParam) requires
     // PHYSICAL screen pixels: icon center x, icon bottom inset 2 px — never DIP.
     let anchor_pt_phys = stored_rect

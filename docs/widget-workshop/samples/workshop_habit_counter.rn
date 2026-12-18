@@ -1,0 +1,88 @@
+pub fn manifest() {
+    #{
+        id: "workshop_habit_counter",
+        name: "习惯打卡计数器",
+        description: "点击 +1 / 重置记录每日喝水、提交代码或专注次数，数据本地持久化。",
+        author: "NanoDock Community",
+        category: "productivity",
+        icon: "checkmark.circle",
+        accent_rgb: [10, 132, 255],
+        sizes: ["small", "medium", "acc_rect"],
+        permissions: ["storage.kv"],
+        allow_domains: [],
+        default_refresh_secs: 600,
+    }
+}
+
+fn read_count() {
+    match ::host::storage::get_str("count") {
+        Some(raw) => {
+            let acc = 0;
+            for ch in raw.chars() {
+                if ch >= '0' && ch <= '9' {
+                    let d = match ch {
+                        '0' => 0, '1' => 1, '2' => 2, '3' => 3, '4' => 4,
+                        '5' => 5, '6' => 6, '7' => 7, '8' => 8, _ => 9,
+                    };
+                    acc = acc * 10 + d;
+                }
+            }
+            acc
+        }
+        None => 0,
+    }
+}
+
+pub fn on_action(slot_id, _ctx) {
+    let cur = read_count();
+    if slot_id == "inc" {
+        let next = cur + 1;
+        ::host::storage::set_str("count", `${next}`);
+    } else if slot_id == "reset" {
+        ::host::storage::set_str("count", "0");
+    }
+}
+
+pub fn render(ctx) {
+    let count = read_count();
+    let goal = 8;
+    let progress = if count >= goal { 1.0 } else { (count as f64) / (goal as f64) };
+    let title = ::host::i18n::tr("习惯打卡计数器", "習慣打卡計數器", "Habit Counter");
+    let sub = ::host::i18n::tr(`今日目标 ${count}/${goal}`, `今日目標 ${count}/${goal}`, `Goal ${count}/${goal}`);
+
+    if ctx.size == "acc_rect" {
+        let root = ::ui::row("acc", 8.0, 6.0, "center", [
+            ::ui::ring("ring", progress, 28.0, "accent", #{ thickness: 3.5 }),
+            ::ui::col("txt", 2.0, 0.0, "start", [
+                ::ui::text("t", title, "display", 12.0, "primary"),
+                ::ui::text("v", `${count} / ${goal}`, "mono", 11.0, "secondary"),
+            ]),
+        ]);
+        return ::ui::tree(::ui::glass_bg(), 600, 0.5, root);
+    }
+
+    let actions = ::ui::row("btns", 8.0, 0.0, "center", [
+        ::ui::button("inc_btn", "+1", "inc", "accent", "plus"),
+        ::ui::button("rst_btn", ::host::i18n::tr("重置", "重設", "Reset"), "reset", "secondary", "arrow.clockwise"),
+    ]);
+
+    let root = ::ui::col("root", 8.0, 14.0, "start", [
+        ::ui::row("head", 6.0, 0.0, "center", [
+            ::ui::icon("ico", "checkmark.circle", 15.0, "accent"),
+            ::ui::text("title", title, "display", 13.0, "primary"),
+            ::ui::spacer("sp", 4.0),
+            ::ui::badge("b", `${count}`, None, "accent"),
+        ]),
+        ::ui::row("body", 12.0, 0.0, "center", [
+            ::ui::ring("ring", progress, 52.0, "accent", #{ thickness: 5.5, label: `${count}` }),
+            ::ui::col("meta", 4.0, 0.0, "start", [
+                ::ui::text("num", `${count}`, "display", 26.0, "primary"),
+                ::ui::text("sub", sub, "body", 11.5, "secondary"),
+            ]),
+        ]),
+        ::ui::spacer("sp2", 2.0),
+        actions,
+    ]);
+
+    ::ui::tree(::ui::gradient([24, 92, 186], [42, 168, 224], 138.0), 600, 0.72, root)
+}

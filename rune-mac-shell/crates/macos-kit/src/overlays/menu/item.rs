@@ -1,6 +1,9 @@
 //! [`MacMenuItem`] row builder and dual hover / keycap shortcut rendering.
 
-use rune::{Anim, Color, El, Icon, Spring, TextStyle, Transition, Tx, el, icon, row, spacer, text};
+use rune::{
+    Anim, Color, El, Icon, Pixels, Spring, SurfaceFit, TextStyle, Transition, Tx, el, icon, row,
+    spacer, text,
+};
 
 use crate::icons::MacIcon;
 use crate::theme::{ControlState, MacTheme};
@@ -67,11 +70,19 @@ pub(super) struct MenuItemBuildCtx<'a> {
 /// Official macOS 27 `Hover + Key` solid blue highlight (`483:7525`, `T3-P0-09`).
 pub const MENU_HOVER_KEY_BLUE_HEX: u32 = 0x0069F9;
 
+struct MenuItemAlt {
+    id: String,
+    label: String,
+    shortcut: Option<String>,
+    destructive: Option<bool>,
+}
+
 /// Interactive or fixed-position disabled row inside [`super::MacMenu`].
 pub struct MacMenuItem {
     pub(super) id: String,
     label: String,
     icon: Option<&'static Icon>,
+    icon_pixels: Option<Box<Pixels>>,
     pub(super) checkable: bool,
     pub(super) checked: bool,
     pub(super) mixed: bool,
@@ -81,10 +92,7 @@ pub struct MacMenuItem {
     destructive: bool,
     enabled: bool,
     key_selected: bool,
-    alt_id: Option<String>,
-    alt_label: Option<String>,
-    alt_shortcut: Option<String>,
-    alt_destructive: Option<bool>,
+    alt: Option<Box<MenuItemAlt>>,
     state: ControlState,
     on_select: Option<Box<dyn FnOnce(El) -> El>>,
     on_hover_change: Option<Box<dyn FnOnce(El) -> El>>,
@@ -97,6 +105,7 @@ impl MacMenuItem {
             id: id.into(),
             label: label.into(),
             icon: None,
+            icon_pixels: None,
             checkable: false,
             checked: false,
             mixed: false,
@@ -106,10 +115,7 @@ impl MacMenuItem {
             destructive: false,
             enabled: true,
             key_selected: false,
-            alt_id: None,
-            alt_label: None,
-            alt_shortcut: None,
-            alt_destructive: None,
+            alt: None,
             state: ControlState::Rest,
             on_select: None,
             on_hover_change: None,
@@ -118,6 +124,14 @@ impl MacMenuItem {
 
     pub fn icon(mut self, glyph: &'static Icon) -> Self {
         self.icon = Some(glyph);
+        self.icon_pixels = None;
+        self
+    }
+
+    /// Attaches a full-color RGBA bitmap icon (e.g. an associated application icon in "Open With").
+    pub fn icon_pixels(mut self, pixels: Pixels) -> Self {
+        self.icon_pixels = Some(Box::new(pixels));
+        self.icon = None;
         self
     }
 
@@ -183,18 +197,42 @@ impl MacMenuItem {
 
     /// Configures an `Option/Alt` alternate `(id, label)` displayed when `option_alt_held` is true.
     pub fn alt(mut self, alt_id: impl Into<String>, alt_label: impl Into<String>) -> Self {
-        self.alt_id = Some(alt_id.into());
-        self.alt_label = Some(alt_label.into());
+        let entry = self.alt.get_or_insert_with(|| {
+            Box::new(MenuItemAlt {
+                id: String::new(),
+                label: String::new(),
+                shortcut: None,
+                destructive: None,
+            })
+        });
+        entry.id = alt_id.into();
+        entry.label = alt_label.into();
         self
     }
 
     pub fn alt_shortcut(mut self, shortcut: impl Into<String>) -> Self {
-        self.alt_shortcut = Some(shortcut.into());
+        let entry = self.alt.get_or_insert_with(|| {
+            Box::new(MenuItemAlt {
+                id: self.id.clone(),
+                label: self.label.clone(),
+                shortcut: None,
+                destructive: None,
+            })
+        });
+        entry.shortcut = Some(shortcut.into());
         self
     }
 
     pub fn alt_destructive(mut self, destructive: bool) -> Self {
-        self.alt_destructive = Some(destructive);
+        let entry = self.alt.get_or_insert_with(|| {
+            Box::new(MenuItemAlt {
+                id: self.id.clone(),
+                label: self.label.clone(),
+                shortcut: None,
+                destructive: None,
+            })
+        });
+        entry.destructive = Some(destructive);
         self
     }
 
@@ -232,7 +270,11 @@ impl MacMenuItem {
     #[inline]
     pub fn effective_id(&self, option_alt_held: bool) -> &str {
         if option_alt_held {
-            self.alt_id.as_deref().unwrap_or(&self.id)
+            self.alt
+                .as_deref()
+                .map(|a| a.id.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.id)
         } else {
             &self.id
         }
@@ -241,7 +283,11 @@ impl MacMenuItem {
     #[inline]
     pub fn effective_label(&self, option_alt_held: bool) -> &str {
         if option_alt_held {
-            self.alt_label.as_deref().unwrap_or(&self.label)
+            self.alt
+                .as_deref()
+                .map(|a| a.label.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.label)
         } else {
             &self.label
         }
@@ -250,7 +296,10 @@ impl MacMenuItem {
     #[inline]
     pub fn effective_shortcut(&self, option_alt_held: bool) -> Option<&str> {
         if option_alt_held {
-            self.alt_shortcut.as_deref().or(self.shortcut.as_deref())
+            self.alt
+                .as_deref()
+                .and_then(|a| a.shortcut.as_deref())
+                .or(self.shortcut.as_deref())
         } else {
             self.shortcut.as_deref()
         }
@@ -259,7 +308,10 @@ impl MacMenuItem {
     #[inline]
     pub fn effective_destructive(&self, option_alt_held: bool) -> bool {
         if option_alt_held {
-            self.alt_destructive.unwrap_or(self.destructive)
+            self.alt
+                .as_deref()
+                .and_then(|a| a.destructive)
+                .unwrap_or(self.destructive)
         } else {
             self.destructive
         }
@@ -394,6 +446,7 @@ impl MacMenuItem {
             mixed: self.mixed,
             checked: self.checked,
             icon: self.icon,
+            icon_pixels: self.icon_pixels.as_deref(),
             eff_label: &eff_label,
             eff_shortcut: eff_shortcut.as_deref(),
             has_submenu: self.has_submenu,
@@ -459,6 +512,7 @@ struct MenuRowCellCfg<'a> {
     mixed: bool,
     checked: bool,
     icon: Option<&'static Icon>,
+    icon_pixels: Option<&'a Pixels>,
     eff_label: &'a str,
     eff_shortcut: Option<&'a str>,
     has_submenu: bool,
@@ -483,7 +537,23 @@ fn build_menu_row_cells(
             with_keys,
         ));
     }
-    if let Some(glyph) = cfg.icon {
+    if let Some(px) = cfg.icon_pixels {
+        let icon_dim = cfg.sym_font_sz.clamp(15.0, 18.0);
+        let mut inline_icon = el()
+            .size(cfg.sym_w.max(icon_dim), cfg.row_h)
+            .center()
+            .child(
+                el().size(icon_dim, icon_dim)
+                    .radius(3.5)
+                    .clip_rounded(3.5)
+                    .pixels_fit(px, SurfaceFit::Fit),
+            )
+            .a11y_hidden();
+        if with_keys {
+            inline_icon = inline_icon.key(format!("mac-menu-item-icon-{}", cfg.safe_key));
+        }
+        cells.push(inline_icon);
+    } else if let Some(glyph) = cfg.icon {
         let mut inline_icon = el()
             .size(cfg.sym_w.max(cfg.sym_font_sz), cfg.row_h)
             .center()

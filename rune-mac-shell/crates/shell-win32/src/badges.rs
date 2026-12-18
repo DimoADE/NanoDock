@@ -134,36 +134,30 @@ fn parse_enclosed_count(segment: &str, close: char) -> Option<u32> {
 }
 
 /// Extracts an unread notification badge count from a window title (`(3) Slack`, `微信 (12)`,
-/// `WhatsApp (99+)`, `[4] Mail`). Ignores year-like 4-digit numbers (`1900..=2099`) and zero.
+/// `微信（12）`, `WhatsApp (99+)`, `[4] Mail`, `【5】飞书`). Ignores years (`1900..=2099`) and zero.
 pub fn parse_unread_count_from_title(title: &str) -> u32 {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return 0;
     }
-    if let Some(after_open) = trimmed.strip_prefix('(')
-        && let Some(n) = parse_enclosed_count(after_open, ')')
-    {
-        return n;
-    }
-    if let Some(after_open) = trimmed.strip_prefix('[')
-        && let Some(n) = parse_enclosed_count(after_open, ']')
-    {
-        return n;
-    }
-    if let Some((before_close, _)) = trimmed.rsplit_once(')')
-        && let Some((_, inner)) = before_close.rsplit_once('(')
-    {
-        let reconstituted = format!("{inner})");
-        if let Some(n) = parse_enclosed_count(&reconstituted, ')') {
+    const PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('（', '）'), ('【', '】')];
+    for (open, close) in PAIRS {
+        if let Some(after_open) = trimmed.strip_prefix(open)
+            && let Some(n) = parse_enclosed_count(after_open, close)
+        {
             return n;
         }
     }
-    if let Some((before_close, _)) = trimmed.rsplit_once(']')
-        && let Some((_, inner)) = before_close.rsplit_once('[')
-    {
-        let reconstituted = format!("{inner}]");
-        if let Some(n) = parse_enclosed_count(&reconstituted, ']') {
-            return n;
+    for (open, close) in PAIRS {
+        if let Some((before_close, _)) = trimmed.rsplit_once(close)
+            && let Some((_, inner)) = before_close.rsplit_once(open)
+        {
+            let mut reconstituted = String::with_capacity(inner.len() + close.len_utf8());
+            reconstituted.push_str(inner);
+            reconstituted.push(close);
+            if let Some(n) = parse_enclosed_count(&reconstituted, close) {
+                return n;
+            }
         }
     }
     0
@@ -876,66 +870,49 @@ impl BadgeSeenStore {
     }
 
     /// Counts unseen Action Center toasts matching `app_id` (and/or optional `exe_stem`).
-    pub fn count_unseen_for_app(
-        &self,
-        app_id: &str,
-        exe_stem: Option<&str>,
-        toasts: &[ActionCenterToast],
-    ) -> u32 {
-        if toasts.is_empty() {
-            return 0;
-        }
-        let norm_id = app_id.trim().to_ascii_lowercase();
-        let cutoff_id = self.seen_at(&norm_id);
-        let stem_lower = exe_stem
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s.len() >= 3);
-        let cutoff = match &stem_lower {
-            Some(st) => cutoff_id.max(self.seen_at(st)),
-            None => cutoff_id,
-        };
-        let pkg_prefix = norm_id
-            .split_once('!')
-            .map(|(pkg, _)| pkg)
-            .filter(|pkg| !pkg.is_empty());
-
-        let mut count: u32 = 0;
-        for t in toasts {
-            if t.arrival_time <= cutoff {
-                continue;
-            }
-            let tid = t.app_id.trim().to_ascii_lowercase();
-            let matched = tid == norm_id
-                || pkg_prefix.is_some_and(|pkg| tid.starts_with(pkg))
-                || stem_lower.as_deref().is_some_and(|st| {
-                    tid == st
-                        || tid.ends_with(&format!("\\{st}.exe"))
-                        || tid.ends_with(&format!("\\{st}"))
-                });
-            if matched {
-                count = count.saturating_add(1);
-            }
-        }
-        count.min(999)
+    pub fn count_unseen_for_app(&self, app_id: &str, exe_stem: Option<&str>, toasts: &[ActionCenterToast]) -> u32 {
+        if toasts.is_empty() { return 0; }
+        let norm_id = strip_badge_app_prefix(app_id);
+        let stem_lower = exe_stem.map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() >= 2);
+        let cutoff = self.seen_at(app_id).max(self.seen_at(&norm_id))
+            .max(stem_lower.as_deref().map_or(0, |st| self.seen_at(st)));
+        toasts.iter()
+            .filter(|t| t.arrival_time > cutoff && notification_app_id_matches_dock(&t.app_id, app_id, stem_lower.as_deref()))
+            .count().min(999) as u32
     }
 }
 
-/// Computes the combined unread badge count for a Dock app from both its live window titles
-/// and unseen Action Center toasts.
-pub fn compute_unread_badge_count(
-    window_titles: &[&str],
-    app_id: &str,
-    exe_stem: Option<&str>,
-    toasts: &[ActionCenterToast],
-    seen: &BadgeSeenStore,
-) -> u32 {
-    let title_max = window_titles
-        .iter()
-        .map(|t| parse_unread_count_from_title(t))
-        .max()
-        .unwrap_or(0);
-    let toast_cnt = seen.count_unseen_for_app(app_id, exe_stem, toasts);
-    title_max.max(toast_cnt).min(999)
+fn strip_badge_app_prefix(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    for p in ["shell:appsfolder\\", "uwp:", "aumid:", "tray:"] {
+        if let Some(rest) = lower.strip_prefix(p) { return rest.trim().to_string(); }
+    }
+    lower
+}
+
+fn stem_matches_notification_id(tid: &str, stem: &str) -> bool {
+    let no_exe = tid.strip_suffix(".exe").unwrap_or(tid);
+    no_exe == stem || no_exe.split(['.', '\\', '/', ':', '!', '_', '-', ' ']).any(|tok| tok == stem)
+}
+
+/// Returns `true` when a Windows notification/badge `PrimaryId` (`notif_app_id`, including UWP
+/// AUMIDs, Electron/Squirrel IDs, `tray:<exe>`, or exe paths) belongs to a Dock app entry.
+pub fn notification_app_id_matches_dock(notif_app_id: &str, dock_app_id: &str, exe_stem: Option<&str>) -> bool {
+    let tid = strip_badge_app_prefix(notif_app_id);
+    if tid.is_empty() { return false; }
+    let norm_id = strip_badge_app_prefix(dock_app_id);
+    if !norm_id.is_empty() && tid == norm_id { return true; }
+    if let Some((pkg, _)) = norm_id.split_once('!') && !pkg.is_empty() && tid.starts_with(pkg) { return true; }
+    let Some(st) = exe_stem.map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() >= 2) else { return false; };
+    stem_matches_notification_id(&tid, &st)
+        || (st == "weixin" && stem_matches_notification_id(&tid, "wechat"))
+        || (st == "wechat" && stem_matches_notification_id(&tid, "weixin"))
+}
+
+/// Computes the combined unread badge count for a Dock app from live window titles and unseen toasts.
+pub fn compute_unread_badge_count(window_titles: &[&str], app_id: &str, exe_stem: Option<&str>, toasts: &[ActionCenterToast], seen: &BadgeSeenStore) -> u32 {
+    let title_max = window_titles.iter().map(|t| parse_unread_count_from_title(t)).max().unwrap_or(0);
+    title_max.max(seen.count_unseen_for_app(app_id, exe_stem, toasts)).min(999)
 }
 
 fn encode_seen_map_json(map: &HashMap<String, i64>) -> String {
@@ -946,38 +923,19 @@ fn encode_seen_map_json(map: &HashMap<String, i64>) -> String {
         out.push_str("  ");
         json_escape_str(k, &mut out);
         let val = map.get_key_value(*k).map(|(_, &v)| v).unwrap_or(0);
-        out.push_str(&format!(": {val}"));
-        if idx + 1 < keys.len() {
-            out.push(',');
-        }
-        out.push('\n');
+        out.push_str(&format!(": {val}{}\n", if idx + 1 < keys.len() { "," } else { "" }));
     }
     out.push_str("}\n");
     out
 }
 
 fn decode_seen_map_json(input: &str) -> Option<HashMap<String, i64>> {
-    let trimmed = input.trim().trim_start_matches('\u{feff}');
-    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?.trim();
+    let inner = input.trim().trim_start_matches('\u{feff}').strip_prefix('{')?.strip_suffix('}')?.trim();
     let mut out = HashMap::new();
-    if inner.is_empty() {
-        return Some(out);
-    }
-    for line in inner.split(',') {
-        let pair = line.trim();
-        if pair.is_empty() {
-            continue;
-        }
+    for pair in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let (raw_k, raw_v) = pair.split_once(':')?;
-        let key = raw_k
-            .trim()
-            .strip_prefix('"')?
-            .strip_suffix('"')?
-            .replace("\\\\", "\\")
-            .replace("\\\"", "\"")
-            .to_ascii_lowercase();
-        let val = raw_v.trim().parse::<i64>().ok()?;
-        out.insert(key, val);
+        let key = raw_k.trim().strip_prefix('"')?.strip_suffix('"')?.replace("\\\\", "\\").replace("\\\"", "\"").to_ascii_lowercase();
+        out.insert(key, raw_v.trim().parse::<i64>().ok()?);
     }
     Some(out)
 }
@@ -995,9 +953,16 @@ mod tests {
         assert_eq!(parse_unread_count_from_title("(3) Slack - Workspace"), 3);
         assert_eq!(parse_unread_count_from_title("(99+) WhatsApp"), 99);
         assert_eq!(parse_unread_count_from_title("微信 (12)"), 12);
+        assert_eq!(parse_unread_count_from_title("微信（12）"), 12);
+        assert_eq!(parse_unread_count_from_title("【5】飞书"), 5);
         assert_eq!(parse_unread_count_from_title("[7] Inbox"), 7);
         assert_eq!(parse_unread_count_from_title("Report (2026)"), 0);
         assert_eq!(parse_unread_count_from_title("Normal Window Title"), 0);
+        assert!(notification_app_id_matches_dock("Tencent.QQ", "qq.exe", Some("qq")));
+        assert!(notification_app_id_matches_dock("tray:wechat.exe", "weixin.exe", Some("weixin")));
+        assert!(notification_app_id_matches_dock("com.squirrel.Discord.Discord", "discord.exe", Some("discord")));
+        assert!(notification_app_id_matches_dock("Microsoft.Outlook_8wekyb3d8bbwe!App", "uwp:Microsoft.Outlook_8wekyb3d8bbwe!App", None));
+        assert!(!notification_app_id_matches_dock("Aquarium.App", "qq.exe", Some("qq")));
     }
 
     #[test]

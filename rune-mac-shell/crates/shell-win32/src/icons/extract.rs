@@ -10,7 +10,8 @@ pub use path_and_url::{
 };
 pub use shortcuts_and_app::{
     extract_icon_for_app, extract_icon_for_app_native, extract_icon_for_shortcut,
-    extract_icon_from_apps_folder, extract_icon_from_path, resolve_squirrel_wrapper_targets,
+    extract_icon_from_apps_folder, extract_icon_from_path, extract_open_with_app_icon,
+    resolve_squirrel_wrapper_targets,
 };
 pub use uwp_and_alias::{
     AppExecLinkTarget, extract_uwp_unplated_icon, parse_app_exec_link_buffer,

@@ -7,12 +7,123 @@ use std::thread;
 use shell_ui::LauncherToolbarAction;
 use shell_win32::dock_store::launchpad_layout::LauncherSortMode as StoreSortMode;
 use shell_win32::{
-    find_win32_uninstall_command, log_warn, open_installed_apps, open_path_safely,
-    resolve_shortcut_target_path, reveal_in_explorer, run_uninstall_command, show_file_properties,
+    AppCategory, SpotlightEntry, SpotlightItemKind, find_win32_uninstall_command, log_warn,
+    open_path_safely, resolve_shortcut_target_path, reveal_in_explorer, run_uninstall_command,
+    show_file_properties,
 };
 
 use super::controller::AppsLauncherController;
-use crate::state::{ShellRuntime, resolve_uwp_aumid};
+use crate::state::{AppMgrFocusTarget, ShellRuntime, resolve_uwp_aumid};
+
+pub(super) fn resolve_entry_by_id_impl(
+    last_ranked_entries: &[SpotlightEntry],
+    catalog: &[SpotlightEntry],
+    app_id: &str,
+    runtime: &ShellRuntime,
+) -> Option<SpotlightEntry> {
+    let needle = app_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let matches_entry = |e: &SpotlightEntry| {
+        e.id == needle
+            || e.id.eq_ignore_ascii_case(needle)
+            || e.aumid
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(needle))
+    };
+    if let Some(found) = last_ranked_entries.iter().find(|e| matches_entry(e)).cloned() {
+        return Some(found);
+    }
+    if let Some(found) = catalog.iter().find(|e| matches_entry(e)).cloned() {
+        return Some(found);
+    }
+    let merged_live = runtime.merged_launcher_catalog(
+        runtime
+            .spotlight_indexer
+            .as_ref()
+            .map(|idx| idx.list_launcher_apps_snapshot())
+            .unwrap_or_default(),
+    );
+    if let Some(found) = merged_live.into_iter().find(|e| matches_entry(e)) {
+        return Some(found);
+    }
+    if let Some(rec) = runtime
+        .apps_recent_records()
+        .into_iter()
+        .find(|r| r.id == needle || r.id.eq_ignore_ascii_case(needle))
+    {
+        return Some(SpotlightEntry {
+            id: rec.id,
+            title: rec.title,
+            subtitle: String::new(),
+            kind: SpotlightItemKind::Application,
+            category: AppCategory::All,
+            launch_path: rec.launch_path,
+            hwnd: None,
+            command_id: None,
+            icon_path: rec.icon_path,
+            aumid: rec.aumid,
+        });
+    }
+    let stripped_uwp = needle
+        .strip_prefix("uwp:")
+        .or_else(|| needle.strip_prefix("UWP:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(uwp) = runtime.discovered_uwp_apps_snapshot().into_iter().find(|u| {
+        let target = stripped_uwp.unwrap_or(needle);
+        u.aumid.eq_ignore_ascii_case(target)
+    }) {
+        return Some(SpotlightEntry {
+            id: format!("uwp:{}", uwp.aumid),
+            title: uwp.display_name,
+            subtitle: uwp.description,
+            kind: SpotlightItemKind::Application,
+            category: AppCategory::Utilities,
+            launch_path: Some(uwp.shell_launch_path),
+            hwnd: None,
+            command_id: None,
+            icon_path: None,
+            aumid: Some(uwp.aumid),
+        });
+    }
+    if let Some(aumid) = stripped_uwp {
+        return Some(SpotlightEntry {
+            id: needle.to_string(),
+            title: aumid.to_string(),
+            subtitle: String::new(),
+            kind: SpotlightItemKind::Application,
+            category: AppCategory::Utilities,
+            launch_path: Some(PathBuf::from(format!(r"shell:AppsFolder\{aumid}"))),
+            hwnd: None,
+            command_id: None,
+            icon_path: None,
+            aumid: Some(aumid.to_string()),
+        });
+    }
+    let direct_path = PathBuf::from(needle);
+    if direct_path.is_file() {
+        let title = direct_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(needle)
+            .to_string();
+        return Some(SpotlightEntry {
+            id: needle.to_string(),
+            title,
+            subtitle: String::new(),
+            kind: SpotlightItemKind::Application,
+            category: AppCategory::Utilities,
+            launch_path: Some(direct_path.clone()),
+            hwnd: None,
+            command_id: None,
+            icon_path: Some(direct_path),
+            aumid: None,
+        });
+    }
+    None
+}
 
 fn resolve_filesystem_target(
     entry: &shell_win32::SpotlightEntry,
@@ -139,36 +250,39 @@ impl AppsLauncherController {
             });
     }
 
-    /// Invokes real uninstallation for `app_id` (Win32 registry `UninstallString` or Windows
-    /// Installed Apps settings for UWP / unregistered apps).
+    /// Routes Launchpad right-click uninstallation directly into the built-in NanoAppManager
+    /// Uninstall Wizard with full identity hints (`title`, `app_id`, resolved `exe_path`, `aumid`),
+    /// never jumping to Windows System Settings (`ms-settings:appsfeatures`).
     pub fn uninstall_app(&mut self, app_id: &str, runtime: &Arc<ShellRuntime>) {
         let Some(entry) = self.resolve_entry_by_id(app_id, runtime) else {
             return;
         };
         let title = entry.title.clone();
-        let appmgr_prefs = runtime.appmgr_preferences();
-        if appmgr_prefs.enabled && appmgr_prefs.intercept_launchpad_uninstall {
-            self.close(runtime);
-            runtime.open_app_manager_window(Some(title), true);
+        let target_exe = resolve_filesystem_target(&entry, true);
+        let aumid = resolve_uwp_aumid(entry.aumid.as_deref(), entry.launch_path.as_deref());
+        self.close(runtime);
+
+        let focus_target = AppMgrFocusTarget {
+            title: title.clone(),
+            app_id: Some(entry.id.clone()),
+            exe_path: target_exe.clone(),
+            aumid: aumid.clone(),
+        };
+        if runtime.open_app_manager_for_uninstall(focus_target) {
             return;
         }
-        let target = resolve_filesystem_target(&entry, true);
-        let is_uwp = resolve_uwp_aumid(entry.aumid.as_deref(), entry.launch_path.as_deref()).is_some();
-        self.close(runtime);
+
+        // Fallback only when NanoAppManager window is not mounted (e.g. isolated tests): run
+        // registered Win32 uninstaller directly without ever opening Windows Settings.
+        let is_uwp = aumid.is_some();
         let _ = thread::Builder::new()
             .name("shell-apps-uninstall".into())
             .spawn(move || {
                 if !is_uwp
-                    && let Some(cmd) = find_win32_uninstall_command(&title, target.as_deref())
+                    && let Some(cmd) = find_win32_uninstall_command(&title, target_exe.as_deref())
+                    && let Err(err) = run_uninstall_command(&cmd)
                 {
-                    if let Err(err) = run_uninstall_command(&cmd) {
-                        log_warn(format!("Launchpad run_uninstall_command failed: {err}"));
-                        let _ = open_installed_apps();
-                    }
-                    return;
-                }
-                if let Err(err) = open_installed_apps() {
-                    log_warn(format!("Launchpad open_installed_apps failed: {err}"));
+                    log_warn(format!("Launchpad run_uninstall_command failed: {err}"));
                 }
             });
     }

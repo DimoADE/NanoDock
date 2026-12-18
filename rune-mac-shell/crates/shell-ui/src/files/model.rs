@@ -131,6 +131,40 @@ pub enum FilesSidebarSectionKind {
     Network,
 }
 
+/// Capacity and usage proportion metadata for a storage disk in Sidebar "Locations".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilesDiskUsage {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    /// Formatted used/total summary (e.g. `"已用 312.5 GB / 500.0 GB"`).
+    pub summary_label: String,
+    /// Formatted free-space label (e.g. `"可用 187.5 GB"`).
+    pub free_label: String,
+}
+
+impl FilesDiskUsage {
+    /// Bytes currently occupied on this volume.
+    #[inline]
+    pub const fn used_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.free_bytes)
+    }
+
+    /// Fraction of disk capacity currently occupied (`0.0..=1.0`).
+    #[inline]
+    pub fn used_ratio(&self) -> f32 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+    }
+
+    /// Integer percentage (`0..=100`) of disk capacity currently occupied.
+    #[inline]
+    pub fn used_percent(&self) -> u8 {
+        (self.used_ratio() * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+}
+
 /// Single navigation destination inside the NanoFiles sidebar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilesSidebarEntry {
@@ -140,6 +174,7 @@ pub struct FilesSidebarEntry {
     pub icon: FilesSidebarIcon,
     pub section: FilesSidebarSectionKind,
     pub badge: Option<String>,
+    pub disk_usage: Option<FilesDiskUsage>,
 }
 
 /// Clickable path segment inside the bottom breadcrumb bar.
@@ -165,6 +200,18 @@ pub struct FilesCustomSidebarGroup {
     pub id: String,
     pub title: String,
     pub paths: Vec<String>,
+}
+
+/// Transient rubber-band marquee multi-selection state in window DIP coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilesMarqueeState {
+    pub pane: usize,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub curr_x: f32,
+    pub curr_y: f32,
+    pub active: bool,
+    pub additive: bool,
 }
 
 /// Transient in-window drag state for dragging files into or out of the Drop Shelf.
@@ -254,6 +301,30 @@ pub struct FilesQuickLookState {
     pub preview_kind: QuickLookPreviewKind,
 }
 
+/// Associated application shown inside the "Open With" context submenu.
+#[derive(Clone)]
+pub struct FilesOpenWithApp {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<Pixels>,
+}
+
+impl std::fmt::Debug for FilesOpenWithApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilesOpenWithApp")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("has_icon", &self.icon.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for FilesOpenWithApp {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.name == other.name && self.icon.is_some() == other.icon.is_some()
+    }
+}
+
 /// State of the right-click context menu anchored in window DIP coordinates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FilesContextMenuState {
@@ -265,8 +336,8 @@ pub struct FilesContextMenuState {
     pub is_shelf_background: bool,
     pub from_shelf: bool,
     pub extra_shell_items: Vec<(u32, String)>,
-    /// Associated applications `(handler_id, display_name)` queried asynchronously for "Open With".
-    pub open_with_apps: Vec<(String, String)>,
+    /// Associated applications queried asynchronously for "Open With" (with extracted app icons).
+    pub open_with_apps: Vec<FilesOpenWithApp>,
 }
 
 /// Active modal dialog or sheet hosted in `DualPlaneOverlayHost`.
@@ -280,6 +351,7 @@ pub enum FilesDialogState {
     ConfirmDelete {
         paths: Vec<String>,
         permanent: bool,
+        dont_ask_again: bool,
     },
     BatchRename {
         paths: Vec<String>,
@@ -435,6 +507,10 @@ pub enum FilesAction {
         ctrl: bool,
         shift: bool,
     },
+    SetSelectionPaths {
+        pane: usize,
+        paths: Vec<String>,
+    },
     SetViewMode(FilesViewMode),
     SetSort(FilesSortField, FilesSortDir),
     ToggleFoldersFirst,
@@ -452,6 +528,7 @@ pub enum FilesAction {
     Redo,
     CopySelected(usize),
     CutSelected(usize),
+    ClearCut,
     Paste(usize),
     StartInlineRename(usize, String),
     CommitInlineRename(usize, String, String),
@@ -533,6 +610,9 @@ pub enum FilesAction {
     UpdateScrollOffset(usize, f32),
     UpdateViewportHeight(f32),
     ConfirmDialog,
+    ConfirmDelete {
+        dont_ask_again: bool,
+    },
     CancelDialog,
     ResolveConflict(u32),
     ToggleSidebarMoreMenu,

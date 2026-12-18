@@ -655,27 +655,38 @@ pub(super) fn build_floating_folder_overlay(
         rows_col = rows_col.child(r);
     }
 
-    let panel = apply_popover_dual_hairline_bezel_with_accessibility(
-        apply_floating_elevation_shadow(
-            apply_glass_surface(
-                col()
-                    .key("flt-folder-panel")
-                    .absolute(px, py)
-                    .size(panel_w, panel_h)
-                    .padding(16.0)
-                    .gap(10.0)
-                    .radius(22.0),
-                GlassMaterialVariant::Regular,
-                ctx.dark,
-                ctx.reduce_transparency,
-            ),
-            FloatingElevation::Popover,
-            ctx.dark,
-        ),
-        ctx.scale,
+    let panel_mat = crate::surface_material::SurfaceMaterial::popover(
+        GlassMaterialVariant::Regular,
+        s.surface_style,
         ctx.dark,
         ctx.reduce_transparency,
     )
+    .with_dpi_scale(ctx.scale);
+    let panel_is_liquid = panel_mat.is_liquid_glass();
+    let panel_base = apply_floating_elevation_shadow(
+        panel_mat.apply(
+            col()
+                .key("flt-folder-panel")
+                .absolute(px, py)
+                .size(panel_w, panel_h)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(22.0)
+                .continuous_corners(),
+        ),
+        FloatingElevation::Popover,
+        ctx.dark,
+    );
+    let panel = if panel_is_liquid {
+        panel_base
+    } else {
+        apply_popover_dual_hairline_bezel_with_accessibility(
+            panel_base,
+            ctx.scale,
+            ctx.dark,
+            ctx.reduce_transparency,
+        )
+    }
     .hit()
     .on_press(|_: &mut AppsLauncherState| {})
     .child(row().w_full().center().child(title_input))

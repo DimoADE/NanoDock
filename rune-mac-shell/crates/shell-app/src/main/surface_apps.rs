@@ -824,6 +824,7 @@ fn bind_runtime_compositor_hooks(
     }
     let dock = Arc::downgrade(&hosts.dock_compositor);
     let popovers = Arc::downgrade(&hosts.popover_controller);
+    let launcher = Arc::downgrade(&hosts.apps_launcher_controller);
     let rt_weak = Arc::downgrade(runtime);
     let sync = runtime.dock_screenshot_sync.get_or_init(|| {
         Arc::new(move |allow| {
@@ -832,14 +833,19 @@ fn bind_runtime_compositor_hooks(
             {
                 host.set_allow_screenshots(allow);
             }
+            let rt_opt = rt_weak.upgrade();
             if let Some(pop) = popovers.upgrade()
                 && let Ok(mut pop) = pop.lock()
             {
-                let rt_opt = rt_weak.upgrade();
                 let reduce_transparency = rt_opt
                     .as_deref()
                     .is_some_and(ShellRuntime::effective_reduce_transparency);
                 pop.set_allow_screenshots(allow, reduce_transparency, rt_opt.as_deref());
+            }
+            if let Some(apps) = launcher.upgrade()
+                && let Ok(mut apps) = apps.lock()
+            {
+                apps.set_allow_screenshots(allow, rt_opt.as_deref());
             }
         })
     });

@@ -1,22 +1,16 @@
 use std::ffi::c_void;
-use std::mem::size_of;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateDIBSection,
-    DIB_RGB_COLORS, GdiFlush, HALFTONE, HGDIOBJ, SRCCOPY, SetStretchBltMode, StretchBlt,
-};
-use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, GetSysColor};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowRect, SPI_GETDESKWALLPAPER,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, SPI_GETDESKWALLPAPER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
-use crate::raii::{OwnedCompatDc, OwnedHBitmap, OwnedScreenDc, SelectedGdiObject};
 use crate::{Result, utf16_slice_to_string};
 
 use super::tray_guard::{
@@ -612,96 +606,13 @@ pub fn compute_bgra_mean_luma(bgra: &[u8]) -> f32 {
     (sum / (chunks.len() as f64)) as f32
 }
 
-/// Captures Windows' live desktop wallpaper (`Progman` via `PrintWindow(PW_RENDERFULLCONTENT)`),
-/// downscaling cleanly into a `target_w x target_h` top-down 32bpp `BGRA` buffer (with
-/// `SPI_GETDESKWALLPAPER` file decode fallback if needed).
+/// Captures Windows' desktop wallpaper into a `target_w x target_h` top-down 32bpp `BGRA` buffer
+/// purely via `SPI_GETDESKWALLPAPER` + WIC decode (or solid `COLOR_DESKTOP` fill), NEVER calling
+/// `PrintWindow` on `Progman` / `SHELLDLL_DefView` so desktop icons never flicker or refresh.
 pub fn capture_desktop_wallpaper_bgra(target_w: u32, target_h: u32) -> Option<Vec<u8>> {
     let out_w = target_w.clamp(16, 1024);
     let out_h = target_h.clamp(16, 1024);
 
-    if let Ok(progman) = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }
-        && !progman.0.is_null()
-    {
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(progman, &mut rc) }.is_ok() {
-            let src_w = rc.right - rc.left;
-            let src_h = rc.bottom - rc.top;
-            if src_w > 0
-                && src_h > 0
-                && let Ok(screen_dc) = OwnedScreenDc::acquire()
-                && let Ok(src_dc) = OwnedCompatDc::create_compatible(Some(screen_dc.0))
-                && let Ok(dst_dc) = OwnedCompatDc::create_compatible(Some(screen_dc.0))
-            {
-                let src_bmp = unsafe { CreateCompatibleBitmap(screen_dc.0, src_w, src_h) };
-                if !src_bmp.0.is_null() {
-                    let _src_guard = OwnedHBitmap(src_bmp);
-                    let _src_sel = SelectedGdiObject::select(&src_dc, HGDIOBJ(src_bmp.0));
-                    let printed = unsafe {
-                        PrintWindow(progman, src_dc.0, PRINT_WINDOW_FLAGS(2))
-                    }
-                    .as_bool();
-                    if printed {
-                        let bmi = BITMAPINFO {
-                            bmiHeader: BITMAPINFOHEADER {
-                                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                                biWidth: out_w as i32,
-                                biHeight: -(out_h as i32),
-                                biPlanes: 1,
-                                biBitCount: 32,
-                                biCompression: BI_RGB.0,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        };
-                        let mut ptr: *mut c_void = std::ptr::null_mut();
-                        if let Ok(dst_bmp) = unsafe {
-                            CreateDIBSection(
-                                Some(dst_dc.0),
-                                &bmi,
-                                DIB_RGB_COLORS,
-                                &mut ptr,
-                                None,
-                                0,
-                            )
-                        } && !dst_bmp.0.is_null()
-                            && !ptr.is_null()
-                        {
-                            let _dst_guard = OwnedHBitmap(dst_bmp);
-                            let _dst_sel = SelectedGdiObject::select(&dst_dc, HGDIOBJ(dst_bmp.0));
-                            unsafe {
-                                let _ = SetStretchBltMode(dst_dc.0, HALFTONE);
-                                let ok = StretchBlt(
-                                    dst_dc.0,
-                                    0,
-                                    0,
-                                    out_w as i32,
-                                    out_h as i32,
-                                    Some(src_dc.0),
-                                    0,
-                                    0,
-                                    src_w,
-                                    src_h,
-                                    SRCCOPY,
-                                );
-                                let _ = GdiFlush();
-                                if ok.as_bool() {
-                                    let len = (out_w as usize) * (out_h as usize) * 4;
-                                    let bgra =
-                                        std::slice::from_raw_parts(ptr as *const u8, len).to_vec();
-                                    if bgra.as_chunks::<4>().0.iter().any(|px| px[0] | px[1] | px[2] != 0)
-                                    {
-                                        return Some(bgra);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: decode user wallpaper file configured via SPI_GETDESKWALLPAPER using WIC.
     let mut wp_buf = [0u16; 520];
     let ok = unsafe {
         SystemParametersInfoW(
@@ -712,19 +623,31 @@ pub fn capture_desktop_wallpaper_bgra(target_w: u32, target_h: u32) -> Option<Ve
         )
     }
     .is_ok();
-    if !ok {
-        return None;
+    if ok {
+        let wp_path = utf16_slice_to_string(&wp_buf);
+        let trimmed = wp_path.trim();
+        if !trimmed.is_empty()
+            && let Ok(bytes) = std::fs::read(trimmed)
+            && let Ok(rgba) = crate::tray::decode_image_bytes_wic(&bytes)
+        {
+            let scaled = crate::tray::downscale_icon_rgba(rgba, out_w.max(out_h));
+            let mut bgra = Vec::with_capacity(scaled.pixels.len());
+            for &[r, g, b, a] in scaled.pixels.as_chunks::<4>().0 {
+                bgra.extend_from_slice(&[b, g, r, a]);
+            }
+            return Some(bgra);
+        }
     }
-    let wp_path = utf16_slice_to_string(&wp_buf);
-    if wp_path.trim().is_empty() {
-        return None;
-    }
-    let bytes = std::fs::read(wp_path.trim()).ok()?;
-    let rgba = crate::tray::decode_image_bytes_wic(&bytes).ok()?;
-    let scaled = crate::tray::downscale_icon_rgba(rgba, out_w.max(out_h));
-    let mut bgra = Vec::with_capacity(scaled.pixels.len());
-    for &[r, g, b, a] in scaled.pixels.as_chunks::<4>().0 {
-        bgra.extend_from_slice(&[b, g, r, a]);
+
+    // Solid-color desktop wallpaper fallback (zero Progman interaction).
+    let rgb = unsafe { GetSysColor(COLOR_DESKTOP) };
+    let r = (rgb & 0xFF) as u8;
+    let g = ((rgb >> 8) & 0xFF) as u8;
+    let b = ((rgb >> 16) & 0xFF) as u8;
+    let px = [b, g, r, 255u8];
+    let mut bgra = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+    for _ in 0..(out_w as usize) * (out_h as usize) {
+        bgra.extend_from_slice(&px);
     }
     Some(bgra)
 }

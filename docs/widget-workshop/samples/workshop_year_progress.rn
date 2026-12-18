@@ -1,0 +1,60 @@
+pub fn manifest() {
+    #{
+        id: "workshop_year_progress",
+        name: "年度进度与倒计时",
+        description: "以液态玻璃渐变卡片与环形仪表实时追踪年度时间进度。",
+        author: "NanoDock Community",
+        category: "clock",
+        icon: "clock",
+        accent_rgb: [94, 92, 230],
+        sizes: ["small", "medium", "acc_rect"],
+        permissions: ["time"],
+        allow_domains: [],
+        default_refresh_secs: 60,
+    }
+}
+
+pub fn render(ctx) {
+    let dt = ::host::time::now();
+    let day_of_year = ((dt.month - 1) * 30 + dt.day).min(365);
+    let pct_num = ((day_of_year * 100) / 365).min(100);
+    let progress = (day_of_year as f64) / 365.0;
+    let left_days = (365 - day_of_year).max(0);
+    let title = ::host::i18n::tr("年度进度", "年度進度", "Year Progress");
+    let left_label = ::host::i18n::tr(
+        `今年剩余 ${left_days} 天`,
+        `今年剩餘 ${left_days} 天`,
+        `${left_days} days left`,
+    );
+
+    if ctx.size == "acc_rect" {
+        let root = ::ui::row("acc", 8.0, 6.0, "center", [
+            ::ui::ring("r", progress, 28.0, "accent", #{ thickness: 3.5 }),
+            ::ui::col("c", 2.0, 0.0, "start", [
+                ::ui::text("t", title, "display", 12.0, "primary"),
+                ::ui::text("s", `${pct_num}% · ${left_label}`, "body", 10.5, "secondary"),
+            ]),
+        ]);
+        return ::ui::tree(::ui::glass_bg(), 300, 0.6, root);
+    }
+
+    let root = ::ui::col("root", 8.0, 14.0, "start", [
+        ::ui::row("hdr", 6.0, 0.0, "center", [
+            ::ui::icon("ico", "clock", 14.0, "accent"),
+            ::ui::text("title", title, "display", 13.0, "primary"),
+            ::ui::spacer("sp", 4.0),
+            ::ui::badge("yr", `${dt.year}`, None, "secondary"),
+        ]),
+        ::ui::row("mid", 12.0, 0.0, "center", [
+            ::ui::ring("ring", progress, 56.0, "accent", #{ thickness: 6.0, label: `${pct_num}%` }),
+            ::ui::col("info", 3.0, 0.0, "start", [
+                ::ui::text("pct", `${pct_num}%`, "display", 24.0, "primary"),
+                ::ui::text("left", left_label, "body", 11.5, "secondary"),
+            ]),
+        ]),
+        ::ui::spacer("sp2", 2.0),
+        ::ui::text("date", `${dt.year}-${dt.month}-${dt.day}`, "mono", 11.0, "secondary"),
+    ]);
+
+    ::ui::tree(::ui::gradient([58, 48, 152], [116, 86, 232], 142.0), 300, 0.68, root)
+}

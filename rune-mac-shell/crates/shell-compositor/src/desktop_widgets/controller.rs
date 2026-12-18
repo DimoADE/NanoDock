@@ -777,4 +777,9 @@ impl DesktopWidgetsSurfaceController {
     pub fn is_visible(&self) -> bool {
         self.visible
     }
+
+    #[inline]
+    pub fn last_rect_px(&self) -> Option<RectPx> {
+        self.last_rect_px
+    }
 }

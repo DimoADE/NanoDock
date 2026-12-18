@@ -4,9 +4,10 @@ use crate::UiLocale;
 use crate::i18n::files::{FilesStrings, files_strings};
 
 use super::model::{
-    FilesBreadcrumbItem, FilesColumnLevel, FilesEntryIconKind, FilesEntryItem, FilesPaneState,
-    FilesQuickLookState, FilesSidebarEntry, FilesSidebarIcon, FilesSidebarSectionKind,
-    FilesSortDir, FilesSortField, FilesTabState, FilesViewMode, QuickLookPreviewKind,
+    FilesBreadcrumbItem, FilesColumnLevel, FilesDiskUsage, FilesEntryIconKind, FilesEntryItem,
+    FilesPaneState, FilesQuickLookState, FilesSidebarEntry, FilesSidebarIcon,
+    FilesSidebarSectionKind, FilesSortDir, FilesSortField, FilesTabState, FilesViewMode,
+    QuickLookPreviewKind,
 };
 use super::state::NanoFilesState;
 
@@ -306,6 +307,34 @@ fn sb(
         icon,
         section,
         badge: None,
+        disk_usage: None,
+    }
+}
+
+fn sb_disk(
+    id: &str,
+    path: &str,
+    label: &str,
+    free_badge: &str,
+    total_gb: u64,
+    free_gb: u64,
+    s: &FilesStrings,
+) -> FilesSidebarEntry {
+    let gb = 1024u64 * 1024 * 1024;
+    let used_gb = total_gb.saturating_sub(free_gb);
+    FilesSidebarEntry {
+        id: id.into(),
+        path: path.into(),
+        label: label.into(),
+        icon: FilesSidebarIcon::HardDrive,
+        section: FilesSidebarSectionKind::Locations,
+        badge: Some(free_badge.into()),
+        disk_usage: Some(FilesDiskUsage {
+            total_bytes: total_gb * gb,
+            free_bytes: free_gb * gb,
+            summary_label: format!("{} {used_gb} GB / {total_gb} GB", s.disk_used),
+            free_label: format!("{} {free_gb} GB", s.disk_free),
+        }),
     }
 }
 
@@ -324,8 +353,9 @@ fn sample_sidebar_items(s: &FilesStrings) -> Vec<FilesSidebarEntry> {
         sb("cloud-onedrive", r"C:\Users\Alex\OneDrive", "OneDrive", I::Cloud, Sec::Cloud),
         sb("cloud-quark", r"Q:\", "夸克网盘", I::Cloud, Sec::Cloud),
         sb("cloud-baidu", r"D:\BaiduSyncdisk", "百度网盘", I::Cloud, Sec::Cloud),
-        sb("loc-c", r"C:\", "Local Disk (C:)", I::HardDrive, Sec::Locations),
-        sb("loc-d", r"D:\", "Data (D:)", I::HardDrive, Sec::Locations),
+        sb_disk("loc-c", r"C:\", "Local Disk (C:)", "172 GB", 512, 172, s),
+        sb_disk("loc-d", r"D:\", "Data (D:)", "320 GB", 1024, 320, s),
+        sb("net-root", "nanofiles:network", s.section_network, I::Network, Sec::Network),
         sb("net-nas", r"\\NAS\Media", "NAS-Media", I::Network, Sec::Network),
     ]
 }

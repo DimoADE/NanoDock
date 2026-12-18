@@ -48,6 +48,7 @@ use super::*;
         show_window_on_tray_left_hwnd: Option<isize>,
         show_window_on_tray_double_hwnd: Option<isize>,
         shell_hidden_hwnds: HashSet<isize>,
+        fail_uwp_activate: bool,
     }
 
     impl MockActivationBackend {
@@ -199,7 +200,11 @@ use super::*;
 
         fn activate_uwp_aumid(&mut self, aumid: &str) -> Result<(), String> {
             self.activate_uwp_calls.push(aumid.to_string());
-            Ok(())
+            if self.fail_uwp_activate {
+                Err("simulated ActivateApplication failure".to_string())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -1276,4 +1281,40 @@ use super::*;
         assert!(non_lnk.exe_path.is_none());
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn uwp_activation_failure_falls_back_to_shell_spawn_instead_of_dropping() {
+        let target = AppTargetSpec {
+            app_id: "uwp:Microsoft.WindowsStore_8wekyb3d8bbwe!App".to_string(),
+            title: "Microsoft Store".to_string(),
+            launch_path: Some(PathBuf::from(
+                r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+            )),
+            aumid: Some("Microsoft.WindowsStore_8wekyb3d8bbwe!App".to_string()),
+            ..Default::default()
+        };
+        let mut guard = PendingLaunchGuard::default();
+        let mut hijacked = HashSet::new();
+        let mut backend = MockActivationBackend {
+            fail_uwp_activate: true,
+            ..Default::default()
+        };
+        let outcome = execute_activate_or_launch(
+            &target,
+            false,
+            Instant::now(),
+            None,
+            &[],
+            None,
+            &mut guard,
+            &mut hijacked,
+            &mut backend,
+        );
+        assert_eq!(outcome, ActivationOutcome::ActivatedUwpApplication);
+        assert_eq!(backend.activate_uwp_calls.len(), 1);
+        assert_eq!(
+            backend.spawn_new_process_calls, 1,
+            "failed ActivateApplication must fall back to shell spawn"
+        );
     }

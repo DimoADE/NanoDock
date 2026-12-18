@@ -201,6 +201,9 @@ impl AppsLauncherController {
             sub.set_enabled(false);
         }
         self.pending_reveal_focus = false;
+        if let Some(capture) = self.capture.as_mut() {
+            capture.stop();
+        }
         self.focus_subclass = None;
         self.backdrop = None;
         self.surface_subclass = None;
@@ -251,6 +254,30 @@ impl AppsLauncherController {
     }
 
     fn update_backdrop_for_monitor(&mut self, monitor: MonitorMetrics, dock_pill_height_dip: f32) {
+        let want_liquid =
+            !self.fullscreen && !self.reduce_transparency && self.surface_style.is_liquid_glass();
+        let (outer_rect, inner_card_client) =
+            launcher_rects(monitor, dock_pill_height_dip, self.fullscreen);
+        if want_liquid && self.hwnd != 0 {
+            let card_rect = compute_apps_launcher_card_rect_px(monitor, dock_pill_height_dip);
+            if let Some(capture) = self.capture.as_mut() {
+                capture.sync_with_lens(
+                    self.hwnd,
+                    (outer_rect.left, outer_rect.top),
+                    (outer_rect.width(), outer_rect.height()),
+                    Some([
+                        card_rect.left,
+                        card_rect.top,
+                        card_rect.right,
+                        card_rect.bottom,
+                    ]),
+                    true,
+                    self.allow_screenshots,
+                );
+            }
+        } else if let Some(capture) = self.capture.as_mut() {
+            capture.stop();
+        }
         let Some(bd) = self.backdrop.as_mut() else {
             return;
         };
@@ -259,8 +286,6 @@ impl AppsLauncherController {
             return;
         }
         let target_scale = monitor.scale.max(0.5);
-        let (outer_rect, inner_card_client) =
-            launcher_rects(monitor, dock_pill_height_dip, self.fullscreen);
         let radius = if self.fullscreen {
             0.0
         } else {
@@ -288,6 +313,10 @@ impl AppsLauncherController {
             (width - 2.0 * inset_px).max(0.0),
             (height - 2.0 * inset_px).max(0.0),
             (radius - inset_px).max(0.0),
+        );
+        let _ = bd.set_blur_sigma(
+            shell_ui::surface_material::frost_radius_for_blur(self.surface_style.blur_percent)
+                * 0.5,
         );
         if let Err(err) = bd.update_circular_rounded_region(region, target_scale) {
             eprintln!("[shell-app] AppsLauncher backdrop update failed: {err}");
@@ -359,6 +388,9 @@ impl AppsLauncherController {
 
     pub(super) fn hide_and_release_native(&mut self, runtime: &ShellRuntime) {
         self.pending_reveal_focus = false;
+        if let Some(capture) = self.capture.as_mut() {
+            capture.stop();
+        }
         if let Some(sub) = self.focus_subclass.as_ref() {
             sub.set_enabled(false);
         }
@@ -376,10 +408,37 @@ impl AppsLauncherController {
         runtime: &ShellRuntime,
     ) {
         self.reduce_transparency = reduce_transparency;
+        {
+            let store = runtime
+                .settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let s = store.settings();
+            self.surface_style = shell_ui::GlobalSurfaceStyle::from_flags(
+                s.preferences.frosted,
+                s.glass_style == shell_win32::dock_store::GlassStyle::Tinted,
+                s.preferences.blur,
+            );
+            self.allow_screenshots = s.dock_allow_screenshots;
+        }
         if !self.is_open || self.hwnd == 0 {
             return;
         }
         let mon = self.resolved_monitor(runtime);
         self.update_backdrop_for_monitor(mon, runtime.current_dock_pill_height_dip());
+    }
+
+    pub fn set_allow_screenshots(&mut self, allow: bool, runtime: Option<&ShellRuntime>) {
+        if self.allow_screenshots == allow {
+            return;
+        }
+        self.allow_screenshots = allow;
+        if !self.is_open || self.hwnd == 0 {
+            return;
+        }
+        if let Some(rt) = runtime {
+            let mon = self.resolved_monitor(rt);
+            self.update_backdrop_for_monitor(mon, rt.current_dock_pill_height_dip());
+        }
     }
 }

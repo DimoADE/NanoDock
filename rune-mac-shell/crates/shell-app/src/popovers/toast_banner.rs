@@ -629,6 +629,7 @@ pub fn handle_incoming_wpn_event(
                 .or_else(|| runtime.resolve_notification_fallback_icon(&sys_item));
 
             let _snap = runtime.apply_wpn_event(&event, Some(sys_item), removed_from_native);
+            runtime.refresh_wpn_badges_from_db();
             refresh_notification_center_if_open(runtime, popovers);
 
             if let Some(ctrl) = toast_banner {
@@ -650,6 +651,7 @@ pub fn handle_incoming_wpn_event(
         }
         WpnEvent::Deleted(id_opt) => {
             let _snap = runtime.apply_wpn_event(&event, None, removed_from_native);
+            runtime.refresh_wpn_badges_from_db();
             refresh_notification_center_if_open(runtime, popovers);
 
             if let Some(id) = *id_opt {
@@ -657,6 +659,9 @@ pub fn handle_incoming_wpn_event(
                     let _ = state.dismiss_by_id(id);
                 });
             }
+        }
+        WpnEvent::BadgeChanged => {
+            runtime.refresh_wpn_badges_from_db();
         }
     }
 }

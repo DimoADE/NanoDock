@@ -300,6 +300,12 @@ impl SysmonSampler {
         let mut rows = Vec::with_capacity(raw_rows.len());
 
         for raw in raw_rows {
+            // Windows PID 0 ("System Idle Process") is a synthetic kernel accounting placeholder
+            // whose kernel time tracks free/idle CPU cycles (`100% - total_cpu`), not an active
+            // workload process. Exclude it from process rows and counts like Task Manager.
+            if is_synthetic_idle_process(raw.pid, &raw.name) {
+                continue;
+            }
             totals.process_count = totals.process_count.saturating_add(1);
             totals.thread_count = totals.thread_count.saturating_add(raw.thread_count);
             totals.handle_count = totals.handle_count.saturating_add(raw.handle_count);
@@ -572,6 +578,16 @@ pub fn compute_core_loads(
         peak_pct.max(0.0),
         per_core,
     )
+}
+
+/// Returns `true` for the synthetic Windows kernel idle accounting placeholder (`PID 0` /
+/// `"System Idle Process"`), whose accumulated kernel time represents free CPU capacity rather
+/// than an active process load.
+#[inline]
+pub fn is_synthetic_idle_process(pid: u32, name: &str) -> bool {
+    pid == 0
+        || name.eq_ignore_ascii_case("System Idle Process")
+        || name.eq_ignore_ascii_case("Idle")
 }
 
 /// Pure function computing single-process normalized CPU% (0.0..=100.0 across all logical cores).

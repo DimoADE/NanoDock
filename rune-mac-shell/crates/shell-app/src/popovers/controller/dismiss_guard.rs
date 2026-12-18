@@ -290,6 +290,7 @@ impl PopoverController {
                 | ActivePopoverSource::DockSettings
                 | ActivePopoverSource::AboutPc
                 | ActivePopoverSource::TrayTooltip(_)
+                | ActivePopoverSource::TraySafelyRemove
                 | ActivePopoverSource::WidgetGallery
                 | ActivePopoverSource::WidgetStackEditor(_)
                 | ActivePopoverSource::WidgetInspector(_)

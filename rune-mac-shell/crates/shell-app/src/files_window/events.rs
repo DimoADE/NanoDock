@@ -51,6 +51,7 @@ pub(super) struct UiSyncSnapshot {
     compact_rows: bool,
     sidebar_items: Vec<shell_ui::files::FilesSidebarEntry>,
     shelf_items: Vec<shell_ui::files::FilesShelfItem>,
+    cut_paths: Vec<String>,
     primary_pane: FilesPaneState,
 }
 
@@ -73,6 +74,7 @@ impl UiSyncSnapshot {
         state.sidebar_items = self.sidebar_items;
         state.quick_access = self.quick_access;
         state.shelf_items = self.shelf_items;
+        state.cut_paths = self.cut_paths;
         state.primary_pane = self.primary_pane;
     }
 }
@@ -594,6 +596,14 @@ impl FilesWindowController {
                 self.locale,
             ),
             shelf_items: shelf,
+            cut_paths: if self.clipboard_cut {
+                self.clipboard_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             primary_pane: p0,
         }
     }

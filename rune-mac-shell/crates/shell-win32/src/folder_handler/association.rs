@@ -1,15 +1,57 @@
-//! Publish a private verb only after its command and rollback data are complete.
+//! Per-user Windows Explorer & folder handler registration under `HKCU\Software\Classes`.
+//!
+//! Mirrors Arke's non-admin, fully reversible approach:
+//! - Private default verb (`NanoDock.OpenFolder`) on `Directory\shell` and `Drive\shell`.
+//! - Explicit `open` / `explore` command overrides with empty `DelegateExecute = ""` on
+//!   `Folder\shell`, `Directory\shell`, and `Drive\shell` so third-party apps calling
+//!   `ShellExecute("open"|"explore", dir)` never bypass NanoFiles via Explorer's COM
+//!   `DelegateExecute` handler.
+//! - Explorer shell class override on
+//!   `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command` with
+//!   `DelegateExecute = ""` so `Win+E` and shell open-new-window launches route to NanoFiles
+//!   even when a low-level keyboard hook cannot observe an elevated foreground window.
+//!
+//! Every modified key stores an ownership marker (`NanoDock.Owner = 1`) and full rollback backup
+//! of prior values so disabling, crashing, or running `--restore-explorer` cleanly restores the
+//! original Windows Explorer configuration without clobbering third-party changes made later.
 use std::sync::Mutex;
+
 use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use windows_core::{Error, Result};
 use windows_registry::{CURRENT_USER, Key};
 
-const CLASSES: [&str; 2] = [r"Directory\shell", r"Drive\shell"];
+const DEFAULT_VERB_CLASSES: [&str; 2] = [r"Directory\shell", r"Drive\shell"];
+const COMMAND_OVERRIDES: [(&str, &str, bool); 5] = [
+    (r"Folder\shell", "open", false),
+    (r"Folder\shell", "explore", false),
+    (r"Directory\shell", "open", false),
+    (r"Drive\shell", "open", false),
+    (
+        r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell",
+        "opennewwindow",
+        true,
+    ),
+];
+const CLEANUP_PARENTS: [&str; 6] = [
+    r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell",
+    r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}",
+    r"Folder\shell",
+    r"Folder",
+    r"Directory\shell",
+    r"Drive\shell",
+];
+
 const ROOT: &str = r"Software\Classes";
 const VERB: &str = "NanoDock.OpenFolder";
 const OWNER: &str = "NanoDock.Owner";
 const PREVIOUS: &str = "NanoDock.Previous";
+const PREV_CMD: &str = "NanoDock.PrevCmd";
+const PREV_DELEGATE: &str = "NanoDock.PrevDelegate";
+const HAD_COMMAND_KEY: &str = "NanoDock.HadCommandKey";
+const HAD_VERB_KEY: &str = "NanoDock.HadVerbKey";
+const DELEGATE_EXECUTE: &str = "DelegateExecute";
+
 static CHANGE: Mutex<()> = Mutex::new(());
 
 fn optional<T>(result: Result<T>) -> Result<Option<T>> {
@@ -24,20 +66,28 @@ fn optional<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
-fn command() -> Result<String> {
+fn folder_command() -> Result<String> {
     let exe = std::env::current_exe()?;
     // The final dot keeps a drive root's backslash away from the closing quote.
     Ok(format!(r#""{}" --nanofiles-folder "%1\.""#, exe.display()))
 }
 
-fn install_one(shell: &Key, cmd: &str) -> Result<()> {
+fn open_command() -> Result<String> {
+    let exe = std::env::current_exe()?;
+    Ok(format!(r#""{}" --nanofiles-open "%1""#, exe.display()))
+}
+
+fn install_default_verb(shell: &Key, cmd: &str) -> Result<()> {
     let previous = optional(shell.get_value(""))?;
     let owned = shell.get_string("").is_ok_and(|s| s == VERB);
     if let Some(existing) = optional(shell.open(VERB))? {
         if existing.get_u32(OWNER)? != 1 || !owned {
             return Err(Error::from_hresult(E_ACCESSDENIED));
         }
-        return existing.create("command")?.set_string("", cmd);
+        let cmd_key = existing.create("command")?;
+        cmd_key.set_string("", cmd)?;
+        cmd_key.set_string(DELEGATE_EXECUTE, "")?;
+        return Ok(());
     }
     if owned {
         return Err(Error::from_hresult(E_ACCESSDENIED));
@@ -48,37 +98,146 @@ fn install_one(shell: &Key, cmd: &str) -> Result<()> {
         verb.set_value(PREVIOUS, &original)?;
     }
     verb.set_string("", "NanoFiles")?;
-    verb.create("command")?.set_string("", cmd)?;
+    let cmd_key = verb.create("command")?;
+    cmd_key.set_string("", cmd)?;
+    cmd_key.set_string(DELEGATE_EXECUTE, "")?;
     shell.set_string("", VERB)
 }
 
-fn undo_one(shell: &Key) -> Result<()> {
+fn undo_default_verb(shell: &Key) -> Result<bool> {
     let Some(verb) = optional(shell.open(VERB))? else {
-        return Ok(());
+        return Ok(false);
     };
     if optional(verb.get_u32(OWNER))? != Some(1) {
-        return Ok(());
+        return Ok(false);
     }
     // A different default chosen after activation belongs to the user.
     if optional(shell.get_string(""))?.as_deref() == Some(VERB) {
         match optional(verb.get_value(PREVIOUS))? {
             Some(value) => shell.set_value("", &value)?,
             None => {
-                optional(shell.remove_value(""))?;
+                let _ = optional(shell.remove_value(""))?;
             }
         }
     }
     drop(verb);
-    shell.remove_tree(VERB)
+    shell.remove_tree(VERB)?;
+    Ok(true)
+}
+
+fn install_command_override(root: &Key, shell_path: &str, verb_name: &str, cmd: &str) -> Result<()> {
+    let shell = root.create(shell_path)?;
+    let verb_existed = optional(shell.open(verb_name))?.is_some();
+    let verb = shell.create(verb_name)?;
+    let already_owned = optional(verb.get_u32(OWNER))? == Some(1);
+    if !already_owned {
+        let cmd_existed = optional(verb.open("command"))?.is_some();
+        let prev_cmd = if cmd_existed {
+            optional(verb.open("command")?.get_value(""))?
+        } else {
+            None
+        };
+        let prev_delegate = if cmd_existed {
+            optional(verb.open("command")?.get_value(DELEGATE_EXECUTE))?
+        } else {
+            None
+        };
+        verb.set_u32(OWNER, 1)?;
+        verb.set_u32(HAD_VERB_KEY, u32::from(verb_existed))?;
+        verb.set_u32(HAD_COMMAND_KEY, u32::from(cmd_existed))?;
+        if let Some(val) = prev_cmd {
+            verb.set_value(PREV_CMD, &val)?;
+        }
+        if let Some(val) = prev_delegate {
+            verb.set_value(PREV_DELEGATE, &val)?;
+        }
+    }
+    let cmd_key = verb.create("command")?;
+    cmd_key.set_string("", cmd)?;
+    cmd_key.set_string(DELEGATE_EXECUTE, "")?;
+    Ok(())
+}
+
+fn undo_command_override(root: &Key, shell_path: &str, verb_name: &str) -> Result<bool> {
+    let Some(shell) = optional(root.options().read().write().open(shell_path))? else {
+        return Ok(false);
+    };
+    let Some(verb) = optional(shell.options().read().write().open(verb_name))? else {
+        return Ok(false);
+    };
+    if optional(verb.get_u32(OWNER))? != Some(1) {
+        return Ok(false);
+    }
+
+    let had_verb = optional(verb.get_u32(HAD_VERB_KEY))?.unwrap_or(0) != 0;
+    let had_cmd = optional(verb.get_u32(HAD_COMMAND_KEY))?.unwrap_or(0) != 0;
+    let prev_cmd = optional(verb.get_value(PREV_CMD))?;
+    let prev_delegate = optional(verb.get_value(PREV_DELEGATE))?;
+
+    // Only revert `command` if it still points to NanoDock (don't overwrite another manager).
+    let still_ours = optional(verb.open("command"))?.is_some_and(|cmd_key| {
+        optional(cmd_key.get_string(""))
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.contains("--nanofiles-folder") || s.contains("--nanofiles-open"))
+    });
+
+    if still_ours {
+        if had_cmd {
+            if let Some(cmd_key) = optional(verb.options().read().write().open("command"))? {
+                match prev_cmd {
+                    Some(v) => cmd_key.set_value("", &v)?,
+                    None => {
+                        let _ = optional(cmd_key.remove_value(""))?;
+                    }
+                }
+                match prev_delegate {
+                    Some(v) => cmd_key.set_value(DELEGATE_EXECUTE, &v)?,
+                    None => {
+                        let _ = optional(cmd_key.remove_value(DELEGATE_EXECUTE))?;
+                    }
+                }
+            }
+        } else {
+            let _ = optional(verb.remove_tree("command"))?;
+        }
+    }
+
+    for meta in [OWNER, HAD_VERB_KEY, HAD_COMMAND_KEY, PREV_CMD, PREV_DELEGATE] {
+        let _ = optional(verb.remove_value(meta))?;
+    }
+
+    let verb_is_empty = !had_verb
+        && still_ours
+        && verb.keys().is_ok_and(|mut k| k.next().is_none())
+        && verb.values().is_ok_and(|mut v| v.next().is_none());
+    drop(verb);
+    if verb_is_empty {
+        let _ = optional(shell.remove_tree(verb_name))?;
+    }
+    Ok(true)
+}
+
+fn prune_empty_key_if_empty(root: &Key, rel_path: &str) {
+    let Ok(Some(key)) = optional(root.open(rel_path)) else {
+        return;
+    };
+    let is_empty = key.keys().is_ok_and(|mut k| k.next().is_none())
+        && key.values().is_ok_and(|mut v| v.next().is_none());
+    drop(key);
+    if is_empty {
+        let _ = optional(root.remove_tree(rel_path));
+    }
 }
 
 fn undo_all(root: &Key) -> Result<bool> {
     let mut changed = false;
     let mut error = None;
-    for class in CLASSES {
+    for class in DEFAULT_VERB_CLASSES {
         let result = (|| -> Result<()> {
-            if optional(root.open(format!(r"{class}\{VERB}")))?.is_some() {
-                undo_one(&root.options().read().write().open(class)?)?;
+            if optional(root.open(format!(r"{class}\{VERB}")))?.is_some()
+                && undo_default_verb(&root.options().read().write().open(class)?)?
+            {
                 changed = true;
             }
             Ok(())
@@ -87,12 +246,34 @@ fn undo_all(root: &Key) -> Result<bool> {
             error = Some(e);
         }
     }
+    for (shell_path, verb_name, _) in COMMAND_OVERRIDES {
+        match undo_command_override(root, shell_path, verb_name) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(e) => error = Some(e),
+        }
+    }
+    if changed {
+        for parent in CLEANUP_PARENTS {
+            prune_empty_key_if_empty(root, parent);
+        }
+    }
     error.map_or(Ok(changed), Err)
 }
 
-fn apply(root: &Key, cmd: &str) -> Result<()> {
-    for class in CLASSES {
-        if let Err(e) = root.create(class).and_then(|key| install_one(&key, cmd)) {
+fn apply(root: &Key, folder_cmd: &str, open_cmd: &str) -> Result<()> {
+    for class in DEFAULT_VERB_CLASSES {
+        if let Err(e) = root
+            .create(class)
+            .and_then(|key| install_default_verb(&key, folder_cmd))
+        {
+            let _ = undo_all(root);
+            return Err(e);
+        }
+    }
+    for (shell_path, verb_name, uses_open_cmd) in COMMAND_OVERRIDES {
+        let cmd = if uses_open_cmd { open_cmd } else { folder_cmd };
+        if let Err(e) = install_command_override(root, shell_path, verb_name, cmd) {
             let _ = undo_all(root);
             return Err(e);
         }
@@ -101,8 +282,10 @@ fn apply(root: &Key, cmd: &str) -> Result<()> {
 }
 
 pub fn registered() -> bool {
-    let Ok(cmd) = command() else { return false };
-    CLASSES.iter().all(|class| {
+    let (Ok(folder_cmd), Ok(open_cmd)) = (folder_command(), open_command()) else {
+        return false;
+    };
+    let default_verbs_ok = DEFAULT_VERB_CLASSES.iter().all(|class| {
         CURRENT_USER
             .open(format!(r"{ROOT}\{class}"))
             .is_ok_and(|key| {
@@ -110,9 +293,29 @@ pub fn registered() -> bool {
                     && key
                         .open(format!(r"{VERB}\command"))
                         .and_then(|k| k.get_string(""))
-                        .is_ok_and(|v| v == cmd)
+                        .is_ok_and(|v| v == folder_cmd)
             })
-    })
+    });
+    if !default_verbs_ok {
+        return false;
+    }
+    COMMAND_OVERRIDES
+        .iter()
+        .all(|(shell_path, verb_name, uses_open_cmd)| {
+            let expected = if *uses_open_cmd {
+                &open_cmd
+            } else {
+                &folder_cmd
+            };
+            CURRENT_USER
+                .open(format!(r"{ROOT}\{shell_path}\{verb_name}\command"))
+                .is_ok_and(|cmd_key| {
+                    cmd_key.get_string("").is_ok_and(|v| v == *expected)
+                        && cmd_key
+                            .get_string(DELEGATE_EXECUTE)
+                            .is_ok_and(|v| v.is_empty())
+                })
+        })
 }
 
 pub(super) fn set(enabled: bool) -> Result<()> {
@@ -122,7 +325,11 @@ pub(super) fn set(enabled: bool) -> Result<()> {
 
 fn change(enabled: bool) -> Result<()> {
     let changed = if enabled {
-        apply(&CURRENT_USER.create(ROOT)?, &command()?)?;
+        apply(
+            &CURRENT_USER.create(ROOT)?,
+            &folder_command()?,
+            &open_command()?,
+        )?;
         true
     } else if let Some(root) = optional(CURRENT_USER.open(ROOT))? {
         undo_all(&root)?
@@ -163,27 +370,107 @@ mod tests {
             std::process::id()
         );
         let root = CURRENT_USER.create(&path).unwrap();
-        let folder = root.create(CLASSES[0]).unwrap();
-        let drive = root.create(CLASSES[1]).unwrap();
-        folder.set_string("", "OtherManager").unwrap();
-        apply(&root, "test").unwrap();
-        apply(&root, "test-updated").unwrap();
-        assert_eq!(folder.get_string("").unwrap(), VERB);
+        let dir_shell = root.create(DEFAULT_VERB_CLASSES[0]).unwrap();
+        root.create(DEFAULT_VERB_CLASSES[1]).unwrap();
+        dir_shell.set_string("", "OtherManager").unwrap();
+
+        // Pre-populate an existing Folder\shell\open\command with custom DelegateExecute to verify restore.
+        let prev_folder_open = root.create(r"Folder\shell\open\command").unwrap();
+        prev_folder_open
+            .set_string("", r#""C:\Other\fm.exe" "%1""#)
+            .unwrap();
+        prev_folder_open
+            .set_string(DELEGATE_EXECUTE, "{OLD-CLSID}")
+            .unwrap();
+
+        let folder_cmd = r#""C:\NanoDock\shell-app.exe" --nanofiles-folder "%1\.""#;
+        let open_cmd = r#""C:\NanoDock\shell-app.exe" --nanofiles-open "%1""#;
+        let folder_cmd_2 = r#""C:\NanoDock\shell-app.exe" --nanofiles-folder "%1\.""#;
+
+        apply(&root, folder_cmd, open_cmd).unwrap();
+        apply(&root, folder_cmd_2, open_cmd).unwrap();
+        assert_eq!(dir_shell.get_string("").unwrap(), VERB);
+        assert_eq!(
+            root.open(r"Folder\shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            folder_cmd_2
+        );
+        assert_eq!(
+            root.open(r"Folder\shell\open\command")
+                .unwrap()
+                .get_string(DELEGATE_EXECUTE)
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            root.open(r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            open_cmd
+        );
+
         undo_all(&root).unwrap();
-        assert_eq!(folder.get_string("").unwrap(), "OtherManager");
-        assert!(optional(drive.get_value("")).unwrap().is_none());
-        apply(&root, "test").unwrap();
-        folder.set_string("", "ChangedLater").unwrap();
+        assert_eq!(dir_shell.get_string("").unwrap(), "OtherManager");
+        assert!(
+            optional(root.open(DEFAULT_VERB_CLASSES[1]))
+                .unwrap()
+                .and_then(|k| optional(k.get_value("")).unwrap())
+                .is_none()
+        );
+        assert_eq!(
+            root.open(r"Folder\shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            r#""C:\Other\fm.exe" "%1""#
+        );
+        assert_eq!(
+            root.open(r"Folder\shell\open\command")
+                .unwrap()
+                .get_string(DELEGATE_EXECUTE)
+                .unwrap(),
+            "{OLD-CLSID}"
+        );
+        assert!(
+            optional(root.open(r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}"))
+                .unwrap()
+                .is_none(),
+            "CLSID override created by NanoDock must be completely pruned on restore"
+        );
+
+        // User changes default handler later -> undo_all preserves the user's later choice.
+        apply(&root, folder_cmd, open_cmd).unwrap();
+        dir_shell.set_string("", "ChangedLater").unwrap();
+        root.create(r"Folder\shell\open\command")
+            .unwrap()
+            .set_string("", r#""C:\ThirdParty\files.exe" "%1""#)
+            .unwrap();
         undo_all(&root).unwrap();
-        assert_eq!(folder.get_string("").unwrap(), "ChangedLater");
-        drive
+        assert_eq!(dir_shell.get_string("").unwrap(), "ChangedLater");
+        assert_eq!(
+            root.open(r"Folder\shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            r#""C:\ThirdParty\files.exe" "%1""#
+        );
+
+        // Foreign verb with our private name fails cleanly and rolls back.
+        let drive_shell = root.create(DEFAULT_VERB_CLASSES[1]).unwrap();
+        drive_shell
             .create(VERB)
             .unwrap()
             .set_string("", "foreign")
             .unwrap();
-        assert!(apply(&root, "test").is_err());
-        assert_eq!(folder.get_string("").unwrap(), "ChangedLater");
-        assert_eq!(drive.open(VERB).unwrap().get_string("").unwrap(), "foreign");
+        assert!(apply(&root, folder_cmd, open_cmd).is_err());
+        assert_eq!(dir_shell.get_string("").unwrap(), "ChangedLater");
+        assert_eq!(
+            drive_shell.open(VERB).unwrap().get_string("").unwrap(),
+            "foreign"
+        );
         CURRENT_USER.remove_tree(path).unwrap();
     }
 }

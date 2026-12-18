@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::Interface;
 
-use super::service::{self, FLAGS, FOLDERS, REVEAL, SHIFT};
+use super::service::{self, FLAGS, FOLDERS, REVEAL, SHIFT, WIN_E};
 
 static BYPASS: Mutex<Vec<(Instant, PathBuf)>> = Mutex::new(Vec::new());
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -154,7 +154,7 @@ fn close_transferred_view(raw: isize, pid: u32, location: &Location) {
     // frame directly, but only while it still hosts the one verified view.
     for attempt in 0..2 {
         let flags = FLAGS.load(Ordering::Acquire);
-        if !(location.accepted(flags) || location.is_home() && flags & FOLDERS != 0)
+        if !(location.accepted(flags) || location.is_home() && flags & (FOLDERS | WIN_E) != 0)
             || !is_folder_window(hwnd, pid)
         {
             return;
@@ -202,7 +202,7 @@ fn redirect(raw: isize, pid: u32, created: Instant) {
     while created.elapsed() < REDIRECT_TIMEOUT {
         std::thread::sleep(Duration::from_millis(35));
         let flags = FLAGS.load(Ordering::Acquire);
-        if flags & (FOLDERS | REVEAL) == 0
+        if flags & (FOLDERS | REVEAL | WIN_E) == 0
             || !is_folder_window(hwnd, pid)
             || flags & SHIFT != 0 && service::shift_down()
         {
@@ -227,7 +227,7 @@ fn redirect(raw: isize, pid: u32, created: Instant) {
             if created.elapsed() < Duration::from_millis(250) {
                 continue;
             }
-            if flags & FOLDERS != 0 && service::consume_win_e_home(created) {
+            if flags & (FOLDERS | WIN_E) != 0 && service::consume_win_e_home(created) {
                 close_transferred_view(raw, pid, &location);
             }
             return;
@@ -262,7 +262,7 @@ fn redirect(raw: isize, pid: u32, created: Instant) {
 
 pub(crate) fn on_created(hwnd: HWND, pid: u32) {
     let flags = FLAGS.load(Ordering::Acquire);
-    if flags & (FOLDERS | REVEAL) == 0
+    if flags & (FOLDERS | REVEAL | WIN_E) == 0
         || !is_folder_window(hwnd, pid)
         || flags & SHIFT != 0 && service::shift_down()
     {

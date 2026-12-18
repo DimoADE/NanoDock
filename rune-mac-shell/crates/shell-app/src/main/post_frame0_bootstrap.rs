@@ -807,6 +807,7 @@ fn start_os_services_and_wpn(ctx: &BootstrapContext, services_arc: &Arc<Mutex<Li
                         rt.set_wpn_user_originally_disabled(handle.user_originally_disabled());
                         if !stop.load(Ordering::Acquire) && rt.notifications_enabled() {
                             services._wpn_service = Some(handle);
+                            rt.refresh_action_center_badges();
                         }
                     }
                     Err(err) => log_warn(format!("WPN notification takeover failed: {err}")),
@@ -814,6 +815,7 @@ fn start_os_services_and_wpn(ctx: &BootstrapContext, services_arc: &Arc<Mutex<Li
             });
         });
         let _ = ctx.rt_boot.notification_service_sync.set(Arc::clone(&sync));
+        crate::os_services::wpn::wpndb::install_badges_db_hooks();
         sync();
     }
     if !ctx.stop_boot.load(Ordering::Acquire) && ctx.rt_boot.notifications_enabled() {

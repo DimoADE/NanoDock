@@ -15,7 +15,7 @@ use shell_ui::{
 };
 use shell_win32::dock_store::GlassStyle;
 use shell_win32::{
-    AppCategory, AppsRecentRecord, MonitorMetrics, PinnedShortcut, SpotlightEntry,
+    AppsRecentRecord, MonitorMetrics, PinnedShortcut, SpotlightEntry,
     allow_set_foreground_window_any, log_warn,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
@@ -44,6 +44,10 @@ pub struct AppsLauncherController {
     pub(super) dpi_scale: f32,
     pub(super) surface_subclass: Option<MenuSurfaceSubclass>,
     pub(super) backdrop: Option<HostBackdropController>,
+    pub(crate) capture:
+        Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>,
+    pub(super) surface_style: GlobalSurfaceStyle,
+    pub(super) allow_screenshots: bool,
     pub(super) focus_subclass: Option<FocusDismissSubclass>,
     pub(super) is_open: bool,
     pub(super) is_open_flag: Arc<AtomicBool>,
@@ -73,6 +77,9 @@ impl AppsLauncherController {
             dpi_scale: 1.0,
             surface_subclass: None,
             backdrop: None,
+            capture: None,
+            surface_style: GlobalSurfaceStyle::default(),
+            allow_screenshots: true,
             focus_subclass: None,
             is_open: false,
             is_open_flag: Arc::new(AtomicBool::new(false)),
@@ -163,6 +170,46 @@ impl AppsLauncherController {
         self.open_impl(None, monitor, runtime, popovers);
     }
 
+    fn load_open_preferences(
+        &mut self,
+        runtime: &ShellRuntime,
+    ) -> (shell_win32::dock_store::Preferences, GlobalSurfaceStyle) {
+        let store = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let settings = store.settings();
+        let p = settings.preferences.clone();
+        let style = GlobalSurfaceStyle::from_flags(
+            p.frosted,
+            settings.glass_style == GlassStyle::Tinted,
+            p.blur,
+        );
+        self.surface_style = style;
+        self.allow_screenshots = settings.dock_allow_screenshots;
+        (p, style)
+    }
+
+    fn collect_open_catalog(&self, runtime: &Arc<ShellRuntime>) -> (Vec<shell_win32::SpotlightEntry>, bool) {
+        runtime.ensure_uwp_discovery_started();
+        runtime
+            .spotlight_indexer
+            .as_ref()
+            .map(|idx| {
+                idx.ensure_scan_started();
+                let ready_before_snapshot = idx.is_ready();
+                let raw_snap = idx.list_launcher_apps_snapshot();
+                let waiting = if self.fullscreen {
+                    !ready_before_snapshot || !runtime.uwp_discovery_complete()
+                } else {
+                    raw_snap.is_empty() && !idx.is_ready()
+                };
+                let merged = runtime.merged_launcher_catalog(raw_snap);
+                (merged, waiting)
+            })
+            .unwrap_or_else(|| (runtime.merged_launcher_catalog(Vec::new()), self.fullscreen))
+    }
+
     fn open_impl(
         &mut self,
         state_opt: Option<&mut AppsLauncherState>,
@@ -179,20 +226,7 @@ impl AppsLauncherController {
             pop.close(runtime);
         }
 
-        let (preferences, surface_style) = {
-            let store = runtime
-                .settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let settings = store.settings();
-            let p = settings.preferences.clone();
-            let style = GlobalSurfaceStyle::from_flags(
-                p.frosted,
-                settings.glass_style == GlassStyle::Tinted,
-                p.blur,
-            );
-            (p, style)
-        };
+        let (preferences, surface_style) = self.load_open_preferences(runtime);
         let classic = classic::Config::for_runtime(runtime);
         self.classic_config = classic.clone();
         self.fullscreen = classic.is_some();
@@ -205,23 +239,7 @@ impl AppsLauncherController {
         self.last_category = AppsLauncherCategory::All;
         self.visible_start_idx.store(0, Ordering::Release);
 
-        runtime.ensure_uwp_discovery_started();
-        let (mut catalog, waiting_for_initial_scan) = runtime
-            .spotlight_indexer
-            .as_ref()
-            .map(|idx| {
-                idx.ensure_scan_started();
-                let ready_before_snapshot = idx.is_ready();
-                let raw_snap = idx.list_launcher_apps_snapshot();
-                let waiting = if self.fullscreen {
-                    !ready_before_snapshot || !runtime.uwp_discovery_complete()
-                } else {
-                    raw_snap.is_empty() && !idx.is_ready()
-                };
-                let merged = runtime.merged_launcher_catalog(raw_snap);
-                (merged, waiting)
-            })
-            .unwrap_or_else(|| (runtime.merged_launcher_catalog(Vec::new()), self.fullscreen));
+        let (mut catalog, waiting_for_initial_scan) = self.collect_open_catalog(runtime);
         let (layout_path, per_page, layout_doc) =
             classic::load_layout_and_merge_catalog(runtime, &mut catalog);
         self.catalog = catalog.clone();
@@ -409,71 +427,18 @@ impl AppsLauncherController {
         });
     }
 
-    /// Resolves `app_id` across `last_ranked_entries`, `catalog`, live merged UWP+shortcut
-    /// snapshot, recent launch history, or direct `uwp:<AUMID>` synthesis.
+    /// Resolves `app_id` across ranked entries, live catalog, recents, UWP discovery, or disk path.
     pub fn resolve_entry_by_id(
         &self,
         app_id: &str,
         runtime: &ShellRuntime,
     ) -> Option<SpotlightEntry> {
-        if let Some(found) = self
-            .last_ranked_entries
-            .iter()
-            .find(|e| e.id == app_id)
-            .cloned()
-        {
-            return Some(found);
-        }
-        if let Some(found) = self.catalog.iter().find(|e| e.id == app_id).cloned() {
-            return Some(found);
-        }
-        let merged_live = runtime.merged_launcher_catalog(
-            runtime
-                .spotlight_indexer
-                .as_ref()
-                .map(|idx| idx.list_launcher_apps_snapshot())
-                .unwrap_or_default(),
-        );
-        if let Some(found) = merged_live.into_iter().find(|e| e.id == app_id) {
-            return Some(found);
-        }
-        if let Some(rec) = runtime
-            .apps_recent_records()
-            .into_iter()
-            .find(|r| r.id == app_id)
-        {
-            return Some(SpotlightEntry {
-                id: rec.id,
-                title: rec.title,
-                subtitle: String::new(),
-                kind: shell_win32::SpotlightItemKind::Application,
-                category: AppCategory::All,
-                launch_path: rec.launch_path,
-                hwnd: None,
-                command_id: None,
-                icon_path: rec.icon_path,
-                aumid: rec.aumid,
-            });
-        }
-        if let Some(aumid) = app_id
-            .strip_prefix("uwp:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(SpotlightEntry {
-                id: app_id.to_string(),
-                title: aumid.to_string(),
-                subtitle: String::new(),
-                kind: shell_win32::SpotlightItemKind::Application,
-                category: AppCategory::Utilities,
-                launch_path: Some(PathBuf::from(format!(r"shell:AppsFolder\{aumid}"))),
-                hwnd: None,
-                command_id: None,
-                icon_path: None,
-                aumid: Some(aumid.to_string()),
-            });
-        }
-        None
+        super::actions::resolve_entry_by_id_impl(
+            &self.last_ranked_entries,
+            &self.catalog,
+            app_id,
+            runtime,
+        )
     }
 
     /// Launches the selected application, records it in `AppsRecentStore` (atomic write on launch
@@ -481,6 +446,10 @@ impl AppsLauncherController {
     /// (`AllowSetForegroundWindow` + `ShellExecuteExW` / `ActivateApplication`) completes so
     /// Windows does not return the foreground lock to the previous window before launch.
     pub fn launch_app_by_id(&mut self, app_id: &str, runtime: &Arc<ShellRuntime>) {
+        if runtime.open_managed_window(app_id) {
+            self.close(runtime);
+            return;
+        }
         let entry_opt = self.resolve_entry_by_id(app_id, runtime);
         let Some(entry) = entry_opt else {
             self.close(runtime);
@@ -489,13 +458,34 @@ impl AppsLauncherController {
             eprintln!("[shell-app] {msg}");
             return;
         };
+        if runtime.open_managed_window(&entry.id) {
+            self.close(runtime);
+            return;
+        }
         let resolved_aumid =
             resolve_uwp_aumid(entry.aumid.as_deref(), entry.launch_path.as_deref());
-        let effective_launch_path = entry.launch_path.clone().or_else(|| {
-            resolved_aumid
-                .as_ref()
-                .map(|a| PathBuf::from(format!(r"shell:AppsFolder\{a}")))
-        });
+        let effective_launch_path = entry
+            .launch_path
+            .clone()
+            .filter(|p| {
+                crate::state::is_virtual_uwp_launch_path(p)
+                    || !p.is_absolute()
+                    || p.exists()
+            })
+            .or_else(|| {
+                resolved_aumid
+                    .as_ref()
+                    .map(|a| PathBuf::from(format!(r"shell:AppsFolder\{a}")))
+            })
+            .or_else(|| {
+                entry.icon_path.clone().filter(|p| {
+                    p.exists()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                })
+            })
+            .or_else(|| entry.launch_path.clone());
         let Some(launch_path) = effective_launch_path else {
             self.close(runtime);
             let msg = format!(
@@ -514,10 +504,19 @@ impl AppsLauncherController {
         });
         classic::record_app_launch_timestamp(runtime, &entry.id);
         let shift_held = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 };
+        let exe_path = if launch_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            Some(launch_path.clone())
+        } else {
+            None
+        };
         let target = crate::os_services::AppTargetSpec {
             app_id: entry.id.clone(),
             title: entry.title.clone(),
-            exe_path: None,
+            exe_path,
             launch_path: Some(launch_path),
             aumid: resolved_aumid,
             ..Default::default()

@@ -18,8 +18,8 @@ use super::drag::{
 };
 use super::entry_icon::{entry_glyph_and_color, sidebar_mac_icon};
 use super::model::{
-    FilesAction, FilesContextMenuState, FilesCustomSidebarGroup, FilesShelfItem, FilesSidebarEntry,
-    FilesSidebarSectionKind,
+    FilesAction, FilesContextMenuState, FilesCustomSidebarGroup, FilesDiskUsage, FilesShelfItem,
+    FilesSidebarEntry, FilesSidebarSectionKind,
 };
 use super::state::NanoFilesState;
 use super::win_controls::WIN_CTRL_BTN_H_DIP;
@@ -101,6 +101,8 @@ pub fn build_sidebar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesCol
             "bookmarks",
             active_path,
             first,
+            theme,
+            colors,
         )
     {
         first = false;
@@ -158,7 +160,9 @@ pub fn build_sidebar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesCol
         if !visible {
             continue;
         }
-        if let Some(sec) = build_builtin_section(state, kind, title, slug, active_path, first) {
+        if let Some(sec) =
+            build_builtin_section(state, kind, title, slug, active_path, first, theme, colors)
+        {
             first = false;
             sidebar = sidebar.section(sec);
         }
@@ -173,6 +177,7 @@ pub fn build_sidebar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesCol
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_builtin_section(
     state: &NanoFilesState,
     kind: FilesSidebarSectionKind,
@@ -180,6 +185,8 @@ fn build_builtin_section(
     slug: &str,
     active_path: &str,
     first: bool,
+    theme: &MacTheme,
+    colors: &FilesColors,
 ) -> Option<MacSidebarSection> {
     let items: Vec<&FilesSidebarEntry> = state
         .sidebar_items
@@ -225,8 +232,89 @@ fn build_builtin_section(
             item = item.badge(badge.clone());
         }
         section = section.item(item);
+        if kind == FilesSidebarSectionKind::Locations
+            && selected
+            && let Some(usage) = &entry.disk_usage
+        {
+            section = section.child(build_selected_disk_usage_bar(entry, usage, theme, colors));
+        }
     }
     Some(section)
+}
+
+fn build_selected_disk_usage_bar(
+    entry: &FilesSidebarEntry,
+    usage: &FilesDiskUsage,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let palette = theme.palette();
+    let ratio = usage.used_ratio();
+    let pct = usage.used_percent();
+    let fill_color = if ratio >= 0.90 {
+        colors.disk_bar_fill_high
+    } else if ratio >= 0.80 {
+        colors.disk_bar_fill_warn
+    } else {
+        colors.disk_bar_fill_normal
+    };
+    let used_weight = ratio.max(0.02);
+    let free_weight = (1.0 - used_weight).max(0.0);
+
+    let mut track = row()
+        .key(format!("nanofiles-disk-track-{}", entry.id))
+        .w_full()
+        .h(5.0)
+        .radius(2.5)
+        .clip_rounded(2.5)
+        .fill(colors.disk_bar_track);
+    if ratio > 0.0 {
+        track = track.child(
+            el().key(format!("nanofiles-disk-fill-{}", entry.id))
+                .w(0.0)
+                .grow(used_weight)
+                .h_full()
+                .radius(2.5)
+                .fill(fill_color)
+                .a11y_hidden(),
+        );
+    }
+    if free_weight > 0.0 {
+        track = track.child(
+            el().w(0.0)
+                .grow(free_weight)
+                .h_full()
+                .a11y_hidden(),
+        );
+    }
+
+    col()
+        .key(format!("nanofiles-disk-usage-{}", entry.id))
+        .w_full()
+        .px(10.0)
+        .pt(3.0)
+        .pb(6.0)
+        .gap(4.0)
+        .child(track)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(&usage.summary_label)
+                        .font(TextStyle::new(10.5, 450.0))
+                        .color(palette.label_secondary)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(spacer())
+                .child(
+                    text(format!("{pct}%"))
+                        .font(TextStyle::new(10.5, 580.0))
+                        .color(palette.label_secondary),
+                ),
+        )
 }
 
 fn sidebar_button(

@@ -61,6 +61,7 @@ where
                 | "--list-tray"
                 | "--restore"
                 | "--restore-desktop"
+                | "--restore-explorer"
                 | "--restore-taskmgr"
                 | "--archive-cli"
                 | "--restore-archive-assoc"
@@ -132,6 +133,9 @@ pub struct ShellCliArgs {
     pub restore_desktop: bool,
     /// Summon or launch the NanoMonitor window (`--open-monitor`, also used by IFEO `Debugger`).
     pub open_monitor: bool,
+    /// Restore Windows Explorer default folder/Win+E registry associations (`--restore-explorer`)
+    /// and exit cleanly without starting the shell.
+    pub restore_explorer: bool,
     /// Uninstall NanoDock's `taskmgr.exe` IFEO `Debugger` entry and restore any backed-up value
     /// (`--restore-taskmgr`), then exit cleanly.
     pub restore_taskmgr: bool,
@@ -181,6 +185,7 @@ impl ShellCliArgs {
         let mut show_version = false;
         let mut list_tray = false;
         let mut restore_desktop = false;
+        let mut restore_explorer = false;
         let mut open_monitor = false;
         let mut restore_taskmgr = false;
         let mut widget_dev = false;
@@ -260,6 +265,7 @@ impl ShellCliArgs {
                 "-V" | "--version" => show_version = true,
                 "--list-tray" => list_tray = true,
                 "--restore" | "--restore-desktop" => restore_desktop = true,
+                "--restore-explorer" => restore_explorer = true,
                 "--open-monitor" => {
                     open_monitor = true;
                     skip_ifeo_taskmgr_tail = true;
@@ -295,6 +301,7 @@ impl ShellCliArgs {
             show_version,
             list_tray,
             restore_desktop,
+            restore_explorer,
             open_monitor,
             restore_taskmgr,
             widget_dev,
@@ -339,6 +346,7 @@ impl ShellCliArgs {
     pub fn is_headless(&self) -> bool {
         self.list_tray
             || self.restore_desktop
+            || self.restore_explorer
             || self.restore_taskmgr
             || self.widget_audit_args.is_some()
             || self.archive_cli_args.is_some()

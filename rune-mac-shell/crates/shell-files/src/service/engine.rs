@@ -143,10 +143,14 @@ impl FilesEngine {
         self.active_list_cancel = Some(cancel.clone());
 
         match &location {
-            BrowseLocation::Local(dir) => {
+            BrowseLocation::Local(dir) if !crate::win_shell::is_unc_server_root(dir) => {
                 let _ = self.watcher.watch(dir.clone());
             }
-            BrowseLocation::Home | BrowseLocation::Archive(_) | BrowseLocation::SearchResults { .. } => {
+            BrowseLocation::Local(_)
+            | BrowseLocation::Home
+            | BrowseLocation::Network
+            | BrowseLocation::Archive(_)
+            | BrowseLocation::SearchResults { .. } => {
                 self.watcher.stop();
             }
         }
@@ -160,6 +164,9 @@ impl FilesEngine {
             .spawn(move || {
                 let result = match &location {
                     BrowseLocation::Home => Ok(crate::model::DirSnapshot::empty(generation, BrowseLocation::Home)),
+                    BrowseLocation::Network => {
+                        crate::win_shell::enumerate_network_root(sort, &filter, generation)
+                    }
                     BrowseLocation::Local(dir) => {
                         list_directory(dir, sort, &filter, generation, Some(&cancel))
                     }

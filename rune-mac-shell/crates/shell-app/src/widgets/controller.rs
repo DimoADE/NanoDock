@@ -106,6 +106,7 @@ pub struct DesktopWidgetsController {
     pub(crate) runtime_handle: Option<WidgetRuntimeHandle>,
     pub(crate) app_handle: Option<AppHandle<DesktopWidgetsState>>,
     pub(crate) surface_wake: DesktopWidgetsSurfaceWakeHandle,
+    pub(crate) primary_backdrop_capture: Arc<Mutex<Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>>>,
     pub(crate) primary_monitor_id: isize,
     pub(crate) last_active_widget_monitor_id: isize,
     pub(crate) active_preview_monitor_id: Option<isize>,
@@ -168,6 +169,7 @@ impl DesktopWidgetsController {
             runtime_handle: None,
             app_handle: None,
             surface_wake: DesktopWidgetsSurfaceWakeHandle::new(dpi_scale),
+            primary_backdrop_capture: Arc::new(Mutex::new(None)),
             primary_monitor_id: 0,
             last_active_widget_monitor_id: 0,
             active_preview_monitor_id: None,
@@ -700,6 +702,7 @@ impl DesktopWidgetsController {
         controller: &Arc<Mutex<Self>>,
         surface_slot: &Arc<Mutex<Option<DesktopWidgetsSurfaceController>>>,
         wake: &DesktopWidgetsSurfaceWakeHandle,
+        capture_slot: &Arc<Mutex<Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>>>,
     ) {
         let _stage = crate::watchdog::enter_ui_stage(crate::watchdog::UiStage::BoundsSync);
         if rt.state.dev_mode
@@ -722,15 +725,11 @@ impl DesktopWidgetsController {
         let dpi_scale = wake.cached_dpi_scale();
         if let Ok(mut guard) = surface_slot.try_lock()
             && let Some(surf) = guard.as_mut()
-            && let Ok(needs_sync) = surf.sync_frame_drawn_ui(
-                &hit_rects,
-                &backdrop_specs,
-                dpi_scale,
-                rt.state.reduce_transparency,
-            )
-            && needs_sync
         {
-            let _ = wake.post_sync();
+            super::monitor_surfaces::sync_widget_backdrop_capture(&rt.state, surf, &backdrop_specs, dpi_scale, capture_slot);
+            if let Ok(true) = surf.sync_frame_drawn_ui(&hit_rects, &backdrop_specs, dpi_scale, rt.state.reduce_transparency) {
+                let _ = wake.post_sync();
+            }
         }
     }
 

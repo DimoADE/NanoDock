@@ -21,6 +21,7 @@ pub use model::{
 };
 pub use sampler::{
     SysmonSampler, build_process_tree, compute_core_loads, compute_process_cpu_percent,
+    is_synthetic_idle_process,
 };
 pub use sys::{
     ControlError, ControlResult, NvmlThermalProbe, RawCoreTimes, SystemThermalProbe,

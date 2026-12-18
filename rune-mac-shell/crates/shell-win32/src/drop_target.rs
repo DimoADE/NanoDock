@@ -4,6 +4,7 @@
 
 mod clipboard_files;
 mod dock_inbound;
+mod drag_ghost;
 mod files_inbound;
 mod outbound;
 mod shell_ops;
@@ -13,6 +14,7 @@ mod virtual_files;
 mod tests;
 
 pub use clipboard_files::{read_clipboard_file_paths, read_clipboard_file_transfer, write_clipboard_file_paths};
+pub use drag_ghost::{DragGhostBitmap, render_compact_drag_ghost_pill};
 pub use dock_inbound::{
     DropTargetEvent, DropTargetHandler, DropZoneEffect, DroppedPin, OleDropTargetGuard,
     OleThreadGuard, resolve_dropped_pin,

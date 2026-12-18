@@ -211,7 +211,9 @@ pub fn execute_activate_or_launch<B: AppActivationBackend + ?Sized>(
         if let AppExemption::UwpPackaged { ref aumid } = exemption
             && !aumid.is_empty()
         {
-            let _ = backend.activate_uwp_aumid(aumid);
+            if backend.activate_uwp_aumid(aumid).is_err() {
+                let _ = backend.spawn_new_process(target);
+            }
             return ActivationOutcome::LaunchedNewInstanceForced;
         }
         let _ = backend.spawn_new_process(target);
@@ -221,7 +223,9 @@ pub fn execute_activate_or_launch<B: AppActivationBackend + ?Sized>(
     match &exemption {
         AppExemption::UwpPackaged { aumid } => {
             if !aumid.is_empty() {
-                let _ = backend.activate_uwp_aumid(aumid);
+                if backend.activate_uwp_aumid(aumid).is_err() {
+                    let _ = backend.spawn_new_process(target);
+                }
             } else {
                 let _ = backend.spawn_new_process(target);
             }

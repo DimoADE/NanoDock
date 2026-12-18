@@ -205,6 +205,12 @@ impl FullscreenOverlayPeek {
         self.dock_leave_since_ms = None;
     }
 
+    /// Returns `true` when the cursor is currently dwelling on the top wake strip awaiting reveal.
+    #[inline]
+    pub const fn is_menubar_armed(&self) -> bool {
+        !self.menubar_active && self.menubar_edge_since_ms.is_some()
+    }
+
     pub fn update(&mut self, input: FullscreenOverlayPeekInput) -> FullscreenOverlayPeekDecision {
         self.update_with_hide_delay(input, PEEK_HIDE_DELAY_MS + 1)
     }

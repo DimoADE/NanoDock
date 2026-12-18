@@ -15,6 +15,7 @@ pub mod settings_actions;
 pub mod smart_stack;
 pub mod telemetry_bridge;
 pub mod window_wire;
+pub mod workshop_host;
 
 #[allow(unused_imports)]
 pub use audit_cli::run_widget_audit_cli;

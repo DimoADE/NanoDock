@@ -163,6 +163,45 @@ fn fullscreen_overlay_peek_handles_2dip_top_and_4dip_bottom_with_delay() {
 }
 
 #[test]
+fn top_wake_edge_right_guard_protects_window_close_and_caption_buttons() {
+    // At 150% DPI on 2560px monitor, 152 DIP guard = 228px -> [2332, 2560) excluded.
+    assert!(!is_cursor_at_top_wake_edge_with_right_guard(
+        (2559, 0),
+        0,
+        2560,
+        0,
+        1.5,
+        MENU_PEEK_CAPTION_GUARD_RIGHT_DIP,
+    ));
+    assert!(!is_cursor_at_top_wake_edge_with_right_guard(
+        (2340, 1),
+        0,
+        2560,
+        0,
+        1.5,
+        MENU_PEEK_CAPTION_GUARD_RIGHT_DIP,
+    ));
+    // Just left of the caption buttons still wakes the MenuBar cleanly.
+    assert!(is_cursor_at_top_wake_edge_with_right_guard(
+        (2300, 1),
+        0,
+        2560,
+        0,
+        1.5,
+        MENU_PEEK_CAPTION_GUARD_RIGHT_DIP,
+    ));
+    // With 0 guard (unobstructed desktop auto-hide), the top-right corner still wakes.
+    assert!(is_cursor_at_top_wake_edge_with_right_guard(
+        (2559, 0),
+        0,
+        2560,
+        0,
+        1.5,
+        0.0,
+    ));
+}
+
+#[test]
 fn win11_dock_suite3_dual_channel_edge_gate_sub_overlay_hold_and_menubar_delay() {
     let cfg = EdgeSummonConfig::default();
     let mut gate = EdgeSummonGate::new();

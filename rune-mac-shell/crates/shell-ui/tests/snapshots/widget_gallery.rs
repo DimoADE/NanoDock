@@ -201,3 +201,91 @@ fn widget_gallery_visual_snapshots() {
         write_png(&dir.join(filename), w, h, &pixels);
     }
 }
+
+#[test]
+fn widget_workshop_visual_snapshots() {
+    use shell_ui::popover::gallery_workshop::{
+        CustomWidgetStatusView, WorkshopCatalogItemView, WorkshopPendingReview, WorkshopState,
+    };
+
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("skipping widget_workshop snapshots: no headless GPU adapter");
+        return;
+    };
+    let dir = snapshot_output_dir("shell-ui-snapshots");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let size = gallery_window::SIZE;
+    let (w, h) = (size.0 as u32, size.1 as u32);
+
+    let cases = [
+        ("widget_workshop_light.png", false, false),
+        ("widget_workshop_dark.png", true, false),
+        ("widget_workshop_rt_dark.png", true, true),
+    ];
+    for (filename, dark, reduced) in cases {
+        let mut state = demo_gallery(dark, reduced, false, WidgetCardStyle::LiquidGlass);
+        state.workshop = WorkshopState {
+            active: true,
+            dev_mode: true,
+            custom_widgets: vec![CustomWidgetStatusView {
+                widget_id: "diy_habit_counter".into(),
+                display_name: "习惯打卡计数器".into(),
+                description: "点击 +1 / 重置，数据本地 KV 持久化".into(),
+                sizes: vec![WidgetSize::Small, WidgetSize::Medium],
+                permissions: vec!["storage.kv".into()],
+                compile_error: None,
+            }],
+            catalog: vec![
+                WorkshopCatalogItemView {
+                    id: "workshop_year_progress".into(),
+                    name: "年度进度与倒计时".into(),
+                    description: "液态玻璃渐变卡片与环形进度仪表".into(),
+                    author: "NanoDock Community".into(),
+                    version: "1.0.0".into(),
+                    permissions: vec!["time".into()],
+                    allow_domains: Vec::new(),
+                    sizes: vec![WidgetSize::Small, WidgetSize::Medium],
+                    installed: false,
+                    script_url: String::new(),
+                },
+                WorkshopCatalogItemView {
+                    id: "workshop_github_pulse".into(),
+                    name: "GitHub 仓库星标看板".into(),
+                    description: "通过白名单 HTTPS 拉取仓库 Star 与 Fork".into(),
+                    author: "NanoDock Community".into(),
+                    version: "1.0.0".into(),
+                    permissions: vec!["net.http".into(), "deep_link".into()],
+                    allow_domains: vec!["api.github.com".into()],
+                    sizes: vec![WidgetSize::Small, WidgetSize::Medium],
+                    installed: false,
+                    script_url: String::new(),
+                },
+            ],
+            pending_review: Some(WorkshopPendingReview {
+                widget_id: "workshop_github_pulse".into(),
+                display_name: "GitHub 仓库星标看板".into(),
+                author: "NanoDock Community".into(),
+                description: "通过白名单 HTTPS 拉取公开仓库 Star 与 Fork 数据".into(),
+                permissions: vec!["net.http".into(), "deep_link".into()],
+                allow_domains: vec!["api.github.com".into()],
+                source_ref: "workshop_github_pulse".into(),
+                is_url: false,
+            }),
+            notice: Some("已同步社区创意工坊与本地自定义脚本".into()),
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(state, gallery_window::view, size, Env::new(dark, 1.0));
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, w, h);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        let pixels = target.read(&gpu.device);
+        write_png(&dir.join(filename), w, h, &pixels);
+    }
+}

@@ -1,9 +1,13 @@
-//! Captures a screen-aligned crop of the live desktop wallpaper (`Progman` / `WorkerW`) into a
-//! client-sized opaque BGRA8 `ID3D11Texture2D` for glass refraction when no single window covers
-//! the entire Dock pill.
+//! Captures a screen-aligned crop of the desktop wallpaper into a client-sized opaque BGRA8
+//! `ID3D11Texture2D` for Dock Liquid Glass refraction WITHOUT ever calling `PrintWindow` on
+//! `Progman` or any `WorkerW` hosting `SHELLDLL_DefView` (which sends `WM_PRINT` to
+//! `SysListView32` and visibly refreshes/flickers Windows desktop icons on minimize/close).
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::{
@@ -12,76 +16,260 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC,
-    HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+    COLOR_DESKTOP, GetMonitorInfoW, GetSysColor, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromRect,
 };
-use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
-use windows_core::{PCWSTR, w};
+use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::UI::Shell::{
+    DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
+    DesktopWallpaper, IDesktopWallpaper,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SPI_GETDESKWALLPAPER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW,
+};
 
 use super::Target;
 
-struct ScreenDc(HDC);
-impl ScreenDc {
-    fn acquire() -> Option<Self> {
-        let dc = unsafe { GetDC(None) };
-        (!dc.is_invalid()).then_some(Self(dc))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallpaperFit {
+    Center,
+    Tile,
+    Stretch,
+    Fit,
+    Fill,
+    Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DecodedWallpaperKey {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+struct CachedDecodedWallpaper {
+    key: DecodedWallpaperKey,
+    width: u32,
+    height: u32,
+    /// Straight RGBA8 pixels decoded once via WIC.
+    rgba: Arc<Vec<u8>>,
+}
+
+static DECODED_WALLPAPER_CACHE: OnceLock<Mutex<Option<CachedDecodedWallpaper>>> = OnceLock::new();
+
+fn decoded_cache() -> &'static Mutex<Option<CachedDecodedWallpaper>> {
+    DECODED_WALLPAPER_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone, Debug)]
+struct MonitorWallpaperSpec {
+    canvas_rect: RECT,
+    path: Option<PathBuf>,
+    fit: WallpaperFit,
+    bg_bgr: [u8; 3],
+}
+
+fn colorref_to_bgr(colorref: u32) -> [u8; 3] {
+    let r = (colorref & 0xFF) as u8;
+    let g = ((colorref >> 8) & 0xFF) as u8;
+    let b = ((colorref >> 16) & 0xFF) as u8;
+    [b, g, r]
+}
+
+fn map_dwpos(pos: DESKTOP_WALLPAPER_POSITION) -> WallpaperFit {
+    if pos == DWPOS_CENTER {
+        WallpaperFit::Center
+    } else if pos == DWPOS_TILE {
+        WallpaperFit::Tile
+    } else if pos == DWPOS_STRETCH {
+        WallpaperFit::Stretch
+    } else if pos == DWPOS_FIT {
+        WallpaperFit::Fit
+    } else if pos == DWPOS_SPAN {
+        WallpaperFit::Span
+    } else {
+        WallpaperFit::Fill
     }
 }
-impl Drop for ScreenDc {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = ReleaseDC(None, self.0);
+
+fn target_monitor_rect(target: Target) -> RECT {
+    let target_rc = RECT {
+        left: target.pos.0,
+        top: target.pos.1,
+        right: target.pos.0.saturating_add(target.size.0.max(1)),
+        bottom: target.pos.1.saturating_add(target.size.1.max(1)),
+    };
+    let hmon = unsafe { MonitorFromRect(&target_rc, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !hmon.is_invalid() && unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
+        info.rcMonitor
+    } else {
+        target_rc
+    }
+}
+
+fn virtual_screen_rect() -> RECT {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
         }
     }
 }
 
-struct CompatDc(HDC);
-impl CompatDc {
-    fn create(reference: HDC) -> Option<Self> {
-        let dc = unsafe { CreateCompatibleDC(Some(reference)) };
-        (!dc.is_invalid()).then_some(Self(dc))
-    }
-}
-impl Drop for CompatDc {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteDC(self.0);
-        }
-    }
+fn rect_overlap_area(a: RECT, b: RECT) -> i64 {
+    let w = (a.right.min(b.right) - a.left.max(b.left)).max(0) as i64;
+    let h = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0) as i64;
+    w * h
 }
 
-struct OwnedBitmap(HBITMAP);
-impl Drop for OwnedBitmap {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(self.0.0));
+fn query_via_desktop_wallpaper_com(target: Target) -> Option<MonitorWallpaperSpec> {
+    let wp: IDesktopWallpaper =
+        unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_LOCAL_SERVER) }.ok()?;
+    let fit = unsafe { wp.GetPosition() }
+        .map(map_dwpos)
+        .unwrap_or(WallpaperFit::Fill);
+    let bg_bgr = unsafe { wp.GetBackgroundColor() }
+        .map(|c| colorref_to_bgr(c.0))
+        .unwrap_or_else(|_| colorref_to_bgr(unsafe { GetSysColor(COLOR_DESKTOP) }));
+
+    let target_rc = RECT {
+        left: target.pos.0,
+        top: target.pos.1,
+        right: target.pos.0.saturating_add(target.size.0.max(1)),
+        bottom: target.pos.1.saturating_add(target.size.1.max(1)),
+    };
+
+    let count = unsafe { wp.GetMonitorDevicePathCount() }.ok()?;
+    let mut best: Option<(i64, RECT, Option<PathBuf>)> = None;
+    for idx in 0..count {
+        let Ok(id_pwstr) = (unsafe { wp.GetMonitorDevicePathAt(idx) }) else {
+            continue;
+        };
+        let mon_rc_res = unsafe { wp.GetMonitorRECT(id_pwstr) };
+        let path_opt = unsafe { wp.GetWallpaper(id_pwstr) }.ok().and_then(|p| {
+            let s = unsafe { p.to_string() }.unwrap_or_default();
+            unsafe { CoTaskMemFree(Some(p.0.cast())) };
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        });
+        unsafe { CoTaskMemFree(Some(id_pwstr.0.cast())) };
+        let Ok(mon_rc) = mon_rc_res else {
+            continue;
+        };
+        let area = rect_overlap_area(target_rc, mon_rc);
+        if best.as_ref().is_none_or(|(best_area, _, _)| area > *best_area) {
+            best = Some((area, mon_rc, path_opt));
         }
     }
+
+    let (_, mon_rc, path) = best?;
+    let canvas_rect = if fit == WallpaperFit::Span {
+        virtual_screen_rect()
+    } else {
+        mon_rc
+    };
+    Some(MonitorWallpaperSpec {
+        canvas_rect,
+        path,
+        fit,
+        bg_bgr,
+    })
 }
 
-struct SelectedObj {
-    dc: HDC,
-    prev: HGDIOBJ,
-}
-impl SelectedObj {
-    fn select(dc: HDC, obj: HGDIOBJ) -> Self {
-        let prev = unsafe { SelectObject(dc, obj) };
-        Self { dc, prev }
+fn query_via_spi_fallback(target: Target) -> MonitorWallpaperSpec {
+    let mut buf = [0u16; 520];
+    let path = if unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
     }
-}
-impl Drop for SelectedObj {
-    fn drop(&mut self) {
-        if !self.prev.is_invalid() {
-            unsafe {
-                let _ = SelectObject(self.dc, self.prev);
+    .is_ok()
+    {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]);
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    } else {
+        None
+    };
+    let fit = windows_registry::CURRENT_USER
+        .open(r"Control Panel\Desktop")
+        .ok()
+        .map(|k| {
+            let tile = k.get_string("TileWallpaper").unwrap_or_default();
+            let style = k.get_string("WallpaperStyle").unwrap_or_default();
+            if tile == "1" {
+                WallpaperFit::Tile
+            } else {
+                match style.as_str() {
+                    "0" => WallpaperFit::Center,
+                    "2" => WallpaperFit::Stretch,
+                    "6" => WallpaperFit::Fit,
+                    "22" => WallpaperFit::Span,
+                    _ => WallpaperFit::Fill,
+                }
             }
-        }
+        })
+        .unwrap_or(WallpaperFit::Fill);
+    let canvas_rect = if fit == WallpaperFit::Span {
+        virtual_screen_rect()
+    } else {
+        target_monitor_rect(target)
+    };
+    MonitorWallpaperSpec {
+        canvas_rect,
+        path,
+        fit,
+        bg_bgr: colorref_to_bgr(unsafe { GetSysColor(COLOR_DESKTOP) }),
     }
+}
+
+fn load_decoded_wallpaper_cached(path: &Path) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let key = DecodedWallpaperKey {
+        path: path.to_path_buf(),
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    };
+    if let Ok(guard) = decoded_cache().lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.key == key
+    {
+        return Some((cached.width, cached.height, Arc::clone(&cached.rgba)));
+    }
+    let decoded = shell_win32::decode_photo_file_rgba(path, 3840).ok()?;
+    if decoded.width == 0 || decoded.height == 0 {
+        return None;
+    }
+    let rgba = Arc::new(decoded.rgba);
+    if let Ok(mut guard) = decoded_cache().lock() {
+        *guard = Some(CachedDecodedWallpaper {
+            key,
+            width: decoded.width,
+            height: decoded.height,
+            rgba: Arc::clone(&rgba),
+        });
+    }
+    Some((decoded.width, decoded.height, rgba))
 }
 
 /// Computes `(src_origin, dst_origin, copy_size)` for intersecting `target` with `desktop_rc`.
+#[allow(dead_code)]
 pub(super) fn wallpaper_overlap(
     target: Target,
     desktop_rc: RECT,
@@ -108,123 +296,139 @@ pub(super) fn wallpaper_overlap(
     ))
 }
 
-fn clamp_bgra_edges(buf: &mut [u8], w: usize, h: usize, dx: usize, dy: usize, cw: usize, ch: usize) {
-    let stride = w * 4;
-    let y_end = (dy + ch).min(h);
-    let x_end = (dx + cw).min(w);
-    if x_end <= dx || y_end <= dy {
-        return;
-    }
-    for y in dy..y_end {
-        let row = &mut buf[y * stride..(y + 1) * stride];
-        let left_px = [row[dx * 4], row[dx * 4 + 1], row[dx * 4 + 2], 255];
-        for x in 0..dx {
-            row[x * 4..x * 4 + 4].copy_from_slice(&left_px);
-        }
-        let rx = (x_end - 1) * 4;
-        let right_px = [row[rx], row[rx + 1], row[rx + 2], 255];
-        for x in x_end..w {
-            row[x * 4..x * 4 + 4].copy_from_slice(&right_px);
-        }
-        for x in dx..x_end {
-            row[x * 4 + 3] = 255;
-        }
-    }
-    if dy > 0 {
-        let seed = buf[dy * stride..(dy + 1) * stride].to_vec();
-        for y in 0..dy {
-            buf[y * stride..(y + 1) * stride].copy_from_slice(&seed);
-        }
-    }
-    if y_end < h {
-        let seed = buf[(y_end - 1) * stride..y_end * stride].to_vec();
-        for y in y_end..h {
-            buf[y * stride..(y + 1) * stride].copy_from_slice(&seed);
-        }
-    }
+fn sample_bilinear_rgba_to_bgra(
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    fx: f32,
+    fy: f32,
+) -> [u8; 4] {
+    let max_x = (img_w - 1) as f32;
+    let max_y = (img_h - 1) as f32;
+    let cx = fx.clamp(0.0, max_x);
+    let cy = fy.clamp(0.0, max_y);
+    let x0 = cx.floor() as u32;
+    let y0 = cy.floor() as u32;
+    let x1 = (x0 + 1).min(img_w - 1);
+    let y1 = (y0 + 1).min(img_h - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+
+    let idx = |x: u32, y: u32| ((y as usize) * (img_w as usize) + (x as usize)) * 4;
+    let i00 = idx(x0, y0);
+    let i10 = idx(x1, y0);
+    let i01 = idx(x0, y1);
+    let i11 = idx(x1, y1);
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let blend = |ch: usize| -> u8 {
+        let v = rgba[i00 + ch] as f32 * w00
+            + rgba[i10 + ch] as f32 * w10
+            + rgba[i01 + ch] as f32 * w01
+            + rgba[i11 + ch] as f32 * w11;
+        v.round().clamp(0.0, 255.0) as u8
+    };
+    [blend(2), blend(1), blend(0), 255]
 }
 
-fn capture_desktop_crop_bgra(target: Target, preferred_hwnd: HWND) -> Option<Vec<u8>> {
-    let hwnd = if !preferred_hwnd.0.is_null() {
-        preferred_hwnd
-    } else {
-        unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }.ok()?
-    };
-    if hwnd.0.is_null() {
+fn render_wallpaper_crop_bgra(
+    target: Target,
+    canvas_rect: RECT,
+    img: Option<(u32, u32, &[u8])>,
+    fit: WallpaperFit,
+    bg_bgr: [u8; 3],
+) -> Option<Vec<u8>> {
+    let dst_w = usize::try_from(target.size.0).ok()?;
+    let dst_h = usize::try_from(target.size.1).ok()?;
+    if dst_w == 0 || dst_h == 0 {
         return None;
-    }
-    let mut rc = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
-    let ([sx, sy], [dx, dy], [cw, ch]) = wallpaper_overlap(target, rc)?;
-    let src_w = rc.right - rc.left;
-    let src_h = rc.bottom - rc.top;
-    let (dst_w, dst_h) = (target.size.0 as usize, target.size.1 as usize);
-
-    let screen_dc = ScreenDc::acquire()?;
-    let src_dc = CompatDc::create(screen_dc.0)?;
-    let dst_dc = CompatDc::create(screen_dc.0)?;
-
-    let src_bmp = unsafe { CreateCompatibleBitmap(screen_dc.0, src_w, src_h) };
-    if src_bmp.0.is_null() {
-        return None;
-    }
-    let _src_guard = OwnedBitmap(src_bmp);
-    let _src_sel = SelectedObj::select(src_dc.0, HGDIOBJ(src_bmp.0));
-    // PW_RENDERFULLCONTENT = 2 renders DWM-backed desktop wallpaper reliably on Win10/11.
-    if !unsafe { PrintWindow(hwnd, src_dc.0, PRINT_WINDOW_FLAGS(2)) }.as_bool() {
-        return None;
-    }
-
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: dst_w as i32,
-            biHeight: -(dst_h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut ptr: *mut c_void = std::ptr::null_mut();
-    let dst_bmp = unsafe {
-        CreateDIBSection(Some(dst_dc.0), &bmi, DIB_RGB_COLORS, &mut ptr, None, 0)
-    }
-    .ok()?;
-    if dst_bmp.0.is_null() || ptr.is_null() {
-        return None;
-    }
-    let _dst_guard = OwnedBitmap(dst_bmp);
-    let _dst_sel = SelectedObj::select(dst_dc.0, HGDIOBJ(dst_bmp.0));
-    unsafe {
-        BitBlt(dst_dc.0, dx, dy, cw, ch, Some(src_dc.0), sx, sy, SRCCOPY).ok()?;
-        let _ = GdiFlush();
     }
     let len = dst_w.checked_mul(dst_h)?.checked_mul(4)?;
-    let mut bgra = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
-    clamp_bgra_edges(&mut bgra, dst_w, dst_h, dx as usize, dy as usize, cw as usize, ch as usize);
-    // Reject all-black capture (e.g. blank WorkerW when Progman holds the real wallpaper).
-    if !bgra.as_chunks::<4>().0.iter().any(|px| (px[0] | px[1] | px[2]) != 0) {
-        return None;
+    let bg_px = [bg_bgr[0], bg_bgr[1], bg_bgr[2], 255u8];
+    let mut out = vec![0u8; len];
+    let (pixels, _) = out.as_chunks_mut::<4>();
+    for px in pixels {
+        *px = bg_px;
     }
-    Some(bgra)
+    let Some((img_w, img_h, rgba)) = img else {
+        return Some(out);
+    };
+    if img_w == 0 || img_h == 0 || rgba.len() < (img_w as usize) * (img_h as usize) * 4 {
+        return Some(out);
+    }
+
+    let cw = (canvas_rect.right - canvas_rect.left).max(1) as f32;
+    let ch = (canvas_rect.bottom - canvas_rect.top).max(1) as f32;
+    let iw = img_w as f32;
+    let ih = img_h as f32;
+
+    // Precompute placement rectangle in canvas coordinates for Fill/Fit/Stretch/Center/Span.
+    let (draw_x, draw_y, draw_w, draw_h) = match fit {
+        WallpaperFit::Fill | WallpaperFit::Span => {
+            let scale = (cw / iw).max(ch / ih);
+            let dw = iw * scale;
+            let dh = ih * scale;
+            ((cw - dw) * 0.5, (ch - dh) * 0.5, dw, dh)
+        }
+        WallpaperFit::Fit => {
+            let scale = (cw / iw).min(ch / ih);
+            let dw = iw * scale;
+            let dh = ih * scale;
+            ((cw - dw) * 0.5, (ch - dh) * 0.5, dw, dh)
+        }
+        WallpaperFit::Stretch => (0.0, 0.0, cw, ch),
+        WallpaperFit::Center => ((cw - iw) * 0.5, (ch - ih) * 0.5, iw, ih),
+        WallpaperFit::Tile => (0.0, 0.0, iw, ih),
+    };
+
+    let origin_dx = (target.pos.0 - canvas_rect.left) as f32;
+    let origin_dy = (target.pos.1 - canvas_rect.top) as f32;
+
+    for y in 0..dst_h {
+        let cy = origin_dy + y as f32 + 0.5;
+        let row = &mut out[y * dst_w * 4..(y + 1) * dst_w * 4];
+        for x in 0..dst_w {
+            let cx = origin_dx + x as f32 + 0.5;
+            let sample = if fit == WallpaperFit::Tile {
+                let sx = (cx.floor() as i32).rem_euclid(img_w as i32) as u32;
+                let sy = (cy.floor() as i32).rem_euclid(img_h as i32) as u32;
+                let idx = ((sy as usize) * (img_w as usize) + (sx as usize)) * 4;
+                [rgba[idx + 2], rgba[idx + 1], rgba[idx], 255]
+            } else if cx < draw_x || cx >= draw_x + draw_w || cy < draw_y || cy >= draw_y + draw_h {
+                bg_px
+            } else {
+                let fx = ((cx - draw_x) / draw_w) * iw - 0.5;
+                let fy = ((cy - draw_y) / draw_h) * ih - 0.5;
+                sample_bilinear_rgba_to_bgra(rgba, img_w, img_h, fx, fy)
+            };
+            row[x * 4..x * 4 + 4].copy_from_slice(&sample);
+        }
+    }
+    Some(out)
 }
 
-/// Captures the wallpaper region beneath `target` into a default-usage BGRA8 GPU texture.
+/// Captures the wallpaper region beneath `target` into a default-usage BGRA8 GPU texture purely
+/// from `IDesktopWallpaper` / `SPI_GETDESKWALLPAPER` + cached WIC decode (never invoking
+/// `PrintWindow` on `Progman` / `SHELLDLL_DefView`, eliminating desktop icon flicker on minimize/close).
 pub(super) fn capture_wallpaper_texture(
     device: &ID3D11Device,
     target: Target,
-    desktop_hwnd: HWND,
+    _desktop_hwnd: HWND,
 ) -> Result<ID3D11Texture2D, String> {
-    let mut bgra = capture_desktop_crop_bgra(target, desktop_hwnd);
-    if bgra.is_none()
-        && let Ok(progman) = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }
-        && progman != desktop_hwnd
-    {
-        bgra = capture_desktop_crop_bgra(target, progman);
-    }
-    let bgra = bgra.ok_or_else(|| "desktop wallpaper crop unavailable".to_string())?;
+    let spec = query_via_desktop_wallpaper_com(target)
+        .unwrap_or_else(|| query_via_spi_fallback(target));
+    let decoded = spec
+        .path
+        .as_deref()
+        .and_then(load_decoded_wallpaper_cached);
+    let img_ref = decoded
+        .as_ref()
+        .map(|(w, h, buf)| (*w, *h, buf.as_slice()));
+    let bgra = render_wallpaper_crop_bgra(target, spec.canvas_rect, img_ref, spec.fit, spec.bg_bgr)
+        .ok_or_else(|| "desktop wallpaper crop unavailable".to_string())?;
     let (w, h) = (target.size.0 as u32, target.size.1 as u32);
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
@@ -258,37 +462,72 @@ mod tests {
 
     #[test]
     fn wallpaper_overlap_handles_negative_multimonitor_and_edge_clamping() {
-        let target = Target {
-            hwnd: 1,
-            pos: (-1200, 900),
-            size: (800, 180),
-            lens: [-1160, 1000, -440, 1070],
-            allow_screenshots: true,
-            active: true,
-        };
         let desktop = RECT {
             left: -1920,
             top: 0,
             right: 1920,
             bottom: 1080,
         };
+        let target = Target {
+            hwnd: 1,
+            pos: (-1500, 960),
+            size: (600, 140),
+            lens: [-1480, 980, -920, 1080],
+            allow_screenshots: true,
+            active: true,
+        };
         assert_eq!(
             wallpaper_overlap(target, desktop),
-            Some(([720, 900], [0, 0], [800, 180]))
+            Some(([420, 960], [0, 0], [600, 120]))
         );
+    }
 
-        let mut buf = vec![0u8; 4 * 3 * 4];
-        // Populate inner 2x1 slice at (dx=1, dy=1) with non-zero RGB and zero alpha.
-        let i0 = (4 + 1) * 4;
-        let i1 = (4 + 2) * 4;
-        buf[i0..i0 + 4].copy_from_slice(&[10, 20, 30, 0]);
-        buf[i1..i1 + 4].copy_from_slice(&[40, 50, 60, 0]);
-        clamp_bgra_edges(&mut buf, 4, 3, 1, 1, 2, 1);
-        for y in 0..3 {
-            assert_eq!(&buf[y * 16..y * 16 + 4], &[10, 20, 30, 255]);
-            assert_eq!(&buf[y * 16 + 4..y * 16 + 8], &[10, 20, 30, 255]);
-            assert_eq!(&buf[y * 16 + 8..y * 16 + 12], &[40, 50, 60, 255]);
-            assert_eq!(&buf[y * 16 + 12..y * 16 + 16], &[40, 50, 60, 255]);
+    #[test]
+    fn render_wallpaper_crop_supports_fill_and_solid_fallback_without_progman() {
+        let canvas = RECT {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        let target = Target {
+            hwnd: 1,
+            pos: (0, 2),
+            size: (4, 2),
+            lens: [0, 2, 4, 4],
+            allow_screenshots: true,
+            active: true,
+        };
+        // Top half red (RGBA), bottom half blue (RGBA).
+        let mut img = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for _ in 0..4 {
+                if y < 2 {
+                    img.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    img.extend_from_slice(&[0, 0, 255, 255]);
+                }
+            }
         }
+        let crop = render_wallpaper_crop_bgra(
+            target,
+            canvas,
+            Some((4, 4, &img)),
+            WallpaperFit::Fill,
+            [10, 20, 30],
+        )
+        .unwrap();
+        // Bottom half in BGRA must be pure blue ([255, 0, 0, 255]).
+        assert_eq!(&crop[0..4], &[255, 0, 0, 255]);
+
+        let solid = render_wallpaper_crop_bgra(
+            target,
+            canvas,
+            None,
+            WallpaperFit::Fill,
+            [11, 22, 33],
+        )
+        .unwrap();
+        assert_eq!(&solid[0..4], &[11, 22, 33, 255]);
     }
 }

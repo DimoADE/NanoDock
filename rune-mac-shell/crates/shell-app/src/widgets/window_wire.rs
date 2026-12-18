@@ -61,11 +61,24 @@ pub fn shell_desktop_widgets_window_options(
 }
 
 /// Constructs the Rune `App<DesktopWidgetsState>` with live polling and headless snapshot scenes.
+#[allow(dead_code)]
 pub fn build_desktop_widgets_app(
     dev_mode: bool,
     work_area_dip: [f32; 4],
     dark: bool,
     reduce_transparency: bool,
+) -> (App<DesktopWidgetsState>, AppHandle<DesktopWidgetsState>) {
+    build_desktop_widgets_app_with_lens(dev_mode, work_area_dip, dark, reduce_transparency, None)
+}
+
+/// Constructs the Rune `App<DesktopWidgetsState>` with an optional Liquid Glass external
+/// wallpaper lens surface for real-time optical refraction.
+pub fn build_desktop_widgets_app_with_lens(
+    dev_mode: bool,
+    work_area_dip: [f32; 4],
+    dark: bool,
+    reduce_transparency: bool,
+    lens_surface: Option<rune::NativeSurface>,
 ) -> (App<DesktopWidgetsState>, AppHandle<DesktopWidgetsState>) {
     let app_spec = AppSpec {
         scenes: &[
@@ -86,8 +99,12 @@ pub fn build_desktop_widgets_app(
             desktop_widgets_view,
         )
     };
+    let mut optics = macos_optical::OpticalCompositor::new();
+    if let Some(surface) = lens_surface {
+        optics = optics.with_lens_surface(surface);
+    }
     let app = App::new(app_spec)
-        .compositor(macos_optical::OpticalCompositor::new())
+        .compositor(optics)
         .frame_latency(1)
         .init(move || {
             let mut st = DesktopWidgetsState::new(work_area_dip, dark, reduce_transparency);
@@ -109,6 +126,10 @@ pub fn build_desktop_widgets_window_spec(
 ) -> AnyWindowSpec {
     let surface_slot: Arc<Mutex<Option<DesktopWidgetsSurfaceController>>> =
         Arc::new(Mutex::new(None));
+    let capture_slot = controller
+        .lock()
+        .map(|c| c.primary_backdrop_capture_slot())
+        .unwrap_or_else(|_| Arc::new(Mutex::new(None)));
     let surface_wake = controller
         .lock()
         .map(|c| c.surface_wake())
@@ -118,12 +139,14 @@ pub fn build_desktop_widgets_window_spec(
         let ctrl_drawn = Arc::clone(controller);
         let slot_drawn = Arc::clone(&surface_slot);
         let wake_drawn = surface_wake.clone();
+        let cap_drawn = Arc::clone(&capture_slot);
         app = app.on_frame_drawn(move |rt| {
             DesktopWidgetsController::handle_desktop_widgets_frame_drawn(
                 rt,
                 &ctrl_drawn,
                 &slot_drawn,
                 &wake_drawn,
+                &cap_drawn,
             );
         });
     }
@@ -191,9 +214,25 @@ pub fn init_desktop_widgets_surface(
         dark,
         rt_trans,
     )));
-    let (app, handle) = build_desktop_widgets_app(dev_mode, work_area_dip, dark, rt_trans);
+    let lens_surface = (!is_headless).then(rune::NativeSurface::new);
+    let (app, handle) = build_desktop_widgets_app_with_lens(
+        dev_mode,
+        work_area_dip,
+        dark,
+        rt_trans,
+        lens_surface.clone(),
+    );
     if !is_headless {
         if let Ok(mut c) = ctrl.lock() {
+            if let Some(surface) = lens_surface {
+                let wake_handle = handle.clone();
+                if let Ok(mut cap) = c.primary_backdrop_capture.lock() {
+                    *cap = crate::os_services::live_window_capture::dock::worker::BackdropCapture::start(
+                        surface,
+                        move || wake_handle.wake(),
+                    );
+                }
+            }
             let auto_add = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner())
                 .settings().preferences.auto_widgets;
             if auto_add {

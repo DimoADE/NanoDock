@@ -6,6 +6,7 @@
 
 use macos_kit::MacTheme;
 use macos_kit::icons::MacIcon;
+use macos_kit::materials::{ShadowElevation, apply_elevation_shadow_level};
 use macos_kit::overlay_host::{DualPlaneOverlayHost, OverlayPlane};
 use macos_kit::overlays::{AlertAction, AlertLayout, MacAlert, MacMenu, MacMenuItem};
 use macos_kit::tokens::typography::{MacTextRole, MacTypography};
@@ -95,17 +96,18 @@ fn build_status_banner(
         (pal.eco_qos_green, pal.eco_qos_bg, &MacIcon::CHECKMARK_CIRCLE)
     };
 
-    row()
+    let banner = row()
         .key("monitor-status-banner")
         .pin(None, Some(MONITOR_TITLEBAR_HEIGHT_DIP + 10.0), Some(16.0), None)
-        .max_w(380.0)
+        .min_w(160.0)
+        .max_w(420.0)
         .px(12.0)
         .py(8.0)
         .gap(8.0)
         .center_y()
         .radius(10.0)
         .continuous_corners()
-        .fill(pal.card_fill)
+        .fill(pal.modal_surface)
         .border(theme.hairline_dip(), fg.alpha(0.35))
         .child(
             el().size(20.0, 20.0)
@@ -116,11 +118,11 @@ fn build_status_banner(
         )
         .child(
             text(msg.to_owned())
+                .key("monitor-status-banner-text")
                 .font(MacTypography::style(MacTextRole::Caption1, false))
                 .color(pal.text_primary)
-                .wrap()
-                .grow(1.0)
-                .shrink(),
+                .max_w(330.0)
+                .wrap(),
         )
         .child(
             el().key("monitor-status-banner-dismiss")
@@ -134,7 +136,8 @@ fn build_status_banner(
                     state.status_banner = None;
                 })
                 .child(icon(&MacIcon::XMARK, 9.0).color(pal.text_tertiary).a11y_hidden()),
-        )
+        );
+    apply_elevation_shadow_level(banner, theme, ShadowElevation::Popover)
 }
 
 fn build_confirm_alert_host(

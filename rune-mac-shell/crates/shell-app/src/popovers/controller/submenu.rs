@@ -160,8 +160,9 @@ impl PopoverController {
             wh.set_position((geom.outer_rect_px.left, geom.outer_rect_px.top));
         }
 
+        let reduce_transparency = runtime.effective_reduce_transparency();
         let mut hidden_backdrop = None;
-        let active_backdrop = if runtime.effective_reduce_transparency() {
+        let active_backdrop = if reduce_transparency {
             if let Some(bd) = self.backdrop.as_mut() {
                 let _ = bd.hide();
             }
@@ -180,6 +181,27 @@ impl PopoverController {
                 "[shell-app] sync_submenu_geometry show_popover_window_with_regions failed: {err}"
             );
         }
+        let lens_rect_px = if let Some(sub_px) = geom.submenu_screen_px {
+            [
+                parent_screen_px.left.min(sub_px.left),
+                parent_screen_px.top.min(sub_px.top),
+                parent_screen_px.right.max(sub_px.right),
+                parent_screen_px.bottom.max(sub_px.bottom),
+            ]
+        } else {
+            [
+                parent_screen_px.left,
+                parent_screen_px.top,
+                parent_screen_px.right,
+                parent_screen_px.bottom,
+            ]
+        };
+        self.sync_standard_popover_glass_capture(
+            runtime,
+            geom.outer_rect_px,
+            lens_rect_px,
+            reduce_transparency,
+        );
 
         if let Some(ref mut target) = self.active_dismiss_target {
             target.fallback_popover_rect_px = parent_screen_px;

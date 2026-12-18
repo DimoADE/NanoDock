@@ -155,6 +155,11 @@ impl ShellRuntime {
                     || self.has_covering_window(monitor)))
     }
 
+    /// Returns `true` when `monitor` currently has a fullscreen or top-covering maximized window.
+    pub(crate) fn has_top_covering_window_on_monitor(&self, monitor: isize) -> bool {
+        self.is_monitor_fullscreen(monitor) || self.has_covering_window(monitor)
+    }
+
     /// Edge peeks are overlays and never change the underlying reservation.
     pub(crate) fn tray_hidden_on_monitor(&self, monitor: isize) -> bool {
         let visibility = self
@@ -167,7 +172,7 @@ impl ShellRuntime {
         match visibility {
             0 => false,
             2 => true,
-            _ => self.is_monitor_fullscreen(monitor) || self.has_covering_window(monitor),
+            _ => self.has_top_covering_window_on_monitor(monitor),
         }
     }
 

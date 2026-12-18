@@ -111,7 +111,9 @@ pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
             && let Some(g) = ws.groups.get(&active_id)
         {
             for &h in &g.windows {
-                tiers.insert(h, WgcThrottleTier::Frozen);
+                // Keep active desktop windows gently warmed at 2fps (`VisibleSidebar`) so departing
+                // windows already have a fresh 1:1 GPU frame without blocking on PrintWindow.
+                tiers.insert(h, WgcThrottleTier::VisibleSidebar);
                 full_res_retain.insert(h);
             }
         }

@@ -261,5 +261,57 @@ fn missing_database_returns_empty_gracefully() {
     assert!(toasts_since_at(&missing, 0, 32).is_empty());
     assert!(toast_by_id_at(&missing, 1).is_none());
     assert!(query_action_center_toasts_at(&missing).is_empty());
+    assert!(query_action_center_badges_at(&missing).is_empty());
     assert!(query_action_center_toast_details_at(&missing, 10).is_empty());
+}
+
+#[test]
+fn badge_xml_parser_and_latest_non_expired_badge_query_work() {
+    assert_eq!(parse_badge_xml_count(r#"<badge value="7"/>"#), 7);
+    assert_eq!(parse_badge_xml_count(r#"<badge value="newMessage"/>"#), 1);
+    assert_eq!(parse_badge_xml_count(r#"<badge value="none"/>"#), 0);
+    assert_eq!(parse_badge_xml_count(r#"<badge value="0"/>"#), 0);
+
+    let fx = TestDbDir::new("badges");
+    let api = winsqlite_api().expect("winsqlite3.dll must be available on Windows 11");
+    let c_path = CString::new(fx.db_path.to_string_lossy().as_bytes()).unwrap();
+    let mut db: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            (api.open_v2)(
+                c_path.as_ptr(),
+                &mut db,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                std::ptr::null(),
+            ),
+            SQLITE_OK
+        );
+        exec_sql(
+            api,
+            db,
+            "CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT); \
+             CREATE TABLE Notification (Id INTEGER PRIMARY KEY, HandlerId INTEGER, Type TEXT, Payload TEXT, ArrivalTime INTEGER, ExpiryTime INTEGER); \
+             INSERT INTO NotificationHandler VALUES (1, 'MSTeams_8wekyb3d8bbwe!MSTeams'), (2, 'Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows'), (3, 'Telegram.TelegramDesktop'); \
+             INSERT INTO Notification VALUES (10, 1, 'badge', '<badge value=\"3\"/>', 100, 0); \
+             INSERT INTO Notification VALUES (11, 1, 'badge', '<badge value=\"8\"/>', 200, 0); \
+             INSERT INTO Notification VALUES (12, 2, 'badge', '<badge value=\"5\"/>', 100, 0); \
+             INSERT INTO Notification VALUES (13, 2, 'badge', '<badge value=\"none\"/>', 200, 0); \
+             INSERT INTO Notification VALUES (14, 3, 'badge', '<badge value=\"newMessage\"/>', 100, 0);",
+        );
+        (api.close)(db);
+    }
+
+    let badges = query_action_center_badges_at(&fx.db_path);
+    assert_eq!(
+        badges.iter().find(|b| b.app_id == "msteams_8wekyb3d8bbwe!msteams").map(|b| b.count),
+        Some(8)
+    );
+    assert!(
+        !badges.iter().any(|b| b.app_id.contains("outlook")),
+        "newer <badge value=\"none\"/> must clear older badge count"
+    );
+    assert_eq!(
+        badges.iter().find(|b| b.app_id == "telegram.telegramdesktop").map(|b| b.count),
+        Some(1)
+    );
 }

@@ -132,6 +132,7 @@ impl PopoverState {
             PopoverContent::NotificationCenter(nc) => nc.locale,
             PopoverContent::Battery(bat) => bat.locale,
             PopoverContent::Ime(ime) => ime.locale,
+            PopoverContent::SafelyRemove(sr) => sr.locale,
             PopoverContent::AboutPc(about) => about.locale,
             PopoverContent::WidgetGallery(gal) => gal.locale,
             PopoverContent::StackEditor(ed) => ed.locale,
@@ -589,6 +590,7 @@ impl PopoverState {
             PopoverContent::NotificationCenter(nc) => self.locale = nc.locale,
             PopoverContent::Battery(bat) => self.locale = bat.locale,
             PopoverContent::Ime(ime) => self.locale = ime.locale,
+            PopoverContent::SafelyRemove(sr) => self.locale = sr.locale,
             PopoverContent::AboutPc(about) => self.locale = about.locale,
             PopoverContent::WidgetGallery(gal) => {
                 self.locale = gal.locale;
@@ -655,6 +657,7 @@ impl PopoverState {
                 | PopoverContent::NotificationCenter(_)
                 | PopoverContent::Battery(_)
                 | PopoverContent::Ime(_)
+                | PopoverContent::SafelyRemove(_)
                 | PopoverContent::AboutPc(_)
                 | PopoverContent::WidgetGallery(_)
                 | PopoverContent::StackEditor(_)
@@ -844,6 +847,7 @@ impl PopoverState {
             PopoverContent::NotificationCenter(nc) => nc.locale = locale,
             PopoverContent::Battery(bat) => bat.locale = locale,
             PopoverContent::Ime(ime) => ime.locale = locale,
+            PopoverContent::SafelyRemove(sr) => sr.locale = locale,
             PopoverContent::AboutPc(about) => about.locale = locale,
             PopoverContent::WidgetGallery(gal) => gal.locale = locale,
             PopoverContent::StackEditor(ed) => ed.locale = locale,

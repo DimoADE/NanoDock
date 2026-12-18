@@ -235,6 +235,7 @@ impl ClassicState {
             self.folder = Some(index);
             self.closing_folder = None;
             self.folder_page = 0;
+            self.swipe_offset = 0.0;
             self.folder_anim.set_target_with_motion(1.0, reduce_motion);
             self.sync_folder_live(reduce_motion);
         }
@@ -245,6 +246,7 @@ impl ClassicState {
         let index = self.folder?;
         self.commit_title();
         self.folder = None;
+        self.swipe_offset = 0.0;
         if reduce_motion {
             self.closing_folder = None;
             self.folder_anim.snap(0.0);

@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use shell_compositor::ensure_menubar_overlay_topmost_interactive;
 use shell_win32::{
     FullscreenOverlayPeek, FullscreenOverlayPeekInput, FullscreenTransitionEvent,
-    FullscreenTransitionMachine, MonitorWindowMode, is_cursor_at_top_wake_edge,
+    FullscreenTransitionMachine, MENU_PEEK_CAPTION_GUARD_RIGHT_DIP, MonitorWindowMode,
+    is_cursor_at_top_wake_edge_with_right_guard,
 };
 
 use crate::layout::ShellWindowLayout;
@@ -21,7 +22,7 @@ use super::super::menubar_compositor::{MenuBarCompositorState, SecondaryMenuBarH
 fn tray_peek_delays(rt: &ShellRuntime) -> (u64, u64) {
     let store = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
     let prefs = &store.settings().preferences;
-    if prefs.tray_visibility == 2 {
+    if prefs.tray_visibility != 0 {
         (prefs.tray_delay.into(), prefs.hide_delay.into())
     } else {
         (0, shell_win32::PEEK_HIDE_DELAY_MS)
@@ -49,6 +50,7 @@ pub(super) struct PrimaryMenubarFsCtx<'a> {
     pub(super) mb_fs_exit_delay_ms: u64,
     pub(super) wake_dwell_ms: u64,
     pub(super) cursor_opt: Option<(i32, i32)>,
+    pub(super) mouse_button_down: bool,
     pub(super) layout: &'a ShellWindowLayout,
     pub(super) runtime: &'a Arc<ShellRuntime>,
     pub(super) menubar_compositor: &'a Arc<Mutex<MenuBarCompositorState>>,
@@ -58,7 +60,7 @@ pub(super) struct PrimaryMenubarFsCtx<'a> {
 pub(super) fn tick_primary_menubar_fullscreen(
     state: &mut PrimaryMenubarFsState,
     ctx: PrimaryMenubarFsCtx<'_>,
-) {
+) -> bool {
     let hidden = ctx.runtime.tray_hidden_on_monitor(ctx.runtime.primary_monitor_id());
     let events = state.machine.update_with_show_delay(
         ctx.now_ms,
@@ -71,6 +73,7 @@ pub(super) fn tick_primary_menubar_fullscreen(
     if hidden && !state.machine.is_transitioning() {
         tick_primary_menubar_fs_peek(state, &ctx);
     }
+    state.peek.is_menubar_armed()
 }
 
 fn handle_primary_menubar_fs_event(
@@ -136,15 +139,26 @@ fn handle_primary_menubar_fs_event(
 fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &PrimaryMenubarFsCtx<'_>) {
     let monitor = ctx.layout.monitor_bounds_px();
     let primary_scale = (ctx.layout.scale as f32).max(0.5);
-    let cursor_at_top_2dip = ctx.cursor_opt.is_some_and(|pt| {
-        is_cursor_at_top_wake_edge(
-            pt,
-            monitor.left,
-            monitor.right,
-            monitor.top,
-            primary_scale,
-        )
-    });
+    let primary_hmon = ctx.runtime.primary_monitor_id();
+    let has_covering_window = ctx
+        .runtime
+        .has_top_covering_window_on_monitor(primary_hmon);
+    let right_guard_dip = if !state.peeking && has_covering_window {
+        MENU_PEEK_CAPTION_GUARD_RIGHT_DIP
+    } else {
+        0.0
+    };
+    let cursor_at_top_2dip = !ctx.mouse_button_down
+        && ctx.cursor_opt.is_some_and(|pt| {
+            is_cursor_at_top_wake_edge_with_right_guard(
+                pt,
+                monitor.left,
+                monitor.right,
+                monitor.top,
+                primary_scale,
+                right_guard_dip,
+            )
+        });
     let cursor_in_menubar = state.peeking
         && ctx.cursor_opt.is_some_and(|(cx, cy)| {
             cx >= monitor.left
@@ -152,7 +166,6 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
                 && cy >= monitor.top
                 && cy <= monitor.top + ctx.layout.menubar_height_px() + 4
         });
-    let primary_hmon = ctx.runtime.primary_monitor_id();
     let primary_popover_open = ctx.runtime.is_menubar_popover_open()
         && (primary_hmon == 0 || ctx.runtime.active_focus_monitor() == primary_hmon);
     let (activation, hide) = tray_peek_delays(ctx.runtime);
@@ -198,6 +211,7 @@ pub(super) struct SecondaryMenubarsFsCtx<'a> {
     pub(super) mb_fs_exit_delay_ms: u64,
     pub(super) wake_dwell_ms: u64,
     pub(super) cursor_opt: Option<(i32, i32)>,
+    pub(super) mouse_button_down: bool,
     pub(super) runtime: &'a Arc<ShellRuntime>,
     pub(super) secondary_menubar_host: &'a Arc<Mutex<SecondaryMenuBarHost>>,
 }
@@ -349,10 +363,26 @@ fn tick_secondary_menubar_fs_peek(
     let sec_layout = sec_rt.current_layout();
     let sec_mon = sec_layout.monitor_bounds_px();
     let sec_scale = (sec_layout.scale as f32).max(0.5);
-    let at_top_2dip = ctx.cursor_opt.is_some_and(|pt| {
-        is_cursor_at_top_wake_edge(pt, sec_mon.left, sec_mon.right, sec_mon.top, sec_scale)
-    });
     let prev_peek = sec_rt.fullscreen_peeking.load(Ordering::Acquire);
+    let has_covering_window = ctx
+        .runtime
+        .has_top_covering_window_on_monitor(sec_rt.hmonitor);
+    let right_guard_dip = if !prev_peek && has_covering_window {
+        MENU_PEEK_CAPTION_GUARD_RIGHT_DIP
+    } else {
+        0.0
+    };
+    let at_top_2dip = !ctx.mouse_button_down
+        && ctx.cursor_opt.is_some_and(|pt| {
+            is_cursor_at_top_wake_edge_with_right_guard(
+                pt,
+                sec_mon.left,
+                sec_mon.right,
+                sec_mon.top,
+                sec_scale,
+                right_guard_dip,
+            )
+        });
     let in_mb = prev_peek
         && ctx.cursor_opt.is_some_and(|(cx, cy)| {
             cx >= sec_mon.left

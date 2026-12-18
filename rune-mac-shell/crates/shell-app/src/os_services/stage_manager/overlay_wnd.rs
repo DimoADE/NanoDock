@@ -33,8 +33,8 @@ use super::bus::{BusEvent, LockFreeShellBus};
 use super::flight_wnd::StageFlightCanvasWindow;
 use super::overlay_scene::{
     StageGpuShared, StageSidebarRenderInput, clear_swap_transparent, create_dcomp_swap_chain,
-    draw_stage_scene, ensure_swap_geometry, position_stage_window_below_shell_overlays,
-    recreate_swap_rtv,
+    draw_stage_scene, position_stage_window_below_shell_overlays, prepare_swap_geometry,
+    recreate_swap_rtv, reveal_stage_window,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -234,7 +234,8 @@ impl StageSidebarWindow {
             return Ok(());
         }
 
-        ensure_swap_geometry(
+        let was_visible = self.visible;
+        prepare_swap_geometry(
             self.hwnd,
             gpu,
             &self.swap,
@@ -244,10 +245,9 @@ impl StageSidebarWindow {
             input.origin_phys,
             input.size_phys,
             &input.shell_anchors,
-            !self.visible,
+            was_visible,
             !input.skip_zorder_and_rgn_mutation,
         )?;
-        self.visible = true;
         self.last_mode = input.mode;
 
         self.sync_hit_state_and_rgn(input);
@@ -276,6 +276,17 @@ impl StageSidebarWindow {
             &input.cards,
             &input.badge_groups,
         );
+        if !was_visible {
+            gpu.commit_dcomp();
+            reveal_stage_window(
+                self.hwnd,
+                self.origin_phys,
+                self.size_phys,
+                &input.shell_anchors,
+                !input.skip_zorder_and_rgn_mutation,
+            );
+            self.visible = true;
+        }
         Ok(())
     }
 

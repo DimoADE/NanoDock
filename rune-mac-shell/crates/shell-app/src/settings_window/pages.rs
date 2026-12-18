@@ -356,10 +356,10 @@ impl ShellRuntime {
                 choice(prefs.tray_visibility as usize, &[AlwaysShow, Avoid, Hide]),
             ),
         ];
-        if prefs.tray_visibility == 2 {
+        if prefs.tray_visibility != 0 {
             pages[2].extend([
-                (HideDelay, Step(prefs.hide_delay, 0, 5000, 50)),
                 (TrayDelay, Step(prefs.tray_delay, 0, 2000, 50)),
+                (HideDelay, Step(prefs.hide_delay, 0, 5000, 50)),
             ]);
         }
         pages[2].extend([

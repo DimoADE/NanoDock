@@ -173,6 +173,7 @@ pub fn apply_wpn_event_to_history(
             owned_after_remove.retain(|id| live_ids.contains(id));
             items.len() != before
         }
+        WpnEvent::BadgeChanged => false,
     }
 }
 

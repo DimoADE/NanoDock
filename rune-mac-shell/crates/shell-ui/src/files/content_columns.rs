@@ -14,9 +14,7 @@ use crate::colors::FilesColors;
 use crate::i18n::files::files_strings;
 
 use super::content_list::collect_context_paths;
-use super::drag::{
-    OUTBOUND_DRAG_SOURCE_OPACITY, attach_entry_drag, is_outbound_dragging_path,
-};
+use super::drag::{attach_entry_drag, entry_dim_opacity};
 use super::entry_icon::build_entry_icon_slot;
 use super::model::{
     FilesAction, FilesColumnPreview, FilesContextMenuState, FilesEntryItem, FilesTabState,
@@ -289,7 +287,7 @@ fn build_column_row(
     let drag_id = entry.id.clone();
     let drag_is_dir = entry.is_dir;
     let is_dir = entry.is_dir || entry.is_archive;
-    let is_dragging = is_outbound_dragging_path(state, &entry.path);
+    let dim_opacity = entry_dim_opacity(state, &entry.path);
 
     let mut r = attach_entry_drag(
         row()
@@ -305,11 +303,7 @@ fn build_column_row(
             .radius(6.0)
             .center_y()
             .fill(bg)
-            .opacity(if is_dragging {
-                OUTBOUND_DRAG_SOURCE_OPACITY
-            } else {
-                1.0
-            })
+            .opacity(dim_opacity)
             .hover(if is_selected { bg } else { colors.row_hover_bg })
             .hit()
             .no_window_drag(),

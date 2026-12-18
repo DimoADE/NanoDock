@@ -1332,3 +1332,29 @@ fn external_foreground_alt_tab_reveals_incoming_immediately_without_static_proxy
     )));
     assert!(eng.is_disjoint_invariant_valid("MON1"));
 }
+
+#[test]
+fn opening_new_window_b_while_a_is_active_opens_b_directly_and_flies_a_to_sidebar() {
+    let mut eng = StageManagerEngine::new(StageManagerConfig {
+        enabled: true,
+        group_same_app_windows_together: false,
+        ..Default::default()
+    });
+    let r = Rect2D::from_xywh(160.0, 80.0, 1000.0, 700.0);
+    let eff_a = eng.upsert_window(win_rec(10, "MON1", "app_a", r));
+    assert!(eff_a.is_empty());
+
+    // Opening brand-new app B from Dock while A is open must NOT cover B with an incoming
+    // sidebar proxy card (`incoming_hwnds == []`); B shows directly while A flies to sidebar.
+    let eff_b = eng.upsert_window(win_rec(20, "MON1", "app_b", r));
+    assert!(eff_b.iter().any(|e| matches!(
+        e,
+        StageEffect::ShowWindowGroup { hwnds, focus_hwnd: Some(20), .. } if hwnds == &vec![20]
+    )));
+    assert!(eff_b.iter().any(|e| matches!(
+        e,
+        StageEffect::BeginFlightTransition { incoming_hwnds, outgoing_hwnds, .. }
+            if incoming_hwnds.is_empty() && outgoing_hwnds == &vec![10]
+    )));
+    assert!(eng.is_disjoint_invariant_valid("MON1"));
+}

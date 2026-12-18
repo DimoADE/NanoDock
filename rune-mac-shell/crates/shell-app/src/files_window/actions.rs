@@ -68,6 +68,9 @@ impl FilesWindowController {
                 ctrl,
                 shift,
             } => self.select_entry(*pane, *index, *ctrl, *shift, state),
+            FilesAction::SetSelectionPaths { pane, paths } => {
+                self.set_selection_paths(*pane, paths, state);
+            }
             FilesAction::SelectAll(pane) | FilesAction::InvertSelection(pane) => {
                 let invert = matches!(action, FilesAction::InvertSelection(_));
                 self.select_visible((*pane).min(self.panes.len() - 1), invert, state);
@@ -250,12 +253,9 @@ impl FilesWindowController {
 
     fn go_up(&mut self, pane_idx: usize, state: &mut NanoFilesState) {
         let pane = pane_idx.min(self.panes.len() - 1);
-        let parent_loc = self.panes[pane].current().and_then(|tab| match &tab.location {
-            BrowseLocation::Home => None,
-            BrowseLocation::Local(p) => p.parent().map(|par| BrowseLocation::Local(par.to_path_buf())),
-            BrowseLocation::Archive(uri) => Some(uri.parent_location()),
-            BrowseLocation::SearchResults { root, .. } => Some(BrowseLocation::Local(root.clone())),
-        });
+        let parent_loc = self.panes[pane]
+            .current()
+            .and_then(|tab| shell_files::parent_browse_location(&tab.location));
         if let Some(loc) = parent_loc {
             self.navigate_pane_internal(pane, loc, true);
             self.sync_pane_into_ui(pane, state);
@@ -271,7 +271,8 @@ impl FilesWindowController {
                 .find(|e| e.path == path)
                 .map(|e| (e.is_dir, e.is_archive))
         });
-        let is_dir = entry_meta.map_or_else(|| path.is_dir(), |(d, _)| d);
+        let is_dir = entry_meta
+            .map_or_else(|| shell_files::is_unc_server_root(&path) || path.is_dir(), |(d, _)| d);
         let is_archive = entry_meta.is_some_and(|(_, a)| a) || is_supported_archive(&path);
         if !is_dir && is_archive && self.archive_enabled
             && let Some(rt) = self.runtime.upgrade()
@@ -414,6 +415,40 @@ impl FilesWindowController {
         if let Some(ui_tab_mut) = state.pane_mut(pane).current_tab_mut() {
             ui_tab_mut.selected_ids = selected_ids;
             ui_tab_mut.focused_index = Some(index);
+            ui_tab_mut.status_text = status;
+        }
+    }
+
+    fn set_selection_paths(
+        &mut self,
+        pane_idx: usize,
+        paths: &[String],
+        state: &mut NanoFilesState,
+    ) {
+        let pane = pane_idx.min(self.panes.len() - 1);
+        self.active_pane = pane;
+        state.active_pane = pane;
+        let total = state
+            .pane(pane)
+            .current_tab()
+            .map_or(0, |tab| tab.entries.len());
+        let first_idx = paths.first().and_then(|first| {
+            state.pane(pane).current_tab().and_then(|tab| {
+                tab.entries
+                    .iter()
+                    .position(|e| e.path.eq_ignore_ascii_case(first))
+            })
+        });
+        let Some(tab) = self.panes[pane].current_mut() else {
+            return;
+        };
+        tab.selected_paths = paths.iter().map(PathBuf::from).collect();
+        tab.last_anchor_index = first_idx;
+        let selected_ids: Vec<String> = paths.to_vec();
+        let status = format_status_text(total, selected_ids.len(), self.locale);
+        if let Some(ui_tab_mut) = state.pane_mut(pane).current_tab_mut() {
+            ui_tab_mut.selected_ids = selected_ids;
+            ui_tab_mut.focused_index = first_idx;
             ui_tab_mut.status_text = status;
         }
     }

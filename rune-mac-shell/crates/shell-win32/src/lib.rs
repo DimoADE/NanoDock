@@ -29,6 +29,7 @@ pub mod monitor_topology;
 pub mod photo_loader;
 pub mod process_monitor;
 pub mod raii;
+pub mod removable_devices;
 pub mod taskmgr_takeover;
 pub mod tray;
 pub mod tray_popup_detector;
@@ -56,9 +57,9 @@ pub use appbar::{
 pub use badges::{
     ActionCenterToast, ActionCenterToastDetail, BadgeSeenStore, ToastXmlMetadata,
     compute_unread_badge_count, current_windows_filetime, filetime_to_unix_secs,
-    friendly_app_name_from_primary_id, parse_toast_xml_metadata, parse_toast_xml_texts,
-    parse_unread_count_from_title, query_action_center_toast_details, query_action_center_toasts,
-    resolve_toast_icon_uri,
+    friendly_app_name_from_primary_id, notification_app_id_matches_dock,
+    parse_toast_xml_metadata, parse_toast_xml_texts, parse_unread_count_from_title,
+    query_action_center_toast_details, query_action_center_toasts, resolve_toast_icon_uri,
 };
 pub use controls::{
     AboutPcInfo, LaunchResult, MediaStatus, TileMode, WifiStatus, WindowAction,
@@ -130,11 +131,12 @@ pub use dpi::{
     enumerate_all_monitor_metrics, query_monitor_metrics_for_hwnd, query_primary_monitor_metrics,
 };
 pub use drop_target::{
-    DropKeyState, DropTargetEvent, DropTargetHandler, DropZoneEffect, FilesDropEffect,
-    FilesDropEvent, FilesDropHandler, OleDropTargetGuard, OleThreadGuard, OutboundDragResult,
-    build_hdrop_payload_bytes, create_file_list_data_object, format_double_null_file_list,
-    open_files_with_target, read_clipboard_file_paths, read_clipboard_file_transfer, write_clipboard_file_paths, recycle_files, register_files_drop_target,
-    start_file_drag_drop,
+    DragGhostBitmap, DropKeyState, DropTargetEvent, DropTargetHandler, DropZoneEffect,
+    FilesDropEffect, FilesDropEvent, FilesDropHandler, OleDropTargetGuard, OleThreadGuard,
+    OutboundDragResult, build_hdrop_payload_bytes, create_file_list_data_object,
+    format_double_null_file_list, open_files_with_target, read_clipboard_file_paths,
+    read_clipboard_file_transfer, recycle_files, register_files_drop_target,
+    render_compact_drag_ghost_pill, start_file_drag_drop, write_clipboard_file_paths,
 };
 pub use explorer_guard::{
     DesktopRestoreReport, ESCAPE_HOTKEY_ID, ESCAPE_HOTKEY_VK, EscapeHotkeyListener, ExplorerGuard,
@@ -207,7 +209,8 @@ pub use icons::{
     downscale_icon_rgba_fast, extract_icon_for_app, extract_icon_for_app_native,
     extract_icon_for_shortcut,
     extract_icon_from_apps_folder, extract_icon_from_hwnd, extract_icon_from_path,
-    extract_uwp_unplated_icon, fit_custom_icon, load_custom_icon_from_path,
+    extract_open_with_app_icon, extract_uwp_unplated_icon, fit_custom_icon,
+    load_custom_icon_from_path,
     load_image_icon_from_path_no_shell_fallback,
     normalize_icons_batch_parallel, normalize_shell_parsing_path, parse_app_exec_link_buffer,
     pick_application_files_multi, pick_icon_file, resolve_app_exec_alias,
@@ -235,13 +238,13 @@ pub use interaction::{
     HOME_INDICATOR_KEEP_OPEN_MARGIN_DIP, HOME_INDICATOR_SEAM_RECHECK_MS,
     HOVER_SWITCH_CLICK_GRACE_MS, HomeIndicatorMonitorGeometry, HomeIndicatorMoveInput,
     HomeIndicatorWakeDecision, HomeIndicatorWakeMachine, MENU_CLICK_VS_DRAG_THRESHOLD_MS,
-    MENU_PEEK_STRIP_DIP, MenuBarGestureAction, MenuBarGestureEvent, MenuBarGestureFsm,
-    MenuBarGestureState, MenuSessionAction, MenuSessionEvent, MenuSessionFsm, MenuSessionState,
-    MenuSessionTrigger, PEEK_HIDE_DELAY_MS, PEEK_KEEP_OPEN_BUFFER_DIP, PEEK_WAKE_DWELL_MS,
-    PEEK_WAKE_STRIP_DIP, PopoverReleaseHit, PopoverToggleDecision, SUB_OVERLAY_RELEASE_GRACE_MS,
-    SubOverlayHoldLock, compute_expanded_dock_keep_open_rect_px,
-    compute_expanded_dock_keep_open_rect_px_with_margin, compute_home_indicator_geometry,
-    decide_toggle_transition, is_cursor_at_bottom_wake_edge, is_cursor_at_top_wake_edge,
+    MENU_PEEK_CAPTION_GUARD_RIGHT_DIP, MENU_PEEK_STRIP_DIP, MenuBarGestureAction, MenuBarGestureEvent, MenuBarGestureFsm, MenuBarGestureState,
+    MenuSessionAction, MenuSessionEvent, MenuSessionFsm, MenuSessionState, MenuSessionTrigger,
+    PEEK_HIDE_DELAY_MS, PEEK_KEEP_OPEN_BUFFER_DIP, PEEK_WAKE_DWELL_MS, PEEK_WAKE_STRIP_DIP,
+    PopoverReleaseHit, PopoverToggleDecision, SUB_OVERLAY_RELEASE_GRACE_MS, SubOverlayHoldLock,
+    compute_expanded_dock_keep_open_rect_px, compute_expanded_dock_keep_open_rect_px_with_margin,
+    compute_home_indicator_geometry, decide_toggle_transition, is_cursor_at_bottom_wake_edge,
+    is_cursor_at_top_wake_edge, is_cursor_at_top_wake_edge_with_right_guard,
 };
 pub use logger::{
     init_shell_logger, init_shell_logger_with_level, is_debug_log_enabled, log_error,
@@ -266,6 +269,11 @@ pub use raii::{
     enumerate_wts_processes, get_gui_resource_counts, get_process_handle_count,
     get_process_memory_bytes, get_process_resource_snapshot, is_current_process_elevated,
     is_window_uipi_elevated,
+};
+pub use removable_devices::{
+    EjectDeviceOutcome, RemovableDeviceInfo, RemovableDeviceKind, RemovableVolumeInfo,
+    eject_removable_device, enumerate_removable_devices, is_safely_remove_hardware_tray_entry,
+    open_devices_and_printers,
 };
 pub use taskmgr_takeover::{
     MonitorWakeListener, OPEN_MONITOR_FLAG, RESTORE_TASKMGR_FLAG, TaskMgrTakeoverStatus,

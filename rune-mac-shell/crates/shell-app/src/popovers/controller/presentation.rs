@@ -63,11 +63,26 @@ fn push_popover_state_content(
     let active_cfg = runtime.current_motion_config();
     let is_headless = runtime.is_headless;
     let active_dark = runtime.effective_dark_theme();
-    if let Some(state) = state {
+    let (frosted, glass_tinted, blur_percent) = {
+        let store = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let s = store.settings();
+        (
+            s.preferences.frosted,
+            s.glass_style == shell_win32::dock_store::GlassStyle::Tinted,
+            s.preferences.blur,
+        )
+    };
+    let apply_common = move |state: &mut shell_ui::PopoverState| {
         state.set_locale(active_locale);
         if !is_headless {
             state.dark = active_dark;
         }
+        state.frosted = frosted;
+        state.glass_tinted = glass_tinted;
+        state.blur_percent = blur_percent;
         state.set_motion_config(active_cfg);
         state.set_reduce_motion(active_rm);
         state.set_reduce_transparency(active_rt);
@@ -79,23 +94,12 @@ fn push_popover_state_content(
         } else {
             state.switch_content(content);
         }
+    };
+    if let Some(state) = state {
+        apply_common(state);
     } else {
         runtime.popover_handle.update(move |state, _| {
-            state.set_locale(active_locale);
-            if !is_headless {
-                state.dark = active_dark;
-            }
-            state.set_motion_config(active_cfg);
-            state.set_reduce_motion(active_rm);
-            state.set_reduce_transparency(active_rt);
-            state.set_option_alt_held(active_alt);
-            state.set_shadow_margin_dip(shadow_margin);
-            state.set_submenu_side(submenu_side);
-            if animate_entrance {
-                state.open(content);
-            } else {
-                state.switch_content(content);
-            }
+            apply_common(state);
         });
     }
 }
@@ -689,9 +693,6 @@ impl PopoverController {
                 .and_then(shell_ui::popover::floating_panel_regions)
                 .is_some();
         let mut hidden_backdrop = None;
-        if !is_floating_panel {
-            self.stop_glass_capture(Some(runtime));
-        }
         let active_backdrop = if is_floating_panel || reduce_transparency {
             if let Some(bd) = self.backdrop.as_mut() {
                 let _ = bd.hide();
@@ -715,6 +716,18 @@ impl PopoverController {
         }
         if is_floating_panel {
             let _ = self.sync_floating_backdrop(reduce_transparency, Some(runtime));
+        } else {
+            self.sync_standard_popover_glass_capture(
+                runtime,
+                outer_rect_px,
+                [
+                    card_rect_px.left,
+                    card_rect_px.top,
+                    card_rect_px.right,
+                    card_rect_px.bottom,
+                ],
+                reduce_transparency,
+            );
         }
 
         if wants_keyboard_focus {
@@ -828,8 +841,49 @@ impl PopoverController {
         true
     }
 
-    /// Synchronizes an open Popover window's `HostBackdropController` immediately when OS
-    /// `Reduce Transparency` toggles on or off.
+    pub(super) fn sync_standard_popover_glass_capture(
+        &mut self,
+        runtime: &ShellRuntime,
+        outer_rect_px: RectPx,
+        lens_rect_px: [i32; 4],
+        reduce_transparency: bool,
+    ) {
+        let (frosted, blur_percent) = {
+            let store = runtime
+                .settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let p = &store.settings().preferences;
+            (p.frosted, p.blur)
+        };
+        if let Some(bd) = self.backdrop.as_mut() {
+            let _ = bd.set_blur_sigma(
+                shell_ui::surface_material::frost_radius_for_blur(blur_percent) * 0.5,
+            );
+        }
+        if let Some(slot) = &self.lens_backdrop_tint {
+            slot.set([0.0; 4]);
+        }
+        self.mist = None;
+        runtime.set_center_mist_hwnd(0);
+        let want_liquid =
+            !reduce_transparency && !frosted && self.hwnd != 0 && !self.is_window_fan_open();
+        if want_liquid && let Some(capture) = &mut self.capture {
+            capture.sync_with_lens(
+                self.hwnd,
+                (outer_rect_px.left, outer_rect_px.top),
+                (outer_rect_px.width(), outer_rect_px.height()),
+                Some(lens_rect_px),
+                true,
+                self.allow_screenshots,
+            );
+        } else if let Some(capture) = &mut self.capture {
+            capture.stop();
+        }
+    }
+
+    /// Synchronizes an open Popover window's `HostBackdropController` and Liquid Glass capture
+    /// immediately when OS `Reduce Transparency` or global surface style toggles.
     pub fn sync_reduce_transparency_backdrop(
         &mut self,
         reduce_transparency: bool,
@@ -846,6 +900,7 @@ impl PopoverController {
             return;
         }
         if reduce_transparency {
+            self.stop_glass_capture(Some(runtime));
             if let Some(bd) = self.backdrop.as_mut() {
                 let _ = bd.hide();
             }
@@ -874,6 +929,17 @@ impl PopoverController {
             size_dip,
             radius_dip,
             scale,
+        );
+        self.sync_standard_popover_glass_capture(
+            runtime,
+            outer_rect_px,
+            [
+                card_rect_px.left,
+                card_rect_px.top,
+                card_rect_px.right,
+                card_rect_px.bottom,
+            ],
+            reduce_transparency,
         );
     }
 }
