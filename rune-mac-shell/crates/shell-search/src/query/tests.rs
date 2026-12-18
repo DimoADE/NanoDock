@@ -289,3 +289,31 @@ fn benchmark_120k_nodes_parallel_scan_latency_and_cancellation() {
     let cancelled = execute_query(&[vol], &req, &frecency, true, &gen_c, 1);
     assert!(cancelled.hits.is_empty());
 }
+
+#[test]
+fn benchmark_50k_parent_substring_and_snapshot_memory() {
+    let mut vol = VolumeIndex::new(0, r"C:\".into(), "bench".into(), String::new(), VolumeFsKind::Ntfs);
+    vol.reserve(50_001);
+    for i in 0..50_000 {
+        vol.push_resolved_record(Fid::from_ntfs(i + 10), 50_000, &format!("Module_{i:05}_Report.rs"), 0, None);
+    }
+    vol.push_resolved_record(Fid::from_ntfs(1), PARENT_ROOT, "Workspace", file_attr::DIRECTORY, None);
+    let published = vol.read_snapshot();
+    eprintln!("writer={} published={} n={}", vol.estimated_memory_bytes(), published.estimated_memory_bytes(), published.len());
+    assert!(published.estimated_memory_bytes() < 50 * published.len());
+    assert!(published.snapshot_fids().is_none());
+    let volumes = [Arc::new(published)];
+    let counter = AtomicU64::new(1);
+    let frecency = FrecencyStore::new();
+    for query in ["report", r"parent:C:\Workspace"] {
+        let req = SearchQueryRequest { query: query.into(), limit: 25, ..Default::default() };
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let response = execute_query(&volumes, &req, &frecency, false, &counter, 1);
+            assert_eq!(response.total_matched, 50_000);
+            assert_eq!(response.hits.len(), 25);
+            times.push(response.elapsed_us);
+        }
+        eprintln!("{query} us: {times:?}");
+    }
+}

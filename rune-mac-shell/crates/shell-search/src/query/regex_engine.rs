@@ -172,7 +172,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> Result<RegexAst, String> {
-        let ch = self.next().ok_or_else(|| "unexpected end of regex".to_string())?;
+        let ch = self
+            .next()
+            .ok_or_else(|| "unexpected end of regex".to_string())?;
         match ch {
             '.' => Ok(RegexAst::Matcher(CharMatcher::Any)),
             '^' => Ok(RegexAst::AnchorStart),
@@ -196,7 +198,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_escape(&mut self) -> Result<RegexAst, String> {
-        let ch = self.next().ok_or_else(|| "dangling backslash in regex".to_string())?;
+        let ch = self
+            .next()
+            .ok_or_else(|| "dangling backslash in regex".to_string())?;
         let matcher = match ch {
             'd' => CharMatcher::Shorthand(Shorthand::Digit),
             'D' => CharMatcher::Shorthand(Shorthand::NonDigit),
@@ -233,7 +237,9 @@ impl<'a> Parser<'a> {
             }
             first = false;
             if ch == '\\' {
-                let esc = self.next().ok_or_else(|| "dangling escape in [...]".to_string())?;
+                let esc = self
+                    .next()
+                    .ok_or_else(|| "dangling escape in [...]".to_string())?;
                 match esc {
                     'd' => shorthands.push(Shorthand::Digit),
                     'D' => shorthands.push(Shorthand::NonDigit),
@@ -247,7 +253,9 @@ impl<'a> Parser<'a> {
             }
             if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']') {
                 self.next();
-                let hi = self.next().ok_or_else(|| "incomplete range in [...]".to_string())?;
+                let hi = self
+                    .next()
+                    .ok_or_else(|| "incomplete range in [...]".to_string())?;
                 let (lo, hi) = if ch <= hi { (ch, hi) } else { (hi, ch) };
                 ranges.push((lo, hi));
             } else {
@@ -403,6 +411,14 @@ impl NfaBuilder {
     }
 }
 
+#[derive(Default)]
+struct RegexScratch {
+    cur_starts: Vec<Option<usize>>,
+    next_starts: Vec<Option<usize>>,
+    cur_list: Vec<usize>,
+    next_list: Vec<usize>,
+}
+
 impl BoundedRegex {
     /// Compiles `pattern` into a Thompson NFA with step protection.
     pub fn compile(pattern: &str, case_insensitive: bool) -> Result<Self, String> {
@@ -429,11 +445,25 @@ impl BoundedRegex {
 
     /// Finds the leftmost match byte span `(start, end)` in `text` using Thompson NFA simulation.
     pub fn find(&self, text: &str) -> Option<(usize, usize)> {
-        let n = self.states.len();
-        let mut cur_starts: Vec<Option<usize>> = vec![None; n];
-        let mut next_starts: Vec<Option<usize>> = vec![None; n];
-        let mut cur_list: Vec<usize> = Vec::with_capacity(n.min(64));
-        let mut next_list: Vec<usize> = Vec::with_capacity(n.min(64));
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<RegexScratch> = Default::default();
+        }
+        SCRATCH.with_borrow_mut(|scratch| self.find_with_scratch(text, scratch))
+    }
+
+    fn find_with_scratch(&self, text: &str, scratch: &mut RegexScratch) -> Option<(usize, usize)> {
+        let RegexScratch {
+            cur_starts,
+            next_starts,
+            cur_list,
+            next_list,
+        } = scratch;
+        for starts in [&mut *cur_starts, &mut *next_starts] {
+            starts.clear();
+            starts.resize(self.states.len(), None);
+        }
+        cur_list.clear();
+        next_list.clear();
         let mut steps = 0usize;
         let mut best: Option<(usize, usize)> = None;
 
@@ -450,8 +480,8 @@ impl BoundedRegex {
                     byte_pos,
                     byte_pos == 0,
                     at_end,
-                    &mut cur_starts,
-                    &mut cur_list,
+                    cur_starts,
+                    cur_list,
                     &mut steps,
                 );
             }
@@ -467,7 +497,7 @@ impl BoundedRegex {
             let next_byte = ch_pos + ch.len_utf8();
             let next_at_end = next_byte == total_len;
 
-            for &st in &cur_list {
+            for &st in cur_list.iter() {
                 steps += 1;
                 if steps > self.max_steps {
                     return best;
@@ -483,19 +513,19 @@ impl BoundedRegex {
                         origin,
                         false,
                         next_at_end,
-                        &mut next_starts,
-                        &mut next_list,
+                        next_starts,
+                        next_list,
                         &mut steps,
                     );
                 }
             }
 
-            for &st in &cur_list {
+            for &st in cur_list.iter() {
                 cur_starts[st] = None;
             }
             cur_list.clear();
-            std::mem::swap(&mut cur_starts, &mut next_starts);
-            std::mem::swap(&mut cur_list, &mut next_list);
+            std::mem::swap(cur_starts, next_starts);
+            std::mem::swap(cur_list, next_list);
             byte_pos = next_byte;
 
             if best.is_some() && cur_list.is_empty() {

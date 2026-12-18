@@ -41,7 +41,7 @@ fn snapshot_roundtrip_and_corruption_recovery() {
     assert_eq!(dv.last_usn, 999_888);
     assert_eq!(dv.name_of(f), "方案设计.md");
     assert_eq!(dv.pinyin_of(f), Some(py.as_str()));
-    assert_eq!(dv.fid_to_node.get(&Fid::from_ntfs(20)), Some(&f));
+    assert_eq!(dv.node_for_fid(Fid::from_ntfs(20)), Some(f));
     let mut p = String::new();
     build_full_path(dv, f, &mut p);
     assert_eq!(p, r"C:\Docs\方案设计.md");
@@ -77,4 +77,25 @@ fn snapshot_roundtrip_and_corruption_recovery() {
     fs::write(&snap_path, b"corrupt data").expect("corrupt write");
     assert!(load_snapshot(&snap_path).expect("safe").is_none());
     let _ = fs::remove_file(&snap_path);
+}
+
+#[test]
+fn published_snapshot_uses_original_fid_prefix_and_skips_tombstones() {
+    use crate::snapshot::codec::{PublishedVolume, encode_published};
+    let mut writer = VolumeIndex::new(0, r"C:\".into(), "vol".into(), String::new(), VolumeFsKind::Ntfs);
+    writer.push_resolved_record(Fid(1), PARENT_ROOT, "gone", 0, None);
+    writer.push_resolved_record(Fid(2), PARENT_ROOT, "Dir", file_attr::DIRECTORY, None);
+    writer.push_resolved_record(Fid(3), 1, "File.RS", 0, None);
+    writer.mark_deleted(0);
+    let published = PublishedVolume::new(&writer);
+    writer.push_resolved_record(Fid(4), 1, "later", 0, None);
+    let mut bytes = encode_published(&[published]).unwrap();
+    let vols = decode_snapshot(&bytes).unwrap().unwrap();
+    assert_eq!(vols[0].len(), 2);
+    assert_eq!(vols[0].parent_ids[1], 0);
+    assert_eq!(vols[0].node_for_fid(Fid(3)), Some(1));
+    assert_eq!(vols[0].node_for_fid(Fid(4)), None);
+    bytes[..8].copy_from_slice(b"NSIDX01\0");
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert!(decode_snapshot(&bytes).unwrap().is_none());
 }

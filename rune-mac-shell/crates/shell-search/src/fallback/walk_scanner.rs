@@ -7,8 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::hydrate::worker::filetime_to_epoch_secs;
-use crate::index::volume_index::{ExcludeFilter, LazyMeta, PARENT_ROOT, VolumeIndex};
+use crate::index::volume_index::{ExcludeFilter, PARENT_ROOT, VolumeIndex};
 use crate::query::pinyin::{extract_pinyin_initials_string, has_cjk_ideograph};
 use crate::usn::types::{Fid, VolumeFsKind, file_attr};
 
@@ -56,7 +55,7 @@ pub fn normalize_root_mount(root: &Path) -> String {
 
 /// Deterministic 128-bit FNV-1a synthetic `Fid` derived from a lowercased path string.
 ///
-/// Allows Tier C fallback nodes to share `VolumeIndex::fid_to_node` lookup semantics with NTFS.
+/// Allows Tier C fallback nodes to share `VolumeIndex::node_for_fid` lookup semantics with NTFS.
 pub fn path_to_synthetic_fid(lower_path: &str) -> Fid {
     const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
@@ -211,7 +210,7 @@ fn scan_single_mount(
 
             let lower_full_key = child_path.to_string_lossy().to_lowercase();
             let fid = path_to_synthetic_fid(&lower_full_key);
-            if vol.fid_to_node.contains_key(&fid) {
+            if vol.node_for_fid(fid).is_some() {
                 continue;
             }
 
@@ -223,19 +222,6 @@ fn scan_single_mount(
             };
 
             let local_id = vol.push_resolved_record(fid, parent_id, &name, attrs, py.as_deref());
-            if let Some(ref m) = meta {
-                let mtime = filetime_to_epoch_secs(
-                    m.last_write_time() as u32,
-                    (m.last_write_time() >> 32) as u32,
-                );
-                vol.set_meta(
-                    local_id,
-                    LazyMeta {
-                        size_bytes: if is_dir { 0 } else { m.file_size() },
-                        modified_epoch_secs: mtime,
-                    },
-                );
-            }
 
             // Do not traverse symlink / junction reparse points to prevent directory cycles.
             if is_dir && !is_reparse {
@@ -266,7 +252,7 @@ pub(crate) fn ensure_ancestor_chain(
         let lower_key = cur_path.to_string_lossy().to_lowercase();
         let fid = path_to_synthetic_fid(&lower_key);
 
-        if let Some(&existing) = vol.fid_to_node.get(&fid) {
+        if let Some(existing) = vol.node_for_fid(fid) {
             parent_id = existing;
             continue;
         }
@@ -282,20 +268,6 @@ pub(crate) fn ensure_ancestor_chain(
             None
         };
         let local_id = vol.push_resolved_record(fid, parent_id, &seg, attrs, py.as_deref());
-        if let Some(ref m) = meta {
-            let is_dir = (attrs & file_attr::DIRECTORY) != 0;
-            let mtime = filetime_to_epoch_secs(
-                m.last_write_time() as u32,
-                (m.last_write_time() >> 32) as u32,
-            );
-            vol.set_meta(
-                local_id,
-                LazyMeta {
-                    size_bytes: if is_dir { 0 } else { m.file_size() },
-                    modified_epoch_secs: mtime,
-                },
-            );
-        }
         parent_id = local_id;
     }
 

@@ -1,20 +1,22 @@
 //! Multi-threaded chunked query executor with `AtomicU64` generation cancellation and ranking.
 
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::hydrate::worker::hydrate_volume_candidates;
+use crate::hydrate::worker::query_file_meta;
 use crate::index::arena::GlobalNodeId;
 use crate::index::tree_path::{
     build_full_path, build_lower_full_path, build_parent_path, find_node_by_path,
     is_under_ancestor, node_depth,
 };
-use crate::index::volume_index::{PARENT_ROOT, VolumeIndex, node_attr};
-use crate::query::ast::QueryExpr;
+use crate::index::volume_index::{LazyMeta, PARENT_ROOT, VolumeIndex, node_attr};
 use crate::query::frecency::FrecencyStore;
-use crate::query::matcher::{MatchOptions, MatchScratch, eval_query_expr, matches_category};
+use crate::query::matcher::{
+    CompiledVolumeQuery, MatchOptions, MatchScratch, eval_compiled, matches_category,
+};
 use crate::query::parser::{ParseOptions, parse_query};
 use crate::service::types::{
     SearchCategory, SearchHit, SearchQueryRequest, SearchResponse, SearchSortColumn,
@@ -50,6 +52,53 @@ pub fn execute_query(
     generation_counter: &AtomicU64,
     my_generation: u64,
 ) -> SearchResponse {
+    let prefilters = build_volume_prefilters(volumes, req.parent_filter.as_deref(), req.max_depth);
+    execute_filtered(
+        volumes,
+        req,
+        frecency,
+        match_pinyin,
+        generation_counter,
+        my_generation,
+        &prefilters,
+    )
+}
+
+pub(crate) fn execute_under_directory(
+    volumes: &[Arc<VolumeIndex>],
+    req: &SearchQueryRequest,
+    frecency: &FrecencyStore,
+    match_pinyin: bool,
+) -> Option<SearchResponse> {
+    let filters = build_volume_prefilters(volumes, req.parent_filter.as_deref(), req.max_depth);
+    let covered = volumes.iter().zip(&filters).any(|(vol, pf)| {
+        !pf.skip_volume
+            && (pf.ancestor_local_id != Some(PARENT_ROOT)
+                || (vol.live_count > 0
+                    && vol.fs_kind != crate::usn::types::VolumeFsKind::FallbackWalk))
+    });
+    covered.then(|| {
+        execute_filtered(
+            volumes,
+            req,
+            frecency,
+            match_pinyin,
+            &AtomicU64::new(1),
+            1,
+            &filters,
+        )
+    })
+}
+
+fn execute_filtered(
+    volumes: &[Arc<VolumeIndex>],
+    req: &SearchQueryRequest,
+    frecency: &FrecencyStore,
+    match_pinyin: bool,
+    generation_counter: &AtomicU64,
+    my_generation: u64,
+    prefilters: &[VolumePreFilter],
+) -> SearchResponse {
     let started = Instant::now();
     let deadline = req.timeout_ms.map(|ms| started + Duration::from_millis(ms));
     let parse_opts = ParseOptions {
@@ -65,7 +114,13 @@ pub fn execute_query(
             SearchSortColumn::Size | SearchSortColumn::Modified
         );
 
-    let prefilters = build_volume_prefilters(volumes, req.parent_filter.as_deref(), req.max_depth);
+    if is_cancelled(generation_counter, my_generation, deadline) {
+        return empty_response(my_generation, started);
+    }
+    let plans: Vec<_> = volumes
+        .iter()
+        .map(|v| Arc::new(CompiledVolumeQuery::compile(v, &expr)))
+        .collect();
 
     let scan_opts = MatchOptions {
         match_case: req.match_case,
@@ -74,12 +129,15 @@ pub fn execute_query(
         optimistic_missing_meta: needs_meta,
     };
 
-    let mut candidates = scan_all_volumes(
+    let limit = req.limit.clamp(1, MAX_RESULT_CAP);
+    let partial_limit = (!needs_meta && frecency.is_empty()).then_some(limit);
+    let (mut candidates, omitted) = scan_all_volumes(
         volumes,
-        &prefilters,
+        prefilters,
         req,
-        &expr,
+        &plans,
         scan_opts,
+        partial_limit,
         generation_counter,
         my_generation,
         deadline,
@@ -91,19 +149,36 @@ pub fn execute_query(
 
     // Phase A on-demand metadata hydration for `size:` / `dm:` / size+date sorting.
     let mut needs_hydration = false;
-    if needs_meta && !candidates.is_empty() {
-        hydrate_candidates(volumes, &candidates);
-        if expr.needs_metadata() {
-            let strict_opts = MatchOptions {
-                optimistic_missing_meta: false,
-                ..scan_opts
-            };
-            let mut scratch = MatchScratch::default();
-            candidates.retain(|cand| {
-                eval_query_expr(&volumes[cand.vol_idx], cand.local_id, &expr, strict_opts, &mut scratch)
-                    .matched
+    let mut metadata = Metadata::default();
+    if needs_meta {
+        let strict_opts = MatchOptions {
+            optimistic_missing_meta: false,
+            ..scan_opts
+        };
+        let mut scratch = MatchScratch::default();
+        let mut path = String::new();
+        let mut remaining = MAX_META_HYDRATE_CANDIDATES;
+        let strict = expr.needs_metadata();
+        candidates.retain(|cand| {
+            let vol = &volumes[cand.vol_idx];
+            let id = cand.local_id;
+            // Keep sort keys and result metadata even after eviction from the viewport LRU.
+            let meta = vol.meta_of(id).or_else(|| {
+                if remaining == 0 {
+                    return None;
+                }
+                remaining -= 1;
+                build_full_path(vol, id, &mut path);
+                let meta = query_file_meta(Path::new(&path))?;
+                vol.set_meta(id, meta);
+                Some(meta)
             });
-        }
+            if let Some(meta) = meta {
+                metadata.insert((cand.vol_idx, id), meta);
+            }
+            !strict
+                || eval_compiled(vol, id, &plans[cand.vol_idx], strict_opts, &mut scratch).matched
+        });
     }
 
     // Apply frecency boost on top candidates when store is non-empty.
@@ -111,13 +186,18 @@ pub fn execute_query(
         apply_frecency_boost(volumes, &mut candidates, frecency);
     }
 
-    sort_candidates(volumes, &mut candidates, req.sort_by, req.sort_asc);
-
-    let total_matched = candidates.len();
-    let limit = req.limit.clamp(1, MAX_RESULT_CAP);
+    let total_matched = candidates.len() + omitted;
     let truncated = total_matched > limit;
     let take_n = total_matched.min(limit);
 
+    sort_candidates(
+        volumes,
+        &mut candidates,
+        req.sort_by,
+        req.sort_asc,
+        take_n,
+        &metadata,
+    );
     let span_opts = MatchOptions {
         match_case: req.match_case,
         match_pinyin,
@@ -127,7 +207,8 @@ pub fn execute_query(
     let hits = materialize_hits(
         volumes,
         &candidates[..take_n],
-        &expr,
+        &plans,
+        &metadata,
         span_opts,
         &mut needs_hydration,
     );
@@ -176,12 +257,13 @@ fn scan_all_volumes(
     volumes: &[Arc<VolumeIndex>],
     prefilters: &[VolumePreFilter],
     req: &SearchQueryRequest,
-    expr: &QueryExpr,
+    plans: &[Arc<CompiledVolumeQuery>],
     opts: MatchOptions,
+    partial_limit: Option<usize>,
     gen_counter: &AtomicU64,
     my_gen: u64,
     deadline: Option<Instant>,
-) -> Vec<ScoredCandidate> {
+) -> (Vec<ScoredCandidate>, usize) {
     let total_nodes: usize = volumes
         .iter()
         .zip(prefilters)
@@ -203,7 +285,7 @@ fn scan_all_volumes(
                 *pf,
                 req.category,
                 req.show_hidden,
-                expr,
+                &plans[vol_idx],
                 opts,
                 gen_counter,
                 my_gen,
@@ -212,68 +294,100 @@ fn scan_all_volumes(
                 &mut out,
             );
         }
-        return out;
+        return (out, 0);
     }
 
-    let mut chunks: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+    let queue = worker_queue();
+    let (tx, rx) = mpsc::channel();
+    let active = Arc::new(AtomicU64::new(my_gen));
     for (vol_idx, (vol, pf)) in volumes.iter().zip(prefilters).enumerate() {
-        if pf.skip_volume || vol.is_empty() {
+        if pf.skip_volume {
             continue;
         }
-        let mut start = 0usize;
-        while start < vol.len() {
+        for start in (0..vol.len()).step_by(PARALLEL_CHUNK_SIZE) {
             let end = (start + PARALLEL_CHUNK_SIZE).min(vol.len());
-            chunks.push((vol_idx, start..end));
-            start = end;
-        }
-    }
-
-    let worker_count = std::thread::available_parallelism()
-        .map_or(2, |n| usize::from(n).clamp(2, 8))
-        .min(chunks.len().max(1));
-    let next_chunk = AtomicU64::new(0);
-    let chunk_ref = &chunks;
-
-    std::thread::scope(|scope| {
-        let mut scoped_handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let h = scope.spawn(|| {
-                let mut local = Vec::new();
-                let mut scratch = MatchScratch::default();
-                loop {
-                    let idx = next_chunk.fetch_add(1, AtomicOrd::Relaxed) as usize;
-                    if idx >= chunk_ref.len() || is_cancelled(gen_counter, my_gen, deadline) {
-                        break;
-                    }
-                    let (vol_idx, range) = chunk_ref[idx].clone();
-                    scan_chunk(
-                        vol_idx,
-                        &volumes[vol_idx],
-                        range,
-                        prefilters[vol_idx],
-                        req.category,
-                        req.show_hidden,
-                        expr,
-                        opts,
-                        gen_counter,
-                        my_gen,
-                        deadline,
-                        &mut scratch,
-                        &mut local,
-                    );
+            let vol = Arc::clone(vol);
+            let plan = Arc::clone(&plans[vol_idx]);
+            let pf = *pf;
+            let (category, show_hidden) = (req.category, req.show_hidden);
+            let (sort, ascending) = (req.sort_by, req.sort_asc);
+            let tx = tx.clone();
+            let generation = Arc::clone(&active);
+            let job: Job = Box::new(move |scratch| {
+                let mut out = Vec::new();
+                scan_chunk(
+                    vol_idx,
+                    &vol,
+                    start..end,
+                    pf,
+                    category,
+                    show_hidden,
+                    &plan,
+                    opts,
+                    &generation,
+                    my_gen,
+                    deadline,
+                    scratch,
+                    &mut out,
+                );
+                // A chunk's tail cannot enter the global top K. Only prune when
+                // later metadata filtering and frecency cannot change the ranking.
+                let count = out.len();
+                if let Some(k) = partial_limit.filter(|&k| k < count) {
+                    let empty = Metadata::default();
+                    let mut compare = candidate_order(|_| &*vol, sort, ascending, &empty);
+                    out.select_nth_unstable_by(k, &mut compare);
+                    out.truncate(k);
                 }
-                local
+                let _ = tx.send((out, count));
             });
-            scoped_handles.push(h);
-        }
-
-        let mut merged = Vec::new();
-        for h in scoped_handles {
-            if let Ok(part) = h.join() {
-                merged.extend(part);
+            if let Err(err) = queue.send(job) {
+                (err.0)(&mut MatchScratch::default());
             }
         }
-        merged
+    }
+    drop(tx);
+    let mut merged = Vec::new();
+    let mut omitted = 0;
+    loop {
+        // The caller owns the borrowed generation counter. Workers only keep
+        // owned inputs, so cancellation can return without waiting on stale jobs.
+        if is_cancelled(gen_counter, my_gen, deadline) {
+            active.fetch_add(1, AtomicOrd::Release);
+            return (Vec::new(), 0);
+        }
+        match rx.recv_timeout(Duration::from_millis(1)) {
+            Ok((part, count)) => {
+                omitted += count - part.len();
+                merged.extend(part);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return (merged, omitted),
+        }
+    }
+}
+
+type Job = Box<dyn FnOnce(&mut MatchScratch) + Send>;
+
+fn worker_queue() -> &'static mpsc::Sender<Job> {
+    static POOL: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(parking_lot::Mutex::new(rx));
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        for i in 0..count {
+            let inbox = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("nanosearch-query-{i}"))
+                .spawn(move || {
+                    let mut scratch = MatchScratch::default();
+                    loop {
+                        let Ok(job) = inbox.lock().recv() else { break };
+                        job(&mut scratch);
+                    }
+                });
+        }
+        tx
     })
 }
 
@@ -285,7 +399,7 @@ fn scan_chunk(
     pf: VolumePreFilter,
     category: SearchCategory,
     show_hidden: bool,
-    expr: &QueryExpr,
+    expr: &CompiledVolumeQuery,
     opts: MatchOptions,
     gen_counter: &AtomicU64,
     my_gen: u64,
@@ -325,7 +439,7 @@ fn scan_chunk(
             continue;
         }
 
-        let res = eval_query_expr(vol, local_id, expr, opts, scratch);
+        let res = eval_compiled(vol, local_id, expr, opts, scratch);
         if res.matched {
             out.push(ScoredCandidate {
                 vol_idx,
@@ -333,18 +447,6 @@ fn scan_chunk(
                 score: res.score,
                 run_count: 0,
             });
-        }
-    }
-}
-
-fn hydrate_candidates(volumes: &[Arc<VolumeIndex>], candidates: &[ScoredCandidate]) {
-    let mut per_vol: Vec<Vec<u32>> = vec![Vec::new(); volumes.len()];
-    for cand in candidates.iter().take(MAX_META_HYDRATE_CANDIDATES) {
-        per_vol[cand.vol_idx].push(cand.local_id);
-    }
-    for (vol_idx, ids) in per_vol.iter().enumerate() {
-        if !ids.is_empty() {
-            hydrate_volume_candidates(&volumes[vol_idx], ids, MAX_META_HYDRATE_CANDIDATES);
         }
     }
 }
@@ -368,72 +470,77 @@ fn apply_frecency_boost(
     }
 }
 
+type Metadata = FxHashMap<(usize, u32), LazyMeta>;
+
 fn sort_candidates(
     volumes: &[Arc<VolumeIndex>],
     candidates: &mut [ScoredCandidate],
     sort_by: SearchSortColumn,
     sort_asc: bool,
+    take: usize,
+    metadata: &Metadata,
 ) {
-    match sort_by {
-        SearchSortColumn::Relevance => {
-            candidates.sort_unstable_by(|a, b| {
-                let ord = b.score.cmp(&a.score).then_with(|| {
-                    let na = volumes[a.vol_idx].lower_name_of(a.local_id);
-                    let nb = volumes[b.vol_idx].lower_name_of(b.local_id);
-                    na.cmp(nb)
-                });
-                if sort_asc { ord.reverse() } else { ord }
-            });
-        }
-        SearchSortColumn::Name => {
-            candidates.sort_unstable_by(|a, b| {
-                let na = volumes[a.vol_idx].lower_name_of(a.local_id);
-                let nb = volumes[b.vol_idx].lower_name_of(b.local_id);
-                let ord = na.cmp(nb);
-                if sort_asc { ord } else { ord.reverse() }
-            });
-        }
-        SearchSortColumn::Path => {
-            candidates.sort_unstable_by(|a, b| {
-                let mut pa = String::new();
-                let mut pb = String::new();
-                build_lower_full_path(&volumes[a.vol_idx], a.local_id, &mut pa);
-                build_lower_full_path(&volumes[b.vol_idx], b.local_id, &mut pb);
-                let ord = pa.cmp(&pb);
-                if sort_asc { ord } else { ord.reverse() }
-            });
-        }
-        SearchSortColumn::Size => {
-            candidates.sort_unstable_by(|a, b| {
-                let sa = volumes[a.vol_idx]
-                    .meta_of(a.local_id)
-                    .map_or(0, |m| m.size_bytes);
-                let sb = volumes[b.vol_idx]
-                    .meta_of(b.local_id)
-                    .map_or(0, |m| m.size_bytes);
-                let ord = sa.cmp(&sb);
-                if sort_asc { ord } else { ord.reverse() }
-            });
-        }
-        SearchSortColumn::Modified => {
-            candidates.sort_unstable_by(|a, b| {
-                let ma = volumes[a.vol_idx]
-                    .meta_of(a.local_id)
-                    .map_or(i64::MIN, |m| m.modified_epoch_secs);
-                let mb = volumes[b.vol_idx]
-                    .meta_of(b.local_id)
-                    .map_or(i64::MIN, |m| m.modified_epoch_secs);
-                let ord = ma.cmp(&mb);
-                if sort_asc { ord } else { ord.reverse() }
-            });
-        }
+    let mut compare = candidate_order(|idx| &*volumes[idx], sort_by, sort_asc, metadata);
+    if take < candidates.len() {
+        candidates.select_nth_unstable_by(take, &mut compare);
+    }
+    candidates[..take].sort_unstable_by(compare);
+}
+
+#[inline]
+fn compare_folded(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
+    // Skip identical blocks before folding the first differing bytes.
+    while a.len() >= 8 && b.len() >= 8 && a[..8] == b[..8] {
+        a = &a[8..];
+        b = &b[8..];
+    }
+    a.iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+fn candidate_order<'a>(
+    volume: impl Fn(usize) -> &'a VolumeIndex + 'a,
+    sort_by: SearchSortColumn,
+    sort_asc: bool,
+    metadata: &'a Metadata,
+) -> impl FnMut(&ScoredCandidate, &ScoredCandidate) -> std::cmp::Ordering + 'a {
+    let mut pa = String::new();
+    let mut pb = String::new();
+    let meta = move |c: &ScoredCandidate| metadata.get(&(c.vol_idx, c.local_id));
+    move |a: &ScoredCandidate, b: &ScoredCandidate| {
+        let va = volume(a.vol_idx);
+        let vb = volume(b.vol_idx);
+        let by_name = || {
+            let na = va.folded_or_raw(a.local_id);
+            let nb = vb.folded_or_raw(b.local_id);
+            compare_folded(na.as_bytes(), nb.as_bytes())
+        };
+        let ord = match sort_by {
+            SearchSortColumn::Relevance => a.score.cmp(&b.score).then_with(|| by_name().reverse()),
+            SearchSortColumn::Name => by_name(),
+            SearchSortColumn::Path => {
+                build_lower_full_path(va, a.local_id, &mut pa);
+                build_lower_full_path(vb, b.local_id, &mut pb);
+                pa.cmp(&pb)
+            }
+            SearchSortColumn::Size => meta(a)
+                .map_or(0, |m| m.size_bytes)
+                .cmp(&meta(b).map_or(0, |m| m.size_bytes)),
+            SearchSortColumn::Modified => meta(a)
+                .map_or(i64::MIN, |m| m.modified_epoch_secs)
+                .cmp(&meta(b).map_or(i64::MIN, |m| m.modified_epoch_secs)),
+        };
+        let ord = if sort_asc { ord } else { ord.reverse() };
+        ord.then_with(|| (a.vol_idx, a.local_id).cmp(&(b.vol_idx, b.local_id)))
     }
 }
 
 fn materialize_hits(
     volumes: &[Arc<VolumeIndex>],
     slice: &[ScoredCandidate],
-    expr: &QueryExpr,
+    plans: &[Arc<CompiledVolumeQuery>],
+    metadata: &Metadata,
     span_opts: MatchOptions,
     needs_hydration: &mut bool,
 ) -> Vec<SearchHit> {
@@ -445,19 +552,25 @@ fn materialize_hits(
     for cand in slice {
         let vol = &volumes[cand.vol_idx];
         let local_id = cand.local_id;
-        let eval = eval_query_expr(vol, local_id, expr, span_opts, &mut scratch);
+        let eval = eval_compiled(vol, local_id, &plans[cand.vol_idx], span_opts, &mut scratch);
 
         build_parent_path(vol, local_id, &mut parent_buf);
         build_full_path(vol, local_id, &mut full_buf);
 
         let is_dir = vol.is_dir(local_id);
-        let meta = vol.meta_of(local_id);
+        let meta = metadata
+            .get(&(cand.vol_idx, local_id))
+            .copied()
+            .or_else(|| vol.meta_of(local_id));
         if meta.is_none() && !is_dir {
             *needs_hydration = true;
         }
 
         let node_id = GlobalNodeId::new(vol.volume_id, local_id).raw();
-        let ext = vol.ext_table.resolve(vol.ext_ids[local_id as usize]).to_string();
+        let ext = vol
+            .ext_table
+            .resolve(vol.ext_ids[local_id as usize])
+            .to_string();
 
         hits.push(SearchHit {
             node_id,

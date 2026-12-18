@@ -1,23 +1,27 @@
 //! Incremental `notify = "8"` filesystem watcher for Tier C portable fallback mode.
 
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::fallback::walk_scanner::{
     ensure_ancestor_chain, normalize_root_mount, path_to_synthetic_fid, strip_verbatim_prefix,
 };
-use crate::hydrate::worker::filetime_to_epoch_secs;
-use crate::index::volume_index::{ExcludeFilter, LazyMeta, PARENT_ROOT, VolumeIndex};
+use crate::index::volume_index::{ExcludeFilter, PARENT_ROOT, VolumeIndex};
 use crate::query::pinyin::{extract_pinyin_initials_string, has_cjk_ideograph};
-use crate::usn::types::file_attr;
 
 /// Live `notify` watcher that delivers normalized `(path, is_remove)` events to a callback.
 pub struct FallbackWatcher {
     _watcher: RecommendedWatcher,
+    stop: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl FallbackWatcher {
@@ -26,7 +30,8 @@ impl FallbackWatcher {
     where
         F: Fn(Vec<(PathBuf, bool)>) + Send + Sync + 'static,
     {
-        let callback = Arc::new(on_event);
+        let pending = Arc::new(Mutex::new(FxHashMap::default()));
+        let inbox = Arc::clone(&pending);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
@@ -39,15 +44,10 @@ impl FallbackWatcher {
             if !is_relevant || event.paths.is_empty() {
                 return;
             }
-            let batch: Vec<(PathBuf, bool)> = event
-                .paths
-                .into_iter()
-                .map(|p| {
-                    let removed = is_remove || !p.exists();
-                    (p, removed)
-                })
-                .collect();
-            callback(batch);
+            let mut batch = inbox.lock();
+            for path in event.paths {
+                batch.insert(path, is_remove);
+            }
         })?;
 
         for root in roots {
@@ -55,7 +55,42 @@ impl FallbackWatcher {
                 let _ = watcher.watch(root, RecursiveMode::Recursive);
             }
         }
-        Ok(Self { _watcher: watcher })
+        let (stop, rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("nanosearch-events".into())
+            .spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Duration::from_millis(250))
+                {
+                    let events = std::mem::take(&mut *pending.lock());
+                    if !events.is_empty() {
+                        on_event(
+                            events
+                                .into_iter()
+                                .map(|(path, removed)| {
+                                    let gone = removed || !path.exists();
+                                    (path, gone)
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            })
+            .map_err(notify::Error::io)?;
+        Ok(Self {
+            _watcher: watcher,
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for FallbackWatcher {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -79,7 +114,7 @@ pub fn apply_fallback_path_event(
     let fid = path_to_synthetic_fid(&lower_full);
 
     if is_remove || !clean.exists() {
-        if let Some(&local_id) = vol.fid_to_node.get(&fid) {
+        if let Some(local_id) = vol.node_for_fid(fid) {
             vol.mark_deleted(local_id);
             return true;
         }
@@ -94,7 +129,7 @@ pub fn apply_fallback_path_event(
     if exclude.matches_segment_lower(&lower_name)
         || (exclude.has_path_rules() && exclude.matches_path_lower(&lower_full))
     {
-        if let Some(&existing) = vol.fid_to_node.get(&fid) {
+        if let Some(existing) = vol.node_for_fid(fid) {
             vol.mark_deleted(existing);
             return true;
         }
@@ -108,7 +143,6 @@ pub fn apply_fallback_path_event(
 
     let meta = fs::metadata(&clean).ok();
     let attrs = meta.as_ref().map_or(0, |m| m.file_attributes());
-    let is_dir = (attrs & file_attr::DIRECTORY) != 0;
     let py = if match_pinyin && has_cjk_ideograph(&name) {
         let s = extract_pinyin_initials_string(&name);
         if s.is_empty() { None } else { Some(s) }
@@ -116,30 +150,16 @@ pub fn apply_fallback_path_event(
         None
     };
 
-    let local_id = if let Some(&existing) = vol.fid_to_node.get(&fid) {
+    if let Some(existing) = vol.node_for_fid(fid) {
         let safe_parent = if parent_id == existing {
             PARENT_ROOT
         } else {
             parent_id
         };
         vol.update_node_in_place(existing, safe_parent, &name, attrs, py.as_deref());
-        existing
     } else {
-        vol.push_resolved_record(fid, parent_id, &name, attrs, py.as_deref())
-    };
-
-    if let Some(ref m) = meta {
-        let mtime = filetime_to_epoch_secs(
-            m.last_write_time() as u32,
-            (m.last_write_time() >> 32) as u32,
-        );
-        vol.set_meta(
-            local_id,
-            LazyMeta {
-                size_bytes: if is_dir { 0 } else { m.file_size() },
-                modified_epoch_secs: mtime,
-            },
-        );
+        vol.push_resolved_record(fid, parent_id, &name, attrs, py.as_deref());
     }
+
     true
 }

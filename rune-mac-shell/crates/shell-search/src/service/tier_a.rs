@@ -1,6 +1,6 @@
 //! Tier A backend: connects to the elevated `NanoSearchService` over local Named Pipe.
 
-use std::sync::Arc;
+use crate::snapshot::codec::PublishedVolume;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -26,7 +26,9 @@ pub(crate) fn run_tier_a_loop(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let mut client = IpcClient::connect_default().map_err(|e| format!("ipc connect: {e}"))?;
-    let _pid = client.handshake().map_err(|e| format!("ipc handshake: {e}"))?;
+    let _pid = client
+        .handshake()
+        .map_err(|e| format!("ipc handshake: {e}"))?;
 
     client
         .send(&ClientFrame::ListVolumes {
@@ -34,7 +36,10 @@ pub(crate) fn run_tier_a_loop(
         })
         .map_err(|e| format!("ipc list volumes send: {e}"))?;
 
-    let volumes_info = match client.recv().map_err(|e| format!("ipc list volumes recv: {e}"))? {
+    let volumes_info = match client
+        .recv()
+        .map_err(|e| format!("ipc list volumes recv: {e}"))?
+    {
         ServerFrame::VolumeList(list) => list,
         ServerFrame::Error { code, message } => {
             return Err(format!("service error {code}: {message}"));
@@ -122,7 +127,6 @@ fn sync_initial_volumes(
             pair
         };
 
-        publish_all(sink, &active_vols);
         if journal_id != 0 {
             client
                 .send(&ClientFrame::SubscribeUsn {
@@ -134,6 +138,7 @@ fn sync_initial_volumes(
         }
     }
 
+    publish_all(sink, &active_vols);
     sink.set_scanning(false);
     sink.mark_dirty();
     Ok((active_vols, vol_ids))
@@ -177,7 +182,7 @@ fn stream_live_usn_events(
                     if next_usn > vol.last_usn {
                         vol.last_usn = next_usn;
                     }
-                    publish_all(sink, active_vols);
+                    sink.replace_single_volume(PublishedVolume::new(vol));
                     sink.mark_dirty();
                 }
             }
@@ -199,8 +204,8 @@ fn stream_live_usn_events(
                     ) {
                         let jid = rebuilt.usn_journal_id;
                         let nusn = rebuilt.last_usn;
+                        sink.replace_single_volume(PublishedVolume::new(&rebuilt));
                         active_vols.insert(key, rebuilt);
-                        publish_all(sink, active_vols);
                         sink.mark_dirty();
                         if jid != 0 {
                             let _ = client.send(&ClientFrame::SubscribeUsn {
@@ -216,7 +221,7 @@ fn stream_live_usn_events(
             Ok(ServerFrame::VolumeRemoved { volume_guid }) => {
                 let key = volume_guid.to_ascii_lowercase();
                 if active_vols.remove(&key).is_some() {
-                    publish_all(sink, active_vols);
+                    sink.remove_volume(&volume_guid);
                     sink.mark_dirty();
                 }
             }
@@ -309,7 +314,10 @@ fn enumerate_volume_over_ipc(
 }
 
 pub(crate) fn is_volume_excluded(mount_point: &str, guid: &str, excluded: &[String]) -> bool {
-    let norm_mount = mount_point.trim().trim_end_matches('\\').to_ascii_lowercase();
+    let norm_mount = mount_point
+        .trim()
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
     let norm_guid = guid.trim().to_ascii_lowercase();
     excluded.iter().any(|item| {
         let low = item.trim().trim_end_matches('\\').to_ascii_lowercase();
@@ -326,38 +334,7 @@ pub(crate) fn compute_pinyin_opt(name: &str, enabled: bool) -> Option<String> {
 }
 
 fn publish_all(sink: &BackendSink, map: &FxHashMap<String, VolumeIndex>) {
-    let mut snapshot_vols: Vec<Arc<VolumeIndex>> = map
-        .values()
-        .map(|v| Arc::new(clone_volume_for_publish(v)))
-        .collect();
+    let mut snapshot_vols: Vec<PublishedVolume> = map.values().map(PublishedVolume::new).collect();
     snapshot_vols.sort_by_key(|v| v.volume_id);
     sink.publish_volumes(snapshot_vols);
-}
-
-/// Deep-clones a `VolumeIndex` for lock-free RCU reader publication.
-pub(crate) fn clone_volume_for_publish(src: &VolumeIndex) -> VolumeIndex {
-    let mut dst = VolumeIndex::new(
-        src.volume_id,
-        src.mount_point.clone(),
-        src.volume_guid.clone(),
-        src.label.clone(),
-        src.fs_kind,
-    );
-    dst.usn_journal_id = src.usn_journal_id;
-    dst.last_usn = src.last_usn;
-    dst.arena = src.arena.clone();
-    dst.lower_arena = src.lower_arena.clone();
-    dst.name_spans = src.name_spans.clone();
-    dst.lower_spans = src.lower_spans.clone();
-    dst.parent_ids = src.parent_ids.clone();
-    dst.ext_table = src.ext_table.clone();
-    dst.ext_ids = src.ext_ids.clone();
-    dst.attr_bits = src.attr_bits.clone();
-    dst.fid_to_node = src.fid_to_node.clone();
-    dst.node_fids = src.node_fids.clone();
-    dst.pinyin_arena = src.pinyin_arena.clone();
-    dst.pinyin_spans = src.pinyin_spans.clone();
-    dst.live_count = src.live_count;
-    *dst.meta_cache.write() = src.meta_cache.read().clone();
-    dst
 }

@@ -208,7 +208,7 @@ fn apply_single_op<F>(
 {
     match op {
         CoalescedOp::Delete => {
-            if let Some(&local_id) = vol.fid_to_node.get(&fid) {
+            if let Some(local_id) = vol.node_for_fid(fid) {
                 vol.mark_deleted(local_id);
             }
         }
@@ -223,10 +223,10 @@ fn apply_single_op<F>(
             name,
         } => {
             let lower_seg = name.to_lowercase();
-            let parent_local_id = vol.fid_to_node.get(&parent_fid).copied().unwrap_or(PARENT_ROOT);
+            let parent_local_id = vol.node_for_fid(parent_fid).unwrap_or(PARENT_ROOT);
             let parent_deleted = parent_local_id != PARENT_ROOT && vol.is_deleted(parent_local_id);
             if exclude.matches_segment_lower(&lower_seg) || parent_deleted {
-                if let Some(&existing) = vol.fid_to_node.get(&fid) {
+                if let Some(existing) = vol.node_for_fid(fid) {
                     vol.mark_deleted(existing);
                 }
                 return;
@@ -238,7 +238,7 @@ fn apply_single_op<F>(
                 None
             };
 
-            if let Some(&existing) = vol.fid_to_node.get(&fid) {
+            if let Some(existing) = vol.node_for_fid(fid) {
                 let safe_parent = if parent_local_id == existing {
                     PARENT_ROOT
                 } else {
@@ -262,7 +262,7 @@ fn apply_single_op<F>(
             }
         }
         CoalescedOp::MetadataInvalidate { file_attributes } => {
-            if let Some(&local_id) = vol.fid_to_node.get(&fid) {
+            if let Some(local_id) = vol.node_for_fid(fid) {
                 vol.invalidate_meta(local_id);
                 if let Some(bits) = vol.attr_bits.get_mut(local_id as usize) {
                     let preserved = *bits & (node_attr::DELETED | node_attr::NON_ASCII);

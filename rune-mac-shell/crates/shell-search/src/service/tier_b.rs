@@ -10,8 +10,9 @@ use rustc_hash::FxHashMap;
 use crate::index::delta::{UsnChangeRecord, apply_usn_batch};
 use crate::index::volume_index::{ExcludeFilter, VolumeIndex};
 use crate::service::engine::BackendSink;
-use crate::service::tier_a::{clone_volume_for_publish, compute_pinyin_opt, is_volume_excluded};
+use crate::service::tier_a::{compute_pinyin_opt, is_volume_excluded};
 use crate::service::types::SearchEngineConfig;
+use crate::snapshot::codec::PublishedVolume;
 use crate::usn::journal::usn_error;
 use crate::usn::types::{VolumeDescriptor, VolumeFsKind};
 use crate::usn::volume::{VolumeHandle, list_local_volumes};
@@ -101,13 +102,13 @@ pub(crate) fn run_tier_b_loop(
 
         let arc_handle = Arc::new(handle);
         handles_for_watch.push((desc, arc_handle, vol));
-        publish_slice(sink, &handles_for_watch);
     }
 
     sink.set_scanning(false);
     if handles_for_watch.is_empty() {
         return Err("unable to open any NTFS/ReFS volume handle".to_string());
     }
+    publish_slice(sink, &handles_for_watch);
     sink.mark_dirty();
 
     // Spawn one lightweight blocking-event watcher per volume; CancelIoEx wakes them in <1ms.
@@ -217,12 +218,8 @@ fn watch_single_volume(
     let mut batch = Vec::<UsnChangeRecord>::with_capacity(256);
     while !cancel.load(Ordering::Acquire) {
         batch.clear();
-        let res = handle.read_usn_journal_batch(
-            vol.usn_journal_id,
-            vol.last_usn,
-            true,
-            cancel,
-            |rec| {
+        let res =
+            handle.read_usn_journal_batch(vol.usn_journal_id, vol.last_usn, true, cancel, |rec| {
                 let name = String::from_utf16_lossy(rec.name_utf16);
                 batch.push(UsnChangeRecord {
                     fid: rec.fid,
@@ -232,8 +229,7 @@ fn watch_single_volume(
                     file_attributes: rec.file_attributes,
                     name,
                 });
-            },
-        );
+            });
 
         match res {
             Ok(next_usn) => {
@@ -244,7 +240,7 @@ fn watch_single_volume(
                     if next_usn > vol.last_usn {
                         vol.last_usn = next_usn;
                     }
-                    sink.replace_single_volume(Arc::new(clone_volume_for_publish(&vol)));
+                    sink.replace_single_volume(PublishedVolume::new(&vol));
                     sink.mark_dirty();
                     thread::sleep(Duration::from_millis(COALESCE_WINDOW_MS));
                 } else if next_usn > vol.last_usn {
@@ -264,7 +260,7 @@ fn watch_single_volume(
                     )
                 {
                     vol = rebuilt;
-                    sink.replace_single_volume(Arc::new(clone_volume_for_publish(&vol)));
+                    sink.replace_single_volume(PublishedVolume::new(&vol));
                     sink.mark_dirty();
                 }
             }
@@ -279,9 +275,9 @@ fn watch_single_volume(
 }
 
 fn publish_slice(sink: &BackendSink, list: &[(VolumeDescriptor, Arc<VolumeHandle>, VolumeIndex)]) {
-    let vols: Vec<Arc<VolumeIndex>> = list
+    let vols: Vec<PublishedVolume> = list
         .iter()
-        .map(|(_, _, v)| Arc::new(clone_volume_for_publish(v)))
+        .map(|(_, _, v)| PublishedVolume::new(v))
         .collect();
     sink.publish_volumes(vols);
 }

@@ -67,6 +67,38 @@ impl MatchScratch {
     }
 }
 
+pub(crate) enum CompiledVolumeQuery {
+    MatchAll,
+    And(Vec<Self>),
+    Or(Vec<Self>),
+    Not(Box<Self>, bool),
+    Parent(Option<u32>, String),
+    Ext(Vec<u16>),
+    Atom(QueryAtom),
+}
+
+impl CompiledVolumeQuery {
+    pub fn compile(vol: &VolumeIndex, expr: &QueryExpr) -> Self {
+        let compile = |child: &QueryExpr| Self::compile(vol, child);
+        match expr {
+            QueryExpr::MatchAll => Self::MatchAll,
+            QueryExpr::And(children) => Self::And(children.iter().map(compile).collect()),
+            QueryExpr::Or(children) => Self::Or(children.iter().map(compile).collect()),
+            QueryExpr::Not(child) => Self::Not(Box::new(compile(child)), child.needs_metadata()),
+            QueryExpr::Atom(QueryAtom::Parent(path)) => Self::Parent(
+                find_node_by_path(vol, Path::new(path)),
+                normalize_win_path_lower(path),
+            ),
+            QueryExpr::Atom(QueryAtom::Ext(exts)) => Self::Ext(
+                exts.iter()
+                    .filter_map(|ext| vol.ext_table.find_id(ext))
+                    .collect(),
+            ),
+            QueryExpr::Atom(atom) => Self::Atom(atom.clone()),
+        }
+    }
+}
+
 /// Evaluates `expr` against node `local_id` inside `vol`.
 pub fn eval_query_expr(
     vol: &VolumeIndex,
@@ -75,7 +107,25 @@ pub fn eval_query_expr(
     opts: MatchOptions,
     scratch: &mut MatchScratch,
 ) -> NodeMatchOutcome {
-    scratch.reset_for(local_id);
+    eval_compiled(
+        vol,
+        local_id,
+        &CompiledVolumeQuery::compile(vol, expr),
+        opts,
+        scratch,
+    )
+}
+
+pub(crate) fn eval_compiled(
+    vol: &VolumeIndex,
+    local_id: u32,
+    expr: &CompiledVolumeQuery,
+    opts: MatchOptions,
+    scratch: &mut MatchScratch,
+) -> NodeMatchOutcome {
+    // Local IDs can repeat when a worker switches volumes.
+    scratch.full_path_node = None;
+    scratch.lower_path_node = None;
     let mut out = NodeMatchOutcome::default();
     let (matched, score) = eval_inner(vol, local_id, expr, opts, scratch, &mut out);
     out.matched = matched;
@@ -90,14 +140,14 @@ pub fn eval_query_expr(
 fn eval_inner(
     vol: &VolumeIndex,
     local_id: u32,
-    expr: &QueryExpr,
+    expr: &CompiledVolumeQuery,
     opts: MatchOptions,
     scratch: &mut MatchScratch,
     out: &mut NodeMatchOutcome,
 ) -> (bool, i32) {
     match expr {
-        QueryExpr::MatchAll => (true, 100),
-        QueryExpr::And(children) => {
+        CompiledVolumeQuery::MatchAll => (true, 100),
+        CompiledVolumeQuery::And(children) => {
             let mut total_score = 0i32;
             for child in children {
                 let (ok, sc) = eval_inner(vol, local_id, child, opts, scratch, out);
@@ -113,7 +163,7 @@ fn eval_inner(
             };
             (true, avg)
         }
-        QueryExpr::Or(branches) => {
+        CompiledVolumeQuery::Or(branches) => {
             let mut best = i32::MIN;
             let mut any = false;
             for branch in branches {
@@ -130,7 +180,10 @@ fn eval_inner(
             }
             if any { (true, best) } else { (false, 0) }
         }
-        QueryExpr::Not(inner) => {
+        CompiledVolumeQuery::Not(inner, needs_meta) => {
+            if *needs_meta && opts.optimistic_missing_meta && vol.meta_of(local_id).is_none() {
+                return (true, 0);
+            }
             let mut dummy = NodeMatchOutcome::default();
             let no_span_opts = MatchOptions {
                 collect_spans: false,
@@ -139,7 +192,24 @@ fn eval_inner(
             let (ok, _) = eval_inner(vol, local_id, inner, no_span_opts, scratch, &mut dummy);
             (!ok, 0)
         }
-        QueryExpr::Atom(atom) => eval_atom(vol, local_id, atom, opts, scratch, out),
+        CompiledVolumeQuery::Ext(ids) => {
+            let matched = !vol.is_dir(local_id) && ids.contains(&vol.ext_ids[local_id as usize]);
+            (matched, if matched { 50 } else { 0 })
+        }
+        CompiledVolumeQuery::Parent(Some(anc), _) => (
+            *anc == PARENT_ROOT || is_under_ancestor(vol, local_id, *anc, None),
+            0,
+        ),
+        CompiledVolumeQuery::Parent(None, norm) => {
+            let full = scratch.lower_full_path(vol, local_id);
+            (
+                full.starts_with(norm)
+                    && full.len() > norm.len()
+                    && (norm.ends_with('\\') || full.as_bytes().get(norm.len()) == Some(&b'\\')),
+                0,
+            )
+        }
+        CompiledVolumeQuery::Atom(atom) => eval_atom(vol, local_id, atom, opts, scratch, out),
     }
 }
 
@@ -159,34 +229,12 @@ fn eval_atom(
         QueryAtom::FilesOnly => (!is_dir, 0),
         QueryAtom::FoldersOnly => (is_dir, 0),
         QueryAtom::Category(cat) => (matches_category(vol, local_id, *cat), 0),
-        QueryAtom::Ext(exts) => {
-            if is_dir {
-                return (false, 0);
-            }
-            let ext_id = vol.ext_ids[idx];
-            let matched = exts
-                .iter()
-                .any(|e| vol.ext_table.find_id(e) == Some(ext_id));
-            (matched, if matched { 50 } else { 0 })
-        }
+        QueryAtom::Ext(_) | QueryAtom::Parent(_) => unreachable!("compiled volume predicate"),
         QueryAtom::Depth(filter) => {
             let d = node_depth(vol, local_id);
             (filter.matches(d), 0)
         }
-        QueryAtom::Parent(parent_str) => {
-            if let Some(anc) = find_node_by_path(vol, Path::new(parent_str)) {
-                if anc == PARENT_ROOT {
-                    return (true, 0);
-                }
-                return (is_under_ancestor(vol, local_id, anc, None), 0);
-            }
-            let norm = normalize_win_path_lower(parent_str);
-            let full_l = scratch.lower_full_path(vol, local_id);
-            let prefix_ok = full_l.starts_with(&norm)
-                && (full_l.len() > norm.len())
-                && (norm.ends_with('\\') || full_l.as_bytes().get(norm.len()) == Some(&b'\\'));
-            (prefix_ok, 0)
-        }
+
         QueryAtom::Size(filter) => {
             if is_dir {
                 return (false, 0);
@@ -236,7 +284,17 @@ fn eval_atom(
             match_path,
             is_wildcard,
             ..
-        } => eval_text_atom(vol, local_id, raw, lower, *match_path, *is_wildcard, opts, scratch, out),
+        } => eval_text_atom(
+            vol,
+            local_id,
+            raw,
+            lower,
+            *match_path,
+            *is_wildcard,
+            opts,
+            scratch,
+            out,
+        ),
     }
 }
 
@@ -257,12 +315,34 @@ fn eval_text_atom(
     }
 
     if match_path {
-        let text_raw = scratch.full_path(vol, local_id).to_string();
-        let text_lower = scratch.lower_full_path(vol, local_id);
-        let res = if is_wildcard {
-            match_wildcard(raw, lower, &text_raw, text_lower, opts.match_case, opts.collect_spans)
+        scratch.full_path(vol, local_id);
+        if !opts.match_case {
+            scratch.lower_full_path(vol, local_id);
+        }
+        let text_raw = &scratch.full_path;
+        let text_lower = if opts.match_case {
+            text_raw
         } else {
-            match_substring(raw, lower, &text_raw, text_lower, opts.match_case, opts.collect_spans)
+            &scratch.lower_full_path
+        };
+        let res = if is_wildcard {
+            match_wildcard(
+                raw,
+                lower,
+                text_raw,
+                text_lower,
+                opts.match_case,
+                opts.collect_spans,
+            )
+        } else {
+            match_substring(
+                raw,
+                lower,
+                text_raw,
+                text_lower,
+                opts.match_case,
+                opts.collect_spans,
+            )
         };
         if let Some((sc, spans)) = res {
             if opts.collect_spans {
@@ -274,11 +354,29 @@ fn eval_text_atom(
     }
 
     let name_raw = vol.name_of(local_id);
-    let name_lower = vol.lower_name_of(local_id);
-    let res = if is_wildcard {
-        match_wildcard(raw, lower, name_raw, name_lower, opts.match_case, opts.collect_spans)
+    let name_lower = if opts.match_case {
+        name_raw
     } else {
-        match_substring(raw, lower, name_raw, name_lower, opts.match_case, opts.collect_spans)
+        vol.folded_or_raw(local_id)
+    };
+    let res = if is_wildcard {
+        match_wildcard(
+            raw,
+            lower,
+            name_raw,
+            name_lower,
+            opts.match_case,
+            opts.collect_spans,
+        )
+    } else {
+        match_substring(
+            raw,
+            lower,
+            name_raw,
+            name_lower,
+            opts.match_case,
+            opts.collect_spans,
+        )
     };
     if let Some((sc, spans)) = res {
         if opts.collect_spans {
@@ -324,6 +422,14 @@ pub fn matches_category(vol: &VolumeIndex, local_id: u32, category: SearchCatego
     }
 }
 
+#[inline]
+fn find_ascii_folded(hay: &str, needle: &str) -> Option<usize> {
+    let first = *needle.as_bytes().first()?;
+    hay.as_bytes().windows(needle.len()).position(|window| {
+        window[0].to_ascii_lowercase() == first && window.eq_ignore_ascii_case(needle.as_bytes())
+    })
+}
+
 fn match_substring(
     needle_raw: &str,
     needle_lower: &str,
@@ -338,8 +444,12 @@ fn match_substring(
         (text_lower, needle_lower)
     };
 
-    let pos = hay.find(ndl)?;
-    let score = if hay == ndl {
+    let pos = if !case_sensitive && std::ptr::eq(text_raw, text_lower) {
+        find_ascii_folded(hay, ndl)?
+    } else {
+        hay.find(ndl)?
+    };
+    let score = if hay.len() == ndl.len() {
         1200
     } else if pos == 0 {
         let len_pen = (hay.len().saturating_sub(ndl.len()) as i32 * 2).min(200);
@@ -364,6 +474,13 @@ fn match_substring(
     Some((score, spans))
 }
 
+#[derive(Default)]
+struct WildcardBuffers {
+    pattern: Vec<char>,
+    text: Vec<char>,
+    folded: String,
+}
+
 fn match_wildcard(
     pat_raw: &str,
     pat_lower: &str,
@@ -378,53 +495,73 @@ fn match_wildcard(
         (pat_lower, text_lower)
     };
 
-    let p: Vec<char> = pat_str.chars().collect();
-    let t: Vec<(usize, char)> = txt_str.char_indices().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti].1) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
+    thread_local! {
+        static BUFFERS: std::cell::RefCell<WildcardBuffers> = Default::default();
+    }
+    BUFFERS.with_borrow_mut(|buffers| {
+        let WildcardBuffers {
+            pattern: p,
+            text: t,
+            folded,
+        } = buffers;
+        let txt_str = if !case_sensitive && std::ptr::eq(text_raw, text_lower) {
+            folded.clear();
+            folded.push_str(txt_str);
+            folded.make_ascii_lowercase();
+            folded.as_str()
         } else {
-            let sp = star_pi?;
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    if pi != p.len() {
-        return None;
-    }
+            txt_str
+        };
+        p.clear();
+        t.clear();
+        p.extend(pat_str.chars());
+        t.extend(txt_str.chars());
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_ti = 0usize;
 
-    let spans = if collect_spans {
-        // Highlight non-wildcard literal segments inside the matched text.
-        let mut out = Vec::new();
-        let mut search_from = 0usize;
-        for seg in pat_str.split(['*', '?']).filter(|s| !s.is_empty()) {
-            if let Some(rel) = txt_str[search_from..].find(seg) {
-                let lo = search_from + rel;
-                let hi = lo + seg.len();
-                let (s, e) = map_lower_span_to_raw(text_raw, text_lower, lo, hi);
-                out.push(MatchSpan { start: s, end: e });
-                search_from = hi;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star_pi = Some(pi);
+                pi += 1;
+                star_ti = ti;
+            } else {
+                let sp = star_pi?;
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
             }
         }
-        out
-    } else {
-        Vec::new()
-    };
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        if pi != p.len() {
+            return None;
+        }
 
-    Some((900, spans))
+        let spans = if collect_spans {
+            // Highlight non-wildcard literal segments inside the matched text.
+            let mut out = Vec::new();
+            let mut search_from = 0usize;
+            for seg in pat_str.split(['*', '?']).filter(|s| !s.is_empty()) {
+                if let Some(rel) = txt_str[search_from..].find(seg) {
+                    let lo = search_from + rel;
+                    let hi = lo + seg.len();
+                    let (s, e) = map_lower_span_to_raw(text_raw, text_lower, lo, hi);
+                    out.push(MatchSpan { start: s, end: e });
+                    search_from = hi;
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        Some((900, spans))
+    })
 }
 
 fn map_lower_span_to_raw(raw: &str, lower: &str, lo: usize, hi: usize) -> (usize, usize) {

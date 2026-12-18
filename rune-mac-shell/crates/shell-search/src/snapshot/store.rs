@@ -1,4 +1,4 @@
-//! Atomic disk persistence for `NSIDX01` snapshots using Win32 `MoveFileExW`.
+//! Atomic disk persistence for `NSIDX02` snapshots using Win32 `MoveFileExW`.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -12,14 +12,21 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::index::volume_index::VolumeIndex;
-use crate::snapshot::codec::{decode_snapshot, encode_snapshot};
+use crate::snapshot::codec::{PublishedVolume, decode_snapshot, encode_published, encode_snapshot};
 
 /// Atomically writes `volumes` to `path` via a temp file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
 pub fn save_snapshot_atomic(path: &Path, volumes: &[Arc<VolumeIndex>]) -> io::Result<()> {
+    save_bytes(path, encode_snapshot(volumes)?)
+}
+
+pub(crate) fn save_published(path: &Path, volumes: &[PublishedVolume]) -> io::Result<()> {
+    save_bytes(path, encode_published(volumes)?)
+}
+
+fn save_bytes(path: &Path, encoded: Vec<u8>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let encoded = encode_snapshot(volumes)?;
     let tmp_path = path.with_extension(format!("nsidx.tmp.{}", std::process::id()));
 
     {
@@ -31,7 +38,7 @@ pub fn save_snapshot_atomic(path: &Path, volumes: &[Arc<VolumeIndex>]) -> io::Re
     replace_file_atomic(&tmp_path, path)
 }
 
-/// Loads an `NSIDX01` snapshot from `path`.
+/// Loads an `NSIDX02` snapshot from `path`.
 ///
 /// Missing or corrupted snapshot files safely return `Ok(None)` so the engine triggers a rebuild.
 pub fn load_snapshot(path: &Path) -> io::Result<Option<Vec<VolumeIndex>>> {

@@ -156,7 +156,7 @@ fn usn_delta_updates_live_volume_index_rename_move_delete_and_meta_invalidation(
         &exclude,
         |_| None,
     );
-    let local_f = *vol.fid_to_node.get(&file_f).expect("created node");
+    let local_f = vol.node_for_fid(file_f).expect("created node");
     assert_eq!(vol.parent_ids[local_f as usize], dir_a_id);
     vol.set_meta(
         local_f,
@@ -242,4 +242,40 @@ fn ext_classification_and_extraction() {
     assert_eq!(classify_ext_lower("flac"), cat_mask::AUDIO);
     assert_eq!(classify_ext_lower("7z"), cat_mask::ARCHIVE);
     assert_eq!(classify_ext_lower("exe"), cat_mask::APPLICATION);
+}
+
+#[test]
+fn compact_remaps_children_and_bounds_rename_garbage() {
+    let mut vol = VolumeIndex::new(0, r"C:\".into(), String::new(), String::new(), VolumeFsKind::Ntfs);
+    vol.push_resolved_record(Fid(1), PARENT_ROOT, "skip", 0, None);
+    vol.push_resolved_record(Fid(2), 2, "方案.TXT", 0, Some("fa"));
+    vol.push_resolved_record(Fid(3), PARENT_ROOT, "Docs", file_attr::DIRECTORY, None);
+    vol.apply_exclude_filter(&ExcludeFilter::from_patterns(&["skip".into()]));
+    assert_eq!(vol.len(), 2);
+    assert_eq!(vol.node_for_fid(Fid(2)), Some(0));
+    assert_eq!(vol.node_for_fid(Fid(1)), None);
+    assert_eq!(vol.parent_ids[0], 1);
+    assert_eq!(vol.pinyin_of(0), Some("fa"));
+    assert_eq!(vol.lower_name_of(0), "方案.txt");
+    for _ in 0..100 {
+        vol.update_node_in_place(0, 1, "Renamed.MD", 0, None);
+    }
+    assert_eq!(vol.lower_name_of(0), "renamed.md");
+    assert_eq!(vol.name_of(1), "Docs");
+    assert!(vol.arena.len_bytes() < 25);
+    assert!(vol.pinyin_of(0).is_none());
+}
+
+#[test]
+fn metadata_evicts_least_recently_used_at_8192() {
+    let vol = VolumeIndex::new(0, String::new(), String::new(), String::new(), VolumeFsKind::FallbackWalk);
+    let meta = LazyMeta { size_bytes: 4, modified_epoch_secs: 42 };
+    for id in 0..8192 {
+        vol.set_meta(id, meta);
+    }
+    assert_eq!(vol.meta_of(0), Some(meta));
+    vol.set_meta(8192, meta);
+    assert_eq!(vol.meta_of(1), None);
+    assert_eq!(vol.meta_of(0), Some(meta));
+    assert_eq!(vol.meta_of(8192), Some(meta));
 }

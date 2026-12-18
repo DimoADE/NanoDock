@@ -59,20 +59,20 @@ impl NameSpan {
 /// Contiguous UTF-8 byte arena eliminating per-filename heap allocations.
 #[derive(Debug, Clone, Default)]
 pub struct StringArena {
-    bytes: Vec<u8>,
+    bytes: String,
 }
 
 impl StringArena {
     /// Creates an arena pre-allocated with `capacity` bytes.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            bytes: Vec::with_capacity(capacity),
+            bytes: String::with_capacity(capacity),
         }
     }
 
     /// Reconstructs an arena directly from raw UTF-8 bytes (used by snapshot decoding).
     pub fn from_raw(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+        Self { bytes: String::from_utf8(bytes).unwrap_or_default() }
     }
 
     /// Appends `text` and returns its [`NameSpan`]. Safely clamps inputs exceeding `u16::MAX`
@@ -82,7 +82,7 @@ impl StringArena {
         let Ok(offset) = u32::try_from(self.bytes.len()) else {
             return NameSpan::EMPTY;
         };
-        self.bytes.extend_from_slice(clamped.as_bytes());
+        self.bytes.push_str(clamped);
         NameSpan::new(offset, clamped.len() as u16, 0)
     }
 
@@ -91,15 +91,12 @@ impl StringArena {
     pub fn slice(&self, span: NameSpan) -> &str {
         let start = span.offset as usize;
         let end = start.saturating_add(span.len as usize);
-        match self.bytes.get(start..end) {
-            Some(raw) => std::str::from_utf8(raw).unwrap_or(""),
-            None => "",
-        }
+        self.bytes.get(start..end).unwrap_or_default()
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_bytes()
     }
 
     #[inline]

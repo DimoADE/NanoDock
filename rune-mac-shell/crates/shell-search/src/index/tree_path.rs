@@ -85,7 +85,9 @@ pub fn build_lower_full_path(vol: &VolumeIndex, local_id: u32, out: &mut String)
         if i + 1 < depth {
             out.push('\\');
         }
-        out.push_str(vol.lower_name_of(stack[i]));
+        let start = out.len();
+        out.push_str(vol.folded_or_raw(stack[i]));
+        out[start..].make_ascii_lowercase();
     }
 }
 
@@ -188,7 +190,7 @@ pub fn find_node_by_path(vol: &VolumeIndex, target_path: &Path) -> Option<u32> {
         for idx in 0..vol.len() {
             if vol.parent_ids[idx] == cur_parent
                 && (vol.attr_bits[idx] & node_attr::DELETED) == 0
-                && vol.lower_name_of(idx as u32) == seg
+                && vol.folded_or_raw(idx as u32).eq_ignore_ascii_case(seg)
             {
                 found = Some(idx as u32);
                 break;

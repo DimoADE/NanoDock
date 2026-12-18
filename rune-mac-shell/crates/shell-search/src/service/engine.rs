@@ -14,15 +14,16 @@ use crate::fallback::watcher::{FallbackWatcher, apply_fallback_path_event};
 use crate::hydrate::worker::hydrate_nodes;
 use crate::index::tree_path::{find_node_by_path, normalize_win_path_lower};
 use crate::index::volume_index::{ExcludeFilter, VolumeIndex};
-use crate::query::executor::execute_query;
+use crate::query::executor::{execute_query, execute_under_directory};
 use crate::query::frecency::FrecencyStore;
-use crate::service::tier_a::{clone_volume_for_publish, run_tier_a_loop};
+use crate::service::tier_a::run_tier_a_loop;
 use crate::service::tier_b::run_tier_b_loop;
 use crate::service::types::{
     IndexBackendTier, IndexStatusSnapshot, SearchCategory, SearchEngineConfig, SearchHit,
     SearchQueryRequest, SearchResponse, SearchSortColumn, VolumeStatusEntry,
 };
-use crate::snapshot::store::{load_snapshot, save_snapshot_atomic};
+use crate::snapshot::codec::PublishedVolume;
+use crate::snapshot::store::{load_snapshot, save_published};
 use crate::usn::types::VolumeFsKind;
 use crate::usn::volume::is_process_elevated;
 
@@ -51,7 +52,7 @@ impl Default for EngineState {
 /// Shared handle passed to Tier A/B/C background loops to publish snapshots and telemetry.
 #[derive(Clone)]
 pub(crate) struct BackendSink {
-    volumes: Arc<RwLock<Vec<Arc<VolumeIndex>>>>,
+    volumes: Arc<RwLock<Vec<PublishedVolume>>>,
     cached_for_resume: Arc<RwLock<Vec<VolumeIndex>>>,
     state: Arc<RwLock<EngineState>>,
     config: Arc<RwLock<SearchEngineConfig>>,
@@ -62,11 +63,11 @@ impl BackendSink {
         std::mem::take(&mut *self.cached_for_resume.write())
     }
 
-    pub(crate) fn publish_volumes(&self, vols: Vec<Arc<VolumeIndex>>) {
+    pub(crate) fn publish_volumes(&self, vols: Vec<PublishedVolume>) {
         *self.volumes.write() = vols;
     }
 
-    pub(crate) fn replace_single_volume(&self, updated: Arc<VolumeIndex>) {
+    pub(crate) fn replace_single_volume(&self, updated: PublishedVolume) {
         let mut guard = self.volumes.write();
         if let Some(slot) = guard
             .iter_mut()
@@ -77,6 +78,12 @@ impl BackendSink {
             guard.push(updated);
             guard.sort_by_key(|v| v.volume_id);
         }
+    }
+
+    pub(crate) fn remove_volume(&self, guid: &str) {
+        self.volumes
+            .write()
+            .retain(|v| !v.volume_guid.eq_ignore_ascii_case(guid));
     }
 
     pub(crate) fn set_tier(&self, tier: IndexBackendTier) {
@@ -113,7 +120,7 @@ impl BackendSink {
         if vols.is_empty() {
             return;
         }
-        if save_snapshot_atomic(&path, &vols).is_ok() {
+        if save_published(&path, &vols).is_ok() {
             let mut st = self.state.write();
             st.dirty_since_snapshot = false;
             st.last_snapshot_at = Instant::now();
@@ -123,7 +130,7 @@ impl BackendSink {
 
 /// Top-level NanoSearch engine serving the standalone window, Spotlight, and NanoFiles.
 pub struct SearchEngine {
-    volumes: Arc<RwLock<Vec<Arc<VolumeIndex>>>>,
+    volumes: Arc<RwLock<Vec<PublishedVolume>>>,
     cached_for_resume: Arc<RwLock<Vec<VolumeIndex>>>,
     config: Arc<RwLock<SearchEngineConfig>>,
     frecency: Arc<RwLock<FrecencyStore>>,
@@ -148,7 +155,7 @@ impl SearchEngine {
             && let Ok(Some(loaded)) = load_snapshot(snap_path)
         {
             for vol in loaded {
-                initial_published.push(Arc::new(clone_volume_for_publish(&vol)));
+                initial_published.push(PublishedVolume::new(&vol));
                 resume_cache.push(vol);
             }
         }
@@ -189,10 +196,17 @@ impl SearchEngine {
     /// Executes a general query against the current in-memory index snapshot.
     pub fn query(&self, req: &SearchQueryRequest) -> SearchResponse {
         let my_gen = self.query_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let vols = self.volumes.read().clone();
+        let vols = self.query_volumes();
         let match_pinyin = self.config.read().match_pinyin_initials;
         let frecency = self.frecency.read();
-        execute_query(&vols, req, &frecency, match_pinyin, &self.query_generation, my_gen)
+        execute_query(
+            &vols,
+            req,
+            &frecency,
+            match_pinyin,
+            &self.query_generation,
+            my_gen,
+        )
     }
 
     /// Fast bounded query tailored for Spotlight (`Alt+Q`) file results.
@@ -223,11 +237,18 @@ impl SearchEngine {
             parent_filter: None,
             max_depth: None,
         };
-        let vols = self.volumes.read().clone();
+        let vols = self.query_volumes();
         // Use a dedicated local generation counter so Spotlight queries never cancel an active window query.
         let local_gen = AtomicU64::new(1);
         let frecency = self.frecency.read();
-        execute_query(&vols, &req, &frecency, cfg.match_pinyin_initials, &local_gen, 1)
+        execute_query(
+            &vols,
+            &req,
+            &frecency,
+            cfg.match_pinyin_initials,
+            &local_gen,
+            1,
+        )
     }
 
     /// Accelerated directory-scoped search for NanoFiles (`parent:<root>`).
@@ -241,9 +262,6 @@ impl SearchEngine {
         max_depth: usize,
         show_hidden: bool,
     ) -> Option<Vec<SearchHit>> {
-        if !self.is_path_indexed(root) {
-            return None;
-        }
         let cfg = self.config.read().clone();
         let req = SearchQueryRequest {
             query: query.to_string(),
@@ -259,11 +277,9 @@ impl SearchEngine {
             parent_filter: Some(root.to_path_buf()),
             max_depth: Some(max_depth),
         };
-        let vols = self.volumes.read().clone();
-        let local_gen = AtomicU64::new(1);
+        let vols = self.query_volumes();
         let frecency = self.frecency.read();
-        let resp = execute_query(&vols, &req, &frecency, cfg.match_pinyin_initials, &local_gen, 1);
-        Some(resp.hits)
+        execute_under_directory(&vols, &req, &frecency, cfg.match_pinyin_initials).map(|r| r.hits)
     }
 
     /// Returns `true` when `path` belongs to a mounted, non-empty indexed volume and its directory exists in the tree.
@@ -292,7 +308,7 @@ impl SearchEngine {
 
     /// Batch-hydrates size and modified timestamps for visible UI rows.
     pub fn hydrate_paths(&self, node_ids: &[u32]) -> Vec<(u32, Option<u64>, Option<i64>)> {
-        let vols = self.volumes.read().clone();
+        let vols = self.query_volumes();
         hydrate_nodes(&vols, node_ids)
     }
 
@@ -312,7 +328,7 @@ impl SearchEngine {
         }
     }
 
-    /// Clears persisted frecency scores and removes any on-disk `NSIDX01` snapshot.
+    /// Clears persisted frecency scores and removes any on-disk `NSIDX02` snapshot.
     pub fn clear_frecency_and_snapshot(&self) {
         self.frecency.write().clear();
         let (frecency_path, snapshot_path) = {
@@ -336,7 +352,8 @@ impl SearchEngine {
         let mut volume_entries = Vec::with_capacity(vols.len());
         for v in vols.iter() {
             total_entries = total_entries.saturating_add(v.live_count);
-            indexed_bytes_estimate = indexed_bytes_estimate.saturating_add(v.estimated_memory_bytes());
+            indexed_bytes_estimate =
+                indexed_bytes_estimate.saturating_add(v.estimated_memory_bytes());
             volume_entries.push(VolumeStatusEntry {
                 mount_point: v.mount_point.clone(),
                 volume_guid: v.volume_guid.clone(),
@@ -370,6 +387,14 @@ impl SearchEngine {
         if let Some(path) = self.config.read().frecency_path.clone() {
             let _ = self.frecency.read().save_to_file(&path);
         }
+    }
+
+    fn query_volumes(&self) -> Vec<Arc<VolumeIndex>> {
+        self.volumes
+            .read()
+            .iter()
+            .map(|v| Arc::clone(&v.index))
+            .collect()
     }
 
     fn sink(&self) -> BackendSink {
@@ -437,6 +462,7 @@ fn run_tiered_coordinator(sink: BackendSink, cfg: SearchEngineConfig, cancel: Ar
 }
 
 fn run_tier_c_loop(sink: &BackendSink, cfg: &SearchEngineConfig, cancel: &AtomicBool) {
+    drop(sink.take_cached_volumes());
     let roots: Vec<PathBuf> = if cfg.fallback_roots.is_empty() {
         default_fallback_roots()
     } else {
@@ -452,35 +478,35 @@ fn run_tier_c_loop(sink: &BackendSink, cfg: &SearchEngineConfig, cancel: &Atomic
         return;
     }
 
-    let published: Vec<Arc<VolumeIndex>> = scanned
-        .iter()
-        .map(|v| Arc::new(clone_volume_for_publish(v)))
-        .collect();
+    let published: Vec<PublishedVolume> = scanned.iter().map(PublishedVolume::new).collect();
     sink.publish_volumes(published);
     sink.mark_dirty();
 
-    let live_vols = Arc::new(RwLock::new(scanned));
-    let live_vols_cb = Arc::clone(&live_vols);
     let sink_cb = sink.clone();
-    let exclude_cb = Arc::clone(&exclude);
-
+    let live_vols = RwLock::new(scanned);
     let _watcher = FallbackWatcher::start(&roots, move |events| {
-        let mut vols = live_vols_cb.write();
-        let mut changed = false;
-        for (path, is_remove) in events {
-            for vol in vols.iter_mut() {
-                if apply_fallback_path_event(vol, &path, is_remove, &exclude_cb, match_pinyin) {
-                    changed = true;
-                    break;
-                }
+        let mut vols = live_vols.write();
+        let mut changed = Vec::new();
+        for vol in vols.iter_mut() {
+            let mut dirty = false;
+            for (path, is_remove) in &events {
+                dirty |= apply_fallback_path_event(vol, path, *is_remove, &exclude, match_pinyin);
+            }
+            if dirty {
+                changed.push(PublishedVolume::new(vol));
             }
         }
-        if changed {
-            let next_pub: Vec<Arc<VolumeIndex>> = vols
-                .iter()
-                .map(|v| Arc::new(clone_volume_for_publish(v)))
-                .collect();
-            sink_cb.publish_volumes(next_pub);
+        if !changed.is_empty() {
+            let mut guard = sink_cb.volumes.write();
+            for updated in changed {
+                if let Some(slot) = guard
+                    .iter_mut()
+                    .find(|v| v.volume_guid == updated.volume_guid)
+                {
+                    *slot = updated;
+                }
+            }
+            drop(guard);
             sink_cb.mark_dirty();
         }
     });

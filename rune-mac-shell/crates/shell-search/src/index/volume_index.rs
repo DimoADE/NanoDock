@@ -1,13 +1,13 @@
 //! Compact Structure-of-Arrays (SoA) per-volume memory index.
 //!
-//! Hot arrays (`name_spans`, `lower_spans`, `parent_ids`, `ext_ids`, `attr_bits`) are stored
-//! contiguously for high CPU L1/L2 cache locality during parallel scans.
 
-use parking_lot::RwLock;
+use super::meta_cache::MetaCache;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+use std::sync::{Arc, OnceLock};
 
 use crate::index::arena::{NameSpan, StringArena};
-use crate::index::ext_table::ExtTable;
+use crate::index::ext_table::{EXT_NONE, ExtTable, extract_ext_from_name};
 use crate::usn::types::{Fid, Usn, VolumeFsKind, file_attr};
 
 /// Sentinel `parent_ids` value denoting a direct child of the volume root.
@@ -139,6 +139,20 @@ pub fn encode_attr_bits(file_attributes: u32, is_ascii: bool) -> u16 {
     bits
 }
 
+#[derive(Default)]
+struct VolumeWriteState {
+    fid_to_node: FxHashMap<Fid, u32>,
+    // Append-only until a remap, which starts a new vector. A snapshot can safely
+    // serialize its original prefix while the writer continues to append.
+    node_fids: Arc<RwLock<Vec<Fid>>>,
+    pending_parent_fids: Vec<Fid>,
+    dead_bytes: usize,
+}
+
+// Allocate compatibility slots only for pages accessed through lower_name_of().
+const COMPAT_PAGE: usize = 256;
+type LowercasePage = OnceLock<Box<[OnceLock<Box<str>>]>>;
+
 /// Compact Structure-of-Arrays memory index for a single volume.
 pub struct VolumeIndex {
     pub volume_id: u8,
@@ -151,25 +165,23 @@ pub struct VolumeIndex {
 
     // Hot contiguous SoA columns indexed by local_id (`usize`).
     pub arena: StringArena,
-    pub lower_arena: StringArena,
-    pub name_spans: Vec<NameSpan>,
-    pub lower_spans: Vec<NameSpan>,
+    pub name_offsets: Vec<u32>,
+    pub name_lens: Vec<u16>,
+    folded: FxHashMap<u32, NameSpan>,
+    // Only the legacy borrowed lowercase accessor needs owned ASCII conversions.
+    ascii_compat: OnceLock<Vec<LowercasePage>>,
     pub parent_ids: Vec<u32>,
     pub ext_table: ExtTable,
     pub ext_ids: Vec<u16>,
     pub attr_bits: Vec<u16>,
 
-    // Identity & parent resolution maps.
-    pub fid_to_node: FxHashMap<Fid, u32>,
-    pub node_fids: Vec<Fid>,
-    pending_parent_fids: Vec<Fid>,
-
+    writer: Option<Box<VolumeWriteState>>,
     // Sparse pinyin initials (populated only for filenames containing CJK ideographs).
     pub pinyin_arena: StringArena,
     pub pinyin_spans: FxHashMap<u32, NameSpan>,
 
     // Sparse lazily hydrated file size & modified timestamp cache.
-    pub meta_cache: RwLock<FxHashMap<u32, LazyMeta>>,
+    meta_cache: Mutex<MetaCache>,
     pub live_count: usize,
 }
 
@@ -190,32 +202,71 @@ impl VolumeIndex {
             usn_journal_id: 0,
             last_usn: 0,
             arena: StringArena::with_capacity(4096),
-            lower_arena: StringArena::with_capacity(4096),
-            name_spans: Vec::new(),
-            lower_spans: Vec::new(),
+            name_offsets: Vec::new(),
+            name_lens: Vec::new(),
+            folded: FxHashMap::default(),
+            ascii_compat: OnceLock::new(),
             parent_ids: Vec::new(),
             ext_table: ExtTable::new(),
             ext_ids: Vec::new(),
             attr_bits: Vec::new(),
-            fid_to_node: FxHashMap::default(),
-            node_fids: Vec::new(),
-            pending_parent_fids: Vec::new(),
+            writer: Some(Box::default()),
             pinyin_arena: StringArena::default(),
             pinyin_spans: FxHashMap::default(),
-            meta_cache: RwLock::new(FxHashMap::default()),
+            meta_cache: Mutex::default(),
             live_count: 0,
         }
     }
 
-    /// Pre-allocates column capacities for a bulk MFT or snapshot load.
+    pub(crate) fn read_snapshot(&self) -> Self {
+        Self {
+            volume_id: self.volume_id,
+            mount_point: self.mount_point.clone(),
+            volume_guid: self.volume_guid.clone(),
+            label: self.label.clone(),
+            fs_kind: self.fs_kind,
+            usn_journal_id: self.usn_journal_id,
+            last_usn: self.last_usn,
+            arena: self.arena.clone(),
+            name_offsets: self.name_offsets.clone(),
+            name_lens: self.name_lens.clone(),
+            folded: self.folded.clone(),
+            ascii_compat: OnceLock::new(),
+            parent_ids: self.parent_ids.clone(),
+            ext_table: self.ext_table.clone(),
+            ext_ids: self.ext_ids.clone(),
+            attr_bits: self.attr_bits.clone(),
+            pinyin_arena: self.pinyin_arena.clone(),
+            pinyin_spans: self.pinyin_spans.clone(),
+            live_count: self.live_count,
+            writer: None,
+            meta_cache: Mutex::default(),
+        }
+    }
+
+    fn writer(&mut self) -> &mut VolumeWriteState {
+        self.writer
+            .as_deref_mut()
+            .expect("cannot mutate a published index")
+    }
+
+    pub(crate) fn snapshot_fids(&self) -> Option<Arc<RwLock<Vec<Fid>>>> {
+        self.writer.as_ref().map(|w| Arc::clone(&w.node_fids))
+    }
+
+    pub(crate) fn node_for_fid(&self, fid: Fid) -> Option<u32> {
+        self.writer.as_ref()?.fid_to_node.get(&fid).copied()
+    }
+
     pub fn reserve(&mut self, additional: usize) {
-        self.name_spans.reserve(additional);
-        self.lower_spans.reserve(additional);
+        self.name_offsets.reserve(additional);
+        self.name_lens.reserve(additional);
         self.parent_ids.reserve(additional);
         self.ext_ids.reserve(additional);
         self.attr_bits.reserve(additional);
-        self.node_fids.reserve(additional);
-        self.fid_to_node.reserve(additional);
+        let w = self.writer();
+        w.node_fids.write().reserve(additional);
+        w.fid_to_node.reserve(additional);
     }
 
     /// Inserts a record during bulk MFT loading (parent_fid resolved later by [`finalize_parents`]).
@@ -227,41 +278,8 @@ impl VolumeIndex {
         file_attributes: u32,
         pinyin_initials: Option<&str>,
     ) -> u32 {
-        let local_id = self.name_spans.len() as u32;
-        let is_ascii = name.is_ascii();
-        let attrs = encode_attr_bits(file_attributes, is_ascii);
-        let is_dir = (attrs & node_attr::DIR) != 0;
-
-        let span = self.arena.push_str(name);
-        let lower_span = if is_ascii {
-            let lower = name.to_ascii_lowercase();
-            let ext_id = self.ext_table.intern_from_lower_name(&lower, is_dir);
-            self.ext_ids.push(ext_id);
-            self.lower_arena.push_str(&lower)
-        } else {
-            let lower = name.to_lowercase();
-            let ext_id = self.ext_table.intern_from_lower_name(&lower, is_dir);
-            self.ext_ids.push(ext_id);
-            self.lower_arena.push_str(&lower)
-        };
-
-        self.name_spans.push(span);
-        self.lower_spans.push(lower_span);
-        self.parent_ids.push(PARENT_ROOT);
-        self.attr_bits.push(attrs);
-        self.node_fids.push(fid);
-        self.pending_parent_fids.push(parent_fid);
-        self.fid_to_node.insert(fid, local_id);
-
-        if let Some(py) = pinyin_initials
-            && !py.is_empty()
-        {
-            let py_span = self.pinyin_arena.push_str(py);
-            self.pinyin_spans.insert(local_id, py_span);
-        }
-
-        self.live_count += 1;
-        local_id
+        self.writer().pending_parent_fids.push(parent_fid);
+        self.push_resolved_record(fid, PARENT_ROOT, name, file_attributes, pinyin_initials)
     }
 
     /// Inserts a record with an already-known `parent_local_id` (used by fallback walk & tests).
@@ -273,125 +291,189 @@ impl VolumeIndex {
         file_attributes: u32,
         pinyin_initials: Option<&str>,
     ) -> u32 {
-        let local_id = self.name_spans.len() as u32;
-        let is_ascii = name.is_ascii();
-        let attrs = encode_attr_bits(file_attributes, is_ascii);
-        let is_dir = (attrs & node_attr::DIR) != 0;
-
-        let span = self.arena.push_str(name);
-        let lower = if is_ascii {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_lowercase()
-        };
-        let ext_id = self.ext_table.intern_from_lower_name(&lower, is_dir);
-        let lower_span = self.lower_arena.push_str(&lower);
-
-        self.name_spans.push(span);
-        self.lower_spans.push(lower_span);
-        self.parent_ids.push(parent_local_id);
-        self.ext_ids.push(ext_id);
-        self.attr_bits.push(attrs);
-        self.node_fids.push(fid);
-        self.fid_to_node.insert(fid, local_id);
-
-        if let Some(py) = pinyin_initials
-            && !py.is_empty()
-        {
-            let py_span = self.pinyin_arena.push_str(py);
-            self.pinyin_spans.insert(local_id, py_span);
-        }
-
-        self.live_count += 1;
-        local_id
+        let attrs = encode_attr_bits(file_attributes, name.is_ascii());
+        self.push_encoded(fid, parent_local_id, name, attrs, pinyin_initials)
     }
 
-    /// Resolves deferred `parent_fid -> parent_local_id` links and marks excluded subtrees deleted.
+    pub(crate) fn push_encoded(
+        &mut self,
+        fid: Fid,
+        parent: u32,
+        name: &str,
+        attrs: u16,
+        py: Option<&str>,
+    ) -> u32 {
+        let id = self.len() as u32;
+        let (span, ext) = self.store_name(id, name, attrs, py);
+        self.name_offsets.push(span.offset);
+        self.name_lens.push(span.len);
+        self.parent_ids.push(parent);
+        self.ext_ids.push(ext);
+        self.attr_bits.push(attrs);
+        let w = self.writer();
+        w.node_fids.write().push(fid);
+        w.fid_to_node.insert(fid, id);
+        self.live_count += 1;
+        id
+    }
+
+    fn store_name(&mut self, id: u32, name: &str, attrs: u16, py: Option<&str>) -> (NameSpan, u16) {
+        self.ascii_compat.take();
+        let span = self.arena.push_str(name);
+        let is_dir = attrs & node_attr::DIR != 0;
+        let ext = if attrs & node_attr::NON_ASCII != 0 {
+            let lower = name.to_lowercase();
+            self.folded.insert(id, self.arena.push_str(&lower));
+            self.ext_table.intern_from_lower_name(&lower, is_dir)
+        } else if !is_dir && let Some(suffix) = extract_ext_from_name(name) {
+            if suffix.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                self.ext_table.intern_lower(&suffix.to_ascii_lowercase())
+            } else {
+                self.ext_table.intern_lower(suffix)
+            }
+        } else {
+            EXT_NONE
+        };
+        if let Some(initials) = py.filter(|s| !s.is_empty()) {
+            self.pinyin_spans
+                .insert(id, self.pinyin_arena.push_str(initials));
+        }
+        (span, ext)
+    }
+
     pub fn finalize_parents(&mut self, exclude: &ExcludeFilter) {
-        let pending = std::mem::take(&mut self.pending_parent_fids);
-        if pending.len() == self.parent_ids.len() {
-            for (idx, pfid) in pending.into_iter().enumerate() {
-                let parent_id = self
-                    .fid_to_node
-                    .get(&pfid)
-                    .copied()
-                    .filter(|&pid| pid as usize != idx)
+        let pending = std::mem::take(&mut self.writer().pending_parent_fids);
+        if pending.len() == self.len() {
+            for (idx, fid) in pending.into_iter().enumerate() {
+                self.parent_ids[idx] = self
+                    .node_for_fid(fid)
+                    .filter(|&parent| parent as usize != idx)
                     .unwrap_or(PARENT_ROOT);
-                self.parent_ids[idx] = parent_id;
             }
         }
         self.apply_exclude_filter(exclude);
     }
 
-    /// Marks nodes matching `exclude` (or whose ancestor matches `exclude`) as `ATTR_DELETED`.
+    /// Resolve every path rule before propagating exclusions, even for child-first MFT data.
     pub fn apply_exclude_filter(&mut self, exclude: &ExcludeFilter) {
-        let n = self.name_spans.len();
-        if n == 0 {
-            return;
-        }
-        // State: 0 = unknown, 1 = keep, 2 = excluded.
-        let mut state = vec![0u8; n];
-        let mut path_buf = String::with_capacity(256);
-
-        for idx in 0..n {
-            if (self.attr_bits[idx] & node_attr::DELETED) != 0 {
-                state[idx] = 2;
-                continue;
-            }
-            let lower = self.lower_name_of(idx as u32);
-            if exclude.matches_segment_lower(lower) {
-                state[idx] = 2;
-            }
-        }
-
-        // Propagate exclusions downward through parent chains with cycle guard.
-        for idx in 0..n {
-            if state[idx] != 0 {
-                continue;
-            }
-            let excluded = is_ancestor_excluded(idx, &self.parent_ids, &mut state);
-            if !excluded && exclude.has_path_rules() {
-                path_buf.clear();
-                crate::index::tree_path::build_lower_full_path(self, idx as u32, &mut path_buf);
-                if exclude.matches_path_lower(&path_buf) {
-                    state[idx] = 2;
+        let mut state = vec![0; self.len()];
+        let mut buf = String::new();
+        for (idx, mark) in state.iter_mut().enumerate() {
+            let id = idx as u32;
+            buf.clear();
+            buf.push_str(self.folded_or_raw(id));
+            buf.make_ascii_lowercase();
+            if self.is_deleted(id) || exclude.matches_segment_lower(&buf) {
+                *mark = 2;
+            } else if exclude.has_path_rules() {
+                crate::index::tree_path::build_lower_full_path(self, id, &mut buf);
+                if exclude.matches_path_lower(&buf) {
+                    *mark = 2;
                 }
             }
         }
-
-        let mut live = 0usize;
-        for (idx, &st) in state.iter().enumerate() {
-            if st == 2 {
-                self.attr_bits[idx] |= node_attr::DELETED;
-            } else if (self.attr_bits[idx] & node_attr::DELETED) == 0 {
-                live += 1;
+        if !state.contains(&2) {
+            return;
+        }
+        for idx in 0..state.len() {
+            if state[idx] == 0 {
+                is_ancestor_excluded(idx, &self.parent_ids, &mut state);
             }
         }
-        self.live_count = live;
+        let mut count = 0;
+        let remap: Vec<u32> = state
+            .iter()
+            .map(|&mark| {
+                if mark == 2 {
+                    return PARENT_ROOT;
+                }
+                let id = count;
+                count += 1;
+                id
+            })
+            .collect();
+        let mut compact = Self::new(
+            self.volume_id,
+            self.mount_point.clone(),
+            self.volume_guid.clone(),
+            self.label.clone(),
+            self.fs_kind,
+        );
+        compact.last_usn = self.last_usn;
+        compact.usn_journal_id = self.usn_journal_id;
+        compact.reserve(count as usize);
+        let ids = self.snapshot_fids().expect("writer");
+        let fids = ids.read();
+        for (idx, &new_id) in remap.iter().enumerate() {
+            if new_id == PARENT_ROOT {
+                continue;
+            }
+            let old = idx as u32;
+            let parent = remap
+                .get(self.parent_ids[idx] as usize)
+                .copied()
+                .unwrap_or(PARENT_ROOT);
+            compact.push_encoded(
+                fids[idx],
+                parent,
+                self.name_of(old),
+                self.attr_bits[idx],
+                self.pinyin_of(old),
+            );
+            if let Some(meta) = self.meta_cache.get_mut().get(old) {
+                compact.set_meta(new_id, meta);
+            }
+        }
+        *self = compact;
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.name_spans.len()
+        self.name_offsets.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.name_spans.is_empty()
+        self.name_offsets.is_empty()
     }
 
     #[inline]
     pub fn name_of(&self, local_id: u32) -> &str {
-        self.name_spans
-            .get(local_id as usize)
-            .map_or("", |&span| self.arena.slice(span))
+        let i = local_id as usize;
+        let Some(&offset) = self.name_offsets.get(i) else {
+            return "";
+        };
+        self.arena
+            .slice(NameSpan::new(offset, self.name_lens[i], 0))
     }
 
     #[inline]
+    pub(crate) fn folded_or_raw(&self, id: u32) -> &str {
+        if self.attr_bits[id as usize] & node_attr::NON_ASCII != 0
+            && let Some(&span) = self.folded.get(&id)
+        {
+            return self.arena.slice(span);
+        }
+        self.name_of(id)
+    }
+
     pub fn lower_name_of(&self, local_id: u32) -> &str {
-        self.lower_spans
-            .get(local_id as usize)
-            .map_or("", |&span| self.lower_arena.slice(span))
+        if local_id as usize >= self.len() {
+            return "";
+        }
+        let s = self.folded_or_raw(local_id);
+        if !s.as_bytes().iter().any(u8::is_ascii_uppercase) {
+            return s;
+        }
+        let cache = self.ascii_compat.get_or_init(|| {
+            (0..self.len().div_ceil(COMPAT_PAGE))
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        let idx = local_id as usize;
+        let page = cache[idx / COMPAT_PAGE]
+            .get_or_init(|| (0..COMPAT_PAGE).map(|_| OnceLock::new()).collect());
+        page[idx % COMPAT_PAGE].get_or_init(|| s.to_ascii_lowercase().into_boxed_str())
     }
 
     #[inline]
@@ -423,17 +505,17 @@ impl VolumeIndex {
 
     #[inline]
     pub fn meta_of(&self, local_id: u32) -> Option<LazyMeta> {
-        self.meta_cache.read().get(&local_id).copied()
+        self.meta_cache.lock().get(local_id)
     }
 
     #[inline]
     pub fn set_meta(&self, local_id: u32, meta: LazyMeta) {
-        self.meta_cache.write().insert(local_id, meta);
+        self.meta_cache.lock().insert(local_id, meta);
     }
 
     #[inline]
     pub fn invalidate_meta(&self, local_id: u32) {
-        self.meta_cache.write().remove(&local_id);
+        self.meta_cache.lock().remove(local_id);
     }
 
     /// Marks a node deleted and decrements `live_count` if it was previously live.
@@ -443,12 +525,43 @@ impl VolumeIndex {
         {
             *bits |= node_attr::DELETED;
             self.live_count = self.live_count.saturating_sub(1);
-            if let Some(&fid) = self.node_fids.get(local_id as usize) {
-                self.fid_to_node.remove(&fid);
-            }
-            self.pinyin_spans.remove(&local_id);
-            self.meta_cache.write().remove(&local_id);
+            let w = self.writer();
+            let fid = w.node_fids.read()[local_id as usize];
+            w.fid_to_node.remove(&fid);
+            self.retire_name(local_id);
+            self.invalidate_meta(local_id);
+            self.compact_if_needed();
         }
+    }
+
+    fn retire_name(&mut self, id: u32) {
+        let len = std::mem::take(&mut self.name_lens[id as usize]);
+        let folded = self.folded.remove(&id).unwrap_or_default();
+        let py = self.pinyin_spans.remove(&id).unwrap_or_default();
+        self.writer().dead_bytes += len as usize + folded.len as usize + py.len as usize;
+    }
+
+    fn compact_if_needed(&mut self) {
+        let bytes = self.arena.len_bytes() + self.pinyin_arena.len_bytes();
+        let dead = self.writer().dead_bytes;
+        if dead <= bytes / 4 {
+            return;
+        }
+        let mut names = StringArena::with_capacity(bytes - dead);
+        let mut pinyin = StringArena::default();
+        for i in 0..self.len() {
+            let span = names.push_str(self.name_of(i as u32));
+            self.name_offsets[i] = span.offset;
+        }
+        for span in self.folded.values_mut() {
+            *span = names.push_str(self.arena.slice(*span));
+        }
+        for span in self.pinyin_spans.values_mut() {
+            *span = pinyin.push_str(self.pinyin_arena.slice(*span));
+        }
+        self.arena = names;
+        self.pinyin_arena = pinyin;
+        self.writer().dead_bytes = 0;
     }
 
     /// Updates an existing node's name, parent, attributes, and pinyin in place.
@@ -461,60 +574,41 @@ impl VolumeIndex {
         pinyin_initials: Option<&str>,
     ) {
         let idx = local_id as usize;
-        if idx >= self.name_spans.len() {
+        if idx >= self.len() {
             return;
         }
-        let was_deleted = (self.attr_bits[idx] & node_attr::DELETED) != 0;
-        let is_ascii = name.is_ascii();
-        let attrs = encode_attr_bits(file_attributes, is_ascii);
-        let is_dir = (attrs & node_attr::DIR) != 0;
-
-        let span = self.arena.push_str(name);
-        let lower = if is_ascii {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_lowercase()
-        };
-        let ext_id = self.ext_table.intern_from_lower_name(&lower, is_dir);
-        let lower_span = self.lower_arena.push_str(&lower);
-
-        self.name_spans[idx] = span;
-        self.lower_spans[idx] = lower_span;
-        self.parent_ids[idx] = parent_local_id;
-        self.ext_ids[idx] = ext_id;
-        self.attr_bits[idx] = attrs;
-
-        if let Some(py) = pinyin_initials
-            && !py.is_empty()
-        {
-            let py_span = self.pinyin_arena.push_str(py);
-            self.pinyin_spans.insert(local_id, py_span);
-        } else {
-            self.pinyin_spans.remove(&local_id);
-        }
-
-        self.meta_cache.write().remove(&local_id);
-        if was_deleted {
+        if self.is_deleted(local_id) {
             self.live_count += 1;
+            let w = self.writer();
+            let fid = w.node_fids.read()[idx];
+            w.fid_to_node.insert(fid, local_id);
         }
+        self.retire_name(local_id);
+        let attrs = encode_attr_bits(file_attributes, name.is_ascii());
+        let (span, ext) = self.store_name(local_id, name, attrs, pinyin_initials);
+        self.name_offsets[idx] = span.offset;
+        self.name_lens[idx] = span.len;
+        self.attr_bits[idx] = attrs;
+        self.parent_ids[idx] = parent_local_id;
+        self.ext_ids[idx] = ext;
+        self.invalidate_meta(local_id);
+        self.compact_if_needed();
     }
 
-    /// Estimates heap memory footprint in bytes for status display and telemetry.
+    /// Estimate allocated column, arena, and hash table capacities.
     pub fn estimated_memory_bytes(&self) -> usize {
-        let cols = self.name_spans.capacity() * std::mem::size_of::<NameSpan>()
-            + self.lower_spans.capacity() * std::mem::size_of::<NameSpan>()
-            + self.parent_ids.capacity() * 4
-            + self.ext_ids.capacity() * 2
-            + self.attr_bits.capacity() * 2
-            + self.node_fids.capacity() * std::mem::size_of::<Fid>();
-        let arenas = self.arena.capacity_bytes()
-            + self.lower_arena.capacity_bytes()
-            + self.pinyin_arena.capacity_bytes();
-        let maps = self.fid_to_node.capacity() * 24
-            + self.pinyin_spans.capacity() * 16
-            + self.meta_cache.read().capacity() * 24
-            + self.ext_table.estimated_bytes();
-        cols + arenas + maps
+        let writer = self.writer.as_ref().map_or(0, |w| {
+            (w.node_fids.read().capacity() + w.pending_parent_fids.capacity()) * size_of::<Fid>()
+                + w.fid_to_node.capacity() * size_of::<(Fid, u32)>()
+        });
+        writer
+            + (self.name_offsets.capacity() + self.parent_ids.capacity()) * 4
+            + (self.name_lens.capacity() + self.attr_bits.capacity() + self.ext_ids.capacity()) * 2
+            + self.arena.capacity_bytes()
+            + self.pinyin_arena.capacity_bytes()
+            + (self.folded.capacity() + self.pinyin_spans.capacity()) * 16
+            + self.meta_cache.lock().estimated_bytes()
+            + self.ext_table.estimated_bytes()
     }
 }
 

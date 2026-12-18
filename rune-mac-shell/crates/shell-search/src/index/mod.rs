@@ -3,6 +3,7 @@
 pub mod arena;
 pub mod delta;
 pub mod ext_table;
+mod meta_cache;
 pub mod tree_path;
 pub mod volume_index;
 

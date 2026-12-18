@@ -51,7 +51,10 @@ fn fallback_scanner_indexes_tree_pinyin_metadata_and_excludes() {
     let resp = execute_query(&arc_vols, &req, &frecency, true, &gen_counter, 1);
     assert_eq!(resp.hits.len(), 1);
     assert_eq!(resp.hits[0].name, "项目计划.xlsx");
-    assert_eq!(resp.hits[0].size_bytes, Some(10));
+    assert!(resp.needs_hydration);
+    assert_eq!(resp.hits[0].size_bytes, None);
+    let rows = crate::hydrate::worker::hydrate_nodes(&arc_vols, &[resp.hits[0].node_id]);
+    assert_eq!(rows[0].1, Some(10));
 
     let req_ignored = SearchQueryRequest {
         query: "ignored-lib".to_string(),
