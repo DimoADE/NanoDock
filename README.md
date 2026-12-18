@@ -11,7 +11,7 @@ Built in Rust with [Rune](https://github.com/anomalyco/rune), DirectComposition 
 [![Platform](https://img.shields.io/badge/Windows%2011-22H2--25H2%20(x64)-0078D4?style=flat-square&logo=windows11&logoColor=white)](#requirements)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024%20(1.85%2B)-DEA584?style=flat-square&logo=rust&logoColor=black)](#building-from-source)
 [![Renderer](https://img.shields.io/badge/Graphics-DirectComposition%20%2B%20DX12-0A84FF?style=flat-square)](#liquid-glass-optical-material-engine)
-[![License](https://img.shields.io/badge/License-MIT-28CD41?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 <br />
 
@@ -353,9 +353,10 @@ NanoDock [OPTIONS]
 
 ## Acknowledgements & License
 
-- Built with [Rune](https://github.com/anomalyco/rune) (`anomalyco/rune`, MIT License).
-- Incorporates MIT/Apache-2.0 open-source designs and Rust ecosystems—see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full attribution.
+- **Upstream Foundation — [WindowsEx](https://github.com/GrenAnHao/WindowsEx)**: NanoDock was initially built upon the open-source foundation of [GrenAnHao/WindowsEx](https://github.com/GrenAnHao/WindowsEx) (MIT License). Following extensive independent architectural refactoring, Liquid Glass UI refinement, and the addition of the full Nano productivity suite (`NanoFiles`, `NanoSearch`, `NanoMonitor`, `NanoShot`, `NanoArchive`, and `NanoAppManager`), NanoDock is now maintained as an independent project. The original copyright and MIT license notice for `WindowsEx` are preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **UI & Graphics Engine**: Built with [Rune](https://github.com/anomalyco/rune) (`anomalyco/rune`, MIT License).
+- **Third-Party Attribution**: See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete list of third-party open-source notices.
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**. Any redistributed or modified derivative versions of NanoDock must also be released under the GPL-3.0 license with source code made available.
 
 NanoDock is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Apple Inc. or Microsoft Corporation. "macOS", "Liquid Glass", and "Windows" are trademarks of their respective owners.

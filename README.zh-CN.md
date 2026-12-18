@@ -11,7 +11,7 @@
 [![系统支持](https://img.shields.io/badge/Windows%2011-22H2--25H2%20(x64)-0078D4?style=flat-square&logo=windows11&logoColor=white)](#环境要求与从源码构建)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024%20(1.85%2B)-DEA584?style=flat-square&logo=rust&logoColor=black)](#环境要求与从源码构建)
 [![图形引擎](https://img.shields.io/badge/Graphics-DirectComposition%20%2B%20DX12-0A84FF?style=flat-square)](#1-liquid-glass-光学材质引擎)
-[![开源协议](https://img.shields.io/badge/License-MIT-28CD41?style=flat-square)](LICENSE)
+[![开源协议](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 <br />
 
@@ -351,9 +351,10 @@ NanoDock [OPTIONS]
 
 ## 致谢与许可证
 
-- UI 与图形渲染引擎基于 [Rune](https://github.com/anomalyco/rune)（`anomalyco/rune`，MIT 协议）。
-- 融合与致谢的第三方开源项目清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **上游项目引用 — [WindowsEx](https://github.com/GrenAnHao/WindowsEx)**：本项目最初基于 [GrenAnHao/WindowsEx](https://github.com/GrenAnHao/WindowsEx)（MIT 协议）进行开发与演进。在经历大量独立架构重构、Liquid Glass 体验打磨以及完整内置 Nano 效率生态套件（`NanoFiles`、`NanoSearch`、`NanoMonitor`、`NanoShot`、`NanoArchive`、`NanoAppManager`）扩展后，现作为独立开源项目维护。`WindowsEx` 的原始版权与 MIT 许可声明已完整保留于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 中，特此致谢。
+- **UI 与图形渲染引擎**：基于 [Rune](https://github.com/anomalyco/rune)（`anomalyco/rune`，MIT 协议）构建。
+- **第三方开源声明**：更多引用与致谢清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 **[GNU General Public License v3.0（GPL-3.0）](LICENSE)** 开源。任何对本项目的分发或衍生修改版本均须同样遵循 GPL-3.0 协议并公开源代码，禁止闭源套壳分发。
 
 NanoDock 为独立开源项目，与 Apple Inc. 或 Microsoft Corporation 无任何关联、授权或背书关系。"macOS"、"Liquid Glass" 与 "Windows" 均属于各自权利人的注册商标。

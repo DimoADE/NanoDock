@@ -1,9 +1,43 @@
 # Third-Party Notices
 
-NanoDock is licensed under the MIT License (see `LICENSE`).
+NanoDock is licensed under the **GNU General Public License v3.0 (GPL-3.0)** (see `LICENSE`).
 
-This repository incorporates adapted designs and Windows NTFS/ReFS USN Journal / MFT
-enumeration abstractions derived from the following open-source projects:
+This project originated from and incorporates MIT-licensed open-source foundations and components. In compliance with their respective licenses, the original copyright notices and license texts are preserved below.
+
+---
+
+## WindowsEx
+
+- **Upstream**: https://github.com/GrenAnHao/WindowsEx
+- **License**: MIT License
+- **Copyright**: Copyright (c) 2026 GrenAnHao
+- **Usage in NanoDock**: NanoDock was initially derived from `WindowsEx` and has since evolved independently with substantial architectural refactoring, new UI/optical refinements, and the integrated Nano productivity suite (`NanoFiles`, `NanoSearch`, `NanoMonitor`, `NanoShot`, `NanoArchive`, `NanoAppManager`).
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+## Rune
+
+- **Upstream**: https://github.com/anomalyco/rune
+- **License**: MIT License
+- **Location in NanoDock**: `rune-mac-shell/vendor/rune` (git submodule)
 
 ---
 
