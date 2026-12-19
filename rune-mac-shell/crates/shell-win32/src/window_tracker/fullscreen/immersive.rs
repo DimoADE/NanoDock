@@ -4,8 +4,7 @@ use std::mem::size_of;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE,
-    SHQueryUserNotificationState,
+    QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, GetClipCursor, GetCursorInfo, GetForegroundWindow,
@@ -74,11 +73,14 @@ pub fn is_clip_rect_confined_to_window(
     }
 }
 
-/// Returns `true` when Windows reports an active fullscreen game or fullscreen application
-/// (`QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_BUSY`).
+/// Returns `true` strictly for exclusive Direct3D fullscreen games (`QUNS_RUNNING_D3D_FULL_SCREEN`).
+///
+/// `QUNS_BUSY` is intentionally excluded: Windows 11 also reports `QUNS_BUSY` for ordinary
+/// borderless apps, fullscreen video players, Focus Assist, and transient shell overlays, which
+/// must never lock out bottom-edge Dock summoning.
 #[inline]
 pub(crate) fn is_fullscreen_notification_state(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
-    matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY)
+    state == QUNS_RUNNING_D3D_FULL_SCREEN
 }
 
 /// Samples OS immersive state (`SHQueryUserNotificationState`, `GetCursorInfo`, `GetClipCursor`).
@@ -137,12 +139,14 @@ pub fn query_immersive_hide_snapshot(own_hwnds: &[isize]) -> ImmersiveHideInput 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_PRESENTATION_MODE};
+    use windows::Win32::UI::Shell::{
+        QUNS_ACCEPTS_NOTIFICATIONS, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    };
 
     #[test]
-    fn fullscreen_notification_state_covers_d3d_exclusive_and_quns_busy() {
+    fn fullscreen_notification_state_matches_only_exclusive_d3d_fullscreen() {
         assert!(is_fullscreen_notification_state(QUNS_RUNNING_D3D_FULL_SCREEN));
-        assert!(is_fullscreen_notification_state(QUNS_BUSY));
+        assert!(!is_fullscreen_notification_state(QUNS_BUSY));
         assert!(!is_fullscreen_notification_state(QUNS_ACCEPTS_NOTIFICATIONS));
         assert!(!is_fullscreen_notification_state(QUNS_PRESENTATION_MODE));
     }

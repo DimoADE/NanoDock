@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -18,14 +18,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, UnhookWindowsHookEx, WM_KEYDOWN, WM_KEYUP,
-    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, UnhookWindowsHookEx,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use super::win_start_state::{
-    SoloWinAction, VK_MASKED_START_SUPPRESS, evaluate_solo_win_event, is_win_held_back, is_win_vk,
-    mark_solo_win_consumed, reset_solo_win_tracking, send_replayed_win_and_key_down,
+    SoloWinAction, StartHookCommand, VK_MASKED_START_SUPPRESS, evaluate_solo_win_event,
+    is_win_held_back, is_win_vk, mark_solo_win_consumed, release_synthetic_win_if_needed,
+    reset_solo_win_tracking, send_replayed_win_and_key_down, send_win_key_up,
+    take_orphaned_synthetic_win,
 };
 use crate::{Result, ShellWin32Error};
 
@@ -204,12 +206,16 @@ pub(super) static ACTIVE_CTRL_SHIFT_ESC_HOOKS: AtomicUsize = AtomicUsize::new(0)
 static ACTIVE_WIN_E_HOOKS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_WIN_START_HOOKS: AtomicUsize = AtomicUsize::new(0);
 static WIN_E_HOOK_TX: OnceLock<std::sync::Mutex<Option<mpsc::Sender<bool>>>> = OnceLock::new();
-static WIN_START_HOOK_TX: OnceLock<std::sync::Mutex<Option<mpsc::Sender<()>>>> = OnceLock::new();
+static WIN_START_HOOK_TX: OnceLock<std::sync::Mutex<Option<mpsc::Sender<StartHookCommand>>>> =
+    OnceLock::new();
 pub(super) static WIN_E_PUMP_TID: AtomicU32 = AtomicU32::new(0);
 pub(super) static WIN_E_HOOK_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) static SHARED_KBD_HOOK_HANDLE: AtomicUsize = AtomicUsize::new(0);
 pub(super) static SHARED_KBD_PUMP_TID: AtomicU32 = AtomicU32::new(0);
+static KBD_RENEWAL_OVERLAP: AtomicBool = AtomicBool::new(false);
+static LAST_RENEWAL_EVENT_SIG: AtomicU64 = AtomicU64::new(0);
+static LAST_RENEWAL_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 
 struct SharedKbdLlPump {
     ref_count: usize,
@@ -235,8 +241,37 @@ fn win_e_tx_slot() -> &'static std::sync::Mutex<Option<mpsc::Sender<bool>>> {
     WIN_E_HOOK_TX.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-fn win_start_tx_slot() -> &'static std::sync::Mutex<Option<mpsc::Sender<()>>> {
+fn win_start_tx_slot() -> &'static std::sync::Mutex<Option<mpsc::Sender<StartHookCommand>>> {
     WIN_START_HOOK_TX.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[inline]
+fn send_win_start_cmd(cmd: StartHookCommand) -> bool {
+    win_start_tx_slot()
+        .try_lock()
+        .is_ok_and(|slot| slot.as_ref().is_some_and(|tx| tx.send(cmd).is_ok()))
+}
+
+#[inline]
+fn enqueue_win_chord_replay(win_vk: u16, kb: &KBDLLHOOKSTRUCT) -> bool {
+    let sent = send_win_start_cmd(StartHookCommand::ReplayWinAndKey {
+        win_vk,
+        key_vk: kb.vkCode as u16,
+        scan_code: kb.scanCode as u16,
+        extended: (kb.flags.0 & LLKHF_EXTENDED.0) != 0,
+    });
+    if !sent {
+        reset_solo_win_tracking();
+    }
+    sent
+}
+
+#[inline]
+fn pack_kbd_event_sig(msg: u32, vk: u32, scan: u32, time: u32) -> u64 {
+    ((u64::from(msg & 0xFFFF)) << 48)
+        | ((u64::from(vk & 0xFF)) << 40)
+        | ((u64::from(scan & 0xFF)) << 32)
+        | u64::from(time)
 }
 
 /// Unified `WH_KEYBOARD_LL` callback shared by [`CtrlShiftEscHook`], [`WinEHotkeyHook`], and
@@ -245,6 +280,9 @@ fn win_start_tx_slot() -> &'static std::sync::Mutex<Option<mpsc::Sender<()>>> {
 /// Fast-path invariants:
 /// - First line bypasses `LLKHF_INJECTED` so synthetic `SendInput` (replayed chord keys and
 ///   masked Start-menu suppressors) never re-enter.
+/// - Never invokes `SendInput` synchronously inside the hook callback (all replay/unstick inputs
+///   run asynchronously on the dispatch worker so hook latency stays sub-millisecond and re-entrancy
+///   is impossible).
 /// - Normal typing keys (`vk` not in `{VK_LWIN, VK_RWIN, 'E', VK_ESCAPE}`) when no `Win` press is
 ///   held back return immediately via `CallNextHookEx` with 1 atomic load, 0 syscalls, and 0 locks.
 unsafe extern "system" fn shared_kbd_ll_proc(
@@ -261,14 +299,43 @@ unsafe extern "system" fn shared_kbd_ll_proc(
     }
     let vk = kb.vkCode;
     let msg = wparam.0 as u32;
+    let renewal_overlap = KBD_RENEWAL_OVERLAP.load(Ordering::Relaxed);
+    let event_sig = if renewal_overlap {
+        let sig = pack_kbd_event_sig(msg, vk, kb.scanCode, kb.time);
+        if sig != 0 && LAST_RENEWAL_EVENT_SIG.load(Ordering::Acquire) == sig {
+            return if LAST_RENEWAL_SUPPRESSED.load(Ordering::Acquire) {
+                LRESULT(1)
+            } else {
+                unsafe { CallNextHookEx(None, code, wparam, lparam) }
+            };
+        }
+        sig
+    } else {
+        0
+    };
     if !is_watched_kbd_ll_vk(vk) {
         if is_win_held_back()
             && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
             && let SoloWinAction::ReplayWinAndKey(win_vk) =
                 evaluate_solo_win_event(msg, vk, false, false, kb.time)
         {
-            send_replayed_win_and_key_down(win_vk, kb);
-            return LRESULT(1);
+            let suppress = enqueue_win_chord_replay(win_vk, kb);
+            if renewal_overlap && event_sig != 0 {
+                LAST_RENEWAL_SUPPRESSED.store(suppress, Ordering::Release);
+                LAST_RENEWAL_EVENT_SIG.store(event_sig, Ordering::Release);
+            }
+            return if suppress {
+                LRESULT(1)
+            } else {
+                unsafe { CallNextHookEx(None, code, wparam, lparam) }
+            };
+        }
+        if let Some(stuck_vk) = take_orphaned_synthetic_win() {
+            let _ = send_win_start_cmd(StartHookCommand::ReleaseSyntheticWin(stuck_vk));
+        }
+        if renewal_overlap && event_sig != 0 {
+            LAST_RENEWAL_SUPPRESSED.store(false, Ordering::Release);
+            LAST_RENEWAL_EVENT_SIG.store(event_sig, Ordering::Release);
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
@@ -288,8 +355,7 @@ unsafe extern "system" fn shared_kbd_ll_proc(
                 && let SoloWinAction::ReplayWinAndKey(win_vk) =
                     evaluate_solo_win_event(msg, vk, false, false, kb.time)
             {
-                send_replayed_win_and_key_down(win_vk, kb);
-                return true;
+                return enqueue_win_chord_replay(win_vk, kb);
             }
             return false;
         }
@@ -320,8 +386,7 @@ unsafe extern "system" fn shared_kbd_ll_proc(
                 && let SoloWinAction::ReplayWinAndKey(win_vk) =
                     evaluate_solo_win_event(msg, vk, false, false, kb.time)
             {
-                send_replayed_win_and_key_down(win_vk, kb);
-                return true;
+                return enqueue_win_chord_replay(win_vk, kb);
             }
             return false;
         }
@@ -331,14 +396,17 @@ unsafe extern "system" fn shared_kbd_ll_proc(
         if is_win_vk(vk) && ACTIVE_WIN_START_HOOKS.load(Ordering::Acquire) > 0 {
             let (async_win, other) = query_async_win_and_other_mods();
             return match evaluate_solo_win_event(msg, vk, async_win, other, kb.time) {
-                SoloWinAction::PassThrough => false,
+                SoloWinAction::PassThrough => {
+                    if crate::logger::is_debug_log_enabled() {
+                        crate::log_info_fmt!(
+                            "WinStartMenuHook PassThrough msg=0x{msg:x} vk=0x{vk:x} async_win={async_win} other_mods={other}"
+                        );
+                    }
+                    false
+                }
                 SoloWinAction::Suppress => true,
                 SoloWinAction::TriggerAndSuppress => {
-                    if let Ok(slot) = win_start_tx_slot().try_lock()
-                        && let Some(tx) = slot.as_ref()
-                    {
-                        let _ = tx.send(());
-                    }
+                    let _ = send_win_start_cmd(StartHookCommand::ToggleStartMenu);
                     true
                 }
                 SoloWinAction::ReplayWinAndKey(_) => false,
@@ -347,6 +415,11 @@ unsafe extern "system" fn shared_kbd_ll_proc(
         false
     }))
     .unwrap_or(false);
+
+    if renewal_overlap && event_sig != 0 {
+        LAST_RENEWAL_SUPPRESSED.store(suppress, Ordering::Release);
+        LAST_RENEWAL_EVENT_SIG.store(event_sig, Ordering::Release);
+    }
 
     if suppress {
         LRESULT(1)
@@ -384,6 +457,11 @@ fn run_shared_kbd_ll_pump(ready_tx: SyncSender<Result<()>>) {
     let timer = unsafe { SetTimer(None, 0, KBD_LL_RENEWAL_INTERVAL_MS, None) };
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if timer != 0 && msg.message == WM_TIMER && msg.wParam.0 == timer {
+            if let Some(stuck_vk) = take_orphaned_synthetic_win() {
+                send_win_key_up(stuck_vk);
+            }
+            LAST_RENEWAL_EVENT_SIG.store(0, Ordering::Release);
+            KBD_RENEWAL_OVERLAP.store(true, Ordering::Release);
             match super::install_low_level_keyboard_hook(Some(shared_kbd_ll_proc)) {
                 Ok(next) => {
                     let new_raw = next.0 as usize;
@@ -391,6 +469,7 @@ fn run_shared_kbd_ll_pump(ready_tx: SyncSender<Result<()>>) {
                         .compare_exchange(raw_hook, new_raw, Ordering::AcqRel, Ordering::Acquire)
                         .is_err()
                     {
+                        KBD_RENEWAL_OVERLAP.store(false, Ordering::Release);
                         unsafe {
                             let _ = UnhookWindowsHookEx(next);
                         }
@@ -405,9 +484,13 @@ fn run_shared_kbd_ll_pump(ready_tx: SyncSender<Result<()>>) {
                     unsafe {
                         let _ = UnhookWindowsHookEx(HHOOK(raw_hook as *mut c_void));
                     }
+                    KBD_RENEWAL_OVERLAP.store(false, Ordering::Release);
                     raw_hook = new_raw;
                 }
-                Err(err) => crate::log_warn(format!("WH_KEYBOARD_LL renewal failed: {err}")),
+                Err(err) => {
+                    KBD_RENEWAL_OVERLAP.store(false, Ordering::Release);
+                    crate::log_warn(format!("WH_KEYBOARD_LL renewal failed: {err}"));
+                }
             }
             continue;
         }
@@ -607,6 +690,7 @@ pub fn emergency_uninstall_win_e_hook() {
     }
     reset_win_e_key_tracking();
     reset_solo_win_tracking();
+    release_synthetic_win_if_needed();
 }
 
 /// Reversible low-level keyboard hook (`WH_KEYBOARD_LL`) that intercepts `Win+E` before `explorer.exe`.
@@ -687,7 +771,7 @@ impl Drop for WinEHotkeyHook {
 /// Reversible low-level keyboard hook (`WH_KEYBOARD_LL`) that intercepts solo `LWin`/`RWin` taps
 /// to toggle the Nano Start Menu while leaving all `Win+<key>` system chords untouched.
 pub struct WinStartMenuHook {
-    dispatch_tx: Option<mpsc::Sender<()>>,
+    dispatch_tx: Option<mpsc::Sender<StartHookCommand>>,
     dispatch_thread: Option<JoinHandle<()>>,
 }
 
@@ -695,13 +779,20 @@ impl WinStartMenuHook {
     /// Installs the shared low-level keyboard hook and asynchronous solo-`Win` dispatch thread.
     pub fn install(on_trigger: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         reset_solo_win_tracking();
-        let (tx, rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<StartHookCommand>();
         let dispatch_thread = std::thread::Builder::new()
             .name("win-start-menu-dispatch".to_owned())
             .spawn(move || {
-                while rx.recv().is_ok() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        on_trigger();
+                while let Ok(cmd) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cmd {
+                        StartHookCommand::ToggleStartMenu => on_trigger(),
+                        StartHookCommand::ReplayWinAndKey {
+                            win_vk,
+                            key_vk,
+                            scan_code,
+                            extended,
+                        } => send_replayed_win_and_key_down(win_vk, key_vk, scan_code, extended),
+                        StartHookCommand::ReleaseSyntheticWin(win_vk) => send_win_key_up(win_vk),
                     }));
                 }
             })
@@ -748,5 +839,6 @@ impl Drop for WinStartMenuHook {
             let _ = handle.join();
         }
         reset_solo_win_tracking();
+        release_synthetic_win_if_needed();
     }
 }

@@ -174,7 +174,7 @@ pub static EN_US_STRINGS: I18nStrings = I18nStrings {
     menu_restart: "Restart",
     menu_shutdown: "Shut Down",
     menu_sign_out: "Sign Out",
-    menu_quit_shell: "Quit Rune Shell",
+    menu_quit_shell: "Quit NanoDock",
 
     menu_tile_left: "Tile Left Half",
     menu_tile_right: "Tile Right Half",

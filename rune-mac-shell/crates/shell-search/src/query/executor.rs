@@ -12,7 +12,7 @@ use crate::index::tree_path::{
     build_full_path, build_lower_full_path, build_parent_path, find_node_by_path,
     is_under_ancestor, node_depth,
 };
-use crate::index::volume_index::{LazyMeta, PARENT_ROOT, VolumeIndex, node_attr};
+use crate::index::volume_index::{LazyMeta, PARENT_ROOT, VolumeIndex, VolumeRef, node_attr};
 use crate::query::frecency::FrecencyStore;
 use crate::query::matcher::{
     CompiledVolumeQuery, MatchOptions, MatchScratch, eval_compiled, matches_category,
@@ -53,6 +53,28 @@ pub fn execute_query(
     generation_counter: &AtomicU64,
     my_generation: u64,
 ) -> SearchResponse {
+    let refs: Vec<VolumeRef> = volumes
+        .iter()
+        .map(|v| VolumeRef::Immutable(Arc::clone(v)))
+        .collect();
+    execute_query_refs(
+        &refs,
+        req,
+        frecency,
+        match_pinyin,
+        generation_counter,
+        my_generation,
+    )
+}
+
+pub(crate) fn execute_query_refs(
+    volumes: &[VolumeRef],
+    req: &SearchQueryRequest,
+    frecency: &FrecencyStore,
+    match_pinyin: bool,
+    generation_counter: &AtomicU64,
+    my_generation: u64,
+) -> SearchResponse {
     let prefilters = build_volume_prefilters(volumes, req.parent_filter.as_deref(), req.max_depth);
     execute_filtered(
         volumes,
@@ -65,18 +87,22 @@ pub fn execute_query(
     )
 }
 
-pub(crate) fn execute_under_directory(
-    volumes: &[Arc<VolumeIndex>],
+pub(crate) fn execute_under_directory_refs(
+    volumes: &[VolumeRef],
     req: &SearchQueryRequest,
     frecency: &FrecencyStore,
     match_pinyin: bool,
 ) -> Option<SearchResponse> {
     let filters = build_volume_prefilters(volumes, req.parent_filter.as_deref(), req.max_depth);
     let covered = volumes.iter().zip(&filters).any(|(vol, pf)| {
-        !pf.skip_volume
-            && (pf.ancestor_local_id != Some(PARENT_ROOT)
-                || (vol.live_count > 0
-                    && vol.fs_kind != crate::usn::types::VolumeFsKind::FallbackWalk))
+        if pf.skip_volume {
+            return false;
+        }
+        if pf.ancestor_local_id != Some(PARENT_ROOT) {
+            return true;
+        }
+        let g = vol.read();
+        g.live_count > 0 && g.fs_kind != crate::usn::types::VolumeFsKind::FallbackWalk
     });
     covered.then(|| {
         execute_filtered(
@@ -92,7 +118,7 @@ pub(crate) fn execute_under_directory(
 }
 
 fn execute_filtered(
-    volumes: &[Arc<VolumeIndex>],
+    volumes: &[VolumeRef],
     req: &SearchQueryRequest,
     frecency: &FrecencyStore,
     match_pinyin: bool,
@@ -120,7 +146,10 @@ fn execute_filtered(
     }
     let plans: Vec<_> = volumes
         .iter()
-        .map(|v| Arc::new(CompiledVolumeQuery::compile(v, &expr)))
+        .map(|v| {
+            let guard = v.read();
+            Arc::new(CompiledVolumeQuery::compile(&guard, &expr))
+        })
         .collect();
 
     let scan_opts = MatchOptions {
@@ -150,6 +179,17 @@ fn execute_filtered(
         return empty_response(my_generation, started);
     }
 
+    // Acquire per-volume read guards strictly AFTER parallel chunk workers finish so caller and
+    // worker threads never nest read locks across a write-preferring `parking_lot::RwLock`.
+    let guards: Vec<_> = volumes.iter().map(VolumeRef::read).collect();
+    let vol_slices: Vec<&VolumeIndex> = guards.iter().map(|g| &**g).collect();
+    // Guard against a rare mid-query volume compaction shrinking a volume's node count.
+    candidates.retain(|c| {
+        vol_slices
+            .get(c.vol_idx)
+            .is_some_and(|v| (c.local_id as usize) < v.len() && !v.is_deleted(c.local_id))
+    });
+
     // Phase A on-demand metadata hydration for `size:` / `dm:` / size+date sorting.
     let mut needs_hydration = false;
     let mut metadata = Metadata::default();
@@ -158,7 +198,7 @@ fn execute_filtered(
         if !expr.needs_metadata() && req.sort_by == SearchSortColumn::Modified {
             total_matched_override = Some(candidates.len() + omitted);
             hydrate_modified_sort_pool(
-                volumes,
+                &vol_slices,
                 &mut candidates,
                 req.sort_asc,
                 end_limit,
@@ -182,7 +222,7 @@ fn execute_filtered(
                 if (checked & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
                     return false;
                 }
-                let vol = &volumes[cand.vol_idx];
+                let vol = vol_slices[cand.vol_idx];
                 let id = cand.local_id;
                 // Keep sort keys and result metadata even after eviction from the viewport LRU.
                 let meta = vol.meta_of(id).or_else(|| {
@@ -211,7 +251,7 @@ fn execute_filtered(
 
     // Apply frecency boost on top candidates when store is non-empty.
     if !frecency.is_empty() && candidates.len() <= 50_000 {
-        apply_frecency_boost(volumes, &mut candidates, frecency);
+        apply_frecency_boost(&vol_slices, &mut candidates, frecency);
     }
 
     let total_matched = total_matched_override.unwrap_or(candidates.len() + omitted);
@@ -219,7 +259,7 @@ fn execute_filtered(
     let truncated = total_matched > take_n;
 
     sort_candidates(
-        volumes,
+        &vol_slices,
         &mut candidates,
         req.sort_by,
         req.sort_asc,
@@ -234,7 +274,7 @@ fn execute_filtered(
         optimistic_missing_meta: false,
     };
     let hits = materialize_hits(
-        volumes,
+        &vol_slices,
         &candidates[slice_start..take_n],
         &plans,
         &metadata,
@@ -253,7 +293,7 @@ fn execute_filtered(
 }
 
 fn build_volume_prefilters(
-    volumes: &[Arc<VolumeIndex>],
+    volumes: &[VolumeRef],
     parent_filter: Option<&Path>,
     max_depth: Option<usize>,
 ) -> Vec<VolumePreFilter> {
@@ -265,25 +305,28 @@ fn build_volume_prefilters(
                 max_depth,
                 skip_volume: false,
             },
-            Some(root) => match find_node_by_path(vol, root) {
-                Some(anc) => VolumePreFilter {
-                    ancestor_local_id: Some(anc),
-                    max_depth,
-                    skip_volume: false,
-                },
-                None => VolumePreFilter {
-                    ancestor_local_id: None,
-                    max_depth,
-                    skip_volume: true,
-                },
-            },
+            Some(root) => {
+                let guard = vol.read();
+                match find_node_by_path(&guard, root) {
+                    Some(anc) => VolumePreFilter {
+                        ancestor_local_id: Some(anc),
+                        max_depth,
+                        skip_volume: false,
+                    },
+                    None => VolumePreFilter {
+                        ancestor_local_id: None,
+                        max_depth,
+                        skip_volume: true,
+                    },
+                }
+            }
         })
         .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn scan_all_volumes(
-    volumes: &[Arc<VolumeIndex>],
+    volumes: &[VolumeRef],
     prefilters: &[VolumePreFilter],
     req: &SearchQueryRequest,
     plans: &[Arc<CompiledVolumeQuery>],
@@ -293,12 +336,12 @@ fn scan_all_volumes(
     my_gen: u64,
     deadline: Option<Instant>,
 ) -> (Vec<ScoredCandidate>, usize) {
-    let total_nodes: usize = volumes
+    let vol_lens: Vec<usize> = volumes
         .iter()
         .zip(prefilters)
-        .filter(|(_, pf)| !pf.skip_volume)
-        .map(|(v, _)| v.len())
-        .sum();
+        .map(|(v, pf)| if pf.skip_volume { 0 } else { v.read().len() })
+        .collect();
+    let total_nodes: usize = vol_lens.iter().sum();
 
     if total_nodes <= PARALLEL_CHUNK_SIZE {
         let mut out = Vec::new();
@@ -307,10 +350,11 @@ fn scan_all_volumes(
             if pf.skip_volume {
                 continue;
             }
+            let guard = vol.read();
             scan_chunk(
                 vol_idx,
-                vol,
-                0..vol.len(),
+                &guard,
+                0..guard.len(),
                 *pf,
                 req.category,
                 req.show_hidden,
@@ -329,13 +373,18 @@ fn scan_all_volumes(
     let queue = worker_queue();
     let (tx, rx) = mpsc::channel();
     let active = Arc::new(AtomicU64::new(my_gen));
-    for (vol_idx, (vol, pf)) in volumes.iter().zip(prefilters).enumerate() {
-        if pf.skip_volume {
+    for (vol_idx, ((vol, pf), &vol_len)) in volumes
+        .iter()
+        .zip(prefilters)
+        .zip(&vol_lens)
+        .enumerate()
+    {
+        if pf.skip_volume || vol_len == 0 {
             continue;
         }
-        for start in (0..vol.len()).step_by(PARALLEL_CHUNK_SIZE) {
-            let end = (start + PARALLEL_CHUNK_SIZE).min(vol.len());
-            let vol = Arc::clone(vol);
+        for start in (0..vol_len).step_by(PARALLEL_CHUNK_SIZE) {
+            let planned_end = (start + PARALLEL_CHUNK_SIZE).min(vol_len);
+            let vol = vol.clone();
             let plan = Arc::clone(&plans[vol_idx]);
             let pf = *pf;
             let (category, show_hidden) = (req.category, req.show_hidden);
@@ -344,30 +393,37 @@ fn scan_all_volumes(
             let generation = Arc::clone(&active);
             let job: Job = Box::new(move |scratch| {
                 let mut out = Vec::new();
-                scan_chunk(
-                    vol_idx,
-                    &vol,
-                    start..end,
-                    pf,
-                    category,
-                    show_hidden,
-                    &plan,
-                    opts,
-                    &generation,
-                    my_gen,
-                    deadline,
-                    scratch,
-                    &mut out,
-                );
-                // A chunk's tail cannot enter the global top K. Only prune when
-                // later metadata filtering and frecency cannot change the ranking.
-                let count = out.len();
-                if let Some(k) = partial_limit.filter(|&k| k < count) {
-                    let empty = Metadata::default();
-                    let mut compare = candidate_order(|_| &*vol, sort, ascending, &empty);
-                    out.select_nth_unstable_by(k, &mut compare);
-                    out.truncate(k);
-                }
+                let count = {
+                    let guard = vol.read();
+                    let end = planned_end.min(guard.len());
+                    if start < end {
+                        scan_chunk(
+                            vol_idx,
+                            &guard,
+                            start..end,
+                            pf,
+                            category,
+                            show_hidden,
+                            &plan,
+                            opts,
+                            &generation,
+                            my_gen,
+                            deadline,
+                            scratch,
+                            &mut out,
+                        );
+                    }
+                    // A chunk's tail cannot enter the global top K. Only prune when
+                    // later metadata filtering and frecency cannot change the ranking.
+                    let count = out.len();
+                    if let Some(k) = partial_limit.filter(|&k| k < count) {
+                        let empty = Metadata::default();
+                        let mut compare = candidate_order(|_| &*guard, sort, ascending, &empty);
+                        out.select_nth_unstable_by(k, &mut compare);
+                        out.truncate(k);
+                    }
+                    count
+                };
                 let _ = tx.send((out, count));
             });
             if let Err(err) = queue.send(job) {
@@ -481,7 +537,7 @@ fn scan_chunk(
 }
 
 fn apply_frecency_boost(
-    volumes: &[Arc<VolumeIndex>],
+    volumes: &[&VolumeIndex],
     candidates: &mut [ScoredCandidate],
     frecency: &FrecencyStore,
 ) {
@@ -490,7 +546,7 @@ fn apply_frecency_boost(
         .map_or(0, |d| d.as_secs() as i64);
     let mut path_buf = String::with_capacity(256);
     for cand in candidates {
-        build_lower_full_path(&volumes[cand.vol_idx], cand.local_id, &mut path_buf);
+        build_lower_full_path(volumes[cand.vol_idx], cand.local_id, &mut path_buf);
         let (rc, bonus) = frecency.lookup_bonus(&path_buf, now);
         if rc > 0 {
             cand.run_count = rc;
@@ -502,14 +558,14 @@ fn apply_frecency_boost(
 type Metadata = FxHashMap<(usize, u32), LazyMeta>;
 
 fn sort_candidates(
-    volumes: &[Arc<VolumeIndex>],
+    volumes: &[&VolumeIndex],
     candidates: &mut [ScoredCandidate],
     sort_by: SearchSortColumn,
     sort_asc: bool,
     take: usize,
     metadata: &Metadata,
 ) {
-    let mut compare = candidate_order(|idx| &*volumes[idx], sort_by, sort_asc, metadata);
+    let mut compare = candidate_order(|idx| volumes[idx], sort_by, sort_asc, metadata);
     if take < candidates.len() {
         candidates.select_nth_unstable_by(take, &mut compare);
     }
@@ -582,7 +638,7 @@ fn candidate_order<'a>(
 }
 
 fn materialize_hits(
-    volumes: &[Arc<VolumeIndex>],
+    volumes: &[&VolumeIndex],
     slice: &[ScoredCandidate],
     plans: &[Arc<CompiledVolumeQuery>],
     metadata: &Metadata,
@@ -595,7 +651,7 @@ fn materialize_hits(
     let mut scratch = MatchScratch::default();
 
     for cand in slice {
-        let vol = &volumes[cand.vol_idx];
+        let vol = volumes[cand.vol_idx];
         let local_id = cand.local_id;
         let eval = eval_compiled(vol, local_id, &plans[cand.vol_idx], span_opts, &mut scratch);
 
@@ -672,7 +728,7 @@ fn empty_response(generation: u64, started: Instant) -> SearchResponse {
 /// `(modified_epoch_of, node_usn_of)` before hydrating only a compact top pool.
 #[allow(clippy::too_many_arguments)]
 fn hydrate_modified_sort_pool(
-    volumes: &[Arc<VolumeIndex>],
+    volumes: &[&VolumeIndex],
     candidates: &mut Vec<ScoredCandidate>,
     sort_asc: bool,
     end_limit: usize,
@@ -702,7 +758,7 @@ fn hydrate_modified_sort_pool(
         }
         for (vol_idx, mut bucket) in by_vol.into_iter().enumerate() {
             if bucket.len() > per_vol_cap {
-                let vol = &volumes[vol_idx];
+                let vol = volumes[vol_idx];
                 let mut cmp = |a: &ScoredCandidate, b: &ScoredCandidate| {
                     let ka = (
                         vol.modified_epoch_of(a.local_id).unwrap_or(i64::MIN),
@@ -728,7 +784,7 @@ fn hydrate_modified_sort_pool(
         if (idx & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
             break;
         }
-        let vol = &volumes[cand.vol_idx];
+        let vol = volumes[cand.vol_idx];
         let id = cand.local_id;
         if vol.modified_epoch_of(id).is_some() {
             continue;

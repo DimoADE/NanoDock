@@ -20,7 +20,13 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
   - 增强 Release 模式异常退出与 panic 日志记录，发生异常退出、收到 `WM_CLOSE` 或实例替换信号时自动记录诊断信息至 `%TEMP%\rune-mac-shell.log`，便于快速定位问题。
 - **悬浮开始菜单与系统接管打磨**：
   - 悬浮开始菜单底栏支持展示当前 Windows 用户的真实账户头像，并新增外部点击自动关闭守卫与焦点失焦稳定处理。
-  - 持续加固 `Win` 键 / `Win+E` 接管状态机、原生任务栏隐藏守护及工作区退出恢复逻辑。
+  - 延后 `SessionEnd` 恢复逻辑并补齐启动同步，修复重启后原生任务栏偶发回弹、`Win+E` 接管与默认文件管理器未自动生效的问题。
+  - 加固 `Win` 键低级钩子修饰键防卡死与脱钩派发逻辑，修复触发快捷键乱码及底部 Dock 靠近无法唤出的问题。
+- **性能、内存与界面交互全面修复**：
+  - **NanoSearch 零拷贝索引共享**：将索引快照改为 `Arc<RwLock<VolumeIndex>>` 共享，彻底消除多份全量索引拷贝导致的 800–900 MB 内存飙升与 `nanosearch-coordinator` 满载 CPU 问题。
+  - **NanoMonitor 进程树视图优化**：树状视图改为默认展开并支持折叠后显示隐藏子进程数量、搜索自动展开祖先链路、PID 复用成环兜底，以及硬件子页自动使用平铺榜单，彻底解决进程只显示少数几行的问题。
+  - **控制中心与通知中心零闪烁与二次点击关闭**：延迟 `CenterMist` 显现至第 0 帧解遮蔽同帧，消除打开瞬间暗雾闪烁与同尺寸异步刷新抖动；同步钩子线程防重开时间戳并直接对齐 `PopoverController` 实际打开状态，确保再次点击控制中心/通知中心可靠关闭。
+  - **左上角菜单文案修正**：将菜单与 Spotlight 内置命令中的「退出 Rune Shell」统一修正为「退出 NanoDock」。
 
 ## 下载与校验
 
@@ -44,7 +50,13 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
   - Added release-mode diagnostic `WARN` logging to `%TEMP%\rune-mac-shell.log` for panics, unexpected `WM_CLOSE`, runtime errors, and instance replacement exits.
 - **Floating Start Menu & Shell Takeover Polish**:
   - Added real Windows user account avatar loading in the Floating Start Menu footer, along with an outside-click dismiss guard and hardened focus-loss dismissal.
-  - Further hardened `Win`-key / `Win+E` interception state machines, native taskbar keep-hidden guards, and workarea restoration on exit.
+  - Deferred `SessionEnd` emergency restore and synchronized startup takeover states so native taskbar hiding, `Win+E` interception, and default file manager registration take effect automatically on launch.
+  - Hardened the `Win`-key low-level hook against stuck modifiers via off-hook dispatch and fixed bottom Dock hover-summon reliability.
+- **Performance, Memory & UI Interaction Fixes**:
+  - **NanoSearch Zero-Copy Index Sharing**: Replaced full index clones with shared `Arc<RwLock<VolumeIndex>>`, eliminating the 800–900 MB memory spike and `nanosearch-coordinator` CPU storm.
+  - **NanoMonitor Process Tree Overhaul**: Expanded tree view by default with collapsed descendant counts, search ancestor auto-expansion, PID-reuse cycle fallback, and flat tables on hardware tabs so all live processes remain visible.
+  - **Zero-Flash & Reliable Re-Click Close for Control Center & Notification Center**: Deferred `CenterMist` reveal to Frame 0 uncloak, skipped redundant same-size backdrop re-syncs, synchronized hook-thread reopen guards, and reconciled MenuBar clicks against `PopoverController` live state.
+  - **Branding Consistency**: Updated the top-left menu and Spotlight quit item from "Quit Rune Shell" to "Quit NanoDock".
 
 ## Artifacts
 

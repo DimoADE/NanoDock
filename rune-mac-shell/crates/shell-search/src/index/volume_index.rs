@@ -2,8 +2,9 @@
 //!
 
 use super::meta_cache::MetaCache;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rustc_hash::FxHashMap;
+use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
 use crate::index::arena::{NameSpan, StringArena};
@@ -159,6 +160,41 @@ pub const UNKNOWN_MODIFIED_SECS: i64 = i64::MIN;
 /// Sentinel meaning a node's byte size has not been populated yet.
 pub const UNKNOWN_SIZE_BYTES: u64 = u64::MAX;
 
+/// Zero-copy handle to either an immutable `Arc<VolumeIndex>` (tests / standalone callers)
+/// or a live shared `Arc<RwLock<VolumeIndex>>` updated in-place by USN / directory watchers.
+#[derive(Clone)]
+pub(crate) enum VolumeRef {
+    Immutable(Arc<VolumeIndex>),
+    Shared(Arc<RwLock<VolumeIndex>>),
+}
+
+pub(crate) enum VolumeGuard<'a> {
+    Immutable(&'a VolumeIndex),
+    Shared(RwLockReadGuard<'a, VolumeIndex>),
+}
+
+impl Deref for VolumeGuard<'_> {
+    type Target = VolumeIndex;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Immutable(v) => v,
+            Self::Shared(g) => g,
+        }
+    }
+}
+
+impl VolumeRef {
+    #[inline]
+    pub(crate) fn read(&self) -> VolumeGuard<'_> {
+        match self {
+            Self::Immutable(v) => VolumeGuard::Immutable(v),
+            Self::Shared(v) => VolumeGuard::Shared(v.read()),
+        }
+    }
+}
+
 /// Compact Structure-of-Arrays memory index for a single volume.
 pub struct VolumeIndex {
     pub volume_id: u8,
@@ -236,6 +272,7 @@ impl VolumeIndex {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn read_snapshot(&self) -> Self {
         Self {
             volume_id: self.volume_id,
@@ -274,6 +311,14 @@ impl VolumeIndex {
 
     pub(crate) fn snapshot_fids(&self) -> Option<Arc<RwLock<Vec<Fid>>>> {
         self.writer.as_ref().map(|w| Arc::clone(&w.node_fids))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_snapshot_fids_for_test(&mut self, fids: Arc<RwLock<Vec<Fid>>>) {
+        self.writer = Some(Box::new(VolumeWriteState {
+            node_fids: fids,
+            ..VolumeWriteState::default()
+        }));
     }
 
     pub(crate) fn node_for_fid(&self, fid: Fid) -> Option<u32> {
@@ -383,6 +428,30 @@ impl VolumeIndex {
             }
         }
         self.apply_exclude_filter(exclude);
+        self.shrink_to_fit();
+    }
+
+    /// Reclaims excess `Vec` / `HashMap` / `StringArena` growth slack after bulk MFT or snapshot load.
+    pub fn shrink_to_fit(&mut self) {
+        self.arena.shrink_to_fit();
+        self.name_offsets.shrink_to_fit();
+        self.name_lens.shrink_to_fit();
+        self.folded.shrink_to_fit();
+        self.parent_ids.shrink_to_fit();
+        self.ext_ids.shrink_to_fit();
+        self.attr_bits.shrink_to_fit();
+        self.node_usns.shrink_to_fit();
+        self.modified_secs.shrink_to_fit();
+        self.size_bytes.shrink_to_fit();
+        self.live_modified_secs.shrink_to_fit();
+        self.pinyin_arena.shrink_to_fit();
+        self.pinyin_spans.shrink_to_fit();
+        if let Some(w) = self.writer.as_deref_mut() {
+            w.fid_to_node.shrink_to_fit();
+            w.node_fids.write().shrink_to_fit();
+            w.pending_parent_fids.clear();
+            w.pending_parent_fids.shrink_to_fit();
+        }
     }
 
     /// Resolve every path rule before propagating exclusions, even for child-first MFT data.

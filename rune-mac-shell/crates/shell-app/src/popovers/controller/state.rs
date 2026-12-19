@@ -30,6 +30,7 @@ pub(super) struct PendingPopoverShow {
 }
 
 pub(super) type SliderRectDipSlot = Arc<Mutex<Option<(f32, f32, f32, f32)>>>;
+pub(super) type OutsideDismissSyncSlot = Arc<Mutex<Option<(MenuBarTriggerKind, Instant)>>>;
 
 /// Live Win32 compositor and dismiss-guard controller for the shared `PopoverWindow`.
 ///
@@ -43,6 +44,7 @@ pub struct PopoverController {
     pub(super) surface_subclass: Option<Arc<Mutex<MenuSurfaceSubclass>>>,
     pub(super) backdrop: Option<HostBackdropController>,
     pub(super) mist: Option<super::mist::CenterMist>,
+    pub(super) pending_mist_reveal: bool,
     pub(crate) capture: Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>,
     pub(crate) lens_backdrop_tint: Option<macos_optical::LensBackdropTint>,
     pub(super) allow_screenshots: bool,
@@ -69,6 +71,7 @@ pub struct PopoverController {
     pub(super) launcher_hotkey_label: String,
     pub(super) pause_dismiss_guard_override: bool,
     pub(super) last_outside_menubar_dismiss: Option<(MenuBarTriggerKind, Instant)>,
+    pub(super) outside_dismiss_sync: OutsideDismissSyncSlot,
 }
 
 impl PopoverController {
@@ -99,6 +102,7 @@ impl PopoverController {
             lens_backdrop_tint: None,
             allow_screenshots: true,
             mist: None,
+            pending_mist_reveal: false,
             dismiss_guard: None,
             volume_hud: None,
             slider_rect_win_dip: Arc::new(Mutex::new(None)),
@@ -122,6 +126,7 @@ impl PopoverController {
             launcher_hotkey_label,
             pause_dismiss_guard_override: false,
             last_outside_menubar_dismiss: None,
+            outside_dismiss_sync: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -343,17 +348,52 @@ impl PopoverController {
     /// mouse click so a racing `WM_LBUTTONDOWN` on the same MenuBar trigger milliseconds later
     /// does not immediately re-open it.
     pub(crate) fn record_outside_menubar_dismiss(&mut self, kind: MenuBarTriggerKind) {
-        self.last_outside_menubar_dismiss = Some((kind, Instant::now()));
+        let now = Instant::now();
+        self.last_outside_menubar_dismiss = Some((kind, now));
+        *self
+            .outside_dismiss_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((kind, now));
     }
 
-    /// Consumes a recent (`<= 120 ms`) outside-click dismiss for `kind`, returning `true` when an
-    /// arriving `WM_LBUTTONDOWN` on the same MenuBar trigger belongs to that closing click.
+    /// Consumes a recent (`<= 260 ms`) outside-click dismiss for `kind` (checking both the
+    /// UI-thread slot and the synchronous hook-thread slot), returning `true` when an arriving
+    /// `WM_LBUTTONDOWN` on the same MenuBar trigger belongs to that closing click.
     pub(crate) fn take_recent_outside_dismiss_for(&mut self, kind: MenuBarTriggerKind) -> bool {
-        const OUTSIDE_DISMISS_REOPEN_GUARD_MS: u128 = 120;
-        let Some((prev_kind, at)) = self.last_outside_menubar_dismiss.take() else {
-            return false;
+        const OUTSIDE_DISMISS_REOPEN_GUARD_MS: u128 = 260;
+        let ui_match = self.last_outside_menubar_dismiss.take().is_some_and(
+            |(prev_kind, at)| prev_kind == kind && at.elapsed().as_millis() <= OUTSIDE_DISMISS_REOPEN_GUARD_MS,
+        );
+        let sync_match = {
+            let mut slot = self
+                .outside_dismiss_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let matched = slot.is_some_and(|(prev_kind, at)| {
+                prev_kind == kind && at.elapsed().as_millis() <= OUTSIDE_DISMISS_REOPEN_GUARD_MS
+            });
+            if matched || ui_match {
+                *slot = None;
+            }
+            matched
         };
-        prev_kind == kind && at.elapsed().as_millis() <= OUTSIDE_DISMISS_REOPEN_GUARD_MS
+        ui_match || sync_match
+    }
+
+    /// Returns a cloned handle to the hook-thread outside-dismiss synchronization slot.
+    pub(crate) fn outside_dismiss_sync_slot(&self) -> OutsideDismissSyncSlot {
+        Arc::clone(&self.outside_dismiss_sync)
+    }
+
+    /// Returns whether a floating-panel `CenterMist` is currently deferred until Frame 0 presents.
+    #[cfg(test)]
+    pub(crate) fn has_pending_mist_reveal(&self) -> bool {
+        self.pending_mist_reveal
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_mist_reveal_for_test(&mut self, pending: bool) {
+        self.pending_mist_reveal = pending;
     }
 
     /// Returns `true` when physical screen coordinate `(sx, sy)` falls inside any open popover card.

@@ -335,7 +335,9 @@ impl PopoverController {
         if let Some(pending) = self.pending_show.take()
             && pending.dismiss_generation == self.dismiss_generation
         {
-            self.present_on_live_hwnd(pending, runtime, self_arc);
+            // Defer `CenterMist` reveal until `on_frame_drawn` fires on Frame 0 so the mist veil
+            // never flashes onto screen while Rune still has the fresh `PopoverWindow` cloaked.
+            self.present_on_live_hwnd(pending, true, runtime, self_arc);
         } else if self.active_source.is_none() {
             // Stale creation: popover was already closed before `Host::create` ran.
             let _ = hide_overlay_window(hwnd, self.backdrop.as_mut());

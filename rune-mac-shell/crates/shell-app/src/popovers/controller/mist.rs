@@ -20,6 +20,7 @@ pub(super) struct CenterMist {
     bounds: RectPx,
     style: CenterMistStyle,
     backdrop: Option<HostBackdropController>,
+    visible: bool,
 }
 
 fn resolve_center_mist_style(runtime: Option<&ShellRuntime>) -> CenterMistStyle {
@@ -133,6 +134,7 @@ impl CenterMist {
             bounds,
             style,
             backdrop: None,
+            visible: false,
         };
         // Initialize per-window opacity before the first SWP_SHOWWINDOW. The
         // feathered alpha mask blends the single-pass tinted blur smoothly into the desktop.
@@ -152,7 +154,7 @@ impl CenterMist {
         Ok(mist)
     }
 
-    fn show_behind(&self, popover: isize) -> Result<(), String> {
+    pub(super) fn show_behind(&mut self, popover: isize) -> Result<(), String> {
         let rect = self.bounds;
         unsafe {
             SetWindowPos(
@@ -165,7 +167,15 @@ impl CenterMist {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
         }
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        self.visible = true;
+        Ok(())
+    }
+
+    fn ensure_behind_if_visible(&self, popover: isize) {
+        if self.visible {
+            keep_center_mist_behind_popover(self.hwnd, popover);
+        }
     }
 }
 
@@ -184,23 +194,53 @@ impl PopoverController {
         monitor: MonitorBoundsPx,
         card: RectPx,
         runtime: Option<&ShellRuntime>,
+        defer_show: bool,
     ) -> Result<(), String> {
         let bounds = mist_bounds_for_card(monitor, card);
         let style = resolve_center_mist_style(runtime);
-        if self
+        let recreated = self
             .mist
             .as_ref()
-            .is_none_or(|mist| mist.bounds != bounds || mist.style != style)
-        {
+            .is_none_or(|mist| mist.bounds != bounds || mist.style != style);
+        if recreated {
             self.mist = Some(CenterMist::new(bounds, style)?);
         }
-        if let Some(mist) = &self.mist {
+        let should_defer = defer_show || self.pending_mist_reveal;
+        let popover_hwnd = self.hwnd;
+        if let Some(mist) = self.mist.as_mut() {
             if let Some(rt) = runtime {
                 rt.set_center_mist_hwnd(mist.hwnd);
             }
-            mist.show_behind(self.hwnd)?;
+            if should_defer && !mist.visible {
+                self.pending_mist_reveal = true;
+            } else if !mist.visible {
+                self.pending_mist_reveal = false;
+                mist.show_behind(popover_hwnd)?;
+            } else {
+                self.pending_mist_reveal = false;
+                mist.ensure_behind_if_visible(popover_hwnd);
+            }
         }
         Ok(())
+    }
+
+    /// Reveals a deferred `CenterMist` surface on the exact vsync that Rune uncloaks the lazily
+    /// created `PopoverWindow` after Frame 0 presents, eliminating the pre-frame dark veil flash.
+    pub fn on_frame_drawn(&mut self) {
+        if !self.pending_mist_reveal {
+            return;
+        }
+        self.pending_mist_reveal = false;
+        let popover_hwnd = self.hwnd;
+        if popover_hwnd == 0 || self.active_source.is_none() {
+            return;
+        }
+        if let Some(mist) = self.mist.as_mut()
+            && !mist.visible
+            && let Err(err) = mist.show_behind(popover_hwnd)
+        {
+            eprintln!("[shell-app] desktop mist deferred reveal: {err}");
+        }
     }
 }
 

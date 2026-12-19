@@ -227,6 +227,53 @@ fn handle_menubar_mouse_down(
         Some(trig) => {
             shell_win32::cancel_previous_tray_menu_owner();
             if let Some((_, fsm_trig)) = menubar_trigger_to_session(trig) {
+                // Reconcile `PopoverController`'s live active MenuBar trigger before advancing
+                // `MenuSessionFsm`: re-clicking the already-open trigger (e.g. Control Center or
+                // Clock) MUST always close it even if `MenuSessionFsm` drifted, and a stale
+                // `ClosingPress` when no popover is open must never swallow the click.
+                let active_pop_trigger = ctx
+                    .pop
+                    .lock()
+                    .ok()
+                    .and_then(|p| p.active_menubar_trigger());
+                if active_pop_trigger == Some(trig.kind()) {
+                    let fsm_state = ctx.rt.menu_session_state();
+                    if matches!(
+                        fsm_state,
+                        MenuSessionState::OpeningPress { .. } | MenuSessionState::StickyOpen { .. }
+                    ) {
+                        let _ = ctx
+                            .rt
+                            .handle_menu_session(MenuSessionEvent::PressMenuBarTrigger {
+                                trigger: fsm_trig,
+                            });
+                    } else {
+                        ctx.rt.force_close_menu_session();
+                    }
+                    if let Ok(mut p) = ctx.pop.lock() {
+                        p.close(ctx.rt);
+                    }
+                    return;
+                }
+                if active_pop_trigger.is_none()
+                    && ctx.rt.menu_session_state() == MenuSessionState::ClosingPress
+                {
+                    ctx.rt.force_close_menu_session();
+                } else if active_pop_trigger.is_some()
+                    && matches!(
+                        ctx.rt.menu_session_state(),
+                        MenuSessionState::Idle | MenuSessionState::ClosingPress
+                    )
+                {
+                    ctx.rt.force_close_menu_session();
+                    let _ = ctx
+                        .rt
+                        .handle_menu_session(MenuSessionEvent::PressMenuBarTrigger {
+                            trigger: fsm_trig,
+                        });
+                    switch_menubar_menu_in_place_on_monitor(trig, Some(mb_ctx), ctx.rt, ctx.pop);
+                    return;
+                }
                 let action = ctx
                     .rt
                     .handle_menu_session(MenuSessionEvent::PressMenuBarTrigger { trigger: fsm_trig });
@@ -422,12 +469,19 @@ fn handle_menubar_mouse_up(ctx: &MenuBarEventCtx<'_>, screen_x: i32, screen_y: i
 }
 
 fn handle_menubar_capture_changed(ctx: &MenuBarEventCtx<'_>) {
+    let session_state = ctx.rt.menu_session_state();
     if matches!(
-        ctx.rt.menu_session_state(),
+        session_state,
         MenuSessionState::OpeningPress { .. } | MenuSessionState::ClosingPress
-    ) && let Ok(mut p) = ctx.pop.lock()
-    {
-        p.close(ctx.rt);
+    ) {
+        if let Ok(mut p) = ctx.pop.lock() {
+            p.close(ctx.rt);
+        }
+        // Always release `ClosingPress` when capture drops without a matching `WM_LBUTTONUP`
+        // so the next click on Control Center / Notification Center is never swallowed.
+        if session_state == MenuSessionState::ClosingPress {
+            ctx.rt.force_close_menu_session();
+        }
     }
     ctx.mb_handle.update_if(|state, tx| {
         if state.is_tray_press_or_drag_active() {

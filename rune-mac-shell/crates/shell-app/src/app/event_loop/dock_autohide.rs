@@ -309,31 +309,96 @@ fn tick_dock_fullscreen_peek(
     probe: &DockEdgeProbe,
 ) -> bool {
     if ctx.cached_dock_fs && !state.fs_machine.is_transitioning() {
-        // Suppress mouse-edge Dock summon over fullscreen apps/games so moving the cursor to
-        // the bottom/side screen edge never raises an HWND_TOPMOST overlay that ejects exclusive
-        // fullscreen games to the desktop. Only keep the Dock visible while an explicit Dock
-        // popover, drag, or launcher session holds it open.
-        state.same_mon_edge_gate.reset();
-        let explicit_hold = probe.dock_hold_visible || probe.dock_drag_active;
-        let show = if !explicit_hold {
-            state.fs_peek.reset();
-            false
+        let suppress_edge_summon = ctx.cached_dock_mode.is_exclusive_d3d() || ctx.immersive_hidden;
+        let show = if suppress_edge_summon {
+            // Suppress mouse-edge Dock summon strictly over exclusive D3D fullscreen games or
+            // immersive cursor-hidden/clipped sessions so moving the cursor to the edge never
+            // ejects a game to desktop. Still honor explicit Dock popovers/drags/launcher holds.
+            state.same_mon_edge_gate.reset();
+            let explicit_hold = probe.dock_hold_visible || probe.dock_drag_active;
+            if !explicit_hold {
+                state.fs_peek.reset();
+                false
+            } else {
+                state
+                    .fs_peek
+                    .update_with_hide_delay(
+                        FullscreenOverlayPeekInput {
+                            now_ms: ctx.now_ms,
+                            is_fullscreen: true,
+                            cursor_at_top_2dip: false,
+                            cursor_in_menubar: false,
+                            menubar_popover_open: false,
+                            cursor_at_bottom_4dip: false,
+                            cursor_in_dock: false,
+                            dock_popover_open: true,
+                            dock_autohide_delay_ms: 0,
+                        },
+                        HOME_INDICATOR_DOCK_HIDE_DELAY_MS,
+                    )
+                    .show_dock_overlay
+            }
         } else {
-            let peek_dec = state.fs_peek.update_with_hide_delay(
-                FullscreenOverlayPeekInput {
-                    now_ms: ctx.now_ms,
-                    is_fullscreen: true,
-                    cursor_at_top_2dip: false,
-                    cursor_in_menubar: false,
-                    menubar_popover_open: false,
-                    cursor_at_bottom_4dip: false,
-                    cursor_in_dock: false,
-                    dock_popover_open: true,
-                    dock_autohide_delay_ms: 0,
-                },
-                HOME_INDICATOR_DOCK_HIDE_DELAY_MS,
-            );
-            peek_dec.show_dock_overlay
+            let at_bottom_4dip = ctx.cursor_opt.is_some_and(|pt| {
+                if probe.edge != shell_win32::DockEdge::Bottom {
+                    return probe.at_side(pt, (probe.dock_scale * 4.0).round() as i32);
+                }
+                crate::state::is_cursor_at_bottom_wake_edge(
+                    pt,
+                    probe.dock_monitor.left,
+                    probe.dock_monitor.right,
+                    probe.dock_monitor.bottom,
+                    probe.dock_scale,
+                )
+            });
+            let gate_res = if state.fs_peeking {
+                state.same_mon_edge_gate.reset();
+                None
+            } else {
+                Some(state.same_mon_edge_gate.update_with_seam(
+                    &probe.edge_cfg,
+                    &probe.seam_recall_cfg,
+                    EdgeSummonSeamInput {
+                        base: EdgeSummonInput {
+                            now_ms: ctx.now_ms,
+                            scenario: EdgeSummonScenario::FullscreenPeek,
+                            at_bottom_edge: at_bottom_4dip,
+                            exposed_bottom_edge: probe.exposed_dock_bottom,
+                            mouse_button_down: ctx.mouse_button_down,
+                            window_movesize_active: ctx.window_movesize_active,
+                            horizontal_speed_dip_per_sec: ctx.dock_horiz_speed_dip_per_sec,
+                            raw_mouse_dy_px: ctx.raw_mouse_dy_px,
+                            raw_mouse_is_absolute: ctx.raw_mouse_is_absolute,
+                            dpi_scale: probe.dock_scale,
+                        },
+                        in_covered_seam_band: probe.in_covered_dock_seam,
+                        vertical_speed_dip_per_sec: ctx.dock_vert_speed_dip_per_sec,
+                    },
+                ))
+            };
+            let cursor_at_bottom_4dip =
+                gate_res.map_or(at_bottom_4dip && probe.exposed_dock_bottom, |r| r.triggered);
+            let cursor_in_dock = state.fs_peeking
+                && ctx
+                    .cursor_opt
+                    .is_some_and(|(cx, cy)| probe.expanded_keep_open.contains_point(cx, cy));
+            state
+                .fs_peek
+                .update_with_hide_delay(
+                    FullscreenOverlayPeekInput {
+                        now_ms: ctx.now_ms,
+                        is_fullscreen: true,
+                        cursor_at_top_2dip: false,
+                        cursor_in_menubar: false,
+                        menubar_popover_open: false,
+                        cursor_at_bottom_4dip,
+                        cursor_in_dock,
+                        dock_popover_open: probe.dock_hold_visible || probe.dock_drag_active,
+                        dock_autohide_delay_ms: 0,
+                    },
+                    HOME_INDICATOR_DOCK_HIDE_DELAY_MS,
+                )
+                .show_dock_overlay
         };
 
         if show != state.fs_peeking {

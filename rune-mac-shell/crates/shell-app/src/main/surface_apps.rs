@@ -90,8 +90,28 @@ fn on_primary_shell_window_close<S>(_state: &mut S, tx: &mut rune::Tx) {
     tx.quit();
 }
 
-/// Idempotent quit-hook restoration guard covering OS session-end / programmatic quit paths.
+/// Idempotent quit-hook restoration guard covering programmatic/user quit paths.
+///
+/// NOTE: On Windows, Rune invokes `App::on_quit` during `WM_QUERYENDSESSION` (including Restart
+/// Manager `ENDSESSION_CLOSEAPP` probes from installers/updaters) *before* the OS commits to
+/// ending the process (`QuitReason::SessionEnd`). Restoring Explorer, keyboard hooks, and folder
+/// associations during `WM_QUERYENDSESSION` would leave a still-running NanoDock process in a
+/// silently stripped state if `WM_ENDSESSION(FALSE)` cancels or never follows. Real session end
+/// (`WM_ENDSESSION(TRUE)`) triggers `Effect::CloseAndExit`, returning from `try_run_windows_with_args`
+/// where `main()` and `Drop for ExplorerGuard` run `emergency_restore_all()` synchronously.
 fn on_primary_shell_window_quit<S>(_state: &mut S, _tx: &mut rune::Tx) {
+    let reason = rune::quit_reason();
+    if reason == Some(rune::QuitReason::SessionEnd) {
+        shell_win32::log_warn(format!(
+            "primary shell surface received SessionEnd quit hook (pid={}); deferring restore until actual exit",
+            std::process::id()
+        ));
+        return;
+    }
+    shell_win32::log_warn(format!(
+        "primary shell surface running on_quit (pid={}, reason={reason:?}); restoring Explorer",
+        std::process::id()
+    ));
     emergency_restore_all();
 }
 
@@ -146,9 +166,10 @@ pub(super) fn build_shell_surface_apps(
     let dock_app = dock_app.ambient_fps(fps);
     let menubar_app = menubar_app.ambient_fps(fps);
     let apps_launcher_initial_size_dip = if !is_headless {
-        let (w_px, h_px) = dock_prep.layout.monitor_size_px;
-        let scale = (dock_prep.layout.scale as f32).max(0.5);
-        ((w_px as f32 / scale).max(1.0), (h_px as f32 / scale).max(1.0))
+        (
+            shell_ui::APPS_LAUNCHER_WIDTH_DIP + shell_ui::POPOVER_SHADOW_MARGIN_DIP * 2.0,
+            shell_ui::APPS_LAUNCHER_HEIGHT_DIP + shell_ui::POPOVER_SHADOW_MARGIN_DIP * 2.0,
+        )
     } else {
         (
             shell_ui::APPS_LAUNCHER_WIDTH_DIP,

@@ -11,7 +11,7 @@ use windows::core::PCWSTR;
 
 use crate::index::arena::GlobalNodeId;
 use crate::index::tree_path::build_full_path;
-use crate::index::volume_index::{LazyMeta, VolumeIndex};
+use crate::index::volume_index::{LazyMeta, VolumeIndex, VolumeRef};
 
 /// 100-nanosecond ticks between 1601-01-01 (Windows FILETIME) and 1970-01-01 (Unix epoch).
 const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
@@ -76,6 +76,23 @@ pub fn hydrate_nodes(
     volumes: &[Arc<VolumeIndex>],
     global_ids: &[u32],
 ) -> Vec<(u32, Option<u64>, Option<i64>)> {
+    let refs: Vec<&VolumeIndex> = volumes.iter().map(Arc::as_ref).collect();
+    hydrate_nodes_slices(&refs, global_ids)
+}
+
+pub(crate) fn hydrate_nodes_refs(
+    volumes: &[VolumeRef],
+    global_ids: &[u32],
+) -> Vec<(u32, Option<u64>, Option<i64>)> {
+    let guards: Vec<_> = volumes.iter().map(VolumeRef::read).collect();
+    let refs: Vec<&VolumeIndex> = guards.iter().map(|g| &**g).collect();
+    hydrate_nodes_slices(&refs, global_ids)
+}
+
+fn hydrate_nodes_slices(
+    volumes: &[&VolumeIndex],
+    global_ids: &[u32],
+) -> Vec<(u32, Option<u64>, Option<i64>)> {
     let mut out = Vec::with_capacity(global_ids.len());
     let mut path_buf = String::with_capacity(260);
 
@@ -84,7 +101,7 @@ pub fn hydrate_nodes(
         let vol_id = gid.volume_id();
         let local_id = gid.local_id();
 
-        let Some(vol) = volumes.iter().find(|v| v.volume_id == vol_id) else {
+        let Some(&vol) = volumes.iter().find(|v| v.volume_id == vol_id) else {
             out.push((raw_gid, None, None));
             continue;
         };

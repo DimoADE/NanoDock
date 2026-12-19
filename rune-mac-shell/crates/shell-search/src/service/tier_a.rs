@@ -73,7 +73,7 @@ pub(crate) fn run_tier_a_loop(
     )
 }
 
-type ActiveVolumeMap = FxHashMap<String, VolumeIndex>;
+type ActiveVolumeMap = FxHashMap<String, PublishedVolume>;
 type VolumeIdMap = FxHashMap<String, u8>;
 
 fn sync_initial_volumes(
@@ -84,14 +84,17 @@ fn sync_initial_volumes(
     exclude: &ExcludeFilter,
     cancel: &AtomicBool,
 ) -> Result<(ActiveVolumeMap, VolumeIdMap), String> {
-    let mut active_vols: FxHashMap<String, VolumeIndex> = FxHashMap::default();
+    let mut active_vols: FxHashMap<String, PublishedVolume> = FxHashMap::default();
     let mut vol_ids: FxHashMap<String, u8> = FxHashMap::default();
     let mut next_vol_id = 0u8;
 
     let cached_snapshot = sink.take_cached_volumes();
-    let mut cached_by_guid: FxHashMap<String, VolumeIndex> = cached_snapshot
+    let mut cached_by_guid: FxHashMap<String, PublishedVolume> = cached_snapshot
         .into_iter()
-        .map(|v| (v.volume_guid.to_ascii_lowercase(), v))
+        .map(|v| {
+            let key = v.inner.read().volume_guid.to_ascii_lowercase();
+            (key, v)
+        })
         .collect();
 
     sink.set_scanning(true);
@@ -110,14 +113,18 @@ fn sync_initial_volumes(
         vol_ids.insert(guid_key.clone(), vol_id);
 
         let reusable = cached_by_guid.remove(&guid_key).filter(|cached| {
+            let g = cached.inner.read();
             info.usn_journal_id != 0
-                && cached.usn_journal_id == info.usn_journal_id
-                && cached.last_usn >= info.lowest_valid_usn
+                && g.usn_journal_id == info.usn_journal_id
+                && g.last_usn >= info.lowest_valid_usn
         });
 
-        let (journal_id, start_usn) = if let Some(mut cached) = reusable {
-            cached.volume_id = vol_id;
-            let pair = (cached.usn_journal_id, cached.last_usn);
+        let (journal_id, start_usn) = if let Some(cached) = reusable {
+            let pair = {
+                let mut g = cached.inner.write();
+                g.volume_id = vol_id;
+                (g.usn_journal_id, g.last_usn)
+            };
             active_vols.insert(guid_key, cached);
             pair
         } else {
@@ -131,7 +138,7 @@ fn sync_initial_volumes(
             ) {
                 Ok(built) => {
                     let pair = (built.usn_journal_id, built.last_usn);
-                    active_vols.insert(guid_key, built);
+                    active_vols.insert(guid_key, PublishedVolume::from_volume(built));
                     pair
                 }
                 Err(err) => {
@@ -181,7 +188,7 @@ fn stream_live_usn_events(
     cfg: &SearchEngineConfig,
     filtered: &[IpcVolumeInfo],
     exclude: &ExcludeFilter,
-    active_vols: &mut FxHashMap<String, VolumeIndex>,
+    active_vols: &mut FxHashMap<String, PublishedVolume>,
     vol_ids: &FxHashMap<String, u8>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
@@ -193,7 +200,7 @@ fn stream_live_usn_events(
                 records,
             }) => {
                 let key = volume_guid.to_ascii_lowercase();
-                if let Some(vol) = active_vols.get_mut(&key) {
+                if let Some(shared) = active_vols.get(&key) {
                     let converted: Vec<UsnChangeRecord> = records
                         .into_iter()
                         .map(|r| UsnChangeRecord {
@@ -207,14 +214,17 @@ fn stream_live_usn_events(
                         })
                         .collect();
                     let match_py = cfg.match_pinyin_initials;
-                    apply_usn_batch(vol, &converted, exclude, |name| {
-                        compute_pinyin_opt(name, match_py)
-                    });
-                    if next_usn > vol.last_usn {
-                        vol.last_usn = next_usn;
+                    {
+                        let mut vol = shared.inner.write();
+                        apply_usn_batch(&mut vol, &converted, exclude, |name| {
+                            compute_pinyin_opt(name, match_py)
+                        });
+                        if next_usn > vol.last_usn {
+                            vol.last_usn = next_usn;
+                        }
                     }
-                    sink.replace_single_volume(PublishedVolume::new(vol));
                     sink.mark_dirty();
+                    sink.notify_change();
                 }
             }
             Ok(ServerFrame::JournalInvalidated { volume_guid, .. }) => {
@@ -235,8 +245,9 @@ fn stream_live_usn_events(
                     ) {
                         let jid = rebuilt.usn_journal_id;
                         let nusn = rebuilt.last_usn;
-                        sink.replace_single_volume(PublishedVolume::new(&rebuilt));
-                        active_vols.insert(key, rebuilt);
+                        let shared = PublishedVolume::from_volume(rebuilt);
+                        sink.replace_single_volume(shared.clone());
+                        active_vols.insert(key, shared);
                         sink.mark_dirty();
                         if jid != 0 {
                             let _ = client.send(&ClientFrame::SubscribeUsn {
@@ -367,8 +378,8 @@ pub(crate) fn compute_pinyin_opt(name: &str, enabled: bool) -> Option<String> {
     if py.is_empty() { None } else { Some(py) }
 }
 
-fn publish_all(sink: &BackendSink, map: &FxHashMap<String, VolumeIndex>) {
-    let mut snapshot_vols: Vec<PublishedVolume> = map.values().map(PublishedVolume::new).collect();
-    snapshot_vols.sort_by_key(|v| v.volume_id);
+fn publish_all(sink: &BackendSink, map: &FxHashMap<String, PublishedVolume>) {
+    let mut snapshot_vols: Vec<PublishedVolume> = map.values().cloned().collect();
+    snapshot_vols.sort_by_key(|v| v.inner.read().volume_id);
     sink.publish_volumes(snapshot_vols);
 }

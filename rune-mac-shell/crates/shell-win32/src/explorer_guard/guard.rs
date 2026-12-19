@@ -189,8 +189,11 @@ impl ExplorerGuard {
                 return false;
             }
             inner.hide_taskbar = true;
-            if inner.taskbars_hidden {
+            if inner.taskbars_hidden && HID_SHELL_WINDOWS.load(Ordering::Acquire) {
                 return false;
+            }
+            if let Some(mut stale_guard) = inner.tray_guard.take() {
+                stale_guard.stop();
             }
             hide_taskbars_locked(&mut inner, find_trays, start_guard_thread, enable_autohide);
             return true;
@@ -259,7 +262,7 @@ impl ExplorerGuard {
     /// or via [`Self::hide_taskbars_now`]) and has not yet been restored.
     pub fn are_taskbars_hidden(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.taskbars_hidden && !inner.restored
+        inner.taskbars_hidden && !inner.restored && HID_SHELL_WINDOWS.load(Ordering::Acquire)
     }
 
     /// Returns a snapshot of the HWNDs currently tracked as hidden by this guard instance.

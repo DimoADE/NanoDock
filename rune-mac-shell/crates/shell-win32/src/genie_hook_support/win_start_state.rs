@@ -20,10 +20,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_LWIN, VK_RWIN,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_LWIN, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// Unassigned valid virtual key (`0xE8`, AutoHotkey `#MenuMaskKey vkE8`) used only by standalone
@@ -40,6 +40,22 @@ static PENDING_WIN_VK: AtomicU32 = AtomicU32::new(0);
 static WIN_FORWARDED: AtomicBool = AtomicBool::new(false);
 static WIN_CHORD_CONSUMED: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN_AT: AtomicU32 = AtomicU32::new(0);
+/// Tracks a synthetic `VK_LWIN`/`VK_RWIN` DOWN injected via `SendInput` for a replayed `Win+<key>`
+/// chord so teardown, stale-hold recovery, or lost `KEYUP` across UAC/secure desktops can never
+/// leave `Win` stuck down in the Windows kernel.
+static SYNTHETIC_WIN_DOWN_VK: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartHookCommand {
+    ToggleStartMenu,
+    ReplayWinAndKey {
+        win_vk: u16,
+        key_vk: u16,
+        scan_code: u16,
+        extended: bool,
+    },
+    ReleaseSyntheticWin(u16),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SoloWinAction {
@@ -59,6 +75,51 @@ pub(super) fn reset_solo_win_tracking() {
     WIN_FORWARDED.store(false, Ordering::Release);
     WIN_CHORD_CONSUMED.store(false, Ordering::Release);
     WIN_DOWN_AT.store(0, Ordering::Release);
+}
+
+#[inline]
+pub(super) fn is_win_forwarded_for(win_vk: u16) -> bool {
+    PENDING_WIN_VK.load(Ordering::Acquire) == u32::from(win_vk)
+        && WIN_FORWARDED.load(Ordering::Acquire)
+}
+
+/// Clears and returns any previously injected synthetic `Win` key (`VK_LWIN`/`VK_RWIN`) that is
+/// no longer backed by an active held-back/forwarded `Win` tracking session.
+#[inline]
+pub(super) fn take_orphaned_synthetic_win() -> Option<u16> {
+    if PENDING_WIN_VK.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let vk = SYNTHETIC_WIN_DOWN_VK.swap(0, Ordering::AcqRel);
+    (vk != 0).then_some(vk as u16)
+}
+
+/// Synchronously injects `KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY` for any outstanding synthetic
+/// `Win` press. Must ONLY be called outside `WH_KEYBOARD_LL` (dispatch worker / `Drop` / teardown).
+pub(super) fn release_synthetic_win_if_needed() {
+    let vk = SYNTHETIC_WIN_DOWN_VK.swap(0, Ordering::AcqRel);
+    if vk != 0 {
+        send_win_key_up(vk as u16);
+    }
+}
+
+pub(super) fn send_win_key_up(win_vk: u16) {
+    let win_scan = unsafe { MapVirtualKeyW(u32::from(win_vk), MAPVK_VK_TO_VSC) } as u16;
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(win_vk),
+                wScan: win_scan,
+                dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: NANO_WIN_REPLAY_EXTRA_INFO,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    }
 }
 
 /// Returns `true` while a physical `LWin`/`RWin` press is currently suppressed (held back from
@@ -82,14 +143,15 @@ pub(super) fn is_win_vk(vk_code: u32) -> bool {
     vk_code == u32::from(VK_LWIN.0) || vk_code == u32::from(VK_RWIN.0)
 }
 
-/// Returns `true` for non-chord sentinel / IME virtual keys (`0x00`, `VK_PROCESSKEY = 0xE5`,
-/// `VK_PACKET = 0xE7`, `VK_MASKED_START_SUPPRESS = 0xE8`, `0xFF`) that must never cause a held
-/// `Win` press to replay `[Win DOWN, K DOWN]` and leak a native Start Menu open on `Win UP`.
+/// Returns `true` for non-chord sentinel / IME virtual keys (`0x00`, `0x15..=0x1F` IME control
+/// transitions, `VK_PROCESSKEY = 0xE5`, `VK_PACKET = 0xE7`, `VK_MASKED_START_SUPPRESS = 0xE8`,
+/// `0xFF`) that must never cause a held `Win` press to replay `[Win DOWN, K DOWN]` and leak a
+/// native Start Menu open on `Win UP`.
 #[inline]
 pub(super) fn is_ignored_non_chord_vk(vk_code: u32) -> bool {
     matches!(
         vk_code,
-        0x00 | 0xE5 | 0xE7 | 0xFF
+        0x00 | 0x15..=0x1F | 0xE5 | 0xE7 | 0xFF
     ) || vk_code == u32::from(VK_MASKED_START_SUPPRESS)
 }
 
@@ -128,8 +190,16 @@ pub(super) fn evaluate_solo_win_event(
                 || (forwarded && !async_win_down));
 
         if current == 0 || stale {
+            let had_orphaned_synthetic = SYNTHETIC_WIN_DOWN_VK.load(Ordering::Acquire) != 0;
             if stale {
                 reset_solo_win_tracking();
+            }
+            // If a previously injected synthetic `Win DOWN` lost its physical `KEYUP` (e.g. across
+            // UAC/secure desktop), pass this physical tap straight through so Windows receives the
+            // matching physical `KEYUP` and unsticks the keyboard immediately.
+            if had_orphaned_synthetic {
+                SYNTHETIC_WIN_DOWN_VK.store(0, Ordering::Release);
+                return SoloWinAction::PassThrough;
             }
             // If Ctrl/Alt/Shift is already held (e.g. Ctrl+Win+Left virtual desktop switch),
             // do not hold back Win at all so the system chord stays 100% physical.
@@ -167,6 +237,9 @@ pub(super) fn evaluate_solo_win_event(
 
     let pending = PENDING_WIN_VK.load(Ordering::Acquire);
     if pending == 0 {
+        if SYNTHETIC_WIN_DOWN_VK.load(Ordering::Acquire) == vk_code {
+            SYNTHETIC_WIN_DOWN_VK.store(0, Ordering::Release);
+        }
         return SoloWinAction::PassThrough;
     }
     if pending != vk_code {
@@ -183,8 +256,9 @@ pub(super) fn evaluate_solo_win_event(
     reset_solo_win_tracking();
 
     if forwarded {
-        // Windows received our replayed Win DOWN for a chord; pass physical Win UP through so
-        // the kernel releases Win cleanly with zero sticky state.
+        // Windows received (or is about to receive) our replayed Win DOWN for a chord; clear
+        // synthetic tracking and pass physical Win UP through so the kernel releases Win cleanly.
+        SYNTHETIC_WIN_DOWN_VK.store(0, Ordering::Release);
         return SoloWinAction::PassThrough;
     }
     if consumed || async_other_mods_down || timestamp.wrapping_sub(down_at) > SOLO_WIN_MAX_HOLD_MS {
@@ -193,12 +267,17 @@ pub(super) fn evaluate_solo_win_event(
     SoloWinAction::TriggerAndSuppress
 }
 
-/// Atomically injects `[win_vk DOWN, key DOWN]` in exact order so system chords (`Win+D`,
-/// `Win+R`, `Win+Tab`, `Win+Shift+S`, `Win+Arrow`, `Win+X`, etc.) execute natively after we
-/// suppress the raw `K DOWN` event.
-pub(super) fn send_replayed_win_and_key_down(win_vk: u16, kb: &KBDLLHOOKSTRUCT) {
+/// Atomically injects `[win_vk DOWN, key DOWN]` (and `win_vk UP` when required) on the background
+/// dispatch thread — strictly outside `WH_KEYBOARD_LL` to prevent hook re-entrancy, timeout
+/// detachment, or orphaned stuck `Win` keys across `Win+L` / UAC / fast chord release.
+pub(super) fn send_replayed_win_and_key_down(
+    win_vk: u16,
+    key_vk: u16,
+    scan_code: u16,
+    extended: bool,
+) {
     let win_scan = unsafe { MapVirtualKeyW(u32::from(win_vk), MAPVK_VK_TO_VSC) } as u16;
-    let key_flags = if (kb.flags.0 & LLKHF_EXTENDED.0) != 0 {
+    let key_flags = if extended {
         KEYEVENTF_EXTENDEDKEY
     } else {
         KEYBD_EVENT_FLAGS(0)
@@ -215,9 +294,39 @@ pub(super) fn send_replayed_win_and_key_down(win_vk: u16, kb: &KBDLLHOOKSTRUCT) 
             },
         },
     };
+    // `Win+L` switches to Winlogon secure desktop immediately on `L DOWN`, swallowing the user's
+    // physical `Win UP`. Emit `[Win DOWN, L DOWN, L UP, Win UP]` atomically so `Win` never sticks.
+    if key_vk == b'L' as u16 {
+        SYNTHETIC_WIN_DOWN_VK.store(0, Ordering::Release);
+        let inputs = [
+            make(win_vk, win_scan, KEYEVENTF_EXTENDEDKEY),
+            make(key_vk, scan_code, key_flags),
+            make(key_vk, scan_code, key_flags | KEYEVENTF_KEYUP),
+            make(win_vk, win_scan, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
+        return;
+    }
+    // If physical `Win UP` already arrived before this worker ran, close the injected `Win DOWN`
+    // immediately so the fast chord executes without ever stranding `Win` pressed.
+    if !is_win_forwarded_for(win_vk) {
+        SYNTHETIC_WIN_DOWN_VK.store(0, Ordering::Release);
+        let inputs = [
+            make(win_vk, win_scan, KEYEVENTF_EXTENDEDKEY),
+            make(key_vk, scan_code, key_flags),
+            make(win_vk, win_scan, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
+        return;
+    }
+    SYNTHETIC_WIN_DOWN_VK.store(u32::from(win_vk), Ordering::Release);
     let inputs = [
         make(win_vk, win_scan, KEYEVENTF_EXTENDEDKEY),
-        make(kb.vkCode as u16, kb.scanCode as u16, key_flags),
+        make(key_vk, scan_code, key_flags),
     ];
     unsafe {
         let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
@@ -238,31 +347,16 @@ mod tests {
         reset_solo_win_tracking();
         let lwin = u32::from(VK_LWIN.0);
 
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 1000),
-            SoloWinAction::Suppress
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 1000), SoloWinAction::Suppress);
         assert!(is_win_held_back());
         // Auto-repeat while held stays suppressed and preserves original down timestamp.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 1400),
-            SoloWinAction::Suppress
-        );
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 1500),
-            SoloWinAction::TriggerAndSuppress
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 1400), SoloWinAction::Suppress);
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 1500), SoloWinAction::TriggerAndSuppress);
         assert!(!is_win_held_back());
 
         // Immediate second tap (e.g. closing Nano Start Menu) works identically.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 1800),
-            SoloWinAction::Suppress
-        );
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 1860),
-            SoloWinAction::TriggerAndSuppress
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 1800), SoloWinAction::Suppress);
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 1860), SoloWinAction::TriggerAndSuppress);
     }
 
     #[test]
@@ -271,26 +365,11 @@ mod tests {
         reset_solo_win_tracking();
         let lwin = u32::from(VK_LWIN.0);
 
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 2000),
-            SoloWinAction::Suppress
-        );
-        // First chord partner key triggers atomic [LWin DOWN, D DOWN] replay.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, b'D' as u32, false, false, 2050),
-            SoloWinAction::ReplayWinAndKey(VK_LWIN.0)
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 2000), SoloWinAction::Suppress);
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, b'D' as u32, false, false, 2050), SoloWinAction::ReplayWinAndKey(VK_LWIN.0));
         assert!(!is_win_held_back());
-        // Additional keys while Win stays held pass straight through.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYUP, b'D' as u32, true, false, 2080),
-            SoloWinAction::PassThrough
-        );
-        // Releasing Win passes through so Windows releases the replayed Win DOWN cleanly.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYUP, lwin, true, false, 2120),
-            SoloWinAction::PassThrough
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, b'D' as u32, true, false, 2080), SoloWinAction::PassThrough);
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, lwin, true, false, 2120), SoloWinAction::PassThrough);
     }
 
     #[test]
@@ -299,19 +378,11 @@ mod tests {
         reset_solo_win_tracking();
         let lwin = u32::from(VK_LWIN.0);
 
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 3000),
-            SoloWinAction::Suppress
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 3000), SoloWinAction::Suppress);
         assert!(is_win_held_back());
         mark_solo_win_consumed();
-        // Even after Win+E was consumed, Win stays held back (never forwarded to Explorer).
         assert!(is_win_held_back());
-        // Releasing Win is suppressed without triggering Start Menu.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 3150),
-            SoloWinAction::Suppress
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 3150), SoloWinAction::Suppress);
         assert!(!is_win_held_back());
     }
 
@@ -321,23 +392,10 @@ mod tests {
         reset_solo_win_tracking();
         let lwin = u32::from(VK_LWIN.0);
 
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 1000),
-            SoloWinAction::Suppress
-        );
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, b'L' as u32, false, false, 1040),
-            SoloWinAction::ReplayWinAndKey(VK_LWIN.0)
-        );
-        // After unlock, GetAsyncKeyState(LWin) is false -> next fresh press recovers cleanly.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 5000),
-            SoloWinAction::Suppress
-        );
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 5080),
-            SoloWinAction::TriggerAndSuppress
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 1000), SoloWinAction::Suppress);
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, b'L' as u32, false, false, 1040), SoloWinAction::ReplayWinAndKey(VK_LWIN.0));
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 5000), SoloWinAction::Suppress);
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 5080), SoloWinAction::TriggerAndSuppress);
     }
 
     #[test]
@@ -346,21 +404,9 @@ mod tests {
         reset_solo_win_tracking();
         let rwin = u32::from(VK_RWIN.0);
 
-        // Ctrl+Win+Left: Ctrl is already down -> Win passes straight through untouched.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, rwin, false, true, 3000),
-            SoloWinAction::PassThrough
-        );
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYUP, rwin, true, true, 3100),
-            SoloWinAction::PassThrough
-        );
-
-        // Holding RWin alone longer than SOLO_WIN_MAX_HOLD_MS suppresses both edges, no trigger.
-        assert_eq!(
-            evaluate_solo_win_event(WM_KEYDOWN, rwin, false, false, 5000),
-            SoloWinAction::Suppress
-        );
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, rwin, false, true, 3000), SoloWinAction::PassThrough);
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, rwin, true, true, 3100), SoloWinAction::PassThrough);
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, rwin, false, false, 5000), SoloWinAction::Suppress);
         assert_eq!(
             evaluate_solo_win_event(WM_KEYUP, rwin, false, false, 5000 + SOLO_WIN_MAX_HOLD_MS + 1),
             SoloWinAction::Suppress
@@ -372,21 +418,27 @@ mod tests {
         let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_solo_win_tracking();
         let lwin = u32::from(VK_LWIN.0);
+        let ignored = [0x00, 0x15, 0x16, 0x19, 0x1A, 0x1C, 0x1D, 0x1F, 0xE5, 0xE7, u32::from(VK_MASKED_START_SUPPRESS), 0xFF];
 
-        for ignored_vk in [0x00, 0xE5, 0xE7, u32::from(VK_MASKED_START_SUPPRESS), 0xFF] {
-            assert_eq!(
-                evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 7000),
-                SoloWinAction::Suppress
-            );
-            assert_eq!(
-                evaluate_solo_win_event(WM_KEYDOWN, ignored_vk, false, false, 7020),
-                SoloWinAction::PassThrough
-            );
+        for ignored_vk in ignored {
+            assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 7000), SoloWinAction::Suppress);
+            assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, ignored_vk, false, false, 7020), SoloWinAction::PassThrough);
             assert!(is_win_held_back());
-            assert_eq!(
-                evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 7050),
-                SoloWinAction::TriggerAndSuppress
-            );
+            assert_eq!(evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 7050), SoloWinAction::TriggerAndSuppress);
         }
+    }
+
+    #[test]
+    fn orphaned_synthetic_win_passes_next_tap_through_to_unstick_kernel() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_solo_win_tracking();
+        SYNTHETIC_WIN_DOWN_VK.store(u32::from(VK_LWIN.0), Ordering::Release);
+        let lwin = u32::from(VK_LWIN.0);
+
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, true, false, 9000), SoloWinAction::PassThrough);
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 9050), SoloWinAction::PassThrough);
+        assert_eq!(SYNTHETIC_WIN_DOWN_VK.load(Ordering::Acquire), 0);
+        assert_eq!(evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 9200), SoloWinAction::Suppress);
+        assert_eq!(evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 9260), SoloWinAction::TriggerAndSuppress);
     }
 }

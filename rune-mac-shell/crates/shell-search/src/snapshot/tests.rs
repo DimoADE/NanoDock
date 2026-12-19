@@ -99,3 +99,25 @@ fn published_snapshot_uses_original_fid_prefix_and_skips_tombstones() {
     bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
     assert!(decode_snapshot(&bytes).unwrap().is_none());
 }
+
+#[test]
+fn published_volume_shares_single_allocation_and_shrink_reclaims_slack() {
+    use crate::snapshot::codec::PublishedVolume;
+    let mut vol = VolumeIndex::new(0, r"C:\".into(), "vol".into(), String::new(), VolumeFsKind::Ntfs);
+    vol.reserve(4_096);
+    vol.push_resolved_record(Fid(1), PARENT_ROOT, "alpha.txt", 0, None);
+    let before_cap = vol.name_offsets.capacity();
+    assert!(before_cap >= 4_096);
+    vol.shrink_to_fit();
+    assert!(vol.name_offsets.capacity() < before_cap);
+
+    let shared = PublishedVolume::from_volume(vol);
+    let reader = shared.as_volume_ref();
+    {
+        let mut w = shared.inner.write();
+        w.push_resolved_record(Fid(2), PARENT_ROOT, "beta.txt", 0, None);
+    }
+    let guard = reader.read();
+    assert_eq!(guard.len(), 2);
+    assert_eq!(guard.name_of(1), "beta.txt");
+}

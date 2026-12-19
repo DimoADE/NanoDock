@@ -209,6 +209,10 @@ fn flags(p: &NanoFilesPreferences) -> u8 {
     flags
 }
 
+pub(super) fn clear_flags_on_emergency_restore() {
+    FLAGS.store(0, Ordering::Release);
+}
+
 pub fn update(prefs: &NanoFilesPreferences) -> windows_core::Result<()> {
     let _guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     if CALLBACK.lock().unwrap_or_else(|e| e.into_inner()).is_none() {

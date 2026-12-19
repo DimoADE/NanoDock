@@ -2,6 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -13,10 +14,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPSTART,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindow, IsWindowVisible, OBJID_WINDOW, PostMessageW, WS_CAPTION, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE,
+    GWL_STYLE, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, OBJID_WINDOW, PostMessageW,
+    WS_CAPTION, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use super::super::enumerate::{is_shell_desktop_or_taskbar_class, read_window_class};
@@ -452,16 +453,32 @@ pub fn dispatch_win_event_for_test(event: u32, hwnd: isize, id_object: i32, id_c
 }
 
 /// Returns `true` while an external top-level window is in an active `EVENT_SYSTEM_MOVESIZE`
-/// drag/resize modal loop (auto-self-heals if the tracked HWND vanished before `MOVESIZEEND`).
+/// drag/resize modal loop (auto-self-heals if the tracked HWND vanished or exited its modal
+/// move/size loop without delivering `EVENT_SYSTEM_MOVESIZEEND`, e.g. interrupted by a hotkey).
 pub fn is_window_movesize_active() -> bool {
     if !WINDOW_MOVESIZE_ACTIVE.load(Ordering::Acquire) {
         return false;
     }
     let raw = WINDOW_MOVESIZE_HWND.load(Ordering::Acquire);
-    if raw == 0 || !unsafe { IsWindow(Some(HWND(raw as *mut c_void))) }.as_bool() {
+    let hwnd = HWND(raw as *mut c_void);
+    if raw == 0 || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         WINDOW_MOVESIZE_ACTIVE.store(false, Ordering::Release);
         WINDOW_MOVESIZE_HWND.store(0, Ordering::Release);
         return false;
+    }
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid != 0 {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetGUIThreadInfo(tid, &mut gui) }.is_ok()
+            && (gui.flags.0 & GUI_INMOVESIZE.0) == 0
+        {
+            WINDOW_MOVESIZE_ACTIVE.store(false, Ordering::Release);
+            WINDOW_MOVESIZE_HWND.store(0, Ordering::Release);
+            return false;
+        }
     }
     true
 }

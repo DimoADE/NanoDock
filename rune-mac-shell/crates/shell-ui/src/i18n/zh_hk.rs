@@ -174,7 +174,7 @@ pub static ZH_HK_STRINGS: I18nStrings = I18nStrings {
     menu_restart: "重新啟動",
     menu_shutdown: "關機",
     menu_sign_out: "登出",
-    menu_quit_shell: "結束 Rune Shell",
+    menu_quit_shell: "結束 NanoDock",
 
     menu_tile_left: "移至左側分割",
     menu_tile_right: "移至右側分割",

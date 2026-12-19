@@ -42,14 +42,18 @@ pub(crate) fn run_tier_b_loop(
 
     let exclude = Arc::new(ExcludeFilter::from_patterns(&cfg.excluded_patterns));
     let cached_list = sink.take_cached_volumes();
-    let mut cached_map: FxHashMap<String, VolumeIndex> = cached_list
+    let mut cached_map: FxHashMap<String, PublishedVolume> = cached_list
         .into_iter()
-        .map(|v| (v.volume_guid.to_ascii_lowercase(), v))
+        .map(|v| {
+            let key = v.inner.read().volume_guid.to_ascii_lowercase();
+            (key, v)
+        })
         .collect();
 
     sink.set_scanning(true);
 
-    let mut handles_for_watch: Vec<(VolumeDescriptor, Arc<VolumeHandle>, VolumeIndex)> = Vec::new();
+    let mut handles_for_watch: Vec<(VolumeDescriptor, Arc<VolumeHandle>, PublishedVolume)> =
+        Vec::new();
     for (idx, desc) in targets.into_iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             sink.set_scanning(false);
@@ -78,12 +82,13 @@ pub(crate) fn run_tier_b_loop(
         let guid_key = desc.volume_guid.to_ascii_lowercase();
         let vol_id = idx as u8;
         let reusable = cached_map.remove(&guid_key).filter(|cached| {
-            cached.usn_journal_id == journal_info.usn_journal_id
-                && cached.last_usn >= journal_info.lowest_valid_usn
+            let g = cached.inner.read();
+            g.usn_journal_id == journal_info.usn_journal_id
+                && g.last_usn >= journal_info.lowest_valid_usn
         });
 
-        let vol = if let Some(mut cached) = reusable {
-            cached.volume_id = vol_id;
+        let vol = if let Some(cached) = reusable {
+            cached.inner.write().volume_id = vol_id;
             cached
         } else {
             match scan_volume_mft(
@@ -95,7 +100,7 @@ pub(crate) fn run_tier_b_loop(
                 cfg.match_pinyin_initials,
                 cancel,
             ) {
-                Ok(v) => v,
+                Ok(v) => PublishedVolume::from_volume(v),
                 Err(_) => continue,
             }
         };
@@ -125,9 +130,10 @@ pub(crate) fn run_tier_b_loop(
         let exclude_c = Arc::clone(&exclude);
         let cancel_c = Arc::new(AtomicBool::new(false));
         let cancel_mirror = Arc::clone(&cancel_c);
+        let vol_id = vol.inner.read().volume_id;
         // Share the parent's cancel signal via polling guard below.
         let join = thread::Builder::new()
-            .name(format!("nanosearch-usn-{}", vol.volume_id))
+            .name(format!("nanosearch-usn-{vol_id}"))
             .spawn(move || {
                 watch_single_volume(
                     desc,
@@ -212,7 +218,7 @@ fn scan_volume_mft(
 fn watch_single_volume(
     desc: VolumeDescriptor,
     handle: Arc<VolumeHandle>,
-    mut vol: VolumeIndex,
+    mut vol: PublishedVolume,
     sink: &BackendSink,
     exclude: &ExcludeFilter,
     match_pinyin: bool,
@@ -221,8 +227,12 @@ fn watch_single_volume(
     let mut batch = Vec::<UsnChangeRecord>::with_capacity(256);
     while !cancel.load(Ordering::Acquire) {
         batch.clear();
+        let (journal_id, last_usn, vol_id) = {
+            let g = vol.inner.read();
+            (g.usn_journal_id, g.last_usn, g.volume_id)
+        };
         let res =
-            handle.read_usn_journal_batch(vol.usn_journal_id, vol.last_usn, true, cancel, |rec| {
+            handle.read_usn_journal_batch(journal_id, last_usn, true, cancel, |rec| {
                 let name = String::from_utf16_lossy(rec.name_utf16);
                 batch.push(UsnChangeRecord {
                     fid: rec.fid,
@@ -238,17 +248,23 @@ fn watch_single_volume(
         match res {
             Ok(next_usn) => {
                 if !batch.is_empty() {
-                    apply_usn_batch(&mut vol, &batch, exclude, |name| {
-                        compute_pinyin_opt(name, match_pinyin)
-                    });
-                    if next_usn > vol.last_usn {
-                        vol.last_usn = next_usn;
+                    {
+                        let mut g = vol.inner.write();
+                        apply_usn_batch(&mut g, &batch, exclude, |name| {
+                            compute_pinyin_opt(name, match_pinyin)
+                        });
+                        if next_usn > g.last_usn {
+                            g.last_usn = next_usn;
+                        }
                     }
-                    sink.replace_single_volume(PublishedVolume::new(&vol));
                     sink.mark_dirty();
+                    sink.notify_change();
                     thread::sleep(Duration::from_millis(COALESCE_WINDOW_MS));
-                } else if next_usn > vol.last_usn {
-                    vol.last_usn = next_usn;
+                } else if next_usn > last_usn {
+                    let mut g = vol.inner.write();
+                    if next_usn > g.last_usn {
+                        g.last_usn = next_usn;
+                    }
                 }
             }
             Err(err) if err.raw_os_error() == Some(usn_error::JOURNAL_ENTRY_DELETED) => {
@@ -256,15 +272,16 @@ fn watch_single_volume(
                     && let Ok(rebuilt) = scan_volume_mft(
                         &handle,
                         &desc,
-                        vol.volume_id,
+                        vol_id,
                         info.usn_journal_id,
                         exclude,
                         match_pinyin,
                         cancel,
                     )
                 {
-                    vol = rebuilt;
-                    sink.replace_single_volume(PublishedVolume::new(&vol));
+                    let shared = PublishedVolume::from_volume(rebuilt);
+                    sink.replace_single_volume(shared.clone());
+                    vol = shared;
                     sink.mark_dirty();
                 }
             }
@@ -278,10 +295,10 @@ fn watch_single_volume(
     }
 }
 
-fn publish_slice(sink: &BackendSink, list: &[(VolumeDescriptor, Arc<VolumeHandle>, VolumeIndex)]) {
-    let vols: Vec<PublishedVolume> = list
-        .iter()
-        .map(|(_, _, v)| PublishedVolume::new(v))
-        .collect();
+fn publish_slice(
+    sink: &BackendSink,
+    list: &[(VolumeDescriptor, Arc<VolumeHandle>, PublishedVolume)],
+) {
+    let vols: Vec<PublishedVolume> = list.iter().map(|(_, _, v)| v.clone()).collect();
     sink.publish_volumes(vols);
 }

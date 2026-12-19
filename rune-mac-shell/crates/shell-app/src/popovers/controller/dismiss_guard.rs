@@ -1,14 +1,18 @@
 //! `PopoverDismissTarget` computation and `OutsideClickDismissGuard` lifecycle management.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use shell_compositor::{
     OutsideClickDismissGuard, OutsideClickDismissOptions, PopoverAnchor, PopoverDismissTarget,
-    RectPx, local_dip_rect_to_screen_px,
+    RectPx, get_hwnd_dpi_scale, get_window_rect_px, local_dip_rect_to_screen_px,
 };
 use shell_ui::{
     DOCK_BOTTOM_MARGIN_DIP, MenuBarTriggerKind,
-    menubar::{menubar_trigger_rects_dip, menubar_trigger_rects_dip_for_monitor},
+    menubar::{
+        hit_test_menubar_trigger_dip, hit_test_menubar_trigger_dip_for_monitor,
+        menubar_trigger_rects_dip, menubar_trigger_rects_dip_for_monitor,
+    },
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 
@@ -69,14 +73,19 @@ fn build_menubar_dismiss_target(
         menubar_trigger_rects_dip_for_monitor(trigger_monitor_id, kind, anchor_x_dip)
     };
     // Expand MenuBar trigger protection across the full vertical MenuBar height (matching Fitts's
-    // Law hit-testing) with 2 DIP horizontal tolerance so minor clock-width jitter never causes
-    // `OutsideClickDismissGuard` to race with a re-click on the active trigger button.
+    // Law hit-testing) with modest horizontal tolerance (6 DIP for right-edge Control Center /
+    // Clock buttons that can shift slightly as clock text or tray icons update, 2 DIP elsewhere)
+    // so `OutsideClickDismissGuard` never races with a re-click on the active trigger button.
     let bar_w = base.layout.menubar_size_dip.0.max(1.0);
+    let pad_x = match kind {
+        MenuBarTriggerKind::ControlCenter | MenuBarTriggerKind::Clock => 6.0,
+        _ => 2.0,
+    };
     let trigger_local_rects_dip: Vec<[f32; 4]> = raw_rects_dip
         .into_iter()
         .map(|r| {
-            let x0 = (r[0] - 2.0).max(0.0);
-            let x1 = (r[0] + r[2] + 2.0).min(bar_w);
+            let x0 = (r[0] - pad_x).max(0.0);
+            let x1 = (r[0] + r[2] + pad_x).min(bar_w);
             [x0, 0.0, (x1 - x0).max(r[2]), bar_h]
         })
         .collect();
@@ -191,10 +200,36 @@ pub(crate) fn build_popover_dismiss_target(
     }
 }
 
+fn live_menubar_trigger_under_cursor(
+    menubar_hwnd: isize,
+    monitor_id: isize,
+    is_primary: bool,
+) -> Option<(bool, Option<MenuBarTriggerKind>)> {
+    let (cx, cy) = shell_win32::get_cursor_pos_px()?;
+    let rect = get_window_rect_px(menubar_hwnd)?;
+    if !rect.contains(cx, cy) {
+        return Some((false, None));
+    }
+    let scale = get_hwnd_dpi_scale(menubar_hwnd).max(0.5);
+    let x_dip = (cx - rect.left) as f32 / scale;
+    let y_dip = (cy - rect.top) as f32 / scale;
+    let hit = hit_test_menubar_trigger_dip_for_monitor(monitor_id, x_dip, y_dip)
+        .or_else(|| {
+            if is_primary {
+                hit_test_menubar_trigger_dip(x_dip, y_dip)
+            } else {
+                None
+            }
+        })
+        .map(|t| t.kind());
+    Some((true, hit))
+}
+
 fn build_outside_click_guard(
     target: PopoverDismissTarget,
     expected_gen: u64,
     paused: bool,
+    outside_dismiss_sync: super::state::OutsideDismissSyncSlot,
     runtime: &Arc<ShellRuntime>,
     self_arc: &Arc<Mutex<PopoverController>>,
 ) -> Result<OutsideClickDismissGuard, String> {
@@ -202,12 +237,48 @@ fn build_outside_click_guard(
     let runtime_clone = Arc::clone(runtime);
     let rt_alt = Arc::clone(runtime);
     let rearm_target = target.clone();
+    let trigger_owner_hwnd = target.trigger_owner_hwnd;
     let on_dismiss = Arc::new(move || {
         let weak_ui = self_weak.clone();
         let rt_ui = Arc::clone(&runtime_clone);
         let target_ui = rearm_target.clone();
         let escape_pressed =
             unsafe { ((GetAsyncKeyState(i32::from(VK_ESCAPE.0)) as u16) & 0x8000) != 0 };
+        let mut defer_to_menubar_switch = false;
+        if !escape_pressed
+            && let Some(ctrl_arc) = self_weak.upgrade()
+            && let Ok(ctrl) = ctrl_arc.lock()
+            && ctrl.dismiss_generation == expected_gen
+            && let Some(active_kind) = ctrl.active_menubar_trigger()
+        {
+            let mon_id = ctrl
+                .active_monitor_id()
+                .unwrap_or_else(|| runtime_clone.primary_monitor_id());
+            let is_primary = mon_id == 0 || mon_id == runtime_clone.primary_monitor_id();
+            if trigger_owner_hwnd != 0
+                && let Some((in_menubar, live_hit)) =
+                    live_menubar_trigger_under_cursor(trigger_owner_hwnd, mon_id, is_primary)
+            {
+                if let Some(hit_kind) = live_hit
+                    && hit_kind != active_kind
+                {
+                    // Clicking a DIFFERENT MenuBar trigger (e.g. Control Center -> Clock):
+                    // let `MenuBar::WM_LBUTTONDOWN` perform an in-place `SwitchPopover` instead
+                    // of tearing down and recreating the HWND.
+                    defer_to_menubar_switch = true;
+                } else if in_menubar {
+                    // Synchronously arm the reopen guard BEFORE `popover_handle.update` runs so a
+                    // racing `MenuBar::WM_LBUTTONDOWN` on the same trigger never re-opens it.
+                    *outside_dismiss_sync
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some((active_kind, Instant::now()));
+                }
+            } else {
+                *outside_dismiss_sync
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((active_kind, Instant::now()));
+            }
+        }
         runtime_clone.popover_handle.update(move |state, tx| {
             let matches_gen = weak_ui
                 .upgrade()
@@ -219,6 +290,15 @@ fn build_outside_click_guard(
                 })
                 .unwrap_or(false);
             if !matches_gen {
+                return;
+            }
+            if defer_to_menubar_switch {
+                if let Some(ctrl_arc) = weak_ui.upgrade()
+                    && let Ok(mut ctrl) = ctrl_arc.lock()
+                    && ctrl.dismiss_generation == expected_gen
+                {
+                    ctrl.rearm_dismiss_guard(&rt_ui, &ctrl_arc, target_ui);
+                }
                 return;
             }
             // Never dismiss an open popover when a fullscreen screenshot overlay is active
@@ -350,9 +430,15 @@ impl PopoverController {
             .clone()
             .unwrap_or(dismiss_target);
         let paused = self.should_pause_dismiss_guard(runtime);
-        if let Ok(guard) =
-            build_outside_click_guard(effective_target, expected_gen, paused, runtime, self_arc)
-        {
+        let sync_slot = self.outside_dismiss_sync_slot();
+        if let Ok(guard) = build_outside_click_guard(
+            effective_target,
+            expected_gen,
+            paused,
+            sync_slot,
+            runtime,
+            self_arc,
+        ) {
             self.dismiss_guard = Some(guard);
         }
     }
@@ -377,7 +463,15 @@ impl PopoverController {
             return;
         }
         let paused = self.should_pause_dismiss_guard(runtime);
-        match build_outside_click_guard(dismiss_target, expected_gen, paused, runtime, self_arc) {
+        let sync_slot = self.outside_dismiss_sync_slot();
+        match build_outside_click_guard(
+            dismiss_target,
+            expected_gen,
+            paused,
+            sync_slot,
+            runtime,
+            self_arc,
+        ) {
             Ok(guard) => self.dismiss_guard = Some(guard),
             Err(err) => {
                 eprintln!("[shell-app] OutsideClickDismissGuard::start_with_callbacks failed: {err}")

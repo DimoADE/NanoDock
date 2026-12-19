@@ -596,12 +596,13 @@ impl PopoverController {
 
         // Route show through `AppHandle` to cancel any pending queued `Hide` before revealing.
         runtime.popover_handle.show();
-        self.present_on_live_hwnd(pending, runtime, self_arc);
+        self.present_on_live_hwnd(pending, false, runtime, self_arc);
     }
 
     pub(super) fn present_on_live_hwnd(
         &mut self,
         pending: PendingPopoverShow,
+        defer_mist_reveal: bool,
         runtime: &Arc<ShellRuntime>,
         self_arc: &Arc<Mutex<Self>>,
     ) {
@@ -716,7 +717,11 @@ impl PopoverController {
             return;
         }
         if is_floating_panel {
-            let _ = self.sync_floating_backdrop(reduce_transparency, Some(runtime));
+            let _ = self.sync_floating_backdrop_with_mist_defer(
+                reduce_transparency,
+                Some(runtime),
+                defer_mist_reveal,
+            );
         } else {
             self.sync_standard_popover_glass_capture(
                 runtime,
@@ -747,6 +752,7 @@ impl PopoverController {
 
     pub(super) fn stop_glass_capture(&mut self, runtime: Option<&ShellRuntime>) {
         self.mist = None;
+        self.pending_mist_reveal = false;
         if let Some(rt) = runtime {
             rt.set_center_mist_hwnd(0);
         }
@@ -762,6 +768,15 @@ impl PopoverController {
         &mut self,
         reduce_transparency: bool,
         runtime: Option<&ShellRuntime>,
+    ) -> bool {
+        self.sync_floating_backdrop_with_mist_defer(reduce_transparency, runtime, false)
+    }
+
+    pub(super) fn sync_floating_backdrop_with_mist_defer(
+        &mut self,
+        reduce_transparency: bool,
+        runtime: Option<&ShellRuntime>,
+        defer_mist_reveal: bool,
     ) -> bool {
         if self.is_window_fan_open() {
             self.stop_glass_capture(runtime);
@@ -779,6 +794,7 @@ impl PopoverController {
         let mist = liquid && self.active_content.as_ref().is_some_and(shell_ui::popover::has_center_mist);
         if !mist {
             self.mist = None;
+            self.pending_mist_reveal = false;
             if let Some(rt) = runtime {
                 rt.set_center_mist_hwnd(0);
             }
@@ -795,8 +811,9 @@ impl PopoverController {
         if mist {
             let monitor = self.last_monitor_ctx.map(|ctx| ctx.monitor_bounds_px())
                 .unwrap_or_else(get_primary_monitor_bounds_px);
-            if let Err(error) = self.sync_center_mist(monitor, card, runtime) {
+            if let Err(error) = self.sync_center_mist(monitor, card, runtime, defer_mist_reveal) {
                 self.mist = None;
+                self.pending_mist_reveal = false;
                 if let Some(rt) = runtime {
                     rt.set_center_mist_hwnd(0);
                 }
@@ -866,6 +883,7 @@ impl PopoverController {
             slot.set([0.0; 4]);
         }
         self.mist = None;
+        self.pending_mist_reveal = false;
         runtime.set_center_mist_hwnd(0);
         let want_liquid =
             !reduce_transparency && !frosted && self.hwnd != 0 && !self.is_window_fan_open();

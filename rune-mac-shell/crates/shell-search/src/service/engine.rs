@@ -11,10 +11,10 @@ use parking_lot::RwLock;
 
 use crate::fallback::walk_scanner::{default_fallback_roots, scan_fallback_roots};
 use crate::fallback::watcher::{FallbackWatcher, apply_fallback_path_event};
-use crate::hydrate::worker::hydrate_nodes;
+use crate::hydrate::worker::hydrate_nodes_refs;
 use crate::index::tree_path::{find_node_by_path, normalize_win_path_lower};
-use crate::index::volume_index::{ExcludeFilter, VolumeIndex};
-use crate::query::executor::{execute_query, execute_under_directory};
+use crate::index::volume_index::{ExcludeFilter, VolumeRef};
+use crate::query::executor::{execute_query_refs, execute_under_directory_refs};
 use crate::query::frecency::FrecencyStore;
 use crate::service::tier_a::run_tier_a_loop;
 use crate::service::tier_b::run_tier_b_loop;
@@ -55,7 +55,7 @@ type IndexChangeCallback = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct BackendSink {
     volumes: Arc<RwLock<Vec<PublishedVolume>>>,
-    cached_for_resume: Arc<RwLock<Vec<VolumeIndex>>>,
+    cached_for_resume: Arc<RwLock<Vec<PublishedVolume>>>,
     state: Arc<RwLock<EngineState>>,
     config: Arc<RwLock<SearchEngineConfig>>,
     on_change: Arc<RwLock<Option<IndexChangeCallback>>>,
@@ -69,7 +69,7 @@ impl BackendSink {
         }
     }
 
-    pub(crate) fn take_cached_volumes(&self) -> Vec<VolumeIndex> {
+    pub(crate) fn take_cached_volumes(&self) -> Vec<PublishedVolume> {
         std::mem::take(&mut *self.cached_for_resume.write())
     }
 
@@ -79,15 +79,16 @@ impl BackendSink {
     }
 
     pub(crate) fn replace_single_volume(&self, updated: PublishedVolume) {
+        let updated_guid = updated.inner.read().volume_guid.clone();
         let mut guard = self.volumes.write();
         if let Some(slot) = guard
             .iter_mut()
-            .find(|v| v.volume_guid.eq_ignore_ascii_case(&updated.volume_guid))
+            .find(|v| v.inner.read().volume_guid.eq_ignore_ascii_case(&updated_guid))
         {
             *slot = updated;
         } else {
             guard.push(updated);
-            guard.sort_by_key(|v| v.volume_id);
+            guard.sort_by_key(|v| v.inner.read().volume_id);
         }
         drop(guard);
         self.notify_change();
@@ -96,7 +97,7 @@ impl BackendSink {
     pub(crate) fn remove_volume(&self, guid: &str) {
         self.volumes
             .write()
-            .retain(|v| !v.volume_guid.eq_ignore_ascii_case(guid));
+            .retain(|v| !v.inner.read().volume_guid.eq_ignore_ascii_case(guid));
         self.notify_change();
     }
 
@@ -147,7 +148,7 @@ impl BackendSink {
 /// Top-level NanoSearch engine serving the standalone window, Spotlight, and NanoFiles.
 pub struct SearchEngine {
     volumes: Arc<RwLock<Vec<PublishedVolume>>>,
-    cached_for_resume: Arc<RwLock<Vec<VolumeIndex>>>,
+    cached_for_resume: Arc<RwLock<Vec<PublishedVolume>>>,
     config: Arc<RwLock<SearchEngineConfig>>,
     frecency: Arc<RwLock<FrecencyStore>>,
     state: Arc<RwLock<EngineState>>,
@@ -171,9 +172,12 @@ impl SearchEngine {
         if let Some(snap_path) = config.snapshot_path.as_deref()
             && let Ok(Some(loaded)) = load_snapshot(snap_path)
         {
+            // Wrap each decoded volume ONCE in `Arc<RwLock<VolumeIndex>>` and share the handle
+            // between query readers and the resuming Tier A/B backend (zero startup duplication).
             for vol in loaded {
-                initial_published.push(PublishedVolume::new(&vol));
-                resume_cache.push(vol);
+                let shared = PublishedVolume::from_volume(vol);
+                resume_cache.push(shared.clone());
+                initial_published.push(shared);
             }
         }
 
@@ -222,7 +226,7 @@ impl SearchEngine {
         let vols = self.query_volumes();
         let match_pinyin = self.config.read().match_pinyin_initials;
         let frecency = self.frecency.read();
-        execute_query(
+        execute_query_refs(
             &vols,
             req,
             &frecency,
@@ -265,7 +269,7 @@ impl SearchEngine {
         // Use a dedicated local generation counter so Spotlight queries never cancel an active window query.
         let local_gen = AtomicU64::new(1);
         let frecency = self.frecency.read();
-        execute_query(
+        execute_query_refs(
             &vols,
             &req,
             &frecency,
@@ -304,18 +308,20 @@ impl SearchEngine {
         };
         let vols = self.query_volumes();
         let frecency = self.frecency.read();
-        execute_under_directory(&vols, &req, &frecency, cfg.match_pinyin_initials).map(|r| r.hits)
+        execute_under_directory_refs(&vols, &req, &frecency, cfg.match_pinyin_initials)
+            .map(|r| r.hits)
     }
 
     /// Returns `true` when `path` belongs to a mounted, non-empty indexed volume and its directory exists in the tree.
     pub fn is_path_indexed(&self, path: &Path) -> bool {
-        let vols = self.volumes.read();
+        let vols = self.volumes.read().clone();
         if vols.is_empty() {
             return false;
         }
         let path_str = path.to_string_lossy();
         let norm_lower = normalize_win_path_lower(&path_str);
-        for vol in vols.iter() {
+        for shared in vols.iter() {
+            let vol = shared.inner.read();
             let mount_lower = vol.mount_point.to_ascii_lowercase();
             let mount_trim = mount_lower.trim_end_matches('\\');
             if !norm_lower.starts_with(mount_trim) {
@@ -324,7 +330,7 @@ impl SearchEngine {
             if norm_lower == mount_lower || norm_lower == mount_trim {
                 return vol.live_count > 0 && vol.fs_kind != VolumeFsKind::FallbackWalk;
             }
-            if find_node_by_path(vol, path).is_some() {
+            if find_node_by_path(&vol, path).is_some() {
                 return true;
             }
         }
@@ -334,7 +340,7 @@ impl SearchEngine {
     /// Batch-hydrates size and modified timestamps for visible UI rows.
     pub fn hydrate_paths(&self, node_ids: &[u32]) -> Vec<(u32, Option<u64>, Option<i64>)> {
         let vols = self.query_volumes();
-        hydrate_nodes(&vols, node_ids)
+        hydrate_nodes_refs(&vols, node_ids)
     }
 
     /// Records a file open to boost its future frecency ranking and persists the store.
@@ -370,12 +376,13 @@ impl SearchEngine {
 
     /// Returns an aggregate status snapshot for the UI status bar and Settings page.
     pub fn status(&self) -> IndexStatusSnapshot {
-        let vols = self.volumes.read();
+        let vols = self.volumes.read().clone();
         let st = self.state.read();
         let mut total_entries = 0usize;
         let mut indexed_bytes_estimate = 0usize;
         let mut volume_entries = Vec::with_capacity(vols.len());
-        for v in vols.iter() {
+        for shared in vols.iter() {
+            let v = shared.inner.read();
             total_entries = total_entries.saturating_add(v.live_count);
             indexed_bytes_estimate =
                 indexed_bytes_estimate.saturating_add(v.estimated_memory_bytes());
@@ -414,11 +421,11 @@ impl SearchEngine {
         }
     }
 
-    fn query_volumes(&self) -> Vec<Arc<VolumeIndex>> {
+    fn query_volumes(&self) -> Vec<VolumeRef> {
         self.volumes
             .read()
             .iter()
-            .map(|v| Arc::clone(&v.index))
+            .map(PublishedVolume::as_volume_ref)
             .collect()
     }
 
@@ -504,35 +511,29 @@ fn run_tier_c_loop(sink: &BackendSink, cfg: &SearchEngineConfig, cancel: &Atomic
         return;
     }
 
-    let published: Vec<PublishedVolume> = scanned.iter().map(PublishedVolume::new).collect();
-    sink.publish_volumes(published);
+    let published: Vec<PublishedVolume> = scanned
+        .into_iter()
+        .map(|mut v| {
+            v.shrink_to_fit();
+            PublishedVolume::from_volume(v)
+        })
+        .collect();
+    sink.publish_volumes(published.clone());
     sink.mark_dirty();
 
     let sink_cb = sink.clone();
-    let live_vols = RwLock::new(scanned);
+    let live_vols = published;
     let _watcher = FallbackWatcher::start(&roots, move |events| {
-        let mut vols = live_vols.write();
-        let mut changed = Vec::new();
-        for vol in vols.iter_mut() {
+        let mut any_dirty = false;
+        for shared in &live_vols {
+            let mut vol = shared.inner.write();
             let mut dirty = false;
             for (path, is_remove) in &events {
-                dirty |= apply_fallback_path_event(vol, path, *is_remove, &exclude, match_pinyin);
+                dirty |= apply_fallback_path_event(&mut vol, path, *is_remove, &exclude, match_pinyin);
             }
-            if dirty {
-                changed.push(PublishedVolume::new(vol));
-            }
+            any_dirty |= dirty;
         }
-        if !changed.is_empty() {
-            let mut guard = sink_cb.volumes.write();
-            for updated in changed {
-                if let Some(slot) = guard
-                    .iter_mut()
-                    .find(|v| v.volume_guid == updated.volume_guid)
-                {
-                    *slot = updated;
-                }
-            }
-            drop(guard);
+        if any_dirty {
             sink_cb.mark_dirty();
             sink_cb.notify_change();
         }

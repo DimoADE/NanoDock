@@ -425,6 +425,7 @@ fn change_split(folders: bool, explorer_clsid: bool) -> Result<()> {
 }
 
 pub(super) fn emergency_restore() {
+    super::service::clear_flags_on_emergency_restore();
     // A panic hook can run on the same thread that was updating the registry.
     if let Ok(_guard) = CHANGE.try_lock() {
         let _ = change_split(false, false);

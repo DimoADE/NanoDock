@@ -486,6 +486,7 @@ fn configure_windowless_overlays(
 ) {
     let pop_created = Arc::clone(&hosts.popover_controller);
     let rt_pop_created = Arc::clone(runtime);
+    let pop_drawn = Arc::clone(&hosts.popover_controller);
     let pop_released = Arc::clone(&hosts.popover_controller);
     let rt_pop_released = Arc::clone(runtime);
     let popover_app = popover_app
@@ -496,6 +497,11 @@ fn configure_windowless_overlays(
                 && let Ok(mut ctrl) = pop_created.lock()
             {
                 ctrl.attach_hwnd(handle, hwnd, &rt_pop_created, &pop_created);
+            }
+        })
+        .on_frame_drawn(move |_| {
+            if let Ok(mut ctrl) = pop_drawn.lock() {
+                ctrl.on_frame_drawn();
             }
         })
         .on_window_released(move |_handle| {

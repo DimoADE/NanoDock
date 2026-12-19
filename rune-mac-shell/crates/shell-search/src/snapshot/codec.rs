@@ -11,7 +11,7 @@ use flate2::write::DeflateEncoder;
 use parking_lot::RwLock;
 
 use crate::index::volume_index::{
-    PARENT_ROOT, UNKNOWN_MODIFIED_SECS, UNKNOWN_SIZE_BYTES, VolumeIndex, node_attr,
+    PARENT_ROOT, UNKNOWN_MODIFIED_SECS, UNKNOWN_SIZE_BYTES, VolumeIndex, VolumeRef, node_attr,
 };
 use crate::snapshot::crc32::crc32_ieee;
 use crate::usn::types::{Fid, VolumeFsKind};
@@ -22,45 +22,49 @@ pub const SNAPSHOT_HEADER_BYTES: usize = 64;
 const FLAG_DEFLATE: u32 = 1;
 const MAX_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
-/// File identities stay outside the query index. Appends after publication are
-/// ignored, and a node remap allocates a fresh identity list.
+/// Single shared volume index owned jointly by the background USN/watcher writer and concurrent
+/// query readers, eliminating full-volume deep clones on every incremental filesystem update.
 #[derive(Clone)]
 pub(crate) struct PublishedVolume {
-    pub index: Arc<VolumeIndex>,
-    fids: Arc<RwLock<Vec<Fid>>>,
+    pub inner: Arc<RwLock<VolumeIndex>>,
 }
 
 impl PublishedVolume {
-    pub fn new(writer: &VolumeIndex) -> Self {
+    pub fn from_volume(vol: VolumeIndex) -> Self {
         Self {
-            index: Arc::new(writer.read_snapshot()),
-            fids: writer.snapshot_fids().expect("writer index"),
+            inner: Arc::new(RwLock::new(vol)),
         }
     }
-}
 
-impl std::ops::Deref for PublishedVolume {
-    type Target = VolumeIndex;
-    fn deref(&self) -> &VolumeIndex {
-        &self.index
+    #[cfg(test)]
+    pub fn new(writer: &VolumeIndex) -> Self {
+        let mut snap = writer.read_snapshot();
+        if let Some(fids) = writer.snapshot_fids() {
+            snap.attach_snapshot_fids_for_test(fids);
+        }
+        Self::from_volume(snap)
+    }
+
+    #[inline]
+    pub fn as_volume_ref(&self) -> VolumeRef {
+        VolumeRef::Shared(Arc::clone(&self.inner))
     }
 }
 
 pub fn encode_snapshot(volumes: &[Arc<VolumeIndex>]) -> io::Result<Vec<u8>> {
-    let volumes = volumes
-        .iter()
-        .map(|index| {
-            Ok(PublishedVolume {
-                index: Arc::clone(index),
-                fids: index.snapshot_fids().ok_or(io::ErrorKind::InvalidInput)?,
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    encode_published(&volumes)
+    encode_volumes_iter(volumes.len(), volumes.iter().map(|v| v.as_ref()))
 }
 
 pub(crate) fn encode_published(volumes: &[PublishedVolume]) -> io::Result<Vec<u8>> {
-    if volumes.len() > 64 {
+    let guards: Vec<_> = volumes.iter().map(|v| v.inner.read()).collect();
+    encode_volumes_iter(guards.len(), guards.iter().map(|g| &**g))
+}
+
+fn encode_volumes_iter<'a>(
+    count: usize,
+    volumes: impl Iterator<Item = &'a VolumeIndex>,
+) -> io::Result<Vec<u8>> {
+    if count > 64 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let header = vec![0; SNAPSHOT_HEADER_BYTES];
@@ -86,7 +90,7 @@ pub(crate) fn encode_published(volumes: &[PublishedVolume]) -> io::Result<Vec<u8
     bytes[..8].copy_from_slice(SNAPSHOT_MAGIC);
     bytes[8..12].copy_from_slice(&SNAPSHOT_SCHEMA_VERSION.to_le_bytes());
     bytes[12..16].copy_from_slice(&FLAG_DEFLATE.to_le_bytes());
-    bytes[16..18].copy_from_slice(&(volumes.len() as u16).to_le_bytes());
+    bytes[16..18].copy_from_slice(&(count as u16).to_le_bytes());
     bytes[20..24].copy_from_slice(&crc.to_le_bytes());
     bytes[24..32].copy_from_slice(&saved.to_le_bytes());
     bytes[32..40].copy_from_slice(&raw_len.to_le_bytes());
@@ -99,7 +103,7 @@ fn write_str(out: &mut impl Write, value: &str) -> io::Result<()> {
     out.write_all(value.as_bytes())
 }
 
-fn encode_volume(out: &mut impl Write, vol: &PublishedVolume) -> io::Result<()> {
+fn encode_volume(out: &mut impl Write, vol: &VolumeIndex) -> io::Result<()> {
     out.write_all(&[vol.volume_id, vol.fs_kind.to_u8()])?;
     write_str(out, &vol.mount_point)?;
     write_str(out, &vol.volume_guid)?;
@@ -121,7 +125,8 @@ fn encode_volume(out: &mut impl Write, vol: &PublishedVolume) -> io::Result<()> 
             })
             .collect::<Vec<_>>()
     });
-    let fids = vol.fids.read();
+    let fids_lock = vol.snapshot_fids().ok_or(io::ErrorKind::InvalidInput)?;
+    let fids = fids_lock.read();
     let prefix = fids.get(..vol.len()).ok_or(io::ErrorKind::InvalidData)?;
     for (i, fid) in prefix.iter().enumerate() {
         let id = i as u32;
@@ -237,6 +242,7 @@ fn decode_volume(r: &mut io::Take<impl Read>) -> Option<VolumeIndex> {
             vol.set_node_modified_secs(id, modified_secs);
         }
     }
+    vol.shrink_to_fit();
     Some(vol)
 }
 

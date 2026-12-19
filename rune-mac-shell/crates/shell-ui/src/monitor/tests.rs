@@ -590,3 +590,84 @@ fn idle_process_excluded_and_status_banner_gpu_snapshots_three_themes() {
         encoder.write_header().expect("hdr").write_image_data(&rgba).expect("data");
     }
 }
+
+#[test]
+fn tree_mode_expands_by_default_tracks_collapses_search_and_cycles() {
+    use super::process_table::test_flatten_visible_tree_rows;
+
+    let mut state = demo_state(UiLocale::ZhCn, false, false);
+    state.active_tab = MonitorTab::Processes;
+    state.set_proc_view_mode(ProcessViewMode::Tree);
+    state.processes = vec![
+        MonitorProcessItem {
+            pid: 100,
+            parent_pid: 0,
+            name: "explorer.exe".to_owned(),
+            cpu_percent: 2.0,
+            ..MonitorProcessItem::default()
+        },
+        MonitorProcessItem {
+            pid: 101,
+            parent_pid: 100,
+            name: "chrome.exe".to_owned(),
+            cpu_percent: 5.0,
+            ..MonitorProcessItem::default()
+        },
+        MonitorProcessItem {
+            pid: 102,
+            parent_pid: 101,
+            name: "chrome-renderer.exe".to_owned(),
+            cpu_percent: 3.0,
+            ..MonitorProcessItem::default()
+        },
+        // Simulated Windows PID-reuse cycle: 200 <-> 201
+        MonitorProcessItem {
+            pid: 200,
+            parent_pid: 201,
+            name: "cycle-a.exe".to_owned(),
+            cpu_percent: 1.0,
+            ..MonitorProcessItem::default()
+        },
+        MonitorProcessItem {
+            pid: 201,
+            parent_pid: 200,
+            name: "cycle-b.exe".to_owned(),
+            cpu_percent: 1.0,
+            ..MonitorProcessItem::default()
+        },
+    ];
+
+    // 1. Default expanded: all 5 processes visible, including PID-reuse cycle nodes.
+    let visible = state.filtered_sorted_process_indices();
+    let rows = test_flatten_visible_tree_rows(&state, &visible);
+    assert_eq!(rows.len(), 5, "all processes including cycle nodes must appear by default");
+
+    // 2. Collapsing root PID 100 hides its 2 descendants and reports descendant_count = 2.
+    state.collapsed_pids.insert(100);
+    let rows_collapsed = test_flatten_visible_tree_rows(&state, &visible);
+    assert_eq!(rows_collapsed.len(), 3);
+    let root_row = rows_collapsed
+        .iter()
+        .find(|r| r.0 == 100)
+        .expect("root row");
+    assert!(!root_row.3);
+    assert_eq!(root_row.4, 2);
+
+    // 3. Active search query auto-expands collapsed ancestors so matches are never hidden.
+    state.search.text = "chrome-renderer".to_owned();
+    let matched = state.filtered_sorted_process_indices();
+    let rows_search = test_flatten_visible_tree_rows(&state, &matched);
+    assert_eq!(rows_search.len(), 1);
+    assert_eq!(rows_search[0].0, 102);
+
+    // 4. Hardware tabs (CPU / Memory) always render the flat table even when tree_mode == true.
+    state.search.text.clear();
+    state.active_tab = MonitorTab::Cpu;
+    let mut rt = Runtime::new(state, view, SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(
+        rt.presented("monitor-proc-table").is_some(),
+        "CPU tab must render flat process table even when tree_mode is enabled"
+    );
+    assert!(rt.presented("monitor-proc-outline").is_none());
+}

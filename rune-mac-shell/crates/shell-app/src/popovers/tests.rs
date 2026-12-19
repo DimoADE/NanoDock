@@ -212,3 +212,24 @@ fn recent_outside_dismiss_guard_absorbs_only_matching_trigger_once() {
     assert!(ctrl.take_recent_outside_dismiss_for(MenuBarTriggerKind::Clock));
     assert!(!ctrl.take_recent_outside_dismiss_for(MenuBarTriggerKind::Clock));
 }
+
+#[test]
+fn sync_outside_dismiss_slot_and_deferred_mist_reveal_lifecycle() {
+    use std::time::Instant;
+
+    let mut ctrl = PopoverController::new(String::new(), true);
+    assert!(!ctrl.has_pending_mist_reveal());
+
+    // Simulate hook thread recording an outside dismiss before UI-thread `close_with_state` runs.
+    let sync_slot = ctrl.outside_dismiss_sync_slot();
+    *sync_slot.lock().unwrap() = Some((MenuBarTriggerKind::ControlCenter, Instant::now()));
+    assert!(!ctrl.take_recent_outside_dismiss_for(MenuBarTriggerKind::Clock));
+    assert!(ctrl.take_recent_outside_dismiss_for(MenuBarTriggerKind::ControlCenter));
+    assert!(!ctrl.take_recent_outside_dismiss_for(MenuBarTriggerKind::ControlCenter));
+
+    // `on_frame_drawn()` clears a pending mist reveal cleanly even with no live HWND in tests.
+    ctrl.set_pending_mist_reveal_for_test(true);
+    assert!(ctrl.has_pending_mist_reveal());
+    ctrl.on_frame_drawn();
+    assert!(!ctrl.has_pending_mist_reveal());
+}

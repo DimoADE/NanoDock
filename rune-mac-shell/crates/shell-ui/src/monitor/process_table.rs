@@ -56,9 +56,10 @@ pub(super) fn build_process_table_area(
                 ProcessViewMode::Tree => build_tree_outline(s, &row_indices, columns, &pal, theme),
                 ProcessViewMode::Flat => build_flat_table(s, row_indices, columns, &pal, theme),
             }
-        } else if s.tree_mode {
-            build_tree_outline(s, &row_indices, columns, &pal, theme)
         } else {
+            // Hardware tabs (CPU / Memory / GPU / Disk / Network) do not expose the Grouped/Flat/Tree
+            // toolbar switcher, so always present a flat metric-sorted list instead of locking them
+            // into a collapsed tree.
             build_flat_table(s, row_indices, columns, &pal, theme)
         };
 
@@ -474,15 +475,32 @@ struct FlatTreeRow {
     depth: usize,
     has_children: bool,
     expanded: bool,
+    descendant_count: usize,
 }
 
-fn build_tree_outline(
+fn mark_collapsed_descendants(
     s: &NanoMonitorState,
-    row_indices: &[usize],
-    columns: Vec<MacTableColumn>,
-    pal: &MonitorPalette,
-    theme: &MacTheme,
-) -> El {
+    root_pid: u32,
+    children_by_parent: &HashMap<u32, Vec<usize>>,
+    visited: &mut HashSet<u32>,
+) -> usize {
+    let mut stack = vec![root_pid];
+    let mut count = 0usize;
+    while let Some(cur) = stack.pop() {
+        if let Some(kids) = children_by_parent.get(&cur) {
+            for &kid_idx in kids {
+                let kid_pid = s.processes[kid_idx].pid;
+                if visited.insert(kid_pid) {
+                    count += 1;
+                    stack.push(kid_pid);
+                }
+            }
+        }
+    }
+    count
+}
+
+fn flatten_visible_tree_rows(s: &NanoMonitorState, row_indices: &[usize]) -> Vec<FlatTreeRow> {
     let visible_pids: HashSet<u32> = row_indices.iter().map(|&i| s.processes[i].pid).collect();
     let mut children_by_parent: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut root_indices: Vec<usize> = Vec::new();
@@ -495,11 +513,48 @@ fn build_tree_outline(
         }
     }
 
-    let mut visited = HashSet::new();
+    let force_expand_all = !s.search.text.trim().is_empty();
+    let mut visited = HashSet::with_capacity(row_indices.len());
     let mut flat = Vec::with_capacity(row_indices.len());
     for root_idx in root_indices {
-        flatten_tree_rec(s, root_idx, 0, &children_by_parent, &mut visited, &mut flat);
+        flatten_tree_rec(
+            s,
+            root_idx,
+            0,
+            force_expand_all,
+            &children_by_parent,
+            &mut visited,
+            &mut flat,
+        );
     }
+    // Cycle-safe fallback: if Windows PID reuse forms a parent-child cycle whose members were all
+    // classified as non-roots, break the cycle deterministically so zero processes are dropped.
+    if visited.len() < row_indices.len() {
+        for &idx in row_indices {
+            if !visited.contains(&s.processes[idx].pid) {
+                flatten_tree_rec(
+                    s,
+                    idx,
+                    0,
+                    force_expand_all,
+                    &children_by_parent,
+                    &mut visited,
+                    &mut flat,
+                );
+            }
+        }
+    }
+    flat
+}
+
+fn build_tree_outline(
+    s: &NanoMonitorState,
+    row_indices: &[usize],
+    columns: Vec<MacTableColumn>,
+    pal: &MonitorPalette,
+    theme: &MacTheme,
+) -> El {
+    let flat = flatten_visible_tree_rows(s, row_indices);
 
     let count = flat.len();
     let flat_arc = Arc::new(flat);
@@ -527,13 +582,16 @@ fn build_tree_outline(
                 let row_meta = &build_arc[i];
                 let p = &st.processes[row_meta.proc_idx];
                 let pid = p.pid;
-                let node = build_leaf_outline_node(st, p, &pal_owned, &theme_owned)
+                let mut node = build_leaf_outline_node(st, p, &pal_owned, &theme_owned)
                     .expanded(row_meta.expanded)
                     .on_toggle(move |state: &mut NanoMonitorState| {
-                        if !state.expanded_pids.remove(&pid) {
-                            state.expanded_pids.insert(pid);
+                        if !state.collapsed_pids.remove(&pid) {
+                            state.collapsed_pids.insert(pid);
                         }
                     });
+                if row_meta.has_children && !row_meta.expanded && row_meta.descendant_count > 0 {
+                    node.label = format!("{} ({})", p.name, row_meta.descendant_count);
+                }
                 (node, row_meta.depth, row_meta.has_children)
             },
             theme,
@@ -544,6 +602,7 @@ fn flatten_tree_rec(
     s: &NanoMonitorState,
     proc_idx: usize,
     depth: usize,
+    force_expand_all: bool,
     children_by_parent: &HashMap<u32, Vec<usize>>,
     visited: &mut HashSet<u32>,
     out: &mut Vec<FlatTreeRow>,
@@ -552,24 +611,49 @@ fn flatten_tree_rec(
     if !visited.insert(pid) {
         return;
     }
-    let expanded = s.expanded_pids.contains(&pid);
     let kids = children_by_parent.get(&pid);
     let has_children =
         kids.is_some_and(|list| list.iter().any(|&ki| !visited.contains(&s.processes[ki].pid)));
+    let expanded = force_expand_all || !s.collapsed_pids.contains(&pid);
+    let descendant_count = if has_children && !expanded {
+        mark_collapsed_descendants(s, pid, children_by_parent, visited)
+    } else {
+        0
+    };
     out.push(FlatTreeRow {
         proc_idx,
         pid,
         depth,
         has_children,
         expanded,
+        descendant_count,
     });
     if expanded && let Some(list) = kids {
         for &kid_idx in list {
             if !visited.contains(&s.processes[kid_idx].pid) {
-                flatten_tree_rec(s, kid_idx, depth + 1, children_by_parent, visited, out);
+                flatten_tree_rec(
+                    s,
+                    kid_idx,
+                    depth + 1,
+                    force_expand_all,
+                    children_by_parent,
+                    visited,
+                    out,
+                );
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_flatten_visible_tree_rows(
+    s: &NanoMonitorState,
+    row_indices: &[usize],
+) -> Vec<(u32, usize, bool, bool, usize)> {
+    flatten_visible_tree_rows(s, row_indices)
+        .into_iter()
+        .map(|r| (r.pid, r.depth, r.has_children, r.expanded, r.descendant_count))
+        .collect()
 }
 
 fn columns_for_tab(tab: MonitorTab, locale: crate::UiLocale) -> Vec<MacTableColumn> {

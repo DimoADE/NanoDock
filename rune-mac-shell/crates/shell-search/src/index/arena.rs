@@ -112,6 +112,10 @@ impl StringArena {
     pub fn clear(&mut self) {
         self.bytes.clear();
     }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+    }
 }
 
 fn clamp_utf8_len(s: &str, max_bytes: usize) -> &str {

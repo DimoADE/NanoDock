@@ -279,7 +279,10 @@ impl PopoverController {
                 });
             }
             self.active_content = Some(next_content);
-            self.sync_floating_backdrop(runtime.effective_reduce_transparency(), Some(runtime));
+            let rt_mode = runtime.effective_reduce_transparency();
+            if rt_mode || self.mist.is_none() {
+                self.sync_floating_backdrop(rt_mode, Some(runtime));
+            }
             return;
         }
         *self
@@ -362,7 +365,10 @@ impl PopoverController {
                 });
             }
             self.active_content = Some(next_content);
-            self.sync_floating_backdrop(runtime.effective_reduce_transparency(), Some(runtime));
+            let rt_mode = runtime.effective_reduce_transparency();
+            if rt_mode || self.mist.is_none() {
+                self.sync_floating_backdrop(rt_mode, Some(runtime));
+            }
             return;
         }
         self.show_content_with_state(
@@ -406,7 +412,10 @@ impl PopoverController {
                 });
             }
             self.active_content = Some(next_content);
-            self.sync_floating_backdrop(runtime.effective_reduce_transparency(), Some(runtime));
+            let rt_mode = runtime.effective_reduce_transparency();
+            if rt_mode || self.mist.is_none() {
+                self.sync_floating_backdrop(rt_mode, Some(runtime));
+            }
             return;
         }
         self.show_content_with_state(
@@ -450,7 +459,10 @@ impl PopoverController {
                 });
             }
             self.active_content = Some(next_content);
-            self.sync_floating_backdrop(runtime.effective_reduce_transparency(), Some(runtime));
+            let rt_mode = runtime.effective_reduce_transparency();
+            if rt_mode || self.mist.is_none() {
+                self.sync_floating_backdrop(rt_mode, Some(runtime));
+            }
             return;
         }
         self.show_content_with_state(
