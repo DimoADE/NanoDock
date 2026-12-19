@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use macos_kit::containers::scroll::SCROLLBAR_MIN_THUMB_DIP;
 use macos_kit::tokens::sizes::SCROLLBAR_INSET_DIP;
 use macos_optical::MipmapIconHandle;
-use rune::{Color, Live, ScrollPos, TextEdit};
+use rune::{Color, Live, Pixels, ScrollPos, TextEdit};
 
 use crate::i18n::UiLocale;
 use crate::motion::{
@@ -80,6 +80,7 @@ pub struct AppsLauncherState {
     pub toolbar_menu_open: bool,
     pub power_menu_open: bool,
     pub user_name: String,
+    pub user_avatar: Option<Pixels>,
     pub renaming_app: Option<(String, TextEdit)>,
     pub sort_mode: LauncherSortMode,
     /// `true` = continuous scrolling mode, `false` = paged mode.
@@ -157,6 +158,7 @@ impl AppsLauncherState {
             toolbar_menu_open: false,
             power_menu_open: false,
             user_name: String::from("User"),
+            user_avatar: None,
             renaming_app: None,
             sort_mode: LauncherSortMode::Manual,
             scroll_mode: false,

@@ -497,7 +497,13 @@ pub fn signal_previous_shell_instance() -> bool {
 /// Listens for `Local\RuneMacShellReplaceEvent` on a background thread so a newly launched
 /// `shell-app` cleanly hands over control and the older instance restores & exits without
 /// `taskkill /F`.
+///
+/// Crucially, `replace_event` stays owned by this struct until [`Drop`] (after the exiting
+/// process finishes `ExplorerGuard::drop` and `emergency_restore_all`), NOT dropped inside the
+/// wait thread when `WAIT_OBJECT_0` fires. That keeps `is_previous_shell_instance_active()` true
+/// throughout teardown so the replacing instance never races the old instance's taskbar restore.
 pub struct InstanceReplaceListener {
+    replace_event: isize,
     stop_event: isize,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -509,8 +515,15 @@ impl InstanceReplaceListener {
     where
         F: FnOnce() + Send + 'static,
     {
+        Self::start_with_event_name(INSTANCE_REPLACE_EVENT_NAME, on_replace)
+    }
+
+    fn start_with_event_name<F>(event_name: PCWSTR, on_replace: F) -> Result<Self>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let replace_raw_handle = unsafe {
-            CreateEventW(None, false, false, INSTANCE_REPLACE_EVENT_NAME).map_err(|e| {
+            CreateEventW(None, false, false, event_name).map_err(|e| {
                 ShellWin32Error::win32("CreateEventW(RuneMacShellReplaceEvent)", e)
             })?
         };
@@ -534,22 +547,22 @@ impl InstanceReplaceListener {
             .name("shell-instance-replace".to_string())
             .spawn(move || {
                 let replace_h = HANDLE(replace_raw as *mut c_void);
-                let _replace_owned = OwnedHandle::from_raw(replace_h);
                 let stop_h = HANDLE(stop_raw as *mut c_void);
                 let handles = [replace_h, stop_h];
                 let wait_res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                drop(_replace_owned);
                 if wait_res == WAIT_OBJECT_0 {
                     on_replace();
                 }
             })
             .map_err(|e| ShellWin32Error::InvalidState(format!("spawn instance replace thread: {e}")))?;
 
-        // Thread now owns `replace_guard`; `Self::drop` owns `stop_guard`.
+        // `Self::drop` owns both `replace_guard` and `stop_guard` and joins the wait thread
+        // before closing either handle.
         let _ = replace_guard.into_raw();
         let _ = stop_guard.into_raw();
 
         Ok(Self {
+            replace_event: replace_raw,
             stop_event: stop_raw,
             join_handle: Some(join_handle),
         })
@@ -558,17 +571,65 @@ impl InstanceReplaceListener {
 
 impl Drop for InstanceReplaceListener {
     fn drop(&mut self) {
-        if self.stop_event != 0 {
-            let stop_h = HANDLE(self.stop_event as *mut c_void);
-            let _stop_owned = OwnedHandle::from_raw(stop_h);
+        let stop_raw = std::mem::take(&mut self.stop_event);
+        let replace_raw = std::mem::take(&mut self.replace_event);
+        if stop_raw != 0 {
+            let stop_h = HANDLE(stop_raw as *mut c_void);
             unsafe {
                 let _ = SetEvent(stop_h);
             }
             if let Some(handle) = self.join_handle.take() {
                 let _ = handle.join();
             }
-            self.stop_event = 0;
+            let _ = OwnedHandle::from_raw(stop_h);
         }
+        if replace_raw != 0 {
+            let _ = OwnedHandle::from_raw(HANDLE(replace_raw as *mut c_void));
+        }
+    }
+}
+
+#[cfg(test)]
+mod replace_listener_tests {
+    use super::*;
+
+    #[test]
+    fn replace_event_remains_alive_after_signal_until_listener_drops() {
+        let name_wide: Vec<u16> = format!("Local\\RuneMacShellReplaceTest_{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        let pcwstr = PCWSTR(name_wide.as_ptr());
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let listener =
+            InstanceReplaceListener::start_with_event_name(pcwstr, move || {
+                let _ = tx.send(());
+            })
+            .expect("start isolated replace listener");
+
+        let is_open = || unsafe {
+            OpenEventW(EVENT_MODIFY_STATE, false, pcwstr)
+                .ok()
+                .and_then(OwnedHandle::from_raw)
+                .is_some()
+        };
+        assert!(is_open());
+
+        // Signal the listener and wait for `on_replace` to finish; the named event MUST stay open
+        // until `listener` is explicitly dropped (after ExplorerGuard/emergency_restore_all).
+        unsafe {
+            let h = OpenEventW(EVENT_MODIFY_STATE, false, pcwstr).expect("open replace event");
+            let owned = OwnedHandle::from_raw(h).expect("valid handle");
+            let _ = SetEvent(owned.0);
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("on_replace must fire");
+        assert!(
+            is_open(),
+            "replace event must remain alive through teardown until InstanceReplaceListener drops"
+        );
+
+        drop(listener);
+        assert!(!is_open(), "replace event must close once listener drops");
     }
 }
 

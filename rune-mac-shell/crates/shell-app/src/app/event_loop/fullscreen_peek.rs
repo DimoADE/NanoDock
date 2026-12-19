@@ -49,6 +49,7 @@ pub(super) struct PrimaryMenubarFsCtx<'a> {
     pub(super) now_ms: u64,
     pub(super) mb_fs_exit_delay_ms: u64,
     pub(super) wake_dwell_ms: u64,
+    pub(super) immersive_hidden: bool,
     pub(super) cursor_opt: Option<(i32, i32)>,
     pub(super) mouse_button_down: bool,
     pub(super) layout: &'a ShellWindowLayout,
@@ -138,10 +139,22 @@ fn handle_primary_menubar_fs_event(
     }
 }
 
+#[inline]
+pub(super) const fn should_suppress_menubar_edge_peek(
+    monitor_is_fullscreen: bool,
+    immersive_hidden: bool,
+) -> bool {
+    monitor_is_fullscreen || immersive_hidden
+}
+
 fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &PrimaryMenubarFsCtx<'_>) {
     let monitor = ctx.layout.monitor_bounds_px();
     let primary_scale = (ctx.layout.scale as f32).max(0.5);
     let primary_hmon = ctx.runtime.primary_monitor_id();
+    let suppress_edge_peek = should_suppress_menubar_edge_peek(
+        ctx.runtime.is_monitor_fullscreen(primary_hmon),
+        ctx.immersive_hidden,
+    );
     let has_covering_window = ctx
         .runtime
         .has_top_covering_window_on_monitor(primary_hmon);
@@ -150,7 +163,8 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
     } else {
         0.0
     };
-    let cursor_at_top_2dip = !ctx.mouse_button_down
+    let cursor_at_top_2dip = !suppress_edge_peek
+        && !ctx.mouse_button_down
         && ctx.cursor_opt.is_some_and(|pt| {
             is_cursor_at_top_wake_edge_with_right_guard(
                 pt,
@@ -161,7 +175,8 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
                 right_guard_dip,
             )
         });
-    let cursor_in_menubar = state.peeking
+    let cursor_in_menubar = !suppress_edge_peek
+        && state.peeking
         && ctx.cursor_opt.is_some_and(|(cx, cy)| {
             cx >= monitor.left
                 && cx < monitor.right
@@ -170,23 +185,32 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
         });
     let primary_popover_open = ctx.runtime.is_menubar_popover_open()
         && (primary_hmon == 0 || ctx.runtime.active_focus_monitor() == primary_hmon);
-    let (activation, hide) = tray_peek_delays(ctx.runtime);
-    let peek_dec = state.peek.update_menubar(FullscreenOverlayPeekInput {
-        now_ms: ctx.now_ms,
-        is_fullscreen: true,
-        cursor_at_top_2dip,
-        cursor_in_menubar,
-        menubar_popover_open: primary_popover_open,
-        cursor_at_bottom_4dip: false,
-        cursor_in_dock: false,
-        dock_popover_open: false,
-        dock_autohide_delay_ms: ctx.wake_dwell_ms,
-    },activation,hide);
-    if peek_dec.show_menubar_overlay == state.peeking {
+    let show = if suppress_edge_peek && !primary_popover_open {
+        state.peek.reset();
+        false
+    } else {
+        let (activation, hide) = tray_peek_delays(ctx.runtime);
+        let peek_dec = state.peek.update_menubar(
+            FullscreenOverlayPeekInput {
+                now_ms: ctx.now_ms,
+                is_fullscreen: true,
+                cursor_at_top_2dip,
+                cursor_in_menubar,
+                menubar_popover_open: primary_popover_open,
+                cursor_at_bottom_4dip: false,
+                cursor_in_dock: false,
+                dock_popover_open: false,
+                dock_autohide_delay_ms: ctx.wake_dwell_ms,
+            },
+            activation,
+            hide,
+        );
+        peek_dec.show_menubar_overlay
+    };
+    if show == state.peeking {
         return;
     }
-    state.peeking = peek_dec.show_menubar_overlay;
-    let show = state.peeking;
+    state.peeking = show;
     let mb_hwnd = ctx.runtime.menubar_hwnd();
     let mc_ui = Arc::clone(ctx.menubar_compositor);
     ctx.runtime.menubar_handle.update(move |mb_state, _| {
@@ -208,6 +232,7 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
 pub(super) struct SecondaryMenubarsFsCtx<'a> {
     pub(super) now_ms: u64,
     pub(super) modes_refreshed: bool,
+    pub(super) immersive_hidden: bool,
     pub(super) cached_primary_mode: MonitorWindowMode,
     pub(super) cached_monitor_modes: &'a BTreeMap<isize, MonitorWindowMode>,
     pub(super) mb_fs_exit_delay_ms: u64,
@@ -368,6 +393,10 @@ fn tick_secondary_menubar_fs_peek(
     let sec_mon = sec_layout.monitor_bounds_px();
     let sec_scale = (sec_layout.scale as f32).max(0.5);
     let prev_peek = sec_rt.fullscreen_peeking.load(Ordering::Acquire);
+    let suppress_edge_peek = should_suppress_menubar_edge_peek(
+        ctx.runtime.is_monitor_fullscreen(sec_rt.hmonitor),
+        ctx.immersive_hidden,
+    );
     let has_covering_window = ctx
         .runtime
         .has_top_covering_window_on_monitor(sec_rt.hmonitor);
@@ -376,7 +405,8 @@ fn tick_secondary_menubar_fs_peek(
     } else {
         0.0
     };
-    let at_top_2dip = !ctx.mouse_button_down
+    let at_top_2dip = !suppress_edge_peek
+        && !ctx.mouse_button_down
         && ctx.cursor_opt.is_some_and(|pt| {
             is_cursor_at_top_wake_edge_with_right_guard(
                 pt,
@@ -387,7 +417,8 @@ fn tick_secondary_menubar_fs_peek(
                 right_guard_dip,
             )
         });
-    let in_mb = prev_peek
+    let in_mb = !suppress_edge_peek
+        && prev_peek
         && ctx.cursor_opt.is_some_and(|(cx, cy)| {
             cx >= sec_mon.left
                 && cx < sec_mon.right
@@ -396,24 +427,37 @@ fn tick_secondary_menubar_fs_peek(
         });
     let sec_popover_open = ctx.runtime.is_menubar_popover_open()
         && ctx.runtime.active_focus_monitor() == sec_rt.hmonitor;
-    let (activation, hide) = tray_peek_delays(ctx.runtime);
-    let peek_dec = sec_rt
-        .fs_peek
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .update_menubar(FullscreenOverlayPeekInput {
-            now_ms: ctx.now_ms,
-            is_fullscreen: true,
-            cursor_at_top_2dip: at_top_2dip,
-            cursor_in_menubar: in_mb,
-            menubar_popover_open: sec_popover_open,
-            cursor_at_bottom_4dip: false,
-            cursor_in_dock: false,
-            dock_popover_open: false,
-            dock_autohide_delay_ms: ctx.wake_dwell_ms,
-        },activation,hide);
-    if peek_dec.show_menubar_overlay != prev_peek {
-        let show = peek_dec.show_menubar_overlay;
+    let show = if suppress_edge_peek && !sec_popover_open {
+        sec_rt
+            .fs_peek
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        false
+    } else {
+        let (activation, hide) = tray_peek_delays(ctx.runtime);
+        let peek_dec = sec_rt
+            .fs_peek
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_menubar(
+                FullscreenOverlayPeekInput {
+                    now_ms: ctx.now_ms,
+                    is_fullscreen: true,
+                    cursor_at_top_2dip: at_top_2dip,
+                    cursor_in_menubar: in_mb,
+                    menubar_popover_open: sec_popover_open,
+                    cursor_at_bottom_4dip: false,
+                    cursor_in_dock: false,
+                    dock_popover_open: false,
+                    dock_autohide_delay_ms: ctx.wake_dwell_ms,
+                },
+                activation,
+                hide,
+            );
+        peek_dec.show_menubar_overlay
+    };
+    if show != prev_peek {
         sec_rt.fullscreen_peeking.store(show, Ordering::Release);
         let comp_ui = Arc::clone(sec_comp);
         let sec_hwnd = sec_rt.menubar_hwnd.load(Ordering::Acquire);
@@ -433,4 +477,17 @@ fn tick_secondary_menubar_fs_peek(
         });
     }
     sec_rt.fullscreen_peeking.load(Ordering::Acquire) || at_top_2dip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_suppress_menubar_edge_peek;
+
+    #[test]
+    fn menubar_edge_peek_is_suppressed_in_fullscreen_and_immersive_only() {
+        assert!(!should_suppress_menubar_edge_peek(false, false));
+        assert!(should_suppress_menubar_edge_peek(true, false));
+        assert!(should_suppress_menubar_edge_peek(false, true));
+        assert!(should_suppress_menubar_edge_peek(true, true));
+    }
 }

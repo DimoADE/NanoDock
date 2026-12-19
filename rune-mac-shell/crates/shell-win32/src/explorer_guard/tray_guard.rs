@@ -29,8 +29,8 @@ pub(super) use super::tray_discovery::{
     is_explorer_exe_hwnd, is_tray_window_class, is_valid_explorer_tray_hwnd,
 };
 use super::workarea::{
-    HID_SHELL_WINDOWS, backup_and_enable_native_taskbar_autohide, register_hidden_hwnd,
-    restore_original_tray_state,
+    HID_SHELL_WINDOWS, backup_and_enable_native_taskbar_autohide,
+    ensure_native_taskbar_autohide_if_lost, register_hidden_hwnd, restore_original_tray_state,
 };
 
 pub(super) static WORKAREA_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -241,6 +241,7 @@ pub(super) fn hide_tray_window_async(hwnd: HWND) {
         );
         if !is_own_process_hwnd(hwnd) && IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            cloak_tray_window(hwnd);
         }
     }
 }
@@ -366,6 +367,7 @@ pub(crate) fn rehide_visible_taskbars() {
         }
     }
     if rehid_any {
+        ensure_native_taskbar_autohide_if_lost();
         schedule_tray_guard_followup();
     }
     crate::tray::promote_active_tray_proxy_zorder();
@@ -426,6 +428,7 @@ pub(super) fn verify_tracked_taskbars_hidden_fast(allow_rediscover: bool) {
             continue;
         }
         live_tracked += 1;
+        cloak_tray_window(hwnd);
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
             hide_tray_window_async(hwnd);
             log_rehide_throttled("watchdog", raw);
@@ -456,6 +459,7 @@ pub(super) fn verify_tracked_taskbars_hidden_fast(allow_rediscover: bool) {
         }
     }
     if rehid_any {
+        ensure_native_taskbar_autohide_if_lost();
         crate::tray::promote_active_tray_proxy_zorder();
     }
 }
@@ -508,6 +512,8 @@ unsafe fn tray_keep_hidden_win_event_proc_inner(event: u32, hwnd: HWND) {
     if !was_tracked {
         record_tracked_tray_hwnd(raw);
         register_hidden_hwnd(raw);
+        cloak_tray_window(target);
+    } else if event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED {
         cloak_tray_window(target);
     }
     if event != EVENT_OBJECT_LOCATIONCHANGE && event != EVENT_OBJECT_REORDER {

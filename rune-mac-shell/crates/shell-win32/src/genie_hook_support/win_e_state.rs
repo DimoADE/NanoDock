@@ -14,7 +14,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -69,7 +70,12 @@ pub(super) fn reset_win_e_key_tracking() {
 pub(super) fn query_async_win_and_other_mods() -> (bool, bool) {
     let down = |vk: u16| unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 };
     let win_down = down(VK_LWIN.0) || down(VK_RWIN.0);
-    let other_down = down(VK_CONTROL.0) || down(VK_MENU.0) || down(VK_SHIFT.0);
+    let other_down = down(VK_LCONTROL.0)
+        || down(VK_RCONTROL.0)
+        || down(VK_LMENU.0)
+        || down(VK_RMENU.0)
+        || down(VK_LSHIFT.0)
+        || down(VK_RSHIFT.0);
     (win_down, other_down)
 }
 

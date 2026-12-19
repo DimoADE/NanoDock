@@ -7,7 +7,7 @@ use crate::{Result, ShellWin32Error};
 use super::json::atomic_write_json_file;
 use serde::{Deserialize, Serialize};
 
-pub const SHELL_SETTINGS_SCHEMA_VERSION: u32 = 7;
+pub const SHELL_SETTINGS_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -315,6 +315,12 @@ impl ShellSettings {
             if self.preferences.sync_desktop && self.preferences.dock_source == 0 {
                 self.preferences.dock_source = 1;
             }
+        }
+        // Schema v8 migration: enable Win+E takeover automatically when NanoFiles is enabled so
+        // existing installations upgrading from the legacy `intercept_win_e = false` default
+        // receive out-of-the-box Win+E interception without manual toggling in Settings.
+        if self.schema_version < 8 && self.preferences.files.enabled {
+            self.preferences.files.intercept_win_e = true;
         }
         let mut names = std::collections::HashSet::new();
         self.excluded_processes.retain_mut(|name| {

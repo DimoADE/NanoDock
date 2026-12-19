@@ -162,6 +162,9 @@ impl ShellRuntime {
 
     /// Edge peeks are overlays and never change the underlying reservation.
     pub(crate) fn tray_hidden_on_monitor(&self, monitor: isize) -> bool {
+        if self.is_monitor_fullscreen(monitor) {
+            return true;
+        }
         let visibility = self
             .settings_store
             .lock()

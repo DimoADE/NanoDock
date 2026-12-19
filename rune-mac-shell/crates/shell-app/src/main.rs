@@ -276,7 +276,7 @@ fn main() {
         },
     );
 
-    teardown::stop_bootstrap_and_teardown_hosts(hosts);
+    let replace_listener = teardown::stop_bootstrap_and_teardown_hosts(hosts);
     drop(_explorer_guard);
 
     // Unconditionally sweep the emergency restore registry on live exit so taskbar, desktop icons,
@@ -284,8 +284,15 @@ fn main() {
     if !is_headless {
         emergency_restore_all();
     }
+    // Release `Local\RuneMacShellReplaceEvent` strictly AFTER all Explorer/taskbar restoration
+    // completes so a newly launched replacing instance never collides with our exit restore.
+    drop(replace_listener);
 
     if let Err(err) = run_result {
+        shell_win32::log_warn(format!(
+            "shell-app pid={} runtime exited with error: {err}",
+            std::process::id()
+        ));
         eprintln!("[shell-app] runtime exited with error: {err}");
         std::process::exit(1);
     }

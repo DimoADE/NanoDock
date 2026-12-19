@@ -12,8 +12,8 @@ use shell_compositor::{
 use shell_win32::{
     ComGuard, DEFAULT_SPOTLIGHT_SCAN_DELAY_MS, DockSnapshot, GenieMinimizeHook,
     GlobalHotkeyListener, HotkeySpec, InstanceReplaceListener, TrayTracker,
-    WindowFlashEvent, WindowLifecycleEvent, WindowTracker, cycle_foreground_app_windows, log_info,
-    log_warn, prune_dead_app_hidden_hwnds, query_recycle_bin_async,
+    WindowFlashEvent, WindowLifecycleEvent, WindowTracker, cycle_foreground_app_windows, log_warn,
+    prune_dead_app_hidden_hwnds, query_recycle_bin_async,
     take_pending_genie_recapture_hwnd,
 };
 
@@ -162,8 +162,8 @@ fn start_desktop_widgets_service(ctx: &BootstrapContext, services_arc: &Arc<Mute
     }
     let settings = crate::settings_window::start_hotkey(&ctx.rt_boot);
     let widget_dev = crate::widgets::start_widget_dev_hotkey(Arc::clone(&ctx.rt_boot), Arc::clone(&ctx.widgets_boot));
-    let shortcuts = crate::shortcuts::bootstrap_shortcuts(&ctx.rt_boot, &ctx.pop_boot, &ctx.sp_boot, &ctx.spotlight_hotkey.label);
     let folder_handler = LiveServices::start_folder_handler(&ctx.rt_boot);
+    let shortcuts = crate::shortcuts::bootstrap_shortcuts(&ctx.rt_boot, &ctx.pop_boot, &ctx.sp_boot, &ctx.spotlight_hotkey.label);
     crate::archive_window::start_live_ipc_server(&ctx.rt_boot);
     if let Ok(mut svc) = services_arc.lock() {
         svc.folder_handler = folder_handler;
@@ -178,7 +178,10 @@ fn start_replace_and_primary_hotkeys(ctx: &BootstrapContext, services_arc: &Arc<
     if ctx.benchmark_startup_ms.is_none() && !ctx.stop_boot.load(Ordering::Acquire) {
         let rt_replace = Arc::clone(&ctx.rt_boot);
         match InstanceReplaceListener::start(move || {
-            log_info("received replace signal; exiting gracefully");
+            log_warn(format!(
+                "pid={} received replace signal (Local\\RuneMacShellReplaceEvent); exiting gracefully",
+                std::process::id()
+            ));
             rt_replace.quit_shell();
         }) {
             Ok(listener) => {

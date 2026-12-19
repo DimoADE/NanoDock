@@ -376,7 +376,7 @@ impl Default for NanoFilesPreferences {
             default_terminal: 0,
             intercept_dock_finder: true,
             intercept_radial_explorer: true,
-            intercept_win_e: false,
+            intercept_win_e: true,
             default_file_manager: false,
             intercept_external_folders: false,
             intercept_reveal: false,

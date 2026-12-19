@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::dock_store::{
     PinStore, SHELL_SETTINGS_SCHEMA_VERSION, decode_settings_json, encode_pins_json,
+    encode_settings_json,
 };
 use crate::window_tracker::{
     PinnedShortcut, RunningWindowInfo, merge_pinned_and_running,
@@ -365,5 +366,6 @@ fn settings_schema_v7_migrates_legacy_source_and_sync_desktop() {
     let decoded = decode_settings_json(legacy_json).expect("decode legacy v6");
     assert_eq!(decoded.preferences.source, 1);
     assert_eq!(decoded.preferences.dock_source, 1);
-    assert_eq!(SHELL_SETTINGS_SCHEMA_VERSION, 7);
+    let reparsed = decode_settings_json(&encode_settings_json(&decoded)).expect("reparse");
+    assert_eq!(reparsed.schema_version, SHELL_SETTINGS_SCHEMA_VERSION);
 }

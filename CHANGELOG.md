@@ -4,6 +4,56 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.2.3] - 2026-12-19
+
+# NanoDock v0.2.3 发布公告
+
+## 重点修复与体验优化
+
+- **彻底修复全屏应用与全屏游戏边缘误触弹出回桌面问题**：
+  - 在全屏应用或全屏游戏运行时（涵盖独占全屏 `QUNS_RUNNING_D3D_FULL_SCREEN`、全屏/视频状态 `QUNS_BUSY` 及无边框全屏），全面屏蔽鼠标移至屏幕顶部/底部/侧边边缘自动唤出托盘、Dock、跨屏 Dock 召唤与底部 Home Indicator，避免拉起 `HWND_TOPMOST` 覆层导致游戏被迫退出全屏或切回桌面。
+  - 修复热角检测在沉浸全屏模式下未同步抑制的问题，防止全屏游戏时误触屏幕角落（如“显示桌面”热角）直接跳转回桌面。
+  - 修复托盘设置为“始终显示”时进入全屏未自动隐藏顶部托盘的问题；非全屏最大化窗口下的顶部/底部边缘唤出以及通过快捷键主动打开的菜单仍保持正常可用。
+- **修复自动更新与覆盖安装期间的进程交接问题**：
+  - 修复内置更新器启动安装程序后未真正触发退出（误调 `fast_exit` 钩子注册而非 `quit_shell`）的问题，现在更新前会立即优雅退出并恢复原生任务栏，避免旧进程滞留导致安装中途被迫关闭后又重新拉起。
+  - 延迟 `Local\RuneMacShellReplaceEvent` 释放至 `ExplorerGuard` 卸载与原生任务栏/桌面恢复完全结束后，并延长覆盖安装脚本（`NanoDock.iss`）与新实例替换启动等待上限（8 秒 / 3 秒），彻底消除新旧实例交接竞态。
+  - 增强 Release 模式异常退出与 panic 日志记录，发生异常退出、收到 `WM_CLOSE` 或实例替换信号时自动记录诊断信息至 `%TEMP%\rune-mac-shell.log`，便于快速定位问题。
+- **悬浮开始菜单与系统接管打磨**：
+  - 悬浮开始菜单底栏支持展示当前 Windows 用户的真实账户头像，并新增外部点击自动关闭守卫与焦点失焦稳定处理。
+  - 持续加固 `Win` 键 / `Win+E` 接管状态机、原生任务栏隐藏守护及工作区退出恢复逻辑。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.2.3-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.2.3-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.2.3 Release Notes
+
+## Key Fixes & Improvements
+
+- **Prevented Fullscreen Apps & Games from Ejecting to Desktop on Edge Hover**:
+  - Suppressed mouse-edge reveal of the MenuBar, Dock, cross-monitor Dock summon, and bottom Home Indicator across all fullscreen monitors and immersive states (including `QUNS_RUNNING_D3D_FULL_SCREEN`, `QUNS_BUSY`, and borderless fullscreen), preventing `HWND_TOPMOST` overlay popups from kicking exclusive or flip-model fullscreen games back to the desktop.
+  - Synchronized Hot Corner suppression with immersive fullscreen detection so corner gestures (such as Show Desktop) cannot accidentally minimize or interrupt fullscreen gameplay.
+  - Fixed MenuBar failing to hide during fullscreen when MenuBar visibility is set to Always Show, while preserving normal edge-peek over non-fullscreen maximized windows and explicit keyboard shortcut triggers.
+- **Hardened In-App Updater & Upgrade Process Handoff**:
+  - Fixed a bug in the built-in updater where `rune::fast_exit(...)` only registered the exit hook instead of quitting the running shell (`rt.quit_shell()`), which could leave the previous instance alive until interrupted mid-upgrade.
+  - Deferred releasing `Local\RuneMacShellReplaceEvent` until `ExplorerGuard` teardown and emergency taskbar/workarea restoration complete, and extended graceful shutdown timeouts in `NanoDock.iss` (3s → 8s) and replacement startup (1.5s → 3s) to eliminate instance handoff races.
+  - Added release-mode diagnostic `WARN` logging to `%TEMP%\rune-mac-shell.log` for panics, unexpected `WM_CLOSE`, runtime errors, and instance replacement exits.
+- **Floating Start Menu & Shell Takeover Polish**:
+  - Added real Windows user account avatar loading in the Floating Start Menu footer, along with an outside-click dismiss guard and hardened focus-loss dismissal.
+  - Further hardened `Win`-key / `Win+E` interception state machines, native taskbar keep-hidden guards, and workarea restoration on exit.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.2.3-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.2.3-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.2.2] - 2026-12-19
 
 # NanoDock v0.2.2 发布公告

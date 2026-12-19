@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use rune::WindowHandle;
 use shell_compositor::{
     BackdropRegion, BackdropStyle, FocusDismissSubclass, HostBackdropController,
-    MenuSurfaceSubclass, MonitorBoundsPx, POPOVER_ANCHOR_GAP_DIP, POPOVER_EDGE_MARGIN_DIP, RectPx,
-    RepositionGuard, acquire_overlay_foreground_focus, configure_spotlight_window,
+    MenuSurfaceSubclass, MonitorBoundsPx, OutsideClickDismissGuard, OutsideClickDismissOptions,
+    POPOVER_ANCHOR_GAP_DIP, POPOVER_EDGE_MARGIN_DIP, PopoverDismissTarget, RectPx, RepositionGuard,
+    acquire_overlay_foreground_focus, configure_spotlight_window,
     expand_card_rect_with_shadow_margin_px, get_hwnd_dpi_scale, get_window_rect_px,
     hide_overlay_window, notify_window_geometry_sync, position_overlay_window_cloaked,
     position_overlay_window_hidden, reposition_window_px_atomic,
@@ -116,6 +117,27 @@ fn launcher_rects(
     )
 }
 
+/// Computes the exact interior [`PopoverDismissTarget`] for `OutsideClickDismissGuard`:
+/// - In floating Nano Start Menu mode, protects strictly the visible card bounds (excluding the
+///   20 DIP transparent shadow margin) so clicking blank desktop, Wallpaper Engine, Desktop
+///   Widgets (`WS_EX_NOACTIVATE`), Dock, MenuBar, shadow margin, or another display dismisses it.
+/// - In fullscreen Launchpad mode, protects the active monitor bounds so clicks on secondary
+///   displays dismiss Launchpad while in-monitor blank clicks stay handled by Launchpad itself.
+pub(super) fn compute_apps_launcher_dismiss_target(
+    monitor: MonitorMetrics,
+    dock_pill_height_dip: f32,
+    fullscreen: bool,
+) -> PopoverDismissTarget {
+    let protected_rect = if fullscreen {
+        let (x, y) = monitor.origin_phys;
+        let (w, h) = monitor.size_phys;
+        RectPx::new(x, y, x + w, y + h)
+    } else {
+        compute_apps_launcher_card_rect_px(monitor, dock_pill_height_dip)
+    };
+    PopoverDismissTarget::from_rects(protected_rect, None)
+}
+
 #[test]
 fn classic_covers_negative_origin_monitor_and_floating_keeps_shadow_margin() {
     let mon = MonitorMetrics::from_raw(-2560, -120, 0, 1320, 144);
@@ -199,6 +221,7 @@ impl AppsLauncherController {
         match FocusDismissSubclass::install(hwnd, on_focus_lost) {
             Ok(sub) => {
                 sub.set_enabled(false);
+                sub.set_suppress_tasklist(true);
                 self.focus_subclass = Some(sub);
             }
             Err(err) => eprintln!("[shell-app] AppsLauncher FocusDismissSubclass failed: {err}"),
@@ -234,6 +257,7 @@ impl AppsLauncherController {
     pub fn on_hwnd_released(&mut self, runtime: &ShellRuntime) {
         let _stage = enter_ui_stage(UiStage::WindowLifecycle);
         let old_hwnd = self.hwnd;
+        self.disarm_outside_click_dismiss_guard();
         if let Some(sub) = self.focus_subclass.as_ref() {
             sub.set_enabled(false);
         }
@@ -447,7 +471,64 @@ impl AppsLauncherController {
         self.set_open_state(true);
     }
 
+    /// Arms or updates `OutsideClickDismissGuard` (raw mouse input only; `dismiss_on_escape: false`
+    /// so `AppsLauncher`'s own hierarchical Escape handler stays intact) so clicking empty desktop,
+    /// Wallpaper Engine, Desktop Widgets, Dock, MenuBar, or transparent shadow margins closes the
+    /// Nano Start Menu immediately even when no other window steals Win32 focus.
+    pub(super) fn arm_outside_click_dismiss_guard(&mut self, runtime: &Arc<ShellRuntime>) {
+        if runtime.is_headless {
+            return;
+        }
+        let Some(self_weak) = self.self_weak.clone() else {
+            return;
+        };
+        let mon = self.resolved_monitor(runtime);
+        let pill_h = runtime.current_dock_pill_height_dip();
+        let target = compute_apps_launcher_dismiss_target(mon, pill_h, self.fullscreen);
+        self.dismiss_generation = self.dismiss_generation.wrapping_add(1);
+        let expected_gen = self.dismiss_generation;
+        let rt_clone = Arc::clone(runtime);
+        let on_dismiss = Arc::new(move || {
+            let weak_ui = self_weak.clone();
+            let rt_ui = Arc::clone(&rt_clone);
+            rt_clone.update_apps_launcher(move |state| {
+                let screenshot_active = !rt_ui.is_headless
+                    && (rt_ui.is_screenshot_yield_active()
+                        || shell_win32::query_active_screenshot_overlay(&rt_ui.own_hwnds_vec())
+                            .active);
+                if let Some(ctrl_arc) = weak_ui.upgrade()
+                    && let Ok(mut ctrl) = ctrl_arc.lock()
+                    && ctrl.is_open
+                    && ctrl.dismiss_generation == expected_gen
+                {
+                    if screenshot_active {
+                        ctrl.arm_outside_click_dismiss_guard(&rt_ui);
+                        return;
+                    }
+                    ctrl.close_with_state(state, &rt_ui);
+                }
+            });
+        });
+        let options = OutsideClickDismissOptions {
+            dismiss_on_escape: false,
+            initially_paused: false,
+            on_alt_changed: None,
+        };
+        match OutsideClickDismissGuard::start_with_callbacks(target, options, on_dismiss) {
+            Ok(guard) => self.dismiss_guard = Some(guard),
+            Err(err) => {
+                eprintln!("[shell-app] AppsLauncher OutsideClickDismissGuard failed: {err}");
+            }
+        }
+    }
+
+    pub(super) fn disarm_outside_click_dismiss_guard(&mut self) {
+        self.dismiss_generation = self.dismiss_generation.wrapping_add(1);
+        self.dismiss_guard = None;
+    }
+
     pub(super) fn hide_and_release_native(&mut self, runtime: &ShellRuntime) {
+        self.disarm_outside_click_dismiss_guard();
         self.pending_reveal_focus = false;
         self.closing_anim = false;
         if let Some(capture) = self.capture.as_mut() {
@@ -507,7 +588,15 @@ impl AppsLauncherController {
             return;
         }
         let mon = self.resolved_monitor(runtime);
-        self.update_backdrop_for_monitor(mon, runtime.current_dock_pill_height_dip());
+        let pill_h = runtime.current_dock_pill_height_dip();
+        self.update_backdrop_for_monitor(mon, pill_h);
+        if let Some(guard) = self.dismiss_guard.as_ref() {
+            guard.update_target(compute_apps_launcher_dismiss_target(
+                mon,
+                pill_h,
+                self.fullscreen,
+            ));
+        }
     }
 
     pub fn set_allow_screenshots(&mut self, allow: bool, runtime: Option<&ShellRuntime>) {
@@ -523,4 +612,55 @@ impl AppsLauncherController {
             self.update_backdrop_for_monitor(mon, rt.current_dock_pill_height_dip());
         }
     }
+}
+
+struct CachedUserAvatar {
+    path: Option<std::path::PathBuf>,
+    modified: Option<std::time::SystemTime>,
+    pixels: Option<rune::Pixels>,
+}
+
+/// Loads the Windows display name and cached circular account avatar for the Nano Start Menu
+/// footer. Returns `None` for the avatar when no real Windows user picture is available so the
+/// UI cleanly omits the avatar circle instead of showing a fake placeholder.
+pub(super) fn load_start_menu_user_profile(
+    is_classic: bool,
+    is_headless: bool,
+) -> (String, Option<rune::Pixels>) {
+    if is_classic {
+        return (String::new(), None);
+    }
+    let name = shell_win32::current_windows_user_display_name();
+    if is_headless {
+        return (name, None);
+    }
+    (name, cached_windows_user_avatar())
+}
+
+fn cached_windows_user_avatar() -> Option<rune::Pixels> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedUserAvatar>>> =
+        std::sync::OnceLock::new();
+    let path = shell_win32::current_windows_user_avatar_path();
+    let modified = path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    let cell = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.as_ref()
+        && entry.path == path
+        && entry.modified == modified
+    {
+        return entry.pixels.clone();
+    }
+    let pixels = path
+        .as_deref()
+        .and_then(shell_win32::load_windows_user_avatar_rgba_from_path)
+        .map(|(w, h, rgba)| rune::Pixels::from_rgba(w, h, rgba));
+    *guard = Some(CachedUserAvatar {
+        path,
+        modified,
+        pixels: pixels.clone(),
+    });
+    pixels
 }

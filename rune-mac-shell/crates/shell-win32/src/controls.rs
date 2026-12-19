@@ -50,6 +50,13 @@ use crate::{Result, ShellWin32Error, utf16_slice_to_string};
 
 #[path = "controls_shell_actions.rs"]
 mod shell_actions;
+#[path = "controls_user_avatar.rs"]
+mod user_avatar;
+
+pub use user_avatar::{
+    current_windows_user_avatar_path, current_windows_user_avatar_rgba,
+    load_windows_user_avatar_rgba_from_path,
+};
 
 #[cfg(test)]
 use shell_actions::{extract_process_id_and_close, should_use_parent_working_dir};

@@ -967,7 +967,7 @@ fn v4_dock_values_survive_migration_and_round_trip() {
 #[test]
 fn dock_preferences_ignore_legacy_recents_and_validate_preview_and_indicator() {
     let settings = decode_settings_json(
-        r#"{"schema_version":7,"show_recents":true,"dock_separate_minimized":true,"dock_preview_size":42,
+        r#"{"schema_version":8,"show_recents":true,"dock_separate_minimized":true,"dock_preview_size":42,
             "dock_preview_fullscreen":true,"indicator_length":8,"indicator_thickness":100}"#,
     ).unwrap();
     assert!(!settings.show_recents);
@@ -1114,7 +1114,7 @@ fn legacy_settings_json_without_files_field_deserializes_with_safe_defaults() {
     assert_eq!(files.default_terminal, 0);
     assert!(files.intercept_dock_finder);
     assert!(files.intercept_radial_explorer);
-    assert!(!files.intercept_win_e, "intercept_win_e must default to false");
+    assert!(files.intercept_win_e, "intercept_win_e must default to true");
     assert!(files.index_for_spotlight);
     assert!(files.custom_bookmarks.is_empty());
     assert_eq!(files.new_file_templates, default_new_file_templates());
@@ -1381,4 +1381,19 @@ fn nanofiles_preferences_sidebar_groups_and_flags_compat_and_normalize() {
     let roundtrip =
         decode_settings_json(&encode_settings_json(&settings)).expect("roundtrip sidebar prefs");
     assert_eq!(roundtrip.preferences.files, prefs);
+}
+
+#[test]
+fn schema_v8_migrates_legacy_win_e_takeover_and_preserves_explicit_v8_opt_out() {
+    let legacy_v7 = r#"{"schema_version":7,"preferences":{"files":{"enabled":true,"intercept_win_e":false}}}"#;
+    let migrated = decode_settings_json(legacy_v7).expect("decode v7 settings");
+    assert!(migrated.preferences.files.intercept_win_e);
+
+    let legacy_disabled = r#"{"schema_version":7,"preferences":{"files":{"enabled":false,"intercept_win_e":false}}}"#;
+    let kept_off = decode_settings_json(legacy_disabled).expect("decode v7 disabled files");
+    assert!(!kept_off.preferences.files.intercept_win_e);
+
+    let explicit_v8_off = r#"{"schema_version":8,"preferences":{"files":{"enabled":true,"intercept_win_e":false}}}"#;
+    let opted_out = decode_settings_json(explicit_v8_off).expect("decode v8 opt-out");
+    assert!(!opted_out.preferences.files.intercept_win_e);
 }

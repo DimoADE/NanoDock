@@ -386,3 +386,40 @@ fn closing_apps_launcher_retains_priority_gpu_icon_handles_for_zero_upload_reope
     assert!(map.contains_key("app-95"));
     assert!(!map.contains_key("app-96"));
 }
+
+#[test]
+fn start_menu_dismiss_target_protects_card_and_dismisses_shadow_margin_and_desktop() {
+    use shell_compositor::should_dismiss_outside_click_any_rect;
+
+    let mon = MonitorMetrics::from_raw(0, 0, 1920, 1080, 96);
+    let card = super::window::compute_apps_launcher_card_rect_px(mon, 64.0);
+    let floating_target = super::window::compute_apps_launcher_dismiss_target(mon, 64.0, false);
+    assert_eq!(floating_target.popover_hwnd, 0);
+    let (rects, triggers) = floating_target.resolve_all_physical_rects();
+    assert_eq!(rects, vec![card]);
+    assert!(triggers.is_empty());
+
+    // Inside Start Menu card -> keep open.
+    assert!(!should_dismiss_outside_click_any_rect(
+        card.left + card.width() / 2,
+        card.top + card.height() / 2,
+        &rects,
+        &triggers,
+    ));
+    // Transparent 20 DIP shadow margin directly outside card -> dismiss immediately.
+    assert!(should_dismiss_outside_click_any_rect(
+        card.left - 8,
+        card.top + card.height() / 2,
+        &rects,
+        &triggers,
+    ));
+    // Blank desktop / Wallpaper Engine / Desktop Widgets / Dock -> dismiss immediately.
+    assert!(should_dismiss_outside_click_any_rect(40, 40, &rects, &triggers));
+    assert!(should_dismiss_outside_click_any_rect(960, 1060, &rects, &triggers));
+
+    // Fullscreen Launchpad protects its active monitor and dismisses clicks on other displays.
+    let fs_target = super::window::compute_apps_launcher_dismiss_target(mon, 64.0, true);
+    let (fs_rects, fs_triggers) = fs_target.resolve_all_physical_rects();
+    assert!(!should_dismiss_outside_click_any_rect(960, 540, &fs_rects, &fs_triggers));
+    assert!(should_dismiss_outside_click_any_rect(2200, 540, &fs_rects, &fs_triggers));
+}

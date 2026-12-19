@@ -2,11 +2,11 @@
 ; Built via packaging/windows/build-release.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.2"
+  #define MyAppVersion "0.2.3"
 #endif
 
 #ifndef MyAppVersionLabel
-  #define MyAppVersionLabel "v0.2.2"
+  #define MyAppVersionLabel "v0.2.3"
 #endif
 
 #ifndef MyStageDir
@@ -302,7 +302,7 @@ begin
   CloseHandle(EvtHandle);
 
   WaitMs := 0;
-  while WaitMs < 3000 do
+  while WaitMs < 8000 do
   begin
     Sleep(100);
     WaitMs := WaitMs + 100;

@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rune::WindowHandle;
-use shell_compositor::{FocusDismissSubclass, HostBackdropController, MenuSurfaceSubclass};
+use shell_compositor::{FocusDismissSubclass, HostBackdropController, MenuSurfaceSubclass, OutsideClickDismissGuard};
 use shell_ui::{
     AppsLauncherCategory, AppsLauncherItem, AppsLauncherState, GlobalSurfaceStyle,
     POPOVER_SHADOW_MARGIN_DIP, UiLocale,
@@ -49,6 +49,8 @@ pub struct AppsLauncherController {
     pub(super) surface_style: GlobalSurfaceStyle,
     pub(super) allow_screenshots: bool,
     pub(super) focus_subclass: Option<FocusDismissSubclass>,
+    pub(super) dismiss_guard: Option<OutsideClickDismissGuard>,
+    pub(super) dismiss_generation: u64,
     pub(super) is_open: bool,
     pub(super) closing_anim: bool,
     pub(super) is_open_flag: Arc<AtomicBool>,
@@ -83,6 +85,8 @@ impl AppsLauncherController {
             surface_style: GlobalSurfaceStyle::default(),
             allow_screenshots: true,
             focus_subclass: None,
+            dismiss_guard: None,
+            dismiss_generation: 0,
             is_open: false,
             closing_anim: false,
             is_open_flag: Arc::new(AtomicBool::new(false)),
@@ -375,11 +379,8 @@ impl AppsLauncherController {
             None => (None, Some((built_tiles, edit_handler))),
         };
         let is_classic = classic_state.is_some();
-        let user_name = if is_classic {
-            String::new()
-        } else {
-            shell_win32::current_windows_user_display_name()
-        };
+        let (user_name, user_avatar) =
+            super::window::load_start_menu_user_profile(is_classic, is_headless);
         let apply_state = move |state: &mut AppsLauncherState| {
             state.hide_labels = preferences.hide_labels;
             state.icon_tiles = icon_tiles;
@@ -393,6 +394,7 @@ impl AppsLauncherController {
             state.set_locale(locale);
             if !is_headless {
                 state.dark = dark;
+                state.user_avatar = user_avatar;
             }
             state.set_motion_config(cfg);
             state.set_reduce_motion(rm);
@@ -429,6 +431,7 @@ impl AppsLauncherController {
         } else {
             self.show_or_request_open(runtime);
         }
+        self.arm_outside_click_dismiss_guard(runtime);
         runtime.set_apps_launcher_open(true);
         runtime.icon_store.prioritize_launcher_icon_lru(&priority_ids);
         if waiting_for_initial_scan {
@@ -906,6 +909,7 @@ impl AppsLauncherController {
         runtime: &ShellRuntime,
     ) {
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
+        self.disarm_outside_click_dismiss_guard();
         self.set_open_state(false);
         self.closing_anim = false;
         runtime.set_apps_launcher_open(false);
@@ -937,6 +941,7 @@ impl AppsLauncherController {
             return;
         }
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
+        self.disarm_outside_click_dismiss_guard();
         self.set_open_state(false);
         runtime.set_apps_launcher_open(false);
         self.query_gen.fetch_add(1, Ordering::AcqRel);
@@ -960,6 +965,7 @@ impl AppsLauncherController {
 
     pub fn close(&mut self, runtime: &ShellRuntime) {
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
+        self.disarm_outside_click_dismiss_guard();
         let was_open = self.is_open || self.pending_open || self.hwnd != 0;
         self.set_open_state(false);
         self.query_gen.fetch_add(1, Ordering::AcqRel);

@@ -304,7 +304,7 @@ mod tests {
                 && matches!(c, Control::ShortcutBinding(sc) if sc.chord == "Alt+E")
         }));
         assert!(data.pages[20].iter().any(|(l, c)| {
-            *l == Label::FilesInterceptWinE && matches!(c, Control::Switch(false))
+            *l == Label::FilesInterceptWinE && matches!(c, Control::Switch(true))
         }));
 
         // Persist view, sort, toggles, and terminal changes & verify live sync callback fires.
@@ -365,7 +365,7 @@ mod tests {
         assert!(runtime.files_preferences().custom_bookmarks.is_empty());
 
         let defaults = runtime.files_preferences();
-        assert!(defaults.open_in_new_tab && defaults.shift_bypass);
+        assert!(defaults.open_in_new_tab && defaults.shift_bypass && defaults.intercept_win_e);
         assert!(!defaults.default_file_manager && !defaults.intercept_external_folders);
         assert!(!defaults.intercept_reveal);
         for label in [
@@ -381,7 +381,9 @@ mod tests {
         assert!(enabled.intercept_external_folders && enabled.intercept_reveal);
         runtime.change_preference(Change::Command(Label::FilesRestoreExplorer)).unwrap();
         let restored = ShellSettingsStore::load_or_default_at(cleanup[1].clone());
-        assert_eq!(restored.settings().preferences.files, defaults);
+        let mut expected_restored = defaults;
+        expected_restored.intercept_win_e = false;
+        assert_eq!(restored.settings().preferences.files, expected_restored);
 
         // New menu templates: verify section, add preset, remove by formatted entry, reset defaults.
         let before_tpls = runtime.files_preferences().new_file_templates.len();

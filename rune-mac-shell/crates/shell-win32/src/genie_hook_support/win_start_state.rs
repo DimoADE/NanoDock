@@ -82,6 +82,17 @@ pub(super) fn is_win_vk(vk_code: u32) -> bool {
     vk_code == u32::from(VK_LWIN.0) || vk_code == u32::from(VK_RWIN.0)
 }
 
+/// Returns `true` for non-chord sentinel / IME virtual keys (`0x00`, `VK_PROCESSKEY = 0xE5`,
+/// `VK_PACKET = 0xE7`, `VK_MASKED_START_SUPPRESS = 0xE8`, `0xFF`) that must never cause a held
+/// `Win` press to replay `[Win DOWN, K DOWN]` and leak a native Start Menu open on `Win UP`.
+#[inline]
+pub(super) fn is_ignored_non_chord_vk(vk_code: u32) -> bool {
+    matches!(
+        vk_code,
+        0x00 | 0xE5 | 0xE7 | 0xFF
+    ) || vk_code == u32::from(VK_MASKED_START_SUPPRESS)
+}
+
 /// Evaluates a raw non-injected `WH_KEYBOARD_LL` event under deferred-`Win`-down interception.
 pub(super) fn evaluate_solo_win_event(
     msg: u32,
@@ -90,7 +101,7 @@ pub(super) fn evaluate_solo_win_event(
     async_other_mods_down: bool,
     timestamp: u32,
 ) -> SoloWinAction {
-    if vk_code == u32::from(VK_MASKED_START_SUPPRESS) {
+    if is_ignored_non_chord_vk(vk_code) {
         return SoloWinAction::PassThrough;
     }
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -354,5 +365,28 @@ mod tests {
             evaluate_solo_win_event(WM_KEYUP, rwin, false, false, 5000 + SOLO_WIN_MAX_HOLD_MS + 1),
             SoloWinAction::Suppress
         );
+    }
+
+    #[test]
+    fn ime_and_sentinel_vks_never_replay_win_or_leak_native_start_menu() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_solo_win_tracking();
+        let lwin = u32::from(VK_LWIN.0);
+
+        for ignored_vk in [0x00, 0xE5, 0xE7, u32::from(VK_MASKED_START_SUPPRESS), 0xFF] {
+            assert_eq!(
+                evaluate_solo_win_event(WM_KEYDOWN, lwin, false, false, 7000),
+                SoloWinAction::Suppress
+            );
+            assert_eq!(
+                evaluate_solo_win_event(WM_KEYDOWN, ignored_vk, false, false, 7020),
+                SoloWinAction::PassThrough
+            );
+            assert!(is_win_held_back());
+            assert_eq!(
+                evaluate_solo_win_event(WM_KEYUP, lwin, false, false, 7050),
+                SoloWinAction::TriggerAndSuppress
+            );
+        }
     }
 }

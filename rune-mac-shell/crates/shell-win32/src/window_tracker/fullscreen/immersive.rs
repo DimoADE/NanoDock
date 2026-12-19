@@ -3,7 +3,10 @@
 use std::mem::size_of;
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+use windows::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE,
+    SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, GetClipCursor, GetCursorInfo, GetForegroundWindow,
     GetSystemMetrics, GetWindowRect, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -71,10 +74,17 @@ pub fn is_clip_rect_confined_to_window(
     }
 }
 
+/// Returns `true` when Windows reports an active fullscreen game or fullscreen application
+/// (`QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_BUSY`).
+#[inline]
+pub(crate) fn is_fullscreen_notification_state(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY)
+}
+
 /// Samples OS immersive state (`SHQueryUserNotificationState`, `GetCursorInfo`, `GetClipCursor`).
 pub fn query_immersive_hide_snapshot(own_hwnds: &[isize]) -> ImmersiveHideInput {
     let is_d3d_fullscreen = unsafe { SHQueryUserNotificationState() }
-        .is_ok_and(|quns| quns == QUNS_RUNNING_D3D_FULL_SCREEN);
+        .is_ok_and(is_fullscreen_notification_state);
 
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
@@ -121,5 +131,19 @@ pub fn query_immersive_hide_snapshot(own_hwnds: &[isize]) -> ImmersiveHideInput 
         is_d3d_fullscreen,
         cursor_showing,
         cursor_clipped_to_game,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_PRESENTATION_MODE};
+
+    #[test]
+    fn fullscreen_notification_state_covers_d3d_exclusive_and_quns_busy() {
+        assert!(is_fullscreen_notification_state(QUNS_RUNNING_D3D_FULL_SCREEN));
+        assert!(is_fullscreen_notification_state(QUNS_BUSY));
+        assert!(!is_fullscreen_notification_state(QUNS_ACCEPTS_NOTIFICATIONS));
+        assert!(!is_fullscreen_notification_state(QUNS_PRESENTATION_MODE));
     }
 }

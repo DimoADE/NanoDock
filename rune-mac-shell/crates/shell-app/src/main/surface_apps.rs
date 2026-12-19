@@ -82,6 +82,10 @@ struct InitialDockPrep {
 /// or `Alt+F4`), then quits the multi-window Rune loop so `.windowless()` helper hosts
 /// (`keep_running = true`) never keep the process alive headless.
 fn on_primary_shell_window_close<S>(_state: &mut S, tx: &mut rune::Tx) {
+    shell_win32::log_warn(format!(
+        "primary shell surface received WM_CLOSE (pid={}); restoring Explorer and quitting",
+        std::process::id()
+    ));
     emergency_restore_all();
     tx.quit();
 }

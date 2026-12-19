@@ -883,7 +883,7 @@ mod component_selection_tests {
     #[test]
     fn component_selection_nanofiles_enables_win_e_takeover_and_disables_cleanly() {
         let mut cfg = ShellSettings::default();
-        assert!(!cfg.preferences.files.intercept_win_e);
+        assert!(cfg.preferences.files.intercept_win_e);
 
         apply_component_selection_to_settings(&mut cfg, OnboardingSelection::all_enabled());
         assert!(cfg.preferences.onboarding_completed);

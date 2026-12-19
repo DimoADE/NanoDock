@@ -81,6 +81,9 @@ impl ExplorerGuard {
         HOOKS_INSTALLED.call_once(|| {
             let prev_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |panic_info| {
+                let thread = std::thread::current();
+                let tname = thread.name().unwrap_or("<unnamed>");
+                crate::logger::log_warn(format!("PANIC on thread `{tname}`: {panic_info}"));
                 emergency_restore_all();
                 prev_hook(panic_info);
             }));

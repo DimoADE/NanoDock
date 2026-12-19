@@ -58,6 +58,7 @@ pub(super) struct DockAutohideTickCtx<'a> {
     pub(super) dock_horiz_speed_dip_per_sec: f32,
     pub(super) dock_vert_speed_dip_per_sec: f32,
     pub(super) user_auto_hide: bool,
+    pub(super) immersive_hidden: bool,
     pub(super) cached_dock_fs: bool,
     pub(super) cached_dock_mode: MonitorWindowMode,
     pub(super) cached_should_dodge: bool,
@@ -308,68 +309,35 @@ fn tick_dock_fullscreen_peek(
     probe: &DockEdgeProbe,
 ) -> bool {
     if ctx.cached_dock_fs && !state.fs_machine.is_transitioning() {
-        let at_bottom_4dip = ctx.cursor_opt.is_some_and(|pt| {
-            if probe.edge != shell_win32::DockEdge::Bottom {
-                return probe.at_side(pt, (probe.dock_scale * 4.0).round() as i32);
-            }
-            crate::state::is_cursor_at_bottom_wake_edge(
-                pt,
-                probe.dock_monitor.left,
-                probe.dock_monitor.right,
-                probe.dock_monitor.bottom,
-                probe.dock_scale,
-            )
-        });
-        let gate_res = if state.fs_peeking {
-            state.same_mon_edge_gate.reset();
-            None
+        // Suppress mouse-edge Dock summon over fullscreen apps/games so moving the cursor to
+        // the bottom/side screen edge never raises an HWND_TOPMOST overlay that ejects exclusive
+        // fullscreen games to the desktop. Only keep the Dock visible while an explicit Dock
+        // popover, drag, or launcher session holds it open.
+        state.same_mon_edge_gate.reset();
+        let explicit_hold = probe.dock_hold_visible || probe.dock_drag_active;
+        let show = if !explicit_hold {
+            state.fs_peek.reset();
+            false
         } else {
-            Some(state.same_mon_edge_gate.update_with_seam(
-                &probe.edge_cfg,
-                &probe.seam_recall_cfg,
-                EdgeSummonSeamInput {
-                    base: EdgeSummonInput {
-                        now_ms: ctx.now_ms,
-                        scenario: EdgeSummonScenario::FullscreenPeek,
-                        at_bottom_edge: at_bottom_4dip,
-                        exposed_bottom_edge: probe.exposed_dock_bottom,
-                        mouse_button_down: ctx.mouse_button_down,
-                        window_movesize_active: ctx.window_movesize_active,
-                        horizontal_speed_dip_per_sec: ctx.dock_horiz_speed_dip_per_sec,
-                        raw_mouse_dy_px: ctx.raw_mouse_dy_px,
-                        raw_mouse_is_absolute: ctx.raw_mouse_is_absolute,
-                        dpi_scale: probe.dock_scale,
-                    },
-                    in_covered_seam_band: probe.in_covered_dock_seam,
-                    vertical_speed_dip_per_sec: ctx.dock_vert_speed_dip_per_sec,
+            let peek_dec = state.fs_peek.update_with_hide_delay(
+                FullscreenOverlayPeekInput {
+                    now_ms: ctx.now_ms,
+                    is_fullscreen: true,
+                    cursor_at_top_2dip: false,
+                    cursor_in_menubar: false,
+                    menubar_popover_open: false,
+                    cursor_at_bottom_4dip: false,
+                    cursor_in_dock: false,
+                    dock_popover_open: true,
+                    dock_autohide_delay_ms: 0,
                 },
-            ))
+                HOME_INDICATOR_DOCK_HIDE_DELAY_MS,
+            );
+            peek_dec.show_dock_overlay
         };
-        let cursor_at_bottom_4dip =
-            gate_res.map_or(at_bottom_4dip && probe.exposed_dock_bottom, |r| r.triggered);
-        let cursor_in_dock = state.fs_peeking
-            && ctx
-                .cursor_opt
-                .is_some_and(|(cx, cy)| probe.expanded_keep_open.contains_point(cx, cy));
 
-        let peek_dec = state.fs_peek.update_with_hide_delay(
-            FullscreenOverlayPeekInput {
-                now_ms: ctx.now_ms,
-                is_fullscreen: true,
-                cursor_at_top_2dip: false,
-                cursor_in_menubar: false,
-                menubar_popover_open: false,
-                cursor_at_bottom_4dip,
-                cursor_in_dock,
-                dock_popover_open: probe.dock_hold_visible || probe.dock_drag_active,
-                dock_autohide_delay_ms: 0,
-            },
-            HOME_INDICATOR_DOCK_HIDE_DELAY_MS,
-        );
-
-        if peek_dec.show_dock_overlay != state.fs_peeking {
-            state.fs_peeking = peek_dec.show_dock_overlay;
-            let show = state.fs_peeking;
+        if show != state.fs_peeking {
+            state.fs_peeking = show;
             ctx.runtime
                 .dock_currently_hidden
                 .store(!show, Ordering::Release);
@@ -445,7 +413,10 @@ fn tick_dock_normal_autohide(
             && cy >= probe.dock_monitor.bottom - strip_2dip_px
             && cy <= probe.dock_monitor.bottom
     });
-    let cursor_at_bottom_edge = if ctx.runtime.dock_currently_hidden.load(Ordering::Acquire) {
+    let cursor_at_bottom_edge = if ctx.immersive_hidden {
+        state.same_mon_edge_gate.reset();
+        false
+    } else if ctx.runtime.dock_currently_hidden.load(Ordering::Acquire) {
         state
             .same_mon_edge_gate
             .update_with_seam(
@@ -473,9 +444,10 @@ fn tick_dock_normal_autohide(
         state.same_mon_edge_gate.reset();
         at_bottom_2dip && probe.exposed_dock_bottom
     };
-    let cursor_in_expanded_dock = ctx
-        .cursor_opt
-        .is_some_and(|(cx, cy)| probe.expanded_keep_open.contains_point(cx, cy));
+    let cursor_in_expanded_dock = !ctx.immersive_hidden
+        && ctx
+            .cursor_opt
+            .is_some_and(|(cx, cy)| probe.expanded_keep_open.contains_point(cx, cy));
 
     let decision = state.machine.update_with_delays(
         DockAutoHideInput {
@@ -504,7 +476,7 @@ fn tick_dock_normal_autohide(
             ctx.runtime.set_dock_drag_click_suppressed(false);
         }
         let dock_comp_ui = Arc::clone(ctx.dock_compositor);
-        let suppress_topmost = ctx.cached_dock_mode.is_exclusive_d3d();
+        let suppress_topmost = ctx.cached_dock_mode.is_exclusive_d3d() || ctx.immersive_hidden;
         ctx.runtime.dock_handle.update(move |dock_state, _| {
             let _stage = enter_ui_stage(UiStage::DockSync);
             if next_hidden {

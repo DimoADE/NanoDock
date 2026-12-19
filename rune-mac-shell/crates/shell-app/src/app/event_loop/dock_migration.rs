@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use shell_ui::MotionConfig;
 use shell_win32::{
     DockMigrationAction, DockMigrationConfig, DockMigrationController, DockMigrationInput,
-    FullscreenOverlayPeekInput, FullscreenTransitionMachine, MonitorTopology,
+    FullscreenTransitionMachine, MonitorTopology,
 };
 
 use crate::apps_launcher::AppsLauncherController;
@@ -29,6 +29,7 @@ pub(super) struct DockMigrationTickCtx<'a> {
     pub(super) mouse_button_down: bool,
     pub(super) window_movesize_active: bool,
     pub(super) user_auto_hide: bool,
+    pub(super) immersive_hidden: bool,
     pub(super) reduce_motion: bool,
     pub(super) motion_cfg: &'a MotionConfig,
     pub(super) topology: &'a MonitorTopology,
@@ -61,10 +62,20 @@ pub(super) fn tick_dock_migration_and_wake(mut ctx: DockMigrationTickCtx<'_>) {
         *ctx.migration_ctrl = DockMigrationController::new(rt_active_dock);
     }
 
+    let cursor_on_fs_monitor = ctx.cursor_opt.is_some_and(|(x, y)| {
+        ctx.topology
+            .monitor_at_point(x, y)
+            .is_some_and(|d| ctx.ecology.cached_fs_monitors.contains(&d.hmonitor))
+    });
+    let mig_cursor_px = if ctx.immersive_hidden || cursor_on_fs_monitor {
+        None
+    } else {
+        ctx.cursor_opt
+    };
     let mig_cfg = build_dock_migration_config(ctx.runtime, ctx.motion_cfg, ctx.reduce_motion);
     let mig_input = DockMigrationInput {
         now_ms: ctx.now_ms,
-        cursor_px: ctx.cursor_opt,
+        cursor_px: mig_cursor_px,
         raw_mouse_dy_px: ctx.raw_mouse_dy_px,
         raw_mouse_is_absolute: ctx.raw_mouse_is_absolute,
         mouse_button_down: ctx.mouse_button_down,
@@ -156,11 +167,12 @@ fn handle_dock_migration_action(
             ctx.dock_state.machine.reset_peek();
             ctx.ecology.update_dock_dodge(ctx.runtime, ctx.motion_cfg, target.hmonitor);
             let target_is_fs = ctx.ecology.cached_dock_fs;
+            let animate_present = animate_present && !target_is_fs && !ctx.immersive_hidden;
             ctx.runtime
                 .fullscreen_active
                 .store(target_is_fs, Ordering::Release);
             let remain_hidden = ctx.user_auto_hide || ctx.ecology.cached_should_dodge;
-            if animate_present && remain_hidden && !target_is_fs {
+            if animate_present && remain_hidden {
                 // Prime `DockAutoHideMachine` peek immediately on summoned presentation.
                 let _ = ctx.dock_state.machine.update_with_delay(
                     DockAutoHideInput {
@@ -173,19 +185,6 @@ fn handle_dock_migration_action(
                     },
                     0,
                 );
-            } else if animate_present && target_is_fs {
-                ctx.dock_state.fs_peeking = true;
-                let _ = ctx.dock_state.fs_peek.update(FullscreenOverlayPeekInput {
-                    now_ms: ctx.now_ms,
-                    is_fullscreen: true,
-                    cursor_at_top_2dip: false,
-                    cursor_in_menubar: false,
-                    menubar_popover_open: false,
-                    cursor_at_bottom_4dip: true,
-                    cursor_in_dock: true,
-                    dock_popover_open: false,
-                    dock_autohide_delay_ms: 0,
-                });
             }
             dispatch_dock_reposition_to_target(
                 target,
@@ -203,6 +202,9 @@ fn handle_dock_migration_action(
 }
 
 fn handle_home_indicator_dock_wake(monitor_id: isize, ctx: &mut DockMigrationTickCtx<'_>) {
+    if ctx.immersive_hidden || ctx.ecology.cached_fs_monitors.contains(&monitor_id) {
+        return;
+    }
     let current_dock_hmon = ctx.runtime.active_dock_monitor();
     ctx.dock_state.same_mon_edge_gate.reset();
     if monitor_id == current_dock_hmon {
@@ -213,6 +215,9 @@ fn handle_home_indicator_dock_wake(monitor_id: isize, ctx: &mut DockMigrationTic
 }
 
 fn wake_dock_on_current_monitor(ctx: &mut DockMigrationTickCtx<'_>) {
+    if ctx.immersive_hidden || ctx.ecology.cached_dock_fs {
+        return;
+    }
     if ctx.ecology.cached_dock_fs {
         ctx.dock_state.fs_peek.force_dock_peek_open();
         ctx.dock_state.fs_peeking = true;

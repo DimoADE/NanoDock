@@ -447,10 +447,16 @@ impl HomeIndicatorHost {
         hmon: isize,
         inst: &mut HomeIndicatorInstance,
         env: &IndicatorSyncEnv,
+        is_fs_here: bool,
         ui_ops: &mut Vec<PendingUiOp>,
         wake_requests: &mut Vec<isize>,
     ) -> bool {
         if inst.pending_recheck_deadline_ms.is_none() {
+            return false;
+        }
+        if is_fs_here || env.immersive_hidden {
+            inst.wake_machine.reset();
+            inst.pending_recheck_deadline_ms = None;
             return false;
         }
         let bottom = inst.geometry.monitor_rect_px.bottom;
@@ -680,6 +686,7 @@ impl HomeIndicatorHost {
                 hmon,
                 &mut inst,
                 &env,
+                is_fs_here,
                 &mut ui_ops,
                 &mut wake_requests,
             ) {
@@ -703,7 +710,7 @@ impl HomeIndicatorHost {
                 &mut inst,
                 mono_ms,
                 dock_expanded_here,
-                immersive_hidden || !enabled,
+                immersive_hidden || is_fs_here || !enabled,
                 waking_suppressed,
                 &mut ui_ops,
                 &mut win32_actions,
@@ -773,7 +780,11 @@ fn build_pointer_event_hook(
 
             let op = {
                 let mut inst = inst_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if !inst.want_visible || inst.immersive_hidden || inst.surface.is_none() {
+                if !inst.want_visible
+                    || inst.immersive_hidden
+                    || inst.surface.is_none()
+                    || rt.is_monitor_fullscreen(hmon)
+                {
                     return;
                 }
                 let dpi_scale = inst.geometry.dpi_scale.max(0.5);

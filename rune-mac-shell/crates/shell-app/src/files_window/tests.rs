@@ -202,7 +202,7 @@ fn ecosystem_entry_routing_respects_master_and_per_entry_switches() {
     assert!(should_route_dock_finder_to_files(&prefs));
     assert!(should_route_radial_explorer_to_files(&prefs));
     assert!(should_route_spotlight_to_files(&prefs));
-    assert!(!prefs.intercept_win_e, "Win+E takeover must default to false");
+    assert!(prefs.intercept_win_e, "Win+E takeover must default to true");
 
     prefs.intercept_dock_finder = false;
     assert!(!should_route_dock_finder_to_files(&prefs));

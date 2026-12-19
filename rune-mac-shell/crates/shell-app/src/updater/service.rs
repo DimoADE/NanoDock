@@ -389,7 +389,7 @@ pub fn download_and_install_update(runtime: &Arc<ShellRuntime>) -> Result<(), St
                         },
                     );
                     std::thread::sleep(Duration::from_millis(250));
-                    rune::fast_exit(shell_win32::emergency_restore_all);
+                    rt.quit_shell();
                 }
                 Err(err) => {
                     shell_win32::log_warn(format!("updater launch failed: {err}"));

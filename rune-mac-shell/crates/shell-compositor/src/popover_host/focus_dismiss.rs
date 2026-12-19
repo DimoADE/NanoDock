@@ -9,8 +9,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindow, PostMessageW, WA_INACTIVE, WM_ACTIVATE, WM_DPICHANGED, WM_MOVE, WM_NCDESTROY,
-    WM_PAINT, WM_SIZE, WM_WINDOWPOSCHANGED,
+    IsWindow, PostMessageW, SC_TASKLIST, WA_INACTIVE, WM_ACTIVATE, WM_DPICHANGED, WM_MOVE,
+    WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
 };
 
 use crate::hit_test::{is_repositioning_hwnd, validate_and_complete_paint};
@@ -23,6 +23,7 @@ static NEXT_FOCUS_SUBCLASS_ID: AtomicUsize = AtomicUsize::new(0x5348_4644);
 struct FocusDismissState {
     on_dismiss: Arc<dyn Fn() + Send + Sync>,
     enabled: AtomicBool,
+    suppress_tasklist: AtomicBool,
     detached: AtomicBool,
 }
 
@@ -49,6 +50,7 @@ impl FocusDismissSubclass {
         let state = Arc::new(FocusDismissState {
             on_dismiss,
             enabled: AtomicBool::new(true),
+            suppress_tasklist: AtomicBool::new(false),
             detached: AtomicBool::new(false),
         });
         let raw_ref_ptr = Arc::into_raw(Arc::clone(&state));
@@ -88,6 +90,14 @@ impl FocusDismissSubclass {
     /// Enables or pauses `WA_INACTIVE` dismissal callbacks without removing the subclass.
     pub fn set_enabled(&self, enabled: bool) {
         self.state.enabled.store(enabled, Ordering::Release);
+    }
+
+    /// When `true`, intercepts `WM_SYSCOMMAND(SC_TASKLIST)` while enabled and routes it to
+    /// `on_dismiss` instead of letting `DefWindowProcW` open the native Windows Start Menu.
+    pub fn set_suppress_tasklist(&self, suppress: bool) {
+        self.state
+            .suppress_tasklist
+            .store(suppress, Ordering::Release);
     }
 
     /// Returns `true` if `WA_INACTIVE` dismissal callbacks are currently enabled.
@@ -200,6 +210,21 @@ unsafe fn focus_dismiss_proc_inner(
         {
             LRESULT(0)
         }
+        WM_SYSCOMMAND
+            if ((wparam.0 & 0xFFF0) as u32) == SC_TASKLIST && dw_ref_data != 0 =>
+        {
+            // SAFETY: `dw_ref_data` is a live `Arc::into_raw` pointer owned by this subclass.
+            let state = unsafe { &*(dw_ref_data as *const FocusDismissState) };
+            if state.enabled.load(Ordering::Acquire)
+                && state.suppress_tasklist.load(Ordering::Acquire)
+            {
+                let on_dismiss = Arc::clone(&state.on_dismiss);
+                on_dismiss();
+                return LRESULT(0);
+            }
+            // SAFETY: Forward untouched when tasklist suppression is inactive.
+            unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
+        }
         WM_ACTIVATE => {
             let callback = if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
                 && dw_ref_data != 0
@@ -246,6 +271,68 @@ unsafe fn focus_dismiss_proc_inner(
         _ => {
             // SAFETY: Forward all other messages untouched.
             unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SendMessageW, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::w;
+
+    #[test]
+    fn focus_dismiss_subclass_intercepts_sc_tasklist_when_enabled() {
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("focus-dismiss-tasklist-test"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                16,
+                16,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("create hidden test window")
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let sub = FocusDismissSubclass::install(
+            hwnd.0 as isize,
+            Arc::new(move || {
+                hits_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        )
+        .expect("install FocusDismissSubclass");
+        sub.set_suppress_tasklist(true);
+        sub.set_enabled(true);
+
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SYSCOMMAND,
+                Some(WPARAM(SC_TASKLIST as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Disabled subclass must not fire dismiss on SC_TASKLIST.
+        sub.set_enabled(false);
+        sub.set_suppress_tasklist(false);
+        drop(sub);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

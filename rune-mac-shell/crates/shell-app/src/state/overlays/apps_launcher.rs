@@ -203,7 +203,11 @@ impl ShellRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
-            h.open();
+            // Use `show()` (`Reveal::Show`) instead of `open()` (`Reveal::Open`) so winit's
+            // `force_window_active` never injects synthetic `VK_LMENU | KEYEVENTF_EXTENDEDKEY`
+            // keystrokes; `AppsLauncherController::on_frame_drawn` acquires foreground focus
+            // cleanly via `acquire_overlay_foreground_focus` right after Frame 0 uncloaks.
+            h.show();
         }
     }
 
@@ -216,7 +220,7 @@ impl ShellRuntime {
             .clone()
         {
             h.set_position(pos_px);
-            h.open();
+            h.show();
         }
     }
 

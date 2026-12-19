@@ -2,12 +2,11 @@
 //! switcher, and upward-opening Liquid Glass power menu) for the Nano Start Menu floating card.
 
 use macos_kit::icons::MacIcon;
-use rune::{Anim, Color, El, Icon, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Anim, Color, El, Icon, SurfaceFit, TextStyle, col, el, icon, row, spacer, text};
 
 use crate::colors::{
     FloatingElevation, GlassMaterialVariant, apply_floating_elevation_shadow, apply_glass_surface,
-    apply_popover_dual_hairline_bezel_with_accessibility, destructive_red, fallback_monogram,
-    fallback_tile_gradient,
+    apply_popover_dual_hairline_bezel_with_accessibility, destructive_red,
 };
 use crate::i18n::UiLocale;
 use crate::tokens::{
@@ -174,30 +173,12 @@ pub(super) fn build_start_menu_footer(s: &AppsLauncherState, ctx: &LauncherTheme
     } else {
         s.user_name.trim()
     };
-    let (grad_top, grad_bottom) = fallback_tile_gradient(display_name);
-    let monogram = fallback_monogram(display_name, "user");
 
-    let avatar = el()
-        .key("start-menu-user-avatar")
-        .size(26.0, 26.0)
-        .center()
-        .radius(13.0)
-        .gradient(grad_top, grad_bottom)
-        .border(1.0, Color::WHITE.alpha(0.28))
-        .child(
-            text(monogram)
-                .font(TextStyle::new(11.5, 700.0))
-                .color(Color::WHITE.alpha(0.96)),
-        );
-
-    let user_button = row()
+    let mut user_button = row()
         .key("start-menu-user-btn")
         .role("button")
         .label(format!("{display_name} - {}", str_set.account_label))
         .h(34.0)
-        .pl(5.0)
-        .pr(10.0)
-        .gap(8.0)
         .center_y()
         .radius(APPS_LAUNCHER_INNER_RADIUS_DIP)
         .continuous_corners()
@@ -210,15 +191,34 @@ pub(super) fn build_start_menu_footer(s: &AppsLauncherState, ctx: &LauncherTheme
             if let Some(cb) = &state.callbacks.on_start_menu_action {
                 cb(StartMenuAction::OpenAccountSettings);
             }
-        })
-        .child(avatar)
-        .child(
-            text(display_name)
-                .truncate()
-                .max_w(168.0)
-                .font(TextStyle::new(12.5, 560.0))
-                .color(ctx.primary),
-        );
+        });
+
+    if let Some(avatar_px) = &s.user_avatar {
+        let avatar = el()
+            .key("start-menu-user-avatar")
+            .size(26.0, 26.0)
+            .radius(13.0)
+            .pixels_fit(avatar_px, SurfaceFit::Fill)
+            .border(
+                1.0,
+                if ctx.dark {
+                    Color::WHITE.alpha(0.22)
+                } else {
+                    Color::BLACK.alpha(0.10)
+                },
+            );
+        user_button = user_button.pl(5.0).pr(10.0).gap(8.0).child(avatar);
+    } else {
+        user_button = user_button.px(10.0);
+    }
+
+    let user_button = user_button.child(
+        text(display_name)
+            .truncate()
+            .max_w(168.0)
+            .font(TextStyle::new(12.5, 560.0))
+            .color(ctx.primary),
+    );
 
     let power_btn = el()
         .key("start-menu-power-btn")
@@ -440,4 +440,39 @@ pub(super) fn build_power_dropdown_menu(
             state.power_menu_open = false;
         })
         .child(el().absolute(menu_x, menu_y).child(surfaced))
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Pixels, Runtime};
+
+    use crate::apps_launcher::apps_launcher_view;
+    use super::super::AppsLauncherState;
+    use crate::tokens::{APPS_LAUNCHER_HEIGHT_DIP, APPS_LAUNCHER_WIDTH_DIP};
+
+    #[test]
+    fn start_menu_footer_omits_avatar_when_none_and_renders_when_some() {
+        let size = (APPS_LAUNCHER_WIDTH_DIP + 40.0, APPS_LAUNCHER_HEIGHT_DIP + 40.0);
+        let mut without = AppsLauncherState {
+            user_name: "Xiricth Sayers".to_owned(),
+            user_avatar: None,
+            ..Default::default()
+        };
+        without.snap_open_settled();
+        let mut rt_without = Runtime::new(without, apps_launcher_view, size, Env::new(true, 1.0));
+        rt_without.frame(0.0);
+        assert!(rt_without.presented("start-menu-user-btn").is_some());
+        assert!(rt_without.presented("start-menu-user-avatar").is_none());
+
+        let mut with = AppsLauncherState {
+            user_name: "Xiricth Sayers".to_owned(),
+            user_avatar: Some(Pixels::from_rgba(4, 4, vec![255; 4 * 4 * 4])),
+            ..Default::default()
+        };
+        with.snap_open_settled();
+        let mut rt_with = Runtime::new(with, apps_launcher_view, size, Env::new(true, 1.0));
+        rt_with.frame(0.0);
+        assert!(rt_with.presented("start-menu-user-btn").is_some());
+        assert!(rt_with.presented("start-menu-user-avatar").is_some());
+    }
 }

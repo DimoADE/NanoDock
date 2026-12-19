@@ -19,7 +19,13 @@ use super::host_bundle::ShellHostBundle;
 /// Stops and joins the post-Frame-0 bootstrapper, clears all global Win32 compositor/hook
 /// slots, detaches multi-monitor hosts, and drops shared hosts in dependency order before
 /// the caller drops `ExplorerGuard`.
-pub(super) fn stop_bootstrap_and_teardown_hosts(hosts: ShellHostBundle) {
+///
+/// Returns any live [`shell_win32::InstanceReplaceListener`] so the caller can keep
+/// `Local\RuneMacShellReplaceEvent` alive until *after* `ExplorerGuard::drop` and
+/// `emergency_restore_all()` finish, preventing a replacing instance from racing teardown.
+pub(super) fn stop_bootstrap_and_teardown_hosts(
+    hosts: ShellHostBundle,
+) -> Option<shell_win32::InstanceReplaceListener> {
     // Stop and join the post-Frame-0 bootstrapper BEFORE tearing down LiveServices & ExplorerGuard.
     hosts.bootstrap_stop.store(true, Ordering::Release);
     hosts.frame0_gate.notify_ready();
@@ -28,6 +34,12 @@ pub(super) fn stop_bootstrap_and_teardown_hosts(hosts: ShellHostBundle) {
     {
         let _ = handle.join();
     }
+
+    let replace_listener = hosts
+        .live_services
+        .lock()
+        .ok()
+        .and_then(|mut svc| svc._replace_listener.take());
 
     // Tear down live threads, hooks, and Win32 compositor bindings BEFORE releasing ExplorerGuard & AppBar.
     set_tray_hover_winevent_watch(0, 0, None);
@@ -97,4 +109,5 @@ pub(super) fn stop_bootstrap_and_teardown_hosts(hosts: ShellHostBundle) {
     }
     drop(teardown_rt);
     drop(hosts);
+    replace_listener
 }

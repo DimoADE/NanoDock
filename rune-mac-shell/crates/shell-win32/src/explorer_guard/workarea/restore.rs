@@ -122,6 +122,43 @@ pub(in crate::explorer_guard) fn backup_and_enable_native_taskbar_autohide() {
     }
 }
 
+/// Re-asserts `ABS_AUTOHIDE` on `Shell_TrayWnd` if Explorer or an exiting previous instance
+/// cleared it while `ExplorerGuard` is actively suppressing native taskbars, without overwriting
+/// the saved pre-shell `original_tray_state`.
+pub(in crate::explorer_guard) fn ensure_native_taskbar_autohide_if_lost() {
+    if !HID_SHELL_WINDOWS.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(tray_hwnd) = find_explorer_primary_tray_hwnd() else {
+        return;
+    };
+    let mut get_abd = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: tray_hwnd,
+        ..Default::default()
+    };
+    let live_state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut get_abd) };
+    if (live_state & (ABS_AUTOHIDE as usize)) != 0 {
+        return;
+    }
+    {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        if reg.original_tray_state.is_none() {
+            reg.original_tray_state = Some(live_state);
+        }
+        reg.tray_state_modified = true;
+    }
+    let mut set_abd = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: tray_hwnd,
+        lParam: LPARAM((live_state | (ABS_AUTOHIDE as usize)) as isize),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = SHAppBarMessage(ABM_SETSTATE, &mut set_abd);
+    }
+}
+
 /// Restores `Shell_TrayWnd`'s original `SHAppBarMessage(ABM_SETSTATE)` value if modified.
 /// Idempotent and safe to invoke from normal exit, `Drop`, panic hook, console Ctrl+C, or hotkey.
 pub fn restore_original_tray_state() {

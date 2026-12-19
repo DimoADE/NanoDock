@@ -40,5 +40,6 @@ pub use restore::{
 #[cfg(test)]
 pub(super) use restore::wait_for_tray_guard_exit;
 pub(super) use restore::{
-    backup_and_enable_native_taskbar_autohide, console_ctrl_handler, restore_single_hwnd,
+    backup_and_enable_native_taskbar_autohide, console_ctrl_handler,
+    ensure_native_taskbar_autohide_if_lost, restore_single_hwnd,
 };

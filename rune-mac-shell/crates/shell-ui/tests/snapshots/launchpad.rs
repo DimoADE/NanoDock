@@ -273,11 +273,25 @@ fn start_menu_floating_three_appearances() {
     let recents = apps.iter().take(6).cloned().collect::<Vec<_>>();
     let tiles: Vec<Tile> = apps.iter().map(|a| Tile::App(a.id.clone())).collect();
 
-    for (theme, dark, reduced, power_open) in [
-        ("dark", true, false, false),
-        ("light", false, false, false),
-        ("rt", true, true, false),
-        ("power_dark", true, false, true),
+    let demo_avatar = {
+        let mut rgba = make_demo_icon_rgba([62, 134, 245], [244, 152, 92], [255, 250, 240], 1);
+        for y in 0..96usize {
+            let dy = y as f32 - 47.5;
+            for x in 0..96usize {
+                let dx = x as f32 - 47.5;
+                let cov = (47.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                let a = &mut rgba[(y * 96 + x) * 4 + 3];
+                *a = ((*a as f32) * cov).round() as u8;
+            }
+        }
+        rune::Pixels::from_rgba(96, 96, rgba)
+    };
+
+    for (theme, dark, reduced, power_open, with_avatar) in [
+        ("dark", true, false, false, true),
+        ("light", false, false, false, true),
+        ("rt", true, true, false, true),
+        ("power_dark", true, false, true, false),
     ] {
         let mut state = AppsLauncherState::default();
         state.set_locale(shell_ui::UiLocale::ZhCn);
@@ -285,6 +299,7 @@ fn start_menu_floating_three_appearances() {
         state.set_reduce_transparency(reduced);
         state.set_shadow_margin_dip(20.0);
         state.user_name = "Xiricth Sayers".to_owned();
+        state.user_avatar = with_avatar.then(|| demo_avatar.clone());
         state.show_shortcut = true;
         state.set_all_apps(apps.clone());
         state.set_recent_apps(recents.clone());
