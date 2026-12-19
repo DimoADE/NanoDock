@@ -49,7 +49,7 @@ pub(super) struct PrimaryMenubarFsCtx<'a> {
     pub(super) now_ms: u64,
     pub(super) mb_fs_exit_delay_ms: u64,
     pub(super) wake_dwell_ms: u64,
-    pub(super) immersive_hidden: bool,
+    pub(super) game_monitor: Option<isize>,
     pub(super) cursor_opt: Option<(i32, i32)>,
     pub(super) mouse_button_down: bool,
     pub(super) layout: &'a ShellWindowLayout,
@@ -139,22 +139,11 @@ fn handle_primary_menubar_fs_event(
     }
 }
 
-#[inline]
-pub(super) const fn should_suppress_menubar_edge_peek(
-    monitor_is_fullscreen: bool,
-    immersive_hidden: bool,
-) -> bool {
-    monitor_is_fullscreen || immersive_hidden
-}
-
 fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &PrimaryMenubarFsCtx<'_>) {
     let monitor = ctx.layout.monitor_bounds_px();
     let primary_scale = (ctx.layout.scale as f32).max(0.5);
     let primary_hmon = ctx.runtime.primary_monitor_id();
-    let suppress_edge_peek = should_suppress_menubar_edge_peek(
-        ctx.runtime.is_monitor_fullscreen(primary_hmon),
-        ctx.immersive_hidden,
-    );
+    let suppress_edge_peek = ctx.game_monitor == Some(primary_hmon);
     let has_covering_window = ctx
         .runtime
         .has_top_covering_window_on_monitor(primary_hmon);
@@ -232,7 +221,7 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
 pub(super) struct SecondaryMenubarsFsCtx<'a> {
     pub(super) now_ms: u64,
     pub(super) modes_refreshed: bool,
-    pub(super) immersive_hidden: bool,
+    pub(super) game_monitor: Option<isize>,
     pub(super) cached_primary_mode: MonitorWindowMode,
     pub(super) cached_monitor_modes: &'a BTreeMap<isize, MonitorWindowMode>,
     pub(super) mb_fs_exit_delay_ms: u64,
@@ -393,10 +382,7 @@ fn tick_secondary_menubar_fs_peek(
     let sec_mon = sec_layout.monitor_bounds_px();
     let sec_scale = (sec_layout.scale as f32).max(0.5);
     let prev_peek = sec_rt.fullscreen_peeking.load(Ordering::Acquire);
-    let suppress_edge_peek = should_suppress_menubar_edge_peek(
-        ctx.runtime.is_monitor_fullscreen(sec_rt.hmonitor),
-        ctx.immersive_hidden,
-    );
+    let suppress_edge_peek = ctx.game_monitor == Some(sec_rt.hmonitor);
     let has_covering_window = ctx
         .runtime
         .has_top_covering_window_on_monitor(sec_rt.hmonitor);
@@ -477,17 +463,4 @@ fn tick_secondary_menubar_fs_peek(
         });
     }
     sec_rt.fullscreen_peeking.load(Ordering::Acquire) || at_top_2dip
-}
-
-#[cfg(test)]
-mod tests {
-    use super::should_suppress_menubar_edge_peek;
-
-    #[test]
-    fn menubar_edge_peek_is_suppressed_in_fullscreen_and_immersive_only() {
-        assert!(!should_suppress_menubar_edge_peek(false, false));
-        assert!(should_suppress_menubar_edge_peek(true, false));
-        assert!(should_suppress_menubar_edge_peek(false, true));
-        assert!(should_suppress_menubar_edge_peek(true, true));
-    }
 }

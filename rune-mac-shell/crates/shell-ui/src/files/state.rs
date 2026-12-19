@@ -8,10 +8,12 @@ use crate::UiLocale;
 use crate::i18n::files::files_strings;
 
 use super::model::{
-    FilesAction, FilesColumnPreview, FilesContextMenuState, FilesCustomSidebarGroup,
-    FilesDialogState, FilesInternalDrag, FilesMarqueeState, FilesNewTemplateItem, FilesPaneState,
-    FilesQuickLookState, FilesShelfItem, FilesSidebarEntry, FilesSortDir, FilesSortField,
-    FilesTabState, FilesToolbarMenu, FilesTransferStatus, FilesViewMode,
+    DEFAULT_MILLER_COLUMN_W_DIP, FilesAction, FilesColumnPreview, FilesContextMenuState,
+    FilesCustomSidebarGroup, FilesDialogState, FilesInternalDrag, FilesMarqueeState,
+    FilesNewTemplateItem, FilesPaneState, FilesQuickLookState, FilesShelfItem, FilesSidebarEntry,
+    FilesSortDir, FilesSortField, FilesTabState, FilesToolbarMenu, FilesTransferStatus,
+    FilesViewMode, INSPECTOR_MIN_W_DIP, MAX_MILLER_COLUMN_W_DIP, MIN_MILLER_COLUMN_W_DIP,
+    QuickLookPreviewKind,
 };
 
 /// Returns the default set of localized "New" file templates for the command bar dropdown.
@@ -100,6 +102,10 @@ pub struct NanoFilesState {
     pub transfers: Vec<FilesTransferStatus>,
     pub show_transfer_popover: bool,
     pub quick_look: FilesQuickLookState,
+    /// User-dragged widths in DIPs per Miller column level (`0.0` / missing uses default).
+    pub column_widths: Vec<f32>,
+    /// Live inline Quick Look preview for the selected item in Columns view / inspector panel.
+    pub inline_preview: Option<(String, QuickLookPreviewKind)>,
     pub context_menu: FilesContextMenuState,
     pub dialog: FilesDialogState,
     pub inline_rename_path: Option<String>,
@@ -177,6 +183,8 @@ impl Default for NanoFilesState {
             transfers: Vec::new(),
             show_transfer_popover: false,
             quick_look: FilesQuickLookState::default(),
+            column_widths: Vec::new(),
+            inline_preview: None,
             context_menu: FilesContextMenuState::default(),
             dialog: FilesDialogState::None,
             inline_rename_path: None,
@@ -268,12 +276,78 @@ impl NanoFilesState {
         self.show_transfer_popover = false;
     }
 
+    /// Computes the effective width in DIPs for Miller column `level_idx`.
+    ///
+    /// Single-column mode defaults to [`DEFAULT_MILLER_COLUMN_W_DIP`] (`380.0`) so long filenames
+    /// remain legible while reserving at least [`INSPECTOR_MIN_W_DIP`] for the preview column.
+    /// Multi-column mode shares available width cleanly until the user drags a divider.
+    pub fn column_width_for(&self, level_idx: usize, level_count: usize, pane_w: f32) -> f32 {
+        let count = level_count.max(1);
+        let avail_for_cols = (pane_w - INSPECTOR_MIN_W_DIP).max(MIN_MILLER_COLUMN_W_DIP);
+        let default_w = if count == 1 {
+            DEFAULT_MILLER_COLUMN_W_DIP.min(avail_for_cols)
+        } else {
+            (avail_for_cols / count as f32).clamp(240.0, DEFAULT_MILLER_COLUMN_W_DIP)
+        };
+        let max_w = self.max_column_width_for(level_idx, count, pane_w);
+        self.column_widths
+            .get(level_idx)
+            .copied()
+            .filter(|&w| w > 0.0)
+            .unwrap_or(default_w)
+            .clamp(MIN_MILLER_COLUMN_W_DIP, max_w)
+    }
+
+    /// Maximum draggable width in DIPs for Miller column `level_idx` while keeping sibling
+    /// columns and the trailing preview/info column visible.
+    pub fn max_column_width_for(&self, level_idx: usize, level_count: usize, pane_w: f32) -> f32 {
+        let count = level_count.max(1);
+        let other_cols_min = count.saturating_sub(1) as f32 * MIN_MILLER_COLUMN_W_DIP;
+        let other_cols_actual: f32 = (0..count)
+            .filter(|&i| i != level_idx)
+            .map(|i| {
+                self.column_widths
+                    .get(i)
+                    .copied()
+                    .filter(|&w| w > 0.0)
+                    .unwrap_or(240.0)
+            })
+            .sum();
+        let reserved = other_cols_actual.max(other_cols_min) + INSPECTOR_MIN_W_DIP + count as f32;
+        (pane_w - reserved).clamp(MIN_MILLER_COLUMN_W_DIP, MAX_MILLER_COLUMN_W_DIP)
+    }
+
+    /// Updates the dragged width in DIPs for Miller column `level_idx`.
+    pub fn set_column_width(&mut self, level_idx: usize, width: f32, max_w: f32) {
+        if self.column_widths.len() <= level_idx {
+            self.column_widths.resize(level_idx + 1, 0.0);
+        }
+        let clamped_max = max_w.clamp(MIN_MILLER_COLUMN_W_DIP, MAX_MILLER_COLUMN_W_DIP);
+        self.column_widths[level_idx] = width.clamp(MIN_MILLER_COLUMN_W_DIP, clamped_max);
+    }
+
+    /// Resets Miller column `level_idx` back to its adaptive default width.
+    pub fn reset_column_width(&mut self, level_idx: usize) {
+        if let Some(slot) = self.column_widths.get_mut(level_idx) {
+            *slot = 0.0;
+        }
+    }
+
     /// Returns a preview model for the currently selected item in the active tab (for inspector
-    /// or trailing Miller column preview).
+    /// or trailing Miller column preview), merging any live inline Quick Look preview payload.
     pub fn selected_preview(&self) -> Option<FilesColumnPreview> {
         let tab = self.active_tab()?;
-        if let Some(preview) = &tab.column_preview {
-            return Some(preview.clone());
+        let live_for = |path: &str| -> Option<QuickLookPreviewKind> {
+            self.inline_preview
+                .as_ref()
+                .filter(|(p, _)| p.eq_ignore_ascii_case(path))
+                .map(|(_, kind)| kind.clone())
+        };
+        if let Some(mut preview) = tab.column_preview.clone() {
+            if preview.preview_kind.is_none() {
+                preview.preview_kind = live_for(&preview.path);
+            }
+            return Some(preview);
         }
         let selected_id = tab.selected_ids.first()?;
         let entry = tab.entries.iter().find(|e| &e.id == selected_id)?;
@@ -286,6 +360,7 @@ impl NanoFilesState {
             icon_kind: entry.icon_kind,
             thumbnail: entry.thumbnail.clone(),
             detail_note: None,
+            preview_kind: live_for(&entry.path),
         })
     }
 

@@ -140,13 +140,18 @@ pub fn scan_app_roots(roots: &[AppScanRoot]) -> Vec<SpotlightEntry> {
         }
     }
 
-    if includes_real_user_programs_root(roots) {
+    let include_real_programs = includes_real_user_programs_root(roots);
+    if include_real_programs {
         supplement_local_portable_gui_apps(&mut merged, &mut key_order);
     }
 
+    let mut existing_titles: HashSet<String> = HashSet::with_capacity(merged.len());
+    let mut existing_keys: HashSet<String> = HashSet::with_capacity(merged.len());
     let mut entries = Vec::with_capacity(key_order.len());
     for key in key_order {
         if let Some(c) = merged.remove(&key) {
+            existing_titles.insert(c.title.trim().to_lowercase());
+            existing_keys.insert(key);
             entries.push(SpotlightEntry {
                 id: format!("app:{}", normalize_path_key(&c.launch_path)),
                 title: c.title,
@@ -160,6 +165,20 @@ pub fn scan_app_roots(roots: &[AppScanRoot]) -> Vec<SpotlightEntry> {
                 aumid: c.aumid,
             });
         }
+    }
+
+    if include_real_programs {
+        let reg_apps = super::system_tools::collect_registry_gui_apps(
+            &existing_keys,
+            &existing_titles,
+            is_pe_windows_gui_exe,
+            is_portable_helper_exe_name,
+        );
+        entries.extend(reg_apps);
+        super::system_tools::merge_builtin_system_tools(
+            &mut entries,
+            crate::window_tracker::detect_system_locale(),
+        );
     }
 
     entries

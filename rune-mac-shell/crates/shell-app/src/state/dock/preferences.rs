@@ -156,8 +156,8 @@ impl ShellRuntime {
         let global_blur_percent = p.blur;
         let glass_tinted = settings.glass_style == shell_win32::dock_store::GlassStyle::Tinted;
         let frosted = p.frosted;
-        let global_surface_style =
-            shell_ui::GlobalSurfaceStyle::from_flags(frosted, glass_tinted, global_blur_percent);
+        let dock_surface_style =
+            shell_ui::GlobalSurfaceStyle::from_flags(frosted, glass_tinted, dock_blur_percent);
         let launch = p.launch_bounce && p.animations;
         let attention = p.activity_bounce && p.animations;
         let font = match p.font {
@@ -190,7 +190,7 @@ impl ShellRuntime {
             });
         }
         if let Some(cb) = std::sync::OnceLock::get(&self.surface_style_sync_cb) {
-            cb(global_surface_style);
+            cb(dock_surface_style);
         }
         if let Some(cb) = self
             .core_callbacks
@@ -212,7 +212,7 @@ impl ShellRuntime {
         {
             handle.update(move |s, tx| {
                 tx.set_font_families(font, "Consolas");
-                s.set_surface_style(global_surface_style);
+                s.set_surface_style(dock_surface_style);
             });
         }
         self.apply_font_to_auxiliary_surfaces(font, tiled_sidebar);
@@ -377,6 +377,7 @@ impl ShellRuntime {
         let prev_apps_pin = self
             .show_apps_launcher
             .swap(norm.show_apps_launcher, Ordering::AcqRel);
+        let prev_all = self.dock_all_displays.swap(norm.preferences.dock_all_displays, Ordering::AcqRel);
         let prev_separate_spaces = self
             .separate_spaces
             .swap(norm.separate_spaces, Ordering::AcqRel);
@@ -437,7 +438,7 @@ impl ShellRuntime {
         {
             self.apply_dock_layout_preferences_now();
         }
-        if prev_separate_spaces != norm.separate_spaces || prev_dock_pos != norm.dock_position
+        if prev_all != p.dock_all_displays || prev_separate_spaces != norm.separate_spaces || prev_dock_pos != norm.dock_position
             || previous.is_some_and(|old| old.preferences.monitor != p.monitor)
         {
             self.mark_display_dirty();

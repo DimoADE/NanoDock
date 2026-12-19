@@ -330,6 +330,8 @@ fn build_workspace_panes(
             state,
             preview.as_ref(),
             Some(INSPECTOR_SIDEBAR_W_DIP),
+            INSPECTOR_SIDEBAR_W_DIP,
+            viewport_h,
             theme,
             colors,
         ))
@@ -353,7 +355,9 @@ fn build_single_pane(
             FilesViewMode::Grid => {
                 build_grid_view(state, pane_idx, tab, pane_w, viewport_h, theme, colors)
             }
-            FilesViewMode::Columns => build_columns_view(state, pane_idx, tab, theme, colors),
+            FilesViewMode::Columns => {
+                build_columns_view(state, pane_idx, tab, pane_w, viewport_h, theme, colors)
+            }
         }
     } else {
         el().w_full().grow(1.0).fill(colors.content_bg)

@@ -261,6 +261,21 @@ const SETTINGS_SCENES: &[SettingsScene] = &[
         s.page = settings_window::PAGE_COMPONENTS;
     }),
     ("settings-dock", |s: &mut SettingsState| s.page = 1),
+    ("settings-dock-light", |s| {
+        s.page = 1;
+        s.data.dark = false;
+        s.data.reduce_transparency = false;
+    }),
+    ("settings-dock-dark", |s| {
+        s.page = 1;
+        s.data.dark = true;
+        s.data.reduce_transparency = false;
+    }),
+    ("settings-dock-rt", |s| {
+        s.page = 1;
+        s.data.dark = true;
+        s.data.reduce_transparency = true;
+    }),
     ("settings-dock-apps", |s: &mut SettingsState| s.page = 8),
     ("settings-search", |s: &mut SettingsState| {
         s.query = rune::TextEdit::new("模糊");
@@ -593,6 +608,11 @@ fn settings_spec(
             app = app.windowless().release_gpu_when_closed();
         }
         app = app
+            .on_focus(|_, focused, tx| {
+                if focused && let Some(key) = tx.window_key() {
+                    standalone::record_focus_window(key);
+                }
+            })
             .on_window(move |handle| {
                 if let Some(hwnd) = crate::app::bootstrap::extract_win32_hwnd(handle) {
                     standalone::prepare_window(hwnd);
@@ -607,21 +627,28 @@ fn settings_spec(
                             "NanoDock",
                         ),
                     );
+                    standalone::register_focus_window(handle.key(), hwnd);
                     if let Some(rt) = rt_open.upgrade() {
                         let mut windows = rt.settings_windows.lock().unwrap_or_else(|e| e.into_inner());
                         windows.remove(&prev);
                         windows.insert(hwnd, live.clone());
                         drop(windows);
                         rt.request_tracker_refresh(false);
+                        if prev != 0 && prev != hwnd {
+                            rt.notify_stage_manager_own_app_closed(prev);
+                        }
+                        rt.notify_stage_manager_own_app_shown(hwnd);
                     }
                 }
             })
-            .on_window_released(move |_handle| {
+            .on_window_released(move |handle| {
                 let prev = tracked_rel.swap(0, std::sync::atomic::Ordering::AcqRel);
                 if prev != 0 {
+                    standalone::unregister_focus_window(handle.key(), prev);
                     shell_win32::unregister_own_app_window(prev);
                     if let Some(rt) = rt_rel.upgrade() {
                         rt.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).remove(&prev);
+                        rt.notify_stage_manager_own_app_closed(prev);
                         if let Some(cb) = OnceLock::get(&rt.shortcut_recording_cb) {
                             cb(None);
                         }

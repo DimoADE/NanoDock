@@ -465,6 +465,7 @@ fn register_dock_slots_and_apply_callbacks(
         let sp_rec = Arc::clone(&hosts.spotlight_controller);
         let hud_rec = Arc::clone(&surface.volume_hud_controller);
         let hover_rec = Arc::clone(tray_hover_session);
+        let docks = Arc::clone(&hosts.secondary_docks);
         let sec_rec = Arc::clone(&hosts.secondary_menubar_host);
         let hi_rec = Arc::clone(&hosts.home_indicator_host);
         let sec_dw_rec = Arc::clone(&hosts.secondary_desktop_widgets_host);
@@ -472,8 +473,9 @@ fn register_dock_slots_and_apply_callbacks(
         *MULTI_MONITOR_RECONCILE_SLOT
             .get_or_init(|| Mutex::new(None))
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
-            if rt_rec.take_due_multi_monitor_reconcile(monotonic_now_ms()) {
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |state, rebuilt| {
+            let topology_changed = rt_rec.take_due_multi_monitor_reconcile(monotonic_now_ms());
+            if topology_changed {
                 if let Ok(mut host) = sec_rec.lock() {
                     host.reconcile_on_ui_thread(&rt_rec, &pop_rec, &sp_rec, &hud_rec, &hover_rec);
                 }
@@ -488,6 +490,9 @@ fn register_dock_slots_and_apply_callbacks(
                         crate::app::bootstrap::extract_win32_hwnd,
                     );
                 }
+            }
+            if (topology_changed || rebuilt) && let Ok(mut host) = docks.lock() {
+                host.reconcile(&rt_rec, &pop_rec, state);
             }
         }));
     }

@@ -286,6 +286,9 @@ impl NanoShotController {
         let Some(overlay) = std::sync::OnceLock::get(&self.overlay).cloned() else {
             return;
         };
+        let Some(capture) = crate::app::event_loop::PendingCapture::begin() else {
+            return;
+        };
         let hidden = if prefs.hide_shell_during_capture {
             overlay.hide_shell_overlays_for_capture()
         } else {
@@ -329,6 +332,7 @@ impl NanoShotController {
                     reedit_mode: false,
                     hidden_shell_hwnds: hidden,
                 });
+                drop(capture);
             }));
         });
     }

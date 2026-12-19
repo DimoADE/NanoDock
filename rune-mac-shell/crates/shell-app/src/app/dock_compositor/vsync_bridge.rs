@@ -182,7 +182,7 @@ pub(crate) fn shell_dock_poll(s: &mut DockState, now: f64, tx: &mut Tx) -> bool 
         with_cached_slot(
             &TLS_MULTI_MONITOR_RECONCILE,
             &MULTI_MONITOR_RECONCILE_SLOT,
-            |reconcile| reconcile(),
+            |reconcile| reconcile(s, false),
         );
     }
 
@@ -264,6 +264,13 @@ pub(crate) fn shell_dock_poll(s: &mut DockState, now: f64, tx: &mut Tx) -> bool 
 /// Thin wrapper around `shell_ui::dock_view` adding blank-area secondary-click handling for the
 /// Dock Settings menu without altering child app / Downloads Stack / Recycle Bin context menus.
 pub(crate) fn shell_dock_view(s: &DockState, cx: &mut Cx<DockState>) -> El {
+    // Structural view changes carry new apps, badges, icons and preferences.
+    // Live hover animation frames never traverse other displays.
+    with_cached_slot(
+        &TLS_MULTI_MONITOR_RECONCILE,
+        &MULTI_MONITOR_RECONCILE_SLOT,
+        |reconcile| reconcile(s, true),
+    );
     dock_view(s, cx).on_secondary_press(|state: &mut DockState, pt: PointerPress, _| {
         if state.is_dragging() {
             return;
