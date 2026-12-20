@@ -1,11 +1,13 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
+use super::super::d3d11::create_staging_texture;
 use super::super::frame::{compute_visible_crop, query_window_raw_and_extended_rects};
+use super::super::readback::bgra_buffer_has_any_alpha;
 use super::Target;
 
 /// Returns the active physical glass rectangle to cover, falling back to the full target window.
@@ -61,6 +63,15 @@ pub(super) enum CopyPlan {
         dst: [u32; 2],
         dst_size: [u32; 2],
     },
+}
+
+impl CopyPlan {
+    pub(super) fn source_rect(self) -> [u32; 4] {
+        match self {
+            Self::Direct { crop } => crop,
+            Self::Padded { src, .. } => src,
+        }
+    }
 }
 
 pub(super) fn plan_window_copy(
@@ -164,15 +175,67 @@ pub(super) fn blit_window_layer(
     }
 }
 
+/// Remote WGC can return transparent pixels on the first copy of an opaque app window.
+/// Validate the copy itself: the source may already look different when read again.
+#[derive(Default)]
+struct RemoteFrameGuard {
+    candidate: Option<(ID3D11Texture2D, [u32; 2])>,
+    row: Option<(ID3D11Texture2D, u32)>,
+}
+
+impl RemoteFrameGuard {
+    fn has_alpha(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        [x, y, width, height]: [u32; 4],
+    ) -> Result<bool, String> {
+        let (tex, [w, h]) = self.candidate.as_ref().expect("candidate just copied");
+        if width == 0 || height == 0 || width > w.saturating_sub(x) || height > h.saturating_sub(y) {
+            return Err("WGC alpha probe outside captured frame".to_string());
+        }
+        // Size to the window, not the moving lens, so dragging does not reallocate.
+        if self.row.as_ref().is_none_or(|(_, capacity)| capacity != w) {
+            let row = create_staging_texture(device, *w, 1, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .ok_or_else(|| "create WGC alpha probe texture".to_string())?;
+            self.row = Some((row, *w));
+        }
+        let staging = &self.row.as_ref().expect("row just initialized").0;
+        let mid = y + height / 2;
+        let region = copy_box(x, mid, x + width, mid + 1);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, tex, 0, Some(&region));
+            context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(|e| format!("map WGC alpha probe: {e}"))?;
+
+        // Only the copied BGRA pixels in the first row are initialized; exclude row padding.
+        let bytes = width as usize * 4;
+        let result = if mapped.pData.is_null() || (mapped.RowPitch as usize) < bytes {
+            Err("invalid mapped WGC alpha row".to_string())
+        } else {
+            let row = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), bytes) };
+            Ok(bgra_buffer_has_any_alpha(row))
+        };
+        unsafe { context.Unmap(staging, 0) };
+        result
+    }
+}
+
 /// Retains the latest WGC window frame so window drags can re-crop on the GPU immediately
 /// without tearing down or waiting for a new WGC frame.
 pub(super) struct WindowComposer {
     cached: Option<(ID3D11Texture2D, [u32; 2])>,
+    guard: Option<RemoteFrameGuard>,
 }
 
 impl WindowComposer {
-    pub(super) fn new() -> Self {
-        Self { cached: None }
+    pub(super) fn new(guard_empty_frames: bool) -> Self {
+        Self {
+            cached: None,
+            guard: guard_empty_frames.then(RemoteFrameGuard::default),
+        }
     }
 
     pub(super) fn cache_frame(
@@ -181,6 +244,7 @@ impl WindowComposer {
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
         size: [u32; 2],
+        overlap: impl FnOnce([u32; 2]) -> Option<[u32; 4]>,
     ) -> Result<Option<[u32; 2]>, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut desc) };
@@ -190,12 +254,31 @@ impl WindowComposer {
             return Ok(None);
         }
         let clamped = [copy_w, copy_h];
-        let tex = ensure_bgra_texture(device, &mut self.cached, clamped)?;
         let box_full = copy_box(0, 0, copy_w, copy_h);
-        unsafe {
-            context.CopySubresourceRegion(tex, 0, 0, 0, 0, source, 0, Some(&box_full));
+        let copy = |slot: &mut _| -> Result<(), String> {
+            let tex = ensure_bgra_texture(device, slot, clamped)?;
+            unsafe {
+                context.CopySubresourceRegion(tex, 0, 0, 0, 0, source, 0, Some(&box_full));
+            }
+            Ok(())
+        };
+        let Some(guard) = &mut self.guard else {
+            copy(&mut self.cached)?;
+            return Ok(Some(clamped));
+        };
+        // Pixels elsewhere can already be visible while the part behind the glass is empty.
+        let Some(region) = overlap(clamped) else {
+            return Ok(None);
+        };
+        // Retry once while the WGC frame is held. Never replace a valid cache with an empty copy.
+        for _ in 0..2 {
+            copy(&mut guard.candidate)?;
+            if guard.has_alpha(device, context, region)? {
+                std::mem::swap(&mut self.cached, &mut guard.candidate);
+                return Ok(Some(clamped));
+            }
         }
-        Ok(Some(clamped))
+        Ok(None)
     }
 
     pub(super) fn cached_texture(&self) -> Option<&ID3D11Texture2D> {
@@ -355,6 +438,54 @@ pub(super) fn copy_and_clamp_edges(
 mod tests {
     use super::*;
 
+    #[test]
+    fn remote_cache_rejects_empty_frames_and_preserves_last_valid_size_on_resize() {
+        use super::super::super::d3d11::create_bgra_d3d11_device;
+        use super::super::super::readback::readback_cropped_bgra;
+
+        let (device, context) = create_bgra_d3d11_device().unwrap();
+        let mut slot = None;
+        let source = ensure_bgra_texture(&device, &mut slot, [8, 8]).unwrap();
+        let mut remote = WindowComposer::new(true);
+        let mut direct = WindowComposer::new(false);
+        let upload = |composer: &mut WindowComposer, size: [u32; 2], pixels: &[[u8; 4]; 64]| {
+            unsafe { context.UpdateSubresource(source, 0, None, pixels.as_ptr().cast(), 32, 0) };
+            composer
+                .cache_frame(&device, &context, source, size, |[w, h]| {
+                    Some([1, h - 2, w - 2, 2])
+                })
+                .unwrap()
+        };
+        let empty = [[0; 4]; 64];
+        assert_eq!(upload(&mut direct, [8, 8], &empty), Some([8, 8]));
+        assert_eq!(upload(&mut remote, [8, 8], &empty), None);
+        assert!(remote.cached_texture().is_none());
+
+        let white = [[255; 4]; 64];
+        assert_eq!(upload(&mut remote, [8, 8], &white), Some([8, 8]));
+        // Valid pixels above the glass and outside its right edge must not mask an empty overlap.
+        let mut partial = empty;
+        partial[3] = white[0];
+        partial[3 * 8 + 5] = white[0];
+        assert_eq!(upload(&mut remote, [6, 4], &partial), None);
+        assert_eq!(remote.cached_size(), Some([8, 8]));
+        let tex = remote.cached_texture().unwrap();
+        assert_eq!(
+            readback_cropped_bgra(&device, &context, tex, 0, 0, 1, 1).unwrap(),
+            white[0]
+        );
+
+        // A single opaque black pixel at the edge of the overlap must suffice.
+        let mut black = empty;
+        black[3 * 8 + 4] = [0, 0, 0, 255];
+        assert_eq!(upload(&mut remote, [6, 4], &black), Some([6, 4]));
+        let tex = remote.cached_texture().unwrap();
+        assert_eq!(
+            readback_cropped_bgra(&device, &context, tex, 4, 3, 1, 1).unwrap(),
+            black[28]
+        );
+    }
+
     fn dock_target() -> Target {
         Target {
             hwnd: 1,
@@ -404,6 +535,15 @@ mod tests {
                 dst_size: [1577, 280],
             }
         );
+
+        // The texture extends 7 px below the visible window. Only 4 rows cover this lens.
+        let lens = Target {
+            pos: (target.pos.0, 2146),
+            size: (target.size.0, 64),
+            ..target
+        };
+        let plan = plan_window_copy(lens, visible, (824, 1960), (2471, 197)).unwrap();
+        assert_eq!(plan.source_rect(), [307, 186, 1577, 4]);
     }
 
     #[test]
