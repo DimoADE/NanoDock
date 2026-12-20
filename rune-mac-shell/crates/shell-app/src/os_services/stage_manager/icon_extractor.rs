@@ -646,8 +646,10 @@ pub(super) fn query_hwnd_exe_path(hwnd: HWND) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    let proc_handle: OwnedHandle =
-        OwnedHandle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let Ok(proc_handle) = OwnedHandle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return shell_win32::query_process_image_name_without_open_process(pid)
+            .map(|p| p.to_string_lossy().into_owned());
+    };
     let mut buf = [0u16; 512];
     let mut len = buf.len() as u32;
     unsafe {

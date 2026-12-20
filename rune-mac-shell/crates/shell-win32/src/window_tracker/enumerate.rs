@@ -25,7 +25,9 @@ pub(crate) use identity::{
     aumid_family_stem, is_explorer_file_manager, known_alias_family_stem, normalize_app_id,
 };
 
-pub use live_windows::{enumerate_taskbar_windows, get_foreground_info};
+pub use live_windows::{
+    enumerate_taskbar_windows, get_foreground_info, query_process_image_name_without_open_process,
+};
 pub(crate) use live_windows::{
     has_window_title_nonblocking, query_process_exe_and_aumid, query_window_aumid,
     read_window_title_nonblocking,

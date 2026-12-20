@@ -75,8 +75,54 @@ fn base_filter_input() -> WindowFilterInput {
         is_root_window: true,
         has_tasklist_deleted_prop: false,
         is_fullscreen_transparent_mask: false,
+        is_fullscreen_covering_monitor: false,
         owner_hwnd: None,
     }
+}
+
+#[test]
+fn fullscreen_games_and_borderless_popups_are_excluded_from_stage_manager() {
+    // 1. Known game executable in fullscreen/borderless (e.g. VALORANT via NT fallback).
+    let mut valorant = base_filter_input();
+    valorant.process_name_lower = "valorant-win64-shipping".into();
+    valorant.class_name = "UnrealWindow".into();
+    valorant.style = 0x9000_0000; // WS_POPUP | WS_VISIBLE (borderless)
+    valorant.width_px = 3840;
+    valorant.height_px = 2160;
+    valorant.is_fullscreen_covering_monitor = true;
+    assert_eq!(
+        classify_window_eligibility(&valorant),
+        WindowEligibility::Excluded("fullscreen_game")
+    );
+
+    // 2. Game engine class even when anti-cheat hides process name completely.
+    let mut ace_hidden = base_filter_input();
+    ace_hidden.process_name_lower.clear();
+    ace_hidden.class_name = "UnrealWindow".into();
+    ace_hidden.style = 0x9000_0000;
+    ace_hidden.is_fullscreen_covering_monitor = true;
+    assert_eq!(
+        classify_window_eligibility(&ace_hidden),
+        WindowEligibility::Excluded("fullscreen_game_engine")
+    );
+
+    // 3. Unlisted indie/custom game using borderless WS_POPUP covering monitor.
+    let mut unlisted_game = base_filter_input();
+    unlisted_game.process_name_lower = "brandnewgame".into();
+    unlisted_game.class_name = "CustomDX12Window".into();
+    unlisted_game.style = 0x9000_0000;
+    unlisted_game.is_fullscreen_covering_monitor = true;
+    assert_eq!(
+        classify_window_eligibility(&unlisted_game),
+        WindowEligibility::Excluded("fullscreen_borderless_window")
+    );
+
+    // 4. Normal windowed desktop app remains managed.
+    let normal = base_filter_input();
+    assert_eq!(
+        classify_window_eligibility(&normal),
+        WindowEligibility::ManagedTopLevel
+    );
 }
 
 #[test]

@@ -419,6 +419,57 @@ index 83d5c03e0..1033be9e2 100644
      }
  
      /// A visual under the UI's that shows the DirectComposition surface `handle` (a playing clip's
+diff --git a/crates/rune/src/platform/win32/occlusion.rs b/crates/rune/src/platform/win32/occlusion.rs
+index 13249e096..fb40e02ed 100644
+--- a/crates/rune/src/platform/win32/occlusion.rs
++++ b/crates/rune/src/platform/win32/occlusion.rs
+@@ -45,7 +45,7 @@ pub(crate) fn look(window: &winit::window::Window) -> Found {
+     }
+     // SAFETY: plain queries on a live top-level window.
+     unsafe {
+-        if IsWindowVisible(hwnd) == 0 { return Found::Seen; }
++        if IsWindowVisible(hwnd) == 0 { return Found::Covered; }
+         if IsIconic(hwnd) != 0 || cloaked(hwnd).is_some_and(|c| c & DWM_CLOAKED_SHELL != 0) { return Found::Covered; }
+     }
+     walk(hwnd)
+@@ -146,8 +146,12 @@ fn opaque_rect(hwnd: HWND) -> Option<RECT> {
+         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+         // Clicks fall through it.
+         if ex & WS_EX_TRANSPARENT != 0 { return None; }
+-        // Floating windows can be larger than what they draw; the taskbar isn't.
+-        if (ex & WS_EX_TOOLWINDOW != 0 || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_POPUP != 0) && !taskbar(hwnd) { return None; }
++        // Floating windows can be larger than what they draw; the taskbar and full-monitor
++        // fullscreen popups (games, fullscreen video/browsers) aren't.
++        let is_tool = ex & WS_EX_TOOLWINDOW != 0;
++        let is_popup = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_POPUP != 0;
++        if is_tool && !taskbar(hwnd) { return None; }
++        if is_popup && !taskbar(hwnd) && !covers_monitor(hwnd) { return None; }
+         if ex & WS_EX_LAYERED != 0 {
+             let (mut key, mut alpha, mut flags) = (0u32, 0u8, 0u32);
+             // Fails for a window drawn with UpdateLayeredWindow: per-pixel alpha.
+@@ -199,3 +203,22 @@ fn taskbar(hwnd: HWND) -> bool {
+     let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+     n > 0 && String::from_utf16_lossy(&class[..n as usize]) == "Shell_TrayWnd"
+ }
++
++/// Whether `hwnd`'s DWM frame covers the entire monitor it sits on (e.g. borderless/exclusive
++/// fullscreen games that use `WS_POPUP`).
++fn covers_monitor(hwnd: HWND) -> bool {
++    let Some(r) = bounds(hwnd) else { return false };
++    // SAFETY: plain monitor query for a live top-level window.
++    unsafe {
++        let mut info: MONITORINFO = std::mem::zeroed();
++        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
++        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
++            return false;
++        }
++        let m = info.rcMonitor;
++        r.left <= m.left + 2
++            && r.top <= m.top + 2
++            && r.right >= m.right - 2
++            && r.bottom >= m.bottom - 2
++    }
++}
 diff --git a/crates/rune/src/render/image_tests.rs b/crates/rune/src/render/image_tests.rs
 index 5366c2c6e..76f2c9a13 100644
 --- a/crates/rune/src/render/image_tests.rs
@@ -1080,3 +1131,15 @@ index d63690b1b..4fbed055c 100644
          if let Some(surface) = self.surface.as_ref() {
              self.native.slot_wake.reconfigure_surface(surface);
          }
+diff --git a/crates/rune/src/window/win32/look.rs b/crates/rune/src/window/win32/look.rs
+index 2cb936cca..e682fb9f9 100644
+--- a/crates/rune/src/window/win32/look.rs
++++ b/crates/rune/src/window/win32/look.rs
+@@ -85,6 +85,7 @@ impl crate::window::host::Host {
+     pub(in crate::window) fn look(&mut self) {
+         if !self.life.shown() { return; }
+         let Some(w) = self.win.as_mut() else { return };
++        if w.first_frame.revealing() { return; }
+         let now = crate::time::now();
+         let (look, effect) = w.native.look.step(LookEvent::Frame { now });
+         w.native.look = look;

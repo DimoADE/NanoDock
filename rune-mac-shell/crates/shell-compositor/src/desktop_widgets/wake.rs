@@ -31,6 +31,7 @@ pub struct DesktopWidgetsSurfaceWakeHandle {
     hwnd: Arc<AtomicIsize>,
     pub(super) sync_pending: Arc<AtomicBool>,
     pub(super) zorder_dirty: Arc<AtomicBool>,
+    pub(super) fullscreen_suspended: Arc<AtomicBool>,
     pub(super) dpi_scale_bits: Arc<AtomicU32>,
     desired_target: Arc<Mutex<Option<DesktopWidgetsSurfaceTarget>>>,
     hit_regions: InteractiveHitRegions,
@@ -57,6 +58,7 @@ impl DesktopWidgetsSurfaceWakeHandle {
             hwnd: Arc::new(AtomicIsize::new(0)),
             sync_pending: Arc::new(AtomicBool::new(false)),
             zorder_dirty: Arc::new(AtomicBool::new(false)),
+            fullscreen_suspended: Arc::new(AtomicBool::new(false)),
             dpi_scale_bits: Arc::new(AtomicU32::new(safe_dpi.to_bits())),
             desired_target: Arc::new(Mutex::new(None)),
             hit_regions,
@@ -294,8 +296,27 @@ impl DesktopWidgetsSurfaceWakeHandle {
         let _ = self.post_sync();
     }
 
+    /// Returns `true` while a fullscreen app or game owns this monitor and desktop widget Z-order
+    /// re-anchoring is paused to avoid UI-thread churn.
+    #[inline]
+    pub fn is_fullscreen_suspended(&self) -> bool {
+        self.fullscreen_suspended.load(Ordering::Acquire)
+    }
+
+    /// Pauses or resumes desktop widget Z-order re-anchoring for a fullscreen app/game.
+    /// Resuming after suspension triggers a single clean asynchronous Z-order reconciliation.
+    pub fn set_fullscreen_suspended(&self, suspended: bool) {
+        let prev = self.fullscreen_suspended.swap(suspended, Ordering::AcqRel);
+        if prev && !suspended {
+            self.request_zorder_reanchor();
+        }
+    }
+
     /// Marks desktop Z-order dirty and posts an asynchronous UI-thread reconciliation tick.
     pub fn request_zorder_reanchor(&self) {
+        if self.fullscreen_suspended.load(Ordering::Acquire) {
+            return;
+        }
         self.zorder_dirty.store(true, Ordering::Release);
         let _ = self.post_sync();
     }

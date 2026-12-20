@@ -665,6 +665,9 @@ impl MenuBarCompositorState {
         *self.layout_slot.write().unwrap_or_else(|e| e.into_inner()) = layout;
         self.window_handle = Some(handle.clone());
         self.hwnd = hwnd;
+        if self.is_primary {
+            crate::watchdog::register_ui_probe_hwnd(hwnd);
+        }
         // NOTE: `configure_menubar_overlay_window` and initial `position_window_px` were already
         // executed OUTSIDE `Mutex<MenuBarCompositorState>` by `prepare_menubar_hwnd_unlocked`.
         let click_logger = is_debug_log_enabled().then(|| {

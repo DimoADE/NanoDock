@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -117,6 +120,39 @@ fn query_process_creation_time(handle: windows::Win32::Foundation::HANDLE) -> u6
     }
 }
 
+/// Resolves a process's image path or basename without opening a process handle, bypassing
+/// anti-cheat kernel callbacks (`ObRegisterCallbacks`) that strip `OpenProcess` rights.
+///
+/// Uses `NtQuerySystemInformation(SystemProcessIdInformation)` first (O(1), microseconds) and
+/// falls back to `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` when needed.
+pub fn query_process_image_name_without_open_process(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    if let Some(nt_path) = crate::nt_query_process_image_path_by_pid(pid) {
+        return Some(nt_path);
+    }
+    let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let snap = OwnedHandle::from_raw(snap_raw)?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap.0, &mut entry) }.is_err() {
+        return None;
+    }
+    loop {
+        if entry.th32ProcessID == pid {
+            let name = utf16_slice_to_string(&entry.szExeFile);
+            return (!name.is_empty()).then(|| PathBuf::from(name));
+        }
+        if unsafe { Process32NextW(snap.0, &mut entry) }.is_err() {
+            break;
+        }
+    }
+    None
+}
+
 /// Resolves `(exe_path, aumid)` for `pid` with a `(pid, creation_time)` cache and short 500ms
 /// zero-`OpenProcess` TTL so repeated lookups avoid calling `OpenProcess` /
 /// `QueryFullProcessImageNameW(..., PROCESS_NAME_WIN32, ...)` — which on Windows 11 issues 6
@@ -136,7 +172,19 @@ pub(crate) fn query_process_exe_and_aumid(pid: u32) -> (Option<PathBuf>, Option<
     }
 
     let Ok(handle) = OwnedHandle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-        return (None, None);
+        let fallback_path = query_process_image_name_without_open_process(pid);
+        if let Ok(mut guard) = process_identity_cache().lock() {
+            guard.insert(
+                pid,
+                CachedProcessIdentity {
+                    creation_time: 0,
+                    cached_at: now,
+                    exe_path: fallback_path.clone(),
+                    aumid: None,
+                },
+            );
+        }
+        return (fallback_path, None);
     };
 
     let creation_time = query_process_creation_time(handle.0);

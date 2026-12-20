@@ -35,7 +35,8 @@ pub use enumerate::{
     is_shell_desktop_or_taskbar_class, is_taskbar_eligible_window,
     is_taskbar_eligible_window_with_props, load_pinned_shortcuts_from_dir,
     load_pinned_taskbar_shortcuts, merge_pinned_and_running, normalize_helper_exe_path,
-    normalize_path_key, pinned_match_score, resolve_shortcut_target_meta,
+    normalize_path_key, pinned_match_score, query_process_image_name_without_open_process,
+    resolve_shortcut_target_meta,
     set_ignore_background_processes, squirrel_stub_matches,
 };
 pub(crate) use enumerate::{
@@ -67,7 +68,8 @@ pub use fullscreen::{
     detect_active_screenshot_overlay, evaluate_fullscreen_monitor_ids, evaluate_immersive_hide,
     fullscreen_monitor_ids, fullscreen_monitor_ids_ignoring, is_bottom_aero_snap_rect,
     is_clip_rect_confined_to_window, is_foreground_maximized_on_primary,
-    is_fullscreen_window_candidate, is_known_screenshot_tool_exe, is_monitor_fullscreen,
+    is_fullscreen_window_candidate, is_game_engine_window_class, is_game_executable,
+    is_known_screenshot_tool_exe, is_monitor_fullscreen,
     is_native_popup_menu_open, is_primary_monitor_fullscreen, is_screenshot_or_overlay_exe,
     is_screenshot_overlay_class, is_screenshot_overlay_hwnd_still_active,
     is_transient_unreserved_maximized_window, is_true_fullscreen_window_on_monitor,

@@ -15,6 +15,7 @@ pub mod filter;
 mod flight_ctrl;
 mod flight_launch;
 pub mod flight_wnd;
+mod fullscreen_guard;
 pub mod icon_extractor;
 pub mod mouse_hook;
 mod overlay_scene;

@@ -481,7 +481,9 @@ unsafe fn desktop_widgets_subclass_proc_inner(
                         (*wp).flags.0 |= SWP_NOZORDER.0;
                         if dw_ref_data != 0 {
                             let st = &*(dw_ref_data as *const DesktopWidgetsSubclassState);
-                            st.wake.request_zorder_reanchor();
+                            if !st.wake.is_fullscreen_suspended() {
+                                st.wake.request_zorder_reanchor();
+                            }
                         }
                     }
                 }
@@ -688,6 +690,7 @@ impl DesktopWidgetsSurfaceController {
         }
         if zorder_dirty
             && self.visible
+            && !self.subclass.state.wake.is_fullscreen_suspended()
             && let Some(rect) = self.last_rect_px
         {
             let misplaced = is_desktop_widgets_zorder_misplaced(self.hwnd);

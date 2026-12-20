@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, LWA_ALPHA,
     RegisterWindowMessageW, SW_HIDE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -582,6 +582,9 @@ pub fn set_shell_overlay_fullscreen_hidden(
                     e.to_string(),
                 )
             })?;
+            // Promptly deliver a fresh `WM_PAINT` so Rune's occlusion tracker observes
+            // `IsWindowVisible != 0` and clears `Cover::Windows` on the first frame.
+            let _ = InvalidateRect(Some(hwnd_win), None, false);
         }
         if let (Some(bd), Some((region, scale))) = (backdrop, restore_region) {
             bd.update_region(region, scale)?;

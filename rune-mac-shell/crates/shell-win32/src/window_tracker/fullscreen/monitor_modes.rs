@@ -384,15 +384,16 @@ pub(super) fn read_process_exe_name(pid: u32) -> String {
 
 // Exact image basenames only. Launchers, generic runtimes and store paths also host
 // non-games, so the Start menu's broad category keywords are unsuitable here.
-pub(super) fn is_game_executable(name: &str) -> bool {
+pub fn is_game_executable(name: &str) -> bool {
     const GAMES: &[&str] = &[
-        "cs2.exe", "dota2.exe", "Deadlock.exe", "League of Legends.exe",
+        "cs2.exe", "csgo.exe", "dota2.exe", "Deadlock.exe", "League of Legends.exe",
         "VALORANT-Win64-Shipping.exe", "Overwatch.exe", "TslGame.exe", "r5apex.exe",
         "r5apex_dx12.exe", "FortniteClient-Win64-Shipping.exe", "RainbowSix.exe",
         "RainbowSix_Vulkan.exe", "RainbowSix_DX11.exe", "EscapeFromTarkov.exe",
         "bf2042.exe", "cod.exe", "DeltaForceClient-Win64-Shipping.exe",
         "Marvel-Win64-Shipping.exe", "NarakaBladepoint.exe", "GenshinImpact.exe",
         "YuanShen.exe", "StarRail.exe", "ZenlessZoneZero.exe", "BH3.exe",
+        "Client-Win64-Shipping.exe", "CrossFire.exe", "crossfire.exe", "cf.exe",
         "Minecraft.Windows.exe", "RobloxPlayerBeta.exe",
         "Terraria.exe", "Stardew Valley.exe", "Palworld-Win64-Shipping.exe",
         "GTA5.exe", "GTA5_Enhanced.exe", "RDR2.exe", "Cyberpunk2077.exe",
@@ -404,8 +405,33 @@ pub(super) fn is_game_executable(name: &str) -> bool {
         "Hearthstone.exe", "StarCraft II.exe", "SC2_x64.exe", "ffxiv_dx11.exe",
         "PathOfExile_x64.exe", "PathOfExileSteam.exe", "PathOfExile2.exe",
         "RocketLeague.exe", "RustClient.exe", "WarThunder.exe", "WorldOfTanks.exe",
+        "LostArk.exe", "osu!.exe", "StreetFighter6.exe", "FC24.exe", "FC25.exe",
+        "NBA2K25.exe", "Hades2.exe", "hollow_knight.exe",
     ];
     GAMES.iter().any(|exe| name.eq_ignore_ascii_case(exe))
+}
+
+/// Returns `true` when `class_name` belongs to a dedicated 3D game engine window class
+/// (Unreal, Unity, Source/Valve, Riot, Rockstar, CryEngine, Frostbite, SDL/GLFW games),
+/// used alongside fullscreen geometry to keep Stage Manager from managing or WGC-capturing
+/// fullscreen games even when the game is unlisted or anti-cheat hides its image path.
+pub fn is_game_engine_window_class(class_name: &str) -> bool {
+    const GAME_CLASSES: &[&str] = &[
+        "UnrealWindow",
+        "LaunchUnrealUWindowsClient",
+        "UnityWndClass",
+        "Valve001",
+        "RiotWindowClass",
+        "CryENGINE",
+        "grcWindow",
+        "Frostbite",
+        "GxWindowClass",
+        "FFXIVGAME",
+        "Direct3DWindowClass",
+        "SDL_app",
+        "GLFW30",
+    ];
+    GAME_CLASSES.iter().any(|c| class_name.eq_ignore_ascii_case(c))
 }
 
 struct OwnedProbe {
@@ -778,5 +804,21 @@ mod tests {
         assert!(scan(&browser).tray_covering_windows.is_empty());
         let closed = classify_window_snapshot(&[messenger], false, None, &[]);
         assert!(closed.tray_covering_windows.is_empty());
+    }
+
+    #[test]
+    fn anti_cheat_fallback_resolves_current_process_image_without_open_process() {
+        let pid = std::process::id();
+        let path = crate::query_process_image_name_without_open_process(pid)
+            .expect("NtQuerySystemInformation / Toolhelp32 fallback must resolve current PID");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(name.ends_with(".exe"), "expected .exe image basename, got {name:?}");
+        assert!(is_game_executable("VALORANT-Win64-Shipping.exe"));
+        assert!(is_game_engine_window_class("UnrealWindow"));
+        assert!(!is_game_engine_window_class("Chrome_WidgetWin_1"));
     }
 }

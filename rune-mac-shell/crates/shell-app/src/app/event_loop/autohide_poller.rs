@@ -60,6 +60,7 @@ struct PollerLoopState {
     corners: shell_win32::interaction::hot_corners::HotCorners,
     started_at: Instant,
     display_burst_until_ms: u64,
+    deferred_display_relayout_after_fs: bool,
     last_cursor: Option<(i32, i32)>,
     last_activity_ms: u64,
     prev_cursor_speed: Option<(i32, i32, u64)>,
@@ -143,6 +144,7 @@ fn run_autohide_poller_loop(svc: PollerServices) {
         corners: Default::default(),
         started_at: Instant::now(),
         display_burst_until_ms: 0,
+        deferred_display_relayout_after_fs: false,
         last_cursor: None,
         last_activity_ms: 0,
         prev_cursor_speed: None,
@@ -202,6 +204,8 @@ fn run_autohide_poller_loop(svc: PollerServices) {
                 frame.cursor_opt,
                 frame.mouse_button_down,
                 true,
+                &state.ecology.cached_fs_monitors,
+                state.ecology.game_monitor,
             );
             state.last_cursor = frame.cursor_opt;
             state.last_activity_ms = now_ms;
@@ -406,6 +410,8 @@ fn tick_dock_and_overlay_surfaces(
         frame.cursor_opt,
         frame.mouse_button_down,
         false,
+        &state.ecology.cached_fs_monitors,
+        state.ecology.game_monitor,
     );
 
     let sec_active = tick_secondary_menubars_fullscreen(SecondaryMenubarsFsCtx {
@@ -480,6 +486,8 @@ fn sync_desktop_widgets_click_through(
     cursor_opt: Option<(i32, i32)>,
     mouse_button_down: bool,
     force_click_through: bool,
+    fullscreen_monitors: &HashSet<isize>,
+    game_monitor: Option<isize>,
 ) {
     let surfaces = runtime.desktop_widgets_surfaces_snapshot();
     if surfaces.is_empty() {
@@ -488,10 +496,13 @@ fn sync_desktop_widgets_click_through(
     }
     hitting_monitors.retain(|key| surfaces.iter().any(|(live, _, _)| live == key));
     for (surf_key, wake, handle_opt) in surfaces {
+        let monitor_fs =
+            fullscreen_monitors.contains(&surf_key) || game_monitor == Some(surf_key);
+        wake.set_fullscreen_suspended(monitor_fs);
         let hitting = wake.sync_click_through_from_live_cursor(
             cursor_opt,
             mouse_button_down,
-            force_click_through,
+            force_click_through || monitor_fs,
         );
         let was_hitting = hitting_monitors.contains(&surf_key);
         if was_hitting && !hitting
@@ -523,7 +534,26 @@ fn poll_display_change_burst(
     // `motion_config.json` hot-reload (0 Hz Win32 syscalls when idle).
     let _ = svc.runtime.poll_motion_config_reload();
     let display_dirty = svc.runtime.take_display_dirty();
-    if display_dirty || now_ms < state.display_burst_until_ms {
+    let primary_hmon = svc.runtime.primary_monitor_id();
+    let fullscreen_blocks_relayout = state.ecology.game_monitor.is_some()
+        || (primary_hmon != 0 && state.ecology.cached_fs_monitors.contains(&primary_hmon))
+        || svc.runtime.fullscreen_active.load(Ordering::Acquire);
+    if fullscreen_blocks_relayout {
+        if display_dirty {
+            // Exclusive-fullscreen games frequently switch display resolution temporarily
+            // (e.g. 4K -> 1080p/1280x960). Defer relayout until fullscreen ends so hidden
+            // MenuBar/Dock/DesktopWidgets/Workarea are never resized to transient game modes.
+            state.deferred_display_relayout_after_fs = true;
+            state.display_burst_until_ms = 0;
+        }
+        return display_dirty;
+    }
+    let resumed_after_fs = state.deferred_display_relayout_after_fs;
+    if resumed_after_fs {
+        state.deferred_display_relayout_after_fs = false;
+        state.display_burst_until_ms = now_ms.saturating_add(1500);
+    }
+    if display_dirty || resumed_after_fs || now_ms < state.display_burst_until_ms {
         if display_dirty {
             state.display_burst_until_ms = now_ms.saturating_add(1500);
         }
@@ -547,12 +577,16 @@ fn poll_display_change_burst(
                     &pop_ui,
                     &sp_ui,
                     &apps_ui,
-                    "wm_display_burst",
+                    if resumed_after_fs {
+                        "wm_display_after_fullscreen"
+                    } else {
+                        "wm_display_burst"
+                    },
                 );
             });
         }
     }
-    display_dirty
+    display_dirty || resumed_after_fs
 }
 
 fn poll_hud_expiry_and_hot_actions(svc: &PollerServices) -> bool {

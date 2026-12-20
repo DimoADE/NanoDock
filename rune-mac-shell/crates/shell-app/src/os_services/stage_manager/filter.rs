@@ -12,12 +12,13 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetPropW,
-    GetWindowLongW, GetWindow, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
-    InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible, WINDOWPLACEMENT, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
+    GetPropW, GetWindowLongW, GetWindow, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible,
+    WINDOWPLACEMENT, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, w};
 
@@ -99,6 +100,7 @@ pub struct WindowFilterInput {
     pub is_root_window: bool,
     pub has_tasklist_deleted_prop: bool,
     pub is_fullscreen_transparent_mask: bool,
+    pub is_fullscreen_covering_monitor: bool,
     pub owner_hwnd: Option<isize>,
 }
 
@@ -186,6 +188,29 @@ pub fn classify_window_eligibility(input: &WindowFilterInput) -> WindowEligibili
     const WS_CAPTION_BIT: u32 = 0x00C0_0000;
     let is_topmost = (input.ex_style & WS_EX_TOPMOST.0) != 0;
     let is_borderless = (input.style & WS_CAPTION_BIT) == 0;
+    let is_popup = (input.style & WS_POPUP_BIT) != 0;
+
+    if !input.is_stage_cloaked {
+        let is_game_exe = !input.process_name_lower.is_empty() && {
+            let exe_candidate = if input.process_name_lower.ends_with(".exe") {
+                std::borrow::Cow::Borrowed(input.process_name_lower.as_str())
+            } else {
+                std::borrow::Cow::Owned(format!("{}.exe", input.process_name_lower))
+            };
+            shell_win32::is_game_executable(exe_candidate.as_ref())
+        };
+        let is_game_class = shell_win32::is_game_engine_window_class(&input.class_name);
+        if is_game_exe && (input.is_fullscreen_covering_monitor || is_borderless || is_popup) {
+            return WindowEligibility::Excluded("fullscreen_game");
+        }
+        if is_game_class && (input.is_fullscreen_covering_monitor || is_borderless) {
+            return WindowEligibility::Excluded("fullscreen_game_engine");
+        }
+        if input.is_fullscreen_covering_monitor && (is_borderless || is_popup) {
+            return WindowEligibility::Excluded("fullscreen_borderless_window");
+        }
+    }
+
     if is_topmost && !has_appwindow && (input.owner_hwnd.is_some() || is_borderless) {
         return WindowEligibility::Excluded("topmost_transient");
     }
@@ -342,6 +367,8 @@ pub(super) fn probe_single_window(
     let is_own_process = owner_pid == std::process::id();
     let is_own_shell_hwnd = own_hwnds.contains(&raw)
         || (is_own_process && !shell_win32::is_own_app_window(raw));
+    let is_fullscreen_covering_monitor =
+        !is_iconic && !stage_cloaked_this && is_rect_covering_monitor(hwnd, (l, t, r, b));
     let filter_in = WindowFilterInput {
         hwnd: raw,
         is_valid_window: true,
@@ -360,6 +387,7 @@ pub(super) fn probe_single_window(
         is_root_window,
         has_tasklist_deleted_prop,
         is_fullscreen_transparent_mask,
+        is_fullscreen_covering_monitor,
         owner_hwnd: owner_opt,
     };
 
@@ -391,6 +419,106 @@ pub(super) fn probe_single_window(
 
 /// Probes a single HWND cleanly for `desktop_rect_dip`, `monitor_device`, `dpi_scale`, and
 /// `is_minimized` updates without blocking UI threads.
+pub(super) fn is_rect_covering_monitor(hwnd: HWND, rect_px: (i32, i32, i32, i32)) -> bool {
+    if hwnd.0.is_null() || rect_px.2 <= rect_px.0 || rect_px.3 <= rect_px.1 {
+        return false;
+    }
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return false;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
+        return false;
+    }
+    let m = info.rcMonitor;
+    shell_win32::rect_covers_monitor_with_tolerance(rect_px, (m.left, m.top, m.right, m.bottom), 2)
+}
+
+/// Returns `true` when `hwnd` is a visible, non-shell fullscreen window or fullscreen game
+/// (exclusive D3D fullscreen, borderless fullscreen game, or `WS_POPUP` covering `rcMonitor`).
+pub(super) fn is_hwnd_fullscreen_game_or_exclusive(
+    hwnd: HWND,
+    own_hwnds: &HashSet<isize>,
+) -> bool {
+    const WS_CAPTION_BIT: u32 = 0x00C0_0000;
+    const WS_POPUP_BIT: u32 = 0x8000_0000;
+
+    let raw = hwnd.0 as isize;
+    if raw == 0
+        || own_hwnds.contains(&raw)
+        || !unsafe { IsWindow(Some(hwnd)).as_bool() }
+        || !unsafe { IsWindowVisible(hwnd).as_bool() }
+        || unsafe { IsIconic(hwnd).as_bool() }
+    {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == std::process::id() && !shell_win32::is_own_app_window(raw) {
+        return false;
+    }
+    let cls = window_class_name(hwnd);
+    if PROTECTED_SYSTEM_CLASSES
+        .iter()
+        .any(|c| cls.eq_ignore_ascii_case(c))
+    {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
+        return false;
+    }
+    let rc = query_extended_or_window_rect(hwnd);
+    let covers_mon = is_rect_covering_monitor(hwnd, (rc.left, rc.top, rc.right, rc.bottom));
+    if !covers_mon {
+        return false;
+    }
+    if unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+    {
+        return true;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let is_borderless = (style & WS_CAPTION_BIT) == 0;
+    let is_popup = (style & WS_POPUP_BIT) != 0;
+    if is_borderless || is_popup || shell_win32::is_game_engine_window_class(&cls) {
+        return true;
+    }
+    if let Some(exe) = query_hwnd_exe_path(hwnd)
+        && let Some(name) = Path::new(&exe).file_name().and_then(|n| n.to_str())
+        && shell_win32::is_game_executable(name)
+    {
+        return true;
+    }
+    false
+}
+
+/// Fast O(1) `T4`-local check returning the Win32 display device name(s) (e.g. `\\.\DISPLAY1`)
+/// currently owned by a foreground fullscreen app or game, independent of main-UI-thread topology
+/// lag or transient exclusive-fullscreen resolution changes.
+pub(super) fn query_live_fullscreen_monitor_devices(own_hwnds: &HashSet<isize>) -> HashSet<String> {
+    let mut devices = HashSet::new();
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return devices;
+    }
+    let d3d_fs = unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN);
+    if d3d_fs || is_hwnd_fullscreen_game_or_exclusive(fg, own_hwnds) {
+        let dev = query_monitor_device_name(fg);
+        if !dev.is_empty() {
+            devices.insert(dev);
+        }
+    }
+    devices
+}
+
 pub(super) fn query_extended_or_window_rect(hwnd: HWND) -> RECT {
     let mut rc = RECT::default();
     let ok = unsafe {

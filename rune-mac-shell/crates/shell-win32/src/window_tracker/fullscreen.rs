@@ -17,8 +17,10 @@ pub use immersive::{
     query_immersive_hide_snapshot,
 };
 pub use monitor_modes::{
-    MonitorWindowMode, MonitorWindowProbe, MonitorWindowSnapshot, FullscreenWatch, classify_monitor_window_modes,
-    query_monitor_window_modes, query_monitor_window_modes_with_maximized, query_monitor_window_snapshot,
+    FullscreenWatch, MonitorWindowMode, MonitorWindowProbe, MonitorWindowSnapshot,
+    classify_monitor_window_modes, is_game_engine_window_class, is_game_executable,
+    query_monitor_window_modes, query_monitor_window_modes_with_maximized,
+    query_monitor_window_snapshot,
 };
 pub use predicates::{
     is_bottom_aero_snap_rect, is_fullscreen_window_candidate, is_known_screenshot_tool_exe,

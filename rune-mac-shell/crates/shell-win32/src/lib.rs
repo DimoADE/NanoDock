@@ -381,7 +381,8 @@ pub use window_tracker::{
     is_bottom_dock_obstructed, is_clip_rect_confined_to_window,
     is_eligible_foreground_menubar_window, is_empty_immersive_shell_host,
     is_focus_or_minimize_win_event, is_foreground_location_dirty,
-    is_foreground_maximized_on_primary, is_fullscreen_window_candidate, is_known_screenshot_tool_exe,
+    is_foreground_maximized_on_primary, is_fullscreen_window_candidate, is_game_engine_window_class,
+    is_game_executable, is_known_screenshot_tool_exe,
     is_manageable_foreground_window, is_monitor_fullscreen, is_native_popup_menu_open,
     is_primary_monitor_fullscreen, is_screenshot_or_overlay_exe, is_screenshot_overlay_class,
     is_screenshot_overlay_dirty,
@@ -396,7 +397,7 @@ pub use window_tracker::{
     normalize_helper_exe_path, normalize_path_key, pinned_match_score,
     probe_foreground_window_mode, promote_launched_window_to_foreground,
     query_active_focus_monitor, query_active_screenshot_overlay, query_immersive_hide_snapshot,
-    query_monitor_window_modes,
+    query_monitor_window_modes, query_process_image_name_without_open_process,
     query_primary_usable_desktop_rect, query_should_dodge_maximized_windows,
     query_should_dodge_windows, query_usable_desktop_rect_for_hwnd,
     query_usable_desktop_rect_for_hwnd_on_active_dock, query_user_preferred_ui_languages,
@@ -619,6 +620,65 @@ pub fn nt_suspend_process(handle: windows::Win32::Foundation::HANDLE) -> i32 {
 #[inline]
 pub fn nt_resume_process(handle: windows::Win32::Foundation::HANDLE) -> i32 {
     unsafe { NtResumeProcess(handle) }
+}
+
+/// Queries a process's NT image path (e.g. `\Device\HarddiskVolume3\...\VALORANT-Win64-Shipping.exe`)
+/// via `NtQuerySystemInformation(SystemProcessIdInformation)` without calling `OpenProcess`,
+/// bypassing kernel anti-cheat `ObRegisterCallbacks` handle-access stripping (Tencent ACE,
+/// Riot Vanguard, EasyAntiCheat, BattlEye).
+pub fn nt_query_process_image_path_by_pid(pid: u32) -> Option<std::path::PathBuf> {
+    const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+    if pid == 0 {
+        return None;
+    }
+    #[repr(C)]
+    struct NtUnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct SystemProcessIdInformation {
+        process_id: usize,
+        image_name: NtUnicodeString,
+    }
+
+    let mut buf = vec![0u16; 512];
+    for _ in 0..2 {
+        let max_bytes = (buf.len().saturating_mul(2)).min(u16::MAX as usize) as u16;
+        let mut info = SystemProcessIdInformation {
+            process_id: pid as usize,
+            image_name: NtUnicodeString {
+                length: 0,
+                maximum_length: max_bytes,
+                buffer: buf.as_mut_ptr(),
+            },
+        };
+        let mut return_len: u32 = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_ID_INFORMATION,
+                (&mut info as *mut SystemProcessIdInformation).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<SystemProcessIdInformation>() as u32,
+                &mut return_len,
+            )
+        };
+        if status >= 0 {
+            let char_len = (info.image_name.length as usize / 2).min(buf.len());
+            if char_len == 0 {
+                return None;
+            }
+            let path_str = utf16_slice_to_string(&buf[..char_len]);
+            return (!path_str.is_empty()).then(|| std::path::PathBuf::from(path_str));
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH && info.image_name.maximum_length > max_bytes {
+            let needed_chars = ((info.image_name.maximum_length as usize) / 2 + 1).min(32_768);
+            buf.resize(needed_chars, 0);
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 /// Thin wrapper around `ntdll!NtQueryObject`. Returns `(ntstatus, return_length)`.

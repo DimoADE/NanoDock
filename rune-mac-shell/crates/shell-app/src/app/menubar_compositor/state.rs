@@ -275,6 +275,14 @@ impl MenuBarCompositorState {
                 eprintln!("[shell-app] MenuBar begin_fullscreen_show failed: {err}");
             }
         }
+        if self
+            .pending_reconfigure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            let _ = self.post_state_updated();
+        }
     }
 
     pub(crate) fn finish_fullscreen_show(&mut self) {

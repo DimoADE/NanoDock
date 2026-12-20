@@ -28,6 +28,10 @@ use super::cloak::{
 use super::drag_overlay::StageDragVisualState;
 use super::filter::{enumerate_stage_windows, query_foreground_root_owner_hwnd};
 use super::flight_wnd::StageFlightCanvasWindow;
+use super::fullscreen_guard::{
+    FullscreenGuardState, needs_periodic_fullscreen_sweep, next_deferred_rebuild_wait_ms,
+    tick_liveness_and_fullscreen,
+};
 use super::icon_extractor::{DockIconLookupFn, IconArrayGpuCache, StaIconWorker};
 use super::mouse_hook::MouseSeamHookGuard;
 use super::overlay_scene::StageGpuShared;
@@ -603,6 +607,7 @@ pub(super) struct OrchestratorState {
     pub(super) screenshot_yielded: bool,
     pub(super) screenshot_non_topmost_target: Option<isize>,
     pub(super) fullscreen_monitor_rects: Vec<(i32, i32, i32, i32)>,
+    pub(super) fs_guard: FullscreenGuardState,
     pub(super) wal: Option<WatchdogShmGuard>,
     pub(super) _icon_worker: StaIconWorker,
     pub(super) _winevent_guard: WinEventPumpGuard,
@@ -688,6 +693,7 @@ fn run_t4_orchestrator(
         screenshot_yielded: yield_snap.screenshot_yielded,
         screenshot_non_topmost_target: yield_snap.non_topmost_target_hwnd,
         fullscreen_monitor_rects: yield_snap.fullscreen_monitor_rects,
+        fs_guard: FullscreenGuardState::default(),
         wal,
         _icon_worker: icon_worker,
         _winevent_guard: winevent_guard,
@@ -762,7 +768,12 @@ fn run_t4_event_loop(st: &mut OrchestratorState) {
                     .clamp(8, 250) as u32;
                 next_ms = Some(next_ms.map_or(wgc_ms, |w| w.min(wgc_ms)));
             }
-            if st.engine.config.enabled && !st.engine.windows.is_empty() {
+            if let Some(rebuild_ms) = next_deferred_rebuild_wait_ms(st, now_wait) {
+                next_ms = Some(next_ms.map_or(rebuild_ms, |w| w.min(rebuild_ms)));
+            }
+            if st.engine.config.enabled
+                && (!st.engine.windows.is_empty() || needs_periodic_fullscreen_sweep(st))
+            {
                 let sweep_due = st.last_liveness_sweep_at + Duration::from_millis(1000);
                 let sweep_ms = sweep_due
                     .saturating_duration_since(now_wait)
@@ -807,13 +818,7 @@ fn run_t4_event_loop(st: &mut OrchestratorState) {
 
         let now = Instant::now();
         let in_move_size_now = st.drag_visuals.external.is_some();
-        if st.engine.config.enabled
-            && !in_move_size_now
-            && !st.engine.windows.is_empty()
-            && now.saturating_duration_since(st.last_liveness_sweep_at) >= Duration::from_millis(1000)
-        {
-            prune_dead_windows(st);
-        }
+        tick_liveness_and_fullscreen(st, now, in_move_size_now);
         let dt = if animating {
             now.saturating_duration_since(last_tick).as_secs_f32().clamp(0.001, 0.064)
         } else {

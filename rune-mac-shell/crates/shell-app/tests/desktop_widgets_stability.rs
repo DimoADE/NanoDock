@@ -286,6 +286,7 @@ fn desktop_widgets_window_always_excluded_from_stage_manager() {
         is_root_window: true,
         has_tasklist_deleted_prop: false,
         is_fullscreen_transparent_mask: false,
+        is_fullscreen_covering_monitor: false,
         owner_hwnd: None,
     };
     assert_eq!(

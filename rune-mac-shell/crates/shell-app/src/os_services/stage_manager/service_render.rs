@@ -17,6 +17,7 @@ use shell_win32::{query_system_reduce_transparency, read_apps_use_light_theme};
 
 use super::drag_overlay::push_pill_draw_cmd;
 use super::flight_wnd::{StageFlightCanvasWindow, StageFlightRenderInput};
+use super::fullscreen_guard::is_monitor_fullscreen;
 use super::overlay_scene::{
     StageBadgeDrawItem, StageBadgeGroupDrawCmd, StageCardDrawCmd, StageSidebarRenderInput,
 };
@@ -141,6 +142,9 @@ pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
     let mut active_stage_hwnds = Vec::new();
     let mut sidebar_groups: Vec<(bool, &[isize])> = Vec::new();
     for m in &st.topo {
+        if is_monitor_fullscreen(st, m) {
+            continue;
+        }
         let Some(ws) = st.engine.workspaces.get(&m.device) else {
             continue;
         };
@@ -467,7 +471,7 @@ pub(super) fn render_monitor_sidebar(
     reduce_transparency: bool,
     shell_anchors: Arc<Vec<isize>>,
 ) -> bool {
-    if !st.screenshot_yielded && st.fullscreen_monitor_rects.contains(&m.monitor_rect_phys) {
+    if !st.screenshot_yielded && is_monitor_fullscreen(st, m) {
         super::service_sidebar_input::clear_monitor_sidebar_hover_state(st, &m.device);
         if let Some(sidebar) = st.overlays.sidebars.get_mut(&m.device) {
             sidebar.hide();
@@ -680,10 +684,11 @@ pub(super) fn render_monitor_flight(
     append_flight_draws(st, m, dark, reduce_transparency, &mut cards_cmd, &mut badge_groups);
     append_fan_drag_preview_draws(st, m, dark, reduce_transparency, &mut cards_cmd, &mut badge_groups);
 
+    let hide_for_fs = !st.screenshot_yielded && is_monitor_fullscreen(st, m);
     let Some(flight_win) = st.overlays.flights.get_mut(&m.device) else {
         return false;
     };
-    if cards_cmd.is_empty() && badge_groups.is_empty() && solid_pills.is_empty() {
+    if hide_for_fs || (cards_cmd.is_empty() && badge_groups.is_empty() && solid_pills.is_empty()) {
         return flight_win.hide(&st.gpu);
     }
 

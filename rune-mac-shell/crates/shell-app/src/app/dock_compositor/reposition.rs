@@ -605,15 +605,25 @@ pub(crate) fn flush_pending_menubar_reconfigure_unlocked(
     let Some(comp_arc) = comp_arc else {
         return;
     };
-    let (hwnd, dpi_slot_opt) = {
+    let (hwnd, dpi_slot_opt, fullscreen_hidden) = {
         let comp = comp_arc.lock().unwrap_or_else(|e| e.into_inner());
-        (comp.hwnd, comp.pending_dpi_slot.clone())
+        (comp.hwnd, comp.pending_dpi_slot.clone(), comp.fullscreen_hidden)
     };
     if hwnd == 0 {
         return;
     }
 
     if let Some(layout) = next_layout {
+        if fullscreen_hidden {
+            // Never unhide (`SWP_SHOWWINDOW`) or thrash swapchain geometry while a fullscreen app
+            // or game owns the monitor (e.g. temporary lowered-resolution exclusive fullscreen).
+            // Re-stash the latest layout so `begin_fullscreen_show` flushes it cleanly on exit.
+            let mut slot = pending_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(layout);
+            }
+            return;
+        }
         if !validate_surface_size_px(layout.menubar_size_px.0, layout.menubar_size_px.1) {
             return;
         }

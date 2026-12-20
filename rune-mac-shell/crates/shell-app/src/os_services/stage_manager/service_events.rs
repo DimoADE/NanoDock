@@ -28,10 +28,11 @@ use super::drag_freeze::{
 };
 use super::flight_ctrl::FlightTickOutput;
 use super::filter::{
-    SingleProbe, probe_single_window, query_extended_or_window_rect,
-    query_reliable_desktop_rect_px,
+    SingleProbe, is_hwnd_fullscreen_game_or_exclusive, probe_single_window,
+    query_extended_or_window_rect, query_reliable_desktop_rect_px,
 };
 use super::flight_launch::launch_routed_flights;
+use super::fullscreen_guard::{handle_display_topology_changed, refresh_live_fullscreen_state};
 use super::process_watch::is_managed_window_alive;
 use super::service::{
     OrchestratorState, now_epoch_ms, rebuild_topology_and_hosts, save_config_to_disk,
@@ -60,16 +61,7 @@ pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
             }
             apply_config_change(st, cfg, now_ms);
         }
-        BusEvent::DisplayTopologyChanged => {
-            st.is_rdp = super::topology::detect_rdp_or_remote_session();
-            rebuild_topology_and_hosts(st);
-            if st.engine.config.enabled {
-                sync_all_windows_initial(st);
-                let eff = st.engine.enable_all();
-                apply_effects(st, eff);
-            }
-            st.mark_all_monitors_dirty();
-        }
+        BusEvent::DisplayTopologyChanged => handle_display_topology_changed(st),
         BusEvent::IconTextureReady { app_key, rgba_mip0_128 } => {
             if st.icons.on_icon_ready(&st.gpu, &app_key, rgba_mip0_128) {
                 st.mark_all_monitors_dirty();
@@ -107,6 +99,19 @@ pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
         BusEvent::WinShow(hwnd) if !st.screenshot_yielded => handle_win_show(st, hwnd),
         BusEvent::WinForeground(hwnd) => {
             if st.screenshot_yielded {
+                return;
+            }
+            let now = Instant::now();
+            refresh_live_fullscreen_state(st, now);
+            let own = snapshot_own_hwnds(st);
+            if is_hwnd_fullscreen_game_or_exclusive(HWND(hwnd as *mut c_void), &own) {
+                // Never adopt a fullscreen game/exclusive window into Stage Manager or cloak
+                // desktop apps around it; if it was tracked while still windowed at launch,
+                // evict it cleanly so WGC never captures the game surface.
+                if st.engine.is_tracked(hwnd) {
+                    purge_window_completely(st, hwnd);
+                }
+                st.mark_all_monitors_dirty();
                 return;
             }
             if st.engine.config.enabled
@@ -777,6 +782,7 @@ fn handle_overlay_yield_changed(
     st.screenshot_yielded = screenshot_yielded;
     st.screenshot_non_topmost_target = non_topmost_target_hwnd;
     st.fullscreen_monitor_rects = fullscreen_monitor_rects;
+    refresh_live_fullscreen_state(st, Instant::now());
 
     if screenshot_yielded {
         let mons: Vec<String> = st.topo.iter().map(|t| t.device.clone()).collect();

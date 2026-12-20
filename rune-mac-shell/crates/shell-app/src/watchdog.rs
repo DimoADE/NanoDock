@@ -12,18 +12,23 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shell_win32::{get_process_resource_snapshot, log_warn};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
     TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_INFORMATION,
+    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadTimes, OpenThread,
+    THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsWindow, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
 };
 
 use crate::os_services::raii_handles::{
@@ -39,7 +44,12 @@ pub const NT_HANDLE_LEAK_WARN_THRESHOLD: u32 = 3_500;
 /// Watchdog wake cadence (`5 seconds`, zero idle churn).
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 const FREEZE_LOG_THROTTLE_MS: u64 = 10_000;
-const GDI_LOG_THROTTLE_MS: u64 = 30_000;
+const SPIN_LOG_THROTTLE_MS: u64 = 15_000;
+const GDI_LOG_THROTTLE_MS: u32 = 30_000;
+/// Single-core UI thread CPU percentage threshold over a 5-second interval considered a spin.
+pub const UI_SPIN_CPU_PCT_THRESHOLD: u64 = 80;
+/// Number of consecutive 5-second hot samples (`>= 10 s`) required before logging a UI spin.
+pub const UI_SPIN_CONSECUTIVE_SAMPLES: u32 = 2;
 
 /// Diagnostic execution stage recorded around UI-thread callbacks so any stall identifies
 /// the exact operation in `%TEMP%\rune-mac-shell-freeze.log`.
@@ -110,6 +120,16 @@ static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 static LAST_UI_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 static CURRENT_UI_STAGE: AtomicU8 = AtomicU8::new(UiStage::Idle as u8);
 static UI_LOOP_STARTED: AtomicBool = AtomicBool::new(false);
+static UI_MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static UI_PROBE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Registers a top-level UI-thread `HWND` (e.g. primary MenuBar) used ONLY when a UI-thread CPU
+/// spin is already detected to verify whether the Win32 message pump is still responsive.
+#[inline]
+#[allow(dead_code)]
+pub fn register_ui_probe_hwnd(hwnd: isize) {
+    UI_PROBE_HWND.store(hwnd, Ordering::Release);
+}
 
 /// Returns monotonic milliseconds since process start (always `>= 1` once initialized).
 #[inline]
@@ -198,6 +218,74 @@ pub const fn evaluate_watchdog_sample(
         gdi_objects,
         user_objects,
     }
+}
+
+/// Pure evaluator detecting sustained main-UI-thread CPU spin even when `CURRENT_UI_STAGE` sits at
+/// `UiStage::Idle` (e.g. tight Rune/Win32 event-loop spin under exclusive fullscreen).
+/// Returns `(next_consecutive_hot_samples, Some(cpu_pct))` once the spin crosses
+/// [`UI_SPIN_CONSECUTIVE_SAMPLES`].
+pub const fn evaluate_ui_thread_spin(
+    delta_wall_ms: u64,
+    delta_cpu_ms: u64,
+    consecutive_hot: u32,
+) -> (u32, Option<u64>) {
+    if delta_wall_ms < 3_000 {
+        return (consecutive_hot, None);
+    }
+    let cpu_pct = delta_cpu_ms.saturating_mul(100) / delta_wall_ms;
+    if cpu_pct >= UI_SPIN_CPU_PCT_THRESHOLD {
+        let next = consecutive_hot.saturating_add(1);
+        let alert = if next >= UI_SPIN_CONSECUTIVE_SAMPLES {
+            Some(cpu_pct)
+        } else {
+            None
+        };
+        (next, alert)
+    } else {
+        (0, None)
+    }
+}
+
+#[inline]
+fn filetime_to_ms(ft: FILETIME) -> u64 {
+    let ticks_100ns = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    ticks_100ns / 10_000
+}
+
+fn query_thread_cpu_ms(thread_handle: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    let (mut creation, mut exit, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    unsafe { GetThreadTimes(thread_handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+        .ok()
+        .map(|()| filetime_to_ms(kernel).saturating_add(filetime_to_ms(user)))
+}
+
+fn probe_ui_pump_responsive() -> Option<bool> {
+    let raw = UI_PROBE_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return None;
+    }
+    let mut res = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            1_500,
+            Some(&mut res),
+        )
+    };
+    Some(ok.0 != 0)
 }
 
 /// Maximum number of top thread-owning modules emitted in an `NT_HANDLE_HIGH` diagnostic line.
@@ -351,6 +439,8 @@ pub struct ShellWatchdog {
 impl ShellWatchdog {
     /// Starts the background watchdog thread (`shell-app-watchdog`).
     pub fn start() -> std::io::Result<Self> {
+        let ui_tid = unsafe { GetCurrentThreadId() };
+        UI_MAIN_THREAD_ID.store(ui_tid, Ordering::Release);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
 
@@ -359,10 +449,20 @@ impl ShellWatchdog {
             .spawn(move || {
                 let (lock, cv) = &*stop_bg;
                 let mut last_freeze_log_ms: u64 = 0;
+                let mut last_spin_log_ms: u64 = 0;
                 let mut last_gdi_log_ms: u64 = 0;
                 let mut last_nt_log_ms: u64 = 0;
                 let mut peak_gdi_warned: u32 = 0;
                 let mut peak_nt_warned: u32 = 0;
+                let ui_thread_handle = unsafe {
+                    OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, ui_tid)
+                }
+                .ok()
+                .and_then(OwnedKernelHandle::from_valid);
+                let mut prev_cpu_sample: Option<(u64, u64)> = ui_thread_handle
+                    .as_ref()
+                    .and_then(|h| query_thread_cpu_ms(h.raw()).map(|cpu| (monotonic_now_ms(), cpu)));
+                let mut consecutive_hot_samples: u32 = 0;
 
                 loop {
                     let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,7 +497,7 @@ impl ShellWatchdog {
                     if res.kernel_handles > NT_HANDLE_LEAK_WARN_THRESHOLD
                         && (last_nt_log_ms == 0
                             || res.kernel_handles > peak_nt_warned + 100
-                            || now_ms.saturating_sub(last_nt_log_ms) >= GDI_LOG_THROTTLE_MS)
+                            || now_ms.saturating_sub(last_nt_log_ms) >= u64::from(GDI_LOG_THROTTLE_MS))
                     {
                         last_nt_log_ms = now_ms;
                         peak_nt_warned = peak_nt_warned.max(res.kernel_handles);
@@ -414,6 +514,42 @@ impl ShellWatchdog {
                         );
                         append_freeze_log_line(&msg);
                         log_warn(msg);
+                    }
+
+                    if let Some(ref th) = ui_thread_handle
+                        && let Some(cur_cpu_ms) = query_thread_cpu_ms(th.raw())
+                    {
+                        if let Some((prev_wall_ms, prev_cpu_ms)) = prev_cpu_sample {
+                            let delta_wall = now_ms.saturating_sub(prev_wall_ms);
+                            let delta_cpu = cur_cpu_ms.saturating_sub(prev_cpu_ms);
+                            let (next_hot, spin_pct) = evaluate_ui_thread_spin(
+                                delta_wall,
+                                delta_cpu,
+                                consecutive_hot_samples,
+                            );
+                            consecutive_hot_samples = next_hot;
+                            if let Some(cpu_pct) = spin_pct
+                                && (last_spin_log_ms == 0
+                                    || now_ms.saturating_sub(last_spin_log_ms) >= SPIN_LOG_THROTTLE_MS)
+                            {
+                                last_spin_log_ms = now_ms;
+                                let pump_str = match probe_ui_pump_responsive() {
+                                    Some(true) => "true",
+                                    Some(false) => "false",
+                                    None => "unknown",
+                                };
+                                let msg = format!(
+                                    "UI_THREAD_SPIN_DETECTED tid={ui_tid} cpu_pct={cpu_pct} hot_samples={consecutive_hot_samples} stage={} pump_responsive={pump_str} gdi={} user={} handles={} private_kb={private_kb}",
+                                    alert.stage_name,
+                                    alert.gdi_objects,
+                                    alert.user_objects,
+                                    res.kernel_handles
+                                );
+                                append_freeze_log_line(&msg);
+                                log_warn(msg);
+                            }
+                        }
+                        prev_cpu_sample = Some((now_ms, cur_cpu_ms));
                     }
 
                     if !alert.has_alert() {
@@ -436,7 +572,7 @@ impl ShellWatchdog {
                     if let Some(gdi) = alert.gdi_leak_count
                         && (last_gdi_log_ms == 0
                             || gdi > peak_gdi_warned + 50
-                            || now_ms.saturating_sub(last_gdi_log_ms) >= GDI_LOG_THROTTLE_MS)
+                            || now_ms.saturating_sub(last_gdi_log_ms) >= u64::from(GDI_LOG_THROTTLE_MS))
                     {
                         last_gdi_log_ms = now_ms;
                         peak_gdi_warned = peak_gdi_warned.max(gdi);
@@ -601,5 +737,22 @@ mod tests {
             last_pair.0,
             last_pair.1
         );
+    }
+
+    #[test]
+    fn evaluate_ui_thread_spin_requires_sustained_high_cpu_and_resets_when_idle() {
+        // Short window (< 3s) is ignored without resetting state.
+        assert_eq!(evaluate_ui_thread_spin(1_000, 950, 0), (0, None));
+        // Normal low-CPU sample resets streak.
+        assert_eq!(evaluate_ui_thread_spin(5_000, 50, 1), (0, None));
+        // First 5s >= 80% hot sample arms streak = 1 without alerting yet.
+        let (hot1, alert1) = evaluate_ui_thread_spin(5_000, 4_700, 0);
+        assert_eq!((hot1, alert1), (1, None));
+        // Second consecutive 5s >= 80% hot sample (10s total) fires alert with percentage.
+        let (hot2, alert2) = evaluate_ui_thread_spin(5_000, 4_680, hot1);
+        assert_eq!(hot2, 2);
+        assert_eq!(alert2, Some(93));
+        // Dropping back to idle immediately resets streak.
+        assert_eq!(evaluate_ui_thread_spin(5_000, 10, hot2), (0, None));
     }
 }

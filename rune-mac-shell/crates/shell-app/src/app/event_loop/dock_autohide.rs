@@ -273,12 +273,23 @@ fn handle_dock_fs_transition_event(
             ctx.runtime.set_dock_drag_active(false);
             ctx.runtime.set_dock_drag_click_suppressed(false);
             let dock_comp_ui = Arc::clone(ctx.dock_compositor);
+            let immediate_game_hide = ctx.protected_game;
             ctx.runtime.dock_handle.update(move |dock_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 dock_state.cancel_drag();
-                dock_state.set_auto_hidden(true);
-                if let Ok(mut comp) = dock_comp_ui.lock() {
-                    comp.set_auto_hidden(true);
+                if immediate_game_hide {
+                    // For fullscreen games, snap-hide and `SW_HIDE` immediately instead of running
+                    // a 160Hz exit spring over an exclusive D3D swapchain.
+                    dock_state.snap_auto_hidden(true);
+                    let resting = dock_state.current_resting_bounds();
+                    if let Ok(mut comp) = dock_comp_ui.lock() {
+                        comp.set_fullscreen_hidden(true, true, resting);
+                    }
+                } else {
+                    dock_state.set_auto_hidden(true);
+                    if let Ok(mut comp) = dock_comp_ui.lock() {
+                        comp.set_auto_hidden(true);
+                    }
                 }
             });
         }

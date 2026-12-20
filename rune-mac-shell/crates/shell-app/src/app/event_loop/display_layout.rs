@@ -165,6 +165,7 @@ pub(crate) fn apply_live_display_layout(
     }
 
     if (mon_changed || menubar_drift)
+        && !rt_ui.fullscreen_active.load(Ordering::Acquire)
         && let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(rt_ui)
         && let Ok(mut ctrl) = ctrl_arc.try_lock()
     {
