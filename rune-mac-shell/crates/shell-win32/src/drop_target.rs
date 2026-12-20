@@ -13,7 +13,10 @@ mod virtual_files;
 #[cfg(test)]
 mod tests;
 
-pub use clipboard_files::{read_clipboard_file_paths, read_clipboard_file_transfer, write_clipboard_file_paths};
+pub use clipboard_files::{
+    clear_clipboard_if_sequence, read_clipboard_file_paths, read_clipboard_file_transfer,
+    write_clipboard_file_paths,
+};
 pub use drag_ghost::{DragGhostBitmap, render_compact_drag_ghost_pill};
 pub use dock_inbound::{
     DropTargetEvent, DropTargetHandler, DropZoneEffect, DroppedPin, OleDropTargetGuard,

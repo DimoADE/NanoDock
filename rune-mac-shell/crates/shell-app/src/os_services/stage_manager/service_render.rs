@@ -104,10 +104,10 @@ pub(super) fn build_badge_inputs(st: &mut OrchestratorState, hwnds: &[isize]) ->
 /// Computes desired per-window WGC throttle tiers and the exact set of windows allowed to retain
 /// a `1:1` native `full_res_tex` (up to `2560px`).
 ///
-/// Only **active stage windows** (`active_stage` group) and **in-flight animation windows** retain
-/// `full_res_tex`; resting sidebar group cards always render via their mipmapped `512x384`
-/// thumbnails (`srv_512`), eliminating 150–350 MB of sidebar full-res VRAM with zero visual loss
-/// at 184 DIP card sizes.
+/// Retains `full_res_tex` for **active stage windows**, **visible sidebar group cards** (so every
+/// incoming 3D flight + landing handoff renders razor-sharp 1:1 visuals with full spring smoothness),
+/// and **in-flight animation windows**. Off-screen/hidden groups outside the visible sidebar slots
+/// drop `full_res_tex`.
 pub(super) fn plan_wgc_tiers<'a>(
     active_stage_hwnds: impl IntoIterator<Item = isize>,
     sidebar_groups: impl IntoIterator<Item = (bool, &'a [isize])>,
@@ -129,6 +129,7 @@ pub(super) fn plan_wgc_tiers<'a>(
         };
         for &h in windows.iter().rev().take(STAGE_GROUP_MAX_VISIBLE_CARDS) {
             tiers.insert(h, tier);
+            full_res_retain.insert(h);
         }
     }
     for h in in_flight_hwnds {
@@ -800,7 +801,7 @@ mod wgc_tier_plan_tests {
     use super::*;
 
     #[test]
-    fn plan_wgc_tiers_retains_full_res_only_for_active_stage_and_in_flight_windows() {
+    fn plan_wgc_tiers_retains_full_res_for_active_visible_sidebar_and_in_flight_windows() {
         let active = [101isize, 102];
         let sidebar_a = [201isize, 202, 203, 204];
         let sidebar_b = [301isize];
@@ -817,21 +818,23 @@ mod wgc_tier_plan_tests {
         assert_eq!(tiers.get(&102), Some(&WgcThrottleTier::VisibleSidebar));
         assert!(full_res.contains(&101) && full_res.contains(&102));
 
-        // Resting sidebar cards (even hovered `301`) use 512x384 mipmaps and do NOT retain full_res.
+        // Visible sidebar cards keep 1:1 full_res so incoming 3D flights stay sharp and smooth,
+        // while overflow cards beyond STAGE_GROUP_MAX_VISIBLE_CARDS (e.g. `201` if not flying)
+        // are excluded from sidebar full_res retention.
         assert_eq!(tiers.get(&301), Some(&WgcThrottleTier::HoveredActive));
-        assert!(!full_res.contains(&301), "hovered sidebar card must not retain 1:1 full_res_tex");
-        assert!(!full_res.contains(&202), "resting sidebar card must not retain 1:1 full_res_tex");
-        assert!(!full_res.contains(&203));
-        assert!(!full_res.contains(&204));
+        assert!(full_res.contains(&301));
+        assert!(full_res.contains(&202));
+        assert!(full_res.contains(&203));
+        assert!(full_res.contains(&204));
 
-        // In-flight windows (including a sidebar window promoted into flight) DO retain full_res at HoveredActive.
+        // In-flight windows retain full_res at HoveredActive.
         assert_eq!(tiers.get(&201), Some(&WgcThrottleTier::HoveredActive));
         assert_eq!(tiers.get(&401), Some(&WgcThrottleTier::HoveredActive));
         assert!(full_res.contains(&201) && full_res.contains(&401));
     }
 
     #[test]
-    fn stage_max_live_wgc_sessions_is_tightened_to_four() {
-        assert_eq!(super::super::wgc_capture::STAGE_MAX_LIVE_WGC_SESSIONS, 4);
+    fn stage_max_live_wgc_sessions_supports_six_concurrent_streams() {
+        assert_eq!(super::super::wgc_capture::STAGE_MAX_LIVE_WGC_SESSIONS, 6);
     }
 }

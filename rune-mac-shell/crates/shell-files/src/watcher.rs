@@ -1,9 +1,11 @@
 //! Debounced directory watcher backed by `notify = "8"`.
 //!
-//! Coalesces bursts of filesystem events (~180 ms), reuses a single `RecommendedWatcher` and
-//! single resident debounce thread across directory switches (eliminating `join()` stalls),
-//! and immediately unregisters the OS directory handle on `stop()`.
+//! Coalesces bursts of filesystem events (~80 ms with a bounded max-wait cap so continuous
+//! writes never starve refresh), reuses a single `RecommendedWatcher` and single resident
+//! debounce thread across directory switches (including expanded outline subdirectories), and
+//! immediately unregisters OS directory handles on `stop()`.
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -13,31 +15,108 @@ use std::time::{Duration, Instant};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// Default debounce window for coalescing filesystem notifications.
-pub const DEFAULT_DEBOUNCE_MS: u64 = 180;
+pub const DEFAULT_DEBOUNCE_MS: u64 = 80;
+/// Upper bound on coalescing delay under continuous writes so the UI never starves.
+const MAX_DEBOUNCE_FACTOR: u32 = 3;
+const MIN_MAX_WAIT_MS: u64 = 200;
 
-/// Callback invoked whenever the watched directory experiences a coalesced change.
+/// Callback invoked whenever a watched directory experiences a coalesced change.
 pub type WatchCallback = Box<dyn Fn(PathBuf) + Send + 'static>;
 
 enum DebounceMsg {
     Event(PathBuf),
-    Clear,
+    Clear(PathBuf),
+    ClearAll,
     Shutdown,
 }
 
-/// Dynamic single-directory debounced filesystem watcher reusing one OS watcher and one
-/// resident debounce thread across directory switches.
+#[derive(Default)]
+struct ActiveWatches {
+    primary: Option<PathBuf>,
+    extras: Vec<PathBuf>,
+}
+
+impl ActiveWatches {
+    fn all_dirs(&self) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(usize::from(self.primary.is_some()) + self.extras.len());
+        if let Some(p) = &self.primary {
+            out.push(p.clone());
+        }
+        out.extend(self.extras.iter().cloned());
+        out
+    }
+
+    fn contains(&self, dir: &Path) -> bool {
+        let key = normalize_watch_key(dir);
+        self.primary
+            .as_ref()
+            .is_some_and(|p| normalize_watch_key(p) == key)
+            || self
+                .extras
+                .iter()
+                .any(|p| normalize_watch_key(p) == key)
+    }
+
+    fn resolve_event_dirs(&self, event: &Event) -> Vec<PathBuf> {
+        if self.extras.is_empty() {
+            return self.primary.iter().cloned().collect();
+        }
+        let mut matched = Vec::new();
+        let mut seen = HashSet::new();
+        let all = self.all_dirs();
+        for ev_path in &event.paths {
+            let ev_key = normalize_watch_key(ev_path);
+            let parent_key = ev_path.parent().map(normalize_watch_key);
+            for watched in &all {
+                let w_key = normalize_watch_key(watched);
+                let hit = ev_key == w_key || parent_key.as_deref() == Some(w_key.as_str());
+                if hit && seen.insert(w_key) {
+                    matched.push(watched.clone());
+                }
+            }
+        }
+        if matched.is_empty()
+            && let Some(primary) = &self.primary
+        {
+            matched.push(primary.clone());
+        }
+        matched
+    }
+}
+
+fn normalize_watch_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or(raw);
+    let trimmed = stripped.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\").to_ascii_lowercase()
+    } else if trimmed.is_empty() {
+        stripped.to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Dynamic debounced filesystem watcher reusing one OS watcher and one resident debounce thread
+/// across directory switches and optional expanded subdirectories.
 pub struct DebouncedDirWatcher {
     debounce: Duration,
     callback: Option<WatchCallback>,
     watched_dir: Option<PathBuf>,
-    active_dir: Arc<Mutex<Option<PathBuf>>>,
+    extra_dirs: Vec<PathBuf>,
+    active_watches: Arc<Mutex<ActiveWatches>>,
     watcher: Option<RecommendedWatcher>,
     tx: Option<mpsc::Sender<DebounceMsg>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl DebouncedDirWatcher {
-    /// Creates a new inactive watcher with the default ~180 ms debounce window.
+    /// Creates a new inactive watcher with the default ~80 ms debounce window.
     #[must_use]
     pub fn new(callback: WatchCallback) -> Self {
         Self::with_debounce(Duration::from_millis(DEFAULT_DEBOUNCE_MS), callback)
@@ -50,14 +129,15 @@ impl DebouncedDirWatcher {
             debounce,
             callback: Some(callback),
             watched_dir: None,
-            active_dir: Arc::new(Mutex::new(None)),
+            extra_dirs: Vec::new(),
+            active_watches: Arc::new(Mutex::new(ActiveWatches::default())),
             watcher: None,
             tx: None,
             handle: None,
         }
     }
 
-    /// Returns the currently watched directory, if active.
+    /// Returns the currently watched primary directory, if active.
     #[must_use]
     pub fn watched_dir(&self) -> Option<&Path> {
         self.watched_dir.as_deref()
@@ -66,54 +146,135 @@ impl DebouncedDirWatcher {
     /// Returns `true` when an OS directory watch handle is currently active.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.watched_dir.is_some()
+        self.watched_dir.is_some() || !self.extra_dirs.is_empty()
     }
 
-    /// Dynamically switches the watched directory by unwatching the previous path and watching
-    /// `dir` on the existing `RecommendedWatcher` without stopping or joining the debounce thread.
+    /// Dynamically switches the primary watched directory by unwatching the previous path and
+    /// watching `dir` on the existing `RecommendedWatcher` without stopping the debounce thread.
     pub fn watch(&mut self, dir: PathBuf) -> io::Result<()> {
-        if self.watched_dir.as_ref() == Some(&dir) {
+        if self
+            .watched_dir
+            .as_ref()
+            .is_some_and(|prev| normalize_watch_key(prev) == normalize_watch_key(&dir))
+        {
             return Ok(());
         }
         self.ensure_initialized()?;
 
-        if let Some(prev) = self.watched_dir.take()
-            && let Some(w) = self.watcher.as_mut()
-        {
-            let _ = w.unwatch(&prev);
+        if let Some(prev) = self.watched_dir.take() {
+            let still_in_extras = self
+                .extra_dirs
+                .iter()
+                .any(|p| normalize_watch_key(p) == normalize_watch_key(&prev));
+            if !still_in_extras
+                && let Some(w) = self.watcher.as_mut()
+            {
+                let _ = w.unwatch(&prev);
+            }
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(DebounceMsg::Clear(prev));
+            }
         }
-        if let Ok(mut guard) = self.active_dir.lock() {
-            *guard = Some(dir.clone());
-        }
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(DebounceMsg::Clear);
+        if let Ok(mut guard) = self.active_watches.lock() {
+            guard.primary = Some(dir.clone());
         }
 
-        let Some(w) = self.watcher.as_mut() else {
-            return Err(io::Error::other("watcher not initialized"));
-        };
-        if let Err(err) = w.watch(&dir, RecursiveMode::NonRecursive) {
-            if let Ok(mut guard) = self.active_dir.lock() {
-                *guard = None;
+        let already_in_extras = self
+            .extra_dirs
+            .iter()
+            .any(|p| normalize_watch_key(p) == normalize_watch_key(&dir));
+        if !already_in_extras {
+            let Some(w) = self.watcher.as_mut() else {
+                return Err(io::Error::other("watcher not initialized"));
+            };
+            if let Err(err) = w.watch(&dir, RecursiveMode::NonRecursive) {
+                if let Ok(mut guard) = self.active_watches.lock() {
+                    guard.primary = None;
+                }
+                return Err(io::Error::other(err.to_string()));
             }
-            return Err(io::Error::other(err.to_string()));
         }
         self.watched_dir = Some(dir);
         Ok(())
     }
 
-    /// Immediately unregisters the watched OS directory handle without blocking on thread `join()`.
+    /// Synchronizes additional non-recursive directories to watch alongside the primary directory
+    /// (for example, expanded outline folders in List view).
+    pub fn set_extra_dirs(&mut self, dirs: Vec<PathBuf>) {
+        let primary_key = self.watched_dir.as_deref().map(normalize_watch_key);
+        let mut desired = Vec::new();
+        let mut desired_keys = HashSet::new();
+        for dir in dirs {
+            let key = normalize_watch_key(&dir);
+            if key.is_empty() || primary_key.as_deref() == Some(key.as_str()) {
+                continue;
+            }
+            if desired_keys.insert(key) {
+                desired.push(dir);
+            }
+        }
+
+        if desired.is_empty() && self.extra_dirs.is_empty() {
+            return;
+        }
+        if !desired.is_empty() && self.ensure_initialized().is_err() {
+            return;
+        }
+
+        let old_extras = std::mem::take(&mut self.extra_dirs);
+        let mut old_keys = HashSet::new();
+        for old in old_extras {
+            let key = normalize_watch_key(&old);
+            if desired_keys.contains(&key) {
+                old_keys.insert(key);
+                self.extra_dirs.push(old);
+            } else {
+                if primary_key.as_deref() != Some(key.as_str())
+                    && let Some(w) = self.watcher.as_mut()
+                {
+                    let _ = w.unwatch(&old);
+                }
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(DebounceMsg::Clear(old));
+                }
+            }
+        }
+
+        for dir in desired {
+            let key = normalize_watch_key(&dir);
+            if old_keys.contains(&key) {
+                continue;
+            }
+            if let Some(w) = self.watcher.as_mut()
+                && w.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+            {
+                self.extra_dirs.push(dir);
+            }
+        }
+
+        if let Ok(mut guard) = self.active_watches.lock() {
+            guard.extras = self.extra_dirs.clone();
+        }
+    }
+
+    /// Immediately unregisters all watched OS directory handles without blocking on `join()`.
     pub fn stop(&mut self) {
         if let Some(prev) = self.watched_dir.take()
             && let Some(w) = self.watcher.as_mut()
         {
             let _ = w.unwatch(&prev);
         }
-        if let Ok(mut guard) = self.active_dir.lock() {
-            *guard = None;
+        for extra in self.extra_dirs.drain(..) {
+            if let Some(w) = self.watcher.as_mut() {
+                let _ = w.unwatch(&extra);
+            }
+        }
+        if let Ok(mut guard) = self.active_watches.lock() {
+            guard.primary = None;
+            guard.extras.clear();
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(DebounceMsg::Clear);
+            let _ = tx.send(DebounceMsg::ClearAll);
         }
     }
 
@@ -126,17 +287,32 @@ impl DebouncedDirWatcher {
         };
         let (tx, rx) = mpsc::channel::<DebounceMsg>();
         let debounce = self.debounce;
-        let active_for_notify = Arc::clone(&self.active_dir);
+        let max_wait = (debounce * MAX_DEBOUNCE_FACTOR).max(Duration::from_millis(MIN_MAX_WAIT_MS));
+        let active_for_notify = Arc::clone(&self.active_watches);
         let tx_for_notify = tx.clone();
 
         let raw_watcher = match RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
-                if let Ok(ev) = res
-                    && !matches!(ev.kind, notify::EventKind::Access(_))
-                    && let Ok(guard) = active_for_notify.lock()
-                    && let Some(dir) = guard.as_ref()
-                {
-                    let _ = tx_for_notify.send(DebounceMsg::Event(dir.clone()));
+                let dirs = match res {
+                    Ok(ev) => {
+                        if matches!(ev.kind, notify::EventKind::Access(_)) {
+                            return;
+                        }
+                        active_for_notify
+                            .lock()
+                            .ok()
+                            .map(|g| g.resolve_event_dirs(&ev))
+                            .unwrap_or_default()
+                    }
+                    // Queue overflow / rescan errors must still refresh every watched directory.
+                    Err(_) => active_for_notify
+                        .lock()
+                        .ok()
+                        .map(|g| g.all_dirs())
+                        .unwrap_or_default(),
+                };
+                for dir in dirs {
+                    let _ = tx_for_notify.send(DebounceMsg::Event(dir));
                 }
             },
             Config::default(),
@@ -148,11 +324,11 @@ impl DebouncedDirWatcher {
             }
         };
 
-        let active_for_loop = Arc::clone(&self.active_dir);
+        let active_for_loop = Arc::clone(&self.active_watches);
         let thread_handle = match thread::Builder::new()
             .name("nanofiles-watcher-debounce".into())
             .spawn(move || {
-                debounce_loop(rx, debounce, &active_for_loop, &*cb);
+                debounce_loop(rx, debounce, max_wait, &active_for_loop, &*cb);
             }) {
             Ok(h) => h,
             Err(err) => {
@@ -183,42 +359,67 @@ impl Drop for DebouncedDirWatcher {
 fn debounce_loop(
     rx: mpsc::Receiver<DebounceMsg>,
     debounce: Duration,
-    active_dir: &Arc<Mutex<Option<PathBuf>>>,
+    max_wait: Duration,
+    active_watches: &Arc<Mutex<ActiveWatches>>,
     callback: &dyn Fn(PathBuf),
 ) {
-    let mut pending: Option<(PathBuf, Instant)> = None;
+    // key -> (canonical PathBuf to notify, first_seen, next_deadline)
+    let mut pending: HashMap<String, (PathBuf, Instant, Instant)> = HashMap::new();
 
     loop {
-        match pending {
+        let next_deadline = pending.values().map(|(_, _, dl)| *dl).min();
+        let msg = match next_deadline {
             None => match rx.recv() {
-                Ok(DebounceMsg::Event(dir)) => {
-                    pending = Some((dir, Instant::now() + debounce));
-                }
-                Ok(DebounceMsg::Clear) => {}
-                Ok(DebounceMsg::Shutdown) | Err(_) => break,
+                Ok(m) => Some(m),
+                Err(_) => break,
             },
-            Some((ref dir, deadline)) => {
+            Some(deadline) => {
                 let wait = deadline.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(wait) {
-                    Ok(DebounceMsg::Event(next_dir)) => {
-                        pending = Some((next_dir, Instant::now() + debounce));
-                    }
-                    Ok(DebounceMsg::Clear) => {
-                        pending = None;
-                    }
-                    Ok(DebounceMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let notify_dir = dir.clone();
-                        pending = None;
-                        let still_active = active_dir
-                            .lock()
-                            .ok()
-                            .is_some_and(|g| g.as_ref() == Some(&notify_dir));
-                        if still_active {
-                            callback(notify_dir);
-                        }
-                    }
+                    Ok(m) => Some(m),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+            }
+        };
+
+        match msg {
+            Some(DebounceMsg::Event(dir)) => {
+                let now = Instant::now();
+                let key = normalize_watch_key(&dir);
+                pending
+                    .entry(key)
+                    .and_modify(|(stored_dir, first_seen, deadline)| {
+                        *stored_dir = dir.clone();
+                        let cap = *first_seen + max_wait;
+                        *deadline = (now + debounce).min(cap);
+                    })
+                    .or_insert_with(|| (dir, now, now + debounce));
+            }
+            Some(DebounceMsg::Clear(dir)) => {
+                pending.remove(&normalize_watch_key(&dir));
+            }
+            Some(DebounceMsg::ClearAll) => {
+                pending.clear();
+            }
+            Some(DebounceMsg::Shutdown) => break,
+            None => {}
+        }
+
+        let now = Instant::now();
+        let ready: Vec<(String, PathBuf)> = pending
+            .iter()
+            .filter(|(_, (_, _, deadline))| *deadline <= now)
+            .map(|(k, (dir, _, _))| (k.clone(), dir.clone()))
+            .collect();
+        for (key, dir) in ready {
+            pending.remove(&key);
+            let still_active = active_watches
+                .lock()
+                .ok()
+                .is_some_and(|g| g.contains(&dir));
+            if still_active {
+                callback(dir);
             }
         }
     }

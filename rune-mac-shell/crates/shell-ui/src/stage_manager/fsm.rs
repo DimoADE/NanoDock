@@ -469,6 +469,138 @@ impl StageManagerEngine {
         self.switch_monitor_to_stage_immediate_incoming(&device, sid, hwnd)
     }
 
+    fn merge_existing_window_record(&mut self, rec: StageWindowRecord) -> Vec<StageEffect> {
+        let hwnd = rec.hwnd;
+        let device = rec.monitor_device.clone();
+        let Some(prev) = self.windows.get(&hwnd).cloned() else {
+            self.windows.insert(hwnd, rec);
+            return Vec::new();
+        };
+        let mon_changed = prev.monitor_device != device;
+        let mut merged = rec;
+        if !mon_changed {
+            merged.origin_stage_id = prev.origin_stage_id;
+        }
+        if merged.pre_drag_rect_dip.is_none() {
+            merged.pre_drag_rect_dip = prev.pre_drag_rect_dip;
+        }
+        for p in prev.owned_popups {
+            if p != 0 && !merged.owned_popups.contains(&p) {
+                merged.owned_popups.push(p);
+            }
+        }
+        if merged.is_minimized
+            && prev.desktop_rect_dip.width() >= 32.0
+            && prev.desktop_rect_dip.height() >= 32.0
+        {
+            merged.desktop_rect_dip = prev.desktop_rect_dip;
+        }
+        let next_dpi = merged.dpi_scale;
+        self.windows.insert(hwnd, merged);
+        if mon_changed {
+            self.move_window_across_monitors(hwnd, &prev.monitor_device, &device, next_dpi)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Admits or pulls `rec.hwnd` directly into the monitor's current `active_stage` alongside any
+    /// already-visible desktop windows (e.g. a third-party app opening NanoFiles), without
+    /// cloaking the incoming window into the sidebar or evicting the active app.
+    pub fn upsert_window_joining_active_stage(
+        &mut self,
+        rec: StageWindowRecord,
+    ) -> Vec<StageEffect> {
+        if !self.config.enabled {
+            return self.upsert_window_with_focus(rec, true);
+        }
+        let hwnd = rec.hwnd;
+        let device = rec.monitor_device.clone();
+        let app_key = rec.app_key.clone();
+        let mut effects = self.merge_existing_window_record(rec);
+
+        let (active_opt, prev_sid_opt) = {
+            let ws = self
+                .workspaces
+                .entry(device.clone())
+                .or_insert_with(|| MonitorWorkspace::new(device.clone()));
+            ws.desktop_revealed_stage = None;
+            ws.last_stowed_stage = None;
+            (ws.active_stage, ws.find_group_for_hwnd(hwnd))
+        };
+
+        if let Some(active_sid) = active_opt {
+            if let Some(prev_sid) = prev_sid_opt
+                && prev_sid != active_sid
+            {
+                let mut prev_emptied = false;
+                if let Some(ws) = self.workspaces.get_mut(&device)
+                    && let Some(prev_group) = ws.groups.get_mut(&prev_sid)
+                {
+                    prev_group.windows.retain(|&h| h != hwnd);
+                    prev_emptied = prev_group.is_empty();
+                }
+                if prev_emptied {
+                    if let Some(ws) = self.workspaces.get_mut(&device) {
+                        ws.remove_empty_group(prev_sid);
+                    }
+                } else {
+                    self.refresh_group_app_keys(&device, prev_sid);
+                }
+            }
+            if let Some(ws) = self.workspaces.get_mut(&device) {
+                if let Some(active) = ws.groups.get_mut(&active_sid) {
+                    if !active.contains_hwnd(hwnd) {
+                        active.windows.push(hwnd);
+                    }
+                    if !app_key.is_empty() && !active.app_keys.contains(&app_key) {
+                        active.app_keys.push(app_key);
+                    }
+                }
+                ws.clamp_scroll_offset();
+            }
+            if let Some(r) = self.windows.get_mut(&hwnd) {
+                r.origin_stage_id = None;
+            }
+            self.enforce_disjoint_stage_invariant(&device);
+            let full = self.expand_with_popups(&[hwnd]);
+            effects.push(StageEffect::MarkSelfMutation(full.clone()));
+            effects.push(StageEffect::ShowWindowGroup {
+                monitor: device,
+                hwnds: full,
+                focus_hwnd: Some(hwnd),
+            });
+            return effects;
+        }
+
+        if let Some(prev_sid) = prev_sid_opt {
+            effects.extend(self.switch_monitor_to_stage(&device, prev_sid, None, false));
+            return effects;
+        }
+
+        let sid = self.alloc_stage_id();
+        if let Some(ws) = self.workspaces.get_mut(&device) {
+            ws.groups.insert(
+                sid,
+                StageGroup {
+                    id: sid,
+                    app_keys: vec![app_key],
+                    windows: vec![hwnd],
+                },
+            );
+            ws.active_stage = Some(sid);
+        }
+        self.enforce_disjoint_stage_invariant(&device);
+        let full = self.expand_with_popups(&[hwnd]);
+        effects.push(StageEffect::MarkSelfMutation(full.clone()));
+        effects.push(StageEffect::ShowWindowGroup {
+            monitor: device,
+            hwnds: full,
+            focus_hwnd: Some(hwnd),
+        });
+        effects
+    }
+
     fn find_or_create_group_id_for_upsert(&mut self, device: &str, app_key: &str) -> StageId {
         if self.config.group_same_app_windows_together
             && let Some(ws) = self.workspaces.get(device)

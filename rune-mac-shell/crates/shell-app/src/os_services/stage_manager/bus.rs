@@ -51,6 +51,7 @@ pub struct OverlayYieldSnapshot {
 #[derive(Clone, Debug)]
 pub enum BusEvent {
     WinShow(isize),
+    OwnAppJoinActiveStage(isize),
     WinHide(isize),
     WinDestroy(isize),
     WinCloaked(isize),

@@ -1425,3 +1425,68 @@ fn mouse_marquee_drag_selects_multiple_entries_in_list_and_grid_views() {
             .any(|a| matches!(a, FilesAction::SetSelectionPaths { paths, .. } if paths.len() >= 3))
     );
 }
+
+#[test]
+fn folder_context_paste_and_control_char_command_shortcuts_dispatch_correctly() {
+    let emitted: Arc<Mutex<Vec<FilesAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = emitted.clone();
+    let mut st = NanoFilesState::sample_state(false, false, false);
+    st.on_action = Some(Arc::new(move |act| sink.lock().unwrap().push(act)));
+
+    let folder_path = st.active_tab().unwrap().entries[2].path.clone();
+    assert!(st.active_tab().unwrap().entries[2].is_dir);
+
+    let mut rt = Runtime::new(st, files_view, NANOFILES_DEFAULT_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    // 1. Control-char Command('x' as \u{18}) and Command('v' as \u{16}) fold cleanly to Cut/Paste.
+    let mut ctrl_x = KeyEvent::from(Key::Command('\u{18}'));
+    ctrl_x.mods.ctrl = true;
+    rt.key(ctrl_x);
+    rt.frame(1.0 / 60.0);
+
+    let mut ctrl_v = KeyEvent::from(Key::Command('\u{16}'));
+    ctrl_v.mods.ctrl = true;
+    rt.key(ctrl_v.clone());
+    rt.frame(1.0 / 60.0);
+
+    // 2. Right-clicking a folder and pressing Ctrl+V (or clicking Paste) targets that folder.
+    let (fx, fy) = rt.find("nanofiles-row-p0-2").unwrap();
+    rt.secondary_down(fx, fy);
+    rt.secondary_up(fx, fy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.context_menu.open);
+    rt.key(ctrl_v);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.context_menu.open,
+        "Ctrl+V on folder context menu should dismiss menu"
+    );
+
+    rt.secondary_down(fx, fy);
+    rt.secondary_up(fx, fy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.context_menu.open);
+    click_key(&mut rt, "nf-ctx-item-paste");
+
+    let actions = emitted.lock().unwrap().clone();
+    assert!(actions.contains(&FilesAction::CutSelected(0)));
+    assert!(actions.contains(&FilesAction::Paste(0)));
+    let folder_pastes = actions
+        .iter()
+        .filter(|a| {
+            matches!(
+                a,
+                FilesAction::ContextCommand {
+                    pane: 0,
+                    paths,
+                    command: FilesContextCommand::Paste
+                } if paths == &vec![folder_path.clone()]
+            )
+        })
+        .count();
+    assert_eq!(
+        folder_pastes, 2,
+        "expected both Ctrl+V and menu click on folder menu to paste into folder: {actions:?}"
+    );
+}

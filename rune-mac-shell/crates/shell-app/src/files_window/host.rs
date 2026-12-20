@@ -172,6 +172,7 @@ pub(super) fn build_window(
     if !headless {
         let ctrl_open = Arc::clone(&controller);
         let ctrl_rel = Arc::clone(&controller);
+        let handle_reg = handle.clone();
         app = app
             .on_focus(|state, focused, tx| {
                 state.window_active = focused;
@@ -181,11 +182,12 @@ pub(super) fn build_window(
                         && let Ok(mut ctrl) = arc.try_lock()
                     {
                         ctrl.refresh_cut_state_from_clipboard(state);
+                        ctrl.refresh_on_window_focus(state, &Arc::downgrade(&arc));
                     }
                 }
             })
             .on_window(move |wh| {
-                instances::register(wh.key(), &ctrl_open);
+                instances::register(wh.key(), &ctrl_open, handle_reg.clone());
                 if let Some(hwnd) = extract_win32_hwnd(wh)
                     && let Ok(mut ctrl) = ctrl_open.lock()
                 {
@@ -267,6 +269,7 @@ fn wire_runtime_callbacks(
                 drop(ctrl);
                 instances::spawn_on_ui_reveal(&rt, dir, select);
             } else {
+                ctrl.join_active_stage_on_present = true;
                 ctrl.reveal_in_window(&target, dir, select);
             }
             false
@@ -282,7 +285,22 @@ fn wire_runtime_callbacks(
                     && runtime.nano_window_open_behavior()
                         == shell_win32::NanoWindowOpenBehavior::PreferExisting
                 {
-                    runtime.open_files(None);
+                    let primary = external.clone();
+                    runtime.menubar_handle.update_if(move |_, _| {
+                        let target = instances::preferred(&primary);
+                        let Some(host) = target.upgrade() else { return false };
+                        let Ok(mut ctrl) = host.lock() else { return false };
+                        ctrl.join_active_stage_on_present = true;
+                        let live_open = ctrl.is_open
+                            && ctrl.hwnd != 0
+                            && shell_win32::is_live_window(ctrl.hwnd);
+                        if live_open {
+                            ctrl.present_window();
+                        } else {
+                            ctrl.open_window(&target, None);
+                        }
+                        false
+                    });
                     true
                 } else {
                     instances::open_new(&rt)
@@ -430,9 +448,14 @@ impl FilesWindowController {
             shell_win32::OwnAppWindowSpec::new(shell_win32::OWN_APP_ID_FILES, "NanoFiles"),
         );
         prepare_files_hwnd(hwnd);
+        let join_stage = std::mem::take(&mut self.join_active_stage_on_present);
         if let Some(rt) = self.runtime.upgrade() {
             rt.request_tracker_refresh(false);
-            rt.notify_stage_manager_own_app_shown(hwnd);
+            if join_stage {
+                rt.notify_stage_manager_own_app_join_active_stage(hwnd);
+            } else {
+                rt.notify_stage_manager_own_app_shown(hwnd);
+            }
         }
 
         // A repeated callback for the same window must keep its staged attachments alive.

@@ -325,11 +325,13 @@ impl FilesWindowController {
         };
         if tab.expanded_dirs.remove(&dir) {
             tab.expanded_children.remove(&dir);
+            self.sync_extra_watched_dirs(pane);
             self.sync_pane_into_ui(pane, state);
             return;
         }
         tab.expanded_dirs.insert(dir.clone());
         let expected_gen = tab.generation;
+        self.sync_extra_watched_dirs(pane);
         let sort = to_engine_sort(self.sort_field, self.sort_dir, self.folders_first);
         let filter = self.current_filter();
         let handle = self.handle.clone();
@@ -550,13 +552,15 @@ impl FilesWindowController {
                 .is_some_and(|t| t.listing_stale || t.loading || t.raw_entries.is_empty())
             {
                 self.reload_active_pane(pane);
+            } else {
+                self.sync_extra_watched_dirs(pane);
             }
             self.sync_pane_into_ui(pane, state);
             self.sync_inline_preview(state);
         }
     }
 
-    fn trigger_search(&mut self, query: &str, state: &mut NanoFilesState) {
+    pub(super) fn trigger_search(&mut self, query: &str, state: &mut NanoFilesState) {
         let trimmed = query.trim().to_owned();
         state.search_query = trimmed.clone();
         let pane = self.active_pane;

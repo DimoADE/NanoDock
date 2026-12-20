@@ -38,6 +38,9 @@ use super::service::{
     OrchestratorState, now_epoch_ms, rebuild_topology_and_hosts, save_config_to_disk,
     snapshot_own_hwnds, sync_all_windows_initial,
 };
+use super::service_interop::{
+    handle_own_app_join_active_stage, point_in_popover_or_exempt_window,
+};
 use super::service_render::{render_monitor_flight, render_monitor_sidebar};
 use super::service_sidebar_input::{
     handle_overlay_click_px, handle_overlay_hover_leave, handle_overlay_hover_move_px,
@@ -96,9 +99,20 @@ pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
                 purge_window_completely(st, hwnd);
             }
         }
-        BusEvent::WinShow(hwnd) if !st.screenshot_yielded => handle_win_show(st, hwnd),
+        BusEvent::WinShow(hwnd) if !st.screenshot_yielded => {
+            if st.handle.is_pending_join_active_stage(hwnd) {
+                handle_own_app_join_active_stage(st, hwnd);
+            } else {
+                handle_win_show(st, hwnd);
+            }
+        }
+        BusEvent::OwnAppJoinActiveStage(hwnd) => handle_own_app_join_active_stage(st, hwnd),
         BusEvent::WinForeground(hwnd) => {
             if st.screenshot_yielded {
+                return;
+            }
+            if st.handle.is_pending_join_active_stage(hwnd) {
+                handle_own_app_join_active_stage(st, hwnd);
                 return;
             }
             let now = Instant::now();
@@ -252,7 +266,7 @@ fn handle_interaction_bus_event(st: &mut OrchestratorState, ev: BusEvent, now_ms
             }
         }
         BusEvent::ExternalPointerDown { pt_phys } => {
-            if !point_in_popover_rect(st.handle.popover_hwnd(), pt_phys) {
+            if !point_in_popover_or_exempt_window(st, pt_phys) {
                 dismiss_popovers_now(st);
             }
         }
@@ -395,17 +409,6 @@ fn dismiss_popovers_now(st: &OrchestratorState) {
     if let Some(cb) = &st.dismiss_popovers {
         cb();
     }
-}
-
-fn point_in_popover_rect(pop_hwnd: isize, pt: (i32, i32)) -> bool {
-    if pop_hwnd == 0 || !unsafe { IsWindow(Some(HWND(pop_hwnd as *mut c_void))).as_bool() } {
-        return false;
-    }
-    let mut rc = RECT::default();
-    if unsafe { GetWindowRect(HWND(pop_hwnd as *mut c_void), &mut rc) }.is_err() {
-        return false;
-    }
-    pt.0 >= rc.left && pt.0 <= rc.right && pt.1 >= rc.top && pt.1 <= rc.bottom
 }
 
 pub(super) fn monitor_for_phys_point(st: &OrchestratorState, pt: (i32, i32)) -> Option<String> {

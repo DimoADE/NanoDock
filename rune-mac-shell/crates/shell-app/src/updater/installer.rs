@@ -58,15 +58,46 @@ pub fn spawn_verified_update(update: &AvailableUpdate, staged_path: &Path) -> Re
 }
 
 fn spawn_inno_setup_silent(installer_exe: &Path) -> Result<(), String> {
-    Command::new(installer_exe)
-        .args([
-            "/SILENT",
-            "/CLOSEAPPLICATIONS",
-            "/NORESTART",
-            "/AUTOUPDATE=1",
-        ])
-        .spawn()
-        .map_err(|e| format!("failed to launch installer: {e}"))?;
+    const ERROR_ELEVATION_REQUIRED_RAW: i32 = 740;
+    const SILENT_ARGS: [&str; 4] = [
+        "/SILENT",
+        "/CLOSEAPPLICATIONS",
+        "/NORESTART",
+        "/AUTOUPDATE=1",
+    ];
+    match Command::new(installer_exe).args(SILENT_ARGS).spawn() {
+        Ok(_) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED_RAW) => {
+            spawn_inno_setup_elevated(installer_exe, &SILENT_ARGS.join(" "))
+        }
+        Err(err) => Err(format!("failed to launch installer: {err}")),
+    }
+}
+
+fn spawn_inno_setup_elevated(installer_exe: &Path, params: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let wide_file: Vec<u16> = installer_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_params = HSTRING::from(params);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(wide_file.as_ptr()),
+        lpParameters: PCWSTR(wide_params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: `wide_file` and `wide_params` remain valid across the synchronous `ShellExecuteExW` call.
+    unsafe { ShellExecuteExW(&mut info) }
+        .map_err(|e| format!("failed to launch elevated installer: {e}"))?;
     Ok(())
 }
 

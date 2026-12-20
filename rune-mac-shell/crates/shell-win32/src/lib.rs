@@ -135,10 +135,11 @@ pub use dpi::{
 pub use drop_target::{
     DragGhostBitmap, DropKeyState, DropTargetEvent, DropTargetHandler, DropZoneEffect,
     FilesDropEffect, FilesDropEvent, FilesDropHandler, OleDropTargetGuard, OleThreadGuard,
-    OutboundDragResult, build_hdrop_payload_bytes, create_file_list_data_object,
-    format_double_null_file_list, open_files_with_target, read_clipboard_file_paths,
-    read_clipboard_file_transfer, recycle_files, register_files_drop_target,
-    render_compact_drag_ghost_pill, start_file_drag_drop, write_clipboard_file_paths,
+    OutboundDragResult, build_hdrop_payload_bytes, clear_clipboard_if_sequence,
+    create_file_list_data_object, format_double_null_file_list, open_files_with_target,
+    read_clipboard_file_paths, read_clipboard_file_transfer, recycle_files,
+    register_files_drop_target, render_compact_drag_ghost_pill, start_file_drag_drop,
+    write_clipboard_file_paths,
 };
 pub use explorer_guard::{
     DesktopRestoreReport, DesktopSessionLock, ESCAPE_HOTKEY_ID, ESCAPE_HOTKEY_VK,
@@ -184,14 +185,14 @@ pub use genie_fsm::{
 };
 pub use genie_hook::{
     CtrlShiftEscHook, GenieMinimizeHook, GenieMinimizeTrigger, GenieRawMouseFeed,
-    GenieSnapshotCache, LowLevelMouseHook, WinEHotkeyHook, WinStartMenuHook, WindowBgraSnapshot,
-    bgra_to_rgba_bytes,
-    capture_window_bgra, capture_window_bgra_with_max_width, capture_window_rgba_thumbnail,
-    downscale_bgra_to_rgba_thumbnail,
+    GenieSnapshotCache, LowLevelMouseHook, WIN_KEY_RELAY_FLAG, WinEHotkeyHook, WinStartMenuHook,
+    WindowBgraSnapshot, bgra_to_rgba_bytes, capture_window_bgra,
+    capture_window_bgra_with_max_width, capture_window_rgba_thumbnail,
+    dispatch_win_key_relay_helper, downscale_bgra_to_rgba_thumbnail,
     emergency_uninstall_win_e_hook, is_ctrl_shift_esc_chord, is_live_window,
-    query_resting_normal_rect_px,
-    query_window_normal_rect_px, query_window_restore_rect, restore_system_minimize_animation,
-    rgba_to_bgra_opaque, suppress_system_minimize_animation,
+    query_resting_normal_rect_px, query_window_normal_rect_px, query_window_restore_rect,
+    restore_system_minimize_animation, rgba_to_bgra_opaque,
+    set_win_start_out_of_process_relay_enabled, suppress_system_minimize_animation,
 };
 pub use icon_cache::{
     AsyncDockIconLoader, ByteBoundedLruCache, DEFAULT_THUMBNAIL_LRU_MAX_BYTES, DiskIconCache,

@@ -483,6 +483,7 @@ pub enum FilesContextCommand {
     Copy,
     CopyPath,
     Cut,
+    Paste,
     BatchRename,
     Compress,
     Compress7z,

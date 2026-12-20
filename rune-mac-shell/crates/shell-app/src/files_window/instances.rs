@@ -1,50 +1,53 @@
 //! Native NanoFiles windows in focus order. Rune owns each controller through
 //! its window callbacks. The registry must not keep closed hosts alive.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::controller::FilesWindowController;
 use super::host;
 use crate::state::ShellRuntime;
-use rune::WindowSpec;
+use rune::{AppHandle, WindowSpec};
+use shell_ui::files::NanoFilesState;
 
 pub(super) type Controller = Arc<Mutex<FilesWindowController>>;
 type WindowRef = Weak<Mutex<FilesWindowController>>;
+type WindowEntry = (String, WindowRef, AppHandle<NanoFilesState>);
 
-static WINDOWS: Mutex<Vec<(String, WindowRef)>> = Mutex::new(Vec::new());
+static WINDOWS: Mutex<Vec<WindowEntry>> = Mutex::new(Vec::new());
 static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
 
-pub(super) fn register(key: &str, controller: &Controller) {
+pub(super) fn register(key: &str, controller: &Controller, handle: AppHandle<NanoFilesState>) {
     let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    windows.retain(|(id, weak)| id != key && weak.strong_count() > 0);
-    windows.push((key.to_owned(), Arc::downgrade(controller)));
+    windows.retain(|(id, weak, _)| id != key && weak.strong_count() > 0);
+    windows.push((key.to_owned(), Arc::downgrade(controller), handle));
 }
 
 pub(super) fn unregister(key: &str) {
     WINDOWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|(id, _)| id != key);
+        .retain(|(id, _, _)| id != key);
 }
 
 pub(super) fn focus(key: &str) {
     let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(index) = windows.iter().position(|(id, _)| id == key) {
+    if let Some(index) = windows.iter().position(|(id, _, _)| id == key) {
         windows[index..].rotate_left(1);
     }
 }
 
 pub(super) fn find(key: &str) -> Option<Controller> {
     let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    windows.iter().find(|(id, _)| id == key)?.1.upgrade()
+    windows.iter().find(|(id, _, _)| id == key)?.1.upgrade()
 }
 
 pub(super) fn live() -> Vec<Controller> {
     let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
     windows
         .iter()
-        .filter_map(|(_, weak)| weak.upgrade())
+        .filter_map(|(_, weak, _)| weak.upgrade())
         .collect()
 }
 
@@ -53,8 +56,55 @@ pub(super) fn preferred(primary: &WindowRef) -> WindowRef {
     windows
         .iter()
         .rev()
-        .find(|(_, weak)| weak.strong_count() > 0)
-        .map_or_else(|| primary.clone(), |(_, weak)| weak.clone())
+        .find(|(_, weak, _)| weak.strong_count() > 0)
+        .map_or_else(|| primary.clone(), |(_, weak, _)| weak.clone())
+}
+
+/// Lock-free broadcast notifying all other live NanoFiles windows that `dirs` changed on disk.
+pub(super) fn broadcast_dirs_changed(exclude: &WindowRef, dirs: Vec<PathBuf>) {
+    if dirs.is_empty() {
+        return;
+    }
+    let targets: Vec<(WindowRef, AppHandle<NanoFilesState>)> = {
+        let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        windows
+            .iter()
+            .filter(|(_, weak, _)| weak.strong_count() > 0 && !weak.ptr_eq(exclude))
+            .map(|(_, weak, handle)| (weak.clone(), handle.clone()))
+            .collect()
+    };
+    for (weak, handle) in targets {
+        let dirs_clone = dirs.clone();
+        handle.update(move |state, _| {
+            if let Some(arc) = weak.upgrade()
+                && let Ok(mut ctrl) = arc.lock()
+            {
+                ctrl.on_external_dirs_changed(&dirs_clone, state, &weak);
+            }
+        });
+    }
+}
+
+/// Lock-free broadcast clearing stale dimmed `cut_paths` across all other live NanoFiles windows
+/// after a cut-move operation commits.
+pub(super) fn broadcast_clear_cut(exclude: &WindowRef) {
+    let targets: Vec<(WindowRef, AppHandle<NanoFilesState>)> = {
+        let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        windows
+            .iter()
+            .filter(|(_, weak, _)| weak.strong_count() > 0 && !weak.ptr_eq(exclude))
+            .map(|(_, weak, handle)| (weak.clone(), handle.clone()))
+            .collect()
+    };
+    for (weak, handle) in targets {
+        handle.update(move |state, _| {
+            if let Some(arc) = weak.upgrade()
+                && let Ok(mut ctrl) = arc.lock()
+            {
+                ctrl.clear_local_cut_state(state);
+            }
+        });
+    }
 }
 
 /// Win+E owns a new window as soon as its UI task is queued. Waiting for
@@ -69,7 +119,7 @@ pub(super) fn open_new(runtime: &Weak<ShellRuntime>) -> bool {
     let runtime = runtime.clone();
     rt.menubar_handle.update_if(move |_, _| {
         if let Some(runtime) = runtime.upgrade() {
-            spawn_on_ui(&runtime, None);
+            spawn_on_ui_joining_stage(&runtime, None);
         }
         false
     });
@@ -77,7 +127,14 @@ pub(super) fn open_new(runtime: &Weak<ShellRuntime>) -> bool {
 }
 
 pub(super) fn spawn_on_ui(runtime: &Arc<ShellRuntime>, path: Option<std::path::PathBuf>) {
-    spawn_window_on_ui(runtime, move |ctrl, weak| ctrl.open_window(weak, path));
+    spawn_window_on_ui(runtime, false, move |ctrl, weak| ctrl.open_window(weak, path));
+}
+
+pub(super) fn spawn_on_ui_joining_stage(
+    runtime: &Arc<ShellRuntime>,
+    path: Option<std::path::PathBuf>,
+) {
+    spawn_window_on_ui(runtime, true, move |ctrl, weak| ctrl.open_window(weak, path));
 }
 
 pub(super) fn spawn_on_ui_reveal(
@@ -85,13 +142,14 @@ pub(super) fn spawn_on_ui_reveal(
     dir: std::path::PathBuf,
     select: Option<std::path::PathBuf>,
 ) {
-    spawn_window_on_ui(runtime, move |ctrl, weak| {
+    spawn_window_on_ui(runtime, true, move |ctrl, weak| {
         ctrl.reveal_in_window(weak, dir, select)
     });
 }
 
 fn spawn_window_on_ui(
     runtime: &Arc<ShellRuntime>,
+    join_active_stage: bool,
     init: impl FnOnce(&mut FilesWindowController, &WindowRef) + Send + 'static,
 ) {
     let theme = (
@@ -99,6 +157,9 @@ fn spawn_window_on_ui(
         runtime.effective_reduce_transparency(),
     );
     let (app, controller) = host::build_window(runtime, theme, false, None);
+    if join_active_stage && let Ok(mut ctrl) = controller.lock() {
+        ctrl.join_active_stage_on_present = true;
+    }
     let id = NEXT_WINDOW.fetch_add(1, Ordering::Relaxed);
     let options = host::files_window_options(runtime, true, live().len());
     let app = app.on_open_failed(|_, reason, _| {

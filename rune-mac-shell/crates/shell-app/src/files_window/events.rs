@@ -9,7 +9,7 @@ use std::sync::{Mutex, Weak};
 use rune::Pixels;
 use shell_files::{
     BrowseLocation, DirSnapshot, FileEntry, FilesEvent, PreviewContent,
-    fs_listing::build_expanded_tree,
+    fs_listing::{build_expanded_tree, list_directory},
 };
 use shell_ui::UiLocale;
 use shell_ui::files::{
@@ -25,8 +25,8 @@ use super::mapping::{
     build_breadcrumbs, build_sidebar_entries, format_file_size, format_status_text, map_file_entry,
     map_preview_content, map_shelf_item, map_transfer_progress, tab_title_for_location,
 };
-use super::routing::map_new_file_templates;
-use super::workspace::{TabMeta};
+use super::routing::{map_new_file_templates, to_engine_sort};
+use super::workspace::{TabMeta, normalize_win_path_key};
 
 const THUMB_TARGET_LIST_PX: u32 = 48;
 const THUMB_TARGET_GRID_PX: u32 = 128;
@@ -89,6 +89,8 @@ impl FilesWindowController {
             Some(eng) => eng.poll_events(),
             None => return,
         };
+        let mut changed_dirs = Vec::new();
+        let mut transfer_finished = false;
         for ev in events {
             match ev {
                 FilesEvent::DirLoaded(snap) => self.apply_dir_snapshot(snap, false, state),
@@ -101,17 +103,7 @@ impl FilesWindowController {
                         tab.loading = false;
                     }
                 }
-                FilesEvent::DirectoryChanged(dir) => {
-                    for pane_idx in 0..self.panes.len() {
-                        let matches = self.panes[pane_idx]
-                            .current()
-                            .and_then(|t| t.location.local_path())
-                            .is_some_and(|p| p == dir.as_path());
-                        if matches {
-                            self.reload_active_pane(pane_idx);
-                        }
-                    }
-                }
+                FilesEvent::DirectoryChanged(dir) => changed_dirs.push(dir),
                 FilesEvent::FolderSizeComputed(res) => {
                     self.apply_folder_size(&res.path, res.total_bytes, state);
                 }
@@ -144,7 +136,7 @@ impl FilesWindowController {
                         state.transfers.push(status.clone());
                     }
                     if status.finished {
-                        self.reload_active_pane(self.active_pane);
+                        transfer_finished = true;
                     }
                 }
                 FilesEvent::VolumesRefreshed {
@@ -165,10 +157,211 @@ impl FilesWindowController {
                 FilesEvent::UndoStackChanged { .. } | FilesEvent::ActionError { .. } => {}
             }
         }
+        if transfer_finished || !changed_dirs.is_empty() {
+            self.apply_directory_changes(
+                &changed_dirs,
+                transfer_finished,
+                state,
+                self_weak,
+                true,
+            );
+        }
+    }
+
+    pub(super) fn on_external_dirs_changed(
+        &mut self,
+        dirs: &[PathBuf],
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        if self.is_open && !dirs.is_empty() {
+            self.apply_directory_changes(dirs, false, state, self_weak, false);
+        }
+    }
+
+    pub(super) fn refresh_on_window_focus(
+        &mut self,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        if !self.is_open || self.is_headless {
+            return;
+        }
+        let pane = self.active_pane;
+        let should_reload = self.panes[pane]
+            .current()
+            .is_some_and(|t| !t.loading && t.location.local_path().is_some());
+        if should_reload {
+            if state.search_active && !state.search_query.trim().is_empty() {
+                let query = state.search_query.clone();
+                self.trigger_search(&query, state);
+            } else {
+                self.reload_active_pane(pane);
+                self.refresh_expanded_dirs(pane, None, self_weak);
+            }
+        } else if self.panes[pane]
+            .current()
+            .is_some_and(|t| t.location == BrowseLocation::Home)
+        {
+            super::windows::load_recent(&self.handle);
+        }
+    }
+
+    fn apply_directory_changes(
+        &mut self,
+        changed_dirs: &[PathBuf],
+        force_active_reload: bool,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+        broadcast_to_siblings: bool,
+    ) {
+        let mut unique_dirs = Vec::new();
+        let mut changed_keys = HashSet::new();
+        for dir in changed_dirs {
+            let key = normalize_win_path_key(dir);
+            if !key.is_empty() && changed_keys.insert(key) {
+                unique_dirs.push(dir.clone());
+            }
+        }
+
+        for pane_idx in 0..self.panes.len() {
+            let active_idx = self.panes[pane_idx]
+                .active_tab
+                .min(self.panes[pane_idx].tabs.len().saturating_sub(1));
+            for (tab_idx, tab) in self.panes[pane_idx].tabs.iter_mut().enumerate() {
+                if tab_idx == active_idx {
+                    continue;
+                }
+                if tab
+                    .location
+                    .local_path()
+                    .is_some_and(|p| changed_keys.contains(&normalize_win_path_key(p)))
+                {
+                    tab.listing_stale = true;
+                }
+            }
+
+            let active_is_home = self.panes[pane_idx]
+                .current()
+                .is_some_and(|t| t.location == BrowseLocation::Home);
+            if active_is_home {
+                super::windows::load_recent(&self.handle);
+                continue;
+            }
+
+            let active_local_key = self.panes[pane_idx]
+                .current()
+                .and_then(|t| t.location.local_path())
+                .map(normalize_win_path_key);
+            let active_matches = active_local_key.as_ref().is_some_and(|key| {
+                changed_keys.contains(key)
+                    || (state.search_active
+                        && changed_keys.iter().any(|changed| {
+                            changed == key
+                                || if key.ends_with('\\') {
+                                    changed.starts_with(key.as_str())
+                                } else {
+                                    changed
+                                        .strip_prefix(key.as_str())
+                                        .is_some_and(|rest| rest.starts_with('\\'))
+                                }
+                        }))
+            });
+
+            if (force_active_reload && pane_idx == self.active_pane) || active_matches {
+                if state.search_active && !state.search_query.trim().is_empty() {
+                    let query = state.search_query.clone();
+                    self.trigger_search(&query, state);
+                } else {
+                    self.reload_active_pane(pane_idx);
+                    self.refresh_expanded_dirs(pane_idx, None, self_weak);
+                }
+            } else if !changed_keys.is_empty() {
+                self.refresh_expanded_dirs(pane_idx, Some(&changed_keys), self_weak);
+            }
+        }
+
+        if broadcast_to_siblings && !unique_dirs.is_empty() {
+            super::instances::broadcast_dirs_changed(self_weak, unique_dirs);
+        }
+    }
+
+    pub(super) fn refresh_expanded_dirs(
+        &mut self,
+        pane_idx: usize,
+        filter_keys: Option<&HashSet<String>>,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        let pane = pane_idx.min(self.panes.len() - 1);
+        let Some(tab) = self.panes[pane].current_mut() else {
+            return;
+        };
+        if tab.expanded_dirs.is_empty() {
+            return;
+        }
+        let dirs: Vec<PathBuf> = tab
+            .expanded_dirs
+            .iter()
+            .filter(|dir| {
+                filter_keys.is_none_or(|keys| keys.contains(&normalize_win_path_key(dir)))
+            })
+            .cloned()
+            .collect();
+        if dirs.is_empty() {
+            return;
+        }
+        let expected_gen = tab.generation;
+        let sort = to_engine_sort(self.sort_field, self.sort_dir, self.folders_first);
+        let filter = self.current_filter();
+        let handle = self.handle.clone();
+        let weak = Weak::clone(self_weak);
+        let _ = std::thread::Builder::new()
+            .name("nanofiles-refresh-expanded".into())
+            .spawn(move || {
+                let mut updates = Vec::with_capacity(dirs.len());
+                for dir in dirs {
+                    let entries = list_directory(&dir, sort, &filter, expected_gen, None)
+                        .ok()
+                        .map(|snap| snap.entries);
+                    updates.push((dir, entries));
+                }
+                handle.update(move |st, _| {
+                    if let Some(arc) = weak.upgrade()
+                        && let Ok(mut ctrl) = arc.lock()
+                    {
+                        let mut changed = false;
+                        if let Some(tab) = ctrl.panes[pane].current_mut()
+                            && tab.generation == expected_gen
+                        {
+                            for (dir, entries) in updates {
+                                if !tab.expanded_dirs.contains(&dir) {
+                                    continue;
+                                }
+                                match entries {
+                                    Some(items) => {
+                                        tab.expanded_children.insert(dir, items);
+                                    }
+                                    None => {
+                                        tab.expanded_dirs.remove(&dir);
+                                        tab.expanded_children.remove(&dir);
+                                    }
+                                }
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            ctrl.sync_extra_watched_dirs(pane);
+                            ctrl.sync_pane_into_ui(pane, st);
+                            ctrl.sync_inline_preview(st);
+                        }
+                    }
+                });
+            });
     }
 
     pub(super) fn reject_shell_folder(&mut self) {
         self.pending_open = None;
+        self.join_active_stage_on_present = false;
         if self.is_open {
             self.reload_active_pane(self.active_pane);
         } else {
@@ -296,7 +489,36 @@ impl FilesWindowController {
         } else {
             self.sync_pane_tab_into_ui(pane_idx, tab_idx, state);
         }
+        self.sync_quick_look_after_reload(state);
         self.sync_inline_preview(state);
+    }
+
+    fn sync_quick_look_after_reload(&mut self, state: &mut NanoFilesState) {
+        if !state.quick_look.visible {
+            return;
+        }
+        let Some(path) = self.quick_look_path.clone() else {
+            return;
+        };
+        if !path.exists() {
+            state.quick_look.visible = false;
+            self.quick_look_path = None;
+            self.quick_look_stamp = None;
+            return;
+        }
+        let new_stamp = self.entry_stamp_for_path(&path);
+        if new_stamp.is_some() && new_stamp != self.quick_look_stamp {
+            let path_key = normalize_win_path_key(&path);
+            let updated_item = state.active_tab().and_then(|tab| {
+                tab.entries
+                    .iter()
+                    .find(|e| normalize_win_path_key(Path::new(&e.path)) == path_key)
+                    .cloned()
+            });
+            if let Some(item) = updated_item {
+                self.show_quick_look(item, state);
+            }
+        }
     }
 
     fn clear_loading_for_generation(&mut self, generation: u64, state: &mut NanoFilesState) {
@@ -341,7 +563,10 @@ impl FilesWindowController {
         }
         let path_str = path.to_string_lossy().into_owned();
         if let PreviewContent::Image { width, height, .. } = &content {
-            let cached = self.thumb_pixels.get(&path).cloned();
+            let cached = self
+                .thumb_pixels
+                .get(&path)
+                .map(|(_, _, px)| px.clone());
             if matches_ql {
                 state.quick_look.preview_kind =
                     QuickLookPreviewKind::Image(cached.clone(), *width, *height);
@@ -403,7 +628,7 @@ impl FilesWindowController {
         }
     }
 
-    fn insert_ui_thumbnail(&mut self, path: PathBuf, px: Pixels) {
+    fn insert_ui_thumbnail(&mut self, path: PathBuf, stamp: (i64, Option<u64>), px: Pixels) {
         if self.thumb_pixels.len() >= MAX_UI_THUMB_PIXELS && !self.thumb_pixels.contains_key(&path)
         {
             self.prune_stale_thumbnails();
@@ -411,24 +636,41 @@ impl FilesWindowController {
                 self.thumb_pixels.clear();
             }
         }
-        self.thumb_pixels.insert(path, px);
+        self.thumb_pixels.insert(path, (stamp.0, stamp.1, px));
     }
 
     fn prune_stale_thumbnails(&mut self) {
         if self.thumb_pixels.is_empty() {
             return;
         }
-        let mut live_paths = HashSet::new();
+        let mut live_stamps: HashMap<&Path, (i64, Option<u64>)> = HashMap::new();
         for pane in &self.panes {
             for tab in &pane.tabs {
                 for entry in &tab.raw_entries {
                     if !entry.is_dir {
-                        live_paths.insert(entry.path.as_path());
+                        live_stamps.insert(
+                            entry.path.as_path(),
+                            (entry.modified_unix_secs, entry.size_bytes),
+                        );
+                    }
+                }
+                for children in tab.expanded_children.values() {
+                    for entry in children {
+                        if !entry.is_dir {
+                            live_stamps.insert(
+                                entry.path.as_path(),
+                                (entry.modified_unix_secs, entry.size_bytes),
+                            );
+                        }
                     }
                 }
             }
         }
-        self.thumb_pixels.retain(|path, _| live_paths.contains(path.as_path()));
+        self.thumb_pixels.retain(|path, (mtime, size, _)| {
+            live_stamps
+                .get(path.as_path())
+                .is_some_and(|&(cur_m, cur_s)| cur_m == *mtime && cur_s == *size)
+        });
     }
 
     fn enqueue_thumbnails_for_pane(&mut self, pane_idx: usize) {
@@ -459,12 +701,16 @@ impl FilesWindowController {
                     && rgba.height > 0
                 {
                     let px = Pixels::from_rgba(rgba.width, rgba.height, rgba.pixels);
-                    hits.push((entry.path.clone(), px));
+                    hits.push((
+                        entry.path.clone(),
+                        (entry.modified_unix_secs, entry.size_bytes),
+                        px,
+                    ));
                 }
             }
         }
-        for (path, px) in hits {
-            self.insert_ui_thumbnail(path, px);
+        for (path, stamp, px) in hits {
+            self.insert_ui_thumbnail(path, stamp, px);
         }
     }
 
@@ -483,19 +729,20 @@ impl FilesWindowController {
                 && rgba.height > 0
             {
                 let px = Pixels::from_rgba(rgba.width, rgba.height, rgba.pixels);
+                let stamp = self.entry_stamp_for_path(&path).unwrap_or((0, None));
                 updated_paths.insert(path.to_string_lossy().into_owned(), px.clone());
-                self.insert_ui_thumbnail(path, px);
+                self.insert_ui_thumbnail(path, stamp, px);
             }
         }
         if updated_paths.is_empty() {
             return;
         }
         if let Some(tab) = state.primary_pane.current_tab_mut() {
-                for entry in &mut tab.entries {
-                    if let Some(px) = updated_paths.get(&entry.path) {
-                        entry.thumbnail = Some(px.clone());
-                    }
+            for entry in &mut tab.entries {
+                if let Some(px) = updated_paths.get(&entry.path) {
+                    entry.thumbnail = Some(px.clone());
                 }
+            }
         }
     }
 
@@ -518,7 +765,11 @@ impl FilesWindowController {
                 FilesFilter::Folders => entry.is_dir,
             })
             .map(|e| {
-                let thumb = self.thumb_pixels.get(&e.path).cloned();
+                let thumb = self
+                    .thumb_pixels
+                    .get(&e.path)
+                    .filter(|(m, s, _)| *m == e.modified_unix_secs && *s == e.size_bytes)
+                    .map(|(_, _, px)| px.clone());
                 map_file_entry(e, self.locale, self.prefs.show_extensions, thumb)
             })
             .collect();
@@ -584,7 +835,17 @@ impl FilesWindowController {
                 .all(|(ui_tab, meta)| ui_tab.id == meta.id);
         if same_tab_ids {
             if let Some(meta) = p.tabs.get(dirty_tab_idx) {
-                target_pane.tabs[dirty_tab_idx] = self.build_ui_tab(meta);
+                let prev_scroll = target_pane
+                    .tabs
+                    .get(dirty_tab_idx)
+                    .map(|prev| (prev.path.clone(), prev.scroll_offset));
+                let mut next = self.build_ui_tab(meta);
+                if let Some((prev_path, offset)) = prev_scroll
+                    && prev_path.eq_ignore_ascii_case(&next.path)
+                {
+                    next.scroll_offset = offset;
+                }
+                target_pane.tabs[dirty_tab_idx] = next;
             }
             target_pane.active_tab = active_tab;
             return;

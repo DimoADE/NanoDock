@@ -1,6 +1,7 @@
 //! Menu targets can be outside the visible directory, especially on the Drop Shelf.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Weak};
 
 use shell_archive::ExtractMode;
 use shell_files::FileEntry;
@@ -17,6 +18,7 @@ impl FilesWindowController {
         paths: &[String],
         command: FilesContextCommand,
         state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
     ) {
         let Some(first) = paths.first() else { return };
         let path = Path::new(first);
@@ -40,6 +42,9 @@ impl FilesWindowController {
             }
             FilesContextCommand::Copy | FilesContextCommand::Cut => {
                 self.copy_paths(sources(), command == FilesContextCommand::Cut, state);
+            }
+            FilesContextCommand::Paste => {
+                self.paste_into_dir(pane, path.to_path_buf(), state, self_weak);
             }
             FilesContextCommand::CopyPath => {
                 let text = paths
@@ -137,8 +142,8 @@ impl FilesWindowController {
         if paths.is_empty() {
             return;
         }
-        if self.hwnd != 0 && !shell_win32::write_clipboard_file_paths(self.hwnd, &paths, cut) {
-            return;
+        if self.hwnd != 0 {
+            let _ = shell_win32::write_clipboard_file_paths(self.hwnd, &paths, cut);
         }
         self.clipboard_sequence = shell_win32::clipboard_sequence_number();
         self.clipboard_paths = paths;

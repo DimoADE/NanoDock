@@ -671,3 +671,196 @@ fn win_start_menu_hook_shares_pump_and_drops_cleanly() {
     assert_eq!(SHARED_KBD_HOOK_HANDLE.load(Ordering::Acquire), 0);
     assert_eq!(SHARED_KBD_PUMP_TID.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn open_start_menu_swallows_second_win_press_with_zero_sendinput_and_no_chord_leak() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+    use super::win_start_state::{
+        SoloWinAction, evaluate_solo_win_event, is_win_pending, mark_solo_win_consumed,
+        reset_solo_win_tracking,
+    };
+
+    let _serial = crate::raii::PROCESS_GUI_SINGLETON_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reset_solo_win_tracking();
+    WinStartMenuHook::set_start_menu_open(false);
+    let lwin = u32::from(VK_LWIN.0);
+
+    // 1. First solo Win tap while closed: Win DOWN passes natively, Win UP masks + opens menu.
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x100, 1000),
+        SoloWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYUP, lwin, false, 0x100, 1060),
+        SoloWinAction::MaskAndTrigger(VK_LWIN.0)
+    );
+
+    // 2. Second solo Win tap while Nano Start Menu is open: BOTH Win DOWN (incl. repeat) and
+    //    Win UP are swallowed directly (zero SendInput, zero native Start Menu leakage).
+    WinStartMenuHook::set_start_menu_open(true);
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x200, 2000),
+        SoloWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x200, 2300),
+        SoloWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYUP, lwin, false, 0x200, 2360),
+        SoloWinAction::SwallowAndTrigger
+    );
+    assert!(!is_win_pending());
+
+    // 3. After closing, immediate plain typing ('E', 'D') stays 100% PassThrough (never Win+<key>).
+    WinStartMenuHook::set_start_menu_open(false);
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, b'E' as u32, false, 0x100, 2380),
+        SoloWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, b'D' as u32, false, 0x100, 2400),
+        SoloWinAction::PassThrough
+    );
+
+    // 4. If menu closes while Win DOWN was already swallowed, Win UP is still swallowed silently
+    //    (never leaks orphan Win UP to Windows and never re-opens Nano Start Menu).
+    WinStartMenuHook::set_start_menu_open(true);
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x200, 3000),
+        SoloWinAction::SwallowSilent
+    );
+    WinStartMenuHook::set_start_menu_open(false);
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYUP, lwin, false, 0x100, 3080),
+        SoloWinAction::SwallowSilent
+    );
+
+    // 5. Internal Win+E while menu is open consumes cleanly and swallows Win UP silently.
+    WinStartMenuHook::set_start_menu_open(true);
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x200, 4000),
+        SoloWinAction::SwallowSilent
+    );
+    mark_solo_win_consumed();
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYUP, lwin, false, 0x200, 4080),
+        SoloWinAction::SwallowSilent
+    );
+
+    WinStartMenuHook::set_start_menu_open(false);
+    reset_solo_win_tracking();
+}
+
+#[test]
+fn out_of_process_relay_passes_press1_and_swallows_press2_with_zero_sendinput() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+    use super::win_start_relay::{
+        RelayWinAction, evaluate_relay_win_event, reset_relay_state_for_test,
+    };
+
+    let _serial = crate::raii::PROCESS_GUI_SINGLETON_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reset_relay_state_for_test();
+    let lwin = u32::from(VK_LWIN.0);
+    let rwin = u32::from(VK_RWIN.0);
+
+    // 1. Start Menu closed: Press 1 and all system chords (Win+D) pass through untouched.
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 1000, false),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, false, 1080, false),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 1200, false),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, b'D' as u32, false, 1230, false),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, false, 1270, false),
+        RelayWinAction::PassThrough
+    );
+
+    // 2. Start Menu open: Press 2 (including key repeat) swallows both DOWN and UP directly.
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 2000, true),
+        RelayWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 2300, true),
+        RelayWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, false, 2380, true),
+        RelayWinAction::SwallowAndTrigger
+    );
+
+    // 3. After close, plain typing passes through untouched (zero stuck Win / chord leak).
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, b'E' as u32, false, 2400, false),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, b'D' as u32, false, 2420, false),
+        RelayWinAction::PassThrough
+    );
+
+    // 4. Menu closes mid-hold (1 -> 0) after Win DOWN was swallowed: matching Win UP still
+    //    swallows silently so no orphan Win UP leaks and Start Menu is not re-opened.
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, rwin, false, 3000, true),
+        RelayWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, rwin, false, 3070, false),
+        RelayWinAction::SwallowSilent
+    );
+
+    // 5. Win pressed while menu closed (0 -> 1 mid-hold): relay did NOT swallow Win DOWN, so it
+    //    passes Win UP through to parent for masked release.
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 4000, false),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, false, 4080, true),
+        RelayWinAction::PassThrough
+    );
+
+    // 6. Pre-held modifier (Ctrl+Win) passes through even when menu is open.
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, true, 5000, true),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, true, 5060, true),
+        RelayWinAction::PassThrough
+    );
+
+    // 7. Non-Win key pressed while Win was swallowed marks dirty -> swallows UP without toggling.
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 6000, true),
+        RelayWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, b'X' as u32, false, 6040, true),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, false, 6090, true),
+        RelayWinAction::SwallowSilent
+    );
+
+    reset_relay_state_for_test();
+}

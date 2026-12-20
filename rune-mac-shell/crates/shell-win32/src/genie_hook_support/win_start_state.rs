@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
-    VIRTUAL_KEY, VK_LWIN, VK_RWIN,
+    VIRTUAL_KEY, VK_LCONTROL, VK_LWIN, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -32,7 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Unassigned valid virtual key (`0xE8`, AutoHotkey `#MenuMaskKey vkE8`) injected atomically
 /// before `win_vk UP` so Windows 10/11 suppresses the native Start Menu latch on release.
 pub(super) const VK_MASKED_START_SUPPRESS: u16 = 0xE8;
-const NANO_WIN_MASK_EXTRA_INFO: usize = 0x4E44_574D;
+/// Secondary PowerToys-compatible dummy mask key (`0xFF`) used only if the primary `0xE8` masked
+/// `SendInput` batch is partially/fully rejected.
+const VK_MASKED_START_FALLBACK: u16 = 0xFF;
+pub(super) const NANO_WIN_MASK_EXTRA_INFO: usize = 0x4E44_574D;
 /// Maximum duration a solo `Win` tap may be held and still toggle Nano Start Menu.
 const SOLO_WIN_MAX_HOLD_MS: u32 = 1_200;
 /// Maximum idle gap between consecutive events of a held `Win` session before a fresh physical
@@ -42,11 +45,17 @@ const SOLO_WIN_REPEAT_MAX_GAP_MS: u32 = 900;
 /// flight so `Win+E` does not misread transiently-stale `GetAsyncKeyState(VK_LWIN)` on a plain
 /// `'E'` keystroke typed immediately after releasing `Win`.
 const MASKED_WIN_UP_SETTLE_MS: u32 = 80;
+/// Deterministic post-`SendInput` settle pause before toggling (opening/closing) Nano Start Menu
+/// so `win32k` finishes draining `[mask DOWN, mask UP, win_vk UP]` against the still-stable
+/// foreground window before focus shifts or NanoCenter hides.
+pub(super) const MASK_TOGGLE_SETTLE_MS: u64 = 12;
 /// Polling interval on the mask-release worker **strictly while** retrying a UIPI-blocked
 /// `SendInput` release (0% idle CPU under normal operation).
-pub(super) const MASK_RETRY_POLL_MS: u64 = 100;
+pub(super) const MASK_RETRY_POLL_MS: u64 = 25;
 
 static PENDING_WIN_VK: AtomicU32 = AtomicU32::new(0);
+static WIN_SWALLOWED_DOWN: AtomicBool = AtomicBool::new(false);
+static START_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static WIN_DIRTY: AtomicBool = AtomicBool::new(false);
 static WIN_CHORD_CONSUMED: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN_AT: AtomicU32 = AtomicU32::new(0);
@@ -61,23 +70,44 @@ static PENDING_MASK_RETRY_VK: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MaskWorkerCommand {
-    MaskAndReleaseWin(u16),
+    /// Atomically emits `[mask DOWN, mask UP, win_vk UP]` on the high-priority mask worker and,
+    /// when `trigger_toggle` is `true`, strictly waits for `SendInput` + kernel settle BEFORE
+    /// dispatching the Nano Start Menu toggle (preventing focus-shift races on close).
+    MaskAndReleaseWin { win_vk: u16, trigger_toggle: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SoloWinAction {
     /// Let the physical event continue via `CallNextHookEx` (zero `SendInput`).
     PassThrough,
+    /// Swallow the physical event (`LRESULT(1)`) with zero `SendInput` and no toggle (used for
+    /// paired `Win DOWN` / `Win UP` while Nano Start Menu is already open so `win32k` never even
+    /// sees a second `Win` press).
+    SwallowSilent,
+    /// Swallow the physical `Win UP` (`LRESULT(1)`) whose matching `Win DOWN` was also swallowed
+    /// while Nano Start Menu was open, and toggle (close) Nano Start Menu with zero `SendInput`.
+    SwallowAndTrigger,
     /// Suppress raw physical `Win UP` (`LRESULT(1)`) and atomically emit
-    /// `[0xE8 DOWN, 0xE8 UP, win_vk UP]` without toggling Nano Start Menu.
+    /// `[mask DOWN, mask UP, win_vk UP]` without toggling Nano Start Menu.
     MaskOnly(u16),
-    /// Suppress raw physical `Win UP` (`LRESULT(1)`), atomically emit
-    /// `[0xE8 DOWN, 0xE8 UP, win_vk UP]`, and toggle Nano Start Menu.
+    /// Suppress raw physical `Win UP` (`LRESULT(1)`) and atomically emit
+    /// `[mask DOWN, mask UP, win_vk UP]`, then toggle Nano Start Menu.
     MaskAndTrigger(u16),
+}
+
+pub(super) fn set_start_menu_open_state(open: bool) {
+    START_MENU_OPEN.store(open, Ordering::Release);
+    super::win_start_relay::publish_relay_start_menu_open(open);
+}
+
+#[inline]
+pub(super) fn is_start_menu_open_state() -> bool {
+    START_MENU_OPEN.load(Ordering::Acquire)
 }
 
 pub(super) fn reset_solo_win_tracking() {
     PENDING_WIN_VK.store(0, Ordering::Release);
+    WIN_SWALLOWED_DOWN.store(false, Ordering::Release);
     WIN_DIRTY.store(false, Ordering::Release);
     WIN_CHORD_CONSUMED.store(false, Ordering::Release);
     WIN_DOWN_AT.store(0, Ordering::Release);
@@ -170,45 +200,59 @@ fn is_vk_async_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 }
 }
 
-/// Atomically emits `[0xE8 DOWN, 0xE8 UP, win_vk UP]` on the dedicated high-priority worker so
-/// releasing `Win` never pops open Windows' native Start Menu and `win_vk` is cleanly released.
+/// Atomically emits `[VK_LCONTROL(sc=0x1D) DOWN, VK_LCONTROL(sc=0x1D) UP, win_vk UP]` (AutoHotkey
+/// v2's default hardware-mapped `#MenuMaskKey`, falling back to `0xE8` / `0xFF` masks if needed)
+/// on the dedicated high-priority worker so releasing `Win` never pops open Windows 10/11's native
+/// Start Menu and `win_vk` is cleanly released.
 ///
-/// Returns `true` if `win_vk UP` was accepted by Windows (or falls back cleanly). Returns `false`
-/// only if `SendInput` was rejected (e.g., transient UIPI foreground transition), in which case
-/// the caller arms `PENDING_MASK_RETRY_VK`.
+/// Both `VK_LCONTROL` edges execute inside one atomic `SendInput` batch while `win_vk` is still
+/// held down and carry `LLKHF_INJECTED | NANO_WIN_MASK_EXTRA_INFO`, so `Ctrl` can never stick
+/// down, never fires solo-`Ctrl` listeners, and never pollutes `PHYSICAL_OTHER_MODS`.
+/// Never falls back to an unmasked bare `win_vk UP`.
 pub(super) fn send_masked_win_key_up(win_vk: u16) -> bool {
     let win_scan = unsafe { MapVirtualKeyW(u32::from(win_vk), MAPVK_VK_TO_VSC) } as u16;
-    let make = |vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: scan,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: NANO_WIN_MASK_EXTRA_INFO,
+    let ctrl_scan = unsafe { MapVirtualKeyW(u32::from(VK_LCONTROL.0), MAPVK_VK_TO_VSC) } as u16;
+    let send_with_mask = |mask_vk: u16, mask_scan: u16| -> u32 {
+        let make = |vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: NANO_WIN_MASK_EXTRA_INFO,
+                },
             },
-        },
+        };
+        let inputs = [
+            make(mask_vk, mask_scan, KEYBD_EVENT_FLAGS(0)),
+            make(mask_vk, mask_scan, KEYEVENTF_KEYUP),
+            make(win_vk, win_scan, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        ];
+        unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) }
     };
-    let inputs = [
-        make(VK_MASKED_START_SUPPRESS, 0, KEYBD_EVENT_FLAGS(0)),
-        make(VK_MASKED_START_SUPPRESS, 0, KEYEVENTF_KEYUP),
-        make(win_vk, win_scan, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
-    ];
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if sent as usize == inputs.len() {
+
+    let sent_e8 = send_with_mask(VK_MASKED_START_SUPPRESS, 0);
+    if sent_e8 as usize == 3 {
         return true;
     }
-    let release_only = [inputs[2]];
-    let sent_up = unsafe { SendInput(&release_only, size_of::<INPUT>() as i32) };
-    if sent_up == 1 {
+    let sent_ctrl = send_with_mask(VK_LCONTROL.0, ctrl_scan);
+    if sent_ctrl as usize == 3 {
         crate::log_warn(format!(
-            "WinStartMenuHook SendInput masked Win UP fell back to raw Win UP (vk=0x{win_vk:x}, sent={sent}/3)"
+            "WinStartMenuHook SendInput 0xE8 mask rejected (sent={sent_e8}/3); succeeded with VK_LCONTROL mask (vk=0x{win_vk:x})"
+        ));
+        return true;
+    }
+    let sent_ff = send_with_mask(VK_MASKED_START_FALLBACK, 0);
+    if sent_ff as usize == 3 {
+        crate::log_warn(format!(
+            "WinStartMenuHook SendInput 0xE8/VK_LCONTROL masks rejected (0xE8={sent_e8}/3, ctrl={sent_ctrl}/3); succeeded with 0xFF mask (vk=0x{win_vk:x})"
         ));
         return true;
     }
     crate::log_warn(format!(
-        "WinStartMenuHook SendInput masked Win UP blocked (vk=0x{win_vk:x}, sent={sent}/3, fallback={sent_up}/1)"
+        "WinStartMenuHook SendInput masked Win UP blocked (vk=0x{win_vk:x}, 0xE8={sent_e8}/3, ctrl={sent_ctrl}/3, 0xFF={sent_ff}/3)"
     ));
     false
 }
@@ -230,17 +274,37 @@ pub(super) fn retry_pending_mask_release_if_needed() {
 /// Evaluates a raw non-injected `WH_KEYBOARD_LL` event under zero-synthetic-`Win`-DOWN
 /// interception.
 ///
-/// - Physical `Win DOWN` ALWAYS returns [`SoloWinAction::PassThrough`].
-/// - Non-`Win` chord partner keys ALWAYS return [`SoloWinAction::PassThrough`] (marking the active
-///   hold dirty so `Win UP` also passes through natively).
-/// - Physical `Win UP` returns [`SoloWinAction::MaskAndTrigger`] or [`SoloWinAction::MaskOnly`]
-///   only when the hold was clean (solo tap, long solo hold, or internally consumed `Win+E`/`Win+X`).
+/// - When Nano Start Menu is closed: physical `Win DOWN` passes through natively so all system
+///   chords (`Win+D`, `Win+R`, `Win+Tab`, `Win+L`, `Win+Shift+S`, `Win+Arrow`) stay 100% native
+///   with zero synthetic `Win DOWN` and zero stuck keys; clean `Win UP` atomically masks and
+///   releases `Win`.
+/// - When Nano Start Menu is already open: physical `Win DOWN` and its matching `Win UP` are
+///   swallowed directly (`SwallowSilent` / `SwallowAndTrigger`) with ZERO `SendInput`, so
+///   `win32k` / `StartMenuExperienceHost` never even observe a second `Win` press.
 pub(super) fn evaluate_solo_win_event(
     msg: u32,
     vk_code: u32,
     other_mods_down: bool,
     fg_hwnd: isize,
     timestamp: u32,
+) -> SoloWinAction {
+    evaluate_solo_win_event_with_open(
+        msg,
+        vk_code,
+        other_mods_down,
+        fg_hwnd,
+        timestamp,
+        is_start_menu_open_state(),
+    )
+}
+
+pub(super) fn evaluate_solo_win_event_with_open(
+    msg: u32,
+    vk_code: u32,
+    other_mods_down: bool,
+    fg_hwnd: isize,
+    timestamp: u32,
+    start_menu_open: bool,
 ) -> SoloWinAction {
     if is_ignored_non_chord_vk(vk_code) {
         return SoloWinAction::PassThrough;
@@ -273,22 +337,33 @@ pub(super) fn evaluate_solo_win_event(
             if other_mods_down {
                 return SoloWinAction::PassThrough;
             }
+            let swallow_down = start_menu_open;
             PENDING_WIN_VK.store(vk_code, Ordering::Release);
+            WIN_SWALLOWED_DOWN.store(swallow_down, Ordering::Release);
             WIN_DIRTY.store(false, Ordering::Release);
             WIN_CHORD_CONSUMED.store(false, Ordering::Release);
             WIN_DOWN_AT.store(timestamp, Ordering::Release);
             WIN_LAST_EVENT_AT.store(timestamp, Ordering::Release);
             WIN_DOWN_FG_HWND.store(fg_hwnd, Ordering::Release);
             HAS_MASKED_WIN_UP.store(false, Ordering::Release);
-            return SoloWinAction::PassThrough;
+            return if swallow_down {
+                SoloWinAction::SwallowSilent
+            } else {
+                SoloWinAction::PassThrough
+            };
         }
 
         WIN_LAST_EVENT_AT.store(timestamp, Ordering::Release);
         if current != vk_code {
             // Opposite Win key pressed while the first Win key is held: not a solo tap.
             WIN_DIRTY.store(true, Ordering::Release);
+            return SoloWinAction::PassThrough;
         }
-        return SoloWinAction::PassThrough;
+        return if WIN_SWALLOWED_DOWN.load(Ordering::Acquire) {
+            SoloWinAction::SwallowSilent
+        } else {
+            SoloWinAction::PassThrough
+        };
     }
 
     if !is_up {
@@ -300,6 +375,7 @@ pub(super) fn evaluate_solo_win_event(
         return SoloWinAction::PassThrough;
     }
 
+    let swallowed_down = WIN_SWALLOWED_DOWN.swap(false, Ordering::AcqRel);
     let dirty = WIN_DIRTY.load(Ordering::Acquire);
     let consumed = WIN_CHORD_CONSUMED.load(Ordering::Acquire);
     let down_at = WIN_DOWN_AT.load(Ordering::Acquire);
@@ -310,6 +386,18 @@ pub(super) fn evaluate_solo_win_event(
     WIN_DOWN_AT.store(0, Ordering::Release);
     WIN_LAST_EVENT_AT.store(0, Ordering::Release);
     WIN_DOWN_FG_HWND.store(0, Ordering::Release);
+
+    if swallowed_down {
+        if dirty
+            || consumed
+            || other_mods_down
+            || !start_menu_open
+            || timestamp.wrapping_sub(down_at) > SOLO_WIN_MAX_HOLD_MS
+        {
+            return SoloWinAction::SwallowSilent;
+        }
+        return SoloWinAction::SwallowAndTrigger;
+    }
 
     if dirty {
         return SoloWinAction::PassThrough;
@@ -335,6 +423,7 @@ mod tests {
 
     fn clear_all_state_for_test() {
         reset_solo_win_tracking();
+        START_MENU_OPEN.store(false, Ordering::SeqCst);
         PENDING_MASK_RETRY_VK.store(0, Ordering::SeqCst);
         LAST_MASKED_WIN_UP_AT.store(0, Ordering::SeqCst);
     }

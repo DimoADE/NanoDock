@@ -67,17 +67,20 @@ pub struct FilesWindowController {
     pub(super) pending_delete: Option<(Vec<PathBuf>, bool)>,
     pub(super) pending_select_path: Option<PathBuf>,
     pub(super) pending_open: Option<PendingOpen>,
+    pub(super) join_active_stage_on_present: bool,
     pub(super) last_shell_open: Option<std::time::Instant>,
     pub(super) quick_look_request_id: u64,
     pub(super) quick_look_path: Option<PathBuf>,
+    pub(super) quick_look_stamp: Option<(i64, Option<u64>)>,
     pub(super) inline_preview_request_id: u64,
     pub(super) inline_preview_path: Option<PathBuf>,
+    pub(super) inline_preview_stamp: Option<(i64, Option<u64>)>,
     pub(super) context_menu_target: Option<PathBuf>,
     pub(super) window_size_dip: (f32, f32),
     pub(super) visits: Vec<String>,
     pub(super) drop_bounds: shell_ui::files::FilesDropBounds,
     pub(super) shelf_hover: bool,
-    pub(super) thumb_pixels: HashMap<PathBuf, Pixels>,
+    pub(super) thumb_pixels: HashMap<PathBuf, (i64, Option<u64>, Pixels)>,
 }
 
 impl FilesWindowController {
@@ -136,11 +139,14 @@ impl FilesWindowController {
             pending_delete: None,
             pending_select_path: None,
             pending_open: None,
+            join_active_stage_on_present: false,
             last_shell_open: None,
             quick_look_request_id: 0,
             quick_look_path: None,
+            quick_look_stamp: None,
             inline_preview_request_id: 0,
             inline_preview_path: None,
+            inline_preview_stamp: None,
             context_menu_target: None,
             window_size_dip: NANOFILES_DEFAULT_SIZE,
             drop_bounds: shell_ui::files::FilesDropBounds::default(),
@@ -267,6 +273,7 @@ impl FilesWindowController {
     /// Enumerate first. A rejected or expired handoff must not create a window or tab.
     pub(super) fn prepare_shell_folder(&mut self, weak: &Weak<Mutex<Self>>, mut request: PendingOpen) {
         self.prepare_open(weak);
+        self.join_active_stage_on_present = true;
         let sort = to_engine_sort(self.sort_field, self.sort_dir, self.folders_first);
         let filter = self.current_filter();
         if let Some(engine) = self.engine.as_mut() {
@@ -386,7 +393,16 @@ impl FilesWindowController {
         state.search_edit = rune::TextEdit::default();
     }
 
-    pub(super) fn present_window(&self) {
+    pub(super) fn present_window(&mut self) {
+        if self.join_active_stage_on_present
+            && self.hwnd != 0
+            && shell_win32::is_live_window(self.hwnd)
+        {
+            self.join_active_stage_on_present = false;
+            if let Some(rt) = self.runtime.upgrade() {
+                rt.notify_stage_manager_own_app_join_active_stage(self.hwnd);
+            }
+        }
         crate::app::standalone::present_window_handle(&self.handle, self.hwnd);
     }
 
@@ -394,6 +410,7 @@ impl FilesWindowController {
     pub fn on_window_closed(&mut self) {
         self.save_visits();
         self.is_open = false;
+        self.join_active_stage_on_present = false;
         self.shelf_hover = false;
         self.drop_bounds.clear_outbound_drag();
         self.pending_conflict = None;
@@ -403,8 +420,10 @@ impl FilesWindowController {
         self.pending_select_path = None;
         self.quick_look_request_id = 0;
         self.quick_look_path = None;
+        self.quick_look_stamp = None;
         self.inline_preview_request_id = 0;
         self.inline_preview_path = None;
+        self.inline_preview_stamp = None;
         self.context_menu_target = None;
         self.thumb_pixels.clear();
         clear_archive_index_cache();
@@ -619,6 +638,51 @@ impl FilesWindowController {
             tab.generation = gen_id;
             tab.listing_stale = false;
         }
+        self.sync_extra_watched_dirs(pane);
+    }
+
+    pub(super) fn sync_extra_watched_dirs(&mut self, pane_idx: usize) {
+        let dirs: Vec<PathBuf> = self
+            .panes
+            .get(pane_idx)
+            .and_then(|p| p.current())
+            .map(|tab| tab.expanded_dirs.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(eng) = self.engine.as_mut() {
+            eng.set_extra_watched_dirs(dirs);
+        }
+    }
+
+    pub(super) fn entry_stamp_for_path(&self, path: &Path) -> Option<(i64, Option<u64>)> {
+        let key = super::workspace::normalize_win_path_key(path);
+        for pane in &self.panes {
+            for tab in &pane.tabs {
+                if let Some(e) = tab
+                    .raw_entries
+                    .iter()
+                    .find(|e| super::workspace::normalize_win_path_key(&e.path) == key)
+                {
+                    return Some((e.modified_unix_secs, e.size_bytes));
+                }
+                for children in tab.expanded_children.values() {
+                    if let Some(e) = children
+                        .iter()
+                        .find(|e| super::workspace::normalize_win_path_key(&e.path) == key)
+                    {
+                        return Some((e.modified_unix_secs, e.size_bytes));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn clear_local_cut_state(&mut self, state: &mut NanoFilesState) {
+        if self.clipboard_cut {
+            self.clipboard_cut = false;
+            self.clipboard_paths.clear();
+        }
+        state.cut_paths.clear();
     }
 
     pub(super) fn sync_viewport_height(&self, state: &mut NanoFilesState) {

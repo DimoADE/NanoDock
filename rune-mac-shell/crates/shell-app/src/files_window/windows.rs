@@ -87,10 +87,27 @@ pub(super) fn deliver_drop(
 }
 
 pub(super) fn valid_transfer(paths: &[PathBuf], dest: &Path, moving: bool) -> bool {
-    let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    use super::workspace::normalize_win_path_key;
+    let dest_key = normalize_win_path_key(dest);
+    if dest_key.is_empty() {
+        return false;
+    }
     paths.iter().all(|source| {
-        !dest.ancestors().any(|parent| same(parent, source))
-            && !(moving && source.parent().is_some_and(|parent| same(parent, dest)))
+        let src_key = normalize_win_path_key(source);
+        if src_key.is_empty() || src_key == dest_key {
+            return false;
+        }
+        let is_descendant = if src_key.ends_with('\\') {
+            dest_key.starts_with(&src_key)
+        } else {
+            dest_key
+                .strip_prefix(&src_key)
+                .is_some_and(|rest| rest.starts_with('\\'))
+        };
+        let same_parent = source
+            .parent()
+            .is_some_and(|parent| normalize_win_path_key(parent) == dest_key);
+        !is_descendant && !(moving && same_parent)
     })
 }
 

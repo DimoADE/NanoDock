@@ -29,12 +29,14 @@ pub(super) use super::win_e_fsm::{
 };
 #[cfg(test)]
 pub(super) use super::win_e_fsm::reconcile_stale_physical_other_mods;
+use super::win_start_relay::{WinStartRelayGuard, emergency_stop_win_start_relay};
 use super::win_start_state::{
-    MASK_RETRY_POLL_MS, MaskWorkerCommand, SoloWinAction, evaluate_solo_win_event,
-    has_pending_mask_retry, is_in_masked_win_up_settle_window, is_win_dirty, is_win_pending,
-    is_win_pending_clean, is_win_vk, mark_solo_win_consumed, mark_solo_win_dirty,
-    record_mask_retry, reset_solo_win_tracking, retry_pending_mask_release_if_needed,
-    send_masked_win_key_up,
+    MASK_RETRY_POLL_MS, MASK_TOGGLE_SETTLE_MS, MaskWorkerCommand, NANO_WIN_MASK_EXTRA_INFO,
+    SoloWinAction, evaluate_solo_win_event, has_pending_mask_retry,
+    is_in_masked_win_up_settle_window, is_win_dirty, is_win_pending, is_win_pending_clean,
+    is_win_vk, mark_solo_win_consumed, mark_solo_win_dirty, record_mask_retry,
+    reset_solo_win_tracking, retry_pending_mask_release_if_needed, send_masked_win_key_up,
+    set_start_menu_open_state,
 };
 use crate::{Result, ShellWin32Error};
 
@@ -198,16 +200,23 @@ fn handle_watched_kbd_ll_event(msg: u32, vk: u32, kb: &KBDLLHOOKSTRUCT) -> bool 
         }
         return match action {
             SoloWinAction::PassThrough => false,
-            SoloWinAction::MaskOnly(win_vk) => {
-                send_win_mask_cmd(MaskWorkerCommand::MaskAndReleaseWin(win_vk))
+            SoloWinAction::SwallowSilent => true,
+            SoloWinAction::SwallowAndTrigger => {
+                let _ = send_win_start_toggle();
+                true
             }
-            SoloWinAction::MaskAndTrigger(win_vk) => {
-                let masked = send_win_mask_cmd(MaskWorkerCommand::MaskAndReleaseWin(win_vk));
-                if masked {
-                    let _ = send_win_start_toggle();
-                }
-                masked
-            }
+            SoloWinAction::MaskOnly(win_vk) => send_win_mask_cmd(
+                MaskWorkerCommand::MaskAndReleaseWin {
+                    win_vk,
+                    trigger_toggle: false,
+                },
+            ),
+            SoloWinAction::MaskAndTrigger(win_vk) => send_win_mask_cmd(
+                MaskWorkerCommand::MaskAndReleaseWin {
+                    win_vk,
+                    trigger_toggle: true,
+                },
+            ),
         };
     }
     false
@@ -236,8 +245,12 @@ unsafe extern "system" fn shared_kbd_ll_proc(
     if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
         // `WinXHotkeyGuard` in `shell-compositor` may swallow physical `'X'` before our hook sees
         // it and inject an unassigned `0xFF` mask key-up; mark the active `Win` hold consumed so
-        // releasing `Win` masks cleanly instead of toggling Nano Start Menu.
-        if kb.vkCode == 0xFF && is_win_pending() {
+        // releasing `Win` masks cleanly instead of toggling Nano Start Menu. Ignore our own
+        // `NANO_WIN_MASK_EXTRA_INFO` fallback mask packets.
+        if kb.vkCode == 0xFF
+            && kb.dwExtraInfo != NANO_WIN_MASK_EXTRA_INFO
+            && is_win_pending()
+        {
             mark_solo_win_consumed();
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
@@ -571,6 +584,7 @@ pub fn emergency_uninstall_win_e_hook() {
     reset_physical_other_mods();
     reset_win_e_key_tracking();
     reset_solo_win_tracking();
+    emergency_stop_win_start_relay();
     retry_pending_mask_release_if_needed();
 }
 
@@ -662,6 +676,7 @@ pub struct WinStartMenuHook {
     toggle_thread: Option<JoinHandle<()>>,
     mask_tx: Option<mpsc::Sender<MaskWorkerCommand>>,
     mask_thread: Option<JoinHandle<()>>,
+    relay_guard: Option<WinStartRelayGuard>,
 }
 
 impl WinStartMenuHook {
@@ -669,6 +684,12 @@ impl WinStartMenuHook {
     pub fn installed() -> bool {
         SHARED_KBD_HOOK_HANDLE.load(Ordering::Acquire) != 0
             && ACTIVE_WIN_START_HOOKS.load(Ordering::Acquire) > 0
+    }
+
+    /// Publishes whether the Nano Start Menu / Launchpad overlay is currently open so a second
+    /// solo `Win` tap swallows both `Win DOWN` and `Win UP` directly with zero `SendInput`.
+    pub fn set_start_menu_open(open: bool) {
+        set_start_menu_open_state(open);
     }
 
     /// Installs the shared low-level keyboard hook, a dedicated high-priority atomic menu-mask
@@ -710,9 +731,22 @@ impl WinStartMenuHook {
                         }
                     };
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cmd {
-                        MaskWorkerCommand::MaskAndReleaseWin(win_vk) => {
-                            if !send_masked_win_key_up(win_vk) {
+                        MaskWorkerCommand::MaskAndReleaseWin {
+                            win_vk,
+                            trigger_toggle,
+                        } => {
+                            let released = send_masked_win_key_up(win_vk);
+                            if !released {
                                 record_mask_retry(win_vk);
+                            }
+                            if trigger_toggle {
+                                // Strictly serialize toggle after `SendInput` settles in `win32k`
+                                // so closing/hiding Nano Start Menu never shifts foreground focus
+                                // before the masked `Win UP` disarms Windows' native Start latch.
+                                if released {
+                                    std::thread::sleep(Duration::from_millis(MASK_TOGGLE_SETTLE_MS));
+                                }
+                                let _ = send_win_start_toggle();
                             }
                         }
                     }));
@@ -746,17 +780,20 @@ impl WinStartMenuHook {
             }
             return Err(err);
         }
+        let relay_guard = WinStartRelayGuard::start_if_enabled(send_win_start_toggle);
         Ok(Self {
             toggle_tx: Some(toggle_tx),
             toggle_thread: Some(toggle_thread),
             mask_tx: Some(mask_tx),
             mask_thread: Some(mask_thread),
+            relay_guard,
         })
     }
 }
 
 impl Drop for WinStartMenuHook {
     fn drop(&mut self) {
+        let _ = self.relay_guard.take();
         let prev = ACTIVE_WIN_START_HOOKS.load(Ordering::Acquire);
         if prev == 0 || ACTIVE_WIN_START_HOOKS.fetch_sub(1, Ordering::AcqRel) <= 1 {
             clear_win_start_tx_slots();

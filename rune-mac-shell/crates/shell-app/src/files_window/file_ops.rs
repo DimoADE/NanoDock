@@ -89,7 +89,7 @@ impl FilesWindowController {
     ) -> bool {
         match action {
             FilesAction::ContextCommand { pane, paths, command } => {
-                self.run_context_command(*pane, paths, *command, state);
+                self.run_context_command(*pane, paths, *command, state, self_weak);
             }
             FilesAction::CopySelected(pane) | FilesAction::CutSelected(pane) => {
                 self.copy_paths(
@@ -105,7 +105,7 @@ impl FilesWindowController {
                 }
                 state.cut_paths.clear();
             }
-            FilesAction::Paste(pane) => self.paste_into_pane(*pane, state),
+            FilesAction::Paste(pane) => self.paste_into_pane(*pane, state, self_weak),
             FilesAction::DeleteSelected { pane, permanent } => {
                 self.request_delete(self.selected_paths_in(*pane), *permanent, state);
             }
@@ -196,7 +196,7 @@ impl FilesWindowController {
                 self.pending_conflict = None;
                 state.dialog = FilesDialogState::None;
             }
-            FilesAction::ResolveConflict(choice) => self.resolve_conflict(*choice, state),
+            FilesAction::ResolveConflict(choice) => self.resolve_conflict(*choice, state, self_weak),
             FilesAction::DropFilesIntoPath { target_path, paths } => {
                 let sources: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
                 if !sources.is_empty()
@@ -216,6 +216,7 @@ impl FilesWindowController {
             FilesAction::CloseQuickLook => {
                 state.quick_look.visible = false;
                 self.quick_look_path = None;
+                self.quick_look_stamp = None;
             }
             FilesAction::OpenContextMenu(ctx) => self.open_context_menu(ctx.clone(), state, self_weak),
             FilesAction::CloseContextMenu => {
@@ -231,7 +232,7 @@ impl FilesWindowController {
         &mut self,
         action: FilesAction,
         state: &mut NanoFilesState,
-        _self_weak: &Weak<Mutex<Self>>,
+        self_weak: &Weak<Mutex<Self>>,
     ) {
         match action {
             FilesAction::OpenTerminal(pane) => {
@@ -291,10 +292,33 @@ impl FilesWindowController {
                 if let (Some(target), Some(sta)) =
                     (self.context_menu_target.clone(), self.sta_shell.clone())
                 {
+                    let handle = self.handle.clone();
+                    let weak = Weak::clone(self_weak);
                     let _ = std::thread::Builder::new()
                         .name("nanofiles-shell-cmd".into())
                         .spawn(move || {
-                            let _ = sta.invoke_system_context_menu(target, cmd_id);
+                            let _ = sta.invoke_system_context_menu(target.clone(), cmd_id);
+                            let mut affected = Vec::new();
+                            if let Some(parent) = target.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                affected.push(parent.to_path_buf());
+                            }
+                            if target.is_dir() {
+                                affected.push(target);
+                            }
+                            if !affected.is_empty() {
+                                let broadcast = affected.clone();
+                                let weak_bc = Weak::clone(&weak);
+                                handle.update(move |st, _| {
+                                    if let Some(arc) = weak.upgrade()
+                                        && let Ok(mut ctrl) = arc.lock()
+                                    {
+                                        ctrl.on_external_dirs_changed(&affected, st, &weak);
+                                    }
+                                });
+                                super::instances::broadcast_dirs_changed(&weak_bc, broadcast);
+                            }
                         });
                 }
             }
@@ -348,7 +372,7 @@ impl FilesWindowController {
         }
     }
 
-    fn paste_into_pane(&mut self, pane_idx: usize, state: &mut NanoFilesState) {
+    fn sync_clipboard_before_paste(&mut self) {
         let sequence = shell_win32::clipboard_sequence_number();
         if self.clipboard_sequence != sequence {
             let (paths, cut) = shell_win32::read_clipboard_file_transfer();
@@ -359,12 +383,96 @@ impl FilesWindowController {
             self.clipboard_cut = cut;
             self.clipboard_sequence = sequence;
         }
+    }
+
+    fn is_known_local_dir(&self, pane_idx: usize, path: &Path) -> bool {
+        let key = super::workspace::normalize_win_path_key(path);
+        if let Some(tab) = self.panes[pane_idx.min(self.panes.len() - 1)].current() {
+            if let Some(entry) = tab
+                .raw_entries
+                .iter()
+                .find(|e| super::workspace::normalize_win_path_key(&e.path) == key)
+            {
+                return entry.is_dir;
+            }
+            for children in tab.expanded_children.values() {
+                if let Some(entry) = children
+                    .iter()
+                    .find(|e| super::workspace::normalize_win_path_key(&e.path) == key)
+                {
+                    return entry.is_dir;
+                }
+            }
+        }
+        path.is_dir()
+    }
+
+    fn resolve_paste_target_dir(&self, pane_idx: usize) -> Option<PathBuf> {
+        let selected = self.selected_paths_in(pane_idx);
+        if selected.len() == 1 {
+            let candidate = &selected[0];
+            if self.is_known_local_dir(pane_idx, candidate)
+                && super::windows::valid_transfer(
+                    &self.clipboard_paths,
+                    candidate,
+                    self.clipboard_cut,
+                )
+            {
+                return Some(candidate.clone());
+            }
+        }
+        self.active_local_dir(pane_idx)
+    }
+
+    fn finish_cut_commit(
+        &mut self,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        let prev_seq = self.clipboard_sequence;
+        self.clear_local_cut_state(state);
+        if self.hwnd != 0 && shell_win32::clear_clipboard_if_sequence(self.hwnd, prev_seq) {
+            self.clipboard_sequence = shell_win32::clipboard_sequence_number();
+        }
+        super::instances::broadcast_clear_cut(self_weak);
+    }
+
+    fn paste_into_pane(
+        &mut self,
+        pane_idx: usize,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        self.sync_clipboard_before_paste();
         if self.clipboard_paths.is_empty() {
             return;
         }
-        let Some(dest_dir) = self.active_local_dir(pane_idx) else {
+        let Some(dest_dir) = self.resolve_paste_target_dir(pane_idx) else {
             return;
         };
+        self.paste_into_resolved_dir(dest_dir, state, self_weak);
+    }
+
+    pub(super) fn paste_into_dir(
+        &mut self,
+        _pane_idx: usize,
+        dest_dir: PathBuf,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        self.sync_clipboard_before_paste();
+        if self.clipboard_paths.is_empty() {
+            return;
+        }
+        self.paste_into_resolved_dir(dest_dir, state, self_weak);
+    }
+
+    fn paste_into_resolved_dir(
+        &mut self,
+        dest_dir: PathBuf,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
         if !super::windows::valid_transfer(&self.clipboard_paths, &dest_dir, self.clipboard_cut) {
             return;
         }
@@ -390,16 +498,19 @@ impl FilesWindowController {
         if let Some(eng) = self.engine.as_ref() {
             if is_move {
                 eng.move_items_async(sources, dest_dir, ConflictPolicy::KeepBoth);
-                self.clipboard_paths.clear();
-                self.clipboard_cut = false;
-                state.cut_paths.clear();
+                self.finish_cut_commit(state, self_weak);
             } else {
                 eng.copy_items_async(sources, dest_dir, ConflictPolicy::KeepBoth);
             }
         }
     }
 
-    fn resolve_conflict(&mut self, choice: u32, state: &mut NanoFilesState) {
+    fn resolve_conflict(
+        &mut self,
+        choice: u32,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
         state.dialog = FilesDialogState::None;
         let Some(pending) = self.pending_conflict.take() else {
             return;
@@ -412,9 +523,7 @@ impl FilesWindowController {
         if let Some(eng) = self.engine.as_ref() {
             if pending.is_move {
                 eng.move_items_async(pending.sources, pending.dest_dir, policy);
-                self.clipboard_paths.clear();
-                self.clipboard_cut = false;
-                state.cut_paths.clear();
+                self.finish_cut_commit(state, self_weak);
             } else {
                 eng.copy_items_async(pending.sources, pending.dest_dir, policy);
             }

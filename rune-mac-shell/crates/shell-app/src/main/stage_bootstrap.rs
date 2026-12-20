@@ -38,7 +38,11 @@ pub(super) fn start_stage_manager_and_hotkey(
                 && let Ok(mut ctrl) = pop_arc.lock()
                 && ctrl.active_source.is_some()
             {
+                let dismissed_menubar_kind = ctrl.active_menubar_trigger();
                 ctrl.close_with_state(state, &rt_ui);
+                if let Some(kind) = dismissed_menubar_kind {
+                    ctrl.record_outside_menubar_dismiss(kind);
+                }
             }
         });
     });

@@ -304,6 +304,11 @@ impl FilesEngine {
         }
     }
 
+    /// Updates the set of expanded subdirectories watched alongside the active directory.
+    pub fn set_extra_watched_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.watcher.set_extra_dirs(dirs);
+    }
+
     /// Launches an asynchronous cancellable subdirectory search.
     pub fn search(&mut self, root: PathBuf, options: SearchOptions) -> u64 {
         self.cancel_search();

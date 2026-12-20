@@ -574,17 +574,18 @@ fn close_active_tab_or_window(state: &mut NanoFilesState, pane: usize, tx: &mut 
     }
 }
 
+fn fold_shortcut_char(ch: char) -> char {
+    if ('\u{01}'..='\u{1a}').contains(&ch) {
+        ((ch as u8 - 1) + b'a') as char
+    } else {
+        ch.to_ascii_lowercase()
+    }
+}
+
 fn shortcut_letter(ev: &KeyEvent) -> Option<char> {
     match &ev.key {
-        Key::Command(c) => Some(c.to_ascii_lowercase()),
-        Key::Text(txt) if txt.len() == 1 => {
-            let ch = txt.chars().next()?;
-            if ('\u{01}'..='\u{1a}').contains(&ch) {
-                Some(((ch as u8 - 1) + b'a') as char)
-            } else {
-                Some(ch.to_ascii_lowercase())
-            }
-        }
+        Key::Command(c) => Some(fold_shortcut_char(*c)),
+        Key::Text(txt) if txt.len() == 1 => txt.chars().next().map(fold_shortcut_char),
         _ => None,
     }
 }
@@ -599,12 +600,21 @@ fn handle_context_shortcut(state: &mut NanoFilesState, ev: &KeyEvent) -> bool {
             Some('x') => FilesContextCommand::Cut,
             Some('v') => {
                 let on_shelf = state.context_menu.is_shelf_background;
-                state.dismiss_popups();
-                state.dispatch(if on_shelf {
-                    FilesAction::ShelfReadClipboard
+                let into_folder = !on_shelf
+                    && !state.context_menu.is_background
+                    && !state.context_menu.from_shelf
+                    && state.context_menu.target_paths.len() == 1
+                    && state.are_folders(&state.context_menu.target_paths);
+                if into_folder {
+                    dispatch_item_command(state, pane, FilesContextCommand::Paste);
                 } else {
-                    FilesAction::Paste(pane)
-                });
+                    state.dismiss_popups();
+                    state.dispatch(if on_shelf {
+                        FilesAction::ShelfReadClipboard
+                    } else {
+                        FilesAction::Paste(pane)
+                    });
+                }
                 return true;
             }
             _ => return false,

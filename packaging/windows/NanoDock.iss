@@ -2,11 +2,11 @@
 ; Built via packaging/windows/build-release.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.4"
+  #define MyAppVersion "0.2.5"
 #endif
 
 #ifndef MyAppVersionLabel
-  #define MyAppVersionLabel "v0.2.4"
+  #define MyAppVersionLabel "v0.2.5"
 #endif
 
 #ifndef MyStageDir
@@ -44,8 +44,7 @@ VersionInfoProductVersion={#MyAppVersion}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
@@ -75,12 +74,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 chinesesimplified.TaskDesktopIcon=创建桌面快捷方式
 english.TaskDesktopIcon=Create a desktop shortcut
-chinesesimplified.TaskAutostart=登录 Windows 时自动启动 NanoDock
-english.TaskAutostart=Start NanoDock automatically when signing in to Windows
+chinesesimplified.TaskAutostart=登录 Windows 时以管理员权限自动启动 NanoDock（无 UAC 弹窗）
+english.TaskAutostart=Start NanoDock automatically with administrator privileges on sign-in (no UAC prompt)
 chinesesimplified.TaskArchiveAssoc=将 NanoArchive 注册为压缩文件处理程序（可选）
 english.TaskArchiveAssoc=Register NanoArchive as archive file handler (optional)
-chinesesimplified.TaskNanoSearchSvc=安装 NanoSearch 极速 NTFS 文件索引服务（可选，仅管理员模式）
-english.TaskNanoSearchSvc=Install NanoSearch live NTFS file indexing service (optional, admin mode)
+chinesesimplified.TaskNanoSearchSvc=安装 NanoSearch 极速 NTFS 文件索引服务（可选）
+english.TaskNanoSearchSvc=Install NanoSearch live NTFS file indexing service (optional)
 chinesesimplified.LaunchApp=立即启动 NanoDock
 english.LaunchApp=Launch NanoDock now
 chinesesimplified.SafeModeShortcut=NanoDock (保留原任务栏安全模式)
@@ -96,7 +95,7 @@ english.RemoveUserDataPrompt=Do you also want to remove NanoDock user settings a
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "archiveassoc"; Description: "{cm:TaskArchiveAssoc}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "nanosearchsvc"; Description: "{cm:TaskNanoSearchSvc}"; GroupDescription: "{cm:AdditionalIcons}"; Check: IsAdminInstallMode; Flags: unchecked
+Name: "nanosearchsvc"; Description: "{cm:TaskNanoSearchSvc}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 ; NanoAppManager is built into NanoDock.exe (on-demand UAC via `--appmgr-elevated`; no extra helper binary).
@@ -122,20 +121,19 @@ Name: "{autoprograms}\{#MyAppName}\{cm:UninstallShortcut}"; Filename: "{uninstal
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-; Matches shell-win32/src/autostart/registration.rs exactly:
-;   HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NanoDock = "<abs-exe-path>"
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "NanoDock"; ValueData: """{app}\{#MyAppExeName}"""; Tasks: autostart; Flags: uninsdeletevalue
-; Also clean up any Run entry registered inside NanoDock Settings upon uninstall.
+; Clean up any legacy non-elevated Run entry registered by older installs upon uninstall.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "NanoDock"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--install-autostart-elevated"; Tasks: autostart; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--archive-register-assoc"; Tasks: archiveassoc; Flags: runhidden
-Filename: "{sys}\sc.exe"; Parameters: "create NanoSearchService binPath= ""\""{app}\nanosearch-svc.exe\"""" start= auto DisplayName= ""NanoDock NanoSearch NTFS Index Service"""; Tasks: nanosearchsvc; Check: IsAdminInstallMode; Flags: runhidden
-Filename: "{sys}\sc.exe"; Parameters: "start NanoSearchService"; Tasks: nanosearchsvc; Check: IsAdminInstallMode; Flags: runhidden
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall; Check: ShouldRelaunchAfterAutoUpdate
+Filename: "{sys}\sc.exe"; Parameters: "create NanoSearchService binPath= ""\""{app}\nanosearch-svc.exe\"""" start= auto DisplayName= ""NanoDock NanoSearch NTFS Index Service"""; Tasks: nanosearchsvc; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "start NanoSearchService"; Tasks: nanosearchsvc; Flags: runhidden
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent runascurrentuser
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall runascurrentuser; Check: ShouldRelaunchAfterAutoUpdate
 
 [UninstallRun]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--remove-autostart"; Flags: runhidden skipifdoesntexist; RunOnceId: "RemoveAutostartBeforeUninstall"
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--restore-archive-assoc"; Flags: runhidden skipifdoesntexist; RunOnceId: "RestoreArchiveAssocBeforeUninstall"
 Filename: "{sys}\sc.exe"; Parameters: "stop NanoSearchService"; Flags: runhidden; RunOnceId: "StopNanoSearchService"
 Filename: "{sys}\sc.exe"; Parameters: "delete NanoSearchService"; Flags: runhidden; RunOnceId: "DeleteNanoSearchService"
@@ -316,9 +314,45 @@ begin
   end;
 end;
 
+{ Cleans up any legacy per-user installation under %LOCALAPPDATA%\Programs\NanoDock
+  from older non-admin installers so old shortcuts / HKCU Run entries cannot relaunch an outdated build. }
+procedure CleanupLegacyPerUserInstall();
+var
+  LegacyDir: string;
+  CurrentAppDir: string;
+  LegacyDesktopLnk: string;
+  LegacyProgramsDir: string;
+  LegacyRunVal: string;
+begin
+  LegacyDir := RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}\Programs\{#MyAppName}'));
+  CurrentAppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  if CompareText(LegacyDir, CurrentAppDir) = 0 then
+    Exit;
+
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppName}', LegacyRunVal) then
+  begin
+    if Pos(LowerCase(LegacyDir), LowerCase(LegacyRunVal)) > 0 then
+      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppName}');
+  end;
+
+  LegacyDesktopLnk := ExpandConstant('{userdesktop}\{#MyAppName}.lnk');
+  if FileExists(LegacyDesktopLnk) and DirExists(LegacyDir) then
+    DeleteFile(LegacyDesktopLnk);
+
+  LegacyProgramsDir := ExpandConstant('{userprograms}\{#MyAppName}');
+  if DirExists(LegacyProgramsDir) and DirExists(LegacyDir) then
+    DelTree(LegacyProgramsDir, True, True, True);
+
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E8B2F1C-5A4D-4B9E-8C21-9A3F0D6E4B12}_is1');
+
+  if DirExists(LegacyDir) then
+    DelTree(LegacyDir, True, True, True);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 begin
   GracefullyStopRunningNanoDock();
+  CleanupLegacyPerUserInstall();
   PrepareNanoSearchServiceForUpgrade();
   Result := '';
 end;

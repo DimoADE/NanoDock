@@ -5,8 +5,10 @@ use std::collections::HashSet;
 use std::mem::size_of;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use windows::Win32::Foundation::HGLOBAL;
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::Foundation::{HGLOBAL, HWND};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
@@ -15,6 +17,20 @@ use crate::{normalize_path_key, utf16_slice_to_string};
 
 /// Defensive cap (2 MiB of UTF-16 code units) when reading `CF_UNICODETEXT` handles.
 const MAX_UNICODE_TEXT_U16: usize = 1_048_576;
+const OPEN_CLIPBOARD_ATTEMPTS: usize = 5;
+const OPEN_CLIPBOARD_RETRY_MS: u64 = 4;
+
+fn open_clipboard_with_retry(owner: Option<HWND>) -> bool {
+    for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
+            return true;
+        }
+        if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(OPEN_CLIPBOARD_RETRY_MS));
+        }
+    }
+    false
+}
 
 struct ClipboardGuard;
 
@@ -129,7 +145,7 @@ pub fn read_clipboard_file_paths() -> Vec<PathBuf> {
 
 /// Read the paths and their preferred move effect under one clipboard lock.
 pub fn read_clipboard_file_transfer() -> (Vec<PathBuf>, bool) {
-    if unsafe { OpenClipboard(None) }.is_err() {
+    if !open_clipboard_with_retry(None) {
         return (Vec::new(), false);
     }
     let clip_guard = ClipboardGuard;
@@ -154,7 +170,7 @@ pub fn read_clipboard_file_transfer() -> (Vec<PathBuf>, bool) {
 
 fn clipboard_prefers_move() -> bool {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE};
     use windows::core::w;
 
     // SAFETY: the caller holds the clipboard open. The DWORD is read only
@@ -171,7 +187,8 @@ fn clipboard_prefers_move() -> bool {
             return false;
         }
         let _guard = GlobalLockGuard { hglobal };
-        ptr.read_unaligned() == DROPEFFECT_MOVE.0
+        let effect = ptr.read_unaligned();
+        (effect & DROPEFFECT_MOVE.0) != 0 && (effect & DROPEFFECT_COPY.0) == 0
     }
 }
 
@@ -192,8 +209,8 @@ fn clipboard_buffer(bytes: &[u8]) -> Option<crate::raii::OwnedHGlobal> {
 
 /// Publishes a Windows file list and the requested copy/cut effect for Explorer.
 pub fn write_clipboard_file_paths(hwnd: isize, paths: &[PathBuf], cut: bool) -> bool {
-    use windows::Win32::Foundation::{HANDLE, HWND};
-    use windows::Win32::System::DataExchange::{EmptyClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{RegisterClipboardFormatW, SetClipboardData};
     use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE};
     use windows::core::w;
 
@@ -205,7 +222,7 @@ pub fn write_clipboard_file_paths(hwnd: isize, paths: &[PathBuf], cut: bool) -> 
     // clearing the clipboard. Only successful SetClipboardData calls transfer ownership.
     unsafe {
         let format = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-        if hwnd == 0 || format == 0 || OpenClipboard(Some(HWND(hwnd as *mut _))).is_err() {
+        if hwnd == 0 || format == 0 || !open_clipboard_with_retry(Some(HWND(hwnd as *mut _))) {
             return false;
         }
         let _guard = ClipboardGuard;
@@ -219,4 +236,26 @@ pub fn write_clipboard_file_paths(hwnd: isize, paths: &[PathBuf], cut: bool) -> 
         }
     }
     true
+}
+
+/// Clears the Windows clipboard if its sequence number still matches `expected_sequence`
+/// (used after a cut-move paste completes so stale `DROPEFFECT_MOVE` entries are not re-pasted).
+pub fn clear_clipboard_if_sequence(hwnd: isize, expected_sequence: u32) -> bool {
+    if hwnd == 0 || expected_sequence == 0 {
+        return false;
+    }
+    // SAFETY: only empties the clipboard if the sequence counter still matches our cut write.
+    unsafe {
+        if GetClipboardSequenceNumber() != expected_sequence {
+            return false;
+        }
+        if !open_clipboard_with_retry(Some(HWND(hwnd as *mut _))) {
+            return false;
+        }
+        let _guard = ClipboardGuard;
+        if GetClipboardSequenceNumber() != expected_sequence {
+            return false;
+        }
+        EmptyClipboard().is_ok()
+    }
 }

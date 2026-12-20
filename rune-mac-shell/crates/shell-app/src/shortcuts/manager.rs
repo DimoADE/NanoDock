@@ -374,6 +374,7 @@ impl ShortcutManager {
             .intercept_win_start_menu;
         let want_win_start = intercept_win_start && !runtime.is_headless;
 
+        shell_win32::set_win_start_out_of_process_relay_enabled(!runtime.is_headless);
         self.reconcile_win_e_hook(want_win_e);
         self.reconcile_win_start_menu_hook(want_win_start);
 
@@ -454,6 +455,9 @@ impl ShortcutManager {
 
     fn install_win_start_menu_hook(&self) {
         let rt_w = Weak::clone(&self.runtime);
+        if let Some(rt) = rt_w.upgrade() {
+            WinStartMenuHook::set_start_menu_open(rt.is_apps_launcher_open());
+        }
         let rec_slot = Arc::clone(&self.recording_action);
         match WinStartMenuHook::install(Arc::new(move || {
             if rec_slot.load(Ordering::Acquire) != RECORDING_NONE {

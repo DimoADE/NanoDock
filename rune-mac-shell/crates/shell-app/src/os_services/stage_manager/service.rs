@@ -134,6 +134,8 @@ pub struct StageManagerHandle {
     pub(super) managed_hwnds: Arc<ArcSwap<HashSet<isize>>>,
     pub(super) hwnd_to_monitor: Arc<ArcSwap<HashMap<isize, String>>>,
     pub(super) shell_anchors: Arc<ArcSwap<Vec<isize>>>,
+    pub(super) popover_exempt_hwnds: Arc<ArcSwap<Vec<isize>>>,
+    pub(super) pending_join_active_stage: Arc<Mutex<HashMap<isize, Instant>>>,
     pub(super) popover_hwnd: Arc<AtomicIsize>,
     pub(super) desktop_widgets_hwnd: Arc<AtomicIsize>,
     pub(super) desktop_widgets_hwnds: Arc<ArcSwap<Vec<isize>>>,
@@ -145,7 +147,7 @@ pub struct StageManagerHandle {
 
 impl StageManagerHandle {
     #[inline]
-    fn post_if_active(&self, ev: BusEvent) {
+    pub(super) fn post_if_active(&self, ev: BusEvent) {
         if let Some(bus) = self.active_bus.load().as_ref() {
             bus.post(ev);
         }
@@ -528,6 +530,8 @@ impl StageManagerService {
             managed_hwnds: Arc::new(ArcSwap::from_pointee(HashSet::new())),
             hwnd_to_monitor: Arc::new(ArcSwap::from_pointee(HashMap::new())),
             shell_anchors: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            popover_exempt_hwnds: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            pending_join_active_stage: Arc::new(Mutex::new(HashMap::new())),
             popover_hwnd: Arc::new(AtomicIsize::new(0)),
             desktop_widgets_hwnd: Arc::new(AtomicIsize::new(0)),
             desktop_widgets_hwnds: Arc::new(ArcSwap::from_pointee(Vec::new())),

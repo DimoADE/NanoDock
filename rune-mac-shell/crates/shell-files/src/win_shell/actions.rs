@@ -7,14 +7,15 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_NO_ASSOCIATION, HWND};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::UI::Shell::{
     ASSOC_FILTER, ASSOC_FILTER_NONE, ASSOC_FILTER_RECOMMENDED, BHID_DataObject, FO_DELETE,
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FileOperation, IAssocHandler,
     IFileOperation, IShellItem, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
-    SEE_MASK_INVOKEIDLIST, SHAssocEnumHandlers, SHCreateItemFromParsingName, SHFILEOPSTRUCTW,
-    SHFileOperationW, SHOpenWithDialog, SHELLEXECUTEINFOW, ShellExecuteExW,
+    SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
+    SHAssocEnumHandlers, SHCreateItemFromParsingName, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHOpenWithDialog, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, PWSTR};
@@ -77,9 +78,62 @@ fn delete_via_shfile_operation(paths: &[PathBuf]) -> io::Result<()> {
     }
 }
 
-/// Opens `path` using its default Windows Shell association (`ShellExecuteExW`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellOpenErrorKind {
+    Cancelled,
+    NoAssociation,
+    Other,
+}
+
+fn classify_shell_open_error(hresult_or_win32: u32, h_inst_app: isize) -> ShellOpenErrorKind {
+    const SE_ERR_NOASSOC: isize = 31;
+    let win32_code = if (hresult_or_win32 & 0xFFFF_0000) == 0x8007_0000 {
+        hresult_or_win32 & 0x0000_FFFF
+    } else {
+        hresult_or_win32
+    };
+    if win32_code == ERROR_CANCELLED.0 {
+        ShellOpenErrorKind::Cancelled
+    } else if win32_code == ERROR_NO_ASSOCIATION.0 || h_inst_app == SE_ERR_NOASSOC {
+        ShellOpenErrorKind::NoAssociation
+    } else {
+        ShellOpenErrorKind::Other
+    }
+}
+
+/// Opens `path` using Windows Explorer's default shell verb (`lpVerb = NULL`, supporting
+/// `DelegateExecute`, Office/WPS, and UWP/Store handlers), automatically falling back to the
+/// native Windows "Open With" chooser (`SHOpenWithDialog`) when no default app is associated.
 pub(super) fn open_file_sta(path: &Path) -> io::Result<()> {
-    shell_execute_verb(path, "open", 0)
+    let wide_file = to_wide_nul(path);
+    let wide_dir = path
+        .is_file()
+        .then(|| path.parent())
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(to_wide_nul);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_LOG_USAGE | SEE_MASK_FLAG_NO_UI,
+        lpVerb: PCWSTR::null(),
+        lpFile: PCWSTR(wide_file.as_ptr()),
+        lpDirectory: wide_dir
+            .as_ref()
+            .map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    // SAFETY: `wide_file` and `wide_dir` remain valid for the duration of `ShellExecuteExW` on the
+    // STA thread; `SEE_MASK_NOASYNC` guarantees synchronous completion before returning.
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => Ok(()),
+        Err(err) => match classify_shell_open_error(err.code().0 as u32, info.hInstApp.0 as isize) {
+            ShellOpenErrorKind::Cancelled => Ok(()),
+            ShellOpenErrorKind::NoAssociation => open_with_dialog_sta(path),
+            ShellOpenErrorKind::Other => Err(io::Error::other(err.to_string())),
+        },
+    }
 }
 
 /// Opens the native Windows "Open With" dialog (`SHOpenWithDialog`) for `path`.
@@ -91,8 +145,15 @@ pub(super) fn open_with_dialog_sta(path: &Path) -> io::Result<()> {
         oaifInFlags: OAIF_EXEC | OAIF_ALLOW_REGISTRATION,
     };
     // SAFETY: `wide_file` outlives the synchronous `SHOpenWithDialog` call on the STA thread.
-    unsafe { SHOpenWithDialog(Some(HWND::default()), &info) }
-        .map_err(|e| io::Error::other(format!("SHOpenWithDialog failed: {e}")))
+    match unsafe { SHOpenWithDialog(Some(HWND::default()), &info) } {
+        Ok(()) => Ok(()),
+        Err(e)
+            if classify_shell_open_error(e.code().0 as u32, 0) == ShellOpenErrorKind::Cancelled =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(io::Error::other(format!("SHOpenWithDialog failed: {e}"))),
+    }
 }
 
 fn take_com_pwstr(ptr: PWSTR) -> String {
@@ -341,4 +402,37 @@ pub(super) fn to_wide_nul(path: &Path) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_shell_open_error_recognizes_no_assoc_and_cancel() {
+        assert_eq!(
+            classify_shell_open_error(0x8007_0483, 0),
+            ShellOpenErrorKind::NoAssociation
+        );
+        assert_eq!(
+            classify_shell_open_error(ERROR_NO_ASSOCIATION.0, 0),
+            ShellOpenErrorKind::NoAssociation
+        );
+        assert_eq!(
+            classify_shell_open_error(0x8000_4005, 31),
+            ShellOpenErrorKind::NoAssociation
+        );
+        assert_eq!(
+            classify_shell_open_error(0x8007_04C7, 0),
+            ShellOpenErrorKind::Cancelled
+        );
+        assert_eq!(
+            classify_shell_open_error(ERROR_CANCELLED.0, 0),
+            ShellOpenErrorKind::Cancelled
+        );
+        assert_eq!(
+            classify_shell_open_error(0x8007_0002, 2),
+            ShellOpenErrorKind::Other
+        );
+    }
 }

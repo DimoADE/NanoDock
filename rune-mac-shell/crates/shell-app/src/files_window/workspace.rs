@@ -196,7 +196,7 @@ impl PaneMeta {
     }
 }
 
-fn normalize_win_path_key(path: &Path) -> String {
+pub(super) fn normalize_win_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\");
     let stripped = raw
         .strip_prefix(r"\\?\UNC\")
@@ -384,6 +384,7 @@ impl FilesWindowController {
         if state.quick_look.visible {
             state.quick_look.visible = false;
             self.quick_look_path = None;
+            self.quick_look_stamp = None;
             return;
         }
         let pane = pane_idx.min(self.panes.len() - 1);
@@ -415,8 +416,13 @@ impl FilesWindowController {
             .as_ref()
             .map_or(0, |eng| eng.request_preview(path.clone()));
         self.quick_look_request_id = req_id;
+        self.quick_look_stamp = self.entry_stamp_for_path(&path);
         let initial_preview = if item.icon_kind == FilesEntryIconKind::Image {
-            let cached = self.thumb_pixels.get(&path).cloned().or(item.thumbnail);
+            let cached = self
+                .thumb_pixels
+                .get(&path)
+                .map(|(_, _, px)| px.clone())
+                .or(item.thumbnail);
             QuickLookPreviewKind::Image(cached, 0, 0)
         } else {
             QuickLookPreviewKind::default()
@@ -440,6 +446,7 @@ impl FilesWindowController {
             || state.inspector_visible;
         if !needs_preview {
             self.inline_preview_path = None;
+            self.inline_preview_stamp = None;
             self.inline_preview_request_id = 0;
             state.inline_preview = None;
             return;
@@ -453,13 +460,16 @@ impl FilesWindowController {
         });
         let Some(item) = selected_item else {
             self.inline_preview_path = None;
+            self.inline_preview_stamp = None;
             self.inline_preview_request_id = 0;
             state.inline_preview = None;
             return;
         };
 
         let path = PathBuf::from(&item.path);
+        let entry_stamp = self.entry_stamp_for_path(&path);
         if self.inline_preview_path.as_ref() == Some(&path)
+            && self.inline_preview_stamp == entry_stamp
             && state
                 .inline_preview
                 .as_ref()
@@ -468,15 +478,23 @@ impl FilesWindowController {
             return;
         }
 
-        if state.quick_look.visible && state.quick_look.path.eq_ignore_ascii_case(&item.path) {
+        if state.quick_look.visible
+            && state.quick_look.path.eq_ignore_ascii_case(&item.path)
+            && self.quick_look_stamp == entry_stamp
+        {
             self.inline_preview_path = Some(path);
+            self.inline_preview_stamp = entry_stamp;
             self.inline_preview_request_id = self.quick_look_request_id;
             state.inline_preview = Some((item.path, state.quick_look.preview_kind.clone()));
             return;
         }
 
         if item.icon_kind == FilesEntryIconKind::Image {
-            let cached = self.thumb_pixels.get(&path).cloned().or(item.thumbnail);
+            let cached = self
+                .thumb_pixels
+                .get(&path)
+                .map(|(_, _, px)| px.clone())
+                .or(item.thumbnail);
             if cached.is_some() {
                 state.inline_preview =
                     Some((item.path.clone(), QuickLookPreviewKind::Image(cached, 0, 0)));
@@ -493,6 +511,7 @@ impl FilesWindowController {
             .map_or(0, |eng| eng.request_preview(path.clone()));
         self.inline_preview_request_id = req_id;
         self.inline_preview_path = Some(path);
+        self.inline_preview_stamp = entry_stamp;
     }
 
     pub(super) fn open_context_menu(

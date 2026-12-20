@@ -1421,3 +1421,44 @@ fn macos_alignment_zorder_seed_dock_cycle_bg_show_empty_wallpaper_interrupt_and_
     assert_eq!(eng.workspaces["MON1"].active_stage, None);
     assert!(eng.is_disjoint_invariant_valid("MON1"));
 }
+
+#[test]
+fn upsert_window_joining_active_stage_keeps_active_app_and_pulls_from_sidebar() {
+    let cfg = StageManagerConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let mut eng = StageManagerEngine::new(cfg);
+    let r = Rect2D::from_xywh(160.0, 80.0, 960.0, 680.0);
+
+    // 1. Third-party App A is active on desktop; newly opened NanoFiles joins alongside A.
+    let _ = eng.upsert_window(win_rec(10, "MON1", "third_party_a", r));
+    let join_eff = eng.upsert_window_joining_active_stage(win_rec(20, "MON1", "nanofiles", r));
+    assert!(
+        !join_eff
+            .iter()
+            .any(|e| matches!(e, StageEffect::CloakWindowGroup { .. })),
+        "NanoFiles joining active stage must never be cloaked into sidebar"
+    );
+    assert!(join_eff.iter().any(|e| matches!(
+        e,
+        StageEffect::ShowWindowGroup { hwnds, focus_hwnd: Some(20), .. } if hwnds == &vec![20]
+    )));
+    let active_id = eng.workspaces["MON1"].active_stage.unwrap();
+    assert_eq!(eng.workspaces["MON1"].groups[&active_id].windows, vec![10, 20]);
+    assert!(eng.workspaces["MON1"].sidebar_lru.is_empty());
+
+    // 2. Switch to App B so [A, NanoFiles] move to sidebar, then App B opens existing NanoFiles.
+    let _ = eng.upsert_window(win_rec(30, "MON1", "third_party_b", r));
+    let pull_eff = eng.upsert_window_joining_active_stage(win_rec(20, "MON1", "nanofiles", r));
+    assert!(pull_eff.iter().any(|e| matches!(
+        e,
+        StageEffect::ShowWindowGroup { hwnds, focus_hwnd: Some(20), .. } if hwnds == &vec![20]
+    )));
+    let ws = &eng.workspaces["MON1"];
+    let active_b = ws.active_stage.unwrap();
+    assert_eq!(ws.groups[&active_b].windows, vec![30, 20]);
+    assert_eq!(ws.sidebar_lru.len(), 1);
+    assert_eq!(ws.groups[&ws.sidebar_lru[0]].windows, vec![10]);
+    assert!(eng.is_disjoint_invariant_valid("MON1"));
+}

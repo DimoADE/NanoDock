@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "macos-kit"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "macos-optical",
  "png",
@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "macos-kit-studio"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "macos-kit",
  "macos-optical",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "macos-optical"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "nanosearch-svc"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "shell-search",
  "windows",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "shell-app"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "shell-appmgr"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4125,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "shell-archive"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bzip2-rs",
  "encoding_rs",
@@ -4144,7 +4144,7 @@ dependencies = [
 
 [[package]]
 name = "shell-capture"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "image",
  "png",
@@ -4159,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "shell-compositor"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "windows",
  "windows-collections",
@@ -4169,7 +4169,7 @@ dependencies = [
 
 [[package]]
 name = "shell-files"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "notify",
  "serde",
@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "shell-search"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "flate2",
  "notify",
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "shell-sysmon"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4206,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "shell-ui"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bytemuck",
  "image",
@@ -4223,14 +4223,14 @@ dependencies = [
 
 [[package]]
 name = "shell-widget-ir"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "shell-widgets"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "notify",
  "rune 0.14.2",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "shell-win32"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "image",
  "rune 0.0.1",
@@ -4788,7 +4788,7 @@ dependencies = [
 
 [[package]]
 name = "tray-tap-dll"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "windows",
  "windows-core 0.62.2",

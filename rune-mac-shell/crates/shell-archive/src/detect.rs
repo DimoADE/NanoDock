@@ -57,10 +57,20 @@ pub fn detect_format_from_path(path: &Path) -> Option<ArchiveFormat> {
 ///
 /// Compressed streams (`Gzip`/`Xz`/`Zstd`/`Bzip2`) are refined to `Tar*` when either the extension
 /// indicates a tar compound archive or the decompressed header contains a `ustar` signature.
+///
+/// ZIP-based document and package formats (such as `.pptx`, `.docx`, `.xlsx`, `.odt`, etc.) are
+/// intentionally excluded from magic-byte ZIP detection so double-clicking them opens their
+/// native Windows application instead of treating them as archive folders.
 #[must_use]
 pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     let ext_hint = detect_format_from_path(path);
     if let Some(magic) = probe_magic_on_disk(path) {
+        if ext_hint.is_none()
+            && magic == ArchiveFormat::Zip
+            && is_non_archive_zip_container(path)
+        {
+            return None;
+        }
         return Some(refine_compressed_stream(path, magic, ext_hint));
     }
     ext_hint
@@ -288,5 +298,128 @@ fn detect_from_normalized_name(lower: &str) -> Option<ArchiveFormat> {
         Some(ArchiveFormat::Bzip2)
     } else {
         None
+    }
+}
+
+/// Returns `true` when `path` has a known ZIP-backed document, presentation, spreadsheet, or
+/// application-container extension that should be opened by its associated OS app rather than
+/// intercepted as a generic ZIP archive via `PK\x03\x04` header probing.
+fn is_non_archive_zip_container(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        // Microsoft Office Open XML (PowerPoint, Word, Excel, Visio, XPS, Themes)
+        "pptx"
+            | "pptm"
+            | "potx"
+            | "potm"
+            | "ppsx"
+            | "ppsm"
+            | "ppam"
+            | "sldx"
+            | "sldm"
+            | "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "xlsx"
+            | "xlsm"
+            | "xltx"
+            | "xltm"
+            | "xlsb"
+            | "xlam"
+            | "vsdx"
+            | "vsdm"
+            | "vstx"
+            | "vstm"
+            | "vssx"
+            | "vssm"
+            | "thmx"
+            | "oxps"
+            | "xps"
+            // OpenDocument / LibreOffice
+            | "odt"
+            | "ods"
+            | "odp"
+            | "odg"
+            | "odf"
+            | "odb"
+            | "ott"
+            | "ots"
+            | "otp"
+            | "otg"
+            | "odc"
+            | "odi"
+            | "odm"
+            // Apple iWork, mind maps, graphics/CAD/app packages
+            | "pages"
+            | "numbers"
+            | "key"
+            | "xmind"
+            | "mmap"
+            | "kmz"
+            | "kra"
+            | "ora"
+            | "3mf"
+            | "fb3"
+            | "nupkg"
+            | "vsix"
+            | "crx"
+            | "xpi"
+            | "ipa"
+            | "appx"
+            | "msix"
+            | "msixbundle"
+            | "appxbundle"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn zip_backed_office_and_odf_documents_are_not_misidentified_as_archives() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanodock-detect-zip-container-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let zip_header = b"PK\x03\x04\x14\x00\x00\x00\x08\x00test-payload";
+
+        for name in [
+            "deck.pptx",
+            "DECK.PPTX",
+            "report.docx",
+            "sheet.xlsx",
+            "slides.odp",
+            "doc.odt",
+            "notes.xmind",
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, zip_header).expect("write zip-backed doc");
+            assert_eq!(
+                detect_archive_format(&p),
+                None,
+                "{name} must not be detected as an archive"
+            );
+            assert!(!is_supported_archive(&p));
+        }
+
+        for archive_name in ["real.zip", "extensionless_zip"] {
+            let p = dir.join(archive_name);
+            fs::write(&p, zip_header).expect("write real zip");
+            assert_eq!(
+                detect_archive_format(&p),
+                Some(ArchiveFormat::Zip),
+                "{archive_name} should still be detected as Zip"
+            );
+            assert!(is_supported_archive(&p));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

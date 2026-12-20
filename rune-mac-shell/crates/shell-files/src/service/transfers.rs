@@ -69,6 +69,7 @@ impl FilesEngine {
         let undo = Arc::clone(&self.undo_stack);
         let cancels = Arc::clone(&self.task_cancels);
 
+        let affected = vec![dest_dir.clone()];
         let _ = thread::Builder::new()
             .name("nanofiles-copy".into())
             .spawn(move || {
@@ -76,7 +77,11 @@ impl FilesEngine {
                 let res = copy_items(task_id, &sources, &dest_dir, policy, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
+                let ok = res.is_ok();
                 finish_transfer_task(task_id, TransferKind::Copy, res, &undo, &cancels, &tx, &wake);
+                if ok {
+                    emit_affected_dirs(affected, &tx, &wake);
+                }
             });
         task_id
     }
@@ -94,6 +99,8 @@ impl FilesEngine {
         let undo = Arc::clone(&self.undo_stack);
         let cancels = Arc::clone(&self.task_cancels);
 
+        let mut affected = collect_parent_dirs(&sources);
+        affected.push(dest_dir.clone());
         let _ = thread::Builder::new()
             .name("nanofiles-move".into())
             .spawn(move || {
@@ -101,7 +108,11 @@ impl FilesEngine {
                 let res = move_items(task_id, &sources, &dest_dir, policy, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
+                let ok = res.is_ok();
                 finish_transfer_task(task_id, TransferKind::Move, res, &undo, &cancels, &tx, &wake);
+                if ok {
+                    emit_affected_dirs(affected, &tx, &wake);
+                }
             });
         task_id
     }
@@ -114,6 +125,7 @@ impl FilesEngine {
         let sta = Arc::clone(&self.sta_worker);
         let cancels = Arc::clone(&self.task_cancels);
 
+        let affected = collect_parent_dirs(&paths);
         let _ = thread::Builder::new()
             .name("nanofiles-trash".into())
             .spawn(move || {
@@ -121,17 +133,22 @@ impl FilesEngine {
                 let mut progress =
                     TransferProgress::started(task_id, TransferKind::DeleteToTrash, total, 0);
                 emit(&tx, &wake, FilesEvent::TransferUpdated(progress.clone()));
-                match sta.delete_to_trash(paths) {
+                let ok = match sta.delete_to_trash(paths) {
                     Ok(()) => {
                         progress.items_done = total;
                         progress.finished = true;
+                        true
                     }
                     Err(err) => {
                         progress.finished = true;
                         progress.error = Some(err.to_string());
+                        false
                     }
-                }
+                };
                 emit(&tx, &wake, FilesEvent::TransferUpdated(progress));
+                if ok {
+                    emit_affected_dirs(affected, &tx, &wake);
+                }
                 if let Ok(mut map) = cancels.lock() {
                     map.remove(&task_id);
                 }
@@ -146,6 +163,7 @@ impl FilesEngine {
         let wake = self.wake_cb.clone();
         let cancels = Arc::clone(&self.task_cancels);
 
+        let affected = collect_parent_dirs(&paths);
         let _ = thread::Builder::new()
             .name("nanofiles-delete".into())
             .spawn(move || {
@@ -153,10 +171,12 @@ impl FilesEngine {
                 let res = permanent_delete(task_id, &paths, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
-                if let Err(err) = res
-                    && err.kind() != io::ErrorKind::Interrupted
-                {
-                    emit_transfer_error(task_id, TransferKind::PermanentDelete, err, &tx, &wake);
+                match res {
+                    Ok(_) => emit_affected_dirs(affected, &tx, &wake),
+                    Err(err) if err.kind() != io::ErrorKind::Interrupted => {
+                        emit_transfer_error(task_id, TransferKind::PermanentDelete, err, &tx, &wake);
+                    }
+                    Err(_) => {}
                 }
                 if let Ok(mut map) = cancels.lock() {
                     map.remove(&task_id);
@@ -172,6 +192,7 @@ impl FilesEngine {
         let wake = self.wake_cb.clone();
         let cancels = Arc::clone(&self.task_cancels);
 
+        let affected = vec![dest_dir.clone()];
         let _ = thread::Builder::new()
             .name("nanofiles-extract".into())
             .spawn(move || {
@@ -179,10 +200,12 @@ impl FilesEngine {
                 let res = extract_archive(&archive_path, &dest_dir, task_id, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
-                if let Err(err) = res
-                    && err.kind() != io::ErrorKind::Interrupted
-                {
-                    emit_transfer_error(task_id, TransferKind::ExtractArchive, err, &tx, &wake);
+                match res {
+                    Ok(_) => emit_affected_dirs(affected, &tx, &wake),
+                    Err(err) if err.kind() != io::ErrorKind::Interrupted => {
+                        emit_transfer_error(task_id, TransferKind::ExtractArchive, err, &tx, &wake);
+                    }
+                    Err(_) => {}
                 }
                 if let Ok(mut map) = cancels.lock() {
                     map.remove(&task_id);
@@ -198,6 +221,7 @@ impl FilesEngine {
         let wake = self.wake_cb.clone();
         let cancels = Arc::clone(&self.task_cancels);
 
+        let affected: Vec<PathBuf> = output_zip.parent().map(Path::to_path_buf).into_iter().collect();
         let _ = thread::Builder::new()
             .name("nanofiles-zip".into())
             .spawn(move || {
@@ -205,10 +229,12 @@ impl FilesEngine {
                 let res = create_zip_from_paths(&sources, &output_zip, task_id, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
-                if let Err(err) = res
-                    && err.kind() != io::ErrorKind::Interrupted
-                {
-                    emit_transfer_error(task_id, TransferKind::CreateZip, err, &tx, &wake);
+                match res {
+                    Ok(_) => emit_affected_dirs(affected, &tx, &wake),
+                    Err(err) if err.kind() != io::ErrorKind::Interrupted => {
+                        emit_transfer_error(task_id, TransferKind::CreateZip, err, &tx, &wake);
+                    }
+                    Err(_) => {}
                 }
                 if let Ok(mut map) = cancels.lock() {
                     map.remove(&task_id);
@@ -232,6 +258,7 @@ impl FilesEngine {
     pub fn create_directory(&self, parent: &Path, name: &str) -> io::Result<PathBuf> {
         let (path, record) = create_directory(parent, name)?;
         self.push_undo(record);
+        emit_affected_dirs([parent.to_path_buf()], &self.event_tx, &self.wake_cb);
         Ok(path)
     }
 
@@ -253,6 +280,9 @@ impl FilesEngine {
     pub fn rename_item(&self, path: &Path, new_name: &str) -> io::Result<PathBuf> {
         let (target, record) = safe_rename(path, new_name)?;
         self.push_undo(record);
+        if let Some(parent) = path.parent() {
+            emit_affected_dirs([parent.to_path_buf()], &self.event_tx, &self.wake_cb);
+        }
         Ok(target)
     }
 
@@ -264,6 +294,7 @@ impl FilesEngine {
     ) -> io::Result<Vec<BatchRenameItem>> {
         let (items, record) = apply_batch_rename(paths, rule)?;
         self.push_undo(record);
+        emit_affected_dirs(collect_parent_dirs(paths), &self.event_tx, &self.wake_cb);
         Ok(items)
     }
 
@@ -281,6 +312,9 @@ impl FilesEngine {
             &self.wake_cb,
             FilesEvent::UndoStackChanged { can_undo, can_redo },
         );
+        if let Some(record) = &res {
+            emit_affected_dirs(collect_undo_dirs(record), &self.event_tx, &self.wake_cb);
+        }
         Ok(res)
     }
 
@@ -298,6 +332,9 @@ impl FilesEngine {
             &self.wake_cb,
             FilesEvent::UndoStackChanged { can_undo, can_redo },
         );
+        if let Some(record) = &res {
+            emit_affected_dirs(collect_undo_dirs(record), &self.event_tx, &self.wake_cb);
+        }
         Ok(res)
     }
 
@@ -396,4 +433,74 @@ fn emit_transfer_error(
     progress.finished = true;
     progress.error = Some(err.to_string());
     emit(tx, wake, FilesEvent::TransferUpdated(progress));
+}
+
+fn collect_parent_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+fn collect_undo_dirs(record: &UndoRecord) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_parent = |p: &Path| {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            out.push(parent.to_path_buf());
+        }
+    };
+    match record {
+        UndoRecord::Rename { from, to } => {
+            push_parent(from);
+            push_parent(to);
+        }
+        UndoRecord::CreateDir { path } | UndoRecord::CreateFile { path } => push_parent(path),
+        UndoRecord::Move { pairs, .. } | UndoRecord::BatchRename { pairs } => {
+            for (from, to) in pairs {
+                push_parent(from);
+                push_parent(to);
+            }
+        }
+        UndoRecord::Copy {
+            created,
+            created_files,
+            created_dirs,
+            overwritten,
+        } => {
+            for p in created {
+                push_parent(p);
+            }
+            for f in created_files {
+                push_parent(&f.path);
+            }
+            for d in created_dirs {
+                push_parent(d);
+            }
+            for o in overwritten {
+                push_parent(&o.target);
+            }
+        }
+    }
+    out
+}
+
+fn emit_affected_dirs(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    tx: &mpsc::Sender<FilesEvent>,
+    wake: &Option<FilesWakeCallback>,
+) {
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let key = dir.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let norm = key.trim_end_matches('\\').to_owned();
+        if seen.insert(norm) {
+            emit(tx, wake, FilesEvent::DirectoryChanged(dir));
+        }
+    }
 }

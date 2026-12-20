@@ -4,6 +4,60 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.2.5] - 2026-12-20
+
+# NanoDock v0.2.5 发布公告
+
+## 重点修复与体验优化
+
+- **NanoFiles 跨目录剪切粘贴与实时刷新全面修复**：
+  - 修复在 NanoFiles 中使用 `Ctrl+X` 剪切文件后，单击目录再按 `Ctrl+V`（或在文件夹右键菜单中执行粘贴）无法将文件移动进目标目录的问题；增强系统剪贴板锁争用重试、`DROPEFFECT_MOVE` 位掩码识别、控制字符快捷键折叠以及剪切提交后的跨窗口状态清理。
+  - 修复删除、移动、剪切粘贴、重命名与文件内容修改后未及时刷新显示的问题：所有文件变更完成后立即广播受影响目录，目录监听防抖降至 80ms 并引入有界最大等待防止连续写入饿死通知，同时扩展监听已展开子目录、多窗口跨实例同步、后台标签页标脏、搜索结果重跑、Home 最近文件刷新、Shell 扩展命令后刷新与窗口重获焦点刷新。
+  - 缩略图、行内预览与 Quick Look 改为按 `(修改时间, 文件大小)` 戳记失效，修改或删除后即时更新；同路径重载保留列表滚动位置，避免滚动区重置。
+  - 修复 `.docx` / `.xlsx` / `.pptx` 等 ZIP 容器格式文档被魔数误判为压缩包的问题，双击直接调用对应原生 Windows 应用打开。
+- **全屏游戏冻结、台前调度联动与远控画面修复**：
+  - 修复全屏游戏（含独占 D3D、切分辨率与反作弊保护游戏）触发主线程 CPU 飙升及台前调度左上角窗口堆积的问题；加入反作弊进程信息读取回退、全屏期间暂停 WGC 捕获与拓扑防抖，以及主线程自旋看门狗诊断。
+  - 增强台前调度与壳层联动：第三方应用打开文件夹拉起 NanoFiles 时自动加入当前活跃舞台，保护菜单栏、Dock 与弹窗点击不被台前调度误关闭。
+  - 修复远程桌面会话中 Dock 液态玻璃背后捕获到空白 WGC 帧的问题，以及通知弹窗阴影和间距区域阻挡鼠标穿透点击的问题。
+- **安装器免 UAC 提权自启、更新器加固与 `Win` 键独立中继**：
+  - 安装程序升级为管理员安装与无 UAC 弹窗提权开机自启任务，内置更新器新增独立更新提示窗口并支持自动提权静默拉起安装程序。
+  - 新增独立进程 `WH_KEYBOARD_LL` `Win` 键中继（`--win-key-relay`），在 Nano 开始菜单获焦时零 `SendInput` 直接拦截二次 `Win` 键关闭，彻底杜绝原生开始菜单泄漏与修饰键卡死。
+  - 压缩 NanoSearch 卷索引结构并强化快照 CRC32 校验，引入 mimalloc 内存回收与统一 `rune` 子模块补丁准备流程。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.2.5-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.2.5-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.2.5 Release Notes
+
+## Key Fixes & Improvements
+
+- **NanoFiles Cut-Paste into Folders, Real-Time Refresh & Office Document Handling**:
+  - Fixed `Ctrl+X` followed by selecting a folder and pressing `Ctrl+V` (or choosing Paste from a folder's context menu) failing to move files into the selected folder; hardened Windows clipboard lock retries, `DROPEFFECT_MOVE` bitmask detection, control-character command shortcut folding, and cross-window cut-state clearing after commit.
+  - Fixed directory views, thumbnails, and previews not refreshing promptly after delete, move, cut-paste, rename, or file modification: file operations now immediately emit affected directory change events, the watcher debounce is tightened to 80ms with bounded max-wait to prevent starvation under continuous writes, and refreshes now cover expanded outline subdirectories, sibling NanoFiles windows, background tabs, active searches, Home recent files, shell menu verbs, and window focus regain.
+  - Keyed thumbnails, inline previews, and Quick Look by `(mtime, size)` so modified files reload immediately and deleted files dismiss cleanly, while preserving scroll offset on same-directory reloads.
+  - Excluded ZIP-backed document/package containers (`.docx`, `.xlsx`, `.pptx`, etc.) from generic ZIP magic-byte archive interception so double-clicking opens their native Windows apps.
+- **Fullscreen Game Freeze, Stage Manager Interop & Remote Session Fixes**:
+  - Eliminated main-UI-thread CPU spin and Stage Manager top-left pile-ups during exclusive/borderless fullscreen and anti-cheat-protected games, adding anti-cheat process query fallbacks, WGC capture suspension on fullscreen monitors, post-fullscreen topology settle debouncing, and main-thread spin watchdog diagnostics.
+  - Improved Stage Manager interop so NanoFiles windows opened from external apps join the active stage cleanly, and protected MenuBar/Dock/Popover clicks from premature dismissal.
+  - Rejected empty WGC copies behind Dock glass in remote desktop sessions and allowed pointer clicks to pass through notification toast shadows and gaps.
+- **Elevated UAC-Free Autostart Installer, Updater Hardening & Out-of-Process `Win`-Key Relay**:
+  - Upgraded the Windows installer to admin install with UAC-free elevated scheduled-task autostart, added a dedicated in-app update prompt window, and enabled automatic UAC elevation fallback when launching silent updates.
+  - Added an out-of-process `WH_KEYBOARD_LL` `Win`-key relay (`--win-key-relay`) that intercepts solo `Win` close toggles while Nano Start Menu holds focus with zero `SendInput`, preventing native Start Menu leakage and stuck modifiers.
+  - Compacted the NanoSearch volume index with snapshot CRC32 validation, added mimalloc-backed memory trimming, and unified Rune submodule patch preparation across local, CI, and release builds.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.2.5-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.2.5-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.2.4] - 2026-12-20
 
 # NanoDock v0.2.4 发布公告

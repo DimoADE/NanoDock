@@ -43,8 +43,7 @@ pub const STAGE_FULL_RES_MAX_EDGE_PX: u32 = 2560;
 /// Maximum concurrent hardware WGC capture slots mapped to the `AtomicU64` dirty bitmask.
 pub(super) const STAGE_WGC_MAX_SLOTS: usize = 64;
 /// Hard ceiling on simultaneously active live WGC capture sessions across all screens.
-/// Prioritizes active stage, in-flight, and hovered sidebar windows while capping WGC pool VRAM.
-pub(super) const STAGE_MAX_LIVE_WGC_SESSIONS: usize = 4;
+pub(super) const STAGE_MAX_LIVE_WGC_SESSIONS: usize = 6;
 /// Maximum new WGC streams started within a single `T4` frame to keep startup snappy.
 const STAGE_MAX_NEW_STREAMS_PER_TICK: usize = 2;
 
@@ -224,7 +223,7 @@ impl WgcCapturePool {
     }
 
     /// Synchronizes desired managed window tiers, maintaining `512x384` mipmapped thumbnails
-    /// plus `1:1` `full_res_tex` strictly for active-stage and in-flight windows, and wiring WGC
+    /// plus `1:1` `full_res_tex` for active/flying/top-6 visible sidebar groups, and wiring WGC
     /// `GraphicsCaptureItem::Closed` directly to `BusEvent::WindowClosed(hwnd)`.
     pub(super) fn sync_desired_windows(
         &mut self,
@@ -289,7 +288,7 @@ impl WgcCapturePool {
             hwnd,
             slot_idx: idx,
             tier,
-            keep_full_res: false,
+            keep_full_res: true,
             capture: None,
             _tex_512: tex_512,
             rtv_512,

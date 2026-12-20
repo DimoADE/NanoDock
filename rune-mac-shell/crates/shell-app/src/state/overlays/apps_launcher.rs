@@ -34,6 +34,7 @@ impl ShellRuntime {
         self.core_flags
             .apps_launcher_open
             .store(open, Ordering::Release);
+        shell_win32::WinStartMenuHook::set_start_menu_open(open);
         if open {
             self.core_flags
                 .apps_launcher_idle_trim_due_ms

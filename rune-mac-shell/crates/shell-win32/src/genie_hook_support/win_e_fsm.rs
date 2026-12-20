@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use super::win_start_state::VK_MASKED_START_SUPPRESS;
+use super::win_start_state::{NANO_WIN_MASK_EXTRA_INFO, VK_MASKED_START_SUPPRESS};
 
 pub(super) const VK_E_CODE: u32 = b'E' as u32;
 pub(super) const VK_ESCAPE_CODE: u32 = 0x1B;
@@ -253,8 +253,8 @@ pub(super) fn evaluate_win_e_key_event(
     WinEKeyAction::TriggerAndSuppress
 }
 
-/// Sends a harmless masked key (`vk = 0xE8` down + up) while `Win` is held so releasing `Win`
-/// does not pop open the Windows Start menu (AutoHotkey `#MenuMaskKey` standard technique).
+/// Sends an unassigned valid mask key (`0xE8`) down + up pair while `Win` is held so releasing
+/// `Win` after standalone `Win+E` never pops open the Windows 10/11 Start Menu.
 pub(super) fn send_start_menu_suppress_masked_key() {
     let make = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -264,7 +264,7 @@ pub(super) fn send_start_menu_suppress_masked_key() {
                 wScan: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: NANO_WIN_MASK_EXTRA_INFO,
             },
         },
     };

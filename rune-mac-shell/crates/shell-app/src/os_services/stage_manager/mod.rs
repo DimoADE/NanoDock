@@ -24,6 +24,7 @@ pub mod overlay_wnd;
 pub mod process_watch;
 pub mod service;
 mod service_events;
+mod service_interop;
 mod service_render;
 mod service_sidebar_input;
 pub mod shm_watchdog;

@@ -375,6 +375,7 @@ fn populate_item_context_menu(
         menu,
         pane,
         multi,
+        is_folder && !ctx.from_shelf,
         is_archive_target,
         state.archive_enabled,
         state.locale,
@@ -431,10 +432,12 @@ fn append_nanoarchive_menu_items(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_item_edit_and_file_commands(
     menu: MacMenu,
     pane: usize,
     multi: bool,
+    paste_into_folder: bool,
     is_archive_target: bool,
     archive_enabled: bool,
     locale: crate::UiLocale,
@@ -471,8 +474,12 @@ fn append_item_edit_and_file_commands(
             .icon(&ICON_PASTE)
             .shortcut("Ctrl+V")
             .on_select(move |st: &mut NanoFilesState| {
-                st.dismiss_popups();
-                st.dispatch(FilesAction::Paste(pane));
+                if !multi && paste_into_folder {
+                    dispatch_item_command(st, pane, FilesContextCommand::Paste);
+                } else {
+                    st.dismiss_popups();
+                    st.dispatch(FilesAction::Paste(pane));
+                }
             }),
     )
     .separator()

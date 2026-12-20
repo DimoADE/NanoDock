@@ -28,6 +28,8 @@ use windows::Win32::{
 use windows_core::{Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
 
 const HELPER: &str = "--nanodock-autostart";
+const INSTALL_AUTOSTART_ELEVATED_FLAG: &str = "--install-autostart-elevated";
+const REMOVE_AUTOSTART_FLAG: &str = "--remove-autostart";
 const MODES: [(AutostartMode, &str); 3] = [
     (AutostartMode::Off, "off"),
     (AutostartMode::CurrentUserRun, "user"),
@@ -157,9 +159,30 @@ fn decode_exit(code: u32) -> Result<AutostartMode> {
     Err(Error::from_hresult(if hr.is_err() { hr } else { E_FAIL }))
 }
 
+fn parse_installer_autostart_arg(args: &[OsString]) -> Option<AutostartMode> {
+    match args {
+        [flag] if flag == INSTALL_AUTOSTART_ELEVATED_FLAG => {
+            Some(AutostartMode::ScheduledTaskElevated)
+        }
+        [flag] if flag == REMOVE_AUTOSTART_FLAG => Some(AutostartMode::Off),
+        _ => None,
+    }
+}
+
 /// Called before shell startup. A malformed or unauthorized request exits immediately.
 pub fn dispatch_helper() -> Option<i32> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(mode) = parse_installer_autostart_arg(&args) {
+        let result = if is_current_process_elevated() {
+            apply_local(mode).map(|_| 0)
+        } else {
+            Err(Error::from_hresult(E_ACCESSDENIED))
+        };
+        return Some(match result {
+            Ok(code) => code,
+            Err(error) => error.code().0,
+        });
+    }
     let request = parse_request(&args)?;
     let result = request.and_then(|(mode, pid)| {
         validate_caller(pid)?;
@@ -252,6 +275,21 @@ mod tests {
             assert_eq!(decode_exit(COMMITTED + mode as u32).unwrap(), mode);
         }
         assert!(parse_request(&["--snap".into()]).is_none());
+        assert_eq!(
+            parse_installer_autostart_arg(&[INSTALL_AUTOSTART_ELEVATED_FLAG.into()]),
+            Some(AutostartMode::ScheduledTaskElevated)
+        );
+        assert_eq!(
+            parse_installer_autostart_arg(&[REMOVE_AUTOSTART_FLAG.into()]),
+            Some(AutostartMode::Off)
+        );
+        assert_eq!(
+            parse_installer_autostart_arg(&[
+                INSTALL_AUTOSTART_ELEVATED_FLAG.into(),
+                "extra".into()
+            ]),
+            None
+        );
         for tail in [
             "admin",
             "user 0",

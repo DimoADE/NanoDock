@@ -47,6 +47,17 @@ impl ShellRuntime {
         }
     }
 
+    /// Notifies Stage Manager that an in-process NanoDock application window (e.g. NanoFiles
+    /// opened from a third-party app) should appear on the current active desktop stage alongside
+    /// the caller rather than being cloaked into the sidebar or evicting the active app.
+    pub fn notify_stage_manager_own_app_join_active_stage(&self, hwnd: isize) {
+        if hwnd != 0
+            && let Some(sm) = self.stage_manager_handle()
+        {
+            sm.notify_own_app_join_active_stage(hwnd);
+        }
+    }
+
     /// Notifies Stage Manager that an in-process NanoDock application window has closed.
     pub fn notify_stage_manager_own_app_closed(&self, hwnd: isize) {
         if hwnd != 0
@@ -62,9 +73,16 @@ impl ShellRuntime {
     pub fn sync_stage_manager_anchors(&self) {
         if let Some(sm) = self.stage_manager_handle() {
             let mut anchors = Vec::with_capacity(12);
+            let mut popover_exempt = Vec::with_capacity(6);
             for (_, hwnd) in self.all_menubar_hwnds_with_monitors() {
                 if hwnd != 0 {
                     anchors.push(hwnd);
+                    popover_exempt.push(hwnd);
+                }
+            }
+            for hwnd in [self.dock_hwnd(), self.popover_hwnd()] {
+                if hwnd != 0 {
+                    popover_exempt.push(hwnd);
                 }
             }
             for hwnd in [
@@ -86,6 +104,7 @@ impl ShellRuntime {
                 }
             }
             sm.set_shell_overlay_anchors(anchors, self.popover_hwnd());
+            sm.set_popover_dismiss_exempt_hwnds(popover_exempt);
             sm.set_desktop_widgets_hwnds(self.all_desktop_widgets_hwnds());
         }
     }

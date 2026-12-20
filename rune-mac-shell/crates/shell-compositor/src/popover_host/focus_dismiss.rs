@@ -92,8 +92,10 @@ impl FocusDismissSubclass {
         self.state.enabled.store(enabled, Ordering::Release);
     }
 
-    /// When `true`, intercepts `WM_SYSCOMMAND(SC_TASKLIST)` while enabled and routes it to
-    /// `on_dismiss` instead of letting `DefWindowProcW` open the native Windows Start Menu.
+    /// When `true`, unconditionally swallows `WM_SYSCOMMAND(SC_TASKLIST)` (`LRESULT(0)`) so
+    /// `DefWindowProcW` never forwards it to `explorer.exe` to pop open the native Windows Start
+    /// Menu — even during closing animations after `set_enabled(false)` disables `WA_INACTIVE`
+    /// focus-loss dismissal. When `enabled` is also `true`, invokes `on_dismiss`.
     pub fn set_suppress_tasklist(&self, suppress: bool) {
         self.state
             .suppress_tasklist
@@ -215,11 +217,11 @@ unsafe fn focus_dismiss_proc_inner(
         {
             // SAFETY: `dw_ref_data` is a live `Arc::into_raw` pointer owned by this subclass.
             let state = unsafe { &*(dw_ref_data as *const FocusDismissState) };
-            if state.enabled.load(Ordering::Acquire)
-                && state.suppress_tasklist.load(Ordering::Acquire)
-            {
-                let on_dismiss = Arc::clone(&state.on_dismiss);
-                on_dismiss();
+            if state.suppress_tasklist.load(Ordering::Acquire) {
+                if state.enabled.load(Ordering::Acquire) {
+                    let on_dismiss = Arc::clone(&state.on_dismiss);
+                    on_dismiss();
+                }
                 return LRESULT(0);
             }
             // SAFETY: Forward untouched when tasklist suppression is inactive.
@@ -327,8 +329,19 @@ mod tests {
         }
         assert_eq!(hits.load(Ordering::Acquire), 1);
 
-        // Disabled subclass must not fire dismiss on SC_TASKLIST.
+        // Disabled subclass must not fire dismiss on SC_TASKLIST, while still swallowing
+        // SC_TASKLIST when `suppress_tasklist` remains armed (e.g. during close animation).
         sub.set_enabled(false);
+        let swallowed = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SYSCOMMAND,
+                Some(WPARAM(SC_TASKLIST as usize)),
+                Some(LPARAM(0)),
+            )
+        };
+        assert_eq!(swallowed, LRESULT(0));
+        assert_eq!(hits.load(Ordering::Acquire), 1);
         sub.set_suppress_tasklist(false);
         drop(sub);
         unsafe {

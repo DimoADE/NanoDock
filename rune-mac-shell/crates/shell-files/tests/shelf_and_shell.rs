@@ -245,3 +245,107 @@ fn debounced_watcher_and_files_engine_end_to_end() {
 
     engine.stop_watching();
 }
+
+#[test]
+fn watcher_extra_dirs_bounded_max_wait_and_transfer_dir_notifications() {
+    use shell_files::ConflictPolicy;
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new("watcher-extra-and-transfers");
+    let sub = tmp.path().join("expanded_sub");
+    fs::create_dir_all(&sub).unwrap();
+    let src_file = tmp.path().join("cut_me.txt");
+    fs::write(&src_file, b"v1").unwrap();
+
+    // 1. Extra watched dir notifies with the exact modified subdir path, and continuous writes
+    //    never starve delivery past max_wait.
+    let notified = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let notified_cb = Arc::clone(&notified);
+    let mut watcher = DebouncedDirWatcher::with_debounce(
+        Duration::from_millis(70),
+        Box::new(move |dir| {
+            notified_cb.lock().unwrap().push(dir);
+        }),
+    );
+    watcher.watch(tmp.path().to_path_buf()).unwrap();
+    watcher.set_extra_dirs(vec![sub.clone()]);
+
+    fs::write(sub.join("inside.txt"), b"hello").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if notified
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&sub.to_string_lossy()))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        notified
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&sub.to_string_lossy())),
+        "expected extra watched subdir notification, got {:?}",
+        *notified.lock().unwrap()
+    );
+
+    // Continuous rapid writes (< debounce interval) must still flush within bounded max_wait.
+    notified.lock().unwrap().clear();
+    let stream_file = tmp.path().join("stream.log");
+    let start = Instant::now();
+    for i in 0..14 {
+        fs::write(&stream_file, format!("tick-{i}")).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        if !notified.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert!(
+        !notified.lock().unwrap().is_empty(),
+        "continuous writes starved watcher for {:?}",
+        start.elapsed()
+    );
+    watcher.stop();
+
+    // 2. Async move & permanent delete emit DirectoryChanged for both source parent and dest dir.
+    let engine = FilesEngine::new(None).expect("FilesEngine::new");
+    engine.move_items_async(vec![src_file.clone()], sub.clone(), ConflictPolicy::KeepBoth);
+    let mut saw_root = false;
+    let mut saw_sub = false;
+    let wait = Instant::now() + Duration::from_secs(3);
+    while !(saw_root && saw_sub) && Instant::now() < wait {
+        for ev in engine.poll_events() {
+            if let FilesEvent::DirectoryChanged(dir) = ev {
+                if dir == tmp.path() {
+                    saw_root = true;
+                }
+                if dir == sub {
+                    saw_sub = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_root && saw_sub, "expected move to notify both root and sub");
+
+    let moved = sub.join("cut_me.txt");
+    assert!(moved.is_file());
+    engine.permanent_delete_async(vec![moved.clone()]);
+    let mut saw_del = false;
+    let wait = Instant::now() + Duration::from_secs(3);
+    while !saw_del && Instant::now() < wait {
+        for ev in engine.poll_events() {
+            if let FilesEvent::DirectoryChanged(dir) = ev
+                && dir == sub
+            {
+                saw_del = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_del && !moved.exists(), "expected delete to notify sub");
+}

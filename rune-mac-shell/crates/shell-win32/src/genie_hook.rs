@@ -12,6 +12,8 @@ mod window_rect;
 mod win_e_fsm;
 #[path = "genie_hook_support/win_e_state.rs"]
 mod win_e_state;
+#[path = "genie_hook_support/win_start_relay.rs"]
+mod win_start_relay;
 #[path = "genie_hook_support/win_start_state.rs"]
 mod win_start_state;
 
@@ -748,6 +750,9 @@ fn install_low_level_keyboard_hook(proc: HOOKPROC) -> Result<HHOOK> {
 pub use win_e_state::{
     CtrlShiftEscHook, WinEHotkeyHook, WinStartMenuHook, emergency_uninstall_win_e_hook,
     is_ctrl_shift_esc_chord,
+};
+pub use win_start_relay::{
+    WIN_KEY_RELAY_FLAG, dispatch_win_key_relay_helper, set_win_start_out_of_process_relay_enabled,
 };
 #[cfg(test)]
 use win_e_state::{

@@ -345,8 +345,10 @@ fn independent_windows_keep_their_tabs_and_follow_focus_after_close() {
     let first = make_test_controller(true);
     let second = make_test_controller(true);
     let fallback = Arc::downgrade(&primary);
-    instances::register("test-first", &first);
-    instances::register("test-second", &second);
+    let first_handle = first.lock().unwrap().handle.clone();
+    let second_handle = second.lock().unwrap().handle.clone();
+    instances::register("test-first", &first, first_handle);
+    instances::register("test-second", &second, second_handle);
     assert!(instances::preferred(&fallback).ptr_eq(&Arc::downgrade(&second)));
     let extra = BrowseLocation::Local(PathBuf::from(r"C:\Work"));
     first.lock().unwrap().append_tab(0, extra);
@@ -984,4 +986,196 @@ fn sidebar_always_exposes_network_root_and_disk_usage_metadata() {
     assert_eq!(unc_crumbs[0].path, shell_files::NETWORK_LOCATION_URI);
     assert_eq!(unc_crumbs[1].path, r"\\NAS");
     assert_eq!(unc_crumbs[2].path, r"\\NAS\Media");
+}
+
+#[test]
+fn cut_click_directory_paste_moves_file_and_mutations_refresh_display_immediately() {
+    use shell_ui::files::{FilesAction, FilesContextCommand};
+
+    let root = std::env::temp_dir().join(format!(
+        "nf-cut-paste-refresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let target_dir = root.join("SubFolder");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let file_a = root.join("alpha.txt");
+    let file_b = root.join("beta.txt");
+    let file_c = root.join("gamma.txt");
+    std::fs::write(&file_a, "hello").unwrap();
+    std::fs::write(&file_b, "delete-me").unwrap();
+    std::fs::write(&file_c, "v1").unwrap();
+
+    let ctrl_arc = make_test_controller(false);
+    let weak = Arc::downgrade(&ctrl_arc);
+    let mut state = NanoFilesState::default();
+
+    let pump_until = |ctrl_arc: &Arc<Mutex<FilesWindowController>>,
+                      state: &mut NanoFilesState,
+                      pred: &dyn Fn(&NanoFilesState) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            ctrl_arc
+                .lock()
+                .unwrap()
+                .drain_engine_events(state, &weak);
+            if pred(state) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        panic!(
+            "timed out waiting for UI state update; entries={:?}",
+            state
+                .active_tab()
+                .map(|t| t.entries.iter().map(|e| (&e.name, &e.size_label)).collect::<Vec<_>>())
+        );
+    };
+
+    {
+        let mut ctrl = ctrl_arc.lock().unwrap();
+        ctrl.open_window(&weak, Some(root.clone()));
+        ctrl.build_ui_sync_snapshot().apply_to(&mut state);
+    }
+    pump_until(&ctrl_arc, &mut state, &|st| {
+        st.active_tab().is_some_and(|tab| {
+            !tab.loading
+                && tab.entries.iter().any(|e| e.name == "alpha.txt")
+                && tab.entries.iter().any(|e| e.name == "SubFolder")
+        })
+    });
+
+    // Simulate a scrolled list to verify refreshes preserve scroll_offset on the same folder.
+    state.active_tab_mut().unwrap().scroll_offset = 180.0;
+
+    // 1. Cut alpha.txt, single-click SubFolder (without entering it), then press Ctrl+V.
+    let alpha_idx = state
+        .active_tab()
+        .unwrap()
+        .entries
+        .iter()
+        .position(|e| e.name == "alpha.txt")
+        .unwrap();
+    let folder_idx = state
+        .active_tab()
+        .unwrap()
+        .entries
+        .iter()
+        .position(|e| e.name == "SubFolder")
+        .unwrap();
+    {
+        let mut ctrl = ctrl_arc.lock().unwrap();
+        ctrl.handle_action(
+            FilesAction::SelectEntry {
+                pane: 0,
+                index: alpha_idx,
+                ctrl: false,
+                shift: false,
+            },
+            &mut state,
+            &weak,
+        );
+        ctrl.handle_action(FilesAction::CutSelected(0), &mut state, &weak);
+        assert_eq!(state.cut_paths.len(), 1);
+
+        // Single-click SubFolder and press Ctrl+V.
+        ctrl.handle_action(
+            FilesAction::SelectEntry {
+                pane: 0,
+                index: folder_idx,
+                ctrl: false,
+                shift: false,
+            },
+            &mut state,
+            &weak,
+        );
+        ctrl.handle_action(FilesAction::Paste(0), &mut state, &weak);
+    }
+
+    pump_until(&ctrl_arc, &mut state, &|st| {
+        st.active_tab()
+            .is_some_and(|tab| !tab.loading && !tab.entries.iter().any(|e| e.name == "alpha.txt"))
+    });
+    assert!(!file_a.exists(), "cut source file must be moved out of root");
+    assert_eq!(
+        std::fs::read_to_string(target_dir.join("alpha.txt")).unwrap(),
+        "hello"
+    );
+    assert!(state.cut_paths.is_empty(), "cut markers must clear after paste");
+    assert!(
+        (state.active_tab().unwrap().scroll_offset - 180.0).abs() < 0.01,
+        "reloading the same folder must preserve scroll_offset"
+    );
+
+    // 2. Context-menu Paste on SubFolder moves beta.txt directly into SubFolder.
+    {
+        let mut ctrl = ctrl_arc.lock().unwrap();
+        ctrl.copy_paths(vec![file_b.clone()], true, &mut state);
+        ctrl.handle_action(
+            FilesAction::ContextCommand {
+                pane: 0,
+                paths: vec![target_dir.to_string_lossy().into_owned()],
+                command: FilesContextCommand::Paste,
+            },
+            &mut state,
+            &weak,
+        );
+    }
+    pump_until(&ctrl_arc, &mut state, &|st| {
+        st.active_tab()
+            .is_some_and(|tab| !tab.loading && !tab.entries.iter().any(|e| e.name == "beta.txt"))
+    });
+    assert!(target_dir.join("beta.txt").is_file());
+
+    // 3. External modification of gamma.txt triggers watcher and updates displayed size_label.
+    std::fs::write(&file_c, vec![b'x'; 2048]).unwrap();
+    pump_until(&ctrl_arc, &mut state, &|st| {
+        st.active_tab().is_some_and(|tab| {
+            tab.entries
+                .iter()
+                .any(|e| e.name == "gamma.txt" && e.size_label == "2 KB")
+        })
+    });
+
+    // 4. Permanent delete updates the displayed listing immediately.
+    let gamma_idx = state
+        .active_tab()
+        .unwrap()
+        .entries
+        .iter()
+        .position(|e| e.name == "gamma.txt")
+        .unwrap();
+    {
+        let mut ctrl = ctrl_arc.lock().unwrap();
+        ctrl.prefs.confirm_permanent_delete = false;
+        ctrl.handle_action(
+            FilesAction::SelectEntry {
+                pane: 0,
+                index: gamma_idx,
+                ctrl: false,
+                shift: false,
+            },
+            &mut state,
+            &weak,
+        );
+        ctrl.handle_action(
+            FilesAction::DeleteSelected {
+                pane: 0,
+                permanent: true,
+            },
+            &mut state,
+            &weak,
+        );
+    }
+    pump_until(&ctrl_arc, &mut state, &|st| {
+        st.active_tab()
+            .is_some_and(|tab| !tab.loading && !tab.entries.iter().any(|e| e.name == "gamma.txt"))
+    });
+    assert!(!file_c.exists());
+
+    ctrl_arc.lock().unwrap().on_window_closed();
+    let _ = std::fs::remove_dir_all(&root);
 }
