@@ -3,7 +3,7 @@
 //! Pairs with `shell_ui::toast_banner` to host stacked macOS 27 Tier 3 Liquid Glass notification
 //! banners on Windows 11:
 //! - Window styles: `WS_POPUP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (no focus
-//!   steal, omitted from Alt+Tab/taskbar, zero `WS_EX_LAYERED` alpha conflicts with DComp).
+//!   steal, omitted from Alt+Tab/taskbar) plus a per-pixel layered input mask.
 //! - Cursor-following monitor placement: anchors at the top-right of the monitor currently
 //!   containing the mouse cursor via `GetCursorPos` + `MonitorFromPoint`, clearing the top MenuBar
 //!   without double-deducting `rcWork` and reserving `POPOVER_SHADOW_MARGIN_DIP` (`36.0 DIP`) so
@@ -17,15 +17,18 @@
 
 use std::mem::size_of;
 
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ValidateRect,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GetMonitorInfoW,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SelectObject, ValidateRect,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
 };
+use windows_core::Owned;
 
 use crate::backdrop::{
     BackdropRegion, BackdropStyle, FIGMA_CORNER_SMOOTHING_DEFAULT, HostBackdropController,
@@ -424,6 +427,20 @@ impl ToastBannerSurfaceController {
     /// Updates the interactive `WM_NCHITTEST` `HTCLIENT` card rectangles directly in client-local
     /// physical pixels.
     pub fn set_interactive_card_rects_px(&self, rects_px: &[RectPx]) {
+        if let Err(err) = self.update_input(self.last_outer_rect_px, rects_px) {
+            eprintln!("[shell-compositor] failed to update toast hit regions: {err}");
+        }
+    }
+
+    fn update_input(&self, bounds: Option<RectPx>, rects_px: &[RectPx]) -> Result<()> {
+        // Publish before revealing the HWND. The same physical rectangles drive User32
+        // (cross-thread) and our WM_NCHITTEST subclass (same-thread).
+        if let Some(bounds) = bounds {
+            if self.last_outer_rect_px == Some(bounds) && self.hit_regions.regions() == rects_px {
+                return Ok(());
+            }
+            publish_input_mask(self.hwnd, bounds, rects_px)?;
+        }
         if rects_px.is_empty() {
             self.hit_regions.set_click_through_all(true);
             self.hit_regions.clear();
@@ -431,6 +448,7 @@ impl ToastBannerSurfaceController {
             self.hit_regions.set_regions(rects_px);
             self.hit_regions.set_click_through_all(false);
         }
+        Ok(())
     }
 
     /// Releases `WM_PAINT` suppression and shows the newly attached HWND at `placement` while
@@ -442,8 +460,7 @@ impl ToastBannerSurfaceController {
     pub fn prepare_pending_show(&mut self, placement: ToastBannerPlacement) -> Result<()> {
         self.dpi_scale = sanitize_dpi_scale(placement.dpi_scale);
         self.click_through.set_cached_dpi_scale(self.dpi_scale);
-        self.hit_regions.set_click_through_all(true);
-        self.hit_regions.clear();
+        self.update_input(Some(placement.outer_window_rect_px), &[])?;
         self.click_through.set_paint_suppressed(false);
         if let Some(bd) = self.backdrop.as_mut() {
             let _ = bd.atomic_clear_and_hide();
@@ -477,7 +494,8 @@ impl ToastBannerSurfaceController {
             return self.hide();
         }
 
-        self.set_interactive_card_rects_dip(interactive_card_rects_dip, self.dpi_scale);
+        let rects_px = card_dip_rects_to_hit_regions_px(interactive_card_rects_dip, self.dpi_scale);
+        self.update_input(Some(placement.outer_window_rect_px), &rects_px)?;
         self.click_through.set_paint_suppressed(false);
 
         let need_swp = !self.visible || self.last_outer_rect_px != Some(placement.outer_window_rect_px);
@@ -594,6 +612,107 @@ impl ToastBannerSurfaceController {
     #[inline]
     pub fn take_pending_geometry_change(&self) -> Option<PendingGeometryChange> {
         self.click_through.take_pending_geometry_change()
+    }
+}
+
+// HTTRANSPARENT only continues hit testing within one thread. Zero-alpha pixels on
+// a layered window pass through to other processes without clipping DComp shadows.
+fn paint_input_mask(pixels: &mut [u32], width: usize, rects: &[RectPx]) {
+    let height = pixels.len() / width;
+    for rect in rects {
+        let left = rect.left.max(0) as usize;
+        let right = (rect.right.max(0) as usize).min(width);
+        if left >= right {
+            continue;
+        }
+        let bottom = (rect.bottom.max(0) as usize).min(height);
+        for y in rect.top.max(0) as usize..bottom {
+            // Minimum nonzero premultiplied BGRA alpha: clickable without an opaque backing.
+            let row = y * width;
+            pixels[row + left..row + right].fill(0x0100_0000);
+        }
+    }
+}
+
+fn mask_dimensions(bounds: RectPx) -> Option<(i32, i32, usize)> {
+    let width = bounds.right.checked_sub(bounds.left)?;
+    let height = bounds.bottom.checked_sub(bounds.top)?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let len = (width as usize).checked_mul(height as usize)?;
+    // Both the Win32 bitmap byte count and the Rust slice size must fit.
+    (len <= (u32::MAX as usize).min(isize::MAX as usize) / size_of::<u32>())
+        .then_some((width, height, len))
+}
+
+fn publish_input_mask(hwnd: isize, bounds: RectPx, rects: &[RectPx]) -> Result<()> {
+    let hwnd = validate_hwnd(hwnd)?;
+    let (width, height, len) = mask_dimensions(bounds)
+        .ok_or_else(|| CompositorError::win32("toast input mask", "invalid bitmap size"))?;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: a new top-down 32-bit DIB has exactly width * height DWORDs. We write
+    // before selecting it into the DC and deselect before the owned bitmap is dropped.
+    unsafe {
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|e| CompositorError::win32("CreateDIBSection(toast)", e.to_string()))?;
+        let bitmap = Owned::new(bitmap);
+        let bits = bits.cast::<u32>();
+        bits.write_bytes(0, len);
+        let pixels = std::slice::from_raw_parts_mut(bits, len);
+        paint_input_mask(pixels, width as usize, rects);
+
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return Err(CompositorError::win32(
+                "CreateCompatibleDC(toast)",
+                "null DC",
+            ));
+        }
+        let old = SelectObject(dc, (*bitmap).into());
+        if old.is_invalid() {
+            let _ = DeleteDC(dc);
+            return Err(CompositorError::win32(
+                "SelectObject(toast)",
+                "bitmap rejected",
+            ));
+        }
+        let result = UpdateLayeredWindow(
+            hwnd,
+            None,
+            None,
+            Some(&size),
+            Some(dc),
+            Some(&POINT::default()),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        let _ = SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        result.map_err(|e| CompositorError::win32("UpdateLayeredWindow(toast)", e.to_string()))
     }
 }
 
