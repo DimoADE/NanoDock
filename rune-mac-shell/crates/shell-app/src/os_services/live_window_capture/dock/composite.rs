@@ -21,9 +21,10 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 use windows_core::IInspectable;
 
 use super::super::d3d11::shared_bgra_d3d11_device;
@@ -32,7 +33,8 @@ use super::super::frame::{
 };
 use super::Target;
 use super::crop::{
-    CopyPlan, WindowComposer, blit_window_layer, copy_and_clamp_edges, ensure_bgra_texture,
+    CopyPlan, WindowComposer, blit_window_layer, copy_and_clamp_edges, effective_lens,
+    ensure_bgra_texture,
     query_window_copy_plan,
 };
 use super::source::Source;
@@ -118,7 +120,10 @@ impl LayerSession {
             arrived: None,
             closed: None,
             size,
-            composer: WindowComposer::new(),
+            composer: WindowComposer::new(
+                unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0
+                    && shell_win32::is_own_app_window(hwnd.0 as isize),
+            ),
             mode: initial_mode,
             dirty: false,
             frame_gen: 0,
@@ -218,13 +223,22 @@ impl LayerSession {
             return Ok(false);
         };
         let tex = frame.texture()?;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { tex.GetDesc(&mut desc) };
         let cached = self.composer.cache_frame(
             device,
             context,
             &tex,
             [content.Width as u32, content.Height as u32],
+            |size| {
+                let [left, top, right, bottom] = effective_lens(target);
+                let lens = Target {
+                    pos: (left, top),
+                    size: (right.checked_sub(left)?, bottom.checked_sub(top)?),
+                    ..target
+                };
+                let (_, plan) =
+                    query_window_copy_plan(self.hwnd, lens, (size[0] as i32, size[1] as i32))?;
+                Some(plan.source_rect())
+            },
         )?;
         drop(tex);
         drop(frame);

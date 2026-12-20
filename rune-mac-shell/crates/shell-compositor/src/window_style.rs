@@ -251,10 +251,8 @@ pub fn configure_hud_overlay_window(hwnd: isize) -> Result<()> {
 ///
 /// - Enforces `WS_POPUP` and strips `WS_VISIBLE` so the window stays hidden when 0 banners are
 ///   active (0 fps idle).
-/// - Enforces `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` and strips `WS_EX_APPWINDOW`,
-///   `WS_EX_LAYERED`, and `WS_EX_TRANSPARENT` so DirectComposition `HostBackdrop` compositing
-///   never hits layered-window alpha conflicts while `ClickThroughSubclass` routes transparent
-///   shadow margins and inter-card gaps to `HTTRANSPARENT` and card bodies to `HTCLIENT`.
+/// - Uses per-pixel layered hit testing for cross-thread input. Do not call
+///   `SetLayeredWindowAttributes`: it disables subsequent `UpdateLayeredWindow` calls.
 /// - Sets `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND`.
 pub fn configure_toast_banner_window(hwnd: isize) -> Result<()> {
     apply_overlay_styles(
@@ -264,7 +262,23 @@ pub fn configure_toast_banner_window(hwnd: isize) -> Result<()> {
         false,
         false,
         "SetWindowPos(configure_toast_banner_window)",
-    )
+    )?;
+
+    // Start from the clean, non-layered style above: a previously applied uniform
+    // alpha would prevent UpdateLayeredWindow from supplying per-pixel coverage.
+    let window = validate_hwnd(hwnd)?;
+    // SAFETY: the toast HWND is valid and still hidden during configuration.
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0 {
+            return Err(CompositorError::win32(
+                "configure_toast_banner_window",
+                "failed to enable layered input",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Configures a lightweight multi-monitor bottom Home Indicator host window (`180 x 20 DIP`):

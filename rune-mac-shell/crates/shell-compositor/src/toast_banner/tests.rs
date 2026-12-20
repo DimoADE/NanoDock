@@ -9,6 +9,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::w;
 
+#[test]
+fn rejects_empty_and_oversized_bitmaps_before_allocation() {
+    assert_eq!(mask_dimensions(RectPx::new(-20, -10, 5, 4)), Some((25, 14, 350)));
+    assert_eq!(mask_dimensions(RectPx::default()), None);
+    assert_eq!(mask_dimensions(RectPx::new(0, i32::MIN, 1, i32::MAX)), None);
+    assert_eq!(mask_dimensions(RectPx::new(i32::MIN, 0, i32::MAX, 1)), None);
+    assert_eq!(mask_dimensions(RectPx::new(0, 0, 32768, 32768)), None);
+}
+
+#[test]
+fn mask_matches_half_open_card_and_close_rects_during_stack_changes() {
+    let cards = [
+        RectPx::new(3, 2, 12, 6),
+        RectPx::new(-1, -1, 5, 4), // overhanging close pill
+        RectPx::new(3, 8, 18, 16), // entering from outside the window
+    ];
+    for rects in [&cards[..], &cards[..1], &[]] {
+        let mut pixels = [0; 16 * 14];
+        paint_input_mask(&mut pixels, 16, rects);
+        for (i, pixel) in pixels.iter().enumerate() {
+            let (x, y) = ((i % 16) as i32, (i / 16) as i32);
+            let interactive = rects.iter().any(|r| r.contains(x, y));
+            assert_eq!(*pixel >> 24, u32::from(interactive), "point ({x}, {y})");
+        }
+    }
+}
+
 fn pack_lparam_xy(x: i32, y: i32) -> LPARAM {
     let lx = (x as i16 as u16) as usize;
     let ly = (y as i16 as u16) as usize;
@@ -127,7 +154,7 @@ fn live_hwnd_toast_banner_styles_click_through_multi_backdrop_and_reduce_transpa
     assert_ne!(ex_style & WS_EX_TOPMOST.0, 0, "must have WS_EX_TOPMOST");
     assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0, "must have WS_EX_TOOLWINDOW");
     assert_ne!(ex_style & WS_EX_NOACTIVATE.0, 0, "must have WS_EX_NOACTIVATE");
-    assert_eq!(ex_style & WS_EX_LAYERED.0, 0, "must NOT set WS_EX_LAYERED");
+    assert_ne!(ex_style & WS_EX_LAYERED.0, 0, "need per-pixel input coverage");
     assert_eq!(ex_style & WS_EX_TRANSPARENT.0, 0, "must NOT set WS_EX_TRANSPARENT");
 
     // Backdrop must use Tier 3 notification_banner preset (`blur_sigma = 36.0`).
