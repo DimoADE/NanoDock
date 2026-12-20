@@ -546,3 +546,67 @@ fn quarantine_exports_utf16_reg_backup_and_restores_hkcu_key_losslessly() {
         .expect("reopen restored child key");
     assert_eq!(reopened_child.get_string("Theme").expect("Theme"), "Dark");
 }
+
+#[cfg(windows)]
+#[test]
+fn p1_01_partial_quarantine_failure_persists_manifest_and_allows_recovery() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let scratch = ScratchDir::new("p1_01_partial_quarantine");
+    let quarantine_root = scratch.0.join("quarantine_store");
+    let first_file = scratch.0.join("first_ok.dat");
+    let second_file = scratch.0.join("second_locked.dat");
+    std::fs::write(&first_file, b"first-payload").unwrap();
+    std::fs::write(&second_file, b"second-locked-payload").unwrap();
+
+    // Hold an exclusive lock on the second item so moving it fails mid-batch.
+    let _lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&second_file)
+        .expect("exclusively lock second file");
+
+    let items = vec![
+        LeftoverItem {
+            id: "item-1".into(),
+            kind: LeftoverKind::File,
+            path: first_file.to_string_lossy().into_owned(),
+            size_bytes: 13,
+            confidence: LeftoverConfidence::High,
+            default_selected: true,
+            auto_skipped: false,
+            reason: "first".into(),
+        },
+        LeftoverItem {
+            id: "item-2".into(),
+            kind: LeftoverKind::File,
+            path: second_file.to_string_lossy().into_owned(),
+            size_bytes: 21,
+            confidence: LeftoverConfidence::High,
+            default_selected: true,
+            auto_skipped: false,
+            reason: "second".into(),
+        },
+    ];
+
+    let err = quarantine_items_in(&quarantine_root, "partial-app", "Partial App", &items, 30);
+    assert!(err.is_err(), "locked second item must fail quarantine");
+    drop(_lock);
+
+    // Second item must remain untouched; first item moved and MUST be visible and restorable via UI list.
+    assert_eq!(std::fs::read(&second_file).unwrap(), b"second-locked-payload");
+    assert!(!first_file.exists());
+
+    let batches = list_quarantine_batches_in(&quarantine_root);
+    assert_eq!(batches.len(), 1, "partial batch must have persisted manifest");
+    assert_eq!(batches[0].file_count, 1);
+    assert_eq!(batches[0].items.len(), 1);
+    assert_eq!(batches[0].items[0].id, "item-1");
+
+    let restored = restore_quarantine_batch_in(&quarantine_root, &batches[0].id)
+        .expect("restore partial quarantine batch");
+    assert_eq!(restored.restored_files, 1);
+    assert!(restored.warnings.is_empty());
+    assert_eq!(std::fs::read(&first_file).unwrap(), b"first-payload");
+}

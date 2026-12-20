@@ -327,8 +327,19 @@ fn handle_start_migration(
     self_weak: &Weak<Mutex<AppMgrWindowController>>,
 ) {
     let Some(app) = ctrl.find_app_record(app_id) else {
+        operations::reset_migrate_sheet_idle(self_weak, app_id);
         return;
     };
+    if target_path.trim().is_empty() {
+        operations::reset_migrate_sheet_idle(self_weak, app_id);
+        let msg = if ctrl.locale.is_chinese() {
+            "未选择有效的目标磁盘路径"
+        } else {
+            "No valid target drive path selected"
+        };
+        ctrl.set_toast(msg.to_owned());
+        return;
+    }
     let source = app
         .data_paths
         .iter()
@@ -336,6 +347,7 @@ fn handle_start_migration(
         .map(|d| d.path.clone())
         .or_else(|| app.install_dir.clone().filter(|p| p.exists()));
     let Some(source_dir) = source else {
+        operations::reset_migrate_sheet_idle(self_weak, app_id);
         let msg = if ctrl.locale.is_chinese() {
             "未找到可迁移的数据目录"
         } else {

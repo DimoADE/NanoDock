@@ -56,16 +56,16 @@ impl FilesWindowController {
             self.visits.clone_from(visits);
         }
         if self.visits == self.prefs.recent_directories { return; }
-        let mut store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cfg = store.settings().clone();
-        cfg.preferences.files.recent_directories.clone_from(&self.visits);
-        let result = store.update(cfg);
-        drop(store);
-        if let Err(error) = result {
-            eprintln!("[NanoFiles] Failed to save recent directories: {error}");
-        } else {
-            self.prefs.recent_directories.clone_from(&self.visits);
-            runtime.record_self_settings_write();
+        let visits = self.visits.clone();
+        match runtime.commit_settings_persisted(|cfg| {
+            cfg.preferences.files.recent_directories = visits;
+        }) {
+            Ok(_) => {
+                self.prefs.recent_directories.clone_from(&self.visits);
+            }
+            Err(error) => {
+                eprintln!("[NanoFiles] Failed to save recent directories: {error}");
+            }
         }
     }
 
@@ -95,17 +95,19 @@ impl FilesWindowController {
 
         let current = self.panes[self.active_pane].current().and_then(|tab| tab.location.local_path());
         if let Some(runtime) = self.runtime.upgrade() {
-            let mut store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cfg = store.settings().clone();
-            update_sidebar(&mut cfg.preferences.files, action, current);
-            let saved = cfg != *store.settings() && store.update(cfg).map_err(|error| {
-                eprintln!("[NanoFiles] Failed to save sidebar preferences: {error}");
-            }).is_ok();
-            self.prefs = store.settings().preferences.files.clone();
-            drop(store);
-            if saved {
-                runtime.record_self_settings_write();
-            }
+            let saved = match runtime.commit_settings_persisted(|cfg| {
+                update_sidebar(&mut cfg.preferences.files, action, current);
+            }) {
+                Ok(commit) => {
+                    self.prefs = commit.saved.preferences.files;
+                    commit.changed
+                }
+                Err(error) => {
+                    eprintln!("[NanoFiles] Failed to save sidebar preferences: {error}");
+                    self.prefs = runtime.files_preferences();
+                    false
+                }
+            };
             if saved {
                 let weak = Arc::downgrade(&runtime);
                 runtime.menubar_handle.update_if(move |_, _| {

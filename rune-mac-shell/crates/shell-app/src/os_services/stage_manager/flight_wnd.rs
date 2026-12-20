@@ -146,6 +146,7 @@ impl StageFlightCanvasWindow {
         }
         if self.size_phys != (1, 1) || self.rtv.is_some() {
             // Unbind & flush before ResizeBuffers (DXGI requires zero outstanding buffer refs).
+            let _ctx_guard = super::overlay_scene::StageContextLockGuard::enter(&gpu.context);
             unsafe {
                 gpu.context.OMSetRenderTargets(None, None);
             }

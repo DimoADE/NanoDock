@@ -3,9 +3,10 @@
 use super::{Label, UiLocale};
 
 #[rustfmt::skip]
-static UPDATER_TRANSLATIONS: [[&str; 4]; 7] = [
+static UPDATER_TRANSLATIONS: [[&str; 4]; 8] = [
     ["软件更新", "軟體更新", "軟件更新", "Software Update"],
     ["自动检查并提醒更新", "自動檢查並提醒更新", "自動檢查並提醒更新", "Automatically check and notify for updates"],
+    ["发现新版本时自动更新，不再提醒", "發現新版本時自動更新，不再提醒", "發現新版本時自動更新，不再提醒", "Automatically update without asking"],
     ["更新状态", "更新狀態", "更新狀態", "Update status"],
     ["立即检查更新", "立即檢查更新", "立即檢查更新", "Check for Updates"],
     ["下载并安装更新", "下載並安裝更新", "下載並安裝更新", "Download & Install Update"],
@@ -17,11 +18,12 @@ const fn updater_label_index(label: Label) -> Option<usize> {
     let idx = match label {
         Label::UpdateSection => 0,
         Label::AutoCheckUpdates => 1,
-        Label::UpdateStatus => 2,
-        Label::CheckForUpdates => 3,
-        Label::DownloadAndInstallUpdate => 4,
-        Label::SkipThisVersion => 5,
-        Label::OpenReleasePage => 6,
+        Label::AutoInstallUpdates => 2,
+        Label::UpdateStatus => 3,
+        Label::CheckForUpdates => 4,
+        Label::DownloadAndInstallUpdate => 5,
+        Label::SkipThisVersion => 6,
+        Label::OpenReleasePage => 7,
         _ => return None,
     };
     Some(idx)
@@ -40,6 +42,7 @@ mod tests {
         let labels = [
             Label::UpdateSection,
             Label::AutoCheckUpdates,
+            Label::AutoInstallUpdates,
             Label::UpdateStatus,
             Label::CheckForUpdates,
             Label::DownloadAndInstallUpdate,

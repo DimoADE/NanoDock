@@ -752,7 +752,13 @@ pub struct Preferences {
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     #[serde(default)]
+    pub auto_install_updates: bool,
+    #[serde(default)]
     pub skipped_update_version: String,
+    #[serde(default)]
+    pub last_seen_version: String,
+    #[serde(default)]
+    pub pending_update_version: String,
     #[serde(default)]
     pub nano_window_open_behavior: NanoWindowOpenBehavior,
 }
@@ -847,7 +853,10 @@ impl Default for Preferences {
             archive: NanoArchivePreferences::default(),
             app_manager: NanoAppManagerPreferences::default(),
             auto_check_updates: true,
+            auto_install_updates: false,
             skipped_update_version: String::new(),
+            last_seen_version: String::new(),
+            pending_update_version: String::new(),
             nano_window_open_behavior: NanoWindowOpenBehavior::PreferExisting,
         }
     }
@@ -928,5 +937,7 @@ impl Preferences {
         self.archive.normalize();
         self.app_manager.normalize();
         self.skipped_update_version = self.skipped_update_version.trim().to_owned();
+        self.last_seen_version = self.last_seen_version.trim().to_owned();
+        self.pending_update_version = self.pending_update_version.trim().to_owned();
     }
 }

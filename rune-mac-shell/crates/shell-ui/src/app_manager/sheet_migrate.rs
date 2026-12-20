@@ -10,8 +10,7 @@ use crate::colors::{FilesColors, MonitorPalette};
 
 use super::i18n::AppMgrStrings;
 use super::model::{
-    AppEntry, AppMgrAction, AppMgrSheet, DataPathKind, MigrateSheetState, MigrationDriveOption,
-    format_mb,
+    AppEntry, AppMgrAction, AppMgrSheet, MigrateSheetState, MigrationDriveOption, format_mb,
 };
 use super::state::NanoAppManagerState;
 use super::widgets::{PillTone, app_brand_badge, group_card, group_row, status_pill};
@@ -110,9 +109,21 @@ fn build_drive_picker(
 ) -> El {
     let p = theme.palette();
     let mut chips = row().key("appmgr-mig-drives-row").w_full().gap(8.0).center_y();
-    for vol in &mig.volumes {
-        let active = vol.drive_letter.eq_ignore_ascii_case(&mig.selected_drive);
-        chips = chips.child(build_drive_chip(vol, active, mig.running, s, theme, colors, mon));
+    if mig.volumes.is_empty() {
+        chips = chips.child(
+            text(if s.system_drive_tag == "System" {
+                "No available target drives detected"
+            } else {
+                "未检测到可用目标磁盘"
+            })
+            .font(TextStyle::new(11.5, 480.0))
+            .color(p.label_secondary),
+        );
+    } else {
+        for vol in &mig.volumes {
+            let active = vol.drive_letter.eq_ignore_ascii_case(&mig.selected_drive);
+            chips = chips.child(build_drive_chip(vol, active, mig.running, s, theme, colors, mon));
+        }
     }
     col()
         .key("appmgr-mig-drive-picker")
@@ -247,24 +258,21 @@ fn build_migrate_footer(
         theme,
     ));
     if !mig.done {
+        let can_start = !mig.running && !mig.volumes.is_empty() && !mig.target_path.is_empty();
         foot_right = foot_right.child(
             MacButton::new(if mig.running { s.migrating_btn } else { s.start_migration })
                 .key("appmgr-mig-run")
                 .role(ButtonRole::Prominent)
-                .disabled(mig.running)
+                .disabled(!can_start)
                 .default_button(true)
                 .on_press(move |st: &mut NanoAppManagerState| {
                     if let AppMgrSheet::Migrate(ref mut m) = st.sheet {
-                        m.completed_stages = 4;
-                        m.running = false;
-                        m.done = true;
-                    }
-                    if let Some(a) = st.apps.iter_mut().find(|x| x.id == app_id) {
-                        a.migrated_to = Some(dst_path.clone());
-                        if let Some(dp) = a.data_paths.iter_mut().find(|d| d.kind == DataPathKind::Data) {
-                            dp.path = dst_path.clone();
-                            dp.migrated = true;
+                        if m.running || m.volumes.is_empty() || m.target_path.is_empty() {
+                            return;
                         }
+                        m.completed_stages = 0;
+                        m.running = true;
+                        m.done = false;
                     }
                     st.emit(AppMgrAction::StartMigration {
                         app_id: app_id.clone(),

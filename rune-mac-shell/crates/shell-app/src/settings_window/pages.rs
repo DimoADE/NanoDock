@@ -322,7 +322,6 @@ impl ShellRuntime {
         let prefs = &cfg.preferences;
         pages[3] = vec![
             (Visible, Switch(cfg.show_apps_launcher)),
-            (StartMenuWinKey, Switch(prefs.intercept_win_start_menu)),
             (Rows, Step(cfg.launcher_rows, 3, 8, 1)),
             (Columns, Step(cfg.launcher_columns, 4, 10, 1)),
             (HideLabels, Switch(prefs.hide_labels)),
@@ -520,6 +519,7 @@ impl ShellRuntime {
             (Contact, Link("xiexing1001@gmail.com".into())),
             (UpdateSection, Section),
             (AutoCheckUpdates, Switch(prefs.auto_check_updates)),
+            (AutoInstallUpdates, Switch(prefs.auto_install_updates)),
             (UpdateStatus, Detail(update_summary)),
             (CheckForUpdates, Command),
         ];

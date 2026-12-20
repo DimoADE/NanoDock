@@ -6,8 +6,11 @@ use std::time::Duration;
 use rune::{Anim, Color, El, ScrollFade, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
 use crate::apps_launcher_classic::{LaunchpadGlassRole, launchpad_glass};
-use crate::colors::{accent_blue, accent_blue_for, launchpad_folder_dim_alpha};
-use crate::tokens::{APPS_LAUNCHER_HEIGHT_DIP, APPS_LAUNCHER_PADDING_DIP, APPS_LAUNCHER_WIDTH_DIP};
+use crate::colors::{accent_blue, accent_blue_for};
+use crate::tokens::{
+    APPS_LAUNCHER_HEIGHT_DIP, APPS_LAUNCHER_PADDING_DIP, APPS_LAUNCHER_SEARCH_HEIGHT_DIP,
+    APPS_LAUNCHER_WIDTH_DIP, START_MENU_FOOTER_HEIGHT_DIP,
+};
 
 use super::model::{AppsLauncherCategory, AppsLauncherItem, StartMenuViewMode};
 use super::sections::{LauncherThemeCtx, launcher_tile_icon};
@@ -135,18 +138,11 @@ fn build_launchpad_category_folder_tile(
     let cat_label = cat.label(s.locale);
     let col_idx = slot_idx % GROUPED_FOLDER_COLS;
     let row_idx = slot_idx / GROUPED_FOLDER_COLS;
-    let grid_w = GROUPED_FOLDER_COLS as f32 * GROUPED_TILE_W
-        + (GROUPED_FOLDER_COLS - 1) as f32 * GROUPED_TILE_GAP;
-    let left_margin = ((APPS_LAUNCHER_WIDTH_DIP - APPS_LAUNCHER_PADDING_DIP * 2.0) - grid_w) * 0.5;
-    let tile_cx = APPS_LAUNCHER_PADDING_DIP
-        + left_margin.max(0.0)
-        + col_idx as f32 * (GROUPED_TILE_W + GROUPED_TILE_GAP)
-        + GROUPED_TILE_W * 0.5;
-    let tile_cy = 128.0 + row_idx as f32 * (GROUPED_TILE_H + GROUPED_TILE_GAP) + GROUPED_TILE_H * 0.5;
-    let origin_offset = [
-        tile_cx - APPS_LAUNCHER_WIDTH_DIP * 0.5,
-        tile_cy - APPS_LAUNCHER_HEIGHT_DIP * 0.5,
-    ];
+    let vp_w = APPS_LAUNCHER_WIDTH_DIP - APPS_LAUNCHER_PADDING_DIP * 2.0;
+    let vp_h = s.grouped_viewport_height_dip();
+    let tile_cx = col_idx as f32 * (GROUPED_TILE_W + GROUPED_TILE_GAP) + GROUPED_TILE_W * 0.5;
+    let tile_cy = 6.0 + row_idx as f32 * (GROUPED_TILE_H + GROUPED_TILE_GAP) + GROUPED_TILE_H * 0.5;
+    let origin_offset = [tile_cx - vp_w * 0.5, tile_cy - vp_h * 0.5];
 
     col()
         .key(format!("start-cat-folder-{}", cat.as_str()))
@@ -219,16 +215,31 @@ pub(super) fn build_grouped_category_view(s: &AppsLauncherState, ctx: &LauncherT
         content = content.child(r);
     }
 
-    el().key(START_GROUPED_SCROLL_KEY)
+    let folder_active = s.presented_category_group().is_some();
+    let mut scroll = el()
+        .key(START_GROUPED_SCROLL_KEY)
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
+        .h_full()
         .origin(0.5, 0.5)
         .live_opacity(&s.group_grid_live_opacity)
         .live_scale(&s.group_grid_live_scale)
         .scroll(ScrollSpec::default())
         .scroll_fade(ScrollFade::feather(14.0))
-        .child(content)
+        .child(content);
+    if folder_active {
+        scroll = scroll.inert();
+    }
+
+    let mut viewport = el()
+        .key("start-menu-grouped-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll);
+    if let Some(group_overlay) = build_grouped_folder_overlay(s, ctx) {
+        viewport = viewport.child(group_overlay);
+    }
+    viewport
 }
 
 fn build_grouped_folder_grid(
@@ -290,8 +301,8 @@ fn build_grouped_folder_grid(
     rows_col
 }
 
-/// Renders the Launchpad-style zooming expanded folder overlay confined within the Nano Start Menu
-/// card bounds (identical `FolderPanel` liquid glass, backdrop dim veil, and spring zoom physics).
+/// Renders the Launchpad-style zooming expanded folder strictly inside the "All Apps" viewport
+/// of Nano Start Menu (other folders fade out; clicking blank space shrinks it back).
 pub(super) fn build_grouped_folder_overlay(
     s: &AppsLauncherState,
     ctx: &LauncherThemeCtx,
@@ -299,8 +310,7 @@ pub(super) fn build_grouped_folder_overlay(
     if s.view_mode != StartMenuViewMode::Grouped || s.is_start_search_active() {
         return None;
     }
-    let cat = s.expanded_category_group.or(s.closing_category_group)?;
-    let is_interactive = s.expanded_category_group.is_some();
+    let (cat, is_interactive) = s.presented_category_group()?;
 
     let mut cat_apps: Vec<&AppsLauncherItem> = s
         .all_apps
@@ -313,21 +323,34 @@ pub(super) fn build_grouped_folder_overlay(
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
 
+    let vp_w = APPS_LAUNCHER_WIDTH_DIP - APPS_LAUNCHER_PADDING_DIP * 2.0;
+    let vp_h = s.grouped_viewport_height_dip();
+    let bottom_reserved = APPS_LAUNCHER_PADDING_DIP
+        + START_MENU_FOOTER_HEIGHT_DIP
+        + 8.0
+        + if s.search_bottom {
+            APPS_LAUNCHER_SEARCH_HEIGHT_DIP + 8.0
+        } else {
+            0.0
+        };
+    let grid_top_in_card = APPS_LAUNCHER_HEIGHT_DIP - bottom_reserved - vp_h;
+
     const COLS: usize = 4;
     const TILE_W: f32 = 116.0;
-    const TILE_H: f32 = 96.0;
+    const TILE_H: f32 = 92.0;
     const GAP: f32 = 10.0;
-    const PAD: f32 = 20.0;
+    const PAD: f32 = 16.0;
     let panel_w = (COLS as f32 * TILE_W + (COLS - 1) as f32 * GAP + PAD * 2.0)
-        .min(APPS_LAUNCHER_WIDTH_DIP - 44.0);
+        .min(vp_w - 28.0);
+    let max_panel_h = (vp_h - 14.0).max(176.0);
     let visible_rows = cat_apps.len().div_ceil(COLS).clamp(1, 3);
-    let panel_h = (56.0
+    let panel_h = (40.0
         + visible_rows as f32 * TILE_H
         + (visible_rows.saturating_sub(1)) as f32 * GAP
         + PAD * 2.0)
-        .clamp(220.0, APPS_LAUNCHER_HEIGHT_DIP - 88.0);
-    let px = (APPS_LAUNCHER_WIDTH_DIP - panel_w) * 0.5;
-    let py = (APPS_LAUNCHER_HEIGHT_DIP - panel_h) * 0.5;
+        .clamp(176.0, max_panel_h);
+    let px = ((vp_w - panel_w) * 0.5).max(0.0);
+    let py = ((vp_h - panel_h) * 0.5).max(0.0);
 
     let rows_col = build_grouped_folder_grid(
         &cat_apps,
@@ -335,7 +358,10 @@ pub(super) fn build_grouped_folder_overlay(
         TILE_W,
         TILE_H,
         GAP,
-        [px + PAD, py + 64.0],
+        [
+            APPS_LAUNCHER_PADDING_DIP + px + PAD,
+            grid_top_in_card + py + 52.0,
+        ],
         ctx,
     );
 
@@ -345,18 +371,17 @@ pub(super) fn build_grouped_folder_overlay(
             .absolute(px, py)
             .size(panel_w, panel_h)
             .padding(PAD)
-            .gap(12.0)
-            .radius(28.0),
+            .gap(10.0)
+            .radius(24.0),
         s,
         ctx.scale,
         LaunchpadGlassRole::FolderPanel,
     )
-    .hit()
-    .on_press(|_: &mut AppsLauncherState| {})
     .child(
-        row().w_full().center().child(
+        row().w_full().h(28.0).center().child(
             text(cat.label(s.locale))
-                .font(TextStyle::new(20.0, 600.0))
+                .font(TextStyle::new(17.0, 620.0))
+                .align(rune::Align::Center)
                 .color(ctx.primary),
         ),
     )
@@ -374,7 +399,7 @@ pub(super) fn build_grouped_folder_overlay(
     let mut content = el()
         .key("start-group-folder-content")
         .absolute(0.0, 0.0)
-        .size(APPS_LAUNCHER_WIDTH_DIP, APPS_LAUNCHER_HEIGHT_DIP)
+        .size(vp_w, vp_h)
         .origin(0.5, 0.5)
         .live_offset(&s.group_folder_live_offset)
         .live_scale(&s.group_folder_live_scale)
@@ -384,30 +409,22 @@ pub(super) fn build_grouped_folder_overlay(
         content = content.inert();
     }
 
-    let mut backdrop_veil = el()
-        .key("start-group-folder-veil")
+    let mut overlay = el()
+        .key("start-group-folder-overlay")
         .absolute(0.0, 0.0)
-        .size(APPS_LAUNCHER_WIDTH_DIP, APPS_LAUNCHER_HEIGHT_DIP)
-        .fill(Color::BLACK.alpha(launchpad_folder_dim_alpha(ctx.dark)))
-        .live_opacity(&s.group_folder_backdrop_live_opacity);
+        .size(vp_w, vp_h)
+        .child(content);
     if is_interactive {
-        backdrop_veil = backdrop_veil
+        overlay = overlay
             .hit()
             .on_press(|state: &mut AppsLauncherState, tx: &mut Tx| {
                 state.close_category_group();
                 tx.wake_after(Duration::ZERO);
             });
     } else {
-        backdrop_veil = backdrop_veil.inert();
+        overlay = overlay.inert();
     }
-
-    Some(
-        el().key("start-group-folder-overlay")
-            .absolute(0.0, 0.0)
-            .size(APPS_LAUNCHER_WIDTH_DIP, APPS_LAUNCHER_HEIGHT_DIP)
-            .child(backdrop_veil)
-            .child(content),
-    )
+    Some(overlay)
 }
 
 fn bucket_letter_for_title(title: &str) -> char {

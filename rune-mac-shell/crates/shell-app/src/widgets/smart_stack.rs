@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use shell_ui::UiLocale;
-use shell_ui::widget_renderer::WidgetGalleryTemplate;
+use shell_ui::widget_renderer::{DesktopWidgetsState, WidgetGalleryTemplate};
 use shell_widget_ir::{WidgetManifest, WidgetSize, WidgetTree};
 use shell_widgets::{
     BuiltinWidgetSpec, CompiledWidget, SandboxEvalRequest, builtin_widgets, compile_widget_source,
@@ -21,35 +21,106 @@ pub const SMART_ROTATE_MIN_SCORE_GAIN: f32 = 0.08;
 const MANUAL_STACK_HOLD_DURATION: Duration = Duration::from_secs(45);
 /// Minimum cooldown between automatic rotations on the same Smart Stack card.
 const AUTO_ROTATE_COOLDOWN_DURATION: Duration = Duration::from_secs(15);
+/// Maximum number of decoded local photo textures retained in the widget photo LRU cache
+/// (both controller-side tracking and each monitor's `DesktopWidgetsState.photo_cache`).
+pub(crate) const MAX_WIDGET_PHOTO_CACHE_ENTRIES: usize = 12;
 
 struct CachedBuiltinPreview {
     spec: BuiltinWidgetSpec,
     compiled: Option<(Arc<WidgetManifest>, Mutex<CompiledWidget>)>,
 }
 
-fn builtin_preview_cache() -> &'static [CachedBuiltinPreview] {
-    static CACHE: OnceLock<Vec<CachedBuiltinPreview>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        builtin_widgets()
-            .iter()
-            .copied()
-            .map(|spec| {
-                let compiled =
-                    compile_widget_source(spec.filename, spec.id, spec.source, false, None)
-                        .ok()
-                        .map(|c| {
-                            let manifest = Arc::clone(&c.manifest);
-                            (manifest, Mutex::new(c))
-                        });
-                CachedBuiltinPreview { spec, compiled }
-            })
-            .collect()
-    })
+struct BuiltinPreviewCacheState {
+    entries: Arc<[CachedBuiltinPreview]>,
+    last_used: Instant,
+}
+
+static BUILTIN_PREVIEW_CACHE: OnceLock<Mutex<Option<BuiltinPreviewCacheState>>> = OnceLock::new();
+
+fn builtin_preview_cache_slot() -> &'static Mutex<Option<BuiltinPreviewCacheState>> {
+    BUILTIN_PREVIEW_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn load_or_init_builtin_preview_cache() -> Arc<[CachedBuiltinPreview]> {
+    {
+        let mut guard = builtin_preview_cache_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            state.last_used = Instant::now();
+            return Arc::clone(&state.entries);
+        }
+    }
+
+    // Compile all built-in preview bytecodes outside the cache mutex so concurrent readers
+    // or clear calls never deadlock or block on Rune script compilation.
+    let built: Arc<[CachedBuiltinPreview]> = builtin_widgets()
+        .iter()
+        .copied()
+        .map(|spec| {
+            let compiled =
+                compile_widget_source(spec.filename, spec.id, spec.source, false, None)
+                    .ok()
+                    .map(|c| {
+                        let manifest = Arc::clone(&c.manifest);
+                        (manifest, Mutex::new(c))
+                    });
+            CachedBuiltinPreview { spec, compiled }
+        })
+        .collect::<Vec<_>>()
+        .into();
+
+    let mut guard = builtin_preview_cache_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(existing) = guard.as_mut() {
+        existing.last_used = now;
+        Arc::clone(&existing.entries)
+    } else {
+        *guard = Some(BuiltinPreviewCacheState {
+            entries: Arc::clone(&built),
+            last_used: now,
+        });
+        built
+    }
+}
+
+/// Releases all cached precompiled built-in widget preview bytecodes (`11` `CompiledWidget`s)
+/// so closed/idle Gallery sessions do not permanently pin duplicate Rune bytecode in memory.
+pub fn clear_builtin_preview_cache() {
+    if let Some(slot) = OnceLock::get(&BUILTIN_PREVIEW_CACHE) {
+        slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+/// Releases the built-in preview cache when it has not been accessed for at least `max_idle`.
+pub(crate) fn clear_builtin_preview_cache_if_idle(max_idle: Duration) {
+    let Some(slot) = OnceLock::get(&BUILTIN_PREVIEW_CACHE) else {
+        return;
+    };
+    let Ok(mut guard) = slot.try_lock() else {
+        return;
+    };
+    if guard
+        .as_ref()
+        .is_some_and(|state| state.last_used.elapsed() >= max_idle)
+    {
+        guard.take();
+    }
+}
+
+#[cfg(test)]
+fn builtin_preview_cache_is_populated() -> bool {
+    OnceLock::get(&BUILTIN_PREVIEW_CACHE)
+        .and_then(|slot| slot.lock().ok())
+        .is_some_and(|guard| guard.is_some())
 }
 
 pub(super) fn collect_cached_builtin_templates(locale: UiLocale) -> Vec<WidgetGalleryTemplate> {
     let loc_tag = locale.code();
-    builtin_preview_cache()
+    let cache = load_or_init_builtin_preview_cache();
+    cache
         .iter()
         .map(|entry| {
             let spec = entry.spec;
@@ -99,7 +170,8 @@ pub(super) fn evaluate_cached_preview_tree(
     let kv = Arc::new(shell_widgets::WidgetKvStore::in_memory());
     let net = Arc::new(shell_widgets::SwrNetService::new_headless());
     let tel = Arc::new(super::window_wire::sample_scene_telemetry_for_locale(locale));
-    if let Some((_, compiled_mtx)) = builtin_preview_cache()
+    let cache = load_or_init_builtin_preview_cache();
+    if let Some((_, compiled_mtx)) = cache
         .iter()
         .find(|e| e.spec.id == key)
         .and_then(|e| e.compiled.as_ref())
@@ -307,5 +379,165 @@ impl DesktopWidgetsController {
             self.persist_layout();
         }
         rotated
+    }
+
+    /// Promotes `path` to the most-recently-used slot in `decoded_photo_order`.
+    pub(super) fn touch_decoded_photo_path(&mut self, path: &str) {
+        self.decoded_photo_order.retain(|p| p != path);
+        self.decoded_photo_order.push_back(path.to_string());
+    }
+
+    /// Records a newly decoded local photo path in a true bounded LRU (`MAX_WIDGET_PHOTO_CACHE_ENTRIES`),
+    /// evicting only the oldest entry instead of wiping the entire set.
+    pub(super) fn record_decoded_photo_path(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        self.decoded_photo_paths.insert(path.to_string());
+        self.touch_decoded_photo_path(path);
+        while self.decoded_photo_order.len() > MAX_WIDGET_PHOTO_CACHE_ENTRIES {
+            if let Some(evicted) = self.decoded_photo_order.pop_front() {
+                self.decoded_photo_paths.remove(&evicted);
+            }
+        }
+    }
+
+    /// Publishes a decoded local photo texture to primary and all secondary desktop widget surfaces,
+    /// sharing one `rune::Pixels` handle (`Arc`-backed O(1) clone) across monitors and capping each
+    /// surface's `photo_cache` at [`MAX_WIDGET_PHOTO_CACHE_ENTRIES`].
+    pub(super) fn publish_decoded_photo_to_surfaces(
+        &self,
+        path: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) {
+        if path.is_empty() || width == 0 || height == 0 {
+            return;
+        }
+        if self.secondary_surfaces.is_empty() {
+            self.broadcast_decoded_photo(path, width, height, rgba);
+            if let Some(app) = &self.app_handle {
+                app.update(|st, _| trim_surface_photo_cache(st, MAX_WIDGET_PHOTO_CACHE_ENTRIES));
+            }
+            return;
+        }
+        let shared = rune::Pixels::new();
+        if !shell_ui::load_straight_rgba(&shared, width, height, rgba) {
+            return;
+        }
+        if let Some(app) = &self.app_handle {
+            let p = path.clone();
+            let px = shared.clone();
+            app.update(move |st, tx| {
+                insert_shared_photo_into_state(st, p, px);
+                tx.wake_after(Duration::ZERO);
+            });
+        }
+        for sec in self.secondary_surfaces.values() {
+            let p = path.clone();
+            let px = shared.clone();
+            sec.app_handle.update(move |st, tx| {
+                insert_shared_photo_into_state(st, p, px);
+                tx.wake_after(Duration::ZERO);
+            });
+        }
+    }
+}
+
+fn trim_surface_photo_cache(st: &mut DesktopWidgetsState, max_entries: usize) {
+    while st.photo_cache_order.len() > max_entries {
+        if let Some(evicted) = st.photo_cache_order.pop_front() {
+            st.photo_cache.remove(&evicted);
+        }
+    }
+}
+
+fn insert_shared_photo_into_state(st: &mut DesktopWidgetsState, path: String, px: rune::Pixels) {
+    st.photo_cache.insert(path.clone(), px);
+    st.photo_cache_order.retain(|existing| existing != &path);
+    st.photo_cache_order.push_back(path);
+    trim_surface_photo_cache(st, MAX_WIDGET_PHOTO_CACHE_ENTRIES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_builtin_preview_cache_releases_and_rebuilds_cleanly() {
+        let handle = std::thread::Builder::new()
+            .name("test-builtin-preview-cache".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_builtin_preview_cache();
+                assert!(!builtin_preview_cache_is_populated());
+
+                let templates = collect_cached_builtin_templates(UiLocale::EnUs);
+                assert!(!templates.is_empty());
+                assert!(builtin_preview_cache_is_populated());
+
+                let first_id = templates[0].widget_id.clone();
+                let first_size = templates[0].default_size;
+                assert!(
+                    evaluate_cached_preview_tree(&first_id, first_size, UiLocale::EnUs).is_some()
+                );
+
+                clear_builtin_preview_cache();
+                assert!(
+                    !builtin_preview_cache_is_populated(),
+                    "clear_builtin_preview_cache must drop cached compiled preview bytecodes"
+                );
+
+                let rebuilt = collect_cached_builtin_templates(UiLocale::ZhCn);
+                assert_eq!(rebuilt.len(), templates.len());
+                assert!(builtin_preview_cache_is_populated());
+                assert!(
+                    evaluate_cached_preview_tree(&first_id, first_size, UiLocale::ZhCn).is_some()
+                );
+                clear_builtin_preview_cache();
+            })
+            .expect("spawn 8 MiB stack test thread");
+        handle.join().expect("preview cache test panicked");
+    }
+
+    #[test]
+    fn widget_photo_cache_uses_bounded_12_entry_lru_without_full_table_wipe() {
+        assert_eq!(MAX_WIDGET_PHOTO_CACHE_ENTRIES, 12);
+        let mut ctrl = DesktopWidgetsController::new(
+            true,
+            false,
+            [0.0, 0.0, 1920.0, 1080.0],
+            (0, 0),
+            1.0,
+            true,
+            false,
+        );
+        for i in 0..MAX_WIDGET_PHOTO_CACHE_ENTRIES {
+            ctrl.record_decoded_photo_path(&format!("C:/photos/{i}.jpg"));
+        }
+        assert_eq!(ctrl.decoded_photo_paths.len(), 12);
+        assert_eq!(ctrl.decoded_photo_order.len(), 12);
+
+        // Touch photo 0 so photo 1 becomes the oldest entry.
+        ctrl.touch_decoded_photo_path("C:/photos/0.jpg");
+        ctrl.record_decoded_photo_path("C:/photos/12.jpg");
+
+        assert_eq!(ctrl.decoded_photo_paths.len(), 12);
+        assert_eq!(ctrl.decoded_photo_order.len(), 12);
+        assert!(ctrl.decoded_photo_paths.contains("C:/photos/0.jpg"));
+        assert!(!ctrl.decoded_photo_paths.contains("C:/photos/1.jpg"));
+        assert!(ctrl.decoded_photo_paths.contains("C:/photos/12.jpg"));
+
+        // Verify surface-side shared Pixels insertion enforces the same 12-entry cap.
+        let mut st = DesktopWidgetsState::new([0.0, 0.0, 1920.0, 1080.0], true, false);
+        let shared = rune::Pixels::new();
+        for i in 0..15 {
+            insert_shared_photo_into_state(&mut st, format!("C:/photos/{i}.jpg"), shared.clone());
+        }
+        assert_eq!(st.photo_cache.len(), 12);
+        assert_eq!(st.photo_cache_order.len(), 12);
+        assert!(!st.photo_cache.contains_key("C:/photos/0.jpg"));
+        assert!(st.photo_cache.contains_key("C:/photos/14.jpg"));
     }
 }

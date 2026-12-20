@@ -297,29 +297,25 @@ impl ShellRuntime {
     }
 
     /// Persists an explicit user desktop-icon visibility toggle (Control Center / MenuBar)
-    /// into `preferences.hide_desktop` so Settings and background enforcement stay in sync.
+    /// into `preferences.hide_desktop` *before* updating runtime flags so Settings and background
+    /// enforcement stay in sync even on persistence errors.
     pub fn persist_desktop_icons_visible_toggle(&self, now_visible: bool) {
         let hide_desktop = !now_visible;
+        let commit = match self.commit_settings_persisted(|cfg| {
+            cfg.preferences.hide_desktop = hide_desktop;
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                eprintln!("[shell-app] persist_desktop_icons_visible_toggle failed: {err}");
+                return;
+            }
+        };
         if !hide_desktop {
             self.cli_hide_desktop_icons.store(false, Ordering::Release);
         }
         self.desktop_icons_visible
             .store(now_visible, Ordering::Release);
-        let changed = {
-            let mut store = self
-                .settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut cfg = store.settings().clone();
-            if cfg.preferences.hide_desktop == hide_desktop {
-                false
-            } else {
-                cfg.preferences.hide_desktop = hide_desktop;
-                store.update(cfg).is_ok()
-            }
-        };
-        if changed {
-            self.record_self_settings_write();
+        if commit.changed {
             self.refresh_settings_window();
         }
     }
@@ -477,7 +473,63 @@ impl ShellRuntime {
 
     /// Returns the shared background `SearchEngine` once initialized.
     pub fn search_engine(&self) -> Option<std::sync::Arc<shell_search::service::SearchEngine>> {
-        std::sync::OnceLock::get(&self.search_engine).cloned()
+        std::sync::OnceLock::get(&self.search_session.engine).cloned()
+    }
+
+    /// Returns the shared `OnceLock` slot backing the background `SearchEngine`.
+    pub(crate) fn search_engine_slot(
+        &self,
+    ) -> std::sync::Arc<std::sync::OnceLock<std::sync::Arc<shell_search::service::SearchEngine>>> {
+        std::sync::Arc::clone(&self.search_session.engine)
+    }
+
+    /// Returns the shared atomic flag controlling NanoFiles search acceleration.
+    pub(crate) fn search_accelerate_files_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.search_session.accelerate_files)
+    }
+
+    /// Initializes the shared `SearchEngine` once (if not yet created) and returns a handle to it.
+    pub(crate) fn get_or_init_search_engine(
+        &self,
+        init: impl FnOnce() -> std::sync::Arc<shell_search::service::SearchEngine>,
+    ) -> std::sync::Arc<shell_search::service::SearchEngine> {
+        std::sync::Arc::clone(self.search_session.engine.get_or_init(init))
+    }
+
+    pub(crate) fn register_search_window(
+        &self,
+        handle: rune::AppHandle<shell_ui::search::NanoSearchState>,
+    ) {
+        let _ = self.search_session.window.set(handle);
+    }
+
+    pub(crate) fn register_search_ready_cb(&self, cb: super::types::SurfaceWakeFn) {
+        let _ = self.search_session.ready_cb.set(cb);
+    }
+
+    pub(crate) fn search_ready_cb(&self) -> Option<super::types::SurfaceWakeFn> {
+        std::sync::OnceLock::get(&self.search_session.ready_cb).cloned()
+    }
+
+    pub(crate) fn notify_search_ready(&self) {
+        if let Some(ready) = std::sync::OnceLock::get(&self.search_session.ready_cb) {
+            ready();
+        }
+    }
+
+    pub(crate) fn register_open_search_cb(&self, cb: super::types::OpenSearchFn) {
+        let _ = self.search_session.open_cb.set(cb);
+    }
+
+    pub(crate) fn register_search_prefs_sync_cb(&self, cb: super::types::SearchPrefsSyncFn) {
+        let _ = self.search_session.prefs_sync_cb.set(cb);
+    }
+
+    pub(crate) fn register_search_appearance_sync_cb(
+        &self,
+        cb: super::types::SearchAppearanceSyncFn,
+    ) {
+        let _ = self.search_session.appearance_sync_cb.set(cb);
     }
 
     /// Opens or focuses the NanoSearch window with an optional pre-filled query string.
@@ -485,26 +537,30 @@ impl ShellRuntime {
         if !self.search_preferences().enabled {
             return;
         }
-        if let Some(cb) = std::sync::OnceLock::get(&self.open_search_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.search_session.open_cb) {
             cb(initial_query);
         }
     }
 
     /// Pushes updated `NanoSearchPreferences` to the live `SearchEngine`, NanoFiles acceleration flag,
-    /// and NanoSearch window UI.
+    /// and NanoSearch window UI. Stops background indexing even if the UI callback is not mounted yet.
     pub fn notify_search_preferences_changed(&self, prefs: &shell_win32::NanoSearchPreferences) {
-        self.search_accelerate_files.store(
+        self.search_session.accelerate_files.store(
             prefs.enabled && prefs.accelerate_nanofiles_search,
             Ordering::Release,
         );
-        if let Some(cb) = std::sync::OnceLock::get(&self.search_prefs_sync_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.search_session.prefs_sync_cb) {
             cb(prefs);
+        } else if !prefs.enabled
+            && let Some(engine) = std::sync::OnceLock::get(&self.search_session.engine)
+        {
+            engine.stop_background_indexing();
         }
     }
 
     /// Syncs NanoSearch window dark/RT/locale theme when global appearance changes.
     pub fn sync_search_appearance(&self) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.search_appearance_sync_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.search_session.appearance_sync_cb) {
             cb(
                 self.effective_dark_theme(),
                 self.effective_reduce_transparency(),
@@ -515,7 +571,7 @@ impl ShellRuntime {
 
     /// Shuts down the background `SearchEngine` cleanly (cancelling USN/IPC loops and saving snapshot).
     pub fn shutdown_search_engine(&self) {
-        if let Some(engine) = std::sync::OnceLock::get(&self.search_engine) {
+        if let Some(engine) = std::sync::OnceLock::get(&self.search_session.engine) {
             engine.shutdown();
         }
     }

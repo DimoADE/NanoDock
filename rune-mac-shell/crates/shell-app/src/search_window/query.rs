@@ -20,7 +20,40 @@ pub(super) const LAZY_LOAD_PAGE_SIZE: usize = 500;
 pub(super) const MAX_UI_LOADED_RESULTS: usize = 20_000;
 pub(super) const INITIAL_HYDRATE_COUNT: usize = 96;
 
-pub(super) type CachedRows = Arc<Mutex<Vec<(u32, PathBuf, bool)>>>;
+#[derive(Default)]
+pub(super) struct CachedRowsSnapshot {
+    pub(super) version: u64,
+    pub(super) rows: Vec<(u32, PathBuf, bool)>,
+}
+
+impl CachedRowsSnapshot {
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn get(&self, idx: usize) -> Option<&(u32, PathBuf, bool)> {
+        self.rows.get(idx)
+    }
+
+    /// Returns the verified `(node_id, path, is_dir)` only when both `rows_version` and the
+    /// row's identity `(node_id, full_path)` match `target` verbatim.
+    pub(super) fn verify_context_target(
+        &self,
+        target: &shell_ui::search::SearchContextMenuTarget,
+    ) -> Option<(u32, PathBuf, bool)> {
+        if self.version != target.rows_version {
+            return None;
+        }
+        let (node_id, path, is_dir) = self.rows.get(target.row_idx)?;
+        if *node_id == target.node_id && path.to_string_lossy() == target.full_path {
+            Some((*node_id, path.clone(), *is_dir))
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) type CachedRows = Arc<Mutex<CachedRowsSnapshot>>;
 pub(super) type SharedEngine = Arc<OnceLock<Arc<SearchEngine>>>;
 
 #[derive(Clone)]
@@ -107,7 +140,7 @@ pub(super) fn request_viewport_hydrate(
             }
             *last = (seq, start, clamped_end);
         }
-        guard[start..clamped_end]
+        guard.rows[start..clamped_end]
             .iter()
             .enumerate()
             .map(|(off, (id, _, _))| (start + off, *id))
@@ -234,13 +267,6 @@ pub(super) fn dispatch_async_query(
             .iter()
             .map(|hit| (hit.node_id, hit.full_path.clone(), hit.is_dir))
             .collect();
-        {
-            if !coord_c.is_current(my_seq) {
-                return;
-            }
-            *rows_slot.lock().unwrap_or_else(|e| e.into_inner()) = shadow;
-        }
-
         let total_matched = resp.total_matched;
         let elapsed_ms = resp.elapsed_us as f32 / 1000.0;
         let tier = map_tier(status.tier);
@@ -251,13 +277,21 @@ pub(super) fn dispatch_async_query(
         let sort_by = params.sort_by;
         let sort_asc = params.sort_asc;
         let coord_ui = Arc::clone(&coord_c);
+        let rows_ui = Arc::clone(&rows_slot);
 
+        // Update UI rows, rows_version, context-menu dismissal, and host shadow cache atomically
+        // on the UI thread so context menu clicks can never race a fresher shadow snapshot.
         h.update(move |st, _| {
             if !coord_ui.is_current(my_seq) {
                 return;
             }
-            st.rows = ui_rows;
-            st.rows_version = st.rows_version.wrapping_add(1);
+            st.apply_refreshed_rows(ui_rows);
+            let next_ver = st.rows_version;
+            {
+                let mut guard = rows_ui.lock().unwrap_or_else(|e| e.into_inner());
+                guard.version = next_ver;
+                guard.rows = shadow;
+            }
             st.loading_more = false;
             st.total_matched = total_matched;
             st.elapsed_ms = elapsed_ms;
@@ -268,7 +302,6 @@ pub(super) fn dispatch_async_query(
             st.total_indexed = total_indexed;
             st.memory_mb = memory_mb;
             st.is_scanning = is_scanning;
-            st.selected_index = (!st.rows.is_empty()).then_some(0);
             st.quicklook_preview_text = None;
         });
 
@@ -351,23 +384,19 @@ pub(super) fn dispatch_load_more_page(
             .map(|hit| (hit.node_id, hit.full_path.clone(), hit.is_dir))
             .collect();
         let total_matched = resp.total_matched;
-        {
-            if !coord_c.is_current(my_seq) {
-                return;
-            }
-            let mut guard = rows_slot.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() == offset {
-                guard.extend(next_shadow);
-            }
-        }
         coord_c.loading_more.store(false, Ordering::Release);
         let coord_ui = Arc::clone(&coord_c);
+        let rows_ui = Arc::clone(&rows_slot);
         h.update(move |st, _| {
             if !coord_ui.is_current(my_seq) {
                 return;
             }
             if st.rows.len() == offset {
                 st.rows.extend(next_rows);
+                let mut guard = rows_ui.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.version == st.rows_version && guard.rows.len() == offset {
+                    guard.rows.extend(next_shadow);
+                }
             }
             st.total_matched = total_matched;
             st.loading_more = false;

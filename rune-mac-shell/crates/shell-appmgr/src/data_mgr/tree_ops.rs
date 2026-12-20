@@ -136,6 +136,32 @@ pub(crate) fn validate_migration_plan(plan: &MigrationPlan) -> AppMgrResult<()> 
         }
     }
 
+    scan_for_unsupported_links(&plan.source_dir, 0)?;
+
+    Ok(())
+}
+
+fn scan_for_unsupported_links(dir: &Path, depth: usize) -> AppMgrResult<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(AppMgrError::InvalidInput(format!(
+            "source directory nesting exceeded maximum safe migration depth ({MAX_COPY_DEPTH}): {}",
+            dir.display()
+        )));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if is_directory_junction_or_reparse(&path) || meta.file_type().is_symlink() {
+            return Err(AppMgrError::InvalidInput(format!(
+                "source directory contains unsupported nested link or junction: {}",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            scan_for_unsupported_links(&path, depth + 1)?;
+        }
+    }
     Ok(())
 }
 
@@ -247,7 +273,10 @@ where
         let src_path = entry.path();
         let meta = fs::symlink_metadata(&src_path)?;
         if is_directory_junction_or_reparse(&src_path) || meta.file_type().is_symlink() {
-            continue;
+            return Err(AppMgrError::InvalidInput(format!(
+                "refusing to silently skip nested link or junction during copy: {}",
+                src_path.display()
+            )));
         }
         let dst_path = dst.join(entry.file_name());
         if meta.is_dir() {
@@ -317,14 +346,20 @@ fn collect_file_manifest(
     out: &mut BTreeMap<String, u64>,
 ) -> AppMgrResult<()> {
     if depth > MAX_COPY_DEPTH {
-        return Ok(());
+        return Err(AppMgrError::Io(format!(
+            "integrity check exceeded maximum directory depth ({MAX_COPY_DEPTH}): {}",
+            current.display()
+        )));
     }
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         if is_directory_junction_or_reparse(&path) || meta.file_type().is_symlink() {
-            continue;
+            return Err(AppMgrError::InvalidInput(format!(
+                "integrity check encountered unsupported nested link or junction: {}",
+                path.display()
+            )));
         }
         if meta.is_dir() {
             collect_file_manifest(root, &path, depth + 1, out)?;

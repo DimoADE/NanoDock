@@ -5,7 +5,10 @@ use macos_kit::icons::MacIcon;
 use macos_kit::overlays::{MacMenu, MacMenuItem};
 use rune::{El, Spring, Transition, el};
 
-use super::model::NanoSearchCallbacks;
+use super::model::{
+    NanoSearchCallbacks, NanoSearchContextActionCallback, NanoSearchRowCallback, SearchContextAction,
+    SearchContextMenuTarget,
+};
 use super::state::NanoSearchState;
 use super::strings::search_strings;
 
@@ -13,7 +16,29 @@ const MENU_WIDTH_DIP: f32 = 232.0;
 const MENU_EDGE_MARGIN_DIP: f32 = 8.0;
 const MENU_ESTIMATED_HEIGHT_DIP: f32 = 212.0;
 
-/// Builds the viewport-clamped Liquid Glass context menu when `state.context_menu_open` is true.
+fn dispatch_verified_context_action(
+    st: &mut NanoSearchState,
+    expected: &SearchContextMenuTarget,
+    action: SearchContextAction,
+    on_context_action: &Option<NanoSearchContextActionCallback>,
+    legacy_cb: &Option<NanoSearchRowCallback>,
+) {
+    let valid = st
+        .active_context_menu_target()
+        .is_some_and(|live| live == expected);
+    st.close_context_menu();
+    if !valid {
+        return;
+    }
+    if let Some(cb) = on_context_action {
+        cb(action, expected.clone());
+    } else if let Some(cb) = legacy_cb {
+        cb(expected.row_idx);
+    }
+}
+
+/// Builds the viewport-clamped Liquid Glass context menu when `state.context_menu_open` is true
+/// and its bound target still matches the live result snapshot.
 pub(crate) fn build_context_menu_overlay(
     state: &NanoSearchState,
     callbacks: &NanoSearchCallbacks,
@@ -21,21 +46,28 @@ pub(crate) fn build_context_menu_overlay(
     win_h: f32,
     theme: &MacTheme,
 ) -> Option<El> {
-    if !state.context_menu_open {
-        return None;
-    }
-    let row_idx = state.selected_index?;
-    if row_idx >= state.rows.len() {
-        return None;
-    }
+    let target = state.active_context_menu_target()?.clone();
 
     let s = search_strings(state.locale);
+    let on_ctx = callbacks.on_context_action.clone();
     let on_open = callbacks.on_open_row.clone();
     let on_reveal = callbacks.on_reveal_row.clone();
     let on_ql = callbacks.on_quicklook_toggle.clone();
     let on_copy = callbacks.on_copy_path.clone();
     let on_term = callbacks.on_open_terminal.clone();
     let on_trash = callbacks.on_trash_row.clone();
+
+    let t_open = target.clone();
+    let ctx_open = on_ctx.clone();
+    let t_reveal = target.clone();
+    let ctx_reveal = on_ctx.clone();
+    let t_ql = target.clone();
+    let t_copy = target.clone();
+    let ctx_copy = on_ctx.clone();
+    let t_term = target.clone();
+    let ctx_term = on_ctx.clone();
+    let t_trash = target;
+    let ctx_trash = on_ctx;
 
     let menu = MacMenu::new()
         .key("nanosearch-context-menu")
@@ -46,10 +78,13 @@ pub(crate) fn build_context_menu_overlay(
                 .icon(&MacIcon::PLAY)
                 .shortcut("Enter")
                 .on_select(move |st: &mut NanoSearchState| {
-                    st.context_menu_open = false;
-                    if let Some(cb) = &on_open {
-                        cb(row_idx);
-                    }
+                    dispatch_verified_context_action(
+                        st,
+                        &t_open,
+                        SearchContextAction::Open,
+                        &ctx_open,
+                        &on_open,
+                    );
                 }),
         )
         .item(
@@ -57,10 +92,13 @@ pub(crate) fn build_context_menu_overlay(
                 .icon(&MacIcon::FOLDER)
                 .shortcut("Ctrl+Enter")
                 .on_select(move |st: &mut NanoSearchState| {
-                    st.context_menu_open = false;
-                    if let Some(cb) = &on_reveal {
-                        cb(row_idx);
-                    }
+                    dispatch_verified_context_action(
+                        st,
+                        &t_reveal,
+                        SearchContextAction::Reveal,
+                        &ctx_reveal,
+                        &on_reveal,
+                    );
                 }),
         )
         .item(
@@ -68,7 +106,13 @@ pub(crate) fn build_context_menu_overlay(
                 .icon(&MacIcon::EYE)
                 .shortcut("Space")
                 .on_select(move |st: &mut NanoSearchState| {
-                    st.context_menu_open = false;
+                    let valid = st
+                        .active_context_menu_target()
+                        .is_some_and(|live| live == &t_ql);
+                    st.close_context_menu();
+                    if !valid {
+                        return;
+                    }
                     st.quicklook_open = true;
                     if let Some(cb) = &on_ql {
                         cb(true);
@@ -81,20 +125,26 @@ pub(crate) fn build_context_menu_overlay(
                 .icon(&MacIcon::DOC)
                 .shortcut("Ctrl+Shift+C")
                 .on_select(move |st: &mut NanoSearchState| {
-                    st.context_menu_open = false;
-                    if let Some(cb) = &on_copy {
-                        cb(row_idx);
-                    }
+                    dispatch_verified_context_action(
+                        st,
+                        &t_copy,
+                        SearchContextAction::CopyPath,
+                        &ctx_copy,
+                        &on_copy,
+                    );
                 }),
         )
         .item(
             MacMenuItem::new("terminal", s.action_terminal)
                 .icon(&MacIcon::TERMINAL)
                 .on_select(move |st: &mut NanoSearchState| {
-                    st.context_menu_open = false;
-                    if let Some(cb) = &on_term {
-                        cb(row_idx);
-                    }
+                    dispatch_verified_context_action(
+                        st,
+                        &t_term,
+                        SearchContextAction::OpenTerminal,
+                        &ctx_term,
+                        &on_term,
+                    );
                 }),
         )
         .separator()
@@ -104,10 +154,13 @@ pub(crate) fn build_context_menu_overlay(
                 .destructive(true)
                 .shortcut("Del")
                 .on_select(move |st: &mut NanoSearchState| {
-                    st.context_menu_open = false;
-                    if let Some(cb) = &on_trash {
-                        cb(row_idx);
-                    }
+                    dispatch_verified_context_action(
+                        st,
+                        &t_trash,
+                        SearchContextAction::Trash,
+                        &ctx_trash,
+                        &on_trash,
+                    );
                 }),
         );
 
@@ -136,7 +189,7 @@ pub(crate) fn build_context_menu_overlay(
             .motion(Spring::NONE)
             .instant_changes()
             .on_background_press(|st: &mut NanoSearchState| {
-                st.context_menu_open = false;
+                st.close_context_menu();
             })
             .child(
                 el().absolute(x, y)

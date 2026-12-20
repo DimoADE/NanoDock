@@ -181,19 +181,16 @@ pub(super) fn resolve_launch_config(cli: &ShellCliArgs) -> StartupLaunchConfig {
 }
 
 /// Starts background GPU/optical prewarming, emergency exit restore hook, file logger, and
-/// signals any existing live shell-app instance to exit cleanly.
+/// acquires the exclusive user-session [`shell_win32::DesktopSessionLock`] (signaling any live
+/// previous instance to restore and exit first).
+///
+/// Returns `Err` if another live instance fails to release the desktop session in time; the caller
+/// must exit immediately without engaging `ExplorerGuard` or running `emergency_restore_all()`.
 pub(super) fn init_live_gpu_logger_and_handoff(
     dpi_v2_ok: bool,
     cli: &ShellCliArgs,
     benchmark_startup_ms: Option<u64>,
-) {
-    // Begin warming the single shared DX12 GPU device + pipelines on a background thread
-    // immediately after `set_gpu_memory_policy` and `OleThreadGuard::init`, running in
-    // parallel with pin loads, `ExplorerGuard::engage`, and `EventLoop::build`.
-    rune::warm_gpu_with(rune::wgpu::Features::empty(), |d| {
-        macos_optical::prewarm_optical_pipelines(d)
-    });
-    rune::fast_exit(emergency_restore_all);
+) -> Result<Option<shell_win32::DesktopSessionLock>, String> {
     init_shell_logger_with_level(
         true,
         cli.debug_log
@@ -201,18 +198,31 @@ pub(super) fn init_live_gpu_logger_and_handoff(
             || benchmark_startup_ms.is_some()
             || cfg!(debug_assertions),
     );
-    if benchmark_startup_ms.is_none() && signal_previous_shell_instance() {
-        log_info("signaled previous shell-app instance to exit cleanly");
-        let deadline = std::time::Instant::now() + Duration::from_millis(6_000);
+    let session_lock = if benchmark_startup_ms.is_none() {
+        let lock = shell_win32::DesktopSessionLock::acquire_or_handoff(10_000)
+            .map_err(|e| e.to_string())?;
+        // Wait briefly if a legacy instance still owns the replace event after mutex release.
+        let deadline = std::time::Instant::now() + Duration::from_millis(2_000);
         while is_previous_shell_instance_active() && std::time::Instant::now() < deadline {
+            let _ = signal_previous_shell_instance();
             thread::sleep(Duration::from_millis(25));
         }
-        thread::sleep(Duration::from_millis(120));
-    }
+        Some(lock)
+    } else {
+        None
+    };
+
+    // Only register emergency restore and warm GPU AFTER acquiring exclusive desktop ownership so
+    // an aborted contending launch never calls `emergency_restore_all()` on the active instance.
+    rune::warm_gpu_with(rune::wgpu::Features::empty(), |d| {
+        macos_optical::prewarm_optical_pipelines(d)
+    });
+    rune::fast_exit(emergency_restore_all);
     log_info(format!(
         "shell-app starting dpi_v2_ok={dpi_v2_ok} pid={}",
         std::process::id()
     ));
+    Ok(session_lock)
 }
 
 /// Loads persistent user settings and resolves the initial UI locale and Dock auto-hide state.

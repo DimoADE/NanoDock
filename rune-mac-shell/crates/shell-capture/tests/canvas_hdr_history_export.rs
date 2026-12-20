@@ -393,3 +393,56 @@ fn winrt_ocr_smoke_and_empty_image_validation() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn p1_04_clear_all_retains_locked_entries_and_preserves_corrupt_index_evidence() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDirGuard::new("p1-04-clear-all");
+    let store = ShotHistoryStore::with_dir_and_limit(tmp.0.clone(), 8);
+    let img = RgbaBuffer::new_filled(64, 64, [40, 80, 120, 255]);
+
+    let first = store.save_entry(&img, &[]).expect("save first shot");
+    let second = store.save_entry(&img, &[]).expect("save second shot");
+    let locked_path = tmp.0.join(&first.image_file);
+
+    // Lock the first screenshot PNG exclusively so deletion must fail.
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked_path)
+        .expect("lock first image");
+
+    let err = store
+        .clear_all()
+        .expect_err("clear_all must report error when a screenshot image is locked");
+    assert!(err.contains("retained"), "error should explain retained entries: {err}");
+    drop(_lock);
+
+    // First entry must still exist on disk AND in index.json; second entry must be gone.
+    assert!(locked_path.is_file());
+    assert!(!tmp.0.join(&second.image_file).exists());
+    let remaining = store.list_entries();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].meta.id, first.id);
+
+    // Once unlocked, clear_all removes the remaining entry cleanly.
+    store.clear_all().expect("clear_all after unlock succeeds");
+    assert!(!locked_path.is_file());
+    assert!(store.list_entries().is_empty());
+
+    // Corrupt index.json must be preserved on disk and clear_all must fail rather than wipe it.
+    let corrupt_tmp = TempDirGuard::new("p1-04-corrupt-index");
+    let corrupt_store = ShotHistoryStore::with_dir(corrupt_tmp.0.clone());
+    fs::write(corrupt_tmp.0.join("index.json"), b"{corrupt json").unwrap();
+    fs::write(corrupt_tmp.0.join("shot_1_1.png"), b"evidence").unwrap();
+    assert!(corrupt_store.clear_all().is_err());
+    assert_eq!(
+        fs::read(corrupt_tmp.0.join("index.json")).unwrap(),
+        b"{corrupt json",
+        "corrupt index must be preserved as evidence"
+    );
+    assert!(corrupt_tmp.0.join("shot_1_1.png").is_file());
+}

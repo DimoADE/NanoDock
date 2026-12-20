@@ -13,22 +13,13 @@ impl ShellRuntime {
     }
 
     fn edit_stacks(&self, edit: impl FnOnce(&mut Vec<FolderStackSettings>)) -> bool {
-        let mut store = self.settings_store.lock().unwrap_or_else(|e| e.into_inner());
-        let before = store.settings().clone();
-        let mut next = before.clone();
-        edit(&mut next.folder_stacks);
-        let next = next.normalized();
-        if next == before { return false; }
-        if self.is_headless {
-            *store.settings_mut() = next;
-        } else if let Err(err) = store.update(next) {
-            *store.settings_mut() = before;
-            eprintln!("[shell-app] could not persist folder stacks: {err}");
-            return false;
+        match self.commit_settings(|cfg| edit(&mut cfg.folder_stacks)) {
+            Ok(commit) => commit.changed,
+            Err(err) => {
+                eprintln!("[shell-app] could not persist folder stacks: {err}");
+                false
+            }
         }
-        drop(store);
-        self.record_self_settings_write();
-        true
     }
 
     pub fn edit_stack_action(&self, action: &str) {

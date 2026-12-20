@@ -148,8 +148,8 @@ fn streaming_copy_conflict_policies_and_keep_both() {
     .unwrap();
     assert_eq!(fs::read(dst_dir.join("report (3).bin")).unwrap(), payload);
 
-    // Overwrite replaces destination.
-    copy_items(
+    // Overwrite replaces destination, and undoing the overwrite restores the prior contents.
+    let overwrite_rec = copy_items(
         6,
         std::slice::from_ref(&src_file),
         &dst_dir,
@@ -160,11 +160,33 @@ fn streaming_copy_conflict_policies_and_keep_both() {
     .unwrap();
     assert_eq!(fs::read(dst_dir.join("report.bin")).unwrap(), payload);
 
-    // Undo original copy removes copied file.
     let mut stack = UndoStack::new();
+    // Undoing stale `rec` after the target was modified/replaced must NOT destroy newer contents.
     stack.push(rec);
     stack.undo().unwrap();
-    assert!(!dst_dir.join("report.bin").exists());
+    assert_eq!(fs::read(dst_dir.join("report.bin")).unwrap(), payload);
+
+    // Undoing the latest overwrite restores `b"existing"`.
+    stack.push(overwrite_rec);
+    stack.undo().unwrap();
+    assert_eq!(fs::read(dst_dir.join("report.bin")).unwrap(), b"existing");
+
+    // Undoing a clean, unmodified copy removes the copied file.
+    let fresh_src = src_dir.join("fresh.bin");
+    fs::write(&fresh_src, b"fresh-payload").unwrap();
+    let fresh_rec = copy_items(
+        7,
+        std::slice::from_ref(&fresh_src),
+        &dst_dir,
+        ConflictPolicy::Ask,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(dst_dir.join("fresh.bin").is_file());
+    stack.push(fresh_rec);
+    stack.undo().unwrap();
+    assert!(!dst_dir.join("fresh.bin").exists());
 }
 
 #[test]
@@ -346,4 +368,181 @@ fn create_new_file_auto_increments_and_supports_undo_redo_and_engine_notificatio
     assert!(engine.can_redo());
     engine.redo().expect("engine redo create_new_file");
     assert!(created2.is_file());
+}
+
+#[test]
+fn p0_01_undo_merged_directory_copy_preserves_preexisting_and_post_added_files_and_restores_overwritten() {
+    let tmp = TempDir::new("p0-01-merge-undo");
+    let src_root = tmp.path().join("A");
+    let dst_root = tmp.path().join("B");
+    let src_proj = src_root.join("Project");
+    let dst_proj = dst_root.join("Project");
+    fs::create_dir_all(src_proj.join("fresh_sub")).unwrap();
+    fs::create_dir_all(&dst_proj).unwrap();
+
+    // Preexisting files in B:\Project: one untouched, one overwritten by copy.
+    fs::write(dst_proj.join("keep.txt"), b"preexisting-keep").unwrap();
+    fs::write(dst_proj.join("shared.txt"), b"old-shared-v1").unwrap();
+
+    // Source files in A:\Project: one new file, one overwriting file, one new subdir file.
+    fs::write(src_proj.join("new.txt"), b"brand-new").unwrap();
+    fs::write(src_proj.join("shared.txt"), b"new-shared-v2").unwrap();
+    fs::write(src_proj.join("fresh_sub").join("nested.txt"), b"nested").unwrap();
+
+    let rec = copy_items(
+        101,
+        std::slice::from_ref(&src_proj),
+        &dst_root,
+        ConflictPolicy::Overwrite,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("merge copy");
+
+    assert_eq!(fs::read(dst_proj.join("keep.txt")).unwrap(), b"preexisting-keep");
+    assert_eq!(fs::read(dst_proj.join("shared.txt")).unwrap(), b"new-shared-v2");
+    assert_eq!(fs::read(dst_proj.join("new.txt")).unwrap(), b"brand-new");
+    assert_eq!(fs::read(dst_proj.join("fresh_sub").join("nested.txt")).unwrap(), b"nested");
+
+    // User creates an additional file after the copy (inside both existing dir and newly created subdir)
+    // and edits a copied file; undo must preserve user additions/edits.
+    fs::write(dst_proj.join("later.txt"), b"added-after-copy").unwrap();
+    fs::write(dst_proj.join("fresh_sub").join("user_kept.txt"), b"keep-me").unwrap();
+
+    let mut stack = UndoStack::new();
+    stack.push(rec);
+    stack.undo().expect("undo merge copy");
+
+    // Preexisting directory & files must remain intact; overwritten file restored; new files removed.
+    assert!(dst_proj.is_dir());
+    assert_eq!(fs::read(dst_proj.join("keep.txt")).unwrap(), b"preexisting-keep");
+    assert_eq!(fs::read(dst_proj.join("later.txt")).unwrap(), b"added-after-copy");
+    assert_eq!(fs::read(dst_proj.join("shared.txt")).unwrap(), b"old-shared-v1");
+    assert!(!dst_proj.join("new.txt").exists());
+    assert!(!dst_proj.join("fresh_sub").join("nested.txt").exists());
+    // Newly created subdir still has user_kept.txt, so it must NOT be removed recursively.
+    assert!(dst_proj.join("fresh_sub").is_dir());
+    assert_eq!(
+        fs::read(dst_proj.join("fresh_sub").join("user_kept.txt")).unwrap(),
+        b"keep-me"
+    );
+}
+
+#[test]
+fn p0_02_cancelled_overwrite_copy_preserves_existing_destination() {
+    let tmp = TempDir::new("p0-02-cancel-copy");
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let payload: Vec<u8> = (0..(STREAM_BUFFER_SIZE * 3 + 77)).map(|i| (i % 199) as u8).collect();
+    let src_file = src_dir.join("large.bin");
+    let dst_file = dst_dir.join("large.bin");
+    fs::write(&src_file, &payload).unwrap();
+    fs::write(&dst_file, b"original-important-data").unwrap();
+
+    let cancel = CancelToken::new();
+    let cancel_in_cb = cancel.clone();
+    let err = copy_items(
+        201,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::Overwrite,
+        &cancel,
+        move |p| {
+            if p.bytes_done > 0 {
+                cancel_in_cb.cancel();
+            }
+        },
+    )
+    .expect_err("cancelled overwrite copy must return Interrupted");
+    assert_eq!(err.kind(), ErrorKind::Interrupted);
+    assert_eq!(
+        fs::read(&dst_file).unwrap(),
+        b"original-important-data",
+        "existing destination must remain completely intact after mid-copy cancellation"
+    );
+    // No leftover staging files in destination directory.
+    let entries: Vec<_> = fs::read_dir(&dst_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(entries.len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn p0_02_locked_source_overwrite_move_fails_without_destroying_existing_destination() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new("p0-02-locked-move");
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let src_file = src_dir.join("doc.txt");
+    let dst_file = dst_dir.join("doc.txt");
+    fs::write(&src_file, b"new-source-version").unwrap();
+    fs::write(&dst_file, b"existing-dest-version").unwrap();
+
+    // Hold an exclusive lock (share_mode = 0) on the source file so rename fails with sharing violation.
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&src_file)
+        .expect("lock source file");
+
+    let res = move_items(
+        202,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::Overwrite,
+        &CancelToken::new(),
+        |_| {},
+    );
+    assert!(res.is_err(), "move of locked source must fail instead of falling back to copy");
+    drop(_lock);
+
+    assert_eq!(
+        fs::read(&src_file).unwrap(),
+        b"new-source-version",
+        "source file must remain intact"
+    );
+    assert_eq!(
+        fs::read(&dst_file).unwrap(),
+        b"existing-dest-version",
+        "existing destination must be restored and intact after failed overwrite move"
+    );
+}
+
+#[test]
+fn p0_02_overwrite_move_and_undo_restores_both_source_and_original_target() {
+    let tmp = TempDir::new("p0-02-move-undo");
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let src_file = src_dir.join("note.txt");
+    let dst_file = dst_dir.join("note.txt");
+    fs::write(&src_file, b"moved-v2").unwrap();
+    fs::write(&dst_file, b"previous-v1").unwrap();
+
+    let rec = move_items(
+        203,
+        std::slice::from_ref(&src_file),
+        &dst_dir,
+        ConflictPolicy::Overwrite,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("overwrite move");
+    assert!(!src_file.exists());
+    assert_eq!(fs::read(&dst_file).unwrap(), b"moved-v2");
+
+    let mut stack = UndoStack::new();
+    stack.push(rec);
+    stack.undo().expect("undo overwrite move");
+    assert_eq!(fs::read(&src_file).unwrap(), b"moved-v2");
+    assert_eq!(fs::read(&dst_file).unwrap(), b"previous-v1");
 }

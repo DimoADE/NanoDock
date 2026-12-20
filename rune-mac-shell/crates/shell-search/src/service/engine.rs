@@ -247,6 +247,8 @@ impl SearchEngine {
                 elapsed_us: 0,
                 truncated: false,
                 needs_hydration: false,
+                timed_out: false,
+                cancelled: false,
             };
         }
         let cfg = self.config.read().clone();
@@ -281,7 +283,8 @@ impl SearchEngine {
 
     /// Accelerated directory-scoped search for NanoFiles (`parent:<root>`).
     ///
-    /// Returns `None` if `root` is not covered by a healthy indexed volume (caller falls back to BFS).
+    /// Returns `None` if `root` is not covered by a healthy indexed volume, or if the indexed
+    /// query timed out / was cancelled (caller falls back to bounded BFS instead of showing empty).
     pub fn query_under_directory(
         &self,
         root: &Path,
@@ -309,6 +312,7 @@ impl SearchEngine {
         let vols = self.query_volumes();
         let frecency = self.frecency.read();
         execute_under_directory_refs(&vols, &req, &frecency, cfg.match_pinyin_initials)
+            .filter(|r| !r.timed_out && !r.cancelled)
             .map(|r| r.hits)
     }
 
@@ -412,9 +416,18 @@ impl SearchEngine {
         self.sink().save_snapshot_now();
     }
 
+    /// Stops any active background indexing coordinator and marks the engine idle so a later
+    /// [`Self::start_background_indexing`] call can cleanly restart it (without uninstalling the
+    /// privileged service or deleting persisted snapshots).
+    pub fn stop_background_indexing(&self) {
+        self.cancel_active_worker();
+        self.started.store(false, Ordering::Release);
+        self.state.write().is_scanning = false;
+    }
+
     /// Cancels background indexing workers and flushes snapshot & frecency state before exit.
     pub fn shutdown(&self) {
-        self.cancel_active_worker();
+        self.stop_background_indexing();
         self.save_snapshot_now();
         if let Some(path) = self.config.read().frecency_path.clone() {
             let _ = self.frecency.read().save_to_file(&path);
@@ -514,7 +527,7 @@ fn run_tier_c_loop(sink: &BackendSink, cfg: &SearchEngineConfig, cancel: &Atomic
     let published: Vec<PublishedVolume> = scanned
         .into_iter()
         .map(|mut v| {
-            v.shrink_to_fit();
+            v.shrink_with_headroom();
             PublishedVolume::from_volume(v)
         })
         .collect();

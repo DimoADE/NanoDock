@@ -131,8 +131,15 @@ fn build_normalized_index(
                 Control::RadialOption(data) => data.title.as_str(),
                 _ => label.text(locale),
             };
-            let mut haystack = String::with_capacity(page_lower.len() + title.len() + 32);
+            let brand_alias = page_brand_alias(page);
+            let mut haystack = String::with_capacity(
+                page_lower.len() + brand_alias.len() + title.len() + 34,
+            );
             haystack.push_str(page_lower);
+            if !brand_alias.is_empty() {
+                haystack.push(' ');
+                haystack.push_str(brand_alias);
+            }
             haystack.push(' ');
             haystack.push_str(&title.to_lowercase());
             match control {
@@ -314,6 +321,18 @@ pub(super) fn matches_for(s: &SettingsState) -> Arc<[SearchMatch]> {
         matches: Arc::clone(&result),
     });
     result
+}
+
+fn page_brand_alias(page: usize) -> &'static str {
+    match page {
+        18..=20 => "nanofiles",
+        21 | 22 => "nanoshot",
+        PAGE_MONITOR_GENERAL | PAGE_MONITOR_GOVERNOR => "nanomonitor",
+        PAGE_SEARCH_GENERAL | PAGE_SEARCH_INDEX => "nanosearch",
+        PAGE_ARCHIVE_GENERAL | PAGE_ARCHIVE_ASSOCIATION => "nanoarchive",
+        PAGE_APPMGR_GENERAL => "nanoappmanager",
+        _ => "",
+    }
 }
 
 pub(super) fn page_name(page: usize, locale: UiLocale) -> String {

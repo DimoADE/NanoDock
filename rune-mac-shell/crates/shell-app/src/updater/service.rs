@@ -1,10 +1,12 @@
-//! Background update checker, Liquid Glass Toast reminder dispatcher, and Settings UI bridge.
+//! Background update checker (hourly polling), Liquid Glass Toast reminder & completion
+//! dispatcher, silent auto-install option, centered release-notes dialog bridge, and Settings UI.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use shell_ui::{ToastBannerInput, ToastPresentationPolicy, UiLocale};
+use shell_ui::update_prompt::nanodock_brand_icon_rgba;
+use shell_ui::{RgbaImage, ToastBannerInput, ToastPresentationPolicy, UiLocale};
 
 use crate::popovers::ToastBannerController;
 use crate::state::ShellRuntime;
@@ -14,26 +16,42 @@ use super::installer::{detect_install_mode, spawn_verified_update};
 use super::model::{
     AvailableUpdate, CURRENT_VERSION, RELEASES_PAGE_URL, SemVer, UpdateStatus,
 };
+use super::prompt_window::{open_update_prompt, sync_update_prompt_status};
 
+const POST_UPDATE_NOTICE_DELAY_SECS: u64 = 3;
 const STARTUP_CHECK_DELAY_SECS: u64 = 18;
-const PERIODIC_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
+pub(crate) const PERIODIC_CHECK_INTERVAL_SECS: u64 = 60 * 60;
 const SETTINGS_PAGE_ABOUT: usize = 7;
 
 const UPDATE_TOAST_AUMID: &str = "rune.nanodock.updater";
 const UPDATE_TOAST_TAG: &str = "nanodock-update-available";
+const UPDATE_DONE_TOAST_TAG: &str = "nanodock-update-completed";
 const UPDATE_TOAST_ID_BASE: u32 = 0x5200_0001;
 
 static NEXT_UPDATE_TOAST_ID: AtomicU32 = AtomicU32::new(UPDATE_TOAST_ID_BASE);
 static UPDATER_STATE: OnceLock<Mutex<UpdaterCoordinator>> = OnceLock::new();
 static TOAST_CONTROLLER_SLOT: OnceLock<Mutex<Option<Arc<Mutex<ToastBannerController>>>>> =
     OnceLock::new();
+static RUNTIME_SLOT: OnceLock<Mutex<Option<Weak<ShellRuntime>>>> = OnceLock::new();
+static NANODOCK_ICON_CACHE: OnceLock<RgbaImage> = OnceLock::new();
 static BACKGROUND_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Returns the cached procedural NanoDock brand icon (`96×96` straight RGBA) for updater toasts.
+pub(crate) fn nanodock_app_icon_rgba() -> Option<RgbaImage> {
+    Some(
+        NANODOCK_ICON_CACHE
+            .get_or_init(nanodock_brand_icon_rgba)
+            .clone(),
+    )
+}
 
 #[derive(Default)]
 struct UpdaterCoordinator {
     status: UpdateStatus,
     reminded_version: Option<String>,
+    auto_install_attempted_version: Option<String>,
     active_toast_id: Option<u32>,
+    completed_toast_id: Option<u32>,
 }
 
 fn coordinator() -> &'static Mutex<UpdaterCoordinator> {
@@ -42,6 +60,24 @@ fn coordinator() -> &'static Mutex<UpdaterCoordinator> {
 
 fn toast_slot() -> &'static Mutex<Option<Arc<Mutex<ToastBannerController>>>> {
     TOAST_CONTROLLER_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn runtime_slot() -> &'static Mutex<Option<Weak<ShellRuntime>>> {
+    RUNTIME_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn store_runtime_weak(runtime: &Arc<ShellRuntime>) {
+    if let Ok(mut slot) = runtime_slot().lock() {
+        *slot = Some(Arc::downgrade(runtime));
+    }
+}
+
+fn upgrade_runtime() -> Option<Arc<ShellRuntime>> {
+    runtime_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade)
 }
 
 fn allocate_update_toast_id() -> u32 {
@@ -76,13 +112,14 @@ fn ui_status_snapshot(locale: UiLocale) -> (String, bool, bool) {
     (summary, has_available, is_error)
 }
 
-/// Starts the delayed background update checker thread (idempotent, skipped in headless mode).
+/// Starts the background update checker thread (hourly polling, idempotent, skipped in headless).
 pub fn start_background_updater(
     runtime: &Arc<ShellRuntime>,
     toast_controller: Option<Arc<Mutex<ToastBannerController>>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     register_runtime_hooks();
+    store_runtime_weak(runtime);
     if let Ok(mut slot) = toast_slot().lock() {
         *slot = toast_controller;
     }
@@ -97,7 +134,14 @@ pub fn start_background_updater(
     let _ = std::thread::Builder::new()
         .name("nanodock-updater".into())
         .spawn(move || {
-            if sleep_interruptible(&stop_flag, Duration::from_secs(STARTUP_CHECK_DELAY_SECS)) {
+            if sleep_interruptible(&stop_flag, Duration::from_secs(POST_UPDATE_NOTICE_DELAY_SECS)) {
+                return;
+            }
+            check_and_notify_post_update(&rt);
+
+            let remaining_startup = STARTUP_CHECK_DELAY_SECS
+                .saturating_sub(POST_UPDATE_NOTICE_DELAY_SECS);
+            if sleep_interruptible(&stop_flag, Duration::from_secs(remaining_startup)) {
                 return;
             }
             loop {
@@ -141,6 +185,16 @@ fn is_auto_check_enabled(runtime: &ShellRuntime) -> bool {
         .auto_check_updates
 }
 
+fn is_auto_install_enabled(runtime: &ShellRuntime) -> bool {
+    runtime
+        .settings_store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settings()
+        .preferences
+        .auto_install_updates
+}
+
 fn skipped_version(runtime: &ShellRuntime) -> String {
     runtime
         .settings_store
@@ -154,9 +208,146 @@ fn skipped_version(runtime: &ShellRuntime) -> String {
         .to_owned()
 }
 
+/// Persists `"下次自动更新，不再提醒"` (`auto_install_updates`) and refreshes Settings UI.
+pub(crate) fn set_auto_install_updates(
+    runtime: &ShellRuntime,
+    enabled: bool,
+) -> Result<(), String> {
+    let changed = {
+        let mut store = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = store.settings().clone();
+        if cfg.preferences.auto_install_updates == enabled {
+            false
+        } else {
+            cfg.preferences.auto_install_updates = enabled;
+            if runtime.is_headless {
+                *store.settings_mut() = cfg.normalized();
+            } else {
+                store.update(cfg).map_err(|e| e.to_string())?;
+            }
+            true
+        }
+    };
+    if changed {
+        if !runtime.is_headless {
+            runtime.record_self_settings_write();
+        }
+        runtime.refresh_settings_window();
+    }
+    Ok(())
+}
+
+fn record_pending_update_version(runtime: &ShellRuntime, target_version: &str) {
+    let clean = target_version.trim().trim_start_matches('v').to_owned();
+    if clean.is_empty() {
+        return;
+    }
+    let updated = {
+        let mut store = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = store.settings().clone();
+        cfg.preferences.pending_update_version = clean;
+        cfg.preferences.last_seen_version = CURRENT_VERSION.to_owned();
+        if runtime.is_headless {
+            *store.settings_mut() = cfg.normalized();
+            true
+        } else {
+            store.update(cfg).is_ok()
+        }
+    };
+    if updated && !runtime.is_headless {
+        runtime.record_self_settings_write();
+    }
+}
+
+/// Evaluates whether a newly started NanoDock instance just completed an update.
+///
+/// Returns `(should_notify_completed, should_persist_version_state)`:
+/// - Fresh install (`last_seen` empty and `pending_target` empty): silently records `current`
+///   without showing a false "updated" toast.
+/// - Matching `pending_target` (`current >= pending_target`) or upgraded `last_seen`
+///   (`current > last_seen`): emits `"NanoDock已更新至 v{current}"` toast and persists clean state.
+pub(crate) fn evaluate_post_update_notice(
+    current: &str,
+    last_seen: &str,
+    pending_target: &str,
+) -> (bool, bool) {
+    let Some(cur) = SemVer::parse(current) else {
+        return (false, false);
+    };
+    let clean_cur = cur.to_string();
+    let clean_last = last_seen.trim().trim_start_matches('v');
+    let clean_pending = pending_target.trim().trim_start_matches('v');
+
+    if let Some(pending) = SemVer::parse(clean_pending)
+        && cur >= pending
+    {
+        return (true, true);
+    }
+    if let Some(prev) = SemVer::parse(clean_last) {
+        if cur.is_newer_than(&prev) {
+            return (true, true);
+        }
+        let needs_persist = !clean_cur.eq_ignore_ascii_case(clean_last);
+        return (false, needs_persist);
+    }
+    // Fresh install or legacy settings without `last_seen_version`: record current silently.
+    (false, clean_last.is_empty())
+}
+
+fn check_and_notify_post_update(runtime: &ShellRuntime) {
+    let (last_seen, pending_target) = {
+        let store = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prefs = &store.settings().preferences;
+        (
+            prefs.last_seen_version.clone(),
+            prefs.pending_update_version.clone(),
+        )
+    };
+
+    let (should_notify, should_persist) =
+        evaluate_post_update_notice(CURRENT_VERSION, &last_seen, &pending_target);
+
+    if should_persist {
+        let saved = {
+            let mut store = runtime
+                .settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut cfg = store.settings().clone();
+            cfg.preferences.last_seen_version = CURRENT_VERSION.to_owned();
+            if should_notify {
+                cfg.preferences.pending_update_version.clear();
+            }
+            if runtime.is_headless {
+                *store.settings_mut() = cfg.normalized();
+                true
+            } else {
+                store.update(cfg).is_ok()
+            }
+        };
+        if saved && !runtime.is_headless {
+            runtime.record_self_settings_write();
+        }
+    }
+
+    if should_notify {
+        show_update_completed_toast(runtime, CURRENT_VERSION);
+    }
+}
+
 /// Triggers an immediate manual update check from Settings → About.
 pub fn check_for_updates_manual(runtime: &Arc<ShellRuntime>) {
     register_runtime_hooks();
+    store_runtime_weak(runtime);
     {
         let guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if guard.status.is_busy() {
@@ -172,6 +363,7 @@ pub fn check_for_updates_manual(runtime: &Arc<ShellRuntime>) {
 }
 
 fn set_status_and_refresh(runtime: &ShellRuntime, status: UpdateStatus) {
+    sync_update_prompt_status(runtime, &status);
     {
         let mut guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         guard.status = status;
@@ -196,7 +388,26 @@ pub(crate) fn should_notify_for_version(
     !already_reminded.is_some_and(|r| r.eq_ignore_ascii_case(clean))
 }
 
-fn run_check(runtime: &ShellRuntime, manual: bool) {
+pub(crate) fn should_auto_install_version(
+    available_version: &str,
+    skipped_ver: &str,
+    auto_install_enabled: bool,
+    has_verified_package: bool,
+    already_attempted: Option<&str>,
+    is_manual: bool,
+) -> bool {
+    if is_manual || !auto_install_enabled || !has_verified_package {
+        return false;
+    }
+    let clean = available_version.trim().trim_start_matches('v');
+    let skipped = skipped_ver.trim().trim_start_matches('v');
+    if !skipped.is_empty() && clean.eq_ignore_ascii_case(skipped) {
+        return false;
+    }
+    !already_attempted.is_some_and(|r| r.eq_ignore_ascii_case(clean))
+}
+
+fn run_check(runtime: &Arc<ShellRuntime>, manual: bool) {
     let previous_available = {
         let mut guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if guard.status.is_busy() {
@@ -240,10 +451,23 @@ fn run_check(runtime: &ShellRuntime, manual: bool) {
                 let mode = detect_install_mode();
                 let available = AvailableUpdate::from_manifest(manifest, mode);
                 let skipped = skipped_version(runtime);
+                let auto_install_pref = is_auto_install_enabled(runtime);
+                let mut should_auto_install = false;
                 let mut should_toast = false;
                 {
                     let mut guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-                    if should_notify_for_version(
+                    if should_auto_install_version(
+                        &available.version,
+                        &skipped,
+                        auto_install_pref,
+                        available.has_verified_package(),
+                        guard.auto_install_attempted_version.as_deref(),
+                        manual,
+                    ) {
+                        guard.auto_install_attempted_version = Some(available.version.clone());
+                        guard.reminded_version = Some(available.version.clone());
+                        should_auto_install = true;
+                    } else if should_notify_for_version(
                         &available.version,
                         &skipped,
                         guard.reminded_version.as_deref(),
@@ -266,7 +490,11 @@ fn run_check(runtime: &ShellRuntime, manual: bool) {
                     }
                 }
                 runtime.refresh_settings_window();
-                if should_toast {
+                if should_auto_install {
+                    if let Err(err) = download_and_install_update(runtime) {
+                        shell_win32::log_warn(format!("silent auto-update failed: {err}"));
+                    }
+                } else if should_toast {
                     show_update_reminder_toast(runtime, &available);
                 }
             } else {
@@ -295,6 +523,7 @@ fn run_check(runtime: &ShellRuntime, manual: bool) {
 
 /// Downloads the verified update package for the currently available version and launches it.
 pub fn download_and_install_update(runtime: &Arc<ShellRuntime>) -> Result<(), String> {
+    store_runtime_weak(runtime);
     let available = {
         let mut guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if guard.status.is_busy() {
@@ -315,6 +544,13 @@ pub fn download_and_install_update(runtime: &Arc<ShellRuntime>) -> Result<(), St
         };
         avail
     };
+    sync_update_prompt_status(
+        runtime,
+        &UpdateStatus::Downloading {
+            update: available.clone(),
+            percent: 0,
+        },
+    );
     runtime.refresh_settings_window();
 
     let rt = Arc::clone(runtime);
@@ -379,6 +615,10 @@ pub fn download_and_install_update(runtime: &Arc<ShellRuntime>) -> Result<(), St
                 },
             );
 
+            // Persist the pending target version right before spawning the installer so the
+            // restarted new version displays the "NanoDock已更新至 vX.Y.Z" completion toast.
+            record_pending_update_version(&rt, &available.version);
+
             match spawn_verified_update(&available, &staged_path) {
                 Ok(()) => {
                     set_status_and_refresh(
@@ -428,9 +668,15 @@ pub fn skip_available_version(runtime: &ShellRuntime) -> Result<(), String> {
             .unwrap_or_else(|e| e.into_inner());
         let mut cfg = store.settings().clone();
         cfg.preferences.skipped_update_version = version;
-        store.update(cfg).map_err(|e| e.to_string())?;
+        if runtime.is_headless {
+            *store.settings_mut() = cfg.normalized();
+        } else {
+            store.update(cfg).map_err(|e| e.to_string())?;
+        }
     }
-    runtime.record_self_settings_write();
+    if !runtime.is_headless {
+        runtime.record_self_settings_write();
+    }
     runtime.refresh_settings_window();
     Ok(())
 }
@@ -449,43 +695,59 @@ pub fn open_release_page() {
     let _ = shell_win32::open_settings_uri(&url);
 }
 
-/// Intercepts clicks on NanoDock update reminder Toast Banners and opens Settings → About.
+/// Intercepts clicks on NanoDock updater Toast Banners:
+/// - Clicking an update-available card opens the centered release-notes dialog (`update_prompt`).
+/// - Clicking an update-completed card dismisses it cleanly.
 pub fn try_handle_update_toast_click(id: u32, runtime: &ShellRuntime) -> bool {
-    let matched = {
+    let (matched_available, matched_completed, avail, status) = {
         let mut guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if guard.active_toast_id == Some(id) {
             guard.active_toast_id = None;
-            true
+            (
+                true,
+                false,
+                guard.status.available_update().cloned(),
+                guard.status.clone(),
+            )
+        } else if guard.completed_toast_id == Some(id) {
+            guard.completed_toast_id = None;
+            (false, true, None, guard.status.clone())
         } else {
-            false
+            (false, false, None, UpdateStatus::Idle)
         }
     };
-    if matched {
+
+    if matched_available {
+        if let (Some(rt), Some(update)) = (upgrade_runtime(), avail)
+            && open_update_prompt(&rt, &update, &status)
+        {
+            return true;
+        }
         runtime.open_settings_page(SETTINGS_PAGE_ABOUT);
+        return true;
     }
-    matched
+    matched_completed
 }
 
-fn show_update_reminder_toast(runtime: &ShellRuntime, update: &AvailableUpdate) {
-    if runtime.is_headless {
-        return;
-    }
+fn dispatch_updater_toast(
+    runtime: &ShellRuntime,
+    id: u32,
+    tag: &str,
+    title: String,
+    body: String,
+    lifetime_secs: f32,
+) {
     let locale = runtime.locale();
-    let (title, body) = build_update_toast_copy(locale, &update.tag);
-    let id = allocate_update_toast_id();
-    {
-        let mut guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        guard.active_toast_id = Some(id);
-    }
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
     let input = ToastBannerInput::new(id, UPDATE_TOAST_AUMID, "NanoDock", title, body)
-        .with_tag(UPDATE_TOAST_TAG)
+        .with_tag(tag)
         .with_arrival_time(now_unix)
-        .with_lifetime_secs(8.0);
+        .with_icon_rgba(nanodock_app_icon_rgba())
+        .with_lifetime_secs(lifetime_secs);
 
     let policy = ToastPresentationPolicy {
         is_dnd_enabled: runtime.is_do_not_disturb(),
@@ -516,23 +778,72 @@ fn show_update_reminder_toast(runtime: &ShellRuntime, update: &AvailableUpdate) 
     }
 }
 
+fn show_update_reminder_toast(runtime: &ShellRuntime, update: &AvailableUpdate) {
+    if runtime.is_headless {
+        return;
+    }
+    let (title, body) = build_update_toast_copy(runtime.locale(), &update.tag);
+    let id = allocate_update_toast_id();
+    {
+        let mut guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_toast_id = Some(id);
+    }
+    dispatch_updater_toast(runtime, id, UPDATE_TOAST_TAG, title, body, 8.0);
+}
+
+fn show_update_completed_toast(runtime: &ShellRuntime, version: &str) {
+    if runtime.is_headless {
+        return;
+    }
+    let (title, body) = build_update_completed_toast_copy(runtime.locale(), version);
+    let id = allocate_update_toast_id();
+    {
+        let mut guard = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        guard.completed_toast_id = Some(id);
+    }
+    dispatch_updater_toast(runtime, id, UPDATE_DONE_TOAST_TAG, title, body, 6.0);
+}
+
 pub(crate) fn build_update_toast_copy(locale: UiLocale, tag: &str) -> (String, String) {
     match locale {
         UiLocale::ZhCn => (
             format!("发现 NanoDock 新版本 {tag}"),
-            "点击打开设置查看更新详情并自动安装".into(),
+            "点击查看版本更新公告并选择立即更新".into(),
         ),
         UiLocale::ZhTw => (
             format!("發現 NanoDock 新版本 {tag}"),
-            "點擊開啟設定檢視更新詳情並自動安裝".into(),
+            "點擊檢視版本更新公告並選擇立即更新".into(),
         ),
         UiLocale::ZhHk => (
             format!("發現 NanoDock 新版本 {tag}"),
-            "點擊開啟設定查看更新詳情並自動安裝".into(),
+            "點擊查看版本更新公告並選擇立即更新".into(),
         ),
         UiLocale::EnUs => (
             format!("NanoDock {tag} is available"),
-            "Click to open Settings to review and install the update".into(),
+            "Click to view release notes and update now".into(),
+        ),
+    }
+}
+
+pub(crate) fn build_update_completed_toast_copy(locale: UiLocale, version: &str) -> (String, String) {
+    let clean = version.trim().trim_start_matches('v');
+    let tag = format!("v{clean}");
+    match locale {
+        UiLocale::ZhCn => (
+            format!("NanoDock已更新至{tag}"),
+            "更新已完成，当前已运行最新版本".into(),
+        ),
+        UiLocale::ZhTw => (
+            format!("NanoDock已更新至{tag}"),
+            "更新已完成，目前已執行最新版本".into(),
+        ),
+        UiLocale::ZhHk => (
+            format!("NanoDock已更新至{tag}"),
+            "更新已完成，現正執行最新版本".into(),
+        ),
+        UiLocale::EnUs => (
+            format!("NanoDock updated to {tag}"),
+            "Update complete. You are now running the latest version.".into(),
         ),
     }
 }

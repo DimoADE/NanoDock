@@ -10,6 +10,7 @@ use shell_ui::{
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_VIEWPORT, ID3D11BlendState,
     ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11RasterizerState, ID3D11RenderTargetView,
@@ -42,6 +43,30 @@ use super::overlay_shaders::{
     create_raster_state, create_sampler,
 };
 use super::overlay_wnd::ensure_sidebar_window_class;
+
+pub(super) struct StageContextLockGuard(Option<ID3D10Multithread>);
+
+impl StageContextLockGuard {
+    pub(super) fn enter(context: &ID3D11DeviceContext) -> Self {
+        let mt = context.cast::<ID3D10Multithread>().ok();
+        if let Some(ref m) = mt {
+            unsafe {
+                m.Enter();
+            }
+        }
+        Self(mt)
+    }
+}
+
+impl Drop for StageContextLockGuard {
+    fn drop(&mut self) {
+        if let Some(ref m) = self.0 {
+            unsafe {
+                m.Leave();
+            }
+        }
+    }
+}
 
 pub(super) const MAX_BADGE_INSTANCES_PER_DRAW: usize = 32;
 
@@ -399,6 +424,7 @@ pub(super) fn prepare_swap_geometry(
         *cur_origin = origin_phys;
     }
     if size_changed {
+        let _ctx_guard = StageContextLockGuard::enter(&gpu.context);
         unsafe {
             gpu.context.OMSetRenderTargets(None, None);
             *rtv_slot = None;
@@ -464,6 +490,7 @@ pub(super) fn draw_stage_scene(
         MaxDepth: 1.0,
     };
     let clear = [0.0f32, 0.0, 0.0, 0.0];
+    let _ctx_guard = StageContextLockGuard::enter(&gpu.context);
     unsafe {
         let ctx = &gpu.context;
         ctx.ClearRenderTargetView(rtv, &clear);

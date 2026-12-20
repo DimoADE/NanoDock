@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rune::{AppHandle, Pixels, WindowHandle};
-use shell_files::archive::is_supported_archive;
+use shell_files::archive::{clear_archive_index_cache, is_supported_archive};
 use shell_files::{
     BrowseLocation, FilesEngine, FilterSpec, KnownFolderInfo, StaShellWorker, VolumeInfo,
 };
@@ -189,12 +189,12 @@ impl FilesWindowController {
             match FilesEngine::new(Some(wake_cb)) {
                 Ok(mut engine) => {
                 if let Some(rt) = self.runtime.upgrade() {
-                        let adapter = crate::search_window::NanoFilesSearchAdapter::new(
-                        Arc::clone(&rt.search_engine),
-                            Arc::clone(&rt.search_accelerate_files),
-                        );
-                        engine.set_index_search_provider(Some(Arc::new(adapter)));
-                    }
+                    let adapter = crate::search_window::NanoFilesSearchAdapter::new(
+                        rt.search_engine_slot(),
+                        rt.search_accelerate_files_flag(),
+                    );
+                    engine.set_index_search_provider(Some(Arc::new(adapter)));
+                }
                     engine.refresh_volumes();
                     self.sta_shell = Some(engine.sta_worker());
                     self.engine = Some(engine);
@@ -401,20 +401,49 @@ impl FilesWindowController {
         self.pending_open = None;
         self.last_shell_open = None;
         self.pending_select_path = None;
+        self.quick_look_request_id = 0;
         self.quick_look_path = None;
         self.inline_preview_request_id = 0;
         self.inline_preview_path = None;
         self.context_menu_target = None;
         self.thumb_pixels.clear();
+        clear_archive_index_cache();
         for pane in &mut self.panes {
             for tab in &mut pane.tabs {
                 tab.raw_entries = Vec::new();
+                tab.expanded_dirs.clear();
                 tab.expanded_children.clear();
+                tab.selected_paths.clear();
+                tab.last_anchor_index = None;
                 // A new engine restarts both generation counters at one.
                 tab.generation = 0;
                 tab.search_generation = 0;
             }
         }
+        self.handle.update_if(|state, _| {
+            for tab in &mut state.primary_pane.tabs {
+                tab.entries = Vec::new();
+                tab.selected_ids.clear();
+                tab.focused_index = None;
+                tab.column_levels = Vec::new();
+                tab.column_preview = None;
+                tab.pending_reveal = None;
+                tab.loading = false;
+            }
+            state.shelf_items.clear();
+            state.quick_look = shell_ui::files::FilesQuickLookState::default();
+            state.inline_preview = None;
+            state.recent_files.clear();
+            state.transfers.clear();
+            state.dismiss_popups();
+            state.context_menu = shell_ui::files::FilesContextMenuState::default();
+            state.dialog = shell_ui::files::FilesDialogState::None;
+            state.marquee = None;
+            state.marquee_base_ids.clear();
+            state.internal_drag = None;
+            state.outbound_drag_paths.clear();
+            false
+        });
         self.event_drain_scheduled = Arc::new(AtomicBool::new(false));
         self.thumb_drain_scheduled = Arc::new(AtomicBool::new(false));
         if let Some(mut engine) = self.engine.take() {

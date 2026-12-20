@@ -98,37 +98,40 @@ pub(crate) fn hidden_widget_surface_rect_px(origin_px: (i32, i32)) -> RectPx {
     RectPx::new(origin_px.0, origin_px.1, origin_px.0 + 2, origin_px.1 + 2)
 }
 
-/// Synchronizes the wallpaper-only Liquid Glass [`BackdropCapture`] for a desktop widgets surface.
-///
-/// Because `desktop_widgets` sits at desktop Z-order right above `Progman`/`WorkerW` (behind all
-/// normal windows), `allow_screenshots = true` resolves strictly to the desktop wallpaper without
-/// capturing user app windows or setting `WDA_EXCLUDEFROMCAPTURE`.
-pub(super) fn sync_widget_backdrop_capture(
-    state: &DesktopWidgetsState,
-    surf: &shell_compositor::DesktopWidgetsSurfaceController,
+/// Blur halo padding (in DIP, scaled by DPI) around the visible liquid-glass card union so
+/// dual-filter Kawase blur taps and bezel refraction rays stay strictly inside the cropped
+/// backdrop texture with zero edge darkening.
+const WIDGET_BACKDROP_HALO_PAD_DIP: f32 = 64.0;
+/// When the padded card union exceeds 80% of the monitor window area, fall back to capturing
+/// the full window viewport so marginal savings don't pay extra crop churn during card drags.
+const WIDGET_BACKDROP_FULLSCREEN_FALLBACK_RATIO: f64 = 0.80;
+
+/// Cropped wallpaper capture geometry for a desktop widgets window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WidgetBackdropCropPlan {
+    /// Screen-space `(left, top)` of the captured sub-rectangle.
+    pub capture_pos_px: (i32, i32),
+    /// Physical `(width, height)` of the captured sub-rectangle.
+    pub capture_size_px: (i32, i32),
+    /// Window-relative `[origin_x, origin_y]` in physical pixels (`capture_pos_px - win_rect.tl`).
+    pub lens_origin_px: [i32; 2],
+    /// Tight card union `[left, top, right, bottom]` in screen pixels (clamped to `win_rect`).
+    pub lens_probe_px: [i32; 4],
+}
+
+/// Computes the cropped wallpaper capture sub-rectangle covering all visible liquid-glass widget
+/// cards plus blur-halo padding, clamped to `win_rect`, naturally falling back to the full window
+/// when the padded footprint exceeds 80% of the monitor surface.
+pub(crate) fn plan_widget_backdrop_crop(
+    win_rect: RectPx,
     backdrop_specs_dip: &[([f32; 4], f32, bool)],
     dpi_scale: f32,
-    capture_slot: &std::sync::Arc<
-        std::sync::Mutex<
-            Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>,
-        >,
-    >,
-) {
-    let Ok(mut guard) = capture_slot.try_lock() else {
-        return;
-    };
-    let Some(capture) = guard.as_mut() else {
-        return;
-    };
-    let want_liquid = surf.is_visible()
-        && !state.reduce_transparency
-        && !state.frosted
-        && state.card_style.is_liquid_glass()
-        && backdrop_specs_dip.iter().any(|(_, _, skip)| !*skip);
-    let Some(win_rect) = surf.last_rect_px().filter(|_| want_liquid && surf.hwnd() != 0) else {
-        capture.stop();
-        return;
-    };
+) -> Option<WidgetBackdropCropPlan> {
+    let win_w = win_rect.width();
+    let win_h = win_rect.height();
+    if win_w <= 0 || win_h <= 0 {
+        return None;
+    }
     let scale = dpi_scale.max(0.5);
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
@@ -147,31 +150,93 @@ pub(super) fn sync_widget_backdrop_capture(
         max_x = max_x.max(ri);
         max_y = max_y.max(b);
     }
-    let lens = (min_x < max_x && min_y < max_y).then_some([min_x, min_y, max_x, max_y]);
-    let Some([l, t, r, b]) = lens else {
-        // No active liquid-glass card: stop capture entirely (0 backdrop thread / 0 VRAM).
+    if min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+    let cl = min_x.max(win_rect.left);
+    let ct = min_y.max(win_rect.top);
+    let cr = max_x.min(win_rect.right);
+    let cb = max_y.min(win_rect.bottom);
+    if cr <= cl || cb <= ct {
+        return None;
+    }
+
+    let pad_px = (WIDGET_BACKDROP_HALO_PAD_DIP * scale).ceil().max(64.0) as i32;
+    let crop_l = cl.saturating_sub(pad_px).max(win_rect.left);
+    let crop_t = ct.saturating_sub(pad_px).max(win_rect.top);
+    let crop_r = cr.saturating_add(pad_px).min(win_rect.right);
+    let crop_b = cb.saturating_add(pad_px).min(win_rect.bottom);
+    let crop_w = crop_r - crop_l;
+    let crop_h = crop_b - crop_t;
+    let crop_area = (crop_w as f64) * (crop_h as f64);
+    let win_area = (win_w as f64) * (win_h as f64);
+
+    if crop_area > win_area * WIDGET_BACKDROP_FULLSCREEN_FALLBACK_RATIO {
+        Some(WidgetBackdropCropPlan {
+            capture_pos_px: (win_rect.left, win_rect.top),
+            capture_size_px: (win_w, win_h),
+            lens_origin_px: [0, 0],
+            lens_probe_px: [cl, ct, cr, cb],
+        })
+    } else {
+        Some(WidgetBackdropCropPlan {
+            capture_pos_px: (crop_l, crop_t),
+            capture_size_px: (crop_w, crop_h),
+            lens_origin_px: [crop_l - win_rect.left, crop_t - win_rect.top],
+            lens_probe_px: [cl, ct, cr, cb],
+        })
+    }
+}
+
+/// Synchronizes the wallpaper-only Liquid Glass [`BackdropCapture`] for a desktop widgets surface.
+///
+/// Crops the capture to the union bounding box of visible liquid-glass cards + blur halo padding
+/// (registered with `macos_optical::set_hwnd_lens_subrect_px` for exact UV alignment), falling
+/// back to full-window capture only when cards span >80% of the monitor surface.
+pub(super) fn sync_widget_backdrop_capture(
+    state: &DesktopWidgetsState,
+    surf: &shell_compositor::DesktopWidgetsSurfaceController,
+    backdrop_specs_dip: &[([f32; 4], f32, bool)],
+    dpi_scale: f32,
+    capture_slot: &std::sync::Arc<
+        std::sync::Mutex<
+            Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>,
+        >,
+    >,
+) {
+    let Ok(mut guard) = capture_slot.try_lock() else {
+        return;
+    };
+    let Some(capture) = guard.as_mut() else {
+        return;
+    };
+    let hwnd = surf.hwnd();
+    let want_liquid = surf.is_visible()
+        && !state.reduce_transparency
+        && !state.frosted
+        && state.card_style.is_liquid_glass()
+        && backdrop_specs_dip.iter().any(|(_, _, skip)| !*skip);
+    let Some(plan) = surf
+        .last_rect_px()
+        .filter(|_| want_liquid && hwnd != 0)
+        .and_then(|win_rect| plan_widget_backdrop_crop(win_rect, backdrop_specs_dip, dpi_scale))
+    else {
+        macos_optical::set_hwnd_lens_subrect_px(hwnd, None);
         capture.stop();
         return;
     };
-    // Keep `pos` and `size` aligned 1:1 with the full desktop widgets window viewport so
-    // `OpticalCompositor` samples `lens_surface` at exact window pixel coordinates, while
-    // passing the tight card union `[cl, ct, cr, cb]` as the optical lens probe rect.
-    // Respect `state.allow_screenshots` so live wallpaper engines (e.g. Wallpaper Engine)
-    // refract cleanly via monitor capture when screenshot exclusion is enabled, and static
-    // wallpapers refract without `WDA_EXCLUDEFROMCAPTURE` when screenshots are allowed.
-    let cl = l.max(win_rect.left);
-    let ct = t.max(win_rect.top);
-    let cr = r.min(win_rect.right);
-    let cb = b.min(win_rect.bottom);
-    if cr <= cl || cb <= ct {
-        capture.stop();
-        return;
-    }
+    macos_optical::set_hwnd_lens_subrect_px(
+        hwnd,
+        Some(macos_optical::LensSubrectPx {
+            origin_px: plan.lens_origin_px,
+            size_px: [plan.capture_size_px.0 as u32, plan.capture_size_px.1 as u32],
+        }),
+    );
     capture.sync_with_lens(
-        surf.hwnd(),
-        (win_rect.left, win_rect.top),
-        (win_rect.width(), win_rect.height()),
-        Some([cl, ct, cr, cb]),
+        hwnd,
+        plan.capture_pos_px,
+        plan.capture_size_px,
+        Some(plan.lens_probe_px),
         true,
         state.allow_screenshots,
     );
@@ -870,5 +935,60 @@ impl DesktopWidgetsController {
                 force_zorder_check,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod backdrop_crop_tests {
+    use super::*;
+
+    #[test]
+    fn widget_backdrop_crop_tightly_bounds_corner_cards_with_halo_padding() {
+        // 4K monitor at 2.0x DPI (`1920x1080` DIP = `3840x2160` px), offset on secondary display.
+        let win = RectPx::new(1920, 0, 1920 + 3840, 2160);
+        // Two cards clustered in the top-right (`x=1600..1860, y=40..420` DIP) + one skipped card.
+        let specs = [
+            ([1600.0, 40.0, 260.0, 160.0], 24.0, false),
+            ([1600.0, 220.0, 260.0, 200.0], 24.0, false),
+            ([20.0, 800.0, 300.0, 200.0], 24.0, true), // skipped (non-liquid-glass)
+        ];
+        let plan = plan_widget_backdrop_crop(win, &specs, 2.0)
+            .expect("visible liquid-glass cards must produce a crop plan");
+
+        // Tight card union in window px: x=3200..3720, y=80..840 -> screen x=5120..5640, y=80..840.
+        assert_eq!(plan.lens_probe_px, [1920 + 3200, 80, 1920 + 3720, 840]);
+        // Halo pad at 2.0x = 128 px, clamped to win_rect `[1920..5760, 0..2160]`.
+        // x: 3200-128 = 3072 .. min(3720+128, 3840) = 3840 -> width = 768.
+        // y: max(80-128, 0) = 0 .. 840+128 = 968 -> height = 968.
+        assert_eq!(plan.lens_origin_px, [3072, 0]);
+        assert_eq!(plan.capture_pos_px, (1920 + 3072, 0));
+        assert_eq!(plan.capture_size_px, (768, 968));
+        // Massive VRAM savings: 768*968 / (3840*2160) ~= 9% of full screen!
+        let area_ratio = (plan.capture_size_px.0 as f64 * plan.capture_size_px.1 as f64)
+            / (3840.0 * 2160.0);
+        assert!(area_ratio < 0.15, "expected >85% area savings, got ratio {area_ratio}");
+    }
+
+    #[test]
+    fn widget_backdrop_crop_falls_back_to_full_window_above_80_percent_coverage() {
+        let win = RectPx::new(0, 0, 1920, 1080);
+        // Two cards in opposite corners so union covers >80% of screen.
+        let specs = [
+            ([20.0, 20.0, 200.0, 200.0], 20.0, false),
+            ([1700.0, 860.0, 200.0, 200.0], 20.0, false),
+        ];
+        let plan = plan_widget_backdrop_crop(win, &specs, 1.0)
+            .expect("spanning cards must fall back cleanly to full window");
+        assert_eq!(plan.capture_pos_px, (0, 0));
+        assert_eq!(plan.capture_size_px, (1920, 1080));
+        assert_eq!(plan.lens_origin_px, [0, 0]);
+    }
+
+    #[test]
+    fn widget_backdrop_crop_returns_none_when_all_cards_skipped_or_offscreen() {
+        let win = RectPx::new(0, 0, 1920, 1080);
+        assert!(plan_widget_backdrop_crop(win, &[([10.0, 10.0, 100.0, 100.0], 16.0, true)], 1.0).is_none());
+        assert!(plan_widget_backdrop_crop(win, &[], 1.0).is_none());
+        assert!(plan_widget_backdrop_crop(win, &[([2500.0, 10.0, 100.0, 100.0], 16.0, false)], 1.0).is_none());
     }
 }

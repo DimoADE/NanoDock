@@ -7,6 +7,8 @@ use super::grid::{
     apply_wheel_to_scroll_axis, finish_scroll_drag_release, update_vertical_drag_scroll,
     update_vertical_edge_autoscroll,
 };
+pub(super) use super::reorder::{DragPlan, visual_slot_index};
+use super::reorder::{hit_drag_cell, update_icon_drag_plan};
 use super::state::{EDGE_FLIP_DWELL_SECS, LONG_PRESS_EDIT_SECS};
 use super::{AppsLauncherState, ClassicState, Edit, Tile, folder_name};
 
@@ -15,29 +17,6 @@ const SWIPE_FLICK_MIN_DIST_DIP: f32 = 18.0;
 const SWIPE_FLICK_MIN_VEL_DIP_S: f32 = 380.0;
 const SWIPE_RUBBER_LIMIT_DIP: f32 = 140.0;
 const EDGE_FLIP_ZONE_DIP: f32 = 36.0;
-
-/// Computes the visual slot index for `index` while dragging an item from `from` toward
-/// `preview_target`, letting neighboring icons smoothly glide out of the way in real time.
-#[inline]
-pub(super) fn visual_slot_index(
-    index: usize,
-    from: usize,
-    preview_target: Option<usize>,
-) -> usize {
-    let Some(target) = preview_target else {
-        return index;
-    };
-    if index == from || from == target {
-        return index;
-    }
-    if from < target && index > from && index <= target {
-        index - 1
-    } else if target < from && index >= target && index < from {
-        index + 1
-    } else {
-        index
-    }
-}
 
 pub(super) struct Gesture {
     pub index: usize,
@@ -51,6 +30,7 @@ pub(super) struct Gesture {
     pub last_move_at: f64,
     pub velocity: [f32; 2],
     pub preview_target: Option<usize>,
+    pub plan: DragPlan,
     pub long_press_at: Option<f64>,
     pub entered_edit: bool,
     pub(super) edge: isize,
@@ -413,63 +393,33 @@ pub(super) fn key(s: &mut AppsLauncherState, ev: &KeyEvent, size: (f32, f32), tx
     true
 }
 
-/// Returns the current merge-target slot index on the desktop grid while dragging an App tile
-/// over the center of another tile.
-pub(super) fn active_merge_target(
-    s: &AppsLauncherState,
-    c: &ClassicState,
-    size: (f32, f32),
-) -> Option<usize> {
+/// Returns the current locked merge-target tile index (original index in `c.tiles`) while
+/// dragging an App tile over the center of another icon or folder.
+pub(super) fn active_merge_target(s: &AppsLauncherState, c: &ClassicState) -> Option<usize> {
     if !s.allow_folders || c.folder.is_some() || !s.query.text.trim().is_empty() {
         return None;
     }
     let g = c.drag.as_ref().filter(|g| g.moving && !g.is_background)?;
-    if !matches!(c.tiles.get(g.index), Some(Tile::App(_))) {
-        return None;
-    }
-    let desktop = Grid::desktop(size, c, s.search_bottom);
-    let (to, center) = if s.scroll_mode {
-        desktop.hit_scroll(g.point, c.scroll.y, false)?
-    } else {
-        let (slot, center) = desktop.hit(g.point)?;
-        (slot + c.page * c.capacity(), center)
-    };
-    (center && to != g.index && to < c.tiles.len()).then_some(to)
+    g.plan.merge_target.filter(|&i| i < c.tiles.len() && i != g.index)
 }
 
-/// Computes the live insertion slot index for sibling make-way animations while dragging an icon.
-/// Returns `None` when hovering over a merge target center (so the target stays put for folder creation).
+/// Returns the current empty-hole slot index for live sibling make-way animations.
+/// Stays strictly frozen while `merge_target` is active so sibling icons never jump or flicker.
 pub(super) fn active_preview_target(
     s: &AppsLauncherState,
     c: &ClassicState,
-    size: (f32, f32),
     folder: bool,
 ) -> Option<usize> {
     if !s.query.text.trim().is_empty() || (c.folder.is_some() != folder) {
         return None;
     }
     let g = c.drag.as_ref().filter(|g| g.moving && !g.is_background)?;
-    if folder {
-        let members_len = c.folder_members()?.len();
-        if members_len == 0 {
-            return None;
-        }
-        let fl = Grid::folder_layout(size, c, members_len, s.search_bottom);
-        let (slot, _) = fl.grid.hit_scroll(g.point, c.folder_scroll.y, false)?;
-        Some(slot.min(members_len - 1))
+    let len = if folder {
+        c.folder_members()?.len()
     } else {
-        if active_merge_target(s, c, size).is_some() || c.tiles.is_empty() {
-            return None;
-        }
-        let desktop = Grid::desktop(size, c, s.search_bottom);
-        let to = if s.scroll_mode {
-            desktop.hit_scroll(g.point, c.scroll.y, false)?.0
-        } else {
-            let (slot, _) = desktop.hit(g.point)?;
-            slot + c.page * c.capacity()
-        };
-        Some(to.min(c.tiles.len() - 1))
-    }
+        c.tiles.len()
+    };
+    (len > 0).then(|| g.plan.reorder_slot.min(len - 1))
 }
 
 fn tile_origin_for_index(
@@ -566,6 +516,7 @@ fn drag_down(
             last_move_at: now,
             velocity: [0.0, 0.0],
             preview_target: None,
+            plan: DragPlan::new(index),
             long_press_at: can_long_press.then_some(now),
             entered_edit: false,
             edge: 0,
@@ -587,12 +538,68 @@ fn drag_down(
             last_move_at: now,
             velocity: [0.0, 0.0],
             preview_target: None,
+            plan: DragPlan::new(0),
             long_press_at: None,
             entered_edit: false,
             edge: 0,
             edge_enter_at: None,
         });
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_background_drag_move(
+    c: &mut ClassicState,
+    desktop: Grid,
+    folder_layout: Option<FolderLayout>,
+    point: [f32; 2],
+    len: usize,
+    start_scroll_y: f32,
+    drag_dx: f32,
+    drag_dy: f32,
+    scroll_mode: bool,
+    vertical_pages: bool,
+) -> (bool, Option<usize>) {
+    let mut scroll_live_only = false;
+    let mut notify_vis = None;
+    if let Some(fl) = folder_layout {
+        if fl.max_scroll_y(len) > 0.5 && fl.contains_panel(point) {
+            let (window_changed, _) = update_vertical_drag_scroll(
+                &mut c.folder_scroll,
+                fl.grid,
+                len,
+                start_scroll_y,
+                drag_dy,
+            );
+            if !window_changed {
+                scroll_live_only = true;
+            }
+        }
+    } else if scroll_mode {
+        let cell_h = desktop.cell().1;
+        let (window_changed, damped) =
+            update_vertical_drag_scroll(&mut c.scroll, desktop, len, start_scroll_y, drag_dy);
+        if !window_changed {
+            scroll_live_only = true;
+        }
+        if cell_h > 1.0 {
+            let vis = (damped.max(0.0) / cell_h).floor() as usize * c.columns;
+            if vis != c.last_visible_reported {
+                c.last_visible_reported = vis;
+                notify_vis = Some(vis);
+            }
+        }
+    } else {
+        let last_page = len.saturating_sub(1) / c.capacity();
+        let raw = if vertical_pages { drag_dy } else { drag_dx };
+        let overscrolling = (c.page == 0 && raw > 0.0) || (c.page >= last_page && raw < 0.0);
+        c.swipe_offset = if overscrolling {
+            rubber_band(raw, SWIPE_RUBBER_LIMIT_DIP)
+        } else {
+            raw
+        };
+    }
+    (scroll_live_only, notify_vis)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -608,24 +615,34 @@ fn drag_move(
     let scroll_mode = s.scroll_mode;
     let search_bottom = s.search_bottom;
     let vertical_pages = s.vertical_pages;
+    let allow_folders = s.allow_folders;
+    let reduce_motion = s.reduce_motion;
     let searching = !s.query.text.trim().is_empty();
     let mut entered_edit_now = false;
+    let inst_speed_dip_s;
     let mut notify_vis: Option<usize> = None;
     let mut scroll_live_only = false;
     {
         let Some(c) = &mut s.classic else { return };
         let in_folder = c.folder.is_some();
         let folder_layout = in_folder.then(|| Grid::folder_layout(size, c, len, search_bottom));
-        let last_page = len.saturating_sub(1) / c.capacity();
-        let current_page = c.page;
         let Some(g) = &mut c.drag else { return };
 
-        let dt = (now - g.last_move_at).clamp(0.002, 0.1) as f32;
-        let inst_vx = (point[0] - g.last_point[0]) / dt;
-        let inst_vy = (point[1] - g.last_point[1]) / dt;
+        let raw_dt = (now - g.last_move_at).max(0.0) as f32;
+        let dt = raw_dt.clamp(0.002, 0.1);
+        let step_dx = point[0] - g.last_point[0];
+        let step_dy = point[1] - g.last_point[1];
+        let inst_vx = step_dx / dt;
+        let inst_vy = step_dy / dt;
+        inst_speed_dip_s = if raw_dt > 0.001 {
+            step_dx.hypot(step_dy) / raw_dt
+        } else {
+            inst_vx.hypot(inst_vy)
+        };
+        let blend = 1.0 - (-dt / 0.024).exp();
         g.velocity = [
-            g.velocity[0] * 0.45 + inst_vx * 0.55,
-            g.velocity[1] * 0.45 + inst_vy * 0.55,
+            g.velocity[0] + (inst_vx - g.velocity[0]) * blend,
+            g.velocity[1] + (inst_vy - g.velocity[1]) * blend,
         ];
         g.last_point = point;
         g.last_move_at = now;
@@ -651,48 +668,20 @@ fn drag_move(
 
         if !entered_edit_now && is_moving {
             if is_bg {
-                if let Some(fl) = folder_layout {
-                    if fl.max_scroll_y(len) > 0.5 && fl.contains_panel(point) {
-                        let (window_changed, _) = update_vertical_drag_scroll(
-                            &mut c.folder_scroll,
-                            fl.grid,
-                            len,
-                            start_scroll_y,
-                            drag_dy,
-                        );
-                        if !window_changed {
-                            scroll_live_only = true;
-                        }
-                    }
-                } else if scroll_mode {
-                    let cell_h = desktop.cell().1;
-                    let (window_changed, damped) = update_vertical_drag_scroll(
-                        &mut c.scroll,
-                        desktop,
-                        len,
-                        start_scroll_y,
-                        drag_dy,
-                    );
-                    if !window_changed {
-                        scroll_live_only = true;
-                    }
-                    if cell_h > 1.0 {
-                        let vis = (damped.max(0.0) / cell_h).floor() as usize * c.columns;
-                        if vis != c.last_visible_reported {
-                            c.last_visible_reported = vis;
-                            notify_vis = Some(vis);
-                        }
-                    }
-                } else {
-                    let raw = if vertical_pages { drag_dy } else { drag_dx };
-                    let overscrolling = (current_page == 0 && raw > 0.0)
-                        || (current_page >= last_page && raw < 0.0);
-                    c.swipe_offset = if overscrolling {
-                        rubber_band(raw, SWIPE_RUBBER_LIMIT_DIP)
-                    } else {
-                        raw
-                    };
-                }
+                let (live_only, vis) = update_background_drag_move(
+                    c,
+                    desktop,
+                    folder_layout,
+                    point,
+                    len,
+                    start_scroll_y,
+                    drag_dx,
+                    drag_dy,
+                    scroll_mode,
+                    vertical_pages,
+                );
+                scroll_live_only = live_only;
+                notify_vis = vis;
             } else if let Some(fl) = folder_layout {
                 if fl.max_scroll_y(len) > 0.5 && fl.contains_panel(point) {
                     update_vertical_edge_autoscroll(&mut c.folder_scroll, fl.grid, len, point[1], tx);
@@ -714,20 +703,35 @@ fn drag_move(
             }
         }
     }
+    let mut animate_icon_drag = false;
+    let mut dwell_wake_at = None;
     if entered_edit_now {
         s.editing = true;
-    } else if let Some(c) = &s.classic
-        && let Some(g) = c.drag.as_ref()
-        && g.moving
-        && !g.is_background
+    } else if !searching
+        && let Some(c) = &mut s.classic
     {
-        let in_folder = c.folder.is_some();
-        let next_preview = active_preview_target(s, c, size, in_folder);
-        if let Some(c) = &mut s.classic
-            && let Some(g) = &mut c.drag
-        {
-            g.preview_target = next_preview;
-        }
+        let (is_icon_drag, wake) = update_icon_drag_plan(
+            c,
+            desktop,
+            point,
+            size,
+            len,
+            scroll_mode,
+            search_bottom,
+            allow_folders,
+            inst_speed_dip_s,
+            now,
+        );
+        animate_icon_drag = is_icon_drag && !reduce_motion;
+        dwell_wake_at = wake;
+    }
+    if animate_icon_drag {
+        // Override Rune's default `Commit::Instant` on `Phase::Move` so sibling tiles glide
+        // smoothly on `SPRING_LAUNCHPAD_REORDER` while the lifted tile tracks 1:1 via `Anim::INSTANT`.
+        tx.animated();
+    }
+    if let Some(wake_at) = dwell_wake_at {
+        tx.wake_at(wake_at);
     }
     if scroll_live_only && !entered_edit_now {
         tx.live_only();
@@ -879,30 +883,31 @@ fn drag_up(
         };
         c.just_dropped_key = dropped_key;
         let desktop_len = c.tiles.len();
-        let (to, center) = if scroll_mode {
+        let extract_to = if scroll_mode {
             desktop
                 .hit_scroll(point, c.scroll.y, false)
-                .unwrap_or((desktop_len.saturating_sub(1), false))
+                .map_or(desktop_len.saturating_sub(1), |(slot, _)| slot)
         } else {
-            let (slot, center) = desktop.hit(point).unwrap_or((c.capacity() - 1, false));
-            (slot + c.page * c.capacity(), center)
+            desktop
+                .hit_cell(point)
+                .map_or(c.capacity() - 1, |h| h.slot)
+                + c.page * c.capacity()
         };
         if let Some(folder) = c.folder {
             let fl = Grid::folder_layout(size, c, len, search_bottom);
             if fl.contains_panel(point) {
-                if let Some((slot, _)) = fl.grid.hit_scroll(point, c.folder_scroll.y, false) {
-                    c.apply(Edit::MoveInFolder {
-                        folder,
-                        from: g.index,
-                        to: slot.min(len.saturating_sub(1)),
-                    });
-                }
+                let to = g.plan.reorder_slot.min(len.saturating_sub(1));
+                c.apply(Edit::MoveInFolder {
+                    folder,
+                    from: g.index,
+                    to,
+                });
             } else {
                 c.commit_title();
                 c.apply(Edit::Extract {
                     folder,
                     member: g.index,
-                    to,
+                    to: extract_to,
                 });
                 c.folder = None;
                 c.closing_folder = None;
@@ -911,19 +916,22 @@ fn drag_up(
                 c.sync_folder_live(reduce_motion);
                 closed_folder = true;
             }
-        } else if allow_folders
-            && center
-            && to < len
-            && to != g.index
-            && matches!(c.tiles.get(g.index), Some(Tile::App(_)))
-        {
-            c.apply(Edit::Merge {
-                from: g.index,
-                onto: to,
-                name: folder_name(locale).into(),
-            });
         } else {
-            c.apply(Edit::Move { from: g.index, to });
+            let hit = hit_drag_cell(c, desktop, None, scroll_mode, point);
+            let can_merge = allow_folders && matches!(c.tiles.get(g.index), Some(Tile::App(_)));
+            let merge_onto = g.plan.resolve_drop_merge(hit, g.index, desktop_len, can_merge, |i| {
+                matches!(c.tiles.get(i), Some(Tile::Folder { .. }))
+            });
+            if let Some(onto) = merge_onto {
+                c.apply(Edit::Merge {
+                    from: g.index,
+                    onto,
+                    name: folder_name(locale).into(),
+                });
+            } else {
+                let to = g.plan.reorder_slot.min(desktop_len.saturating_sub(1));
+                c.apply(Edit::Move { from: g.index, to });
+            }
         }
         c.page * c.capacity()
     };

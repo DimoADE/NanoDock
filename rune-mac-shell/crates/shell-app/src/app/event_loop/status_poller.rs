@@ -281,4 +281,5 @@ fn has_any_overlay_open(runtime: &ShellRuntime) -> bool {
         || std::sync::OnceLock::get(&runtime.widget_gallery).is_some_and(|w| w.is_visible())
         || std::sync::OnceLock::get(&runtime.add_apps_dialog).is_some_and(|w| w.is_visible())
         || std::sync::OnceLock::get(&runtime.onboarding_window).is_some_and(|w| w.is_visible())
+        || std::sync::OnceLock::get(&runtime.update_prompt_window).is_some_and(|w| w.is_visible())
 }

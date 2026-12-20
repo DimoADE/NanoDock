@@ -46,6 +46,7 @@ pub fn sample_uninstall_wizard_state(dark: bool, reduce_transparency: bool) -> N
         progress_pct: 100,
         scan_elapsed_ms: 16,
         show_protected_skipped: false,
+        committing: false,
         freed_mb: 0,
         items: vec![
             LeftoverItem {

@@ -174,16 +174,16 @@ impl ShellRuntime {
         match result {
             Ok(true) => {
                 if is_virtual_apps_launcher_id(app_id) {
-                    self.show_apps_launcher.store(false, Ordering::Release);
-                    if !self.is_headless
-                        && let Ok(mut store) = self.settings_store.lock()
-                        && let Err(err) = store.set_show_apps_launcher(false)
-                    {
+                    if let Err(err) = self.commit_settings(|cfg| {
+                        cfg.show_apps_launcher = false;
+                    }) {
                         eprintln!(
                             "[shell-app] ShellSettingsStore::set_show_apps_launcher(false) failed: {err}"
                         );
+                    } else {
+                        self.show_apps_launcher.store(false, Ordering::Release);
+                        self.refresh_settings_window();
                     }
-                    self.record_self_settings_write();
                 }
                 let updated_entries = {
                     let mut entries = self
@@ -443,17 +443,16 @@ impl ShellRuntime {
         self.show_apps_launcher.load(Ordering::Acquire)
     }
 
-    /// Toggles the virtual `rune:apps` pinned Dock icon, updates `PinStore` & `settings.json`,
-    /// and refreshes primary + secondary Docks immediately.
+    /// Toggles the virtual `rune:apps` pinned Dock icon, persists `settings.json` *before*
+    /// mutating runtime state, updates `PinStore`, and refreshes Docks immediately.
     pub fn set_show_apps_launcher(&self, enabled: bool) {
-        self.show_apps_launcher.store(enabled, Ordering::Release);
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_show_apps_launcher(enabled)
-        {
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.show_apps_launcher = enabled;
+        }) {
             eprintln!("[shell-app] ShellSettingsStore::set_show_apps_launcher failed: {err}");
+            return;
         }
-        self.record_self_settings_write();
+        self.show_apps_launcher.store(enabled, Ordering::Release);
         let locale = self.locale();
         let pin_changed = {
             let mut pins = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
@@ -464,5 +463,6 @@ impl ShellRuntime {
             self.rebuild_and_push_dock_items();
             self.request_tracker_refresh(true);
         }
+        self.refresh_settings_window();
     }
 }

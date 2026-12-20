@@ -107,6 +107,7 @@ pub struct AppsLauncherState {
     pub floating_tiles: Vec<Tile>,
     pub floating_edit: Option<EditHandler>,
     pub floating_folder: Option<usize>,
+    pub(crate) closing_floating_folder: Option<usize>,
     pub floating_folder_title: TextEdit,
     pub floating_page: usize,
     pub floating_swipe_offset: f32,
@@ -199,6 +200,7 @@ impl AppsLauncherState {
             floating_tiles: Vec::new(),
             floating_edit: None,
             floating_folder: None,
+            closing_floating_folder: None,
             floating_folder_title: TextEdit::new(""),
             floating_page: 0,
             floating_swipe_offset: 0.0,
@@ -671,79 +673,18 @@ impl AppsLauncherState {
         if let Some(classic) = &mut self.classic {
             classic.snap_settled();
         }
-        if self.expanded_category_group.is_some() {
+        if self.expanded_category_group.is_some() || self.floating_folder.is_some() {
             self.group_folder_anim.snap(1.0);
             self.closing_category_group = None;
+            self.closing_floating_folder = None;
         } else {
             self.group_folder_anim.snap(0.0);
             self.closing_category_group = None;
+            self.closing_floating_folder = None;
         }
         self.last_group_folder_poll_at = None;
         self.sync_group_folder_live();
         self.sync_scrollbar_visuals(true);
-    }
-
-    /// Opens a category folder in `Grouped` view with the exact Launchpad spring zoom animation
-    /// originating from `origin_offset` relative to the Start Menu card center.
-    pub fn open_category_group(&mut self, cat: AppsLauncherCategory, origin_offset: [f32; 2]) {
-        self.expanded_category_group = Some(cat);
-        self.closing_category_group = None;
-        self.group_folder_origin_offset = origin_offset;
-        self.last_group_folder_poll_at = None;
-        self.context_menu_app_id = None;
-        self.toolbar_menu_open = false;
-        self.power_menu_open = false;
-        self.group_folder_anim.snap(0.0);
-        self.group_folder_anim.retarget(1.0);
-        self.sync_group_folder_live();
-    }
-
-    /// Closes the expanded category folder in `Grouped` view with Launchpad reverse-zoom animation.
-    pub fn close_category_group(&mut self) {
-        if let Some(active) = self.expanded_category_group.take() {
-            self.closing_category_group = Some(active);
-            self.last_group_folder_poll_at = None;
-            self.group_folder_anim.retarget(0.0);
-            self.sync_group_folder_live();
-        }
-    }
-
-    /// Resets any open/closing category folder immediately without animation.
-    pub(crate) fn reset_group_folder_immediate(&mut self) {
-        self.expanded_category_group = None;
-        self.closing_category_group = None;
-        self.group_folder_origin_offset = [0.0, 0.0];
-        self.last_group_folder_poll_at = None;
-        self.group_folder_anim.snap(0.0);
-        self.sync_group_folder_live();
-    }
-
-    /// Synchronizes GPU `Live` handles for Start Menu grouped folder zoom/fade (identical curve to
-    /// Launchpad `ClassicState::sync_folder_live`).
-    #[inline]
-    pub(crate) fn sync_group_folder_live(&self) {
-        let progress = self.group_folder_anim.pos.clamp(0.0, 1.0);
-        let (scale, offset, grid_scale) = if self.reduce_motion {
-            (1.0, [0.0, 0.0], 1.0)
-        } else {
-            let inv = 1.0 - progress;
-            (
-                0.24 + 0.76 * progress,
-                [
-                    self.group_folder_origin_offset[0] * inv,
-                    self.group_folder_origin_offset[1] * inv,
-                ],
-                1.0 + 0.035 * progress,
-            )
-        };
-        let folder_alpha = (progress * 1.45).clamp(0.0, 1.0);
-        let grid_alpha = (1.0 - progress * 1.35).clamp(0.0, 1.0);
-        self.group_folder_live_opacity.snap(folder_alpha);
-        self.group_folder_live_scale.snap(scale);
-        self.group_folder_live_offset.snap(offset);
-        self.group_folder_backdrop_live_opacity.snap(progress);
-        self.group_grid_live_opacity.snap(grid_alpha);
-        self.group_grid_live_scale.snap(grid_scale);
     }
 
     pub(crate) fn dispatch_query_or_category_change(&mut self) {

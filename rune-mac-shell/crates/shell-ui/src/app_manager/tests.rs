@@ -110,17 +110,33 @@ fn wizard_protected_items_collapsed_by_default_and_quarantine_commit_works() {
     }
 
     state.commit_wizard_quarantine();
-    assert_eq!(state.quarantine.len(), initial_q_len + 1);
+    // P1-02: UI must NOT fabricate quarantine batches or mark Complete before the backend succeeds.
+    assert_eq!(state.quarantine.len(), initial_q_len);
     let AppMgrSheet::Uninstall(ref wiz_after) = state.sheet else {
-        panic!("expected Uninstall sheet in Complete step");
+        panic!("expected Uninstall sheet remaining in progress");
     };
-    assert_eq!(wiz_after.step, UninstallStep::Complete);
+    assert_eq!(wiz_after.step, UninstallStep::LockCheck);
+    assert!(wiz_after.committing);
 
     let actions = captured.lock().unwrap();
     assert!(actions.iter().any(|a| matches!(
         a,
         AppMgrAction::WizardCommitQuarantine { app_id, .. } if app_id == "vscode"
     )));
+}
+
+#[test]
+fn p1_02_open_migrate_sheet_does_not_fabricate_volumes_when_empty() {
+    let mut state = sample_main_state(false, false);
+    state.migration_volumes.clear();
+    state.open_migrate_sheet("wechat");
+    let AppMgrSheet::Migrate(ref mig) = state.sheet else {
+        panic!("expected Migrate sheet");
+    };
+    assert!(mig.volumes.is_empty(), "must not fabricate fake C:/D: volumes");
+    assert!(mig.selected_drive.is_empty());
+    assert!(mig.target_path.is_empty());
+    assert!(!mig.running && !mig.done && mig.completed_stages == 0);
 }
 
 #[test]

@@ -1,8 +1,11 @@
 //! Compact Structure-of-Arrays (SoA) per-volume memory index, path tree, and USN delta engine.
 
 pub mod arena;
+mod compaction;
 pub mod delta;
+pub mod exclude;
 pub mod ext_table;
+pub(crate) mod fid_table;
 mod meta_cache;
 pub mod tree_path;
 pub mod volume_index;

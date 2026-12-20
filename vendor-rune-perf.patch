@@ -1,5 +1,5 @@
 diff --git a/crates/rune/src/compose.rs b/crates/rune/src/compose.rs
-index 8d115c6f93..039b40fa12 100644
+index 8d115c6f9..286dce9f4 100644
 --- a/crates/rune/src/compose.rs
 +++ b/crates/rune/src/compose.rs
 @@ -100,6 +100,12 @@ pub trait Compositor<S: 'static>: 'static {
@@ -15,8 +15,63 @@ index 8d115c6f93..039b40fa12 100644
      /// True while something the compositor draws moves on its own: the window keeps its display
      /// link running. False lets it go idle (no frames at rest) and rest: a due `wake_after`
      /// runs `poll` alone and draws only when that poll changed something.
+@@ -185,6 +191,39 @@ impl Drop for OffscreenGuard {
+     }
+ }
+ 
++#[cfg(target_os = "windows")]
++std::thread_local! {
++    static ACTIVE_RENDER_HWND: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
++}
++
++/// Panic-safe guard exposing the currently rendering window's Win32 `HWND` inside
++/// [`Compositor::render`].
++#[cfg(target_os = "windows")]
++pub(crate) struct ActiveHwndGuard(Option<isize>);
++
++#[cfg(target_os = "windows")]
++impl ActiveHwndGuard {
++    pub(crate) fn enter(hwnd: Option<isize>) -> Self {
++        let prev = ACTIVE_RENDER_HWND.with(|slot| slot.replace(hwnd));
++        Self(prev)
++    }
++}
++
++#[cfg(target_os = "windows")]
++impl Drop for ActiveHwndGuard {
++    fn drop(&mut self) {
++        ACTIVE_RENDER_HWND.with(|slot| slot.set(self.0));
++    }
++}
++
++/// Native Win32 `HWND` of the window or overlay currently running [`Compositor::render`], or
++/// `None` in headless / offscreen frames.
++#[cfg(target_os = "windows")]
++#[inline]
++pub fn current_render_hwnd() -> Option<isize> {
++    ACTIVE_RENDER_HWND.with(std::cell::Cell::get)
++}
++
+ /// Suppresses native dialogs, print sheets, and external link/path launches on the current thread
+ /// while an offscreen automation turn runs. Re-entrant and panic-safe.
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -583,6 +622,14 @@ impl<S: 'static> Frame<'_, S> {
+         Ok(imported)
+     }
+ 
++    /// Native Win32 `HWND` of the window or overlay being rendered, or `None` in headless /
++    /// offscreen frames.
++    #[cfg(target_os = "windows")]
++    #[inline]
++    pub fn native_hwnd(&self) -> Option<isize> {
++        current_render_hwnd()
++    }
++
+     /// Every effect slot of this frame paints what it painted in the last: with
+     /// [`Compositor::partial_frames`], `Renderer::draw_with` then redraws only the regions that
+     /// changed, and calls the hook only for slots that reach one. Call it before drawing, on
 diff --git a/crates/rune/src/el/effect.rs b/crates/rune/src/el/effect.rs
-index 2833133651..47518c5836 100644
+index 283313365..47518c583 100644
 --- a/crates/rune/src/el/effect.rs
 +++ b/crates/rune/src/el/effect.rs
 @@ -20,6 +20,9 @@ pub(crate) struct EffectSlot {
@@ -57,8 +112,176 @@ index 2833133651..47518c5836 100644
      /// Tell Rune that this effect slot's compositor applies `EffectSite::opacity` (and
      /// `compose::EffectSlot::opacity`) itself, instead of relying on Rune to wrap a self-fading
      /// slot in an isolated layer.
+diff --git a/crates/rune/src/overlay.rs b/crates/rune/src/overlay.rs
+index 222ae6063..c287e94bc 100644
+--- a/crates/rune/src/overlay.rs
++++ b/crates/rune/src/overlay.rs
+@@ -311,8 +311,9 @@ struct Live {
+     /// Hardware media keys (`NSEventTypeSystemDefined`), while the overlay opts into `media_keys`.
+     #[cfg(target_os = "macos")]
+     media_keys: Option<crate::input::media_keys::MediaKeys>,
+-    /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
+-    #[cfg(target_os = "macos")]
++    /// Whether the layer's `drawableSize` (macOS) or DX12 swap chain (Windows) was shrunk to
++    /// `1×1` while hidden.
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
+     hidden_drawable: crate::window::HiddenDrawable,
+     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
+     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+diff --git a/crates/rune/src/overlay/draw/present.rs b/crates/rune/src/overlay/draw/present.rs
+index dafa996fd..9c9f77d3d 100644
+--- a/crates/rune/src/overlay/draw/present.rs
++++ b/crates/rune/src/overlay/draw/present.rs
+@@ -22,7 +22,7 @@ impl OverlayFrame<'_> {
+         live.reset_damage();
+         #[cfg(target_os = "windows")]
+         live.slot.reconfigured(ok);
+-        #[cfg(target_os = "macos")]
++        #[cfg(any(target_os = "macos", target_os = "windows"))]
+         if ok { let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured); }
+         ok
+     }
+@@ -446,6 +446,10 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
+     }
+     #[cfg(target_os = "macos")]
+     overlay.core.restore_hidden_drawable();
++    #[cfg(target_os = "windows")]
++    if !overlay.core.restore_hidden_drawable() {
++        return Acquire::Missed(crate::window::Missed::Unconfigured);
++    }
+     let (Some(live), Some(_gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
+         return Acquire::Missed(crate::window::Missed::Unconfigured);
+     };
+diff --git a/crates/rune/src/overlay/draw/work.rs b/crates/rune/src/overlay/draw/work.rs
+index bb6d3de9c..803a6c37e 100644
+--- a/crates/rune/src/overlay/draw/work.rs
++++ b/crates/rune/src/overlay/draw/work.rs
+@@ -268,6 +268,10 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut
+     };
+     let target = live.alpha.as_ref().map_or(&prepared.view, |a| &a.view);
+     let comp_animating = if overlay.app.has_compositor() {
++        #[cfg(target_os = "windows")]
++        let _hwnd_guard = crate::compose::ActiveHwndGuard::enter(
++            live.backing.window().and_then(|w| crate::platform::win32::hwnd(w)).map(|h| h as isize),
++        );
+         overlay.app.render_compositor(OverlayRenderArgs {
+             device: &gpu.device,
+             queue: &gpu.queue,
+diff --git a/crates/rune/src/overlay/lifetime.rs b/crates/rune/src/overlay/lifetime.rs
+index 3f89cac59..cab55b58a 100644
+--- a/crates/rune/src/overlay/lifetime.rs
++++ b/crates/rune/src/overlay/lifetime.rs
+@@ -138,6 +138,11 @@ impl OverlayCore {
+             if self.surface.live().is_none() { return; }
+             #[cfg(target_os = "macos")]
+             self.restore_hidden_drawable();
++            #[cfg(target_os = "windows")]
++            if !self.restore_hidden_drawable() {
++                self.surface_refused(app, "its GPU surface refused restore configuration".into());
++                return;
++            }
+             // Retained alpha-zero hosts already have pixels. A hidden update must reach
+             // the surface before exposing it, rather than flashing the old frame.
+             if !fading { self.refresh_for_reveal_at(app, crate::time::now()); }
+@@ -421,7 +426,7 @@ impl OverlayCore {
+                 presence::Effect::HideWindow { fade } => {
+                     let surface_destroyed = self.hide_window(app, fade);
+                     if !self.presence.drawing() {
+-                        #[cfg(target_os = "macos")]
++                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                         if crate::window::HiddenDrawable::should_shrink_overlay(false, self.release == Release::Now) {
+                             self.shrink_hidden_drawable();
+                         }
+diff --git a/crates/rune/src/overlay/surface.rs b/crates/rune/src/overlay/surface.rs
+index 29c71572a..ac13aa76c 100644
+--- a/crates/rune/src/overlay/surface.rs
++++ b/crates/rune/src/overlay/surface.rs
+@@ -564,7 +564,7 @@ impl OverlayCore {
+             media_keys,
+             #[cfg(target_os = "macos")]
+             present: None,
+-            #[cfg(target_os = "macos")]
++            #[cfg(any(target_os = "macos", target_os = "windows"))]
+             hidden_drawable: crate::window::HiddenDrawable::Full,
+             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+             materials: crate::system_material::windows::Materials::new(),
+@@ -633,9 +633,10 @@ impl OverlayCore {
+             return;
+         }
+         self.meter.configured();
+-        #[cfg(target_os = "macos")]
++        #[cfg(any(target_os = "macos", target_os = "windows"))]
+         {
+             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
++            #[cfg(target_os = "macos")]
+             crate::platform::macos::sync_contents_scale(&live.surface, scale);
+         }
+         live.reset_damage();
+@@ -699,6 +700,34 @@ impl OverlayCore {
+         }
+     }
+ 
++    #[cfg(target_os = "windows")]
++    pub(super) fn shrink_hidden_drawable(&mut self) {
++        let (Some(live), Some(gpu)) = (self.surface.live_mut(), self.gpu.as_ref()) else { return };
++        if gpu.is_lost() || (live.config.width <= 1 && live.config.height <= 1) {
++            return;
++        }
++        for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Hide) {
++            if effect == crate::window::HiddenDrawableEffect::Shrink {
++                let shrunk = wgpu::SurfaceConfiguration {
++                    width: 1,
++                    height: 1,
++                    ..live.config.clone()
++                };
++                let configured = crate::window::configure(&live.surface, gpu, &shrunk);
++                live.slot.reconfigured(configured.is_ok());
++                if configured.is_ok() {
++                    self.meter.configured();
++                    live.reset_damage();
++                    if let Some(alpha) = &mut live.alpha {
++                        alpha.resize(&gpu.device, (1, 1));
++                    }
++                } else {
++                    let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
++                }
++            }
++        }
++    }
++
+     #[cfg(target_os = "macos")]
+     pub(super) fn restore_hidden_drawable(&mut self) {
+         let Some(live) = self.surface.live_mut() else { return };
+@@ -709,6 +738,27 @@ impl OverlayCore {
+         }
+     }
+ 
++    #[cfg(target_os = "windows")]
++    pub(super) fn restore_hidden_drawable(&mut self) -> bool {
++        let (Some(live), Some(gpu)) = (self.surface.live_mut(), self.gpu.as_ref()) else { return true };
++        for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Wake) {
++            if effect == crate::window::HiddenDrawableEffect::Restore {
++                let configured = crate::window::configure(&live.surface, gpu, &live.config);
++                live.slot.reconfigured(configured.is_ok());
++                if let Err(error) = configured {
++                    eprintln!("rune: overlay {} could not restore its GPU surface: {error}", self.name);
++                    return false;
++                }
++                self.meter.configured();
++                live.reset_damage();
++                if let Some(alpha) = &mut live.alpha {
++                    alpha.resize(&gpu.device, (live.config.width, live.config.height));
++                }
++            }
++        }
++        true
++    }
++
+     /// Its surface refused a new configuration: the overlay hides and drops it, so wgpu never
+     /// panics on its next drawable. The next show tries a new one.
+     pub(super) fn surface_refused(&mut self, app: &mut dyn OverlayApp, reason: String) {
 diff --git a/crates/rune/src/platform/win32/dcomp_handover.rs b/crates/rune/src/platform/win32/dcomp_handover.rs
-index 83d5c03e08..1033be9e20 100644
+index 83d5c03e0..1033be9e2 100644
 --- a/crates/rune/src/platform/win32/dcomp_handover.rs
 +++ b/crates/rune/src/platform/win32/dcomp_handover.rs
 @@ -11,11 +11,59 @@
@@ -197,7 +420,7 @@ index 83d5c03e08..1033be9e20 100644
  
      /// A visual under the UI's that shows the DirectComposition surface `handle` (a playing clip's
 diff --git a/crates/rune/src/render/image_tests.rs b/crates/rune/src/render/image_tests.rs
-index 5366c2c6e9..76f2c9a134 100644
+index 5366c2c6e..76f2c9a13 100644
 --- a/crates/rune/src/render/image_tests.rs
 +++ b/crates/rune/src/render/image_tests.rs
 @@ -336,7 +336,7 @@ fn clear_for_park_drops_image_textures_and_reuploads_cleanly() {
@@ -209,8 +432,25 @@ index 5366c2c6e9..76f2c9a134 100644
      assert!(!renderer.has_images(), "parking a renderer drops its image textures");
      rt.images.invalidate();
      renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (4, 4));
+diff --git a/crates/rune/src/render/layers/rest.rs b/crates/rune/src/render/layers/rest.rs
+index 87d2ee184..a57570a51 100644
+--- a/crates/rune/src/render/layers/rest.rs
++++ b/crates/rune/src/render/layers/rest.rs
+@@ -597,8 +597,12 @@ impl Renderer {
+                 if slot.as_ref().is_some_and(|t| t.cache.is_none()) { *slot = None; }
+             }
+             self.clear_images();
++            self.surfaces = None;
++            self.surface_importer = None;
++            self.surfaces_building = None;
+             self.uploads.give_back_rect();
+             self.uploads.give_back_instances();
++            self.uploads.occlusion.sync_surfaces(None);
+         } else {
+             self.prune_images(images);
+             self.uploads.shrink_idle();
 diff --git a/crates/rune/src/render/pass.rs b/crates/rune/src/render/pass.rs
-index 3ad2354c14..56b896aae1 100644
+index 3ad2354c1..56b896aae 100644
 --- a/crates/rune/src/render/pass.rs
 +++ b/crates/rune/src/render/pass.rs
 @@ -282,7 +282,13 @@ impl<'a, 'p> ActivePass<'a, 'p> {
@@ -229,7 +469,7 @@ index 3ad2354c14..56b896aae1 100644
                  index: at,
                  instance,
 diff --git a/crates/rune/src/render/upload.rs b/crates/rune/src/render/upload.rs
-index 2b6075fc37..b269b2b744 100644
+index 2b6075fc3..b269b2b74 100644
 --- a/crates/rune/src/render/upload.rs
 +++ b/crates/rune/src/render/upload.rs
 @@ -53,6 +53,9 @@ pub(super) struct Uploads {
@@ -275,8 +515,21 @@ index 2b6075fc37..b269b2b744 100644
              self.uploads.atlas_resets = atlas.resets();
          }
          let mut atlas_mutated = false;
+diff --git a/crates/rune/src/render/upload/occlude.rs b/crates/rune/src/render/upload/occlude.rs
+index 15e9266c2..3c0d8719f 100644
+--- a/crates/rune/src/render/upload/occlude.rs
++++ b/crates/rune/src/render/upload/occlude.rs
+@@ -105,7 +105,7 @@ impl Occlusion {
+     }
+ 
+     /// Updates cached native-surface fences and invalidates the map if any fence moved.
+-    pub(super) fn sync_surfaces(&mut self, surfaces: Option<&crate::native_surface::SurfaceRenderer>) {
++    pub(in crate::render) fn sync_surfaces(&mut self, surfaces: Option<&crate::native_surface::SurfaceRenderer>) {
+         let Some(s) = surfaces else {
+             if !self.surface_fences.is_empty() {
+                 self.surface_fences.clear();
 diff --git a/crates/rune/src/render/warm.rs b/crates/rune/src/render/warm.rs
-index 80f07ce85b..dcf2bcc4c8 100644
+index 80f07ce85..dcf2bcc4c 100644
 --- a/crates/rune/src/render/warm.rs
 +++ b/crates/rune/src/render/warm.rs
 @@ -296,7 +296,7 @@ pub(super) fn made() -> bool {
@@ -288,11 +541,91 @@ index 80f07ce85b..dcf2bcc4c8 100644
      gpu.queue.submit(std::iter::empty());
      rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
      let Some(renderer) = renderer.into_warm() else { return };
+diff --git a/crates/rune/src/render/warm_tests.rs b/crates/rune/src/render/warm_tests.rs
+index 641c1d9ef..1232afc99 100644
+--- a/crates/rune/src/render/warm_tests.rs
++++ b/crates/rune/src/render/warm_tests.rs
+@@ -64,6 +64,75 @@ mod warm_renderer {
+             assert!(direct.into_warm().is_none(), "renderer with surface_importer must not convert to WarmRenderer");
+         }
+     }
++
++    #[cfg(not(target_os = "macos"))]
++    #[test]
++    fn clear_for_park_drops_surfaces_and_surface_importer() {
++        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
++        let surface = crate::native_surface::NativeSurface::new();
++
++        // `surface_importer` path (OpticalCompositor / Frame::surface_texture)
++        let mut r_imp = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
++        assert!(r_imp.surface_texture(&gpu.device, &gpu.queue, &surface).unwrap().is_none());
++        r_imp.clear_for_park(&gpu.device);
++        assert!(
++            r_imp.into_warm().is_some(),
++            "clear_for_park must drop surface_importer so CopyRing VRAM is released"
++        );
++
++        // `surfaces` path (El::native_surface)
++        let mut r_surf = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
++        let draw = crate::native_surface::SurfaceDraw {
++            surface: surface.clone(),
++            fit: crate::native_surface::SurfaceFit::Fill,
++            place: crate::native_surface::SurfacePlace::CENTRED,
++            filter: crate::native_surface::ImageFilter::Linear,
++            before_instance: 0,
++            rect: [0.0, 0.0, 16.0, 16.0],
++            radii: [0.0; 4],
++            clip: crate::render::NO_CLIP,
++            fade: [0; 4],
++            opacity: 1.0,
++        };
++        r_surf.prepare_surfaces(&gpu.device, &gpu.queue, &[draw], (16, 16));
++        r_surf.clear_for_park(&gpu.device);
++        // Lazy recreation after clear_for_park must work cleanly without panicking.
++        assert!(r_surf.surface_texture(&gpu.device, &gpu.queue, &surface).unwrap().is_none());
++        r_surf.clear_for_park(&gpu.device);
++        assert!(
++            r_surf.into_warm().is_some(),
++            "clear_for_park must drop both surfaces and surface_importer"
++        );
++    }
++
++    #[cfg(not(target_os = "macos"))]
++    #[test]
++    fn give_back_all_drops_surfaces_and_surface_importer_and_lazily_recreates() {
++        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
++        let surface = crate::native_surface::NativeSurface::new();
++        let images = crate::pixels::ImageAtlas::default();
++        let mut resident = std::collections::HashMap::new();
++
++        let mut r = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
++        assert!(r.surface_texture(&gpu.device, &gpu.queue, &surface).unwrap().is_none());
++
++        // Visible idle rest (`all = false`) keeps `surface_importer` warm.
++        r.give_back(false, &mut resident, &images);
++        assert!(
++            r.surface_importer.is_some(),
++            "give_back(false) should keep surface_importer while visible"
++        );
++
++        // Hidden / unseen (`all = true`) drops `surface_importer` and `surfaces`.
++        r.give_back(true, &mut resident, &images);
++        assert!(r.surfaces.is_none() && r.surface_importer.is_none());
++
++        // Next render lazily recreates `surface_importer` without error or panic.
++        assert!(r.surface_texture(&gpu.device, &gpu.queue, &surface).unwrap().is_none());
++        assert!(r.surface_importer.is_some());
++        r.give_back(true, &mut resident, &images);
++        assert!(r.into_warm().is_some(), "give_back(true) must leave no surface_importer behind");
++    }
+ }
+ 
+ #[cfg(not(target_arch = "wasm32"))]
 diff --git a/crates/rune/src/render/warmup.rs b/crates/rune/src/render/warmup.rs
-index 6089fd5ee6..90b55346a5 100644
+index 6089fd5ee..b5368738b 100644
 --- a/crates/rune/src/render/warmup.rs
 +++ b/crates/rune/src/render/warmup.rs
-@@ -188,7 +188,7 @@ impl Renderer {
+@@ -188,12 +188,16 @@ impl Renderer {
      /// future surface (`warm::park` or a released window whose shared `Gpu` stays alive on a
      /// sibling), keeping compiled pipelines and the glyph atlas.
      #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
@@ -301,7 +634,16 @@ index 6089fd5ee6..90b55346a5 100644
          self.clear_images();
          self.layers.clear_all();
          self.backdrops.clear();
-@@ -202,6 +202,25 @@ impl Renderer {
+         let dropped_blur = self.backdrop_blur.take();
+         drop(dropped_blur);
++        self.surfaces = None;
++        self.surface_importer = None;
++        self.surfaces_building = None;
++        self.uploads.occlusion.sync_surfaces(None);
+         self.drop_shader_modules();
+         self.release_pipeline_cache();
+         self.uploads.give_back_instances();
+@@ -202,6 +206,25 @@ impl Renderer {
          self.image_batches.clear();
          self.count = 0;
          self.effects.clear();
@@ -328,7 +670,7 @@ index 6089fd5ee6..90b55346a5 100644
          self.release_damage_retained();
          #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
 diff --git a/crates/rune/src/runtime/paint/build/layers.rs b/crates/rune/src/runtime/paint/build/layers.rs
-index ca6c013b85..bea9d8e07b 100644
+index ca6c013b8..bea9d8e07 100644
 --- a/crates/rune/src/runtime/paint/build/layers.rs
 +++ b/crates/rune/src/runtime/paint/build/layers.rs
 @@ -608,8 +608,8 @@ impl RuntimeCore {
@@ -342,7 +684,7 @@ index ca6c013b85..bea9d8e07b 100644
              effect_emitted = true;
              let slot_o = (paint_own * pinh.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
 diff --git a/crates/rune/src/runtime/paint/build/snapshot/layers.rs b/crates/rune/src/runtime/paint/build/snapshot/layers.rs
-index b83f91a56c..93a6c96e16 100644
+index b83f91a56..93a6c96e1 100644
 --- a/crates/rune/src/runtime/paint/build/snapshot/layers.rs
 +++ b/crates/rune/src/runtime/paint/build/snapshot/layers.rs
 @@ -231,7 +231,7 @@ impl RuntimeCore {
@@ -355,7 +697,7 @@ index b83f91a56c..93a6c96e16 100644
              && visible
              && effective_opacity > 0.001;
 diff --git a/crates/rune/src/runtime/paint/slots.rs b/crates/rune/src/runtime/paint/slots.rs
-index 6d71b8a800..9200626586 100644
+index 6d71b8a80..920062658 100644
 --- a/crates/rune/src/runtime/paint/slots.rs
 +++ b/crates/rune/src/runtime/paint/slots.rs
 @@ -72,7 +72,7 @@ pub(in crate::runtime) fn push_backdrop_effect(
@@ -368,7 +710,7 @@ index 6d71b8a800..9200626586 100644
          clip,
          fade: crate::render::pack_fade(fade, fade_origin, clip),
 diff --git a/crates/rune/src/window/host/app.rs b/crates/rune/src/window/host/app.rs
-index b1e087b0ac..beb94de60b 100644
+index b1e087b0a..beb94de60 100644
 --- a/crates/rune/src/window/host/app.rs
 +++ b/crates/rune/src/window/host/app.rs
 @@ -103,6 +103,8 @@ pub(crate) trait WindowApp {
@@ -393,8 +735,67 @@ index b1e087b0ac..beb94de60b 100644
      fn inspect_frame(&mut self) {
          if let Some(hook) = self.on_frame_drawn.as_mut() {
              self.rt.with_runtime_mut(|rt| hook(rt));
+diff --git a/crates/rune/src/window/host/draw.rs b/crates/rune/src/window/host/draw.rs
+index e3ff245d2..e04b224ce 100644
+--- a/crates/rune/src/window/host/draw.rs
++++ b/crates/rune/src/window/host/draw.rs
+@@ -349,6 +349,14 @@ impl WindowFrame<'_> {
+                 { sync_viewport = !self.host.wayland; }
+             }
+             AcquirePrep::Ready => {
++                #[cfg(target_os = "windows")]
++                {
++                    l.restore_hidden_drawable(gpu, &mut self.host.meter);
++                    if !l.surface_ok {
++                        self.host.meter.failed(crate::frame::surface_stats::failure_from_missed(Missed::Unconfigured));
++                        return Err(Missed::Unconfigured);
++                    }
++                }
+                 #[cfg(x11)]
+                 if !self.host.wayland && l.surface_ok && l.take_pending_surface_resize().is_some() {
+                     sync_viewport = true;
+@@ -377,7 +385,10 @@ impl WindowFrame<'_> {
+         }
+         l.damage.reset();
+         #[cfg(target_os = "windows")]
+-        l.native.slot.reconfigured(ok);
++        {
++            l.native.slot.reconfigured(ok);
++            if ok { l.note_surface_configured(); }
++        }
+         #[cfg(target_os = "macos")]
+         if ok { l.note_surface_configured(); }
+         ok
+diff --git a/crates/rune/src/window/host/events/window/mod.rs b/crates/rune/src/window/host/events/window/mod.rs
+index 4911ed075..5fec38ed5 100644
+--- a/crates/rune/src/window/host/events/window/mod.rs
++++ b/crates/rune/src/window/host/events/window/mod.rs
+@@ -121,10 +121,19 @@ impl Host {
+             if matches!(event, WindowEvent::Occluded(true)) { self.land_opacity_if_occluded(); } else { self.land_opacity(); }
+         }
+         // Minimised on Windows, where no occlusion event need say so.
+-        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0)
+-            && self.rest_step_and_flush(event_loop, RestEvent::Unseen)
+-        {
+-            return;
++        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0) {
++            if self.rest_step_and_flush(event_loop, RestEvent::Unseen) {
++                return;
++            }
++            #[cfg(target_os = "windows")]
++            {
++                let launcher = self.launcher();
++                if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu)
++                    && let (Some(w), Some((gpu, _))) = (self.win.as_mut(), self.gpu.as_ref())
++                {
++                    w.shrink_hidden_drawable(gpu, &mut self.meter);
++                }
++            }
+         }
+         if let WindowEvent::Occluded(occluded) = &event {
+             let occluded = *occluded;
 diff --git a/crates/rune/src/window/host/lifecycle.rs b/crates/rune/src/window/host/lifecycle.rs
-index 4b8ccefaaa..f694854a54 100644
+index 4b8ccefaa..f694854a5 100644
 --- a/crates/rune/src/window/host/lifecycle.rs
 +++ b/crates/rune/src/window/host/lifecycle.rs
 @@ -779,6 +779,7 @@ impl Host {
@@ -406,10 +807,23 @@ index 4b8ccefaaa..f694854a54 100644
              // Out of sight, what the last frame used goes too, and the staging chunks, without
              // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
 diff --git a/crates/rune/src/window/host/lifecycle/close.rs b/crates/rune/src/window/host/lifecycle/close.rs
-index 5b65630bc4..4969de3693 100644
+index 5b65630bc..00df6c75d 100644
 --- a/crates/rune/src/window/host/lifecycle/close.rs
 +++ b/crates/rune/src/window/host/lifecycle/close.rs
-@@ -552,7 +552,7 @@ impl Host {
+@@ -413,6 +413,12 @@ impl Host {
+             if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu) {
+                 w.shrink_hidden_drawable();
+             }
++            #[cfg(target_os = "windows")]
++            if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu)
++                && let Some((gpu, _)) = self.gpu.as_ref()
++            {
++                w.shrink_hidden_drawable(gpu, &mut self.meter);
++            }
+             self.reset_frame_presented();
+         }
+         if rest_ran {
+@@ -552,7 +558,7 @@ impl Host {
                  self.terminal_loss.prepare_clean_gpu_drop(Some(&gpu));
                  #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
                  if can_park {
@@ -419,7 +833,7 @@ index 5b65630bc4..4969de3693 100644
                      self.retire.retire_now(&gpu, crate::time::now());
                      self.parked_gpu = Some((gpu, renderer));
 diff --git a/crates/rune/src/window/host/park_gpu_tests.rs b/crates/rune/src/window/host/park_gpu_tests.rs
-index f360077fea..daebc8eb28 100644
+index f360077fe..daebc8eb2 100644
 --- a/crates/rune/src/window/host/park_gpu_tests.rs
 +++ b/crates/rune/src/window/host/park_gpu_tests.rs
 @@ -192,7 +192,7 @@ fn clear_for_park_drops_surface_textures_while_preserving_renderer_for_reopen()
@@ -431,3 +845,238 @@ index f360077fea..daebc8eb28 100644
      assert!(!renderer.has_images(), "clear_for_park must drop image textures");
      assert!(!renderer.has_retained_damage(), "clear_for_park must drop retained damage texture");
      assert_eq!(renderer.device_key(), original_key, "reused renderer keeps its identity and compiled pipelines");
+diff --git a/crates/rune/src/window/host/render.rs b/crates/rune/src/window/host/render.rs
+index 6846f453d..0eb337710 100644
+--- a/crates/rune/src/window/host/render.rs
++++ b/crates/rune/src/window/host/render.rs
+@@ -380,6 +380,10 @@ pub(super) fn render_window_frame(
+     };
+     let target = l.alpha.as_ref().map_or(&prepared.view, |a| &a.view);
+     let comp_animating = if host.app.has_compositor() {
++        #[cfg(target_os = "windows")]
++        let _hwnd_guard = crate::compose::ActiveHwndGuard::enter(
++            crate::platform::win32::hwnd(&l.window).map(|h| h as isize),
++        );
+         host.app.render_compositor(CompositorFrame {
+             device: &gpu.device,
+             queue: &gpu.queue,
+diff --git a/crates/rune/src/window/mod.rs b/crates/rune/src/window/mod.rs
+index 6351d516b..68a35515b 100644
+--- a/crates/rune/src/window/mod.rs
++++ b/crates/rune/src/window/mod.rs
+@@ -182,7 +182,7 @@ pub(crate) use surface::configure_then;
+ pub(crate) use surface::damage;
+ #[cfg(target_os = "macos")]
+ pub(crate) use surface::native::Prime;
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "windows"))]
+ pub(crate) use surface::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+ #[cfg(target_vendor = "apple")]
+ pub(crate) use surface::{
+diff --git a/crates/rune/src/window/surface.rs b/crates/rune/src/window/surface.rs
+index ac467b6f1..ed29a0034 100644
+--- a/crates/rune/src/window/surface.rs
++++ b/crates/rune/src/window/surface.rs
+@@ -13,7 +13,7 @@ pub(in crate::window) mod corners;
+ pub(crate) mod damage;
+ #[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+ pub(crate) mod frame_cap;
+-#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
++#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos", target_os = "windows")))]
+ pub(in crate::window) mod hidden_drawable;
+ #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+ pub(in crate::window) mod launch_display;
+@@ -48,7 +48,7 @@ pub(crate) use configure::{ConfigureError, configure, configure_checked, generat
+ pub(crate) use configure::{ConfigureErrorKind, classify_scope_error};
+ #[cfg(target_arch = "wasm32")]
+ pub(crate) use configure::configure_then;
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "windows"))]
+ pub(crate) use hidden_drawable::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+ #[cfg(target_os = "macos")]
+ pub(crate) use launch_display::{
+diff --git a/crates/rune/src/window/surface/hidden_drawable_tests.rs b/crates/rune/src/window/surface/hidden_drawable_tests.rs
+index 9aa46bdcd..32dfa3194 100644
+--- a/crates/rune/src/window/surface/hidden_drawable_tests.rs
++++ b/crates/rune/src/window/surface/hidden_drawable_tests.rs
+@@ -56,3 +56,21 @@ fn shrink_policies_exclude_launchers_fading_overlays_and_released_surfaces() {
+     assert!(!HiddenDrawable::should_shrink_overlay(false, true));
+     assert!(!HiddenDrawable::should_shrink_overlay(true, true));
+ }
++
++#[test]
++fn hidden_drawable_shrink_failure_revert_and_repeated_hide_wake_cycles() {
++    let mut state = HiddenDrawable::Full;
++    // Simulate Hide -> shrink attempt fails -> caller reverts via Configured -> state is Full again.
++    assert_eq!(effects(&mut state, HiddenDrawableEvent::Hide), vec![HiddenDrawableEffect::Shrink]);
++    assert_eq!(state, HiddenDrawable::Shrunk);
++    assert!(effects(&mut state, HiddenDrawableEvent::Configured).is_empty());
++    assert_eq!(state, HiddenDrawable::Full);
++    // Next Wake does not emit redundant Restore.
++    assert!(effects(&mut state, HiddenDrawableEvent::Wake).is_empty());
++
++    // Subsequent minimize/unminimize cycle shrinks and restores cleanly.
++    assert_eq!(effects(&mut state, HiddenDrawableEvent::Hide), vec![HiddenDrawableEffect::Shrink]);
++    assert_eq!(state, HiddenDrawable::Shrunk);
++    assert_eq!(effects(&mut state, HiddenDrawableEvent::Wake), vec![HiddenDrawableEffect::Restore]);
++    assert_eq!(state, HiddenDrawable::Full);
++}
+diff --git a/crates/rune/src/window/surface/native.rs b/crates/rune/src/window/surface/native.rs
+index 84efd3787..39511a555 100644
+--- a/crates/rune/src/window/surface/native.rs
++++ b/crates/rune/src/window/surface/native.rs
+@@ -203,6 +203,8 @@ pub(in crate::window) struct Native {
+     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM
+     /// backdrop without touching plain drag-resizes.
+     pub(in crate::window) last_maximized: bool,
++    /// Whether the DX12 swap chain was shrunk to `1×1` while hidden or minimized.
++    pub(in crate::window) hidden_drawable: super::HiddenDrawable,
+ }
+ 
+ /// When a window's UI Automation adapter is made: with the window (a screen reader is running),
+diff --git a/crates/rune/src/window/surface/win.rs b/crates/rune/src/window/surface/win.rs
+index d63690b1b..4fbed055c 100644
+--- a/crates/rune/src/window/surface/win.rs
++++ b/crates/rune/src/window/surface/win.rs
+@@ -164,13 +164,14 @@ impl Win {
+         size: winit::dpi::PhysicalSize<u32>,
+         meter: &mut crate::frame::surface_stats::SurfaceMeter,
+     ) -> bool {
++        if size.width == 0 || size.height == 0 { return false; }
+         let max_dim = super::max_surface_dim(gpu);
+         let (width, height) = super::drawable_size(Some((self.config.width, self.config.height)), (size.width, size.height), max_dim);
+         #[cfg(x11)]
+         if size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim {
+             self.native.x11_pending_resize.clear();
+         }
+-        if (self.config.width, self.config.height) == (width, height) { return false; }
++        if (self.config.width, self.config.height) == (width, height) && !self.is_hidden_drawable_shrunk() { return false; }
+         self.config.width = width;
+         self.config.height = height;
+         self.damage.reset();
+@@ -184,7 +185,7 @@ impl Win {
+         // semaphore and count; only a failed configure drops the swap chain.
+         #[cfg(target_os = "windows")]
+         self.native.slot.reconfigured(configured.is_ok());
+-        #[cfg(target_os = "macos")]
++        #[cfg(any(target_os = "macos", target_os = "windows"))]
+         if configured.is_ok() { self.note_surface_configured(); }
+         if let Err(error) = configured {
+             eprintln!("rune: a window's surface refused its new size: {error}");
+@@ -291,6 +292,14 @@ fn launcher_hidden_resize_holds_reveal_until_the_resized_frame_draws() {
+ }
+ 
+ impl Win {
++    #[inline]
++    pub(in crate::window) fn is_hidden_drawable_shrunk(&self) -> bool {
++        #[cfg(any(target_os = "macos", target_os = "windows"))]
++        { self.native.hidden_drawable == super::HiddenDrawable::Shrunk }
++        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
++        { false }
++    }
++
+     #[cfg(target_os = "macos")]
+     pub(in crate::window) fn shrink_hidden_drawable(&mut self) {
+         for effect in self.native.hidden_drawable.step(super::HiddenDrawableEvent::Hide) {
+@@ -304,6 +313,50 @@ impl Win {
+         }
+     }
+ 
++    #[cfg(target_os = "windows")]
++    pub(in crate::window) fn shrink_hidden_drawable(
++        &mut self,
++        gpu: &Gpu,
++        meter: &mut crate::frame::surface_stats::SurfaceMeter,
++    ) {
++        if !self.surface_ok
++            || self.native.mode.cpu_draws()
++            || gpu.is_lost()
++            || (self.config.width <= 1 && self.config.height <= 1)
++        {
++            return;
++        }
++        if self.surface.is_none() {
++            return;
++        }
++        for effect in self.native.hidden_drawable.step(super::HiddenDrawableEvent::Hide) {
++            if effect == super::HiddenDrawableEffect::Shrink {
++                let shrunk = wgpu::SurfaceConfiguration {
++                    width: 1,
++                    height: 1,
++                    ..self.config.clone()
++                };
++                let configured = match &self.surface {
++                    Some(surface) => super::configure(surface, gpu, &shrunk),
++                    None => return,
++                };
++                self.native.slot.reconfigured(configured.is_ok());
++                if let Err(error) = configured {
++                    eprintln!("rune: a hidden window's surface refused 1x1 shrink: {error}");
++                    self.surface_ok = false;
++                    drop(self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured));
++                } else {
++                    self.bump_swap_generation();
++                    self.damage.reset();
++                    meter.configured();
++                    if let Some(alpha) = &mut self.alpha {
++                        alpha.resize(&gpu.device, (1, 1));
++                    }
++                }
++            }
++        }
++    }
++
+     #[cfg(target_os = "macos")]
+     pub(in crate::window) fn restore_hidden_drawable(&mut self) {
+         for effect in self.native.hidden_drawable.step(super::HiddenDrawableEvent::Wake) {
+@@ -317,9 +370,49 @@ impl Win {
+         }
+     }
+ 
+-    #[cfg(target_os = "macos")]
++    #[cfg(target_os = "windows")]
++    pub(in crate::window) fn restore_hidden_drawable(
++        &mut self,
++        gpu: &Gpu,
++        meter: &mut crate::frame::surface_stats::SurfaceMeter,
++    ) {
++        if !self.is_hidden_drawable_shrunk() {
++            return;
++        }
++        if !self.surface_ok || self.native.mode.cpu_draws() {
++            drop(self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured));
++            return;
++        }
++        if self.surface.is_none() {
++            drop(self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured));
++            return;
++        }
++        for effect in self.native.hidden_drawable.step(super::HiddenDrawableEvent::Wake) {
++            if effect == super::HiddenDrawableEffect::Restore {
++                let configured = match &self.surface {
++                    Some(surface) => super::configure(surface, gpu, &self.config),
++                    None => return,
++                };
++                self.native.slot.reconfigured(configured.is_ok());
++                if let Err(error) = configured {
++                    eprintln!("rune: a restored window's surface refused its size: {error}");
++                    self.surface_ok = false;
++                } else {
++                    self.bump_swap_generation();
++                    self.damage.reset();
++                    meter.configured();
++                    if let Some(alpha) = &mut self.alpha {
++                        alpha.resize(&gpu.device, (self.config.width, self.config.height));
++                    }
++                }
++            }
++        }
++    }
++
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
+     pub(in crate::window) fn note_surface_configured(&mut self) {
+         drop(self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured));
++        #[cfg(target_os = "macos")]
+         if let Some(surface) = self.surface.as_ref() {
+             self.native.slot_wake.reconfigure_surface(surface);
+         }

@@ -141,8 +141,8 @@ fn execute_filtered(
             SearchSortColumn::Size | SearchSortColumn::Modified
         );
 
-    if is_cancelled(generation_counter, my_generation, deadline) {
-        return empty_response(my_generation, started);
+    if let Some((cancelled, timed_out)) = check_abort(generation_counter, my_generation, deadline) {
+        return empty_response(my_generation, started, cancelled, timed_out);
     }
     let plans: Vec<_> = volumes
         .iter()
@@ -175,12 +175,32 @@ fn execute_filtered(
         deadline,
     );
 
-    if is_cancelled(generation_counter, my_generation, deadline) {
-        return empty_response(my_generation, started);
+    if let Some((cancelled, timed_out)) = check_abort(generation_counter, my_generation, deadline) {
+        return empty_response(my_generation, started, cancelled, timed_out);
     }
 
-    // Acquire per-volume read guards strictly AFTER parallel chunk workers finish so caller and
-    // worker threads never nest read locks across a write-preferring `parking_lot::RwLock`.
+    // Phase A on-demand metadata hydration outside volume read locks.
+    let mut needs_hydration = false;
+    let (mut metadata, total_matched_override) = if needs_meta {
+        match hydrate_candidates_lock_free(
+            volumes,
+            &mut candidates,
+            omitted,
+            &expr,
+            req,
+            end_limit,
+            (generation_counter, my_generation, deadline),
+        ) {
+            Ok(res) => res,
+            Err((cancelled, timed_out)) => {
+                return empty_response(my_generation, started, cancelled, timed_out);
+            }
+        }
+    } else {
+        (Metadata::default(), None)
+    };
+
+    // Acquire per-volume read guards strictly AFTER parallel chunk workers and lock-free hydration.
     let guards: Vec<_> = volumes.iter().map(VolumeRef::read).collect();
     let vol_slices: Vec<&VolumeIndex> = guards.iter().map(|g| &**g).collect();
     // Guard against a rare mid-query volume compaction shrinking a volume's node count.
@@ -190,63 +210,31 @@ fn execute_filtered(
             .is_some_and(|v| (c.local_id as usize) < v.len() && !v.is_deleted(c.local_id))
     });
 
-    // Phase A on-demand metadata hydration for `size:` / `dm:` / size+date sorting.
-    let mut needs_hydration = false;
-    let mut metadata = Metadata::default();
-    let mut total_matched_override: Option<usize> = None;
-    if needs_meta {
-        if !expr.needs_metadata() && req.sort_by == SearchSortColumn::Modified {
-            total_matched_override = Some(candidates.len() + omitted);
-            hydrate_modified_sort_pool(
-                &vol_slices,
-                &mut candidates,
-                req.sort_asc,
-                end_limit,
-                &mut metadata,
-                generation_counter,
-                my_generation,
-                deadline,
-            );
-        } else {
-            let strict_opts = MatchOptions {
-                optimistic_missing_meta: false,
-                ..scan_opts
-            };
-            let mut scratch = MatchScratch::default();
-            let mut path = String::new();
-            let mut remaining = MAX_META_HYDRATE_CANDIDATES;
-            let strict = expr.needs_metadata();
-            let mut checked = 0usize;
-            candidates.retain(|cand| {
-                checked += 1;
-                if (checked & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
-                    return false;
-                }
-                let vol = vol_slices[cand.vol_idx];
-                let id = cand.local_id;
-                // Keep sort keys and result metadata even after eviction from the viewport LRU.
-                let meta = vol.meta_of(id).or_else(|| {
-                    if remaining == 0 {
-                        return None;
-                    }
-                    remaining -= 1;
-                    build_full_path(vol, id, &mut path);
-                    let meta = query_file_meta(Path::new(&path))?;
-                    vol.set_meta(id, meta);
-                    Some(meta)
-                });
-                if let Some(meta) = meta {
-                    metadata.insert((cand.vol_idx, id), meta);
-                }
-                !strict
-                    || eval_compiled(vol, id, &plans[cand.vol_idx], strict_opts, &mut scratch)
-                        .matched
-            });
-        }
+    if needs_meta && (expr.needs_metadata() || req.sort_by != SearchSortColumn::Modified) {
+        let strict_opts = MatchOptions {
+            optimistic_missing_meta: false,
+            ..scan_opts
+        };
+        let mut scratch = MatchScratch::default();
+        let strict = expr.needs_metadata();
+        let mut checked = 0usize;
+        candidates.retain(|cand| {
+            checked += 1;
+            if (checked & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
+                return false;
+            }
+            let vol = vol_slices[cand.vol_idx];
+            let id = cand.local_id;
+            if let Some(meta) = vol.meta_of(id) {
+                metadata.insert((cand.vol_idx, id), meta);
+            }
+            !strict
+                || eval_compiled(vol, id, &plans[cand.vol_idx], strict_opts, &mut scratch).matched
+        });
     }
 
-    if is_cancelled(generation_counter, my_generation, deadline) {
-        return empty_response(my_generation, started);
+    if let Some((cancelled, timed_out)) = check_abort(generation_counter, my_generation, deadline) {
+        return empty_response(my_generation, started, cancelled, timed_out);
     }
 
     // Apply frecency boost on top candidates when store is non-empty.
@@ -289,6 +277,8 @@ fn execute_filtered(
         elapsed_us: started.elapsed().as_micros() as u64,
         truncated,
         needs_hydration,
+        timed_out: false,
+        cancelled: false,
     }
 }
 
@@ -557,6 +547,66 @@ fn apply_frecency_boost(
 
 type Metadata = FxHashMap<(usize, u32), LazyMeta>;
 
+/// Performs 3-phase on-demand metadata hydration without holding volume locks across disk I/O:
+/// 1) short read lock to collect paths; 2) lock-free `query_file_meta`; 3) short read lock to cache.
+fn hydrate_candidates_lock_free(
+    volumes: &[VolumeRef],
+    candidates: &mut Vec<ScoredCandidate>,
+    omitted: usize,
+    expr: &crate::query::ast::QueryExpr,
+    req: &SearchQueryRequest,
+    end_limit: usize,
+    abort: (&AtomicU64, u64, Option<Instant>),
+) -> Result<(Metadata, Option<usize>), (bool, bool)> {
+    let (generation_counter, my_generation, deadline) = abort;
+    let mut total_matched_override = None;
+    let to_hydrate: Vec<(usize, u32, PathBuf)> = {
+        let guards: Vec<_> = volumes.iter().map(VolumeRef::read).collect();
+        let vol_slices: Vec<&VolumeIndex> = guards.iter().map(|g| &**g).collect();
+        candidates.retain(|c| {
+            vol_slices
+                .get(c.vol_idx)
+                .is_some_and(|v| (c.local_id as usize) < v.len() && !v.is_deleted(c.local_id))
+        });
+        if !expr.needs_metadata() && req.sort_by == SearchSortColumn::Modified {
+            total_matched_override = Some(candidates.len() + omitted);
+            collect_modified_hydrate_paths(&vol_slices, candidates, req.sort_asc, end_limit)
+        } else {
+            collect_general_hydrate_paths(&vol_slices, candidates, MAX_META_HYDRATE_CANDIDATES)
+        }
+    };
+
+    let mut hydrated_results = Vec::with_capacity(to_hydrate.len());
+    for (idx, (vol_idx, local_id, full_path)) in to_hydrate.into_iter().enumerate() {
+        if (idx & 63) == 0
+            && let Some(reason) = check_abort(generation_counter, my_generation, deadline)
+        {
+            return Err(reason);
+        }
+        if let Some(meta) = query_file_meta(&full_path) {
+            hydrated_results.push((vol_idx, local_id, meta));
+        }
+    }
+
+    if let Some(reason) = check_abort(generation_counter, my_generation, deadline) {
+        return Err(reason);
+    }
+
+    let mut metadata = Metadata::default();
+    let guards: Vec<_> = volumes.iter().map(VolumeRef::read).collect();
+    let vol_slices: Vec<&VolumeIndex> = guards.iter().map(|g| &**g).collect();
+    for (vol_idx, local_id, meta) in hydrated_results {
+        if let Some(vol) = vol_slices.get(vol_idx)
+            && (local_id as usize) < vol.len()
+            && !vol.is_deleted(local_id)
+        {
+            vol.set_meta(local_id, meta);
+            metadata.insert((vol_idx, local_id), meta);
+        }
+    }
+    Ok((metadata, total_matched_override))
+}
+
 fn sort_candidates(
     volumes: &[&VolumeIndex],
     candidates: &mut [ScoredCandidate],
@@ -702,14 +752,31 @@ fn materialize_hits(
 }
 
 #[inline]
-fn is_cancelled(gen_counter: &AtomicU64, my_gen: u64, deadline: Option<Instant>) -> bool {
+fn check_abort(
+    gen_counter: &AtomicU64,
+    my_gen: u64,
+    deadline: Option<Instant>,
+) -> Option<(bool, bool)> {
     if gen_counter.load(AtomicOrd::Acquire) != my_gen {
-        return true;
+        return Some((true, false));
     }
-    deadline.is_some_and(|d| Instant::now() >= d)
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Some((false, true));
+    }
+    None
 }
 
-fn empty_response(generation: u64, started: Instant) -> SearchResponse {
+#[inline]
+fn is_cancelled(gen_counter: &AtomicU64, my_gen: u64, deadline: Option<Instant>) -> bool {
+    check_abort(gen_counter, my_gen, deadline).is_some()
+}
+
+fn empty_response(
+    generation: u64,
+    started: Instant,
+    cancelled: bool,
+    timed_out: bool,
+) -> SearchResponse {
     SearchResponse {
         generation,
         hits: Vec::new(),
@@ -717,26 +784,19 @@ fn empty_response(generation: u64, started: Instant) -> SearchResponse {
         elapsed_us: started.elapsed().as_micros() as u64,
         truncated: false,
         needs_hydration: false,
+        timed_out,
+        cancelled,
     }
 }
 
-/// Zero-syscall pre-selection + bounded hydration for `SortColumn::Modified` queries.
-///
-/// For Tier C volumes (which already carry `modified_secs` from `FindNextFileW`), zero syscalls
-/// are issued and all candidates stay intact. For large NTFS/ReFS MFT volumes where timestamps
-/// are lazily hydrated, we pre-select the highest-recency candidates per volume using in-memory
-/// `(modified_epoch_of, node_usn_of)` before hydrating only a compact top pool.
-#[allow(clippy::too_many_arguments)]
-fn hydrate_modified_sort_pool(
+/// Zero-syscall pre-selection for `SortColumn::Modified` queries returning only the bounded list
+/// of `(vol_idx, local_id, full_path)` entries that need lock-free disk metadata hydration.
+fn collect_modified_hydrate_paths(
     volumes: &[&VolumeIndex],
     candidates: &mut Vec<ScoredCandidate>,
     sort_asc: bool,
     end_limit: usize,
-    metadata: &mut Metadata,
-    generation_counter: &AtomicU64,
-    my_generation: u64,
-    deadline: Option<Instant>,
-) {
+) -> Vec<(usize, u32, PathBuf)> {
     let mut unhydrated_count = 0usize;
     for cand in candidates.iter() {
         if volumes[cand.vol_idx]
@@ -747,7 +807,7 @@ fn hydrate_modified_sort_pool(
         }
     }
     if unhydrated_count == 0 {
-        return;
+        return Vec::new();
     }
 
     if unhydrated_count > FAST_MODIFIED_HYDRATE_BUDGET {
@@ -779,9 +839,9 @@ fn hydrate_modified_sort_pool(
     }
 
     let mut path = String::with_capacity(260);
-    let mut remaining = FAST_MODIFIED_HYDRATE_BUDGET;
-    for (idx, cand) in candidates.iter().enumerate() {
-        if (idx & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
+    let mut out = Vec::with_capacity(unhydrated_count.min(FAST_MODIFIED_HYDRATE_BUDGET));
+    for cand in candidates.iter() {
+        if out.len() >= FAST_MODIFIED_HYDRATE_BUDGET {
             break;
         }
         let vol = volumes[cand.vol_idx];
@@ -789,14 +849,30 @@ fn hydrate_modified_sort_pool(
         if vol.modified_epoch_of(id).is_some() {
             continue;
         }
-        if remaining == 0 {
+        build_full_path(vol, id, &mut path);
+        out.push((cand.vol_idx, id, PathBuf::from(&path)));
+    }
+    out
+}
+
+fn collect_general_hydrate_paths(
+    volumes: &[&VolumeIndex],
+    candidates: &[ScoredCandidate],
+    budget: usize,
+) -> Vec<(usize, u32, PathBuf)> {
+    let mut path = String::with_capacity(260);
+    let mut out = Vec::new();
+    for cand in candidates {
+        if out.len() >= budget {
             break;
         }
-        remaining -= 1;
-        build_full_path(vol, id, &mut path);
-        if let Some(meta) = query_file_meta(Path::new(&path)) {
-            vol.set_meta(id, meta);
-            metadata.insert((cand.vol_idx, id), meta);
+        let vol = volumes[cand.vol_idx];
+        let id = cand.local_id;
+        if vol.meta_of(id).is_some() {
+            continue;
         }
+        build_full_path(vol, id, &mut path);
+        out.push((cand.vol_idx, id, PathBuf::from(&path)));
     }
+    out
 }

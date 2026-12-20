@@ -3,10 +3,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{
+    HANDLE, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetCurrentThreadId, INFINITE, OpenEventW, ResetEvent,
-    SetEvent, WaitForMultipleObjects,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentThreadId, INFINITE, OpenEventW,
+    ReleaseMutex, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
@@ -468,6 +470,96 @@ impl Drop for GlobalHotkeyListener {
 }
 
 const INSTANCE_REPLACE_EVENT_NAME: PCWSTR = w!("Local\\RuneMacShellReplaceEvent");
+const DESKTOP_SESSION_MUTEX_NAME: PCWSTR = w!("Local\\RuneMacShellDesktopSessionMutex");
+
+/// Process-wide exclusive lock guaranteeing that at most one live `shell-app` instance owns the
+/// Windows desktop session (Explorer taskbar hiding, AppBar workarea, and restoration) at any time.
+///
+/// Acquired BEFORE `ExplorerGuard::engage` and released strictly AFTER `emergency_restore_all()`.
+/// Because Windows automatically marks a mutex `WAIT_ABANDONED` if its owning process crashes,
+/// abnormal exits never wedge subsequent launches.
+pub struct DesktopSessionLock {
+    mutex_handle: isize,
+}
+
+impl DesktopSessionLock {
+    /// Acquires the current user-session desktop lock, signaling any existing live instance to
+    /// exit and waiting up to `timeout_ms` for it to finish teardown and release the mutex.
+    ///
+    /// Returns `Err` if another instance still holds the desktop session after `timeout_ms`;
+    /// callers MUST abort startup rather than engaging `ExplorerGuard` concurrently.
+    pub fn acquire_or_handoff(timeout_ms: u32) -> Result<Self> {
+        Self::acquire_named(DESKTOP_SESSION_MUTEX_NAME, INSTANCE_REPLACE_EVENT_NAME, timeout_ms)
+    }
+
+    fn acquire_named(mutex_name: PCWSTR, replace_event_name: PCWSTR, timeout_ms: u32) -> Result<Self> {
+        let raw_handle = unsafe {
+            CreateMutexW(None, false, mutex_name)
+                .map_err(|e| ShellWin32Error::win32("CreateMutexW(DesktopSessionMutex)", e))?
+        };
+        let owned = OwnedHandle::from_raw(raw_handle).ok_or_else(|| {
+            ShellWin32Error::InvalidState("CreateMutexW(DesktopSessionMutex) null".into())
+        })?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            let wait = unsafe { WaitForSingleObject(owned.0, 0) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                let raw = owned.into_raw().0 as isize;
+                return Ok(Self { mutex_handle: raw });
+            }
+            if wait != WAIT_TIMEOUT {
+                return Err(ShellWin32Error::InvalidState(format!(
+                    "WaitForSingleObject(DesktopSessionMutex) unexpected status 0x{:x}",
+                    wait.0
+                )));
+            }
+            // Another instance currently owns the desktop session (either still booting pre-Frame-0
+            // or actively running/restoring). Repeatedly signal replace until it releases the lock.
+            signal_named_event(replace_event_name);
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(ShellWin32Error::InvalidState(format!(
+                    "timed out after {timeout_ms} ms waiting for previous NanoDock instance to release desktop session"
+                )));
+            }
+            let slice_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(100) as u32;
+            let wait_slice = unsafe { WaitForSingleObject(owned.0, slice_ms) };
+            if wait_slice == WAIT_OBJECT_0 || wait_slice == WAIT_ABANDONED {
+                let raw = owned.into_raw().0 as isize;
+                return Ok(Self { mutex_handle: raw });
+            }
+        }
+    }
+}
+
+impl Drop for DesktopSessionLock {
+    fn drop(&mut self) {
+        let raw = std::mem::take(&mut self.mutex_handle);
+        if raw != 0 {
+            let handle = HANDLE(raw as *mut c_void);
+            unsafe {
+                let _ = ReleaseMutex(handle);
+            }
+            let _ = OwnedHandle::from_raw(handle);
+        }
+    }
+}
+
+fn signal_named_event(event_name: PCWSTR) -> bool {
+    unsafe {
+        if let Ok(raw) = OpenEventW(EVENT_MODIFY_STATE, false, event_name)
+            && let Some(handle) = OwnedHandle::from_raw(raw)
+        {
+            let _ = SetEvent(handle.0);
+            return true;
+        }
+    }
+    false
+}
 
 /// Returns `true` while a live `shell-app` instance currently owns `Local\RuneMacShellReplaceEvent`.
 pub fn is_previous_shell_instance_active() -> bool {
@@ -483,15 +575,7 @@ pub fn is_previous_shell_instance_active() -> bool {
 /// state cleanly (`emergency_restore_all()`) and exit. Returns `true` if an active instance
 /// event was found and signaled.
 pub fn signal_previous_shell_instance() -> bool {
-    unsafe {
-        if let Ok(raw) = OpenEventW(EVENT_MODIFY_STATE, false, INSTANCE_REPLACE_EVENT_NAME)
-            && let Some(handle) = OwnedHandle::from_raw(raw)
-        {
-            let _ = SetEvent(handle.0);
-            return true;
-        }
-    }
-    false
+    signal_named_event(INSTANCE_REPLACE_EVENT_NAME)
 }
 
 /// Listens for `Local\RuneMacShellReplaceEvent` on a background thread so a newly launched
@@ -630,6 +714,50 @@ mod replace_listener_tests {
 
         drop(listener);
         assert!(!is_open(), "replace event must close once listener drops");
+    }
+
+    #[test]
+    fn p1_06_desktop_session_lock_enforces_single_owner_and_hands_off_cleanly() {
+        let pid = std::process::id();
+        let mutex_wide: Vec<u16> = format!("Local\\RuneMacShellSessionMutexTest_{pid}\0")
+            .encode_utf16()
+            .collect();
+        let event_wide: Vec<u16> = format!("Local\\RuneMacShellSessionEventTest_{pid}\0")
+            .encode_utf16()
+            .collect();
+        let mutex_name = PCWSTR(mutex_wide.as_ptr());
+        let event_name = PCWSTR(event_wide.as_ptr());
+
+        // Holder thread keeps the mutex on a separate OS thread (Win32 mutexes are reentrant on
+        // the same thread) and releases it only after receiving the replace signal.
+        let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let mutex_holder_vec = mutex_wide.clone();
+        let event_holder_vec = event_wide.clone();
+        let holder = thread::spawn(move || {
+            let m_name = PCWSTR(mutex_holder_vec.as_ptr());
+            let e_name = PCWSTR(event_holder_vec.as_ptr());
+            let lock = DesktopSessionLock::acquire_named(m_name, e_name, 500)
+                .expect("initial holder acquires lock");
+            let _ = locked_tx.send(());
+            // Keep holding until told to release.
+            let _ = release_rx.recv();
+            drop(lock);
+        });
+        locked_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+        // Short timeout MUST fail instead of letting a second instance take over concurrently.
+        assert!(
+            DesktopSessionLock::acquire_named(mutex_name, event_name, 150).is_err(),
+            "contending instance must fail when previous holder does not release in time"
+        );
+
+        // Once the first holder releases, the second instance acquires cleanly.
+        let _ = release_tx.send(());
+        let second = DesktopSessionLock::acquire_named(mutex_name, event_name, 2_000)
+            .expect("second instance acquires after first releases");
+        drop(second);
+        let _ = holder.join();
     }
 }
 

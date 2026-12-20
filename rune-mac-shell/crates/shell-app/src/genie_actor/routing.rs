@@ -254,11 +254,21 @@ pub(super) fn ensure_genie_compositor<'a>(
     compositor: &'a mut Option<GpuGenieCompositor>,
     now: Instant,
 ) -> Option<&'a mut GpuGenieCompositor> {
+    if let Some(existing) = compositor.as_ref()
+        && unsafe { existing.d3d11_device().GetDeviceRemovedReason() }.is_err()
+    {
+        *compositor = None;
+    }
     if compositor.is_none() {
         if !lifecycle.can_attempt_create(now) {
             return None;
         }
-        match GpuGenieCompositor::new() {
+        let created = match crate::os_services::live_window_capture::shared_bgra_d3d11_device() {
+            Ok(shared) => GpuGenieCompositor::new_with_device(shared.device)
+                .or_else(|_| GpuGenieCompositor::new()),
+            Err(_) => GpuGenieCompositor::new(),
+        };
+        match created {
             Ok(c) => {
                 *compositor = Some(c);
                 lifecycle.note_used(now);

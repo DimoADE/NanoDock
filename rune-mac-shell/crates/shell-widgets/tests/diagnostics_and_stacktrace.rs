@@ -91,3 +91,48 @@ fn runtime_trap_collects_stackframes_and_capture_io_only_in_dev_mode() {
     assert!(res_prod.trap.is_some());
     assert!(prod_logs.snapshot().is_empty());
 }
+
+#[test]
+fn non_dev_mode_compiled_widget_drops_sources_and_source_text() {
+    let src = r#"
+        pub fn manifest() { #{ id: "lean", name: "Lean", sizes: ["small"] } }
+        pub fn render(ctx) {
+            ui::tree(ui::glass_bg(), 60, 0.5, ui::text("t", "ok", "body", 12.0, "primary"))
+        }
+    "#;
+
+    let compiled_prod = compile_widget_source("lean.rn", "lean", src, false, None)
+        .expect("prod compile must succeed");
+    assert!(!compiled_prod.debug_info_enabled);
+    assert!(compiled_prod.source_text.is_empty());
+    assert!(
+        compiled_prod.sources.get(rune_script::SourceId::new(0)).is_none(),
+        "non-dev_mode must not retain full script source or line table in CompiledWidget.sources"
+    );
+
+    let eval_prod = eval_widget_sandboxed(SandboxEvalRequest {
+        compiled: &compiled_prod,
+        instance_id: 10,
+        generation: 1,
+        size: WidgetSize::Small,
+        dev_mode: false,
+        stress_once: None,
+        telemetry: Arc::new(HostTelemetrySnapshot::default()),
+        settings: Arc::new(BTreeMap::new()),
+        kv_store: Arc::new(WidgetKvStore::in_memory()),
+        net_service: Arc::new(SwrNetService::new_headless()),
+        logs: HostLogBuffer::new(false),
+        action_slot: None,
+    });
+    assert!(eval_prod.trap.is_none());
+    assert!(eval_prod.tree.is_some(), "prod widget must still render cleanly with empty Sources");
+
+    let compiled_dev = compile_widget_source("lean.rn", "lean", src, true, None)
+        .expect("dev compile must succeed");
+    assert!(compiled_dev.debug_info_enabled);
+    assert!(!compiled_dev.source_text.is_empty());
+    assert!(
+        compiled_dev.sources.get(rune_script::SourceId::new(0)).is_some(),
+        "dev_mode must retain Sources for runtime stacktrace symbolication"
+    );
+}

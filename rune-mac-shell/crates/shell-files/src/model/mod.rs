@@ -11,8 +11,8 @@ pub use entries::{
 };
 pub use location::{ArchiveUri, BrowseLocation, NETWORK_LOCATION_URI};
 pub use operations::{
-    BatchRenameItem, BatchRenameRule, ConflictPolicy, ShelfItem, TransferKind, TransferProgress,
-    UndoRecord,
+    BatchRenameItem, BatchRenameRule, ConflictPolicy, CreatedFileIdentity, OverwrittenBackup,
+    ShelfItem, TransferKind, TransferProgress, UndoRecord,
 };
 pub use system::{
     ArchivePreviewEntry, KnownFolderInfo, KnownFolderKind, OpenWithApp, PreviewContent,

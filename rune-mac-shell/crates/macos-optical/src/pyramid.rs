@@ -87,19 +87,18 @@ pub(crate) fn levels(sigma: f32, top: usize) -> (usize, f32) {
     (n, ((sigma * sigma - a * a) / (b * b - a * a)).clamp(0.0, 1.0))
 }
 
-pub(crate) fn plan_region_for_rect(
+pub(crate) fn plan_region_for_rect_in_bounds(
     rect: [f32; 4],
     sigma: f32,
-    viewport: (u32, u32),
+    bounds: [f32; 4],
 ) -> Option<Plan> {
     let (n, share) = levels(sigma, MIPS as usize - 1);
     let reach = sigma.min(SIGMAS[n]) * 3.0 + 2.0;
-    let v = [viewport.0 as f32, viewport.1 as f32];
     let region = [
-        (rect[0] - reach).max(0.0),
-        (rect[1] - reach).max(0.0),
-        (rect[0] + rect[2] + reach).min(v[0]),
-        (rect[1] + rect[3] + reach).min(v[1]),
+        (rect[0] - reach).max(bounds[0]),
+        (rect[1] - reach).max(bounds[1]),
+        (rect[0] + rect[2] + reach).min(bounds[2]),
+        (rect[1] + rect[3] + reach).min(bounds[3]),
     ];
     if region[2] <= region[0] || region[3] <= region[1] {
         return None;
@@ -520,16 +519,33 @@ impl PyramidPass {
         viewport: (u32, u32),
         requests: &[(u32, [f32; 4], f32, bool)],
     ) -> bool {
+        self.prepare_with_source_rect(device, queue, [0.0, 0.0], viewport, requests)
+    }
+
+    pub(crate) fn prepare_with_source_rect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source_origin: [f32; 2],
+        source_size: (u32, u32),
+        requests: &[(u32, [f32; 4], f32, bool)],
+    ) -> bool {
         self.records.clear();
         self.placed.clear();
-        let (vw, vh) = viewport;
-        if requests.is_empty() || vw == 0 || vh == 0 {
+        let (sw, sh) = source_size;
+        if requests.is_empty() || sw == 0 || sh == 0 {
             return self.note_idle_frame();
         }
+        let bounds = [
+            source_origin[0],
+            source_origin[1],
+            source_origin[0] + sw as f32,
+            source_origin[1] + sh as f32,
+        ];
 
         let mut need = [STEP; 2];
         for &(site_index, rect, sigma, down_only) in requests {
-            let Some(plan) = plan_region_for_rect(rect, sigma, viewport) else {
+            let Some(plan) = plan_region_for_rect_in_bounds(rect, sigma, bounds) else {
                 continue;
             };
             for (n, s) in need.iter_mut().zip(plan.size) {
@@ -554,7 +570,7 @@ impl PyramidPass {
         }
 
         self.idle_frames = 0;
-        let cap = [vw, vh].map(|v| (v.div_ceil(2) + STEP).next_multiple_of(STEP));
+        let cap = [sw, sh].map(|v| (v.div_ceil(2) + STEP).next_multiple_of(STEP));
         self.ensure_pyramid(device, need, cap);
         let Some(pyramid_size) = self.pyramid.as_ref().map(|p| p.size) else {
             return false;
@@ -563,10 +579,8 @@ impl PyramidPass {
             pyramid_size[0] as f32 * 2.0,
             pyramid_size[1] as f32 * 2.0,
         ];
-        // Rune's `Renderer::backdrop_frame` keeps backdrop copies full-frame ([0, 0], [vw, vh])
-        // whenever `El::effect_backdrop(true)` is present in the frame.
-        let corner = [0.0f32, 0.0];
-        let held = [vw.max(1) as f32, vh.max(1) as f32];
+        let corner = source_origin;
+        let held = [sw.max(1) as f32, sh.max(1) as f32];
 
         self.levels.clear();
         self.levels.resize(self.placed.len() * SLOTS * SLOT as usize, 0);

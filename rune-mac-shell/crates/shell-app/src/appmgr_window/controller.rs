@@ -209,13 +209,28 @@ impl AppMgrWindowController {
         self.handle.hide();
     }
 
-    fn release_enrichment(&mut self) {
+    pub(super) fn release_enrichment(&mut self) {
         self.cache.enrich_gen = self.cache.enrich_gen.wrapping_add(1);
-        self.cache.icons.clear();
+        self.has_loaded_once = false;
+        self.cache.apps = Vec::new();
+        self.cache.startups = Vec::new();
+        self.cache.privacy = Vec::new();
+        self.cache.blocked = Vec::new();
+        self.cache.processes = HashMap::new();
+        self.cache.quarantine = Vec::new();
+        self.cache.wizard_leftovers = HashMap::new();
+        self.cache.icons = HashMap::new();
+        self.cache.run_as_admin = HashMap::new();
+        self.cache.volumes = Vec::new();
+        self.cache.storage_analyzed = HashSet::new();
         self.handle.update_if(|state, _| {
-            for app in &mut state.apps {
-                app.icon_pixels = None;
-            }
+            state.apps = Vec::new();
+            state.quarantine = Vec::new();
+            state.migration_volumes = Vec::new();
+            state.sheet = shell_ui::app_manager::AppMgrSheet::None;
+            state.batch_selected_ids.clear();
+            state.open_menu = None;
+            state.toast_message = None;
             false
         });
     }
@@ -242,7 +257,7 @@ impl AppMgrWindowController {
             state.locale = locale;
             state.tiled_sidebar = tiled_sidebar;
         });
-        if locale_changed && self.has_loaded_once {
+        if locale_changed && self.has_loaded_once && self.open {
             self.reproject_cache_to_ui();
         }
         self.sync_backdrop();
@@ -304,6 +319,10 @@ impl AppMgrWindowController {
         self_weak: &Weak<Mutex<Self>>,
     ) {
         self.scan_in_flight = false;
+        if !self.open && !self.headless {
+            self.has_loaded_once = false;
+            return;
+        }
         self.has_loaded_once = true;
         self.cache.apps = output.apps;
         self.cache.startups = output.startups;
@@ -454,6 +473,7 @@ impl AppMgrWindowController {
         self.backdrop = None;
         self.window_handle = None;
         self.open = false;
+        self.release_enrichment();
     }
 
     fn apply_focus_request(&mut self, target: &AppMgrFocusTarget, start_uninstall: bool) -> bool {

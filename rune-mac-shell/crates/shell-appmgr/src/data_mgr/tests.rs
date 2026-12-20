@@ -343,3 +343,82 @@ fn list_ntfs_migration_volumes_includes_system_drive_with_space_metrics() {
         "expected system drive in migration volumes: {volumes:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn p1_03_migration_rejects_nested_junctions_instead_of_silently_dropping_them() {
+    let root = TempDirGuard::new("p1_03_nested_junction");
+    let src_dir = root.0.join("AppDataWithLink");
+    let external_target = root.0.join("ExternalTarget");
+    let nested_link = src_dir.join("linked_plugins");
+    let dst_dir = root.0.join("MovedTarget");
+
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&external_target).unwrap();
+    fs::write(src_dir.join("normal.txt"), b"ok").unwrap();
+    fs::write(external_target.join("plugin.dll"), b"plugin").unwrap();
+    create_directory_junction(&nested_link, &external_target).expect("create nested junction");
+
+    let plan = MigrationPlan {
+        app_id: "nested-link-app".into(),
+        app_name: "Nested Link App".into(),
+        source_dir: src_dir.clone(),
+        target_dir: dst_dir.clone(),
+        estimated_bytes: 2,
+    };
+
+    let err = migrate_directory_atomic(&plan, |_| {})
+        .expect_err("source containing nested junction must be rejected before copying");
+    assert!(matches!(err, AppMgrError::InvalidInput(_)));
+    assert!(nested_link.exists());
+    assert!(!dst_dir.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn p1_03_failed_rollback_does_not_report_rolled_back_and_preserves_backup() {
+    let root = TempDirGuard::new("p1_03_failed_rollback");
+    let src_dir = root.0.join("OriginData");
+    let dst_dir = root.0.join("MovedData");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("keep.dat"), b"precious").unwrap();
+
+    let plan = MigrationPlan {
+        app_id: "rollback-fail".into(),
+        app_name: "Rollback Fail".into(),
+        source_dir: src_dir.clone(),
+        target_dir: dst_dir.clone(),
+        estimated_bytes: 8,
+    };
+
+    let mut stages = Vec::new();
+    let err = migrate_directory_atomic_with_junction_fn(
+        &plan,
+        |p| stages.push(p.stage),
+        |link, _target| {
+            // Simulate a non-empty obstacle created at `link` so rollback rename cannot succeed.
+            fs::create_dir_all(link).unwrap();
+            fs::write(link.join("blocker.tmp"), b"x").unwrap();
+            Err(AppMgrError::Io("simulated junction failure".into()))
+        },
+    )
+    .expect_err("junction + rollback failure must return Err");
+
+    let msg = err.to_string();
+    assert!(msg.contains("backup preserved"), "error must expose preserved backup path: {msg}");
+    assert!(
+        !stages.contains(&MigrationStage::RolledBack),
+        "must NOT emit RolledBack when restoring original directory failed: {stages:?}"
+    );
+    let backup_dir = root.0.join("OriginData.__nano_migrate_bak");
+    assert_eq!(
+        fs::read(backup_dir.join("keep.dat")).unwrap(),
+        b"precious",
+        "original backup must remain preserved on disk"
+    );
+    assert_eq!(
+        fs::read(dst_dir.join("keep.dat")).unwrap(),
+        b"precious",
+        "target copy must also remain preserved when rollback fails"
+    );
+}

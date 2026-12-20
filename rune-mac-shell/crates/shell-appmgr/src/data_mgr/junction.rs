@@ -85,7 +85,13 @@ where
 
     remove_directory_junction(junction_dir)?;
     if let Err(rename_err) = fs::rename(&temp_restore, junction_dir) {
-        let _ = create_directory_junction(junction_dir, &target_dir);
+        if let Err(restore_err) = create_directory_junction(junction_dir, &target_dir) {
+            return Err(AppMgrError::Io(format!(
+                "failed to rename restored directory into place ({rename_err}); recreating junction also failed ({restore_err}); data remains preserved at {} and {}",
+                temp_restore.display(),
+                target_dir.display()
+            )));
+        }
         let _ = fs::remove_dir_all(&temp_restore);
         emit(
             &mut on_progress,
@@ -172,7 +178,15 @@ where
         if plan.source_dir.exists() && !is_directory_junction_or_reparse(&plan.source_dir) {
             let _ = fs::remove_dir(&plan.source_dir);
         }
-        let _ = fs::rename(&backup_dir, &plan.source_dir);
+        if let Err(restore_err) = fs::rename(&backup_dir, &plan.source_dir) {
+            // Preserve both `backup_dir` and `plan.target_dir` so no data is lost, and do NOT
+            // report `RolledBack` when restoration did not succeed.
+            return Err(AppMgrError::Io(format!(
+                "junction creation failed ({junc_err}); restoring original directory from {} failed ({restore_err}); backup preserved at {}",
+                backup_dir.display(),
+                backup_dir.display()
+            )));
+        }
         let _ = fs::remove_dir_all(&plan.target_dir);
         emit(
             &mut on_progress,

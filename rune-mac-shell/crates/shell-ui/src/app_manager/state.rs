@@ -15,7 +15,7 @@ use super::model::{
     AppMgrNav, AppMgrPopupMenu, AppMgrPreferences, AppMgrSheet, AppMgrWindowControl,
     AppMgrWindowControlCallback, AppPermissionRecord, AppSortMode, DataPathKind,
     LeftoverConfidence, LeftoverItem, MigrateSheetState, MigrationDriveOption, PermissionKind,
-    PrivacyPageFilter, QuarantineBatch, QuarantineItem, StartupSource, UninstallMode,
+    PrivacyPageFilter, QuarantineBatch, StartupSource, UninstallMode,
     UninstallStep, UninstallWizardState, format_mb,
 };
 
@@ -286,33 +286,27 @@ impl NanoAppManagerState {
             .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
             .collect();
         let folder_slug = if folder_slug.is_empty() { app.id.clone() } else { folder_slug };
-        let volumes = if self.migration_volumes.is_empty() {
-            default_fallback_volumes()
-        } else {
-            self.migration_volumes.clone()
-        };
+        let volumes = self.migration_volumes.clone();
         let src_drive = src.chars().next().map(|c| c.to_ascii_uppercase());
         let selected_vol = volumes
             .iter()
             .find(|v| v.drive_letter.chars().next().map(|c| c.to_ascii_uppercase()) != src_drive)
             .or_else(|| volumes.first())
-            .cloned()
-            .unwrap_or_else(|| MigrationDriveOption {
-                drive_letter: "C".into(),
-                root_path: r"C:\".into(),
-                label: String::new(),
-                free_mb: 120 * 1024,
-                total_mb: 512 * 1024,
-                is_system_drive: true,
-            });
+            .cloned();
         let s = app_mgr_strings(self.locale);
-        let dst = build_migration_target_path(&selected_vol.drive_letter, &folder_slug);
-        let target_free_label = format!("{}{}", s.free_space_prefix, format_mb(selected_vol.free_mb));
+        let (selected_drive, dst, target_free_label) = match selected_vol {
+            Some(vol) => {
+                let target = build_migration_target_path(&vol.drive_letter, &folder_slug);
+                let free_lbl = format!("{}{}", s.free_space_prefix, format_mb(vol.free_mb));
+                (vol.drive_letter, target, free_lbl)
+            }
+            None => (String::new(), String::new(), String::new()),
+        };
         self.sheet = AppMgrSheet::Migrate(MigrateSheetState {
             app_id: app.id.clone(),
             folder_slug,
             volumes,
-            selected_drive: selected_vol.drive_letter,
+            selected_drive,
             source_path: src,
             target_path: dst,
             data_mb: app.data_mb,
@@ -345,38 +339,15 @@ impl NanoAppManagerState {
 
     pub fn commit_wizard_quarantine(&mut self) {
         let AppMgrSheet::Uninstall(ref mut wiz) = self.sheet else { return };
+        if wiz.committing {
+            return;
+        }
         let app_id = wiz.app_id.clone();
-        let selected: Vec<LeftoverItem> = wiz.selected_items().cloned().collect();
-        let freed_mb: u64 = selected.iter().map(|i| i.size_mb).sum();
-        let ids: Vec<String> = selected.iter().map(|i| i.id.clone()).collect();
-        let app_name = self
-            .apps
-            .iter()
-            .find(|a| a.id == app_id)
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| app_id.clone());
-        let reg_count = selected.iter().filter(|i| i.is_registry).count();
-        self.quarantine.insert(
-            0,
-            QuarantineBatch {
-                id: format!("q-{}", self.quarantine.len() + 1),
-                app_name,
-                time_label: "刚刚".into(),
-                days_left: 30,
-                size_mb: freed_mb,
-                file_count: selected.len().saturating_sub(reg_count),
-                registry_count: reg_count.max(1),
-                expanded: true,
-                items: selected
-                    .into_iter()
-                    .map(|i| QuarantineItem {
-                        path: i.path, size_mb: i.size_mb, reason: i.reason, is_registry: i.is_registry,
-                    })
-                    .collect(),
-            },
-        );
-        wiz.freed_mb = freed_mb;
-        wiz.step = UninstallStep::Complete;
+        let ids: Vec<String> = wiz.selected_items().map(|i| i.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        wiz.committing = true;
         self.emit(AppMgrAction::WizardCommitQuarantine { app_id, leftover_ids: ids });
     }
 }
@@ -482,6 +453,7 @@ fn build_initial_wizard(app: &AppEntry, mode: UninstallMode, has_locks: bool) ->
         progress_pct: if has_locks { 0 } else { 42 },
         scan_elapsed_ms: 16,
         show_protected_skipped: false,
+        committing: false,
         freed_mb: 0,
         items: vec![
             LeftoverItem {
@@ -520,27 +492,8 @@ pub(super) fn build_migration_target_path(drive_letter: &str, folder_slug: &str)
         .trim_end_matches(['\\', '/'])
         .trim_end_matches(':')
         .to_ascii_uppercase();
-    let letter = if letter.is_empty() { "D".to_owned() } else { letter };
+    if letter.is_empty() {
+        return String::new();
+    }
     format!(r"{letter}:\NanoAppData\{folder_slug}")
-}
-
-pub(super) fn default_fallback_volumes() -> Vec<MigrationDriveOption> {
-    vec![
-        MigrationDriveOption {
-            drive_letter: "C".into(),
-            root_path: r"C:\".into(),
-            label: "Windows".into(),
-            free_mb: 128 * 1024,
-            total_mb: 512 * 1024,
-            is_system_drive: true,
-        },
-        MigrationDriveOption {
-            drive_letter: "D".into(),
-            root_path: r"D:\".into(),
-            label: "Data".into(),
-            free_mb: 342 * 1024,
-            total_mb: 1024 * 1024,
-            is_system_drive: false,
-        },
-    ]
 }

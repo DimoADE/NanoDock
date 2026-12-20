@@ -515,9 +515,9 @@ pub enum Label {
     AppMgrRetentionDays, AppMgrProtectSystemPaths, AppMgrMigrationRoot, AppMgrShowSystemComponents,
     AppMgrInterceptLaunchpad, AppMgrIndexSpotlight, AppMgrConfirmForceUninstall, AppMgrOpenWindow,
     AppMgrEmptyQuarantine, ShortcutOpenAppManager, RadialBuiltinAppManager,
-    ImportTaskbar, TaskbarFrequent, DockManualOnly, LauncherStartStore, StartMenuWinKey,
+    ImportTaskbar, TaskbarFrequent, DockManualOnly, LauncherStartStore,
     Components,
-    UpdateSection, AutoCheckUpdates, UpdateStatus, CheckForUpdates, DownloadAndInstallUpdate,
+    UpdateSection, AutoCheckUpdates, AutoInstallUpdates, UpdateStatus, CheckForUpdates, DownloadAndInstallUpdate,
     SkipThisVersion, OpenReleasePage, NanoWindowOpenBehavior, NanoWindowOpenNew, NanoWindowOpenPreferExisting,
 }
 

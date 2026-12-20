@@ -422,18 +422,19 @@ fn mutate_monitor_prefs(
     runtime: &ShellRuntime,
     edit: impl FnOnce(&mut shell_win32::NanoMonitorPreferences),
 ) {
-    let mut store = runtime
-        .settings_store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut cfg = store.settings().clone();
-    edit(&mut cfg.preferences.nano_monitor);
-    cfg.preferences.nano_monitor.normalize();
-    let _ = store.update(cfg);
-    drop(store);
-    runtime.record_self_settings_write();
-    runtime.sync_monitor_preferences();
-    runtime.refresh_settings_window();
+    match runtime.commit_settings_persisted(|cfg| {
+        edit(&mut cfg.preferences.nano_monitor);
+        cfg.preferences.nano_monitor.normalize();
+    }) {
+        Ok(commit) if commit.changed => {
+            runtime.sync_monitor_preferences();
+            runtime.refresh_settings_window();
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("[shell-app] mutate_monitor_prefs failed: {err}");
+        }
+    }
 }
 
 pub(crate) fn resolve_affinity_mask(

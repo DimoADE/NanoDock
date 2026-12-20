@@ -1,9 +1,11 @@
 //! Compact Structure-of-Arrays (SoA) per-volume memory index.
 //!
 
+use super::fid_table::{FidTable, NodeFids, hashmap_bytes, shrink_vec_with_headroom};
 use super::meta_cache::MetaCache;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rustc_hash::FxHashMap;
+use std::mem::size_of;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
@@ -14,15 +16,17 @@ use crate::usn::types::{Fid, Usn, VolumeFsKind, file_attr};
 /// Sentinel `parent_ids` value denoting a direct child of the volume root.
 pub const PARENT_ROOT: u32 = u32::MAX;
 
-/// Compact `attr_bits` bitflags stored per node (2 bytes).
+/// Compact `attr_bits` bitflags stored per node (1 byte).
 pub mod node_attr {
-    pub const DIR: u16 = 1 << 0;
-    pub const HIDDEN: u16 = 1 << 1;
-    pub const SYSTEM: u16 = 1 << 2;
-    pub const DELETED: u16 = 1 << 3;
-    pub const NON_ASCII: u16 = 1 << 4;
-    pub const REPARSE: u16 = 1 << 5;
+    pub const DIR: u8 = 1 << 0;
+    pub const HIDDEN: u8 = 1 << 1;
+    pub const SYSTEM: u8 = 1 << 2;
+    pub const DELETED: u8 = 1 << 3;
+    pub const NON_ASCII: u8 = 1 << 4;
+    pub const REPARSE: u8 = 1 << 5;
 }
+
+pub use super::exclude::ExcludeFilter;
 
 /// Lazily hydrated file metadata (size + UTC modified timestamp in Unix seconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,97 +35,10 @@ pub struct LazyMeta {
     pub modified_epoch_secs: i64,
 }
 
-/// Compiled path/segment exclusion filter applied during indexing and live USN updates.
-#[derive(Debug, Clone, Default)]
-pub struct ExcludeFilter {
-    /// Exact lowercase directory/file names (e.g. `"$recycle.bin"`, `"system volume information"`).
-    segment_names: Vec<String>,
-    /// Lowercase path substrings containing `\` (e.g. `"windows\\winsxs"`).
-    path_substrings: Vec<String>,
-}
-
-impl ExcludeFilter {
-    /// Default Windows system noise exclusions keeping memory compact and results clean.
-    pub fn default_patterns() -> Vec<String> {
-        vec![
-            "$Recycle.Bin".to_string(),
-            "System Volume Information".to_string(),
-            r"Windows\WinSxS".to_string(),
-            r"Windows\servicing".to_string(),
-            "$Extend".to_string(),
-        ]
-    }
-
-    pub fn from_patterns(patterns: &[String]) -> Self {
-        let mut segment_names = Vec::new();
-        let mut path_substrings = Vec::new();
-        for raw in patterns {
-            let norm = raw.trim().replace('/', "\\").to_ascii_lowercase();
-            let norm = norm.trim_matches('\\').to_string();
-            if norm.is_empty() {
-                continue;
-            }
-            if norm.contains('\\') {
-                path_substrings.push(norm);
-            } else {
-                segment_names.push(norm);
-            }
-        }
-        Self {
-            segment_names,
-            path_substrings,
-        }
-    }
-
-    /// Fast single-name check (no path building required).
-    #[inline]
-    pub fn matches_segment_lower(&self, lower_name: &str) -> bool {
-        // Always exclude internal NTFS root metadata files ($MFT, $LogFile, $Bitmap, etc.).
-        if lower_name.starts_with('$')
-            && matches!(
-                lower_name,
-                "$mft"
-                    | "$mftmirr"
-                    | "$logfile"
-                    | "$volume"
-                    | "$attrdef"
-                    | "$bitmap"
-                    | "$boot"
-                    | "$badclus"
-                    | "$secure"
-                    | "$upcase"
-                    | "$extend"
-                    | "$usnjrnl"
-                    | "$objid"
-                    | "$quota"
-                    | "$reparse"
-                    | "$rmmetadata"
-                    | "$recycle.bin"
-            )
-        {
-            return true;
-        }
-        self.segment_names.iter().any(|s| s == lower_name)
-    }
-
-    /// Checks whether a lowercased full path matches any multi-segment exclusion pattern.
-    #[inline]
-    pub fn matches_path_lower(&self, lower_full_path: &str) -> bool {
-        self.path_substrings
-            .iter()
-            .any(|sub| lower_full_path.contains(sub.as_str()))
-    }
-
-    #[inline]
-    pub fn has_path_rules(&self) -> bool {
-        !self.path_substrings.is_empty()
-    }
-}
-
 /// Converts Win32 `FILE_ATTRIBUTE_*` bitmask + ASCII check into compact `node_attr` bits.
 #[inline]
-pub fn encode_attr_bits(file_attributes: u32, is_ascii: bool) -> u16 {
-    let mut bits = 0u16;
+pub fn encode_attr_bits(file_attributes: u32, is_ascii: bool) -> u8 {
+    let mut bits = 0u8;
     if file_attributes & file_attr::DIRECTORY != 0 {
         bits |= node_attr::DIR;
     }
@@ -140,14 +57,32 @@ pub fn encode_attr_bits(file_attributes: u32, is_ascii: bool) -> u16 {
     bits
 }
 
-#[derive(Default)]
-struct VolumeWriteState {
-    fid_to_node: FxHashMap<Fid, u32>,
-    // Append-only until a remap, which starts a new vector. A snapshot can safely
-    // serialize its original prefix while the writer continues to append.
-    node_fids: Arc<RwLock<Vec<Fid>>>,
-    pending_parent_fids: Vec<Fid>,
-    dead_bytes: usize,
+pub(super) struct VolumeWriteState {
+    pub(super) fid_table: FidTable,
+    pub(super) pending_parent_fids: Vec<Fid>,
+    pub(super) free_list: Vec<u32>,
+    pub(super) dead_bytes: usize,
+}
+
+impl VolumeWriteState {
+    fn new(fs_kind: VolumeFsKind) -> Self {
+        Self {
+            fid_table: FidTable::new(fs_kind),
+            pending_parent_fids: Vec::new(),
+            free_list: Vec::new(),
+            dead_bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_snapshot_fids_for_test(fids: Arc<RwLock<NodeFids>>) -> Self {
+        Self {
+            fid_table: FidTable::from_snapshot_fids_for_test(fids),
+            pending_parent_fids: Vec::new(),
+            free_list: Vec::new(),
+            dead_bytes: 0,
+        }
+    }
 }
 
 // Allocate compatibility slots only for pages accessed through lower_name_of().
@@ -209,29 +144,30 @@ pub struct VolumeIndex {
     pub arena: StringArena,
     pub name_offsets: Vec<u32>,
     pub name_lens: Vec<u16>,
-    folded: FxHashMap<u32, NameSpan>,
+    pub(super) folded: FxHashMap<u32, NameSpan>,
     // Only the legacy borrowed lowercase accessor needs owned ASCII conversions.
-    ascii_compat: OnceLock<Vec<LowercasePage>>,
+    pub(super) ascii_compat: OnceLock<Vec<LowercasePage>>,
     pub parent_ids: Vec<u32>,
     pub ext_table: ExtTable,
     pub ext_ids: Vec<u16>,
-    pub attr_bits: Vec<u16>,
-    /// Optional per-node last observed USN (allocated lazily on NTFS/ReFS MFT scans).
-    pub node_usns: Vec<Usn>,
+    pub attr_bits: Vec<u8>,
+    /// Compact dynamically-shifted per-node USN (`0` = unset, `1 + (usn >> usn_shift)`).
+    pub(super) node_usns: Vec<u32>,
+    usn_shift: u8,
     /// Optional dense modified UTC epoch seconds (allocated lazily on Tier C scans).
     pub modified_secs: Vec<i64>,
     /// Optional dense file size in bytes (allocated lazily on Tier C scans).
     pub size_bytes: Vec<u64>,
     /// Sparse live modified timestamps from incremental USN records (avoids dense alloc on NTFS).
-    live_modified_secs: FxHashMap<u32, i64>,
+    pub(super) live_modified_secs: FxHashMap<u32, i64>,
 
-    writer: Option<Box<VolumeWriteState>>,
+    pub(super) writer: Option<Box<VolumeWriteState>>,
     // Sparse pinyin initials (populated only for filenames containing CJK ideographs).
     pub pinyin_arena: StringArena,
     pub pinyin_spans: FxHashMap<u32, NameSpan>,
 
     // Sparse lazily hydrated file size & modified timestamp cache.
-    meta_cache: Mutex<MetaCache>,
+    pub(super) meta_cache: Mutex<MetaCache>,
     pub live_count: usize,
 }
 
@@ -261,10 +197,11 @@ impl VolumeIndex {
             ext_ids: Vec::new(),
             attr_bits: Vec::new(),
             node_usns: Vec::new(),
+            usn_shift: 0,
             modified_secs: Vec::new(),
             size_bytes: Vec::new(),
             live_modified_secs: FxHashMap::default(),
-            writer: Some(Box::default()),
+            writer: Some(Box::new(VolumeWriteState::new(fs_kind))),
             pinyin_arena: StringArena::default(),
             pinyin_spans: FxHashMap::default(),
             meta_cache: Mutex::default(),
@@ -292,6 +229,7 @@ impl VolumeIndex {
             ext_ids: self.ext_ids.clone(),
             attr_bits: self.attr_bits.clone(),
             node_usns: self.node_usns.clone(),
+            usn_shift: self.usn_shift,
             modified_secs: self.modified_secs.clone(),
             size_bytes: self.size_bytes.clone(),
             live_modified_secs: self.live_modified_secs.clone(),
@@ -303,26 +241,52 @@ impl VolumeIndex {
         }
     }
 
-    fn writer(&mut self) -> &mut VolumeWriteState {
+    pub(super) fn writer(&mut self) -> &mut VolumeWriteState {
         self.writer
             .as_deref_mut()
             .expect("cannot mutate a published index")
     }
 
-    pub(crate) fn snapshot_fids(&self) -> Option<Arc<RwLock<Vec<Fid>>>> {
-        self.writer.as_ref().map(|w| Arc::clone(&w.node_fids))
+    pub(crate) fn snapshot_fids(&self) -> Option<Arc<RwLock<NodeFids>>> {
+        self.writer.as_ref().map(|w| w.fid_table.shared_fids())
     }
 
     #[cfg(test)]
-    pub(crate) fn attach_snapshot_fids_for_test(&mut self, fids: Arc<RwLock<Vec<Fid>>>) {
-        self.writer = Some(Box::new(VolumeWriteState {
-            node_fids: fids,
-            ..VolumeWriteState::default()
-        }));
+    pub(crate) fn attach_snapshot_fids_for_test(&mut self, fids: Arc<RwLock<NodeFids>>) {
+        self.writer = Some(Box::new(VolumeWriteState::from_snapshot_fids_for_test(fids)));
     }
 
     pub(crate) fn node_for_fid(&self, fid: Fid) -> Option<u32> {
-        self.writer.as_ref()?.fid_to_node.get(&fid).copied()
+        self.writer.as_ref()?.fid_table.lookup(fid, &self.attr_bits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_compact64_fids(&self) -> bool {
+        self.writer
+            .as_ref()
+            .is_some_and(|w| w.fid_table.is_compact64())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sorted_fid_prefix_len(&self) -> usize {
+        self.writer
+            .as_ref()
+            .map_or(0, |w| w.fid_table.sorted_prefix_len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fid_delta_len(&self) -> usize {
+        self.writer.as_ref().map_or(0, |w| w.fid_table.delta_len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_list_len(&self) -> usize {
+        self.writer.as_ref().map_or(0, |w| w.free_list.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_modified_secs_len(&self) -> usize {
+        self.live_modified_secs.len()
     }
 
     pub fn reserve(&mut self, additional: usize) {
@@ -331,9 +295,17 @@ impl VolumeIndex {
         self.parent_ids.reserve(additional);
         self.ext_ids.reserve(additional);
         self.attr_bits.reserve(additional);
-        let w = self.writer();
-        w.node_fids.write().reserve(additional);
-        w.fid_to_node.reserve(additional);
+        self.writer().fid_table.reserve(additional);
+    }
+
+    pub(crate) fn reserve_for_snapshot(&mut self, count: usize) {
+        let total = count.saturating_add(headroom_for_len(count));
+        self.name_offsets.reserve_exact(total);
+        self.name_lens.reserve_exact(total);
+        self.parent_ids.reserve_exact(total);
+        self.ext_ids.reserve_exact(total);
+        self.attr_bits.reserve_exact(total);
+        self.writer().fid_table.reserve(total);
     }
 
     /// Inserts a record during bulk MFT loading (parent_fid resolved later by [`finalize_parents`]).
@@ -367,9 +339,42 @@ impl VolumeIndex {
         fid: Fid,
         parent: u32,
         name: &str,
-        attrs: u16,
+        attrs: u8,
         py: Option<&str>,
     ) -> u32 {
+        if let Some(id) = self.pop_reusable_slot() {
+            let idx = id as usize;
+            self.folded.remove(&id);
+            self.pinyin_spans.remove(&id);
+            self.live_modified_secs.remove(&id);
+            self.meta_cache.get_mut().remove(id);
+            {
+                let attr_bits = &self.attr_bits;
+                let w = self
+                    .writer
+                    .as_deref_mut()
+                    .expect("cannot mutate a published index");
+                w.fid_table.reuse_slot(id, fid, attr_bits);
+            }
+            let (span, ext) = self.store_name(id, name, attrs, py);
+            self.name_offsets[idx] = span.offset;
+            self.name_lens[idx] = span.len;
+            self.parent_ids[idx] = parent;
+            self.ext_ids[idx] = ext;
+            self.attr_bits[idx] = attrs;
+            if let Some(slot) = self.node_usns.get_mut(idx) {
+                *slot = 0;
+            }
+            if let Some(slot) = self.modified_secs.get_mut(idx) {
+                *slot = UNKNOWN_MODIFIED_SECS;
+            }
+            if let Some(slot) = self.size_bytes.get_mut(idx) {
+                *slot = UNKNOWN_SIZE_BYTES;
+            }
+            self.live_count += 1;
+            return id;
+        }
+
         let id = self.len() as u32;
         let (span, ext) = self.store_name(id, name, attrs, py);
         self.name_offsets.push(span.offset);
@@ -386,14 +391,42 @@ impl VolumeIndex {
         if !self.size_bytes.is_empty() {
             self.size_bytes.push(UNKNOWN_SIZE_BYTES);
         }
-        let w = self.writer();
-        w.node_fids.write().push(fid);
-        w.fid_to_node.insert(fid, id);
+        {
+            let attr_bits = &self.attr_bits;
+            let w = self
+                .writer
+                .as_deref_mut()
+                .expect("cannot mutate a published index");
+            w.fid_table.push(fid, attr_bits);
+        }
         self.live_count += 1;
         id
     }
 
-    fn store_name(&mut self, id: u32, name: &str, attrs: u16, py: Option<&str>) -> (NameSpan, u16) {
+    fn pop_reusable_slot(&mut self) -> Option<u32> {
+        let attr_bits = &self.attr_bits;
+        let w = self
+            .writer
+            .as_deref_mut()
+            .expect("cannot mutate a published index");
+        if !w.pending_parent_fids.is_empty() {
+            return None;
+        }
+        let min_reusable = w.fid_table.sorted_prefix_len();
+        while let Some(candidate) = w.free_list.pop() {
+            let idx = candidate as usize;
+            if idx >= min_reusable
+                && attr_bits
+                    .get(idx)
+                    .is_some_and(|&b| (b & node_attr::DELETED) != 0)
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn store_name(&mut self, id: u32, name: &str, attrs: u8, py: Option<&str>) -> (NameSpan, u16) {
         self.ascii_compat.take();
         let span = self.arena.push_str(name);
         let is_dir = attrs & node_attr::DIR != 0;
@@ -428,10 +461,21 @@ impl VolumeIndex {
             }
         }
         self.apply_exclude_filter(exclude);
-        self.shrink_to_fit();
+        self.finish_bulk_load();
     }
 
-    /// Reclaims excess `Vec` / `HashMap` / `StringArena` growth slack after bulk MFT or snapshot load.
+    /// Seals the sorted FID prefix (compacting to 64-bit NTFS mode when possible) and shrinks
+    /// columns with headroom to prevent immediate 2x reallocation on the first live USN event.
+    pub(crate) fn finish_bulk_load(&mut self) {
+        let fs_kind = self.fs_kind;
+        let attr_bits = &self.attr_bits;
+        if let Some(w) = self.writer.as_deref_mut() {
+            w.fid_table.finalize_bulk(fs_kind, attr_bits);
+        }
+        self.shrink_with_headroom();
+    }
+
+    /// Reclaims excess `Vec` / `HashMap` / `StringArena` growth slack tightly to current length.
     pub fn shrink_to_fit(&mut self) {
         self.arena.shrink_to_fit();
         self.name_offsets.shrink_to_fit();
@@ -447,96 +491,46 @@ impl VolumeIndex {
         self.pinyin_arena.shrink_to_fit();
         self.pinyin_spans.shrink_to_fit();
         if let Some(w) = self.writer.as_deref_mut() {
-            w.fid_to_node.shrink_to_fit();
-            w.node_fids.write().shrink_to_fit();
+            w.fid_table.shrink_to_fit();
+            w.free_list.shrink_to_fit();
             w.pending_parent_fids.clear();
             w.pending_parent_fids.shrink_to_fit();
         }
     }
 
-    /// Resolve every path rule before propagating exclusions, even for child-first MFT data.
-    pub fn apply_exclude_filter(&mut self, exclude: &ExcludeFilter) {
-        let mut state = vec![0; self.len()];
-        let mut buf = String::new();
-        for (idx, mark) in state.iter_mut().enumerate() {
-            let id = idx as u32;
-            buf.clear();
-            buf.push_str(self.folded_or_raw(id));
-            buf.make_ascii_lowercase();
-            if self.is_deleted(id) || exclude.matches_segment_lower(&buf) {
-                *mark = 2;
-            } else if exclude.has_path_rules() {
-                crate::index::tree_path::build_lower_full_path(self, id, &mut buf);
-                if exclude.matches_path_lower(&buf) {
-                    *mark = 2;
-                }
-            }
+    /// Reclaims excess growth slack while keeping a modest headroom on dense columns and string
+    /// arenas so incremental USN creates do not trigger full-column 2x doubling.
+    pub fn shrink_with_headroom(&mut self) {
+        let headroom = headroom_for_len(self.len());
+        let arena_headroom = if self.arena.len_bytes() == 0 {
+            0
+        } else {
+            (self.arena.len_bytes() / 32).clamp(1_024, 2 * 1024 * 1024)
+        };
+        let py_headroom = if self.pinyin_arena.len_bytes() == 0 {
+            0
+        } else {
+            (self.pinyin_arena.len_bytes() / 32).clamp(256, 256 * 1024)
+        };
+        self.arena.shrink_with_headroom(arena_headroom);
+        shrink_vec_with_headroom(&mut self.name_offsets, headroom);
+        shrink_vec_with_headroom(&mut self.name_lens, headroom);
+        self.folded.shrink_to_fit();
+        shrink_vec_with_headroom(&mut self.parent_ids, headroom);
+        shrink_vec_with_headroom(&mut self.ext_ids, headroom);
+        shrink_vec_with_headroom(&mut self.attr_bits, headroom);
+        shrink_vec_with_headroom(&mut self.node_usns, headroom);
+        shrink_vec_with_headroom(&mut self.modified_secs, headroom);
+        shrink_vec_with_headroom(&mut self.size_bytes, headroom);
+        self.live_modified_secs.shrink_to_fit();
+        self.pinyin_arena.shrink_with_headroom(py_headroom);
+        self.pinyin_spans.shrink_to_fit();
+        if let Some(w) = self.writer.as_deref_mut() {
+            w.fid_table.shrink_with_headroom(headroom);
+            w.free_list.shrink_to_fit();
+            w.pending_parent_fids.clear();
+            w.pending_parent_fids.shrink_to_fit();
         }
-        if !state.contains(&2) {
-            return;
-        }
-        for idx in 0..state.len() {
-            if state[idx] == 0 {
-                is_ancestor_excluded(idx, &self.parent_ids, &mut state);
-            }
-        }
-        let mut count = 0;
-        let remap: Vec<u32> = state
-            .iter()
-            .map(|&mark| {
-                if mark == 2 {
-                    return PARENT_ROOT;
-                }
-                let id = count;
-                count += 1;
-                id
-            })
-            .collect();
-        let mut compact = Self::new(
-            self.volume_id,
-            self.mount_point.clone(),
-            self.volume_guid.clone(),
-            self.label.clone(),
-            self.fs_kind,
-        );
-        compact.last_usn = self.last_usn;
-        compact.usn_journal_id = self.usn_journal_id;
-        compact.reserve(count as usize);
-        let ids = self.snapshot_fids().expect("writer");
-        let fids = ids.read();
-        for (idx, &new_id) in remap.iter().enumerate() {
-            if new_id == PARENT_ROOT {
-                continue;
-            }
-            let old = idx as u32;
-            let parent = remap
-                .get(self.parent_ids[idx] as usize)
-                .copied()
-                .unwrap_or(PARENT_ROOT);
-            compact.push_encoded(
-                fids[idx],
-                parent,
-                self.name_of(old),
-                self.attr_bits[idx],
-                self.pinyin_of(old),
-            );
-            let usn = self.node_usn_of(old);
-            if usn != 0 {
-                compact.set_node_usn(new_id, usn);
-            }
-            if let (Some(sz), Some(mt)) = (
-                self.size_bytes.get(idx).copied().filter(|&v| v != UNKNOWN_SIZE_BYTES),
-                self.modified_secs.get(idx).copied().filter(|&v| v != UNKNOWN_MODIFIED_SECS),
-            ) {
-                compact.set_node_known_meta(new_id, sz, mt);
-            } else if let Some(&mt) = self.live_modified_secs.get(&old) {
-                compact.set_node_modified_secs(new_id, mt);
-            }
-            if let Some(meta) = self.meta_cache.get_mut().get(old) {
-                compact.set_meta(new_id, meta);
-            }
-        }
-        *self = compact;
     }
 
     #[inline]
@@ -654,13 +648,33 @@ impl VolumeIndex {
     #[inline]
     pub fn set_node_usn(&mut self, local_id: u32, usn: Usn) {
         let idx = local_id as usize;
-        if idx >= self.len() || (usn == 0 && self.node_usns.is_empty()) {
+        if idx >= self.len() {
+            return;
+        }
+        if usn <= 0 {
+            if let Some(slot) = self.node_usns.get_mut(idx) {
+                *slot = 0;
+            }
             return;
         }
         if self.node_usns.len() < self.len() {
             self.node_usns.resize(self.len(), 0);
         }
-        self.node_usns[idx] = usn;
+        let mut needed_shift = self.usn_shift;
+        while (usn >> needed_shift) >= i64::from(u32::MAX) {
+            needed_shift += 1;
+        }
+        if needed_shift > self.usn_shift {
+            let delta = u32::from(needed_shift - self.usn_shift);
+            for slot in &mut self.node_usns {
+                if *slot != 0 {
+                    let scaled = (*slot - 1).checked_shr(delta).unwrap_or(0);
+                    *slot = scaled + 1;
+                }
+            }
+            self.usn_shift = needed_shift;
+        }
+        self.node_usns[idx] = ((usn >> self.usn_shift) as u32) + 1;
     }
 
     #[inline]
@@ -698,7 +712,22 @@ impl VolumeIndex {
 
     #[inline]
     pub fn node_usn_of(&self, local_id: u32) -> Usn {
-        self.node_usns.get(local_id as usize).copied().unwrap_or(0)
+        let stored = self.node_usns.get(local_id as usize).copied().unwrap_or(0);
+        if stored == 0 {
+            0
+        } else {
+            i64::from(stored - 1) << self.usn_shift
+        }
+    }
+
+    /// Returns persisted modified timestamp excluding transient LRU `meta_cache` entries.
+    #[inline]
+    pub(crate) fn live_modified_secs_of(&self, local_id: u32) -> Option<i64> {
+        if let Some(&secs) = self.live_modified_secs.get(&local_id) {
+            return (secs != UNKNOWN_MODIFIED_SECS).then_some(secs);
+        }
+        let secs = *self.modified_secs.get(local_id as usize)?;
+        (secs != UNKNOWN_MODIFIED_SECS).then_some(secs)
     }
 
     #[inline]
@@ -724,14 +753,23 @@ impl VolumeIndex {
 
     /// Marks a node deleted and decrements `live_count` if it was previously live.
     pub fn mark_deleted(&mut self, local_id: u32) {
-        if let Some(bits) = self.attr_bits.get_mut(local_id as usize)
+        let idx = local_id as usize;
+        if let Some(bits) = self.attr_bits.get_mut(idx)
             && (*bits & node_attr::DELETED) == 0
         {
             *bits |= node_attr::DELETED;
             self.live_count = self.live_count.saturating_sub(1);
+            self.live_modified_secs.remove(&local_id);
+            if let Some(slot) = self.modified_secs.get_mut(idx) {
+                *slot = UNKNOWN_MODIFIED_SECS;
+            }
+            if let Some(slot) = self.node_usns.get_mut(idx) {
+                *slot = 0;
+            }
             let w = self.writer();
-            let fid = w.node_fids.read()[local_id as usize];
-            w.fid_to_node.remove(&fid);
+            if w.fid_table.on_delete(local_id) {
+                w.free_list.push(local_id);
+            }
             self.retire_name(local_id);
             self.invalidate_known_meta(local_id);
             self.compact_if_needed();
@@ -743,29 +781,6 @@ impl VolumeIndex {
         let folded = self.folded.remove(&id).unwrap_or_default();
         let py = self.pinyin_spans.remove(&id).unwrap_or_default();
         self.writer().dead_bytes += len as usize + folded.len as usize + py.len as usize;
-    }
-
-    fn compact_if_needed(&mut self) {
-        let bytes = self.arena.len_bytes() + self.pinyin_arena.len_bytes();
-        let dead = self.writer().dead_bytes;
-        if dead <= bytes / 4 {
-            return;
-        }
-        let mut names = StringArena::with_capacity(bytes - dead);
-        let mut pinyin = StringArena::default();
-        for i in 0..self.len() {
-            let span = names.push_str(self.name_of(i as u32));
-            self.name_offsets[i] = span.offset;
-        }
-        for span in self.folded.values_mut() {
-            *span = names.push_str(self.arena.slice(*span));
-        }
-        for span in self.pinyin_spans.values_mut() {
-            *span = pinyin.push_str(self.pinyin_arena.slice(*span));
-        }
-        self.arena = names;
-        self.pinyin_arena = pinyin;
-        self.writer().dead_bytes = 0;
     }
 
     /// Updates an existing node's name, parent, attributes, and pinyin in place.
@@ -783,9 +798,7 @@ impl VolumeIndex {
         }
         if self.is_deleted(local_id) {
             self.live_count += 1;
-            let w = self.writer();
-            let fid = w.node_fids.read()[idx];
-            w.fid_to_node.insert(fid, local_id);
+            self.writer().fid_table.on_revive(local_id);
         }
         self.retire_name(local_id);
         let attrs = encode_attr_bits(file_attributes, name.is_ascii());
@@ -799,56 +812,38 @@ impl VolumeIndex {
         self.compact_if_needed();
     }
 
-    /// Estimate allocated column, arena, and hash table capacities.
+    /// Estimate allocated column, arena, and hash table capacities (including `hashbrown` slack).
     pub fn estimated_memory_bytes(&self) -> usize {
         let writer = self.writer.as_ref().map_or(0, |w| {
-            (w.node_fids.read().capacity() + w.pending_parent_fids.capacity()) * size_of::<Fid>()
-                + w.fid_to_node.capacity() * size_of::<(Fid, u32)>()
+            w.fid_table.estimated_memory_bytes()
+                + w.pending_parent_fids.capacity() * size_of::<Fid>()
+                + w.free_list.capacity() * size_of::<u32>()
         });
         writer
-            + (self.name_offsets.capacity() + self.parent_ids.capacity()) * 4
-            + (self.name_lens.capacity() + self.attr_bits.capacity() + self.ext_ids.capacity()) * 2
-            + (self.node_usns.capacity() + self.modified_secs.capacity() + self.size_bytes.capacity()) * 8
+            + (self.name_offsets.capacity() + self.parent_ids.capacity() + self.node_usns.capacity())
+                * size_of::<u32>()
+            + (self.name_lens.capacity() + self.ext_ids.capacity()) * size_of::<u16>()
+            + self.attr_bits.capacity()
+            + (self.modified_secs.capacity() + self.size_bytes.capacity()) * size_of::<u64>()
             + self.arena.capacity_bytes()
             + self.pinyin_arena.capacity_bytes()
-            + (self.folded.capacity() + self.pinyin_spans.capacity() + self.live_modified_secs.capacity()) * 16
+            + hashmap_bytes::<u32, NameSpan>(self.folded.capacity())
+            + hashmap_bytes::<u32, NameSpan>(self.pinyin_spans.capacity())
+            + hashmap_bytes::<u32, i64>(self.live_modified_secs.capacity())
             + self.meta_cache.lock().estimated_bytes()
             + self.ext_table.estimated_bytes()
     }
 }
 
-fn is_ancestor_excluded(start: usize, parent_ids: &[u32], state: &mut [u8]) -> bool {
-    let mut chain = [0usize; 128];
-    let mut depth = 0usize;
-    let mut cur = start;
-    let mut excluded = false;
-
-    while depth < chain.len() {
-        match state[cur] {
-            1 => {
-                excluded = false;
-                break;
-            }
-            2 => {
-                excluded = true;
-                break;
-            }
-            _ => {}
-        }
-        chain[depth] = cur;
-        depth += 1;
-        let p = parent_ids[cur];
-        if p == PARENT_ROOT || (p as usize) >= parent_ids.len() || (p as usize) == cur {
-            break;
-        }
-        cur = p as usize;
+#[inline]
+fn headroom_for_len(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else if len < 4_096 {
+        (len / 4).clamp(64, 4_096)
+    } else {
+        (len / 32).clamp(4_096, 32_768)
     }
-
-    let mark = if excluded { 2 } else { 1 };
-    for &node in &chain[..depth] {
-        state[node] = mark;
-    }
-    excluded
 }
 
 fn normalize_mount_point(raw: &str) -> String {

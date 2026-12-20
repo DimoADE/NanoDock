@@ -361,3 +361,258 @@ fn archive_controller_compress_extract_and_queue_controls_never_deadlock() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn p0_03_temp_edit_writeback_binds_original_archive_and_guards_tab_switch_close_and_replace() {
+    use std::sync::{Arc, Mutex};
+
+    use rune::{App, AppSpec};
+    use shell_archive::codecs::read_entry_bytes;
+    use shell_archive::ops::enqueue_compress;
+    use shell_archive::{Codepage, CompressFormat, CompressLevel, CompressSpec, SplitPreset, TaskState};
+    use shell_ui::UiLocale;
+    use shell_ui::archive::{
+        ArchiveTabState, ArchiveWindowMode, CompressWizardWindowState, NANOARCHIVE_DEFAULT_SIZE,
+        NANOARCHIVE_HUD_SIZE, NANOARCHIVE_WIZARD_SIZE, NanoArchiveState, ProgressHudState,
+        archive_view, compress_wizard_window_view, progress_hud_view,
+    };
+    use shell_win32::NanoArchivePreferences;
+
+    use super::actions::handle_temp_edit_update;
+    use super::controller::ArchiveWindowController;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nanoarchive_p0_03_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let src_a = dir.join("src_a");
+    let src_b = dir.join("src_b");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::create_dir_all(&src_b).unwrap();
+    fs::write(src_a.join("notes.txt"), b"from-A-original").unwrap();
+    fs::write(src_b.join("notes.txt"), b"from-B-original").unwrap();
+
+    let zip_a = dir.join("A.zip");
+    let zip_b = dir.join("B.zip");
+
+    let archive_app = App::new(AppSpec::new(
+        "NanoArchive P0-03",
+        NANOARCHIVE_DEFAULT_SIZE,
+        NanoArchiveState::default,
+        archive_view,
+    ));
+    let wizard_app = App::new(AppSpec::new(
+        "NanoArchive Wizard P0-03",
+        NANOARCHIVE_WIZARD_SIZE,
+        CompressWizardWindowState::default,
+        compress_wizard_window_view,
+    ));
+    let hud_app = App::new(AppSpec::new(
+        "NanoArchive HUD P0-03",
+        NANOARCHIVE_HUD_SIZE,
+        ProgressHudState::default,
+        progress_hud_view,
+    ));
+    let controller = Arc::new(Mutex::new(ArchiveWindowController::new(
+        archive_app.handle(),
+        wizard_app.handle(),
+        hud_app.handle(),
+        None,
+        NanoArchivePreferences::default(),
+        UiLocale::ZhCn,
+        false,
+        false,
+        false,
+        true,
+        false,
+    )));
+    let weak = Arc::downgrade(&controller);
+
+    let make_zip = |src_file: PathBuf, out_zip: PathBuf| {
+        let queue = Arc::clone(controller.lock().unwrap().queue());
+        let id = enqueue_compress(
+            &queue,
+            CompressSpec {
+                sources: vec![src_file],
+                output_path: out_zip,
+                format: CompressFormat::Zip,
+                level: CompressLevel::Fast,
+                encryption: None,
+                split: SplitPreset::None,
+                exclude_os_junk: false,
+                exclude_dev_build_dirs: false,
+                comment: None,
+                flatten_roots: false,
+            },
+        );
+        let snap = queue.wait_task(id).unwrap();
+        assert_eq!(snap.state, TaskState::Completed);
+    };
+    make_zip(src_a.join("notes.txt"), zip_a.clone());
+    make_zip(src_b.join("notes.txt"), zip_b.clone());
+
+    let make_tab = |id: u64, title: &str, path: &PathBuf| ArchiveTabState {
+        id,
+        title: title.into(),
+        archive_path: path.to_string_lossy().into_owned(),
+        format_badge: "ZIP".into(),
+        is_readonly: false,
+        ..Default::default()
+    };
+
+    // Case 1: Open `notes.txt` from A.zip, switch active tab to B.zip, then confirm update.
+    // Write-back MUST update A.zip only and MUST NOT touch B.zip.
+    let temp_a = controller
+        .lock()
+        .unwrap()
+        .temp_edit
+        .open_entry_for_edit(&zip_a, "notes.txt", Codepage::Auto, None, true, Arc::new(|_| {}))
+        .expect("open A notes.txt");
+    fs::write(&temp_a, b"from-A-updated").unwrap();
+
+    let mut ui_state = NanoArchiveState {
+        mode: ArchiveWindowMode::Explorer,
+        tabs: vec![make_tab(1, "A.zip", &zip_a), make_tab(2, "B.zip", &zip_b)],
+        active_tab: 1, // B.zip is active!
+        ..Default::default()
+    };
+    let (task_id, queue) = {
+        let mut ctrl = controller.lock().unwrap();
+        let tid = handle_temp_edit_update(
+            &mut ctrl,
+            Some(&mut ui_state),
+            zip_a.to_string_lossy().into_owned(),
+            "notes.txt".into(),
+            temp_a.to_string_lossy().into_owned(),
+            &weak,
+        )
+        .expect("writeback bound to original open tab A.zip must enqueue");
+        (tid, Arc::clone(ctrl.queue()))
+    };
+    assert_eq!(queue.wait_task(task_id).unwrap().state, TaskState::Completed);
+    assert_eq!(
+        read_entry_bytes(&zip_a, "notes.txt", Codepage::Auto, None, 1024).unwrap(),
+        b"from-A-updated"
+    );
+    assert_eq!(
+        read_entry_bytes(&zip_b, "notes.txt", Codepage::Auto, None, 1024).unwrap(),
+        b"from-B-original",
+        "B.zip must NEVER be overwritten by A.zip temp-edit write-back"
+    );
+
+    // Case 2: Original tab A.zip is closed -> write-back must be rejected and B.zip untouched.
+    let temp_a2 = controller
+        .lock()
+        .unwrap()
+        .temp_edit
+        .open_entry_for_edit(&zip_a, "notes.txt", Codepage::Auto, None, true, Arc::new(|_| {}))
+        .expect("open A notes.txt #2");
+    fs::write(&temp_a2, b"should-not-write-closed").unwrap();
+    ui_state.tabs.retain(|t| t.id != 1);
+    ui_state.active_tab = 0;
+    {
+        let mut ctrl = controller.lock().unwrap();
+        let tid = handle_temp_edit_update(
+            &mut ctrl,
+            Some(&mut ui_state),
+            zip_a.to_string_lossy().into_owned(),
+            "notes.txt".into(),
+            temp_a2.to_string_lossy().into_owned(),
+            &weak,
+        );
+        assert!(tid.is_none(), "closed original tab must block write-back");
+        assert!(!ctrl.temp_edit.has_session(&temp_a2));
+    }
+    assert_eq!(
+        read_entry_bytes(&zip_a, "notes.txt", Codepage::Auto, None, 1024).unwrap(),
+        b"from-A-updated"
+    );
+    assert_eq!(
+        read_entry_bytes(&zip_b, "notes.txt", Codepage::Auto, None, 1024).unwrap(),
+        b"from-B-original"
+    );
+
+    // Case 3: Original archive A.zip is externally replaced on disk -> identity mismatch blocks write-back.
+    ui_state.tabs.insert(0, make_tab(1, "A.zip", &zip_a));
+    let temp_a3 = controller
+        .lock()
+        .unwrap()
+        .temp_edit
+        .open_entry_for_edit(&zip_a, "notes.txt", Codepage::Auto, None, true, Arc::new(|_| {}))
+        .expect("open A notes.txt #3");
+    fs::write(&temp_a3, b"should-not-write-replaced").unwrap();
+    // Replace A.zip on disk with a differently sized zip so identity changes.
+    fs::write(src_a.join("notes.txt"), b"externally-replaced-archive-payload-longer").unwrap();
+    make_zip(src_a.join("notes.txt"), zip_a.clone());
+    {
+        let mut ctrl = controller.lock().unwrap();
+        let tid = handle_temp_edit_update(
+            &mut ctrl,
+            Some(&mut ui_state),
+            zip_a.to_string_lossy().into_owned(),
+            "notes.txt".into(),
+            temp_a3.to_string_lossy().into_owned(),
+            &weak,
+        );
+        assert!(tid.is_none(), "replaced archive must fail identity check");
+    }
+    assert_eq!(
+        read_entry_bytes(&zip_a, "notes.txt", Codepage::Auto, None, 1024).unwrap(),
+        b"externally-replaced-archive-payload-longer"
+    );
+    assert_eq!(
+        read_entry_bytes(&zip_b, "notes.txt", Codepage::Auto, None, 1024).unwrap(),
+        b"from-B-original"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ui_queue_cards_enforces_hard_cap_and_updates_existing_in_place() {
+    use shell_ui::archive::{ArchiveQueueCard, ArchiveTaskStatus};
+
+    use super::controller::{MAX_UI_QUEUE_CARDS, upsert_ui_queue_card};
+
+    let make_card = |task_id: u64, progress: f32, status: ArchiveTaskStatus| ArchiveQueueCard {
+        task_id,
+        title: format!("task-{task_id}"),
+        detail: String::new(),
+        progress,
+        speed_label: String::new(),
+        eta_label: String::new(),
+        status,
+        output_dir: String::new(),
+        error_message: None,
+    };
+
+    let mut queue = Vec::new();
+    let total = (MAX_UI_QUEUE_CARDS + 72) as u64;
+    for id in 1..=total {
+        upsert_ui_queue_card(&mut queue, make_card(id, 0.5, ArchiveTaskStatus::Running));
+    }
+
+    assert_eq!(queue.len(), MAX_UI_QUEUE_CARDS);
+    assert_eq!(queue[0].task_id, total);
+    assert_eq!(
+        queue[MAX_UI_QUEUE_CARDS - 1].task_id,
+        total - (MAX_UI_QUEUE_CARDS as u64) + 1
+    );
+
+    // Updating an existing card mutates it in place without growing the queue.
+    let target_id = total - 5;
+    upsert_ui_queue_card(
+        &mut queue,
+        make_card(target_id, 1.0, ArchiveTaskStatus::Completed),
+    );
+    assert_eq!(queue.len(), MAX_UI_QUEUE_CARDS);
+    let updated = queue
+        .iter()
+        .find(|c| c.task_id == target_id)
+        .expect("updated task must remain in queue");
+    assert_eq!(updated.status, ArchiveTaskStatus::Completed);
+    assert!((updated.progress - 1.0).abs() < f32::EPSILON);
+}

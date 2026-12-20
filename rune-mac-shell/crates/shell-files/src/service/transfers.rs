@@ -368,7 +368,7 @@ fn finish_transfer_task(
     wake: &Option<FilesWakeCallback>,
 ) {
     match res {
-        Ok(record) => {
+        Ok(record) if !record.is_empty() => {
             if let Ok(mut guard) = undo.lock() {
                 guard.push(record);
                 let (can_undo, can_redo) = (guard.can_undo(), guard.can_redo());
@@ -376,6 +376,7 @@ fn finish_transfer_task(
                 emit(tx, wake, FilesEvent::UndoStackChanged { can_undo, can_redo });
             }
         }
+        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
         Err(err) => emit_transfer_error(task_id, kind, err, tx, wake),
     }

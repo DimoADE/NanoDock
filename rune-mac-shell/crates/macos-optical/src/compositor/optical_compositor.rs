@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::compose::{Compositor, DeviceKey, Frame};
 
@@ -6,6 +7,74 @@ use super::device_cache::shared_cache_for_compositor;
 use super::pass::OpticalPass;
 use crate::dxbc::DeviceId;
 use crate::spec::{MARK_LIQUID_GLASS, is_optical_effect_mark, lookup_liquid_glass};
+
+/// Window-relative physical pixel sub-rectangle captured into an external `lens_source` texture.
+///
+/// When `origin_px == [0, 0]` and `size_px == [window_w, window_h]`, the texture spans the full
+/// window viewport; when cropped (e.g. Desktop Widgets card union + blur halo), `OpticalCompositor`
+/// shifts desktop-lens uniforms by `-origin_px` and binds `size_px` so refraction and blur sample
+/// exact window-aligned texels from the smaller texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LensSubrectPx {
+    pub origin_px: [i32; 2],
+    pub size_px: [u32; 2],
+}
+
+static HWND_LENS_SUBRECTS: OnceLock<Mutex<HashMap<isize, LensSubrectPx>>> = OnceLock::new();
+
+/// Registers (or clears when `None`) the window-relative physical pixel sub-rectangle captured
+/// into `hwnd`'s external `lens_source` texture.
+pub fn set_hwnd_lens_subrect_px(hwnd: isize, subrect: Option<LensSubrectPx>) {
+    if hwnd == 0 {
+        return;
+    }
+    let map = HWND_LENS_SUBRECTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    match subrect {
+        Some(rect) if rect.size_px[0] > 0 && rect.size_px[1] > 0 => {
+            guard.insert(hwnd, rect);
+        }
+        _ => {
+            guard.remove(&hwnd);
+        }
+    }
+}
+
+/// Reads the registered `lens_source` sub-rectangle for `hwnd`, if any.
+pub fn hwnd_lens_subrect_px(hwnd: isize) -> Option<LensSubrectPx> {
+    if hwnd == 0 {
+        return None;
+    }
+    let map = std::sync::OnceLock::get(&HWND_LENS_SUBRECTS)?;
+    map.lock().unwrap_or_else(|e| e.into_inner()).get(&hwnd).copied()
+}
+
+/// Resolves which window-relative sub-rectangle an imported `lens_source` texture covers.
+///
+/// Matches a registered sub-rect when its dimensions equal `frame_size`, falls back to full-window
+/// `[0, 0]` when `frame_size == [window_size.0, window_size.1]`, and returns `None` otherwise so
+/// stale or mismatched-size frames are never sampled misaligned.
+pub(crate) fn resolve_lens_frame_subrect(
+    frame_size: [u32; 2],
+    window_size: (u32, u32),
+    registered: Option<LensSubrectPx>,
+) -> Option<LensSubrectPx> {
+    if frame_size[0] == 0 || frame_size[1] == 0 {
+        return None;
+    }
+    if let Some(reg) = registered
+        && reg.size_px == frame_size
+    {
+        return Some(reg);
+    }
+    if frame_size == [window_size.0, window_size.1] {
+        return Some(LensSubrectPx {
+            origin_px: [0, 0],
+            size_px: frame_size,
+        });
+    }
+    None
+}
 
 /// Whether `spec` renders a desktop lens from the external `lens_source` capture rather than the
 /// window's own rendered backdrop (mirrors `OpticalPass::prepare_pyramids`).
@@ -51,6 +120,7 @@ pub struct OpticalCompositor {
     pass: Option<OpticalPass>,
     lens_surface: Option<rune::NativeSurface>,
     lens_revision: u64,
+    lens_subrect: Option<LensSubrectPx>,
     lens_backdrop_tint: Option<LensBackdropTint>,
     last_lens_tint: [f32; 4],
 }
@@ -70,15 +140,28 @@ impl OpticalCompositor {
             pass: None,
             lens_surface: None,
             lens_revision: 0,
+            lens_subrect: None,
             lens_backdrop_tint: None,
             last_lens_tint: [0.0; 4],
         }
     }
 
-    /// Supply an independently updated, client-sized BGRA desktop image for clear lip lenses.
+    /// Supply an independently updated BGRA desktop image for clear lip lenses.
     pub fn with_lens_surface(mut self, surface: rune::NativeSurface) -> Self {
         self.lens_surface = Some(surface);
         self
+    }
+
+    /// Supply an explicit window-relative sub-rectangle for `lens_surface` (overrides any
+    /// per-HWND registration; useful for direct callers and offscreen tests).
+    pub fn with_lens_subrect_px(mut self, subrect: LensSubrectPx) -> Self {
+        self.lens_subrect = Some(subrect);
+        self
+    }
+
+    /// Updates or clears the explicit `lens_surface` sub-rectangle override.
+    pub fn set_lens_subrect_px(&mut self, subrect: Option<LensSubrectPx>) {
+        self.lens_subrect = subrect;
     }
 
     /// Supply a shared darkening tint applied onto untinted desktop-lens cards when WGC capture
@@ -86,6 +169,56 @@ impl OpticalCompositor {
     pub fn with_lens_backdrop_tint(mut self, tint: LensBackdropTint) -> Self {
         self.lens_backdrop_tint = Some(tint);
         self
+    }
+
+    /// Imports the external `lens_surface` (when attached) and synchronizes its window-relative
+    /// sub-rectangle on `pass`. Returns `true` when the bound sub-rectangle changed this frame.
+    fn sync_lens_source<S: 'static>(
+        lens_surface: Option<&rune::NativeSurface>,
+        explicit_subrect: Option<LensSubrectPx>,
+        pass: &mut OpticalPass,
+        f: &mut Frame<'_, S>,
+        lens_changed: bool,
+    ) -> bool {
+        let Some(surface) = lens_surface else {
+            return false;
+        };
+        let prev_subrect = (pass.lens_origin_px, pass.lens_size_px);
+        pass.lens_blur_ready &= !lens_changed;
+        let registered = explicit_subrect.or_else(|| {
+            #[cfg(target_os = "windows")]
+            {
+                f.native_hwnd().and_then(hwnd_lens_subrect_px)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                None
+            }
+        });
+        let current = f.surface_texture(surface).ok().flatten();
+        if let Some((frame, sub)) = current.and_then(|frame| {
+            resolve_lens_frame_subrect(frame.size(), f.size, registered).map(|sub| (frame, sub))
+        }) {
+            let tex_changed = pass
+                .lens_source
+                .as_ref()
+                .is_none_or(|view| view.texture() != frame.texture());
+            let rect_changed =
+                pass.lens_origin_px != sub.origin_px || pass.lens_size_px != sub.size_px;
+            if tex_changed || rect_changed {
+                pass.lens_blur_ready = false;
+            }
+            if tex_changed {
+                pass.lens_source = Some(frame.texture().create_view(&Default::default()));
+            }
+            pass.lens_origin_px = sub.origin_px;
+            pass.lens_size_px = sub.size_px;
+        } else {
+            pass.lens_source = None;
+            pass.lens_origin_px = [0, 0];
+            pass.lens_size_px = [0, 0];
+        }
+        (pass.lens_origin_px, pass.lens_size_px) != prev_subrect
     }
 
     /// Records the device identity a compositor would have picked up in `render`, for tests that
@@ -152,18 +285,13 @@ impl<S: 'static> Compositor<S> for OpticalCompositor {
             return;
         };
 
-        if let Some(surface) = &self.lens_surface {
-            pass.lens_blur_ready &= !lens_changed;
-            let current = f.surface_texture(surface).ok().flatten();
-            if let Some(frame) = current.filter(|frame| frame.size() == [f.size.0, f.size.1]) {
-                if pass.lens_source.as_ref().is_none_or(|view| view.texture() != frame.texture()) {
-                    pass.lens_blur_ready = false;
-                    pass.lens_source = Some(frame.texture().create_view(&Default::default()));
-                }
-            } else {
-                pass.lens_source = None;
-            }
-        }
+        let subrect_changed = Self::sync_lens_source(
+            self.lens_surface.as_ref(),
+            self.lens_subrect,
+            pass,
+            f,
+            lens_changed,
+        );
         pass.lens_backdrop_tint = lens_tint;
         // Desktop lenses read the external `lens_source`, not Rune's in-window backdrop copy.
         // Clear their backdrop request while a live `lens_source` is bound so Rune keeps them
@@ -198,12 +326,15 @@ impl<S: 'static> Compositor<S> for OpticalCompositor {
         let icons_changed = pass.prepare_sites(f.device, f.queue, &sites, f.size);
         if let Some(key) = pass.lens_pyramid
             && !pass.lens_blur_ready
-            && let (Some(lens_view), Some(pyramid)) = (pass.lens_source.as_ref(), pass.pyramid.as_mut())
+            && let (Some(lens_view), Some(pyramid)) = (
+                pass.lens_source.as_ref(),
+                pass.lens_pyramid_pass.as_mut(),
+            )
         {
             pyramid.encode_for(f.device, f.encoder, lens_view, key);
             pass.lens_blur_ready = true;
         }
-        if !icons_changed && !lens_changed && !tint_changed {
+        if !icons_changed && !lens_changed && !tint_changed && !subrect_changed {
             f.effects_unchanged();
         }
         let device = f.device;

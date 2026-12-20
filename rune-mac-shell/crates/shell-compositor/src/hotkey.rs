@@ -3,6 +3,7 @@
 //! Provides RAII guards for registering system hotkeys such as macOS-style same-app window
 //! cycling (`Alt + ~` / `VK_OEM_3`, `MOD_ALT`) and cleanly unregistering them on `Drop`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -237,8 +238,43 @@ enum HotkeyCmd {
     },
     Unregister {
         win32_ids: Vec<i32>,
-        reply: Option<mpsc::SyncSender<()>>,
+        reply: mpsc::SyncSender<()>,
     },
+}
+
+struct DispatcherThreadState {
+    active: HashMap<i32, ActiveHotkey>,
+    next_id: i32,
+}
+
+impl DispatcherThreadState {
+    fn new() -> Self {
+        Self {
+            active: HashMap::new(),
+            next_id: MIN_WIN32_HOTKEY_ID,
+        }
+    }
+}
+
+thread_local! {
+    static DISPATCHER_STATE: RefCell<Option<DispatcherThreadState>> = const { RefCell::new(None) };
+}
+
+struct DispatcherThreadCleanup;
+
+impl Drop for DispatcherThreadCleanup {
+    fn drop(&mut self) {
+        DISPATCHER_STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().take() {
+                for win32_id in state.active.keys().copied() {
+                    // SAFETY: Unregisters any remaining hotkeys on this owning thread before exit.
+                    unsafe {
+                        let _ = UnregisterHotKey(None, win32_id);
+                    }
+                }
+            }
+        });
+    }
 }
 
 struct SharedHotkeyDispatcher {
@@ -259,18 +295,94 @@ fn allocate_win32_hotkey_id(active: &HashMap<i32, ActiveHotkey>, next_id: &mut i
         } else {
             candidate + 1
         };
-        if !active.contains_key(&candidate) {
+        if candidate != PROBE_HOTKEY_ID && !active.contains_key(&candidate) {
             return Some(candidate);
         }
     }
     None
 }
 
-unsafe fn drain_hotkey_commands(
-    cmd_queue: &Mutex<VecDeque<HotkeyCmd>>,
-    active: &mut HashMap<i32, ActiveHotkey>,
-    next_id: &mut i32,
-) {
+fn register_specs_on_thread(
+    state: &mut DispatcherThreadState,
+    specs: Vec<CompositorHotkeySpec>,
+    strict: bool,
+    on_hotkey: Arc<dyn Fn(i32) + Send + Sync>,
+) -> Result<RegisterReport> {
+    let mut registered_ids = Vec::with_capacity(specs.len());
+    let mut registered_win32_ids = Vec::with_capacity(specs.len());
+    let mut failed_specs = Vec::new();
+    let mut strict_err: Option<CompositorError> = None;
+
+    for spec in specs {
+        let Some(win32_id) = allocate_win32_hotkey_id(&state.active, &mut state.next_id) else {
+            let detail = "exhausted Win32 hotkey ID range".to_string();
+            if strict {
+                strict_err = Some(CompositorError::win32(
+                    "RegisterHotKey(GlobalHotkeyGuard)",
+                    format!("{} (id={}): {detail}", spec.label, spec.id),
+                ));
+                break;
+            }
+            failed_specs.push((spec, detail));
+            continue;
+        };
+        // SAFETY: Called strictly on the dedicated Win32 hotkey message-pump thread.
+        match unsafe { RegisterHotKey(None, win32_id, spec.win32_modifiers(), spec.vk) } {
+            Ok(()) => {
+                state.active.insert(
+                    win32_id,
+                    ActiveHotkey {
+                        caller_id: spec.id,
+                        callback: Arc::clone(&on_hotkey),
+                    },
+                );
+                registered_ids.push(spec.id);
+                registered_win32_ids.push((spec.id, win32_id));
+            }
+            Err(err) => {
+                let detail = err.to_string();
+                if strict {
+                    strict_err = Some(CompositorError::win32(
+                        "RegisterHotKey(GlobalHotkeyGuard)",
+                        format!("{} (id={}): {detail}", spec.label, spec.id),
+                    ));
+                    break;
+                }
+                failed_specs.push((spec, detail));
+            }
+        }
+    }
+
+    if let Some(err) = strict_err {
+        for (_, win32_id) in registered_win32_ids {
+            state.active.remove(&win32_id);
+            // SAFETY: Unregisters a hotkey registered on this same thread above.
+            unsafe {
+                let _ = UnregisterHotKey(None, win32_id);
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(RegisterReport {
+        registered_ids,
+        registered_win32_ids,
+        failed_specs,
+    })
+}
+
+fn unregister_ids_on_thread(state: &mut DispatcherThreadState, win32_ids: &[i32]) {
+    for &win32_id in win32_ids {
+        if state.active.remove(&win32_id).is_some() {
+            // SAFETY: Unregisters a hotkey registered on this same thread.
+            unsafe {
+                let _ = UnregisterHotKey(None, win32_id);
+            }
+        }
+    }
+}
+
+fn drain_hotkey_commands(cmd_queue: &Mutex<VecDeque<HotkeyCmd>>) {
     loop {
         let next_cmd = cmd_queue
             .lock()
@@ -286,90 +398,38 @@ unsafe fn drain_hotkey_commands(
                 on_hotkey,
                 reply,
             } => {
-                let mut registered_ids = Vec::with_capacity(specs.len());
-                let mut registered_win32_ids = Vec::with_capacity(specs.len());
-                let mut failed_specs = Vec::new();
-                let mut strict_err: Option<CompositorError> = None;
-
-                for spec in specs {
-                    let Some(win32_id) = allocate_win32_hotkey_id(active, next_id) else {
-                        let detail = "exhausted Win32 hotkey ID range".to_string();
-                        if strict {
-                            strict_err = Some(CompositorError::win32(
-                                "RegisterHotKey(GlobalHotkeyGuard)",
-                                format!("{} (id={}): {detail}", spec.label, spec.id),
-                            ));
-                            break;
-                        }
-                        failed_specs.push((spec, detail));
-                        continue;
-                    };
-                    // SAFETY: Called on the dedicated Win32 hotkey message-pump thread.
-                    match unsafe {
-                        RegisterHotKey(None, win32_id, spec.win32_modifiers(), spec.vk)
-                    } {
-                        Ok(()) => {
-                            active.insert(
-                                win32_id,
-                                ActiveHotkey {
-                                    caller_id: spec.id,
-                                    callback: Arc::clone(&on_hotkey),
-                                },
-                            );
-                            registered_ids.push(spec.id);
-                            registered_win32_ids.push((spec.id, win32_id));
-                        }
-                        Err(err) => {
-                            let detail = err.to_string();
-                            if strict {
-                                strict_err = Some(CompositorError::win32(
-                                    "RegisterHotKey(GlobalHotkeyGuard)",
-                                    format!("{} (id={}): {detail}", spec.label, spec.id),
-                                ));
-                                break;
-                            }
-                            failed_specs.push((spec, detail));
+                let result = DISPATCHER_STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let state = borrow.as_mut().expect("dispatcher thread state initialized");
+                    register_specs_on_thread(state, specs, strict, on_hotkey)
+                });
+                match result {
+                    Ok(report) => {
+                        let rollback_ids: Vec<i32> = report
+                            .registered_win32_ids
+                            .iter()
+                            .map(|&(_, wid)| wid)
+                            .collect();
+                        if reply.send(Ok(report)).is_err() {
+                            DISPATCHER_STATE.with(|cell| {
+                                if let Some(state) = cell.borrow_mut().as_mut() {
+                                    unregister_ids_on_thread(state, &rollback_ids);
+                                }
+                            });
                         }
                     }
-                }
-
-                if let Some(err) = strict_err {
-                    for (_, win32_id) in registered_win32_ids {
-                        active.remove(&win32_id);
-                        unsafe {
-                            let _ = UnregisterHotKey(None, win32_id);
-                        }
-                    }
-                    let _ = reply.send(Err(err));
-                    continue;
-                }
-
-                let report = RegisterReport {
-                    registered_ids,
-                    registered_win32_ids: registered_win32_ids.clone(),
-                    failed_specs,
-                };
-                if reply.send(Ok(report)).is_err() {
-                    for (_, win32_id) in registered_win32_ids {
-                        active.remove(&win32_id);
-                        unsafe {
-                            let _ = UnregisterHotKey(None, win32_id);
-                        }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
                     }
                 }
             }
             HotkeyCmd::Unregister { win32_ids, reply } => {
-                for win32_id in win32_ids {
-                    if active.remove(&win32_id).is_some() {
-                        // SAFETY: Unregisters a hotkey registered on this same thread.
-                        unsafe {
-                            let _ = UnregisterHotKey(None, win32_id);
-                        }
+                DISPATCHER_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        unregister_ids_on_thread(state, &win32_ids);
                     }
-                }
-                if let Some(tx) = reply {
-                    let _ = tx.send(());
-                }
+                });
+                let _ = reply.send(());
             }
         }
     }
@@ -383,42 +443,45 @@ fn spawn_shared_hotkey_dispatcher() -> Result<SharedHotkeyDispatcher> {
     let join_handle = thread::Builder::new()
         .name("shell-compositor-hotkeys".to_string())
         .spawn(move || {
-            // SAFETY: Win32 thread message queue initialization and `RegisterHotKey` loop.
+            // SAFETY: Win32 thread message queue initialization before signaling readiness.
+            let tid = unsafe { GetCurrentThreadId() };
+            let mut msg = MSG::default();
             unsafe {
-                let tid = GetCurrentThreadId();
-                let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
-                if ready_tx.send(tid).is_err() {
-                    return;
+            }
+            DISPATCHER_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(DispatcherThreadState::new());
+            });
+            let _cleanup = DispatcherThreadCleanup;
+            if ready_tx.send(tid).is_err() {
+                return;
+            }
+
+            // SAFETY: Win32 message pump for hotkeys owned by this dedicated thread.
+            while unsafe { GetMessageW(&mut msg, None, 0, 0).0 } > 0 {
+                if msg.message == WM_QUIT {
+                    break;
                 }
-
-                let mut active: HashMap<i32, ActiveHotkey> = HashMap::new();
-                let mut next_id = MIN_WIN32_HOTKEY_ID;
-
-                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    if msg.message == WM_QUIT {
-                        break;
+                if msg.message == WM_HOTKEY_DISPATCH_CMD {
+                    drain_hotkey_commands(&cmd_queue_thread);
+                    continue;
+                }
+                if msg.message == WM_HOTKEY {
+                    let win32_id = msg.wParam.0 as i32;
+                    let hit = DISPATCHER_STATE.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .and_then(|state| state.active.get(&win32_id))
+                            .map(|entry| (entry.caller_id, Arc::clone(&entry.callback)))
+                    });
+                    if let Some((caller_id, cb)) = hit {
+                        cb(caller_id);
                     }
-                    if msg.message == WM_HOTKEY_DISPATCH_CMD {
-                        drain_hotkey_commands(&cmd_queue_thread, &mut active, &mut next_id);
-                        continue;
-                    }
-                    if msg.message == WM_HOTKEY {
-                        let win32_id = msg.wParam.0 as i32;
-                        let hit = active
-                            .get(&win32_id)
-                            .map(|entry| (entry.caller_id, Arc::clone(&entry.callback)));
-                        if let Some((caller_id, cb)) = hit {
-                            cb(caller_id);
-                        }
-                        continue;
-                    }
+                    continue;
+                }
+                unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
-                }
-
-                for win32_id in active.keys().copied() {
-                    let _ = UnregisterHotKey(None, win32_id);
                 }
             }
         })
@@ -544,28 +607,55 @@ impl GlobalHotkeyGuard {
         }
 
         let (tid, cmd_queue) = acquire_dispatcher_slot()?;
-        let (tx, rx) = mpsc::sync_channel::<Result<RegisterReport>>(1);
-        cmd_queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(HotkeyCmd::Register {
-                specs,
-                strict,
-                on_hotkey,
-                reply: tx,
-            });
+        // SAFETY: `GetCurrentThreadId` is a plain Win32 query.
+        let same_thread = unsafe { GetCurrentThreadId() } == tid;
+        let result = if same_thread {
+            // Re-entrant registration inside a hotkey callback on the dispatcher thread:
+            // register directly in-place instead of posting and deadlocking on our own queue.
+            DISPATCHER_STATE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                match borrow.as_mut() {
+                    Some(state) => register_specs_on_thread(state, specs, strict, on_hotkey),
+                    None => Err(CompositorError::win32(
+                        "GlobalHotkeyGuard",
+                        "hotkey thread state unavailable",
+                    )),
+                }
+            })
+        } else {
+            let (tx, rx) = mpsc::sync_channel::<Result<RegisterReport>>(1);
+            cmd_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(HotkeyCmd::Register {
+                    specs,
+                    strict,
+                    on_hotkey,
+                    reply: tx,
+                });
 
-        // SAFETY: Dispatcher thread message queue was created before `acquire_dispatcher_slot` returned.
-        if let Err(err) = unsafe { PostThreadMessageW(tid, WM_HOTKEY_DISPATCH_CMD, WPARAM(0), LPARAM(0)) } {
-            release_dispatcher_slot();
-            return Err(CompositorError::win32(
-                "PostThreadMessageW(GlobalHotkeyGuard)",
-                err.to_string(),
-            ));
-        }
+            // SAFETY: Dispatcher thread message queue was created before `acquire_dispatcher_slot` returned.
+            if let Err(err) =
+                unsafe { PostThreadMessageW(tid, WM_HOTKEY_DISPATCH_CMD, WPARAM(0), LPARAM(0)) }
+            {
+                release_dispatcher_slot();
+                return Err(CompositorError::win32(
+                    "PostThreadMessageW(GlobalHotkeyGuard)",
+                    err.to_string(),
+                ));
+            }
 
-        match rx.recv() {
-            Ok(Ok(report)) => {
+            match rx.recv() {
+                Ok(res) => res,
+                Err(_) => Err(CompositorError::win32(
+                    "GlobalHotkeyGuard",
+                    "hotkey thread terminated before startup",
+                )),
+            }
+        };
+
+        match result {
+            Ok(report) => {
                 if report.registered_win32_ids.is_empty() {
                     release_dispatcher_slot();
                     return Ok(Self {
@@ -586,16 +676,9 @@ impl GlobalHotkeyGuard {
                     attached: true,
                 })
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 release_dispatcher_slot();
                 Err(err)
-            }
-            Err(_) => {
-                release_dispatcher_slot();
-                Err(CompositorError::win32(
-                    "GlobalHotkeyGuard",
-                    "hotkey thread terminated before startup",
-                ))
             }
         }
     }
@@ -643,27 +726,31 @@ impl Drop for GlobalHotkeyGuard {
             };
             if let Some((tid, cmd_queue)) = target {
                 // SAFETY: `GetCurrentThreadId` is a plain Win32 query.
-                let same_thread = unsafe { GetCurrentThreadId() } == tid;
-                let (reply_tx, reply_rx) = if same_thread {
-                    (None, None)
-                } else {
-                    let (tx, rx) = mpsc::sync_channel::<()>(1);
-                    (Some(tx), Some(rx))
-                };
-                cmd_queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(HotkeyCmd::Unregister {
-                        win32_ids,
-                        reply: reply_tx,
+                if unsafe { GetCurrentThreadId() } == tid {
+                    // Re-entrant drop inside a hotkey callback on the dispatcher thread:
+                    // unregister synchronously in-place without waiting on our own queue.
+                    DISPATCHER_STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            unregister_ids_on_thread(state, &win32_ids);
+                        }
                     });
-                // SAFETY: Dispatcher thread message queue stays alive while `active_guards >= 1`.
-                let posted = unsafe {
-                    PostThreadMessageW(tid, WM_HOTKEY_DISPATCH_CMD, WPARAM(0), LPARAM(0))
-                }
-                .is_ok();
-                if posted && let Some(rx) = reply_rx {
-                    let _ = rx.recv();
+                } else {
+                    let (reply_tx, reply_rx) = mpsc::sync_channel::<()>(1);
+                    cmd_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(HotkeyCmd::Unregister {
+                            win32_ids,
+                            reply: reply_tx,
+                        });
+                    // SAFETY: Dispatcher thread message queue stays alive while `active_guards >= 1`.
+                    let posted = unsafe {
+                        PostThreadMessageW(tid, WM_HOTKEY_DISPATCH_CMD, WPARAM(0), LPARAM(0))
+                    }
+                    .is_ok();
+                    if posted {
+                        let _ = reply_rx.recv();
+                    }
                 }
             }
         }
@@ -675,6 +762,8 @@ impl Drop for GlobalHotkeyGuard {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_HOTKEY_SERIALIZE: Mutex<()> = Mutex::new(());
 
     #[test]
     fn alt_tilde_spec_matches_vk_oem_3_and_mod_alt() {
@@ -694,6 +783,7 @@ mod tests {
     fn global_hotkey_guard_shares_single_thread_and_unregisters_cleanly_on_drop() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F22, VK_F23};
 
+        let _serial = TEST_HOTKEY_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let hits_a = Arc::new(AtomicUsize::new(0));
         let hits_b = Arc::new(AtomicUsize::new(0));
         let hits_a_cb = Arc::clone(&hits_a);
@@ -772,6 +862,39 @@ mod tests {
         // Dropping all guards stops the shared dispatcher thread cleanly.
         drop(guard_a2);
         drop(guard_b);
+        assert!(SHARED_DISPATCHER.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn global_hotkey_callback_reentrant_register_and_self_drop_do_not_deadlock() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F20, VK_F21};
+        let _serial = TEST_HOTKEY_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+        let mods = HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT;
+        let outer = CompositorHotkeySpec::new(0x5460, mods, VK_F20.0 as u32, "Ctrl+Alt+Shift+F20");
+        let inner = CompositorHotkeySpec::new(0x5461, mods, VK_F21.0 as u32, "Ctrl+Alt+Shift+F21");
+        let slot: Arc<Mutex<Option<GlobalHotkeyGuard>>> = Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&slot);
+        let (done_tx, done_rx) = mpsc::sync_channel::<bool>(1);
+        let done_tx = Mutex::new(done_tx);
+        let guard = GlobalHotkeyGuard::start_strict(
+            vec![outer],
+            Arc::new(move |_| {
+                let nested = GlobalHotkeyGuard::start_strict(vec![inner], Arc::new(|_| {}));
+                let ok = nested.is_ok();
+                drop(nested);
+                let taken = slot_cb.lock().unwrap().take();
+                drop(taken);
+                let _ = done_tx.lock().unwrap().send(ok);
+            }),
+        )
+        .expect("register outer hotkey");
+        let (tid, wid) = (guard.dispatcher_thread_id, guard.win32_id_for(0x5460).unwrap());
+        *slot.lock().unwrap() = Some(guard);
+        unsafe { PostThreadMessageW(tid, WM_HOTKEY, WPARAM(wid as usize), LPARAM(0)).unwrap() };
+        assert!(done_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("no deadlock"));
+        let again = GlobalHotkeyGuard::start_strict(vec![outer], Arc::new(|_| {}))
+            .expect("re-register outer after synchronous self-drop");
+        drop(again);
         assert!(SHARED_DISPATCHER.lock().unwrap().is_none());
     }
 

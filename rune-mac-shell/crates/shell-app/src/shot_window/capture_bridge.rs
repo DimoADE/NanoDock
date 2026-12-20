@@ -46,6 +46,54 @@ pub(crate) struct SessionStyleParams {
     pub(crate) dpi_scale: f32,
 }
 
+/// RAII guard that clears thread-local `shell-capture` annotation render caches
+/// (`EFFECT_SCRATCH`, `TEXT_MASK_CACHE`, `LAYER_RENDER_CACHE`) on drop.
+///
+/// Bind inside persistent `submit_mta` worker closures that invoke `composite_annotations`
+/// so tens of megabytes of scratch buffers are never retained across idle MTA pool threads.
+pub(crate) struct RenderCacheCleanupGuard;
+
+impl Drop for RenderCacheCleanupGuard {
+    fn drop(&mut self) {
+        shell_capture::clear_render_caches();
+    }
+}
+
+/// Lightweight `Copy` spatial metadata snapshot for one [`CapturedMonitor`] (zero pixel copying).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MonitorGeometry {
+    pub(crate) hmonitor: isize,
+    pub(crate) origin_x: i32,
+    pub(crate) origin_y: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scale: f32,
+}
+
+impl MonitorGeometry {
+    #[inline]
+    pub(crate) fn from_monitor(mon: &CapturedMonitor) -> Self {
+        Self {
+            hmonitor: mon.hmonitor,
+            origin_x: mon.origin_x,
+            origin_y: mon.origin_y,
+            width: mon.width,
+            height: mon.height,
+            scale: mon.scale,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rect(self) -> SelectionRect {
+        SelectionRect::new(
+            self.origin_x,
+            self.origin_y,
+            self.origin_x.saturating_add(self.width as i32),
+            self.origin_y.saturating_add(self.height as i32),
+        )
+    }
+}
+
 /// Snapshot extracted when committing an overlay selection to clipboard, file export, or history.
 pub(crate) struct ShotExportPayload {
     pub(crate) base: RgbaBuffer,
@@ -357,10 +405,11 @@ fn blend_grid_hairline(rgba: [u8; 4]) -> [u8; 4] {
     [mix(rgba[0]), mix(rgba[1]), mix(rgba[2]), 255]
 }
 
-/// Converts a physical virtual-desktop [`SelectionRect`] into monitor-local DIP coordinates.
-pub(crate) fn selection_phys_to_monitor_dip(
+/// Converts a physical virtual-desktop [`SelectionRect`] into monitor-local DIP coordinates
+/// using lightweight [`MonitorGeometry`] metadata without touching pixel buffers.
+pub(crate) fn selection_phys_to_geom_dip(
     sel: SelectionRect,
-    mon: &CapturedMonitor,
+    mon: MonitorGeometry,
 ) -> Option<ShotRectDip> {
     let n = sel.normalized();
     let mrect = mon.rect();
@@ -380,12 +429,21 @@ pub(crate) fn selection_phys_to_monitor_dip(
     ))
 }
 
+/// Converts a physical virtual-desktop [`SelectionRect`] into monitor-local DIP coordinates.
+#[inline]
+pub(crate) fn selection_phys_to_monitor_dip(
+    sel: SelectionRect,
+    mon: &CapturedMonitor,
+) -> Option<ShotRectDip> {
+    selection_phys_to_geom_dip(sel, MonitorGeometry::from_monitor(mon))
+}
+
 /// Converts monitor-local DIP coordinates into virtual-desktop physical pixel coordinates.
 #[inline]
 pub(crate) fn monitor_dip_to_virtual_phys(
     x_dip: f32,
     y_dip: f32,
-    mon: &CapturedMonitor,
+    mon: MonitorGeometry,
 ) -> (i32, i32) {
     let scale = mon.scale.max(0.5);
     let lx = (x_dip * scale).round() as i32;
@@ -415,7 +473,7 @@ pub(crate) fn resolve_snap_for_monitor(
     vy: i32,
     uia_mode: bool,
     requested_level: usize,
-    mon: &CapturedMonitor,
+    mon: MonitorGeometry,
 ) -> Option<ResolvedSnapHit> {
     if uia_mode && !uia_entries.is_empty()
         && let Some((win_title, hierarchy)) = resolve_snap_hierarchy(uia_entries, vx, vy, true)
@@ -424,7 +482,7 @@ pub(crate) fn resolve_snap_for_monitor(
         let idx = requested_level.min(hierarchy.len() - 1);
         let clamped = hierarchy[idx].clamp_to_bounds(mon.rect());
         if clamped.width() >= 8 && clamped.height() >= 8
-            && let Some(dip) = selection_phys_to_monitor_dip(clamped, mon)
+            && let Some(dip) = selection_phys_to_geom_dip(clamped, mon)
         {
             let title = if !win_title.is_empty() {
                 win_title
@@ -455,7 +513,7 @@ pub(crate) fn resolve_snap_for_monitor(
     if clamped.width() < 8 || clamped.height() < 8 {
         return None;
     }
-    let dip = selection_phys_to_monitor_dip(clamped, mon)?;
+    let dip = selection_phys_to_geom_dip(clamped, mon)?;
     Some(ResolvedSnapHit {
         dip,
         title: hit.title.clone(),

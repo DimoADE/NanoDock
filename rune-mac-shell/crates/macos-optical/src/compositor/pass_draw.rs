@@ -47,7 +47,11 @@ impl OpticalPass {
             return;
         };
         let pyr_gen = self.pyramid.as_ref().map_or(0, PyramidPass::generation);
-        let bind_gen = self.uniform_gen ^ pyr_gen.rotate_left(17);
+        let lens_pyr_gen = self
+            .lens_pyramid_pass
+            .as_ref()
+            .map_or(0, PyramidPass::generation);
+        let bind_gen = self.uniform_gen ^ pyr_gen.rotate_left(17) ^ lens_pyr_gen.rotate_left(33);
 
         match rec {
             PreparedKind::LiquidGlass {
@@ -120,8 +124,9 @@ impl OpticalPass {
         let (Some(lg_buf), Some(slot_buf)) = (&self.lg_uniforms, &self.slot_uniforms) else {
             return;
         };
+        let desktop = self.lens_sites.contains(&site.index);
         let bd_ref = if needs_backdrop {
-            let source = if self.lens_sites.contains(&site.index) {
+            let source = if desktop {
                 self.lens_source.as_ref()
             } else {
                 site.backdrop
@@ -139,17 +144,21 @@ impl OpticalPass {
         let existing_idx = self
             .lg_binds
             .iter()
-            .position(|(k, _, _)| k.as_ref() == bd_ref);
+            .position(|(k, is_desktop, _, _)| k.as_ref() == bd_ref && *is_desktop == desktop);
         let bind_idx = if let Some(i) = existing_idx
-            && self.lg_binds[i].1 == bind_gen
+            && self.lg_binds[i].2 == bind_gen
         {
             i
         } else {
             let layout = self.cache.lg.ensure_bind_layout(device);
             let bd_view = bd_ref.unwrap_or(&self.dummy_tex);
             let blur_view = if needs_backdrop {
-                self.pyramid
-                    .as_ref()
+                let pyr_ref = if desktop {
+                    self.lens_pyramid_pass.as_ref()
+                } else {
+                    self.pyramid.as_ref()
+                };
+                pyr_ref
                     .and_then(PyramidPass::pyramid_views)
                     .map_or(&self.dummy_tex, |(up0, _)| up0)
             } else {
@@ -191,14 +200,14 @@ impl OpticalPass {
             });
             let bd_key = bd_ref.cloned();
             if let Some(i) = existing_idx {
-                self.lg_binds[i] = (bd_key, bind_gen, bind);
+                self.lg_binds[i] = (bd_key, desktop, bind_gen, bind);
                 i
             } else {
-                self.lg_binds.push((bd_key, bind_gen, bind));
+                self.lg_binds.push((bd_key, desktop, bind_gen, bind));
                 self.lg_binds.len() - 1
             }
         };
-        let bind = &self.lg_binds[bind_idx].2;
+        let bind = &self.lg_binds[bind_idx].3;
         rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
         rpass.set_pipeline(pipeline);
         rpass.set_bind_group(

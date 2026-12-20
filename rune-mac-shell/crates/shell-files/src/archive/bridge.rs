@@ -34,7 +34,9 @@ use super::detect::{RawArchiveEntry, aggregate_direct_children};
 const DEFAULT_LOCALE: &str = "zh-CN";
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Maximum parsed archive indexes kept in the shared LRU cache.
-const MAX_CACHED_ARCHIVES: usize = 8;
+const MAX_CACHED_ARCHIVES: usize = 4;
+/// Maximum total entries retained across all cached archive indexes in the shared LRU cache.
+const MAX_CACHED_ARCHIVE_TOTAL_ENTRIES: usize = 100_000;
 
 struct CachedArchive {
     path: PathBuf,
@@ -46,6 +48,36 @@ struct CachedArchive {
 fn archive_index_cache() -> &'static Mutex<VecDeque<CachedArchive>> {
     static CACHE: OnceLock<Mutex<VecDeque<CachedArchive>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn insert_into_cache(
+    cache: &mut VecDeque<CachedArchive>,
+    item: CachedArchive,
+    max_archives: usize,
+    max_total_entries: usize,
+) {
+    cache.retain(|entry| entry.path != item.path);
+    let new_entries = item.index.entries.len();
+    if max_archives == 0 || new_entries > max_total_entries {
+        return;
+    }
+    let mut current_entries: usize = cache.iter().map(|entry| entry.index.entries.len()).sum();
+    while !cache.is_empty()
+        && (cache.len() >= max_archives
+            || current_entries.saturating_add(new_entries) > max_total_entries)
+    {
+        if let Some(evicted) = cache.pop_front() {
+            current_entries = current_entries.saturating_sub(evicted.index.entries.len());
+        }
+    }
+    cache.push_back(item);
+}
+
+/// Clears all cached parsed archive indexes from the shared process-wide LRU cache.
+pub fn clear_archive_index_cache() {
+    if let Ok(mut cache) = archive_index_cache().lock() {
+        cache.clear();
+    }
 }
 
 /// Opens an archive via `shell-archive`, reusing a bounded LRU cache keyed by
@@ -79,15 +111,17 @@ pub(crate) fn open_archive_index_cached(
 
     let index = Arc::new(open_archive(archive_path, None, DEFAULT_LOCALE)?);
     if let Ok(mut cache) = archive_index_cache().lock() {
-        while cache.len() >= MAX_CACHED_ARCHIVES {
-            cache.pop_front();
-        }
-        cache.push_back(CachedArchive {
-            path: archive_path.to_path_buf(),
-            modified,
-            len,
-            index: Arc::clone(&index),
-        });
+        insert_into_cache(
+            &mut cache,
+            CachedArchive {
+                path: archive_path.to_path_buf(),
+                modified,
+                len,
+                index: Arc::clone(&index),
+            },
+            MAX_CACHED_ARCHIVES,
+            MAX_CACHED_ARCHIVE_TOTAL_ENTRIES,
+        );
     }
     Ok(index)
 }
@@ -405,4 +439,107 @@ where
         .unwrap_or_else(|_| Err(ArchiveError::Other("archive worker thread panicked".into())));
 
     result.map_err(archive_error_to_io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shell_archive::{ArchiveEntry, ArchiveFormat, ArchiveStats};
+
+    fn synthetic_cached_archive(name: &str, entry_count: usize) -> CachedArchive {
+        let path = PathBuf::from(format!(r"C:\Synthetic\{name}.zip"));
+        let entries: Vec<ArchiveEntry> = (0..entry_count)
+            .map(|i| ArchiveEntry {
+                index: i,
+                path: format!("file_{i}.txt"),
+                raw_name_bytes: Vec::new(),
+                name_is_utf8: true,
+                is_dir: false,
+                is_symlink: false,
+                symlink_target: None,
+                size_bytes: 64,
+                compressed_bytes: Some(32),
+                modified_unix_secs: 0,
+                is_encrypted: false,
+                crc32: None,
+                method: "Store".into(),
+            })
+            .collect();
+        let index = Arc::new(ArchiveIndex {
+            archive_path: path.clone(),
+            format: ArchiveFormat::Zip,
+            detected_codepage: Codepage::Utf8,
+            active_codepage: Codepage::Utf8,
+            comment: None,
+            volume_paths: Vec::new(),
+            stats: ArchiveStats::default(),
+            entries,
+        });
+        CachedArchive {
+            path,
+            modified: None,
+            len: entry_count as u64,
+            index,
+        }
+    }
+
+    #[test]
+    fn cache_evicts_oldest_entries_to_satisfy_archive_count_and_entry_budget() {
+        let mut cache = VecDeque::new();
+
+        // Count limit: inserting 5 small archives keeps only the 4 most recent.
+        for i in 0..5 {
+            insert_into_cache(
+                &mut cache,
+                synthetic_cached_archive(&format!("small_{i}"), 10),
+                MAX_CACHED_ARCHIVES,
+                MAX_CACHED_ARCHIVE_TOTAL_ENTRIES,
+            );
+        }
+        assert_eq!(cache.len(), MAX_CACHED_ARCHIVES);
+        assert_eq!(cache[0].path, PathBuf::from(r"C:\Synthetic\small_1.zip"));
+        assert_eq!(cache[3].path, PathBuf::from(r"C:\Synthetic\small_4.zip"));
+
+        // Entry budget limit: inserting archives exceeding total entry budget evicts oldest entries.
+        let mut budgeted = VecDeque::new();
+        insert_into_cache(&mut budgeted, synthetic_cached_archive("a", 40_000), 4, 100_000);
+        insert_into_cache(&mut budgeted, synthetic_cached_archive("b", 40_000), 4, 100_000);
+        assert_eq!(budgeted.len(), 2);
+
+        // Inserting 50_000 entries requires evicting "a" so total = 90_000 <= 100_000.
+        insert_into_cache(&mut budgeted, synthetic_cached_archive("c", 50_000), 4, 100_000);
+        assert_eq!(budgeted.len(), 2);
+        assert_eq!(budgeted[0].path, PathBuf::from(r"C:\Synthetic\b.zip"));
+        assert_eq!(budgeted[1].path, PathBuf::from(r"C:\Synthetic\c.zip"));
+        let total: usize = budgeted.iter().map(|e| e.index.entries.len()).sum();
+        assert_eq!(total, 90_000);
+
+        // Single archive larger than the total entry budget is not pinned in the cache.
+        insert_into_cache(
+            &mut budgeted,
+            synthetic_cached_archive("huge", 120_000),
+            4,
+            100_000,
+        );
+        let total_after: usize = budgeted.iter().map(|e| e.index.entries.len()).sum();
+        assert!(total_after <= 100_000);
+        assert!(budgeted.iter().all(|e| e.path.as_path() != Path::new(r"C:\Synthetic\huge.zip")));
+    }
+
+    #[test]
+    fn clear_archive_index_cache_releases_all_global_entries() {
+        {
+            let mut cache = archive_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+            insert_into_cache(
+                &mut cache,
+                synthetic_cached_archive("global_clear_probe", 8),
+                MAX_CACHED_ARCHIVES,
+                MAX_CACHED_ARCHIVE_TOTAL_ENTRIES,
+            );
+            assert!(!cache.is_empty());
+        }
+        clear_archive_index_cache();
+        let cache = archive_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(cache.is_empty());
+    }
 }

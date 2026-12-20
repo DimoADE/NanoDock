@@ -17,6 +17,7 @@ dev-tooling = ["rune/tooling"]
 arc-swap = "1"
 crossbeam-channel = "0.5"
 image = { workspace = true }
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 macos-optical = { workspace = true }
 mimalloc = { workspace = true }
 notify = { workspace = true }

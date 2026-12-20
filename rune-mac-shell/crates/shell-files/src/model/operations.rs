@@ -70,6 +70,24 @@ impl TransferProgress {
     }
 }
 
+/// Identity snapshot of a file created during a copy operation, used to verify
+/// before undo deletes it so user-edited or replaced files are never lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedFileIdentity {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified_nanos: Option<u128>,
+}
+
+/// Recoverable backup of an existing path overwritten by a copy or move operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverwrittenBackup {
+    pub target: PathBuf,
+    pub backup: PathBuf,
+    pub replaced_len: u64,
+    pub replaced_modified_nanos: Option<u128>,
+}
+
 /// Reversible mutation record stored in `UndoStack`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UndoRecord {
@@ -85,13 +103,44 @@ pub enum UndoRecord {
     },
     Move {
         pairs: Vec<(PathBuf, PathBuf)>,
+        #[serde(default)]
+        overwritten: Vec<OverwrittenBackup>,
     },
     Copy {
         created: Vec<PathBuf>,
+        #[serde(default)]
+        created_files: Vec<CreatedFileIdentity>,
+        #[serde(default)]
+        created_dirs: Vec<PathBuf>,
+        #[serde(default)]
+        overwritten: Vec<OverwrittenBackup>,
     },
     BatchRename {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
+}
+
+impl UndoRecord {
+    /// Returns `true` when the record has no reversible filesystem changes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Move { pairs, overwritten } => pairs.is_empty() && overwritten.is_empty(),
+            Self::Copy {
+                created,
+                created_files,
+                created_dirs,
+                overwritten,
+            } => {
+                created.is_empty()
+                    && created_files.is_empty()
+                    && created_dirs.is_empty()
+                    && overwritten.is_empty()
+            }
+            Self::BatchRename { pairs } => pairs.is_empty(),
+            Self::Rename { .. } | Self::CreateDir { .. } | Self::CreateFile { .. } => false,
+        }
+    }
 }
 
 /// Rule specification for batch renaming a set of files.

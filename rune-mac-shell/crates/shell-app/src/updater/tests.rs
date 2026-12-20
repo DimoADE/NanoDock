@@ -11,7 +11,11 @@ use super::model::{
     AvailableUpdate, InstallMode, ReleaseManifest, SemVer, UpdateStatus, is_valid_sha256_hex,
     parse_github_release_api_json, parse_sha256sums,
 };
-use super::service::{build_update_toast_copy, should_notify_for_version};
+use super::service::{
+    PERIODIC_CHECK_INTERVAL_SECS, build_update_completed_toast_copy, build_update_toast_copy,
+    evaluate_post_update_notice, nanodock_app_icon_rgba, should_auto_install_version,
+    should_notify_for_version,
+};
 
 #[test]
 fn semver_parsing_and_ordering_handle_v_prefix_and_prerelease() {
@@ -166,12 +170,35 @@ fn sha256_file_matches_known_vector_and_validates_hex() {
 
 #[test]
 fn skip_version_and_reminder_deduplication_rules() {
+    assert_eq!(PERIODIC_CHECK_INTERVAL_SECS, 3600);
     assert!(should_notify_for_version("0.1.7", "", None, false));
     assert!(!should_notify_for_version("0.1.7", "0.1.7", None, false));
     assert!(!should_notify_for_version("0.1.7", "v0.1.7", None, false));
     assert!(!should_notify_for_version("0.1.7", "", Some("0.1.7"), false));
     assert!(should_notify_for_version("0.1.8", "0.1.7", Some("0.1.7"), false));
     assert!(!should_notify_for_version("0.1.8", "", None, true));
+
+    // Silent auto-install gating ("下次自动更新，不再提醒").
+    assert!(should_auto_install_version("0.2.0", "", true, true, None, false));
+    assert!(!should_auto_install_version("0.2.0", "", false, true, None, false));
+    assert!(!should_auto_install_version("0.2.0", "", true, false, None, false));
+    assert!(!should_auto_install_version("0.2.0", "0.2.0", true, true, None, false));
+    assert!(!should_auto_install_version("0.2.0", "", true, true, Some("0.2.0"), false));
+    assert!(!should_auto_install_version("0.2.0", "", true, true, None, true));
+}
+
+#[test]
+fn post_update_completion_notice_handles_fresh_upgrade_and_pending_states() {
+    // Fresh install: persist current version silently without showing toast.
+    assert_eq!(evaluate_post_update_notice("0.1.6", "", ""), (false, true));
+    // Same version on normal restart: no toast, no unnecessary write.
+    assert_eq!(evaluate_post_update_notice("0.1.6", "0.1.6", ""), (false, false));
+    // Upgraded after installer relaunch with pending target: show completion toast & persist.
+    assert_eq!(evaluate_post_update_notice("0.2.0", "0.1.6", "0.2.0"), (true, true));
+    // Upgraded without pending marker (e.g. manual Setup.exe): show completion toast & persist.
+    assert_eq!(evaluate_post_update_notice("0.2.0", "0.1.6", ""), (true, true));
+    // Pending target not reached yet (user aborted installer): stay quiet.
+    assert_eq!(evaluate_post_update_notice("0.1.6", "0.1.6", "0.2.0"), (false, false));
 }
 
 #[test]
@@ -200,6 +227,73 @@ fn install_mode_detection_and_portable_script_escaping() {
     assert!(script.contains("$pidToWait = 4242"));
     assert!(script.contains("O''Reilly"));
     assert!(script.contains("Expand-Archive"));
+    assert!(script.contains("if (-not $exited"));
+    assert!(script.contains("NanoDock-update-stage-"));
+    assert!(script.contains("NanoDock-update-backup-"));
+}
+
+#[cfg(windows)]
+#[test]
+fn p1_07_portable_update_script_aborts_on_running_pid_timeout_and_preserves_install_on_bad_zip() {
+    use std::process::Command;
+
+    use super::installer::build_portable_update_script_with_wait;
+
+    let root = std::env::temp_dir().join(format!(
+        "nanodock-p1-07-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let install_dir = root.join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    let exe_path = install_dir.join("NanoDock.exe");
+    std::fs::write(&exe_path, b"old-working-binary").unwrap();
+    let bad_zip = root.join("corrupt.zip");
+    std::fs::write(&bad_zip, b"not-a-valid-zip-archive").unwrap();
+
+    // 1. Live PID timeout -> must exit non-zero and leave install directory completely untouched.
+    let script_timeout = root.join("apply-timeout.ps1");
+    let content = build_portable_update_script_with_wait(
+        std::process::id(),
+        &bad_zip,
+        &install_dir,
+        &exe_path,
+        &script_timeout,
+        2,
+        20,
+    );
+    std::fs::write(&script_timeout, content).unwrap();
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script_timeout)
+        .status()
+        .expect("run timeout portable script");
+    assert!(!status.success(), "script must fail when parent process never exits");
+    assert_eq!(std::fs::read(&exe_path).unwrap(), b"old-working-binary");
+    let log_text = std::fs::read_to_string(script_timeout.with_extension("log")).unwrap_or_default();
+    assert!(log_text.contains("Timed out waiting for pid"), "expected timeout log: {log_text}");
+
+    // 2. Non-existent PID with corrupt zip -> staged expand fails and preserves existing install.
+    let script_corrupt = root.join("apply-corrupt.ps1");
+    let content2 = build_portable_update_script_with_wait(
+        999_999_999,
+        &bad_zip,
+        &install_dir,
+        &exe_path,
+        &script_corrupt,
+        1,
+        10,
+    );
+    std::fs::write(&script_corrupt, content2).unwrap();
+    let status2 = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script_corrupt)
+        .status()
+        .expect("run corrupt zip portable script");
+    assert!(!status2.success(), "corrupt zip must fail update");
+    assert_eq!(std::fs::read(&exe_path).unwrap(), b"old-working-binary");
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -235,6 +329,8 @@ fn update_status_and_toast_copy_cover_all_four_locales_cleanly() {
     for &locale in UiLocale::ALL {
         let (title, body) = build_update_toast_copy(locale, "v0.2.0");
         assert!(!title.is_empty() && !body.is_empty());
+        let (done_title, done_body) = build_update_completed_toast_copy(locale, "0.2.0");
+        assert!(!done_title.is_empty() && !done_body.is_empty());
         for st in &statuses {
             let text = st.summary_text(locale);
             assert!(!text.is_empty());
@@ -242,6 +338,12 @@ fn update_status_and_toast_copy_cover_all_four_locales_cleanly() {
             assert!(!text.contains("::"));
         }
     }
+    assert_eq!(
+        build_update_completed_toast_copy(UiLocale::ZhCn, "0.2.0").0,
+        "NanoDock已更新至v0.2.0"
+    );
+    let brand_icon = nanodock_app_icon_rgba().expect("official NanoDock PNG icon must decode");
+    assert_eq!((brand_icon.width, brand_icon.height), (96, 96));
 }
 
 #[test]

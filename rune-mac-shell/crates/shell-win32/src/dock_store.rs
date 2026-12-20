@@ -29,6 +29,8 @@ pub mod shortcuts;
 #[cfg(test)]
 mod seed_tests;
 #[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod tests;
 
 pub use icon_overrides::{

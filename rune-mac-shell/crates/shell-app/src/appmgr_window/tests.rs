@@ -344,3 +344,67 @@ fn launchpad_uninstall_target_matches_by_aumid_exe_path_install_dir_and_bilingua
         Some("win32:chrome".into())
     );
 }
+
+#[test]
+fn release_enrichment_clears_heavy_caches_and_resets_loaded_flag() {
+    let (_app, controller) = build_app_and_controller(
+        None,
+        NanoAppManagerPreferences::default(),
+        UiLocale::ZhCn,
+        true,
+        false,
+        false,
+        false,
+        true,
+        None,
+    );
+    let mut ctrl = controller.lock().expect("lock controller");
+    ctrl.open = true;
+    ctrl.has_loaded_once = true;
+    ctrl.cache.apps.push(AppRecord {
+        id: "app:demo".into(),
+        name: "Demo".into(),
+        ..AppRecord::default()
+    });
+    ctrl.cache.processes.insert(
+        "app:demo".into(),
+        vec![AppProcessEntry {
+            pid: 99,
+            parent_pid: 1,
+            name: "demo.exe".into(),
+            executable_path: None,
+            cpu_percent: 1.0,
+            memory_bytes: 1024,
+            eco_qos: false,
+            suspended: false,
+            is_protected: false,
+        }],
+    );
+    ctrl.cache.wizard_leftovers.insert(
+        "app:demo".into(),
+        vec![LeftoverItem {
+            id: "lo-1".into(),
+            kind: LeftoverKind::Directory,
+            path: r"C:\Temp\Demo".into(),
+            size_bytes: 4096,
+            confidence: LeftoverConfidence::High,
+            reason: "Residual".into(),
+            default_selected: true,
+            auto_skipped: false,
+        }],
+    );
+    ctrl.cache.storage_analyzed.insert("app:demo".into());
+    let prev_gen = ctrl.cache.enrich_gen;
+
+    ctrl.on_window_released();
+
+    assert!(!ctrl.open);
+    assert!(!ctrl.has_loaded_once);
+    assert_ne!(ctrl.cache.enrich_gen, prev_gen);
+    assert!(ctrl.cache.apps.is_empty());
+    assert!(ctrl.cache.processes.is_empty());
+    assert!(ctrl.cache.wizard_leftovers.is_empty());
+    assert!(ctrl.cache.storage_analyzed.is_empty());
+    assert!(ctrl.cache.icons.is_empty());
+    assert!(ctrl.cache.quarantine.is_empty());
+}

@@ -184,6 +184,27 @@ pub struct NanoSearchRowItem {
     pub icon: Option<MipmapIconHandle>,
 }
 
+/// Bound target snapshot captured when the user opens a row context menu, preventing
+/// background result refreshes from silently redirecting actions to a different file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchContextMenuTarget {
+    pub row_idx: usize,
+    pub node_id: u32,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub rows_version: u64,
+}
+
+/// Action invoked from the NanoSearch row context menu against a bound target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SearchContextAction {
+    Open,
+    Reveal,
+    CopyPath,
+    OpenTerminal,
+    Trash,
+}
+
 /// Callback receiving a string reference (e.g. search query updates).
 pub type NanoSearchStringCallback = Arc<dyn Fn(&str) + Send + Sync>;
 /// Callback receiving an inline option toggle `(option, enabled)`.
@@ -194,6 +215,9 @@ pub type NanoSearchCategoryCallback = Arc<dyn Fn(NanoSearchCategory) + Send + Sy
 pub type NanoSearchSortCallback = Arc<dyn Fn(NanoSearchSortColumn, bool) + Send + Sync>;
 /// Callback receiving a row index (`0..rows.len()`).
 pub type NanoSearchRowCallback = Arc<dyn Fn(usize) + Send + Sync>;
+/// Callback receiving a verified context-menu action and its bound row identity.
+pub type NanoSearchContextActionCallback =
+    Arc<dyn Fn(SearchContextAction, SearchContextMenuTarget) + Send + Sync>;
 /// Callback receiving a boolean visibility toggle (Quick Look / Inspector).
 pub type NanoSearchBoolCallback = Arc<dyn Fn(bool) + Send + Sync>;
 /// Callback requesting lazy metadata hydration for visible row range `(start, end)`.
@@ -214,6 +238,7 @@ pub struct NanoSearchCallbacks {
     pub on_copy_path: Option<NanoSearchRowCallback>,
     pub on_open_terminal: Option<NanoSearchRowCallback>,
     pub on_trash_row: Option<NanoSearchRowCallback>,
+    pub on_context_action: Option<NanoSearchContextActionCallback>,
     pub on_quicklook_toggle: Option<NanoSearchBoolCallback>,
     pub on_inspector_toggle: Option<NanoSearchBoolCallback>,
     pub on_open_settings: Option<NanoSearchSimpleCallback>,

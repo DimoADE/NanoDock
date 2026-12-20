@@ -141,8 +141,9 @@ pub use drop_target::{
     render_compact_drag_ghost_pill, start_file_drag_drop, write_clipboard_file_paths,
 };
 pub use explorer_guard::{
-    DesktopRestoreReport, ESCAPE_HOTKEY_ID, ESCAPE_HOTKEY_VK, EscapeHotkeyListener, ExplorerGuard,
-    ExplorerGuardOptions, GlobalHotkeyListener, HotkeySpec, InstanceReplaceListener,
+    DesktopRestoreReport, DesktopSessionLock, ESCAPE_HOTKEY_ID, ESCAPE_HOTKEY_VK,
+    EscapeHotkeyListener, ExplorerGuard, ExplorerGuardOptions, GlobalHotkeyListener, HotkeySpec,
+    InstanceReplaceListener,
     SPOTLIGHT_DEFAULT_VK, SPOTLIGHT_HOTKEY_ID, capture_desktop_wallpaper_bgra,
     capture_original_workarea_once, compute_bgra_mean_luma, compute_zoomed_window_pos_rect,
     emergency_restore_all, enforce_all_monitors_menubar_workarea, enforce_monitor_workarea,

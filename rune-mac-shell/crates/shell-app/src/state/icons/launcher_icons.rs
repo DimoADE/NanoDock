@@ -26,12 +26,42 @@ impl UiIconStore {
         straight: Vec<u8>,
     ) -> (u32, u32, Vec<u8>) {
         let mips = build_straight_rgba_mip_payload(width, height, straight.clone());
+        let fallback_rgba = if mips.is_some() {
+            Vec::new()
+        } else {
+            straight.clone()
+        };
         let mut cache = self
             .launcher_icons
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.insert(app_id.to_string(), width, height, straight.clone(), mips);
+        cache.insert(app_id.to_string(), width, height, fallback_rgba, mips);
         (width, height, straight)
+    }
+
+    fn load_launcher_icon_from_disk_mips(&self, app_id: &str, key: IconCacheKey) -> bool {
+        let Some(disk) = self.launcher_disk_cache() else {
+            return false;
+        };
+        let Some(cached) = disk.read_straight(key) else {
+            return false;
+        };
+        let mips = build_straight_rgba_mip_payload(cached.width, cached.height, cached.pixels);
+        let Some(payload) = mips else {
+            return false;
+        };
+        let mut cache = self
+            .launcher_icons
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            app_id.to_string(),
+            cached.width,
+            cached.height,
+            Vec::new(),
+            Some(payload),
+        );
+        true
     }
 
     fn load_launcher_icon_from_disk(
@@ -105,35 +135,31 @@ impl UiIconStore {
         }
         let (icon_tiles, dark_tiles) = self.launcher_tile_style();
         if (icon_path.is_some() || launch_path.is_some())
-            && self
-                .load_launcher_icon_from_disk(
+            && self.load_launcher_icon_from_disk_mips(
+                app_id,
+                IconCacheKey::for_launcher_paths_with_style(
                     app_id,
-                    IconCacheKey::for_launcher_paths_with_style(
-                        app_id,
-                        icon_path,
-                        launch_path,
-                        LAUNCHER_ICON_TILE_PX,
-                        icon_tiles,
-                        dark_tiles,
-                    ),
-                )
-                .is_some()
+                    icon_path,
+                    launch_path,
+                    LAUNCHER_ICON_TILE_PX,
+                    icon_tiles,
+                    dark_tiles,
+                ),
+            )
         {
             return true;
         }
         if let Some(aumid) = aumid
-            && self
-                .load_launcher_icon_from_disk(
+            && self.load_launcher_icon_from_disk_mips(
+                app_id,
+                IconCacheKey::for_launcher_uwp_with_style(
                     app_id,
-                    IconCacheKey::for_launcher_uwp_with_style(
-                        app_id,
-                        aumid,
-                        LAUNCHER_ICON_TILE_PX,
-                        icon_tiles,
-                        dark_tiles,
-                    ),
-                )
-                .is_some()
+                    aumid,
+                    LAUNCHER_ICON_TILE_PX,
+                    icon_tiles,
+                    dark_tiles,
+                ),
+            )
         {
             return true;
         }

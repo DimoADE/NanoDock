@@ -7,7 +7,7 @@ use crate::i18n::UiLocale;
 
 use super::model::{
     NanoSearchCallbacks, NanoSearchCategory, NanoSearchRowItem, NanoSearchSortColumn,
-    NanoSearchSpan, NanoSearchTier,
+    NanoSearchSpan, NanoSearchTier, SearchContextMenuTarget,
 };
 
 /// Default column widths `[Name, Path, Size, Modified]` in DIPs (`Name` and `Path` flex-grow
@@ -51,6 +51,7 @@ pub struct NanoSearchState {
     pub column_widths: [f32; 4],
     pub context_menu_open: bool,
     pub context_menu_pos: [f32; 2],
+    pub context_menu_target: Option<SearchContextMenuTarget>,
     pub dark: bool,
     pub reduce_transparency: bool,
     pub locale: UiLocale,
@@ -92,6 +93,7 @@ impl Default for NanoSearchState {
             column_widths: DEFAULT_COLUMN_WIDTHS_DIP,
             context_menu_open: false,
             context_menu_pos: [0.0, 0.0],
+            context_menu_target: None,
             dark: false,
             reduce_transparency: false,
             locale: UiLocale::ZhCn,
@@ -147,8 +149,62 @@ impl NanoSearchState {
 
     /// Dismisses transient overlays (context menu and syntax popover).
     pub fn dismiss_popups(&mut self) {
-        self.context_menu_open = false;
+        self.close_context_menu();
         self.syntax_popover_open = false;
+    }
+
+    /// Opens the row context menu and binds it to the exact target identity and `rows_version`.
+    pub fn open_context_menu_for_row(&mut self, row_idx: usize, pos: [f32; 2]) -> bool {
+        let Some(row) = self.rows.get(row_idx) else {
+            self.close_context_menu();
+            return false;
+        };
+        self.syntax_popover_open = false;
+        self.selected_index = Some(row_idx);
+        self.context_menu_open = true;
+        self.context_menu_pos = pos;
+        self.context_menu_target = Some(SearchContextMenuTarget {
+            row_idx,
+            node_id: row.node_id,
+            full_path: row.full_path.clone(),
+            is_dir: row.is_dir,
+            rows_version: self.rows_version,
+        });
+        true
+    }
+
+    /// Closes the context menu and clears its bound target.
+    pub fn close_context_menu(&mut self) {
+        self.context_menu_open = false;
+        self.context_menu_target = None;
+    }
+
+    /// Returns the active context-menu target only when it still matches both `rows_version`
+    /// and the current row's `(node_id, full_path)`.
+    #[must_use]
+    pub fn active_context_menu_target(&self) -> Option<&SearchContextMenuTarget> {
+        if !self.context_menu_open {
+            return None;
+        }
+        let target = self.context_menu_target.as_ref()?;
+        if target.rows_version != self.rows_version {
+            return None;
+        }
+        let row = self.rows.get(target.row_idx)?;
+        if row.node_id == target.node_id && row.full_path == target.full_path {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// Replaces `rows` with a fresh query result, bumps `rows_version`, and closes any open
+    /// context menu so pending clicks can never hit a shifted or replaced file.
+    pub fn apply_refreshed_rows(&mut self, next_rows: Vec<NanoSearchRowItem>) {
+        self.rows = next_rows;
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.close_context_menu();
+        self.selected_index = (!self.rows.is_empty()).then_some(0);
     }
 
     /// Returns the currently selected row item, if valid.

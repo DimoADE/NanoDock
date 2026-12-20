@@ -395,42 +395,70 @@ impl ShellSettingsStore {
         Self::load_or_seed_at(path, ShellSettings::default)
     }
 
-    /// Loads settings from `path`, or runs `seed_fn` to initialize and persist if missing/corrupt.
+    /// Loads settings from `path`, or runs `seed_fn` to initialize in memory.
+    ///
+    /// Only persists defaults on first-time initialization (`ErrorKind::NotFound`).
+    /// On JSON corruption or transient I/O read failures, the existing on-disk file is
+    /// preserved untouched (and a one-time `.corrupt` backup is written for corrupt JSON)
+    /// so user configuration is never silently overwritten.
     pub fn load_or_seed_at<F>(path: PathBuf, seed_fn: F) -> Self
     where
         F: FnOnce() -> ShellSettings,
     {
-        if path.exists()
-            && let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(mut settings) = decode_settings_json(&text)
-        {
-            if settings.schema_version < SHELL_SETTINGS_SCHEMA_VERSION {
-                // Migrate legacy configs:
-                // - v1 -> v5: reset legacy always-hide to false and enable Smart Dodge (`true`).
-                // - v2 -> v5: preserve user's `dock_auto_hide` choice while enabling Smart Dodge (`true`).
-                // - v3 -> v5: preserve all v3 preferences and populate clamped Batch 2 defaults.
-                if settings.schema_version < 2 {
-                    settings.dock_auto_hide = false;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match decode_settings_json(&text) {
+                Ok(mut settings) => {
+                    if settings.schema_version < SHELL_SETTINGS_SCHEMA_VERSION {
+                        // Migrate legacy configs:
+                        // - v1 -> v5: reset legacy always-hide to false and enable Smart Dodge (`true`).
+                        // - v2 -> v5: preserve user's `dock_auto_hide` choice while enabling Smart Dodge (`true`).
+                        // - v3 -> v5: preserve all v3 preferences and populate clamped Batch 2 defaults.
+                        if settings.schema_version < 2 {
+                            settings.dock_auto_hide = false;
+                        }
+                        if settings.schema_version < 3 {
+                            settings.dodge_maximized = true;
+                        }
+                        settings.schema_version = SHELL_SETTINGS_SCHEMA_VERSION;
+                        settings = settings.normalized();
+                        let store = Self { path, settings };
+                        let _ = store.save();
+                        return store;
+                    }
+                    Self {
+                        path,
+                        settings: settings.normalized(),
+                    }
                 }
-                if settings.schema_version < 3 {
-                    settings.dodge_maximized = true;
+                Err(err) => {
+                    backup_corrupt_settings_file(&path, &text);
+                    crate::log_warn(format!(
+                        "ShellSettingsStore: failed to decode '{}': {err}; keeping existing file untouched and falling back to defaults in memory",
+                        path.display()
+                    ));
+                    Self {
+                        path,
+                        settings: seed_fn().normalized(),
+                    }
                 }
-                settings.schema_version = SHELL_SETTINGS_SCHEMA_VERSION;
-                settings = settings.normalized();
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let settings = seed_fn().normalized();
                 let store = Self { path, settings };
                 let _ = store.save();
-                return store;
+                store
             }
-            return Self {
-                path,
-                settings: settings.normalized(),
-            };
+            Err(err) => {
+                crate::log_warn(format!(
+                    "ShellSettingsStore: failed to read '{}': {err}; keeping existing file untouched and falling back to defaults in memory",
+                    path.display()
+                ));
+                Self {
+                    path,
+                    settings: seed_fn().normalized(),
+                }
+            }
         }
-
-        let settings = seed_fn().normalized();
-        let store = Self { path, settings };
-        let _ = store.save();
-        store
     }
 
     /// Returns a reference to the current [`ShellSettings`].
@@ -444,97 +472,113 @@ impl ShellSettingsStore {
     }
 
     /// Updates `language` (`"zh-CN"`, `"zh-TW"`, `"zh-HK"`, or `"en-US"`) and atomically saves to disk.
+    ///
+    /// Persists before updating in-memory state so failed writes never diverge memory from disk.
     pub fn set_language(&mut self, language: impl Into<String>) -> Result<()> {
-        self.settings.language = language.into();
-        self.save()
+        let mut next = self.settings.clone();
+        next.language = language.into();
+        self.update(next)
     }
 
     /// Updates `dock_auto_hide` and atomically saves to disk.
     pub fn set_dock_auto_hide(&mut self, enabled: bool) -> Result<()> {
-        self.settings.dock_auto_hide = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.dock_auto_hide = enabled;
+        self.update(next)
     }
 
     /// Updates `tray_proxy_on_demand` and atomically saves to disk.
     pub fn set_tray_proxy_on_demand(&mut self, on_demand: bool) -> Result<()> {
-        self.settings.tray_proxy_on_demand = on_demand;
-        self.save()
+        let mut next = self.settings.clone();
+        next.tray_proxy_on_demand = on_demand;
+        self.update(next)
     }
 
     /// Updates `dock_badges_enabled` and atomically saves to disk.
     pub fn set_dock_badges_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.settings.dock_badges_enabled = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.dock_badges_enabled = enabled;
+        self.update(next)
     }
 
     /// Updates `genie_enabled` and atomically saves to disk.
     pub fn set_genie_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.settings.genie_enabled = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.genie_enabled = enabled;
+        self.update(next)
     }
 
     /// Updates `show_recents` and atomically saves to disk.
     pub fn set_show_recents(&mut self, enabled: bool) -> Result<()> {
-        self.settings.show_recents = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.show_recents = enabled;
+        self.update(next)
     }
 
     /// Updates `downloads_stack` and atomically saves to disk.
     pub fn set_downloads_stack(&mut self, enabled: bool) -> Result<()> {
-        self.settings.downloads_stack = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.downloads_stack = enabled;
+        self.update(next)
     }
 
     /// Updates `downloads_folder` (`None` or empty string restores `FOLDERID_Downloads`) and saves atomically.
     pub fn set_downloads_folder(&mut self, folder: Option<String>) -> Result<()> {
-        self.settings.downloads_folder = folder
+        let mut next = self.settings.clone();
+        next.downloads_folder = folder
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        self.save()
+        self.update(next)
     }
 
     /// Updates `icon_tiles` and atomically saves to disk.
     pub fn set_icon_tiles(&mut self, enabled: bool) -> Result<()> {
-        self.settings.icon_tiles = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.icon_tiles = enabled;
+        self.update(next)
     }
 
     /// Updates `dock_icon_size_dip` (clamped `32..=72`) and atomically saves to disk.
     pub fn set_dock_icon_size_dip(&mut self, size_dip: u32) -> Result<()> {
-        self.settings.dock_icon_size_dip =
-            size_dip.clamp(MIN_DOCK_ICON_SIZE_DIP, MAX_DOCK_ICON_SIZE_DIP);
-        self.save()
+        let mut next = self.settings.clone();
+        next.dock_icon_size_dip = size_dip.clamp(MIN_DOCK_ICON_SIZE_DIP, MAX_DOCK_ICON_SIZE_DIP);
+        self.update(next)
     }
 
     /// Updates `dock_magnify_percent` (clamped `100..=200`) and atomically saves to disk.
     pub fn set_dock_magnify_percent(&mut self, percent: u32) -> Result<()> {
-        self.settings.dock_magnify_percent =
+        let mut next = self.settings.clone();
+        next.dock_magnify_percent =
             percent.clamp(MIN_DOCK_MAGNIFY_PERCENT, MAX_DOCK_MAGNIFY_PERCENT);
-        self.save()
+        self.update(next)
     }
 
     /// Updates `secondary_docks` (legacy schema field) and atomically saves to disk.
     pub fn set_secondary_docks(&mut self, enabled: bool) -> Result<()> {
-        self.settings.secondary_docks = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.secondary_docks = enabled;
+        self.update(next)
     }
 
     /// Updates `dock_position` (`Bottom` / `Left` / `Right`) and atomically saves to disk.
     pub fn set_dock_position(&mut self, edge: DockEdge) -> Result<()> {
-        self.settings.dock_position = edge;
-        self.save()
+        let mut next = self.settings.clone();
+        next.dock_position = edge;
+        self.update(next)
     }
 
     /// Updates `separate_spaces` (cross-monitor singleton Dock follow) and atomically saves to disk.
     pub fn set_separate_spaces(&mut self, enabled: bool) -> Result<()> {
-        self.settings.separate_spaces = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.separate_spaces = enabled;
+        self.update(next)
     }
 
     /// Updates `show_apps_launcher` (`rune:apps` Dock slot visibility) and atomically saves to disk.
     pub fn set_show_apps_launcher(&mut self, enabled: bool) -> Result<()> {
-        self.settings.show_apps_launcher = enabled;
-        self.save()
+        let mut next = self.settings.clone();
+        next.show_apps_launcher = enabled;
+        self.update(next)
     }
 
     /// Replaces the entire [`ShellSettings`] struct (normalizing bounds) and atomically saves to disk.
@@ -557,5 +601,17 @@ impl ShellSettingsStore {
     /// Returns the backing JSON file path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+fn backup_corrupt_settings_file(path: &Path, raw: &str) {
+    let mut backup_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("settings.json"));
+    backup_name.push(".corrupt");
+    let backup_path = path.with_file_name(backup_name);
+    if !backup_path.exists() {
+        let _ = std::fs::write(&backup_path, raw);
     }
 }

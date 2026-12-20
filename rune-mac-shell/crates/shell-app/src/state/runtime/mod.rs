@@ -8,6 +8,7 @@ mod foreground;
 mod init;
 mod motion;
 mod os_sync;
+mod settings_commit;
 mod types;
 mod workers;
 

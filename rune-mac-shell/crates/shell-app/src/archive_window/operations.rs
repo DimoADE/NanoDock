@@ -501,6 +501,16 @@ impl ArchiveWindowController {
         ops: Vec<EditOperation>,
         self_weak: &Weak<Mutex<Self>>,
     ) {
+        let _ = self.enqueue_edit_ops_with_temp_cleanup(archive, ops, None, self_weak);
+    }
+
+    pub fn enqueue_edit_ops_with_temp_cleanup(
+        &mut self,
+        archive: PathBuf,
+        ops: Vec<EditOperation>,
+        cleanup_temp_path: Option<PathBuf>,
+        self_weak: &Weak<Mutex<Self>>,
+    ) -> u64 {
         let password = self.tab_passwords.get(&archive).cloned();
         let archive_reload = archive.clone();
         let weak = Weak::clone(self_weak);
@@ -509,14 +519,21 @@ impl ArchiveWindowController {
         let _ = std::thread::Builder::new()
             .name("nanoarchive-edit-reload".into())
             .spawn(move || {
-                if let Some(snap) = queue.wait_task(task_id)
-                    && snap.state == TaskState::Completed
-                    && let Some(arc) = weak.upgrade()
+                let completed = queue
+                    .wait_task(task_id)
+                    .is_some_and(|snap| snap.state == TaskState::Completed);
+                if let Some(arc) = weak.upgrade()
                     && let Ok(mut ctrl) = arc.lock()
                 {
-                    ctrl.open_archive(archive_reload, None);
+                    if let Some(temp) = cleanup_temp_path {
+                        ctrl.temp_edit.cleanup_session(&temp);
+                    }
+                    if completed {
+                        ctrl.open_archive(archive_reload, None);
+                    }
                 }
             });
+        task_id
     }
 
     pub fn enqueue_convert_batch(&mut self, sources: Vec<PathBuf>, target: ArchiveFormatPreset) {

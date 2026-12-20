@@ -1,6 +1,8 @@
 //! D3D11 / DirectComposition device setup, precompiled DXBC shaders, pipeline states, and crop helpers.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::Graphics::Direct3D::{
@@ -15,9 +17,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_INPUT_ELEMENT_DESC,
     D3D11_INPUT_PER_VERTEX_DATA, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
     D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC,
-    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -86,6 +88,21 @@ pub(super) fn resolve_texture_crop(
     }
 }
 
+fn enable_d3d11_multithread(dev: &ID3D11Device, ctx: &ID3D11DeviceContext) {
+    // Enable D3D11 multithread protection (best-effort) so Windows.Graphics.Capture
+    // `Direct3D11CaptureFramePool::CreateFreeThreaded` and shared-device callers can safely
+    // serialize immediate-context access on this exact device.
+    if let Ok(mt) = dev.cast::<ID3D10Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    } else if let Ok(mt) = ctx.cast::<ID3D10Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+}
+
 pub(super) unsafe fn create_d3d11_device_and_context()
 -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut dev_opt: Option<ID3D11Device> = None;
@@ -111,19 +128,163 @@ pub(super) unsafe fn create_d3d11_device_and_context()
     let ctx = ctx_opt
         .ok_or_else(|| CompositorError::win32("D3D11CreateDevice(Genie)", "null context"))?;
 
-    // Enable D3D11 multithread protection (best-effort) so Windows.Graphics.Capture
-    // `Direct3D11CaptureFramePool::CreateFreeThreaded` can safely share this exact device.
-    if let Ok(mt) = dev.cast::<ID3D10Multithread>() {
-        unsafe {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-    } else if let Ok(mt) = ctx.cast::<ID3D10Multithread>() {
-        unsafe {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-    }
+    enable_d3d11_multithread(&dev, &ctx);
 
     Ok((dev, ctx))
+}
+
+struct SharedRebindEntry {
+    pipeline_id: u64,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    layout: ID3D11InputLayout,
+    vbuf: ID3D11Buffer,
+    cbuf: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    raster: ID3D11RasterizerState,
+    blend: ID3D11BlendState,
+    saved_viewport: Option<D3D11_VIEWPORT>,
+}
+
+static NEXT_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
+
+std::thread_local! {
+    /// Scoped handoff slot used by `GpuGenieCompositor::with_max_slots_and_device` so
+    /// `GenieGpuPipeline::new()` can bind a caller-supplied shared `ID3D11Device` without
+    /// altering `compositor.rs`.
+    static PENDING_SHARED_DEVICE: RefCell<Option<ID3D11Device>> = const { RefCell::new(None) };
+    /// Thread-local table of Genie invariant pipeline states keyed by raw `ID3D11DeviceContext`
+    /// pointer so `GpuGenieCompositor::with_shared_context` can atomically rebind Genie's states
+    /// and restore its viewport whenever sharing a D3D11 device with sibling renderers.
+    static SHARED_REBIND_TABLE: RefCell<HashMap<usize, Vec<SharedRebindEntry>>> =
+        RefCell::new(HashMap::new());
+}
+
+struct PendingDeviceGuard;
+
+impl PendingDeviceGuard {
+    fn arm(device: ID3D11Device) -> Self {
+        PENDING_SHARED_DEVICE.with(|slot| {
+            *slot.borrow_mut() = Some(device);
+        });
+        Self
+    }
+}
+
+impl Drop for PendingDeviceGuard {
+    fn drop(&mut self) {
+        PENDING_SHARED_DEVICE.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+    }
+}
+
+struct D3d11MultithreadGuard {
+    mt: Option<ID3D10Multithread>,
+    ctx: ID3D11DeviceContext,
+    ctx_key: usize,
+    save_viewport: bool,
+}
+
+impl D3d11MultithreadGuard {
+    fn enter(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, rebind_shared: bool) -> Self {
+        let mt = dev
+            .cast::<ID3D10Multithread>()
+            .or_else(|_| ctx.cast::<ID3D10Multithread>())
+            .ok();
+        if let Some(ref m) = mt {
+            unsafe {
+                m.Enter();
+            }
+        }
+        let ctx_key = ctx.as_raw() as usize;
+        let mut save_viewport = false;
+        if rebind_shared {
+            SHARED_REBIND_TABLE.with(|table| {
+                if let Some(entry) = table.borrow().get(&ctx_key).and_then(|v| v.last()) {
+                    save_viewport = true;
+                    bind_static_states_on(
+                        ctx,
+                        &entry.blend,
+                        &entry.raster,
+                        &entry.layout,
+                        &entry.vbuf,
+                        &entry.vs,
+                        &entry.cbuf,
+                        &entry.ps,
+                        &entry.sampler,
+                    );
+                    if let Some(vp) = entry.saved_viewport {
+                        unsafe {
+                            ctx.RSSetViewports(Some(&[vp]));
+                        }
+                    }
+                }
+            });
+        }
+        Self {
+            mt,
+            ctx: ctx.clone(),
+            ctx_key,
+            save_viewport,
+        }
+    }
+}
+
+impl Drop for D3d11MultithreadGuard {
+    fn drop(&mut self) {
+        if self.save_viewport {
+            let mut count = 1u32;
+            let mut vp = D3D11_VIEWPORT::default();
+            unsafe {
+                self.ctx.RSGetViewports(&mut count, Some(&mut vp));
+            }
+            if count >= 1 && vp.Width > 0.0 && vp.Height > 0.0 {
+                SHARED_REBIND_TABLE.with(|table| {
+                    if let Some(entry) = table
+                        .borrow_mut()
+                        .get_mut(&self.ctx_key)
+                        .and_then(|v| v.last_mut())
+                    {
+                        entry.saved_viewport = Some(vp);
+                    }
+                });
+            }
+        }
+        if let Some(ref m) = self.mt {
+            unsafe {
+                m.Leave();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_static_states_on(
+    ctx: &ID3D11DeviceContext,
+    blend: &ID3D11BlendState,
+    raster: &ID3D11RasterizerState,
+    layout: &ID3D11InputLayout,
+    vbuf: &ID3D11Buffer,
+    vs: &ID3D11VertexShader,
+    cbuf: &ID3D11Buffer,
+    ps: &ID3D11PixelShader,
+    sampler: &ID3D11SamplerState,
+) {
+    let stride = 16u32;
+    let offset = 0u32;
+    unsafe {
+        ctx.OMSetBlendState(blend, None, 0xffff_ffff);
+        ctx.RSSetState(raster);
+        ctx.IASetInputLayout(layout);
+        ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ctx.IASetVertexBuffers(0, 1, Some(&Some(vbuf.clone())), Some(&stride), Some(&offset));
+        ctx.VSSetShader(vs, None);
+        ctx.VSSetConstantBuffers(0, Some(&[Some(cbuf.clone())]));
+        ctx.PSSetShader(ps, None);
+        ctx.PSSetConstantBuffers(0, Some(&[Some(cbuf.clone())]));
+        ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+    }
 }
 
 /// Shared D3D11 hardware device, DirectComposition device, and shader pipeline reused across all
@@ -143,16 +304,51 @@ pub(super) struct GenieGpuPipeline {
     pub(super) raster: ID3D11RasterizerState,
     pub(super) blend: ID3D11BlendState,
     pub(super) last_viewport: Cell<(u32, u32)>,
+    shared_registration: Option<(usize, u64)>,
+}
+
+impl Drop for GenieGpuPipeline {
+    fn drop(&mut self) {
+        if let Some((ctx_key, pipeline_id)) = self.shared_registration.take() {
+            SHARED_REBIND_TABLE.with(|table| {
+                let mut map = table.borrow_mut();
+                if let Some(entries) = map.get_mut(&ctx_key) {
+                    entries.retain(|e| e.pipeline_id != pipeline_id);
+                    if entries.is_empty() {
+                        map.remove(&ctx_key);
+                    }
+                }
+            });
+        }
+    }
 }
 
 impl GenieGpuPipeline {
     pub(super) fn new() -> Result<Self> {
+        if let Some(shared_dev) = PENDING_SHARED_DEVICE.with(|slot| slot.borrow_mut().take()) {
+            return Self::new_with_device(shared_dev);
+        }
+        let (dev, ctx) = unsafe { create_d3d11_device_and_context() }?;
+        Self::from_device_and_context(dev, ctx, false)
+    }
+
+    pub(super) fn new_with_device(dev: ID3D11Device) -> Result<Self> {
+        let ctx = unsafe { dev.GetImmediateContext() }
+            .map_err(|e| CompositorError::win32("ID3D11Device::GetImmediateContext", e.to_string()))?;
+        enable_d3d11_multithread(&dev, &ctx);
+        Self::from_device_and_context(dev, ctx, true)
+    }
+
+    fn from_device_and_context(
+        dev: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+        shared: bool,
+    ) -> Result<Self> {
         let hinst_mod = unsafe { GetModuleHandleW(None) }
             .map_err(|e| CompositorError::win32("GetModuleHandleW", e.to_string()))?;
         let hinst: HINSTANCE = hinst_mod.into();
         ensure_genie_window_class(hinst);
 
-        let (dev, ctx) = unsafe { create_d3d11_device_and_context() }?;
         let dxgi: IDXGIDevice = dev
             .cast()
             .map_err(|e| CompositorError::win32("IDXGIDevice cast", e.to_string()))?;
@@ -162,6 +358,32 @@ impl GenieGpuPipeline {
         let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi) }
             .map_err(|e| CompositorError::win32("DCompositionCreateDevice", e.to_string()))?;
         let states = unsafe { create_pipeline_states(&dev) }?;
+
+        let shared_registration = if shared {
+            let ctx_key = ctx.as_raw() as usize;
+            let pipeline_id = NEXT_PIPELINE_ID.fetch_add(1, Ordering::Relaxed);
+            SHARED_REBIND_TABLE.with(|table| {
+                table
+                    .borrow_mut()
+                    .entry(ctx_key)
+                    .or_default()
+                    .push(SharedRebindEntry {
+                        pipeline_id,
+                        vs: states.vs.clone(),
+                        ps: states.ps.clone(),
+                        layout: states.layout.clone(),
+                        vbuf: states.vbuf.clone(),
+                        cbuf: states.cbuf.clone(),
+                        sampler: states.sampler.clone(),
+                        raster: states.raster.clone(),
+                        blend: states.blend.clone(),
+                        saved_viewport: None,
+                    });
+            });
+            Some((ctx_key, pipeline_id))
+        } else {
+            None
+        };
 
         let pipeline = Self {
             hinst,
@@ -178,7 +400,9 @@ impl GenieGpuPipeline {
             raster: states.raster,
             blend: states.blend,
             last_viewport: Cell::new((0, 0)),
+            shared_registration,
         };
+        let _mt = D3d11MultithreadGuard::enter(&pipeline.dev, &pipeline.ctx, false);
         pipeline.bind_static_states();
         Ok(pipeline)
     }
@@ -186,30 +410,17 @@ impl GenieGpuPipeline {
     /// Binds all invariant D3D11 pipeline state objects once on creation so per-frame draws avoid
     /// redundant state-setting overhead.
     pub(super) fn bind_static_states(&self) {
-        let stride = 16u32;
-        let offset = 0u32;
-        unsafe {
-            self.ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
-            self.ctx.RSSetState(&self.raster);
-            self.ctx.IASetInputLayout(&self.layout);
-            self.ctx
-                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            self.ctx.IASetVertexBuffers(
-                0,
-                1,
-                Some(&Some(self.vbuf.clone())),
-                Some(&stride),
-                Some(&offset),
-            );
-            self.ctx.VSSetShader(&self.vs, None);
-            self.ctx
-                .VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            self.ctx.PSSetShader(&self.ps, None);
-            self.ctx
-                .PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            self.ctx
-                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-        }
+        bind_static_states_on(
+            &self.ctx,
+            &self.blend,
+            &self.raster,
+            &self.layout,
+            &self.vbuf,
+            &self.vs,
+            &self.cbuf,
+            &self.ps,
+            &self.sampler,
+        );
     }
 
     #[inline]
@@ -383,6 +594,35 @@ pub(super) unsafe fn create_pipeline_states(dev: &ID3D11Device) -> Result<GenieP
     })
 }
 
+impl super::compositor::GpuGenieCompositor {
+    /// Creates a multi-slot Genie compositor reusing an externally owned BGRA `ID3D11Device`
+    /// (such as NanoDock's process-wide `shared_bgra_d3d11_device()`), avoiding a dedicated
+    /// D3D11 driver instance and its ~12–16 background driver threads.
+    ///
+    /// Automatically enables `ID3D10Multithread::SetMultithreadProtected(true)` on `device`.
+    /// Callers sharing `device` with other rendering pipelines should execute Genie GPU draws
+    /// inside [`Self::with_shared_context`].
+    pub fn new_with_device(device: ID3D11Device) -> Result<Self> {
+        Self::with_max_slots_and_device(super::pool::MAX_CONCURRENT_GENIE_SLOTS, device)
+    }
+
+    /// Creates a multi-slot Genie compositor with custom capacity reusing `device`.
+    pub fn with_max_slots_and_device(max_slots: usize, device: ID3D11Device) -> Result<Self> {
+        let _guard = PendingDeviceGuard::arm(device);
+        Self::with_max_slots(max_slots)
+    }
+
+    /// Executes `f` while holding the D3D11 device's `ID3D10Multithread` critical section and
+    /// rebinding Genie's invariant shader/blend/raster/viewport pipeline states (restoring and
+    /// saving the viewport across shared-context interleaving).
+    pub fn with_shared_context<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let dev = self.d3d11_device().clone();
+        let ctx = self.d3d11_context().clone();
+        let _mt = D3d11MultithreadGuard::enter(&dev, &ctx, true);
+        f(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +636,42 @@ mod tests {
                 blob.len()
             );
         }
+    }
+
+    #[test]
+    fn new_with_device_reuses_caller_device_enables_multithread_and_cleans_tls_on_drop() {
+        let Ok((dev, ctx)) = (unsafe { create_d3d11_device_and_context() }) else {
+            return;
+        };
+        let expected_raw = dev.as_raw();
+        let ctx_key = ctx.as_raw() as usize;
+
+        {
+            let Ok(mut comp) = super::super::compositor::GpuGenieCompositor::new_with_device(dev)
+            else {
+                return;
+            };
+            assert_eq!(
+                comp.d3d11_device().as_raw(),
+                expected_raw,
+                "GpuGenieCompositor::new_with_device must reuse the exact caller ID3D11Device"
+            );
+            if let Ok(mt) = comp.d3d11_device().cast::<ID3D10Multithread>() {
+                assert!(
+                    unsafe { mt.GetMultithreadProtected() }.as_bool(),
+                    "shared D3D11 device must have multithread protection enabled"
+                );
+            }
+            let ran = comp.with_shared_context(|c| c.d3d11_device().as_raw() == expected_raw);
+            assert!(ran);
+            SHARED_REBIND_TABLE.with(|t| {
+                assert!(t.borrow().contains_key(&ctx_key));
+            });
+        }
+
+        // Dropping the compositor must release its TLS rebind entry (zero leaked COM refs).
+        SHARED_REBIND_TABLE.with(|t| {
+            assert!(!t.borrow().contains_key(&ctx_key));
+        });
     }
 }

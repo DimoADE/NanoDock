@@ -293,6 +293,12 @@ If already cloned without `--recursive`:
 git submodule update --init --recursive
 ```
 
+Prepare the `rune` submodule and apply the local performance patch (same idempotent script used by CI and Release):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\prepare-rune-submodule.ps1 -InitSubmodules
+```
+
 Build the release executable (compiles and embeds `tray_tap.dll` automatically):
 
 ```powershell

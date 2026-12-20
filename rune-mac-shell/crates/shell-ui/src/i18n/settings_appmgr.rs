@@ -4,7 +4,7 @@ use super::{Label, UiLocale};
 
 #[rustfmt::skip]
 static APPMGR_TRANSLATIONS: [[&str; 4]; 21] = [
-    ["NanoAppManager", "NanoAppManager", "NanoAppManager", "NanoAppManager"],
+    ["应用管理", "應用程式管理", "應用程式管理", "App Manager"],
     ["应用管理与卸载", "應用程式管理與解除安裝", "應用程式管理與移除", "App Manager & Uninstall"],
     ["启用内置 NanoAppManager", "啟用內建 NanoAppManager", "啟用內置 NanoAppManager", "Enable built-in NanoAppManager"],
     ["默认应用排序", "預設應用程式排序", "預設應用程式排序", "Default app sort order"],

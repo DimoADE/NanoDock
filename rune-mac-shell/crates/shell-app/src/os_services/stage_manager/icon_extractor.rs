@@ -129,6 +129,63 @@ impl IconArrayAllocator {
     }
 }
 
+/// Bounded LRU CPU-side cache for `128x128` premultiplied BGRA Stage Manager icons, aligned with
+/// [`STAGE_ICON_ARRAY_CAPACITY`] (`64` slices) so long sessions never grow unboundedly.
+#[derive(Debug)]
+pub struct StageIconCpuCache {
+    entries: HashMap<String, Vec<u8>>,
+    lru_order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl StageIconCpuCache {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            entries: HashMap::with_capacity(cap),
+            lru_order: VecDeque::with_capacity(cap),
+            capacity: cap,
+        }
+    }
+
+    pub fn get_cloned(&mut self, app_key: &str) -> Option<Vec<u8>> {
+        let data = self.entries.get(app_key)?.clone();
+        self.touch_lru(app_key);
+        Some(data)
+    }
+
+    pub fn insert(&mut self, app_key: String, bgra: Vec<u8>) {
+        if let Some(slot) = self.entries.get_mut(&app_key) {
+            *slot = bgra;
+            self.touch_lru(&app_key);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.lru_order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.lru_order.push_back(app_key.clone());
+        self.entries.insert(app_key, bgra);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, app_key: &str) -> bool {
+        self.entries.contains_key(app_key)
+    }
+
+    fn touch_lru(&mut self, app_key: &str) {
+        self.lru_order.retain(|k| k != app_key);
+        self.lru_order.push_back(app_key.to_string());
+    }
+}
+
 /// GPU-side `128x128x64` mipmapped `Texture2DArray` storing premultiplied BGRA app icons.
 pub(super) struct IconArrayGpuCache {
     tex: ID3D11Texture2D,
@@ -137,7 +194,7 @@ pub(super) struct IconArrayGpuCache {
     allocator: IconArrayAllocator,
     uploaded_keys: HashSet<String>,
     pending_keys: HashSet<String>,
-    cpu_cache: HashMap<String, Vec<u8>>,
+    cpu_cache: StageIconCpuCache,
 }
 
 impl IconArrayGpuCache {
@@ -189,7 +246,7 @@ impl IconArrayGpuCache {
             allocator: IconArrayAllocator::new(STAGE_ICON_ARRAY_CAPACITY),
             uploaded_keys: HashSet::new(),
             pending_keys: HashSet::new(),
-            cpu_cache: HashMap::new(),
+            cpu_cache: StageIconCpuCache::new(STAGE_ICON_ARRAY_CAPACITY),
         };
         // Pre-seed slice 0 with a neutral rounded placeholder tile so unassigned badges never fail.
         let placeholder = default_placeholder_128_bgra();
@@ -209,8 +266,12 @@ impl IconArrayGpuCache {
             return 0;
         }
         let (slice_idx, need_slot_upload) = self.allocator.acquire_or_allocate(app_key);
+        if self.uploaded_keys.len() > STAGE_ICON_ARRAY_CAPACITY {
+            let alloc = &self.allocator;
+            self.uploaded_keys.retain(|k| alloc.slice_for_key(k).is_some());
+        }
         if need_slot_upload || !self.uploaded_keys.contains(app_key) {
-            if let Some(cached) = self.cpu_cache.get(app_key).cloned() {
+            if let Some(cached) = self.cpu_cache.get_cloned(app_key) {
                 if self.upload_slice_bytes(gpu, slice_idx, &cached).is_ok() {
                     self.uploaded_keys.insert(app_key.to_string());
                 }
@@ -639,4 +700,35 @@ fn default_placeholder_128_bgra() -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_icon_cpu_cache_caps_at_64_and_evicts_least_recently_used() {
+        assert_eq!(STAGE_ICON_ARRAY_CAPACITY, 64);
+        let mut cache = StageIconCpuCache::new(STAGE_ICON_ARRAY_CAPACITY);
+        for i in 0..STAGE_ICON_ARRAY_CAPACITY {
+            cache.insert(format!("app-{i}"), vec![i as u8; 16]);
+        }
+        assert_eq!(cache.len(), 64);
+
+        // Touch `app-0` so `app-1` becomes the oldest untouched entry.
+        assert_eq!(cache.get_cloned("app-0").unwrap()[0], 0);
+
+        // Inserting `app-64` must evict `app-1`, preserve `app-0`, and stay capped at 64.
+        cache.insert("app-64".into(), vec![64; 16]);
+        assert_eq!(cache.len(), 64);
+        assert!(cache.contains_key("app-0"), "touched MRU entry must survive");
+        assert!(!cache.contains_key("app-1"), "oldest untouched entry must evict");
+        assert!(cache.contains_key("app-64"));
+
+        // Updating an existing key in place must not grow len or evict other entries.
+        cache.insert("app-2".into(), vec![200; 16]);
+        assert_eq!(cache.len(), 64);
+        assert_eq!(cache.get_cloned("app-2").unwrap()[0], 200);
+        assert!(cache.contains_key("app-3"));
+    }
 }

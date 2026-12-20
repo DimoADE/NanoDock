@@ -84,9 +84,62 @@ pub(crate) fn hydrate_nodes_refs(
     volumes: &[VolumeRef],
     global_ids: &[u32],
 ) -> Vec<(u32, Option<u64>, Option<i64>)> {
-    let guards: Vec<_> = volumes.iter().map(VolumeRef::read).collect();
-    let refs: Vec<&VolumeIndex> = guards.iter().map(|g| &**g).collect();
-    hydrate_nodes_slices(&refs, global_ids)
+    let mut out: Vec<(u32, Option<u64>, Option<i64>)> =
+        global_ids.iter().map(|&gid| (gid, None, None)).collect();
+    let mut pending: Vec<(usize, u8, u32, bool, std::path::PathBuf)> = Vec::new();
+
+    // Phase 1: Under short read locks, read already-cached entries and collect paths to stat.
+    {
+        let guards: Vec<_> = volumes.iter().map(VolumeRef::read).collect();
+        let mut path_buf = String::with_capacity(260);
+        for (slot, &raw_gid) in global_ids.iter().enumerate() {
+            let gid = GlobalNodeId(raw_gid);
+            let vol_id = gid.volume_id();
+            let local_id = gid.local_id();
+            let Some(vol) = guards.iter().find(|v| v.volume_id == vol_id) else {
+                continue;
+            };
+            if (local_id as usize) >= vol.len() || vol.is_deleted(local_id) {
+                continue;
+            }
+            let is_dir = vol.is_dir(local_id);
+            if let Some(meta) = vol.meta_of(local_id) {
+                let size = (!is_dir).then_some(meta.size_bytes);
+                out[slot] = (raw_gid, size, Some(meta.modified_epoch_secs));
+                continue;
+            }
+            build_full_path(vol, local_id, &mut path_buf);
+            pending.push((slot, vol_id, local_id, is_dir, std::path::PathBuf::from(&path_buf)));
+        }
+    }
+
+    if pending.is_empty() {
+        return out;
+    }
+
+    // Phase 2: Lock-free disk metadata queries outside all volume locks.
+    let mut fetched = Vec::with_capacity(pending.len());
+    for (slot, vol_id, local_id, is_dir, path) in pending {
+        if let Some(meta) = query_file_meta(&path) {
+            fetched.push((slot, vol_id, local_id, is_dir, meta));
+        }
+    }
+
+    // Phase 3: Re-acquire short read locks to populate the cache and output vector.
+    if !fetched.is_empty() {
+        let guards: Vec<_> = volumes.iter().map(VolumeRef::read).collect();
+        for (slot, vol_id, local_id, is_dir, meta) in fetched {
+            if let Some(vol) = guards.iter().find(|v| v.volume_id == vol_id)
+                && (local_id as usize) < vol.len()
+                && !vol.is_deleted(local_id)
+            {
+                vol.set_meta(local_id, meta);
+            }
+            let size = (!is_dir).then_some(meta.size_bytes);
+            out[slot] = (global_ids[slot], size, Some(meta.modified_epoch_secs));
+        }
+    }
+    out
 }
 
 fn hydrate_nodes_slices(

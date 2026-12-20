@@ -87,7 +87,9 @@ impl ShellRuntime {
         {
             return 0;
         }
-        self.trim_launcher_icons_for_idle(APPS_LAUNCHER_IDLE_RETAIN_ICONS)
+        let evicted = self.trim_launcher_icons_for_idle(APPS_LAUNCHER_IDLE_RETAIN_ICONS);
+        self.icon_store.trim_async_loader_mem_lru(0);
+        evicted
     }
     pub(crate) fn set_apps_launcher_refresh(&self, cb: SurfaceWakeFn) {
         *self.core_callbacks.apps_launcher_refresh_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);

@@ -10,13 +10,14 @@ pub mod shelf;
 pub mod watcher;
 pub mod win_shell;
 
+pub use archive::clear_archive_index_cache;
 pub use fs_listing::IndexSearchProvider;
 pub use model::{
     ArchivePreviewEntry, ArchiveUri, BatchRenameItem, BatchRenameRule, BrowseLocation,
-    ConflictPolicy, DirSnapshot, FileEntry, FileKind, FilterSpec, KnownFolderInfo,
-    KnownFolderKind, NETWORK_LOCATION_URI, OpenWithApp, PreviewContent, ShelfItem, ShellMenuItem,
-    SortColumn, SortOrder, SortSpec, TerminalKind, TransferKind, TransferProgress, UndoRecord,
-    VolumeInfo, VolumeKind,
+    ConflictPolicy, CreatedFileIdentity, DirSnapshot, FileEntry, FileKind, FilterSpec,
+    KnownFolderInfo, KnownFolderKind, NETWORK_LOCATION_URI, OpenWithApp, OverwrittenBackup,
+    PreviewContent, ShelfItem, ShellMenuItem, SortColumn, SortOrder, SortSpec, TerminalKind,
+    TransferKind, TransferProgress, UndoRecord, VolumeInfo, VolumeKind,
 };
 pub use ops::{CancelToken, UndoStack};
 pub use preview::{

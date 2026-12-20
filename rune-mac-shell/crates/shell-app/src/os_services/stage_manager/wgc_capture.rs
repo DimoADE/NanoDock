@@ -30,7 +30,9 @@ use super::super::live_window_capture::{
     LiveWindowCapture, capture_single_bgra_frame_with_device, check_frame_has_visible_content,
 };
 use super::bus::{BusEvent, LockFreeShellBus};
-use super::overlay_scene::{CropUniforms, StageGpuShared, pod_as_bytes, upload_dynamic_bytes};
+use super::overlay_scene::{
+    CropUniforms, StageContextLockGuard, StageGpuShared, pod_as_bytes, upload_dynamic_bytes,
+};
 
 /// Target thumbnail mip0 width (`512 px`).
 pub(super) const STAGE_THUMB_W: u32 = 512;
@@ -41,7 +43,8 @@ pub const STAGE_FULL_RES_MAX_EDGE_PX: u32 = 2560;
 /// Maximum concurrent hardware WGC capture slots mapped to the `AtomicU64` dirty bitmask.
 pub(super) const STAGE_WGC_MAX_SLOTS: usize = 64;
 /// Hard ceiling on simultaneously active live WGC capture sessions across all screens.
-pub(super) const STAGE_MAX_LIVE_WGC_SESSIONS: usize = 6;
+/// Prioritizes active stage, in-flight, and hovered sidebar windows while capping WGC pool VRAM.
+pub(super) const STAGE_MAX_LIVE_WGC_SESSIONS: usize = 4;
 /// Maximum new WGC streams started within a single `T4` frame to keep startup snappy.
 const STAGE_MAX_NEW_STREAMS_PER_TICK: usize = 2;
 
@@ -221,7 +224,7 @@ impl WgcCapturePool {
     }
 
     /// Synchronizes desired managed window tiers, maintaining `512x384` mipmapped thumbnails
-    /// plus `1:1` `full_res_tex` for active/flying/top-6 visible sidebar groups, and wiring WGC
+    /// plus `1:1` `full_res_tex` strictly for active-stage and in-flight windows, and wiring WGC
     /// `GraphicsCaptureItem::Closed` directly to `BusEvent::WindowClosed(hwnd)`.
     pub(super) fn sync_desired_windows(
         &mut self,
@@ -249,7 +252,7 @@ impl WgcCapturePool {
                 let prev_tier = entry.tier;
                 entry.tier = tier;
                 entry.keep_full_res = keep_full;
-                if !keep_full && entry.has_full_res {
+                if !keep_full && (entry.has_full_res || entry.full_res_tex.is_some()) {
                     entry.clear_full_res();
                 }
                 if prev_tier == WgcThrottleTier::Frozen
@@ -286,7 +289,7 @@ impl WgcCapturePool {
             hwnd,
             slot_idx: idx,
             tier,
-            keep_full_res: true,
+            keep_full_res: false,
             capture: None,
             _tex_512: tex_512,
             rtv_512,
@@ -310,13 +313,14 @@ impl WgcCapturePool {
     }
 
     fn start_pending_streams(&mut self, gpu: &StageGpuShared, now: Instant) {
-        let tier_rank = |t: WgcThrottleTier, has_frame: bool| -> u8 {
-            match (t, has_frame) {
-                (WgcThrottleTier::HoveredActive, _) => 0,
-                (WgcThrottleTier::VisibleSidebar, false) => 1,
-                (WgcThrottleTier::VisibleSidebar, true) => 2,
-                (WgcThrottleTier::Frozen, false) => 3,
-                (WgcThrottleTier::Frozen, true) => 4,
+        let tier_rank = |t: WgcThrottleTier, has_frame: bool, keep_full_res: bool| -> u8 {
+            match (t, has_frame, keep_full_res) {
+                (WgcThrottleTier::HoveredActive, _, _) => 0,
+                (WgcThrottleTier::VisibleSidebar, false, _) => 1,
+                (WgcThrottleTier::VisibleSidebar, true, true) => 2,
+                (WgcThrottleTier::VisibleSidebar, true, false) => 3,
+                (WgcThrottleTier::Frozen, false, _) => 4,
+                (WgcThrottleTier::Frozen, true, _) => 5,
             }
         };
 
@@ -333,7 +337,7 @@ impl WgcCapturePool {
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
             if need_stream && cooldown_ok {
                 self.candidate_scratch
-                    .push((tier_rank(e.tier, e.has_frame), e.slot_idx));
+                    .push((tier_rank(e.tier, e.has_frame, e.keep_full_res), e.slot_idx));
             }
         }
         if self.candidate_scratch.is_empty() {
@@ -354,7 +358,7 @@ impl WgcCapturePool {
                     .iter()
                     .flatten()
                     .filter(|e| e.capture.is_some())
-                    .map(|e| (tier_rank(e.tier, e.has_frame), e.slot_idx))
+                    .map(|e| (tier_rank(e.tier, e.has_frame, e.keep_full_res), e.slot_idx))
                     .filter(|&(rank, _)| rank > cand_rank)
                     .max_by_key(|&(rank, idx)| (rank, idx))
                     .map(|(_, idx)| idx);
@@ -970,6 +974,7 @@ fn blit_srv_to_target(
     };
     let crop = CropUniforms { uv_rect };
 
+    let _mt_guard = StageContextLockGuard::enter(&gpu.context);
     unsafe {
         let ctx = &gpu.context;
         ctx.OMSetRenderTargets(Some(&[Some(dst_rtv.clone())]), None);

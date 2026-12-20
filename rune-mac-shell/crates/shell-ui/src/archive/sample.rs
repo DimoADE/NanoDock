@@ -94,6 +94,8 @@ pub fn sample_explorer_state(dark: bool, reduce_transparency: bool) -> NanoArchi
         tabs: vec![tab_7z, tab_zip],
         active_tab: 0,
         temp_edit_banner: Some(TempEditBannerState {
+            archive_path: r"C:\Users\Alex\Downloads\project-release.7z".into(),
+            archive_name: "project-release.7z".into(),
             file_name: "README.md".into(),
             entry_path: "README.md".into(),
             temp_path: r"C:\Temp\NanoArchive\sess1\README.md".into(),

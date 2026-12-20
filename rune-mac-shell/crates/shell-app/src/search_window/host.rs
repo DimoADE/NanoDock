@@ -56,7 +56,7 @@ impl IndexPrefsFingerprint {
 }
 
 fn bind_engine_change_notifier(runtime: &ShellRuntime, engine: &SearchEngine) {
-    let Some(ready_cb) = OnceLock::get(&runtime.search_ready_cb).cloned() else {
+    let Some(ready_cb) = runtime.search_ready_cb() else {
         return;
     };
     let pending = Arc::new(AtomicBool::new(false));
@@ -76,23 +76,24 @@ fn bind_engine_change_notifier(runtime: &ShellRuntime, engine: &SearchEngine) {
 
 /// Snapshot loading runs on the joined post-frame bootstrap worker.
 pub(crate) fn start_indexing(runtime: &ShellRuntime) {
-    let engine = runtime.search_engine.get_or_init(|| {
-        SearchEngine::new(build_engine_config(&runtime.search_preferences(), runtime.is_headless))
-    });
-    bind_engine_change_notifier(runtime, engine);
     let prefs = runtime.search_preferences();
+    if !prefs.enabled && !runtime.is_headless {
+        return;
+    }
+    let engine = runtime.get_or_init_search_engine(|| {
+        SearchEngine::new(build_engine_config(&prefs, runtime.is_headless))
+    });
+    bind_engine_change_notifier(runtime, &engine);
     engine.update_config(build_engine_config(&prefs, runtime.is_headless));
-    if prefs.enabled && !runtime.is_headless {
+    if !runtime.is_headless {
         engine.start_background_indexing();
     }
-    if let Some(ready) = OnceLock::get(&runtime.search_ready_cb) {
-        ready();
-    }
+    runtime.notify_search_ready();
 }
 
 pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec {
     let prefs = runtime.search_preferences();
-    let engine = Arc::clone(&runtime.search_engine);
+    let engine = runtime.search_engine_slot();
     if runtime.is_headless {
         start_indexing(runtime);
     }
@@ -110,7 +111,7 @@ pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec 
         match_path: prefs.match_path_default,
         ..LiveQueryParams::default()
     }));
-    let cached_rows: CachedRows = Arc::new(Mutex::new(Vec::new()));
+    let cached_rows: CachedRows = Arc::new(Mutex::new(super::query::CachedRowsSnapshot::default()));
     let coord = Arc::new(QueryCoordinator::default());
 
     let mut app = standalone::app(spec)
@@ -132,7 +133,7 @@ pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec 
         .on_key_capture(handle_search_key_preview);
 
     let handle = app.handle();
-    let _ = runtime.search_window.set(handle.clone());
+    runtime.register_search_window(handle.clone());
 
     let callbacks = build_callbacks(
         runtime,
@@ -155,13 +156,14 @@ pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec 
     let qp_ready = Arc::clone(&query_params);
     let rows_ready = Arc::clone(&cached_rows);
     let coord_ready = Arc::clone(&coord);
-    let _ = runtime.search_ready_cb.set(Arc::new(move || {
+    runtime.register_search_ready_cb(Arc::new(move || {
         if hwnd_ready.load(Ordering::Acquire) != 0
             && let Some(rt) = rt_ready.upgrade()
         {
+            let engine_slot = rt.search_engine_slot();
             sync_status_and_requery(
                 &rt,
-                &rt.search_engine,
+                &engine_slot,
                 &h_ready,
                 &qp_ready,
                 &rows_ready,
@@ -178,11 +180,14 @@ pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec 
         let rt_closed = Arc::clone(runtime);
         let eng_open = Arc::clone(&engine);
         let h_open = handle.clone();
+        let h_closed = handle.clone();
         let hwnd_open = Arc::clone(&tracked_hwnd);
         let hwnd_closed = Arc::clone(&tracked_hwnd);
         let qp_open = Arc::clone(&query_params);
         let rows_open = Arc::clone(&cached_rows);
+        let rows_closed = Arc::clone(&cached_rows);
         let coord_open = Arc::clone(&coord);
+        let coord_closed = Arc::clone(&coord);
 
         app = app
             .windowless()
@@ -222,14 +227,39 @@ pub fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> AnyWindowSpec 
                     rt_closed.request_tracker_refresh(false);
                     rt_closed.notify_stage_manager_own_app_closed(prev);
                 }
+                release_window_caches(&h_closed, &rows_closed, &coord_closed);
             });
     }
 
     WindowSpec::from_app("search", app).options(opts).boxed()
 }
 
+fn release_window_caches(
+    handle: &AppHandle<NanoSearchState>,
+    cached_rows: &CachedRows,
+    coord: &QueryCoordinator,
+) {
+    coord.next_seq();
+    {
+        let mut guard = cached_rows.lock().unwrap_or_else(|e| e.into_inner());
+        guard.rows.clear();
+        guard.rows.shrink_to_fit();
+    }
+    handle.update(|st, _| {
+        st.rows.clear();
+        st.rows.shrink_to_fit();
+        st.rows_version = st.rows_version.wrapping_add(1);
+        st.selected_index = None;
+        st.quicklook_preview_text = None;
+        st.loading_more = false;
+        st.dismiss_popups();
+    });
+}
+
 fn ensure_indexing_started(runtime: &Arc<ShellRuntime>, engine: &SharedEngine) {
-    if OnceLock::get(engine).is_none() {
+    if OnceLock::get(engine).is_none()
+        && (runtime.search_preferences().enabled || runtime.is_headless)
+    {
         let rt = Arc::clone(runtime);
         crate::os_services::thread_pool::submit_mta(move || {
             start_indexing(&rt);
@@ -251,7 +281,7 @@ fn register_runtime_hooks(
     let qp_open = Arc::clone(query_params);
     let rows_open = Arc::clone(cached_rows);
     let coord_open = Arc::clone(coord);
-    let _ = runtime.open_search_cb.set(Arc::new(move |initial_query| {
+    runtime.register_open_search_cb(Arc::new(move |initial_query| {
         let Some(rt) = rt_open.upgrade() else {
             return;
         };
@@ -279,13 +309,14 @@ fn register_runtime_hooks(
         sync_status_and_requery(&rt, &eng_open, &h_open, &qp_open, &rows_open, &coord_open);
     }));
 
+    let rt_prefs = Arc::downgrade(runtime);
     let eng_prefs = Arc::clone(engine);
     let h_prefs = handle.clone();
     let is_headless = runtime.is_headless;
     let last_fp = Arc::new(Mutex::new(IndexPrefsFingerprint::from_prefs(
         &runtime.search_preferences(),
     )));
-    let _ = runtime.search_prefs_sync_cb.set(Arc::new(move |prefs| {
+    runtime.register_search_prefs_sync_cb(Arc::new(move |prefs| {
         let next_fp = IndexPrefsFingerprint::from_prefs(prefs);
         let index_changed = {
             let mut guard = last_fp.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,7 +332,16 @@ fn register_runtime_hooks(
                 } else {
                     engine.start_background_indexing();
                 }
+            } else {
+                engine.stop_background_indexing();
             }
+        } else if prefs.enabled
+            && !is_headless
+            && let Some(rt) = rt_prefs.upgrade()
+        {
+            crate::os_services::thread_pool::submit_mta(move || {
+                start_indexing(&rt);
+            });
         }
         let compact = prefs.compact_rows;
         let show_preview = prefs.show_preview_pane;
@@ -312,15 +352,13 @@ fn register_runtime_hooks(
     }));
 
     let h_app = handle.clone();
-    let _ = runtime
-        .search_appearance_sync_cb
-        .set(Arc::new(move |dark, rt_flag, locale| {
-            h_app.update(move |st, _| {
-                st.dark = dark;
-                st.reduce_transparency = rt_flag;
-                st.locale = locale;
-            });
-        }));
+    runtime.register_search_appearance_sync_cb(Arc::new(move |dark, rt_flag, locale| {
+        h_app.update(move |st, _| {
+            st.dark = dark;
+            st.reduce_transparency = rt_flag;
+            st.locale = locale;
+        });
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -568,6 +606,60 @@ fn bind_row_action_callbacks(
                         dispatch_async_query(&rt_c, &eng_c, &h_c, &qp_c, &rows_c, &c_c);
                     }
                 });
+            }
+        })
+    });
+
+    cbs.on_context_action = Some({
+        let rt = Arc::clone(runtime);
+        let eng = Arc::clone(engine);
+        let h = handle.clone();
+        let qp = Arc::clone(query_params);
+        let rows = Arc::clone(cached_rows);
+        let c = Arc::clone(coord);
+        Arc::new(move |action, target| {
+            let verified = rows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .verify_context_target(&target);
+            let Some((_, path, is_dir)) = verified else {
+                shell_win32::log_warn(format!(
+                    "[NanoSearch] dropped stale context-menu action {action:?} for {} (ver={})",
+                    target.full_path, target.rows_version
+                ));
+                return;
+            };
+            match action {
+                shell_ui::search::SearchContextAction::Open => {
+                    if let Some(engine) = OnceLock::get(&eng) {
+                        open_result_path(&rt, engine, path, is_dir);
+                        if rt.search_preferences().close_on_open {
+                            h.hide();
+                        }
+                    }
+                }
+                shell_ui::search::SearchContextAction::Reveal => {
+                    reveal_result_path(&rt, path, is_dir);
+                }
+                shell_ui::search::SearchContextAction::CopyPath => {
+                    copy_result_path(&path.to_string_lossy());
+                }
+                shell_ui::search::SearchContextAction::OpenTerminal => {
+                    open_terminal_at(&path, is_dir);
+                }
+                shell_ui::search::SearchContextAction::Trash => {
+                    let rt_c = Arc::clone(&rt);
+                    let eng_c = Arc::clone(&eng);
+                    let h_c = h.clone();
+                    let qp_c = Arc::clone(&qp);
+                    let rows_c = Arc::clone(&rows);
+                    let c_c = Arc::clone(&c);
+                    trash_result_path(path, move |ok| {
+                        if ok {
+                            dispatch_async_query(&rt_c, &eng_c, &h_c, &qp_c, &rows_c, &c_c);
+                        }
+                    });
+                }
             }
         })
     });

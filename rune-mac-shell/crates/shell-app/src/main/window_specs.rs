@@ -172,6 +172,10 @@ pub(super) fn build_all_window_specs(
         &runtime,
         launch_cfg.targeted_window.as_deref() == Some("onboarding"),
     ));
+    windows.push(crate::updater::update_prompt_window_spec(
+        &runtime,
+        launch_cfg.targeted_window.as_deref() == Some("update_prompt"),
+    ));
     windows.push(crate::radial_menu::radial_menu_window_spec(
         &runtime,
         is_headless,

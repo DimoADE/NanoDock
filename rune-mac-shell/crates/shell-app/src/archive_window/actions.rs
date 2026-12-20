@@ -141,8 +141,8 @@ fn handle_hub_and_dialog_action(
             ctrl.refresh_vault_and_assoc();
         }
         ArchiveAction::WizardStartCompress => handle_wizard_start_compress(ctrl, state),
-        ArchiveAction::TempEditUpdate { entry_path, temp_path } => {
-            handle_temp_edit_update(ctrl, state, entry_path, temp_path, self_weak);
+        ArchiveAction::TempEditUpdate { archive_path, entry_path, temp_path } => {
+            handle_temp_edit_update(ctrl, state, archive_path, entry_path, temp_path, self_weak);
         }
         ArchiveAction::TempEditIgnore(temp_path) => {
             ctrl.temp_edit.cleanup_session(Path::new(&temp_path));
@@ -293,6 +293,15 @@ fn handle_close_tab(
     {
         let removed = st.tabs.remove(idx);
         ctrl.index_cache.remove(Path::new(&removed.archive_path));
+        ctrl.temp_edit
+            .cleanup_sessions_for_archive(Path::new(&removed.archive_path));
+        if st
+            .temp_edit_banner
+            .as_ref()
+            .is_some_and(|b| b.archive_path.eq_ignore_ascii_case(&removed.archive_path))
+        {
+            st.temp_edit_banner = None;
+        }
         if st.tabs.is_empty() {
             st.active_tab = 0;
             st.mode = ArchiveWindowMode::Hub;
@@ -441,28 +450,57 @@ fn handle_open_entry(
     );
 }
 
-fn handle_temp_edit_update(
+pub(super) fn handle_temp_edit_update(
     ctrl: &mut ArchiveWindowController,
     mut state: Option<&mut NanoArchiveState>,
+    archive_path: String,
     entry_path: String,
     temp_path: String,
     self_weak: &Weak<Mutex<ArchiveWindowController>>,
-) {
+) -> Option<u64> {
     if let Some(st) = state.as_deref_mut() {
         st.temp_edit_banner = None;
     }
-    let Some(archive) = active_archive_path(state.as_deref()) else {
-        return;
-    };
+    if archive_path.is_empty() {
+        return None;
+    }
+    // Verify the original archive tab is still open and writable (never fall back to the active tab).
+    let tab_open_and_writable = state.as_deref().is_some_and(|st| {
+        st.tabs
+            .iter()
+            .any(|t| !t.is_readonly && t.archive_path.eq_ignore_ascii_case(&archive_path))
+    });
     let src = PathBuf::from(&temp_path);
-    ctrl.enqueue_edit_ops(
-        archive,
+    if !tab_open_and_writable {
+        ctrl.temp_edit.cleanup_session(&src);
+        shell_win32::logger::log_warn(format!(
+            "[nanoarchive] aborted temp-edit write-back: original tab closed or readonly ({archive_path})"
+        ));
+        return None;
+    }
+    let verified_archive = match ctrl.temp_edit.validate_session_for_writeback(
+        Path::new(&archive_path),
+        &entry_path,
+        &src,
+    ) {
+        Ok(path) => path,
+        Err(reason) => {
+            ctrl.temp_edit.cleanup_session(&src);
+            shell_win32::logger::log_warn(format!(
+                "[nanoarchive] aborted temp-edit write-back for {archive_path}::{entry_path}: {reason}"
+            ));
+            return None;
+        }
+    };
+    Some(ctrl.enqueue_edit_ops_with_temp_cleanup(
+        verified_archive,
         vec![EditOperation::UpdateFileBytes {
             entry_path,
-            source_file: src,
+            source_file: src.clone(),
         }],
+        Some(src),
         self_weak,
-    );
+    ))
 }
 
 fn handle_wizard_start_compress(

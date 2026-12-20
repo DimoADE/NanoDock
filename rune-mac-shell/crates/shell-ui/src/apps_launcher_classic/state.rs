@@ -519,8 +519,12 @@ fn step_start_group_folder_animation(
         s.sync_group_folder_live();
         live_updated = true;
     }
-    if s.group_folder_anim.settled && s.expanded_category_group.is_none() {
+    if s.group_folder_anim.settled
+        && s.expanded_category_group.is_none()
+        && s.floating_folder.is_none()
+    {
         s.closing_category_group = None;
+        s.closing_floating_folder = None;
         rebuilt = true;
     }
     if !s.group_folder_anim.settled {
@@ -530,6 +534,58 @@ fn step_start_group_folder_animation(
         s.last_group_folder_poll_at = None;
     }
     (rebuilt, live_updated)
+}
+
+fn poll_classic_drag_timers(
+    c: &mut ClassicState,
+    now: f64,
+    reduce_motion: bool,
+    tx: &mut Tx,
+) -> (bool, bool, Option<usize>) {
+    let mut enter_edit = false;
+    let mut rebuilt = false;
+    let mut flip_to = None;
+    let Some(g) = &mut c.drag else {
+        return (false, false, None);
+    };
+    if let Some(down_at) = g.long_press_at
+        && !g.moving
+        && !g.is_background
+    {
+        if now - down_at >= LONG_PRESS_EDIT_SECS {
+            g.long_press_at = None;
+            g.entered_edit = true;
+            enter_edit = true;
+        } else {
+            tx.wake_at(down_at + LONG_PRESS_EDIT_SECS);
+        }
+    }
+    if g.moving && !g.is_background && g.plan.merge_candidate.is_some() {
+        if let Some(wake_at) = g.plan.poll_dwell(now) {
+            tx.wake_at(wake_at);
+        } else {
+            if !reduce_motion {
+                tx.animated();
+            }
+            rebuilt = true;
+        }
+    }
+    if g.moving
+        && !g.is_background
+        && let Some(edge_at) = g.edge_enter_at
+        && g.edge != 0
+    {
+        if now - edge_at >= EDGE_FLIP_DWELL_SECS {
+            g.edge_enter_at = Some(now);
+            g.plan.clear_merge();
+            flip_to = Some(c.page.saturating_add_signed(g.edge));
+            tx.wake_at(now + EDGE_FLIP_DWELL_SECS);
+            rebuilt = true;
+        } else {
+            tx.wake_at(edge_at + EDGE_FLIP_DWELL_SECS);
+        }
+    }
+    (enter_edit, rebuilt, flip_to)
 }
 
 /// Frame poll hook driving Launchpad open/close spring animations, 450ms long-press edit mode,
@@ -556,39 +612,16 @@ pub fn launcher_poll(s: &mut AppsLauncherState, now: f64, tx: &mut Tx) -> bool {
             .last_poll_at
             .map_or(1.0 / 120.0, |prev| (now - prev).clamp(1.0 / 240.0, 1.0 / 20.0) as f32);
 
-        // 1. Long-press edit mode activation & repeatable edge-hold page flip.
-        if let Some(g) = &mut c.drag {
-            if let Some(down_at) = g.long_press_at
-                && !g.moving
-                && !g.is_background
-            {
-                if now - down_at >= LONG_PRESS_EDIT_SECS {
-                    g.long_press_at = None;
-                    g.entered_edit = true;
-                    if !s.editing {
-                        s.editing = true;
-                        s.context_menu_app_id = None;
-                        s.toolbar_menu_open = false;
-                        rebuilt = true;
-                    }
-                } else {
-                    tx.wake_at(down_at + LONG_PRESS_EDIT_SECS);
-                }
-            }
-            if g.moving
-                && !g.is_background
-                && let Some(edge_at) = g.edge_enter_at
-                && g.edge != 0
-            {
-                if now - edge_at >= EDGE_FLIP_DWELL_SECS {
-                    g.edge_enter_at = Some(now);
-                    flip_to = Some(c.page.saturating_add_signed(g.edge));
-                    tx.wake_at(now + EDGE_FLIP_DWELL_SECS);
-                    rebuilt = true;
-                } else {
-                    tx.wake_at(edge_at + EDGE_FLIP_DWELL_SECS);
-                }
-            }
+        // 1. Long-press edit mode, fast-sweep merge dwell promotion & repeatable edge-hold flip.
+        let (enter_edit, timer_rebuilt, timer_flip) =
+            poll_classic_drag_timers(c, now, reduce_motion, tx);
+        rebuilt |= timer_rebuilt;
+        flip_to = timer_flip;
+        if enter_edit && !s.editing {
+            s.editing = true;
+            s.context_menu_app_id = None;
+            s.toolbar_menu_open = false;
+            rebuilt = true;
         }
 
         let dragging_bg = c

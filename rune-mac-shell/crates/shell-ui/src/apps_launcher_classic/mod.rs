@@ -1,6 +1,7 @@
 //! Classic Launchpad shares the floating launcher catalog, hydrated icons and launch callbacks.
 mod gestures;
 mod grid;
+mod reorder;
 mod state;
 #[cfg(test)]
 mod tests;

@@ -22,8 +22,8 @@ use super::disk_cache::DiskIconCache;
 
 /// Bounded channel capacities for [`AsyncDockIconLoader`] request & completion queues.
 const ICON_LOADER_CHANNEL_CAPACITY: usize = 256;
-/// Upper bound on in-memory LRU straight-alpha icon pixels held by [`AsyncDockIconLoader`] (`12 MiB`).
-const MEM_ICON_LRU_MAX_BYTES: usize = 12 * 1024 * 1024;
+/// Upper bound on in-memory LRU straight-alpha icon pixels held by [`AsyncDockIconLoader`] (`4 MiB`).
+const MEM_ICON_LRU_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Short TTL for per-path `fs::metadata` stat cache avoiding repeated `GetFileAttributesExW` calls.
 const STAT_CACHE_TTL: Duration = Duration::from_secs(2);
 const STAT_CACHE_MAX_ENTRIES: usize = 512;
@@ -79,6 +79,33 @@ impl MemIconLru {
             if let Some(removed) = self.entries.remove(&victim) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             }
+        }
+    }
+
+    fn trim_to_bytes(&mut self, max_bytes: usize) {
+        if max_bytes == 0 {
+            self.entries.clear();
+            self.entries.shrink_to_fit();
+            self.total_bytes = 0;
+            return;
+        }
+        let mut evicted = false;
+        while self.total_bytes > max_bytes && !self.entries.is_empty() {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                evicted = true;
+            }
+        }
+        if evicted && self.entries.capacity() > self.entries.len().saturating_mul(2).max(16) {
+            self.entries.shrink_to_fit();
         }
     }
 
@@ -498,6 +525,15 @@ impl AsyncDockIconLoader {
         ready
     }
 
+    /// Trims the in-memory straight-alpha icon LRU down to at most `max_bytes` (evicting
+    /// least-recently-used icons first; `0` clears and shrinks the table).
+    pub fn trim_mem_lru(&self, max_bytes: usize) {
+        self.mem_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_to_bytes(max_bytes);
+    }
+
     /// Clears the in-flight deduplication set and in-memory caches (useful after manual global icon invalidation).
     pub fn clear_in_flight(&self) {
         self.in_flight
@@ -723,4 +759,83 @@ fn execute_icon_job_isolated(
         }
     };
     (DockIconReady { kind, icon }, flight_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_straight_icon(side: u32, fill: u8) -> Arc<StraightIconRgba> {
+        Arc::new(StraightIconRgba {
+            width: side,
+            height: side,
+            pixels: vec![fill; (side as usize) * (side as usize) * 4],
+        })
+    }
+
+    #[test]
+    fn mem_icon_lru_enforces_4_mib_budget_and_trims_oldest_first() {
+        assert_eq!(MEM_ICON_LRU_MAX_BYTES, 4 * 1024 * 1024);
+        let mut lru = MemIconLru::default();
+
+        // Each 256x256 RGBA icon is 256 KiB; 16 entries fill the 4 MiB ceiling exactly.
+        for i in 0..16u128 {
+            lru.insert(IconCacheKey(i + 1), make_straight_icon(256, i as u8));
+        }
+        assert_eq!(lru.entries.len(), 16);
+        assert_eq!(lru.total_bytes, MEM_ICON_LRU_MAX_BYTES);
+
+        // Touch key 1 so key 2 becomes least recently used.
+        assert!(lru.get(IconCacheKey(1)).is_some());
+        lru.insert(IconCacheKey(17), make_straight_icon(256, 17));
+        assert_eq!(lru.entries.len(), 16);
+        assert!(lru.total_bytes <= MEM_ICON_LRU_MAX_BYTES);
+        assert!(lru.get(IconCacheKey(1)).is_some(), "recently touched key must survive");
+        assert!(lru.get(IconCacheKey(2)).is_none(), "oldest untouched key must evict");
+        assert!(lru.get(IconCacheKey(17)).is_some());
+
+        // Trimming to 512 KiB keeps only the 2 most recently used entries (1 and 17).
+        lru.trim_to_bytes(512 * 1024);
+        assert_eq!(lru.entries.len(), 2);
+        assert_eq!(lru.total_bytes, 512 * 1024);
+        assert!(lru.get(IconCacheKey(1)).is_some());
+        assert!(lru.get(IconCacheKey(17)).is_some());
+
+        // Trimming to 0 clears everything cleanly.
+        lru.trim_to_bytes(0);
+        assert!(lru.entries.is_empty());
+        assert_eq!(lru.total_bytes, 0);
+    }
+
+    #[test]
+    fn async_dock_icon_loader_trim_mem_lru_releases_cached_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "rune-async-loader-trim-lru-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let loader = AsyncDockIconLoader::start_with_cache(DiskIconCache::new(dir.clone()));
+        {
+            let mut lru = loader.mem_lru.lock().unwrap();
+            lru.insert(IconCacheKey(10), make_straight_icon(256, 10));
+            lru.insert(IconCacheKey(11), make_straight_icon(256, 11));
+            lru.insert(IconCacheKey(12), make_straight_icon(256, 12));
+        }
+
+        loader.trim_mem_lru(256 * 1024);
+        {
+            let mut lru = loader.mem_lru.lock().unwrap();
+            assert_eq!(lru.entries.len(), 1);
+            assert_eq!(lru.total_bytes, 256 * 1024);
+            assert!(lru.get(IconCacheKey(12)).is_some());
+        }
+
+        loader.trim_mem_lru(0);
+        {
+            let lru = loader.mem_lru.lock().unwrap();
+            assert!(lru.entries.is_empty());
+            assert_eq!(lru.total_bytes, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

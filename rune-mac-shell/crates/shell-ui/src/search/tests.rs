@@ -377,3 +377,65 @@ fn native_virtual_rows_scroll_deep_without_blanking_and_trigger_lazy_load() {
         "expected on_load_more lazy-load trigger near end of loaded rows"
     );
 }
+
+#[test]
+fn p1_05_context_menu_binds_target_identity_and_invalidates_on_refresh() {
+    use super::{NanoSearchRowItem, NanoSearchState};
+
+    let make_row = |id: u32, name: &str| NanoSearchRowItem {
+        node_id: id,
+        name: name.into(),
+        parent_path: r"C:\Work".into(),
+        full_path: format!(r"C:\Work\{name}"),
+        extension: "txt".into(),
+        is_dir: false,
+        is_hidden: false,
+        size_bytes: Some(10),
+        modified_label: "now".into(),
+        run_count: 0,
+        name_spans: Vec::new(),
+        path_spans: Vec::new(),
+        icon: None,
+    };
+
+    let mut state = NanoSearchState {
+        rows: vec![
+            make_row(1, "alpha.txt"),
+            make_row(2, "beta.txt"),
+            make_row(3, "gamma.txt"),
+        ],
+        rows_version: 5,
+        ..Default::default()
+    };
+
+    // Open context menu on row 2 ("gamma.txt").
+    assert!(state.open_context_menu_for_row(2, [100.0, 120.0]));
+    let target = state
+        .active_context_menu_target()
+        .expect("bound context target")
+        .clone();
+    assert_eq!(target.row_idx, 2);
+    assert_eq!(target.node_id, 3);
+    assert_eq!(target.full_path, r"C:\Work\gamma.txt");
+    assert_eq!(target.rows_version, 5);
+
+    // Background refresh reorders/inserts rows: context menu must close immediately and old target
+    // must no longer validate against the refreshed table.
+    state.apply_refreshed_rows(vec![
+        make_row(99, "inserted.txt"),
+        make_row(1, "alpha.txt"),
+        make_row(2, "beta.txt"),
+    ]);
+    assert!(!state.context_menu_open);
+    assert!(state.context_menu_target.is_none());
+    assert!(state.active_context_menu_target().is_none());
+    assert_eq!(state.rows_version, 6);
+
+    // Even if a stale target were still attached after mutation at the same index, identity check rejects it.
+    state.context_menu_open = true;
+    state.context_menu_target = Some(target);
+    assert!(
+        state.active_context_menu_target().is_none(),
+        "stale target must be rejected after rows_version or identity changes"
+    );
+}

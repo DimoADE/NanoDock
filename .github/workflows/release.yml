@@ -32,22 +32,14 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Apply vendor-rune-perf.patch to rune submodule
+      - name: Prepare rune submodule & apply vendor-rune-perf.patch
         run: |
-          if (Test-Path "vendor-rune-perf.patch") {
-            $patchPath = (Resolve-Path "vendor-rune-perf.patch").Path
-            git -C rune-mac-shell/vendor/rune apply --check $patchPath
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to verify vendor-rune-perf.patch against rune submodule"
-            }
-            git -C rune-mac-shell/vendor/rune apply $patchPath
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to apply vendor-rune-perf.patch to rune submodule"
-            }
-          }
+          & .\scripts\prepare-rune-submodule.ps1
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -55,13 +47,27 @@ jobs:
           workspaces: |
             rune-mac-shell -> target
 
-      - name: Run release gate checks
+      - name: Run release gate checks (aligned with CI)
         working-directory: rune-mac-shell
         run: |
+          cargo clippy --workspace --tests -- -D warnings
+          cargo test --workspace --no-run
           cargo test -p shell-app --test architecture_lints
           cargo test -p tray-tap-dll
+          cargo test -p shell-widget-ir
           cargo test -p shell-widgets
+          cargo test -p shell-archive
+          cargo test -p shell-search
+          cargo test -p shell-sysmon
+          cargo test -p shell-capture
+          cargo test -p shell-appmgr
+          cargo test -p shell-files
+          cargo test -p shell-win32 --lib dock_store
+          cargo test -p shell-win32 --lib replace_listener_tests
+          cargo test -p shell-ui --lib
           cargo test -p shell-app --bin shell-app updater::
+          cargo test -p shell-app --bin shell-app archive_window::tests::
+          cargo test -p shell-app --bin shell-app state::tests::runtime::
 
       - name: Build & Package NanoDock Installer, Portable Bundle & Update Manifest
         env:

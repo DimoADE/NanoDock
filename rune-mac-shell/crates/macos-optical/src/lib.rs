@@ -15,8 +15,9 @@ mod pyramid;
 mod spec;
 
 pub use compositor::{
-    LensBackdropTint, OpticalCompositor, OpticalShaderStage, compile_wgsl_stage_now,
-    compile_wgsl_stages_now, evict_device_cache, prewarm_optical_pipelines,
+    LensBackdropTint, LensSubrectPx, OpticalCompositor, OpticalShaderStage,
+    compile_wgsl_stage_now, compile_wgsl_stages_now, evict_device_cache, hwnd_lens_subrect_px,
+    prewarm_optical_pipelines, set_hwnd_lens_subrect_px,
 };
 pub use dxbc::precompiled_misses;
 pub use mip_icon::{
@@ -35,3 +36,5 @@ pub use spec::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_subrect;

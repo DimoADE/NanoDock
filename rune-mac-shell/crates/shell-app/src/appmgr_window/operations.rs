@@ -287,8 +287,8 @@ pub(super) fn spawn_commit_quarantine(
     retention_days: u32,
 ) {
     submit_mta(move || {
-        let msg = if selected_items.is_empty() {
-            None
+        let outcome: Result<u64, String> = if selected_items.is_empty() {
+            Ok(0)
         } else {
             match shell_appmgr::uninstall::quarantine_items(
                 &app_id,
@@ -296,21 +296,64 @@ pub(super) fn spawn_commit_quarantine(
                 &selected_items,
                 retention_days,
             ) {
-                Ok(_) => None,
+                Ok(batch) => Ok(batch.total_size_bytes / (1024 * 1024)),
                 Err(AppMgrError::ElevationRequired(_)) => {
+                    let est_mb = selected_items
+                        .iter()
+                        .map(|i| i.size_bytes)
+                        .sum::<u64>()
+                        / (1024 * 1024);
                     let req = ElevatedOpRequest::CleanLeftovers {
                         app_id: app_id.clone(),
                         app_name: app_name.clone(),
                         items: selected_items,
                         quarantine_dir: shell_appmgr::uninstall::default_quarantine_root(),
                     };
-                    dispatch_uac(&req).err()
+                    dispatch_uac(&req).map(|_| est_mb)
                 }
-                Err(err) => Some(err.to_string()),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        let msg = match outcome {
+            Ok(freed_mb) => {
+                finish_wizard_quarantine_ui(&weak, &app_id, Some(freed_mb));
+                None
+            }
+            Err(err) => {
+                finish_wizard_quarantine_ui(&weak, &app_id, None);
+                Some(err)
             }
         };
         finish_with_toast_and_refresh(&weak, msg);
     });
+}
+
+fn finish_wizard_quarantine_ui(
+    weak: &Weak<Mutex<AppMgrWindowController>>,
+    app_id: &str,
+    completed_freed_mb: Option<u64>,
+) {
+    let Some(arc) = weak.upgrade() else { return };
+    let Ok(ctrl) = arc.lock() else { return };
+    let target_id = app_id.to_owned();
+    ctrl.handle.update(move |state, _| {
+        if let AppMgrSheet::Uninstall(ref mut wiz) = state.sheet
+            && wiz.app_id == target_id
+        {
+            wiz.committing = false;
+            if let Some(freed_mb) = completed_freed_mb {
+                wiz.freed_mb = freed_mb;
+                wiz.step = UninstallStep::Complete;
+            }
+        }
+    });
+}
+
+pub(super) fn reset_migrate_sheet_idle(
+    weak: &Weak<Mutex<AppMgrWindowController>>,
+    app_id: &str,
+) {
+    update_migrate_sheet(weak, app_id, 0, false, false);
 }
 
 pub(super) fn spawn_migration(weak: Weak<Mutex<AppMgrWindowController>>, plan: MigrationPlan) {

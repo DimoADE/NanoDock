@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::annotate::composite_annotations;
@@ -14,6 +16,14 @@ const THUMB_MAX_EDGE: u32 = 240;
 const INDEX_FILE_NAME: &str = "index.json";
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn store_dir_lock(root_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = root_dir.to_string_lossy().to_ascii_lowercase();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 /// Disk-backed ring store persisting lossless original PNGs, non-destructive vector annotation
 /// JSON, and low-memory thumbnails (longest edge <= 240 px).
@@ -82,6 +92,8 @@ impl ShotHistoryStore {
         if base_image.is_empty() {
             return Err("cannot save empty image to history".to_string());
         }
+        let dir_lock = store_dir_lock(&self.root_dir);
+        let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
         fs::create_dir_all(&self.root_dir)
             .map_err(|e| format!("failed to create history dir: {e}"))?;
 
@@ -125,7 +137,7 @@ impl ShotHistoryStore {
             parent_id: clean_parent,
         };
 
-        let mut index = self.read_index();
+        let mut index = self.read_index_checked()?;
         index.insert(0, meta.clone());
 
         // Enforce ring capacity on root (non-derived) captures and cascade-evict their children.
@@ -178,7 +190,9 @@ impl ShotHistoryStore {
         id: &str,
         annotations: &[AnnotationItem],
     ) -> Result<(), String> {
-        let mut index = self.read_index();
+        let dir_lock = store_dir_lock(&self.root_dir);
+        let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = self.read_index_checked()?;
         let Some(meta) = index.iter_mut().find(|m| m.id == id) else {
             return Err(format!("history entry `{id}` not found"));
         };
@@ -236,18 +250,32 @@ impl ShotHistoryStore {
     /// Deletes a history entry. When `cascade_children` is `true`, derived annotated images
     /// pointing to `id` are also deleted; when `false`, derived images are promoted to standalone
     /// top-level entries so flat-mode deletion never silently removes another visible row.
+    ///
+    /// Entries whose underlying files could not be deleted remain recorded in `index.json`.
     pub fn delete_entry_with_children(&self, id: &str, cascade_children: bool) -> Result<(), String> {
-        let mut index = self.read_index();
+        let dir_lock = store_dir_lock(&self.root_dir);
+        let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = self.read_index_checked()?;
         let Some(pos) = index.iter().position(|m| m.id == id) else {
             return Ok(());
         };
-        let removed = index.remove(pos);
-        self.remove_entry_files(&removed);
+        let mut failures = Vec::new();
+        let target_errs = self.remove_entry_files_checked(&index[pos]);
+        if target_errs.is_empty() {
+            index.remove(pos);
+        } else {
+            failures.extend(target_errs);
+        }
         if cascade_children {
             index.retain(|entry| {
                 if entry.parent_id.as_deref() == Some(id) {
-                    self.remove_entry_files(entry);
-                    false
+                    let errs = self.remove_entry_files_checked(entry);
+                    if errs.is_empty() {
+                        false
+                    } else {
+                        failures.extend(errs);
+                        true
+                    }
                 } else {
                     true
                 }
@@ -259,27 +287,110 @@ impl ShotHistoryStore {
                 }
             }
         }
-        self.write_index(&index)
+        self.write_index(&index)?;
+        if !failures.is_empty() {
+            return Err(format!(
+                "failed to remove {} file(s): {}",
+                failures.len(),
+                failures.join("; ")
+            ));
+        }
+        Ok(())
     }
 
     /// Deletes all history entries and resets the persisted index.
+    ///
+    /// If the persisted index is unreadable or corrupted, preserves the original index and files
+    /// on disk and returns `Err`. Any entry whose files fail to delete (e.g. locked by another
+    /// process) is retained in `index.json` so on-disk state, index, and UI stay consistent.
     pub fn clear_all(&self) -> Result<(), String> {
-        let index = self.read_index();
-        for entry in &index {
-            self.remove_entry_files(entry);
+        let dir_lock = store_dir_lock(&self.root_dir);
+        let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let index = self.read_index_checked()?;
+        let mut retained = Vec::new();
+        let mut failures = Vec::new();
+        let mut kept_files = HashSet::new();
+
+        for entry in index {
+            let errs = self.remove_entry_files_checked(&entry);
+            if errs.is_empty() {
+                continue;
+            }
+            failures.extend(errs);
+            kept_files.insert(entry.image_file.to_ascii_lowercase());
+            kept_files.insert(entry.annotations_file.to_ascii_lowercase());
+            kept_files.insert(entry.thumb_file.to_ascii_lowercase());
+            retained.push(entry);
         }
+
+        // Sweep any orphan screenshot artifacts left in `root_dir` that are not referenced by a
+        // retained entry.
         if self.root_dir.exists() {
-            self.write_index(&[])?;
+            match fs::read_dir(&self.root_dir) {
+                Ok(dir_entries) => {
+                    for dir_entry in dir_entries.flatten() {
+                        let path = dir_entry.path();
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let lower = name.to_ascii_lowercase();
+                        if lower == INDEX_FILE_NAME || kept_files.contains(&lower) {
+                            continue;
+                        }
+                        let is_shot_artifact = (lower.starts_with("shot_")
+                            && (lower.ends_with(".png") || lower.ends_with(".ann.json")))
+                            || lower.ends_with(".tmp");
+                        if !is_shot_artifact {
+                            continue;
+                        }
+                        if let Err(err) = fs::remove_file(&path)
+                            && err.kind() != ErrorKind::NotFound
+                        {
+                            failures.push(format!("`{name}`: {err}"));
+                        }
+                    }
+                }
+                Err(err) => failures.push(format!("read history dir: {err}")),
+            }
+            self.write_index(&retained)?;
+        }
+
+        if !failures.is_empty() {
+            return Err(format!(
+                "failed to remove {} screenshot file(s); {} entr(y/ies) retained: {}",
+                failures.len(),
+                retained.len(),
+                failures.join("; ")
+            ));
         }
         Ok(())
     }
 
     fn read_index(&self) -> Vec<HistoryEntryMeta> {
+        self.read_index_checked().unwrap_or_default()
+    }
+
+    fn read_index_checked(&self) -> Result<Vec<HistoryEntryMeta>, String> {
         let path = self.root_dir.join(INDEX_FILE_NAME);
-        let Ok(bytes) = fs::read(path) else {
-            return Vec::new();
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(format!(
+                    "failed to read screenshot history index `{}`: {err}",
+                    path.display()
+                ));
+            }
         };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        serde_json::from_slice(&bytes).map_err(|err| {
+            format!(
+                "corrupt screenshot history index `{}` preserved on disk: {err}",
+                path.display()
+            )
+        })
     }
 
     fn write_index(&self, entries: &[HistoryEntryMeta]) -> Result<(), String> {
@@ -298,9 +409,23 @@ impl ShotHistoryStore {
     }
 
     fn remove_entry_files(&self, meta: &HistoryEntryMeta) {
-        let _ = fs::remove_file(self.root_dir.join(&meta.image_file));
-        let _ = fs::remove_file(self.root_dir.join(&meta.annotations_file));
-        let _ = fs::remove_file(self.root_dir.join(&meta.thumb_file));
+        let _ = self.remove_entry_files_checked(meta);
+    }
+
+    fn remove_entry_files_checked(&self, meta: &HistoryEntryMeta) -> Vec<String> {
+        let mut errors = Vec::new();
+        for rel in [&meta.image_file, &meta.annotations_file, &meta.thumb_file] {
+            if rel.is_empty() {
+                continue;
+            }
+            let path = self.root_dir.join(rel);
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != ErrorKind::NotFound
+            {
+                errors.push(format!("`{rel}`: {err}"));
+            }
+        }
+        errors
     }
 }
 

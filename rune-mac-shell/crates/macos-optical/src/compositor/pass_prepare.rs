@@ -16,6 +16,43 @@ use crate::spec::{
     read_liquid_glass_pool, read_progressive_blur_pool,
 };
 
+/// Shifts a desktop-lens slot's window-space uniforms into `lens_source`-local coordinates so
+/// `liquid_glass.wgsl` samples `p / viewport_flags.xy` at `(p_win - lens_origin) / lens_size`
+/// while vertex projection (`p - projection.xy`), SDF, clip, and `pyramid_place` remain exact in
+/// screen space with zero WGSL changes and zero DXBC cache misses.
+pub(crate) fn shift_desktop_lens_uniforms(
+    slot_u: &mut SlotFrameUniform,
+    rect: [f32; 4],
+    pyramid_place: [f32; 4],
+    lens_origin_px: [i32; 2],
+    lens_size_px: [u32; 2],
+    frame_size: (u32, u32),
+) -> ([f32; 4], [f32; 4], (u32, u32)) {
+    let ox = lens_origin_px[0] as f32;
+    let oy = lens_origin_px[1] as f32;
+    slot_u.projection[0] -= ox;
+    slot_u.projection[1] -= oy;
+    slot_u.rect[0] -= ox;
+    slot_u.rect[1] -= oy;
+    slot_u.clip[0] -= ox;
+    slot_u.clip[1] -= oy;
+    slot_u.clip[2] -= ox;
+    slot_u.clip[3] -= oy;
+    let shifted_rect = [rect[0] - ox, rect[1] - oy, rect[2], rect[3]];
+    let shifted_pyr = [
+        pyramid_place[0] - ox,
+        pyramid_place[1] - oy,
+        pyramid_place[2],
+        pyramid_place[3],
+    ];
+    let effective_vp = if lens_size_px[0] > 0 && lens_size_px[1] > 0 {
+        (lens_size_px[0], lens_size_px[1])
+    } else {
+        frame_size
+    };
+    (shifted_rect, shifted_pyr, effective_vp)
+}
+
 impl OpticalPass {
     pub(crate) fn prepare_sites(
         &mut self,
@@ -154,35 +191,70 @@ impl OpticalPass {
         }
         drop(lg_pool);
         drop(pb_pool);
+        self.update_pyramid_passes(device, queue, frame_size, desktop_request);
+    }
+
+    fn update_pyramid_passes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame_size: (u32, u32),
+        desktop_request: Option<(u32, [f32; 4], f32, bool)>,
+    ) {
         // Hover and text updates can repaint the UI without a new capture. Reuse
-        // the previous blur only if its footprint, sigma and allocation still match.
-        let region = desktop_request.map(|(_, bounds, sigma, _)| (bounds, sigma));
+        // the previous blur only if its footprint, sigma, crop origin/size and allocation match.
+        let lens_origin_i = self.lens_origin_px;
+        let lens_size_u = if self.lens_size_px[0] > 0 && self.lens_size_px[1] > 0 {
+            self.lens_size_px
+        } else {
+            [frame_size.0, frame_size.1]
+        };
+        let region = desktop_request
+            .map(|(_, bounds, sigma, _)| (bounds, sigma, lens_origin_i, lens_size_u));
         self.lens_blur_ready &= region.is_some() && region == self.lens_region;
         self.lens_region = region;
         if let Some(request) = desktop_request {
             self.lens_pyramid = Some(request.0);
-            self.pyr_requests.push(request);
+            if self.lens_pyramid_pass.is_none() {
+                let warmed = self.cache.warmed_pyramid(device);
+                self.lens_pyramid_pass = Some(PyramidPass::new(device, warmed));
+            }
+            if let Some(p) = &mut self.lens_pyramid_pass {
+                let generation = p.generation();
+                let evicted = p.prepare_with_source_rect(
+                    device,
+                    queue,
+                    [lens_origin_i[0] as f32, lens_origin_i[1] as f32],
+                    (lens_size_u[0], lens_size_u[1]),
+                    &[request],
+                );
+                if evicted {
+                    self.lg_binds.clear();
+                }
+                self.lens_blur_ready &= generation == p.generation();
+            }
+        } else if let Some(p) = &mut self.lens_pyramid_pass
+            && p.prepare(device, queue, frame_size, &[])
+        {
+            self.lg_binds.clear();
+            self.lens_blur_ready = false;
         }
         if !self.pyr_requests.is_empty() {
             if self.pyramid.is_none() {
                 let warmed = self.cache.warmed_pyramid(device);
                 self.pyramid = Some(PyramidPass::new(device, warmed));
             }
-            if let Some(p) = &mut self.pyramid {
-                let generation = p.generation();
-                let evicted = p.prepare(device, queue, frame_size, &self.pyr_requests);
-                if evicted {
-                    self.lg_binds.clear();
-                    self.pb_binds.clear();
-                }
-                self.lens_blur_ready &= generation == p.generation();
+            if let Some(p) = &mut self.pyramid
+                && p.prepare(device, queue, frame_size, &self.pyr_requests)
+            {
+                self.lg_binds.clear();
+                self.pb_binds.clear();
             }
         } else if let Some(p) = &mut self.pyramid
             && p.prepare(device, queue, frame_size, &[])
         {
             self.lg_binds.clear();
             self.pb_binds.clear();
-            self.lens_blur_ready = false;
         }
     }
 
@@ -251,7 +323,7 @@ impl OpticalPass {
         &mut self,
         site: &EffectSite<'_>,
         spec: LiquidGlassSpec,
-        slot_u: SlotFrameUniform,
+        mut slot_u: SlotFrameUniform,
         presence: f32,
         scale: f32,
         frame_size: (u32, u32),
@@ -266,16 +338,33 @@ impl OpticalPass {
         } else {
             site.index
         };
-        let pyr = self.pyramid.as_ref().and_then(|p| p.record_info(key));
+        let pyr = if desktop {
+            self.lens_pyramid_pass.as_ref()
+        } else {
+            self.pyramid.as_ref()
+        }
+        .and_then(|p| p.record_info(key));
         let has_pyramid = pyr.is_some() && spec.needs_pyramid();
         let pyramid_place = pyr.map_or([0.0, 0.0, vw_f, vh_f], |p| p.place);
+        let (rect_for_u, pyr_place_for_u, effective_vp) = if desktop {
+            shift_desktop_lens_uniforms(
+                &mut slot_u,
+                site.instance.rect,
+                pyramid_place,
+                self.lens_origin_px,
+                self.lens_size_px,
+                frame_size,
+            )
+        } else {
+            (site.instance.rect, pyramid_place, frame_size)
+        };
         let mut u = spec.to_uniform(
-            site.instance.rect,
+            rect_for_u,
             site.instance.radii.map(f32::abs),
             scale,
             presence,
-            pyramid_place,
-            frame_size,
+            pyr_place_for_u,
+            effective_vp,
             site.srgb_blend,
             has_pyramid,
         );

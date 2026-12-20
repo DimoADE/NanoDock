@@ -291,6 +291,12 @@ cd NanoDock\rune-mac-shell
 git submodule update --init --recursive
 ```
 
+准备 `rune` 子模块与应用本地性能补丁（与 CI / Release 流程保持一致，支持重复执行）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\prepare-rune-submodule.ps1 -InitSubmodules
+```
+
 编译 Release 主程序（自动编译并内嵌 `tray_tap.dll`）：
 
 ```powershell

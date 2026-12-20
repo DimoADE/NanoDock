@@ -13,3 +13,4 @@ mod notifications;
 mod unit_interactions;
 mod widget_gallery;
 mod onboarding;
+mod update_flow;

@@ -157,15 +157,53 @@ impl Grid {
 
     /// Hit-test for dropping a dragged item across the entire cell grid.
     /// Returns `(slot_index, is_merge_center)`.
+    #[allow(dead_code)]
     pub fn hit(self, [x, y]: [f32; 2]) -> Option<(usize, bool)> {
+        let cell = self.hit_cell([x, y])?;
+        let center = (cell.fx - 0.5).abs() < 0.24 && (cell.fy - 0.44).abs() < 0.28;
+        Some((cell.slot, center))
+    }
+
+    /// Fractional hit-test in paged grid coordinates, returning exact cell coordinates for the
+    /// drag-reorder & folder-merge state machine.
+    pub fn hit_cell(self, [x, y]: [f32; 2]) -> Option<super::reorder::CellHit> {
         if !(self.x..self.x + self.w).contains(&x) || !(self.y..self.y + self.h).contains(&y) {
             return None;
         }
-        let (w, h) = self.cell();
-        let col = (x - self.x) / w;
-        let row = (y - self.y) / h;
-        let center = (col.fract() - 0.5).abs() < 0.24 && (row.fract() - 0.44).abs() < 0.28;
-        Some((row as usize * self.columns + col as usize, center))
+        let (cell_w, cell_h) = self.cell();
+        let col = (x - self.x) / cell_w;
+        let row = (y - self.y) / cell_h;
+        Some(super::reorder::CellHit {
+            slot: row as usize * self.columns + col as usize,
+            fx: col.fract(),
+            fy: row.fract(),
+            cell_w,
+            cell_h,
+        })
+    }
+
+    /// Fractional hit-test in vertically scrolled grid coordinates.
+    pub fn hit_scroll_cell(
+        self,
+        [x, y]: [f32; 2],
+        scroll_y: f32,
+    ) -> Option<super::reorder::CellHit> {
+        if !(self.x..self.x + self.w).contains(&x) || !(self.y..self.y + self.h).contains(&y) {
+            return None;
+        }
+        let (cell_w, cell_h) = self.cell();
+        let col = (x - self.x) / cell_w;
+        let row = (y - self.y + scroll_y) / cell_h;
+        if row < 0.0 {
+            return None;
+        }
+        Some(super::reorder::CellHit {
+            slot: row as usize * self.columns + col as usize,
+            fx: col.fract(),
+            fy: row.fract(),
+            cell_w,
+            cell_h,
+        })
     }
 
     /// Exact visual icon + label footprint check inside a cell so gaps between icons are treated

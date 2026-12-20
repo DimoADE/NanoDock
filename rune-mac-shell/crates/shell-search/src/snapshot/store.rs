@@ -1,7 +1,7 @@
 //! Atomic disk persistence for `NSIDX02` snapshots using Win32 `MoveFileExW`.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,41 +12,50 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::index::volume_index::VolumeIndex;
-use crate::snapshot::codec::{PublishedVolume, decode_snapshot, encode_published, encode_snapshot};
+use crate::snapshot::codec::{
+    PublishedVolume, decode_snapshot_reader, encode_published_to_writer, encode_snapshot_to_writer,
+};
 
-/// Atomically writes `volumes` to `path` via a temp file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
+/// Atomically writes `volumes` to `path` via streaming Deflate into a temp file + `MoveFileExW`.
 pub fn save_snapshot_atomic(path: &Path, volumes: &[Arc<VolumeIndex>]) -> io::Result<()> {
-    save_bytes(path, encode_snapshot(volumes)?)
+    save_streaming(path, |file| encode_snapshot_to_writer(file, volumes))
 }
 
 pub(crate) fn save_published(path: &Path, volumes: &[PublishedVolume]) -> io::Result<()> {
-    save_bytes(path, encode_published(volumes)?)
+    save_streaming(path, |file| encode_published_to_writer(file, volumes))
 }
 
-fn save_bytes(path: &Path, encoded: Vec<u8>) -> io::Result<()> {
+fn save_streaming<F>(path: &Path, encode_fn: F) -> io::Result<()>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp_path = path.with_extension(format!("nsidx.tmp.{}", std::process::id()));
 
-    {
+    let write_res = (|| -> io::Result<()> {
         let mut file = File::create(&tmp_path)?;
-        file.write_all(&encoded)?;
+        encode_fn(&mut file)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     replace_file_atomic(&tmp_path, path)
 }
 
-/// Loads an `NSIDX02` snapshot from `path`.
+/// Loads an `NSIDX02` snapshot from `path` using bounded 64 KiB streaming buffers.
 ///
 /// Missing or corrupted snapshot files safely return `Ok(None)` so the engine triggers a rebuild.
 pub fn load_snapshot(path: &Path) -> io::Result<Option<Vec<VolumeIndex>>> {
-    match fs::read(path) {
-        Ok(bytes) => decode_snapshot(&bytes),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Ok(None),
-    }
+    let Ok(file) = File::open(path) else {
+        return Ok(None);
+    };
+    Ok(decode_snapshot_reader(file).ok().flatten())
 }
 
 fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {

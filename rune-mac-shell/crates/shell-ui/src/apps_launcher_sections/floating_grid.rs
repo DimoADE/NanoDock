@@ -4,13 +4,12 @@
 
 use std::time::Duration;
 
-use rune::{Color, Drag, El, Phase, Spring, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Drag, El, Phase, Spring, TextStyle, Tx, col, el, row, text, text_input};
 
-use crate::apps_launcher_classic::{Edit, LONG_PRESS_EDIT_SECS, Tile};
-use crate::colors::{
-    FloatingElevation, GlassMaterialVariant, accent_blue_for, apply_floating_elevation_shadow,
-    apply_glass_surface, apply_popover_dual_hairline_bezel_with_accessibility, fg_primary,
+use crate::apps_launcher_classic::{
+    Edit, LONG_PRESS_EDIT_SECS, LaunchpadGlassRole, Tile, launchpad_glass,
 };
+use crate::colors::{GlassMaterialVariant, accent_blue_for, apply_glass_surface, fg_primary};
 use crate::motion::SPRING_WIDGET_GRID_SNAP;
 use crate::tokens::{
     APPS_LAUNCHER_GRID_COLUMNS, APPS_LAUNCHER_HEIGHT_DIP, APPS_LAUNCHER_PADDING_DIP,
@@ -274,6 +273,9 @@ fn handle_floating_drag(
                     };
                 }
             }
+            if g.moving && !g.is_background && !s.reduce_motion {
+                tx.animated();
+            }
             s.floating_drag = Some(g);
         }
         Phase::Up => {
@@ -307,10 +309,28 @@ fn handle_floating_drag(
                     return;
                 }
                 match s.floating_tiles.get(g.index).cloned() {
-                    Some(Tile::Folder { name, .. }) => {
-                        s.floating_folder = Some(g.index);
-                        s.floating_folder_title = rune::TextEdit::new(name);
-                        s.query.focused = false;
+                    Some(Tile::Folder { .. }) => {
+                        let full_vp_h = s.grid_viewport_height_dip();
+                        let (tile_cx, tile_cy) = if s.scroll_mode {
+                            (
+                                (g.index % geom.cols) as f32 * geom.cell_w
+                                    + APPS_LAUNCHER_TILE_WIDTH_DIP * 0.5,
+                                (g.index / geom.cols) as f32 * geom.cell_h
+                                    - s.scroll_offset_y
+                                    + APPS_LAUNCHER_TILE_HEIGHT_DIP * 0.5,
+                            )
+                        } else {
+                            let slot = g.index % geom.capacity();
+                            (
+                                (slot % geom.cols) as f32 * geom.cell_w
+                                    + APPS_LAUNCHER_TILE_WIDTH_DIP * 0.5,
+                                (slot / geom.cols) as f32 * geom.cell_h
+                                    + APPS_LAUNCHER_TILE_HEIGHT_DIP * 0.5,
+                            )
+                        };
+                        let origin_offset = [tile_cx - geom.w * 0.5, tile_cy - full_vp_h * 0.5];
+                        s.open_floating_folder(g.index, origin_offset);
+                        tx.wake_after(Duration::ZERO);
                     }
                     Some(Tile::App(id)) if !s.editing => {
                         if let Some(cb) = &s.callbacks.on_launch_app {
@@ -553,7 +573,7 @@ pub(super) fn build_floating_editable_grid(
         });
 
     let stage = populate_floating_stage(stage, s, geom, lifted, merge_target, ctx);
-    if s.scroll_mode {
+    let grid_layer = if s.scroll_mode {
         stage
     } else {
         let total_pages = len.div_ceil(geom.capacity()).max(1);
@@ -562,92 +582,38 @@ pub(super) fn build_floating_editable_grid(
             .h_full()
             .child(stage)
             .child(build_floating_page_dots(s.floating_page, total_pages, ctx.dark))
-    }
-}
-
-fn build_floating_folder_panel_material(
-    s: &AppsLauncherState,
-    ctx: &LauncherThemeCtx,
-) -> crate::surface_material::SurfaceMaterial {
-    crate::surface_material::SurfaceMaterial::card(
-        s.surface_style,
-        ctx.dark,
-        ctx.reduce_transparency,
-    )
-    .with_dpi_scale(ctx.scale)
-    .with_shadow(crate::surface_material::SurfaceShadow::Dock)
-    .map_liquid_spec(|spec| {
-        let mut s_spec = crate::surface_material::base_liquid_glass_spec_with_backdrop(
-            ctx.dark,
-            s.surface_style.glass_tinted,
-            s.surface_style
-                .blur_percent
-                .clamp(20, crate::surface_material::LIQUID_GLASS_MAX_CARD_BLUR_PERCENT),
-            macos_kit::theme::GlassBackdropMode::InWindowBlur,
-        );
-        s_spec.lip_bezel = false;
-        s_spec.frost_radius = s_spec.frost_radius.max(14.0);
-        if !ctx.dark {
-            let light_alpha = if s.surface_style.glass_tinted { 0.56 } else { 0.44 };
-            s_spec.base_fills = Default::default();
-            s_spec.base_fills[0] = (
-                [1.0, 1.0, 1.0, light_alpha],
-                macos_optical::FigmaBlendMode::Normal,
-            );
-        }
-        if let Some(physical) = &mut s_spec.physical {
-            physical.frost_mix = 0.85;
-            if !ctx.dark {
-                physical.tint_alpha = 0.0;
-            }
-            physical.bezel_width_pt = 14.0;
-            physical.glass_thickness_pt = 20.0;
-            physical.specular_opacity = if ctx.dark { 0.86 } else { 0.90 };
-            physical.opposite_rim_gain = 0.48;
-        }
-        *spec = s_spec;
-    })
-}
-
-/// Renders the open-folder modal overlay inside the Floating Apps Launcher card.
-pub(super) fn build_floating_folder_overlay(
-    s: &AppsLauncherState,
-    ctx: &LauncherThemeCtx,
-) -> Option<El> {
-    let folder_idx = s.floating_folder?;
-    let Tile::Folder { members, .. } = s.floating_tiles.get(folder_idx)? else {
-        return None;
     };
-    const FOLDER_COLS: usize = 4;
-    const FOLDER_PAD_DIP: f32 = 16.0;
-    const FOLDER_GAP_DIP: f32 = 8.0;
-    let panel_w = (FOLDER_COLS as f32 * APPS_LAUNCHER_TILE_WIDTH_DIP
-        + (FOLDER_COLS - 1) as f32 * FOLDER_GAP_DIP
-        + FOLDER_PAD_DIP * 2.0)
-        .min(APPS_LAUNCHER_WIDTH_DIP - 40.0);
-    let panel_h = 340.0_f32;
-    let px = (APPS_LAUNCHER_WIDTH_DIP - panel_w) * 0.5;
-    let py = (APPS_LAUNCHER_HEIGHT_DIP - panel_h) * 0.5;
+    let folder_active = s.presented_floating_folder().is_some();
+    let mut wrapped = el()
+        .key("apps-floating-grid-layer")
+        .w_full()
+        .h_full()
+        .origin(0.5, 0.5)
+        .live_opacity(&s.group_grid_live_opacity)
+        .live_scale(&s.group_grid_live_scale)
+        .child(grid_layer);
+    if folder_active {
+        wrapped = wrapped.inert();
+    }
+    wrapped
+}
 
-    let title_input = text_input(&s.floating_folder_title, TextStyle::new(18.0, 620.0))
-        .key("flt-folder-name")
-        .label(untitled_folder_name(s.locale))
-        .single_line()
-        .w(240.0)
-        .color(ctx.primary)
-        .on_edit(|st: &mut AppsLauncherState| &mut st.floating_folder_title)
-        .on_submit(|st: &mut AppsLauncherState, _| {
-            if let Some(fi) = st.floating_folder {
-                let name = st.floating_folder_title.text.clone();
-                st.apply_floating_edit(Edit::Rename { folder: fi, name });
-            }
-        });
-
-    let mut rows_col = col().w_full().gap(FOLDER_GAP_DIP);
-    for (r_idx, chunk) in members.chunks(FOLDER_COLS).enumerate() {
-        let mut r = row().w_full().gap(FOLDER_GAP_DIP);
+#[allow(clippy::too_many_arguments)]
+fn build_floating_folder_rows(
+    s: &AppsLauncherState,
+    members: &[String],
+    cols: usize,
+    gap: f32,
+    pad: f32,
+    panel_rect_in_card: [f32; 4],
+    ctx: &LauncherThemeCtx,
+) -> El {
+    let [px_in_card, py_in_card, panel_w, panel_h] = panel_rect_in_card;
+    let mut rows_col = col().w_full().gap(gap);
+    for (r_idx, chunk) in members.chunks(cols).enumerate() {
+        let mut r = row().w_full().gap(gap);
         for (c_idx, app_id) in chunk.iter().enumerate() {
-            let member_idx = r_idx * FOLDER_COLS + c_idx;
+            let member_idx = r_idx * cols + c_idx;
             let entry = Tile::App(app_id.clone());
             let launch_id = app_id.clone();
             let ctx_id = app_id.clone();
@@ -669,7 +635,11 @@ pub(super) fn build_floating_folder_overlay(
                 }
             })
             .on_secondary_press_local(move |st: &mut AppsLauncherState, pt, _| {
-                st.open_tile_context_menu(ctx_id.clone(), px + 16.0 + pt.x, py + 56.0 + pt.y);
+                st.open_tile_context_menu(
+                    ctx_id.clone(),
+                    px_in_card + pad + pt.x,
+                    py_in_card + 50.0 + pt.y,
+                );
             });
             if s.editing {
                 tile_el = tile_el.on_drag(move |st: &mut AppsLauncherState, d: &mut Drag, _| {
@@ -678,8 +648,10 @@ pub(super) fn build_floating_folder_overlay(
                         let m = st.shadow_margin_dip.max(0.0);
                         let cx = wx - m;
                         let cy = wy - m;
-                        let outside =
-                            cx < px || cx > px + panel_w || cy < py || cy > py + panel_h;
+                        let outside = cx < px_in_card
+                            || cx > px_in_card + panel_w
+                            || cy < py_in_card
+                            || cy > py_in_card + panel_h;
                         if outside && let Some(fi) = st.floating_folder {
                             let to = st.floating_tiles.len();
                             st.apply_floating_edit(Edit::Extract {
@@ -687,7 +659,7 @@ pub(super) fn build_floating_folder_overlay(
                                 member: member_idx,
                                 to,
                             });
-                            st.floating_folder = None;
+                            st.reset_group_folder_immediate();
                             st.query.focused = true;
                         }
                     }
@@ -697,36 +669,94 @@ pub(super) fn build_floating_folder_overlay(
         }
         rows_col = rows_col.child(r);
     }
+    rows_col
+}
 
-    let panel_mat = build_floating_folder_panel_material(s, ctx);
-    let panel_is_liquid = panel_mat.is_liquid_glass();
-    let panel_base = apply_floating_elevation_shadow(
-        panel_mat.apply(
-            col()
-                .key("flt-folder-panel")
-                .absolute(px, py)
-                .size(panel_w, panel_h)
-                .padding(FOLDER_PAD_DIP)
-                .gap(10.0)
-                .radius(22.0)
-                .continuous_corners(),
-        ),
-        FloatingElevation::Popover,
-        ctx.dark,
+/// Renders the Launchpad-style zooming expanded folder strictly inside the "All Apps" viewport
+/// of the Nano Start Menu (other apps fade out; clicking blank space shrinks the folder back).
+pub(super) fn build_floating_folder_overlay(
+    s: &AppsLauncherState,
+    ctx: &LauncherThemeCtx,
+) -> Option<El> {
+    let (folder_idx, is_interactive) = s.presented_floating_folder()?;
+    let Tile::Folder { members, .. } = s.floating_tiles.get(folder_idx)? else {
+        return None;
+    };
+    let vp_w = APPS_LAUNCHER_WIDTH_DIP - APPS_LAUNCHER_PADDING_DIP * 2.0;
+    let vp_h = s.grid_viewport_height_dip();
+    let bottom_reserved = APPS_LAUNCHER_PADDING_DIP
+        + START_MENU_FOOTER_HEIGHT_DIP
+        + 8.0
+        + if s.search_bottom {
+            APPS_LAUNCHER_SEARCH_HEIGHT_DIP + 8.0
+        } else {
+            0.0
+        };
+    let grid_top_in_card = APPS_LAUNCHER_HEIGHT_DIP - bottom_reserved - vp_h;
+
+    const FOLDER_COLS: usize = 4;
+    const FOLDER_PAD_DIP: f32 = 16.0;
+    const FOLDER_GAP_DIP: f32 = 8.0;
+    let panel_w = (FOLDER_COLS as f32 * APPS_LAUNCHER_TILE_WIDTH_DIP
+        + (FOLDER_COLS - 1) as f32 * FOLDER_GAP_DIP
+        + FOLDER_PAD_DIP * 2.0)
+        .min(vp_w - 28.0);
+    let max_panel_h = (vp_h - 14.0).max(176.0);
+    let visible_rows = members.len().div_ceil(FOLDER_COLS).clamp(1, 3);
+    let desired_h = 40.0
+        + visible_rows as f32 * APPS_LAUNCHER_TILE_HEIGHT_DIP
+        + (visible_rows.saturating_sub(1)) as f32 * FOLDER_GAP_DIP
+        + FOLDER_PAD_DIP * 2.0;
+    let panel_h = desired_h.clamp(176.0, max_panel_h);
+    let px = ((vp_w - panel_w) * 0.5).max(0.0);
+    let py = ((vp_h - panel_h) * 0.5).max(0.0);
+    let panel_rect_in_card = [
+        APPS_LAUNCHER_PADDING_DIP + px,
+        grid_top_in_card + py,
+        panel_w,
+        panel_h,
+    ];
+
+    let title_w = (panel_w - FOLDER_PAD_DIP * 2.0).min(280.0);
+    let title_input = text_input(&s.floating_folder_title, TextStyle::new(17.0, 620.0))
+        .key("flt-folder-name")
+        .label(untitled_folder_name(s.locale))
+        .single_line()
+        .w(title_w)
+        .h(28.0)
+        .align(rune::Align::Center)
+        .color(ctx.primary)
+        .on_edit(|st: &mut AppsLauncherState| &mut st.floating_folder_title)
+        .on_submit(|st: &mut AppsLauncherState, _| {
+            if let Some(fi) = st.floating_folder {
+                let name = st.floating_folder_title.text.clone();
+                st.apply_floating_edit(Edit::Rename { folder: fi, name });
+            }
+        });
+
+    let rows_col = build_floating_folder_rows(
+        s,
+        members,
+        FOLDER_COLS,
+        FOLDER_GAP_DIP,
+        FOLDER_PAD_DIP,
+        panel_rect_in_card,
+        ctx,
     );
-    let panel = if panel_is_liquid {
-        panel_base
-    } else {
-        apply_popover_dual_hairline_bezel_with_accessibility(
-            panel_base,
-            ctx.scale,
-            ctx.dark,
-            ctx.reduce_transparency,
-        )
-    }
-    .hit()
-    .on_press(|_: &mut AppsLauncherState| {})
-    .child(row().w_full().center().child(title_input))
+
+    let panel = launchpad_glass(
+        col()
+            .key("flt-folder-panel")
+            .absolute(px, py)
+            .size(panel_w, panel_h)
+            .padding(FOLDER_PAD_DIP)
+            .gap(10.0)
+            .radius(24.0),
+        s,
+        ctx.scale,
+        LaunchpadGlassRole::FolderPanel,
+    )
+    .child(row().w_full().h(28.0).center().child(title_input))
     .child(
         el().key("flt-folder-scroll")
             .w_full()
@@ -737,22 +767,35 @@ pub(super) fn build_floating_folder_overlay(
             .child(rows_col),
     );
 
-    Some(
-        el().key("flt-folder-scrim")
-            .absolute(0.0, 0.0)
-            .size(APPS_LAUNCHER_WIDTH_DIP, APPS_LAUNCHER_HEIGHT_DIP)
-            .fill(Color::BLACK.alpha(if ctx.dark { 0.36 } else { 0.16 }))
+    let mut content = el()
+        .key("flt-folder-content")
+        .absolute(0.0, 0.0)
+        .size(vp_w, vp_h)
+        .origin(0.5, 0.5)
+        .live_offset(&s.group_folder_live_offset)
+        .live_scale(&s.group_folder_live_scale)
+        .live_opacity(&s.group_folder_live_opacity)
+        .child(panel);
+    if !is_interactive {
+        content = content.inert();
+    }
+
+    let mut overlay = el()
+        .key("flt-folder-scrim")
+        .absolute(0.0, 0.0)
+        .size(vp_w, vp_h)
+        .child(content);
+    if is_interactive {
+        overlay = overlay
             .hit()
-            .on_press(|st: &mut AppsLauncherState| {
-                if let Some(fi) = st.floating_folder {
-                    let name = st.floating_folder_title.text.clone();
-                    st.apply_floating_edit(Edit::Rename { folder: fi, name });
-                }
-                st.floating_folder = None;
-                st.query.focused = true;
-            })
-            .child(panel),
-    )
+            .on_press(|st: &mut AppsLauncherState, tx: &mut Tx| {
+                st.close_floating_folder();
+                tx.wake_after(Duration::ZERO);
+            });
+    } else {
+        overlay = overlay.inert();
+    }
+    Some(overlay)
 }
 
 fn floating_tile_key(entry: &Tile, index: usize) -> String {

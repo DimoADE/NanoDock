@@ -8,8 +8,8 @@
 use std::sync::{Arc, Mutex};
 
 use shell_capture::{
-    AnnotationDocument, AnnotationItem, CapturedMonitor, EyedropperSample, PointF, RectF,
-    ResizeEdge, RgbaBuffer, SelectionRect, SnapWindowEntry, VirtualCanvas,
+    AnnotationDocument, AnnotationItem, EyedropperSample, PointF, RectF, ResizeEdge, RgbaBuffer,
+    SelectionRect, SnapWindowEntry, VirtualCanvas,
 };
 use shell_ui::shot::{ShotPhase, ShotRectDip, ShotToolKind};
 use shell_win32::{
@@ -21,8 +21,8 @@ use super::annotation_draft::{
     tool_allows_direct_pick, update_draft_item,
 };
 use super::capture_bridge::{
-    SessionStyleParams, build_annotation_style_full, monitor_dip_to_virtual_phys,
-    mosaic_block_to_effect_strength, resolve_snap_for_monitor, selection_phys_to_monitor_dip,
+    MonitorGeometry, SessionStyleParams, build_annotation_style_full, monitor_dip_to_virtual_phys,
+    mosaic_block_to_effect_strength, resolve_snap_for_monitor, selection_phys_to_geom_dip,
     stroke_width_pref_to_idx,
 };
 
@@ -234,12 +234,20 @@ impl ShotSessionState {
         }
     }
 
+    #[inline]
+    fn monitor_geometry(&self, mon_idx: usize) -> Option<MonitorGeometry> {
+        self.canvas
+            .monitors
+            .get(mon_idx)
+            .map(MonitorGeometry::from_monitor)
+    }
+
     /// Handles primary pointer down at monitor-local DIP `(x_dip, y_dip)`.
     pub(crate) fn on_pointer_down(&mut self, mon_idx: usize, x_dip: f32, y_dip: f32) -> bool {
-        let Some(mon) = self.canvas.monitors.get(mon_idx).cloned() else {
+        let Some(mon) = self.monitor_geometry(mon_idx) else {
             return false;
         };
-        let (vx, vy) = monitor_dip_to_virtual_phys(x_dip, y_dip, &mon);
+        let (vx, vy) = monitor_dip_to_virtual_phys(x_dip, y_dip, mon);
 
         if self.phase == ShotPhase::Selecting || self.selection.is_none() {
             let click_snap = if self.snap_monitor_hmon == Some(mon.hmonitor) {
@@ -272,7 +280,7 @@ impl ShotSessionState {
             }
         }
 
-        if let Some(sel_dip) = selection_phys_to_monitor_dip(sel, &mon)
+        if let Some(sel_dip) = selection_phys_to_geom_dip(sel, mon)
             && let Some(edge) = hit_test_selection_handle(sel_dip, x_dip, y_dip)
         {
             self.selected_annotation_id = None;
@@ -317,12 +325,12 @@ impl ShotSessionState {
         if !sel.contains_point(vx, vy) {
             return had_selected;
         }
-        self.begin_tool_stroke(&mon, x_dip, y_dip, local) || had_selected
+        self.begin_tool_stroke(mon, x_dip, y_dip, local) || had_selected
     }
 
     fn begin_tool_stroke(
         &mut self,
-        mon: &CapturedMonitor,
+        mon: MonitorGeometry,
         x_dip: f32,
         y_dip: f32,
         local: PointF,
@@ -392,10 +400,10 @@ impl ShotSessionState {
         y_dip: f32,
     ) -> PointerMoveOutcome {
         let mut out = PointerMoveOutcome::default();
-        let Some(mon) = self.canvas.monitors.get(mon_idx).cloned() else {
+        let Some(mon) = self.monitor_geometry(mon_idx) else {
             return out;
         };
-        let (vx, vy) = monitor_dip_to_virtual_phys(x_dip, y_dip, &mon);
+        let (vx, vy) = monitor_dip_to_virtual_phys(x_dip, y_dip, mon);
         self.last_hover_vx = vx;
         self.last_hover_vy = vy;
         self.last_hover_mon_idx = mon_idx;
@@ -409,7 +417,7 @@ impl ShotSessionState {
         }
 
         if matches!(self.pointer_op, PointerOp::Idle) {
-            out.snap_changed = self.update_hover_snap(&mon, vx, vy);
+            out.snap_changed = self.update_hover_snap(mon, vx, vy);
             if self.phase == ShotPhase::Annotating {
                 let next_hover = self
                     .selection
@@ -443,13 +451,13 @@ impl ShotSessionState {
     }
 
     pub(crate) fn refresh_hover_snap(&mut self) -> bool {
-        let Some(mon) = self.canvas.monitors.get(self.last_hover_mon_idx).cloned() else {
+        let Some(mon) = self.monitor_geometry(self.last_hover_mon_idx) else {
             return false;
         };
-        self.update_hover_snap(&mon, self.last_hover_vx, self.last_hover_vy)
+        self.update_hover_snap(mon, self.last_hover_vx, self.last_hover_vy)
     }
 
-    fn update_hover_snap(&mut self, mon: &CapturedMonitor, vx: i32, vy: i32) -> bool {
+    fn update_hover_snap(&mut self, mon: MonitorGeometry, vx: i32, vy: i32) -> bool {
         if self.phase != ShotPhase::Selecting || !self.prefs.auto_snap_windows {
             return false;
         }
@@ -979,6 +987,9 @@ fn is_valid_selection_size(sel: SelectionRect) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use shell_capture::CapturedMonitor;
+    use shell_win32::ScreenRectPx;
+
     use super::*;
 
     fn test_canvas() -> VirtualCanvas {
@@ -1092,5 +1103,81 @@ mod tests {
         } else {
             panic!("expected rectangle");
         }
+    }
+
+    #[test]
+    fn pointer_hover_snap_and_resize_work_across_scaled_multi_monitor_without_cloning_canvas() {
+        let canvas = VirtualCanvas::from_monitors(vec![
+            CapturedMonitor {
+                hmonitor: 101,
+                origin_x: -1920,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+                dpi: 96,
+                scale: 1.0,
+                is_primary: false,
+                image: RgbaBuffer::new_filled(1920, 1080, [10, 20, 30, 255]),
+            },
+            CapturedMonitor {
+                hmonitor: 202,
+                origin_x: 0,
+                origin_y: 0,
+                width: 1500,
+                height: 900,
+                dpi: 144,
+                scale: 1.5,
+                is_primary: true,
+                image: RgbaBuffer::new_filled(1500, 900, [40, 80, 120, 255]),
+            },
+        ]);
+        let ptr_before = canvas.monitors[1].image.pixels.as_ptr();
+        let win_rects = vec![VisibleWindowRect {
+            hwnd: 55,
+            title: "Demo Window".into(),
+            rect: ScreenRectPx::new(150, 90, 750, 540),
+        }];
+        let mut st = ShotSessionState::new(
+            canvas,
+            win_rects,
+            Arc::new(Mutex::new(Vec::new())),
+            NanoShotPreferences::default(),
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            false,
+        );
+
+        // Hover over monitor 1 (scale 1.5) at DIP (200, 120) -> phys (300, 180) inside Demo Window.
+        let mv = st.on_pointer_move(1, 200.0, 120.0);
+        assert!(mv.snap_changed);
+        assert_eq!(st.snap_monitor_hmon, Some(202));
+        assert_eq!(st.snap_rect_phys, Some(SelectionRect::new(150, 90, 750, 540)));
+        assert_eq!(st.snap_title, "Demo Window");
+        assert!(mv.loupe_sample.is_some());
+
+        // Toggle snap mode refreshes using MonitorGeometry without panicking or losing the hit.
+        let _ = st.toggle_snap_mode();
+        assert_eq!(st.snap_rect_phys, Some(SelectionRect::new(150, 90, 750, 540)));
+
+        // Click to accept snapped window, then grab its SouthEast handle at DIP (500, 360) to resize.
+        st.on_pointer_down(1, 200.0, 120.0);
+        let up = st.on_pointer_up();
+        assert!(up.selection_changed);
+        assert_eq!(st.phase, ShotPhase::Annotating);
+        assert_eq!(st.selection, Some(SelectionRect::new(150, 90, 750, 540)));
+
+        // SE handle in DIP is (750/1.5, 540/1.5) = (500.0, 360.0). Drag to (600.0, 420.0) -> phys (900, 630).
+        st.on_pointer_down(1, 500.0, 360.0);
+        let resize_mv = st.on_pointer_move(1, 600.0, 420.0);
+        assert!(resize_mv.selection_changed);
+        st.on_pointer_up();
+        assert_eq!(st.selection, Some(SelectionRect::new(150, 90, 900, 630)));
+
+        // Out-of-bounds monitor index fails gracefully.
+        assert!(!st.on_pointer_down(99, 10.0, 10.0));
+        assert_eq!(st.canvas.monitors[1].image.pixels.as_ptr(), ptr_before);
     }
 }

@@ -1,0 +1,89 @@
+//! Centralized settings commit gateway on `ShellRuntime`.
+//!
+//! Ensures every settings mutation normalizes, persists to disk *before* updating
+//! runtime/UI state (when persistence is active), and records self-writes consistently.
+
+use shell_win32::ShellSettings;
+
+use super::types::ShellRuntime;
+
+/// Outcome of a single atomic settings transaction through [`ShellRuntime`].
+pub(crate) struct SettingsCommit {
+    #[allow(dead_code)]
+    pub previous: ShellSettings,
+    pub saved: ShellSettings,
+    pub changed: bool,
+}
+
+impl ShellRuntime {
+    /// Returns a cloned snapshot of the current persisted [`ShellSettings`].
+    #[allow(dead_code)]
+    pub(crate) fn settings_snapshot(&self) -> ShellSettings {
+        self.settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .clone()
+    }
+
+    /// Commits a settings mutation through the single store lock.
+    ///
+    /// In live desktop mode (`!self.is_headless`), disk persistence happens first;
+    /// if saving fails, neither the store nor caller runtime state is modified.
+    /// In headless snapshot mode (`self.is_headless`), the mutation updates the
+    /// in-memory store without touching the user's real `%APPDATA%` file.
+    pub(crate) fn commit_settings(
+        &self,
+        mutate: impl FnOnce(&mut ShellSettings),
+    ) -> Result<SettingsCommit, String> {
+        self.commit_settings_inner(!self.is_headless, mutate)
+    }
+
+    /// Commits a settings mutation and always persists to the backing store file.
+    ///
+    /// Use for call sites (and tests) that explicitly persist to their configured
+    /// `ShellSettingsStore` path regardless of `self.is_headless`.
+    pub(crate) fn commit_settings_persisted(
+        &self,
+        mutate: impl FnOnce(&mut ShellSettings),
+    ) -> Result<SettingsCommit, String> {
+        self.commit_settings_inner(true, mutate)
+    }
+
+    fn commit_settings_inner(
+        &self,
+        persist_to_disk: bool,
+        mutate: impl FnOnce(&mut ShellSettings),
+    ) -> Result<SettingsCommit, String> {
+        let mut store = self
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = store.settings().clone();
+        let mut next = previous.clone();
+        mutate(&mut next);
+        let next = next.normalized();
+        if next == previous {
+            return Ok(SettingsCommit {
+                previous,
+                saved: next,
+                changed: false,
+            });
+        }
+        if persist_to_disk {
+            store.update(next).map_err(|err| err.to_string())?;
+        } else {
+            *store.settings_mut() = next;
+        }
+        let saved = store.settings().clone();
+        drop(store);
+        if persist_to_disk {
+            self.record_self_settings_write();
+        }
+        Ok(SettingsCommit {
+            previous,
+            saved,
+            changed: true,
+        })
+    }
+}

@@ -16,7 +16,8 @@ use crate::os_services::thread_pool::submit_mta;
 
 use super::annotation_draft::shortcut_char_to_tool;
 use super::capture_bridge::{
-    export_options_from_prefs, multi_ocr_config_from_prefs, translator_config_from_prefs,
+    RenderCacheCleanupGuard, export_options_from_prefs, multi_ocr_config_from_prefs,
+    translator_config_from_prefs,
 };
 use super::ocr_worker::open_ocr_language_settings;
 use super::overlay_host::OverlaySessionHost;
@@ -374,6 +375,7 @@ impl OverlaySessionHost {
         let on_done = Arc::clone(&self.hooks.on_export_done);
         let on_hist = Arc::clone(&self.hooks.on_history_changed);
         submit_mta(move || {
+            let _render_cache_guard = RenderCacheCleanupGuard;
             let composited = composite_annotations(&base, &items);
             let copied = copy_image_to_clipboard(&composited).is_ok();
             persist_history(
@@ -415,6 +417,7 @@ impl OverlaySessionHost {
         let on_done = Arc::clone(&self.hooks.on_export_done);
         let on_hist = Arc::clone(&self.hooks.on_history_changed);
         submit_mta(move || {
+            let _render_cache_guard = RenderCacheCleanupGuard;
             let composited = composite_annotations(&base, &items);
             persist_history(
                 &base,

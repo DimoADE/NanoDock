@@ -34,6 +34,7 @@ pub mod surface_material;
 pub mod toast_banner;
 pub mod tokens;
 pub mod tray_strip;
+pub mod update_prompt;
 pub mod widget_renderer;
 pub(crate) mod win_controls;
 

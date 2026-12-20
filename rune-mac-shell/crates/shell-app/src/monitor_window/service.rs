@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::AppHandle;
 use shell_sysmon::{
@@ -30,6 +30,7 @@ use super::takeover::MonitorTakeoverController;
 
 const GOVERNOR_BACKGROUND_INTERVAL_MS: u64 = 2_000;
 const MINIMIZED_POLL_INTERVAL_MS: u64 = 1_000;
+const TELEMETRY_IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 const PROCESS_ICON_PX: u32 = 32;
 const ICON_BATCH_MAX: usize = 16;
 const ICON_BATCH_WAIT_MS: u64 = 35;
@@ -40,6 +41,8 @@ type IconSenderSlot = Arc<Mutex<Option<mpsc::Sender<(String, String)>>>>;
 
 struct ServiceControl {
     shutdown: bool,
+    active_worker_gen: Option<u64>,
+    next_worker_gen: u64,
     window_open: bool,
     paused: bool,
     active_tabs: HashMap<String, MonitorTab>,
@@ -94,6 +97,8 @@ impl MonitorService {
         let initial_interval = initial_prefs.sample_interval_ms.clamp(500, 5000);
         let control = ServiceControl {
             shutdown: false,
+            active_worker_gen: None,
+            next_worker_gen: 0,
             window_open: false,
             paused: false,
             active_tabs: HashMap::new(),
@@ -192,9 +197,25 @@ impl MonitorService {
         let (paused, interval) = (ctrl.paused, ctrl.sample_interval_ms);
         ctrl.icon_epoch = ctrl.icon_epoch.wrapping_add(1);
         drop(ctrl);
+        let control = Arc::clone(&self.control);
+        let key_owned = key.to_owned();
         handle.update(move |state, _| {
             state.paused = paused;
             state.sample_interval_ms = interval;
+            // Re-sync the persisted tab of a reopened `.windowless()` window so its on-demand
+            // probes (Processes / Services / Ports / Startup / Disk) immediately repopulate data
+            // cleared on close.
+            let active_tab = state.active_tab;
+            let (lock, cv) = &*control;
+            let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if ctrl.window_open
+                && ctrl.active_tabs.contains_key(&key_owned)
+                && ctrl.active_tabs.get(&key_owned).copied() != Some(active_tab)
+            {
+                ctrl.active_tabs.insert(key_owned, active_tab);
+                ctrl.refresh_seq = ctrl.refresh_seq.wrapping_add(1);
+                cv.notify_all();
+            }
         });
         self.set_window_open(true);
     }
@@ -202,7 +223,19 @@ impl MonitorService {
     pub(super) fn closed(&self, key: &str, hwnd: isize) {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = windows.remove(&hwnd) {
-            handle.update(|state, _| state.clear_icons());
+            handle.update_if(|state, _| {
+                state.clear_icons();
+                state.processes = Vec::new();
+                state.services = Vec::new();
+                state.ports = Vec::new();
+                state.startup_apps = Vec::new();
+                state.inspector = Default::default();
+                state.frozen_order = None;
+                state.selected_pid = None;
+                state.context_menu = None;
+                state.confirm_dialog = None;
+                false
+            });
         }
         let empty = windows.is_empty();
         drop(windows);
@@ -213,6 +246,13 @@ impl MonitorService {
         }
         drop(ctrl);
         if empty {
+            {
+                let mut latest = self
+                    .latest_processes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *latest = Vec::new();
+            }
             self.set_window_open(false);
         }
     }
@@ -355,14 +395,12 @@ impl MonitorService {
             cv.notify_all();
         }
         *self.icon_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Ok(mut slot) = self.worker.lock()
-            && let Some(handle) = slot.take()
-        {
+        let worker_handle = self.worker.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(handle) = worker_handle {
             let _ = handle.join();
         }
-        if let Ok(mut slot) = self.icon_worker.lock()
-            && let Some(handle) = slot.take()
-        {
+        let icon_handle = self.icon_worker.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(handle) = icon_handle {
             let _ = handle.join();
         }
     }
@@ -371,11 +409,22 @@ impl MonitorService {
         if self.is_headless {
             return;
         }
+        // Lock ordering invariant: `self.worker` -> `self.control.0` (worker thread never locks `self.worker`).
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return;
-        }
+        let worker_gen = {
+            let mut ctrl = self.control.0.lock().unwrap_or_else(|e| e.into_inner());
+            if ctrl.shutdown || ctrl.active_worker_gen.is_some() {
+                return;
+            }
+            ctrl.next_worker_gen = ctrl.next_worker_gen.wrapping_add(1);
+            let gen_id = ctrl.next_worker_gen;
+            ctrl.active_worker_gen = Some(gen_id);
+            gen_id
+        };
+        let stale_handle = slot.take();
         let ctx = WorkerShared {
+            worker_gen,
+            idle_exit_timeout: TELEMETRY_IDLE_EXIT_TIMEOUT,
             control: Arc::clone(&self.control),
             windows: Arc::clone(&self.windows),
             runtime: Arc::clone(&self.runtime),
@@ -385,12 +434,23 @@ impl MonitorService {
             governor: Arc::clone(&self.governor),
             icon_tx: Arc::clone(&self.icon_tx),
         };
-        if let Ok(join_handle) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("nanomonitor-telemetry".into())
             .spawn(move || run_telemetry_loop(ctx))
         {
-            *slot = Some(join_handle);
+            Ok(join_handle) => {
+                *slot = Some(join_handle);
+            }
+            Err(_) => {
+                let mut ctrl = self.control.0.lock().unwrap_or_else(|e| e.into_inner());
+                if ctrl.active_worker_gen == Some(worker_gen) {
+                    ctrl.active_worker_gen = None;
+                }
+            }
         }
+        drop(slot);
+        // Detach the previous exited handle instead of blocking UI threads on `.join()`.
+        drop(stale_handle);
     }
 
     fn ensure_icon_worker_started(&self) {
@@ -414,6 +474,8 @@ impl MonitorService {
 }
 
 struct WorkerShared {
+    worker_gen: u64,
+    idle_exit_timeout: Duration,
     control: Arc<(Mutex<ServiceControl>, Condvar)>,
     windows: MonitorWindows,
     runtime: Arc<Mutex<Option<Weak<ShellRuntime>>>>,
@@ -422,6 +484,20 @@ struct WorkerShared {
     suspended_pids: Arc<Mutex<HashSet<u32>>>,
     governor: Arc<Mutex<ResourceGovernor>>,
     icon_tx: IconSenderSlot,
+}
+
+struct WorkerExitGuard {
+    control: Arc<(Mutex<ServiceControl>, Condvar)>,
+    worker_gen: u64,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut ctrl = self.control.0.lock().unwrap_or_else(|e| e.into_inner());
+        if ctrl.active_worker_gen == Some(self.worker_gen) {
+            ctrl.active_worker_gen = None;
+        }
+    }
 }
 
 struct LoopBuffers {
@@ -434,6 +510,10 @@ struct LoopBuffers {
 }
 
 fn run_telemetry_loop(ctx: WorkerShared) {
+    let _exit_guard = WorkerExitGuard {
+        control: Arc::clone(&ctx.control),
+        worker_gen: ctx.worker_gen,
+    };
     let mut sampler = SysmonSampler::new();
     *ctx.topology.write().unwrap_or_else(|e| e.into_inner()) = sampler.topology().clone();
     let mut buffers = LoopBuffers {
@@ -445,7 +525,9 @@ fn run_telemetry_loop(ctx: WorkerShared) {
         is_elevated: shell_win32::raii::is_current_process_elevated(),
     };
 
-    while let Some(tick) = wait_until_active_or_shutdown(&ctx.control) {
+    while let Some(tick) =
+        wait_until_active_or_shutdown(&ctx.control, ctx.worker_gen, ctx.idle_exit_timeout)
+    {
         if tick.icon_epoch != buffers.observed_icon_epoch {
             buffers.observed_icon_epoch = tick.icon_epoch;
             buffers.queued_icons.clear();
@@ -472,17 +554,48 @@ fn run_telemetry_loop(ctx: WorkerShared) {
 
 fn wait_until_active_or_shutdown(
     control: &(Mutex<ServiceControl>, Condvar),
+    worker_gen: u64,
+    idle_exit_timeout: Duration,
 ) -> Option<TickSnapshot> {
     let (lock, cv) = control;
     let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while !ctrl.shutdown
-        && !ctrl.prefs.governor_enabled
-        && (!ctrl.window_open || ctrl.paused)
-    {
-        ctrl = cv.wait(ctrl).unwrap_or_else(|e| e.into_inner());
-    }
-    if ctrl.shutdown {
-        return None;
+    let mut idle_deadline: Option<Instant> = None;
+    loop {
+        if ctrl.shutdown {
+            if ctrl.active_worker_gen == Some(worker_gen) {
+                ctrl.active_worker_gen = None;
+            }
+            return None;
+        }
+        if ctrl.prefs.governor_enabled || (ctrl.window_open && !ctrl.paused) {
+            break;
+        }
+        if ctrl.window_open && ctrl.paused {
+            idle_deadline = None;
+            ctrl = cv.wait(ctrl).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let deadline = *idle_deadline.get_or_insert_with(|| Instant::now() + idle_exit_timeout);
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if ctrl.active_worker_gen == Some(worker_gen) {
+                ctrl.active_worker_gen = None;
+            }
+            return None;
+        };
+        let (next_ctrl, wait_res) = cv
+            .wait_timeout(ctrl, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        ctrl = next_ctrl;
+        if wait_res.timed_out()
+            && !ctrl.shutdown
+            && !ctrl.window_open
+            && !ctrl.prefs.governor_enabled
+        {
+            if ctrl.active_worker_gen == Some(worker_gen) {
+                ctrl.active_worker_gen = None;
+            }
+            return None;
+        }
     }
     Some(TickSnapshot {
         window_open: ctrl.window_open,
@@ -810,23 +923,6 @@ fn resolve_audit_export_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-#[test]
-fn closing_one_monitor_keeps_the_remaining_windows_probes_alive() {
-    use rune::{App, AppSpec};
-    use shell_ui::monitor::{SIZE, view};
-    let service = MonitorService::new(NanoMonitorPreferences::default(), true, false);
-    let window = || App::new(AppSpec::new("monitor", SIZE, NanoMonitorState::default, view));
-    let first = window();
-    let second = window();
-    service.opened("first", 1, first.handle(), MonitorTab::Ports);
-    service.opened("second", 2, second.handle(), MonitorTab::Cpu);
-    service.set_active_tab("second", MonitorTab::Disk);
-    let tick = wait_until_active_or_shutdown(&service.control).unwrap();
-    assert!(tick.include_ports && tick.include_disk_health);
-    service.closed("second", 2);
-    assert!(service.is_window_open());
-    let tick = wait_until_active_or_shutdown(&service.control).unwrap();
-    assert!(tick.include_ports && !tick.include_disk_health);
-    service.closed("first", 1);
-    assert!(!service.is_window_open());
-}
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod service_tests;

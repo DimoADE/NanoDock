@@ -415,6 +415,31 @@ impl MonitorTrackingState {
     }
 }
 
+/// Encapsulated NanoSearch lifecycle, engine slot, window handle, and callbacks.
+pub(in crate::state) struct SearchSessionState {
+    pub(in crate::state) window: OnceLock<AppHandle<shell_ui::search::NanoSearchState>>,
+    pub(in crate::state) engine: Arc<OnceLock<Arc<shell_search::service::SearchEngine>>>,
+    pub(in crate::state) ready_cb: OnceLock<SurfaceWakeFn>,
+    pub(in crate::state) open_cb: OnceLock<OpenSearchFn>,
+    pub(in crate::state) prefs_sync_cb: OnceLock<SearchPrefsSyncFn>,
+    pub(in crate::state) appearance_sync_cb: OnceLock<SearchAppearanceSyncFn>,
+    pub(in crate::state) accelerate_files: Arc<AtomicBool>,
+}
+
+impl SearchSessionState {
+    pub(super) fn new(accelerate_files: bool) -> Self {
+        Self {
+            window: OnceLock::new(),
+            engine: Arc::new(OnceLock::new()),
+            ready_cb: OnceLock::new(),
+            open_cb: OnceLock::new(),
+            prefs_sync_cb: OnceLock::new(),
+            appearance_sync_cb: OnceLock::new(),
+            accelerate_files: Arc::new(AtomicBool::new(accelerate_files)),
+        }
+    }
+}
+
 /// Shared runtime hub connecting all Rune shell windows (`menubar` + per-monitor secondary
 /// MenuBars, singleton migrating `dock`, `popover`, `spotlight`, `apps_launcher`, `volume_hud`)
 /// and Win32 backend services.
@@ -451,6 +476,7 @@ pub struct ShellRuntime {
     pub widget_gallery:OnceLock<AppHandle<shell_ui::popover::gallery_window::Gallery>>,
     pub add_apps_dialog: OnceLock<AppHandle<shell_ui::add_apps_dialog::AddAppsDialogState>>,
     pub onboarding_window: OnceLock<AppHandle<shell_ui::onboarding::OnboardingState>>,
+    pub update_prompt_window: OnceLock<AppHandle<shell_ui::update_prompt::UpdatePromptState>>,
     pub settings_window: OnceLock<AppHandle<shell_ui::settings_window::SettingsState>>,
     pub monitor_window: OnceLock<AppHandle<shell_ui::monitor::NanoMonitorState>>,
     pub monitor_service_ctrl: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
@@ -458,13 +484,7 @@ pub struct ShellRuntime {
     pub monitor_prefs_sync_cb: OnceLock<MonitorPrefsSyncFn>,
     pub monitor_open_sync_cb: OnceLock<MonitorOpenSyncFn>,
     pub monitor_shutdown_cb: OnceLock<SurfaceWakeFn>,
-    pub search_window: OnceLock<AppHandle<shell_ui::search::NanoSearchState>>,
-    pub search_engine: Arc<OnceLock<Arc<shell_search::service::SearchEngine>>>,
-    pub search_ready_cb: OnceLock<SurfaceWakeFn>,
-    pub open_search_cb: OnceLock<OpenSearchFn>,
-    pub search_prefs_sync_cb: OnceLock<SearchPrefsSyncFn>,
-    pub search_appearance_sync_cb: OnceLock<SearchAppearanceSyncFn>,
-    pub search_accelerate_files: Arc<AtomicBool>,
+    pub(in crate::state) search_session: SearchSessionState,
     pub shortcut_reload_cb: OnceLock<SurfaceWakeFn>,
     pub shortcut_statuses_cb: OnceLock<
         Arc<

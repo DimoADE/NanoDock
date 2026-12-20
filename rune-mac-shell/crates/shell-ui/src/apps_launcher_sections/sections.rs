@@ -164,6 +164,9 @@ pub(super) fn build_search_bar(s: &AppsLauncherState, ctx: &LauncherThemeCtx) ->
                     } else if state.expanded_category_group.is_some() {
                         state.close_category_group();
                         tx.wake_after(std::time::Duration::ZERO);
+                    } else if state.floating_folder.is_some() {
+                        state.close_floating_folder();
+                        tx.wake_after(std::time::Duration::ZERO);
                     } else if state.power_menu_open
                         || state.context_menu_app_id.is_some()
                         || state.toolbar_menu_open

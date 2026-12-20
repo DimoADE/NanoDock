@@ -1,5 +1,6 @@
 //! Bounded viewport metadata. Recency links use local IDs, independent of hash table moves.
 
+use super::fid_table::hashmap_bytes;
 use super::volume_index::LazyMeta;
 use rustc_hash::FxHashMap;
 
@@ -64,7 +65,30 @@ impl MetaCache {
         }
     }
 
+    /// Remaps cached local IDs in place after compaction while preserving exact LRU recency order.
+    pub fn remap_ids(&mut self, remap: &[u32], excluded: u32) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut rebuilt = Self::default();
+        let mut cur = self.oldest;
+        while let Some(old_id) = cur {
+            let Some(entry) = self.entries.get(&old_id) else {
+                break;
+            };
+            let next = entry.newer;
+            let value = entry.value;
+            if let Some(&new_id) = remap.get(old_id as usize)
+                && new_id != excluded
+            {
+                rebuilt.insert(new_id, value);
+            }
+            cur = next;
+        }
+        *self = rebuilt;
+    }
+
     pub fn estimated_bytes(&self) -> usize {
-        self.entries.capacity() * size_of::<(u32, Entry)>()
+        hashmap_bytes::<u32, Entry>(self.entries.capacity())
     }
 }

@@ -18,12 +18,12 @@ use shell_archive::{
 use shell_compositor::{BackdropRegion, HostBackdropController, get_hwnd_dpi_scale};
 use shell_ui::UiLocale;
 use shell_ui::archive::{
-    ArchiveCodepageOption, ArchiveDialogState, ArchiveHubTab, ArchiveTabState, ArchiveWindowMode,
-    AssocExtChip, CompressWizardWindowState, ExtractConflictOption, ExtractModeOption,
-    NANOARCHIVE_HUD_CARD_WIDTH_DIP, NANOARCHIVE_HUD_RADIUS_DIP, NANOARCHIVE_HUD_SHADOW_MARGIN_DIP,
-    NANOARCHIVE_WIZARD_EXPANDED_SIZE, NANOARCHIVE_WIZARD_SIZE, NanoArchiveState, ProgressHudKind,
-    ProgressHudState, ProgressHudStatus, RecentArchiveCard, VaultPasswordItem, WizardSourceItem,
-    format_bytes, hud_card_height_dip,
+    ArchiveCodepageOption, ArchiveDialogState, ArchiveHubTab, ArchiveQueueCard, ArchiveTabState,
+    ArchiveWindowMode, AssocExtChip, CompressWizardWindowState, ExtractConflictOption,
+    ExtractModeOption, NANOARCHIVE_HUD_CARD_WIDTH_DIP, NANOARCHIVE_HUD_RADIUS_DIP,
+    NANOARCHIVE_HUD_SHADOW_MARGIN_DIP, NANOARCHIVE_WIZARD_EXPANDED_SIZE, NANOARCHIVE_WIZARD_SIZE,
+    NanoArchiveState, ProgressHudKind, ProgressHudState, ProgressHudStatus, RecentArchiveCard,
+    VaultPasswordItem, WizardSourceItem, format_bytes, hud_card_height_dip,
 };
 use shell_win32::{DEFAULT_ARCHIVE_EXTENSIONS, NanoArchivePreferences, OleDropTargetGuard};
 
@@ -39,6 +39,16 @@ use super::temp_edit::TempEditManager;
 
 const MAX_RECENTS: usize = 16;
 const MAX_CACHED_INDEXES: usize = 8;
+pub(super) const MAX_UI_QUEUE_CARDS: usize = 128;
+
+pub(super) fn upsert_ui_queue_card(queue: &mut Vec<ArchiveQueueCard>, card: ArchiveQueueCard) {
+    if let Some(existing) = queue.iter_mut().find(|c| c.task_id == card.task_id) {
+        *existing = card;
+    } else {
+        queue.insert(0, card);
+        queue.truncate(MAX_UI_QUEUE_CARDS);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct IndexCache(VecDeque<Arc<ArchiveIndex>>);
@@ -686,6 +696,23 @@ impl ArchiveWindowController {
         }
     }
 
+    /// Releases cached archive indices, per-tab passwords, and heavy `.windowless()` UI tab state
+    /// when the main NanoArchive window closes.
+    pub(super) fn clear_window_ui_state(&mut self) {
+        self.index_cache.clear();
+        self.tab_passwords.clear();
+        self.archive_handle.update_if(|state, _| {
+            state.tabs = Vec::new();
+            state.active_tab = 0;
+            state.mode = ArchiveWindowMode::Hub;
+            state.prev_mode = ArchiveWindowMode::Hub;
+            state.temp_edit_banner = None;
+            state.extract_panel.open = false;
+            state.dialog = ArchiveDialogState::None;
+            false
+        });
+    }
+
     pub fn shutdown(&mut self) {
         self.hud_backdrop = None;
         self.drop_target = None;
@@ -699,11 +726,7 @@ impl ArchiveWindowController {
         snap: TaskSnapshot,
     ) -> Option<OpenFolderAction> {
         let card = map_task_to_card(&snap);
-        if let Some(existing) = state.queue.iter_mut().find(|c| c.task_id == card.task_id) {
-            *existing = card;
-        } else {
-            state.queue.insert(0, card);
-        }
+        upsert_ui_queue_card(&mut state.queue, card);
 
         let mut open_action = None;
 

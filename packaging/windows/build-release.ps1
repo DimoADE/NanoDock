@@ -152,6 +152,14 @@ Write-Host "Product        : NanoDock"
 Write-Host "Version Label  : $safeLabel (numeric: $numericVersion)"
 
 if (-not $SkipBuild) {
+    $prepareScript = Join-Path $RepoRoot "scripts\prepare-rune-submodule.ps1"
+    if (Test-Path $prepareScript) {
+        & $prepareScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "prepare-rune-submodule.ps1 failed with exit code $LASTEXITCODE"
+        }
+    }
+
     $slot = Resolve-BuildTargetSlot -BaseTargetDir $TargetDir -RequestedTriple $TargetTriple
     $resolvedBinDir = $slot.BinDir
     $cargoPrefix = Resolve-CargoPrefix

@@ -409,7 +409,7 @@ fn attach_live_archive_lifecycle(
                 ctrl.archive_hwnd = 0;
                 ctrl.archive_open = false;
                 ctrl.drop_target = None;
-                ctrl.index_cache.clear();
+                ctrl.clear_window_ui_state();
                 if old != 0 {
                     shell_win32::unregister_own_app_window(old);
                     if let Some(rt) = ctrl.runtime.as_ref().and_then(Weak::upgrade) {
@@ -467,6 +467,12 @@ fn attach_live_wizard_lifecycle(
                 ctrl.wizard_window_handle = None;
                 ctrl.wizard_open = false;
                 ctrl.wizard_drop_target = None;
+                ctrl.wizard_handle.update_if(|st, _| {
+                    st.wizard.source_paths = Vec::new();
+                    st.wizard.preview_items = Vec::new();
+                    st.wizard.source_total_bytes = 0;
+                    false
+                });
                 if old != 0 {
                     shell_win32::unregister_own_app_window(old);
                     if let Some(rt) = ctrl.runtime.as_ref().and_then(Weak::upgrade) {

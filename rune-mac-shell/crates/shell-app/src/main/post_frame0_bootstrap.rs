@@ -967,7 +967,9 @@ fn finish_deferred_spotlight_and_benchmark(ctx: &BootstrapContext) {
         crate::apps_launcher::spawn_deferred_prewarm(&ctx.rt_boot, ctx.benchmark_startup_ms.is_none(), move |d| gate.sleep_or_stop(&stop, d), delay);
         crate::onboarding_window::maybe_open_on_first_run(&ctx.rt_boot, ctx.benchmark_startup_ms.is_some());
     }
-    if ctx.gate_boot.sleep_or_stop(&ctx.stop_boot, Duration::from_millis(250)) {
+    if ctx.gate_boot.sleep_or_stop(&ctx.stop_boot, Duration::from_millis(250))
+        && ctx.rt_boot.search_preferences().enabled
+    {
         crate::search_window::start_indexing(&ctx.rt_boot);
     }
 

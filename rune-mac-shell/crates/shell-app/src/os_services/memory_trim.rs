@@ -1,17 +1,44 @@
-//! Safe, low-frequency idle working-set trimming.
+//! Safe, low-frequency idle working-set trimming and `mimalloc` decommit tuning.
 //!
-//! Hints the Windows Memory Manager (`SetProcessWorkingSetSizeEx(..., usize::MAX, usize::MAX, 0)`)
-//! strictly when the shell is settled and completely idle:
+//! Configures `mimalloc` at startup so freed heap pages aggressively decommit (`MEM_DECOMMIT`)
+//! back to Windows within 1 second instead of lingering in Private Commit, and pairs forced
+//! `mi_collect(true)` with `SetProcessWorkingSetSizeEx(..., usize::MAX, usize::MAX, 0)` strictly
+//! when the shell is settled and completely idle:
 //! 1. Once ~15 seconds after startup settles (when no overlay or drag is active), and
 //! 2. At most once after all overlays (`popover`, `spotlight`, `apps_launcher`, `settings`, etc.)
 //!    close and remain continuously idle for >= 60 seconds, with a strict >= 120s cooldown.
 //!
 //! Never invoked on hot close/hide paths or during active animations, drag, or open popovers.
 
+use std::ffi::c_long;
+use std::sync::Once;
+
 use windows::Win32::System::Memory::{
     SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
+
+/// `mi_option_purge_decommits` enum ordinal from `mimalloc` v3 (`mimalloc.h`).
+const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
+
+/// `mi_option_purge_delay` enum ordinal from `mimalloc` v3 (`mimalloc.h`).
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+/// `mi_option_arena_purge_mult` enum ordinal from `mimalloc` v3 (`mimalloc.h`).
+const MI_OPTION_ARENA_PURGE_MULT: libmimalloc_sys::mi_option_t = 24;
+
+// Compile-time anchor checks against neighboring constants exported by `libmimalloc-sys`.
+const _: () = {
+    assert!(MI_OPTION_PURGE_DECOMMITS + 1 == libmimalloc_sys::mi_option_large_os_pages);
+    assert!(MI_OPTION_PURGE_DELAY + 1 == libmimalloc_sys::mi_option_use_numa_nodes);
+    assert!(MI_OPTION_ARENA_PURGE_MULT < libmimalloc_sys::_mi_option_last);
+};
+
+/// Delay (milliseconds) before `mimalloc` purges/decommits idle arena pages back to the OS.
+pub const MIMALLOC_PURGE_DELAY_MS: c_long = 1_000;
+
+/// Arena purge delay multiplier (`1` keeps arena purge aligned with [`MIMALLOC_PURGE_DELAY_MS`]).
+const MIMALLOC_ARENA_PURGE_MULT: c_long = 1;
 
 /// Seconds after startup before the one-shot post-startup working-set trim may run.
 pub const STARTUP_TRIM_SETTLE_SECS: u64 = 15;
@@ -22,8 +49,37 @@ pub const OVERLAY_IDLE_TRIM_SECS: u64 = 60;
 /// Minimum cooldown (seconds) enforced between any two working-set trims.
 pub const WORKING_SET_TRIM_COOLDOWN_SECS: u64 = 120;
 
-/// Releases cold standby pages from the current process's working set without capping active growth.
+/// Configures process-wide `mimalloc` purge/decommit options for a long-lived desktop shell.
+///
+/// Must be called early in `main()` before background worker threads start (`mi_option_set*`
+/// is not thread-safe in `mimalloc`). Subsequent invocations are thread-safe no-ops.
+pub fn configure_mimalloc_for_desktop_shell() {
+    static CONFIGURED: Once = Once::new();
+    CONFIGURED.call_once(|| {
+        // SAFETY: Guarded by `Once` and called during single-threaded process startup; option
+        // ordinals are verified against `libmimalloc-sys` 0.1.49 (`mimalloc` v3).
+        unsafe {
+            libmimalloc_sys::mi_option_set_enabled(MI_OPTION_PURGE_DECOMMITS, true);
+            libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, MIMALLOC_PURGE_DELAY_MS);
+            libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_PURGE_MULT, MIMALLOC_ARENA_PURGE_MULT);
+        }
+    });
+}
+
+/// Triggers `mimalloc` heap collection and (when `force` is `true`) eagerly purges/decommits
+/// free arena pages back to the OS (`MEM_DECOMMIT`) to reduce Private Commit.
+pub fn collect_mimalloc_heap(force: bool) {
+    // SAFETY: `mi_collect` is safe to invoke on any initialized thread; when `force` is `true`,
+    // mimalloc collects the calling thread's theap and purges process-wide arena free slices.
+    unsafe {
+        libmimalloc_sys::mi_collect(force);
+    }
+}
+
+/// Releases idle `mimalloc` heap commit (`MEM_DECOMMIT`) and cold standby pages from the current
+/// process's working set without capping active growth.
 pub fn trim_idle_working_set() -> bool {
+    collect_mimalloc_heap(true);
     // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for the current process, and passing
     // `(usize::MAX, usize::MAX, 0)` asks Windows to trim unused pages without setting hard limits.
     unsafe {
@@ -161,5 +217,34 @@ mod tests {
         }
         assert!(policy.should_trim_on_tick(365, false, false));
         assert!(!policy.should_trim_on_tick(366, false, false));
+    }
+
+    #[test]
+    fn configure_mimalloc_and_collect_heap_run_safely() {
+        configure_mimalloc_for_desktop_shell();
+        // Repeated invocation must remain an idempotent no-op.
+        configure_mimalloc_for_desktop_shell();
+
+        // SAFETY: Read-only option queries after `Once` initialization above.
+        unsafe {
+            assert!(libmimalloc_sys::mi_option_is_enabled(
+                MI_OPTION_PURGE_DECOMMITS
+            ));
+            assert_eq!(
+                libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY),
+                MIMALLOC_PURGE_DELAY_MS
+            );
+            assert_eq!(
+                libmimalloc_sys::mi_option_get(MI_OPTION_ARENA_PURGE_MULT),
+                MIMALLOC_ARENA_PURGE_MULT
+            );
+        }
+
+        let scratch = vec![0x5Au8; 4 * 1024 * 1024];
+        assert_eq!(scratch[0], 0x5A);
+        drop(scratch);
+
+        collect_mimalloc_heap(false);
+        collect_mimalloc_heap(true);
     }
 }

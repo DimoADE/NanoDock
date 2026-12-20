@@ -593,3 +593,125 @@ fn light_launchpad_folder_tile_and_panel_share_stable_light_glass_fill() {
         "backdrop veil opacity must stay locked to folder_live_opacity to avoid trailing color shift"
     );
 }
+
+#[test]
+fn classic_drag_animates_sibling_make_way_and_merges_without_flicker() {
+    // 1. Sibling make-way animates smoothly on spring instead of teleporting in 1 frame.
+    let mut s = fixture();
+    s.set_reduce_motion(false);
+    let edits = Arc::new(Mutex::new(Vec::new()));
+    let edits_cb = Arc::clone(&edits);
+    s.classic.as_mut().unwrap().edit = Some(Arc::new(move |edit| {
+        edits_cb.lock().unwrap().push(edit);
+        None
+    }));
+    let mut rt = Runtime::new(s, launcher_view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let (x0, y0) = rt.find("classic-desktop-0").unwrap();
+    let (x1, y1) = rt.find("classic-desktop-1").unwrap();
+    let (x2, y2) = rt.find("classic-desktop-2").unwrap();
+    let cell_w = x1 - x0;
+
+    rt.pointer_down(x0, y0);
+    // Enter tile 1's near left edge (touching the empty hole at slot 0): tile 1 must NOT run away!
+    rt.pointer_move(x1 - cell_w * 0.36, y1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.classic.as_ref().unwrap().drag.as_ref().unwrap().plan.reorder_slot,
+        0,
+        "entering near edge of neighbor adjacent to hole must not prematurely displace it"
+    );
+
+    // Move slowly into tile 1's icon center -> locks merge without shifting reorder_slot or flickering.
+    rt.pointer_move(x1, y1 - 8.0);
+    rt.frame(0.15);
+    rt.pointer_move(x1 + 2.0, y1 - 8.0);
+    rt.frame(0.05);
+    {
+        let drag = rt.state.classic.as_ref().unwrap().drag.as_ref().unwrap();
+        assert_eq!(drag.plan.merge_target, Some(1));
+        assert_eq!(drag.plan.reorder_slot, 0);
+    }
+    // Small hand jitter within exit hysteresis keeps merge target locked (zero flicker).
+    rt.pointer_move(x1 + 24.0, y1 - 6.0);
+    rt.frame(0.02);
+    assert_eq!(
+        rt.state.classic.as_ref().unwrap().drag.as_ref().unwrap().plan.merge_target,
+        Some(1),
+        "small jitter inside merge exit hysteresis must stay locked without flickering"
+    );
+
+    // Cross past tile 1's right edge -> merge clears, reorder_slot moves to 1, and tile 1 glides
+    // smoothly on its spring (intermediate position after 1 frame, NOT instant teleport to x0!).
+    rt.pointer_move(x1 + cell_w * 0.42, y1);
+    rt.frame(1.0 / 60.0);
+    {
+        let drag = rt.state.classic.as_ref().unwrap().drag.as_ref().unwrap();
+        assert_eq!(drag.plan.merge_target, None);
+        assert_eq!(drag.plan.reorder_slot, 1);
+    }
+    let (x1_mid, _) = rt.find("classic-desktop-1").unwrap();
+    assert!(
+        x1_mid > x0 + 15.0 && x1_mid < x1 - 1.0,
+        "sibling tile 1 must animate mid-flight instead of teleporting (x0={x0}, x1_mid={x1_mid}, x1={x1})"
+    );
+    for _ in 0..45 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (x1_settled, _) = rt.find("classic-desktop-1").unwrap();
+    assert!(
+        (x1_settled - x0).abs() < 2.0,
+        "sibling tile 1 must settle cleanly into slot 0 (x0={x0}, x1_settled={x1_settled})"
+    );
+    rt.pointer_up(x1 + cell_w * 0.42, y1);
+    rt.frame(0.02);
+    assert_eq!(edits.lock().unwrap().as_slice(), &[Edit::Move { from: 0, to: 1 }]);
+
+    // 2. Reordering past tile 1 then dropping into an existing Folder at slot 2 keeps tile 1
+    //    calmly in slot 0 (ZERO snap-back flicker) and emits `Edit::Merge { from: 0, onto: 2 }`.
+    let mut s2 = fixture();
+    s2.set_reduce_motion(false);
+    s2.classic.as_mut().unwrap().tiles[2] = Tile::Folder {
+        name: "Tools".into(),
+        members: vec!["2".into(), "3".into()],
+    };
+    let edits2 = Arc::new(Mutex::new(Vec::new()));
+    let edits2_cb = Arc::clone(&edits2);
+    s2.classic.as_mut().unwrap().edit = Some(Arc::new(move |edit| {
+        edits2_cb.lock().unwrap().push(edit);
+        None
+    }));
+    let mut rt2 = Runtime::new(s2, launcher_view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt2.frame(0.0);
+    rt2.pointer_down(x0, y0);
+    rt2.pointer_move(x1 + cell_w * 0.42, y1);
+    rt2.frame(0.10);
+    assert_eq!(
+        rt2.state.classic.as_ref().unwrap().drag.as_ref().unwrap().plan.reorder_slot,
+        1
+    );
+    // Now hover over the Folder standing at visual slot 2: hole stays frozen at 1 (tile 1 stays put!).
+    rt2.pointer_move(x2, y2 - 8.0);
+    rt2.frame(0.15);
+    rt2.pointer_move(x2 + 1.0, y2 - 8.0);
+    rt2.frame(0.05);
+    {
+        let drag = rt2.state.classic.as_ref().unwrap().drag.as_ref().unwrap();
+        assert_eq!(drag.plan.merge_target, Some(2));
+        assert_eq!(
+            drag.plan.reorder_slot, 1,
+            "entering folder merge zone must freeze reorder_slot instead of snapping tile 1 back"
+        );
+    }
+    rt2.pointer_up(x2 + 1.0, y2 - 8.0);
+    rt2.frame(0.02);
+    assert!(matches!(
+        edits2.lock().unwrap().as_slice(),
+        [Edit::Merge {
+            from: 0,
+            onto: 2,
+            ..
+        }]
+    ));
+}

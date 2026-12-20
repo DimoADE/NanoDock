@@ -135,22 +135,128 @@ pub(crate) fn build_portable_update_script(
     relaunch_exe: &Path,
     self_script: &Path,
 ) -> String {
+    build_portable_update_script_with_wait(
+        parent_pid,
+        zip_path,
+        target_dir,
+        relaunch_exe,
+        self_script,
+        120,
+        250,
+    )
+}
+
+pub(crate) fn build_portable_update_script_with_wait(
+    parent_pid: u32,
+    zip_path: &Path,
+    target_dir: &Path,
+    relaunch_exe: &Path,
+    self_script: &Path,
+    max_wait_iters: u32,
+    wait_step_ms: u32,
+) -> String {
     let zip = escape_ps_single_quoted(zip_path);
     let dst = escape_ps_single_quoted(target_dir);
     let exe = escape_ps_single_quoted(relaunch_exe);
     let me = escape_ps_single_quoted(self_script);
+    let log_path = escape_ps_single_quoted(&self_script.with_extension("log"));
     format!(
         "$ErrorActionPreference = 'Stop'\n\
          $pidToWait = {parent_pid}\n\
-         for ($i = 0; $i -lt 120; $i++) {{\n\
-           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\n\
-           Start-Sleep -Milliseconds 250\n\
+         $zipPath = '{zip}'\n\
+         $targetDir = '{dst}'\n\
+         $relaunchExe = '{exe}'\n\
+         $selfScript = '{me}'\n\
+         $logPath = '{log_path}'\n\
+         function Write-UpdateLog([string]$msg) {{\n\
+           Add-Content -LiteralPath $logPath -Value \"$([DateTime]::UtcNow.ToString('o')) $msg\" -ErrorAction SilentlyContinue\n\
+         }}\n\
+         $exited = $false\n\
+         for ($i = 0; $i -lt {max_wait_iters}; $i++) {{\n\
+           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{\n\
+             $exited = $true\n\
+             break\n\
+           }}\n\
+           Start-Sleep -Milliseconds {wait_step_ms}\n\
+         }}\n\
+         if (-not $exited -and (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{\n\
+           Write-UpdateLog \"Timed out waiting for pid $pidToWait to exit; aborting portable update without modifying $targetDir\"\n\
+           exit 1\n\
          }}\n\
          Start-Sleep -Milliseconds 300\n\
-         Expand-Archive -LiteralPath '{zip}' -DestinationPath '{dst}' -Force\n\
-         if (Test-Path -LiteralPath '{exe}') {{\n\
-           Start-Process -FilePath '{exe}'\n\
-         }}\n\
-         Remove-Item -LiteralPath '{me}' -Force -ErrorAction SilentlyContinue\n"
+         $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) (\"NanoDock-update-stage-\" + $pidToWait + \"-\" + [Guid]::NewGuid().ToString('N'))\n\
+         $backupDir = Join-Path ([System.IO.Path]::GetTempPath()) (\"NanoDock-update-backup-\" + $pidToWait + \"-\" + [Guid]::NewGuid().ToString('N'))\n\
+         $backedUp = New-Object System.Collections.Generic.List[string]\n\
+         $createdNew = New-Object System.Collections.Generic.List[string]\n\
+         try {{\n\
+           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null\n\
+           Expand-Archive -LiteralPath $zipPath -DestinationPath $stageDir -Force\n\
+           $expectedExeName = [System.IO.Path]::GetFileName($relaunchExe)\n\
+           $stagedRoot = $stageDir\n\
+           if (-not (Test-Path -LiteralPath (Join-Path $stagedRoot $expectedExeName))) {{\n\
+             $subDirs = @(Get-ChildItem -LiteralPath $stageDir -Directory)\n\
+             if ($subDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subDirs[0].FullName $expectedExeName))) {{\n\
+               $stagedRoot = $subDirs[0].FullName\n\
+             }} else {{\n\
+               throw \"Staged archive is missing expected executable: $expectedExeName\"\n\
+             }}\n\
+           }}\n\
+           New-Item -ItemType Directory -Path $backupDir -Force | Out-Null\n\
+           $stagedFiles = @(Get-ChildItem -LiteralPath $stagedRoot -Recurse -File)\n\
+           if ($stagedFiles.Count -eq 0) {{ throw 'Staged archive contains no files' }}\n\
+           foreach ($sf in $stagedFiles) {{\n\
+             $rel = $sf.FullName.Substring($stagedRoot.Length).TrimStart('\\', '/')\n\
+             $dstFile = Join-Path $targetDir $rel\n\
+             $dstParent = Split-Path -Parent $dstFile\n\
+             if ($dstParent -and -not (Test-Path -LiteralPath $dstParent)) {{\n\
+               New-Item -ItemType Directory -Path $dstParent -Force | Out-Null\n\
+             }}\n\
+             if (Test-Path -LiteralPath $dstFile) {{\n\
+               $bakFile = Join-Path $backupDir $rel\n\
+               $bakParent = Split-Path -Parent $bakFile\n\
+               if ($bakParent -and -not (Test-Path -LiteralPath $bakParent)) {{\n\
+                 New-Item -ItemType Directory -Path $bakParent -Force | Out-Null\n\
+               }}\n\
+               Copy-Item -LiteralPath $dstFile -Destination $bakFile -Force\n\
+               $backedUp.Add($rel) | Out-Null\n\
+             }} else {{\n\
+               $createdNew.Add($rel) | Out-Null\n\
+             }}\n\
+             Copy-Item -LiteralPath $sf.FullName -Destination $dstFile -Force\n\
+           }}\n\
+           Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue\n\
+           Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue\n\
+           if (Test-Path -LiteralPath $relaunchExe) {{\n\
+             Start-Process -FilePath $relaunchExe\n\
+           }}\n\
+           Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue\n\
+         }} catch {{\n\
+           $errMsg = $_.Exception.Message\n\
+           Write-UpdateLog \"Portable update failed: $errMsg; restoring previous installation\"\n\
+           $restoreFailed = $false\n\
+           foreach ($rel in $createdNew) {{\n\
+             $dstFile = Join-Path $targetDir $rel\n\
+             Remove-Item -LiteralPath $dstFile -Force -ErrorAction SilentlyContinue\n\
+           }}\n\
+           foreach ($rel in $backedUp) {{\n\
+             $bakFile = Join-Path $backupDir $rel\n\
+             $dstFile = Join-Path $targetDir $rel\n\
+             try {{\n\
+               if (Test-Path -LiteralPath $bakFile) {{\n\
+                 Copy-Item -LiteralPath $bakFile -Destination $dstFile -Force\n\
+               }}\n\
+             }} catch {{\n\
+               $restoreFailed = $true\n\
+               Write-UpdateLog \"Failed to restore $rel from backup: $($_.Exception.Message)\"\n\
+             }}\n\
+           }}\n\
+           Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue\n\
+           if (-not $restoreFailed) {{\n\
+             Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue\n\
+           }} else {{\n\
+             Write-UpdateLog \"Backup preserved at $backupDir\"\n\
+           }}\n\
+           exit 1\n\
+         }}\n"
     )
 }

@@ -638,6 +638,7 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
     match label {
         Material => cfg.preferences.frosted = on,
         AutoCheckUpdates => cfg.preferences.auto_check_updates = on,
+        AutoInstallUpdates => cfg.preferences.auto_install_updates = on,
         Blur => cfg.preferences.blur = v,
         UiScale => cfg.preferences.scale = v,
         Theme => cfg.preferences.theme = v,
@@ -780,7 +781,6 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
         Ime => cfg.show_ime = on,
         Lyrics => cfg.show_lyrics = on,
         Visible => cfg.show_apps_launcher = on,
-        StartMenuWinKey => cfg.preferences.intercept_win_start_menu = on,
         Rows => cfg.launcher_rows = v,
         Columns => cfg.launcher_columns = v,
         other => {
@@ -902,6 +902,7 @@ pub(super) fn current_component_selection(cfg: &ShellSettings) -> OnboardingSele
     OnboardingSelection {
         nanodock_taskbar: p.hide_taskbar,
         nanocenter_start_menu: p.intercept_win_start_menu,
+        nanosearch: p.search.enabled,
         nanofiles: p.files.enabled,
         nanomonitor: p.nano_monitor.enabled,
         nanoshot: p.shot.enabled,
@@ -914,6 +915,7 @@ fn apply_component_selection_to_settings(cfg: &mut ShellSettings, sel: Onboardin
     cfg.preferences.onboarding_completed = true;
     cfg.preferences.hide_taskbar = sel.nanodock_taskbar;
     cfg.preferences.intercept_win_start_menu = sel.nanocenter_start_menu;
+    cfg.preferences.search.enabled = sel.nanosearch;
     cfg.preferences.files.enabled = sel.nanofiles;
     cfg.preferences.files.intercept_dock_finder = sel.nanofiles;
     cfg.preferences.files.intercept_radial_explorer = sel.nanofiles;
@@ -943,10 +945,15 @@ mod component_selection_tests {
 
         let mut off = OnboardingSelection::all_enabled();
         off.nanofiles = false;
+        off.nanosearch = false;
+        off.nanocenter_start_menu = false;
         apply_component_selection_to_settings(&mut cfg, off);
         assert!(!cfg.preferences.files.enabled);
         assert!(!cfg.preferences.files.intercept_dock_finder);
         assert!(!cfg.preferences.files.intercept_radial_explorer);
         assert!(!cfg.preferences.files.intercept_win_e);
+        assert!(!cfg.preferences.search.enabled);
+        assert!(!cfg.preferences.intercept_win_start_menu);
+        assert_eq!(current_component_selection(&cfg), off);
     }
 }

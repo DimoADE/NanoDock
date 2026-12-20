@@ -37,7 +37,8 @@ use crate::os_services::thread_pool::submit_mta;
 use crate::state::ShellRuntime;
 
 use super::capture_bridge::{
-    ShotImageWithItemsCallback, export_options_from_prefs, rgba_buffer_to_pixels,
+    RenderCacheCleanupGuard, ShotImageWithItemsCallback, export_options_from_prefs,
+    rgba_buffer_to_pixels,
 };
 
 const HISTORY_RAIL_MARGIN_RIGHT_DIP: f32 = 12.0;
@@ -426,24 +427,47 @@ impl HistoryPanelHost {
         });
     }
 
-    /// Clears all persisted history entries on MTA and empties the UI list if open.
+    /// Clears all persisted history entries on MTA and refreshes the UI strictly from actual
+    /// remaining disk state (never clearing the list when files remain or index update fails).
     pub(crate) fn clear_all_async(self: &Arc<Self>) {
         let app_handle = {
             let guard = self.open_window.lock().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(|w| w.app_handle.clone())
         };
+        let locale = self.runtime.locale();
+        let show_direct = (self.hooks.read_prefs)().history_show_annotated_directly;
         submit_mta(move || {
-            if let Err(err) = ShotHistoryStore::default_store().clear_all() {
+            let store = ShotHistoryStore::default_store();
+            let clear_res = store.clear_all();
+            if let Err(ref err) = clear_res {
                 shell_win32::log_warn(format!("[nanoshot] clear history failed: {err}"));
             }
             if let Some(handle) = app_handle {
-                handle.update(|st, _| {
-                    st.items.clear();
-                    st.expanded_ids.clear();
-                    st.hovered_id = None;
-                    st.selected_id = None;
-                    st.menu_target_id = None;
-                });
+                match clear_res {
+                    Ok(()) => {
+                        handle.update(|st, _| {
+                            st.items.clear();
+                            st.expanded_ids.clear();
+                            st.hovered_id = None;
+                            st.selected_id = None;
+                            st.menu_target_id = None;
+                        });
+                    }
+                    Err(_) => {
+                        // Reload actual retained entries so UI matches disk state accurately.
+                        let remaining = store.list_entries();
+                        let now_ms = current_unix_ms();
+                        let views = build_history_views(remaining, show_direct, now_ms, locale);
+                        handle.update(move |st, _| {
+                            if !views.is_empty() {
+                                st.items = views;
+                            }
+                            st.hovered_id = None;
+                            st.selected_id = None;
+                            st.menu_target_id = None;
+                        });
+                    }
+                }
             }
         });
     }
@@ -591,6 +615,7 @@ impl HistoryPanelHost {
             else {
                 return;
             };
+            let _render_cache_guard = RenderCacheCleanupGuard;
             let composited = composite_annotations(&base, &annotations);
             let opts = export_options_from_prefs(&prefs);
             match save_image_to_file(&composited, &opts) {
@@ -622,6 +647,7 @@ impl HistoryPanelHost {
             else {
                 return;
             };
+            let _render_cache_guard = RenderCacheCleanupGuard;
             let composited = composite_annotations(&base, &annotations);
             if copy_image_to_clipboard(&composited).is_ok() {
                 on_copy_done(composited);

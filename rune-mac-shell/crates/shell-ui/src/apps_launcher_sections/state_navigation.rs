@@ -8,8 +8,9 @@ use crate::tokens::{
     APPS_LAUNCHER_GRID_COLUMNS, APPS_LAUNCHER_TILE_GAP_DIP, APPS_LAUNCHER_TILE_HEIGHT_DIP,
 };
 
-use super::model::{StartSearchAction, StartSearchResultKind};
+use super::model::{AppsLauncherCategory, StartSearchAction, StartSearchResultKind};
 use super::state::AppsLauncherState;
+use crate::tokens::APPS_LAUNCHER_CHIPS_HEIGHT_DIP;
 
 impl AppsLauncherState {
     /// Maximum valid vertical scroll offset (DIPs) for the application grid (`>= 0.0`).
@@ -162,7 +163,12 @@ impl AppsLauncherState {
         if let Some(folder) = self.floating_folder
             && !matches!(self.floating_tiles.get(folder), Some(Tile::Folder { .. }))
         {
-            self.floating_folder = None;
+            self.reset_group_folder_immediate();
+        }
+        if let Some(closing) = self.closing_floating_folder
+            && !matches!(self.floating_tiles.get(closing), Some(Tile::Folder { .. }))
+        {
+            self.closing_floating_folder = None;
         }
     }
 
@@ -174,9 +180,160 @@ impl AppsLauncherState {
             if let Some(folder) = self.floating_folder
                 && !matches!(self.floating_tiles.get(folder), Some(Tile::Folder { .. }))
             {
-                self.floating_folder = None;
+                self.reset_group_folder_immediate();
+            }
+            if let Some(closing) = self.closing_floating_folder
+                && !matches!(self.floating_tiles.get(closing), Some(Tile::Folder { .. }))
+            {
+                self.closing_floating_folder = None;
             }
         }
+    }
+
+    /// Available logical viewport height (DIPs) for the "All Apps" body area in `Grouped` mode
+    /// (where the category filter chips row is omitted).
+    #[inline]
+    pub fn grouped_viewport_height_dip(&self) -> f32 {
+        self.grid_viewport_height_dip() + APPS_LAUNCHER_CHIPS_HEIGHT_DIP + 8.0
+    }
+
+    /// Opens a custom folder in Nano Start Menu `Grid` mode with the exact Launchpad spring zoom
+    /// animation originating from `origin_offset` relative to the "All Apps" viewport center.
+    pub fn open_floating_folder(&mut self, folder_idx: usize, origin_offset: [f32; 2]) {
+        let Some(Tile::Folder { name, .. }) = self.floating_tiles.get(folder_idx) else {
+            return;
+        };
+        self.floating_folder_title = TextEdit::new(name);
+        self.floating_folder = Some(folder_idx);
+        self.closing_floating_folder = None;
+        self.expanded_category_group = None;
+        self.closing_category_group = None;
+        self.group_folder_origin_offset = origin_offset;
+        self.last_group_folder_poll_at = None;
+        self.context_menu_app_id = None;
+        self.toolbar_menu_open = false;
+        self.power_menu_open = false;
+        self.query.focused = false;
+        self.group_folder_anim.snap(0.0);
+        self.group_folder_anim
+            .set_target_with_motion(1.0, self.reduce_motion);
+        self.sync_group_folder_live();
+    }
+
+    /// Commits any title edit and shrinks the active custom folder back toward its tile origin
+    /// inside the "All Apps" area (`1.0 -> 0.0`).
+    pub fn close_floating_folder(&mut self) {
+        if let Some(fi) = self.floating_folder.take() {
+            let name = self.floating_folder_title.text.clone();
+            self.apply_floating_edit(Edit::Rename { folder: fi, name });
+            self.query.focused = true;
+            self.last_group_folder_poll_at = None;
+            if self.reduce_motion {
+                self.closing_floating_folder = None;
+                self.group_folder_anim.snap(0.0);
+            } else {
+                self.closing_floating_folder = Some(fi);
+                self.group_folder_anim.retarget(0.0);
+            }
+            self.sync_group_folder_live();
+        }
+    }
+
+    /// Opens a category folder in `Grouped` view with the exact Launchpad spring zoom animation
+    /// originating from `origin_offset` relative to the "All Apps" viewport center.
+    pub fn open_category_group(&mut self, cat: AppsLauncherCategory, origin_offset: [f32; 2]) {
+        self.expanded_category_group = Some(cat);
+        self.closing_category_group = None;
+        self.floating_folder = None;
+        self.closing_floating_folder = None;
+        self.group_folder_origin_offset = origin_offset;
+        self.last_group_folder_poll_at = None;
+        self.context_menu_app_id = None;
+        self.toolbar_menu_open = false;
+        self.power_menu_open = false;
+        self.group_folder_anim.snap(0.0);
+        self.group_folder_anim
+            .set_target_with_motion(1.0, self.reduce_motion);
+        self.sync_group_folder_live();
+    }
+
+    /// Closes the expanded category folder in `Grouped` view with Launchpad reverse-zoom animation.
+    pub fn close_category_group(&mut self) {
+        if let Some(active) = self.expanded_category_group.take() {
+            self.last_group_folder_poll_at = None;
+            if self.reduce_motion {
+                self.closing_category_group = None;
+                self.group_folder_anim.snap(0.0);
+            } else {
+                self.closing_category_group = Some(active);
+                self.group_folder_anim.retarget(0.0);
+            }
+            self.sync_group_folder_live();
+        }
+    }
+
+    /// Resets any open/closing Start Menu folder (Grid custom or Grouped category) immediately.
+    pub(crate) fn reset_group_folder_immediate(&mut self) {
+        self.expanded_category_group = None;
+        self.closing_category_group = None;
+        self.floating_folder = None;
+        self.closing_floating_folder = None;
+        self.group_folder_origin_offset = [0.0, 0.0];
+        self.last_group_folder_poll_at = None;
+        self.group_folder_anim.snap(0.0);
+        self.sync_group_folder_live();
+    }
+
+    /// Returns `(folder_idx, is_interactive)` while a custom Grid folder is open or animating out.
+    #[inline]
+    pub(crate) fn presented_floating_folder(&self) -> Option<(usize, bool)> {
+        let idx = self.floating_folder.or(self.closing_floating_folder)?;
+        let progress = self.group_folder_anim.pos.clamp(0.0, 1.0);
+        if self.floating_folder.is_none() && progress <= 0.002 {
+            return None;
+        }
+        matches!(self.floating_tiles.get(idx), Some(Tile::Folder { .. }))
+            .then_some((idx, self.floating_folder.is_some()))
+    }
+
+    /// Returns `(category, is_interactive)` while a Grouped category folder is open or animating out.
+    #[inline]
+    pub(crate) fn presented_category_group(&self) -> Option<(AppsLauncherCategory, bool)> {
+        let cat = self.expanded_category_group.or(self.closing_category_group)?;
+        let progress = self.group_folder_anim.pos.clamp(0.0, 1.0);
+        if self.expanded_category_group.is_none() && progress <= 0.002 {
+            return None;
+        }
+        Some((cat, self.expanded_category_group.is_some()))
+    }
+
+    /// Synchronizes GPU `Live` handles for Start Menu folder zoom/fade inside the "All Apps" area
+    /// (identical curve to fullscreen Launchpad `ClassicState::sync_folder_live`).
+    #[inline]
+    pub(crate) fn sync_group_folder_live(&self) {
+        let progress = self.group_folder_anim.pos.clamp(0.0, 1.0);
+        let (scale, offset, grid_scale) = if self.reduce_motion {
+            (1.0, [0.0, 0.0], 1.0)
+        } else {
+            let inv = 1.0 - progress;
+            (
+                0.24 + 0.76 * progress,
+                [
+                    self.group_folder_origin_offset[0] * inv,
+                    self.group_folder_origin_offset[1] * inv,
+                ],
+                1.0 + 0.035 * progress,
+            )
+        };
+        let folder_alpha = (progress * 1.45).clamp(0.0, 1.0);
+        // Hide underlying apps early so they disappear cleanly as the folder expands.
+        let grid_alpha = (1.0 - progress * 2.0).clamp(0.0, 1.0);
+        self.group_folder_live_opacity.snap(folder_alpha);
+        self.group_folder_live_scale.snap(scale);
+        self.group_folder_live_offset.snap(offset);
+        self.group_folder_backdrop_live_opacity.snap(folder_alpha);
+        self.group_grid_live_opacity.snap(grid_alpha);
+        self.group_grid_live_scale.snap(grid_scale);
     }
 
     pub fn open_rename_dialog(&mut self, app_id: &str) {

@@ -95,7 +95,7 @@ pub fn compile_widget_source(
         script_name: script_name.to_string(),
         source_text: if dev_mode { source_text.to_owned() } else { String::new() },
         unit,
-        sources: Arc::new(sources),
+        sources: Arc::new(if dev_mode { sources } else { Sources::new() }),
         runtime,
         exec_slot: Arc::clone(&shared.fallback_exec_slot),
         capture_io: dev_mode.then(CaptureIo::new),

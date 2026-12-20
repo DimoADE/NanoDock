@@ -1005,6 +1005,8 @@ fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close
     assert!(rt.find("settings-tab-30").is_some());
     assert!(rt.find("settings-components-first-run-header").is_some());
     assert!(rt.find("settings-components-lock-notice").is_none());
+    assert!(rt.find("settings-component-switch-nanocenter").is_some());
+    assert!(rt.find("settings-component-switch-nanosearch").is_some());
     assert!(rt.find("settings-component-switch-nanofiles").is_some());
     assert!(rt.find("settings-components-save").is_some());
 
@@ -1017,9 +1019,11 @@ fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close
     );
     assert!(rt.find("settings-components-lock-notice").is_some());
 
-    // Toggling NanoFiles updates draft without dispatching SaveComponents yet.
+    // Toggling NanoFiles & NanoSearch updates draft without dispatching SaveComponents yet.
     click(&mut rt, "settings-component-switch-nanofiles");
+    click(&mut rt, "settings-component-switch-nanosearch");
     assert!(!rt.state.component_draft.nanofiles);
+    assert!(!rt.state.component_draft.nanosearch);
     assert!(events.lock().unwrap().is_empty());
 
     // Clicking "保存并启用" dispatches SaveComponents, unlocks tabs, and hides first-run text.
@@ -1033,6 +1037,8 @@ fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close
         match &evs[0] {
             Change::SaveComponents(sel) => {
                 assert!(sel.nanodock_taskbar);
+                assert!(sel.nanocenter_start_menu);
+                assert!(!sel.nanosearch);
                 assert!(!sel.nanofiles);
             }
             other => panic!("expected Change::SaveComponents, got {other:?}"),

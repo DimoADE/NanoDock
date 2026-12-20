@@ -29,33 +29,25 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Verify rune submodule, apply local perf patch & check packaging script syntax
+      - name: Prepare rune submodule, apply perf patch & check PowerShell script syntax
         working-directory: .
         run: |
-          if (-not (Test-Path "rune-mac-shell/vendor/rune/crates/rune/Cargo.toml")) {
-            throw "Missing rune submodule checkout at rune-mac-shell/vendor/rune"
-          }
-          if (Test-Path "vendor-rune-perf.patch") {
-            $patchPath = (Resolve-Path "vendor-rune-perf.patch").Path
-            git -C rune-mac-shell/vendor/rune apply --check $patchPath
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to verify vendor-rune-perf.patch against rune submodule"
+          & .\scripts\prepare-rune-submodule.ps1
+          foreach ($psScript in @(
+            "scripts/prepare-rune-submodule.ps1",
+            "packaging/windows/build-release.ps1"
+          )) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $psScript).Path,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              throw "PowerShell syntax error(s) in $psScript"
             }
-            git -C rune-mac-shell/vendor/rune apply $patchPath
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to apply vendor-rune-perf.patch to rune submodule"
-            }
-          }
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "packaging/windows/build-release.ps1").Path,
-            [ref]$tokens,
-            [ref]$errors
-          )
-          if ($errors -and $errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.ToString() }
-            throw "PowerShell syntax error(s) in packaging/windows/build-release.ps1"
           }
 
       - name: Setup Rust stable toolchain
@@ -90,8 +82,11 @@ jobs:
           cargo test -p shell-appmgr
           cargo test -p shell-files
           cargo test -p shell-win32 --lib dock_store
+          cargo test -p shell-win32 --lib replace_listener_tests
           cargo test -p shell-ui --lib
           cargo test -p shell-app --bin shell-app updater::
+          cargo test -p shell-app --bin shell-app archive_window::tests::
+          cargo test -p shell-app --bin shell-app state::tests::runtime::
 
       - name: Run macos-optical CPU/layout tests
         run: |

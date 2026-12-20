@@ -108,6 +108,7 @@ pub struct DesktopWidgetsController {
     pub(crate) drag_preview_cache: HashMap<(String, shell_widget_ir::WidgetSize), shell_widget_ir::WidgetTree>,
     pub(crate) photo_decode_inflight: std::collections::HashSet<String>,
     pub(crate) decoded_photo_paths: std::collections::HashSet<String>,
+    pub(crate) decoded_photo_order: std::collections::VecDeque<String>,
     pub(crate) runtime_handle: Option<WidgetRuntimeHandle>,
     pub(crate) app_handle: Option<AppHandle<DesktopWidgetsState>>,
     pub(crate) surface_wake: DesktopWidgetsSurfaceWakeHandle,
@@ -172,6 +173,7 @@ impl DesktopWidgetsController {
             drag_preview_cache: HashMap::new(),
             photo_decode_inflight: std::collections::HashSet::new(),
             decoded_photo_paths: std::collections::HashSet::new(),
+            decoded_photo_order: std::collections::VecDeque::new(),
             runtime_handle: None,
             app_handle: None,
             surface_wake: DesktopWidgetsSurfaceWakeHandle::new(dpi_scale),
@@ -536,6 +538,9 @@ impl DesktopWidgetsController {
     /// Samples OS telemetry OUTSIDE any controller lock and applies updates non-blockingly (`try_lock`).
     /// Skips kernel/network/clipboard syscalls completely while no worker is running or no widgets are visible.
     pub fn push_telemetry_from_background(ctrl_arc: &Arc<Mutex<Self>>, runtime: &ShellRuntime) {
+        if !std::sync::OnceLock::get(&runtime.widget_gallery).is_some_and(|w| w.is_visible()) {
+            super::smart_stack::clear_builtin_preview_cache_if_idle(std::time::Duration::from_secs(30));
+        }
         Self::sync_occlusion_from_runtime(runtime);
         let nc_open = runtime.is_notification_center_open();
         let clip_hint = {
@@ -643,33 +648,28 @@ impl DesktopWidgetsController {
         let shell_widget_ir::WidgetBackground::LocalPhoto { path, .. } = &tree.background else {
             return;
         };
-        if path.is_empty() || self.decoded_photo_paths.contains(path) {
+        if path.is_empty() {
+            return;
+        }
+        if self.decoded_photo_paths.contains(path) {
+            self.touch_decoded_photo_path(path);
             return;
         }
         if !self.photo_decode_inflight.insert(path.clone()) {
             return;
         }
-        if self.decoded_photo_paths.len() >= 20 {
-            self.decoded_photo_paths.clear();
-        }
         let path_owned = path.clone();
         let rt_bg = Arc::clone(runtime);
         crate::os_services::thread_pool::submit_mta(move || {
             let res = shell_win32::decode_photo_file_rgba(std::path::Path::new(&path_owned), 720);
-            let ok = res.is_ok();
             if let Some(ctrl_arc) = resolve_widgets_controller(&rt_bg)
                 && let Ok(mut ctrl) = ctrl_arc.lock()
             {
                 ctrl.photo_decode_inflight.remove(&path_owned);
-                if ok {
-                    ctrl.decoded_photo_paths.insert(path_owned.clone());
-                }
                 if let Ok(ref dec) = res {
-                    ctrl.broadcast_decoded_photo(
-                        path_owned.clone(),
-                        dec.width,
-                        dec.height,
-                        dec.rgba.clone(),
+                    ctrl.record_decoded_photo_path(&path_owned);
+                    ctrl.publish_decoded_photo_to_surfaces(
+                        path_owned.clone(), dec.width, dec.height, dec.rgba.clone(),
                     );
                 }
             }
@@ -884,6 +884,7 @@ impl DesktopWidgetsController {
     }
 
     pub fn shutdown(&mut self) {
+        super::smart_stack::clear_builtin_preview_cache();
         if let Some(handle) = self.runtime_handle.take() {
             handle.shutdown();
         }

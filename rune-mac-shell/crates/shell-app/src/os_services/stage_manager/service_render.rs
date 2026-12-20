@@ -100,9 +100,46 @@ pub(super) fn build_badge_inputs(st: &mut OrchestratorState, hwnds: &[isize]) ->
         .collect()
 }
 
-pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
+/// Computes desired per-window WGC throttle tiers and the exact set of windows allowed to retain
+/// a `1:1` native `full_res_tex` (up to `2560px`).
+///
+/// Only **active stage windows** (`active_stage` group) and **in-flight animation windows** retain
+/// `full_res_tex`; resting sidebar group cards always render via their mipmapped `512x384`
+/// thumbnails (`srv_512`), eliminating 150–350 MB of sidebar full-res VRAM with zero visual loss
+/// at 184 DIP card sizes.
+pub(super) fn plan_wgc_tiers<'a>(
+    active_stage_hwnds: impl IntoIterator<Item = isize>,
+    sidebar_groups: impl IntoIterator<Item = (bool, &'a [isize])>,
+    in_flight_hwnds: impl IntoIterator<Item = isize>,
+) -> (HashMap<isize, WgcThrottleTier>, HashSet<isize>) {
     let mut tiers = HashMap::new();
     let mut full_res_retain = HashSet::new();
+    for h in active_stage_hwnds {
+        // Keep active desktop windows gently warmed at 2fps (`VisibleSidebar`) so departing
+        // windows already have a fresh 1:1 GPU frame without blocking on PrintWindow.
+        tiers.insert(h, WgcThrottleTier::VisibleSidebar);
+        full_res_retain.insert(h);
+    }
+    for (is_hovered, windows) in sidebar_groups {
+        let tier = if is_hovered {
+            WgcThrottleTier::HoveredActive
+        } else {
+            WgcThrottleTier::VisibleSidebar
+        };
+        for &h in windows.iter().rev().take(STAGE_GROUP_MAX_VISIBLE_CARDS) {
+            tiers.insert(h, tier);
+        }
+    }
+    for h in in_flight_hwnds {
+        tiers.insert(h, WgcThrottleTier::HoveredActive);
+        full_res_retain.insert(h);
+    }
+    (tiers, full_res_retain)
+}
+
+pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
+    let mut active_stage_hwnds = Vec::new();
+    let mut sidebar_groups: Vec<(bool, &[isize])> = Vec::new();
     for m in &st.topo {
         let Some(ws) = st.engine.workspaces.get(&m.device) else {
             continue;
@@ -110,32 +147,18 @@ pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
         if let Some(active_id) = ws.active_stage
             && let Some(g) = ws.groups.get(&active_id)
         {
-            for &h in &g.windows {
-                // Keep active desktop windows gently warmed at 2fps (`VisibleSidebar`) so departing
-                // windows already have a fresh 1:1 GPU frame without blocking on PrintWindow.
-                tiers.insert(h, WgcThrottleTier::VisibleSidebar);
-                full_res_retain.insert(h);
-            }
+            active_stage_hwnds.extend_from_slice(&g.windows);
         }
         let hov = st.hovered_slot.get(&m.device).copied().flatten();
         for (slot_idx, sid) in ws.visible_sidebar_ids().into_iter().enumerate() {
-            let tier = if hov == Some(slot_idx) {
-                WgcThrottleTier::HoveredActive
-            } else {
-                WgcThrottleTier::VisibleSidebar
-            };
             if let Some(g) = ws.groups.get(&sid) {
-                for &h in g.windows.iter().rev().take(STAGE_GROUP_MAX_VISIBLE_CARDS) {
-                    tiers.insert(h, tier);
-                    full_res_retain.insert(h);
-                }
+                sidebar_groups.push((hov == Some(slot_idx), g.windows.as_slice()));
             }
         }
     }
-    for f in &st.flights.flights {
-        tiers.insert(f.hwnd, WgcThrottleTier::HoveredActive);
-        full_res_retain.insert(f.hwnd);
-    }
+    let in_flight_hwnds = st.flights.flights.iter().map(|f| f.hwnd);
+    let (tiers, full_res_retain) =
+        plan_wgc_tiers(active_stage_hwnds, sidebar_groups, in_flight_hwnds);
     st.wgc
         .sync_desired_windows(&st.gpu, &tiers, &full_res_retain, now);
 }
@@ -765,4 +788,45 @@ pub(super) fn active_stage_rects(st: &OrchestratorState, monitor: &str) -> Vec<R
         .filter(|r| !r.is_minimized)
         .map(|r| r.desktop_rect_dip)
         .collect()
+}
+
+#[cfg(test)]
+mod wgc_tier_plan_tests {
+    use super::*;
+
+    #[test]
+    fn plan_wgc_tiers_retains_full_res_only_for_active_stage_and_in_flight_windows() {
+        let active = [101isize, 102];
+        let sidebar_a = [201isize, 202, 203, 204];
+        let sidebar_b = [301isize];
+        let in_flight = [201isize, 401];
+
+        let (tiers, full_res) = plan_wgc_tiers(
+            active,
+            [(false, sidebar_a.as_slice()), (true, sidebar_b.as_slice())],
+            in_flight,
+        );
+
+        // Active stage windows keep full_res at VisibleSidebar 2fps.
+        assert_eq!(tiers.get(&101), Some(&WgcThrottleTier::VisibleSidebar));
+        assert_eq!(tiers.get(&102), Some(&WgcThrottleTier::VisibleSidebar));
+        assert!(full_res.contains(&101) && full_res.contains(&102));
+
+        // Resting sidebar cards (even hovered `301`) use 512x384 mipmaps and do NOT retain full_res.
+        assert_eq!(tiers.get(&301), Some(&WgcThrottleTier::HoveredActive));
+        assert!(!full_res.contains(&301), "hovered sidebar card must not retain 1:1 full_res_tex");
+        assert!(!full_res.contains(&202), "resting sidebar card must not retain 1:1 full_res_tex");
+        assert!(!full_res.contains(&203));
+        assert!(!full_res.contains(&204));
+
+        // In-flight windows (including a sidebar window promoted into flight) DO retain full_res at HoveredActive.
+        assert_eq!(tiers.get(&201), Some(&WgcThrottleTier::HoveredActive));
+        assert_eq!(tiers.get(&401), Some(&WgcThrottleTier::HoveredActive));
+        assert!(full_res.contains(&201) && full_res.contains(&401));
+    }
+
+    #[test]
+    fn stage_max_live_wgc_sessions_is_tightened_to_four() {
+        assert_eq!(super::super::wgc_capture::STAGE_MAX_LIVE_WGC_SESSIONS, 4);
+    }
 }

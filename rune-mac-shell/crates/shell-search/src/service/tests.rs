@@ -121,3 +121,46 @@ fn search_engine_end_to_end_fallback_spotlight_subdir_frecency_and_snapshot() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn p2_02_and_p2_03_timeout_distinguished_from_zero_hits_and_background_indexing_stoppable() {
+    let root = unique_temp_dir("p2_02_03");
+    fs::write(root.join("match_me.txt"), b"payload").unwrap();
+
+    let cfg = SearchEngineConfig {
+        prefer_ntfs_service: false,
+        fallback_roots: vec![root.to_string_lossy().to_string()],
+        ..Default::default()
+    };
+    let engine = SearchEngine::new(cfg);
+    engine.start_background_indexing();
+    wait_until_indexed(&engine, 1);
+
+    // P2-02: Zero-ms timeout reports `timed_out = true` (not an ordinary empty result).
+    let timed_out_resp = engine.query(&SearchQueryRequest {
+        query: "match_me".to_string(),
+        timeout_ms: Some(0),
+        parent_filter: Some(root.clone()),
+        ..Default::default()
+    });
+    assert!(timed_out_resp.timed_out, "expired deadline must set timed_out=true");
+    assert!(!timed_out_resp.cancelled);
+
+    // Normal query returns the match cleanly with timed_out=false.
+    let ok_resp = engine.query(&SearchQueryRequest {
+        query: "match_me".to_string(),
+        parent_filter: Some(root.clone()),
+        ..Default::default()
+    });
+    assert!(!ok_resp.timed_out && !ok_resp.cancelled);
+    assert_eq!(ok_resp.hits.len(), 1);
+
+    // P2-03: stop_background_indexing cancels worker, clears scanning flag, and allows restart.
+    engine.stop_background_indexing();
+    assert!(!engine.status().is_scanning);
+    engine.start_background_indexing();
+    wait_until_indexed(&engine, 1);
+    engine.shutdown();
+
+    let _ = fs::remove_dir_all(&root);
+}

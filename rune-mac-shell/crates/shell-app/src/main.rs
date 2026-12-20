@@ -106,6 +106,7 @@ fn hide_native_taskbars_on_frame0(guard: &ExplorerGuard) -> bool {
 
 fn main() {
     let dpi_v2_ok = shell_win32::dpi::enable_process_per_monitor_dpi_v2();
+    os_services::memory_trim::configure_mimalloc_for_desktop_shell();
     if let Some(code) = monitor_window::dispatch_inspection_helper() {
         std::process::exit(code);
     }
@@ -193,13 +194,24 @@ fn main() {
     };
     rune::set_gpu_power_preference(gpu_power_preference);
 
-    if !is_headless {
-        startup::init_live_gpu_logger_and_handoff(
+    let _desktop_session_lock = if !is_headless {
+        match startup::init_live_gpu_logger_and_handoff(
             dpi_v2_ok,
             &cli,
             launch_cfg.benchmark_startup_ms,
-        );
-    }
+        ) {
+            Ok(lock) => lock,
+            Err(err) => {
+                shell_win32::log_warn(format!(
+                    "shell-app pid={} aborting startup because exclusive desktop handoff failed: {err}",
+                    std::process::id()
+                ));
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     launch_cfg.want_hide_taskbar &= preferences.hide_taskbar;
 
@@ -284,9 +296,11 @@ fn main() {
     if !is_headless {
         emergency_restore_all();
     }
-    // Release `Local\RuneMacShellReplaceEvent` strictly AFTER all Explorer/taskbar restoration
-    // completes so a newly launched replacing instance never collides with our exit restore.
+    // Release `Local\RuneMacShellReplaceEvent` and `Local\RuneMacShellDesktopSessionMutex` strictly
+    // AFTER all Explorer/taskbar restoration completes so a replacing instance never collides with
+    // our teardown.
     drop(replace_listener);
+    drop(_desktop_session_lock);
 
     if let Err(err) = run_result {
         shell_win32::log_warn(format!(

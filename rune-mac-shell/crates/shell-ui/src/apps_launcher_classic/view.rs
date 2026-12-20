@@ -224,7 +224,9 @@ fn tile(
     cell: (f32, f32),
     scale: f32,
     selected: bool,
+    dragging_active: bool,
     merge_highlight: bool,
+    lift_spring: Spring,
     show_edit_chrome: bool,
     is_lifted: bool,
     index: usize,
@@ -252,16 +254,29 @@ fn tile(
     if !is_lifted && !s.reduce_motion {
         image = image.hover_scale(1.045).press_scale(0.95);
     }
-    if merge_highlight {
-        image = el()
-            .size(side + 10.0, side + 10.0)
-            .radius((side + 10.0) * 0.24)
-            .continuous_corners()
-            .center()
-            .fill(accent_blue_for(s.dark).alpha(0.22))
-            .border(2.0, accent_blue_for(s.dark).alpha(0.88))
-            .child(image);
+    if show_edit_chrome && !s.reduce_motion {
+        image = image.sequence(jiggle_sequence(index));
     }
+    let mut icon_slot = el().size(side, side).center();
+    if dragging_active && !is_lifted {
+        let halo_side = side + 12.0;
+        let accent = accent_blue_for(s.dark);
+        let halo = el()
+            .key(format!("classic-merge-halo-{prefix}-{}", tile_key(entry)))
+            .absolute(-6.0, -6.0)
+            .size(halo_side, halo_side)
+            .radius(halo_side * 0.24)
+            .continuous_corners()
+            .fill(accent.alpha(if s.dark { 0.24 } else { 0.18 }))
+            .border(2.0, accent.alpha(0.88))
+            .opacity(if merge_highlight { 1.0 } else { 0.0 })
+            .opacity_motion(lift_spring)
+            .scale(if merge_highlight { 1.0 } else { 0.86 })
+            .scale_motion(lift_spring)
+            .inert();
+        icon_slot = icon_slot.child(halo);
+    }
+    icon_slot = icon_slot.child(image);
     if show_edit_chrome && let Some(app_id) = app_id_for_delete {
         let badge = remove_badge_el(
             format!("classic-rm-{prefix}-{app_id}"),
@@ -269,10 +284,7 @@ fn tile(
             s.dark,
         )
         .absolute(-3.0, -3.0);
-        image = el().size(side, side).center().child(image).child(badge);
-    }
-    if show_edit_chrome && !s.reduce_motion {
-        image = image.sequence(jiggle_sequence(index));
+        icon_slot = icon_slot.child(badge);
     }
     let ink = fg_primary(s.dark);
     col()
@@ -281,7 +293,7 @@ fn tile(
         .gap(4.0)
         .role("button")
         .label(name.to_owned())
-        .child(image)
+        .child(icon_slot)
         .child(
             el().radius(6.0)
                 .px(6.0)
@@ -438,14 +450,20 @@ impl Scene<'_> {
             ctx.grid.cell(),
             self.scale,
             selected,
+            ctx.gesture.is_some(),
             is_merge,
+            ctx.springs.lift,
             ctx.show_edit && !is_lifted,
             is_lifted,
             index,
             ctx.prefix,
         );
         let target_scale = if is_lifted {
-            1.10
+            if ctx.merge_target.is_some() {
+                0.94
+            } else {
+                1.10
+            }
         } else if is_merge {
             1.08
         } else {
@@ -506,6 +524,8 @@ impl Scene<'_> {
                     .key(format!("classic-drop-guide-{}", ctx.prefix))
                     .absolute(gx - clip_x, raw_gy - ctx.grid.y)
                     .frame_motion(ctx.springs.reorder)
+                    .opacity(if ctx.merge_target.is_some() { 0.0 } else { 1.0 })
+                    .opacity_motion(ctx.springs.lift)
                     .paint_order(-1),
             );
         }
@@ -656,12 +676,12 @@ impl Scene<'_> {
             .as_ref()
             .filter(|g| g.moving && !g.is_background && active);
         let merge_target = if !folder {
-            gestures::active_merge_target(s, self.classic, self.size)
+            gestures::active_merge_target(s, self.classic)
         } else {
             None
         };
         let preview_target = if active && gesture.is_some() {
-            gestures::active_preview_target(s, self.classic, self.size, folder)
+            gestures::active_preview_target(s, self.classic, folder)
         } else {
             None
         };
@@ -707,6 +727,8 @@ impl Scene<'_> {
                     .key(format!("classic-drop-guide-{}", ctx.prefix))
                     .absolute(px, py)
                     .frame_motion(ctx.springs.reorder)
+                    .opacity(if ctx.merge_target.is_some() { 0.0 } else { 1.0 })
+                    .opacity_motion(ctx.springs.lift)
                     .paint_order(-1),
             );
         }

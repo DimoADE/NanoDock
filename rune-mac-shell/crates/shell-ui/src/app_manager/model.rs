@@ -344,6 +344,7 @@ pub struct UninstallWizardState {
     pub progress_pct: u8,
     pub scan_elapsed_ms: u32,
     pub show_protected_skipped: bool,
+    pub committing: bool,
     pub items: Vec<LeftoverItem>,
     pub freed_mb: u64,
 }

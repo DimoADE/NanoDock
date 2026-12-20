@@ -64,3 +64,63 @@ fn motion_config_load_persist_and_seq_tracker_behave_cleanly() {
     assert!(tracker.minimized_seq_for(102) > 0);
 }
 
+#[test]
+fn p2_01_and_p2_04_settings_commit_keeps_runtime_and_disk_consistent_on_failure() {
+    let (mut runtime, _, _, _, cleanup) = make_test_headless_runtime("p2_01_p2_04_commit");
+
+    // 1. Successful persisted commit updates store and disk atomically.
+    let initial_recents = runtime.show_recents_enabled();
+    let commit = runtime
+        .commit_settings_persisted(|cfg| {
+            cfg.show_recents = !initial_recents;
+        })
+        .expect("persisted settings commit should succeed");
+    assert!(commit.changed);
+    assert_eq!(commit.saved.show_recents, !initial_recents);
+    assert_eq!(runtime.settings_snapshot().show_recents, !initial_recents);
+
+    // 2. Replace backing store with an unwritable path (a directory) and switch to live persistence
+    //    mode: failed persistence must leave both store and runtime atomics unchanged.
+    let bad_dir = std::env::temp_dir().join(format!(
+        "nanodock_p2_04_unwritable_settings_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&bad_dir);
+    fs::create_dir_all(&bad_dir).expect("create blocking directory at settings path");
+    *runtime.settings_store.lock().unwrap() = ShellSettingsStore::load_or_default_at(bad_dir.clone());
+    runtime.is_headless = false;
+
+    let before_recents = runtime.show_recents_enabled();
+    let before_autohide = runtime.dock_auto_hide_enabled.load(Ordering::Acquire);
+    let before_store_recents = runtime.settings_snapshot().show_recents;
+    let before_store_autohide = runtime.settings_snapshot().dock_auto_hide;
+
+    runtime.set_show_recents(!before_recents);
+    assert_eq!(
+        runtime.show_recents_enabled(),
+        before_recents,
+        "failed persistence must not mutate runtime show_recents"
+    );
+    assert_eq!(
+        runtime.settings_snapshot().show_recents,
+        before_store_recents,
+        "failed persistence must not mutate settings_store"
+    );
+
+    let after_toggle = runtime.toggle_dock_auto_hide();
+    assert_eq!(
+        after_toggle, before_autohide,
+        "failed persistence must return unchanged dock_auto_hide state"
+    );
+    assert_eq!(
+        runtime.dock_auto_hide_enabled.load(Ordering::Acquire),
+        before_autohide
+    );
+    assert_eq!(runtime.settings_snapshot().dock_auto_hide, before_store_autohide);
+
+    let _ = fs::remove_dir_all(&bad_dir);
+    for p in cleanup {
+        let _ = fs::remove_file(p);
+    }
+}
+

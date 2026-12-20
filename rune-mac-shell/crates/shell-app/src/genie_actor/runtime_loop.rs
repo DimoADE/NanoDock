@@ -289,7 +289,7 @@ impl ActorRuntimeState {
         for hwnd in hwnds {
             if let Some(mut session) = self.active_sessions.remove(&hwnd) {
                 if let Some(comp) = self.compositor.as_mut() {
-                    comp.close_slot(hwnd);
+                    comp.with_shared_context(|c| c.close_slot(hwnd));
                 }
                 session.emergency_cleanup();
             }
@@ -324,7 +324,7 @@ impl ActorRuntimeState {
                 }
 
                 if let Some(live) = session.poll_live_frame(&dev, &ctx) {
-                    let _ = comp.update_slot_live_texture(hwnd, live);
+                    let _ = comp.with_shared_context(|c| c.update_slot_live_texture(hwnd, live));
                 }
 
                 let tick_now = if ran_after_frame0 {
@@ -343,14 +343,16 @@ impl ActorRuntimeState {
                             comp.set_slot_live_underlay(hwnd, false);
                         }
                         let icon = Some(session.current_icon_rect());
-                        if let Err(err) = comp.draw_slot_frame_deferred(
-                            hwnd,
-                            u,
-                            opacity,
-                            false,
-                            icon,
-                            Some(session.dock_hwnd),
-                        ) {
+                        if let Err(err) = comp.with_shared_context(|c| {
+                            c.draw_slot_frame_deferred(
+                                hwnd,
+                                u,
+                                opacity,
+                                false,
+                                icon,
+                                Some(session.dock_hwnd),
+                            )
+                        }) {
                             eprintln!(
                                 "[shell-app] Genie draw_slot_frame failed for 0x{hwnd:X}: {err}"
                             );
@@ -364,14 +366,9 @@ impl ActorRuntimeState {
                         }
                         any_needs_dwm_flush = true;
                         let icon = Some(session.current_icon_rect());
-                        if let Err(err) = comp.draw_slot_frame_deferred(
-                            hwnd,
-                            0.0,
-                            opacity,
-                            true,
-                            icon,
-                            Some(0),
-                        ) {
+                        if let Err(err) = comp.with_shared_context(|c| {
+                            c.draw_slot_frame_deferred(hwnd, 0.0, opacity, true, icon, Some(0))
+                        }) {
                             eprintln!(
                                 "[shell-app] Genie hold draw_slot_frame failed for 0x{hwnd:X}: {err}"
                             );
@@ -390,7 +387,7 @@ impl ActorRuntimeState {
         for hwnd in failed_hwnds {
             if let Some(mut session) = self.active_sessions.remove(&hwnd) {
                 if let Some(comp) = self.compositor.as_mut() {
-                    comp.close_slot(hwnd);
+                    comp.with_shared_context(|c| c.close_slot(hwnd));
                 }
                 session.emergency_cleanup();
             }
@@ -398,7 +395,7 @@ impl ActorRuntimeState {
         for hwnd in finished_hwnds {
             if let Some(session) = self.active_sessions.remove(&hwnd) {
                 if let Some(comp) = self.compositor.as_mut() {
-                    comp.close_slot(hwnd);
+                    comp.with_shared_context(|c| c.close_slot(hwnd));
                 }
                 session.finalize_bookkeeping(
                     &self.cache,

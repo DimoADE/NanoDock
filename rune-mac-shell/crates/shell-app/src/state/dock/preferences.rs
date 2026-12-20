@@ -55,44 +55,44 @@ impl ShellRuntime {
         self.use_dark_running_dots.load(Ordering::Acquire)
     }
 
-    /// Toggles Recent Apps display, persists to `settings.json`, and updates the Dock immediately.
+    /// Toggles Recent Apps display, persists to `settings.json` *before* mutating runtime state,
+    /// and updates the Dock and Settings window immediately.
     pub fn set_show_recents(&self, enabled: bool) {
-        self.show_recents.store(enabled, Ordering::Release);
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_show_recents(enabled)
-        {
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.show_recents = enabled;
+        }) {
             eprintln!("[shell-app] ShellSettingsStore::set_show_recents failed: {err}");
+            return;
         }
-        self.record_self_settings_write();
+        self.show_recents.store(enabled, Ordering::Release);
         self.rebuild_and_push_dock_items();
+        self.refresh_settings_window();
     }
 
-    /// Toggles Downloads Stack visibility left of Recycle Bin, persists to `settings.json`, and
-    /// updates layout / `DockState` immediately.
+    /// Toggles Downloads Stack visibility left of Recycle Bin, persists to `settings.json`
+    /// *before* mutating runtime state, and updates layout / `DockState` immediately.
     pub fn set_downloads_stack_enabled(&self, enabled: bool) {
-        self.downloads_stack.store(enabled, Ordering::Release);
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_downloads_stack(enabled)
-        {
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.downloads_stack = enabled;
+        }) {
             eprintln!("[shell-app] ShellSettingsStore::set_downloads_stack failed: {err}");
+            return;
         }
-        self.record_self_settings_write();
+        self.downloads_stack.store(enabled, Ordering::Release);
         self.apply_dock_layout_preferences_now();
+        self.refresh_settings_window();
     }
 
-    /// Toggles offline `n = 4.0` squircle icon tile normalization, persists to `settings.json`,
-    /// invalidates all cached Dock & Launchpad icon textures, and hot-reloads them immediately.
+    /// Toggles offline `n = 4.0` squircle icon tile normalization, persists to `settings.json`
+    /// *before* mutating runtime state, invalidates cached icon textures, and hot-reloads them.
     pub fn set_icon_tiles_enabled(&self, enabled: bool) {
-        let prev = self.icon_tiles.swap(enabled, Ordering::AcqRel);
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_icon_tiles(enabled)
-        {
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.icon_tiles = enabled;
+        }) {
             eprintln!("[shell-app] ShellSettingsStore::set_icon_tiles failed: {err}");
+            return;
         }
-        self.record_self_settings_write();
+        let prev = self.icon_tiles.swap(enabled, Ordering::AcqRel);
         let dark_tiles = self
             .icon_store
             .dock_style
@@ -107,36 +107,37 @@ impl ShellRuntime {
             self.rebuild_and_push_dock_items();
             self.refresh_apps_launcher();
         }
+        self.refresh_settings_window();
     }
 
-    /// Updates configured resting Dock icon size (`32..=72 DIP`), persists to `settings.json`, and
-    /// reconfigures `ShellWindowLayout`, `DockState`, `HostBackdropController`, and hit regions live.
+    /// Updates configured resting Dock icon size (`32..=72 DIP`), persists to `settings.json`
+    /// *before* mutating runtime state, and reconfigures `ShellWindowLayout` and `DockState` live.
     pub fn set_dock_icon_size_dip(&self, size_dip: u32) {
         let clamped = size_dip.clamp(MIN_DOCK_ICON_SIZE_DIP, MAX_DOCK_ICON_SIZE_DIP);
-        self.dock_icon_size_dip.store(clamped, Ordering::Release);
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_dock_icon_size_dip(clamped)
-        {
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.dock_icon_size_dip = clamped;
+        }) {
             eprintln!("[shell-app] ShellSettingsStore::set_dock_icon_size_dip failed: {err}");
+            return;
         }
-        self.record_self_settings_write();
+        self.dock_icon_size_dip.store(clamped, Ordering::Release);
         self.apply_dock_layout_preferences_now();
+        self.refresh_settings_window();
     }
 
-    /// Updates configured Dock hover magnification (`100..=200%`), persists to `settings.json`, and
-    /// reconfigures `ShellWindowLayout` and `DockState` live.
+    /// Updates configured Dock hover magnification (`100..=200%`), persists to `settings.json`
+    /// *before* mutating runtime state, and reconfigures `ShellWindowLayout` and `DockState` live.
     pub fn set_dock_magnify_percent(&self, percent: u32) {
         let clamped = percent.clamp(MIN_DOCK_MAGNIFY_PERCENT, MAX_DOCK_MAGNIFY_PERCENT);
-        self.dock_magnify_percent.store(clamped, Ordering::Release);
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_dock_magnify_percent(clamped)
-        {
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.dock_magnify_percent = clamped;
+        }) {
             eprintln!("[shell-app] ShellSettingsStore::set_dock_magnify_percent failed: {err}");
+            return;
         }
-        self.record_self_settings_write();
+        self.dock_magnify_percent.store(clamped, Ordering::Release);
         self.apply_dock_layout_preferences_now();
+        self.refresh_settings_window();
     }
 
     /// Applies an externally hot-reloaded [`ShellSettings`] v4 snapshot immediately across
@@ -288,6 +289,11 @@ impl ShellRuntime {
             });
         }
         if let Some(handle) = std::sync::OnceLock::get(&self.onboarding_window) {
+            handle.update(move |_, tx| {
+                tx.set_font_families(font, "Consolas");
+            });
+        }
+        if let Some(handle) = std::sync::OnceLock::get(&self.update_prompt_window) {
             handle.update(move |_, tx| {
                 tx.set_font_families(font, "Consolas");
             });

@@ -6,10 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rune::Pixels;
-use shell_ui::{
-    DockItemState, MipmapIconHandle, is_virtual_apps_launcher_id,
-    load_straight_rgba_synced,
-};
+use shell_ui::{DockItemState, MipmapIconHandle, is_virtual_apps_launcher_id};
 use shell_win32::{
     AsyncDockIconLoader, DEFAULT_ICON_SIZE, DOCK_ICON_SIZE, DockAppEntry, DockIconLookup,
     DockIconReadyKind, IconOverrideStore, IconRgba, SpotlightEntry, StraightIconRgba,
@@ -18,7 +15,7 @@ use shell_win32::{
 };
 
 use super::store::{
-    CachedDockIcon, DOCK_ICON_RETRY_BACKOFF_MS, DockIconLoadState, UiIconStore,
+    CachedDockIcon, DOCK_ICON_RETRY_BACKOFF_MS, DockIconLoadState, UiIconStore, load_dock_gpu_icon,
 };
 
 use shell_win32::icon_cache::DockIconStyle;
@@ -294,7 +291,7 @@ fn resolve_dock_slot_async(
                     style_hash,
                 ) {
                     DockIconLookup::Hit(straight) => {
-                        let ok = load_straight_rgba_synced(
+                        let ok = load_dock_gpu_icon(
                             &slot.pixels,
                             &slot.gpu_icon,
                             straight.width,
@@ -311,7 +308,7 @@ fn resolve_dock_slot_async(
                     }
                     DockIconLookup::Pending(placeholder) => {
                         if style_changed || !slot.has_icon {
-                            slot.has_icon = load_straight_rgba_synced(
+                            slot.has_icon = load_dock_gpu_icon(
                                 &slot.pixels,
                                 &slot.gpu_icon,
                                 placeholder.width,
@@ -338,7 +335,7 @@ fn resolve_dock_slot_async(
                 style_hash,
             ) {
                 DockIconLookup::Hit(straight) => {
-                    let ok = load_straight_rgba_synced(
+                    let ok = load_dock_gpu_icon(
                         &pixels,
                         &gpu_icon,
                         straight.width,
@@ -356,7 +353,7 @@ fn resolve_dock_slot_async(
                     )
                 }
                 DockIconLookup::Pending(placeholder) => (
-                    load_straight_rgba_synced(
+                    load_dock_gpu_icon(
                         &pixels,
                         &gpu_icon,
                         placeholder.width,
@@ -405,7 +402,7 @@ fn resolve_dock_slot_sync(
                     resolve_dock_entry_icon_rgba(effective_entry, style, custom_path)
                 {
                     let straight = icon.to_straight_rgba();
-                    load_straight_rgba_synced(
+                    load_dock_gpu_icon(
                         &slot.pixels,
                         &slot.gpu_icon,
                         icon.width,
@@ -434,7 +431,7 @@ fn resolve_dock_slot_sync(
                 resolve_dock_entry_icon_rgba(effective_entry, style, custom_path)
             {
                 let straight = icon.to_straight_rgba();
-                load_straight_rgba_synced(&pixels, &gpu_icon, icon.width, icon.height, straight)
+                load_dock_gpu_icon(&pixels, &gpu_icon, icon.width, icon.height, straight)
             } else {
                 false
             };
@@ -474,7 +471,7 @@ impl UiIconStore {
                 return false;
             }
             let Some(slot) = pending.remove(&app_id) else { return false };
-            return icon.is_some_and(|icon| load_straight_rgba_synced(
+            return icon.is_some_and(|icon| load_dock_gpu_icon(
                 &slot.pixels, &slot.gpu_icon, icon.width, icon.height, icon.pixels,
             ));
         };
@@ -483,7 +480,7 @@ impl UiIconStore {
         }
         match icon {
             Some(straight) => {
-                if load_straight_rgba_synced(
+                if load_dock_gpu_icon(
                     &slot.pixels,
                     &slot.gpu_icon,
                     straight.width,

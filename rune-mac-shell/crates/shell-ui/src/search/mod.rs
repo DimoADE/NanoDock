@@ -22,9 +22,10 @@ pub use model::{
     NANOSEARCH_INSPECTOR_WIDTH_DIP, NANOSEARCH_STATUS_BAR_HEIGHT_DIP,
     NANOSEARCH_TABLE_HEADER_HEIGHT_DIP, NANOSEARCH_TOP_BAR_HEIGHT_DIP, NanoSearchBoolCallback,
     NanoSearchCallbacks, NanoSearchCategory, NanoSearchCategoryCallback,
-    NanoSearchHydrateCallback, NanoSearchOption, NanoSearchOptionCallback, NanoSearchRowCallback,
-    NanoSearchRowItem, NanoSearchSimpleCallback, NanoSearchSortCallback, NanoSearchSortColumn,
-    NanoSearchSpan, NanoSearchStringCallback, NanoSearchTier,
+    NanoSearchContextActionCallback, NanoSearchHydrateCallback, NanoSearchOption,
+    NanoSearchOptionCallback, NanoSearchRowCallback, NanoSearchRowItem, NanoSearchSimpleCallback,
+    NanoSearchSortCallback, NanoSearchSortColumn, NanoSearchSpan, NanoSearchStringCallback,
+    NanoSearchTier, SearchContextAction, SearchContextMenuTarget,
 };
 pub use result_table::{RESULT_SCROLL_KEY, search_row_height_dip};
 pub use sample::sample_nanosearch_state;

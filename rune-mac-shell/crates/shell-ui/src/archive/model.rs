@@ -352,6 +352,8 @@ impl CompressWizardState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TempEditBannerState {
+    pub archive_path: String,
+    pub archive_name: String,
     pub file_name: String,
     pub entry_path: String,
     pub temp_path: String,
@@ -665,7 +667,7 @@ pub enum ArchiveAction {
     WizardLevelChanged(u8), WizardDropPaths(Vec<String>), WizardAddFilesDialog,
     WizardAddFolderDialog, WizardRemoveSource(String), WizardToggleAdvanced(bool),
     WizardStartCompress,
-    TempEditUpdate { entry_path: String, temp_path: String }, TempEditIgnore(String),
+    TempEditUpdate { archive_path: String, entry_path: String, temp_path: String }, TempEditIgnore(String),
     DialogConfirmPassword { password: String, remember: bool },
     DialogBombAbort, DialogBombBrowseOnly, DialogDismiss, OpenSettings, HudClose(u64),
 }

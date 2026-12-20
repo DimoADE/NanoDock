@@ -1138,3 +1138,174 @@ fn pyramid_pass_evicts_vram_after_idle_frames_and_rebuilds_on_demand() {
     assert!(!pass.prepare(&gpu.device, &gpu.queue, (256, 256), &req));
     assert!(pass.has_pyramid());
 }
+
+#[test]
+fn desktop_lens_top_left_is_not_corrupted_by_nested_local_glass_blur() {
+    use rune::render::{OFFSCREEN_FORMAT, Offscreen, Renderer};
+    use rune::wgpu;
+
+    use crate::MARK_LIQUID_GLASS;
+    use crate::compositor::{OpticalPass, shared_cache_for_compositor};
+    use crate::spec::lookup_liquid_glass;
+
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (w, h) = (320u32, 240u32);
+    // Bright uniform sky-blue desktop lens source (`BGRA8` or `RGBA8` unorm -> bright cyan/sky).
+    let lens_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test lens source"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[200, 215, 235, 255]);
+    }
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &lens_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let lens_view = lens_tex.create_view(&Default::default());
+
+    let outer_card_spec = LiquidGlassSpec {
+        frost_radius: 10.0,
+        lip_bezel: true,
+        directional_specular_rim: true,
+        physical: Some(PhysicalOpticalParams {
+            frost_mix: 0.88,
+            tint_alpha: 0.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let nested_folder_spec = LiquidGlassSpec {
+        frost_radius: 14.0,
+        lip_bezel: false,
+        directional_specular_rim: true,
+        physical: Some(PhysicalOpticalParams {
+            frost_mix: 0.45,
+            tint_alpha: 0.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let mut rt = Runtime::new(
+        (outer_card_spec, nested_folder_spec),
+        |&(outer_spec, inner_spec), _| {
+            let folder_panel = MacosOpticalElExt::liquid_glass(
+                el().absolute(100.0, 70.0)
+                    .size(160.0, 110.0)
+                    .radius(20.0),
+                inner_spec,
+            );
+            // Nested isolated layer (`opacity < 1.0` + `clip_rounded`), mirroring an expanding
+            // Start Menu folder panel drawn inside the desktop-lens Start Menu card.
+            let isolated_folder_layer = el()
+                .absolute(0.0, 0.0)
+                .size(280.0, 200.0)
+                .opacity(0.95)
+                .child(folder_panel);
+            let card_clip = el()
+                .w_full()
+                .h_full()
+                .clip_rounded(16.0)
+                .child(isolated_folder_layer);
+            el().w_full().h_full().child(
+                MacosOpticalElExt::liquid_glass(
+                    el().absolute(20.0, 20.0).size(280.0, 200.0).radius(16.0),
+                    outer_spec,
+                )
+                .child(card_clip),
+            )
+        },
+        (w as f32, h as f32),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Mirror `OpticalCompositor::render`: clear `params[0]` for desktop lenses so Rune skips
+    // `EffectPhase::Backdrop` for the outer card while still running `EffectPhase::Backdrop` for
+    // the nested isolated folder panel.
+    for instance in &mut rt.instances {
+        if instance.effect_mark() == Some(MARK_LIQUID_GLASS) {
+            let handle = instance.uv[0].to_bits();
+            if let Some(spec) = lookup_liquid_glass(handle)
+                && spec.lip_bezel
+                && spec.frost_radius > 0.0
+                && !spec.reduce_transparency
+                && spec.physical.is_some()
+            {
+                instance.params[0] = 0.0;
+            }
+        }
+    }
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, w, h);
+    let cache = shared_cache_for_compositor(&gpu.device);
+    let mut pass = OpticalPass::new(&gpu.device, cache);
+    pass.set_lens_source_for_test(lens_view);
+
+    renderer.set_fade_stops(rt.fade_stops());
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
+    let sites = renderer.effect_sites();
+    assert_eq!(sites.len(), 2, "expected 2 optical sites, got {}", sites.len());
+    pass.prepare_sites(&gpu.device, &gpu.queue, &sites, (w, h));
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test lens + nested local blur"),
+        });
+    pass.encode_lens_pyramid_for_test(&gpu.device, &mut encoder);
+    renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, site| {
+        pass.handle_phase(&gpu.device, phase, site);
+    });
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    pass.end_frame();
+
+    let rgba = target.read(&gpu.device);
+    // Sample the top-left interior of the outer card (`(48, 48)` — outside the nested folder panel
+    // at `(120..280, 90..200)`). Before separating `lens_pyramid_pass` from `pyramid`, the nested
+    // folder blur overwrote the top-left texels of the shared pyramid with transparent black.
+    let tl = px_at(&rgba, w, 48, 48);
+    assert!(
+        tl[0] > 140 && tl[1] > 150 && tl[2] > 160 && tl[3] > 200,
+        "outer desktop-lens card top-left must remain bright (not corrupted to black), got {tl:?}"
+    );
+
+    // `release_pyramid()` must also drop `lens_source` so resting/hidden windows do not pin
+    // CopyRing textures alive in VRAM.
+    pass.release_pyramid();
+    assert!(
+        !pass.has_lens_source_for_test(),
+        "OpticalPass::release_pyramid must clear lens_source"
+    );
+}

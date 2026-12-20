@@ -327,7 +327,7 @@ fn build_step_leftovers(
             MacButton::new(s.move_to_quarantine_btn)
                 .key("appmgr-wiz-commit")
                 .role(ButtonRole::ProminentDestructive)
-                .disabled(picked_cnt == 0)
+                .disabled(picked_cnt == 0 || wiz.committing)
                 .default_button(true)
                 .on_press(|st: &mut NanoAppManagerState| st.commit_wizard_quarantine())
                 .build(theme),

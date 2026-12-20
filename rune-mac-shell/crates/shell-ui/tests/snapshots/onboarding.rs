@@ -106,8 +106,45 @@ fn welcome_splash_and_components_settings_three_appearances() {
             &settings_target,
             &mut rt,
         );
+            write_png(
+                &dir.join(format!("settings_{name}.png")),
+                sw,
+                sh,
+                &settings_target.read(&gpu.device),
+            );
+        }
+
+    // 3. Settings sidebar scrolled to reveal localized Chinese groups ("文件管理器" / "截图工具" / "任务管理器" / "全局文件搜索").
+    for (mode, dark, reduced) in [
+        ("light", false, false),
+        ("dark", true, false),
+        ("rt", true, true),
+    ] {
+        let mut st = SettingsState::default();
+        st.data.locale = UiLocale::ZhCn;
+        st.data.dark = dark;
+        st.data.reduce_transparency = reduced;
+        st.page = PAGE_COMPONENTS;
+        st.first_run_setup_locked = false;
+        let mut rt = Runtime::new(
+            st,
+            settings_scene,
+            (sw as f32, sh as f32),
+            Env::new(dark, 1.0),
+        );
+        rt.frame(0.0);
+        // Scroll the sidebar down to expose File Manager / Screenshot Tool / Task Manager / Global File Search.
+        rt.update(|_, tx| tx.scroll_to_instant("settings-sidebar-scroll", 0.0, 420.0));
+        rt.frame(0.05);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &settings_target,
+            &mut rt,
+        );
         write_png(
-            &dir.join(format!("settings_{name}.png")),
+            &dir.join(format!("settings_sidebar_zh_{mode}.png")),
             sw,
             sh,
             &settings_target.read(&gpu.device),

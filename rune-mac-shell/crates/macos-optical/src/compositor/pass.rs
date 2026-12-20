@@ -135,17 +135,22 @@ pub(super) enum PreparedKind {
     },
 }
 
+pub(super) type LensPyramidPlan = ([f32; 4], f32, [i32; 2], [u32; 2]);
+
 pub(crate) struct OpticalPass {
     pub(super) cache: Arc<SharedOpticalCache>,
     pub(super) dummy_tex: wgpu::TextureView,
     pub(super) lens_source: Option<wgpu::TextureView>,
+    pub(super) lens_origin_px: [i32; 2],
+    pub(super) lens_size_px: [u32; 2],
     pub(super) lens_sites: HashSet<u32>,
     pub(super) lens_pyramid: Option<u32>,
     pub(super) lens_blur_ready: bool,
-    pub(super) lens_region: Option<([f32; 4], f32)>,
+    pub(super) lens_region: Option<LensPyramidPlan>,
     pub(super) lens_backdrop_tint: [f32; 4],
     pub(super) dummy_level: wgpu::Buffer,
     pub(super) pyramid: Option<PyramidPass>,
+    pub(super) lens_pyramid_pass: Option<PyramidPass>,
 
     pub(super) slot_uniforms: Option<wgpu::Buffer>,
     pub(super) slot_cap: usize,
@@ -155,7 +160,7 @@ pub(crate) struct OpticalPass {
     pub(super) lg_uniforms: Option<wgpu::Buffer>,
     pub(super) lg_cap: usize,
     pub(super) lg_staging: UniformStaging,
-    pub(super) lg_binds: Vec<(Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
+    pub(super) lg_binds: Vec<(Option<wgpu::TextureView>, bool, u64, wgpu::BindGroup)>,
 
     pub(super) pb_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     pub(super) pb_uniforms: Option<wgpu::Buffer>,
@@ -218,6 +223,8 @@ impl OpticalPass {
             cache,
             dummy_tex,
             lens_source: None,
+            lens_origin_px: [0, 0],
+            lens_size_px: [0, 0],
             lens_sites: HashSet::new(),
             lens_pyramid: None,
             lens_blur_ready: false,
@@ -225,6 +232,7 @@ impl OpticalPass {
             lens_backdrop_tint: [0.0; 4],
             dummy_level,
             pyramid: None,
+            lens_pyramid_pass: None,
             slot_uniforms: None,
             slot_cap: 0,
             slot_staging: UniformStaging::default(),
@@ -269,6 +277,8 @@ impl OpticalPass {
 
     pub(crate) fn clear_frame_refs(&mut self) {
         self.lens_source = None;
+        self.lens_origin_px = [0, 0];
+        self.lens_size_px = [0, 0];
         self.lens_sites.clear();
         self.lens_pyramid = None;
         self.lens_blur_ready = false;
@@ -283,6 +293,9 @@ impl OpticalPass {
         if let Some(p) = &mut self.pyramid {
             p.clear_backdrops();
         }
+        if let Some(p) = &mut self.lens_pyramid_pass {
+            p.clear_backdrops();
+        }
     }
 
     pub(crate) fn note_pyramid_idle(&mut self) {
@@ -291,19 +304,31 @@ impl OpticalPass {
         {
             self.lg_binds.clear();
             self.pb_binds.clear();
+        }
+        if let Some(p) = &mut self.lens_pyramid_pass
+            && p.note_idle_frame()
+        {
+            self.lg_binds.clear();
             self.lens_blur_ready = false;
         }
     }
 
-    /// Releases the blur pyramid's GPU textures (and bind groups that sample them) when the
-    /// window rests or is hidden. The next `prepare_sites` recreates the pyramid on demand.
+    /// Releases the blur pyramid's GPU textures, external `lens_source` view, and bind groups that
+    /// sample them when the window rests or is hidden. The next render re-imports `lens_source`
+    /// and recreates the pyramid on demand.
     pub(crate) fn release_pyramid(&mut self) {
         self.pyramid = None;
+        self.lens_pyramid_pass = None;
+        self.lens_source = None;
+        self.lens_origin_px = [0, 0];
+        self.lens_size_px = [0, 0];
+        self.lens_sites.clear();
         self.lens_blur_ready = false;
         self.lens_region = None;
         self.lens_pyramid = None;
         self.lg_binds.clear();
         self.pb_binds.clear();
+        self.seen_backdrops.clear();
     }
 
     pub(super) fn ensure_buf(
@@ -346,7 +371,12 @@ impl OpticalPass {
                 } else {
                     site.backdrop
                 };
-                let (Some(bd), Some(pyr)) = (source, &mut self.pyramid) else {
+                let pyr_opt = if desktop {
+                    &mut self.lens_pyramid_pass
+                } else {
+                    &mut self.pyramid
+                };
+                let (Some(bd), Some(pyr)) = (source, pyr_opt) else {
                     return;
                 };
                 if !self.seen_backdrops.contains(bd) {
@@ -367,12 +397,19 @@ impl OpticalPass {
                     | PreparedKind::SquircleIcon { .. }
                     | PreparedKind::AnalyticDot { .. } => false,
                 };
-                // The pyramid is scratch storage. A local UI blur between two desktop
-                // lenses overwrites it, so only reuse a still-resident desktop blur.
+                // Desktop lenses own `lens_pyramid_pass` so local in-window blurs (e.g. expanded
+                // folder panels encoded inside nested isolated layers) write into `self.pyramid`
+                // without ever overwriting the outer desktop lens blur.
                 if needs_pyr && !(desktop && self.lens_blur_ready) {
-                    let key = if desktop { self.lens_pyramid.unwrap_or(site.index) } else { site.index };
+                    let key = if desktop {
+                        self.lens_pyramid.unwrap_or(site.index)
+                    } else {
+                        site.index
+                    };
                     pyr.encode_for(device, encoder, bd, key);
-                    self.lens_blur_ready = desktop;
+                    if desktop {
+                        self.lens_blur_ready = true;
+                    }
                 }
             }
             EffectPhase::Draw(rpass) => {
@@ -381,13 +418,59 @@ impl OpticalPass {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_lens_source_for_test(&mut self, view: wgpu::TextureView) {
+        self.lens_source = Some(view);
+        self.lens_origin_px = [0, 0];
+        self.lens_size_px = [0, 0];
+        self.lens_blur_ready = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lens_source_subrect_for_test(
+        &mut self,
+        view: wgpu::TextureView,
+        origin_px: [i32; 2],
+        size_px: [u32; 2],
+    ) {
+        self.lens_source = Some(view);
+        self.lens_origin_px = origin_px;
+        self.lens_size_px = size_px;
+        self.lens_blur_ready = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_lens_source_for_test(&self) -> bool {
+        self.lens_source.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_lens_pyramid_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if let Some(key) = self.lens_pyramid
+            && let (Some(lv), Some(lp)) = (
+                self.lens_source.as_ref(),
+                self.lens_pyramid_pass.as_mut(),
+            )
+        {
+            lp.encode_for(device, encoder, lv, key);
+            self.lens_blur_ready = true;
+        }
+    }
+
     pub(crate) fn end_frame(&mut self) {
         let seen = &self.seen_backdrops;
         self.lg_binds
-            .retain(|(key, _, _)| key.as_ref().is_none_or(|v| seen.contains(v)));
+            .retain(|(key, _, _, _)| key.as_ref().is_none_or(|v| seen.contains(v)));
         self.pb_binds
             .retain(|(key, _, _)| key.as_ref().is_none_or(|v| seen.contains(v)));
         if let Some(p) = &mut self.pyramid {
+            p.retain_backdrops(seen);
+        }
+        if let Some(p) = &mut self.lens_pyramid_pass {
             p.retain_backdrops(seen);
         }
         let seen_icons = &self.seen_icons;

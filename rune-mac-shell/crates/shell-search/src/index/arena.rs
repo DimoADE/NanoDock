@@ -116,6 +116,29 @@ impl StringArena {
     pub fn shrink_to_fit(&mut self) {
         self.bytes.shrink_to_fit();
     }
+
+    /// Reclaims excess capacity while keeping `headroom` bytes of slack to avoid immediate
+    /// doubling on the next incremental insert.
+    pub fn shrink_with_headroom(&mut self, headroom: usize) {
+        if self.bytes.is_empty() {
+            self.bytes.shrink_to_fit();
+            return;
+        }
+        let target = self.bytes.len().saturating_add(headroom);
+        if self.bytes.capacity() > target {
+            self.bytes.shrink_to(target);
+        } else if self.bytes.capacity() < target {
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+    }
+
+    pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes).into_bytes()
+    }
+
+    pub(crate) fn restore_bytes(&mut self, bytes: Vec<u8>) {
+        self.bytes = String::from_utf8(bytes).expect("compacted arena slices must stay valid UTF-8");
+    }
 }
 
 fn clamp_utf8_len(s: &str, max_bytes: usize) -> &str {

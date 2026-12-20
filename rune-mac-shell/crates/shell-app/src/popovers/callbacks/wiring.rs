@@ -103,19 +103,10 @@ pub fn build_popover_callbacks(
                     ControlTile::Media => Stored::Media,
                 })
                 .collect();
-            let mut store = runtime
-                .settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if updated != store.settings().control_tiles {
-                let mut cfg = store.settings().clone();
+            if let Err(error) = runtime.commit_settings_persisted(|cfg| {
                 cfg.control_tiles = updated;
-                let result = store.update(cfg);
-                drop(store);
-                match result {
-                    Ok(()) => runtime.record_self_settings_write(),
-                    Err(error) => eprintln!("[shell-app] control layout save failed: {error}"),
-                }
+            }) {
+                eprintln!("[shell-app] control layout save failed: {error}");
             }
         }
         if let Ok(mut ctrl) = popovers.lock() {

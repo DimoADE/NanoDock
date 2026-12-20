@@ -491,13 +491,11 @@ fn build_result_row(
         })
         .on_secondary_press(
             move |st: &mut NanoSearchState, press: PointerPress, tx: &mut Tx| {
-                st.syntax_popover_open = false;
-                st.selected_index = Some(row_idx);
-                st.context_menu_open = true;
-                st.context_menu_pos = [press.x, press.y];
-                tx.focus(SEARCH_ROOT_KEY, false);
-                if let Some(cb) = &on_select_ctx {
-                    cb(row_idx);
+                if st.open_context_menu_for_row(row_idx, [press.x, press.y]) {
+                    tx.focus(SEARCH_ROOT_KEY, false);
+                    if let Some(cb) = &on_select_ctx {
+                        cb(row_idx);
+                    }
                 }
             },
         )

@@ -321,18 +321,18 @@ impl ShellRuntime {
     }
 
     /// Toggles macOS "Displays have separate Spaces" cross-monitor bottom-edge Dock migration,
-    /// persists to `settings.json`, and schedules multi-monitor reconciliation.
+    /// persists to `settings.json` *before* mutating runtime state, and schedules reconciliation.
     pub fn set_separate_spaces_enabled(&self, enabled: bool) {
-        self.separate_spaces.store(enabled, Ordering::Release);
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_separate_spaces(enabled)
-        {
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.separate_spaces = enabled;
+        }) {
             eprintln!("[shell-app] ShellSettingsStore::set_separate_spaces failed: {err}");
+            return;
         }
-        self.record_self_settings_write();
+        self.separate_spaces.store(enabled, Ordering::Release);
         self.mark_display_dirty();
         self.schedule_multi_monitor_reconcile_immediate();
+        self.refresh_settings_window();
     }
 
     /// Returns the configured [`DockEdge`] screen anchor (`Bottom`, `Left`, or `Right`).
@@ -343,23 +343,24 @@ impl ShellRuntime {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Updates [`DockEdge`], persists to `settings.json`, and triggers display reconciliation.
+    /// Updates [`DockEdge`], persists to `settings.json` *before* mutating runtime state,
+    /// and triggers display reconciliation.
     #[allow(dead_code)]
     pub fn set_dock_position(&self, edge: DockEdge) {
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.dock_position = edge;
+        }) {
+            eprintln!("[shell-app] ShellSettingsStore::set_dock_position failed: {err}");
+            return;
+        }
         *self
             .dock_position
             .write()
             .unwrap_or_else(|e| e.into_inner()) = edge;
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_dock_position(edge)
-        {
-            eprintln!("[shell-app] ShellSettingsStore::set_dock_position failed: {err}");
-        }
         self.apply_dock_layout_preferences_now();
-        self.record_self_settings_write();
         self.mark_display_dirty();
         self.schedule_multi_monitor_reconcile_immediate();
+        self.refresh_settings_window();
     }
 
     /// Schedules a `400 ms` debounced multi-monitor MenuBar / topology reconciliation on the STA UI thread.

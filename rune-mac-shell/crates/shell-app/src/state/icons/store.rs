@@ -2,17 +2,101 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use macos_optical::{MipLevel, linear_to_srgb, srgb_to_linear};
 use rune::Pixels;
-use shell_ui::{MipmapIconHandle, RgbaImage, TrayPixelCache};
+use shell_ui::{
+    MipmapIconHandle, RgbaImage, TrayPixelCache, load_straight_rgba, pad_straight_rgba_to_square,
+};
 use shell_win32::AsyncDockIconLoader;
 
 use super::lru::{
     APPS_LAUNCHER_ICON_CACHE_CAPACITY, LauncherIconLru, SPOTLIGHT_ICON_LRU_CAPACITY,
     SpotlightIconLru,
 };
+
+const LINEAR_TO_SRGB_LUT_LEN: usize = 4096;
+const LINEAR_TO_SRGB_LUT_MAX_IDX: f32 = (LINEAR_TO_SRGB_LUT_LEN - 1) as f32;
+
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
+}
+
+fn linear_to_srgb_lut() -> &'static [u8; LINEAR_TO_SRGB_LUT_LEN] {
+    static LUT: OnceLock<[u8; LINEAR_TO_SRGB_LUT_LEN]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let lin = i as f32 / LINEAR_TO_SRGB_LUT_MAX_IDX;
+            (linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8
+        })
+    })
+}
+
+/// Converts a linear-premultiplied sRGB [`MipLevel`] (`[r_pm_srgb, g_pm_srgb, b_pm_srgb, a]`)
+/// back to straight-alpha sRGB `RGBA8` (`[r_srgb, g_srgb, b_srgb, a]`) in linear light so
+/// semi-transparent edges retain exact color without black or bright fringe halos.
+pub(super) fn mip_level_to_straight_rgba(level: &MipLevel) -> Option<(u32, u32, Vec<u8>)> {
+    let expected = (level.width as usize)
+        .checked_mul(level.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if level.width == 0 || level.height == 0 || expected != Some(level.pixels.len()) {
+        return None;
+    }
+    let s2l = srgb_to_linear_lut();
+    let l2s = linear_to_srgb_lut();
+    let mut out = Vec::with_capacity(level.pixels.len());
+    for &[r, g, b, a] in level.pixels.as_chunks::<4>().0 {
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(&[r, g, b, 255]);
+        } else {
+            let inv_alpha = 255.0 / f32::from(a);
+            let lr = (s2l[usize::from(r)] * inv_alpha).clamp(0.0, 1.0);
+            let lg = (s2l[usize::from(g)] * inv_alpha).clamp(0.0, 1.0);
+            let lb = (s2l[usize::from(b)] * inv_alpha).clamp(0.0, 1.0);
+            let sr = l2s[((lr * LINEAR_TO_SRGB_LUT_MAX_IDX + 0.5) as usize)
+                .min(LINEAR_TO_SRGB_LUT_LEN - 1)];
+            let sg = l2s[((lg * LINEAR_TO_SRGB_LUT_MAX_IDX + 0.5) as usize)
+                .min(LINEAR_TO_SRGB_LUT_LEN - 1)];
+            let sb = l2s[((lb * LINEAR_TO_SRGB_LUT_MAX_IDX + 0.5) as usize)
+                .min(LINEAR_TO_SRGB_LUT_LEN - 1)];
+            out.extend_from_slice(&[sr, sg, sb, a]);
+        }
+    }
+    Some((level.width, level.height, out))
+}
+
+/// Loads straight-alpha sRGB `RGBA8` pixels into a Dock icon's linear-premultiplied
+/// [`MipmapIconHandle`], keeping `pixels` empty when `gpu_icon` succeeds so Dock slots never
+/// retain a duplicate `256x256` (`256 KiB`) software copy alongside the GPU mipmap chain.
+pub(super) fn load_dock_gpu_icon(
+    pixels: &Pixels,
+    gpu_icon: &MipmapIconHandle,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> bool {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if width == 0 || height == 0 || expected != Some(rgba.len()) {
+        return false;
+    }
+    let (sq_w, sq_h, sq_rgba) = pad_straight_rgba_to_square(width, height, rgba);
+    gpu_icon.set_straight_rgba(sq_w, sq_h, &sq_rgba);
+    if gpu_icon.generation() > 0 {
+        if pixels.size() != (0, 0) {
+            pixels.set(0, 0, Vec::new());
+        }
+        true
+    } else {
+        load_straight_rgba(pixels, sq_w, sq_h, sq_rgba)
+    }
+}
 
 /// Backoff schedule between Dock icon re-extraction attempts after a failed resolve.
 pub(super) const DOCK_ICON_RETRY_BACKOFF_MS: [u64; 5] = [1_500, 4_000, 10_000, 30_000, 60_000];
@@ -218,19 +302,123 @@ impl UiIconStore {
             .is_some_and(|slot| slot.load_state == DockIconLoadState::Resolved)
     }
 
-    /// Materialize straight RGBA only for consumers such as notifications and window fans.
+    /// Trims the backing [`AsyncDockIconLoader`]'s in-memory straight-alpha LRU down to at most
+    /// `max_bytes` (no-op when no async loader is attached).
+    pub fn trim_async_loader_mem_lru(&self, max_bytes: usize) {
+        if let Some(loader) = self.async_loader() {
+            loader.trim_mem_lru(max_bytes);
+        }
+    }
+
+    /// Materialize straight RGBA on demand for consumers such as notifications, Stage Manager,
+    /// and window fans directly from the cached GPU mipmap chain (preferring `<= 128x128` mip1
+    /// for `256x256` Dock icons so slots do not retain a duplicate `256x256` `Pixels` copy).
     pub fn dock_fallback_rgba(&self, app_id: &str) -> Option<RgbaImage> {
-        let pixels = {
+        const DOCK_FALLBACK_MAX_SIDE: u32 = 128;
+        let (gpu_icon, pixels) = {
             let icons = self.dock_pixels.lock().unwrap_or_else(|e| e.into_inner());
             let slot = icons.get(app_id).or_else(|| {
-                icons.iter().find(|(key, _)| key.eq_ignore_ascii_case(app_id)).map(|(_, slot)| slot)
+                icons
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(app_id))
+                    .map(|(_, slot)| slot)
             })?;
             if slot.load_state != DockIconLoadState::Resolved {
                 return None;
             }
-            slot.pixels.clone()
+            (slot.gpu_icon.clone(), slot.pixels.clone())
         };
+        if let Some(payload) = gpu_icon.snapshot() {
+            let mip = payload
+                .mips
+                .iter()
+                .find(|m| m.width <= DOCK_FALLBACK_MAX_SIDE && m.height <= DOCK_FALLBACK_MAX_SIDE)
+                .or_else(|| payload.mips.first());
+            if let Some((width, height, rgba)) = mip.and_then(mip_level_to_straight_rgba) {
+                return RgbaImage::new(width, height, rgba);
+            }
+        }
         let (width, height, rgba) = pixels.to_rgba()?;
         RgbaImage::new(width, height, rgba)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_gpu_icon_avoids_duplicate_pixels_and_preserves_alpha_on_fallback_readback() {
+        let pixels = Pixels::new();
+        let gpu_icon = MipmapIconHandle::new();
+
+        // Build a 256x256 icon with opaque white, semi-transparent white, semi-transparent color,
+        // and fully transparent quadrants to verify zero black/white fringe on linear unpremul.
+        let side = 256u32;
+        let mut rgba = vec![0u8; (side * side * 4) as usize];
+        for y in 0..side {
+            for x in 0..side {
+                let px = match (x < 128, y < 128) {
+                    (true, true) => [255, 255, 255, 255],
+                    (false, true) => [255, 255, 255, 128],
+                    (true, false) => [48, 160, 240, 128],
+                    (false, false) => [0, 0, 0, 0],
+                };
+                let off = ((y * side + x) * 4) as usize;
+                rgba[off..off + 4].copy_from_slice(&px);
+            }
+        }
+
+        assert!(load_dock_gpu_icon(&pixels, &gpu_icon, side, side, rgba));
+        assert!(gpu_icon.generation() > 0);
+        assert_eq!(
+            pixels.size(),
+            (0, 0),
+            "Dock slot must not hold a duplicate 256x256 Pixels copy when gpu_icon is populated"
+        );
+        assert!(pixels.to_rgba().is_none());
+
+        let store = UiIconStore::default();
+        store.dock_pixels.lock().unwrap().insert(
+            "demo.app".to_string(),
+            CachedDockIcon {
+                pixels,
+                gpu_icon,
+                has_icon: true,
+                load_state: DockIconLoadState::Resolved,
+                style_hash: 1,
+                source_hash: 1,
+            },
+        );
+
+        let fallback = store
+            .dock_fallback_rgba("DEMO.APP")
+            .expect("dock_fallback_rgba must reconstruct straight RGBA from gpu_icon");
+        assert_eq!((fallback.width, fallback.height), (128, 128));
+
+        let sample = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * fallback.width + x) * 4) as usize;
+            [
+                fallback.rgba[off],
+                fallback.rgba[off + 1],
+                fallback.rgba[off + 2],
+                fallback.rgba[off + 3],
+            ]
+        };
+        assert_eq!(sample(32, 32), [255, 255, 255, 255]);
+        let semi_white = sample(96, 32);
+        assert!(
+            semi_white[0] >= 253 && semi_white[1] >= 253 && semi_white[2] >= 253,
+            "semi-transparent white must not darken: {semi_white:?}"
+        );
+        assert!(semi_white[3].abs_diff(128) <= 2, "alpha mismatch: {semi_white:?}");
+
+        let semi_blue = sample(32, 96);
+        assert!(semi_blue[0].abs_diff(48) <= 3, "R mismatch: {semi_blue:?}");
+        assert!(semi_blue[1].abs_diff(160) <= 3, "G mismatch: {semi_blue:?}");
+        assert!(semi_blue[2].abs_diff(240) <= 3, "B mismatch: {semi_blue:?}");
+        assert!(semi_blue[3].abs_diff(128) <= 2, "A mismatch: {semi_blue:?}");
+
+        assert_eq!(sample(96, 96), [0, 0, 0, 0]);
     }
 }

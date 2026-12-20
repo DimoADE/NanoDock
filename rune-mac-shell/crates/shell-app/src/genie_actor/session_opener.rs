@@ -133,7 +133,7 @@ impl ActorRuntimeState {
                 }
                 if let Some(mut old) = self.active_sessions.remove(&hwnd) {
                     if let Some(comp) = self.compositor.as_mut() {
-                        comp.close_slot(hwnd);
+                        comp.with_shared_context(|c| c.close_slot(hwnd));
                     }
                     if let ActiveSessionState::Unhide(ref mut u) = old.state {
                         u.cleanup_handles();
@@ -224,22 +224,24 @@ impl ActorRuntimeState {
             .compositor
             .as_mut()
             .expect("compositor ensured before launch_reversible_slot")
-            .open_slot_with_effect(
-                hwnd,
-                GenieSlotOpenParams {
-                    initial_bgra: &snapshot.bgra,
-                    tex_w: snapshot.width,
-                    tex_h: snapshot.height,
-                    initial_live_texture: None,
-                    win: win_rect,
-                    icon: parsed.icon_rect,
-                    look,
-                    initial_u: start_u,
-                    reduce_motion: false,
-                    insert_after_hwnd: parsed.dock_hwnd,
-                },
-                super::preferences::SCALE_EFFECT.load(std::sync::atomic::Ordering::Relaxed),
-            );
+            .with_shared_context(|comp| {
+                comp.open_slot_with_effect(
+                    hwnd,
+                    GenieSlotOpenParams {
+                        initial_bgra: &snapshot.bgra,
+                        tex_w: snapshot.width,
+                        tex_h: snapshot.height,
+                        initial_live_texture: None,
+                        win: win_rect,
+                        icon: parsed.icon_rect,
+                        look,
+                        initial_u: start_u,
+                        reduce_motion: false,
+                        insert_after_hwnd: parsed.dock_hwnd,
+                    },
+                    super::preferences::SCALE_EFFECT.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            });
         if let Err(err) = open_res {
             eprintln!("[shell-app] GpuGenieCompositor::open_slot failed for 0x{hwnd:X}: {err}");
             if let Some(tok) = cloak_token {
@@ -499,22 +501,24 @@ impl ActorRuntimeState {
             return;
         };
 
-        if let Err(err) = comp.open_slot_with_effect(
-            focus_hwnd,
-            GenieSlotOpenParams {
-                initial_bgra: &snapshot.bgra,
-                tex_w: snapshot.width,
-                tex_h: snapshot.height,
-                initial_live_texture: None,
-                win: win_rect,
-                icon: icon_rect,
-                look,
-                initial_u: 1.0,
-                reduce_motion: false,
-                insert_after_hwnd: dock_hwnd,
-            },
-            super::preferences::SCALE_EFFECT.load(std::sync::atomic::Ordering::Relaxed),
-        ) {
+        if let Err(err) = comp.with_shared_context(|c| {
+            c.open_slot_with_effect(
+                focus_hwnd,
+                GenieSlotOpenParams {
+                    initial_bgra: &snapshot.bgra,
+                    tex_w: snapshot.width,
+                    tex_h: snapshot.height,
+                    initial_live_texture: None,
+                    win: win_rect,
+                    icon: icon_rect,
+                    look,
+                    initial_u: 1.0,
+                    reduce_motion: false,
+                    insert_after_hwnd: dock_hwnd,
+                },
+                super::preferences::SCALE_EFFECT.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }) {
             eprintln!(
                 "[shell-app] GpuGenieCompositor::open_slot (unhide) failed for 0x{focus_hwnd:X}: {err}"
             );

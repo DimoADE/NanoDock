@@ -24,12 +24,43 @@ const fn build_table() -> [u32; 256] {
 
 static CRC32_TABLE: [u32; 256] = build_table();
 
+/// Streaming IEEE 802.3 CRC32 hasher for chunked snapshot I/O without full-file buffering.
+#[derive(Debug, Clone)]
+pub struct Crc32Hasher {
+    crc: u32,
+}
+
+impl Default for Crc32Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Crc32Hasher {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { crc: 0xFFFF_FFFF }
+    }
+
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut crc = self.crc;
+        for &b in bytes {
+            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+            crc = CRC32_TABLE[idx] ^ (crc >> 8);
+        }
+        self.crc = crc;
+    }
+
+    #[inline]
+    pub const fn finalize(self) -> u32 {
+        !self.crc
+    }
+}
+
 /// Computes the standard IEEE 802.3 CRC32 checksum over `bytes`.
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        let idx = ((crc ^ b as u32) & 0xFF) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
-    }
-    !crc
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
 }

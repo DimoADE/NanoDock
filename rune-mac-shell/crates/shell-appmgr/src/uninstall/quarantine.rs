@@ -41,6 +41,10 @@ pub fn default_quarantine_root() -> PathBuf {
 }
 
 /// Quarantines leftover files, directories, shortcuts, and registry keys into `root`.
+///
+/// Persists the manifest before moving the first item and updates it incrementally after every
+/// confirmed move or registry deletion so an interrupted or partially failing run always remains
+/// discoverable and restorable from `list_quarantine_batches_in` / `restore_quarantine_batch_in`.
 pub fn quarantine_items_in(
     root: &Path,
     app_id: &str,
@@ -57,10 +61,27 @@ pub fn quarantine_items_in(
     let files_dir = batch_dir.join("files");
     std::fs::create_dir_all(&files_dir)?;
 
-    let mut records = Vec::new();
-    let mut reg_paths = Vec::new();
-    let mut file_count = 0usize;
-    let mut total_size_bytes = 0u64;
+    let mut batch = QuarantineBatch {
+        id: batch_id,
+        app_id: app_id.to_owned(),
+        app_name: app_name.to_owned(),
+        created_unix_secs: now_unix_secs,
+        retention_days: retention_days.max(1),
+        total_size_bytes: 0,
+        file_count: 0,
+        registry_key_count: 0,
+        reg_backup_file: None,
+        items: Vec::new(),
+    };
+
+    // Persist the initial manifest before touching any target so an unwritable quarantine root
+    // aborts cleanly with zero moved files.
+    if let Err(err) = write_manifest_atomic(&batch_dir, &batch) {
+        let _ = std::fs::remove_dir_all(&batch_dir);
+        return Err(err);
+    }
+
+    let mut reg_items: Vec<&LeftoverItem> = Vec::new();
 
     for (idx, item) in actionable.iter().enumerate() {
         match item.kind {
@@ -81,21 +102,72 @@ pub fn quarantine_items_in(
                 );
                 let rel_path = format!("files/{idx:03}_{leaf}");
                 let dest = batch_dir.join(&rel_path);
-                move_path_cross_volume(src, &dest)?;
-                file_count += 1;
-                total_size_bytes = total_size_bytes.saturating_add(size);
-                records.push(QuarantineItemRecord {
+                if let Err(err) = move_path_cross_volume(src, &dest) {
+                    if batch.items.is_empty() {
+                        let _ = std::fs::remove_dir_all(&batch_dir);
+                    }
+                    return Err(err);
+                }
+                let record = QuarantineItemRecord {
                     id: item.id.clone(),
                     kind: item.kind,
                     original_path: item.path.clone(),
                     stored_relative_path: rel_path,
                     size_bytes: size,
                     reason: item.reason.clone(),
-                });
+                };
+                batch.file_count += 1;
+                batch.total_size_bytes = batch.total_size_bytes.saturating_add(size);
+                batch.items.push(record);
+                if let Err(err) = write_manifest_atomic(&batch_dir, &batch) {
+                    // Roll back the just-moved item so on-disk state matches the persisted manifest.
+                    if move_path_cross_volume(&dest, src).is_ok() {
+                        batch.items.pop();
+                        batch.file_count = batch.file_count.saturating_sub(1);
+                        batch.total_size_bytes = batch.total_size_bytes.saturating_sub(size);
+                    }
+                    if batch.items.is_empty() {
+                        let _ = std::fs::remove_dir_all(&batch_dir);
+                    }
+                    return Err(err);
+                }
             }
             LeftoverKind::RegistryKey => {
-                reg_paths.push(item.path.clone());
-                records.push(QuarantineItemRecord {
+                reg_items.push(item);
+            }
+            LeftoverKind::ScheduledTask => {}
+        }
+    }
+
+    if !reg_items.is_empty() {
+        let reg_paths: Vec<String> = reg_items.iter().map(|i| i.path.clone()).collect();
+        let reg_dest = batch_dir.join(REG_BACKUP_FILE_NAME);
+        let exported = match export_registry_keys_to_reg_file(&reg_paths, &reg_dest) {
+            Ok(count) => count,
+            Err(err) => {
+                if batch.items.is_empty() {
+                    let _ = std::fs::remove_dir_all(&batch_dir);
+                }
+                return Err(err);
+            }
+        };
+        if exported > 0 && reg_dest.is_file() {
+            batch.reg_backup_file = Some(REG_BACKUP_FILE_NAME.to_owned());
+            if let Err(err) = write_manifest_atomic(&batch_dir, &batch) {
+                if batch.items.is_empty() {
+                    let _ = std::fs::remove_dir_all(&batch_dir);
+                }
+                return Err(err);
+            }
+            for item in reg_items {
+                if let Err(err) = delete_registry_key_safely(&item.path) {
+                    if batch.items.is_empty() && batch.registry_key_count == 0 {
+                        let _ = std::fs::remove_dir_all(&batch_dir);
+                    }
+                    return Err(err);
+                }
+                batch.registry_key_count += 1;
+                batch.items.push(QuarantineItemRecord {
                     id: item.id.clone(),
                     kind: item.kind,
                     original_path: item.path.clone(),
@@ -103,37 +175,10 @@ pub fn quarantine_items_in(
                     size_bytes: 0,
                     reason: item.reason.clone(),
                 });
-            }
-            LeftoverKind::ScheduledTask => {}
-        }
-    }
-
-    let mut registry_key_count = 0usize;
-    let mut reg_backup_file = None;
-    if !reg_paths.is_empty() {
-        let reg_dest = batch_dir.join(REG_BACKUP_FILE_NAME);
-        let exported = export_registry_keys_to_reg_file(&reg_paths, &reg_dest)?;
-        if exported > 0 {
-            reg_backup_file = Some(REG_BACKUP_FILE_NAME.to_owned());
-            for reg_path in &reg_paths {
-                delete_registry_key_safely(reg_path)?;
-                registry_key_count += 1;
+                write_manifest_atomic(&batch_dir, &batch)?;
             }
         }
     }
-
-    let batch = QuarantineBatch {
-        id: batch_id,
-        app_id: app_id.to_owned(),
-        app_name: app_name.to_owned(),
-        created_unix_secs: now_unix_secs,
-        retention_days: retention_days.max(1),
-        total_size_bytes,
-        file_count,
-        registry_key_count,
-        reg_backup_file,
-        items: records,
-    };
 
     write_manifest_atomic(&batch_dir, &batch)?;
     Ok(batch)
@@ -150,9 +195,8 @@ pub fn list_quarantine_batches_in(root: &Path) -> Vec<QuarantineBatch> {
         if !path.is_dir() {
             continue;
         }
-        let manifest_path = path.join(MANIFEST_FILE_NAME);
-        if let Ok(raw) = std::fs::read_to_string(&manifest_path)
-            && let Ok(batch) = serde_json::from_str::<QuarantineBatch>(&raw)
+        if let Some(batch) = read_batch_manifest_with_recovery(&path)
+            && (!batch.items.is_empty() || batch.reg_backup_file.is_some())
         {
             batches.push(batch);
         }
@@ -165,6 +209,23 @@ pub fn list_quarantine_batches_in(root: &Path) -> Vec<QuarantineBatch> {
     batches
 }
 
+fn read_batch_manifest_with_recovery(batch_dir: &Path) -> Option<QuarantineBatch> {
+    let manifest_path = batch_dir.join(MANIFEST_FILE_NAME);
+    if let Ok(raw) = std::fs::read_to_string(&manifest_path)
+        && let Ok(batch) = serde_json::from_str::<QuarantineBatch>(&raw)
+    {
+        return Some(batch);
+    }
+    let staging_path = batch_dir.join("manifest.json.staging");
+    if let Ok(raw) = std::fs::read_to_string(&staging_path)
+        && let Ok(batch) = serde_json::from_str::<QuarantineBatch>(&raw)
+    {
+        let _ = std::fs::rename(&staging_path, &manifest_path);
+        return Some(batch);
+    }
+    None
+}
+
 /// Restores all quarantined files/directories and registry backups from `batch_id` inside `root`.
 /// Removes the quarantine batch directory once restoration succeeds cleanly.
 pub fn restore_quarantine_batch_in(root: &Path, batch_id: &str) -> AppMgrResult<RestoreResult> {
@@ -175,9 +236,8 @@ pub fn restore_quarantine_batch_in(root: &Path, batch_id: &str) -> AppMgrResult<
             "quarantine batch '{batch_id}' does not exist"
         )));
     }
-    let manifest_raw = std::fs::read_to_string(batch_dir.join(MANIFEST_FILE_NAME))?;
-    let batch: QuarantineBatch = serde_json::from_str(&manifest_raw)
-        .map_err(|e| AppMgrError::InvalidInput(format!("corrupt quarantine manifest: {e}")))?;
+    let batch = read_batch_manifest_with_recovery(&batch_dir)
+        .ok_or_else(|| AppMgrError::InvalidInput(format!("corrupt or missing quarantine manifest in '{batch_id}'")))?;
 
     let mut restored_files = 0usize;
     let mut restored_registry_keys = 0usize;
@@ -271,7 +331,10 @@ pub fn empty_quarantine_in(root: &Path) -> AppMgrResult<usize> {
             continue;
         };
         let path = entry.path();
-        if path.is_dir() && path.join(MANIFEST_FILE_NAME).is_file() {
+        if path.is_dir()
+            && (path.join(MANIFEST_FILE_NAME).is_file()
+                || path.join("manifest.json.staging").is_file())
+        {
             std::fs::remove_dir_all(&path)?;
             purged += 1;
         }
@@ -370,24 +433,73 @@ fn write_manifest_atomic(batch_dir: &Path, batch: &QuarantineBatch) -> AppMgrRes
     let staging = batch_dir.join("manifest.json.staging");
     let final_path = batch_dir.join(MANIFEST_FILE_NAME);
     std::fs::write(&staging, json)?;
-    std::fs::rename(&staging, &final_path)?;
+    if let Err(err) = std::fs::rename(&staging, &final_path) {
+        // On Windows, `fs::rename` fails with AlreadyExists when updating an existing manifest.
+        let backup = batch_dir.join("manifest.json.prev");
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&backup);
+            std::fs::rename(&final_path, &backup)?;
+            match std::fs::rename(&staging, &final_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                }
+                Err(rename_err) => {
+                    let _ = std::fs::rename(&backup, &final_path);
+                    let _ = std::fs::remove_file(&staging);
+                    return Err(rename_err.into());
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&staging);
+            return Err(err.into());
+        }
+    }
     Ok(())
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        return true;
+    }
+    #[cfg(not(windows))]
+    if err.raw_os_error() == Some(18) {
+        return true;
+    }
+    false
 }
 
 fn move_path_cross_volume(src: &Path, dest: &Path) -> AppMgrResult<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if std::fs::rename(src, dest).is_ok() {
-        return Ok(());
+    match std::fs::rename(src, dest) {
+        Ok(()) => return Ok(()),
+        Err(err) if !is_cross_device_error(&err) => return Err(err.into()),
+        Err(_) => {}
     }
     let meta = std::fs::symlink_metadata(src)?;
     if meta.is_dir() {
-        copy_dir_recursive(src, dest)?;
-        std::fs::remove_dir_all(src)?;
+        if let Err(err) = copy_dir_recursive(src, dest) {
+            let _ = std::fs::remove_dir_all(dest);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::remove_dir_all(src) {
+            let _ = std::fs::remove_dir_all(dest);
+            return Err(err.into());
+        }
     } else {
-        std::fs::copy(src, dest)?;
-        std::fs::remove_file(src)?;
+        if let Err(err) = std::fs::copy(src, dest) {
+            let _ = std::fs::remove_file(dest);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::remove_file(src) {
+            let _ = std::fs::remove_file(dest);
+            return Err(err.into());
+        }
     }
     Ok(())
 }

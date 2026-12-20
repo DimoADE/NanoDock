@@ -484,11 +484,12 @@ fn start_menu_three_view_modes_and_unified_local_search_render_cleanly() {
         ("dark", true, false),
         ("rt", false, true),
     ] {
-        for (mode_tag, mode, query, expand_group) in [
-            ("grouped", StartMenuViewMode::Grouped, "", false),
-            ("grouped_expanded", StartMenuViewMode::Grouped, "", true),
-            ("list", StartMenuViewMode::List, "", false),
-            ("search", StartMenuViewMode::Grid, "微信", false),
+        for (mode_tag, mode, query, expand_group, expand_grid_folder) in [
+            ("grid_folder", StartMenuViewMode::Grid, "", false, true),
+            ("grouped", StartMenuViewMode::Grouped, "", false, false),
+            ("grouped_expanded", StartMenuViewMode::Grouped, "", true, false),
+            ("list", StartMenuViewMode::List, "", false, false),
+            ("search", StartMenuViewMode::Grid, "微信", false, false),
         ] {
             let mut snap_st = AppsLauncherState::new(AppsLauncherCallbacks {
                 on_start_search_sync: Some(Arc::new(|_| {
@@ -535,7 +536,7 @@ fn start_menu_three_view_modes_and_unified_local_search_render_cleanly() {
             snap_st.locale = UiLocale::ZhCn;
             snap_st.dark = dark;
             snap_st.set_reduce_transparency(rt_flag);
-            snap_st.set_all_apps(vec![
+            let snap_apps = vec![
                 AppsLauncherItem::new("app:vscode", "Visual Studio Code", AppsLauncherCategory::Developer),
                 AppsLauncherItem::new("app:cursor", "Cursor", AppsLauncherCategory::Developer),
                 AppsLauncherItem::new("app:wechat", "微信", AppsLauncherCategory::Social),
@@ -546,8 +547,30 @@ fn start_menu_three_view_modes_and_unified_local_search_render_cleanly() {
                 AppsLauncherItem::new("app:regedit", "注册表编辑器", AppsLauncherCategory::System),
                 AppsLauncherItem::new("app:devmgmt", "设备管理器", AppsLauncherCategory::System),
                 AppsLauncherItem::new("app:services", "服务", AppsLauncherCategory::System),
-            ]);
+            ];
+            snap_st.set_all_apps(snap_apps);
             snap_st.set_view_mode(mode);
+            if expand_grid_folder {
+                use crate::apps_launcher_classic::Tile;
+                snap_st.set_floating_layout(
+                    vec![
+                        Tile::Folder {
+                            name: "系统工具".into(),
+                            members: vec![
+                                "app:control".into(),
+                                "app:regedit".into(),
+                                "app:devmgmt".into(),
+                                "app:services".into(),
+                            ],
+                        },
+                        Tile::App("app:vscode".into()),
+                        Tile::App("app:chrome".into()),
+                        Tile::App("app:wechat".into()),
+                    ],
+                    None,
+                );
+                snap_st.open_floating_folder(0, [-120.0, -40.0]);
+            }
             if expand_group {
                 snap_st.open_category_group(AppsLauncherCategory::System, [-120.0, 20.0]);
             }
@@ -579,4 +602,166 @@ fn start_menu_three_view_modes_and_unified_local_search_render_cleanly() {
             enc.write_header().expect("hdr").write_image_data(&rgba).expect("data");
         }
     }
+}
+
+#[test]
+fn start_menu_grid_and_grouped_folders_expand_inside_all_apps_with_centered_title_and_blank_shrink() {
+    use crate::apps_launcher_classic::{Tile, launcher_poll};
+    use crate::UiLocale;
+
+    let apps = sample_catalog();
+    let tiles = vec![
+        Tile::Folder {
+            name: "系统工具".into(),
+            members: vec!["app-00".into(), "app-01".into(), "app-02".into()],
+        },
+        Tile::App("app-03".into()),
+        Tile::App("app-04".into()),
+        Tile::App("app-05".into()),
+    ];
+
+    let mut st = AppsLauncherState {
+        locale: UiLocale::ZhCn,
+        ..Default::default()
+    };
+    st.set_reduce_motion(false);
+    st.set_all_apps(apps);
+    st.set_floating_layout(tiles, None);
+    st.snap_open_settled();
+
+    let win_sz = st.window_size_dip();
+    let mut rt = rune::Runtime::new(st, apps_launcher_view, win_sz, rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let (vp_rect, _) = rt
+        .presented("apps-launcher-grid-viewport")
+        .expect("All Apps grid viewport");
+    let (search_rect, _) = rt
+        .presented("apps-launcher-search-bar")
+        .expect("search bar");
+
+    // 1. Click custom folder tile in Grid mode -> zooms open strictly inside "All Apps" viewport.
+    let (fx, fy) = rt.find("flt-folder-app-00-0").expect("floating folder tile");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.floating_folder, Some(0));
+    assert!(
+        rt.state.group_folder_origin_offset[0].hypot(rt.state.group_folder_origin_offset[1]) > 20.0,
+        "folder should animate from its off-center tile origin"
+    );
+
+    let step_poll = |rt: &mut rune::Runtime<AppsLauncherState>, t: &mut f64| {
+        for _ in 0..90 {
+            *t += 1.0 / 60.0;
+            let now = *t;
+            rt.update(|st, tx| {
+                launcher_poll(st, now, tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    };
+
+    let mut t = 0.0;
+    step_poll(&mut rt, &mut t);
+    assert_eq!(
+        rt.state.group_grid_live_opacity.get(),
+        0.0,
+        "other apps must disappear while folder is expanded"
+    );
+    let (panel_rect, _) = rt
+        .presented("flt-folder-panel")
+        .expect("expanded floating folder panel");
+    // Folder stays strictly inside the "All Apps" viewport and never covers the search bar.
+    assert!(
+        panel_rect[1] >= vp_rect[1] - 1.0
+            && panel_rect[1] + panel_rect[3] <= vp_rect[1] + vp_rect[3] + 1.0,
+        "expanded folder panel {panel_rect:?} must fit inside All Apps viewport {vp_rect:?}"
+    );
+    assert!(
+        panel_rect[1] > search_rect[1] + search_rect[3],
+        "expanded folder panel must not cover search bar"
+    );
+
+    // Folder title input is horizontally centered inside the panel.
+    let (title_rect, _) = rt
+        .presented("flt-folder-name")
+        .expect("floating folder title input");
+    let panel_cx = panel_rect[0] + panel_rect[2] * 0.5;
+    let title_cx = title_rect[0] + title_rect[2] * 0.5;
+    assert!(
+        (panel_cx - title_cx).abs() < 1.5,
+        "folder title must be centered in panel (panel_cx={panel_cx}, title_cx={title_cx})"
+    );
+
+    // Clicking title input focuses editing and does NOT close the folder.
+    rt.pointer_down(title_cx, title_rect[1] + title_rect[3] * 0.5);
+    rt.pointer_up(title_cx, title_rect[1] + title_rect[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.floating_folder, Some(0));
+
+    // Clicking blank space inside "All Apps" outside the panel shrinks the folder smoothly back.
+    let blank_x = vp_rect[0] + 6.0;
+    let blank_y = vp_rect[1] + vp_rect[3] * 0.5;
+    assert!(blank_x < panel_rect[0]);
+    rt.pointer_down(blank_x, blank_y);
+    rt.pointer_up(blank_x, blank_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.floating_folder, None);
+    assert_eq!(rt.state.closing_floating_folder, Some(0));
+    step_poll(&mut rt, &mut t);
+    assert_eq!(rt.state.closing_floating_folder, None);
+    assert!(
+        (rt.state.group_grid_live_opacity.get() - 1.0).abs() < 1e-3,
+        "other apps must reappear after folder shrinks back"
+    );
+
+    // Re-open folder and verify clicking blank space INSIDE the panel (empty slot) also shrinks it.
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    step_poll(&mut rt, &mut t);
+    assert_eq!(rt.state.floating_folder, Some(0));
+    let (panel_rect2, _) = rt.presented("flt-folder-panel").expect("reopened panel");
+    // Empty 4th column slot inside the 3-item folder panel.
+    let empty_slot_x = panel_rect2[0] + panel_rect2[2] - 28.0;
+    let empty_slot_y = panel_rect2[1] + panel_rect2[3] - 28.0;
+    rt.pointer_down(empty_slot_x, empty_slot_y);
+    rt.pointer_up(empty_slot_x, empty_slot_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.floating_folder,
+        None,
+        "clicking empty space inside folder panel must shrink/close the folder"
+    );
+    step_poll(&mut rt, &mut t);
+
+    // 2. Switch to Grouped view -> expanding a category stays inside "All Apps" viewport too.
+    rt.update(|s, _| s.set_view_mode(StartMenuViewMode::Grouped));
+    rt.frame(1.0 / 60.0);
+    let (gvp_rect, _) = rt
+        .presented("start-menu-grouped-viewport")
+        .expect("grouped viewport");
+    let (cfx, cfy) = rt
+        .find("start-cat-folder-system")
+        .expect("system category folder");
+    rt.pointer_down(cfx, cfy);
+    rt.pointer_up(cfx, cfy);
+    rt.frame(0.0);
+    step_poll(&mut rt, &mut t);
+    assert_eq!(rt.state.group_grid_live_opacity.get(), 0.0);
+    let (gpanel_rect, _) = rt
+        .presented("start-group-folder-panel")
+        .expect("expanded category panel");
+    assert!(
+        gpanel_rect[1] >= gvp_rect[1] - 1.0
+            && gpanel_rect[1] + gpanel_rect[3] <= gvp_rect[1] + gvp_rect[3] + 1.0,
+        "expanded category folder {gpanel_rect:?} must fit inside grouped All Apps viewport {gvp_rect:?}"
+    );
+    rt.pointer_down(gvp_rect[0] + 6.0, gvp_rect[1] + gvp_rect[3] * 0.5);
+    rt.pointer_up(gvp_rect[0] + 6.0, gvp_rect[1] + gvp_rect[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.expanded_category_group, None);
+    step_poll(&mut rt, &mut t);
+    assert!((rt.state.group_grid_live_opacity.get() - 1.0).abs() < 1e-3);
 }

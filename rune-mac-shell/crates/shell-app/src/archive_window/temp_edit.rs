@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use shell_archive::Codepage;
@@ -18,6 +18,10 @@ const INITIAL_WRITE_GRACE_MS: u64 = 600;
 static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct ActiveEditSession {
+    archive_path: PathBuf,
+    entry_path: String,
+    archive_len: u64,
+    archive_modified_nanos: Option<u128>,
     session_dir: PathBuf,
     _watcher: Option<RecommendedWatcher>,
 }
@@ -46,6 +50,8 @@ impl TempEditManager {
         headless: bool,
         on_modified: Arc<dyn Fn(TempEditBannerState) + Send + Sync>,
     ) -> Result<PathBuf, String> {
+        let (archive_len, archive_modified_nanos) =
+            read_archive_identity(archive_path).map_err(|e| format!("stat archive: {e}"))?;
         let bytes = read_entry_bytes(archive_path, entry_path, codepage, password, MAX_TEMP_EDIT_BYTES)
             .map_err(|e| e.to_string())?;
         let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -60,6 +66,13 @@ impl TempEditManager {
         let sanitized_name = sanitize_temp_leaf(file_name);
         let temp_file = session_dir.join(&sanitized_name);
         fs::write(&temp_file, &bytes).map_err(|e| format!("write temp edit file: {e}"))?;
+
+        let archive_path_owned = archive_path.to_path_buf();
+        let archive_path_str = archive_path.to_string_lossy().into_owned();
+        let archive_name = archive_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| archive_path_str.clone());
 
         let watcher = if headless {
             None
@@ -88,6 +101,8 @@ impl TempEditManager {
                     *slot = Some(Instant::now());
                 }
                 on_modified(TempEditBannerState {
+                    archive_path: archive_path_str.clone(),
+                    archive_name: archive_name.clone(),
                     file_name: watched_name.clone(),
                     entry_path: entry_owned.clone(),
                     temp_path: watched_path.to_string_lossy().into_owned(),
@@ -104,11 +119,64 @@ impl TempEditManager {
         self.sessions.insert(
             temp_file.clone(),
             ActiveEditSession {
+                archive_path: archive_path_owned,
+                entry_path: entry_path.to_owned(),
+                archive_len,
+                archive_modified_nanos,
                 session_dir,
                 _watcher: watcher,
             },
         );
         Ok(temp_file)
+    }
+
+    /// Validates that `temp_path` belongs to an active edit session bound to `expected_archive`
+    /// and `expected_entry`, and verifies that the original archive file has not been deleted or
+    /// replaced on disk since the edit session started.
+    pub fn validate_session_for_writeback(
+        &self,
+        expected_archive: &Path,
+        expected_entry: &str,
+        temp_path: &Path,
+    ) -> Result<PathBuf, String> {
+        let session = self
+            .sessions
+            .get(temp_path)
+            .ok_or_else(|| "temporary edit session is no longer active".to_owned())?;
+        if !paths_equal_ci(&session.archive_path, expected_archive) {
+            return Err("write-back target archive does not match original edit session".to_owned());
+        }
+        if session.entry_path != expected_entry {
+            return Err("write-back entry path does not match original edit session".to_owned());
+        }
+        if !temp_path.is_file() {
+            return Err("temporary edited file no longer exists".to_owned());
+        }
+        let (cur_len, cur_mod) = read_archive_identity(&session.archive_path)
+            .map_err(|e| format!("original archive is unavailable: {e}"))?;
+        if cur_len != session.archive_len || cur_mod != session.archive_modified_nanos {
+            return Err("original archive was modified or replaced on disk".to_owned());
+        }
+        Ok(session.archive_path.clone())
+    }
+
+    /// Cleans up all temporary edit sessions bound to `archive_path` (e.g., when closing its tab).
+    pub fn cleanup_sessions_for_archive(&mut self, archive_path: &Path) {
+        let keys: Vec<PathBuf> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| paths_equal_ci(&s.archive_path, archive_path))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            self.cleanup_session(&key);
+        }
+    }
+
+    /// Returns `true` when `temp_path` is currently tracked as an active edit session.
+    #[cfg(test)]
+    pub fn has_session(&self, temp_path: &Path) -> bool {
+        self.sessions.contains_key(temp_path)
     }
 
     /// Cleans up a single temporary edit session directory and stops its watcher.
@@ -136,6 +204,20 @@ impl Drop for TempEditManager {
 
 fn temp_root_dir() -> PathBuf {
     std::env::temp_dir().join("NanoArchive")
+}
+
+fn read_archive_identity(path: &Path) -> std::io::Result<(u64, Option<u128>)> {
+    let meta = fs::metadata(path)?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Ok((meta.len(), modified_nanos))
+}
+
+fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 fn sanitize_temp_leaf(name: &str) -> String {

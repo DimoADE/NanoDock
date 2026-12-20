@@ -47,7 +47,9 @@ pub fn build_entry_table(
     };
 
     let mut table_col = col().key("archive-entry-table").w_full().grow(1.0).min_h(0.0).fill(colors.content_bg);
-    if let Some(banner) = &state.temp_edit_banner {
+    if let Some(banner) = &state.temp_edit_banner
+        && banner.archive_path.eq_ignore_ascii_case(&tab.archive_path)
+    {
         table_col = table_col.child(build_temp_edit_banner(banner, s, theme, colors));
     }
     if let Some(missing) = &tab.missing_volume {
@@ -75,21 +77,35 @@ pub fn build_entry_table(
 }
 
 fn build_temp_edit_banner(banner: &TempEditBannerState, s: &ArchiveStrings, theme: &MacTheme, colors: &FilesColors) -> El {
-    let (ep, tp, ig) = (banner.entry_path.clone(), banner.temp_path.clone(), banner.entry_path.clone());
+    let (ap, ep, tp, ig) = (
+        banner.archive_path.clone(),
+        banner.entry_path.clone(),
+        banner.temp_path.clone(),
+        banner.temp_path.clone(),
+    );
+    let target_label = if banner.archive_name.is_empty() {
+        banner.file_name.clone()
+    } else {
+        format!("{} ({})", banner.file_name, banner.archive_name)
+    };
     row()
         .key("archive-temp-edit-banner").w_full().px(12.0).py(7.0).gap(8.0).center_y()
         .fill(theme.accent_color().alpha(if theme.dark { 0.18 } else { 0.10 }))
         .border_sides([0.0, 0.0, theme.hairline_dip(), 0.0], colors.hairline)
         .child(icon(&MacIcon::INFO_CIRCLE, 14.0).color(theme.accent_color()).a11y_hidden())
         .child(
-            text(format!("{} · {}", s.temp_edit_banner, banner.file_name))
+            text(format!("{} · {target_label}", s.temp_edit_banner))
                 .font(TextStyle::new(12.0, 540.0)).color(theme.palette().label_primary).truncate().grow(1.0).shrink(),
         )
         .child(
             MacButton::new(s.update_to_archive).key("archive-temp-edit-update").role(ButtonRole::Prominent)
                 .on_press(move |st: &mut NanoArchiveState| {
                     st.temp_edit_banner = None;
-                    st.emit(ArchiveAction::TempEditUpdate { entry_path: ep.clone(), temp_path: tp.clone() });
+                    st.emit(ArchiveAction::TempEditUpdate {
+                        archive_path: ap.clone(),
+                        entry_path: ep.clone(),
+                        temp_path: tp.clone(),
+                    });
                 }).build(theme),
         )
         .child(

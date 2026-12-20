@@ -149,6 +149,10 @@ pub struct SearchResponse {
     pub elapsed_us: u64,
     pub truncated: bool,
     pub needs_hydration: bool,
+    /// True when the query exceeded `req.timeout_ms` before finishing (distinct from zero hits).
+    pub timed_out: bool,
+    /// True when superseded by a newer query generation before finishing.
+    pub cancelled: bool,
 }
 
 /// Per-volume status telemetry reported in [`IndexStatusSnapshot`].

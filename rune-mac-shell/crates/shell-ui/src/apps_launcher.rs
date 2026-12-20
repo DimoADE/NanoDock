@@ -158,15 +158,8 @@ fn wrap_launcher_root(card: El, margin: f32) -> El {
                         state.close_category_group();
                         tx.wake_after(std::time::Duration::ZERO);
                     } else if state.floating_folder.is_some() {
-                        if let Some(fi) = state.floating_folder {
-                            let name = state.floating_folder_title.text.clone();
-                            state.apply_floating_edit(crate::apps_launcher_classic::Edit::Rename {
-                                folder: fi,
-                                name,
-                            });
-                        }
-                        state.floating_folder = None;
-                        state.query.focused = true;
+                        state.close_floating_folder();
+                        tx.wake_after(std::time::Duration::ZERO);
                     } else if state.editing {
                         state.editing = false;
                     } else if let Some(cb) = &state.callbacks.on_dismiss {
@@ -297,11 +290,16 @@ pub fn apps_launcher_view(s: &AppsLauncherState, cx: &mut Cx<AppsLauncherState>)
             StartMenuViewMode::List => start_views::build_list_view(s, &ctx),
             StartMenuViewMode::Grid => {
                 if use_editable_grid {
-                    el().key("apps-launcher-grid-viewport")
+                    let mut vp = el()
+                        .key("apps-launcher-grid-viewport")
                         .w_full()
                         .grow(1.0)
                         .min_h(0.0)
-                        .child(floating_grid::build_floating_editable_grid(s, &ctx))
+                        .child(floating_grid::build_floating_editable_grid(s, &ctx));
+                    if let Some(folder_overlay) = floating_grid::build_floating_folder_overlay(s, &ctx) {
+                        vp = vp.child(folder_overlay);
+                    }
+                    vp
                 } else {
                     let scroll_viewport = build_grid_scroll_viewport(s, &visible, &ctx);
                     let scrollbar_track = build_scrollbar_track(s);
@@ -322,7 +320,7 @@ pub fn apps_launcher_view(s: &AppsLauncherState, cx: &mut Cx<AppsLauncherState>)
     }
     inner = inner.child(footer::build_start_menu_footer(s, &ctx));
 
-    // 5. Wrap card content + optional folder modal, toolbar `⋮` menu, power menu, context menu, and rename dialog.
+    // 5. Wrap card content + optional toolbar `⋮` menu, power menu, context menu, and rename dialog.
     let mut clipped_content = el()
         .key("apps-launcher-card-clip")
         .w_full()
@@ -331,12 +329,6 @@ pub fn apps_launcher_view(s: &AppsLauncherState, cx: &mut Cx<AppsLauncherState>)
         .clip_rounded(APPS_LAUNCHER_CORNER_RADIUS_DIP)
         .child(inner);
 
-    if let Some(folder_overlay) = floating_grid::build_floating_folder_overlay(s, &ctx) {
-        clipped_content = clipped_content.child(folder_overlay);
-    }
-    if let Some(group_overlay) = start_views::build_grouped_folder_overlay(s, &ctx) {
-        clipped_content = clipped_content.child(group_overlay);
-    }
     if s.toolbar_menu_open {
         let anchor_y = if s.search_bottom {
             APPS_LAUNCHER_HEIGHT_DIP

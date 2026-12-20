@@ -293,6 +293,7 @@ impl ShellRuntime {
             widget_gallery: Default::default(),
             add_apps_dialog: Default::default(),
             onboarding_window: Default::default(),
+            update_prompt_window: Default::default(),
             settings_window: Default::default(),
             monitor_window: Default::default(),
             monitor_service_ctrl: Default::default(),
@@ -300,15 +301,9 @@ impl ShellRuntime {
             monitor_prefs_sync_cb: Default::default(),
             monitor_open_sync_cb: Default::default(),
             monitor_shutdown_cb: Default::default(),
-            search_window: Default::default(),
-            search_engine: Default::default(),
-            search_ready_cb: Default::default(),
-            open_search_cb: Default::default(),
-            search_prefs_sync_cb: Default::default(),
-            search_appearance_sync_cb: Default::default(),
-            search_accelerate_files: Arc::new(AtomicBool::new(
+            search_session: super::types::SearchSessionState::new(
                 cfg.preferences.search.enabled && cfg.preferences.search.accelerate_nanofiles_search,
-            )),
+            ),
             shortcut_reload_cb: Default::default(),
             shortcut_statuses_cb: Default::default(),
             shortcut_recording_cb: Default::default(),
@@ -640,19 +635,23 @@ impl ShellRuntime {
         self.locale().is_chinese()
     }
 
-    /// Atomically updates the active [`UiLocale`], persists to `settings.json` (in live mode),
-    /// updates `SpotlightIndexer`, and pushes the new locale to `MenuBar`, `Dock`, and `Popover`.
+    /// Atomically updates the active [`UiLocale`], persists to `settings.json` (in live mode)
+    /// *before* updating runtime state, updates `SpotlightIndexer`, and pushes the new locale to
+    /// `MenuBar`, `Dock`, and `Popover`.
     pub fn set_locale(&self, locale: UiLocale) {
+        let commit = match self.commit_settings(|cfg| {
+            cfg.language = locale.code().to_string();
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                eprintln!("[shell-app] ShellSettingsStore::set_language failed: {err}");
+                return;
+            }
+        };
+
         self.core_flags
             .locale_code
             .store(locale.to_u8(), Ordering::Release);
-
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_language(locale.code())
-        {
-            eprintln!("[shell-app] ShellSettingsStore::set_language failed: {err}");
-        }
 
         let sys_locale = ui_to_system_locale(locale);
         if let Some(ref idx) = self.spotlight_indexer {
@@ -695,19 +694,23 @@ impl ShellRuntime {
         self.sync_menubar_network_icon();
         self.wake_all_menubar_surfaces();
         self.wake_dock_surface();
+        if commit.changed {
+            self.refresh_settings_window();
+        }
     }
 
-    /// Toggles Smart Auto-Hide mode on/off, persists to `ShellSettingsStore`, and returns the new state.
+    /// Toggles Smart Auto-Hide mode on/off, persists to `ShellSettingsStore` *before* mutating
+    /// runtime state, and returns the resulting active state.
     pub fn toggle_dock_auto_hide(&self) -> bool {
-        let next = !self.dock_auto_hide_enabled.load(Ordering::Acquire);
-        self.dock_auto_hide_enabled.store(next, Ordering::Release);
-
-        if !self.is_headless
-            && let Ok(mut store) = self.settings_store.lock()
-            && let Err(err) = store.set_dock_auto_hide(next)
-        {
+        let current = self.dock_auto_hide_enabled.load(Ordering::Acquire);
+        let next = !current;
+        if let Err(err) = self.commit_settings(|cfg| {
+            cfg.dock_auto_hide = next;
+        }) {
             eprintln!("[shell-app] ShellSettingsStore::set_dock_auto_hide failed: {err}");
+            return current;
         }
+        self.dock_auto_hide_enabled.store(next, Ordering::Release);
 
         if !next && !self.dock_dodge_active.load(Ordering::Acquire) {
             self.dock_currently_hidden.store(false, Ordering::Release);
@@ -724,6 +727,7 @@ impl ShellRuntime {
                 }
             });
         }
+        self.refresh_settings_window();
         next
     }
 

@@ -4,7 +4,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::model::UndoRecord;
+use crate::model::{OverwrittenBackup, UndoRecord};
+
+use super::transfer::{capture_file_identity, restore_backup_best_effort};
 
 const DEFAULT_MAX_HISTORY: usize = 100;
 
@@ -35,9 +37,12 @@ impl UndoStack {
 
     /// Pushes a newly executed reversible record and clears the redo history.
     pub fn push(&mut self, record: UndoRecord) {
-        self.redo_items.clear();
+        for discarded in self.redo_items.drain(..) {
+            cleanup_record_backups(&discarded);
+        }
         if self.undo_items.len() >= self.max_history {
-            self.undo_items.remove(0);
+            let evicted = self.undo_items.remove(0);
+            cleanup_record_backups(&evicted);
         }
         self.undo_items.push(record);
     }
@@ -63,8 +68,12 @@ impl UndoStack {
     }
 
     pub fn clear(&mut self) {
-        self.undo_items.clear();
-        self.redo_items.clear();
+        for rec in self.undo_items.drain(..) {
+            cleanup_record_backups(&rec);
+        }
+        for rec in self.redo_items.drain(..) {
+            cleanup_record_backups(&rec);
+        }
     }
 
     /// Undoes the most recent operation and moves it to the redo stack.
@@ -76,8 +85,15 @@ impl UndoStack {
             self.undo_items.push(record);
             return Err(err);
         }
-        if !matches!(record, UndoRecord::Copy { .. }) {
+        let supports_redo = match &record {
+            UndoRecord::Copy { .. } => false,
+            UndoRecord::Move { overwritten, .. } => overwritten.is_empty(),
+            _ => true,
+        };
+        if supports_redo {
             self.redo_items.push(record.clone());
+        } else {
+            cleanup_record_backups(&record);
         }
         Ok(Some(record))
     }
@@ -93,6 +109,28 @@ impl UndoStack {
         }
         self.undo_items.push(record.clone());
         Ok(Some(record))
+    }
+}
+
+impl Drop for UndoStack {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn cleanup_record_backups(record: &UndoRecord) {
+    let backups: &[OverwrittenBackup] = match record {
+        UndoRecord::Copy { overwritten, .. } | UndoRecord::Move { overwritten, .. } => overwritten,
+        _ => return,
+    };
+    for entry in backups {
+        if let Ok(meta) = fs::symlink_metadata(&entry.backup) {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&entry.backup);
+            } else {
+                let _ = fs::remove_file(&entry.backup);
+            }
+        }
     }
 }
 
@@ -115,26 +153,72 @@ fn execute_undo(record: &UndoRecord) -> io::Result<()> {
             }
             fs::remove_file(path)
         }
-        UndoRecord::Move { pairs } => {
+        UndoRecord::Move { pairs, overwritten } => {
             for (from, to) in pairs.iter().rev() {
                 if let Some(parent) = from.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::rename(to, from)?;
+                restore_backup_best_effort(to, from)?;
+            }
+            for entry in overwritten.iter().rev() {
+                if !entry.target.exists() && entry.backup.exists() {
+                    if let Some(parent) = entry.target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    restore_backup_best_effort(&entry.backup, &entry.target)?;
+                }
             }
             Ok(())
         }
-        UndoRecord::Copy { created } => {
-            for path in created.iter().rev() {
-                if !path.exists() {
+        UndoRecord::Copy {
+            created,
+            created_files,
+            created_dirs,
+            overwritten,
+        } => {
+            if created_files.is_empty() && created_dirs.is_empty() && overwritten.is_empty() {
+                // Legacy fallback: never recursively remove non-empty directories.
+                for path in created.iter().rev() {
+                    if !path.exists() {
+                        continue;
+                    }
+                    let meta = fs::symlink_metadata(path)?;
+                    if meta.is_dir() {
+                        ignore_dir_not_empty(fs::remove_dir(path))?;
+                    } else {
+                        fs::remove_file(path)?;
+                    }
+                }
+                return Ok(());
+            }
+
+            // 1. Remove only newly created files whose current identity still matches our copy.
+            for file in created_files.iter().rev() {
+                let Ok(meta) = fs::symlink_metadata(&file.path) else {
+                    continue;
+                };
+                if meta.is_dir() {
                     continue;
                 }
-                let meta = fs::symlink_metadata(path)?;
-                if meta.is_dir() {
-                    fs::remove_dir_all(path)?;
-                } else {
-                    fs::remove_file(path)?;
+                if let Ok((len, modified_nanos)) = capture_file_identity(&file.path)
+                    && len == file.len
+                    && modified_nanos == file.modified_nanos
+                {
+                    fs::remove_file(&file.path)?;
                 }
+            }
+
+            // 2. Restore overwritten targets from backups when unmodified since the copy.
+            for entry in overwritten.iter().rev() {
+                restore_overwritten_copy_target(entry)?;
+            }
+
+            // 3. Remove newly created directories only when empty (preserving user-added files).
+            for dir in created_dirs.iter().rev() {
+                if !dir.exists() {
+                    continue;
+                }
+                ignore_dir_not_empty(fs::remove_dir(dir))?;
             }
             Ok(())
         }
@@ -147,6 +231,57 @@ fn execute_undo(record: &UndoRecord) -> io::Result<()> {
             two_phase_rename(&reversed)
         }
     }
+}
+
+fn restore_overwritten_copy_target(entry: &OverwrittenBackup) -> io::Result<()> {
+    if !entry.backup.exists() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(&entry.target) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = entry.target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            restore_backup_best_effort(&entry.backup, &entry.target)
+        }
+        Err(err) => Err(err),
+        Ok(meta) if meta.is_dir() => {
+            // Only replace the directory if it is now empty after removing newly copied files.
+            match fs::remove_dir(&entry.target) {
+                Ok(()) => restore_backup_best_effort(&entry.backup, &entry.target),
+                Err(err) if is_dir_not_empty(&err) => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+        Ok(_) => {
+            let (cur_len, cur_mod) = capture_file_identity(&entry.target)?;
+            if cur_len != entry.replaced_len || cur_mod != entry.replaced_modified_nanos {
+                // Target was modified after the copy; keep the user's newer edits.
+                return Ok(());
+            }
+            fs::remove_file(&entry.target)?;
+            restore_backup_best_effort(&entry.backup, &entry.target)
+        }
+    }
+}
+
+fn ignore_dir_not_empty(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound || is_dir_not_empty(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_dir_not_empty(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::DirectoryNotEmpty {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(145) {
+        return true;
+    }
+    false
 }
 
 fn execute_redo(record: &UndoRecord) -> io::Result<()> {
@@ -163,7 +298,7 @@ fn execute_redo(record: &UndoRecord) -> io::Result<()> {
                 .open(path)?;
             Ok(())
         }
-        UndoRecord::Move { pairs } => {
+        UndoRecord::Move { pairs, .. } => {
             for (from, to) in pairs {
                 if let Some(parent) = to.parent() {
                     fs::create_dir_all(parent)?;
