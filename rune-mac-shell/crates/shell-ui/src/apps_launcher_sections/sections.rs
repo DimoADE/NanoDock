@@ -192,8 +192,9 @@ pub(super) fn build_search_bar(s: &AppsLauncherState, ctx: &LauncherThemeCtx) ->
         row()
             .key("apps-launcher-search-bar")
             .w_full()
-            .h(36.0)
-            .radius(18.0),
+            .h(APPS_LAUNCHER_SEARCH_HEIGHT_DIP)
+            .radius(APPS_LAUNCHER_INNER_RADIUS_DIP)
+            .continuous_corners(),
         s,
         ctx.scale,
         crate::apps_launcher_classic::LaunchpadGlassRole::SearchBar,
@@ -201,7 +202,7 @@ pub(super) fn build_search_bar(s: &AppsLauncherState, ctx: &LauncherThemeCtx) ->
     .center_y()
     .gap(8.0)
     .pl(14.0)
-    .pr(6.0)
+    .pr(7.0)
     .child(icon(&MacIcon::SEARCH, 16.0).color(ctx.secondary))
     .child(search_input);
 
@@ -228,16 +229,11 @@ pub(super) fn build_search_bar(s: &AppsLauncherState, ctx: &LauncherThemeCtx) ->
         );
     }
 
-    capsule = capsule.child(super::menus::build_dots_menu_button(
+    capsule.child(super::menus::build_dots_menu_button(
         ctx.dark,
         s.toolbar_menu_open,
         s.locale,
-    ));
-
-    el().w_full()
-        .h(APPS_LAUNCHER_SEARCH_HEIGHT_DIP)
-        .center()
-        .child(capsule)
+    ))
 }
 
 pub(super) fn build_category_chips_row(s: &AppsLauncherState, ctx: &LauncherThemeCtx) -> El {

@@ -379,6 +379,7 @@ impl FilesWindowController {
 
     pub(super) fn reset_navigation_ui(state: &mut NanoFilesState) {
         state.dismiss_popups();
+        state.inline_rename_path = None;
         state.quick_look.visible = false;
         state.search_active = false;
         state.search_query.clear();

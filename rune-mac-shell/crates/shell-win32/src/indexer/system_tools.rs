@@ -348,6 +348,134 @@ fn is_system_dir_exe(path: &Path) -> bool {
         || low.contains(r"\package cache\")
 }
 
+fn is_generic_install_root(dir: &Path) -> bool {
+    let norm = normalize_path_key(dir);
+    let trimmed = norm.trim_end_matches('\\');
+    if trimmed.len() <= 3 {
+        return true;
+    }
+    let Some(leaf) = dir.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let leaf_low = leaf.to_ascii_lowercase();
+    matches!(
+        leaf_low.as_str(),
+        "program files"
+            | "program files (x86)"
+            | "common files"
+            | "windows"
+            | "system32"
+            | "syswow64"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "programs"
+            | "users"
+            | "desktop"
+    )
+}
+
+fn find_primary_gui_exe_in_install_dir(
+    dir: &Path,
+    display_name: &str,
+    max_depth: usize,
+    is_gui_exe: &impl Fn(&Path) -> bool,
+    is_helper_name: &impl Fn(&str) -> bool,
+) -> Option<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let dir_low = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let name_tokens: Vec<String> = display_name
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| t.len() >= 2)
+        .collect();
+
+    let mut subdirs = Vec::new();
+    let mut best: Option<(u8, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let cp = entry.path();
+        if cp.is_dir() {
+            if max_depth > 0 {
+                subdirs.push(cp);
+            }
+            continue;
+        }
+        if !cp.is_file() {
+            continue;
+        }
+        let Some(fname) = cp.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let fname_low = fname.to_ascii_lowercase();
+        if !fname_low.ends_with(".exe") || is_helper_name(&fname_low) || is_system_dir_exe(&cp) {
+            continue;
+        }
+        if !is_gui_exe(&cp) {
+            continue;
+        }
+        let stem_low = cp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let score = if !dir_low.is_empty() && stem_low == dir_low {
+            3
+        } else if name_tokens.contains(&stem_low) {
+            2
+        } else if name_tokens.iter().any(|tok| stem_low.contains(tok)) {
+            1
+        } else {
+            0
+        };
+        if score == 3 {
+            return Some(cp);
+        }
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, cp));
+        }
+    }
+    if let Some((_, path)) = best {
+        return Some(path);
+    }
+    for sub in subdirs {
+        let sub_low = sub
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            sub_low.as_str(),
+            "locales" | "resources" | "cache" | "logs" | "crashpad" | "temp" | "tmp" | "docs"
+        ) {
+            continue;
+        }
+        if let Some(found) = find_primary_gui_exe_in_install_dir(
+            &sub,
+            display_name,
+            max_depth - 1,
+            is_gui_exe,
+            is_helper_name,
+        ) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn is_uninstall_update_release(key: &Key) -> bool {
+    let Some(rel) = read_reg_string(key, "ReleaseType") else {
+        return false;
+    };
+    let low = rel.to_ascii_lowercase();
+    low.contains("update") || low.contains("hotfix") || low.contains("service pack")
+}
+
 /// Scans `App Paths` and `Uninstall` registry keys for installed Windows GUI apps that did not
 /// create a Start Menu or Desktop shortcut, strictly filtered to verified PE-GUI `.exe` targets
 /// and deduplicated against `existing_keys` / `existing_titles`.
@@ -411,14 +539,14 @@ pub(super) fn collect_registry_gui_apps(
         });
     };
 
-    // 1. Uninstall keys (have accurate `DisplayName` + `DisplayIcon` exe path).
+    // 1. Uninstall keys (have accurate `DisplayName` + `DisplayIcon` exe path or `InstallLocation`).
     let uninstall_roots: [(&Key, &str); 3] = [
         (CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
         (LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
         (LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
     ];
     for (hive, subkey) in uninstall_roots {
-        enumerate_uninstall_root(hive, subkey, &mut try_push);
+        enumerate_uninstall_root(hive, subkey, &is_gui_exe, &is_helper_name, &mut try_push);
     }
 
     // 2. App Paths keys (registered executable aliases without Start Menu shortcuts).
@@ -436,6 +564,8 @@ pub(super) fn collect_registry_gui_apps(
 fn enumerate_uninstall_root(
     hive: &Key,
     subkey: &str,
+    is_gui_exe: &impl Fn(&Path) -> bool,
+    is_helper_name: &impl Fn(&str) -> bool,
     on_app: &mut impl FnMut(String, PathBuf),
 ) {
     let Ok(root_key) = hive.open(subkey) else {
@@ -450,12 +580,29 @@ fn enumerate_uninstall_root(
         };
         let is_sys_component = child_key.get_u32("SystemComponent").ok() == Some(1);
         let is_parent = read_reg_string(&child_key, "ParentKeyName").is_some();
-        if !is_sys_component
-            && !is_parent
-            && let Some(display_name) = read_reg_string(&child_key, "DisplayName")
-            && let Some(icon_raw) = read_reg_string(&child_key, "DisplayIcon")
-            && let Some(exe_path) = extract_exe_from_reg_value(&icon_raw)
-        {
+        if is_sys_component || is_parent || is_uninstall_update_release(&child_key) {
+            continue;
+        }
+        let Some(display_name) = read_reg_string(&child_key, "DisplayName") else {
+            continue;
+        };
+        let icon_exe = read_reg_string(&child_key, "DisplayIcon")
+            .and_then(|raw| extract_exe_from_reg_value(&raw))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !is_helper_name(&n.to_ascii_lowercase()))
+            });
+        let exe_path = icon_exe.or_else(|| {
+            let loc_raw = read_reg_string(&child_key, "InstallLocation")?;
+            let expanded = expand_env_strings(&loc_raw);
+            let dir = PathBuf::from(expanded.trim().trim_matches('"'));
+            if !dir.is_dir() || is_generic_install_root(&dir) {
+                return None;
+            }
+            find_primary_gui_exe_in_install_dir(&dir, &display_name, 1, is_gui_exe, is_helper_name)
+        });
+        if let Some(exe_path) = exe_path {
             on_app(display_name, exe_path);
         }
     }

@@ -173,6 +173,7 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
             let next_style = widgets.surface_style.with_blur_percent(blur);
             widgets.set_surface_style(next_style);
         }
+        rt.sync_shot_appearance();
         let mb_blur = blur.min(100);
         rt.broadcast_to_all_menubars(move |mb| {
             mb.blur_percent = mb_blur;

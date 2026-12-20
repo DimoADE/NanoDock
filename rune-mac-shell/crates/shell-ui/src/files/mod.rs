@@ -27,6 +27,8 @@ mod win_controls;
 #[cfg(test)]
 mod columns_tests;
 #[cfg(test)]
+mod rename_tests;
+#[cfg(test)]
 mod tests;
 
 pub use content_list::list_row_height_dip;

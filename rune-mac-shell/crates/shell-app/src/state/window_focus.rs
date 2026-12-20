@@ -1,12 +1,15 @@
 /// Brings an existing Nano component window to the foreground, restoring it first if minimized.
-/// Uses non-blocking Win32 activation (`restore_window_preserve_others`) so it is safe on UI thread.
+/// Uses non-blocking Win32 activation (`restore_window_preserve_others`) when a live HWND exists
+/// so we never trigger `winit::force_window_active`'s synthetic `VK_LMENU | KEYEVENTF_EXTENDEDKEY`
+/// `SendInput` pulse (which can race with `Win` / `Win+E` keyboard hooks).
 pub(crate) fn present_window_handle<S: 'static>(handle: &rune::AppHandle<S>, hwnd: isize) {
-    if hwnd != 0 {
+    if hwnd != 0 && shell_win32::is_live_window(hwnd) {
         let _ = shell_win32::restore_window_preserve_others(hwnd);
+        handle.show();
+        return;
     }
     handle.open();
     handle.show();
-    handle.focus();
 }
 
 /// Brings a single-instance Nano component window registered under `app_id` to the foreground,

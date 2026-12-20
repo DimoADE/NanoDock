@@ -276,6 +276,50 @@ impl NanoFilesState {
         self.show_transfer_popover = false;
     }
 
+    /// Initializes inline rename for `path`, pre-selecting the filename stem (excluding the final
+    /// extension on regular files, or the full name for folders / dot-files) and clearing transient
+    /// popups or drags so `Escape` and outside clicks behave predictably.
+    pub fn begin_inline_rename(&mut self, path: String, is_dir: bool) {
+        self.dismiss_popups();
+        self.marquee = None;
+        self.marquee_base_ids.clear();
+        self.internal_drag = None;
+        self.tab_drag = None;
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let edit = Self::rename_text_edit(name.clone(), is_dir);
+        self.inline_rename_path = Some(path);
+        self.inline_rename_draft = name;
+        self.inline_rename_edit = edit;
+    }
+
+    /// Cancels an active inline rename without modifying the filesystem.
+    pub fn cancel_inline_rename(&mut self) {
+        if self.inline_rename_path.take().is_some() {
+            self.inline_rename_draft.clear();
+            self.dispatch(FilesAction::CancelInlineRename);
+        }
+    }
+
+    /// Ends an active inline rename (on `Enter` or focus loss / outside click), committing only
+    /// when the trimmed draft is non-empty and differs from the original filename.
+    pub fn finish_inline_rename(&mut self, pane_idx: usize) {
+        let Some(path) = self.inline_rename_path.take() else {
+            return;
+        };
+        let orig = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        let draft = self.inline_rename_edit.text.trim().to_owned();
+        self.inline_rename_draft.clear();
+        if !draft.is_empty() && draft != orig {
+            self.dispatch(FilesAction::CommitInlineRename(pane_idx, path, draft));
+        } else {
+            self.dispatch(FilesAction::CancelInlineRename);
+        }
+    }
+
     /// Computes the effective width in DIPs for Miller column `level_idx`.
     ///
     /// Single-column mode defaults to [`DEFAULT_MILLER_COLUMN_W_DIP`] (`380.0`) so long filenames
@@ -387,5 +431,19 @@ impl NanoFilesState {
             }
             _ => {}
         }
+    }
+
+    /// Creates a [`TextEdit`] pre-selecting the filename stem (excluding the trailing extension
+    /// for regular files, or the full name for directories and leading-dot files like `.gitignore`).
+    pub fn rename_text_edit(name: String, is_dir: bool) -> TextEdit {
+        let sel_end = if is_dir {
+            name.len()
+        } else {
+            name.rfind('.').filter(|&dot| dot > 0).unwrap_or(name.len())
+        };
+        let mut edit = TextEdit::new(name);
+        edit.anchor = 0;
+        edit.focus = sel_end;
+        edit
     }
 }

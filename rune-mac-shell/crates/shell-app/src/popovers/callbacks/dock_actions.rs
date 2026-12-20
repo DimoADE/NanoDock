@@ -295,7 +295,11 @@ fn handle_dock_terminate_action(action_id: &str, runtime: &Arc<ShellRuntime>) {
 }
 
 pub(super) fn dispatch_dock_context_action(action_id: &str, runtime: &Arc<ShellRuntime>) {
-    if action_id == "dock:safe_quit_nanodock" {
+    if action_id == "dock:restart_nanodock" {
+        runtime.request_user_restart();
+        return;
+    }
+    if action_id == "dock:safe_quit_nanodock" || action_id == "dock:quit_nanodock" {
         runtime.request_user_quit();
         return;
     }

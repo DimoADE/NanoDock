@@ -56,6 +56,7 @@ fn push_popover_state_content(
     shadow_margin: f32,
     submenu_side: MenuSubmenuSide,
     active_alt: bool,
+    force_frosted: bool,
 ) {
     let active_locale = runtime.locale();
     let active_rm = runtime.effective_reduce_motion();
@@ -81,6 +82,7 @@ fn push_popover_state_content(
             state.dark = active_dark;
         }
         state.frosted = frosted;
+        state.force_frosted = force_frosted;
         state.glass_tinted = glass_tinted;
         state.blur_percent = blur_percent;
         state.set_motion_config(active_cfg);
@@ -510,6 +512,7 @@ impl PopoverController {
             shadow_margin,
             submenu_side,
             active_alt,
+            source.is_dock_context_menu(),
         );
         sync_menubar_active_trigger(runtime, monitor_ctx, menubar_trigger);
 
@@ -885,8 +888,15 @@ impl PopoverController {
         self.mist = None;
         self.pending_mist_reveal = false;
         runtime.set_center_mist_hwnd(0);
-        let want_liquid =
-            !reduce_transparency && !frosted && self.hwnd != 0 && !self.is_window_fan_open();
+        let force_frosted = self
+            .active_source
+            .as_ref()
+            .is_some_and(ActivePopoverSource::is_dock_context_menu);
+        let effective_frosted = frosted || force_frosted;
+        let want_liquid = !reduce_transparency
+            && !effective_frosted
+            && self.hwnd != 0
+            && !self.is_window_fan_open();
         if want_liquid && let Some(capture) = &mut self.capture {
             capture.sync_with_lens(
                 self.hwnd,

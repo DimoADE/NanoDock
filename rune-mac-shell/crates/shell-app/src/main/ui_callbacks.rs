@@ -628,6 +628,10 @@ fn wire_nanoshot_controller(
     runtime.set_shot_prefs_changed_callback(Arc::new(move |prefs| {
         prefs_ctrl.sync_preferences(prefs);
     }));
+    let appearance_ctrl = Arc::clone(&shot_ctrl);
+    runtime.set_shot_appearance_sync_callback(Arc::new(move || {
+        appearance_ctrl.sync_appearance();
+    }));
     let toast_ctrl = Arc::clone(&shot_ctrl);
     runtime.set_shot_toast_click_callback(Arc::new(move |id| {
         crate::shot_window::handle_nanoshot_toast_click(id, &|| {

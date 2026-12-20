@@ -311,6 +311,11 @@ fn build_single_column(
         .w(column_w)
         .h_full()
         .min_h(0.0)
+        .hit()
+        .no_window_drag()
+        .on_press(move |st: &mut NanoFilesState, _tx: &mut Tx| {
+            st.finish_inline_rename(pane_idx);
+        })
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |pos: ScrollPos| {
             let offset_y = pos.offset[1].max(0.0);
@@ -394,6 +399,7 @@ fn build_column_row(
         drag_is_dir,
     )
         .on_press(move |st: &mut NanoFilesState, tx: &mut Tx| {
+            st.finish_inline_rename(pane_idx);
             st.dismiss_popups();
             st.active_pane = pane_idx;
             if is_dir {
@@ -409,6 +415,10 @@ fn build_column_row(
             }
         })
         .on_double_press(move |st: &mut NanoFilesState, _tx: &mut Tx| {
+            if st.inline_rename_path.as_deref() == Some(open_path.as_str()) {
+                return;
+            }
+            st.finish_inline_rename(pane_idx);
             st.dismiss_popups();
             st.active_pane = pane_idx;
             st.dispatch(FilesAction::OpenEntry(pane_idx, open_path.clone()));
@@ -440,7 +450,15 @@ fn build_column_row(
             colors,
             theme,
         ))
-        .child(
+        .child(if state.inline_rename_path.as_deref() == Some(entry.path.as_str()) {
+            super::content_list::build_inline_rename_input(
+                state,
+                pane_idx,
+                &entry.path,
+                theme,
+                colors,
+            )
+        } else {
             text(&entry.display_name)
                 .font(TextStyle::new(
                     12.0,
@@ -449,8 +467,8 @@ fn build_column_row(
                 .color(fg)
                 .truncate()
                 .grow(1.0)
-                .shrink(),
-        );
+                .shrink()
+        });
 
     if is_dir {
         r = r.child(

@@ -219,9 +219,11 @@ fn wire_runtime_callbacks(
             let Ok(mut ctrl) = host.lock() else { return false };
             let prefer_existing = rt.nano_window_open_behavior()
                 == shell_win32::NanoWindowOpenBehavior::PreferExisting;
-            if ctrl.is_open && path.is_none() && prefer_existing {
+            let live_open =
+                ctrl.is_open && ctrl.hwnd != 0 && shell_win32::is_live_window(ctrl.hwnd);
+            if live_open && path.is_none() && prefer_existing {
                 ctrl.present_window();
-            } else if ctrl.is_open && (path.is_none() || !ctrl.prefs.open_in_new_tab) {
+            } else if live_open && (path.is_none() || !ctrl.prefs.open_in_new_tab) {
                 drop(ctrl);
                 instances::spawn_on_ui(&rt, path);
             } else {

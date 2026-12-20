@@ -192,6 +192,7 @@ impl ShellRuntime {
         if let Some(cb) = std::sync::OnceLock::get(&self.surface_style_sync_cb) {
             cb(dock_surface_style);
         }
+        self.sync_shot_appearance();
         if let Some(cb) = self
             .core_callbacks
             .overlay_backdrop_sync_cb
@@ -332,10 +333,11 @@ impl ShellRuntime {
             self.wake_dock_surface();
             self.wake_all_menubar_surfaces();
         }
-        if previous.is_none_or(|old| old.dock_allow_screenshots != norm.dock_allow_screenshots)
-            && let Some(sync) = std::sync::OnceLock::get(&self.dock_screenshot_sync)
-        {
-            sync(norm.dock_allow_screenshots);
+        if previous.is_none_or(|old| old.dock_allow_screenshots != norm.dock_allow_screenshots) {
+            if let Some(sync) = std::sync::OnceLock::get(&self.dock_screenshot_sync) {
+                sync(norm.dock_allow_screenshots);
+            }
+            self.sync_shot_appearance();
         }
         if !norm.dock_progress {
             *self.dock_progress_sample.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();

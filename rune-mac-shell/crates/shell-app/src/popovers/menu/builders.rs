@@ -146,6 +146,10 @@ pub fn build_dock_app_menu_content(
     let is_nanodock_self = is_nanodock_shell_entry(&entry);
     if is_nanodock_self {
         items.push(PopoverMenuItem::action(
+            "dock:restart_nanodock",
+            s.menu_restart_nanodock,
+        ));
+        items.push(PopoverMenuItem::action(
             "dock:safe_quit_nanodock",
             s.menu_safe_quit_nanodock,
         ));

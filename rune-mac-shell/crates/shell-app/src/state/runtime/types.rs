@@ -504,6 +504,7 @@ pub struct ShellRuntime {
     pub shot_trigger_cb: OnceLock<Arc<dyn Fn(ShotTriggerAction) + Send + Sync>>,
     pub shot_prefs_changed_cb:
         OnceLock<Arc<dyn Fn(shell_win32::NanoShotPreferences) + Send + Sync>>,
+    pub shot_appearance_sync_cb: OnceLock<SurfaceWakeFn>,
     pub shot_toast_click_cb: OnceLock<Arc<dyn Fn(u32) -> bool + Send + Sync>>,
     pub radial_backdrop_sync_cb: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
     pub surface_style_sync_cb:

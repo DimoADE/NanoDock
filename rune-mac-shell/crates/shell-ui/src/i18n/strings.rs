@@ -201,6 +201,8 @@ pub struct I18nStrings {
     pub menu_show_main_window: &'static str,
     pub menu_new_window: &'static str,
     pub menu_safe_quit_nanodock: &'static str,
+    pub menu_restart_nanodock: &'static str,
+    pub menu_quit_nanodock: &'static str,
     pub menu_hide: &'static str,
     pub menu_show: &'static str,
     pub menu_hide_others: &'static str,
