@@ -3,7 +3,7 @@
 //! third-party folder/reveal launches and Win+E fallbacks never flash native Explorer on screen.
 //! Every rejected, bypassed, virtual-namespace, or Shift-held path drops the RAII pre-cloak guard
 //! immediately, restoring Explorer untouched.
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
@@ -26,7 +27,7 @@ use super::service::{self, FLAGS, FOLDERS, REVEAL, SHIFT, WIN_E};
 static BYPASS: Mutex<Vec<(Instant, PathBuf)>> = Mutex::new(Vec::new());
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 static IN_FLIGHT_COUNT: AtomicUsize = AtomicUsize::new(0);
-static IN_FLIGHT_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+static IN_FLIGHT_HWNDS: OnceLock<Mutex<HashMap<isize, bool>>> = OnceLock::new();
 
 pub(super) const REDIRECT_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(12);
@@ -35,28 +36,90 @@ const SELECT_WAIT_DELAY: Duration = Duration::from_millis(150);
 const REVEAL_ONLY_NO_SELECTION_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_CONCURRENT_WORKERS: usize = 12;
 
-fn in_flight_slot() -> &'static Mutex<HashSet<isize>> {
-    IN_FLIGHT_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+fn in_flight_slot() -> &'static Mutex<HashMap<isize, bool>> {
+    IN_FLIGHT_HWNDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Lock-free fast check returning `true` while `hwnd` is a newly created Explorer `CabinetWClass`
+/// currently being inspected or handed off to NanoFiles (so Stage Manager never adopts or switches
+/// to the transient Explorer frame).
+#[inline]
+pub fn is_explorer_handoff_in_flight(hwnd: isize) -> bool {
+    if hwnd == 0 || IN_FLIGHT_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    in_flight_slot()
+        .try_lock()
+        .is_ok_and(|map| map.contains_key(&hwnd))
 }
 
 struct InFlightGuard(isize);
 
 impl InFlightGuard {
-    fn try_claim(raw: isize) -> Option<Self> {
-        let mut set = in_flight_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if !set.insert(raw) {
+    fn try_claim(raw: isize, pre_cloaked: bool) -> Option<Self> {
+        let mut map = in_flight_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&raw) {
             return None;
         }
-        IN_FLIGHT_COUNT.store(set.len(), Ordering::Release);
+        map.insert(raw, pre_cloaked);
+        IN_FLIGHT_COUNT.store(map.len(), Ordering::Release);
         Some(Self(raw))
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let mut set = in_flight_slot().lock().unwrap_or_else(|e| e.into_inner());
-        set.remove(&self.0);
-        IN_FLIGHT_COUNT.store(set.len(), Ordering::Release);
+        let mut map = in_flight_slot().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.0);
+        IN_FLIGHT_COUNT.store(map.len(), Ordering::Release);
+    }
+}
+
+fn apply_empty_window_region(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let rgn = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    if rgn.is_invalid() {
+        return false;
+    }
+    // SAFETY: On non-zero return Windows assumes ownership of `rgn`; on zero return we free it.
+    let applied = unsafe { SetWindowRgn(hwnd, Some(rgn), true) } != 0;
+    if !applied {
+        unsafe {
+            let _ = DeleteObject(rgn.into());
+        }
+    }
+    applied
+}
+
+fn clear_window_region(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        unsafe {
+            let _ = SetWindowRgn(hwnd, None, true);
+        }
+    }
+}
+
+pub(super) fn emergency_restore_in_flight() {
+    if IN_FLIGHT_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let snapshot: Vec<isize> = in_flight_slot()
+        .try_lock()
+        .map(|map| map.keys().copied().collect())
+        .unwrap_or_default();
+    for raw in snapshot {
+        clear_window_region(raw);
+        let _ = set_dwm_transitions_disabled(raw, false);
     }
 }
 
@@ -90,22 +153,33 @@ struct PreCloakGuard {
     raw: isize,
     layered: Option<crate::LayeredRestoreToken>,
     dwm_transitions_disabled: bool,
+    empty_rgn_applied: bool,
 }
 
 impl PreCloakGuard {
     fn engage(raw: isize) -> Self {
+        if let Ok(mut map) = in_flight_slot().try_lock()
+            && let Some(flag) = map.get_mut(&raw)
+        {
+            *flag = true;
+        }
         let dwm_transitions_disabled = set_dwm_transitions_disabled(raw, true);
         let layered = crate::genie_guards::try_cloak_via_layered_zero_alpha(raw);
+        let empty_rgn_applied = apply_empty_window_region(raw);
         Self {
             raw,
             layered,
             dwm_transitions_disabled,
+            empty_rgn_applied,
         }
     }
 }
 
 impl Drop for PreCloakGuard {
     fn drop(&mut self) {
+        if self.empty_rgn_applied {
+            clear_window_region(self.raw);
+        }
         self.layered.take();
         if self.dwm_transitions_disabled {
             let _ = set_dwm_transitions_disabled(self.raw, false);
@@ -390,7 +464,9 @@ pub(crate) fn on_created(hwnd: HWND, pid: u32) {
     if crate::raii::is_window_uipi_elevated(raw) || !is_explorer_process(pid) {
         return;
     }
-    let Some(in_flight) = InFlightGuard::try_claim(raw) else {
+    let should_pre_cloak = (flags & (FOLDERS | REVEAL) != 0)
+        || (flags & WIN_E != 0 && service::has_recent_win_e_press());
+    let Some(in_flight) = InFlightGuard::try_claim(raw, should_pre_cloak) else {
         return;
     };
     if WORKERS
@@ -408,11 +484,9 @@ pub(crate) fn on_created(hwnd: HWND, pid: u32) {
         }
     }
     let guard = Worker;
-    // Engage zero-alpha pre-cloak *synchronously* on EVENT_OBJECT_CREATE before Explorer calls
-    // ShowWindow, eliminating the visible native-Explorer flash on third-party folder/reveal
-    // launches and any Win+E fallback.
-    let should_pre_cloak = (flags & (FOLDERS | REVEAL) != 0)
-        || (flags & WIN_E != 0 && service::has_recent_win_e_press());
+    // Engage zero-alpha + empty-region pre-cloak *synchronously* on EVENT_OBJECT_CREATE before
+    // Explorer calls ShowWindow, eliminating the visible Win11 WinUI 3 Explorer flash on
+    // third-party folder/reveal launches and any Win+E fallback.
     let pre_cloak = should_pre_cloak.then(|| PreCloakGuard::engage(raw));
     let created = Instant::now();
     // On spawn failure the moved closure (along with pre_cloak, in_flight, and guard) drops immediately.
@@ -433,12 +507,13 @@ pub(crate) fn on_shown(hwnd: HWND, _pid: u32) {
         return;
     }
     let raw = hwnd.0 as isize;
-    let tracked = in_flight_slot()
+    let pre_cloaked = in_flight_slot()
         .try_lock()
-        .is_ok_and(|set| set.contains(&raw));
-    if tracked {
+        .is_ok_and(|map| map.get(&raw).copied().unwrap_or(false));
+    if pre_cloaked {
         let _ = set_dwm_transitions_disabled(raw, true);
         crate::genie_guards::reassert_layered_zero_alpha(raw);
+        let _ = apply_empty_window_region(raw);
     }
 }
 
@@ -466,5 +541,21 @@ mod tests {
         ] {
             assert!(!service::valid_folder(std::path::Path::new(invalid)));
         }
+    }
+
+    #[test]
+    fn in_flight_guard_tracks_and_releases_explorer_handoff_state() {
+        let synthetic_hwnd = 0x7711_2233_isize;
+        assert!(!is_explorer_handoff_in_flight(0));
+        assert!(!is_explorer_handoff_in_flight(synthetic_hwnd));
+        let guard = InFlightGuard::try_claim(synthetic_hwnd, true)
+            .expect("first claim must succeed");
+        assert!(is_explorer_handoff_in_flight(synthetic_hwnd));
+        assert!(
+            InFlightGuard::try_claim(synthetic_hwnd, true).is_none(),
+            "duplicate claim on the same in-flight HWND must be rejected"
+        );
+        drop(guard);
+        assert!(!is_explorer_handoff_in_flight(synthetic_hwnd));
     }
 }

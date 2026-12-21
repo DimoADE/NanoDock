@@ -87,6 +87,7 @@ pub enum BusEvent {
     OverlayRdpPillClick { monitor: String },
     IconTextureReady { app_key: String, rgba_mip0_128: Vec<u8> },
     DisplayTopologyChanged,
+    ActiveWindowGeometryChanged,
     HotkeyToggleStageManager,
     ConfigUpdated(StageManagerConfig),
     DockAppClick { monitor: String, app_key: String, alt_held: bool },

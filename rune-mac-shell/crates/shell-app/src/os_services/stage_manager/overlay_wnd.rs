@@ -235,6 +235,9 @@ impl StageSidebarWindow {
         }
 
         let was_visible = self.visible;
+        let prev_mode = self.last_mode;
+        let prev_origin = self.origin_phys;
+        let prev_size = self.size_phys;
         prepare_swap_geometry(
             self.hwnd,
             gpu,
@@ -248,6 +251,25 @@ impl StageSidebarWindow {
             was_visible,
             !input.skip_zorder_and_rgn_mutation,
         )?;
+        // When the window stays visible at the same bounds in `WakeStrip` mode (e.g. after a
+        // foreground app maximizes or gains focus), refresh its Z-order right below MenuBar/Dock
+        // so the thin wake strip can never be buried behind a newly focused window.
+        if was_visible
+            && !input.skip_zorder_and_rgn_mutation
+            && self.origin_phys == prev_origin
+            && self.size_phys == prev_size
+            && (input.mode == SidebarWindowMode::WakeStrip || prev_mode != input.mode)
+        {
+            position_stage_window_below_shell_overlays(
+                self.hwnd,
+                &input.shell_anchors,
+                self.origin_phys.0,
+                self.origin_phys.1,
+                self.size_phys.0 as i32,
+                self.size_phys.1 as i32,
+                false,
+            );
+        }
         self.last_mode = input.mode;
 
         self.sync_hit_state_and_rgn(input);

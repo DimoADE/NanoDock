@@ -55,6 +55,28 @@ impl StageManagerHandle {
         self.post_if_active(BusEvent::OwnAppJoinActiveStage(hwnd));
     }
 
+    /// Looks up `(monitor, app_key)` in the published background sidebar set by case-insensitive
+    /// candidate key (used when `WindowTracker` drops a DWM-cloaked window from `entry.windows`).
+    pub fn find_background_sidebar_entry_by_keys(
+        &self,
+        candidates: &[String],
+    ) -> Option<(String, String)> {
+        let guard = self.sidebar_app_keys.load();
+        for cand in candidates {
+            let trimmed = cand.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((mon, key)) = guard
+                .iter()
+                .find(|(_, k)| k.eq_ignore_ascii_case(trimmed))
+            {
+                return Some((mon.clone(), key.clone()));
+            }
+        }
+        None
+    }
+
     /// Returns `true` when `hwnd` currently has an unexpired join-active-stage reservation.
     pub(super) fn is_pending_join_active_stage(&self, hwnd: isize) -> bool {
         if hwnd == 0 {
@@ -68,6 +90,14 @@ impl StageManagerHandle {
                 pending.retain(|_, dl| *dl > now);
                 pending.contains_key(&hwnd)
             })
+    }
+
+    /// Notifies `T4` that an active/foreground window changed geometry or maximized/fullscreen
+    /// state (e.g. clicking Maximize, `Win+Up`, or `F11`) so sidebar occlusion updates promptly.
+    pub fn notify_active_window_geometry_changed(&self) {
+        if self.is_enabled() {
+            self.post_if_active(BusEvent::ActiveWindowGeometryChanged);
+        }
     }
 
     /// Consumes an unexpired join-active-stage reservation for `hwnd`.

@@ -511,6 +511,28 @@ fn classic_folder_nxm_scroll_expand_gap_dismiss_and_no_blue_pin_badge() {
     }
     assert_eq!(close_done.load(Ordering::SeqCst), 1);
     assert!(!s.is_open && !s.closing && s.enter_opacity.get() <= 0.001);
+
+    // Floating Start Menu renders Frame 0 visibly (START_MENU_ENTER_INITIAL_OPACITY) and closes snappily.
+    let mut floating = AppsLauncherState::default();
+    floating.set_reduce_motion(false);
+    floating.reset_for_open();
+    assert!(
+        (floating.enter_opacity.get() - crate::motion::START_MENU_ENTER_INITIAL_OPACITY).abs()
+            < 1e-4
+    );
+    floating.snap_open_settled();
+    assert!(floating.begin_close_animation());
+    let mut ft = 0.0;
+    let mut frames = 0usize;
+    for _ in 0..30 {
+        ft += 1.0 / 60.0;
+        frames += 1;
+        launcher_poll(&mut floating, ft, &mut tx);
+        if !floating.closing {
+            break;
+        }
+    }
+    assert!(!floating.closing && frames <= 15);
 }
 
 #[test]

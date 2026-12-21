@@ -15,6 +15,7 @@
 
 pub mod dock_art;
 mod extract;
+pub mod nano_app_art;
 mod normalize;
 #[cfg(test)]
 mod tests;

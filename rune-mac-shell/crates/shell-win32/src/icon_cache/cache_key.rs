@@ -204,9 +204,9 @@ impl IconCacheKey {
             h.write_u32(px);
             return Self(h.finish());
         }
-        if trimmed_id.eq_ignore_ascii_case(crate::window_tracker::OWN_APP_ID_FILES) {
+        if let Some(tag) = crate::icons::dock_art::own_app_icon_cache_tag(trimmed_id) {
             let mut h = DualLaneHasher::new();
-            h.write_bytes(b"dock-nanofiles-v1");
+            h.write_bytes(tag);
             h.write_u32(px);
             return Self(h.finish());
         }

@@ -115,6 +115,21 @@ fn estimate_content_size_from_rects(
     )
 }
 
+/// Pending DPI scale synchronization payload for the toast banner window, returned so callers
+/// can trigger Win32 `WM_DPICHANGED` synthesis strictly after releasing `ToastBannerController`.
+pub struct ToastPendingScaleSync {
+    pub window_handle: WindowHandle,
+    pub hwnd: isize,
+    pub target_scale: f64,
+}
+
+impl ToastPendingScaleSync {
+    pub fn apply_compositor_sync(&self) {
+        let dpi = (self.target_scale * 96.0).round() as u32;
+        let _ = shell_compositor::sync_window_dpi_scale(self.hwnd, dpi);
+    }
+}
+
 /// Top-level floating desktop Toast Notification Banner window controller owned by `shell-app`.
 pub struct ToastBannerController {
     banner_handle: rune::AppHandle<ToastBannerState>,
@@ -158,6 +173,42 @@ impl ToastBannerController {
 
     fn set_visible_flag(&self, visible: bool) {
         self.visible_atomic.store(visible, Ordering::Release);
+    }
+
+    /// Returns a [`ToastPendingScaleSync`] when Rune's cached scale disagrees with the active
+    /// monitor's `placement.dpi_scale`, so the caller can sync DPI strictly after dropping the
+    /// `ToastBannerController` mutex lock.
+    pub fn pending_scale_sync(&self) -> Option<ToastPendingScaleSync> {
+        let wh = self.window_handle.as_ref()?;
+        let hwnd = self.surface.as_ref().map(|s| s.hwnd()).filter(|&h| h != 0)?;
+        let placement = self.last_placement?;
+        let target_scale = f64::from(placement.dpi_scale);
+        let cur_scale = wh.scale()?;
+        if (cur_scale - target_scale).abs() <= 1e-3 {
+            return None;
+        }
+        Some(ToastPendingScaleSync {
+            window_handle: wh.clone(),
+            hwnd,
+            target_scale,
+        })
+    }
+
+    fn sync_window_handle_geometry_if_scale_matches(&self, placement: ToastBannerPlacement) {
+        let Some(wh) = &self.window_handle else {
+            return;
+        };
+        let target_scale = f64::from(placement.dpi_scale);
+        let scale_matches = wh
+            .scale()
+            .is_none_or(|cur| (cur - target_scale).abs() <= 1e-3);
+        if scale_matches {
+            wh.resize_instant(placement.outer_window_size_dip);
+            wh.set_position((
+                placement.outer_window_rect_px.left,
+                placement.outer_window_rect_px.top,
+            ));
+        }
     }
 
     /// Attaches styling, `WM_NCHITTEST` precision click-through, `PointerLeave` hover cleanup, and
@@ -225,16 +276,12 @@ impl ToastBannerController {
                 self.last_placement = Some(p);
                 p
             });
-            handle.resize_instant(placement.outer_window_size_dip);
-            handle.set_position((
-                placement.outer_window_rect_px.left,
-                placement.outer_window_rect_px.top,
-            ));
             if let Some(surface) = self.surface.as_mut()
                 && let Err(err) = surface.prepare_pending_show(placement)
             {
                 shell_win32::log_warn(format!("toast_banner prepare_pending_show failed: {err}"));
             }
+            self.sync_window_handle_geometry_if_scale_matches(placement);
             self.set_visible_flag(true);
         } else {
             self.hide_surface();
@@ -368,14 +415,6 @@ impl ToastBannerController {
         );
         self.last_placement = Some(placement);
 
-        if let Some(wh) = &self.window_handle {
-            wh.resize_instant(placement.outer_window_size_dip);
-            wh.set_position((
-                placement.outer_window_rect_px.left,
-                placement.outer_window_rect_px.top,
-            ));
-        }
-
         if let Some(surface) = self.surface.as_mut() {
             if let Err(err) = surface.present_or_hide(
                 placement,
@@ -387,6 +426,7 @@ impl ToastBannerController {
                 let now_visible = surface.is_visible();
                 self.set_visible_flag(now_visible);
             }
+            self.sync_window_handle_geometry_if_scale_matches(placement);
         } else {
             self.pending_show = true;
             self.banner_handle
@@ -581,15 +621,27 @@ pub fn build_toast_banner_callbacks(
     let ctrl_rects = Arc::clone(&controller);
     let on_rects_changed = Arc::new(move |hit_rects: &[[f32; 4]], backdrop_rects: &[[f32; 4]]| {
         let rt_flag = rt_rects.effective_reduce_transparency();
-        if let Ok(mut ctrl) = ctrl_rects.lock() {
+        let scale_sync = if let Ok(mut ctrl) = ctrl_rects.lock() {
             ctrl.on_rects_changed(hit_rects, backdrop_rects, rt_flag);
+            ctrl.pending_scale_sync()
+        } else {
+            None
+        };
+        if let Some(sync) = scale_sync {
+            sync.apply_compositor_sync();
         }
     });
 
     let ctrl_vis = Arc::clone(&controller);
     let on_visibility_changed = Arc::new(move |visible: bool| {
-        if let Ok(mut ctrl) = ctrl_vis.lock() {
+        let scale_sync = if let Ok(mut ctrl) = ctrl_vis.lock() {
             ctrl.on_visibility_changed(visible);
+            ctrl.pending_scale_sync()
+        } else {
+            None
+        };
+        if let Some(sync) = scale_sync {
+            sync.apply_compositor_sync();
         }
     });
 

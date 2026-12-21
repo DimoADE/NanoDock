@@ -21,13 +21,23 @@ pub(super) struct FullscreenGuardState {
     pub(super) deferred_topology_rebuild_at: Option<Instant>,
 }
 
-/// Returns `true` when monitor `m` is currently hosting a fullscreen app or game, matching by:
+/// Returns `true` when monitor `m` is currently hosting an exclusive D3D or fullscreen game
+/// (requires full sidebar hide and WGC suspension with zero hover wake).
+#[inline]
+pub(super) fn is_monitor_game_fullscreen(
+    st: &OrchestratorState,
+    m: &MonitorStageTopology,
+) -> bool {
+    st.fs_guard.live_fullscreen_devices.contains(&m.device)
+}
+
+/// Returns `true` when monitor `m` is currently hosting any fullscreen app or game, matching by:
 /// 1) `T4`'s own live foreground / `QUNS_RUNNING_D3D_FULL_SCREEN` device-name check (immune to
 ///    main-UI-thread stalls and transient exclusive-fullscreen resolution switches), OR
 /// 2) Exact physical rect OR same-origin physical rect pushed by `autohide_poller`.
 #[inline]
 pub(super) fn is_monitor_fullscreen(st: &OrchestratorState, m: &MonitorStageTopology) -> bool {
-    if st.fs_guard.live_fullscreen_devices.contains(&m.device) {
+    if is_monitor_game_fullscreen(st, m) {
         return true;
     }
     st.fullscreen_monitor_rects.iter().any(|&r| {
@@ -119,6 +129,23 @@ pub(super) fn tick_liveness_and_fullscreen(
             prune_dead_windows(st);
         } else {
             st.last_liveness_sweep_at = now;
+        }
+        let topo_snap = st.topo.clone();
+        for m in &topo_snap {
+            let expanded = st
+                .overlays
+                .sidebars
+                .get(&m.device)
+                .is_some_and(|s| s.is_visible_expanded());
+            let wake_open = st.wake_expanded.get(&m.device).copied().unwrap_or(false)
+                || st.hovered_slot.get(&m.device).copied().flatten().is_some();
+            if expanded
+                && !wake_open
+                && (is_monitor_fullscreen(st, m)
+                    || super::service_render::is_monitor_sidebar_occluded_live(st, m))
+            {
+                st.mark_monitor_dirty(&m.device);
+            }
         }
     }
     if !st.fs_guard.deferred_topology_rebuild_after_fs {

@@ -3,7 +3,7 @@
 //! - `1` global singleton migrating `Dock` (no cloned secondary Dock windows).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicIsize};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64};
 use std::sync::{Mutex, RwLock};
 
 use rune::{AppHandle, WindowHandle};
@@ -293,6 +293,7 @@ pub struct SecondaryMenuBarRuntime {
     pub menubar_hwnd: AtomicIsize,
     pub fullscreen_active: AtomicBool,
     pub fullscreen_peeking: AtomicBool,
+    pub peek_hide_deadline_ms: AtomicU64,
     pub fs_machine: Mutex<FullscreenTransitionMachine>,
     pub fs_peek: Mutex<FullscreenOverlayPeek>,
     pub backdrop_mode: RwLock<MenuBarBackdropMode>,
@@ -317,6 +318,7 @@ impl SecondaryMenuBarRuntime {
             menubar_hwnd: AtomicIsize::new(0),
             fullscreen_active: AtomicBool::new(false),
             fullscreen_peeking: AtomicBool::new(false),
+            peek_hide_deadline_ms: AtomicU64::new(0),
             fs_machine: Mutex::new(FullscreenTransitionMachine::new()),
             fs_peek: Mutex::new(FullscreenOverlayPeek::new()),
             backdrop_mode: RwLock::new(MenuBarBackdropMode::TahoeTransparent),

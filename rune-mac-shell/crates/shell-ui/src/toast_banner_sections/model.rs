@@ -13,8 +13,8 @@ use crate::tokens::{
 /// Maximum wrapped body lines rendered inside a single desktop toast banner card before graceful
 /// ellipsis clamping, preventing pathological walls of text from overflowing the monitor.
 const TOAST_BODY_MAX_LINES: usize = 3;
-/// Approximate inner text column width (`344 - 12 - 36 - 10 - 14 = 272 DIP`).
-const TOAST_TEXT_COLUMN_WIDTH_DIP: f32 = TOAST_BANNER_WIDTH_DIP
+/// Inner text column width (`344 - 12 - 36 - 10 - 14 = 272 DIP`).
+pub(super) const TOAST_TEXT_COLUMN_WIDTH_DIP: f32 = TOAST_BANNER_WIDTH_DIP
     - TOAST_BANNER_PAD_LEFT_DIP
     - TOAST_BANNER_ICON_SIZE_DIP
     - TOAST_BANNER_CONTENT_GAP_DIP

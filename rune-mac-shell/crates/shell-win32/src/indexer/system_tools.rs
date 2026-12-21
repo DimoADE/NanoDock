@@ -339,13 +339,14 @@ fn extract_exe_from_reg_value(raw: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn is_system_dir_exe(path: &Path) -> bool {
+pub(super) fn is_system_dir_exe(path: &Path) -> bool {
     let low = path.to_string_lossy().to_ascii_lowercase();
     low.contains(r"\windows\system32\")
         || low.contains(r"\windows\syswow64\")
         || low.contains(r"\windows\winsxs\")
         || low.contains(r"\windows\installer\")
         || low.contains(r"\package cache\")
+        || low.contains(r"\windowsapps\")
 }
 
 fn is_generic_install_root(dir: &Path) -> bool {

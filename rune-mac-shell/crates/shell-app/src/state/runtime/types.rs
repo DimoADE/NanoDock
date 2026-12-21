@@ -577,6 +577,8 @@ pub struct ShellRuntime {
     pub last_media_playback: RwLock<crate::os_services::MediaPlaybackSnapshot>,
     pub last_personalize: RwLock<crate::os_services::PersonalizeSnapshot>,
     pub discovered_uwp_apps: RwLock<Vec<crate::os_services::AppLaunchEntry>>,
+    pub(in crate::state) last_installed_apps_fingerprint: AtomicU64,
+    pub(in crate::state) app_catalog_refresh_in_flight: AtomicBool,
     pub(in crate::state) os_services_hub: Mutex<Option<Arc<crate::os_services::OsServicesHub>>>,
     pub last_brightness: AtomicU8,
     pub cc_sound_outputs_expanded: AtomicBool,

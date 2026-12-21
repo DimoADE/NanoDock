@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use shell_ui::apps_launcher_classic::{ClassicState, Edit, EditHandler, Tile};
 use shell_ui::{AppsLauncherCategory, AppsLauncherItem, GlobalSurfaceStyle, LauncherSortMode, UiLocale};
-use shell_win32::dock_store::GlassStyle;
+use shell_win32::dock_store::{GlassStyle, LauncherMode};
 use shell_win32::dock_store::launchpad_layout::{
     FILE_NAME, Item, LauncherSortMode as StoreSortMode, Layout,
 };
@@ -83,6 +83,7 @@ pub(crate) fn spawn_deferred_prewarm(
             }
             rt.ensure_uwp_discovery_started();
             prewarm_layout_cache(&rt);
+            super::window::prewarm_start_menu_user_profile();
             // Wait briefly for the background Spotlight scan + UWP catalog to settle, then
             // pre-warm Page 1 icons from the `RNICON01` disk cache into RAM (zero COM/WinRT).
             for _ in 0..40 {
@@ -464,11 +465,15 @@ pub(super) fn wire_refresh(
                 state.search_bottom = prefs.search_position == 1;
                 state.set_surface_style(surface_style);
             });
-            let config = ctrl
-                .fullscreen
-                .then(|| Config::for_launchpad(&ui));
+            let want_fullscreen = if ctrl.opened_as_start_menu {
+                false
+            } else {
+                launchpad_wants_fullscreen(&ui)
+            };
+            let config = want_fullscreen.then(|| Config::for_launchpad(&ui));
+            let switch_mode = ctrl.fullscreen != want_fullscreen;
             ctrl.classic_config = config.clone();
-            let switch_mode = false;
+            ctrl.fullscreen = want_fullscreen;
             let complete = ui.spotlight_indexer.as_ref().is_some_and(|i| i.is_ready())
                 && ui.uwp_discovery_complete();
             let margin = if ctrl.release_on_close && !ctrl.fullscreen {
@@ -487,11 +492,28 @@ pub(super) fn wire_refresh(
             ctrl.catalog = catalog.clone();
             ctrl.last_ranked_entries = catalog.clone();
             let pinned_ids = ui.pinned_app_id_set();
-            let (all_ui_items, mut misses) = super::catalog::build_apps_launcher_items_cached_only(
+            let (recents, recent_ui_items, mut misses) = if ctrl.fullscreen {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                super::catalog::collect_start_recents(
+                    &prefs.start_menu_pinned_ids,
+                    &catalog,
+                    &pinned_ids,
+                    &ui,
+                    &ctrl.session_icons,
+                )
+            };
+            let recent_miss_ids: HashSet<String> = misses.iter().map(|m| m.app_id.clone()).collect();
+            let (all_ui_items, grid_misses) = super::catalog::build_apps_launcher_items_cached_only(
                 &catalog,
                 &pinned_ids,
                 &ui,
                 &ctrl.session_icons,
+            );
+            misses.extend(
+                grid_misses
+                    .into_iter()
+                    .filter(|m| !recent_miss_ids.contains(&m.app_id)),
             );
             let (built_tiles, edit, final_layout) = prepare_tiles_and_handler(
                 layout_path,
@@ -503,7 +525,7 @@ pub(super) fn wire_refresh(
                 complete,
             );
             super::hydration::remap_misses_to_tile_order(&mut misses, &built_tiles);
-            let priority_ids = super::hydration::ordered_priority_app_ids(&built_tiles, &[]);
+            let priority_ids = super::hydration::ordered_priority_app_ids(&built_tiles, &recents);
             ui.icon_store.prioritize_launcher_icon_lru(&priority_ids);
             let expected_gen = ctrl
                 .query_gen
@@ -511,6 +533,10 @@ pub(super) fn wire_refresh(
                 .wrapping_add(1);
             let sort_mode = map_store_sort(final_layout.sort_mode());
             let scroll_mode = final_layout.scroll_mode();
+            let (user_name, user_avatar) =
+                super::window::load_start_menu_user_profile(ctrl.fullscreen, ui.is_headless);
+            let is_headless = ui.is_headless;
+            let view_mode = shell_ui::StartMenuViewMode::from_pref(prefs.start_menu_view_mode);
             ui.update_apps_launcher(move |state| {
                 if !state.is_open {
                     return;
@@ -519,6 +545,13 @@ pub(super) fn wire_refresh(
                 state.sort_mode = sort_mode;
                 if switch_mode {
                     state.scroll_mode = scroll_mode;
+                    state.view_mode = view_mode;
+                    if !user_name.is_empty() {
+                        state.user_name = user_name;
+                    }
+                    if !is_headless {
+                        state.user_avatar = user_avatar;
+                    }
                     state.selected_index = 0;
                     state.keyboard_nav_active = false;
                     state.dismiss_tile_context_menu();
@@ -528,6 +561,9 @@ pub(super) fn wire_refresh(
                     }
                 }
                 state.set_all_apps(all_ui_items);
+                if switch_mode || !recent_ui_items.is_empty() {
+                    state.set_recent_apps(recent_ui_items);
+                }
                 if let Some(cfg) = config {
                     let mut next = ClassicState::new(cfg.columns, cfg.rows, built_tiles, Some(edit));
                     if let Some(previous) = &state.classic {
@@ -540,6 +576,20 @@ pub(super) fn wire_refresh(
                 }
             });
             ctrl.spawn_icon_hydrator(misses, expected_gen, &ui);
+            let active_query = ctrl.last_query.clone();
+            if !active_query.trim().is_empty() {
+                if ctrl.fullscreen {
+                    let active_cat = ctrl.last_category;
+                    ctrl.apply_query_or_category(&active_query, active_cat, &ui);
+                } else {
+                    let next_results = ctrl.run_start_search_sync(&active_query, &ui);
+                    ui.update_apps_launcher(move |state| {
+                        if state.is_open {
+                            state.start_search_results = next_results;
+                        }
+                    });
+                }
+            }
             if switch_mode {
                 let mon = if ctrl.fullscreen && !ui.is_headless {
                     cursor_monitor()
@@ -548,6 +598,7 @@ pub(super) fn wire_refresh(
                 };
                 ctrl.target_monitor = Some(mon);
                 ctrl.show_or_request_open(&ui);
+                ctrl.arm_outside_click_dismiss_guard(&ui);
             }
         });
         rt.wake_menubar_surface();
@@ -564,6 +615,14 @@ pub(super) fn cursor_monitor() -> MonitorMetrics {
         bounds.bottom,
         (info.dpi_scale * 96.0).round() as u32,
     )
+}
+
+pub(super) fn launchpad_wants_fullscreen(runtime: &ShellRuntime) -> bool {
+    let store = runtime
+        .settings_store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    store.settings().launcher_mode == LauncherMode::ClassicFullscreen
 }
 
 #[derive(Clone, PartialEq, Eq)]

@@ -62,7 +62,8 @@ pub use user_avatar::{
 use shell_actions::{extract_process_id_and_close, should_use_parent_working_dir};
 pub use shell_actions::{
     LaunchResult, allow_set_foreground_window_any, allow_set_foreground_window_pid,
-    current_os_version, current_windows_user_display_name, has_file_association, lock_workstation,
+    current_os_version, current_windows_user_display_name, has_file_association,
+    heal_leaked_system_min_animate_if_needed, lock_workstation,
     open_computer_management,
     open_control_panel, open_device_manager, open_disk_management, open_event_viewer,
     open_file_explorer,
@@ -75,7 +76,8 @@ pub use shell_actions::{
     capture_full_screen, toggle_system_theme,
     resolve_reduce_transparency, resolve_system_window_animations_disabled,
     resolve_terminal_executable, resolve_terminal_executable_with, restart_system,
-    reveal_in_explorer, shell_execute_with_result, shutdown_system, sign_out_user, sleep_system,
+    reveal_in_explorer, shell_execute_with_result, should_heal_leaked_min_animate, shutdown_system,
+    sign_out_user, sleep_system,
     toggle_show_desktop, open_task_view,
 };
 
@@ -984,6 +986,12 @@ mod tests {
         assert!(resolve_system_window_animations_disabled(true, true));
         assert!(resolve_system_window_animations_disabled(false, false));
         assert!(resolve_system_window_animations_disabled(true, false));
+
+        assert!(should_heal_leaked_min_animate(false, false, Some("1")));
+        assert!(!should_heal_leaked_min_animate(true, false, Some("1")));
+        assert!(!should_heal_leaked_min_animate(false, true, Some("1")));
+        assert!(!should_heal_leaked_min_animate(false, false, Some("0")));
+        assert!(!should_heal_leaked_min_animate(false, false, None));
 
         let min_anim = query_system_min_animate();
         let reduce_motion = query_system_reduce_motion();

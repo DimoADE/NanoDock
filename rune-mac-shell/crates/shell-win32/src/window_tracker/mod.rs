@@ -98,8 +98,9 @@ pub use geometry::{
 pub use own_apps::{
     OWN_APP_ID_APPMGR, OWN_APP_ID_ARCHIVE, OWN_APP_ID_FILES, OWN_APP_ID_MONITOR,
     OWN_APP_ID_SEARCH, OWN_APP_ID_SETTINGS, OWN_APP_ID_WIDGETS, OwnAppWindowSpec,
-    is_own_app_window, is_own_managed_app_id, own_app_hwnds_for_id, own_app_window_spec,
-    register_own_app_window, unregister_own_app_window,
+    files_binds_to_explorer_pin, is_explorer_dock_entry, is_own_app_window,
+    is_own_managed_app_id, own_app_hwnds_for_id, own_app_window_spec, register_own_app_window,
+    set_files_binds_to_explorer_pin, unregister_own_app_window,
 };
 pub(crate) use own_apps::is_own_shell_overlay_hwnd;
 

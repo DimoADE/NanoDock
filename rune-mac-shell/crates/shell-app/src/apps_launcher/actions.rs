@@ -16,6 +16,7 @@ use shell_win32::{
 };
 
 use super::controller::AppsLauncherController;
+use crate::popovers::PopoverController;
 use crate::state::{AppMgrFocusTarget, ShellRuntime, resolve_uwp_aumid};
 
 pub(super) fn resolve_entry_by_id_impl(
@@ -357,11 +358,24 @@ impl AppsLauncherController {
         &mut self,
         action: StartMenuAction,
         runtime: &Arc<ShellRuntime>,
+        popovers: &Arc<Mutex<PopoverController>>,
     ) {
         if action == StartMenuAction::OpenLaunchpad {
             let mon = self.target_monitor;
-            self.close(runtime);
-            runtime.toggle_apps_launcher(mon);
+            if let Some(weak) = self.self_weak.clone() {
+                let rt_ui = Arc::clone(runtime);
+                let pop_ui = Arc::clone(popovers);
+                runtime.update_apps_launcher(move |state| {
+                    if let Some(ctrl_arc) = weak.upgrade()
+                        && let Ok(mut ctrl) = ctrl_arc.lock()
+                    {
+                        ctrl.open_fullscreen_launchpad_with_state(state, mon, &rt_ui, &pop_ui);
+                    }
+                });
+            } else {
+                self.close(runtime);
+                runtime.toggle_apps_launcher(mon);
+            }
             return;
         }
         self.close(runtime);
@@ -442,6 +456,7 @@ impl AppsLauncherController {
 pub fn build_apps_launcher_callbacks(
     runtime: Arc<ShellRuntime>,
     controller: Arc<Mutex<AppsLauncherController>>,
+    popovers: Arc<Mutex<PopoverController>>,
 ) -> AppsLauncherCallbacks {
     super::classic::wire_refresh(&runtime, &controller);
     if let Ok(mut ctrl) = controller.lock() {
@@ -574,9 +589,10 @@ pub fn build_apps_launcher_callbacks(
 
     let rt_start = Arc::clone(&runtime);
     let ctrl_start = Arc::clone(&controller);
+    let pop_start = Arc::clone(&popovers);
     let on_start_menu_action = Arc::new(move |action: StartMenuAction| {
         if let Ok(mut ctrl) = ctrl_start.lock() {
-            ctrl.handle_start_menu_action(action, &rt_start);
+            ctrl.handle_start_menu_action(action, &rt_start, &pop_start);
         }
     });
 

@@ -620,11 +620,17 @@ impl AppsLauncherState {
         } else {
             PANEL_POP_INITIAL_SCALE
         };
-        let init_alpha = if self.is_open && !self.closing && is_classic {
-            if self.reduce_motion {
-                0.35
+        let init_alpha = if self.is_open && !self.closing {
+            if is_classic {
+                if self.reduce_motion {
+                    0.35
+                } else {
+                    LAUNCHPAD_ENTER_INITIAL_OPACITY
+                }
+            } else if self.reduce_motion {
+                0.0
             } else {
-                LAUNCHPAD_ENTER_INITIAL_OPACITY
+                crate::motion::START_MENU_ENTER_INITIAL_OPACITY
             }
         } else {
             0.0

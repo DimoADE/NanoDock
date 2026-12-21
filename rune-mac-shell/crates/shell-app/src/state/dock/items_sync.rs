@@ -14,6 +14,34 @@ use super::hit_test::write_dock_live_hit_snapshot;
 use crate::layout::ShellWindowLayout;
 use crate::state::runtime::{PendingDockUiItems, ShellRuntime};
 
+/// Returns the locale-appropriate Dock display title for `entry`, localizing the built-in
+/// File Explorer / Finder slot (e.g. `"文件资源管理器"` under Simplified Chinese) even when an
+/// older `dock_pins.json` persisted `"FileExplorer"`, `"File Explorer"`, or `"Finder"`.
+pub(crate) fn localized_dock_entry_title(
+    entry: &DockAppEntry,
+    locale: shell_ui::UiLocale,
+) -> String {
+    if shell_win32::is_explorer_dock_entry(entry) {
+        return match locale {
+            shell_ui::UiLocale::ZhCn => "文件资源管理器".to_string(),
+            shell_ui::UiLocale::ZhTw | shell_ui::UiLocale::ZhHk => "檔案總管".to_string(),
+            shell_ui::UiLocale::EnUs => {
+                let t = entry.title.trim();
+                if t.is_empty()
+                    || t.eq_ignore_ascii_case("fileexplorer")
+                    || t == "文件资源管理器"
+                    || t == "檔案總管"
+                {
+                    "File Explorer".to_string()
+                } else {
+                    t.to_string()
+                }
+            }
+        };
+    }
+    entry.title.clone()
+}
+
 impl ShellRuntime {
     /// Computes the screen-pixel resting rectangle `(x, y, w, h)` of the Dock slot matching
     /// `app_id` or `hwnd_fallback`, defaulting to the centered Dock slot when unmatched.
@@ -205,6 +233,10 @@ impl ShellRuntime {
             &catalog,
         );
         drop(overrides);
+        let locale = self.locale();
+        for (entry, item) in entries.iter().zip(items.iter_mut()) {
+            item.title = localized_dock_entry_title(entry, locale);
+        }
         if self.settings_store.lock().is_ok_and(|store| store.settings().dock_progress) {
             let progress = self.dock_progress_sample.lock().unwrap_or_else(|e| e.into_inner());
             let foreground = self.active_foreground_hwnd.load(Ordering::Acquire);

@@ -34,6 +34,19 @@ fn collect_pin_exe_paths<'a>(
     paths
 }
 
+fn own_managed_window_id(win: &RunningWindowInfo) -> Option<String> {
+    if let Some(wa) = normalize_optional_aumid(win.window_aumid.as_deref())
+        && crate::window_tracker::is_own_managed_app_id(&wa)
+    {
+        return Some(wa);
+    }
+    let norm = crate::window_tracker::normalize_app_id(&win.app_id);
+    if crate::window_tracker::is_own_managed_app_id(&norm) {
+        return Some(norm);
+    }
+    None
+}
+
 fn pinned_match_score_with_resolved(
     pin: &PinnedShortcut,
     resolved: &LnkResolvedMeta,
@@ -105,6 +118,36 @@ fn pinned_match_score_with_resolved(
             || (pin_is_explorer && candidate == "microsoft.windows.explorer")
     };
 
+    // In-process Nano suite apps (`NanoFiles`, `NanoMonitor`, `NanoSearch`, `NanoArchive`,
+    // `NanoAppManager`, `NanoWidgets`) share `NanoDock.exe` / `shell-app.exe` as their process
+    // binary. Never let `exact_exe_match` collapse them into a pinned `NanoDock` shortcut:
+    // - An explicit pin for that exact `nanodock.*` app ID always wins (Tier 3).
+    // - `NanoFiles` binds to a pinned File Explorer / Finder slot (Tier 2) when enabled so
+    //   clicking and minimizing target File Explorer rather than NanoDock.
+    // - Only `NanoDock` Settings (`OWN_APP_ID_SETTINGS`) binds to a generic `NanoDock` exe pin.
+    if let Some(own_id) = own_managed_window_id(win) {
+        if pin_norm_id.as_deref() == Some(own_id.as_str())
+            || lnk_norm_aumid.as_deref() == Some(own_id.as_str())
+        {
+            return 3;
+        }
+        if own_id.eq_ignore_ascii_case(crate::window_tracker::OWN_APP_ID_FILES)
+            && pin_is_explorer
+            && crate::window_tracker::files_binds_to_explorer_pin()
+        {
+            return 2;
+        }
+        if own_id.eq_ignore_ascii_case(crate::window_tracker::OWN_APP_ID_SETTINGS)
+            && exact_exe_match
+            && !pin_norm_id
+                .as_deref()
+                .is_some_and(crate::window_tracker::is_own_managed_app_id)
+        {
+            return 1;
+        }
+        return 0;
+    }
+
     // Tier 3: Window-level AUMID matches pin's AUMID.
     let win_aumid = normalize_optional_aumid(win.window_aumid.as_deref());
     if let Some(ref wa) = win_aumid {
@@ -151,6 +194,9 @@ fn fallback_pinned_match_score_with_resolved(
     resolved: &LnkResolvedMeta,
     win: &RunningWindowInfo,
 ) -> u8 {
+    if own_managed_window_id(win).is_some() {
+        return 0;
+    }
     let pin_profile = normalize_optional_profile(
         pin.profile_directory
             .as_deref()

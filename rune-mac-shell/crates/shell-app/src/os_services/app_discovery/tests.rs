@@ -238,3 +238,49 @@ fn deduplicate_preserves_distinct_target_exes_even_when_aumid_collides() {
         "distinct concrete executables must never collapse solely due to a colliding AUMID"
     );
 }
+
+#[test]
+fn dedup_tier2_does_not_let_windowsapps_helper_swallow_packaged_uwp_app() {
+    // Reproduces Claude MSIX registering `HKCU\...\App Paths\claude-make-data-folder.exe`
+    // inside `C:\Program Files\WindowsApps\Claude_*\app\resources\...`: the internal helper
+    // must never absorb the packaged `Claude` UWP entry via Tier 2 `install_dir` prefix matching.
+    let shortcuts = vec![CatalogCandidate {
+        id: "app:c:\\program files\\windowsapps\\claude_19.39161.4.0_x64__pzs8sxrjxfjjc\\app\\resources\\claude-make-data-folder.exe"
+            .into(),
+        title: "claude-make-data-folder".into(),
+        subtitle: "resources".into(),
+        launch_path: Some(PathBuf::from(
+            r"C:\Program Files\WindowsApps\Claude_19.39161.4.0_x64__pzs8sxrjxfjjc\app\resources\claude-make-data-folder.exe",
+        )),
+        target_exe: Some(PathBuf::from(
+            r"C:\Program Files\WindowsApps\Claude_19.39161.4.0_x64__pzs8sxrjxfjjc\app\resources\claude-make-data-folder.exe",
+        )),
+        arguments: None,
+        aumid: None,
+        icon_path: None,
+        is_desktop_source: false,
+    }];
+    let uwp_apps = vec![AppLaunchEntry {
+        aumid: "Claude_pzs8sxrjxfjjc!Claude".into(),
+        display_name: "Claude".into(),
+        description: "Claude Desktop".into(),
+        package_family_name: "Claude_pzs8sxrjxfjjc".into(),
+        install_dir: Some(PathBuf::from(
+            r"C:\Program Files\WindowsApps\Claude_19.39161.4.0_x64__pzs8sxrjxfjjc",
+        )),
+        shell_launch_path: PathBuf::from(r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude"),
+        logo_rgba: Some(sample_logo()),
+    }];
+
+    let merged = deduplicate_app_catalog(shortcuts, uwp_apps);
+    let claude = merged
+        .iter()
+        .find(|item| item.aumid.as_deref() == Some("Claude_pzs8sxrjxfjjc!Claude"))
+        .expect("packaged Claude UWP entry must remain discoverable");
+    assert_eq!(claude.title, "Claude");
+    assert_eq!(
+        claude.launch_path.as_deref(),
+        Some(Path::new(r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude"))
+    );
+    assert!(claude.is_packaged_uwp);
+}

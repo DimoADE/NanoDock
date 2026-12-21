@@ -202,13 +202,24 @@ pub(super) fn run_start_menu_search(
 
     // 3. Full Installed Apps + Custom Added Apps + System Tools (Start Menu + Desktop + UWP +
     // Registry GUI + user-added custom_apps + System Tools, honoring custom renames & hidden_ids).
-    let catalog = if !fallback_catalog.is_empty() {
-        fallback_catalog.to_vec()
-    } else {
-        let mut full = runtime.full_app_catalog();
-        let _ = super::classic::load_layout_and_merge_catalog(runtime, &mut full);
-        full
-    };
+    // Always query `full_app_catalog()` so UWP/MSIX apps (e.g. `Claude`) remain searchable even
+    // when Launchpad's grid source is restricted to Desktop-only or UWP discovery completed after
+    // `self.catalog` was snapshotted, while preserving any extra test/session entries in
+    // `fallback_catalog`.
+    let mut catalog = runtime.full_app_catalog();
+    let _ = super::classic::load_layout_and_merge_catalog(runtime, &mut catalog);
+    if !fallback_catalog.is_empty() {
+        let mut present: HashSet<String> = catalog
+            .iter()
+            .map(|e| e.id.trim().to_ascii_lowercase())
+            .collect();
+        for entry in fallback_catalog {
+            let key = entry.id.trim().to_ascii_lowercase();
+            if present.insert(key) {
+                catalog.push(entry.clone());
+            }
+        }
+    }
     let ranked_apps = filter_and_rank_apps(&catalog, trimmed, AppCategory::All, is_zh);
     for entry in ranked_apps.into_iter().take(START_SEARCH_MAX_APPS) {
         if !seen_ids.insert(entry.id.clone()) {
@@ -571,6 +582,7 @@ impl AppsLauncherController {
         query: &str,
         runtime: &Arc<ShellRuntime>,
     ) -> Vec<StartSearchItem> {
+        self.last_query = query.to_string();
         let expected_gen = self
             .query_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)

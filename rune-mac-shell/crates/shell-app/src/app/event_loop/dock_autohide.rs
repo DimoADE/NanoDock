@@ -181,6 +181,9 @@ pub(super) fn tick_dock_fullscreen_and_autohide(
 
     let mut active_motion = false;
     if !ctx.is_migrating {
+        if let Ok(mut dc) = ctx.dock_compositor.try_lock() {
+            dc.release_expired_migration_cloak();
+        }
         for event in state.fs_machine.update(ctx.now_ms, ctx.cached_dock_fs) {
             handle_dock_fs_transition_event(state, event, ctx);
         }

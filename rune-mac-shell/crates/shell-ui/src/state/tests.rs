@@ -1237,6 +1237,17 @@ fn menubar_poll_resets_clock_when_idle() {
     let _ = rt.frame(1.0 / 120.0);
     assert_eq!(rt.state.last_tray_poll_now, None);
     assert!(!rt.frame(1.0 / 120.0), "settled menubar must emit 0 idle wakeups");
+    // Edge-peek slide-out & slide-in animate smoothly via `menubar_poll` and settle cleanly.
+    rt.update(|s, tx| { s.set_fullscreen_hidden(true); tx.wake_after(std::time::Duration::ZERO); });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.fullscreen_slide_animating() && rt.state.fullscreen_slide_progress() < 1.0);
+    for _ in 0..90 { rt.frame(1.0 / 60.0); if !rt.state.fullscreen_slide_animating() { break; } }
+    assert!(rt.state.fullscreen_slide_progress() <= 0.01);
+    rt.update(|s, tx| { s.set_fullscreen_hidden(false); tx.wake_after(std::time::Duration::ZERO); });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.fullscreen_slide_animating() && rt.state.fullscreen_slide_progress() > 0.0);
+    for _ in 0..90 { rt.frame(1.0 / 60.0); if !rt.state.fullscreen_slide_animating() { break; } }
+    assert!((rt.state.fullscreen_slide_progress() - 1.0).abs() < 1e-3);
     crate::menubar::clear_menubar_trigger_rects_for_monitor(TEST_MON_ID);
 }
 

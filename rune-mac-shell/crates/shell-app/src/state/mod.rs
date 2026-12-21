@@ -32,6 +32,8 @@ pub use shell_win32::{
 
 
 #[allow(unused_imports)]
+pub(crate) use dock::localized_dock_entry_title;
+#[allow(unused_imports)]
 pub use dock::{
     DOCK_PRESS_RELEASE_GRACE, DOCK_PRESS_SNAPSHOT_MAX_AGE, DockPressSnapshot, DockSlotHit,
     DockWindowSeqTracker, FLASH_ATTENTION_DEBOUNCE_MS, FLASH_ATTENTION_PEEK_MS,

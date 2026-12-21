@@ -19,14 +19,14 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, FindWindowExW,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId,
-    GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, LWA_ALPHA,
-    PostMessageW, SC_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindowAsync,
-    WINDOWPLACEMENT, WM_SYSCOMMAND, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_SYSMENU,
+    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic,
+    IsWindow, IsWindowVisible, LWA_ALPHA, PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos,
+    ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND, WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_SYSMENU,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 pub(super) use super::flight_ctrl::{ActiveFlightController, FlightLaunchStyle};
 
@@ -60,19 +60,76 @@ pub fn is_dcomp_layered_unreliable_window(class_name: &str, has_dcomp_child: boo
         || class_name.eq_ignore_ascii_case("MozillaWindowClass")
 }
 
+/// Identifies direct child windows using DirectComposition / GPU / independent layered surfaces
+/// (e.g., Chromium `Intermediate D3D Window`, `D3DProxyWindow`, WeChat 4.0 `MMUIRenderSubWindowHW`,
+/// or any visible child carrying `WS_EX_LAYERED` / `WS_EX_NOREDIRECTIONBITMAP`) whose visuals
+/// remain visible or frozen when the parent is cloaked solely via top-level `LWA_ALPHA`.
+#[inline]
+pub fn is_dcomp_layered_unreliable_child(
+    child_class_name: &str,
+    child_visible: bool,
+    child_ex_style: u32,
+) -> bool {
+    let known_hw_child = child_class_name.eq_ignore_ascii_case("Intermediate D3D Window")
+        || child_class_name.eq_ignore_ascii_case("D3DProxyWindow")
+        || child_class_name.eq_ignore_ascii_case("MMUIRenderSubWindowHW")
+        || child_class_name
+            .get(.."MMUIRenderSubWindow".len())
+            .is_some_and(|p| p.eq_ignore_ascii_case("MMUIRenderSubWindow"));
+    if known_hw_child {
+        return true;
+    }
+    child_visible && (child_ex_style & (WS_EX_LAYERED.0 | WS_EX_NOREDIRECTIONBITMAP.0)) != 0
+}
+
+/// Pure policy deciding whether an external `EVENT_OBJECT_SHOW` on a background sidebar window
+/// should promote and uncloak its stage group (covers tray/hotkey wakes for both minimized and
+/// foreground-activated `LayeredAlpha` windows while ignoring silent background shows).
+#[inline]
+pub fn should_promote_background_show(
+    was_in_background_sidebar: bool,
+    is_unminimized: bool,
+    is_layered_or_dwm_cloaked: bool,
+    is_foreground: bool,
+    is_suppressed_by_self_or_flight: bool,
+) -> bool {
+    was_in_background_sidebar
+        && is_unminimized
+        && (!is_layered_or_dwm_cloaked || is_foreground)
+        && !is_suppressed_by_self_or_flight
+}
+
 fn window_has_unreliable_layered_dcomp(hwnd: HWND) -> bool {
     let class_name = super::icon_extractor::window_class_name(hwnd);
-    let has_dcomp_child = unsafe {
-        FindWindowExW(
-            Some(hwnd),
-            None,
-            w!("Intermediate D3D Window"),
-            PCWSTR::null(),
-        )
+    if is_dcomp_layered_unreliable_window(&class_name, false) {
+        return true;
     }
-    .is_ok_and(|h| !h.0.is_null())
-        || unsafe { FindWindowExW(Some(hwnd), None, w!("D3DProxyWindow"), PCWSTR::null()) }
-            .is_ok_and(|h| !h.0.is_null());
+    let mut has_dcomp_child = false;
+    let mut child = HWND::default();
+    for _ in 0..64 {
+        let next = unsafe {
+            FindWindowExW(
+                Some(hwnd),
+                (!child.0.is_null()).then_some(child),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+        };
+        let Ok(next_hwnd) = next else {
+            break;
+        };
+        if next_hwnd.0.is_null() {
+            break;
+        }
+        let child_class = super::icon_extractor::window_class_name(next_hwnd);
+        let child_visible = unsafe { IsWindowVisible(next_hwnd).as_bool() };
+        let child_ex = unsafe { GetWindowLongPtrW(next_hwnd, GWL_EXSTYLE) } as u32;
+        if is_dcomp_layered_unreliable_child(&child_class, child_visible, child_ex) {
+            has_dcomp_child = true;
+            break;
+        }
+        child = next_hwnd;
+    }
     is_dcomp_layered_unreliable_window(&class_name, has_dcomp_child)
 }
 
@@ -190,8 +247,26 @@ pub fn sanitize_captured_orig_ex_style(ex_style: isize) -> isize {
     ex_style & !(WS_EX_TRANSPARENT.0 as isize)
 }
 
+/// Returns `true` only when a landed window is live, non-iconic, non-maximized, and carries
+/// non-sentinel desktop coordinates. Minimized-fallback restores are asynchronous (`SC_RESTORE` /
+/// `SW_SHOWMAXIMIZED`): calling synchronous `SetWindowPos` while `IsIconic` is still `true`
+/// preempts the posted restore and resizes a `WS_MINIMIZE` Chromium window into a frozen blank frame.
+#[inline]
+pub fn should_apply_landing_workarea_clamp(
+    was_minimized_fallback: bool,
+    is_iconic: bool,
+    is_zoomed: bool,
+    cur_px: (i32, i32, i32, i32),
+) -> bool {
+    !was_minimized_fallback
+        && !is_iconic
+        && !is_zoomed
+        && !super::topology::is_minimized_or_sentinel_rect(is_iconic, cur_px)
+}
+
 /// Unconditionally self-heals non-ULW windows returning to stage (`alpha = 255`, stripping transient
 /// `WS_EX_TRANSPARENT` and added `WS_EX_LAYERED`) while respecting `UpdateLayeredWindow` apps.
+/// Returns `true` only when a layered attribute or extended style bit was actually mutated.
 pub fn reveal_self_heal_window_with_ops(
     ops: &dyn LayeredWindowOps,
     raw_hwnd: isize,
@@ -215,11 +290,14 @@ pub fn reveal_self_heal_window_with_ops(
         let target_ex = sanitize_captured_orig_ex_style(saved_orig_ex.unwrap_or(cur_ex));
         if target_ex != cur_ex {
             let _ = ops.set_ex_style(raw_hwnd, target_ex);
+            return true;
         }
-        return true;
+        return false;
     }
 
+    let mut mutated = false;
     if cur_has_layered {
+        mutated = true;
         match saved_lwa.filter(|s| s.alpha > 2) {
             Some(s) => {
                 let _ = ops.set_layered_attributes(raw_hwnd, s.color_key, s.alpha, s.flags);
@@ -233,8 +311,11 @@ pub fn reveal_self_heal_window_with_ops(
         Some(orig) => sanitize_captured_orig_ex_style(orig),
         None => sanitize_captured_orig_ex_style(cur_ex) & !WS_EX_LAYERED_BIT,
     };
-    let _ = ops.set_ex_style(raw_hwnd, target_ex);
-    true
+    if target_ex != cur_ex {
+        let _ = ops.set_ex_style(raw_hwnd, target_ex);
+        mutated = true;
+    }
+    mutated
 }
 
 /// Tracks every HWND currently hidden by Stage Manager (`is_cloaked` prevents filter re-culling!).
@@ -323,6 +404,11 @@ pub fn force_activate_stage_leader(raw_hwnd: isize) {
         return;
     }
     allow_set_foreground_window_any();
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        // Async `SC_RESTORE` / `SW_SHOWMAXIMIZED` is still queued on the target thread: never
+        // attach input threads or fire synchronous `SetWindowPos(TOPMOST/NOTOPMOST)` ahead of it.
+        return;
+    }
     let cur_tid = unsafe { GetCurrentThreadId() };
     let fg = unsafe { GetForegroundWindow() };
     let fg_tid = if !fg.0.is_null() {
@@ -779,7 +865,14 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) {
             Some(CloakMethod::MinimizedFallback { was_maximized, .. }) => {
                 if unsafe { IsIconic(hwnd).as_bool() } {
                     let _min_sup = MinAnimateSuppressor::acquire();
-                    if !is_window_uipi_elevated(raw) && was_maximized {
+                    let mut wp = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    let restore_to_max_armed = unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok()
+                        && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
+                    if !is_window_uipi_elevated(raw) && was_maximized && !restore_to_max_armed {
+                        allow_set_foreground_window_any();
                         let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED) };
                     } else {
                         let _ = restore_minimized_window_atomic(raw);
@@ -789,11 +882,7 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) {
             Some(CloakMethod::LayeredAlpha { .. }) | None => {
                 if unsafe { IsIconic(hwnd).as_bool() } {
                     let _min_sup = MinAnimateSuppressor::acquire();
-                    if !is_window_uipi_elevated(raw) {
-                        let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
-                    } else {
-                        let _ = restore_minimized_window_atomic(raw);
-                    }
+                    let _ = restore_minimized_window_atomic(raw);
                 }
             }
         }
@@ -801,9 +890,17 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) {
 }
 
 fn batch_commit_zorder(live: &[isize]) {
-    if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos(live.len() as i32) } {
+    let non_iconic: Vec<isize> = live
+        .iter()
+        .copied()
+        .filter(|&raw| !unsafe { IsIconic(HWND(raw as *mut c_void)).as_bool() })
+        .collect();
+    if non_iconic.is_empty() {
+        return;
+    }
+    if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos(non_iconic.len() as i32) } {
         let mut insert_after = HWND_TOP;
-        for &raw in live.iter().rev() {
+        for &raw in non_iconic.iter().rev() {
             let hwnd = HWND(raw as *mut c_void);
             if let Ok(next_hdwp) = unsafe {
                 DeferWindowPos(
@@ -836,6 +933,8 @@ fn restore_styles_and_wal(
     for &raw in live {
         let hwnd = HWND(raw as *mut c_void);
         let entry_opt = table.entries.remove(&raw);
+        let was_minimized_fallback =
+            matches!(entry_opt.as_ref().map(|e| e.method), Some(CloakMethod::MinimizedFallback { .. }));
         let clean_backup = table.clean_orig_ex_styles.get(&raw).copied();
         let (saved_ex, saved_lwa) = match entry_opt.map(|e| e.method) {
             Some(CloakMethod::LayeredAlpha { orig_ex_style, orig_layered }) => {
@@ -846,7 +945,10 @@ fn restore_styles_and_wal(
                 None => (None, None),
             },
         };
-        if reveal_self_heal_window_with_ops(&ops, raw, saved_ex, saved_lwa) {
+        if !was_minimized_fallback
+            && reveal_self_heal_window_with_ops(&ops, raw, saved_ex, saved_lwa)
+            && !unsafe { IsIconic(hwnd).as_bool() }
+        {
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,

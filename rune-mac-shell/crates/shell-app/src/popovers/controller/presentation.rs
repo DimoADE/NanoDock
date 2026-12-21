@@ -690,6 +690,18 @@ impl PopoverController {
         if !wants_keyboard_focus {
             self.set_keyboard_focusable(false);
         }
+        let blur_percent = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .blur;
+        if let Some(bd) = self.backdrop.as_mut() {
+            let _ = bd.set_blur_sigma(
+                shell_ui::surface_material::frost_radius_for_blur(blur_percent) * 0.5,
+            );
+        }
         let reduce_transparency = runtime.effective_reduce_transparency();
         let is_floating_panel = self.is_window_fan_open()
             || self
@@ -828,7 +840,7 @@ impl PopoverController {
                 mist_active = true;
             }
         }
-        let lens_tint = resolve_mist_lens_backdrop_tint(
+        let lens_tint = super::mist::resolve_mist_lens_backdrop_tint(
             mist_active,
             self.allow_screenshots,
             self.mist.as_ref().map(super::mist::CenterMist::tint_rgba),
@@ -970,43 +982,5 @@ impl PopoverController {
             ],
             reduce_transparency,
         );
-    }
-}
-
-/// Computes the mist-lens signal for `OpticalCompositor` on `CenterMist`-backed panels.
-///
-/// Whenever `CenterMist` is active behind the popover window (both `allow_screenshots == true`
-/// per-window WGC capture and `allow_screenshots == false` monitor capture), signaling a non-zero
-/// `LensBackdropTint` switches untinted desktop-lens cards into the decoupled mist-lens shader
-/// path: the flat interior stays translucent so the real radially-feathered DWM `CenterMist`
-/// shines directly through (never a milky white sheet and never an opaque black slab), while the
-/// curved glass bezel refracts the sharp captured desktop via 3D Snell-Descartes optics.
-#[inline]
-pub(super) fn resolve_mist_lens_backdrop_tint(
-    mist_active: bool,
-    _allow_screenshots: bool,
-    mist_tint: Option<[f32; 4]>,
-) -> [f32; 4] {
-    if mist_active {
-        mist_tint.unwrap_or([0.0; 4])
-    } else {
-        [0.0; 4]
-    }
-}
-
-#[cfg(test)]
-mod backdrop_policy_tests {
-    use super::resolve_mist_lens_backdrop_tint;
-
-    #[test]
-    fn mist_lens_tint_activates_whenever_center_mist_is_active() {
-        let mist = [10.0 / 255.0, 11.0 / 255.0, 15.0 / 255.0, 0.76];
-        assert_eq!(resolve_mist_lens_backdrop_tint(true, true, Some(mist)), mist);
-        assert_eq!(resolve_mist_lens_backdrop_tint(true, false, Some(mist)), mist);
-        assert_eq!(
-            resolve_mist_lens_backdrop_tint(false, true, Some(mist)),
-            [0.0; 4]
-        );
-        assert_eq!(resolve_mist_lens_backdrop_tint(true, true, None), [0.0; 4]);
     }
 }

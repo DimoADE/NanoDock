@@ -618,16 +618,38 @@ fn configure_hud_and_toast_windowless(
                     .windowless()
                     .release_gpu_when_closed()
                     .on_window(move |handle| {
-                        if let Some(hwnd) = extract_win32_hwnd(handle)
+                        let scale_sync = if let Some(hwnd) = extract_win32_hwnd(handle)
                             && let Ok(mut ctrl) = tb_created.lock()
                         {
                             ctrl.attach_hwnd(handle, hwnd, &rt_tb_created);
+                            ctrl.pending_scale_sync()
+                        } else {
+                            None
+                        };
+                        if let Some(sync) = scale_sync {
+                            crate::app::event_loop::sync_rune_window_scale(
+                                "toast_banner",
+                                Some(&sync.window_handle),
+                                sync.hwnd,
+                                sync.target_scale,
+                            );
                         }
                     })
                     .on_frame_drawn(move |rt| {
                         let presented_rt = rt.state.reduce_transparency;
-                        if let Ok(mut ctrl) = tb_drawn.lock() {
+                        let scale_sync = if let Ok(mut ctrl) = tb_drawn.lock() {
                             ctrl.on_frame_drawn(presented_rt);
+                            ctrl.pending_scale_sync()
+                        } else {
+                            None
+                        };
+                        if let Some(sync) = scale_sync {
+                            crate::app::event_loop::sync_rune_window_scale(
+                                "toast_banner",
+                                Some(&sync.window_handle),
+                                sync.hwnd,
+                                sync.target_scale,
+                            );
                         }
                     })
                     .on_window_released(move |_handle| {

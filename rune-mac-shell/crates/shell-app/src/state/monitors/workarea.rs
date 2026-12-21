@@ -179,6 +179,27 @@ impl ShellRuntime {
         }
     }
 
+    /// Returns `true` when `monitor` should hold an OS-level top AppBar / `SPI_SETWORKAREA`
+    /// reservation for the MenuBar.
+    ///
+    /// Strictly `tray_visibility == 0` (`AlwaysShow`, outside true fullscreen) reserves system
+    /// work area. `tray_visibility == 1` (`Avoid`, auto-hide on maximize) and `2` (`Hide`) stay
+    /// overlay-only (`reservation = 0`) so restoring or maximizing windows never churns
+    /// `ABM_NEW`/`ABM_REMOVE` + `SPI_SETWORKAREA` or forces restore/re-maximize window jitter.
+    pub(crate) fn tray_reserves_workarea_on_monitor(&self, monitor: isize) -> bool {
+        if self.is_monitor_fullscreen(monitor) {
+            return false;
+        }
+        let visibility = self
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .tray_visibility;
+        visibility == 0
+    }
+
     /// Configures whether multi-monitor top MenuBar WorkArea enforcement & Explorer reset guarding
     /// are enabled in this session (`false` in headless or `--keep-workarea` safe soak modes).
     #[allow(dead_code)]
@@ -254,10 +275,10 @@ impl ShellRuntime {
                     ((mon.is_primary || mon.hmonitor == 0) && primary_mb != 0).then_some(primary_mb)
                 })?;
             // A zero reservation HWND explicitly releases this monitor's AppBar.
-            let reservation = if self.tray_hidden_on_monitor(mon.hmonitor) {
-                0
-            } else {
+            let reservation = if self.tray_reserves_workarea_on_monitor(mon.hmonitor) {
                 found_hwnd
+            } else {
+                0
             };
             sig.push((
                 mon.hmonitor,

@@ -175,6 +175,82 @@ impl PopoverState {
         }
     }
 
+    /// Registers an optional callback invoked with `(hwnd, is_minimized)` when a card's top-right
+    /// Maximize button inside [`PopoverContent::WindowFan`] is clicked.
+    pub fn set_on_window_fan_maximize(
+        &mut self,
+        cb: Option<super::super::window_fan::WindowFanSelectCallback>,
+    ) {
+        self.on_window_fan_maximize = cb;
+    }
+
+    /// Registers an optional callback invoked with `(hwnd)` when a card's top-right Close button
+    /// inside [`PopoverContent::WindowFan`] is clicked.
+    pub fn set_on_window_fan_close(
+        &mut self,
+        cb: Option<super::super::window_fan::WindowFanCloseCallback>,
+    ) {
+        self.on_window_fan_close = cb;
+    }
+
+    pub(crate) fn emit_window_fan_maximize(&self, hwnd: isize, is_minimized: bool) {
+        if let Some(cb) = &self.on_window_fan_maximize {
+            cb(hwnd, is_minimized);
+        } else if let Some(cb) = &self.callbacks.on_menu_action {
+            let id = format!(
+                "{}{hwnd}:{}",
+                super::super::window_fan::WINDOW_FAN_MAXIMIZE_PREFIX,
+                u8::from(is_minimized)
+            );
+            cb(&id);
+        }
+        if let Some(cb) = &self.callbacks.on_dismiss {
+            cb();
+        }
+    }
+
+    pub(crate) fn emit_window_fan_close(&mut self, hwnd: isize) {
+        let remaining = self.remove_window_fan_card(hwnd);
+        if let Some(cb) = &self.on_window_fan_close {
+            cb(hwnd);
+        } else if let Some(cb) = &self.callbacks.on_menu_action {
+            let id = format!("{}{hwnd}", super::super::window_fan::WINDOW_FAN_CLOSE_PREFIX);
+            cb(&id);
+        }
+        if remaining == 0
+            && let Some(cb) = &self.callbacks.on_dismiss
+        {
+            cb();
+        }
+    }
+
+    /// Removes a closed window card from the active [`PopoverContent::WindowFan`] in place and
+    /// returns the number of remaining visible cards.
+    pub fn remove_window_fan_card(&mut self, hwnd: isize) -> usize {
+        let PopoverContent::WindowFan {
+            ref mut windows, ..
+        } = self.content
+        else {
+            return 0;
+        };
+        if let Some(pos) = windows.iter().position(|c| c.hwnd == hwnd) {
+            windows.remove(pos);
+            if pos < self.window_fan_lifts.len() {
+                self.window_fan_lifts.remove(pos);
+            }
+        }
+        self.window_fan_thumbs.remove(&hwnd);
+        self.window_fan_thumb_sigs.remove(&hwnd);
+        self.window_fan_icons.remove(&hwnd);
+        self.window_fan_icon_sigs.remove(&hwnd);
+        self.window_fan_hovered = None;
+        self.window_fan_top = None;
+        if let Some(cb) = &self.on_window_fan_preview {
+            cb(None);
+        }
+        windows.len()
+    }
+
     pub(crate) fn sync_downloads_stack_icons(&mut self) {
         let PopoverContent::DownloadsStack { ref items, .. } = self.content else {
             self.downloads_stack_icons.clear();

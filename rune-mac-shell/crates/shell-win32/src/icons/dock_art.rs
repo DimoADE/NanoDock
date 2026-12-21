@@ -4,6 +4,11 @@ use std::path::Path;
 use super::IconRgba;
 use crate::DockAppEntry;
 
+pub use super::nano_app_art::{
+    is_own_app_with_dedicated_icon, nano_app_manager, nano_archive, nano_monitor, nano_search,
+    nano_widgets, own_app_icon_cache_tag, render_own_app_icon,
+};
+
 /// Built-in Windows system apps that receive procedural macOS-style artwork when
 /// `preferences.mac_icons` is enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,15 +39,7 @@ fn app_id_file_name_lower(app_id: &str) -> Option<String> {
 }
 
 pub fn is_file_manager(entry: &DockAppEntry) -> bool {
-    if entry.app_id.eq_ignore_ascii_case("microsoft.windows.explorer") {
-        return true;
-    }
-    entry
-        .exe_path
-        .as_deref()
-        .or(entry.launch_path.as_deref())
-        .and_then(|path| path.file_name())
-        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    crate::window_tracker::is_explorer_dock_entry(entry)
 }
 
 /// Identifies whether `entry` maps to one of the supported macOS-style system icons.

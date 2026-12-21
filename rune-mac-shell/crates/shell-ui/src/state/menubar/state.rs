@@ -92,10 +92,15 @@ pub struct MenuBarState {
     /// Cached logical width of the MenuBar window in DIPs (updated via `on_layout` on `menubar-root`
     /// so expanded System Tray icons never overflow or crush left-side MenuBar items).
     pub window_width_dip: f32,
-    /// Animated fullscreen slide offset (`[0.0, -MENUBAR_HEIGHT_DIP]` when hidden, `[0.0, 0.0]` when visible).
+    /// Animated fullscreen slide offset (`[0.0, -tray_height]` when hidden, `[0.0, 0.0]` when visible).
     pub fullscreen_offset: Live<[f32; 2]>,
     /// Animated fullscreen fade opacity (`0.0` when hidden, `1.0` when visible).
     pub fullscreen_opacity: Live<f32>,
+    /// Mirrored analytic spring (`0.0` hidden <-> `1.0` visible) driving VSync polling and
+    /// DirectComposition `HostBackdrop` slide synchronization on edge peek / fullscreen transitions.
+    pub fullscreen_slide_anim: AnalyticSpring1D,
+    /// True while a fullscreen / edge-peek slide animation is actively in flight.
+    pub fullscreen_slide_armed: bool,
     /// Layout-measured horizontal anchor centers (`anchor_x_dip`) for live System Tray icons.
     pub tray_anchors: HashMap<String, f32>,
     /// Layout-measured MenuBar-local DIP rects (`[x, y, w, h]`) for live System Tray icons.
@@ -202,6 +207,8 @@ impl Default for MenuBarState {
             window_width_dip: 1440.0,
             fullscreen_offset: Live::new([0.0, 0.0]),
             fullscreen_opacity: Live::new(1.0),
+            fullscreen_slide_anim: AnalyticSpring1D::normalized(1.0),
+            fullscreen_slide_armed: false,
             tray_anchors: HashMap::new(),
             tray_rects: HashMap::new(),
             tray_chevron_rect: None,
@@ -295,15 +302,38 @@ impl MenuBarState {
         }
     }
 
-    /// Drives smooth fullscreen slide-out (`-MENUBAR_HEIGHT_DIP`, alpha `0.0`) or slide-in
+    /// Returns the normalized `[0.0, 1.0]` MenuBar reveal progress (`0.0` slid out, `1.0` resting).
+    #[inline]
+    pub fn fullscreen_slide_progress(&self) -> f32 {
+        self.fullscreen_slide_anim.pos.clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` while a MenuBar slide-in or slide-out animation is actively ticking.
+    #[inline]
+    pub fn fullscreen_slide_animating(&self) -> bool {
+        self.fullscreen_slide_armed && !self.fullscreen_slide_anim.settled
+    }
+
+    /// Drives smooth fullscreen / edge-peek slide-out (`-tray_height`, alpha `0.0`) or slide-in
     /// (`0.0`, alpha `1.0`) via Rune's `Live` spring animation (or instant snap under Reduce Motion).
     pub fn set_fullscreen_hidden(&mut self, hidden: bool) {
-        let target_offset = if hidden {
-            [0.0, -crate::menubar::MENUBAR_HEIGHT_DIP]
-        } else {
-            [0.0, 0.0]
-        };
+        let h = crate::tokens::tray_height();
+        let target_offset = if hidden { [0.0, -h] } else { [0.0, 0.0] };
         let target_opacity = if hidden { 0.0 } else { 1.0 };
+        let target_progress = if hidden { 0.0 } else { 1.0 };
+        if self.reduce_motion {
+            self.fullscreen_slide_anim.snap(target_progress);
+            self.fullscreen_slide_armed = false;
+        } else {
+            // Re-seed from the fully slid-out pose when waking after `SW_HIDE` so Rune's
+            // `.smooth(SPRING_FULLSCREEN_SLIDE)` always animates cleanly downward from `-h -> 0`.
+            if !hidden && self.fullscreen_slide_anim.pos <= 0.01 {
+                self.fullscreen_offset.snap([0.0, -h]);
+                self.fullscreen_opacity.snap(0.0);
+            }
+            self.fullscreen_slide_anim.retarget(target_progress);
+            self.fullscreen_slide_armed = !self.fullscreen_slide_anim.settled;
+        }
         set_live2_with_motion(&self.fullscreen_offset, target_offset, self.reduce_motion);
         set_live_with_motion(&self.fullscreen_opacity, target_opacity, self.reduce_motion);
     }

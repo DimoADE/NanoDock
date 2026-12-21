@@ -8,7 +8,7 @@ use shell_ui::{
 };
 use shell_win32::{
     DockEdge, ShellSettings,
-    dock_store::{AutostartMode, GlassStyle, HotCornerAction, MinimizeEffect},
+    dock_store::{AutostartMode, GlassStyle, HotCornerAction, LauncherMode, MinimizeEffect},
 };
 
 pub(super) const ACTIONS: [(HotCornerAction, Label); 6] = [
@@ -561,6 +561,15 @@ impl ShellRuntime {
             self.sync_archive_appearance();
             self.sync_appmgr_appearance();
         }
+        if previous.preferences.files.enabled != saved.preferences.files.enabled
+            || previous.preferences.files.intercept_dock_finder
+                != saved.preferences.files.intercept_dock_finder
+        {
+            shell_win32::set_files_binds_to_explorer_pin(
+                saved.preferences.files.enabled && saved.preferences.files.intercept_dock_finder,
+            );
+            self.request_tracker_refresh(false);
+        }
         if restore_files && !self.is_headless {
             shell_win32::folder_handler::restore();
             self.refresh_settings_window();
@@ -781,6 +790,13 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
         Ime => cfg.show_ime = on,
         Lyrics => cfg.show_lyrics = on,
         Visible => cfg.show_apps_launcher = on,
+        Mode => {
+            cfg.launcher_mode = if on {
+                LauncherMode::ClassicFullscreen
+            } else {
+                LauncherMode::FloatingMacOS26
+            };
+        }
         Rows => cfg.launcher_rows = v,
         Columns => cfg.launcher_columns = v,
         other => {

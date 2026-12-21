@@ -84,6 +84,7 @@ pub(super) fn tick_dock_migration_and_wake(mut ctx: DockMigrationTickCtx<'_>) {
             && !ctx.migration_ctrl.is_migrating());
     if let Some(target) = candidate.copied() {
         if pointer_settled(&mut ctx.dock_state.pointer_monitor, target.hmonitor, ctx.now_ms) {
+            ctx.dock_state.pointer_monitor = None;
             ctx.migration_ctrl.set_active_dock_monitor(target.hmonitor);
             handle_dock_migration_action(DockMigrationAction::RepositionToMonitor {
                 target, animate_present: false, present_duration_ms: 0, reduce_motion: true,

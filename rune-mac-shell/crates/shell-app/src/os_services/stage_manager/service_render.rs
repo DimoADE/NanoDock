@@ -2,6 +2,7 @@
 //! drag-grouping visual overlays, and Wait-Free Dock lookup publication split from [`super::service`].
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,19 +15,32 @@ use shell_ui::{
     evaluate_flight_frame_physical_with_motion, hit_test_sidebar_slot_px,
 };
 use shell_win32::{query_system_reduce_transparency, read_apps_use_light_theme};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+};
 
+use super::bus::rect_phys_to_dip;
 use super::drag_overlay::push_pill_draw_cmd;
+use super::filter::{
+    query_extended_or_window_rect, query_foreground_root_owner_hwnd, query_monitor_device_name,
+};
 use super::flight_wnd::{StageFlightCanvasWindow, StageFlightRenderInput};
-use super::fullscreen_guard::is_monitor_fullscreen;
+use super::fullscreen_guard::{is_monitor_fullscreen, is_monitor_game_fullscreen};
+use super::icon_extractor::window_class_name;
 use super::overlay_scene::{
     StageBadgeDrawItem, StageBadgeGroupDrawCmd, StageCardDrawCmd, StageSidebarRenderInput,
 };
-use super::service::OrchestratorState;
+use super::service::{OrchestratorState, snapshot_own_hwnds};
 use super::sidebar_fan::{
     append_fan_drag_preview_draws, append_sidebar_gap_divider_pill, build_fan_sidebar_slot_draws,
     expanded_sidebar_bounds_dip,
 };
-use super::topology::{MonitorStageTopology, compute_rdp_guide_pill_rects, is_sidebar_occluded};
+use super::topology::{
+    MonitorStageTopology, compute_rdp_guide_pill_rects, is_minimized_or_sentinel_rect,
+    is_sidebar_occluded,
+};
 use super::wgc_capture::WgcThrottleTier;
 
 pub(super) const STAGE_SAFE_TOP_DIP: f32 = 34.0;
@@ -43,7 +57,7 @@ pub(super) fn publish_sidebar_app_keys(st: &OrchestratorState) {
     };
     if st.engine.config.enabled {
         for (&hwnd, rec) in &st.engine.windows {
-            hwnd_mon.insert(hwnd, rec.monitor_device.clone());
+            hwnd_mon.insert(hwnd, (rec.monitor_device.clone(), rec.app_key.clone()));
         }
         for (monitor, ws) in &st.engine.workspaces {
             if let Some(aid) = ws.active_stage
@@ -472,7 +486,7 @@ pub(super) fn render_monitor_sidebar(
     reduce_transparency: bool,
     shell_anchors: Arc<Vec<isize>>,
 ) -> bool {
-    if !st.screenshot_yielded && is_monitor_fullscreen(st, m) {
+    if !st.screenshot_yielded && is_monitor_game_fullscreen(st, m) {
         super::service_sidebar_input::clear_monitor_sidebar_hover_state(st, &m.device);
         if let Some(sidebar) = st.overlays.sidebars.get_mut(&m.device) {
             sidebar.hide();
@@ -495,7 +509,8 @@ pub(super) fn render_monitor_sidebar(
             ),
             None => (
                 false,
-                is_sidebar_occluded(&active_stage_rects(st, &m.device), m.work_rect_dip, m.edge),
+                is_monitor_fullscreen(st, m)
+                    || is_monitor_sidebar_occluded_live(st, m),
                 false,
                 None,
             ),
@@ -685,7 +700,7 @@ pub(super) fn render_monitor_flight(
     append_flight_draws(st, m, dark, reduce_transparency, &mut cards_cmd, &mut badge_groups);
     append_fan_drag_preview_draws(st, m, dark, reduce_transparency, &mut cards_cmd, &mut badge_groups);
 
-    let hide_for_fs = !st.screenshot_yielded && is_monitor_fullscreen(st, m);
+    let hide_for_fs = !st.screenshot_yielded && is_monitor_game_fullscreen(st, m);
     let Some(flight_win) = st.overlays.flights.get_mut(&m.device) else {
         return false;
     };
@@ -776,6 +791,127 @@ fn append_flight_draws(
             });
         }
     }
+}
+
+/// Refreshes live bounds for active-stage windows on `m` (capturing button-click maximize,
+/// `Win+Up`, and programmatic resizes that do not emit `MOVESIZEEND`) and evaluates sidebar
+/// occlusion against BOTH active-stage windows and the live foreground window on `m`.
+pub(super) fn is_monitor_sidebar_occluded_live(
+    st: &mut OrchestratorState,
+    m: &MonitorStageTopology,
+) -> bool {
+    let scale = m.scale.max(0.5);
+    let active_hwnds: Vec<isize> = st
+        .engine
+        .workspaces
+        .get(&m.device)
+        .and_then(|ws| ws.active_stage.and_then(|aid| ws.groups.get(&aid)))
+        .map(|g| g.windows.clone())
+        .unwrap_or_default();
+    let mut rects = Vec::with_capacity(active_hwnds.len() + 1);
+    for hwnd in active_hwnds {
+        let h = HWND(hwnd as *mut c_void);
+        if !unsafe { IsWindow(Some(h)).as_bool() }
+            || !unsafe { IsWindowVisible(h).as_bool() }
+            || unsafe { IsIconic(h).as_bool() }
+        {
+            continue;
+        }
+        if unsafe { IsZoomed(h).as_bool() } {
+            if let Some(rec) = st.engine.windows.get_mut(&hwnd) {
+                rec.desktop_rect_dip = m.work_rect_dip;
+            }
+            return true;
+        }
+        let rc = query_extended_or_window_rect(h);
+        let px = (rc.left, rc.top, rc.right, rc.bottom);
+        if !is_minimized_or_sentinel_rect(false, px) {
+            let dip = rect_phys_to_dip(px.0, px.1, px.2, px.3, scale);
+            if let Some(rec) = st.engine.windows.get_mut(&hwnd) {
+                rec.desktop_rect_dip = rect_phys_to_dip(
+                    px.0,
+                    px.1,
+                    px.2,
+                    px.3,
+                    rec.dpi_scale.max(0.5),
+                );
+            }
+            rects.push(dip);
+        } else if let Some(rec) = st.engine.windows.get(&hwnd)
+            && !rec.is_minimized
+        {
+            rects.push(rec.desktop_rect_dip);
+        }
+    }
+    if is_sidebar_occluded(&rects, m.work_rect_dip, m.edge) {
+        return true;
+    }
+    if let Some(fg_raw) = query_foreground_root_owner_hwnd()
+        && is_live_foreground_occluding_monitor(st, fg_raw, m)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_live_foreground_occluding_monitor(
+    st: &OrchestratorState,
+    fg_raw: isize,
+    m: &MonitorStageTopology,
+) -> bool {
+    if fg_raw == 0
+        || st.cloaks.contains(fg_raw)
+        || st.flights.flying_hwnds().contains(&fg_raw)
+        || st
+            .pending_cloak_after_frame0
+            .iter()
+            .any(|(_, hwnds, _)| hwnds.contains(&fg_raw))
+    {
+        return false;
+    }
+    let own = snapshot_own_hwnds(st);
+    if own.contains(&fg_raw) {
+        return false;
+    }
+    let h = HWND(fg_raw as *mut c_void);
+    if !unsafe { IsWindow(Some(h)).as_bool() }
+        || !unsafe { IsWindowVisible(h).as_bool() }
+        || unsafe { IsIconic(h).as_bool() }
+    {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    if pid == std::process::id() && !shell_win32::is_own_app_window(fg_raw) {
+        return false;
+    }
+    let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+    if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
+        return false;
+    }
+    let cls = window_class_name(h);
+    if cls.eq_ignore_ascii_case("Progman")
+        || cls.eq_ignore_ascii_case("WorkerW")
+        || cls.eq_ignore_ascii_case("Shell_TrayWnd")
+        || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+    {
+        return false;
+    }
+    if query_monitor_device_name(h) != m.device {
+        return false;
+    }
+    if unsafe { IsZoomed(h).as_bool() } {
+        return true;
+    }
+    let rc = query_extended_or_window_rect(h);
+    let px = (rc.left, rc.top, rc.right, rc.bottom);
+    if is_minimized_or_sentinel_rect(false, px) {
+        return false;
+    }
+    let dip = rect_phys_to_dip(px.0, px.1, px.2, px.3, m.scale.max(0.5));
+    is_sidebar_occluded(&[dip], m.work_rect_dip, m.edge)
 }
 
 pub(super) fn active_stage_rects(st: &OrchestratorState, monitor: &str) -> Vec<Rect2D> {

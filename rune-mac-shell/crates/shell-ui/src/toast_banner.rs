@@ -62,8 +62,8 @@ pub use slot::ToastBannerSlot;
 pub use state::ToastBannerState;
 
 use model::{
-    TOAST_BODY_LINE_HEIGHT_DIP, TOAST_EYEBROW_LINE_HEIGHT_DIP, TOAST_TEXT_GAP_DIP,
-    TOAST_TITLE_LINE_HEIGHT_DIP,
+    TOAST_BODY_LINE_HEIGHT_DIP, TOAST_EYEBROW_LINE_HEIGHT_DIP, TOAST_TEXT_COLUMN_WIDTH_DIP,
+    TOAST_TEXT_GAP_DIP, TOAST_TITLE_LINE_HEIGHT_DIP,
 };
 
 // Compile-time invariants locking `shell-ui` tokens to `macos-kit::overlay_host::NotificationLane`.
@@ -218,15 +218,18 @@ fn build_toast_text_col(
 
     let mut text_col = col()
         .key(format!("{key_prefix}-text"))
-        .grow(1.0)
-        .shrink()
+        .w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+        .max_w(TOAST_TEXT_COLUMN_WIDTH_DIP)
         .min_w(0.0)
+        .shrink()
         .gap(TOAST_TEXT_GAP_DIP);
 
     if slot.item.has_distinct_eyebrow() {
         let eyebrow_row = row()
             .key(format!("{key_prefix}-eyebrow"))
-            .w_full()
+            .w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+            .max_w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+            .min_w(0.0)
             .gap(6.0)
             .center_y()
             .child(
@@ -241,6 +244,7 @@ fn build_toast_text_col(
             )
             .child(
                 text(rel_time)
+                    .key(format!("{key_prefix}-time"))
                     .font(ts_style)
                     .color(muted)
                     .motion(Spring::NONE),
@@ -251,13 +255,17 @@ fn build_toast_text_col(
                 .font(title_style)
                 .color(primary)
                 .truncate()
-                .w_full()
+                .w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+                .max_w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+                .min_w(0.0)
                 .motion(Spring::NONE),
         );
     } else {
         let header_row = row()
             .key(format!("{key_prefix}-header"))
-            .w_full()
+            .w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+            .max_w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+            .min_w(0.0)
             .gap(6.0)
             .center_y()
             .child(
@@ -273,6 +281,7 @@ fn build_toast_text_col(
             )
             .child(
                 text(rel_time)
+                    .key(format!("{key_prefix}-time"))
                     .font(ts_style)
                     .color(muted)
                     .motion(Spring::NONE),
@@ -287,7 +296,9 @@ fn build_toast_text_col(
                 .font(body_style)
                 .color(secondary)
                 .wrap()
-                .w_full()
+                .w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+                .max_w(TOAST_TEXT_COLUMN_WIDTH_DIP)
+                .min_w(0.0)
                 .motion(Spring::NONE),
         );
     }

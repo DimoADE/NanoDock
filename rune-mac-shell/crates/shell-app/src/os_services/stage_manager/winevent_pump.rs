@@ -309,6 +309,13 @@ unsafe extern "system" fn stage_win_event_proc(
     if event == EVENT_OBJECT_CREATE && !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return;
     }
+    if matches!(
+        event,
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_FOREGROUND
+    ) && shell_win32::folder_handler::is_explorer_handoff_in_flight(raw)
+    {
+        return;
+    }
     let Some(ev) = filter_stage_winevent_for_bus(event, raw, id_object, id_child)
     else {
         return;

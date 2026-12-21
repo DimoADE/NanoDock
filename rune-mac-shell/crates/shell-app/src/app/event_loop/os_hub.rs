@@ -152,7 +152,22 @@ fn dispatch_os_service_event(
         OsServiceEvent::NotificationsChanged(notifs) => {
             handle_notifications_changed(notifs, rt, pop);
         }
-        OsServiceEvent::UwpAppsDiscovered(apps) => rt.set_discovered_uwp_apps(apps),
+        OsServiceEvent::UwpAppsDiscovered(apps) => {
+            let changed = {
+                let prev = rt.discovered_uwp_apps_snapshot();
+                prev.len() != apps.len()
+                    || prev.iter().zip(apps.iter()).any(|(a, b)| {
+                        !a.aumid.eq_ignore_ascii_case(&b.aumid) || a.display_name != b.display_name
+                    })
+            };
+            rt.set_discovered_uwp_apps(apps);
+            if rt.is_apps_launcher_open() {
+                rt.refresh_apps_launcher();
+            }
+            if changed {
+                rt.rebuild_and_push_dock_items();
+            }
+        }
     }
 }
 

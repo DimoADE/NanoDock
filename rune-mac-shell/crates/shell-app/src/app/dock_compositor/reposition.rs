@@ -208,6 +208,8 @@ pub(crate) struct PendingDockDpiSync {
     pub(crate) expected_rect_px: (i32, i32, i32, i32),
     pub(crate) target_size_dip: (f32, f32),
     pub(crate) target_monitor_width_dip: f32,
+    pub(crate) target_orientation: shell_ui::dock::DockOrientation,
+    pub(crate) post_action: Option<PendingDockPostAction>,
 }
 
 pub(crate) static PENDING_DOCK_REPOSITION: OnceLock<Mutex<Option<PendingDockReposition>>> =
@@ -351,13 +353,19 @@ fn apply_pending_dock_reposition_phase1(
         return;
     };
     let target_scale_f32 = (req.layout.scale as f32).max(0.5);
-    let hwnd = {
+    let (hwnd, cloaked_for_migration) = {
         let mut dc = dc_arc.lock().unwrap_or_else(|e| e.into_inner());
         if dc.hwnd == 0 {
             return;
         }
+        let geom_changed = dc.window_pos_px != (x, y)
+            || dc.window_size_px != (w, h)
+            || (dc.dpi_scale - target_scale_f32).abs() > 1e-3;
+        if geom_changed {
+            dc.begin_migration_cloak();
+        }
         dc.apply_layout_metadata_only(req.layout, (x, y), (w, h), target_scale_f32);
-        dc.hwnd
+        (dc.hwnd, dc.migration_cloaked)
     };
     // ALL locks are now released!
     reset_dock_vsync_hit_cache();
@@ -386,49 +394,45 @@ fn apply_pending_dock_reposition_phase1(
                 &req.layout.dock_layout_config,
                 &req.layout.dock_scale_metrics(),
             );
+            let need_unhide_os = dc.fullscreen_hidden;
             match post {
                 PendingDockPostAction::AnimatePresent { .. }
                 | PendingDockPostAction::WakeFromHomeIndicator => {
-                    dc.set_fullscreen_hidden(false, false, resting_fallback);
+                    if need_unhide_os {
+                        dc.set_fullscreen_hidden(false, false, resting_fallback);
+                    }
                     dc.set_auto_hidden(false);
                 }
                 PendingDockPostAction::SnapHidden { remain_hidden } => {
-                    dc.set_fullscreen_hidden(false, remain_hidden, resting_fallback);
+                    if need_unhide_os {
+                        dc.set_fullscreen_hidden(false, remain_hidden, resting_fallback);
+                    }
                     dc.set_auto_hidden(remain_hidden);
                 }
             }
-        } else if let Some(bounds) = dc.latest_bounds {
+        } else if !dc.migration_cloaked
+            && let Some(bounds) = dc.latest_bounds
+        {
             dc.apply_bounds(bounds);
         }
     }
 
-    // Queue pure Rune UI state update (NO `SetWindowPos` or compositor locks inside!).
-    let rt_snap = Arc::clone(runtime);
     let (dw, dh) = req.layout.dock_size_dip;
     let mw = req.layout.dock_axis_extent();
+    let target_orientation = req.layout.dock_orientation();
     let post_action = req.post_action;
-    runtime.dock_handle.update(move |state, _| {
-        state.set_pixel_scale(live_scale);
-        state.set_orientation(req.layout.dock_orientation());
-        state.set_monitor_width_dip(mw);
-        state.set_window_size(dw, dh);
-        match post_action {
-            Some(PendingDockPostAction::AnimatePresent {
-                duration_ms,
-                fade_ms,
-            }) => {
-                state.start_migration_present(duration_ms, fade_ms);
-            }
-            Some(PendingDockPostAction::WakeFromHomeIndicator) => {
-                state.wake_from_home_indicator();
-            }
-            Some(PendingDockPostAction::SnapHidden { remain_hidden }) => {
-                state.snap_auto_hidden(remain_hidden);
-            }
-            None => {}
-        }
-        rt_snap.sync_dock_live_hit_snapshot(state);
-    });
+    if !cloaked_for_migration {
+        // Same-monitor in-place update without cross-monitor cloak: apply UI state immediately.
+        let rt_snap = Arc::clone(runtime);
+        runtime.dock_handle.update(move |state, _| {
+            state.set_pixel_scale(live_scale);
+            state.set_orientation(target_orientation);
+            state.set_monitor_width_dip(mw);
+            state.set_window_size(dw, dh);
+            apply_dock_post_action_to_state(state, post_action);
+            rt_snap.sync_dock_live_hit_snapshot(state);
+        });
+    }
 
     // Schedule deferred clean-turn DPI/surface resync on the next message-loop pump tick.
     {
@@ -441,10 +445,33 @@ fn apply_pending_dock_reposition_phase1(
             expected_rect_px: (x, y, w, h),
             target_size_dip: (dw, dh),
             target_monitor_width_dip: mw,
+            target_orientation,
+            post_action: cloaked_for_migration.then_some(post_action).flatten(),
         });
     }
     if let Ok(dc) = dc_arc.lock() {
         let _ = dc.post_state_updated();
+    }
+}
+
+fn apply_dock_post_action_to_state(
+    state: &mut shell_ui::DockState,
+    post_action: Option<PendingDockPostAction>,
+) {
+    match post_action {
+        Some(PendingDockPostAction::AnimatePresent {
+            duration_ms,
+            fade_ms,
+        }) => {
+            state.start_migration_present(duration_ms, fade_ms);
+        }
+        Some(PendingDockPostAction::WakeFromHomeIndicator) => {
+            state.wake_from_home_indicator();
+        }
+        Some(PendingDockPostAction::SnapHidden { remain_hidden }) => {
+            state.snap_auto_hidden(remain_hidden);
+        }
+        None => {}
     }
 }
 
@@ -532,7 +559,10 @@ fn apply_pending_dock_dpi_sync_phase2(
         if let Some(ref mut backdrop) = dc.backdrop {
             let _ = backdrop.set_bounds_clip_px(w as f32, h as f32);
         }
-        if let Some(bounds) = dc.latest_bounds {
+        dc.mark_migration_sync_ready();
+        if !dc.migration_cloaked
+            && let Some(bounds) = dc.latest_bounds
+        {
             dc.apply_bounds(bounds);
         }
     }
@@ -540,13 +570,19 @@ fn apply_pending_dock_dpi_sync_phase2(
         let rt_snap = Arc::clone(runtime);
         let (dw, dh) = sync_meta.target_size_dip;
         let mw = sync_meta.target_monitor_width_dip;
+        let target_orientation = sync_meta.target_orientation;
+        let post_action = sync_meta.post_action;
         runtime.dock_handle.update(move |state, _| {
             state.set_pixel_scale(reconciled_scale);
+            state.set_orientation(target_orientation);
             state.set_monitor_width_dip(mw);
             state.set_window_size(dw, dh);
+            apply_dock_post_action_to_state(state, post_action);
             rt_snap.sync_dock_live_hit_snapshot(state);
         });
         runtime.dock_handle.wake();
+    } else if let Ok(mut dc) = dc_arc.lock() {
+        dc.finish_migration_uncloak_if_ready(false);
     }
     keep_open_popover_above_dock(runtime);
 }
@@ -578,6 +614,9 @@ pub(crate) fn flush_pending_dock_reposition_unlocked(runtime: &Arc<ShellRuntime>
 
     // Phase 2: Deferred next-turn DPI / `wgpu` surface resync outside ALL locks.
     apply_pending_dock_dpi_sync_phase2(runtime, &dc_arc);
+    if let Ok(mut dc) = dc_arc.lock() {
+        dc.release_expired_migration_cloak();
+    }
 }
 
 /// Executes a queued MenuBar atomic reconfigure & DPI resync strictly on the UI thread at top-level

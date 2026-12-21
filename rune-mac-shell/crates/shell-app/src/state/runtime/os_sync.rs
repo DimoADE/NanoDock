@@ -145,6 +145,7 @@ impl ShellRuntime {
 
     /// Synchronizes theme, Reduce Transparency, locale, and sidebar presentation into NanoFiles.
     pub fn sync_files_appearance(&self) {
+        shell_win32::set_files_binds_to_explorer_pin(self.should_route_dock_finder_to_files());
         if let Some(cb) = std::sync::OnceLock::get(&self.files_appearance_sync_cb) {
             let tiled = self
                 .settings_store
@@ -262,6 +263,12 @@ impl ShellRuntime {
             self.open_files(None);
         } else if id.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_MONITOR) {
             self.open_monitor_window(None);
+        } else if id.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_SEARCH) {
+            self.open_search_window(None);
+        } else if id.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_ARCHIVE) {
+            self.open_archive_window(None);
+        } else if id.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_APPMGR) {
+            self.open_app_manager_window(None, false);
         } else {
             return false;
         }
@@ -278,6 +285,12 @@ impl ShellRuntime {
             self.open_new_files(None);
         } else if id.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_MONITOR) {
             self.open_new_monitor_window(None);
+        } else if id.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_SEARCH) {
+            self.open_search_window(None);
+        } else if id.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_ARCHIVE) {
+            self.open_archive_window(None);
+        } else if id.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_APPMGR) {
+            self.open_app_manager_window(None, false);
         } else {
             return false;
         }
@@ -490,6 +503,16 @@ impl ShellRuntime {
             .discovered_uwp_apps
             .write()
             .unwrap_or_else(|e| e.into_inner()) = apps;
+        if !self.is_headless
+            && self.last_installed_apps_fingerprint.load(Ordering::Acquire) == 0
+        {
+            let _ = self.last_installed_apps_fingerprint.compare_exchange(
+                0,
+                crate::os_services::apps_folder::installed_apps_fingerprint(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         self.core_flags.uwp_discovery_complete.store(true, Ordering::Release);
     }
 
@@ -519,6 +542,99 @@ impl ShellRuntime {
                 rt.set_discovered_uwp_apps(apps);
             });
         }
+    }
+
+    /// Checks whether Windows installed-app sources (Start Menu, Desktop, `%LOCALAPPDATA%\Programs`,
+    /// Uninstall registry, or AppModel MSIX packages) changed since the last scan and triggers a
+    /// single-flight asynchronous refresh of `SpotlightIndexer`, UWP/`AppsFolder` discovery,
+    /// Launchpad/Nano Start Menu, and Dock items.
+    pub fn refresh_installed_apps_if_changed(self: &Arc<Self>, force: bool) -> bool {
+        if self.is_headless {
+            return false;
+        }
+        let fp = crate::os_services::apps_folder::installed_apps_fingerprint();
+        let prev = self
+            .last_installed_apps_fingerprint
+            .swap(fp, Ordering::AcqRel);
+        if !force && (prev == 0 || prev == fp) {
+            return false;
+        }
+        if self
+            .app_catalog_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        // 1. Refresh WinRT PackageManager + `FOLDERID_AppsFolder` catalog on MTA.
+        if let Some(hub) = self.os_services_hub() {
+            hub.refresh_uwp_apps_async();
+        } else {
+            let rt_uwp = Arc::clone(self);
+            crate::os_services::discover_uwp_apps_async(move |apps| {
+                rt_uwp.set_discovered_uwp_apps(apps);
+                if rt_uwp.is_apps_launcher_open() {
+                    rt_uwp.refresh_apps_launcher();
+                }
+                rt_uwp.rebuild_and_push_dock_items();
+            });
+        }
+
+        // 2. Refresh Start Menu + Desktop + Registry GUI shortcut index and notify UI/Dock.
+        if let Some(ref idx) = self.spotlight_indexer {
+            let rt_done = Arc::clone(self);
+            idx.refresh_with_on_complete(move || {
+                rt_done
+                    .app_catalog_refresh_in_flight
+                    .store(false, Ordering::Release);
+                let uses_desktop = rt_done
+                    .settings_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settings()
+                    .preferences
+                    .dock_source
+                    == 1;
+                if uses_desktop {
+                    let desktop_apps = shell_win32::PinStore::desktop_apps();
+                    if !desktop_apps.is_empty() {
+                        let changed = {
+                            let mut store = rt_done
+                                .pin_store
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            store.import_desktop_apps(desktop_apps).unwrap_or(false)
+                        };
+                        if changed {
+                            rt_done.prune_recents_matching_pins();
+                            rt_done.sync_raw_apps_from_pins();
+                            rt_done.request_tracker_refresh(true);
+                        }
+                    }
+                }
+                rt_done.rebuild_and_push_dock_items();
+                if rt_done.is_apps_launcher_open() {
+                    rt_done.refresh_apps_launcher();
+                }
+            });
+        } else {
+            self.app_catalog_refresh_in_flight
+                .store(false, Ordering::Release);
+        }
+        true
+    }
+
+    /// Non-blocking UI-thread trigger invoked when opening Launchpad, Nano Start Menu, or Add Apps
+    /// so freshly installed applications appear immediately without stalling open latency.
+    pub fn check_installed_apps_freshness_async(self: &Arc<Self>) {
+        if self.is_headless {
+            return;
+        }
+        let rt = Arc::clone(self);
+        crate::os_services::thread_pool::submit_mta(move || {
+            let _ = rt.refresh_installed_apps_if_changed(false);
+        });
     }
 
     /// Returns a cloned snapshot of discovered UWP/MSIX applications.

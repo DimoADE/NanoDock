@@ -360,3 +360,61 @@ fn headless_gpu_p2_secondary_mixed_dpi_window_fan_and_apps_launcher_snapshots() 
             .expect("write vb_dock_p2_apps_launcher_150.png");
     }
 }
+
+#[test]
+fn headless_gpu_settings_launcher_mode_three_themes() {
+    use shell_ui::settings_window::{self, Change, Label, SettingsState};
+
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("shell-app: skipping settings launcher mode snapshots (no GPU adapter)");
+        return;
+    };
+    let visual_dir = std::env::var("DOCK_P0_VISUAL_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(ref dir) = visual_dir {
+        fs::create_dir_all(dir).expect("create DOCK_P0_VISUAL_DIR");
+    }
+
+    let fx = build_p2_runtime("settings_launcher_mode", Vec::new(), Vec::new());
+    fx.runtime.set_locale(UiLocale::ZhCn);
+    fx.runtime
+        .change_preference(Change::Set(Label::Mode, 0))
+        .expect("select floating mode");
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let size = settings_window::SIZE;
+    let (w, h) = (size.0 as u32, size.1 as u32);
+    for (filename, dark, reduced) in [
+        ("settings_launcher_mode_light.png", false, false),
+        ("settings_launcher_mode_dark.png", true, false),
+        ("settings_launcher_mode_rt.png", true, true),
+    ] {
+        let mut data = fx.runtime.settings_data();
+        data.dark = dark;
+        data.reduce_transparency = reduced;
+        let state = SettingsState {
+            page: 3,
+            data,
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(state, settings_window::view, size, Env::new(dark, 1.0));
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, w, h);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        let pixels = target.read(&gpu.device);
+        assert!(pixels.iter().any(|&b| b != 0), "{filename}: rendered frame is empty");
+        if let Some(ref dir) = visual_dir {
+            let png = encode_rgba_png_wic(w, h, &pixels).expect("encode settings PNG");
+            fs::write(dir.join(filename), png).expect("write settings PNG");
+        }
+    }
+}

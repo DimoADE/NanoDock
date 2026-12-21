@@ -154,90 +154,93 @@ fn should_skip_package(package: &Package) -> bool {
 /// **Must be called on an MTA thread** (use [`discover_uwp_apps_async`] or
 /// [`discover_uwp_apps_blocking`] from external callers).
 fn discover_uwp_apps_on_mta() -> Vec<AppLaunchEntry> {
-    let Ok(pm) = PackageManager::new() else {
-        return Vec::new();
-    };
-    let Ok(packages) = pm.FindPackagesByUserSecurityId(&HSTRING::new()) else {
-        return Vec::new();
-    };
-
     let mut seen_aumids: HashSet<String> = HashSet::new();
     let mut out: Vec<AppLaunchEntry> = Vec::new();
 
-    for package in packages {
-        if should_skip_package(&package) {
-            continue;
-        }
-        let Ok(entries_op) = package.GetAppListEntriesAsync() else {
-            continue;
-        };
-        let Ok(entries) = entries_op.join() else {
-            continue;
-        };
-        let count = entries.Size().unwrap_or(0);
-        if count == 0 {
-            continue;
-        }
-
-        let package_family_name = package
-            .Id()
-            .and_then(|id| id.FamilyName())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let install_dir = package
-            .InstalledPath()
-            .ok()
-            .map(|s| s.to_string())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
-        for idx in 0..count {
-            let Ok(entry) = entries.GetAt(idx) else {
+    if let Ok(pm) = PackageManager::new()
+        && let Ok(packages) = pm.FindPackagesByUserSecurityId(&HSTRING::new())
+    {
+        for package in packages {
+            if should_skip_package(&package) {
+                continue;
+            }
+            let Ok(entries_op) = package.GetAppListEntriesAsync() else {
                 continue;
             };
-            let Ok(aumid_h) = entry.AppUserModelId() else {
+            let Ok(entries) = entries_op.join() else {
                 continue;
             };
-            let aumid = aumid_h.to_string().trim().to_string();
-            if aumid.is_empty() {
-                continue;
-            }
-            let aumid_key = aumid.to_ascii_lowercase();
-            if !seen_aumids.insert(aumid_key) {
+            let count = entries.Size().unwrap_or(0);
+            if count == 0 {
                 continue;
             }
 
-            let display_info = entry.DisplayInfo().ok();
-            let display_name = display_info
-                .as_ref()
-                .and_then(|d| d.DisplayName().ok())
+            let package_family_name = package
+                .Id()
+                .and_then(|id| id.FamilyName())
                 .map(|s| s.to_string())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if display_name.is_empty() {
-                continue;
-            }
-            let description = display_info
-                .as_ref()
-                .and_then(|d| d.Description().ok())
+                .unwrap_or_default();
+            let install_dir = package
+                .InstalledPath()
+                .ok()
                 .map(|s| s.to_string())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
 
-            out.push(AppLaunchEntry {
-                shell_launch_path: PathBuf::from(format!(r"shell:AppsFolder\{aumid}")),
-                aumid,
-                display_name,
-                description,
-                package_family_name: package_family_name.clone(),
-                install_dir: install_dir.clone(),
-                logo_rgba: None,
-            });
+            for idx in 0..count {
+                let Ok(entry) = entries.GetAt(idx) else {
+                    continue;
+                };
+                let Ok(aumid_h) = entry.AppUserModelId() else {
+                    continue;
+                };
+                let aumid = aumid_h.to_string().trim().to_string();
+                if aumid.is_empty() {
+                    continue;
+                }
+                let aumid_key = aumid.to_ascii_lowercase();
+                if !seen_aumids.insert(aumid_key) {
+                    continue;
+                }
+
+                let display_info = entry.DisplayInfo().ok();
+                let display_name = display_info
+                    .as_ref()
+                    .and_then(|d| d.DisplayName().ok())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if display_name.is_empty() {
+                    continue;
+                }
+                let description = display_info
+                    .as_ref()
+                    .and_then(|d| d.Description().ok())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+
+                out.push(AppLaunchEntry {
+                    shell_launch_path: PathBuf::from(format!(r"shell:AppsFolder\{aumid}")),
+                    aumid,
+                    display_name,
+                    description,
+                    package_family_name: package_family_name.clone(),
+                    install_dir: install_dir.clone(),
+                    logo_rgba: None,
+                });
+            }
         }
     }
+
+    // Supplement with `FOLDERID_AppsFolder` (`shell:AppsFolder`), the exact namespace Windows
+    // Start Menu enumerates, so packaged MSIX apps (like `Claude`) and Squirrel/Centennial apps
+    // are always discovered even when WinRT `PackageManager` omits or denies a package.
+    let supplement = super::apps_folder::enumerate_shell_apps_folder();
+    super::apps_folder::merge_apps_folder_supplement(&mut out, supplement);
 
     out.sort_by(|a, b| {
         a.display_name
@@ -844,7 +847,23 @@ impl CatalogDedupIndex {
                     .filter(|p| !is_virtual_shell_apps_path(p))
                     .and_then(normalize_path_key)
                     .is_some_and(|pk| path_is_inside_dir(&pk, dir_key));
-                exe_matches || launch_matches
+                if !(exe_matches || launch_matches) {
+                    return false;
+                }
+                // Never let an unrelated internal helper `.exe` registered inside `uwp.install_dir`
+                // (e.g. `App Paths\claude-make-data-folder.exe` inside `WindowsApps\Claude_*`)
+                // swallow the real packaged MSIX/UWP application entry.
+                let is_shortcut_file = existing
+                    .launch_path
+                    .as_deref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+                let existing_name = normalize_display_name(&existing.title);
+                existing.is_desktop_source
+                    || is_shortcut_file
+                    || existing_name.is_empty()
+                    || existing_name == uwp_name_key
             });
         }
 
@@ -883,7 +902,13 @@ impl CatalogDedupIndex {
         ) {
             let slot = &mut self.entries[idx];
             // Desktop title and custom icon_path take strict precedence; enrich AUMID + Logo.
-            if !slot.is_desktop_source && slot.title.trim().is_empty() {
+            // Raw `\WindowsApps\` executables cannot be launched directly outside the package
+            // container, so upgrade them to the official packaged title and `shell:AppsFolder` path.
+            let launch_in_windows_apps = slot
+                .launch_path
+                .as_deref()
+                .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains(r"\windowsapps\"));
+            if !slot.is_desktop_source && (slot.title.trim().is_empty() || launch_in_windows_apps) {
                 slot.title = uwp.display_name;
             }
             if slot.subtitle.is_empty() && !uwp.description.is_empty() {
@@ -893,7 +918,7 @@ impl CatalogDedupIndex {
             if slot.install_dir.is_none() {
                 slot.install_dir = uwp.install_dir;
             }
-            if slot.launch_path.is_none() {
+            if slot.launch_path.is_none() || (!slot.is_desktop_source && launch_in_windows_apps) {
                 slot.launch_path = Some(uwp.shell_launch_path);
             }
             if slot.logo_rgba.is_none() && uwp.logo_rgba.is_some() {

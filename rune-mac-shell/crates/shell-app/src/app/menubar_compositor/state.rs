@@ -47,6 +47,8 @@ pub(crate) struct MenuBarCompositorState {
     pub(crate) blur_percent: u32,
     pub(crate) fullscreen_hidden: bool,
     pub(crate) backdrop_visible_applied: bool,
+    pub(crate) slide_progress: f32,
+    pub(crate) slide_progress_applied: f32,
     pub(crate) capture_regions: InteractiveHitRegions,
     pub(crate) surface_subclass: Option<MenuSurfaceSubclass>,
     pub(crate) pending_dpi_slot: Option<Arc<PendingDpiSlot>>,
@@ -74,6 +76,8 @@ impl MenuBarCompositorState {
             blur_percent: 100,
             fullscreen_hidden: false,
             backdrop_visible_applied: false,
+            slide_progress: 1.0,
+            slide_progress_applied: 1.0,
             capture_regions: InteractiveHitRegions::new(),
             surface_subclass: None,
             pending_dpi_slot: None,
@@ -111,8 +115,12 @@ impl MenuBarCompositorState {
             return None;
         }
         if self.size_dip.0 > 0.0 && self.size_dip.1 > 0.0 {
+            let p = self.slide_progress.clamp(0.0, 1.0);
+            if p <= 0.01 {
+                return None;
+            }
             Some((
-                BackdropRegion::new(0.0, 0.0, self.size_dip.0, self.size_dip.1, 0.0),
+                BackdropRegion::new(0.0, 0.0, self.size_dip.0, self.size_dip.1 * p, 0.0),
                 self.dpi_scale.max(0.5),
             ))
         } else {
@@ -122,12 +130,17 @@ impl MenuBarCompositorState {
 
     pub(crate) fn reconcile_backdrop_visibility(&mut self, force_update: bool) {
         let desired = self.desired_backdrop_region();
+        let opacity = (self.slide_progress.clamp(0.0, 1.0) * 1.35).min(1.0);
         if let Some(backdrop) = self.backdrop.as_mut() {
             match desired {
                 Some((region, scale)) => {
                     if force_update || !self.backdrop_visible_applied {
+                        let _ = backdrop.set_opacity(opacity);
                         match backdrop.update_region(region, scale) {
-                            Ok(()) => self.backdrop_visible_applied = true,
+                            Ok(()) => {
+                                self.backdrop_visible_applied = true;
+                                self.slide_progress_applied = self.slide_progress;
+                            }
                             Err(err) => eprintln!(
                                 "[shell-app] MenuBar HostBackdrop update_region failed: {err}"
                             ),
@@ -138,12 +151,31 @@ impl MenuBarCompositorState {
                     if force_update || self.backdrop_visible_applied {
                         let _ = backdrop.hide();
                         self.backdrop_visible_applied = false;
+                        self.slide_progress_applied = self.slide_progress;
                     }
                 }
             }
         } else {
             self.backdrop_visible_applied = false;
         }
+    }
+
+    /// Synchronizes DirectComposition `HostBackdrop` height & opacity with the presented MenuBar
+    /// slide-in / slide-out progress (`0.0` hidden -> `1.0` resting) so the frosted glass bar
+    /// glides seamlessly in lockstep with Rune's `menubar-root` content.
+    pub(crate) fn sync_slide_progress(&mut self, progress: f32) {
+        let p = progress.clamp(0.0, 1.0);
+        if (self.slide_progress_applied - p).abs() < 0.005
+            && (p <= 0.01 || p >= 0.995 || self.backdrop_visible_applied)
+        {
+            self.slide_progress = p;
+            return;
+        }
+        self.slide_progress = p;
+        if self.fullscreen_hidden {
+            return;
+        }
+        self.reconcile_backdrop_visibility(true);
     }
 
     pub(crate) fn current_monitor_context(&self, runtime: &ShellRuntime) -> PopoverMonitorContext {
@@ -227,19 +259,19 @@ impl MenuBarCompositorState {
     }
 
     pub(crate) fn begin_fullscreen_hide(&mut self) {
-        self.fullscreen_hidden = true;
-        self.backdrop_visible_applied = false;
         if self.hwnd == 0 {
-            return;
+            self.fullscreen_hidden = true;
+            self.backdrop_visible_applied = false;
         }
-        if let Some(backdrop) = self.backdrop.as_mut() {
-            let _ = backdrop.hide();
-        }
+        // Keep the window & backdrop alive during the slide-up animation; `sync_slide_progress`
+        // shrinks and fades the backdrop smoothly until `finish_fullscreen_hide()` hides the HWND.
     }
 
     pub(crate) fn finish_fullscreen_hide(&mut self) {
         self.fullscreen_hidden = true;
         self.backdrop_visible_applied = false;
+        self.slide_progress = 0.0;
+        self.slide_progress_applied = 0.0;
         if let Some(ref sub) = self.surface_subclass {
             sub.set_paint_suppressed(true);
         }
@@ -254,14 +286,33 @@ impl MenuBarCompositorState {
     }
 
     pub(crate) fn begin_fullscreen_show(&mut self) {
+        self.begin_fullscreen_show_animated(false);
+    }
+
+    /// Reveals the MenuBar HWND for slide-in (keeping the frosted `HostBackdrop` at `0` height
+    /// until the first animated frame presents when `!reduce_motion`, preventing a static glass
+    /// slab pop-in flash).
+    pub(crate) fn begin_fullscreen_show_animated(&mut self, reduce_motion: bool) {
         self.fullscreen_hidden = false;
+        if reduce_motion {
+            self.slide_progress = 1.0;
+            self.slide_progress_applied = 1.0;
+        } else if self.slide_progress <= 0.01 {
+            self.slide_progress = 0.0;
+            self.slide_progress_applied = 0.0;
+            self.backdrop_visible_applied = false;
+        }
         if let Some(ref sub) = self.surface_subclass {
             sub.set_paint_suppressed(false);
         }
         if self.hwnd == 0 {
             return;
         }
-        let restore_region = self.desired_backdrop_region();
+        let restore_region = if reduce_motion {
+            self.desired_backdrop_region()
+        } else {
+            None
+        };
         match set_menubar_fullscreen_hidden(
             self.hwnd,
             false,
@@ -287,6 +338,7 @@ impl MenuBarCompositorState {
 
     pub(crate) fn finish_fullscreen_show(&mut self) {
         self.fullscreen_hidden = false;
+        self.slide_progress = 1.0;
         self.apply_geometry(self.size_dip.0, self.size_dip.1, self.dpi_scale);
         if self.hwnd != 0 {
             let _ = ensure_menubar_overlay_topmost_interactive(self.hwnd);

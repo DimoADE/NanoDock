@@ -423,3 +423,274 @@ fn start_menu_dismiss_target_protects_card_and_dismisses_shadow_margin_and_deskt
     assert!(!should_dismiss_outside_click_any_rect(960, 540, &fs_rects, &fs_triggers));
     assert!(should_dismiss_outside_click_any_rect(2200, 540, &fs_rects, &fs_triggers));
 }
+
+#[test]
+fn start_menu_and_launchpad_search_find_msix_claude_even_when_source_is_desktop_only() {
+    use shell_ui::{DockState, MenuBarState, PopoverState, SpotlightState};
+    use shell_win32::{PinStore, ShellSettingsStore, SpotlightIndexer, SpotlightItemKind};
+
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("rune_claude_search_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp dir");
+
+    let mut settings_store = ShellSettingsStore::load_or_default_at(base.join("settings.json"));
+    // User restricted Launchpad grid to Desktop-only (`source == 3`); Start Menu & Launchpad
+    // search must still find installed MSIX apps such as `Claude`.
+    settings_store.settings_mut().preferences.source = 3;
+    let _ = settings_store.save();
+
+    let layout = crate::layout::compute_shell_layout_from_metrics(MonitorMetrics::from_raw(
+        0, 0, 1920, 1080, 96,
+    ));
+    let mb_app = rune::App::new(rune::AppSpec::new(
+        "Test MB",
+        layout.menubar_size_dip,
+        MenuBarState::default,
+        shell_ui::menubar_view,
+    ));
+    let dock_app = rune::App::new(rune::AppSpec::new(
+        "Test Dock",
+        layout.dock_size_dip,
+        DockState::default,
+        shell_ui::dock_view,
+    ));
+    let pop_app = rune::App::new(rune::AppSpec::new(
+        "Test Pop",
+        (320.0, 240.0),
+        PopoverState::default,
+        shell_ui::popover_view,
+    ));
+    let sp_app = rune::App::new(rune::AppSpec::new(
+        "Test Spotlight",
+        (640.0, 64.0),
+        SpotlightState::default,
+        shell_ui::spotlight_view,
+    ));
+
+    let pin_store = PinStore::load_or_seed_at(base.join("pins.json"), Vec::new);
+    let desktop_app = SpotlightEntry {
+        id: "app:desktop_note".into(),
+        title: "Desktop Note".into(),
+        subtitle: "Application".into(),
+        kind: SpotlightItemKind::Application,
+        category: AppCategory::Utilities,
+        launch_path: Some(PathBuf::from(r"C:\Users\demo\Desktop\Desktop Note.lnk")),
+        hwnd: None,
+        command_id: None,
+        icon_path: None,
+        aumid: None,
+    };
+    let indexer = SpotlightIndexer::with_preloaded_apps(vec![desktop_app.clone()]);
+    let runtime = Arc::new(ShellRuntime::new(
+        layout,
+        true,
+        Arc::new(crate::state::UiIconStore::default()),
+        mb_app.handle(),
+        dock_app.handle(),
+        pop_app.handle(),
+        sp_app.handle(),
+        Vec::new(),
+        pin_store,
+        settings_store,
+        UiLocale::ZhCn,
+        false,
+        Some(indexer),
+    ));
+
+    runtime.set_discovered_uwp_apps(vec![crate::os_services::AppLaunchEntry {
+        aumid: "Claude_pzs8sxrjxfjjc!Claude".into(),
+        display_name: "Claude".into(),
+        description: "Desktop application for Claude.ai".into(),
+        package_family_name: "Claude_pzs8sxrjxfjjc".into(),
+        install_dir: Some(PathBuf::from(
+            r"C:\Program Files\WindowsApps\Claude_19.39161.4.0_x64__pzs8sxrjxfjjc",
+        )),
+        shell_launch_path: PathBuf::from(r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude"),
+        logo_rgba: None,
+    }]);
+
+    // 1. Nano Start Menu search finds Claude even when `fallback_catalog` only has Desktop Note.
+    let session_icons = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let (start_items, _, _) = super::start_search::run_start_menu_search(
+        "claude",
+        &runtime,
+        std::slice::from_ref(&desktop_app),
+        &session_icons,
+    );
+    assert!(
+        start_items.iter().any(|i| i.title == "Claude"),
+        "Nano Start Menu search must find MSIX Claude even under source=3; got {:?}",
+        start_items.iter().map(|i| &i.title).collect::<Vec<_>>()
+    );
+
+    // 2. Launchpad search also finds Claude under source=3.
+    let lp_hits = super::catalog::filter_apps_for_launcher(
+        &runtime,
+        &[desktop_app],
+        "claude",
+        AppsLauncherCategory::All,
+        true,
+    );
+    assert!(
+        lp_hits.iter().any(|e| e.title == "Claude"),
+        "Launchpad search must find MSIX Claude even under source=3; got {:?}",
+        lp_hits.iter().map(|e| &e.title).collect::<Vec<_>>()
+    );
+
+    // 3. Dock FileExplorer title localization checks.
+    let exp_entry = shell_win32::DockAppEntry {
+        app_id: r"c:\windows\explorer.exe".into(),
+        title: "FileExplorer".into(),
+        exe_path: Some(PathBuf::from(r"C:\Windows\explorer.exe")),
+        launch_path: Some(PathBuf::from(r"C:\Windows\explorer.exe")),
+        hwnds: Vec::new(),
+        windows: Vec::new(),
+        is_pinned: true,
+        is_running: false,
+        is_active: false,
+        is_flashing: false,
+        unread_count: 0,
+        first_seen_seq: 0,
+    };
+    assert_eq!(
+        crate::state::localized_dock_entry_title(&exp_entry, shell_ui::UiLocale::ZhCn),
+        "文件资源管理器"
+    );
+    assert_eq!(
+        crate::state::localized_dock_entry_title(&exp_entry, shell_ui::UiLocale::ZhTw),
+        "檔案總管"
+    );
+    assert_eq!(
+        crate::state::localized_dock_entry_title(&exp_entry, shell_ui::UiLocale::EnUs),
+        "File Explorer"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn settings_launcher_mode_restores_floating_and_fullscreen_behavior() {
+    use shell_ui::{
+        DockState, MenuBarState, PopoverState, SpotlightState,
+        settings_window::{Change, Control, Label},
+    };
+    use shell_win32::dock_store::LauncherMode;
+    use shell_win32::{PinStore, ShellSettingsStore, SpotlightIndexer};
+
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("rune_launcher_mode_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp dir");
+
+    let layout = crate::layout::compute_shell_layout_from_metrics(MonitorMetrics::from_raw(
+        0, 0, 1920, 1080, 96,
+    ));
+    let mb_app = rune::App::new(rune::AppSpec::new(
+        "Test MB",
+        layout.menubar_size_dip,
+        MenuBarState::default,
+        shell_ui::menubar_view,
+    ));
+    let dock_app = rune::App::new(rune::AppSpec::new(
+        "Test Dock",
+        layout.dock_size_dip,
+        DockState::default,
+        shell_ui::dock_view,
+    ));
+    let pop_app = rune::App::new(rune::AppSpec::new(
+        "Test Pop",
+        (320.0, 240.0),
+        PopoverState::default,
+        shell_ui::popover_view,
+    ));
+    let sp_app = rune::App::new(rune::AppSpec::new(
+        "Test Spotlight",
+        (640.0, 64.0),
+        SpotlightState::default,
+        shell_ui::spotlight_view,
+    ));
+
+    let settings_store = ShellSettingsStore::load_or_default_at(base.join("settings.json"));
+    let pin_store = PinStore::load_or_seed_at(base.join("pins.json"), Vec::new);
+    let runtime = Arc::new(ShellRuntime::new(
+        layout,
+        true,
+        Arc::new(crate::state::UiIconStore::default()),
+        mb_app.handle(),
+        dock_app.handle(),
+        pop_app.handle(),
+        sp_app.handle(),
+        Vec::new(),
+        pin_store,
+        settings_store,
+        UiLocale::ZhCn,
+        false,
+        Some(SpotlightIndexer::with_preloaded_apps(Vec::new())),
+    ));
+
+    // 1. Settings page 3 (`启动台`) exposes `Label::Mode` right below `Label::Visible`.
+    let initial = runtime.settings_data();
+    assert_eq!(initial.pages[3][0].0, Label::Visible);
+    assert_eq!(initial.pages[3][1].0, Label::Mode);
+    assert!(matches!(
+        &initial.pages[3][1].1,
+        Control::Choice(1, opts) if opts == &["浮窗", "经典全屏"]
+    ));
+
+    // 2. Switching `Label::Mode` to 0 (`浮窗`) persists `FloatingMacOS26` and opens floating Launchpad.
+    runtime
+        .change_preference(Change::Set(Label::Mode, 0))
+        .expect("set floating mode");
+    let floating_data = runtime.settings_data();
+    assert!(matches!(
+        &floating_data.pages[3][1].1,
+        Control::Choice(0, opts) if opts == &["浮窗", "经典全屏"]
+    ));
+    assert_eq!(
+        runtime.settings_store.lock().unwrap().settings().launcher_mode,
+        LauncherMode::FloatingMacOS26
+    );
+
+    let popovers = Arc::new(std::sync::Mutex::new(
+        crate::popovers::PopoverController::new(String::new(), true),
+    ));
+    let mut ctrl = AppsLauncherController::new(true);
+    let mut state = AppsLauncherState::new(AppsLauncherCallbacks::default());
+    ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);
+    assert!(ctrl.is_open());
+    assert!(!ctrl.fullscreen);
+    assert!(!ctrl.opened_as_start_menu);
+    assert!(state.classic.is_none());
+
+    // 3. Footer `OpenLaunchpad` override opens fullscreen even while `launcher_mode` is Floating.
+    ctrl.open_fullscreen_launchpad_with_state(&mut state, None, &runtime, &popovers);
+    assert!(ctrl.is_open());
+    assert!(ctrl.fullscreen);
+    assert!(state.classic.is_some());
+
+    // 4. Pressing Launchpad toggle again closes it instead of re-opening floating.
+    ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);
+    assert!(!ctrl.is_open());
+
+    // 5. Switching `Label::Mode` back to 1 (`经典全屏`) opens fullscreen Launchpad while Start Menu stays floating.
+    runtime
+        .change_preference(Change::Set(Label::Mode, 1))
+        .expect("set classic fullscreen mode");
+    assert_eq!(
+        runtime.settings_store.lock().unwrap().settings().launcher_mode,
+        LauncherMode::ClassicFullscreen
+    );
+    ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);
+    assert!(ctrl.is_open());
+    assert!(ctrl.fullscreen);
+    assert!(state.classic.is_some());
+
+    ctrl.toggle_start_menu_with_state(&mut state, None, &runtime, &popovers);
+    assert!(ctrl.is_open());
+    assert!(!ctrl.fullscreen);
+    assert!(ctrl.opened_as_start_menu);
+    assert!(state.classic.is_none());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

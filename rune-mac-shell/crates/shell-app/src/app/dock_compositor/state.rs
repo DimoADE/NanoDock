@@ -1,5 +1,8 @@
+use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use rune::WindowHandle;
 use shell_compositor::{
@@ -9,6 +12,8 @@ use shell_compositor::{
 };
 use shell_ui::{DOCK_AUTO_HIDE_OFFSET_Y_DIP, DOCK_WINDOW_HEIGHT_DIP, DockBoundsDip};
 use shell_win32::OleDropTargetGuard;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 
 use crate::layout::ShellWindowLayout;
 use crate::os_services::live_window_capture::dock::worker::BackdropCapture;
@@ -47,7 +52,27 @@ pub(crate) struct DockCompositorState {
     pub(crate) latest_bounds: Option<DockBoundsDip>,
     pub(crate) latest_hit_rect: Option<DockBoundsDip>,
     pub(crate) last_hit_rect_px: Option<RectPx>,
-    latest_lens_rect_px: Option<[i32; 4]>,
+    pub(crate) latest_lens_rect_px: Option<[i32; 4]>,
+    pub(crate) migration_cloaked: bool,
+    pub(crate) migration_ready_to_uncloak: bool,
+    pub(crate) migration_cloaked_at: Option<Instant>,
+}
+
+const DOCK_MIGRATION_CLOAK_SAFETY_MS: u64 = 180;
+
+fn set_dock_window_dwm_cloaked(hwnd: isize, cloaked: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let val: u32 = u32::from(cloaked);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            HWND(hwnd as *mut c_void),
+            DWMWA_CLOAK,
+            (&val as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
 }
 
 impl DockCompositorState {
@@ -74,6 +99,64 @@ impl DockCompositorState {
             latest_hit_rect: None,
             last_hit_rect_px: None,
             latest_lens_rect_px: None,
+            migration_cloaked: false,
+            migration_ready_to_uncloak: false,
+            migration_cloaked_at: None,
+        }
+    }
+
+    /// Cloaks the Dock HWND via `DWMWA_CLOAK = 1` and hides `HostBackdrop` before a cross-monitor
+    /// reposition so the old swapchain, `WM_DPICHANGED` rescale bounce, and dual surface
+    /// reconfigurations never flash on screen while keeping `IsWindowVisible == true` for Rune.
+    pub(crate) fn begin_migration_cloak(&mut self) {
+        if let Some(backdrop) = self.backdrop.as_mut() {
+            let _ = backdrop.hide();
+        }
+        self.latest_lens_rect_px = None;
+        self.sync_capture();
+        if self.hwnd != 0 {
+            if !self.migration_cloaked {
+                set_dock_window_dwm_cloaked(self.hwnd, true);
+            }
+            self.migration_cloaked = true;
+            self.migration_ready_to_uncloak = false;
+            self.migration_cloaked_at = Some(Instant::now());
+        }
+    }
+
+    /// Marks Phase 2 DPI & `wgpu::Surface` sync complete so the next `on_frame_drawn` lifts
+    /// `DWMWA_CLOAK` atomically once the target monitor's first crisp frame is presented.
+    pub(crate) fn mark_migration_sync_ready(&mut self) {
+        if self.migration_cloaked {
+            self.migration_ready_to_uncloak = true;
+        }
+    }
+
+    /// Lifts `DWMWA_CLOAK` once Phase 2 has completed and a matching frame has presented (or when
+    /// forced by teardown / fullscreen-hide / safety timeout).
+    pub(crate) fn finish_migration_uncloak_if_ready(&mut self, force: bool) {
+        if self.migration_cloaked && (self.migration_ready_to_uncloak || force) {
+            self.migration_cloaked = false;
+            self.migration_ready_to_uncloak = false;
+            self.migration_cloaked_at = None;
+            set_dock_window_dwm_cloaked(self.hwnd, false);
+            if force && !self.fullscreen_hidden && !self.auto_hidden {
+                if let Some(bounds) = self.latest_bounds {
+                    self.apply_bounds(bounds);
+                }
+                self.sync_capture();
+            }
+        }
+    }
+
+    /// Safety deadline guaranteeing the Dock can never remain cloaked if a redraw is suppressed.
+    pub(crate) fn release_expired_migration_cloak(&mut self) {
+        if self.migration_cloaked
+            && self
+                .migration_cloaked_at
+                .is_some_and(|at| at.elapsed() >= Duration::from_millis(DOCK_MIGRATION_CLOAK_SAFETY_MS))
+        {
+            self.finish_migration_uncloak_if_ready(true);
         }
     }
 
@@ -114,14 +197,18 @@ impl DockCompositorState {
         }
     }
 
-    fn sync_capture(&mut self) {
+    pub(crate) fn sync_capture(&mut self) {
         if let Some(capture) = &mut self.capture {
             capture.sync_with_lens(
                 self.hwnd,
                 self.window_pos_px,
                 self.window_size_px,
                 self.latest_lens_rect_px,
-                !self.fullscreen_hidden && !self.auto_hidden && !self.reduce_transparency && self.blur_percent > 0,
+                !self.fullscreen_hidden
+                    && !self.auto_hidden
+                    && !self.reduce_transparency
+                    && !self.migration_cloaked
+                    && self.blur_percent > 0,
                 self.allow_screenshots,
             );
         }
@@ -172,7 +259,9 @@ impl DockCompositorState {
                 keep_open_popover_above_dock(&rt);
             }
         }
-        if let Some(bounds) = self.latest_bounds {
+        if let Some(bounds) = self.latest_bounds
+            && !self.migration_cloaked
+        {
             self.apply_bounds(bounds);
         }
     }
@@ -199,6 +288,7 @@ impl DockCompositorState {
             return;
         }
         if hidden {
+            self.finish_migration_uncloak_if_ready(true);
             self.sync_vsync_hidden_flag();
             if let Some(sub) = self.subclass.as_ref() {
                 sub.set_paint_suppressed(true);
@@ -240,8 +330,10 @@ impl DockCompositorState {
                 }
             } else {
                 self.hit_regions.set_click_through_all(false);
-                let bounds = self.latest_bounds.unwrap_or(resting_bounds);
-                self.apply_bounds(bounds);
+                if !self.migration_cloaked {
+                    let bounds = self.latest_bounds.unwrap_or(resting_bounds);
+                    self.apply_bounds(bounds);
+                }
             }
         }
     }
@@ -285,6 +377,12 @@ impl DockCompositorState {
         if self.fullscreen_hidden {
             return;
         }
+        if self.migration_cloaked && !self.migration_ready_to_uncloak {
+            if let Some(backdrop) = self.backdrop.as_mut() {
+                let _ = backdrop.hide();
+            }
+            return;
+        }
         if self.auto_hidden {
             self.hit_regions.set_click_through_all(true);
             self.hit_regions.clear();
@@ -312,6 +410,7 @@ impl DockCompositorState {
                     let _ = backdrop.hide();
                 }
             }
+            self.finish_migration_uncloak_if_ready(false);
             return;
         }
 
@@ -351,6 +450,10 @@ impl DockCompositorState {
             } else {
                 let _ = backdrop.hide();
             }
+        }
+        if self.migration_cloaked && self.migration_ready_to_uncloak {
+            self.finish_migration_uncloak_if_ready(false);
+            self.sync_capture();
         }
     }
 
@@ -487,4 +590,48 @@ fn compute_lens_rect_px(
         x1.clamp(window_pos_px.0, win_x1),
         y1.clamp(window_pos_px.1, win_y1),
     ]
+}
+
+#[cfg(test)]
+mod migration_cloak_tests {
+    use super::*;
+
+    #[test]
+    fn migration_cloak_holds_through_old_frame_and_uncloaks_after_phase2_present() {
+        let mut dc = DockCompositorState::new();
+        dc.hwnd = 0; // headless: no Win32 DWM call
+        dc.migration_cloaked = true;
+        dc.migration_ready_to_uncloak = false;
+        dc.migration_cloaked_at = Some(Instant::now());
+
+        let bounds = DockBoundsDip {
+            x: 400.0,
+            y: 40.0,
+            width: 500.0,
+            height: 64.0,
+            radius: 18.0,
+        };
+        // Pre-Phase-2 stale frame must NOT lift the migration cloak.
+        dc.sync_presented_frame(bounds, bounds, false);
+        assert!(dc.migration_cloaked);
+        assert!(!dc.migration_ready_to_uncloak);
+
+        // After Phase 2 finishes geometry/DPI sync, the next presented frame uncloaks atomically.
+        dc.mark_migration_sync_ready();
+        assert!(dc.migration_ready_to_uncloak);
+        dc.sync_presented_frame(bounds, bounds, false);
+        assert!(!dc.migration_cloaked);
+        assert!(!dc.migration_ready_to_uncloak);
+    }
+
+    #[test]
+    fn migration_cloak_safety_timeout_recovers_if_redraw_never_arrives() {
+        let mut dc = DockCompositorState::new();
+        dc.migration_cloaked = true;
+        dc.migration_ready_to_uncloak = false;
+        dc.migration_cloaked_at =
+            Some(Instant::now() - Duration::from_millis(DOCK_MIGRATION_CLOAK_SAFETY_MS + 20));
+        dc.release_expired_migration_cloak();
+        assert!(!dc.migration_cloaked);
+    }
 }

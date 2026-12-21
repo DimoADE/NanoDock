@@ -104,6 +104,9 @@ impl WindowEcologyState {
         }
 
         if modes_refreshed {
+            if let Some(sm) = runtime.stage_manager_handle() {
+                sm.notify_active_window_geometry_changed();
+            }
             self.sync_primary_modes_and_menubar_backdrop(runtime, menubar_compositor);
             for (_key, wake, _) in runtime.desktop_widgets_surfaces_snapshot() {
                 let dw_hwnd = wake.hwnd();

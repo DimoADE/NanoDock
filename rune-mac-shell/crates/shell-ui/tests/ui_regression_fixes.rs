@@ -1421,4 +1421,50 @@ fn three_state_full_shell_and_widgets_polish_snapshots_and_concentric_invariants
     }
 }
 
+#[test]
+fn window_fan_top_right_controls_render_cleanly_in_light_dark_and_reduce_transparency() {
+    use shell_ui::{RgbaImage, WindowFanCard};
+    let gpu = Gpu::headless();
+    let mut renderer = Renderer::new(&gpu.device, rune::render::OFFSCREEN_FORMAT);
+    let scale = 2.0_f32;
+    let light_thumb = RgbaImage::new(220, 140, make_solid_icon_rgba(220, [242, 245, 250])[..220 * 140 * 4].to_vec()).unwrap();
+    let dark_thumb = RgbaImage::new(220, 140, make_solid_icon_rgba(220, [26, 30, 42])[..220 * 140 * 4].to_vec()).unwrap();
+    let icon_img = RgbaImage::new(64, 64, make_solid_icon_rgba(64, [44, 152, 255])).unwrap();
+
+    for (tag, dark, rt_flag) in [
+        ("window_fan_controls_light", false, false),
+        ("window_fan_controls_dark", true, false),
+        ("window_fan_controls_rt", false, true),
+    ] {
+        let content = PopoverContent::WindowFan {
+            app_id: "edge".into(),
+            app_name: "Microsoft Edge".into(),
+            windows: vec![
+                WindowFanCard::new(1, "明亮页面 — 文档预览", true, false).with_thumbnail(Some(light_thumb.clone())),
+                WindowFanCard::new(2, "深色终端 — PowerShell", false, false).with_thumbnail(Some(dark_thumb.clone())),
+                WindowFanCard::new(3, "后台最小化窗口", false, true).with_app_icon(Some(icon_img.clone())),
+            ],
+            locale: UiLocale::ZhCn,
+        };
+        let mut st = PopoverState::new(content, PopoverCallbacks::default());
+        st.dark = dark;
+        st.reduce_transparency = rt_flag;
+        st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
+        st.snap_open_settled();
+        let (w_dip, h_dip) = st.window_size_dip();
+        let mut rt = Runtime::new(st, popover_view, (w_dip, h_dip), Env::new(dark, scale));
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        assert!(rt.presented("window-fan-btn-max-0").is_some());
+        assert!(rt.presented("window-fan-btn-close-0").is_some());
+        let (pw, ph) = ((w_dip * scale).round() as u32, (h_dip * scale).round() as u32);
+        let tgt = Offscreen::new(&gpu.device, pw, ph);
+        macos_optical::render_runtime_to_offscreen(&mut renderer, &gpu.device, &gpu.queue, &tgt, &mut rt);
+        let px = tgt.read(&gpu.device);
+        assert_outer_1px_alpha_zero(&px, pw, ph, tag);
+        save_artifact_png(&format!("{tag}.png"), pw, ph, &px);
+    }
+}
+
+
 

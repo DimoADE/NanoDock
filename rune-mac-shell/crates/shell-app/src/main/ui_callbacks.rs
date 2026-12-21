@@ -18,7 +18,8 @@ use crate::app::dock_compositor::{
 use crate::app::tray_hover::{TrayHoverSessionState, build_live_menubar_callbacks};
 use crate::apps_launcher::build_apps_launcher_callbacks;
 use crate::popovers::{
-    PopoverMonitorContext, build_popover_callbacks, handle_window_fan_select_action,
+    PopoverMonitorContext, build_popover_callbacks, handle_window_fan_close_action,
+    handle_window_fan_maximize_action, handle_window_fan_select_action,
     open_dock_app_context_menu, open_dock_settings_menu, open_downloads_stack_context_menu,
     open_downloads_stack_popover, open_recycle_bin_context_menu,
 };
@@ -191,6 +192,18 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
         }
         handle_window_fan_select_action(hwnd, is_minimized, &rt_fan_sel);
     });
+    let rt_fan_max = Arc::clone(runtime);
+    let pop_fan_max = Arc::clone(&hosts.popover_controller);
+    let on_window_fan_maximize = Arc::new(move |hwnd: isize, is_minimized: bool| {
+        if let Ok(mut ctrl) = pop_fan_max.lock() {
+            ctrl.close(&rt_fan_max);
+        }
+        handle_window_fan_maximize_action(hwnd, is_minimized, &rt_fan_max);
+    });
+    let rt_fan_close = Arc::clone(runtime);
+    let on_window_fan_close = Arc::new(move |hwnd: isize| {
+        handle_window_fan_close_action(hwnd, &rt_fan_close);
+    });
     let preview_runtime = Arc::downgrade(runtime);
     let on_window_fan_preview = Arc::new(move |hwnd: Option<isize>| {
         let Some(rt) = preview_runtime.upgrade() else {
@@ -220,6 +233,8 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
     surface.popover_handle.update_if(move |state, _| {
         state.callbacks = pop_cbs;
         state.set_on_window_fan_select(Some(on_window_fan_select));
+        state.set_on_window_fan_maximize(Some(on_window_fan_maximize));
+        state.set_on_window_fan_close(Some(on_window_fan_close));
         state.on_window_fan_preview = Some(on_window_fan_preview);
         state.set_on_submenu_changed(Some(on_submenu_changed));
         false
@@ -240,6 +255,7 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
     let apps_cbs = build_apps_launcher_callbacks(
         Arc::clone(runtime),
         Arc::clone(&hosts.apps_launcher_controller),
+        Arc::clone(&hosts.popover_controller),
     );
     surface.apps_launcher_handle.update_if(move |state, _| {
         state.callbacks = apps_cbs;

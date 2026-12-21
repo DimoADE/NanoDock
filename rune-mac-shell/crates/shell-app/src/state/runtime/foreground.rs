@@ -288,17 +288,26 @@ impl ShellRuntime {
     /// native taskbar, or no user window is foreground).
     pub fn active_foreground_target_hwnd(&self) -> Option<isize> {
         let active = self.active_foreground_hwnd.load(Ordering::Acquire);
-        if active == 0 || self.is_own_hwnd(active) {
-            if active != 0 {
-                self.active_foreground_hwnd.store(0, Ordering::Release);
+        if active != 0 && !self.is_own_hwnd(active) {
+            if self.is_headless || is_manageable_foreground_window(active) {
+                return Some(active);
             }
-            return None;
-        }
-        if !self.is_headless && !is_manageable_foreground_window(active) {
             self.active_foreground_hwnd.store(0, Ordering::Release);
-            return None;
+        } else if active != 0 {
+            self.active_foreground_hwnd.store(0, Ordering::Release);
         }
-        Some(active)
+        if !self.is_headless {
+            let live_fg = get_foreground_info().hwnd;
+            if live_fg != 0
+                && !self.is_own_hwnd(live_fg)
+                && is_manageable_foreground_window(live_fg)
+            {
+                self.active_foreground_hwnd.store(live_fg, Ordering::Release);
+                self.last_target_hwnd.store(live_fg, Ordering::Release);
+                return Some(live_fg);
+            }
+        }
+        None
     }
 
     /// Updates `active_foreground_hwnd` & `last_target_hwnd` if `hwnd` is a valid, manageable

@@ -102,26 +102,46 @@ pub enum StageDockRoute {
     PassThroughToDock,
 }
 
+/// Resolves whether a Dock click targets an app currently on `active_stage`.
+///
+/// When an app is stashed into the background sidebar via `LayeredAlpha` or `DwmCloak`, Windows
+/// can leave `GetForegroundWindow()` pointing at that invisible cloaked HWND so `decide_dock_click`
+/// still classifies the second click as `MinimizeForegroundApp`. Never promote a strictly
+/// background sidebar app (`!is_in_active_stage && is_in_background_sidebar`) into `is_active`,
+/// otherwise clicking the Dock icon a second time would re-stash (no-op) instead of restoring.
+#[inline]
+pub fn resolve_stage_dock_active_flag(
+    is_in_active_stage: bool,
+    is_in_background_sidebar: bool,
+    is_foreground_minimize_intent: bool,
+    any_window_managed: bool,
+) -> bool {
+    is_in_active_stage
+        || (!is_in_background_sidebar && is_foreground_minimize_intent && any_window_managed)
+}
+
 /// Single authoritative routing policy for Dock clicks while Stage Manager is enabled.
 ///
-/// Matches macOS Stage Manager Dock semantics:
 /// - `Alt + Click` pulls a running app's background group into `active_stage`;
-/// - Clicking an active app cycles to its next background window (One at a Time) or keeps it
-///   frontmost (never destructively stashing the active stage to an empty desktop);
-/// - Clicking a background app activates its most-recently-used sidebar group.
+/// - Plain left-click on the currently active foreground app (`is_foreground_minimize_intent`)
+///   folds it into the Stage Manager sidebar via 3D flight (`StageStashActiveApp`, 0 Genie);
+/// - Clicking an inactive companion app on stage or a background sidebar app promotes/restores it.
 #[inline]
 pub fn decide_stage_dock_click_route(
     stage_enabled: bool,
     alt_held: bool,
     is_in_active_stage: bool,
     is_in_background_sidebar: bool,
-    _is_foreground_minimize_intent: bool,
+    is_foreground_minimize_intent: bool,
 ) -> StageDockRoute {
     if !stage_enabled {
         return StageDockRoute::PassThroughToDock;
     }
     if alt_held && (is_in_background_sidebar || is_in_active_stage) {
         return StageDockRoute::StageActivateOrPull { alt_held: true };
+    }
+    if is_in_active_stage && is_foreground_minimize_intent {
+        return StageDockRoute::StageStashActiveApp;
     }
     if is_in_active_stage || is_in_background_sidebar {
         return StageDockRoute::StageActivateOrPull { alt_held: false };

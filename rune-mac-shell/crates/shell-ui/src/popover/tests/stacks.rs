@@ -218,6 +218,10 @@ fn window_fan_popover_caps_8_cards_hit_tests_hydrates_thumbnails_and_dispatches_
 
     let selected = Arc::new(Mutex::new(Vec::<(isize, bool)>::new()));
     let selected_cb = Arc::clone(&selected);
+    let maximized = Arc::new(Mutex::new(Vec::<(isize, bool)>::new()));
+    let maximized_cb = Arc::clone(&maximized);
+    let closed = Arc::new(Mutex::new(Vec::<isize>::new()));
+    let closed_cb = Arc::clone(&closed);
     let dismissed = Arc::new(AtomicUsize::new(0));
     let dismissed_cb = Arc::clone(&dismissed);
 
@@ -232,6 +236,12 @@ fn window_fan_popover_caps_8_cards_hit_tests_hydrates_thumbnails_and_dispatches_
     );
     st.set_on_window_fan_select(Some(Arc::new(move |hwnd, is_min| {
         selected_cb.lock().unwrap().push((hwnd, is_min));
+    })));
+    st.set_on_window_fan_maximize(Some(Arc::new(move |hwnd, is_min| {
+        maximized_cb.lock().unwrap().push((hwnd, is_min));
+    })));
+    st.set_on_window_fan_close(Some(Arc::new(move |hwnd| {
+        closed_cb.lock().unwrap().push(hwnd);
     })));
     st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
     st.snap_open_settled();
@@ -278,8 +288,16 @@ fn window_fan_popover_caps_8_cards_hit_tests_hydrates_thumbnails_and_dispatches_
     assert!(rt.presented("window-fan-card-1").is_some());
     assert!(rt.presented("window-fan-card-2").is_some());
     assert!(rt.presented("window-fan-badge-active-0").is_some());
+    assert!(rt.presented("window-fan-btn-max-0").is_some());
+    assert!(rt.presented("window-fan-btn-close-0").is_some());
     assert!(rt.presented("window-fan-badge-min-1").is_none());
     assert!(rt.presented("window-fan-fallback-icon-2").is_some());
+    // Active badge stays top-left while Maximize & Close sit top-right without overlapping.
+    let badge_rect = rt.presented("window-fan-badge-active-0").unwrap().0;
+    let max_rect = rt.presented("window-fan-btn-max-0").unwrap().0;
+    let close_rect = rt.presented("window-fan-btn-close-0").unwrap().0;
+    assert!(badge_rect[0] + badge_rect[2] < max_rect[0]);
+    assert!(max_rect[0] + max_rect[2] < close_rect[0]);
 
     let (c0x, c0y) = rt.find("window-fan-card-0").expect("card 0");
     rt.pointer_down(c0x, c0y);
@@ -292,6 +310,34 @@ fn window_fan_popover_caps_8_cards_hit_tests_hydrates_thumbnails_and_dispatches_
 
     assert_eq!(*selected.lock().unwrap(), vec![(101, false), (102, true)]);
     assert_eq!(dismissed.load(Ordering::SeqCst), 2);
+
+    // Top-right Maximize button dispatches maximize only (never normal select) and dismisses.
+    let (mx, my) = rt.find("window-fan-btn-max-1").expect("max btn 1");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*maximized.lock().unwrap(), vec![(102, true)]);
+    assert_eq!(*selected.lock().unwrap(), vec![(101, false), (102, true)]);
+    assert_eq!(dismissed.load(Ordering::SeqCst), 3);
+
+    // Top-right Close button dispatches close only, removes the card in place, and keeps popover open while cards remain.
+    let (cx, cy) = rt.find("window-fan-btn-close-1").expect("close btn 1");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*closed.lock().unwrap(), vec![102]);
+    assert_eq!(*selected.lock().unwrap(), vec![(101, false), (102, true)]);
+    assert_eq!(dismissed.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        &rt.state.content,
+        PopoverContent::WindowFan { windows, .. } if windows.len() == 2 && windows[0].hwnd == 101 && windows[1].hwnd == 103
+    ));
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("window-fan-card-0").is_some());
+    assert!(rt.presented("window-fan-card-1").is_some());
+    assert!(rt.presented("window-fan-card-2").is_none());
 
     // Action ID parser fallback check.
     assert_eq!(

@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
-    MonitorFromWindow,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
     GetPropW, GetWindowLongW, GetWindow, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible,
-    WINDOWPLACEMENT, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, w};
 
@@ -311,7 +311,10 @@ pub(super) fn probe_single_window(
     stage_cloaked: &HashSet<isize>,
 ) -> SingleProbe {
     let raw = hwnd.0 as isize;
-    if raw == 0 || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+    if raw == 0
+        || shell_win32::folder_handler::is_explorer_handoff_in_flight(raw)
+        || !unsafe { IsWindow(Some(hwnd)).as_bool() }
+    {
         return SingleProbe::Skip;
     }
     let is_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
@@ -484,19 +487,27 @@ pub(super) fn is_hwnd_fullscreen_game_or_exclusive(
     {
         return true;
     }
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    let is_borderless = (style & WS_CAPTION_BIT) == 0;
-    let is_popup = (style & WS_POPUP_BIT) != 0;
-    if is_borderless || is_popup || shell_win32::is_game_engine_window_class(&cls) {
-        return true;
-    }
     if let Some(exe) = query_hwnd_exe_path(hwnd)
         && let Some(name) = Path::new(&exe).file_name().and_then(|n| n.to_str())
         && shell_win32::is_game_executable(name)
     {
         return true;
     }
-    false
+    if shell_win32::is_game_engine_window_class(&cls) {
+        return true;
+    }
+    let is_desktop_productivity_class = cls.eq_ignore_ascii_case("Chrome_WidgetWin_1")
+        || cls.eq_ignore_ascii_case("Chrome_WidgetWin_0")
+        || cls.eq_ignore_ascii_case("MozillaWindowClass")
+        || cls.eq_ignore_ascii_case("ApplicationFrameWindow")
+        || cls.eq_ignore_ascii_case("CabinetWClass");
+    if is_desktop_productivity_class {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let is_borderless = (style & WS_CAPTION_BIT) == 0;
+    let is_popup = (style & WS_POPUP_BIT) != 0;
+    is_borderless || is_popup
 }
 
 /// Fast O(1) `T4`-local check returning the Win32 display device name(s) (e.g. `\\.\DISPLAY1`)
@@ -550,37 +561,85 @@ pub(crate) fn read_window_title_fast(hwnd: HWND) -> String {
     }
 }
 
+#[inline]
+fn is_valid_desktop_rect_px(l: i32, t: i32, r: i32, b: i32) -> bool {
+    l > -16_000 && t > -16_000 && (r - l) >= 32 && (b - t) >= 32
+}
+
+/// Pure resolver for an iconic window's post-restore desktop rectangle.
+///
+/// When `WPF_RESTORETOMAXIMIZED` is armed, the window will restore directly to its monitor's
+/// `rcWork`, NOT its floating `rcNormalPosition` or a pre-maximize `saved_fallback`.
+pub(super) fn resolve_iconic_restore_rect_px(
+    restore_to_max: bool,
+    monitor_work_rect: Option<(i32, i32, i32, i32)>,
+    saved_fallback: Option<(i32, i32, i32, i32)>,
+    normal_rect: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32, i32, i32) {
+    if restore_to_max
+        && let Some((l, t, r, b)) = monitor_work_rect
+        && is_valid_desktop_rect_px(l, t, r, b)
+    {
+        return (l, t, r, b);
+    }
+    if let Some((l, t, r, b)) = saved_fallback
+        && is_valid_desktop_rect_px(l, t, r, b)
+    {
+        return (l, t, r, b);
+    }
+    if let Some((l, t, r, b)) = normal_rect
+        && is_valid_desktop_rect_px(l, t, r, b)
+    {
+        return (l, t, r, b);
+    }
+    saved_fallback.unwrap_or((100, 100, 900, 680))
+}
+
 /// Queries a valid desktop rectangle in physical pixels, refusing OS minimized coordinates
-/// `(-32000, -32000)` by falling back to `saved_fallback` or `GetWindowPlacement::rcNormalPosition`.
+/// `(-32000, -32000)` by honoring `WPF_RESTORETOMAXIMIZED` monitor `rcWork`, `saved_fallback`,
+/// or `GetWindowPlacement::rcNormalPosition`.
 pub(super) fn query_reliable_desktop_rect_px(
     hwnd: HWND,
     saved_fallback: Option<(i32, i32, i32, i32)>,
 ) -> (i32, i32, i32, i32) {
-    let is_valid_rect = |l: i32, t: i32, r: i32, b: i32| -> bool {
-        l > -16_000 && t > -16_000 && (r - l) >= 32 && (b - t) >= 32
-    };
     if !unsafe { IsIconic(hwnd).as_bool() } {
         let rc = query_extended_or_window_rect(hwnd);
-        if is_valid_rect(rc.left, rc.top, rc.right, rc.bottom) {
+        if is_valid_desktop_rect_px(rc.left, rc.top, rc.right, rc.bottom) {
             return (rc.left, rc.top, rc.right, rc.bottom);
         }
-    }
-    if let Some((l, t, r, b)) = saved_fallback
-        && is_valid_rect(l, t, r, b)
-    {
-        return (l, t, r, b);
     }
     let mut wp = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
-    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
-        let r = wp.rcNormalPosition;
-        if is_valid_rect(r.left, r.top, r.right, r.bottom) {
-            return (r.left, r.top, r.right, r.bottom);
-        }
-    }
-    saved_fallback.unwrap_or((100, 100, 900, 680))
+    let have_wp = unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok();
+    let restore_to_max = have_wp && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
+    let normal_rect = have_wp.then_some((
+        wp.rcNormalPosition.left,
+        wp.rcNormalPosition.top,
+        wp.rcNormalPosition.right,
+        wp.rcNormalPosition.bottom,
+    ));
+    let monitor_work_rect = restore_to_max.then(|| {
+        let probe_rc = saved_fallback
+            .filter(|&(l, t, r, b)| is_valid_desktop_rect_px(l, t, r, b))
+            .map(|(left, top, right, bottom)| RECT { left, top, right, bottom })
+            .or_else(|| {
+                let r = wp.rcNormalPosition;
+                is_valid_desktop_rect_px(r.left, r.top, r.right, r.bottom).then_some(r)
+            });
+        let hmon = match probe_rc {
+            Some(rc) => unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) },
+            None => unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) },
+        };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() }
+            .then_some((mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom))
+    }).flatten();
+    resolve_iconic_restore_rect_px(restore_to_max, monitor_work_rect, saved_fallback, normal_rect)
 }
 
 fn resolve_app_key_from_parts(hwnd: HWND, proc_lower: &str) -> String {

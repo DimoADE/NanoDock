@@ -190,6 +190,18 @@ pub fn lens_track_color(dark: bool) -> Color {
     }
 }
 
+/// Translucent backing tint specifically for floating menu/popover Liquid Glass cards so Light
+/// Mode text and disabled items stay legible over dark desktop wallpapers and during Frame-0
+/// before WGC lens capture delivers its first texture.
+#[inline]
+pub fn popover_lens_track_color(dark: bool, tinted: bool) -> Color {
+    if dark {
+        Color::BLACK.alpha(if tinted { 0.30 } else { 0.20 })
+    } else {
+        Color::WHITE.alpha(if tinted { 0.62 } else { 0.42 })
+    }
+}
+
 /// Single source of truth for the NanoDock Liquid Glass optical specification.
 ///
 /// Editing this function updates every Liquid Glass surface that inherits from [`SurfaceMaterial`].
@@ -418,7 +430,18 @@ impl SurfaceMaterial {
                     self.style.blur_percent.min(LIQUID_GLASS_MAX_CARD_BLUR_PERCENT)
                 }
             };
-            base_liquid_glass_spec(self.dark, self.style.glass_tinted, effective_blur)
+            let mut spec = base_liquid_glass_spec(self.dark, self.style.glass_tinted, effective_blur);
+            if matches!(self.role, SurfaceRole::Popover(_)) && !self.dark {
+                // Keep Light Mode dropdown/popover menus crisp and legible over dark desktop
+                // wallpapers (macOS Tahoe Light menus carry a milky white optical veil above the
+                // refracted backdrop, whereas the Dock stays darker to showcase colorful app icons).
+                let veil_alpha = if self.style.glass_tinted { 0.56 } else { 0.34 };
+                spec.base_fills[1] = (
+                    [248.0 / 255.0, 248.0 / 255.0, 252.0 / 255.0, veil_alpha],
+                    FigmaBlendMode::Normal,
+                );
+            }
+            spec
         })
     }
 
@@ -495,7 +518,7 @@ impl SurfaceMaterial {
             match self.role {
                 SurfaceRole::Popover(_) => base
                     .continuous_corners()
-                    .fill(lens_track_color(dark))
+                    .fill(popover_lens_track_color(dark, self.style.glass_tinted))
                     .liquid_glass(spec),
                 SurfaceRole::Dock | SurfaceRole::Card => {
                     base.continuous_corners().liquid_glass(spec)
@@ -618,5 +641,43 @@ mod tests {
             widgets.surface_style(),
             GlobalSurfaceStyle::from_flags(true, false, 60)
         );
+    }
+
+    #[test]
+    fn popover_light_liquid_glass_adds_milky_veil_without_altering_dock() {
+        let tinted_style = GlobalSurfaceStyle::from_flags(false, true, 100);
+        let clear_style = GlobalSurfaceStyle::from_flags(false, false, 100);
+
+        let light_tinted_pop =
+            SurfaceMaterial::popover(GlassMaterialVariant::Regular, tinted_style, false, false)
+                .liquid_glass_spec();
+        let light_clear_pop =
+            SurfaceMaterial::popover(GlassMaterialVariant::Regular, clear_style, false, false)
+                .liquid_glass_spec();
+        let dark_tinted_pop =
+            SurfaceMaterial::popover(GlassMaterialVariant::Regular, tinted_style, true, false)
+                .liquid_glass_spec();
+        let light_dock = SurfaceMaterial::dock(tinted_style, false, false).liquid_glass_spec();
+
+        assert!(
+            light_tinted_pop.base_fills[1].0[3] > 0.50,
+            "Light Tinted popover must carry a milky white optical veil over dark wallpapers"
+        );
+        assert!(
+            light_clear_pop.base_fills[1].0[3] > 0.30
+                && light_clear_pop.base_fills[1].0[3] < light_tinted_pop.base_fills[1].0[3],
+            "Light Clear popover veil must stay translucent while more airy than Tinted"
+        );
+        assert_eq!(
+            dark_tinted_pop,
+            base_liquid_glass_spec(true, true, LIQUID_GLASS_MAX_CARD_BLUR_PERCENT),
+            "Dark popover must preserve the dark Liquid Glass formula"
+        );
+        assert_eq!(
+            light_dock.base_fills[1].0[3], 0.0,
+            "Dock Liquid Glass spec must stay untouched by popover readability veil"
+        );
+        assert!(popover_lens_track_color(false, true).a > popover_lens_track_color(false, false).a);
+        assert!(popover_lens_track_color(true, true).a > popover_lens_track_color(true, false).a);
     }
 }

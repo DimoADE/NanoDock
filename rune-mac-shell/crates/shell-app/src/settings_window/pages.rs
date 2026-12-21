@@ -322,6 +322,10 @@ impl ShellRuntime {
         let prefs = &cfg.preferences;
         pages[3] = vec![
             (Visible, Switch(cfg.show_apps_launcher)),
+            (
+                Mode,
+                choice(cfg.launcher_mode as usize, &[Floating, Classic]),
+            ),
             (Rows, Step(cfg.launcher_rows, 3, 8, 1)),
             (Columns, Step(cfg.launcher_columns, 4, 10, 1)),
             (HideLabels, Switch(prefs.hide_labels)),

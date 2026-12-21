@@ -63,6 +63,7 @@ pub struct AppsLauncherController {
     pub(super) pending_reveal_focus: bool,
     pub(super) target_monitor: Option<MonitorMetrics>,
     pub(super) fullscreen: bool,
+    pub(super) opened_as_start_menu: bool,
     pub(super) classic_config: Option<classic::Config>,
     pub(super) catalog: Vec<SpotlightEntry>,
     pub(super) last_ranked_entries: Vec<SpotlightEntry>,
@@ -101,6 +102,7 @@ impl AppsLauncherController {
             pending_reveal_focus: false,
             target_monitor: None,
             fullscreen: false,
+            opened_as_start_menu: false,
             classic_config: None,
             catalog: Vec::new(),
             last_ranked_entries: Vec::new(),
@@ -167,70 +169,49 @@ impl AppsLauncherController {
         }
     }
 
-    /// Toggles fullscreen Launchpad directly inside the `"apps_launcher"` host turn, mutating
-    /// `state` in place so state population, hidden HWND positioning, and `Request::Open` land in one turn.
-    pub fn toggle_with_state(
-        &mut self,
-        state: &mut AppsLauncherState,
-        monitor: Option<MonitorMetrics>,
-        runtime: &Arc<ShellRuntime>,
-        popovers: &Arc<Mutex<PopoverController>>,
-    ) {
-        self.toggle_surface_with_state(state, monitor, runtime, popovers, true);
+    /// Toggles Launchpad using the configured `launcher_mode` (`FloatingMacOS26` or `ClassicFullscreen`).
+    pub fn toggle_with_state(&mut self, state: &mut AppsLauncherState, monitor: Option<MonitorMetrics>, runtime: &Arc<ShellRuntime>, popovers: &Arc<Mutex<PopoverController>>) {
+        let want_fs = classic::launchpad_wants_fullscreen(runtime);
+        self.toggle_surface_with_state(state, monitor, runtime, popovers, want_fs, false);
     }
 
     /// Toggles the floating Nano Start Menu directly inside the `"apps_launcher"` host turn.
-    pub fn toggle_start_menu_with_state(
-        &mut self,
-        state: &mut AppsLauncherState,
-        monitor: Option<MonitorMetrics>,
-        runtime: &Arc<ShellRuntime>,
-        popovers: &Arc<Mutex<PopoverController>>,
-    ) {
-        self.toggle_surface_with_state(state, monitor, runtime, popovers, false);
+    pub fn toggle_start_menu_with_state(&mut self, state: &mut AppsLauncherState, monitor: Option<MonitorMetrics>, runtime: &Arc<ShellRuntime>, popovers: &Arc<Mutex<PopoverController>>) {
+        self.toggle_surface_with_state(state, monitor, runtime, popovers, false, true);
     }
 
-    fn toggle_surface_with_state(
-        &mut self,
-        state: &mut AppsLauncherState,
-        monitor: Option<MonitorMetrics>,
-        runtime: &Arc<ShellRuntime>,
-        popovers: &Arc<Mutex<PopoverController>>,
-        fullscreen: bool,
-    ) {
+    /// Switches directly to fullscreen Launchpad (used by the floating Start Menu footer button).
+    pub(super) fn open_fullscreen_launchpad_with_state(&mut self, state: &mut AppsLauncherState, monitor: Option<MonitorMetrics>, runtime: &Arc<ShellRuntime>, popovers: &Arc<Mutex<PopoverController>>) {
         if self.is_open {
-            let same_surface = self.fullscreen == fullscreen;
+            self.close_immediate_with_state(state, runtime);
+        }
+        self.open_impl(Some(state), monitor, runtime, popovers, true, false);
+    }
+
+    fn toggle_surface_with_state(&mut self, state: &mut AppsLauncherState, monitor: Option<MonitorMetrics>, runtime: &Arc<ShellRuntime>, popovers: &Arc<Mutex<PopoverController>>, fullscreen: bool, opened_as_start_menu: bool) {
+        if self.is_open {
+            let same_surface = self.fullscreen == fullscreen || (!self.opened_as_start_menu && !opened_as_start_menu);
             if same_surface {
                 self.close_with_state(state, runtime);
             } else {
                 self.close_immediate_with_state(state, runtime);
-                self.open_impl(Some(state), monitor, runtime, popovers, fullscreen);
+                self.open_impl(Some(state), monitor, runtime, popovers, fullscreen, opened_as_start_menu);
             }
         } else {
-            self.open_impl(Some(state), monitor, runtime, popovers, fullscreen);
+            self.open_impl(Some(state), monitor, runtime, popovers, fullscreen, opened_as_start_menu);
         }
     }
 
-    /// Opens fullscreen Launchpad on `monitor`, populating immediately from the in-memory `SpotlightIndexer`
-    /// snapshot (zero disk scan) and spawning a bounded background icon hydration batch.
-    pub fn open(
-        &mut self,
-        monitor: Option<MonitorMetrics>,
-        runtime: &Arc<ShellRuntime>,
-        popovers: &Arc<Mutex<PopoverController>>,
-    ) {
-        self.open_impl(None, monitor, runtime, popovers, true);
+    /// Opens Launchpad on `monitor` respecting the configured `launcher_mode`.
+    pub fn open(&mut self, monitor: Option<MonitorMetrics>, runtime: &Arc<ShellRuntime>, popovers: &Arc<Mutex<PopoverController>>) {
+        let want_fs = classic::launchpad_wants_fullscreen(runtime);
+        self.open_impl(None, monitor, runtime, popovers, want_fs, false);
     }
 
     /// Opens the floating Nano Start Menu on `monitor`.
     #[allow(dead_code)]
-    pub fn open_start_menu(
-        &mut self,
-        monitor: Option<MonitorMetrics>,
-        runtime: &Arc<ShellRuntime>,
-        popovers: &Arc<Mutex<PopoverController>>,
-    ) {
-        self.open_impl(None, monitor, runtime, popovers, false);
+    pub fn open_start_menu(&mut self, monitor: Option<MonitorMetrics>, runtime: &Arc<ShellRuntime>, popovers: &Arc<Mutex<PopoverController>>) {
+        self.open_impl(None, monitor, runtime, popovers, false, true);
     }
 
     fn load_open_preferences(
@@ -263,11 +244,7 @@ impl AppsLauncherController {
                 idx.ensure_scan_started();
                 let ready_before_snapshot = idx.is_ready();
                 let raw_snap = idx.list_launcher_apps_snapshot();
-                let waiting = if self.fullscreen {
-                    !ready_before_snapshot || !runtime.uwp_discovery_complete()
-                } else {
-                    raw_snap.is_empty() && !idx.is_ready()
-                };
+                let waiting = !ready_before_snapshot || !runtime.uwp_discovery_complete();
                 let merged = runtime.merged_launcher_catalog(raw_snap);
                 (merged, waiting)
             })
@@ -281,6 +258,7 @@ impl AppsLauncherController {
         runtime: &Arc<ShellRuntime>,
         popovers: &Arc<Mutex<PopoverController>>,
         want_fullscreen: bool,
+        opened_as_start_menu: bool,
     ) {
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
         if self.hwnd == 0 && !self.release_on_close {
@@ -302,6 +280,7 @@ impl AppsLauncherController {
         let classic = want_fullscreen.then(|| classic::Config::for_launchpad(runtime));
         self.classic_config = classic.clone();
         self.fullscreen = want_fullscreen;
+        self.opened_as_start_menu = opened_as_start_menu;
         self.target_monitor = if self.fullscreen && !runtime.is_headless {
             Some(classic::cursor_monitor())
         } else {
@@ -312,6 +291,7 @@ impl AppsLauncherController {
         self.visible_start_idx.store(0, Ordering::Release);
 
         let (mut catalog, waiting_for_initial_scan) = self.collect_open_catalog(runtime);
+        runtime.check_installed_apps_freshness_async();
         let (layout_path, per_page, layout_doc) =
             classic::load_layout_and_merge_catalog(runtime, &mut catalog);
         self.catalog = catalog.clone();
@@ -424,6 +404,7 @@ impl AppsLauncherController {
             runtime.update_apps_launcher(apply_state);
         }
 
+        runtime.set_apps_launcher_open(true);
         if was_closing_same_surface && self.hwnd != 0 {
             self.set_open_state(true);
             self.pending_reveal_focus = true;
@@ -432,7 +413,6 @@ impl AppsLauncherController {
             self.show_or_request_open(runtime);
         }
         self.arm_outside_click_dismiss_guard(runtime);
-        runtime.set_apps_launcher_open(true);
         runtime.icon_store.prioritize_launcher_icon_lru(&priority_ids);
         if waiting_for_initial_scan {
             self.spawn_icon_hydrator(misses, expected_gen, runtime);
@@ -722,7 +702,7 @@ impl AppsLauncherController {
             .name("shell-apps-launcher-catalog-wait".into())
             .spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while (!indexer.is_ready() || (classic.is_some() && !rt.uwp_discovery_complete()))
+                while (!indexer.is_ready() || !rt.uwp_discovery_complete())
                     && Instant::now() < deadline
                 {
                     if gen_ref.load(Ordering::Acquire) != expected_gen
@@ -944,7 +924,6 @@ impl AppsLauncherController {
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
         self.disarm_outside_click_dismiss_guard();
         self.set_open_state(false);
-        runtime.set_apps_launcher_open(false);
         self.query_gen.fetch_add(1, Ordering::AcqRel);
         self.pending_open = false;
         self.pending_reveal_focus = false;
@@ -955,9 +934,11 @@ impl AppsLauncherController {
         self.last_category = AppsLauncherCategory::All;
         self.clear_closed_catalog();
         if state.begin_close_animation() {
+            runtime.set_apps_launcher_closing();
             self.closing_anim = true;
             runtime.wake_apps_launcher_window();
         } else {
+            runtime.set_apps_launcher_open(false);
             self.closing_anim = false;
             self.hide_and_release_native(runtime);
             clear_closed_launcher_state(state);
@@ -981,13 +962,14 @@ impl AppsLauncherController {
         if !was_open {
             return;
         }
-        runtime.set_apps_launcher_open(false);
         if runtime.is_headless || self.hwnd == 0 {
+            runtime.set_apps_launcher_open(false);
             self.closing_anim = false;
             self.hide_and_release_native(runtime);
             runtime.update_apps_launcher(clear_closed_launcher_state);
             return;
         }
+        runtime.set_apps_launcher_closing();
         self.closing_anim = true;
         runtime.update_apps_launcher(|state| {
             let _ = state.begin_close_animation();

@@ -626,3 +626,108 @@ fn toast_banner_targeted_gpu_visual_snapshots_and_pixel_probes() {
         &cmp_buf,
     );
 }
+
+#[test]
+fn toast_banner_long_cjk_title_and_body_never_overflow_card_right_edge() {
+    let gpu = Gpu::headless();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let scale = 2.0_f32;
+
+    for (tag, dark, reduce_transparency) in [
+        ("light", false, false),
+        ("dark", true, false),
+        ("rt_light", false, true),
+    ] {
+        let mut state = ToastBannerState::new(ToastBannerCallbacks::default());
+        state.dark = dark;
+        state.reduce_transparency = reduce_transparency;
+        state.set_locale(UiLocale::ZhCn);
+        state.set_now_unix_secs(1_750_000_000);
+        state.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
+        state.push_or_update(
+            ToastBannerInput::new(
+                901,
+                "Claude_pzs8sxrjxfjjc!Claude",
+                "Claude",
+                "修复火车票与国内/国际机票前端可闭环问题",
+                "要不要我撤回 H5 这两行，并把第 11 项改成只校验 PC 代客，H5 本人登录的操作人转后端？",
+            )
+            .with_arrival_time(1_750_000_000)
+            .with_icon_rgba(Some(make_demo_app_icon(
+                [235, 118, 72],
+                [214, 96, 52],
+                [255, 248, 244],
+                2,
+            ))),
+        );
+        state.snap_all_active();
+        state.set_card_hovered(901, true);
+
+        let (w_dip, h_dip) = state.window_size_dip();
+        let mut rt = Runtime::new(
+            state,
+            |s: &ToastBannerState, cx: &mut Cx<ToastBannerState>| {
+                let bg = if s.dark {
+                    dark_wallpaper_backdrop()
+                } else {
+                    light_warm_backdrop()
+                };
+                if s.reduce_transparency {
+                    el().w_full()
+                        .h_full()
+                        .child(bg)
+                        .child(toast_banner_view(s, cx))
+                } else {
+                    let rects = s.backdrop_card_rects_dip();
+                    el().w_full()
+                        .h_full()
+                        .child(bg)
+                        .child(simulated_host_backdrop_for_cards(&rects, s.dark))
+                        .child(toast_banner_view(s, cx))
+                }
+            },
+            (w_dip, h_dip),
+            Env::new(dark, scale),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.state.snap_all_active();
+        let (w_dip, h_dip) = rt.state.window_size_dip();
+        rt.set_viewport((w_dip, h_dip), scale);
+        rt.frame(2.0 / 60.0);
+
+        let k = rt.state.slots()[0].instance_id.scoped_key("toast-card");
+        let card_r = rt.presented(&format!("{k}-shell")).expect("card shell").0;
+        let max_inner_right = card_r[0] + TOAST_BANNER_WIDTH_DIP - 14.0 + 0.5;
+        for part in ["text", "eyebrow", "time", "title", "body"] {
+            let r = rt
+                .presented(&format!("{k}-{part}"))
+                .unwrap_or_else(|| panic!("{tag}: missing {part} layout"))
+                .0;
+            assert!(
+                r[0] + r[2] <= max_inner_right,
+                "{tag}: {part} right edge ({}) exceeded card inner right ({max_inner_right}), rect={r:?}, card={card_r:?}",
+                r[0] + r[2]
+            );
+        }
+        let body_r = rt.presented(&format!("{k}-body")).expect("body").0;
+        assert!(
+            body_r[1] + body_r[3] <= card_r[1] + card_r[3] - 4.0,
+            "{tag}: body bottom ({}) clipped near card bottom ({})",
+            body_r[1] + body_r[3],
+            card_r[1] + card_r[3]
+        );
+
+        let (pw, ph) = ((w_dip * scale).round() as u32, (h_dip * scale).round() as u32);
+        let target = Offscreen::new(&gpu.device, pw, ph);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        let px = target.read(&gpu.device);
+        save_png(&format!("toast_banner_long_cjk_{tag}.png"), pw, ph, &px);
+    }
+}

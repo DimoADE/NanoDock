@@ -724,3 +724,135 @@ fn menubar_fullscreen_slide_is_animated_not_instant() {
         "fullscreen show must settle cleanly at rest pose: rest=({rest_alpha}, {rest_cy:.2}), final=({settled_show_alpha}, {settled_show_cy:.2})"
     );
 }
+
+#[test]
+fn render_window_menu_three_themes_snapshots() {
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("shell-ui: skipping 3-theme Window menu snapshots (no headless GPU adapter)");
+        return;
+    };
+    let out_dir = snapshot_output_dir("shell-ui-snapshots");
+    let scale = 2.0_f32;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    fn dark_wall_menu_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
+        const PAD: f32 = 22.0;
+        let (mw, mh) = s.size_dip();
+        let r = s.corner_radius_dip();
+        el().w_full()
+            .h_full()
+            .child(dark_app_backdrop())
+            .child(simulated_host_backdrop(PAD, PAD, mw, mh, r, true))
+            .child(
+                el().absolute(PAD, PAD)
+                    .size(mw, mh)
+                    .child(popover_view(s, cx)),
+            )
+    }
+
+    let render_variant = |renderer: &mut Renderer,
+                          dark: bool,
+                          reduce_transparency: bool,
+                          has_active_window: bool|
+     -> (u32, u32, Vec<u8>) {
+        let content = PopoverContent::Menu {
+            title: None,
+            items: build_window_menu_items(UiLocale::ZhCn, has_active_window, false),
+        };
+        let (mw, mh) = compute_popover_size_dip(&content);
+        const PAD: f32 = 22.0;
+        let w_dip = mw + PAD * 2.0;
+        let h_dip = mh + PAD * 2.0;
+        let (pw, ph) = ((w_dip * scale) as u32, (h_dip * scale) as u32);
+        let mut pop = PopoverState::new(content, PopoverCallbacks::default());
+        pop.dark = dark;
+        pop.frosted = false;
+        pop.glass_tinted = true;
+        pop.blur_percent = 100;
+        pop.reduce_transparency = reduce_transparency;
+        pop.snap_open_settled();
+
+        let mut rt = Runtime::new(
+            pop,
+            dark_wall_menu_view,
+            (w_dip, h_dip),
+            Env::new(dark, scale),
+        );
+        let target = Offscreen::new(&gpu.device, pw, ph);
+        rt.frame(0.0);
+        macos_optical::render_runtime_to_offscreen(
+            renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        (pw, ph, target.read(&gpu.device))
+    };
+
+    // Row 1: Disabled desktop state (matching user's screenshot) in Light / Dark / Reduce Transparency
+    let (lw, lh, light_disabled) = render_variant(&mut renderer, false, false, false);
+    let (dw, dh, dark_disabled) = render_variant(&mut renderer, true, false, false);
+    let (rw, rh, reduced_disabled) = render_variant(&mut renderer, false, true, false);
+
+    // Sample top-right empty margin inside the Light Mode menu card to verify it stays bright
+    // (milky white frosted veil) instead of collapsing into dark slate grey over a dark wallpaper.
+    let sx = lw / 2;
+    let sy = (26.0 * scale) as u32;
+    let idx = ((sy * lw + sx) * 4) as usize;
+    let light_luma = (u32::from(light_disabled[idx])
+        + u32::from(light_disabled[idx + 1])
+        + u32::from(light_disabled[idx + 2]))
+        / 3;
+    let dark_luma = (u32::from(dark_disabled[idx])
+        + u32::from(dark_disabled[idx + 1])
+        + u32::from(dark_disabled[idx + 2]))
+        / 3;
+    assert!(
+        light_luma >= 145,
+        "Light Tinted Window menu over dark wallpaper must stay bright and legible, got luma={light_luma}"
+    );
+    assert!(
+        light_luma > dark_luma + 55,
+        "Light menu must be clearly brighter than Dark menu: light={light_luma}, dark={dark_luma}"
+    );
+
+    let (r1w, r1h, row1_ab) = hstack_rgba(
+        (lw, lh, &light_disabled),
+        (dw, dh, &dark_disabled),
+        8,
+        [14, 16, 22, 255],
+    );
+    let (r1w, r1h, row1) = hstack_rgba(
+        (r1w, r1h, &row1_ab),
+        (rw, rh, &reduced_disabled),
+        8,
+        [14, 16, 22, 255],
+    );
+
+    // Row 2: Active window state in Light / Dark / Reduce Transparency
+    let (lw2, lh2, light_active) = render_variant(&mut renderer, false, false, true);
+    let (dw2, dh2, dark_active) = render_variant(&mut renderer, true, false, true);
+    let (rw2, rh2, reduced_active) = render_variant(&mut renderer, false, true, true);
+    let (r2w, r2h, row2_ab) = hstack_rgba(
+        (lw2, lh2, &light_active),
+        (dw2, dh2, &dark_active),
+        8,
+        [14, 16, 22, 255],
+    );
+    let (r2w, r2h, row2) = hstack_rgba(
+        (r2w, r2h, &row2_ab),
+        (rw2, rh2, &reduced_active),
+        8,
+        [14, 16, 22, 255],
+    );
+    assert_eq!(r1w, r2w);
+    let (out_w, out_h, combined) =
+        vstack_rgba(&row1, r1w, r1h, &row2, r2h, 8, [14, 16, 22, 255]);
+    write_png(
+        &out_dir.join("window_menu_light_dark_reduced.png"),
+        out_w,
+        out_h,
+        &combined,
+    );
+}

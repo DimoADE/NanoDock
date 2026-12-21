@@ -175,12 +175,10 @@ fn resolve_dock_entry_icon_rgba(
     {
         return Some(custom_icon);
     }
-    if entry
-        .app_id
-        .trim()
-        .eq_ignore_ascii_case(shell_win32::OWN_APP_ID_FILES)
+    if let Some(own_icon) =
+        shell_win32::icons::dock_art::render_own_app_icon(&entry.app_id, DOCK_ICON_SIZE)
     {
-        return Some(shell_win32::icons::dock_art::finder(DOCK_ICON_SIZE));
+        return Some(own_icon);
     }
     if style.mac_icons
         && let Some(mac_icon) =
@@ -615,6 +613,8 @@ impl UiIconStore {
                 };
 
                 let is_virtual_apps = is_virtual_apps_launcher_id(&entry.app_id);
+                let is_own_dedicated =
+                    shell_win32::icons::dock_art::is_own_app_with_dedicated_icon(&entry.app_id);
                 let is_mac_styled = mac_icons
                     && shell_win32::icons::dock_art::is_mac_styled_app(effective_entry);
                 DockItemState {
@@ -631,7 +631,7 @@ impl UiIconStore {
                     gpu_icon,
                     has_icon,
                     use_squircle_tile: custom_path.is_none()
-                        && (icon_tiles || is_virtual_apps || is_mac_styled),
+                        && (icon_tiles || is_virtual_apps || is_mac_styled || is_own_dedicated),
                     window_count: if is_virtual_apps { 0 } else { entry.windows.len() },
                 }
             })

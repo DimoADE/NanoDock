@@ -19,7 +19,8 @@ use super::super::hit_test::hit_test_window_fan_card_with_motion;
 use super::super::layout::compute_popover_size_dip;
 use super::super::notification::NotificationCenterState;
 use super::super::window_fan::{
-    WINDOW_FAN_SELECT_PREFIX, WindowFanCard, WindowFanCardHit, WindowFanSelectCallback,
+    WINDOW_FAN_SELECT_PREFIX, WindowFanCard, WindowFanCardHit, WindowFanCloseCallback,
+    WindowFanSelectCallback,
 };
 use super::super::window_fan_layout::{compute_window_fan_arc_layout, hover_card_at};
 use super::content::{
@@ -96,6 +97,8 @@ pub struct PopoverState {
     pub(crate) on_downloads_stack_action: Option<PopoverMenuActionCallback>,
     pub on_window_fan_preview: Option<Arc<dyn Fn(Option<isize>) + Send + Sync>>,
     pub(crate) on_window_fan_select: Option<WindowFanSelectCallback>,
+    pub(crate) on_window_fan_maximize: Option<WindowFanSelectCallback>,
+    pub(crate) on_window_fan_close: Option<WindowFanCloseCallback>,
     pub(crate) on_submenu_changed: Option<PopoverSubmenuChangedCallback>,
     pub(crate) window_fan_thumbs: HashMap<isize, Pixels>,
     pub(crate) window_fan_thumb_sigs: HashMap<isize, CachedTextureSig>,
@@ -223,6 +226,8 @@ impl PopoverState {
             on_downloads_stack_action: None,
             on_window_fan_preview: None,
             on_window_fan_select: None,
+            on_window_fan_maximize: None,
+            on_window_fan_close: None,
             on_submenu_changed: None,
             window_fan_thumbs: HashMap::new(),
             window_fan_thumb_sigs: HashMap::new(),

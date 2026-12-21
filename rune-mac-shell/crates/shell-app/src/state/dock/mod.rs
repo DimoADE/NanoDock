@@ -26,4 +26,5 @@ pub(super) use hit_test::{DOCK_POPOVER_OPEN_GLOBAL, DockLiveHitSnapshot};
 pub use hit_test::{
     DockSlotHit, compute_expanded_dock_keep_open_rect_px, is_dock_popover_open_global,
 };
+pub(crate) use items_sync::localized_dock_entry_title;
 pub use minimized::MINIMIZED_BG_APP_PREFIX;

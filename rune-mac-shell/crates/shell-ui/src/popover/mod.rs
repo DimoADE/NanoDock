@@ -146,8 +146,9 @@ pub use widget_settings::{
     WidgetSettingsCityItem, WidgetSettingsState,
 };
 pub use window_fan::{
-    WINDOW_FAN_SELECT_PREFIX, WindowFanCard, WindowFanCardHit, WindowFanSelectAction,
-    WindowFanSelectCallback, compute_window_fan_card_width_dip, parse_window_fan_action,
+    WINDOW_FAN_CLOSE_PREFIX, WINDOW_FAN_MAXIMIZE_PREFIX, WINDOW_FAN_SELECT_PREFIX, WindowFanCard,
+    WindowFanCardHit, WindowFanCloseCallback, WindowFanSelectAction, WindowFanSelectCallback,
+    compute_window_fan_card_width_dip, parse_window_fan_action,
 };
 pub use window_fan_layout::{
     FanCardPose, WindowFanArcLayout, compute_window_fan_arc_layout, fan_card_angle_deg,

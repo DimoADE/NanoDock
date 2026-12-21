@@ -13,7 +13,7 @@ use shell_win32::{FilesDropEffect, FilesDropEvent, register_files_drop_target};
 use shell_win32::folder_handler::FolderOpen;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, WS_EX_LAYERED,
+    GWL_EXSTYLE, GetWindowLongPtrW, IsIconic, IsWindow, SetWindowLongPtrW, WS_EX_LAYERED,
 };
 
 use crate::app::bootstrap::extract_win32_hwnd;
@@ -379,10 +379,23 @@ pub(super) fn open_shell_folder(
             return false;
         }
     }
-    // Rune mounts the first pane before showing the native window. Only
-    // relinquish the original Explorer view after Windows has a replacement.
+    // Rune mounts the first pane before showing the native window, and a previously minimized
+    // NanoFiles window restores asynchronously via `SC_RESTORE`. Only relinquish the original
+    // Explorer view after NanoFiles is visible, non-iconic, and promoted to foreground.
     let show_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !handle.is_visible() {
+    loop {
+        let live_hwnd = arc.lock().ok().map_or(0, |ctrl| ctrl.hwnd);
+        let is_iconic = live_hwnd != 0
+            && unsafe {
+                let h = HWND(live_hwnd as *mut _);
+                IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool()
+            };
+        if handle.is_visible() && !is_iconic {
+            if live_hwnd != 0 {
+                let _ = shell_win32::restore_window_preserve_others(live_hwnd);
+            }
+            break;
+        }
         if handle.window_error().is_some() || std::time::Instant::now() >= show_deadline {
             shell_win32::log_warn("[NanoFiles] Folder view did not become visible");
             return false;

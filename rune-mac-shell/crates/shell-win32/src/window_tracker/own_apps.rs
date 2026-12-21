@@ -4,6 +4,7 @@
 //! overlays (Dock, MenuBar, Popovers, CenterMist, Spotlight, etc.) remain excluded.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use windows::Win32::Foundation::HWND;
@@ -109,6 +110,33 @@ pub fn is_own_managed_app_id(app_id: &str) -> bool {
         || trimmed.eq_ignore_ascii_case(OWN_APP_ID_ARCHIVE)
 }
 
+/// Controls whether running `NanoFiles` (`OWN_APP_ID_FILES`) windows attach to a pinned
+/// File Explorer / Finder Dock slot (so clicking & minimizing target the File Explorer icon
+/// rather than spawning a separate icon or collapsing under `NanoDock`). Defaults to `true`.
+static FILES_BINDS_TO_EXPLORER_PIN: AtomicBool = AtomicBool::new(true);
+
+/// Configures whether running `NanoFiles` windows group under a pinned File Explorer / Finder slot.
+pub fn set_files_binds_to_explorer_pin(enabled: bool) {
+    FILES_BINDS_TO_EXPLORER_PIN.store(enabled, Ordering::Release);
+}
+
+/// Returns `true` when running `NanoFiles` windows should bind to a pinned File Explorer / Finder slot.
+#[inline]
+pub fn files_binds_to_explorer_pin() -> bool {
+    FILES_BINDS_TO_EXPLORER_PIN.load(Ordering::Acquire)
+}
+
+/// Returns `true` when `entry` represents Windows File Explorer / Finder in the Dock.
+#[inline]
+pub fn is_explorer_dock_entry(entry: &crate::window_tracker::DockAppEntry) -> bool {
+    crate::window_tracker::is_explorer_file_manager(
+        &entry.app_id,
+        &entry.title,
+        entry.exe_path.as_deref(),
+        entry.launch_path.as_deref(),
+    )
+}
+
 /// Returns `true` when `hwnd` belongs to our own process and is a shell overlay (i.e. NOT one of
 /// the registered in-process user application windows).
 pub(crate) fn is_own_shell_overlay_hwnd(hwnd: HWND) -> bool {
@@ -209,5 +237,77 @@ mod tests {
             key_settings, key_files,
             "Settings and NanoFiles must not collide in the icon cache"
         );
+    }
+
+    #[test]
+    fn nanofiles_binds_to_explorer_pin_and_nano_suite_apps_never_collapse_into_nanodock_pin() {
+        use std::path::PathBuf;
+
+        use crate::icon_cache::IconCacheKey;
+        use crate::window_tracker::{PinnedShortcut, RunningWindowInfo, merge_pinned_and_running};
+
+        set_files_binds_to_explorer_pin(true);
+        let nanodock_exe = PathBuf::from(r"C:\Program Files\NanoDock\NanoDock.exe");
+        let explorer_exe = PathBuf::from(r"C:\Windows\explorer.exe");
+
+        let pinned = vec![
+            PinnedShortcut {
+                app_id: r"c:\windows\explorer.exe".to_string(),
+                title: "FileExplorer".to_string(),
+                exe_path: Some(explorer_exe.clone()),
+                launch_path: explorer_exe,
+                profile_directory: None,
+            },
+            PinnedShortcut {
+                app_id: r"c:\program files\nanodock\nanodock.exe".to_string(),
+                title: "NanoDock".to_string(),
+                exe_path: Some(nanodock_exe.clone()),
+                launch_path: nanodock_exe.clone(),
+                profile_directory: None,
+            },
+        ];
+
+        let mk_win = |hwnd: isize, id: &str, name: &str| RunningWindowInfo {
+            hwnd,
+            app_id: id.to_string(),
+            window_aumid: Some(id.to_string()),
+            process_aumid: None,
+            title: name.to_string(),
+            app_name: name.to_string(),
+            exe_path: Some(nanodock_exe.clone()),
+            profile_directory: None,
+            is_minimized: false,
+        };
+
+        let running = vec![
+            mk_win(0x2001, OWN_APP_ID_FILES, "NanoFiles"),
+            mk_win(0x2002, OWN_APP_ID_MONITOR, "NanoMonitor"),
+            mk_win(0x2003, OWN_APP_ID_SEARCH, "NanoSearch"),
+            mk_win(0x2004, OWN_APP_ID_ARCHIVE, "NanoArchive"),
+        ];
+
+        let merged = merge_pinned_and_running(&pinned, &running, 0x2001, &std::collections::HashSet::new());
+        // Slot 0 = FileExplorer (with NanoFiles window attached!),
+        // Slot 1 = NanoDock (no suite windows attached!),
+        // Slots 2..5 = NanoMonitor, NanoSearch, NanoArchive as independent items.
+        assert_eq!(merged.len(), 5, "unexpected merged entries: {merged:?}");
+        assert_eq!(merged[0].hwnds, vec![0x2001], "NanoFiles must attach to FileExplorer pin");
+        assert!(merged[0].is_running);
+        assert!(merged[0].is_active);
+        assert!(
+            merged[1].hwnds.is_empty(),
+            "NanoDock pin must NOT absorb NanoFiles/NanoMonitor/NanoSearch/NanoArchive"
+        );
+        for (idx, expected_id) in [
+            (2, OWN_APP_ID_MONITOR),
+            (3, OWN_APP_ID_SEARCH),
+            (4, OWN_APP_ID_ARCHIVE),
+        ] {
+            assert_eq!(merged[idx].app_id, expected_id);
+            assert_eq!(merged[idx].hwnds.len(), 1);
+            let k_suite = IconCacheKey::for_dock_entry(&merged[idx], 128, false, None);
+            let k_dock = IconCacheKey::for_dock_entry(&merged[1], 128, false, None);
+            assert_ne!(k_suite, k_dock, "{expected_id} must not collide with NanoDock icon cache");
+        }
     }
 }

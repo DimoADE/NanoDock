@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune::{Align, Color, El, Pixels, Shadow, SurfaceFit, TextStyle, col, el, row, text};
+use rune::{Align, Color, El, Icon, Pixels, Shadow, SurfaceFit, TextStyle, col, el, icon, row, text};
 
 use crate::colors::{
     GlassMaterialVariant, accent_blue_for, fallback_monogram, fallback_tile_gradient,
-    glass_surface_gradient,
+    glass_surface_gradient, srgb_rgba,
 };
 use crate::i18n::UiLocale;
+use crate::i18n::files::files_strings;
 use crate::tokens::{
     WINDOW_FAN_ARC_CORNER_RADIUS_DIP, WINDOW_FAN_ARC_TITLE_FADE_DIP, WINDOW_FAN_CARD_GAP_DIP,
     WINDOW_FAN_CARD_MIN_WIDTH_DIP, WINDOW_FAN_CARD_WIDTH_DIP, WINDOW_FAN_MAX_CARDS,
@@ -22,6 +23,28 @@ use super::window_fan_layout::{
 /// Canonical action ID prefix emitted when a card inside [`PopoverContent::WindowFan`] is clicked
 /// and no dedicated `on_window_fan_select` callback is installed (`"window_fan:select:<hwnd>:<0|1>"`).
 pub const WINDOW_FAN_SELECT_PREFIX: &str = "window_fan:select:";
+
+/// Canonical action ID prefix emitted when a card's Maximize button is clicked and no dedicated
+/// `on_window_fan_maximize` callback is installed (`"window_fan:maximize:<hwnd>:<0|1>"`).
+pub const WINDOW_FAN_MAXIMIZE_PREFIX: &str = "window_fan:maximize:";
+
+/// Canonical action ID prefix emitted when a card's Close button is clicked and no dedicated
+/// `on_window_fan_close` callback is installed (`"window_fan:close:<hwnd>"`).
+pub const WINDOW_FAN_CLOSE_PREFIX: &str = "window_fan:close:";
+
+/// Crisp thin-stroke square vector glyph for the thumbnail card top-right Maximize button.
+const FAN_MAXIMIZE_ICON: Icon = Icon {
+    name: "window-fan-maximize",
+    view: 10.0,
+    body: r#"<rect x="1.5" y="1.5" width="7.0" height="7.0" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.2"/>"#,
+};
+
+/// Crisp thin-stroke cross vector glyph for the thumbnail card top-right Close button.
+const FAN_CLOSE_ICON: Icon = Icon {
+    name: "window-fan-close",
+    view: 10.0,
+    body: r#"<path d="M1.8 1.8L8.2 8.2M8.2 1.8L1.8 8.2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
+};
 
 /// Parsed window selection payload emitted by clicking a [`PopoverContent::WindowFan`] card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +73,10 @@ pub fn parse_window_fan_action(action_id: &str) -> Option<WindowFanSelectAction>
 /// Callback invoked with `(hwnd, is_minimized)` when a card inside [`PopoverContent::WindowFan`]
 /// is clicked so `shell-app` activates visible windows or Genie-restores minimized windows.
 pub type WindowFanSelectCallback = Arc<dyn Fn(isize, bool) + Send + Sync>;
+
+/// Callback invoked with `(hwnd)` when a card's top-right Close button inside
+/// [`PopoverContent::WindowFan`] is clicked.
+pub type WindowFanCloseCallback = Arc<dyn Fn(isize) + Send + Sync>;
 
 /// One preview card rendered inside a [`PopoverContent::WindowFan`] arc flyout.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,11 +253,11 @@ fn card_inner_surface(
         );
     inner = inner.child(title_scrim);
 
-    if card.is_active {
+    if card.is_active && pose.width >= 96.0 {
         inner = inner.child(
             row()
                 .key(format!("window-fan-badge-active-{idx}"))
-                .absolute((pose.width - 43.0).max(6.0), 6.0)
+                .absolute(6.0, 6.0)
                 .w(37.0)
                 .h(16.0)
                 .center()
@@ -244,7 +271,81 @@ fn card_inner_surface(
         );
     }
 
+    let is_hovered = ctx.hovered_idx == Some(idx);
+    inner = inner.child(card_top_right_controls(idx, card, pose, is_hovered, ctx));
+
     inner
+}
+
+fn card_top_right_controls(
+    idx: usize,
+    card: &WindowFanCard,
+    pose: &FanCardPose,
+    is_hovered: bool,
+    ctx: &WindowFanRenderCtx<'_>,
+) -> El {
+    let fstrings = files_strings(ctx.locale);
+    let hwnd = card.hwnd;
+    let is_minimized = card.is_minimized;
+    let btn_size = 20.0_f32;
+    let gap = 4.0_f32;
+    let group_w = btn_size * 2.0 + gap;
+    let base_fill = if ctx.reduce_transparency {
+        srgb_rgba(0x24, 0x26, 0x2E, 1.0)
+    } else {
+        Color::BLACK.alpha(0.58)
+    };
+    let rim = if ctx.reduce_transparency {
+        Color::WHITE.alpha(0.32)
+    } else {
+        Color::WHITE.alpha(0.24)
+    };
+    let max_hover = accent_blue_for(ctx.dark).alpha(if ctx.reduce_transparency { 1.0 } else { 0.92 });
+    let close_hover = if ctx.reduce_transparency {
+        srgb_rgba(0xD6, 0x2E, 0x33, 1.0)
+    } else {
+        srgb_rgba(0xE0, 0x38, 0x3D, 0.94)
+    };
+
+    let max_btn = el()
+        .key(format!("window-fan-btn-max-{idx}"))
+        .role("button")
+        .label(fstrings.win_maximize)
+        .size(btn_size, btn_size)
+        .center()
+        .radius(btn_size * 0.5)
+        .fill(base_fill)
+        .border(1.0, rim)
+        .hover(max_hover)
+        .hit()
+        .on_press(move |state: &mut PopoverState| {
+            state.emit_window_fan_maximize(hwnd, is_minimized);
+        })
+        .child(icon(&FAN_MAXIMIZE_ICON, 9.0).color(Color::WHITE.alpha(0.95)));
+
+    let close_btn = el()
+        .key(format!("window-fan-btn-close-{idx}"))
+        .role("button")
+        .label(fstrings.win_close)
+        .size(btn_size, btn_size)
+        .center()
+        .radius(btn_size * 0.5)
+        .fill(base_fill)
+        .border(1.0, rim)
+        .hover(close_hover)
+        .hit()
+        .on_press(move |state: &mut PopoverState| {
+            state.emit_window_fan_close(hwnd);
+        })
+        .child(icon(&FAN_CLOSE_ICON, 9.0).color(Color::WHITE.alpha(0.95)));
+
+    row()
+        .key(format!("window-fan-actions-{idx}"))
+        .absolute((pose.width - group_w - 6.0).max(4.0), 6.0)
+        .gap(gap)
+        .opacity(if is_hovered { 1.0 } else { 0.88 })
+        .child(max_btn)
+        .child(close_btn)
 }
 
 fn render_arc_fan_card(

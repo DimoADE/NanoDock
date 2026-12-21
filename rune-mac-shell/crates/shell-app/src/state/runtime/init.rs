@@ -117,6 +117,9 @@ fn init_motion_and_personalize(
     };
     let (motion_cfg, motion_mtime) =
         load_or_init_motion_config_at(default_motion_config_path().as_deref(), !is_headless);
+    if !is_headless {
+        let _ = shell_win32::heal_leaked_system_min_animate_if_needed();
+    }
     let os_reduce_motion = query_system_reduce_motion();
     let os_min_animate = query_system_min_animate();
     let effective_reduce_motion = motion_cfg.resolve_effective_reduce_motion(os_reduce_motion);
@@ -383,6 +386,8 @@ impl ShellRuntime {
             last_media_playback: RwLock::new(MediaPlaybackSnapshot::default()),
             last_personalize: RwLock::new(boot.initial_personalize),
             discovered_uwp_apps: RwLock::new(Vec::new()),
+            last_installed_apps_fingerprint: AtomicU64::new(0),
+            app_catalog_refresh_in_flight: AtomicBool::new(false),
             os_services_hub: Mutex::new(None),
             last_brightness: AtomicU8::new(u8::MAX),
             cc_sound_outputs_expanded: AtomicBool::new(false),
@@ -499,6 +504,15 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn set_genie_enabled(&self, enabled: bool) {
         self.genie_enabled.store(enabled, Ordering::Release);
+        if enabled
+            && !self.is_headless
+            && !self.motion_state.os_min_animate.load(Ordering::Acquire)
+        {
+            let _ = shell_win32::heal_leaked_system_min_animate_if_needed();
+            self.motion_state
+                .os_min_animate
+                .store(query_system_min_animate(), Ordering::Release);
+        }
         self.recompute_window_animations_disabled();
     }
 
@@ -692,6 +706,7 @@ impl ShellRuntime {
         self.sync_appmgr_appearance();
         self.sync_shot_appearance();
         self.sync_menubar_network_icon();
+        self.rebuild_and_push_dock_items();
         self.wake_all_menubar_surfaces();
         self.wake_dock_surface();
         if commit.changed {

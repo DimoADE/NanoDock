@@ -4,6 +4,60 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.2.6] - 2026-12-21
+
+# NanoDock v0.2.6 发布公告
+
+## 重点修复与体验优化
+
+- **台前调度（Stage Manager）现代应用假死修复与侧边栏交互升级**：
+  - 修复开启台前调度时微信 4.0（`Weixin.exe`）等使用 DirectComposition / 分层渲染子窗口（`MMUIRenderSubWindowHW`、`Intermediate D3D Window` 等）的应用出现窗口假死、无法点击与无法关闭的问题：扩展子窗口 DComp 检测改走最小化并保存坐标路径，并在切入活跃舞台、窗口重现、延迟隐藏与前台切换时增加 `active_stage` 保护与自动自愈恢复，彻底消除点击穿透（`WS_EX_TRANSPARENT`）及透明残留。
+  - 优化台前调度侧边栏遮挡检测与全高边缘唤出体验：实时刷新活跃窗口与前台窗口边界（覆盖按钮最大化、`Win+Up` 与程序缩放），区分独占/全屏游戏（完全隐藏并暂停捕获）与普通最大化窗口（边缘平滑唤出、悬停防误收起与滞留状态自动清理）。
+- **第三方应用拉起 NanoFiles 无缝接管与内置套件 Dock 图标升级**：
+  - 修复从第三方应用打开文件夹时先闪现原生文件资源管理器随后闪退、未打开 NanoFiles 或闪退后才弹出 NanoFiles 的问题：为 `FolderHandler` 消息窗口放行跨权限 UIPI `WM_COPYDATA`（解决提权 `NanoDock.exe` 拦截普通权限 helper 导致误回退原生 Explorer），对被拦截的 Win11 `CabinetWClass` 叠加空区域预隐藏，在台前调度侧跳过交接中的临时 Explorer 窗口，并确保最小化的 NanoFiles 窗口先可靠恢复置顶再关闭原生窗口。
+  - 为 Nano 套件内置应用（`NanoFiles`、`NanoMonitor`、`NanoSearch`、`NanoArchive`、`NanoAppManager`、`NanoWidgets`）新增高分屏 2x2 超采样 macOS 风格圆角矩形图标；支持运行中的 `NanoFiles` 自动绑定到 Dock 固定的文件资源管理器槽位，不再与 `NanoDock` 图标冲突或重复出现。
+- **应用发现（`shell:AppsFolder`）、启动台与悬浮开始菜单打磨**：
+  - 新增 `FOLDERID_AppsFolder`（`shell:AppsFolder`）虚拟目录枚举与低开销安装变更指纹检测，补齐 WinRT `PackageManager` 对 MSIX/UWP、Store 及 Squirrel/Centennial 应用的发现；打开启动台、悬浮开始菜单或添加应用时异步检查应用增删并自动刷新目录与 Spotlight 索引。
+  - 悬浮开始菜单后台预热 Windows 账户名称与头像缓存，消除首次按 `Win` 键时的同步磁盘/Win32 I/O 卡顿；优化经典启动台全屏判定与系统工具索引过滤。
+- **Dock 窗口扇形预览快捷操控、多屏零闪烁迁移与视觉细节优化**：
+  - Dock 窗口扇形预览卡片右上角新增「最大化」与「关闭」快捷操作按钮，无需先切换窗口即可直接管理。
+  - Dock 跨显示器迁移引入 `DWMWA_CLOAK` 原子隐藏与新屏首帧就绪解除机制（含超时自愈），彻底消除跨不同 DPI 屏幕迁移时的旧帧闪烁与缩放回弹。
+  - 增强浅色模式下浮动菜单/弹窗液态玻璃背景衬色以确保暗色壁纸上的文字可读性（不改动 Dock 本体材质），修复跨 DPI 显示器通知弹窗缩放同步，并新增异常残留 `iMinAnimate == 0` 窗口动画状态自愈机制。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.2.6-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.2.6-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.2.6 Release Notes
+
+## Key Fixes & Improvements
+
+- **Stage Manager Modern-App Freeze Fix & Sidebar Interaction Polish**:
+  - Fixed modern apps using DirectComposition / layered child render hosts (such as WeChat 4.0 `Weixin.exe` with `MMUIRenderSubWindowHW` or `Intermediate D3D Window`) becoming unresponsive and unclickable under Stage Manager: extended DComp detection to direct child windows so they use `MinimizedWithSavedRect` instead of layered click-through cloaking, and hardened active-stage transitions, deferred Frame-0 cloaks, and `WinForeground` self-healing so `WS_EX_TRANSPARENT` / zero-alpha cloaks can never remain stuck on an active window.
+  - Refined Stage Manager sidebar occlusion and edge-wake behavior with live active/foreground bounds refresh (covering maximize buttons, `Win+Up`, and programmatic resizes), strict separation between fullscreen games and regular maximized windows, full-height edge wake zones, and automatic recovery from stale hover/expanded states.
+- **Seamless External Folder Handoff to NanoFiles & Built-In Suite Dock Icons**:
+  - Fixed opening folders from third-party apps flashing native Windows File Explorer and crashing/missing NanoFiles: allowed cross-integrity `WM_COPYDATA` via `ChangeWindowMessageFilterEx` on the `FolderHandler` message window (fixing elevated `NanoDock.exe` dropping medium-integrity helper forwards), added empty-region pre-cloaking (`SetWindowRgn`) for Win11 `CabinetWClass` handoffs, excluded in-flight Explorer handoffs from Stage Manager, and waited for minimized NanoFiles windows to visibly restore and come to the foreground before closing native Explorer.
+  - Added 2x2 supersampled macOS-style squircle icons for NanoDock's built-in suite apps (`NanoFiles`, `NanoMonitor`, `NanoSearch`, `NanoArchive`, `NanoAppManager`, `NanoWidgets`) and bound running `NanoFiles` windows cleanly to a pinned File Explorer / Finder Dock slot without colliding with `NanoDock`.
+- **`shell:AppsFolder` Discovery, Launchpad & Start Menu Improvements**:
+  - Added `FOLDERID_AppsFolder` (`shell:AppsFolder`) enumeration and lightweight installed-app change fingerprinting to supplement WinRT `PackageManager` for MSIX/UWP, Store, and Squirrel/Centennial apps, triggering non-blocking catalog and Spotlight index refreshes whenever apps are installed or removed.
+  - Background-prewarmed Windows user display name and avatar caching for zero-I/O first-open Nano Start Menu latency, and refined Classic Launchpad fullscreen detection and system-tools indexing.
+- **Dock Window Fan Quick Actions, Flicker-Free Multi-Monitor Migration & Polish**:
+  - Added quick Maximize and Close buttons to Dock Window Fan thumbnail cards for direct multi-window management.
+  - Added `DWMWA_CLOAK` atomic migration cloaking with Phase-2 DPI/surface present synchronization (plus a safety deadline) to eliminate stale frames and DPI-rescale flashes when the Dock migrates across monitors.
+  - Improved Light Mode popover/menu Liquid Glass readability over dark wallpapers without altering Dock glass, synchronized Toast Banner DPI scaling across mixed-DPI monitors, and added self-healing for leaked in-memory `SPI_GETANIMATION.iMinAnimate == 0` states.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.2.6-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.2.6-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.2.5] - 2026-12-20
 
 # NanoDock v0.2.5 发布公告

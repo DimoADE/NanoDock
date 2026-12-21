@@ -214,6 +214,7 @@ fn build_secondary_app(
                 rt.state.tray_background,
                 rt.state.blur_percent,
             );
+            guard.sync_slide_progress(rt.state.fullscreen_slide_progress());
         }
     })
 }

@@ -318,14 +318,23 @@ fn prepare_initial_dock_state(
     } else {
         base_layout.with_edge(initial_settings.dock_position).with_dock_layout_config(initial_entries.len(), initial_dock_cfg)
     };
+    shell_win32::set_files_binds_to_explorer_pin(
+        initial_settings.preferences.files.enabled
+            && initial_settings.preferences.files.intercept_dock_finder,
+    );
     let initial_items = if initial_entries.is_empty() && is_headless {
         build_fallback_demo_items()
     } else {
-        icon_store.build_dock_items_with_options(
+        let mut items = icon_store.build_dock_items_with_options(
             &initial_entries,
             initial_settings.icon_tiles,
             Some(&initial_override_store),
-        )
+        );
+        for (entry, item) in initial_entries.iter().zip(items.iter_mut()) {
+            item.title =
+                crate::state::localized_dock_entry_title(entry, initial_locale);
+        }
+        items
     };
     icon_store.set_utility_icons(&initial_override_store);
     let initial_downloads_path =
@@ -654,6 +663,7 @@ fn build_menubar_app(
                     presented_bg,
                     presented_blur,
                 );
+                guard.sync_slide_progress(rt.state.fullscreen_slide_progress());
             }
             if startup_metrics::global().record_menubar_first_frame() {
                 sync_wgpu_ready_metric();

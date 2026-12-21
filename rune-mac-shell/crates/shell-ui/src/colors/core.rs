@@ -900,9 +900,9 @@ pub fn popover_shortcut_fg(dark: bool) -> Color {
 /// Disabled foreground ink for non-interactive menu entries.
 pub fn fg_disabled(dark: bool) -> Color {
     if dark {
-        Color::WHITE.alpha(0.32)
+        Color::WHITE.alpha(0.42)
     } else {
-        srgb_rgba(18, 18, 22, 0.30)
+        srgb_rgba(18, 18, 22, 0.42)
     }
 }
 

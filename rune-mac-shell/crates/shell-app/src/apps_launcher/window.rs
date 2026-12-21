@@ -282,6 +282,7 @@ impl AppsLauncherController {
             runtime.set_apps_launcher_hwnd(0);
             runtime.unregister_own_hwnd(old_hwnd);
         }
+        runtime.set_apps_launcher_surface_visible(false);
     }
 
     /// Invoked from the `"apps_launcher"` window's `on_frame_drawn` hook immediately after Rune
@@ -473,7 +474,7 @@ impl AppsLauncherController {
             let init_alpha = if self.fullscreen {
                 shell_ui::motion::LAUNCHPAD_ENTER_INITIAL_OPACITY
             } else {
-                0.08
+                shell_ui::motion::START_MENU_ENTER_INITIAL_OPACITY
             };
             let _ = bd.set_opacity(init_alpha);
         }
@@ -573,6 +574,7 @@ impl AppsLauncherController {
             }
         }
         runtime.hide_apps_launcher_window();
+        runtime.set_apps_launcher_surface_visible(false);
     }
 
     pub fn sync_reduce_transparency_backdrop(
@@ -625,10 +627,20 @@ impl AppsLauncherController {
     }
 }
 
-struct CachedUserAvatar {
+struct CachedUserProfile {
+    user_name: String,
     path: Option<std::path::PathBuf>,
     modified: Option<std::time::SystemTime>,
     pixels: Option<rune::Pixels>,
+    checked_at: Instant,
+}
+
+const USER_PROFILE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Pre-warms the Windows user display name and circular avatar cache on a background thread so
+/// even the first `Win`-key Start Menu open performs zero synchronous Win32/filesystem I/O.
+pub(super) fn prewarm_start_menu_user_profile() {
+    let _ = cached_windows_user_profile();
 }
 
 /// Loads the Windows display name and cached circular account avatar for the Nano Start Menu
@@ -641,37 +653,50 @@ pub(super) fn load_start_menu_user_profile(
     if is_classic {
         return (String::new(), None);
     }
-    let name = shell_win32::current_windows_user_display_name();
     if is_headless {
-        return (name, None);
+        return (shell_win32::current_windows_user_display_name(), None);
     }
-    (name, cached_windows_user_avatar())
+    cached_windows_user_profile()
 }
 
-fn cached_windows_user_avatar() -> Option<rune::Pixels> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedUserAvatar>>> =
+fn cached_windows_user_profile() -> (String, Option<rune::Pixels>) {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedUserProfile>>> =
         std::sync::OnceLock::new();
+    let cell = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let now = Instant::now();
+    {
+        let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_ref()
+            && now.saturating_duration_since(entry.checked_at) < USER_PROFILE_CACHE_TTL
+        {
+            return (entry.user_name.clone(), entry.pixels.clone());
+        }
+    }
+    let user_name = shell_win32::current_windows_user_display_name();
     let path = shell_win32::current_windows_user_avatar_path();
     let modified = path
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok())
         .and_then(|m| m.modified().ok());
-    let cell = CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = guard.as_ref()
+    if let Some(entry) = guard.as_mut()
         && entry.path == path
         && entry.modified == modified
     {
-        return entry.pixels.clone();
+        entry.user_name = user_name.clone();
+        entry.checked_at = now;
+        return (user_name, entry.pixels.clone());
     }
     let pixels = path
         .as_deref()
         .and_then(shell_win32::load_windows_user_avatar_rgba_from_path)
         .map(|(w, h, rgba)| rune::Pixels::from_rgba(w, h, rgba));
-    *guard = Some(CachedUserAvatar {
+    *guard = Some(CachedUserProfile {
+        user_name: user_name.clone(),
         path,
         modified,
         pixels: pixels.clone(),
+        checked_at: now,
     });
-    pixels
+    (user_name, pixels)
 }

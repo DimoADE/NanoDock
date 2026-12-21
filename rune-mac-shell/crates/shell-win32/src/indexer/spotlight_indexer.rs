@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,6 +39,7 @@ pub struct SpotlightIndexer {
     ready: Arc<AtomicBool>,
     scan_scheduled: Arc<AtomicBool>,
     scan_started: Arc<AtomicBool>,
+    scan_generation: Arc<AtomicU64>,
     deferred_signal: Arc<(Mutex<DeferredScanSignal>, Condvar)>,
     locale_code: Arc<AtomicU8>,
 }
@@ -164,6 +165,7 @@ impl SpotlightIndexer {
             ready: Arc::new(AtomicBool::new(false)),
             scan_scheduled: Arc::new(AtomicBool::new(false)),
             scan_started: Arc::new(AtomicBool::new(false)),
+            scan_generation: Arc::new(AtomicU64::new(0)),
             deferred_signal: Arc::new((Mutex::new(DeferredScanSignal::Waiting), Condvar::new())),
             locale_code: Arc::new(AtomicU8::new(detect_system_locale() as u8)),
         }
@@ -251,6 +253,7 @@ impl SpotlightIndexer {
         let launcher_apps = Arc::clone(&self.launcher_apps);
         let ready = Arc::clone(&self.ready);
         let scan_started = Arc::clone(&self.scan_started);
+        let scan_generation = Arc::clone(&self.scan_generation);
         let deferred_signal = Arc::clone(&self.deferred_signal);
 
         let _ = thread::Builder::new()
@@ -288,6 +291,7 @@ impl SpotlightIndexer {
                     &ready,
                     &scan_started,
                 );
+                scan_generation.fetch_add(1, Ordering::AcqRel);
             });
     }
 
@@ -343,6 +347,12 @@ impl SpotlightIndexer {
     /// Triggers an immediate asynchronous low-priority background rescan of all configured
     /// shortcut directories (cancelling any pending unstarted deferred timer).
     pub fn refresh(&self) {
+        self.refresh_with_on_complete(|| {});
+    }
+
+    /// Triggers an immediate asynchronous low-priority background rescan of all configured
+    /// shortcut directories and invokes `on_complete` once the updated catalog is published.
+    pub fn refresh_with_on_complete(&self, on_complete: impl FnOnce() + Send + 'static) {
         self.scan_scheduled.store(true, Ordering::Release);
         {
             let (lock, cv) = &*self.deferred_signal;
@@ -358,6 +368,7 @@ impl SpotlightIndexer {
         let launcher_apps = Arc::clone(&self.launcher_apps);
         let ready = Arc::clone(&self.ready);
         let scan_started = Arc::clone(&self.scan_started);
+        let scan_generation = Arc::clone(&self.scan_generation);
         let _ = thread::Builder::new()
             .name("shell-win32-spotlight-indexer".into())
             .spawn(move || {
@@ -369,7 +380,14 @@ impl SpotlightIndexer {
                     &ready,
                     &scan_started,
                 );
+                scan_generation.fetch_add(1, Ordering::AcqRel);
+                on_complete();
             });
+    }
+
+    /// Returns the monotonic count of completed background scans.
+    pub fn scan_generation(&self) -> u64 {
+        self.scan_generation.load(Ordering::Acquire)
     }
 
     /// Returns `true` once the initial background scan has completed.
@@ -389,6 +407,7 @@ impl SpotlightIndexer {
             ready: Arc::new(AtomicBool::new(true)),
             scan_scheduled: Arc::new(AtomicBool::new(true)),
             scan_started: Arc::new(AtomicBool::new(true)),
+            scan_generation: Arc::new(AtomicU64::new(1)),
             deferred_signal: Arc::new((Mutex::new(DeferredScanSignal::Cancelled), Condvar::new())),
             locale_code: Arc::new(AtomicU8::new(detect_system_locale() as u8)),
         }

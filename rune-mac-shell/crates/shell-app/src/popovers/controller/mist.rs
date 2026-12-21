@@ -244,9 +244,42 @@ impl PopoverController {
     }
 }
 
+/// Computes the mist-lens signal for `OpticalCompositor` on `CenterMist`-backed panels.
+///
+/// Whenever `CenterMist` is active behind the popover window (both `allow_screenshots == true`
+/// per-window WGC capture and `allow_screenshots == false` monitor capture), signaling a non-zero
+/// `LensBackdropTint` switches untinted desktop-lens cards into the decoupled mist-lens shader
+/// path: the flat interior stays translucent so the real radially-feathered DWM `CenterMist`
+/// shines directly through (never a milky white sheet and never an opaque black slab), while the
+/// curved glass bezel refracts the sharp captured desktop via 3D Snell-Descartes optics.
+#[inline]
+pub(super) fn resolve_mist_lens_backdrop_tint(
+    mist_active: bool,
+    _allow_screenshots: bool,
+    mist_tint: Option<[f32; 4]>,
+) -> [f32; 4] {
+    if mist_active {
+        mist_tint.unwrap_or([0.0; 4])
+    } else {
+        [0.0; 4]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mist_lens_tint_activates_whenever_center_mist_is_active() {
+        let mist = [10.0 / 255.0, 11.0 / 255.0, 15.0 / 255.0, 0.76];
+        assert_eq!(resolve_mist_lens_backdrop_tint(true, true, Some(mist)), mist);
+        assert_eq!(resolve_mist_lens_backdrop_tint(true, false, Some(mist)), mist);
+        assert_eq!(
+            resolve_mist_lens_backdrop_tint(false, true, Some(mist)),
+            [0.0; 4]
+        );
+        assert_eq!(resolve_mist_lens_backdrop_tint(true, true, None), [0.0; 4]);
+    }
 
     use shell_compositor::{
         PopoverAnchor, compute_popover_rect_px, expand_card_rect_with_shadow_margin_px,

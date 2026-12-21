@@ -6,7 +6,8 @@ use rune::{Cx, El, Live, TextEdit, Tx};
 
 use crate::motion::{
     AnalyticSpring1D, SPRING_LAUNCHPAD_ENTER, SPRING_LAUNCHPAD_EXIT, SPRING_LAUNCHPAD_FOLDER,
-    SPRING_LAUNCHPAD_REDUCE_MOTION_FADE, SPRING_LAUNCHPAD_SCROLL,
+    SPRING_LAUNCHPAD_REDUCE_MOTION_FADE, SPRING_LAUNCHPAD_SCROLL, SPRING_START_MENU_ENTER,
+    SPRING_START_MENU_EXIT,
 };
 use crate::{AppsLauncherState, UiLocale, apps_launcher_view};
 
@@ -461,18 +462,24 @@ fn step_open_close_animation(
     let dt = s
         .last_open_poll_at
         .map_or(1.0 / 120.0, |prev| (now - prev).clamp(1.0 / 240.0, 1.0 / 20.0) as f32);
+    let is_classic = s.classic.is_some();
     let spring = if s.reduce_motion {
         SPRING_LAUNCHPAD_REDUCE_MOTION_FADE
     } else if s.closing {
-        SPRING_LAUNCHPAD_EXIT
-    } else {
+        if is_classic {
+            SPRING_LAUNCHPAD_EXIT
+        } else {
+            SPRING_START_MENU_EXIT
+        }
+    } else if is_classic {
         SPRING_LAUNCHPAD_ENTER
+    } else {
+        SPRING_START_MENU_ENTER
     };
     let moved = s.open_anim.step(spring, dt);
     s.open_anim.pos = s.open_anim.pos.clamp(0.0, 1.0);
-    let is_classic = s.classic.is_some();
     let mut completed_close = false;
-    if s.closing && (s.open_anim.settled || s.open_anim.pos <= 0.015) {
+    if s.closing && (s.open_anim.settled || s.open_anim.pos <= 0.03) {
         s.open_anim.snap(0.0);
         s.closing = false;
         s.is_open = false;

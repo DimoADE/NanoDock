@@ -216,8 +216,9 @@ fn run_worker_loop(
         failed_source = None;
         match stream(active, source.clone(), &updates, &win_events, &surface) {
             Ok(StreamExit::Update(updated)) => {
-                let keep_frame = updated
-                    .is_some_and(|u| u.active && u.hwnd == active.hwnd && u.size == active.size);
+                let keep_frame = updated.is_some_and(|u| {
+                    u.active && u.hwnd == active.hwnd && u.pos == active.pos && u.size == active.size
+                });
                 if !keep_frame {
                     surface.clear();
                 }

@@ -33,10 +33,10 @@ use super::win_start_relay::{WinStartRelayGuard, emergency_stop_win_start_relay}
 use super::win_start_state::{
     MASK_RETRY_POLL_MS, MASK_TOGGLE_SETTLE_MS, MaskWorkerCommand, NANO_WIN_MASK_EXTRA_INFO,
     SoloWinAction, evaluate_solo_win_event, has_pending_mask_retry,
-    is_in_masked_win_up_settle_window, is_win_dirty, is_win_pending, is_win_pending_clean,
-    is_win_vk, mark_solo_win_consumed, mark_solo_win_dirty, record_mask_retry,
-    reset_solo_win_tracking, retry_pending_mask_release_if_needed, send_masked_win_key_up,
-    set_start_menu_open_state,
+    is_in_masked_win_up_settle_window, is_start_menu_open_state, is_win_dirty, is_win_pending,
+    is_win_pending_clean, is_win_vk, mark_solo_win_consumed, mark_solo_win_dirty,
+    record_mask_retry, reset_solo_win_tracking, retry_pending_mask_release_if_needed,
+    send_masked_win_key_up, set_start_menu_open_state,
 };
 use crate::{Result, ShellWin32Error};
 
@@ -740,10 +740,11 @@ impl WinStartMenuHook {
                                 record_mask_retry(win_vk);
                             }
                             if trigger_toggle {
-                                // Strictly serialize toggle after `SendInput` settles in `win32k`
-                                // so closing/hiding Nano Start Menu never shifts foreground focus
-                                // before the masked `Win UP` disarms Windows' native Start latch.
-                                if released {
+                                // Only wait when closing via fallback mask path (where hiding
+                                // immediately shifts focus). On open, Rune prepares & cloaks
+                                // Frame 0 asynchronously before taking focus, so dispatching
+                                // immediately saves a full timer tick (~15-31ms) on Win press.
+                                if released && is_start_menu_open_state() {
                                     std::thread::sleep(Duration::from_millis(MASK_TOGGLE_SETTLE_MS));
                                 }
                                 let _ = send_win_start_toggle();

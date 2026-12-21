@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, ASFW_ANY, AllowSetForegroundWindow, SPI_GETANIMATION,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_SETANIMATION, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
@@ -523,6 +523,71 @@ pub fn query_system_min_animate() -> bool {
     }
     .is_ok();
     if ok { ai.iMinAnimate != 0 } else { true }
+}
+
+const WINDOW_METRICS_REG_KEY: &str = r"Control Panel\Desktop\WindowMetrics";
+
+/// Pure predicate determining whether an in-memory `ANIMATIONINFO.iMinAnimate == 0` is a leaked
+/// transient suppression (e.g. left behind if a previous process was killed mid-Genie) rather
+/// than a genuine user setting.
+///
+/// Returns `true` strictly when in-memory `iMinAnimate` is `false`, Windows global client-area
+/// animations are still ON (`!os_reduce_motion`), and the user's persisted Registry preference
+/// `HKCU\Control Panel\Desktop\WindowMetrics\MinAnimate` is non-zero (typically `"1"`).
+#[inline]
+pub fn should_heal_leaked_min_animate(
+    in_memory_min_animate: bool,
+    os_reduce_motion: bool,
+    reg_min_animate_str: Option<&str>,
+) -> bool {
+    !in_memory_min_animate
+        && !os_reduce_motion
+        && reg_min_animate_str
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .is_some_and(|v| v != 0)
+}
+
+/// Self-heals a leaked in-memory `SPI_GETANIMATION.iMinAnimate == 0` back to `1` (in-memory only,
+/// `flags = 0`, zero broadcast, zero registry write) when both `SPI_GETCLIENTAREAANIMATION` and
+/// `HKCU\Control Panel\Desktop\WindowMetrics\MinAnimate` confirm the user has window animations
+/// enabled. Returns `true` if a leaked `0` was detected and restored.
+pub fn heal_leaked_system_min_animate_if_needed() -> bool {
+    if crate::genie_guards::is_min_animate_currently_suppressed()
+        || crate::genie_hook::is_legacy_min_animate_suppressed()
+    {
+        return false;
+    }
+    let in_memory = query_system_min_animate();
+    if in_memory {
+        return false;
+    }
+    let reduce_motion = query_system_reduce_motion();
+    let reg_val = CURRENT_USER
+        .open(WINDOW_METRICS_REG_KEY)
+        .ok()
+        .and_then(|k| k.get_string("MinAnimate").ok());
+    if !should_heal_leaked_min_animate(in_memory, reduce_motion, reg_val.as_deref()) {
+        return false;
+    }
+    let mut ai = ANIMATIONINFO {
+        cbSize: size_of::<ANIMATIONINFO>() as u32,
+        iMinAnimate: 1,
+    };
+    let restored = unsafe {
+        SystemParametersInfoW(
+            SPI_SETANIMATION,
+            ai.cbSize,
+            Some((&mut ai as *mut ANIMATIONINFO).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if restored {
+        crate::log_warn(
+            "Healed leaked in-memory SPI_GETANIMATION.iMinAnimate=0 back to 1 (HKCU WindowMetrics\\MinAnimate=1, ClientAreaAnimation=1)",
+        );
+    }
+    restored
 }
 
 /// Pure combiner returning `true` when OS window animations are disabled via either

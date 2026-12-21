@@ -65,7 +65,8 @@ impl ShellRuntime {
         }
         self.apply_dock_changes(Some(previous), cfg);
         self.apply_service_settings(previous, cfg);
-        if previous.launcher_rows != cfg.launcher_rows
+        if previous.launcher_mode != cfg.launcher_mode
+            || previous.launcher_rows != cfg.launcher_rows
             || previous.launcher_columns != cfg.launcher_columns
             || previous.excluded_processes != cfg.excluded_processes
             || before.source != after.source

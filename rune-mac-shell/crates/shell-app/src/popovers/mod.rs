@@ -65,8 +65,9 @@ pub use toast_banner::{
 pub use volume_hud::VolumeHudController;
 #[allow(unused_imports)]
 pub use window_fan::{
-    build_window_fan_content, handle_window_fan_select_action, open_window_fan_on_monitor,
-    spawn_window_fan_thumbnail_worker, wake_background_resident_app_by_id,
+    build_window_fan_content, handle_window_fan_close_action, handle_window_fan_maximize_action,
+    handle_window_fan_select_action, open_window_fan_on_monitor, spawn_window_fan_thumbnail_worker,
+    wake_background_resident_app_by_id,
 };
 
 #[cfg(test)]

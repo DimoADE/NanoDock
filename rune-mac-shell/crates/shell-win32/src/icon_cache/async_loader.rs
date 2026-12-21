@@ -652,12 +652,10 @@ fn execute_icon_job_pixels(
                 && let Ok(custom) = load_custom_icon_from_path(custom_path, target_px)
             {
                 Some(custom)
-            } else if entry
-                .app_id
-                .trim()
-                .eq_ignore_ascii_case(crate::window_tracker::OWN_APP_ID_FILES)
+            } else if let Some(own_icon) =
+                crate::icons::dock_art::render_own_app_icon(&entry.app_id, target_px)
             {
-                Some(crate::icons::dock_art::finder(target_px))
+                Some(own_icon)
             } else if style.mac_icons
                 && let Some(mac_icon) =
                     crate::icons::dock_art::render_mac_styled_icon(&entry, target_px)

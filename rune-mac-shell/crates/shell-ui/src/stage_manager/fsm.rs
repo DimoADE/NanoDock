@@ -55,6 +55,26 @@ impl StageManagerEngine {
         self.windows.contains_key(&hwnd)
     }
 
+    /// Returns `true` when `hwnd` (or its owner window) currently belongs to any monitor's
+    /// `active_stage` group, preventing delayed cloaks from hiding an active foreground window.
+    pub fn is_hwnd_in_active_stage(&self, hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        self.workspaces.values().any(|ws| {
+            ws.active_stage
+                .and_then(|aid| ws.groups.get(&aid))
+                .is_some_and(|g| {
+                    g.contains_hwnd(hwnd)
+                        || g.windows.iter().any(|h| {
+                            self.windows
+                                .get(h)
+                                .is_some_and(|r| r.owned_popups.contains(&hwnd))
+                        })
+                })
+        })
+    }
+
     /// Returns all tracked HWNDs belonging to process `pid`.
     pub fn hwnds_for_pid(&self, pid: u32) -> Vec<isize> {
         if pid == 0 {

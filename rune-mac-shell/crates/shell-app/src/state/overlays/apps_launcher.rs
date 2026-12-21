@@ -49,6 +49,27 @@ impl ShellRuntime {
         }
     }
 
+    /// Marks the Apps Launcher logically closing while keeping `WinStartMenuHook` / out-of-process
+    /// relay armed until the overlay HWND actually hides (preventing native Start Menu leaks on
+    /// fast Win taps during the close animation).
+    pub fn set_apps_launcher_closing(&self) {
+        self.core_flags
+            .apps_launcher_open
+            .store(false, Ordering::Release);
+        let deadline = monotonic_now_ms()
+            .saturating_add(APPS_LAUNCHER_IDLE_TRIM_DELAY_MS)
+            .max(1);
+        self.core_flags
+            .apps_launcher_idle_trim_due_ms
+            .store(deadline, Ordering::Release);
+    }
+
+    /// Mirrors physical overlay surface visibility to `WinStartMenuHook` / `--win-key-relay`.
+    #[inline]
+    pub fn set_apps_launcher_surface_visible(&self, visible: bool) {
+        shell_win32::WinStartMenuHook::set_start_menu_open(visible);
+    }
+
     /// Returns `true` while the Apps Launcher overlay is open.
     #[inline]
     pub fn is_apps_launcher_open(&self) -> bool {
@@ -291,6 +312,7 @@ impl ShellRuntime {
     /// Opens the standalone "Add Applications" drop-zone & multi-select picker dialog.
     #[allow(dead_code)]
     pub fn open_add_apps_dialog(self: &std::sync::Arc<Self>) {
+        self.check_installed_apps_freshness_async();
         let Some(handle) = std::sync::OnceLock::get(&self.add_apps_dialog).cloned() else {
             return;
         };

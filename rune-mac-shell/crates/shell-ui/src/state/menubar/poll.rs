@@ -1,6 +1,6 @@
 use crate::motion::{
-    MENUBAR_INACTIVE_FOREGROUND_ALPHA, SPRING_MENUBAR_FOCUS, SPRING_MENUBAR_POLARITY,
-    SPRING_TRAY_EXPAND, SPRING_TRAY_REORDER,
+    MENUBAR_INACTIVE_FOREGROUND_ALPHA, SPRING_FULLSCREEN_SLIDE, SPRING_MENUBAR_FOCUS,
+    SPRING_MENUBAR_POLARITY, SPRING_TRAY_EXPAND, SPRING_TRAY_REORDER,
 };
 use crate::tray_strip::TrayTooltipCommand;
 
@@ -17,6 +17,7 @@ pub fn menubar_poll(s: &mut MenuBarState, now: f64, tx: &mut rune::Tx) -> bool {
     s.last_tray_poll_now = Some(now);
 
     let mut changed = false;
+    changed |= step_fullscreen_slide_spring(s, step_dt);
     changed |= step_tray_expand_spring(s, step_dt);
     changed |= step_tray_reorder_springs(s, step_dt);
     changed |= step_tray_auto_peek_spring(s, step_dt);
@@ -41,6 +42,7 @@ pub fn menubar_poll(s: &mut MenuBarState, now: f64, tx: &mut rune::Tx) -> bool {
         || s.tray_reorder_animating()
         || s.polarity_animating()
         || s.focus_alpha_animating()
+        || s.fullscreen_slide_animating()
     {
         tx.wake_after(std::time::Duration::ZERO);
     } else {
@@ -52,6 +54,26 @@ pub fn menubar_poll(s: &mut MenuBarState, now: f64, tx: &mut rune::Tx) -> bool {
         }
     }
 
+    changed
+}
+
+fn step_fullscreen_slide_spring(s: &mut MenuBarState, step_dt: f32) -> bool {
+    if !s.fullscreen_slide_armed {
+        return false;
+    }
+    let dt = if step_dt > 0.0 {
+        step_dt
+    } else {
+        1.0 / 120.0
+    };
+    let mut changed =
+        s.fullscreen_slide_anim
+            .step_with_motion(SPRING_FULLSCREEN_SLIDE, dt, s.reduce_motion);
+    s.fullscreen_slide_anim.pos = s.fullscreen_slide_anim.pos.clamp(0.0, 1.0);
+    if s.fullscreen_slide_anim.settled {
+        s.fullscreen_slide_armed = false;
+        changed = true;
+    }
     changed
 }
 

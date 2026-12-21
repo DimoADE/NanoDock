@@ -104,18 +104,42 @@ pub fn filter_apps_for_launcher(
     category: AppsLauncherCategory,
     is_zh: bool,
 ) -> Vec<SpotlightEntry> {
-    let effective_cat = if !query.trim().is_empty() {
+    let has_query = !query.trim().is_empty();
+    let effective_cat = if has_query {
         AppCategory::All
     } else {
         map_ui_category(category)
     };
-    let raw = if let Some(ref idx) = runtime.spotlight_indexer {
-        idx.ensure_scan_started();
-        idx.list_launcher_apps_snapshot()
+    let mut merged = if has_query {
+        if let Some(ref idx) = runtime.spotlight_indexer {
+            idx.ensure_scan_started();
+        }
+        let mut full = runtime.full_app_catalog();
+        let _ = super::classic::load_layout_and_merge_catalog(runtime, &mut full);
+        if !fallback_catalog.is_empty() {
+            let mut present: HashSet<String> = full
+                .iter()
+                .map(|e| e.id.trim().to_ascii_lowercase())
+                .collect();
+            for entry in fallback_catalog {
+                if present.insert(entry.id.trim().to_ascii_lowercase()) {
+                    full.push(entry.clone());
+                }
+            }
+        }
+        full
     } else {
-        fallback_catalog.to_vec()
+        let raw = if let Some(ref idx) = runtime.spotlight_indexer {
+            idx.ensure_scan_started();
+            idx.list_launcher_apps_snapshot()
+        } else {
+            fallback_catalog.to_vec()
+        };
+        runtime.merged_launcher_catalog(raw)
     };
-    let merged = runtime.merged_launcher_catalog(raw);
+    if merged.is_empty() && !fallback_catalog.is_empty() {
+        merged = fallback_catalog.to_vec();
+    }
     filter_and_rank_apps(&merged, query, effective_cat, is_zh)
 }
 

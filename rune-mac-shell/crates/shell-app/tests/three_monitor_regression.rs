@@ -1027,13 +1027,7 @@ fn tray_reservations_follow_visibility_per_monitor_and_restore_after_fullscreen(
     set_visibility(0);
     let visible = snapshot();
     assert_eq!((top(&primary), top(&lower)), (42, 1468));
-    set_visibility(2);
-    let hidden = snapshot();
-    assert_ne!(visible.0, hidden.0);
-    assert!(hidden.1.iter().all(|&(_, hwnd)| hwnd == 0));
-    assert_eq!((top(&primary), top(&lower)), (0, 1440));
-
-    set_visibility(1);
+    // AlwaysShow releases only on true fullscreen and ignores regular maximized coverage.
     rt.update_single_monitor_window_mode(lower.hmonitor, MonitorWindowMode::BorderlessFullscreen);
     let fullscreen = snapshot();
     assert!(fullscreen.1.contains(&(primary.hmonitor, 0xA001)));
@@ -1041,19 +1035,38 @@ fn tray_reservations_follow_visibility_per_monitor_and_restore_after_fullscreen(
     assert_eq!((top(&primary), top(&lower)), (42, 1440));
     rt.update_single_monitor_window_mode(lower.hmonitor, MonitorWindowMode::Win11MaximizedOrBottomSnap);
     assert_eq!(snapshot(), visible);
+
+    set_visibility(2);
+    let hidden = snapshot();
+    assert_ne!(visible.0, hidden.0);
+    assert!(hidden.1.iter().all(|&(_, hwnd)| hwnd == 0));
+    assert_eq!((top(&primary), top(&lower)), (0, 1440));
+
+    // Avoid (`tray_visibility == 1`) stays overlay-only for OS AppBar reservations (zero
+    // `SPI_SETWORKAREA` churn on maximize/minimize) while still dynamically hiding the visual
+    // MenuBar and updating `usable_desktop_rect_for_monitor` per monitor.
+    set_visibility(1);
+    rt.update_single_monitor_window_mode(lower.hmonitor, MonitorWindowMode::BorderlessFullscreen);
+    assert_eq!(snapshot(), hidden);
+    assert_eq!((top(&primary), top(&lower)), (42, 1440));
+    rt.update_single_monitor_window_mode(lower.hmonitor, MonitorWindowMode::Win11MaximizedOrBottomSnap);
+    assert_eq!(snapshot(), hidden);
+    assert_eq!((top(&primary), top(&lower)), (42, 1468));
     assert!(rt.update_tray_covering_window(101, lower.hmonitor, true));
-    assert_eq!(snapshot(), fullscreen);
+    assert_eq!(snapshot(), hidden);
+    assert_eq!((top(&primary), top(&lower)), (42, 1440));
     // A floating messenger takes focus over the browser. Neither a full scan nor
-    // a subsequent location event for the messenger may re-reserve the top inset.
+    // a subsequent location event for the messenger may reveal the MenuBar over it.
     rt.set_tray_covering_windows(HashMap::from([(101, lower.hmonitor)]));
     rt.update_single_monitor_window_mode(lower.hmonitor, MonitorWindowMode::NormalFloating);
     assert!(!rt.update_tray_covering_window(102, lower.hmonitor, false));
-    assert_eq!(snapshot(), fullscreen);
+    assert_eq!((top(&primary), top(&lower)), (42, 1440));
     assert!(rt.update_tray_covering_window(102, lower.hmonitor, true));
     assert!(rt.update_tray_covering_window(101, lower.hmonitor, false));
-    assert_eq!(snapshot(), fullscreen);
+    assert_eq!((top(&primary), top(&lower)), (42, 1440));
     assert!(rt.update_tray_covering_window(102, lower.hmonitor, false));
-    assert_eq!(snapshot(), visible);
+    assert_eq!(snapshot(), hidden);
+    assert_eq!((top(&primary), top(&lower)), (42, 1468));
     rt.set_tray_covering_windows(HashMap::from([(101, lower.hmonitor)]));
     set_visibility(0);
     assert_eq!(snapshot(), visible);

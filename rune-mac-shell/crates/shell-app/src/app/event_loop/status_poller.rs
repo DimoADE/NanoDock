@@ -49,6 +49,7 @@ pub(crate) fn spawn_status_and_media_poller(
                 }
                 if tick_count.is_multiple_of(5) {
                     sync_desktop_apps(&runtime, &mut desktop_stamps);
+                    let _ = runtime.refresh_installed_apps_if_changed(false);
                 }
                 devices.update(&runtime, &popovers, toast.as_ref());
                 let locale = runtime.locale();

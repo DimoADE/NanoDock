@@ -888,11 +888,10 @@ fn start_background_pollers(
 }
 
 fn start_genie_services(ctx: &BootstrapContext, services_arc: &Arc<Mutex<LiveServices>>) {
-    // 6. GPU VSync Genie minimize/restore overlay & dual minimize detector
-    if ctx.benchmark_startup_ms.is_some()
-        || ctx.stop_boot.load(Ordering::Acquire)
-        || !ctx.rt_boot.genie_enabled()
-    {
+    // 6. GPU VSync Genie minimize/restore overlay & dual minimize detector.
+    // Always start idle (0% CPU, zero captures while `anim_disabled_flag == true`) so toggling
+    // Genie ON later in Settings works immediately without restarting NanoDock.
+    if ctx.benchmark_startup_ms.is_some() || ctx.stop_boot.load(Ordering::Acquire) {
         return;
     }
     let anim_disabled_flag = ctx.rt_boot.window_animations_disabled_flag();

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use shell_ui::{
     STAGE_SIDEBAR_DRAG_MAGNET_Y_DIP, STAGE_SIDEBAR_DRAG_TO_DESKTOP_DIST_DIP,
-    STAGE_SPRING_TARGET_DEADZONE_PX, SidebarEdge, hit_test_sidebar_fan_px,
-    hit_test_sidebar_slot_px,
+    STAGE_SIDEBAR_WINDOW_WIDTH_DIP, STAGE_SPRING_TARGET_DEADZONE_PX, SidebarEdge,
+    hit_test_sidebar_fan_px, hit_test_sidebar_slot_px,
 };
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -18,6 +18,52 @@ use super::process_watch::is_managed_window_alive;
 use super::service::OrchestratorState;
 use super::service_events::{apply_effects, prune_dead_windows, release_window_external_resources};
 use super::service_render::{build_layout_hint_for_monitor, sidebar_local_slots_for_monitor};
+use super::topology::MonitorStageTopology;
+
+/// Pure guard determining whether a monitor's `wake_expanded` state should be preserved while
+/// awaiting its first `Expanded` render frame after [`super::bus::BusEvent::SidebarWakeHoverEnter`].
+#[inline]
+pub(super) fn should_preserve_pending_wake_expansion(
+    is_visible_expanded: bool,
+    monitor_dirty: bool,
+) -> bool {
+    !is_visible_expanded && monitor_dirty
+}
+
+/// Computes the next wait timeout for wake-collapse deadlines or an active wake-expanded sidebar
+/// (caps idle wait to `120 ms` only while a wake-expanded sidebar is open; `None` when idle).
+#[inline]
+pub(super) fn next_wake_wait_ms(st: &OrchestratorState, now_wait: Instant) -> Option<u32> {
+    let mut next_ms = st.wake_collapse_deadline.values().min().map(|&dl| {
+        dl.saturating_duration_since(now_wait).as_millis().clamp(8, 260) as u32
+    });
+    if st.wake_expanded.values().any(|&open| open) {
+        next_ms = Some(next_ms.map_or(120, |w| w.min(120)));
+    }
+    next_ms
+}
+
+/// Returns `true` when `cursor_phys` lies within the monitor's full-height edge wake/interaction
+/// band (`expanded_canvas_w_dip + 24 DIP`), allowing the user to wake from the upper/lower edge
+/// strip and glide vertically toward centered sidebar cards without premature collapse.
+#[inline]
+pub(super) fn cursor_in_sidebar_wake_zone(
+    topo: &MonitorStageTopology,
+    expanded_canvas_w_dip: f32,
+    cursor_phys: (i32, i32),
+) -> bool {
+    let scale = topo.scale.max(0.5);
+    let mx_dip = (cursor_phys.0 - topo.monitor_rect_phys.0) as f32 / scale;
+    let my_dip = (cursor_phys.1 - topo.monitor_rect_phys.1) as f32 / scale;
+    let mon_w = topo.monitor_rect_dip.width();
+    let mon_h = topo.monitor_rect_dip.height();
+    let active_w = expanded_canvas_w_dip.max(STAGE_SIDEBAR_WINDOW_WIDTH_DIP) + 24.0;
+    (0.0..=mon_h).contains(&my_dip)
+        && match topo.edge {
+            SidebarEdge::Left => (-4.0..=active_w).contains(&mx_dip),
+            SidebarEdge::Right => ((mon_w - active_w)..=(mon_w + 4.0)).contains(&mx_dip),
+        }
+}
 
 /// Resets hover/wake/fan state on `monitor` when its sidebar hides or shrinks out from under cursor.
 pub(super) fn clear_monitor_sidebar_hover_state(st: &mut OrchestratorState, monitor: &str) {
@@ -41,8 +87,9 @@ pub(super) fn clear_monitor_sidebar_hover_state(st: &mut OrchestratorState, moni
     }
 }
 
-/// Self-heals stale `hovered_slot` states when `SetWindowRgn` shrinks or a slot click/merge empties
-/// a slot without Win32 delivering `WM_MOUSELEAVE`, preventing occluded sidebars from sticking open.
+/// Self-heals stale `hovered_slot` and `wake_expanded` states when `SetWindowRgn` shrinks, a slot
+/// click switches into a maximized/fullscreen window, or the cursor leaves without Win32
+/// delivering `WM_MOUSELEAVE`, preventing occluded sidebars from sticking open.
 pub(super) fn reconcile_stale_sidebar_hover(st: &mut OrchestratorState) {
     if st.drag_visuals.external.is_some() || st.drag_visuals.sidebar.is_some() {
         return;
@@ -52,7 +99,13 @@ pub(super) fn reconcile_stale_sidebar_hover(st: &mut OrchestratorState) {
         .iter()
         .filter_map(|(mon, &slot_opt)| slot_opt.map(|idx| (mon.clone(), idx)))
         .collect();
-    if hovered_monitors.is_empty() {
+    let wake_open_monitors: Vec<String> = st
+        .wake_expanded
+        .iter()
+        .filter(|&(_, &open)| open)
+        .map(|(mon, _)| mon.clone())
+        .collect();
+    if hovered_monitors.is_empty() && wake_open_monitors.is_empty() {
         return;
     }
 
@@ -94,6 +147,45 @@ pub(super) fn reconcile_stale_sidebar_hover(st: &mut OrchestratorState) {
             }
         } else if hov_idx >= vis_count {
             handle_overlay_hover_leave(st, &mon);
+        }
+    }
+
+    for mon in wake_open_monitors {
+        if st.wake_collapse_deadline.contains_key(&mon) {
+            continue;
+        }
+        let rect_opt = st
+            .overlays
+            .sidebars
+            .get(&mon)
+            .and_then(|s| s.expanded_screen_rect_phys());
+        let Some(rect_px) = rect_opt else {
+            // `SidebarWakeHoverEnter` runs earlier in the same T4 iteration than
+            // `render_all_monitors`; never wipe `wake_expanded` before Frame 0 expands the window.
+            if should_preserve_pending_wake_expansion(false, st.dirty_monitors.contains(&mon)) {
+                continue;
+            }
+            st.wake_expanded.insert(mon.clone(), false);
+            st.mark_monitor_dirty(&mon);
+            continue;
+        };
+        if has_pt {
+            let pad = 24;
+            let inside_rect = pt.x >= rect_px.0 - pad
+                && pt.x <= rect_px.2 + pad
+                && pt.y >= rect_px.1 - pad
+                && pt.y <= rect_px.3 + pad;
+            let in_wake_zone = st.topo.iter().find(|t| t.device == mon).is_some_and(|topo| {
+                let active_w = st
+                    .anim_states
+                    .get(&mon)
+                    .map_or(STAGE_SIDEBAR_WINDOW_WIDTH_DIP, |a| a.expanded_canvas_w_dip);
+                cursor_in_sidebar_wake_zone(topo, active_w, (pt.x, pt.y))
+            });
+            if !inside_rect && !in_wake_zone {
+                st.wake_collapse_deadline
+                    .insert(mon, Instant::now() + Duration::from_millis(120));
+            }
         }
     }
 }
@@ -324,7 +416,11 @@ fn reconcile_post_click_hover(st: &mut OrchestratorState, monitor: &str) {
         clear_monitor_sidebar_hover_state(st, monitor);
         return;
     }
-    if st
+    if st.wake_expanded.get(monitor).copied().unwrap_or(false) {
+        st.hovered_slot.insert(monitor.to_string(), None);
+        st.wake_expanded.insert(monitor.to_string(), false);
+        st.wake_collapse_deadline.remove(monitor);
+    } else if st
         .hovered_slot
         .get(monitor)
         .copied()

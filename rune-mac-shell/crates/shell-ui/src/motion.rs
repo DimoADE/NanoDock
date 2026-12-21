@@ -128,8 +128,14 @@ pub const SPRING_WIDGET_HOVER_SCALE: Spring = Spring::new(0.14, 0.0);
 /// Fullscreen Launchpad open zoom & fade entrance spring (`T = 0.16s`, critically damped, fast & crisp).
 pub const SPRING_LAUNCHPAD_ENTER: Spring = Spring::new(0.16, 0.0);
 
-/// Fullscreen & Floating Launchpad fast close zoom-out & fade exit spring (`T = 0.10s`, critically damped).
+/// Fullscreen Launchpad fast close zoom-out & fade exit spring (`T = 0.10s`, critically damped).
 pub const SPRING_LAUNCHPAD_EXIT: Spring = Spring::new(0.10, 0.0);
+
+/// Floating Nano Start Menu snappy open spring (`T = 0.11s`, critically damped, instant response).
+pub const SPRING_START_MENU_ENTER: Spring = Spring::new(0.11, 0.0);
+
+/// Floating Nano Start Menu snappy close spring (`T = 0.065s`, critically damped, zero linger).
+pub const SPRING_START_MENU_EXIT: Spring = Spring::new(0.065, 0.0);
 
 /// Pure-opacity Launchpad fade spring when `Reduce Motion` is enabled (`<= 80ms`, scale stays `1.0`).
 pub const SPRING_LAUNCHPAD_REDUCE_MOTION_FADE: Spring = Spring::new(0.045, 0.0);
@@ -139,6 +145,10 @@ pub const LAUNCHPAD_ENTER_INITIAL_SCALE: f32 = 0.92;
 
 /// Initial opacity for fullscreen Launchpad Frame 0 (`0.08 -> 1.0` so opening visibly fades in fast).
 pub const LAUNCHPAD_ENTER_INITIAL_OPACITY: f32 = 0.08;
+
+/// Initial opacity for floating Start Menu Frame 0 (`0.20 -> 1.0`) so Frame 0 is immediately visible
+/// the instant `DWMWA_CLOAK` lifts instead of starting invisible at `0.0`.
+pub const START_MENU_ENTER_INITIAL_OPACITY: f32 = 0.20;
 
 /// Fullscreen Launchpad page flip & swipe settle spring (`T = 0.32s`, `bounce = 0.04`).
 pub const SPRING_LAUNCHPAD_PAGE: Spring = Spring::new(0.32, 0.04);

@@ -239,12 +239,14 @@ fn seed_recent_unpinned_entries(
         if rec_id.is_empty() {
             continue;
         }
+        let rec_is_own = crate::window_tracker::is_own_managed_app_id(&rec_id);
         let rec_is_explorer = is_explorer_file_manager(
             &rec.app_id,
             &rec.title,
             rec.exe_path.as_deref(),
             rec.launch_path.as_deref(),
-        );
+        ) || (rec_id.eq_ignore_ascii_case(crate::window_tracker::OWN_APP_ID_FILES)
+            && crate::window_tracker::files_binds_to_explorer_pin());
         let rec_norm_exe = rec.exe_path.as_deref().map(normalize_path_key);
         let is_already_pinned = pinned_entries.iter().any(|pe| {
             normalize_app_id(&pe.app_id) == rec_id
@@ -255,7 +257,8 @@ fn seed_recent_unpinned_entries(
                         pe.exe_path.as_deref(),
                         pe.launch_path.as_deref(),
                     ))
-                || (!rec_id.contains("::profile=")
+                || (!rec_is_own
+                    && !rec_id.contains("::profile=")
                     && rec_norm_exe.as_ref().is_some_and(|re| {
                         !re.is_empty()
                             && pe

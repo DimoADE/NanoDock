@@ -132,7 +132,7 @@ pub struct StageManagerHandle {
     pub(super) sidebar_app_keys: Arc<ArcSwap<HashSet<(String, String)>>>,
     pub(super) active_app_keys: Arc<ArcSwap<HashSet<(String, String)>>>,
     pub(super) managed_hwnds: Arc<ArcSwap<HashSet<isize>>>,
-    pub(super) hwnd_to_monitor: Arc<ArcSwap<HashMap<isize, String>>>,
+    pub(super) hwnd_to_monitor: Arc<ArcSwap<HashMap<isize, (String, String)>>>,
     pub(super) shell_anchors: Arc<ArcSwap<Vec<isize>>>,
     pub(super) popover_exempt_hwnds: Arc<ArcSwap<Vec<isize>>>,
     pub(super) pending_join_active_stage: Arc<Mutex<HashMap<isize, Instant>>>,
@@ -349,7 +349,7 @@ impl StageManagerHandle {
     }
 
     #[inline]
-    pub fn monitor_for_tracked_hwnd(&self, hwnd: isize) -> Option<String> {
+    pub fn tracked_hwnd_location(&self, hwnd: isize) -> Option<(String, String)> {
         self.hwnd_to_monitor.load().get(&hwnd).cloned()
     }
 
@@ -762,9 +762,7 @@ fn run_t4_event_loop(st: &mut OrchestratorState) {
         } else if animating {
             8
         } else {
-            let mut next_ms: Option<u32> = st.wake_collapse_deadline.values().min().map(|&dl| {
-                dl.saturating_duration_since(now_wait).as_millis().clamp(8, 260) as u32
-            });
+            let mut next_ms = super::service_sidebar_input::next_wake_wait_ms(st, now_wait);
             if let Some(resume_dl) = st.wgc_resume_after {
                 let wgc_ms = resume_dl
                     .saturating_duration_since(now_wait)

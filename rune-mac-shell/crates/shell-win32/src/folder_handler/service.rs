@@ -12,10 +12,11 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowExW, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COPYDATA, WNDCLASSW,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, FindWindowExW, GetMessageW, GetWindowThreadProcessId,
+    HWND_MESSAGE, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COPYDATA,
+    WNDCLASSW,
 };
 use windows_core::{PCWSTR, w};
 
@@ -247,6 +248,7 @@ impl FolderHandler {
     pub fn start(callback: OpenFolder) -> windows_core::Result<Self> {
         let receiver = Receiver::start(callback)?;
         crate::register_extra_emergency_restore_hook(association::emergency_restore);
+        crate::register_extra_emergency_restore_hook(explorer::emergency_restore_in_flight);
         Ok(Self(receiver))
     }
 }
@@ -311,6 +313,9 @@ impl Receiver {
                             return;
                         }
                     };
+                    // Allow medium-integrity shell verb helpers (`--nanofiles-folder` /
+                    // `--nanofiles-open`) to forward `WM_COPYDATA` when NanoDock runs elevated.
+                    let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
                     let _ = ready.send(Ok(hwnd.0 as isize));
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

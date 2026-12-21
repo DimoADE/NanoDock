@@ -641,3 +641,16 @@ fn direct_run_parser_and_calculator_unit_and_base_conversions() {
     assert_eq!(evaluate_calculator("10 km to m").as_deref(), Some("10000 m"));
     assert_eq!(evaluate_calculator("1 kg to g").as_deref(), Some("1000 g"));
 }
+
+#[test]
+fn registry_system_dir_filter_excludes_windowsapps_internal_helpers() {
+    assert!(super::system_tools::is_system_dir_exe(Path::new(
+        r"C:\Program Files\WindowsApps\Claude_19.39161.4.0_x64__pzs8sxrjxfjjc\app\resources\claude-make-data-folder.exe"
+    )));
+    assert!(super::system_tools::is_system_dir_exe(Path::new(
+        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\wt.exe"
+    )));
+    assert!(!super::system_tools::is_system_dir_exe(Path::new(
+        r"C:\Program Files\Anthropic\Claude\Claude.exe"
+    )));
+}

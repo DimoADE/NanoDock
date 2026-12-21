@@ -20,8 +20,10 @@ use super::bus::{BusEvent, LockFreeShellBus, SeamBarrierSnapshot, SeamBarrierZon
 use super::cloak::{
     CloakStrategy, FlightHandoffPolicy, MinimizeCloakPath, choose_flight_handoff_policy,
     choose_flight_handoff_policy_for_surface, choose_minimize_cloak_path,
-    is_dcomp_layered_unreliable_window, reveal_self_heal_window_with_ops,
-    sanitize_captured_orig_ex_style, select_cloak_strategy, select_cloak_strategy_for_surface,
+    is_dcomp_layered_unreliable_child, is_dcomp_layered_unreliable_window,
+    reveal_self_heal_window_with_ops, sanitize_captured_orig_ex_style, select_cloak_strategy,
+    select_cloak_strategy_for_surface, should_apply_landing_workarea_clamp,
+    should_promote_background_show,
 };
 use super::drag_freeze::{
     DragFreezeSampleOutcome, DragFreezeSession, precompute_monitor_drop_zone,
@@ -693,17 +695,47 @@ fn titlebar_drag_locks_move_intent_against_aero_snap_resize_and_merges_slot1() {
 
 #[test]
 fn dock_delegation_prevents_genie_and_blocks_minus32000_drift_to_left_monitor() {
-    // 1) Dock click on active foreground window delegates to StageManager (macOS cycle/promote, 0 Genie, no destructive empty stash).
+    // 1) Dock click on active foreground window delegates to StageManager stash (3D flight to sidebar, 0 Genie).
     assert_eq!(
         decide_stage_dock_click_route(true, false, true, false, true),
-        StageDockRoute::StageActivateOrPull { alt_held: false }
+        StageDockRoute::StageStashActiveApp
     );
     assert_eq!(
         decide_stage_dock_click_route(true, false, true, true, true),
+        StageDockRoute::StageStashActiveApp
+    );
+    assert_eq!(
+        decide_stage_dock_click_route(true, false, true, false, false),
         StageDockRoute::StageActivateOrPull { alt_held: false }
     );
     assert_eq!(
         decide_stage_dock_click_route(true, false, false, true, false),
+        StageDockRoute::StageActivateOrPull { alt_held: false }
+    );
+    assert_eq!(
+        decide_stage_dock_click_route(true, true, false, true, false),
+        StageDockRoute::StageActivateOrPull { alt_held: true }
+    );
+    // Regression: a window stashed into the sidebar via LayeredAlpha/DwmCloak may remain
+    // GetForegroundWindow() on Windows (producing `is_fg_min_intent = true`). It MUST resolve as
+    // inactive (`!is_active`) and restore from the sidebar on the next Dock click!
+    assert!(!super::process_watch::resolve_stage_dock_active_flag(
+        false, true, true, true
+    ));
+    assert!(super::process_watch::resolve_stage_dock_active_flag(
+        true, false, true, true
+    ));
+    assert!(super::process_watch::resolve_stage_dock_active_flag(
+        false, false, true, true
+    ));
+    assert_eq!(
+        decide_stage_dock_click_route(
+            true,
+            false,
+            super::process_watch::resolve_stage_dock_active_flag(false, true, true, true),
+            true,
+            true,
+        ),
         StageDockRoute::StageActivateOrPull { alt_held: false }
     );
 
@@ -727,6 +759,14 @@ fn dock_delegation_prevents_genie_and_blocks_minus32000_drift_to_left_monitor() 
     )));
     assert_eq!(eng.workspaces["RIGHT_PRIMARY"].active_stage, None);
     assert_eq!(eng.workspaces["RIGHT_PRIMARY"].sidebar_lru.len(), 1);
+    // Second Dock click restores the stashed app from the sidebar back onto active_stage!
+    let restore = eng.on_dock_app_click("RIGHT_PRIMARY", "antigravity", false);
+    assert!(restore.iter().any(|e| matches!(
+        e,
+        StageEffect::BeginFlightTransition { incoming_hwnds, .. } if incoming_hwnds.contains(&77)
+    )));
+    assert!(eng.workspaces["RIGHT_PRIMARY"].active_stage.is_some());
+    assert!(eng.workspaces["RIGHT_PRIMARY"].sidebar_lru.is_empty());
 
     // 2) Dual monitor: Left [-1920..0] + Right [0..2560]; IsIconic (-32000, -32000) NEVER drifts!
     let mons = vec![
@@ -1238,4 +1278,177 @@ fn incoming_flight_never_reveals_before_landing_and_holds_cover_briefly_at_landi
             >= u128::from(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS),
         "cover should not drop before hold deadline when no fresh WGC frame arrived"
     );
+}
+
+#[test]
+fn landing_workarea_clamp_skips_minimized_fallback_iconic_zoomed_and_sentinel_windows() {
+    let sentinel = (-32000, -32000, -31840, -31972);
+    let drifted = (-1800, 100, -600, 900);
+    // Minimized-fallback Chromium/Edge restores asynchronously: never SetWindowPos during landing.
+    assert!(!should_apply_landing_workarea_clamp(true, false, false, drifted));
+    assert!(!should_apply_landing_workarea_clamp(false, true, false, sentinel));
+    assert!(!should_apply_landing_workarea_clamp(false, false, false, sentinel));
+    // Maximized windows must never be resized by work-area clamp.
+    assert!(!should_apply_landing_workarea_clamp(false, false, true, drifted));
+    // Genuine off-screen non-iconic, non-maximized LayeredAlpha window still clamps cleanly.
+    assert!(should_apply_landing_workarea_clamp(false, false, false, drifted));
+}
+
+#[test]
+fn reveal_self_heal_is_noop_when_minimized_fallback_ex_style_was_untouched() {
+    let ops = MockLayeredOps::default();
+    let orig = WS_EX_APPWINDOW.0 as isize;
+    ops.ex_styles.lock().unwrap().insert(91, orig);
+    assert!(!reveal_self_heal_window_with_ops(&ops, 91, Some(orig), None));
+    assert_eq!(ops.ex_styles.lock().unwrap()[&91], orig);
+}
+
+#[test]
+fn iconic_restore_rect_prefers_monitor_workarea_when_restore_to_maximized_is_armed() {
+    let work = (0, 0, 3840, 2160);
+    let stale_floating = (400, 200, 1800, 1200);
+    let normal_pos = (420, 220, 1820, 1220);
+    assert_eq!(
+        super::filter::resolve_iconic_restore_rect_px(
+            true,
+            Some(work),
+            Some(stale_floating),
+            Some(normal_pos),
+        ),
+        work
+    );
+    // Non-maximized iconic window keeps saved floating rect ahead of rcNormalPosition.
+    assert_eq!(
+        super::filter::resolve_iconic_restore_rect_px(
+            false,
+            Some(work),
+            Some(stale_floating),
+            Some(normal_pos),
+        ),
+        stale_floating
+    );
+    // Sentinel minimized coordinates are rejected cleanly in favor of rcNormalPosition.
+    assert_eq!(
+        super::filter::resolve_iconic_restore_rect_px(
+            false,
+            None,
+            Some((-32000, -32000, -31840, -31972)),
+            Some(normal_pos),
+        ),
+        normal_pos
+    );
+}
+
+#[test]
+fn occluded_wake_strip_preserves_pending_expansion_and_full_height_wake_zone() {
+    use super::service_sidebar_input::{
+        cursor_in_sidebar_wake_zone, should_preserve_pending_wake_expansion,
+    };
+
+    // Pending wake expansion (dirty monitor still in WakeStrip before render_all_monitors)
+    // must never be wiped by stale-hover reconciliation.
+    assert!(should_preserve_pending_wake_expansion(false, true));
+    assert!(!should_preserve_pending_wake_expansion(false, false));
+    assert!(!should_preserve_pending_wake_expansion(true, true));
+
+    let mons = build_multi_monitor_topology(
+        &[
+            MonitorGeoInput {
+                device: "LEFT".into(),
+                monitor_rect_phys: (0, 0, 2560, 1440),
+                work_rect_phys: (0, 48, 2560, 1344),
+                dpi: 144,
+                scale: 1.5,
+            },
+            MonitorGeoInput {
+                device: "RIGHT".into(),
+                monitor_rect_phys: (2560, 0, 5120, 1440),
+                work_rect_phys: (2560, 48, 5120, 1344),
+                dpi: 144,
+                scale: 1.5,
+            },
+        ],
+        false,
+    );
+    let left_mon = &mons[0];
+    let right_mon = &mons[1];
+    assert_eq!(left_mon.edge, SidebarEdge::Left);
+    assert_eq!(right_mon.edge, SidebarEdge::Right);
+
+    // Upper/lower edge cursor along the Left wake band stays inside the wake zone even when
+    // vertically outside a single centered sidebar card.
+    assert!(cursor_in_sidebar_wake_zone(left_mon, 192.0, (6, 150)));
+    assert!(cursor_in_sidebar_wake_zone(left_mon, 192.0, (240, 1280)));
+    assert!(!cursor_in_sidebar_wake_zone(left_mon, 192.0, (600, 720)));
+
+    // Mirrored Right edge monitor keeps wake zone along its right edge.
+    assert!(cursor_in_sidebar_wake_zone(right_mon, 192.0, (5112, 200)));
+    assert!(!cursor_in_sidebar_wake_zone(right_mon, 192.0, (3200, 720)));
+}
+
+#[test]
+fn weixin_hw_render_child_and_visible_layered_children_force_minimized_cloak() {
+    // WeChat 4.0 (Qt51514QWindowIcon) hosts `MMUIRenderSubWindowHW` (WS_EX_LAYERED | WS_EX_TRANSPARENT).
+    assert!(is_dcomp_layered_unreliable_child("MMUIRenderSubWindowHW", true, 0x0008_0020));
+    assert!(is_dcomp_layered_unreliable_child("MMUIRenderSubWindowHW", false, 0));
+    assert!(is_dcomp_layered_unreliable_child("MMUIRenderSubWindowSW", false, 0));
+    assert!(is_dcomp_layered_unreliable_child("Intermediate D3D Window", false, 0));
+    assert!(is_dcomp_layered_unreliable_child("D3DProxyWindow", false, 0));
+    // Any visible direct child with WS_EX_LAYERED or WS_EX_NOREDIRECTIONBITMAP also opts out of LWA_ALPHA.
+    assert!(is_dcomp_layered_unreliable_child(
+        "CustomGpuChild",
+        true,
+        WS_EX_LAYERED_BIT as u32
+    ));
+    assert!(is_dcomp_layered_unreliable_child(
+        "CustomDCompChild",
+        true,
+        WS_EX_NOREDIRECTIONBITMAP.0
+    ));
+    // Hidden generic children or plain GDI controls remain eligible for LayeredAlpha.
+    assert!(!is_dcomp_layered_unreliable_child(
+        "CustomLayeredHidden",
+        false,
+        WS_EX_LAYERED_BIT as u32
+    ));
+    assert!(!is_dcomp_layered_unreliable_child("Qt51514QWindowIcon", true, 0));
+    assert!(!is_dcomp_layered_unreliable_child("Edit", true, 0));
+}
+
+#[test]
+fn background_show_promotion_and_active_stage_cloak_guard_prevent_clickthrough_lock() {
+    // External tray/hotkey wake on a LayeredAlpha-cloaked window activates foreground -> promote!
+    assert!(should_promote_background_show(true, true, true, true, false));
+    // Silent non-foreground show on a LayeredAlpha-cloaked window must NOT hijack active stage.
+    assert!(!should_promote_background_show(true, true, true, false, false));
+    // MinimizedFallback restore (tray/hotkey) still promotes even before foreground settles.
+    assert!(should_promote_background_show(true, true, false, false, false));
+    // Self-mutated or mid-flight windows stay suppressed.
+    assert!(!should_promote_background_show(true, true, true, true, true));
+
+    // Active stage guard covers primary windows and their owned popups, excluding sidebar windows.
+    let r = Rect2D::from_xywh(140.0, 70.0, 1000.0, 680.0);
+    let rec = |hwnd: isize, app: &str| StageWindowRecord {
+        hwnd,
+        owner_pid: 100,
+        monitor_device: "MON1".into(),
+        app_key: app.into(),
+        desktop_rect_dip: r,
+        dpi_scale: 1.0,
+        is_minimized: false,
+        owned_popups: Vec::new(),
+        pre_drag_rect_dip: None,
+        origin_stage_id: None,
+    };
+    let mut eng = StageManagerEngine::new(StageManagerConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    eng.seed_initial_windows(vec![rec(10, "weixin"), rec(20, "chrome")], Some(10));
+    eng.windows.get_mut(&10).unwrap().owned_popups.push(101);
+
+    assert!(eng.is_hwnd_in_active_stage(10));
+    assert!(eng.is_hwnd_in_active_stage(101));
+    assert!(!eng.is_hwnd_in_active_stage(20));
+    assert!(!eng.is_hwnd_in_active_stage(0));
 }

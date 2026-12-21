@@ -10,11 +10,15 @@ use shell_ui::{
     is_virtual_apps_launcher_id,
 };
 use shell_win32::{
-    MinAnimateSuppressor, capture_window_rgba_thumbnail, downscale_bgra_to_rgba_thumbnail,
-    focus_specific_hwnd, is_hwnd_app_hidden, restore_or_reopen_hwnd,
+    MinAnimateSuppressor, allow_set_foreground_window_any, capture_window_rgba_thumbnail,
+    close_window, downscale_bgra_to_rgba_thumbnail, focus_specific_hwnd, is_hwnd_app_hidden,
+    restore_or_reopen_hwnd,
 };
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SC_MAXIMIZE, SW_SHOWMAXIMIZED,
+    ShowWindowAsync, WM_SYSCOMMAND,
+};
 
 use crate::state::{MINIMIZED_BG_APP_PREFIX, ShellRuntime};
 
@@ -297,6 +301,84 @@ pub fn handle_window_fan_select_action(hwnd: isize, is_minimized: bool, runtime:
         } else if let Err(err) = focus_specific_hwnd(hwnd) {
             eprintln!("[shell-app] WindowFan focus_specific_hwnd failed: {err}");
         }
+    });
+}
+
+/// Restores (if minimized) and opens `hwnd` maximized in the foreground when the user clicks the
+/// top-right Maximize button on a Dock Window Fan thumbnail card.
+pub fn handle_window_fan_maximize_action(
+    hwnd: isize,
+    is_minimized: bool,
+    runtime: &Arc<ShellRuntime>,
+) {
+    if let Some(bg_app_id) = runtime.take_window_fan_bg_app_id(hwnd) {
+        wake_background_resident_app_by_id(&bg_app_id, runtime);
+        return;
+    }
+    if hwnd == 0 || !unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool() {
+        return;
+    }
+    let raw_hwnd = HWND(hwnd as *mut _);
+    if !unsafe { IsWindowVisible(raw_hwnd) }.as_bool() && !is_hwnd_app_hidden(hwnd) {
+        let matched_app = runtime
+            .dock_entries
+            .read()
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|e| !e.app_id.starts_with("rune:") && e.hwnds.contains(&hwnd))
+                    .map(|e| e.app_id.clone())
+            });
+        if let Some(app_id) = matched_app {
+            wake_background_resident_app_by_id(&app_id, runtime);
+            return;
+        }
+    }
+    let _ = runtime.advance_focus_intent_gen();
+    let actually_minimized = is_minimized || unsafe { IsIconic(raw_hwnd) }.as_bool();
+    let already_zoomed = !actually_minimized && unsafe { IsZoomed(raw_hwnd) }.as_bool();
+    let animations_disabled = runtime.are_window_animations_disabled();
+    let rt = Arc::clone(runtime);
+    thread::spawn(move || {
+        allow_set_foreground_window_any();
+        let target = HWND(hwnd as *mut _);
+        if !already_zoomed {
+            let _suppress = (actually_minimized && animations_disabled)
+                .then(MinAnimateSuppressor::suppress);
+            let shown = unsafe { ShowWindowAsync(target, SW_SHOWMAXIMIZED) }.as_bool();
+            if !shown {
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(target),
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_MAXIMIZE as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
+        }
+        if let Err(err) = focus_specific_hwnd(hwnd) {
+            eprintln!("[shell-app] WindowFan maximize focus_specific_hwnd failed: {err}");
+        }
+        rt.mark_window_event_dirty();
+    });
+}
+
+/// Politely closes `hwnd` when the user clicks the top-right Close button on a Dock Window Fan
+/// thumbnail card.
+pub fn handle_window_fan_close_action(hwnd: isize, runtime: &Arc<ShellRuntime>) {
+    shell_win32::window_preview::show_window_preview(runtime.popover_hwnd(), None);
+    let _ = runtime.take_window_fan_bg_app_id(hwnd);
+    if hwnd == 0 || !unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool() {
+        return;
+    }
+    let rt = Arc::clone(runtime);
+    thread::spawn(move || {
+        if let Err(err) = close_window(hwnd) {
+            eprintln!("[shell-app] WindowFan close_window failed: {err}");
+        }
+        rt.mark_window_event_dirty();
     });
 }
 
