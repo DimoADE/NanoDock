@@ -18,7 +18,7 @@ use windows_core::{BOOL, PCWSTR, w};
 
 use super::super::frame::query_window_raw_and_extended_rects;
 use super::Target;
-use super::crop::{crop_rect, effective_lens};
+use super::crop::{CopyPlan, effective_lens, plan_monitor_copy};
 
 /// Small pixel tolerance on glass pill edges so maximized/snapped windows whose DWM extended
 /// frame stops a few pixels shy of the outer pill edge stay eligible and are smoothly clamped.
@@ -49,7 +49,7 @@ pub(super) enum OpenedSource {
     Monitor {
         item: GraphicsCaptureItem,
         size: SizeInt32,
-        crop: [u32; 4],
+        plan: CopyPlan,
     },
 }
 
@@ -445,12 +445,13 @@ impl Source {
             Self::Monitor => {
                 // A newly opened or migrating popover may still be on the old
                 // display while the UI thread queues its position and resize.
-                let bounds = RECT {
-                    left: target.pos.0,
-                    top: target.pos.1,
-                    right: target.pos.0.saturating_add(target.size.0),
-                    bottom: target.pos.1.saturating_add(target.size.1),
-                };
+                let [left, top, right, bottom] = target.monitor_anchor.unwrap_or([
+                    target.pos.0,
+                    target.pos.1,
+                    target.pos.0.saturating_add(target.size.0),
+                    target.pos.1.saturating_add(target.size.1),
+                ]);
+                let bounds = RECT { left, top, right, bottom };
                 let monitor = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) };
                 let mut info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
@@ -462,10 +463,9 @@ impl Source {
                 let item: GraphicsCaptureItem =
                     unsafe { interop.CreateForMonitor(monitor) }.map_err(win_error)?;
                 let size = item.Size().map_err(win_error)?;
-                let origin = (info.rcMonitor.left, info.rcMonitor.top);
-                let crop = crop_rect(target, origin, (size.Width, size.Height))
+                let plan = plan_monitor_copy(target, info.rcMonitor, (size.Width, size.Height))
                     .ok_or("invalid Dock crop")?;
-                Ok(OpenedSource::Monitor { item, size, crop })
+                Ok(OpenedSource::Monitor { item, size, plan })
             }
             Self::Window { .. } | Self::Composite { .. } => {
                 Err("window and composite sources use persistent GPU compositor".into())
@@ -496,6 +496,7 @@ mod tests {
             pos: (-1200, 900),
             size: (1000, 180),
             lens: [-1160, 1000, -240, 1070],
+            monitor_anchor: None,
         };
         let lens = effective_lens(target);
         let mut rect = rc(-1920, 950, 0, 1070);

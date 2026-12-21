@@ -14,6 +14,8 @@ struct Target {
     pos: (i32, i32),
     size: (i32, i32),
     lens: [i32; 4],
+    // Only a pre-sized canvas can have optional pixels outside the monitor.
+    monitor_anchor: Option<[i32; 4]>,
     allow_screenshots: bool,
     active: bool,
 }

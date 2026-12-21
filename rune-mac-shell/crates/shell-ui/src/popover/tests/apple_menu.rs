@@ -113,6 +113,48 @@ fn apple_menu_covers_all_win_x_entries_and_submenus_bilingually() {
 }
 
 #[test]
+fn submenu_switches_keep_window_and_parent_fixed_without_expanding_hit_area() {
+    let items = vec![
+        PopoverMenuItem::submenu("small", "Small", vec![PopoverMenuItem::action("a", "A")]),
+        PopoverMenuItem::submenu(
+            "large",
+            "Large",
+            vec![PopoverMenuItem::action("b", "A much wider submenu action than usual"); 6],
+        ),
+    ];
+    let mut st = PopoverState::new(PopoverContent::Menu { title: None, items }, Default::default());
+    let margin = 36.0;
+    st.set_shadow_margin_dip(margin);
+    for side in [MenuSubmenuSide::Right, MenuSubmenuSide::Left] {
+        st.set_submenu_side(side);
+        let initial = st.active_menu_layout_dip().unwrap();
+        let [px, py, pw, ph] = initial.parent_rect;
+        let window = st.window_size_dip();
+        for index in [0, 1, 0] {
+            st.open_submenu(index);
+            let layout = st.active_menu_layout_dip().unwrap();
+            assert_eq!(st.window_size_dip(), window);
+            assert_eq!(layout.parent_rect, initial.parent_rect);
+            let [x, y, w, h] = layout.submenu_rect.unwrap();
+            let gap = match side {
+                MenuSubmenuSide::Right => x - (px + pw),
+                MenuSubmenuSide::Left => px - (x + w),
+            };
+            assert_eq!(gap, POPOVER_SUBMENU_GAP_DIP);
+            assert_eq!(layout.bridge_rect.unwrap()[2], gap);
+            assert!(x >= 0.0 && y >= 0.0);
+            assert!(x + w <= layout.total_size.0 && y + h <= layout.total_size.1);
+            assert!(st.is_point_in_card_dip(margin + x + 10.0, margin + y + 10.0));
+            assert!(!st.is_point_in_card_dip(margin + px + pw / 2.0, margin + py + ph + 1.0));
+        }
+        let [x, y, ..] = st.active_menu_layout_dip().unwrap().submenu_rect.unwrap();
+        assert!(st.handle_escape_key(None));
+        assert_eq!(st.active_menu_layout_dip().unwrap(), initial);
+        assert!(!st.is_point_in_card_dip(margin + x + 10.0, margin + y + 10.0));
+    }
+}
+
+#[test]
 fn cascading_submenu_layout_hit_test_hover_flash_and_layered_escape() {
     let items = crate::i18n::build_apple_menu_items(UiLocale::ZhCn, true);
     let tools_idx = items
@@ -189,12 +231,11 @@ fn cascading_submenu_layout_hit_test_hover_flash_and_layered_escape() {
     assert_eq!(st.hovered_submenu_item_index, Some(0));
     assert_eq!(st.open_submenu_index, Some(tools_idx));
 
-    // Left-flips place submenu at x = 0 and shift parent to x = sr[2] + gap.
+    // Left-opening children align their right edge to the fixed parent.
     st.set_submenu_side(MenuSubmenuSide::Left);
     let left_layout = st.active_menu_layout_dip().expect("left layout");
     let left_sr = left_layout.submenu_rect.expect("left sr");
-    assert_eq!(left_sr[0], 0.0);
-    assert!((left_layout.parent_rect[0] - (left_sr[2] + POPOVER_SUBMENU_GAP_DIP)).abs() < 0.01);
+    assert_eq!(left_layout.parent_rect[0] - (left_sr[0] + left_sr[2]), POPOVER_SUBMENU_GAP_DIP);
 
     // Layered Escape: first Escape collapses ONLY the submenu; second returns false.
     assert!(st.handle_escape_key(None));

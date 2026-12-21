@@ -227,15 +227,11 @@ fn wrap_popover_root_with_shadow_margin(root: El, content: El, margin: f32) -> E
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_cascading_menu_popover(
     s: &PopoverState,
     title: Option<&str>,
     items: &[PopoverMenuItem],
-    sub_items: &[PopoverMenuItem],
-    open_idx: usize,
     layout: super::model::MenuSubmenuLayoutDip,
-    sr: [f32; 4],
     margin: f32,
     flash: Option<(&str, super::model::MenuConfirmFlashPhase)>,
     cfg: &PopoverChromeConfig,
@@ -250,13 +246,6 @@ fn build_cascading_menu_popover(
         s.hovered_menu_index,
         s.open_submenu_index,
         s.reduce_transparency,
-    );
-    let sub_body = submenu_body(
-        sub_items,
-        cfg.dark,
-        flash,
-        s.option_alt_held,
-        s.hovered_submenu_item_index,
     );
     let mut parent_card = build_popover_card_chrome(
         s,
@@ -281,6 +270,24 @@ fn build_cascading_menu_popover(
     if margin <= 0.0 {
         parent_card = parent_card.size(pr[2], pr[3]);
     }
+    let (tw, th) = layout.total_size;
+    let mut group = el()
+        .key(format!("popover-menu-group-{}", s.open_generation))
+        .size(tw, th)
+        .child(parent_card);
+    let Some((sr, open_idx)) = layout.submenu_rect.zip(s.open_submenu_index) else {
+        return group;
+    };
+    let Some(PopoverMenuItem::Submenu { items: sub_items, .. }) = items.get(open_idx) else {
+        return group;
+    };
+    let sub_body = submenu_body(
+        sub_items,
+        cfg.dark,
+        flash,
+        s.option_alt_held,
+        s.hovered_submenu_item_index,
+    );
     let mut sub_card = build_popover_card_chrome(
         s,
         format!("popover-submenu-card-{}-{}", s.open_generation, open_idx),
@@ -305,12 +312,7 @@ fn build_cascading_menu_popover(
         sub_card = sub_card.size(sr[2], sr[3]);
     }
 
-    let (tw, th) = layout.total_size;
-    let mut group = el()
-        .key(format!("popover-menu-group-{}", s.open_generation))
-        .size(tw, th)
-        .child(parent_card)
-        .child(sub_card);
+    group = group.child(sub_card);
     if let Some(br) = layout.bridge_rect {
         group = group.child(
             el().key("popover-submenu-bridge")
@@ -508,20 +510,13 @@ pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
 
     if let PopoverContent::Menu { title, items } = &s.content
         && let Some(layout) = s.active_menu_layout_dip()
-        && let Some(sr) = layout.submenu_rect
-        && let Some(open_idx) = s.open_submenu_index
-        && let Some(PopoverMenuItem::Submenu {
-            items: sub_items, ..
-        }) = items.get(open_idx)
+        && layout.total_size.0 > layout.parent_rect[2]
     {
         let group = build_cascading_menu_popover(
             s,
             title.as_deref(),
             items,
-            sub_items,
-            open_idx,
             layout,
-            sr,
             margin,
             flash,
             &cfg,

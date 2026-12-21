@@ -117,7 +117,31 @@ impl BackdropCapture {
             pos,
             size,
             lens: resolved_lens,
+            monitor_anchor: None,
         });
+        self.sync_target(target);
+    }
+
+    /// Keep the parent's monitor when only the reserved submenu margin crosses an edge.
+    pub(crate) fn sync_monitor_canvas(
+        &mut self,
+        hwnd: isize,
+        pos: (i32, i32),
+        size: (i32, i32),
+        parent: [i32; 4],
+    ) {
+        self.sync_target((hwnd != 0).then_some(Target {
+            active: size.0 > 0 && size.1 > 0,
+            allow_screenshots: false,
+            hwnd,
+            pos,
+            size,
+            lens: parent,
+            monitor_anchor: Some(parent),
+        }));
+    }
+
+    fn sync_target(&mut self, target: Option<Target>) {
         if target != self.target {
             self.target = target;
             match target {

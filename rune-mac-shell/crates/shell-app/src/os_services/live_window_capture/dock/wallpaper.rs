@@ -481,6 +481,7 @@ mod tests {
             pos: (-1500, 960),
             size: (600, 140),
             lens: [-1480, 980, -920, 1080],
+            monitor_anchor: None,
             allow_screenshots: true,
             active: true,
         };
@@ -503,6 +504,7 @@ mod tests {
             pos: (0, 2),
             size: (4, 2),
             lens: [0, 2, 4, 4],
+            monitor_anchor: None,
             allow_screenshots: true,
             active: true,
         };

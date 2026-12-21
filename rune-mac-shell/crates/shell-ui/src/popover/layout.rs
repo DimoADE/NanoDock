@@ -140,17 +140,31 @@ pub fn compute_max_submenu_width_dip(content: &PopoverContent) -> f32 {
     let PopoverContent::Menu { items, .. } = content else {
         return 0.0;
     };
-    items
-        .iter()
-        .filter_map(|item| match item {
-            PopoverMenuItem::Submenu {
-                items: sub_items,
-                enabled: true,
-                ..
-            } if !sub_items.is_empty() => Some(compute_single_menu_size_dip(None, sub_items).0),
-            _ => None,
-        })
-        .fold(0.0_f32, f32::max)
+    measure_submenus(items, None).max_width
+}
+
+#[derive(Default)]
+struct SubmenuSizes {
+    max_width: f32,
+    max_height: f32,
+    open: Option<(usize, f32, f32)>,
+}
+
+fn measure_submenus(items: &[PopoverMenuItem], open_index: Option<usize>) -> SubmenuSizes {
+    let mut sizes = SubmenuSizes::default();
+    for (index, item) in items.iter().enumerate() {
+        if let PopoverMenuItem::Submenu { items: children, enabled: true, .. } = item
+            && !children.is_empty()
+        {
+            let (w, h) = compute_single_menu_size_dip(None, children);
+            sizes.max_width = sizes.max_width.max(w);
+            sizes.max_height = sizes.max_height.max(h);
+            if Some(index) == open_index {
+                sizes.open = Some((index, w, h));
+            }
+        }
+    }
+    sizes
 }
 
 /// Computes parent + optional cascading submenu rectangles, bridge corridor, and combined canvas
@@ -164,19 +178,23 @@ pub fn compute_menu_submenu_layout_dip(
         return None;
     };
     let (pw, ph) = compute_single_menu_size_dip(title.as_deref(), items);
+    // Size the canvas once for all enabled children. Hover changes the visible cards, never
+    // the parent's origin or the space Rune needs to draw the first frame.
+    let sizes = measure_submenus(items, open_submenu_index);
+    let reserve = if sizes.max_width > 0.0 {
+        sizes.max_width + POPOVER_SUBMENU_GAP_DIP
+    } else {
+        0.0
+    };
+    let total_size = (pw + reserve, ph.max(sizes.max_height));
+    let parent_x = if side == MenuSubmenuSide::Left { reserve } else { 0.0 };
+    let parent_rect = [parent_x, 0.0, pw, ph];
     let mut trigger_row_y = POPOVER_MENU_PADDING_DIP;
     if title.is_some() {
         trigger_row_y += POPOVER_MENU_TITLE_HEIGHT_DIP + POPOVER_MENU_ITEM_GAP_DIP;
     }
 
-    if let Some(target_idx) = open_submenu_index
-        && let Some(PopoverMenuItem::Submenu {
-            items: sub_items,
-            enabled: true,
-            ..
-        }) = items.get(target_idx)
-        && !sub_items.is_empty()
-    {
+    if let Some((target_idx, sw, sh)) = sizes.open {
         for item in &items[..target_idx] {
             let row_h = match item {
                 PopoverMenuItem::Action { .. } | PopoverMenuItem::Submenu { .. } => {
@@ -187,46 +205,35 @@ pub fn compute_menu_submenu_layout_dip(
             };
             trigger_row_y += row_h + POPOVER_MENU_ITEM_GAP_DIP;
         }
-        let (sw, sh) = compute_single_menu_size_dip(None, sub_items);
         let raw_sub_y = (trigger_row_y - POPOVER_MENU_PADDING_DIP).max(0.0);
         let sub_y = if ph >= sh {
             raw_sub_y.min(ph - sh)
         } else {
             0.0
         };
-        let total_w = pw + POPOVER_SUBMENU_GAP_DIP + sw;
-        let total_h = ph.max(sub_y + sh);
         let bridge_top = trigger_row_y.min(sub_y);
         let bridge_bottom = (trigger_row_y + POPOVER_MENU_ROW_HEIGHT_DIP).max(sub_y + sh);
         let bridge_h = (bridge_bottom - bridge_top).max(POPOVER_MENU_ROW_HEIGHT_DIP);
 
-        let (parent_rect, submenu_rect, bridge_x) = match side {
-            MenuSubmenuSide::Right => (
-                [0.0, 0.0, pw, ph],
-                [pw + POPOVER_SUBMENU_GAP_DIP, sub_y, sw, sh],
-                pw,
-            ),
-            MenuSubmenuSide::Left => (
-                [sw + POPOVER_SUBMENU_GAP_DIP, 0.0, pw, ph],
-                [0.0, sub_y, sw, sh],
-                sw,
-            ),
+        let (sub_x, bridge_x) = match side {
+            MenuSubmenuSide::Right => (pw + POPOVER_SUBMENU_GAP_DIP, pw),
+            MenuSubmenuSide::Left => (sizes.max_width - sw, sizes.max_width),
         };
         return Some(MenuSubmenuLayoutDip {
             parent_rect,
-            submenu_rect: Some(submenu_rect),
+            submenu_rect: Some([sub_x, sub_y, sw, sh]),
             bridge_rect: Some([bridge_x, bridge_top, POPOVER_SUBMENU_GAP_DIP, bridge_h]),
-            total_size: (total_w, total_h),
+            total_size,
             trigger_row_y,
             side,
         });
     }
 
     Some(MenuSubmenuLayoutDip {
-        parent_rect: [0.0, 0.0, pw, ph],
+        parent_rect,
         submenu_rect: None,
         bridge_rect: None,
-        total_size: (pw, ph),
+        total_size,
         trigger_row_y,
         side,
     })
