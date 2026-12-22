@@ -33,12 +33,37 @@ pub trait IslandRuntimeHooks: Send + Sync {
     fn on_display_topology_changed(&self);
     fn on_cursor_monitor_changed(&self) {}
     fn on_oled_shift_tick(&self) {}
+    /// Called from the unified `autohide_poller` loop with live screen cursor coordinates,
+    /// whether a mouse button transitioned from up to down on this tick, and monotonic timestamp.
+    /// Must remain lock-free / zero-overhead when NanoIsland is disabled or idle.
+    fn on_cursor_poller_tick(
+        &self,
+        _cursor_px: Option<(i32, i32)>,
+        _mouse_pressed_edge: bool,
+        _now_ms: u64,
+    ) {
+    }
+    /// Called when an external (non-NanoDock) foreground window takes focus so an unpinned
+    /// expanded NanoIsland collapses immediately (Daozai `EVENT_SYSTEM_FOREGROUND` parity).
+    fn on_external_foreground_changed(&self) {}
     fn sync_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]);
     fn sync_widget_trees(&self);
     fn all_island_hwnds(&self) -> Vec<isize>;
     fn push_live_activity(&self, _entry: LiveActivityEntry) {}
     fn finish_live_activity(&self, _task_id: &str) {}
     fn ingest_im_notification(&self, _app_id: &str, _title: &str, _body: &str) {}
+    fn ingest_im_notification_ex(
+        &self,
+        app_id: &str,
+        _app_name: &str,
+        title: &str,
+        body: &str,
+        _emit_alert: bool,
+    ) {
+        self.ingest_im_notification(app_id, title, body);
+    }
+    fn ingest_im_window_flash(&self, _hwnd: isize, _app_id_or_exe: &str, _title: &str) {}
+    fn sync_wireless_devices(&self, _devices: Vec<shell_island_sense::RawWirelessDevice>) {}
     fn shutdown(&self);
 }
 
@@ -94,7 +119,6 @@ impl ShellRuntime {
 
     /// Returns the primary NanoIsland overlay HWND (`0` when windowless / not attached).
     #[inline]
-    #[allow(dead_code)]
     pub fn island_hwnd(&self) -> isize {
         self.island_hwnd.load(Ordering::Acquire)
     }
@@ -229,6 +253,35 @@ impl ShellRuntime {
         }
     }
 
+    /// Forwards live screen cursor coordinates and mouse-press edges from `autohide_poller`
+    /// into NanoIsland. Fast-paths with a single atomic load when NanoIsland has no live HWND.
+    #[inline]
+    pub fn tick_island_interaction(
+        &self,
+        cursor_px: Option<(i32, i32)>,
+        mouse_pressed_edge: bool,
+        now_ms: u64,
+    ) {
+        if self.island_hwnd() == 0 {
+            return;
+        }
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.on_cursor_poller_tick(cursor_px, mouse_pressed_edge, now_ms);
+        }
+    }
+
+    /// Notifies NanoIsland that an external (non-NanoDock) foreground window took focus.
+    /// Fast-paths with a single atomic load when NanoIsland has no live HWND.
+    #[inline]
+    pub fn notify_island_external_foreground_changed(&self) {
+        if self.island_hwnd() == 0 {
+            return;
+        }
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.on_external_foreground_changed();
+        }
+    }
+
     /// Propagates live fullscreen & maximized monitor lists to NanoIsland avoidance policy.
     pub fn sync_island_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]) {
         if let Some(hooks) = OnceLock::get(&self.island_hooks) {
@@ -278,6 +331,37 @@ impl ShellRuntime {
     pub fn ingest_island_im_notification(&self, app_id: &str, title: &str, body: &str) {
         if let Some(hooks) = OnceLock::get(&self.island_hooks) {
             hooks.ingest_im_notification(app_id, title, body);
+        }
+    }
+
+    /// Feeds a WPN IM notification with display `app_name` and optional banner suppression.
+    pub fn ingest_island_im_notification_ex(
+        &self,
+        app_id: &str,
+        app_name: &str,
+        title: &str,
+        body: &str,
+        emit_alert: bool,
+    ) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.ingest_im_notification_ex(app_id, app_name, title, body, emit_alert);
+        }
+    }
+
+    /// Feeds a Win32 `HSHELL_FLASH` window flash event into NanoIsland's IM monitor.
+    pub fn ingest_island_im_window_flash(&self, hwnd: isize, app_id_or_exe: &str, title: &str) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.ingest_im_window_flash(hwnd, app_id_or_exe, title);
+        }
+    }
+
+    /// Synchronizes WinRT Bluetooth peripherals discovered by `OsServicesHub` into NanoIsland.
+    pub fn sync_island_wireless_devices(
+        &self,
+        devices: Vec<shell_island_sense::RawWirelessDevice>,
+    ) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.sync_wireless_devices(devices);
         }
     }
 

@@ -40,29 +40,67 @@ fn base_input() -> IslandPlacementInput {
 }
 
 #[test]
-fn top_menubar_fusion_centers_in_safe_gap_and_clamps_to_monitor() {
-    // Asymmetric MenuBar gap [500, 1500] -> midpoint 1000, width 240 -> [880, 1120]
+fn top_menubar_fusion_anchors_to_physical_monitor_center_despite_asymmetric_gap() {
+    // Asymmetric MenuBar gap [500, 1500] (midpoint 1000) MUST NOT shift island off physical
+    // monitor center 960 -> width 240 anchors strictly at [840, 1080].
     let mut input = base_input();
     input.menubar_safe_center_gap_px = Some([500, 1500]);
     let r = compute_island_window_rect_px(&input);
-    assert_eq!(r, RectPx::new(880, 0, 1120, 36));
+    assert_eq!(r, RectPx::new(840, 0, 1080, 36));
+    assert_eq!((r.left + r.right) / 2, 960);
 
-    // Expanded panel wider than safe gap still centers on gap midpoint and clamps inside monitor.
+    // Changing app menu width (shifting gap to [1750, 1900]) leaves expanded panel dead-center on
+    // physical monitor center 960 -> [750, 1170].
     input.menubar_safe_center_gap_px = Some([1750, 1900]);
     input.surface_size_px = (420, 160);
-    let r_clamped = compute_island_window_rect_px(&input);
-    assert_eq!(r_clamped.right, 1920);
-    assert_eq!(r_clamped.left, 1920 - 420);
-    assert_eq!(r_clamped.top, 0);
-    assert_eq!(r_clamped.bottom, 160);
+    let r_expanded = compute_island_window_rect_px(&input);
+    assert_eq!(r_expanded, RectPx::new(750, 0, 1170, 160));
+    assert_eq!((r_expanded.left + r_expanded.right) / 2, 960);
 
-    // Negative-X secondary monitor safe gap clamping.
+    // Non-Center alignments still respect edge margins and monitor bounds.
+    input.surface_size_px = (240, 36);
+    input.align = IslandHorizontalAlign::Left;
+    assert_eq!(compute_island_window_rect_px(&input), RectPx::new(12, 0, 252, 36));
+    input.align = IslandHorizontalAlign::Right;
+    assert_eq!(
+        compute_island_window_rect_px(&input),
+        RectPx::new(1920 - 12 - 240, 0, 1920 - 12, 36)
+    );
+
+    // Negative-X secondary monitor anchors strictly to physical center -960 despite asymmetric gap.
     let mut left_mon = base_input();
     left_mon.monitor_bounds_px = RectPx::new(-1920, 0, 0, 1080);
     left_mon.work_area_px = RectPx::new(-1920, 32, 0, 1080);
     left_mon.menubar_safe_center_gap_px = Some([-1400, -600]);
     let r_neg = compute_island_window_rect_px(&left_mon);
-    assert_eq!(r_neg, RectPx::new(-1120, 0, -880, 36));
+    assert_eq!(r_neg, RectPx::new(-1080, 0, -840, 36));
+    assert_eq!((r_neg.left + r_neg.right) / 2, -960);
+}
+
+#[test]
+fn compute_symmetric_safe_width_px_preserves_monitor_center_across_gaps() {
+    let mon = RectPx::new(0, 0, 1920, 1080);
+    // Asymmetric gap [500, 1500] around center 960 -> min(460, 540) * 2 = 920.
+    assert_eq!(compute_symmetric_safe_width_px(mon, Some([500, 1500])), Some(920));
+    // Opposite asymmetry [300, 1200] around center 960 -> min(660, 240) * 2 = 480.
+    assert_eq!(compute_symmetric_safe_width_px(mon, Some([300, 1200])), Some(480));
+    // Symmetric full-width gap -> full monitor width.
+    assert_eq!(compute_symmetric_safe_width_px(mon, Some([-100, 2200])), Some(1920));
+    // Valid gap that does not straddle physical monitor center -> Some(0).
+    assert_eq!(compute_symmetric_safe_width_px(mon, Some([1000, 1500])), Some(0));
+    assert_eq!(compute_symmetric_safe_width_px(mon, Some([200, 960])), Some(0));
+    // Absent / invalid / empty monitor -> None.
+    assert_eq!(compute_symmetric_safe_width_px(mon, None), None);
+    assert_eq!(compute_symmetric_safe_width_px(mon, Some([1500, 500])), None);
+    assert_eq!(compute_symmetric_safe_width_px(mon, Some([960, 960])), None);
+    assert_eq!(compute_symmetric_safe_width_px(RectPx::default(), Some([500, 1500])), None);
+
+    // Negative-X secondary monitor [-1920, 0], center -960, gap [-1400, -600] -> min(440, 360)*2 = 720.
+    let left_mon = RectPx::new(-1920, 0, 0, 1080);
+    assert_eq!(
+        compute_symmetric_safe_width_px(left_mon, Some([-1400, -600])),
+        Some(720)
+    );
 }
 
 #[test]
@@ -679,26 +717,28 @@ fn auto_hide_probe_rect_for_input_aligns_with_compact_projection_across_all_edge
     top_float.align = IslandHorizontalAlign::Center;
     assert_eq!(compute_auto_hide_probe_rect_px_for_input(&top_float).top, 0);
 
-    // 2. TopMenubarFusion: flush at mon.top and centered in menubar_safe_center_gap_px when Center.
+    // 2. TopMenubarFusion: flush at mon.top and centered strictly on physical monitor center
+    //    when Center, ignoring asymmetric menubar_safe_center_gap_px.
     let mut fusion = base_input();
     fusion.island_edge = IslandDockEdge::TopMenubarFusion;
     fusion.align = IslandHorizontalAlign::Center;
-    fusion.menubar_safe_center_gap_px = Some([500, 1500]); // midpoint 1000
+    fusion.menubar_safe_center_gap_px = Some([500, 1500]); // asymmetric midpoint 1000 != center 960
     let fusion_probe = compute_auto_hide_probe_rect_px_for_input(&fusion);
     let fusion_compact = compute_island_window_rect_px(&fusion);
-    assert_eq!(fusion_probe, RectPx::new(964, 0, 1036, 6));
+    assert_eq!(fusion_probe, RectPx::new(924, 0, 996, 6));
     assert_eq!(
         (fusion_probe.left + fusion_probe.right) / 2,
         (fusion_compact.left + fusion_compact.right) / 2
     );
+    assert_eq!((fusion_probe.left + fusion_probe.right) / 2, 960);
 
-    // TopMenubarFusion on negative-X secondary monitor respects safe gap clamping.
+    // TopMenubarFusion on negative-X secondary monitor centers strictly at physical center -960.
     let mut fusion_neg = fusion;
     fusion_neg.monitor_bounds_px = RectPx::new(-1920, 0, 0, 1080);
     fusion_neg.work_area_px = RectPx::new(-1920, 32, 0, 1080);
-    fusion_neg.menubar_safe_center_gap_px = Some([-1400, -600]); // midpoint -1000
+    fusion_neg.menubar_safe_center_gap_px = Some([-1400, -600]);
     let neg_probe = compute_auto_hide_probe_rect_px_for_input(&fusion_neg);
-    assert_eq!(neg_probe, RectPx::new(-1036, 0, -964, 6));
+    assert_eq!(neg_probe, RectPx::new(-996, 0, -924, 6));
 
     // TopMenubarFusion with non-Center align falls back to aligned_x.
     fusion.align = IslandHorizontalAlign::Left;
@@ -1010,4 +1050,262 @@ fn live_island_surface_drag_capture_recovers_on_capturechanged_cancelmode_and_hi
         let _ = DestroyWindow(other_hwnd);
         let _ = DestroyWindow(island_hwnd);
     }
+}
+
+#[test]
+fn auto_hide_wake_zone_covers_probe_across_all_five_edges_and_dpi_scales() {
+    assert_eq!(ISLAND_CANVAS_SHADOW_PAD_DIP, 36.0);
+    assert_eq!(ISLAND_AUTO_HIDE_WAKE_ALONG_PAD_DIP, 42.0);
+    assert_eq!(ISLAND_AUTO_HIDE_WAKE_DEPTH_DIP, 20.0);
+
+    // Empty monitor returns empty rect.
+    let mut empty = base_input();
+    empty.monitor_bounds_px = RectPx::default();
+    assert_eq!(compute_auto_hide_wake_zone_px(&empty), RectPx::default());
+
+    for scale in [1.0_f32, 1.5_f32, 2.0_f32] {
+        let expected_along = (156.0 * scale).round() as i32;
+        let expected_depth = (20.0 * scale).round() as i32;
+
+        // 1. TopMenubarFusion: flush at mon.top, strictly centered on physical monitor center.
+        let mut fusion = base_input();
+        fusion.island_edge = IslandDockEdge::TopMenubarFusion;
+        fusion.scale_factor = scale;
+        fusion.menubar_safe_center_gap_px = Some([400, 1600]);
+        let wz_fusion = compute_auto_hide_wake_zone_px(&fusion);
+        let pr_fusion = compute_auto_hide_probe_rect_px_for_input(&fusion);
+        assert_eq!((wz_fusion.width(), wz_fusion.height()), (expected_along, expected_depth));
+        assert_eq!(wz_fusion.top, 0);
+        assert_eq!((wz_fusion.left + wz_fusion.right) / 2, 960);
+        assert!(wz_fusion.left <= pr_fusion.left && wz_fusion.right >= pr_fusion.right);
+        assert!(wz_fusion.top <= pr_fusion.top && wz_fusion.bottom >= pr_fusion.bottom);
+
+        // 2. TopFloating: anchored at mon.top + menubar_height_px when MenuBar visible, mon.top when 0.
+        let mut floating = base_input();
+        floating.island_edge = IslandDockEdge::TopFloating;
+        floating.scale_factor = scale;
+        floating.menubar_height_px = (32.0 * scale).round() as i32;
+        for align in [
+            IslandHorizontalAlign::Left,
+            IslandHorizontalAlign::Center,
+            IslandHorizontalAlign::Right,
+        ] {
+            floating.align = align;
+            let wz = compute_auto_hide_wake_zone_px(&floating);
+            let pr = compute_auto_hide_probe_rect_px_for_input(&floating);
+            assert_eq!((wz.width(), wz.height()), (expected_along, expected_depth));
+            assert_eq!(wz.top, floating.menubar_height_px);
+            assert!(wz.left <= pr.left && wz.right >= pr.right);
+            assert!(wz.top <= pr.top && wz.bottom >= pr.bottom);
+        }
+        floating.menubar_height_px = 0;
+        floating.align = IslandHorizontalAlign::Center;
+        let wz_no_mb = compute_auto_hide_wake_zone_px(&floating);
+        assert_eq!(wz_no_mb.top, 0);
+        assert_eq!(wz_no_mb.bottom, expected_depth);
+
+        // 3. BottomEdge: flush at mon.bottom without dock; directly above dock.top with bottom dock.
+        let mut bottom = base_input();
+        bottom.island_edge = IslandDockEdge::BottomEdge;
+        bottom.scale_factor = scale;
+        let wz_bot = compute_auto_hide_wake_zone_px(&bottom);
+        assert_eq!((wz_bot.width(), wz_bot.height()), (expected_along, expected_depth));
+        assert_eq!(wz_bot.bottom, 1080);
+
+        bottom.dock_edge = Some(IslandDockEdge::BottomEdge);
+        bottom.dock_rect_px = Some(RectPx::new(560, 1000, 1360, 1076));
+        let wz_bot_dock = compute_auto_hide_wake_zone_px(&bottom);
+        assert_eq!(wz_bot_dock.bottom, 1000);
+        assert_eq!(wz_bot_dock.top, 1000 - expected_depth);
+
+        // 4. LeftVertical & RightVertical: 20 DIP wide x 156 DIP tall, respecting same-side Dock.
+        let mut left = base_input();
+        left.island_edge = IslandDockEdge::LeftVertical;
+        left.scale_factor = scale;
+        let wz_left = compute_auto_hide_wake_zone_px(&left);
+        let pr_left = compute_auto_hide_probe_rect_px_for_input(&left);
+        assert_eq!((wz_left.width(), wz_left.height()), (expected_depth, expected_along));
+        assert_eq!(wz_left.left, 0);
+        assert!(wz_left.top <= pr_left.top && wz_left.bottom >= pr_left.bottom);
+
+        let mut right = base_input();
+        right.island_edge = IslandDockEdge::RightVertical;
+        right.scale_factor = scale;
+        let wz_right = compute_auto_hide_wake_zone_px(&right);
+        let pr_right = compute_auto_hide_probe_rect_px_for_input(&right);
+        assert_eq!((wz_right.width(), wz_right.height()), (expected_depth, expected_along));
+        assert_eq!(wz_right.right, 1920);
+        assert!(wz_right.top <= pr_right.top && wz_right.bottom >= pr_right.bottom);
+    }
+}
+
+#[test]
+fn is_island_rect_flush_to_anchor_edge_preserves_top_floating_cat_ears_beneath_menubar() {
+    let mon = RectPx::new(0, 0, 1920, 1080);
+
+    // TopFloating with flush_to_edge=true and active MenuBar sits at mon.top + menubar_h:
+    // anchor-edge check MUST return true so EdgeNotch cat ears stay visible right under MenuBar!
+    let mut top_float = base_input();
+    top_float.island_edge = IslandDockEdge::TopFloating;
+    top_float.menubar_height_px = 36;
+    top_float.flush_to_edge = true;
+    let r_under_mb = compute_island_window_rect_px(&top_float);
+    assert_eq!(r_under_mb.top, 36);
+    assert!(is_island_rect_flush_to_anchor_edge(
+        r_under_mb,
+        mon,
+        IslandDockEdge::TopFloating,
+        36,
+        None,
+        None
+    ));
+    // Tolerance <= 2px around mon.top + menubar_h succeeds; 3px away fails.
+    assert!(is_island_rect_flush_to_anchor_edge(
+        RectPx::new(840, 38, 1080, 74),
+        mon,
+        IslandDockEdge::TopFloating,
+        36,
+        None,
+        None
+    ));
+    assert!(!is_island_rect_flush_to_anchor_edge(
+        RectPx::new(840, 39, 1080, 75),
+        mon,
+        IslandDockEdge::TopFloating,
+        36,
+        None,
+        None
+    ));
+
+    // TopFloating with flush_to_edge=false (floating gap below MenuBar) -> false (Capsule).
+    top_float.flush_to_edge = false;
+    let r_floating_gap = compute_island_window_rect_px(&top_float);
+    assert_eq!(r_floating_gap.top, 44);
+    assert!(!is_island_rect_flush_to_anchor_edge(
+        r_floating_gap,
+        mon,
+        IslandDockEdge::TopFloating,
+        36,
+        None,
+        None
+    ));
+
+    // TopFloating flush to monitor top when MenuBar is hidden -> true.
+    top_float.menubar_height_px = 0;
+    top_float.flush_to_edge = true;
+    let r_top = compute_island_window_rect_px(&top_float);
+    assert!(is_island_rect_flush_to_anchor_edge(
+        r_top,
+        mon,
+        IslandDockEdge::TopFloating,
+        0,
+        None,
+        None
+    ));
+
+    // TopMenubarFusion only flush at mon.top (NOT at mon.top + menubar_h).
+    assert!(is_island_rect_flush_to_anchor_edge(
+        RectPx::new(840, 0, 1080, 36),
+        mon,
+        IslandDockEdge::TopMenubarFusion,
+        36,
+        None,
+        None
+    ));
+    assert!(!is_island_rect_flush_to_anchor_edge(
+        RectPx::new(840, 36, 1080, 72),
+        mon,
+        IslandDockEdge::TopMenubarFusion,
+        36,
+        None,
+        None
+    ));
+
+    // BottomEdge: flush at mon.bottom -> true; pushed up by same-edge Bottom Dock -> false.
+    let mut bot = base_input();
+    bot.island_edge = IslandDockEdge::BottomEdge;
+    bot.flush_to_edge = true;
+    let r_bot = compute_island_window_rect_px(&bot);
+    assert!(is_island_rect_flush_to_anchor_edge(
+        r_bot,
+        mon,
+        IslandDockEdge::BottomEdge,
+        32,
+        None,
+        None
+    ));
+    let dock = RectPx::new(560, 1004, 1360, 1076);
+    bot.dock_edge = Some(IslandDockEdge::BottomEdge);
+    bot.dock_rect_px = Some(dock);
+    let r_bot_dock = compute_island_window_rect_px(&bot);
+    assert!(!is_island_rect_flush_to_anchor_edge(
+        r_bot_dock,
+        mon,
+        IslandDockEdge::BottomEdge,
+        32,
+        Some(IslandDockEdge::BottomEdge),
+        Some(dock)
+    ));
+
+    // LeftVertical / RightVertical remain flush only when touching monitor left/right within <= 2px.
+    assert!(is_island_rect_flush_to_anchor_edge(
+        RectPx::new(0, 400, 48, 620),
+        mon,
+        IslandDockEdge::LeftVertical,
+        32,
+        None,
+        None
+    ));
+    assert!(is_island_rect_flush_to_anchor_edge(
+        RectPx::new(1872, 400, 1920, 620),
+        mon,
+        IslandDockEdge::RightVertical,
+        32,
+        None,
+        None
+    ));
+}
+
+#[test]
+fn apply_oled_shift_for_edge_px_zeros_attached_axis_when_flush_to_edge() {
+    let mon = RectPx::new(0, 0, 1920, 1080);
+
+    // Horizontal EdgeNotch modes: dx shifts freely, dy is strictly zeroed so ears stay flush.
+    let top_fusion = RectPx::new(840, 0, 1080, 36);
+    assert_eq!(
+        apply_oled_shift_for_edge_px(top_fusion, 3, 2, IslandDockEdge::TopMenubarFusion, true, mon),
+        RectPx::new(843, 0, 1083, 36)
+    );
+    let top_float_mb = RectPx::new(840, 32, 1080, 68);
+    assert_eq!(
+        apply_oled_shift_for_edge_px(top_float_mb, -3, 2, IslandDockEdge::TopFloating, true, mon),
+        RectPx::new(837, 32, 1077, 68)
+    );
+    let bot_flush = RectPx::new(840, 1044, 1080, 1080);
+    assert_eq!(
+        apply_oled_shift_for_edge_px(bot_flush, 2, -3, IslandDockEdge::BottomEdge, true, mon),
+        RectPx::new(842, 1044, 1082, 1080)
+    );
+
+    // Vertical EdgeNotch modes: dy shifts freely, dx is strictly zeroed so ears stay flush.
+    let left_flush = RectPx::new(0, 400, 48, 620);
+    assert_eq!(
+        apply_oled_shift_for_edge_px(left_flush, 3, -2, IslandDockEdge::LeftVertical, true, mon),
+        RectPx::new(0, 398, 48, 618)
+    );
+    let right_flush = RectPx::new(1872, 400, 1920, 620);
+    assert_eq!(
+        apply_oled_shift_for_edge_px(right_flush, -3, 2, IslandDockEdge::RightVertical, true, mon),
+        RectPx::new(1872, 402, 1920, 622)
+    );
+
+    // Floating capsule mode (flush_to_edge == false): both axes shift normally.
+    assert_eq!(
+        apply_oled_shift_for_edge_px(top_float_mb, 3, -2, IslandDockEdge::TopFloating, false, mon),
+        RectPx::new(843, 30, 1083, 66)
+    );
+    assert_eq!(
+        apply_oled_shift_for_edge_px(left_flush, 3, -2, IslandDockEdge::LeftVertical, false, mon),
+        RectPx::new(3, 398, 51, 618)
+    );
 }

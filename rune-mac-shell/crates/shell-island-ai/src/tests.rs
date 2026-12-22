@@ -19,12 +19,20 @@ use crate::adapter::{
     ALL_PROVIDERS, AdapterRegistry, AiAccountConfig, AiQuotaAdapter, QuotaQueryContext,
     format_reset_countdown, format_thousands,
 };
+use crate::agent_probe_win::{
+    AGENT_THINKING_MTIME_SECS, ProcessAgentSpec, build_process_activity_hint,
+    latest_activity_mtime_secs,
+};
 use crate::agent_watcher::{
     AgentHintSignal, AiAgentWatcher, ObservedWindow, classify_window, read_hint_files_in_dir,
 };
 use crate::credentials::{
     AiSecretPayload, MemoryCredentialStore, read_encrypted_session_file,
     write_encrypted_session_file,
+};
+use crate::providers::antigravity_cli::{
+    agy_group_selector_for_account, antigravity_cli_state_dir, find_agy_executable,
+    parse_agy_usage_json,
 };
 use crate::providers::api_billing::{
     parse_coding_plan_json, parse_deepseek_balance_json, parse_minimax_coding_plan_json,
@@ -37,7 +45,10 @@ use crate::providers::relay::{
     RelayDialect, RelayUrlPolicy, extract_json_f64, extract_json_path, parse_relay_response,
     validate_relay_url,
 };
-use crate::service::{AiHubService, DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path};
+use crate::service::{
+    AiHubService, DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path,
+    discover_local_ai_accounts,
+};
 
 struct TempDirGuard(PathBuf);
 
@@ -758,4 +769,320 @@ fn ai_poll_agents_sync_reads_hints_outside_state_lock() {
             .iter()
             .any(|a| a.session_id == "hint-unlocked-1" && a.status == AiAgentStatus::Thinking)
     );
+}
+
+#[test]
+fn parse_agy_usage_json_extracts_gemini_and_3p_groups_with_countdowns() {
+    let payload = json!({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 0.6278,
+                                "reset_time": "2026-12-27T01:00:41Z"
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.8999,
+                                "reset_time": "2026-12-22T17:03:19Z"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 0.5,
+                                "reset_time": "2026-12-29T11:06:12Z"
+                            },
+                            {
+                                "id": "3p-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.0,
+                                "reset_time": "2026-12-22T16:06:12Z"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+
+    // 2026-12-22T15:48:19Z -> 1h15m before 17:03:19Z, ~18m before 16:06:12Z
+    let now = crate::adapter::parse_reset_timestamp("2026-12-22T15:48:19Z").unwrap();
+
+    let gemini = parse_agy_usage_json(&payload, None, now).expect("parse Gemini group");
+    assert!((gemini.primary_remaining_01.unwrap() - 0.8999).abs() < 0.0005);
+    assert_eq!(gemini.primary_text, "5h 剩余 90%");
+    assert_eq!(gemini.secondary_text, "周额度 63%");
+    assert_eq!(gemini.reset_countdown_text, "1h15m 重置");
+
+    let third_party =
+        parse_agy_usage_json(&payload, Some("group:3p"), now).expect("parse 3p group");
+    assert!((third_party.primary_remaining_01.unwrap() - 0.0).abs() < 0.0005);
+    assert_eq!(third_party.primary_text, "5h 剩余 0%");
+    assert_eq!(third_party.secondary_text, "周额度 50%");
+    assert_eq!(third_party.reset_countdown_text, "18m 重置");
+
+    // Weekly-only fallback produces multi-day countdown.
+    let weekly_only = json!({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 0.6278,
+                                "reset_time": "2026-12-27T01:00:41Z"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    let parsed_weekly =
+        parse_agy_usage_json(&weekly_only, Some("group:gemini"), now).expect("parse weekly only");
+    assert_eq!(parsed_weekly.primary_text, "周额度 63%");
+    assert_eq!(parsed_weekly.reset_countdown_text, "4d9h 重置");
+
+    // Non-success status errors cleanly.
+    assert!(parse_agy_usage_json(&json!({ "status": "UNAUTHENTICATED" }), None, now).is_err());
+
+    // Account group selector convention checks.
+    let acc_gemini =
+        AiAccountConfig::with_id("auto:antigravity:gemini", AiProviderKind::Antigravity, "G");
+    let acc_3p_id =
+        AiAccountConfig::with_id("auto:antigravity:3p", AiProviderKind::Antigravity, "3P");
+    let mut acc_3p_custom =
+        AiAccountConfig::with_id("custom-agy", AiProviderKind::Antigravity, "3P");
+    acc_3p_custom.custom_endpoint = Some("group:3p".to_owned());
+    assert_eq!(agy_group_selector_for_account(&acc_gemini), "group:gemini");
+    assert_eq!(agy_group_selector_for_account(&acc_3p_id), "group:3p");
+    assert_eq!(agy_group_selector_for_account(&acc_3p_custom), "group:3p");
+}
+
+#[test]
+fn hub_service_polls_immediately_on_start_and_notifies_on_change() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let on_change_hits = Arc::new(AtomicUsize::new(0));
+
+    let mut registry = AdapterRegistry::with_builtin_adapters();
+    registry.register(Arc::new(CountingStubAdapter {
+        provider: AiProviderKind::Antigravity,
+        calls: Arc::clone(&calls),
+    }));
+
+    let acc = AiAccountConfig::with_id(
+        "auto:antigravity:gemini",
+        AiProviderKind::Antigravity,
+        "Antigravity · Gemini",
+    );
+    let svc = AiHubService::with_components(
+        vec![acc],
+        registry,
+        Arc::new(MemoryCredentialStore::new()),
+        AiAgentWatcher::with_hint_dirs(Vec::new()),
+    );
+    // Long interval proves startup poll fires immediately without waiting 300s.
+    svc.set_poll_intervals(Duration::from_secs(300), Duration::from_secs(60));
+    let hits_clone = Arc::clone(&on_change_hits);
+    svc.set_on_change(move || {
+        hits_clone.fetch_add(1, Ordering::SeqCst);
+    });
+
+    svc.start();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    svc.stop();
+
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "background worker must perform an immediate initial quota poll on start"
+    );
+    assert!(
+        on_change_hits.load(Ordering::SeqCst) >= 1,
+        "set_on_change callback must fire after quota refresh"
+    );
+    let snap = svc.snapshot();
+    assert_eq!(snap.quotas.len(), 1);
+    assert!(snap.quotas[0].primary_text.starts_with("5h 剩余 82%"));
+}
+
+#[test]
+fn local_auto_discovery_respects_in_memory_isolation_and_dismissed_auto_ids() {
+    // In-memory `AiHubService::new()` must stay empty and not be polluted by host CLIs.
+    let in_mem = AiHubService::new();
+    assert!(in_mem.accounts().is_empty());
+
+    let temp = TempDirGuard::new("auto-discover-dismiss");
+    let store_path = temp.path().join("island_ai_accounts.json");
+    let svc = AiHubService::with_components_and_storage(
+        Vec::new(),
+        AdapterRegistry::with_builtin_adapters(),
+        Arc::new(MemoryCredentialStore::new()),
+        AiAgentWatcher::with_hint_dirs(Vec::new()),
+        Some(store_path.clone()),
+    );
+
+    let fake_discovered = vec![
+        AiAccountConfig::with_id(
+            "auto:antigravity:gemini",
+            AiProviderKind::Antigravity,
+            "Antigravity · Gemini",
+        ),
+        AiAccountConfig::with_id(
+            "auto:antigravity:3p",
+            AiProviderKind::Antigravity,
+            "Antigravity · Claude/GPT",
+        ),
+    ];
+    assert_eq!(svc.merge_discovered_accounts(fake_discovered.clone()), 2);
+    assert_eq!(svc.accounts().len(), 2);
+
+    // Removing an auto account records it as dismissed so future discovery does not re-add it.
+    assert!(svc.remove_account("auto:antigravity:3p"));
+    assert_eq!(svc.merge_discovered_accounts(fake_discovered.clone()), 0);
+    assert_eq!(svc.accounts().len(), 1);
+
+    // Reloading preserves the dismissed list across restarts.
+    let reloaded = AiHubService::new_with_storage(store_path);
+    assert_eq!(reloaded.merge_discovered_accounts(fake_discovered), 0);
+    assert_eq!(reloaded.accounts().len(), 1);
+    assert_eq!(reloaded.accounts()[0].account_id, "auto:antigravity:gemini");
+
+    // If `agy.exe` + `~/.gemini/antigravity-cli` exist on this host, discovery returns both groups.
+    if find_agy_executable().is_some() && antigravity_cli_state_dir().is_some() {
+        let live = discover_local_ai_accounts();
+        assert!(live.iter().any(|a| {
+            a.account_id == "auto:antigravity:gemini"
+                && a.provider == AiProviderKind::Antigravity
+                && a.pin_on_resident_bar
+        }));
+        assert!(live.iter().any(|a| {
+            a.account_id == "auto:antigravity:3p"
+                && a.provider == AiProviderKind::Antigravity
+                && !a.pin_on_resident_bar
+        }));
+    }
+}
+
+#[test]
+fn dimo_window_and_process_activity_hints_transition_thinking_to_completed_and_idle() {
+    let now = 1_750_000_500i64;
+    let dimo_win = ObservedWindow {
+        hwnd: 7777,
+        title: "NanoDock | Dimo".to_owned(),
+        class_name: "Chrome_WidgetWin_1".to_owned(),
+        process_id: 4200,
+    };
+
+    let classified = classify_window(&dimo_win, now).expect("classify Dimo host window");
+    assert_eq!(classified.kind, AiAgentKind::Antigravity);
+    assert_eq!(classified.workspace_name, "NanoDock");
+    assert_eq!(classified.target_hwnd, 7777);
+
+    // Activity mtime scan on a real temp directory.
+    let act_dir = TempDirGuard::new("agent-mtime");
+    let sub = act_dir.path().join("conversations");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("session.pb"), b"live").unwrap();
+    assert!(latest_activity_mtime_secs(&[(sub, 1)]).is_some());
+
+    // Recent mtime -> Thinking; stale mtime -> Idle; coexisting Claude hint does not clobber Antigravity.
+    let agy_spec = ProcessAgentSpec {
+        session_id: "proc:antigravity",
+        kind: AiAgentKind::Antigravity,
+        default_workspace: "Antigravity CLI",
+        thinking_detail: "Antigravity 正在推理与执行",
+        idle_detail: "Antigravity CLI 运行中",
+    };
+    let agy_thinking = build_process_activity_hint(agy_spec, Some(&dimo_win), Some(now - 5), now);
+    assert_eq!(agy_thinking.status, AiAgentStatus::Thinking);
+    assert_eq!(agy_thinking.workspace_name, "NanoDock");
+    assert_eq!(agy_thinking.target_hwnd, Some(7777));
+
+    let claude_spec = ProcessAgentSpec {
+        session_id: "proc:claude-code",
+        kind: AiAgentKind::ClaudeCode,
+        default_workspace: "Claude Code",
+        thinking_detail: "Claude Code 正在推理与执行",
+        idle_detail: "Claude Code 运行中",
+    };
+    let claude_idle = build_process_activity_hint(
+        claude_spec,
+        Some(&dimo_win),
+        Some(now - AGENT_THINKING_MTIME_SECS - 40),
+        now,
+    );
+    assert_eq!(claude_idle.status, AiAgentStatus::Idle);
+
+    let mut watcher = AiAgentWatcher::with_hint_dirs(Vec::new());
+    let a0 = watcher.ingest_observations(
+        std::slice::from_ref(&dimo_win),
+        &[agy_thinking, claude_idle.clone()],
+        now,
+    );
+    assert!(a0.is_empty());
+    assert_eq!(watcher.entries().len(), 2, "Antigravity and Claude must not clobber each other");
+    assert!(watcher.entries().iter().any(|e| {
+        e.kind == AiAgentKind::Antigravity
+            && e.status == AiAgentStatus::Thinking
+            && e.target_hwnd == 7777
+    }));
+    assert!(watcher.entries().iter().any(|e| {
+        e.kind == AiAgentKind::ClaudeCode && e.status == AiAgentStatus::Idle
+    }));
+
+    // Activity stops (mtime ages past 20s -> Idle) => promotes to Completed for 60s + emits 1 alert.
+    let agy_idle = build_process_activity_hint(agy_spec, Some(&dimo_win), Some(now - 5), now + 30);
+    assert_eq!(agy_idle.status, AiAgentStatus::Idle);
+
+    let a1 = watcher.ingest_observations(
+        std::slice::from_ref(&dimo_win),
+        &[agy_idle.clone(), claude_idle.clone()],
+        now + 30,
+    );
+    assert_eq!(a1.len(), 1);
+    assert_eq!(a1[0].kind, IslandAlertKind::AiAgentDone);
+    assert_eq!(a1[0].title, "Antigravity 已完成");
+    assert_eq!(a1[0].action_payload.as_deref(), Some("focus_hwnd:7777"));
+    assert!(watcher.entries().iter().any(|e| {
+        e.kind == AiAgentKind::Antigravity && e.status == AiAgentStatus::Completed
+    }));
+
+    // Within 60s hold window: remains Completed without re-emitting alert.
+    let a2 = watcher.ingest_observations(
+        std::slice::from_ref(&dimo_win),
+        &[agy_idle.clone(), claude_idle.clone()],
+        now + 60,
+    );
+    assert!(a2.is_empty());
+    assert!(watcher.entries().iter().any(|e| {
+        e.kind == AiAgentKind::Antigravity && e.status == AiAgentStatus::Completed
+    }));
+
+    // After 60s hold window expires: calmly settles back to Idle.
+    let a3 = watcher.ingest_observations(std::slice::from_ref(&dimo_win), &[agy_idle, claude_idle], now + 95);
+    assert!(a3.is_empty());
+    assert!(watcher.entries().iter().any(|e| {
+        e.kind == AiAgentKind::Antigravity && e.status == AiAgentStatus::Idle
+    }));
 }

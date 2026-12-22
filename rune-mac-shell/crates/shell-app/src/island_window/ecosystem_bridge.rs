@@ -7,16 +7,18 @@
 //!   `DailyService::ingest_mail_ics_invite(...)`, plus local clock & lunar label helpers.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use shell_archive::ops::{CancelToken, PauseFlag, ProgressReporter, run_compress};
 use shell_archive::{CompressFormat, CompressLevel, CompressSpec, SplitPreset, TaskKind};
 use shell_capture::{RgbaBuffer, copy_image_to_clipboard, recognize_rgba};
 use shell_island_core::{
-    AiAgentStatus, CalendarEvent, IslandHubSnapshot, ListeningPortEntry, LiveActivityEntry,
-    LiveActivityKind, MailDetail, NetworkProxySummary, SysPerfSnapshot, TopProcessEntry,
+    AiAction, AiAgentStatus, CalendarEvent, DailyAction, IslandAction, IslandHubSnapshot,
+    IslandServiceProvider, ListeningPortEntry, LiveActivityEntry, LiveActivityKind, MailAction,
+    MailDetail, NetworkProxySummary, SenseAction, ShelfAction, SysPerfSnapshot, TopProcessEntry,
 };
 use shell_island_daily::lunar_short_label;
 use shell_island_shelf::ShelfEcosystemBridge;
@@ -681,6 +683,62 @@ pub(crate) fn format_builtin_page_summary(
             })
         }
         _ => None,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn should_offload_ui_action(action: &IslandAction) -> bool {
+    matches!(
+        action,
+        IslandAction::Daily(DailyAction::RefreshCalendars)
+            | IslandAction::Mail(
+                MailAction::RefreshAll
+                    | MailAction::OpenMessage(_)
+                    | MailAction::OpenFullReaderWindow(_)
+                    | MailAction::ToggleRead(_)
+                    | MailAction::MarkAllRead
+                    | MailAction::MoveToTrash(_)
+                    | MailAction::RestoreFromTrash(_)
+            )
+            | IslandAction::Shelf(
+                ShelfAction::OcrExtractText { .. }
+                    | ShelfAction::PackFilesArchive { .. }
+                    | ShelfAction::PinImageToDesktop { .. }
+                    | ShelfAction::OpenFile(_)
+                    | ShelfAction::RevealInNanoFiles(_)
+                    | ShelfAction::SyncToNanoFilesShelf
+            )
+            | IslandAction::Sense(
+                SenseAction::SetPerfSubTab(_)
+                    | SenseAction::ReleaseDevPort { .. }
+                    | SenseAction::RefreshWireless
+            )
+            | IslandAction::Ai(AiAction::RefreshAll | AiAction::RefreshAccount(_))
+    )
+}
+
+pub(crate) fn reconcile_service(service: &dyn IslandServiceProvider, want_running: bool) {
+    let is_running = service.status().running;
+    if want_running && !is_running {
+        service.start();
+    } else if !want_running && is_running {
+        service.stop();
+    }
+}
+
+pub(crate) fn default_daily_storage_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("rune-mac-shell").join("island_daily.json")
+}
+
+pub(crate) fn sleep_interruptible(total: Duration, slice: Duration, running: &AtomicBool) {
+    let mut remaining = total;
+    while !remaining.is_zero() && running.load(Ordering::Acquire) {
+        let step = remaining.min(slice);
+        thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
     }
 }
 

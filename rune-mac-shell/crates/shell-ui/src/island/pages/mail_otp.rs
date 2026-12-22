@@ -17,8 +17,8 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-const MAX_MAIL_ROWS_WITH_OTP: usize = 3;
-const MAX_MAIL_ROWS_NO_OTP: usize = 4;
+const MAX_MAIL_ROWS_WITH_OTP: usize = 12;
+const MAX_MAIL_ROWS_NO_OTP: usize = 15;
 const MAX_DETAIL_PARAGRAPHS: usize = 16;
 const MAX_DETAIL_LINKS: usize = 3;
 

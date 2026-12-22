@@ -1,8 +1,13 @@
 //! Win32 window enumeration and safe foreground activation helpers for [`crate::im_monitor`].
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, TRUE};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW,
@@ -11,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::im_monitor::{ImWindowSample, classify_im_window};
+use crate::im_monitor::{ImWindowSample, classify_im_window_with_exe};
 
 /// Safely restores and brings a target IM window to the foreground without `SendMessageW`.
 pub fn focus_window(hwnd: isize) -> bool {
@@ -56,8 +61,60 @@ pub fn focus_window(hwnd: isize) -> bool {
     }
 }
 
+struct SnapshotHandleGuard(HANDLE);
+
+impl Drop for SnapshotHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn is_window_alive(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))).as_bool() }
+}
+
+fn snapshot_process_exe_map() -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return map;
+    };
+    let _guard = SnapshotHandleGuard(snap);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_err() {
+        return map;
+    }
+    loop {
+        let nul = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        if nul > 0 {
+            let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            if !name.is_empty() {
+                map.insert(entry.th32ProcessID, name);
+            }
+        }
+        if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+            break;
+        }
+    }
+    map
+}
+
 struct EnumImCtx {
     fg_hwnd: isize,
+    pid_exe_map: HashMap<u32, String>,
     samples: Vec<ImWindowSample>,
 }
 
@@ -65,6 +122,7 @@ pub(crate) fn enumerate_live_im_windows() -> Vec<ImWindowSample> {
     let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
     let mut ctx = EnumImCtx {
         fg_hwnd,
+        pid_exe_map: snapshot_process_exe_map(),
         samples: Vec::new(),
     };
     unsafe {
@@ -109,8 +167,11 @@ unsafe extern "system" fn enum_im_window_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         String::new()
     };
 
-    if let Some(app) = classify_im_window(&class_name, &title) {
-        let ctx = unsafe { &mut *(lparam.0 as *mut EnumImCtx) };
+    let ctx = unsafe { &mut *(lparam.0 as *mut EnumImCtx) };
+    let exe_name = ctx.pid_exe_map.get(&pid).map(String::as_str).unwrap_or("");
+    let app = classify_im_window_with_exe(&class_name, &title, exe_name);
+
+    if let Some(app) = app {
         ctx.samples.push(ImWindowSample {
             hwnd: raw_hwnd,
             app,

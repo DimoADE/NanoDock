@@ -584,3 +584,68 @@ fn frosted_glass_and_classic_render_light_and_dark_with_zero_dxbc_misses() {
         "classic dark obsidian must stay deep OLED ink over white backdrop, got {cld_c:?}"
     );
 }
+
+#[test]
+fn edge_notch_sdf_is_monotonic_outside_concave_ear_center_without_bridge_holes() {
+    let rect = [60.0, 0.0, 180.0, 40.0];
+    let corner_r = 16.0;
+    let r_ear = (corner_r * 0.65_f32).clamp(8.0, 14.0).min(20.0 * 0.65);
+    let ear_center = [rect[0] + rect[2] + r_ear, rect[1] + r_ear];
+
+    let d_at_c = eval_edge_notch_sdf(ear_center, rect, corner_r, 1.0, 1);
+    assert!(
+        (d_at_c - r_ear).abs() < 1e-4,
+        "distance at concave ear center C must equal r_ear ({r_ear}), got {d_at_c}"
+    );
+
+    // Moving strictly outward from C along +X or (+X, +Y) must never dip below r_ear
+    // (previously CSG max(d_flange, d_cutout) dropped to r_ear/2 and punched circular holes).
+    let mut prev_x = d_at_c;
+    for step in 1..=20 {
+        let t = step as f32;
+        let dx = eval_edge_notch_sdf([ear_center[0] + t, ear_center[1]], rect, corner_r, 1.0, 1);
+        let dxy = eval_edge_notch_sdf(
+            [ear_center[0] + t, ear_center[1] + t],
+            rect,
+            corner_r,
+            1.0,
+            1,
+        );
+        assert!(
+            dx >= prev_x - 1e-4,
+            "SDF must be non-decreasing moving right from C at t={t}: {prev_x} -> {dx}"
+        );
+        assert!(
+            dxy >= d_at_c - 1e-4,
+            "SDF must never dip below r_ear moving diagonally outward from C at t={t}: {dxy}"
+        );
+        prev_x = dx;
+    }
+
+    // Offscreen GPU check: EdgeNotch bridged to a nearby detached pill below-right must not
+    // punch a bright circular hole at the concave ear center C.
+    let rect_b = [215.0, 28.0, 160.0, 74.0];
+    let spec = LiquidBridgeSpec::obsidian(rect, corner_r, rect_b, 20.0, 56.0, false)
+        .with_notch_edge(1);
+    let Some((rgba, gpu)) = render_bridge_scene(420, 130, 1.0, false, spec, |&s, _| {
+        el().w_full()
+            .h_full()
+            .fill(Color::WHITE)
+            .child(MacosOpticalElExt::liquid_bridge(el().w_full().h_full(), s))
+    }) else {
+        return;
+    };
+    assert_eq!(precompiled_misses(&gpu.device).unwrap_or(0), 0);
+
+    // Check horizontally across the concave ear center C: if pixels on both sides of C are dark
+    // filled bridge liquid, C itself must not be a bright isolated hole.
+    let cx = ear_center[0].round() as u32;
+    let cy = ear_center[1].round() as u32;
+    let at_c = px_at(&rgba, 420, cx, cy);
+    let outer_ring = px_at(&rgba, 420, cx + 6, cy);
+    let luma = |p: [u8; 4]| u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]);
+    assert!(
+        luma(at_c) <= luma(outer_ring) + 10,
+        "concave ear center ({at_c:?}) must not be brighter than outer pixel ({outer_ring:?})"
+    );
+}

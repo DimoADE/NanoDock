@@ -15,7 +15,8 @@ mod tests;
 
 pub use im_monitor::{
     ImMonitor, ImMonitorConfig, ImWindowSample, classify_im_app_id, classify_im_window,
-    extract_unread_count_from_title, focus_window, mask_verification_codes,
+    classify_im_window_with_exe, extract_unread_count_from_title, focus_window,
+    mask_verification_codes,
 };
 pub use input_hud::{
     InputHudMonitor, langid_to_ime_label, poll_caps_lock_state, poll_foreground_ime_label,

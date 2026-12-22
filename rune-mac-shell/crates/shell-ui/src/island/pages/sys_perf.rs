@@ -17,8 +17,8 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::{NanoIslandState, format_network_rate};
 
-const MAX_VISIBLE_PROCS: usize = 3;
-const MAX_VISIBLE_PORTS: usize = 3;
+const MAX_VISIBLE_PROCS: usize = 8;
+const MAX_VISIBLE_PORTS: usize = 8;
 
 struct MetricCardSpec {
     key: &'static str,
@@ -399,7 +399,6 @@ fn render_procs_pane(procs: &[TopProcessEntry], palette: &IslandPalette, locale:
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h_full()
         .px(2.0)
         .py(2.0)
         .gap(4.0)
@@ -412,9 +411,9 @@ fn render_procs_pane(procs: &[TopProcessEntry], palette: &IslandPalette, locale:
                 .child(
                     text(loc4(
                         locale,
-                        "Top 3 进程",
-                        "Top 3 處理程序",
-                        "Top 3 進程",
+                        "Top 进程",
+                        "Top 處理程序",
+                        "Top 進程",
                         "Top Processes",
                     ))
                     .font(TextStyle::new(11.0, 620.0))
@@ -446,7 +445,6 @@ fn render_ports_pane(
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h_full()
         .px(2.0)
         .py(2.0)
         .gap(4.0)
@@ -606,7 +604,6 @@ pub fn render_sys_perf_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
         1 => row()
             .key("island-perf-proc-port-tab")
             .w_full()
-            .grow(1.0)
             .gap(10.0)
             .child(render_procs_pane(&s.hub.perf.top_processes, palette, locale))
             .child(el().w(0.75).h_full().fill(palette.divider))

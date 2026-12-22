@@ -523,11 +523,15 @@ fn edge_notch_flush_geometry_and_notch_edge_codes_cover_all_edges() {
 
     let (cw, ch) = (500.0_f32, 300.0_f32);
 
-    // Top flush (`y == 0.0`) across Center / Left / Right alignments with ear clearance.
+    // Top flush (`y == 0.0`) across Center / Left / Right alignments with canvas padding clearance.
     for (dock, align, expected_x) in [
         (IslandDockMode::TopMenubarFusion, IslandAlign::Center, (cw - ISLAND_COMPACT_W_DIP) * 0.5),
-        (IslandDockMode::TopFloating, IslandAlign::Left, 18.0),
-        (IslandDockMode::TopFloating, IslandAlign::Right, cw - ISLAND_COMPACT_W_DIP - 18.0),
+        (IslandDockMode::TopFloating, IslandAlign::Left, ISLAND_MAIN_CANVAS_PAD_DIP),
+        (
+            IslandDockMode::TopFloating,
+            IslandAlign::Right,
+            cw - ISLAND_COMPACT_W_DIP - ISLAND_MAIN_CANVAS_PAD_DIP,
+        ),
     ] {
         let s = NanoIslandState::new(NanoIslandConfig {
             shape_style: IslandShapeStyle::EdgeNotch,
@@ -770,6 +774,12 @@ fn animated_liquid_bridge_detach_and_merge_choreography_complete_cleanly() {
     }
     assert!(saw_dragging_detach, "detach spring must cross 80 DIP release into DraggingDetach");
     assert!(detached.load(Ordering::SeqCst), "animated detach must invoke on_detach_module");
+    // Flicker-free handoff holds the separated pill on the main canvas until host confirms first paint.
+    assert_eq!(s.phase, IslandPhase::DraggingDetach);
+    let held = s.bridge_drag.as_ref().expect("bridge_drag held during detached handoff");
+    assert!(held.is_awaiting_handoff());
+    assert!(held.gap_dip > ISLAND_BRIDGE_RELEASE_GAP_DIP);
+    assert!(s.complete_detached_handoff("focus_pomodoro"));
     assert_eq!(s.phase, IslandPhase::Compact);
     assert!(s.bridge_drag.is_none());
 
@@ -910,11 +920,14 @@ fn bug09_bug13_safe_bridge_cancel_disable_wake_guard_hysteresis_and_alert_pulse(
     assert_eq!(s.phase, IslandPhase::BridgingMerge);
     assert!(s.bridge_drag.is_some());
 
-    // Liquid bridge spec stays connected in 64..80 DIP hysteresis band and uses radius_b <= 20.0.
+    // Liquid bridge spec stays connected in 64..80 DIP hysteresis band and uses radius_b == 24.0.
     let main_rect = s.current_capsule_rect_dip(420.0, 240.0);
     let spec_72 = build_liquid_bridge_spec(&s, main_rect, [100.0, 110.0, 196.0, 82.0], 72.0);
     assert!(spec_72.smooth_k_pt > 0.0, "smooth_k must stay positive at 72 DIP inside 80 DIP band");
-    assert!((spec_72.radius_b_pt - 20.0).abs() < 1e-4, "radius_b must match detached pill 20.0");
+    assert!(
+        (spec_72.radius_b_pt - ISLAND_DETACHED_RADIUS_DIP).abs() < 1e-4,
+        "radius_b must match detached card radius {ISLAND_DETACHED_RADIUS_DIP}"
+    );
 
     // Silent cancel must NOT fire on_detach_module or on_merge_module.
     s.cancel_bridge_visual();
@@ -1262,4 +1275,215 @@ fn bug24_bug25_edge_notch_centering_actually_flush_and_skin_parity() {
         "FloatingCloud bridge spec must reflect dynamic album_accent_rgb"
     );
     assert_ne!(cloud_a.rim_rgba, cloud_b.rim_rgba);
+}
+
+#[test]
+fn fixed_canvas_and_zero_jump_anchoring_across_hidden_compact_expanded() {
+    for shape in [IslandShapeStyle::Capsule, IslandShapeStyle::EdgeNotch] {
+        for dock in [
+            IslandDockMode::TopMenubarFusion,
+            IslandDockMode::TopFloating,
+            IslandDockMode::BottomEdge,
+            IslandDockMode::LeftVertical,
+            IslandDockMode::RightVertical,
+        ] {
+            let mut s = NanoIslandState::new(NanoIslandConfig {
+                shape_style: shape,
+                dock_mode: dock,
+                ..Default::default()
+            });
+            s.v2 = NanoIslandV2Config::all_enabled();
+            let (cw, ch) = s.fixed_canvas_size_dip();
+            let (ew, eh) = s.expanded_size_dip();
+            assert!(cw >= ew + ISLAND_MAIN_CANVAS_PAD_DIP);
+            assert!(ch >= eh + ISLAND_MAIN_CANVAS_PAD_DIP);
+
+            // HiddenEdge -> Compact -> Expanded keeps center anchor locked with zero jump.
+            s.phase = IslandPhase::HiddenEdge;
+            s.edge_reveal.snap(0.0);
+            s.expand_progress.snap(0.0);
+            let r_hid = s.current_capsule_rect_dip(cw, ch);
+
+            s.phase = IslandPhase::Compact;
+            s.edge_reveal.snap(1.0);
+            let r_com = s.current_capsule_rect_dip(cw, ch);
+
+            s.phase = IslandPhase::Expanded;
+            s.expand_progress.snap(1.0);
+            let r_exp = s.current_capsule_rect_dip(cw, ch);
+
+            if dock.is_vertical() {
+                let cy_hid = r_hid[1] + r_hid[3] * 0.5;
+                let cy_com = r_com[1] + r_com[3] * 0.5;
+                let cy_exp = r_exp[1] + r_exp[3] * 0.5;
+                assert!((cy_hid - cy_com).abs() < 1e-3 && (cy_com - cy_exp).abs() < 1e-3);
+            } else {
+                let cx_hid = r_hid[0] + r_hid[2] * 0.5;
+                let cx_com = r_com[0] + r_com[2] * 0.5;
+                let cx_exp = r_exp[0] + r_exp[2] * 0.5;
+                assert!((cx_hid - cx_com).abs() < 1e-3 && (cx_com - cx_exp).abs() < 1e-3);
+            }
+            for r in [r_hid, r_com, r_exp] {
+                assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= cw + 1e-3 && r[1] + r[3] <= ch + 1e-3);
+            }
+        }
+    }
+}
+
+#[test]
+fn daozai_edge_wake_leave_debounce_and_external_focus_loss() {
+    let mut s = NanoIslandState::new(NanoIslandConfig {
+        auto_hide: true,
+        expand_trigger: IslandExpandTrigger::Hover,
+        hover_expand_delay_ms: 200,
+        ..Default::default()
+    });
+    s.reduce_motion = true;
+    s.phase = IslandPhase::HiddenEdge;
+    s.edge_reveal.snap(0.0);
+
+    // Edge proximity wakes HiddenEdge -> Compact and arms hover expand timer.
+    assert!(s.wake_from_edge_proximity());
+    assert_eq!(s.phase, IslandPhase::Compact);
+    assert!(s.pointer_inside);
+    assert!(s.hover_timer_secs.is_some());
+    assert!(!s.wake_from_edge_proximity(), "already Compact returns false");
+
+    // Hover timer expands the card.
+    let _ = s.step(0.25);
+    assert_eq!(s.phase, IslandPhase::Expanded);
+
+    // Moving cursor outside arms 120ms leave_delay_secs; re-entering before 120ms cancels it.
+    assert!(s.sync_external_cursor_presence(false, 1.0));
+    assert_eq!(s.leave_delay_secs, Some(ISLAND_LEAVE_DELAY_SECS));
+    let mid = s.step(0.06);
+    assert_eq!(s.phase, IslandPhase::Expanded);
+    assert!(mid.next_wake_secs.is_some_and(|w| (w - 0.06).abs() < 1e-3));
+    assert!(s.sync_external_cursor_presence(true, 1.06));
+    assert!(s.leave_delay_secs.is_none());
+    let _ = s.step(0.20);
+    assert_eq!(s.phase, IslandPhase::Expanded);
+
+    // Leaving for >= 120ms collapses cleanly.
+    assert!(s.sync_external_cursor_presence(false, 2.0));
+    let collapsed = s.step(0.13);
+    assert!(collapsed.structure_changed);
+    assert_eq!(s.phase, IslandPhase::Compact);
+    assert!(!s.pointer_inside);
+
+    // External focus loss collapses unpinned Expanded, but respects keep_expanded.
+    s.toggle_expand();
+    assert_eq!(s.phase, IslandPhase::Expanded);
+    s.keep_expanded = true;
+    assert!(!s.collapse_from_external_focus_loss());
+    assert_eq!(s.phase, IslandPhase::Expanded);
+    s.keep_expanded = false;
+    assert!(s.collapse_from_external_focus_loss());
+    assert_eq!(s.phase, IslandPhase::Compact);
+}
+
+#[test]
+fn detached_handoff_fallback_timeout_and_zero_double_dispatch() {
+    use std::sync::atomic::AtomicUsize;
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_cb = Arc::clone(&count);
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.canvas_size_dip = s.fixed_canvas_size_dip();
+    s.callbacks.on_detach_module = Some(Arc::new(move |_, _| {
+        count_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let anchor = s.current_capsule_rect_dip(s.canvas_size_dip.0, s.canvas_size_dip.1);
+    s.start_animated_detach(
+        "weather_air".into(),
+        anchor,
+        [anchor[0] + 10.0, anchor[1] + 140.0],
+        (ISLAND_DETACHED_W_DIP, ISLAND_DETACHED_H_DIP),
+    );
+    for _ in 0..240 {
+        let _ = s.step(1.0 / 60.0);
+        if count.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let held = s.bridge_drag.as_ref().expect("held during handoff");
+    assert!(held.is_awaiting_handoff());
+    let spec = build_liquid_bridge_spec(&s, anchor, held.rendered_detached_rect_dip(), held.gap_dip);
+    assert_eq!(spec.smooth_k_pt, 0.0, "held pill must have smooth_k == 0.0");
+
+    // Wrong widget_id does not prematurely clear handoff.
+    assert!(!s.complete_detached_handoff("other_widget"));
+    assert!(s.bridge_drag.is_some());
+
+    // Safety 0.40s fallback clears bridge_drag automatically without double-firing callback.
+    let res = s.step(ISLAND_DETACH_HANDOFF_TIMEOUT_SECS + 0.02);
+    assert!(res.structure_changed);
+    assert_eq!(s.phase, IslandPhase::Compact);
+    assert!(s.bridge_drag.is_none());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn detached_card_window_padding_deadzone_drag_and_stable_hidden_bridge_dom() {
+    use std::sync::Mutex;
+
+    let phases: Arc<Mutex<Vec<IslandDragPhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let phases_cb = Arc::clone(&phases);
+
+    let mut det = DetachedIslandState::new("focus_pomodoro", "Focus");
+    det.blur_percent = 85;
+    det.tree = Some(sample_widget_tree());
+    det.callbacks.on_drag_phase = Some(Arc::new(move |_, ph, _| {
+        phases_cb.lock().unwrap().push(ph);
+    }));
+
+    let (w, h) = det.size_dip();
+    let (win_w, win_h) = det.window_size_dip();
+    assert!((win_w - (w + ISLAND_DETACHED_SHADOW_PAD_DIP * 2.0)).abs() < 1e-3);
+    assert!((win_h - (h + ISLAND_DETACHED_SHADOW_PAD_DIP * 2.0)).abs() < 1e-3);
+
+    let mut rt = rune::Runtime::new(
+        det,
+        detached_island_window_view,
+        (win_w, win_h),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("detached-island-card-focus_pomodoro").is_some());
+    assert!(rt.find("detached-island-content-focus_pomodoro").is_some());
+
+    // Click with < 4 DIP jitter on card body does NOT emit drag phases.
+    let cx = ISLAND_DETACHED_SHADOW_PAD_DIP + w * 0.5;
+    let cy = ISLAND_DETACHED_SHADOW_PAD_DIP + h * 0.65;
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx + 1.5, cy + 1.0);
+    rt.pointer_up(cx + 1.5, cy + 1.0);
+    rt.frame(0.016);
+    assert!(phases.lock().unwrap().is_empty());
+
+    // Full-card drag crossing >= 4 DIP emits Down -> Move -> Up even across hidden_for_bridge=true.
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx + 10.0, cy + 12.0);
+    rt.update(|st, _| st.hidden_for_bridge = true);
+    rt.frame(0.032);
+    assert!(
+        rt.find("detached-island-card-focus_pomodoro").is_some()
+            && rt.find("detached-island-content-focus_pomodoro").is_some(),
+        "hidden_for_bridge must preserve exact DOM root & card keys"
+    );
+    rt.pointer_move(cx + 22.0, cy + 20.0);
+    rt.pointer_up(cx + 22.0, cy + 20.0);
+    rt.frame(0.048);
+
+    assert_eq!(
+        *phases.lock().unwrap(),
+        vec![
+            IslandDragPhase::Down,
+            IslandDragPhase::Move,
+            IslandDragPhase::Move,
+            IslandDragPhase::Up,
+        ]
+    );
 }

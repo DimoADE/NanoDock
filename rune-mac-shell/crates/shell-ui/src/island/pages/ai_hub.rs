@@ -15,8 +15,8 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-const MAX_VISIBLE_QUOTAS: usize = 4;
-const MAX_VISIBLE_AGENTS: usize = 3;
+const MAX_VISIBLE_QUOTAS: usize = 12;
+const MAX_VISIBLE_AGENTS: usize = 10;
 
 #[inline]
 fn unit_ratio(value: f32) -> f32 {
@@ -405,24 +405,22 @@ fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLoc
         return list;
     }
 
-    let mut top_row = row().w_full().grow(1.0).gap(14.0);
-    let mut bot_row = row().w_full().grow(1.0).gap(14.0);
-    for (idx, entry) in visible.into_iter().enumerate() {
-        let item = render_quota_item(entry, idx, true, palette, locale);
-        if idx < 2 {
-            top_row = top_row.child(item);
-        } else {
-            bot_row = bot_row.child(item);
+    let mut grid = col().key("island-ai-quotas-grid").w_full().gap(6.0);
+    for (row_idx, pair) in visible.chunks(2).enumerate() {
+        if row_idx > 0 {
+            grid = grid.child(render_divider(palette));
         }
+        let mut line = row().w_full().gap(14.0);
+        for (col_idx, entry) in pair.iter().enumerate() {
+            let idx = row_idx * 2 + col_idx;
+            line = line.child(render_quota_item(entry, idx, true, palette, locale));
+        }
+        if pair.len() == 1 {
+            line = line.child(el().grow(1.0).shrink().min_w(0.0));
+        }
+        grid = grid.child(line);
     }
-    col()
-        .key("island-ai-quotas-grid")
-        .w_full()
-        .grow(1.0)
-        .gap(6.0)
-        .child(top_row)
-        .child(render_divider(palette))
-        .child(bot_row)
+    grid
 }
 
 fn render_agent_actions(
@@ -580,7 +578,7 @@ fn render_agents_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLoc
             );
     }
 
-    let mut list = col().key("island-ai-agents-list").w_full().grow(1.0).gap(4.0);
+    let mut list = col().key("island-ai-agents-list").w_full().gap(4.0);
     for (idx, agent) in agents.iter().take(MAX_VISIBLE_AGENTS).enumerate() {
         if idx > 0 {
             list = list.child(render_divider(palette));

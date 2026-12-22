@@ -510,6 +510,34 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         bridge_scene(s, true, false, IslandStyleMode::Classic);
         s.config.color_scheme = IslandColorScheme::Dark;
     }),
+    ("bridge-notch-obsidian", |s| {
+        bridge_scene(s, true, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Dark;
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+        let main_rect = s.current_capsule_rect_dip(
+            ISLAND_BRIDGE_SCENE_SIZE_DIP.0,
+            ISLAND_BRIDGE_SCENE_SIZE_DIP.1,
+        );
+        let det = [
+            main_rect[0] + main_rect[2] - 80.0,
+            main_rect[1] + main_rect[3] + 10.0,
+            ISLAND_DETACHED_W_DIP,
+            ISLAND_DETACHED_H_DIP,
+        ];
+        s.begin_detach_drag("focus_pomodoro".to_owned(), det);
+        s.update_bridge_proximity(det, 10.0);
+        s.bridge_opacity.snap(1.0);
+    }),
+    ("bridge-notch-light", |s| {
+        bridge_scene(s, false, false, IslandStyleMode::LiquidGlass);
+        s.config.color_scheme = IslandColorScheme::Light;
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("bridge-notch-rt", |s| {
+        bridge_scene(s, true, true, IslandStyleMode::LiquidGlass);
+        s.config.color_scheme = IslandColorScheme::Dark;
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
     ("notch-compact-obsidian", |s| {
         compact_scene(s, true, false, IslandStyleMode::Classic);
         s.config.color_scheme = IslandColorScheme::Dark;

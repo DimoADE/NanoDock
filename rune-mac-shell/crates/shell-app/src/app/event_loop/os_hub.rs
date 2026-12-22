@@ -63,6 +63,7 @@ pub(crate) fn start_os_services_hub(
 
 fn seed_initial_os_hub_snapshot(runtime: &ShellRuntime, hub: &OsServicesHub) {
     let initial_snap = hub.snapshot();
+    sync_bt_devices_to_island(runtime, &initial_snap.bluetooth_devices);
     *runtime
         .last_network_status
         .write()
@@ -124,6 +125,7 @@ fn dispatch_os_service_event(
             push_control_center_update_if_open(rt, pop);
         }
         OsServiceEvent::BluetoothDevicesChanged(snap) => {
+            sync_bt_devices_to_island(rt, &snap);
             *rt.last_bluetooth_devices
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = snap;
@@ -414,30 +416,60 @@ fn handle_notifications_changed(
             .unwrap_or_else(|e| e.into_inner());
         *guard = notifs;
     }
-    let newly_arrived_indices: Vec<usize> = {
+    let (newly_arrived_indices, is_initial_seed): (Vec<usize>, bool) = {
         let mut seen_guard = seen_im_notif_ids.lock().unwrap_or_else(|e| e.into_inner());
         let current_ids: HashSet<u32> = badge_items.iter().map(|item| item.id).collect();
-        let new_indices = if let Some(prev_ids) = seen_guard.as_ref() {
+        let (indices, initial) = if let Some(prev_ids) = seen_guard.as_ref() {
             if island_im_enabled {
-                badge_items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, item)| (!prev_ids.contains(&item.id)).then_some(idx))
-                    .collect()
+                (
+                    badge_items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, item)| (!prev_ids.contains(&item.id)).then_some(idx))
+                        .collect(),
+                    false,
+                )
             } else {
-                Vec::new()
+                (Vec::new(), false)
             }
+        } else if island_im_enabled {
+            // Seed existing unread IM notifications silently without replaying startup banners.
+            ((0..badge_items.len()).collect(), true)
         } else {
-            // Seed seen IDs from initial startup snapshot without replaying historical alerts.
-            Vec::new()
+            (Vec::new(), true)
         };
         *seen_guard = Some(current_ids);
-        new_indices
+        (indices, initial)
     };
     for idx in newly_arrived_indices {
         let item = &badge_items[idx];
-        rt.ingest_island_im_notification(&item.app_id, &item.title, &item.body);
+        rt.ingest_island_im_notification_ex(
+            &item.app_id,
+            &item.app_name,
+            &item.title,
+            &item.body,
+            !is_initial_seed,
+        );
     }
     rt.sync_dock_badges_from_notifications(&badge_items);
     push_notification_center_update_if_open(rt, pop);
+}
+
+fn sync_bt_devices_to_island(
+    rt: &ShellRuntime,
+    snap: &crate::os_services::BluetoothDevicesSnapshot,
+) {
+    let raw: Vec<shell_island_sense::RawWirelessDevice> = snap
+        .paired
+        .iter()
+        .map(|d| shell_island_sense::RawWirelessDevice {
+            device_id: d.id.clone(),
+            name: d.name.clone(),
+            class_of_device: 0,
+            connected: d.connected,
+            battery_percent: d.battery_percent,
+            transport_hint: Some(shell_island_core::WirelessTransport::Bluetooth),
+        })
+        .collect();
+    rt.sync_island_wireless_devices(raw);
 }

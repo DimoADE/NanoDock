@@ -3,16 +3,16 @@
 
 use std::sync::Arc;
 
-use macos_kit::MacTheme;
+use macos_kit::{MacTheme, Spring1D};
 use rune::El;
 use shell_island_core::{
     AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaEntry,
-    CalendarEvent, CalendarProviderKind, ClipboardItem, ClipboardKind, DailyHealthSnapshot,
-    HealthState, ImAppKind, ImUnreadEntry, IslandHubSnapshot, ListeningPortEntry,
-    LiveActivityEntry, LiveActivityKind, LunarInfo, MailFilterMode, MailSnapshot, MailSummary,
-    NetworkProxySummary, OtpCard, PrivacyIndicatorState, SenseDevicesSnapshot, ShelfClipSnapshot,
-    ShelfFileEntry, ShelfSubTab, SysPerfSnapshot, TodoItem, TodoRepeatRule, TopProcessEntry,
-    WirelessDeviceEntry, WirelessTransport,
+    CalendarEvent, CalendarProviderKind, ClipboardItem, ClipboardKind, DEFAULT_PAGE_ORDER,
+    DailyHealthSnapshot, HealthState, ImAppKind, ImUnreadEntry, IslandHubSnapshot,
+    ListeningPortEntry, LiveActivityEntry, LiveActivityKind, LunarInfo, MailFilterMode,
+    MailSnapshot, MailSummary, NetworkProxySummary, OtpCard, PrivacyIndicatorState,
+    SenseDevicesSnapshot, ShelfClipSnapshot, ShelfFileEntry, ShelfSubTab, SysPerfSnapshot,
+    TodoItem, TodoRepeatRule, TopProcessEntry, WirelessDeviceEntry, WirelessTransport,
 };
 
 use crate::{
@@ -27,17 +27,44 @@ use crate::{
 };
 
 use super::gallery_island_cards::render_island_catalog_workspace;
-use super::gallery_island_catalog::{DEFAULT_CATALOG_CARD_IDS, IslandCatalogCategory};
+use super::gallery_island_catalog::{
+    DEFAULT_CATALOG_CARD_IDS, IslandCatalogCategory, is_builtin_page_enabled,
+    normalized_builtin_page_order,
+};
 use super::gallery_window::Gallery;
+
+const PREVIEW_EXPAND_RESPONSE_S: f32 = 0.24;
+const PREVIEW_EXPAND_DAMPING: f32 = 0.90;
+const PREVIEW_COLLAPSE_RESPONSE_S: f32 = 0.18;
+const PREVIEW_BRIDGE_RESPONSE_S: f32 = 0.20;
 
 /// Active live preview specimen mode displayed inside the NanoIsland visual stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GalleryIslandPreviewMode {
-    #[default]
     Compact,
+    #[default]
     Expanded,
     Vertical,
     LiquidBridge,
+}
+
+/// Active organizer tab shown below the interactive live preview stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GalleryIslandOrganizerTab {
+    #[default]
+    Pages,
+    Cards,
+}
+
+/// Interactive subtab selection state for each NanoIsland v2 page inside Gallery preview.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreviewSubtabs {
+    pub shelf_tab: u8,
+    pub mail_filter: u8,
+    pub daily_tab: u8,
+    pub ai_tab: u8,
+    pub perf_tab: u8,
+    pub devices_tab: u8,
 }
 
 /// Complete declarative settings model synchronized between Widget Gallery and `shell-app`.
@@ -84,6 +111,8 @@ pub struct GalleryIslandSettings {
     pub im_show_preview: bool,
     pub wireless_low_battery_threshold: u32,
     pub enabled_catalog_cards: Vec<String>,
+    /// Ordered built-in NanoIsland page IDs matching `NanoIslandV2Config::page_order`.
+    pub page_order: Vec<String>,
 }
 
 /// Source-compatible alias matching v2 gallery settings terminology.
@@ -137,25 +166,16 @@ impl Default for GalleryIslandSettings {
                 .iter()
                 .map(|id| (*id).to_owned())
                 .collect(),
+            page_order: DEFAULT_PAGE_ORDER
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
         }
     }
 }
 
 impl GalleryIslandSettings {
-    fn is_preview_page_enabled(&self, page_id: &str) -> bool {
-        match page_id {
-            ISLAND_PAGE_MEDIA => true,
-            ISLAND_PAGE_SHELF_CLIP => self.enable_shelf_clip,
-            ISLAND_PAGE_MAIL => self.enable_mail,
-            ISLAND_PAGE_DAILY => self.enable_daily,
-            ISLAND_PAGE_AI => self.enable_ai,
-            ISLAND_PAGE_PERFORMANCE => self.enable_performance,
-            ISLAND_PAGE_DEVICES => self.enable_devices,
-            _ => false,
-        }
-    }
-
-    fn to_v2_config(&self) -> NanoIslandV2Config {
+    pub(super) fn to_v2_config(&self) -> NanoIslandV2Config {
         NanoIslandV2Config {
             enable_shelf_clip: self.enable_shelf_clip,
             enable_mail: self.enable_mail,
@@ -168,6 +188,7 @@ impl GalleryIslandSettings {
             show_resident_clock: self.show_resident_clock,
             show_resident_lunar: self.show_resident_lunar,
             show_resident_weather: self.show_resident_weather,
+            page_order: normalized_builtin_page_order(self),
             ..NanoIslandV2Config::default()
         }
     }
@@ -195,19 +216,45 @@ pub struct GalleryIslandState {
     pub preview_page_id: Option<String>,
     pub bridge_gap_dip: f32,
     pub on_action: Option<GalleryIslandCallback>,
+    pub preview_subtabs: PreviewSubtabs,
+    pub organizer_tab: GalleryIslandOrganizerTab,
+    pub preview_expand_spring: Spring1D,
+    pub preview_bridge_spring: Spring1D,
+    pub preview_waveform_phase: f32,
+    pub preview_media_playing: bool,
+    pub preview_poll_seen: bool,
+    pub preview_last_poll_now: Option<f64>,
 }
 
 impl Default for GalleryIslandState {
     fn default() -> Self {
+        let mode = GalleryIslandPreviewMode::default();
+        let initial_expand = if mode == GalleryIslandPreviewMode::Expanded {
+            1.0
+        } else {
+            0.0
+        };
         Self {
             active: false,
             sidebar_expanded: true,
             selected_category: None,
             settings: GalleryIslandSettings::default(),
-            preview_mode: GalleryIslandPreviewMode::default(),
-            preview_page_id: None,
-            bridge_gap_dip: 18.0,
+            preview_mode: mode,
+            preview_page_id: Some(ISLAND_PAGE_MEDIA.to_owned()),
+            bridge_gap_dip: 22.0,
             on_action: None,
+            preview_subtabs: PreviewSubtabs::default(),
+            organizer_tab: GalleryIslandOrganizerTab::default(),
+            preview_expand_spring: Spring1D::from_apple(
+                initial_expand,
+                PREVIEW_EXPAND_RESPONSE_S,
+                PREVIEW_EXPAND_DAMPING,
+            ),
+            preview_bridge_spring: Spring1D::critically_damped(22.0, PREVIEW_BRIDGE_RESPONSE_S),
+            preview_waveform_phase: 1.15,
+            preview_media_playing: true,
+            preview_poll_seen: false,
+            preview_last_poll_now: None,
         }
     }
 }
@@ -223,7 +270,11 @@ impl Gallery {
         self.island_studio.active = true;
         self.island_studio.selected_category = category;
         if let Some(cat) = category {
-            self.island_studio.preview_page_id = Some(cat.default_preview_page().to_owned());
+            self.island_studio
+                .select_preview_page(cat.default_preview_page(), None);
+        } else if self.island_studio.preview_page_id.is_none() {
+            let first = self.island_studio.active_preview_page_id();
+            self.island_studio.preview_page_id = Some(first);
         }
         self.workshop.active = false;
         self.query = Default::default();
@@ -241,6 +292,119 @@ impl GalleryIslandState {
     pub(super) fn emit_action(&self, action: GalleryIslandAction) {
         if let Some(cb) = &self.on_action {
             cb(action);
+        }
+    }
+
+    /// Returns the currently enabled built-in NanoIsland pages ordered by `settings.page_order`.
+    pub fn enabled_preview_pages(&self) -> Vec<String> {
+        let mut pages: Vec<String> = normalized_builtin_page_order(&self.settings)
+            .into_iter()
+            .filter(|id| is_builtin_page_enabled(&self.settings, id))
+            .collect();
+        if pages.is_empty() {
+            pages.push(ISLAND_PAGE_MEDIA.to_owned());
+        }
+        pages
+    }
+
+    /// Resolves the currently previewed NanoIsland page ID.
+    pub fn active_preview_page_id(&self) -> String {
+        if let Some(id) = &self.preview_page_id
+            && IslandCatalogCategory::from_page_id(id).is_some()
+        {
+            return id.clone();
+        }
+        self.enabled_preview_pages()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| ISLAND_PAGE_MEDIA.to_owned())
+    }
+
+    /// Switches the interactive live preview mode, driving smooth springs when `gallery_poll` is
+    /// active and snapping immediately when running without a poll loop.
+    pub fn set_preview_mode(&mut self, next: GalleryIslandPreviewMode) {
+        self.preview_mode = next;
+        let target_expand = if next == GalleryIslandPreviewMode::Expanded {
+            1.0
+        } else {
+            0.0
+        };
+        if target_expand > 0.5 {
+            self.preview_expand_spring
+                .set_apple_params(PREVIEW_EXPAND_RESPONSE_S, PREVIEW_EXPAND_DAMPING);
+        } else {
+            self.preview_expand_spring
+                .set_apple_params(PREVIEW_COLLAPSE_RESPONSE_S, 1.0);
+        }
+        if self.preview_poll_seen {
+            self.preview_expand_spring.set_target(target_expand);
+            if next == GalleryIslandPreviewMode::LiquidBridge {
+                self.preview_bridge_spring.snap(0.0);
+                self.preview_bridge_spring
+                    .set_target(self.bridge_gap_dip.clamp(0.0, 96.0));
+            }
+        } else {
+            self.preview_expand_spring.snap(target_expand);
+            self.preview_bridge_spring
+                .snap(self.bridge_gap_dip.clamp(0.0, 96.0));
+        }
+    }
+
+    /// Toggles the interactive live preview capsule between `Compact` and `Expanded`.
+    pub fn toggle_preview_expand(&mut self) {
+        let next = if self.preview_mode == GalleryIslandPreviewMode::Expanded {
+            GalleryIslandPreviewMode::Compact
+        } else {
+            GalleryIslandPreviewMode::Expanded
+        };
+        self.set_preview_mode(next);
+    }
+
+    /// Updates the Liquid Bridge separation gap (DIP) with smooth spring animation when polled.
+    pub fn set_preview_bridge_gap(&mut self, gap_dip: f32) {
+        let clamped = gap_dip.clamp(0.0, 96.0);
+        self.bridge_gap_dip = clamped;
+        if self.preview_poll_seen {
+            self.preview_bridge_spring.set_target(clamped);
+        } else {
+            self.preview_bridge_spring.snap(clamped);
+        }
+    }
+
+    /// Jumps the live interactive preview to `page_id` and optionally selects a subtab.
+    pub fn select_preview_page(&mut self, page_id: &str, subtab: Option<u8>) {
+        self.preview_page_id = Some(page_id.to_owned());
+        if let Some(tab) = subtab {
+            self.set_active_preview_subtab(page_id, tab);
+        }
+        if self.preview_mode != GalleryIslandPreviewMode::Expanded {
+            self.set_preview_mode(GalleryIslandPreviewMode::Expanded);
+        }
+    }
+
+    /// Steps the live preview across currently enabled pages in `settings.page_order`.
+    pub fn step_preview_page(&mut self, delta: isize) -> bool {
+        let pages = self.enabled_preview_pages();
+        if pages.len() <= 1 || delta == 0 {
+            return false;
+        }
+        let active = self.active_preview_page_id();
+        let cur = pages.iter().position(|id| id == &active).unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(pages.len() as isize) as usize;
+        self.preview_page_id = Some(pages[next].clone());
+        true
+    }
+
+    /// Switches the interactive subtab of `page_id` inside the live preview card.
+    pub fn set_active_preview_subtab(&mut self, page_id: &str, subtab: u8) {
+        match page_id {
+            ISLAND_PAGE_SHELF_CLIP => self.preview_subtabs.shelf_tab = subtab.min(1),
+            ISLAND_PAGE_MAIL => self.preview_subtabs.mail_filter = subtab.min(2),
+            ISLAND_PAGE_DAILY => self.preview_subtabs.daily_tab = subtab.min(2),
+            ISLAND_PAGE_AI => self.preview_subtabs.ai_tab = subtab.min(1),
+            ISLAND_PAGE_PERFORMANCE => self.preview_subtabs.perf_tab = subtab.min(2),
+            ISLAND_PAGE_DEVICES => self.preview_subtabs.devices_tab = subtab.min(2),
+            _ => {}
         }
     }
 }
@@ -276,6 +440,11 @@ fn demo_shelf_snapshot(locale: UiLocale) -> ShelfClipSnapshot {
                 preview: loc(locale, "1920x1080 PNG 截图", "1920x1080 PNG 截圖", "1920x1080 PNG Screenshot").into(),
                 payload: "screenshot.png".into(), source_app: "NanoShot".into(),
                 pinned: false, captured_unix_secs: 1_766_382_300,
+            },
+            ClipboardItem {
+                id: "c3".into(), kind: ClipboardKind::Text,
+                preview: "https://nanodock.app/island-v2".into(), payload: "https://nanodock.app/island-v2".into(),
+                source_app: "Edge".into(), pinned: false, captured_unix_secs: 1_766_382_500,
             },
         ],
         clipboard_enabled: true,
@@ -492,9 +661,9 @@ pub fn populate_demo_island_hub(island: &mut NanoIslandState, locale: UiLocale) 
     island.set_hub_snapshot(demo_island_hub_snapshot(locale));
 }
 
-fn sample_media(locale: UiLocale) -> IslandMediaActivity {
+fn sample_media(locale: UiLocale, playing: bool) -> IslandMediaActivity {
     IslandMediaActivity {
-        playing: true,
+        playing,
         title: loc(locale, "午夜霓虹 · Midnight City", "午夜霓虹 · Midnight City", "Midnight City").into(),
         artist: "M83".into(),
         album: loc(locale, "液态玻璃原声", "液態玻璃原聲", "Hurry Up, We're Dreaming").into(),
@@ -560,25 +729,24 @@ fn compute_detached_preview_rect(
 }
 
 pub(super) fn build_preview_island_state(s: &Gallery, canvas_size: (f32, f32)) -> NanoIslandState {
-    let cfg = &s.island_studio.settings;
-    let selected_dock = IslandDockMode::from_pref(cfg.dock_mode);
-    let dock_mode = if s.island_studio.preview_mode == GalleryIslandPreviewMode::Vertical
-        && !selected_dock.is_vertical()
-    {
+    let studio = &s.island_studio;
+    let cfg = &studio.settings;
+    let dock_mode = if studio.preview_mode == GalleryIslandPreviewMode::Vertical {
         IslandDockMode::LeftVertical
     } else {
-        selected_dock
+        IslandDockMode::TopFloating
     };
+    let preview_scale = ((canvas_size.0 / 460.0) * 100.0).round().clamp(80.0, 100.0) as u32;
     let mut island = NanoIslandState::new(NanoIslandConfig {
         shape_style: IslandShapeStyle::from_pref(cfg.shape_style),
         style_mode: IslandStyleMode::from_pref(cfg.style_mode),
         color_scheme: IslandColorScheme::from_pref(cfg.color_scheme),
         dock_mode,
-        horizontal_align: IslandAlign::from_pref(cfg.horizontal_align),
-        scale_percent: cfg.scale_percent.clamp(80, 140),
+        horizontal_align: IslandAlign::Center,
+        scale_percent: preview_scale,
         expand_trigger: IslandExpandTrigger::from_pref(cfg.expand_trigger),
         hover_expand_delay_ms: cfg.hover_expand_delay_ms.clamp(100, 800),
-        auto_hide: cfg.auto_hide,
+        auto_hide: false,
         auto_hide_delay_secs: cfg.auto_hide_delay_secs.clamp(2, 30),
         hide_in_fullscreen: cfg.hide_in_fullscreen,
         hide_when_maximized: cfg.hide_when_maximized,
@@ -597,55 +765,79 @@ pub(super) fn build_preview_island_state(s: &Gallery, canvas_size: (f32, f32)) -
     island.dark_mode = s.dark;
     island.reduce_transparency = s.reduced;
     island.canvas_size_dip = canvas_size;
-    island.media = Some(sample_media(s.locale));
+    island.media = Some(sample_media(s.locale, studio.preview_media_playing));
     island.network = Some(IslandNetworkActivity { down_kbps: 14_848.0, up_kbps: 2_355.0 });
     island.mounted_cards = sample_mounted_cards(s.locale, &cfg.mounted_plugins);
-    island.waveform_phase = 1.15;
+    island.waveform_phase = studio.preview_waveform_phase;
 
     let mut hub = demo_island_hub_snapshot(s.locale);
+    hub.shelf.active_tab = if studio.preview_subtabs.shelf_tab == 1 {
+        ShelfSubTab::Clipboard
+    } else {
+        ShelfSubTab::Shelf
+    };
+    hub.mail.filter = match studio.preview_subtabs.mail_filter {
+        1 => MailFilterMode::Unread,
+        2 => MailFilterMode::Trash,
+        _ => MailFilterMode::All,
+    };
     hub.mail.otp_only_notify = cfg.mail_otp_only_notify;
     hub.mail.sync_actions_to_server = cfg.mail_sync_to_server;
     if let Some(otp) = &mut hub.mail.active_otp {
         otp.auto_hide_remaining_secs = cfg.mail_otp_auto_hide_secs;
     }
+    hub.daily.active_subtab = studio.preview_subtabs.daily_tab.min(2);
     hub.daily.remind_before_mins = cfg.daily_remind_before_mins;
+    hub.ai.active_subtab = studio.preview_subtabs.ai_tab.min(1);
+    hub.perf.active_subtab = studio.preview_subtabs.perf_tab.min(2);
     hub.devices = demo_devices_snapshot(
         s.locale,
         cfg.im_show_preview,
         cfg.wireless_low_battery_threshold,
     );
+    hub.devices.active_subtab = studio.preview_subtabs.devices_tab.min(2);
     island.set_hub_snapshot(hub);
 
-    if let Some(page_id) = &s.island_studio.preview_page_id
-        && cfg.is_preview_page_enabled(page_id)
-    {
-        island.active_tab_widget_id = Some(page_id.clone());
+    let active_page = studio.active_preview_page_id();
+    // Ensure the explicitly previewed page renders even when temporarily toggled off in settings.
+    match active_page.as_str() {
+        ISLAND_PAGE_SHELF_CLIP => island.v2.enable_shelf_clip = true,
+        ISLAND_PAGE_MAIL => island.v2.enable_mail = true,
+        ISLAND_PAGE_DAILY => island.v2.enable_daily = true,
+        ISLAND_PAGE_AI => island.v2.enable_ai = true,
+        ISLAND_PAGE_PERFORMANCE => island.v2.enable_performance = true,
+        ISLAND_PAGE_DEVICES => island.v2.enable_devices = true,
+        _ => {}
     }
+    island.active_tab_widget_id = Some(active_page.clone());
 
-    match s.island_studio.preview_mode {
-        GalleryIslandPreviewMode::Expanded => {
-            island.phase = IslandPhase::Expanded;
-            island.expand_progress.snap(1.0);
-            island.show_lyrics_panel = cfg.show_media_lyrics;
-        }
+    match studio.preview_mode {
         GalleryIslandPreviewMode::LiquidBridge => {
+            island.phase = IslandPhase::Compact;
+            island.expand_progress.snap(0.0);
             let main_rect = island.current_capsule_rect_dip(canvas_size.0, canvas_size.1);
-            let gap = s.island_studio.bridge_gap_dip.clamp(0.0, 96.0);
+            let gap = studio.preview_bridge_spring.value().clamp(0.0, 96.0);
             let det_rect = compute_detached_preview_rect(dock_mode, main_rect, canvas_size, gap);
-            let target_id = island
-                .mounted_cards
-                .first()
-                .map_or_else(|| "focus_pomodoro".to_owned(), |c| c.widget_id.clone());
-            island.begin_detach_drag(target_id, det_rect);
+            island.begin_detach_drag(active_page, det_rect);
             if gap > ISLAND_BRIDGE_ACTIVATE_GAP_DIP {
                 island.phase = IslandPhase::DraggingDetach;
             }
             island.update_bridge_proximity(det_rect, gap);
             island.bridge_opacity.snap(1.0);
         }
-        GalleryIslandPreviewMode::Compact | GalleryIslandPreviewMode::Vertical => {
-            island.phase = IslandPhase::Compact;
-            island.expand_progress.snap(0.0);
+        GalleryIslandPreviewMode::Expanded
+        | GalleryIslandPreviewMode::Compact
+        | GalleryIslandPreviewMode::Vertical => {
+            let expand_t = studio.preview_expand_spring.value().clamp(0.0, 1.0);
+            island.expand_progress.snap(expand_t);
+            island.phase = if expand_t > 0.35
+                || studio.preview_mode == GalleryIslandPreviewMode::Expanded
+            {
+                IslandPhase::Expanded
+            } else {
+                IslandPhase::Compact
+            };
+            island.show_lyrics_panel = cfg.show_media_lyrics;
         }
     }
     island

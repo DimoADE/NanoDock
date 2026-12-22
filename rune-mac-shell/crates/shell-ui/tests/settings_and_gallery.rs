@@ -1101,9 +1101,9 @@ fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
     );
     rt.frame(0.0);
 
-    // Click sidebar item to open NanoIsland categorized visual component library.
+    // Click sidebar item to open NanoIsland categorized visual component library (1:1 with the 7 real pages).
     assert!(rt.find("gallery-island").is_some());
-    for slug in ["basic", "messages", "schedule", "ai", "utility", "control", "mail"] {
+    for slug in ["media", "daily", "shelf-clip", "mail", "ai", "performance", "devices"] {
         assert!(
             rt.find(&format!("gallery-island-cat-{slug}")).is_some(),
             "missing NanoIsland sidebar category {slug}"
@@ -1212,4 +1212,127 @@ fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
             .any(|ev| matches!(ev, Change::Command(Label::IslandResetDetached))),
         "{captured:?}"
     );
+}
+
+#[test]
+fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
+    use shell_ui::island::{
+        ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MEDIA, ISLAND_PAGE_SHELF_CLIP,
+    };
+    use shell_ui::popover::gallery_island::{
+        GalleryIslandAction, GalleryIslandPreviewMode, GalleryIslandState,
+    };
+
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&actions);
+    let mut state = Gallery {
+        locale: UiLocale::ZhCn,
+        dark: true,
+        island_studio: GalleryIslandState {
+            on_action: Some(Arc::new(move |act| log.lock().unwrap().push(act))),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    state.select_island();
+
+    let mut rt = Runtime::new(
+        state,
+        gallery_window::view,
+        gallery_window::SIZE,
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Defaults to Expanded mode showing the real NanoIsland card & page flip bar.
+    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
+    assert!(rt.find("island-right-live-capsule").is_some());
+    assert!(rt.find("island-preview-mode-segment").is_some());
+    assert!(rt.find("island-preview-page-strip").is_some());
+    assert!(rt.find("island-expanded-header").is_some());
+
+    // Clicking the preview stage toggles Compact <-> Expanded immediately even without poll.
+    click(&mut rt, "island-preview-stage-toggle");
+    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
+    assert!(rt.find("island-preview-compact-hint").is_some());
+    click(&mut rt, "island-preview-stage-toggle");
+    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
+
+    // Real page flipping via next button and page pills.
+    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MEDIA);
+    click(&mut rt, "island-preview-page-next");
+    assert_ne!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MEDIA);
+    click(&mut rt, "island-preview-page-pill-devices");
+    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_DEVICES);
+    assert!(rt.find("island-page-devices-im").is_some());
+
+    // Interactive subtab switch inside preview (Wireless -> Messages -> Privacy).
+    click(&mut rt, "island-preview-subtab-1");
+    assert_eq!(rt.state.island_studio.preview_subtabs.devices_tab, 1);
+    assert!(rt.find("island-im-list").is_some());
+    click(&mut rt, "island-preview-subtab-2");
+    assert_eq!(rt.state.island_studio.preview_subtabs.devices_tab, 2);
+    assert!(rt.find("island-privacy-tab").is_some());
+
+    // Jumping to Shelf & Clipboard and switching subtab to Clipboard.
+    click(&mut rt, "island-preview-page-pill-shelf-clip");
+    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_SHELF_CLIP);
+    click(&mut rt, "island-preview-subtab-1");
+    assert_eq!(rt.state.island_studio.preview_subtabs.shelf_tab, 1);
+    assert!(rt.find("island-clip-list").is_some());
+
+    // Reordering a visible page in the 7-page organizer updates settings.page_order and emits Update.
+    let before_idx = rt
+        .state
+        .island_studio
+        .settings
+        .page_order
+        .iter()
+        .position(|p| p == ISLAND_PAGE_DAILY)
+        .unwrap();
+    assert_eq!(before_idx, 1);
+    click(&mut rt, "island-page-order-up-daily");
+    let after_idx = rt
+        .state
+        .island_studio
+        .settings
+        .page_order
+        .iter()
+        .position(|p| p == ISLAND_PAGE_DAILY)
+        .unwrap();
+    assert_eq!(after_idx, 0);
+    assert!(
+        actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| matches!(a, GalleryIslandAction::Update(s) if s.page_order[0] == ISLAND_PAGE_DAILY))
+    );
+
+    // Verify gallery_poll steps spring animations smoothly and settles to strict 0-FPS idle.
+    let mut tx = rune::Tx::default();
+    rt.state.island_studio.preview_poll_seen = true;
+    rt.state.island_studio.select_preview_page(ISLAND_PAGE_DEVICES, Some(0));
+    rt.state.island_studio.toggle_preview_expand(); // starts collapse spring
+    assert!(rt.state.island_studio.preview_expand_spring.is_animating());
+    assert!(gallery_window::gallery_poll(&mut rt.state, 1.0, &mut tx));
+    let mut t = 1.0;
+    for _ in 0..120 {
+        t += 1.0 / 60.0;
+        let _ = gallery_window::gallery_poll(&mut rt.state, t, &mut tx);
+        if !rt.state.island_studio.preview_expand_spring.is_animating() {
+            break;
+        }
+    }
+    assert!(!rt.state.island_studio.preview_expand_spring.is_animating());
+    // Settled on non-media page -> strict 0-FPS idle.
+    assert!(!gallery_window::gallery_poll(&mut rt.state, t + 0.05, &mut tx));
+    assert!(rt.state.island_studio.preview_last_poll_now.is_none());
+
+    // Leaving NanoIsland tab -> strict 0-FPS idle even if Media waveform is playing.
+    rt.state.island_studio.select_preview_page(ISLAND_PAGE_MEDIA, None);
+    rt.state.island_studio.preview_media_playing = true;
+    assert!(gallery_window::gallery_poll(&mut rt.state, t + 0.10, &mut tx));
+    rt.state.select(false, None);
+    assert!(!gallery_window::gallery_poll(&mut rt.state, t + 0.15, &mut tx));
 }

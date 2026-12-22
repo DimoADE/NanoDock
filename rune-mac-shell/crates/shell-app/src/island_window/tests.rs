@@ -12,7 +12,8 @@ use shell_island_core::{
 };
 use shell_ui::UiLocale;
 use shell_ui::island::{
-    IslandPhase, IslandStyleMode, NanoIslandState, nano_island_view,
+    ISLAND_DETACHED_SHADOW_PAD_DIP, ISLAND_MAIN_CANVAS_PAD_DIP, IslandPhase, IslandStyleMode,
+    NanoIslandState, nano_island_view,
 };
 use shell_win32::{
     DetachedIslandSlot, DisplayDescriptor, MonitorMetrics, MonitorTopology, NanoIslandPreferences,
@@ -21,6 +22,7 @@ use shell_win32::{
 use crate::cli::ShellCliArgs;
 use crate::startup::resolve_launch_config;
 
+use super::bridge::BridgeSession;
 use super::config::{
     apply_compact_oled_shift_px, is_quns_fullscreen_or_presentation, island_backdrop_style,
     prefs_to_v2_config, should_enable_island_backdrop, should_suppress_island_for_ecology,
@@ -30,7 +32,7 @@ use super::data_bridge::{
     format_volume_hud_payload, media_snapshot_to_island_activity,
     should_suppress_legacy_volume_hud,
 };
-use super::detached_pool::clamp_detached_slots_for_topology;
+use super::detached_pool::{card_rect_to_window_rect_px, clamp_detached_slots_for_topology};
 use super::ecosystem_bridge::is_protected_dev_port_pid;
 use super::live_activity::LiveActivityBus;
 use super::module_hub::IslandModuleHub;
@@ -140,46 +142,73 @@ fn bridge_hysteresis_vram_contraction_and_cross_monitor_safety() {
     ctrl.set_test_prefs(prefs);
     ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
 
-    let main_rect = RectPx::new(840, 10, 1080, 44);
-    ctrl.set_test_compact_rect(main_rect);
+    let (fixed_rect, _, _) = ctrl.compute_main_rect_px(&rt, IslandPhase::Compact);
+    ctrl.reposition_main_window(&rt, true);
+    let main_capsule = ctrl
+        .main_capsule_screen_rect_px(IslandPhase::Compact)
+        .expect("compact capsule screen rect");
+    let center_x = (main_capsule.left + main_capsule.right) / 2;
     let det_size = (180, 72);
+    let half_h = det_size.1 / 2;
 
-    // 1. Far away (120 DIP below main): bridge stays inactive, window stays tight compact size.
-    let far = ctrl.begin_or_update_detached_drag("focus_pomodoro", (960, 200), det_size, &rt);
+    // 1. Far away (120 DIP below actual compact capsule): bridge stays inactive, fixed canvas kept.
+    let far = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (center_x, main_capsule.bottom + 120 + half_h),
+        det_size,
+        &rt,
+    );
     assert!(!far.bridging);
     assert!(far.same_monitor);
     assert!(far.gap_dip > 80.0);
-    assert_eq!(far.canvas_rect_px, main_rect);
+    assert_eq!(far.canvas_rect_px, fixed_rect);
 
-    // 2. Approach within <= 64 DIP (e.g. 40 DIP gap): bridge activates and expands canvas tightly.
-    // main.bottom = 44; detached top = cy - 36 -> for 40 DIP gap, top = 84 => cy = 120.
-    let near = ctrl.begin_or_update_detached_drag("focus_pomodoro", (960, 120), det_size, &rt);
+    // 2. Approach within <= 64 DIP (40 DIP gap): bridge activates and builds union canvas.
+    let near = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (center_x, main_capsule.bottom + 40 + half_h),
+        det_size,
+        &rt,
+    );
     assert!(near.bridging);
     assert!(near.gap_dip <= 64.0);
-    assert!(near.canvas_rect_px.height() > main_rect.height());
+    assert!(near.canvas_rect_px.height() > main_capsule.height());
     assert!(ctrl.bridge_session().is_some_and(|s| s.bridging));
 
-    // 3. Hysteresis band (between 64 DIP and 80 DIP, e.g. 72 DIP gap => top=116 => cy=152):
-    // bridge MUST stay active!
-    let hyst = ctrl.begin_or_update_detached_drag("focus_pomodoro", (960, 152), det_size, &rt);
+    // 3. Hysteresis band (between 64 DIP and 80 DIP, 72 DIP gap): bridge MUST stay active!
+    let hyst = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (center_x, main_capsule.bottom + 72 + half_h),
+        det_size,
+        &rt,
+    );
     assert!(hyst.bridging, "bridge must remain active in 64..=80 DIP hysteresis band");
     assert!(hyst.gap_dip > 64.0 && hyst.gap_dip <= 80.0);
 
-    // 4. Pull beyond 80 DIP (e.g. 96 DIP gap => top=140 => cy=176): bridge releases and main window
-    // IMMEDIATELY contracts back to tight compact bounds (freeing bridge canvas VRAM!).
-    let released = ctrl.begin_or_update_detached_drag("focus_pomodoro", (960, 176), det_size, &rt);
+    // 4. Pull beyond 80 DIP (96 DIP gap): bridge releases and restores fixed main canvas bounds.
+    let released = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (center_x, main_capsule.bottom + 96 + half_h),
+        det_size,
+        &rt,
+    );
     assert!(!released.bridging);
-    assert_eq!(released.canvas_rect_px, main_rect);
-    assert_eq!(ctrl.last_window_rect_px(), Some(main_rect));
+    assert_eq!(released.canvas_rect_px, fixed_rect);
+    assert_eq!(ctrl.last_window_rect_px(), Some(fixed_rect));
 
     // 5. Cross-monitor mixed-DPI safety: cursor on secondary monitor (x = -400) never bridges.
     let other_mon = ctrl.begin_or_update_detached_drag("focus_pomodoro", (-400, 60), det_size, &rt);
     assert!(!other_mon.same_monitor);
     assert!(!other_mon.bridging);
-    assert_eq!(other_mon.canvas_rect_px, main_rect);
+    assert_eq!(other_mon.canvas_rect_px, fixed_rect);
 
     // 6. Finish drag while bridging merges cleanly and clears bridge session.
-    let _ = ctrl.begin_or_update_detached_drag("focus_pomodoro", (960, 110), det_size, &rt);
+    let _ = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (center_x, main_capsule.bottom + 30 + half_h),
+        det_size,
+        &rt,
+    );
     assert!(ctrl.finish_detached_drag("focus_pomodoro", &rt));
     assert!(ctrl.bridge_session().is_none());
 }
@@ -236,7 +265,7 @@ fn detached_slots_clamp_cleanly_when_secondary_monitor_disconnects() {
 
 #[test]
 fn all_thirty_headless_island_scenes_build_and_resolve_sizes() {
-    assert_eq!(ISLAND_SCENES.len(), 33);
+    assert_eq!(ISLAND_SCENES.len(), 36);
     for &(name, apply) in ISLAND_SCENES {
         let mut st = NanoIslandState::default();
         apply(&mut st);
@@ -516,50 +545,46 @@ fn main_island_drag_follows_cursor_snaps_all_four_edges_and_auto_verticals() {
 }
 
 #[test]
-fn shrinking_phase_defers_hwnd_contraction_until_spring_settles() {
+fn fixed_main_canvas_stays_identical_across_hidden_compact_and_expanded() {
     let rt = build_test_runtime();
     let mut ctrl = NanoIslandController::new(true);
     ctrl.set_test_prefs(NanoIslandPreferences {
         enabled: true,
         auto_hide: true,
+        dock_mode: 0,
         ..Default::default()
     });
     ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
 
-    // Grow Compact -> Expanded: HWND expands immediately so expand spring never clips.
-    ctrl.on_phase_changed(IslandPhase::Expanded, &rt);
-    let expanded_rect = ctrl.last_window_rect_px().expect("expanded bounds");
-    assert!(expanded_rect.height() > 150);
+    let (hidden_rect, _, _) = ctrl.compute_main_rect_px(&rt, IslandPhase::HiddenEdge);
+    let (compact_rect, _, _) = ctrl.compute_main_rect_px(&rt, IslandPhase::Compact);
+    let (expanded_rect, _, _) = ctrl.compute_main_rect_px(&rt, IslandPhase::Expanded);
 
-    // Shrink Expanded -> Compact: HWND stays expanded while `animating_bounds == true`.
-    ctrl.on_phase_changed(IslandPhase::Compact, &rt);
     assert_eq!(
-        ctrl.last_window_rect_px(),
-        Some(expanded_rect),
-        "collapse must NOT clip HWND while expand spring is still animating"
+        hidden_rect, compact_rect,
+        "HiddenEdge must keep the fixed main canvas instead of shrinking to a 72x6 HWND"
+    );
+    assert_eq!(
+        compact_rect, expanded_rect,
+        "Compact and Expanded must share the exact same fixed main canvas bounds"
+    );
+    assert_eq!(
+        (compact_rect.left + compact_rect.right) / 2,
+        960,
+        "fixed main canvas must stay centered on the physical monitor center"
+    );
+    assert!(
+        compact_rect.width() >= 356 + (ISLAND_MAIN_CANVAS_PAD_DIP as i32) * 2,
+        "fixed main canvas must include generous shadow/ear padding on both sides"
     );
 
-    let mid_snap = super::controller::IslandFrameSnapshot {
-        style_mode: IslandStyleMode::LiquidGlass,
-        reduce_transparency: false,
-        phase: IslandPhase::Compact,
-        capsule_rect_dip: [16.0, 16.0, 320.0, 120.0],
-        capsule_radius_dip: 20.0,
-        detached_rect_dip: None,
-        alert_rect_dip: None,
-        animating_bounds: true,
-    };
-    ctrl.sync_frame_backdrop(&mid_snap, &rt);
+    // Phase transitions across Expanded -> Compact -> HiddenEdge never resize the HWND.
+    ctrl.on_phase_changed(IslandPhase::Expanded, &rt);
     assert_eq!(ctrl.last_window_rect_px(), Some(expanded_rect));
-
-    // Once spring settles (`animating_bounds == false`), HWND contracts tightly to Compact bounds.
-    let settled_snap = super::controller::IslandFrameSnapshot {
-        animating_bounds: false,
-        ..mid_snap
-    };
-    ctrl.sync_frame_backdrop(&settled_snap, &rt);
-    let compact_rect = ctrl.last_window_rect_px().expect("compact bounds");
-    assert!(compact_rect.height() < expanded_rect.height());
+    ctrl.on_phase_changed(IslandPhase::Compact, &rt);
+    assert_eq!(ctrl.last_window_rect_px(), Some(expanded_rect));
+    ctrl.on_phase_changed(IslandPhase::HiddenEdge, &rt);
+    assert_eq!(ctrl.last_window_rect_px(), Some(expanded_rect));
 }
 
 #[test]
@@ -676,13 +701,22 @@ fn abort_active_bridge_and_drag_clears_sessions_and_restores_compact_phase() {
         ..Default::default()
     });
     ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
-    ctrl.set_test_compact_rect(RectPx::new(840, 10, 1080, 44));
+    ctrl.reposition_main_window(&rt, true);
+    let main_cap = ctrl
+        .main_capsule_screen_rect_px(IslandPhase::Compact)
+        .expect("compact capsule screen rect");
+    let cx = (main_cap.left + main_cap.right) / 2;
 
-    let outcome = ctrl.begin_or_update_detached_drag("focus_pomodoro", (960, 110), (180, 72), &rt);
+    let outcome = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (cx, main_cap.bottom + 30 + 36),
+        (180, 72),
+        &rt,
+    );
     assert!(outcome.bridging);
     assert!(ctrl.bridge_session().is_some());
 
-    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Down, (960, 24), &rt);
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Down, (cx, 24), &rt);
     assert!(ctrl.main_drag_active());
 
     ctrl.abort_active_bridge_and_drag(&rt);
@@ -731,6 +765,8 @@ fn alert_rect_dip_is_included_in_hit_rects_and_backdrop_regions() {
         style_mode: IslandStyleMode::LiquidGlass,
         reduce_transparency: false,
         phase: IslandPhase::Compact,
+        edge_notch_active: false,
+        has_bridge_drag: false,
         capsule_rect_dip: [80.0, 16.0, 260.0, 40.0],
         capsule_radius_dip: 20.0,
         detached_rect_dip: None,
@@ -756,10 +792,6 @@ fn edge_notch_enforces_ear_padding_and_reports_actually_flush() {
         compute_surface_pad_dip(1, IslandDockEdge::TopMenubarFusion, IslandPhase::Compact)
             >= EDGE_NOTCH_MIN_PAD_DIP
     );
-    assert_eq!(
-        compute_surface_pad_dip(0, IslandDockEdge::TopMenubarFusion, IslandPhase::Compact),
-        8.0
-    );
 
     let rt = build_test_runtime();
     let mut ctrl = NanoIslandController::new(true);
@@ -774,8 +806,12 @@ fn edge_notch_enforces_ear_padding_and_reports_actually_flush() {
     });
     let (notch_rect, _, flush_top) = ctrl.compute_main_rect_px(&rt, IslandPhase::Compact);
     assert!(flush_top, "TopMenubarFusion EdgeNotch must be flush to monitor top");
+    assert!(
+        notch_rect.width() >= 220 + (ISLAND_MAIN_CANVAS_PAD_DIP as i32) * 2,
+        "EdgeNotch surface must include generous concave ear & shadow padding on both sides"
+    );
 
-    // TopFloating + EdgeNotch sits beneath the active MenuBar (menubar_h > 0) -> actually_flush == false.
+    // TopFloating + EdgeNotch sits flush beneath the active MenuBar -> actually_flush == true.
     ctrl.set_test_prefs(NanoIslandPreferences {
         enabled: true,
         shape_style: 1,
@@ -783,12 +819,194 @@ fn edge_notch_enforces_ear_padding_and_reports_actually_flush() {
         ..Default::default()
     });
     let (floating_rect, _, flush_floating) = ctrl.compute_main_rect_px(&rt, IslandPhase::Compact);
-    assert!(
-        !flush_floating,
-        "TopFloating beneath MenuBar must report actually_flush == false (rect={floating_rect:?})"
+    let menubar_h = rt.current_layout().menubar_size_px.1 as i32;
+    assert_eq!(
+        floating_rect.top, menubar_h,
+        "TopFloating EdgeNotch must anchor directly beneath the active MenuBar"
     );
     assert!(
-        notch_rect.width() >= 220 + (EDGE_NOTCH_MIN_PAD_DIP as i32) * 2,
-        "EdgeNotch surface must include >= 18 DIP concave ear padding on both sides"
+        flush_floating,
+        "TopFloating EdgeNotch beneath MenuBar must preserve actually_flush == true (rect={floating_rect:?})"
     );
+}
+
+#[test]
+fn asymmetric_menubar_gap_never_shifts_physical_monitor_center() {
+    use shell_compositor::island_surface::{
+        IslandDockEdge, IslandHorizontalAlign, IslandPlacementInput, compute_island_window_rect_px,
+        compute_symmetric_safe_width_px,
+    };
+
+    let mon = RectPx::new(0, 0, 1920, 1080);
+    // Heavily asymmetric safe gap: 660 px available left of center (960), 220 px right of center.
+    let asym_gap = Some([300, 1180]);
+    assert_eq!(compute_symmetric_safe_width_px(mon, asym_gap), Some(440));
+
+    let rect = compute_island_window_rect_px(&IslandPlacementInput {
+        monitor_bounds_px: mon,
+        work_area_px: mon,
+        menubar_height_px: 28,
+        menubar_safe_center_gap_px: asym_gap,
+        dock_edge: None,
+        dock_rect_px: None,
+        surface_size_px: (532, 378),
+        island_edge: IslandDockEdge::TopMenubarFusion,
+        align: IslandHorizontalAlign::Center,
+        scale_factor: 1.0,
+        flush_to_edge: true,
+    });
+    assert_eq!(
+        (rect.left + rect.right) / 2,
+        960,
+        "asymmetric MenuBar gap must never shift the island off physical monitor center (rect={rect:?})"
+    );
+}
+
+#[test]
+fn card_rect_to_window_rect_px_adds_24_dip_shadow_margin() {
+    let card = RectPx::new(400, 200, 596, 282);
+    let pad_1x = ISLAND_DETACHED_SHADOW_PAD_DIP.round() as i32;
+    assert_eq!(pad_1x, 24);
+
+    let win_1x = card_rect_to_window_rect_px(card, 1.0);
+    assert_eq!(
+        win_1x,
+        RectPx::new(
+            card.left - 24,
+            card.top - 24,
+            card.right + 24,
+            card.bottom + 24,
+        )
+    );
+    assert_eq!(win_1x.width(), card.width() + 48);
+    assert_eq!(win_1x.height(), card.height() + 48);
+
+    let win_15x = card_rect_to_window_rect_px(card, 1.5);
+    assert_eq!(
+        win_15x,
+        RectPx::new(
+            card.left - 36,
+            card.top - 36,
+            card.right + 36,
+            card.bottom + 36,
+        )
+    );
+
+    let win_2x = card_rect_to_window_rect_px(card, 2.0);
+    assert_eq!(
+        win_2x,
+        RectPx::new(
+            card.left - 48,
+            card.top - 48,
+            card.right + 48,
+            card.bottom + 48,
+        )
+    );
+}
+
+#[test]
+fn on_detached_first_frame_ready_clears_awaiting_handoff_cleanly() {
+    let rt = build_test_runtime();
+    let mut ctrl = NanoIslandController::new(true);
+    let app = rune::App::new(rune::AppSpec::new(
+        "test-island-handoff",
+        (532.0, 378.0),
+        NanoIslandState::default,
+        |_, _| rune::el(),
+    ));
+    ctrl.bind_handle(app.handle());
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        enable_liquid_bridge: true,
+        ..Default::default()
+    });
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+    let (expected_fixed, _, _) = ctrl.compute_main_rect_px(&rt, IslandPhase::Compact);
+
+    ctrl.phase = IslandPhase::DraggingDetach;
+    ctrl.bridge_session = Some(BridgeSession {
+        widget_id: "focus_pomodoro".to_owned(),
+        bridging: false,
+        last_detached_rect_px: RectPx::new(862, 146, 1058, 228),
+        canvas_rect_px: Some(RectPx::new(804, 0, 1116, 264)),
+        animated_handoff: true,
+        awaiting_detached_ready: true,
+        main_capsule_px: RectPx::new(840, 4, 1080, 38),
+    });
+
+    // Unrelated widget ID must not clear the pending handoff session.
+    ctrl.on_detached_first_frame_ready("weather_air", &rt);
+    assert!(
+        ctrl.bridge_session()
+            .is_some_and(|s| s.awaiting_detached_ready)
+    );
+
+    // Matching widget ID completes handoff, clears bridge session, and restores fixed canvas.
+    ctrl.on_detached_first_frame_ready("focus_pomodoro", &rt);
+    assert!(ctrl.bridge_session().is_none());
+    assert_eq!(ctrl.phase, IslandPhase::Compact);
+    assert_eq!(ctrl.last_window_rect_px(), Some(expected_fixed));
+}
+
+#[test]
+fn detached_drag_measures_gap_from_main_capsule_and_updates_slot() {
+    let rt = build_test_runtime();
+    let ctrl_arc = std::sync::Arc::new(std::sync::Mutex::new(NanoIslandController::new(true)));
+    let weak = std::sync::Arc::downgrade(&ctrl_arc);
+    let mut ctrl = ctrl_arc.lock().expect("test controller lock");
+    let mut prefs = NanoIslandPreferences {
+        enabled: true,
+        enable_liquid_bridge: true,
+        ..Default::default()
+    };
+    prefs.detached_plugins.push(DetachedIslandSlot {
+        widget_id: "weather_air".to_owned(),
+        monitor_id: "PRIMARY".to_owned(),
+        x_dip: 320,
+        y_dip: 280,
+        scale_percent: 100,
+        pinned: false,
+    });
+    ctrl.set_test_prefs(prefs);
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+    ctrl.reposition_main_window(&rt, true);
+    ctrl.reconcile_detached_pool(&rt, &weak);
+
+    let fixed_rect = ctrl.last_window_rect_px().expect("fixed main canvas");
+    let main_cap = ctrl
+        .main_capsule_screen_rect_px(IslandPhase::Compact)
+        .expect("actual compact capsule rect");
+    assert!(
+        fixed_rect.bottom > main_cap.bottom + 100,
+        "fixed transparent canvas ({fixed_rect:?}) must extend well below compact capsule ({main_cap:?})"
+    );
+
+    // Position detached card 110 DIP below the visible compact capsule (still vertically overlapping
+    // the transparent fixed canvas): gap must be measured from `main_cap`, NOT `fixed_rect`.
+    let det_w = 196;
+    let det_h = 82;
+    let cx = (main_cap.left + main_cap.right) / 2;
+    let target_top = main_cap.bottom + 110;
+    let cy = target_top + det_h / 2;
+
+    let out = ctrl.begin_or_update_detached_drag("weather_air", (cx, cy), (det_w, det_h), &rt);
+    assert!(
+        !out.bridging,
+        "detached card 110 DIP below compact capsule must NOT falsely bridge against fixed canvas"
+    );
+    assert!(
+        (out.gap_dip - 110.0).abs() <= 1.5,
+        "expected gap ~110 DIP from actual main capsule, got {}",
+        out.gap_dip
+    );
+
+    assert!(!ctrl.finish_detached_drag("weather_air", &rt));
+    let updated = ctrl
+        .prefs
+        .detached_plugins
+        .iter()
+        .find(|s| s.widget_id == "weather_air")
+        .expect("detached slot persisted");
+    assert_eq!(updated.x_dip, cx - det_w / 2);
+    assert_eq!(updated.y_dip, target_top);
 }

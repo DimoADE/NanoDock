@@ -6,8 +6,8 @@ use shell_island_core::IslandAlertKind;
 use super::model::{
     ISLAND_COMPACT_H_DIP, ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP,
     ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP,
-    ISLAND_EXPANDED_W_DIP, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP, IslandAlign,
-    IslandDockMode, IslandPhase,
+    ISLAND_EXPANDED_W_DIP, ISLAND_MAIN_CANVAS_PAD_DIP, ISLAND_VERTICAL_H_DIP,
+    ISLAND_VERTICAL_W_DIP, IslandAlign, IslandDockMode, IslandPhase,
 };
 use super::overlays::should_render_compact_banner;
 use super::state::NanoIslandState;
@@ -20,6 +20,9 @@ const ISLAND_V2_EXPANDED_MIN_H_DIP: f32 = 232.0;
 const ISLAND_LEGACY_EXPANDED_MIN_W_DIP: f32 = 312.0;
 const ISLAND_LEGACY_EXPANDED_MIN_H_DIP: f32 = 180.0;
 const ISLAND_ALERT_GAP_DIP: f32 = 6.0;
+const ISLAND_ALERT_HORIZONTAL_HEADROOM_DIP: f32 = 74.0;
+const ISLAND_ALERT_VERTICAL_HEADROOM_DIP: f32 = 220.0;
+const ISLAND_ALERT_MIN_CANVAS_W_DIP: f32 = 284.0;
 
 impl NanoIslandState {
     /// Returns `true` when NanoIsland should render with flush `EdgeNotch` geometry & concave ears.
@@ -77,12 +80,36 @@ impl NanoIslandState {
         }
     }
 
+    /// Computes a fixed, generous transparent canvas `(width, height)` in DIP that accommodates
+    /// `HiddenEdge`, `Compact`, compact alert banners, and `Expanded` cards without resizing the
+    /// HWND during transitions, while preserving [`ISLAND_MAIN_CANVAS_PAD_DIP`] on every free side
+    /// (`0.0` on the flush screen edge in `EdgeNotch` mode).
+    pub fn fixed_canvas_size_dip(&self) -> (f32, f32) {
+        let (cw_c, ch_c) = self.compact_size_dip();
+        let (ew, eh) = self.expanded_size_dip();
+        let pad = ISLAND_MAIN_CANVAS_PAD_DIP;
+        let notch = self.is_effective_edge_notch();
+
+        if self.config.dock_mode.is_vertical() {
+            let body_w = ew.max(cw_c + ISLAND_ALERT_VERTICAL_HEADROOM_DIP);
+            let body_h = eh.max(ch_c);
+            let pad_w = if notch { pad } else { pad * 2.0 };
+            (body_w + pad_w, body_h + pad * 2.0)
+        } else {
+            let body_w = ew.max(cw_c).max(ISLAND_ALERT_MIN_CANVAS_W_DIP);
+            let body_h = eh.max(ch_c + ISLAND_ALERT_HORIZONTAL_HEADROOM_DIP);
+            let pad_h = if notch { pad } else { pad * 2.0 };
+            (body_w + pad * 2.0, body_h + pad_h)
+        }
+    }
+
     /// Computes the current capsule/card `[x, y, w, h]` inside `(canvas_w, canvas_h)` DIPs.
     ///
     /// Continuously interpolates size and edge insets across `edge_reveal` (`HiddenEdge <-> Compact`)
-    /// and `expand_progress` (`Compact <-> Expanded`), clamps strictly inside narrow `6 DIP`
-    /// auto-hide probe windows on every edge, and honors `bridge_drag.main_rect_dip` anchoring
-    /// during Liquid Bridge canvas expansion.
+    /// and `expand_progress` (`Compact <-> Expanded`), keeps a rock-solid anchor across
+    /// `HiddenEdge -> Compact -> Expanded` inside the fixed generous canvas, degrades cleanly on
+    /// narrow `6 DIP` probe canvases, and honors `bridge_drag.main_rect_dip` anchoring during
+    /// Liquid Bridge canvas expansion.
     pub fn current_capsule_rect_dip(&self, canvas_w: f32, canvas_h: f32) -> [f32; 4] {
         if matches!(
             self.phase,
@@ -108,6 +135,9 @@ impl NanoIslandState {
         let t = self.expand_progress.value().clamp(0.0, 1.0);
         let (w, h) = (lerp(base_w, exp_w, t).min(cw), lerp(base_h, exp_h, t).min(ch));
 
+        let pad_in = ISLAND_MAIN_CANVAS_PAD_DIP
+            .min(((cw - w) * 0.5).max(0.0));
+
         if self.is_effective_edge_notch() {
             let x = match self.config.dock_mode {
                 IslandDockMode::LeftVertical => 0.0,
@@ -116,8 +146,8 @@ impl NanoIslandState {
                 | IslandDockMode::TopFloating
                 | IslandDockMode::BottomEdge => match self.config.horizontal_align {
                     IslandAlign::Center => ((cw - w) * 0.5).max(0.0),
-                    IslandAlign::Left => lerp(0.0, 18.0, reveal).min((cw - w).max(0.0)),
-                    IslandAlign::Right => (cw - w - lerp(0.0, 18.0, reveal)).max(0.0),
+                    IslandAlign::Left => pad_in,
+                    IslandAlign::Right => (cw - w - pad_in).max(0.0),
                 },
             };
             let y = match self.config.dock_mode {
@@ -130,24 +160,28 @@ impl NanoIslandState {
             return [x, y, w, h];
         }
 
-        let inset_h = lerp(0.5, ISLAND_EDGE_INSET_DIP, reveal);
+        let inset_edge = lerp(1.0, ISLAND_EDGE_INSET_DIP, reveal);
         let x = match self.config.dock_mode {
-            IslandDockMode::LeftVertical => inset_h.min((cw - w).max(0.0)),
-            IslandDockMode::RightVertical => (cw - w - inset_h.min((cw - w).max(0.0))).max(0.0),
+            IslandDockMode::LeftVertical => inset_edge.min((cw - w).max(0.0)),
+            IslandDockMode::RightVertical => {
+                (cw - w - inset_edge.min((cw - w).max(0.0))).max(0.0)
+            }
             IslandDockMode::TopMenubarFusion
             | IslandDockMode::TopFloating
             | IslandDockMode::BottomEdge => match self.config.horizontal_align {
                 IslandAlign::Center => ((cw - w) * 0.5).max(0.0),
-                IslandAlign::Left => inset_h.min((cw - w).max(0.0)),
-                IslandAlign::Right => (cw - w - inset_h.min((cw - w).max(0.0))).max(0.0),
+                IslandAlign::Left => pad_in,
+                IslandAlign::Right => (cw - w - pad_in).max(0.0),
             },
         };
         let y = match self.config.dock_mode {
             IslandDockMode::TopMenubarFusion => {
                 lerp(0.5, 4.0, reveal).min((ch - h).max(0.0))
             }
-            IslandDockMode::TopFloating => inset_h.min((ch - h).max(0.0)),
-            IslandDockMode::BottomEdge => (ch - h - inset_h.min((ch - h).max(0.0))).max(0.0),
+            IslandDockMode::TopFloating => inset_edge.min((ch - h).max(0.0)),
+            IslandDockMode::BottomEdge => {
+                (ch - h - inset_edge.min((ch - h).max(0.0))).max(0.0)
+            }
             IslandDockMode::LeftVertical | IslandDockMode::RightVertical => {
                 ((ch - h) * 0.5).max(0.0)
             }

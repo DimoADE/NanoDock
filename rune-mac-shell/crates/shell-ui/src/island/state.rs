@@ -32,11 +32,15 @@ pub struct NanoIslandState {
     pub dark_mode: bool,
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
+    /// Glass/Frosted surface blur percentage (default `100`), shared identically with detached windows.
+    pub blur_percent: u32,
     pub phase: IslandPhase,
     pub expand_progress: Spring1D,
     pub edge_reveal: Spring1D,
     pub bridge_opacity: Spring1D,
     pub hover_timer_secs: Option<f32>,
+    /// Daozai-aligned debounce timer before collapsing an unpinned expanded card on pointer exit.
+    pub leave_delay_secs: Option<f32>,
     pub auto_hide_timer_secs: Option<f32>,
     pub wake_banner_timer_secs: Option<f32>,
     pub expand_grace_secs: f32,
@@ -85,6 +89,7 @@ impl NanoIslandState {
             dark_mode: true,
             reduce_transparency: false,
             reduce_motion: false,
+            blur_percent: 100,
             phase: IslandPhase::Compact,
             expand_progress: Spring1D::from_apple(
                 0.0,
@@ -94,6 +99,7 @@ impl NanoIslandState {
             edge_reveal: Spring1D::critically_damped(1.0, ISLAND_COLLAPSE_RESPONSE_S),
             bridge_opacity: Spring1D::critically_damped(0.0, ISLAND_BRIDGE_RESPONSE_S),
             hover_timer_secs: None,
+            leave_delay_secs: None,
             auto_hide_timer_secs,
             wake_banner_timer_secs: None,
             expand_grace_secs: 0.0,
@@ -164,6 +170,7 @@ impl NanoIslandState {
                 "basic.pomodoro",
                 "basic.alarm",
                 "basic.calendar",
+                "daily.health",
                 "sched.calendar",
                 "sched.todos",
                 "sched.feishu",
@@ -180,7 +187,12 @@ impl NanoIslandState {
                 "ai.dimo",
                 ISLAND_PAGE_AI,
             ],
-            ISLAND_PAGE_PERFORMANCE => &["util.hardware", ISLAND_PAGE_PERFORMANCE],
+            ISLAND_PAGE_PERFORMANCE => &[
+                "util.hardware",
+                "perf.ports",
+                "ctrl.wifi",
+                ISLAND_PAGE_PERFORMANCE,
+            ],
             ISLAND_PAGE_DEVICES => &[
                 "msg.qq",
                 "msg.wechat",
@@ -188,6 +200,7 @@ impl NanoIslandState {
                 "msg.wecom",
                 "msg.dingtalk",
                 "ctrl.bluetooth",
+                "devices.privacy",
                 ISLAND_PAGE_DEVICES,
             ],
             ISLAND_PAGE_NETWORK => &["ctrl.wifi", ISLAND_PAGE_NETWORK],
@@ -264,6 +277,7 @@ impl NanoIslandState {
     pub fn reset_for_disable(&mut self) {
         self.bridge_drag = None;
         self.hover_timer_secs = None;
+        self.leave_delay_secs = None;
         self.auto_hide_timer_secs = None;
         self.wake_banner_timer_secs = None;
         self.expand_grace_secs = 0.0;
@@ -543,6 +557,7 @@ impl NanoIslandState {
     /// Handles pointer entering the island capsule or edge strip.
     pub fn on_pointer_enter(&mut self) {
         self.pointer_inside = true;
+        self.leave_delay_secs = None;
         self.auto_hide_timer_secs = None;
         self.return_to_hidden_after_wake = false;
         if self.phase == IslandPhase::HiddenEdge {
@@ -556,6 +571,89 @@ impl NanoIslandState {
         {
             let delay = self.config.hover_expand_delay_ms.clamp(100, 800) as f32 / 1000.0;
             self.hover_timer_secs = Some(delay);
+        }
+    }
+
+    /// Wakes a hidden-edge island cleanly when the host detects cursor proximity along the edge.
+    pub fn wake_from_edge_proximity(&mut self) -> bool {
+        if self.phase != IslandPhase::HiddenEdge || self.bridge_drag.is_some() {
+            return false;
+        }
+        self.pointer_inside = true;
+        self.leave_delay_secs = None;
+        self.auto_hide_timer_secs = None;
+        self.return_to_hidden_after_wake = false;
+        self.set_phase(IslandPhase::Compact);
+        self.edge_reveal
+            .set_target_with_motion(1.0, self.reduce_motion);
+        if self.config.expand_trigger == IslandExpandTrigger::Hover {
+            let delay = self.config.hover_expand_delay_ms.clamp(100, 800) as f32 / 1000.0;
+            self.hover_timer_secs = Some(delay);
+        }
+        true
+    }
+
+    /// Immediately collapses an unpinned expanded island when external focus is lost (e.g. click
+    /// outside or foreground window change).
+    pub fn collapse_from_external_focus_loss(&mut self) -> bool {
+        if self.phase != IslandPhase::Expanded
+            || self.keep_expanded
+            || self.bridge_drag.is_some()
+        {
+            return false;
+        }
+        self.pointer_inside = false;
+        self.leave_delay_secs = None;
+        self.expand_grace_secs = 0.0;
+        self.collapse();
+        true
+    }
+
+    /// Synchronizes host-sampled cursor presence against the island hit rect using Daozai's
+    /// 120ms leave-debounce so missed `WM_MOUSELEAVE` events can never strand the card open.
+    pub fn sync_external_cursor_presence(&mut self, inside_island: bool, _now_secs: f64) -> bool {
+        if self.bridge_drag.is_some() {
+            return false;
+        }
+        match self.phase {
+            IslandPhase::Expanded => {
+                if self.keep_expanded {
+                    let changed = self.leave_delay_secs.take().is_some();
+                    self.pointer_inside = inside_island;
+                    return changed;
+                }
+                if inside_island {
+                    let changed = !self.pointer_inside || self.leave_delay_secs.is_some();
+                    self.pointer_inside = true;
+                    self.leave_delay_secs = None;
+                    self.auto_hide_timer_secs = None;
+                    changed
+                } else if self.leave_delay_secs.is_none() {
+                    self.leave_delay_secs = Some(ISLAND_LEAVE_DELAY_SECS);
+                    true
+                } else {
+                    false
+                }
+            }
+            IslandPhase::Compact => {
+                if inside_island && !self.pointer_inside {
+                    self.on_pointer_enter();
+                    true
+                } else if !inside_island && self.pointer_inside {
+                    self.on_pointer_leave();
+                    true
+                } else {
+                    false
+                }
+            }
+            IslandPhase::HiddenEdge => {
+                if inside_island {
+                    self.wake_from_edge_proximity()
+                } else {
+                    false
+                }
+            }
+            IslandPhase::DraggingDetach | IslandPhase::BridgingMerge => false,
         }
     }
 
@@ -573,6 +671,7 @@ impl NanoIslandState {
     pub fn on_pointer_leave(&mut self) {
         self.pointer_inside = false;
         self.hover_timer_secs = None;
+        self.leave_delay_secs = None;
         self.expand_grace_secs = 0.0;
         if self.phase == IslandPhase::Expanded && !self.keep_expanded {
             self.collapse();
@@ -594,6 +693,7 @@ impl NanoIslandState {
             return;
         }
         self.hover_timer_secs = None;
+        self.leave_delay_secs = None;
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
         if self.phase == IslandPhase::Expanded {
@@ -611,6 +711,7 @@ impl NanoIslandState {
     /// Collapses back to [`IslandPhase::Compact`].
     pub fn collapse(&mut self) {
         self.hover_timer_secs = None;
+        self.leave_delay_secs = None;
         if self.phase == IslandPhase::Expanded {
             self.set_phase(IslandPhase::Compact);
         }
@@ -665,6 +766,7 @@ impl NanoIslandState {
         main_rect_dip: Option<[f32; 4]>,
     ) {
         self.hover_timer_secs = None;
+        self.leave_delay_secs = None;
         self.auto_hide_timer_secs = None;
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
@@ -685,6 +787,8 @@ impl NanoIslandState {
             bridge_t: 1.0,
             spring,
             auto_anim: None,
+            detach_dispatched: false,
+            handoff_hold_secs: None,
         });
         self.set_phase(IslandPhase::BridgingMerge);
         self.apply_bridge_opacity_target(1.0);
@@ -800,6 +904,24 @@ impl NanoIslandState {
         }
     }
 
+    /// Finalizes a pending detached-window handoff the exact frame the standalone detached HWND
+    /// paints its first frame, clearing the held pill from the main canvas without flicker.
+    pub fn complete_detached_handoff(&mut self, widget_id: &str) -> bool {
+        let matches_pending = self.bridge_drag.as_ref().is_some_and(|drag| {
+            drag.is_awaiting_handoff() && (widget_id.is_empty() || drag.widget_id == widget_id)
+        });
+        if !matches_pending {
+            return false;
+        }
+        self.bridge_drag = None;
+        self.bridge_opacity.snap(0.0);
+        self.set_phase(IslandPhase::Compact);
+        if !self.pointer_inside {
+            self.arm_auto_hide_if_enabled();
+        }
+        true
+    }
+
     /// Completes an active detach/merge drag. Returns `true` if merged back into the main island,
     /// or `false` if detached as a standalone floating island.
     pub fn finish_detach_drag(&mut self) -> bool {
@@ -809,7 +931,9 @@ impl NanoIslandState {
                 if let Some(cb) = &self.callbacks.on_merge_module {
                     cb(drag.widget_id);
                 }
-            } else if let Some(cb) = &self.callbacks.on_detach_module {
+            } else if !drag.detach_dispatched
+                && let Some(cb) = &self.callbacks.on_detach_module
+            {
                 cb(
                     drag.widget_id,
                     [drag.detached_rect_dip[0], drag.detached_rect_dip[1]],

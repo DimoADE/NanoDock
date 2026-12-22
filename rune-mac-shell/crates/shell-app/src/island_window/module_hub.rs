@@ -8,38 +8,37 @@
 //!   dev-port release, aggregates [`LiveActivityBus`] + local clock/lunar + highest-priority
 //!   [`IslandAlertBanner`] into [`IslandHubSnapshot`], and routes [`IslandAction`] commands.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rune::AppHandle;
-use shell_compositor::RectPx;
 use shell_compositor::island_surface::drop_event_paths_as_strings;
 use shell_compositor::{DockSurfaceEvent, DockSurfaceEventHook};
 use shell_island_ai::AiHubService;
 use shell_island_core::{
-    AiAction, DailyAction, IslandAction, IslandAlertBanner, IslandAlertKind, IslandHubSnapshot,
-    IslandServiceProvider, LiveActivityEntry, MailAction, SenseAction, ShelfAction,
-    SysPerfSnapshot,
+    IslandAction, IslandAlertBanner, IslandAlertKind, IslandHubSnapshot, IslandServiceProvider,
+    LiveActivityEntry, SenseAction, ShelfAction, ShelfSubTab, SysPerfSnapshot,
 };
 use shell_island_daily::DailyService;
 use shell_island_mail::{MailService, OtpAutoHidePolicy};
-use shell_island_sense::{SenseService, SenseServiceConfig};
+use shell_island_sense::{RawWirelessDevice, SenseService, SenseServiceConfig};
 use shell_island_shelf::ShelfService;
 use shell_sysmon::{SysmonSampler, terminate_process_safe};
-use shell_ui::island::NanoIslandState;
-use shell_win32::{NanoIslandPreferences, copy_text_to_clipboard, get_cursor_pos_px, open_path_safely};
+use shell_ui::island::{IslandPhase, NanoIslandState};
+use shell_win32::{NanoIslandPreferences, copy_text_to_clipboard, open_path_safely};
 
 use crate::state::ShellRuntime;
 
 use super::data_bridge::extract_cached_weather_text;
 pub(crate) use super::ecosystem_bridge::NanoDockShelfBridge;
 use super::ecosystem_bridge::{
-    calendar_event_to_ics, current_unix_secs, format_builtin_page_summary,
-    format_mail_reader_text, is_protected_dev_port_pid, local_clock_and_lunar,
-    sample_sys_perf_snapshot,
+    calendar_event_to_ics, current_unix_secs, default_daily_storage_path,
+    format_builtin_page_summary, format_mail_reader_text, is_protected_dev_port_pid,
+    local_clock_and_lunar, reconcile_service, sample_sys_perf_snapshot, should_offload_ui_action,
+    sleep_interruptible,
 };
 use super::live_activity::LiveActivityBus;
 
@@ -159,11 +158,15 @@ impl IslandModuleHub {
             .unwrap_or_else(PoisonError::into_inner) = Some(handle);
 
         let weak_hub = Arc::downgrade(self);
-        self.live_activities.set_on_change(move || {
+        let notify = move || {
             if let Some(hub) = weak_hub.upgrade() {
                 hub.push_snapshot_to_ui();
             }
-        });
+        };
+        self.live_activities.set_on_change(notify.clone());
+        self.shelf.set_on_change(notify.clone());
+        self.ai.set_on_change(notify.clone());
+        self.sense.set_on_change(notify);
     }
 
     /// Returns the shared [`LiveActivityBus`] for NanoArchive/NanoFiles/Update/Cleaner progress.
@@ -321,53 +324,75 @@ impl IslandModuleHub {
         self.push_snapshot_to_ui();
     }
 
-    /// Adds dropped file/folder paths (from Win32 `WM_DROPFILES`) into the File Drop Shelf and
-    /// immediately pushes the refreshed snapshot to the UI.
+    /// Switches the Shelf/Clipboard page to the File Drop Shelf tab only if not already active.
+    pub(crate) fn focus_shelf_tab_for_drop(&self) {
+        if self.shelf.snapshot().active_tab != ShelfSubTab::Shelf {
+            let _ = self.shelf.handle_action(&IslandAction::Shelf(ShelfAction::SwitchTab(
+                ShelfSubTab::Shelf,
+            )));
+            self.push_snapshot_to_ui();
+        }
+    }
+
+    /// Adds dropped file/folder paths into the File Drop Shelf and pushes the refreshed snapshot.
     pub(crate) fn add_dropped_files(&self, paths: Vec<String>) -> usize {
         if paths.is_empty() {
             return 0;
+        }
+        if self.shelf.snapshot().active_tab != ShelfSubTab::Shelf {
+            let _ = self.shelf.handle_action(&IslandAction::Shelf(ShelfAction::SwitchTab(
+                ShelfSubTab::Shelf,
+            )));
         }
         let added = self.shelf.add_files(paths);
         self.push_snapshot_to_ui();
         added
     }
 
+    /// Adds dropped paths, opens the Shelf tab, expands NanoIsland, and pushes the snapshot.
+    pub(crate) fn add_dropped_files_and_focus_shelf(&self, paths: Vec<String>) -> usize {
+        let added = self.add_dropped_files(paths);
+        let handle = self
+            .island_handle
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(h) = handle {
+            h.update(|st, tx| {
+                st.open_page_and_expand("__shelf_clip__");
+                tx.wake_after(Duration::ZERO);
+            });
+        }
+        added
+    }
+
     /// Builds the `DockSurfaceEventHook` for `IslandSurfaceController`, routing `PointerLeave` to
-    /// `NanoIslandState::on_pointer_leave` (filtered against real screen cursor position so HWND
-    /// resize transitions never cause expand/collapse jitter) and `DropFiles` to the Drop Shelf.
+    /// Daozai's 120ms debounced leave handler in `Expanded` phase (avoiding false blocks against
+    /// the oversized fixed transparent canvas) or `on_ui_hover_leave()` otherwise, and `DropFiles`
+    /// to the File Drop Shelf.
     pub(crate) fn build_surface_event_hook(
         self: &Arc<Self>,
         handle: Option<AppHandle<NanoIslandState>>,
-        window_rect_px: Arc<Mutex<Option<RectPx>>>,
     ) -> DockSurfaceEventHook {
         let hub = Arc::clone(self);
         Arc::new(move |ev| match ev {
             DockSurfaceEvent::PointerLeave => {
-                if let Some((cx, cy)) = get_cursor_pos_px()
-                    && let Ok(rect_guard) = window_rect_px.lock()
-                    && let Some(rect) = *rect_guard
-                {
-                    const HYSTERESIS_PX: i32 = 8;
-                    if cx >= rect.left - HYSTERESIS_PX
-                        && cx <= rect.right + HYSTERESIS_PX
-                        && cy >= rect.top - HYSTERESIS_PX
-                        && cy <= rect.bottom + HYSTERESIS_PX
-                    {
-                        return;
-                    }
-                }
                 if let Some(ref h) = handle {
-                    h.update(|st, _| st.on_pointer_leave());
+                    h.update(|st, tx| {
+                        if st.phase == IslandPhase::Expanded {
+                            if st.sync_external_cursor_presence(false, 0.0) {
+                                tx.wake_after(Duration::ZERO);
+                            }
+                        } else {
+                            st.on_ui_hover_leave();
+                        }
+                    });
                 }
             }
             DockSurfaceEvent::DropFiles(drop_ev) => {
                 let paths = drop_event_paths_as_strings(&drop_ev);
                 if !paths.is_empty() {
-                    let _ = hub.add_dropped_files(paths);
-                    let snap = hub.snapshot();
-                    if let Some(ref h) = handle {
-                        h.update(move |st, _| st.set_hub_snapshot(snap));
-                    }
+                    let _ = hub.add_dropped_files_and_focus_shelf(paths);
                 }
             }
             _ => {}
@@ -386,11 +411,42 @@ impl IslandModuleHub {
 
     /// Feeds an external WPN IM notification into `SenseService` when devices/IM is active.
     pub(crate) fn ingest_im_notification(&self, app_id: &str, title: &str, body: &str) {
-        let devices_active = self.lock_state().flags.devices;
-        if !devices_active {
+        self.ingest_im_notification_ex(app_id, "", title, body, true);
+    }
+
+    /// Feeds an external WPN IM notification with display `app_name` and optional banner suppression.
+    pub(crate) fn ingest_im_notification_ex(
+        &self,
+        app_id: &str,
+        app_name: &str,
+        title: &str,
+        body: &str,
+        emit_alert: bool,
+    ) {
+        if !self.lock_state().flags.devices {
             return;
         }
-        self.sense.ingest_im_notification(app_id, title, body);
+        self.sense
+            .ingest_im_notification_ex(app_id, app_name, title, body, emit_alert);
+        self.push_snapshot_to_ui();
+    }
+
+    /// Feeds a Win32 `HSHELL_FLASH` event into `SenseService`'s IM unread monitor.
+    pub(crate) fn ingest_im_window_flash(&self, hwnd: isize, app_id_or_exe: &str, title: &str) {
+        if !self.lock_state().flags.devices {
+            return;
+        }
+        if self.sense.ingest_im_window_flash(hwnd, app_id_or_exe, title) {
+            self.push_snapshot_to_ui();
+        }
+    }
+
+    /// Synchronizes WinRT Bluetooth peripherals discovered by `OsServicesHub` into `SenseService`.
+    pub(crate) fn sync_external_wireless_devices(&self, devices: Vec<RawWirelessDevice>) {
+        if !self.lock_state().flags.devices {
+            return;
+        }
+        self.sense.sync_external_wireless_devices(devices);
         self.push_snapshot_to_ui();
     }
 
@@ -829,7 +885,11 @@ impl IslandModuleHub {
                         break;
                     };
                     hub.coordinator_tick_once();
-                    sleep_interruptible(COORDINATOR_TICK_INTERVAL, &running);
+                    sleep_interruptible(
+                        COORDINATOR_TICK_INTERVAL,
+                        COORDINATOR_SLEEP_SLICE,
+                        &running,
+                    );
                 }
             });
         match spawned {
@@ -902,61 +962,5 @@ impl IslandModuleHub {
 impl Drop for IslandModuleHub {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-#[allow(dead_code)]
-fn should_offload_ui_action(action: &IslandAction) -> bool {
-    matches!(
-        action,
-        IslandAction::Daily(DailyAction::RefreshCalendars)
-            | IslandAction::Mail(
-                MailAction::RefreshAll
-                    | MailAction::OpenMessage(_)
-                    | MailAction::OpenFullReaderWindow(_)
-                    | MailAction::ToggleRead(_)
-                    | MailAction::MarkAllRead
-                    | MailAction::MoveToTrash(_)
-                    | MailAction::RestoreFromTrash(_)
-            )
-            | IslandAction::Shelf(
-                ShelfAction::OcrExtractText { .. }
-                    | ShelfAction::PackFilesArchive { .. }
-                    | ShelfAction::PinImageToDesktop { .. }
-                    | ShelfAction::OpenFile(_)
-                    | ShelfAction::RevealInNanoFiles(_)
-                    | ShelfAction::SyncToNanoFilesShelf
-            )
-            | IslandAction::Sense(
-                SenseAction::SetPerfSubTab(_)
-                    | SenseAction::ReleaseDevPort { .. }
-                    | SenseAction::RefreshWireless
-            )
-            | IslandAction::Ai(AiAction::RefreshAll | AiAction::RefreshAccount(_))
-    )
-}
-
-fn reconcile_service(service: &dyn IslandServiceProvider, want_running: bool) {
-    let is_running = service.status().running;
-    if want_running && !is_running {
-        service.start();
-    } else if !want_running && is_running {
-        service.stop();
-    }
-}
-
-fn default_daily_storage_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("rune-mac-shell").join("island_daily.json")
-}
-
-fn sleep_interruptible(total: Duration, running: &AtomicBool) {
-    let mut remaining = total;
-    while !remaining.is_zero() && running.load(Ordering::Acquire) {
-        let slice = remaining.min(COORDINATOR_SLEEP_SLICE);
-        thread::sleep(slice);
-        remaining = remaining.saturating_sub(slice);
     }
 }

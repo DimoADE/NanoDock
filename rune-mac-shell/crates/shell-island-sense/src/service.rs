@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use shell_island_core::{
 };
 
 use crate::im_monitor::{ImMonitor, ImMonitorConfig, focus_window};
-use crate::im_win32::enumerate_live_im_windows;
+use crate::im_win32::{enumerate_live_im_windows, is_window_alive};
 use crate::input_hud::{InputHudMonitor, poll_caps_lock_state, poll_foreground_ime_label};
 use crate::online_lyrics::{OnlineLyricsEngine, ParsedLyrics, TrackQuery};
 use crate::privacy::{PrivacyMonitor, probe_live_privacy_state, toggle_default_microphone_mute};
@@ -193,6 +193,11 @@ impl SenseState {
             poll_privacy: self.config.enable_privacy_monitor,
             poll_input_hud: self.config.enable_input_hud,
             poll_wireless,
+            flash_pinned_hwnds: if self.config.enable_im_monitor {
+                self.im.flash_pinned_hwnds()
+            } else {
+                Vec::new()
+            },
             interval_ms: self.config.poll_interval_ms.clamp(150, 10_000),
         }
     }
@@ -204,8 +209,11 @@ struct SensorPollPlan {
     poll_privacy: bool,
     poll_input_hud: bool,
     poll_wireless: bool,
+    flash_pinned_hwnds: Vec<isize>,
     interval_ms: u64,
 }
+
+type OnChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Decoupled NanoIsland Sense service aggregating IM, Privacy, Wireless, Input HUD, and Lyrics.
 pub struct SenseService {
@@ -213,6 +221,7 @@ pub struct SenseService {
     wake: Arc<(Mutex<u64>, Condvar)>,
     running: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    on_change: Arc<RwLock<Option<OnChangeCallback>>>,
     lyrics: OnlineLyricsEngine,
 }
 
@@ -230,12 +239,23 @@ impl SenseService {
             wake: Arc::new((Mutex::new(0), Condvar::new())),
             running: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
+            on_change: Arc::new(RwLock::new(None)),
             lyrics,
         }
     }
 
     pub fn with_defaults() -> Self {
         Self::new(SenseServiceConfig::default())
+    }
+
+    /// Registers a change callback invoked (outside internal locks) whenever IM unreads,
+    /// wireless devices, privacy/input HUD state, or alert queues change.
+    pub fn set_on_change<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let mut slot = self.on_change.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::new(cb));
     }
 
     pub fn config(&self) -> SenseServiceConfig {
@@ -257,7 +277,10 @@ impl SenseService {
     /// Executes one polling pass across enabled sensors only (zero OS calls for disabled items,
     /// and never holds the internal state mutex during Win32/Registry/Bluetooth calls).
     pub fn poll_once(&self) {
-        let _ = poll_enabled_sensors_unlocked(&self.state, true);
+        let (_, _, changed) = poll_enabled_sensors_unlocked(&self.state, true);
+        if changed {
+            fire_on_change(&self.on_change);
+        }
     }
 
     /// Returns a read-only [`SenseDevicesSnapshot`] ready for `ModuleHub` / `NanoIslandState`.
@@ -278,13 +301,59 @@ impl SenseService {
 
     /// Feeds an external WPN notification summary into the IM unread monitor.
     pub fn ingest_im_notification(&self, app_id: &str, title: &str, body: &str) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.config.enable_im_monitor {
-            return;
+        self.ingest_im_notification_ex(app_id, "", title, body, true);
+    }
+
+    /// Feeds an external WPN notification summary with explicit `app_name` and optional silent
+    /// startup seeding (`emit_alert == false`). Fires `on_change` when unread state changes.
+    pub fn ingest_im_notification_ex(
+        &self,
+        app_id: &str,
+        app_name: &str,
+        title: &str,
+        body: &str,
+        emit_alert: bool,
+    ) {
+        let changed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.config.enable_im_monitor {
+                return;
+            }
+            let before = st.im.unread_entries();
+            let alert = st
+                .im
+                .ingest_notification_ex(app_id, app_name, title, body, emit_alert);
+            let has_alert = alert.is_some();
+            if let Some(alert) = alert {
+                st.push_alerts(vec![alert]);
+            }
+            has_alert || st.im.unread_entries() != before
+        };
+        if changed {
+            fire_on_change(&self.on_change);
         }
-        if let Some(alert) = st.im.ingest_notification(app_id, title, body) {
-            st.push_alerts(vec![alert]);
+    }
+
+    /// Feeds a taskbar/window flash (`HSHELL_FLASH`) event into the IM unread monitor.
+    /// Returns `true` and fires `on_change` if an IM unread entry/alert was updated.
+    pub fn ingest_im_window_flash(&self, hwnd: isize, app_id_or_exe: &str, title: &str) -> bool {
+        let changed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.config.enable_im_monitor {
+                return false;
+            }
+            let before = st.im.unread_entries();
+            let alert = st.im.ingest_window_flash(hwnd, app_id_or_exe, title);
+            let has_alert = alert.is_some();
+            if let Some(alert) = alert {
+                st.push_alerts(vec![alert]);
+            }
+            has_alert || st.im.unread_entries() != before
+        };
+        if changed {
+            fire_on_change(&self.on_change);
         }
+        changed
     }
 
     /// Registers a custom peripheral compatibility rule for Bluetooth / 2.4GHz classification.
@@ -295,12 +364,40 @@ impl SenseService {
 
     /// Feeds an external wireless peripheral observation (e.g. 2.4GHz USB receiver dongle).
     pub fn ingest_wireless_device(&self, device: RawWirelessDevice) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.config.enable_wireless_monitor {
-            return;
+        let changed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.config.enable_wireless_monitor {
+                return;
+            }
+            let before = st.wireless.devices().to_vec();
+            let alerts = st.wireless.ingest_external_device(device);
+            let has_alerts = !alerts.is_empty();
+            st.push_alerts(alerts);
+            has_alerts || st.wireless.devices() != before.as_slice()
+        };
+        if changed {
+            fire_on_change(&self.on_change);
         }
-        let alerts = st.wireless.ingest_external_device(device);
-        st.push_alerts(alerts);
+    }
+
+    /// Bulk-syncs externally discovered Bluetooth peripherals (e.g. WinRT devices from
+    /// `OsServicesHub`), pruning stale devices while retaining explicit 2.4GHz dongles.
+    /// Fires `on_change` when the reconciled device list or alerts change.
+    pub fn sync_external_wireless_devices(&self, devices: Vec<RawWirelessDevice>) {
+        let changed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.config.enable_wireless_monitor {
+                return;
+            }
+            let before = st.wireless.devices().to_vec();
+            let alerts = st.wireless.sync_external_bluetooth_devices(devices);
+            let has_alerts = !alerts.is_empty();
+            st.push_alerts(alerts);
+            has_alerts || st.wireless.devices() != before.as_slice()
+        };
+        if changed {
+            fire_on_change(&self.on_change);
+        }
     }
 
     /// Non-blocking online lyrics request (returns `None` immediately when disabled or cache miss).
@@ -352,11 +449,12 @@ impl IslandServiceProvider for SenseService {
         let state = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake);
         let running = Arc::clone(&self.running);
+        let on_change = Arc::clone(&self.on_change);
 
         let spawned = std::thread::Builder::new()
             .name("island-sense".to_owned())
             .spawn(move || {
-                sense_worker_loop(&state, &wake, &running);
+                sense_worker_loop(&state, &wake, &running, &on_change);
             });
 
         if let Ok(handle) = spawned {
@@ -418,8 +516,16 @@ impl SenseService {
     fn handle_sense_action(&self, action: &SenseAction) -> bool {
         match action {
             SenseAction::SetDevicesSubTab(tab) => {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_subtab = (*tab).min(2);
+                let changed = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = (*tab).min(2);
+                    let prev = st.active_subtab;
+                    st.active_subtab = next;
+                    prev != next
+                };
+                if changed {
+                    fire_on_change(&self.on_change);
+                }
                 true
             }
             SenseAction::FocusImWindow(hwnd) => {
@@ -427,13 +533,23 @@ impl SenseService {
                 true
             }
             SenseAction::ClearImUnread(id) => {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.im.clear_unread(id);
+                let changed = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.im.clear_unread(id)
+                };
+                if changed {
+                    fire_on_change(&self.on_change);
+                }
                 true
             }
             SenseAction::ToggleWirelessPin(device_id) => {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = st.wireless.toggle_pin(device_id);
+                let changed = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.wireless.toggle_pin(device_id)
+                };
+                if changed {
+                    fire_on_change(&self.on_change);
+                }
                 true
             }
             SenseAction::RefreshWireless => {
@@ -459,40 +575,58 @@ impl SenseService {
 
     fn perform_mute_mic(&self) {
         if let Ok(muted) = toggle_default_microphone_mute() {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (title, body) = if muted {
-                ("麦克风已静音", "系统默认麦克风已静音")
-            } else {
-                ("麦克风已恢复", "系统默认麦克风已取消静音")
-            };
-            st.push_alerts(vec![IslandAlertBanner {
-                id: format!("privacy:mic_mute:{}", u8::from(muted)),
-                kind: IslandAlertKind::InputHud,
-                title: title.to_owned(),
-                body: body.to_owned(),
-                action_label: None,
-                action_payload: None,
-                ttl_secs: 3,
-            }]);
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let (title, body) = if muted {
+                    ("麦克风已静音", "系统默认麦克风已静音")
+                } else {
+                    ("麦克风已恢复", "系统默认麦克风已取消静音")
+                };
+                st.push_alerts(vec![IslandAlertBanner {
+                    id: format!("privacy:mic_mute:{}", u8::from(muted)),
+                    kind: IslandAlertKind::InputHud,
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    action_label: None,
+                    action_payload: None,
+                    ttl_secs: 3,
+                }]);
+            }
+            fire_on_change(&self.on_change);
         }
+    }
+}
+
+fn fire_on_change(slot: &Arc<RwLock<Option<OnChangeCallback>>>) {
+    let cb = slot.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = cb {
+        cb();
     }
 }
 
 fn poll_enabled_sensors_unlocked(
     state: &Arc<Mutex<SenseState>>,
     force_wireless: bool,
-) -> (bool, u64) {
+) -> (bool, u64, bool) {
     // Step 1 (short lock): snapshot sensor enable flags & wireless schedule, then release lock.
     let plan = {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.take_poll_plan(force_wireless)
     };
     if !plan.any_enabled {
-        return (false, plan.interval_ms);
+        return (false, plan.interval_ms, false);
     }
 
     // Step 2 (UNLOCKED): perform all Win32/Registry/Bluetooth OS probes without holding `state`.
     let im_samples = plan.poll_im.then(enumerate_live_im_windows);
+    let dead_flash_hwnds: Vec<isize> = if plan.poll_im {
+        plan.flash_pinned_hwnds
+            .into_iter()
+            .filter(|&hwnd| !is_window_alive(hwnd))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let privacy_sample = plan.poll_privacy.then(probe_live_privacy_state);
     let input_sample = plan
         .poll_input_hud
@@ -501,33 +635,43 @@ fn poll_enabled_sensors_unlocked(
 
     // Step 3 (short lock): reconcile collected samples into state and enqueue resulting alerts.
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let before_snap = st.build_snapshot();
+    let mut produced_alerts = false;
+
     if let Some(samples) = im_samples
         && st.config.enable_im_monitor
     {
         let alerts = st.im.reconcile_windows(&samples);
+        produced_alerts |= !alerts.is_empty();
         st.push_alerts(alerts);
+        st.im.prune_dead_flash_hwnds(&dead_flash_hwnds);
     }
     if let Some(next_privacy) = privacy_sample
         && st.config.enable_privacy_monitor
     {
         let alerts = st.privacy.reconcile(next_privacy);
+        produced_alerts |= !alerts.is_empty();
         st.push_alerts(alerts);
     }
     if let Some((caps_on, ime_label)) = input_sample
         && st.config.enable_input_hud
     {
         let alerts = st.input_hud.reconcile(caps_on, ime_label);
+        produced_alerts |= !alerts.is_empty();
         st.push_alerts(alerts);
     }
     if let Some(raw_bt) = wireless_sample
         && st.config.enable_wireless_monitor
     {
         let alerts = st.wireless.reconcile_discovered_bluetooth(raw_bt);
+        produced_alerts |= !alerts.is_empty();
         st.push_alerts(alerts);
     }
+    let changed = produced_alerts || st.build_snapshot() != before_snap;
     (
         st.config.any_polling_enabled(),
         st.config.poll_interval_ms.clamp(150, 10_000),
+        changed,
     )
 }
 
@@ -535,12 +679,16 @@ fn sense_worker_loop(
     state: &Arc<Mutex<SenseState>>,
     wake: &Arc<(Mutex<u64>, Condvar)>,
     running: &Arc<AtomicBool>,
+    on_change: &Arc<RwLock<Option<OnChangeCallback>>>,
 ) {
     while running.load(Ordering::Acquire) {
         let (lock, cv) = &**wake;
         let gen_before = *lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (any_enabled, interval_ms) = poll_enabled_sensors_unlocked(state, false);
+        let (any_enabled, interval_ms, changed) = poll_enabled_sensors_unlocked(state, false);
+        if changed {
+            fire_on_change(on_change);
+        }
 
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !running.load(Ordering::Acquire) {

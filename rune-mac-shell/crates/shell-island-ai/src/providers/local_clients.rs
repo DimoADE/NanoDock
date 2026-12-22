@@ -13,6 +13,9 @@ use crate::adapter::{
     AiQuotaAdapter, QuotaQueryContext, build_error_entry, build_quota_entry,
     format_reset_countdown, format_thousands, http_get_json, parse_reset_value,
 };
+use crate::providers::antigravity_cli::{
+    agy_group_selector_for_account, fetch_agy_usage_cached, parse_agy_usage_json,
+};
 
 /// Normalized quota data parsed from a local client cache file or encrypted session response.
 #[derive(Debug, Clone, PartialEq)]
@@ -560,14 +563,126 @@ define_local_adapter!(
     parse_codex_cache_json
 );
 
-define_local_adapter!(
-    readonly "Read-only adapter for local Antigravity CLI state & quota cache.",
-    AntigravityAdapter, AiProviderKind::Antigravity,
-    &[&[".gemini", "antigravity-cli", "quota_cache.json"], &[".gemini", "antigravity-cli", "status.json"], &[".gemini", "antigravity", "usage.json"]],
-    &[], &[&["Antigravity", "quota_cache.json"]],
-    "未检测到 Antigravity 官方 CLI 本地状态缓存，请先登录",
-    parse_antigravity_cache_json
-);
+/// Read-only adapter for Antigravity CLI (`agy usage --json` primary, local JSON cache fallback).
+#[derive(Debug, Default)]
+pub struct AntigravityAdapter;
+
+impl AiQuotaAdapter for AntigravityAdapter {
+    fn provider(&self) -> AiProviderKind {
+        AiProviderKind::Antigravity
+    }
+
+    fn fetch_quota(&self, ctx: &QuotaQueryContext<'_>) -> AiQuotaEntry {
+        let group_selector = agy_group_selector_for_account(ctx.account);
+        if let Some(override_path) = ctx.account.local_cache_override.as_deref() {
+            let paths = vec![override_path.to_path_buf()];
+            return fetch_readonly_cache(
+                ctx,
+                &paths,
+                "未检测到 Antigravity 官方 CLI 本地状态缓存，请先登录",
+                |val, now| {
+                    if val.get("command").is_some() || val.get("groups").is_some() {
+                        parse_agy_usage_json(val, Some(group_selector), now)
+                    } else {
+                        parse_antigravity_cache_json(val, now)
+                    }
+                },
+            );
+        }
+
+        let cli_error = match fetch_agy_usage_cached() {
+            Ok(Some(json)) => {
+                return entry_from_local_result(
+                    ctx,
+                    parse_agy_usage_json(&json, Some(group_selector), ctx.now_unix_secs),
+                    "状态异常",
+                );
+            }
+            Ok(None) => None,
+            Err(err) => Some(err),
+        };
+
+        let paths = build_candidate_paths(
+            None,
+            &[
+                &[".gemini", "antigravity-cli", "quota_cache.json"],
+                &[".gemini", "antigravity-cli", "status.json"],
+                &[".gemini", "antigravity", "usage.json"],
+            ],
+            &[],
+            &[&["Antigravity", "quota_cache.json"]],
+        );
+        match read_first_existing_json(&paths) {
+            Ok(Some(json)) => entry_from_local_result(
+                ctx,
+                parse_antigravity_cache_json(&json, ctx.now_unix_secs),
+                "状态异常",
+            ),
+            Ok(None) => match cli_error {
+                Some(err) => build_error_entry(ctx, "CLI 查询失败", err),
+                None => build_error_entry(
+                    ctx,
+                    "未检测到本地缓存",
+                    "未检测到 Antigravity 官方 CLI（agy）或本地状态缓存，请先登录",
+                ),
+            },
+            Err(err) => build_error_entry(ctx, "缓存读取失败", err),
+        }
+    }
+}
+
+/// Returns `true` if a local readable & parseable quota cache file exists for `provider`.
+pub(crate) fn has_readable_local_cache(provider: AiProviderKind, now_unix_secs: i64) -> bool {
+    match provider {
+        AiProviderKind::Claude => {
+            let paths = build_candidate_paths(
+                None,
+                &[
+                    &[".claude", "usage_cache.json"],
+                    &[".claude", "stats-cache.json"],
+                    &[".claude", "statusline.json"],
+                ],
+                &[&["Claude", "usage_snapshot.json"]],
+                &[],
+            );
+            matches!(
+                read_first_existing_json(&paths),
+                Ok(Some(val)) if parse_claude_cache_json(&val, now_unix_secs).is_ok()
+            )
+        }
+        AiProviderKind::Codex => {
+            let paths = build_candidate_paths(
+                None,
+                &[&[".codex", "quota.json"], &[".codex", "usage.json"]],
+                &[],
+                &[],
+            );
+            matches!(
+                read_first_existing_json(&paths),
+                Ok(Some(val)) if parse_codex_cache_json(&val, now_unix_secs).is_ok()
+            )
+        }
+        AiProviderKind::Kiro => {
+            let paths = build_candidate_paths(
+                None,
+                &[&[".kiro", "usage.json"], &[".kiro", "quota.json"]],
+                &[&[
+                    "Kiro",
+                    "User",
+                    "globalStorage",
+                    "kiro.kiroagent",
+                    "usage.json",
+                ]],
+                &[],
+            );
+            matches!(
+                read_first_existing_json(&paths),
+                Ok(Some(val)) if parse_kiro_cache_json(&val, now_unix_secs).is_ok()
+            )
+        }
+        _ => false,
+    }
+}
 
 define_local_adapter!(
     readonly "Read-only adapter for Kiro local login cache and credit breakdown.",

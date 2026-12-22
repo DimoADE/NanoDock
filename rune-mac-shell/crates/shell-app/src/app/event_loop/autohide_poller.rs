@@ -65,6 +65,7 @@ struct PollerLoopState {
     last_cursor_monitor: Option<isize>,
     last_activity_ms: u64,
     prev_cursor_speed: Option<(i32, i32, u64)>,
+    prev_mouse_button_down: bool,
     ecology: WindowEcologyState,
     mb_fs: PrimaryMenubarFsState,
     dock_state: DockAutohideState,
@@ -136,6 +137,7 @@ struct PollerTickFlags {
     now_ms: u64,
     dirty: bool,
     cursor_moved: bool,
+    mouse_pressed_edge: bool,
     modes_refreshed: bool,
     pending_mm_reconcile: bool,
 }
@@ -150,6 +152,7 @@ fn run_autohide_poller_loop(svc: PollerServices) {
         last_cursor_monitor: None,
         last_activity_ms: 0,
         prev_cursor_speed: None,
+        prev_mouse_button_down: false,
         ecology: WindowEcologyState::new(),
         mb_fs: PrimaryMenubarFsState::new(),
         dock_state: DockAutohideState::new(),
@@ -158,8 +161,16 @@ fn run_autohide_poller_loop(svc: PollerServices) {
         screenshot_yield: ScreenshotYieldController::new(),
     };
 
+    let raw_button_down_latched = Arc::new(AtomicBool::new(false));
+    let raw_button_down_cb = Arc::clone(&raw_button_down_latched);
     let rt_mouse = Arc::downgrade(&svc.runtime);
-    let _buttons = shell_compositor::subscribe_raw_mouse_buttons(Arc::new(move |_, _| {
+    let _buttons = shell_compositor::subscribe_raw_mouse_buttons(Arc::new(move |flags, _| {
+        const ANY_BUTTON_DOWN_MASK: u16 = shell_compositor::RI_MOUSE_LEFT_BUTTON_DOWN_FLAG
+            | shell_compositor::RI_MOUSE_RIGHT_BUTTON_DOWN_FLAG
+            | shell_compositor::RI_MOUSE_MIDDLE_BUTTON_DOWN_FLAG;
+        if (flags & ANY_BUTTON_DOWN_MASK) != 0 {
+            raw_button_down_cb.store(true, Ordering::Release);
+        }
         if let Some(rt) = rt_mouse.upgrade() {
             rt.notify_autohide_poller();
         }
@@ -189,6 +200,10 @@ fn run_autohide_poller_loop(svc: PollerServices) {
             svc.runtime.request_workarea_setup_for_topology_if_changed(None);
         }
         let cursor_moved = frame.cursor_opt != state.last_cursor;
+        let raw_pressed_edge = raw_button_down_latched.swap(false, Ordering::AcqRel);
+        let mouse_pressed_edge =
+            (frame.mouse_button_down && !state.prev_mouse_button_down) || raw_pressed_edge;
+        state.prev_mouse_button_down = frame.mouse_button_down;
         let screenshot_yield_active = state.screenshot_yield.tick(
             &svc.runtime,
             &svc.popovers,
@@ -231,6 +246,7 @@ fn run_autohide_poller_loop(svc: PollerServices) {
                 now_ms,
                 dirty,
                 cursor_moved,
+                mouse_pressed_edge,
                 modes_refreshed,
                 pending_mm_reconcile,
             },
@@ -266,20 +282,6 @@ fn tick_hot_corners(
         return;
     };
     let topology = svc.runtime.current_monitor_topology();
-    let cursor_hmon = frame
-        .cursor_opt
-        .and_then(|(x, y)| topology.monitor_at_point(x, y))
-        .map(|d| d.hmonitor);
-    if cursor_hmon != state.last_cursor_monitor {
-        let had_prev = state.last_cursor_monitor.is_some();
-        state.last_cursor_monitor = cursor_hmon;
-        if had_prev && cursor_hmon.is_some() {
-            let island = svc.runtime.island_preferences();
-            if island.enabled && island.monitor_policy == 1 {
-                svc.runtime.notify_island_cursor_monitor_changed();
-            }
-        }
-    }
     let Some(&display) = topology.monitor_at_point(x, y) else {
         state.corners = Default::default();
         return;
@@ -344,9 +346,13 @@ fn tick_dock_and_overlay_surfaces(
         now_ms,
         dirty,
         cursor_moved,
+        mouse_pressed_edge,
         modes_refreshed,
         pending_mm_reconcile,
     } = flags;
+
+    svc.runtime
+        .tick_island_interaction(frame.cursor_opt, mouse_pressed_edge, frame.mono_now_ms);
 
     let mb_fs_armed = tick_primary_menubar_fullscreen(
         &mut state.mb_fs,
@@ -487,6 +493,7 @@ fn tick_dock_and_overlay_surfaces(
         || cursor_moved
         || dirty
         || frame.mouse_button_down
+        || mouse_pressed_edge
         || frame.window_movesize_active
         || svc.volume_hud_visible.load(Ordering::Acquire)
         || state.ecology.topmost_coalescer.has_pending()

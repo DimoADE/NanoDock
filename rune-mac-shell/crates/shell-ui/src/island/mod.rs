@@ -26,7 +26,8 @@ pub use capsule::{render_compact_capsule, render_hidden_edge_strip, render_verti
 pub use copy::{IslandCopy, island_copy};
 pub use detached::{
     DetachedDragCallback, DetachedDragPhaseCallback, DetachedIslandCallbacks, DetachedIslandState,
-    DetachedMergeCallback, DetachedPinCallback, DetachedWidgetActionCallback, detached_island_view,
+    DetachedMergeCallback, DetachedPinCallback, DetachedWidgetActionCallback,
+    ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_SHADOW_PAD_DIP, detached_island_view,
     detached_island_window_view,
 };
 pub use expanded::render_expanded_card;
@@ -36,11 +37,12 @@ pub use resident_bar::{
 };
 pub use state::{
     ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_COMPACT_H_DIP,
-    ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP, ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP,
-    ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP,
-    ISLAND_EXPANDED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
-    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
-    ISLAND_PAGE_SHELF_CLIP, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
+    ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP, ISLAND_DETACH_HANDOFF_TIMEOUT_SECS,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_EDGE_STRIP_LONG_DIP,
+    ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP, ISLAND_EXPANDED_W_DIP,
+    ISLAND_LEAVE_DELAY_SECS, ISLAND_MAIN_CANVAS_PAD_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK,
+    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
     ISLAND_WHEEL_FLIP_COOLDOWN_SECS, IslandAlign, IslandBridgeAutoAnim, IslandBridgeDragState,
     IslandCallbacks, IslandColorScheme, IslandDetachCallback, IslandDockMode, IslandDragPhase,
     IslandExpandTrigger, IslandHitRectsCallback, IslandHubActionCallback, IslandHudKind,

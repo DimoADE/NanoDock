@@ -200,12 +200,12 @@ pub(crate) fn island_surface_chrome_with_blur(
             .border(1.0, palette.surface_border)
             .box_shadow(Shadow::core_animation(
                 0.0,
-                6.0,
-                16.0,
+                4.0,
+                12.0,
                 Color::BLACK.alpha(if dark && !style.is_cream_warm() {
-                    0.30
+                    0.24
                 } else {
-                    0.14
+                    0.11
                 }),
             ))
             .box_shadow(Shadow::core_animation(
@@ -213,25 +213,38 @@ pub(crate) fn island_surface_chrome_with_blur(
                 1.0,
                 3.0,
                 Color::BLACK.alpha(if dark && !style.is_cream_warm() {
-                    0.18
+                    0.14
                 } else {
-                    0.08
+                    0.07
                 }),
             )),
     }
 }
 
-/// Applies matching Liquid Glass, Frosted Glass, Classic (Porcelain Light / Obsidian Dark),
-/// or Reduce Transparency solid matte capsule chrome and elevation shadow to an island surface.
-pub(crate) fn island_surface_chrome(
-    base: El,
+/// Resolves the [`shell_widget_ir::WidgetBackground`] and effective dark-surface polarity matching
+/// an island skin so embedded plugin widget trees preserve readable contrast across all 5 skins.
+#[inline]
+pub(crate) fn widget_background_for_island_style(
     style: IslandStyleMode,
     dark: bool,
-    reduce_transparency: bool,
-    radius: f32,
-    palette: &IslandPalette,
-) -> El {
-    island_surface_chrome_with_blur(base, style, dark, reduce_transparency, None, radius, palette)
+) -> (shell_widget_ir::WidgetBackground, bool) {
+    match style {
+        IslandStyleMode::Classic => (
+            shell_widget_ir::WidgetBackground::SolidRgb(if dark {
+                [7, 7, 10]
+            } else {
+                [249, 250, 253]
+            }),
+            dark,
+        ),
+        IslandStyleMode::CreamWarm => (
+            shell_widget_ir::WidgetBackground::SolidRgb([252, 247, 238]),
+            false,
+        ),
+        IslandStyleMode::LiquidGlass
+        | IslandStyleMode::Frosted
+        | IslandStyleMode::FloatingCloud => (shell_widget_ir::WidgetBackground::SystemGlass, dark),
+    }
 }
 
 /// Returns the SF-Symbols-style vector icon matching a transient [`IslandHudKind`].
@@ -632,11 +645,12 @@ pub fn render_compact_capsule(
             .child(clipped_content);
     }
 
-    island_surface_chrome(
+    island_surface_chrome_with_blur(
         base.child(clipped_content),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
+        Some(s.blur_percent),
         radius,
         palette,
     )
@@ -788,11 +802,12 @@ pub fn render_vertical_capsule(
             .child(clipped_stack);
     }
 
-    island_surface_chrome(
+    island_surface_chrome_with_blur(
         base.child(clipped_stack),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
+        Some(s.blur_percent),
         radius,
         palette,
     )

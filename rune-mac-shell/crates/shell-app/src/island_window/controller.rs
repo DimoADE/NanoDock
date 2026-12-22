@@ -32,7 +32,6 @@ use super::module_hub::IslandModuleHub;
 pub(crate) use super::placement::{
     IslandFrameSnapshot, MainWindowOp, register_live_hwnd, unregister_live_hwnd,
 };
-use super::placement::phase_bounds_rank;
 
 /// Central `Send` controller coordinating the main NanoIsland overlay window and its detached
 /// floating module pool.
@@ -40,6 +39,7 @@ pub struct NanoIslandController {
     pub(super) island_handle: Option<AppHandle<NanoIslandState>>,
     pub(super) window_handle: Option<WindowHandle>,
     pub(super) surface: Option<IslandSurfaceController>,
+    pub(super) ole_drop_target: Option<shell_win32::OleDropTargetGuard>,
     pub(super) prefs: NanoIslandPreferences,
     pub(super) is_headless: bool,
     dark_mode: bool,
@@ -48,7 +48,6 @@ pub struct NanoIslandController {
     pub(super) blur_percent: u32,
     locale: UiLocale,
     pub(super) phase: IslandPhase,
-    pub(super) pending_bounds_contraction: bool,
     user_toggled_hidden: bool,
     ecology_suppressed: bool,
     pub(super) screenshot_yielded: bool,
@@ -56,11 +55,11 @@ pub struct NanoIslandController {
     pub(super) active_monitor_bounds_px: RectPx,
     pub(super) active_dpi_scale: f32,
     pub(super) last_actually_flush: bool,
-    pub(super) last_compact_alert_expanded: bool,
+    pub(super) last_safe_width_dip: Option<f32>,
     pub(super) last_window_rect_px: Option<RectPx>,
-    pub(super) shared_window_rect_px: Arc<Mutex<Option<RectPx>>>,
     pub(super) last_compact_rect_px: Option<RectPx>,
     pub(super) last_hit_rects_dip: Vec<[f32; 4]>,
+    pub(super) last_polled_cursor_inside: Option<bool>,
     pub(super) bridge_session: Option<BridgeSession>,
     pub(super) main_drag: Option<MainIslandDragState>,
     pub(super) detached_pool: DetachedIslandPool,
@@ -81,6 +80,7 @@ impl NanoIslandController {
             island_handle: None,
             window_handle: None,
             surface: None,
+            ole_drop_target: None,
             prefs: NanoIslandPreferences::default(),
             is_headless,
             dark_mode: true,
@@ -89,7 +89,6 @@ impl NanoIslandController {
             blur_percent: 100,
             locale: UiLocale::ZhCn,
             phase: IslandPhase::Compact,
-            pending_bounds_contraction: false,
             user_toggled_hidden: false,
             ecology_suppressed: false,
             screenshot_yielded: false,
@@ -97,11 +96,11 @@ impl NanoIslandController {
             active_monitor_bounds_px: RectPx::new(0, 0, 1920, 1080),
             active_dpi_scale: 1.0,
             last_actually_flush: true,
-            last_compact_alert_expanded: false,
+            last_safe_width_dip: None,
             last_window_rect_px: None,
-            shared_window_rect_px: Arc::new(Mutex::new(None)),
             last_compact_rect_px: None,
             last_hit_rects_dip: Vec::new(),
+            last_polled_cursor_inside: None,
             bridge_session: None,
             main_drag: None,
             detached_pool: DetachedIslandPool::default(),
@@ -251,6 +250,7 @@ impl NanoIslandController {
         if had_phase {
             self.phase = IslandPhase::Compact;
         }
+        self.last_polled_cursor_inside = None;
         if let Some(h) = &self.island_handle {
             h.update(|st, _| {
                 st.set_main_dragging(false);
@@ -285,9 +285,9 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             self.ecology_suppressed = false;
             self.user_toggled_hidden = false;
-            self.pending_bounds_contraction = false;
             self.phase = IslandPhase::Compact;
-            self.last_compact_alert_expanded = false;
+            self.last_safe_width_dip = None;
+            self.last_polled_cursor_inside = None;
             self.last_media = None;
             self.last_lyric_line.clear();
             self.last_network = None;
@@ -320,12 +320,12 @@ impl NanoIslandController {
         }
         if !self.prefs.auto_hide && self.phase == IslandPhase::HiddenEdge {
             self.phase = IslandPhase::Compact;
-            self.pending_bounds_contraction = false;
+            self.last_polled_cursor_inside = None;
         }
         if let Some(surf) = self.surface.as_mut() {
             let _ = surf.set_exclude_from_capture(self.prefs.exclude_from_capture);
-            surf.set_file_drop_enabled(self.prefs.enable_shelf_clip);
         }
+        self.sync_file_drop_target();
 
         if !was_enabled {
             self.user_toggled_hidden = false;
@@ -355,7 +355,6 @@ impl NanoIslandController {
             return;
         }
         self.preview_scale_override = scale_percent.map(|v| v.clamp(80, 140));
-        self.pending_bounds_contraction = false;
         let eff = self.effective_scale_percent();
         if let Some(h) = &self.island_handle {
             h.update(move |st, _| st.config.scale_percent = eff);
@@ -406,7 +405,7 @@ impl NanoIslandController {
             if self.phase == IslandPhase::Expanded {
                 self.user_toggled_hidden = true;
                 self.phase = IslandPhase::Compact;
-                self.pending_bounds_contraction = false;
+                self.last_polled_cursor_inside = None;
                 self.sync_shared_hud_visibility();
                 h.update(|st, tx| {
                     st.collapse();
@@ -421,7 +420,14 @@ impl NanoIslandController {
                     tx.wake_after(Duration::ZERO);
                 });
                 self.phase = IslandPhase::Expanded;
-                self.reposition_main_window(runtime, true);
+                self.last_polled_cursor_inside = None;
+                if self.last_window_rect_px.is_none() {
+                    self.reposition_main_window(runtime, true);
+                } else if !self.screenshot_yielded
+                    && let Some(surf) = self.surface.as_ref()
+                {
+                    let _ = surf.ensure_topmost();
+                }
             }
         }
         MainWindowOp::None
@@ -429,24 +435,170 @@ impl NanoIslandController {
 
     /// Reacts to `IslandPhase` transitions reported by `NanoIslandState`.
     ///
-    /// Expanding transitions grow the physical HWND immediately so springs never clip; shrinking
-    /// transitions (`Expanded -> Compact`, `Compact -> HiddenEdge`) defer HWND contraction until
-    /// `expand_progress` / `edge_reveal` springs settle so every collapse & auto-hide stays fluid.
+    /// Because the main HWND uses a fixed generous transparent canvas across
+    /// `HiddenEdge <-> Compact <-> Expanded`, normal phase changes never resize or relocate the
+    /// HWND; waking out of `HiddenEdge` only re-asserts topmost Z-order above the top MenuBar.
     pub(crate) fn on_phase_changed(&mut self, next: IslandPhase, runtime: &ShellRuntime) {
         if !self.prefs.enabled {
             return;
         }
-        let prev_rank = phase_bounds_rank(self.phase);
-        let next_rank = phase_bounds_rank(next);
+        let prev = self.phase;
         self.phase = next;
+        self.last_polled_cursor_inside = None;
         if self.bridge_session.is_some() || self.main_drag.is_some() || !self.should_be_visible() {
             return;
         }
-        if next_rank < prev_rank && !self.reduce_motion {
-            self.pending_bounds_contraction = true;
-        } else {
-            self.pending_bounds_contraction = false;
+        if self.last_window_rect_px.is_none() {
             self.reposition_main_window(runtime, true);
+        }
+        if prev == IslandPhase::HiddenEdge
+            && matches!(next, IslandPhase::Compact | IslandPhase::Expanded)
+            && !self.screenshot_yielded
+            && let Some(surf) = self.surface.as_ref()
+        {
+            let _ = surf.ensure_topmost();
+        }
+    }
+
+    /// Processes coalesced cursor & mouse-press ticks from the global `autohide_poller`:
+    /// - `HiddenEdge`: wakes cleanly when the cursor enters the generous edge wake hot-zone.
+    /// - `Expanded`: collapses immediately on outside click, and drives Daozai's 120ms hover-leave
+    ///   watchdog via `sync_external_cursor_presence` ONLY on inside/outside edge transitions.
+    /// - `Compact`: reliably drives hover entry even if MenuBar briefly raced Z-order.
+    pub(crate) fn on_cursor_poller_tick(
+        &mut self,
+        cursor_px: Option<(i32, i32)>,
+        mouse_pressed_edge: bool,
+        now_ms: u64,
+        runtime: &ShellRuntime,
+    ) {
+        if !self.prefs.enabled
+            || !self.should_be_visible()
+            || self.bridge_session.is_some()
+            || self.main_drag.is_some()
+        {
+            return;
+        }
+        let dpi = self.active_dpi_scale.max(0.5);
+        let now_secs = now_ms as f64 / 1000.0;
+        match self.phase {
+            IslandPhase::HiddenEdge => {
+                let inside_wake = cursor_px.is_some_and(|(cx, cy)| {
+                    self.compute_wake_zone_screen_rect_px(runtime)
+                        .contains(cx, cy)
+                });
+                if self.last_polled_cursor_inside == Some(inside_wake) {
+                    return;
+                }
+                self.last_polled_cursor_inside = Some(inside_wake);
+                if inside_wake {
+                    if !self.screenshot_yielded
+                        && let Some(surf) = self.surface.as_ref()
+                    {
+                        let _ = surf.ensure_topmost();
+                    }
+                    if let Some(h) = &self.island_handle {
+                        h.update(|st, tx| {
+                            if st.wake_from_edge_proximity() {
+                                tx.wake_after(Duration::ZERO);
+                            }
+                        });
+                    }
+                }
+            }
+            IslandPhase::Expanded => {
+                let cap_rect = match (
+                    self.live_capsule_screen_rect_px(),
+                    self.main_capsule_screen_rect_px(IslandPhase::Expanded),
+                ) {
+                    (Some(a), Some(b)) => RectPx::new(
+                        a.left.min(b.left),
+                        a.top.min(b.top),
+                        a.right.max(b.right),
+                        a.bottom.max(b.bottom),
+                    ),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => return,
+                };
+                if mouse_pressed_edge
+                    && cursor_px.is_some_and(|(cx, cy)| !cap_rect.contains(cx, cy))
+                {
+                    self.last_polled_cursor_inside = Some(false);
+                    if let Some(h) = &self.island_handle {
+                        h.update(|st, tx| {
+                            if st.collapse_from_external_focus_loss() {
+                                tx.wake_after(Duration::ZERO);
+                            }
+                        });
+                    }
+                    return;
+                }
+                let tol = (8.0 * dpi).round() as i32;
+                let tol_rect = RectPx::new(
+                    cap_rect.left.saturating_sub(tol),
+                    cap_rect.top.saturating_sub(tol),
+                    cap_rect.right.saturating_add(tol),
+                    cap_rect.bottom.saturating_add(tol),
+                );
+                let inside_with_tol =
+                    cursor_px.is_some_and(|(cx, cy)| tol_rect.contains(cx, cy));
+                if self.last_polled_cursor_inside != Some(inside_with_tol) {
+                    self.last_polled_cursor_inside = Some(inside_with_tol);
+                    if let Some(h) = &self.island_handle {
+                        h.update(move |st, tx| {
+                            if st.sync_external_cursor_presence(inside_with_tol, now_secs) {
+                                tx.wake_after(Duration::ZERO);
+                            }
+                        });
+                    }
+                }
+            }
+            IslandPhase::Compact => {
+                let Some(cap_rect) = self.live_capsule_screen_rect_px() else {
+                    return;
+                };
+                let wake_zone = self.compute_wake_zone_screen_rect_px(runtime);
+                let inside = cursor_px
+                    .is_some_and(|(cx, cy)| cap_rect.contains(cx, cy) || wake_zone.contains(cx, cy));
+                if self.last_polled_cursor_inside != Some(inside) {
+                    self.last_polled_cursor_inside = Some(inside);
+                    if inside
+                        && !self.screenshot_yielded
+                        && let Some(surf) = self.surface.as_ref()
+                    {
+                        let _ = surf.ensure_topmost();
+                    }
+                    if let Some(h) = &self.island_handle {
+                        h.update(move |st, tx| {
+                            if st.sync_external_cursor_presence(inside, now_secs) {
+                                tx.wake_after(Duration::ZERO);
+                            }
+                        });
+                    }
+                }
+            }
+            IslandPhase::DraggingDetach | IslandPhase::BridgingMerge => {}
+        }
+    }
+
+    /// Collapses an unpinned expanded NanoIsland immediately when an external foreground window
+    /// takes focus.
+    pub(crate) fn on_external_foreground_changed(&mut self) {
+        if !self.prefs.enabled
+            || !self.should_be_visible()
+            || self.bridge_session.is_some()
+            || self.main_drag.is_some()
+            || self.phase != IslandPhase::Expanded
+        {
+            return;
+        }
+        self.last_polled_cursor_inside = Some(false);
+        if let Some(h) = &self.island_handle {
+            h.update(|st, tx| {
+                if st.collapse_from_external_focus_loss() {
+                    tx.wake_after(Duration::ZERO);
+                }
+            });
         }
     }
 
@@ -463,12 +615,14 @@ impl NanoIslandController {
         let dark = self.dark_mode;
         let rt_flag = self.reduce_transparency;
         let rm_flag = self.reduce_motion;
+        let blur = self.blur_percent;
         let locale = self.locale;
         if let Some(h) = &self.island_handle {
             h.update(move |st, _| {
                 st.dark_mode = dark;
                 st.reduce_transparency = rt_flag;
                 st.reduce_motion = rm_flag;
+                st.blur_percent = blur;
                 st.locale = locale;
             });
         }
@@ -700,6 +854,7 @@ impl NanoIslandController {
         let dark = self.dark_mode;
         let rt_flag = self.reduce_transparency;
         let rm_flag = self.reduce_motion;
+        let blur = self.blur_percent;
         let locale = self.locale;
         let enabled_catalog_cards = self.prefs.enabled_catalog_cards.clone();
         let cards_and_ids =
@@ -709,6 +864,7 @@ impl NanoIslandController {
                 st.dark_mode = dark;
                 st.reduce_transparency = rt_flag;
                 st.reduce_motion = rm_flag;
+                st.blur_percent = blur;
                 st.locale = locale;
                 st.apply_config(ui_cfg);
                 st.v2 = v2_cfg;

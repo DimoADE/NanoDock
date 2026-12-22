@@ -43,6 +43,15 @@ pub fn default_storage_path() -> PathBuf {
     base.join("rune-mac-shell").join(DEFAULT_STORAGE_FILE_NAME)
 }
 
+/// Returns the default clipboard image thumbnail directory
+/// (`%APPDATA%\rune-mac-shell\clipboard_thumbs`).
+pub fn default_clipboard_thumbs_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("rune-mac-shell").join("clipboard_thumbs")
+}
+
 /// Returns `true` when `ext` (with or without a leading `.`) is a supported image extension.
 pub fn is_image_extension(ext: &str) -> bool {
     let clean = ext.trim().trim_start_matches('.');
@@ -58,6 +67,17 @@ pub fn normalize_path_key(path: &str) -> String {
         normalized.pop();
     }
     normalized.to_ascii_lowercase()
+}
+
+/// Computes lowercase hex SHA-256 over arbitrary raw bytes (e.g., clipboard BMP payloads).
+pub fn bytes_sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Computes lowercase hex SHA-256 over a clipboard kind tag and payload for content deduplication.

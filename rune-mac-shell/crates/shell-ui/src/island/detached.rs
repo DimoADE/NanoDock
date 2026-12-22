@@ -4,17 +4,18 @@ use std::fmt;
 use std::sync::Arc;
 
 use macos_kit::icons::MacIcon;
-use rune::{Cx, Drag, El, Phase, Spring, TextStyle, col, el, icon, row, spacer, text};
-use shell_widget_ir::{CallbackToken, WidgetBackground, WidgetRenderMode, WidgetTree};
+use rune::{Cx, Drag, El, Phase, Spring, TextStyle, Transition, col, el, icon, row, spacer, text};
+use shell_widget_ir::{CallbackToken, WidgetRenderMode, WidgetTree};
 
 use crate::colors::{island_palette_for_style_tinted, island_rgb_color};
 use crate::i18n::UiLocale;
 use crate::motion::SPRING_ISLAND_DETACH;
 use crate::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
-use super::capsule::island_surface_chrome_with_blur;
+use super::capsule::{island_surface_chrome_with_blur, widget_background_for_island_style};
 use super::copy::island_copy;
 use super::expanded::stable_widget_instance_id;
+pub use super::model::{ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_SHADOW_PAD_DIP};
 use super::state::{
     ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandDragPhase, IslandMediaActivity,
     IslandNetworkActivity, IslandStyleMode, format_network_rate,
@@ -107,32 +108,69 @@ impl DetachedIslandState {
         }
     }
 
-    /// Computes scaled `(width, height)` in DIP for this detached floating island.
+    /// Computes scaled inner card `(width, height)` in DIP for this detached floating island.
     #[inline]
     pub fn size_dip(&self) -> (f32, f32) {
         let scale = self.scale_percent.clamp(80, 140) as f32 / 100.0;
         (ISLAND_DETACHED_W_DIP * scale, ISLAND_DETACHED_H_DIP * scale)
     }
+
+    /// Computes outer transparent window canvas `(width, height)` in DIP including
+    /// [`ISLAND_DETACHED_SHADOW_PAD_DIP`] on all four sides so elevation shadows never clip.
+    #[inline]
+    pub fn window_size_dip(&self) -> (f32, f32) {
+        let (w, h) = self.size_dip();
+        let pad = ISLAND_DETACHED_SHADOW_PAD_DIP;
+        (w + pad * 2.0, h + pad * 2.0)
+    }
 }
 
-fn dispatch_detached_drag(state: &mut DetachedIslandState, d: &mut Drag, _tx: &mut rune::Tx) {
-    let phase = match d.phase {
-        Phase::Down => IslandDragPhase::Down,
-        Phase::Move => IslandDragPhase::Move,
-        Phase::Up => {
-            if d.cancelled() {
-                IslandDragPhase::Cancel
-            } else {
-                IslandDragPhase::Up
+fn dispatch_detached_drag(state: &mut DetachedIslandState, d: &mut Drag, tx: &mut rune::Tx) {
+    match d.phase {
+        Phase::Down => {
+            d.data = 0.0;
+        }
+        Phase::Move => {
+            if d.data <= 0.5 && d.dx.hypot(d.dy) >= 4.0 {
+                d.data = 1.0;
+                if let Some(cb) = &state.callbacks.on_drag_phase {
+                    cb(state.widget_id.clone(), IslandDragPhase::Down, [0.0, 0.0]);
+                    cb(
+                        state.widget_id.clone(),
+                        IslandDragPhase::Move,
+                        [d.dx, d.dy],
+                    );
+                } else if let Some(cb) = &state.callbacks.on_drag_delta {
+                    cb(state.widget_id.clone(), [d.dx, d.dy]);
+                }
+                tx.wake_after(std::time::Duration::ZERO);
+            } else if d.data > 0.5 {
+                if let Some(cb) = &state.callbacks.on_drag_phase {
+                    cb(
+                        state.widget_id.clone(),
+                        IslandDragPhase::Move,
+                        [d.dx, d.dy],
+                    );
+                } else if let Some(cb) = &state.callbacks.on_drag_delta {
+                    cb(state.widget_id.clone(), [d.dx, d.dy]);
+                }
+                tx.wake_after(std::time::Duration::ZERO);
             }
         }
-    };
-    if let Some(cb) = &state.callbacks.on_drag_phase {
-        cb(state.widget_id.clone(), phase, [d.dx, d.dy]);
-    } else if d.phase == Phase::Move
-        && let Some(cb) = &state.callbacks.on_drag_delta
-    {
-        cb(state.widget_id.clone(), [d.dx, d.dy]);
+        Phase::Up => {
+            if d.data > 0.5
+                && let Some(cb) = &state.callbacks.on_drag_phase
+            {
+                let phase = if d.cancelled() {
+                    IslandDragPhase::Cancel
+                } else {
+                    IslandDragPhase::Up
+                };
+                cb(state.widget_id.clone(), phase, [d.dx, d.dy]);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+            d.data = 0.0;
+        }
     }
 }
 
@@ -148,15 +186,13 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
 
     let drag_handle = row()
         .key("detached-drag-handle")
-        .role("button")
+        .role("heading")
         .label(copy.drag_module)
         .gap(5.0)
         .center_y()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .hit()
-        .on_drag(dispatch_detached_drag)
         .child(el().size(6.0, 6.0).radius(3.0).fill(accent))
         .child(
             text(s.title.clone())
@@ -233,9 +269,10 @@ fn render_detached_body(s: &DetachedIslandState) -> El {
     );
 
     if let Some(tree) = &s.tree {
-        let surface_dark = s.dark_mode && !s.style_mode.is_cream_warm();
+        let (widget_bg, surface_dark) =
+            widget_background_for_island_style(s.style_mode, s.dark_mode);
         let widget_palette = resolve_widget_palette(
-            &WidgetBackground::SystemGlass,
+            &widget_bg,
             WidgetRenderMode::FullColor,
             surface_dark,
             s.reduce_transparency,
@@ -336,23 +373,14 @@ fn render_detached_body(s: &DetachedIslandState) -> El {
 }
 
 /// Declarative Rune view for a standalone detached floating NanoIsland module.
+///
+/// Always preserves the exact same root canvas & card DOM tree across `hidden_for_bridge` toggles
+/// (using `.opacity(0.0)` instead of swapping elements) so active Rune `.on_drag` capture never
+/// breaks when crossing the Liquid Bridge merge threshold.
 pub fn detached_island_view(s: &DetachedIslandState) -> El {
     let (w, h) = s.size_dip();
-    if s.hidden_for_bridge {
-        // Keep the keyed drag handle mounted & transparent so Win32 mouse capture stays intact
-        // while the main island's unified GPU Liquid Bridge canvas renders the merged capsules.
-        return el()
-            .key(format!("detached-island-{}", s.widget_id))
-            .size(w, h)
-            .motion(Spring::NONE)
-            .child(
-                el().key("detached-drag-handle")
-                    .size(w, h)
-                    .hit()
-                    .on_drag(dispatch_detached_drag),
-            );
-    }
-
+    let (win_w, win_h) = s.window_size_dip();
+    let pad = ISLAND_DETACHED_SHADOW_PAD_DIP;
     let palette = island_palette_for_style_tinted(
         s.dark_mode,
         s.style_mode,
@@ -369,8 +397,9 @@ pub fn detached_island_view(s: &DetachedIslandState) -> El {
         .child(render_detached_header(s))
         .child(render_detached_body(s));
 
-    let base = el()
-        .key(format!("detached-island-{}", s.widget_id))
+    let card_base = el()
+        .key(format!("detached-island-card-{}", s.widget_id))
+        .absolute(pad, pad)
         .size(w, h)
         .motion(if s.reduce_motion {
             Spring::NONE
@@ -381,17 +410,25 @@ pub fn detached_island_view(s: &DetachedIslandState) -> El {
         .on_hover_change(|state: &mut DetachedIslandState, inside: bool, _| {
             state.hovered = inside;
         })
+        .on_drag(dispatch_detached_drag)
         .child(inner);
 
-    island_surface_chrome_with_blur(
-        base,
+    let card = island_surface_chrome_with_blur(
+        card_base,
         s.style_mode,
         s.dark_mode,
         s.reduce_transparency,
         Some(s.blur_percent),
-        20.0,
+        ISLAND_DETACHED_RADIUS_DIP,
         &palette,
     )
+    .opacity(if s.hidden_for_bridge { 0.0 } else { 1.0 })
+    .transition(Transition::none());
+
+    el().key(format!("detached-island-{}", s.widget_id))
+        .size(win_w, win_h)
+        .motion(Spring::NONE)
+        .child(card)
 }
 
 /// Rune window entry adapter matching `fn(&DetachedIslandState, &mut Cx<DetachedIslandState>) -> El`.

@@ -5,8 +5,9 @@ pub(crate) fn gallery_spec(
     visible: bool,
     controller: &std::sync::Arc<std::sync::Mutex<crate::widgets::DesktopWidgetsController>>,
 ) -> rune::AnyWindowSpec {
-    use shell_ui::popover::gallery_window::{Gallery, SIZE, view};
+    use shell_ui::popover::gallery_window::{Gallery, SIZE, gallery_poll, view};
     let spec = rune::AppSpec {
+        poll: Some(gallery_poll),
         scenes: &[
             ("library-light", |s: &mut Gallery| s.dark = false),
             ("library-dark", |s: &mut Gallery| s.dark = true),

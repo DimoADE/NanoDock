@@ -17,8 +17,8 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-const MAX_VISIBLE_DEVICES: usize = 3;
-const MAX_VISIBLE_IM: usize = 3;
+const MAX_VISIBLE_DEVICES: usize = 10;
+const MAX_VISIBLE_IM: usize = 10;
 
 struct PrivacyRowSpec<'a> {
     key: &'static str,
@@ -381,7 +381,7 @@ fn render_wireless_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiL
             palette,
         );
     }
-    let mut list = col().key("island-wireless-list").w_full().grow(1.0).gap(4.0);
+    let mut list = col().key("island-wireless-list").w_full().gap(4.0);
     for (idx, dev) in list_data.iter().take(MAX_VISIBLE_DEVICES).enumerate() {
         if idx > 0 {
             list = list.child(render_divider(palette));
@@ -523,7 +523,7 @@ fn render_im_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale)
             palette,
         );
     }
-    let mut list = col().key("island-im-list").w_full().grow(1.0).gap(4.0);
+    let mut list = col().key("island-im-list").w_full().gap(4.0);
     for (idx, entry) in unreads.iter().take(MAX_VISIBLE_IM).enumerate() {
         if idx > 0 {
             list = list.child(render_divider(palette));

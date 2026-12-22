@@ -4,7 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shell_compositor::island_surface::{
-    IslandDockEdge, IslandHorizontalAlign, apply_oled_shift_px,
+    IslandDockEdge, IslandHorizontalAlign, apply_oled_shift_for_edge_px,
 };
 use shell_compositor::{BackdropStyle, RectPx};
 use shell_island_core::{DEFAULT_PAGE_ORDER, DEFAULT_RESIDENT_ORDER, IslandResidentKind};
@@ -76,13 +76,14 @@ pub(crate) fn prefs_to_v2_config(prefs: &NanoIslandPreferences) -> NanoIslandV2C
     }
 }
 
-/// Applies OLED anti-burn-in pixel shifting to a compact island rectangle when enabled, returning
-/// `(shifted_rect_px, shift_dip)` clamped safely inside `monitor_bounds_px`.
-pub(crate) fn apply_compact_oled_shift_px(
+/// Applies OLED anti-burn-in pixel shifting to a compact island rectangle while respecting the
+/// attached screen edge (`EdgeNotch` suppresses perpendicular shift so concave ears never detach).
+pub(crate) fn apply_compact_oled_shift_for_edge_px(
     rect_px: RectPx,
     monitor_bounds_px: RectPx,
     dpi_scale: f32,
-    horizontal: bool,
+    edge: IslandDockEdge,
+    flush_to_edge: bool,
     enabled: bool,
 ) -> (RectPx, (f32, f32)) {
     if !enabled {
@@ -93,16 +94,61 @@ pub(crate) fn apply_compact_oled_shift_px(
     } else {
         1.0
     };
+    let horizontal = !matches!(
+        edge,
+        IslandDockEdge::LeftVertical | IslandDockEdge::RightVertical
+    );
     let bucket = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() / 60)
         .unwrap_or(0);
-    let (dx_dip, dy_dip) = compute_oled_shift_dip(bucket, horizontal);
+    let (raw_dx_dip, raw_dy_dip) = compute_oled_shift_dip(bucket, horizontal);
+    let (dx_dip, dy_dip) = if flush_to_edge {
+        if horizontal {
+            (raw_dx_dip, 0.0)
+        } else {
+            (0.0, raw_dy_dip)
+        }
+    } else {
+        (raw_dx_dip, raw_dy_dip)
+    };
     let dx_px = (dx_dip * scale).round() as i32;
     let dy_px = (dy_dip * scale).round() as i32;
     (
-        apply_oled_shift_px(rect_px, dx_px, dy_px, monitor_bounds_px),
+        apply_oled_shift_for_edge_px(
+            rect_px,
+            dx_px,
+            dy_px,
+            edge,
+            flush_to_edge,
+            monitor_bounds_px,
+        ),
         (dx_dip, dy_dip),
+    )
+}
+
+/// Applies OLED anti-burn-in pixel shifting to a compact island rectangle when enabled, returning
+/// `(shifted_rect_px, shift_dip)` clamped safely inside `monitor_bounds_px`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_compact_oled_shift_px(
+    rect_px: RectPx,
+    monitor_bounds_px: RectPx,
+    dpi_scale: f32,
+    horizontal: bool,
+    enabled: bool,
+) -> (RectPx, (f32, f32)) {
+    let edge = if horizontal {
+        IslandDockEdge::TopFloating
+    } else {
+        IslandDockEdge::LeftVertical
+    };
+    apply_compact_oled_shift_for_edge_px(
+        rect_px,
+        monitor_bounds_px,
+        dpi_scale,
+        edge,
+        false,
+        enabled,
     )
 }
 

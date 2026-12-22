@@ -111,6 +111,8 @@ pub(crate) fn build_island_window_spec(
                     style_mode: st.config.style_mode,
                     reduce_transparency: st.reduce_transparency,
                     phase: st.phase,
+                    edge_notch_active: st.is_effective_edge_notch(),
+                    has_bridge_drag: st.bridge_drag.is_some(),
                     capsule_rect_dip: rect,
                     capsule_radius_dip,
                     detached_rect_dip,
@@ -194,12 +196,20 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     let init_rt = runtime.effective_reduce_transparency();
     let init_rm = runtime.effective_reduce_motion();
     let init_locale = runtime.locale();
+    let init_blur = runtime
+        .settings_store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settings()
+        .preferences
+        .blur;
     island_handle.update_if(move |st, _| {
         st.callbacks = callbacks;
         if !is_headless {
             st.dark_mode = init_dark;
             st.reduce_transparency = init_rt;
             st.reduce_motion = init_rm;
+            st.blur_percent = init_blur;
             st.locale = init_locale;
         }
         false
@@ -213,6 +223,7 @@ pub(crate) fn wire_island_callbacks_and_hooks(
         live_hwnds,
         pending_media: Arc::new(Mutex::new(None)),
         pending_ecology: Arc::new(Mutex::new(None)),
+        pending_cursor_tick: Arc::new(Mutex::new(None)),
     });
     runtime.register_island_hooks(hooks);
 
@@ -378,6 +389,7 @@ fn build_island_callbacks(
 }
 
 type PendingEcologyBatch = (Vec<isize>, Vec<isize>);
+type PendingCursorTick = (Option<(i32, i32)>, bool, u64);
 
 struct LiveIslandHooks {
     runtime: Weak<ShellRuntime>,
@@ -387,6 +399,7 @@ struct LiveIslandHooks {
     live_hwnds: Arc<RwLock<Vec<isize>>>,
     pending_media: Arc<Mutex<Option<Option<IslandMediaActivity>>>>,
     pending_ecology: Arc<Mutex<Option<PendingEcologyBatch>>>,
+    pending_cursor_tick: Arc<Mutex<Option<PendingCursorTick>>>,
 }
 
 impl LiveIslandHooks {
@@ -590,6 +603,60 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         });
     }
 
+    fn on_cursor_poller_tick(
+        &self,
+        cursor_px: Option<(i32, i32)>,
+        mouse_pressed_edge: bool,
+        now_ms: u64,
+    ) {
+        if !self.visible_for_hud.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let should_schedule = self
+            .pending_cursor_tick
+            .lock()
+            .map(|mut pending| {
+                let was_none = pending.is_none();
+                let merged_click = mouse_pressed_edge || pending.as_ref().is_some_and(|prev| prev.1);
+                *pending = Some((cursor_px, merged_click, now_ms));
+                was_none
+            })
+            .unwrap_or(false);
+        if should_schedule {
+            let ctrl_arc = Arc::clone(&self.controller);
+            let pending_tick = Arc::clone(&self.pending_cursor_tick);
+            let rt_ui = Arc::clone(&rt);
+            rt.menubar_handle.update_if(move |_, _| {
+                let latest = pending_tick.lock().ok().and_then(|mut g| g.take());
+                if let Some((cursor, clicked, ts_ms)) = latest
+                    && let Ok(mut ctrl) = ctrl_arc.lock()
+                {
+                    ctrl.on_cursor_poller_tick(cursor, clicked, ts_ms, &rt_ui);
+                }
+                false
+            });
+        }
+    }
+
+    fn on_external_foreground_changed(&self) {
+        if !self.visible_for_hud.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let ctrl_arc = Arc::clone(&self.controller);
+        rt.menubar_handle.update_if(move |_, _| {
+            if let Ok(mut ctrl) = ctrl_arc.lock() {
+                ctrl.on_external_foreground_changed();
+            }
+            false
+        });
+    }
+
     fn sync_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]) {
         let Some(rt) = self.runtime.upgrade() else {
             return;
@@ -659,6 +726,27 @@ impl IslandRuntimeHooks for LiveIslandHooks {
     fn ingest_im_notification(&self, app_id: &str, title: &str, body: &str) {
         self.module_hub
             .ingest_im_notification(app_id, title, body);
+    }
+
+    fn ingest_im_notification_ex(
+        &self,
+        app_id: &str,
+        app_name: &str,
+        title: &str,
+        body: &str,
+        emit_alert: bool,
+    ) {
+        self.module_hub
+            .ingest_im_notification_ex(app_id, app_name, title, body, emit_alert);
+    }
+
+    fn ingest_im_window_flash(&self, hwnd: isize, app_id_or_exe: &str, title: &str) {
+        self.module_hub
+            .ingest_im_window_flash(hwnd, app_id_or_exe, title);
+    }
+
+    fn sync_wireless_devices(&self, devices: Vec<shell_island_sense::RawWirelessDevice>) {
+        self.module_hub.sync_external_wireless_devices(devices);
     }
 
     fn shutdown(&self) {

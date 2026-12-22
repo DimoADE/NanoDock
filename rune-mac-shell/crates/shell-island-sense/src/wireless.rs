@@ -83,8 +83,13 @@ impl Default for WirelessMonitorConfig {
 pub struct WirelessMonitor {
     config: WirelessMonitorConfig,
     compat_rules: Vec<DeviceCompatRule>,
-    /// External 2.4G receiver or vendor-SDK supplied devices merged alongside Win32 BT discovery.
+    /// External 2.4G receiver or vendor-SDK supplied devices merged alongside BT discovery.
     external_devices: HashMap<String, RawWirelessDevice>,
+    /// Bulk-synced external Bluetooth devices (e.g. WinRT discovery from `OsServicesHub`),
+    /// replaced wholesale on each sync so stale disconnected devices are pruned cleanly.
+    external_bluetooth_devices: HashMap<String, RawWirelessDevice>,
+    /// Latest Win32 `BluetoothFindFirstDevice` discovery results.
+    last_win32_bt_devices: Vec<RawWirelessDevice>,
     /// Optional battery overrides (e.g. from GATT/HID probes) keyed by `device_id`.
     battery_overrides: HashMap<String, u8>,
     /// Ordered list of pinned `device_id`s (strictly `len() <= MAX_PINNED_WIRELESS_DEVICES`).
@@ -107,6 +112,8 @@ impl WirelessMonitor {
             config,
             compat_rules: default_compat_rules(),
             external_devices: HashMap::new(),
+            external_bluetooth_devices: HashMap::new(),
+            last_win32_bt_devices: Vec::new(),
             battery_overrides: HashMap::new(),
             pinned_ids: Vec::new(),
             alerted_low_battery: HashSet::new(),
@@ -145,7 +152,35 @@ impl WirelessMonitor {
         if !self.config.enabled {
             return Vec::new();
         }
-        let merged = self.collect_external_raw();
+        let merged = if self.last_win32_bt_devices.is_empty()
+            && self.external_bluetooth_devices.is_empty()
+        {
+            self.collect_external_raw()
+        } else {
+            self.build_merged_raw()
+        };
+        self.reconcile_devices(&merged)
+    }
+
+    /// Bulk-replaces externally discovered Bluetooth peripherals (e.g. WinRT devices bridged
+    /// from `OsServicesHub`), pruning stale/disconnected entries while preserving explicit
+    /// 2.4GHz devices registered via [`Self::ingest_external_device`] and non-overlapping
+    /// Win32 Bluetooth discoveries.
+    pub fn sync_external_bluetooth_devices(
+        &mut self,
+        devices: Vec<RawWirelessDevice>,
+    ) -> Vec<IslandAlertBanner> {
+        self.external_bluetooth_devices.clear();
+        for dev in devices {
+            if !dev.device_id.trim().is_empty() {
+                self.external_bluetooth_devices
+                    .insert(dev.device_id.clone(), dev);
+            }
+        }
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let merged = self.build_merged_raw();
         self.reconcile_devices(&merged)
     }
 
@@ -166,6 +201,9 @@ impl WirelessMonitor {
         }
         if let Some(ext) = self.external_devices.get_mut(device_id) {
             ext.battery_percent = battery_percent.map(|p| p.min(100));
+        }
+        if let Some(ext_bt) = self.external_bluetooth_devices.get_mut(device_id) {
+            ext_bt.battery_percent = battery_percent.map(|p| p.min(100));
         }
         if !self.config.enabled {
             return Vec::new();
@@ -218,22 +256,19 @@ impl WirelessMonitor {
         self.reconcile_discovered_bluetooth(raw)
     }
 
-    /// Reconciles pre-discovered Bluetooth devices alongside registered external devices
-    /// (e.g. 2.4GHz USB receivers) without invoking any blocking Win32 Bluetooth APIs.
+    /// Reconciles pre-discovered Bluetooth devices alongside synced external Bluetooth devices
+    /// and registered external devices (e.g. 2.4GHz USB receivers) without invoking any blocking
+    /// Win32 Bluetooth APIs.
     pub fn reconcile_discovered_bluetooth(
         &mut self,
-        mut raw_bt: Vec<RawWirelessDevice>,
+        raw_bt: Vec<RawWirelessDevice>,
     ) -> Vec<IslandAlertBanner> {
+        self.last_win32_bt_devices = raw_bt;
         if !self.config.enabled {
             return Vec::new();
         }
-        let existing_ids: HashSet<String> = raw_bt.iter().map(|d| d.device_id.clone()).collect();
-        for ext in self.external_devices.values() {
-            if !existing_ids.contains(&ext.device_id) {
-                raw_bt.push(ext.clone());
-            }
-        }
-        self.reconcile_devices(&raw_bt)
+        let merged = self.build_merged_raw();
+        self.reconcile_devices(&merged)
     }
 
     /// Deterministically reconciles a list of raw devices against compatibility rules, pin
@@ -300,6 +335,65 @@ impl WirelessMonitor {
         let mut alerts = Vec::new();
         self.evaluate_low_battery_alerts(&mut alerts);
         alerts
+    }
+
+    fn build_merged_raw(&self) -> Vec<RawWirelessDevice> {
+        let mut ext_bt_list: Vec<RawWirelessDevice> =
+            self.external_bluetooth_devices.values().cloned().collect();
+        let ext_bt_ids: HashSet<String> = ext_bt_list.iter().map(|d| d.device_id.clone()).collect();
+        let ext_bt_macs: HashSet<String> = ext_bt_list
+            .iter()
+            .filter_map(|d| extract_bt_mac_hex(&d.device_id))
+            .collect();
+        let ext_bt_names: HashSet<String> = ext_bt_list
+            .iter()
+            .map(|d| d.name.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+
+        // Inherit Bluetooth Class-of-Device from matching Win32 discoveries when WinRT leaves it 0.
+        for ext_bt in &mut ext_bt_list {
+            if ext_bt.class_of_device != 0 {
+                continue;
+            }
+            let ext_mac = extract_bt_mac_hex(&ext_bt.device_id);
+            let ext_name = ext_bt.name.trim().to_ascii_lowercase();
+            if let Some(win32_match) = self.last_win32_bt_devices.iter().find(|w| {
+                w.class_of_device != 0
+                    && (w.device_id == ext_bt.device_id
+                        || (ext_mac.is_some() && extract_bt_mac_hex(&w.device_id) == ext_mac)
+                        || (!ext_name.is_empty()
+                            && w.name.trim().to_ascii_lowercase() == ext_name))
+            }) {
+                ext_bt.class_of_device = win32_match.class_of_device;
+            }
+        }
+
+        let mut out = Vec::with_capacity(
+            self.last_win32_bt_devices.len() + ext_bt_list.len() + self.external_devices.len(),
+        );
+        for win32_dev in &self.last_win32_bt_devices {
+            let mac_overlap = extract_bt_mac_hex(&win32_dev.device_id)
+                .is_some_and(|mac| ext_bt_macs.contains(&mac));
+            let name_overlap = {
+                let name_low = win32_dev.name.trim().to_ascii_lowercase();
+                !name_low.is_empty() && ext_bt_names.contains(&name_low)
+            };
+            if ext_bt_ids.contains(&win32_dev.device_id) || mac_overlap || name_overlap {
+                continue;
+            }
+            if self.external_devices.contains_key(&win32_dev.device_id) {
+                continue;
+            }
+            out.push(win32_dev.clone());
+        }
+        for ext_bt in ext_bt_list {
+            if !self.external_devices.contains_key(&ext_bt.device_id) {
+                out.push(ext_bt);
+            }
+        }
+        out.extend(self.external_devices.values().cloned());
+        out
     }
 
     fn collect_external_raw(&self) -> Vec<RawWirelessDevice> {
@@ -477,6 +571,19 @@ fn clean_device_name(name: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+fn extract_bt_mac_hex(device_id: &str) -> Option<String> {
+    let candidate = device_id
+        .rsplit_once('-')
+        .map(|(_, tail)| tail)
+        .or_else(|| device_id.strip_prefix("bt:"))?;
+    let hex: String = candidate
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (hex.len() == 12).then_some(hex)
 }
 
 struct BtFindGuard(HBLUETOOTH_DEVICE_FIND);

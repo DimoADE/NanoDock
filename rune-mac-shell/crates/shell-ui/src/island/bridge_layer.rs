@@ -14,9 +14,9 @@ use super::copy::{island_copy, island_v2_page_title};
 use super::expanded::render_expanded_card;
 use super::overlays::render_alert_banner;
 use super::state::{
-    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
-    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
-    ISLAND_PAGE_SHELF_CLIP, IslandPhase, IslandStyleMode, NanoIslandState,
+    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_DETACHED_RADIUS_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK,
+    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandPhase, IslandStyleMode, NanoIslandState,
 };
 
 /// Builds the [`LiquidBridgeSpec`] connecting the main capsule (`main_rect`) and a dragged
@@ -46,7 +46,7 @@ pub fn build_liquid_bridge_spec(
     } else {
         main_rect[2].min(main_rect[3]) * 0.5
     };
-    let radius_b = 20.0_f32.min(detached_rect[2].min(detached_rect[3]) * 0.5);
+    let radius_b = ISLAND_DETACHED_RADIUS_DIP.min(detached_rect[2].min(detached_rect[3]) * 0.5);
 
     let dark = s.effective_dark();
     let palette = island_palette_for_style_tinted(

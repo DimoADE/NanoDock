@@ -7,8 +7,9 @@ use rune::Tx;
 use shell_island_core::IslandAlertKind;
 
 use super::model::{
-    ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, IslandBridgeAutoAnim,
-    IslandPhase, IslandStepResult, rect_edge_gap_dip_f32,
+    ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP,
+    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, IslandBridgeAutoAnim, IslandPhase, IslandStepResult,
+    rect_edge_gap_dip_f32,
 };
 use super::state::NanoIslandState;
 
@@ -17,8 +18,8 @@ pub(super) const ISLAND_EXPAND_DAMPING: f32 = 0.90;
 pub(super) const ISLAND_COLLAPSE_RESPONSE_S: f32 = 0.18;
 pub(super) const ISLAND_BRIDGE_RESPONSE_S: f32 = 0.16;
 pub(super) const ISLAND_REDUCE_MOTION_FADE_RESPONSE_S: f32 = 0.024;
-pub(super) const ISLAND_DETACH_SPRING_RESPONSE_S: f32 = 0.20;
-pub(super) const ISLAND_DETACH_SPRING_DAMPING: f32 = 0.92;
+pub(super) const ISLAND_DETACH_SPRING_RESPONSE_S: f32 = 0.34;
+pub(super) const ISLAND_DETACH_SPRING_DAMPING: f32 = 0.86;
 
 impl NanoIslandState {
     /// Returns `true` while expand/collapse or edge-reveal springs are still in motion.
@@ -60,7 +61,7 @@ impl NanoIslandState {
         self.bridge_opacity.set_target(target.clamp(0.0, 1.0));
     }
 
-    fn step_timers(&mut self, dt: f32) -> bool {
+    fn step_timers(&mut self, dt: f32, step_handoff: bool) -> bool {
         let mut structure_changed = false;
         if self.expand_grace_secs > 0.0 {
             self.expand_grace_secs = (self.expand_grace_secs - dt).max(0.0);
@@ -78,6 +79,40 @@ impl NanoIslandState {
                     self.apply_expand_target(1.0);
                 }
             }
+        }
+        if let Some(rem) = self.leave_delay_secs.as_mut() {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.leave_delay_secs = None;
+                if self.phase == IslandPhase::Expanded
+                    && !self.keep_expanded
+                    && self.bridge_drag.is_none()
+                {
+                    self.pointer_inside = false;
+                    self.expand_grace_secs = 0.0;
+                    self.collapse();
+                    structure_changed = true;
+                }
+            }
+        }
+        let mut handoff_expired = false;
+        if step_handoff
+            && let Some(drag) = self.bridge_drag.as_mut()
+            && let Some(rem) = drag.handoff_hold_secs.as_mut()
+        {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                handoff_expired = true;
+            }
+        }
+        if handoff_expired {
+            self.bridge_drag = None;
+            self.bridge_opacity.snap(0.0);
+            let _ = self.set_phase(IslandPhase::Compact);
+            if !self.pointer_inside {
+                self.arm_auto_hide_if_enabled();
+            }
+            structure_changed = true;
         }
         if let Some(hud) = self.system_hud.as_mut() {
             hud.expires_in_secs -= dt;
@@ -130,6 +165,8 @@ impl NanoIslandState {
         let mut needs_frame = false;
         let mut structure_changed = false;
         let mut auto_finish = false;
+        let mut dispatch_detach: Option<(String, [f32; 2])> = None;
+        let mut enter_detach_phase = false;
         let main_rect =
             self.current_capsule_rect_dip(self.canvas_size_dip.0, self.canvas_size_dip.1);
         if let Some(drag) = &mut self.bridge_drag {
@@ -159,14 +196,25 @@ impl NanoIslandState {
                             0.0
                         };
                         if !keep && self.phase != IslandPhase::DraggingDetach {
-                            structure_changed |= self.set_phase(IslandPhase::DraggingDetach);
-                            self.apply_bridge_opacity_target(0.0);
+                            enter_detach_phase = true;
                         }
                         let dist = (rendered[0] - target_xy_dip[0])
                             .hypot(rendered[1] - target_xy_dip[1]);
                         if !still || dist <= 1.25 {
-                            let _ = self.set_phase(IslandPhase::DraggingDetach);
-                            auto_finish = true;
+                            drag.spring.snap(target_xy_dip);
+                            drag.detached_rect_dip[0] = target_xy_dip[0];
+                            drag.detached_rect_dip[1] = target_xy_dip[1];
+                            drag.gap_dip = ISLAND_BRIDGE_RELEASE_GAP_DIP + 16.0;
+                            drag.bridge_t = 0.0;
+                            drag.auto_anim = None;
+                            drag.handoff_hold_secs = Some(ISLAND_DETACH_HANDOFF_TIMEOUT_SECS);
+                            if !drag.detach_dispatched {
+                                drag.detach_dispatched = true;
+                                dispatch_detach = Some((drag.widget_id.clone(), target_xy_dip));
+                            }
+                            enter_detach_phase = true;
+                            needs_frame = false;
+                            structure_changed = true;
                         }
                     }
                     IslandBridgeAutoAnim::Merging { target_xy_dip } => {
@@ -181,6 +229,15 @@ impl NanoIslandState {
                     }
                 }
             }
+        }
+        if enter_detach_phase {
+            structure_changed |= self.set_phase(IslandPhase::DraggingDetach);
+            self.apply_bridge_opacity_target(0.0);
+        }
+        if let Some((widget_id, target_xy)) = dispatch_detach
+            && let Some(cb) = &self.callbacks.on_detach_module
+        {
+            cb(widget_id, target_xy);
         }
         if auto_finish {
             let _ = self.finish_detach_drag();
@@ -231,8 +288,12 @@ impl NanoIslandState {
             0.0
         };
 
+        let had_handoff_before = self
+            .bridge_drag
+            .as_ref()
+            .is_some_and(|d| d.handoff_hold_secs.is_some());
         let (springs_need_frame, spring_changed) = self.step_springs(spring_dt);
-        let timer_changed = self.step_timers(timer_dt);
+        let timer_changed = self.step_timers(timer_dt, had_handoff_before);
         let needs_frame = springs_need_frame || self.has_animating_springs();
         let mut structure_changed = timer_changed || spring_changed;
 
@@ -262,15 +323,21 @@ impl NanoIslandState {
             None
         };
 
+        let handoff_hold_secs = self
+            .bridge_drag
+            .as_ref()
+            .and_then(|d| d.handoff_hold_secs);
         let next_wake_secs = if needs_frame {
             None
         } else {
             min_positive_timer([
                 self.hover_timer_secs,
+                self.leave_delay_secs,
                 self.auto_hide_timer_secs,
                 self.wake_banner_timer_secs,
                 self.system_hud.as_ref().map(|h| h.expires_in_secs),
                 ambient_wake_secs,
+                handoff_hold_secs,
             ])
         };
         IslandStepResult {
@@ -309,7 +376,7 @@ pub fn nano_island_poll(s: &mut NanoIslandState, now: f64, tx: &mut Tx) -> bool 
     res.structure_changed
 }
 
-fn min_positive_timer(timers: [Option<f32>; 5]) -> Option<f32> {
+fn min_positive_timer<const N: usize>(timers: [Option<f32>; N]) -> Option<f32> {
     timers
         .into_iter()
         .flatten()

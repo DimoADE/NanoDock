@@ -65,6 +65,51 @@ impl ShellRuntime {
         self.handle_window_flash_event_at(ev, monotonic_now_ms())
     }
 
+    /// Forwards an incoming `HSHELL_FLASH` event directly into NanoIsland's IM unread monitor
+    /// (independent of Dock reduce-motion/bounce debounce) so WeChat 4.x / QQ NT / Feishu /
+    /// DingTalk / WeCom background flashes always trigger IM unread alerts.
+    pub fn forward_window_flash_to_island(&self, ev: &WindowFlashEvent) {
+        let (app_id, title) = {
+            let entries = self
+                .dock_entries
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let matched = ev
+                .app_id
+                .as_deref()
+                .and_then(|id| {
+                    entries
+                        .iter()
+                        .find(|e| e.app_id == id || e.app_id.eq_ignore_ascii_case(id))
+                })
+                .or_else(|| {
+                    (ev.hwnd != 0)
+                        .then(|| {
+                            entries.iter().find(|e| {
+                                e.hwnds.contains(&ev.hwnd)
+                                    || e.windows.iter().any(|w| w.hwnd == ev.hwnd)
+                            })
+                        })
+                        .flatten()
+                });
+            let id_str = matched
+                .map(|e| e.app_id.clone())
+                .or_else(|| ev.app_id.clone())
+                .unwrap_or_default();
+            let title_str = matched
+                .and_then(|e| {
+                    e.windows
+                        .iter()
+                        .find(|w| w.hwnd == ev.hwnd)
+                        .map(|w| w.title.clone())
+                        .or_else(|| Some(e.title.clone()))
+                })
+                .unwrap_or_default();
+            (id_str, title_str)
+        };
+        self.ingest_island_im_window_flash(ev.hwnd, &app_id, &title);
+    }
+
     /// Deterministic timestamped variant of [`Self::handle_window_flash_event`] for unit tests.
     pub fn handle_window_flash_event_at(&self, ev: &WindowFlashEvent, now_ms: u64) -> bool {
         if self.effective_reduce_motion() || self.fullscreen_active.load(Ordering::Acquire) {

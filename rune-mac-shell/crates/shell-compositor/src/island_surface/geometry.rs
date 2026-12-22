@@ -20,6 +20,17 @@ pub const ISLAND_AUTO_HIDE_PROBE_LENGTH_DIP: f32 = 72.0;
 /// Auto-hide edge probe strip thickness (DIPs) perpendicular to the docked axis.
 pub const ISLAND_AUTO_HIDE_PROBE_THICKNESS_DIP: f32 = 6.0;
 
+/// Generous transparent canvas padding (DIPs) around the visible island capsule/notch so `22 DIP`
+/// concave notch ears and `28..34 DIP` soft Gaussian drop shadows never clip at the HWND edge.
+pub const ISLAND_CANVAS_SHADOW_PAD_DIP: f32 = 36.0;
+
+/// Extra wake hot-zone padding (DIPs) added on each side along the docked edge around the
+/// auto-hide edge probe strip (`72 + 42 * 2 = 156 DIP` total along-edge span).
+pub const ISLAND_AUTO_HIDE_WAKE_ALONG_PAD_DIP: f32 = 42.0;
+
+/// Wake hot-zone depth (DIPs) perpendicular to the docked edge for reliable auto-hide reveal.
+pub const ISLAND_AUTO_HIDE_WAKE_DEPTH_DIP: f32 = 20.0;
+
 /// Docking edge mode for NanoIsland on its active monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IslandDockEdge {
@@ -104,8 +115,8 @@ fn aligned_x(
 }
 
 /// Computes the physical virtual-screen [`RectPx`] for the NanoIsland overlay window across all 5
-/// docking modes, honoring MenuBar safe center gaps, monitor clamping, and automatic NanoDock
-/// overlap avoidance when sharing the same edge.
+/// docking modes, anchoring `Center` strictly to the physical monitor center (never drifting with
+/// asymmetric MenuBar gaps), clamping to monitor bounds, and avoiding same-edge NanoDock overlap.
 pub fn compute_island_window_rect_px(input: &IslandPlacementInput) -> RectPx {
     let mon = input.monitor_bounds_px;
     if mon.is_empty() {
@@ -122,24 +133,7 @@ pub fn compute_island_window_rect_px(input: &IslandPlacementInput) -> RectPx {
 
     let (x, y) = match input.island_edge {
         IslandDockEdge::TopMenubarFusion => {
-            let x = match input.menubar_safe_center_gap_px {
-                Some([gap_l, gap_r]) if gap_r > gap_l => {
-                    let gl = gap_l.clamp(mon.left, mon.right);
-                    let gr = gap_r.clamp(gl, mon.right);
-                    if gr > gl {
-                        let centered = gl + ((gr - gl) - w) / 2;
-                        let in_gap = if w <= gr - gl {
-                            clamp_origin(centered, w, gl, gr)
-                        } else {
-                            centered
-                        };
-                        clamp_origin(in_gap, w, mon.left, mon.right)
-                    } else {
-                        aligned_x(input.align, mon.left, mon.right, w, margin_px)
-                    }
-                }
-                _ => aligned_x(input.align, mon.left, mon.right, w, margin_px),
-            };
+            let x = aligned_x(input.align, mon.left, mon.right, w, margin_px);
             let y = clamp_origin(mon.top, h, mon.top, mon.bottom);
             (x, y)
         }
@@ -208,6 +202,44 @@ pub fn compute_island_window_rect_px(input: &IslandPlacementInput) -> RectPx {
     RectPx::new(x, y, x + w, y + h)
 }
 
+/// Computes the maximum symmetric physical-pixel width centered on the physical monitor center
+/// that fits strictly inside `safe_gap_px` (`[gap_l, gap_r]`), i.e.
+/// `2 * min(center - gl, gr - center)` after clamping the gap to `monitor_bounds_px`.
+///
+/// Allows the UI layer to shrink compact island width to clear asymmetric MenuBar menus or tray
+/// icons without ever shifting the island's horizontal center away from the physical screen center.
+/// Returns `None` when `monitor_bounds_px` is empty, `safe_gap_px` is `None`, or the clamped gap
+/// is empty (`gr <= gl`); returns `Some(0)` when a valid gap does not straddle the monitor center.
+pub fn compute_symmetric_safe_width_px(
+    monitor_bounds_px: RectPx,
+    safe_gap_px: Option<[i32; 2]>,
+) -> Option<i32> {
+    if monitor_bounds_px.is_empty() {
+        return None;
+    }
+    let [gap_l, gap_r] = safe_gap_px?;
+    if gap_r <= gap_l {
+        return None;
+    }
+
+    let mon_l = i64::from(monitor_bounds_px.left);
+    let mon_r = i64::from(monitor_bounds_px.right);
+    let gl = i64::from(gap_l).clamp(mon_l, mon_r);
+    let gr = i64::from(gap_r).clamp(mon_l, mon_r);
+    if gr <= gl {
+        return None;
+    }
+
+    // `two_center = 2 * center = mon_l + mon_r`. Using doubled coordinates equals
+    // `2 * min(center - gl, gr - center)` exactly for even monitor widths and avoids losing 1 px
+    // on odd widths.
+    let two_center = mon_l + mon_r;
+    let left_span = two_center - 2 * gl;
+    let right_span = 2 * gr - two_center;
+    let sym_width = left_span.min(right_span).max(0).min(mon_r - mon_l);
+    Some(sym_width as i32)
+}
+
 /// Computes the thin physical-pixel auto-hide edge wake probe strip (`72 DIP × 6 DIP` for top and
 /// bottom edges; `6 DIP × 72 DIP` for left and right edges).
 pub fn compute_auto_hide_probe_rect_px(
@@ -256,66 +288,41 @@ pub fn compute_auto_hide_probe_rect_px(
     }
 }
 
-/// Computes the thin physical-pixel auto-hide edge wake probe strip aligned along the same
-/// horizontal/vertical projection as [`compute_island_window_rect_px`]:
-///
-/// - [`IslandDockEdge::TopFloating`]: placed directly below `menubar_height_px` when active so the
-///   probe avoids colliding with the MenuBar and eliminates vertical jump on reveal.
-/// - [`IslandDockEdge::TopMenubarFusion`]: flush at `mon.top`, centered in
-///   `menubar_safe_center_gap_px` when `align == Center` and a valid gap is present.
-/// - [`IslandDockEdge::BottomEdge`]: sits directly above a same-edge Dock (`dock.top - h`) when
-///   present, or flush at `mon.bottom - h` otherwise.
-/// - [`IslandDockEdge::LeftVertical`] / [`IslandDockEdge::RightVertical`]: centered vertically
-///   within the usable span below `menubar_height_px` (`mon.top + menubar_height_px .. mon.bottom`),
-///   shifting clear of a same-side Dock when present.
-pub fn compute_auto_hide_probe_rect_px_for_input(input: &IslandPlacementInput) -> RectPx {
+/// Shared edge-anchored strip geometry used for both the thin auto-hide probe strip and the
+/// generous screen-space wake hot-zone across all 5 docking edges.
+fn compute_edge_strip_rect_px_for_input(
+    input: &IslandPlacementInput,
+    along_dip: f32,
+    depth_dip: f32,
+) -> RectPx {
     let mon = input.monitor_bounds_px;
     if mon.is_empty() {
         return RectPx::default();
     }
     let s = sanitize_scale(input.scale_factor);
-    let len_px = (ISLAND_AUTO_HIDE_PROBE_LENGTH_DIP * s).round().max(1.0) as i32;
-    let thick_px = (ISLAND_AUTO_HIDE_PROBE_THICKNESS_DIP * s).round().max(1.0) as i32;
+    let along_px = (along_dip * s).round().max(1.0) as i32;
+    let depth_px = (depth_dip * s).round().max(1.0) as i32;
     let margin_px = (ISLAND_EDGE_MARGIN_DIP * s).round() as i32;
     let menubar_h = input.menubar_height_px.max(0);
 
     match input.island_edge {
         IslandDockEdge::TopMenubarFusion => {
-            let w = len_px.min(mon.width());
-            let h = thick_px.min(mon.height());
-            let x = match input.menubar_safe_center_gap_px {
-                Some([gap_l, gap_r])
-                    if input.align == IslandHorizontalAlign::Center && gap_r > gap_l =>
-                {
-                    let gl = gap_l.clamp(mon.left, mon.right);
-                    let gr = gap_r.clamp(gl, mon.right);
-                    if gr > gl {
-                        let centered = gl + ((gr - gl) - w) / 2;
-                        let in_gap = if w <= gr - gl {
-                            clamp_origin(centered, w, gl, gr)
-                        } else {
-                            centered
-                        };
-                        clamp_origin(in_gap, w, mon.left, mon.right)
-                    } else {
-                        aligned_x(input.align, mon.left, mon.right, w, margin_px)
-                    }
-                }
-                _ => aligned_x(input.align, mon.left, mon.right, w, margin_px),
-            };
+            let w = along_px.min(mon.width());
+            let h = depth_px.min(mon.height());
+            let x = aligned_x(input.align, mon.left, mon.right, w, margin_px);
             let y = clamp_origin(mon.top, h, mon.top, mon.bottom);
             RectPx::new(x, y, x + w, y + h)
         }
         IslandDockEdge::TopFloating => {
-            let w = len_px.min(mon.width());
-            let h = thick_px.min(mon.height());
+            let w = along_px.min(mon.width());
+            let h = depth_px.min(mon.height());
             let x = aligned_x(input.align, mon.left, mon.right, w, margin_px);
             let y = clamp_origin(mon.top + menubar_h, h, mon.top, mon.bottom);
             RectPx::new(x, y, x + w, y + h)
         }
         IslandDockEdge::BottomEdge => {
-            let w = len_px.min(mon.width());
-            let h = thick_px.min(mon.height());
+            let w = along_px.min(mon.width());
+            let h = depth_px.min(mon.height());
             let x = aligned_x(input.align, mon.left, mon.right, w, margin_px);
             let mut y = mon.bottom - h;
             if input.dock_edge == Some(IslandDockEdge::BottomEdge)
@@ -329,8 +336,8 @@ pub fn compute_auto_hide_probe_rect_px_for_input(input: &IslandPlacementInput) -
             RectPx::new(x, y, x + w, y + h)
         }
         IslandDockEdge::LeftVertical => {
-            let w = thick_px.min(mon.width());
-            let h = len_px.min(mon.height());
+            let w = depth_px.min(mon.width());
+            let h = along_px.min(mon.height());
             let mut x = mon.left;
             if input.dock_edge == Some(IslandDockEdge::LeftVertical)
                 && let Some(dock) = input.dock_rect_px
@@ -346,8 +353,8 @@ pub fn compute_auto_hide_probe_rect_px_for_input(input: &IslandPlacementInput) -
             RectPx::new(x, y, x + w, y + h)
         }
         IslandDockEdge::RightVertical => {
-            let w = thick_px.min(mon.width());
-            let h = len_px.min(mon.height());
+            let w = depth_px.min(mon.width());
+            let h = along_px.min(mon.height());
             let mut x = mon.right - w;
             if input.dock_edge == Some(IslandDockEdge::RightVertical)
                 && let Some(dock) = input.dock_rect_px
@@ -363,6 +370,38 @@ pub fn compute_auto_hide_probe_rect_px_for_input(input: &IslandPlacementInput) -
             RectPx::new(x, y, x + w, y + h)
         }
     }
+}
+
+/// Computes the thin physical-pixel auto-hide edge wake probe strip aligned along the same
+/// horizontal/vertical projection as [`compute_island_window_rect_px`]:
+///
+/// - [`IslandDockEdge::TopFloating`]: placed directly below `menubar_height_px` when active so the
+///   probe avoids colliding with the MenuBar and eliminates vertical jump on reveal.
+/// - [`IslandDockEdge::TopMenubarFusion`]: flush at `mon.top`, anchored strictly to the physical
+///   monitor center when `align == Center`.
+/// - [`IslandDockEdge::BottomEdge`]: sits directly above a same-edge Dock (`dock.top - h`) when
+///   present, or flush at `mon.bottom - h` otherwise.
+/// - [`IslandDockEdge::LeftVertical`] / [`IslandDockEdge::RightVertical`]: centered vertically
+///   within the usable span below `menubar_height_px` (`mon.top + menubar_height_px .. mon.bottom`),
+///   shifting clear of a same-side Dock when present.
+pub fn compute_auto_hide_probe_rect_px_for_input(input: &IslandPlacementInput) -> RectPx {
+    compute_edge_strip_rect_px_for_input(
+        input,
+        ISLAND_AUTO_HIDE_PROBE_LENGTH_DIP,
+        ISLAND_AUTO_HIDE_PROBE_THICKNESS_DIP,
+    )
+}
+
+/// Computes a generous screen-space physical-pixel wake hot-zone around the hidden auto-hide edge
+/// strip (`72 + 42 * 2 = 156 DIP` wide × `20 DIP` deep on horizontal edges; `20 DIP` wide ×
+/// `156 DIP` tall on vertical edges), clamped to `monitor_bounds_px` and anchored at the exact
+/// same edge and alignment as the island.
+///
+/// For [`IslandDockEdge::TopFloating`], anchors at `mon.top + menubar_height_px` when a MenuBar
+/// is active, or flush at `mon.top` when `menubar_height_px == 0`.
+pub fn compute_auto_hide_wake_zone_px(input: &IslandPlacementInput) -> RectPx {
+    let along_dip = ISLAND_AUTO_HIDE_PROBE_LENGTH_DIP + 2.0 * ISLAND_AUTO_HIDE_WAKE_ALONG_PAD_DIP;
+    compute_edge_strip_rect_px_for_input(input, along_dip, ISLAND_AUTO_HIDE_WAKE_DEPTH_DIP)
 }
 
 /// Returns `true` when `rect_px` physically touches the target screen edge of `monitor_bounds_px`
@@ -408,6 +447,50 @@ pub fn is_island_rect_flush_to_edge(
             vert_overlap
                 && (i64::from(monitor_bounds_px.right) - i64::from(rect_px.right)).abs()
                     <= FLUSH_TOLERANCE_PX
+        }
+    }
+}
+
+/// Returns `true` when `rect_px` sits flush against its effective anchor edge within `<= 2 px`
+/// tolerance, preserving `EdgeNotch` concave cat ears when [`IslandDockEdge::TopFloating`] is
+/// anchored cleanly beneath an active MenuBar (`mon.top + menubar_height_px`).
+///
+/// - [`IslandDockEdge::TopMenubarFusion`]: flush when `|rect.top - mon.top| <= 2`.
+/// - [`IslandDockEdge::TopFloating`]: flush when `|rect.top - (mon.top + menubar_height_px)| <= 2`
+///   or `|rect.top - mon.top| <= 2`.
+/// - [`IslandDockEdge::BottomEdge`], [`IslandDockEdge::LeftVertical`],
+///   [`IslandDockEdge::RightVertical`]: flush when touching the corresponding physical monitor
+///   edge within `<= 2 px` (a same-edge Dock's clearance pushes the island away from that edge and
+///   naturally downgrades `EdgeNotch` to `Capsule`).
+pub fn is_island_rect_flush_to_anchor_edge(
+    rect_px: RectPx,
+    monitor_bounds_px: RectPx,
+    edge: IslandDockEdge,
+    menubar_height_px: i32,
+    dock_edge: Option<IslandDockEdge>,
+    dock_rect_px: Option<RectPx>,
+) -> bool {
+    const FLUSH_TOLERANCE_PX: i64 = 2;
+    let _ = (dock_edge, dock_rect_px);
+    if rect_px.is_empty() || monitor_bounds_px.is_empty() {
+        return false;
+    }
+    match edge {
+        IslandDockEdge::TopFloating => {
+            let horiz_overlap =
+                rect_px.right > monitor_bounds_px.left && rect_px.left < monitor_bounds_px.right;
+            let menubar_anchor_top =
+                i64::from(monitor_bounds_px.top) + i64::from(menubar_height_px.max(0));
+            horiz_overlap
+                && ((i64::from(rect_px.top) - menubar_anchor_top).abs() <= FLUSH_TOLERANCE_PX
+                    || (i64::from(rect_px.top) - i64::from(monitor_bounds_px.top)).abs()
+                        <= FLUSH_TOLERANCE_PX)
+        }
+        IslandDockEdge::TopMenubarFusion
+        | IslandDockEdge::BottomEdge
+        | IslandDockEdge::LeftVertical
+        | IslandDockEdge::RightVertical => {
+            is_island_rect_flush_to_edge(rect_px, monitor_bounds_px, edge)
         }
     }
 }
@@ -611,4 +694,35 @@ pub fn apply_oled_shift_px(
     let x = shifted_x.clamp(min_x, max_x) as i32;
     let y = shifted_y.clamp(min_y, max_y) as i32;
     RectPx::new(x, y, (i64::from(x) + w) as i32, (i64::from(y) + h) as i32)
+}
+
+/// Applies an OLED anti-burn-in pixel shift `(dx_px, dy_px)` to `rect_px` while clamping strictly
+/// inside `monitor_bounds_px`, suppressing the shift axis perpendicular to the docked edge when
+/// `flush_to_edge` is `true` (`EdgeNotch` mode).
+///
+/// - Horizontal edges (`TopMenubarFusion`, `TopFloating`, `BottomEdge`) with `flush_to_edge`:
+///   `dy_px` is zeroed so concave notch ears never detach vertically from the monitor or MenuBar.
+/// - Vertical edges (`LeftVertical`, `RightVertical`) with `flush_to_edge`:
+///   `dx_px` is zeroed so concave notch ears never detach horizontally from the monitor edge.
+/// - Floating capsule mode (`flush_to_edge == false`): applies both axes identically to
+///   [`apply_oled_shift_px`].
+pub fn apply_oled_shift_for_edge_px(
+    rect_px: RectPx,
+    dx_px: i32,
+    dy_px: i32,
+    edge: IslandDockEdge,
+    flush_to_edge: bool,
+    monitor_bounds_px: RectPx,
+) -> RectPx {
+    let (eff_dx, eff_dy) = if flush_to_edge {
+        match edge {
+            IslandDockEdge::TopMenubarFusion
+            | IslandDockEdge::TopFloating
+            | IslandDockEdge::BottomEdge => (dx_px, 0),
+            IslandDockEdge::LeftVertical | IslandDockEdge::RightVertical => (0, dy_px),
+        }
+    } else {
+        (dx_px, dy_px)
+    };
+    apply_oled_shift_px(rect_px, eff_dx, eff_dy, monitor_bounds_px)
 }

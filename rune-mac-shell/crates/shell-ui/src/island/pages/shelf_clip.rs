@@ -18,8 +18,9 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-const MAX_VISIBLE_SHELF_SLOTS: usize = 4;
-const MAX_VISIBLE_CLIP_ROWS: usize = 4;
+const SHELF_SLOTS_PER_ROW: usize = 4;
+const MAX_VISIBLE_SHELF_SLOTS: usize = 12;
+const MAX_VISIBLE_CLIP_ROWS: usize = 30;
 
 fn format_file_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -423,30 +424,52 @@ fn render_shelf_view(snap: &ShelfClipSnapshot, locale: UiLocale, palette: &Islan
         );
     }
 
-    let mut slots = row().key("island-shelf-slots").w_full().grow(1.0).gap(4.0);
-    for (idx, entry) in snap.files.iter().take(MAX_VISIBLE_SHELF_SLOTS).enumerate() {
-        if idx > 0 {
-            slots = slots.child(el().w(0.5).h_full().fill(palette.divider.alpha(0.55)));
+    let visible_files: Vec<&ShelfFileEntry> = snap.files.iter().take(MAX_VISIBLE_SHELF_SLOTS).collect();
+    if visible_files.len() <= SHELF_SLOTS_PER_ROW {
+        let mut slots = row().key("island-shelf-slots").w_full().grow(1.0).gap(4.0);
+        for (idx, entry) in visible_files.into_iter().enumerate() {
+            if idx > 0 {
+                slots = slots.child(el().w(0.5).h_full().fill(palette.divider.alpha(0.55)));
+            }
+            slots = slots.child(render_shelf_file_item(idx, entry, locale, palette));
         }
-        slots = slots.child(render_shelf_file_item(idx, entry, locale, palette));
+        return slots;
+    }
+
+    let mut grid = col().key("island-shelf-slots").w_full().gap(6.0);
+    for (row_idx, chunk) in visible_files.chunks(SHELF_SLOTS_PER_ROW).enumerate() {
+        if row_idx > 0 {
+            grid = grid.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.55)));
+        }
+        let mut line = row().w_full().gap(4.0);
+        for (col_idx, entry) in chunk.iter().enumerate() {
+            if col_idx > 0 {
+                line = line.child(el().w(0.5).h_full().fill(palette.divider.alpha(0.55)));
+            }
+            let idx = row_idx * SHELF_SLOTS_PER_ROW + col_idx;
+            line = line.child(render_shelf_file_item(idx, entry, locale, palette));
+        }
+        for _ in chunk.len()..SHELF_SLOTS_PER_ROW {
+            line = line.child(el().grow(1.0).shrink().min_w(0.0));
+        }
+        grid = grid.child(line);
     }
     if snap.files.len() > MAX_VISIBLE_SHELF_SLOTS {
         let extra = snap.files.len() - MAX_VISIBLE_SHELF_SLOTS;
-        slots = slots
-            .child(el().w(0.5).h_full().fill(palette.divider.alpha(0.55)))
-            .child(
-                col()
-                    .key("island-shelf-overflow-badge")
-                    .w(36.0)
-                    .center()
-                    .child(
-                        text(format!("+{extra}"))
-                            .font(TextStyle::new(12.0, 640.0).tabular_nums())
-                            .color(palette.text_muted),
-                    ),
-            );
+        grid = grid.child(
+            row()
+                .key("island-shelf-overflow-badge")
+                .w_full()
+                .py(2.0)
+                .center()
+                .child(
+                    text(format!("+{extra}"))
+                        .font(TextStyle::new(11.0, 620.0).tabular_nums())
+                        .color(palette.text_muted),
+                ),
+        );
     }
-    slots
+    grid
 }
 
 fn render_clip_trailing(
@@ -624,7 +647,7 @@ fn render_clipboard_view(
         );
     }
 
-    let mut list = col().key("island-clip-list").w_full().grow(1.0).gap(2.0);
+    let mut list = col().key("island-clip-list").w_full().gap(2.0);
     for (idx, item) in snap.clipboard_items.iter().take(MAX_VISIBLE_CLIP_ROWS).enumerate() {
         if idx > 0 {
             list = list.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.55)));

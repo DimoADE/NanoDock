@@ -43,6 +43,7 @@ pub(super) struct WindowEcologyState {
     pub(super) game_monitor: Option<isize>,
     fullscreen_watch: FullscreenWatch,
     next_watch_ms: u64,
+    last_fg_hwnd: isize,
     pub(super) cached_should_dodge: bool,
 }
 
@@ -63,6 +64,7 @@ impl WindowEcologyState {
             game_monitor: None,
             fullscreen_watch: FullscreenWatch::default(),
             next_watch_ms: 0,
+            last_fg_hwnd: 0,
             cached_should_dodge: false,
         }
     }
@@ -92,6 +94,9 @@ impl WindowEcologyState {
                 runtime.set_active_focus_monitor(focus_hmon);
             }
             self.fg_location_tracker.seed_focus_monitor(focus_hmon);
+            if discrete_due {
+                self.check_external_foreground_changed(runtime);
+            }
             modes_refreshed = true;
         } else if !window_movesize_active
             && is_foreground_location_dirty()
@@ -154,6 +159,9 @@ impl WindowEcologyState {
         else {
             return false;
         };
+        if runtime.island_hwnd() != 0 {
+            self.note_observed_foreground_hwnd(runtime, fg_hwnd, true);
+        }
         runtime.set_active_focus_monitor(fg_hmon);
         match self
             .fg_location_tracker
@@ -243,7 +251,9 @@ impl WindowEcologyState {
         // `EVENT_SYSTEM_MINIMIZEEND` arriving within `< 16 ms` into a single topmost check.
         // Each call passes through `shell_compositor::needs_topmost_raise` (`0` SetWindowPos
         // when already above all non-Topmost external windows).
-        if take_external_foreground_zorder_dirty() || dirty {
+        let external_fg_dirty = take_external_foreground_zorder_dirty();
+        if external_fg_dirty || dirty {
+            self.check_external_foreground_changed(runtime);
             self.topmost_coalescer.note_event(now_ms);
         }
         if self.topmost_coalescer.take_due(now_ms) {
@@ -275,6 +285,71 @@ impl WindowEcologyState {
             .dock_dodge_active
             .store(self.cached_should_dodge, Ordering::Release);
     }
+
+    /// Queries the live foreground HWND and notifies NanoIsland when focus transitions to a
+    /// different external (non-NanoDock) window (Daozai `EVENT_SYSTEM_FOREGROUND` parity).
+    fn check_external_foreground_changed(&mut self, runtime: &ShellRuntime) {
+        if runtime.island_hwnd() == 0 {
+            self.last_fg_hwnd = 0;
+            return;
+        }
+        let Some((fg_hwnd, is_external)) = query_live_foreground_hwnd(runtime) else {
+            return;
+        };
+        self.note_observed_foreground_hwnd(runtime, fg_hwnd, is_external);
+    }
+
+    fn note_observed_foreground_hwnd(
+        &mut self,
+        runtime: &ShellRuntime,
+        fg_hwnd: isize,
+        is_external: bool,
+    ) {
+        if should_notify_external_foreground_change(&mut self.last_fg_hwnd, fg_hwnd, is_external) {
+            runtime.notify_island_external_foreground_changed();
+        }
+    }
+}
+
+/// Tracks the last observed foreground HWND and returns `true` strictly when focus transitions
+/// from a previously seeded HWND to a different external (non-NanoDock) window.
+fn should_notify_external_foreground_change(
+    last_fg_hwnd: &mut isize,
+    fg_hwnd: isize,
+    is_external: bool,
+) -> bool {
+    if fg_hwnd == 0 {
+        return false;
+    }
+    let prev = *last_fg_hwnd;
+    if prev == fg_hwnd {
+        return false;
+    }
+    *last_fg_hwnd = fg_hwnd;
+    prev != 0 && is_external
+}
+
+/// Lightweight single-window foreground query (`0` `EnumWindows` calls) returning
+/// `(fg_hwnd, is_external_non_own_window)`.
+fn query_live_foreground_hwnd(runtime: &ShellRuntime) -> Option<(isize, bool)> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+    };
+
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_raw = fg.0 as isize;
+    if fg_raw == 0 || !unsafe { IsWindow(Some(fg)) }.as_bool() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    let is_own = pid == std::process::id() || runtime.is_own_hwnd(fg_raw);
+    Some((fg_raw, !is_own))
 }
 
 /// Re-asserts visible NanoIsland overlays (main capsule & detached modules) above MenuBar so
@@ -311,5 +386,34 @@ fn reassert_visible_island_overlays_topmost(runtime: &ShellRuntime) {
                 )
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_notify_external_foreground_change;
+
+    #[test]
+    fn external_foreground_change_seeds_then_fires_only_on_distinct_external_switch() {
+        let mut last = 0;
+        // Initial seed does not fire a spurious collapse.
+        assert!(!should_notify_external_foreground_change(&mut last, 0x100, true));
+        assert_eq!(last, 0x100);
+        // Same window staying foreground (e.g. clicking WS_EX_NOACTIVATE island) never fires.
+        assert!(!should_notify_external_foreground_change(&mut last, 0x100, true));
+        // Transient null foreground does not clobber seed or fire.
+        assert!(!should_notify_external_foreground_change(&mut last, 0, true));
+        assert_eq!(last, 0x100);
+        // Switching to a different external window fires immediately.
+        assert!(should_notify_external_foreground_change(&mut last, 0x200, true));
+        assert_eq!(last, 0x200);
+        // Repeated events for the same new window do not re-fire.
+        assert!(!should_notify_external_foreground_change(&mut last, 0x200, true));
+        // Switching to an own NanoDock window updates tracker without firing external collapse.
+        assert!(!should_notify_external_foreground_change(&mut last, 0x900, false));
+        assert_eq!(last, 0x900);
+        // Switching from own window back to external window fires external collapse.
+        assert!(should_notify_external_foreground_change(&mut last, 0x200, true));
+        assert_eq!(last, 0x200);
     }
 }

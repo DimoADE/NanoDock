@@ -488,6 +488,7 @@ fn start_window_tracker(ctx: &BootstrapContext, services_arc: &Arc<Mutex<LiveSer
         },
         move |ev: &WindowFlashEvent| {
             let _ = rt_flash.handle_window_flash_event(ev);
+            rt_flash.forward_window_flash_to_island(ev);
         },
         move |ev: &WindowLifecycleEvent| {
             rt_lifecycle.handle_window_lifecycle_event(ev);

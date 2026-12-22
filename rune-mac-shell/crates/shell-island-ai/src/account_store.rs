@@ -1,0 +1,143 @@
+//! Account metadata persistence and strictly read-only local AI CLI auto-discovery.
+
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use shell_island_core::AiProviderKind;
+
+use crate::adapter::{AiAccountConfig, now_unix_secs};
+use crate::providers::antigravity_cli::{antigravity_cli_state_dir, find_agy_executable};
+use crate::providers::local_clients::has_readable_local_cache;
+
+/// Default JSON file name persisted under `%APPDATA%\rune-mac-shell\`.
+pub const DEFAULT_ACCOUNTS_FILE_NAME: &str = "island_ai_accounts.json";
+
+const ACCOUNTS_SCHEMA_VERSION: u32 = 1;
+
+/// Returns the default persistence path (`%APPDATA%\rune-mac-shell\island_ai_accounts.json`).
+pub fn default_accounts_storage_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("rune-mac-shell").join(DEFAULT_ACCOUNTS_FILE_NAME)
+}
+
+/// Discovers locally installed & logged-in AI CLIs / readable quota caches without mutating files.
+pub fn discover_local_ai_accounts() -> Vec<AiAccountConfig> {
+    let mut discovered = Vec::new();
+    let now = now_unix_secs();
+
+    if find_agy_executable().is_some() && antigravity_cli_state_dir().is_some() {
+        let mut gemini = AiAccountConfig::with_id(
+            "auto:antigravity:gemini",
+            AiProviderKind::Antigravity,
+            "Antigravity · Gemini",
+        );
+        gemini.pin_on_resident_bar = true;
+        gemini.custom_endpoint = Some("group:gemini".to_owned());
+        discovered.push(gemini);
+
+        let mut third_party = AiAccountConfig::with_id(
+            "auto:antigravity:3p",
+            AiProviderKind::Antigravity,
+            "Antigravity · Claude/GPT",
+        );
+        third_party.pin_on_resident_bar = false;
+        third_party.custom_endpoint = Some("group:3p".to_owned());
+        discovered.push(third_party);
+    }
+
+    if has_readable_local_cache(AiProviderKind::Claude, now) {
+        discovered.push(AiAccountConfig::with_id(
+            "auto:claude:local",
+            AiProviderKind::Claude,
+            "Claude 本地",
+        ));
+    }
+    if has_readable_local_cache(AiProviderKind::Codex, now) {
+        discovered.push(AiAccountConfig::with_id(
+            "auto:codex:local",
+            AiProviderKind::Codex,
+            "Codex 本地",
+        ));
+    }
+    if has_readable_local_cache(AiProviderKind::Kiro, now) {
+        discovered.push(AiAccountConfig::with_id(
+            "auto:kiro:local",
+            AiProviderKind::Kiro,
+            "Kiro 本地",
+        ));
+    }
+
+    discovered
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PersistedAiAccounts {
+    #[serde(default = "default_accounts_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub accounts: Vec<AiAccountConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_auto_ids: Vec<String>,
+}
+
+const fn default_accounts_schema_version() -> u32 {
+    ACCOUNTS_SCHEMA_VERSION
+}
+
+pub(crate) fn load_persisted_accounts_from_file(path: &Path) -> Result<PersistedAiAccounts, String> {
+    if !path.exists() {
+        return Ok(PersistedAiAccounts {
+            schema_version: ACCOUNTS_SCHEMA_VERSION,
+            accounts: Vec::new(),
+            dismissed_auto_ids: Vec::new(),
+        });
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("读取 AI 账号配置失败: {e}"))?;
+    if let Ok(envelope) = serde_json::from_str::<PersistedAiAccounts>(&raw) {
+        return Ok(envelope);
+    }
+    let accounts = serde_json::from_str::<Vec<AiAccountConfig>>(&raw)
+        .map_err(|e| format!("解析 AI 账号配置失败: {e}"))?;
+    Ok(PersistedAiAccounts {
+        schema_version: ACCOUNTS_SCHEMA_VERSION,
+        accounts,
+        dismissed_auto_ids: Vec::new(),
+    })
+}
+
+pub(crate) fn save_accounts_to_file(
+    path: &Path,
+    accounts: &[AiAccountConfig],
+    dismissed_auto_ids: &[String],
+) -> Result<(), String> {
+    let envelope = PersistedAiAccounts {
+        schema_version: ACCOUNTS_SCHEMA_VERSION,
+        accounts: accounts.to_vec(),
+        dismissed_auto_ids: dismissed_auto_ids.to_vec(),
+    };
+    let payload = serde_json::to_string_pretty(&envelope)
+        .map_err(|e| format!("序列化 AI 账号配置失败: {e}"))?;
+    write_atomic(path, payload.as_bytes())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 AI 配置目录失败: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = File::create(&tmp).map_err(|e| format!("创建临时 AI 配置文件失败: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("写入临时 AI 配置文件失败: {e}"))?;
+        let _ = file.sync_all();
+    }
+    if fs::rename(&tmp, path).is_err() {
+        fs::write(path, bytes).map_err(|e| format!("写入 AI 配置文件失败: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}

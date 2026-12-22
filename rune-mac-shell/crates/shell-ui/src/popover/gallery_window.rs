@@ -1,4 +1,5 @@
 //! Independent widget library. Only Save hands the edited order and card styles to the shell.
+pub use super::gallery_island_preview::gallery_poll;
 use super::{
     gallery_island::{GalleryIslandState, render_gallery_island_pane},
     gallery_window_nav::{gallery_misty_backdrop, gallery_navigation},

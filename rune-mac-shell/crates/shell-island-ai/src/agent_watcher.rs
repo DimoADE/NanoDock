@@ -22,7 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+use crate::agent_probe_win::{is_dimo_window, probe_local_agent_activity};
+
 const HINT_STALE_SECS: i64 = 15 * 60;
+const COMPLETED_HOLD_SECS: i64 = 60;
 const COMPLETED_ALERT_TTL_SECS: u32 = 12;
 const APPROVAL_ALERT_TTL_SECS: u32 = 20;
 
@@ -75,7 +78,7 @@ pub const fn agent_kind_label(kind: AiAgentKind) -> &'static str {
     }
 }
 
-fn is_terminal_class(class_name: &str) -> bool {
+pub(crate) fn is_terminal_class(class_name: &str) -> bool {
     let lower = class_name.trim().to_ascii_lowercase();
     TERMINAL_CLASSES.iter().any(|&cls| lower == cls)
 }
@@ -100,6 +103,7 @@ fn detect_agent_kind(title: &str, class_name: &str) -> Option<AiAgentKind> {
         return Some(AiAgentKind::CodexCli);
     }
     if lower.contains("antigravity")
+        || is_dimo_window(title, None)
         || (terminal && (lower.contains("agy ") || lower.ends_with(" agy") || lower == "agy"))
     {
         return Some(AiAgentKind::Antigravity);
@@ -171,7 +175,13 @@ fn extract_workspace_name(title: &str, kind: AiAgentKind) -> String {
             let lower = part.to_ascii_lowercase();
             let is_app_suffix = matches!(
                 lower.as_str(),
-                "cursor" | "windsurf" | "claude code" | "codex" | "codex cli" | "antigravity"
+                "cursor"
+                    | "windsurf"
+                    | "claude code"
+                    | "codex"
+                    | "codex cli"
+                    | "antigravity"
+                    | "dimo"
             );
             if !is_app_suffix {
                 return (*part).to_owned();
@@ -356,6 +366,21 @@ fn build_transition_alert(entry: &AiAgentEntry) -> IslandAlertBanner {
     }
 }
 
+/// Combines explicit read-only hint files with heuristic process/mtime probes, giving explicit
+/// file hints precedence whenever both cover the same [`AiAgentKind`].
+pub(crate) fn merge_file_and_probe_hints(
+    mut file_hints: Vec<AgentHintSignal>,
+    probe_hints: Vec<AgentHintSignal>,
+) -> Vec<AgentHintSignal> {
+    let explicit_kinds: HashSet<AiAgentKind> = file_hints.iter().map(|h| h.kind).collect();
+    for probe in probe_hints {
+        if !explicit_kinds.contains(&probe.kind) {
+            file_hints.push(probe);
+        }
+    }
+    file_hints
+}
+
 fn merge_hint_signal(
     merged: &mut HashMap<String, AiAgentEntry>,
     hint: &AgentHintSignal,
@@ -364,9 +389,9 @@ fn merge_hint_signal(
     let matching_key = merged
         .iter()
         .find(|(_, e)| {
-            hint.target_hwnd.is_some_and(|h| h != 0 && e.target_hwnd == h)
-                || (e.kind == hint.kind
-                    && e.workspace_name
+            e.kind == hint.kind
+                && (hint.target_hwnd.is_some_and(|h| h != 0 && e.target_hwnd == h)
+                    || e.workspace_name
                         .eq_ignore_ascii_case(hint.workspace_name.trim()))
         })
         .map(|(k, _)| k.clone());
@@ -416,6 +441,7 @@ fn merge_hint_signal(
 pub struct AiAgentWatcher {
     hint_dirs: Vec<PathBuf>,
     previous_states: HashMap<String, AiAgentStatus>,
+    completed_hold_until: HashMap<String, i64>,
     entries: Vec<AiAgentEntry>,
     dismissed_completed: HashSet<String>,
     pending_alerts: Vec<IslandAlertBanner>,
@@ -432,6 +458,7 @@ impl AiAgentWatcher {
         Self {
             hint_dirs,
             previous_states: HashMap::new(),
+            completed_hold_until: HashMap::new(),
             entries: Vec::new(),
             dismissed_completed: HashSet::new(),
             pending_alerts: Vec::new(),
@@ -443,21 +470,25 @@ impl AiAgentWatcher {
         &self.hint_dirs
     }
 
-    /// Polls live Win32 top-level windows and read-only hint directories, returning new alerts.
+    /// Polls live Win32 top-level windows, read-only hint directories, and running local CLI
+    /// agent processes, returning any newly emitted completion/approval alerts.
     pub fn poll_system(&mut self, now_unix_secs: i64) -> Vec<IslandAlertBanner> {
         let windows = enumerate_top_level_windows();
-        let mut hints = Vec::new();
+        let mut file_hints = Vec::new();
         for dir in &self.hint_dirs {
-            hints.extend(read_hint_files_in_dir(dir, now_unix_secs));
+            file_hints.extend(read_hint_files_in_dir(dir, now_unix_secs));
         }
+        let probe_hints = probe_local_agent_activity(&windows, now_unix_secs);
+        let hints = merge_file_and_probe_hints(file_hints, probe_hints);
         self.ingest_observations(&windows, &hints, now_unix_secs)
     }
 
     /// Pure state-machine update over observed windows and hint signals.
     ///
     /// Emits [`IslandAlertBanner`] (`IslandAlertKind::AiAgentDone`) whenever any tracked session
-    /// transitions from [`AiAgentStatus::Thinking`] to [`AiAgentStatus::Completed`] or
-    /// [`AiAgentStatus::NeedsApproval`].
+    /// transitions from [`AiAgentStatus::Thinking`] to [`AiAgentStatus::Completed`],
+    /// [`AiAgentStatus::NeedsApproval`], or [`AiAgentStatus::Idle`] (promoted to `Completed` for
+    /// 60s so headless CLI sessions stopping activity still surface a completion alert).
     pub fn ingest_observations(
         &mut self,
         windows: &[ObservedWindow],
@@ -475,12 +506,35 @@ impl AiAgentWatcher {
             merge_hint_signal(&mut merged, hint, now_unix_secs);
         }
 
+        self.completed_hold_until
+            .retain(|id, &mut until| merged.contains_key(id) && now_unix_secs <= until);
+
         let mut new_alerts = Vec::new();
         let mut next_entries = Vec::with_capacity(merged.len());
         let mut next_states = HashMap::with_capacity(merged.len());
 
-        for (id, entry) in merged {
+        for (id, mut entry) in merged {
             let prev = self.previous_states.get(&id).copied();
+            if entry.status == AiAgentStatus::Idle {
+                if prev == Some(AiAgentStatus::Thinking) {
+                    entry.status = AiAgentStatus::Completed;
+                    entry.status_detail = "任务已完成，可切回查看".to_owned();
+                    self.completed_hold_until
+                        .insert(id.clone(), now_unix_secs + COMPLETED_HOLD_SECS);
+                } else if self
+                    .completed_hold_until
+                    .get(&id)
+                    .is_some_and(|&until| now_unix_secs <= until)
+                {
+                    entry.status = AiAgentStatus::Completed;
+                    entry.status_detail = "任务已完成，可切回查看".to_owned();
+                } else {
+                    self.completed_hold_until.remove(&id);
+                }
+            } else {
+                self.completed_hold_until.remove(&id);
+            }
+
             if entry.status == AiAgentStatus::Thinking {
                 self.dismissed_completed.remove(&id);
             }

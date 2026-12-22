@@ -130,11 +130,42 @@ fn sd_edge_notch(p: vec2<f32>, rect: vec4<f32>, radius_px: f32, s: f32, edge: u3
         vec4<f32>(r_out),
     );
     let d_body = max(d_box, -half.y - local.y);
+    if (r_ear <= 1e-4) {
+        return d_body;
+    }
+    let y_edge = local.y + half.y;
     let ax = abs(local.x);
-    let d_flange = max(max(ax - (half.x + r_ear), -half.y - local.y), local.y - (-half.y + r_ear));
-    let d_cutout = r_ear - length(vec2<f32>(ax - (half.x + r_ear), local.y - (-half.y + r_ear)));
-    let d_ears = max(d_flange, d_cutout);
+    let ear_x = half.x + r_ear;
+    var d_ears: f32;
+    if (ax <= ear_x && y_edge <= r_ear) {
+        d_ears = max(r_ear - length(vec2<f32>(ax - ear_x, y_edge - r_ear)), -y_edge);
+    } else if (y_edge < 0.0) {
+        d_ears = length(vec2<f32>(max(ax - ear_x, 0.0), -y_edge));
+    } else {
+        d_ears = length(vec2<f32>(ax - ear_x, y_edge));
+    }
     return min(d_body, d_ears);
+}
+
+fn notch_attached_dist(p: vec2<f32>, rect: vec4<f32>, edge: u32) -> f32 {
+    if (edge == 1u) {
+        return p.y - rect.y;
+    } else if (edge == 2u) {
+        return (rect.y + rect.w) - p.y;
+    } else if (edge == 3u) {
+        return p.x - rect.x;
+    } else if (edge == 4u) {
+        return (rect.x + rect.z) - p.x;
+    }
+    return 1e6;
+}
+
+fn notch_ear_radius_px(rect: vec4<f32>, radius_px: f32, s: f32, edge: u32) -> f32 {
+    let hw = rect.z * 0.5;
+    let hh = rect.w * 0.5;
+    let half = select(vec2<f32>(hw, hh), vec2<f32>(hh, hw), edge == 3u || edge == 4u);
+    let r_out = clamp(radius_px, 0.0, max(min(half.x, half.y), 0.0));
+    return max(min(clamp(r_out * 0.65, 8.0 * s, 14.0 * s), half.y * 0.65), 0.0);
 }
 
 fn sd_shape_a(p: vec2<f32>, notch_edge: u32, s: f32) -> f32 {
@@ -158,7 +189,14 @@ fn bridge_sdf(p: vec2<f32>, notch_edge: u32, s: f32) -> f32 {
     }
     let d_a = sd_shape_a(p, notch_edge, s);
     let d_b = sd_pill(p, u.rect_b_px, u.bridge_geom.y);
-    let k = u.bridge_geom.z;
+    var k = u.bridge_geom.z;
+    if (notch_edge >= 1u && notch_edge <= 4u && k > 1e-4) {
+        let r_ear = notch_ear_radius_px(u.rect_a_px, u.bridge_geom.x, s, notch_edge);
+        if (r_ear > 1e-4) {
+            let edge_d = notch_attached_dist(p, u.rect_a_px, notch_edge);
+            k = k * smoothstep(0.0, r_ear * 1.5, edge_d);
+        }
+    }
     if (k <= 1e-4) {
         return min(d_a, d_b);
     }

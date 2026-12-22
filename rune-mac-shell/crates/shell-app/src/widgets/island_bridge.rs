@@ -89,6 +89,7 @@ pub(crate) fn island_prefs_to_gallery_settings(
         im_show_preview: island.im_show_preview,
         wireless_low_battery_threshold: island.wireless_low_battery_threshold,
         enabled_catalog_cards: island.enabled_catalog_cards.clone(),
+        page_order: island.page_order.clone(),
     }
 }
 
@@ -136,6 +137,7 @@ pub(crate) fn apply_gallery_settings_to_island_prefs(
     island.im_show_preview = next.im_show_preview;
     island.wireless_low_battery_threshold = next.wireless_low_battery_threshold;
     island.enabled_catalog_cards = next.enabled_catalog_cards.clone();
+    island.page_order = next.page_order.clone();
     island.normalize();
 }
 
@@ -410,6 +412,15 @@ mod tests {
                 "basic.music".into(),
                 "ai.dimo".into(),
                 "mail.otp".into(),
+            ],
+            page_order: vec![
+                "__ai__".into(),
+                "__mail__".into(),
+                "__media__".into(),
+                "__daily__".into(),
+                "__shelf_clip__".into(),
+                "__performance__".into(),
+                "__devices__".into(),
             ],
         };
 

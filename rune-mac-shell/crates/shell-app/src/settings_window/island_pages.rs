@@ -235,6 +235,7 @@ pub(crate) fn project_island_prefs_to_gallery(
         im_show_preview: island.im_show_preview,
         wireless_low_battery_threshold: island.wireless_low_battery_threshold,
         enabled_catalog_cards: island.enabled_catalog_cards.clone(),
+        page_order: island.page_order.clone(),
     }
 }
 

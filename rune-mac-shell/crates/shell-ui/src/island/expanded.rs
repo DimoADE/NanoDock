@@ -4,12 +4,15 @@
 
 use macos_kit::icons::MacIcon;
 use rune::{Color, El, Icon, KeyEvent, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
-use shell_widget_ir::{WidgetBackground, WidgetRenderMode};
+use shell_widget_ir::WidgetRenderMode;
 
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
-use super::capsule::{hud_kind_icon, island_notch_background, island_surface_chrome};
+use super::capsule::{
+    hud_kind_icon, island_notch_background, island_surface_chrome_with_blur,
+    widget_background_for_island_style,
+};
 use super::copy::{IslandCopy, island_copy, island_v2_page_title};
 use super::expanded_media::render_media_body;
 use super::overlays::render_alert_banner;
@@ -442,9 +445,10 @@ fn render_plugin_body(
     palette: &IslandPalette,
 ) -> El {
     if let Some(tree) = card.tree_expanded.as_ref().or(card.tree_compact.as_ref()) {
-        let surface_dark = s.effective_dark() && !s.config.style_mode.is_cream_warm();
+        let (widget_bg, surface_dark) =
+            widget_background_for_island_style(s.config.style_mode, s.effective_dark());
         let widget_palette = resolve_widget_palette(
-            &WidgetBackground::SystemGlass,
+            &widget_bg,
             WidgetRenderMode::FullColor,
             surface_dark,
             s.reduce_transparency,
@@ -659,11 +663,12 @@ pub fn render_expanded_card(
             .child(clipped_content);
     }
 
-    island_surface_chrome(
+    island_surface_chrome_with_blur(
         base.child(clipped_content),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
+        Some(s.blur_percent),
         corner_r,
         palette,
     )

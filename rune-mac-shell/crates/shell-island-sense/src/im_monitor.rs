@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use shell_island_core::{ImAppKind, ImUnreadEntry, IslandAlertBanner, IslandAlertKind};
 
-use crate::im_win32::enumerate_live_im_windows;
+use crate::im_win32::{enumerate_live_im_windows, is_window_alive};
 pub use crate::im_win32::focus_window;
 
 const MAX_PREVIEW_CHARS: usize = 48;
@@ -53,6 +53,7 @@ struct TrackedImWindow {
     last_title: String,
     last_window_unread: u32,
     is_foreground: bool,
+    pinned_by_flash: bool,
 }
 
 /// Tracks multi-instance IM windows and optional WPN notification summaries.
@@ -103,7 +104,33 @@ impl ImMonitor {
             return Vec::new();
         }
         let samples = enumerate_live_im_windows();
-        self.reconcile_windows(&samples)
+        let alerts = self.reconcile_windows(&samples);
+        let dead_hwnds: Vec<isize> = self
+            .flash_pinned_hwnds()
+            .into_iter()
+            .filter(|&hwnd| !is_window_alive(hwnd))
+            .collect();
+        self.prune_dead_flash_hwnds(&dead_hwnds);
+        alerts
+    }
+
+    pub(crate) fn flash_pinned_hwnds(&self) -> Vec<isize> {
+        self.entries
+            .values()
+            .filter(|t| t.pinned_by_flash && t.entry.target_hwnd != 0)
+            .map(|t| t.entry.target_hwnd)
+            .collect()
+    }
+
+    pub(crate) fn prune_dead_flash_hwnds(&mut self, dead_hwnds: &[isize]) {
+        if dead_hwnds.is_empty() {
+            return;
+        }
+        let dead_set: HashSet<isize> = dead_hwnds.iter().copied().collect();
+        self.entries.retain(|_, tracked| {
+            !(tracked.pinned_by_flash && dead_set.contains(&tracked.entry.target_hwnd))
+        });
+        self.wechat_slots.retain(|hwnd, _| !dead_set.contains(hwnd));
     }
 
     /// Deterministically reconciles a batch of window metadata samples (used by both live
@@ -140,14 +167,19 @@ impl ImMonitor {
             }
         }
 
-        // Prune closed window-backed entries while keeping standalone notification entries.
-        self.entries
-            .retain(|id, tracked| tracked.entry.target_hwnd == 0 || seen_ids.contains(id));
+        // Prune closed window-backed entries while keeping standalone notification entries
+        // and unread flash-originated entries (which may belong to tray-hidden IM windows).
+        self.entries.retain(|id, tracked| {
+            tracked.entry.target_hwnd == 0
+                || seen_ids.contains(id)
+                || (tracked.pinned_by_flash && tracked.entry.unread_count > 0)
+        });
 
-        let live_wechat_hwnds: HashSet<isize> = samples
-            .iter()
-            .filter(|s| s.app == ImAppKind::WeChat && s.hwnd != 0)
-            .map(|s| s.hwnd)
+        let live_wechat_hwnds: HashSet<isize> = self
+            .entries
+            .values()
+            .filter(|t| t.entry.app == ImAppKind::WeChat && t.entry.target_hwnd != 0)
+            .map(|t| t.entry.target_hwnd)
             .collect();
         self.wechat_slots
             .retain(|hwnd, _| live_wechat_hwnds.contains(hwnd));
@@ -172,6 +204,7 @@ impl ImMonitor {
             if sample.is_foreground && auto_clear {
                 tracked.entry.unread_count = 0;
                 tracked.entry.preview_text = None;
+                tracked.pinned_by_flash = false;
             } else if title_unread > tracked.last_window_unread {
                 emit_delta = title_unread.saturating_sub(tracked.last_window_unread);
                 tracked.entry.unread_count = tracked.entry.unread_count.max(title_unread);
@@ -180,6 +213,7 @@ impl ImMonitor {
                 && !sample.is_iconic
             {
                 tracked.entry.unread_count = 0;
+                tracked.pinned_by_flash = false;
             } else if !sample.is_foreground
                 && sample.is_iconic
                 && tracked.last_title != sample.title
@@ -214,6 +248,7 @@ impl ImMonitor {
                     last_title: sample.title.clone(),
                     last_window_unread: title_unread,
                     is_foreground: sample.is_foreground,
+                    pinned_by_flash: false,
                 },
             );
         }
@@ -226,13 +261,23 @@ impl ImMonitor {
     }
 
     fn build_account_label(&mut self, sample: &ImWindowSample, wechat_count: usize) -> String {
-        if sample.app == ImAppKind::WeChat {
-            let slot = *self.wechat_slots.entry(sample.hwnd).or_insert_with(|| {
+        self.build_account_label_parts(sample.app, sample.hwnd, &sample.title, wechat_count)
+    }
+
+    fn build_account_label_parts(
+        &mut self,
+        app: ImAppKind,
+        hwnd: isize,
+        title: &str,
+        wechat_count: usize,
+    ) -> String {
+        if app == ImAppKind::WeChat {
+            let slot = *self.wechat_slots.entry(hwnd).or_insert_with(|| {
                 let assigned = self.next_wechat_slot;
                 self.next_wechat_slot = self.next_wechat_slot.saturating_add(1);
                 assigned
             });
-            if let Some(custom) = extract_account_suffix(&sample.title, sample.app) {
+            if let Some(custom) = extract_account_suffix(title, app) {
                 return format!("微信 · {custom}");
             }
             if wechat_count > 1 || slot > 1 {
@@ -241,10 +286,10 @@ impl ImMonitor {
             return "微信".to_owned();
         }
 
-        if let Some(custom) = extract_account_suffix(&sample.title, sample.app) {
-            format!("{} · {custom}", sample.app.display_name())
+        if let Some(custom) = extract_account_suffix(title, app) {
+            format!("{} · {custom}", app.display_name())
         } else {
-            sample.app.display_name().to_owned()
+            app.display_name().to_owned()
         }
     }
 
@@ -260,10 +305,24 @@ impl ImMonitor {
         title: &str,
         body: &str,
     ) -> Option<IslandAlertBanner> {
+        self.ingest_notification_ex(app_id, "", title, body, true)
+    }
+
+    /// Extended WPN notification ingestion supporting a separate `app_name` (when `app_id` is an
+    /// opaque AUMID/GUID) and `emit_alert: false` for silent startup unread seeding.
+    pub fn ingest_notification_ex(
+        &mut self,
+        app_id: &str,
+        app_name: &str,
+        title: &str,
+        body: &str,
+        emit_alert: bool,
+    ) -> Option<IslandAlertBanner> {
         if !self.config.enabled {
             return None;
         }
-        let app = classify_im_app_id(app_id, title)?;
+        let app = classify_im_app_id(app_id, app_name)
+            .or_else(|| classify_im_app_id(app_id, title))?;
         let preview = if self.config.show_preview {
             sanitize_notification_preview(body)
         } else {
@@ -271,25 +330,148 @@ impl ImMonitor {
         };
 
         let target_id = self.select_target_entry_id(app, title);
-        if let Some(id) = target_id
+        let entry_clone = if let Some(id) = target_id
             && let Some(tracked) = self.entries.get_mut(&id)
         {
             tracked.entry.unread_count = tracked.entry.unread_count.saturating_add(1);
             tracked.entry.preview_text = preview;
+            tracked.entry.clone()
+        } else {
+            let fallback_id = format!("{}:notif", app_key(app));
+            let account_label = {
+                let trimmed = title.trim();
+                let app_name_trimmed = app_name.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case(app.display_name())
+                    || (!app_name_trimmed.is_empty()
+                        && trimmed.eq_ignore_ascii_case(app_name_trimmed))
+                {
+                    app.display_name().to_owned()
+                } else {
+                    format!("{} · {}", app.display_name(), truncate_chars(trimmed, 18))
+                }
+            };
+
+            let tracked = self
+                .entries
+                .entry(fallback_id.clone())
+                .or_insert_with(|| TrackedImWindow {
+                    entry: ImUnreadEntry {
+                        id: fallback_id,
+                        app,
+                        account_label,
+                        unread_count: 0,
+                        preview_text: None,
+                        target_hwnd: 0,
+                    },
+                    last_title: String::new(),
+                    last_window_unread: 0,
+                    is_foreground: false,
+                    pinned_by_flash: false,
+                });
+            tracked.entry.unread_count = tracked.entry.unread_count.saturating_add(1);
+            tracked.entry.preview_text = preview;
+            tracked.entry.clone()
+        };
+
+        if emit_alert {
+            Some(self.build_im_alert(&entry_clone))
+        } else {
+            None
+        }
+    }
+
+    /// Handles a taskbar/window flash (`HSHELL_FLASH` / `WindowFlashEvent`) from an IM client
+    /// such as WeChat 4.x (`Weixin.exe`) or QQ NT (`QQ.exe`) that does not put `(N)` in its title.
+    pub fn ingest_window_flash(
+        &mut self,
+        hwnd: isize,
+        app_id_or_exe: &str,
+        title: &str,
+    ) -> Option<IslandAlertBanner> {
+        if !self.config.enabled {
+            return None;
+        }
+
+        let title_unread = extract_unread_count_from_title(title);
+        if hwnd != 0
+            && let Some(existing_id) = self
+                .entries
+                .values()
+                .find(|t| t.entry.target_hwnd == hwnd)
+                .map(|t| t.entry.id.clone())
+        {
+            let tracked = self.entries.get_mut(&existing_id)?;
+            if tracked.is_foreground {
+                return None;
+            }
+            tracked.entry.unread_count = tracked
+                .entry
+                .unread_count
+                .saturating_add(1)
+                .max(title_unread)
+                .max(1);
+            if !title.trim().is_empty() {
+                tracked.last_title = title.to_owned();
+            }
+            tracked.pinned_by_flash = true;
+            let entry_clone = tracked.entry.clone();
+            return Some(self.build_im_alert(&entry_clone));
+        }
+
+        let app = classify_im_app_id(app_id_or_exe, title)
+            .or_else(|| classify_im_window("", title))?;
+
+        if hwnd != 0 {
+            let id = entry_id_for_window(app, hwnd);
+            let wechat_count = if app == ImAppKind::WeChat {
+                let existing_wechat = self
+                    .entries
+                    .values()
+                    .filter(|t| t.entry.app == ImAppKind::WeChat && t.entry.target_hwnd != 0)
+                    .count();
+                existing_wechat.saturating_add(1)
+            } else {
+                0
+            };
+            let account_label = self.build_account_label_parts(app, hwnd, title, wechat_count);
+            let unread = title_unread.max(1);
+            let tracked = TrackedImWindow {
+                entry: ImUnreadEntry {
+                    id: id.clone(),
+                    app,
+                    account_label,
+                    unread_count: unread,
+                    preview_text: None,
+                    target_hwnd: hwnd,
+                },
+                last_title: title.to_owned(),
+                last_window_unread: title_unread,
+                is_foreground: false,
+                pinned_by_flash: true,
+            };
+            let entry_clone = tracked.entry.clone();
+            self.entries.insert(id, tracked);
+            return Some(self.build_im_alert(&entry_clone));
+        }
+
+        if let Some(target_id) = self.select_target_entry_id(app, title)
+            && let Some(tracked) = self.entries.get_mut(&target_id)
+        {
+            if tracked.is_foreground {
+                return None;
+            }
+            tracked.entry.unread_count = tracked
+                .entry
+                .unread_count
+                .saturating_add(1)
+                .max(title_unread)
+                .max(1);
             let entry_clone = tracked.entry.clone();
             return Some(self.build_im_alert(&entry_clone));
         }
 
         let fallback_id = format!("{}:notif", app_key(app));
-        let account_label = {
-            let trimmed = title.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(app.display_name()) {
-                app.display_name().to_owned()
-            } else {
-                format!("{} · {}", app.display_name(), truncate_chars(trimmed, 18))
-            }
-        };
-
         let tracked = self
             .entries
             .entry(fallback_id.clone())
@@ -297,17 +479,22 @@ impl ImMonitor {
                 entry: ImUnreadEntry {
                     id: fallback_id,
                     app,
-                    account_label,
+                    account_label: app.display_name().to_owned(),
                     unread_count: 0,
                     preview_text: None,
                     target_hwnd: 0,
                 },
-                last_title: String::new(),
-                last_window_unread: 0,
+                last_title: title.to_owned(),
+                last_window_unread: title_unread,
                 is_foreground: false,
+                pinned_by_flash: false,
             });
-        tracked.entry.unread_count = tracked.entry.unread_count.saturating_add(1);
-        tracked.entry.preview_text = preview;
+        tracked.entry.unread_count = tracked
+            .entry
+            .unread_count
+            .saturating_add(1)
+            .max(title_unread)
+            .max(1);
         let entry_clone = tracked.entry.clone();
         Some(self.build_im_alert(&entry_clone))
     }
@@ -369,6 +556,7 @@ impl ImMonitor {
         };
         tracked.entry.unread_count = 0;
         tracked.entry.preview_text = None;
+        tracked.pinned_by_flash = false;
         if tracked.entry.target_hwnd == 0 {
             self.entries.remove(id);
         }
@@ -467,41 +655,164 @@ pub fn classify_im_window(class_name: &str, title: &str) -> Option<ImAppKind> {
     None
 }
 
-/// Maps a WPN `app_id` (AUMID / executable / display name) to an [`ImAppKind`].
+/// Classifies a top-level Win32 window into an [`ImAppKind`] using window class, title,
+/// and process executable basename (e.g. `Weixin.exe`, `QQ.exe`, `TIM.exe`, `Feishu.exe`),
+/// while filtering out helper, login, tray, tooltip, toast, splash, and empty-title windows.
+pub fn classify_im_window_with_exe(
+    class_name: &str,
+    title: &str,
+    exe_name: &str,
+) -> Option<ImAppKind> {
+    let class_low = class_name.trim().to_ascii_lowercase();
+    if is_non_main_im_window_class(&class_low) {
+        return None;
+    }
+    if let Some(app) = classify_im_window(class_name, title) {
+        return Some(app);
+    }
+
+    let title_trim = title.trim();
+    if title_trim.is_empty() {
+        return None;
+    }
+    let title_low = title_trim.to_ascii_lowercase();
+    if is_browser_title(&title_low) {
+        return None;
+    }
+
+    classify_im_exe_name(exe_name)
+}
+
+fn classify_im_exe_name(exe_name: &str) -> Option<ImAppKind> {
+    let base = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "wxwork.exe" | "wework.exe" | "wecom.exe" => Some(ImAppKind::WeCom),
+        "weixin.exe" | "wechat.exe" => Some(ImAppKind::WeChat),
+        "qq.exe" | "tim.exe" => Some(ImAppKind::Qq),
+        "feishu.exe" | "lark.exe" => Some(ImAppKind::Feishu),
+        "dingtalk.exe" => Some(ImAppKind::DingTalk),
+        _ => None,
+    }
+}
+
+fn is_non_main_im_window_class(class_low: &str) -> bool {
+    class_low.contains("login")
+        || class_low.contains("tray")
+        || class_low.contains("tooltip")
+        || class_low.contains("toast")
+        || class_low.contains("splash")
+}
+
+/// Maps a WPN `app_id` (AUMID / executable / display name) and optional `title`/`app_name`
+/// to an [`ImAppKind`].
 pub fn classify_im_app_id(app_id: &str, title: &str) -> Option<ImAppKind> {
     let id_low = app_id.trim().to_ascii_lowercase();
     let title_low = title.trim().to_ascii_lowercase();
 
+    if is_browser_app_id(&id_low) {
+        return None;
+    }
+
+    // Check WeCom before WeChat so "企业微信" is never misclassified as WeChat.
     if id_low.contains("wework")
         || id_low.contains("wxwork")
         || id_low.contains("wecom")
-        || title.contains("企业微信")
+        || app_id.contains("企业微信")
+        || (!is_browser_title(&title_low)
+            && (title_low.contains("wework")
+                || title_low.contains("wxwork")
+                || title_low.contains("wecom")
+                || title.contains("企业微信")))
     {
         return Some(ImAppKind::WeCom);
     }
-    if id_low.contains("wechat") || id_low.contains("weixin") || title.contains("微信") {
+
+    if id_low.contains("wechat")
+        || id_low.contains("weixin")
+        || app_id.contains("微信")
+        || (!is_browser_title(&title_low)
+            && (title_low.contains("wechat")
+                || title_low.contains("weixin")
+                || title.contains("微信")))
+    {
         return Some(ImAppKind::WeChat);
     }
+
     if id_low.contains("feishu")
         || id_low.contains("lark")
         || id_low.contains("bytedance.feishu")
-        || title.contains("飞书")
+        || app_id.contains("飞书")
+        || (!is_browser_title(&title_low)
+            && (title_low.contains("feishu")
+                || contains_ascii_word(&title_low, "lark")
+                || title.contains("飞书")))
     {
         return Some(ImAppKind::Feishu);
     }
-    if id_low.contains("dingtalk") || id_low.contains("alibaba.dingtalk") || title.contains("钉钉")
+
+    if id_low.contains("dingtalk")
+        || id_low.contains("alibaba.dingtalk")
+        || app_id.contains("钉钉")
+        || (!is_browser_title(&title_low)
+            && (title_low.contains("dingtalk") || title.contains("钉钉")))
     {
         return Some(ImAppKind::DingTalk);
     }
-    if id_low.contains("tencent.qq")
-        || id_low.ends_with("\\qq.exe")
-        || id_low == "qq"
-        || id_low.contains("qqnt")
-        || title_low == "qq"
-    {
-        return Some(ImAppKind::Qq);
+
+    if !is_non_im_qq_text(&id_low) && !is_non_im_qq_text(&title_low) {
+        let id_is_qq = id_low.contains("tencent.qq")
+            || id_low.contains("tencent.tim")
+            || id_low.contains("qq.exe")
+            || id_low.contains("tim.exe")
+            || id_low.contains("qqnt")
+            || contains_ascii_word(&id_low, "qq");
+        let title_is_qq = !is_browser_title(&title_low)
+            && (title_low.contains("qqnt")
+                || title_low.contains("qq.exe")
+                || title_low.contains("tim.exe")
+                || contains_ascii_word(&title_low, "qq"));
+        if id_is_qq || title_is_qq {
+            return Some(ImAppKind::Qq);
+        }
     }
+
     None
+}
+
+fn contains_ascii_word(haystack_low: &str, word_low: &str) -> bool {
+    haystack_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == word_low)
+}
+
+fn is_browser_app_id(id_low: &str) -> bool {
+    id_low.contains("chrome.exe")
+        || id_low.contains("msedge.exe")
+        || id_low.contains("firefox.exe")
+        || id_low.contains("brave.exe")
+        || id_low.contains("vivaldi.exe")
+        || id_low.contains("google.chrome")
+        || id_low.contains("microsoft.microsoftedge")
+}
+
+fn is_non_im_qq_text(text_low: &str) -> bool {
+    text_low.contains("qqmusic")
+        || text_low.contains("qq音乐")
+        || text_low.contains("qqbrowser")
+        || text_low.contains("qq浏览器")
+        || text_low.contains("qqmail")
+        || text_low.contains("qq邮箱")
+        || text_low.contains("qqplayer")
+        || text_low.contains("qq影音")
+        || text_low.contains("qqpinyin")
+        || text_low.contains("qq输入法")
+        || text_low.contains("qqgame")
+        || text_low.contains("qq游戏")
 }
 
 /// Extracts an unread badge number embedded in a window title such as `"微信 (3)"`,

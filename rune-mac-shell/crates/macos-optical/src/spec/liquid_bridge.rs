@@ -417,12 +417,19 @@ pub fn eval_edge_notch_sdf(
         .max(0.0);
     let d_box = sd_rounded_centered(lx, ly + r_out, hx, hy + r_out, r_out);
     let d_body = d_box.max(-hy - ly);
+    if r_ear <= 1e-4 {
+        return d_body;
+    }
+    let y_edge = ly + hy;
     let ax = lx.abs();
-    let d_flange = (ax - (hx + r_ear))
-        .max(-hy - ly)
-        .max(ly - (-hy + r_ear));
-    let d_cutout = r_ear - (ax - (hx + r_ear)).hypot(ly - (-hy + r_ear));
-    let d_ears = d_flange.max(d_cutout);
+    let ear_x = hx + r_ear;
+    let d_ears = if ax <= ear_x && y_edge <= r_ear {
+        (r_ear - (ax - ear_x).hypot(y_edge - r_ear)).max(-y_edge)
+    } else if y_edge < 0.0 {
+        (ax - ear_x).max(0.0).hypot(-y_edge)
+    } else {
+        (ax - ear_x).hypot(y_edge)
+    };
     d_body.min(d_ears)
 }
 

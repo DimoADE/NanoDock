@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use shell_island_core::{
     ImAppKind, IslandAction, IslandAlertKind, IslandModuleId, IslandServiceProvider,
@@ -9,8 +11,8 @@ use shell_island_core::{
 };
 
 use crate::im_monitor::{
-    ImMonitor, ImMonitorConfig, ImWindowSample, classify_im_window,
-    extract_unread_count_from_title, mask_verification_codes,
+    ImMonitor, ImMonitorConfig, ImWindowSample, classify_im_app_id, classify_im_window,
+    classify_im_window_with_exe, extract_unread_count_from_title, mask_verification_codes,
 };
 use crate::input_hud::{InputHudMonitor, langid_to_ime_label};
 use crate::online_lyrics::{
@@ -640,4 +642,249 @@ fn wireless_reconcile_discovered_bluetooth_merges_external_and_refresh_action_is
             .iter()
             .any(|d| d.device_id == "usb:dongle-1")
     );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Bug 5 & Bluetooth Bridging: Exe classification, Window Flash, WPN Ex,
+//    External Bluetooth Sync & Immediate on_change Callback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn im_exe_classification_and_broadened_app_id_matching() {
+    // WeChat 4.x (Weixin.exe) and QQ NT (QQ.exe / TIM.exe) custom-titled windows.
+    assert_eq!(
+        classify_im_window_with_exe("Qt51514QWindowIcon", "微信", "Weixin.exe"),
+        Some(ImAppKind::WeChat)
+    );
+    assert_eq!(
+        classify_im_window_with_exe("Qt51514QWindowIcon", "产品讨论群", "C:\\Program Files\\Tencent\\Weixin\\Weixin.exe"),
+        Some(ImAppKind::WeChat)
+    );
+    assert_eq!(
+        classify_im_window_with_exe("Chrome_WidgetWin_1", "研发群聊", "QQ.exe"),
+        Some(ImAppKind::Qq)
+    );
+    assert_eq!(
+        classify_im_window_with_exe("TXGuiFoundation", "同事A", "TIM.exe"),
+        Some(ImAppKind::Qq)
+    );
+    assert_eq!(
+        classify_im_window_with_exe("Chrome_WidgetWin_1", "Workspace", "Lark.exe"),
+        Some(ImAppKind::Feishu)
+    );
+    assert_eq!(
+        classify_im_window_with_exe("Chrome_WidgetWin_1", "考勤审批", "DingTalk.exe"),
+        Some(ImAppKind::DingTalk)
+    );
+    assert_eq!(
+        classify_im_window_with_exe("Chrome_WidgetWin_1", "内部群", "WXWork.exe"),
+        Some(ImAppKind::WeCom)
+    );
+
+    // Filter out helper/login/tray/tooltip/toast/splash and empty-title windows.
+    assert_eq!(
+        classify_im_window_with_exe("Qt51514QWindowIcon", "", "Weixin.exe"),
+        None
+    );
+    assert_eq!(
+        classify_im_window_with_exe("WeChatLoginWndForPC", "微信", "Weixin.exe"),
+        None
+    );
+    assert_eq!(
+        classify_im_window_with_exe("TrayIconMessageWindow", "QQ", "QQ.exe"),
+        None
+    );
+    assert_eq!(
+        classify_im_window_with_exe("Qt5Tooltip", "提示", "Weixin.exe"),
+        None
+    );
+    assert_eq!(
+        classify_im_window_with_exe("ToastNotifyWnd", "新消息", "QQ.exe"),
+        None
+    );
+    assert_eq!(
+        classify_im_window_with_exe("SplashScreenWnd", "启动中", "Feishu.exe"),
+        None
+    );
+
+    // Broadened classify_im_app_id matching without false positives.
+    assert_eq!(classify_im_app_id("Weixin.exe", ""), Some(ImAppKind::WeChat));
+    assert_eq!(classify_im_app_id("opaque-aumid-123", "微信"), Some(ImAppKind::WeChat));
+    assert_eq!(classify_im_app_id("opaque-aumid-456", "企业微信"), Some(ImAppKind::WeCom));
+    assert_eq!(classify_im_app_id("QQ.exe", "好友"), Some(ImAppKind::Qq));
+    assert_eq!(classify_im_app_id("TIM.exe", ""), Some(ImAppKind::Qq));
+    assert_eq!(classify_im_app_id("opaque-aumid-789", "腾讯QQ"), Some(ImAppKind::Qq));
+    assert_eq!(classify_im_app_id("com.larksuite.lark", ""), Some(ImAppKind::Feishu));
+    assert_eq!(classify_im_app_id("DingTalk.exe", ""), Some(ImAppKind::DingTalk));
+    assert_eq!(classify_im_app_id("WXWork.exe", ""), Some(ImAppKind::WeCom));
+
+    // Must not falsely match non-IM apps or substrings.
+    assert_eq!(classify_im_app_id("com.example.fooqqbar", "Hello"), None);
+    assert_eq!(classify_im_app_id("Tencent.QQMusic", "QQ音乐"), None);
+    assert_eq!(classify_im_app_id("chrome.exe", "微信 - Google Chrome"), None);
+}
+
+#[test]
+fn im_window_flash_and_notification_ex_work_for_wechat4_and_qqnt() {
+    let mut monitor = ImMonitor::new(ImMonitorConfig::default());
+
+    // Silent startup seeding with opaque AUMID + app_name sets unread without emitting alert.
+    let seeded = monitor.ingest_notification_ex(
+        "{6D809377-6AF0-444B-8957-A3773F02200E}\\opaque",
+        "微信",
+        "李四",
+        "在吗",
+        false,
+    );
+    assert!(seeded.is_none());
+    assert_eq!(monitor.unread_entries().len(), 1);
+    assert_eq!(monitor.unread_entries()[0].app, ImAppKind::WeChat);
+    assert_eq!(monitor.unread_entries()[0].unread_count, 1);
+
+    // Taskbar flash from Weixin.exe (no `(N)` in title) creates HWND-backed entry & alert.
+    let flash1 = monitor
+        .ingest_window_flash(0x3001, "Weixin.exe", "微信")
+        .expect("Weixin.exe flash should produce IM alert");
+    assert_eq!(flash1.kind, IslandAlertKind::ImMessage);
+    assert_eq!(flash1.action_label.as_deref(), Some("切到窗口"));
+    assert_eq!(
+        flash1.action_payload.as_deref(),
+        Some(&format!("focus_im:{}", 0x3001usize)[..])
+    );
+
+    // Second flash on same HWND increments unread_count.
+    let flash2 = monitor
+        .ingest_window_flash(0x3001, "Weixin.exe", "微信")
+        .expect("second flash should increment unread");
+    assert!(flash2.body.contains("2 条未读消息"));
+
+    // Subsequent window poll with WeChat still background (title still "微信") keeps unread = 2.
+    let poll_alerts = monitor.reconcile_windows(&[ImWindowSample {
+        hwnd: 0x3001,
+        app: ImAppKind::WeChat,
+        class_name: "Qt51514QWindowIcon".to_owned(),
+        title: "微信".to_owned(),
+        is_foreground: false,
+        is_iconic: false,
+    }]);
+    assert!(poll_alerts.is_empty());
+    let wechat_win = monitor
+        .unread_entries()
+        .into_iter()
+        .find(|e| e.target_hwnd == 0x3001)
+        .expect("flash-backed WeChat entry should persist across polls");
+    assert_eq!(wechat_win.unread_count, 2);
+
+    // Focusing the window clears unread, and flashing while foreground is ignored.
+    let _ = monitor.reconcile_windows(&[ImWindowSample {
+        hwnd: 0x3001,
+        app: ImAppKind::WeChat,
+        class_name: "Qt51514QWindowIcon".to_owned(),
+        title: "微信".to_owned(),
+        is_foreground: true,
+        is_iconic: false,
+    }]);
+    assert!(
+        monitor
+            .unread_entries()
+            .into_iter()
+            .all(|e| e.target_hwnd != 0x3001)
+    );
+    assert!(monitor.ingest_window_flash(0x3001, "Weixin.exe", "微信").is_none());
+
+    // Non-IM flash is ignored.
+    assert!(monitor.ingest_window_flash(0x9999, "notepad.exe", "notes.txt").is_none());
+}
+
+#[test]
+fn sense_service_on_change_and_external_bluetooth_sync_prune_stale_devices() {
+    let cfg = SenseServiceConfig {
+        enable_im_monitor: true,
+        im_show_preview: false,
+        enable_privacy_monitor: false,
+        enable_wireless_monitor: true,
+        wireless_low_battery_threshold: 20,
+        enable_input_hud: false,
+        enable_online_lyrics: false,
+        poll_interval_ms: 500,
+        lyrics_cache_dir: None,
+    };
+    let svc = Arc::new(SenseService::new(cfg));
+    let changes = Arc::new(AtomicUsize::new(0));
+    let changes_cb = Arc::clone(&changes);
+    let svc_cb = Arc::clone(&svc);
+    svc.set_on_change(move || {
+        // Must not deadlock when reading snapshot inside on_change callback.
+        let _ = svc_cb.snapshot();
+        changes_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // Explicit 2.4GHz dongle registered via ingest_wireless_device.
+    svc.ingest_wireless_device(RawWirelessDevice {
+        device_id: "usb:dongle-1".to_owned(),
+        name: "G PRO X LIGHTSPEED".to_owned(),
+        class_of_device: 0,
+        connected: true,
+        battery_percent: Some(80),
+        transport_hint: Some(WirelessTransport::Receiver24Ghz),
+    });
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
+
+    // Sync two WinRT Bluetooth devices alongside the 2.4GHz dongle.
+    let bt_a = RawWirelessDevice {
+        device_id: "Bluetooth#Bluetooth11:22:33:44:55:66-aa:bb:cc:dd:ee:01".to_owned(),
+        name: "AirPods Pro".to_owned(),
+        class_of_device: 0,
+        connected: true,
+        battery_percent: Some(72),
+        transport_hint: Some(WirelessTransport::Bluetooth),
+    };
+    let bt_b = RawWirelessDevice {
+        device_id: "Bluetooth#Bluetooth11:22:33:44:55:66-aa:bb:cc:dd:ee:02".to_owned(),
+        name: "Keychron K3 Pro".to_owned(),
+        class_of_device: 0,
+        connected: true,
+        battery_percent: Some(15),
+        transport_hint: Some(WirelessTransport::Bluetooth),
+    };
+    svc.sync_external_wireless_devices(vec![bt_a.clone(), bt_b]);
+    assert_eq!(changes.load(Ordering::SeqCst), 2);
+    assert_eq!(svc.snapshot().wireless_devices.len(), 3);
+
+    // Syncing identical devices produces no spurious on_change notification.
+    let _ = svc.take_alerts();
+    svc.sync_external_wireless_devices(vec![bt_a.clone()]);
+    // bt_b was pruned -> device list changed -> fires on_change; usb:dongle-1 stays intact!
+    assert_eq!(changes.load(Ordering::SeqCst), 3);
+    let snap = svc.snapshot();
+    assert_eq!(snap.wireless_devices.len(), 2);
+    assert!(snap.wireless_devices.iter().any(|d| d.device_id == "usb:dongle-1"));
+    assert!(snap.wireless_devices.iter().any(|d| d.name == "AirPods Pro"));
+
+    // Identical re-sync does not fire on_change.
+    svc.sync_external_wireless_devices(vec![bt_a.clone()]);
+    assert_eq!(changes.load(Ordering::SeqCst), 3);
+
+    // Win32 BT discovery with same MAC does not duplicate the synced WinRT BT entry.
+    let mut wm = WirelessMonitor::new(WirelessMonitorConfig::default());
+    let _ = wm.reconcile_discovered_bluetooth(vec![RawWirelessDevice {
+        device_id: "bt:AA:BB:CC:DD:EE:01".to_owned(),
+        name: "AirPods Pro".to_owned(),
+        class_of_device: 0x000404,
+        connected: true,
+        battery_percent: None,
+        transport_hint: None,
+    }]);
+    let _ = wm.sync_external_bluetooth_devices(vec![bt_a]);
+    assert_eq!(wm.devices().len(), 1);
+    assert_eq!(wm.devices()[0].battery_percent, Some(72));
+
+    // IM window flash and silent notification_ex both fire on_change.
+    assert!(svc.ingest_im_window_flash(0x4001, "QQ.exe", "项目群"));
+    assert_eq!(changes.load(Ordering::SeqCst), 4);
+    svc.ingest_im_notification_ex("opaque-guid", "微信", "王五", "你好", false);
+    assert_eq!(changes.load(Ordering::SeqCst), 5);
+    assert_eq!(svc.snapshot().im_unreads.len(), 2);
+    // Only the flash emitted an alert banner (the seeded WPN notification had emit_alert=false).
+    assert_eq!(svc.take_alerts().len(), 1);
 }

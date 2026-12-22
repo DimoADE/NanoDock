@@ -2,97 +2,35 @@
 //! tracking, debounced/async refresh, resident-bar pinning, and local AI Coding Agent alerts.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use shell_island_core::{
-    AiAction, AiHubSnapshot, AiQuotaEntry, IslandAction, IslandAlertBanner, IslandModuleId,
-    IslandServiceProvider, IslandServiceStatus,
+    AiAction, AiAgentEntry, AiHubSnapshot, AiProviderKind, AiQuotaEntry, IslandAction,
+    IslandAlertBanner, IslandModuleId, IslandServiceProvider, IslandServiceStatus,
 };
 
+pub use crate::account_store::{
+    DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path, discover_local_ai_accounts,
+};
+use crate::account_store::{load_persisted_accounts_from_file, save_accounts_to_file};
 use crate::adapter::{
     AdapterRegistry, AiAccountConfig, AiQuotaAdapter, QuotaQueryContext, now_unix_secs,
 };
+use crate::agent_probe_win::probe_local_agent_activity;
 use crate::agent_watcher::{
     AgentHintSignal, AiAgentWatcher, ObservedWindow, enumerate_top_level_windows,
-    focus_agent_window, read_hint_files_in_dir,
+    focus_agent_window, merge_file_and_probe_hints, read_hint_files_in_dir,
 };
 use crate::credentials::{AiSecretPayload, CredentialStore, WindowsCredentialStore};
 
-/// Default JSON file name persisted under `%APPDATA%\rune-mac-shell\`.
-pub const DEFAULT_ACCOUNTS_FILE_NAME: &str = "island_ai_accounts.json";
-
-const ACCOUNTS_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_REFRESH_ALL_DEBOUNCE_SECS: u64 = 15;
 const DEFAULT_ACCOUNT_DEBOUNCE_SECS: u64 = 3;
 const DEFAULT_QUOTA_POLL_INTERVAL_SECS: u64 = 300;
 const DEFAULT_AGENT_POLL_INTERVAL_SECS: u64 = 2;
-
-/// Returns the default persistence path (`%APPDATA%\rune-mac-shell\island_ai_accounts.json`).
-pub fn default_accounts_storage_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("rune-mac-shell").join(DEFAULT_ACCOUNTS_FILE_NAME)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedAiAccounts {
-    #[serde(default = "default_accounts_schema_version")]
-    schema_version: u32,
-    #[serde(default)]
-    accounts: Vec<AiAccountConfig>,
-}
-
-const fn default_accounts_schema_version() -> u32 {
-    ACCOUNTS_SCHEMA_VERSION
-}
-
-fn load_accounts_from_file(path: &Path) -> Result<Vec<AiAccountConfig>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(path).map_err(|e| format!("读取 AI 账号配置失败: {e}"))?;
-    if let Ok(envelope) = serde_json::from_str::<PersistedAiAccounts>(&raw) {
-        return Ok(envelope.accounts);
-    }
-    serde_json::from_str::<Vec<AiAccountConfig>>(&raw)
-        .map_err(|e| format!("解析 AI 账号配置失败: {e}"))
-}
-
-fn save_accounts_to_file(path: &Path, accounts: &[AiAccountConfig]) -> Result<(), String> {
-    let envelope = PersistedAiAccounts {
-        schema_version: ACCOUNTS_SCHEMA_VERSION,
-        accounts: accounts.to_vec(),
-    };
-    let payload = serde_json::to_string_pretty(&envelope)
-        .map_err(|e| format!("序列化 AI 账号配置失败: {e}"))?;
-    write_atomic(path, payload.as_bytes())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建 AI 配置目录失败: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = File::create(&tmp).map_err(|e| format!("创建临时 AI 配置文件失败: {e}"))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("写入临时 AI 配置文件失败: {e}"))?;
-        let _ = file.sync_all();
-    }
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, bytes).map_err(|e| format!("写入 AI 配置文件失败: {e}"))?;
-        let _ = fs::remove_file(&tmp);
-    }
-    Ok(())
-}
 
 #[derive(Debug, Clone, Copy)]
 struct RefreshPolicy {
@@ -113,9 +51,27 @@ impl Default for RefreshPolicy {
     }
 }
 
+type OnChangeCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+
+fn agent_entries_changed(prev: &[AiAgentEntry], next: &[AiAgentEntry]) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    prev.iter().zip(next.iter()).any(|(a, b)| {
+        a.session_id != b.session_id
+            || a.kind != b.kind
+            || a.title != b.title
+            || a.workspace_name != b.workspace_name
+            || a.status != b.status
+            || a.status_detail != b.status_detail
+            || a.target_hwnd != b.target_hwnd
+    })
+}
+
 struct HubState {
     active_subtab: u8,
     accounts: Vec<AiAccountConfig>,
+    dismissed_auto_ids: Vec<String>,
     quotas: HashMap<String, AiQuotaEntry>,
     watcher: AiAgentWatcher,
     pending_alerts: Vec<IslandAlertBanner>,
@@ -131,13 +87,62 @@ struct ServiceInner {
     registry: RwLock<AdapterRegistry>,
     credentials: Arc<dyn CredentialStore>,
     storage_path: Option<PathBuf>,
+    auto_discover_local: bool,
     state: Mutex<HubState>,
     wake_cond: Condvar,
     running: AtomicBool,
     policy: Mutex<RefreshPolicy>,
+    on_change: RwLock<Option<OnChangeCallback>>,
 }
 
 impl ServiceInner {
+    fn notify_on_change(&self) {
+        let cb = self
+            .on_change
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn merge_discovered_accounts(&self, discovered: Vec<AiAccountConfig>) -> usize {
+        if discovered.is_empty() {
+            return 0;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut added = 0usize;
+        for acc in discovered {
+            if st
+                .dismissed_auto_ids
+                .iter()
+                .any(|id| id == &acc.account_id)
+            {
+                continue;
+            }
+            if st.accounts.iter().any(|a| a.account_id == acc.account_id) {
+                continue;
+            }
+            if acc.provider != AiProviderKind::Antigravity
+                && st.accounts.iter().any(|a| a.provider == acc.provider)
+            {
+                continue;
+            }
+            st.accounts.push(acc);
+            added += 1;
+        }
+        added
+    }
+
+    fn sync_discovered_local_accounts(&self) -> usize {
+        if !self.auto_discover_local {
+            return 0;
+        }
+        let discovered = discover_local_ai_accounts();
+        self.merge_discovered_accounts(discovered)
+    }
+
     fn refresh_accounts_list(&self, targets: Vec<AiAccountConfig>) -> Vec<AiQuotaEntry> {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -162,28 +167,32 @@ impl ServiceInner {
             results.push(entry);
         }
 
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let healthy_count = results.iter().filter(|e| e.healthy).count();
-        for entry in &results {
-            // Preserve live pin / appearance edits made while I/O was in flight.
-            let mut merged = entry.clone();
-            if let Some(cfg) = st
-                .accounts
-                .iter()
-                .find(|a| a.account_id == merged.account_id)
-            {
-                merged.label = cfg.label.clone();
-                merged.accent_rgb = cfg.accent_rgb;
-                merged.pin_on_resident_bar = cfg.pin_on_resident_bar;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let healthy_count = results.iter().filter(|e| e.healthy).count();
+            for entry in &results {
+                // Preserve live pin / appearance edits made while I/O was in flight.
+                let mut merged = entry.clone();
+                if let Some(cfg) = st
+                    .accounts
+                    .iter()
+                    .find(|a| a.account_id == merged.account_id)
+                {
+                    merged.label = cfg.label.clone();
+                    merged.accent_rgb = cfg.accent_rgb;
+                    merged.pin_on_resident_bar = cfg.pin_on_resident_bar;
+                }
+                st.quotas.insert(merged.account_id.clone(), merged);
             }
-            st.quotas.insert(merged.account_id.clone(), merged);
+            st.refreshing = false;
+            st.last_status_message = if results.is_empty() {
+                "未配置启用中的 AI 账号".to_owned()
+            } else {
+                format!("已刷新 {}/{} 个正常账号", healthy_count, results.len())
+            };
         }
-        st.refreshing = false;
-        st.last_status_message = if results.is_empty() {
-            "未配置启用中的 AI 账号".to_owned()
-        } else {
-            format!("已刷新 {}/{} 个正常账号", healthy_count, results.len())
-        };
+
+        self.notify_on_change();
         results
     }
 
@@ -194,20 +203,36 @@ impl ServiceInner {
             st.watcher.hint_dirs().to_vec()
         };
         let windows = enumerate_top_level_windows();
-        let mut hints = Vec::new();
+        let mut file_hints = Vec::new();
         for dir in &hint_dirs {
-            hints.extend(read_hint_files_in_dir(dir, now));
+            file_hints.extend(read_hint_files_in_dir(dir, now));
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let alerts = st.watcher.ingest_observations(&windows, &hints, now);
-        let drained = st.watcher.take_alerts();
-        st.pending_alerts.extend(drained);
+        let probe_hints = probe_local_agent_activity(&windows, now);
+        let hints = merge_file_and_probe_hints(file_hints, probe_hints);
+
+        let (alerts, changed) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_entries = st.watcher.entries().to_vec();
+            let alerts = st.watcher.ingest_observations(&windows, &hints, now);
+            let drained = st.watcher.take_alerts();
+            st.pending_alerts.extend(drained);
+            let changed =
+                !alerts.is_empty() || agent_entries_changed(&prev_entries, st.watcher.entries());
+            (alerts, changed)
+        };
+        if changed {
+            self.notify_on_change();
+        }
         alerts
     }
 
-    fn persist_accounts_if_configured(&self, accounts: &[AiAccountConfig]) {
+    fn persist_accounts_if_configured(
+        &self,
+        accounts: &[AiAccountConfig],
+        dismissed_auto_ids: &[String],
+    ) {
         if let Some(ref path) = self.storage_path {
-            let _ = save_accounts_to_file(path, accounts);
+            let _ = save_accounts_to_file(path, accounts, dismissed_auto_ids);
         }
     }
 }
@@ -230,21 +255,35 @@ impl AiHubService {
     }
 
     /// Creates a persistent service storing non-secret account metadata at
-    /// `%APPDATA%\rune-mac-shell\island_ai_accounts.json`.
+    /// `%APPDATA%\rune-mac-shell\island_ai_accounts.json` and auto-discovering local AI CLIs.
     pub fn new_default() -> Self {
-        Self::new_with_storage(default_accounts_storage_path())
+        let path = default_accounts_storage_path();
+        let persisted = load_persisted_accounts_from_file(&path).unwrap_or_default();
+        let svc = Self::with_components_internal(
+            persisted.accounts,
+            persisted.dismissed_auto_ids,
+            AdapterRegistry::with_builtin_adapters(),
+            Arc::new(WindowsCredentialStore::new()),
+            AiAgentWatcher::new(),
+            Some(path),
+            true,
+        );
+        let _ = svc.inner.sync_discovered_local_accounts();
+        svc
     }
 
     /// Creates a persistent service storing non-secret account metadata at `path`.
     /// Loads existing accounts on construction if `path` exists; secrets remain in Windows Vault.
     pub fn new_with_storage(path: PathBuf) -> Self {
-        let loaded = load_accounts_from_file(&path).unwrap_or_default();
-        Self::with_components_and_storage(
-            loaded,
+        let persisted = load_persisted_accounts_from_file(&path).unwrap_or_default();
+        Self::with_components_internal(
+            persisted.accounts,
+            persisted.dismissed_auto_ids,
             AdapterRegistry::with_builtin_adapters(),
             Arc::new(WindowsCredentialStore::new()),
             AiAgentWatcher::new(),
             Some(path),
+            false,
         )
     }
 
@@ -267,21 +306,44 @@ impl AiHubService {
         watcher: AiAgentWatcher,
         storage_path: Option<PathBuf>,
     ) -> Self {
+        let persisted = storage_path
+            .as_deref()
+            .and_then(|p| load_persisted_accounts_from_file(p).ok())
+            .unwrap_or_default();
         let initial_accounts = if accounts.is_empty() {
-            storage_path
-                .as_deref()
-                .and_then(|p| load_accounts_from_file(p).ok())
-                .unwrap_or_default()
+            persisted.accounts
         } else {
             accounts
         };
+        Self::with_components_internal(
+            initial_accounts,
+            persisted.dismissed_auto_ids,
+            registry,
+            credentials,
+            watcher,
+            storage_path,
+            false,
+        )
+    }
+
+    fn with_components_internal(
+        accounts: Vec<AiAccountConfig>,
+        dismissed_auto_ids: Vec<String>,
+        registry: AdapterRegistry,
+        credentials: Arc<dyn CredentialStore>,
+        watcher: AiAgentWatcher,
+        storage_path: Option<PathBuf>,
+        auto_discover_local: bool,
+    ) -> Self {
         let inner = Arc::new(ServiceInner {
             registry: RwLock::new(registry),
             credentials,
             storage_path,
+            auto_discover_local,
             state: Mutex::new(HubState {
                 active_subtab: 0,
-                accounts: initial_accounts,
+                accounts,
+                dismissed_auto_ids,
                 quotas: HashMap::new(),
                 watcher,
                 pending_alerts: Vec::new(),
@@ -295,11 +357,30 @@ impl AiHubService {
             wake_cond: Condvar::new(),
             running: AtomicBool::new(false),
             policy: Mutex::new(RefreshPolicy::default()),
+            on_change: RwLock::new(None),
         });
         Self {
             inner,
             worker: Mutex::new(None),
         }
+    }
+
+    /// Registers a callback invoked after quota refreshes and when detected local agents or alerts change.
+    pub fn set_on_change<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let mut slot = self
+            .inner
+            .on_change
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::new(cb));
+    }
+
+    /// Merges auto-discovered accounts into this service, skipping existing or explicitly dismissed IDs.
+    pub fn merge_discovered_accounts(&self, discovered: Vec<AiAccountConfig>) -> usize {
+        self.inner.merge_discovered_accounts(discovered)
     }
 
     /// Registers or replaces a provider adapter at runtime.
@@ -332,6 +413,7 @@ impl AiHubService {
     pub fn upsert_account(&self, config: AiAccountConfig) {
         let to_save = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.dismissed_auto_ids.retain(|id| id != &config.account_id);
             if let Some(existing) = st
                 .accounts
                 .iter_mut()
@@ -346,10 +428,14 @@ impl AiHubService {
                 entry.accent_rgb = config.accent_rgb;
                 entry.pin_on_resident_bar = config.pin_on_resident_bar;
             }
-            self.inner.storage_path.as_ref().map(|_| st.accounts.clone())
+            self.inner
+                .storage_path
+                .as_ref()
+                .map(|_| (st.accounts.clone(), st.dismissed_auto_ids.clone()))
         };
-        if let Some(snapshot) = to_save {
-            self.inner.persist_accounts_if_configured(&snapshot);
+        if let Some((accounts, dismissed)) = to_save {
+            self.inner
+                .persist_accounts_if_configured(&accounts, &dismissed);
         }
     }
 
@@ -362,12 +448,19 @@ impl AiHubService {
             st.quotas.remove(account_id);
             st.last_account_refresh_at.remove(account_id);
             let removed = st.accounts.len() < before;
+            if removed
+                && account_id.starts_with("auto:")
+                && !st.dismissed_auto_ids.iter().any(|id| id == account_id)
+            {
+                st.dismissed_auto_ids.push(account_id.to_owned());
+            }
             let snapshot = (removed && self.inner.storage_path.is_some())
-                .then(|| st.accounts.clone());
+                .then(|| (st.accounts.clone(), st.dismissed_auto_ids.clone()));
             (removed, snapshot)
         };
-        if let Some(snapshot) = to_save {
-            self.inner.persist_accounts_if_configured(&snapshot);
+        if let Some((accounts, dismissed)) = to_save {
+            self.inner
+                .persist_accounts_if_configured(&accounts, &dismissed);
         }
         removed
     }
@@ -396,10 +489,14 @@ impl AiHubService {
                 entry.label = updated_label;
                 entry.accent_rgb = updated_rgb;
             }
-            self.inner.storage_path.as_ref().map(|_| st.accounts.clone())
+            self.inner
+                .storage_path
+                .as_ref()
+                .map(|_| (st.accounts.clone(), st.dismissed_auto_ids.clone()))
         };
-        if let Some(snapshot) = to_save {
-            self.inner.persist_accounts_if_configured(&snapshot);
+        if let Some((accounts, dismissed)) = to_save {
+            self.inner
+                .persist_accounts_if_configured(&accounts, &dismissed);
         }
         true
     }
@@ -414,11 +511,16 @@ impl AiHubService {
             if let Some(entry) = st.quotas.get_mut(account_id) {
                 entry.pin_on_resident_bar = pinned;
             }
-            let snapshot = self.inner.storage_path.as_ref().map(|_| st.accounts.clone());
+            let snapshot = self
+                .inner
+                .storage_path
+                .as_ref()
+                .map(|_| (st.accounts.clone(), st.dismissed_auto_ids.clone()));
             (pinned, snapshot)
         };
-        if let Some(snapshot) = to_save {
-            self.inner.persist_accounts_if_configured(&snapshot);
+        if let Some((accounts, dismissed)) = to_save {
+            self.inner
+                .persist_accounts_if_configured(&accounts, &dismissed);
         }
         Some(pinned)
     }
@@ -439,6 +541,7 @@ impl AiHubService {
 
     /// Synchronously refreshes all enabled accounts, bypassing the debounce timer.
     pub fn refresh_all_sync(&self) -> Vec<AiQuotaEntry> {
+        let _ = self.inner.sync_discovered_local_accounts();
         let targets = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.last_refresh_all_at = Some(Instant::now());
@@ -473,7 +576,7 @@ impl AiHubService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .refresh_all_debounce;
-        let targets_if_sync = {
+        let run_sync = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st
                 .last_refresh_all_at
@@ -487,9 +590,16 @@ impl AiHubService {
                 self.inner.wake_cond.notify_all();
                 return true;
             }
-            st.accounts.clone()
+            true
         };
-        let _ = self.inner.refresh_accounts_list(targets_if_sync);
+        if run_sync {
+            let _ = self.inner.sync_discovered_local_accounts();
+            let targets = {
+                let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.accounts.clone()
+            };
+            let _ = self.inner.refresh_accounts_list(targets);
+        }
         true
     }
 
@@ -709,45 +819,53 @@ impl Drop for AiHubService {
 }
 
 fn background_worker_loop(inner: &ServiceInner) {
-    let mut last_quota_poll = Instant::now();
-    let mut last_agent_poll = Instant::now()
-        .checked_sub(Duration::from_secs(DEFAULT_AGENT_POLL_INTERVAL_SECS))
-        .unwrap_or_else(Instant::now);
+    let mut last_quota_poll: Option<Instant> = None;
+    let mut last_agent_poll: Option<Instant> = None;
 
     while inner.running.load(Ordering::Acquire) {
         let policy = *inner.policy.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (do_all, specific_ids, all_accounts) = {
+        let (need_discover, do_all, specific_ids) = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let periodic_due =
-                !st.accounts.is_empty() && last_quota_poll.elapsed() >= policy.quota_poll_interval;
+            let periodic_due = (!st.accounts.is_empty() || inner.auto_discover_local)
+                && last_quota_poll.is_none_or(|t| t.elapsed() >= policy.quota_poll_interval);
             let do_all = st.pending_refresh_all || periodic_due;
             st.pending_refresh_all = false;
             let specific_ids = std::mem::take(&mut st.pending_refresh_accounts);
-            let accounts = if do_all || !specific_ids.is_empty() {
-                st.accounts.clone()
-            } else {
-                Vec::new()
-            };
-            (do_all, specific_ids, accounts)
+            let need_discover = do_all && inner.auto_discover_local;
+            (need_discover, do_all, specific_ids)
         };
 
+        if need_discover {
+            let _ = inner.sync_discovered_local_accounts();
+        }
+
         if do_all {
-            let _ = inner.refresh_accounts_list(all_accounts);
-            last_quota_poll = Instant::now();
+            let all_accounts = {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.accounts.clone()
+            };
+            if !all_accounts.is_empty() {
+                let _ = inner.refresh_accounts_list(all_accounts);
+            }
+            last_quota_poll = Some(Instant::now());
         } else if !specific_ids.is_empty() {
-            let targets: Vec<AiAccountConfig> = all_accounts
-                .into_iter()
-                .filter(|a| specific_ids.iter().any(|id| id == &a.account_id))
-                .collect();
+            let targets: Vec<AiAccountConfig> = {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.accounts
+                    .iter()
+                    .filter(|a| specific_ids.iter().any(|id| id == &a.account_id))
+                    .cloned()
+                    .collect()
+            };
             if !targets.is_empty() {
                 let _ = inner.refresh_accounts_list(targets);
             }
         }
 
-        if last_agent_poll.elapsed() >= policy.agent_poll_interval {
+        if last_agent_poll.is_none_or(|t| t.elapsed() >= policy.agent_poll_interval) {
             let _ = inner.poll_agents_once();
-            last_agent_poll = Instant::now();
+            last_agent_poll = Some(Instant::now());
         }
 
         let guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());

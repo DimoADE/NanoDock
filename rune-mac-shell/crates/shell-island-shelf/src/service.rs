@@ -1,7 +1,8 @@
 //! Thread-safe `ShelfService` implementing `IslandServiceProvider`, optional zero-CPU
 //! `GetClipboardSequenceNumber` polling, and NanoDock ecosystem bridge hooks.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
@@ -13,7 +14,11 @@ use shell_island_core::{
 };
 
 use crate::clipboard_win::{ClipboardBackend, ClipboardReadOutcome, Win32ClipboardBackend};
-use crate::store::{ShelfStore, default_storage_path};
+use crate::store::{
+    ShelfStore, bytes_sha256_hex, default_clipboard_thumbs_dir, default_storage_path,
+};
+
+type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const STOP_POLL_SLICE: Duration = Duration::from_millis(40);
@@ -66,6 +71,7 @@ pub struct ShelfService {
     inner: Arc<Mutex<ShelfServiceInner>>,
     clipboard: Arc<dyn ClipboardBackend>,
     bridge: Arc<RwLock<Arc<dyn ShelfEcosystemBridge>>>,
+    on_change: Arc<RwLock<Option<ChangeCallback>>>,
     running: Arc<AtomicBool>,
     poll_interval: Duration,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -120,6 +126,7 @@ impl ShelfService {
             inner: Arc::new(Mutex::new(inner)),
             clipboard,
             bridge: Arc::new(RwLock::new(bridge)),
+            on_change: Arc::new(RwLock::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             poll_interval: poll_interval.max(Duration::from_millis(20)),
             worker: Mutex::new(None),
@@ -130,6 +137,18 @@ impl ShelfService {
     pub fn set_bridge(&self, bridge: Arc<dyn ShelfEcosystemBridge>) {
         let mut guard = self.bridge.write().unwrap_or_else(PoisonError::into_inner);
         *guard = bridge;
+    }
+
+    /// Registers a callback invoked immediately whenever clipboard polling records a new item.
+    pub fn set_on_change<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let mut guard = self
+            .on_change
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(Arc::new(cb));
     }
 
     /// Emits a read-only UI snapshot of the shelf and clipboard history.
@@ -222,10 +241,16 @@ impl ShelfService {
         self.lock_inner().store.clipboard_enabled()
     }
 
-    /// Checks `GetClipboardSequenceNumber` once and captures new non-sensitive clipboard text.
-    /// Returns `true` when a new item was recorded into history.
+    /// Checks `GetClipboardSequenceNumber` once and captures new non-sensitive clipboard text or
+    /// images. Returns `true` when a new item was recorded into history.
     pub fn poll_clipboard_once(&self) -> bool {
-        poll_clipboard_step(&self.inner, &self.clipboard)
+        poll_clipboard_step(&self.inner, &self.clipboard, &self.on_change)
+    }
+
+    /// Forces an immediate clipboard capture pass regardless of `last_clip_seq`.
+    /// Returns `true` when an item was recorded into history.
+    pub fn capture_clipboard_now(&self) -> bool {
+        poll_clipboard_impl(&self.inner, &self.clipboard, &self.on_change, true)
     }
 
     /// Explicitly persists the current store to disk (no-op when constructed in-memory).
@@ -450,11 +475,19 @@ impl IslandServiceProvider for ShelfService {
         let current_seq = self.clipboard.sequence_number();
         {
             let mut inner = self.lock_inner();
-            inner.last_clip_seq = current_seq;
+            // Trigger one immediate capture pass on startup when clipboard recording is enabled
+            // so existing non-sensitive clipboard contents are captured; SHA-256 deduplication
+            // prevents duplicate entries if already persisted.
+            inner.last_clip_seq = if inner.store.clipboard_enabled() {
+                current_seq.wrapping_sub(1)
+            } else {
+                current_seq
+            };
         }
 
         let inner = Arc::clone(&self.inner);
         let clipboard = Arc::clone(&self.clipboard);
+        let on_change = Arc::clone(&self.on_change);
         let running = Arc::clone(&self.running);
         let interval = self.poll_interval;
 
@@ -462,7 +495,7 @@ impl IslandServiceProvider for ShelfService {
             .name("nanoisland-shelf-clip".to_owned())
             .spawn(move || {
                 while running.load(Ordering::Acquire) {
-                    let _ = poll_clipboard_step(&inner, &clipboard);
+                    let _ = poll_clipboard_step(&inner, &clipboard, &on_change);
                     sleep_interruptible(interval, &running);
                 }
             });
@@ -534,23 +567,74 @@ fn persist_locked(inner: &mut ShelfServiceInner) -> Result<(), String> {
     }
 }
 
+fn notify_on_change(on_change: &Arc<RwLock<Option<ChangeCallback>>>) {
+    let cb = on_change
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(Arc::clone);
+    if let Some(callback) = cb {
+        callback();
+    }
+}
+
+fn save_clipboard_bmp_thumb(
+    storage_path: Option<&Path>,
+    bmp_bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let dir = storage_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|parent| parent.join("clipboard_thumbs"))
+        .unwrap_or_else(default_clipboard_thumbs_dir);
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create clipboard thumbs dir {}: {e}", dir.display()))?;
+    let hash = bytes_sha256_hex(bmp_bytes);
+    let path = dir.join(format!("clip_{}.bmp", &hash[..32]));
+    if !path.exists() {
+        let tmp_path = dir.join(format!("clip_{}.{}.tmp", &hash[..16], std::process::id()));
+        if let Err(err) = fs::write(&tmp_path, bmp_bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write temp clipboard bmp {}: {err}", tmp_path.display()));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            if !path.exists() {
+                return Err(format!("failed to commit clipboard bmp {}: {err}", path.display()));
+            }
+        }
+    }
+    Ok(path)
+}
+
 fn poll_clipboard_step(
     inner: &Arc<Mutex<ShelfServiceInner>>,
     clipboard: &Arc<dyn ClipboardBackend>,
+    on_change: &Arc<RwLock<Option<ChangeCallback>>>,
+) -> bool {
+    poll_clipboard_impl(inner, clipboard, on_change, false)
+}
+
+fn poll_clipboard_impl(
+    inner: &Arc<Mutex<ShelfServiceInner>>,
+    clipboard: &Arc<dyn ClipboardBackend>,
+    on_change: &Arc<RwLock<Option<ChangeCallback>>>,
+    force: bool,
 ) -> bool {
     let seq = clipboard.sequence_number();
-    {
+    let storage_path = {
         let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if seq == state.last_clip_seq {
-            return false;
-        }
         if !state.store.clipboard_enabled() {
             state.last_clip_seq = seq;
             return false;
         }
-    }
+        if !force && seq == state.last_clip_seq {
+            return false;
+        }
+        state.storage_path.clone()
+    };
 
-    match clipboard.read_text() {
+    let recorded = match clipboard.read_text() {
         ClipboardReadOutcome::Text { text, source_app } => {
             let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
             state.last_clip_seq = seq;
@@ -565,13 +649,47 @@ fn poll_clipboard_step(
                 false
             }
         }
+        ClipboardReadOutcome::Image {
+            bmp_bytes,
+            width,
+            height,
+            source_app,
+        } => match save_clipboard_bmp_thumb(storage_path.as_deref(), &bmp_bytes) {
+            Ok(thumb_path) => {
+                let path_str = thumb_path.to_string_lossy().into_owned();
+                let caption = format!("{width}×{height} BMP");
+                let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                state.last_clip_seq = seq;
+                if state
+                    .store
+                    .record_clipboard_image(&path_str, &caption, &source_app)
+                    .is_some()
+                {
+                    let _ = persist_locked(&mut state);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(err) => {
+                let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                state.last_clip_seq = seq;
+                state.status_message = err;
+                false
+            }
+        },
         ClipboardReadOutcome::SensitiveSkipped | ClipboardReadOutcome::EmptyOrUnsupported => {
             let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
             state.last_clip_seq = seq;
             false
         }
         ClipboardReadOutcome::Busy => false,
+    };
+
+    if recorded {
+        notify_on_change(on_change);
     }
+    recorded
 }
 
 fn sleep_interruptible(total: Duration, running: &AtomicBool) {

@@ -25,6 +25,18 @@ pub const ISLAND_PAGE_DEVICES: &str = "__devices__";
 pub const ISLAND_PAGE_NETWORK: &str = "__network__";
 /// Cooldown (seconds) between discrete wheel page flips to prevent trackpad multi-skip.
 pub const ISLAND_WHEEL_FLIP_COOLDOWN_SECS: f64 = 0.18;
+/// Daozai-aligned debounce (seconds) before collapsing an unpinned expanded card when the cursor
+/// moves outside the island rect.
+pub const ISLAND_LEAVE_DELAY_SECS: f32 = 0.12;
+/// Safety fallback timeout (seconds) for keeping the separated detached pill painted on the main
+/// canvas while waiting for the standalone detached HWND to paint its first frame.
+pub const ISLAND_DETACH_HANDOFF_TIMEOUT_SECS: f32 = 0.40;
+/// Generous transparent shadow & concave-ear canvas padding (DIP) around the main NanoIsland.
+pub const ISLAND_MAIN_CANVAS_PAD_DIP: f32 = 36.0;
+/// Transparent shadow padding (DIP) on each side of a standalone detached island window.
+pub const ISLAND_DETACHED_SHADOW_PAD_DIP: f32 = 24.0;
+/// Corner radius (DIP) for standalone detached island cards (matches main Expanded card radius).
+pub const ISLAND_DETACHED_RADIUS_DIP: f32 = 24.0;
 
 /// Edge-to-edge proximity distance (DIP) that activates the liquid merge bridge.
 pub const ISLAND_BRIDGE_ACTIVATE_GAP_DIP: f32 = 64.0;
@@ -335,6 +347,11 @@ pub struct IslandBridgeDragState {
     pub bridge_t: f32,
     pub spring: Spring2D,
     pub auto_anim: Option<IslandBridgeAutoAnim>,
+    /// Guards `callbacks.on_detach_module` so it fires at most once during animated detach handoff.
+    pub detach_dispatched: bool,
+    /// Remaining safety timeout (seconds) holding the separated pill on the main canvas until
+    /// `complete_detached_handoff` confirms the detached HWND has painted its first frame.
+    pub handoff_hold_secs: Option<f32>,
 }
 
 impl IslandBridgeDragState {
@@ -347,6 +364,13 @@ impl IslandBridgeDragState {
             self.detached_rect_dip[2],
             self.detached_rect_dip[3],
         ]
+    }
+
+    /// Returns `true` while holding the separated pill after `on_detach_module` was dispatched,
+    /// waiting for the detached HWND first-frame handoff or safety timeout.
+    #[inline]
+    pub fn is_awaiting_handoff(&self) -> bool {
+        self.detach_dispatched && self.handoff_hold_secs.is_some()
     }
 }
 
