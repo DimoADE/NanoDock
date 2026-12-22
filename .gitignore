@@ -25,3 +25,9 @@ docs/macos27-audit/
 
 # Raw local screen-recording source videos (too large for git; converted demos live in src/images/)
 src/video/
+
+# Official website (Next.js)
+website/node_modules/
+website/.next/
+website/out/
+website/tsconfig.tsbuildinfo
