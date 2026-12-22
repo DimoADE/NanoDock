@@ -30,6 +30,7 @@ use super::wake_engine::{ActivationOutcome, AppActivationBackend, execute_activa
 use super::window_filter::{
     HiddenWindowCandidate, ShowWindowCmd, TrayWakeTarget, WindowPlacementInfo,
     enumerate_hidden_root_windows_for_pids, find_visible_main_window_in_pids,
+    is_qt_self_hidden_show_unsafe_class, read_hwnd_class_raw,
     snapshot_visible_popup_windows_for_pids,
 };
 
@@ -58,6 +59,15 @@ impl AppActivationBackend for Win32AppActivationBackend<'_> {
 
     fn is_hidden_by_shell(&self, hwnd: isize) -> bool {
         shell_win32::is_hwnd_app_hidden(hwnd)
+    }
+
+    fn is_self_hidden_external_show_unsafe(&self, hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let cls = read_hwnd_class_raw(HWND(hwnd as *mut c_void));
+        is_qt_self_hidden_show_unsafe_class(&cls)
+            || shell_win32::window_has_mmui_hw_render_child(hwnd)
     }
 
     fn get_window_placement(&self, hwnd: isize) -> WindowPlacementInfo {

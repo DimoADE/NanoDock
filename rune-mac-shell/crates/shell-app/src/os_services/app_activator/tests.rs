@@ -74,6 +74,12 @@ use super::*;
             self.shell_hidden_hwnds.contains(&hwnd)
         }
 
+        fn is_self_hidden_external_show_unsafe(&self, hwnd: isize) -> bool {
+            self.windows
+                .get(&hwnd)
+                .is_some_and(|w| window_filter::is_qt_self_hidden_show_unsafe_class(&w.class_name))
+        }
+
         fn get_window_placement(&self, hwnd: isize) -> WindowPlacementInfo {
             self.windows
                 .get(&hwnd)
@@ -1189,9 +1195,11 @@ use super::*;
         assert!(backend.syscommand_restore_calls.is_empty());
         assert_eq!(backend.spawn_new_process_calls, 0);
 
-        // (b) App ignores both tray clicks: the cached window is shown directly only afterwards.
+        // (b) Non-Qt app ignores both tray clicks: the cached window is shown directly afterwards.
         let mut backend_ignored = MockActivationBackend::default();
-        backend_ignored.insert_window(self_hidden_qt_main_window(0x7002, 6101));
+        let mut win32_main = self_hidden_qt_main_window(0x7002, 6101);
+        win32_main.class_name = "WeChatMainWndForPC".to_string();
+        backend_ignored.insert_window(win32_main);
         let outcome_ignored = execute_activate_or_launch(
             &target,
             false,
@@ -1248,6 +1256,114 @@ use super::*;
             backend_shell_hidden.show_window_async_calls,
             vec![(0x7003, ShowWindowCmd::ShowNormal)]
         );
+    }
+
+    #[test]
+    fn wechat_4x_self_hidden_qt_window_never_falls_back_to_external_show_window_async() {
+        let target = wechat_target();
+        let tray = TrayWakeTarget {
+            id: "wechat-tray".to_string(),
+            runtime_key: (104, 0),
+            exe_name: "Weixin.exe".to_string(),
+            is_blinking: false,
+            raw_entry: TrayIconEntry::default(),
+        };
+        let mut guard = PendingLaunchGuard::default();
+        let mut hijacked = HashSet::new();
+
+        // (a) Tray clicks time out / do not immediately expose the window: must NEVER call
+        // external `ShowWindowAsync` on `Qt51514QWindowIcon` (Step 1B deferred or Step 1D) and
+        // must never spawn a duplicate login process.
+        let mut backend_timeout = MockActivationBackend::default();
+        backend_timeout.insert_window(self_hidden_qt_main_window(0x7101, 6201));
+        let out_timeout = execute_activate_or_launch(
+            &target,
+            false,
+            Instant::now(),
+            Some(MainWindowRecord {
+                hwnd: 0x7101,
+                pid: 6201,
+            }),
+            &[6201],
+            Some(&tray),
+            &mut guard,
+            &mut hijacked,
+            &mut backend_timeout,
+        );
+        assert_eq!(out_timeout, ActivationOutcome::WakeDispatchedNoSpawn);
+        assert_eq!(backend_timeout.tray_left_clicks, 1);
+        assert_eq!(backend_timeout.tray_double_clicks, 1);
+        assert!(backend_timeout.show_window_async_calls.is_empty());
+        assert_eq!(backend_timeout.spawn_new_process_calls, 0);
+
+        // (b) Tray entry temporarily missing (`matching_tray == None`): Step 1B immediate and
+        // Step 1D must still refuse to call external `ShowWindowAsync` on `Qt51514QWindowIcon`.
+        let mut backend_no_tray = MockActivationBackend::default();
+        backend_no_tray.insert_window(self_hidden_qt_main_window(0x7102, 6202));
+        let out_no_tray = execute_activate_or_launch(
+            &target,
+            false,
+            Instant::now(),
+            Some(MainWindowRecord {
+                hwnd: 0x7102,
+                pid: 6202,
+            }),
+            &[6202],
+            None,
+            &mut guard,
+            &mut hijacked,
+            &mut backend_no_tray,
+        );
+        assert_eq!(out_no_tray, ActivationOutcome::WakeDispatchedNoSpawn);
+        assert!(backend_no_tray.show_window_async_calls.is_empty());
+        assert_eq!(backend_no_tray.spawn_new_process_calls, 0);
+
+        // (c) No cached HWND (e.g. shell restarted while WeChat 4.x was closed to tray): Step 1D
+        // hidden heuristic rejects `Qt51514QWindowIcon` and Step 1E blocks IM respawn.
+        let mut backend_uncached = MockActivationBackend::default();
+        backend_uncached.insert_window(self_hidden_qt_main_window(0x7103, 6203));
+        let out_uncached = execute_activate_or_launch(
+            &target,
+            false,
+            Instant::now(),
+            None,
+            &[6203],
+            None,
+            &mut guard,
+            &mut hijacked,
+            &mut backend_uncached,
+        );
+        assert_eq!(out_uncached, ActivationOutcome::BlockedMultiInstanceImRespawn);
+        assert!(backend_uncached.show_window_async_calls.is_empty());
+        assert_eq!(backend_uncached.spawn_new_process_calls, 0);
+
+        // (d) Minimized (not self-hidden) WeChat 4.x window (`visible = true, iconic = true`)
+        // still restores cleanly via `SC_RESTORE`.
+        let mut backend_iconic = MockActivationBackend::default();
+        let mut iconic_wx = self_hidden_qt_main_window(0x7104, 6204);
+        iconic_wx.visible = true;
+        iconic_wx.iconic = true;
+        backend_iconic.insert_window(iconic_wx);
+        let out_iconic = execute_activate_or_launch(
+            &target,
+            false,
+            Instant::now(),
+            Some(MainWindowRecord {
+                hwnd: 0x7104,
+                pid: 6204,
+            }),
+            &[6204],
+            Some(&tray),
+            &mut guard,
+            &mut hijacked,
+            &mut backend_iconic,
+        );
+        assert_eq!(
+            out_iconic,
+            ActivationOutcome::WokenViaCachedHwnd { hwnd: 0x7104 }
+        );
+        assert_eq!(backend_iconic.syscommand_restore_calls, vec![0x7104]);
+        assert!(backend_iconic.show_window_async_calls.is_empty());
     }
 
     #[test]

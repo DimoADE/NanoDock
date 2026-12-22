@@ -45,6 +45,12 @@ pub trait AppActivationBackend {
     fn is_window_iconic(&self, hwnd: isize) -> bool;
     /// `true` when the shell itself hid `hwnd` (`Alt+Click` / `Hide Others`), not its own app.
     fn is_hidden_by_shell(&self, hwnd: isize) -> bool;
+    /// `true` when externally mapping a self-hidden `hwnd` via `ShowWindowAsync(SW_SHOW*)` is
+    /// known to freeze rendering/input (e.g. Qt5/Qt6 `Qt5*QWindow*`/`Qt6*QWindow*` windows or
+    /// WeChat 4.x `MMUIRenderSubWindow*` DirectComposition hosts).
+    fn is_self_hidden_external_show_unsafe(&self, _hwnd: isize) -> bool {
+        false
+    }
     fn get_window_placement(&self, hwnd: isize) -> WindowPlacementInfo;
     fn force_grant_foreground(&mut self, hwnd: isize, pid: u32) -> bool;
     fn post_syscommand_restore(&mut self, hwnd: isize) -> bool;
@@ -153,7 +159,10 @@ fn try_step1d_hidden_heuristic<B: AppActivationBackend + ?Sized>(
     let mut safe_hidden: Vec<HiddenWindowCandidate> = backend
         .enumerate_hidden_root_windows(matching_pids)
         .into_iter()
-        .filter(is_safe_hidden_main_window_candidate)
+        .filter(|c| {
+            is_safe_hidden_main_window_candidate(c)
+                && !backend.is_self_hidden_external_show_unsafe(c.hwnd)
+        })
         .collect();
     safe_hidden.sort_by_key(|c| {
         let area = i64::from(c.normal_width).saturating_mul(i64::from(c.normal_height));
@@ -283,9 +292,11 @@ pub fn execute_activate_or_launch<B: AppActivationBackend + ?Sized>(
     // Step 1C's Explorer ToolbarWindow32 relay instead of returning early or spawning).
     //
     // A cached window the app hid itself (close-to-tray `SW_HIDE`) is deferred until after Step 1C
-    // while its tray icon can wake it: an external `ShowWindowAsync` maps the HWND without the
-    // app's own show path, so Qt (WeChat 4.x) keeps it logically hidden, never repaints it, and the
-    // window freezes on its last frame while still taking clicks.
+    // while its tray icon can wake it. For Qt5/Qt6 / WeChat 4.x (`MMUIRenderSubWindow*`) windows,
+    // external `ShowWindowAsync` maps the HWND without the app's own show path so Qt keeps it
+    // logically hidden, never repaints it, and freezes on its last frame while ignoring clicks and
+    // `WM_CLOSE`; those windows must NEVER fall back to external `ShowWindowAsync` (neither before
+    // nor after Step 1C).
     let tray_can_wake = matching_tray.is_some() && !non_window_tray_utility;
     let mut has_valid_cached_hwnd = false;
     let mut deferred_cached_main = None;
@@ -295,7 +306,12 @@ pub fn execute_activate_or_launch<B: AppActivationBackend + ?Sized>(
         has_valid_cached_hwnd = true;
         let hidden_by_app =
             !backend.is_window_visible(rec.hwnd) && !backend.is_hidden_by_shell(rec.hwnd);
-        if hidden_by_app && (tray_can_wake || is_wecom(target)) {
+        let external_show_unsafe =
+            hidden_by_app && backend.is_self_hidden_external_show_unsafe(rec.hwnd);
+        if external_show_unsafe {
+            // Never externally `ShowWindowAsync` a self-hidden Qt/MMUI window; let Step 1C tray
+            // clicks (or WeCom single-instance IPC) wake it cleanly.
+        } else if hidden_by_app && (tray_can_wake || is_wecom(target)) {
             deferred_cached_main = Some(rec);
         } else if wake_cached_main_window(backend, rec) {
             return ActivationOutcome::WokenViaCachedHwnd { hwnd: rec.hwnd };

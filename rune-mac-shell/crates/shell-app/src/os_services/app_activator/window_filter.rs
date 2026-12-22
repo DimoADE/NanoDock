@@ -105,13 +105,23 @@ pub fn is_verified_main_window_hwnd(hwnd: isize) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
-fn read_hwnd_class_raw(hwnd: HWND) -> String {
+pub(super) fn read_hwnd_class_raw(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     if len <= 0 {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Returns `true` for Qt5/Qt6 top-level window classes (`Qt5*QWindow*` / `Qt6*QWindow*`, such as
+/// WeChat 4.x `Qt51514QWindowIcon` and WeCom `Qt5QWindowIcon`) that track logical visibility
+/// internally (`QWidget::isVisible()`). Calling external `ShowWindowAsync(SW_SHOW*)` on a window
+/// the app hid itself (`SW_HIDE` to tray) maps the HWND onto the desktop while Qt still treats it
+/// as hidden, leaving it frozen on its last frame and ignoring clicks / `WM_CLOSE`.
+pub(super) fn is_qt_self_hidden_show_unsafe_class(class_name: &str) -> bool {
+    let lower = class_name.trim().to_ascii_lowercase();
+    (lower.starts_with("qt5") || lower.starts_with("qt6")) && lower.contains("qwindow")
 }
 
 /// Tray icon candidate paired with its runtime blink & identity fields for Stage 1A / Stage 1C.
@@ -171,6 +181,7 @@ pub fn is_safe_hidden_main_window_candidate(c: &HiddenWindowCandidate) -> bool {
     let class_trimmed = c.class_name.trim();
     let class_lower = class_trimmed.to_ascii_lowercase();
     if class_lower.is_empty()
+        || is_qt_self_hidden_show_unsafe_class(&class_lower)
         || is_background_placeholder_class(class_trimmed)
         || HIDDEN_WINDOW_CLASS_BLACKLIST
             .iter()
