@@ -1,7 +1,10 @@
 //! Library editing keeps the staged order separate from mounted instances.
 use super::{
     DesktopWidgetsController,
-    island_bridge::{apply_gallery_island_update, island_prefs_to_gallery_settings},
+    island_bridge::{
+        apply_gallery_island_update, island_prefs_to_gallery_settings,
+        sync_island_plugin_mounts_for_runtime,
+    },
     layout_store::{
         PersistedAccessorySlot, PersistedWidgetCard, PersistedWidgetItem, WidgetsLayoutFile,
         save_layout_atomic, script_path_for,
@@ -448,9 +451,12 @@ impl DesktopWidgetsController {
                         .detached_plugins
                         .into_iter()
                         .map(|slot| slot.widget_id)
-                        .filter(|id| !id.is_empty())
+                        .filter(|id| {
+                            !id.is_empty() && !shell_win32::is_builtin_island_page_id(id)
+                        })
                         .collect();
                     rt.recall_all_detached_islands();
+                    sync_island_plugin_mounts_for_runtime(&rt);
                     if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
                         handle.update(move |s, _| {
                             s.island_studio.settings.detached_count = 0;
@@ -468,7 +474,16 @@ impl DesktopWidgetsController {
                         });
                     }
                 }
-                GalleryIslandAction::OpenIslandWorkshop => {}
+                GalleryIslandAction::OpenIslandWorkshop => {
+                    if let Some(ctrl_arc) = super::resolve_widgets_controller(&rt)
+                        && let Ok(ctrl) = ctrl_arc.lock()
+                    {
+                        ctrl.open_gallery_workshop(&rt);
+                    }
+                }
+                GalleryIslandAction::OpenIslandSettings => {
+                    rt.open_settings_page(shell_ui::settings_window::PAGE_ISLAND_GENERAL);
+                }
             }
         });
         GalleryIslandState {

@@ -16,6 +16,7 @@ pub(crate) use el_ext::encode_icon_generation_f32;
 pub use el_ext::MacosOpticalElExt;
 pub use liquid_bridge::{
     LiquidBridgeSpec, eval_edge_notch_sdf, eval_liquid_bridge_sdf, smooth_k_for_gap_dip,
+    smooth_k_for_gap_dip_with_max,
 };
 pub use liquid_glass::{
     CartoucheSpec, FigmaBlendMode, InnerShadowSpec, LiquidGlassSpec, PhysicalOpticalParams,

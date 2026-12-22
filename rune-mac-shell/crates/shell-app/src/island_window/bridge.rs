@@ -5,21 +5,27 @@ use std::sync::{Arc, Mutex, Weak};
 
 use shell_compositor::RectPx;
 use shell_compositor::island_surface::{
-    compute_bridge_canvas_rect_px, rect_edge_gap_dip, snap_point_to_edge,
+    IslandDockEdge, IslandHorizontalAlign, compute_bridge_canvas_rect_px, nearest_edge_for_point,
+    rect_edge_gap_dip, snap_point_to_edge,
 };
 use shell_ui::island::{
-    ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, IslandPhase,
+    ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, IslandDockMode, IslandDragPhase,
+    IslandPhase, NanoIslandState,
 };
-use shell_win32::DetachedIslandSlot;
+use shell_win32::{DetachedIslandSlot, is_builtin_island_page_id};
 
 use crate::state::ShellRuntime;
 
-use super::config::{compositor_align_to_pref, compositor_edge_to_dock_mode, prefs_to_ui_config};
+use super::config::{
+    compositor_align_to_pref, compositor_edge_to_dock_mode, prefs_to_ui_config, prefs_to_v2_config,
+};
 use super::controller::NanoIslandController;
-use super::detached_pool::clamp_detached_slots_for_topology;
+use super::detached_pool::{clamp_detached_slots_for_topology, topology_work_areas_dip};
 
 /// Padding (DIP) around the tight union bridge canvas to hold liquid metaball shadow bloom.
 const BRIDGE_CANVAS_PAD_DIP: f32 = 24.0;
+/// Resting separation gap (DIP) beyond the `80 DIP` bridge release threshold for animated detach.
+const ANIMATED_DETACH_GAP_DIP: f32 = 96.0;
 
 /// Active cross-window detached drag session tracked by [`NanoIslandController`].
 #[derive(Clone, Debug)]
@@ -27,6 +33,16 @@ pub(crate) struct BridgeSession {
     pub(crate) widget_id: String,
     pub(crate) bridging: bool,
     pub(crate) last_detached_rect_px: RectPx,
+    pub(crate) canvas_rect_px: Option<RectPx>,
+    pub(crate) animated_handoff: bool,
+}
+
+/// Live state tracked while the user drags the main NanoIsland capsule across screen edges.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MainIslandDragState {
+    pub(super) grab_offset_px: (i32, i32),
+    pub(super) window_size_px: (i32, i32),
+    pub(super) snapped_on_edge: bool,
 }
 
 /// Outcome of a single [`NanoIslandController::begin_or_update_detached_drag`] step.
@@ -36,6 +52,18 @@ pub(crate) struct BridgeDragOutcome {
     pub(crate) same_monitor: bool,
     pub(crate) gap_dip: f32,
     pub(crate) canvas_rect_px: RectPx,
+}
+
+/// Computes `(origin_x_dip, origin_y_dip, center_x_dip, center_y_dip)` cleanly in logical DIPs
+/// from a physical-pixel rectangle and monitor DPI scale.
+#[inline]
+pub(crate) fn rect_px_origin_and_center_dip(rect_px: RectPx, dpi: f32) -> (i32, i32, i32, i32) {
+    let s = if dpi.is_finite() && dpi >= 0.5 { dpi } else { 1.0 };
+    let x_dip = (rect_px.left as f32 / s).round() as i32;
+    let y_dip = (rect_px.top as f32 / s).round() as i32;
+    let center_x_dip = x_dip + (rect_px.width() as f32 / s / 2.0).round() as i32;
+    let center_y_dip = y_dip + (rect_px.height() as f32 / s / 2.0).round() as i32;
+    (x_dip, y_dip, center_x_dip, center_y_dip)
 }
 
 impl NanoIslandController {
@@ -51,12 +79,11 @@ impl NanoIslandController {
     ) -> BridgeDragOutcome {
         let w = detached_size_px.0.max(1);
         let h = detached_size_px.1.max(1);
-        let detached_rect_px = RectPx::new(
-            cursor_px.0 - w / 2,
-            cursor_px.1 - h / 2,
-            cursor_px.0 - w / 2 + w,
-            cursor_px.1 - h / 2 + h,
-        );
+        let (left, top) = match self.detached_pool.drag_grab_offset_px(widget_id) {
+            Some((ox, oy)) => (cursor_px.0 + ox, cursor_px.1 + oy),
+            None => (cursor_px.0 - w / 2, cursor_px.1 - h / 2),
+        };
+        let detached_rect_px = RectPx::new(left, top, left + w, top + h);
         let main_rect_px = self
             .last_compact_rect_px
             .or(self.last_window_rect_px)
@@ -91,7 +118,14 @@ impl NanoIslandController {
         let active_bridging = bridge_canvas.is_some();
 
         let target_canvas_px = if let Some(canvas_px) = bridge_canvas {
-            self.activate_bridge_canvas(widget_id, canvas_px, detached_rect_px, gap_dip, dpi);
+            self.activate_bridge_canvas(
+                widget_id,
+                canvas_px,
+                main_rect_px,
+                detached_rect_px,
+                gap_dip,
+                dpi,
+            );
             canvas_px
         } else {
             self.contract_bridge_if_needed(
@@ -99,7 +133,6 @@ impl NanoIslandController {
                 detached_rect_px,
                 main_rect_px,
                 was_bridging,
-                gap_dip,
                 dpi,
             );
             main_rect_px
@@ -109,6 +142,8 @@ impl NanoIslandController {
             widget_id: widget_id.to_owned(),
             bridging: active_bridging,
             last_detached_rect_px: detached_rect_px,
+            canvas_rect_px: bridge_canvas,
+            animated_handoff: false,
         });
 
         BridgeDragOutcome {
@@ -119,16 +154,42 @@ impl NanoIslandController {
         }
     }
 
+    fn anchored_main_capsule_dip(
+        &self,
+        main_rect_px: RectPx,
+        canvas_px: RectPx,
+        dpi: f32,
+    ) -> [f32; 4] {
+        let mut probe = NanoIslandState::new(prefs_to_ui_config(&self.prefs));
+        probe.v2 = prefs_to_v2_config(&self.prefs);
+        probe.config.scale_percent = self.effective_scale_percent();
+        probe.actually_flush = self.last_actually_flush;
+        let main_w_dip = main_rect_px.width() as f32 / dpi;
+        let main_h_dip = main_rect_px.height() as f32 / dpi;
+        let base_cap = probe.current_capsule_rect_dip(main_w_dip, main_h_dip);
+        [
+            (main_rect_px.left - canvas_px.left) as f32 / dpi + base_cap[0],
+            (main_rect_px.top - canvas_px.top) as f32 / dpi + base_cap[1],
+            base_cap[2],
+            base_cap[3],
+        ]
+    }
+
     fn activate_bridge_canvas(
         &mut self,
         widget_id: &str,
         canvas_px: RectPx,
+        main_rect_px: RectPx,
         detached_rect_px: RectPx,
         gap_dip: f32,
         dpi: f32,
     ) {
-        self.detached_pool.set_window_hidden_for_bridge(widget_id, true);
+        self.detached_pool
+            .move_detached_window_px(widget_id, detached_rect_px);
+        self.detached_pool
+            .set_window_hidden_for_bridge(widget_id, true);
         self.apply_main_bounds_px(canvas_px, true);
+        let local_main_dip = self.anchored_main_capsule_dip(main_rect_px, canvas_px, dpi);
         let local_det_dip = [
             (detached_rect_px.left - canvas_px.left) as f32 / dpi,
             (detached_rect_px.top - canvas_px.top) as f32 / dpi,
@@ -141,12 +202,15 @@ impl NanoIslandController {
         );
         let wid = widget_id.to_owned();
         if let Some(h_app) = &self.island_handle {
-            h_app.update(move |st, _| {
+            h_app.update(move |st, tx| {
                 st.canvas_size_dip = canvas_dip;
                 if st.bridge_drag.is_none() {
-                    st.begin_detach_drag(wid, local_det_dip);
+                    st.begin_detach_drag_anchored(wid, local_det_dip, Some(local_main_dip));
+                } else {
+                    st.set_bridge_main_rect(Some(local_main_dip));
                 }
                 st.update_bridge_proximity(local_det_dip, gap_dip);
+                tx.wake_after(std::time::Duration::ZERO);
             });
         }
     }
@@ -157,7 +221,6 @@ impl NanoIslandController {
         detached_rect_px: RectPx,
         main_rect_px: RectPx,
         was_bridging: bool,
-        gap_dip: f32,
         dpi: f32,
     ) {
         self.detached_pool
@@ -173,9 +236,90 @@ impl NanoIslandController {
             if let Some(h_app) = &self.island_handle {
                 h_app.update(move |st, _| {
                     st.canvas_size_dip = main_dip;
-                    st.update_bridge_proximity([0.0; 4], gap_dip);
+                    st.cancel_bridge_visual();
                 });
             }
+        }
+    }
+
+    /// Launches a smooth spring-driven Liquid Bridge detachment directly from the main island's
+    /// expanded card, stretching & breaking the metaball neck before spawning the standalone pill.
+    pub(crate) fn request_animated_detach_from_main(
+        &mut self,
+        widget_id: &str,
+        runtime: &Arc<ShellRuntime>,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        if !self.prefs.enabled {
+            return;
+        }
+        let (main_rect_px, _, _) = self.compute_main_rect_px(runtime, IslandPhase::Compact);
+        self.last_compact_rect_px = Some(main_rect_px);
+        let mon = self.active_monitor_bounds_px;
+        let dpi = self.active_dpi_scale.max(0.5);
+        let (det_w_px, det_h_px) = self.detached_size_px();
+        let gap_px = (ANIMATED_DETACH_GAP_DIP * dpi).round() as i32;
+        let cx = main_rect_px.left + (main_rect_px.width() - det_w_px) / 2;
+        let cy = main_rect_px.top + (main_rect_px.height() - det_h_px) / 2;
+        let (raw_x, raw_y) = match IslandDockMode::from_pref(self.prefs.dock_mode) {
+            IslandDockMode::BottomEdge => (cx, main_rect_px.top - gap_px - det_h_px),
+            IslandDockMode::LeftVertical => (main_rect_px.right + gap_px, cy),
+            IslandDockMode::RightVertical => (main_rect_px.left - gap_px - det_w_px, cy),
+            IslandDockMode::TopMenubarFusion | IslandDockMode::TopFloating => {
+                (cx, main_rect_px.bottom + gap_px)
+            }
+        };
+        let tx = raw_x.clamp(mon.left + 8, (mon.right - det_w_px - 8).max(mon.left));
+        let ty = raw_y.clamp(mon.top + 8, (mon.bottom - det_h_px - 8).max(mon.top));
+        let target_rect_px = RectPx::new(tx, ty, tx + det_w_px, ty + det_h_px);
+
+        let pad_px = (BRIDGE_CANVAS_PAD_DIP * dpi).round() as i32;
+        let can_animate = self.prefs.enable_liquid_bridge
+            && !self.reduce_motion
+            && self.island_handle.is_some();
+        let canvas_opt = can_animate
+            .then(|| compute_bridge_canvas_rect_px(main_rect_px, target_rect_px, mon, pad_px))
+            .flatten();
+
+        if let Some(canvas_px) = canvas_opt {
+            self.apply_main_bounds_px(canvas_px, true);
+            let local_main_dip = self.anchored_main_capsule_dip(main_rect_px, canvas_px, dpi);
+            let target_local_xy = [
+                (target_rect_px.left - canvas_px.left) as f32 / dpi,
+                (target_rect_px.top - canvas_px.top) as f32 / dpi,
+            ];
+            let det_size_dip = (det_w_px as f32 / dpi, det_h_px as f32 / dpi);
+            let canvas_dip = (
+                canvas_px.width() as f32 / dpi,
+                canvas_px.height() as f32 / dpi,
+            );
+            self.bridge_session = Some(BridgeSession {
+                widget_id: widget_id.to_owned(),
+                bridging: true,
+                last_detached_rect_px: target_rect_px,
+                canvas_rect_px: Some(canvas_px),
+                animated_handoff: true,
+            });
+            self.phase = IslandPhase::BridgingMerge;
+            let wid = widget_id.to_owned();
+            if let Some(h) = &self.island_handle {
+                h.update(move |st, tx_wake| {
+                    st.canvas_size_dip = canvas_dip;
+                    st.start_animated_detach(wid, local_main_dip, target_local_xy, det_size_dip);
+                    tx_wake.wake_after(std::time::Duration::ZERO);
+                });
+            }
+        } else {
+            if let Some(h) = &self.island_handle {
+                h.update(|st, _| st.collapse());
+            }
+            self.phase = IslandPhase::Compact;
+            self.detach_module_from_main(
+                widget_id,
+                [tx as f32 / dpi, ty as f32 / dpi],
+                runtime,
+                self_weak,
+            );
         }
     }
 
@@ -191,16 +335,61 @@ impl NanoIslandController {
             .is_some_and(|s| s.widget_id.eq_ignore_ascii_case(widget_id) && s.bridging);
 
         if merged {
-            self.merge_detached_module_back(widget_id, runtime);
+            if !self.reduce_motion
+                && self.prefs.enable_liquid_bridge
+                && let Some(h) = &self.island_handle
+            {
+                if let Some(mut sess) = session {
+                    sess.animated_handoff = true;
+                    self.bridge_session = Some(sess);
+                }
+                let fallback_wid = widget_id.to_owned();
+                h.update(move |st, tx| {
+                    if !st.start_animated_merge()
+                        && let Some(cb) = st.callbacks.on_merge_module.clone()
+                    {
+                        cb(fallback_wid);
+                    }
+                    tx.wake_after(std::time::Duration::ZERO);
+                });
+            } else {
+                self.merge_detached_module_back(widget_id, runtime);
+            }
         } else {
             self.detached_pool
                 .set_window_hidden_for_bridge(widget_id, false);
             if let Some(sess) = session {
                 let dpi = self.active_dpi_scale.max(0.5);
-                let x_dip = (sess.last_detached_rect_px.left as f32 / dpi).round() as i32;
-                let y_dip = (sess.last_detached_rect_px.top as f32 / dpi).round() as i32;
+                let (x_dip, y_dip, center_x_dip, center_y_dip) =
+                    rect_px_origin_and_center_dip(sess.last_detached_rect_px, dpi);
+                let monitor_id =
+                    resolve_monitor_id_for_point_dip(runtime, center_x_dip, center_y_dip);
                 let scale_pct = self.effective_scale_percent();
                 let wid = widget_id.to_owned();
+
+                // Sync in-memory `self.prefs.detached_plugins` AND `entry.slot`.
+                if let Some(existing) = self
+                    .prefs
+                    .detached_plugins
+                    .iter_mut()
+                    .find(|s| s.widget_id.eq_ignore_ascii_case(&wid))
+                {
+                    existing.x_dip = x_dip;
+                    existing.y_dip = y_dip;
+                    existing.monitor_id = monitor_id.clone();
+                } else {
+                    self.prefs.detached_plugins.push(DetachedIslandSlot {
+                        widget_id: wid.clone(),
+                        monitor_id: monitor_id.clone(),
+                        x_dip,
+                        y_dip,
+                        scale_percent: scale_pct,
+                        pinned: false,
+                    });
+                }
+                self.detached_pool
+                    .update_slot_position_and_monitor(&wid, x_dip, y_dip, &monitor_id);
+
                 let _ = runtime.commit_settings(|cfg| {
                     let slots = &mut cfg.preferences.island.detached_plugins;
                     if let Some(existing) = slots
@@ -209,10 +398,11 @@ impl NanoIslandController {
                     {
                         existing.x_dip = x_dip;
                         existing.y_dip = y_dip;
+                        existing.monitor_id = monitor_id.clone();
                     } else {
                         slots.push(DetachedIslandSlot {
                             widget_id: wid,
-                            monitor_id: "PRIMARY".to_owned(),
+                            monitor_id,
                             x_dip,
                             y_dip,
                             scale_percent: scale_pct,
@@ -223,7 +413,7 @@ impl NanoIslandController {
             }
             if let Some(h) = &self.island_handle {
                 h.update(|st, _| {
-                    let _ = st.finish_detach_drag();
+                    st.cancel_bridge_visual();
                 });
             }
             self.reposition_main_window(runtime, true);
@@ -234,16 +424,19 @@ impl NanoIslandController {
     /// Merges `widget_id` back into the main island, closes its detached window, persists settings,
     /// and contracts the main window back to tight compact bounds.
     pub(crate) fn merge_detached_module_back(&mut self, widget_id: &str, runtime: &ShellRuntime) {
+        self.bridge_session = None;
         self.detached_pool.close_slot(widget_id, runtime);
         let wid = widget_id.to_owned();
         self.prefs
             .detached_plugins
             .retain(|s| !s.widget_id.eq_ignore_ascii_case(&wid));
-        if !self
-            .prefs
-            .mounted_plugins
-            .iter()
-            .any(|id| id.eq_ignore_ascii_case(&wid))
+        let is_builtin = is_builtin_island_page_id(&wid);
+        if !is_builtin
+            && !self
+                .prefs
+                .mounted_plugins
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&wid))
         {
             self.prefs.mounted_plugins.push(wid.clone());
         }
@@ -252,17 +445,19 @@ impl NanoIslandController {
             island
                 .detached_plugins
                 .retain(|s| !s.widget_id.eq_ignore_ascii_case(&wid));
-            if !island
-                .mounted_plugins
-                .iter()
-                .any(|id| id.eq_ignore_ascii_case(&wid))
+            if !is_builtin
+                && !island
+                    .mounted_plugins
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&wid))
             {
                 island.mounted_plugins.push(wid);
             }
         });
+        self.phase = IslandPhase::Compact;
         if let Some(h) = &self.island_handle {
             h.update(|st, _| {
-                let _ = st.finish_detach_drag();
+                st.cancel_bridge_visual();
             });
         }
         self.sync_widget_trees(runtime);
@@ -281,20 +476,42 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             return;
         }
+        let dpi = self.active_dpi_scale.max(0.5);
+        let (screen_x_dip, screen_y_dip) = match self.bridge_session.take() {
+            Some(sess) if sess.animated_handoff => {
+                if let Some(canvas) = sess.canvas_rect_px {
+                    (
+                        canvas.left as f32 / dpi + pos_dip[0],
+                        canvas.top as f32 / dpi + pos_dip[1],
+                    )
+                } else {
+                    (
+                        sess.last_detached_rect_px.left as f32 / dpi,
+                        sess.last_detached_rect_px.top as f32 / dpi,
+                    )
+                }
+            }
+            _ => (pos_dip[0], pos_dip[1]),
+        };
+        let x_dip = screen_x_dip.round() as i32;
+        let y_dip = screen_y_dip.round() as i32;
+        let monitor_id = resolve_monitor_id_for_point_dip(runtime, x_dip, y_dip);
         let slot = DetachedIslandSlot {
             widget_id: widget_id.to_owned(),
-            monitor_id: "PRIMARY".to_owned(),
-            x_dip: pos_dip[0].round() as i32,
-            y_dip: pos_dip[1].round() as i32,
+            monitor_id,
+            x_dip,
+            y_dip,
             scale_percent: self.effective_scale_percent(),
             pinned: false,
         };
-        if !self
+        if let Some(existing) = self
             .prefs
             .detached_plugins
-            .iter()
-            .any(|s| s.widget_id.eq_ignore_ascii_case(widget_id))
+            .iter_mut()
+            .find(|s| s.widget_id.eq_ignore_ascii_case(widget_id))
         {
+            *existing = slot;
+        } else {
             self.prefs.detached_plugins.push(slot);
         }
         let topo = runtime.current_monitor_topology();
@@ -303,13 +520,14 @@ impl NanoIslandController {
         let _ = runtime.commit_settings(|cfg| {
             cfg.preferences.island.detached_plugins = detached_snapshot;
         });
-        self.detached_pool.reconcile_slots(
-            &self.prefs.detached_plugins,
-            self.current_appearance(),
-            self.is_headless,
-            runtime,
-            self_weak,
-        );
+        self.reconcile_detached_pool(runtime, self_weak);
+        if let Some(media) = &self.last_media {
+            self.detached_pool.push_media(media);
+        }
+        if let Some(net) = self.last_network {
+            self.detached_pool.push_network(net);
+        }
+        self.phase = IslandPhase::Compact;
         self.reposition_main_window(runtime, true);
         runtime.refresh_settings_window();
     }
@@ -320,6 +538,7 @@ impl NanoIslandController {
         self.detached_pool.close_all(runtime);
         for slot in self.prefs.detached_plugins.drain(..) {
             if !slot.widget_id.is_empty()
+                && !is_builtin_island_page_id(&slot.widget_id)
                 && !self
                     .prefs
                     .mounted_plugins
@@ -341,37 +560,226 @@ impl NanoIslandController {
         runtime.refresh_settings_window();
     }
 
-    /// Snaps the main island to the closest monitor edge during magnetic drag repositioning.
+    /// Snaps the main island to the closest monitor edge during legacy single-point drag updates.
     pub(crate) fn handle_drag_main_island(
         &mut self,
+        cursor_px: (i32, i32),
+        runtime: &ShellRuntime,
+    ) {
+        self.handle_drag_main_island_phase(IslandDragPhase::Move, cursor_px, runtime);
+    }
+
+    /// Tracks continuous main-island dragging across the screen with magnetic four-edge snapping
+    /// (automatically morphing into vertical rails on left/right edges and snapping to the nearest
+    /// edge on release).
+    pub(crate) fn handle_drag_main_island_phase(
+        &mut self,
+        phase: IslandDragPhase,
         cursor_px: (i32, i32),
         runtime: &ShellRuntime,
     ) {
         if !self.prefs.enabled {
             return;
         }
-        let threshold_px = (64.0 * self.active_dpi_scale.max(0.5)).round() as i32;
-        let Some((edge, align)) =
-            snap_point_to_edge(cursor_px, self.active_monitor_bounds_px, threshold_px)
-        else {
-            return;
-        };
+        let (mon_bounds, dpi) = self.resolve_drag_monitor_bounds(cursor_px, runtime);
+        match phase {
+            IslandDragPhase::Down => {
+                let win = self
+                    .last_window_rect_px
+                    .unwrap_or_else(|| self.compute_main_rect_px(runtime, IslandPhase::Compact).0);
+                self.main_drag = Some(MainIslandDragState {
+                    grab_offset_px: (win.left - cursor_px.0, win.top - cursor_px.1),
+                    window_size_px: (win.width().max(1), win.height().max(1)),
+                    snapped_on_edge: true,
+                });
+                if let Some(surf) = self.surface.as_ref() {
+                    let _ = surf.begin_pointer_drag_capture();
+                }
+                if let Some(h) = &self.island_handle {
+                    h.update(|st, _| st.set_main_dragging(true));
+                }
+            }
+            IslandDragPhase::Move => {
+                let was_snapped = self.main_drag.is_some_and(|d| d.snapped_on_edge);
+                // Asymmetric enter/exit magnetic thresholds prevent edge-boundary jitter while
+                // keeping vertical/horizontal morphing responsive near monitor borders.
+                let threshold_dip = if was_snapped { 52.0 } else { 28.0 };
+                let threshold_px = (threshold_dip * dpi).round() as i32;
+                let menubar_h = runtime.current_layout().menubar_size_px.1 as i32;
+                if let Some((raw_edge, align)) =
+                    snap_point_to_edge(cursor_px, mon_bounds, threshold_px)
+                {
+                    let edge = upgrade_top_edge_for_menubar_fusion(
+                        raw_edge, align, cursor_px, mon_bounds, menubar_h,
+                    );
+                    let next_mode = compositor_edge_to_dock_mode(edge);
+                    let next_align = compositor_align_to_pref(align);
+                    let edge_changed = !was_snapped
+                        || self.prefs.dock_mode != next_mode
+                        || self.prefs.horizontal_align != next_align;
+                    if edge_changed {
+                        // Preview snapped edge smoothly without disk I/O during Move;
+                        // final persistence happens once on Up.
+                        self.apply_snapped_edge(edge, align, runtime, false);
+                    }
+                    if let Some(d) = self.main_drag.as_mut() {
+                        d.snapped_on_edge = true;
+                        if let Some(win) = self.last_window_rect_px {
+                            d.window_size_px = (win.width().max(1), win.height().max(1));
+                        }
+                    }
+                } else {
+                    let (w, h, ox, oy) = match self.main_drag.as_mut() {
+                        Some(d) => {
+                            if d.snapped_on_edge {
+                                // Detaching from a snapped edge: anchor smoothly around cursor center
+                                // so the capsule never jumps back to a stale grab offset.
+                                d.snapped_on_edge = false;
+                                d.grab_offset_px =
+                                    (-d.window_size_px.0 / 2, -d.window_size_px.1 / 2);
+                            }
+                            (
+                                d.window_size_px.0,
+                                d.window_size_px.1,
+                                d.grab_offset_px.0,
+                                d.grab_offset_px.1,
+                            )
+                        }
+                        None => {
+                            let win = self.last_window_rect_px.unwrap_or_else(|| {
+                                self.compute_main_rect_px(runtime, IslandPhase::Compact).0
+                            });
+                            (
+                                win.width().max(1),
+                                win.height().max(1),
+                                -win.width() / 2,
+                                -win.height() / 2,
+                            )
+                        }
+                    };
+                    let nx = (cursor_px.0 + ox)
+                        .clamp(mon_bounds.left, (mon_bounds.right - w).max(mon_bounds.left));
+                    let ny = (cursor_px.1 + oy)
+                        .clamp(mon_bounds.top, (mon_bounds.bottom - h).max(mon_bounds.top));
+                    let next_rect = RectPx::new(nx, ny, nx + w, ny + h);
+                    if self.last_window_rect_px != Some(next_rect) {
+                        self.apply_main_bounds_px(next_rect, true);
+                    }
+                }
+            }
+            IslandDragPhase::Up => {
+                let was_snapped = self.main_drag.take().is_some_and(|d| d.snapped_on_edge);
+                if let Some(surf) = self.surface.as_ref() {
+                    let _ = surf.end_pointer_drag_capture();
+                }
+                if let Some(h) = &self.island_handle {
+                    h.update(|st, _| st.set_main_dragging(false));
+                }
+                if !was_snapped
+                    && let Some((raw_edge, align)) = nearest_edge_for_point(cursor_px, mon_bounds)
+                {
+                    let menubar_h = runtime.current_layout().menubar_size_px.1 as i32;
+                    let edge = upgrade_top_edge_for_menubar_fusion(
+                        raw_edge, align, cursor_px, mon_bounds, menubar_h,
+                    );
+                    self.apply_snapped_edge(edge, align, runtime, true);
+                } else {
+                    let final_mode = self.prefs.dock_mode;
+                    let final_align = self.prefs.horizontal_align;
+                    let _ = runtime.commit_settings(|cfg| {
+                        cfg.preferences.island.dock_mode = final_mode;
+                        cfg.preferences.island.horizontal_align = final_align;
+                    });
+                    self.reposition_main_window(runtime, true);
+                    runtime.refresh_settings_window();
+                }
+            }
+            IslandDragPhase::Cancel => {
+                self.main_drag = None;
+                if let Some(surf) = self.surface.as_ref() {
+                    let _ = surf.end_pointer_drag_capture();
+                }
+                if let Some(h) = &self.island_handle {
+                    h.update(|st, _| st.set_main_dragging(false));
+                }
+                self.reposition_main_window(runtime, true);
+            }
+        }
+    }
+
+    fn resolve_drag_monitor_bounds(
+        &mut self,
+        cursor_px: (i32, i32),
+        runtime: &ShellRuntime,
+    ) -> (RectPx, f32) {
+        let topo = runtime.current_monitor_topology();
+        if let Some(&desc) = topo.monitor_at_point(cursor_px.0, cursor_px.1) {
+            let (l, t, r, b) = desc.metrics.monitor_rect_px();
+            let bounds = RectPx::new(l, t, r, b);
+            let dpi = desc.metrics.scale.max(0.5);
+            if self.prefs.monitor_policy == 1 {
+                self.active_monitor_hmon = desc.hmonitor;
+                self.active_monitor_bounds_px = bounds;
+                self.active_dpi_scale = dpi;
+            }
+            return (bounds, dpi);
+        }
+        (self.active_monitor_bounds_px, self.active_dpi_scale.max(0.5))
+    }
+
+    fn apply_snapped_edge(
+        &mut self,
+        edge: IslandDockEdge,
+        align: IslandHorizontalAlign,
+        runtime: &ShellRuntime,
+        persist: bool,
+    ) {
         let next_mode = compositor_edge_to_dock_mode(edge);
         let next_align = compositor_align_to_pref(align);
-        if self.prefs.dock_mode == next_mode && self.prefs.horizontal_align == next_align {
-            return;
-        }
+        let changed =
+            self.prefs.dock_mode != next_mode || self.prefs.horizontal_align != next_align;
         self.prefs.dock_mode = next_mode;
         self.prefs.horizontal_align = next_align;
-        let _ = runtime.commit_settings(|cfg| {
-            cfg.preferences.island.dock_mode = next_mode;
-            cfg.preferences.island.horizontal_align = next_align;
-        });
+        if changed && persist {
+            let _ = runtime.commit_settings(|cfg| {
+                cfg.preferences.island.dock_mode = next_mode;
+                cfg.preferences.island.horizontal_align = next_align;
+            });
+        }
         let ui_cfg = prefs_to_ui_config(&self.prefs);
         if let Some(h) = &self.island_handle {
-            h.update(move |st, _| st.config = ui_cfg);
+            h.update(move |st, _| st.apply_config(ui_cfg));
         }
         self.reposition_main_window(runtime, true);
-        runtime.refresh_settings_window();
+        if changed && persist {
+            runtime.refresh_settings_window();
+        }
     }
+}
+
+fn upgrade_top_edge_for_menubar_fusion(
+    edge: IslandDockEdge,
+    align: IslandHorizontalAlign,
+    cursor_px: (i32, i32),
+    mon_bounds: RectPx,
+    menubar_h_px: i32,
+) -> IslandDockEdge {
+    if edge == IslandDockEdge::TopFloating
+        && align == IslandHorizontalAlign::Center
+        && menubar_h_px > 0
+        && cursor_px.1 <= mon_bounds.top + menubar_h_px
+    {
+        IslandDockEdge::TopMenubarFusion
+    } else {
+        edge
+    }
+}
+
+fn resolve_monitor_id_for_point_dip(runtime: &ShellRuntime, x_dip: i32, y_dip: i32) -> String {
+    let areas = topology_work_areas_dip(&runtime.current_monitor_topology());
+    areas
+        .iter()
+        .find(|(_, [l, t, r, b])| x_dip >= *l && x_dip < *r && y_dip >= *t && y_dip < *b)
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| "PRIMARY".to_owned())
 }

@@ -5,22 +5,18 @@
 use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, ScrollSpec, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
 use shell_island_core::{
     AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, AiQuotaEntry, IslandAction,
 };
 
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::i18n::UiLocale;
+use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
 const MAX_VISIBLE_QUOTAS: usize = 4;
 const MAX_VISIBLE_AGENTS: usize = 3;
-
-#[inline]
-fn is_en(locale: UiLocale) -> bool {
-    matches!(locale, UiLocale::EnUs)
-}
 
 #[inline]
 fn unit_ratio(value: f32) -> f32 {
@@ -40,17 +36,25 @@ fn agent_kind_label(kind: AiAgentKind) -> &'static str {
 fn agent_status_visual(
     status: AiAgentStatus,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> (Color, &'static str) {
     match status {
-        AiAgentStatus::Thinking => (palette.accent_ai, if en { "Thinking" } else { "思考中" }),
-        AiAgentStatus::NeedsApproval => {
-            (palette.accent_warning, if en { "Approval" } else { "待审批" })
-        }
-        AiAgentStatus::Completed => {
-            (palette.accent_privacy_cam, if en { "Done" } else { "已完成" })
-        }
-        AiAgentStatus::Idle => (palette.text_muted, if en { "Idle" } else { "空闲" }),
+        AiAgentStatus::Thinking => (
+            palette.accent_ai,
+            loc4(locale, "思考中", "思考中", "思考中", "Thinking"),
+        ),
+        AiAgentStatus::NeedsApproval => (
+            palette.accent_warning,
+            loc4(locale, "待审批", "待核准", "待審批", "Approval"),
+        ),
+        AiAgentStatus::Completed => (
+            palette.accent_privacy_cam,
+            loc4(locale, "已完成", "已完成", "已完成", "Done"),
+        ),
+        AiAgentStatus::Idle => (
+            palette.text_muted,
+            loc4(locale, "空闲", "閒置", "空閒", "Idle"),
+        ),
     }
 }
 
@@ -137,13 +141,11 @@ fn render_subtab_chip(
         .child(indicator)
 }
 
-fn render_refresh_btn(refreshing: bool, palette: &IslandPalette, en: bool) -> El {
+fn render_refresh_btn(refreshing: bool, palette: &IslandPalette, locale: UiLocale) -> El {
     let label = if refreshing {
-        if en { "Syncing" } else { "刷新中" }
-    } else if en {
-        "Refresh"
+        loc4(locale, "刷新中", "同步中", "同步中", "Syncing")
     } else {
-        "刷新"
+        loc4(locale, "刷新", "重新整理", "重新整理", "Refresh")
     };
     let fg = if refreshing { palette.accent_ai } else { palette.text_secondary };
 
@@ -166,7 +168,7 @@ fn render_refresh_btn(refreshing: bool, palette: &IslandPalette, en: bool) -> El
         .child(text(label).font(TextStyle::new(10.5, 560.0)).color(fg))
 }
 
-fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
+fn render_header(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let subtab = s.hub.ai.active_subtab;
     let active_agents = s
         .hub
@@ -190,7 +192,7 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
         .center_y()
         .child(render_subtab_chip(
             "island-ai-tab-quota",
-            if en { "AI Quotas" } else { "AI 额度" },
+            loc4(locale, "AI 额度", "AI 額度", "AI 額度", "AI Quotas"),
             0,
             subtab == 0,
             None,
@@ -198,14 +200,14 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
         ))
         .child(render_subtab_chip(
             "island-ai-tab-agents",
-            if en { "Agents" } else { "Agent 状态" },
+            loc4(locale, "Agent 状态", "Agent 狀態", "Agent 狀態", "Agents"),
             1,
             subtab == 1,
             badge,
             palette,
         ))
         .child(spacer())
-        .child(render_refresh_btn(s.hub.ai.refreshing, palette, en))
+        .child(render_refresh_btn(s.hub.ai.refreshing, palette, locale))
 }
 
 fn render_quota_header(
@@ -213,7 +215,7 @@ fn render_quota_header(
     idx: usize,
     compact: bool,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> El {
     let accent = island_rgb_color(entry.accent_rgb, 0.95);
     let provider_name = entry.provider.display_name();
@@ -225,11 +227,15 @@ fn render_quota_header(
     let account_id = entry.account_id.clone();
     let pinned = entry.pin_on_resident_bar;
     let pin_label = if pinned {
-        if en { "Unpin from bar" } else { "取消常驻栏置顶" }
-    } else if en {
-        "Pin to bar"
+        loc4(
+            locale,
+            "取消常驻栏置顶",
+            "取消常駐列釘選",
+            "取消常駐欄置頂",
+            "Unpin from bar",
+        )
     } else {
-        "置顶到常驻栏"
+        loc4(locale, "置顶到常驻栏", "釘選至常駐列", "置頂至常駐欄", "Pin to bar")
     };
 
     let mut top = row()
@@ -281,7 +287,7 @@ fn render_quota_item(
     idx: usize,
     compact: bool,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> El {
     let accent = island_rgb_color(entry.accent_rgb, 0.95);
     let mut item = col()
@@ -292,7 +298,7 @@ fn render_quota_item(
         .px(2.0)
         .py(if compact { 2.5 } else { 4.0 })
         .gap(if compact { 3.0 } else { 4.0 })
-        .child(render_quota_header(entry, idx, compact, palette, en));
+        .child(render_quota_header(entry, idx, compact, palette, locale));
 
     if let Some(ratio) = entry.primary_remaining_01 {
         let bar_fill = if entry.healthy { accent } else { palette.accent_danger };
@@ -353,7 +359,7 @@ fn render_quota_item(
     item
 }
 
-fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
+fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let quotas = &s.hub.ai.quotas;
     if quotas.is_empty() {
         return col()
@@ -364,16 +370,24 @@ fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
             .center()
             .child(icon(&MacIcon::SPARKLES_AI, 20.0).color(palette.accent_ai))
             .child(
-                text(if en { "No AI quota accounts yet" } else { "暂未接入 AI 额度账号" })
-                    .font(TextStyle::new(12.0, 600.0))
-                    .color(palette.text_primary),
+                text(loc4(
+                    locale,
+                    "暂未接入 AI 额度账号",
+                    "尚未接入 AI 額度帳號",
+                    "暫未接入 AI 額度帳戶",
+                    "No AI quota accounts yet",
+                ))
+                .font(TextStyle::new(12.0, 600.0))
+                .color(palette.text_primary),
             )
             .child(
-                text(if en {
-                    "Supports Claude, Codex, Gemini, DeepSeek & relays"
-                } else {
-                    "支持 Claude / Codex / Gemini / DeepSeek 等 13+ 平台"
-                })
+                text(loc4(
+                    locale,
+                    "支持 Claude / Codex / Gemini / DeepSeek 等 13+ 平台",
+                    "支援 Claude / Codex / Gemini / DeepSeek 等 13+ 平台",
+                    "支援 Claude / Codex / Gemini / DeepSeek 等 13+ 平台",
+                    "Supports Claude, Codex, Gemini, DeepSeek & relays",
+                ))
                 .font(TextStyle::new(10.5, 480.0))
                 .color(palette.text_muted),
             );
@@ -386,7 +400,7 @@ fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
             if idx > 0 {
                 list = list.child(render_divider(palette));
             }
-            list = list.child(render_quota_item(entry, idx, false, palette, en));
+            list = list.child(render_quota_item(entry, idx, false, palette, locale));
         }
         return list;
     }
@@ -394,7 +408,7 @@ fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
     let mut top_row = row().w_full().grow(1.0).gap(14.0);
     let mut bot_row = row().w_full().grow(1.0).gap(14.0);
     for (idx, entry) in visible.into_iter().enumerate() {
-        let item = render_quota_item(entry, idx, true, palette, en);
+        let item = render_quota_item(entry, idx, true, palette, locale);
         if idx < 2 {
             top_row = top_row.child(item);
         } else {
@@ -415,7 +429,7 @@ fn render_agent_actions(
     agent: &AiAgentEntry,
     idx: usize,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> El {
     let mut actions = row().gap(4.0).center_y();
     if agent.status == AiAgentStatus::Completed {
@@ -423,7 +437,7 @@ fn render_agent_actions(
         actions = actions.child(
             el().key(format!("island-ai-agent-dismiss-{idx}"))
                 .role("button")
-                .label(if en { "Dismiss" } else { "清除已完成" })
+                .label(loc4(locale, "清除已完成", "清除已完成", "清除已完成", "Dismiss"))
                 .size(22.0, 22.0)
                 .radius(6.0)
                 .hover(palette.pill_button_bg)
@@ -441,7 +455,7 @@ fn render_agent_actions(
 
     if agent.target_hwnd != 0 {
         let hwnd = agent.target_hwnd;
-        let focus_text = if en { "Focus" } else { "切回窗口" };
+        let focus_text = loc4(locale, "切回窗口", "切回視窗", "切回視窗", "Focus");
         actions = actions.child(
             row()
                 .key(format!("island-ai-agent-focus-{idx}"))
@@ -473,9 +487,9 @@ fn render_agent_row(
     agent: &AiAgentEntry,
     idx: usize,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> El {
-    let (status_color, status_text) = agent_status_visual(agent.status, palette, en);
+    let (status_color, status_text) = agent_status_visual(agent.status, palette, locale);
     let kind_name = agent_kind_label(agent.kind);
     let headline = if agent.workspace_name.trim().is_empty() {
         agent.title.clone()
@@ -529,10 +543,10 @@ fn render_agent_row(
         .center_y()
         .child(el().size(7.0, 7.0).radius(3.5).fill(status_color))
         .child(info)
-        .child(render_agent_actions(agent, idx, palette, en))
+        .child(render_agent_actions(agent, idx, palette, locale))
 }
 
-fn render_agents_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
+fn render_agents_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let agents = &s.hub.ai.agents;
     if agents.is_empty() {
         return col()
@@ -543,20 +557,24 @@ fn render_agents_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
             .center()
             .child(icon(&MacIcon::TERMINAL, 19.0).color(palette.accent_ai))
             .child(
-                text(if en {
-                    "No local AI Coding Agents detected"
-                } else {
-                    "暂未检测到运行中的 AI Coding Agent"
-                })
+                text(loc4(
+                    locale,
+                    "暂未检测到运行中的 AI Coding Agent",
+                    "尚未偵測到執行中的 AI Coding Agent",
+                    "暫未偵測到運行中的 AI Coding Agent",
+                    "No local AI Coding Agents detected",
+                ))
                 .font(TextStyle::new(12.0, 600.0))
                 .color(palette.text_primary),
             )
             .child(
-                text(if en {
-                    "Watches Claude Code, Codex, Cursor, Antigravity & Windsurf"
-                } else {
-                    "自动感知 Claude Code / Codex / Cursor / Antigravity / Windsurf"
-                })
+                text(loc4(
+                    locale,
+                    "自动感知 Claude Code / Codex / Cursor / Antigravity / Windsurf",
+                    "自動偵測 Claude Code / Codex / Cursor / Antigravity / Windsurf",
+                    "自動偵測 Claude Code / Codex / Cursor / Antigravity / Windsurf",
+                    "Watches Claude Code, Codex, Cursor, Antigravity & Windsurf",
+                ))
                 .font(TextStyle::new(10.5, 480.0))
                 .color(palette.text_muted),
             );
@@ -567,26 +585,34 @@ fn render_agents_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
         if idx > 0 {
             list = list.child(render_divider(palette));
         }
-        list = list.child(render_agent_row(agent, idx, palette, en));
+        list = list.child(render_agent_row(agent, idx, palette, locale));
     }
     list
 }
 
 /// Renders the NanoIsland v2 AI Quota & Local AI Coding Agent Hub page.
 pub fn render_ai_hub_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
-    let en = is_en(s.locale);
+    let locale = s.locale;
     let body = if s.hub.ai.active_subtab == 1 {
-        render_agents_tab(s, palette, en)
+        render_agents_tab(s, palette, locale)
     } else {
-        render_quotas_tab(s, palette, en)
+        render_quotas_tab(s, palette, locale)
     };
+    let scroll_body = col()
+        .key(format!("island-ai-scroll-{}", s.hub.ai.active_subtab))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(body);
 
     col()
         .key("island-page-ai-hub")
         .w_full()
         .h_full()
         .grow(1.0)
-        .gap(7.0)
-        .child(render_header(s, palette, en))
-        .child(body)
+        .min_h(0.0)
+        .gap(6.0)
+        .child(render_header(s, palette, locale))
+        .child(scroll_body)
 }

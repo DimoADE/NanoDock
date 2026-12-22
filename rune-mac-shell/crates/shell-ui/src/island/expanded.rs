@@ -7,11 +7,10 @@ use rune::{Color, El, Icon, KeyEvent, Spring, TextStyle, Tx, col, el, icon, row,
 use shell_widget_ir::{WidgetBackground, WidgetRenderMode};
 
 use crate::colors::{IslandPalette, island_rgb_color};
-use crate::motion::SPRING_ISLAND_EXPAND;
 use crate::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
 use super::capsule::{hud_kind_icon, island_notch_background, island_surface_chrome};
-use super::copy::{IslandCopy, island_copy};
+use super::copy::{IslandCopy, island_copy, island_v2_page_title};
 use super::expanded_media::render_media_body;
 use super::overlays::render_alert_banner;
 use super::pages::{
@@ -19,8 +18,9 @@ use super::pages::{
     render_media_lyrics_page, render_shelf_clip_page, render_sys_perf_page,
 };
 use super::state::{
-    ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
-    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandHudKind,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK,
+    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandDockMode, IslandHudKind,
     IslandNetworkActivity, IslandPluginCard, IslandSystemHudActivity, NanoIslandState,
     format_network_rate,
 };
@@ -50,29 +50,28 @@ fn page_meta(
     palette: &IslandPalette,
     copy: &'static IslandCopy,
 ) -> (String, Color) {
-    if page_id == ISLAND_PAGE_MEDIA {
-        return (copy.media_tab.to_owned(), palette.accent_media);
-    }
-    if page_id == ISLAND_PAGE_SHELF_CLIP {
-        return ("置物与剪贴板".to_owned(), palette.accent_hud);
-    }
-    if page_id == ISLAND_PAGE_MAIL {
-        return ("邮箱与验证码".to_owned(), palette.accent_mail);
-    }
-    if page_id == ISLAND_PAGE_DAILY {
-        return ("日程与健康".to_owned(), palette.accent_daily);
-    }
-    if page_id == ISLAND_PAGE_AI {
-        return ("AI 中心".to_owned(), palette.accent_ai);
-    }
-    if page_id == ISLAND_PAGE_PERFORMANCE {
-        return ("系统性能".to_owned(), palette.accent_network_down);
-    }
-    if page_id == ISLAND_PAGE_DEVICES {
-        return ("外设与消息".to_owned(), palette.accent_im);
-    }
-    if page_id == ISLAND_PAGE_NETWORK {
-        return (copy.network_tab.to_owned(), palette.accent_network_down);
+    if matches!(
+        page_id,
+        ISLAND_PAGE_MEDIA
+            | ISLAND_PAGE_SHELF_CLIP
+            | ISLAND_PAGE_MAIL
+            | ISLAND_PAGE_DAILY
+            | ISLAND_PAGE_AI
+            | ISLAND_PAGE_PERFORMANCE
+            | ISLAND_PAGE_DEVICES
+            | ISLAND_PAGE_NETWORK
+    ) {
+        let accent = match page_id {
+            ISLAND_PAGE_MEDIA => palette.accent_media,
+            ISLAND_PAGE_SHELF_CLIP => palette.accent_hud,
+            ISLAND_PAGE_MAIL => palette.accent_mail,
+            ISLAND_PAGE_DAILY => palette.accent_daily,
+            ISLAND_PAGE_AI => palette.accent_ai,
+            ISLAND_PAGE_PERFORMANCE | ISLAND_PAGE_NETWORK => palette.accent_network_down,
+            ISLAND_PAGE_DEVICES => palette.accent_im,
+            _ => palette.accent_media,
+        };
+        return (island_v2_page_title(page_id, s.locale).to_owned(), accent);
     }
     if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == page_id) {
         return (card.title.clone(), island_rgb_color(card.accent_rgb, 0.95));
@@ -173,7 +172,7 @@ fn render_expanded_header(
     let pin_btn = el()
         .key("island-action-keep-expanded")
         .role("button")
-        .label("保持展开")
+        .label(copy.keep_expanded)
         .size(24.0, 24.0)
         .radius(8.0)
         .fill(if s.keep_expanded {
@@ -205,16 +204,36 @@ fn render_expanded_header(
             &MacIcon::DETACH_FLOAT,
             palette,
             |state, tx| {
-                let widget_id = state
-                    .active_tab_widget_id
-                    .clone()
-                    .or_else(|| state.mounted_cards.first().map(|c| c.widget_id.clone()))
-                    .unwrap_or_else(|| "media".to_owned());
-                let rect = state.current_capsule_rect_dip(
-                    state.canvas_size_dip.0,
-                    state.canvas_size_dip.1,
-                );
-                state.begin_detach_drag(widget_id, rect);
+                let widget_id = state.active_page_id();
+                if let Some(cb) = &state.callbacks.on_request_detach_module {
+                    cb(widget_id);
+                } else {
+                    let main_rect = state.current_capsule_rect_dip(
+                        state.canvas_size_dip.0,
+                        state.canvas_size_dip.1,
+                    );
+                    let scale = state.effective_scale();
+                    let det_size = (ISLAND_DETACHED_W_DIP * scale, ISLAND_DETACHED_H_DIP * scale);
+                    let target_xy = match state.config.dock_mode {
+                        IslandDockMode::BottomEdge => [
+                            main_rect[0] + (main_rect[2] - det_size.0) * 0.5,
+                            (main_rect[1] - 96.0 - det_size.1).max(4.0),
+                        ],
+                        IslandDockMode::LeftVertical => [
+                            main_rect[0] + main_rect[2] + 96.0,
+                            main_rect[1] + (main_rect[3] - det_size.1) * 0.5,
+                        ],
+                        IslandDockMode::RightVertical => [
+                            (main_rect[0] - 96.0 - det_size.0).max(4.0),
+                            main_rect[1] + (main_rect[3] - det_size.1) * 0.5,
+                        ],
+                        IslandDockMode::TopMenubarFusion | IslandDockMode::TopFloating => [
+                            main_rect[0] + (main_rect[2] - det_size.0) * 0.5,
+                            main_rect[1] + main_rect[3] + 96.0,
+                        ],
+                    };
+                    state.start_animated_detach(widget_id, main_rect, target_xy, det_size);
+                }
                 tx.wake_after(std::time::Duration::ZERO);
             },
         ))
@@ -423,24 +442,29 @@ fn render_plugin_body(
     palette: &IslandPalette,
 ) -> El {
     if let Some(tree) = card.tree_expanded.as_ref().or(card.tree_compact.as_ref()) {
-        let dark_effective = s.effective_dark();
+        let surface_dark = s.effective_dark() && !s.config.style_mode.is_cream_warm();
         let widget_palette = resolve_widget_palette(
             &WidgetBackground::SystemGlass,
             WidgetRenderMode::FullColor,
-            dark_effective,
+            surface_dark,
             s.reduce_transparency,
             false,
             false,
         );
+        let instance_id = s
+            .plugin_instance_ids
+            .get(&card.widget_id.to_ascii_lowercase())
+            .copied()
+            .unwrap_or_else(|| stable_widget_instance_id(&card.widget_id));
         return el()
             .key(format!("island-plugin-tree-{}", card.widget_id))
             .w_full()
             .grow(1.0)
             .child(render_widget_tree_localized(
-                stable_widget_instance_id(&card.widget_id),
+                instance_id,
                 tree,
                 &widget_palette,
-                dark_effective,
+                surface_dark,
                 s.locale,
                 s.callbacks.on_widget_action.clone(),
             ));
@@ -505,7 +529,6 @@ pub fn render_expanded_card(
 
     let body = if let Some(hud) = &s.system_hud
         && s.config.show_system_hud
-        && s.active_tab_widget_id.is_none()
     {
         render_hud_body(hud, palette, copy, inner_w)
     } else if active_page == ISLAND_PAGE_SHELF_CLIP {
@@ -576,20 +599,16 @@ pub fn render_expanded_card(
     }
 
     let base = el()
-        .key("island-expanded-card")
+        .key("island-primary-shell")
         .absolute(x, y)
         .size(w, h)
-        .motion(if s.reduce_motion {
-            Spring::NONE
-        } else {
-            SPRING_ISLAND_EXPAND
-        })
+        .motion(Spring::NONE)
         .hit()
         .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
             if inside {
                 state.on_pointer_enter();
-            } else {
-                state.on_pointer_leave();
+            } else if state.phase == super::state::IslandPhase::Expanded {
+                state.on_ui_hover_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
         })
@@ -611,26 +630,41 @@ pub fn render_expanded_card(
         });
 
     let dark = s.effective_dark();
-    if s.config.shape_style.is_edge_notch() {
+    let corner_r = s.capsule_corner_radius_dip(rect);
+    let content_opacity = if s.reduce_motion {
+        1.0
+    } else {
+        ((s.expand_progress.value() - 0.35) / 0.35).clamp(0.0, 1.0)
+    };
+    let clipped_content = el()
+        .key("island-expanded-clip")
+        .w_full()
+        .h_full()
+        .clip_rounded(corner_r)
+        .opacity(content_opacity)
+        .motion(Spring::NONE)
+        .child(content);
+
+    if s.is_effective_edge_notch() {
         return base
             .child(island_notch_background(
-                w,
-                h,
-                24.0,
+                (w, h),
+                corner_r,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,
                 s.reduce_transparency,
+                palette,
             ))
-            .child(content);
+            .child(clipped_content);
     }
 
     island_surface_chrome(
-        base.child(content),
+        base.child(clipped_content),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
-        24.0,
+        corner_r,
         palette,
     )
 }

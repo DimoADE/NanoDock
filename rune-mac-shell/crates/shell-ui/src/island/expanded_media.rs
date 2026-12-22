@@ -1,7 +1,7 @@
 //! Rich Media + `.lrc` Lyrics player section inside the expanded NanoIsland card.
 
 use macos_kit::icons::MacIcon;
-use rune::{El, SurfaceFit, TextStyle, col, el, icon, row, text};
+use rune::{El, Spring, SurfaceFit, TextStyle, col, el, icon, row, text};
 
 use crate::colors::IslandPalette;
 
@@ -124,10 +124,41 @@ fn render_media_progress(
     duration: u32,
     progress_01: f32,
     palette: &IslandPalette,
-    inner_w: f32,
 ) -> El {
-    let track_w = (inner_w - 86.0).max(80.0);
-    let clamped = progress_01.clamp(0.0, 1.0);
+    let clamped = if progress_01.is_finite() {
+        progress_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut track = row()
+        .key("island-progress-track")
+        .grow(1.0)
+        .h(4.0)
+        .radius(2.0)
+        .clip_rounded(2.0)
+        .fill(palette.progress_track);
+    if clamped >= 0.999 {
+        track = track.child(
+            el().key("island-progress-fill")
+                .grow(1.0)
+                .h(4.0)
+                .radius(2.0)
+                .fill(palette.progress_fill)
+                .motion(Spring::NONE),
+        );
+    } else if clamped > 0.005 {
+        track = track
+            .child(
+                el().key("island-progress-fill")
+                    .grow(clamped)
+                    .h(4.0)
+                    .radius(2.0)
+                    .fill(palette.progress_fill)
+                    .motion(Spring::NONE),
+            )
+            .child(el().grow(1.0 - clamped).h(4.0));
+    }
+
     row()
         .key("island-expanded-progress")
         .w_full()
@@ -138,18 +169,7 @@ fn render_media_progress(
                 .font(TextStyle::new(10.5, 520.0).features("'tnum' 1"))
                 .color(palette.text_muted),
         )
-        .child(
-            el().key("island-progress-track")
-                .size(track_w, 4.0)
-                .radius(2.0)
-                .fill(palette.progress_track)
-                .child(
-                    el().key("island-progress-fill")
-                        .size((track_w * clamped).max(0.0), 4.0)
-                        .radius(2.0)
-                        .fill(palette.progress_fill),
-                ),
-        )
+        .child(track)
         .child(
             text(format_media_time(duration))
                 .font(TextStyle::new(10.5, 520.0).features("'tnum' 1"))
@@ -259,7 +279,7 @@ pub(super) fn render_media_body(
     media: Option<&IslandMediaActivity>,
     palette: &IslandPalette,
     copy: &'static IslandCopy,
-    inner_w: f32,
+    _inner_w: f32,
 ) -> El {
     let (progress, elapsed, duration, playing) = media.map_or((0.0, 0, 0, false), |m| {
         (m.progress_01, m.elapsed_secs, m.duration_secs, m.playing)
@@ -268,6 +288,7 @@ pub(super) fn render_media_body(
         .key("island-expanded-media-body")
         .w_full()
         .grow(1.0)
+        .min_h(0.0)
         .gap(8.0)
         .child(
             row()
@@ -277,6 +298,6 @@ pub(super) fn render_media_body(
                 .child(render_media_art(media, palette))
                 .child(render_media_meta(s, media, palette, copy)),
         )
-        .child(render_media_progress(elapsed, duration, progress, palette, inner_w))
+        .child(render_media_progress(elapsed, duration, progress, palette))
         .child(render_media_controls(playing, s.show_lyrics_panel, palette, copy))
 }

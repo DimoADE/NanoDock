@@ -279,6 +279,7 @@ fn sample_v2_daily() -> DailyHealthSnapshot {
         },
         sync_status: "已同步飞书日历".to_owned(),
         remind_before_mins: 15,
+        tz_offset_secs: Some(8 * 3600),
     }
 }
 

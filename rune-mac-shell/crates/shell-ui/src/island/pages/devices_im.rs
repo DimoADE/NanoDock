@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
 use shell_island_core::{
     ImAppKind, ImUnreadEntry, IslandAction, PrivacyIndicatorState, SenseAction,
     SenseDevicesSnapshot, WirelessDeviceEntry, WirelessTransport,
@@ -14,6 +14,7 @@ use shell_island_core::{
 
 use crate::colors::IslandPalette;
 use crate::i18n::UiLocale;
+use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
 const MAX_VISIBLE_DEVICES: usize = 3;
@@ -27,11 +28,6 @@ struct PrivacyRowSpec<'a> {
     process: Option<&'a str>,
     active_color: Color,
     extra_action: Option<El>,
-}
-
-#[inline]
-fn is_en(locale: UiLocale) -> bool {
-    matches!(locale, UiLocale::EnUs)
 }
 
 fn device_icon(dev: &WirelessDeviceEntry) -> &'static Icon {
@@ -55,16 +51,13 @@ fn im_app_accent(app: ImAppKind, palette: &IslandPalette) -> Color {
     }
 }
 
-fn im_app_label(app: ImAppKind, en: bool) -> &'static str {
-    if !en {
-        return app.display_name();
-    }
+fn im_app_label(app: ImAppKind, locale: UiLocale) -> &'static str {
     match app {
-        ImAppKind::WeChat => "WeChat",
+        ImAppKind::WeChat => loc4(locale, "微信", "微信", "微信", "WeChat"),
         ImAppKind::Qq => "QQ",
-        ImAppKind::Feishu => "Feishu",
-        ImAppKind::DingTalk => "DingTalk",
-        ImAppKind::WeCom => "WeCom",
+        ImAppKind::Feishu => loc4(locale, "飞书", "飛書", "飛書", "Feishu"),
+        ImAppKind::DingTalk => loc4(locale, "钉钉", "釘釘", "釘釘", "DingTalk"),
+        ImAppKind::WeCom => loc4(locale, "企业微信", "企業微信", "企業微信", "WeCom"),
     }
 }
 
@@ -185,13 +178,13 @@ fn render_subtab_chip(
 fn render_header_trailing(
     devices: &SenseDevicesSnapshot,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> Option<El> {
     if devices.active_subtab == 0 {
         return Some(
             el().key("island-devices-refresh")
                 .role("button")
-                .label(if en { "Refresh" } else { "刷新外设" })
+                .label(loc4(locale, "刷新外设", "重新整理裝置", "重新整理裝置", "Refresh"))
                 .size(22.0, 22.0)
                 .radius(7.0)
                 .hover(palette.pill_button_bg)
@@ -213,7 +206,7 @@ fn render_header_trailing(
     None
 }
 
-fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
+fn render_header(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let devices = &s.hub.devices;
     let tab = devices.active_subtab;
     let total_unread: u32 = devices.im_unreads.iter().map(|e| e.unread_count).sum();
@@ -237,11 +230,32 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
         .w_full()
         .gap(4.0)
         .center_y()
-        .child(render_subtab_chip("island-devices-tab-wireless", if en { "Wireless" } else { "无线外设" }, 0, tab == 0, None, palette))
-        .child(render_subtab_chip("island-devices-tab-im", if en { "Messages" } else { "消息提醒" }, 1, tab == 1, im_badge, palette))
-        .child(render_subtab_chip("island-devices-tab-privacy", if en { "Privacy" } else { "隐私守护" }, 2, tab == 2, privacy_badge, palette))
+        .child(render_subtab_chip(
+            "island-devices-tab-wireless",
+            loc4(locale, "无线外设", "無線裝置", "無線裝置", "Wireless"),
+            0,
+            tab == 0,
+            None,
+            palette,
+        ))
+        .child(render_subtab_chip(
+            "island-devices-tab-im",
+            loc4(locale, "消息提醒", "訊息提醒", "訊息提醒", "Messages"),
+            1,
+            tab == 1,
+            im_badge,
+            palette,
+        ))
+        .child(render_subtab_chip(
+            "island-devices-tab-privacy",
+            loc4(locale, "隐私守护", "隱私守護", "私隱守護", "Privacy"),
+            2,
+            tab == 2,
+            privacy_badge,
+            palette,
+        ))
         .child(spacer());
-    if let Some(trailing) = render_header_trailing(devices, palette, en) {
+    if let Some(trailing) = render_header_trailing(devices, palette, locale) {
         bar = bar.child(trailing);
     }
     bar
@@ -251,15 +265,14 @@ fn render_wireless_pin_btn(
     dev: &WirelessDeviceEntry,
     idx: usize,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> El {
     let dev_id = dev.device_id.clone();
     let pinned = dev.pin_on_resident_bar;
-    let label = match (pinned, en) {
-        (true, true) => "Unpin device",
-        (true, false) => "取消常驻置顶",
-        (false, true) => "Pin device",
-        (false, false) => "常驻置顶显示",
+    let label = if pinned {
+        loc4(locale, "取消常驻置顶", "取消常駐釘選", "取消常駐置頂", "Unpin device")
+    } else {
+        loc4(locale, "常驻置顶显示", "常駐釘選顯示", "常駐置頂顯示", "Pin device")
     };
     el().key(format!("island-wireless-pin-{idx}"))
         .role("button")
@@ -286,7 +299,7 @@ fn render_wireless_row(
     dev: &WirelessDeviceEntry,
     idx: usize,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> El {
     let tag = match dev.transport {
         WirelessTransport::Bluetooth => "BT",
@@ -322,7 +335,7 @@ fn render_wireless_row(
         .child(text(tag).font(TextStyle::new(10.0, 560.0)).color(palette.text_muted));
     if dev.low_battery {
         title_row = title_row.child(
-            text(if en { "Low" } else { "低电量" })
+            text(loc4(locale, "低电量", "低電量", "低電量", "Low"))
                 .font(TextStyle::new(10.5, 640.0))
                 .color(palette.accent_danger),
         );
@@ -347,17 +360,23 @@ fn render_wireless_row(
                 ),
             ),
         )
-        .child(render_wireless_pin_btn(dev, idx, palette, en))
+        .child(render_wireless_pin_btn(dev, idx, palette, locale))
 }
 
-fn render_wireless_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
+fn render_wireless_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let list_data = &s.hub.devices.wireless_devices;
     if list_data.is_empty() {
         return render_empty_state(
             "island-wireless-empty",
             &MacIcon::HEADPHONES_BT,
             palette.accent_hud,
-            if en { "No wireless peripherals detected" } else { "暂未发现蓝牙或 2.4G 外设" },
+            loc4(
+                locale,
+                "暂未发现蓝牙或 2.4G 外设",
+                "尚未偵測到藍牙或 2.4G 裝置",
+                "暫未發現藍牙或 2.4G 裝置",
+                "No wireless peripherals detected",
+            ),
             None,
             palette,
         );
@@ -367,13 +386,18 @@ fn render_wireless_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -
         if idx > 0 {
             list = list.child(render_divider(palette));
         }
-        list = list.child(render_wireless_row(dev, idx, palette, en));
+        list = list.child(render_wireless_row(dev, idx, palette, locale));
     }
     list
 }
 
-fn render_im_meta(entry: &ImUnreadEntry, accent: Color, palette: &IslandPalette, en: bool) -> El {
-    let app_name = im_app_label(entry.app, en);
+fn render_im_meta(
+    entry: &ImUnreadEntry,
+    accent: Color,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
+    let app_name = im_app_label(entry.app, locale);
     let account = if entry.account_label.trim().is_empty() {
         app_name.to_owned()
     } else {
@@ -415,9 +439,14 @@ fn render_im_meta(entry: &ImUnreadEntry, accent: Color, palette: &IslandPalette,
     meta
 }
 
-fn render_im_row(entry: &ImUnreadEntry, idx: usize, palette: &IslandPalette, en: bool) -> El {
+fn render_im_row(
+    entry: &ImUnreadEntry,
+    idx: usize,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
     let accent = im_app_accent(entry.app, palette);
-    let app_name = im_app_label(entry.app, en);
+    let app_name = im_app_label(entry.app, locale);
     let hwnd = entry.target_hwnd;
     let clear_id = entry.id.clone();
 
@@ -430,7 +459,10 @@ fn render_im_row(entry: &ImUnreadEntry, idx: usize, palette: &IslandPalette, en:
             row()
                 .key(format!("island-im-focus-{idx}"))
                 .role("button")
-                .label(format!("{} {app_name}", if en { "Switch to" } else { "切回窗口" }))
+                .label(format!(
+                    "{} {app_name}",
+                    loc4(locale, "切回窗口", "切回視窗", "切回視窗", "Switch to")
+                ))
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -446,12 +478,12 @@ fn render_im_row(entry: &ImUnreadEntry, idx: usize, palette: &IslandPalette, en:
                     )));
                     tx.wake_after(Duration::ZERO);
                 })
-                .child(render_im_meta(entry, accent, palette, en)),
+                .child(render_im_meta(entry, accent, palette, locale)),
         )
         .child(
             el().key(format!("island-im-clear-{idx}"))
                 .role("button")
-                .label(if en { "Clear unread" } else { "清除提醒" })
+                .label(loc4(locale, "清除提醒", "清除提醒", "清除提醒", "Clear unread"))
                 .size(22.0, 22.0)
                 .radius(6.0)
                 .hover(palette.pill_button_bg)
@@ -467,19 +499,27 @@ fn render_im_row(entry: &ImUnreadEntry, idx: usize, palette: &IslandPalette, en:
         )
 }
 
-fn render_im_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
+fn render_im_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let unreads = &s.hub.devices.im_unreads;
     if unreads.is_empty() {
         return render_empty_state(
             "island-im-empty",
             &MacIcon::MESSAGE_DOT,
             palette.accent_im,
-            if en { "No unread IM alerts" } else { "暂无未读消息提醒" },
-            Some(if en {
-                "Monitors WeChat, QQ, Feishu, DingTalk & WeCom"
-            } else {
-                "支持微信多开 / QQ / 飞书 / 钉钉 / 企业微信一键切窗"
-            }),
+            loc4(
+                locale,
+                "暂无未读消息提醒",
+                "尚無未讀訊息提醒",
+                "暫無未讀訊息提醒",
+                "No unread IM alerts",
+            ),
+            Some(loc4(
+                locale,
+                "支持微信多开 / QQ / 飞书 / 钉钉 / 企业微信一键切窗",
+                "支援微信多開 / QQ / 飛書 / 釘釘 / 企業微信一鍵切窗",
+                "支援微信多開 / QQ / 飛書 / 釘釘 / 企業微信一鍵切窗",
+                "Monitors WeChat, QQ, Feishu, DingTalk & WeCom",
+            )),
             palette,
         );
     }
@@ -488,22 +528,24 @@ fn render_im_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
         if idx > 0 {
             list = list.child(render_divider(palette));
         }
-        list = list.child(render_im_row(entry, idx, palette, en));
+        list = list.child(render_im_row(entry, idx, palette, locale));
     }
     list
 }
 
-fn render_privacy_row(spec: PrivacyRowSpec<'_>, palette: &IslandPalette, en: bool) -> El {
+fn render_privacy_row(
+    spec: PrivacyRowSpec<'_>,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
     let lamp = if spec.active { spec.active_color } else { palette.text_muted };
     let proc_text = if spec.active {
         spec.process
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(if en { "In use" } else { "正在占用" })
-    } else if en {
-        "Idle"
+            .unwrap_or(loc4(locale, "正在占用", "使用中", "使用中", "In use"))
     } else {
-        "未占用"
+        loc4(locale, "未占用", "未使用", "未使用", "Idle")
     };
 
     let mut line = row()
@@ -527,6 +569,9 @@ fn render_privacy_row(spec: PrivacyRowSpec<'_>, palette: &IslandPalette, en: boo
             text(proc_text)
                 .font(TextStyle::new(11.0, if spec.active { 640.0 } else { 480.0 }))
                 .color(if spec.active { spec.active_color } else { palette.text_muted })
+                .max_w(110.0)
+                .shrink()
+                .min_w(0.0)
                 .truncate(),
         );
     if let Some(btn) = spec.extra_action {
@@ -535,13 +580,17 @@ fn render_privacy_row(spec: PrivacyRowSpec<'_>, palette: &IslandPalette, en: boo
     line
 }
 
-fn render_privacy_tab(privacy: &PrivacyIndicatorState, palette: &IslandPalette, en: bool) -> El {
+fn render_privacy_tab(
+    privacy: &PrivacyIndicatorState,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
     let mic_fg =
         if privacy.mic_active { palette.accent_privacy_mic } else { palette.text_secondary };
     let mute_btn = row()
         .key("island-privacy-mute-mic")
         .role("button")
-        .label(if en { "Mute Microphone" } else { "一键静音麦克风" })
+        .label(loc4(locale, "一键静音麦克风", "一鍵靜音麥克風", "一鍵靜音咪高峰", "Mute Microphone"))
         .h(22.0)
         .px(6.0)
         .gap(3.5)
@@ -554,38 +603,74 @@ fn render_privacy_tab(privacy: &PrivacyIndicatorState, palette: &IslandPalette, 
             tx.wake_after(Duration::ZERO);
         })
         .child(icon(&MacIcon::SPEAKER_SLASH, 11.5).color(mic_fg))
-        .child(text(if en { "Mute" } else { "静音" }).font(TextStyle::new(10.5, 600.0)).color(mic_fg));
+        .child(
+            text(loc4(locale, "静音", "靜音", "靜音", "Mute"))
+                .font(TextStyle::new(10.5, 600.0))
+                .color(mic_fg),
+        );
 
-    let cam = PrivacyRowSpec { key: "island-privacy-camera", glyph: &MacIcon::CAMERA_LENS, title: if en { "Camera" } else { "摄像头" }, active: privacy.camera_active, process: privacy.camera_process.as_deref(), active_color: palette.accent_privacy_cam, extra_action: None };
-    let mic = PrivacyRowSpec { key: "island-privacy-mic", glyph: &MacIcon::MIC_CAPSULE, title: if en { "Microphone" } else { "麦克风" }, active: privacy.mic_active, process: privacy.mic_process.as_deref(), active_color: palette.accent_privacy_mic, extra_action: Some(mute_btn) };
-    let screen = PrivacyRowSpec { key: "island-privacy-screen", glyph: &MacIcon::DESKTOP, title: if en { "Screen Share" } else { "屏幕共享" }, active: privacy.screen_share_active, process: privacy.screen_share_process.as_deref(), active_color: palette.accent_danger, extra_action: None };
+    let cam = PrivacyRowSpec {
+        key: "island-privacy-camera",
+        glyph: &MacIcon::CAMERA_LENS,
+        title: loc4(locale, "摄像头", "攝影機", "鏡頭", "Camera"),
+        active: privacy.camera_active,
+        process: privacy.camera_process.as_deref(),
+        active_color: palette.accent_privacy_cam,
+        extra_action: None,
+    };
+    let mic = PrivacyRowSpec {
+        key: "island-privacy-mic",
+        glyph: &MacIcon::MIC_CAPSULE,
+        title: loc4(locale, "麦克风", "麥克風", "咪高峰", "Microphone"),
+        active: privacy.mic_active,
+        process: privacy.mic_process.as_deref(),
+        active_color: palette.accent_privacy_mic,
+        extra_action: Some(mute_btn),
+    };
+    let screen = PrivacyRowSpec {
+        key: "island-privacy-screen",
+        glyph: &MacIcon::DESKTOP,
+        title: loc4(locale, "屏幕共享", "螢幕分享", "螢幕共享", "Screen Share"),
+        active: privacy.screen_share_active,
+        process: privacy.screen_share_process.as_deref(),
+        active_color: palette.accent_danger,
+        extra_action: None,
+    };
 
     col()
         .key("island-privacy-tab")
         .w_full()
         .grow(1.0)
         .gap(4.0)
-        .child(render_privacy_row(cam, palette, en))
+        .child(render_privacy_row(cam, palette, locale))
         .child(render_divider(palette))
-        .child(render_privacy_row(mic, palette, en))
+        .child(render_privacy_row(mic, palette, locale))
         .child(render_divider(palette))
-        .child(render_privacy_row(screen, palette, en))
+        .child(render_privacy_row(screen, palette, locale))
 }
 
 /// Renders the NanoIsland v2 Wireless Peripherals, IM Unread & Hardware Privacy Guard page.
 pub fn render_devices_im_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
-    let en = is_en(s.locale);
+    let locale = s.locale;
     let body = match s.hub.devices.active_subtab {
-        1 => render_im_tab(s, palette, en),
-        2 => render_privacy_tab(&s.hub.devices.privacy, palette, en),
-        _ => render_wireless_tab(s, palette, en),
+        1 => render_im_tab(s, palette, locale),
+        2 => render_privacy_tab(&s.hub.devices.privacy, palette, locale),
+        _ => render_wireless_tab(s, palette, locale),
     };
+    let scroll_body = col()
+        .key(format!("island-devices-scroll-{}", s.hub.devices.active_subtab))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(body);
     col()
         .key("island-page-devices-im")
         .w_full()
         .h_full()
         .grow(1.0)
-        .gap(7.0)
-        .child(render_header(s, palette, en))
-        .child(body)
+        .min_h(0.0)
+        .gap(6.0)
+        .child(render_header(s, palette, locale))
+        .child(scroll_body)
 }

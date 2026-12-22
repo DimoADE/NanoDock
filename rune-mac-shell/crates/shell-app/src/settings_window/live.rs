@@ -125,15 +125,31 @@ impl ShellRuntime {
             self.sync_appmgr_prefs(&after.app_manager);
         }
         if before.island != after.island {
+            if before.island.enabled != after.island.enabled
+                || before.island.mounted_plugins != after.island.mounted_plugins
+                || before.island.detached_plugins != after.island.detached_plugins
+            {
+                self.sync_island_plugin_mounts();
+            }
             self.sync_island_preferences();
+            if let Some(gallery) = std::sync::OnceLock::get(&self.widget_gallery) {
+                let next_island =
+                    super::settings_pages::island_pages::project_island_prefs_to_gallery(&after.island);
+                gallery.update(move |g, _| {
+                    g.island_studio.settings = next_island;
+                });
+            }
             if before.island.enabled != after.island.enabled
                 || before.island.show_media_lyrics != after.island.show_media_lyrics
                 || before.island.show_network_speed != after.island.show_network_speed
+                || before.island.enable_performance != after.island.enable_performance
             {
+                let island_media_after = after.island.enabled && after.island.show_media_lyrics;
                 if let Some(hub) = self.os_services_hub() {
-                    hub.set_media_collection(
-                        after.media || (after.island.enabled && after.island.show_media_lyrics),
-                    );
+                    hub.set_media_collection(after.media || island_media_after);
+                }
+                if !island_media_after {
+                    self.clear_island_media();
                 }
                 self.refresh_finder_services();
             }

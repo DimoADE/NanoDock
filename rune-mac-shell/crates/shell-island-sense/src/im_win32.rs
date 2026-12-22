@@ -84,6 +84,16 @@ unsafe extern "system" fn enum_im_window_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         return TRUE;
     }
 
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    // Never call `GetWindowTextW` on our own process's HWNDs from a background thread:
+    // Windows sends synchronous `WM_GETTEXT` to the UI thread, causing ABBA deadlocks.
+    if pid == std::process::id() {
+        return TRUE;
+    }
+
     let mut class_buf = [0u16; 128];
     let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
     if class_len <= 0 {

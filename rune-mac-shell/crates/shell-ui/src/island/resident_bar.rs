@@ -32,13 +32,216 @@ pub fn compute_oled_shift_dip(tick_bucket: u64, horizontal: bool) -> (f32, f32) 
     if horizontal { (primary, secondary) } else { (secondary, primary) }
 }
 
-/// Renders the reorderable horizontal compact resident slot bar according to `s.v2.resident_order`.
-pub fn render_resident_slots(s: &NanoIslandState, palette: &IslandPalette) -> El {
+const RESIDENT_H_PAD_DIP: f32 = 20.0;
+const RESIDENT_H_SEP_COST_DIP: f32 = 13.0;
+const RESIDENT_V_PAD_DIP: f32 = 16.0;
+const RESIDENT_V_GAP_DIP: f32 = 6.0;
+
+#[inline]
+const fn resident_priority(kind: IslandResidentKind) -> u8 {
+    match kind {
+        IslandResidentKind::Privacy => 0,
+        IslandResidentKind::ImUnread => 1,
+        IslandResidentKind::LiveActivity => 2,
+        IslandResidentKind::MediaLyric => 3,
+        IslandResidentKind::Clock => 4,
+        IslandResidentKind::Weather => 5,
+        IslandResidentKind::Focus => 6,
+        IslandResidentKind::Performance => 7,
+        IslandResidentKind::AiQuota => 8,
+        IslandResidentKind::Bluetooth => 9,
+    }
+}
+
+fn estimate_horizontal_slot_width(s: &NanoIslandState, kind: IslandResidentKind) -> Option<f32> {
+    match kind {
+        IslandResidentKind::Privacy => {
+            let p = &s.hub.devices.privacy;
+            let count = usize::from(p.camera_active)
+                + usize::from(p.mic_active)
+                + usize::from(p.screen_share_active);
+            (count > 0).then_some(8.0 + count as f32 * 10.5)
+        }
+        IslandResidentKind::ImUnread => (total_im_unread(s) > 0).then_some(42.0),
+        IslandResidentKind::LiveActivity => (!s.hub.live_activities.is_empty()).then_some(64.0),
+        IslandResidentKind::MediaLyric => s.media.as_ref().map(|_| 84.0),
+        IslandResidentKind::Clock => {
+            let clock = s.hub.clock_text.trim();
+            if !s.v2.show_resident_clock || clock.is_empty() {
+                return None;
+            }
+            let has_lunar = s.v2.show_resident_lunar
+                && (!s.hub.lunar_short.trim().is_empty()
+                    || !s.hub.daily.lunar.month_day_text.trim().is_empty());
+            Some(if has_lunar { 90.0 } else { 46.0 })
+        }
+        IslandResidentKind::Weather => {
+            let weather = s.hub.weather_text.trim();
+            (s.v2.show_resident_weather && !weather.is_empty()).then_some(54.0)
+        }
+        IslandResidentKind::Focus => (!s.hub.focus_remaining_text.trim().is_empty()).then_some(52.0),
+        IslandResidentKind::Performance => {
+            let has_perf = s.v2.enable_performance || s.hub.perf.cpu_percent > 0.0;
+            let has_net = s.config.show_network_speed
+                && (s.network.is_some() || s.hub.perf.down_kbps > 0.0);
+            if !has_perf && !has_net {
+                return None;
+            }
+            let w = (if has_perf { 42.0 } else { 0.0 })
+                + (if has_net { 64.0 } else { 0.0 })
+                + 10.0;
+            Some(w)
+        }
+        IslandResidentKind::AiQuota => {
+            let count = s
+                .hub
+                .ai
+                .quotas
+                .iter()
+                .filter(|q| q.pin_on_resident_bar)
+                .take(3)
+                .count();
+            (count > 0).then_some(12.0 + count as f32 * 52.0)
+        }
+        IslandResidentKind::Bluetooth => {
+            let count = s
+                .hub
+                .devices
+                .wireless_devices
+                .iter()
+                .filter(|d| d.pin_on_resident_bar && d.connected)
+                .take(2)
+                .count();
+            (count > 0).then_some(12.0 + count as f32 * 40.0)
+        }
+    }
+}
+
+fn estimate_vertical_slot_height(s: &NanoIslandState, kind: IslandResidentKind) -> Option<f32> {
+    match kind {
+        IslandResidentKind::Privacy => s.hub.devices.privacy.any_active().then_some(18.0),
+        IslandResidentKind::ImUnread => (total_im_unread(s) > 0).then_some(32.0),
+        IslandResidentKind::LiveActivity => (!s.hub.live_activities.is_empty()).then_some(32.0),
+        IslandResidentKind::MediaLyric => s.media.as_ref().map(|_| 24.0),
+        IslandResidentKind::Clock => {
+            (s.v2.show_resident_clock && !s.hub.clock_text.trim().is_empty()).then_some(30.0)
+        }
+        IslandResidentKind::Weather => {
+            (s.v2.show_resident_weather && !s.hub.weather_text.trim().is_empty()).then_some(32.0)
+        }
+        IslandResidentKind::Focus => (!s.hub.focus_remaining_text.trim().is_empty()).then_some(32.0),
+        IslandResidentKind::Performance => {
+            (s.v2.enable_performance || (s.config.show_network_speed && s.network.is_some()))
+                .then_some(32.0)
+        }
+        IslandResidentKind::AiQuota => s
+            .hub
+            .ai
+            .quotas
+            .iter()
+            .any(|q| q.pin_on_resident_bar)
+            .then_some(28.0),
+        IslandResidentKind::Bluetooth => s
+            .hub
+            .devices
+            .wireless_devices
+            .iter()
+            .any(|d| d.pin_on_resident_bar && d.connected)
+            .then_some(32.0),
+    }
+}
+
+/// Selects the deterministic subset of horizontal resident slots that fit inside `avail_w_dip`
+/// ordered by priority (`Privacy > ImUnread > LiveActivity > MediaLyric > Clock > Weather >
+/// Focus > Performance > AiQuota > Bluetooth`), stopping once remaining budget cannot fit the
+/// next chip, and preserving `s.v2.resident_order` among admitted slots.
+pub(crate) fn select_visible_horizontal_slots(
+    s: &NanoIslandState,
+    avail_w_dip: f32,
+) -> Vec<IslandResidentKind> {
+    let ordered = deduped_order(&s.v2.resident_order);
+    let mut candidates: Vec<(IslandResidentKind, f32)> = ordered
+        .iter()
+        .filter_map(|&k| estimate_horizontal_slot_width(s, k).map(|w| (k, w)))
+        .collect();
+    candidates.sort_by_key(|(k, _)| resident_priority(*k));
+
+    let budget = if avail_w_dip.is_finite() {
+        (avail_w_dip - RESIDENT_H_PAD_DIP).max(0.0)
+    } else {
+        0.0
+    };
+    let mut used = 0.0_f32;
+    let mut admitted: Vec<IslandResidentKind> = Vec::with_capacity(candidates.len());
+    for (kind, est_w) in candidates {
+        let extra = if admitted.is_empty() {
+            est_w
+        } else {
+            RESIDENT_H_SEP_COST_DIP + est_w
+        };
+        if used + extra <= budget || (admitted.is_empty() && budget >= 24.0) {
+            used += extra;
+            admitted.push(kind);
+        } else {
+            break;
+        }
+    }
+    ordered
+        .into_iter()
+        .filter(|k| admitted.contains(k))
+        .collect()
+}
+
+/// Selects the deterministic subset of vertical resident slots that fit inside `avail_h_dip`
+/// ordered by priority, stopping once remaining vertical budget cannot fit the next chip.
+pub(crate) fn select_visible_vertical_slots(
+    s: &NanoIslandState,
+    avail_h_dip: f32,
+) -> Vec<IslandResidentKind> {
+    let ordered = deduped_order(&s.v2.resident_order);
+    let mut candidates: Vec<(IslandResidentKind, f32)> = ordered
+        .iter()
+        .filter_map(|&k| estimate_vertical_slot_height(s, k).map(|h| (k, h)))
+        .collect();
+    candidates.sort_by_key(|(k, _)| resident_priority(*k));
+
+    let budget = if avail_h_dip.is_finite() {
+        (avail_h_dip - RESIDENT_V_PAD_DIP).max(0.0)
+    } else {
+        0.0
+    };
+    let mut used = 0.0_f32;
+    let mut admitted: Vec<IslandResidentKind> = Vec::with_capacity(candidates.len());
+    for (kind, est_h) in candidates {
+        let extra = if admitted.is_empty() {
+            est_h
+        } else {
+            RESIDENT_V_GAP_DIP + est_h
+        };
+        if used + extra <= budget || (admitted.is_empty() && budget >= 20.0) {
+            used += extra;
+            admitted.push(kind);
+        } else {
+            break;
+        }
+    }
+    ordered
+        .into_iter()
+        .filter(|k| admitted.contains(k))
+        .collect()
+}
+
+/// Renders the reorderable horizontal compact resident slot bar within `avail_w_dip` DIP budget.
+pub fn render_resident_slots(
+    s: &NanoIslandState,
+    avail_w_dip: f32,
+    palette: &IslandPalette,
+) -> El {
     let mut strip = row()
         .key("island-resident-bar").w_full().h_full().px(10.0).gap(6.0)
         .center().shrink().min_w(0.0).motion(Spring::NONE);
     let mut rendered = 0usize;
-    for kind in deduped_order(&s.v2.resident_order) {
+    for kind in select_visible_horizontal_slots(s, avail_w_dip) {
         if let Some(slot) = render_horizontal_slot(s, kind, palette) {
             if rendered > 0 {
                 strip = strip.child(el().key(format!("island-resident-sep-{rendered}")).size(1.0, 10.0).fill(palette.divider));
@@ -57,13 +260,18 @@ pub fn render_resident_slots(s: &NanoIslandState, palette: &IslandPalette) -> El
     strip
 }
 
-/// Renders the vertical stacked micro-rail for `LeftVertical` and `RightVertical` docks.
-pub fn render_vertical_resident_slots(s: &NanoIslandState, palette: &IslandPalette) -> El {
+/// Renders the vertical stacked micro-rail for `LeftVertical` and `RightVertical` docks within
+/// `avail_h_dip` DIP height budget.
+pub fn render_vertical_resident_slots(
+    s: &NanoIslandState,
+    avail_h_dip: f32,
+    palette: &IslandPalette,
+) -> El {
     let mut stack = col()
         .key("island-vertical-resident-bar").w_full().h_full().py(8.0).gap(6.0)
         .center().motion(Spring::NONE);
     let mut rendered = 0usize;
-    for kind in deduped_order(&s.v2.resident_order) {
+    for kind in select_visible_vertical_slots(s, avail_h_dip) {
         if let Some(slot) = render_vertical_slot(s, kind, palette) {
             stack = stack.child(slot);
             rendered += 1;
@@ -110,8 +318,8 @@ fn expand_only(state: &mut NanoIslandState, tx: &mut Tx) {
 }
 
 fn open_page_and_expand(state: &mut NanoIslandState, page_id: &'static str, tx: &mut Tx) {
-    state.active_tab_widget_id = Some(page_id.to_owned());
-    expand_only(state, tx);
+    let _ = state.open_page_and_expand(page_id);
+    tx.wake_after(std::time::Duration::ZERO);
 }
 
 fn open_devices_subtab(state: &mut NanoIslandState, subtab: u8, tx: &mut Tx) {
@@ -135,13 +343,13 @@ fn micro_bar(width: f32, ratio: f32, fill: Color, track: Color) -> El {
 fn chip_shell(key: &'static str, label: &'static str, palette: &IslandPalette) -> El {
     row().key(key).role("button").label(label).h(22.0).px(4.0).gap(4.0)
         .radius(8.0).continuous_corners().hover(palette.pill_button_bg)
-        .center_y().hit().motion(Spring::NONE)
+        .center_y().hit().on_drag(super::capsule::dispatch_main_island_drag).motion(Spring::NONE)
 }
 
 fn vchip_shell(key: &'static str, label: &'static str, palette: &IslandPalette) -> El {
-    col().key(key).role("button").label(label).w(32.0).py(3.0).gap(2.0)
+    col().key(key).role("button").label(label).w(36.0).py(3.0).gap(2.0)
         .radius(8.0).continuous_corners().hover(palette.pill_button_bg)
-        .center().hit().motion(Spring::NONE)
+        .center().hit().on_drag(super::capsule::dispatch_main_island_drag).motion(Spring::NONE)
 }
 
 fn privacy_dots(s: &NanoIslandState, palette: &IslandPalette, prefix: &'static str) -> Option<El> {
@@ -402,16 +610,37 @@ fn render_vertical_slot(
         IslandResidentKind::Clock => {
             let c = s.hub.clock_text.trim();
             (s.v2.show_resident_clock && !c.is_empty()).then(|| {
-                vchip_shell("island-vslot-clock", lbl, palette)
-                    .child(tnum_text(c, 10.5, 620.0, palette.text_primary).truncate().max_w(30.0))
-                    .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(st, ISLAND_PAGE_DAILY, tx))
+                let mut shell = vchip_shell("island-vslot-clock", lbl, palette).gap(0.5);
+                if let Some((hh, mm)) = c.split_once(':') {
+                    shell = shell
+                        .child(tnum_text(hh.trim(), 10.0, 660.0, palette.text_primary))
+                        .child(tnum_text(mm.trim(), 9.5, 560.0, palette.text_secondary));
+                } else {
+                    shell = shell.child(
+                        tnum_text(c, 9.5, 620.0, palette.text_primary).truncate().max_w(36.0),
+                    );
+                }
+                shell.on_press(|st: &mut NanoIslandState, tx: &mut Tx| {
+                    open_page_and_expand(st, ISLAND_PAGE_DAILY, tx)
+                })
             })
         }
         IslandResidentKind::Weather => {
             let w = s.hub.weather_text.trim();
             (s.v2.show_resident_weather && !w.is_empty()).then(|| {
-                vslot_badge("island-vslot-weather", lbl, icon(&MacIcon::SUN, 11.5).color(palette.accent_timer), tnum_text(w, 10.5, 560.0, palette.text_secondary).truncate().max_w(30.0), palette)
-                    .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(st, ISLAND_PAGE_DAILY, tx))
+                let compact_w = w.split_whitespace().next().unwrap_or(w);
+                vslot_badge(
+                    "island-vslot-weather",
+                    lbl,
+                    icon(&MacIcon::SUN, 11.5).color(palette.accent_timer),
+                    tnum_text(compact_w, 9.5, 560.0, palette.text_secondary)
+                        .truncate()
+                        .max_w(36.0),
+                    palette,
+                )
+                .on_press(|st: &mut NanoIslandState, tx: &mut Tx| {
+                    open_page_and_expand(st, ISLAND_PAGE_DAILY, tx)
+                })
             })
         }
         IslandResidentKind::AiQuota => vslot_ai_quota(s, lbl, palette),
@@ -426,8 +655,18 @@ fn render_vertical_slot(
         IslandResidentKind::Focus => {
             let rem = s.hub.focus_remaining_text.trim();
             (!rem.is_empty()).then(|| {
-                vslot_badge("island-vslot-focus", lbl, icon(&MacIcon::TIMER_RING, 11.5).color(palette.accent_timer), tnum_text(rem, 10.5, 640.0, palette.accent_timer).truncate().max_w(30.0), palette)
-                    .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(st, ISLAND_PAGE_DAILY, tx))
+                vslot_badge(
+                    "island-vslot-focus",
+                    lbl,
+                    icon(&MacIcon::TIMER_RING, 11.5).color(palette.accent_timer),
+                    tnum_text(rem, 9.5, 640.0, palette.accent_timer)
+                        .truncate()
+                        .max_w(36.0),
+                    palette,
+                )
+                .on_press(|st: &mut NanoIslandState, tx: &mut Tx| {
+                    open_page_and_expand(st, ISLAND_PAGE_DAILY, tx)
+                })
             })
         }
         IslandResidentKind::Performance => vslot_performance(s, lbl, palette),

@@ -2,33 +2,120 @@
 //! vertical edge rail views (`LeftVertical` / `RightVertical`).
 
 use macos_kit::icons::MacIcon;
-use macos_optical::{LiquidBridgeSpec, MacosOpticalElExt};
+use macos_optical::{LiquidBridgeSpec, MacosOpticalElExt, linear_to_srgb};
 use rune::{
     Color, Drag, El, Phase, Shadow, Spring, SurfaceFit, TextStyle, Tx, col, el, icon, row, text,
 };
 
 use crate::colors::{IslandPalette, island_rgb_color};
-use crate::motion::SPRING_ISLAND_COLLAPSE;
 use crate::surface_material::{
     DEFAULT_SURFACE_BLUR_PERCENT, GlobalSurfaceStyle, SurfaceMaterial, SurfaceShadow,
 };
 
 use super::copy::island_copy;
 use super::state::{
-    ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, IslandHudKind, IslandStyleMode, NanoIslandState,
-    format_network_rate,
+    ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, IslandDragPhase, IslandHudKind, IslandPhase,
+    IslandStyleMode, NanoIslandState, format_network_rate,
 };
+
+/// Returns `true` when the unified GPU `liquid_bridge` layer is actively painting the merged
+/// surface chrome for the main capsule (`rect_a`), so the primary capsule suppresses its own
+/// duplicate border/fill and lets the metaball neck flow seamlessly without a seam.
+#[inline]
+pub(crate) fn is_liquid_bridge_covering_main(s: &NanoIslandState) -> bool {
+    matches!(
+        s.phase,
+        IslandPhase::BridgingMerge | IslandPhase::DraggingDetach
+    ) && s.config.enable_liquid_bridge
+        && !s.reduce_motion
+        && s.bridge_drag.is_some()
+}
+
+/// Shared main-island drag dispatcher wired onto both horizontal and vertical compact capsules
+/// (and their inner resident chips) so four-edge magnetic snapping works symmetrically from any edge.
+pub(crate) fn dispatch_main_island_drag(state: &mut NanoIslandState, d: &mut Drag, tx: &mut Tx) {
+    match d.phase {
+        Phase::Down => {
+            d.data = 0.0;
+        }
+        Phase::Move => {
+            if d.data <= 0.5 && d.dx.hypot(d.dy) >= 4.0 {
+                d.data = 1.0;
+                state.set_main_dragging(true);
+                if let Some(cb) = &state.callbacks.on_drag_main_island_phase {
+                    cb(IslandDragPhase::Down, [0.0, 0.0]);
+                    cb(IslandDragPhase::Move, [d.dx, d.dy]);
+                } else if let Some(cb) = &state.callbacks.on_drag_main_island {
+                    cb([d.dx, d.dy]);
+                }
+                tx.wake_after(std::time::Duration::ZERO);
+            } else if d.data > 0.5 {
+                state.set_main_dragging(true);
+                if let Some(cb) = &state.callbacks.on_drag_main_island_phase {
+                    cb(IslandDragPhase::Move, [d.dx, d.dy]);
+                } else if let Some(cb) = &state.callbacks.on_drag_main_island {
+                    cb([d.dx, d.dy]);
+                }
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        }
+        Phase::Up => {
+            state.set_main_dragging(false);
+            if d.data > 0.5
+                && let Some(cb) = &state.callbacks.on_drag_main_island_phase
+            {
+                let phase = if d.cancelled() {
+                    IslandDragPhase::Cancel
+                } else {
+                    IslandDragPhase::Up
+                };
+                cb(phase, [d.dx, d.dy]);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+            d.data = 0.0;
+        }
+    }
+}
+
+#[inline]
+fn color_to_bridge_rgba(c: Color) -> [f32; 4] {
+    [
+        linear_to_srgb(c.r),
+        linear_to_srgb(c.g),
+        linear_to_srgb(c.b),
+        c.a.clamp(0.0, 1.0),
+    ]
+}
+
+/// Applies palette-derived straight-sRGB fill & rim tint to `LiquidBridgeSpec` for custom skins
+/// (`CreamWarm` and album-tinted `FloatingCloud`) so EdgeNotch and Liquid Bridge match Capsule.
+#[inline]
+pub(crate) fn apply_skin_bridge_palette(
+    spec: LiquidBridgeSpec,
+    style: IslandStyleMode,
+    palette: &IslandPalette,
+) -> LiquidBridgeSpec {
+    if style.is_cream_warm() || style.is_floating_cloud() {
+        spec.with_palette(
+            color_to_bridge_rgba(palette.surface_bg),
+            color_to_bridge_rgba(palette.surface_border),
+        )
+    } else {
+        spec
+    }
+}
 
 /// Renders the GPU concave-eared Edge Notch surface silhouette via [`LiquidBridgeSpec`].
 pub(crate) fn island_notch_background(
-    w: f32,
-    h: f32,
+    size: (f32, f32),
     corner_r: f32,
     notch_edge: u8,
     style: IslandStyleMode,
     dark: bool,
     reduce_transparency: bool,
+    palette: &IslandPalette,
 ) -> El {
+    let (w, h) = size;
     let rect = [0.0, 0.0, w, h];
     let spec = match style {
         IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
@@ -60,8 +147,8 @@ pub(crate) fn island_notch_background(
             if style.is_cream_warm() { false } else { dark },
             reduce_transparency,
         ),
-    }
-    .with_notch_edge(notch_edge);
+    };
+    let spec = apply_skin_bridge_palette(spec, style, palette).with_notch_edge(notch_edge);
     el().key("island-edge-notch-bg")
         .absolute(0.0, 0.0)
         .size(w.max(1.0), h.max(1.0))
@@ -70,20 +157,22 @@ pub(crate) fn island_notch_background(
 }
 
 /// Applies matching Liquid Glass, Frosted Glass, Classic (Porcelain Light / Obsidian Dark),
-/// or Reduce Transparency solid matte capsule chrome and elevation shadow to an island surface.
-pub(crate) fn island_surface_chrome(
+/// CreamWarm, FloatingCloud, or Reduce Transparency chrome with an explicit blur percentage.
+pub(crate) fn island_surface_chrome_with_blur(
     base: El,
     style: IslandStyleMode,
     dark: bool,
     reduce_transparency: bool,
+    blur_percent: Option<u32>,
     radius: f32,
     palette: &IslandPalette,
 ) -> El {
     let shaped = base.radius(radius).continuous_corners();
     match style {
         IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
+            let blur = blur_percent.unwrap_or(DEFAULT_SURFACE_BLUR_PERCENT);
             let mat = SurfaceMaterial::card(
-                GlobalSurfaceStyle::from_flags(false, true, DEFAULT_SURFACE_BLUR_PERCENT),
+                GlobalSurfaceStyle::from_flags(false, true, blur),
                 dark,
                 reduce_transparency,
             )
@@ -91,8 +180,9 @@ pub(crate) fn island_surface_chrome(
             mat.apply(shaped.fill(palette.surface_bg))
         }
         IslandStyleMode::Frosted => {
+            let blur = blur_percent.unwrap_or(65);
             let mat = SurfaceMaterial::card(
-                GlobalSurfaceStyle::from_flags(true, true, 65),
+                GlobalSurfaceStyle::from_flags(true, true, blur),
                 dark,
                 reduce_transparency,
             )
@@ -129,6 +219,19 @@ pub(crate) fn island_surface_chrome(
                 }),
             )),
     }
+}
+
+/// Applies matching Liquid Glass, Frosted Glass, Classic (Porcelain Light / Obsidian Dark),
+/// or Reduce Transparency solid matte capsule chrome and elevation shadow to an island surface.
+pub(crate) fn island_surface_chrome(
+    base: El,
+    style: IslandStyleMode,
+    dark: bool,
+    reduce_transparency: bool,
+    radius: f32,
+    palette: &IslandPalette,
+) -> El {
+    island_surface_chrome_with_blur(base, style, dark, reduce_transparency, None, radius, palette)
 }
 
 /// Returns the SF-Symbols-style vector icon matching a transient [`IslandHudKind`].
@@ -192,7 +295,7 @@ pub fn render_hidden_edge_strip(
     let copy = island_copy(s.locale);
     let [x, y, w, h] = rect;
     let radius = w.min(h) * 0.5;
-    el().key("island-hidden-edge-strip")
+    el().key("island-primary-shell")
         .role("button")
         .label(copy.wake_island)
         .absolute(x, y)
@@ -200,6 +303,7 @@ pub fn render_hidden_edge_strip(
         .radius(radius)
         .fill(palette.edge_strip_fill)
         .border(0.75, palette.surface_border)
+        .motion(Spring::NONE)
         .hit()
         .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
             if inside {
@@ -417,9 +521,16 @@ pub fn render_compact_capsule(
 ) -> El {
     let copy = island_copy(s.locale);
     let [x, y, w, h] = rect;
-    let radius = h * 0.5;
+    let radius = s.capsule_corner_radius_dip(rect);
     let icon_size = (h - 12.0).clamp(16.0, 24.0);
     let headline = compact_headline_text(s);
+    let reveal_opacity = ((s.edge_reveal.value() - 0.15) / 0.85).clamp(0.0, 1.0);
+    let collapse_opacity = if s.reduce_motion {
+        1.0
+    } else {
+        ((0.35 - s.expand_progress.value()) / 0.25).clamp(0.0, 1.0)
+    };
+    let content_opacity = reveal_opacity.min(collapse_opacity);
 
     let use_v2_bar = (s.v2.enable_shelf_clip
         || s.v2.enable_mail
@@ -430,7 +541,7 @@ pub fn render_compact_capsule(
         && !(s.config.show_system_hud && s.system_hud.is_some());
 
     let content = if use_v2_bar {
-        super::resident_bar::render_resident_slots(s, palette)
+        super::resident_bar::render_resident_slots(s, w, palette)
     } else {
         let mut legacy = row()
             .key("island-compact-row")
@@ -458,21 +569,17 @@ pub fn render_compact_capsule(
     };
 
     let base = el()
-        .key("island-compact-capsule")
+        .key("island-primary-shell")
         .role("button")
         .label(copy.expand_island)
         .absolute(x, y)
         .size(w, h)
-        .motion(if s.reduce_motion {
-            Spring::NONE
-        } else {
-            SPRING_ISLAND_COLLAPSE
-        })
+        .motion(Spring::NONE)
         .hit()
         .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
             if inside {
                 state.on_pointer_enter();
-            } else {
+            } else if state.phase != super::state::IslandPhase::Expanded {
                 state.on_pointer_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
@@ -489,33 +596,44 @@ pub fn render_compact_capsule(
                 false
             }
         })
-        .on_drag(|state: &mut NanoIslandState, d: &mut Drag, _| {
-            if d.phase == Phase::Move
-                && (d.dx.abs() > 3.0 || d.dy.abs() > 3.0)
-                && let Some(cb) = &state.callbacks.on_drag_main_island
-            {
-                cb([d.dx, d.dy]);
-            }
-        });
+        .on_drag(dispatch_main_island_drag);
 
     let dark = s.effective_dark();
-    if s.config.shape_style.is_edge_notch() {
-        let corner_r = (h * 0.44).clamp(10.0, 16.0);
+    let effective_notch = s.is_effective_edge_notch();
+    let clip_r = if effective_notch {
+        (h * 0.44).clamp(10.0, 16.0)
+    } else {
+        radius
+    };
+    let clipped_content = el()
+        .key("island-compact-clip")
+        .w_full()
+        .h_full()
+        .clip_rounded(clip_r)
+        .opacity(content_opacity)
+        .motion(Spring::NONE)
+        .child(content);
+
+    if is_liquid_bridge_covering_main(s) {
+        return base.child(clipped_content);
+    }
+
+    if effective_notch {
         return base
             .child(island_notch_background(
-                w,
-                h,
-                corner_r,
+                (w, h),
+                clip_r,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,
                 s.reduce_transparency,
+                palette,
             ))
-            .child(content);
+            .child(clipped_content);
     }
 
     island_surface_chrome(
-        base.child(content),
+        base.child(clipped_content),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
@@ -533,8 +651,15 @@ pub fn render_vertical_capsule(
 ) -> El {
     let copy = island_copy(s.locale);
     let [x, y, w, h] = rect;
-    let radius = w * 0.5;
+    let radius = s.capsule_corner_radius_dip(rect);
     let glyph_size = (w - 14.0).clamp(18.0, 26.0);
+    let reveal_opacity = ((s.edge_reveal.value() - 0.15) / 0.85).clamp(0.0, 1.0);
+    let collapse_opacity = if s.reduce_motion {
+        1.0
+    } else {
+        ((0.35 - s.expand_progress.value()) / 0.25).clamp(0.0, 1.0)
+    };
+    let content_opacity = reveal_opacity.min(collapse_opacity);
 
     let use_v2_vertical = s.v2.enable_shelf_clip
         || s.v2.enable_mail
@@ -544,7 +669,7 @@ pub fn render_vertical_capsule(
         || s.v2.enable_devices;
 
     let stack = if use_v2_vertical {
-        super::resident_bar::render_vertical_resident_slots(s, palette)
+        super::resident_bar::render_vertical_resident_slots(s, h, palette)
     } else {
         let mut legacy = col()
             .key("island-vertical-stack")
@@ -600,21 +725,17 @@ pub fn render_vertical_capsule(
     };
 
     let base = el()
-        .key("island-vertical-capsule")
+        .key("island-primary-shell")
         .role("button")
         .label(copy.expand_island)
         .absolute(x, y)
         .size(w, h)
-        .motion(if s.reduce_motion {
-            Spring::NONE
-        } else {
-            SPRING_ISLAND_COLLAPSE
-        })
+        .motion(Spring::NONE)
         .hit()
         .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
             if inside {
                 state.on_pointer_enter();
-            } else {
+            } else if state.phase != super::state::IslandPhase::Expanded {
                 state.on_pointer_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
@@ -630,26 +751,45 @@ pub fn render_vertical_capsule(
             } else {
                 false
             }
-        });
+        })
+        .on_drag(dispatch_main_island_drag);
 
     let dark = s.effective_dark();
-    if s.config.shape_style.is_edge_notch() {
-        let corner_r = (w * 0.40).clamp(12.0, 18.0);
+    let effective_notch = s.is_effective_edge_notch();
+    let clip_r = if effective_notch {
+        (w * 0.40).clamp(12.0, 18.0)
+    } else {
+        radius
+    };
+    let clipped_stack = el()
+        .key("island-vertical-clip")
+        .w_full()
+        .h_full()
+        .clip_rounded(clip_r)
+        .opacity(content_opacity)
+        .motion(Spring::NONE)
+        .child(stack);
+
+    if is_liquid_bridge_covering_main(s) {
+        return base.child(clipped_stack);
+    }
+
+    if effective_notch {
         return base
             .child(island_notch_background(
-                w,
-                h,
-                corner_r,
+                (w, h),
+                clip_r,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,
                 s.reduce_transparency,
+                palette,
             ))
-            .child(stack);
+            .child(clipped_stack);
     }
 
     island_surface_chrome(
-        base.child(stack),
+        base.child(clipped_stack),
         s.config.style_mode,
         dark,
         s.reduce_transparency,

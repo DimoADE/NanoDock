@@ -123,6 +123,7 @@ pub use dock_store::{
     SHORTCUT_MOD_ALT, SHORTCUT_MOD_CTRL, SHORTCUT_MOD_SHIFT, SHORTCUT_MOD_WIN, ShellSettings,
     ShellSettingsStore, ShortcutAction, ShortcutBinding, ShortcutSettings, ShortcutTrigger,
     decode_apps_recent_json, decode_icon_overrides_json, decode_pins_json, decode_recents_json,
+    is_builtin_island_page_id,
     decode_settings_json, default_nanosearch_excluded_patterns, default_new_file_templates,
     empty_recycle_bin, encode_apps_recent_json, encode_icon_overrides_json, encode_pins_json,
     encode_recents_json, encode_settings_json, extract_recycle_bin_icon,

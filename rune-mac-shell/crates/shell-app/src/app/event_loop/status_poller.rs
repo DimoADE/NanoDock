@@ -36,6 +36,7 @@ pub(crate) fn spawn_status_and_media_poller(
             let mut devices = super::device_alerts::ConnectionAlerts::default();
             let mut working_set_trimmer = IdleWorkingSetTrimPolicy::new();
             let mut widgets_active = false;
+            let mut last_oled_minute_bucket: Option<u64> = None;
             while !stop_flag.load(Ordering::Acquire) {
                 if tick_count == 1 {
                     runtime.refresh_brightness_only();
@@ -73,8 +74,25 @@ pub(crate) fn spawn_status_and_media_poller(
                 let widget_summary = runtime.widget_summary_snapshot();
                 let desktop_visible = widget_summary.show_desktop_widgets
                     && widget_summary.has_visible_desktop_widgets;
-                let active = desktop_visible || (runtime.is_notification_center_open()
-                    && !widget_summary.accessory_items.is_empty());
+                let island_prefs = runtime.island_preferences();
+                let island_has_plugins = island_prefs.enabled
+                    && (!island_prefs.mounted_plugins.is_empty()
+                        || !island_prefs.detached_plugins.is_empty());
+                let minute_bucket = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() / 60)
+                    .unwrap_or(0);
+                if last_oled_minute_bucket != Some(minute_bucket) {
+                    let had_prev = last_oled_minute_bucket.is_some();
+                    last_oled_minute_bucket = Some(minute_bucket);
+                    if had_prev && island_prefs.enabled && island_prefs.oled_pixel_shift {
+                        runtime.notify_island_oled_shift_tick();
+                    }
+                }
+                let active = desktop_visible
+                    || (runtime.is_notification_center_open()
+                        && !widget_summary.accessory_items.is_empty())
+                    || island_has_plugins;
                 // Give the controller a final tick to unmount workers when cards disappear.
                 if (active || widgets_active)
                     && let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&runtime)

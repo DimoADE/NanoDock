@@ -89,7 +89,7 @@ fn disabled_mode_stays_strictly_zero_overhead_and_ignores_pushes() {
     ctrl.push_lyric(Some("test lyric".to_owned()));
     ctrl.push_network(128.0, 64.0);
     let hud = format_volume_hud_payload(60, false, UiLocale::ZhCn);
-    assert!(!ctrl.push_hud(hud, &rt));
+    assert!(!ctrl.push_hud(hud, &rt).0);
     assert_eq!(ctrl.hwnd(), 0);
     assert!(ctrl.last_window_rect_px().is_none());
 }
@@ -471,4 +471,324 @@ fn module_hub_lazy_lifecycle_ics_bridge_and_protected_pid_guard() {
     hub.sync_preferences(&prefs);
     assert_eq!(hub.service_running_flags(), [false, false, false, false, false]);
     hub.shutdown();
+}
+
+#[test]
+fn main_island_drag_follows_cursor_snaps_all_four_edges_and_auto_verticals() {
+    let rt = build_test_runtime();
+    let mut ctrl = NanoIslandController::new(true);
+    let prefs = NanoIslandPreferences {
+        enabled: true,
+        dock_mode: 0,
+        ..Default::default()
+    };
+    ctrl.set_test_prefs(prefs);
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+    ctrl.set_test_compact_rect(RectPx::new(820, 0, 1100, 66));
+
+    // Start drag and move to interior -> window follows cursor smoothly instead of staying frozen.
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Down, (960, 30), &rt);
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Move, (960, 420), &rt);
+    let mid = ctrl.last_window_rect_px().expect("moved window rect");
+    assert!(mid.top > 300 && mid.top < 460, "window must follow cursor in screen interior, got {mid:?}");
+
+    // Drag to left edge -> snaps to LeftVertical (mode 2).
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Move, (18, 540), &rt);
+    assert_eq!(ctrl.prefs.dock_mode, 2);
+
+    // Drag to right edge -> snaps to RightVertical (mode 3).
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Move, (1904, 540), &rt);
+    assert_eq!(ctrl.prefs.dock_mode, 3);
+
+    // Drag to bottom-left -> snaps to BottomEdge (mode 4) + Left align (1).
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Move, (220, 1068), &rt);
+    assert_eq!(ctrl.prefs.dock_mode, 4);
+    assert_eq!(ctrl.prefs.horizontal_align, 1);
+
+    // Drag to top-center inside menubar -> upgrades cleanly to TopMenubarFusion (mode 0).
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Move, (960, 12), &rt);
+    assert_eq!(ctrl.prefs.dock_mode, 0);
+
+    // Drag into interior near right side and release -> snaps cleanly to nearest edge (RightVertical).
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Move, (1600, 540), &rt);
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Up, (1600, 540), &rt);
+    assert_eq!(ctrl.prefs.dock_mode, 3);
+}
+
+#[test]
+fn shrinking_phase_defers_hwnd_contraction_until_spring_settles() {
+    let rt = build_test_runtime();
+    let mut ctrl = NanoIslandController::new(true);
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        auto_hide: true,
+        ..Default::default()
+    });
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+
+    // Grow Compact -> Expanded: HWND expands immediately so expand spring never clips.
+    ctrl.on_phase_changed(IslandPhase::Expanded, &rt);
+    let expanded_rect = ctrl.last_window_rect_px().expect("expanded bounds");
+    assert!(expanded_rect.height() > 150);
+
+    // Shrink Expanded -> Compact: HWND stays expanded while `animating_bounds == true`.
+    ctrl.on_phase_changed(IslandPhase::Compact, &rt);
+    assert_eq!(
+        ctrl.last_window_rect_px(),
+        Some(expanded_rect),
+        "collapse must NOT clip HWND while expand spring is still animating"
+    );
+
+    let mid_snap = super::controller::IslandFrameSnapshot {
+        style_mode: IslandStyleMode::LiquidGlass,
+        reduce_transparency: false,
+        phase: IslandPhase::Compact,
+        capsule_rect_dip: [16.0, 16.0, 320.0, 120.0],
+        capsule_radius_dip: 20.0,
+        detached_rect_dip: None,
+        alert_rect_dip: None,
+        animating_bounds: true,
+    };
+    ctrl.sync_frame_backdrop(&mid_snap, &rt);
+    assert_eq!(ctrl.last_window_rect_px(), Some(expanded_rect));
+
+    // Once spring settles (`animating_bounds == false`), HWND contracts tightly to Compact bounds.
+    let settled_snap = super::controller::IslandFrameSnapshot {
+        animating_bounds: false,
+        ..mid_snap
+    };
+    ctrl.sync_frame_backdrop(&settled_snap, &rt);
+    let compact_rect = ctrl.last_window_rect_px().expect("compact bounds");
+    assert!(compact_rect.height() < expanded_rect.height());
+}
+
+#[test]
+fn module_hub_cached_snapshot_never_blocks_and_tracks_updates() {
+    let hub = Arc::new(IslandModuleHub::new(true));
+    let prefs = NanoIslandPreferences {
+        enabled: true,
+        enable_shelf_clip: true,
+        ..NanoIslandPreferences::default()
+    };
+    hub.sync_preferences(&prefs);
+    let initial = hub.snapshot_cached();
+    assert!(initial.shelf.files.is_empty());
+    assert_eq!(hub.add_dropped_files(vec!["C:\\Temp\\cached.txt".into()]), 1);
+    let refreshed = hub.snapshot();
+    assert_eq!(refreshed.shelf.files.len(), 1);
+    assert_eq!(hub.snapshot_cached().shelf.files.len(), 1);
+    hub.shutdown();
+}
+
+#[test]
+fn rect_px_origin_and_center_dip_converts_high_dpi_without_mixing_units() {
+    use super::bridge::rect_px_origin_and_center_dip;
+
+    // 1.0x DPI: 200x100 px at (400, 100) -> origin (400, 100), center (500, 150) DIP.
+    assert_eq!(
+        rect_px_origin_and_center_dip(RectPx::new(400, 100, 600, 200), 1.0),
+        (400, 100, 500, 150)
+    );
+    // 2.0x DPI: 360x144 px (180x72 DIP) at (800, 200) px -> origin (400, 100), center (490, 136) DIP.
+    assert_eq!(
+        rect_px_origin_and_center_dip(RectPx::new(800, 200, 1160, 344), 2.0),
+        (400, 100, 490, 136)
+    );
+    // 1.5x DPI: 270x108 px (180x72 DIP) at (300, 150) px -> origin (200, 100), center (290, 136) DIP.
+    assert_eq!(
+        rect_px_origin_and_center_dip(RectPx::new(300, 150, 570, 258), 1.5),
+        (200, 100, 290, 136)
+    );
+}
+
+#[test]
+fn recall_all_detached_filters_builtin_pages_out_of_mounted_plugins() {
+    let rt = build_test_runtime();
+    let mut ctrl = NanoIslandController::new(true);
+    let mut prefs = NanoIslandPreferences {
+        enabled: true,
+        mounted_plugins: vec!["weather_air".to_owned()],
+        ..Default::default()
+    };
+    prefs.detached_plugins = vec![
+        DetachedIslandSlot {
+            widget_id: "__media__".to_owned(),
+            monitor_id: "PRIMARY".to_owned(),
+            x_dip: 100,
+            y_dip: 100,
+            scale_percent: 100,
+            pinned: false,
+        },
+        DetachedIslandSlot {
+            widget_id: "__shelf_clip__".to_owned(),
+            monitor_id: "PRIMARY".to_owned(),
+            x_dip: 200,
+            y_dip: 100,
+            scale_percent: 100,
+            pinned: false,
+        },
+        DetachedIslandSlot {
+            widget_id: "network".to_owned(),
+            monitor_id: "PRIMARY".to_owned(),
+            x_dip: 300,
+            y_dip: 100,
+            scale_percent: 100,
+            pinned: false,
+        },
+        DetachedIslandSlot {
+            widget_id: "focus_pomodoro".to_owned(),
+            monitor_id: "PRIMARY".to_owned(),
+            x_dip: 400,
+            y_dip: 100,
+            scale_percent: 100,
+            pinned: true,
+        },
+    ];
+    ctrl.set_test_prefs(prefs);
+    ctrl.recall_all_detached(&rt);
+
+    assert!(ctrl.prefs.detached_plugins.is_empty());
+    assert!(ctrl.prefs.mounted_plugins.iter().any(|id| id == "weather_air"));
+    assert!(
+        ctrl.prefs
+            .mounted_plugins
+            .iter()
+            .any(|id| id == "focus_pomodoro")
+    );
+    assert!(
+        !ctrl
+            .prefs
+            .mounted_plugins
+            .iter()
+            .any(|id| shell_win32::is_builtin_island_page_id(id)),
+        "builtin pages must never pollute mounted_plugins: {:?}",
+        ctrl.prefs.mounted_plugins
+    );
+}
+
+#[test]
+fn abort_active_bridge_and_drag_clears_sessions_and_restores_compact_phase() {
+    let rt = build_test_runtime();
+    let mut ctrl = NanoIslandController::new(true);
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        enable_liquid_bridge: true,
+        ..Default::default()
+    });
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+    ctrl.set_test_compact_rect(RectPx::new(840, 10, 1080, 44));
+
+    let outcome = ctrl.begin_or_update_detached_drag("focus_pomodoro", (960, 110), (180, 72), &rt);
+    assert!(outcome.bridging);
+    assert!(ctrl.bridge_session().is_some());
+
+    ctrl.handle_drag_main_island_phase(shell_ui::island::IslandDragPhase::Down, (960, 24), &rt);
+    assert!(ctrl.main_drag_active());
+
+    ctrl.abort_active_bridge_and_drag(&rt);
+    assert!(ctrl.bridge_session().is_none());
+    assert!(!ctrl.main_drag_active());
+    assert_eq!(ctrl.phase, IslandPhase::Compact);
+}
+
+#[test]
+fn push_hud_returns_false_when_user_hidden_or_ecology_suppressed() {
+    let rt = build_test_runtime();
+    let mut ctrl = NanoIslandController::new(true);
+    let app = rune::App::new(rune::AppSpec::new(
+        "test-island",
+        (420.0, 240.0),
+        NanoIslandState::default,
+        |_, _| rune::el(),
+    ));
+    ctrl.bind_handle(app.handle());
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        show_system_hud: true,
+        ..Default::default()
+    });
+    let hud_flag = ctrl.visible_for_hud_flag();
+    assert!(hud_flag.load(Ordering::Acquire));
+
+    let hud = format_volume_hud_payload(75, false, UiLocale::ZhCn);
+    assert!(ctrl.push_hud(hud.clone(), &rt).0);
+
+    ctrl.set_test_hidden_or_suppressed(true, false);
+    assert!(!hud_flag.load(Ordering::Acquire));
+    assert!(!ctrl.push_hud(hud.clone(), &rt).0);
+
+    ctrl.set_test_hidden_or_suppressed(false, true);
+    assert!(!hud_flag.load(Ordering::Acquire));
+    assert!(!ctrl.push_hud(hud, &rt).0);
+}
+
+#[test]
+fn alert_rect_dip_is_included_in_hit_rects_and_backdrop_regions() {
+    use super::placement::build_frame_hit_and_backdrop_regions;
+
+    let alert = [72.0, 62.0, 276.0, 56.0];
+    let snap = super::controller::IslandFrameSnapshot {
+        style_mode: IslandStyleMode::LiquidGlass,
+        reduce_transparency: false,
+        phase: IslandPhase::Compact,
+        capsule_rect_dip: [80.0, 16.0, 260.0, 40.0],
+        capsule_radius_dip: 20.0,
+        detached_rect_dip: None,
+        alert_rect_dip: Some(alert),
+        animating_bounds: false,
+    };
+    let (hits, regions) = build_frame_hit_and_backdrop_regions(&snap, None);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[1], alert);
+    assert_eq!(regions.len(), 2);
+    assert_eq!(regions[1].x, alert[0]);
+    assert_eq!(regions[1].y, alert[1]);
+    assert_eq!(regions[1].width, alert[2]);
+    assert_eq!(regions[1].height, alert[3]);
+}
+
+#[test]
+fn edge_notch_enforces_ear_padding_and_reports_actually_flush() {
+    use shell_compositor::island_surface::IslandDockEdge;
+    use super::placement::{EDGE_NOTCH_MIN_PAD_DIP, compute_surface_pad_dip};
+
+    assert!(
+        compute_surface_pad_dip(1, IslandDockEdge::TopMenubarFusion, IslandPhase::Compact)
+            >= EDGE_NOTCH_MIN_PAD_DIP
+    );
+    assert_eq!(
+        compute_surface_pad_dip(0, IslandDockEdge::TopMenubarFusion, IslandPhase::Compact),
+        8.0
+    );
+
+    let rt = build_test_runtime();
+    let mut ctrl = NanoIslandController::new(true);
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+
+    // TopMenubarFusion + EdgeNotch sits flush at monitor top -> actually_flush == true.
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        shape_style: 1,
+        dock_mode: 0,
+        ..Default::default()
+    });
+    let (notch_rect, _, flush_top) = ctrl.compute_main_rect_px(&rt, IslandPhase::Compact);
+    assert!(flush_top, "TopMenubarFusion EdgeNotch must be flush to monitor top");
+
+    // TopFloating + EdgeNotch sits beneath the active MenuBar (menubar_h > 0) -> actually_flush == false.
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        shape_style: 1,
+        dock_mode: 1,
+        ..Default::default()
+    });
+    let (floating_rect, _, flush_floating) = ctrl.compute_main_rect_px(&rt, IslandPhase::Compact);
+    assert!(
+        !flush_floating,
+        "TopFloating beneath MenuBar must report actually_flush == false (rect={floating_rect:?})"
+    );
+    assert!(
+        notch_rect.width() >= 220 + (EDGE_NOTCH_MIN_PAD_DIP as i32) * 2,
+        "EdgeNotch surface must include >= 18 DIP concave ear padding on both sides"
+    );
 }

@@ -14,13 +14,14 @@ use crate::backdrop::{
     BackdropRegion, BackdropStyle, FIGMA_CORNER_SMOOTHING_DEFAULT, HostBackdropController,
 };
 use crate::hit_test::{
-    ClickThroughSubclass, DisplayChangeHook, DockSurfaceEventHook, InteractiveHitRegions,
-    PendingDpiReposition, PendingGeometryChange, RectPx, RepositionGuard,
+    ClickThroughSubclass, DisplayChangeHook, DockDragCancelHook, DockDragCaptureHandle,
+    DockSurfaceEventHook, InteractiveHitRegions, PendingDpiReposition, PendingGeometryChange,
+    RectPx, RepositionGuard,
 };
 use crate::window_style::{
     apply_overlay_styles, ensure_shell_overlay_topmost, get_hwnd_dpi_scale,
-    is_shell_overlay_screenshot_yielded, record_set_window_pos, validate_hwnd,
-    yield_shell_overlay_below_screenshot,
+    is_shell_overlay_screenshot_yielded, notify_window_geometry_sync_at, record_set_window_pos,
+    validate_hwnd, yield_shell_overlay_below_screenshot,
 };
 use crate::{CompositorError, Result};
 
@@ -231,12 +232,16 @@ impl IslandSurfaceController {
             return Ok(());
         }
 
-        let unchanged = {
+        let (unchanged, size_changed) = {
             let guard = self
                 .bounds_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.rect_px == Some(rect_px) && guard.visible == show
+            let same = guard.rect_px == Some(rect_px) && guard.visible == show;
+            let resized = guard
+                .rect_px
+                .is_none_or(|prev| prev.width() != w || prev.height() != h);
+            (same, resized)
         };
         if unchanged {
             return Ok(());
@@ -246,39 +251,62 @@ impl IslandSurfaceController {
             self.click_through.set_paint_suppressed(false);
         }
 
-        let _reposition_guard = RepositionGuard::enter(self.hwnd);
-        record_set_window_pos(self.hwnd);
-        let (z_insert, flags) = if show {
-            let z = if is_shell_overlay_screenshot_yielded() {
-                HWND_NOTOPMOST
+        {
+            let _reposition_guard = RepositionGuard::enter(self.hwnd);
+            record_set_window_pos(self.hwnd);
+            let (z_insert, flags) = if show {
+                let z = if is_shell_overlay_screenshot_yielded() {
+                    HWND_NOTOPMOST
+                } else {
+                    HWND_TOPMOST
+                };
+                (Some(z), SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
             } else {
-                HWND_TOPMOST
+                (None, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)
             };
-            (Some(z), SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
-        } else {
-            (None, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)
-        };
 
-        // SAFETY: `hwnd_win` passed `IsWindow`; `RepositionGuard` defers synchronous reentrancy.
-        unsafe {
-            SetWindowPos(hwnd_win, z_insert, rect_px.left, rect_px.top, w, h, flags).map_err(
-                |e| CompositorError::win32("SetWindowPos(island_surface::set_bounds_px)", e.to_string()),
-            )?;
+            // SAFETY: `hwnd_win` passed `IsWindow`; `RepositionGuard` defers synchronous reentrancy.
+            unsafe {
+                SetWindowPos(hwnd_win, z_insert, rect_px.left, rect_px.top, w, h, flags).map_err(
+                    |e| CompositorError::win32("SetWindowPos(island_surface::set_bounds_px)", e.to_string()),
+                )?;
+            }
         }
 
         self.visible.store(show, Ordering::Release);
-        let mut guard = self
-            .bounds_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.rect_px = Some(rect_px);
-        guard.visible = show;
+        {
+            let mut guard = self
+                .bounds_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.rect_px = Some(rect_px);
+            guard.visible = show;
+        }
+
+        // `RepositionGuard` swallows synchronous `WM_SIZE`/`WM_WINDOWPOSCHANGED`/`WM_DPICHANGED`
+        // during `SetWindowPos`. Immediately flush the reconciled geometry to winit/Rune so the
+        // wgpu swapchain and layout viewport track compact <-> expanded resizes 1:1.
+        let pending_dpi = self.click_through.take_pending_dpi_change();
+        let _ = self.click_through.take_pending_geometry_change();
+        if size_changed || pending_dpi.is_some() {
+            let target_dpi = pending_dpi.map(|d| d.dpi_y.clamp(48, 960));
+            let _ = notify_window_geometry_sync_at(
+                self.hwnd,
+                rect_px.left,
+                rect_px.top,
+                w,
+                h,
+                target_dpi,
+            );
+            let _ = self.click_through.take_pending_geometry_change();
+        }
         Ok(())
     }
 
     /// Atomically clears `HostBackdrop`, disables hit-testing, suppresses `WM_PAINT`, and hides
     /// the NanoIsland HWND (`SW_HIDE`, `0 fps`).
     pub fn hide(&mut self) -> Result<()> {
+        let _ = self.click_through.end_pointer_drag_capture();
         self.hit_regions.set_click_through_all(true);
         self.hit_regions.clear();
         self.click_through.set_paint_suppressed(true);
@@ -380,6 +408,47 @@ impl IslandSurfaceController {
     /// Installs or clears the [`DisplayChangeHook`] callback (`WM_DISPLAYCHANGE` / `WM_DPICHANGED`).
     pub fn set_display_change_hook(&self, on_display_change: Option<DisplayChangeHook>) {
         self.click_through.set_display_change_hook(on_display_change);
+    }
+
+    /// Installs or clears the [`DockDragCancelHook`] invoked when an active pointer-drag mouse
+    /// capture is unexpectedly cancelled (`WM_CAPTURECHANGED`, `WM_CANCELMODE`, or teardown).
+    pub fn set_drag_cancel_hook(&self, on_cancel: Option<DockDragCancelHook>) {
+        self.click_through.set_drag_cancel_hook(on_cancel);
+    }
+
+    /// Acquires Win32 mouse capture (`SetCapture`) for this island HWND during an active pointer
+    /// drag so fast drags outside the capsule stay tracked and recover cleanly on
+    /// `WM_CAPTURECHANGED` / `WM_CANCELMODE`.
+    #[inline]
+    pub fn begin_pointer_drag_capture(&self) -> Result<()> {
+        self.click_through.begin_pointer_drag_capture()
+    }
+
+    /// Unconditionally releases Win32 mouse capture (`ReleaseCapture`) if held by this island HWND.
+    ///
+    /// Returns `true` if pointer-drag capture was active prior to this call.
+    #[inline]
+    pub fn end_pointer_drag_capture(&self) -> bool {
+        self.click_through.end_pointer_drag_capture()
+    }
+
+    /// Enables or disables Win32 pointer-drag mouse capture on this island HWND.
+    #[inline]
+    pub fn set_pointer_drag_capture(&self, active: bool) -> Result<()> {
+        self.click_through.set_pointer_drag_capture(active)
+    }
+
+    /// Returns `true` while pointer-drag mouse capture is active on this island HWND.
+    #[inline]
+    pub fn is_pointer_drag_capturing(&self) -> bool {
+        self.click_through.is_pointer_drag_capturing()
+    }
+
+    /// Returns a cloneable, lock-free [`DockDragCaptureHandle`] for engaging, releasing, or
+    /// querying pointer-drag capture without locking the outer controller mutex.
+    #[inline]
+    pub fn drag_capture_handle(&self) -> DockDragCaptureHandle {
+        self.click_through.drag_capture_handle()
     }
 
     /// Coalesces and posts [`crate::WM_APP_STATE_UPDATED`] to wake the island UI loop on demand.

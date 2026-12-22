@@ -37,7 +37,7 @@ use crate::providers::relay::{
     RelayDialect, RelayUrlPolicy, extract_json_f64, extract_json_path, parse_relay_response,
     validate_relay_url,
 };
-use crate::service::AiHubService;
+use crate::service::{AiHubService, DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path};
 
 struct TempDirGuard(PathBuf);
 
@@ -651,4 +651,111 @@ fn hub_service_handles_resident_pin_subtabs_debounce_and_agent_alerts() {
     assert!(service.take_alerts().is_empty());
 
     assert_eq!(format_thousands(1_240_500), "1,240,500");
+}
+
+#[test]
+fn ai_accounts_persistence_roundtrip_across_mutations_and_default_path() {
+    let default_path = default_accounts_storage_path();
+    assert_eq!(
+        default_path.file_name().and_then(|n| n.to_str()),
+        Some(DEFAULT_ACCOUNTS_FILE_NAME)
+    );
+    assert_eq!(
+        default_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("rune-mac-shell")
+    );
+
+    let temp = TempDirGuard::new("ai-accounts-store");
+    let store_path = temp.path().join("island_ai_accounts.json");
+
+    let svc = AiHubService::with_components_and_storage(
+        Vec::new(),
+        AdapterRegistry::with_builtin_adapters(),
+        Arc::new(MemoryCredentialStore::new()),
+        AiAgentWatcher::with_hint_dirs(Vec::new()),
+        Some(store_path.clone()),
+    );
+
+    let acc1 = AiAccountConfig::with_id("deepseek-1", AiProviderKind::DeepSeek, "DeepSeek 主力");
+    let mut acc2 = AiAccountConfig::with_id("relay-1", AiProviderKind::RelayCustom, "中转站");
+    acc2.relay = Some(AiRelayScriptConfig {
+        endpoint_url: "https://relay.example.com/api/user/self".to_owned(),
+        currency_symbol: "$".to_owned(),
+        ..AiRelayScriptConfig::default()
+    });
+
+    svc.save_account_secret(
+        "deepseek-1",
+        &AiSecretPayload {
+            api_key: Some("sk-never-write-to-accounts-json".to_owned()),
+            ..AiSecretPayload::default()
+        },
+    )
+    .expect("save secret");
+    svc.upsert_account(acc1);
+    svc.upsert_account(acc2);
+    assert!(svc.set_account_appearance(
+        "deepseek-1",
+        Some("DeepSeek 生产".to_owned()),
+        Some([12, 180, 240]),
+    ));
+    assert_eq!(svc.toggle_resident_pin("deepseek-1"), Some(true));
+
+    let raw_json = fs::read_to_string(&store_path).expect("persisted ai accounts json");
+    assert!(!raw_json.contains("sk-never-write-to-accounts-json"));
+    assert!(raw_json.contains("DeepSeek 生产"));
+    assert!(raw_json.contains("relay-1"));
+
+    // Reload via `AiHubService::new_with_storage` and verify all metadata survived.
+    let reloaded = AiHubService::new_with_storage(store_path.clone());
+    let loaded_accounts = reloaded.accounts();
+    assert_eq!(loaded_accounts.len(), 2);
+    assert_eq!(loaded_accounts[0].account_id, "deepseek-1");
+    assert_eq!(loaded_accounts[0].label, "DeepSeek 生产");
+    assert_eq!(loaded_accounts[0].accent_rgb, [12, 180, 240]);
+    assert!(loaded_accounts[0].pin_on_resident_bar);
+    assert_eq!(loaded_accounts[1].account_id, "relay-1");
+
+    // Removing an account updates the persisted file atomically.
+    assert!(reloaded.remove_account("relay-1"));
+    let reloaded_after_remove = AiHubService::new_with_storage(store_path);
+    assert_eq!(reloaded_after_remove.accounts().len(), 1);
+    assert_eq!(reloaded_after_remove.accounts()[0].account_id, "deepseek-1");
+}
+
+#[test]
+fn ai_poll_agents_sync_reads_hints_outside_state_lock() {
+    let hint_dir = TempDirGuard::new("agent-poll-unlocked");
+    let now = crate::adapter::now_unix_secs();
+    let hint = AgentHintSignal {
+        session_id: "hint-unlocked-1".to_owned(),
+        kind: AiAgentKind::ClaudeCode,
+        workspace_name: "NanoDock".to_owned(),
+        status: AiAgentStatus::Thinking,
+        status_detail: "检查无锁轮询".to_owned(),
+        target_hwnd: None,
+        updated_unix_secs: now,
+    };
+    fs::write(
+        hint_dir.path().join("claude.json"),
+        serde_json::to_string(&hint).unwrap(),
+    )
+    .unwrap();
+
+    let svc = AiHubService::with_components(
+        Vec::new(),
+        AdapterRegistry::with_builtin_adapters(),
+        Arc::new(MemoryCredentialStore::new()),
+        AiAgentWatcher::with_hint_dirs(vec![hint_dir.path().to_path_buf()]),
+    );
+    let _ = svc.poll_agents_sync();
+    let snap = svc.snapshot();
+    assert!(
+        snap.agents
+            .iter()
+            .any(|a| a.session_id == "hint-unlocked-1" && a.status == AiAgentStatus::Thinking)
+    );
 }

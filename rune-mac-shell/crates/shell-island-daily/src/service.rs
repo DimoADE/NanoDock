@@ -193,6 +193,7 @@ impl DailyInner {
             health: self.persisted.health.state(self.last_tick_unix_secs),
             sync_status: self.sync_status.clone(),
             remind_before_mins: self.persisted.health.remind_before_mins,
+            tz_offset_secs: Some(self.tz_offset_secs),
         }
     }
 }

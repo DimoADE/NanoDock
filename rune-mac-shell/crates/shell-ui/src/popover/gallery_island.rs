@@ -3,9 +3,8 @@
 
 use std::sync::Arc;
 
-use macos_kit::{MacTheme, controls::MacSlider, icons::MacIcon};
-use macos_optical::smooth_k_for_gap_dip;
-use rune::{Color, El, TextStyle, col, el, icon, row, spacer, text};
+use macos_kit::MacTheme;
+use rune::El;
 use shell_island_core::{
     AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaEntry,
     CalendarEvent, CalendarProviderKind, ClipboardItem, ClipboardKind, DailyHealthSnapshot,
@@ -18,22 +17,18 @@ use shell_island_core::{
 
 use crate::{
     UiLocale,
-    colors::{fg_primary, fg_secondary, popover_card_border},
     island::{
         ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
         ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
         IslandAlign, IslandColorScheme, IslandDockMode, IslandExpandTrigger, IslandMediaActivity,
         IslandNetworkActivity, IslandPhase, IslandPluginCard, IslandShapeStyle, IslandStyleMode,
         NanoIslandConfig, NanoIslandState, NanoIslandV2Config, compute_oled_shift_dip,
-        nano_island_view,
     },
 };
 
-use super::gallery_island_cards::{render_island_catalog_workspace, render_island_view_switch};
+use super::gallery_island_cards::render_island_catalog_workspace;
 use super::gallery_island_catalog::{DEFAULT_CATALOG_CARD_IDS, IslandCatalogCategory};
-use super::gallery_island_controls::render_island_controls_scroll;
 use super::gallery_window::Gallery;
-use super::gallery_window_nav::gallery_misty_backdrop;
 
 /// Active live preview specimen mode displayed inside the NanoIsland visual stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,37 +38,6 @@ pub enum GalleryIslandPreviewMode {
     Expanded,
     Vertical,
     LiquidBridge,
-}
-
-impl GalleryIslandPreviewMode {
-    const ALL: [Self; 4] = [Self::Compact, Self::Expanded, Self::Vertical, Self::LiquidBridge];
-
-    const fn key_slug(self) -> &'static str {
-        match self {
-            Self::Compact => "compact",
-            Self::Expanded => "expanded",
-            Self::Vertical => "vertical",
-            Self::LiquidBridge => "bridge",
-        }
-    }
-
-    const fn label(self, locale: UiLocale) -> &'static str {
-        match (self, locale) {
-            (Self::Compact, UiLocale::ZhCn) => "紧凑",
-            (Self::Compact, UiLocale::ZhTw | UiLocale::ZhHk) => "緊湊",
-            (Self::Compact, UiLocale::EnUs) => "Compact",
-            (Self::Expanded, UiLocale::ZhCn) => "展开",
-            (Self::Expanded, UiLocale::ZhTw | UiLocale::ZhHk) => "展開",
-            (Self::Expanded, UiLocale::EnUs) => "Expanded",
-            (Self::Vertical, UiLocale::ZhCn) => "竖排",
-            (Self::Vertical, UiLocale::ZhTw) => "直排",
-            (Self::Vertical, UiLocale::ZhHk) => "豎排",
-            (Self::Vertical, UiLocale::EnUs) => "Vertical",
-            (Self::LiquidBridge, UiLocale::ZhCn) => "液桥",
-            (Self::LiquidBridge, UiLocale::ZhTw | UiLocale::ZhHk) => "液橋",
-            (Self::LiquidBridge, UiLocale::EnUs) => "Bridge",
-        }
-    }
 }
 
 /// Complete declarative settings model synchronized between Widget Gallery and `shell-app`.
@@ -209,23 +173,23 @@ impl GalleryIslandSettings {
     }
 }
 
-/// User actions emitted from the NanoIsland studio pane to the shell host.
+/// User actions emitted from the NanoIsland component library pane to the shell host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GalleryIslandAction {
     Update(GalleryIslandSettings),
     RecallAllDetached,
     OpenIslandWorkshop,
+    OpenIslandSettings,
 }
 
 pub type GalleryIslandCallback = Arc<dyn Fn(GalleryIslandAction) + Send + Sync>;
 
-/// State slice embedded inside [`Gallery`] for the NanoIsland visual studio.
+/// State slice embedded inside [`Gallery`] for the NanoIsland component library.
 #[derive(Clone)]
 pub struct GalleryIslandState {
     pub active: bool,
     pub sidebar_expanded: bool,
     pub selected_category: Option<IslandCatalogCategory>,
-    pub show_settings_panel: bool,
     pub settings: GalleryIslandSettings,
     pub preview_mode: GalleryIslandPreviewMode,
     pub preview_page_id: Option<String>,
@@ -239,7 +203,6 @@ impl Default for GalleryIslandState {
             active: false,
             sidebar_expanded: true,
             selected_category: None,
-            show_settings_panel: false,
             settings: GalleryIslandSettings::default(),
             preview_mode: GalleryIslandPreviewMode::default(),
             preview_page_id: None,
@@ -259,7 +222,6 @@ impl Gallery {
     pub fn select_island_category(&mut self, category: Option<IslandCatalogCategory>) {
         self.island_studio.active = true;
         self.island_studio.selected_category = category;
-        self.island_studio.show_settings_panel = false;
         if let Some(cat) = category {
             self.island_studio.preview_page_id = Some(cat.default_preview_page().to_owned());
         }
@@ -280,44 +242,6 @@ impl GalleryIslandState {
         if let Some(cb) = &self.on_action {
             cb(action);
         }
-    }
-
-    pub(super) fn has_plugin(&self, id: &str) -> bool {
-        self.settings.mounted_plugins.iter().any(|p| p == id)
-    }
-
-    pub(super) fn toggle_plugin(&mut self, id: &str) {
-        if let Some(pos) = self.settings.mounted_plugins.iter().position(|p| p == id) {
-            self.settings.mounted_plugins.remove(pos);
-        } else {
-            self.settings.mounted_plugins.push(id.to_owned());
-        }
-        self.emit_update();
-    }
-}
-
-const PREVIEW_V2_PAGES: [&str; 7] = [
-    ISLAND_PAGE_MEDIA,
-    ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_SHELF_CLIP,
-    ISLAND_PAGE_MAIL,
-    ISLAND_PAGE_AI,
-    ISLAND_PAGE_PERFORMANCE,
-    ISLAND_PAGE_DEVICES,
-];
-
-fn preview_page_label(page_id: &str, locale: UiLocale) -> &'static str {
-    let zh_hant = matches!(locale, UiLocale::ZhTw | UiLocale::ZhHk);
-    let en = locale == UiLocale::EnUs;
-    match page_id {
-        ISLAND_PAGE_MEDIA => if en { "Media" } else if zh_hant { "媒體" } else { "媒体" },
-        ISLAND_PAGE_DAILY => if en { "Daily" } else { "日程" },
-        ISLAND_PAGE_SHELF_CLIP => if en { "Shelf" } else { "置物" },
-        ISLAND_PAGE_MAIL => if en { "Mail" } else if zh_hant { "郵箱" } else { "邮箱" },
-        ISLAND_PAGE_AI => "AI",
-        ISLAND_PAGE_PERFORMANCE => if en { "Perf" } else if zh_hant { "效能" } else { "性能" },
-        ISLAND_PAGE_DEVICES => if en { "Devices" } else if zh_hant { "裝置" } else { "外设" },
-        _ => "NanoIsland",
     }
 }
 
@@ -443,6 +367,7 @@ fn demo_daily_snapshot(locale: UiLocale) -> DailyHealthSnapshot {
         },
         sync_status: loc(locale, "飞书 · iCloud 已同步", "飛書 · iCloud 已同步", "Feishu · iCloud synced").into(),
         remind_before_mins: 15,
+        tz_offset_secs: Some(28_800),
     }
 }
 
@@ -726,198 +651,8 @@ pub(super) fn build_preview_island_state(s: &Gallery, canvas_size: (f32, f32)) -
     island
 }
 
-fn render_stage_header(s: &Gallery, stage_dark: bool, theme: &MacTheme) -> El {
-    let fg = fg_primary(stage_dark);
-    let accent = theme.accent_color();
-    let cfg = &s.island_studio.settings;
-    let status_text = match (cfg.enabled, s.locale) {
-        (true, UiLocale::ZhCn) => format!("已启用 · {}%", cfg.scale_percent),
-        (true, UiLocale::ZhTw | UiLocale::ZhHk) => format!("已啟用 · {}%", cfg.scale_percent),
-        (true, UiLocale::EnUs) => format!("Enabled · {}%", cfg.scale_percent),
-        (false, UiLocale::ZhCn) => format!("未启用 · {}%", cfg.scale_percent),
-        (false, UiLocale::ZhTw | UiLocale::ZhHk) => format!("未啟用 · {}%", cfg.scale_percent),
-        (false, UiLocale::EnUs) => format!("Off · {}%", cfg.scale_percent),
-    };
-    let (status_bg, status_ink) = if cfg.enabled {
-        (accent.alpha(0.18), accent)
-    } else {
-        (fg.alpha(0.08), fg_secondary(stage_dark))
-    };
-
-    let mut mode_bar = row().key("gallery-island-preview-modes").gap(4.0).center_y();
-    for mode in GalleryIslandPreviewMode::ALL {
-        let active = s.island_studio.preview_mode == mode;
-        let lbl = mode.label(s.locale);
-        let (bg, hover, ink) = if active {
-            (accent, accent.alpha(0.88), Color::WHITE)
-        } else {
-            (fg.alpha(0.08), fg.alpha(0.16), fg)
-        };
-        mode_bar = mode_bar.child(
-            row()
-                .key(format!("gallery-island-mode-{}", mode.key_slug())).role("tab").label(lbl)
-                .h(24.0).px(9.0).radius(12.0).center().fill(bg).hover(hover).hit()
-                .on_press(move |g: &mut Gallery| g.island_studio.preview_mode = mode)
-                .child(text(lbl).font(TextStyle::new(11.0, if active { 620.0 } else { 520.0 })).color(ink)),
-        );
-    }
-
-    row()
-        .key("gallery-island-stage-header").w_full().h(28.0).center_y().gap(8.0)
-        .child(icon(&MacIcon::ISLAND_PILL, 14.0).color(accent))
-        .child(text("NanoIsland").font(TextStyle::new(14.0, 660.0)).color(fg))
-        .child(
-            el().key("gallery-island-status-pill").h(20.0).px(8.0).radius(10.0).center().fill(status_bg)
-                .child(text(status_text).font(TextStyle::new(10.5, 600.0).features("'tnum' 1")).color(status_ink)),
-        )
-        .child(spacer())
-        .child(mode_bar)
-}
-
-fn render_expanded_page_bar(s: &Gallery, active_page: &str, stage_dark: bool, theme: &MacTheme) -> El {
-    let (fg, accent, cfg) = (fg_primary(stage_dark), theme.accent_color(), &s.island_studio.settings);
-    let title = loc(s.locale, "模块预览", "模組預覽", "Page");
-    let mut pills = row().key("gallery-island-v2-page-pills").gap(4.0).center_y();
-    for page_id in PREVIEW_V2_PAGES {
-        if !cfg.is_preview_page_enabled(page_id) {
-            continue;
-        }
-        let active = active_page == page_id;
-        let lbl = preview_page_label(page_id, s.locale);
-        let (bg, hover, ink) = if active { (accent, accent.alpha(0.88), Color::WHITE) } else { (fg.alpha(0.08), fg.alpha(0.16), fg) };
-        pills = pills.child(
-            row()
-                .key(format!("gallery-island-v2-page-{page_id}")).role("tab").label(lbl)
-                .h(22.0).px(8.0).radius(11.0).center().fill(bg).hover(hover).hit()
-                .on_press(move |g: &mut Gallery| g.island_studio.preview_page_id = Some(page_id.to_owned()))
-                .child(text(lbl).font(TextStyle::new(10.5, if active { 620.0 } else { 520.0 })).color(ink)),
-        );
-    }
-    row()
-        .key("gallery-island-v2-page-bar").w_full().h(26.0).center_y().gap(8.0)
-        .child(text(title).font(TextStyle::new(11.0, 560.0)).color(fg_secondary(stage_dark)))
-        .child(pills)
-}
-
-fn render_bridge_gap_controls(s: &Gallery, stage_dark: bool, theme: &MacTheme) -> El {
-    let fg = fg_primary(stage_dark);
-    let accent = theme.accent_color();
-    let gap = s.island_studio.bridge_gap_dip.clamp(0.0, 96.0);
-    let bridged = s.island_studio.settings.enable_liquid_bridge && smooth_k_for_gap_dip(gap, false) > 0.0;
-    let (title, state_lbl) = match s.locale {
-        UiLocale::ZhCn => ("液桥间距", if bridged { "液态融合" } else { "已分离" }),
-        UiLocale::ZhTw | UiLocale::ZhHk => ("液橋間距", if bridged { "液態融合" } else { "已分離" }),
-        UiLocale::EnUs => ("Bridge Gap", if bridged { "Bridged" } else { "Detached" }),
-    };
-
-    let mut presets = row().gap(4.0).center_y();
-    for val in [8u32, 24, 48, 84] {
-        let active = (gap - val as f32).abs() <= 2.0;
-        let (bg, hover, ink) = if active {
-            (accent, accent.alpha(0.88), Color::WHITE)
-        } else {
-            (fg.alpha(0.08), fg.alpha(0.16), fg)
-        };
-        presets = presets.child(
-            row()
-                .key(format!("gallery-island-gap-{val}")).role("button").label(format!("{title} {val}"))
-                .h(22.0).px(8.0).radius(11.0).center().fill(bg).hover(hover).hit()
-                .on_press(move |g: &mut Gallery| g.island_studio.bridge_gap_dip = val as f32)
-                .child(text(val.to_string()).font(TextStyle::new(10.5, 600.0).features("'tnum' 1")).color(ink)),
-        );
-    }
-
-    row()
-        .key("gallery-island-bridge-controls").w_full().h(28.0).center_y().gap(8.0)
-        .child(text(title).font(TextStyle::new(11.5, 560.0)).color(fg_secondary(stage_dark)))
-        .child(
-            MacSlider::new("gallery-island-bridge-slider", gap).range(0.0..=96.0).step(2.0).width(150.0)
-                .label(title).hide_label().value_text(format!("{gap:.0}"))
-                .on_change(|g: &mut Gallery, v, _| g.island_studio.bridge_gap_dip = v.clamp(0.0, 96.0))
-                .build(theme),
-        )
-        .child(presets)
-        .child(spacer())
-        .child(
-            text(format!("{gap:.0} · {state_lbl}"))
-                .font(TextStyle::new(11.0, 600.0).features("'tnum' 1"))
-                .color(if bridged { accent } else { fg_secondary(stage_dark) }),
-        )
-}
-
-fn render_preview_stage(s: &Gallery, pane_w: f32, theme: &MacTheme) -> El {
-    let is_bridge = s.island_studio.preview_mode == GalleryIslandPreviewMode::LiquidBridge;
-    let is_expanded = s.island_studio.preview_mode == GalleryIslandPreviewMode::Expanded;
-    let is_notch = IslandShapeStyle::from_pref(s.island_studio.settings.shape_style).is_edge_notch();
-    let stage_h = if is_expanded { 306.0 } else { 254.0 };
-    let canvas_h = if is_expanded { 232.0 } else if is_bridge { 164.0 } else { 198.0 };
-    let canvas_size = ((pane_w - 64.0).max(300.0), canvas_h);
-    let preview_state = build_preview_island_state(s, canvas_size);
-    let active_page = preview_state.active_page_id();
-    let stage_dark = preview_state.effective_dark();
-    let stage_w = (pane_w - 36.0).max(320.0);
-    let island_el = nano_island_view(&preview_state);
-
-    let live_host = if is_notch {
-        let screen_tint = if stage_dark { Color::BLACK.alpha(0.18) } else { Color::WHITE.alpha(0.22) };
-        let mini_screen = el()
-            .key("gallery-island-notch-frame").size(canvas_size.0, canvas_size.1)
-            .radius(12.0).continuous_corners().clip_rounded(12.0)
-            .fill(screen_tint).border(1.0, popover_card_border(stage_dark))
-            .child(island_el);
-        col().key("gallery-island-live-host").w_full().grow(1.0).min_h(0.0).items_center().inert().child(mini_screen)
-    } else {
-        el().key("gallery-island-live-host").w_full().grow(1.0).min_h(0.0).center().inert().child(island_el)
-    };
-
-    let mut stage = col()
-        .key("gallery-island-stage").w_full().h(stage_h).px(14.0).py(10.0).gap(6.0)
-        .radius(16.0).continuous_corners().clip_rounded(16.0)
-        .border(1.0, popover_card_border(stage_dark))
-        .child(gallery_misty_backdrop(stage_w, stage_h, stage_dark, s.reduced, 1))
-        .child(render_stage_header(s, stage_dark, theme))
-        .child(live_host);
-    if is_expanded {
-        stage = stage.child(render_expanded_page_bar(s, &active_page, stage_dark, theme));
-    } else if is_bridge {
-        stage = stage.child(render_bridge_gap_controls(s, stage_dark, theme));
-    }
-    stage
-}
-
-/// Renders either the categorized NanoIsland visual card library or the full-width WYSIWYG
-/// preview stage + appearance settings controls inside Gallery.
+/// Renders the categorized NanoIsland visual component library workspace inside Gallery.
+/// Appearance and behavior settings live in the main Settings window (`PAGE_ISLAND_GENERAL`).
 pub(super) fn render_gallery_island_pane(s: &Gallery, pane_w: f32, body_h: f32, theme: &MacTheme) -> El {
-    if !s.island_studio.show_settings_panel {
-        return render_island_catalog_workspace(s, pane_w, body_h, theme);
-    }
-    let header_bar = row()
-        .key("gallery-island-settings-topbar")
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text(loc(
-                s.locale,
-                "灵动岛外观与行为设置",
-                "靈動島外觀與行為設定",
-                "NanoIsland Appearance & Behavior",
-            ))
-            .font(TextStyle::new(14.0, 640.0))
-            .color(fg_primary(s.dark)),
-        )
-        .child(spacer())
-        .child(render_island_view_switch(s, theme));
-
-    col()
-        .key("gallery-island-pane")
-        .w(pane_w)
-        .h(body_h)
-        .min_h(0.0)
-        .px(18.0)
-        .py(14.0)
-        .gap(12.0)
-        .child(header_bar)
-        .child(render_preview_stage(s, pane_w, theme))
-        .child(render_island_controls_scroll(s, theme))
+    render_island_catalog_workspace(s, pane_w, body_h, theme)
 }

@@ -220,6 +220,15 @@ impl LiquidBridgeSpec {
         self
     }
 
+    /// Overrides the straight sRGB surface fill and specular rim RGBA colors (used for custom
+    /// NanoIsland skins such as `CreamWarm` and album-tinted `FloatingCloud`).
+    #[inline]
+    pub const fn with_palette(mut self, fill_rgba: [f32; 4], rim_rgba: [f32; 4]) -> Self {
+        self.fill_rgba = fill_rgba;
+        self.rim_rgba = rim_rgba;
+        self
+    }
+
     /// Whether this bridge samples the live backdrop texture (`false` for Reduce Transparency and
     /// Obsidian OLED modes).
     #[inline]
@@ -331,10 +340,24 @@ impl LiquidBridgeSpec {
 /// cubic smoothstep to `22.0` pt as `gap_dip -> 0.0`.
 #[inline]
 pub fn smooth_k_for_gap_dip(gap_dip: f32, reduce_motion: bool) -> f32 {
-    if reduce_motion || !gap_dip.is_finite() || gap_dip >= 64.0 {
+    smooth_k_for_gap_dip_with_max(gap_dip, 64.0, reduce_motion)
+}
+
+/// Computes the Smooth-Min blend radius (`smooth_k_pt`) using an explicit `max_gap_dip` cutoff
+/// (for example `80.0` DIP to stay connected across the 64/80 DIP hysteresis release band).
+#[inline]
+pub fn smooth_k_for_gap_dip_with_max(
+    gap_dip: f32,
+    max_gap_dip: f32,
+    reduce_motion: bool,
+) -> f32 {
+    if reduce_motion || !gap_dip.is_finite() || !max_gap_dip.is_finite() || max_gap_dip <= 0.0 {
         return 0.0;
     }
-    let t = ((64.0 - gap_dip) / 64.0).clamp(0.0, 1.0);
+    if gap_dip >= max_gap_dip {
+        return 0.0;
+    }
+    let t = ((max_gap_dip - gap_dip) / max_gap_dip).clamp(0.0, 1.0);
     let smooth = t * t * (3.0 - 2.0 * t);
     smooth * 22.0
 }

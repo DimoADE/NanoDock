@@ -214,14 +214,26 @@ impl WirelessMonitor {
         if !self.config.enabled {
             return Vec::new();
         }
-        let mut raw = discover_win32_bluetooth_devices();
-        let existing_ids: HashSet<String> = raw.iter().map(|d| d.device_id.clone()).collect();
+        let raw = discover_win32_bluetooth_devices();
+        self.reconcile_discovered_bluetooth(raw)
+    }
+
+    /// Reconciles pre-discovered Bluetooth devices alongside registered external devices
+    /// (e.g. 2.4GHz USB receivers) without invoking any blocking Win32 Bluetooth APIs.
+    pub fn reconcile_discovered_bluetooth(
+        &mut self,
+        mut raw_bt: Vec<RawWirelessDevice>,
+    ) -> Vec<IslandAlertBanner> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let existing_ids: HashSet<String> = raw_bt.iter().map(|d| d.device_id.clone()).collect();
         for ext in self.external_devices.values() {
             if !existing_ids.contains(&ext.device_id) {
-                raw.push(ext.clone());
+                raw_bt.push(ext.clone());
             }
         }
-        self.reconcile_devices(&raw)
+        self.reconcile_devices(&raw_bt)
     }
 
     /// Deterministically reconciles a list of raw devices against compatibility rules, pin

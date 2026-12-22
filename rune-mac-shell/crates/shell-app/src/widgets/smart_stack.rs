@@ -296,6 +296,23 @@ impl DesktopWidgetsController {
             acc.health = health.clone();
         }
 
+        if self.island_plugins.mounted_instances.contains_key(&instance_id) {
+            let changed = match tree {
+                Some(next_tree) => {
+                    if self.island_plugins.trees.get(&instance_id) != Some(next_tree) {
+                        self.island_plugins.trees.insert(instance_id, next_tree.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => self.island_plugins.trees.remove(&instance_id).is_some(),
+            };
+            if changed {
+                self.island_plugins.dirty = true;
+            }
+        }
+
         for rotated_card_id in self.evaluate_smart_stack_auto_rotations(&candidate_cards) {
             if !visual_dirty_cards.contains(&rotated_card_id) {
                 visual_dirty_cards.push(rotated_card_id);

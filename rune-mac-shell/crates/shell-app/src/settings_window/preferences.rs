@@ -843,6 +843,10 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
                 &mut cfg.preferences.app_manager,
                 other,
                 v,
+            ) && !super::settings_pages::island_pages::apply_island_set_value(
+                &mut cfg.preferences.island,
+                other,
+                v,
             ) {
                 set_files_value(&mut cfg.preferences.files, other, v);
                 set_monitor_value(&mut cfg.preferences.nano_monitor, other, v);
@@ -949,6 +953,7 @@ pub(super) fn current_component_selection(cfg: &ShellSettings) -> OnboardingSele
     OnboardingSelection {
         nanodock_taskbar: p.hide_taskbar,
         nanocenter_start_menu: p.intercept_win_start_menu,
+        nanoisland: p.island.enabled,
         nanosearch: p.search.enabled,
         nanofiles: p.files.enabled,
         nanomonitor: p.nano_monitor.enabled,
@@ -962,6 +967,7 @@ fn apply_component_selection_to_settings(cfg: &mut ShellSettings, sel: Onboardin
     cfg.preferences.onboarding_completed = true;
     cfg.preferences.hide_taskbar = sel.nanodock_taskbar;
     cfg.preferences.intercept_win_start_menu = sel.nanocenter_start_menu;
+    cfg.preferences.island.enabled = sel.nanoisland;
     cfg.preferences.search.enabled = sel.nanosearch;
     cfg.preferences.files.enabled = sel.nanofiles;
     cfg.preferences.files.intercept_dock_finder = sel.nanofiles;
@@ -991,10 +997,12 @@ mod component_selection_tests {
         assert!(cfg.preferences.files.intercept_win_e);
 
         let mut off = OnboardingSelection::all_enabled();
+        off.nanoisland = false;
         off.nanofiles = false;
         off.nanosearch = false;
         off.nanocenter_start_menu = false;
         apply_component_selection_to_settings(&mut cfg, off);
+        assert!(!cfg.preferences.island.enabled);
         assert!(!cfg.preferences.files.enabled);
         assert!(!cfg.preferences.files.intercept_dock_finder);
         assert!(!cfg.preferences.files.intercept_radial_explorer);

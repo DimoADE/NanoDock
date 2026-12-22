@@ -1,5 +1,6 @@
 //! Comprehensive unit tests for `shell-island-mail`.
 
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
@@ -17,7 +18,9 @@ use crate::otp::{OtpAutoHidePolicy, OtpPrivacyManager, display_otp_code, extract
 use crate::parser::{
     decode_rfc2047, parse_ics_invites, parse_rfc822_message, sanitize_html_to_paragraphs,
 };
-use crate::service::{MAX_CACHED_MESSAGES, MailService};
+use crate::service::{
+    DEFAULT_ACCOUNTS_FILE_NAME, MAX_CACHED_MESSAGES, MailService, default_accounts_storage_path,
+};
 use crate::vault::{MemoryVault, SecretVault, VAULT_TARGET_PREFIX, credential_target_name};
 
 struct MockImapStream {
@@ -452,7 +455,7 @@ fn service_trash_restore_mark_all_read_alerts_and_cache_limit() {
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].kind, IslandAlertKind::OtpVerification);
     assert!(alerts[0].kind.pierces_avoidance());
-    assert_eq!(alerts[0].action_payload.as_deref(), Some("918273"));
+    assert_eq!(alerts[0].action_payload.as_deref(), Some("copy_otp:918273"));
 
     // Trash & restore locally without server sync.
     assert!(svc.handle_action(&IslandAction::Mail(MailAction::MoveToTrash(
@@ -495,4 +498,128 @@ fn service_trash_restore_mark_all_read_alerts_and_cache_limit() {
         svc.ingest_raw_message("qq1", "QQ 邮箱", uid, true, msg.as_bytes());
     }
     assert_eq!(svc.snapshot().messages.len(), MAX_CACHED_MESSAGES);
+}
+
+#[test]
+fn alert_action_payloads_and_open_mail_trigger_action() {
+    let svc = MailService::with_vault(Arc::new(MemoryVault::new()));
+    svc.set_otp_only_notify(false);
+
+    let regular_mail = b"From: Alice <alice@example.com>\r\nSubject: Sprint Review\r\nDate: Mon, 20 Apr 2026 08:30:00 +0000\r\n\r\nPlease review the roadmap.\r\n";
+    svc.ingest_raw_message("acc1", "工作邮箱", 11, true, regular_mail);
+
+    let otp_mail = b"From: GitHub <noreply@github.com>\r\nSubject: Sign-in code\r\nDate: Mon, 20 Apr 2026 09:00:00 +0000\r\n\r\nYour verification code is 654321\r\n";
+    svc.ingest_raw_message("acc1", "工作邮箱", 12, true, otp_mail);
+
+    let alerts = svc.take_alerts();
+    assert_eq!(alerts.len(), 2);
+    // Highest priority first: OTP then regular mail.
+    assert_eq!(alerts[0].kind, IslandAlertKind::OtpVerification);
+    assert_eq!(alerts[0].action_payload.as_deref(), Some("copy_otp:654321"));
+    assert_eq!(alerts[1].kind, IslandAlertKind::Info);
+    assert_eq!(alerts[1].action_payload.as_deref(), Some("open_mail:acc1:11"));
+
+    // TriggerAlertAction with "open_mail:<id>" opens that message and marks it read.
+    assert!(svc.snapshot().selected_detail.is_none());
+    assert_eq!(svc.snapshot().unread_count, 2);
+    assert!(svc.handle_action(&IslandAction::TriggerAlertAction {
+        alert_id: alerts[1].id.clone(),
+        payload: "open_mail:acc1:11".to_owned(),
+    }));
+    let snap = svc.snapshot();
+    assert_eq!(
+        snap.selected_detail.as_ref().map(|d| d.mail_id.as_str()),
+        Some("acc1:11")
+    );
+    assert_eq!(snap.unread_count, 1);
+
+    // Non-mail or empty alert payloads are ignored.
+    assert!(!svc.handle_action(&IslandAction::TriggerAlertAction {
+        alert_id: "otp:acc1:12".to_owned(),
+        payload: "copy_otp:654321".to_owned(),
+    }));
+    assert!(!svc.handle_action(&IslandAction::TriggerAlertAction {
+        alert_id: "bad".to_owned(),
+        payload: "open_mail:   ".to_owned(),
+    }));
+}
+
+#[test]
+fn mail_accounts_persistence_roundtrip_and_default_path() {
+    let default_path = default_accounts_storage_path();
+    assert_eq!(
+        default_path.file_name().and_then(|n| n.to_str()),
+        Some(DEFAULT_ACCOUNTS_FILE_NAME)
+    );
+    assert_eq!(
+        default_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("rune-mac-shell")
+    );
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "nanoisland_mail_accounts_test_{}.json",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_path);
+
+    let accounts = vec![
+        MailAccountConfig {
+            account_id: "qq-main".to_owned(),
+            label: "QQ \"主力\" 邮箱".to_owned(),
+            provider: MailProviderKind::Qq,
+            email: "123456@qq.com".to_owned(),
+            imap_host: "imap.qq.com".to_owned(),
+            imap_port: 993,
+            username: "123456@qq.com".to_owned(),
+            use_windows_proxy: false,
+            enabled: true,
+        },
+        MailAccountConfig {
+            account_id: "gmail-work".to_owned(),
+            label: "Gmail\\Work".to_owned(),
+            provider: MailProviderKind::Gmail,
+            email: "dev@gmail.com".to_owned(),
+            imap_host: "imap.gmail.com".to_owned(),
+            imap_port: 993,
+            username: "dev@gmail.com".to_owned(),
+            use_windows_proxy: true,
+            enabled: false,
+        },
+        MailAccountConfig {
+            account_id: "icloud-1".to_owned(),
+            label: "iCloud".to_owned(),
+            provider: MailProviderKind::ICloud,
+            email: "me@icloud.com".to_owned(),
+            imap_host: "imap.mail.me.com".to_owned(),
+            imap_port: 993,
+            username: "me@icloud.com".to_owned(),
+            use_windows_proxy: false,
+            enabled: true,
+        },
+    ];
+
+    let vault = Arc::new(MemoryVault::new());
+    let svc = MailService::with_vault_and_storage(vault, Some(tmp_path.clone()));
+    svc.set_account_secret("qq-main", "123456@qq.com", "super-secret-imap-auth-code")
+        .expect("store secret in vault");
+    svc.set_accounts(accounts.clone());
+
+    let raw_json = fs::read_to_string(&tmp_path).expect("persisted mail accounts json");
+    assert!(!raw_json.contains("super-secret-imap-auth-code"));
+    assert!(raw_json.contains("qq-main"));
+    assert!(raw_json.contains("gmail-work"));
+
+    // Reload via production `new_with_storage` constructor.
+    let reloaded = MailService::new_with_storage(tmp_path.clone());
+    assert_eq!(reloaded.accounts(), accounts);
+
+    // Clearing accounts persists an empty list cleanly.
+    reloaded.set_accounts(Vec::new());
+    let reloaded_empty = MailService::new_with_storage(tmp_path.clone());
+    assert!(reloaded_empty.accounts().is_empty());
+
+    let _ = fs::remove_file(&tmp_path);
 }

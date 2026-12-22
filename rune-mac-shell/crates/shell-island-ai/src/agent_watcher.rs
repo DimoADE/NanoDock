@@ -241,6 +241,15 @@ pub fn enumerate_top_level_windows() -> Vec<ObservedWindow> {
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return BOOL(1);
         }
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        // Skip own-process windows so background `GetWindowTextLengthW`/`GetWindowTextW` never
+        // block on synchronous `WM_GETTEXT` to our UI thread.
+        if pid == std::process::id() {
+            return BOOL(1);
+        }
         let title_len = unsafe { GetWindowTextLengthW(hwnd) };
         if title_len <= 0 {
             return BOOL(1);
@@ -256,10 +265,6 @@ pub fn enumerate_top_level_windows() -> Vec<ObservedWindow> {
         let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) }.max(0) as usize;
         let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
 
-        let mut pid = 0u32;
-        unsafe {
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
         out.push(ObservedWindow {
             hwnd: hwnd.0 as isize,
             title,
@@ -431,6 +436,11 @@ impl AiAgentWatcher {
             dismissed_completed: HashSet::new(),
             pending_alerts: Vec::new(),
         }
+    }
+
+    /// Returns the configured read-only status hint directories.
+    pub fn hint_dirs(&self) -> &[PathBuf] {
+        &self.hint_dirs
     }
 
     /// Polls live Win32 top-level windows and read-only hint directories, returning new alerts.

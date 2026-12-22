@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 use windows::core::BOOL;
 use windows_registry::{CURRENT_USER, Key};
@@ -348,6 +348,15 @@ fn detect_live_screen_share() -> Option<String> {
 
 unsafe extern "system" fn enum_screen_share_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return TRUE;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    // Skip own-process windows so background `GetWindowTextW` never sends synchronous `WM_GETTEXT`
+    // to our own UI thread.
+    if pid == std::process::id() {
         return TRUE;
     }
     let mut title_buf = [0u16; 192];

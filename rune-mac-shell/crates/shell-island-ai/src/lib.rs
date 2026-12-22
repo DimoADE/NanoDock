@@ -28,7 +28,7 @@ pub use providers::{
     RelayDialect, RelayUrlPolicy, WorkBuddyAdapter, detect_relay_dialect, extract_json_f64,
     extract_json_path, is_blocked_ip, parse_relay_response, validate_relay_url,
 };
-pub use service::AiHubService;
+pub use service::{AiHubService, DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path};
 
 #[cfg(test)]
 mod tests;

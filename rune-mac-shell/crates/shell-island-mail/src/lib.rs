@@ -12,6 +12,7 @@
 //!   Outlook/M365 OAuth rejection.
 //! - [`service`]: [`MailService`] implementing [`shell_island_core::IslandServiceProvider`].
 
+mod accounts_store;
 mod html_sanitize;
 mod ics;
 mod imap_transport;
@@ -36,7 +37,9 @@ pub use parser::{
     IcsInvite, ParsedMail, SanitizedHtml, decode_rfc2047, format_received_text, parse_ics_invites,
     parse_rfc822_message, sanitize_html_to_paragraphs,
 };
-pub use service::{MAX_CACHED_MESSAGES, MailService};
+pub use service::{
+    DEFAULT_ACCOUNTS_FILE_NAME, MAX_CACHED_MESSAGES, MailService, default_accounts_storage_path,
+};
 pub use vault::{
     MemoryVault, SecretVault, VAULT_TARGET_PREFIX, VaultError, WindowsCredentialVault,
     credential_target_name,

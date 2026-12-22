@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
 use shell_island_core::{
     IslandAction, ListeningPortEntry, NetworkProxySummary, SenseAction, SysPerfSnapshot,
     TopProcessEntry,
@@ -14,6 +14,7 @@ use shell_island_core::{
 
 use crate::colors::IslandPalette;
 use crate::i18n::UiLocale;
+use crate::island::copy::loc4;
 use crate::island::state::{NanoIslandState, format_network_rate};
 
 const MAX_VISIBLE_PROCS: usize = 3;
@@ -26,11 +27,6 @@ struct MetricCardSpec {
     percent: f32,
     detail: String,
     accent: Color,
-}
-
-#[inline]
-fn is_en(locale: UiLocale) -> bool {
-    matches!(locale, UiLocale::EnUs)
 }
 
 #[inline]
@@ -110,17 +106,41 @@ fn render_subtab_chip(
         .child(indicator)
 }
 
-fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
+fn render_header(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let tab = s.hub.perf.active_subtab;
-    let monitor_label = if en { "Open NanoMonitor" } else { "打开 NanoMonitor" };
+    let monitor_label = loc4(
+        locale,
+        "打开 NanoMonitor",
+        "開啟 NanoMonitor",
+        "開啟 NanoMonitor",
+        "Open NanoMonitor",
+    );
     row()
         .key("island-perf-header")
         .w_full()
         .gap(4.0)
         .center_y()
-        .child(render_subtab_chip("island-perf-tab-overview", if en { "Overview" } else { "总览" }, 0, tab == 0, palette))
-        .child(render_subtab_chip("island-perf-tab-procs", if en { "Procs/Ports" } else { "进程/端口" }, 1, tab == 1, palette))
-        .child(render_subtab_chip("island-perf-tab-net", if en { "Net/Proxy" } else { "网络/代理" }, 2, tab == 2, palette))
+        .child(render_subtab_chip(
+            "island-perf-tab-overview",
+            loc4(locale, "总览", "總覽", "總覽", "Overview"),
+            0,
+            tab == 0,
+            palette,
+        ))
+        .child(render_subtab_chip(
+            "island-perf-tab-procs",
+            loc4(locale, "进程/端口", "處理程序/連接埠", "進程/連接埠", "Procs/Ports"),
+            1,
+            tab == 1,
+            palette,
+        ))
+        .child(render_subtab_chip(
+            "island-perf-tab-net",
+            loc4(locale, "网络/代理", "網路/代理", "網絡/代理", "Net/Proxy"),
+            2,
+            tab == 2,
+            palette,
+        ))
         .child(spacer())
         .child(
             row()
@@ -191,7 +211,7 @@ fn render_metric_cell(spec: MetricCardSpec, palette: &IslandPalette) -> El {
         )
 }
 
-fn render_overview_net_strip(perf: &SysPerfSnapshot, palette: &IslandPalette, en: bool) -> El {
+fn render_overview_net_strip(perf: &SysPerfSnapshot, palette: &IslandPalette, locale: UiLocale) -> El {
     let mut strip = row()
         .key("island-perf-net-strip")
         .w_full()
@@ -200,10 +220,18 @@ fn render_overview_net_strip(perf: &SysPerfSnapshot, palette: &IslandPalette, en
         .gap(7.0)
         .center_y()
         .child(icon(&MacIcon::SPEED_ARROW_UP_DOWN, 11.5).color(palette.accent_network_down))
-        .child(text(if en { "DN" } else { "下行" }).font(TextStyle::new(10.5, 520.0)).color(palette.text_muted))
+        .child(
+            text(loc4(locale, "下行", "下載", "下載", "DN"))
+                .font(TextStyle::new(10.5, 520.0))
+                .color(palette.text_muted),
+        )
         .child(text(format_network_rate(perf.down_kbps)).font(TextStyle::new(11.0, 640.0).features("'tnum' 1")).color(palette.accent_network_down))
         .child(el().size(0.75, 10.0).fill(palette.divider))
-        .child(text(if en { "UP" } else { "上行" }).font(TextStyle::new(10.5, 520.0)).color(palette.text_muted))
+        .child(
+            text(loc4(locale, "上行", "上傳", "上載", "UP"))
+                .font(TextStyle::new(10.5, 520.0))
+                .color(palette.text_muted),
+        )
         .child(text(format_network_rate(perf.up_kbps)).font(TextStyle::new(11.0, 640.0).features("'tnum' 1")).color(palette.accent_network_up))
         .child(spacer());
 
@@ -223,11 +251,48 @@ fn non_empty_or(raw: &str, fallback: &str) -> String {
     if raw.trim().is_empty() { fallback.to_owned() } else { raw.to_owned() }
 }
 
-fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, en: bool) -> El {
-    let cpu = render_metric_cell(MetricCardSpec { key: "island-perf-cpu", glyph: &MacIcon::CPU_CHIP, title: "CPU", percent: perf.cpu_percent, detail: if en { "Processor load" } else { "处理器实时负载" }.to_owned(), accent: palette.accent_hud }, palette);
-    let gpu = render_metric_cell(MetricCardSpec { key: "island-perf-gpu", glyph: &MacIcon::GPU_CARD, title: "GPU", percent: perf.gpu_percent, detail: non_empty_or(&perf.gpu_vram_text, if en { "VRAM ready" } else { "显存就绪" }), accent: palette.accent_daily }, palette);
-    let mem = render_metric_cell(MetricCardSpec { key: "island-perf-mem", glyph: &MacIcon::MEMORY_CHIP, title: if en { "Memory" } else { "内存" }, percent: perf.memory_percent, detail: non_empty_or(&perf.memory_text, if en { "System RAM" } else { "物理内存" }), accent: palette.accent_health }, palette);
-    let disk = render_metric_cell(MetricCardSpec { key: "island-perf-disk", glyph: &MacIcon::INTERNAL_DRIVE, title: if en { "Disk" } else { "磁盘" }, percent: perf.disk_percent, detail: non_empty_or(&perf.disk_io_text, if en { "I/O idle" } else { "读写空闲" }), accent: palette.accent_timer }, palette);
+fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, locale: UiLocale) -> El {
+    let cpu = render_metric_cell(MetricCardSpec {
+        key: "island-perf-cpu",
+        glyph: &MacIcon::CPU_CHIP,
+        title: "CPU",
+        percent: perf.cpu_percent,
+        detail: loc4(locale, "处理器实时负载", "處理器即時負載", "處理器即時負載", "Processor load").to_owned(),
+        accent: palette.accent_hud,
+    }, palette);
+    let gpu = render_metric_cell(MetricCardSpec {
+        key: "island-perf-gpu",
+        glyph: &MacIcon::GPU_CARD,
+        title: "GPU",
+        percent: perf.gpu_percent,
+        detail: non_empty_or(
+            &perf.gpu_vram_text,
+            loc4(locale, "显存就绪", "顯示記憶體就緒", "顯存就緒", "VRAM ready"),
+        ),
+        accent: palette.accent_daily,
+    }, palette);
+    let mem = render_metric_cell(MetricCardSpec {
+        key: "island-perf-mem",
+        glyph: &MacIcon::MEMORY_CHIP,
+        title: loc4(locale, "内存", "記憶體", "記憶體", "Memory"),
+        percent: perf.memory_percent,
+        detail: non_empty_or(
+            &perf.memory_text,
+            loc4(locale, "物理内存", "實體記憶體", "實體記憶體", "System RAM"),
+        ),
+        accent: palette.accent_health,
+    }, palette);
+    let disk = render_metric_cell(MetricCardSpec {
+        key: "island-perf-disk",
+        glyph: &MacIcon::INTERNAL_DRIVE,
+        title: loc4(locale, "磁盘", "磁碟", "磁碟", "Disk"),
+        percent: perf.disk_percent,
+        detail: non_empty_or(
+            &perf.disk_io_text,
+            loc4(locale, "读写空闲", "讀寫閒置", "讀寫空閒", "I/O idle"),
+        ),
+        accent: palette.accent_timer,
+    }, palette);
 
     col()
         .key("island-perf-overview")
@@ -237,7 +302,7 @@ fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, en: bool
         .child(row().w_full().grow(1.0).gap(14.0).child(cpu).child(gpu))
         .child(row().w_full().grow(1.0).gap(14.0).child(mem).child(disk))
         .child(render_divider(palette))
-        .child(render_overview_net_strip(perf, palette, en))
+        .child(render_overview_net_strip(perf, palette, locale))
 }
 
 fn render_process_row(proc_entry: &TopProcessEntry, idx: usize, palette: &IslandPalette) -> El {
@@ -278,12 +343,12 @@ fn render_port_row(
     entry: &ListeningPortEntry,
     idx: usize,
     palette: &IslandPalette,
-    en: bool,
+    locale: UiLocale,
 ) -> El {
     let pid = entry.pid;
     let port = entry.port;
     let proto = if entry.protocol.trim().is_empty() { "TCP" } else { entry.protocol.trim() };
-    let release_text = if en { "Free" } else { "释放" };
+    let release_text = loc4(locale, "释放", "釋放", "釋放", "Free");
 
     row()
         .key(format!("island-perf-port-{idx}"))
@@ -328,7 +393,7 @@ fn render_port_row(
         )
 }
 
-fn render_procs_pane(procs: &[TopProcessEntry], palette: &IslandPalette, en: bool) -> El {
+fn render_procs_pane(procs: &[TopProcessEntry], palette: &IslandPalette, locale: UiLocale) -> El {
     let mut pane = col()
         .key("island-perf-procs-pane")
         .grow(1.0)
@@ -345,15 +410,21 @@ fn render_procs_pane(procs: &[TopProcessEntry], palette: &IslandPalette, en: boo
                 .center_y()
                 .child(icon(&MacIcon::CPU_CHIP, 11.5).color(palette.accent_hud))
                 .child(
-                    text(if en { "Top Processes" } else { "Top 3 进程" })
-                        .font(TextStyle::new(11.0, 620.0))
-                        .color(palette.text_secondary),
+                    text(loc4(
+                        locale,
+                        "Top 3 进程",
+                        "Top 3 處理程序",
+                        "Top 3 進程",
+                        "Top Processes",
+                    ))
+                    .font(TextStyle::new(11.0, 620.0))
+                    .color(palette.text_secondary),
                 ),
         );
 
     if procs.is_empty() {
         pane = pane.child(el().w_full().grow(1.0).center().child(
-            text(if en { "All quiet" } else { "暂无高载进程" })
+            text(loc4(locale, "暂无高载进程", "尚無高負載程序", "暫無高負載進程", "All quiet"))
                 .font(TextStyle::new(10.5, 480.0))
                 .color(palette.text_muted),
         ));
@@ -365,7 +436,11 @@ fn render_procs_pane(procs: &[TopProcessEntry], palette: &IslandPalette, en: boo
     pane
 }
 
-fn render_ports_pane(ports: &[ListeningPortEntry], palette: &IslandPalette, en: bool) -> El {
+fn render_ports_pane(
+    ports: &[ListeningPortEntry],
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
     let mut pane = col()
         .key("island-perf-ports-pane")
         .grow(1.0)
@@ -382,38 +457,49 @@ fn render_ports_pane(ports: &[ListeningPortEntry], palette: &IslandPalette, en: 
                 .center_y()
                 .child(icon(&MacIcon::PORT_PLUG, 11.5).color(palette.accent_warning))
                 .child(
-                    text(if en { "Dev Ports" } else { "开发监听端口" })
-                        .font(TextStyle::new(11.0, 620.0))
-                        .color(palette.text_secondary),
+                    text(loc4(
+                        locale,
+                        "开发监听端口",
+                        "開發監聽埠",
+                        "開發監聽埠",
+                        "Dev Ports",
+                    ))
+                    .font(TextStyle::new(11.0, 620.0))
+                    .color(palette.text_secondary),
                 ),
         );
 
     if ports.is_empty() {
         pane = pane.child(el().w_full().grow(1.0).center().child(
-            text(if en { "No dev ports" } else { "暂无监听端口" })
+            text(loc4(locale, "暂无监听端口", "尚無監聽埠", "暫無監聽埠", "No dev ports"))
                 .font(TextStyle::new(10.5, 480.0))
                 .color(palette.text_muted),
         ));
     } else {
         for (idx, port) in ports.iter().take(MAX_VISIBLE_PORTS).enumerate() {
-            pane = pane.child(render_port_row(port, idx, palette, en));
+            pane = pane.child(render_port_row(port, idx, palette, locale));
         }
     }
     pane
 }
 
-fn render_proxy_row(proxy: &NetworkProxySummary, palette: &IslandPalette, en: bool) -> El {
+fn render_proxy_row(
+    proxy: &NetworkProxySummary,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
     let badge_color =
         if proxy.tun_active { palette.accent_network_down } else { palette.text_muted };
     let status_label = if proxy.tun_active {
-        if en { "TUN Active" } else { "TUN 已启用" }
-    } else if en {
-        "Direct"
+        loc4(locale, "TUN 已启用", "TUN 已啟用", "TUN 已啟用", "TUN Active")
     } else {
-        "直连模式"
+        loc4(locale, "直连模式", "直連模式", "直連模式", "Direct")
     };
     let region = match (proxy.proxy_label.trim(), proxy.exit_region.trim()) {
-        ("", "") => if en { "Local Network" } else { "本地网络出口" }.to_owned(),
+        ("", "") => {
+            loc4(locale, "本地网络出口", "本機網路出口", "本地網絡出口", "Local Network")
+                .to_owned()
+        }
         (lbl, "") => lbl.to_owned(),
         ("", reg) => reg.to_owned(),
         (lbl, reg) => format!("{lbl} · {reg}"),
@@ -474,17 +560,21 @@ fn render_speed_cell(
         )
 }
 
-fn render_network_proxy_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, en: bool) -> El {
+fn render_network_proxy_tab(
+    perf: &SysPerfSnapshot,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
     let down = render_speed_cell(
         "island-perf-net-down",
-        if en { "Download" } else { "实时下行" },
+        loc4(locale, "实时下行", "即時下載", "即時下載", "Download"),
         perf.down_kbps,
         palette.accent_network_down,
         palette,
     );
     let up = render_speed_cell(
         "island-perf-net-up",
-        if en { "Upload" } else { "实时上行" },
+        loc4(locale, "实时上行", "即時上傳", "即時上載", "Upload"),
         perf.up_kbps,
         palette.accent_network_up,
         palette,
@@ -506,31 +596,39 @@ fn render_network_proxy_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, en:
                 .child(up),
         )
         .child(render_divider(palette))
-        .child(render_proxy_row(&perf.proxy, palette, en))
+        .child(render_proxy_row(&perf.proxy, palette, locale))
 }
 
 /// Renders the NanoIsland v2 System Performance, Processes/Dev-Ports & Network/Proxy page.
 pub fn render_sys_perf_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
-    let en = is_en(s.locale);
+    let locale = s.locale;
     let body = match s.hub.perf.active_subtab {
         1 => row()
             .key("island-perf-proc-port-tab")
             .w_full()
             .grow(1.0)
             .gap(10.0)
-            .child(render_procs_pane(&s.hub.perf.top_processes, palette, en))
+            .child(render_procs_pane(&s.hub.perf.top_processes, palette, locale))
             .child(el().w(0.75).h_full().fill(palette.divider))
-            .child(render_ports_pane(&s.hub.perf.dev_ports, palette, en)),
-        2 => render_network_proxy_tab(&s.hub.perf, palette, en),
-        _ => render_overview_tab(&s.hub.perf, palette, en),
+            .child(render_ports_pane(&s.hub.perf.dev_ports, palette, locale)),
+        2 => render_network_proxy_tab(&s.hub.perf, palette, locale),
+        _ => render_overview_tab(&s.hub.perf, palette, locale),
     };
+    let scroll_body = col()
+        .key(format!("island-perf-scroll-{}", s.hub.perf.active_subtab))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(body);
 
     col()
         .key("island-page-sys-perf")
         .w_full()
         .h_full()
         .grow(1.0)
-        .gap(7.0)
-        .child(render_header(s, palette, en))
-        .child(body)
+        .min_h(0.0)
+        .gap(6.0)
+        .child(render_header(s, palette, locale))
+        .child(scroll_body)
 }

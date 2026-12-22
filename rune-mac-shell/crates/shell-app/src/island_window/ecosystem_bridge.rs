@@ -15,8 +15,8 @@ use shell_archive::ops::{CancelToken, PauseFlag, ProgressReporter, run_compress}
 use shell_archive::{CompressFormat, CompressLevel, CompressSpec, SplitPreset, TaskKind};
 use shell_capture::{RgbaBuffer, copy_image_to_clipboard, recognize_rgba};
 use shell_island_core::{
-    CalendarEvent, ListeningPortEntry, LiveActivityEntry, LiveActivityKind, NetworkProxySummary,
-    SysPerfSnapshot, TopProcessEntry,
+    AiAgentStatus, CalendarEvent, IslandHubSnapshot, ListeningPortEntry, LiveActivityEntry,
+    LiveActivityKind, MailDetail, NetworkProxySummary, SysPerfSnapshot, TopProcessEntry,
 };
 use shell_island_daily::lunar_short_label;
 use shell_island_shelf::ShelfEcosystemBridge;
@@ -538,4 +538,244 @@ pub(crate) fn unix_to_ymd_hm(unix_secs: i64, offset_secs: i32) -> (i32, u8, u8, 
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
     let year = (y + i64::from(m <= 2)) as i32;
     (year, m, d, hh, mm)
+}
+
+/// Formats a sanitized plain-text view of a [`MailDetail`] for opening in the OS default reader.
+pub(crate) fn format_mail_reader_text(detail: &MailDetail) -> String {
+    let mut out = String::with_capacity(512);
+    let subject = sanitize_plain_text(&detail.subject);
+    let sender = sanitize_plain_text(&detail.sender);
+    let received = sanitize_plain_text(&detail.received_text);
+
+    out.push_str("主题: ");
+    out.push_str(if subject.is_empty() { "(无主题)" } else { &subject });
+    out.push('\n');
+    out.push_str("发件人: ");
+    out.push_str(if sender.is_empty() { "-" } else { &sender });
+    out.push('\n');
+    out.push_str("时间: ");
+    out.push_str(if received.is_empty() { "-" } else { &received });
+    out.push_str("\n----------------------------------------\n\n");
+
+    for para in &detail.paragraphs {
+        let clean = sanitize_plain_text(para);
+        if !clean.is_empty() {
+            out.push_str(&clean);
+            out.push_str("\n\n");
+        }
+    }
+
+    if !detail.links.is_empty() {
+        out.push_str("----------------------------------------\n链接:\n");
+        for (label, url) in &detail.links {
+            let clean_label = sanitize_plain_text(label);
+            let clean_url = sanitize_plain_text(url);
+            if clean_url.is_empty() {
+                continue;
+            }
+            if clean_label.is_empty() {
+                out.push_str(&format!("- {clean_url}\n"));
+            } else {
+                out.push_str(&format!("- {clean_label}: {clean_url}\n"));
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_plain_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|&ch| ch == '\n' || ch == '\t' || !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Formats a live concise summary string for detached NanoIsland v2 built-in modules.
+#[allow(dead_code)]
+pub(crate) fn format_builtin_page_summary(
+    widget_id: &str,
+    snap: &IslandHubSnapshot,
+) -> Option<String> {
+    match widget_id.trim().to_ascii_lowercase().as_str() {
+        "__shelf_clip__" => {
+            let files = snap.shelf.files.len();
+            let clips = snap.shelf.clipboard_items.len();
+            Some(if files == 0 && clips == 0 {
+                "文件暂存与剪贴板就绪".to_owned()
+            } else {
+                format!("{files} 个文件 · {clips} 条剪贴板")
+            })
+        }
+        "__mail__" => Some(if let Some(otp) = &snap.mail.active_otp {
+            let shown = if otp.masked {
+                "••••••"
+            } else {
+                otp.code.as_str()
+            };
+            format!("验证码 {shown} · {} 未读", snap.mail.unread_count)
+        } else if snap.mail.unread_count > 0 {
+            format!("{} 封未读邮件", snap.mail.unread_count)
+        } else if snap.mail.connected_accounts > 0 {
+            format!("{} 个邮箱已连接 · 暂无未读", snap.mail.connected_accounts)
+        } else {
+            "收件箱暂无未读".to_owned()
+        }),
+        "__daily__" => {
+            let open_todos = snap.daily.todos.iter().filter(|t| !t.completed).count();
+            Some(if snap.daily.health.focus_dnd_active {
+                format!("专注中 · {} 日程 · {open_todos} 待办", snap.daily.day_events.len())
+            } else {
+                format!(
+                    "{} 日程 · {open_todos} 待办 · 饮水 {}ml",
+                    snap.daily.day_events.len(),
+                    snap.daily.health.water_drank_ml
+                )
+            })
+        }
+        "__ai__" => {
+            let active_agents = snap
+                .ai
+                .agents
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a.status,
+                        AiAgentStatus::Thinking | AiAgentStatus::NeedsApproval
+                    )
+                })
+                .count();
+            Some(if active_agents > 0 {
+                format!(
+                    "{active_agents} 个智能体运行中 · {} 项配额",
+                    snap.ai.quotas.len()
+                )
+            } else if let Some(first) = snap.ai.quotas.first() {
+                format!("{} {}", first.label, first.primary_text)
+            } else if !snap.ai.agents.is_empty() {
+                format!("{} 个本地智能体", snap.ai.agents.len())
+            } else {
+                "AI 配额与智能体就绪".to_owned()
+            })
+        }
+        "__performance__" => Some(format!(
+            "CPU {:.0}% · 内存 {:.0}% · 端口 {}",
+            snap.perf.cpu_percent,
+            snap.perf.memory_percent,
+            snap.perf.dev_ports.len()
+        )),
+        "__devices__" => {
+            let connected = snap
+                .devices
+                .wireless_devices
+                .iter()
+                .filter(|d| d.connected)
+                .count();
+            let unread_im: u32 = snap.devices.im_unreads.iter().map(|u| u.unread_count).sum();
+            Some(if snap.devices.privacy.any_active() {
+                format!("隐私硬件占用中 · {connected} 台外设 · {unread_im} 条消息")
+            } else {
+                format!("{connected} 台外设 · {unread_im} 条未读消息")
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::island_window::module_hub::IslandModuleHub;
+    use shell_island_core::{IslandAction, MailAction};
+    use shell_win32::NanoIslandPreferences;
+
+    #[test]
+    fn format_mail_reader_text_sanitizes_control_chars_and_includes_links() {
+        let detail = MailDetail {
+            mail_id: "m1".into(),
+            sender: "alice@example.com\0".into(),
+            subject: "周会纪要\r\n".into(),
+            received_text: "2026-12-22 10:00".into(),
+            paragraphs: vec!["第一段\x07内容".into(), "第二段".into()],
+            links: vec![("会议链接".into(), "https://example.com/meet".into())],
+            otp_code: None,
+            has_calendar_invite: false,
+        };
+        let rendered = format_mail_reader_text(&detail);
+        assert!(rendered.contains("主题: 周会纪要"));
+        assert!(rendered.contains("发件人: alice@example.com"));
+        assert!(rendered.contains("第一段内容"));
+        assert!(!rendered.contains('\0'));
+        assert!(!rendered.contains('\x07'));
+        assert!(rendered.contains("- 会议链接: https://example.com/meet"));
+    }
+
+    #[test]
+    fn format_builtin_page_summary_covers_all_six_v2_modules() {
+        let snap = IslandHubSnapshot::default();
+        for id in [
+            "__shelf_clip__",
+            "__mail__",
+            "__daily__",
+            "__ai__",
+            "__performance__",
+            "__devices__",
+        ] {
+            let summary = format_builtin_page_summary(id, &snap);
+            assert!(summary.is_some_and(|s| !s.is_empty()), "missing summary for {id}");
+        }
+        assert!(format_builtin_page_summary("unknown_widget", &snap).is_none());
+    }
+
+    #[test]
+    fn module_hub_alert_routing_and_full_reader_and_piercing_flags_work() {
+        let hub = Arc::new(IslandModuleHub::new(true));
+        let prefs = NanoIslandPreferences {
+            enabled: true,
+            enable_mail: true,
+            ..Default::default()
+        };
+        hub.sync_preferences(&prefs);
+
+        let raw = b"From: bot@example.com\r\nSubject: Login Code\r\n\r\nYour verification code is 654321.\r\n";
+        let summary = hub
+            .mail_service()
+            .ingest_raw_message("acc1", "QQ", 42, true, raw)
+            .expect("ingested mail");
+        let snap = hub.snapshot();
+        assert!(snap.active_alert.is_some());
+        assert!(hub.has_active_compact_alert());
+        assert!(hub.has_piercing_alert());
+
+        let ok_https = hub.dispatch_action(IslandAction::TriggerAlertAction {
+            alert_id: "a-url".into(),
+            payload: "HTTPS://example.com/join".into(),
+        });
+        assert!(ok_https);
+
+        let ok_open_mail = hub.dispatch_action(IslandAction::TriggerAlertAction {
+            alert_id: "a-mail".into(),
+            payload: format!("open_mail:{}", summary.mail_id),
+        });
+        assert!(ok_open_mail);
+        assert_eq!(
+            hub.snapshot().mail.selected_detail.as_ref().map(|d| d.mail_id.as_str()),
+            Some(summary.mail_id.as_str())
+        );
+
+        hub.dispatch_action_for_ui(IslandAction::Mail(MailAction::OpenFullReaderWindow(
+            summary.mail_id.clone(),
+        )));
+        let reader_path = std::env::temp_dir().join("NanoDock_MailReader.txt");
+        let reader_txt = std::fs::read_to_string(&reader_path).expect("reader file created");
+        assert!(reader_txt.contains("Login Code"));
+        assert!(hub.has_active_compact_alert());
+        assert!(!hub.has_piercing_alert());
+        assert!(hub.summary_for_builtin_page("__mail__").is_some());
+
+        hub.shutdown();
+        assert!(!hub.has_active_compact_alert());
+    }
 }

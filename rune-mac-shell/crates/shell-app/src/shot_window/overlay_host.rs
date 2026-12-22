@@ -101,8 +101,12 @@ impl OverlaySessionHost {
                 .into_iter()
                 .map(|(_, hwnd)| hwnd),
         );
+        candidates.extend(self.runtime.all_island_hwnds());
         for hwnd in candidates {
-            if hwnd != 0 && unsafe { IsWindowVisible(HWND(hwnd as *mut _)).as_bool() } {
+            if hwnd != 0
+                && !hidden.contains(&hwnd)
+                && unsafe { IsWindowVisible(HWND(hwnd as *mut _)).as_bool() }
+            {
                 let _ = set_shell_overlay_fullscreen_hidden(hwnd, true, None, None);
                 hidden.push(hwnd);
             }

@@ -17,12 +17,13 @@ use shell_island_core::{
 };
 
 use crate::im_monitor::{ImMonitor, ImMonitorConfig, focus_window};
-use crate::input_hud::InputHudMonitor;
+use crate::im_win32::enumerate_live_im_windows;
+use crate::input_hud::{InputHudMonitor, poll_caps_lock_state, poll_foreground_ime_label};
 use crate::online_lyrics::{OnlineLyricsEngine, ParsedLyrics, TrackQuery};
-use crate::privacy::{PrivacyMonitor, toggle_default_microphone_mute};
+use crate::privacy::{PrivacyMonitor, probe_live_privacy_state, toggle_default_microphone_mute};
 use crate::wireless::{
     DEFAULT_LOW_BATTERY_THRESHOLD, DeviceCompatRule, RawWirelessDevice, WirelessMonitor,
-    WirelessMonitorConfig,
+    WirelessMonitorConfig, discover_win32_bluetooth_devices,
 };
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
@@ -170,20 +171,9 @@ impl SenseState {
         }
     }
 
-    fn poll_enabled_sensors(&mut self, force_wireless: bool) {
-        if self.config.enable_im_monitor {
-            let alerts = self.im.poll_windows();
-            self.push_alerts(alerts);
-        }
-        if self.config.enable_privacy_monitor {
-            let alerts = self.privacy.poll();
-            self.push_alerts(alerts);
-        }
-        if self.config.enable_input_hud {
-            let alerts = self.input_hud.poll();
-            self.push_alerts(alerts);
-        }
-        if self.config.enable_wireless_monitor {
+    fn take_poll_plan(&mut self, force_wireless: bool) -> SensorPollPlan {
+        let any_enabled = self.config.any_polling_enabled();
+        let poll_wireless = if self.config.enable_wireless_monitor {
             let due = force_wireless
                 || self.force_wireless_refresh
                 || self.last_wireless_poll.is_none_or(|t| {
@@ -192,11 +182,29 @@ impl SenseState {
             if due {
                 self.force_wireless_refresh = false;
                 self.last_wireless_poll = Some(Instant::now());
-                let alerts = self.wireless.poll();
-                self.push_alerts(alerts);
             }
+            due
+        } else {
+            false
+        };
+        SensorPollPlan {
+            any_enabled,
+            poll_im: self.config.enable_im_monitor,
+            poll_privacy: self.config.enable_privacy_monitor,
+            poll_input_hud: self.config.enable_input_hud,
+            poll_wireless,
+            interval_ms: self.config.poll_interval_ms.clamp(150, 10_000),
         }
     }
+}
+
+struct SensorPollPlan {
+    any_enabled: bool,
+    poll_im: bool,
+    poll_privacy: bool,
+    poll_input_hud: bool,
+    poll_wireless: bool,
+    interval_ms: u64,
 }
 
 /// Decoupled NanoIsland Sense service aggregating IM, Privacy, Wireless, Input HUD, and Lyrics.
@@ -246,13 +254,10 @@ impl SenseService {
         self.notify_worker();
     }
 
-    /// Executes one polling pass across enabled sensors only (zero OS calls for disabled items).
+    /// Executes one polling pass across enabled sensors only (zero OS calls for disabled items,
+    /// and never holds the internal state mutex during Win32/Registry/Bluetooth calls).
     pub fn poll_once(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.config.any_polling_enabled() {
-            return;
-        }
-        st.poll_enabled_sensors(true);
+        let _ = poll_enabled_sensors_unlocked(&self.state, true);
     }
 
     /// Returns a read-only [`SenseDevicesSnapshot`] ready for `ModuleHub` / `NanoIslandState`.
@@ -436,9 +441,6 @@ impl SenseService {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.config.enable_wireless_monitor {
                         st.force_wireless_refresh = true;
-                        let alerts = st.wireless.poll();
-                        st.last_wireless_poll = Some(Instant::now());
-                        st.push_alerts(alerts);
                     }
                 }
                 self.notify_worker();
@@ -476,25 +478,78 @@ impl SenseService {
     }
 }
 
+fn poll_enabled_sensors_unlocked(
+    state: &Arc<Mutex<SenseState>>,
+    force_wireless: bool,
+) -> (bool, u64) {
+    // Step 1 (short lock): snapshot sensor enable flags & wireless schedule, then release lock.
+    let plan = {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.take_poll_plan(force_wireless)
+    };
+    if !plan.any_enabled {
+        return (false, plan.interval_ms);
+    }
+
+    // Step 2 (UNLOCKED): perform all Win32/Registry/Bluetooth OS probes without holding `state`.
+    let im_samples = plan.poll_im.then(enumerate_live_im_windows);
+    let privacy_sample = plan.poll_privacy.then(probe_live_privacy_state);
+    let input_sample = plan
+        .poll_input_hud
+        .then(|| (poll_caps_lock_state(), poll_foreground_ime_label().1));
+    let wireless_sample = plan.poll_wireless.then(discover_win32_bluetooth_devices);
+
+    // Step 3 (short lock): reconcile collected samples into state and enqueue resulting alerts.
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(samples) = im_samples
+        && st.config.enable_im_monitor
+    {
+        let alerts = st.im.reconcile_windows(&samples);
+        st.push_alerts(alerts);
+    }
+    if let Some(next_privacy) = privacy_sample
+        && st.config.enable_privacy_monitor
+    {
+        let alerts = st.privacy.reconcile(next_privacy);
+        st.push_alerts(alerts);
+    }
+    if let Some((caps_on, ime_label)) = input_sample
+        && st.config.enable_input_hud
+    {
+        let alerts = st.input_hud.reconcile(caps_on, ime_label);
+        st.push_alerts(alerts);
+    }
+    if let Some(raw_bt) = wireless_sample
+        && st.config.enable_wireless_monitor
+    {
+        let alerts = st.wireless.reconcile_discovered_bluetooth(raw_bt);
+        st.push_alerts(alerts);
+    }
+    (
+        st.config.any_polling_enabled(),
+        st.config.poll_interval_ms.clamp(150, 10_000),
+    )
+}
+
 fn sense_worker_loop(
     state: &Arc<Mutex<SenseState>>,
     wake: &Arc<(Mutex<u64>, Condvar)>,
     running: &Arc<AtomicBool>,
 ) {
     while running.load(Ordering::Acquire) {
-        let (any_enabled, interval_ms) = {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let any = st.config.any_polling_enabled();
-            if any {
-                st.poll_enabled_sensors(false);
-            }
-            (any, st.config.poll_interval_ms.clamp(150, 10_000))
-        };
-
         let (lock, cv) = &**wake;
+        let gen_before = *lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (any_enabled, interval_ms) = poll_enabled_sensors_unlocked(state, false);
+
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !running.load(Ordering::Acquire) {
             break;
+        }
+        // If `notify_worker()` ran while we were polling unlocked (e.g. RefreshWireless or config update),
+        // loop immediately instead of waiting for the next timer interval.
+        if *guard != gen_before {
+            continue;
         }
         if any_enabled {
             let _ = cv.wait_timeout(guard, Duration::from_millis(interval_ms));

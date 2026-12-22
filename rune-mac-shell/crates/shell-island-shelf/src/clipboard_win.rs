@@ -15,7 +15,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+};
 
 /// Win32 standard `CF_UNICODETEXT` clipboard format identifier.
 const CF_UNICODETEXT: u32 = 13;
@@ -159,6 +161,13 @@ pub fn read_foreground_app_title() -> String {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
         return String::new();
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == std::process::id() {
+        return "NanoDock".to_owned();
     }
     let mut buf = [0u16; 256];
     // SAFETY: `buf` is a valid writable UTF-16 slice passed to `GetWindowTextW`.

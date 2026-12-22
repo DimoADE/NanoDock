@@ -8,7 +8,9 @@ pub mod copy;
 pub mod detached;
 pub mod expanded;
 mod expanded_media;
+mod geometry;
 pub mod model;
+mod motion;
 pub mod overlays;
 pub mod pages;
 pub mod resident_bar;
@@ -23,8 +25,8 @@ pub use bridge_layer::{
 pub use capsule::{render_compact_capsule, render_hidden_edge_strip, render_vertical_capsule};
 pub use copy::{IslandCopy, island_copy};
 pub use detached::{
-    DetachedDragCallback, DetachedIslandCallbacks, DetachedIslandState, DetachedMergeCallback,
-    DetachedPinCallback, DetachedWidgetActionCallback, detached_island_view,
+    DetachedDragCallback, DetachedDragPhaseCallback, DetachedIslandCallbacks, DetachedIslandState,
+    DetachedMergeCallback, DetachedPinCallback, DetachedWidgetActionCallback, detached_island_view,
     detached_island_window_view,
 };
 pub use expanded::render_expanded_card;
@@ -39,11 +41,13 @@ pub use state::{
     ISLAND_EXPANDED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
     ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
     ISLAND_PAGE_SHELF_CLIP, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
-    ISLAND_WHEEL_FLIP_COOLDOWN_SECS, IslandAlign, IslandBridgeDragState, IslandCallbacks,
-    IslandColorScheme, IslandDetachCallback, IslandDockMode, IslandExpandTrigger,
-    IslandHitRectsCallback, IslandHubActionCallback, IslandHudKind, IslandMediaActivity,
-    IslandNetworkActivity, IslandPhase, IslandPhaseCallback, IslandPluginCard, IslandPointCallback,
-    IslandShapeStyle, IslandSimpleCallback, IslandStepResult, IslandStringCallback,
-    IslandStyleMode, IslandSystemHudActivity, IslandWidgetActionCallback, NanoIslandConfig,
-    NanoIslandState, NanoIslandV2Config, format_media_time, format_network_rate, nano_island_poll,
+    ISLAND_WHEEL_FLIP_COOLDOWN_SECS, IslandAlign, IslandBridgeAutoAnim, IslandBridgeDragState,
+    IslandCallbacks, IslandColorScheme, IslandDetachCallback, IslandDockMode, IslandDragPhase,
+    IslandExpandTrigger, IslandHitRectsCallback, IslandHubActionCallback, IslandHudKind,
+    IslandMainDragCallback, IslandMediaActivity, IslandNetworkActivity, IslandPhase,
+    IslandPhaseCallback, IslandPluginCard, IslandPointCallback, IslandShapeStyle,
+    IslandSimpleCallback, IslandStepResult, IslandStringCallback, IslandStyleMode,
+    IslandSystemHudActivity, IslandWidgetActionCallback, NanoIslandConfig, NanoIslandState,
+    NanoIslandV2Config, format_media_time, format_network_rate, nano_island_poll,
+    rect_edge_gap_dip_f32,
 };

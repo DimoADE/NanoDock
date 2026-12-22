@@ -57,10 +57,7 @@ pub(crate) fn gallery_spec(
                 s.island_studio.settings.shape_style = 1;
                 s.island_studio.settings.style_mode = 1;
                 s.island_studio.settings.color_scheme = 2;
-                s.island_studio.preview_mode =
-                    shell_ui::popover::gallery_island::GalleryIslandPreviewMode::Expanded;
                 s.select_island();
-                s.island_studio.show_settings_panel = true;
             }),
             ("library-island-ai-dark", |s: &mut Gallery| {
                 s.dark = true;

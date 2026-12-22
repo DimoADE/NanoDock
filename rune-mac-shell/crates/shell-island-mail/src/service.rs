@@ -1,5 +1,6 @@
 //! Multi-account IMAP mail & OTP service implementing [`IslandServiceProvider`].
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -10,6 +11,9 @@ use shell_island_core::{
     IslandServiceStatus, MailAccountConfig, MailAction, MailDetail, MailFilterMode, MailSnapshot,
     MailSummary,
 };
+
+pub use crate::accounts_store::{DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path};
+use crate::accounts_store::{load_accounts_from_file, save_accounts_to_file};
 
 use crate::imap_client::ProxyConfig;
 use crate::otp::{OtpAutoHidePolicy, OtpPrivacyManager};
@@ -80,6 +84,7 @@ impl Default for MailServiceState {
 pub struct MailService {
     state: Arc<Mutex<MailServiceState>>,
     vault: Arc<dyn SecretVault>,
+    storage_path: Option<PathBuf>,
     running: Arc<AtomicBool>,
     refresh_requested: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -92,30 +97,65 @@ impl Default for MailService {
 }
 
 impl MailService {
-    /// Creates a production [`MailService`] backed by [`WindowsCredentialVault`].
+    /// Creates an in-memory [`MailService`] backed by [`WindowsCredentialVault`] (ideal for tests).
     pub fn new() -> Self {
         Self::with_vault(Arc::new(WindowsCredentialVault))
     }
 
-    /// Creates a [`MailService`] with an injected [`SecretVault`] (e.g. `MemoryVault` for tests).
+    /// Creates a persistent [`MailService`] backed by [`WindowsCredentialVault`] and storing
+    /// non-secret account metadata under `%APPDATA%\rune-mac-shell\island_mail_accounts.json`.
+    pub fn new_default() -> Self {
+        Self::new_with_storage(default_accounts_storage_path())
+    }
+
+    /// Creates a persistent [`MailService`] storing non-secret account metadata at `path`.
+    /// Loads existing accounts on construction if `path` exists; secrets remain in Windows Vault.
+    pub fn new_with_storage(path: PathBuf) -> Self {
+        Self::with_vault_and_storage(Arc::new(WindowsCredentialVault), Some(path))
+    }
+
+    /// Creates an in-memory [`MailService`] with an injected [`SecretVault`] (e.g. `MemoryVault`).
     pub fn with_vault(vault: Arc<dyn SecretVault>) -> Self {
+        Self::with_vault_and_storage(vault, None)
+    }
+
+    /// Creates a [`MailService`] with an injected [`SecretVault`] and optional JSON persistence
+    /// path for non-secret account metadata.
+    pub fn with_vault_and_storage(vault: Arc<dyn SecretVault>, storage_path: Option<PathBuf>) -> Self {
+        let mut initial = MailServiceState::default();
+        if let Some(ref path) = storage_path
+            && let Ok(loaded) = load_accounts_from_file(path)
+            && !loaded.is_empty()
+        {
+            initial.last_sync_status = format!("已加载 {} 个邮箱账号", loaded.len());
+            initial.accounts = loaded;
+        }
         Self {
-            state: Arc::new(Mutex::new(MailServiceState::default())),
+            state: Arc::new(Mutex::new(initial)),
             vault,
+            storage_path,
             running: Arc::new(AtomicBool::new(false)),
             refresh_requested: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         }
     }
 
-    /// Replaces the configured mail accounts list (non-secret metadata only).
+    /// Replaces the configured mail accounts list (non-secret metadata only) and persists
+    /// atomically when a storage path is configured.
     pub fn set_accounts(&self, accounts: Vec<MailAccountConfig>) {
-        if let Ok(mut st) = self.state.lock() {
+        let to_save = {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
             if accounts.is_empty() {
                 st.last_sync_status = "未配置邮箱账号".to_owned();
                 st.connected_accounts = 0;
             }
             st.accounts = accounts;
+            self.storage_path.as_ref().map(|_| st.accounts.clone())
+        };
+        if let (Some(path), Some(snapshot)) = (&self.storage_path, to_save) {
+            let _ = save_accounts_to_file(path, &snapshot);
         }
     }
 
@@ -554,10 +594,22 @@ impl IslandServiceProvider for MailService {
     }
 
     fn handle_action(&self, action: &IslandAction) -> bool {
-        let IslandAction::Mail(mail_action) = action else {
-            return false;
-        };
-        self.handle_mail_action(mail_action);
-        true
+        match action {
+            IslandAction::Mail(mail_action) => {
+                self.handle_mail_action(mail_action);
+                true
+            }
+            IslandAction::TriggerAlertAction { payload, .. } => {
+                if let Some(mail_id) = payload.strip_prefix("open_mail:") {
+                    let mail_id = mail_id.trim();
+                    if !mail_id.is_empty() {
+                        self.open_message(mail_id);
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
     }
 }

@@ -45,6 +45,7 @@ pub struct IslandPalette {
     pub progress_track: Color,
     pub progress_fill: Color,
     pub detached_badge_bg: Color,
+    pub on_accent: Color,
 }
 
 /// Converts a plugin/account `[r, g, b]` accent byte triplet with `alpha` into linear-light [`Color`].
@@ -88,6 +89,7 @@ fn island_palette_classic_dark(reduce_transparency: bool) -> IslandPalette {
         progress_track: srgb_rgba(255, 255, 255, 0.18),
         progress_fill: srgb_rgba(255, 255, 255, 0.94),
         detached_badge_bg: srgb_rgba(12, 13, 18, 0.90),
+        on_accent: Color::WHITE,
     }
 }
 
@@ -108,7 +110,7 @@ fn island_palette_classic_light(reduce_transparency: bool) -> IslandPalette {
         accent_network_down: srgb_rgba(20, 148, 62, 1.0),
         accent_network_up: srgb_rgba(0, 114, 214, 1.0),
         accent_hud: srgb_rgba(0, 112, 240, 1.0),
-        accent_otp: srgb_rgba(202, 138, 4, 1.0),
+        accent_otp: srgb_rgba(154, 96, 0, 1.0),
         accent_mail: srgb_rgba(0, 112, 240, 1.0),
         accent_daily: srgb_rgba(139, 60, 200, 1.0),
         accent_health: srgb_rgba(2, 132, 199, 1.0),
@@ -125,6 +127,7 @@ fn island_palette_classic_light(reduce_transparency: bool) -> IslandPalette {
         progress_track: srgb_rgba(18, 22, 32, 0.14),
         progress_fill: srgb_rgba(24, 28, 38, 0.92),
         detached_badge_bg: srgb_rgba(240, 243, 250, 0.95),
+        on_accent: Color::WHITE,
     }
 }
 
@@ -159,7 +162,7 @@ fn island_palette_glass(dark: bool) -> IslandPalette {
         p.pill_button_bg = srgb_rgba(255, 255, 255, 0.11);
         p.pill_button_hover = srgb_rgba(255, 255, 255, 0.20);
         p.edge_strip_fill = srgb_rgba(245, 247, 255, 0.44);
-        p.detached_badge_bg = srgb_rgba(255, 255, 255, 0.13);
+        p.detached_badge_bg = srgb_rgba(24, 27, 36, 0.88);
         p
     } else {
         let mut p = island_palette_classic_light(false);
@@ -171,7 +174,7 @@ fn island_palette_glass(dark: bool) -> IslandPalette {
         p.pill_button_bg = srgb_rgba(18, 22, 32, 0.07);
         p.pill_button_hover = srgb_rgba(18, 22, 32, 0.13);
         p.edge_strip_fill = srgb_rgba(24, 28, 38, 0.36);
-        p.detached_badge_bg = srgb_rgba(18, 22, 32, 0.08);
+        p.detached_badge_bg = srgb_rgba(242, 245, 252, 0.92);
         p
     }
 }

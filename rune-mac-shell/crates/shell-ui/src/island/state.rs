@@ -1,23 +1,20 @@
-//! Pure declarative state machine, spring choreography, proximity hysteresis, and strict
-//! zero-FPS poll driver for NanoIsland.
+//! Pure declarative state machine, page catalog/order filtering, and bridge interaction
+//! transitions for NanoIsland.
 
-use std::time::Duration;
+use std::collections::HashMap;
 
 use macos_kit::{Spring1D, Spring2D};
-use rune::{Key, Tx};
+use rune::Key;
 
 use crate::i18n::UiLocale;
 
 pub use super::model::*;
+pub use super::motion::nano_island_poll;
 
-const ISLAND_EDGE_INSET_DIP: f32 = 8.0;
-const ISLAND_EXPAND_RESPONSE_S: f32 = 0.24;
-const ISLAND_EXPAND_DAMPING: f32 = 0.90;
-const ISLAND_COLLAPSE_RESPONSE_S: f32 = 0.18;
-const ISLAND_BRIDGE_RESPONSE_S: f32 = 0.16;
-const ISLAND_REDUCE_MOTION_FADE_RESPONSE_S: f32 = 0.024;
-const ISLAND_DETACH_SPRING_RESPONSE_S: f32 = 0.20;
-const ISLAND_DETACH_SPRING_DAMPING: f32 = 0.92;
+use super::motion::{
+    ISLAND_BRIDGE_RESPONSE_S, ISLAND_COLLAPSE_RESPONSE_S, ISLAND_DETACH_SPRING_DAMPING,
+    ISLAND_DETACH_SPRING_RESPONSE_S, ISLAND_EXPAND_DAMPING, ISLAND_EXPAND_RESPONSE_S,
+};
 
 /// Complete declarative state for the main NanoIsland surface.
 #[derive(Clone, Debug)]
@@ -25,6 +22,10 @@ pub struct NanoIslandState {
     pub config: NanoIslandConfig,
     pub v2: NanoIslandV2Config,
     pub hub: shell_island_core::IslandHubSnapshot,
+    pub enabled_catalog_cards: Vec<String>,
+    pub actually_flush: bool,
+    pub plugin_instance_ids: HashMap<String, u64>,
+    pub alert_pulse_phase: f32,
     pub keep_expanded: bool,
     pub oled_shift_dip: (f32, f32),
     pub locale: UiLocale,
@@ -38,6 +39,7 @@ pub struct NanoIslandState {
     pub hover_timer_secs: Option<f32>,
     pub auto_hide_timer_secs: Option<f32>,
     pub wake_banner_timer_secs: Option<f32>,
+    pub expand_grace_secs: f32,
     pub pointer_inside: bool,
     pub menubar_safe_width_dip: Option<f32>,
     pub active_tab_widget_id: Option<String>,
@@ -50,9 +52,9 @@ pub struct NanoIslandState {
     pub waveform_phase: f32,
     pub canvas_size_dip: (f32, f32),
     pub callbacks: IslandCallbacks,
-    last_poll_now: Option<f64>,
+    pub(super) last_poll_now: Option<f64>,
     last_wheel_flip_at: Option<f64>,
-    return_to_hidden_after_wake: bool,
+    pub(super) return_to_hidden_after_wake: bool,
 }
 
 impl Default for NanoIslandState {
@@ -73,6 +75,10 @@ impl NanoIslandState {
             config,
             v2: NanoIslandV2Config::default(),
             hub: shell_island_core::IslandHubSnapshot::default(),
+            enabled_catalog_cards: Vec::new(),
+            actually_flush: true,
+            plugin_instance_ids: HashMap::new(),
+            alert_pulse_phase: 0.0,
             keep_expanded: false,
             oled_shift_dip: (0.0, 0.0),
             locale: UiLocale::ZhCn,
@@ -80,12 +86,17 @@ impl NanoIslandState {
             reduce_transparency: false,
             reduce_motion: false,
             phase: IslandPhase::Compact,
-            expand_progress: Spring1D::from_apple(0.0, ISLAND_EXPAND_RESPONSE_S, ISLAND_EXPAND_DAMPING),
+            expand_progress: Spring1D::from_apple(
+                0.0,
+                ISLAND_EXPAND_RESPONSE_S,
+                ISLAND_EXPAND_DAMPING,
+            ),
             edge_reveal: Spring1D::critically_damped(1.0, ISLAND_COLLAPSE_RESPONSE_S),
             bridge_opacity: Spring1D::critically_damped(0.0, ISLAND_BRIDGE_RESPONSE_S),
             hover_timer_secs: None,
             auto_hide_timer_secs,
             wake_banner_timer_secs: None,
+            expand_grace_secs: 0.0,
             pointer_inside: false,
             menubar_safe_width_dip: None,
             active_tab_widget_id: None,
@@ -114,59 +125,242 @@ impl NanoIslandState {
         self.config.scale_percent.clamp(80, 140) as f32 / 100.0
     }
 
-    /// Returns the ordered carousel page IDs currently active on NanoIsland (Media, Network,
-    /// enabled v2 modular pages in `v2.page_order`, and mounted plugin cards).
-    /// Always returns at least one page (`ISLAND_PAGE_MEDIA`).
-    pub fn available_page_ids(&self) -> Vec<String> {
-        let mut pages = Vec::with_capacity(8 + self.mounted_cards.len());
-        let v2_any = self.v2.enable_shelf_clip
+    #[inline]
+    pub(super) fn has_any_v2_module(&self) -> bool {
+        self.v2.enable_shelf_clip
             || self.v2.enable_mail
             || self.v2.enable_daily
             || self.v2.enable_ai
             || self.v2.enable_performance
-            || self.v2.enable_devices;
+            || self.v2.enable_devices
+    }
 
-        if v2_any {
-            let order = if self.v2.page_order.is_empty() {
-                shell_island_core::DEFAULT_PAGE_ORDER
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect::<Vec<_>>()
-            } else {
-                self.v2.page_order.clone()
-            };
-            for id in order {
-                let enabled = match id.as_str() {
-                    ISLAND_PAGE_MEDIA => self.config.show_media_lyrics || self.media.is_some(),
-                    ISLAND_PAGE_SHELF_CLIP => self.v2.enable_shelf_clip,
-                    ISLAND_PAGE_MAIL => self.v2.enable_mail,
-                    ISLAND_PAGE_DAILY => self.v2.enable_daily,
-                    ISLAND_PAGE_AI => self.v2.enable_ai,
-                    ISLAND_PAGE_PERFORMANCE => self.v2.enable_performance,
-                    ISLAND_PAGE_DEVICES => self.v2.enable_devices,
-                    ISLAND_PAGE_NETWORK => self.config.show_network_speed,
-                    _ => false,
-                };
-                if enabled && !pages.iter().any(|p| p == &id) {
-                    pages.push(id);
-                }
+    /// Returns `true` when `card_id` is enabled in `enabled_catalog_cards` (empty list allows all).
+    #[inline]
+    pub fn is_catalog_card_enabled(&self, card_id: &str) -> bool {
+        self.enabled_catalog_cards.is_empty()
+            || self
+                .enabled_catalog_cards
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(card_id))
+    }
+
+    fn catalog_allows_page(&self, page_id: &str) -> bool {
+        if self.enabled_catalog_cards.is_empty() {
+            return true;
+        }
+        let ids: &[&str] = match page_id {
+            ISLAND_PAGE_MEDIA => &["basic.music", ISLAND_PAGE_MEDIA],
+            ISLAND_PAGE_SHELF_CLIP => &["util.shelf", "util.clipboard", ISLAND_PAGE_SHELF_CLIP],
+            ISLAND_PAGE_MAIL => &[
+                "mail.gmail",
+                "mail.qq",
+                "mail.netease",
+                "mail.outlook",
+                "mail.otp",
+                ISLAND_PAGE_MAIL,
+            ],
+            ISLAND_PAGE_DAILY => &[
+                "basic.pomodoro",
+                "basic.alarm",
+                "basic.calendar",
+                "sched.calendar",
+                "sched.todos",
+                "sched.feishu",
+                "sched.dingtalk",
+                "sched.wecom",
+                ISLAND_PAGE_DAILY,
+            ],
+            ISLAND_PAGE_AI => &[
+                "ai.quota",
+                "ai.tokens",
+                "ai.chatgpt",
+                "ai.claude",
+                "ai.antigravity",
+                "ai.dimo",
+                ISLAND_PAGE_AI,
+            ],
+            ISLAND_PAGE_PERFORMANCE => &["util.hardware", ISLAND_PAGE_PERFORMANCE],
+            ISLAND_PAGE_DEVICES => &[
+                "msg.qq",
+                "msg.wechat",
+                "msg.feishu",
+                "msg.wecom",
+                "msg.dingtalk",
+                "ctrl.bluetooth",
+                ISLAND_PAGE_DEVICES,
+            ],
+            ISLAND_PAGE_NETWORK => &["ctrl.wifi", ISLAND_PAGE_NETWORK],
+            _ => return true,
+        };
+        ids.iter().any(|id| self.is_catalog_card_enabled(id))
+    }
+
+    fn catalog_allows_plugin(&self, widget_id: &str) -> bool {
+        if self.enabled_catalog_cards.is_empty() {
+            return true;
+        }
+        let linked = match widget_id.to_ascii_lowercase().as_str() {
+            "desk_hub" => Some("basic.music"),
+            "focus_pomodoro" => Some("basic.pomodoro"),
+            "world_clock" => Some("basic.alarm"),
+            "holidays_countdown" => Some("basic.calendar"),
+            "weather_air" => Some("basic.weather"),
+            "quick_translate" => Some("util.clipboard"),
+            "system_pulse" => Some("util.hardware"),
+            _ => None,
+        };
+        match linked {
+            Some(card_id) => {
+                self.is_catalog_card_enabled(card_id) || self.is_catalog_card_enabled(widget_id)
             }
-            if self.config.show_network_speed
-                && !pages.iter().any(|p| p == ISLAND_PAGE_NETWORK)
+            None => true,
+        }
+    }
+
+    /// Hot-applies updated [`NanoIslandConfig`] while keeping `auto_hide` timers and
+    /// `HiddenEdge` recovery immediately consistent at runtime.
+    pub fn apply_config(&mut self, next: NanoIslandConfig) {
+        let prev_auto_hide = self.config.auto_hide;
+        let prev_delay = self.config.auto_hide_delay_secs;
+        self.config = next;
+
+        if self.config.auto_hide {
+            let delay_changed = prev_delay != self.config.auto_hide_delay_secs;
+            if (!prev_auto_hide || delay_changed)
+                && self.phase == IslandPhase::Compact
+                && !self.pointer_inside
+                && !self.keep_expanded
+                && self.wake_banner_timer_secs.is_none()
             {
-                pages.push(ISLAND_PAGE_NETWORK.to_owned());
+                self.auto_hide_timer_secs =
+                    Some(self.config.auto_hide_delay_secs.clamp(2, 30) as f32);
             }
         } else {
-            if self.config.show_media_lyrics || self.media.is_some() {
-                pages.push(ISLAND_PAGE_MEDIA.to_owned());
+            self.auto_hide_timer_secs = None;
+            self.return_to_hidden_after_wake = false;
+            if self.phase == IslandPhase::HiddenEdge {
+                self.set_phase(IslandPhase::Compact);
+                self.edge_reveal
+                    .set_target_with_motion(1.0, self.reduce_motion);
             }
-            if self.config.show_network_speed {
-                pages.push(ISLAND_PAGE_NETWORK.to_owned());
+        }
+    }
+
+    /// Silently cancels any in-flight liquid bridge visual state without firing `on_detach_module`
+    /// or `on_merge_module`.
+    pub fn cancel_bridge_visual(&mut self) {
+        self.bridge_drag = None;
+        self.bridge_opacity.snap(0.0);
+        if matches!(
+            self.phase,
+            IslandPhase::DraggingDetach | IslandPhase::BridgingMerge
+        ) {
+            self.phase = IslandPhase::Compact;
+        }
+    }
+
+    /// Resets transient runtime state, timers, and springs cleanly when NanoIsland is disabled.
+    pub fn reset_for_disable(&mut self) {
+        self.bridge_drag = None;
+        self.hover_timer_secs = None;
+        self.auto_hide_timer_secs = None;
+        self.wake_banner_timer_secs = None;
+        self.expand_grace_secs = 0.0;
+        self.pointer_inside = false;
+        self.keep_expanded = false;
+        self.media = None;
+        self.network = None;
+        self.system_hud = None;
+        self.return_to_hidden_after_wake = false;
+        self.last_poll_now = None;
+        self.last_wheel_flip_at = None;
+        self.waveform_phase = 0.0;
+        self.alert_pulse_phase = 0.0;
+        self.phase = IslandPhase::Compact;
+        self.expand_progress.snap(0.0);
+        self.edge_reveal.snap(1.0);
+        self.bridge_opacity.snap(0.0);
+    }
+
+    /// Pauses hover-expand and auto-hide timers during an active main-island edge drag, and
+    /// re-arms auto-hide cleanly when the drag finishes.
+    pub fn set_main_dragging(&mut self, dragging: bool) {
+        if dragging {
+            self.hover_timer_secs = None;
+            self.auto_hide_timer_secs = None;
+        } else if !self.pointer_inside && !self.keep_expanded {
+            self.arm_auto_hide_if_enabled();
+        }
+    }
+
+    /// Returns the ordered carousel page IDs currently active on NanoIsland (respecting
+    /// `v2.page_order` consistently, `enabled_catalog_cards`, and mounted plugin cards).
+    /// Always returns at least one page (`ISLAND_PAGE_MEDIA`).
+    pub fn available_page_ids(&self) -> Vec<String> {
+        let mut pages = Vec::with_capacity(8 + self.mounted_cards.len());
+        let order: Vec<String> = if self.v2.page_order.is_empty() {
+            shell_island_core::DEFAULT_PAGE_ORDER
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        } else {
+            self.v2.page_order.clone()
+        };
+
+        for id in order {
+            let enabled = match id.as_str() {
+                ISLAND_PAGE_MEDIA => {
+                    (self.config.show_media_lyrics || self.media.is_some())
+                        && self.catalog_allows_page(ISLAND_PAGE_MEDIA)
+                }
+                ISLAND_PAGE_SHELF_CLIP => {
+                    self.v2.enable_shelf_clip && self.catalog_allows_page(ISLAND_PAGE_SHELF_CLIP)
+                }
+                ISLAND_PAGE_MAIL => {
+                    self.v2.enable_mail && self.catalog_allows_page(ISLAND_PAGE_MAIL)
+                }
+                ISLAND_PAGE_DAILY => {
+                    self.v2.enable_daily && self.catalog_allows_page(ISLAND_PAGE_DAILY)
+                }
+                ISLAND_PAGE_AI => self.v2.enable_ai && self.catalog_allows_page(ISLAND_PAGE_AI),
+                ISLAND_PAGE_PERFORMANCE => {
+                    self.v2.enable_performance
+                        && self.catalog_allows_page(ISLAND_PAGE_PERFORMANCE)
+                }
+                ISLAND_PAGE_DEVICES => {
+                    self.v2.enable_devices && self.catalog_allows_page(ISLAND_PAGE_DEVICES)
+                }
+                ISLAND_PAGE_NETWORK => {
+                    self.config.show_network_speed && self.catalog_allows_page(ISLAND_PAGE_NETWORK)
+                }
+                other => {
+                    self.mounted_cards.iter().any(|c| c.widget_id == other)
+                        && self.catalog_allows_plugin(other)
+                }
+            };
+            if enabled && !pages.iter().any(|p| p == &id) {
+                pages.push(id);
             }
         }
 
+        if (self.config.show_media_lyrics || self.media.is_some())
+            && self.catalog_allows_page(ISLAND_PAGE_MEDIA)
+            && !pages.iter().any(|p| p == ISLAND_PAGE_MEDIA)
+        {
+            pages.push(ISLAND_PAGE_MEDIA.to_owned());
+        }
+        if self.config.show_network_speed
+            && self.catalog_allows_page(ISLAND_PAGE_NETWORK)
+            && !pages.iter().any(|p| p == ISLAND_PAGE_NETWORK)
+        {
+            pages.push(ISLAND_PAGE_NETWORK.to_owned());
+        }
         for card in &self.mounted_cards {
-            if !card.widget_id.is_empty() && !pages.iter().any(|id| id == &card.widget_id) {
+            if !card.widget_id.is_empty()
+                && self.catalog_allows_plugin(&card.widget_id)
+                && !pages.iter().any(|id| id == &card.widget_id)
+            {
                 pages.push(card.widget_id.clone());
             }
         }
@@ -178,10 +372,36 @@ impl NanoIslandState {
 
     /// Toggles the Daozai-style "keep expanded" pin so moving the pointer away keeps the card open.
     pub fn toggle_keep_expanded(&mut self) {
+        self.return_to_hidden_after_wake = false;
+        self.wake_banner_timer_secs = None;
         self.keep_expanded = !self.keep_expanded;
         if self.keep_expanded && self.phase != IslandPhase::Expanded {
             self.toggle_expand();
         }
+    }
+
+    /// Validates `page_id` against [`Self::available_page_ids`], selects it when available, clears
+    /// pending wake auto-hide timers, and expands the island unless a bridge drag is in flight.
+    pub fn open_page_and_expand(&mut self, page_id: &str) -> bool {
+        if self.bridge_drag.is_some()
+            || matches!(
+                self.phase,
+                IslandPhase::DraggingDetach | IslandPhase::BridgingMerge
+            )
+        {
+            return false;
+        }
+        self.return_to_hidden_after_wake = false;
+        self.wake_banner_timer_secs = None;
+        let pages = self.available_page_ids();
+        let matched = pages.iter().any(|id| id == page_id);
+        if matched {
+            self.active_tab_widget_id = Some(page_id.to_owned());
+        }
+        if self.phase != IslandPhase::Expanded {
+            self.toggle_expand();
+        }
+        matched
     }
 
     /// Replaces the live aggregated v2 snapshot pushed from `shell-app`'s `ModuleHub`.
@@ -192,44 +412,25 @@ impl NanoIslandState {
     /// Dispatches a modular v2 action locally (for instant optimistic tab/pin feedback) and
     /// forwards it to the host `ModuleHub` via `callbacks.on_hub_action`.
     pub fn dispatch_hub_action(&mut self, action: shell_island_core::IslandAction) {
+        use shell_island_core::{
+            AiAction, DailyAction, IslandAction, MailAction, SenseAction, ShelfAction,
+        };
         match &action {
-            shell_island_core::IslandAction::ToggleKeepExpanded => {
-                self.toggle_keep_expanded();
-            }
-            shell_island_core::IslandAction::Shelf(
-                shell_island_core::ShelfAction::SwitchTab(tab),
-            ) => {
-                self.hub.shelf.active_tab = *tab;
-            }
-            shell_island_core::IslandAction::Mail(
-                shell_island_core::MailAction::SetFilter(filter),
-            ) => {
-                self.hub.mail.filter = *filter;
-            }
-            shell_island_core::IslandAction::Daily(
-                shell_island_core::DailyAction::SetSubTab(tab),
-            ) => {
+            IslandAction::ToggleKeepExpanded => self.toggle_keep_expanded(),
+            IslandAction::Shelf(ShelfAction::SwitchTab(tab)) => self.hub.shelf.active_tab = *tab,
+            IslandAction::Mail(MailAction::SetFilter(f)) => self.hub.mail.filter = *f,
+            IslandAction::Daily(DailyAction::SetSubTab(tab)) => {
                 self.hub.daily.active_subtab = *tab;
             }
-            shell_island_core::IslandAction::Ai(shell_island_core::AiAction::SetSubTab(tab)) => {
-                self.hub.ai.active_subtab = *tab;
-            }
-            shell_island_core::IslandAction::Sense(
-                shell_island_core::SenseAction::SetPerfSubTab(tab),
-            ) => {
+            IslandAction::Ai(AiAction::SetSubTab(tab)) => self.hub.ai.active_subtab = *tab,
+            IslandAction::Sense(SenseAction::SetPerfSubTab(tab)) => {
                 self.hub.perf.active_subtab = *tab;
             }
-            shell_island_core::IslandAction::Sense(
-                shell_island_core::SenseAction::SetDevicesSubTab(tab),
-            ) => {
+            IslandAction::Sense(SenseAction::SetDevicesSubTab(tab)) => {
                 self.hub.devices.active_subtab = *tab;
             }
-            shell_island_core::IslandAction::DismissAlert(id)
-                if self
-                    .hub
-                    .active_alert
-                    .as_ref()
-                    .is_some_and(|a| a.id == *id) =>
+            IslandAction::DismissAlert(id)
+                if self.hub.active_alert.as_ref().is_some_and(|a| a.id == *id) =>
             {
                 self.hub.active_alert = None;
             }
@@ -248,7 +449,10 @@ impl NanoIslandState {
         {
             return active.clone();
         }
-        pages.into_iter().next().unwrap_or_else(|| ISLAND_PAGE_MEDIA.to_owned())
+        pages
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| ISLAND_PAGE_MEDIA.to_owned())
     }
 
     /// Returns the 0-based index of the currently active carousel page.
@@ -325,108 +529,7 @@ impl NanoIslandState {
         }
     }
 
-    /// Computes the compact capsule `(width, height)` in DIP, honoring vertical edge rails and
-    /// `menubar_safe_width_dip` when fused inside the top MenuBar.
-    pub fn compact_size_dip(&self) -> (f32, f32) {
-        let scale = self.effective_scale();
-        if self.config.dock_mode.is_vertical() {
-            let w = (ISLAND_VERTICAL_W_DIP * scale).clamp(38.0, 42.0);
-            let h = (ISLAND_VERTICAL_H_DIP * scale).clamp(140.0, 196.0);
-            return (w, h);
-        }
-        let mut w = ISLAND_COMPACT_W_DIP * scale;
-        let h = ISLAND_COMPACT_H_DIP * scale;
-        if self.config.dock_mode == IslandDockMode::TopMenubarFusion
-            && let Some(safe_w) = self.menubar_safe_width_dip
-            && safe_w.is_finite()
-        {
-            w = w.min(safe_w.max(ISLAND_COMPACT_MIN_W_DIP.min(safe_w.max(48.0))));
-        }
-        (w.max(48.0), h.max(24.0))
-    }
-
-    /// Computes the expanded interactive card `(width, height)` in DIP.
-    #[inline]
-    pub fn expanded_size_dip(&self) -> (f32, f32) {
-        let scale = self.effective_scale();
-        let v2_any = self.v2.enable_shelf_clip
-            || self.v2.enable_mail
-            || self.v2.enable_daily
-            || self.v2.enable_ai
-            || self.v2.enable_performance
-            || self.v2.enable_devices;
-        if v2_any {
-            (460.0 * scale, 254.0 * scale)
-        } else {
-            (ISLAND_EXPANDED_W_DIP * scale, ISLAND_EXPANDED_H_DIP * scale)
-        }
-    }
-
-    /// Computes the current capsule/card `[x, y, w, h]` inside `(canvas_w, canvas_h)` DIPs.
-    pub fn current_capsule_rect_dip(&self, canvas_w: f32, canvas_h: f32) -> [f32; 4] {
-        let cw = canvas_w.max(1.0);
-        let ch = canvas_h.max(1.0);
-        let (w, h) = if self.phase == IslandPhase::HiddenEdge && self.edge_reveal.value() <= 0.05 {
-            if self.config.dock_mode.is_vertical() {
-                (ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EDGE_STRIP_LONG_DIP)
-            } else {
-                (ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP)
-            }
-        } else {
-            let (compact_w, compact_h) = self.compact_size_dip();
-            let (exp_w, exp_h) = self.expanded_size_dip();
-            let t = self.expand_progress.value().clamp(0.0, 1.0);
-            (
-                lerp(compact_w, exp_w, t).min(cw),
-                lerp(compact_h, exp_h, t).min(ch),
-            )
-        };
-
-        if self.config.shape_style.is_edge_notch() {
-            let x = match self.config.dock_mode {
-                IslandDockMode::LeftVertical => 0.0,
-                IslandDockMode::RightVertical => (cw - w).max(0.0),
-                IslandDockMode::TopMenubarFusion
-                | IslandDockMode::TopFloating
-                | IslandDockMode::BottomEdge => match self.config.horizontal_align {
-                    IslandAlign::Center => ((cw - w) * 0.5).max(16.0).min((cw - w).max(0.0)),
-                    IslandAlign::Left => 18.0_f32.min((cw - w).max(0.0)),
-                    IslandAlign::Right => (cw - w - 18.0).max(0.0),
-                },
-            };
-            let y = match self.config.dock_mode {
-                IslandDockMode::TopMenubarFusion | IslandDockMode::TopFloating => 0.0,
-                IslandDockMode::BottomEdge => (ch - h).max(0.0),
-                IslandDockMode::LeftVertical | IslandDockMode::RightVertical => {
-                    ((ch - h) * 0.5).max(0.0)
-                }
-            };
-            return [x, y, w, h];
-        }
-
-        let x = match self.config.dock_mode {
-            IslandDockMode::LeftVertical => ISLAND_EDGE_INSET_DIP,
-            IslandDockMode::RightVertical => (cw - w - ISLAND_EDGE_INSET_DIP).max(0.0),
-            IslandDockMode::TopMenubarFusion
-            | IslandDockMode::TopFloating
-            | IslandDockMode::BottomEdge => match self.config.horizontal_align {
-                IslandAlign::Center => ((cw - w) * 0.5).max(0.0),
-                IslandAlign::Left => ISLAND_EDGE_INSET_DIP.min((cw - w).max(0.0)),
-                IslandAlign::Right => (cw - w - ISLAND_EDGE_INSET_DIP).max(0.0),
-            },
-        };
-        let y = match self.config.dock_mode {
-            IslandDockMode::TopMenubarFusion => 4.0,
-            IslandDockMode::TopFloating => ISLAND_EDGE_INSET_DIP,
-            IslandDockMode::BottomEdge => (ch - h - ISLAND_EDGE_INSET_DIP).max(0.0),
-            IslandDockMode::LeftVertical | IslandDockMode::RightVertical => {
-                ((ch - h) * 0.5).max(0.0)
-            }
-        };
-        [x, y, w, h]
-    }
-
-    fn set_phase(&mut self, next: IslandPhase) -> bool {
+    pub(super) fn set_phase(&mut self, next: IslandPhase) -> bool {
         if self.phase == next {
             return false;
         }
@@ -435,28 +538,6 @@ impl NanoIslandState {
             cb(next);
         }
         true
-    }
-
-    fn apply_expand_target(&mut self, target: f32) {
-        if target > 0.5 {
-            self.expand_progress
-                .set_apple_params(ISLAND_EXPAND_RESPONSE_S, ISLAND_EXPAND_DAMPING);
-        } else {
-            self.expand_progress
-                .set_apple_params(ISLAND_COLLAPSE_RESPONSE_S, 1.0);
-        }
-        self.expand_progress
-            .set_target_with_motion(target, self.reduce_motion);
-    }
-
-    fn apply_bridge_opacity_target(&mut self, target: f32) {
-        let response = if self.reduce_motion {
-            ISLAND_REDUCE_MOTION_FADE_RESPONSE_S
-        } else {
-            ISLAND_BRIDGE_RESPONSE_S
-        };
-        self.bridge_opacity.set_apple_params(response, 1.0);
-        self.bridge_opacity.set_target(target.clamp(0.0, 1.0));
     }
 
     /// Handles pointer entering the island capsule or edge strip.
@@ -470,6 +551,7 @@ impl NanoIslandState {
                 .set_target_with_motion(1.0, self.reduce_motion);
         }
         if self.phase == IslandPhase::Compact
+            && self.bridge_drag.is_none()
             && self.config.expand_trigger == IslandExpandTrigger::Hover
         {
             let delay = self.config.hover_expand_delay_ms.clamp(100, 800) as f32 / 1000.0;
@@ -477,10 +559,21 @@ impl NanoIslandState {
         }
     }
 
+    /// Handles pointer leaving from a declarative Rune element's `on_hover_change(false)` handler.
+    /// During the brief post-expand window-resize grace window, ignores stale client-coordinate
+    /// leave notifications caused by the HWND growing/shifting underneath a stationary cursor.
+    pub fn on_ui_hover_leave(&mut self) {
+        if self.phase == IslandPhase::Expanded && self.expand_grace_secs > 0.0 {
+            return;
+        }
+        self.on_pointer_leave();
+    }
+
     /// Handles pointer leaving the island capsule or expanded card.
     pub fn on_pointer_leave(&mut self) {
         self.pointer_inside = false;
         self.hover_timer_secs = None;
+        self.expand_grace_secs = 0.0;
         if self.phase == IslandPhase::Expanded && !self.keep_expanded {
             self.collapse();
         }
@@ -490,13 +583,25 @@ impl NanoIslandState {
     }
 
     /// Toggles between [`IslandPhase::Compact`] and [`IslandPhase::Expanded`].
+    /// Ignored while an active bridge drag or liquid-bridge handoff animation is in flight.
     pub fn toggle_expand(&mut self) {
+        if self.bridge_drag.is_some()
+            || matches!(
+                self.phase,
+                IslandPhase::DraggingDetach | IslandPhase::BridgingMerge
+            )
+        {
+            return;
+        }
         self.hover_timer_secs = None;
+        self.return_to_hidden_after_wake = false;
+        self.wake_banner_timer_secs = None;
         if self.phase == IslandPhase::Expanded {
             self.collapse();
             return;
         }
         self.auto_hide_timer_secs = None;
+        self.expand_grace_secs = 0.28;
         self.edge_reveal
             .set_target_with_motion(1.0, self.reduce_motion);
         self.set_phase(IslandPhase::Expanded);
@@ -548,8 +653,21 @@ impl NanoIslandState {
 
     /// Enters [`IslandPhase::BridgingMerge`] for `widget_id` starting at `start_rect_dip`.
     pub fn begin_detach_drag(&mut self, widget_id: String, start_rect_dip: [f32; 4]) {
+        self.begin_detach_drag_anchored(widget_id, start_rect_dip, None);
+    }
+
+    /// Enters [`IslandPhase::BridgingMerge`] with an optional anchored `main_rect_dip` inside an
+    /// expanded cross-window bridge canvas so the main capsule stays pixel-locked.
+    pub fn begin_detach_drag_anchored(
+        &mut self,
+        widget_id: String,
+        start_rect_dip: [f32; 4],
+        main_rect_dip: Option<[f32; 4]>,
+    ) {
         self.hover_timer_secs = None;
         self.auto_hide_timer_secs = None;
+        self.return_to_hidden_after_wake = false;
+        self.wake_banner_timer_secs = None;
         self.apply_expand_target(0.0);
         self.edge_reveal
             .set_target_with_motion(1.0, self.reduce_motion);
@@ -562,12 +680,85 @@ impl NanoIslandState {
         self.bridge_drag = Some(IslandBridgeDragState {
             widget_id,
             detached_rect_dip: start_rect_dip,
+            main_rect_dip,
             gap_dip: 0.0,
             bridge_t: 1.0,
             spring,
+            auto_anim: None,
         });
         self.set_phase(IslandPhase::BridgingMerge);
         self.apply_bridge_opacity_target(1.0);
+    }
+
+    /// Launches a smooth spring-choreographed Liquid Bridge detachment out of `main_rect_dip`
+    /// toward `target_xy_dip` (`detached_size_dip`), stretching and cleanly snapping the metaball
+    /// neck before invoking `callbacks.on_detach_module`.
+    pub fn start_animated_detach(
+        &mut self,
+        widget_id: String,
+        main_rect_dip: [f32; 4],
+        target_xy_dip: [f32; 2],
+        detached_size_dip: (f32, f32),
+    ) {
+        let start_x = main_rect_dip[0] + (main_rect_dip[2] - detached_size_dip.0) * 0.5;
+        let start_y = main_rect_dip[1] + (main_rect_dip[3] - detached_size_dip.1) * 0.5;
+        let start_rect = [start_x, start_y, detached_size_dip.0, detached_size_dip.1];
+        self.begin_detach_drag_anchored(widget_id, start_rect, Some(main_rect_dip));
+        self.expand_progress.snap(0.0);
+        if self.reduce_motion || !self.config.enable_liquid_bridge {
+            let final_rect = [
+                target_xy_dip[0],
+                target_xy_dip[1],
+                detached_size_dip.0,
+                detached_size_dip.1,
+            ];
+            let gap = rect_edge_gap_dip_f32(main_rect_dip, final_rect)
+                .max(ISLAND_BRIDGE_RELEASE_GAP_DIP + 1.0);
+            self.update_bridge_proximity(final_rect, gap);
+            let _ = self.finish_detach_drag();
+            return;
+        }
+        if let Some(drag) = &mut self.bridge_drag {
+            drag.detached_rect_dip = [
+                target_xy_dip[0],
+                target_xy_dip[1],
+                detached_size_dip.0,
+                detached_size_dip.1,
+            ];
+            drag.spring.set_target_with_motion(target_xy_dip, false);
+            drag.auto_anim = Some(IslandBridgeAutoAnim::Detaching { target_xy_dip });
+        }
+    }
+
+    /// Smoothly pulls an active bridged pill into the main capsule center before finalizing merge
+    /// via `callbacks.on_merge_module`.
+    pub fn start_animated_merge(&mut self) -> bool {
+        let main_rect =
+            self.current_capsule_rect_dip(self.canvas_size_dip.0, self.canvas_size_dip.1);
+        if self.reduce_motion || !self.config.enable_liquid_bridge {
+            return self.finish_detach_drag();
+        }
+        let Some(drag) = &mut self.bridge_drag else {
+            return false;
+        };
+        let target_xy = [
+            main_rect[0] + (main_rect[2] - drag.detached_rect_dip[2]) * 0.5,
+            main_rect[1] + (main_rect[3] - drag.detached_rect_dip[3]) * 0.5,
+        ];
+        drag.spring.set_target_with_motion(target_xy, false);
+        drag.auto_anim = Some(IslandBridgeAutoAnim::Merging {
+            target_xy_dip: target_xy,
+        });
+        self.set_phase(IslandPhase::BridgingMerge);
+        self.apply_bridge_opacity_target(1.0);
+        true
+    }
+
+    /// Updates the anchored `main_rect_dip` of an active bridge drag without resetting springs.
+    pub fn set_bridge_main_rect(&mut self, main_rect_dip: Option<[f32; 4]>) {
+        if let Some(drag) = &mut self.bridge_drag {
+            drag.main_rect_dip = main_rect_dip;
+        }
     }
 
     /// Updates detached capsule position & gap with strict `64 DIP` activate / `80 DIP` release
@@ -595,8 +786,10 @@ impl NanoIslandState {
             drag.detached_rect_dip = detached_rect_dip;
             drag.gap_dip = safe_gap;
             drag.bridge_t = bridge_t;
-            drag.spring
-                .set_target_with_motion([detached_rect_dip[0], detached_rect_dip[1]], reduce_motion);
+            drag.spring.set_target_with_motion(
+                [detached_rect_dip[0], detached_rect_dip[1]],
+                reduce_motion,
+            );
         }
         if next_bridging {
             self.set_phase(IslandPhase::BridgingMerge);
@@ -631,171 +824,15 @@ impl NanoIslandState {
         merged
     }
 
-    fn arm_auto_hide_if_enabled(&mut self) {
-        if self.config.auto_hide && self.phase == IslandPhase::Compact && !self.pointer_inside {
-            self.auto_hide_timer_secs = Some(self.config.auto_hide_delay_secs.clamp(2, 30) as f32);
-        }
-    }
-
-    fn step_timers(&mut self, dt: f32) -> bool {
-        let mut structure_changed = false;
-        if let Some(rem) = self.hover_timer_secs.as_mut() {
-            *rem -= dt;
-            if *rem <= 0.0 {
-                self.hover_timer_secs = None;
-                if self.pointer_inside && self.phase == IslandPhase::Compact {
-                    structure_changed |= self.set_phase(IslandPhase::Expanded);
-                    self.apply_expand_target(1.0);
-                }
-            }
-        }
-        if let Some(hud) = self.system_hud.as_mut() {
-            hud.expires_in_secs -= dt;
-            if hud.expires_in_secs <= 0.0 {
-                self.system_hud = None;
-                structure_changed = true;
-            }
-        }
-        if let Some(rem) = self.wake_banner_timer_secs.as_mut() {
-            *rem -= dt;
-            if *rem <= 0.0 {
-                self.wake_banner_timer_secs = None;
-                if self.return_to_hidden_after_wake && !self.pointer_inside {
-                    self.return_to_hidden_after_wake = false;
-                    structure_changed |= self.set_phase(IslandPhase::HiddenEdge);
-                    self.edge_reveal
-                        .set_target_with_motion(0.0, self.reduce_motion);
-                } else {
-                    self.arm_auto_hide_if_enabled();
-                }
-            }
-        }
-        if let Some(rem) = self.auto_hide_timer_secs.as_mut() {
-            *rem -= dt;
-            if *rem <= 0.0 {
-                self.auto_hide_timer_secs = None;
-                if self.config.auto_hide
-                    && !self.pointer_inside
-                    && self.phase == IslandPhase::Compact
-                    && self.wake_banner_timer_secs.is_none()
-                {
-                    structure_changed |= self.set_phase(IslandPhase::HiddenEdge);
-                    self.edge_reveal
-                        .set_target_with_motion(0.0, self.reduce_motion);
-                }
-            }
-        }
-        structure_changed
-    }
-
-    fn step_springs(&mut self, dt: f32) -> (bool, bool) {
-        let rm = self.reduce_motion;
-        let mut needs_frame = false;
-        let mut structure_changed = false;
-
-        if self.expand_progress.is_animating() {
-            let prev = self.expand_progress.value();
-            self.expand_progress.step_with_motion(dt, rm);
-            structure_changed |= (self.expand_progress.value() - prev).abs() > 1e-4;
-            needs_frame |= self.expand_progress.is_animating();
-        }
-        if self.edge_reveal.is_animating() {
-            let prev = self.edge_reveal.value();
-            self.edge_reveal.step_with_motion(dt, rm);
-            structure_changed |= (self.edge_reveal.value() - prev).abs() > 1e-4;
-            needs_frame |= self.edge_reveal.is_animating();
-        }
-        if self.bridge_opacity.is_animating() {
-            let prev = self.bridge_opacity.value();
-            self.bridge_opacity.step_unit_clamped(dt);
-            structure_changed |= (self.bridge_opacity.value() - prev).abs() > 1e-4;
-            needs_frame |= self.bridge_opacity.is_animating();
-        }
-        if let Some(drag) = &mut self.bridge_drag
-            && (drag.spring.x.is_animating() || drag.spring.y.is_animating())
+    pub(super) fn arm_auto_hide_if_enabled(&mut self) {
+        if self.config.auto_hide
+            && self.phase == IslandPhase::Compact
+            && !self.pointer_inside
+            && !self.keep_expanded
+            && self.bridge_drag.is_none()
         {
-            drag.spring.x.step_with_motion(dt, rm);
-            drag.spring.y.step_with_motion(dt, rm);
-            structure_changed = true;
-            needs_frame |= drag.spring.x.is_animating() || drag.spring.y.is_animating();
-        }
-        (needs_frame, structure_changed)
-    }
-
-    /// Advances springs, timers, and waveform phase deterministically by `dt` seconds.
-    ///
-    /// Strictly zero-FPS idle: returns `needs_frame == false` and `next_wake_secs == None` when
-    /// settled with no pending timers and no actively playing media waveform.
-    pub fn step(&mut self, dt: f32) -> IslandStepResult {
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        let timer_changed = self.step_timers(dt);
-        let (needs_frame, spring_changed) = self.step_springs(dt);
-        let mut structure_changed = timer_changed || spring_changed;
-
-        let media_playing = self.media.as_ref().is_some_and(|m| m.playing)
-            && self.phase != IslandPhase::HiddenEdge
-            && !self.reduce_motion;
-        let waveform_wake_secs = if media_playing {
-            self.waveform_phase = (self.waveform_phase + dt * std::f32::consts::TAU * 1.4)
-                % std::f32::consts::TAU;
-            structure_changed = true;
-            // Keep full 120fps while springs are animating; pace steady ambient waveform bars to
-            // 30 Hz once all springs settle so idle media playback uses ~75% less CPU/GPU work.
-            Some(1.0 / 30.0)
-        } else {
-            None
-        };
-
-        let next_wake_secs = if needs_frame {
-            None
-        } else {
-            min_positive_timer([
-                self.hover_timer_secs,
-                self.auto_hide_timer_secs,
-                self.wake_banner_timer_secs,
-                self.system_hud.as_ref().map(|h| h.expires_in_secs),
-                waveform_wake_secs,
-            ])
-        };
-
-        IslandStepResult {
-            needs_frame,
-            next_wake_secs,
-            structure_changed,
+            self.auto_hide_timer_secs =
+                Some(self.config.auto_hide_delay_secs.clamp(2, 30) as f32);
         }
     }
-}
-
-/// Strict zero-FPS Rune poll driver for [`NanoIslandState`].
-pub fn nano_island_poll(s: &mut NanoIslandState, now: f64, tx: &mut Tx) -> bool {
-    let dt = match s.last_poll_now {
-        Some(prev) if now > prev => (now - prev).clamp(0.0, 0.25) as f32,
-        _ => 0.0,
-    };
-    s.last_poll_now = Some(now);
-
-    let res = s.step(dt);
-    if res.needs_frame {
-        tx.wake_after(Duration::ZERO);
-    } else if let Some(rem) = res.next_wake_secs {
-        tx.wake_at(now + f64::from(rem).max(1.0 / 360.0));
-    } else {
-        s.last_poll_now = None;
-    }
-    res.structure_changed
-}
-
-#[inline]
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-fn min_positive_timer(timers: [Option<f32>; 5]) -> Option<f32> {
-    timers
-        .into_iter()
-        .flatten()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .fold(None, |acc: Option<f32>, v| {
-            Some(acc.map_or(v, |cur| cur.min(v)))
-        })
 }

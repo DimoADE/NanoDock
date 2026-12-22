@@ -20,6 +20,34 @@ pub fn should_render_piercing_banner(s: &NanoIslandState) -> bool {
     s.hub.active_alert.as_ref().is_some_and(|alert| alert.kind.pierces_avoidance())
 }
 
+/// Returns `true` when `alert` should render as a compact-mode floating banner.
+/// Unlike [`should_render_piercing_banner`] (which is restricted to avoidance-piercing
+/// `OtpVerification` and `MeetingReminder` alerts), compact mode surfaces all active alert kinds.
+pub fn should_render_compact_banner(alert: &IslandAlertBanner) -> bool {
+    matches!(
+        alert.kind,
+        IslandAlertKind::OtpVerification
+            | IslandAlertKind::MeetingReminder
+            | IslandAlertKind::PrivacyWarning
+            | IslandAlertKind::AiAgentDone
+            | IslandAlertKind::HealthReminder
+            | IslandAlertKind::ImMessage
+            | IslandAlertKind::InputHud
+            | IslandAlertKind::Info
+    )
+}
+
+#[inline]
+fn effective_surface_dark(s: &NanoIslandState) -> bool {
+    s.effective_dark() && !s.config.style_mode.is_cream_warm()
+}
+
+#[inline]
+fn strip_copy_otp_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("copy_otp:").map_or(trimmed, str::trim)
+}
+
 /// Renders the active transient alert banner or CapsLock / IME input HUD pill.
 pub fn render_alert_banner(
     s: &NanoIslandState,
@@ -134,14 +162,24 @@ fn render_otp_banner(
     palette: &IslandPalette,
 ) -> El {
     let accent = palette.accent_otp;
-    let code = alert.action_payload.as_deref()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or(alert.body.as_str()).trim().to_owned();
-    let copy_text = alert.action_label.as_deref()
-        .filter(|v| !v.trim().is_empty())
+    let raw_payload = alert
+        .action_payload
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let code = raw_payload
+        .map(strip_copy_otp_prefix)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| strip_copy_otp_prefix(alert.body.as_str()))
+        .to_owned();
+    let copy_text = alert
+        .action_label
+        .as_deref()
+        .map(strip_copy_otp_prefix)
+        .filter(|v| !v.is_empty())
         .map_or_else(|| copy_label(s.locale, 3).to_owned(), str::to_owned);
     let alert_id = alert.id.clone();
-    let payload = code.clone();
+    let payload = raw_payload.unwrap_or(code.as_str()).to_owned();
 
     let clickable_body = row()
         .key("island-otp-copy-card").role("button").label(copy_text.clone())
@@ -163,7 +201,7 @@ fn render_otp_banner(
         .child(action_cue(copy_text, Some(&MacIcon::COPY_DOC), accent).key("island-otp-copy-btn"));
 
     let embedded = s.phase == IslandPhase::Expanded;
-    banner_shell("island-banner-otp", embedded, accent.alpha(0.65), 18.0, s.effective_dark(), palette)
+    banner_shell("island-banner-otp", embedded, accent.alpha(0.65), 18.0, effective_surface_dark(s), palette)
         .child(clickable_body)
         .child(dismiss_button(alert.id.clone(), s.locale, palette))
 }
@@ -191,7 +229,7 @@ fn render_input_hud_pill(
     } else {
         pill.px(12.0).py(6.0).radius(16.0).continuous_corners()
             .fill(palette.surface_bg).border(1.0, palette.surface_border)
-            .box_shadow(Shadow::core_animation(0.0, 4.0, 12.0, Color::BLACK.alpha(if s.effective_dark() { 0.28 } else { 0.12 })))
+            .box_shadow(Shadow::core_animation(0.0, 4.0, 12.0, Color::BLACK.alpha(if effective_surface_dark(s) { 0.28 } else { 0.12 })))
     };
     pill = pill
         .child(icon(glyph, 13.0).color(accent))
@@ -271,14 +309,19 @@ fn render_standard_alert(
         palette.surface_border
     };
     let embedded = s.phase == IslandPhase::Expanded;
-    let mut shell = banner_shell("island-banner-alert", embedded, border, 16.0, s.effective_dark(), palette)
+    let mut shell = banner_shell("island-banner-alert", embedded, border, 16.0, effective_surface_dark(s), palette)
         .child(
             el().key("island-alert-icon-badge").size(22.0, 22.0).center()
                 .child(icon(vis.glyph, 16.0).color(vis.accent)),
         )
         .child(text_col);
 
-    let action_label = alert.action_label.as_deref().filter(|v| !v.trim().is_empty()).map(str::to_owned)
+    let action_label = alert
+        .action_label
+        .as_deref()
+        .map(strip_copy_otp_prefix)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
         .or_else(|| (alert.kind == IslandAlertKind::AiAgentDone).then(|| copy_label(s.locale, 4).to_owned()));
     if let Some(label) = action_label {
         let payload = alert.action_payload.clone().unwrap_or_default();
@@ -304,5 +347,57 @@ const fn copy_label(locale: UiLocale, idx: u8) -> &'static str {
         (UiLocale::ZhCn, 2) => "登录验证码",
         (UiLocale::ZhCn, 3) => "复制",
         (UiLocale::ZhCn, _) => "切回窗口",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::colors::island_palette_for_style;
+    use crate::island::{IslandStyleMode, NanoIslandConfig};
+
+    fn sample_alert(kind: IslandAlertKind) -> IslandAlertBanner {
+        IslandAlertBanner {
+            id: "a1".into(),
+            kind,
+            title: "GitHub".into(),
+            body: "482910".into(),
+            action_label: Some("copy_otp:482910".into()),
+            action_payload: Some("copy_otp:482910".into()),
+            ttl_secs: 30,
+        }
+    }
+
+    #[test]
+    fn compact_and_piercing_banner_predicates_and_otp_strip_work() {
+        assert_eq!(strip_copy_otp_prefix("copy_otp:482910"), "482910");
+        assert_eq!(strip_copy_otp_prefix("  482910  "), "482910");
+
+        for kind in [
+            IslandAlertKind::OtpVerification,
+            IslandAlertKind::MeetingReminder,
+            IslandAlertKind::PrivacyWarning,
+            IslandAlertKind::AiAgentDone,
+            IslandAlertKind::HealthReminder,
+            IslandAlertKind::ImMessage,
+            IslandAlertKind::InputHud,
+            IslandAlertKind::Info,
+        ] {
+            let alert = sample_alert(kind);
+            assert!(should_render_compact_banner(&alert));
+            let mut s = NanoIslandState::new(NanoIslandConfig {
+                style_mode: IslandStyleMode::CreamWarm,
+                ..Default::default()
+            });
+            s.dark_mode = true;
+            assert!(!effective_surface_dark(&s), "CreamWarm must force light surface contrast");
+            s.hub.active_alert = Some(alert.clone());
+            assert_eq!(
+                should_render_piercing_banner(&s),
+                matches!(kind, IslandAlertKind::OtpVerification | IslandAlertKind::MeetingReminder)
+            );
+            let palette = island_palette_for_style(true, IslandStyleMode::CreamWarm, false);
+            let _ = render_alert_banner(&s, &alert, &palette);
+        }
     }
 }

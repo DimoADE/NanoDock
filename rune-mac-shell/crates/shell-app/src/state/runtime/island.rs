@@ -12,6 +12,8 @@ use shell_win32::NanoIslandPreferences;
 
 use super::types::ShellRuntime;
 
+static ISLAND_PLUGIN_MOUNTS_SYNC_FN: OnceLock<fn(&ShellRuntime)> = OnceLock::new();
+
 /// Runtime hooks implemented by `crate::island_window` so `ShellRuntime` can coordinate
 /// NanoIsland without introducing a module cycle into standalone integration test harnesses.
 pub trait IslandRuntimeHooks: Send + Sync {
@@ -21,10 +23,16 @@ pub trait IslandRuntimeHooks: Send + Sync {
     fn sync_appearance(&self);
     fn recall_all_detached(&self);
     fn push_media(&self, media: IslandMediaActivity);
+    fn clear_media(&self) {}
     fn push_lyric(&self, lyric: Option<String>);
     fn push_network(&self, down_kbps: f32, up_kbps: f32);
     fn push_hud(&self, hud: IslandSystemHudActivity) -> bool;
+    fn is_visible_for_hud(&self) -> bool {
+        true
+    }
     fn on_display_topology_changed(&self);
+    fn on_cursor_monitor_changed(&self) {}
+    fn on_oled_shift_tick(&self) {}
     fn sync_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]);
     fn sync_widget_trees(&self);
     fn all_island_hwnds(&self) -> Vec<isize>;
@@ -46,11 +54,15 @@ impl ShellRuntime {
             .clone()
     }
 
-    /// Returns `true` when NanoIsland is enabled and actively takes over transient system HUDs.
+    /// Returns `true` when NanoIsland is enabled, configured for system HUDs, and currently
+    /// visible (not ecology-suppressed or hidden) so it can actively host transient HUDs.
     #[inline]
     pub fn is_island_hud_active(&self) -> bool {
         let prefs = self.island_preferences();
-        prefs.enabled && prefs.show_system_hud
+        if !(prefs.enabled && prefs.show_system_hud) {
+            return false;
+        }
+        OnceLock::get(&self.island_hooks).is_some_and(|hooks| hooks.is_visible_for_hud())
     }
 
     /// Registers the NanoIsland Rune `AppHandle`.
@@ -134,6 +146,7 @@ impl ShellRuntime {
                 let island = &mut cfg.preferences.island;
                 for slot in island.detached_plugins.drain(..) {
                     if !slot.widget_id.is_empty()
+                        && !shell_win32::is_builtin_island_page_id(&slot.widget_id)
                         && !island
                             .mounted_plugins
                             .iter()
@@ -151,6 +164,13 @@ impl ShellRuntime {
     pub fn push_island_media(&self, media: IslandMediaActivity) {
         if let Some(hooks) = OnceLock::get(&self.island_hooks) {
             hooks.push_media(media);
+        }
+    }
+
+    /// Clears stale media playback state inside NanoIsland when the player stops or closes.
+    pub fn clear_island_media(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.clear_media();
         }
     }
 
@@ -195,10 +215,38 @@ impl ShellRuntime {
         }
     }
 
+    /// Notifies NanoIsland that the cursor moved onto a different monitor (Follow-Cursor policy).
+    pub fn notify_island_cursor_monitor_changed(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.on_cursor_monitor_changed();
+        }
+    }
+
+    /// Triggers a 1-minute OLED burn-in mitigation pixel-shift step inside NanoIsland.
+    pub fn notify_island_oled_shift_tick(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.on_oled_shift_tick();
+        }
+    }
+
     /// Propagates live fullscreen & maximized monitor lists to NanoIsland avoidance policy.
     pub fn sync_island_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]) {
         if let Some(hooks) = OnceLock::get(&self.island_hooks) {
             hooks.sync_ecology(fullscreen_monitors, maximized_monitors);
+        }
+    }
+
+    /// Registers a stateless widget-controller bridge that synchronizes mounted/detached
+    /// NanoIsland `.rn` plugins whenever preferences change (avoids module cycles in tests).
+    pub fn register_island_plugin_mounts_sync_fn(f: fn(&ShellRuntime)) {
+        let _ = ISLAND_PLUGIN_MOUNTS_SYNC_FN.set(f);
+    }
+
+    /// Reconciles live mounted/detached NanoIsland `.rn` plugin instances inside the widget
+    /// worker against the latest persisted `Preferences.island`.
+    pub fn sync_island_plugin_mounts(&self) {
+        if let Some(f) = OnceLock::get(&ISLAND_PLUGIN_MOUNTS_SYNC_FN) {
+            f(self);
         }
     }
 

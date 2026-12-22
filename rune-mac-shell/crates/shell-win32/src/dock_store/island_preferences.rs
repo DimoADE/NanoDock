@@ -107,6 +107,16 @@ pub const DEFAULT_ISLAND_CATALOG_CARDS: &[&str] = &[
 /// Edge margin (in DIP) used when clamping detached widget slots back into a monitor work area.
 pub const DETACHED_SLOT_EDGE_MARGIN_DIP: i32 = 16;
 
+/// Returns `true` when `id` identifies a built-in NanoIsland page (e.g. `__media__`, `__ai__`,
+/// `media`, `network`) rather than an external `.rn` widget plugin.
+#[inline]
+pub fn is_builtin_island_page_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.starts_with("__")
+        || trimmed.eq_ignore_ascii_case("media")
+        || trimmed.eq_ignore_ascii_case("network")
+}
+
 /// Persistent placement and state of a NanoIsland plugin detached onto the desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

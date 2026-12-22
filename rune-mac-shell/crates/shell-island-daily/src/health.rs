@@ -337,10 +337,22 @@ impl HealthEngine {
             }
             self.fired_meeting_keys.insert(fire_key);
             let mins_left = (delta as u64).div_ceil(60).max(1);
+            let https_meeting_url = ev
+                .meeting_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| {
+                    u.len() > 8
+                        && u.get(..8)
+                            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+                })
+                .map(|u| format!("https://{}", &u[8..]));
             let body = if !ev.location.trim().is_empty() {
                 ev.location.clone()
-            } else if let Some(url) = &ev.meeting_url {
+            } else if let Some(url) = &https_meeting_url {
                 url.clone()
+            } else if let Some(url) = &ev.meeting_url {
+                url.trim().to_owned()
             } else {
                 ev.source_label.clone()
             };
@@ -349,8 +361,8 @@ impl HealthEngine {
                 kind: IslandAlertKind::MeetingReminder,
                 title: format!("{mins_left} 分钟后开始：{}", ev.title),
                 body,
-                action_label: ev.meeting_url.as_ref().map(|_| "立即入会".to_owned()),
-                action_payload: ev.meeting_url.clone(),
+                action_label: https_meeting_url.as_ref().map(|_| "立即入会".to_owned()),
+                action_payload: https_meeting_url,
                 ttl_secs: 30,
             });
         }

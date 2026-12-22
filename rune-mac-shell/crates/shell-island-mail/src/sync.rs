@@ -162,7 +162,7 @@ pub(crate) fn insert_parsed_message(
             title: format!("验证码 {code}"),
             body: format!("{} · {}", summary.sender, summary.subject),
             action_label: Some(format!("复制 {code}")),
-            action_payload: Some(code.clone()),
+            action_payload: Some(format!("copy_otp:{code}")),
             ttl_secs: st.otp_manager.policy().as_secs().min(30),
         });
     } else if !st.otp_only_notify && unread {
@@ -172,7 +172,7 @@ pub(crate) fn insert_parsed_message(
             title: summary.sender.clone(),
             body: summary.subject.clone(),
             action_label: Some("查看邮件".to_owned()),
-            action_payload: Some(mail_id.clone()),
+            action_payload: Some(format!("open_mail:{}", summary.mail_id)),
             ttl_secs: 10,
         });
     }

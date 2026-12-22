@@ -1,21 +1,24 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use super::controller::CaptureExclusionCache;
 use super::*;
 use crate::CompositorError;
 use crate::backdrop::{BackdropRegion, BackdropStyle};
-use crate::hit_test::{DockDropFilesEvent, RectPx};
+use crate::hit_test::{DockDragCaptureCancelReason, DockDropFilesEvent, RectPx};
 use crate::window_style::total_set_window_pos_count;
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowDisplayAffinity, GetWindowLongPtrW,
     HTCLIENT, HTTRANSPARENT, IsWindowVisible, MA_NOACTIVATE, SMTO_ABORTIFHUNG, SMTO_NORMAL,
-    SendMessageTimeoutW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SendMessageTimeoutW, SendMessageW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::w;
 
@@ -135,15 +138,21 @@ fn vertical_and_bottom_edges_avoid_dock_on_same_edge_only() {
 
 #[test]
 fn flush_to_edge_aligns_zero_gap_on_all_edges_while_preserving_floating_margins() {
-    // TopMenubarFusion & TopFloating: flush_to_edge aligns top == monitor_bounds_px.top (0 px gap).
+    // TopFloating + flush_to_edge sits cleanly beneath an active MenuBar (avoiding overlapping
+    // MenuBar left menus / right tray) and flushes to monitor top when MenuBar is hidden (0 px).
     let mut top_in = base_input();
     top_in.island_edge = IslandDockEdge::TopFloating;
     top_in.menubar_height_px = 40;
     top_in.surface_size_px = (240, 36);
     assert_eq!(compute_island_window_rect_px(&top_in).top, 48); // floating keeps menubar + 8px gap
     top_in.flush_to_edge = true;
+    assert_eq!(compute_island_window_rect_px(&top_in).top, 40);
+
+    top_in.menubar_height_px = 0;
     assert_eq!(compute_island_window_rect_px(&top_in).top, 0);
 
+    // TopMenubarFusion stays flush at monitor top even when MenuBar is active.
+    top_in.menubar_height_px = 40;
     top_in.island_edge = IslandDockEdge::TopMenubarFusion;
     assert_eq!(compute_island_window_rect_px(&top_in).top, 0);
 
@@ -321,6 +330,24 @@ fn snap_point_to_edge_detects_all_four_edges_and_thirds_alignment() {
 
     // Far outside monitor -> None
     assert_eq!(snap_point_to_edge((2400, 540), mon, thresh), None);
+
+    // Unbounded nearest_edge_for_point resolves closest of all 4 edges even from screen interior.
+    assert_eq!(
+        nearest_edge_for_point((300, 260), mon),
+        Some((IslandDockEdge::TopFloating, IslandHorizontalAlign::Left))
+    );
+    assert_eq!(
+        nearest_edge_for_point((960, 880), mon),
+        Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Center))
+    );
+    assert_eq!(
+        nearest_edge_for_point((200, 540), mon),
+        Some((IslandDockEdge::LeftVertical, IslandHorizontalAlign::Center))
+    );
+    assert_eq!(
+        nearest_edge_for_point((1750, 540), mon),
+        Some((IslandDockEdge::RightVertical, IslandHorizontalAlign::Center))
+    );
 }
 
 fn pack_lparam_xy(x: i32, y: i32) -> LPARAM {
@@ -615,4 +642,372 @@ fn file_drop_helpers_handle_null_hdrop_and_convert_multi_paths() {
             r"D:\Workspace\Folder".to_owned(),
         ]
     );
+}
+
+#[test]
+fn auto_hide_probe_rect_for_input_aligns_with_compact_projection_across_all_edges() {
+    // 1. TopFloating: placed directly below menubar_height_px (avoiding MenuBar collision and
+    //    36px jump), horizontally aligned with compact capsule for Left / Center / Right.
+    let mut top_float = base_input();
+    top_float.island_edge = IslandDockEdge::TopFloating;
+    top_float.menubar_height_px = 36;
+    top_float.scale_factor = 1.5; // probe: 108 x 9, margin: 18
+    for align in [
+        IslandHorizontalAlign::Left,
+        IslandHorizontalAlign::Center,
+        IslandHorizontalAlign::Right,
+    ] {
+        top_float.align = align;
+        let probe = compute_auto_hide_probe_rect_px_for_input(&top_float);
+        let compact = compute_island_window_rect_px(&top_float);
+        assert_eq!(probe.width(), 108);
+        assert_eq!(probe.height(), 9);
+        assert_eq!(probe.top, 36, "TopFloating probe must sit directly below MenuBar");
+        assert_eq!(probe.bottom, 45);
+        match align {
+            IslandHorizontalAlign::Left => assert_eq!(probe.left, compact.left),
+            IslandHorizontalAlign::Right => assert_eq!(probe.right, compact.right),
+            IslandHorizontalAlign::Center => {
+                let probe_cx = (probe.left + probe.right) / 2;
+                let compact_cx = (compact.left + compact.right) / 2;
+                assert!((probe_cx - compact_cx).abs() <= 1);
+            }
+        }
+    }
+    // TopFloating with hidden MenuBar (0 px) sits flush at mon.top.
+    top_float.menubar_height_px = 0;
+    top_float.align = IslandHorizontalAlign::Center;
+    assert_eq!(compute_auto_hide_probe_rect_px_for_input(&top_float).top, 0);
+
+    // 2. TopMenubarFusion: flush at mon.top and centered in menubar_safe_center_gap_px when Center.
+    let mut fusion = base_input();
+    fusion.island_edge = IslandDockEdge::TopMenubarFusion;
+    fusion.align = IslandHorizontalAlign::Center;
+    fusion.menubar_safe_center_gap_px = Some([500, 1500]); // midpoint 1000
+    let fusion_probe = compute_auto_hide_probe_rect_px_for_input(&fusion);
+    let fusion_compact = compute_island_window_rect_px(&fusion);
+    assert_eq!(fusion_probe, RectPx::new(964, 0, 1036, 6));
+    assert_eq!(
+        (fusion_probe.left + fusion_probe.right) / 2,
+        (fusion_compact.left + fusion_compact.right) / 2
+    );
+
+    // TopMenubarFusion on negative-X secondary monitor respects safe gap clamping.
+    let mut fusion_neg = fusion;
+    fusion_neg.monitor_bounds_px = RectPx::new(-1920, 0, 0, 1080);
+    fusion_neg.work_area_px = RectPx::new(-1920, 32, 0, 1080);
+    fusion_neg.menubar_safe_center_gap_px = Some([-1400, -600]); // midpoint -1000
+    let neg_probe = compute_auto_hide_probe_rect_px_for_input(&fusion_neg);
+    assert_eq!(neg_probe, RectPx::new(-1036, 0, -964, 6));
+
+    // TopMenubarFusion with non-Center align falls back to aligned_x.
+    fusion.align = IslandHorizontalAlign::Left;
+    assert_eq!(
+        compute_auto_hide_probe_rect_px_for_input(&fusion),
+        RectPx::new(12, 0, 84, 6)
+    );
+
+    // 3. BottomEdge: flush at mon.bottom without bottom dock; sits at dock.top - probe_h with bottom dock.
+    let mut bottom = base_input();
+    bottom.island_edge = IslandDockEdge::BottomEdge;
+    bottom.align = IslandHorizontalAlign::Right;
+    let bot_free = compute_auto_hide_probe_rect_px_for_input(&bottom);
+    assert_eq!(bot_free, RectPx::new(1920 - 12 - 72, 1080 - 6, 1920 - 12, 1080));
+
+    bottom.dock_edge = Some(IslandDockEdge::BottomEdge);
+    bottom.dock_rect_px = Some(RectPx::new(560, 1004, 1360, 1076));
+    let bot_dock = compute_auto_hide_probe_rect_px_for_input(&bottom);
+    assert_eq!(bot_dock.bottom, 1004);
+    assert_eq!(bot_dock.top, 1004 - 6);
+
+    // Non-matching dock edge does not displace bottom probe.
+    bottom.dock_edge = Some(IslandDockEdge::LeftVertical);
+    bottom.dock_rect_px = Some(RectPx::new(0, 200, 74, 880));
+    assert_eq!(compute_auto_hide_probe_rect_px_for_input(&bottom), bot_free);
+
+    // 4. LeftVertical & RightVertical: centered vertically within [mon.top + menubar_h, mon.bottom]
+    //    (matching compact capsule vertical center) and shifted past same-side Dock only.
+    let mut left = base_input();
+    left.island_edge = IslandDockEdge::LeftVertical;
+    left.menubar_height_px = 32;
+    left.surface_size_px = (48, 220);
+    let left_probe_free = compute_auto_hide_probe_rect_px_for_input(&left);
+    let left_compact = compute_island_window_rect_px(&left);
+    assert_eq!(left_probe_free.left, 0);
+    assert_eq!(left_probe_free.width(), 6);
+    assert_eq!(left_probe_free.height(), 72);
+    assert_eq!(
+        (left_probe_free.top + left_probe_free.bottom) / 2,
+        (left_compact.top + left_compact.bottom) / 2,
+        "LeftVertical probe must share vertical center with compact capsule"
+    );
+
+    left.dock_edge = Some(IslandDockEdge::LeftVertical);
+    left.dock_rect_px = Some(RectPx::new(0, 200, 74, 880));
+    let left_probe_dock = compute_auto_hide_probe_rect_px_for_input(&left);
+    assert_eq!(left_probe_dock.left, 74);
+    assert_eq!(left_probe_dock.right, 80);
+
+    let mut right = base_input();
+    right.island_edge = IslandDockEdge::RightVertical;
+    right.menubar_height_px = 32;
+    right.surface_size_px = (48, 220);
+    let right_probe_free = compute_auto_hide_probe_rect_px_for_input(&right);
+    let right_compact = compute_island_window_rect_px(&right);
+    assert_eq!(right_probe_free.right, 1920);
+    assert_eq!(
+        (right_probe_free.top + right_probe_free.bottom) / 2,
+        (right_compact.top + right_compact.bottom) / 2,
+        "RightVertical probe must share vertical center with compact capsule"
+    );
+
+    right.dock_edge = Some(IslandDockEdge::RightVertical);
+    right.dock_rect_px = Some(RectPx::new(1840, 200, 1920, 880));
+    let right_probe_dock = compute_auto_hide_probe_rect_px_for_input(&right);
+    assert_eq!(right_probe_dock.right, 1840);
+    assert_eq!(right_probe_dock.left, 1840 - 6);
+}
+
+#[test]
+fn is_island_rect_flush_to_edge_enforces_2px_tolerance_and_dock_downgrade() {
+    let mon = RectPx::new(0, 0, 1920, 1080);
+
+    // Empty rects always return false.
+    assert!(!is_island_rect_flush_to_edge(
+        RectPx::default(),
+        mon,
+        IslandDockEdge::TopMenubarFusion
+    ));
+    assert!(!is_island_rect_flush_to_edge(
+        RectPx::new(800, 0, 1000, 36),
+        RectPx::default(),
+        IslandDockEdge::TopMenubarFusion
+    ));
+
+    // Top edges: 0, 1, 2 px tolerance -> true; 3 px -> false.
+    for edge in [IslandDockEdge::TopMenubarFusion, IslandDockEdge::TopFloating] {
+        assert!(is_island_rect_flush_to_edge(RectPx::new(800, 0, 1040, 36), mon, edge));
+        assert!(is_island_rect_flush_to_edge(RectPx::new(800, 2, 1040, 38), mon, edge));
+        assert!(!is_island_rect_flush_to_edge(RectPx::new(800, 3, 1040, 39), mon, edge));
+    }
+
+    // TopFloating with flush_to_edge=true and active MenuBar sits below MenuBar -> not flush to physical top edge.
+    let mut top_float_mb = base_input();
+    top_float_mb.island_edge = IslandDockEdge::TopFloating;
+    top_float_mb.menubar_height_px = 32;
+    top_float_mb.flush_to_edge = true;
+    let r_below_mb = compute_island_window_rect_px(&top_float_mb);
+    assert_eq!(r_below_mb.top, 32);
+    assert!(!is_island_rect_flush_to_edge(
+        r_below_mb,
+        mon,
+        IslandDockEdge::TopFloating
+    ));
+
+    // TopFloating with flush_to_edge=true and hidden MenuBar -> flush to physical top edge.
+    top_float_mb.menubar_height_px = 0;
+    let r_top_flush = compute_island_window_rect_px(&top_float_mb);
+    assert!(is_island_rect_flush_to_edge(
+        r_top_flush,
+        mon,
+        IslandDockEdge::TopFloating
+    ));
+
+    // BottomEdge: flush without dock -> true (including 2px OLED shift); displaced by Bottom Dock -> false!
+    let mut bot = base_input();
+    bot.island_edge = IslandDockEdge::BottomEdge;
+    bot.flush_to_edge = true;
+    let r_bot_flush = compute_island_window_rect_px(&bot);
+    assert!(is_island_rect_flush_to_edge(
+        r_bot_flush,
+        mon,
+        IslandDockEdge::BottomEdge
+    ));
+    let r_bot_oled = apply_oled_shift_px(r_bot_flush, 2, -2, mon);
+    assert!(is_island_rect_flush_to_edge(
+        r_bot_oled,
+        mon,
+        IslandDockEdge::BottomEdge
+    ));
+    assert!(!is_island_rect_flush_to_edge(
+        RectPx::new(800, 1040, 1040, 1077),
+        mon,
+        IslandDockEdge::BottomEdge
+    ));
+
+    bot.dock_edge = Some(IslandDockEdge::BottomEdge);
+    bot.dock_rect_px = Some(RectPx::new(560, 1004, 1360, 1076));
+    let r_bot_dock = compute_island_window_rect_px(&bot);
+    assert!(
+        !is_island_rect_flush_to_edge(r_bot_dock, mon, IslandDockEdge::BottomEdge),
+        "same-side Bottom Dock must cause EdgeNotch -> Capsule downgrade"
+    );
+
+    // LeftVertical & RightVertical: flush vs 2px tolerance vs Dock pushback.
+    assert!(is_island_rect_flush_to_edge(
+        RectPx::new(2, 400, 50, 620),
+        mon,
+        IslandDockEdge::LeftVertical
+    ));
+    assert!(!is_island_rect_flush_to_edge(
+        RectPx::new(3, 400, 51, 620),
+        mon,
+        IslandDockEdge::LeftVertical
+    ));
+    assert!(is_island_rect_flush_to_edge(
+        RectPx::new(1870, 400, 1918, 620),
+        mon,
+        IslandDockEdge::RightVertical
+    ));
+    assert!(!is_island_rect_flush_to_edge(
+        RectPx::new(1869, 400, 1917, 620),
+        mon,
+        IslandDockEdge::RightVertical
+    ));
+
+    // Multi-monitor guard: a rect on an adjacent monitor sharing y=0 must NOT match primary monitor.
+    let adjacent_rect = RectPx::new(2100, 0, 2340, 36);
+    assert!(!is_island_rect_flush_to_edge(
+        adjacent_rect,
+        mon,
+        IslandDockEdge::TopMenubarFusion
+    ));
+    // Negative-X secondary monitor works accurately.
+    let left_mon = RectPx::new(-1920, 0, 0, 1080);
+    assert!(is_island_rect_flush_to_edge(
+        RectPx::new(-1918, 400, -1870, 620),
+        left_mon,
+        IslandDockEdge::LeftVertical
+    ));
+}
+
+#[test]
+fn live_island_surface_drag_capture_recovers_on_capturechanged_cancelmode_and_hide() {
+    let hinstance = unsafe { GetModuleHandleW(None).expect("GetModuleHandleW") };
+    let island_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-island-drag-capture"),
+            WS_POPUP,
+            400,
+            40,
+            320,
+            80,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW island")
+    };
+    let other_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-island-other"),
+            WS_POPUP,
+            100,
+            100,
+            120,
+            120,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW other")
+    };
+
+    let mut ctrl =
+        IslandSurfaceController::attach(island_hwnd.0 as isize, BackdropStyle::clear_glass())
+            .expect("attach IslandSurfaceController");
+    ctrl.set_bounds_px(RectPx::new(400, 40, 720, 120), true)
+        .expect("show island");
+    ctrl.update_hit_regions(vec![RectPx::new(20, 10, 300, 70)]);
+
+    let cancels = Arc::new(Mutex::new(Vec::<DockDragCaptureCancelReason>::new()));
+    let cancels_cb = Arc::clone(&cancels);
+    ctrl.set_drag_cancel_hook(Some(Arc::new(move |reason| {
+        cancels_cb.lock().expect("lock").push(reason);
+    })));
+
+    // 1. Real external capture steal (another HWND takes capture -> WM_CAPTURECHANGED).
+    ctrl.begin_pointer_drag_capture()
+        .expect("begin_pointer_drag_capture on WS_EX_NOACTIVATE island");
+    assert!(ctrl.is_pointer_drag_capturing());
+    assert_eq!(unsafe { GetCapture() }, island_hwnd);
+
+    unsafe {
+        let _ = SetCapture(other_hwnd);
+    }
+    assert!(!ctrl.is_pointer_drag_capturing());
+    assert_eq!(unsafe { GetCapture() }, other_hwnd);
+    assert_eq!(
+        *cancels.lock().expect("lock"),
+        vec![DockDragCaptureCancelReason::CaptureChanged]
+    );
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+
+    // 2. Synthetic WM_CAPTURECHANGED(0, 0) releases Win32 capture and invokes hook once.
+    cancels.lock().expect("lock").clear();
+    ctrl.set_pointer_drag_capture(true)
+        .expect("set_pointer_drag_capture(true)");
+    assert!(ctrl.is_pointer_drag_capturing());
+    unsafe {
+        let _ = SendMessageW(
+            island_hwnd,
+            WM_CAPTURECHANGED,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        );
+    }
+    assert!(!ctrl.is_pointer_drag_capturing());
+    assert_ne!(unsafe { GetCapture() }, island_hwnd);
+    assert_eq!(
+        *cancels.lock().expect("lock"),
+        vec![DockDragCaptureCancelReason::CaptureChanged]
+    );
+
+    // 3. WM_CANCELMODE (e.g., Alt-Tab / Win key / system modal) releases capture and invokes hook once.
+    cancels.lock().expect("lock").clear();
+    let handle = ctrl.drag_capture_handle();
+    handle
+        .begin_pointer_drag_capture()
+        .expect("handle begin_pointer_drag_capture");
+    assert!(ctrl.is_pointer_drag_capturing());
+    unsafe {
+        let _ = SendMessageW(island_hwnd, WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+    assert!(!ctrl.is_pointer_drag_capturing());
+    assert_ne!(unsafe { GetCapture() }, island_hwnd);
+    assert_eq!(
+        *cancels.lock().expect("lock"),
+        vec![DockDragCaptureCancelReason::CancelMode]
+    );
+
+    // 4. Normal end_pointer_drag_capture / set_pointer_drag_capture(false) does NOT fire cancel hook.
+    cancels.lock().expect("lock").clear();
+    ctrl.begin_pointer_drag_capture()
+        .expect("begin_pointer_drag_capture");
+    assert!(ctrl.end_pointer_drag_capture());
+    assert!(!ctrl.is_pointer_drag_capturing());
+    assert_ne!(unsafe { GetCapture() }, island_hwnd);
+    assert!(cancels.lock().expect("lock").is_empty());
+
+    // 5. hide() while capturing releases Win32 capture cleanly so hidden HWND never locks input.
+    ctrl.set_pointer_drag_capture(true)
+        .expect("begin capture before hide");
+    assert_eq!(unsafe { GetCapture() }, island_hwnd);
+    ctrl.hide().expect("hide while capturing");
+    assert!(!ctrl.is_pointer_drag_capturing());
+    assert_ne!(unsafe { GetCapture() }, island_hwnd);
+
+    drop(ctrl);
+    unsafe {
+        let _ = DestroyWindow(other_hwnd);
+        let _ = DestroyWindow(island_hwnd);
+    }
 }

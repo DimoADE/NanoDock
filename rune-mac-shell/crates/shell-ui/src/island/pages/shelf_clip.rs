@@ -7,13 +7,15 @@ use std::time::Duration;
 
 use macos_kit::MacTextStyleExt;
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
 use shell_island_core::{
     ClipboardItem, ClipboardKind, IslandAction, ShelfAction, ShelfClipSnapshot, ShelfFileEntry,
     ShelfSubTab,
 };
 
 use crate::colors::IslandPalette;
+use crate::i18n::UiLocale;
+use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
 const MAX_VISIBLE_SHELF_SLOTS: usize = 4;
@@ -138,14 +140,14 @@ fn render_icon_btn(
         .child(icon(glyph, 10.5).color(icon_fg))
 }
 
-fn render_top_bar(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
+fn render_top_bar(snap: &ShelfClipSnapshot, locale: UiLocale, palette: &IslandPalette) -> El {
     let is_shelf = snap.active_tab == ShelfSubTab::Shelf;
     let mut actions = row().key("island-shelf-quick-actions").gap(3.0).center_y();
     if is_shelf {
         actions = actions
             .child(render_ghost_action(
                 "island-shelf-pack-zip",
-                "打包",
+                loc4(locale, "打包", "封存", "壓縮", "ZIP"),
                 &MacIcon::ARCHIVE_COMPRESS,
                 palette.accent_hud,
                 true,
@@ -156,7 +158,7 @@ fn render_top_bar(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
             ))
             .child(render_ghost_action(
                 "island-shelf-sync-nanofiles",
-                "同步",
+                loc4(locale, "同步", "同步", "同步", "Sync"),
                 &MacIcon::SHARE,
                 palette.accent_network_up,
                 true,
@@ -165,7 +167,7 @@ fn render_top_bar(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
             ))
             .child(render_ghost_action(
                 "island-shelf-clear-files",
-                "清空",
+                loc4(locale, "清空", "清空", "清空", "Clear"),
                 &MacIcon::TRASH,
                 palette.accent_danger,
                 true,
@@ -175,7 +177,7 @@ fn render_top_bar(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
     } else {
         actions = actions.child(render_ghost_action(
             "island-clip-clear-unpinned",
-            "清空未固定",
+            loc4(locale, "清空未固定", "清空未釘選", "清空未固定", "Clear Unpinned"),
             &MacIcon::BROOM_CLEAN,
             palette.accent_warning,
             false,
@@ -184,6 +186,8 @@ fn render_top_bar(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
         ));
     }
 
+    let shelf_lbl = loc4(locale, "置物架", "暫存架", "暫存架", "Shelf");
+    let clip_lbl = loc4(locale, "剪贴板", "剪貼簿", "剪貼簿", "Clipboard");
     row()
         .key("island-shelf-top-bar")
         .w_full()
@@ -191,7 +195,7 @@ fn render_top_bar(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
         .center_y()
         .child(render_subtab(
             "island-shelf-tab-files",
-            format!("置物架 ({})", snap.files.len()),
+            format!("{shelf_lbl} ({})", snap.files.len()),
             &MacIcon::SHELF_TRAY,
             is_shelf,
             ShelfSubTab::Shelf,
@@ -199,7 +203,7 @@ fn render_top_bar(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
         ))
         .child(render_subtab(
             "island-shelf-tab-clip",
-            format!("剪贴板 ({})", snap.clipboard_items.len()),
+            format!("{clip_lbl} ({})", snap.clipboard_items.len()),
             &MacIcon::CLIPBOARD_TEXT,
             !is_shelf,
             ShelfSubTab::Clipboard,
@@ -219,10 +223,15 @@ fn shelf_entry_icon(entry: &ShelfFileEntry, palette: &IslandPalette) -> (&'stati
     }
 }
 
-fn render_shelf_item_header(idx: usize, entry: &ShelfFileEntry, palette: &IslandPalette) -> El {
+fn render_shelf_item_header(
+    idx: usize,
+    entry: &ShelfFileEntry,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     let (glyph, icon_color) = shelf_entry_icon(entry, palette);
     let type_tag = if entry.is_image {
-        Some("图片".to_owned())
+        Some(loc4(locale, "图片", "圖片", "圖片", "IMG").to_owned())
     } else if !entry.extension.trim().is_empty() {
         Some(entry.extension.trim().to_ascii_uppercase())
     } else {
@@ -238,12 +247,21 @@ fn render_shelf_item_header(idx: usize, entry: &ShelfFileEntry, palette: &Island
         top = top.child(
             text(tag)
                 .font(TextStyle::new(10.0, 580.0))
-                .color(palette.text_muted),
+                .color(palette.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         );
     }
     top.child(spacer()).child(render_icon_btn(
         format!("island-shelf-remove-{idx}"),
-        "移除暂存（不删源文件）",
+        loc4(
+            locale,
+            "移除暂存（不删源文件）",
+            "移除暫存（不刪來源檔）",
+            "移除暫存（不刪原檔）",
+            "Remove from shelf (keeps file)",
+        ),
         &MacIcon::XMARK,
         palette.text_muted,
         palette.accent_danger.alpha(0.20),
@@ -252,37 +270,42 @@ fn render_shelf_item_header(idx: usize, entry: &ShelfFileEntry, palette: &Island
     ))
 }
 
-fn render_shelf_item_actions(idx: usize, entry: &ShelfFileEntry, palette: &IslandPalette) -> El {
+fn render_shelf_item_actions(
+    idx: usize,
+    entry: &ShelfFileEntry,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     let id = entry.id.clone();
-    let mut actions = row().w_full().gap(2.0).center_y().child(render_ghost_action(
+    let mut actions = row().w_full().gap(3.0).center_y().child(render_icon_btn(
         format!("island-shelf-reveal-{idx}"),
-        "定位",
+        loc4(locale, "定位", "定位", "定位", "Reveal"),
         &MacIcon::FOLDER,
         palette.accent_mail,
-        true,
-        palette,
+        palette.pill_button_bg,
+        20.0,
         ShelfAction::RevealInNanoFiles(id.clone()),
     ));
     if entry.is_image {
         actions = actions
-            .child(render_ghost_action(
+            .child(render_icon_btn(
                 format!("island-shelf-ocr-{idx}"),
                 "OCR",
                 &MacIcon::OCR_TEXT_VIEWFINDER,
                 palette.accent_ai,
-                true,
-                palette,
+                palette.pill_button_bg,
+                20.0,
                 ShelfAction::OcrExtractText {
                     path_or_clip_id: id.clone(),
                 },
             ))
-            .child(render_ghost_action(
+            .child(render_icon_btn(
                 format!("island-shelf-pin-img-{idx}"),
-                "贴图",
+                loc4(locale, "贴图", "釘圖", "貼圖", "Pin Image"),
                 &MacIcon::PIN,
                 palette.accent_health,
-                true,
-                palette,
+                palette.pill_button_bg,
+                20.0,
                 ShelfAction::PinImageToDesktop {
                     path_or_clip_id: id,
                 },
@@ -291,17 +314,23 @@ fn render_shelf_item_actions(idx: usize, entry: &ShelfFileEntry, palette: &Islan
     actions
 }
 
-fn render_shelf_file_item(idx: usize, entry: &ShelfFileEntry, palette: &IslandPalette) -> El {
+fn render_shelf_file_item(
+    idx: usize,
+    entry: &ShelfFileEntry,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     let open_id = entry.id.clone();
     let size_text = if entry.is_dir {
-        "文件夹".to_owned()
+        loc4(locale, "文件夹", "資料夾", "資料夾", "Folder").to_owned()
     } else {
         format_file_size(entry.size_bytes)
     };
+    let open_prefix = loc4(locale, "打开", "開啟", "開啟", "Open");
     let open_area = col()
         .key(format!("island-shelf-open-{idx}"))
         .role("button")
-        .label(format!("打开 {}", entry.display_name))
+        .label(format!("{open_prefix} {}", entry.display_name))
         .w_full()
         .gap(2.0)
         .px(3.0)
@@ -335,9 +364,9 @@ fn render_shelf_file_item(idx: usize, entry: &ShelfFileEntry, palette: &IslandPa
         .gap(4.0)
         .radius(8.0)
         .hover(palette.card_subtle_bg)
-        .child(render_shelf_item_header(idx, entry, palette))
+        .child(render_shelf_item_header(idx, entry, locale, palette))
         .child(open_area)
-        .child(render_shelf_item_actions(idx, entry, palette))
+        .child(render_shelf_item_actions(idx, entry, locale, palette))
 }
 
 fn render_empty_state(
@@ -371,13 +400,25 @@ fn render_empty_state(
     box_el
 }
 
-fn render_shelf_view(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
+fn render_shelf_view(snap: &ShelfClipSnapshot, locale: UiLocale, palette: &IslandPalette) -> El {
     if snap.files.is_empty() {
         return render_empty_state(
             "island-shelf-empty",
             &MacIcon::SHELF_TRAY,
-            "将文件拖入灵动岛即可暂存",
-            Some("移除暂存不会删除源文件，支持打包 ZIP 与图片 OCR"),
+            loc4(
+                locale,
+                "将文件拖入灵动岛即可暂存",
+                "將檔案拖入動態島即可暫存",
+                "將檔案拖入動態島即可暫存",
+                "Drop files into NanoIsland to stage",
+            ),
+            Some(loc4(
+                locale,
+                "移除暂存不会删除源文件，支持打包 ZIP 与图片 OCR",
+                "移除暫存不會刪除來源檔，支援封存 ZIP 與圖片 OCR",
+                "移除暫存不會刪除原檔，支援壓縮 ZIP 及圖片 OCR",
+                "Removing keeps originals · ZIP & image OCR ready",
+            )),
             palette,
         );
     }
@@ -387,7 +428,7 @@ fn render_shelf_view(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
         if idx > 0 {
             slots = slots.child(el().w(0.5).h_full().fill(palette.divider.alpha(0.55)));
         }
-        slots = slots.child(render_shelf_file_item(idx, entry, palette));
+        slots = slots.child(render_shelf_file_item(idx, entry, locale, palette));
     }
     if snap.files.len() > MAX_VISIBLE_SHELF_SLOTS {
         let extra = snap.files.len() - MAX_VISIBLE_SHELF_SLOTS;
@@ -408,7 +449,12 @@ fn render_shelf_view(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
     slots
 }
 
-fn render_clip_trailing(idx: usize, item: &ClipboardItem, palette: &IslandPalette) -> El {
+fn render_clip_trailing(
+    idx: usize,
+    item: &ClipboardItem,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     let mut trailing = row().gap(2.0).center_y();
     if item.kind == ClipboardKind::ImageThumb {
         trailing = trailing
@@ -425,7 +471,7 @@ fn render_clip_trailing(idx: usize, item: &ClipboardItem, palette: &IslandPalett
             ))
             .child(render_ghost_action(
                 format!("island-clip-pin-img-{idx}"),
-                "贴图",
+                loc4(locale, "贴图", "釘圖", "貼圖", "Pin"),
                 &MacIcon::PIN,
                 palette.accent_health,
                 true,
@@ -439,7 +485,11 @@ fn render_clip_trailing(idx: usize, item: &ClipboardItem, palette: &IslandPalett
     trailing
         .child(render_icon_btn(
             format!("island-clip-toggle-pin-{idx}"),
-            if item.pinned { "取消固定" } else { "固定条目" },
+            if item.pinned {
+                loc4(locale, "取消固定", "取消釘選", "取消固定", "Unpin")
+            } else {
+                loc4(locale, "固定条目", "釘選項目", "固定項目", "Pin item")
+            },
             &MacIcon::PIN_TACK,
             pin_fg,
             palette.pill_button_bg,
@@ -448,7 +498,13 @@ fn render_clip_trailing(idx: usize, item: &ClipboardItem, palette: &IslandPalett
         ))
         .child(render_icon_btn(
             format!("island-clip-delete-{idx}"),
-            "删除剪贴板条目",
+            loc4(
+                locale,
+                "删除剪贴板条目",
+                "刪除剪貼簿項目",
+                "刪除剪貼簿項目",
+                "Delete clipboard item",
+            ),
             &MacIcon::XMARK,
             palette.text_muted,
             palette.accent_danger.alpha(0.20),
@@ -457,7 +513,12 @@ fn render_clip_trailing(idx: usize, item: &ClipboardItem, palette: &IslandPalett
         ))
 }
 
-fn render_clipboard_row(idx: usize, item: &ClipboardItem, palette: &IslandPalette) -> El {
+fn render_clipboard_row(
+    idx: usize,
+    item: &ClipboardItem,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     let copy_id = item.id.clone();
     let is_image = item.kind == ClipboardKind::ImageThumb;
     let (lead_glyph, lead_fg) = if item.pinned {
@@ -468,15 +529,21 @@ fn render_clipboard_row(idx: usize, item: &ClipboardItem, palette: &IslandPalett
         (&MacIcon::COPY_DOC, palette.text_muted)
     };
     let preview_text = if item.preview.trim().is_empty() {
-        if is_image { "图片剪贴板项".to_owned() } else { "(空文本)".to_owned() }
+        if is_image {
+            loc4(locale, "图片剪贴板项", "圖片剪貼簿項目", "圖片剪貼簿項目", "Image clip")
+                .to_owned()
+        } else {
+            loc4(locale, "(空文本)", "(空文字)", "(空文字)", "(Empty)").to_owned()
+        }
     } else {
         item.preview.clone()
     };
+    let copy_prefix = loc4(locale, "重新复制", "重新複製", "重新複製", "Copy");
 
     let mut copy_area = row()
         .key(format!("island-clip-copy-{idx}"))
         .role("button")
-        .label(format!("重新复制 {preview_text}"))
+        .label(format!("{copy_prefix} {preview_text}"))
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -505,6 +572,9 @@ fn render_clipboard_row(idx: usize, item: &ClipboardItem, palette: &IslandPalett
             text(item.source_app.clone())
                 .font(TextStyle::new(10.5, 460.0))
                 .color(palette.text_muted)
+                .max_w(80.0)
+                .shrink()
+                .min_w(0.0)
                 .truncate(),
         );
     }
@@ -519,15 +589,31 @@ fn render_clipboard_row(idx: usize, item: &ClipboardItem, palette: &IslandPalett
         .hover(palette.card_subtle_bg)
         .center_y()
         .child(copy_area)
-        .child(render_clip_trailing(idx, item, palette))
+        .child(render_clip_trailing(idx, item, locale, palette))
 }
 
-fn render_clipboard_view(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> El {
+fn render_clipboard_view(
+    snap: &ShelfClipSnapshot,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     if snap.clipboard_items.is_empty() {
         let msg = if snap.clipboard_enabled {
-            "暂无剪贴板历史记录"
+            loc4(
+                locale,
+                "暂无剪贴板历史记录",
+                "尚無剪貼簿歷史紀錄",
+                "暫無剪貼簿歷史記錄",
+                "No clipboard history yet",
+            )
         } else {
-            "剪贴板录制已暂停"
+            loc4(
+                locale,
+                "剪贴板录制已暂停",
+                "剪貼簿記錄已暫停",
+                "剪貼簿記錄已暫停",
+                "Clipboard recording paused",
+            )
         };
         return render_empty_state(
             "island-clip-empty",
@@ -543,7 +629,7 @@ fn render_clipboard_view(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> E
         if idx > 0 {
             list = list.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.55)));
         }
-        list = list.child(render_clipboard_row(idx, item, palette));
+        list = list.child(render_clipboard_row(idx, item, locale, palette));
     }
     list
 }
@@ -551,18 +637,28 @@ fn render_clipboard_view(snap: &ShelfClipSnapshot, palette: &IslandPalette) -> E
 /// Renders the NanoIsland v2 File Drop Shelf & Rich Clipboard History page.
 pub fn render_shelf_clip_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let snap = &s.hub.shelf;
+    let locale = s.locale;
     let body = match snap.active_tab {
-        ShelfSubTab::Shelf => render_shelf_view(snap, palette),
-        ShelfSubTab::Clipboard => render_clipboard_view(snap, palette),
+        ShelfSubTab::Shelf => render_shelf_view(snap, locale, palette),
+        ShelfSubTab::Clipboard => render_clipboard_view(snap, locale, palette),
     };
+    let scroll_body = col()
+        .key(format!("island-shelf-scroll-{:?}", snap.active_tab))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(body);
 
     let mut root = col()
         .key("island-page-shelf-clip")
         .w_full()
+        .h_full()
         .grow(1.0)
+        .min_h(0.0)
         .gap(6.0)
-        .child(render_top_bar(snap, palette))
-        .child(body);
+        .child(render_top_bar(snap, locale, palette))
+        .child(scroll_body);
 
     if let Some(feedback) = snap.last_feedback.as_deref().map(str::trim)
         && !feedback.is_empty()

@@ -9,12 +9,18 @@ use shell_island_core::IslandResidentKind;
 use crate::{
     UiLocale,
     colors::{fg_primary, fg_secondary, island_rgb_color},
-    island::{IslandPhase, nano_island_view},
+    island::{
+        ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL,
+        ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+        IslandDockMode, IslandPhase, copy::island_v2_page_title, nano_island_view,
+    },
     settings_window::Label,
 };
 
 use super::{
-    gallery_island::{GalleryIslandPreviewMode, build_preview_island_state},
+    gallery_island::{
+        GalleryIslandAction, GalleryIslandPreviewMode, build_preview_island_state,
+    },
     gallery_island_catalog::{
         CatalogPreviewKind, IslandCatalogCard, IslandCatalogCategory, filter_catalog_cards,
         find_catalog_card, is_catalog_card_enabled, move_catalog_card, toggle_catalog_card,
@@ -34,51 +40,6 @@ fn loc<'a>(locale: UiLocale, zh_cn: &'a str, zh_hant: &'a str, en: &'a str) -> &
     }
 }
 
-/// Top view switcher shared by both the Catalog view and the Appearance Settings view.
-pub(super) fn render_island_view_switch(s: &Gallery, theme: &MacTheme) -> El {
-    let fg = fg_primary(s.dark);
-    let accent = theme.accent_color();
-    let in_settings = s.island_studio.show_settings_panel;
-    let catalog_lbl = loc(s.locale, "组件库", "組件庫", "Catalog");
-    let settings_lbl = loc(s.locale, "外观与设置", "外觀與設定", "Appearance");
-
-    let tab = |key: &'static str, lbl: &'static str, active: bool, target_settings: bool| {
-        let (bg, hover, ink) = if active {
-            (accent, accent.alpha(0.88), Color::WHITE)
-        } else {
-            (Color::TRANSPARENT, fg.alpha(0.08), fg)
-        };
-        row()
-            .key(key)
-            .role("tab")
-            .label(lbl)
-            .h(26.0)
-            .px(10.0)
-            .radius(9.0)
-            .center()
-            .fill(bg)
-            .hover(hover)
-            .hit()
-            .on_press(move |g: &mut Gallery| g.island_studio.show_settings_panel = target_settings)
-            .child(
-                text(lbl)
-                    .font(TextStyle::new(11.5, if active { 620.0 } else { 520.0 }))
-                    .color(ink),
-            )
-    };
-
-    row()
-        .key("gallery-island-view-switch")
-        .h(34.0)
-        .px(4.0)
-        .gap(3.0)
-        .center_y()
-        .radius(11.0)
-        .fill(fg.alpha(0.07))
-        .child(tab("island-view-catalog", catalog_lbl, !in_settings, false))
-        .child(tab("island-view-settings", settings_lbl, in_settings, true))
-}
-
 fn mini_capsule_colors(dark: bool, reduced: bool) -> (Color, Color, Color) {
     let bg = match (dark, reduced) {
         (true, true) => Color::BLACK.alpha(0.92),
@@ -91,14 +52,45 @@ fn mini_capsule_colors(dark: bool, reduced: bool) -> (Color, Color, Color) {
     (bg, ink, sub)
 }
 
+fn catalog_accent_color(rgb: [u8; 3], dark: bool) -> Color {
+    if dark {
+        return island_rgb_color(rgb, 1.0);
+    }
+    let [r, g, b] = rgb;
+    // Clamp bright yellow/amber (e.g. OTP [255, 214, 10]) to WCAG AA amber-brown on light surfaces.
+    if r >= 220 && g >= 170 && b <= 40 {
+        return island_rgb_color([154, 96, 0], 1.0);
+    }
+    let lin = |c: u8| (f32::from(c) / 255.0).powf(2.2);
+    let luma = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    if luma > 0.22 {
+        let scale = (0.16 / luma).powf(1.0 / 2.2);
+        let adj = [
+            (f32::from(r) * scale).round().clamp(0.0, 255.0) as u8,
+            (f32::from(g) * scale).round().clamp(0.0, 255.0) as u8,
+            (f32::from(b) * scale).round().clamp(0.0, 255.0) as u8,
+        ];
+        return island_rgb_color(adj, 1.0);
+    }
+    island_rgb_color(rgb, 1.0)
+}
+
 fn mini_progress_bar(accent: Color, track: Color, fill_ratio: f32) -> El {
     let pct = fill_ratio.clamp(0.08, 1.0);
-    let total_w = 104.0;
-    el().w(total_w)
+    let mut bar = row()
+        .w_full()
         .h(4.0)
         .radius(2.0)
-        .fill(track)
-        .child(el().w(total_w * pct).h(4.0).radius(2.0).fill(accent))
+        .clip_rounded(2.0)
+        .fill(track);
+    if pct >= 0.999 {
+        bar = bar.child(el().h_full().grow(1.0).radius(2.0).fill(accent));
+    } else {
+        bar = bar
+            .child(el().h_full().grow(pct).radius(2.0).fill(accent))
+            .child(el().h_full().grow(1.0 - pct));
+    }
+    bar
 }
 
 fn mini_icon_two_line(
@@ -197,7 +189,7 @@ fn mini_schedule_preview(
                 .child(text(card.title(locale)).font(TextStyle::new(11.0, 620.0)).color(ink).truncate())
                 .child(spacer())
                 .child(
-                    text(card.sample_badge)
+                    text(card.sample_badge_localized(locale))
                         .font(TextStyle::new(10.0, 620.0).features("'tnum' 1"))
                         .color(accent),
                 ),
@@ -225,10 +217,11 @@ fn render_mini_preview_body(
     locale: UiLocale,
 ) -> El {
     let track = ink.alpha(0.14);
+    let badge = card.sample_badge_localized(locale);
     match card.preview_kind {
         CatalogPreviewKind::Music => mini_music_preview(card, accent, ink, track),
         CatalogPreviewKind::Pomodoro | CatalogPreviewKind::Alarm => {
-            mini_icon_two_line(card.icon, accent, card.sample_badge, card.title(locale), ink, sub)
+            mini_icon_two_line(card.icon, accent, badge, card.title(locale), ink, sub)
         }
         CatalogPreviewKind::Calendar => row()
             .w_full()
@@ -246,7 +239,7 @@ fn render_mini_preview_body(
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(2.0)
-                    .child(text(card.sample_badge).font(TextStyle::new(11.0, 620.0)).color(ink))
+                    .child(text(badge).font(TextStyle::new(11.0, 620.0)).color(ink))
                     .child(
                         text(loc(locale, "冬月十三", "冬月十三", "Solstice"))
                             .font(TextStyle::new(9.5, 480.0))
@@ -256,7 +249,7 @@ fn render_mini_preview_body(
         CatalogPreviewKind::Weather => mini_icon_two_line(
             card.icon,
             accent,
-            card.sample_badge,
+            badge,
             loc(locale, "空气优 · 24", "空氣優 · 24", "AQI 24"),
             ink,
             sub,
@@ -285,7 +278,7 @@ fn render_mini_preview_body(
                     .center()
                     .fill(accent)
                     .child(
-                        text(card.sample_badge)
+                        text(badge)
                             .font(TextStyle::new(10.0, 680.0).features("'tnum' 1"))
                             .color(Color::WHITE),
                     ),
@@ -296,7 +289,7 @@ fn render_mini_preview_body(
             mini_schedule_preview(card, accent, ink, sub, track, locale)
         }
         CatalogPreviewKind::AiQuotaBar | CatalogPreviewKind::AiTokenUsage => {
-            mini_metric_bar(card.icon, accent, card.title(locale), card.sample_badge, 0.76, ink, track)
+            mini_metric_bar(card.icon, accent, card.title(locale), badge, 0.76, ink, track)
         }
         CatalogPreviewKind::AiAgentPulse => row()
             .w_full()
@@ -309,22 +302,22 @@ fn render_mini_preview_body(
                     .min_w(0.0)
                     .gap(2.0)
                     .child(text(card.title(locale)).font(TextStyle::new(10.5, 620.0)).color(ink).truncate())
-                    .child(text(card.sample_badge).font(TextStyle::new(9.5, 600.0)).color(accent)),
+                    .child(text(badge).font(TextStyle::new(9.5, 600.0)).color(accent)),
             ),
         CatalogPreviewKind::DropShelf
         | CatalogPreviewKind::ClipboardList
         | CatalogPreviewKind::BluetoothPill
         | CatalogPreviewKind::WifiSignal => {
-            mini_icon_two_line(card.icon, accent, card.title(locale), card.sample_badge, ink, sub)
+            mini_icon_two_line(card.icon, accent, card.title(locale), badge, ink, sub)
         }
         CatalogPreviewKind::HardwareBars => {
-            mini_metric_bar(card.icon, accent, "CPU 22% · GPU 31%", card.sample_badge, 0.34, ink, track)
+            mini_metric_bar(card.icon, accent, "CPU 22% · GPU 31%", badge, 0.34, ink, track)
         }
         CatalogPreviewKind::SliderMeter => {
-            mini_metric_bar(card.icon, accent, card.title(locale), card.sample_badge, 0.68, ink, track)
+            mini_metric_bar(card.icon, accent, card.title(locale), badge, 0.68, ink, track)
         }
         CatalogPreviewKind::MailInbox => {
-            mini_icon_two_line(card.icon, accent, card.sample_badge, "IMAP IDLE", ink, sub)
+            mini_icon_two_line(card.icon, accent, badge, "IMAP IDLE", ink, sub)
         }
         CatalogPreviewKind::OtpCode => col()
             .w_full()
@@ -338,7 +331,7 @@ fn render_mini_preview_body(
                     .child(text("OTP").font(TextStyle::new(9.5, 640.0)).color(sub)),
             )
             .child(
-                text(card.sample_badge)
+                text(badge)
                     .font(TextStyle::new(16.0, 740.0).features("'tnum' 1"))
                     .color(accent),
             ),
@@ -353,8 +346,9 @@ fn render_catalog_card(
     theme: &MacTheme,
 ) -> El {
     let enabled = is_catalog_card_enabled(&s.island_studio.settings, card.id);
+    let selected = s.island_studio.preview_page_id.as_deref() == Some(card.preview_page_id);
     let accent = theme.accent_color();
-    let card_accent = island_rgb_color(card.accent_rgb, 1.0);
+    let card_accent = catalog_accent_color(card.accent_rgb, s.dark);
     let fg = fg_primary(s.dark);
     let sub = fg_secondary(s.dark);
     let (pill_bg, pill_ink, pill_sub) = mini_capsule_colors(s.dark, s.reduced);
@@ -448,7 +442,7 @@ fn render_catalog_card(
                 .child(icon(btn_icon, 12.5).color(btn_ink)),
         );
 
-    col()
+    let card_el = col()
         .key(format!("island-card-{card_id}"))
         .w(card_w)
         .h(CARD_H)
@@ -456,9 +450,18 @@ fn render_catalog_card(
         .gap(8.0)
         .radius(15.0)
         .continuous_corners()
-        .fill(fg.alpha(if s.dark { 0.055 } else { 0.045 }))
+        .fill(if selected {
+            accent.alpha(if s.dark { 0.12 } else { 0.08 })
+        } else {
+            fg.alpha(if s.dark { 0.055 } else { 0.045 })
+        })
         .child(preview_stage)
-        .child(footer)
+        .child(footer);
+    if selected {
+        card_el.border(1.25, accent.alpha(0.75))
+    } else {
+        card_el
+    }
 }
 
 fn render_catalog_grid_pane(s: &Gallery, lib_w: f32, body_h: f32, theme: &MacTheme) -> El {
@@ -469,8 +472,7 @@ fn render_catalog_grid_pane(s: &Gallery, lib_w: f32, body_h: f32, theme: &MacThe
     let cards = filter_catalog_cards(cat, &s.query.text, s.locale);
 
     let search = row()
-        .grow(1.0)
-        .min_w(0.0)
+        .w_full()
         .h(34.0)
         .gap(8.0)
         .px(12.0)
@@ -488,13 +490,6 @@ fn render_catalog_grid_pane(s: &Gallery, lib_w: f32, body_h: f32, theme: &MacThe
                 .placeholder(strings.widget_gallery_search, sub)
                 .on_edit(|g: &mut Gallery| &mut g.query),
         );
-
-    let top_bar = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(search)
-        .child(render_island_view_switch(s, theme));
 
     let heading_icon = cat.map_or(&MacIcon::ISLAND_PILL, IslandCatalogCategory::icon);
     let heading_text = cat.map_or_else(
@@ -552,7 +547,7 @@ fn render_catalog_grid_pane(s: &Gallery, lib_w: f32, body_h: f32, theme: &MacThe
         .px(18.0)
         .pt(14.0)
         .gap(12.0)
-        .child(top_bar)
+        .child(search)
         .child(category_header)
         .child(grid_scroll)
 }
@@ -566,7 +561,7 @@ fn render_mounted_card_row(
 ) -> El {
     let fg = fg_primary(s.dark);
     let sub = fg_secondary(s.dark);
-    let accent = island_rgb_color(card.accent_rgb, 1.0);
+    let accent = catalog_accent_color(card.accent_rgb, s.dark);
     let row_bg = theme.window_bg().alpha(if s.dark { 0.62 } else { 0.76 });
     let card_id = card.id;
 
@@ -661,20 +656,36 @@ fn render_mounted_card_row(
 fn render_right_live_capsule(s: &Gallery, preview_w: f32) -> El {
     let live_canvas = ((preview_w - 36.0).max(240.0), 66.0);
     let mut compact_state = build_preview_island_state(s, live_canvas);
+    // Always force horizontal capsule orientation so vertical dock mode is never squashed into 66px.
+    compact_state.config.dock_mode = IslandDockMode::TopFloating;
     compact_state.phase = IslandPhase::Compact;
     compact_state.expand_progress.snap(0.0);
     compact_state.config.scale_percent = 95;
     let mut preview_slots = Vec::with_capacity(3);
-    if s.island_studio.settings.show_resident_clock {
-        preview_slots.push(IslandResidentKind::Clock);
+    if let Some(page_id) = s.island_studio.preview_page_id.as_deref() {
+        let primary_slot = match page_id {
+            ISLAND_PAGE_MEDIA => Some(IslandResidentKind::MediaLyric),
+            ISLAND_PAGE_DAILY => Some(IslandResidentKind::Focus),
+            ISLAND_PAGE_AI => Some(IslandResidentKind::AiQuota),
+            ISLAND_PAGE_PERFORMANCE | ISLAND_PAGE_NETWORK => Some(IslandResidentKind::Performance),
+            ISLAND_PAGE_DEVICES => Some(IslandResidentKind::Bluetooth),
+            ISLAND_PAGE_MAIL | ISLAND_PAGE_SHELF_CLIP => Some(IslandResidentKind::Clock),
+            _ => None,
+        };
+        if let Some(slot) = primary_slot {
+            preview_slots.push(slot);
+        }
     }
-    if s.island_studio.settings.show_media_lyrics {
-        preview_slots.push(IslandResidentKind::MediaLyric);
-    }
-    if s.island_studio.settings.enable_ai && preview_slots.len() < 3 {
-        preview_slots.push(IslandResidentKind::AiQuota);
-    } else if s.island_studio.settings.enable_performance && preview_slots.len() < 3 {
-        preview_slots.push(IslandResidentKind::Performance);
+    let candidates = [
+        (s.island_studio.settings.show_resident_clock, IslandResidentKind::Clock),
+        (s.island_studio.settings.show_media_lyrics, IslandResidentKind::MediaLyric),
+        (s.island_studio.settings.enable_ai, IslandResidentKind::AiQuota),
+        (s.island_studio.settings.enable_performance, IslandResidentKind::Performance),
+    ];
+    for (allowed, kind) in candidates {
+        if allowed && preview_slots.len() < 3 && !preview_slots.contains(&kind) {
+            preview_slots.push(kind);
+        }
     }
     if preview_slots.is_empty() {
         preview_slots.push(IslandResidentKind::Clock);
@@ -689,6 +700,33 @@ fn render_right_live_capsule(s: &Gallery, preview_w: f32) -> El {
         .center()
         .inert()
         .child(nano_island_view(&compact_state))
+}
+
+fn render_preview_selection_badge(s: &Gallery, accent: Color, fg: Color) -> Option<El> {
+    let page_id = s.island_studio.preview_page_id.as_deref()?;
+    let title = island_v2_page_title(page_id, s.locale);
+    let prefix = loc(s.locale, "正在预览", "正在預覽", "Previewing");
+    Some(
+        row()
+            .key("island-preview-selection-badge")
+            .w_full()
+            .px(10.0)
+            .py(5.0)
+            .gap(6.0)
+            .radius(9.0)
+            .fill(accent.alpha(if s.dark { 0.16 } else { 0.11 }))
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(accent))
+            .child(
+                text(format!("{prefix} · {title}"))
+                    .font(TextStyle::new(11.0, 580.0))
+                    .color(fg)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            ),
+    )
 }
 
 fn render_right_preview_pane(s: &Gallery, preview_w: f32, body_h: f32, theme: &MacTheme) -> El {
@@ -783,7 +821,7 @@ fn render_right_preview_pane(s: &Gallery, preview_w: f32, body_h: f32, theme: &M
         .child(mounted_list);
 
     let section_lbl = loc(s.locale, "已挂载组件", "已掛載組件", "Active Cards");
-    col()
+    let mut pane = col()
         .key("gallery-island-preview-pane")
         .w(preview_w)
         .h(body_h)
@@ -793,7 +831,11 @@ fn render_right_preview_pane(s: &Gallery, preview_w: f32, body_h: f32, theme: &M
         .clip_rounded(0.0)
         .child(gallery_misty_backdrop(preview_w, body_h, s.dark, s.reduced, 0))
         .child(header)
-        .child(live_capsule)
+        .child(live_capsule);
+    if let Some(badge) = render_preview_selection_badge(s, accent, fg) {
+        pane = pane.child(badge);
+    }
+    pane
         .child(
             row()
                 .w_full()
@@ -809,13 +851,16 @@ fn render_right_preview_pane(s: &Gallery, preview_w: f32, body_h: f32, theme: &M
                         .center()
                         .gap(4.0)
                         .role("button")
-                        .label(loc(s.locale, "完整预览与外观", "完整預覽與外觀", "Full Preview"))
+                        .label(loc(s.locale, "外观设置…", "外觀設定…", "Appearance…"))
                         .hover(fg.alpha(0.09))
                         .hit()
-                        .on_press(|g: &mut Gallery| g.island_studio.show_settings_panel = true)
+                        .on_press(|g: &mut Gallery| {
+                            g.island_studio
+                                .emit_action(GalleryIslandAction::OpenIslandSettings);
+                        })
                         .child(icon(&MacIcon::SLIDERS_HORIZONTAL, 11.0).color(accent))
                         .child(
-                            text(loc(s.locale, "完整预览与外观", "完整預覽與外觀", "Full Preview"))
+                            text(loc(s.locale, "外观设置…", "外觀設定…", "Appearance…"))
                                 .font(TextStyle::new(11.0, 560.0))
                                 .color(accent),
                         ),

@@ -7,22 +7,23 @@ use macos_kit::icons::MacIcon;
 use rune::{Cx, Drag, El, Phase, Spring, TextStyle, col, el, icon, row, spacer, text};
 use shell_widget_ir::{CallbackToken, WidgetBackground, WidgetRenderMode, WidgetTree};
 
-use crate::colors::{island_palette_for_style, island_rgb_color};
+use crate::colors::{island_palette_for_style_tinted, island_rgb_color};
 use crate::i18n::UiLocale;
 use crate::motion::SPRING_ISLAND_DETACH;
 use crate::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
-use super::capsule::island_surface_chrome;
+use super::capsule::island_surface_chrome_with_blur;
 use super::copy::island_copy;
 use super::expanded::stable_widget_instance_id;
 use super::state::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandMediaActivity, IslandNetworkActivity,
-    IslandStyleMode, format_network_rate,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandDragPhase, IslandMediaActivity,
+    IslandNetworkActivity, IslandStyleMode, format_network_rate,
 };
 
 pub type DetachedMergeCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type DetachedPinCallback = Arc<dyn Fn(String, bool) + Send + Sync>;
 pub type DetachedDragCallback = Arc<dyn Fn(String, [f32; 2]) + Send + Sync>;
+pub type DetachedDragPhaseCallback = Arc<dyn Fn(String, IslandDragPhase, [f32; 2]) + Send + Sync>;
 pub type DetachedWidgetActionCallback = Arc<dyn Fn(CallbackToken) + Send + Sync>;
 
 /// Host callback bindings for a detached floating NanoIsland window.
@@ -31,6 +32,7 @@ pub struct DetachedIslandCallbacks {
     pub on_merge_back: Option<DetachedMergeCallback>,
     pub on_toggle_pin: Option<DetachedPinCallback>,
     pub on_drag_delta: Option<DetachedDragCallback>,
+    pub on_drag_phase: Option<DetachedDragPhaseCallback>,
     pub on_widget_action: Option<DetachedWidgetActionCallback>,
 }
 
@@ -40,6 +42,7 @@ impl fmt::Debug for DetachedIslandCallbacks {
             .field("on_merge_back", &self.on_merge_back.is_some())
             .field("on_toggle_pin", &self.on_toggle_pin.is_some())
             .field("on_drag_delta", &self.on_drag_delta.is_some())
+            .field("on_drag_phase", &self.on_drag_phase.is_some())
             .field("on_widget_action", &self.on_widget_action.is_some())
             .finish()
     }
@@ -60,7 +63,15 @@ pub struct DetachedIslandState {
     pub pinned: bool,
     pub hovered: bool,
     pub merging_proximity: bool,
+    /// When `true`, the main island's unified GPU Liquid Bridge canvas is actively rendering this
+    /// pill; the standalone window stays alive (preserving Win32 mouse capture) with zero visible
+    /// chrome until the drag either merges or pulls apart past `80 DIP`.
+    pub hidden_for_bridge: bool,
     pub scale_percent: u32,
+    pub blur_percent: u32,
+    pub instance_id: Option<u64>,
+    pub album_accent_rgb: Option<[u8; 3]>,
+    pub hub_summary: Option<String>,
     pub tree: Option<WidgetTree>,
     pub media_fallback: Option<IslandMediaActivity>,
     pub network_fallback: Option<IslandNetworkActivity>,
@@ -83,7 +94,12 @@ impl DetachedIslandState {
             pinned: false,
             hovered: false,
             merging_proximity: false,
+            hidden_for_bridge: false,
             scale_percent: 100,
+            blur_percent: 100,
+            instance_id: None,
+            album_accent_rgb: None,
+            hub_summary: None,
             tree: None,
             media_fallback: None,
             network_fallback: None,
@@ -99,9 +115,35 @@ impl DetachedIslandState {
     }
 }
 
+fn dispatch_detached_drag(state: &mut DetachedIslandState, d: &mut Drag, _tx: &mut rune::Tx) {
+    let phase = match d.phase {
+        Phase::Down => IslandDragPhase::Down,
+        Phase::Move => IslandDragPhase::Move,
+        Phase::Up => {
+            if d.cancelled() {
+                IslandDragPhase::Cancel
+            } else {
+                IslandDragPhase::Up
+            }
+        }
+    };
+    if let Some(cb) = &state.callbacks.on_drag_phase {
+        cb(state.widget_id.clone(), phase, [d.dx, d.dy]);
+    } else if d.phase == Phase::Move
+        && let Some(cb) = &state.callbacks.on_drag_delta
+    {
+        cb(state.widget_id.clone(), [d.dx, d.dy]);
+    }
+}
+
 fn render_detached_header(s: &DetachedIslandState) -> El {
     let copy = island_copy(s.locale);
-    let palette = island_palette_for_style(s.dark_mode, s.style_mode, s.reduce_transparency);
+    let palette = island_palette_for_style_tinted(
+        s.dark_mode,
+        s.style_mode,
+        s.reduce_transparency,
+        s.album_accent_rgb,
+    );
     let accent = island_rgb_color(s.accent_rgb, 0.95);
 
     let drag_handle = row()
@@ -114,13 +156,7 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
         .shrink()
         .min_w(0.0)
         .hit()
-        .on_drag(|state: &mut DetachedIslandState, d: &mut Drag, _| {
-            if d.phase == Phase::Move
-                && let Some(cb) = &state.callbacks.on_drag_delta
-            {
-                cb(state.widget_id.clone(), [d.dx, d.dy]);
-            }
-        })
+        .on_drag(dispatch_detached_drag)
         .child(el().size(6.0, 6.0).radius(3.0).fill(accent))
         .child(
             text(s.title.clone())
@@ -189,27 +225,35 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
 
 fn render_detached_body(s: &DetachedIslandState) -> El {
     let copy = island_copy(s.locale);
-    let palette = island_palette_for_style(s.dark_mode, s.style_mode, s.reduce_transparency);
+    let palette = island_palette_for_style_tinted(
+        s.dark_mode,
+        s.style_mode,
+        s.reduce_transparency,
+        s.album_accent_rgb,
+    );
 
     if let Some(tree) = &s.tree {
-        let dark_effective = s.dark_mode;
+        let surface_dark = s.dark_mode && !s.style_mode.is_cream_warm();
         let widget_palette = resolve_widget_palette(
             &WidgetBackground::SystemGlass,
             WidgetRenderMode::FullColor,
-            dark_effective,
+            surface_dark,
             s.reduce_transparency,
             s.hovered,
             false,
         );
+        let inst_id = s
+            .instance_id
+            .unwrap_or_else(|| stable_widget_instance_id(&s.widget_id));
         return el()
             .key(format!("detached-widget-tree-{}", s.widget_id))
             .w_full()
             .grow(1.0)
             .child(render_widget_tree_localized(
-                stable_widget_instance_id(&s.widget_id),
+                inst_id,
                 tree,
                 &widget_palette,
-                dark_effective,
+                surface_dark,
                 s.locale,
                 s.callbacks.on_widget_action.clone(),
             ));
@@ -265,6 +309,20 @@ fn render_detached_body(s: &DetachedIslandState) -> El {
             );
     }
 
+    if let Some(hub_text) = s
+        .hub_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return text(hub_text)
+            .key("detached-hub-summary")
+            .font(TextStyle::new(11.5, 540.0))
+            .color(palette.text_primary)
+            .truncate()
+            .motion(Spring::NONE);
+    }
+
     let fallback = if s.summary.trim().is_empty() {
         copy.empty_idle
     } else {
@@ -279,8 +337,28 @@ fn render_detached_body(s: &DetachedIslandState) -> El {
 
 /// Declarative Rune view for a standalone detached floating NanoIsland module.
 pub fn detached_island_view(s: &DetachedIslandState) -> El {
-    let palette = island_palette_for_style(s.dark_mode, s.style_mode, s.reduce_transparency);
     let (w, h) = s.size_dip();
+    if s.hidden_for_bridge {
+        // Keep the keyed drag handle mounted & transparent so Win32 mouse capture stays intact
+        // while the main island's unified GPU Liquid Bridge canvas renders the merged capsules.
+        return el()
+            .key(format!("detached-island-{}", s.widget_id))
+            .size(w, h)
+            .motion(Spring::NONE)
+            .child(
+                el().key("detached-drag-handle")
+                    .size(w, h)
+                    .hit()
+                    .on_drag(dispatch_detached_drag),
+            );
+    }
+
+    let palette = island_palette_for_style_tinted(
+        s.dark_mode,
+        s.style_mode,
+        s.reduce_transparency,
+        s.album_accent_rgb,
+    );
 
     let inner = col()
         .key(format!("detached-island-content-{}", s.widget_id))
@@ -305,11 +383,12 @@ pub fn detached_island_view(s: &DetachedIslandState) -> El {
         })
         .child(inner);
 
-    island_surface_chrome(
+    island_surface_chrome_with_blur(
         base,
         s.style_mode,
         s.dark_mode,
         s.reduce_transparency,
+        Some(s.blur_percent),
         20.0,
         &palette,
     )

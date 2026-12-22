@@ -4,7 +4,7 @@ use shell_ui::{
     popover::gallery_window::{self, Gallery},
     radial_menu_view,
     settings_window::{
-        self, Change, Control, Label, PAGE_COMPONENTS, PAGE_MONITOR_GENERAL,
+        self, Change, Control, Label, PAGE_COMPONENTS, PAGE_ISLAND_GENERAL, PAGE_MONITOR_GENERAL,
         PAGE_MONITOR_GOVERNOR, PAGES, RadialOptionData, SettingsState, ShortcutControlData,
         ShortcutStatus, key_event_to_chord,
     },
@@ -404,8 +404,8 @@ fn radial_menu_view_renders_sectors_and_hub_across_appearances() {
 fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
     // Pages 0..17 remain strictly immutable; 18..=20 are NanoFiles, 21..=22 are NanoShot,
     // 23..=24 are NanoMonitor, 25..=26 are NanoSearch, 27..=28 are NanoArchive, 29 is NanoAppManager,
-    // and 30 is Components.
-    assert_eq!(settings_window::PAGES.len(), 31);
+    // 30 is Components, and 31 is NanoIsland General & Appearance.
+    assert_eq!(settings_window::PAGES.len(), 32);
     assert_eq!(settings_window::PAGES[0], Label::General);
     assert_eq!(settings_window::PAGES[17], Label::Shortcuts);
     assert_eq!(settings_window::PAGES[18], Label::FilesGeneral);
@@ -421,6 +421,7 @@ fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
     assert_eq!(settings_window::PAGES[28], Label::ArchiveAssociation);
     assert_eq!(settings_window::PAGES[29], Label::AppMgrGeneral);
     assert_eq!(settings_window::PAGES[PAGE_COMPONENTS], Label::Components);
+    assert_eq!(settings_window::PAGES[PAGE_ISLAND_GENERAL], Label::IslandGeneral);
 
     // Every new NanoFiles label translates cleanly across all 4 locales with no layout units.
     for &locale in UiLocale::ALL {
@@ -548,7 +549,7 @@ fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
 
 #[test]
 fn settings_nanomonitor_pages_render_and_dispatch_changes() {
-    assert_eq!(PAGES.len(), 31);
+    assert_eq!(PAGES.len(), 32);
     assert_eq!(PAGE_MONITOR_GENERAL, 23);
     assert_eq!(PAGE_MONITOR_GOVERNOR, 24);
     assert_eq!(settings_window::PAGE_SEARCH_GENERAL, 25);
@@ -1007,6 +1008,7 @@ fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close
     assert!(rt.find("settings-components-first-run-header").is_some());
     assert!(rt.find("settings-components-lock-notice").is_none());
     assert!(rt.find("settings-component-switch-nanocenter").is_some());
+    assert!(rt.find("settings-component-switch-nanoisland").is_some());
     assert!(rt.find("settings-component-switch-nanosearch").is_some());
     assert!(rt.find("settings-component-switch-nanofiles").is_some());
     assert!(rt.find("settings-components-save").is_some());
@@ -1020,9 +1022,11 @@ fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close
     );
     assert!(rt.find("settings-components-lock-notice").is_some());
 
-    // Toggling NanoFiles & NanoSearch updates draft without dispatching SaveComponents yet.
+    // Toggling NanoIsland, NanoFiles & NanoSearch updates draft without dispatching SaveComponents yet.
+    click(&mut rt, "settings-component-switch-nanoisland");
     click(&mut rt, "settings-component-switch-nanofiles");
     click(&mut rt, "settings-component-switch-nanosearch");
+    assert!(!rt.state.component_draft.nanoisland);
     assert!(!rt.state.component_draft.nanofiles);
     assert!(!rt.state.component_draft.nanosearch);
     assert!(events.lock().unwrap().is_empty());
@@ -1039,6 +1043,7 @@ fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close
             Change::SaveComponents(sel) => {
                 assert!(sel.nanodock_taskbar);
                 assert!(sel.nanocenter_start_menu);
+                assert!(!sel.nanoisland);
                 assert!(!sel.nanosearch);
                 assert!(!sel.nanofiles);
             }
@@ -1074,14 +1079,12 @@ fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close
 }
 
 #[test]
-fn gallery_island_visual_studio_switches_updates_and_renders_cleanly() {
-    use shell_ui::popover::gallery_island::{
-        GalleryIslandAction, GalleryIslandPreviewMode, GalleryIslandState,
-    };
+fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
+    use shell_ui::popover::gallery_island::{GalleryIslandAction, GalleryIslandState};
 
     let actions = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&actions);
-    let mut state = Gallery {
+    let state = Gallery {
         locale: UiLocale::ZhCn,
         island_studio: GalleryIslandState {
             on_action: Some(Arc::new(move |act| log.lock().unwrap().push(act))),
@@ -1089,7 +1092,6 @@ fn gallery_island_visual_studio_switches_updates_and_renders_cleanly() {
         },
         ..Default::default()
     };
-    state.island_studio.settings.detached_count = 2;
 
     let mut rt = Runtime::new(
         state,
@@ -1111,6 +1113,9 @@ fn gallery_island_visual_studio_switches_updates_and_renders_cleanly() {
     assert!(rt.state.island_studio.active);
     assert!(!rt.state.workshop.active);
     assert!(rt.find("gallery-island-catalog-workspace").is_some());
+    // Appearance settings form must NOT be embedded inside Widget Library.
+    assert!(rt.find("gallery-island-view-switch").is_none());
+    assert!(rt.find("gallery-island-controls-scroll").is_none());
 
     // Select AI category and toggle a catalog card.
     click(&mut rt, "gallery-island-cat-ai");
@@ -1133,168 +1138,78 @@ fn gallery_island_visual_studio_switches_updates_and_renders_cleanly() {
         .iter()
         .any(|id| id == "ai.dimo"));
 
-    // Switch to Appearance & Behavior WYSIWYG preview + settings panel.
-    click(&mut rt, "island-view-settings");
-    assert!(rt.find("gallery-island-pane").is_some());
-    assert!(rt.find("gallery-island-stage").is_some());
-    assert!(rt.find("gallery-island-live-host").is_some());
-
-    // Switch through all 4 preview modes.
-    for (key, mode) in [
-        ("gallery-island-mode-expanded", GalleryIslandPreviewMode::Expanded),
-        ("gallery-island-mode-vertical", GalleryIslandPreviewMode::Vertical),
-        ("gallery-island-mode-bridge", GalleryIslandPreviewMode::LiquidBridge),
-        ("gallery-island-mode-compact", GalleryIslandPreviewMode::Compact),
-    ] {
-        click(&mut rt, key);
-        assert_eq!(rt.state.island_studio.preview_mode, mode);
-        if mode == GalleryIslandPreviewMode::LiquidBridge {
-            assert!(rt.find("gallery-island-bridge-controls").is_some());
-            click(&mut rt, "gallery-island-gap-48");
-            assert!((rt.state.island_studio.bridge_gap_dip - 48.0).abs() < 1e-3);
-        }
+    // Clicking "外观设置…" opens the Settings window NanoIsland page via OpenIslandSettings.
+    click(&mut rt, "island-open-appearance-link");
+    {
+        let captured = actions.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|a| matches!(a, GalleryIslandAction::OpenIslandSettings)),
+            "{captured:?}"
+        );
     }
 
-    // Toggle Enable switch, Shape Style (Capsule <-> EdgeNotch), & Dock mode -> emits Update.
-    click(&mut rt, "gallery-island-enable");
-    assert!(rt.state.island_studio.settings.enabled);
-    assert_eq!(rt.state.island_studio.settings.shape_style, 0);
-    assert!(rt.find("gallery-island-notch-frame").is_none());
-    let shape_seg = rect_of(&rt, "gallery-island-shape-style");
-    let notch_x = shape_seg[0] + shape_seg[2] * 0.78;
-    let notch_y = shape_seg[1] + shape_seg[3] * 0.5;
-    rt.pointer_move(notch_x, notch_y);
-    rt.pointer_down(notch_x, notch_y);
-    rt.pointer_up(notch_x, notch_y);
-    rt.frame(0.03);
-    assert_eq!(rt.state.island_studio.settings.shape_style, 1);
-    assert!(rt.find("gallery-island-notch-frame").is_some());
-    let cap_x = shape_seg[0] + shape_seg[2] * 0.22;
-    rt.pointer_move(cap_x, notch_y);
-    rt.pointer_down(cap_x, notch_y);
-    rt.pointer_up(cap_x, notch_y);
-    rt.frame(0.03);
-    assert_eq!(rt.state.island_studio.settings.shape_style, 0);
-    assert!(rt.find("gallery-island-notch-frame").is_none());
-
-    // Switch through all material skins (Frosted=2, Classic=1, CreamWarm=3, FloatingCloud=4).
-    click(&mut rt, "gallery-island-style-2");
-    assert_eq!(rt.state.island_studio.settings.style_mode, 2);
-    click(&mut rt, "gallery-island-style-1");
-    assert_eq!(rt.state.island_studio.settings.style_mode, 1);
-    click(&mut rt, "gallery-island-style-3");
-    assert_eq!(rt.state.island_studio.settings.style_mode, 3);
-    click(&mut rt, "gallery-island-style-4");
-    assert_eq!(rt.state.island_studio.settings.style_mode, 4);
-
-    let scheme_seg = rect_of(&rt, "gallery-island-color-scheme");
-    let light_x = scheme_seg[0] + scheme_seg[2] * 0.50;
-    let scheme_y = scheme_seg[1] + scheme_seg[3] * 0.5;
-    rt.pointer_move(light_x, scheme_y);
-    rt.pointer_down(light_x, scheme_y);
-    rt.pointer_up(light_x, scheme_y);
-    rt.frame(0.03);
-    assert_eq!(rt.state.island_studio.settings.color_scheme, 1);
-    let dark_x = scheme_seg[0] + scheme_seg[2] * 0.85;
-    rt.pointer_move(dark_x, scheme_y);
-    rt.pointer_down(dark_x, scheme_y);
-    rt.pointer_up(dark_x, scheme_y);
-    rt.frame(0.03);
-    assert_eq!(rt.state.island_studio.settings.color_scheme, 2);
-
-    click(&mut rt, "gallery-island-dock-2");
-    assert_eq!(rt.state.island_studio.settings.dock_mode, 2);
-    assert!(rt.find("gallery-island-align").is_none());
-    click(&mut rt, "gallery-island-dock-0");
-    assert_eq!(rt.state.island_studio.settings.dock_mode, 0);
-    assert!(rt.find("gallery-island-align").is_some());
-
-    // Scroll controls down and toggle plugin + click Recall & Open Workshop.
-    let vp = rect_of(&rt, "gallery-island-controls-scroll");
-    let cx = vp[0] + vp[2] * 0.5;
-    let cy = vp[1] + vp[3] * 0.5;
-    rt.pointer_move(cx, cy);
-    for _ in 0..24 {
-        rt.wheel(cx, cy, -280.0);
-        rt.frame(0.016);
+    // Render catalog cleanly across Light, Dark, and Reduce Transparency.
+    for (dark, reduced) in [(false, false), (true, false), (true, true), (false, true)] {
+        let mut g = Gallery {
+            locale: UiLocale::ZhCn,
+            dark,
+            reduced,
+            ..Default::default()
+        };
+        g.select_island();
+        let mut preview_rt = Runtime::new(
+            g,
+            gallery_window::view,
+            gallery_window::SIZE,
+            Env::new(dark, 1.0),
+        );
+        preview_rt.frame(0.0);
+        assert!(preview_rt.find("gallery-island-catalog-workspace").is_some());
+        assert!(preview_rt.find("island-right-live-capsule").is_some());
     }
-    for _ in 0..6 {
-        rt.frame(0.05);
-    }
-    click(&mut rt, "gallery-island-plugin-system_pulse");
-    assert!(
-        rt.state
-            .island_studio
-            .settings
-            .mounted_plugins
-            .iter()
-            .any(|p| p == "system_pulse")
+
+    // Verify Settings window hosts PAGE_ISLAND_GENERAL under NanoIslandGroup and dispatches edits.
+    let settings_events = Arc::new(Mutex::new(Vec::new()));
+    let slog = Arc::clone(&settings_events);
+    let mut st = SettingsState {
+        page: PAGE_ISLAND_GENERAL,
+        on_change: Some(Arc::new(move |ev| slog.lock().unwrap().push(ev))),
+        ..Default::default()
+    };
+    st.data.locale = UiLocale::ZhCn;
+    st.data.pages[PAGE_ISLAND_GENERAL] = vec![
+        (Label::IslandSectionGeneral, Control::Section),
+        (Label::IslandEnable, Control::Switch(false)),
+        (
+            Label::IslandShapeStyle,
+            Control::Choice(0, vec!["悬浮胶囊", "贴边刘海"]),
+        ),
+        (Label::IslandResetDetached, Control::Command),
+    ];
+    let mut srt = Runtime::new(
+        st,
+        settings_window::view,
+        settings_window::SIZE,
+        Env::new(true, 1.0),
     );
-    click(&mut rt, "gallery-island-recall-detached");
-    click(&mut rt, "gallery-island-open-workshop");
-    assert!(rt.state.workshop.active);
-    assert!(!rt.state.island_studio.active);
-    assert!(rt.state.island_only);
-
-    let captured = actions.lock().unwrap();
+    srt.frame(0.0);
+    assert!(srt.find("settings-nav-NanoIslandGroup").is_some());
+    assert!(srt.find("settings-tab-31").is_some());
+    click(&mut srt, "settings-IslandEnable-1-switch");
+    click(&mut srt, "settings-IslandResetDetached-3");
+    let captured = settings_events.lock().unwrap();
     assert!(
         captured
             .iter()
-            .any(|a| matches!(a, GalleryIslandAction::Update(cfg) if cfg.enabled)),
+            .any(|ev| matches!(ev, Change::Set(Label::IslandEnable, 1))),
         "{captured:?}"
     );
     assert!(
         captured
             .iter()
-            .any(|a| matches!(a, GalleryIslandAction::Update(cfg) if cfg.shape_style == 1)),
+            .any(|ev| matches!(ev, Change::Command(Label::IslandResetDetached))),
         "{captured:?}"
     );
-    assert!(
-        captured
-            .iter()
-            .any(|a| matches!(a, GalleryIslandAction::RecallAllDetached)),
-        "{captured:?}"
-    );
-    assert!(
-        captured
-            .iter()
-            .any(|a| matches!(a, GalleryIslandAction::OpenIslandWorkshop)),
-        "{captured:?}"
-    );
-
-    // Render cleanly across Light, Dark, and Reduce Transparency in all preview modes & shapes.
-    for shape_style in [0u32, 1u32] {
-        for (dark, reduced) in [(false, false), (true, false), (true, true), (false, true)] {
-            for mode in [
-                GalleryIslandPreviewMode::Compact,
-                GalleryIslandPreviewMode::Expanded,
-                GalleryIslandPreviewMode::Vertical,
-                GalleryIslandPreviewMode::LiquidBridge,
-            ] {
-                let mut g = Gallery {
-                    locale: UiLocale::EnUs,
-                    dark,
-                    reduced,
-                    ..Default::default()
-                };
-                g.select_island();
-                g.island_studio.show_settings_panel = true;
-                g.island_studio.settings.shape_style = shape_style;
-                g.island_studio.preview_mode = mode;
-                let mut preview_rt = Runtime::new(
-                    g,
-                    gallery_window::view,
-                    gallery_window::SIZE,
-                    Env::new(dark, 1.0),
-                );
-                preview_rt.frame(0.0);
-                assert!(preview_rt.find("gallery-island-pane").is_some());
-                assert!(preview_rt.find("gallery-island-stage").is_some());
-                assert_eq!(
-                    preview_rt.find("gallery-island-notch-frame").is_some(),
-                    shape_style == 1
-                );
-            }
-        }
-    }
 }

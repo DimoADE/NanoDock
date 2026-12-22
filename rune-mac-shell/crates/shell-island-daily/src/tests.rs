@@ -543,3 +543,71 @@ END:VCALENDAR\r\n";
 
     let _ = fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn meeting_reminder_emits_https_url_and_snapshot_populates_tz_offset() {
+    let default_svc = DailyService::new_in_memory();
+    assert!(default_svc.snapshot().tz_offset_secs.is_some());
+
+    let est_offset = -5 * 3600;
+    let est_svc = DailyService::new_in_memory().with_tz_offset_secs(est_offset);
+    assert_eq!(est_svc.snapshot().tz_offset_secs, Some(est_offset));
+
+    let svc = DailyService::new_in_memory().with_tz_offset_secs(TZ_CST);
+    svc.set_remind_before_mins(15);
+    assert_eq!(svc.snapshot().tz_offset_secs, Some(TZ_CST));
+
+    let meeting_start = cst_ts(2026, 12, 22, 14, 0);
+    let meeting_end = cst_ts(2026, 12, 22, 15, 0);
+    svc.add_remote_events(vec![
+        CalendarEvent {
+            id: "https-meet".to_owned(),
+            dedup_key: "https-meet".to_owned(),
+            source: CalendarProviderKind::Feishu,
+            source_label: "飞书".to_owned(),
+            title: "技术同步".to_owned(),
+            location: String::new(),
+            start_unix_secs: meeting_start,
+            end_unix_secs: meeting_end,
+            all_day: false,
+            accent_rgb: [51, 112, 255],
+            meeting_url: Some("  HTTPS://vc.feishu.cn/j/777888  ".to_owned()),
+            ignored: false,
+        },
+        CalendarEvent {
+            id: "unsafe-meet".to_owned(),
+            dedup_key: "unsafe-meet".to_owned(),
+            source: CalendarProviderKind::CalDav,
+            source_label: "CalDAV".to_owned(),
+            title: "线下讨论".to_owned(),
+            location: "3F".to_owned(),
+            start_unix_secs: meeting_start + 60,
+            end_unix_secs: meeting_end,
+            all_day: false,
+            accent_rgb: [96, 165, 250],
+            meeting_url: Some("javascript:alert(1)".to_owned()),
+            ignored: false,
+        },
+    ]);
+
+    svc.tick(cst_ts(2026, 12, 22, 13, 50));
+    let alerts = svc.take_alerts();
+    let https_alert = alerts
+        .iter()
+        .find(|a| a.title.contains("技术同步"))
+        .expect("https meeting reminder");
+    assert_eq!(https_alert.kind, IslandAlertKind::MeetingReminder);
+    assert_eq!(https_alert.action_label.as_deref(), Some("立即入会"));
+    assert_eq!(
+        https_alert.action_payload.as_deref(),
+        Some("https://vc.feishu.cn/j/777888")
+    );
+
+    let unsafe_alert = alerts
+        .iter()
+        .find(|a| a.title.contains("线下讨论"))
+        .expect("non-https meeting reminder");
+    assert_eq!(unsafe_alert.kind, IslandAlertKind::MeetingReminder);
+    assert_eq!(unsafe_alert.action_label, None);
+    assert_eq!(unsafe_alert.action_payload, None);
+}

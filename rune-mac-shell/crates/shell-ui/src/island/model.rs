@@ -306,14 +306,48 @@ pub struct IslandPluginCard {
     pub tree_detached: Option<WidgetTree>,
 }
 
+/// Gesture lifecycle phase forwarded from declarative Rune `.on_drag` handlers to the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IslandDragPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// Autonomous spring choreography driving animated Liquid Bridge detach or merge-back handoffs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IslandBridgeAutoAnim {
+    /// Glides the newly detached pill outward through the `0..64..80 DIP` liquid neck break zone
+    /// before handing off to a standalone floating window at `target_xy_dip`.
+    Detaching { target_xy_dip: [f32; 2] },
+    /// Pulls a released pill smoothly into the main capsule before finalizing merge-back.
+    Merging { target_xy_dip: [f32; 2] },
+}
+
 /// Active detach/merge drag telemetry driving the GPU liquid metaball bridge.
 #[derive(Clone, Debug)]
 pub struct IslandBridgeDragState {
     pub widget_id: String,
     pub detached_rect_dip: [f32; 4],
+    pub main_rect_dip: Option<[f32; 4]>,
     pub gap_dip: f32,
     pub bridge_t: f32,
     pub spring: Spring2D,
+    pub auto_anim: Option<IslandBridgeAutoAnim>,
+}
+
+impl IslandBridgeDragState {
+    /// Returns the spring-smoothed detached pill `[x, y, w, h]` in canvas-local DIPs.
+    #[inline]
+    pub fn rendered_detached_rect_dip(&self) -> [f32; 4] {
+        [
+            self.spring.x.value(),
+            self.spring.y.value(),
+            self.detached_rect_dip[2],
+            self.detached_rect_dip[3],
+        ]
+    }
 }
 
 pub type IslandSimpleCallback = Arc<dyn Fn() + Send + Sync>;
@@ -321,6 +355,7 @@ pub type IslandWidgetActionCallback = Arc<dyn Fn(CallbackToken) + Send + Sync>;
 pub type IslandDetachCallback = Arc<dyn Fn(String, [f32; 2]) + Send + Sync>;
 pub type IslandStringCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type IslandPointCallback = Arc<dyn Fn([f32; 2]) + Send + Sync>;
+pub type IslandMainDragCallback = Arc<dyn Fn(IslandDragPhase, [f32; 2]) + Send + Sync>;
 pub type IslandHitRectsCallback = Arc<dyn Fn(Vec<[f32; 4]>) + Send + Sync>;
 pub type IslandPhaseCallback = Arc<dyn Fn(IslandPhase) + Send + Sync>;
 pub type IslandHubActionCallback = Arc<dyn Fn(shell_island_core::IslandAction) + Send + Sync>;
@@ -332,9 +367,11 @@ pub struct IslandCallbacks {
     pub on_media_play_pause: Option<IslandSimpleCallback>,
     pub on_media_next: Option<IslandSimpleCallback>,
     pub on_widget_action: Option<IslandWidgetActionCallback>,
+    pub on_request_detach_module: Option<IslandStringCallback>,
     pub on_detach_module: Option<IslandDetachCallback>,
     pub on_merge_module: Option<IslandStringCallback>,
     pub on_drag_main_island: Option<IslandPointCallback>,
+    pub on_drag_main_island_phase: Option<IslandMainDragCallback>,
     pub on_open_settings: Option<IslandSimpleCallback>,
     pub on_open_workshop: Option<IslandSimpleCallback>,
     pub on_recall_all_detached: Option<IslandSimpleCallback>,
@@ -350,9 +387,11 @@ impl fmt::Debug for IslandCallbacks {
             .field("on_media_play_pause", &self.on_media_play_pause.is_some())
             .field("on_media_next", &self.on_media_next.is_some())
             .field("on_widget_action", &self.on_widget_action.is_some())
+            .field("on_request_detach_module", &self.on_request_detach_module.is_some())
             .field("on_detach_module", &self.on_detach_module.is_some())
             .field("on_merge_module", &self.on_merge_module.is_some())
             .field("on_drag_main_island", &self.on_drag_main_island.is_some())
+            .field("on_drag_main_island_phase", &self.on_drag_main_island_phase.is_some())
             .field("on_open_settings", &self.on_open_settings.is_some())
             .field("on_open_workshop", &self.on_open_workshop.is_some())
             .field("on_recall_all_detached", &self.on_recall_all_detached.is_some())
@@ -489,4 +528,24 @@ pub fn format_network_rate(kbps: f32) -> String {
     } else {
         format!("{:.0} KB/s", val)
     }
+}
+
+/// Computes the Euclidean edge-to-edge gap (DIP) between two `[x, y, w, h]` rectangles.
+#[inline]
+pub fn rect_edge_gap_dip_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let dx = if a[0] + a[2] < b[0] {
+        b[0] - (a[0] + a[2])
+    } else if b[0] + b[2] < a[0] {
+        a[0] - (b[0] + b[2])
+    } else {
+        0.0
+    };
+    let dy = if a[1] + a[3] < b[1] {
+        b[1] - (a[1] + a[3])
+    } else if b[1] + b[3] < a[1] {
+        a[1] - (b[1] + b[3])
+    } else {
+        0.0
+    };
+    dx.hypot(dy)
 }

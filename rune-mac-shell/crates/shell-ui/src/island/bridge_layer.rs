@@ -1,16 +1,23 @@
 //! Unified GPU liquid metaball bridge canvas and top-level [`nano_island_view`] composition.
 
 use macos_kit::MacIcon;
-use macos_optical::{LiquidBridgeSpec, MacosOpticalElExt, smooth_k_for_gap_dip};
+use macos_optical::{LiquidBridgeSpec, MacosOpticalElExt, smooth_k_for_gap_dip_with_max};
 use rune::{Cx, El, Spring, TextStyle, Transition, el, icon, row, text};
 
 use crate::colors::island_palette_for_style_tinted;
 
-use super::capsule::{render_compact_capsule, render_hidden_edge_strip, render_vertical_capsule};
-use super::copy::island_copy;
+use super::capsule::{
+    apply_skin_bridge_palette, is_liquid_bridge_covering_main, render_compact_capsule,
+    render_hidden_edge_strip, render_vertical_capsule,
+};
+use super::copy::{island_copy, island_v2_page_title};
 use super::expanded::render_expanded_card;
-use super::overlays::{render_alert_banner, should_render_piercing_banner};
-use super::state::{IslandPhase, IslandStyleMode, NanoIslandState};
+use super::overlays::render_alert_banner;
+use super::state::{
+    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
+    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_SHELF_CLIP, IslandPhase, IslandStyleMode, NanoIslandState,
+};
 
 /// Builds the [`LiquidBridgeSpec`] connecting the main capsule (`main_rect`) and a dragged
 /// detached capsule (`detached_rect`) across `gap_dip`.
@@ -24,11 +31,12 @@ pub fn build_liquid_bridge_spec(
     gap_dip: f32,
 ) -> LiquidBridgeSpec {
     let smooth_k = if s.config.enable_liquid_bridge {
-        smooth_k_for_gap_dip(gap_dip, s.reduce_motion)
+        smooth_k_for_gap_dip_with_max(gap_dip, ISLAND_BRIDGE_RELEASE_GAP_DIP, s.reduce_motion)
+            * 3.6
     } else {
         0.0
     };
-    let is_notch = s.config.shape_style.is_edge_notch();
+    let is_notch = s.is_effective_edge_notch();
     let radius_a = if is_notch {
         if s.phase == IslandPhase::Expanded {
             24.0
@@ -38,9 +46,15 @@ pub fn build_liquid_bridge_spec(
     } else {
         main_rect[2].min(main_rect[3]) * 0.5
     };
-    let radius_b = detached_rect[2].min(detached_rect[3]) * 0.5;
+    let radius_b = 20.0_f32.min(detached_rect[2].min(detached_rect[3]) * 0.5);
 
     let dark = s.effective_dark();
+    let palette = island_palette_for_style_tinted(
+        dark,
+        s.config.style_mode,
+        s.reduce_transparency,
+        s.hub.album_accent_rgb,
+    );
     let spec = match s.config.style_mode {
         IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
             LiquidBridgeSpec::liquid_glass(
@@ -76,6 +90,7 @@ pub fn build_liquid_bridge_spec(
             s.reduce_transparency,
         ),
     };
+    let spec = apply_skin_bridge_palette(spec, s.config.style_mode, &palette);
     if is_notch {
         spec.with_notch_edge(s.config.dock_mode.notch_edge_code())
     } else {
@@ -98,17 +113,24 @@ pub fn render_bridge_layer(
         return None;
     }
     let drag = s.bridge_drag.as_ref()?;
-    let opacity = s.bridge_opacity.value().clamp(0.0, 1.0);
-    if opacity <= 0.004 && s.phase != IslandPhase::BridgingMerge {
-        return None;
-    }
+    let covering_main = is_liquid_bridge_covering_main(s);
+    let opacity = if covering_main {
+        1.0
+    } else {
+        let raw = s.bridge_opacity.value().clamp(0.0, 1.0);
+        if raw <= 0.004 && s.phase != IslandPhase::BridgingMerge {
+            return None;
+        }
+        raw.max(0.01)
+    };
 
-    let spec = build_liquid_bridge_spec(s, main_rect, drag.detached_rect_dip, drag.gap_dip);
+    let det_rect = drag.rendered_detached_rect_dip();
+    let spec = build_liquid_bridge_spec(s, main_rect, det_rect, drag.gap_dip);
     Some(
         el().key("island-liquid-bridge-canvas")
             .absolute(0.0, 0.0)
             .size(canvas_w.max(1.0), canvas_h.max(1.0))
-            .opacity(opacity.max(0.01))
+            .opacity(opacity)
             .liquid_bridge(spec)
             .transition(Transition::none())
             .motion(Spring::NONE)
@@ -150,38 +172,44 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         root = root.child(render_dragged_pill_content(s, &palette, drag));
     }
 
-    let primary = match s.phase {
-        IslandPhase::HiddenEdge => render_hidden_edge_strip(s, &palette, rect),
-        IslandPhase::Expanded => render_expanded_card(s, &palette, rect),
-        IslandPhase::Compact | IslandPhase::DraggingDetach | IslandPhase::BridgingMerge => {
-            if s.config.dock_mode.is_vertical() {
-                render_vertical_capsule(s, &palette, rect)
-            } else {
-                render_compact_capsule(s, &palette, rect)
-            }
-        }
+    let expand_t = s.expand_progress.value().clamp(0.0, 1.0);
+    let primary = if s.phase == IslandPhase::HiddenEdge && s.edge_reveal.value() <= 0.15 {
+        render_hidden_edge_strip(s, &palette, rect)
+    } else if expand_t > 0.35 || (s.phase == IslandPhase::Expanded && s.reduce_motion) {
+        render_expanded_card(s, &palette, rect)
+    } else if s.config.dock_mode.is_vertical() {
+        render_vertical_capsule(s, &palette, rect)
+    } else {
+        render_compact_capsule(s, &palette, rect)
     };
     root = root.child(primary);
 
-    if s.phase != IslandPhase::Expanded
-        && should_render_piercing_banner(s)
+    if !is_liquid_bridge_covering_main(s)
+        && let Some(banner_rect) = s.alert_banner_rect_dip(canvas_w, canvas_h)
         && let Some(alert) = &s.hub.active_alert
     {
-        let bw = 276.0_f32.min((canvas_w - 16.0).max(120.0));
-        let bx = (rect[0] + (rect[2] - bw) * 0.5).clamp(8.0, (canvas_w - bw - 8.0).max(8.0));
-        let by = (rect[1] + rect[3] + 6.0).min((canvas_h - 60.0).max(4.0));
         root = root.child(
             el().key("island-piercing-alert-wrap")
-                .absolute(bx, by)
-                .w(bw)
+                .absolute(banner_rect[0], banner_rect[1])
+                .w(banner_rect[2])
                 .child(render_alert_banner(s, alert, &palette)),
         );
     }
 
     if s.phase == IslandPhase::BridgingMerge {
         let copy = island_copy(s.locale);
-        let hint_y = (rect[1] + rect[3] + 6.0).min((canvas_h - 24.0).max(0.0));
-        let hint_x = (rect[0] + (rect[2] - 118.0) * 0.5).clamp(4.0, (canvas_w - 122.0).max(4.0));
+        let det = s
+            .bridge_drag
+            .as_ref()
+            .map(super::state::IslandBridgeDragState::rendered_detached_rect_dip)
+            .unwrap_or(rect);
+        let below_det = det[1] + det[3] + 8.0;
+        let hint_y = if below_det + 22.0 <= canvas_h {
+            below_det
+        } else {
+            (det[1] - 26.0).max(4.0)
+        };
+        let hint_x = (det[0] + (det[2] - 108.0) * 0.5).clamp(4.0, (canvas_w - 112.0).max(4.0));
         root = root.child(
             el().key("island-merge-hint-pill")
                 .absolute(hint_x, hint_y)
@@ -209,8 +237,13 @@ fn render_dragged_pill_content(
     palette: &crate::colors::IslandPalette,
     drag: &super::state::IslandBridgeDragState,
 ) -> El {
-    let dr = drag.detached_rect_dip;
-    let opacity = s.bridge_opacity.value().clamp(0.0, 1.0);
+    let dr = drag.rendered_detached_rect_dip();
+    let opacity = if is_liquid_bridge_covering_main(s) {
+        1.0
+    } else {
+        s.bridge_opacity.value().clamp(0.0, 1.0)
+    };
+    let copy = island_copy(s.locale);
     let (glyph, label) = if let Some(card) = s
         .mounted_cards
         .iter()
@@ -223,16 +256,39 @@ fn render_dragged_pill_content(
             _ => &MacIcon::DETACH_FLOAT,
         };
         (g, card.title.clone())
-    } else if drag.widget_id == "network" {
-        (
-            &MacIcon::SPEED_ARROW_UP_DOWN,
-            island_copy(s.locale).network_tab.to_owned(),
-        )
     } else {
-        (
-            &MacIcon::WAVEFORM_MUSIC,
-            island_copy(s.locale).media_tab.to_owned(),
-        )
+        match drag.widget_id.as_str() {
+            "network" | ISLAND_PAGE_NETWORK => (
+                &MacIcon::SPEED_ARROW_UP_DOWN,
+                copy.network_tab.to_owned(),
+            ),
+            ISLAND_PAGE_SHELF_CLIP => (
+                &MacIcon::DOC,
+                island_v2_page_title(ISLAND_PAGE_SHELF_CLIP, s.locale).to_owned(),
+            ),
+            ISLAND_PAGE_MAIL => (
+                &MacIcon::BELL,
+                island_v2_page_title(ISLAND_PAGE_MAIL, s.locale).to_owned(),
+            ),
+            ISLAND_PAGE_DAILY => (
+                &MacIcon::TIMER_RING,
+                island_v2_page_title(ISLAND_PAGE_DAILY, s.locale).to_owned(),
+            ),
+            ISLAND_PAGE_AI => (
+                &MacIcon::SPARKLES_AI,
+                island_v2_page_title(ISLAND_PAGE_AI, s.locale).to_owned(),
+            ),
+            ISLAND_PAGE_PERFORMANCE => (
+                &MacIcon::CPU_PERF,
+                island_v2_page_title(ISLAND_PAGE_PERFORMANCE, s.locale).to_owned(),
+            ),
+            ISLAND_PAGE_DEVICES => (
+                &MacIcon::HEADPHONES_BT,
+                island_v2_page_title(ISLAND_PAGE_DEVICES, s.locale).to_owned(),
+            ),
+            "media" | ISLAND_PAGE_MEDIA => (&MacIcon::WAVEFORM_MUSIC, copy.media_tab.to_owned()),
+            _ => (&MacIcon::DETACH_FLOAT, drag.widget_id.replace('_', " ")),
+        }
     };
     el().key("island-bridge-dragged-content")
         .absolute(dr[0], dr[1])

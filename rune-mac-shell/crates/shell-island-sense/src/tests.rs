@@ -570,3 +570,74 @@ fn sense_service_respects_module_switches_and_routes_actions() {
     assert!(svc.handle_action(&IslandAction::Sense(SenseAction::ClearImUnread(im_id))));
     assert!(svc.snapshot().im_unreads.is_empty());
 }
+
+#[test]
+fn wireless_reconcile_discovered_bluetooth_merges_external_and_refresh_action_is_async() {
+    let mut monitor = WirelessMonitor::new(WirelessMonitorConfig {
+        enabled: true,
+        low_battery_threshold: 20,
+    });
+    let _ = monitor.ingest_external_device(RawWirelessDevice {
+        device_id: "usb:dongle-1".to_owned(),
+        name: "G PRO X LIGHTSPEED".to_owned(),
+        class_of_device: 0,
+        connected: true,
+        battery_percent: Some(65),
+        transport_hint: None,
+    });
+
+    // Discovered BT batch merges alongside existing external 2.4GHz device without dropping it.
+    let alerts = monitor.reconcile_discovered_bluetooth(vec![RawWirelessDevice {
+        device_id: "bt:AA:BB:CC:DD:EE:FF".to_owned(),
+        name: "AirPods Pro".to_owned(),
+        class_of_device: 0,
+        connected: true,
+        battery_percent: Some(15),
+        transport_hint: None,
+    }]);
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].title.contains("AirPods Pro"));
+    assert_eq!(monitor.devices().len(), 2);
+    assert!(
+        monitor
+            .devices()
+            .iter()
+            .any(|d| d.device_id == "usb:dongle-1")
+    );
+    assert!(
+        monitor
+            .devices()
+            .iter()
+            .any(|d| d.device_id == "bt:AA:BB:CC:DD:EE:FF" && d.low_battery)
+    );
+
+    // RefreshWireless on SenseService marks refresh pending & wakes worker without synchronous BT poll.
+    let cfg = SenseServiceConfig {
+        enable_im_monitor: false,
+        im_show_preview: false,
+        enable_privacy_monitor: false,
+        enable_wireless_monitor: true,
+        wireless_low_battery_threshold: 20,
+        enable_input_hud: false,
+        enable_online_lyrics: false,
+        poll_interval_ms: 500,
+        lyrics_cache_dir: None,
+    };
+    let svc = SenseService::new(cfg);
+    svc.ingest_wireless_device(RawWirelessDevice {
+        device_id: "usb:dongle-1".to_owned(),
+        name: "G PRO X LIGHTSPEED".to_owned(),
+        class_of_device: 0,
+        connected: true,
+        battery_percent: Some(75),
+        transport_hint: None,
+    });
+    assert!(svc.handle_action(&IslandAction::Sense(SenseAction::RefreshWireless)));
+    // Snapshot remains immediately accessible and retains external device.
+    assert!(
+        svc.snapshot()
+            .wireless_devices
+            .iter()
+            .any(|d| d.device_id == "usb:dongle-1")
+    );
+}

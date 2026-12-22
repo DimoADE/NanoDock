@@ -1,6 +1,8 @@
-//! Rune `App` / `WindowSpec` builder and [`IslandRuntimeHooks`] implementation for NanoIsland.
+//! Rune `App` / `WindowSpec` builder and lock-free / coalesced [`IslandRuntimeHooks`]
+//! implementation for NanoIsland.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rune::{AnyWindowSpec, App, AppHandle, AppSpec, WindowSpec};
 use shell_island_core::LiveActivityEntry;
@@ -16,12 +18,12 @@ use crate::startup::StartupLaunchConfig;
 use crate::state::{IslandRuntimeHooks, ShellRuntime};
 
 use super::config::{prefs_to_ui_config, prefs_to_v2_config};
-use super::controller::{IslandFrameSnapshot, NanoIslandController};
+use super::controller::{IslandFrameSnapshot, MainWindowOp, NanoIslandController};
 use super::data_bridge::dispatch_island_widget_action;
 use super::module_hub::IslandModuleHub;
 use super::scenes::{ISLAND_SCENES, resolve_headless_island_size_dip};
 
-/// Builds the Rune `App<NanoIslandState>` with strict zero-FPS polling and all 14 headless scenes.
+/// Builds the Rune `App<NanoIslandState>` with strict zero-FPS polling and all headless scenes.
 pub(crate) fn build_island_app(
     is_headless: bool,
     launch_cfg: &StartupLaunchConfig,
@@ -75,31 +77,70 @@ pub(crate) fn build_island_window_spec(
         let ctrl_win = Arc::clone(controller);
         let rt_win = Arc::clone(runtime);
         let ctrl_drawn = Arc::clone(controller);
+        let rt_drawn = Arc::clone(runtime);
+        let pending_frame_snap: Arc<Mutex<Option<IslandFrameSnapshot>>> =
+            Arc::new(Mutex::new(None));
         let ctrl_rel = Arc::clone(controller);
         let rt_rel = Arc::clone(runtime);
         island_app
             .windowless()
             .release_gpu_when_closed()
             .on_window(move |wh| {
-                if let Some(hwnd) = extract_win32_hwnd(wh)
-                    && let Ok(mut ctrl) = ctrl_win.lock()
-                {
-                    ctrl.attach_hwnd(wh, hwnd, &rt_win);
+                if let Some(hwnd) = extract_win32_hwnd(wh) {
+                    let weak_ctrl = Arc::downgrade(&ctrl_win);
+                    let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_win.lock() {
+                        let op = ctrl.attach_hwnd(wh, hwnd, &rt_win, &weak_ctrl);
+                        (ctrl.app_handle_clone(), op)
+                    } else {
+                        (None, MainWindowOp::None)
+                    };
+                    op.apply(handle_opt.as_ref());
                 }
             })
             .on_frame_drawn(move |rt_frame| {
                 let st = &rt_frame.state;
                 let rect = st.current_capsule_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1);
-                let detached_rect_dip = st.bridge_drag.as_ref().map(|d| d.detached_rect_dip);
+                let capsule_radius_dip = st.capsule_corner_radius_dip(rect);
+                let detached_rect_dip = st
+                    .bridge_drag
+                    .as_ref()
+                    .map(|d| d.rendered_detached_rect_dip());
+                let alert_rect_dip =
+                    st.alert_banner_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1);
                 let snap = IslandFrameSnapshot {
                     style_mode: st.config.style_mode,
                     reduce_transparency: st.reduce_transparency,
                     phase: st.phase,
                     capsule_rect_dip: rect,
+                    capsule_radius_dip,
                     detached_rect_dip,
+                    alert_rect_dip,
+                    animating_bounds: st.is_bounds_animating(),
                 };
                 if let Ok(mut ctrl) = ctrl_drawn.try_lock() {
-                    ctrl.sync_frame_backdrop(&snap);
+                    if let Ok(mut pending) = pending_frame_snap.lock() {
+                        *pending = None;
+                    }
+                    ctrl.sync_frame_backdrop(&snap, &rt_drawn);
+                } else {
+                    let should_schedule = pending_frame_snap
+                        .lock()
+                        .map(|mut pending| pending.replace(snap).is_none())
+                        .unwrap_or(false);
+                    if should_schedule {
+                        let ctrl_flush = Arc::clone(&ctrl_drawn);
+                        let rt_flush = Arc::clone(&rt_drawn);
+                        let pending_flush = Arc::clone(&pending_frame_snap);
+                        rt_drawn.menubar_handle.update_if(move |_, _| {
+                            let latest = pending_flush.lock().ok().and_then(|mut g| g.take());
+                            if let Some(latest_snap) = latest
+                                && let Ok(mut ctrl) = ctrl_flush.lock()
+                            {
+                                ctrl.sync_frame_backdrop(&latest_snap, &rt_flush);
+                            }
+                            false
+                        });
+                    }
                 }
             })
             .on_window_released(move |_| {
@@ -140,16 +181,15 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     let ctrl_clone = Arc::clone(controller);
     runtime.register_island_controller(ctrl_clone);
 
-    let module_hub = if let Ok(mut ctrl) = controller.lock() {
+    let (module_hub, visible_for_hud, live_hwnds) = {
+        let mut ctrl = controller.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.bind_handle(island_handle.clone());
         let hub = ctrl.module_hub();
         hub.bind_runtime_and_handle(Arc::downgrade(runtime), island_handle.clone());
-        Some(hub)
-    } else {
-        None
+        (hub, ctrl.visible_for_hud_flag(), ctrl.live_hwnds_handle())
     };
 
-    let callbacks = build_island_callbacks(runtime, controller, module_hub, island_handle);
+    let callbacks = build_island_callbacks(runtime, controller, Some(Arc::clone(&module_hub)));
     let init_dark = runtime.effective_dark_theme();
     let init_rt = runtime.effective_reduce_transparency();
     let init_rm = runtime.effective_reduce_motion();
@@ -168,6 +208,11 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     let hooks = Arc::new(LiveIslandHooks {
         runtime: Arc::downgrade(runtime),
         controller: Arc::clone(controller),
+        module_hub,
+        visible_for_hud,
+        live_hwnds,
+        pending_media: Arc::new(Mutex::new(None)),
+        pending_ecology: Arc::new(Mutex::new(None)),
     });
     runtime.register_island_hooks(hooks);
 
@@ -175,22 +220,22 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     let initial_prefs = runtime.island_preferences();
     if !is_headless && initial_prefs.enabled {
         let weak_ctrl = Arc::downgrade(controller);
-        if let Ok(mut ctrl) = controller.lock() {
-            ctrl.sync_preferences(&initial_prefs, runtime, &weak_ctrl);
-        }
+        let (handle_opt, op) = if let Ok(mut ctrl) = controller.lock() {
+            let op = ctrl.sync_preferences(&initial_prefs, runtime, &weak_ctrl);
+            (ctrl.app_handle_clone(), op)
+        } else {
+            (None, MainWindowOp::None)
+        };
+        op.apply(handle_opt.as_ref());
     }
 }
 
 fn build_hub_action_callback(
     module_hub: Option<Arc<IslandModuleHub>>,
-    island_handle: &AppHandle<NanoIslandState>,
 ) -> Option<shell_ui::island::IslandHubActionCallback> {
-    let hub_handle = island_handle.clone();
     module_hub.map(|hub| -> shell_ui::island::IslandHubActionCallback {
         Arc::new(move |action| {
-            let _ = hub.dispatch_action(action);
-            let snap = hub.snapshot();
-            hub_handle.update(move |st, _| st.set_hub_snapshot(snap));
+            hub.dispatch_action_for_ui(action);
         })
     })
 }
@@ -199,38 +244,60 @@ fn build_island_callbacks(
     runtime: &Arc<ShellRuntime>,
     controller: &Arc<Mutex<NanoIslandController>>,
     module_hub: Option<Arc<IslandModuleHub>>,
-    island_handle: &AppHandle<NanoIslandState>,
 ) -> IslandCallbacks {
     let rt_prev = Arc::downgrade(runtime);
     let rt_play = Arc::downgrade(runtime);
     let rt_next = Arc::downgrade(runtime);
     let rt_widget = Arc::downgrade(runtime);
+    let rt_req_detach = Arc::downgrade(runtime);
+    let ctrl_req_detach = Arc::downgrade(controller);
     let rt_detach = Arc::downgrade(runtime);
     let ctrl_detach = Arc::downgrade(controller);
     let rt_merge = Arc::downgrade(runtime);
     let ctrl_merge = Arc::downgrade(controller);
     let rt_drag = Arc::downgrade(runtime);
     let ctrl_drag = Arc::downgrade(controller);
+    let rt_drag_phase = Arc::downgrade(runtime);
+    let ctrl_drag_phase = Arc::downgrade(controller);
     let rt_settings = Arc::downgrade(runtime);
     let rt_workshop = Arc::downgrade(runtime);
     let rt_recall = Arc::downgrade(runtime);
     let ctrl_hits = Arc::downgrade(controller);
     let rt_phase = Arc::downgrade(runtime);
     let ctrl_phase = Arc::downgrade(controller);
-    let on_hub_action = build_hub_action_callback(module_hub, island_handle);
+    let on_hub_action = build_hub_action_callback(module_hub);
 
     IslandCallbacks {
         on_media_prev: Some(Arc::new(move || {
-            if let Some(rt) = rt_prev.upgrade() { rt.media_skip_previous(); }
+            if let Some(rt) = rt_prev.upgrade() {
+                rt.media_skip_previous();
+            }
         })),
         on_media_play_pause: Some(Arc::new(move || {
-            if let Some(rt) = rt_play.upgrade() { rt.media_toggle_play_pause(); }
+            if let Some(rt) = rt_play.upgrade() {
+                rt.media_toggle_play_pause();
+            }
         })),
         on_media_next: Some(Arc::new(move || {
-            if let Some(rt) = rt_next.upgrade() { rt.media_skip_next(); }
+            if let Some(rt) = rt_next.upgrade() {
+                rt.media_skip_next();
+            }
         })),
         on_widget_action: Some(Arc::new(move |token| {
-            if let Some(rt) = rt_widget.upgrade() { dispatch_island_widget_action(token, &rt); }
+            if let Some(rt) = rt_widget.upgrade() {
+                dispatch_island_widget_action(token, &rt);
+            }
+        })),
+        on_request_detach_module: Some(Arc::new(move |widget_id| {
+            if let (Some(rt), Some(ctrl_arc)) = (rt_req_detach.upgrade(), ctrl_req_detach.upgrade())
+                && let Ok(mut ctrl) = ctrl_arc.lock()
+            {
+                ctrl.request_animated_detach_from_main(
+                    &widget_id,
+                    &rt,
+                    &Arc::downgrade(&ctrl_arc),
+                );
+            }
         })),
         on_detach_module: Some(Arc::new(move |widget_id, pos_dip| {
             if let (Some(rt), Some(ctrl_arc)) = (rt_detach.upgrade(), ctrl_detach.upgrade())
@@ -247,19 +314,28 @@ fn build_island_callbacks(
             }
         })),
         on_drag_main_island: Some(Arc::new(move |_| {
-            let Some(cursor_px) = get_cursor_pos_px() else { return; };
+            let Some(cursor_px) = get_cursor_pos_px() else {
+                return;
+            };
             if let (Some(rt), Some(ctrl_arc)) = (rt_drag.upgrade(), ctrl_drag.upgrade())
                 && let Ok(mut ctrl) = ctrl_arc.lock()
             {
                 ctrl.handle_drag_main_island(cursor_px, &rt);
             }
         })),
-        on_open_settings: Some(Arc::new(move || {
-            if let Some(rt) = rt_settings.upgrade()
-                && let Some(widgets) = crate::widgets::resolve_widgets_controller(&rt)
-                && let Ok(ctrl) = widgets.lock()
+        on_drag_main_island_phase: Some(Arc::new(move |phase, _| {
+            let Some(cursor_px) = get_cursor_pos_px() else {
+                return;
+            };
+            if let (Some(rt), Some(ctrl_arc)) = (rt_drag_phase.upgrade(), ctrl_drag_phase.upgrade())
+                && let Ok(mut ctrl) = ctrl_arc.lock()
             {
-                ctrl.open_gallery_island(&rt);
+                ctrl.handle_drag_main_island_phase(phase, cursor_px, &rt);
+            }
+        })),
+        on_open_settings: Some(Arc::new(move || {
+            if let Some(rt) = rt_settings.upgrade() {
+                rt.open_settings_page(shell_ui::settings_window::PAGE_ISLAND_GENERAL);
             }
         })),
         on_open_workshop: Some(Arc::new(move || {
@@ -271,7 +347,9 @@ fn build_island_callbacks(
             }
         })),
         on_recall_all_detached: Some(Arc::new(move || {
-            if let Some(rt) = rt_recall.upgrade() { rt.recall_all_detached_islands(); }
+            if let Some(rt) = rt_recall.upgrade() {
+                rt.recall_all_detached_islands();
+            }
         })),
         on_hit_rects_changed: Some(Arc::new(move |rects| {
             if let Some(ctrl_arc) = ctrl_hits.upgrade()
@@ -281,19 +359,63 @@ fn build_island_callbacks(
             }
         })),
         on_phase_changed: Some(Arc::new(move |next_phase| {
-            if let (Some(rt), Some(ctrl_arc)) = (rt_phase.upgrade(), ctrl_phase.upgrade())
-                && let Ok(mut ctrl) = ctrl_arc.try_lock()
-            {
-                ctrl.on_phase_changed(next_phase, &rt);
+            if let (Some(rt), Some(ctrl_arc)) = (rt_phase.upgrade(), ctrl_phase.upgrade()) {
+                if let Ok(mut ctrl) = ctrl_arc.try_lock() {
+                    ctrl.on_phase_changed(next_phase, &rt);
+                } else {
+                    let rt_ui = Arc::clone(&rt);
+                    rt.menubar_handle.update_if(move |_, _| {
+                        if let Ok(mut ctrl) = ctrl_arc.lock() {
+                            ctrl.on_phase_changed(next_phase, &rt_ui);
+                        }
+                        false
+                    });
+                }
             }
         })),
         on_hub_action,
     }
 }
 
+type PendingEcologyBatch = (Vec<isize>, Vec<isize>);
+
 struct LiveIslandHooks {
     runtime: Weak<ShellRuntime>,
     controller: Arc<Mutex<NanoIslandController>>,
+    module_hub: Arc<IslandModuleHub>,
+    visible_for_hud: Arc<AtomicBool>,
+    live_hwnds: Arc<RwLock<Vec<isize>>>,
+    pending_media: Arc<Mutex<Option<Option<IslandMediaActivity>>>>,
+    pending_ecology: Arc<Mutex<Option<PendingEcologyBatch>>>,
+}
+
+impl LiveIslandHooks {
+    fn schedule_media_update(&self, next: Option<IslandMediaActivity>) {
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let should_schedule = self
+            .pending_media
+            .lock()
+            .map(|mut pending| pending.replace(next).is_none())
+            .unwrap_or(false);
+        if should_schedule {
+            let ctrl_arc = Arc::clone(&self.controller);
+            let pending_media = Arc::clone(&self.pending_media);
+            rt.menubar_handle.update_if(move |_, _| {
+                let latest = pending_media.lock().ok().and_then(|mut g| g.take());
+                if let Some(media_opt) = latest
+                    && let Ok(mut ctrl) = ctrl_arc.lock()
+                {
+                    match media_opt {
+                        Some(media) => ctrl.push_media(media),
+                        None => ctrl.clear_media(),
+                    }
+                }
+                false
+            });
+        }
+    }
 }
 
 impl IslandRuntimeHooks for LiveIslandHooks {
@@ -305,9 +427,13 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
         rt.menubar_handle.update_if(move |_, _| {
-            if let Ok(mut ctrl) = ctrl_arc.lock() {
-                ctrl.toggle_from_shortcut(&rt_ui, &weak);
-            }
+            let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
+                let op = ctrl.toggle_from_shortcut(&rt_ui, &weak);
+                (ctrl.app_handle_clone(), op)
+            } else {
+                (None, MainWindowOp::None)
+            };
+            op.apply(handle_opt.as_ref());
             false
         });
     }
@@ -321,9 +447,13 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
         rt.menubar_handle.update_if(move |_, _| {
-            if let Ok(mut ctrl) = ctrl_arc.lock() {
-                ctrl.sync_preferences(&next, &rt_ui, &weak);
-            }
+            let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
+                let op = ctrl.sync_preferences(&next, &rt_ui, &weak);
+                (ctrl.app_handle_clone(), op)
+            } else {
+                (None, MainWindowOp::None)
+            };
+            op.apply(handle_opt.as_ref());
             false
         });
     }
@@ -372,14 +502,24 @@ impl IslandRuntimeHooks for LiveIslandHooks {
     }
 
     fn push_media(&self, media: IslandMediaActivity) {
-        if let Ok(mut ctrl) = self.controller.try_lock() {
-            ctrl.push_media(media);
-        }
+        self.schedule_media_update(Some(media));
+    }
+
+    fn clear_media(&self) {
+        self.schedule_media_update(None);
     }
 
     fn push_lyric(&self, lyric: Option<String>) {
         if let Ok(mut ctrl) = self.controller.try_lock() {
             ctrl.push_lyric(lyric);
+        } else if let Some(rt) = self.runtime.upgrade() {
+            let ctrl_arc = Arc::clone(&self.controller);
+            rt.menubar_handle.update_if(move |_, _| {
+                if let Ok(mut ctrl) = ctrl_arc.lock() {
+                    ctrl.push_lyric(lyric);
+                }
+                false
+            });
         }
     }
 
@@ -393,9 +533,18 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let Some(rt) = self.runtime.upgrade() else {
             return false;
         };
-        self.controller
-            .lock()
-            .is_ok_and(|mut ctrl| ctrl.push_hud(hud, &rt))
+        let (handled, handle_opt, op) = if let Ok(mut ctrl) = self.controller.lock() {
+            let (ok, op) = ctrl.push_hud(hud, &rt);
+            (ok, ctrl.app_handle_clone(), op)
+        } else {
+            (false, None, MainWindowOp::None)
+        };
+        op.apply(handle_opt.as_ref());
+        handled
+    }
+
+    fn is_visible_for_hud(&self) -> bool {
+        self.visible_for_hud.load(Ordering::Acquire)
     }
 
     fn on_display_topology_changed(&self) {
@@ -413,12 +562,64 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         });
     }
 
+    fn on_cursor_monitor_changed(&self) {
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let ctrl_arc = Arc::clone(&self.controller);
+        let rt_ui = Arc::clone(&rt);
+        rt.menubar_handle.update_if(move |_, _| {
+            if let Ok(mut ctrl) = ctrl_arc.lock() {
+                ctrl.on_cursor_monitor_changed(&rt_ui);
+            }
+            false
+        });
+    }
+
+    fn on_oled_shift_tick(&self) {
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let ctrl_arc = Arc::clone(&self.controller);
+        let rt_ui = Arc::clone(&rt);
+        rt.menubar_handle.update_if(move |_, _| {
+            if let Ok(mut ctrl) = ctrl_arc.lock() {
+                ctrl.on_oled_shift_tick(&rt_ui);
+            }
+            false
+        });
+    }
+
     fn sync_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]) {
         let Some(rt) = self.runtime.upgrade() else {
             return;
         };
-        if let Ok(mut ctrl) = self.controller.try_lock() {
-            ctrl.sync_ecology_state(fullscreen_monitors, maximized_monitors, &rt);
+        let should_schedule = self
+            .pending_ecology
+            .lock()
+            .map(|mut pending| {
+                pending
+                    .replace((fullscreen_monitors.to_vec(), maximized_monitors.to_vec()))
+                    .is_none()
+            })
+            .unwrap_or(false);
+        if should_schedule {
+            let ctrl_arc = Arc::clone(&self.controller);
+            let pending_ecology = Arc::clone(&self.pending_ecology);
+            let rt_ui = Arc::clone(&rt);
+            rt.menubar_handle.update_if(move |_, _| {
+                let latest = pending_ecology.lock().ok().and_then(|mut g| g.take());
+                if let Some((fs, mx)) = latest {
+                    let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
+                        let op = ctrl.sync_ecology_state(&fs, &mx, &rt_ui);
+                        (ctrl.app_handle_clone(), op)
+                    } else {
+                        (None, MainWindowOp::None)
+                    };
+                    op.apply(handle_opt.as_ref());
+                }
+                false
+            });
         }
     }
 
@@ -428,41 +629,48 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         };
         if let Ok(mut ctrl) = self.controller.try_lock() {
             ctrl.sync_widget_trees(&rt);
+        } else {
+            let ctrl_arc = Arc::clone(&self.controller);
+            let rt_ui = Arc::clone(&rt);
+            rt.menubar_handle.update_if(move |_, _| {
+                if let Ok(mut ctrl) = ctrl_arc.lock() {
+                    ctrl.sync_widget_trees(&rt_ui);
+                }
+                false
+            });
         }
     }
 
     fn all_island_hwnds(&self) -> Vec<isize> {
-        self.controller
-            .try_lock()
-            .map(|ctrl| ctrl.all_hwnds())
-            .unwrap_or_default()
+        self.live_hwnds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn push_live_activity(&self, entry: LiveActivityEntry) {
-        if let Ok(ctrl) = self.controller.try_lock() {
-            ctrl.module_hub().push_live_activity(entry);
-        }
+        self.module_hub.push_live_activity(entry);
     }
 
     fn finish_live_activity(&self, task_id: &str) {
-        if let Ok(ctrl) = self.controller.try_lock() {
-            ctrl.module_hub().finish_live_activity(task_id);
-        }
+        self.module_hub.finish_live_activity(task_id);
     }
 
     fn ingest_im_notification(&self, app_id: &str, title: &str, body: &str) {
-        if let Ok(ctrl) = self.controller.try_lock() {
-            ctrl.module_hub()
-                .ingest_im_notification(app_id, title, body);
-        }
+        self.module_hub
+            .ingest_im_notification(app_id, title, body);
     }
 
     fn shutdown(&self) {
-        let Some(rt) = self.runtime.upgrade() else {
-            return;
-        };
-        if let Ok(mut ctrl) = self.controller.lock() {
-            ctrl.shutdown(&rt);
+        if let Some(rt) = self.runtime.upgrade() {
+            let (handle_opt, op) = if let Ok(mut ctrl) = self.controller.lock() {
+                let op = ctrl.shutdown(&rt);
+                (ctrl.app_handle_clone(), op)
+            } else {
+                (None, MainWindowOp::None)
+            };
+            op.apply(handle_opt.as_ref());
         }
+        self.module_hub.shutdown();
     }
 }

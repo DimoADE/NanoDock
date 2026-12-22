@@ -1,5 +1,5 @@
 //! State model for the borderless first-launch welcome splash (`Hello Nano's World`)
-//! and the shared 8-component enablement model used by Settings "组件管理".
+//! and the shared 9-component enablement model used by Settings "组件管理".
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,12 +18,13 @@ pub const WELCOME_DURATION_SECS: f32 = 2.6;
 /// Shorter static hold duration (seconds) when Windows `Reduce Motion` is enabled.
 const WELCOME_REDUCE_MOTION_SECS: f32 = 1.4;
 
-/// The 8 core NanoDock ecosystem components managed in Settings -> 组件管理.
+/// The 9 core NanoDock ecosystem components managed in Settings -> 组件管理.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum OnboardingComponent {
     #[default]
     NanoDock,
     NanoCenter,
+    NanoIsland,
     NanoSearch,
     NanoFiles,
     NanoMonitor,
@@ -33,9 +34,10 @@ pub enum OnboardingComponent {
 }
 
 impl OnboardingComponent {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::NanoDock,
         Self::NanoCenter,
+        Self::NanoIsland,
         Self::NanoSearch,
         Self::NanoFiles,
         Self::NanoMonitor,
@@ -49,12 +51,13 @@ impl OnboardingComponent {
         match self {
             Self::NanoDock => 0,
             Self::NanoCenter => 1,
-            Self::NanoSearch => 2,
-            Self::NanoFiles => 3,
-            Self::NanoMonitor => 4,
-            Self::NanoShot => 5,
-            Self::NanoArchive => 6,
-            Self::NanoAppManager => 7,
+            Self::NanoIsland => 2,
+            Self::NanoSearch => 3,
+            Self::NanoFiles => 4,
+            Self::NanoMonitor => 5,
+            Self::NanoShot => 6,
+            Self::NanoArchive => 7,
+            Self::NanoAppManager => 8,
         }
     }
 
@@ -63,6 +66,7 @@ impl OnboardingComponent {
         match self {
             Self::NanoDock => "nanodock",
             Self::NanoCenter => "nanocenter",
+            Self::NanoIsland => "nanoisland",
             Self::NanoSearch => "nanosearch",
             Self::NanoFiles => "nanofiles",
             Self::NanoMonitor => "nanomonitor",
@@ -77,6 +81,7 @@ impl OnboardingComponent {
         match self {
             Self::NanoDock => "NanoDock",
             Self::NanoCenter => "NanoCenter",
+            Self::NanoIsland => "NanoIsland",
             Self::NanoSearch => "NanoSearch",
             Self::NanoFiles => "NanoFiles",
             Self::NanoMonitor => "NanoMonitor",
@@ -93,6 +98,7 @@ impl OnboardingComponent {
             UiLocale::EnUs => match self {
                 Self::NanoDock => "System Taskbar",
                 Self::NanoCenter => "Start Menu",
+                Self::NanoIsland => "Dynamic Island",
                 Self::NanoSearch => "Global File Search",
                 Self::NanoFiles => "File Manager",
                 Self::NanoMonitor => "Task Manager",
@@ -103,6 +109,7 @@ impl OnboardingComponent {
             UiLocale::ZhTw | UiLocale::ZhHk => match self {
                 Self::NanoDock => "系統工作列",
                 Self::NanoCenter => "開始功能表",
+                Self::NanoIsland => "靈動島",
                 Self::NanoSearch => "全域檔案搜尋",
                 Self::NanoFiles => "檔案管理員",
                 Self::NanoMonitor => "工作管理員",
@@ -113,6 +120,7 @@ impl OnboardingComponent {
             UiLocale::ZhCn => match self {
                 Self::NanoDock => "系统任务栏",
                 Self::NanoCenter => "开始菜单",
+                Self::NanoIsland => "灵动岛",
                 Self::NanoSearch => "全局文件搜索",
                 Self::NanoFiles => "文件管理器",
                 Self::NanoMonitor => "任务管理器",
@@ -130,6 +138,7 @@ impl OnboardingComponent {
             UiLocale::EnUs => match self {
                 Self::NanoDock => "Replace Windows taskbar with Liquid Glass Dock & top bar",
                 Self::NanoCenter => "Press Win key for categorized apps and instant search",
+                Self::NanoIsland => "Floating capsule for media, alerts, AI quotas, mail OTP and tools",
                 Self::NanoSearch => "Instant whole-disk NTFS file search with Pinyin support",
                 Self::NanoFiles => "Multi-tab file explorer with preview and Win+E integration",
                 Self::NanoMonitor => "Real-time CPU, GPU, memory monitor and process governor",
@@ -140,6 +149,7 @@ impl OnboardingComponent {
             UiLocale::ZhTw | UiLocale::ZhHk => match self {
                 Self::NanoDock => "以液態玻璃 Dock 與頂部選單列取代系統工作列",
                 Self::NanoCenter => "按下 Win 鍵快速開啟分類應用與本機全域檢索",
+                Self::NanoIsland => "頂部浮動靈動膠囊，整合媒體歌詞、行程待辦、AI 額度與快捷工具",
                 Self::NanoSearch => "毫秒級全磁碟檔案搜尋，支援拼音首字母檢索",
                 Self::NanoFiles => "多分頁檔案管理與快速預覽，支援 Win+E 接管",
                 Self::NanoMonitor => "即時檢視 CPU、GPU、記憶體負載與處理程序管理",
@@ -150,6 +160,7 @@ impl OnboardingComponent {
             UiLocale::ZhCn => match self {
                 Self::NanoDock => "以液态玻璃 Dock 与顶部菜单栏替代系统任务栏",
                 Self::NanoCenter => "按 Win 键快速唤起应用分类与本地快捷搜索",
+                Self::NanoIsland => "顶部浮动灵动胶囊，集成媒体歌词、行程待办、AI 额度与快捷工具",
                 Self::NanoSearch => "毫秒级全盘文件索引搜索，支持拼音首字母匹配",
                 Self::NanoFiles => "多标签页文件浏览与快速预览，支持 Win+E 接管",
                 Self::NanoMonitor => "实时监控 CPU、GPU、内存与进程能效调度",
@@ -161,11 +172,12 @@ impl OnboardingComponent {
     }
 }
 
-/// Enablement flags for all 8 NanoDock core components (all enabled by default).
+/// Enablement flags for all 9 NanoDock core components (all enabled by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnboardingSelection {
     pub nanodock_taskbar: bool,
     pub nanocenter_start_menu: bool,
+    pub nanoisland: bool,
     pub nanosearch: bool,
     pub nanofiles: bool,
     pub nanomonitor: bool,
@@ -185,6 +197,7 @@ impl OnboardingSelection {
         Self {
             nanodock_taskbar: true,
             nanocenter_start_menu: true,
+            nanoisland: true,
             nanosearch: true,
             nanofiles: true,
             nanomonitor: true,
@@ -198,6 +211,7 @@ impl OnboardingSelection {
         match component {
             OnboardingComponent::NanoDock => self.nanodock_taskbar,
             OnboardingComponent::NanoCenter => self.nanocenter_start_menu,
+            OnboardingComponent::NanoIsland => self.nanoisland,
             OnboardingComponent::NanoSearch => self.nanosearch,
             OnboardingComponent::NanoFiles => self.nanofiles,
             OnboardingComponent::NanoMonitor => self.nanomonitor,
@@ -211,6 +225,7 @@ impl OnboardingSelection {
         match component {
             OnboardingComponent::NanoDock => self.nanodock_taskbar = enabled,
             OnboardingComponent::NanoCenter => self.nanocenter_start_menu = enabled,
+            OnboardingComponent::NanoIsland => self.nanoisland = enabled,
             OnboardingComponent::NanoSearch => self.nanosearch = enabled,
             OnboardingComponent::NanoFiles => self.nanofiles = enabled,
             OnboardingComponent::NanoMonitor => self.nanomonitor = enabled,
@@ -234,6 +249,7 @@ impl OnboardingSelection {
     pub const fn enabled_count(self) -> usize {
         (self.nanodock_taskbar as usize)
             + (self.nanocenter_start_menu as usize)
+            + (self.nanoisland as usize)
             + (self.nanosearch as usize)
             + (self.nanofiles as usize)
             + (self.nanomonitor as usize)
@@ -336,12 +352,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn default_selection_enables_all_eight_components() {
+    fn default_selection_enables_all_nine_components() {
         let mut sel = OnboardingSelection::default();
-        assert_eq!(sel.enabled_count(), 8);
+        assert_eq!(sel.enabled_count(), 9);
         for c in OnboardingComponent::ALL {
             assert!(sel.is_enabled(c));
         }
+        sel.toggle(OnboardingComponent::NanoIsland);
+        assert!(!sel.is_enabled(OnboardingComponent::NanoIsland));
+        assert_eq!(sel.enabled_count(), 8);
         sel.toggle(OnboardingComponent::NanoShot);
         assert!(!sel.is_enabled(OnboardingComponent::NanoShot));
         assert_eq!(sel.enabled_count(), 7);
@@ -351,11 +370,11 @@ mod tests {
         sel.set_all(false);
         assert_eq!(sel.enabled_count(), 0);
         sel.set_all(true);
-        assert_eq!(sel.enabled_count(), 8);
+        assert_eq!(sel.enabled_count(), 9);
     }
 
     #[test]
-    fn all_eight_components_have_four_locale_subtitles_and_descriptions() {
+    fn all_nine_components_have_four_locale_subtitles_and_descriptions() {
         for &locale in UiLocale::ALL {
             for c in OnboardingComponent::ALL {
                 let sub = c.subtitle(locale);

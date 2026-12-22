@@ -248,6 +248,7 @@ impl WindowEcologyState {
         }
         if self.topmost_coalescer.take_due(now_ms) {
             reassert_non_fullscreen_menubars_topmost(runtime);
+            reassert_visible_island_overlays_topmost(runtime);
             reassert_visible_home_indicators_topmost(runtime);
             keep_open_popover_above_dock(runtime);
         }
@@ -273,5 +274,42 @@ impl WindowEcologyState {
         runtime
             .dock_dodge_active
             .store(self.cached_should_dodge, Ordering::Release);
+    }
+}
+
+/// Re-asserts visible NanoIsland overlays (main capsule & detached modules) above MenuBar so
+/// `TopMenubarFusion` is never buried after `reassert_non_fullscreen_menubars_topmost`, while
+/// yielding whenever Spotlight or screenshot/drag topmost pauses are active.
+fn reassert_visible_island_overlays_topmost(runtime: &ShellRuntime) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SetWindowPos,
+    };
+
+    if shell_compositor::is_shell_overlay_topmost_drag_paused()
+        || shell_compositor::is_shell_overlay_screenshot_yielded()
+        || runtime.spotlight_hwnd() != 0
+    {
+        return;
+    }
+    for hwnd in runtime.all_island_hwnds() {
+        if hwnd == 0 {
+            continue;
+        }
+        let h = HWND(hwnd as *mut _);
+        if unsafe { IsWindowVisible(h).as_bool() } {
+            let _ = unsafe {
+                SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+            };
+        }
     }
 }

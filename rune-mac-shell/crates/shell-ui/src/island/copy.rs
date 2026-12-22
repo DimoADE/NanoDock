@@ -2,6 +2,11 @@
 
 use crate::i18n::UiLocale;
 
+use super::model::{
+    ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
+    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+};
+
 /// Complete localized copy table for NanoIsland compact pills, expanded cards, HUD alerts,
 /// and detached floating modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +45,7 @@ pub struct IslandCopy {
     pub merge_hint: &'static str,
     pub prev_page: &'static str,
     pub next_page: &'static str,
+    pub keep_expanded: &'static str,
 }
 
 const ZH_CN_COPY: IslandCopy = IslandCopy {
@@ -77,6 +83,7 @@ const ZH_CN_COPY: IslandCopy = IslandCopy {
     merge_hint: "松手回吸主岛",
     prev_page: "上一页",
     next_page: "下一页",
+    keep_expanded: "保持展开",
 };
 
 const ZH_TW_COPY: IslandCopy = IslandCopy {
@@ -114,6 +121,7 @@ const ZH_TW_COPY: IslandCopy = IslandCopy {
     merge_hint: "放開即可回吸主島",
     prev_page: "上一頁",
     next_page: "下一頁",
+    keep_expanded: "保持展開",
 };
 
 const ZH_HK_COPY: IslandCopy = IslandCopy {
@@ -151,6 +159,7 @@ const ZH_HK_COPY: IslandCopy = IslandCopy {
     merge_hint: "放手回吸主島",
     prev_page: "上一頁",
     next_page: "下一頁",
+    keep_expanded: "保持展開",
 };
 
 const EN_US_COPY: IslandCopy = IslandCopy {
@@ -188,6 +197,7 @@ const EN_US_COPY: IslandCopy = IslandCopy {
     merge_hint: "Release to Merge",
     prev_page: "Previous Page",
     next_page: "Next Page",
+    keep_expanded: "Keep Expanded",
 };
 
 /// Returns the static localized [`IslandCopy`] table for `locale`.
@@ -198,5 +208,68 @@ pub const fn island_copy(locale: UiLocale) -> &'static IslandCopy {
         UiLocale::ZhTw => &ZH_TW_COPY,
         UiLocale::ZhHk => &ZH_HK_COPY,
         UiLocale::EnUs => &EN_US_COPY,
+    }
+}
+
+/// Four-locale string selector covering `zh-CN`, `zh-TW`, `zh-HK`, and `en-US`.
+#[inline]
+pub(crate) const fn loc4(
+    locale: UiLocale,
+    zh_cn: &'static str,
+    zh_tw: &'static str,
+    zh_hk: &'static str,
+    en_us: &'static str,
+) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => zh_cn,
+        UiLocale::ZhTw => zh_tw,
+        UiLocale::ZhHk => zh_hk,
+        UiLocale::EnUs => en_us,
+    }
+}
+
+/// Returns the localized title for a built-in NanoIsland v2 page ID across all 4 locales.
+pub fn island_v2_page_title(page_id: &str, locale: UiLocale) -> &'static str {
+    let copy = island_copy(locale);
+    match page_id {
+        ISLAND_PAGE_MEDIA => copy.media_tab,
+        ISLAND_PAGE_SHELF_CLIP => loc4(
+            locale,
+            "置物与剪贴板",
+            "暫存架與剪貼簿",
+            "暫存架與剪貼簿",
+            "Shelf & Clipboard",
+        ),
+        ISLAND_PAGE_MAIL => loc4(
+            locale,
+            "邮箱与验证码",
+            "信箱與驗證碼",
+            "電郵與驗證碼",
+            "Mail & OTP",
+        ),
+        ISLAND_PAGE_DAILY => loc4(
+            locale,
+            "日程与健康",
+            "行程與健康",
+            "日程與健康",
+            "Daily & Health",
+        ),
+        ISLAND_PAGE_AI => loc4(locale, "AI 中心", "AI 中心", "AI 中心", "AI Hub"),
+        ISLAND_PAGE_PERFORMANCE => loc4(
+            locale,
+            "系统性能",
+            "系統效能",
+            "系統效能",
+            "Performance",
+        ),
+        ISLAND_PAGE_DEVICES => loc4(
+            locale,
+            "外设与消息",
+            "裝置與訊息",
+            "裝置與訊息",
+            "Devices & IM",
+        ),
+        ISLAND_PAGE_NETWORK => copy.network_tab,
+        _ => copy.media_tab,
     }
 }

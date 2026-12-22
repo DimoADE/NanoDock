@@ -127,6 +127,16 @@ fn handle_change(
         Change::Command(Label::OpenReleasePage) => {
             crate::updater::open_release_page();
         }
+        Change::Command(Label::IslandResetDetached) => {
+            rt.recall_all_detached_islands();
+        }
+        Change::Command(Label::IslandOpenWorkshop) => {
+            if let Some(widgets) = crate::widgets::resolve_widgets_controller(rt)
+                && let Ok(ctrl) = widgets.lock()
+            {
+                ctrl.open_gallery_island(rt);
+            }
+        }
         other => return rt.change_preference(other),
     }
     rt.refresh_settings_window();
@@ -135,7 +145,11 @@ fn handle_change(
 
 // Keep transient slider changes out of the persistent store and layout tracker.
 fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
-    use Label::{Blur, DockBlur, Size, Zoom};
+    use Label::{Blur, DockBlur, IslandScalePercent, Size, Zoom};
+    if label == IslandScalePercent {
+        rt.preview_island_scale(value);
+        return;
+    }
     if !matches!(label, Blur | DockBlur | Size | Zoom) {
         return;
     }
@@ -208,6 +222,8 @@ fn handled_by_window(change: &Change) -> bool {
                     | Label::DownloadAndInstallUpdate
                     | Label::SkipThisVersion
                     | Label::OpenReleasePage
+                    | Label::IslandResetDetached
+                    | Label::IslandOpenWorkshop
             )
     )
 }
@@ -462,6 +478,21 @@ const SETTINGS_SCENES: &[SettingsScene] = &[
     }),
     ("settings-appmgr-rt", |s: &mut SettingsState| {
         s.page = settings_window::PAGE_APPMGR_GENERAL;
+        s.data.dark = true;
+        s.data.reduce_transparency = true;
+    }),
+    ("settings-island-light", |s: &mut SettingsState| {
+        s.page = settings_window::PAGE_ISLAND_GENERAL;
+        s.data.dark = false;
+        s.data.reduce_transparency = false;
+    }),
+    ("settings-island-dark", |s: &mut SettingsState| {
+        s.page = settings_window::PAGE_ISLAND_GENERAL;
+        s.data.dark = true;
+        s.data.reduce_transparency = false;
+    }),
+    ("settings-island-rt", |s: &mut SettingsState| {
+        s.page = settings_window::PAGE_ISLAND_GENERAL;
         s.data.dark = true;
         s.data.reduce_transparency = true;
     }),

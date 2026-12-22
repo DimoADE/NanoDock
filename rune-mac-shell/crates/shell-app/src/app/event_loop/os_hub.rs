@@ -1,5 +1,6 @@
 //! Event-driven [`crate::os_services::OsServicesHub`] bridge and per-subsystem dispatchers.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -33,8 +34,9 @@ pub(crate) fn start_os_services_hub(
         let prefs = &store.settings().preferences;
         prefs.media || (prefs.island.enabled && prefs.island.show_media_lyrics)
     };
+    let seen_im_notif_ids: Arc<Mutex<Option<HashSet<u32>>>> = Arc::new(Mutex::new(None));
     let hub = Arc::new(OsServicesHub::start_with_media(
-        Arc::new(move |event| dispatch_os_service_event(event, &rt, &hud, &pop)),
+        Arc::new(move |event| dispatch_os_service_event(event, &rt, &hud, &pop, &seen_im_notif_ids)),
         enabled,
     ));
     runtime.set_os_services_hub(Some(Arc::clone(&hub)));
@@ -88,6 +90,7 @@ fn dispatch_os_service_event(
     rt: &Arc<ShellRuntime>,
     hud: &Arc<Mutex<VolumeHudController>>,
     pop: &Arc<Mutex<PopoverController>>,
+    seen_im_notif_ids: &Arc<Mutex<Option<HashSet<u32>>>>,
 ) {
     match event {
         OsServiceEvent::AudioChanged(evt) => handle_audio_changed(evt, rt, hud, pop),
@@ -156,7 +159,7 @@ fn dispatch_os_service_event(
                 .unwrap_or_else(|e| e.into_inner()) = hs;
         }
         OsServiceEvent::NotificationsChanged(notifs) => {
-            handle_notifications_changed(notifs, rt, pop);
+            handle_notifications_changed(notifs, rt, pop, seen_im_notif_ids);
         }
         OsServiceEvent::UwpAppsDiscovered(apps) => {
             let changed = {
@@ -354,14 +357,14 @@ fn handle_media_changed(
     if !media_enabled && !island_media_enabled {
         return;
     }
-    if island_media_enabled
-        && let Some(act) =
+    if island_media_enabled {
+        if let Some(act) =
             crate::island_window::data_bridge::media_snapshot_to_island_activity(&media, "")
-    {
-        rt.push_island_media(act);
-    }
-    if !media_enabled {
-        return;
+        {
+            rt.push_island_media(act);
+        } else {
+            rt.clear_island_media();
+        }
     }
     {
         let mut guard = rt
@@ -369,6 +372,11 @@ fn handle_media_changed(
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = media.clone();
+    }
+    if !media_enabled {
+        return;
+    }
+    {
         let mut legacy = rt
             .last_media_status
             .write()
@@ -387,12 +395,16 @@ fn handle_notifications_changed(
     mut notifs: SystemNotificationsSnapshot,
     rt: &Arc<ShellRuntime>,
     pop: &Arc<Mutex<PopoverController>>,
+    seen_im_notif_ids: &Arc<Mutex<Option<HashSet<u32>>>>,
 ) {
-    {
-        let store=rt.settings_store.lock().unwrap_or_else(|e|e.into_inner());
-        let prefs=&store.settings().preferences;
-        notifs.items.retain(|n|prefs.allows_notification(&n.app_id,&n.app_name));
-    }
+    let island_im_enabled = {
+        let store = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let prefs = &store.settings().preferences;
+        notifs
+            .items
+            .retain(|n| prefs.allows_notification(&n.app_id, &n.app_name));
+        prefs.island.enabled && prefs.island.enable_devices
+    };
     filter_dismissed_notifications(&mut notifs.items);
     let badge_items = notifs.items.clone();
     {
@@ -401,6 +413,30 @@ fn handle_notifications_changed(
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = notifs;
+    }
+    let newly_arrived_indices: Vec<usize> = {
+        let mut seen_guard = seen_im_notif_ids.lock().unwrap_or_else(|e| e.into_inner());
+        let current_ids: HashSet<u32> = badge_items.iter().map(|item| item.id).collect();
+        let new_indices = if let Some(prev_ids) = seen_guard.as_ref() {
+            if island_im_enabled {
+                badge_items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| (!prev_ids.contains(&item.id)).then_some(idx))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            // Seed seen IDs from initial startup snapshot without replaying historical alerts.
+            Vec::new()
+        };
+        *seen_guard = Some(current_ids);
+        new_indices
+    };
+    for idx in newly_arrived_indices {
+        let item = &badge_items[idx];
+        rt.ingest_island_im_notification(&item.app_id, &item.title, &item.body);
     }
     rt.sync_dock_badges_from_notifications(&badge_items);
     push_notification_center_update_if_open(rt, pop);

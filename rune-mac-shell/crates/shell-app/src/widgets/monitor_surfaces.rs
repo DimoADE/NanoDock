@@ -863,6 +863,7 @@ impl DesktopWidgetsController {
                 active.insert(acc.instance_id);
             }
         }
+        active.extend(self.island_plugins.mounted_instances.keys().copied());
         active
     }
 

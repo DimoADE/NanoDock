@@ -27,6 +27,7 @@ pub use geometry::{
     ISLAND_DOCK_CLEARANCE_DIP, ISLAND_EDGE_MARGIN_DIP, ISLAND_FLOATING_TOP_GAP_DIP,
     ISLAND_FLOATING_TOP_GAP_NO_MENUBAR_DIP, IslandDockEdge, IslandHorizontalAlign,
     IslandPlacementInput, apply_oled_shift_px, compute_auto_hide_probe_rect_px,
-    compute_bridge_canvas_rect_px, compute_island_window_rect_px, rect_edge_gap_dip,
-    snap_point_to_edge,
+    compute_auto_hide_probe_rect_px_for_input, compute_bridge_canvas_rect_px,
+    compute_island_window_rect_px, is_island_rect_flush_to_edge, nearest_edge_for_point,
+    rect_edge_gap_dip, snap_point_to_edge,
 };

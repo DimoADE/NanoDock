@@ -10,17 +10,19 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rune::AppHandle;
+use shell_compositor::RectPx;
 use shell_compositor::island_surface::drop_event_paths_as_strings;
 use shell_compositor::{DockSurfaceEvent, DockSurfaceEventHook};
 use shell_island_ai::AiHubService;
 use shell_island_core::{
-    IslandAction, IslandAlertBanner, IslandAlertKind, IslandHubSnapshot, IslandServiceProvider,
-    LiveActivityEntry, SenseAction, SysPerfSnapshot,
+    AiAction, DailyAction, IslandAction, IslandAlertBanner, IslandAlertKind, IslandHubSnapshot,
+    IslandServiceProvider, LiveActivityEntry, MailAction, SenseAction, ShelfAction,
+    SysPerfSnapshot,
 };
 use shell_island_daily::DailyService;
 use shell_island_mail::{MailService, OtpAutoHidePolicy};
@@ -28,13 +30,15 @@ use shell_island_sense::{SenseService, SenseServiceConfig};
 use shell_island_shelf::ShelfService;
 use shell_sysmon::{SysmonSampler, terminate_process_safe};
 use shell_ui::island::NanoIslandState;
-use shell_win32::{NanoIslandPreferences, copy_text_to_clipboard, open_path_safely};
+use shell_win32::{NanoIslandPreferences, copy_text_to_clipboard, get_cursor_pos_px, open_path_safely};
 
 use crate::state::ShellRuntime;
 
+use super::data_bridge::extract_cached_weather_text;
 pub(crate) use super::ecosystem_bridge::NanoDockShelfBridge;
 use super::ecosystem_bridge::{
-    calendar_event_to_ics, current_unix_secs, is_protected_dev_port_pid, local_clock_and_lunar,
+    calendar_event_to_ics, current_unix_secs, format_builtin_page_summary,
+    format_mail_reader_text, is_protected_dev_port_pid, local_clock_and_lunar,
     sample_sys_perf_snapshot,
 };
 use super::live_activity::LiveActivityBus;
@@ -59,10 +63,11 @@ struct ActiveFlags {
 struct HubMutableState {
     flags: ActiveFlags,
     perf_subtab: u8,
-    perf_sampler: Option<SysmonSampler>,
     cached_perf: SysPerfSnapshot,
     last_perf_sample: Option<Instant>,
+    cached_weather_text: String,
     active_alert: Option<IslandAlertBanner>,
+    active_alert_expires_at: Option<Instant>,
     dismissed_alert_ids: Vec<String>,
     last_pushed_snapshot: Option<IslandHubSnapshot>,
 }
@@ -79,6 +84,10 @@ pub(crate) struct IslandModuleHub {
     runtime: Arc<RwLock<Option<Weak<ShellRuntime>>>>,
     island_handle: Arc<RwLock<Option<AppHandle<NanoIslandState>>>>,
     state: Arc<Mutex<HubMutableState>>,
+    perf_sampler: Mutex<Option<SysmonSampler>>,
+    cached_snapshot: Arc<RwLock<IslandHubSnapshot>>,
+    prefs_tx: Mutex<Option<mpsc::Sender<NanoIslandPreferences>>>,
+    prefs_worker: Mutex<Option<JoinHandle<()>>>,
     ticker_running: Arc<AtomicBool>,
     ticker_worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -106,18 +115,32 @@ impl IslandModuleHub {
         } else {
             DailyService::new_with_storage(default_daily_storage_path())
         });
+        let mail = Arc::new(if is_headless {
+            MailService::new()
+        } else {
+            MailService::new_default()
+        });
+        let ai = Arc::new(if is_headless {
+            AiHubService::new()
+        } else {
+            AiHubService::new_default()
+        });
 
         Self {
             is_headless,
             shelf,
-            mail: Arc::new(MailService::new()),
+            mail,
             daily,
-            ai: Arc::new(AiHubService::new()),
+            ai,
             sense: Arc::new(SenseService::with_defaults()),
             live_activities,
             runtime,
             island_handle,
             state: Arc::new(Mutex::new(HubMutableState::default())),
+            perf_sampler: Mutex::new(None),
+            cached_snapshot: Arc::new(RwLock::new(IslandHubSnapshot::default())),
+            prefs_tx: Mutex::new(None),
+            prefs_worker: Mutex::new(None),
             ticker_running: Arc::new(AtomicBool::new(false)),
             ticker_worker: Mutex::new(None),
         }
@@ -150,7 +173,49 @@ impl IslandModuleHub {
     }
 
     /// Lazily starts enabled module services and stops disabled ones (zero threads when off).
+    ///
+    /// In live desktop mode (`!self.is_headless`), dispatches reconciliation onto a coalescing
+    /// background worker so the Main UI Thread NEVER blocks on service locks or `JoinHandle::join`.
     pub(crate) fn sync_preferences(self: &Arc<Self>, prefs: &NanoIslandPreferences) {
+        if self.is_headless {
+            self.sync_preferences_inner(prefs);
+            return;
+        }
+        let mut tx_slot = self.prefs_tx.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = tx_slot.as_ref()
+            && tx.send(prefs.clone()).is_ok()
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<NanoIslandPreferences>();
+        let _ = tx.send(prefs.clone());
+        let weak_hub = Arc::downgrade(self);
+        if let Ok(handle) = thread::Builder::new()
+            .name("nanoisland-hub-ctl".to_owned())
+            .spawn(move || {
+                while let Ok(mut next) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        next = newer;
+                    }
+                    let Some(hub) = weak_hub.upgrade() else {
+                        break;
+                    };
+                    hub.sync_preferences_inner(&next);
+                }
+            })
+        {
+            *tx_slot = Some(tx);
+            *self
+                .prefs_worker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        } else {
+            drop(tx_slot);
+            self.sync_preferences_inner(prefs);
+        }
+    }
+
+    fn sync_preferences_inner(self: &Arc<Self>, prefs: &NanoIslandPreferences) {
         self.apply_fine_grained_prefs(prefs);
 
         let want = ActiveFlags {
@@ -172,22 +237,88 @@ impl IslandModuleHub {
         {
             let mut st = self.lock_state();
             if !want.perf {
-                st.perf_sampler = None;
                 st.cached_perf = SysPerfSnapshot::default();
                 st.last_perf_sample = None;
             }
             if !want.enabled {
                 st.active_alert = None;
+                st.active_alert_expires_at = None;
+                st.cached_weather_text.clear();
                 st.last_pushed_snapshot = None;
             }
             st.flags = want;
         }
+        if !want.perf {
+            *self
+                .perf_sampler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
 
         if prefs.enabled && !self.is_headless {
             self.start_coordinator_ticker();
+            self.push_snapshot_to_ui();
         } else {
             self.stop_coordinator_ticker();
+            if !prefs.enabled {
+                *self
+                    .cached_snapshot
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner) = IslandHubSnapshot::default();
+            }
         }
+    }
+
+    /// Returns the latest cached [`IslandHubSnapshot`] without acquiring any background service lock.
+    pub(crate) fn snapshot_cached(&self) -> IslandHubSnapshot {
+        self.cached_snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns `true` when an unexpired alert banner is currently active for compact display.
+    #[allow(dead_code)]
+    pub(crate) fn has_active_compact_alert(&self) -> bool {
+        self.expire_active_alert_if_due();
+        self.lock_state().active_alert.is_some()
+    }
+
+    /// Returns `true` when an unexpired alert should pierce fullscreen/maximized auto-avoidance.
+    #[allow(dead_code)]
+    pub(crate) fn has_piercing_alert(&self) -> bool {
+        self.expire_active_alert_if_due();
+        self.lock_state()
+            .active_alert
+            .as_ref()
+            .is_some_and(|a| a.kind.pierces_avoidance())
+    }
+
+    /// Returns a live concise summary string for detached NanoIsland v2 built-in modules.
+    #[allow(dead_code)]
+    pub(crate) fn summary_for_builtin_page(&self, widget_id: &str) -> Option<String> {
+        let snap = self.snapshot_cached();
+        format_builtin_page_summary(widget_id, &snap)
+    }
+
+    /// Dispatches an [`IslandAction`] from the Rune UI without blocking UI frames:
+    /// potentially blocking I/O, network, OCR, or hardware actions run on a background worker
+    /// thread and push the refreshed snapshot upon completion; fast in-memory actions execute
+    /// synchronously and immediately push the updated snapshot.
+    #[allow(dead_code)]
+    pub(crate) fn dispatch_action_for_ui(self: &Arc<Self>, action: IslandAction) {
+        if !self.is_headless && should_offload_ui_action(&action) {
+            let hub = Arc::clone(self);
+            let _ = thread::Builder::new()
+                .name("island-hub-action".into())
+                .spawn(move || {
+                    hub.dispatch_action(action);
+                    hub.push_snapshot_to_ui();
+                });
+            return;
+        }
+        self.dispatch_action(action);
+        self.push_snapshot_to_ui();
     }
 
     /// Adds dropped file/folder paths (from Win32 `WM_DROPFILES`) into the File Drop Shelf and
@@ -202,14 +333,29 @@ impl IslandModuleHub {
     }
 
     /// Builds the `DockSurfaceEventHook` for `IslandSurfaceController`, routing `PointerLeave` to
-    /// `NanoIslandState::on_pointer_leave` and `DropFiles` to the File Drop Shelf + UI refresh.
+    /// `NanoIslandState::on_pointer_leave` (filtered against real screen cursor position so HWND
+    /// resize transitions never cause expand/collapse jitter) and `DropFiles` to the Drop Shelf.
     pub(crate) fn build_surface_event_hook(
         self: &Arc<Self>,
         handle: Option<AppHandle<NanoIslandState>>,
+        window_rect_px: Arc<Mutex<Option<RectPx>>>,
     ) -> DockSurfaceEventHook {
         let hub = Arc::clone(self);
         Arc::new(move |ev| match ev {
             DockSurfaceEvent::PointerLeave => {
+                if let Some((cx, cy)) = get_cursor_pos_px()
+                    && let Ok(rect_guard) = window_rect_px.lock()
+                    && let Some(rect) = *rect_guard
+                {
+                    const HYSTERESIS_PX: i32 = 8;
+                    if cx >= rect.left - HYSTERESIS_PX
+                        && cx <= rect.right + HYSTERESIS_PX
+                        && cy >= rect.top - HYSTERESIS_PX
+                        && cy <= rect.bottom + HYSTERESIS_PX
+                    {
+                        return;
+                    }
+                }
                 if let Some(ref h) = handle {
                     h.update(|st, _| st.on_pointer_leave());
                 }
@@ -276,6 +422,7 @@ impl IslandModuleHub {
     /// Aggregates all enabled services, `LiveActivityBus`, highest-priority alert, and local
     /// clock/lunar summary into a read-only [`IslandHubSnapshot`].
     pub(crate) fn snapshot(&self) -> IslandHubSnapshot {
+        self.expire_active_alert_if_due();
         self.drain_mail_side_effects();
         self.collect_service_alerts();
 
@@ -291,8 +438,13 @@ impl IslandModuleHub {
             String::new()
         };
         let (clock_text, lunar_short) = local_clock_and_lunar();
+        let weather_text = if flags.enabled {
+            self.resolve_weather_text()
+        } else {
+            String::new()
+        };
 
-        IslandHubSnapshot {
+        let snap = IslandHubSnapshot {
             shelf: if flags.shelf { self.shelf.snapshot() } else { Default::default() },
             mail: if flags.mail { self.mail.snapshot() } else { Default::default() },
             daily: daily_snap,
@@ -303,15 +455,23 @@ impl IslandModuleHub {
             active_alert,
             clock_text,
             lunar_short,
-            weather_text: String::new(),
+            weather_text,
             focus_remaining_text,
             album_accent_rgb: None,
-        }
+        };
+        *self
+            .cached_snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = snap.clone();
+        snap
     }
 
     /// Pushes the latest [`IslandHubSnapshot`] into Rune's `NanoIslandState` only if changed
     /// (preserving strict 0-FPS idle when nothing updated).
     pub(crate) fn push_snapshot_to_ui(&self) {
+        if !self.lock_state().flags.enabled {
+            return;
+        }
         let handle = self
             .island_handle
             .read()
@@ -335,6 +495,18 @@ impl IslandModuleHub {
 
     /// Stops all background threads, persists service state, and clears transient activities.
     pub(crate) fn shutdown(&self) {
+        self.prefs_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = self
+            .prefs_worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
         self.stop_coordinator_ticker();
         self.shelf.stop();
         self.mail.stop();
@@ -342,16 +514,24 @@ impl IslandModuleHub {
         self.ai.stop();
         self.sense.stop();
         self.live_activities.clear();
-        let mut st = self.lock_state();
-        st.flags = ActiveFlags::default();
-        st.perf_sampler = None;
-        st.cached_perf = SysPerfSnapshot::default();
-        st.active_alert = None;
-        st.last_pushed_snapshot = None;
+        {
+            let mut st = self.lock_state();
+            st.flags = ActiveFlags::default();
+            st.cached_perf = SysPerfSnapshot::default();
+            st.last_perf_sample = None;
+            st.cached_weather_text.clear();
+            st.active_alert = None;
+            st.active_alert_expires_at = None;
+            st.last_pushed_snapshot = None;
+        }
+        *self
+            .perf_sampler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Feeds `MailService::take_extracted_invites()` into `DailyService::ingest_mail_ics_invite`
-    /// and executes pending OTP copy / HTTPS link open requests.
+    /// and executes pending OTP copy, HTTPS link open, and full-reader file launch requests.
     pub(crate) fn drain_mail_side_effects(&self) {
         let invites = self.mail.take_extracted_invites();
         for ev in invites {
@@ -368,8 +548,34 @@ impl IslandModuleHub {
             && url
                 .get(..8)
                 .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+            && !self.is_headless
         {
             let _ = open_path_safely(Path::new(&url));
+        }
+        if let Some(mail_id) = self.mail.take_pending_full_reader()
+            && let Some(detail) = self
+                .mail
+                .snapshot()
+                .selected_detail
+                .filter(|d| d.mail_id == mail_id)
+        {
+            let text = format_mail_reader_text(&detail);
+            let path = std::env::temp_dir().join("NanoDock_MailReader.txt");
+            if std::fs::write(&path, text).is_ok() {
+                if !self.is_headless {
+                    let _ = open_path_safely(&path);
+                }
+                let body = if detail.subject.trim().is_empty() {
+                    "(无主题)".to_owned()
+                } else {
+                    detail.subject.clone()
+                };
+                self.set_info_alert(
+                    format!("mail:reader:{mail_id}"),
+                    "已打开完整邮件阅读",
+                    body,
+                );
+            }
         }
     }
 
@@ -451,8 +657,7 @@ impl IslandModuleHub {
     }
 
     fn set_info_alert(&self, id: String, title: &str, body: String) {
-        let mut st = self.lock_state();
-        st.active_alert = Some(IslandAlertBanner {
+        let banner = IslandAlertBanner {
             id,
             kind: IslandAlertKind::Info,
             title: title.to_owned(),
@@ -460,12 +665,76 @@ impl IslandModuleHub {
             action_label: None,
             action_payload: None,
             ttl_secs: 4,
-        });
+        };
+        let ttl = Duration::from_secs(u64::from(banner.ttl_secs.max(1)));
+        let mut st = self.lock_state();
+        st.active_alert = Some(banner);
+        st.active_alert_expires_at = Some(Instant::now() + ttl);
+    }
+
+    fn expire_active_alert_if_due(&self) {
+        let mut st = self.lock_state();
+        Self::expire_active_alert_locked(&mut st);
+    }
+
+    fn expire_active_alert_locked(st: &mut HubMutableState) {
+        if st
+            .active_alert_expires_at
+            .is_some_and(|expires_at| Instant::now() >= expires_at)
+        {
+            st.active_alert = None;
+            st.active_alert_expires_at = None;
+        }
+    }
+
+    fn resolve_weather_text(&self) -> String {
+        let Some(rt) = self.upgrade_runtime() else {
+            return String::new();
+        };
+        match extract_cached_weather_text(&rt) {
+            Ok(Some(text)) => {
+                let mut st = self.lock_state();
+                st.cached_weather_text = text.clone();
+                text
+            }
+            Ok(None) => {
+                let mut st = self.lock_state();
+                st.cached_weather_text.clear();
+                String::new()
+            }
+            Err(()) => self.lock_state().cached_weather_text.clone(),
+        }
     }
 
     fn dispatch_alert_payload(&self, payload: &str, full: &IslandAction) -> bool {
         if let Some(code) = payload.strip_prefix("copy_otp:") {
             let _ = copy_text_to_clipboard(code.trim());
+            return true;
+        }
+        if payload.starts_with("open_mail:") {
+            let handled = self.mail.handle_action(full);
+            self.drain_mail_side_effects();
+            if let Some(handle) = self
+                .island_handle
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                handle.update(|st, tx| {
+                    st.open_page_and_expand("__mail__");
+                    tx.wake_after(Duration::ZERO);
+                });
+            }
+            return handled;
+        }
+        let trimmed = payload.trim();
+        if trimmed
+            .get(..8)
+            .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+        {
+            if !self.is_headless {
+                let _ = open_path_safely(Path::new(trimmed));
+            }
             return true;
         }
         self.daily.handle_action(full)
@@ -477,6 +746,7 @@ impl IslandModuleHub {
         let mut st = self.lock_state();
         if st.active_alert.as_ref().is_some_and(|a| a.id == alert_id) {
             st.active_alert = None;
+            st.active_alert_expires_at = None;
         }
         if !alert_id.is_empty() && !st.dismissed_alert_ids.iter().any(|id| id == alert_id) {
             if st.dismissed_alert_ids.len() >= MAX_DISMISSED_ALERT_IDS {
@@ -496,6 +766,7 @@ impl IslandModuleHub {
             return;
         }
         let mut st = self.lock_state();
+        Self::expire_active_alert_locked(&mut st);
         for banner in incoming {
             if st.dismissed_alert_ids.iter().any(|id| id == &banner.id) {
                 continue;
@@ -505,30 +776,43 @@ impl IslandModuleHub {
                 .as_ref()
                 .is_none_or(|cur| banner.kind.priority() >= cur.kind.priority());
             if replace {
+                let ttl = Duration::from_secs(u64::from(banner.ttl_secs.max(1)));
                 st.active_alert = Some(banner);
+                st.active_alert_expires_at = Some(Instant::now() + ttl);
             }
         }
     }
 
     fn sample_perf_if_due(&self, force: bool) {
+        let (subtab, include_details) = {
+            let st = self.lock_state();
+            if !st.flags.perf {
+                return;
+            }
+            if !force
+                && st
+                    .last_perf_sample
+                    .is_some_and(|prev| prev.elapsed() < PERF_MIN_SAMPLE_INTERVAL)
+            {
+                return;
+            }
+            let subtab = st.perf_subtab;
+            (subtab, force || subtab == 1)
+        };
         let rt = self.upgrade_runtime();
+        let perf = {
+            let mut sampler_guard = self
+                .perf_sampler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sampler = sampler_guard.get_or_insert_with(SysmonSampler::new);
+            sample_sys_perf_snapshot(sampler, subtab, include_details, rt.as_deref())
+        };
         let mut st = self.lock_state();
-        if !st.flags.perf {
-            return;
+        if st.flags.perf {
+            st.cached_perf = perf;
+            st.last_perf_sample = Some(Instant::now());
         }
-        if !force
-            && st
-                .last_perf_sample
-                .is_some_and(|prev| prev.elapsed() < PERF_MIN_SAMPLE_INTERVAL)
-        {
-            return;
-        }
-        let subtab = st.perf_subtab;
-        let include_details = force || subtab == 1;
-        let sampler = st.perf_sampler.get_or_insert_with(SysmonSampler::new);
-        let perf = sample_sys_perf_snapshot(sampler, subtab, include_details, rt.as_deref());
-        st.cached_perf = perf;
-        st.last_perf_sample = Some(Instant::now());
     }
 
     fn start_coordinator_ticker(self: &Arc<Self>) {
@@ -572,6 +856,7 @@ impl IslandModuleHub {
     }
 
     fn coordinator_tick_once(&self) {
+        self.expire_active_alert_if_due();
         let (daily_on, perf_on) = {
             let st = self.lock_state();
             (st.flags.daily, st.flags.perf)
@@ -618,6 +903,37 @@ impl Drop for IslandModuleHub {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+#[allow(dead_code)]
+fn should_offload_ui_action(action: &IslandAction) -> bool {
+    matches!(
+        action,
+        IslandAction::Daily(DailyAction::RefreshCalendars)
+            | IslandAction::Mail(
+                MailAction::RefreshAll
+                    | MailAction::OpenMessage(_)
+                    | MailAction::OpenFullReaderWindow(_)
+                    | MailAction::ToggleRead(_)
+                    | MailAction::MarkAllRead
+                    | MailAction::MoveToTrash(_)
+                    | MailAction::RestoreFromTrash(_)
+            )
+            | IslandAction::Shelf(
+                ShelfAction::OcrExtractText { .. }
+                    | ShelfAction::PackFilesArchive { .. }
+                    | ShelfAction::PinImageToDesktop { .. }
+                    | ShelfAction::OpenFile(_)
+                    | ShelfAction::RevealInNanoFiles(_)
+                    | ShelfAction::SyncToNanoFilesShelf
+            )
+            | IslandAction::Sense(
+                SenseAction::SetPerfSubTab(_)
+                    | SenseAction::ReleaseDevPort { .. }
+                    | SenseAction::RefreshWireless
+            )
+            | IslandAction::Ai(AiAction::RefreshAll | AiAction::RefreshAccount(_))
+    )
 }
 
 fn reconcile_service(service: &dyn IslandServiceProvider, want_running: bool) {

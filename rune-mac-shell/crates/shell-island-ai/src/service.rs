@@ -2,11 +2,15 @@
 //! tracking, debounced/async refresh, resident-bar pinning, and local AI Coding Agent alerts.
 
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use shell_island_core::{
     AiAction, AiHubSnapshot, AiQuotaEntry, IslandAction, IslandAlertBanner, IslandModuleId,
     IslandServiceProvider, IslandServiceStatus,
@@ -16,14 +20,79 @@ use crate::adapter::{
     AdapterRegistry, AiAccountConfig, AiQuotaAdapter, QuotaQueryContext, now_unix_secs,
 };
 use crate::agent_watcher::{
-    AgentHintSignal, AiAgentWatcher, ObservedWindow, focus_agent_window,
+    AgentHintSignal, AiAgentWatcher, ObservedWindow, enumerate_top_level_windows,
+    focus_agent_window, read_hint_files_in_dir,
 };
 use crate::credentials::{AiSecretPayload, CredentialStore, WindowsCredentialStore};
 
+/// Default JSON file name persisted under `%APPDATA%\rune-mac-shell\`.
+pub const DEFAULT_ACCOUNTS_FILE_NAME: &str = "island_ai_accounts.json";
+
+const ACCOUNTS_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_REFRESH_ALL_DEBOUNCE_SECS: u64 = 15;
 const DEFAULT_ACCOUNT_DEBOUNCE_SECS: u64 = 3;
 const DEFAULT_QUOTA_POLL_INTERVAL_SECS: u64 = 300;
 const DEFAULT_AGENT_POLL_INTERVAL_SECS: u64 = 2;
+
+/// Returns the default persistence path (`%APPDATA%\rune-mac-shell\island_ai_accounts.json`).
+pub fn default_accounts_storage_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("rune-mac-shell").join(DEFAULT_ACCOUNTS_FILE_NAME)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedAiAccounts {
+    #[serde(default = "default_accounts_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    accounts: Vec<AiAccountConfig>,
+}
+
+const fn default_accounts_schema_version() -> u32 {
+    ACCOUNTS_SCHEMA_VERSION
+}
+
+fn load_accounts_from_file(path: &Path) -> Result<Vec<AiAccountConfig>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("读取 AI 账号配置失败: {e}"))?;
+    if let Ok(envelope) = serde_json::from_str::<PersistedAiAccounts>(&raw) {
+        return Ok(envelope.accounts);
+    }
+    serde_json::from_str::<Vec<AiAccountConfig>>(&raw)
+        .map_err(|e| format!("解析 AI 账号配置失败: {e}"))
+}
+
+fn save_accounts_to_file(path: &Path, accounts: &[AiAccountConfig]) -> Result<(), String> {
+    let envelope = PersistedAiAccounts {
+        schema_version: ACCOUNTS_SCHEMA_VERSION,
+        accounts: accounts.to_vec(),
+    };
+    let payload = serde_json::to_string_pretty(&envelope)
+        .map_err(|e| format!("序列化 AI 账号配置失败: {e}"))?;
+    write_atomic(path, payload.as_bytes())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 AI 配置目录失败: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = File::create(&tmp).map_err(|e| format!("创建临时 AI 配置文件失败: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("写入临时 AI 配置文件失败: {e}"))?;
+        let _ = file.sync_all();
+    }
+    if fs::rename(&tmp, path).is_err() {
+        fs::write(path, bytes).map_err(|e| format!("写入 AI 配置文件失败: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy)]
 struct RefreshPolicy {
@@ -61,6 +130,7 @@ struct HubState {
 struct ServiceInner {
     registry: RwLock<AdapterRegistry>,
     credentials: Arc<dyn CredentialStore>,
+    storage_path: Option<PathBuf>,
     state: Mutex<HubState>,
     wake_cond: Condvar,
     running: AtomicBool,
@@ -119,11 +189,26 @@ impl ServiceInner {
 
     fn poll_agents_once(&self) -> Vec<IslandAlertBanner> {
         let now = now_unix_secs();
+        let hint_dirs = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.watcher.hint_dirs().to_vec()
+        };
+        let windows = enumerate_top_level_windows();
+        let mut hints = Vec::new();
+        for dir in &hint_dirs {
+            hints.extend(read_hint_files_in_dir(dir, now));
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let alerts = st.watcher.poll_system(now);
+        let alerts = st.watcher.ingest_observations(&windows, &hints, now);
         let drained = st.watcher.take_alerts();
         st.pending_alerts.extend(drained);
         alerts
+    }
+
+    fn persist_accounts_if_configured(&self, accounts: &[AiAccountConfig]) {
+        if let Some(ref path) = self.storage_path {
+            let _ = save_accounts_to_file(path, accounts);
+        }
     }
 }
 
@@ -134,7 +219,7 @@ pub struct AiHubService {
 }
 
 impl AiHubService {
-    /// Creates a production service backed by all 14 built-in adapters and [`WindowsCredentialStore`].
+    /// Creates an in-memory service backed by all 14 built-in adapters and [`WindowsCredentialStore`].
     pub fn new() -> Self {
         Self::with_components(
             Vec::new(),
@@ -144,19 +229,59 @@ impl AiHubService {
         )
     }
 
-    /// Creates a service with explicit accounts, adapter registry, credential store, and watcher.
+    /// Creates a persistent service storing non-secret account metadata at
+    /// `%APPDATA%\rune-mac-shell\island_ai_accounts.json`.
+    pub fn new_default() -> Self {
+        Self::new_with_storage(default_accounts_storage_path())
+    }
+
+    /// Creates a persistent service storing non-secret account metadata at `path`.
+    /// Loads existing accounts on construction if `path` exists; secrets remain in Windows Vault.
+    pub fn new_with_storage(path: PathBuf) -> Self {
+        let loaded = load_accounts_from_file(&path).unwrap_or_default();
+        Self::with_components_and_storage(
+            loaded,
+            AdapterRegistry::with_builtin_adapters(),
+            Arc::new(WindowsCredentialStore::new()),
+            AiAgentWatcher::new(),
+            Some(path),
+        )
+    }
+
+    /// Creates an in-memory service with explicit accounts, adapter registry, credential store, and watcher.
     pub fn with_components(
         accounts: Vec<AiAccountConfig>,
         registry: AdapterRegistry,
         credentials: Arc<dyn CredentialStore>,
         watcher: AiAgentWatcher,
     ) -> Self {
+        Self::with_components_and_storage(accounts, registry, credentials, watcher, None)
+    }
+
+    /// Creates a service with explicit components and an optional JSON persistence path for
+    /// non-secret account metadata.
+    pub fn with_components_and_storage(
+        accounts: Vec<AiAccountConfig>,
+        registry: AdapterRegistry,
+        credentials: Arc<dyn CredentialStore>,
+        watcher: AiAgentWatcher,
+        storage_path: Option<PathBuf>,
+    ) -> Self {
+        let initial_accounts = if accounts.is_empty() {
+            storage_path
+                .as_deref()
+                .and_then(|p| load_accounts_from_file(p).ok())
+                .unwrap_or_default()
+        } else {
+            accounts
+        };
         let inner = Arc::new(ServiceInner {
             registry: RwLock::new(registry),
             credentials,
+            storage_path,
             state: Mutex::new(HubState {
                 active_subtab: 0,
-                accounts,
+                accounts: initial_accounts,
                 quotas: HashMap::new(),
                 watcher,
                 pending_alerts: Vec::new(),
@@ -205,31 +330,46 @@ impl AiHubService {
 
     /// Adds a new account or updates an existing account with the same `account_id`.
     pub fn upsert_account(&self, config: AiAccountConfig) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = st
-            .accounts
-            .iter_mut()
-            .find(|a| a.account_id == config.account_id)
-        {
-            *existing = config.clone();
-        } else {
-            st.accounts.push(config.clone());
-        }
-        if let Some(entry) = st.quotas.get_mut(&config.account_id) {
-            entry.label = config.label;
-            entry.accent_rgb = config.accent_rgb;
-            entry.pin_on_resident_bar = config.pin_on_resident_bar;
+        let to_save = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = st
+                .accounts
+                .iter_mut()
+                .find(|a| a.account_id == config.account_id)
+            {
+                *existing = config.clone();
+            } else {
+                st.accounts.push(config.clone());
+            }
+            if let Some(entry) = st.quotas.get_mut(&config.account_id) {
+                entry.label = config.label;
+                entry.accent_rgb = config.accent_rgb;
+                entry.pin_on_resident_bar = config.pin_on_resident_bar;
+            }
+            self.inner.storage_path.as_ref().map(|_| st.accounts.clone())
+        };
+        if let Some(snapshot) = to_save {
+            self.inner.persist_accounts_if_configured(&snapshot);
         }
     }
 
     /// Removes an account configuration and its cached quota entry.
     pub fn remove_account(&self, account_id: &str) -> bool {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let before = st.accounts.len();
-        st.accounts.retain(|a| a.account_id != account_id);
-        st.quotas.remove(account_id);
-        st.last_account_refresh_at.remove(account_id);
-        st.accounts.len() < before
+        let (removed, to_save) = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let before = st.accounts.len();
+            st.accounts.retain(|a| a.account_id != account_id);
+            st.quotas.remove(account_id);
+            st.last_account_refresh_at.remove(account_id);
+            let removed = st.accounts.len() < before;
+            let snapshot = (removed && self.inner.storage_path.is_some())
+                .then(|| st.accounts.clone());
+            (removed, snapshot)
+        };
+        if let Some(snapshot) = to_save {
+            self.inner.persist_accounts_if_configured(&snapshot);
+        }
+        removed
     }
 
     /// Updates custom label and/or accent RGB color for a configured account.
@@ -239,33 +379,46 @@ impl AiHubService {
         label: Option<String>,
         accent_rgb: Option<[u8; 3]>,
     ) -> bool {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(cfg) = st.accounts.iter_mut().find(|a| a.account_id == account_id) else {
-            return false;
+        let to_save = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cfg) = st.accounts.iter_mut().find(|a| a.account_id == account_id) else {
+                return false;
+            };
+            if let Some(new_label) = label {
+                cfg.label = new_label;
+            }
+            if let Some(rgb) = accent_rgb {
+                cfg.accent_rgb = rgb;
+            }
+            let updated_label = cfg.label.clone();
+            let updated_rgb = cfg.accent_rgb;
+            if let Some(entry) = st.quotas.get_mut(account_id) {
+                entry.label = updated_label;
+                entry.accent_rgb = updated_rgb;
+            }
+            self.inner.storage_path.as_ref().map(|_| st.accounts.clone())
         };
-        if let Some(new_label) = label {
-            cfg.label = new_label;
-        }
-        if let Some(rgb) = accent_rgb {
-            cfg.accent_rgb = rgb;
-        }
-        let updated_label = cfg.label.clone();
-        let updated_rgb = cfg.accent_rgb;
-        if let Some(entry) = st.quotas.get_mut(account_id) {
-            entry.label = updated_label;
-            entry.accent_rgb = updated_rgb;
+        if let Some(snapshot) = to_save {
+            self.inner.persist_accounts_if_configured(&snapshot);
         }
         true
     }
 
     /// Toggles `pin_on_resident_bar` on the specified account, returning its new state.
     pub fn toggle_resident_pin(&self, account_id: &str) -> Option<bool> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let cfg = st.accounts.iter_mut().find(|a| a.account_id == account_id)?;
-        cfg.pin_on_resident_bar = !cfg.pin_on_resident_bar;
-        let pinned = cfg.pin_on_resident_bar;
-        if let Some(entry) = st.quotas.get_mut(account_id) {
-            entry.pin_on_resident_bar = pinned;
+        let (pinned, to_save) = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cfg = st.accounts.iter_mut().find(|a| a.account_id == account_id)?;
+            cfg.pin_on_resident_bar = !cfg.pin_on_resident_bar;
+            let pinned = cfg.pin_on_resident_bar;
+            if let Some(entry) = st.quotas.get_mut(account_id) {
+                entry.pin_on_resident_bar = pinned;
+            }
+            let snapshot = self.inner.storage_path.as_ref().map(|_| st.accounts.clone());
+            (pinned, snapshot)
+        };
+        if let Some(snapshot) = to_save {
+            self.inner.persist_accounts_if_configured(&snapshot);
         }
         Some(pinned)
     }

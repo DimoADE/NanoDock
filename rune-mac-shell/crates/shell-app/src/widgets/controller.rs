@@ -40,6 +40,9 @@ pub fn register_widgets_controller(
     let typed: Arc<Mutex<DesktopWidgetsController>> = Arc::clone(ctrl);
     let any_arc: Arc<dyn std::any::Any + Send + Sync> = typed;
     runtime.set_desktop_widgets_controller_any(Arc::downgrade(&any_arc));
+    ShellRuntime::register_island_plugin_mounts_sync_fn(
+        super::island_bridge::sync_island_plugin_mounts_for_runtime,
+    );
     let weak_ctrl = Arc::downgrade(ctrl);
     let _ = runtime.surface_style_sync_cb.set(Arc::new(move |style| {
         if let Some(ctrl_arc) = weak_ctrl.upgrade()
@@ -49,10 +52,7 @@ pub fn register_widgets_controller(
         }
     }));
     let (initial_style, allow_screenshots) = {
-        let store = runtime
-            .settings_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = store.settings();
         (
             shell_ui::GlobalSurfaceStyle::from_flags(
@@ -129,6 +129,7 @@ pub struct DesktopWidgetsController {
     pub(crate) cpu_history: Vec<u8>,
     pub(crate) weather_loc_gen: Arc<AtomicU64>,
     pub(crate) weather_search_gen: Arc<AtomicU64>,
+    pub(crate) island_plugins: super::island_bridge::IslandPluginMountState,
 }
 
 impl DesktopWidgetsController {
@@ -193,6 +194,7 @@ impl DesktopWidgetsController {
             cpu_history: Vec::new(),
             weather_loc_gen: Arc::new(AtomicU64::new(0)),
             weather_search_gen: Arc::new(AtomicU64::new(0)),
+            island_plugins: Default::default(),
         };
         ctrl.rebuild_views_from_layout();
         ctrl
@@ -312,13 +314,16 @@ impl DesktopWidgetsController {
             self.kv_dir.clone(),
             self.dev_mode,
             Arc::new(move |updates| {
-                let Some(ctrl_arc) = ctrl_weak.upgrade() else {
-                    return;
-                };
+                let Some(ctrl_arc) = ctrl_weak.upgrade() else { return; };
+                let mut island_dirty = false;
                 if let Ok(mut ctrl) = ctrl_arc.lock() {
                     for upd in updates {
                         ctrl.apply_worker_update(upd, &rt_upd);
                     }
+                    island_dirty = ctrl.take_island_plugins_dirty();
+                }
+                if island_dirty {
+                    rt_upd.sync_island_widget_trees();
                 }
             }),
         );
@@ -364,13 +369,13 @@ impl DesktopWidgetsController {
         self.last_nc_open_for_worker = nc_open;
         self.last_active_worker_instances = active.clone();
         if let Some(handle) = &self.runtime_handle {
-            // Always send explicitly (even when empty) so the worker never falls back to
-            // evaluating every mounted instance in its `active_instances == None` state.
             handle.send(WidgetCommand::SetActiveInstances(active));
             for spec in mounts {
                 handle.send(WidgetCommand::Mount(spec));
             }
         }
+        self.island_plugins.mounted_instances.clear();
+        self.sync_island_plugin_mounts_from_runtime(&runtime);
         self.sync_runtime_summary(&runtime);
         self.sync_ui_and_surface();
     }
@@ -489,7 +494,6 @@ impl DesktopWidgetsController {
                 st.update_notification_center(next_nc);
             });
         }
-        runtime.sync_island_widget_trees();
     }
 
     fn refresh_display_names(&mut self, locale: shell_ui::UiLocale) {
@@ -554,7 +558,8 @@ impl DesktopWidgetsController {
             }
             ctrl.sync_active_worker_instances(nc_open);
             let active_any = (ctrl.layout.show_desktop_widgets && ctrl.has_any_active_visible_cards())
-                || (nc_open && !ctrl.layout.accessory_slots.is_empty());
+                || (nc_open && !ctrl.layout.accessory_slots.is_empty())
+                || !ctrl.island_plugins.mounted_instances.is_empty();
             if !active_any {
                 ctrl.sync_appearance_flags_when_idle(runtime);
                 return;
@@ -943,8 +948,7 @@ impl DesktopWidgetsController {
 
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(1_796_902_060);
+            .map_or(1_796_902_060, |d| d.as_secs() as i64);
         let demo_notifications = crate::os_services::SystemNotificationsSnapshot {
             source: crate::os_services::NotificationDataSource::WinRtListener,
             items: vec![
@@ -984,10 +988,8 @@ impl DesktopWidgetsController {
                 },
             ],
         };
-        *runtime
-            .last_notifications
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = demo_notifications;
+        *runtime.last_notifications.write().unwrap_or_else(|e| e.into_inner()) =
+            demo_notifications;
     }
 }
 

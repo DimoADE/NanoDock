@@ -15,10 +15,11 @@ impl Default for SettingsData {
     }
 }
 
-pub(super) const NAVIGATION: [(Label, &[usize]); 10] = [
+pub(super) const NAVIGATION: [(Label, &[usize]); 11] = [
     (GlobalSettings, &[PAGE_COMPONENTS, 0, 9, 10, 17]),
     (Dock, &[1, 4, 16, 3]),
     (Menu, &[2, 11, 5, 12]),
+    (NanoIslandGroup, &[PAGE_ISLAND_GENERAL]),
     (NanoFiles, &[18, 19, 20]),
     (ShotGroup, &[21, 22]),
     (NanoMonitor, &[PAGE_MONITOR_GENERAL, PAGE_MONITOR_GOVERNOR]),
@@ -62,6 +63,7 @@ pub(super) fn navigation_sections(s: &SettingsState, mut list: El, theme: &MacTh
         &MacIcon::SHIELD_CHECK,
         &MacIcon::APP_BADGE,
         &MacIcon::APP_GRID,
+        &MacIcon::ISLAND_PILL,
     ];
     let page = s.page.min(PAGES.len() - 1);
     let selected = parent(page).unwrap_or(page);

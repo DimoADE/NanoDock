@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, Spring, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, ScrollSpec, Spring, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::island::capsule::render_waveform_bars;
@@ -380,22 +380,30 @@ pub fn render_media_lyrics_page(s: &NanoIslandState, palette: &IslandPalette) ->
 
     let main_col = col()
         .key("island-media-v2-main")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
+        .w_full()
         .gap(6.0)
         .child(render_track_header(s, media, accent, palette, copy))
         .child(render_lyrics_stage(s, media, accent, palette, copy))
         .child(render_progress_row(elapsed, duration, progress, accent, palette))
         .child(render_controls_row(playing, s.show_lyrics_panel, accent, palette, copy));
 
+    let main_scroll = col()
+        .key("island-media-v2-scroll")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .scroll(ScrollSpec::default())
+        .child(main_col);
+
     row()
         .key("island-page-media-lyrics")
         .w_full()
         .h_full()
         .grow(1.0)
+        .min_h(0.0)
         .gap(10.0)
-        .child(main_col)
+        .child(main_scroll)
         .child(render_volume_rail(volume, accent, palette))
 }

@@ -62,6 +62,7 @@ struct PollerLoopState {
     display_burst_until_ms: u64,
     deferred_display_relayout_after_fs: bool,
     last_cursor: Option<(i32, i32)>,
+    last_cursor_monitor: Option<isize>,
     last_activity_ms: u64,
     prev_cursor_speed: Option<(i32, i32, u64)>,
     ecology: WindowEcologyState,
@@ -146,6 +147,7 @@ fn run_autohide_poller_loop(svc: PollerServices) {
         display_burst_until_ms: 0,
         deferred_display_relayout_after_fs: false,
         last_cursor: None,
+        last_cursor_monitor: None,
         last_activity_ms: 0,
         prev_cursor_speed: None,
         ecology: WindowEcologyState::new(),
@@ -264,6 +266,20 @@ fn tick_hot_corners(
         return;
     };
     let topology = svc.runtime.current_monitor_topology();
+    let cursor_hmon = frame
+        .cursor_opt
+        .and_then(|(x, y)| topology.monitor_at_point(x, y))
+        .map(|d| d.hmonitor);
+    if cursor_hmon != state.last_cursor_monitor {
+        let had_prev = state.last_cursor_monitor.is_some();
+        state.last_cursor_monitor = cursor_hmon;
+        if had_prev && cursor_hmon.is_some() {
+            let island = svc.runtime.island_preferences();
+            if island.enabled && island.monitor_policy == 1 {
+                svc.runtime.notify_island_cursor_monitor_changed();
+            }
+        }
+    }
     let Some(&display) = topology.monitor_at_point(x, y) else {
         state.corners = Default::default();
         return;
@@ -349,6 +365,20 @@ fn tick_dock_and_overlay_surfaces(
     );
 
     let topology = svc.runtime.current_monitor_topology();
+    let cursor_hmon = frame
+        .cursor_opt
+        .and_then(|(x, y)| topology.monitor_at_point(x, y))
+        .map(|d| d.hmonitor);
+    if cursor_hmon != state.last_cursor_monitor {
+        let had_prev = state.last_cursor_monitor.is_some();
+        state.last_cursor_monitor = cursor_hmon;
+        if had_prev && cursor_hmon.is_some() {
+            let island = svc.runtime.island_preferences();
+            if island.enabled && island.monitor_policy == 1 {
+                svc.runtime.notify_island_cursor_monitor_changed();
+            }
+        }
+    }
     if svc.runtime.dock_all_displays.load(Ordering::Acquire)
         && let Ok(mut docks) = svc.secondary_docks.try_lock()
     {

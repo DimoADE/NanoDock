@@ -33,6 +33,7 @@ pub use spec::{
     PhysicalOpticalParams, ProgressiveBlurMode, ProgressiveBlurSpec, ProgressiveBlurUniform,
     SquircleIconSpec, SquircleIconUniform, eval_conjoined_tooltip_sdf, eval_edge_notch_sdf,
     eval_liquid_bridge_sdf, is_optical_effect_mark, smooth_k_for_gap_dip,
+    smooth_k_for_gap_dip_with_max,
 };
 
 #[cfg(test)]

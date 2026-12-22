@@ -138,6 +138,9 @@ pub struct DailyHealthSnapshot {
     pub health: HealthState,
     pub sync_status: String,
     pub remind_before_mins: u32,
+    /// Local timezone offset in seconds from UTC (e.g. `28800` for UTC+8) used to format event times.
+    #[serde(default)]
+    pub tz_offset_secs: Option<i32>,
 }
 
 /// User actions emitted by the Calendar / Todo / Health UI.

@@ -21,15 +21,18 @@ impl ShellRuntime {
         {
             populate();
         }
+        let island_media_after = after.island.enabled && after.island.show_media_lyrics;
         if before.media != after.media {
             if let Some(hub) = self.os_services_hub() {
-                hub.set_media_collection(after.media);
+                hub.set_media_collection(after.media || island_media_after);
             }
             if !after.media {
-                *self
-                    .last_media_playback
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = Default::default();
+                if !island_media_after {
+                    *self
+                        .last_media_playback
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = Default::default();
+                }
                 *self
                     .last_media_status
                     .write()
