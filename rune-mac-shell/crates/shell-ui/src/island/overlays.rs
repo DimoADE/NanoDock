@@ -1,0 +1,301 @@
+//! Avoidance-piercing alert banners (OTP verification highlight card, meeting reminder,
+//! privacy warning, AI agent completion pulse, health rhythm, IM message) and transient
+//! CapsLock / IME input HUD micro-capsules.
+//!
+//! Pure declarative Rune UI with zero `unsafe`, zero platform imports, and zero inline color
+//! literals (all colors come from [`IslandPalette`]).
+
+use macos_kit::icons::MacIcon;
+use rune::{Color, El, Icon, Shadow, Spring, TextStyle, Tx, col, el, icon, row, text};
+use shell_island_core::{IslandAction, IslandAlertBanner, IslandAlertKind};
+
+use crate::colors::IslandPalette;
+use crate::i18n::UiLocale;
+
+use super::state::NanoIslandState;
+
+/// Returns `true` when `s.hub.active_alert` holds a high-priority banner (such as an OTP
+/// verification code or meeting reminder) that should pierce auto-avoidance.
+pub fn should_render_piercing_banner(s: &NanoIslandState) -> bool {
+    s.hub.active_alert.as_ref().is_some_and(|alert| alert.kind.pierces_avoidance())
+}
+
+/// Renders the active transient alert banner or CapsLock / IME input HUD pill.
+pub fn render_alert_banner(
+    s: &NanoIslandState,
+    alert: &IslandAlertBanner,
+    palette: &IslandPalette,
+) -> El {
+    match alert.kind {
+        IslandAlertKind::OtpVerification => render_otp_banner(s, alert, palette),
+        IslandAlertKind::InputHud => render_input_hud_pill(s, alert, palette),
+        _ => render_standard_alert(s, alert, palette),
+    }
+}
+
+fn banner_shell(
+    key: &'static str,
+    border_color: Color,
+    border_w: f32,
+    radius: f32,
+    dark: bool,
+    palette: &IslandPalette,
+) -> El {
+    row()
+        .key(key).w_full().px(12.0).py(9.0).gap(10.0)
+        .radius(radius).continuous_corners()
+        .fill(palette.surface_bg)
+        .border(border_w, border_color)
+        .box_shadow(Shadow::core_animation(0.0, 6.0, 18.0, Color::BLACK.alpha(if dark { 0.34 } else { 0.16 })))
+        .center_y().motion(Spring::NONE)
+}
+
+fn dismiss_button(alert_id: String, locale: UiLocale, palette: &IslandPalette) -> El {
+    el().key("island-alert-dismiss").role("button").label(copy_label(locale, 0))
+        .size(22.0, 22.0).radius(11.0).fill(palette.pill_button_bg).hover(palette.pill_button_hover)
+        .center().hit()
+        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+            state.dispatch_hub_action(IslandAction::DismissAlert(alert_id.clone()));
+            tx.wake_after(std::time::Duration::ZERO);
+        })
+        .child(icon(&MacIcon::XMARK, 11.0).color(palette.text_secondary))
+}
+
+fn pill_visual(label: String, glyph: Option<&'static Icon>, accent: Color) -> El {
+    let mut btn = row()
+        .h(26.0).px(10.0).gap(5.0).radius(13.0).continuous_corners()
+        .fill(accent.alpha(0.18)).border(0.85, accent.alpha(0.55))
+        .center_y().motion(Spring::NONE);
+    if let Some(g) = glyph {
+        btn = btn.child(icon(g, 12.0).color(accent));
+    }
+    btn.child(text(label).font(TextStyle::new(11.0, 640.0)).color(accent).motion(Spring::NONE))
+}
+
+fn trigger_action_button(
+    key: &'static str,
+    label: String,
+    glyph: Option<&'static Icon>,
+    accent: Color,
+    alert_id: String,
+    payload: String,
+    palette: &IslandPalette,
+) -> El {
+    pill_visual(label.clone(), glyph, accent)
+        .key(key).role("button").label(label).hover(palette.pill_button_hover).hit()
+        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+            state.dispatch_hub_action(IslandAction::TriggerAlertAction {
+                alert_id: alert_id.clone(),
+                payload: payload.clone(),
+            });
+            tx.wake_after(std::time::Duration::ZERO);
+        })
+}
+
+fn otp_info_column(
+    s: &NanoIslandState,
+    alert: &IslandAlertBanner,
+    code: &str,
+    accent: Color,
+    palette: &IslandPalette,
+) -> El {
+    let source = if alert.title.trim().is_empty() { copy_label(s.locale, 2) } else { alert.title.trim() };
+    let header = row().gap(5.0).center_y()
+        .child(
+            el().px(5.0).py(1.5).radius(6.0).fill(accent.alpha(0.20)).child(
+                text(copy_label(s.locale, 1)).font(TextStyle::new(10.5, 680.0)).color(accent).motion(Spring::NONE),
+            ),
+        )
+        .child(
+            text(source).font(TextStyle::new(11.5, 580.0)).color(palette.text_secondary)
+                .truncate().grow(1.0).shrink().min_w(0.0).motion(Spring::NONE),
+        );
+
+    let mut info = col().key("island-otp-info").grow(1.0).shrink().min_w(0.0).gap(2.0)
+        .child(header)
+        .child(
+            text(code.to_owned()).key("island-otp-code")
+                .font(TextStyle::new(18.0, 760.0).features("'tnum' 1"))
+                .color(accent).truncate().motion(Spring::NONE),
+        );
+
+    let body = alert.body.trim();
+    if !body.is_empty() && body != code {
+        info = info.child(
+            text(body).font(TextStyle::new(10.5, 480.0)).color(palette.text_muted).truncate().motion(Spring::NONE),
+        );
+    }
+    info
+}
+
+/// High-contrast Daozai-inspired OTP verification banner that pierces avoidance.
+/// Clicking anywhere on the card body or copy pill dispatches `TriggerAlertAction`.
+fn render_otp_banner(
+    s: &NanoIslandState,
+    alert: &IslandAlertBanner,
+    palette: &IslandPalette,
+) -> El {
+    let accent = palette.accent_otp;
+    let code = alert.action_payload.as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(alert.body.as_str()).trim().to_owned();
+    let copy_text = alert.action_label.as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .map_or_else(|| copy_label(s.locale, 3).to_owned(), str::to_owned);
+    let alert_id = alert.id.clone();
+    let payload = code.clone();
+
+    let clickable_body = row()
+        .key("island-otp-copy-card").role("button").label(copy_text.clone())
+        .grow(1.0).shrink().min_w(0.0).gap(10.0).center_y().hit()
+        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+            state.dispatch_hub_action(IslandAction::TriggerAlertAction {
+                alert_id: alert_id.clone(),
+                payload: payload.clone(),
+            });
+            tx.wake_after(std::time::Duration::ZERO);
+        })
+        .child(
+            el().key("island-otp-badge-icon").size(34.0, 34.0).radius(12.0).continuous_corners()
+                .fill(accent.alpha(0.20)).border(1.0, accent.alpha(0.55)).center()
+                .child(icon(&MacIcon::KEY_OTP, 18.0).color(accent)),
+        )
+        .child(otp_info_column(s, alert, &code, accent, palette))
+        .child(pill_visual(copy_text, Some(&MacIcon::COPY_DOC), accent).key("island-otp-copy-btn"));
+
+    banner_shell("island-banner-otp", accent.alpha(0.72), 1.25, 18.0, s.effective_dark(), palette)
+        .child(clickable_body)
+        .child(dismiss_button(alert.id.clone(), s.locale, palette))
+}
+
+/// Concise CapsLock / IME micro-capsule HUD.
+fn render_input_hud_pill(
+    s: &NanoIslandState,
+    alert: &IslandAlertBanner,
+    palette: &IslandPalette,
+) -> El {
+    let accent = palette.accent_hud;
+    let glyph = if s.hub.devices.caps_lock_on { &MacIcon::LOCK } else { &MacIcon::TEXT_CURSOR_FIELD };
+    let title = if !alert.title.trim().is_empty() {
+        alert.title.trim()
+    } else if !s.hub.devices.ime_label.trim().is_empty() {
+        s.hub.devices.ime_label.trim()
+    } else {
+        "Caps Lock"
+    };
+
+    let mut pill = row()
+        .key("island-banner-input-hud").px(12.0).py(6.0).gap(7.0).radius(16.0).continuous_corners()
+        .fill(palette.surface_bg).border(1.0, palette.surface_border)
+        .box_shadow(Shadow::core_animation(0.0, 4.0, 12.0, Color::BLACK.alpha(if s.effective_dark() { 0.28 } else { 0.12 })))
+        .center_y().motion(Spring::NONE)
+        .child(el().size(20.0, 20.0).radius(10.0).fill(accent.alpha(0.18)).center().child(icon(glyph, 11.5).color(accent)))
+        .child(text(title).font(TextStyle::new(11.5, 640.0)).color(palette.text_primary).truncate().motion(Spring::NONE));
+
+    if !alert.body.trim().is_empty() {
+        pill = pill.child(
+            el().px(6.0).py(2.0).radius(8.0).fill(palette.chip_active_bg).child(
+                text(alert.body.trim()).font(TextStyle::new(10.5, 600.0)).color(palette.text_secondary).truncate().motion(Spring::NONE),
+            ),
+        );
+    }
+    pill.child(dismiss_button(alert.id.clone(), s.locale, palette))
+}
+
+struct AlertVisual {
+    accent: Color,
+    glyph: &'static Icon,
+    action_glyph: Option<&'static Icon>,
+    pulse_lamp: bool,
+}
+
+fn alert_visual(s: &NanoIslandState, kind: IslandAlertKind, palette: &IslandPalette) -> AlertVisual {
+    match kind {
+        IslandAlertKind::MeetingReminder => AlertVisual { accent: palette.accent_daily, glyph: &MacIcon::CALENDAR_DAY, action_glyph: None, pulse_lamp: false },
+        IslandAlertKind::PrivacyWarning => {
+            let p = &s.hub.devices.privacy;
+            let glyph = if p.camera_active { &MacIcon::CAMERA_LENS } else if p.mic_active { &MacIcon::MIC_CAPSULE } else { &MacIcon::SHIELD_CHECK };
+            let accent = if p.screen_share_active || (!p.camera_active && !p.mic_active) {
+                palette.accent_danger
+            } else if p.mic_active && !p.camera_active {
+                palette.accent_privacy_mic
+            } else {
+                palette.accent_privacy_cam
+            };
+            AlertVisual { accent, glyph, action_glyph: None, pulse_lamp: true }
+        }
+        IslandAlertKind::AiAgentDone => AlertVisual { accent: palette.accent_ai, glyph: &MacIcon::SPARKLES_AI, action_glyph: Some(&MacIcon::TERMINAL), pulse_lamp: true },
+        IslandAlertKind::HealthReminder => AlertVisual { accent: palette.accent_health, glyph: &MacIcon::WATER_DROP, action_glyph: Some(&MacIcon::CHECKMARK), pulse_lamp: false },
+        IslandAlertKind::ImMessage => AlertVisual { accent: palette.accent_im, glyph: &MacIcon::MESSAGE_DOT, action_glyph: None, pulse_lamp: false },
+        IslandAlertKind::OtpVerification => AlertVisual { accent: palette.accent_otp, glyph: &MacIcon::KEY_OTP, action_glyph: Some(&MacIcon::COPY_DOC), pulse_lamp: false },
+        IslandAlertKind::InputHud | IslandAlertKind::Info => AlertVisual { accent: palette.accent_hud, glyph: &MacIcon::INFO_CIRCLE, action_glyph: None, pulse_lamp: false },
+    }
+}
+
+fn render_standard_alert(
+    s: &NanoIslandState,
+    alert: &IslandAlertBanner,
+    palette: &IslandPalette,
+) -> El {
+    let vis = alert_visual(s, alert.kind, palette);
+    let pulse_a = if vis.pulse_lamp && !s.reduce_motion {
+        0.50 + 0.50 * (s.waveform_phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut title_row = row().gap(5.0).center_y();
+    if vis.pulse_lamp {
+        title_row = title_row.child(
+            el().key("island-alert-pulse-lamp").size(7.0, 7.0).radius(3.5).fill(vis.accent.alpha(pulse_a)).motion(Spring::NONE),
+        );
+    }
+    title_row = title_row.child(
+        text(alert.title.trim()).font(TextStyle::new(12.0, 640.0)).color(palette.text_primary)
+            .truncate().grow(1.0).shrink().min_w(0.0).motion(Spring::NONE),
+    );
+    let mut text_col = col().key("island-alert-text").grow(1.0).shrink().min_w(0.0).gap(2.0).child(title_row);
+    if !alert.body.trim().is_empty() {
+        text_col = text_col.child(
+            text(alert.body.trim()).font(TextStyle::new(11.0, 480.0)).color(palette.text_secondary).truncate().motion(Spring::NONE),
+        );
+    }
+    let border = if matches!(alert.kind, IslandAlertKind::MeetingReminder | IslandAlertKind::PrivacyWarning | IslandAlertKind::AiAgentDone) {
+        vis.accent.alpha(0.55)
+    } else {
+        palette.surface_border
+    };
+    let mut shell = banner_shell("island-banner-alert", border, 1.0, 16.0, s.effective_dark(), palette)
+        .child(
+            el().key("island-alert-icon-badge").size(30.0, 30.0).radius(10.0).continuous_corners()
+                .fill(vis.accent.alpha(0.18)).center().child(icon(vis.glyph, 15.0).color(vis.accent)),
+        )
+        .child(text_col);
+
+    let action_label = alert.action_label.as_deref().filter(|v| !v.trim().is_empty()).map(str::to_owned)
+        .or_else(|| (alert.kind == IslandAlertKind::AiAgentDone).then(|| copy_label(s.locale, 4).to_owned()));
+    if let Some(label) = action_label {
+        let payload = alert.action_payload.clone().unwrap_or_default();
+        shell = shell.child(trigger_action_button("island-alert-action-btn", label, vis.action_glyph, vis.accent, alert.id.clone(), payload, palette));
+    }
+    shell.child(dismiss_button(alert.id.clone(), s.locale, palette))
+}
+
+const fn copy_label(locale: UiLocale, idx: u8) -> &'static str {
+    match (locale, idx) {
+        (UiLocale::EnUs, 0) => "Dismiss",
+        (UiLocale::EnUs, 1) => "OTP",
+        (UiLocale::EnUs, 2) => "Verification Code",
+        (UiLocale::EnUs, 3) => "Copy",
+        (UiLocale::EnUs, _) => "Focus",
+        (UiLocale::ZhTw | UiLocale::ZhHk, 0) => "關閉",
+        (UiLocale::ZhTw | UiLocale::ZhHk, 1) => "驗證碼",
+        (UiLocale::ZhTw | UiLocale::ZhHk, 2) => "登入驗證碼",
+        (UiLocale::ZhTw | UiLocale::ZhHk, 3) => "複製",
+        (UiLocale::ZhTw | UiLocale::ZhHk, _) => "切回視窗",
+        (UiLocale::ZhCn, 0) => "关闭",
+        (UiLocale::ZhCn, 1) => "验证码",
+        (UiLocale::ZhCn, 2) => "登录验证码",
+        (UiLocale::ZhCn, 3) => "复制",
+        (UiLocale::ZhCn, _) => "切回窗口",
+    }
+}

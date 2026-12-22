@@ -7,7 +7,7 @@ use macos_kit::icons::MacIcon;
 use rune::{Cx, Drag, El, Phase, Spring, TextStyle, col, el, icon, row, spacer, text};
 use shell_widget_ir::{CallbackToken, WidgetBackground, WidgetRenderMode, WidgetTree};
 
-use crate::colors::{island_palette, island_rgb_color};
+use crate::colors::{island_palette_for_style, island_rgb_color};
 use crate::i18n::UiLocale;
 use crate::motion::SPRING_ISLAND_DETACH;
 use crate::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
@@ -101,7 +101,7 @@ impl DetachedIslandState {
 
 fn render_detached_header(s: &DetachedIslandState) -> El {
     let copy = island_copy(s.locale);
-    let palette = island_palette(s.dark_mode, s.style_mode.is_obsidian(), s.reduce_transparency);
+    let palette = island_palette_for_style(s.dark_mode, s.style_mode, s.reduce_transparency);
     let accent = island_rgb_color(s.accent_rgb, 0.95);
 
     let drag_handle = row()
@@ -189,10 +189,10 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
 
 fn render_detached_body(s: &DetachedIslandState) -> El {
     let copy = island_copy(s.locale);
-    let palette = island_palette(s.dark_mode, s.style_mode.is_obsidian(), s.reduce_transparency);
+    let palette = island_palette_for_style(s.dark_mode, s.style_mode, s.reduce_transparency);
 
     if let Some(tree) = &s.tree {
-        let dark_effective = s.dark_mode || s.style_mode.is_obsidian();
+        let dark_effective = s.dark_mode;
         let widget_palette = resolve_widget_palette(
             &WidgetBackground::SystemGlass,
             WidgetRenderMode::FullColor,
@@ -279,7 +279,7 @@ fn render_detached_body(s: &DetachedIslandState) -> El {
 
 /// Declarative Rune view for a standalone detached floating NanoIsland module.
 pub fn detached_island_view(s: &DetachedIslandState) -> El {
-    let palette = island_palette(s.dark_mode, s.style_mode.is_obsidian(), s.reduce_transparency);
+    let palette = island_palette_for_style(s.dark_mode, s.style_mode, s.reduce_transparency);
     let (w, h) = s.size_dip();
 
     let inner = col()

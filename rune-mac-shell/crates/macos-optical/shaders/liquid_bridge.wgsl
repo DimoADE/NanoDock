@@ -45,7 +45,8 @@ fn decode_flags(v: f32) -> u32 {
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VOut {
-    let pad = max(16.0 * u.bridge_geom.w, 2.0);
+    let notch_edge = (decode_flags(u.viewport_flags.w) >> 5u) & 7u;
+    let pad = max(select(16.0, 22.0, notch_edge != 0u) * u.bridge_geom.w, 2.0);
     let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let p = u.rect_px.xy - vec2<f32>(pad) + corner * (u.rect_px.zw + vec2<f32>(pad * 2.0));
     let size_px = frame.projection.zw;
@@ -105,19 +106,57 @@ fn sd_pill(p: vec2<f32>, rect: vec4<f32>, radius_px: f32) -> f32 {
     return sd_rounded(p - center, half, vec4<f32>(r));
 }
 
-fn bridge_sdf(p: vec2<f32>) -> f32 {
+fn sd_edge_notch(p: vec2<f32>, rect: vec4<f32>, radius_px: f32, s: f32, edge: u32) -> f32 {
+    let hw = rect.z * 0.5;
+    let hh = rect.w * 0.5;
+    let center = rect.xy + vec2<f32>(hw, hh);
+    let d_rel = p - center;
+    var local = d_rel;
+    var half = vec2<f32>(hw, hh);
+    if (edge == 2u) {
+        local = vec2<f32>(d_rel.x, -d_rel.y);
+    } else if (edge == 3u) {
+        local = vec2<f32>(d_rel.y, d_rel.x);
+        half = vec2<f32>(hh, hw);
+    } else if (edge == 4u) {
+        local = vec2<f32>(d_rel.y, -d_rel.x);
+        half = vec2<f32>(hh, hw);
+    }
+    let r_out = clamp(radius_px, 0.0, max(min(half.x, half.y), 0.0));
+    let r_ear = max(min(clamp(r_out * 0.65, 8.0 * s, 14.0 * s), half.y * 0.65), 0.0);
+    let d_box = sd_rounded(
+        vec2<f32>(local.x, local.y + r_out),
+        vec2<f32>(half.x, half.y + r_out),
+        vec4<f32>(r_out),
+    );
+    let d_body = max(d_box, -half.y - local.y);
+    let ax = abs(local.x);
+    let d_flange = max(max(ax - (half.x + r_ear), -half.y - local.y), local.y - (-half.y + r_ear));
+    let d_cutout = r_ear - length(vec2<f32>(ax - (half.x + r_ear), local.y - (-half.y + r_ear)));
+    let d_ears = max(d_flange, d_cutout);
+    return min(d_body, d_ears);
+}
+
+fn sd_shape_a(p: vec2<f32>, notch_edge: u32, s: f32) -> f32 {
+    if (notch_edge >= 1u && notch_edge <= 4u) {
+        return sd_edge_notch(p, u.rect_a_px, u.bridge_geom.x, s, notch_edge);
+    }
+    return sd_pill(p, u.rect_a_px, u.bridge_geom.x);
+}
+
+fn bridge_sdf(p: vec2<f32>, notch_edge: u32, s: f32) -> f32 {
     let a_valid = u.rect_a_px.z > 0.0 && u.rect_a_px.w > 0.0;
     let b_valid = u.rect_b_px.z > 0.0 && u.rect_b_px.w > 0.0;
     if (!a_valid && !b_valid) {
         return 1e6;
     }
     if (a_valid && !b_valid) {
-        return sd_pill(p, u.rect_a_px, u.bridge_geom.x);
+        return sd_shape_a(p, notch_edge, s);
     }
     if (!a_valid && b_valid) {
         return sd_pill(p, u.rect_b_px, u.bridge_geom.y);
     }
-    let d_a = sd_pill(p, u.rect_a_px, u.bridge_geom.x);
+    let d_a = sd_shape_a(p, notch_edge, s);
     let d_b = sd_pill(p, u.rect_b_px, u.bridge_geom.y);
     let k = u.bridge_geom.z;
     if (k <= 1e-4) {
@@ -127,10 +166,10 @@ fn bridge_sdf(p: vec2<f32>) -> f32 {
     return min(d_a, d_b) - h * h * k * 0.25;
 }
 
-fn bridge_sdf_normal(p: vec2<f32>) -> vec2<f32> {
+fn bridge_sdf_normal(p: vec2<f32>, notch_edge: u32, s: f32) -> vec2<f32> {
     let e = 0.5;
-    let gx = bridge_sdf(p + vec2<f32>(e, 0.0)) - bridge_sdf(p - vec2<f32>(e, 0.0));
-    let gy = bridge_sdf(p + vec2<f32>(0.0, e)) - bridge_sdf(p - vec2<f32>(0.0, e));
+    let gx = bridge_sdf(p + vec2<f32>(e, 0.0), notch_edge, s) - bridge_sdf(p - vec2<f32>(e, 0.0), notch_edge, s);
+    let gy = bridge_sdf(p + vec2<f32>(0.0, e), notch_edge, s) - bridge_sdf(p - vec2<f32>(0.0, e), notch_edge, s);
     let g_len = length(vec2<f32>(gx, gy));
     return select(vec2<f32>(0.0, -1.0), vec2<f32>(gx, gy) / g_len, g_len > 1e-5);
 }
@@ -181,21 +220,37 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let obsidian_mode = (flags & 4u) != 0u;
     let has_blur = (flags & 8u) != 0u;
     let desktop_lens = (flags & 16u) != 0u;
+    let notch_edge = (flags >> 5u) & 7u;
+    let has_notch = notch_edge >= 1u && notch_edge <= 4u;
     let pres = clamp(u.optics.w, 0.0, 1.0);
 
-    let d = bridge_sdf(p);
+    var dist_from_attached_edge = 1e6;
+    if (notch_edge == 1u) {
+        dist_from_attached_edge = p.y - u.rect_a_px.y;
+    } else if (notch_edge == 2u) {
+        dist_from_attached_edge = (u.rect_a_px.y + u.rect_a_px.w) - p.y;
+    } else if (notch_edge == 3u) {
+        dist_from_attached_edge = p.x - u.rect_a_px.x;
+    } else if (notch_edge == 4u) {
+        dist_from_attached_edge = (u.rect_a_px.x + u.rect_a_px.z) - p.x;
+    }
+    let beyond_edge = has_notch && (dist_from_attached_edge < 0.0);
+    let rim_edge_mask = select(1.0, smoothstep(0.0, 2.5 * s, dist_from_attached_edge), has_notch);
+
+    let d = bridge_sdf(p, notch_edge, s);
     let cov = smoothstep(0.70, -0.70, d) * pres;
 
     // Subtle soft drop shadow outside the continuous SDF contour.
     let shadow_off = vec2<f32>(0.0, select(3.5, 4.0, obsidian_mode) * s);
-    let ds = bridge_sdf(p - shadow_off);
+    let ds = bridge_sdf(p - shadow_off, notch_edge, s);
     let amb_sig = select(5.0, 6.0, obsidian_mode) * s;
     let amb_gain = select(select(0.14, 0.30, dark_mode), 0.34, obsidian_mode);
     let amb = 0.5 * (1.0 - erf_fast(ds / (1.41421356 * amb_sig))) * amb_gain;
-    let dc = bridge_sdf(p - vec2<f32>(0.0, 1.25 * s));
+    let dc = bridge_sdf(p - vec2<f32>(0.0, 1.25 * s), notch_edge, s);
     let contact_gain = select(select(0.06, 0.14, dark_mode), 0.16, obsidian_mode);
     let contact = 0.5 * (1.0 - erf_fast(dc / (1.41421356 * (2.0 * s)))) * contact_gain;
-    let shadow_a = clamp((amb + contact * (1.0 - amb)) * pres, 0.0, 1.0) * (1.0 - cov);
+    let raw_shadow_a = clamp((amb + contact * (1.0 - amb)) * pres, 0.0, 1.0) * (1.0 - cov);
+    let shadow_a = select(raw_shadow_a, 0.0, beyond_edge);
 
     if (cov <= 0.0) {
         if (shadow_a > 0.002) {
@@ -209,14 +264,14 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         var matte = u.fill_rgba.rgb;
         let matte_a = max(u.fill_rgba.a, 0.96);
         let ring = smooth_inner_ring(d, 1.0 * s);
-        let rim_a = clamp(u.rim_rgba.a * u.optics.z * ring, 0.0, 1.0);
+        let rim_a = clamp(u.rim_rgba.a * u.optics.z * ring, 0.0, 1.0) * rim_edge_mask;
         matte = mix(matte, u.rim_rgba.rgb, rim_a);
         let out_rgb = select(to_lin3(matte), matte, u.viewport_flags.z > 0.5);
         let a = matte_a * cov;
         return vec4<f32>(out_rgb * a * clip_a, (a + shadow_a) * clip_a);
     }
 
-    let n_out = bridge_sdf_normal(p);
+    let n_out = bridge_sdf_normal(p, notch_edge, s);
     let h_in = max(-d, 0.0);
     let l_dir = normalize(vec2<f32>(-0.35, -0.94));
     let primary_lobe = pow(max(dot(n_out, l_dir), 0.0), 2.4);
@@ -234,7 +289,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
                 * rim_scale,
             0.0,
             1.0,
-        );
+        ) * rim_edge_mask;
         col = blend_over_srgba(col, u.rim_rgba.rgb, rim_w);
         let out_rgb = select(to_lin3(col.rgb), col.rgb, u.viewport_flags.z > 0.5);
         let a = col.a * cov;
@@ -303,12 +358,12 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             * rim_scale,
         0.0,
         0.92,
-    );
+    ) * rim_edge_mask;
     glass = blend_over_srgba(glass, u.rim_rgba.rgb, rim_w);
 
     // Subtle crisp edge separation on light glass over bright surfaces.
     if (!dark_mode) {
-        let edge_def = smooth_inner_ring(d, 0.55 * s) * 0.09 * rim_scale;
+        let edge_def = smooth_inner_ring(d, 0.55 * s) * 0.09 * rim_scale * rim_edge_mask;
         glass = vec4<f32>(max(glass.rgb - vec3<f32>(edge_def), vec3<f32>(0.0)), glass.a);
     }
 

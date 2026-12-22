@@ -1,0 +1,588 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use shell_island_core::{
+    ClipboardKind, IslandAction, IslandModuleId, IslandServiceProvider, ShelfAction, ShelfSubTab,
+};
+use uuid::Uuid;
+
+use crate::clipboard_win::{
+    ClipboardBackend, ClipboardReadOutcome, can_include_in_history_allows,
+    is_sensitive_format_name, should_skip_clipboard_formats,
+};
+use crate::service::{ShelfEcosystemBridge, ShelfService};
+use crate::store::{
+    MAX_UNPINNED_CLIPS, ShelfStore, build_text_preview, content_sha256_hex, is_image_extension,
+    normalize_path_key,
+};
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "nanodock-island-shelf-{label}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("create temp workspace");
+        Self { root }
+    }
+
+    fn write_file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.root.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(&path, bytes).expect("write test file");
+        path
+    }
+
+    fn create_dir(&self, name: &str) -> PathBuf {
+        let path = self.root.join(name);
+        fs::create_dir_all(&path).expect("create test dir");
+        path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Debug)]
+struct MockClipboardState {
+    seq: u32,
+    next_outcome: ClipboardReadOutcome,
+    written_texts: Vec<String>,
+}
+
+struct MockClipboard {
+    state: Mutex<MockClipboardState>,
+}
+
+impl MockClipboard {
+    fn new(initial_seq: u32) -> Self {
+        Self {
+            state: Mutex::new(MockClipboardState {
+                seq: initial_seq,
+                next_outcome: ClipboardReadOutcome::EmptyOrUnsupported,
+                written_texts: Vec::new(),
+            }),
+        }
+    }
+
+    fn push_outcome(&self, outcome: ClipboardReadOutcome) {
+        let mut st = self.state.lock().unwrap();
+        st.seq = st.seq.wrapping_add(1);
+        st.next_outcome = outcome;
+    }
+
+    fn written_texts(&self) -> Vec<String> {
+        self.state.lock().unwrap().written_texts.clone()
+    }
+}
+
+impl ClipboardBackend for MockClipboard {
+    fn sequence_number(&self) -> u32 {
+        self.state.lock().unwrap().seq
+    }
+
+    fn read_text(&self) -> ClipboardReadOutcome {
+        self.state.lock().unwrap().next_outcome.clone()
+    }
+
+    fn write_text(&self, text: &str) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        st.seq = st.seq.wrapping_add(1);
+        st.written_texts.push(text.to_owned());
+        st.next_outcome = ClipboardReadOutcome::Text {
+            text: text.to_owned(),
+            source_app: "NanoIsland".to_owned(),
+        };
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct MockBridge {
+    calls: Mutex<Vec<String>>,
+}
+
+impl MockBridge {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn record(&self, entry: String) {
+        self.calls.lock().unwrap().push(entry);
+    }
+}
+
+impl ShelfEcosystemBridge for MockBridge {
+    fn open_file(&self, path: &str) -> Result<String, String> {
+        self.record(format!("open:{path}"));
+        Ok(format!("已打开 {path}"))
+    }
+
+    fn reveal_in_nano_files(&self, path: &str) -> Result<String, String> {
+        self.record(format!("reveal:{path}"));
+        Ok(format!("已在 NanoFiles 定位 {path}"))
+    }
+
+    fn pack_files_archive(&self, paths: &[String], format: &str) -> Result<String, String> {
+        self.record(format!("pack:{format}:{}", paths.len()));
+        Ok(format!("已打包 {} 项为 {format}", paths.len()))
+    }
+
+    fn sync_to_nano_files_shelf(&self, paths: &[String]) -> Result<String, String> {
+        self.record(format!("sync:{}", paths.len()));
+        Ok(format!("已同步 {} 项到 NanoFiles 暂存架", paths.len()))
+    }
+
+    fn ocr_extract_text(&self, image_path: &str) -> Result<String, String> {
+        self.record(format!("ocr:{image_path}"));
+        Ok(format!("OCR 完成：{image_path}"))
+    }
+
+    fn pin_image_to_desktop(&self, image_path: &str) -> Result<String, String> {
+        self.record(format!("pin:{image_path}"));
+        Ok(format!("已贴图到桌面：{image_path}"))
+    }
+}
+
+#[test]
+fn shelf_file_dedup_image_detection_size_and_non_destructive_removal() {
+    let ws = TempWorkspace::new("files");
+    let png = ws.write_file("photo.PNG", &[1u8; 128]);
+    let webp = ws.write_file("banner.webp", &[2u8; 64]);
+    let note = ws.write_file("notes.txt", b"hello world");
+    let folder = ws.create_dir("docs");
+
+    let png_str = png.to_string_lossy().into_owned();
+    let png_alt = png_str.replace('\\', "/").to_ascii_uppercase();
+    let webp_str = webp.to_string_lossy().into_owned();
+    let note_str = note.to_string_lossy().into_owned();
+    let folder_str = folder.to_string_lossy().into_owned();
+
+    let mut store = ShelfStore::new();
+    let added = store.add_files_at(
+        [
+            png_str.as_str(),
+            png_alt.as_str(),
+            webp_str.as_str(),
+            note_str.as_str(),
+            folder_str.as_str(),
+            "   ",
+        ],
+        1_000,
+    );
+    assert_eq!(added, 4);
+    assert_eq!(store.files().len(), 4);
+
+    let png_entry = store.find_file(&png_str).expect("png staged");
+    assert!(png_entry.is_image);
+    assert!(!png_entry.is_dir);
+    assert_eq!(png_entry.extension, "png");
+    assert_eq!(png_entry.size_bytes, 128);
+    assert_eq!(png_entry.display_name, "photo.PNG");
+
+    let webp_entry = store.find_file(&webp_str).expect("webp staged");
+    assert!(webp_entry.is_image);
+    assert_eq!(webp_entry.size_bytes, 64);
+
+    let note_entry = store.find_file(&note_str).expect("txt staged");
+    assert!(!note_entry.is_image);
+    assert!(!note_entry.is_dir);
+    assert_eq!(note_entry.size_bytes, 11);
+
+    let dir_entry = store.find_file(&folder_str).expect("dir staged");
+    assert!(dir_entry.is_dir);
+    assert!(!dir_entry.is_image);
+    assert_eq!(dir_entry.size_bytes, 0);
+
+    for ext in ["png", "jpg", "jpeg", "webp", "bmp", "gif", ".JPG", "WebP"] {
+        assert!(is_image_extension(ext), "expected {ext} to be image");
+    }
+    assert!(!is_image_extension("pdf"));
+    assert!(!is_image_extension("rs"));
+    assert_eq!(
+        normalize_path_key("C:/Foo/Bar///"),
+        normalize_path_key("c:\\foo\\bar\\")
+    );
+
+    let exported = store.export_drop_shelf_paths();
+    assert_eq!(exported, vec![png_str.clone(), webp_str, note_str, folder_str]);
+
+    let png_id = png_entry.id.clone();
+    let removed = store.remove_file(&png_id).expect("removed png");
+    assert_eq!(removed.path, png_str);
+    assert!(png.exists(), "removing from shelf must never delete source file");
+
+    let cleared = store.clear_files();
+    assert_eq!(cleared, 3);
+    assert!(store.files().is_empty());
+    assert!(webp.exists());
+    assert!(note.exists());
+    assert!(folder.exists());
+}
+
+#[test]
+fn clipboard_capacity_evicts_after_30_while_preserving_all_pinned_items() {
+    let mut store = ShelfStore::new();
+    let mut pinned_ids = Vec::new();
+
+    for i in 1..=3 {
+        let item = store
+            .record_clipboard_text_at(&format!("pinned-{i}"), "Notes", i)
+            .expect("record pinned seed");
+        assert_eq!(store.toggle_pin_clip(&item.id), Some(true));
+        pinned_ids.push(item.id);
+    }
+
+    for i in 1..=35 {
+        let _ = store.record_clipboard_text_at(&format!("recent-{i}"), "Code", 100 + i);
+    }
+
+    let items = store.clipboard_items();
+    assert_eq!(items.len(), MAX_UNPINNED_CLIPS + 3);
+
+    // First 3 items are pinned, sorted newest pinned first.
+    assert!(items[0].pinned);
+    assert!(items[1].pinned);
+    assert!(items[2].pinned);
+    assert_eq!(items[0].payload, "pinned-3");
+    assert_eq!(items[1].payload, "pinned-2");
+    assert_eq!(items[2].payload, "pinned-1");
+
+    // Remaining 30 items are the newest unpinned entries (`recent-35` down to `recent-6`).
+    let unpinned: Vec<&str> = items[3..].iter().map(|c| c.payload.as_str()).collect();
+    assert_eq!(unpinned.len(), MAX_UNPINNED_CLIPS);
+    assert_eq!(unpinned.first().copied(), Some("recent-35"));
+    assert_eq!(unpinned.last().copied(), Some("recent-6"));
+
+    // Clearing unpinned preserves every pinned entry.
+    let cleared = store.clear_unpinned_clips();
+    assert_eq!(cleared, MAX_UNPINNED_CLIPS);
+    let after = store.clipboard_items();
+    assert_eq!(after.len(), 3);
+    for id in pinned_ids {
+        assert!(store.find_clip(&id).is_some());
+    }
+}
+
+#[test]
+fn clipboard_sha256_dedup_promotes_to_top_supports_mixed_media_and_toggle() {
+    let mut store = ShelfStore::new();
+
+    let a = store
+        .record_clipboard_text_at("alpha", "Edge", 10)
+        .expect("a");
+    let _b = store
+        .record_clipboard_text_at("beta", "Edge", 20)
+        .expect("b");
+    let _c = store
+        .record_clipboard_text_at("gamma", "Edge", 30)
+        .expect("c");
+
+    // Re-recording "alpha" reuses its id and promotes it to top.
+    let a_again = store
+        .record_clipboard_text_at("alpha", "Terminal", 40)
+        .expect("a again");
+    assert_eq!(a_again.id, a.id);
+    assert_eq!(a_again.source_app, "Terminal");
+
+    let items = store.clipboard_items();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].payload, "alpha");
+    assert_eq!(items[1].payload, "gamma");
+    assert_eq!(items[2].payload, "beta");
+
+    // Mixed media: an ImageThumb with the same payload string does not collide with Text.
+    let img = store
+        .record_clipboard_image_at("alpha", "1920x1080 PNG", "NanoShot", 50)
+        .expect("image");
+    assert_eq!(img.kind, ClipboardKind::ImageThumb);
+    assert_eq!(img.preview, "1920x1080 PNG");
+    assert_ne!(
+        content_sha256_hex(ClipboardKind::Text, "alpha"),
+        content_sha256_hex(ClipboardKind::ImageThumb, "alpha")
+    );
+    assert_eq!(store.clipboard_items().len(), 4);
+
+    // Disabling clipboard recording ignores both text and image captures.
+    store.set_clipboard_enabled(false);
+    assert!(store.record_clipboard_text_at("ignored", "App", 60).is_none());
+    assert!(
+        store
+            .record_clipboard_image_at("C:\\shot.png", "800x600 PNG", "NanoShot", 61)
+            .is_none()
+    );
+    assert_eq!(store.clipboard_items().len(), 4);
+
+    // Preview truncation collapses whitespace and preserves UTF-8 boundaries.
+    let long_cn = "第一行\n\t第二行   第三行，这是一段用于测试多字节截断的长中文内容";
+    let preview = build_text_preview(long_cn, 12);
+    assert!(preview.ends_with('…'));
+    assert!(preview.chars().count() <= 12);
+    assert!(!preview.contains('\n'));
+}
+
+#[test]
+fn sensitive_clipboard_format_filtering_blocks_password_managers_and_allows_normal_formats() {
+    let sensitive_cases = [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "excludeclipboardcontentfrommonitorprocessing",
+        "CanIncludeInClipboardHistory",
+        "Clipboard Viewer Ignore",
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+        "com.agilebits.onepassword",
+        "1Password",
+        "KeePassXC-Secret",
+        "KeePass",
+        "Bitwarden",
+    ];
+    for fmt in sensitive_cases {
+        assert!(
+            is_sensitive_format_name(fmt),
+            "expected sensitive format `{fmt}` to be blocked"
+        );
+    }
+
+    assert!(!is_sensitive_format_name("CF_UNICODETEXT"));
+    assert!(!is_sensitive_format_name("HTML Format"));
+    assert!(!is_sensitive_format_name("PNG"));
+    assert!(!is_sensitive_format_name("   "));
+
+    assert!(should_skip_clipboard_formats([
+        "HTML Format",
+        "ExcludeClipboardContentFromMonitorProcessing",
+    ]));
+    assert!(!should_skip_clipboard_formats([
+        "HTML Format",
+        "Rich Text Format",
+    ]));
+
+    // `CanIncludeInClipboardHistory` DWORD semantics.
+    assert!(!can_include_in_history_allows(None));
+    assert!(!can_include_in_history_allows(Some(&[0, 0, 0, 0])));
+    assert!(!can_include_in_history_allows(Some(&[1, 0])));
+    assert!(can_include_in_history_allows(Some(&[1, 0, 0, 0])));
+}
+
+#[test]
+fn store_atomic_json_persistence_round_trip_and_missing_file_fallback() {
+    let ws = TempWorkspace::new("persist");
+    let json_path = ws.root.join("nested").join("island_shelf.json");
+    let sample_img = ws.write_file("cover.jpg", &[9u8; 42]);
+    let sample_img_str = sample_img.to_string_lossy().into_owned();
+
+    // Missing file yields clean default store.
+    let empty = ShelfStore::load_from_file(&json_path).expect("load missing");
+    assert!(empty.files().is_empty());
+    assert!(empty.clipboard_items().is_empty());
+    assert!(empty.clipboard_enabled());
+
+    let mut store = ShelfStore::new();
+    store.set_active_tab(ShelfSubTab::Clipboard);
+    store.add_files_at([sample_img_str.as_str()], 500);
+    let pinned = store
+        .record_clipboard_text_at("keep-me", "Browser", 501)
+        .expect("text clip");
+    assert_eq!(store.toggle_pin_clip(&pinned.id), Some(true));
+    let _img_clip = store
+        .record_clipboard_image_at(&sample_img_str, "640x480 JPG", "NanoShot", 502)
+        .expect("image clip");
+    store.set_clipboard_enabled(false);
+
+    store.save_to_file(&json_path).expect("atomic save");
+    assert!(json_path.exists());
+
+    // No stray `.tmp` artifacts remain in the target directory.
+    let leftovers: Vec<_> = fs::read_dir(json_path.parent().unwrap())
+        .expect("read dir")
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    let mut reloaded = ShelfStore::load_from_file(&json_path).expect("reload");
+    assert_eq!(reloaded.active_tab(), ShelfSubTab::Clipboard);
+    assert!(!reloaded.clipboard_enabled());
+    assert_eq!(reloaded.files().len(), 1);
+    assert_eq!(reloaded.files()[0].path, sample_img_str);
+    assert_eq!(reloaded.clipboard_items().len(), 2);
+    assert!(reloaded.clipboard_items()[0].pinned);
+    assert_eq!(reloaded.clipboard_items()[0].payload, "keep-me");
+    assert_eq!(reloaded.clipboard_items()[1].kind, ClipboardKind::ImageThumb);
+
+    // SHA-256 index is restored on load so duplicates still deduplicate instead of doubling.
+    reloaded.set_clipboard_enabled(true);
+    let deduped = reloaded
+        .record_clipboard_text_at("keep-me", "Browser", 600)
+        .expect("dedup after reload");
+    assert_eq!(deduped.id, pinned.id);
+    assert_eq!(reloaded.clipboard_items().len(), 2);
+}
+
+#[test]
+fn service_handle_action_covers_all_shelf_and_clipboard_branches_and_polling() {
+    let ws = TempWorkspace::new("service");
+    let store_path = ws.root.join("island_shelf.json");
+    let img_path = ws.write_file("shot.png", &[7u8; 32]);
+    let doc_path = ws.write_file("report.txt", b"nanodock");
+    let img_str = img_path.to_string_lossy().into_owned();
+    let doc_str = doc_path.to_string_lossy().into_owned();
+
+    let mock_clip = Arc::new(MockClipboard::new(10));
+    let mock_bridge = Arc::new(MockBridge::default());
+    let service = ShelfService::with_components(
+        Some(store_path.clone()),
+        Arc::clone(&mock_clip) as Arc<dyn ClipboardBackend>,
+        Arc::clone(&mock_bridge) as Arc<dyn ShelfEcosystemBridge>,
+        Duration::from_millis(25),
+    );
+
+    assert_eq!(service.module_id(), IslandModuleId::ShelfClip);
+    assert!(!service.status().running);
+    assert!(service.status().healthy);
+
+    // Non-shelf actions are ignored cleanly.
+    assert!(!service.handle_action(&IslandAction::ToggleKeepExpanded));
+
+    // SwitchTab & AddFiles
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::SwitchTab(
+        ShelfSubTab::Clipboard
+    ))));
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::AddFiles(vec![
+        img_str.clone(),
+        doc_str.clone(),
+    ]))));
+    let snap = service.snapshot();
+    assert_eq!(snap.active_tab, ShelfSubTab::Clipboard);
+    assert_eq!(snap.files.len(), 2);
+    let img_file_id = snap
+        .files
+        .iter()
+        .find(|f| f.path == img_str)
+        .expect("img entry")
+        .id
+        .clone();
+
+    // OpenFile, RevealInNanoFiles, CopyFilePath, PackFilesArchive, SyncToNanoFilesShelf
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::OpenFile(
+        img_file_id.clone()
+    ))));
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::RevealInNanoFiles(
+        doc_str.clone()
+    ))));
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::CopyFilePath(
+        img_file_id.clone()
+    ))));
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::PackFilesArchive {
+        format: "zip".to_owned(),
+    })));
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::SyncToNanoFilesShelf)));
+
+    // Polling: self-written CopyFilePath synced sequence number, so immediate poll is a no-op.
+    assert!(!service.poll_clipboard_once());
+
+    // Polling: sensitive clipboard content is skipped without recording.
+    mock_clip.push_outcome(ClipboardReadOutcome::SensitiveSkipped);
+    assert!(!service.poll_clipboard_once());
+    assert!(service.snapshot().clipboard_items.is_empty());
+
+    // Polling: busy clipboard leaves sequence unconsumed so next retry succeeds.
+    mock_clip.push_outcome(ClipboardReadOutcome::Busy);
+    assert!(!service.poll_clipboard_once());
+    {
+        let mut st = mock_clip.state.lock().unwrap();
+        st.next_outcome = ClipboardReadOutcome::Text {
+            text: "copied from editor".to_owned(),
+            source_app: "VSCode".to_owned(),
+        };
+    }
+    assert!(service.poll_clipboard_once());
+    let text_clip = service.snapshot().clipboard_items[0].clone();
+    assert_eq!(text_clip.payload, "copied from editor");
+    assert_eq!(text_clip.source_app, "VSCode");
+
+    // Record image clipboard entry + OCR & Pin-on-Top via both file id and clip id.
+    let img_clip = service
+        .record_clipboard_image(&img_str, "1280x720 PNG", "NanoShot")
+        .expect("record image clip");
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::OcrExtractText {
+        path_or_clip_id: img_clip.id.clone(),
+    })));
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::PinImageToDesktop {
+        path_or_clip_id: img_file_id.clone(),
+    })));
+    // Text clip rejected gracefully for image OCR.
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::OcrExtractText {
+        path_or_clip_id: text_clip.id.clone(),
+    })));
+    assert!(
+        service
+            .snapshot()
+            .last_feedback
+            .as_deref()
+            .is_some_and(|msg| msg.contains("文本"))
+    );
+
+    // CopyClipItem, TogglePinClipItem, DeleteClipItem, ClearUnpinnedClips
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::CopyClipItem(
+        text_clip.id.clone()
+    ))));
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::TogglePinClipItem(
+        text_clip.id.clone()
+    ))));
+    let _extra = service
+        .record_clipboard_text("temporary clip", "Notepad")
+        .expect("extra clip");
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::DeleteClipItem(
+        img_clip.id.clone()
+    ))));
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::ClearUnpinnedClips)));
+
+    let remaining_clips = service.snapshot().clipboard_items;
+    assert_eq!(remaining_clips.len(), 1);
+    assert_eq!(remaining_clips[0].id, text_clip.id);
+    assert!(remaining_clips[0].pinned);
+
+    // RemoveFile & ClearFiles (source files remain untouched on disk).
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::RemoveFile(
+        img_file_id
+    ))));
+    assert_eq!(service.snapshot().files.len(), 1);
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::ClearFiles)));
+    assert!(service.snapshot().files.is_empty());
+    assert!(img_path.exists());
+    assert!(doc_path.exists());
+
+    // Verify bridge invocations and clipboard writes.
+    assert_eq!(
+        mock_clip.written_texts(),
+        vec![img_str.clone(), "copied from editor".to_owned()]
+    );
+    let calls = mock_bridge.calls();
+    assert!(calls.contains(&format!("open:{img_str}")));
+    assert!(calls.contains(&format!("reveal:{doc_str}")));
+    assert!(calls.contains(&"pack:zip:2".to_owned()));
+    assert!(calls.contains(&"sync:2".to_owned()));
+    assert!(calls.contains(&format!("ocr:{img_str}")));
+    assert!(calls.contains(&format!("pin:{img_str}")));
+
+    // Lifecycle start/stop sanity check (idempotent start + clean thread teardown).
+    service.start();
+    service.start();
+    assert!(service.status().running);
+    service.stop();
+    assert!(!service.status().running);
+    assert!(store_path.exists());
+}

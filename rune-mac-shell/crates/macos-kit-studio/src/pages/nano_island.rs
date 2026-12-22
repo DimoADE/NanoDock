@@ -117,7 +117,7 @@ fn sample_mounted_cards(locale: UiLocale) -> Vec<IslandPluginCard> {
 struct IslandSampleSpec {
     phase_idx: usize,
     dark: bool,
-    obsidian: bool,
+    style_mode: IslandStyleMode,
     reduce_transparency: bool,
     reduce_motion: bool,
     gap_dip: f32,
@@ -126,14 +126,13 @@ struct IslandSampleSpec {
 }
 
 fn build_island_state(spec: &IslandSampleSpec, art: Pixels) -> NanoIslandState {
-    let style_mode = if spec.obsidian { IslandStyleMode::ObsidianOled } else { IslandStyleMode::LiquidGlass };
     let dock_mode = match spec.phase_idx {
         0 => IslandDockMode::TopMenubarFusion,
         2 => IslandDockMode::LeftVertical,
         _ => IslandDockMode::TopFloating,
     };
     let mut island = NanoIslandState::new(NanoIslandConfig {
-        style_mode,
+        style_mode: spec.style_mode,
         dock_mode,
         enable_liquid_bridge: true,
         show_media_lyrics: true,
@@ -285,11 +284,12 @@ fn build_control_bar(state: &StudioState, effective_rm: bool) -> El {
 fn build_live_stage_card(state: &StudioState, effective_rm: bool, art: Pixels) -> El {
     let theme = &state.theme;
     let locale = ui_locale(theme.language);
+    let style_mode = if state.island_obsidian { IslandStyleMode::Classic } else { IslandStyleMode::LiquidGlass };
     let main_state = build_island_state(
         &IslandSampleSpec {
             phase_idx: state.island_phase_idx.min(3),
             dark: theme.dark,
-            obsidian: state.island_obsidian,
+            style_mode,
             reduce_transparency: theme.reduce_transparency,
             reduce_motion: effective_rm,
             gap_dip: state.island_bridge_gap_dip,
@@ -303,8 +303,6 @@ fn build_live_stage_card(state: &StudioState, effective_rm: bool, art: Pixels) -
         el().key("island-live-main-host").size(MAIN_STAGE_SIZE.0, MAIN_STAGE_SIZE.1).inert()
             .child(nano_island_view(&main_state)),
     );
-
-    let style_mode = if state.island_obsidian { IslandStyleMode::ObsidianOled } else { IslandStyleMode::LiquidGlass };
     let make_detached = |id: &str, en: &str, zh: &str, rgb: [u8; 3], pinned: bool| {
         let mut d = DetachedIslandState::new(id, if locale.is_chinese() { zh } else { en });
         d.accent_rgb = rgb;
@@ -343,20 +341,22 @@ fn build_four_state_matrix_card(state: &StudioState, effective_rm: bool, art: Pi
     let theme = &state.theme;
     let palette = theme.palette();
     let locale = ui_locale(theme.language);
-    let variants: [(&str, &str, &str, bool, bool, bool); 4] = [
-        ("light", "Light · Liquid Glass", "亮色 · 液态玻璃", false, false, false),
-        ("dark", "Dark · Liquid Glass", "暗色 · 液态玻璃", true, false, false),
-        ("rt", "Reduce Transparency", "降低透明度 (实色哑光)", theme.dark, false, true),
-        ("obsidian", "Classic Obsidian OLED", "经典曜石黑 OLED", true, true, false),
+    let variants: [(&str, &str, &str, bool, IslandStyleMode, bool); 6] = [
+        ("light", "Light · Liquid Glass", "亮色 · 液态玻璃", false, IslandStyleMode::LiquidGlass, false),
+        ("dark", "Dark · Liquid Glass", "暗色 · 液态玻璃", true, IslandStyleMode::LiquidGlass, false),
+        ("frosted-light", "Light · Frosted Glass", "亮色 · 毛玻璃", false, IslandStyleMode::Frosted, false),
+        ("frosted-dark", "Dark · Frosted Glass", "暗色 · 毛玻璃", true, IslandStyleMode::Frosted, false),
+        ("rt", "Reduce Transparency", "降低透明度 (实色哑光)", theme.dark, IslandStyleMode::LiquidGlass, true),
+        ("obsidian", "Classic Obsidian Dark", "经典暗色 OLED", true, IslandStyleMode::Classic, false),
     ];
 
     let mut grid = row().key("island-four-state-grid").w_full().gaps(14.0, 14.0).flex_wrap();
-    for (slug, en_lbl, zh_lbl, dark, obsidian, rt) in variants {
+    for (slug, en_lbl, zh_lbl, dark, style_mode, rt) in variants {
         let sample = build_island_state(
             &IslandSampleSpec {
                 phase_idx: state.island_phase_idx.min(3),
                 dark,
-                obsidian,
+                style_mode,
                 reduce_transparency: rt,
                 reduce_motion: effective_rm,
                 gap_dip: state.island_bridge_gap_dip,
@@ -369,7 +369,7 @@ fn build_four_state_matrix_card(state: &StudioState, effective_rm: bool, art: Pi
             col().key(format!("island-matrix-tile-{slug}")).gap(6.0)
                 .child(text(theme.tr(en_lbl, zh_lbl)).font(MacTypography::single_line(MacTextRole::Caption1, true)).color(palette.label_secondary))
                 .child(framed_wallpaper_canvas(
-                    format!("island-matrix-canvas-{slug}"), MATRIX_STAGE_SIZE, 14.0, dark && !obsidian, theme.hairline_dip(),
+                    format!("island-matrix-canvas-{slug}"), MATRIX_STAGE_SIZE, 14.0, dark && !style_mode.is_classic(), theme.hairline_dip(),
                     el().key(format!("island-matrix-host-{slug}")).size(MATRIX_STAGE_SIZE.0, MATRIX_STAGE_SIZE.1).inert()
                         .child(nano_island_view(&sample)),
                 )),

@@ -2,22 +2,75 @@
 //! vertical edge rail views (`LeftVertical` / `RightVertical`).
 
 use macos_kit::icons::MacIcon;
-use macos_optical::MacosOpticalElExt;
+use macos_optical::{LiquidBridgeSpec, MacosOpticalElExt};
 use rune::{
     Color, Drag, El, Phase, Shadow, Spring, SurfaceFit, TextStyle, Tx, col, el, icon, row, text,
 };
 
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::motion::SPRING_ISLAND_COLLAPSE;
-use crate::surface_material::{DEFAULT_SURFACE_BLUR_PERCENT, base_liquid_glass_spec};
+use crate::surface_material::{
+    DEFAULT_SURFACE_BLUR_PERCENT, GlobalSurfaceStyle, SurfaceMaterial, SurfaceShadow,
+};
 
 use super::copy::island_copy;
 use super::state::{
-    IslandHudKind, IslandStyleMode, NanoIslandState, format_network_rate,
+    ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, IslandHudKind, IslandStyleMode, NanoIslandState,
+    format_network_rate,
 };
 
-/// Applies matching Liquid Glass, Classic Obsidian OLED, or Reduce Transparency solid matte
-/// capsule chrome and elevation shadow to an island surface element.
+/// Renders the GPU concave-eared Edge Notch surface silhouette via [`LiquidBridgeSpec`].
+pub(crate) fn island_notch_background(
+    w: f32,
+    h: f32,
+    corner_r: f32,
+    notch_edge: u8,
+    style: IslandStyleMode,
+    dark: bool,
+    reduce_transparency: bool,
+) -> El {
+    let rect = [0.0, 0.0, w, h];
+    let spec = match style {
+        IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
+            LiquidBridgeSpec::liquid_glass(
+                rect,
+                corner_r,
+                [0.0; 4],
+                0.0,
+                0.0,
+                dark,
+                reduce_transparency,
+            )
+        }
+        IslandStyleMode::Frosted => LiquidBridgeSpec::frosted_glass(
+            rect,
+            corner_r,
+            [0.0; 4],
+            0.0,
+            0.0,
+            dark,
+            reduce_transparency,
+        ),
+        IslandStyleMode::Classic | IslandStyleMode::CreamWarm => LiquidBridgeSpec::classic(
+            rect,
+            corner_r,
+            [0.0; 4],
+            0.0,
+            0.0,
+            if style.is_cream_warm() { false } else { dark },
+            reduce_transparency,
+        ),
+    }
+    .with_notch_edge(notch_edge);
+    el().key("island-edge-notch-bg")
+        .absolute(0.0, 0.0)
+        .size(w.max(1.0), h.max(1.0))
+        .liquid_bridge(spec)
+        .inert()
+}
+
+/// Applies matching Liquid Glass, Frosted Glass, Classic (Porcelain Light / Obsidian Dark),
+/// or Reduce Transparency solid matte capsule chrome and elevation shadow to an island surface.
 pub(crate) fn island_surface_chrome(
     base: El,
     style: IslandStyleMode,
@@ -27,30 +80,55 @@ pub(crate) fn island_surface_chrome(
     palette: &IslandPalette,
 ) -> El {
     let shaped = base.radius(radius).continuous_corners();
-    let surfaced = if style.is_obsidian() || reduce_transparency {
-        shaped
+    match style {
+        IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
+            let mat = SurfaceMaterial::card(
+                GlobalSurfaceStyle::from_flags(false, true, DEFAULT_SURFACE_BLUR_PERCENT),
+                dark,
+                reduce_transparency,
+            )
+            .with_shadow(SurfaceShadow::Card);
+            mat.apply(shaped.fill(palette.surface_bg))
+        }
+        IslandStyleMode::Frosted => {
+            let mat = SurfaceMaterial::card(
+                GlobalSurfaceStyle::from_flags(true, true, 65),
+                dark,
+                reduce_transparency,
+            )
+            .with_auto_frosted_fill(true)
+            .with_shadow(SurfaceShadow::Card);
+            let frosted_base = if reduce_transparency {
+                shaped.fill(palette.surface_bg)
+            } else {
+                shaped
+            };
+            mat.apply(frosted_base)
+        }
+        IslandStyleMode::Classic | IslandStyleMode::CreamWarm => shaped
             .fill(palette.surface_bg)
             .border(1.0, palette.surface_border)
-    } else {
-        let spec = base_liquid_glass_spec(dark, true, DEFAULT_SURFACE_BLUR_PERCENT);
-        shaped
-            .fill(palette.surface_bg)
-            .border(1.0, palette.surface_border)
-            .liquid_glass(spec)
-    };
-    surfaced
-        .box_shadow(Shadow::core_animation(
-            0.0,
-            6.0,
-            16.0,
-            Color::BLACK.alpha(if dark || style.is_obsidian() { 0.30 } else { 0.16 }),
-        ))
-        .box_shadow(Shadow::core_animation(
-            0.0,
-            1.0,
-            3.0,
-            Color::BLACK.alpha(if dark || style.is_obsidian() { 0.18 } else { 0.10 }),
-        ))
+            .box_shadow(Shadow::core_animation(
+                0.0,
+                6.0,
+                16.0,
+                Color::BLACK.alpha(if dark && !style.is_cream_warm() {
+                    0.30
+                } else {
+                    0.14
+                }),
+            ))
+            .box_shadow(Shadow::core_animation(
+                0.0,
+                1.0,
+                3.0,
+                Color::BLACK.alpha(if dark && !style.is_cream_warm() {
+                    0.18
+                } else {
+                    0.08
+                }),
+            )),
+    }
 }
 
 /// Returns the SF-Symbols-style vector icon matching a transient [`IslandHudKind`].
@@ -147,6 +225,39 @@ fn compact_leading_glyph(s: &NanoIslandState, palette: &IslandPalette, size: f32
             .center()
             .child(icon(hud_kind_icon(hud.kind), size * 0.58).color(palette.accent_hud));
     }
+    let active = s.active_page_id();
+    if active == ISLAND_PAGE_NETWORK && s.config.show_network_speed {
+        return el()
+            .key("island-compact-net-badge")
+            .size(size, size)
+            .radius(6.0)
+            .continuous_corners()
+            .fill(palette.accent_network_down.alpha(0.20))
+            .center()
+            .child(
+                icon(&MacIcon::SPEED_ARROW_UP_DOWN, size * 0.62)
+                    .color(palette.accent_network_down),
+            );
+    }
+    if active != ISLAND_PAGE_MEDIA
+        && let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == active)
+    {
+        let accent = island_rgb_color(card.accent_rgb, 0.95);
+        let glyph = match card.widget_id.as_str() {
+            "focus_pomodoro" => &MacIcon::TIMER_RING,
+            "desk_hub" => &MacIcon::WAVEFORM_MUSIC,
+            "system_pulse" => &MacIcon::SPEED_ARROW_UP_DOWN,
+            _ => &MacIcon::ISLAND_PILL,
+        };
+        return el()
+            .key(format!("island-compact-plugin-badge-{}", card.widget_id))
+            .size(size, size)
+            .radius(6.0)
+            .continuous_corners()
+            .fill(accent.alpha(0.20))
+            .center()
+            .child(icon(glyph, size * 0.60).color(accent));
+    }
     if let Some(media) = &s.media {
         if let Some(px) = &media.thumbnail {
             return el()
@@ -192,6 +303,28 @@ fn compact_headline_text(s: &NanoIslandState) -> String {
             hud.title.clone()
         };
     }
+    let active = s.active_page_id();
+    if active == ISLAND_PAGE_NETWORK && s.config.show_network_speed {
+        if let Some(net) = &s.network {
+            return format!(
+                "{} {} · {} {}",
+                copy.network_download,
+                format_network_rate(net.down_kbps),
+                copy.network_upload,
+                format_network_rate(net.up_kbps)
+            );
+        }
+        return copy.network_tab.to_owned();
+    }
+    if active != ISLAND_PAGE_MEDIA
+        && let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == active)
+    {
+        return if card.summary.trim().is_empty() {
+            card.title.clone()
+        } else {
+            format!("{} · {}", card.title, card.summary)
+        };
+    }
     if let Some(media) = &s.media {
         if s.config.show_media_lyrics && !media.lyric_line.trim().is_empty() {
             return media.lyric_line.clone();
@@ -212,8 +345,11 @@ fn compact_headline_text(s: &NanoIslandState) -> String {
 fn compact_trailing_cluster(s: &NanoIslandState, palette: &IslandPalette, width: f32) -> Option<El> {
     let mut cluster = row().key("island-compact-trailing").gap(6.0).center_y();
     let mut has_child = false;
+    let active = s.active_page_id();
 
-    if let Some(media) = &s.media {
+    if active == ISLAND_PAGE_MEDIA
+        && let Some(media) = &s.media
+    {
         cluster = cluster.child(render_waveform_bars(
             media.audio_levels,
             s.waveform_phase,
@@ -225,7 +361,8 @@ fn compact_trailing_cluster(s: &NanoIslandState, palette: &IslandPalette, width:
         has_child = true;
     }
 
-    if width >= 205.0
+    if active != ISLAND_PAGE_NETWORK
+        && width >= 205.0
         && s.config.show_network_speed
         && let Some(net) = &s.network
     {
@@ -284,29 +421,41 @@ pub fn render_compact_capsule(
     let icon_size = (h - 12.0).clamp(16.0, 24.0);
     let headline = compact_headline_text(s);
 
-    let mut content = row()
-        .key("island-compact-row")
-        .w_full()
-        .h_full()
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .child(compact_leading_glyph(s, palette, icon_size))
-        .child(
-            text(headline)
-                .key("island-compact-headline")
-                .font(TextStyle::new(12.0, 580.0))
-                .color(palette.text_primary)
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .motion(Spring::NONE),
-        );
+    let use_v2_bar = (s.v2.enable_shelf_clip
+        || s.v2.enable_mail
+        || s.v2.enable_daily
+        || s.v2.enable_ai
+        || s.v2.enable_performance
+        || s.v2.enable_devices)
+        && !(s.config.show_system_hud && s.system_hud.is_some());
 
-    if let Some(trailing) = compact_trailing_cluster(s, palette, w) {
-        content = content.child(trailing);
-    }
+    let content = if use_v2_bar {
+        super::resident_bar::render_resident_slots(s, palette)
+    } else {
+        let mut legacy = row()
+            .key("island-compact-row")
+            .w_full()
+            .h_full()
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .child(compact_leading_glyph(s, palette, icon_size))
+            .child(
+                text(headline)
+                    .key("island-compact-headline")
+                    .font(TextStyle::new(12.0, 580.0))
+                    .color(palette.text_primary)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .motion(Spring::NONE),
+            );
+        if let Some(trailing) = compact_trailing_cluster(s, palette, w) {
+            legacy = legacy.child(trailing);
+        }
+        legacy
+    };
 
     let base = el()
         .key("island-compact-capsule")
@@ -332,6 +481,14 @@ pub fn render_compact_capsule(
             state.toggle_expand();
             tx.wake_after(std::time::Duration::ZERO);
         })
+        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+            if state.handle_wheel_page_flip(ev.dy, tx.clock()) {
+                tx.wake_after(std::time::Duration::ZERO);
+                true
+            } else {
+                false
+            }
+        })
         .on_drag(|state: &mut NanoIslandState, d: &mut Drag, _| {
             if d.phase == Phase::Move
                 && (d.dx.abs() > 3.0 || d.dy.abs() > 3.0)
@@ -339,13 +496,28 @@ pub fn render_compact_capsule(
             {
                 cb([d.dx, d.dy]);
             }
-        })
-        .child(content);
+        });
+
+    let dark = s.effective_dark();
+    if s.config.shape_style.is_edge_notch() {
+        let corner_r = (h * 0.44).clamp(10.0, 16.0);
+        return base
+            .child(island_notch_background(
+                w,
+                h,
+                corner_r,
+                s.config.dock_mode.notch_edge_code(),
+                s.config.style_mode,
+                dark,
+                s.reduce_transparency,
+            ))
+            .child(content);
+    }
 
     island_surface_chrome(
-        base,
+        base.child(content),
         s.config.style_mode,
-        s.dark_mode,
+        dark,
         s.reduce_transparency,
         radius,
         palette,
@@ -364,55 +536,68 @@ pub fn render_vertical_capsule(
     let radius = w * 0.5;
     let glyph_size = (w - 14.0).clamp(18.0, 26.0);
 
-    let mut stack = col()
-        .key("island-vertical-stack")
-        .w_full()
-        .h_full()
-        .py(10.0)
-        .gap(10.0)
-        .center()
-        .child(compact_leading_glyph(s, palette, glyph_size));
+    let use_v2_vertical = s.v2.enable_shelf_clip
+        || s.v2.enable_mail
+        || s.v2.enable_daily
+        || s.v2.enable_ai
+        || s.v2.enable_performance
+        || s.v2.enable_devices;
 
-    if let Some(media) = &s.media {
-        stack = stack.child(render_waveform_bars(
-            media.audio_levels,
-            s.waveform_phase,
-            media.playing,
-            s.reduce_motion,
-            18.0,
-            palette.waveform_bar,
-        ));
-    }
+    let stack = if use_v2_vertical {
+        super::resident_bar::render_vertical_resident_slots(s, palette)
+    } else {
+        let mut legacy = col()
+            .key("island-vertical-stack")
+            .w_full()
+            .h_full()
+            .py(10.0)
+            .gap(10.0)
+            .center()
+            .child(compact_leading_glyph(s, palette, glyph_size));
 
-    if s.config.show_network_speed
-        && let Some(net) = &s.network
-    {
-        let compact_rate = if net.down_kbps >= 1024.0 {
-            format!("{:.0}M", net.down_kbps / 1024.0)
-        } else {
-            format!("{:.0}K", net.down_kbps.max(0.0))
-        };
-        stack = stack.child(
-            col()
-                .key("island-vertical-net")
-                .gap(2.0)
-                .center()
-                .child(icon(&MacIcon::SPEED_ARROW_UP_DOWN, 12.0).color(palette.accent_network_down))
-                .child(
-                    text(compact_rate)
-                        .font(TextStyle::new(9.5, 620.0).features("'tnum' 1"))
-                        .color(palette.text_secondary)
-                        .motion(Spring::NONE),
-                ),
-        );
-    }
+        if let Some(media) = &s.media {
+            legacy = legacy.child(render_waveform_bars(
+                media.audio_levels,
+                s.waveform_phase,
+                media.playing,
+                s.reduce_motion,
+                18.0,
+                palette.waveform_bar,
+            ));
+        }
 
-    stack = stack.child(
-        el().key("island-vertical-expand-dot")
-            .size(16.0, 3.0)
-            .radius(1.5)
-            .fill(palette.divider),
-    );
+        if s.config.show_network_speed
+            && let Some(net) = &s.network
+        {
+            let compact_rate = if net.down_kbps >= 1024.0 {
+                format!("{:.0}M", net.down_kbps / 1024.0)
+            } else {
+                format!("{:.0}K", net.down_kbps.max(0.0))
+            };
+            legacy = legacy.child(
+                col()
+                    .key("island-vertical-net")
+                    .gap(2.0)
+                    .center()
+                    .child(
+                        icon(&MacIcon::SPEED_ARROW_UP_DOWN, 12.0).color(palette.accent_network_down),
+                    )
+                    .child(
+                        text(compact_rate)
+                            .font(TextStyle::new(9.5, 620.0).features("'tnum' 1"))
+                            .color(palette.text_secondary)
+                            .motion(Spring::NONE),
+                    ),
+            );
+        }
+
+        legacy.child(
+            el().key("island-vertical-expand-dot")
+                .size(16.0, 3.0)
+                .radius(1.5)
+                .fill(palette.divider),
+        )
+    };
 
     let base = el()
         .key("island-vertical-capsule")
@@ -438,12 +623,35 @@ pub fn render_vertical_capsule(
             state.toggle_expand();
             tx.wake_after(std::time::Duration::ZERO);
         })
-        .child(stack);
+        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+            if state.handle_wheel_page_flip(ev.dy, tx.clock()) {
+                tx.wake_after(std::time::Duration::ZERO);
+                true
+            } else {
+                false
+            }
+        });
+
+    let dark = s.effective_dark();
+    if s.config.shape_style.is_edge_notch() {
+        let corner_r = (w * 0.40).clamp(12.0, 18.0);
+        return base
+            .child(island_notch_background(
+                w,
+                h,
+                corner_r,
+                s.config.dock_mode.notch_edge_code(),
+                s.config.style_mode,
+                dark,
+                s.reduce_transparency,
+            ))
+            .child(stack);
+    }
 
     island_surface_chrome(
-        base,
+        base.child(stack),
         s.config.style_mode,
-        s.dark_mode,
+        dark,
         s.reduce_transparency,
         radius,
         palette,

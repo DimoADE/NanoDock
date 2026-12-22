@@ -58,13 +58,6 @@ fn handle_change(
                 ctrl.open_gallery(rt, true);
             }
         }
-        Change::Command(Label::IslandOpenWorkshop) => {
-            if let Some(widgets) = crate::widgets::resolve_widgets_controller(rt)
-                && let Ok(ctrl) = widgets.lock()
-            {
-                ctrl.open_gallery_workshop(rt);
-            }
-        }
         Change::Command(Label::WidgetGallery) | Change::Set(Label::Widgets, _) => {
             let action = if matches!(change, Change::Command(_)) {
                 "widgets:gallery"
@@ -142,11 +135,7 @@ fn handle_change(
 
 // Keep transient slider changes out of the persistent store and layout tracker.
 fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
-    use Label::{Blur, DockBlur, IslandScalePercent, Size, Zoom};
-    if label == IslandScalePercent {
-        rt.preview_island_scale(value);
-        return;
-    }
+    use Label::{Blur, DockBlur, Size, Zoom};
     if !matches!(label, Blur | DockBlur | Size | Zoom) {
         return;
     }
@@ -206,7 +195,6 @@ fn handled_by_window(change: &Change) -> bool {
             | Change::Command(
                 Label::NotificationSettings
                     | Label::EditAccessories
-                    | Label::IslandOpenWorkshop
                     | Label::WidgetGallery
                     | Label::Repo
                     | Label::License
@@ -474,36 +462,6 @@ const SETTINGS_SCENES: &[SettingsScene] = &[
     }),
     ("settings-appmgr-rt", |s: &mut SettingsState| {
         s.page = settings_window::PAGE_APPMGR_GENERAL;
-        s.data.dark = true;
-        s.data.reduce_transparency = true;
-    }),
-    ("settings-island-general-light", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_GENERAL;
-        s.data.dark = false;
-        s.data.reduce_transparency = false;
-    }),
-    ("settings-island-general-dark", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_GENERAL;
-        s.data.dark = true;
-        s.data.reduce_transparency = false;
-    }),
-    ("settings-island-general-rt", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_GENERAL;
-        s.data.dark = true;
-        s.data.reduce_transparency = true;
-    }),
-    ("settings-island-modules-light", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_MODULES;
-        s.data.dark = false;
-        s.data.reduce_transparency = false;
-    }),
-    ("settings-island-modules-dark", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_MODULES;
-        s.data.dark = true;
-        s.data.reduce_transparency = false;
-    }),
-    ("settings-island-modules-rt", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_MODULES;
         s.data.dark = true;
         s.data.reduce_transparency = true;
     }),

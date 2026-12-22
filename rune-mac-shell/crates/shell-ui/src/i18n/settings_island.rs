@@ -4,7 +4,7 @@ use super::UiLocale;
 use super::settings::Label;
 
 #[rustfmt::skip]
-static ISLAND_TRANSLATIONS: [[&str; 4]; 44] = [
+static ISLAND_TRANSLATIONS: [[&str; 4]; 52] = [
     ["灵动岛", "靈動島", "靈動島", "NanoIsland"],
     ["常规与外观", "一般與外觀", "常規與外觀", "General & Appearance"],
     ["模块与插件", "模組與外掛", "模組與插件", "Modules & Plugins"],
@@ -12,7 +12,7 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 44] = [
     ["启用 NanoIsland 灵动岛", "啟用 NanoIsland 靈動島", "啟用 NanoIsland 靈動島", "Enable NanoIsland"],
     ["岛体材质风格", "島體材質風格", "島體材質風格", "Island Surface Style"],
     ["液态玻璃", "液態玻璃", "液態玻璃", "Liquid Glass"],
-    ["深邃曜黑", "深邃曜黑", "深邃曜黑", "Obsidian Dark"],
+    ["经典", "經典", "經典", "Classic"],
     ["停靠位置", "停靠位置", "停靠位置", "Docking Position"],
     ["融合顶部菜单栏", "融合頂部選單列", "融合頂部選單列", "Fuse with Menu Bar"],
     ["顶部独立悬浮", "頂部獨立懸浮", "頂部獨立懸浮", "Top Floating Pill"],
@@ -49,6 +49,14 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 44] = [
     ["重置所有已拖出浮窗位置", "重設所有已拖出浮動視窗位置", "重設所有已拖出浮窗位置", "Reset Detached Mini-Card Positions"],
     ["前往小组件创意工坊…", "前往小工具創意工坊…", "前往小工具創意工坊…", "Open Widget Workshop…"],
     ["显示 / 隐藏 NanoIsland", "顯示 / 隱藏 NanoIsland", "顯示 / 隱藏 NanoIsland", "Toggle NanoIsland"],
+    ["岛体形态", "島體形態", "島體形態", "Island Shape"],
+    ["悬浮胶囊", "懸浮膠囊", "懸浮膠囊", "Floating Capsule"],
+    ["贴边刘海", "貼邊瀏海", "貼邊瀏海", "Edge Notch"],
+    ["毛玻璃", "毛玻璃", "毛玻璃", "Frosted Glass"],
+    ["明暗外观", "明暗外觀", "明暗外觀", "Appearance"],
+    ["跟随系统", "跟隨系統", "跟隨系統", "Auto"],
+    ["亮色", "亮色", "亮色", "Light"],
+    ["暗色", "暗色", "暗色", "Dark"],
 ];
 
 const fn island_label_index(label: Label) -> Option<usize> {
@@ -97,6 +105,14 @@ const fn island_label_index(label: Label) -> Option<usize> {
         Label::IslandResetDetached => 41,
         Label::IslandOpenWorkshop => 42,
         Label::ShortcutToggleIsland => 43,
+        Label::IslandShapeStyle => 44,
+        Label::IslandShapeCapsule => 45,
+        Label::IslandShapeEdgeNotch => 46,
+        Label::IslandStyleFrosted => 47,
+        Label::IslandColorScheme => 48,
+        Label::IslandColorSystem => 49,
+        Label::IslandColorLight => 50,
+        Label::IslandColorDark => 51,
         _ => return None,
     };
     Some(idx)
@@ -157,6 +173,14 @@ mod tests {
             Label::IslandResetDetached,
             Label::IslandOpenWorkshop,
             Label::ShortcutToggleIsland,
+            Label::IslandShapeStyle,
+            Label::IslandShapeCapsule,
+            Label::IslandShapeEdgeNotch,
+            Label::IslandStyleFrosted,
+            Label::IslandColorScheme,
+            Label::IslandColorSystem,
+            Label::IslandColorLight,
+            Label::IslandColorDark,
         ];
         assert_eq!(labels.len(), ISLAND_TRANSLATIONS.len());
         for lbl in labels {

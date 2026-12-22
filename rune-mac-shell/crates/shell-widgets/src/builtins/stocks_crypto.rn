@@ -2,14 +2,45 @@ pub fn manifest() {
     #{
         id: "stocks_crypto",
         name: "行情观察",
-        description: "自选标的组合、红绿配色切换与 EMA 趋势图",
+        description: "现货金价、USD/CNY 汇率、自选标的组合、红绿配色切换与 EMA 趋势图",
         category: "finance",
         icon: "chart.line.uptrend",
         accent_rgb: [52, 199, 89],
-        sizes: ["small", "medium", "large"],
-        permissions: ["compute"],
+        sizes: [
+            "small",
+            "medium",
+            "large",
+            "island_compact",
+            "island_expanded",
+            "island_vertical",
+            "island_detached",
+        ],
+        permissions: ["compute", "storage.kv"],
         allow_domains: [],
         default_refresh_secs: 60,
+    }
+}
+
+fn read_kv_int(key, fallback) {
+    match ::host::storage::get_str(key) {
+        Some(v) => {
+            let started = false;
+            let acc = 0;
+            for ch in v.chars() {
+                if ch >= '0' && ch <= '9' {
+                    started = true;
+                    let d = match ch {
+                        '0' => 0, '1' => 1, '2' => 2, '3' => 3, '4' => 4,
+                        '5' => 5, '6' => 6, '7' => 7, '8' => 8, _ => 9,
+                    };
+                    acc = acc * 10 + d;
+                } else if started {
+                    break;
+                }
+            }
+            if started { acc } else { fallback }
+        }
+        None => fallback,
     }
 }
 
@@ -27,9 +58,54 @@ fn quote_row(key, sym, sub, price, chg, role) {
     ])
 }
 
+fn island_badge_row(key, sym, sub, price, chg, role) {
+    ui::row(key, 6.0, 0.0, "center", [
+        ui::text(`${key}_s`, sym, "caption", 12.0, #{ role: "primary", bold: true }),
+        ui::text(`${key}_n`, sub, "micro", 11.0, #{ role: "secondary", max_lines: 1 }),
+        ui::spacer(`${key}_sp`, 4.0),
+        ui::text(`${key}_p`, price, "mono", 12.0, #{ role: "primary", bold: true, tabular: true }),
+        ui::badge(`${key}_b`, chg, None, role),
+    ])
+}
+
+pub fn on_action(_ctx, slot_id) {
+    if slot_id == "cycle_ticker" {
+        let cur = read_kv_int("ticker_idx", 0);
+        ::host::storage::set_str("ticker_idx", `${(cur + 1) % 4}`);
+    } else if slot_id == "toggle_scheme" {
+        let cur = match ::host::storage::get_str("scheme_override") {
+            Some(v) => v,
+            None => ::host::config::get("color_scheme", "us"),
+        };
+        let next = if cur == "cn" { "us" } else { "cn" };
+        ::host::storage::set_str("scheme_override", next);
+    } else if slot_id == "cycle_list" {
+        let cur = match ::host::storage::get_str("list_override") {
+            Some(v) => v,
+            None => ::host::config::get("watchlist", "tech"),
+        };
+        let next = if cur == "tech" {
+            "fx_gold"
+        } else if cur == "fx_gold" {
+            "crypto"
+        } else if cur == "crypto" {
+            "etf"
+        } else {
+            "tech"
+        };
+        ::host::storage::set_str("list_override", next);
+    }
+}
+
 pub fn render(ctx) {
-    let scheme = ::host::config::get("color_scheme", "us");
-    let watchlist = ::host::config::get("watchlist", "tech");
+    let scheme = match ::host::storage::get_str("scheme_override") {
+        Some(v) => if v.len() > 0 { v } else { ::host::config::get("color_scheme", "us") },
+        None => ::host::config::get("color_scheme", "us"),
+    };
+    let watchlist = match ::host::storage::get_str("list_override") {
+        Some(v) => if v.len() > 0 { v } else { ::host::config::get("watchlist", "tech") },
+        None => ::host::config::get("watchlist", "tech"),
+    };
     let up_role = if scheme == "cn" { "critical" } else { "positive" };
     let dn_role = if scheme == "cn" { "positive" } else { "critical" };
 
@@ -43,7 +119,17 @@ pub fn render(ctx) {
     let q3 = #{ sym: "TSLA", sub: ::host::i18n::tr("特斯拉", "特斯拉", "Tesla"), px: "$312.60", chg: "-0.7%", up: false };
     let q4 = #{ sym: "AMZN", sub: ::host::i18n::tr("亚马逊", "亞馬遜", "Amazon"), px: "$226.15", chg: "+1.6%", up: true };
 
-    if watchlist == "crypto" {
+    if watchlist == "fx_gold" {
+        list_name = ::host::i18n::tr("金价与汇率", "金價與匯率", "Gold & FX");
+        hero_sym = "XAU";
+        hero_px = "$2,684.5";
+        raw = [2642.0, 2651.5, 2648.0, 2660.2, 2668.4, 2673.0, 2679.8, 2684.5];
+        q0 = #{ sym: "XAU/USD", sub: ::host::i18n::tr("现货黄金", "現貨黃金", "Spot Gold"), px: "$2,684.5", chg: "+1.6%", up: true };
+        q1 = #{ sym: "Au99.99", sub: ::host::i18n::tr("沪金克价", "滬金克價", "Gold CNY/g"), px: "¥626.4", chg: "+0.6%", up: true };
+        q2 = #{ sym: "USD/CNY", sub: ::host::i18n::tr("美元汇率", "美元匯率", "US Dollar"), px: "7.2480", chg: "-0.2%", up: false };
+        q3 = #{ sym: "EUR/CNY", sub: ::host::i18n::tr("欧元汇率", "歐元匯率", "Euro"), px: "7.6210", chg: "+0.3%", up: true };
+        q4 = #{ sym: "JPY/CNY", sub: ::host::i18n::tr("百日元", "百日圓", "100 JPY"), px: "4.7820", chg: "-0.4%", up: false };
+    } else if watchlist == "crypto" {
         list_name = ::host::i18n::tr("主流加密", "主流加密", "Crypto");
         hero_sym = "BTC";
         hero_px = "$98,420";
@@ -72,6 +158,147 @@ pub fn render(ctx) {
     let pct_lbl = if pct_i >= 0.0 { `+${pct_i}%` } else { `${pct_i}%` };
     q0.chg = pct_lbl;
     q0.up = pct_i >= 0.0;
+
+    let gold_quote = #{
+        sym: "XAU/USD",
+        short_sym: "XAU",
+        sub: ::host::i18n::tr("现货金价", "現貨金價", "Spot Gold"),
+        px: "$2,684.5",
+        chg: "+0.8%",
+        up: true,
+    };
+    let cny_gold = #{
+        sym: "Au99.99",
+        short_sym: "Au99",
+        sub: ::host::i18n::tr("沪金克价", "滬金克價", "Gold CNY/g"),
+        px: "¥626.4",
+        chg: "+0.6%",
+        up: true,
+    };
+    let fx_quote = #{
+        sym: "USD/CNY",
+        short_sym: "USDCNY",
+        sub: ::host::i18n::tr("美元汇率", "美元匯率", "FX Rate"),
+        px: "7.2480",
+        chg: "-0.2%",
+        up: false,
+    };
+    let pick_quote = if watchlist == "fx_gold" {
+        #{
+            sym: "AAPL",
+            short_sym: "AAPL",
+            sub: ::host::i18n::tr("美股自选", "美股自選", "Watchlist"),
+            px: "$198.40",
+            chg: "+1.4%",
+            up: true,
+        }
+    } else {
+        #{
+            sym: `${q0.sym}`,
+            short_sym: `${hero_sym}`,
+            sub: `${q0.sub}`,
+            px: `${q0.px}`,
+            chg: `${q0.chg}`,
+            up: q0.up,
+        }
+    };
+
+    let ticker_idx = read_kv_int("ticker_idx", 0) % 4;
+    let featured = if ticker_idx == 0 {
+        gold_quote
+    } else if ticker_idx == 1 {
+        fx_quote
+    } else if ticker_idx == 2 {
+        pick_quote
+    } else {
+        cny_gold
+    };
+    let feat_role = if featured.up { up_role } else { dn_role };
+    let feat_icon = if featured.up { "chart.line.uptrend" } else { "chart.line.downtrend" };
+
+    if ctx.size == "island_compact" {
+        return ui::tree(
+            ui::glass_bg(),
+            60,
+            0.84,
+            ui::row("ic", 5.0, 6.0, "center", [
+                ui::icon("ico", feat_icon, 13.5, `${feat_role}`),
+                ui::text("sym", featured.short_sym, "caption", 11.5, #{ role: "primary", bold: true }),
+                ui::text("px", featured.px, "mono", 11.5, #{ role: "secondary", bold: true, tabular: true }),
+                ui::spacer("sp", 2.0),
+                ui::badge("chg", featured.chg, None, `${feat_role}`),
+                ui::button("sw", "", "cycle_ticker", "secondary", #{ symbol: "arrow.up.arrow.down", min_w: 24.0, min_h: 24.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_vertical" {
+        return ui::tree(
+            ui::glass_bg(),
+            60,
+            0.82,
+            ui::col("iv", 5.0, 6.0, "center", [
+                ui::icon("ico", feat_icon, 14.5, `${feat_role}`),
+                ui::text("sym", featured.short_sym, "micro", 11.0, #{ role: "primary", bold: true }),
+                ui::text("px", featured.px, "micro", 11.0, #{ role: "secondary", tabular: true }),
+                ui::text("chg", featured.chg, "micro", 11.0, #{ role: `${feat_role}`, bold: true, tabular: true }),
+                ui::spacer("sp", 4.0),
+                ui::button("sw", "", "cycle_ticker", `${feat_role}`, #{ symbol: "arrow.up.arrow.down", min_w: 26.0, min_h: 26.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_detached" {
+        return ui::tree(
+            ui::glass_bg(),
+            60,
+            0.84,
+            ui::col("id", 4.0, 10.0, "stretch", [
+                ui::row("top", 5.0, 0.0, "center", [
+                    ui::icon("ico", feat_icon, 13.0, `${feat_role}`),
+                    ui::text("sym", featured.sym, "caption", 12.0, #{ role: "primary", bold: true }),
+                    ui::spacer("sp", 2.0),
+                    ui::badge("chg", featured.chg, None, `${feat_role}`),
+                ]),
+                ui::row("bot", 5.0, 0.0, "center", [
+                    ui::text("px", featured.px, "headline", 15.0, #{ role: "primary", bold: true, tabular: true }),
+                    ui::spacer("sp2", 2.0),
+                    ui::text("fx", `USD ${fx_quote.px}`, "micro", 11.0, #{ role: "secondary", tabular: true }),
+                ]),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_expanded" {
+        let gold_role = if gold_quote.up { `${up_role}` } else { `${dn_role}` };
+        let fx_role = if fx_quote.up { `${up_role}` } else { `${dn_role}` };
+        let pick_role = if pick_quote.up { `${up_role}` } else { `${dn_role}` };
+        let scheme_lbl = if scheme == "cn" {
+            ::host::i18n::tr("红涨", "紅漲", "CN")
+        } else {
+            ::host::i18n::tr("绿涨", "綠漲", "US")
+        };
+        let ie_title = ::host::i18n::tr("金价 · 汇率 · 行情", "金價 · 匯率 · 行情", "Gold · FX · Markets");
+        return ui::tree(
+            ui::glass_bg(),
+            60,
+            0.88,
+            ui::col("ie", 5.0, 14.0, "stretch", [
+                ui::row("hdr", 5.0, 0.0, "center", [
+                    ui::icon("ico", "chart.line.uptrend", 14.0, `${trend_role}`),
+                    ui::text("ttl", ie_title, "headline", 13.0, #{ role: "primary", bold: true, max_lines: 1 }),
+                    ui::spacer("sp", 2.0),
+                    ui::button("sch", scheme_lbl, "toggle_scheme", `${up_role}`, #{ min_h: 24.0 }),
+                    ui::button("lst", "", "cycle_list", "secondary", #{ symbol: "arrow.up.arrow.down", min_w: 24.0, min_h: 24.0 }),
+                ]),
+                ui::divider("div"),
+                island_badge_row("ie_g", gold_quote.sym, gold_quote.sub, gold_quote.px, gold_quote.chg, gold_role),
+                island_badge_row("ie_f", fx_quote.sym, fx_quote.sub, fx_quote.px, fx_quote.chg, fx_role),
+                island_badge_row("ie_p", pick_quote.sym, pick_quote.sub, pick_quote.px, pick_quote.chg, pick_role),
+                ui::sparkline("spk", smooth, 20.0, `${trend_role}`, true),
+            ]),
+        );
+    }
 
     if ctx.size == "small" {
         return ui::tree(

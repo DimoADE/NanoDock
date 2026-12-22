@@ -2460,6 +2460,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "num_threads"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "objc-sys"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4179,6 +4188,78 @@ dependencies = [
 ]
 
 [[package]]
+name = "shell-island-ai"
+version = "0.2.6"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "shell-island-core",
+ "time",
+ "ureq",
+ "uuid",
+ "windows",
+]
+
+[[package]]
+name = "shell-island-core"
+version = "0.2.6"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "shell-island-daily"
+version = "0.2.6"
+dependencies = [
+ "base64 0.22.1",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "shell-island-core",
+ "time",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "shell-island-mail"
+version = "0.2.6"
+dependencies = [
+ "base64 0.22.1",
+ "native-tls",
+ "shell-island-core",
+ "time",
+ "windows",
+]
+
+[[package]]
+name = "shell-island-sense"
+version = "0.2.6"
+dependencies = [
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "shell-island-core",
+ "ureq",
+ "windows",
+ "windows-registry",
+]
+
+[[package]]
+name = "shell-island-shelf"
+version = "0.2.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "shell-island-core",
+ "uuid",
+ "windows",
+]
+
+[[package]]
 name = "shell-search"
 version = "0.2.6"
 dependencies = [
@@ -4217,6 +4298,7 @@ dependencies = [
  "rune 0.0.1",
  "serde",
  "serde_json",
+ "shell-island-core",
  "shell-widget-ir",
  "wgpu",
 ]
@@ -4590,10 +4672,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
  "deranged",
+ "libc",
  "num-conv",
+ "num_threads",
  "powerfmt",
  "serde_core",
  "time-core",
+ "time-macros",
 ]
 
 [[package]]
@@ -4601,6 +4686,16 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "time-macros"
+version = "0.2.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
+dependencies = [
+ "num-conv",
+ "time-core",
+]
 
 [[package]]
 name = "tiny-skia"
@@ -4928,6 +5023,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

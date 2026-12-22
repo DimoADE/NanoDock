@@ -31,8 +31,8 @@ pub use spec::{
     LiquidGlassUniform, MARK_ANALYTIC_DOT, MARK_CONIC_WHEEL, MARK_LIQUID_BRIDGE, MARK_LIQUID_GLASS,
     MARK_PROGRESSIVE_BLUR, MARK_SQUIRCLE_ICON, MARK_VIBRANT_BLEND, MacosOpticalElExt,
     PhysicalOpticalParams, ProgressiveBlurMode, ProgressiveBlurSpec, ProgressiveBlurUniform,
-    SquircleIconSpec, SquircleIconUniform, eval_conjoined_tooltip_sdf, eval_liquid_bridge_sdf,
-    is_optical_effect_mark, smooth_k_for_gap_dip,
+    SquircleIconSpec, SquircleIconUniform, eval_conjoined_tooltip_sdf, eval_edge_notch_sdf,
+    eval_liquid_bridge_sdf, is_optical_effect_mark, smooth_k_for_gap_dip,
 };
 
 #[cfg(test)]

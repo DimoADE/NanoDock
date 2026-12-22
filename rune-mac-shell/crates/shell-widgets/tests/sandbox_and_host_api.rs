@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 use shell_widget_ir::{CallbackToken, TrapKind, WidgetSize, contains_forbidden_emoji};
 use shell_widgets::host::net::validate_fetch_url;
 use shell_widgets::{
-    HostLogBuffer, HostTelemetrySnapshot, SandboxEvalRequest, SwrNetService, WidgetCommand,
-    WidgetKvStore, WidgetMountSpec, WidgetRuntimeHandle, builtin_widgets, compile_widget_source,
-    eval_widget_sandboxed, is_ssrf_blocked_ip, sanitize_clipboard_summary,
+    HostAction, HostLogBuffer, HostTelemetrySnapshot, SandboxEvalRequest, SwrNetService,
+    WidgetCommand, WidgetKvStore, WidgetMountSpec, WidgetRuntimeHandle, builtin_widgets,
+    compile_widget_source, eval_widget_sandboxed, is_ssrf_blocked_ip, sanitize_clipboard_summary,
 };
 
 #[test]
-fn all_11_builtins_compile_and_render_across_declared_sizes_without_emoji() {
+fn all_14_builtins_compile_and_render_across_declared_sizes_without_emoji() {
     let tel = Arc::new(HostTelemetrySnapshot::default());
     let kv = Arc::new(WidgetKvStore::in_memory());
     let net = Arc::new(SwrNetService::new_headless());
@@ -23,7 +23,7 @@ fn all_11_builtins_compile_and_render_across_declared_sizes_without_emoji() {
         10,
     );
 
-    assert_eq!(builtin_widgets().len(), 11);
+    assert_eq!(builtin_widgets().len(), 14);
     for spec in builtin_widgets() {
         let logs = HostLogBuffer::new(true);
         let compiled = compile_widget_source(spec.filename, spec.id, spec.source, true, Some(&logs))
@@ -447,7 +447,7 @@ fn telemetry_for_test_locale(locale_tag: &str) -> HostTelemetrySnapshot {
 }
 
 #[test]
-fn all_11_builtins_render_localized_en_us_and_zh_tw_and_worker_refreshes_on_locale_change() {
+fn all_14_builtins_render_localized_en_us_and_zh_tw_and_worker_refreshes_on_locale_change() {
     let kv = Arc::new(WidgetKvStore::in_memory());
     let net = Arc::new(SwrNetService::new_headless());
     let logs = HostLogBuffer::new(false);
@@ -858,7 +858,17 @@ fn flagship_builtins_and_workshop_evaluate_cleanly_in_all_four_island_sizes() {
     }
     let kv = Arc::new(WidgetKvStore::in_memory());
     let net = Arc::new(SwrNetService::new_headless());
-    let flagship_ids = ["desk_hub", "focus_pomodoro", "weather_air", "system_pulse"];
+    let flagship_ids = [
+        "desk_hub",
+        "focus_pomodoro",
+        "weather_air",
+        "system_pulse",
+        "world_clock",
+        "holidays_countdown",
+        "quick_translate",
+        "notes_quick",
+        "stocks_crypto",
+    ];
 
     for wid in flagship_ids {
         let src = shell_widgets::find_builtin_source(wid).expect("flagship builtin");
@@ -957,6 +967,251 @@ fn flagship_builtins_and_workshop_evaluate_cleanly_in_all_four_island_sizes() {
                 "workshop `{}` emitted IR warnings for {island_size:?}: {ir_warnings:?}",
                 entry.id
             );
+        }
+    }
+}
+
+#[test]
+fn nano_island_v2_efficiency_plugins_actions_and_content() {
+    let tel = Arc::new(HostTelemetrySnapshot::default());
+    let net = Arc::new(SwrNetService::new_headless());
+
+    // 1. world_clock: dual timezone compact pill, 4 default cities, DST toggle & secondary cycle
+    {
+        let kv = Arc::new(WidgetKvStore::in_memory());
+        let logs = HostLogBuffer::new(true);
+        let src = shell_widgets::find_builtin_source("world_clock").expect("world_clock");
+        let compiled = compile_widget_source("world_clock.rn", "world_clock", src, true, Some(&logs))
+            .expect("compile world_clock");
+        let r0 = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4001,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: None,
+        });
+        assert!(r0.trap.is_none(), "world_clock trapped: {:?}", r0.trap);
+        let dump0 = format!("{:?}", r0.tree.expect("world_clock tree").root);
+        assert!(dump0.contains("北京") && dump0.contains("东京") && dump0.contains("伦敦") && dump0.contains("纽约"));
+
+        for slot in ["next_pair", "toggle_dst"] {
+            let r = eval_widget_sandboxed(SandboxEvalRequest {
+                compiled: &compiled,
+                instance_id: 4001,
+                generation: 1,
+                size: WidgetSize::IslandCompact,
+                dev_mode: true,
+                stress_once: None,
+                telemetry: Arc::clone(&tel),
+                settings: Arc::new(BTreeMap::new()),
+                kv_store: Arc::clone(&kv),
+                net_service: Arc::clone(&net),
+                logs: logs.clone(),
+                action_slot: Some(slot),
+            });
+            assert!(r.trap.is_none(), "world_clock action `{slot}` trapped: {:?}", r.trap);
+        }
+    }
+
+    // 2. holidays_countdown: statutory holidays + payday + custom milestone + actions
+    {
+        let kv = Arc::new(WidgetKvStore::in_memory());
+        let logs = HostLogBuffer::new(true);
+        let src = shell_widgets::find_builtin_source("holidays_countdown").expect("holidays_countdown");
+        let compiled = compile_widget_source("holidays_countdown.rn", "holidays_countdown", src, true, Some(&logs))
+            .expect("compile holidays_countdown");
+        let mut settings = BTreeMap::new();
+        settings.insert("payday_day".to_string(), "15".to_string());
+        settings.insert("custom_title".to_string(), "发布里程碑".to_string());
+        settings.insert("custom_date".to_string(), "2027-03-01".to_string());
+        let settings = Arc::new(settings);
+        let r0 = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4002,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::clone(&settings),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: None,
+        });
+        assert!(r0.trap.is_none(), "holidays_countdown trapped: {:?}", r0.trap);
+        let dump0 = format!("{:?}", r0.tree.expect("holidays tree").root);
+        assert!(dump0.contains("发薪日") || dump0.contains("元旦"));
+
+        for slot in ["next_event", "filter_mode", "filter_mode"] {
+            let r = eval_widget_sandboxed(SandboxEvalRequest {
+                compiled: &compiled,
+                instance_id: 4002,
+                generation: 1,
+                size: WidgetSize::IslandCompact,
+                dev_mode: true,
+                stress_once: None,
+                telemetry: Arc::clone(&tel),
+                settings: Arc::clone(&settings),
+                kv_store: Arc::clone(&kv),
+                net_service: Arc::clone(&net),
+                logs: logs.clone(),
+                action_slot: Some(slot),
+            });
+            assert!(r.trap.is_none(), "holidays_countdown action `{slot}` trapped: {:?}", r.trap);
+        }
+    }
+
+    // 3. quick_translate: clipboard preview permitted (no net.http), toggle_dir, copy_result, safe open_web URI
+    {
+        let kv = Arc::new(WidgetKvStore::in_memory());
+        let logs = HostLogBuffer::new(true);
+        let src = shell_widgets::find_builtin_source("quick_translate").expect("quick_translate");
+        let compiled = compile_widget_source("quick_translate.rn", "quick_translate", src, true, Some(&logs))
+            .expect("compile quick_translate");
+        assert!(
+            shell_widgets::is_clipboard_preview_permitted(&compiled.manifest),
+            "quick_translate must permit clipboard preview without net.http interlock"
+        );
+        let r_copy = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4003,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: Some("copy_result"),
+        });
+        assert!(r_copy.trap.is_none(), "quick_translate copy_result trapped: {:?}", r_copy.trap);
+        let dump_copy = format!("{:?}", r_copy.tree.expect("translate tree").root);
+        assert!(dump_copy.contains("已复制"), "expected copied confirmation: {dump_copy}");
+
+        let r_web = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4003,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: Some("open_web"),
+        });
+        assert!(r_web.trap.is_none(), "quick_translate open_web trapped: {:?}", r_web.trap);
+        assert!(
+            r_web.actions.iter().any(|a| matches!(
+                a,
+                HostAction::OpenAllowedUri(uri) if uri.starts_with("https://translate.google.com/")
+            )),
+            "expected safe https translate deep link, got {:?}",
+            r_web.actions
+        );
+
+        let r_dir = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4003,
+            generation: 1,
+            size: WidgetSize::IslandCompact,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs,
+            action_slot: Some("toggle_dir"),
+        });
+        assert!(r_dir.trap.is_none(), "quick_translate toggle_dir trapped: {:?}", r_dir.trap);
+    }
+
+    // 4. notes_quick: add_quick, toggle_done_cur, next_note on IslandCompact & IslandExpanded
+    {
+        let kv = Arc::new(WidgetKvStore::in_memory());
+        let logs = HostLogBuffer::new(true);
+        let src = shell_widgets::find_builtin_source("notes_quick").expect("notes_quick");
+        let compiled = compile_widget_source("notes_quick.rn", "notes_quick", src, true, Some(&logs))
+            .expect("compile notes_quick");
+        for (sz, slot) in [
+            (WidgetSize::IslandExpanded, "add_quick"),
+            (WidgetSize::IslandCompact, "toggle_done_cur"),
+            (WidgetSize::IslandExpanded, "next_note"),
+        ] {
+            let r = eval_widget_sandboxed(SandboxEvalRequest {
+                compiled: &compiled,
+                instance_id: 4004,
+                generation: 1,
+                size: sz,
+                dev_mode: true,
+                stress_once: None,
+                telemetry: Arc::clone(&tel),
+                settings: Arc::new(BTreeMap::new()),
+                kv_store: Arc::clone(&kv),
+                net_service: Arc::clone(&net),
+                logs: logs.clone(),
+                action_slot: Some(slot),
+            });
+            assert!(r.trap.is_none(), "notes_quick `{slot}` ({sz:?}) trapped: {:?}", r.trap);
+        }
+    }
+
+    // 5. stocks_crypto: spot gold + USD/CNY + watchlist badges in IslandExpanded & compact ticker cycle
+    {
+        let kv = Arc::new(WidgetKvStore::in_memory());
+        let logs = HostLogBuffer::new(true);
+        let src = shell_widgets::find_builtin_source("stocks_crypto").expect("stocks_crypto");
+        let compiled = compile_widget_source("stocks_crypto.rn", "stocks_crypto", src, true, Some(&logs))
+            .expect("compile stocks_crypto");
+        let r0 = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4005,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: None,
+        });
+        assert!(r0.trap.is_none(), "stocks_crypto IslandExpanded trapped: {:?}", r0.trap);
+        let dump0 = format!("{:?}", r0.tree.expect("stocks tree").root);
+        assert!(
+            dump0.contains("XAU/USD") && dump0.contains("USD/CNY"),
+            "expected gold & FX quotes in stocks_crypto IslandExpanded: {dump0}"
+        );
+        for slot in ["cycle_ticker", "toggle_scheme", "cycle_list"] {
+            let r = eval_widget_sandboxed(SandboxEvalRequest {
+                compiled: &compiled,
+                instance_id: 4005,
+                generation: 1,
+                size: WidgetSize::IslandCompact,
+                dev_mode: true,
+                stress_once: None,
+                telemetry: Arc::clone(&tel),
+                settings: Arc::new(BTreeMap::new()),
+                kv_store: Arc::clone(&kv),
+                net_service: Arc::clone(&net),
+                logs: logs.clone(),
+                action_slot: Some(slot),
+            });
+            assert!(r.trap.is_none(), "stocks_crypto `{slot}` trapped: {:?}", r.trap);
         }
     }
 }

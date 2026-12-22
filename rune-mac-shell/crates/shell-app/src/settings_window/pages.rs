@@ -20,8 +20,6 @@ pub(super) mod appmgr_pages;
 pub(super) mod archive_pages;
 #[path = "files_pages.rs"]
 pub(super) mod files_pages;
-#[path = "island_pages.rs"]
-pub(super) mod island_pages;
 #[path = "search_pages.rs"]
 pub(super) mod search_pages;
 
@@ -58,7 +56,6 @@ impl ShellRuntime {
         search_pages::build_search_settings_pages(self, &cfg, &mut pages);
         self.archive_settings(&cfg, &mut pages);
         self.appmgr_settings(&cfg, &mut pages);
-        self.island_settings(&cfg, &mut pages);
         SettingsData {
             locale,
             tiled_sidebar: cfg.preferences.tiled_sidebar,

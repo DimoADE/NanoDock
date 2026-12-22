@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use macos_kit::{Spring1D, Spring2D};
-use rune::Tx;
+use rune::{Key, Tx};
 
 use crate::i18n::UiLocale;
 
@@ -23,6 +23,10 @@ const ISLAND_DETACH_SPRING_DAMPING: f32 = 0.92;
 #[derive(Clone, Debug)]
 pub struct NanoIslandState {
     pub config: NanoIslandConfig,
+    pub v2: NanoIslandV2Config,
+    pub hub: shell_island_core::IslandHubSnapshot,
+    pub keep_expanded: bool,
+    pub oled_shift_dip: (f32, f32),
     pub locale: UiLocale,
     pub dark_mode: bool,
     pub reduce_transparency: bool,
@@ -47,6 +51,7 @@ pub struct NanoIslandState {
     pub canvas_size_dip: (f32, f32),
     pub callbacks: IslandCallbacks,
     last_poll_now: Option<f64>,
+    last_wheel_flip_at: Option<f64>,
     return_to_hidden_after_wake: bool,
 }
 
@@ -66,6 +71,10 @@ impl NanoIslandState {
         };
         Self {
             config,
+            v2: NanoIslandV2Config::default(),
+            hub: shell_island_core::IslandHubSnapshot::default(),
+            keep_expanded: false,
+            oled_shift_dip: (0.0, 0.0),
             locale: UiLocale::ZhCn,
             dark_mode: true,
             reduce_transparency: false,
@@ -90,13 +99,231 @@ impl NanoIslandState {
             canvas_size_dip: (420.0, 240.0),
             callbacks: IslandCallbacks::default(),
             last_poll_now: None,
+            last_wheel_flip_at: None,
             return_to_hidden_after_wake: false,
         }
     }
 
     #[inline]
+    pub fn effective_dark(&self) -> bool {
+        self.config.color_scheme.resolve_dark(self.dark_mode)
+    }
+
+    #[inline]
     pub fn effective_scale(&self) -> f32 {
         self.config.scale_percent.clamp(80, 140) as f32 / 100.0
+    }
+
+    /// Returns the ordered carousel page IDs currently active on NanoIsland (Media, Network,
+    /// enabled v2 modular pages in `v2.page_order`, and mounted plugin cards).
+    /// Always returns at least one page (`ISLAND_PAGE_MEDIA`).
+    pub fn available_page_ids(&self) -> Vec<String> {
+        let mut pages = Vec::with_capacity(8 + self.mounted_cards.len());
+        let v2_any = self.v2.enable_shelf_clip
+            || self.v2.enable_mail
+            || self.v2.enable_daily
+            || self.v2.enable_ai
+            || self.v2.enable_performance
+            || self.v2.enable_devices;
+
+        if v2_any {
+            let order = if self.v2.page_order.is_empty() {
+                shell_island_core::DEFAULT_PAGE_ORDER
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>()
+            } else {
+                self.v2.page_order.clone()
+            };
+            for id in order {
+                let enabled = match id.as_str() {
+                    ISLAND_PAGE_MEDIA => self.config.show_media_lyrics || self.media.is_some(),
+                    ISLAND_PAGE_SHELF_CLIP => self.v2.enable_shelf_clip,
+                    ISLAND_PAGE_MAIL => self.v2.enable_mail,
+                    ISLAND_PAGE_DAILY => self.v2.enable_daily,
+                    ISLAND_PAGE_AI => self.v2.enable_ai,
+                    ISLAND_PAGE_PERFORMANCE => self.v2.enable_performance,
+                    ISLAND_PAGE_DEVICES => self.v2.enable_devices,
+                    ISLAND_PAGE_NETWORK => self.config.show_network_speed,
+                    _ => false,
+                };
+                if enabled && !pages.iter().any(|p| p == &id) {
+                    pages.push(id);
+                }
+            }
+            if self.config.show_network_speed
+                && !pages.iter().any(|p| p == ISLAND_PAGE_NETWORK)
+            {
+                pages.push(ISLAND_PAGE_NETWORK.to_owned());
+            }
+        } else {
+            if self.config.show_media_lyrics || self.media.is_some() {
+                pages.push(ISLAND_PAGE_MEDIA.to_owned());
+            }
+            if self.config.show_network_speed {
+                pages.push(ISLAND_PAGE_NETWORK.to_owned());
+            }
+        }
+
+        for card in &self.mounted_cards {
+            if !card.widget_id.is_empty() && !pages.iter().any(|id| id == &card.widget_id) {
+                pages.push(card.widget_id.clone());
+            }
+        }
+        if pages.is_empty() {
+            pages.push(ISLAND_PAGE_MEDIA.to_owned());
+        }
+        pages
+    }
+
+    /// Toggles the Daozai-style "keep expanded" pin so moving the pointer away keeps the card open.
+    pub fn toggle_keep_expanded(&mut self) {
+        self.keep_expanded = !self.keep_expanded;
+        if self.keep_expanded && self.phase != IslandPhase::Expanded {
+            self.toggle_expand();
+        }
+    }
+
+    /// Replaces the live aggregated v2 snapshot pushed from `shell-app`'s `ModuleHub`.
+    pub fn set_hub_snapshot(&mut self, snapshot: shell_island_core::IslandHubSnapshot) {
+        self.hub = snapshot;
+    }
+
+    /// Dispatches a modular v2 action locally (for instant optimistic tab/pin feedback) and
+    /// forwards it to the host `ModuleHub` via `callbacks.on_hub_action`.
+    pub fn dispatch_hub_action(&mut self, action: shell_island_core::IslandAction) {
+        match &action {
+            shell_island_core::IslandAction::ToggleKeepExpanded => {
+                self.toggle_keep_expanded();
+            }
+            shell_island_core::IslandAction::Shelf(
+                shell_island_core::ShelfAction::SwitchTab(tab),
+            ) => {
+                self.hub.shelf.active_tab = *tab;
+            }
+            shell_island_core::IslandAction::Mail(
+                shell_island_core::MailAction::SetFilter(filter),
+            ) => {
+                self.hub.mail.filter = *filter;
+            }
+            shell_island_core::IslandAction::Daily(
+                shell_island_core::DailyAction::SetSubTab(tab),
+            ) => {
+                self.hub.daily.active_subtab = *tab;
+            }
+            shell_island_core::IslandAction::Ai(shell_island_core::AiAction::SetSubTab(tab)) => {
+                self.hub.ai.active_subtab = *tab;
+            }
+            shell_island_core::IslandAction::Sense(
+                shell_island_core::SenseAction::SetPerfSubTab(tab),
+            ) => {
+                self.hub.perf.active_subtab = *tab;
+            }
+            shell_island_core::IslandAction::Sense(
+                shell_island_core::SenseAction::SetDevicesSubTab(tab),
+            ) => {
+                self.hub.devices.active_subtab = *tab;
+            }
+            shell_island_core::IslandAction::DismissAlert(id) => {
+                if self
+                    .hub
+                    .active_alert
+                    .as_ref()
+                    .is_some_and(|a| a.id == *id)
+                {
+                    self.hub.active_alert = None;
+                }
+            }
+            _ => {}
+        }
+        if let Some(cb) = &self.callbacks.on_hub_action {
+            cb(action);
+        }
+    }
+
+    /// Resolves the active carousel page ID against [`Self::available_page_ids`].
+    pub fn active_page_id(&self) -> String {
+        let pages = self.available_page_ids();
+        if let Some(active) = &self.active_tab_widget_id
+            && pages.iter().any(|id| id == active)
+        {
+            return active.clone();
+        }
+        pages.into_iter().next().unwrap_or_else(|| ISLAND_PAGE_MEDIA.to_owned())
+    }
+
+    /// Returns the 0-based index of the currently active carousel page.
+    pub fn active_page_index(&self) -> usize {
+        let pages = self.available_page_ids();
+        let active = self.active_page_id();
+        pages.iter().position(|id| id == &active).unwrap_or(0)
+    }
+
+    /// Selects a carousel page directly by its 0-based index. Returns `true` when changed.
+    pub fn select_page_by_index(&mut self, index: usize) -> bool {
+        let pages = self.available_page_ids();
+        let Some(target) = pages.get(index) else {
+            return false;
+        };
+        let changed = self.active_tab_widget_id.as_deref() != Some(target.as_str());
+        self.active_tab_widget_id = Some(target.clone());
+        changed
+    }
+
+    /// Steps the active carousel page by `delta` (wrapping cleanly across both ends).
+    pub fn step_page(&mut self, delta: isize) -> bool {
+        let pages = self.available_page_ids();
+        if pages.len() <= 1 || delta == 0 {
+            return false;
+        }
+        let len = pages.len() as isize;
+        let cur = self.active_page_index() as isize;
+        let next = ((cur + delta).rem_euclid(len)) as usize;
+        self.select_page_by_index(next)
+    }
+
+    /// Handles a mouse-wheel / precision-trackpad vertical scroll gesture (`dy`) to step pages
+    /// with a `180 ms` cooldown preventing high-resolution trackpad multi-skips.
+    pub fn handle_wheel_page_flip(&mut self, delta_y: f32, now: f64) -> bool {
+        if !delta_y.is_finite() || delta_y.abs() < 0.1 {
+            return false;
+        }
+        if self
+            .last_wheel_flip_at
+            .is_some_and(|prev| now >= prev && (now - prev) < ISLAND_WHEEL_FLIP_COOLDOWN_SECS)
+        {
+            return false;
+        }
+        let step = if delta_y < 0.0 { 1 } else { -1 };
+        if self.step_page(step) {
+            self.last_wheel_flip_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles keyboard page navigation (`Left`/`Right` arrows, `1..=9` direct jump, `Escape`
+    /// collapse when expanded). Returns `true` if handled.
+    pub fn handle_key_page_nav(&mut self, key: &Key) -> bool {
+        match key {
+            Key::Left => self.step_page(-1),
+            Key::Right => self.step_page(1),
+            Key::Escape if self.phase == IslandPhase::Expanded => {
+                self.collapse();
+                true
+            }
+            Key::Text(txt) if txt.chars().count() == 1 => {
+                if let Some(ch) = txt.chars().next()
+                    && ('1'..='9').contains(&ch)
+                {
+                    let idx = (ch as usize) - ('1' as usize);
+                    return self.select_page_by_index(idx);
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Computes the compact capsule `(width, height)` in DIP, honoring vertical edge rails and
@@ -123,7 +350,17 @@ impl NanoIslandState {
     #[inline]
     pub fn expanded_size_dip(&self) -> (f32, f32) {
         let scale = self.effective_scale();
-        (ISLAND_EXPANDED_W_DIP * scale, ISLAND_EXPANDED_H_DIP * scale)
+        let v2_any = self.v2.enable_shelf_clip
+            || self.v2.enable_mail
+            || self.v2.enable_daily
+            || self.v2.enable_ai
+            || self.v2.enable_performance
+            || self.v2.enable_devices;
+        if v2_any {
+            (436.0 * scale, 224.0 * scale)
+        } else {
+            (ISLAND_EXPANDED_W_DIP * scale, ISLAND_EXPANDED_H_DIP * scale)
+        }
     }
 
     /// Computes the current capsule/card `[x, y, w, h]` inside `(canvas_w, canvas_h)` DIPs.
@@ -145,6 +382,28 @@ impl NanoIslandState {
                 lerp(compact_h, exp_h, t).min(ch),
             )
         };
+
+        if self.config.shape_style.is_edge_notch() {
+            let x = match self.config.dock_mode {
+                IslandDockMode::LeftVertical => 0.0,
+                IslandDockMode::RightVertical => (cw - w).max(0.0),
+                IslandDockMode::TopMenubarFusion
+                | IslandDockMode::TopFloating
+                | IslandDockMode::BottomEdge => match self.config.horizontal_align {
+                    IslandAlign::Center => ((cw - w) * 0.5).max(16.0).min((cw - w).max(0.0)),
+                    IslandAlign::Left => 18.0_f32.min((cw - w).max(0.0)),
+                    IslandAlign::Right => (cw - w - 18.0).max(0.0),
+                },
+            };
+            let y = match self.config.dock_mode {
+                IslandDockMode::TopMenubarFusion | IslandDockMode::TopFloating => 0.0,
+                IslandDockMode::BottomEdge => (ch - h).max(0.0),
+                IslandDockMode::LeftVertical | IslandDockMode::RightVertical => {
+                    ((ch - h) * 0.5).max(0.0)
+                }
+            };
+            return [x, y, w, h];
+        }
 
         let x = match self.config.dock_mode {
             IslandDockMode::LeftVertical => ISLAND_EDGE_INSET_DIP,
@@ -223,10 +482,12 @@ impl NanoIslandState {
     pub fn on_pointer_leave(&mut self) {
         self.pointer_inside = false;
         self.hover_timer_secs = None;
-        if self.phase == IslandPhase::Expanded {
+        if self.phase == IslandPhase::Expanded && !self.keep_expanded {
             self.collapse();
         }
-        self.arm_auto_hide_if_enabled();
+        if !self.keep_expanded {
+            self.arm_auto_hide_if_enabled();
+        }
     }
 
     /// Toggles between [`IslandPhase::Compact`] and [`IslandPhase::Expanded`].

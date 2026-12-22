@@ -2,7 +2,7 @@
 //! contraction, fullscreen/screenshot yield policy, monitor disconnect clamping, HUD deduplication,
 //! and headless `--snap` scenes.
 
-use shell_compositor::RectPx;
+use shell_compositor::{BackdropStyle, RectPx};
 use shell_ui::UiLocale;
 use shell_ui::island::{
     IslandPhase, IslandStyleMode, NanoIslandState, nano_island_view,
@@ -15,7 +15,7 @@ use crate::cli::ShellCliArgs;
 use crate::startup::resolve_launch_config;
 
 use super::config::{
-    is_quns_fullscreen_or_presentation, should_enable_island_backdrop,
+    is_quns_fullscreen_or_presentation, island_backdrop_style, should_enable_island_backdrop,
     should_suppress_island_for_ecology,
 };
 use super::controller::NanoIslandController;
@@ -84,11 +84,25 @@ fn disabled_mode_stays_strictly_zero_overhead_and_ignores_pushes() {
 }
 
 #[test]
-fn backdrop_enabled_only_for_liquid_glass_without_reduce_transparency() {
+fn backdrop_enabled_for_liquid_and_frosted_glass_without_reduce_transparency() {
     assert!(should_enable_island_backdrop(IslandStyleMode::LiquidGlass, false));
     assert!(!should_enable_island_backdrop(IslandStyleMode::LiquidGlass, true));
-    assert!(!should_enable_island_backdrop(IslandStyleMode::ObsidianOled, false));
-    assert!(!should_enable_island_backdrop(IslandStyleMode::ObsidianOled, true));
+    assert!(should_enable_island_backdrop(IslandStyleMode::Frosted, false));
+    assert!(!should_enable_island_backdrop(IslandStyleMode::Frosted, true));
+    assert!(!should_enable_island_backdrop(IslandStyleMode::Classic, false));
+    assert!(!should_enable_island_backdrop(IslandStyleMode::Classic, true));
+    assert_eq!(
+        island_backdrop_style(30, IslandStyleMode::LiquidGlass),
+        BackdropStyle::dock_liquid_glass(30)
+    );
+    assert_eq!(
+        island_backdrop_style(30, IslandStyleMode::Frosted),
+        BackdropStyle::regular_glass()
+    );
+    assert_eq!(
+        island_backdrop_style(30, IslandStyleMode::Classic),
+        BackdropStyle::clear_glass()
+    );
 }
 
 #[test]
@@ -198,8 +212,8 @@ fn detached_slots_clamp_cleanly_when_secondary_monitor_disconnects() {
 }
 
 #[test]
-fn all_fourteen_headless_island_scenes_build_and_resolve_sizes() {
-    assert_eq!(ISLAND_SCENES.len(), 14);
+fn all_twenty_seven_headless_island_scenes_build_and_resolve_sizes() {
+    assert_eq!(ISLAND_SCENES.len(), 27);
     for &(name, apply) in ISLAND_SCENES {
         let mut st = NanoIslandState::default();
         apply(&mut st);
@@ -216,7 +230,9 @@ fn all_fourteen_headless_island_scenes_build_and_resolve_sizes() {
         ]);
         let cfg = resolve_launch_config(&cli);
         let sz = resolve_headless_island_size_dip(true, &cfg);
-        if name.starts_with("expanded-") {
+        if name.starts_with("expanded-")
+            || (name.starts_with("notch-") && !name.starts_with("notch-compact-"))
+        {
             assert_eq!(sz, ISLAND_EXPANDED_SCENE_SIZE_DIP);
             assert_eq!(st.phase, IslandPhase::Expanded);
         } else if name.starts_with("vertical-") {
@@ -225,12 +241,21 @@ fn all_fourteen_headless_island_scenes_build_and_resolve_sizes() {
         } else if name.starts_with("bridge-") {
             assert_eq!(sz, ISLAND_BRIDGE_SCENE_SIZE_DIP);
             assert_eq!(st.phase, IslandPhase::BridgingMerge);
+        } else if name.starts_with("notch-compact-") {
+            assert_eq!(sz, (300.0, 64.0));
+            assert_eq!(st.phase, IslandPhase::Compact);
         } else {
             assert_eq!(sz, ISLAND_COMPACT_SCENE_SIZE_DIP);
             assert_eq!(st.phase, IslandPhase::Compact);
         }
-        if name.ends_with("-obsidian") {
-            assert_eq!(st.config.style_mode, IslandStyleMode::ObsidianOled);
+        if name.starts_with("notch-") {
+            assert!(st.config.shape_style.is_edge_notch());
+        }
+        if name.ends_with("-obsidian") || name.contains("-classic-") {
+            assert_eq!(st.config.style_mode, IslandStyleMode::Classic);
+        }
+        if name.contains("-frosted-") {
+            assert_eq!(st.config.style_mode, IslandStyleMode::Frosted);
         }
         if name.ends_with("-reduce-transparency") {
             assert!(st.reduce_transparency);

@@ -1,0 +1,650 @@
+pub fn manifest() {
+    #{
+        id: "holidays_countdown",
+        name: "节假日与倒数日",
+        description: "内置当年与次年法定节假日倒计时、发薪日与纪念日自定义目标及进度条",
+        category: "clock",
+        icon: "calendar",
+        accent_rgb: [255, 55, 95],
+        sizes: [
+            "small",
+            "medium",
+            "large",
+            "acc_circular",
+            "acc_rect",
+            "acc_inline",
+            "island_compact",
+            "island_expanded",
+            "island_vertical",
+            "island_detached",
+        ],
+        permissions: ["time", "storage.kv"],
+        allow_domains: [],
+        default_refresh_secs: 600,
+    }
+}
+
+fn days_from_civil(y, m, d) {
+    let yr = if m <= 2 { y - 1 } else { y };
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 };
+    let yoe = yr - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn is_leap(y) {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn pad2(n) {
+    if n < 10 { `0${n}` } else { `${n}` }
+}
+
+fn parse_uint(raw, fallback) {
+    let started = false;
+    let acc = 0;
+    for ch in raw.chars() {
+        if ch >= '0' && ch <= '9' {
+            started = true;
+            let d = match ch {
+                '0' => 0, '1' => 1, '2' => 2, '3' => 3, '4' => 4,
+                '5' => 5, '6' => 6, '7' => 7, '8' => 8, _ => 9,
+            };
+            acc = acc * 10 + d;
+        } else if started {
+            break;
+        }
+    }
+    if started { acc } else { fallback }
+}
+
+fn read_kv_int(key, fallback) {
+    match ::host::storage::get_str(key) {
+        Some(v) => parse_uint(v, fallback),
+        None => fallback,
+    }
+}
+
+fn read_filter() {
+    match ::host::storage::get_str("filter") {
+        Some(v) => v,
+        None => "all",
+    }
+}
+
+fn parse_ymd_or_md(raw, now_y, now_days) {
+    let parts = [];
+    let trimmed = raw.trim();
+    for seg in trimmed.split("-") {
+        let s = seg.trim();
+        if s.len() > 0 {
+            parts.push(parse_uint(s, 0));
+        }
+    }
+    if parts.len() == 3 {
+        let y = parts[0];
+        let m = parts[1];
+        let d = parts[2];
+        if y >= 1970 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+            return [y, m, d];
+        }
+    } else if parts.len() == 2 {
+        let m = parts[0];
+        let d = parts[1];
+        if m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+            let cy = now_y;
+            if days_from_civil(cy, m, d) < now_days {
+                cy += 1;
+            }
+            return [cy, m, d];
+        }
+    }
+    let fallback_y = now_y;
+    if days_from_civil(fallback_y, 5, 20) < now_days {
+        fallback_y += 1;
+    }
+    return [fallback_y, 5, 20];
+}
+
+fn lunar_spring(y) {
+    if y == 2025 { [1, 29] }
+    else if y == 2026 { [2, 17] }
+    else if y == 2027 { [2, 6] }
+    else if y == 2028 { [1, 26] }
+    else if y == 2029 { [2, 13] }
+    else if y == 2030 { [2, 3] }
+    else { [2, 1] }
+}
+
+fn lunar_dragon(y) {
+    if y == 2025 { [5, 31] }
+    else if y == 2026 { [6, 19] }
+    else if y == 2027 { [6, 9] }
+    else if y == 2028 { [5, 28] }
+    else if y == 2029 { [6, 16] }
+    else if y == 2030 { [6, 5] }
+    else { [6, 10] }
+}
+
+fn lunar_mid_autumn(y) {
+    if y == 2025 { [10, 6] }
+    else if y == 2026 { [9, 25] }
+    else if y == 2027 { [9, 15] }
+    else if y == 2028 { [10, 3] }
+    else if y == 2029 { [9, 22] }
+    else if y == 2030 { [9, 12] }
+    else { [9, 20] }
+}
+
+fn push_event(list, title, kind, tag, role, icon, y, m, d, now_days, cycle_days) {
+    let target = days_from_civil(y, m, d);
+    let left = target - now_days;
+    if left < 0 || left > 400 {
+        return;
+    }
+    let clamped = if left > cycle_days { cycle_days } else { left };
+    let raw_p = 1.0 - (clamped as f64) / (cycle_days as f64);
+    let prog = if raw_p < 0.06 { 0.06 } else if raw_p > 1.0 { 1.0 } else { raw_p };
+    list.push(#{
+        title: title,
+        kind: kind,
+        tag: tag,
+        role: role,
+        icon: icon,
+        date_str: `${y}-${pad2(m)}-${pad2(d)}`,
+        short_date: `${pad2(m)}/${pad2(d)}`,
+        days_left: left,
+        progress: prog,
+    });
+}
+
+fn add_statutory_year(list, y, now_days) {
+    let h_tag = ::host::i18n::tr("法定假日", "法定假日", "Holiday");
+    let qm_day = if is_leap(y) { 4 } else { 5 };
+    push_event(list, ::host::i18n::tr("元旦", "元旦", "New Year"), "holiday", h_tag, "critical", "sparkles", y, 1, 1, now_days, 180);
+    let sp = lunar_spring(y);
+    push_event(list, ::host::i18n::tr("春节", "春節", "Spring Fest"), "holiday", h_tag, "critical", "flame", y, sp[0], sp[1], now_days, 180);
+    push_event(list, ::host::i18n::tr("清明节", "清明節", "Qingming"), "holiday", h_tag, "positive", "calendar", y, 4, qm_day, now_days, 120);
+    push_event(list, ::host::i18n::tr("劳动节", "勞動節", "Labor Day"), "holiday", h_tag, "warning", "calendar", y, 5, 1, now_days, 120);
+    let dr = lunar_dragon(y);
+    push_event(list, ::host::i18n::tr("端午节", "端午節", "Dragon Boat"), "holiday", h_tag, "positive", "calendar", y, dr[0], dr[1], now_days, 120);
+    let ma = lunar_mid_autumn(y);
+    push_event(list, ::host::i18n::tr("中秋节", "中秋節", "Mid-Autumn"), "holiday", h_tag, "warning", "moon.stars", y, ma[0], ma[1], now_days, 120);
+    push_event(list, ::host::i18n::tr("国庆节", "國慶節", "National Day"), "holiday", h_tag, "critical", "sparkles", y, 10, 1, now_days, 150);
+}
+
+fn sort_events_by_days(list) {
+    let rem = list;
+    let out = [];
+    while rem.len() > 0 {
+        let best = 0;
+        let best_days = rem[0].days_left;
+        let i = 1;
+        while i < rem.len() {
+            if rem[i].days_left < best_days {
+                best_days = rem[i].days_left;
+                best = i;
+            }
+            i += 1;
+        }
+        out.push(rem[best]);
+        let next_rem = [];
+        let j = 0;
+        while j < rem.len() {
+            if j != best {
+                next_rem.push(rem[j]);
+            }
+            j += 1;
+        }
+        rem = next_rem;
+    }
+    out
+}
+
+fn build_events(now, filter_mode) {
+    let now_days = days_from_civil(now.year, now.month, now.day);
+    let all = [];
+
+    if filter_mode != "custom" {
+        add_statutory_year(all, now.year, now_days);
+        add_statutory_year(all, now.year + 1, now_days);
+    }
+
+    if filter_mode != "holiday" {
+        let payday = ::host::config::get_int("payday_day", 15);
+        if payday < 1 { payday = 1; }
+        if payday > 28 { payday = 28; }
+        let py = now.year;
+        let pm = now.month;
+        if now.day > payday {
+            pm += 1;
+            if pm > 12 {
+                pm = 1;
+                py += 1;
+            }
+        }
+        push_event(
+            all,
+            ::host::i18n::tr("发薪日", "發薪日", "Payday"),
+            "custom",
+            ::host::i18n::tr("每月发薪", "每月發薪", "Monthly"),
+            "positive",
+            "bolt.fill",
+            py,
+            pm,
+            payday,
+            now_days,
+            30,
+        );
+
+        let custom_title = ::host::config::get("custom_title", "");
+        let custom_date = ::host::config::get("custom_date", "");
+        let c_lbl = if custom_title.len() > 0 {
+            custom_title
+        } else {
+            ::host::i18n::tr("重要纪念日", "重要紀念日", "Anniversary")
+        };
+        let ymd = parse_ymd_or_md(custom_date, now.year, now_days);
+        push_event(
+            all,
+            c_lbl,
+            "custom",
+            ::host::i18n::tr("纪念日", "紀念日", "Milestone"),
+            "accent",
+            "pin",
+            ymd[0],
+            ymd[1],
+            ymd[2],
+            now_days,
+            180,
+        );
+
+        let extra_raw = ::host::config::get("custom_events", "");
+        if extra_raw.len() > 0 {
+            let added = 0;
+            for line in extra_raw.split("\n") {
+                let clean = line.trim();
+                let segs = [];
+                for part in clean.split("|") {
+                    segs.push(part.trim());
+                }
+                if segs.len() >= 2 {
+                    let t = segs[0];
+                    let ds = segs[1];
+                    if t.len() > 0 && ds.len() > 0 {
+                        let eymd = parse_ymd_or_md(ds, now.year, now_days);
+                        push_event(
+                            all,
+                            `${t}`,
+                            "custom",
+                            ::host::i18n::tr("自定义", "自訂", "Custom"),
+                            "accent",
+                            "pin",
+                            eymd[0],
+                            eymd[1],
+                            eymd[2],
+                            now_days,
+                            180,
+                        );
+                        added += 1;
+                    }
+                }
+                if added >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if all.len() == 0 {
+        push_event(
+            all,
+            ::host::i18n::tr("元旦", "元旦", "New Year"),
+            "holiday",
+            ::host::i18n::tr("法定假日", "法定假日", "Holiday"),
+            "critical",
+            "sparkles",
+            now.year + 1,
+            1,
+            1,
+            now_days,
+            180,
+        );
+    }
+
+    sort_events_by_days(all)
+}
+
+fn days_short(days, locale) {
+    if days == 0 {
+        ::host::i18n::tr("今天", "今天", "Today")
+    } else if locale == "en-US" {
+        `${days}d`
+    } else {
+        `${days}天`
+    }
+}
+
+fn days_unit(locale) {
+    if locale == "en-US" { "days" } else { "天" }
+}
+
+pub fn on_action(_ctx, slot_id) {
+    if slot_id == "next_event" {
+        let cur = read_kv_int("pin_idx", 0);
+        let next = (cur + 1) % 1000;
+        ::host::storage::set_str("pin_idx", `${next}`);
+    } else if slot_id == "filter_mode" {
+        let f = read_filter();
+        let next_f = if f == "all" {
+            "holiday"
+        } else if f == "holiday" {
+            "custom"
+        } else {
+            "all"
+        };
+        ::host::storage::set_str("filter", next_f);
+        ::host::storage::set_str("pin_idx", "0");
+    }
+}
+
+fn mini_event_row(key, ev, locale) {
+    ui::row(key, 5.0, 0.0, "center", [
+        ui::icon(`${key}_i`, ev.icon, 12.0, ev.role),
+        ui::text(`${key}_n`, ev.title, "caption", 11.5, #{ role: "primary", bold: true, max_lines: 1 }),
+        ui::spacer(`${key}_sp`, 4.0),
+        ui::text(`${key}_dt`, ev.short_date, "micro", 11.0, #{ role: "tertiary", tabular: true }),
+        ui::badge(`${key}_d`, days_short(ev.days_left, locale), None, ev.role),
+    ])
+}
+
+pub fn render(ctx) {
+    let now = ::host::time::now();
+    let filter_mode = read_filter();
+    let events = build_events(now, filter_mode);
+    let total = events.len();
+    let pin_idx = if total > 0 { read_kv_int("pin_idx", 0) % total } else { 0 };
+    let hero = events[pin_idx];
+    let left_short = days_short(hero.days_left, ctx.locale);
+    let unit_lbl = days_unit(ctx.locale);
+    let hero_days_num = if hero.days_left == 0 {
+        ::host::i18n::tr("今日", "今日", "0")
+    } else {
+        `${hero.days_left}`
+    };
+    let filter_lbl = if filter_mode == "holiday" {
+        ::host::i18n::tr("节假日", "節假日", "Holidays")
+    } else if filter_mode == "custom" {
+        ::host::i18n::tr("自定义", "自訂", "Personal")
+    } else {
+        ::host::i18n::tr("全部", "全部", "All")
+    };
+    let title = ::host::i18n::tr("倒数日", "倒數日", "Countdown");
+    let remain_prefix = if hero.days_left == 0 {
+        ::host::i18n::tr("就是今天", "就是今天", "Today")
+    } else {
+        ::host::i18n::tr("距离还有", "距離還有", "In")
+    };
+
+    if ctx.size == "island_compact" {
+        let compact_txt = if hero.days_left == 0 {
+            `${hero.title} · ${left_short}`
+        } else if ctx.locale == "en-US" {
+            `${hero.title} · ${left_short}`
+        } else {
+            `${hero.title} ${::host::i18n::tr("还有", "還有", "")} ${left_short}`
+        };
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.86,
+            ui::row("ic", 6.0, 6.0, "center", [
+                ui::icon("ico", hero.icon, 14.0, hero.role),
+                ui::text("t", compact_txt, "caption", 11.5, #{ role: "primary", bold: true, tabular: true, max_lines: 1 }),
+                ui::spacer("sp", 4.0),
+                ui::button("nxt", "", "next_event", hero.role, #{ symbol: "arrow.clockwise", min_w: 24.0, min_h: 24.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_vertical" {
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.84,
+            ui::col("iv", 5.0, 6.0, "center", [
+                ui::icon("ico", hero.icon, 14.0, hero.role),
+                ui::ring("rg", hero.progress, 26.0, hero.role, #{ stroke: 3.0 }),
+                ui::text("num", left_short, "micro", 11.0, #{ role: hero.role, bold: true, tabular: true }),
+                ui::text("dt", hero.short_date, "micro", 11.0, #{ role: "secondary", tabular: true }),
+                ui::spacer("sp", 2.0),
+                ui::button("nxt", "", "next_event", hero.role, #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 26.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_detached" {
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.86,
+            ui::row("id", 8.0, 10.0, "center", [
+                ui::ring("rg", hero.progress, 46.0, hero.role, #{ stroke: 4.5, center_label: left_short }),
+                ui::col("info", 3.0, 0.0, "start", [
+                    ui::row("hdr", 4.0, 0.0, "center", [
+                        ui::icon("ico", hero.icon, 12.0, hero.role),
+                        ui::text("n", hero.title, "caption", 12.0, #{ role: "primary", bold: true, max_lines: 1 }),
+                    ]),
+                    ui::text("dt", `${hero.date_str} · ${hero.tag}`, "micro", 11.0, #{ role: "secondary", tabular: true, max_lines: 1 }),
+                    ui::gauge("g", hero.progress, 4.0, hero.role),
+                ]),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_expanded" {
+        let right_rows = [];
+        let max_side = if total < 4 { total } else { 4 };
+        let k = 1;
+        while k < max_side {
+            let idx = (pin_idx + k) % total;
+            right_rows.push(mini_event_row(`ev_${k}`, events[idx], ctx.locale));
+            k += 1;
+        }
+        if right_rows.len() == 0 {
+            right_rows.push(ui::text("only", hero.date_str, "caption", 11.5, #{ role: "secondary", tabular: true }));
+        }
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.90,
+            ui::col("ie", 7.0, 14.0, "stretch", [
+                ui::row("hdr", 6.0, 0.0, "center", [
+                    ui::icon("ico", "calendar", 14.5, hero.role),
+                    ui::text("ttl", `${hero.title} · ${hero.date_str}`, "headline", 13.5, #{ role: "primary", bold: true, tabular: true, max_lines: 1 }),
+                    ui::spacer("sp", 4.0),
+                    ui::button("flt", filter_lbl, "filter_mode", "secondary", #{ symbol: "sparkles", min_h: 24.0 }),
+                    ui::button("nxt", "", "next_event", hero.role, #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 24.0 }),
+                ]),
+                ui::row("body", 10.0, 0.0, "center", [
+                    ui::section(
+                        "hero_sec",
+                        8.0,
+                        8.0,
+                        "platter",
+                        ui::col("hc", 3.0, 0.0, "start", [
+                            ui::badge("tag", hero.tag, Some(hero.icon), hero.role),
+                            ui::row("num_r", 3.0, 0.0, "end", [
+                                ui::text("num", hero_days_num, "display", 28.0, #{ role: hero.role, bold: true, tabular: true }),
+                                ui::text("u", unit_lbl, "caption", 12.0, #{ role: "secondary", bold: true }),
+                            ]),
+                            ui::gauge("hg", hero.progress, 4.5, hero.role),
+                        ]),
+                    ),
+                    ui::col("side", 5.0, 0.0, "stretch", right_rows),
+                ]),
+            ]),
+        );
+    }
+
+    if ctx.size == "acc_circular" {
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.78,
+            ui::col("ac", 0.0, 4.0, "center", [
+                ui::spacer("sp_t", 0.0),
+                ui::ring("cr", hero.progress, 62.0, hero.role, #{ stroke: 5.5, center_label: left_short, center_icon: "calendar" }),
+                ui::spacer("sp_b", 0.0),
+            ]),
+        );
+    }
+
+    if ctx.size == "acc_inline" {
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.76,
+            ui::row("il", 6.0, 4.0, "center", [
+                ui::spacer("sl", 6.0),
+                ui::icon("ico", hero.icon, 13.5, hero.role),
+                ui::text("t", `${hero.title} · ${left_short} (${hero.short_date})`, "caption", 12.0, #{ role: "primary", bold: true, tabular: true }),
+                ui::spacer("sr", 6.0),
+            ]),
+        );
+    }
+
+    if ctx.size == "acc_rect" {
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.80,
+            ui::col("ar", 3.0, 8.0, "stretch", [
+                ui::spacer("sp_t", 0.0),
+                ui::row("top", 4.0, 0.0, "center", [
+                    ui::icon("ico", hero.icon, 12.5, hero.role),
+                    ui::text("n", hero.title, "caption", 11.5, #{ role: "primary", bold: true, max_lines: 1 }),
+                    ui::spacer("sp", 4.0),
+                    ui::text("d", left_short, "caption", 12.0, #{ role: hero.role, bold: true, tabular: true }),
+                ]),
+                ui::text("dt", `${hero.date_str} · ${hero.tag}`, "micro", 11.0, #{ role: "secondary", tabular: true }),
+                ui::gauge("g", hero.progress, 4.5, hero.role),
+                ui::spacer("sp_b", 0.0),
+            ]),
+        );
+    }
+
+    if ctx.size == "small" {
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.84,
+            ui::col("sm", 5.0, 14.0, "stretch", [
+                ui::row("hdr", 5.0, 0.0, "center", [
+                    ui::icon("ico", hero.icon, 14.0, hero.role),
+                    ui::text("ttl", hero.title, "headline", 13.5, #{ role: "primary", bold: true, max_lines: 1 }),
+                    ui::spacer("sp", 2.0),
+                    ui::button("nxt", "", "next_event", hero.role, #{ symbol: "arrow.clockwise", min_w: 24.0, min_h: 24.0 }),
+                ]),
+                ui::text("sub", `${remain_prefix} · ${hero.date_str}`, "micro", 11.0, #{ role: "secondary", tabular: true }),
+                ui::spacer("sp_m", 0.0),
+                ui::row("big", 4.0, 0.0, "end", [
+                    ui::text("num", hero_days_num, "display", 36.0, #{ role: hero.role, bold: true, tabular: true }),
+                    ui::text("u", unit_lbl, "headline", 14.0, #{ role: "secondary", bold: true }),
+                ]),
+                ui::gauge("g", hero.progress, 5.5, hero.role),
+            ]),
+        );
+    }
+
+    if ctx.size == "large" {
+        let rows = [
+            ui::row("hdr", 6.0, 0.0, "center", [
+                ui::icon("ico", "calendar", 16.0, hero.role),
+                ui::text("ttl", title, "headline", 14.5, #{ role: "primary", bold: true }),
+                ui::spacer("sp", 6.0),
+                ui::button("flt", filter_lbl, "filter_mode", "secondary", #{ symbol: "sparkles", min_h: 26.0 }),
+                ui::button("nxt", "", "next_event", hero.role, #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 26.0 }),
+            ]),
+            ui::section(
+                "hero_sec",
+                10.0,
+                10.0,
+                "platter",
+                ui::col("hc", 5.0, 0.0, "stretch", [
+                    ui::row("htop", 6.0, 0.0, "center", [
+                        ui::icon("hi", hero.icon, 15.0, hero.role),
+                        ui::text("hn", hero.title, "headline", 14.5, #{ role: "primary", bold: true }),
+                        ui::spacer("hsp", 4.0),
+                        ui::badge("htg", hero.tag, None, hero.role),
+                    ]),
+                    ui::row("hmid", 6.0, 0.0, "end", [
+                        ui::text("hnum", hero_days_num, "display", 32.0, #{ role: hero.role, bold: true, tabular: true }),
+                        ui::text("hu", unit_lbl, "headline", 14.0, #{ role: "secondary", bold: true }),
+                        ui::spacer("hs2", 4.0),
+                        ui::text("hdt", hero.date_str, "caption", 12.0, #{ role: "secondary", tabular: true }),
+                    ]),
+                    ui::gauge("hg", hero.progress, 5.5, hero.role),
+                ]),
+            ),
+            ui::divider("div"),
+        ];
+        let lim = if total < 6 { total } else { 6 };
+        let k = 1;
+        while k < lim {
+            let idx = (pin_idx + k) % total;
+            rows.push(mini_event_row(`lg_${k}`, events[idx], ctx.locale));
+            k += 1;
+        }
+        rows.push(ui::spacer("sp_b", 0.0));
+        return ui::tree(
+            ui::glass_bg(),
+            600,
+            0.88,
+            ui::col("lg", 7.0, 14.0, "stretch", rows),
+        );
+    }
+
+    let side_rows = [];
+    let lim = if total < 4 { total } else { 4 };
+    let k = 1;
+    while k < lim {
+        let idx = (pin_idx + k) % total;
+        side_rows.push(mini_event_row(`m_${k}`, events[idx], ctx.locale));
+        k += 1;
+    }
+
+    ui::tree(
+        ui::glass_bg(),
+        600,
+        0.86,
+        ui::col("med", 7.0, 14.0, "stretch", [
+            ui::row("hdr", 6.0, 0.0, "center", [
+                ui::icon("ico", "calendar", 15.0, hero.role),
+                ui::text("ttl", `${hero.title} · ${hero.date_str}`, "headline", 13.5, #{ role: "primary", bold: true, tabular: true, max_lines: 1 }),
+                ui::spacer("sp", 4.0),
+                ui::button("flt", filter_lbl, "filter_mode", "secondary", #{ symbol: "sparkles", min_h: 24.0 }),
+                ui::button("nxt", "", "next_event", hero.role, #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 24.0 }),
+            ]),
+            ui::row("body", 12.0, 0.0, "center", [
+                ui::section(
+                    "hero_sec",
+                    8.0,
+                    9.0,
+                    "platter",
+                    ui::col("hc", 3.0, 0.0, "start", [
+                        ui::badge("tag", hero.tag, Some(hero.icon), hero.role),
+                        ui::row("nr", 3.0, 0.0, "end", [
+                            ui::text("num", hero_days_num, "display", 28.0, #{ role: hero.role, bold: true, tabular: true }),
+                            ui::text("u", unit_lbl, "caption", 12.0, #{ role: "secondary", bold: true }),
+                        ]),
+                        ui::gauge("g", hero.progress, 4.5, hero.role),
+                    ]),
+                ),
+                ui::col("side", 6.0, 0.0, "stretch", side_rows),
+            ]),
+        ]),
+    )
+}

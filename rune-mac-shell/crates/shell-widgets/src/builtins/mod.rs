@@ -1,4 +1,4 @@
-//! Eleven built-in Apple HIG widget scripts matching `macos_hig_rune.html`.
+//! Fourteen built-in Apple HIG & NanoIsland widget scripts.
 
 use shell_widget_ir::WidgetSize;
 
@@ -11,7 +11,7 @@ pub struct BuiltinWidgetSpec {
     pub source: &'static str,
 }
 
-/// Complete catalog of 11 built-in widget scripts.
+/// Complete catalog of 14 built-in widget scripts.
 pub const BUILTIN_WIDGETS: &[BuiltinWidgetSpec] = &[
     BuiltinWidgetSpec {
         id: "clock_calendar",
@@ -78,6 +78,24 @@ pub const BUILTIN_WIDGETS: &[BuiltinWidgetSpec] = &[
         filename: "notes_quick.rn",
         default_size: WidgetSize::Medium,
         source: include_str!("notes_quick.rn"),
+    },
+    BuiltinWidgetSpec {
+        id: "world_clock",
+        filename: "world_clock.rn",
+        default_size: WidgetSize::Medium,
+        source: include_str!("world_clock.rn"),
+    },
+    BuiltinWidgetSpec {
+        id: "holidays_countdown",
+        filename: "holidays_countdown.rn",
+        default_size: WidgetSize::Medium,
+        source: include_str!("holidays_countdown.rn"),
+    },
+    BuiltinWidgetSpec {
+        id: "quick_translate",
+        filename: "quick_translate.rn",
+        default_size: WidgetSize::Medium,
+        source: include_str!("quick_translate.rn"),
     },
 ];
 

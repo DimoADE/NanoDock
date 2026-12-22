@@ -13,8 +13,8 @@ use shell_compositor::island_surface::{
 use shell_compositor::{BackdropRegion, DockSurfaceEvent, RectPx};
 use shell_ui::UiLocale;
 use shell_ui::island::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandMediaActivity, IslandPhase,
-    IslandStyleMode, IslandSystemHudActivity, NanoIslandState,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandColorScheme, IslandMediaActivity,
+    IslandPhase, IslandStyleMode, IslandSystemHudActivity, NanoIslandState,
 };
 use shell_win32::{DisplayDescriptor, NanoIslandPreferences, get_cursor_pos_px, log_warn};
 
@@ -160,10 +160,12 @@ impl NanoIslandController {
 
     #[inline]
     pub(super) fn current_appearance(&self) -> DetachedAppearance {
+        let dark_mode =
+            IslandColorScheme::from_pref(self.prefs.color_scheme).resolve_dark(self.dark_mode);
         DetachedAppearance {
             style_mode: IslandStyleMode::from_pref(self.prefs.style_mode),
             locale: self.locale,
-            dark_mode: self.dark_mode,
+            dark_mode,
             reduce_transparency: self.reduce_transparency,
             reduce_motion: self.reduce_motion,
             blur_percent: self.blur_percent,
@@ -764,6 +766,7 @@ impl NanoIslandController {
             island_edge: edge,
             align,
             scale_factor: dpi_scale,
+            flush_to_edge: self.prefs.shape_style == 1,
         });
         (rect, safe_width_dip)
     }

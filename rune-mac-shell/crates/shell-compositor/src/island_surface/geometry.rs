@@ -68,6 +68,8 @@ pub struct IslandPlacementInput {
     pub align: IslandHorizontalAlign,
     /// Effective per-monitor DPI scale factor (`dpi / 96.0`, sanitized to `>= 0.5`).
     pub scale_factor: f32,
+    /// When `true` (Edge Notch mode), dock flush to the monitor edge with `0 px` outer gap.
+    pub flush_to_edge: bool,
 }
 
 #[inline]
@@ -114,6 +116,7 @@ pub fn compute_island_window_rect_px(input: &IslandPlacementInput) -> RectPx {
     let w = input.surface_size_px.0.max(1).min(mon.width());
     let h = input.surface_size_px.1.max(1).min(mon.height());
     let margin_px = (ISLAND_EDGE_MARGIN_DIP * scale).round() as i32;
+    let edge_margin_px = if input.flush_to_edge { 0 } else { margin_px };
     let dock_clear_px = (ISLAND_DOCK_CLEARANCE_DIP * scale).round() as i32;
     let menubar_h = input.menubar_height_px.max(0);
 
@@ -141,18 +144,22 @@ pub fn compute_island_window_rect_px(input: &IslandPlacementInput) -> RectPx {
             (x, y)
         }
         IslandDockEdge::TopFloating => {
-            let gap_dip = if menubar_h > 0 {
-                ISLAND_FLOATING_TOP_GAP_DIP
-            } else {
-                ISLAND_FLOATING_TOP_GAP_NO_MENUBAR_DIP
-            };
-            let gap_px = (gap_dip * scale).round() as i32;
             let x = aligned_x(input.align, mon.left, mon.right, w, margin_px);
-            let y = clamp_origin(mon.top + menubar_h + gap_px, h, mon.top, mon.bottom);
+            let raw_y = if input.flush_to_edge {
+                mon.top
+            } else {
+                let gap_dip = if menubar_h > 0 {
+                    ISLAND_FLOATING_TOP_GAP_DIP
+                } else {
+                    ISLAND_FLOATING_TOP_GAP_NO_MENUBAR_DIP
+                };
+                mon.top + menubar_h + (gap_dip * scale).round() as i32
+            };
+            let y = clamp_origin(raw_y, h, mon.top, mon.bottom);
             (x, y)
         }
         IslandDockEdge::LeftVertical => {
-            let mut x = mon.left + margin_px;
+            let mut x = mon.left + edge_margin_px;
             if input.dock_edge == Some(IslandDockEdge::LeftVertical)
                 && let Some(dock) = input.dock_rect_px
                 && !dock.is_empty()
@@ -167,7 +174,7 @@ pub fn compute_island_window_rect_px(input: &IslandPlacementInput) -> RectPx {
             (x, y)
         }
         IslandDockEdge::RightVertical => {
-            let mut x = mon.right - margin_px - w;
+            let mut x = mon.right - edge_margin_px - w;
             if input.dock_edge == Some(IslandDockEdge::RightVertical)
                 && let Some(dock) = input.dock_rect_px
                 && !dock.is_empty()
@@ -183,7 +190,7 @@ pub fn compute_island_window_rect_px(input: &IslandPlacementInput) -> RectPx {
         }
         IslandDockEdge::BottomEdge => {
             let x = aligned_x(input.align, mon.left, mon.right, w, margin_px);
-            let mut y = mon.bottom - margin_px - h;
+            let mut y = mon.bottom - edge_margin_px - h;
             if input.dock_edge == Some(IslandDockEdge::BottomEdge)
                 && let Some(dock) = input.dock_rect_px
                 && !dock.is_empty()
@@ -372,4 +379,37 @@ pub fn snap_point_to_edge(
         | IslandDockEdge::TopMenubarFusion => IslandHorizontalAlign::Center,
     };
     Some((edge, align))
+}
+
+/// Applies an OLED anti-burn-in pixel shift `(shift_x_px, shift_y_px)` to `rect` while clamping
+/// the resulting rectangle strictly inside `monitor_bounds` so it never crosses monitor edges.
+///
+/// Uses `i64` intermediate arithmetic to guarantee overflow safety for arbitrary shift magnitudes.
+/// Returns `rect` unchanged if either `rect` or `monitor_bounds` is empty.
+pub fn apply_oled_shift_px(
+    rect: RectPx,
+    shift_x_px: i32,
+    shift_y_px: i32,
+    monitor_bounds: RectPx,
+) -> RectPx {
+    if rect.is_empty() || monitor_bounds.is_empty() {
+        return rect;
+    }
+
+    let mon_w = i64::from(monitor_bounds.right) - i64::from(monitor_bounds.left);
+    let mon_h = i64::from(monitor_bounds.bottom) - i64::from(monitor_bounds.top);
+    let w = (i64::from(rect.right) - i64::from(rect.left)).min(mon_w);
+    let h = (i64::from(rect.bottom) - i64::from(rect.top)).min(mon_h);
+
+    let min_x = i64::from(monitor_bounds.left);
+    let max_x = i64::from(monitor_bounds.right) - w;
+    let min_y = i64::from(monitor_bounds.top);
+    let max_y = i64::from(monitor_bounds.bottom) - h;
+
+    let shifted_x = i64::from(rect.left) + i64::from(shift_x_px);
+    let shifted_y = i64::from(rect.top) + i64::from(shift_y_px);
+
+    let x = shifted_x.clamp(min_x, max_x) as i32;
+    let y = shifted_y.clamp(min_y, max_y) as i32;
+    RectPx::new(x, y, (i64::from(x) + w) as i32, (i64::from(y) + h) as i32)
 }

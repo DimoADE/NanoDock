@@ -172,7 +172,11 @@ pub(crate) fn pyramid_request_for_liquid_bridge(
         return None;
     }
     let scale = scale.max(0.5);
-    let bleed = 4.0 * scale;
+    let bleed = if spec.notch_edge != 0 {
+        spec.bleed_pt() * scale
+    } else {
+        4.0 * scale
+    };
     let expanded = [
         rect[0] - bleed,
         rect[1] - bleed,

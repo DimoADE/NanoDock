@@ -530,6 +530,8 @@ pub enum Label {
     IslandSectionPlugins, IslandMountedDeskHub, IslandMountedPomodoro, IslandMountedWeather, IslandMountedSystemPulse,
     IslandResetDetached, IslandOpenWorkshop,
     ShortcutToggleIsland,
+    IslandShapeStyle, IslandShapeCapsule, IslandShapeEdgeNotch,
+    IslandStyleFrosted, IslandColorScheme, IslandColorSystem, IslandColorLight, IslandColorDark,
 }
 
 #[path = "settings_translations.rs"]

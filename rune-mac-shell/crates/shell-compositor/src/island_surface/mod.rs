@@ -12,16 +12,21 @@
 //!   canvas calculation, and four-edge magnetic snapping.
 
 mod controller;
+mod file_drop;
 mod geometry;
 
 #[cfg(test)]
 mod tests;
 
 pub use controller::{IslandSurfaceController, configure_island_overlay_window};
+pub use file_drop::{
+    drop_event_paths_as_strings, extract_hdrop_paths, extract_hdrop_paths_from_wparam,
+};
 pub use geometry::{
     ISLAND_AUTO_HIDE_PROBE_LENGTH_DIP, ISLAND_AUTO_HIDE_PROBE_THICKNESS_DIP,
     ISLAND_DOCK_CLEARANCE_DIP, ISLAND_EDGE_MARGIN_DIP, ISLAND_FLOATING_TOP_GAP_DIP,
     ISLAND_FLOATING_TOP_GAP_NO_MENUBAR_DIP, IslandDockEdge, IslandHorizontalAlign,
-    IslandPlacementInput, compute_auto_hide_probe_rect_px, compute_bridge_canvas_rect_px,
-    compute_island_window_rect_px, rect_edge_gap_dip, snap_point_to_edge,
+    IslandPlacementInput, apply_oled_shift_px, compute_auto_hide_probe_rect_px,
+    compute_bridge_canvas_rect_px, compute_island_window_rect_px, rect_edge_gap_dip,
+    snap_point_to_edge,
 };

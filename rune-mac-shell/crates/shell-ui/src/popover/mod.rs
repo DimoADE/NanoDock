@@ -21,6 +21,8 @@ mod folder_stack;
 mod stack_editor;
 mod stack_editor_carousel;
 mod widget_gallery;
+pub mod gallery_island;
+mod gallery_island_controls;
 pub mod gallery_window;
 mod gallery_window_nav;
 pub mod gallery_workshop;

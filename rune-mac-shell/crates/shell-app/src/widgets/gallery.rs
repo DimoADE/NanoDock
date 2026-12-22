@@ -9,10 +9,14 @@ use super::{
 };
 use crate::state::ShellRuntime;
 use shell_ui::{
-    popover::gallery_window::{Draft, Gallery, Item},
+    popover::{
+        gallery_island::{GalleryIslandAction, GalleryIslandSettings, GalleryIslandState},
+        gallery_window::{Draft, Gallery, Item},
+    },
     widget_renderer::{CardRectDip, resolve_non_overlapping_position},
 };
 use shell_widgets::{WidgetCommand, WidgetMountSpec};
+use shell_win32::NanoIslandPreferences;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -67,6 +71,36 @@ impl DesktopWidgetsController {
         crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
     }
 
+    /// Opens the Widget Gallery directly on the NanoIsland WYSIWYG configuration studio tab.
+    pub fn open_gallery_island(&self, rt: &Arc<ShellRuntime>) {
+        let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
+            return;
+        };
+        if handle.is_visible() {
+            let (tiled_sidebar, island_settings) = {
+                let store = rt
+                    .settings_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let prefs = &store.settings().preferences;
+                (
+                    prefs.tiled_sidebar,
+                    island_prefs_to_gallery_settings(&prefs.island),
+                )
+            };
+            handle.update(move |s, _| {
+                s.tiled_sidebar = tiled_sidebar;
+                s.island_studio.settings = island_settings;
+                s.select_island();
+            });
+        } else {
+            let mut snapshot = self.gallery_snapshot(rt, false);
+            snapshot.select_island();
+            handle.update(move |s, _| *s = snapshot);
+        }
+        crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
+    }
+
     pub fn gallery_snapshot(&self, rt: &Arc<ShellRuntime>, nc: bool) -> Gallery {
         let locale = rt.locale();
         let target = self.monitor_target_for_id(Some(self.last_active_widget_monitor_id));
@@ -94,6 +128,7 @@ impl DesktopWidgetsController {
             frosted,
             notifications: nc,
             templates: self.collect_templates(locale),
+            island_studio: self.build_island_studio_state(rt),
             workshop: self.build_workshop_state(rt),
             ..Default::default()
         };
@@ -371,6 +406,152 @@ impl DesktopWidgetsController {
                 tx.wake_after(std::time::Duration::ZERO);
             });
         }
+    }
+    fn build_island_studio_state(&self, rt: &Arc<ShellRuntime>) -> GalleryIslandState {
+        let settings = island_prefs_to_gallery_settings(&rt.island_preferences());
+        let weak = Arc::downgrade(rt);
+        let save_tx = if rt.is_headless {
+            None
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel::<GalleryIslandSettings>();
+            let worker_rt = weak.clone();
+            let _ = std::thread::Builder::new()
+                .name("gallery-island-prefs".into())
+                .spawn(move || {
+                    while let Ok(mut next) = rx.recv() {
+                        while let Ok(newer) = rx.try_recv() {
+                            next = newer;
+                        }
+                        let Some(rt) = worker_rt.upgrade() else {
+                            break;
+                        };
+                        apply_gallery_island_update(&rt, next);
+                    }
+                });
+            Some(tx)
+        };
+        let on_action = Arc::new(move |action: GalleryIslandAction| {
+            let Some(rt) = weak.upgrade() else {
+                return;
+            };
+            match action {
+                GalleryIslandAction::Update(next) => {
+                    if let Some(tx) = &save_tx {
+                        let _ = tx.send(next);
+                    } else {
+                        apply_gallery_island_update(&rt, next);
+                    }
+                }
+                GalleryIslandAction::RecallAllDetached => {
+                    let detached_ids: Vec<String> = rt
+                        .island_preferences()
+                        .detached_plugins
+                        .into_iter()
+                        .map(|slot| slot.widget_id)
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    rt.recall_all_detached_islands();
+                    if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
+                        handle.update(move |s, _| {
+                            s.island_studio.settings.detached_count = 0;
+                            for id in detached_ids {
+                                if !s
+                                    .island_studio
+                                    .settings
+                                    .mounted_plugins
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case(&id))
+                                {
+                                    s.island_studio.settings.mounted_plugins.push(id);
+                                }
+                            }
+                        });
+                    }
+                }
+                GalleryIslandAction::OpenIslandWorkshop => {}
+            }
+        });
+        GalleryIslandState {
+            settings,
+            on_action: Some(on_action),
+            ..Default::default()
+        }
+    }
+}
+
+fn island_prefs_to_gallery_settings(island: &NanoIslandPreferences) -> GalleryIslandSettings {
+    GalleryIslandSettings {
+        enabled: island.enabled,
+        shape_style: island.shape_style,
+        style_mode: island.style_mode,
+        color_scheme: island.color_scheme,
+        dock_mode: island.dock_mode,
+        horizontal_align: island.horizontal_align,
+        scale_percent: island.scale_percent,
+        monitor_policy: island.monitor_policy,
+        expand_trigger: island.expand_trigger,
+        hover_expand_delay_ms: island.hover_expand_delay_ms,
+        auto_hide: island.auto_hide,
+        auto_hide_delay_secs: island.auto_hide_delay_secs,
+        hide_in_fullscreen: island.hide_in_fullscreen,
+        hide_when_maximized: island.hide_when_maximized,
+        enable_liquid_bridge: island.enable_liquid_bridge,
+        show_media_lyrics: island.show_media_lyrics,
+        show_network_speed: island.show_network_speed,
+        show_system_hud: island.show_system_hud,
+        mounted_plugins: island.mounted_plugins.clone(),
+        detached_count: island.detached_plugins.len(),
+    }
+}
+
+fn apply_gallery_settings_to_island_prefs(
+    island: &mut NanoIslandPreferences,
+    next: &GalleryIslandSettings,
+) {
+    island.enabled = next.enabled;
+    island.shape_style = next.shape_style;
+    island.style_mode = next.style_mode;
+    island.color_scheme = next.color_scheme;
+    island.dock_mode = next.dock_mode;
+    island.horizontal_align = next.horizontal_align;
+    island.scale_percent = next.scale_percent;
+    island.monitor_policy = next.monitor_policy;
+    island.expand_trigger = next.expand_trigger;
+    island.hover_expand_delay_ms = next.hover_expand_delay_ms;
+    island.auto_hide = next.auto_hide;
+    island.auto_hide_delay_secs = next.auto_hide_delay_secs;
+    island.hide_in_fullscreen = next.hide_in_fullscreen;
+    island.hide_when_maximized = next.hide_when_maximized;
+    island.enable_liquid_bridge = next.enable_liquid_bridge;
+    island.show_media_lyrics = next.show_media_lyrics;
+    island.show_network_speed = next.show_network_speed;
+    island.show_system_hud = next.show_system_hud;
+    island.mounted_plugins = next.mounted_plugins.clone();
+    island.normalize();
+}
+
+fn apply_gallery_island_update(rt: &ShellRuntime, next: GalleryIslandSettings) {
+    let Ok(commit) = rt.commit_settings(|cfg| {
+        apply_gallery_settings_to_island_prefs(&mut cfg.preferences.island, &next);
+    }) else {
+        return;
+    };
+    if !commit.changed {
+        return;
+    }
+    rt.sync_island_preferences();
+    let before = &commit.previous.preferences;
+    let after = &commit.saved.preferences;
+    if before.island.enabled != after.island.enabled
+        || before.island.show_media_lyrics != after.island.show_media_lyrics
+        || before.island.show_network_speed != after.island.show_network_speed
+    {
+        if let Some(hub) = rt.os_services_hub() {
+            hub.set_media_collection(
+                after.media || (after.island.enabled && after.island.show_media_lyrics),
+            );
+        }
+        rt.refresh_finder_services();
     }
 }
 

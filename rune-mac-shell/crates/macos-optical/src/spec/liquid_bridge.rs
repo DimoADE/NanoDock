@@ -36,6 +36,9 @@ pub struct LiquidBridgeSpec {
     pub fill_rgba: [f32; 4],
     /// Pre-tuned straight sRGB specular rim tint `[r, g, b, a]`.
     pub rim_rgba: [f32; 4],
+    /// Edge Notch silhouette mode (`0` = rounded capsule, `1` = Top, `2` = Bottom, `3` = Left,
+    /// `4` = Right).
+    pub notch_edge: u8,
 }
 
 impl Default for LiquidBridgeSpec {
@@ -59,6 +62,7 @@ impl PartialEq for LiquidBridgeSpec {
             && f32_eq(self.rim_intensity, other.rim_intensity)
             && arr_eq(&self.fill_rgba, &other.fill_rgba)
             && arr_eq(&self.rim_rgba, &other.rim_rgba)
+            && self.notch_edge == other.notch_edge
     }
 }
 
@@ -79,6 +83,7 @@ impl Hash for LiquidBridgeSpec {
         hash_f32(self.rim_intensity, state);
         hash_arr(&self.fill_rgba, state);
         hash_arr(&self.rim_rgba, state);
+        self.notch_edge.hash(state);
     }
 }
 
@@ -113,6 +118,77 @@ impl LiquidBridgeSpec {
             rim_intensity: 1.0,
             fill_rgba,
             rim_rgba,
+            notch_edge: 0,
+        }
+    }
+
+    /// Creates a pre-tuned macOS Frosted Glass bridge spec (zero lens refraction, full Kawase
+    /// blur, translucent milky/smoked fill, and gentle frosted rim).
+    pub fn frosted_glass(
+        rect_a_pt: [f32; 4],
+        radius_a_pt: f32,
+        rect_b_pt: [f32; 4],
+        radius_b_pt: f32,
+        smooth_k_pt: f32,
+        dark_mode: bool,
+        reduce_transparency: bool,
+    ) -> Self {
+        let (fill_rgba, rim_rgba) = match (dark_mode, reduce_transparency) {
+            (false, false) => ([0.95, 0.96, 0.99, 0.74], [1.0, 1.0, 1.0, 0.72]),
+            (false, true) => ([0.95, 0.96, 0.98, 0.98], [0.12, 0.14, 0.18, 0.26]),
+            (true, false) => ([0.14, 0.15, 0.19, 0.74], [1.0, 1.0, 1.0, 0.34]),
+            (true, true) => ([0.15, 0.16, 0.20, 0.98], [1.0, 1.0, 1.0, 0.24]),
+        };
+        Self {
+            rect_a_pt,
+            rect_b_pt,
+            radius_a_pt,
+            radius_b_pt,
+            smooth_k_pt,
+            dark_mode,
+            obsidian_mode: false,
+            reduce_transparency,
+            refract_strength: 0.0,
+            blur_mix: if reduce_transparency { 0.0 } else { 1.0 },
+            rim_intensity: 0.62,
+            fill_rgba,
+            rim_rgba,
+            notch_edge: 0,
+        }
+    }
+
+    /// Creates a Classic opaque bridge spec with directional specular rim: deep OLED Obsidian ink
+    /// in dark mode or crisp Porcelain in light mode.
+    pub fn classic(
+        rect_a_pt: [f32; 4],
+        radius_a_pt: f32,
+        rect_b_pt: [f32; 4],
+        radius_b_pt: f32,
+        smooth_k_pt: f32,
+        dark_mode: bool,
+        reduce_transparency: bool,
+    ) -> Self {
+        let (fill_rgba, rim_rgba) = match (dark_mode, reduce_transparency) {
+            (true, false) => ([0.03, 0.03, 0.04, 0.98], [0.92, 0.95, 1.0, 0.52]),
+            (true, true) => ([0.03, 0.03, 0.04, 0.98], [1.0, 1.0, 1.0, 0.28]),
+            (false, false) => ([0.97, 0.97, 0.99, 0.98], [0.10, 0.12, 0.18, 0.20]),
+            (false, true) => ([0.97, 0.97, 0.99, 0.98], [0.10, 0.12, 0.18, 0.28]),
+        };
+        Self {
+            rect_a_pt,
+            rect_b_pt,
+            radius_a_pt,
+            radius_b_pt,
+            smooth_k_pt,
+            dark_mode,
+            obsidian_mode: true,
+            reduce_transparency,
+            refract_strength: 0.0,
+            blur_mix: 0.0,
+            rim_intensity: 1.0,
+            fill_rgba,
+            rim_rgba,
+            notch_edge: 0,
         }
     }
 
@@ -125,25 +201,23 @@ impl LiquidBridgeSpec {
         smooth_k_pt: f32,
         reduce_transparency: bool,
     ) -> Self {
-        Self {
+        Self::classic(
             rect_a_pt,
-            rect_b_pt,
             radius_a_pt,
+            rect_b_pt,
             radius_b_pt,
             smooth_k_pt,
-            dark_mode: true,
-            obsidian_mode: true,
+            true,
             reduce_transparency,
-            refract_strength: 0.0,
-            blur_mix: 0.0,
-            rim_intensity: 1.0,
-            fill_rgba: [0.03, 0.03, 0.04, 0.98],
-            rim_rgba: if reduce_transparency {
-                [1.0, 1.0, 1.0, 0.28]
-            } else {
-                [0.92, 0.95, 1.0, 0.52]
-            },
-        }
+        )
+    }
+
+    /// Configures a MacBook/iPhone-style concave-eared Edge Notch silhouette on `rect_a_pt`:
+    /// `0` = standard rounded capsule, `1` = Top, `2` = Bottom, `3` = Left, `4` = Right.
+    #[inline]
+    pub const fn with_notch_edge(mut self, edge: u8) -> Self {
+        self.notch_edge = if edge <= 4 { edge } else { 0 };
+        self
     }
 
     /// Whether this bridge samples the live backdrop texture (`false` for Reduce Transparency and
@@ -162,13 +236,21 @@ impl LiquidBridgeSpec {
     /// Nominal frost blur radius in logical points when the Kawase pyramid is active.
     #[inline]
     pub fn frost_radius_pt(&self) -> f32 {
-        if self.needs_pyramid() { 14.0 } else { 0.0 }
+        if !self.needs_pyramid() {
+            return 0.0;
+        }
+        if self.refract_strength <= 0.001 && self.blur_mix > 0.9 {
+            24.0
+        } else {
+            12.0
+        }
     }
 
-    /// Exterior quad bleed in logical points for the soft SDF drop shadow and edge AA.
+    /// Exterior quad bleed in logical points for the soft SDF drop shadow, concave notch ears,
+    /// and edge AA.
     #[inline]
     pub const fn bleed_pt(&self) -> f32 {
-        16.0
+        if self.notch_edge != 0 { 22.0 } else { 16.0 }
     }
 
     /// Encodes this specification into GPU uniform data for `liquid_bridge.wgsl`.
@@ -213,6 +295,7 @@ impl LiquidBridgeSpec {
         if desktop_lens {
             flags |= 16;
         }
+        flags |= u32::from(self.notch_edge.min(4)) << 5;
         LiquidBridgeUniform {
             rect_px,
             rect_a_px,
@@ -257,17 +340,67 @@ pub fn smooth_k_for_gap_dip(gap_dip: f32, reduce_motion: bool) -> f32 {
 }
 
 #[inline]
+fn sd_rounded_centered(px: f32, py: f32, hx: f32, hy: f32, radius_px: f32) -> f32 {
+    let r = radius_px.max(0.0).min(hx.min(hy).max(0.0));
+    let qx = px.abs() - hx + r;
+    let qy = py.abs() - hy + r;
+    let out_x = qx.max(0.0);
+    let out_y = qy.max(0.0);
+    qx.max(qy).min(0.0) + (out_x * out_x + out_y * out_y).sqrt() - r
+}
+
+#[inline]
 fn sd_rounded_rect(p_px: [f32; 2], rect_px: [f32; 4], radius_px: f32) -> f32 {
     let half_x = rect_px[2] * 0.5;
     let half_y = rect_px[3] * 0.5;
     let cx = rect_px[0] + half_x;
     let cy = rect_px[1] + half_y;
-    let r = radius_px.max(0.0).min(half_x.min(half_y));
-    let qx = (p_px[0] - cx).abs() - half_x + r;
-    let qy = (p_px[1] - cy).abs() - half_y + r;
-    let out_x = qx.max(0.0);
-    let out_y = qy.max(0.0);
-    qx.max(qy).min(0.0) + (out_x * out_x + out_y * out_y).sqrt() - r
+    sd_rounded_centered(p_px[0] - cx, p_px[1] - cy, half_x, half_y, radius_px)
+}
+
+/// Exact CPU reference evaluator mirroring `liquid_bridge.wgsl::sd_edge_notch`.
+///
+/// Evaluates the concave-eared Edge Notch SDF attached to `edge`:
+/// `1` = Top, `2` = Bottom, `3` = Left, `4` = Right (`0` or out-of-range falls back to a
+/// standard rounded rectangle).
+#[inline]
+pub fn eval_edge_notch_sdf(
+    p_px: [f32; 2],
+    rect_px: [f32; 4],
+    corner_r_px: f32,
+    scale: f32,
+    edge: u8,
+) -> f32 {
+    if edge == 0 || edge > 4 {
+        return sd_rounded_rect(p_px, rect_px, corner_r_px);
+    }
+    let s = scale.max(0.5);
+    let hw = rect_px[2] * 0.5;
+    let hh = rect_px[3] * 0.5;
+    let cx = rect_px[0] + hw;
+    let cy = rect_px[1] + hh;
+    let dx = p_px[0] - cx;
+    let dy = p_px[1] - cy;
+    let (lx, ly, hx, hy) = match edge {
+        1 => (dx, dy, hw, hh),
+        2 => (dx, -dy, hw, hh),
+        3 => (dy, dx, hh, hw),
+        _ => (dy, -dx, hh, hw),
+    };
+    let r_out = corner_r_px.max(0.0).min(hx.min(hy).max(0.0));
+    let r_ear = (r_out * 0.65)
+        .clamp(8.0 * s, 14.0 * s)
+        .min(hy * 0.65)
+        .max(0.0);
+    let d_box = sd_rounded_centered(lx, ly + r_out, hx, hy + r_out, r_out);
+    let d_body = d_box.max(-hy - ly);
+    let ax = lx.abs();
+    let d_flange = (ax - (hx + r_ear))
+        .max(-hy - ly)
+        .max(ly - (-hy + r_ear));
+    let d_cutout = r_ear - (ax - (hx + r_ear)).hypot(ly - (-hy + r_ear));
+    let d_ears = d_flange.max(d_cutout);
+    d_body.min(d_ears)
 }
 
 /// Exact CPU reference evaluator mirroring `liquid_bridge.wgsl::bridge_sdf`.

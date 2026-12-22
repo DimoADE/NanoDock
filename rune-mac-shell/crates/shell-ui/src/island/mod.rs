@@ -1,5 +1,6 @@
 //! Pure declarative NanoIsland state machine, multi-edge capsules, expanded interactive card,
-//! detached floating modules, and GPU liquid metaball bridge layer.
+//! detached floating modules, modular v2 pages, resident bar, alert overlays, and GPU liquid
+//! metaball bridge layer.
 
 pub mod bridge_layer;
 pub mod capsule;
@@ -8,6 +9,9 @@ pub mod detached;
 pub mod expanded;
 mod expanded_media;
 pub mod model;
+pub mod overlays;
+pub mod pages;
+pub mod resident_bar;
 pub mod state;
 
 #[cfg(test)]
@@ -24,15 +28,22 @@ pub use detached::{
     detached_island_window_view,
 };
 pub use expanded::render_expanded_card;
+pub use overlays::{render_alert_banner, should_render_piercing_banner};
+pub use resident_bar::{
+    compute_oled_shift_dip, render_resident_slots, render_vertical_resident_slots,
+};
 pub use state::{
     ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_COMPACT_H_DIP,
     ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP, ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP,
     ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP,
-    ISLAND_EXPANDED_W_DIP, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP, IslandAlign,
-    IslandBridgeDragState, IslandCallbacks, IslandDetachCallback, IslandDockMode,
-    IslandExpandTrigger, IslandHitRectsCallback, IslandHudKind, IslandMediaActivity,
+    ISLAND_EXPANDED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
+    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_SHELF_CLIP, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
+    ISLAND_WHEEL_FLIP_COOLDOWN_SECS, IslandAlign, IslandBridgeDragState, IslandCallbacks,
+    IslandColorScheme, IslandDetachCallback, IslandDockMode, IslandExpandTrigger,
+    IslandHitRectsCallback, IslandHubActionCallback, IslandHudKind, IslandMediaActivity,
     IslandNetworkActivity, IslandPhase, IslandPhaseCallback, IslandPluginCard, IslandPointCallback,
-    IslandSimpleCallback, IslandStepResult, IslandStringCallback, IslandStyleMode,
-    IslandSystemHudActivity, IslandWidgetActionCallback, NanoIslandConfig, NanoIslandState,
-    format_media_time, format_network_rate, nano_island_poll,
+    IslandShapeStyle, IslandSimpleCallback, IslandStepResult, IslandStringCallback,
+    IslandStyleMode, IslandSystemHudActivity, IslandWidgetActionCallback, NanoIslandConfig,
+    NanoIslandState, NanoIslandV2Config, format_media_time, format_network_rate, nano_island_poll,
 };

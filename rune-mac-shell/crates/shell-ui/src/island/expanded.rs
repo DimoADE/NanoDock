@@ -3,23 +3,27 @@
 //! `shell-widget-ir` plugin tree rendering.
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, KeyEvent, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
 use shell_widget_ir::{WidgetBackground, WidgetRenderMode};
 
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::motion::SPRING_ISLAND_EXPAND;
 use crate::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
-use super::capsule::{hud_kind_icon, island_surface_chrome};
+use super::capsule::{hud_kind_icon, island_notch_background, island_surface_chrome};
 use super::copy::{IslandCopy, island_copy};
 use super::expanded_media::render_media_body;
-use super::state::{
-    IslandHudKind, IslandNetworkActivity, IslandPluginCard, IslandSystemHudActivity,
-    NanoIslandState, format_network_rate,
+use super::overlays::render_alert_banner;
+use super::pages::{
+    render_ai_hub_page, render_daily_health_page, render_devices_im_page, render_mail_otp_page,
+    render_media_lyrics_page, render_shelf_clip_page, render_sys_perf_page,
 };
-
-const TAB_MEDIA: &str = "__media__";
-const TAB_NETWORK: &str = "__network__";
+use super::state::{
+    ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
+    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandHudKind,
+    IslandNetworkActivity, IslandPluginCard, IslandSystemHudActivity, NanoIslandState,
+    format_network_rate,
+};
 
 fn header_action_button(
     key: &'static str,
@@ -32,108 +36,169 @@ fn header_action_button(
         .role("button")
         .label(label)
         .size(24.0, 24.0)
-        .radius(12.0)
-        .fill(palette.pill_button_bg)
-        .hover(palette.pill_button_hover)
+        .radius(8.0)
+        .hover(palette.pill_button_bg)
         .center()
         .hit()
         .on_press(on_press)
-        .child(icon(glyph, 12.5).color(palette.text_primary))
+        .child(icon(glyph, 13.5).color(palette.text_secondary))
 }
 
-fn tab_pill(
-    key: String,
-    label: String,
-    active: bool,
-    dot_color: Option<Color>,
+fn page_meta(
+    s: &NanoIslandState,
+    page_id: &str,
     palette: &IslandPalette,
-    target_tab: Option<String>,
-) -> El {
-    let mut pill = row()
-        .key(key)
-        .role("tab")
-        .label(label.clone())
-        .h(24.0)
-        .px(8.0)
-        .gap(5.0)
-        .radius(12.0)
-        .fill(if active {
-            palette.pill_button_hover
-        } else {
-            palette.pill_button_bg
-        })
-        .hover(palette.pill_button_hover)
-        .center_y()
-        .hit()
-        .on_press(move |state: &mut NanoIslandState| {
-            state.active_tab_widget_id = target_tab.clone();
-        });
-
-    if let Some(dot) = dot_color {
-        pill = pill.child(el().size(6.0, 6.0).radius(3.0).fill(dot));
+    copy: &'static IslandCopy,
+) -> (String, Color) {
+    if page_id == ISLAND_PAGE_MEDIA {
+        return (copy.media_tab.to_owned(), palette.accent_media);
     }
-    pill.child(
-        text(label)
-            .font(TextStyle::new(11.0, if active { 640.0 } else { 520.0 }))
-            .color(if active {
-                palette.text_primary
-            } else {
-                palette.text_secondary
-            })
-            .truncate()
-            .motion(Spring::NONE),
-    )
+    if page_id == ISLAND_PAGE_SHELF_CLIP {
+        return ("置物与剪贴板".to_owned(), palette.accent_hud);
+    }
+    if page_id == ISLAND_PAGE_MAIL {
+        return ("邮箱与验证码".to_owned(), palette.accent_mail);
+    }
+    if page_id == ISLAND_PAGE_DAILY {
+        return ("日程与健康".to_owned(), palette.accent_daily);
+    }
+    if page_id == ISLAND_PAGE_AI {
+        return ("AI 中心".to_owned(), palette.accent_ai);
+    }
+    if page_id == ISLAND_PAGE_PERFORMANCE {
+        return ("系统性能".to_owned(), palette.accent_network_down);
+    }
+    if page_id == ISLAND_PAGE_DEVICES {
+        return ("外设与消息".to_owned(), palette.accent_im);
+    }
+    if page_id == ISLAND_PAGE_NETWORK {
+        return (copy.network_tab.to_owned(), palette.accent_network_down);
+    }
+    if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == page_id) {
+        return (card.title.clone(), island_rgb_color(card.accent_rgb, 0.95));
+    }
+    (copy.media_tab.to_owned(), palette.accent_media)
+}
+
+fn page_arrow_button(
+    key: &'static str,
+    label: &'static str,
+    glyph: &'static Icon,
+    palette: &IslandPalette,
+    delta: isize,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .size(20.0, 44.0)
+        .radius(8.0)
+        .hover(palette.pill_button_bg)
+        .center()
+        .hit()
+        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+            if state.step_page(delta) {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        })
+        .child(icon(glyph, 12.0).color(palette.text_muted))
+}
+
+fn render_pagination_dots(
+    s: &NanoIslandState,
+    pages: &[String],
+    active_idx: usize,
+    palette: &IslandPalette,
+    copy: &'static IslandCopy,
+) -> El {
+    let mut dots = row()
+        .key("island-pagination-dots")
+        .w_full()
+        .h(14.0)
+        .gap(5.0)
+        .center();
+
+    for (idx, page_id) in pages.iter().enumerate() {
+        let active = idx == active_idx;
+        let (title, accent) = page_meta(s, page_id, palette, copy);
+        let dot_w = if active { 14.0 } else { 5.0 };
+        let dot_fill = if active {
+            accent
+        } else {
+            palette.text_muted.alpha(0.48)
+        };
+        dots = dots.child(
+            el().key(format!("island-page-dot-{idx}"))
+                .role("tab")
+                .label(title)
+                .size(dot_w + 6.0, 14.0)
+                .radius(7.0)
+                .hover(palette.pill_button_bg)
+                .center()
+                .hit()
+                .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+                    if state.select_page_by_index(idx) {
+                        tx.wake_after(std::time::Duration::ZERO);
+                    }
+                })
+                .child(el().size(dot_w, 5.0).radius(2.5).fill(dot_fill)),
+        );
+    }
+
+    dots
 }
 
 fn render_expanded_header(
     s: &NanoIslandState,
     palette: &IslandPalette,
     copy: &'static IslandCopy,
-    active_tab: &str,
+    active_page: &str,
 ) -> El {
-    let mut tabs = row()
-        .key("island-expanded-tabs")
-        .gap(4.0)
+    let (title, dot_color) = page_meta(s, active_page, palette, copy);
+    let active_badge = row()
+        .key("island-expanded-active-badge")
+        .gap(6.0)
         .center_y()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .child(tab_pill(
-            "island-tab-media".to_owned(),
-            copy.media_tab.to_owned(),
-            active_tab == TAB_MEDIA,
-            Some(palette.accent_media),
-            palette,
-            Some(TAB_MEDIA.to_owned()),
-        ));
+        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+        .child(
+            text(title)
+                .font(TextStyle::new(11.5, 650.0))
+                .color(palette.text_primary)
+                .truncate()
+                .motion(Spring::NONE),
+        );
 
-    if s.config.show_network_speed {
-        tabs = tabs.child(tab_pill(
-            "island-tab-network".to_owned(),
-            copy.network_tab.to_owned(),
-            active_tab == TAB_NETWORK,
-            Some(palette.accent_network_down),
-            palette,
-            Some(TAB_NETWORK.to_owned()),
-        ));
-    }
-
-    for card in s.mounted_cards.iter().take(2) {
-        let id = card.widget_id.clone();
-        tabs = tabs.child(tab_pill(
-            format!("island-tab-plugin-{}", card.widget_id),
-            card.title.clone(),
-            active_tab == id,
-            Some(island_rgb_color(card.accent_rgb, 0.95)),
-            palette,
-            Some(id),
-        ));
-    }
+    let pin_btn = el()
+        .key("island-action-keep-expanded")
+        .role("button")
+        .label("保持展开")
+        .size(24.0, 24.0)
+        .radius(8.0)
+        .fill(if s.keep_expanded {
+            palette.chip_active_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(palette.pill_button_bg)
+        .center()
+        .hit()
+        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
+            state.dispatch_hub_action(shell_island_core::IslandAction::ToggleKeepExpanded);
+            tx.wake_after(std::time::Duration::ZERO);
+        })
+        .child(icon(&MacIcon::PIN_TACK, 13.0).color(if s.keep_expanded {
+            palette.accent_hud
+        } else {
+            palette.text_secondary
+        }));
 
     let actions = row()
         .key("island-expanded-actions")
         .gap(4.0)
         .center_y()
+        .child(pin_btn)
         .child(header_action_button(
             "island-action-detach",
             copy.detach_module,
@@ -191,7 +256,7 @@ fn render_expanded_header(
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(tabs)
+        .child(active_badge)
         .child(actions)
 }
 
@@ -358,7 +423,7 @@ fn render_plugin_body(
     palette: &IslandPalette,
 ) -> El {
     if let Some(tree) = card.tree_expanded.as_ref().or(card.tree_compact.as_ref()) {
-        let dark_effective = s.dark_mode || s.config.style_mode.is_obsidian();
+        let dark_effective = s.effective_dark();
         let widget_palette = resolve_widget_palette(
             &WidgetBackground::SystemGlass,
             WidgetRenderMode::FullColor,
@@ -415,7 +480,8 @@ pub(crate) fn stable_widget_instance_id(widget_id: &str) -> u64 {
     })
 }
 
-/// Renders the expanded interactive NanoIsland card.
+/// Renders the expanded interactive NanoIsland card with mouse-wheel paging, left/right
+/// borderless chevron arrows, and clickable bottom pagination dots.
 pub fn render_expanded_card(
     s: &NanoIslandState,
     palette: &IslandPalette,
@@ -423,30 +489,91 @@ pub fn render_expanded_card(
 ) -> El {
     let copy = island_copy(s.locale);
     let [x, y, w, h] = rect;
-    let inner_w = (w - 28.0).max(120.0);
-    let active_tab = s.active_tab_widget_id.as_deref().unwrap_or(TAB_MEDIA);
+    let pages = s.available_page_ids();
+    let multi_page = pages.len() > 1;
+    let active_idx = s.active_page_index();
+    let active_page = s.active_page_id();
+    let side_arrow_w = if multi_page { 44.0 } else { 0.0 };
+    let inner_w = (w - 28.0 - side_arrow_w).max(120.0);
+
+    let v2_active = s.v2.enable_shelf_clip
+        || s.v2.enable_mail
+        || s.v2.enable_daily
+        || s.v2.enable_ai
+        || s.v2.enable_performance
+        || s.v2.enable_devices;
 
     let body = if let Some(hud) = &s.system_hud
         && s.config.show_system_hud
         && s.active_tab_widget_id.is_none()
     {
         render_hud_body(hud, palette, copy, inner_w)
-    } else if active_tab == TAB_NETWORK {
+    } else if active_page == ISLAND_PAGE_SHELF_CLIP {
+        render_shelf_clip_page(s, palette)
+    } else if active_page == ISLAND_PAGE_MAIL {
+        render_mail_otp_page(s, palette)
+    } else if active_page == ISLAND_PAGE_DAILY {
+        render_daily_health_page(s, palette)
+    } else if active_page == ISLAND_PAGE_AI {
+        render_ai_hub_page(s, palette)
+    } else if active_page == ISLAND_PAGE_PERFORMANCE {
+        render_sys_perf_page(s, palette)
+    } else if active_page == ISLAND_PAGE_DEVICES {
+        render_devices_im_page(s, palette)
+    } else if active_page == ISLAND_PAGE_NETWORK {
         render_network_body(s.network, palette, copy)
-    } else if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == active_tab) {
+    } else if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == active_page) {
         render_plugin_body(s, card, palette)
+    } else if v2_active {
+        render_media_lyrics_page(s, palette)
     } else {
         render_media_body(s, s.media.as_ref(), palette, copy, inner_w)
     };
 
-    let content = col()
+    let body_row = if multi_page {
+        row()
+            .key("island-expanded-carousel-row")
+            .w_full()
+            .grow(1.0)
+            .gap(4.0)
+            .center_y()
+            .child(page_arrow_button(
+                "island-page-prev",
+                copy.prev_page,
+                &MacIcon::CHEVRON_LEFT,
+                palette,
+                -1,
+            ))
+            .child(el().grow(1.0).shrink().min_w(0.0).h_full().child(body))
+            .child(page_arrow_button(
+                "island-page-next",
+                copy.next_page,
+                &MacIcon::CHEVRON_RIGHT,
+                palette,
+                1,
+            ))
+    } else {
+        body
+    };
+
+    let mut content = col()
         .key("island-expanded-content")
         .w_full()
         .h_full()
-        .padding(14.0)
-        .gap(10.0)
-        .child(render_expanded_header(s, palette, copy, active_tab))
-        .child(body);
+        .px(if multi_page { 10.0 } else { 14.0 })
+        .py(12.0)
+        .gap(8.0)
+        .child(render_expanded_header(s, palette, copy, &active_page));
+
+    if let Some(alert) = &s.hub.active_alert {
+        content = content.child(render_alert_banner(s, alert, palette));
+    }
+
+    content = content.child(body_row);
+
+    if multi_page {
+        content = content.child(render_pagination_dots(s, &pages, active_idx, palette, copy));
+    }
 
     let base = el()
         .key("island-expanded-card")
@@ -466,12 +593,42 @@ pub fn render_expanded_card(
             }
             tx.wake_after(std::time::Duration::ZERO);
         })
-        .child(content);
+        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+            if state.handle_wheel_page_flip(ev.dy, tx.clock()) {
+                tx.wake_after(std::time::Duration::ZERO);
+                true
+            } else {
+                false
+            }
+        })
+        .on_key_preview(|state: &mut NanoIslandState, ev: &KeyEvent, tx: &mut Tx| {
+            if state.handle_key_page_nav(&ev.key) {
+                tx.wake_after(std::time::Duration::ZERO);
+                true
+            } else {
+                false
+            }
+        });
+
+    let dark = s.effective_dark();
+    if s.config.shape_style.is_edge_notch() {
+        return base
+            .child(island_notch_background(
+                w,
+                h,
+                24.0,
+                s.config.dock_mode.notch_edge_code(),
+                s.config.style_mode,
+                dark,
+                s.reduce_transparency,
+            ))
+            .child(content);
+    }
 
     island_surface_chrome(
-        base,
+        base.child(content),
         s.config.style_mode,
-        s.dark_mode,
+        dark,
         s.reduce_transparency,
         24.0,
         palette,

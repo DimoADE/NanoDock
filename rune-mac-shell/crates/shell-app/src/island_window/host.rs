@@ -8,7 +8,6 @@ use shell_ui::island::{
     IslandCallbacks, IslandMediaActivity, IslandSystemHudActivity, NanoIslandState,
     nano_island_poll, nano_island_window_view,
 };
-use shell_ui::settings_window::PAGE_ISLAND_GENERAL;
 use shell_win32::{NanoIslandPreferences, get_cursor_pos_px};
 
 use crate::app::bootstrap::{extract_win32_hwnd, shell_overlay_window_options};
@@ -241,8 +240,11 @@ fn build_island_callbacks(
             }
         })),
         on_open_settings: Some(Arc::new(move || {
-            if let Some(rt) = rt_settings.upgrade() {
-                rt.open_settings_page(PAGE_ISLAND_GENERAL);
+            if let Some(rt) = rt_settings.upgrade()
+                && let Some(widgets) = crate::widgets::resolve_widgets_controller(&rt)
+                && let Ok(ctrl) = widgets.lock()
+            {
+                ctrl.open_gallery_island(&rt);
             }
         })),
         on_open_workshop: Some(Arc::new(move || {

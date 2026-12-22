@@ -1,0 +1,547 @@
+//! Bluetooth & 2.4GHz USB receiver peripheral battery aggregator.
+//!
+//! - Discovers paired/connected Bluetooth devices via Win32 `BluetoothFindFirstDevice` /
+//!   `BluetoothFindNextDevice` (non-inquiry cached enumeration, zero radio-scan stalls).
+//! - Applies a pluggable compatibility rule table mapping device names & Bluetooth Class of
+//!   Device (CoD) to normalized categories (`headset`, `keyboard`, `mouse`, `gamepad`, `speaker`)
+//!   and transport (`Bluetooth` vs `Receiver24Ghz`).
+//! - Enforces a maximum of 2 pinned devices on the resident island capsule and emits low-battery
+//!   alerts when connected battery level drops to or below the configured threshold (default 20%).
+
+use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
+
+use serde::{Deserialize, Serialize};
+use shell_island_core::{
+    IslandAlertBanner, IslandAlertKind, WirelessDeviceEntry, WirelessTransport,
+};
+use windows::Win32::Devices::Bluetooth::{
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BluetoothFindDeviceClose,
+    BluetoothFindFirstDevice, BluetoothFindNextDevice, HBLUETOOTH_DEVICE_FIND,
+};
+use windows::Win32::Foundation::HANDLE;
+
+/// Hard upper bound on resident-bar pinned wireless peripherals.
+pub const MAX_PINNED_WIRELESS_DEVICES: usize = 2;
+
+/// Default low-battery alert threshold (inclusive, percent).
+pub const DEFAULT_LOW_BATTERY_THRESHOLD: u8 = 20;
+
+const LOW_BATTERY_HYSTERESIS: u8 = 5;
+
+/// Pluggable matching rule mapping a device-name substring to a category and transport link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCompatRule {
+    pub name_pattern: String,
+    pub category: String,
+    pub transport: WirelessTransport,
+}
+
+impl DeviceCompatRule {
+    pub fn new(
+        name_pattern: impl Into<String>,
+        category: impl Into<String>,
+        transport: WirelessTransport,
+    ) -> Self {
+        Self {
+            name_pattern: name_pattern.into(),
+            category: category.into(),
+            transport,
+        }
+    }
+}
+
+/// Raw peripheral observation produced by Win32 Bluetooth discovery or external 2.4G HID feeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawWirelessDevice {
+    pub device_id: String,
+    pub name: String,
+    pub class_of_device: u32,
+    pub connected: bool,
+    pub battery_percent: Option<u8>,
+    pub transport_hint: Option<WirelessTransport>,
+}
+
+/// Configuration for [`WirelessMonitor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirelessMonitorConfig {
+    pub enabled: bool,
+    pub low_battery_threshold: u8,
+}
+
+impl Default for WirelessMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            low_battery_threshold: DEFAULT_LOW_BATTERY_THRESHOLD,
+        }
+    }
+}
+
+/// Aggregates Bluetooth and 2.4GHz peripheral status, resident pinning, and low-battery alerts.
+#[derive(Debug, Clone)]
+pub struct WirelessMonitor {
+    config: WirelessMonitorConfig,
+    compat_rules: Vec<DeviceCompatRule>,
+    /// External 2.4G receiver or vendor-SDK supplied devices merged alongside Win32 BT discovery.
+    external_devices: HashMap<String, RawWirelessDevice>,
+    /// Optional battery overrides (e.g. from GATT/HID probes) keyed by `device_id`.
+    battery_overrides: HashMap<String, u8>,
+    /// Ordered list of pinned `device_id`s (strictly `len() <= MAX_PINNED_WIRELESS_DEVICES`).
+    pinned_ids: Vec<String>,
+    /// Tracks devices that already triggered a low-battery warning until recharged/disconnected.
+    alerted_low_battery: HashSet<String>,
+    devices: Vec<WirelessDeviceEntry>,
+    alert_seq: u64,
+}
+
+impl Default for WirelessMonitor {
+    fn default() -> Self {
+        Self::new(WirelessMonitorConfig::default())
+    }
+}
+
+impl WirelessMonitor {
+    pub fn new(config: WirelessMonitorConfig) -> Self {
+        Self {
+            config,
+            compat_rules: default_compat_rules(),
+            external_devices: HashMap::new(),
+            battery_overrides: HashMap::new(),
+            pinned_ids: Vec::new(),
+            alerted_low_battery: HashSet::new(),
+            devices: Vec::new(),
+            alert_seq: 0,
+        }
+    }
+
+    pub fn config(&self) -> &WirelessMonitorConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: WirelessMonitorConfig) {
+        self.config = config;
+    }
+
+    /// Prepends a custom compatibility rule so user/vendor overrides take precedence over built-ins.
+    pub fn add_compat_rule(&mut self, rule: DeviceCompatRule) {
+        if !rule.name_pattern.trim().is_empty() {
+            self.compat_rules.insert(0, rule);
+        }
+    }
+
+    pub fn compat_rules(&self) -> &[DeviceCompatRule] {
+        &self.compat_rules
+    }
+
+    /// Registers or updates an external peripheral (e.g. 2.4GHz USB receiver dongle) and
+    /// immediately reconciles device state + low-battery alerts.
+    pub fn ingest_external_device(&mut self, device: RawWirelessDevice) -> Vec<IslandAlertBanner> {
+        if device.device_id.trim().is_empty() {
+            return Vec::new();
+        }
+        self.external_devices
+            .insert(device.device_id.clone(), device);
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let merged = self.collect_external_raw();
+        self.reconcile_devices(&merged)
+    }
+
+    /// Updates the battery percentage of a known device (clamped to `0..=100`).
+    pub fn update_battery(
+        &mut self,
+        device_id: &str,
+        battery_percent: Option<u8>,
+    ) -> Vec<IslandAlertBanner> {
+        match battery_percent {
+            Some(pct) => {
+                self.battery_overrides
+                    .insert(device_id.to_owned(), pct.min(100));
+            }
+            None => {
+                self.battery_overrides.remove(device_id);
+            }
+        }
+        if let Some(ext) = self.external_devices.get_mut(device_id) {
+            ext.battery_percent = battery_percent.map(|p| p.min(100));
+        }
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let threshold = self.config.low_battery_threshold;
+        let mut alerts = Vec::new();
+        for entry in &mut self.devices {
+            if entry.device_id == device_id {
+                entry.battery_percent = battery_percent.map(|p| p.min(100));
+                entry.low_battery = is_low_battery(entry.connected, entry.battery_percent, threshold);
+            }
+        }
+        self.evaluate_low_battery_alerts(&mut alerts);
+        alerts
+    }
+
+    /// Toggles resident-bar pinning for `device_id`.
+    ///
+    /// Enforces [`MAX_PINNED_WIRELESS_DEVICES`] (2): attempting to pin a 3rd device while 2
+    /// devices are already pinned returns `false` without exceeding the cap.
+    pub fn toggle_pin(&mut self, device_id: &str) -> bool {
+        if let Some(pos) = self.pinned_ids.iter().position(|id| id == device_id) {
+            self.pinned_ids.remove(pos);
+            self.sync_pin_flags();
+            return true;
+        }
+        if self.pinned_ids.len() >= MAX_PINNED_WIRELESS_DEVICES {
+            return false;
+        }
+        self.pinned_ids.push(device_id.to_owned());
+        self.sync_pin_flags();
+        true
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.pinned_ids.len()
+    }
+
+    pub fn devices(&self) -> &[WirelessDeviceEntry] {
+        &self.devices
+    }
+
+    /// Discovers live paired/connected Bluetooth devices via Win32 Bluetooth APIs, merges any
+    /// registered 2.4GHz devices, and emits low-battery alerts. Zero Win32 calls when disabled.
+    pub fn poll(&mut self) -> Vec<IslandAlertBanner> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let mut raw = discover_win32_bluetooth_devices();
+        let existing_ids: HashSet<String> = raw.iter().map(|d| d.device_id.clone()).collect();
+        for ext in self.external_devices.values() {
+            if !existing_ids.contains(&ext.device_id) {
+                raw.push(ext.clone());
+            }
+        }
+        self.reconcile_devices(&raw)
+    }
+
+    /// Deterministically reconciles a list of raw devices against compatibility rules, pin
+    /// limits, and low-battery alert tracking.
+    pub fn reconcile_devices(&mut self, raw: &[RawWirelessDevice]) -> Vec<IslandAlertBanner> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let threshold = self.config.low_battery_threshold;
+        let mut dedup: HashMap<String, WirelessDeviceEntry> = HashMap::with_capacity(raw.len());
+
+        for dev in raw {
+            if dev.device_id.trim().is_empty() {
+                continue;
+            }
+            let (category, rule_transport) =
+                classify_wireless_device(&dev.name, dev.class_of_device, &self.compat_rules);
+            let transport = dev.transport_hint.unwrap_or(rule_transport);
+            let battery_percent = self
+                .battery_overrides
+                .get(&dev.device_id)
+                .copied()
+                .or(dev.battery_percent)
+                .map(|p| p.min(100));
+            let low_battery = is_low_battery(dev.connected, battery_percent, threshold);
+            let pin_on_resident_bar = self.pinned_ids.iter().any(|id| id == &dev.device_id);
+
+            dedup.insert(
+                dev.device_id.clone(),
+                WirelessDeviceEntry {
+                    device_id: dev.device_id.clone(),
+                    name: clean_device_name(&dev.name),
+                    category,
+                    transport,
+                    connected: dev.connected,
+                    battery_percent,
+                    low_battery,
+                    pin_on_resident_bar,
+                },
+            );
+        }
+
+        let mut list: Vec<WirelessDeviceEntry> = dedup.into_values().collect();
+        list.sort_by(|a, b| {
+            b.pin_on_resident_bar
+                .cmp(&a.pin_on_resident_bar)
+                .then_with(|| b.connected.cmp(&a.connected))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+
+        // Hard invariant: never allow more than MAX_PINNED_WIRELESS_DEVICES pinned flags.
+        let mut pinned_seen = 0usize;
+        for item in &mut list {
+            if item.pin_on_resident_bar {
+                if pinned_seen < MAX_PINNED_WIRELESS_DEVICES {
+                    pinned_seen += 1;
+                } else {
+                    item.pin_on_resident_bar = false;
+                }
+            }
+        }
+
+        self.devices = list;
+        let mut alerts = Vec::new();
+        self.evaluate_low_battery_alerts(&mut alerts);
+        alerts
+    }
+
+    fn collect_external_raw(&self) -> Vec<RawWirelessDevice> {
+        let mut out: Vec<RawWirelessDevice> = self
+            .devices
+            .iter()
+            .filter(|d| !self.external_devices.contains_key(&d.device_id))
+            .map(|d| RawWirelessDevice {
+                device_id: d.device_id.clone(),
+                name: d.name.clone(),
+                class_of_device: 0,
+                connected: d.connected,
+                battery_percent: d.battery_percent,
+                transport_hint: Some(d.transport),
+            })
+            .collect();
+        out.extend(self.external_devices.values().cloned());
+        out
+    }
+
+    fn sync_pin_flags(&mut self) {
+        self.pinned_ids.truncate(MAX_PINNED_WIRELESS_DEVICES);
+        for dev in &mut self.devices {
+            dev.pin_on_resident_bar = self.pinned_ids.iter().any(|id| id == &dev.device_id);
+        }
+    }
+
+    fn evaluate_low_battery_alerts(&mut self, alerts: &mut Vec<IslandAlertBanner>) {
+        let threshold = self.config.low_battery_threshold;
+        let recover_above = threshold.saturating_add(LOW_BATTERY_HYSTERESIS);
+
+        for dev in &self.devices {
+            if !dev.connected {
+                self.alerted_low_battery.remove(&dev.device_id);
+                continue;
+            }
+            let Some(pct) = dev.battery_percent else {
+                continue;
+            };
+            if pct > recover_above {
+                self.alerted_low_battery.remove(&dev.device_id);
+            } else if pct <= threshold && self.alerted_low_battery.insert(dev.device_id.clone()) {
+                self.alert_seq = self.alert_seq.saturating_add(1);
+                alerts.push(IslandAlertBanner {
+                    id: format!("wireless:lowbat:{}:{}", dev.device_id, self.alert_seq),
+                    kind: IslandAlertKind::Info,
+                    title: format!("{} 电量不足", dev.name),
+                    body: format!("当前电量 {pct}%，请及时充电"),
+                    action_label: None,
+                    action_payload: None,
+                    ttl_secs: 8,
+                });
+            }
+        }
+    }
+}
+
+#[inline]
+const fn is_low_battery(connected: bool, battery_percent: Option<u8>, threshold: u8) -> bool {
+    match battery_percent {
+        Some(pct) => connected && pct <= threshold,
+        None => false,
+    }
+}
+
+/// Built-in pluggable compatibility rules for common Bluetooth & 2.4GHz peripherals.
+pub fn default_compat_rules() -> Vec<DeviceCompatRule> {
+    vec![
+        // 2.4GHz USB receivers & proprietary low-latency wireless dongles
+        DeviceCompatRule::new("lightspeed", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("logi bolt", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("unifying", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("hyperspeed", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("slipstream", "headset", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("2.4g keyboard", "keyboard", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("2.4g mouse", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("2.4g headset", "headset", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("2.4g", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("wireless receiver", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("dongle", "peripheral", WirelessTransport::Receiver24Ghz),
+        // Bluetooth headsets & earbuds
+        DeviceCompatRule::new("airpods", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("freebuds", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("wh-1000", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("wf-1000", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("buds", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("headphone", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("headset", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("earbud", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("beats", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("bose", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("耳机", "headset", WirelessTransport::Bluetooth),
+        // Keyboards
+        DeviceCompatRule::new("keyboard", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("keychron", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("nuphy", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("hhkb", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("mx keys", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("mx mechanical", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("键盘", "keyboard", WirelessTransport::Bluetooth),
+        // Mice & trackpads
+        DeviceCompatRule::new("mouse", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("trackpad", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("mx master", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("mx anywhere", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("鼠标", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("触控板", "mouse", WirelessTransport::Bluetooth),
+        // Gamepads
+        DeviceCompatRule::new("xbox", "gamepad", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("dualsense", "gamepad", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("dualshock", "gamepad", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("pro controller", "gamepad", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("gamepad", "gamepad", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("controller", "gamepad", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("手柄", "gamepad", WirelessTransport::Bluetooth),
+        // Speakers
+        DeviceCompatRule::new("speaker", "speaker", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("marshall", "speaker", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("音箱", "speaker", WirelessTransport::Bluetooth),
+    ]
+}
+
+/// Classifies a peripheral into `(category, transport)` using the pluggable rule table first,
+/// falling back to Bluetooth Class of Device (CoD) major/minor fields.
+pub fn classify_wireless_device(
+    name: &str,
+    class_of_device: u32,
+    rules: &[DeviceCompatRule],
+) -> (String, WirelessTransport) {
+    let low = name.trim().to_ascii_lowercase();
+    for rule in rules {
+        let pat = rule.name_pattern.trim().to_ascii_lowercase();
+        if !pat.is_empty() && low.contains(&pat) {
+            return (rule.category.clone(), rule.transport);
+        }
+    }
+
+    // Fallback to Bluetooth Major/Minor Class of Device bits.
+    let major = (class_of_device >> 8) & 0x1F;
+    let minor = (class_of_device >> 2) & 0x3F;
+    let category = match major {
+        0x04 => {
+            if minor == 0x05 || minor == 0x08 {
+                "speaker"
+            } else {
+                "headset"
+            }
+        }
+        0x05 => {
+            if (minor & 0x10) != 0 && (minor & 0x20) == 0 {
+                "keyboard"
+            } else if (minor & 0x20) != 0 {
+                "mouse"
+            } else if (minor & 0x03) == 0x01 || (minor & 0x03) == 0x02 {
+                "gamepad"
+            } else {
+                "peripheral"
+            }
+        }
+        _ => "peripheral",
+    };
+
+    let transport = if low.contains("2.4g") || low.contains("receiver") || low.contains("dongle") {
+        WirelessTransport::Receiver24Ghz
+    } else {
+        WirelessTransport::Bluetooth
+    };
+    (category.to_owned(), transport)
+}
+
+fn clean_device_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "无线设备".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+struct BtFindGuard(HBLUETOOTH_DEVICE_FIND);
+
+impl Drop for BtFindGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = BluetoothFindDeviceClose(self.0);
+            }
+        }
+    }
+}
+
+/// Enumerates paired/connected Bluetooth devices via Win32 `BluetoothFindFirstDevice` /
+/// `BluetoothFindNextDevice` without issuing a blocking radio inquiry.
+pub fn discover_win32_bluetooth_devices() -> Vec<RawWirelessDevice> {
+    let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: true.into(),
+        fReturnRemembered: true.into(),
+        fReturnUnknown: false.into(),
+        fReturnConnected: true.into(),
+        fIssueInquiry: false.into(),
+        cTimeoutMultiplier: 0,
+        hRadio: HANDLE::default(),
+    };
+
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+
+    let Ok(hfind) = (unsafe { BluetoothFindFirstDevice(&params, &mut info) }) else {
+        return Vec::new();
+    };
+    let _guard = BtFindGuard(hfind);
+
+    let mut out = Vec::new();
+    loop {
+        if let Some(dev) = raw_device_from_bt_info(&info) {
+            out.push(dev);
+        }
+        info = BLUETOOTH_DEVICE_INFO {
+            dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { BluetoothFindNextDevice(hfind, &mut info) }.is_err() {
+            break;
+        }
+    }
+    out
+}
+
+fn raw_device_from_bt_info(info: &BLUETOOTH_DEVICE_INFO) -> Option<RawWirelessDevice> {
+    let bytes = unsafe { info.Address.Anonymous.rgBytes };
+    let device_id = format!(
+        "bt:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        bytes[5], bytes[4], bytes[3], bytes[2], bytes[1], bytes[0]
+    );
+    let end = info
+        .szName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szName.len());
+    let name = String::from_utf16_lossy(&info.szName[..end])
+        .trim()
+        .to_owned();
+    if name.is_empty() && bytes.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(RawWirelessDevice {
+        device_id,
+        name,
+        class_of_device: info.ulClassofDevice,
+        connected: info.fConnected.as_bool(),
+        battery_percent: None,
+        transport_hint: None,
+    })
+}

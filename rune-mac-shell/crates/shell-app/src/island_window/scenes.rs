@@ -2,9 +2,9 @@
 
 use shell_ui::UiLocale;
 use shell_ui::island::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandDockMode, IslandMediaActivity,
-    IslandNetworkActivity, IslandPhase, IslandPluginCard, IslandStyleMode, NanoIslandConfig,
-    NanoIslandState,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandColorScheme, IslandDockMode,
+    IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandPluginCard, IslandShapeStyle,
+    IslandStyleMode, NanoIslandConfig, NanoIslandState,
 };
 
 use crate::startup::StartupLaunchConfig;
@@ -158,7 +158,9 @@ fn bridge_scene(s: &mut NanoIslandState, dark: bool, rt: bool, style: IslandStyl
     s.bridge_opacity.snap(1.0);
 }
 
-/// All 14 deterministic headless `--snap` scenes for window `"nano-island"`.
+/// All 27 deterministic headless `--snap` scenes for window `"nano-island"` covering
+/// Liquid Glass, Frosted Glass, Classic (Light & Dark), Reduce Transparency, Vertical,
+/// Liquid Bridge, and Edge Notch silhouettes.
 pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
     ("compact-light", |s| {
         compact_scene(s, false, false, IslandStyleMode::LiquidGlass);
@@ -170,7 +172,8 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         compact_scene(s, true, true, IslandStyleMode::LiquidGlass);
     }),
     ("compact-obsidian", |s| {
-        compact_scene(s, true, false, IslandStyleMode::ObsidianOled);
+        compact_scene(s, true, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Dark;
     }),
     ("expanded-light", |s| {
         expanded_scene(s, false, false, IslandStyleMode::LiquidGlass);
@@ -182,7 +185,24 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         expanded_scene(s, true, true, IslandStyleMode::LiquidGlass);
     }),
     ("expanded-obsidian", |s| {
-        expanded_scene(s, true, false, IslandStyleMode::ObsidianOled);
+        expanded_scene(s, true, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Dark;
+    }),
+    ("expanded-frosted-light", |s| {
+        expanded_scene(s, false, false, IslandStyleMode::Frosted);
+        s.config.color_scheme = IslandColorScheme::Light;
+    }),
+    ("expanded-frosted-dark", |s| {
+        expanded_scene(s, true, false, IslandStyleMode::Frosted);
+        s.config.color_scheme = IslandColorScheme::Dark;
+    }),
+    ("expanded-classic-light", |s| {
+        expanded_scene(s, false, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Light;
+    }),
+    ("expanded-classic-dark", |s| {
+        expanded_scene(s, true, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Dark;
     }),
     ("vertical-light", |s| vertical_scene(s, false)),
     ("vertical-dark", |s| vertical_scene(s, true)),
@@ -196,7 +216,49 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         bridge_scene(s, true, true, IslandStyleMode::LiquidGlass);
     }),
     ("bridge-obsidian", |s| {
-        bridge_scene(s, true, false, IslandStyleMode::ObsidianOled);
+        bridge_scene(s, true, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Dark;
+    }),
+    ("notch-compact-obsidian", |s| {
+        compact_scene(s, true, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Dark;
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("notch-compact-light", |s| {
+        compact_scene(s, false, false, IslandStyleMode::LiquidGlass);
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("notch-expanded-obsidian", |s| {
+        expanded_scene(s, true, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Dark;
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("notch-expanded-light", |s| {
+        expanded_scene(s, false, false, IslandStyleMode::LiquidGlass);
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("notch-expanded-dark", |s| {
+        expanded_scene(s, true, false, IslandStyleMode::LiquidGlass);
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("notch-expanded-rt", |s| {
+        expanded_scene(s, true, true, IslandStyleMode::LiquidGlass);
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("notch-frosted-light", |s| {
+        expanded_scene(s, false, false, IslandStyleMode::Frosted);
+        s.config.color_scheme = IslandColorScheme::Light;
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("notch-frosted-dark", |s| {
+        expanded_scene(s, true, false, IslandStyleMode::Frosted);
+        s.config.color_scheme = IslandColorScheme::Dark;
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("notch-classic-light", |s| {
+        expanded_scene(s, false, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Light;
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
     }),
 ];
 
@@ -213,7 +275,9 @@ pub(crate) fn resolve_headless_island_size_dip(
             && launch_cfg.targeted_window.as_deref() == Some("nano-island")
             && let Some(scene_name) = launch_cfg.targeted_scene.as_deref()
         {
-            if scene_name.starts_with("expanded-") {
+            if scene_name.starts_with("expanded-")
+                || (scene_name.starts_with("notch-") && !scene_name.starts_with("notch-compact-"))
+            {
                 return ISLAND_EXPANDED_SCENE_SIZE_DIP;
             }
             if scene_name.starts_with("vertical-") {
@@ -221,6 +285,9 @@ pub(crate) fn resolve_headless_island_size_dip(
             }
             if scene_name.starts_with("bridge-") {
                 return ISLAND_BRIDGE_SCENE_SIZE_DIP;
+            }
+            if scene_name.starts_with("notch-compact-") {
+                return (300.0, 64.0);
             }
             return ISLAND_COMPACT_SCENE_SIZE_DIP;
         }

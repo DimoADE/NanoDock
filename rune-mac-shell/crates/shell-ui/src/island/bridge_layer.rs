@@ -4,11 +4,12 @@ use macos_kit::MacIcon;
 use macos_optical::{LiquidBridgeSpec, MacosOpticalElExt, smooth_k_for_gap_dip};
 use rune::{Cx, El, Spring, TextStyle, Transition, el, icon, row, text};
 
-use crate::colors::island_palette;
+use crate::colors::island_palette_for_style_tinted;
 
 use super::capsule::{render_compact_capsule, render_hidden_edge_strip, render_vertical_capsule};
 use super::copy::island_copy;
 use super::expanded::render_expanded_card;
+use super::overlays::{render_alert_banner, should_render_piercing_banner};
 use super::state::{IslandPhase, IslandStyleMode, NanoIslandState};
 
 /// Builds the [`LiquidBridgeSpec`] connecting the main capsule (`main_rect`) and a dragged
@@ -27,27 +28,58 @@ pub fn build_liquid_bridge_spec(
     } else {
         0.0
     };
-    let radius_a = main_rect[2].min(main_rect[3]) * 0.5;
+    let is_notch = s.config.shape_style.is_edge_notch();
+    let radius_a = if is_notch {
+        if s.phase == IslandPhase::Expanded {
+            24.0
+        } else {
+            (main_rect[2].min(main_rect[3]) * 0.44).clamp(10.0, 16.0)
+        }
+    } else {
+        main_rect[2].min(main_rect[3]) * 0.5
+    };
     let radius_b = detached_rect[2].min(detached_rect[3]) * 0.5;
 
-    match s.config.style_mode {
-        IslandStyleMode::ObsidianOled => LiquidBridgeSpec::obsidian(
+    let dark = s.effective_dark();
+    let spec = match s.config.style_mode {
+        IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
+            LiquidBridgeSpec::liquid_glass(
+                main_rect,
+                radius_a,
+                detached_rect,
+                radius_b,
+                smooth_k,
+                dark,
+                s.reduce_transparency,
+            )
+        }
+        IslandStyleMode::Frosted => LiquidBridgeSpec::frosted_glass(
             main_rect,
             radius_a,
             detached_rect,
             radius_b,
             smooth_k,
+            dark,
             s.reduce_transparency,
         ),
-        IslandStyleMode::LiquidGlass => LiquidBridgeSpec::liquid_glass(
+        IslandStyleMode::Classic | IslandStyleMode::CreamWarm => LiquidBridgeSpec::classic(
             main_rect,
             radius_a,
             detached_rect,
             radius_b,
             smooth_k,
-            s.dark_mode,
+            if s.config.style_mode.is_cream_warm() {
+                false
+            } else {
+                dark
+            },
             s.reduce_transparency,
         ),
+    };
+    if is_notch {
+        spec.with_notch_edge(s.config.dock_mode.notch_edge_code())
+    } else {
+        spec
     }
 }
 
@@ -91,10 +123,12 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         s.canvas_size_dip.0.max(1.0),
         s.canvas_size_dip.1.max(1.0),
     );
-    let palette = island_palette(
-        s.dark_mode,
-        s.config.style_mode.is_obsidian(),
+    let dark = s.effective_dark();
+    let palette = island_palette_for_style_tinted(
+        dark,
+        s.config.style_mode,
         s.reduce_transparency,
+        s.hub.album_accent_rgb,
     );
     let rect = s.current_capsule_rect_dip(canvas_w, canvas_h);
 
@@ -128,6 +162,21 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         }
     };
     root = root.child(primary);
+
+    if s.phase != IslandPhase::Expanded
+        && should_render_piercing_banner(s)
+        && let Some(alert) = &s.hub.active_alert
+    {
+        let bw = 276.0_f32.min((canvas_w - 16.0).max(120.0));
+        let bx = (rect[0] + (rect[2] - bw) * 0.5).clamp(8.0, (canvas_w - bw - 8.0).max(8.0));
+        let by = (rect[1] + rect[3] + 6.0).min((canvas_h - 60.0).max(4.0));
+        root = root.child(
+            el().key("island-piercing-alert-wrap")
+                .absolute(bx, by)
+                .w(bw)
+                .child(render_alert_banner(s, alert, &palette)),
+        );
+    }
 
     if s.phase == IslandPhase::BridgingMerge {
         let copy = island_copy(s.locale);

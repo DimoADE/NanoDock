@@ -7,6 +7,25 @@ use std::sync::Arc;
 use macos_kit::Spring2D;
 use shell_widget_ir::{CallbackToken, WidgetTree};
 
+/// Built-in page ID for the Media & Lyrics carousel page.
+pub const ISLAND_PAGE_MEDIA: &str = "__media__";
+/// Built-in page ID for the File Drop Shelf & Rich Clipboard page.
+pub const ISLAND_PAGE_SHELF_CLIP: &str = "__shelf_clip__";
+/// Built-in page ID for the Multi-Account IMAP Mail & OTP page.
+pub const ISLAND_PAGE_MAIL: &str = "__mail__";
+/// Built-in page ID for the Calendar, Repeating Todos & Health Rhythm page.
+pub const ISLAND_PAGE_DAILY: &str = "__daily__";
+/// Built-in page ID for the AI Quota & Coding Agent Hub page.
+pub const ISLAND_PAGE_AI: &str = "__ai__";
+/// Built-in page ID for the System Performance, Top Processes & Dev Ports page.
+pub const ISLAND_PAGE_PERFORMANCE: &str = "__performance__";
+/// Built-in page ID for the Wireless Peripherals, IM Unread & Privacy page.
+pub const ISLAND_PAGE_DEVICES: &str = "__devices__";
+/// Built-in page ID for the Live Network Speed carousel page.
+pub const ISLAND_PAGE_NETWORK: &str = "__network__";
+/// Cooldown (seconds) between discrete wheel page flips to prevent trackpad multi-skip.
+pub const ISLAND_WHEEL_FLIP_COOLDOWN_SECS: f64 = 0.18;
+
 /// Edge-to-edge proximity distance (DIP) that activates the liquid merge bridge.
 pub const ISLAND_BRIDGE_ACTIVATE_GAP_DIP: f32 = 64.0;
 /// Edge-to-edge proximity distance (DIP) that releases the liquid merge bridge (hysteresis).
@@ -27,8 +46,8 @@ pub const ISLAND_VERTICAL_W_DIP: f32 = 40.0;
 pub const ISLAND_VERTICAL_H_DIP: f32 = 168.0;
 /// Default expanded interactive card width in DIP.
 pub const ISLAND_EXPANDED_W_DIP: f32 = 356.0;
-/// Default expanded interactive card height in DIP.
-pub const ISLAND_EXPANDED_H_DIP: f32 = 188.0;
+/// Default expanded interactive card height in DIP (includes bottom pagination dots).
+pub const ISLAND_EXPANDED_H_DIP: f32 = 200.0;
 /// Default standalone detached floating module width in DIP.
 pub const ISLAND_DETACHED_W_DIP: f32 = 196.0;
 /// Default standalone detached floating module height in DIP.
@@ -45,26 +64,110 @@ pub enum IslandPhase {
     BridgingMerge,
 }
 
+/// Silhouette shape of NanoIsland: floating rounded capsule vs flush screen-edge notch with
+/// concave outer ears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IslandShapeStyle {
+    #[default]
+    Capsule,
+    EdgeNotch,
+}
+
+impl IslandShapeStyle {
+    #[inline]
+    pub const fn from_pref(raw: u32) -> Self {
+        match raw {
+            1 => Self::EdgeNotch,
+            _ => Self::Capsule,
+        }
+    }
+
+    #[inline]
+    pub const fn is_edge_notch(self) -> bool {
+        matches!(self, Self::EdgeNotch)
+    }
+}
+
 /// Optical material theme for NanoIsland surfaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum IslandStyleMode {
     #[default]
     LiquidGlass,
-    ObsidianOled,
+    Classic,
+    Frosted,
+    CreamWarm,
+    FloatingCloud,
 }
 
 impl IslandStyleMode {
     #[inline]
     pub const fn from_pref(raw: u32) -> Self {
         match raw {
-            1 => Self::ObsidianOled,
+            1 => Self::Classic,
+            2 => Self::Frosted,
+            3 => Self::CreamWarm,
+            4 => Self::FloatingCloud,
             _ => Self::LiquidGlass,
         }
     }
 
     #[inline]
+    pub const fn is_classic(self) -> bool {
+        matches!(self, Self::Classic)
+    }
+
+    #[inline]
+    pub const fn is_frosted(self) -> bool {
+        matches!(self, Self::Frosted)
+    }
+
+    #[inline]
+    pub const fn is_liquid_glass(self) -> bool {
+        matches!(self, Self::LiquidGlass)
+    }
+
+    #[inline]
+    pub const fn is_cream_warm(self) -> bool {
+        matches!(self, Self::CreamWarm)
+    }
+
+    #[inline]
+    pub const fn is_floating_cloud(self) -> bool {
+        matches!(self, Self::FloatingCloud)
+    }
+
+    #[inline]
     pub const fn is_obsidian(self) -> bool {
-        matches!(self, Self::ObsidianOled)
+        self.is_classic()
+    }
+}
+
+/// Appearance polarity override for NanoIsland surfaces (System / Light / Dark).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IslandColorScheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl IslandColorScheme {
+    #[inline]
+    pub const fn from_pref(raw: u32) -> Self {
+        match raw {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    #[inline]
+    pub const fn resolve_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
     }
 }
 
@@ -94,6 +197,18 @@ impl IslandDockMode {
     #[inline]
     pub const fn is_vertical(&self) -> bool {
         matches!(self, Self::LeftVertical | Self::RightVertical)
+    }
+
+    /// Returns the `LiquidBridgeSpec::with_notch_edge` edge code (`1`=Top, `2`=Bottom,
+    /// `3`=Left, `4`=Right).
+    #[inline]
+    pub const fn notch_edge_code(self) -> u8 {
+        match self {
+            Self::TopMenubarFusion | Self::TopFloating => 1,
+            Self::BottomEdge => 2,
+            Self::LeftVertical => 3,
+            Self::RightVertical => 4,
+        }
     }
 }
 
@@ -208,6 +323,7 @@ pub type IslandStringCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type IslandPointCallback = Arc<dyn Fn([f32; 2]) + Send + Sync>;
 pub type IslandHitRectsCallback = Arc<dyn Fn(Vec<[f32; 4]>) + Send + Sync>;
 pub type IslandPhaseCallback = Arc<dyn Fn(IslandPhase) + Send + Sync>;
+pub type IslandHubActionCallback = Arc<dyn Fn(shell_island_core::IslandAction) + Send + Sync>;
 
 /// Host callback bindings invoked by declarative NanoIsland interactions.
 #[derive(Clone, Default)]
@@ -224,6 +340,7 @@ pub struct IslandCallbacks {
     pub on_recall_all_detached: Option<IslandSimpleCallback>,
     pub on_hit_rects_changed: Option<IslandHitRectsCallback>,
     pub on_phase_changed: Option<IslandPhaseCallback>,
+    pub on_hub_action: Option<IslandHubActionCallback>,
 }
 
 impl fmt::Debug for IslandCallbacks {
@@ -241,6 +358,7 @@ impl fmt::Debug for IslandCallbacks {
             .field("on_recall_all_detached", &self.on_recall_all_detached.is_some())
             .field("on_hit_rects_changed", &self.on_hit_rects_changed.is_some())
             .field("on_phase_changed", &self.on_phase_changed.is_some())
+            .field("on_hub_action", &self.on_hub_action.is_some())
             .finish()
     }
 }
@@ -248,7 +366,9 @@ impl fmt::Debug for IslandCallbacks {
 /// Pure-Rust mirror of `NanoIslandPreferences` visual & interaction settings (zero Win32 deps).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NanoIslandConfig {
+    pub shape_style: IslandShapeStyle,
     pub style_mode: IslandStyleMode,
+    pub color_scheme: IslandColorScheme,
     pub dock_mode: IslandDockMode,
     pub horizontal_align: IslandAlign,
     pub scale_percent: u32,
@@ -267,7 +387,9 @@ pub struct NanoIslandConfig {
 impl Default for NanoIslandConfig {
     fn default() -> Self {
         Self {
+            shape_style: IslandShapeStyle::Capsule,
             style_mode: IslandStyleMode::LiquidGlass,
+            color_scheme: IslandColorScheme::System,
             dock_mode: IslandDockMode::TopMenubarFusion,
             horizontal_align: IslandAlign::Center,
             scale_percent: 100,
@@ -281,6 +403,63 @@ impl Default for NanoIslandConfig {
             show_media_lyrics: true,
             show_network_speed: true,
             show_system_hud: true,
+        }
+    }
+}
+
+/// NanoIsland v2 modular page switches, resident bar ordering, and privacy/OLED toggles.
+/// Kept separate from [`NanoIslandConfig`] so existing callers stay 100% source-compatible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NanoIslandV2Config {
+    pub enable_shelf_clip: bool,
+    pub enable_mail: bool,
+    pub enable_daily: bool,
+    pub enable_ai: bool,
+    pub enable_performance: bool,
+    pub enable_devices: bool,
+    pub oled_pixel_shift: bool,
+    pub exclude_from_capture: bool,
+    pub show_resident_clock: bool,
+    pub show_resident_lunar: bool,
+    pub show_resident_weather: bool,
+    pub page_order: Vec<String>,
+    pub resident_order: Vec<shell_island_core::IslandResidentKind>,
+}
+
+impl Default for NanoIslandV2Config {
+    fn default() -> Self {
+        Self {
+            enable_shelf_clip: false,
+            enable_mail: false,
+            enable_daily: false,
+            enable_ai: false,
+            enable_performance: false,
+            enable_devices: false,
+            oled_pixel_shift: false,
+            exclude_from_capture: false,
+            show_resident_clock: true,
+            show_resident_lunar: false,
+            show_resident_weather: true,
+            page_order: shell_island_core::DEFAULT_PAGE_ORDER
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            resident_order: shell_island_core::DEFAULT_RESIDENT_ORDER.to_vec(),
+        }
+    }
+}
+
+impl NanoIslandV2Config {
+    /// Returns a preset with all 6 modular v2 pages enabled (used by runtime defaults & studio).
+    pub fn all_enabled() -> Self {
+        Self {
+            enable_shelf_clip: true,
+            enable_mail: true,
+            enable_daily: true,
+            enable_ai: true,
+            enable_performance: true,
+            enable_devices: true,
+            ..Self::default()
         }
     }
 }

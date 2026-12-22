@@ -26,6 +26,20 @@ shell-archive = { path = "crates/shell-archive" }
 shell-appmgr = { path = "crates/shell-appmgr" }
 shell-capture = { path = "crates/shell-capture" }
 shell-search = { path = "crates/shell-search", default-features = false }
+shell-island-core = { path = "crates/shell-island-core" }
+shell-island-shelf = { path = "crates/shell-island-shelf" }
+shell-island-mail = { path = "crates/shell-island-mail" }
+shell-island-daily = { path = "crates/shell-island-daily" }
+shell-island-ai = { path = "crates/shell-island-ai" }
+shell-island-sense = { path = "crates/shell-island-sense" }
+
+# Shared utility crates already pinned in Cargo.lock for island services.
+base64 = "0.22"
+native-tls = "0.2"
+percent-encoding = "2"
+roxmltree = "0.21"
+time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
+uuid = { version = "1", features = ["v4"] }
 
 # Archive crates (pure Rust, MIT/Apache-2.0, zero C/C++ build dependencies).
 zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto", "time"] }

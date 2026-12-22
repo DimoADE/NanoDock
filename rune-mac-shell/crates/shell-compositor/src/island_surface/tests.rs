@@ -1,14 +1,20 @@
+use std::path::PathBuf;
+
+use super::controller::CaptureExclusionCache;
 use super::*;
+use crate::CompositorError;
 use crate::backdrop::{BackdropRegion, BackdropStyle};
-use crate::hit_test::RectPx;
+use crate::hit_test::{DockDropFilesEvent, RectPx};
 use crate::window_style::total_set_window_pos_count;
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT,
-    IsWindowVisible, MA_NOACTIVATE, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    HTCLIENT, HTTRANSPARENT, IsWindowVisible, MA_NOACTIVATE, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    SendMessageTimeoutW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::w;
@@ -26,6 +32,7 @@ fn base_input() -> IslandPlacementInput {
         island_edge: IslandDockEdge::TopMenubarFusion,
         align: IslandHorizontalAlign::Center,
         scale_factor: 1.0,
+        flush_to_edge: false,
     }
 }
 
@@ -124,6 +131,58 @@ fn vertical_and_bottom_edges_avoid_dock_on_same_edge_only() {
     bot_in.dock_rect_px = Some(RectPx::new(0, 200, 74, 880));
     let r_bot_diff = compute_island_window_rect_px(&bot_in);
     assert_eq!(r_bot_diff.bottom, 1080 - 12);
+}
+
+#[test]
+fn flush_to_edge_aligns_zero_gap_on_all_edges_while_preserving_floating_margins() {
+    // TopMenubarFusion & TopFloating: flush_to_edge aligns top == monitor_bounds_px.top (0 px gap).
+    let mut top_in = base_input();
+    top_in.island_edge = IslandDockEdge::TopFloating;
+    top_in.menubar_height_px = 40;
+    top_in.surface_size_px = (240, 36);
+    assert_eq!(compute_island_window_rect_px(&top_in).top, 48); // floating keeps menubar + 8px gap
+    top_in.flush_to_edge = true;
+    assert_eq!(compute_island_window_rect_px(&top_in).top, 0);
+
+    top_in.island_edge = IslandDockEdge::TopMenubarFusion;
+    assert_eq!(compute_island_window_rect_px(&top_in).top, 0);
+
+    // BottomEdge: flush_to_edge aligns bottom == monitor_bounds_px.bottom, still clears same-edge Dock.
+    let mut bot_in = base_input();
+    bot_in.island_edge = IslandDockEdge::BottomEdge;
+    bot_in.surface_size_px = (260, 40);
+    assert_eq!(compute_island_window_rect_px(&bot_in).bottom, 1080 - 12);
+    bot_in.flush_to_edge = true;
+    let r_bot_flush = compute_island_window_rect_px(&bot_in);
+    assert_eq!(r_bot_flush.bottom, 1080);
+    assert_eq!(r_bot_flush.top, 1080 - 40);
+
+    bot_in.dock_edge = Some(IslandDockEdge::BottomEdge);
+    bot_in.dock_rect_px = Some(RectPx::new(560, 1004, 1360, 1076));
+    let r_bot_dock = compute_island_window_rect_px(&bot_in);
+    assert_eq!(r_bot_dock.bottom, 1004 - 8);
+
+    // LeftVertical: flush_to_edge aligns left == monitor_bounds_px.left, still clears same-edge Dock.
+    let mut left_in = base_input();
+    left_in.island_edge = IslandDockEdge::LeftVertical;
+    left_in.surface_size_px = (48, 220);
+    assert_eq!(compute_island_window_rect_px(&left_in).left, 12);
+    left_in.flush_to_edge = true;
+    assert_eq!(compute_island_window_rect_px(&left_in).left, 0);
+
+    left_in.dock_edge = Some(IslandDockEdge::LeftVertical);
+    left_in.dock_rect_px = Some(RectPx::new(0, 200, 74, 880));
+    assert_eq!(compute_island_window_rect_px(&left_in).left, 82);
+
+    // RightVertical: flush_to_edge aligns right == monitor_bounds_px.right (left == right - w).
+    let mut right_in = base_input();
+    right_in.island_edge = IslandDockEdge::RightVertical;
+    right_in.surface_size_px = (48, 220);
+    assert_eq!(compute_island_window_rect_px(&right_in).right, 1920 - 12);
+    right_in.flush_to_edge = true;
+    let r_right_flush = compute_island_window_rect_px(&right_in);
+    assert_eq!(r_right_flush.left, 1920 - 48);
+    assert_eq!(r_right_flush.right, 1920);
 }
 
 #[test]
@@ -389,6 +448,46 @@ fn live_island_surface_controller_styles_hit_regions_bounds_dedup_and_hide() {
     ctrl.ensure_topmost().expect("ensure_topmost");
     ctrl.yield_below_screenshot(None).expect("yield_below_screenshot");
 
+    // Capture exclusion (WDA_EXCLUDEFROMCAPTURE) cached toggle on live HWND.
+    assert!(!ctrl.is_excluded_from_capture());
+    ctrl.set_exclude_from_capture(false)
+        .expect("initial false is cached no-op");
+    if ctrl.set_exclude_from_capture(true).is_ok() {
+        assert!(ctrl.is_excluded_from_capture());
+        let mut affinity: u32 = 0;
+        if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok() {
+            assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
+        }
+        // Repeated true is a cached no-op.
+        ctrl.set_exclude_from_capture(true)
+            .expect("cached true no-op");
+        ctrl.set_exclude_from_capture(false)
+            .expect("restore WDA_NONE");
+        assert!(!ctrl.is_excluded_from_capture());
+        if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok() {
+            assert_eq!(affinity, WDA_NONE.0);
+        }
+    }
+
+    // File drop (WM_DROPFILES / DragAcceptFiles) toggle updates WS_EX_ACCEPTFILES cleanly.
+    assert!(!ctrl.is_file_drop_enabled());
+    ctrl.set_file_drop_enabled(true);
+    assert!(ctrl.is_file_drop_enabled());
+    let ex_drop_on = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    assert_ne!(
+        ex_drop_on & WS_EX_ACCEPTFILES.0,
+        0,
+        "set_file_drop_enabled(true) must set WS_EX_ACCEPTFILES"
+    );
+    ctrl.set_file_drop_enabled(false);
+    assert!(!ctrl.is_file_drop_enabled());
+    let ex_drop_off = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    assert_eq!(
+        ex_drop_off & WS_EX_ACCEPTFILES.0,
+        0,
+        "set_file_drop_enabled(false) must clear WS_EX_ACCEPTFILES"
+    );
+
     ctrl.hide().expect("hide");
     assert!(!ctrl.is_visible());
     assert!(ctrl.is_paint_suppressed());
@@ -398,4 +497,122 @@ fn live_island_surface_controller_styles_hit_regions_bounds_dedup_and_hide() {
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
+}
+
+#[test]
+fn apply_oled_shift_px_shifts_and_clamps_strictly_inside_monitor_bounds() {
+    let mon = RectPx::new(0, 0, 1920, 1080);
+    let center = RectPx::new(860, 40, 1060, 76);
+
+    // Interior shift preserves exact dimensions.
+    let shifted = apply_oled_shift_px(center, 3, -2, mon);
+    assert_eq!(shifted, RectPx::new(863, 38, 1063, 74));
+    assert_eq!((shifted.width(), shifted.height()), (200, 36));
+
+    // Top-left edge clamping prevents negative out-of-bounds.
+    let top_left = RectPx::new(0, 0, 200, 36);
+    assert_eq!(
+        apply_oled_shift_px(top_left, -4, -3, mon),
+        RectPx::new(0, 0, 200, 36)
+    );
+
+    // Bottom-right edge clamping prevents exceeding monitor right/bottom.
+    let bot_right = RectPx::new(1720, 1044, 1920, 1080);
+    assert_eq!(
+        apply_oled_shift_px(bot_right, 5, 5, mon),
+        RectPx::new(1720, 1044, 1920, 1080)
+    );
+
+    // Negative-X secondary monitor clamping.
+    let left_mon = RectPx::new(-1920, 0, 0, 1080);
+    let neg_rect = RectPx::new(-1920, 1040, -1720, 1076);
+    assert_eq!(
+        apply_oled_shift_px(neg_rect, -8, 10, left_mon),
+        RectPx::new(-1920, 1044, -1720, 1080)
+    );
+
+    // Extreme shifts never overflow i32 and remain strictly inside monitor bounds.
+    let extreme_pos = apply_oled_shift_px(center, i32::MAX, i32::MAX, mon);
+    assert_eq!(extreme_pos, RectPx::new(1720, 1044, 1920, 1080));
+    let extreme_neg = apply_oled_shift_px(center, i32::MIN, i32::MIN, mon);
+    assert_eq!(extreme_neg, RectPx::new(0, 0, 200, 36));
+
+    // Oversized rect is safely clamped to monitor bounds; empty rects return unchanged.
+    let oversized = RectPx::new(-100, -50, 2500, 1500);
+    assert_eq!(apply_oled_shift_px(oversized, 2, 2, mon), mon);
+    assert_eq!(
+        apply_oled_shift_px(RectPx::default(), 2, 2, mon),
+        RectPx::default()
+    );
+    assert_eq!(apply_oled_shift_px(center, 2, 2, RectPx::default()), center);
+}
+
+#[test]
+fn capture_exclusion_cache_dedups_calls_and_preserves_state_on_error() {
+    let mut cache = CaptureExclusionCache::new();
+    let mut calls = Vec::new();
+
+    assert!(!cache.is_excluded());
+    // Same as default (false) -> 0 calls.
+    assert!(!cache.apply_if_changed(false, |v| {
+        calls.push(v);
+        Ok(())
+    }).expect("noop false"));
+    assert!(calls.is_empty());
+
+    // Transition false -> true triggers apply once.
+    assert!(cache.apply_if_changed(true, |v| {
+        calls.push(v);
+        Ok(())
+    }).expect("enable true"));
+    assert!(cache.is_excluded());
+    assert_eq!(calls, vec![true]);
+
+    // Repeated true is a cached no-op.
+    assert!(!cache.apply_if_changed(true, |v| {
+        calls.push(v);
+        Ok(())
+    }).expect("cached true"));
+    assert_eq!(calls, vec![true]);
+
+    // Failed apply must NOT flip cached state, allowing subsequent retry.
+    let err = cache.apply_if_changed(false, |_| Err(CompositorError::InvalidHwnd(0)));
+    assert!(err.is_err());
+    assert!(cache.is_excluded());
+
+    // Successful retry false commits cached state.
+    assert!(cache.apply_if_changed(false, |v| {
+        calls.push(v);
+        Ok(())
+    }).expect("disable false"));
+    assert!(!cache.is_excluded());
+    assert_eq!(calls, vec![true, false]);
+}
+
+#[test]
+fn file_drop_helpers_handle_null_hdrop_and_convert_multi_paths() {
+    let null_paths = unsafe { extract_hdrop_paths(HDROP(std::ptr::null_mut())) };
+    assert!(null_paths.is_empty());
+    let zero_wparam = unsafe { extract_hdrop_paths_from_wparam(0) };
+    assert!(zero_wparam.is_empty());
+
+    let ev = DockDropFilesEvent {
+        paths: vec![
+            PathBuf::from(r"C:\Users\Demo\report.pdf"),
+            PathBuf::from(""),
+            PathBuf::from(r"D:\Workspace\Folder"),
+        ],
+        client_x_px: 120,
+        client_y_px: 20,
+        client_x_dip: 80.0,
+        client_y_dip: 13.3,
+        dpi_scale: 1.5,
+    };
+    assert_eq!(
+        drop_event_paths_as_strings(&ev),
+        vec![
+            r"C:\Users\Demo\report.pdf".to_owned(),
+            r"D:\Workspace\Folder".to_owned(),
+        ]
+    );
 }

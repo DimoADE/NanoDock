@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE,
 };
 
 use crate::backdrop::{
@@ -41,6 +42,37 @@ struct CachedBoundsState {
     visible: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct CaptureExclusionCache {
+    excluded: bool,
+}
+
+impl CaptureExclusionCache {
+    pub(super) const fn new() -> Self {
+        Self { excluded: false }
+    }
+
+    #[inline]
+    pub(super) const fn is_excluded(&self) -> bool {
+        self.excluded
+    }
+
+    /// Invokes `apply(exclude)` only when `exclude` differs from the cached state, committing
+    /// the new state strictly after `apply` succeeds. Returns `Ok(true)` if applied, `Ok(false)`
+    /// on a cached no-op.
+    pub(super) fn apply_if_changed<F>(&mut self, exclude: bool, apply: F) -> Result<bool>
+    where
+        F: FnOnce(bool) -> Result<()>,
+    {
+        if self.excluded == exclude {
+            return Ok(false);
+        }
+        apply(exclude)?;
+        self.excluded = exclude;
+        Ok(true)
+    }
+}
+
 /// Win32 + DirectComposition surface controller for a NanoIsland overlay HWND (main capsule,
 /// detached floating pill, or same-monitor metaball bridge canvas).
 pub struct IslandSurfaceController {
@@ -51,6 +83,7 @@ pub struct IslandSurfaceController {
     backdrop: Option<HostBackdropController>,
     backdrop_style: BackdropStyle,
     backdrop_enabled: bool,
+    capture_exclusion: CaptureExclusionCache,
     visible: AtomicBool,
     bounds_cache: Mutex<CachedBoundsState>,
 }
@@ -108,6 +141,7 @@ impl IslandSurfaceController {
             backdrop,
             backdrop_style: style,
             backdrop_enabled: true,
+            capture_exclusion: CaptureExclusionCache::new(),
             visible: AtomicBool::new(false),
             bounds_cache: Mutex::new(CachedBoundsState::default()),
         })
@@ -278,6 +312,55 @@ impl IslandSurfaceController {
     /// Temporarily yields Z-order below an active screenshot capture overlay.
     pub fn yield_below_screenshot(&self, target_hwnd: Option<isize>) -> Result<()> {
         yield_shell_overlay_below_screenshot(self.hwnd, target_hwnd)
+    }
+
+    /// Toggles `WDA_EXCLUDEFROMCAPTURE` vs `WDA_NONE` via `SetWindowDisplayAffinity` so the
+    /// NanoIsland surface can be hidden from screen recordings and screenshots.
+    ///
+    /// Cached internally to avoid redundant Win32 calls when the desired state is unchanged.
+    pub fn set_exclude_from_capture(&mut self, exclude: bool) -> Result<()> {
+        let hwnd = self.hwnd;
+        let _ = self.capture_exclusion.apply_if_changed(exclude, |target| {
+            let hwnd_win = validate_hwnd(hwnd)?;
+            let affinity = if target {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            // SAFETY: `hwnd_win` passed `IsWindow` validation and belongs to the current process.
+            unsafe { SetWindowDisplayAffinity(hwnd_win, affinity) }.map_err(|e| {
+                CompositorError::win32(
+                    "SetWindowDisplayAffinity(island_surface::set_exclude_from_capture)",
+                    e.to_string(),
+                )
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Returns `true` if `WDA_EXCLUDEFROMCAPTURE` is currently active on this island surface.
+    #[inline]
+    pub fn is_excluded_from_capture(&self) -> bool {
+        self.capture_exclusion.is_excluded()
+    }
+
+    /// Enables or disables Win32 `WM_DROPFILES` (`DragAcceptFiles`) on this island surface.
+    ///
+    /// When enabled, dropped file/folder batches are decoded cleanly with RAII `DragFinish` and
+    /// forwarded through the installed [`DockSurfaceEventHook`] as
+    /// [`crate::DockSurfaceEvent::DropFiles`].
+    pub fn set_file_drop_enabled(&mut self, enabled: bool) {
+        if self.click_through.is_file_drop_enabled() == enabled {
+            return;
+        }
+        let _ = self.click_through.set_file_drop_enabled(enabled);
+    }
+
+    /// Returns `true` if `WM_DROPFILES` (`DragAcceptFiles`) is currently enabled on this island
+    /// surface.
+    #[inline]
+    pub fn is_file_drop_enabled(&self) -> bool {
+        self.click_through.is_file_drop_enabled()
     }
 
     /// Updates the cached per-monitor DPI scale factor for backdrop geometry and Win32 pointer

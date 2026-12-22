@@ -94,7 +94,12 @@ fn build_sidebar_group(s: &Gallery, mut list: El, nc: bool, theme: &MacTheme) ->
     let cats = s.categories_for(nc);
     let mut root_item = MacSidebarItem::new(key, label)
         .icon(root_icon)
-        .selected(!s.workshop.active && s.notifications == nc && s.category.is_none())
+        .selected(
+            !s.workshop.active
+                && !s.island_studio.active
+                && s.notifications == nc
+                && s.category.is_none(),
+        )
         .on_select(move |g: &mut Gallery| g.select(nc, None));
     if !cats.is_empty() {
         root_item = root_item
@@ -117,7 +122,12 @@ fn build_sidebar_group(s: &Gallery, mut list: El, nc: bool, theme: &MacTheme) ->
             )
             .icon(category_icon(category))
             .depth(1)
-            .selected(!s.workshop.active && s.notifications == nc && s.category == Some(category))
+            .selected(
+                !s.workshop.active
+                    && !s.island_studio.active
+                    && s.notifications == nc
+                    && s.category == Some(category),
+            )
             .on_select(move |g: &mut Gallery| g.select(nc, Some(category)));
             list = list.child(item.build(theme));
         }
@@ -141,6 +151,13 @@ pub(super) fn gallery_navigation(s: &Gallery, theme: &MacTheme) -> El {
     list = list.child(el().h(10.));
     list = build_sidebar_group(s, list, true, theme);
     list = list.child(el().h(10.));
+    list = list.child(
+        MacSidebarItem::new("gallery-island", Label::NanoIslandGroup.text(s.locale))
+            .icon(&MacIcon::ISLAND_PILL)
+            .selected(s.island_studio.active)
+            .on_select(|g: &mut Gallery| g.select_island())
+            .build(theme),
+    );
     let ws_label = match s.locale {
         UiLocale::ZhCn => "创意工坊",
         UiLocale::ZhTw | UiLocale::ZhHk => "創意工坊",
@@ -149,7 +166,7 @@ pub(super) fn gallery_navigation(s: &Gallery, theme: &MacTheme) -> El {
     list = list.child(
         MacSidebarItem::new("gallery-workshop", ws_label)
             .icon(icon_for_sf_symbol(SfSymbol::Sparkles))
-            .selected(s.workshop.active)
+            .selected(s.workshop.active && !s.island_studio.active)
             .on_select(|g: &mut Gallery| g.select_workshop())
             .build(theme),
     );

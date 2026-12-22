@@ -1,5 +1,6 @@
 //! Independent widget library. Only Save hands the edited order and card styles to the shell.
 use super::{
+    gallery_island::{GalleryIslandState, render_gallery_island_pane},
     gallery_window_nav::gallery_navigation,
     gallery_workshop::{WorkshopState, render_workshop_pane},
     widget_gallery::localized_size_label,
@@ -108,6 +109,7 @@ pub struct Gallery {
     pub positions: Vec<[f32; 4]>,
     pub query: rune::TextEdit,
     pub island_only: bool,
+    pub island_studio: GalleryIslandState,
     pub workshop: WorkshopState,
 }
 
@@ -139,6 +141,7 @@ impl Default for Gallery {
             positions: Vec::new(),
             query: rune::TextEdit::default(),
             island_only: false,
+            island_studio: GalleryIslandState::default(),
             workshop: WorkshopState::default(),
         }
     }
@@ -146,6 +149,7 @@ impl Default for Gallery {
 
 impl Gallery {
     pub fn select(&mut self, nc: bool, category: Option<WidgetCategory>) {
+        self.island_studio.active = false;
         self.workshop.active = false;
         self.notifications = nc;
         self.category = category;
@@ -931,18 +935,22 @@ pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
         ..Default::default()
     };
     let strings = s.locale.strings();
-    let main_pane = if s.workshop.active {
-        render_workshop_pane(s, lib_w, body_h, &theme)
+    let content = if s.island_studio.active {
+        render_gallery_island_pane(s, (width - SIDEBAR_W).max(320.), body_h, &theme)
     } else {
-        s.library(lib_w, body_h, divider_x, win_size, &theme)
+        let main_pane = if s.workshop.active {
+            render_workshop_pane(s, lib_w, body_h, &theme)
+        } else {
+            s.library(lib_w, body_h, divider_x, win_size, &theme)
+        };
+        row()
+            .w_full()
+            .h_full()
+            .grow(1.0)
+            .min_h(0.)
+            .child(main_pane)
+            .child(s.preview(preview_w, body_h, divider_x, win_size, &theme))
     };
-    let content = row()
-        .w_full()
-        .h_full()
-        .grow(1.0)
-        .min_h(0.)
-        .child(main_pane)
-        .child(s.preview(preview_w, body_h, divider_x, win_size, &theme));
     let chrome = MacWindowChrome::new(WindowChromeConfig::UnifiedToolbar)
         .title(strings.widget_gallery_title)
         .key("widget-library")

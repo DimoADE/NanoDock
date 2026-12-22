@@ -32,6 +32,35 @@ pub(crate) fn gallery_spec(
                 s.dark = true;
                 s.set_active_card_style(shell_widget_ir::WidgetCardStyle::OriginalCard);
             }),
+            ("library-island-light", |s: &mut Gallery| {
+                s.dark = false;
+                s.reduced = false;
+                s.island_studio.settings.enabled = true;
+                s.select_island();
+            }),
+            ("library-island-dark", |s: &mut Gallery| {
+                s.dark = true;
+                s.reduced = false;
+                s.island_studio.settings.enabled = true;
+                s.select_island();
+            }),
+            ("library-island-rt", |s: &mut Gallery| {
+                s.dark = true;
+                s.reduced = true;
+                s.island_studio.settings.enabled = true;
+                s.select_island();
+            }),
+            ("library-island-notch-dark", |s: &mut Gallery| {
+                s.dark = true;
+                s.reduced = false;
+                s.island_studio.settings.enabled = true;
+                s.island_studio.settings.shape_style = 1;
+                s.island_studio.settings.style_mode = 1;
+                s.island_studio.settings.color_scheme = 2;
+                s.island_studio.preview_mode =
+                    shell_ui::popover::gallery_island::GalleryIslandPreviewMode::Expanded;
+                s.select_island();
+            }),
         ],
         ..rune::AppSpec::new("NanoDock · Widgets", SIZE, Gallery::default, view)
     };

@@ -1,0 +1,13 @@
+[package]
+name = "shell-island-mail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+base64 = { workspace = true }
+native-tls = { workspace = true }
+shell-island-core = { workspace = true }
+time = { workspace = true }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Credentials"] }

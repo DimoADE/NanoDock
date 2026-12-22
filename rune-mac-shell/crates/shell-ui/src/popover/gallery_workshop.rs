@@ -114,6 +114,7 @@ pub struct WorkshopState {
 
 impl Gallery {
     pub fn select_workshop(&mut self) {
+        self.island_studio.active = false;
         self.workshop.active = true;
         self.category = None;
         self.dragging = None;

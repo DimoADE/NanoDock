@@ -7,7 +7,7 @@ use shell_widget_ir::{
     FontRole, KeyedWidgetNode, SemanticRole, WidgetBackground, WidgetNode, WidgetSize, WidgetTree,
 };
 
-use crate::colors::island_palette;
+use crate::colors::{island_palette, island_palette_for_style};
 use crate::i18n::UiLocale;
 use crate::motion::{
     SPRING_ISLAND_BRIDGE, SPRING_ISLAND_COLLAPSE, SPRING_ISLAND_DETACH, SPRING_ISLAND_EXPAND,
@@ -281,10 +281,14 @@ fn views_construct_cleanly_across_all_optical_modes_and_phases() {
     let modes = [
         (false, IslandStyleMode::LiquidGlass, false),
         (true, IslandStyleMode::LiquidGlass, false),
-        (true, IslandStyleMode::ObsidianOled, false),
+        (false, IslandStyleMode::Frosted, false),
+        (true, IslandStyleMode::Frosted, false),
+        (false, IslandStyleMode::Classic, false),
+        (true, IslandStyleMode::Classic, false),
         (false, IslandStyleMode::LiquidGlass, true),
         (true, IslandStyleMode::LiquidGlass, true),
-        (true, IslandStyleMode::ObsidianOled, true),
+        (false, IslandStyleMode::Frosted, true),
+        (true, IslandStyleMode::Classic, true),
     ];
 
     for (dark, style_mode, rt) in modes {
@@ -395,6 +399,8 @@ fn copy_palettes_and_springs_match_invariants() {
             c.network_download,
             c.network_upload,
             c.merge_hint,
+            c.prev_page,
+            c.next_page,
         ] {
             assert!(!field.is_empty());
             assert!(!field.contains("DIP"));
@@ -406,10 +412,27 @@ fn copy_palettes_and_springs_match_invariants() {
     let light_glass = island_palette(false, false, false);
     let dark_glass = island_palette(true, false, false);
     let obsidian = island_palette(true, true, false);
+    let classic_light = island_palette_for_style(false, IslandStyleMode::Classic, false);
+    let frosted_light = island_palette_for_style(false, IslandStyleMode::Frosted, false);
+    let frosted_dark = island_palette_for_style(true, IslandStyleMode::Frosted, false);
     let reduced_light = island_palette(false, false, true);
     assert!(obsidian.surface_bg.a >= 0.95);
+    assert!(classic_light.surface_bg.a >= 0.97);
+    assert_ne!(classic_light.surface_bg, obsidian.surface_bg);
+    assert_ne!(frosted_light.surface_bg, frosted_dark.surface_bg);
     assert!(reduced_light.surface_bg.a >= 0.98);
     assert_ne!(light_glass.surface_bg, dark_glass.surface_bg);
+
+    assert_eq!(IslandStyleMode::from_pref(0), IslandStyleMode::LiquidGlass);
+    assert_eq!(IslandStyleMode::from_pref(1), IslandStyleMode::Classic);
+    assert_eq!(IslandStyleMode::from_pref(2), IslandStyleMode::Frosted);
+    assert_eq!(IslandColorScheme::from_pref(0), IslandColorScheme::System);
+    assert_eq!(IslandColorScheme::from_pref(1), IslandColorScheme::Light);
+    assert_eq!(IslandColorScheme::from_pref(2), IslandColorScheme::Dark);
+    assert!(IslandColorScheme::System.resolve_dark(true));
+    assert!(!IslandColorScheme::System.resolve_dark(false));
+    assert!(!IslandColorScheme::Light.resolve_dark(true));
+    assert!(IslandColorScheme::Dark.resolve_dark(false));
 
     assert!((SPRING_ISLAND_EXPAND.duration - 0.24).abs() < 1e-6);
     assert!((SPRING_ISLAND_EXPAND.bounce - 0.10).abs() < 1e-6);
@@ -419,4 +442,208 @@ fn copy_palettes_and_springs_match_invariants() {
     assert!((SPRING_ISLAND_DETACH.bounce - 0.08).abs() < 1e-6);
     assert!((SPRING_ISLAND_BRIDGE.duration - 0.16).abs() < 1e-6);
     assert_eq!(SPRING_ISLAND_BRIDGE.bounce, 0.0);
+}
+
+#[test]
+fn wheel_arrows_dots_and_keyboard_switch_pages_with_cooldown_and_wrap() {
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.mounted_cards = vec![
+        IslandPluginCard {
+            widget_id: "focus_pomodoro".into(),
+            title: "Pomodoro".into(),
+            summary: "25:00".into(),
+            accent_rgb: [255, 69, 58],
+            tree_compact: None,
+            tree_expanded: None,
+            tree_vertical: None,
+            tree_detached: None,
+        },
+        IslandPluginCard {
+            widget_id: "weather_air".into(),
+            title: "Weather".into(),
+            summary: "22°".into(),
+            accent_rgb: [90, 200, 250],
+            tree_compact: None,
+            tree_expanded: None,
+            tree_vertical: None,
+            tree_detached: None,
+        },
+    ];
+    assert_eq!(
+        s.available_page_ids(),
+        vec![
+            ISLAND_PAGE_MEDIA,
+            ISLAND_PAGE_NETWORK,
+            "focus_pomodoro",
+            "weather_air"
+        ]
+    );
+    assert_eq!(s.active_page_index(), 0);
+
+    // Wheel down -> next page; rapid event inside 180ms cooldown ignored.
+    assert!(s.handle_wheel_page_flip(-1.0, 1.0));
+    assert_eq!(s.active_page_id(), ISLAND_PAGE_NETWORK);
+    assert!(!s.handle_wheel_page_flip(-1.0, 1.05));
+    assert_eq!(s.active_page_id(), ISLAND_PAGE_NETWORK);
+
+    // After cooldown, step forward into Pomodoro, then wrap backwards via Wheel up.
+    assert!(s.handle_wheel_page_flip(-1.0, 1.25));
+    assert_eq!(s.active_page_id(), "focus_pomodoro");
+    assert!(s.handle_wheel_page_flip(1.0, 1.50));
+    assert_eq!(s.active_page_id(), ISLAND_PAGE_NETWORK);
+
+    // Keyboard shortcuts: Right, 4 -> Weather, Right wraps to Media, Escape collapses.
+    assert!(s.handle_key_page_nav(&rune::Key::Right));
+    assert_eq!(s.active_page_id(), "focus_pomodoro");
+    assert!(s.handle_key_page_nav(&rune::Key::Text("4".into())));
+    assert_eq!(s.active_page_id(), "weather_air");
+    assert!(s.handle_key_page_nav(&rune::Key::Right));
+    assert_eq!(s.active_page_id(), ISLAND_PAGE_MEDIA);
+
+    s.toggle_expand();
+    assert_eq!(s.phase, IslandPhase::Expanded);
+    let _expanded_view = nano_island_view(&s);
+    assert!(s.handle_key_page_nav(&rune::Key::Escape));
+    assert_eq!(s.phase, IslandPhase::Compact);
+}
+
+#[test]
+fn edge_notch_flush_geometry_and_notch_edge_codes_cover_all_edges() {
+    assert_eq!(IslandShapeStyle::from_pref(0), IslandShapeStyle::Capsule);
+    assert_eq!(IslandShapeStyle::from_pref(1), IslandShapeStyle::EdgeNotch);
+    assert_eq!(IslandShapeStyle::from_pref(99), IslandShapeStyle::Capsule);
+    assert!(!IslandShapeStyle::Capsule.is_edge_notch());
+    assert!(IslandShapeStyle::EdgeNotch.is_edge_notch());
+
+    assert_eq!(IslandDockMode::TopMenubarFusion.notch_edge_code(), 1);
+    assert_eq!(IslandDockMode::TopFloating.notch_edge_code(), 1);
+    assert_eq!(IslandDockMode::BottomEdge.notch_edge_code(), 2);
+    assert_eq!(IslandDockMode::LeftVertical.notch_edge_code(), 3);
+    assert_eq!(IslandDockMode::RightVertical.notch_edge_code(), 4);
+
+    let (cw, ch) = (500.0_f32, 300.0_f32);
+
+    // Top flush (`y == 0.0`) across Center / Left / Right alignments with ear clearance.
+    for (dock, align, expected_x) in [
+        (IslandDockMode::TopMenubarFusion, IslandAlign::Center, (cw - ISLAND_COMPACT_W_DIP) * 0.5),
+        (IslandDockMode::TopFloating, IslandAlign::Left, 18.0),
+        (IslandDockMode::TopFloating, IslandAlign::Right, cw - ISLAND_COMPACT_W_DIP - 18.0),
+    ] {
+        let s = NanoIslandState::new(NanoIslandConfig {
+            shape_style: IslandShapeStyle::EdgeNotch,
+            dock_mode: dock,
+            horizontal_align: align,
+            ..Default::default()
+        });
+        let [x, y, w, h] = s.current_capsule_rect_dip(cw, ch);
+        assert_eq!(y, 0.0, "{dock:?} {align:?} must sit flush at y=0.0");
+        assert!((x - expected_x).abs() < 1e-3, "expected x={expected_x}, got {x}");
+        assert!((w - ISLAND_COMPACT_W_DIP).abs() < 1e-3);
+        assert!((h - ISLAND_COMPACT_H_DIP).abs() < 1e-3);
+    }
+
+    // Bottom flush (`y == ch - h`).
+    let bottom = NanoIslandState::new(NanoIslandConfig {
+        shape_style: IslandShapeStyle::EdgeNotch,
+        dock_mode: IslandDockMode::BottomEdge,
+        ..Default::default()
+    });
+    let [bx, by, bw, bh] = bottom.current_capsule_rect_dip(cw, ch);
+    assert!((by - (ch - bh)).abs() < 1e-3);
+    assert!((bx - (cw - bw) * 0.5).abs() < 1e-3);
+
+    // Left vertical flush (`x == 0.0`) & Right vertical flush (`x == cw - w`).
+    let left = NanoIslandState::new(NanoIslandConfig {
+        shape_style: IslandShapeStyle::EdgeNotch,
+        dock_mode: IslandDockMode::LeftVertical,
+        ..Default::default()
+    });
+    let [lx, ly, _lw, lh] = left.current_capsule_rect_dip(cw, ch);
+    assert_eq!(lx, 0.0);
+    assert!((ly - (ch - lh) * 0.5).abs() < 1e-3);
+
+    let right = NanoIslandState::new(NanoIslandConfig {
+        shape_style: IslandShapeStyle::EdgeNotch,
+        dock_mode: IslandDockMode::RightVertical,
+        ..Default::default()
+    });
+    let [rx, ry, rw, rh] = right.current_capsule_rect_dip(cw, ch);
+    assert!((rx - (cw - rw)).abs() < 1e-3);
+    assert!((ry - (ch - rh) * 0.5).abs() < 1e-3);
+
+    // Capsule keeps floating gap (`y == 4.0` on TopMenubarFusion, `x == 8.0` on LeftVertical).
+    let floating = NanoIslandState::new(NanoIslandConfig::default());
+    assert_eq!(floating.current_capsule_rect_dip(cw, ch)[1], 4.0);
+}
+
+#[test]
+fn edge_notch_views_and_bridge_spec_render_cleanly_across_styles_and_phases() {
+    let modes = [
+        (false, IslandStyleMode::LiquidGlass, false),
+        (true, IslandStyleMode::LiquidGlass, false),
+        (false, IslandStyleMode::Frosted, false),
+        (true, IslandStyleMode::Frosted, false),
+        (false, IslandStyleMode::Classic, false),
+        (true, IslandStyleMode::Classic, false),
+        (false, IslandStyleMode::LiquidGlass, true),
+        (true, IslandStyleMode::Classic, true),
+    ];
+
+    for (dark, style_mode, rt) in modes {
+        let mut s = NanoIslandState::new(NanoIslandConfig {
+            shape_style: IslandShapeStyle::EdgeNotch,
+            style_mode,
+            ..Default::default()
+        });
+        s.dark_mode = dark;
+        s.reduce_transparency = rt;
+        s.media = Some(IslandMediaActivity {
+            playing: true,
+            title: "Notch Track".into(),
+            artist: "M83".into(),
+            lyric_line: "Concave ears".into(),
+            ..Default::default()
+        });
+        s.network = Some(IslandNetworkActivity {
+            down_kbps: 5120.0,
+            up_kbps: 640.0,
+        });
+
+        // Compact Top EdgeNotch
+        s.phase = IslandPhase::Compact;
+        let _ = nano_island_view(&s);
+
+        // Expanded Top EdgeNotch
+        s.phase = IslandPhase::Expanded;
+        s.expand_progress.snap(1.0);
+        let exp_rect = s.current_capsule_rect_dip(420.0, 240.0);
+        assert_eq!(exp_rect[1], 0.0);
+        let _ = nano_island_view(&s);
+
+        let exp_spec = build_liquid_bridge_spec(&s, exp_rect, [100.0, 210.0, 160.0, 44.0], 20.0);
+        assert_eq!(exp_spec.notch_edge, 1);
+        assert!((exp_spec.radius_a_pt - 24.0).abs() < 1e-3);
+
+        // Vertical Left/Right EdgeNotch
+        s.phase = IslandPhase::Compact;
+        s.expand_progress.snap(0.0);
+        for (dock, code) in [
+            (IslandDockMode::LeftVertical, 3u8),
+            (IslandDockMode::RightVertical, 4u8),
+            (IslandDockMode::BottomEdge, 2u8),
+        ] {
+            s.config.dock_mode = dock;
+            let r = s.current_capsule_rect_dip(420.0, 240.0);
+            let _ = nano_island_view(&s);
+            let spec = build_liquid_bridge_spec(&s, r, [120.0, 96.0, 160.0, 44.0], 24.0);
+            assert_eq!(spec.notch_edge, code);
+            assert!((10.0..=16.0).contains(&spec.radius_a_pt));
+        }
+
+        // BridgingMerge on Top EdgeNotch
+        s.config.dock_mode = IslandDockMode::TopMenubarFusion;
+        s.begin_detach_drag("desk_hub".into(), [120.0, 56.0, 196.0, 82.0]);
+        s.update_bridge_proximity([120.0, 56.0, 196.0, 82.0], 22.0);
+        let _ = nano_island_view(&s);
+    }
 }

@@ -1,0 +1,600 @@
+pub fn manifest() {
+    #{
+        id: "world_clock",
+        name: "世界时钟",
+        description: "多时区城市实时时间、夏令时标签与昼夜图标区分，紧凑胶囊显示主副双时区",
+        category: "clock",
+        icon: "globe",
+        accent_rgb: [10, 132, 255],
+        sizes: [
+            "small",
+            "medium",
+            "large",
+            "acc_rect",
+            "acc_inline",
+            "island_compact",
+            "island_expanded",
+            "island_vertical",
+            "island_detached",
+        ],
+        permissions: ["time", "storage.kv"],
+        allow_domains: [],
+        default_refresh_secs: 30,
+    }
+}
+
+fn read_kv_int(key, fallback) {
+    match ::host::storage::get_str(key) {
+        Some(v) => {
+            let started = false;
+            let acc = 0;
+            for ch in v.chars() {
+                if ch >= '0' && ch <= '9' {
+                    started = true;
+                    let d = match ch {
+                        '0' => 0, '1' => 1, '2' => 2, '3' => 3, '4' => 4,
+                        '5' => 5, '6' => 6, '7' => 7, '8' => 8, _ => 9,
+                    };
+                    acc = acc * 10 + d;
+                } else if started {
+                    break;
+                }
+            }
+            if started { acc } else { fallback }
+        }
+        None => fallback,
+    }
+}
+
+fn parse_offset_mins(raw, fallback) {
+    if raw.len() == 0 {
+        return fallback;
+    }
+    let neg = false;
+    let started = false;
+    let in_frac = false;
+    let whole = 0;
+    let frac = 0;
+    let got_frac = false;
+    for ch in raw.chars() {
+        if !started && (ch == ' ' || ch == '+') {
+            continue;
+        }
+        if !started && ch == '-' {
+            neg = true;
+            started = true;
+            continue;
+        }
+        if ch == '.' && !in_frac {
+            in_frac = true;
+            started = true;
+            continue;
+        }
+        if ch >= '0' && ch <= '9' {
+            started = true;
+            let d = match ch {
+                '0' => 0, '1' => 1, '2' => 2, '3' => 3, '4' => 4,
+                '5' => 5, '6' => 6, '7' => 7, '8' => 8, _ => 9,
+            };
+            if in_frac {
+                if !got_frac {
+                    frac = d;
+                    got_frac = true;
+                }
+            } else {
+                whole = whole * 10 + d;
+            }
+        } else if started {
+            break;
+        }
+    }
+    if !started {
+        return fallback;
+    }
+    let total = whole * 60 + frac * 6;
+    let signed = if neg { -total } else { total };
+    if signed < -720 { -720 } else if signed > 840 { 840 } else { signed }
+}
+
+fn short_code_from_name(name) {
+    let out = "";
+    let cnt = 0;
+    for ch in name.chars() {
+        if ch == ' ' {
+            continue;
+        }
+        out = `${out}${ch}`;
+        cnt += 1;
+        if cnt >= 3 {
+            break;
+        }
+    }
+    if cnt == 0 { "UTC" } else { out }
+}
+
+fn parse_city_line(raw_line) {
+    let segs = [];
+    for part in raw_line.split("|") {
+        segs.push(part.trim());
+    }
+    if segs.len() >= 2 {
+        let name = segs[0];
+        let off_raw = segs[1];
+        let dst_raw = if segs.len() >= 3 { segs[2] } else { "" };
+        let off_mins = parse_offset_mins(off_raw, 480);
+        let has_dst = dst_raw == "1" || dst_raw == "dst" || dst_raw == "DST" || dst_raw == "auto" || dst_raw == "true";
+        let clean_name = if name.len() > 0 { `${name}` } else { "UTC" };
+        let dst_tag = if dst_raw.len() > 1 && dst_raw != "auto" && dst_raw != "true" { `${dst_raw}` } else { "DST" };
+        #{
+            name: `${clean_name}`,
+            code: short_code_from_name(`${clean_name}`),
+            offset_mins: off_mins,
+            has_dst: has_dst,
+            std_tag: "",
+            dst_tag: dst_tag,
+        }
+    } else {
+        let clean_name = raw_line.trim();
+        #{
+            name: `${clean_name}`,
+            code: short_code_from_name(clean_name),
+            offset_mins: 480,
+            has_dst: false,
+            std_tag: "",
+            dst_tag: "DST",
+        }
+    }
+}
+
+fn load_cities() {
+    let raw = ::host::config::get("cities", "");
+    let list = [];
+    if raw.len() > 0 {
+        for line in raw.split("\n") {
+            let clean = line.trim();
+            if clean.len() > 0 {
+                list.push(parse_city_line(clean));
+            }
+            if list.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if list.len() >= 2 {
+        return list;
+    }
+    let defaults = [];
+    defaults.push(#{
+        name: ::host::i18n::tr("北京", "北京", "Beijing"),
+        code: "BJS",
+        offset_mins: 480,
+        has_dst: false,
+        std_tag: "CST",
+        dst_tag: "CST",
+    });
+    defaults.push(#{
+        name: ::host::i18n::tr("东京", "東京", "Tokyo"),
+        code: "TYO",
+        offset_mins: 540,
+        has_dst: false,
+        std_tag: "JST",
+        dst_tag: "JST",
+    });
+    defaults.push(#{
+        name: ::host::i18n::tr("伦敦", "倫敦", "London"),
+        code: "LON",
+        offset_mins: 0,
+        has_dst: true,
+        std_tag: "GMT",
+        dst_tag: "BST",
+    });
+    defaults.push(#{
+        name: ::host::i18n::tr("纽约", "紐約", "New York"),
+        code: "NYC",
+        offset_mins: -300,
+        has_dst: true,
+        std_tag: "EST",
+        dst_tag: "EDT",
+    });
+    defaults
+}
+
+fn format_utc_offset(eff_mins) {
+    let sign = if eff_mins >= 0 { "+" } else { "-" };
+    let abs_m = if eff_mins >= 0 { eff_mins } else { -eff_mins };
+    let hrs = abs_m / 60;
+    let rem = abs_m % 60;
+    if rem == 0 {
+        `UTC${sign}${hrs}`
+    } else {
+        let r_pad = if rem < 10 { `0${rem}` } else { `${rem}` };
+        `UTC${sign}${hrs}:${r_pad}`
+    }
+}
+
+fn format_hhmm(hour, minute, use_24h) {
+    let mm_pad = if minute < 10 { `0${minute}` } else { `${minute}` };
+    if use_24h {
+        let hh_pad = if hour < 10 { `0${hour}` } else { `${hour}` };
+        `${hh_pad}:${mm_pad}`
+    } else {
+        let h12 = hour % 12;
+        let disp = if h12 == 0 { 12 } else { h12 };
+        let ampm = if hour < 12 { "AM" } else { "PM" };
+        `${disp}:${mm_pad} ${ampm}`
+    }
+}
+
+fn compute_zone(city, utc_mins, dst_active, use_24h, base_day_shift) {
+    let apply_dst = city.has_dst && dst_active;
+    let eff_mins = if apply_dst { city.offset_mins + 60 } else { city.offset_mins };
+    let raw_m = utc_mins + eff_mins;
+    let day_shift = 0;
+    if raw_m < 0 {
+        raw_m += 1440;
+        day_shift = -1;
+    } else if raw_m >= 1440 {
+        raw_m -= 1440;
+        day_shift = 1;
+    }
+    let hh = raw_m / 60;
+    let mm = raw_m % 60;
+    let is_day = hh >= 6 && hh < 18;
+    let rel_day = day_shift - base_day_shift;
+    let day_lbl = if rel_day < 0 {
+        ::host::i18n::tr("昨日", "昨日", "Yday")
+    } else if rel_day > 0 {
+        ::host::i18n::tr("明日", "明日", "Tmrw")
+    } else {
+        ::host::i18n::tr("今日", "今日", "Today")
+    };
+    let utc_lbl = format_utc_offset(eff_mins);
+    let zone_tag = if apply_dst {
+        let dst_lbl = ::host::i18n::tr("夏令时", "夏令時", "DST");
+        if city.dst_tag.len() > 0 && city.dst_tag != "DST" {
+            `${city.dst_tag} · ${dst_lbl}`
+        } else {
+            `${utc_lbl} · ${dst_lbl}`
+        }
+    } else if city.std_tag.len() > 0 {
+        `${city.std_tag} · ${utc_lbl}`
+    } else {
+        utc_lbl
+    };
+    let short_tag = if apply_dst {
+        if city.dst_tag.len() > 0 { `${city.dst_tag}` } else { "DST" }
+    } else {
+        utc_lbl
+    };
+    #{
+        name: city.name,
+        code: city.code,
+        time_str: format_hhmm(hh, mm, use_24h),
+        time_24: format_hhmm(hh, mm, true),
+        is_day: is_day,
+        icon: if is_day { "sun.max" } else { "moon.stars" },
+        icon_role: if is_day { "warning" } else { "accent" },
+        day_lbl: day_lbl,
+        day_shift: day_shift,
+        zone_tag: zone_tag,
+        short_tag: short_tag,
+        apply_dst: apply_dst,
+    }
+}
+
+fn read_dst_mode() {
+    match ::host::storage::get_str("dst_mode") {
+        Some(v) => v,
+        None => "auto",
+    }
+}
+
+pub fn on_action(_ctx, slot_id) {
+    if slot_id == "next_pair" {
+        let cur = read_kv_int("sec_idx", 1);
+        let next = (cur + 1) % 1000;
+        ::host::storage::set_str("sec_idx", `${next}`);
+    } else if slot_id == "toggle_dst" {
+        let mode = read_dst_mode();
+        let next_mode = if mode == "auto" {
+            "on"
+        } else if mode == "on" {
+            "off"
+        } else {
+            "auto"
+        };
+        ::host::storage::set_str("dst_mode", next_mode);
+    }
+}
+
+fn city_card(key, z, is_primary) {
+    ui::section(
+        key,
+        8.0,
+        8.0,
+        "platter",
+        ui::col(`${key}_c`, 2.0, 0.0, "stretch", [
+            ui::row(`${key}_h`, 4.0, 0.0, "center", [
+                ui::icon(`${key}_i`, z.icon, 12.5, z.icon_role),
+                ui::text(`${key}_n`, z.name, "caption", 12.0, #{ role: "primary", bold: is_primary, max_lines: 1 }),
+                ui::spacer(`${key}_sp`, 2.0),
+                ui::text(`${key}_t`, z.short_tag, "micro", 11.0, #{ role: if z.apply_dst { "warning" } else { "tertiary" }, tabular: true }),
+            ]),
+            ui::row(`${key}_b`, 4.0, 0.0, "center", [
+                ui::text(`${key}_tm`, z.time_str, "headline", 14.5, #{ role: "primary", bold: true, tabular: true }),
+                ui::spacer(`${key}_s2`, 2.0),
+                ui::text(`${key}_d`, z.day_lbl, "micro", 11.0, "secondary"),
+            ]),
+        ]),
+    )
+}
+
+fn city_row(key, z) {
+    ui::row(key, 6.0, 0.0, "center", [
+        ui::icon(`${key}_i`, z.icon, 14.0, z.icon_role),
+        ui::col(`${key}_l`, 0.0, 0.0, "start", [
+            ui::text(`${key}_n`, z.name, "caption", 12.5, #{ role: "primary", bold: true, max_lines: 1 }),
+            ui::text(`${key}_s`, `${z.day_lbl} · ${z.zone_tag}`, "micro", 11.0, "secondary"),
+        ]),
+        ui::spacer(`${key}_sp`, 4.0),
+        ui::text(`${key}_tm`, z.time_str, "mono", 14.0, #{ role: "primary", bold: true, tabular: true }),
+    ])
+}
+
+pub fn render(ctx) {
+    let now = ::host::time::now();
+    let use_24h = ::host::config::get_bool("use_24h", true);
+    let cfg_dst = ::host::config::get("dst_mode", "");
+    let kv_dst = read_dst_mode();
+    let eff_dst_mode = if kv_dst != "auto" { kv_dst } else if cfg_dst.len() > 0 { cfg_dst } else { "auto" };
+    let dst_active = if eff_dst_mode == "on" {
+        true
+    } else if eff_dst_mode == "off" {
+        false
+    } else {
+        now.month >= 4 && now.month <= 10
+    };
+
+    let utc_mins = if now.unix_secs > 0 {
+        let sec_day = ((now.unix_secs % 86400) + 86400) % 86400;
+        sec_day / 60
+    } else {
+        ((now.hour * 60 + now.minute - 480) + 1440) % 1440
+    };
+
+    let cities = load_cities();
+    let total = cities.len();
+    let primary_raw = compute_zone(cities[0], utc_mins, dst_active, use_24h, 0);
+    let base_shift = primary_raw.day_shift;
+
+    let zones = [];
+    let zi = 0;
+    while zi < total {
+        zones.push(compute_zone(cities[zi], utc_mins, dst_active, use_24h, base_shift));
+        zi += 1;
+    }
+
+    let z0 = zones[0];
+    let sec_pick = if total > 1 {
+        1 + (read_kv_int("sec_idx", 0) % (total - 1))
+    } else {
+        0
+    };
+    let z_sec = zones[sec_pick];
+
+    let title = ::host::i18n::tr("世界时钟", "世界時鐘", "World Clock");
+    let dst_btn_lbl = if dst_active {
+        ::host::i18n::tr("夏令时", "夏令時", "DST On")
+    } else {
+        ::host::i18n::tr("标准时", "標準時", "STD")
+    };
+
+    if ctx.size == "island_compact" {
+        return ui::tree(
+            ui::glass_bg(),
+            30,
+            0.84,
+            ui::row("ic", 5.0, 6.0, "center", [
+                ui::icon("i0", z0.icon, 13.0, z0.icon_role),
+                ui::text("t0", `${z0.name} ${z0.time_24}`, "caption", 11.5, #{ role: "primary", bold: true, tabular: true }),
+                ui::spacer("sp", 4.0),
+                ui::icon("i1", z_sec.icon, 13.0, z_sec.icon_role),
+                ui::text("t1", `${z_sec.name} ${z_sec.time_24}`, "caption", 11.5, #{ role: "secondary", bold: true, tabular: true }),
+                ui::button("sw", "", "next_pair", "secondary", #{ symbol: "arrow.up.arrow.down", min_w: 24.0, min_h: 24.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_vertical" {
+        return ui::tree(
+            ui::glass_bg(),
+            30,
+            0.82,
+            ui::col("iv", 5.0, 6.0, "center", [
+                ui::icon("i0", z0.icon, 14.0, z0.icon_role),
+                ui::text("c0", z0.code, "micro", 11.0, #{ role: "secondary", bold: true }),
+                ui::text("t0", z0.time_24, "micro", 11.0, #{ role: "primary", bold: true, tabular: true }),
+                ui::divider("div"),
+                ui::icon("i1", z_sec.icon, 14.0, z_sec.icon_role),
+                ui::text("c1", z_sec.code, "micro", 11.0, #{ role: "secondary", bold: true }),
+                ui::text("t1", z_sec.time_24, "micro", 11.0, #{ role: "primary", bold: true, tabular: true }),
+                ui::spacer("sp", 2.0),
+                ui::button("sw", "", "next_pair", "accent", #{ symbol: "arrow.up.arrow.down", min_w: 26.0, min_h: 26.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_detached" {
+        return ui::tree(
+            ui::glass_bg(),
+            30,
+            0.84,
+            ui::col("id", 4.0, 10.0, "stretch", [
+                ui::row("r0", 5.0, 0.0, "center", [
+                    ui::icon("i0", z0.icon, 13.0, z0.icon_role),
+                    ui::text("n0", z0.name, "caption", 12.0, #{ role: "primary", bold: true, max_lines: 1 }),
+                    ui::spacer("sp0", 4.0),
+                    ui::text("tm0", z0.time_24, "mono", 13.0, #{ role: "primary", bold: true, tabular: true }),
+                ]),
+                ui::row("r1", 5.0, 0.0, "center", [
+                    ui::icon("i1", z_sec.icon, 13.0, z_sec.icon_role),
+                    ui::text("n1", z_sec.name, "caption", 11.5, #{ role: "secondary", max_lines: 1 }),
+                    ui::spacer("sp1", 4.0),
+                    ui::text("tm1", z_sec.time_24, "mono", 12.5, #{ role: "secondary", bold: true, tabular: true }),
+                ]),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_expanded" {
+        let row_a = [city_card("c0", zones[0], true)];
+        if total > 1 {
+            row_a.push(city_card("c1", zones[1], sec_pick == 1));
+        }
+        let body = [
+            ui::row("hdr", 6.0, 0.0, "center", [
+                ui::icon("ico", "globe", 14.5, "accent"),
+                ui::text("ttl", title, "headline", 13.5, #{ role: "primary", bold: true }),
+                ui::spacer("sp", 4.0),
+                ui::button("dst", dst_btn_lbl, "toggle_dst", if dst_active { "warning" } else { "secondary" }, #{ symbol: "clock", min_h: 24.0 }),
+                ui::button("sw", "", "next_pair", "accent", #{ symbol: "arrow.up.arrow.down", min_w: 26.0, min_h: 24.0 }),
+            ]),
+            ui::row("ra", 6.0, 0.0, "stretch", row_a),
+        ];
+        if total > 2 {
+            let row_b = [city_card("c2", zones[2], sec_pick == 2)];
+            if total > 3 {
+                row_b.push(city_card("c3", zones[3], sec_pick == 3));
+            }
+            body.push(ui::row("rb", 6.0, 0.0, "stretch", row_b));
+        }
+        return ui::tree(
+            ui::glass_bg(),
+            30,
+            0.88,
+            ui::col("ie", 6.0, 14.0, "stretch", body),
+        );
+    }
+
+    if ctx.size == "acc_inline" {
+        return ui::tree(
+            ui::glass_bg(),
+            30,
+            0.78,
+            ui::row("il", 6.0, 4.0, "center", [
+                ui::spacer("sl", 6.0),
+                ui::icon("ico", "globe", 13.5, "accent"),
+                ui::text("t", `${z0.name} ${z0.time_24} · ${z_sec.name} ${z_sec.time_24}`, "caption", 12.0, #{ role: "primary", bold: true, tabular: true }),
+                ui::spacer("sr", 6.0),
+            ]),
+        );
+    }
+
+    if ctx.size == "acc_rect" {
+        return ui::tree(
+            ui::glass_bg(),
+            30,
+            0.80,
+            ui::col("ar", 3.0, 8.0, "stretch", [
+                ui::spacer("sp_t", 0.0),
+                ui::row("r0", 4.0, 0.0, "center", [
+                    ui::icon("i0", z0.icon, 12.0, z0.icon_role),
+                    ui::text("n0", z0.name, "caption", 11.5, #{ role: "primary", bold: true }),
+                    ui::spacer("s0", 4.0),
+                    ui::text("t0", z0.time_24, "mono", 12.0, #{ role: "primary", bold: true, tabular: true }),
+                ]),
+                ui::row("r1", 4.0, 0.0, "center", [
+                    ui::icon("i1", z_sec.icon, 12.0, z_sec.icon_role),
+                    ui::text("n1", z_sec.name, "micro", 11.0, "secondary"),
+                    ui::spacer("s1", 4.0),
+                    ui::text("t1", z_sec.time_24, "mono", 11.5, #{ role: "secondary", tabular: true }),
+                ]),
+                ui::spacer("sp_b", 0.0),
+            ]),
+        );
+    }
+
+    if ctx.size == "small" {
+        let rows = [
+            ui::row("hdr", 5.0, 0.0, "center", [
+                ui::icon("ico", "globe", 14.0, "accent"),
+                ui::text("ttl", title, "headline", 13.0, #{ role: "primary", bold: true }),
+                ui::spacer("sp", 2.0),
+                ui::button("sw", "", "next_pair", "secondary", #{ symbol: "arrow.up.arrow.down", min_w: 24.0, min_h: 24.0 }),
+            ]),
+            ui::divider("div"),
+        ];
+        let lim = if total < 3 { total } else { 3 };
+        let k = 0;
+        while k < lim {
+            let z = zones[k];
+            rows.push(ui::row(`sm_${k}`, 4.0, 0.0, "center", [
+                ui::icon(`si_${k}`, z.icon, 12.5, z.icon_role),
+                ui::text(`sn_${k}`, z.name, "caption", 11.5, #{ role: "primary", bold: k == 0, max_lines: 1 }),
+                ui::spacer(`ss_${k}`, 2.0),
+                ui::text(`st_${k}`, z.time_24, "mono", 12.0, #{ role: "primary", bold: true, tabular: true }),
+            ]));
+            k += 1;
+        }
+        rows.push(ui::spacer("sp_b", 0.0));
+        return ui::tree(
+            ui::glass_bg(),
+            30,
+            0.82,
+            ui::col("sm", 6.0, 14.0, "stretch", rows),
+        );
+    }
+
+    if ctx.size == "large" {
+        let lg_rows = [
+            ui::row("hdr", 6.0, 0.0, "center", [
+                ui::icon("ico", "globe", 16.0, "accent"),
+                ui::text("ttl", title, "headline", 14.5, #{ role: "primary", bold: true }),
+                ui::spacer("sp", 6.0),
+                ui::button("dst", dst_btn_lbl, "toggle_dst", if dst_active { "warning" } else { "secondary" }, #{ symbol: "clock", min_h: 26.0 }),
+            ]),
+            ui::divider("div"),
+        ];
+        let k = 0;
+        while k < total && k < 6 {
+            lg_rows.push(ui::section(`lsec_${k}`, 8.0, 8.0, "platter", city_row(`lr_${k}`, zones[k])));
+            k += 1;
+        }
+        lg_rows.push(ui::spacer("sp_b", 0.0));
+        return ui::tree(
+            ui::glass_bg(),
+            30,
+            0.86,
+            ui::col("lg", 7.0, 14.0, "stretch", lg_rows),
+        );
+    }
+
+    let med_top = [city_card("m0", zones[0], true)];
+    if total > 1 {
+        med_top.push(city_card("m1", zones[1], sec_pick == 1));
+    }
+    let med_rows = [
+        ui::row("hdr", 6.0, 0.0, "center", [
+            ui::icon("ico", "globe", 15.0, "accent"),
+            ui::text("ttl", title, "headline", 13.5, #{ role: "primary", bold: true }),
+            ui::spacer("sp", 6.0),
+            ui::badge("dst_b", dst_btn_lbl, Some("clock"), if dst_active { "warning" } else { "secondary" }),
+            ui::button("sw", "", "next_pair", "secondary", #{ symbol: "arrow.up.arrow.down", min_w: 26.0, min_h: 24.0 }),
+        ]),
+        ui::row("r0", 8.0, 0.0, "stretch", med_top),
+    ];
+    if total > 2 {
+        let med_bot = [city_card("m2", zones[2], sec_pick == 2)];
+        if total > 3 {
+            med_bot.push(city_card("m3", zones[3], sec_pick == 3));
+        }
+        med_rows.push(ui::row("r1", 8.0, 0.0, "stretch", med_bot));
+    }
+
+    ui::tree(
+        ui::glass_bg(),
+        30,
+        0.84,
+        ui::col("med", 6.0, 14.0, "stretch", med_rows),
+    )
+}

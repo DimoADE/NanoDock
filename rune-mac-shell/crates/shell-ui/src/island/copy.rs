@@ -38,6 +38,8 @@ pub struct IslandCopy {
     pub hud_screenshot: &'static str,
     pub hud_alert: &'static str,
     pub merge_hint: &'static str,
+    pub prev_page: &'static str,
+    pub next_page: &'static str,
 }
 
 const ZH_CN_COPY: IslandCopy = IslandCopy {
@@ -73,6 +75,8 @@ const ZH_CN_COPY: IslandCopy = IslandCopy {
     hud_screenshot: "截图已保存",
     hud_alert: "系统提醒",
     merge_hint: "松手回吸主岛",
+    prev_page: "上一页",
+    next_page: "下一页",
 };
 
 const ZH_TW_COPY: IslandCopy = IslandCopy {
@@ -108,6 +112,8 @@ const ZH_TW_COPY: IslandCopy = IslandCopy {
     hud_screenshot: "截圖已儲存",
     hud_alert: "系統提示",
     merge_hint: "放開即可回吸主島",
+    prev_page: "上一頁",
+    next_page: "下一頁",
 };
 
 const ZH_HK_COPY: IslandCopy = IslandCopy {
@@ -143,6 +149,8 @@ const ZH_HK_COPY: IslandCopy = IslandCopy {
     hud_screenshot: "截圖已儲存",
     hud_alert: "系統提示",
     merge_hint: "放手回吸主島",
+    prev_page: "上一頁",
+    next_page: "下一頁",
 };
 
 const EN_US_COPY: IslandCopy = IslandCopy {
@@ -178,6 +186,8 @@ const EN_US_COPY: IslandCopy = IslandCopy {
     hud_screenshot: "Screenshot Saved",
     hud_alert: "System Alert",
     merge_hint: "Release to Merge",
+    prev_page: "Previous Page",
+    next_page: "Next Page",
 };
 
 /// Returns the static localized [`IslandCopy`] table for `locale`.

@@ -5,7 +5,8 @@ use shell_compositor::island_surface::{IslandDockEdge, IslandHorizontalAlign};
 use shell_compositor::{BackdropStyle, RectPx};
 use shell_ui::MenuBarTriggerKind;
 use shell_ui::island::{
-    IslandAlign, IslandDockMode, IslandExpandTrigger, IslandStyleMode, NanoIslandConfig,
+    IslandAlign, IslandColorScheme, IslandDockMode, IslandExpandTrigger, IslandShapeStyle,
+    IslandStyleMode, NanoIslandConfig,
 };
 use shell_ui::menubar::{
     application_trigger_rects, menubar_trigger_rects_dip, menubar_trigger_rects_dip_for_monitor,
@@ -18,7 +19,9 @@ const MENUBAR_FUSION_CLEARANCE_DIP: f32 = 12.0;
 /// Converts persistent [`NanoIslandPreferences`] into pure-UI [`NanoIslandConfig`].
 pub(crate) fn prefs_to_ui_config(prefs: &NanoIslandPreferences) -> NanoIslandConfig {
     NanoIslandConfig {
+        shape_style: IslandShapeStyle::from_pref(prefs.shape_style),
         style_mode: IslandStyleMode::from_pref(prefs.style_mode),
+        color_scheme: IslandColorScheme::from_pref(prefs.color_scheme),
         dock_mode: IslandDockMode::from_pref(prefs.dock_mode),
         horizontal_align: IslandAlign::from_pref(prefs.horizontal_align),
         scale_percent: prefs.scale_percent.clamp(80, 140),
@@ -97,18 +100,22 @@ pub(crate) fn island_backdrop_style(
 ) -> BackdropStyle {
     match style_mode {
         IslandStyleMode::LiquidGlass => BackdropStyle::dock_liquid_glass(blur_percent),
-        IslandStyleMode::ObsidianOled => BackdropStyle::clear_glass(),
+        IslandStyleMode::Frosted => BackdropStyle::regular_glass(),
+        IslandStyleMode::Classic => BackdropStyle::clear_glass(),
     }
 }
 
-/// Returns `true` ONLY when DirectComposition `HostBackdrop` should be active (Liquid Glass
-/// with Reduce Transparency disabled). Obsidian OLED and Reduce Transparency strictly disable it.
+/// Returns `true` ONLY when DirectComposition `HostBackdrop` should be active (Liquid Glass or
+/// Frosted Glass with Reduce Transparency disabled). Classic and Reduce Transparency disable it.
 #[inline]
 pub(crate) const fn should_enable_island_backdrop(
     style_mode: IslandStyleMode,
     reduce_transparency: bool,
 ) -> bool {
-    matches!(style_mode, IslandStyleMode::LiquidGlass) && !reduce_transparency
+    matches!(
+        style_mode,
+        IslandStyleMode::LiquidGlass | IslandStyleMode::Frosted
+    ) && !reduce_transparency
 }
 
 /// Returns `true` when Windows `SHQueryUserNotificationState` reports exclusive D3D fullscreen
