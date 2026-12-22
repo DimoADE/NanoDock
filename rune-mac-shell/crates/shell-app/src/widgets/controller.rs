@@ -489,6 +489,7 @@ impl DesktopWidgetsController {
                 st.update_notification_center(next_nc);
             });
         }
+        runtime.sync_island_widget_trees();
     }
 
     fn refresh_display_names(&mut self, locale: shell_ui::UiLocale) {

@@ -28,8 +28,11 @@ pub(crate) fn start_os_services_hub(
     let rt = Arc::clone(&runtime);
     let hud = Arc::clone(&volume_hud);
     let pop = Arc::clone(&popovers);
-    let enabled = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner())
-        .settings().preferences.media;
+    let enabled = {
+        let store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let prefs = &store.settings().preferences;
+        prefs.media || (prefs.island.enabled && prefs.island.show_media_lyrics)
+    };
     let hub = Arc::new(OsServicesHub::start_with_media(
         Arc::new(move |event| dispatch_os_service_event(event, &rt, &hud, &pop)),
         enabled,
@@ -44,8 +47,11 @@ pub(crate) fn start_os_services_hub(
         }
     }));
     // A settings change can race the asynchronous startup of the other watchers.
-    let current = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner())
-        .settings().preferences.media;
+    let current = {
+        let store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let prefs = &store.settings().preferences;
+        prefs.media || (prefs.island.enabled && prefs.island.show_media_lyrics)
+    };
     hub.set_media_collection(current);
     seed_initial_os_hub_snapshot(&runtime, &hub);
     runtime.sync_menubar_network_icon();
@@ -189,7 +195,19 @@ fn handle_audio_changed(
     }
     let changed = prev_audio.0 != Some(evt.volume_percent) || prev_audio.1 != evt.muted;
     if prev_audio.0.is_some() && changed && !rt.is_control_center_open() {
-        enqueue_volume_hud_show(rt, hud, evt.volume_percent, evt.muted);
+        let handled_by_island = if rt.is_island_hud_active() {
+            let hud_act = crate::island_window::data_bridge::format_volume_hud_payload(
+                evt.volume_percent,
+                evt.muted,
+                rt.locale(),
+            );
+            rt.push_island_hud(hud_act.kind, hud_act.title, hud_act.detail, hud_act.level_01)
+        } else {
+            false
+        };
+        if !handled_by_island {
+            enqueue_volume_hud_show(rt, hud, evt.volume_percent, evt.muted);
+        }
     }
     if changed || prev_audio.0.is_none() {
         let vol = evt.volume_percent;
@@ -328,11 +346,24 @@ fn handle_media_changed(
     rt: &Arc<ShellRuntime>,
     pop: &Arc<Mutex<PopoverController>>,
 ) {
-    {
+    let (media_enabled, island_media_enabled) = {
         let store = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
-        if !store.settings().preferences.media {
-            return;
-        }
+        let prefs = &store.settings().preferences;
+        (prefs.media, prefs.island.enabled && prefs.island.show_media_lyrics)
+    };
+    if !media_enabled && !island_media_enabled {
+        return;
+    }
+    if island_media_enabled
+        && let Some(act) =
+            crate::island_window::data_bridge::media_snapshot_to_island_activity(&media, "")
+    {
+        rt.push_island_media(act);
+    }
+    if !media_enabled {
+        return;
+    }
+    {
         let mut guard = rt
             .last_media_playback
             .write()

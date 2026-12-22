@@ -320,6 +320,7 @@ fn build_a11y_form(state: &StudioState, ui_theme: &MacTheme) -> El {
                         .hide_label()
                         .on_toggle(|s: &mut StudioState| {
                             s.theme.reduce_motion = !s.theme.reduce_motion;
+                            s.island_reduce_motion = s.theme.reduce_motion;
                         })
                         .build(ui_theme),
                 ),

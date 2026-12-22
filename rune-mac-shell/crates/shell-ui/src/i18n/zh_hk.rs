@@ -295,6 +295,8 @@ pub static ZH_HK_STRINGS: I18nStrings = I18nStrings {
     widget_gallery_drag_hint: "按住卡片可直接拖放到桌面",
     widget_gallery_filter_all: "推薦",
     widget_gallery_filter_nc: "通知中心",
+    gallery_filter_island: "支援靈動島",
+    gallery_island_badge: "靈動島",
     widget_cat_all: "全部",
     widget_cat_clock: "時鐘與日曆",
     widget_cat_weather: "天氣",

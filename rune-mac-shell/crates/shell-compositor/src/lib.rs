@@ -26,6 +26,7 @@ pub mod genie;
 pub mod hit_test;
 pub mod home_indicator;
 pub mod hotkey;
+pub mod island_surface;
 pub mod popover;
 pub mod raw_mouse_hub;
 pub mod timer;
@@ -75,6 +76,14 @@ pub use hotkey::{
     HOTKEY_MOD_NOREPEAT, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN, VK_OEM_3_U32, WINDOW_CYCLE_HOTKEY_ID,
     WINDOW_CYCLE_HOTKEY_LABEL, WindowHotkeyGuard, inject_alt_menu_mask_keyup,
     probe_hotkey_available,
+};
+pub use island_surface::{
+    ISLAND_AUTO_HIDE_PROBE_LENGTH_DIP, ISLAND_AUTO_HIDE_PROBE_THICKNESS_DIP,
+    ISLAND_DOCK_CLEARANCE_DIP, ISLAND_EDGE_MARGIN_DIP, ISLAND_FLOATING_TOP_GAP_DIP,
+    ISLAND_FLOATING_TOP_GAP_NO_MENUBAR_DIP, IslandDockEdge, IslandHorizontalAlign,
+    IslandPlacementInput, IslandSurfaceController, compute_auto_hide_probe_rect_px,
+    compute_bridge_canvas_rect_px, compute_island_window_rect_px, configure_island_overlay_window,
+    rect_edge_gap_dip, snap_point_to_edge,
 };
 pub use popover::{
     FocusDismissSubclass, MenuDragTarget, MonitorBoundsPx, OutsideClickDismissGuard,

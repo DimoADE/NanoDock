@@ -189,6 +189,23 @@ fn pill_button(
         .child(text(label).font(TextStyle::new(11.5, 560.)).color(txt))
 }
 
+fn island_badge(locale: UiLocale, theme: &MacTheme) -> El {
+    let accent = theme.accent_color();
+    row()
+        .h(18.)
+        .px(6.)
+        .gap(3.)
+        .center()
+        .radius(9.)
+        .fill(accent.alpha(0.14))
+        .child(icon(&MacIcon::ISLAND_PILL, 10.).color(accent))
+        .child(
+            text(locale.strings().gallery_island_badge)
+                .font(TextStyle::new(10., 600.))
+                .color(accent),
+        )
+}
+
 fn perm_badges(perms: &[String], domains: &[String], fg: Color, theme: &MacTheme) -> El {
     let accent = theme.accent_color();
     let mut strip = row().w_full().gap(5.).center_y();
@@ -289,6 +306,14 @@ pub fn render_workshop_pane(s: &Gallery, lib_w: f32, body_h: f32, theme: &MacThe
                     fg,
                     theme,
                     |g| g.dispatch_workshop(WorkshopAction::ToggleDevMode),
+                ))
+                .child(pill_button(
+                    "ws-filter-island",
+                    loc.strings().gallery_filter_island,
+                    s.island_only,
+                    fg,
+                    theme,
+                    |g| g.island_only = !g.island_only,
                 )),
         );
 
@@ -539,6 +564,10 @@ fn render_custom_section(
     }
 
     for (idx, w) in s.workshop.custom_widgets.iter().enumerate() {
+        let island_ready = w.sizes.iter().any(|sz| sz.is_island());
+        if s.island_only && !island_ready {
+            continue;
+        }
         let wid = w.widget_id.clone();
         let wid_edit = wid.clone();
         let wid_del = wid.clone();
@@ -549,11 +578,30 @@ fn render_custom_section(
                 .sizes
                 .iter()
                 .copied()
-                .find(|sz| sz.is_accessory() == s.notifications)
+                .find(|sz| !sz.is_island() && sz.is_accessory() == s.notifications)
+                .or_else(|| w.sizes.iter().copied().find(|sz| !sz.is_island()))
                 .or_else(|| w.sizes.first().copied())
                 .unwrap_or(WidgetSize::Small),
             name: w.display_name.clone(),
         };
+        let mut title_row = row()
+            .w_full()
+            .center_y()
+            .gap(6.)
+            .child(
+                text(w.display_name.clone())
+                    .font(TextStyle::new(12.5, 600.))
+                    .color(fg)
+                    .truncate(),
+            )
+            .child(
+                text(format!("{}.rn", w.widget_id))
+                    .font(TextStyle::new(10.5, 460.))
+                    .color(secondary),
+            );
+        if island_ready {
+            title_row = title_row.child(island_badge(loc, theme));
+        }
         let mut item_col = col()
             .key(format!("ws-custom-{idx}"))
             .w_full()
@@ -562,21 +610,7 @@ fn render_custom_section(
             .radius(11.)
             .fill(fg.alpha(0.045))
             .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.)
-                    .child(
-                        text(w.display_name.clone())
-                            .font(TextStyle::new(12.5, 600.))
-                            .color(fg)
-                            .truncate(),
-                    )
-                    .child(
-                        text(format!("{}.rn", w.widget_id))
-                            .font(TextStyle::new(10.5, 460.))
-                            .color(secondary),
-                    )
+                title_row
                     .child(spacer())
                     .child(pill_button(
                         format!("ws-add-custom-{idx}"),
@@ -711,8 +745,29 @@ fn render_catalog_section(
         .child(url_bar);
 
     for (idx, entry) in s.workshop.catalog.iter().enumerate() {
+        let island_ready = entry.sizes.iter().any(|sz| sz.is_island());
+        if s.island_only && !island_ready {
+            continue;
+        }
         let cid = entry.id.clone();
         let installed = entry.installed;
+        let mut head_row = row()
+            .w_full()
+            .center_y()
+            .gap(6.)
+            .child(
+                text(entry.name.clone())
+                    .font(TextStyle::new(12.5, 600.))
+                    .color(fg),
+            )
+            .child(
+                text(format!("v{} · {}", entry.version, entry.author))
+                    .font(TextStyle::new(10.5, 450.))
+                    .color(secondary),
+            );
+        if island_ready {
+            head_row = head_row.child(island_badge(loc, theme));
+        }
         sec = sec.child(
             col()
                 .key(format!("ws-cat-{idx}"))
@@ -722,20 +777,7 @@ fn render_catalog_section(
                 .radius(11.)
                 .fill(fg.alpha(0.045))
                 .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.)
-                        .child(
-                            text(entry.name.clone())
-                                .font(TextStyle::new(12.5, 600.))
-                                .color(fg),
-                        )
-                        .child(
-                            text(format!("v{} · {}", entry.version, entry.author))
-                                .font(TextStyle::new(10.5, 450.))
-                                .color(secondary),
-                        )
+                    head_row
                         .child(spacer())
                         .child(pill_button(
                             format!("ws-install-cat-{idx}"),

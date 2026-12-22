@@ -107,8 +107,9 @@ impl VolumeHudController {
     }
 
     pub fn show(&mut self, level: u8, muted: bool, runtime: &ShellRuntime, now_ms: u64) {
-        // Mutual exclusion: never reveal the mini Volume HUD while Control Center is open.
-        if runtime.is_control_center_open() {
+        // Mutual exclusion: never reveal the mini Volume HUD while Control Center is open or
+        // while NanoIsland actively hosts system HUD notifications.
+        if runtime.is_control_center_open() || runtime.is_island_hud_active() {
             self.hide();
             return;
         }

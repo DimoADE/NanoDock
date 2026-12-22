@@ -21,6 +21,7 @@ pub(crate) struct SharedOpticalCache {
     pub(crate) cw: SharedProgramCache,
     pub(crate) si: SharedProgramCache,
     pub(crate) ad: SharedProgramCache,
+    pub(crate) lb: SharedProgramCache,
     pyramid: Mutex<Option<Arc<WarmedPyramid>>>,
     pub(crate) sampler: wgpu::Sampler,
     pub(crate) icon_sampler: wgpu::Sampler,
@@ -70,6 +71,7 @@ impl SharedOpticalCache {
             cw: SharedProgramCache::new(ProgramKind::ConicWheel),
             si: SharedProgramCache::new(ProgramKind::SquircleIcon),
             ad: SharedProgramCache::new(ProgramKind::AnalyticDot),
+            lb: SharedProgramCache::new(ProgramKind::LiquidBridge),
             pyramid: Mutex::new(None),
             sampler,
             icon_sampler,
@@ -242,6 +244,7 @@ pub fn prewarm_optical_pipelines(device: &wgpu::Device) {
         let _ = cache.cw.pipeline(device, fmt);
         let _ = cache.si.pipeline(device, fmt);
         let _ = cache.ad.pipeline(device, fmt);
+        let _ = cache.lb.pipeline(device, fmt);
     }
     if let Some(id) = DeviceId::of(device) {
         let mut handoff = handoff_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -284,6 +287,7 @@ pub enum OpticalShaderStage {
     ConicWheel,
     SquircleIcon,
     AnalyticDot,
+    LiquidBridge,
 }
 
 /// Compiles one standalone optical WGSL stage directly from source without consulting DXBC or
@@ -297,13 +301,15 @@ pub fn compile_wgsl_stage_now(device: &wgpu::Device, stage: OpticalShaderStage) 
         | OpticalShaderStage::ProgressiveBlur
         | OpticalShaderStage::ConicWheel
         | OpticalShaderStage::SquircleIcon
-        | OpticalShaderStage::AnalyticDot => {
+        | OpticalShaderStage::AnalyticDot
+        | OpticalShaderStage::LiquidBridge => {
             let kind = match stage {
                 OpticalShaderStage::LiquidGlass => ProgramKind::LiquidGlass,
                 OpticalShaderStage::ProgressiveBlur => ProgramKind::ProgressiveBlur,
                 OpticalShaderStage::ConicWheel => ProgramKind::ConicWheel,
                 OpticalShaderStage::SquircleIcon => ProgramKind::SquircleIcon,
                 OpticalShaderStage::AnalyticDot => ProgramKind::AnalyticDot,
+                OpticalShaderStage::LiquidBridge => ProgramKind::LiquidBridge,
                 OpticalShaderStage::BackdropBlur => unreachable!(),
             };
             let bind_layout = kind.create_bind_layout(device);
@@ -337,6 +343,7 @@ pub fn compile_wgsl_stages_now(device: &wgpu::Device) {
         OpticalShaderStage::ConicWheel,
         OpticalShaderStage::SquircleIcon,
         OpticalShaderStage::AnalyticDot,
+        OpticalShaderStage::LiquidBridge,
     ] {
         compile_wgsl_stage_now(device, stage);
     }

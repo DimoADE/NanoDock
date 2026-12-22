@@ -54,6 +54,9 @@ pub(super) struct OverlayAppsBundle {
     pub(super) toast_banner_handle: Option<AppHandle<ToastBannerState>>,
     pub(super) toast_banner_controller: Option<Arc<Mutex<ToastBannerController>>>,
     pub(super) toast_banner_callbacks_slot: Option<Arc<Mutex<Option<ToastBannerCallbacks>>>>,
+    pub(super) island_app: App<shell_ui::island::NanoIslandState>,
+    pub(super) island_handle: AppHandle<shell_ui::island::NanoIslandState>,
+    pub(super) island_size_dip: (f32, f32),
 }
 
 type PopoverSceneEntry = (&'static str, fn(&mut PopoverState));
@@ -197,6 +200,7 @@ pub(super) fn build_secondary_overlay_apps(
     launch_cfg: &StartupLaunchConfig,
     initial_locale: UiLocale,
     apps_launcher_initial_size_dip: (f32, f32),
+    initial_island_prefs: &shell_win32::NanoIslandPreferences,
     hosts: &ShellHostBundle,
 ) -> OverlayAppsBundle {
     let popover_size_dip =
@@ -218,6 +222,12 @@ pub(super) fn build_secondary_overlay_apps(
         toast_banner_controller,
         toast_banner_callbacks_slot,
     ) = build_toast_banner_app_and_controller(is_headless, launch_cfg, initial_locale);
+    let (island_app, island_handle, island_size_dip) = crate::island_window::build_island_app(
+        is_headless,
+        launch_cfg,
+        initial_locale,
+        initial_island_prefs,
+    );
 
     OverlayAppsBundle {
         popover_app,
@@ -235,6 +245,9 @@ pub(super) fn build_secondary_overlay_apps(
         toast_banner_handle,
         toast_banner_controller,
         toast_banner_callbacks_slot,
+        island_app,
+        island_handle,
+        island_size_dip,
     }
 }
 

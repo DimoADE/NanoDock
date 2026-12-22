@@ -23,6 +23,7 @@ mod archive_window;
 mod cli;
 mod files_window;
 mod genie_actor;
+mod island_window;
 mod layout;
 #[path = "main/desktop_sync.rs"]
 mod desktop_sync;

@@ -1,0 +1,214 @@
+//! NanoIsland runtime bridge: preferences snapshot, lazy hook dispatch, appearance/ecology sync,
+//! and zero-overhead guards when disabled.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+
+use shell_ui::island::{
+    IslandHudKind, IslandMediaActivity, IslandSystemHudActivity, NanoIslandState,
+};
+use shell_win32::NanoIslandPreferences;
+
+use super::types::ShellRuntime;
+
+/// Runtime hooks implemented by `crate::island_window` so `ShellRuntime` can coordinate
+/// NanoIsland without introducing a module cycle into standalone integration test harnesses.
+pub trait IslandRuntimeHooks: Send + Sync {
+    fn toggle(&self);
+    fn sync_preferences(&self, prefs: &NanoIslandPreferences);
+    fn preview_scale(&self, scale_percent: Option<u32>);
+    fn sync_appearance(&self);
+    fn recall_all_detached(&self);
+    fn push_media(&self, media: IslandMediaActivity);
+    fn push_lyric(&self, lyric: Option<String>);
+    fn push_network(&self, down_kbps: f32, up_kbps: f32);
+    fn push_hud(&self, hud: IslandSystemHudActivity) -> bool;
+    fn on_display_topology_changed(&self);
+    fn sync_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]);
+    fn sync_widget_trees(&self);
+    fn all_island_hwnds(&self) -> Vec<isize>;
+    fn shutdown(&self);
+}
+
+impl ShellRuntime {
+    /// Returns a cloned snapshot of persisted `NanoIslandPreferences`.
+    pub fn island_preferences(&self) -> NanoIslandPreferences {
+        self.settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .island
+            .clone()
+    }
+
+    /// Returns `true` when NanoIsland is enabled and actively takes over transient system HUDs.
+    #[inline]
+    pub fn is_island_hud_active(&self) -> bool {
+        let prefs = self.island_preferences();
+        prefs.enabled && prefs.show_system_hud
+    }
+
+    /// Registers the NanoIsland Rune `AppHandle`.
+    pub fn register_island_handle(&self, handle: rune::AppHandle<NanoIslandState>) {
+        let _ = self.island_handle.set(handle);
+    }
+
+    /// Registers the concrete `Arc<Mutex<NanoIslandController>>` as type-erased `Any`.
+    pub fn register_island_controller(&self, ctrl: Arc<dyn std::any::Any + Send + Sync>) {
+        let _ = self.island_controller.set(ctrl);
+    }
+
+    /// Registers the runtime hooks bridging `ShellRuntime` to `NanoIslandController`.
+    pub fn register_island_hooks(&self, hooks: Arc<dyn IslandRuntimeHooks>) {
+        let _ = self.island_hooks.set(hooks);
+    }
+
+    /// Records the primary NanoIsland overlay HWND in `own_hwnds` for screenshot/tracker exclusion.
+    #[inline]
+    pub fn set_island_hwnd(&self, hwnd: isize) {
+        let prev = self.island_hwnd.swap(hwnd, Ordering::AcqRel);
+        if prev != 0 && prev != hwnd {
+            self.unregister_own_hwnd(prev);
+        }
+        if hwnd != 0 {
+            self.register_own_hwnd(hwnd);
+        }
+    }
+
+    /// Returns the primary NanoIsland overlay HWND (`0` when windowless / not attached).
+    #[inline]
+    #[allow(dead_code)]
+    pub fn island_hwnd(&self) -> isize {
+        self.island_hwnd.load(Ordering::Acquire)
+    }
+
+    /// Returns every live NanoIsland HWND (main island + any detached floating modules).
+    pub fn all_island_hwnds(&self) -> Vec<isize> {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            return hooks.all_island_hwnds();
+        }
+        let main = self.island_hwnd.load(Ordering::Acquire);
+        if main != 0 { vec![main] } else { Vec::new() }
+    }
+
+    /// Toggles NanoIsland visibility/expansion from the global `ToggleIsland` shortcut.
+    pub fn toggle_nano_island(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.toggle();
+        }
+    }
+
+    /// Hot-syncs the latest persisted `Preferences.island` into `NanoIslandController`.
+    pub fn sync_island_preferences(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            let prefs = self.island_preferences();
+            hooks.sync_preferences(&prefs);
+        }
+    }
+
+    /// Live-previews NanoIsland scale (`80..=140`) without writing to disk (`None` restores saved).
+    pub fn preview_island_scale(&self, scale_percent: Option<u32>) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.preview_scale(scale_percent);
+        }
+    }
+
+    /// Synchronizes global dark/light theme, Reduce Transparency, Reduce Motion, and locale.
+    pub fn sync_island_appearance(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.sync_appearance();
+        }
+    }
+
+    /// Recalls all detached floating NanoIsland windows back into the main island and persists.
+    pub fn recall_all_detached_islands(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.recall_all_detached();
+        } else {
+            let _ = self.commit_settings(|cfg| {
+                let island = &mut cfg.preferences.island;
+                for slot in island.detached_plugins.drain(..) {
+                    if !slot.widget_id.is_empty()
+                        && !island
+                            .mounted_plugins
+                            .iter()
+                            .any(|id| id.eq_ignore_ascii_case(&slot.widget_id))
+                    {
+                        island.mounted_plugins.push(slot.widget_id);
+                    }
+                }
+            });
+            self.refresh_settings_window();
+        }
+    }
+
+    /// Pushes a live media playback update into NanoIsland (no-op when disabled).
+    pub fn push_island_media(&self, media: IslandMediaActivity) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.push_media(media);
+        }
+    }
+
+    /// Pushes a synchronized `.lrc` lyric line into NanoIsland (no-op when disabled).
+    pub fn push_island_lyric(&self, lyric: Option<String>) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.push_lyric(lyric);
+        }
+    }
+
+    /// Pushes live network throughput `(down_kbps, up_kbps)` into NanoIsland (no-op when disabled).
+    pub fn push_island_network(&self, down_kbps: f32, up_kbps: f32) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.push_network(down_kbps, up_kbps);
+        }
+    }
+
+    /// Routes a transient system HUD notification into NanoIsland; returns `true` if handled.
+    pub fn push_island_hud(
+        &self,
+        kind: IslandHudKind,
+        title: String,
+        detail: String,
+        level_01: Option<f32>,
+    ) -> bool {
+        let Some(hooks) = OnceLock::get(&self.island_hooks) else {
+            return false;
+        };
+        hooks.push_hud(IslandSystemHudActivity {
+            kind,
+            title,
+            detail,
+            level_01,
+            expires_in_secs: 2.6,
+        })
+    }
+
+    /// Notifies NanoIsland that monitor topology or DPI layout changed.
+    pub fn notify_island_display_changed(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.on_display_topology_changed();
+        }
+    }
+
+    /// Propagates live fullscreen & maximized monitor lists to NanoIsland avoidance policy.
+    pub fn sync_island_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.sync_ecology(fullscreen_monitors, maximized_monitors);
+        }
+    }
+
+    /// Refreshes mounted & detached NanoIsland plugin widget trees after worker updates.
+    pub fn sync_island_widget_trees(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.sync_widget_trees();
+        }
+    }
+
+    /// Cleanly tears down main and detached NanoIsland windows during shell exit.
+    pub fn shutdown_nano_island(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.shutdown();
+        }
+    }
+}

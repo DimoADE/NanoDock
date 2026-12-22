@@ -124,6 +124,20 @@ impl ShellRuntime {
         if before.app_manager != after.app_manager {
             self.sync_appmgr_prefs(&after.app_manager);
         }
+        if before.island != after.island {
+            self.sync_island_preferences();
+            if before.island.enabled != after.island.enabled
+                || before.island.show_media_lyrics != after.island.show_media_lyrics
+                || before.island.show_network_speed != after.island.show_network_speed
+            {
+                if let Some(hub) = self.os_services_hub() {
+                    hub.set_media_collection(
+                        after.media || (after.island.enabled && after.island.show_media_lyrics),
+                    );
+                }
+                self.refresh_finder_services();
+            }
+        }
         self.refresh_settings_window();
     }
 }

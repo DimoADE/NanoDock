@@ -107,6 +107,7 @@ pub struct Gallery {
     pub library_visible_rows: (usize, usize),
     pub positions: Vec<[f32; 4]>,
     pub query: rune::TextEdit,
+    pub island_only: bool,
     pub workshop: WorkshopState,
 }
 
@@ -137,6 +138,7 @@ impl Default for Gallery {
             library_visible_rows: (0, 12),
             positions: Vec::new(),
             query: rune::TextEdit::default(),
+            island_only: false,
             workshop: WorkshopState::default(),
         }
     }
@@ -192,7 +194,7 @@ impl Gallery {
     }
 
     fn insert(&mut self, item: Item, at: usize) {
-        if item.size.is_accessory() != self.notifications {
+        if item.size.is_island() || item.size.is_accessory() != self.notifications {
             return;
         }
         let items = self.edit();
@@ -258,7 +260,9 @@ impl Gallery {
             .filter(|&category| {
                 self.templates.iter().any(|t| {
                     t.category == category
-                        && t.supported_sizes.iter().any(|sz| sz.is_accessory() == nc)
+                        && t.supported_sizes
+                            .iter()
+                            .any(|sz| !sz.is_island() && sz.is_accessory() == nc)
                 })
             })
             .collect()
@@ -387,13 +391,14 @@ impl Gallery {
 
     fn library_card(
         &self,
-        item: Item,
+        entry: (Item, bool),
         index: usize,
         card_w: f32,
         divider_x: f32,
         win_size: (f32, f32),
         theme: &MacTheme,
     ) -> El {
+        let (item, island_ready) = entry;
         let key = format!("library-{index}");
         let plus = item.clone();
         let accent = theme.accent_color();
@@ -416,6 +421,51 @@ impl Gallery {
         }
         .child(self.face(&plus, &key, index as u64 + 1000, stage_w, stage_h));
 
+        let mut footer = row()
+            .w_full()
+            .center_y()
+            .gap(6.)
+            .child(
+                text(name)
+                    .font(TextStyle::new(13., 560.))
+                    .truncate()
+                    .color(fg_primary(self.dark)),
+            )
+            .child(
+                text(size)
+                    .font(TextStyle::new(11., 460.))
+                    .color(fg_secondary(self.dark)),
+            );
+        if island_ready {
+            footer = footer.child(
+                row()
+                    .h(18.)
+                    .px(6.)
+                    .gap(3.)
+                    .center()
+                    .radius(9.)
+                    .fill(accent.alpha(0.14))
+                    .child(icon(&MacIcon::ISLAND_PILL, 10.).color(accent))
+                    .child(
+                        text(self.locale.strings().gallery_island_badge)
+                            .font(TextStyle::new(10., 600.))
+                            .color(accent),
+                    ),
+            );
+        }
+        let footer = footer.child(spacer()).child(
+            el().key(format!("add-{index}"))
+                .size(26., 26.)
+                .radius(13.)
+                .center()
+                .role("button")
+                .label(self.locale.strings().widget_gallery_add)
+                .fill(accent.alpha(0.14))
+                .hover(accent.alpha(0.25))
+                .on_press(move |s: &mut Self| s.insert(plus.clone(), s.items().len()))
+                .child(icon(&MacIcon::PLUS, 13.).color(accent)),
+        );
+
         col()
             .key(key)
             .w(card_w)
@@ -426,37 +476,41 @@ impl Gallery {
             .continuous_corners()
             .fill(fg_primary(self.dark).alpha(0.045))
             .hover(fg_primary(self.dark).alpha(0.08))
+            .hit()
             .child(stage)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.)
-                    .child(
-                        text(name)
-                            .font(TextStyle::new(13., 560.))
-                            .truncate()
-                            .color(fg_primary(self.dark)),
-                    )
-                    .child(
-                        text(size)
-                            .font(TextStyle::new(11., 460.))
-                            .color(fg_secondary(self.dark)),
-                    )
-                    .child(spacer())
-                    .child(
-                        el().key(format!("add-{index}"))
-                            .size(26., 26.)
-                            .radius(13.)
-                            .center()
-                            .role("button")
-                            .label(self.locale.strings().widget_gallery_add)
-                            .fill(accent.alpha(0.14))
-                            .hover(accent.alpha(0.25))
-                            .on_press(move |s: &mut Self| s.insert(plus.clone(), s.items().len()))
-                            .child(icon(&MacIcon::PLUS, 13.).color(accent)),
-                    ),
-            )
+            .child(footer)
+    }
+
+    fn island_filter_chip(&self, theme: &MacTheme) -> El {
+        let label = self.locale.strings().gallery_filter_island;
+        let active = self.island_only;
+        let accent = theme.accent_color();
+        let fg = fg_primary(self.dark);
+        let (bg, hover_bg, ink) = if active {
+            (accent, accent.alpha(0.86), Color::WHITE)
+        } else {
+            (fg.alpha(0.07), fg.alpha(0.14), fg)
+        };
+        row()
+            .key("gallery-filter-island")
+            .h(34.)
+            .px(11.)
+            .gap(5.)
+            .center()
+            .radius(11.)
+            .role("button")
+            .label(label)
+            .fill(bg)
+            .hover(hover_bg)
+            .hit()
+            .on_press(|s: &mut Self| {
+                s.island_only = !s.island_only;
+                s.library_scroll_y_bits
+                    .store(0.0f32.to_bits(), Ordering::Relaxed);
+                s.library_visible_rows = (0, 12);
+            })
+            .child(icon(&MacIcon::ISLAND_PILL, 13.).color(ink))
+            .child(text(label).font(TextStyle::new(12., 580.)).color(ink))
     }
 
     fn library(
@@ -471,7 +525,9 @@ impl Gallery {
         let strings = self.locale.strings();
         let mut options = Vec::new();
         for template in &self.templates {
-            if self.category.is_some_and(|cat| cat != template.category)
+            let island_ready = template.supported_sizes.iter().any(|s| s.is_island());
+            if (self.island_only && !island_ready)
+                || self.category.is_some_and(|cat| cat != template.category)
                 || !(template.display_name.to_lowercase().contains(&query)
                     || template.widget_id.contains(&query)
                     || template.description.to_lowercase().contains(&query))
@@ -479,13 +535,16 @@ impl Gallery {
                 continue;
             }
             for &size in &template.supported_sizes {
-                if size.is_accessory() == self.notifications {
-                    options.push(Item {
-                        widget: template.widget_id.clone(),
-                        name: template.display_name.clone(),
-                        size,
-                        existing: None,
-                    });
+                if !size.is_island() && size.is_accessory() == self.notifications {
+                    options.push((
+                        Item {
+                            widget: template.widget_id.clone(),
+                            name: template.display_name.clone(),
+                            size,
+                            existing: None,
+                        },
+                        island_ready,
+                    ));
                 }
             }
         }
@@ -510,9 +569,9 @@ impl Gallery {
             let start_item = row_idx * 2;
             let end_item = (start_item + 2).min(options.len());
             let mut line = row().w_full().gap(GAP);
-            for (j, item) in options[start_item..end_item].iter().enumerate() {
+            for (j, (item, island_ready)) in options[start_item..end_item].iter().enumerate() {
                 line = line.child(self.library_card(
-                    item.clone(),
+                    (item.clone(), *island_ready),
                     start_item + j,
                     card_w,
                     divider_x,
@@ -539,10 +598,11 @@ impl Gallery {
         }
         let scroll_bits_write = self.library_scroll_y_bits.clone();
         let rendered_rows = (slice.start, slice.end);
+        let island_suffix = if self.island_only { "-island" } else { "" };
         let grid_scroll = col()
             .key(format!(
-                "gallery-grid-{:?}-{}-{}",
-                self.category, self.notifications, query
+                "gallery-grid-{:?}-{}-{}{}",
+                self.category, self.notifications, query, island_suffix
             ))
             .w_full()
             .grow(1.)
@@ -566,7 +626,8 @@ impl Gallery {
                 }
             }));
         let search = row()
-            .w_full()
+            .grow(1.)
+            .min_w(0.)
             .h(34.)
             .gap(8.)
             .px(12.)
@@ -584,6 +645,12 @@ impl Gallery {
                     .placeholder(strings.widget_gallery_search, fg_secondary(self.dark))
                     .on_edit(|s: &mut Self| &mut s.query),
             );
+        let top_bar = row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .child(search)
+            .child(self.island_filter_chip(theme));
         col()
             .key("gallery-library-pane")
             .w(lib_w)
@@ -592,7 +659,7 @@ impl Gallery {
             .px(18.)
             .pt(14.)
             .gap(14.)
-            .child(search)
+            .child(top_bar)
             .child(grid_scroll)
     }
 

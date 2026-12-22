@@ -19,6 +19,14 @@ pub enum WidgetSize {
     AccRect,
     /// Accessory single-line header banner (`344 x 32 DIP`).
     AccInline,
+    /// NanoIsland compact horizontal pill (`240 x 36 DIP`).
+    IslandCompact,
+    /// NanoIsland expanded interactive panel (`340 x 168 DIP`).
+    IslandExpanded,
+    /// NanoIsland vertical edge rail (`40 x 180 DIP`).
+    IslandVertical,
+    /// NanoIsland detached floating mini-card (`184 x 72 DIP`).
+    IslandDetached,
 }
 
 impl WidgetSize {
@@ -31,8 +39,15 @@ impl WidgetSize {
         Self::AccRect,
         Self::AccInline,
     ];
+    /// All four NanoIsland form-factor widget sizes.
+    pub const ALL_ISLAND: [Self; 4] = [
+        Self::IslandCompact,
+        Self::IslandExpanded,
+        Self::IslandVertical,
+        Self::IslandDetached,
+    ];
     /// Every supported widget size variant.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Small,
         Self::Medium,
         Self::Large,
@@ -41,6 +56,10 @@ impl WidgetSize {
         Self::AccCorner,
         Self::AccRect,
         Self::AccInline,
+        Self::IslandCompact,
+        Self::IslandExpanded,
+        Self::IslandVertical,
+        Self::IslandDetached,
     ];
 
     /// Canonical `(width_dip, height_dip)` matching `SIZE_SPECS` in the HIG specification.
@@ -54,6 +73,10 @@ impl WidgetSize {
             Self::AccCircular | Self::AccCorner => (76.0, 76.0),
             Self::AccRect => (168.0, 76.0),
             Self::AccInline => (344.0, 32.0),
+            Self::IslandCompact => (240.0, 36.0),
+            Self::IslandExpanded => (340.0, 168.0),
+            Self::IslandVertical => (40.0, 180.0),
+            Self::IslandDetached => (184.0, 72.0),
         }
     }
 
@@ -66,13 +89,29 @@ impl WidgetSize {
         )
     }
 
-    /// Continuous squircle outer corner radius (DIPs): `22.0` standard, `38.0` circle, `16.0` rect.
+    /// Returns `true` for NanoIsland form-factor sizes.
+    #[inline]
+    pub const fn is_island(self) -> bool {
+        matches!(
+            self,
+            Self::IslandCompact
+                | Self::IslandExpanded
+                | Self::IslandVertical
+                | Self::IslandDetached
+        )
+    }
+
+    /// Continuous squircle outer corner radius (DIPs): `22.0` standard, `38.0` circle, `16.0` rect,
+    /// and NanoIsland pill/sheet radii (`18.0` compact, `28.0` expanded, `20.0` vertical/detached).
     #[inline]
     pub const fn outer_radius_dip(self) -> f32 {
         match self {
             Self::Small | Self::Medium | Self::Large | Self::XLarge => 22.0,
             Self::AccCircular => 38.0,
             Self::AccCorner | Self::AccRect | Self::AccInline => 16.0,
+            Self::IslandCompact => 18.0,
+            Self::IslandExpanded => 28.0,
+            Self::IslandVertical | Self::IslandDetached => 20.0,
         }
     }
 
@@ -80,9 +119,10 @@ impl WidgetSize {
     #[inline]
     pub const fn inner_padding_dip(self) -> f32 {
         match self {
-            Self::Small | Self::Medium | Self::Large | Self::XLarge => 14.0,
+            Self::Small | Self::Medium | Self::Large | Self::XLarge | Self::IslandExpanded => 14.0,
             Self::AccCorner | Self::AccRect => 8.0,
-            Self::AccCircular | Self::AccInline => 6.0,
+            Self::AccCircular | Self::AccInline | Self::IslandCompact | Self::IslandVertical => 6.0,
+            Self::IslandDetached => 10.0,
         }
     }
 
@@ -98,10 +138,15 @@ impl WidgetSize {
     pub const fn grid_span(self) -> (u16, u16) {
         match self {
             Self::Small => (1, 1),
-            Self::Medium => (2, 1),
+            Self::Medium | Self::IslandCompact | Self::IslandExpanded => (2, 1),
             Self::Large => (2, 2),
             Self::XLarge => (4, 2),
-            Self::AccCircular | Self::AccCorner | Self::AccRect | Self::AccInline => (1, 1),
+            Self::IslandVertical => (1, 2),
+            Self::AccCircular
+            | Self::AccCorner
+            | Self::AccRect
+            | Self::AccInline
+            | Self::IslandDetached => (1, 1),
         }
     }
 
@@ -116,6 +161,10 @@ impl WidgetSize {
             Self::AccCorner => "acc_corner",
             Self::AccRect => "acc_rect",
             Self::AccInline => "acc_inline",
+            Self::IslandCompact => "island_compact",
+            Self::IslandExpanded => "island_expanded",
+            Self::IslandVertical => "island_vertical",
+            Self::IslandDetached => "island_detached",
         }
     }
 
@@ -131,6 +180,10 @@ impl WidgetSize {
             "acc_corner" | "corner" => Some(Self::AccCorner),
             "acc_rect" | "rectangular" => Some(Self::AccRect),
             "acc_inline" | "inline" => Some(Self::AccInline),
+            "island_compact" | "island-compact" => Some(Self::IslandCompact),
+            "island_expanded" | "island-expanded" => Some(Self::IslandExpanded),
+            "island_vertical" | "island-vertical" => Some(Self::IslandVertical),
+            "island_detached" | "island-detached" => Some(Self::IslandDetached),
             _ => None,
         }
     }

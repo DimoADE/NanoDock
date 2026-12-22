@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::appmgr_preferences::NanoAppManagerPreferences;
 use super::archive_preferences::NanoArchivePreferences;
+use super::island_preferences::NanoIslandPreferences;
 use super::shortcuts::ShortcutSettings;
 
 /// Automatic or user-defined resource management action for a process rule.
@@ -749,6 +750,8 @@ pub struct Preferences {
     pub archive: NanoArchivePreferences,
     #[serde(default)]
     pub app_manager: NanoAppManagerPreferences,
+    #[serde(default)]
+    pub island: NanoIslandPreferences,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -852,6 +855,7 @@ impl Default for Preferences {
             search: NanoSearchPreferences::default(),
             archive: NanoArchivePreferences::default(),
             app_manager: NanoAppManagerPreferences::default(),
+            island: NanoIslandPreferences::default(),
             auto_check_updates: true,
             auto_install_updates: false,
             skipped_update_version: String::new(),
@@ -936,6 +940,7 @@ impl Preferences {
         self.search.normalize();
         self.archive.normalize();
         self.app_manager.normalize();
+        self.island.normalize();
         self.skipped_update_version = self.skipped_update_version.trim().to_owned();
         self.last_seen_version = self.last_seen_version.trim().to_owned();
         self.pending_update_version = self.pending_update_version.trim().to_owned();

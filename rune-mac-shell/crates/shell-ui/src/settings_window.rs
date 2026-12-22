@@ -40,8 +40,10 @@ pub const PAGE_ARCHIVE_GENERAL: usize = 27;
 pub const PAGE_ARCHIVE_ASSOCIATION: usize = 28;
 pub const PAGE_APPMGR_GENERAL: usize = 29;
 pub const PAGE_COMPONENTS: usize = 30;
+pub const PAGE_ISLAND_GENERAL: usize = 31;
+pub const PAGE_ISLAND_MODULES: usize = 32;
 // Keep the original scene and deep-link indices stable.
-pub const PAGES: [Label; 31] = [
+pub const PAGES: [Label; 33] = [
     General,
     Common,
     Common,
@@ -73,6 +75,8 @@ pub const PAGES: [Label; 31] = [
     ArchiveAssociation,
     AppMgrGeneral,
     Components,
+    IslandGeneral,
+    IslandModules,
 ];
 
 fn parent(page: usize) -> Option<usize> {
@@ -172,7 +176,7 @@ pub fn dock_menu_controls(locale: UiLocale, saved: &[(String, bool)]) -> Vec<(La
     controls
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SettingsData {
     pub locale: UiLocale,
     pub tiled_sidebar: bool,
@@ -951,7 +955,7 @@ mod tests {
 
     #[test]
     fn nanoshot_pages_preserve_existing_indices_and_support_choice_owned() {
-        assert_eq!(PAGES.len(), 31);
+        assert_eq!(PAGES.len(), 33);
         assert_eq!(PAGES[0], Label::General);
         assert_eq!(PAGES[17], Label::Shortcuts);
         assert_eq!(PAGES[18], Label::FilesGeneral);
@@ -965,6 +969,8 @@ mod tests {
         assert_eq!(PAGES[PAGE_ARCHIVE_ASSOCIATION], Label::ArchiveAssociation);
         assert_eq!(PAGES[PAGE_APPMGR_GENERAL], Label::AppMgrGeneral);
         assert_eq!(PAGES[PAGE_COMPONENTS], Label::Components);
+        assert_eq!(PAGES[PAGE_ISLAND_GENERAL], Label::IslandGeneral);
+        assert_eq!(PAGES[PAGE_ISLAND_MODULES], Label::IslandModules);
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&events);
@@ -1019,6 +1025,9 @@ mod tests {
         assert!(rt.find("settings-tab-28").is_some());
         assert!(rt.find("settings-nav-NanoAppManager").is_some());
         assert!(rt.find("settings-tab-29").is_some());
+        assert!(rt.find("settings-nav-NanoIslandGroup").is_some());
+        assert!(rt.find("settings-tab-31").is_some());
+        assert!(rt.find("settings-tab-32").is_some());
 
         // Selecting an owned dynamic OCR option emits Change::Set(ShotOcrLanguage, idx).
         click(&mut rt, &mut t, "settings-ShotOcrLanguage-1-list");

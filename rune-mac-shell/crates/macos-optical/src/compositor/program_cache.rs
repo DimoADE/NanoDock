@@ -7,9 +7,10 @@ use rune::wgpu;
 use super::descriptors::{dyn_uniform_entry, make_pipeline, sampler_entry, tex_entry};
 use crate::dxbc::{self, Shaders};
 use crate::spec::{
-    AnalyticDotUniform, ConicWheelUniform, LiquidGlassUniform, ProgressiveBlurUniform,
-    SlotFrameUniform, SquircleIconUniform, analytic_dot_wgsl, conic_wheel_wgsl, liquid_glass_wgsl,
-    progressive_blur_wgsl, squircle_icon_wgsl,
+    AnalyticDotUniform, ConicWheelUniform, LiquidBridgeUniform, LiquidGlassUniform,
+    ProgressiveBlurUniform, SlotFrameUniform, SquircleIconUniform, analytic_dot_wgsl,
+    conic_wheel_wgsl, liquid_bridge_wgsl, liquid_glass_wgsl, progressive_blur_wgsl,
+    squircle_icon_wgsl,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub(crate) enum ProgramKind {
     ConicWheel,
     SquircleIcon,
     AnalyticDot,
+    LiquidBridge,
 }
 
 impl ProgramKind {
@@ -29,6 +31,7 @@ impl ProgramKind {
             Self::ConicWheel => "conic wheel",
             Self::SquircleIcon => "squircle icon",
             Self::AnalyticDot => "analytic dot",
+            Self::LiquidBridge => "liquid bridge",
         }
     }
 
@@ -39,6 +42,7 @@ impl ProgramKind {
             Self::ConicWheel => conic_wheel_wgsl(),
             Self::SquircleIcon => squircle_icon_wgsl(),
             Self::AnalyticDot => analytic_dot_wgsl(),
+            Self::LiquidBridge => liquid_bridge_wgsl(),
         }
     }
 
@@ -51,6 +55,7 @@ impl ProgramKind {
             Self::ConicWheel => dxbc::conic_wheel(device, wgsl),
             Self::SquircleIcon => dxbc::squircle_icon(device, wgsl),
             Self::AnalyticDot => dxbc::analytic_dot(device, wgsl),
+            Self::LiquidBridge => dxbc::liquid_bridge(device, wgsl),
         }
     }
 
@@ -146,6 +151,26 @@ impl ProgramKind {
                     ),
                 ],
             }),
+            Self::LiquidBridge => {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("liquid bridge"),
+                    entries: &[
+                        tex_entry(0),
+                        tex_entry(1),
+                        sampler_entry(2),
+                        dyn_uniform_entry(
+                            3,
+                            wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            size_of::<LiquidBridgeUniform>(),
+                        ),
+                        dyn_uniform_entry(
+                            4,
+                            wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            size_of::<SlotFrameUniform>(),
+                        ),
+                    ],
+                })
+            }
         }
     }
 }

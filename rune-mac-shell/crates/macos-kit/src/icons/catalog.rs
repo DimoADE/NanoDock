@@ -820,5 +820,13 @@ impl MacIcon {
         ("Arrow Counterclockwise", &Self::ARROW_COUNTERCLOCKWISE),
         ("Rocket Startup", &Self::ROCKET_STARTUP),
         ("Wi-Fi Slash", &Self::WIFI_SLASH),
+        ("Island Pill", &Self::ISLAND_PILL),
+        ("Detach Float", &Self::DETACH_FLOAT),
+        ("Merge Back", &Self::MERGE_BACK),
+        ("Waveform Music", &Self::WAVEFORM_MUSIC),
+        ("Timer Ring", &Self::TIMER_RING),
+        ("Lyrics Quote", &Self::LYRICS_QUOTE),
+        ("Speed Arrow Up Down", &Self::SPEED_ARROW_UP_DOWN),
+        ("Store Bag", &Self::STORE_BAG),
     ];
 }

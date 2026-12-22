@@ -78,6 +78,12 @@ fn main() {
             "analytic_dot.wgsl",
             "ANALYTIC_DOT_DXBC_WGSL_BLAKE3",
         ),
+        (
+            macos_optical::OpticalShaderStage::LiquidBridge,
+            "liquid_bridge",
+            "liquid_bridge.wgsl",
+            "LIQUID_BRIDGE_DXBC_WGSL_BLAKE3",
+        ),
     ];
 
     let mut hash_file = String::from(

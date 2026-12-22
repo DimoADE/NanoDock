@@ -75,15 +75,21 @@ impl ConnectionAlerts {
                 const DRIVE_REMOVABLE: u32 = 2;
                 // SAFETY: root is a NUL-terminated UTF-16 drive root.
                 if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_REMOVABLE {
-                    send(
-                        "NanoDock.RemovableStorage",
-                        if runtime.is_zh() {
-                            "移动磁盘已连接"
-                        } else {
-                            "Drive connected"
-                        },
-                        format!("{letter}:"),
-                    );
+                    let title = if runtime.is_zh() {
+                        "移动磁盘已连接"
+                    } else {
+                        "Drive connected"
+                    };
+                    let detail = format!("{letter}:");
+                    if runtime.is_island_hud_active() {
+                        let _ = runtime.push_island_hud(
+                            shell_ui::island::IslandHudKind::DriveInserted,
+                            title.to_owned(),
+                            detail.clone(),
+                            None,
+                        );
+                    }
+                    send("NanoDock.RemovableStorage", title, detail);
                 }
             }
         } else {
@@ -133,15 +139,20 @@ impl ConnectionAlerts {
         drop(devices);
         self.paired = Some(connected);
         for name in arrivals {
-            send(
-                "NanoDock.Bluetooth",
-                if runtime.is_zh() {
-                    "蓝牙设备已连接"
-                } else {
-                    "Bluetooth device connected"
-                },
-                name,
-            );
+            let title = if runtime.is_zh() {
+                "蓝牙设备已连接"
+            } else {
+                "Bluetooth device connected"
+            };
+            if runtime.is_island_hud_active() {
+                let _ = runtime.push_island_hud(
+                    shell_ui::island::IslandHudKind::BluetoothBattery,
+                    title.to_owned(),
+                    name.clone(),
+                    None,
+                );
+            }
+            send("NanoDock.Bluetooth", title, name);
         }
     }
 }

@@ -5,8 +5,8 @@ use rune::El;
 use crate::state::{StudioPageId, StudioState};
 
 use super::{
-    buttons, containers, foundations, inputs, motion_lab, nanofiles, nanomonitor, nanoshot,
-    overlays, overview, progress, sliders, toggles,
+    buttons, containers, foundations, inputs, motion_lab, nano_island, nanofiles, nanomonitor,
+    nanoshot, overlays, overview, progress, sliders, toggles,
 };
 
 /// Dispatches `state.active_page` to its page builder and populates floating `overlay_layer`
@@ -26,6 +26,7 @@ pub fn render_page(state: &StudioState, overlay_layer: &mut Vec<El>) -> El {
         StudioPageId::NanoFiles => nanofiles::build(state),
         StudioPageId::NanoShot => nanoshot::build(state),
         StudioPageId::NanoMonitor => nanomonitor::build(state),
+        StudioPageId::NanoIsland => nano_island::build(state),
     };
 
     if state.active_page == StudioPageId::Overlays {

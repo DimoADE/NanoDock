@@ -5,10 +5,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, GetLastError, HWND, SetLastError};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindow,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, WS_EX_LAYERED,
+    FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongPtrW,
+    IsWindow, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
 };
+use windows::core::PCWSTR;
 
 /// Alpha byte written by [`try_cloak_via_layered_alpha`] (`1/255 ≈ 0.39%` — invisible to the
 /// human eye while keeping the window live and capturable by Windows.Graphics.Capture).
@@ -17,11 +18,149 @@ pub const CLOAK_LAYERED_ALPHA: u8 = 1;
 /// `WS_EX_LAYERED` bitmask as `isize` for platform-independent tests and style checks.
 pub const WS_EX_LAYERED_BIT: isize = WS_EX_LAYERED.0 as isize;
 
+/// `WS_EX_NOREDIRECTIONBITMAP` bitmask as `isize` (DirectComposition windows without GDI
+/// redirection surfaces ignore or misbehave under `SetLayeredWindowAttributes`).
+pub const WS_EX_NOREDIRECTIONBITMAP_BIT: isize = WS_EX_NOREDIRECTIONBITMAP.0 as isize;
+
 /// `LWA_ALPHA` flag value (`0x0000_0002`).
 pub const LWA_ALPHA_FLAG: u32 = LWA_ALPHA.0;
 
 /// `LWA_COLORKEY` flag value (`0x0000_0001`).
 pub const LWA_COLORKEY_FLAG: u32 = LWA_COLORKEY.0;
+
+#[inline]
+fn ascii_starts_with_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Identifies WeChat 4.0's Qt5/MMUI hardware-accelerated render child windows
+/// (`MMUIRenderSubWindowHW`, `MMUIRenderSubWindow*`), which host `WS_EX_LAYERED |
+/// WS_EX_TRANSPARENT` DirectComposition surfaces that can freeze when a parent HWND receives
+/// external `WS_EX_LAYERED` toggling or synchronous `PrintWindow(PW_RENDERFULLCONTENT)`.
+#[inline]
+pub fn is_mmui_hw_render_child(child_class_name: &str) -> bool {
+    child_class_name.eq_ignore_ascii_case("MMUIRenderSubWindowHW")
+        || ascii_starts_with_ignore_case(child_class_name, "MMUIRenderSubWindow")
+}
+
+/// Identifies Electron / Chromium / Gecko / DComp-child hosts whose GPU child visuals can remain
+/// visible, detach, or freeze when cloaked solely via top-level `WS_EX_LAYERED` + `LWA_ALPHA`.
+#[inline]
+pub fn is_dcomp_layered_unreliable_window(class_name: &str, has_dcomp_child: bool) -> bool {
+    has_dcomp_child
+        || class_name.eq_ignore_ascii_case("Chrome_WidgetWin_1")
+        || class_name.eq_ignore_ascii_case("Chrome_WidgetWin_0")
+        || class_name.eq_ignore_ascii_case("MozillaWindowClass")
+}
+
+/// Identifies direct child windows using DirectComposition / GPU / independent layered surfaces
+/// (e.g., Chromium `Intermediate D3D Window`, `D3DProxyWindow`, WeChat 4.0 `MMUIRenderSubWindowHW`,
+/// or any visible child carrying `WS_EX_LAYERED` / `WS_EX_NOREDIRECTIONBITMAP`) whose visuals
+/// remain visible or freeze when the parent is cloaked via top-level `WS_EX_LAYERED` + `LWA_ALPHA`.
+#[inline]
+pub fn is_dcomp_layered_unreliable_child(
+    child_class_name: &str,
+    child_visible: bool,
+    child_ex_style: u32,
+) -> bool {
+    let known_hw_child = child_class_name.eq_ignore_ascii_case("Intermediate D3D Window")
+        || child_class_name.eq_ignore_ascii_case("D3DProxyWindow")
+        || is_mmui_hw_render_child(child_class_name);
+    if known_hw_child {
+        return true;
+    }
+    child_visible && (child_ex_style & (WS_EX_LAYERED.0 | WS_EX_NOREDIRECTIONBITMAP.0)) != 0
+}
+
+fn read_window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        crate::utf16_slice_to_string(&buf[..len as usize])
+    }
+}
+
+/// Probes `hwnd` and up to 64 direct child windows for DirectComposition / hardware layered
+/// surfaces where mutating top-level `WS_EX_LAYERED` + `LWA_ALPHA` is unsafe or ineffective.
+pub fn window_has_unreliable_layered_dcomp(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let class_name = read_window_class_name(hwnd);
+    if is_dcomp_layered_unreliable_window(&class_name, false) {
+        return true;
+    }
+    let mut has_dcomp_child = false;
+    let mut child = HWND::default();
+    for _ in 0..64 {
+        let next = unsafe {
+            FindWindowExW(
+                Some(hwnd),
+                (!child.0.is_null()).then_some(child),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+        };
+        let Ok(next_hwnd) = next else {
+            break;
+        };
+        if next_hwnd.0.is_null() {
+            break;
+        }
+        let child_class = read_window_class_name(next_hwnd);
+        let child_visible = unsafe { IsWindowVisible(next_hwnd).as_bool() };
+        let child_ex = unsafe { GetWindowLongPtrW(next_hwnd, GWL_EXSTYLE) } as u32;
+        if is_dcomp_layered_unreliable_child(&child_class, child_visible, child_ex) {
+            has_dcomp_child = true;
+            break;
+        }
+        child = next_hwnd;
+    }
+    is_dcomp_layered_unreliable_window(&class_name, has_dcomp_child)
+}
+
+/// Probes direct child windows of `hwnd_raw` for WeChat 4.0 `MMUIRenderSubWindow*` hardware
+/// render hosts where synchronous `PrintWindow(PW_RENDERFULLCONTENT)` should be bypassed.
+pub fn window_has_mmui_hw_render_child(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let mut child = HWND::default();
+    for _ in 0..64 {
+        let next = unsafe {
+            FindWindowExW(
+                Some(hwnd),
+                (!child.0.is_null()).then_some(child),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+        };
+        let Ok(next_hwnd) = next else {
+            break;
+        };
+        if next_hwnd.0.is_null() {
+            break;
+        }
+        let child_class = read_window_class_name(next_hwnd);
+        if is_mmui_hw_render_child(&child_class) {
+            return true;
+        }
+        child = next_hwnd;
+    }
+    false
+}
 
 /// Saved `GetLayeredWindowAttributes` state for a window that already had `WS_EX_LAYERED`
 /// prior to cloaking.
@@ -68,6 +207,14 @@ pub trait LayeredWindowOps: Send + Sync + 'static {
         alpha: u8,
         flags: u32,
     ) -> bool;
+
+    /// Returns `true` when `hwnd` (or a direct child) uses DirectComposition / hardware layered
+    /// child surfaces (such as WeChat 4.0 `MMUIRenderSubWindowHW`, Chromium `Intermediate D3D Window`,
+    /// or a visible `WS_EX_LAYERED` / `WS_EX_NOREDIRECTIONBITMAP` child) where dynamically toggling
+    /// top-level `WS_EX_LAYERED` + `LWA_ALPHA` can break DWM composition or freeze rendering.
+    fn has_unreliable_layered_surface(&self, _hwnd: isize) -> bool {
+        false
+    }
 }
 
 /// Live Win32 implementation of [`LayeredWindowOps`].
@@ -150,6 +297,10 @@ impl LayeredWindowOps for Win32LayeredWindowOps {
             )
         }
         .is_ok()
+    }
+
+    fn has_unreliable_layered_surface(&self, hwnd: isize) -> bool {
+        window_has_unreliable_layered_dcomp(hwnd)
     }
 }
 
@@ -289,21 +440,33 @@ impl<O: LayeredWindowOps + Send + Sync + 'static> LayeredCloakLedger<O> {
     /// Attempts to cloak `hwnd` to `LWA_ALPHA = 1` while keeping it live for WGC capture.
     ///
     /// - Rejects `hwnd == 0` or `!IsWindow(hwnd)`.
-    /// - **Iron rule for self-drawn layered windows (`UpdateLayeredWindow`, e.g. WeChat):**
-    ///   If `WS_EX_LAYERED` is already set and `GetLayeredWindowAttributes` fails, immediately
-    ///   returns `None` WITHOUT ever calling `SetLayeredWindowAttributes` or `SetWindowLongPtrW`.
+    /// - **Iron rule for self-drawn / DirectComposition windows (WeChat 3.x `UpdateLayeredWindow`,
+    ///   WeChat 4.0 `MMUIRenderSubWindowHW`, `WS_EX_NOREDIRECTIONBITMAP`, Chromium/Electron DComp
+    ///   hosts, or visible layered direct children):** immediately returns `None` WITHOUT ever
+    ///   calling `SetLayeredWindowAttributes` or `SetWindowLongPtrW`, routing Genie cleanly onto
+    ///   its zero-style-mutation Path B (`Uncloakable`) handoff.
     /// - **UIPI rollback:** If adding `WS_EX_LAYERED` succeeds but `SetLayeredWindowAttributes`
     ///   fails, rolls back `GWL_EXSTYLE` to `orig_ex_style` and returns `None`.
     pub fn try_cloak(self: &Arc<Self>, hwnd: isize) -> Option<LayeredRestoreGuard<O>> {
-        self.try_cloak_with_alpha(hwnd, CLOAK_LAYERED_ALPHA)
+        self.try_cloak_with_alpha_checked(hwnd, CLOAK_LAYERED_ALPHA, true)
     }
 
-    /// Attempts to cloak `hwnd` to an arbitrary `LWA_ALPHA = alpha` (e.g. `1` for WGC capture or
-    /// `0` for completely invisible Explorer handoff pre-cloaking).
+    /// Attempts to cloak `hwnd` to an arbitrary `LWA_ALPHA = alpha` (e.g. `0` for completely
+    /// invisible short-lived Explorer handoff pre-cloaking) without the long-lived DComp child
+    /// guard.
     pub(crate) fn try_cloak_with_alpha(
         self: &Arc<Self>,
         hwnd: isize,
         alpha: u8,
+    ) -> Option<LayeredRestoreGuard<O>> {
+        self.try_cloak_with_alpha_checked(hwnd, alpha, false)
+    }
+
+    fn try_cloak_with_alpha_checked(
+        self: &Arc<Self>,
+        hwnd: isize,
+        alpha: u8,
+        enforce_dcomp_guard: bool,
     ) -> Option<LayeredRestoreGuard<O>> {
         if hwnd == 0 || !self.ops.is_window(hwnd) {
             return None;
@@ -344,6 +507,12 @@ impl<O: LayeredWindowOps + Send + Sync + 'static> LayeredCloakLedger<O> {
 
         // Phase 2: Perform all Win32 probes and style/alpha mutations STRICTLY OUTSIDE any mutex.
         let orig_ex_style = self.ops.get_ex_style(hwnd)?;
+        if enforce_dcomp_guard
+            && ((orig_ex_style & WS_EX_NOREDIRECTIONBITMAP_BIT) != 0
+                || self.ops.has_unreliable_layered_surface(hwnd))
+        {
+            return None;
+        }
         let already_layered = (orig_ex_style & WS_EX_LAYERED_BIT) != 0;
 
         let record = if already_layered {

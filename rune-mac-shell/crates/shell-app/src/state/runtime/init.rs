@@ -473,6 +473,10 @@ impl ShellRuntime {
             desktop_widgets_surface_wake: OnceLock::new(),
             desktop_widgets_handle: OnceLock::new(),
             secondary_desktop_widgets_surfaces: RwLock::new(HashMap::new()),
+            island_handle: OnceLock::new(),
+            island_controller: OnceLock::new(),
+            island_hooks: OnceLock::new(),
+            island_hwnd: AtomicIsize::new(0),
         }
     }
 
@@ -705,6 +709,7 @@ impl ShellRuntime {
         self.sync_archive_appearance();
         self.sync_appmgr_appearance();
         self.sync_shot_appearance();
+        self.sync_island_appearance();
         self.sync_menubar_network_icon();
         self.rebuild_and_push_dock_items();
         self.wake_all_menubar_surfaces();

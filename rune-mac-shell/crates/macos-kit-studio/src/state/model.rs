@@ -301,6 +301,13 @@ pub struct StudioState {
     // NanoMonitor Specimen page
     pub monitor_specimen: MonitorSpecimenState,
 
+    // NanoIsland Specimen page
+    pub island_bridge_gap_dip: f32,
+    pub island_bridge_gap_dragging: bool,
+    pub island_obsidian: bool,
+    pub island_phase_idx: usize,
+    pub island_reduce_motion: bool,
+
     // Monotonic poll clocks
     pub last_poll_secs: Option<f64>,
     pub scaled_clock_secs: f64,
@@ -470,6 +477,8 @@ impl StudioState {
             nanofiles_virtual_scroll_row: 25_001, nanofiles_selected_row: 25_002,
             nanofiles_view_mode: 1, nanofiles_last_context_row: None,
             monitor_specimen: MonitorSpecimenState::default(),
+            island_bridge_gap_dip: 24.0, island_bridge_gap_dragging: false,
+            island_obsidian: false, island_phase_idx: 3, island_reduce_motion: false,
             last_poll_secs: None, scaled_clock_secs: 0.0, wall_clock_secs: 0.0,
         }
     }
@@ -483,7 +492,7 @@ mod tests {
 
     #[test]
     fn page_registry_and_search_filter_cover_all_pages() {
-        assert_eq!(StudioPageId::ALL.len(), 13);
+        assert_eq!(StudioPageId::ALL.len(), 14);
         for page in StudioPageId::ALL {
             assert_eq!(StudioPageId::from_slug(page.slug()), Some(page));
         }
@@ -496,7 +505,9 @@ mod tests {
             StudioPageId::from_slug("activity-monitor"),
             Some(StudioPageId::NanoMonitor)
         );
-        assert_eq!(StudioPageId::filter_pages("").len(), 13);
+        assert_eq!(StudioPageId::from_slug("nano-island"), Some(StudioPageId::NanoIsland));
+        assert_eq!(StudioPageId::from_slug("island"), Some(StudioPageId::NanoIsland));
+        assert_eq!(StudioPageId::filter_pages("").len(), 14);
 
         let lens_hits = StudioPageId::filter_pages("MagnifyLens");
         assert!(lens_hits.contains(&StudioPageId::Toggles));
@@ -511,6 +522,9 @@ mod tests {
 
         let monitor_hits = StudioPageId::filter_pages("governor");
         assert_eq!(monitor_hits, vec![StudioPageId::NanoMonitor]);
+
+        let island_hits = StudioPageId::filter_pages("metaball");
+        assert_eq!(island_hits, vec![StudioPageId::NanoIsland]);
 
         let zh_hits = StudioPageId::filter_pages("鱼眼");
         assert_eq!(zh_hits, vec![StudioPageId::MotionLab]);

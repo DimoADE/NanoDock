@@ -295,6 +295,8 @@ pub static EN_US_STRINGS: I18nStrings = I18nStrings {
     widget_gallery_drag_hint: "Drag any card onto the desktop",
     widget_gallery_filter_all: "Featured",
     widget_gallery_filter_nc: "Notification",
+    gallery_filter_island: "NanoIsland Ready",
+    gallery_island_badge: "Island",
     widget_cat_all: "All",
     widget_cat_clock: "Clock & Calendar",
     widget_cat_weather: "Weather",

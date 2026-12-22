@@ -848,3 +848,115 @@ fn shared_compiled_widget_isolates_per_instance_logs_and_selective_reload_skips_
     handle.shutdown();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn flagship_builtins_and_workshop_evaluate_cleanly_in_all_four_island_sizes() {
+    for size in WidgetSize::ALL {
+        let json = serde_json::to_string(&size).expect("serialize WidgetSize");
+        let back: WidgetSize = serde_json::from_str(&json).expect("deserialize WidgetSize");
+        assert_eq!(back, size);
+    }
+    let kv = Arc::new(WidgetKvStore::in_memory());
+    let net = Arc::new(SwrNetService::new_headless());
+    let flagship_ids = ["desk_hub", "focus_pomodoro", "weather_air", "system_pulse"];
+
+    for wid in flagship_ids {
+        let src = shell_widgets::find_builtin_source(wid).expect("flagship builtin");
+        let compile_logs = HostLogBuffer::new(true);
+        let compiled = compile_widget_source(wid, wid, src, true, Some(&compile_logs))
+            .unwrap_or_else(|e| panic!("flagship `{wid}` failed compile: {e:?}"));
+        assert!(
+            compiled.manifest.supports_island(),
+            "flagship `{wid}` must declare NanoIsland support"
+        );
+        for island_size in WidgetSize::ALL_ISLAND {
+            assert!(
+                compiled.manifest.supported_sizes.contains(&island_size),
+                "flagship `{wid}` missing {island_size:?} in manifest.sizes"
+            );
+            for locale_tag in ["zh-CN", "en-US"] {
+                let logs = HostLogBuffer::new(true);
+                let tel = Arc::new(telemetry_for_test_locale(locale_tag));
+                let res = eval_widget_sandboxed(SandboxEvalRequest {
+                    compiled: &compiled,
+                    instance_id: 2026,
+                    generation: 1,
+                    size: island_size,
+                    dev_mode: true,
+                    stress_once: None,
+                    telemetry: tel,
+                    settings: Arc::new(BTreeMap::new()),
+                    kv_store: Arc::clone(&kv),
+                    net_service: Arc::clone(&net),
+                    logs: logs.clone(),
+                    action_slot: None,
+                });
+                assert!(
+                    res.trap.is_none(),
+                    "flagship `{wid}` trapped for {island_size:?} ({locale_tag}): {:?}",
+                    res.trap
+                );
+                let tree = res.tree.expect("island widget tree");
+                assert_eq!(tree.size, island_size);
+                let serialized = serde_json::to_string(&tree).unwrap();
+                assert!(
+                    !contains_forbidden_emoji(&serialized),
+                    "flagship `{wid}` emitted forbidden emoji for {island_size:?} ({locale_tag})"
+                );
+                let ir_warnings: Vec<_> = logs
+                    .snapshot()
+                    .into_iter()
+                    .filter(|entry| entry.source == "ir")
+                    .collect();
+                assert!(
+                    ir_warnings.is_empty(),
+                    "flagship `{wid}` emitted IR warnings for {island_size:?} ({locale_tag}): {ir_warnings:?}"
+                );
+            }
+        }
+    }
+
+    let catalog = shell_widgets::bundled_workshop_catalog();
+    let island_entries = shell_widgets::filter_workshop_entries_island(&catalog, true);
+    assert!(!island_entries.is_empty());
+    for entry in island_entries {
+        let src = entry.bundled_source.as_deref().expect("bundled island source");
+        let compiled = compile_widget_source(&entry.id, &entry.id, src, true, None)
+            .unwrap_or_else(|e| panic!("workshop `{}` failed compile: {e:?}", entry.id));
+        assert!(compiled.manifest.supports_island());
+        for island_size in WidgetSize::ALL_ISLAND {
+            let logs = HostLogBuffer::new(true);
+            let res = eval_widget_sandboxed(SandboxEvalRequest {
+                compiled: &compiled,
+                instance_id: 3030,
+                generation: 1,
+                size: island_size,
+                dev_mode: true,
+                stress_once: None,
+                telemetry: Arc::new(HostTelemetrySnapshot::default()),
+                settings: Arc::new(BTreeMap::new()),
+                kv_store: Arc::clone(&kv),
+                net_service: Arc::clone(&net),
+                logs: logs.clone(),
+                action_slot: None,
+            });
+            assert!(
+                res.trap.is_none(),
+                "workshop `{}` trapped for {island_size:?}: {:?}",
+                entry.id,
+                res.trap
+            );
+            assert_eq!(res.tree.expect("workshop island tree").size, island_size);
+            let ir_warnings: Vec<_> = logs
+                .snapshot()
+                .into_iter()
+                .filter(|e| e.source == "ir")
+                .collect();
+            assert!(
+                ir_warnings.is_empty(),
+                "workshop `{}` emitted IR warnings for {island_size:?}: {ir_warnings:?}",
+                entry.id
+            );
+        }
+    }
+}

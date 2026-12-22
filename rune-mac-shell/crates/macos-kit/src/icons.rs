@@ -1,8 +1,9 @@
-//! Pure vector SF-Symbols-style `MacIcon` catalog (89 icons: 52 core + 19 NanoFiles + 18
-//! NanoShot glyphs) and all 21 official macOS 27 `PointerKind` vector cursors with verbatim
-//! native viewBoxes & exact hotspots.
+//! Pure vector SF-Symbols-style `MacIcon` catalog (core, NanoFiles, NanoShot, NanoMonitor,
+//! NanoSearch, NanoAppManager, and NanoIsland glyphs) and all 21 official macOS 27 `PointerKind`
+//! vector cursors with verbatim native viewBoxes & exact hotspots.
 
 mod catalog;
+mod island_icons;
 mod pointers;
 mod shot_icons;
 
@@ -10,4 +11,5 @@ mod shot_icons;
 mod tests;
 
 pub use catalog::MacIcon;
+pub use island_icons::ISLAND_ICONS;
 pub use pointers::PointerKind;

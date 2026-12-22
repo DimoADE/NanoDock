@@ -18,10 +18,13 @@ pub(super) struct Options {
     temperature: bool,
     ime: bool,
     lyrics: bool,
+    island_network: bool,
+    island_lyrics: bool,
 }
 
 impl From<&ShellSettings> for Options {
     fn from(settings: &ShellSettings) -> Self {
+        let island = &settings.preferences.island;
         Self {
             network: settings.show_network_speed,
             cpu: settings.preferences.hardware && settings.show_cpu,
@@ -29,15 +32,17 @@ impl From<&ShellSettings> for Options {
             temperature: settings.preferences.hardware && settings.show_temperature,
             ime: settings.show_ime,
             lyrics: settings.preferences.media && settings.show_lyrics,
+            island_network: island.enabled && island.show_network_speed,
+            island_lyrics: island.enabled && island.show_media_lyrics,
         }
     }
 }
 
 impl Options {
     fn interval(self) -> Option<Duration> {
-        if self.ime || self.lyrics {
+        if self.ime || self.lyrics || self.island_lyrics {
             Some(Duration::from_millis(500))
-        } else if self.network || self.cpu || self.memory {
+        } else if self.network || self.island_network || self.cpu || self.memory {
             Some(Duration::from_secs(1))
         } else if self.temperature {
             Some(Duration::from_secs(3))
@@ -139,10 +144,13 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
             }
             if !options.lyrics {
                 values.lyrics = None;
+            }
+            if !options.lyrics && !options.island_lyrics {
                 lyrics = Default::default();
             }
             let now = Instant::now();
-            if (options.network && !prev.network)
+            if ((options.network || options.island_network)
+                && !(prev.network || prev.island_network))
                 || (options.cpu && !prev.cpu)
                 || (options.memory && !prev.memory)
             {
@@ -188,8 +196,14 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
                 });
             }
         }
-        if options.lyrics {
-            values.lyrics = lyrics.current(&runtime);
+        if options.lyrics || options.island_lyrics {
+            let line = lyrics.current(&runtime);
+            if options.lyrics {
+                values.lyrics = line.clone();
+            }
+            if options.island_lyrics {
+                runtime.push_island_lyric(line);
+            }
         }
         let now = Instant::now();
         if options.temperature && now >= next_thermal {
@@ -206,9 +220,14 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
             next_thermal = now + Duration::from_secs(3);
         }
         if now >= next_metrics || (fast_cpu_warmup && options.cpu) {
-            if options.network && now >= next_metrics {
+            if (options.network || options.island_network) && now >= next_metrics {
                 let (rx, tx) = sample_physical_network_kbps();
-                values.network = Some(format!("↓{} ↑{}", speed(rx), speed(tx)));
+                if options.network {
+                    values.network = Some(format!("↓{} ↑{}", speed(rx), speed(tx)));
+                }
+                if options.island_network {
+                    runtime.push_island_network(rx as f32, tx as f32);
+                }
             }
             if options.cpu {
                 match cpu_sampler.sample_percent() {

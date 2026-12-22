@@ -81,19 +81,23 @@ fn render_widget_skeleton_card_inner(
     let fill = widget_skeleton_fill(dark);
     let pad = size.inner_padding_dip();
 
-    let body = match widget_id {
-        "clock_calendar" => render_clock_skeleton(instance_id, size, fill, drive),
-        "weather_air" => render_weather_skeleton(instance_id, size, fill, drive),
-        "batteries_devices" | "focus_pomodoro" => {
-            render_ring_skeleton(instance_id, size, fill, drive)
+    let body = if size.is_island() {
+        render_island_skeleton(instance_id, size, fill, drive)
+    } else {
+        match widget_id {
+            "clock_calendar" => render_clock_skeleton(instance_id, size, fill, drive),
+            "weather_air" => render_weather_skeleton(instance_id, size, fill, drive),
+            "batteries_devices" | "focus_pomodoro" => {
+                render_ring_skeleton(instance_id, size, fill, drive)
+            }
+            "reminders_tasks" | "shortcuts_quick" => {
+                render_list_skeleton(instance_id, size, fill, drive)
+            }
+            "system_pulse" | "stocks_crypto" => {
+                render_metrics_skeleton(instance_id, size, fill, drive)
+            }
+            _ => render_generic_skeleton(instance_id, size, fill, drive),
         }
-        "reminders_tasks" | "shortcuts_quick" => {
-            render_list_skeleton(instance_id, size, fill, drive)
-        }
-        "system_pulse" | "stocks_crypto" => {
-            render_metrics_skeleton(instance_id, size, fill, drive)
-        }
-        _ => render_generic_skeleton(instance_id, size, fill, drive),
     };
 
     col()
@@ -453,6 +457,61 @@ fn render_metrics_skeleton(id: u64, size: WidgetSize, fill: Color, d: ShimmerDri
             .child(skel_box_driven(format!("w{id}-sk-chart"), fill, None, 96.0, 12.0, d, 1))
             .child(skel_spacer())
             .child(skel_box_driven(format!("w{id}-sk-foot"), fill, None, 52.0, 12.0, d, 2)),
+    }
+}
+
+fn render_island_skeleton(id: u64, size: WidgetSize, fill: Color, d: ShimmerDrive<'_>) -> El {
+    match size {
+        WidgetSize::IslandCompact => row()
+            .w_full()
+            .h_full()
+            .items_center()
+            .gap(8.0)
+            .child(skel_box_driven(format!("w{id}-sk-is-l"), fill, Some(20.0), 20.0, 10.0, d, 0))
+            .child(skel_box_driven(format!("w{id}-sk-is-m"), fill, None, 12.0, 6.0, d, 1).grow(1.0))
+            .child(skel_box_driven(format!("w{id}-sk-is-r"), fill, Some(34.0), 14.0, 7.0, d, 2)),
+        WidgetSize::IslandVertical => col()
+            .w_full()
+            .h_full()
+            .items_center()
+            .justify_between()
+            .child(skel_box_driven(format!("w{id}-sk-iv-0"), fill, Some(24.0), 24.0, 12.0, d, 0))
+            .child(skel_box_driven(format!("w{id}-sk-iv-1"), fill, Some(20.0), 44.0, 10.0, d, 1))
+            .child(skel_box_driven(format!("w{id}-sk-iv-2"), fill, Some(24.0), 24.0, 12.0, d, 2)),
+        WidgetSize::IslandDetached => row()
+            .w_full()
+            .h_full()
+            .items_center()
+            .gap(8.0)
+            .child(skel_box_driven(format!("w{id}-sk-id-ico"), fill, Some(32.0), 32.0, 10.0, d, 0))
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(6.0)
+                    .child(skel_box_driven(format!("w{id}-sk-id-t1"), fill, Some(72.0), 12.0, 6.0, d, 1))
+                    .child(skel_box_driven(format!("w{id}-sk-id-t2"), fill, None, 10.0, 5.0, d, 2)),
+            ),
+        // IslandExpanded (and any non-island fallback)
+        _ => col()
+            .w_full()
+            .h_full()
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(10.0)
+                    .child(skel_box_driven(format!("w{id}-sk-ie-ico"), fill, Some(38.0), 38.0, 10.0, d, 0))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(6.0)
+                            .child(skel_box_driven(format!("w{id}-sk-ie-t1"), fill, Some(112.0), 14.0, 7.0, d, 1))
+                            .child(skel_box_driven(format!("w{id}-sk-ie-t2"), fill, Some(80.0), 11.0, 5.5, d, 2)),
+                    ),
+            )
+            .child(skel_spacer())
+            .child(skel_box_driven(format!("w{id}-sk-ie-bar"), fill, None, 28.0, 12.0, d, 3)),
     }
 }
 

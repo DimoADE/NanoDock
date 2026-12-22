@@ -462,6 +462,7 @@ impl ShellRuntime {
         self.sync_archive_appearance();
         self.sync_appmgr_appearance();
         self.sync_shot_appearance();
+        self.sync_island_appearance();
         self.sync_widget_gallery_appearance();
         if changed && let Some(sm) = self.stage_manager_handle() {
             sm.notify_theme_changed();

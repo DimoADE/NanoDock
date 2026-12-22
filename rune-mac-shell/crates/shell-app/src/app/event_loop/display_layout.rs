@@ -219,6 +219,7 @@ pub(crate) fn apply_live_display_layout(
         );
     }
     if mon_changed || dock_mon_changed {
+        rt_ui.notify_island_display_changed();
         close_and_resync_transient_overlays(
             rt_ui,
             pop_ui,

@@ -13,6 +13,7 @@ struct MockWindow {
     fail_get_ex_style: bool,
     fail_set_ex_style: bool,
     fail_set_layered: bool,
+    unreliable_layered_surface: bool,
 }
 
 impl MockWindow {
@@ -24,6 +25,14 @@ impl MockWindow {
             fail_get_ex_style: false,
             fail_set_ex_style: false,
             fail_set_layered: false,
+            unreliable_layered_surface: false,
+        }
+    }
+
+    fn dcomp_child_host(ex_style: isize) -> Self {
+        Self {
+            unreliable_layered_surface: true,
+            ..Self::normal(ex_style)
         }
     }
 
@@ -35,6 +44,7 @@ impl MockWindow {
             fail_get_ex_style: false,
             fail_set_ex_style: false,
             fail_set_layered: false,
+            unreliable_layered_surface: false,
         }
     }
 
@@ -46,6 +56,7 @@ impl MockWindow {
             fail_get_ex_style: false,
             fail_set_ex_style: false,
             fail_set_layered: false,
+            unreliable_layered_surface: false,
         }
     }
 }
@@ -190,6 +201,15 @@ impl LayeredWindowOps for MockLayeredOps {
             flags,
         });
         true
+    }
+
+    fn has_unreliable_layered_surface(&self, hwnd: isize) -> bool {
+        self.fire_hook();
+        self.windows
+            .lock()
+            .unwrap()
+            .get(&hwnd)
+            .is_some_and(|w| w.alive && w.unreliable_layered_surface)
     }
 }
 
@@ -957,4 +977,77 @@ fn min_animate_is_suppressed_remains_true_while_restore_is_in_flight() {
         "once is_suppressed() turns false, OS iMinAnimate must already be restored"
     );
     assert!(saw_suppressed_during_restore.load(Ordering::Acquire));
+}
+
+#[test]
+fn try_cloak_rejects_dcomp_child_host_and_noredirection_without_mutating_styles() {
+    let wechat4_hwnd = 0x4040_0001;
+    let noredir_hwnd = 0x4040_0002;
+    let ledger = LayeredCloakLedger::new(MockLayeredOps::with_windows([
+        (wechat4_hwnd, MockWindow::dcomp_child_host(0x0000_0100)),
+        (
+            noredir_hwnd,
+            MockWindow::normal(0x0000_0100 | WS_EX_NOREDIRECTIONBITMAP_BIT),
+        ),
+    ]));
+
+    // Genie `try_cloak` must return None without calling SetWindowLongPtrW or SetLayeredWindowAttributes.
+    assert!(
+        try_cloak_via_layered_alpha_with_ops(&ledger, wechat4_hwnd).is_none(),
+        "WeChat 4.0 DComp child host must bypass layered cloak onto Genie Path B"
+    );
+    assert!(
+        try_cloak_via_layered_alpha_with_ops(&ledger, noredir_hwnd).is_none(),
+        "WS_EX_NOREDIRECTIONBITMAP window must bypass layered cloak onto Genie Path B"
+    );
+    assert_eq!(ledger.active_count(), 0);
+    assert_eq!(ledger.ops().window(wechat4_hwnd).ex_style, 0x0000_0100);
+    assert_eq!(
+        ledger.ops().window(noredir_hwnd).ex_style,
+        0x0000_0100 | WS_EX_NOREDIRECTIONBITMAP_BIT
+    );
+    assert!(
+        ledger.ops().calls().iter().all(|c| !matches!(
+            c,
+            LayeredCall::SetExStyle(_, _) | LayeredCall::SetLayered(_, _, _, _)
+        )),
+        "zero style or layered-attribute mutations permitted for DComp / no-redirection windows"
+    );
+
+    // Explorer handoff zero-alpha pre-cloak (`try_cloak_with_alpha`) remains allowed for short-lived windows.
+    let guard = ledger
+        .try_cloak_with_alpha(wechat4_hwnd, 0)
+        .expect("short-lived zero-alpha handoff cloak should still succeed");
+    assert_eq!(ledger.active_count(), 1);
+    guard.restore();
+    assert_eq!(ledger.active_count(), 0);
+    assert_eq!(ledger.ops().window(wechat4_hwnd).ex_style, 0x0000_0100);
+}
+
+#[test]
+fn mmui_hw_render_child_and_dcomp_predicates_match_wechat4_and_reject_normal_windows() {
+    assert!(is_mmui_hw_render_child("MMUIRenderSubWindowHW"));
+    assert!(is_mmui_hw_render_child("mmuirendersubwindowsw"));
+    assert!(!is_mmui_hw_render_child("Qt51514QWindowIcon"));
+    assert!(!is_mmui_hw_render_child("微信子窗口"));
+
+    assert!(is_dcomp_layered_unreliable_child(
+        "MMUIRenderSubWindowHW",
+        true,
+        0x0008_0020
+    ));
+    assert!(is_dcomp_layered_unreliable_child(
+        "Intermediate D3D Window",
+        false,
+        0
+    ));
+    assert!(is_dcomp_layered_unreliable_child(
+        "D3DProxyWindow",
+        false,
+        0
+    ));
+    assert!(!is_dcomp_layered_unreliable_child("Edit", true, 0));
+    assert!(is_dcomp_layered_unreliable_window("Chrome_WidgetWin_1", false));
+    assert!(!is_dcomp_layered_unreliable_window("Qt51514QWindowIcon", false));
+    assert!(is_dcomp_layered_unreliable_window("Qt51514QWindowIcon", true));
 }

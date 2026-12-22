@@ -7,12 +7,14 @@ use super::descriptors::{LG_SLOT, SLOT};
 use super::pass::{OpticalPass, PreparedKind};
 use crate::pyramid::PyramidPass;
 use crate::spec::{
-    LiquidGlassUniform, ProgressiveBlurUniform, SlotFrameUniform, SquircleIconUniform,
+    LiquidBridgeUniform, LiquidGlassUniform, ProgressiveBlurUniform, SlotFrameUniform,
+    SquircleIconUniform,
 };
 
 fn compute_site_scissor(site: &EffectSite<'_>, rec: PreparedKind) -> Option<[u32; 4]> {
     let bleed = match rec {
-        PreparedKind::LiquidGlass { bleed_px, .. } => bleed_px,
+        PreparedKind::LiquidGlass { bleed_px, .. }
+        | PreparedKind::LiquidBridge { bleed_px, .. } => bleed_px,
         PreparedKind::ProgressiveBlur { .. }
         | PreparedKind::ConicWheel { .. }
         | PreparedKind::SquircleIcon { .. }
@@ -101,6 +103,21 @@ impl OpticalPass {
             PreparedKind::AnalyticDot { slot, frame_slot } => {
                 self.draw_analytic_dot(rpass, site, scissor, slot, frame_slot);
             }
+            PreparedKind::LiquidBridge {
+                slot,
+                frame_slot,
+                needs_backdrop,
+                ..
+            } => self.draw_liquid_bridge(
+                device,
+                rpass,
+                site,
+                scissor,
+                bind_gen,
+                slot,
+                frame_slot,
+                needs_backdrop,
+            ),
         }
     }
 
@@ -477,6 +494,123 @@ impl OpticalPass {
             &[
                 (frame_slot as u64 * SLOT) as u32,
                 (slot as u64 * SLOT) as u32,
+            ],
+        );
+        rpass.draw(0..4, 0..1);
+    }
+
+    fn draw_liquid_bridge(
+        &mut self,
+        device: &wgpu::Device,
+        rpass: &mut wgpu::RenderPass<'_>,
+        site: &EffectSite<'_>,
+        scissor: [u32; 4],
+        bind_gen: u64,
+        slot: usize,
+        frame_slot: usize,
+        needs_backdrop: bool,
+    ) {
+        if slot >= self.lb_cap || frame_slot >= self.slot_cap {
+            return;
+        }
+        let Some(pipeline) = self.lb_pipelines.get(&site.format) else {
+            return;
+        };
+        let (Some(lb_buf), Some(slot_buf)) = (&self.lb_uniforms, &self.slot_uniforms) else {
+            return;
+        };
+        let desktop = self.lens_sites.contains(&site.index);
+        let bd_ref = if needs_backdrop {
+            let source = if desktop {
+                self.lens_source.as_ref()
+            } else {
+                site.backdrop
+            };
+            let Some(bd) = source else {
+                return;
+            };
+            if !self.seen_backdrops.contains(bd) {
+                self.seen_backdrops.push(bd.clone());
+            }
+            Some(bd)
+        } else {
+            None
+        };
+        let existing_idx = self
+            .lb_binds
+            .iter()
+            .position(|(k, is_desktop, _, _)| k.as_ref() == bd_ref && *is_desktop == desktop);
+        let bind_idx = if let Some(i) = existing_idx
+            && self.lb_binds[i].2 == bind_gen
+        {
+            i
+        } else {
+            let layout = self.cache.lb.ensure_bind_layout(device);
+            let bd_view = bd_ref.unwrap_or(&self.dummy_tex);
+            let blur_view = if needs_backdrop {
+                let pyr_ref = if desktop {
+                    self.lens_pyramid_pass.as_ref()
+                } else {
+                    self.pyramid.as_ref()
+                };
+                pyr_ref
+                    .and_then(PyramidPass::pyramid_views)
+                    .map_or(&self.dummy_tex, |(up0, _)| up0)
+            } else {
+                &self.dummy_tex
+            };
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("liquid bridge"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(bd_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(blur_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.cache.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: lb_buf,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(size_of::<LiquidBridgeUniform>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: slot_buf,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(size_of::<SlotFrameUniform>() as u64),
+                        }),
+                    },
+                ],
+            });
+            let bd_key = bd_ref.cloned();
+            if let Some(i) = existing_idx {
+                self.lb_binds[i] = (bd_key, desktop, bind_gen, bind);
+                i
+            } else {
+                self.lb_binds.push((bd_key, desktop, bind_gen, bind));
+                self.lb_binds.len() - 1
+            }
+        };
+        let bind = &self.lb_binds[bind_idx].3;
+        rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+        rpass.set_pipeline(pipeline);
+        rpass.set_bind_group(
+            0,
+            bind,
+            &[
+                (slot as u64 * SLOT) as u32,
+                (frame_slot as u64 * SLOT) as u32,
             ],
         );
         rpass.draw(0..4, 0..1);

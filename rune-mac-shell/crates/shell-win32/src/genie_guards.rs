@@ -22,8 +22,11 @@ mod tests;
 pub use layered_cloak::{
     ActiveLayeredCloak, CLOAK_LAYERED_ALPHA, LWA_ALPHA_FLAG, LWA_COLORKEY_FLAG, LayeredCloakLedger,
     LayeredRestoreGuard, LayeredRestoreToken, LayeredWindowOps, SavedLayeredAttributes,
-    WS_EX_LAYERED_BIT, Win32LayeredWindowOps, emergency_restore_all_layered_cloaks,
-    try_cloak_via_layered_alpha, try_cloak_via_layered_alpha_with_ops,
+    WS_EX_LAYERED_BIT, WS_EX_NOREDIRECTIONBITMAP_BIT, Win32LayeredWindowOps,
+    emergency_restore_all_layered_cloaks, is_dcomp_layered_unreliable_child,
+    is_dcomp_layered_unreliable_window, is_mmui_hw_render_child, try_cloak_via_layered_alpha,
+    try_cloak_via_layered_alpha_with_ops, window_has_mmui_hw_render_child,
+    window_has_unreliable_layered_dcomp,
 };
 pub(crate) use layered_cloak::{reassert_layered_zero_alpha, try_cloak_via_layered_zero_alpha};
 pub use min_animate::{

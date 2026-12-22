@@ -684,4 +684,8 @@ pub struct ShellRuntime {
         OnceLock<AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>>,
     pub(crate) secondary_desktop_widgets_surfaces:
         RwLock<HashMap<isize, SecondaryDesktopWidgetsSurfaceEntry>>,
+    pub island_handle: OnceLock<AppHandle<shell_ui::island::NanoIslandState>>,
+    pub island_controller: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(in crate::state) island_hooks: OnceLock<Arc<dyn super::island::IslandRuntimeHooks>>,
+    pub island_hwnd: AtomicIsize,
 }

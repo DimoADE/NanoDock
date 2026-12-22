@@ -17,16 +17,15 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, FindWindowExW,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId,
-    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, LWA_ALPHA, PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND, WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_SYSMENU,
+    BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId, GWL_STYLE, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, LWA_ALPHA, PostMessageW,
+    SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND,
+    WPF_RESTORETOMAXIMIZED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_SYSMENU,
 };
-use windows::core::PCWSTR;
 
 pub(super) use super::flight_ctrl::{ActiveFlightController, FlightLaunchStyle};
 
@@ -50,37 +49,7 @@ pub enum FlightHandoffPolicy {
     NonPrewarmableHold180ms,
 }
 
-/// Identifies Electron / Chromium / Gecko / DComp-child hosts whose GPU child visuals can remain
-/// visible on desktop when cloaked solely via top-level `LWA_ALPHA` without minimization.
-#[inline]
-pub fn is_dcomp_layered_unreliable_window(class_name: &str, has_dcomp_child: bool) -> bool {
-    has_dcomp_child
-        || class_name.eq_ignore_ascii_case("Chrome_WidgetWin_1")
-        || class_name.eq_ignore_ascii_case("Chrome_WidgetWin_0")
-        || class_name.eq_ignore_ascii_case("MozillaWindowClass")
-}
-
-/// Identifies direct child windows using DirectComposition / GPU / independent layered surfaces
-/// (e.g., Chromium `Intermediate D3D Window`, `D3DProxyWindow`, WeChat 4.0 `MMUIRenderSubWindowHW`,
-/// or any visible child carrying `WS_EX_LAYERED` / `WS_EX_NOREDIRECTIONBITMAP`) whose visuals
-/// remain visible or frozen when the parent is cloaked solely via top-level `LWA_ALPHA`.
-#[inline]
-pub fn is_dcomp_layered_unreliable_child(
-    child_class_name: &str,
-    child_visible: bool,
-    child_ex_style: u32,
-) -> bool {
-    let known_hw_child = child_class_name.eq_ignore_ascii_case("Intermediate D3D Window")
-        || child_class_name.eq_ignore_ascii_case("D3DProxyWindow")
-        || child_class_name.eq_ignore_ascii_case("MMUIRenderSubWindowHW")
-        || child_class_name
-            .get(.."MMUIRenderSubWindow".len())
-            .is_some_and(|p| p.eq_ignore_ascii_case("MMUIRenderSubWindow"));
-    if known_hw_child {
-        return true;
-    }
-    child_visible && (child_ex_style & (WS_EX_LAYERED.0 | WS_EX_NOREDIRECTIONBITMAP.0)) != 0
-}
+pub use shell_win32::{is_dcomp_layered_unreliable_child, is_dcomp_layered_unreliable_window};
 
 /// Pure policy deciding whether an external `EVENT_OBJECT_SHOW` on a background sidebar window
 /// should promote and uncloak its stage group (covers tray/hotkey wakes for both minimized and
@@ -100,37 +69,7 @@ pub fn should_promote_background_show(
 }
 
 fn window_has_unreliable_layered_dcomp(hwnd: HWND) -> bool {
-    let class_name = super::icon_extractor::window_class_name(hwnd);
-    if is_dcomp_layered_unreliable_window(&class_name, false) {
-        return true;
-    }
-    let mut has_dcomp_child = false;
-    let mut child = HWND::default();
-    for _ in 0..64 {
-        let next = unsafe {
-            FindWindowExW(
-                Some(hwnd),
-                (!child.0.is_null()).then_some(child),
-                PCWSTR::null(),
-                PCWSTR::null(),
-            )
-        };
-        let Ok(next_hwnd) = next else {
-            break;
-        };
-        if next_hwnd.0.is_null() {
-            break;
-        }
-        let child_class = super::icon_extractor::window_class_name(next_hwnd);
-        let child_visible = unsafe { IsWindowVisible(next_hwnd).as_bool() };
-        let child_ex = unsafe { GetWindowLongPtrW(next_hwnd, GWL_EXSTYLE) } as u32;
-        if is_dcomp_layered_unreliable_child(&child_class, child_visible, child_ex) {
-            has_dcomp_child = true;
-            break;
-        }
-        child = next_hwnd;
-    }
-    is_dcomp_layered_unreliable_window(&class_name, has_dcomp_child)
+    shell_win32::window_has_unreliable_layered_dcomp(hwnd.0 as isize)
 }
 
 /// Selects the safe cloak mechanism: windows using `UpdateLayeredWindow` (`WS_EX_LAYERED` without

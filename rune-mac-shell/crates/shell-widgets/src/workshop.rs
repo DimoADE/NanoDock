@@ -32,6 +32,26 @@ pub struct CustomWidgetDiskEntry {
     pub compile_errors: Vec<WidgetCompileError>,
 }
 
+impl CustomWidgetDiskEntry {
+    /// Returns `true` when the compiled manifest declares support for at least one NanoIsland size.
+    pub fn supports_island(&self) -> bool {
+        self.manifest
+            .as_ref()
+            .is_some_and(WidgetManifest::supports_island)
+    }
+}
+
+/// Filters Workshop catalog entries, optionally returning only widgets that support NanoIsland sizes.
+pub fn filter_workshop_entries_island(
+    entries: &[WorkshopCatalogEntry],
+    island_only: bool,
+) -> Vec<&WorkshopCatalogEntry> {
+    if !island_only {
+        return entries.iter().collect();
+    }
+    entries.iter().filter(|e| e.supports_island()).collect()
+}
+
 /// Security & metadata audit summary shown to the user before installing a third-party `.rn` widget.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkshopSecurityReport {
@@ -411,10 +431,32 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].widget_id, "diy_habit_counter");
         assert!(found[0].manifest.is_some());
+        assert!(found[0].supports_island());
 
         delete_custom_widget(&dir, &created.widget_id).expect("delete custom");
         assert!(scan_custom_widgets(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workshop_island_filtering_and_entry_detection() {
+        let catalog = bundled_workshop_catalog();
+        assert_eq!(filter_workshop_entries_island(&catalog, false).len(), catalog.len());
+        let island_only = filter_workshop_entries_island(&catalog, true);
+        assert!(
+            !island_only.is_empty(),
+            "at least one bundled catalog entry must support NanoIsland sizes"
+        );
+        assert!(island_only.iter().all(|e| e.supports_island()));
+        assert!(island_only.len() < catalog.len());
+
+        let disk_without_manifest = CustomWidgetDiskEntry {
+            widget_id: "broken".into(),
+            script_path: PathBuf::from("broken.rn"),
+            manifest: None,
+            compile_errors: Vec::new(),
+        };
+        assert!(!disk_without_manifest.supports_island());
     }
 
     #[test]

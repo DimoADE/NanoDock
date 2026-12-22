@@ -519,6 +519,17 @@ pub enum Label {
     Components,
     UpdateSection, AutoCheckUpdates, AutoInstallUpdates, UpdateStatus, CheckForUpdates, DownloadAndInstallUpdate,
     SkipThisVersion, OpenReleasePage, NanoWindowOpenBehavior, NanoWindowOpenNew, NanoWindowOpenPreferExisting,
+    NanoIslandGroup, IslandGeneral, IslandModules,
+    IslandSectionGeneral, IslandEnable, IslandStyleMode, IslandStyleGlass, IslandStyleObsidian,
+    IslandDockMode, IslandDockMenubarFusion, IslandDockTopFloating, IslandDockLeftVertical, IslandDockRightVertical, IslandDockBottomEdge,
+    IslandHorizontalAlign, IslandAlignCenter, IslandAlignLeft, IslandAlignRight,
+    IslandScalePercent, IslandMonitorPolicy, IslandMonitorPrimary, IslandMonitorFollowCursor,
+    IslandSectionInteraction, IslandExpandTrigger, IslandExpandHover, IslandExpandClick,
+    IslandHoverExpandDelayMs, IslandAutoHide, IslandAutoHideDelaySecs, IslandHideInFullscreen, IslandHideWhenMaximized, IslandEnableLiquidBridge,
+    IslandSectionBuiltin, IslandShowMediaLyrics, IslandShowNetworkSpeed, IslandShowSystemHud,
+    IslandSectionPlugins, IslandMountedDeskHub, IslandMountedPomodoro, IslandMountedWeather, IslandMountedSystemPulse,
+    IslandResetDetached, IslandOpenWorkshop,
+    ShortcutToggleIsland,
 }
 
 #[path = "settings_translations.rs"]
@@ -533,6 +544,7 @@ impl Label {
         settings_appmgr::appmgr_label_text(self, locale)
             .or_else(|| settings_updater::updater_label_text(self, locale))
             .or_else(|| settings_window_behavior::window_behavior_label_text(self, locale))
+            .or_else(|| super::settings_island::text(self, locale))
             .unwrap_or_else(|| settings_archive::archive_label_text(self, locale))
     }
 }

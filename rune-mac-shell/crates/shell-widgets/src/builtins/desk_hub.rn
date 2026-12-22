@@ -6,7 +6,15 @@ pub fn manifest() {
         category: "media",
         icon: "music.note",
         accent_rgb: [255, 55, 95],
-        sizes: ["small", "medium", "large"],
+        sizes: [
+            "small",
+            "medium",
+            "large",
+            "island_compact",
+            "island_expanded",
+            "island_vertical",
+            "island_detached",
+        ],
         permissions: ["media.control", "audio.control", "clipboard.summary"],
         allow_domains: [],
         default_refresh_secs: 5,
@@ -39,6 +47,91 @@ pub fn render(ctx) {
     let vol_icon = if audio.muted { "speaker.slash" } else { "speaker.wave.2" };
     let card_bg = ui::gradient([58, 24, 68], [22, 16, 36], 148.0);
     let rel_score = if m.playing { 0.96 } else { 0.75 };
+    let lead_icon = if m.playing { "waveform" } else { "music.note" };
+
+    if ctx.size == "island_compact" {
+        return ui::tree(
+            card_bg,
+            5,
+            rel_score,
+            ui::row("ic", 6.0, 6.0, "center", [
+                ui::icon("ico", `${lead_icon}`, 14.0, "on_color"),
+                ui::text("ttl", `${m.title}`, "caption", 11.5, #{ role: "on_color", bold: true }),
+                ui::spacer("sp", 4.0),
+                ui::button("b_pp", "", "play_pause", "on_color", #{ symbol: `${pp_icon}`, min_w: 24.0, min_h: 24.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_vertical" {
+        return ui::tree(
+            card_bg,
+            5,
+            rel_score,
+            ui::col("iv", 8.0, 6.0, "center", [
+                ui::icon("ico", `${lead_icon}`, 15.0, "on_color"),
+                ui::spacer("sp_t", 2.0),
+                ui::button("b_pp", "", "play_pause", "on_color", #{ symbol: `${pp_icon}`, min_w: 26.0, min_h: 26.0 }),
+                ui::button("b_next", "", "next", "on_color", #{ symbol: "forward.fill", min_w: 26.0, min_h: 26.0 }),
+                ui::spacer("sp_b", 2.0),
+                ui::button("b_mute", "", "mute", "on_color", #{ symbol: `${vol_icon}`, min_w: 26.0, min_h: 26.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_detached" {
+        return ui::tree(
+            card_bg,
+            5,
+            rel_score,
+            ui::col("id", 3.0, 10.0, "stretch", [
+                ui::row("top", 5.0, 0.0, "center", [
+                    ui::icon("ico", `${lead_icon}`, 13.0, "on_color"),
+                    ui::text("ttl", `${m.title}`, "caption", 12.0, #{ role: "on_color", bold: true }),
+                    ui::spacer("sp", 4.0),
+                    ui::icon("v_ico", `${vol_icon}`, 12.0, "on_color"),
+                ]),
+                ui::gauge("prog", m.progress, 3.5, "on_color"),
+                ui::row("ctrl", 8.0, 0.0, "center", [
+                    ui::spacer("cl", 0.0),
+                    ui::button("b_prev", "", "prev", "on_color", #{ symbol: "backward.fill", min_w: 24.0, min_h: 24.0 }),
+                    ui::button("b_pp", "", "play_pause", "on_color", #{ symbol: `${pp_icon}`, min_w: 26.0, min_h: 24.0 }),
+                    ui::button("b_next", "", "next", "on_color", #{ symbol: "forward.fill", min_w: 24.0, min_h: 24.0 }),
+                    ui::spacer("cr", 0.0),
+                ]),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_expanded" {
+        return ui::tree(
+            card_bg,
+            5,
+            rel_score,
+            ui::col("ie", 8.0, 14.0, "stretch", [
+                ui::row("top", 10.0, 0.0, "center", [
+                    ui::section("art_ie", 10.0, 10.0, "platter",
+                        ui::icon("ico", `${lead_icon}`, 20.0, "on_color")
+                    ),
+                    ui::col("meta", 2.0, 0.0, "start", [
+                        ui::text("ttl", `${m.title}`, "headline", 14.0, #{ role: "on_color", bold: true }),
+                        ui::text("art", `${m.artist} · ${::host::i18n::tr("音量", "音量", "Vol")} ${audio.volume}%`, "caption", 11.5, #{ role: "on_color", tabular: true }),
+                    ]),
+                    ui::spacer("sp", 4.0),
+                    ui::button("b_mute", "", "mute", "on_color", #{ symbol: `${vol_icon}`, min_w: 28.0, min_h: 28.0 }),
+                ]),
+                ui::spacer("sp_m", 0.0),
+                ui::gauge("prog", m.progress, 4.5, "on_color"),
+                ui::row("ctrl", 10.0, 0.0, "center", [
+                    ui::spacer("cl", 0.0),
+                    ui::button("b_prev", "", "prev", "on_color", #{ symbol: "backward.fill", min_w: 34.0, min_h: 30.0 }),
+                    ui::button("b_pp", `${pp_label}`, "play_pause", "on_color", #{ symbol: `${pp_icon}`, min_w: 76.0, min_h: 30.0 }),
+                    ui::button("b_next", "", "next", "on_color", #{ symbol: "forward.fill", min_w: 34.0, min_h: 30.0 }),
+                    ui::spacer("cr", 0.0),
+                ]),
+            ]),
+        );
+    }
 
     if ctx.size == "small" {
         return ui::tree(

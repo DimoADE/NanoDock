@@ -9,6 +9,7 @@ use crate::app::home_indicator_host::HomeIndicatorHost;
 use crate::app::menubar_compositor::{MenuBarCompositorState, SecondaryMenuBarHost};
 use crate::app::safety::{LiveServices, PostFrame0Gate};
 use crate::apps_launcher::AppsLauncherController;
+use crate::island_window::NanoIslandController;
 use crate::popovers::PopoverController;
 use crate::shot_window::NanoShotController;
 use crate::spotlight::SpotlightController;
@@ -30,6 +31,7 @@ pub(super) struct ShellHostBundle {
     pub(super) popover_controller: Arc<Mutex<PopoverController>>,
     pub(super) spotlight_controller: Arc<Mutex<SpotlightController>>,
     pub(super) shot_controller: Arc<Mutex<Option<Arc<NanoShotController>>>>,
+    pub(super) island_controller: Arc<Mutex<NanoIslandController>>,
     pub(super) dock_compositor: Arc<Mutex<DockCompositorState>>,
     pub(super) menubar_compositor: Arc<Mutex<MenuBarCompositorState>>,
     pub(super) frame0_gate: Arc<PostFrame0Gate>,
@@ -54,6 +56,7 @@ impl ShellHostBundle {
             ))),
             spotlight_controller: Arc::new(Mutex::new(SpotlightController::new(!is_headless))),
             shot_controller: Arc::new(Mutex::new(None)),
+            island_controller: Arc::new(Mutex::new(NanoIslandController::new(is_headless))),
             dock_compositor: Arc::new(Mutex::new(DockCompositorState::new())),
             menubar_compositor: Arc::new(Mutex::new(MenuBarCompositorState::new())),
             frame0_gate: Arc::new(PostFrame0Gate::new()),

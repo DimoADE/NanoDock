@@ -238,6 +238,9 @@ impl ShellRuntime {
                     .or_else(|| {
                         super::settings_pages::appmgr_pages::try_handle_appmgr_command(self, label)
                     })
+                    .or_else(|| {
+                        super::settings_pages::island_pages::try_handle_island_command(self, label)
+                    })
         {
             return res;
         }
@@ -810,6 +813,10 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
                 v,
             ) && !super::settings_pages::appmgr_pages::apply_appmgr_set_value(
                 &mut cfg.preferences.app_manager,
+                other,
+                v,
+            ) && !super::settings_pages::island_pages::apply_island_set_value(
+                &mut cfg.preferences.island,
                 other,
                 v,
             ) {

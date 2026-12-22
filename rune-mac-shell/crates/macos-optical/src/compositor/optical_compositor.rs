@@ -6,7 +6,10 @@ use rune::compose::{Compositor, DeviceKey, Frame};
 use super::device_cache::shared_cache_for_compositor;
 use super::pass::OpticalPass;
 use crate::dxbc::DeviceId;
-use crate::spec::{MARK_LIQUID_GLASS, is_optical_effect_mark, lookup_liquid_glass};
+use crate::spec::{
+    MARK_LIQUID_BRIDGE, MARK_LIQUID_GLASS, is_optical_effect_mark, lookup_liquid_bridge,
+    lookup_liquid_glass,
+};
 
 /// Window-relative physical pixel sub-rectangle captured into an external `lens_source` texture.
 ///
@@ -299,18 +302,28 @@ impl<S: 'static> Compositor<S> for OpticalCompositor {
         // still redraw in place), and restore it when `lens_source` is cleared without a UI rebuild.
         let has_lens = pass.lens_source.is_some();
         for instance in &mut f.rt.instances {
-            if instance.effect_mark() != Some(MARK_LIQUID_GLASS) {
-                continue;
-            }
-            let handle = instance.uv[0].to_bits();
-            if let Some(spec) = lookup_liquid_glass(handle)
-                && is_desktop_lens(&spec)
-            {
-                instance.params[0] = if has_lens || !spec.needs_backdrop() {
-                    0.0
-                } else {
-                    1.0
-                };
+            match instance.effect_mark() {
+                Some(MARK_LIQUID_GLASS) => {
+                    let handle = instance.uv[0].to_bits();
+                    if let Some(spec) = lookup_liquid_glass(handle)
+                        && is_desktop_lens(&spec)
+                    {
+                        instance.params[0] = if has_lens || !spec.needs_backdrop() {
+                            0.0
+                        } else {
+                            1.0
+                        };
+                    }
+                }
+                Some(MARK_LIQUID_BRIDGE) => {
+                    let handle = instance.uv[0].to_bits();
+                    if let Some(spec) = lookup_liquid_bridge(handle)
+                        && spec.needs_backdrop()
+                    {
+                        instance.params[0] = if has_lens { 0.0 } else { 1.0 };
+                    }
+                }
+                _ => {}
             }
         }
         let clear = f.rt.clear_color();

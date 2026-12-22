@@ -39,6 +39,10 @@ fn topbar_page_title(page: StudioPageId, ui_theme: &MacTheme) -> &'static str {
             "macOS 27 · NanoMonitor Specimen",
             "macOS 27 · NanoMonitor 活动监视器",
         ),
+        StudioPageId::NanoIsland => ui_theme.tr(
+            "macOS 27 · NanoIsland Specimen",
+            "macOS 27 · NanoIsland 灵动岛样本",
+        ),
         _ => ui_theme.tr("macOS 27 · 1:1 Bench", "macOS 27 · 1:1 对账台"),
     }
 }

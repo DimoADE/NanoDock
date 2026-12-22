@@ -20,6 +20,8 @@ pub(super) mod appmgr_pages;
 pub(super) mod archive_pages;
 #[path = "files_pages.rs"]
 pub(super) mod files_pages;
+#[path = "island_pages.rs"]
+pub(super) mod island_pages;
 #[path = "search_pages.rs"]
 pub(super) mod search_pages;
 
@@ -39,7 +41,7 @@ impl ShellRuntime {
             .settings()
             .clone();
         let locale = self.locale();
-        let mut pages = Pages::default();
+        let mut pages: Pages = std::array::from_fn(|_| Vec::new());
         self.global_settings(&cfg, &mut pages);
         self.dock_general_settings(&cfg, &mut pages);
         self.dock_advanced_settings(&cfg, &mut pages);
@@ -56,6 +58,7 @@ impl ShellRuntime {
         search_pages::build_search_settings_pages(self, &cfg, &mut pages);
         self.archive_settings(&cfg, &mut pages);
         self.appmgr_settings(&cfg, &mut pages);
+        self.island_settings(&cfg, &mut pages);
         SettingsData {
             locale,
             tiled_sidebar: cfg.preferences.tiled_sidebar,
@@ -565,6 +568,7 @@ impl ShellRuntime {
             (ShortcutAction::OpenSearch, ShortcutOpenSearch),
             (ShortcutAction::OpenArchive, ShortcutOpenArchive),
             (ShortcutAction::OpenAppManager, ShortcutOpenAppManager),
+            (ShortcutAction::ToggleIsland, ShortcutToggleIsland),
         ];
 
         let mut rows = vec![(GlobalShortcuts, Section)];
@@ -862,6 +866,7 @@ fn offline_shortcut_statuses(
         ShortcutOpenSearch,
         ShortcutOpenArchive,
         ShortcutOpenAppManager,
+        ShortcutToggleIsland,
     ];
     let mut claimed: Vec<(ParsedShortcut, String)> = Vec::new();
     let mut out: [ShortcutStatus; SHORTCUT_ACTION_COUNT] =

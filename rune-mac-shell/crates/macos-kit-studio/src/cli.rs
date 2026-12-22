@@ -52,6 +52,9 @@ pub struct StudioCliConfig {
     pub lab_popover_side: Option<PopoverArrowSide>,
     pub lab_popover_align: Option<PopoverArrowAlign>,
     pub lab_autoflick: bool,
+    pub island_phase_idx: Option<usize>,
+    pub island_obsidian: bool,
+    pub island_gap_dip: Option<f32>,
     pub snap_path: Option<PathBuf>,
     pub at_secs: f64,
     pub inspector_open: bool,
@@ -100,6 +103,9 @@ impl Default for StudioCliConfig {
             lab_popover_side: None,
             lab_popover_align: None,
             lab_autoflick: false,
+            island_phase_idx: None,
+            island_obsidian: false,
+            island_gap_dip: None,
             snap_path: None,
             at_secs: 0.0,
             inspector_open: false,
@@ -398,6 +404,40 @@ fn parse_lab_flag(
     Ok(true)
 }
 
+fn parse_island_flag(
+    arg: &str,
+    args: &[String],
+    i: &mut usize,
+    cfg: &mut StudioCliConfig,
+) -> Result<bool, String> {
+    match arg {
+        "--island-phase" => {
+            let val = next_arg_value(args, i, "--island-phase")?;
+            let norm = val.trim().to_ascii_lowercase().replace('_', "-");
+            let idx = match norm.as_str() {
+                "compact" | "0" => 0,
+                "expanded" | "expand" | "1" => 1,
+                "vertical" | "rail" | "2" => 2,
+                "bridge" | "liquid-bridge" | "bridging" | "metaball" | "3" => 3,
+                _ => {
+                    return Err(format!(
+                        "unknown --island-phase '{val}' (expected compact|expanded|vertical|bridge)"
+                    ));
+                }
+            };
+            cfg.island_phase_idx = Some(idx);
+        }
+        "--island-obsidian" => cfg.island_obsidian = true,
+        "--island-gap" => {
+            let val = next_arg_value(args, i, "--island-gap")?;
+            let parsed = parse_non_negative_f32(&val, "--island-gap")?;
+            cfg.island_gap_dip = Some(parsed.clamp(0.0, 96.0));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn parse_automation_and_snap_flag(
     arg: &str,
     args: &[String],
@@ -490,6 +530,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<StudioCliConfig, String> {
         let handled = parse_navigation_and_scroll_flag(arg.as_str(), args, &mut i, &mut cfg)?
             || parse_appearance_and_bench_flag(arg.as_str(), args, &mut i, &mut cfg)?
             || parse_lab_flag(arg.as_str(), args, &mut i, &mut cfg)?
+            || parse_island_flag(arg.as_str(), args, &mut i, &mut cfg)?
             || parse_automation_and_snap_flag(arg.as_str(), args, &mut i, &mut cfg)?;
         if !handled {
             cfg.rune_args.push(arg.clone());
@@ -538,6 +579,16 @@ pub fn build_initial_state(cfg: &StudioCliConfig) -> StudioState {
         .with_language(cfg.lang);
     state.window_width = cfg.window_size.0;
     state.window_height = cfg.window_size.1;
+    state.island_reduce_motion = cfg.reduce_motion;
+    if let Some(phase_idx) = cfg.island_phase_idx {
+        state.island_phase_idx = phase_idx.min(3);
+    }
+    if cfg.island_obsidian {
+        state.island_obsidian = true;
+    }
+    if let Some(gap) = cfg.island_gap_dip {
+        state.island_bridge_gap_dip = gap.clamp(0.0, 96.0);
+    }
     if cfg.trigger_overlay.is_none() {
         if !matches!(cfg.overlay, OverlayKind::Notification | OverlayKind::MiniHud) {
             state.active_overlay = cfg.overlay;

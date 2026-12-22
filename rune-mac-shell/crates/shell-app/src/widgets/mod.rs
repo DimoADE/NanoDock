@@ -9,6 +9,7 @@ pub(crate) mod display_helpers;
 pub mod drag_handoff;
 pub mod layout_store;
 pub mod gallery;
+pub(crate) mod island_bridge;
 pub mod monitor_surfaces;
 pub mod multi_monitor_host;
 pub mod popover_routing;

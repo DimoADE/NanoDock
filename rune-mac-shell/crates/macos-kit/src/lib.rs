@@ -24,7 +24,7 @@ pub use containers::{
     DEFAULT_VIRTUAL_OVERSCAN_ROWS, MacSplitView, SplitViewPreset, VirtualViewportSlice,
     VirtualViewportSpec, compute_virtual_slice, compute_virtual_window, type_ahead_jump,
 };
-pub use icons::{MacIcon, PointerKind};
+pub use icons::{ISLAND_ICONS, MacIcon, PointerKind};
 pub use interaction::{
     DRAG_SLOP_PX, HOLD_INITIAL_DELAY_MS, HOLD_REPEAT_INTERVAL_MS, HOLD_TURBO_INTERVAL_MS,
     HOLD_TURBO_THRESHOLD_MS, HoldRepeater, PointerEndOutcome, PointerPhase, PointerSession,

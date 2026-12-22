@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 
+use super::liquid_bridge::LiquidBridgeSpec;
 use super::liquid_glass::LiquidGlassSpec;
 use super::primitives::{AnalyticDotSpec, ConicWheelSpec, SquircleIconSpec};
 use super::progressive_blur::ProgressiveBlurSpec;
@@ -138,6 +139,11 @@ fn analytic_dot_pool() -> &'static RwLock<SpecPool<AnalyticDotSpec>> {
     POOL.get_or_init(|| RwLock::new(SpecPool::new()))
 }
 
+fn liquid_bridge_pool() -> &'static RwLock<SpecPool<LiquidBridgeSpec>> {
+    static POOL: OnceLock<RwLock<SpecPool<LiquidBridgeSpec>>> = OnceLock::new();
+    POOL.get_or_init(|| RwLock::new(SpecPool::new()))
+}
+
 pub(super) fn intern_liquid_glass(spec: LiquidGlassSpec) -> u32 {
     liquid_glass_pool()
         .write()
@@ -222,4 +228,26 @@ pub(crate) fn lookup_analytic_dot(handle: u32) -> Option<AnalyticDotSpec> {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .lookup(handle)
+}
+
+pub(super) fn intern_liquid_bridge(spec: LiquidBridgeSpec) -> u32 {
+    liquid_bridge_pool()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .intern(spec)
+}
+
+pub(crate) fn lookup_liquid_bridge(handle: u32) -> Option<LiquidBridgeSpec> {
+    liquid_bridge_pool()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup(handle)
+}
+
+pub(crate) fn read_liquid_bridge_pool() -> SpecPoolReadGuard<LiquidBridgeSpec> {
+    SpecPoolReadGuard(
+        liquid_bridge_pool()
+            .read()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
 }

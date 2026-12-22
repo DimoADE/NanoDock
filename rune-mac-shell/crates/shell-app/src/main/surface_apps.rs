@@ -61,6 +61,9 @@ pub(super) struct ShellSurfaceApps {
     pub(super) volume_hud_visible: Arc<AtomicBool>,
     pub(super) toast_banner_app: Option<App<ToastBannerState>>,
     pub(super) toast_banner_controller: Option<Arc<Mutex<ToastBannerController>>>,
+    pub(super) island_app: App<shell_ui::island::NanoIslandState>,
+    pub(super) island_handle: AppHandle<shell_ui::island::NanoIslandState>,
+    pub(super) island_size_dip: (f32, f32),
     pub(super) desktop_widgets_app: App<shell_ui::widget_renderer::DesktopWidgetsState>,
     pub(super) desktop_widgets_handle: AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>,
     pub(super) desktop_widgets_controller: Arc<Mutex<crate::widgets::DesktopWidgetsController>>,
@@ -181,6 +184,7 @@ pub(super) fn build_shell_surface_apps(
         launch_cfg,
         initial_locale,
         apps_launcher_initial_size_dip,
+        &dock_prep.settings_store.settings().preferences.island,
         hosts,
     );
 
@@ -237,6 +241,9 @@ pub(super) fn build_shell_surface_apps(
         volume_hud_visible: overlays.volume_hud_visible,
         toast_banner_app: overlays.toast_banner_app.map(|app| app.ambient_fps(fps)),
         toast_banner_controller: overlays.toast_banner_controller,
+        island_app: overlays.island_app.ambient_fps(fps),
+        island_handle: overlays.island_handle,
+        island_size_dip: overlays.island_size_dip,
         desktop_widgets_app: desktop_widgets_app.ambient_fps(fps),
         desktop_widgets_handle,
         desktop_widgets_controller,

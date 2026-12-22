@@ -307,6 +307,11 @@ fn demote_visible_shell_overlays(runtime: &ShellRuntime, non_topmost_target: Opt
             let _ = yield_shell_overlay_below_screenshot(hwnd, non_topmost_target);
         }
     }
+    for hwnd in runtime.all_island_hwnds() {
+        if is_hwnd_visible(hwnd) {
+            let _ = yield_shell_overlay_below_screenshot(hwnd, non_topmost_target);
+        }
+    }
     keep_center_mist_behind_popover(runtime.center_mist_hwnd(), runtime.popover_hwnd());
 }
 
@@ -323,6 +328,11 @@ fn restore_visible_shell_overlays_topmost(runtime: &ShellRuntime) {
         runtime.toast_banner_hwnd(),
         runtime.apps_launcher_hwnd(),
     ] {
+        if is_hwnd_visible(hwnd) {
+            let _ = ensure_shell_overlay_topmost(hwnd);
+        }
+    }
+    for hwnd in runtime.all_island_hwnds() {
         if is_hwnd_visible(hwnd) {
             let _ = ensure_shell_overlay_topmost(hwnd);
         }

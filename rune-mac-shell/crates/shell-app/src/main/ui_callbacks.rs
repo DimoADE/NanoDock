@@ -58,6 +58,12 @@ pub(super) fn wire_all_ui_callbacks(
         Arc::new(Mutex::new(TrayHoverSessionState::default()));
 
     wire_overlay_and_launcher_callbacks(surface, hosts);
+    crate::island_window::wire_island_callbacks_and_hooks(
+        is_headless,
+        &surface.runtime,
+        &surface.island_handle,
+        &hosts.island_controller,
+    );
     wire_nanoshot_controller(is_headless, surface, hosts);
     let click_trash = wire_dock_click_and_trash_callbacks(&surface.runtime, hosts);
     let drag_downloads = wire_dock_drag_and_downloads_callbacks(&surface.runtime, hosts);
@@ -174,6 +180,7 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
             if let Ok(mut hud) = hud_ui.lock() {
                 hud.sync_reduce_transparency_backdrop(reduce_tp);
             }
+            rt_ui.sync_island_appearance();
             false
         });
     }));

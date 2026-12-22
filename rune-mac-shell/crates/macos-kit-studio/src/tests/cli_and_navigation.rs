@@ -65,7 +65,7 @@ fn cli_parser_handles_all_studio_flags_and_forwards_rune_args() {
 
 #[test]
 fn all_pages_and_search_filtering_layout_cleanly_in_runtime() {
-    assert_eq!(StudioPageId::ALL.len(), 13);
+    assert_eq!(StudioPageId::ALL.len(), 14);
     for page in StudioPageId::ALL {
         let mut st = StudioState::new();
         st.select_page(page);
@@ -498,5 +498,75 @@ fn nanofiles_specimen_renders_light_dark_and_reduce_transparency() {
         assert!(has_key("nf-specimen-toolbar"));
         assert!(has_key("nf-virtual-table"));
         assert!(has_key("nf-specimen-pathbar"));
+    }
+}
+
+#[test]
+fn nano_island_specimen_cli_phases_obsidian_gap_and_optical_modes() {
+    for slug in ["nano-island", "island", "nanoisland"] {
+        let cfg = parse_cli_args(&["--page".to_owned(), slug.to_owned()])
+            .unwrap_or_else(|e| panic!("failed to parse --page {slug}: {e}"));
+        assert_eq!(cfg.page, StudioPageId::NanoIsland);
+    }
+
+    let argv: Vec<String> = [
+        "--page",
+        "nano-island",
+        "--island-phase",
+        "bridge",
+        "--island-obsidian",
+        "--island-gap",
+        "18.5",
+        "--reduce-motion",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let cfg = parse_cli_args(&argv).expect("parse NanoIsland CLI flags");
+    assert_eq!(cfg.page, StudioPageId::NanoIsland);
+    assert_eq!(cfg.island_phase_idx, Some(3));
+    assert!(cfg.island_obsidian);
+    assert_eq!(cfg.island_gap_dip, Some(18.5));
+    assert!(cfg.reduce_motion);
+
+    let init = build_initial_state(&cfg);
+    assert_eq!(init.island_phase_idx, 3);
+    assert!(init.island_obsidian);
+    assert!((init.island_bridge_gap_dip - 18.5).abs() < 1e-4);
+    assert!(init.island_reduce_motion);
+
+    for (phase_idx, dark, obsidian, rt, lang) in [
+        (0, false, false, false, MacLanguage::En),
+        (1, true, false, false, MacLanguage::Zh),
+        (2, true, true, false, MacLanguage::En),
+        (3, true, false, true, MacLanguage::Zh),
+    ] {
+        let mut st = StudioState::new();
+        st.select_page(StudioPageId::NanoIsland);
+        st.set_dark(dark);
+        st.theme.reduce_transparency = rt;
+        st.theme.language = lang;
+        st.island_phase_idx = phase_idx;
+        st.island_obsidian = obsidian;
+        st.island_bridge_gap_dip = 24.0;
+
+        let mut rt_env = Runtime::new(st, studio_view, STUDIO_WINDOW_SIZE, Env::new(dark, 1.5));
+        rt_env.set_font_families(MACOS_KIT_FONT_SANS, MACOS_KIT_FONT_MONO);
+        rt_env.frame(0.0);
+        rt_env.frame(1.0 / 60.0);
+
+        let elems = rt_env.elements();
+        let has_key = |k: &str| elems.iter().any(|e| e.key.as_deref() == Some(k));
+        assert!(has_key("stage-body-nano-island"));
+        assert!(has_key("page-nano-island-root"));
+        assert!(has_key("island-phase-seg"));
+        assert!(has_key("island-material-seg"));
+        assert!(has_key("island-bridge-gap-slider"));
+        assert!(has_key("island-live-main-stage"));
+        assert!(has_key("island-live-detached-stage"));
+        assert!(has_key("island-matrix-tile-light"));
+        assert!(has_key("island-matrix-tile-dark"));
+        assert!(has_key("island-matrix-tile-rt"));
+        assert!(has_key("island-matrix-tile-obsidian"));
     }
 }

@@ -1,6 +1,7 @@
 //! Complete vector `SfSymbol` 24x24 SVG icon catalog for desktop widgets, Gallery, Stack
 //! Editor, and Dev Inspector (strictly zero Emoji or PUA glyphs).
 
+use macos_kit::icons::MacIcon;
 use rune::Icon;
 use shell_widget_ir::SfSymbol;
 
@@ -71,6 +72,11 @@ pub fn icon_for_sf_symbol(sym: SfSymbol) -> &'static Icon {
         SfSymbol::Pin => &ICON_PIN,
         SfSymbol::Home => &ICON_HOME,
         SfSymbol::Globe => &ICON_GLOBE,
+        SfSymbol::Waveform => &MacIcon::WAVEFORM_MUSIC,
+        SfSymbol::QuoteBubble => &MacIcon::LYRICS_QUOTE,
+        SfSymbol::ArrowUpArrowDown => &MacIcon::SPEED_ARROW_UP_DOWN,
+        SfSymbol::Bag => &MacIcon::STORE_BAG,
+        SfSymbol::RectangleOnRectangle => &MacIcon::DETACH_FLOAT,
     }
 }
 

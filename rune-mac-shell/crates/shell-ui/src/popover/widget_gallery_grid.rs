@@ -63,7 +63,7 @@ pub(super) fn filtered_gallery_entries(
                     .supported_sizes
                     .iter()
                     .copied()
-                    .find(|s| !s.is_accessory())
+                    .find(|s| !s.is_accessory() && !s.is_island())
                     .or_else(|| t.supported_sizes.first().copied()),
                 WidgetGallerySizeFilter::Small => {
                     t.supported_sizes.contains(&WidgetSize::Small).then_some(WidgetSize::Small)
@@ -652,7 +652,7 @@ fn render_gallery_showcase_tile(
         .motion(Spring::NONE)
         .child(icon(icon_for_sf_symbol(SfSymbol::Plus), 12.0).color(accent));
 
-    let meta = row()
+    let mut meta = row()
         .w_full()
         .items_center()
         .gap(6.0)
@@ -673,7 +673,25 @@ fn render_gallery_showcase_tile(
                         .color(sec)
                         .max_lines(2),
                 ),
-        )
+        );
+    if tpl.supported_sizes.iter().any(|s| s.is_island()) {
+        meta = meta.child(
+            row()
+                .h(20.0)
+                .px(6.0)
+                .gap(3.0)
+                .center()
+                .radius(6.0)
+                .fill(accent.alpha(0.15))
+                .child(icon(&macos_kit::icons::MacIcon::ISLAND_PILL, 10.0).color(accent))
+                .child(
+                    text(strings.gallery_island_badge)
+                        .font(TextStyle::new(10.0, 620.0))
+                        .color(accent),
+                ),
+        );
+    }
+    let meta = meta
         .child(
             row()
                 .h(20.0)
@@ -720,7 +738,7 @@ pub(super) fn handle_gallery_card_drag(
     match d.phase {
         Phase::Down => {}
         Phase::Move => {
-            if !moved || sz_drag.is_accessory() {
+            if !moved || sz_drag.is_accessory() || sz_drag.is_island() {
                 return;
             }
             let [wx, wy] = d.window_point();
@@ -828,6 +846,7 @@ pub(super) fn handle_gallery_card_drag(
             if !d.cancelled()
                 && moved
                 && !sz_drag.is_accessory()
+                && !sz_drag.is_island()
                 && let Some(screen_px) = d.screen_point()
             {
                 if let Some(cb) = &st.callbacks.on_widget_drag_event {

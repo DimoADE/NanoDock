@@ -6,13 +6,15 @@ use rune::wgpu;
 use super::descriptors::{LG_SLOT, SLOT};
 use super::pass::{OpticalPass, PreResolvedSpec, PreparedBatch, PreparedKind};
 use crate::pyramid::{
-    PyramidPass, pyramid_request_for_liquid_glass, pyramid_request_for_progressive_blur,
+    PyramidPass, pyramid_request_for_liquid_bridge, pyramid_request_for_liquid_glass,
+    pyramid_request_for_progressive_blur,
 };
 use crate::spec::{
-    AnalyticDotUniform, ConicWheelUniform, LiquidGlassSpec, MARK_ANALYTIC_DOT, MARK_CONIC_WHEEL,
-    MARK_LIQUID_GLASS, MARK_PROGRESSIVE_BLUR, MARK_SQUIRCLE_ICON, MARK_VIBRANT_BLEND,
-    ProgressiveBlurSpec, SlotFrameUniform, is_optical_effect_mark, lookup_analytic_dot,
-    lookup_conic_wheel, lookup_liquid_glass, lookup_progressive_blur, lookup_squircle_icon,
+    AnalyticDotUniform, ConicWheelUniform, LiquidBridgeSpec, LiquidGlassSpec, MARK_ANALYTIC_DOT,
+    MARK_CONIC_WHEEL, MARK_LIQUID_BRIDGE, MARK_LIQUID_GLASS, MARK_PROGRESSIVE_BLUR,
+    MARK_SQUIRCLE_ICON, MARK_VIBRANT_BLEND, ProgressiveBlurSpec, SlotFrameUniform,
+    is_optical_effect_mark, lookup_analytic_dot, lookup_conic_wheel, lookup_liquid_bridge,
+    lookup_liquid_glass, lookup_progressive_blur, lookup_squircle_icon, read_liquid_bridge_pool,
     read_liquid_glass_pool, read_progressive_blur_pool,
 };
 
@@ -104,11 +106,13 @@ impl OpticalPass {
         self.resolved_specs.clear();
         self.resolved_lg.clear();
         self.resolved_pb.clear();
+        self.resolved_lb.clear();
         self.resolved_specs.reserve(sites.len());
 
         let mut desktop_request: Option<(u32, [f32; 4], f32, bool)> = None;
         let mut lg_pool = None;
         let mut pb_pool = None;
+        let mut lb_pool = None;
         for site in sites {
             if !is_optical_effect_mark(site.mark) {
                 self.resolved_specs.push(PreResolvedSpec::Unchecked);
@@ -186,11 +190,44 @@ impl OpticalPass {
                         self.resolved_specs.push(PreResolvedSpec::Missing);
                     }
                 }
+                MARK_LIQUID_BRIDGE => {
+                    let pool = lb_pool.get_or_insert_with(read_liquid_bridge_pool);
+                    if let Some(spec) = pool.lookup(handle) {
+                        let desktop = self.lens_source.is_some() && spec.needs_backdrop();
+                        if desktop {
+                            self.lens_sites.insert(site.index);
+                        }
+                        if let Some((rect, sigma, down_only)) = pyramid_request_for_liquid_bridge(
+                            &spec,
+                            site.instance.rect,
+                            site.scale,
+                        ) {
+                            if desktop {
+                                let (_, bounds, _, _) = desktop_request
+                                    .get_or_insert((site.index, rect, sigma, down_only));
+                                for axis in 0..2 {
+                                    let end = (bounds[axis] + bounds[axis + 2])
+                                        .max(rect[axis] + rect[axis + 2]);
+                                    bounds[axis] = bounds[axis].min(rect[axis]);
+                                    bounds[axis + 2] = end - bounds[axis];
+                                }
+                            } else {
+                                self.pyr_requests.push((site.index, rect, sigma, down_only));
+                            }
+                        }
+                        let idx = self.resolved_lb.len();
+                        self.resolved_lb.push(spec);
+                        self.resolved_specs.push(PreResolvedSpec::LiquidBridge(idx));
+                    } else {
+                        self.resolved_specs.push(PreResolvedSpec::Missing);
+                    }
+                }
                 _ => self.resolved_specs.push(PreResolvedSpec::Unchecked),
             }
         }
         drop(lg_pool);
         drop(pb_pool);
+        drop(lb_pool);
         self.update_pyramid_passes(device, queue, frame_size, desktop_request);
     }
 
@@ -230,6 +267,7 @@ impl OpticalPass {
                 );
                 if evicted {
                     self.lg_binds.clear();
+                    self.lb_binds.clear();
                 }
                 self.lens_blur_ready &= generation == p.generation();
             }
@@ -237,6 +275,7 @@ impl OpticalPass {
             && p.prepare(device, queue, frame_size, &[])
         {
             self.lg_binds.clear();
+            self.lb_binds.clear();
             self.lens_blur_ready = false;
         }
         if !self.pyr_requests.is_empty() {
@@ -249,12 +288,14 @@ impl OpticalPass {
             {
                 self.lg_binds.clear();
                 self.pb_binds.clear();
+                self.lb_binds.clear();
             }
         } else if let Some(p) = &mut self.pyramid
             && p.prepare(device, queue, frame_size, &[])
         {
             self.lg_binds.clear();
             self.pb_binds.clear();
+            self.lb_binds.clear();
         }
     }
 
@@ -314,6 +355,15 @@ impl OpticalPass {
             }
             (MARK_ANALYTIC_DOT, _) => {
                 self.prepare_analytic_dot(site, handle, slot_u, presence, scale);
+            }
+            (MARK_LIQUID_BRIDGE, PreResolvedSpec::LiquidBridge(idx)) => {
+                let spec = self.resolved_lb[idx];
+                self.prepare_liquid_bridge(site, spec, slot_u, presence, scale, frame_size);
+            }
+            (MARK_LIQUID_BRIDGE, _) => {
+                if let Some(spec) = lookup_liquid_bridge(handle) {
+                    self.prepare_liquid_bridge(site, spec, slot_u, presence, scale, frame_size);
+                }
             }
             _ => {}
         }
@@ -523,6 +573,71 @@ impl OpticalPass {
             .insert(site.index, PreparedKind::AnalyticDot { slot, frame_slot });
     }
 
+    fn prepare_liquid_bridge(
+        &mut self,
+        site: &EffectSite<'_>,
+        spec: LiquidBridgeSpec,
+        mut slot_u: SlotFrameUniform,
+        presence: f32,
+        scale: f32,
+        frame_size: (u32, u32),
+    ) {
+        let (vw, vh) = frame_size;
+        let vw_f = vw.max(1) as f32;
+        let vh_f = vh.max(1) as f32;
+        PreparedBatch::push_format(&mut self.batch.lb_formats, site.format);
+        let desktop = self.lens_sites.contains(&site.index);
+        let key = if desktop {
+            self.lens_pyramid.unwrap_or(site.index)
+        } else {
+            site.index
+        };
+        let pyr = if desktop {
+            self.lens_pyramid_pass.as_ref()
+        } else {
+            self.pyramid.as_ref()
+        }
+        .and_then(|p| p.record_info(key));
+        let has_pyramid = pyr.is_some() && spec.needs_pyramid();
+        let pyramid_place = pyr.map_or([0.0, 0.0, vw_f, vh_f], |p| p.place);
+        let (rect_for_u, pyr_place_for_u, effective_vp) = if desktop {
+            shift_desktop_lens_uniforms(
+                &mut slot_u,
+                site.instance.rect,
+                pyramid_place,
+                self.lens_origin_px,
+                self.lens_size_px,
+                frame_size,
+            )
+        } else {
+            (site.instance.rect, pyramid_place, frame_size)
+        };
+        let u = spec.to_uniform(
+            rect_for_u,
+            scale,
+            presence,
+            pyr_place_for_u,
+            effective_vp,
+            site.srgb_blend,
+            has_pyramid,
+            desktop,
+        );
+        let slot = self.batch.lb_uniforms.len();
+        self.batch.lb_uniforms.push(u);
+        let frame_slot = self.batch.frame_uniforms.len();
+        self.batch.frame_uniforms.push(slot_u);
+        self.records.insert(
+            site.index,
+            PreparedKind::LiquidBridge {
+                slot,
+                frame_slot,
+                needs_backdrop: spec.needs_backdrop(),
+                needs_pyramid: has_pyramid,
+                bleed_px: spec.bleed_pt() * scale + 2.0,
+            },
+        );
+    }
+
     fn ensure_pipelines(&mut self, device: &wgpu::Device) {
         for &fmt in &self.batch.lg_formats {
             self.lg_pipelines
@@ -548,6 +663,11 @@ impl OpticalPass {
             self.ad_pipelines
                 .entry(fmt)
                 .or_insert_with(|| self.cache.ad.pipeline(device, fmt).1);
+        }
+        for &fmt in &self.batch.lb_formats {
+            self.lb_pipelines
+                .entry(fmt)
+                .or_insert_with(|| self.cache.lb.pipeline(device, fmt).1);
         }
     }
 
@@ -606,6 +726,15 @@ impl OpticalPass {
             "analytic dot uniforms",
             &mut self.uniform_gen,
         );
+        let lb_rebuilt = Self::ensure_buf(
+            device,
+            &mut self.lb_uniforms,
+            &mut self.lb_cap,
+            self.batch.lb_uniforms.len(),
+            SLOT,
+            "liquid bridge uniforms",
+            &mut self.uniform_gen,
+        );
         if slot_rebuilt {
             self.slot_staging.invalidate();
         }
@@ -624,6 +753,9 @@ impl OpticalPass {
         if ad_rebuilt {
             self.ad_staging.invalidate();
         }
+        if lb_rebuilt {
+            self.lb_staging.invalidate();
+        }
         if slot_rebuilt || lg_rebuilt {
             self.lg_binds.clear();
         }
@@ -632,6 +764,9 @@ impl OpticalPass {
         }
         if slot_rebuilt || si_rebuilt {
             self.si_binds.clear();
+        }
+        if slot_rebuilt || lb_rebuilt {
+            self.lb_binds.clear();
         }
         (slot_rebuilt, cw_rebuilt, ad_rebuilt)
     }
@@ -741,6 +876,13 @@ impl OpticalPass {
             self.ad_cap,
             SLOT,
             &self.batch.ad_uniforms,
+        );
+        self.lb_staging.upload(
+            queue,
+            self.lb_uniforms.as_ref(),
+            self.lb_cap,
+            SLOT,
+            &self.batch.lb_uniforms,
         );
     }
 }

@@ -343,7 +343,7 @@ pub fn hide_home_indicator_window(hwnd: isize) -> Result<()> {
     Ok(())
 }
 
-fn apply_overlay_styles(
+pub(crate) fn apply_overlay_styles(
     hwnd: isize,
     initially_visible: bool,
     no_activate: bool,

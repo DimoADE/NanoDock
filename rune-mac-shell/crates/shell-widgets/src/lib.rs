@@ -36,8 +36,8 @@ pub use worker::{WidgetCommand, WidgetInstanceUpdate, WidgetMountSpec, WidgetRun
 pub use workshop::{
     CustomWidgetDiskEntry, DEFAULT_WORKSHOP_REGISTRY_URL, WorkshopSecurityReport,
     create_starter_widget, delete_custom_widget, fetch_workshop_registry, fetch_workshop_script,
-    import_widget_file, inspect_widget_source, install_widget_source, is_builtin_widget_id,
-    scan_custom_widgets, validate_custom_widget_id,
+    filter_workshop_entries_island, import_widget_file, inspect_widget_source,
+    install_widget_source, is_builtin_widget_id, scan_custom_widgets, validate_custom_widget_id,
 };
 pub use workshop_templates::{
     WorkshopCatalogEntry, WorkshopTemplateKind, bundled_workshop_catalog,

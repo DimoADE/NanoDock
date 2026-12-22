@@ -224,6 +224,14 @@ pub(super) fn build_all_window_specs(
         &desktop_widgets_controller,
         extract_win32_hwnd,
     ));
+    windows.push(crate::island_window::build_island_window_spec(
+        surface.island_app,
+        is_headless,
+        launch_cfg,
+        surface.island_size_dip,
+        &runtime,
+        &hosts.island_controller,
+    ));
     if is_headless {
         windows.push(build_headless_home_indicator_window(launch_cfg, &runtime));
     }

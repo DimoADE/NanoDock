@@ -86,6 +86,10 @@ pub(super) fn localized_size_label(locale: UiLocale, sz: WidgetSize) -> &'static
         (UiLocale::EnUs, WidgetSize::AccCorner) => "Corner",
         (UiLocale::EnUs, WidgetSize::AccRect) => "Rect",
         (UiLocale::EnUs, WidgetSize::AccInline) => "Inline",
+        (UiLocale::EnUs, WidgetSize::IslandCompact) => "Island Pill",
+        (UiLocale::EnUs, WidgetSize::IslandExpanded) => "Island Sheet",
+        (UiLocale::EnUs, WidgetSize::IslandVertical) => "Island Rail",
+        (UiLocale::EnUs, WidgetSize::IslandDetached) => "Island Card",
         (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::Small) => "小",
         (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::Medium) => "中",
         (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::Large) => "大",
@@ -94,6 +98,10 @@ pub(super) fn localized_size_label(locale: UiLocale, sz: WidgetSize) -> &'static
         (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::AccCorner) => "角標",
         (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::AccRect) => "緊湊",
         (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::AccInline) => "單行",
+        (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::IslandCompact) => "靈動膠囊",
+        (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::IslandExpanded) => "靈動展開",
+        (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::IslandVertical) => "側邊豎條",
+        (UiLocale::ZhTw | UiLocale::ZhHk, WidgetSize::IslandDetached) => "獨立浮卡",
         (UiLocale::ZhCn, WidgetSize::Small) => "小",
         (UiLocale::ZhCn, WidgetSize::Medium) => "中",
         (UiLocale::ZhCn, WidgetSize::Large) => "大",
@@ -102,6 +110,10 @@ pub(super) fn localized_size_label(locale: UiLocale, sz: WidgetSize) -> &'static
         (UiLocale::ZhCn, WidgetSize::AccCorner) => "角标",
         (UiLocale::ZhCn, WidgetSize::AccRect) => "紧凑",
         (UiLocale::ZhCn, WidgetSize::AccInline) => "单行",
+        (UiLocale::ZhCn, WidgetSize::IslandCompact) => "灵动胶囊",
+        (UiLocale::ZhCn, WidgetSize::IslandExpanded) => "灵动展开",
+        (UiLocale::ZhCn, WidgetSize::IslandVertical) => "侧边竖条",
+        (UiLocale::ZhCn, WidgetSize::IslandDetached) => "独立浮卡",
     }
 }
 
@@ -513,7 +525,7 @@ fn render_gallery_detail(
                 .w_full()
                 .items_center()
                 .child(
-                    text(if add_sz.is_accessory() {
+                    text(if add_sz.is_accessory() || add_sz.is_island() {
                         ""
                     } else {
                         strings.widget_gallery_drag_hint
@@ -628,8 +640,12 @@ fn render_size_selector(
     pri: Color,
     accent: Color,
 ) -> El {
-    let mut r = row().w_full().gap(5.0);
+    let mut r = row().w_full().items_center().gap(5.0);
+    let has_non_island = tpl.supported_sizes.iter().any(|s| !s.is_island());
     for (idx, &sz) in tpl.supported_sizes.iter().enumerate() {
+        if has_non_island && sz.is_island() {
+            continue;
+        }
         let selected = gal.selected_size == sz;
         let wid = tpl.widget_id.clone();
         let lbl = localized_size_label(gal.locale, sz);
@@ -659,6 +675,24 @@ fn render_size_selector(
                     text(lbl)
                         .font(TextStyle::new(11.5, 650.0))
                         .color(if selected { Color::WHITE } else { pri }),
+                ),
+        );
+    }
+    if tpl.supported_sizes.iter().any(|s| s.is_island()) {
+        r = r.child(
+            row()
+                .key("gal-island-capable-badge")
+                .h(22.0)
+                .px(8.0)
+                .gap(4.0)
+                .center()
+                .radius(11.0)
+                .fill(accent.alpha(0.16))
+                .child(icon(&macos_kit::icons::MacIcon::ISLAND_PILL, 11.0).color(accent))
+                .child(
+                    text(gal.locale.strings().gallery_island_badge)
+                        .font(TextStyle::new(10.5, 620.0))
+                        .color(accent),
                 ),
         );
     }

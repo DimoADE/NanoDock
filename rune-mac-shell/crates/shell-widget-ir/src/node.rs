@@ -179,6 +179,14 @@ pub struct WidgetManifest {
     pub default_refresh_secs: u64,
 }
 
+impl WidgetManifest {
+    /// Returns `true` when this manifest declares support for at least one NanoIsland size.
+    #[inline]
+    pub fn supports_island(&self) -> bool {
+        self.supported_sizes.iter().any(|s| s.is_island())
+    }
+}
+
 impl Default for WidgetManifest {
     fn default() -> Self {
         Self {

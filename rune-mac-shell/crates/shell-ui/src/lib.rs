@@ -17,6 +17,7 @@ pub mod dock;
 pub mod files;
 pub mod home_indicator;
 pub mod i18n;
+pub mod island;
 pub mod settings_window;
 pub mod shot;
 pub mod menubar;
@@ -136,7 +137,9 @@ pub use motion::{
     SPRING_TOAST_ENTER, SPRING_TOAST_EXIT, SPRING_TOAST_REFLOW, SPRING_TRAY_EXPAND,
     SPRING_TRAY_REORDER, SPRING_WIDGET_DOTS_REVEAL, SPRING_WIDGET_GRID_SNAP,
     SPRING_WIDGET_HOVER_SCALE, SPRING_WIDGET_MERGE_HALO, SPRING_WIDGET_STACK_FLIP,
-    SPRING_WIDGET_VALUE_SMOOTH, SPRING_WINDOW_FAN_LIFT, SPRING_WINDOW_FAN_OPEN, ShellMotionProfile,
+    SPRING_WIDGET_VALUE_SMOOTH, SPRING_WINDOW_FAN_LIFT, SPRING_WINDOW_FAN_OPEN,
+    SPRING_ISLAND_BRIDGE, SPRING_ISLAND_COLLAPSE, SPRING_ISLAND_DETACH, SPRING_ISLAND_EXPAND,
+    ShellMotionProfile,
     TRANSITION_MENU_HOVER_SWITCH, TRANSITION_MENU_OPEN,
     glass_press_motion_pair, popover_content_open_anim, set_live_with_motion,
     set_live2_with_motion, spring_for_motion,
@@ -306,21 +309,38 @@ pub use charts::{
     render_segmented_pressure_bar, render_sparkline, scale_alpha,
 };
 pub use colors::{
-    FloatingElevation, GlassMaterialVariant, MonitorPalette, ShotPalette,
+    FloatingElevation, GlassMaterialVariant, IslandPalette, MonitorPalette, ShotPalette,
     adaptive_running_dot_color,
     apply_bento_card_border, apply_dock_liquid_glass_rim_with_accessibility,
     apply_floating_elevation_shadow, apply_glass_surface, apply_popover_dual_hairline_bezel,
     apply_popover_dual_hairline_bezel_with_accessibility, cc_pill_press_energize_fill,
     glass_surface_gradient, home_indicator_core_fill, home_indicator_drop_shadow,
     home_indicator_outer_stroke, home_indicator_preview_dark_bg, home_indicator_preview_white_bg,
-    lerp_color, menubar_active_pill_border, menubar_hairline_accessible,
-    menubar_press_energize_fill, menubar_tahoe_scrim_gradient,
+    island_palette, island_rgb_color, lerp_color, menubar_active_pill_border,
+    menubar_hairline_accessible, menubar_press_energize_fill, menubar_tahoe_scrim_gradient,
     menubar_tahoe_scrim_gradient_blended, menubar_tray_hover_border, menubar_tray_hover_fill,
     menubar_tray_press_border, menubar_tray_press_fill, monitor_palette,
     popover_card_press_energize_border, popover_card_press_energize_fill, shot_annotation_swatches,
     shot_palette, shot_parse_hex_color, shot_swatch_color, toast_banner_body_hover_fill,
     toast_banner_close_pill_border, toast_banner_close_pill_fill,
     toast_banner_close_pill_hover_fill, warning_amber_for,
+};
+pub use island::{
+    DetachedDragCallback, DetachedIslandCallbacks, DetachedIslandState, DetachedMergeCallback,
+    DetachedPinCallback, DetachedWidgetActionCallback, ISLAND_BRIDGE_ACTIVATE_GAP_DIP,
+    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_COMPACT_H_DIP, ISLAND_COMPACT_MIN_W_DIP,
+    ISLAND_COMPACT_W_DIP, ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_EDGE_STRIP_LONG_DIP,
+    ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP, ISLAND_EXPANDED_W_DIP,
+    ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP, IslandAlign, IslandBridgeDragState,
+    IslandCallbacks, IslandCopy, IslandDetachCallback, IslandDockMode, IslandExpandTrigger,
+    IslandHitRectsCallback, IslandHudKind, IslandMediaActivity, IslandNetworkActivity, IslandPhase,
+    IslandPhaseCallback, IslandPluginCard, IslandPointCallback, IslandSimpleCallback,
+    IslandStepResult, IslandStringCallback, IslandStyleMode, IslandSystemHudActivity,
+    IslandWidgetActionCallback, NanoIslandConfig, NanoIslandState, build_liquid_bridge_spec,
+    detached_island_view, detached_island_window_view, format_media_time, format_network_rate,
+    island_copy, nano_island_poll, nano_island_view, nano_island_window_view,
+    render_bridge_layer, render_compact_capsule, render_expanded_card, render_hidden_edge_strip,
+    render_vertical_capsule,
 };
 pub use shot::{
     SHOT_LOUPE_CURSOR_OFFSET_DIP, SHOT_PRIMARY_TOOLBAR_H_DIP, SHOT_PRIMARY_TOOLBAR_W_DIP,

@@ -6,7 +6,19 @@ pub fn manifest() {
         category: "weather",
         icon: "cloud.sun",
         accent_rgb: [56, 152, 238],
-        sizes: ["small", "medium", "large", "acc_circular", "acc_corner", "acc_rect", "acc_inline"],
+        sizes: [
+            "small",
+            "medium",
+            "large",
+            "acc_circular",
+            "acc_corner",
+            "acc_rect",
+            "acc_inline",
+            "island_compact",
+            "island_expanded",
+            "island_vertical",
+            "island_detached",
+        ],
         permissions: ["sys.metrics", "net.http"],
         allow_domains: [
             "api.open-meteo.com",
@@ -105,14 +117,20 @@ fn skeleton_placeholder(size) {
     if size == "acc_circular" || size == "acc_corner" {
         return ui::col("sk_ac", 0.0, 4.0, "center", [ui::skeleton("sk_r", Some(46.0), 46.0, 23.0)]);
     }
-    if size == "acc_inline" {
-        return ui::row("sk_il", 6.0, 2.0, "center", [
+    if size == "acc_inline" || size == "island_compact" {
+        return ui::row("sk_il", 6.0, 6.0, "center", [
             ui::skeleton("sk_i", Some(14.0), 14.0, 7.0),
-            ui::skeleton("sk_t", Some(120.0), 12.0, 6.0),
+            ui::skeleton("sk_t", Some(110.0), 12.0, 6.0),
         ]);
     }
-    if size == "acc_rect" {
-        return ui::col("sk_ar", 6.0, 8.0, "start", [
+    if size == "island_vertical" {
+        return ui::col("sk_iv", 6.0, 6.0, "center", [
+            ui::skeleton("sk_1", Some(22.0), 22.0, 11.0),
+            ui::skeleton("sk_2", Some(22.0), 12.0, 6.0),
+        ]);
+    }
+    if size == "acc_rect" || size == "island_detached" {
+        return ui::col("sk_ar", 6.0, 10.0, "start", [
             ui::skeleton("sk_1", Some(52.0), 11.0, 5.5),
             ui::skeleton("sk_2", None, 14.0, 7.0),
         ]);
@@ -180,6 +198,61 @@ pub fn render(ctx) {
     } else {
         `最高 ${high}° · 最低 ${low}°`
     };
+
+    if ctx.size == "island_compact" {
+        return ui::tree(
+            sky_bg,
+            600,
+            0.88,
+            ui::row("ic", 6.0, 6.0, "center", [
+                ui::icon("ico", w_icon, 14.0, "on_color"),
+                ui::text("city", city, "caption", 12.0, #{ role: "on_color", bold: true }),
+                ui::spacer("sp", 4.0),
+                ui::text("tp", `${temp}${unit_suffix}`, "caption", 12.5, #{ role: "on_color", bold: true, tabular: true }),
+                ui::text("cd", cond, "micro", 11.0, "on_color"),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_vertical" {
+        return ui::tree(
+            sky_bg,
+            600,
+            0.86,
+            ui::col("iv", 6.0, 6.0, "center", [
+                ui::spacer("sp_t", 2.0),
+                ui::icon("ico", w_icon, 16.0, "on_color"),
+                ui::text("tp", `${temp}°`, "headline", 13.5, #{ role: "on_color", bold: true, tabular: true }),
+                ui::spacer("sp_m", 4.0),
+                ui::text("hi", `${high}°`, "micro", 11.0, #{ role: "on_color", bold: true, tabular: true }),
+                ui::text("lo", `${low}°`, "micro", 11.0, #{ role: "on_color", tabular: true }),
+                ui::spacer("sp_b", 2.0),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_detached" {
+        return ui::tree(
+            sky_bg,
+            600,
+            0.88,
+            ui::row("id", 6.0, 10.0, "center", [
+                ui::col("left", 1.0, 0.0, "start", [
+                    ui::row("cr", 3.0, 0.0, "center", [
+                        ui::text("c", city, "caption", 12.0, #{ role: "on_color", bold: true }),
+                        ui::icon("pin", if is_auto { "location" } else { "pin" }, 11.0, "on_color"),
+                    ]),
+                    ui::text("tp", `${temp}°`, "title", 22.0, #{ role: "on_color", bold: false, tabular: true }),
+                ]),
+                ui::spacer("sp", 4.0),
+                ui::col("right", 1.0, 0.0, "end", [
+                    ui::icon("ico", w_icon, 15.0, "on_color"),
+                    ui::text("cd", cond, "micro", 11.0, #{ role: "on_color", bold: true }),
+                    ui::text("hl", `${high}°/${low}°`, "micro", 11.0, #{ role: "on_color", tabular: true }),
+                ]),
+            ]),
+        );
+    }
 
     if ctx.size == "acc_circular" || ctx.size == "acc_corner" {
         return ui::tree(
@@ -260,8 +333,9 @@ pub fn render(ctx) {
     if wx.hourly_icons.len() < h_count {
         h_count = wx.hourly_icons.len();
     }
-    if h_count > 6 {
-        h_count = 6;
+    let max_hourly = if ctx.size == "island_expanded" { 5 } else { 6 };
+    if h_count > max_hourly {
+        h_count = max_hourly;
     }
     let hi = 0;
     while hi < h_count {
@@ -288,6 +362,19 @@ pub fn render(ctx) {
             ui::text("hl", hl_txt, "micro", 11.0, #{ role: "on_color", tabular: true }),
         ]),
     ]);
+
+    if ctx.size == "island_expanded" {
+        return ui::tree(
+            sky_bg,
+            600,
+            0.92,
+            ui::col("ie", 6.0, 14.0, "stretch", [
+                top_row,
+                ui::divider("div"),
+                hourly_row,
+            ]),
+        );
+    }
 
     if ctx.size == "large" {
         let children = [

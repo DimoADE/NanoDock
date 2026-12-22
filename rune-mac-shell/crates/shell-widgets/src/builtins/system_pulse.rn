@@ -6,7 +6,19 @@ pub fn manifest() {
         category: "system",
         icon: "cpu",
         accent_rgb: [48, 209, 88],
-        sizes: ["small", "medium", "large", "acc_circular", "acc_corner", "acc_rect", "acc_inline"],
+        sizes: [
+            "small",
+            "medium",
+            "large",
+            "acc_circular",
+            "acc_corner",
+            "acc_rect",
+            "acc_inline",
+            "island_compact",
+            "island_expanded",
+            "island_vertical",
+            "island_detached",
+        ],
         permissions: ["sys.metrics", "compute"],
         allow_domains: [],
         default_refresh_secs: 1,
@@ -71,6 +83,64 @@ pub fn render(ctx) {
     let mon_ttl = ::host::i18n::tr("系统遥测", "系統遙測", "System Monitor");
     let high_load = sys.cpu >= 85 || sys.ram >= 88;
     let rel_desktop = if high_load { 0.94 } else { 0.82 };
+
+    if ctx.size == "island_compact" {
+        return ui::tree(
+            ui::glass_bg(),
+            refresh_secs,
+            rel_desktop,
+            ui::row("ic", 6.0, 6.0, "center", [
+                ui::icon("c_ico", "cpu", 13.5, "accent"),
+                ui::text("c_txt", `CPU ${sys.cpu}%`, "caption", 11.5, #{ role: "primary", bold: true, tabular: true }),
+                ui::spacer("sp", 4.0),
+                ui::icon("r_ico", "memorychip", 13.0, "positive"),
+                ui::text("r_txt", `${ram_lbl} ${sys.ram}%`, "caption", 11.5, #{ role: "primary", bold: true, tabular: true }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_vertical" {
+        return ui::tree(
+            ui::glass_bg(),
+            refresh_secs,
+            rel_desktop,
+            ui::col("iv", 6.0, 6.0, "center", [
+                ui::spacer("sp_t", 2.0),
+                ui::icon("c_ico", "cpu", 13.5, "accent"),
+                ui::ring("c_rng", cpu_01, 26.0, "accent", #{ stroke: 3.0 }),
+                ui::text("c_pct", `${sys.cpu}%`, "micro", 11.0, #{ role: "accent", bold: true, tabular: true }),
+                ui::spacer("sp_m", 4.0),
+                ui::icon("r_ico", "memorychip", 13.5, "positive"),
+                ui::text("r_pct", `${sys.ram}%`, "micro", 11.0, #{ role: "positive", bold: true, tabular: true }),
+                ui::spacer("sp_b", 2.0),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_detached" {
+        return ui::tree(
+            ui::glass_bg(),
+            refresh_secs,
+            rel_desktop,
+            ui::col("id", 3.0, 10.0, "stretch", [
+                ui::row("r1", 4.0, 0.0, "center", [
+                    ui::icon("c_ico", "cpu", 11.5, "accent"),
+                    ui::text("cl", "CPU", "micro", 11.0, #{ role: "secondary", bold: true }),
+                    ui::spacer("sp1", 4.0),
+                    ui::text("cv", `${sys.cpu}%`, "caption", 11.5, #{ role: "accent", bold: true, tabular: true }),
+                ]),
+                ui::gauge("cg", cpu_01, 4.5, "accent"),
+                ui::spacer("sp_m", 1.0),
+                ui::row("r2", 4.0, 0.0, "center", [
+                    ui::icon("r_ico", "memorychip", 11.5, "positive"),
+                    ui::text("rl", ram_lbl, "micro", 11.0, #{ role: "secondary", bold: true }),
+                    ui::spacer("sp2", 4.0),
+                    ui::text("rv", `${sys.ram}%`, "caption", 11.5, #{ role: "positive", bold: true, tabular: true }),
+                ]),
+                ui::gauge("rg", ram_01, 4.5, "positive"),
+            ]),
+        );
+    }
 
     if ctx.size == "acc_circular" || ctx.size == "acc_corner" {
         return ui::tree(
@@ -182,6 +252,29 @@ pub fn render(ctx) {
             ui::gauge("dg", disk_01, 5.0, "warning"),
         ])
     );
+
+    if ctx.size == "island_expanded" {
+        let ie_cards = if show_disk {
+            [cpu_platter, ram_platter, disk_platter]
+        } else {
+            [cpu_platter, ram_platter]
+        };
+        return ui::tree(
+            ui::glass_bg(),
+            refresh_secs,
+            rel_desktop,
+            ui::col("ie", 8.0, 14.0, "stretch", [
+                ui::row("hdr", 6.0, 0.0, "center", [
+                    ui::icon("i", "cpu", 15.0, "accent"),
+                    ui::text("ttl", mon_ttl, "headline", 13.5, #{ role: "primary", bold: true }),
+                    ui::spacer("sp", 6.0),
+                    ui::text("gb", mem_header, "micro", 11.5, #{ role: "secondary", tabular: true }),
+                ]),
+                ui::row("cards", 8.0, 0.0, "center", ie_cards),
+                ui::sparkline("spk", series, 38.0, "accent", true),
+            ]),
+        );
+    }
 
     if ctx.size == "large" {
         let rings_row = [

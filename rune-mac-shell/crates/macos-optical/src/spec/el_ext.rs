@@ -1,12 +1,13 @@
+use super::liquid_bridge::LiquidBridgeSpec;
 use super::liquid_glass::{FigmaBlendMode, LiquidGlassSpec};
 use super::pool::{
-    intern_analytic_dot, intern_conic_wheel, intern_liquid_glass, intern_progressive_blur,
-    intern_squircle_icon,
+    intern_analytic_dot, intern_conic_wheel, intern_liquid_bridge, intern_liquid_glass,
+    intern_progressive_blur, intern_squircle_icon,
 };
 use super::primitives::{AnalyticDotSpec, ConicWheelSpec, SquircleIconSpec};
 use super::progressive_blur::{ProgressiveBlurMode, ProgressiveBlurSpec};
 use super::shaders::{
-    MARK_ANALYTIC_DOT, MARK_CONIC_WHEEL, MARK_LIQUID_GLASS, MARK_SQUIRCLE_ICON,
+    MARK_ANALYTIC_DOT, MARK_CONIC_WHEEL, MARK_LIQUID_BRIDGE, MARK_LIQUID_GLASS, MARK_SQUIRCLE_ICON,
 };
 
 /// Extension methods attaching macOS 27 optical shaders onto [`rune::El`] via Rune's public
@@ -32,6 +33,10 @@ pub trait MacosOpticalElExt: Sized {
 
     /// Renders an analytic radial SDF indicator dot (`analytic_dot.wgsl`).
     fn analytic_dot(self, spec: AnalyticDotSpec) -> Self;
+
+    /// Renders a GPU 2D Smooth-Min Metaball Liquid Bridge connecting two capsules
+    /// (`liquid_bridge.wgsl`).
+    fn liquid_bridge(self, spec: LiquidBridgeSpec) -> Self;
 }
 
 #[inline]
@@ -110,6 +115,16 @@ impl MacosOpticalElExt for rune::El {
             .effect_backdrop(false)
             .effect_applies_opacity(true)
             .effect_bleed(2.0)
+            .effect_data([f32::from_bits(handle), 0.0, 0.0, 0.0])
+    }
+
+    fn liquid_bridge(self, spec: LiquidBridgeSpec) -> Self {
+        let handle = intern_liquid_bridge(spec);
+        self.effect(MARK_LIQUID_BRIDGE)
+            .effect_under_fill(true)
+            .effect_backdrop(spec.needs_backdrop())
+            .effect_applies_opacity(true)
+            .effect_bleed(spec.bleed_pt())
             .effect_data([f32::from_bits(handle), 0.0, 0.0, 0.0])
     }
 }

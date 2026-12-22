@@ -108,6 +108,14 @@ impl WindowEcologyState {
                 sm.notify_active_window_geometry_changed();
             }
             self.sync_primary_modes_and_menubar_backdrop(runtime, menubar_compositor);
+            let maximized_monitors: Vec<isize> = self
+                .cached_monitor_modes
+                .iter()
+                .filter_map(|(&hmon, &mode)| {
+                    (mode == MonitorWindowMode::Win11MaximizedOrBottomSnap).then_some(hmon)
+                })
+                .collect();
+            runtime.sync_island_ecology(&self.cached_fs_vec, &maximized_monitors);
             for (_key, wake, _) in runtime.desktop_widgets_surfaces_snapshot() {
                 let dw_hwnd = wake.hwnd();
                 if dw_hwnd != 0

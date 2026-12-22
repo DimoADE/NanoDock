@@ -9,8 +9,9 @@ use super::descriptors::{INITIAL_CAPACITY, SLOT, make_uniform_buffer};
 use super::device_cache::SharedOpticalCache;
 use crate::pyramid::{LAYER_FORMAT, PyramidPass};
 use crate::spec::{
-    AnalyticDotUniform, ConicWheelUniform, LiquidGlassSpec, LiquidGlassUniform,
-    ProgressiveBlurSpec, ProgressiveBlurUniform, SlotFrameUniform, SquircleIconUniform,
+    AnalyticDotUniform, ConicWheelUniform, LiquidBridgeSpec, LiquidBridgeUniform, LiquidGlassSpec,
+    LiquidGlassUniform, ProgressiveBlurSpec, ProgressiveBlurUniform, SlotFrameUniform,
+    SquircleIconUniform,
 };
 
 const ICON_RETAIN_INTERVAL_FRAMES: u64 = 60;
@@ -21,6 +22,7 @@ pub(super) enum PreResolvedSpec {
     Missing,
     LiquidGlass(usize),
     ProgressiveBlur(usize),
+    LiquidBridge(usize),
 }
 
 #[derive(Default)]
@@ -31,11 +33,13 @@ pub(super) struct PreparedBatch {
     pub(super) cw_uniforms: Vec<ConicWheelUniform>,
     pub(super) si_uniforms: Vec<SquircleIconUniform>,
     pub(super) ad_uniforms: Vec<AnalyticDotUniform>,
+    pub(super) lb_uniforms: Vec<LiquidBridgeUniform>,
     pub(super) lg_formats: Vec<wgpu::TextureFormat>,
     pub(super) pb_formats: Vec<wgpu::TextureFormat>,
     pub(super) cw_formats: Vec<wgpu::TextureFormat>,
     pub(super) si_formats: Vec<wgpu::TextureFormat>,
     pub(super) ad_formats: Vec<wgpu::TextureFormat>,
+    pub(super) lb_formats: Vec<wgpu::TextureFormat>,
     pub(super) icons_changed: bool,
 }
 
@@ -47,11 +51,13 @@ impl PreparedBatch {
         self.cw_uniforms.clear();
         self.si_uniforms.clear();
         self.ad_uniforms.clear();
+        self.lb_uniforms.clear();
         self.lg_formats.clear();
         self.pb_formats.clear();
         self.cw_formats.clear();
         self.si_formats.clear();
         self.ad_formats.clear();
+        self.lb_formats.clear();
         self.icons_changed = false;
     }
 
@@ -133,6 +139,13 @@ pub(super) enum PreparedKind {
         slot: usize,
         frame_slot: usize,
     },
+    LiquidBridge {
+        slot: usize,
+        frame_slot: usize,
+        needs_backdrop: bool,
+        needs_pyramid: bool,
+        bleed_px: f32,
+    },
 }
 
 pub(super) type LensPyramidPlan = ([f32; 4], f32, [i32; 2], [u32; 2]);
@@ -186,6 +199,12 @@ pub(crate) struct OpticalPass {
     pub(super) ad_staging: UniformStaging,
     pub(super) ad_bind: Option<wgpu::BindGroup>,
 
+    pub(super) lb_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pub(super) lb_uniforms: Option<wgpu::Buffer>,
+    pub(super) lb_cap: usize,
+    pub(super) lb_staging: UniformStaging,
+    pub(super) lb_binds: Vec<(Option<wgpu::TextureView>, bool, u64, wgpu::BindGroup)>,
+
     pub(super) uniform_gen: u64,
     pub(super) frame_count: u64,
     pub(super) batch: PreparedBatch,
@@ -193,6 +212,7 @@ pub(crate) struct OpticalPass {
     pub(super) resolved_specs: Vec<PreResolvedSpec>,
     pub(super) resolved_lg: Vec<LiquidGlassSpec>,
     pub(super) resolved_pb: Vec<ProgressiveBlurSpec>,
+    pub(super) resolved_lb: Vec<LiquidBridgeSpec>,
     pub(super) records: HashMap<u32, PreparedKind>,
     pub(super) seen_backdrops: Vec<wgpu::TextureView>,
     pub(super) icon_views: HashMap<u64, wgpu::TextureView>,
@@ -261,6 +281,11 @@ impl OpticalPass {
             ad_cap: 0,
             ad_staging: UniformStaging::default(),
             ad_bind: None,
+            lb_pipelines: HashMap::new(),
+            lb_uniforms: None,
+            lb_cap: 0,
+            lb_staging: UniformStaging::default(),
+            lb_binds: Vec::new(),
             uniform_gen: 0,
             frame_count: 0,
             batch: PreparedBatch::default(),
@@ -268,6 +293,7 @@ impl OpticalPass {
             resolved_specs: Vec::new(),
             resolved_lg: Vec::new(),
             resolved_pb: Vec::new(),
+            resolved_lb: Vec::new(),
             records: HashMap::new(),
             seen_backdrops: Vec::new(),
             icon_views: HashMap::new(),
@@ -287,6 +313,7 @@ impl OpticalPass {
         self.lg_binds.clear();
         self.pb_binds.clear();
         self.si_binds.clear();
+        self.lb_binds.clear();
         self.seen_backdrops.clear();
         self.icon_views.clear();
         self.seen_icons.clear();
@@ -304,11 +331,13 @@ impl OpticalPass {
         {
             self.lg_binds.clear();
             self.pb_binds.clear();
+            self.lb_binds.clear();
         }
         if let Some(p) = &mut self.lens_pyramid_pass
             && p.note_idle_frame()
         {
             self.lg_binds.clear();
+            self.lb_binds.clear();
             self.lens_blur_ready = false;
         }
     }
@@ -328,6 +357,7 @@ impl OpticalPass {
         self.lens_pyramid = None;
         self.lg_binds.clear();
         self.pb_binds.clear();
+        self.lb_binds.clear();
         self.seen_backdrops.clear();
     }
 
@@ -389,6 +419,11 @@ impl OpticalPass {
                         ..
                     } => needs_backdrop && needs_pyramid,
                     PreparedKind::ProgressiveBlur {
+                        needs_backdrop,
+                        needs_pyramid,
+                        ..
+                    } => needs_backdrop && needs_pyramid,
+                    PreparedKind::LiquidBridge {
                         needs_backdrop,
                         needs_pyramid,
                         ..
@@ -467,6 +502,8 @@ impl OpticalPass {
             .retain(|(key, _, _, _)| key.as_ref().is_none_or(|v| seen.contains(v)));
         self.pb_binds
             .retain(|(key, _, _)| key.as_ref().is_none_or(|v| seen.contains(v)));
+        self.lb_binds
+            .retain(|(key, _, _, _)| key.as_ref().is_none_or(|v| seen.contains(v)));
         if let Some(p) = &mut self.pyramid {
             p.retain_backdrops(seen);
         }

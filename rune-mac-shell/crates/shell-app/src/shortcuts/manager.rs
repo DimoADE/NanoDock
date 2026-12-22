@@ -71,6 +71,11 @@ const ACTION_SPECS: [(ShortcutAction, i32, &str); SHORTCUT_ACTION_COUNT] = [
         HOTKEY_ID_BASE + 12,
         "OpenAppManager",
     ),
+    (
+        ShortcutAction::ToggleIsland,
+        HOTKEY_ID_BASE + 13,
+        "ToggleIsland",
+    ),
 ];
 
 pub(crate) fn action_label(action: ShortcutAction) -> Label {
@@ -88,6 +93,7 @@ pub(crate) fn action_label(action: ShortcutAction) -> Label {
         ShortcutAction::OpenSearch => Label::ShortcutOpenSearch,
         ShortcutAction::OpenArchive => Label::ShortcutOpenArchive,
         ShortcutAction::OpenAppManager => Label::ShortcutOpenAppManager,
+        ShortcutAction::ToggleIsland => Label::ShortcutToggleIsland,
     }
 }
 

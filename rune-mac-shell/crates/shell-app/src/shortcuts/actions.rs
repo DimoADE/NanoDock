@@ -95,6 +95,9 @@ pub(crate) fn trigger_instant_action(
                 runtime.open_app_manager_window(None, false);
             }
         }
+        ShortcutAction::ToggleIsland => {
+            runtime.toggle_nano_island();
+        }
         ShortcutAction::RadialMenu => {}
     }
 }

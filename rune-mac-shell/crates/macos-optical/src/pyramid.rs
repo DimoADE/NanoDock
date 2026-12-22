@@ -7,7 +7,9 @@ use bytemuck::{Pod, Zeroable};
 use rune::wgpu;
 
 use crate::dxbc;
-use crate::spec::{BACKDROP_BLUR_WGSL, LiquidGlassSpec, ProgressiveBlurSpec};
+use crate::spec::{
+    BACKDROP_BLUR_WGSL, LiquidBridgeSpec, LiquidGlassSpec, ProgressiveBlurSpec,
+};
 
 pub(crate) const MAX_BACKDROP_BLURS: usize = 4;
 pub(crate) const PYRAMID_IDLE_EVICT_FRAMES: u32 = 60;
@@ -157,6 +159,27 @@ pub(crate) fn pyramid_request_for_liquid_glass(
         rect[3] + bleed * 2.0,
     ];
     let sigma = (0.5 * spec.frost_radius * scale).max(0.5);
+    Some((expanded, sigma, false))
+}
+
+#[inline]
+pub(crate) fn pyramid_request_for_liquid_bridge(
+    spec: &LiquidBridgeSpec,
+    rect: [f32; 4],
+    scale: f32,
+) -> Option<([f32; 4], f32, bool)> {
+    if !spec.needs_pyramid() {
+        return None;
+    }
+    let scale = scale.max(0.5);
+    let bleed = 4.0 * scale;
+    let expanded = [
+        rect[0] - bleed,
+        rect[1] - bleed,
+        rect[2] + bleed * 2.0,
+        rect[3] + bleed * 2.0,
+    ];
+    let sigma = (0.5 * spec.frost_radius_pt() * scale).max(0.5);
     Some((expanded, sigma, false))
 }
 

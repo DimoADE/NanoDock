@@ -68,6 +68,11 @@ pub enum SfSymbol {
     Pin,
     Home,
     Globe,
+    Waveform,
+    QuoteBubble,
+    ArrowUpArrowDown,
+    Bag,
+    RectangleOnRectangle,
 }
 
 impl SfSymbol {
@@ -138,6 +143,11 @@ impl SfSymbol {
             Self::Pin => "pin",
             Self::Home => "house",
             Self::Globe => "globe",
+            Self::Waveform => "waveform",
+            Self::QuoteBubble => "quote.bubble",
+            Self::ArrowUpArrowDown => "arrow.up.arrow.down",
+            Self::Bag => "bag",
+            Self::RectangleOnRectangle => "rectangle.on.rectangle",
         }
     }
 
@@ -206,9 +216,18 @@ impl SfSymbol {
             "trash" => Some(Self::Trash),
             "search" | "magnifyingglass" => Some(Self::Search),
             "checkmark" => Some(Self::Checkmark),
-            "pin" => Some(Self::Pin),
+            "pin" | "pin.fill" => Some(Self::Pin),
             "home" | "house" => Some(Self::Home),
             "globe" => Some(Self::Globe),
+            "waveform" | "waveform.path" => Some(Self::Waveform),
+            "quote.bubble" | "quote_bubble" | "lyrics" => Some(Self::QuoteBubble),
+            "arrow.up.arrow.down" | "arrow_up_arrow_down" | "swap" => {
+                Some(Self::ArrowUpArrowDown)
+            }
+            "bag" | "bag.fill" | "shelf" => Some(Self::Bag),
+            "rectangle.on.rectangle" | "rectangle_on_rectangle" | "detach" => {
+                Some(Self::RectangleOnRectangle)
+            }
             _ => None,
         }
     }

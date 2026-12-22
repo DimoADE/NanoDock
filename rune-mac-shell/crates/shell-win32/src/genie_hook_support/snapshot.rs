@@ -150,6 +150,11 @@ pub fn capture_window_rgba_thumbnail(
     }
     let window = HWND(hwnd as *mut c_void);
     if unsafe { IsIconic(window) }.as_bool() {
+        // Avoid sending synchronous `PrintWindow(PW_RENDERFULLCONTENT)` to minimized WeChat 4.0
+        // (`MMUIRenderSubWindow*`) windows whose Qt5/DComp child surface can hang or corrupt.
+        if crate::genie_guards::window_has_mmui_hw_render_child(hwnd) {
+            return None;
+        }
         let (_, _, width, height, _) = super::query_window_restore_rect(hwnd)?;
         let rect = RECT { left: 0, top: 0, right: width, bottom: height };
         let (crop_x, crop_y, full_w, full_h) = compute_print_window_crop(rect, rect)?;
@@ -179,7 +184,12 @@ pub fn capture_window_rgba_thumbnail(
     }
     let geo = resolve_capture_window_geometry(window, hwnd, max_w, max_h)?;
     let screen_dc = OwnedScreenDc::acquire().ok()?;
-    let print_bgra = try_capture_print_window_bgra(window, &screen_dc, &geo, false);
+    let skip_print_window = crate::genie_guards::window_has_mmui_hw_render_child(hwnd);
+    let print_bgra = if skip_print_window {
+        None
+    } else {
+        try_capture_print_window_bgra(window, &screen_dc, &geo, false)
+    };
     let mut bgra = match print_bgra {
         Some(buf) => buf,
         None if is_window_visually_frontmost(window, geo.vis_rc) => {
@@ -710,7 +720,14 @@ pub fn capture_window_bgra_with_max_width(
     let cap_w = max_width_px.max(64);
     let geo = resolve_capture_window_geometry(hwnd, hwnd_raw, cap_w, u32::MAX)?;
     let screen_dc = OwnedScreenDc::acquire().ok()?;
-    let print_bgra = try_capture_print_window_bgra(hwnd, &screen_dc, &geo, false);
+    // Bypass synchronous `PrintWindow(PW_RENDERFULLCONTENT)` on WeChat 4.0 (`MMUIRenderSubWindow*`)
+    // windows: use non-intrusive read-only desktop DC capture when visually frontmost instead.
+    let skip_print_window = crate::genie_guards::window_has_mmui_hw_render_child(hwnd_raw);
+    let print_bgra = if skip_print_window {
+        None
+    } else {
+        try_capture_print_window_bgra(hwnd, &screen_dc, &geo, false)
+    };
 
     let bgra = match print_bgra {
         Some(buf) => buf,

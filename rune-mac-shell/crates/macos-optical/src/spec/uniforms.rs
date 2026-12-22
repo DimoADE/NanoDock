@@ -115,6 +115,35 @@ const _: () = {
     assert!(offset_of!(AnalyticDotUniform, style) == 16);
 };
 
+/// Standalone `liquid_bridge.wgsl` uniform block (144 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct LiquidBridgeUniform {
+    pub rect_px: [f32; 4],
+    pub rect_a_px: [f32; 4],
+    pub rect_b_px: [f32; 4],
+    pub bridge_geom: [f32; 4],
+    pub pyramid_place: [f32; 4],
+    pub viewport_flags: [f32; 4],
+    pub optics: [f32; 4],
+    pub fill_rgba: [f32; 4],
+    pub rim_rgba: [f32; 4],
+}
+
+const _: () = {
+    assert!(size_of::<LiquidBridgeUniform>() == 144);
+    assert!(size_of::<LiquidBridgeUniform>().is_multiple_of(16));
+    assert!(offset_of!(LiquidBridgeUniform, rect_px) == 0);
+    assert!(offset_of!(LiquidBridgeUniform, rect_a_px) == 16);
+    assert!(offset_of!(LiquidBridgeUniform, rect_b_px) == 32);
+    assert!(offset_of!(LiquidBridgeUniform, bridge_geom) == 48);
+    assert!(offset_of!(LiquidBridgeUniform, pyramid_place) == 64);
+    assert!(offset_of!(LiquidBridgeUniform, viewport_flags) == 80);
+    assert!(offset_of!(LiquidBridgeUniform, optics) == 96);
+    assert!(offset_of!(LiquidBridgeUniform, fill_rgba) == 112);
+    assert!(offset_of!(LiquidBridgeUniform, rim_rgba) == 128);
+};
+
 /// Per-slot projection/rect/radii/clip/fade/presence/data uniform replacing Rune's group-0
 /// globals and vertex instance attributes (112 bytes).
 #[repr(C)]

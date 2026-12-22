@@ -363,7 +363,7 @@ fn nanoshot_18_icons_are_registered_monochrome_and_rasterize_cleanly() {
         ("mac-ellipsis-vertical", &MacIcon::ELLIPSIS_VERTICAL),
     ];
 
-    assert_eq!(MacIcon::ALL.len(), 121);
+    assert_eq!(MacIcon::ALL.len(), 129);
 
     let mut seen_names = std::collections::HashSet::new();
     for (label, ic) in MacIcon::ALL {
@@ -421,7 +421,7 @@ fn nanofiles_19_vector_icons_are_16pt_current_color_unique_and_rasterize() {
         ("ARCHIVE_BOX", &MacIcon::ARCHIVE_BOX),
     ];
     assert_eq!(nanofiles_icons.len(), 19);
-    assert_eq!(MacIcon::ALL.len(), 121);
+    assert_eq!(MacIcon::ALL.len(), 129);
 
     let mut seen_names = std::collections::HashSet::new();
     for (_, ic) in MacIcon::ALL {
@@ -463,7 +463,7 @@ fn nanoarchive_6_vector_icons_are_registered_and_rasterize_cleanly() {
         ("KEY_VAULT", &MacIcon::KEY_VAULT),
     ];
     assert_eq!(archive_icons.len(), 6);
-    assert_eq!(MacIcon::ALL.len(), 121);
+    assert_eq!(MacIcon::ALL.len(), 129);
 
     for (const_name, ic) in archive_icons {
         assert_eq!(ic.view, 16.0, "{const_name} must use 16.0 viewBox");
@@ -530,6 +530,54 @@ fn nanoappmanager_10_icons_are_registered_monochrome_and_rasterize_cleanly() {
     for (expected_name, ic) in expected {
         assert_eq!(ic.name, expected_name);
         assert_eq!(ic.view, 16.0, "{expected_name} must use 16.0 viewBox");
+        assert!(
+            MacIcon::ALL.iter().any(|(_, entry)| entry.name == expected_name),
+            "{expected_name} must be registered in MacIcon::ALL"
+        );
+        assert_eq!(
+            ts.icon_kind(ic),
+            rune::text::IconKind::Mono,
+            "{expected_name} must classify as monochrome (currentColor)"
+        );
+        let cov = rune::text::icon_coverage(ic, 24);
+        assert!(
+            cov.iter().any(|&a| a > 0),
+            "{expected_name} rasterized empty at 24px"
+        );
+    }
+}
+
+#[test]
+fn nanoisland_8_icons_are_registered_monochrome_and_rasterize_cleanly() {
+    let expected: [(&str, &Icon); 8] = [
+        ("mac-island-pill", &MacIcon::ISLAND_PILL),
+        ("mac-detach-float", &MacIcon::DETACH_FLOAT),
+        ("mac-merge-back", &MacIcon::MERGE_BACK),
+        ("mac-waveform-music", &MacIcon::WAVEFORM_MUSIC),
+        ("mac-timer-ring", &MacIcon::TIMER_RING),
+        ("mac-lyrics-quote", &MacIcon::LYRICS_QUOTE),
+        ("mac-speed-arrow-up-down", &MacIcon::SPEED_ARROW_UP_DOWN),
+        ("mac-store-bag", &MacIcon::STORE_BAG),
+    ];
+    assert_eq!(ISLAND_ICONS.len(), 8);
+    assert_eq!(MacIcon::ALL.len(), 129);
+
+    let mut ts = rune::text::TextSystem::new(&[], ("sans-serif", "monospace"));
+    for (expected_name, ic) in expected {
+        assert_eq!(ic.name, expected_name);
+        assert_eq!(ic.view, 24.0, "{expected_name} must use 24.0 viewBox");
+        assert!(
+            ic.body.contains("currentColor"),
+            "{expected_name} must use currentColor"
+        );
+        assert!(
+            !ic.body.contains("<image"),
+            "{expected_name} must not embed raster images"
+        );
+        assert!(
+            ISLAND_ICONS.iter().any(|(_, entry)| entry.name == expected_name),
+            "{expected_name} must be listed in ISLAND_ICONS"
+        );
         assert!(
             MacIcon::ALL.iter().any(|(_, entry)| entry.name == expected_name),
             "{expected_name} must be registered in MacIcon::ALL"

@@ -403,8 +403,9 @@ fn radial_menu_view_renders_sectors_and_hub_across_appearances() {
 #[test]
 fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
     // Pages 0..17 remain strictly immutable; 18..=20 are NanoFiles, 21..=22 are NanoShot,
-    // 23..=24 are NanoMonitor, 25..=26 are NanoSearch, 27..=28 are NanoArchive, and 29 is NanoAppManager.
-    assert_eq!(settings_window::PAGES.len(), 31);
+    // 23..=24 are NanoMonitor, 25..=26 are NanoSearch, 27..=28 are NanoArchive, 29 is NanoAppManager,
+    // 30 is Components, and 31..=32 are NanoIsland.
+    assert_eq!(settings_window::PAGES.len(), 33);
     assert_eq!(settings_window::PAGES[0], Label::General);
     assert_eq!(settings_window::PAGES[17], Label::Shortcuts);
     assert_eq!(settings_window::PAGES[18], Label::FilesGeneral);
@@ -420,6 +421,8 @@ fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
     assert_eq!(settings_window::PAGES[28], Label::ArchiveAssociation);
     assert_eq!(settings_window::PAGES[29], Label::AppMgrGeneral);
     assert_eq!(settings_window::PAGES[PAGE_COMPONENTS], Label::Components);
+    assert_eq!(settings_window::PAGES[settings_window::PAGE_ISLAND_GENERAL], Label::IslandGeneral);
+    assert_eq!(settings_window::PAGES[settings_window::PAGE_ISLAND_MODULES], Label::IslandModules);
 
     // Every new NanoFiles label translates cleanly across all 4 locales with no layout units.
     for &locale in UiLocale::ALL {
@@ -547,7 +550,7 @@ fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
 
 #[test]
 fn settings_nanomonitor_pages_render_and_dispatch_changes() {
-    assert_eq!(PAGES.len(), 31);
+    assert_eq!(PAGES.len(), 33);
     assert_eq!(PAGE_MONITOR_GENERAL, 23);
     assert_eq!(PAGE_MONITOR_GOVERNOR, 24);
     assert_eq!(settings_window::PAGE_SEARCH_GENERAL, 25);
@@ -555,6 +558,8 @@ fn settings_nanomonitor_pages_render_and_dispatch_changes() {
     assert_eq!(settings_window::PAGE_ARCHIVE_GENERAL, 27);
     assert_eq!(settings_window::PAGE_ARCHIVE_ASSOCIATION, 28);
     assert_eq!(settings_window::PAGE_APPMGR_GENERAL, 29);
+    assert_eq!(settings_window::PAGE_ISLAND_GENERAL, 31);
+    assert_eq!(settings_window::PAGE_ISLAND_MODULES, 32);
     assert_eq!(
         &PAGES[..18],
         &[

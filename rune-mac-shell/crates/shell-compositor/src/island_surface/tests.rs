@@ -1,0 +1,401 @@
+use super::*;
+use crate::backdrop::{BackdropRegion, BackdropStyle};
+use crate::hit_test::RectPx;
+use crate::window_style::total_set_window_pos_count;
+
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT,
+    IsWindowVisible, MA_NOACTIVATE, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows_core::w;
+
+fn base_input() -> IslandPlacementInput {
+    let mon = RectPx::new(0, 0, 1920, 1080);
+    IslandPlacementInput {
+        monitor_bounds_px: mon,
+        work_area_px: RectPx::new(0, 32, 1920, 1080),
+        menubar_height_px: 32,
+        menubar_safe_center_gap_px: None,
+        dock_edge: None,
+        dock_rect_px: None,
+        surface_size_px: (240, 36),
+        island_edge: IslandDockEdge::TopMenubarFusion,
+        align: IslandHorizontalAlign::Center,
+        scale_factor: 1.0,
+    }
+}
+
+#[test]
+fn top_menubar_fusion_centers_in_safe_gap_and_clamps_to_monitor() {
+    // Asymmetric MenuBar gap [500, 1500] -> midpoint 1000, width 240 -> [880, 1120]
+    let mut input = base_input();
+    input.menubar_safe_center_gap_px = Some([500, 1500]);
+    let r = compute_island_window_rect_px(&input);
+    assert_eq!(r, RectPx::new(880, 0, 1120, 36));
+
+    // Expanded panel wider than safe gap still centers on gap midpoint and clamps inside monitor.
+    input.menubar_safe_center_gap_px = Some([1750, 1900]);
+    input.surface_size_px = (420, 160);
+    let r_clamped = compute_island_window_rect_px(&input);
+    assert_eq!(r_clamped.right, 1920);
+    assert_eq!(r_clamped.left, 1920 - 420);
+    assert_eq!(r_clamped.top, 0);
+    assert_eq!(r_clamped.bottom, 160);
+
+    // Negative-X secondary monitor safe gap clamping.
+    let mut left_mon = base_input();
+    left_mon.monitor_bounds_px = RectPx::new(-1920, 0, 0, 1080);
+    left_mon.work_area_px = RectPx::new(-1920, 32, 0, 1080);
+    left_mon.menubar_safe_center_gap_px = Some([-1400, -600]);
+    let r_neg = compute_island_window_rect_px(&left_mon);
+    assert_eq!(r_neg, RectPx::new(-1120, 0, -880, 36));
+}
+
+#[test]
+fn top_floating_respects_menubar_gap_scale_and_three_alignments() {
+    // With menubar_height_px = 48 at 1.5x -> gap = round(8 * 1.5) = 12 -> y = 60, margin = 18.
+    let mut input = base_input();
+    input.island_edge = IslandDockEdge::TopFloating;
+    input.menubar_height_px = 48;
+    input.scale_factor = 1.5;
+    input.surface_size_px = (300, 54);
+
+    input.align = IslandHorizontalAlign::Center;
+    let center = compute_island_window_rect_px(&input);
+    assert_eq!(center, RectPx::new(810, 60, 1110, 114));
+
+    input.align = IslandHorizontalAlign::Left;
+    let left = compute_island_window_rect_px(&input);
+    assert_eq!(left, RectPx::new(18, 60, 318, 114));
+
+    input.align = IslandHorizontalAlign::Right;
+    let right = compute_island_window_rect_px(&input);
+    assert_eq!(right, RectPx::new(1920 - 18 - 300, 60, 1920 - 18, 114));
+
+    // When menubar_height_px == 0 -> gap = round(6 * 1.5) = 9.
+    input.menubar_height_px = 0;
+    input.align = IslandHorizontalAlign::Center;
+    let no_mb = compute_island_window_rect_px(&input);
+    assert_eq!(no_mb.top, 9);
+}
+
+#[test]
+fn vertical_and_bottom_edges_avoid_dock_on_same_edge_only() {
+    // LeftVertical without Dock -> x = 12
+    let mut left_in = base_input();
+    left_in.island_edge = IslandDockEdge::LeftVertical;
+    left_in.surface_size_px = (48, 220);
+    let r_left_free = compute_island_window_rect_px(&left_in);
+    assert_eq!(r_left_free.left, 12);
+
+    // LeftVertical with Left Dock [0, 200, 74, 880] -> shifted past dock.right + 8 = 82
+    left_in.dock_edge = Some(IslandDockEdge::LeftVertical);
+    left_in.dock_rect_px = Some(RectPx::new(0, 200, 74, 880));
+    let r_left_avoid = compute_island_window_rect_px(&left_in);
+    assert_eq!(r_left_avoid.left, 82);
+    assert_eq!(r_left_avoid.width(), 48);
+
+    // RightVertical with Right Dock [1840, 200, 1920, 880] -> shifted left of dock.left - 8
+    let mut right_in = base_input();
+    right_in.island_edge = IslandDockEdge::RightVertical;
+    right_in.surface_size_px = (48, 220);
+    right_in.dock_edge = Some(IslandDockEdge::RightVertical);
+    right_in.dock_rect_px = Some(RectPx::new(1840, 200, 1920, 880));
+    let r_right_avoid = compute_island_window_rect_px(&right_in);
+    assert_eq!(r_right_avoid.right, 1840 - 8);
+    assert_eq!(r_right_avoid.width(), 48);
+
+    // BottomEdge with Bottom Dock [560, 1004, 1360, 1076] -> shifted above dock.top - 8
+    let mut bot_in = base_input();
+    bot_in.island_edge = IslandDockEdge::BottomEdge;
+    bot_in.surface_size_px = (260, 40);
+    bot_in.dock_edge = Some(IslandDockEdge::BottomEdge);
+    bot_in.dock_rect_px = Some(RectPx::new(560, 1004, 1360, 1076));
+    let r_bot_avoid = compute_island_window_rect_px(&bot_in);
+    assert_eq!(r_bot_avoid.bottom, 1004 - 8);
+    assert_eq!(r_bot_avoid.top, 1004 - 8 - 40);
+
+    // BottomEdge with Left Dock -> NOT shifted vertically (different edge!)
+    bot_in.dock_edge = Some(IslandDockEdge::LeftVertical);
+    bot_in.dock_rect_px = Some(RectPx::new(0, 200, 74, 880));
+    let r_bot_diff = compute_island_window_rect_px(&bot_in);
+    assert_eq!(r_bot_diff.bottom, 1080 - 12);
+}
+
+#[test]
+fn auto_hide_probe_rects_match_dip_dimensions_for_all_edges() {
+    let mon = RectPx::new(0, 0, 2560, 1440);
+    // 1.5x scale: 72 * 1.5 = 108 px, 6 * 1.5 = 9 px, margin = 18 px
+    let top_c = compute_auto_hide_probe_rect_px(
+        IslandDockEdge::TopFloating,
+        IslandHorizontalAlign::Center,
+        mon,
+        1.5,
+    );
+    assert_eq!(top_c.width(), 108);
+    assert_eq!(top_c.height(), 9);
+    assert_eq!(top_c.top, 0);
+    assert_eq!(top_c.left, (2560 - 108) / 2);
+
+    let top_l = compute_auto_hide_probe_rect_px(
+        IslandDockEdge::TopMenubarFusion,
+        IslandHorizontalAlign::Left,
+        mon,
+        1.5,
+    );
+    assert_eq!(top_l, RectPx::new(18, 0, 126, 9));
+
+    let bot_r = compute_auto_hide_probe_rect_px(
+        IslandDockEdge::BottomEdge,
+        IslandHorizontalAlign::Right,
+        mon,
+        1.5,
+    );
+    assert_eq!(bot_r, RectPx::new(2560 - 18 - 108, 1440 - 9, 2560 - 18, 1440));
+
+    let left = compute_auto_hide_probe_rect_px(
+        IslandDockEdge::LeftVertical,
+        IslandHorizontalAlign::Center,
+        mon,
+        1.5,
+    );
+    assert_eq!(left.width(), 9);
+    assert_eq!(left.height(), 108);
+    assert_eq!(left.left, 0);
+    assert_eq!(left.top, (1440 - 108) / 2);
+
+    let right = compute_auto_hide_probe_rect_px(
+        IslandDockEdge::RightVertical,
+        IslandHorizontalAlign::Center,
+        mon,
+        1.5,
+    );
+    assert_eq!(right.width(), 9);
+    assert_eq!(right.height(), 108);
+    assert_eq!(right.right, 2560);
+    assert_eq!(right.top, (1440 - 108) / 2);
+}
+
+#[test]
+fn bridge_canvas_guard_enforces_same_monitor_and_clamps_padding() {
+    let mon = RectPx::new(0, 0, 1920, 1080);
+    let main = RectPx::new(860, 8, 1060, 44);
+    let detached_same = RectPx::new(1120, 20, 1220, 56);
+
+    let canvas = compute_bridge_canvas_rect_px(main, detached_same, mon, 24)
+        .expect("same-monitor detached pill produces bridge canvas");
+    assert_eq!(canvas, RectPx::new(836, 0, 1244, 80));
+
+    // Detached pill dragged onto secondary monitor (center outside `mon`) -> None!
+    let detached_other = RectPx::new(1930, 100, 2050, 140);
+    assert!(compute_bridge_canvas_rect_px(main, detached_other, mon, 24).is_none());
+
+    // Detached pill partially crossing monitor boundary, center still outside -> None!
+    let detached_mostly_outside = RectPx::new(1900, 100, 2020, 140);
+    assert!(compute_bridge_canvas_rect_px(main, detached_mostly_outside, mon, 24).is_none());
+}
+
+#[test]
+fn rect_edge_gap_dip_handles_overlap_axis_aligned_and_diagonal() {
+    let a = RectPx::new(100, 100, 200, 150);
+    // Overlapping -> 0.0
+    assert_eq!(rect_edge_gap_dip(a, RectPx::new(150, 120, 250, 180), 1.5), 0.0);
+    // Touching edge -> 0.0
+    assert_eq!(rect_edge_gap_dip(a, RectPx::new(200, 100, 280, 150), 2.0), 0.0);
+    // Purely horizontal 120 px at 1.5x -> 80.0 DIP
+    assert!((rect_edge_gap_dip(a, RectPx::new(320, 110, 400, 140), 1.5) - 80.0).abs() < 1e-4);
+    // Purely vertical 60 px at 2.0x -> 30.0 DIP
+    assert!((rect_edge_gap_dip(a, RectPx::new(110, 210, 190, 250), 2.0) - 30.0).abs() < 1e-4);
+    // Diagonal 30x40 px at 1.0x -> 50.0 DIP
+    assert!((rect_edge_gap_dip(a, RectPx::new(230, 190, 300, 240), 1.0) - 50.0).abs() < 1e-4);
+}
+
+#[test]
+fn snap_point_to_edge_detects_all_four_edges_and_thirds_alignment() {
+    let mon = RectPx::new(0, 0, 1920, 1080);
+    let thresh = 48;
+
+    // Middle of screen -> None
+    assert_eq!(snap_point_to_edge((960, 540), mon, thresh), None);
+
+    // Top left / center / right
+    assert_eq!(
+        snap_point_to_edge((200, 20), mon, thresh),
+        Some((IslandDockEdge::TopFloating, IslandHorizontalAlign::Left))
+    );
+    assert_eq!(
+        snap_point_to_edge((960, 10), mon, thresh),
+        Some((IslandDockEdge::TopFloating, IslandHorizontalAlign::Center))
+    );
+    assert_eq!(
+        snap_point_to_edge((1700, 30), mon, thresh),
+        Some((IslandDockEdge::TopFloating, IslandHorizontalAlign::Right))
+    );
+
+    // Bottom left / center / right
+    assert_eq!(
+        snap_point_to_edge((200, 1060), mon, thresh),
+        Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Left))
+    );
+    assert_eq!(
+        snap_point_to_edge((960, 1075), mon, thresh),
+        Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Center))
+    );
+    assert_eq!(
+        snap_point_to_edge((1750, 1050), mon, thresh),
+        Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Right))
+    );
+
+    // Left and right vertical edges
+    assert_eq!(
+        snap_point_to_edge((18, 540), mon, thresh),
+        Some((IslandDockEdge::LeftVertical, IslandHorizontalAlign::Center))
+    );
+    assert_eq!(
+        snap_point_to_edge((1900, 540), mon, thresh),
+        Some((IslandDockEdge::RightVertical, IslandHorizontalAlign::Center))
+    );
+
+    // Far outside monitor -> None
+    assert_eq!(snap_point_to_edge((2400, 540), mon, thresh), None);
+}
+
+fn pack_lparam_xy(x: i32, y: i32) -> LPARAM {
+    let lx = (x as i16 as u16) as usize;
+    let ly = (y as i16 as u16) as usize;
+    LPARAM((lx | (ly << 16)) as isize)
+}
+
+#[test]
+fn live_island_surface_controller_styles_hit_regions_bounds_dedup_and_hide() {
+    let hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-island-surface"),
+            WS_POPUP,
+            400,
+            40,
+            320,
+            80,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let mut ctrl =
+        IslandSurfaceController::attach(hwnd.0 as isize, BackdropStyle::clear_glass())
+            .expect("attach IslandSurfaceController");
+
+    assert_eq!(ctrl.hwnd(), hwnd.0 as isize);
+    assert!(!ctrl.is_visible());
+    assert!(ctrl.is_paint_suppressed());
+    assert!(unsafe { !IsWindowVisible(hwnd).as_bool() });
+
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    assert_ne!(ex_style & WS_EX_TOPMOST.0, 0, "must set WS_EX_TOPMOST");
+    assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0, "must set WS_EX_TOOLWINDOW");
+    assert_ne!(ex_style & WS_EX_NOACTIVATE.0, 0, "must set WS_EX_NOACTIVATE");
+    assert_eq!(ex_style & WS_EX_LAYERED.0, 0, "must NEVER set WS_EX_LAYERED on HostBackdrop island");
+    assert_eq!(ex_style & WS_EX_TRANSPARENT.0, 0, "must NOT set WS_EX_TRANSPARENT");
+
+    // WM_MOUSEACTIVATE unconditionally returns MA_NOACTIVATE.
+    let mut ma_out: usize = 0;
+    let sent_ma = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_MOUSEACTIVATE,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
+            250,
+            Some(&mut ma_out),
+        )
+    };
+    assert_ne!(sent_ma.0, 0);
+    assert_eq!(ma_out as isize, MA_NOACTIVATE as isize);
+
+    // Show at [400, 40, 720, 120] and verify redundant set_bounds_px makes 0 extra SetWindowPos calls.
+    let win_rect = RectPx::new(400, 40, 720, 120);
+    ctrl.set_bounds_px(win_rect, true).expect("show bounds");
+    assert!(ctrl.is_visible());
+    assert!(!ctrl.is_paint_suppressed());
+    assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+
+    let before_swp = total_set_window_pos_count();
+    ctrl.set_bounds_px(win_rect, true).expect("redundant bounds noop");
+    assert_eq!(
+        total_set_window_pos_count(),
+        before_swp,
+        "identical bounds + show must skip SetWindowPos"
+    );
+
+    // Two active pill hit rects inside the 320x80 window: main [20..180, 10..50] + detached [220..300, 10..50].
+    ctrl.update_hit_regions(vec![
+        RectPx::new(20, 10, 180, 50),
+        RectPx::new(220, 10, 300, 50),
+    ]);
+
+    let query_hit = |sx: i32, sy: i32| -> isize {
+        let mut out: usize = 0;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_NCHITTEST,
+                WPARAM(0),
+                pack_lparam_xy(sx, sy),
+                SMTO_NORMAL | SMTO_ABORTIFHUNG,
+                250,
+                Some(&mut out),
+            )
+        };
+        assert_ne!(sent.0, 0);
+        out as isize
+    };
+
+    // Inside main pill (client 100, 30 -> screen 500, 70) -> HTCLIENT
+    assert_eq!(query_hit(500, 70), HTCLIENT as isize);
+    // Inside detached pill (client 260, 30 -> screen 660, 70) -> HTCLIENT
+    assert_eq!(query_hit(660, 70), HTCLIENT as isize);
+    // Transparent air gap between pills (client 200, 30 -> screen 600, 70) -> HTTRANSPARENT
+    assert_eq!(query_hit(600, 70), HTTRANSPARENT as isize);
+
+    // Global click-through toggle overrides active hit regions -> HTTRANSPARENT everywhere.
+    ctrl.set_click_through_all(true);
+    assert_eq!(query_hit(500, 70), HTTRANSPARENT as isize);
+    ctrl.set_click_through_all(false);
+    assert_eq!(query_hit(500, 70), HTCLIENT as isize);
+
+    // Backdrop sync with enabled = false (Obsidian / Reduce Transparency) succeeds cleanly and hides backdrop.
+    ctrl.sync_backdrop_regions(
+        &[BackdropRegion::new(20.0, 10.0, 160.0, 40.0, 20.0)],
+        BackdropStyle::clear_glass(),
+        false,
+    )
+    .expect("sync backdrop disabled");
+    assert!(!ctrl.is_backdrop_enabled());
+    if let Some(bd) = ctrl.backdrop() {
+        assert!(!bd.is_visible());
+    }
+
+    ctrl.ensure_topmost().expect("ensure_topmost");
+    ctrl.yield_below_screenshot(None).expect("yield_below_screenshot");
+
+    ctrl.hide().expect("hide");
+    assert!(!ctrl.is_visible());
+    assert!(ctrl.is_paint_suppressed());
+    assert!(unsafe { !IsWindowVisible(hwnd).as_bool() });
+
+    drop(ctrl);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}

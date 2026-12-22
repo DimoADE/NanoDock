@@ -20,7 +20,7 @@ pub fn audit_widget_elements(
     let card_top = card_rect[1];
     let card_right = card_left + card_rect[2];
     let card_bottom = card_top + card_rect[3];
-    let safe_pad = if card_size.is_accessory() {
+    let safe_pad = if card_size.is_accessory() || card_size.is_island() {
         4.0
     } else {
         card_size.inner_padding_dip()
@@ -102,7 +102,7 @@ pub fn audit_widget_elements(
 
         // 3. SafeMargin violation (leaf text / controls intruding outer concentric pad)
         let is_leaf_content = el.text.is_some() || matches!(el.role, "button" | "checkbox" | "switch");
-        if is_leaf_content && !card_size.is_accessory() {
+        if is_leaf_content && !card_size.is_accessory() && !card_size.is_island() {
             let min_margin = (r[0] - card_left)
                 .min(r[1] - card_top)
                 .min(card_right - (r[0] + r[2]))

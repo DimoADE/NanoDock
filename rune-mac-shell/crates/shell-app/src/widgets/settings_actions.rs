@@ -506,7 +506,7 @@ impl DesktopWidgetsController {
     }
 
     pub(crate) fn resize_card_in_place(&mut self, card_id: u64, sz: WidgetSize) {
-        if sz.is_accessory() {
+        if sz.is_accessory() || sz.is_island() {
             return;
         }
         let Some(allowed) = self.supported_desktop_sizes_for_card(card_id) else {

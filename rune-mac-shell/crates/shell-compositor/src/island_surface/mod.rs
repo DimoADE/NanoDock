@@ -1,0 +1,27 @@
+//! Native Win32 & DirectComposition overlay surface controller and multi-DPI placement geometry
+//! for NanoIsland (Dynamic Island).
+//!
+//! Pairs with Rune's `transparent: true` + `composition_topmost(true)` DirectComposition window:
+//! - Window styles: `WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE` with ZERO
+//!   `WS_EX_LAYERED` (avoiding DWM `WS_EX_NOREDIRECTIONBITMAP` + `HostBackdrop` corruption).
+//! - Precision air click-through: [`crate::ClickThroughSubclass`] + [`crate::InteractiveHitRegions`]
+//!   route transparent canvas air outside active capsule/detached rects to `HTTRANSPARENT` while
+//!   keeping live capsule/pill regions interactive (`HTCLIENT`).
+//! - Multi-mode placement geometry: MenuBar fusion, top floating, left/right vertical, bottom edge
+//!   (with automatic Dock overlap avoidance), auto-hide edge probes, same-monitor metaball bridge
+//!   canvas calculation, and four-edge magnetic snapping.
+
+mod controller;
+mod geometry;
+
+#[cfg(test)]
+mod tests;
+
+pub use controller::{IslandSurfaceController, configure_island_overlay_window};
+pub use geometry::{
+    ISLAND_AUTO_HIDE_PROBE_LENGTH_DIP, ISLAND_AUTO_HIDE_PROBE_THICKNESS_DIP,
+    ISLAND_DOCK_CLEARANCE_DIP, ISLAND_EDGE_MARGIN_DIP, ISLAND_FLOATING_TOP_GAP_DIP,
+    ISLAND_FLOATING_TOP_GAP_NO_MENUBAR_DIP, IslandDockEdge, IslandHorizontalAlign,
+    IslandPlacementInput, compute_auto_hide_probe_rect_px, compute_bridge_canvas_rect_px,
+    compute_island_window_rect_px, rect_edge_gap_dip, snap_point_to_edge,
+};

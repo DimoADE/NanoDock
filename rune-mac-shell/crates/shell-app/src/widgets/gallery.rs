@@ -42,6 +42,31 @@ impl DesktopWidgetsController {
         crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
     }
 
+    /// Opens the Widget Gallery directly on the Workshop / DIY Studio tab (e.g. from NanoIsland).
+    pub fn open_gallery_workshop(&self, rt: &Arc<ShellRuntime>) {
+        let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
+            return;
+        };
+        if handle.is_visible() {
+            let tiled_sidebar = rt
+                .settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settings()
+                .preferences
+                .tiled_sidebar;
+            handle.update(move |s, _| {
+                s.tiled_sidebar = tiled_sidebar;
+                s.select_workshop();
+            });
+        } else {
+            let mut snapshot = self.gallery_snapshot(rt, false);
+            snapshot.select_workshop();
+            handle.update(move |s, _| *s = snapshot);
+        }
+        crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
+    }
+
     pub fn gallery_snapshot(&self, rt: &Arc<ShellRuntime>, nc: bool) -> Gallery {
         let locale = rt.locale();
         let target = self.monitor_target_for_id(Some(self.last_active_widget_monitor_id));

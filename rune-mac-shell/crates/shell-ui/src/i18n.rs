@@ -16,6 +16,7 @@ mod zh_tw;
 pub use en_us::EN_US_STRINGS;
 pub use locale::{UiLocale, format_localized_clock};
 pub mod settings;
+mod settings_island;
 pub use menus::{
     build_apple_menu_items, build_apple_menu_items_with_search_hotkey,
     build_apps_launcher_dock_menu, build_dock_settings_menu, build_dock_settings_menu_full,

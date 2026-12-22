@@ -307,6 +307,8 @@ pub struct I18nStrings {
     pub widget_gallery_drag_hint: &'static str,
     pub widget_gallery_filter_all: &'static str,
     pub widget_gallery_filter_nc: &'static str,
+    pub gallery_filter_island: &'static str,
+    pub gallery_island_badge: &'static str,
     pub widget_cat_all: &'static str,
     pub widget_cat_clock: &'static str,
     pub widget_cat_weather: &'static str,

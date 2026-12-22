@@ -14,8 +14,8 @@ use rune::wgpu;
 #[cfg(target_os = "windows")]
 use crate::dxbc_hash::{
     ANALYTIC_DOT_DXBC_WGSL_BLAKE3, BACKDROP_BLUR_DXBC_WGSL_BLAKE3, CONIC_WHEEL_DXBC_WGSL_BLAKE3,
-    LIQUID_GLASS_DXBC_WGSL_BLAKE3, PROGRESSIVE_BLUR_DXBC_WGSL_BLAKE3,
-    SQUIRCLE_ICON_DXBC_WGSL_BLAKE3,
+    LIQUID_BRIDGE_DXBC_WGSL_BLAKE3, LIQUID_GLASS_DXBC_WGSL_BLAKE3,
+    PROGRESSIVE_BLUR_DXBC_WGSL_BLAKE3, SQUIRCLE_ICON_DXBC_WGSL_BLAKE3,
 };
 
 #[cfg(target_os = "windows")]
@@ -48,6 +48,11 @@ const SQUIRCLE_ICON: [&[u8]; 2] = [
 const ANALYTIC_DOT: [&[u8]; 2] = [
     include_bytes!("../shaders/dxbc/analytic_dot.vs.dxbc"),
     include_bytes!("../shaders/dxbc/analytic_dot.fs.dxbc"),
+];
+#[cfg(target_os = "windows")]
+const LIQUID_BRIDGE: [&[u8]; 2] = [
+    include_bytes!("../shaders/dxbc/liquid_bridge.vs.dxbc"),
+    include_bytes!("../shaders/dxbc/liquid_bridge.fs.dxbc"),
 ];
 
 /// Stable identity of a live `wgpu::Device` across separate `wgpu::Instance`s without retaining a
@@ -408,6 +413,22 @@ pub(crate) fn analytic_dot(device: &wgpu::Device, wgsl: &str) -> Option<Shaders>
         &blobs,
         "analytic dot",
         ANALYTIC_DOT_DXBC_WGSL_BLAKE3,
+        wgsl,
+        |m| Shaders {
+            vertex: m[0].clone(),
+            fragment: m[1].clone(),
+        },
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn liquid_bridge(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
+    let blobs = [(LIQUID_BRIDGE[0], "vs"), (LIQUID_BRIDGE[1], "fs")];
+    load_modules(
+        device,
+        &blobs,
+        "liquid bridge",
+        LIQUID_BRIDGE_DXBC_WGSL_BLAKE3,
         wgsl,
         |m| Shaders {
             vertex: m[0].clone(),

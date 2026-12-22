@@ -125,6 +125,18 @@ pub const SPRING_WIDGET_VALUE_SMOOTH: Spring = Spring::new(0.24, 0.0);
 /// Desktop widget subtle hover elevation & scale spring (`T = 0.14s`, critically damped).
 pub const SPRING_WIDGET_HOVER_SCALE: Spring = Spring::new(0.14, 0.0);
 
+/// NanoIsland capsule-to-card expand spring (`T = 0.24s`, subtle crisp settle).
+pub const SPRING_ISLAND_EXPAND: Spring = Spring::new(0.24, 0.10);
+
+/// NanoIsland card-to-capsule collapse spring (`T = 0.18s`, critically damped zero overshoot).
+pub const SPRING_ISLAND_COLLAPSE: Spring = Spring::new(0.18, 0.0);
+
+/// NanoIsland detached module pop-out spring (`T = 0.20s`, subtle elastic lift).
+pub const SPRING_ISLAND_DETACH: Spring = Spring::new(0.20, 0.08);
+
+/// NanoIsland liquid bridge merge-snap spring (`T = 0.16s`, critically damped).
+pub const SPRING_ISLAND_BRIDGE: Spring = Spring::new(0.16, 0.0);
+
 /// Fullscreen Launchpad open zoom & fade entrance spring (`T = 0.16s`, critically damped, fast & crisp).
 pub const SPRING_LAUNCHPAD_ENTER: Spring = Spring::new(0.16, 0.0);
 

@@ -6,7 +6,15 @@ pub fn manifest() {
         category: "productivity",
         icon: "timer",
         accent_rgb: [255, 149, 0],
-        sizes: ["small", "medium", "acc_circular"],
+        sizes: [
+            "small",
+            "medium",
+            "acc_circular",
+            "island_compact",
+            "island_expanded",
+            "island_vertical",
+            "island_detached",
+        ],
         permissions: ["storage.kv", "time"],
         allow_domains: [],
         default_refresh_secs: 15,
@@ -152,6 +160,58 @@ pub fn render(ctx) {
     let reset_label = ::host::i18n::tr("重置", "重置", "Reset");
     let action_icon = if running { "pause.fill" } else { "play.fill" };
 
+    if ctx.size == "island_compact" {
+        return ui::tree(
+            ui::glass_bg(),
+            next_refresh,
+            rel_score,
+            ui::row("ic", 6.0, 6.0, "center", [
+                ui::icon("ico", "timer", 14.0, `${role_color}`),
+                ui::text("ph", phase_name, "caption", 11.5, #{ role: "primary", bold: true }),
+                ui::spacer("sp", 4.0),
+                ui::text("clk", clock_str, "mono", 12.5, #{ role: `${role_color}`, bold: true, tabular: true }),
+                ui::button("go", "", "toggle_timer", `${role_color}`, #{ symbol: action_icon, min_w: 24.0, min_h: 24.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_vertical" {
+        return ui::tree(
+            ui::glass_bg(),
+            next_refresh,
+            rel_score,
+            ui::col("iv", 6.0, 6.0, "center", [
+                ui::icon("ico", "timer", 14.0, `${role_color}`),
+                ui::ring("pr", progress, 26.0, `${role_color}`, #{ stroke: 3.0 }),
+                ui::text("clk", `${mins}m`, "micro", 11.0, #{ role: "primary", bold: true, tabular: true }),
+                ui::spacer("sp", 2.0),
+                ui::button("go", "", "toggle_timer", `${role_color}`, #{ symbol: action_icon, min_w: 26.0, min_h: 26.0 }),
+                ui::button("rst", "", "reset_timer", "secondary", #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 26.0 }),
+            ]),
+        );
+    }
+
+    if ctx.size == "island_detached" {
+        return ui::tree(
+            ui::glass_bg(),
+            next_refresh,
+            rel_score,
+            ui::row("id", 8.0, 10.0, "center", [
+                ui::ring("rng", progress, 46.0, `${role_color}`, #{ stroke: 4.5, center_label: clock_str }),
+                ui::col("info", 4.0, 0.0, "start", [
+                    ui::row("hdr", 4.0, 0.0, "center", [
+                        ui::icon("ico", "timer", 12.0, `${role_color}`),
+                        ui::text("ph", phase_name, "caption", 12.0, #{ role: "primary", bold: true }),
+                    ]),
+                    ui::row("btns", 6.0, 0.0, "center", [
+                        ui::button("go", "", "toggle_timer", `${role_color}`, #{ symbol: action_icon, min_w: 26.0, min_h: 24.0 }),
+                        ui::button("rst", "", "reset_timer", "secondary", #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 24.0 }),
+                    ]),
+                ]),
+            ]),
+        );
+    }
+
     if ctx.size == "small" {
         return ui::tree(
             ui::glass_bg(),
@@ -206,6 +266,31 @@ pub fn render(ctx) {
     } else {
         ::host::i18n::tr("休息", "休息", "Break")
     };
+
+    if ctx.size == "island_expanded" {
+        return ui::tree(
+            ui::glass_bg(),
+            next_refresh,
+            rel_score,
+            ui::row("ie", 12.0, 14.0, "center", [
+                ui::ring("rng", progress, 84.0, `${role_color}`, #{ stroke: 7.0, center_label: clock_str }),
+                ui::col("info", 8.0, 0.0, "start", [
+                    ui::spacer("sp_it", 0.0),
+                    ui::row("hdr", 6.0, 0.0, "center", [
+                        ui::icon("ico", "timer", 14.0, `${role_color}`),
+                        ui::text("ttl", header_ttl, "headline", 14.0, #{ role: "primary", bold: true }),
+                    ]),
+                    ui::text("sub", sub_txt, "caption", 11.5, "secondary"),
+                    ui::row("btns", 5.0, 0.0, "center", [
+                        ui::button("go", action_label, "toggle_timer", `${role_color}`, #{ symbol: action_icon, min_h: 30.0 }),
+                        ui::button("rst", reset_label, "reset_timer", "secondary", #{ symbol: "arrow.clockwise", min_h: 30.0 }),
+                        ui::button("ph", switch_lbl, "switch_phase", "secondary", #{ symbol: "sparkles", min_h: 30.0 }),
+                    ]),
+                    ui::spacer("sp_ib", 0.0),
+                ]),
+            ]),
+        );
+    }
 
     ui::tree(
         ui::glass_bg(),

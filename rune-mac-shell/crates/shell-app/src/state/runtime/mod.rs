@@ -6,6 +6,7 @@ mod archive;
 mod callbacks;
 mod foreground;
 mod init;
+mod island;
 mod motion;
 mod os_sync;
 mod settings_commit;
@@ -14,6 +15,7 @@ mod workers;
 
 pub use callbacks::register_updater_hooks;
 pub use init::{system_to_ui_locale, ui_to_system_locale};
+pub use island::IslandRuntimeHooks;
 pub use motion::{
     compute_window_animations_disabled, default_motion_config_path, load_or_init_motion_config_at,
     persist_motion_config_at,

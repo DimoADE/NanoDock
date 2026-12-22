@@ -153,7 +153,7 @@ impl ThemeToggleTransition {
     }
 }
 
-/// All 13 workbench pages registered in `MacSidebar`.
+/// All 14 workbench pages registered in `MacSidebar`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub enum StudioPageId {
     #[default]
@@ -170,11 +170,12 @@ pub enum StudioPageId {
     NanoFiles,
     NanoShot,
     NanoMonitor,
+    NanoIsland,
 }
 
 impl StudioPageId {
-    /// Ordered list of all 13 Studio pages.
-    pub const ALL: [StudioPageId; 13] = [
+    /// Ordered list of all 14 Studio pages.
+    pub const ALL: [StudioPageId; 14] = [
         Self::Overview,
         Self::Foundations,
         Self::Buttons,
@@ -188,6 +189,7 @@ impl StudioPageId {
         Self::NanoFiles,
         Self::NanoShot,
         Self::NanoMonitor,
+        Self::NanoIsland,
     ];
 
     /// Stable CLI/URL slug (`--page <slug>`).
@@ -207,6 +209,7 @@ impl StudioPageId {
             Self::NanoFiles => "nanofiles",
             Self::NanoShot => "nanoshot",
             Self::NanoMonitor => "nanomonitor",
+            Self::NanoIsland => "nano-island",
         }
     }
 
@@ -234,6 +237,7 @@ impl StudioPageId {
             "nanomonitor" | "nano-monitor" | "monitor" | "activity-monitor" => {
                 Some(Self::NanoMonitor)
             }
+            "nano-island" | "nanoisland" | "island" | "dynamic-island" => Some(Self::NanoIsland),
             _ => None,
         }
     }
@@ -268,6 +272,8 @@ impl StudioPageId {
             (Self::NanoShot, MacLanguage::Zh) => "NanoShot",
             (Self::NanoMonitor, MacLanguage::En) => "NanoMonitor",
             (Self::NanoMonitor, MacLanguage::Zh) => "NanoMonitor 活动监视器",
+            (Self::NanoIsland, MacLanguage::En) => "NanoIsland",
+            (Self::NanoIsland, MacLanguage::Zh) => "NanoIsland 灵动岛",
         }
     }
 
@@ -353,6 +359,12 @@ impl StudioPageId {
             (Self::NanoMonitor, MacLanguage::Zh) => {
                 "12 枚监控矢量图标、GPU 遥测图表原语、虚拟进程表、端口占用与资源调度实景预览"
             }
+            (Self::NanoIsland, MacLanguage::En) => {
+                "Compact, Expanded, Vertical & GPU Liquid Bridge metaball fusion with Liquid Glass, Obsidian OLED & detached cards"
+            }
+            (Self::NanoIsland, MacLanguage::Zh) => {
+                "紧凑胶囊、展开媒体歌词卡、侧边竖栏与 GPU 液态融合桥，实时切换液态玻璃、曜石黑 OLED 与分离浮岛"
+            }
         }
     }
 
@@ -363,7 +375,11 @@ impl StudioPageId {
             Self::Overview | Self::Foundations => 0,
             Self::Buttons | Self::Toggles | Self::Sliders | Self::Inputs | Self::Progress => 1,
             Self::Containers | Self::Overlays => 2,
-            Self::MotionLab | Self::NanoFiles | Self::NanoShot | Self::NanoMonitor => 3,
+            Self::MotionLab
+            | Self::NanoFiles
+            | Self::NanoShot
+            | Self::NanoMonitor
+            | Self::NanoIsland => 3,
         }
     }
 
@@ -399,6 +415,7 @@ impl StudioPageId {
             Self::NanoFiles => &macos_kit::icons::MacIcon::FOLDER,
             Self::NanoShot => &macos_kit::icons::MacIcon::OCR_TEXT_VIEWFINDER,
             Self::NanoMonitor => &macos_kit::icons::MacIcon::CPU_CHIP,
+            Self::NanoIsland => &macos_kit::icons::MacIcon::ISLAND_PILL,
         }
     }
 
@@ -443,6 +460,9 @@ impl StudioPageId {
             Self::NanoMonitor => {
                 "monitor nanomonitor activity cpu memory gpu disk network ports governor task process telemetry 活动监视器 监控 进程 内存 端口 调度 遥测"
             }
+            Self::NanoIsland => {
+                "island nanoisland nano-island dynamic island liquid bridge metaball smooth_k obsidian oled lyrics media detached 灵动岛 液态融合 熔融 曜石黑 歌词 媒体 悬浮"
+            }
         }
     }
 
@@ -458,7 +478,7 @@ impl StudioPageId {
             || self.keywords().to_ascii_lowercase().contains(&q)
     }
 
-    /// Filters all 13 pages in canonical order matching `query`.
+    /// Filters all 14 pages in canonical order matching `query`.
     pub fn filter_pages(query: &str) -> Vec<StudioPageId> {
         Self::ALL
             .iter()

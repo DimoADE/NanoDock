@@ -1,6 +1,7 @@
 //! Starter DIY `.rn` templates and offline curated Workshop catalog entries.
 
 use serde::{Deserialize, Serialize};
+use shell_widget_ir::WidgetSize;
 
 /// Built-in starter scaffolds users can generate with one click from the Widget Workshop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +101,16 @@ pub struct WorkshopCatalogEntry {
     pub bundled_source: Option<String>,
 }
 
+impl WorkshopCatalogEntry {
+    /// Returns `true` when any declared size identifier parses to a NanoIsland form factor.
+    pub fn supports_island(&self) -> bool {
+        self.sizes
+            .iter()
+            .filter_map(|s| WidgetSize::from_str_id(s))
+            .any(WidgetSize::is_island)
+    }
+}
+
 /// Curated offline catalog mirrored by `docs/widget-workshop/registry.json` so Workshop works
 /// out of the box even without internet access.
 pub fn bundled_workshop_catalog() -> Vec<WorkshopCatalogEntry> {
@@ -113,7 +124,15 @@ pub fn bundled_workshop_catalog() -> Vec<WorkshopCatalogEntry> {
             author: "NanoDock Community".into(),
             version: "1.0.0".into(),
             category: "productivity".into(),
-            sizes: vec!["small".into(), "medium".into(), "acc_rect".into()],
+            sizes: vec![
+                "small".into(),
+                "medium".into(),
+                "acc_rect".into(),
+                "island_compact".into(),
+                "island_expanded".into(),
+                "island_vertical".into(),
+                "island_detached".into(),
+            ],
             permissions: vec!["storage.kv".into()],
             allow_domains: Vec::new(),
             script_url: "https://raw.githubusercontent.com/DimoADE/NanoDock/main/docs/widget-workshop/samples/workshop_habit_counter.rn".into(),
@@ -185,9 +204,17 @@ const TEMPLATE_COUNTER: &str = r#"pub fn manifest() {
         description: "可交互本地打卡计数器（支持点击 +1 / 重置与 KV 持久化）",
         author: "DIY Creator",
         category: "productivity",
-        icon: "checkmark.circle",
+        icon: "checkmark.circle.fill",
         accent_rgb: [10, 132, 255],
-        sizes: ["small", "medium", "acc_rect"],
+        sizes: [
+            "small",
+            "medium",
+            "acc_rect",
+            "island_compact",
+            "island_expanded",
+            "island_vertical",
+            "island_detached",
+        ],
         permissions: ["storage.kv"],
         allow_domains: [],
         default_refresh_secs: 600,
@@ -230,6 +257,42 @@ pub fn render(ctx) {
     let title = ::host::i18n::tr("__WIDGET_NAME__", "__WIDGET_NAME__", "__WIDGET_NAME__");
     let sub = ::host::i18n::tr(`今日目标 ${count}/${goal}`, `今日目標 ${count}/${goal}`, `Goal ${count}/${goal}`);
 
+    if ctx.size == "island_compact" {
+        let root = ::ui::row("ic", 6.0, 6.0, "center", [
+            ::ui::icon("ico", "checkmark.circle.fill", 14.0, "accent"),
+            ::ui::text("t", title, "caption", 11.5, #{ role: "primary", bold: true }),
+            ::ui::spacer("sp", 4.0),
+            ::ui::text("v", `${count}/${goal}`, "mono", 12.0, #{ role: "accent", bold: true, tabular: true }),
+            ::ui::button("inc_btn", "", "inc", "accent", #{ symbol: "plus", min_w: 24.0, min_h: 24.0 }),
+        ]);
+        return ::ui::tree(::ui::glass_bg(), 600, 0.72, root);
+    }
+
+    if ctx.size == "island_vertical" {
+        let root = ::ui::col("iv", 6.0, 6.0, "center", [
+            ::ui::icon("ico", "checkmark.circle.fill", 14.0, "accent"),
+            ::ui::ring("ring", progress, 26.0, "accent", #{ stroke: 3.0 }),
+            ::ui::text("v", `${count}/${goal}`, "micro", 11.0, #{ role: "primary", bold: true, tabular: true }),
+            ::ui::spacer("sp", 2.0),
+            ::ui::button("inc_btn", "", "inc", "accent", #{ symbol: "plus", min_w: 26.0, min_h: 26.0 }),
+        ]);
+        return ::ui::tree(::ui::glass_bg(), 600, 0.72, root);
+    }
+
+    if ctx.size == "island_detached" {
+        let root = ::ui::row("id", 8.0, 10.0, "center", [
+            ::ui::ring("ring", progress, 44.0, "accent", #{ stroke: 4.5, center_label: `${count}` }),
+            ::ui::col("txt", 4.0, 0.0, "start", [
+                ::ui::text("t", title, "caption", 12.0, #{ role: "primary", bold: true }),
+                ::ui::row("btns", 6.0, 0.0, "center", [
+                    ::ui::button("inc_btn", "+1", "inc", "accent", #{ symbol: "plus", min_w: 44.0, min_h: 24.0 }),
+                    ::ui::button("rst_btn", "", "reset", "secondary", #{ symbol: "arrow.clockwise", min_w: 24.0, min_h: 24.0 }),
+                ]),
+            ]),
+        ]);
+        return ::ui::tree(::ui::glass_bg(), 600, 0.72, root);
+    }
+
     if ctx.size == "acc_rect" {
         let root = ::ui::row("acc", 8.0, 6.0, "center", [
             ::ui::ring("ring", progress, 28.0, "accent", #{ thickness: 3.5 }),
@@ -248,7 +311,7 @@ pub fn render(ctx) {
 
     let root = ::ui::col("root", 8.0, 14.0, "start", [
         ::ui::row("head", 6.0, 0.0, "center", [
-            ::ui::icon("ico", "checkmark.circle", 15.0, "accent"),
+            ::ui::icon("ico", "checkmark.circle.fill", 15.0, "accent"),
             ::ui::text("title", title, "display", 13.0, "primary"),
             ::ui::spacer("sp", 4.0),
             ::ui::badge("b", `${count}`, None, "accent"),

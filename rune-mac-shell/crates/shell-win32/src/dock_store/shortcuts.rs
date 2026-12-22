@@ -50,9 +50,10 @@ pub const DEFAULT_CHORD_OPEN_SHOT_HISTORY: &str = "Alt+Shift+H";
 pub const DEFAULT_CHORD_OPEN_SEARCH: &str = "Alt+F";
 pub const DEFAULT_CHORD_OPEN_ARCHIVE: &str = "Alt+A";
 pub const DEFAULT_CHORD_OPEN_APPMGR: &str = "Alt+U";
+pub const DEFAULT_CHORD_TOGGLE_ISLAND: &str = "Alt+I";
 
 /// Total number of configurable global shortcut actions.
-pub const SHORTCUT_ACTION_COUNT: usize = 13;
+pub const SHORTCUT_ACTION_COUNT: usize = 14;
 
 /// The configurable global shortcut actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,6 +71,7 @@ pub enum ShortcutAction {
     OpenSearch,
     OpenArchive,
     OpenAppManager,
+    ToggleIsland,
 }
 
 impl ShortcutAction {
@@ -87,6 +89,7 @@ impl ShortcutAction {
         Self::OpenSearch,
         Self::OpenArchive,
         Self::OpenAppManager,
+        Self::ToggleIsland,
     ];
 
     #[inline]
@@ -105,6 +108,7 @@ impl ShortcutAction {
             Self::OpenSearch => 10,
             Self::OpenArchive => 11,
             Self::OpenAppManager => 12,
+            Self::ToggleIsland => 13,
         }
     }
 
@@ -124,6 +128,7 @@ impl ShortcutAction {
             10 => Some(Self::OpenSearch),
             11 => Some(Self::OpenArchive),
             12 => Some(Self::OpenAppManager),
+            13 => Some(Self::ToggleIsland),
             _ => None,
         }
     }
@@ -144,6 +149,7 @@ impl ShortcutAction {
             Self::OpenSearch => DEFAULT_CHORD_OPEN_SEARCH,
             Self::OpenArchive => DEFAULT_CHORD_OPEN_ARCHIVE,
             Self::OpenAppManager => DEFAULT_CHORD_OPEN_APPMGR,
+            Self::ToggleIsland => DEFAULT_CHORD_TOGGLE_ISLAND,
         }
     }
 }
@@ -548,6 +554,10 @@ fn default_open_appmgr_binding() -> ShortcutBinding {
     ShortcutBinding::new(DEFAULT_CHORD_OPEN_APPMGR)
 }
 
+fn default_toggle_island() -> ShortcutBinding {
+    ShortcutBinding::new(DEFAULT_CHORD_TOGGLE_ISLAND)
+}
+
 /// Complete persisted shortcut & radial-menu settings stored under `Preferences::shortcuts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -572,6 +582,8 @@ pub struct ShortcutSettings {
     pub open_archive: ShortcutBinding,
     #[serde(default = "default_open_appmgr_binding")]
     pub open_app_manager: ShortcutBinding,
+    #[serde(default = "default_toggle_island")]
+    pub toggle_island: ShortcutBinding,
     pub radial: RadialMenuConfig,
 }
 
@@ -591,6 +603,7 @@ impl Default for ShortcutSettings {
             open_search: default_open_search_binding(),
             open_archive: default_open_archive_binding(),
             open_app_manager: default_open_appmgr_binding(),
+            toggle_island: default_toggle_island(),
             radial: RadialMenuConfig::default(),
         }
     }
@@ -612,6 +625,7 @@ impl ShortcutSettings {
             ShortcutAction::OpenSearch => &self.open_search,
             ShortcutAction::OpenArchive => &self.open_archive,
             ShortcutAction::OpenAppManager => &self.open_app_manager,
+            ShortcutAction::ToggleIsland => &self.toggle_island,
         }
     }
 
@@ -630,6 +644,7 @@ impl ShortcutSettings {
             ShortcutAction::OpenSearch => &mut self.open_search,
             ShortcutAction::OpenArchive => &mut self.open_archive,
             ShortcutAction::OpenAppManager => &mut self.open_app_manager,
+            ShortcutAction::ToggleIsland => &mut self.toggle_island,
         }
     }
 
@@ -664,6 +679,8 @@ impl ShortcutSettings {
             .normalize_with_default(DEFAULT_CHORD_OPEN_ARCHIVE);
         self.open_app_manager
             .normalize_with_default(DEFAULT_CHORD_OPEN_APPMGR);
+        self.toggle_island
+            .normalize_with_default(DEFAULT_CHORD_TOGGLE_ISLAND);
         self.radial.normalize();
     }
 }
@@ -688,23 +705,26 @@ mod tests {
         assert_eq!(cfg.open_search.chord, "Alt+F");
         assert_eq!(cfg.open_archive.chord, "Alt+A");
         assert_eq!(cfg.open_app_manager.chord, "Alt+U");
-        assert!(cfg.open_archive.enabled && cfg.open_app_manager.enabled);
-        assert_eq!(SHORTCUT_ACTION_COUNT, 13);
+        assert_eq!(cfg.toggle_island.chord, "Alt+I");
+        assert!(cfg.open_archive.enabled && cfg.open_app_manager.enabled && cfg.toggle_island.enabled);
+        assert_eq!(SHORTCUT_ACTION_COUNT, 14);
         assert_eq!(ShortcutAction::ALL[11], ShortcutAction::OpenArchive);
         assert_eq!(ShortcutAction::ALL[12], ShortcutAction::OpenAppManager);
-        assert_eq!(ShortcutAction::OpenAppManager.index(), 12);
-        assert_eq!(ShortcutAction::from_index(12), Some(ShortcutAction::OpenAppManager));
-        assert_eq!(ShortcutAction::from_index(13), None);
-        assert_eq!(ShortcutAction::OpenAppManager.default_chord(), "Alt+U");
-        assert_eq!(cfg.binding(ShortcutAction::OpenAppManager).chord, "Alt+U");
+        assert_eq!(ShortcutAction::ALL[13], ShortcutAction::ToggleIsland);
+        assert_eq!(ShortcutAction::ToggleIsland.index(), 13);
+        assert_eq!(ShortcutAction::from_index(13), Some(ShortcutAction::ToggleIsland));
+        assert_eq!(ShortcutAction::from_index(14), None);
+        assert_eq!(ShortcutAction::ToggleIsland.default_chord(), "Alt+I");
+        assert_eq!(cfg.binding(ShortcutAction::ToggleIsland).chord, "Alt+I");
         let legacy: ShortcutSettings = serde_json::from_str("{}").expect("legacy json");
         assert_eq!(legacy.open_archive.chord, "Alt+A");
         assert_eq!(legacy.open_app_manager.chord, "Alt+U");
+        assert_eq!(legacy.toggle_island.chord, "Alt+I");
         assert_eq!(
-            cfg.open_app_manager.parsed(),
+            cfg.toggle_island.parsed(),
             Some(ParsedShortcut {
                 modifiers: SHORTCUT_MOD_ALT,
-                trigger: ShortcutTrigger::Key(b'U' as u32),
+                trigger: ShortcutTrigger::Key(b'I' as u32),
             })
         );
         assert_eq!(
@@ -733,14 +753,14 @@ mod tests {
 
     #[test]
     fn legacy_json_migrates_and_all_actions_roundtrip() {
-        assert_eq!(SHORTCUT_ACTION_COUNT, 13);
-        assert_eq!(ShortcutAction::ALL.len(), 13);
+        assert_eq!(SHORTCUT_ACTION_COUNT, 14);
+        assert_eq!(ShortcutAction::ALL.len(), 14);
         for (idx, action) in ShortcutAction::ALL.into_iter().enumerate() {
             assert_eq!(action.index(), idx);
             assert_eq!(ShortcutAction::from_index(idx), Some(action));
             assert!(parse_shortcut_chord(action.default_chord()).is_some());
         }
-        assert_eq!(ShortcutAction::from_index(13), None);
+        assert_eq!(ShortcutAction::from_index(14), None);
 
         let legacy_json = r#"{"open_dock":{"enabled":false,"chord":"Ctrl+D"},"capture_region":{"enabled":true,"chord":"F1"}}"#;
         let mut settings: ShortcutSettings =
@@ -751,17 +771,20 @@ mod tests {
         assert_eq!(settings.open_monitor.chord, "Alt+M");
         assert_eq!(settings.open_archive.chord, "Alt+A");
         assert_eq!(settings.open_app_manager.chord, "Alt+U");
+        assert_eq!(settings.toggle_island.chord, "Alt+I");
 
         settings.capture_screenshot.chord = "invalid".to_owned();
         settings.open_app_manager.chord = "bad".to_owned();
+        settings.toggle_island.chord = "bad".to_owned();
         settings.normalize();
         assert_eq!(settings.capture_screenshot.chord, "Ctrl+Shift+S");
         assert_eq!(settings.open_app_manager.chord, "Alt+U");
+        assert_eq!(settings.toggle_island.chord, "Alt+I");
 
         settings.reset_bindings_to_default();
         assert_eq!(settings.open_dock.chord, "Alt+D");
         assert!(settings.open_dock.enabled);
-        assert_eq!(settings.binding(ShortcutAction::OpenAppManager).chord, "Alt+U");
+        assert_eq!(settings.binding(ShortcutAction::ToggleIsland).chord, "Alt+I");
     }
 
     #[test]
