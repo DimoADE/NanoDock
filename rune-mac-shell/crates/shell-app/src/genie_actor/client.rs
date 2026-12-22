@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use shell_compositor::GenieRect;
 use shell_win32::{
     GenieRegistry, GenieSnapshotCache, MinAnimateSuppressor, WindowBgraSnapshot,
-    global_genie_registry, is_valid_window_snapshot_with, minimize_window, next_focus_intent_gen,
+    global_genie_registry, is_valid_window_snapshot_with, next_focus_intent_gen,
 };
 
 use super::routing::{
@@ -171,9 +171,11 @@ impl GenieActorClient {
             reduce_motion: false,
             is_explicit: false,
         }) {
-            eprintln!("[shell-app] genie hook minimize queue busy ({err}); falling back directly");
-            let _min_anim = MinAnimateSuppressor::acquire();
-            let _ = minimize_window(hwnd);
+            // Passive OS hook (`is_explicit == false`): never force-minimize a window we did not
+            // initiate minimizing (e.g. a launcher that already restored itself via MINIMIZEEND).
+            eprintln!(
+                "[shell-app] genie hook minimize queue busy ({err}); skipping passive animation"
+            );
         }
     }
 

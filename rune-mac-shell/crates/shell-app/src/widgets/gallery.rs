@@ -1,6 +1,7 @@
 //! Library editing keeps the staged order separate from mounted instances.
 use super::{
     DesktopWidgetsController,
+    island_bridge::{apply_gallery_island_update, island_prefs_to_gallery_settings},
     layout_store::{
         PersistedAccessorySlot, PersistedWidgetCard, PersistedWidgetItem, WidgetsLayoutFile,
         save_layout_atomic, script_path_for,
@@ -16,7 +17,6 @@ use shell_ui::{
     widget_renderer::{CardRectDip, resolve_non_overlapping_position},
 };
 use shell_widgets::{WidgetCommand, WidgetMountSpec};
-use shell_win32::NanoIslandPreferences;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -476,82 +476,6 @@ impl DesktopWidgetsController {
             on_action: Some(on_action),
             ..Default::default()
         }
-    }
-}
-
-fn island_prefs_to_gallery_settings(island: &NanoIslandPreferences) -> GalleryIslandSettings {
-    GalleryIslandSettings {
-        enabled: island.enabled,
-        shape_style: island.shape_style,
-        style_mode: island.style_mode,
-        color_scheme: island.color_scheme,
-        dock_mode: island.dock_mode,
-        horizontal_align: island.horizontal_align,
-        scale_percent: island.scale_percent,
-        monitor_policy: island.monitor_policy,
-        expand_trigger: island.expand_trigger,
-        hover_expand_delay_ms: island.hover_expand_delay_ms,
-        auto_hide: island.auto_hide,
-        auto_hide_delay_secs: island.auto_hide_delay_secs,
-        hide_in_fullscreen: island.hide_in_fullscreen,
-        hide_when_maximized: island.hide_when_maximized,
-        enable_liquid_bridge: island.enable_liquid_bridge,
-        show_media_lyrics: island.show_media_lyrics,
-        show_network_speed: island.show_network_speed,
-        show_system_hud: island.show_system_hud,
-        mounted_plugins: island.mounted_plugins.clone(),
-        detached_count: island.detached_plugins.len(),
-    }
-}
-
-fn apply_gallery_settings_to_island_prefs(
-    island: &mut NanoIslandPreferences,
-    next: &GalleryIslandSettings,
-) {
-    island.enabled = next.enabled;
-    island.shape_style = next.shape_style;
-    island.style_mode = next.style_mode;
-    island.color_scheme = next.color_scheme;
-    island.dock_mode = next.dock_mode;
-    island.horizontal_align = next.horizontal_align;
-    island.scale_percent = next.scale_percent;
-    island.monitor_policy = next.monitor_policy;
-    island.expand_trigger = next.expand_trigger;
-    island.hover_expand_delay_ms = next.hover_expand_delay_ms;
-    island.auto_hide = next.auto_hide;
-    island.auto_hide_delay_secs = next.auto_hide_delay_secs;
-    island.hide_in_fullscreen = next.hide_in_fullscreen;
-    island.hide_when_maximized = next.hide_when_maximized;
-    island.enable_liquid_bridge = next.enable_liquid_bridge;
-    island.show_media_lyrics = next.show_media_lyrics;
-    island.show_network_speed = next.show_network_speed;
-    island.show_system_hud = next.show_system_hud;
-    island.mounted_plugins = next.mounted_plugins.clone();
-    island.normalize();
-}
-
-fn apply_gallery_island_update(rt: &ShellRuntime, next: GalleryIslandSettings) {
-    let Ok(commit) = rt.commit_settings(|cfg| {
-        apply_gallery_settings_to_island_prefs(&mut cfg.preferences.island, &next);
-    }) else {
-        return;
-    };
-    if !commit.changed {
-        return;
-    }
-    rt.sync_island_preferences();
-    let before = &commit.previous.preferences;
-    let after = &commit.saved.preferences;
-    if before.island.enabled != after.island.enabled
-        || before.island.show_media_lyrics != after.island.show_media_lyrics
-        || before.island.show_network_speed != after.island.show_network_speed
-    {
-        if let Some(hub) = rt.os_services_hub() {
-            hub.set_media_collection(
-                after.media || (after.island.enabled && after.island.show_media_lyrics),
-            );
-        }
-        rt.refresh_finder_services();
     }
 }
 

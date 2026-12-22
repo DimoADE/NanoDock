@@ -1,8 +1,10 @@
 //! Cascading submenu geometry synchronization (`WM_NCHITTEST`, dual `HostBackdrop`, and
 //! `OutsideClickDismissGuard` bounds).
 
+use rune::WindowHandle;
 use shell_compositor::{
-    RectPx, expand_card_rect_with_shadow_margin_px, show_popover_window_with_regions,
+    MAX_SAFE_WINDOW_EXTENT_PX, RectPx, RepositionGuard, expand_card_rect_with_shadow_margin_px,
+    get_hwnd_dpi_scale, notify_window_geometry_sync_at, show_popover_window_with_regions,
 };
 use shell_ui::{
     MenuSubmenuLayoutDip, POPOVER_SHADOW_MARGIN_DIP, compute_menu_submenu_layout_dip,
@@ -19,6 +21,59 @@ struct SubmenuRegionGeometry {
     backdrop_regions: Vec<(f32, f32, f32, f32, f32)>,
     submenu_screen_px: Option<RectPx>,
     bridge_screen_px: Option<RectPx>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubmenuGeometrySyncPlan {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    target_dpi: u32,
+    needs_dpi_sync: bool,
+}
+
+impl SubmenuGeometrySyncPlan {
+    #[inline]
+    fn dpi_to_sync(self) -> Option<u32> {
+        self.needs_dpi_sync.then_some(self.target_dpi)
+    }
+}
+
+fn compute_submenu_geometry_sync_plan(
+    outer_rect_px: RectPx,
+    target_scale: f32,
+    rune_scale: Option<f64>,
+    hwnd_scale: f32,
+    pending_dpi_seen: bool,
+) -> Option<SubmenuGeometrySyncPlan> {
+    let width = outer_rect_px.width();
+    let height = outer_rect_px.height();
+    if width <= 0
+        || height <= 0
+        || width > MAX_SAFE_WINDOW_EXTENT_PX
+        || height > MAX_SAFE_WINDOW_EXTENT_PX
+    {
+        return None;
+    }
+    let clamped_scale = if target_scale.is_finite() {
+        target_scale.max(0.5)
+    } else {
+        1.0
+    };
+    let target_dpi = (clamped_scale * 96.0).round().clamp(48.0, 960.0) as u32;
+    let needs_dpi_sync = pending_dpi_seen
+        || rune_scale
+            .map(|s| (s as f32 - clamped_scale).abs() > 1e-3)
+            .unwrap_or_else(|| (hwnd_scale - clamped_scale).abs() > 1e-3);
+    Some(SubmenuGeometrySyncPlan {
+        x: outer_rect_px.left,
+        y: outer_rect_px.top,
+        width,
+        height,
+        target_dpi,
+        needs_dpi_sync,
+    })
 }
 
 fn compute_submenu_region_geometry(
@@ -103,6 +158,110 @@ fn compute_submenu_region_geometry(
 }
 
 impl PopoverController {
+    fn drain_surface_subclass_pending_geometry(&self) -> bool {
+        if let Some(ref sub_arc) = self.surface_subclass
+            && let Ok(sub) = sub_arc.lock()
+        {
+            let pending_dpi = sub.take_pending_dpi_change().is_some();
+            let _ = sub.take_pending_geometry_change();
+            pending_dpi
+        } else {
+            false
+        }
+    }
+
+    fn apply_submenu_window_geometry(
+        &mut self,
+        geom: &SubmenuRegionGeometry,
+        scale: f32,
+        reduce_transparency: bool,
+        runtime: &ShellRuntime,
+    ) {
+        let rune_scale = self.window_handle.as_ref().and_then(WindowHandle::scale);
+        let prev_hwnd_scale = get_hwnd_dpi_scale(self.hwnd).max(0.5);
+
+        // Resize/reposition the native HWND and dual `HostBackdrop` atomically under
+        // `RepositionGuard` (never via async `WindowHandle::resize_instant`), then deliver a
+        // synchronous `notify_window_geometry_sync_at` so winit/Rune's DPI scale, swapchain, and
+        // logical viewport match `geom.outer_rect_px` 1:1 on both expand and collapse.
+        let show_res = {
+            let _reposition_guard = RepositionGuard::enter(self.hwnd);
+            let mut hidden_backdrop = None;
+            let active_backdrop = if reduce_transparency {
+                if let Some(bd) = self.backdrop.as_mut() {
+                    let _ = bd.hide();
+                }
+                &mut hidden_backdrop
+            } else {
+                &mut self.backdrop
+            };
+            show_popover_window_with_regions(
+                self.hwnd,
+                active_backdrop,
+                geom.outer_rect_px,
+                &geom.backdrop_regions,
+                scale,
+            )
+        };
+        if let Err(err) = show_res {
+            eprintln!(
+                "[shell-app] sync_submenu_geometry show_popover_window_with_regions failed: {err}"
+            );
+            return;
+        }
+
+        let pending_dpi_seen = self.drain_surface_subclass_pending_geometry();
+        if let Some(plan) = compute_submenu_geometry_sync_plan(
+            geom.outer_rect_px,
+            scale,
+            rune_scale,
+            prev_hwnd_scale,
+            pending_dpi_seen,
+        ) {
+            if let Err(err) = notify_window_geometry_sync_at(
+                self.hwnd,
+                plan.x,
+                plan.y,
+                plan.width,
+                plan.height,
+                plan.dpi_to_sync(),
+            ) {
+                eprintln!(
+                    "[shell-app] sync_submenu_geometry notify_window_geometry_sync_at failed: {err}"
+                );
+            } else if plan.needs_dpi_sync {
+                let _ = self.drain_surface_subclass_pending_geometry();
+            }
+            // Wake Rune's event loop (without calling `popover_handle.update`) so any
+            // `WindowEvent::Resized` buffered while inside `RedrawRequested` / `WakeEvent::App`
+            // drains on the immediate next turn with zero stall.
+            runtime.popover_handle.wake();
+        }
+    }
+
+    fn update_submenu_dismiss_target(
+        &mut self,
+        parent_screen_px: RectPx,
+        geom: &SubmenuRegionGeometry,
+    ) {
+        if let Some(ref mut target) = self.active_dismiss_target {
+            target.fallback_popover_rect_px = parent_screen_px;
+            let mut extras = Vec::with_capacity(2);
+            if let Some(sub_px) = geom.submenu_screen_px {
+                extras.push(sub_px);
+            }
+            if let Some(br_px) = geom.bridge_screen_px {
+                extras.push(br_px);
+            }
+            target.extra_popover_rects_px = extras;
+            if let Some(guard) = self.dismiss_guard.as_ref()
+                && !guard.is_dismissed()
+            {
+                guard.update_target(target.clone());
+            }
+        }
+    }
+
     /// Resizes and repositions the shared `PopoverWindow` (`WM_NCHITTEST` interactive rects, dual
     /// `HostBackdrop` clip visuals, and `OutsideClickDismissGuard` bounds) when a cascading
     /// submenu opens or closes, keeping the parent card's screen origin invariant.
@@ -153,34 +312,9 @@ impl PopoverController {
             sub.set_interactive_client_rects(&geom.interactive_client_rects);
         }
 
-        let outer_w_dip = (geom.outer_rect_px.width() as f32) / scale;
-        let outer_h_dip = (geom.outer_rect_px.height() as f32) / scale;
-        if let Some(wh) = &self.window_handle {
-            wh.resize_instant((outer_w_dip, outer_h_dip));
-            wh.set_position((geom.outer_rect_px.left, geom.outer_rect_px.top));
-        }
-
         let reduce_transparency = runtime.effective_reduce_transparency();
-        let mut hidden_backdrop = None;
-        let active_backdrop = if reduce_transparency {
-            if let Some(bd) = self.backdrop.as_mut() {
-                let _ = bd.hide();
-            }
-            &mut hidden_backdrop
-        } else {
-            &mut self.backdrop
-        };
-        if let Err(err) = show_popover_window_with_regions(
-            self.hwnd,
-            active_backdrop,
-            geom.outer_rect_px,
-            &geom.backdrop_regions,
-            self.dpi_scale,
-        ) {
-            eprintln!(
-                "[shell-app] sync_submenu_geometry show_popover_window_with_regions failed: {err}"
-            );
-        }
+        self.apply_submenu_window_geometry(&geom, scale, reduce_transparency, runtime);
+
         let lens_rect_px = if let Some(sub_px) = geom.submenu_screen_px {
             [
                 parent_screen_px.left.min(sub_px.left),
@@ -203,21 +337,134 @@ impl PopoverController {
             reduce_transparency,
         );
 
-        if let Some(ref mut target) = self.active_dismiss_target {
-            target.fallback_popover_rect_px = parent_screen_px;
-            let mut extras = Vec::with_capacity(2);
-            if let Some(sub_px) = geom.submenu_screen_px {
-                extras.push(sub_px);
-            }
-            if let Some(br_px) = geom.bridge_screen_px {
-                extras.push(br_px);
-            }
-            target.extra_popover_rects_px = extras;
-            if let Some(guard) = self.dismiss_guard.as_ref()
-                && !guard.is_dismissed()
-            {
-                guard.update_target(target.clone());
-            }
-        }
+        self.update_submenu_dismiss_target(parent_screen_px, &geom);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shell_ui::{
+        MenuSubmenuSide, PopoverContent, UiLocale, build_apple_menu_items_with_search_hotkey,
+    };
+
+    fn sample_apple_menu_with_system_tools() -> (PopoverContent, usize) {
+        let items = build_apple_menu_items_with_search_hotkey(UiLocale::ZhCn, true, "Alt+Space");
+        let tools_idx = items
+            .iter()
+            .position(|it| it.effective_id(false) == Some("apple:sub:system_tools"))
+            .expect("system tools submenu entry must exist");
+        (PopoverContent::Menu { title: None, items }, tools_idx)
+    }
+
+    #[test]
+    fn submenu_expand_and_collapse_keep_parent_origin_and_sync_full_physical_width() {
+        let (content, tools_idx) = sample_apple_menu_with_system_tools();
+        let scale = 1.5_f32;
+        let corner_radius = popover_corner_radius_dip(&content);
+
+        let base_layout =
+            compute_menu_submenu_layout_dip(&content, None, MenuSubmenuSide::Right).unwrap();
+        let parent_w_px = (base_layout.parent_rect[2] * scale).ceil() as i32;
+        let parent_h_px = (base_layout.parent_rect[3] * scale).ceil() as i32;
+        let parent_screen_px = RectPx::new(12, 54, 12 + parent_w_px, 54 + parent_h_px);
+
+        let collapsed_geom = compute_submenu_region_geometry(
+            parent_screen_px,
+            &base_layout,
+            corner_radius,
+            scale,
+            POPOVER_SHADOW_MARGIN_DIP,
+        );
+        assert_eq!(collapsed_geom.backdrop_regions.len(), 1);
+        assert_eq!(collapsed_geom.interactive_client_rects.len(), 1);
+        assert!(collapsed_geom.submenu_screen_px.is_none());
+
+        let expanded_layout =
+            compute_menu_submenu_layout_dip(&content, Some(tools_idx), MenuSubmenuSide::Right)
+                .unwrap();
+        let expanded_geom = compute_submenu_region_geometry(
+            parent_screen_px,
+            &expanded_layout,
+            corner_radius,
+            scale,
+            POPOVER_SHADOW_MARGIN_DIP,
+        );
+        assert_eq!(expanded_geom.backdrop_regions.len(), 2);
+        assert_eq!(expanded_geom.interactive_client_rects.len(), 3);
+        let sub_px = expanded_geom
+            .submenu_screen_px
+            .expect("expanded submenu screen rect");
+        assert!(expanded_geom.outer_rect_px.width() > collapsed_geom.outer_rect_px.width());
+        assert_eq!(
+            expanded_geom.outer_rect_px.left, collapsed_geom.outer_rect_px.left,
+            "right-expanding submenu must preserve outer left origin"
+        );
+        assert!(sub_px.right <= expanded_geom.outer_rect_px.right);
+
+        let expand_plan = compute_submenu_geometry_sync_plan(
+            expanded_geom.outer_rect_px,
+            scale,
+            Some(1.5),
+            1.5,
+            false,
+        )
+        .expect("valid expand sync plan");
+        assert_eq!(expand_plan.width, expanded_geom.outer_rect_px.width());
+        assert_eq!(expand_plan.height, expanded_geom.outer_rect_px.height());
+        assert_eq!(expand_plan.dpi_to_sync(), None);
+
+        // Collapsing back restores exact initial outer rect and sync target dimensions.
+        let collapse_plan = compute_submenu_geometry_sync_plan(
+            collapsed_geom.outer_rect_px,
+            scale,
+            Some(1.5),
+            1.5,
+            false,
+        )
+        .expect("valid collapse sync plan");
+        assert_eq!(collapse_plan.x, collapsed_geom.outer_rect_px.left);
+        assert_eq!(collapse_plan.width, collapsed_geom.outer_rect_px.width());
+        assert_eq!(collapse_plan.height, collapsed_geom.outer_rect_px.height());
+    }
+
+    #[test]
+    fn submenu_geometry_sync_plan_flags_dpi_mismatch_and_rejects_invalid_bounds() {
+        let rect = RectPx::new(100, 42, 940, 560);
+        // Rune cached scale disagrees with monitor DPI -> must request DPI sync (144 DPI).
+        let mismatch =
+            compute_submenu_geometry_sync_plan(rect, 1.5, Some(1.0), 1.5, false).unwrap();
+        assert!(mismatch.needs_dpi_sync);
+        assert_eq!(mismatch.dpi_to_sync(), Some(144));
+
+        // Left-side expansion shifts outer left origin while keeping parent card screen origin intact.
+        let (content, tools_idx) = sample_apple_menu_with_system_tools();
+        let left_layout =
+            compute_menu_submenu_layout_dip(&content, Some(tools_idx), MenuSubmenuSide::Left)
+                .unwrap();
+        let parent_px = RectPx::new(1400, 54, 1400 + 432, 54 + 450);
+        let left_geom = compute_submenu_region_geometry(
+            parent_px,
+            &left_layout,
+            popover_corner_radius_dip(&content),
+            1.5,
+            POPOVER_SHADOW_MARGIN_DIP,
+        );
+        let parent_client = left_geom.interactive_client_rects[0];
+        assert_eq!(left_geom.outer_rect_px.left + parent_client.left, parent_px.left);
+        assert!(left_geom.outer_rect_px.left < parent_px.left);
+
+        // Zero / oversized bounds are rejected safely.
+        assert!(compute_submenu_geometry_sync_plan(RectPx::new(0, 0, 0, 100), 1.5, Some(1.5), 1.5, false).is_none());
+        assert!(
+            compute_submenu_geometry_sync_plan(
+                RectPx::new(0, 0, MAX_SAFE_WINDOW_EXTENT_PX + 1, 100),
+                1.5,
+                Some(1.5),
+                1.5,
+                false,
+            )
+            .is_none()
+        );
     }
 }

@@ -8,7 +8,9 @@ use rune::{El, Spring, Transition, el};
 use crate::i18n::files::{FilesStrings, files_strings};
 
 use super::command_bar::{ICON_COPY, ICON_CUT, ICON_PASTE, ICON_RENAME};
-use super::model::{FilesAction, FilesContextCommand, FilesContextMenuState};
+use super::model::{
+    FilesAction, FilesContextCommand, FilesContextMenuState, FilesShellMenuEntry,
+};
 use super::state::NanoFilesState;
 
 const MENU_WIDTH_DIP: f32 = 248.0;
@@ -101,11 +103,7 @@ pub fn build_context_menu_overlay(
         // Windows supplies extension commands asynchronously. Keep the core rows anchored
         // under the pointer and let the extra rows scroll inside the remaining viewport.
         let menu = populate_item_context_menu(base, pane, ctx, state, s);
-        (
-            append_system_extensions(menu, &ctx.extra_shell_items, s),
-            15,
-            5,
-        )
+        (append_system_extensions(menu, ctx, s), 15, 5)
     };
 
     let origin = clamp_menu_origin(ctx.x_dip, ctx.y_dip, win_w, win_h, item_count, sep_count);
@@ -539,29 +537,230 @@ fn append_item_edit_and_file_commands(
     )
 }
 
-fn append_system_extensions(
-    mut menu: MacMenu,
-    extra_shell_items: &[(u32, String)],
-    s: &FilesStrings,
-) -> MacMenu {
-    if !extra_shell_items.is_empty() {
-        menu = menu.separator().header(s.ctx_system_extensions);
-        for (cmd_id, label) in extra_shell_items {
-            let id = *cmd_id;
-            let (caption, shortcut) = label.split_once('\t').unwrap_or((label, ""));
-            let mut item = MacMenuItem::new(format!("shell-{id}"), caption.trim());
-            if !shortcut.trim().is_empty() {
-                item = item.shortcut(shortcut.trim());
+const SHELL_SUBMENU_IDS: [&str; 32] = [
+    "shell-sub-0",
+    "shell-sub-1",
+    "shell-sub-2",
+    "shell-sub-3",
+    "shell-sub-4",
+    "shell-sub-5",
+    "shell-sub-6",
+    "shell-sub-7",
+    "shell-sub-8",
+    "shell-sub-9",
+    "shell-sub-10",
+    "shell-sub-11",
+    "shell-sub-12",
+    "shell-sub-13",
+    "shell-sub-14",
+    "shell-sub-15",
+    "shell-sub-16",
+    "shell-sub-17",
+    "shell-sub-18",
+    "shell-sub-19",
+    "shell-sub-20",
+    "shell-sub-21",
+    "shell-sub-22",
+    "shell-sub-23",
+    "shell-sub-24",
+    "shell-sub-25",
+    "shell-sub-26",
+    "shell-sub-27",
+    "shell-sub-28",
+    "shell-sub-29",
+    "shell-sub-30",
+    "shell-sub-31",
+];
+
+fn make_shell_cmd_item(item_id: String, label: &str, cmd_id: u32, enabled: bool) -> MacMenuItem {
+    let (caption, shortcut) = label.split_once('\t').unwrap_or((label, ""));
+    let mut item = MacMenuItem::new(item_id, caption.trim())
+        .icon(&MacIcon::APP_GRID)
+        .disabled(!enabled);
+    if !shortcut.trim().is_empty() {
+        item = item.shortcut(shortcut.trim());
+    }
+    item.on_hover_change(close_context_submenu)
+        .on_select(move |st: &mut NanoFilesState| {
+            st.dismiss_popups();
+            st.dispatch(FilesAction::InvokeShellMenuCmd(cmd_id));
+        })
+}
+
+fn build_shell_submenu_entries(
+    children: &[FilesShellMenuEntry],
+    prefix: &str,
+    out: &mut Vec<MacMenuEntry>,
+) {
+    for child in children {
+        if child.is_separator {
+            if matches!(out.last(), Some(MacMenuEntry::Item(_))) {
+                out.push(MacMenuEntry::Separator(MacMenuSeparator));
             }
-            menu = menu.item(item.icon(&MacIcon::APP_GRID).on_select(
-                move |st: &mut NanoFilesState| {
-                    st.dismiss_popups();
-                    st.dispatch(FilesAction::InvokeShellMenuCmd(id));
-                },
+            continue;
+        }
+        if !child.children.is_empty() {
+            let next_prefix = if prefix.is_empty() {
+                child.label.trim().to_owned()
+            } else {
+                format!("{prefix} › {}", child.label.trim())
+            };
+            build_shell_submenu_entries(&child.children, &next_prefix, out);
+            continue;
+        }
+        let Some(cmd_id) = child.command_id else {
+            continue;
+        };
+        let (raw_caption, shortcut) = child.label.split_once('\t').unwrap_or((&child.label, ""));
+        let caption = if prefix.is_empty() {
+            raw_caption.trim().to_owned()
+        } else {
+            format!("{prefix} › {}", raw_caption.trim())
+        };
+        let mut item = MacMenuItem::new(format!("shell-cmd-{cmd_id}"), caption)
+            .icon(&MacIcon::APP_GRID)
+            .disabled(!child.enabled);
+        if !shortcut.trim().is_empty() {
+            item = item.shortcut(shortcut.trim());
+        }
+        out.push(MacMenuEntry::Item(item.on_select(
+            move |st: &mut NanoFilesState| {
+                st.dismiss_popups();
+                st.dispatch(FilesAction::InvokeShellMenuCmd(cmd_id));
+            },
+        )));
+    }
+    while matches!(out.last(), Some(MacMenuEntry::Separator(_))) {
+        out.pop();
+    }
+}
+
+fn append_flattened_shell_children(
+    mut menu: MacMenu,
+    parent_label: &str,
+    children: &[FilesShellMenuEntry],
+) -> MacMenu {
+    for child in children {
+        if child.is_separator {
+            continue;
+        }
+        let full_label = format!("{} › {}", parent_label.trim(), child.label.trim());
+        if !child.children.is_empty() {
+            menu = append_flattened_shell_children(menu, &full_label, &child.children);
+        } else if let Some(cmd_id) = child.command_id {
+            menu = menu.item(make_shell_cmd_item(
+                format!("shell-{cmd_id}"),
+                &full_label,
+                cmd_id,
+                child.enabled,
             ));
         }
     }
     menu
+}
+
+fn append_system_extensions(
+    mut menu: MacMenu,
+    ctx: &FilesContextMenuState,
+    s: &FilesStrings,
+) -> MacMenu {
+    if !ctx.shell_extensions.is_empty() {
+        menu = menu.separator().header(s.ctx_system_extensions);
+        let mut sub_slot = 0usize;
+        let mut has_emitted_row = false;
+        let mut pending_sep = false;
+
+        for entry in &ctx.shell_extensions {
+            if entry.is_separator {
+                if has_emitted_row {
+                    pending_sep = true;
+                }
+                continue;
+            }
+            if !entry.children.is_empty() {
+                let mut sub_entries = Vec::new();
+                build_shell_submenu_entries(&entry.children, "", &mut sub_entries);
+                if sub_entries.is_empty() {
+                    continue;
+                }
+                if pending_sep {
+                    menu = menu.separator();
+                    pending_sep = false;
+                }
+                if let Some(&sub_id) = SHELL_SUBMENU_IDS.get(sub_slot) {
+                    sub_slot += 1;
+                    menu = menu.item(
+                        MacMenuItem::new(sub_id, entry.label.trim())
+                            .icon(&MacIcon::APP_GRID)
+                            .disabled(!entry.enabled)
+                            .submenu_items(sub_entries)
+                            .on_hover_change(move |st: &mut NanoFilesState, hovered, _| {
+                                if hovered {
+                                    st.open_context_submenu = Some(sub_id);
+                                }
+                            })
+                            .on_select(move |st: &mut NanoFilesState| {
+                                st.open_context_submenu = Some(sub_id);
+                            }),
+                    );
+                } else {
+                    menu = append_flattened_shell_children(menu, &entry.label, &entry.children);
+                }
+                has_emitted_row = true;
+            } else if let Some(cmd_id) = entry.command_id {
+                if pending_sep {
+                    menu = menu.separator();
+                    pending_sep = false;
+                }
+                menu = menu.item(make_shell_cmd_item(
+                    format!("shell-{cmd_id}"),
+                    &entry.label,
+                    cmd_id,
+                    entry.enabled,
+                ));
+                has_emitted_row = true;
+            }
+        }
+    } else if !ctx.extra_shell_items.is_empty() {
+        menu = menu.separator().header(s.ctx_system_extensions);
+        for (cmd_id, label) in &ctx.extra_shell_items {
+            menu = menu.item(make_shell_cmd_item(
+                format!("shell-{cmd_id}"),
+                label,
+                *cmd_id,
+                true,
+            ));
+        }
+    }
+
+    append_native_context_menu_item(menu, ctx, s)
+}
+
+fn append_native_context_menu_item(
+    menu: MacMenu,
+    ctx: &FilesContextMenuState,
+    s: &FilesStrings,
+) -> MacMenu {
+    let single_path = ctx.target_paths.first().cloned().unwrap_or_default();
+    let multi = ctx.target_paths.len() > 1;
+    let menu_x = ctx.x_dip;
+    let menu_y = ctx.y_dip;
+    menu.separator().item(
+        MacMenuItem::new("native-shell-menu", s.ctx_show_native_menu)
+            .icon(&MacIcon::ELLIPSIS_CIRCLE)
+            .disabled(multi || single_path.is_empty())
+            .on_hover_change(close_context_submenu)
+            .on_select(move |st: &mut NanoFilesState| {
+                st.dismiss_popups();
+                if !single_path.is_empty() {
+                    st.dispatch(FilesAction::ShowNativeContextMenu {
+                        path: single_path.clone(),
+                        x_dip: menu_x,
+                        y_dip: menu_y,
+                    });
+                }
+            }),
+    )
 }
 
 #[cfg(test)]

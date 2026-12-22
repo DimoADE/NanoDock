@@ -10,6 +10,7 @@ pub(crate) mod tests;
 mod tray_cloak;
 mod tray_discovery;
 mod tray_guard;
+mod tray_hide_ops;
 mod workarea;
 
 pub use guard::{
@@ -25,8 +26,8 @@ pub use hotkeys::{
 };
 pub(crate) use tray_cloak::{is_tray_hwnd_cloaked, restore_tray_cloak_or_orphaned};
 pub use tray_guard::{
-    find_explorer_primary_tray_hwnd, notify_display_topology_changed, shell_owner_pid,
-    workarea_epoch,
+    ensure_taskbars_hidden_if_guarded, find_explorer_primary_tray_hwnd,
+    notify_display_topology_changed, shell_owner_pid, workarea_epoch,
 };
 pub(crate) use tray_guard::{
     is_discoverable_explorer_tray_hwnd, is_native_tray_borrowed, is_own_process_hwnd,
@@ -55,7 +56,13 @@ pub(crate) use workarea::{
 
 #[cfg(test)]
 #[allow(unused_imports)]
-use tray_cloak::{cloak_tray_window, cloaked_tray_count};
+use tray_cloak::{
+    SavedTrayCloak, SavedTrayLayeredAttrs, TRAY_CLOAK_EX_BITS, TrayCloakLedger, TrayCloakOps,
+    cloak_tray_window, cloaked_tray_count, read_dwm_cloaked, uncloak_tray_window,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use tray_hide_ops::{TrayHideOutcome, hide_tray_window_async};
 #[cfg(test)]
 #[allow(unused_imports)]
 use tray_discovery::is_explorer_exe_path;

@@ -35,15 +35,14 @@ use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId}
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ANIMATIONINFO, CHILDID_SELF, CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_MINIMIZESTART,
-    GA_ROOT, GWL_STYLE, GetAncestor, GetMessageW, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, HHOOK, HOOKPROC,
-    HTMINBUTTON, IsIconic, IsWindow, IsZoomed, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_SETANIMATION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetWindowsHookExW,
-    SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINEVENT_OUTOFCONTEXT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_NCHITTEST, WM_QUIT, WS_CAPTION, WindowFromPoint,
+    ANIMATIONINFO, CHILDID_SELF, CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_STYLE, GetAncestor, GetMessageW, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, HHOOK, HOOKPROC, HTMINBUTTON, IsIconic, IsWindow,
+    IsZoomed, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_SETANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageTimeoutW, SetWindowsHookExW, SystemParametersInfoW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST,
+    WM_QUIT, WS_CAPTION, WindowFromPoint,
 };
 
 #[cfg(test)]
@@ -74,6 +73,10 @@ pub use window_rect::{
 };
 
 const NCHITTEST_TIMEOUT_MS: u32 = 35;
+/// Short confirmation window for WinEvent-only `EVENT_SYSTEM_MINIMIZESTART` triggers so
+/// transient activation sequences (`MINIMIZESTART -> MINIMIZEEND`, e.g. uTools `Alt+Space`)
+/// cancel before emitting a Genie trigger, while leaving mouse `HTMINBUTTON` clicks zero-latency.
+const WINEVENT_MINIMIZE_CONFIRM_DELAY: Duration = Duration::from_millis(24);
 
 static SYSTEM_MIN_ANIM_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 static SYSTEM_MIN_ANIM_PREVIOUS: AtomicI32 = AtomicI32::new(0);
@@ -91,6 +94,7 @@ enum HookMouseEvent {
     Down(i32, i32),
     Up(i32, i32),
     WinEventMinimizeStart(isize),
+    WinEventMinimizeEnd(isize),
     Shutdown,
 }
 
@@ -223,9 +227,11 @@ unsafe extern "system" fn genie_minimize_winevent_proc(
         return;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if event != EVENT_SYSTEM_MINIMIZESTART {
-            return;
-        }
+        let ev = match event {
+            EVENT_SYSTEM_MINIMIZESTART => HookMouseEvent::WinEventMinimizeStart(hwnd.0 as isize),
+            EVENT_SYSTEM_MINIMIZEEND => HookMouseEvent::WinEventMinimizeEnd(hwnd.0 as isize),
+            _ => return,
+        };
         let mut pid: u32 = 0;
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -243,7 +249,7 @@ unsafe extern "system" fn genie_minimize_winevent_proc(
             && let Some((tx, animations_disabled)) = guard.as_ref()
             && !animations_disabled.load(Ordering::Acquire)
         {
-            let _ = tx.try_send(HookMouseEvent::WinEventMinimizeStart(hwnd.0 as isize));
+            let _ = tx.try_send(ev);
         }
     }));
 }
@@ -356,6 +362,11 @@ trait GenieHookWorkerOps {
     fn capture_bgra(&mut self, hwnd: isize) -> Option<WindowBgraSnapshot>;
     fn is_min_button_or_iconic(&mut self, hwnd: isize, x: i32, y: i32) -> bool;
     fn is_eligible_root(&mut self, hwnd: isize) -> bool;
+    /// Returns `true` when `hwnd` is currently minimized (`IsIconic(hwnd)`).
+    /// Defaults to `true` so existing mock implementations stay source-compatible.
+    fn is_window_iconic(&mut self, _hwnd: isize) -> bool {
+        true
+    }
 }
 
 struct Win32GenieHookWorkerOps {
@@ -380,12 +391,18 @@ impl GenieHookWorkerOps for Win32GenieHookWorkerOps {
     fn is_eligible_root(&mut self, hwnd: isize) -> bool {
         is_eligible_root_window(HWND(hwnd as *mut c_void), self.self_pid)
     }
+
+    fn is_window_iconic(&mut self, hwnd: isize) -> bool {
+        let root = HWND(hwnd as *mut c_void);
+        !root.0.is_null() && unsafe { IsIconic(root) }.as_bool()
+    }
 }
 
 struct GenieHookWorkerCore {
     animations_disabled: Arc<AtomicBool>,
     armed: Option<(isize, i32, i32, WindowBgraSnapshot)>,
     recent_triggered: HashMap<isize, Instant>,
+    pending_winevent_minimizes: HashMap<isize, Instant>,
 }
 
 impl GenieHookWorkerCore {
@@ -394,7 +411,18 @@ impl GenieHookWorkerCore {
             animations_disabled,
             armed: None,
             recent_triggered: HashMap::new(),
+            pending_winevent_minimizes: HashMap::new(),
         }
+    }
+
+    fn next_pending_deadline(&self) -> Option<Instant> {
+        self.pending_winevent_minimizes.values().copied().min()
+    }
+
+    fn is_recently_triggered(&self, hwnd_raw: isize, now: Instant) -> bool {
+        self.recent_triggered
+            .get_key_value(&hwnd_raw)
+            .is_some_and(|(_, ts)| now.saturating_duration_since(*ts) < Duration::from_millis(500))
     }
 
     /// Processes one queued hook event. Returns `false` on [`HookMouseEvent::Shutdown`].
@@ -409,10 +437,12 @@ impl GenieHookWorkerCore {
     {
         if matches!(ev, HookMouseEvent::Shutdown) {
             self.armed = None;
+            self.pending_winevent_minimizes.clear();
             return false;
         }
         if self.animations_disabled.load(Ordering::Acquire) {
             self.armed = None;
+            self.pending_winevent_minimizes.clear();
             return true;
         }
 
@@ -429,6 +459,7 @@ impl GenieHookWorkerCore {
                 if let Some((hwnd_raw, dx, dy, snap)) = self.armed.take() {
                     let near = (x - dx).abs() <= 20 && (y - dy).abs() <= 20;
                     if near && ops.is_min_button_or_iconic(hwnd_raw, x, y) {
+                        self.pending_winevent_minimizes.remove(&hwnd_raw);
                         self.recent_triggered.insert(hwnd_raw, now);
                         on_minimize(GenieMinimizeTrigger {
                             hwnd: hwnd_raw,
@@ -438,24 +469,91 @@ impl GenieHookWorkerCore {
                 }
             }
             HookMouseEvent::WinEventMinimizeStart(hwnd_raw) => {
-                let deduped = self
-                    .recent_triggered
-                    .get_key_value(&hwnd_raw)
-                    .is_some_and(|(_, ts)| {
-                        now.saturating_duration_since(*ts) < Duration::from_millis(500)
-                    });
-                if deduped || !ops.is_eligible_root(hwnd_raw) {
+                if self.is_recently_triggered(hwnd_raw, now) || !ops.is_eligible_root(hwnd_raw) {
                     return true;
                 }
-                self.recent_triggered.insert(hwnd_raw, now);
-                on_minimize(GenieMinimizeTrigger {
-                    hwnd: hwnd_raw,
-                    snapshot: None,
-                });
+                self.pending_winevent_minimizes
+                    .insert(hwnd_raw, now + WINEVENT_MINIMIZE_CONFIRM_DELAY);
+            }
+            HookMouseEvent::WinEventMinimizeEnd(hwnd_raw) => {
+                self.pending_winevent_minimizes.remove(&hwnd_raw);
             }
             HookMouseEvent::Shutdown => return false,
         }
         true
+    }
+
+    /// Emits due deferred `WinEventMinimizeStart` triggers whose confirmation window elapsed
+    /// without a paired `WinEventMinimizeEnd`, after re-verifying `IsIconic(hwnd)`.
+    fn flush_due_pending<O, F>(&mut self, now: Instant, ops: &mut O, on_minimize: &F)
+    where
+        O: GenieHookWorkerOps,
+        F: Fn(GenieMinimizeTrigger),
+    {
+        if self.pending_winevent_minimizes.is_empty() {
+            return;
+        }
+        if self.animations_disabled.load(Ordering::Acquire) {
+            self.pending_winevent_minimizes.clear();
+            return;
+        }
+        self.recent_triggered
+            .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(1));
+
+        let due_hwnds: Vec<isize> = self
+            .pending_winevent_minimizes
+            .iter()
+            .filter_map(|(&hwnd, &deadline)| (now >= deadline).then_some(hwnd))
+            .collect();
+        for hwnd_raw in due_hwnds {
+            self.pending_winevent_minimizes.remove(&hwnd_raw);
+            if self.is_recently_triggered(hwnd_raw, now)
+                || !ops.is_eligible_root(hwnd_raw)
+                || !ops.is_window_iconic(hwnd_raw)
+            {
+                continue;
+            }
+            self.recent_triggered.insert(hwnd_raw, now);
+            on_minimize(GenieMinimizeTrigger {
+                hwnd: hwnd_raw,
+                snapshot: None,
+            });
+        }
+    }
+}
+
+fn run_genie_hook_worker_loop<F>(
+    rx: mpsc::Receiver<HookMouseEvent>,
+    animations_disabled: Arc<AtomicBool>,
+    self_pid: u32,
+    on_minimize: F,
+) where
+    F: Fn(GenieMinimizeTrigger),
+{
+    let mut core = GenieHookWorkerCore::new(animations_disabled);
+    let mut ops = Win32GenieHookWorkerOps { self_pid };
+    loop {
+        let ev = match core.next_pending_deadline() {
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(ev) => Some(ev),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(ev) => Some(ev),
+                Err(_) => break,
+            },
+        };
+        let now = Instant::now();
+        if let Some(ev) = ev
+            && !core.handle_event(ev, now, &mut ops, &on_minimize)
+        {
+            break;
+        }
+        core.flush_due_pending(now, &mut ops, &on_minimize);
     }
 }
 
@@ -556,13 +654,7 @@ impl GenieMinimizeHook {
         let worker_thread = std::thread::Builder::new()
             .name("rune-genie-hook-worker".into())
             .spawn(move || {
-                let mut core = GenieHookWorkerCore::new(worker_disabled);
-                let mut ops = Win32GenieHookWorkerOps { self_pid };
-                for ev in rx {
-                    if !core.handle_event(ev, Instant::now(), &mut ops, &on_minimize) {
-                        break;
-                    }
-                }
+                run_genie_hook_worker_loop(rx, worker_disabled, self_pid, on_minimize);
             })
             .map_err(|e| ShellWin32Error::InvalidState(format!("spawn genie worker: {e}")))?;
 
@@ -677,10 +769,12 @@ fn spawn_genie_pump_thread(
                 )
             });
             // Managed in-process app windows also use Genie (see is_own_app_window).
+            // Listen to both MINIMIZESTART (0x0016) and MINIMIZEEND (0x0017) so transient
+            // activation sequences (e.g. uTools `Alt+Space`) cancel before firing Genie.
             let win_hook = unsafe {
                 SetWinEventHook(
                     EVENT_SYSTEM_MINIMIZESTART,
-                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
                     None,
                     Some(genie_minimize_winevent_proc),
                     0,
@@ -762,3 +856,124 @@ use win_e_state::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod minimize_end_regression_tests {
+    use super::*;
+
+    struct TestHookOps {
+        iconic: bool,
+        eligible: bool,
+        hit_hwnd: Option<isize>,
+    }
+
+    impl TestHookOps {
+        fn new(iconic: bool) -> Self {
+            Self {
+                iconic,
+                eligible: true,
+                hit_hwnd: Some(0x4242),
+            }
+        }
+    }
+
+    impl GenieHookWorkerOps for TestHookOps {
+        fn hit_test_min_button_root(&mut self, _x: i32, _y: i32) -> Option<isize> {
+            self.hit_hwnd
+        }
+
+        fn capture_bgra(&mut self, _hwnd: isize) -> Option<WindowBgraSnapshot> {
+            Some(WindowBgraSnapshot {
+                bgra: vec![255; 16],
+                width: 2,
+                height: 2,
+                x_px: 10,
+                y_px: 20,
+                w_px: 640,
+                h_px: 400,
+                pid: 99,
+                is_maximized: false,
+                seq: 1,
+                normal_rect_px: None,
+            })
+        }
+
+        fn is_min_button_or_iconic(&mut self, _hwnd: isize, _x: i32, _y: i32) -> bool {
+            true
+        }
+
+        fn is_eligible_root(&mut self, _hwnd: isize) -> bool {
+            self.eligible
+        }
+
+        fn is_window_iconic(&mut self, _hwnd: isize) -> bool {
+            self.iconic
+        }
+    }
+
+    #[test]
+    fn transient_minimize_start_followed_by_minimize_end_emits_zero_triggers() {
+        let mut core = GenieHookWorkerCore::new(Arc::new(AtomicBool::new(false)));
+        let mut ops = TestHookOps::new(false);
+        let triggers = Arc::new(std::sync::Mutex::new(Vec::<isize>::new()));
+        let cb_triggers = Arc::clone(&triggers);
+        let on_min = move |t: GenieMinimizeTrigger| cb_triggers.lock().unwrap().push(t.hwnd);
+
+        let t0 = Instant::now();
+        assert!(core.handle_event(HookMouseEvent::WinEventMinimizeStart(0x1010), t0, &mut ops, &on_min));
+        assert!(core.next_pending_deadline().is_some());
+        // Paired EVENT_SYSTEM_MINIMIZEEND arrives 5ms later (uTools Alt+Space activation).
+        assert!(core.handle_event(
+            HookMouseEvent::WinEventMinimizeEnd(0x1010),
+            t0 + Duration::from_millis(5),
+            &mut ops,
+            &on_min,
+        ));
+        assert!(core.next_pending_deadline().is_none());
+        core.flush_due_pending(t0 + WINEVENT_MINIMIZE_CONFIRM_DELAY + Duration::from_millis(5), &mut ops, &on_min);
+        assert!(triggers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn non_iconic_window_at_confirm_deadline_emits_zero_triggers_even_without_minimize_end() {
+        let mut core = GenieHookWorkerCore::new(Arc::new(AtomicBool::new(false)));
+        let mut ops = TestHookOps::new(false);
+        let triggers = Arc::new(std::sync::Mutex::new(Vec::<isize>::new()));
+        let cb_triggers = Arc::clone(&triggers);
+        let on_min = move |t: GenieMinimizeTrigger| cb_triggers.lock().unwrap().push(t.hwnd);
+
+        let t0 = Instant::now();
+        assert!(core.handle_event(HookMouseEvent::WinEventMinimizeStart(0x2020), t0, &mut ops, &on_min));
+        core.flush_due_pending(t0 + WINEVENT_MINIMIZE_CONFIRM_DELAY, &mut ops, &on_min);
+        assert!(triggers.lock().unwrap().is_empty());
+        assert!(core.next_pending_deadline().is_none());
+    }
+
+    #[test]
+    fn genuine_iconic_minimize_fires_once_after_confirm_window_and_mouse_fast_path_stays_instant() {
+        let mut core = GenieHookWorkerCore::new(Arc::new(AtomicBool::new(false)));
+        let mut ops = TestHookOps::new(true);
+        let triggers = Arc::new(std::sync::Mutex::new(Vec::<(isize, bool)>::new()));
+        let cb_triggers = Arc::clone(&triggers);
+        let on_min = move |t: GenieMinimizeTrigger| {
+            cb_triggers.lock().unwrap().push((t.hwnd, t.snapshot.is_some()));
+        };
+
+        let t0 = Instant::now();
+        // Genuine Win+Down / custom-chrome minimize stays iconic across the confirm window.
+        assert!(core.handle_event(HookMouseEvent::WinEventMinimizeStart(0x3030), t0, &mut ops, &on_min));
+        core.flush_due_pending(t0 + Duration::from_millis(10), &mut ops, &on_min);
+        assert!(triggers.lock().unwrap().is_empty(), "must wait full confirmation window");
+        core.flush_due_pending(t0 + WINEVENT_MINIMIZE_CONFIRM_DELAY, &mut ops, &on_min);
+        assert_eq!(*triggers.lock().unwrap(), vec![(0x3030, false)]);
+
+        // Mouse HTMINBUTTON click emits immediately with snapshot and deduplicates follow-up WinEvent.
+        let t1 = t0 + Duration::from_millis(40);
+        assert!(core.handle_event(HookMouseEvent::Down(100, 12), t1, &mut ops, &on_min));
+        assert!(core.handle_event(HookMouseEvent::Up(100, 12), t1, &mut ops, &on_min));
+        assert_eq!(*triggers.lock().unwrap(), vec![(0x3030, false), (0x4242, true)]);
+        assert!(core.handle_event(HookMouseEvent::WinEventMinimizeStart(0x4242), t1 + Duration::from_millis(5), &mut ops, &on_min));
+        core.flush_due_pending(t1 + Duration::from_millis(50), &mut ops, &on_min);
+        assert_eq!(triggers.lock().unwrap().len(), 2);
+    }
+}

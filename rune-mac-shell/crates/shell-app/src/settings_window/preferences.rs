@@ -536,6 +536,7 @@ impl ShellRuntime {
         }
         self.record_self_settings_write();
         self.apply_settings_changes(&previous, &saved);
+        self.reload_shortcuts_if_module_toggled(&previous, &saved);
         if previous.preferences.archive != saved.preferences.archive {
             super::settings_pages::archive_pages::sync_live_archive_associations(
                 &previous.preferences.archive,
@@ -589,6 +590,36 @@ impl ShellRuntime {
         }
         Ok(())
     }
+
+    fn reload_shortcuts_if_module_toggled(&self, previous: &ShellSettings, saved: &ShellSettings) {
+        if !should_reload_shortcuts_for_module_toggle(previous, saved) {
+            return;
+        }
+        if let Some(cb) = std::sync::OnceLock::get(&self.shortcut_reload_cb) {
+            cb();
+        }
+        self.refresh_settings_window();
+    }
+}
+
+fn should_reload_shortcuts_for_module_toggle(
+    previous: &ShellSettings,
+    saved: &ShellSettings,
+) -> bool {
+    let before = &previous.preferences;
+    let after = &saved.preferences;
+    let already_reloaded_by_live = before.shortcuts != after.shortcuts
+        || before.intercept_win_start_menu != after.intercept_win_start_menu
+        || before.files.enabled != after.files.enabled
+        || before.files.intercept_win_e != after.files.intercept_win_e;
+    if already_reloaded_by_live {
+        return false;
+    }
+    before.archive.enabled != after.archive.enabled
+        || before.app_manager.enabled != after.app_manager.enabled
+        || before.shot.enabled != after.shot.enabled
+        || before.search.enabled != after.search.enabled
+        || before.island.enabled != after.island.enabled
 }
 
 fn rollback_login(previous: Option<AutostartMode>, locale: UiLocale, cause: String) -> String {
@@ -971,5 +1002,30 @@ mod component_selection_tests {
         assert!(!cfg.preferences.search.enabled);
         assert!(!cfg.preferences.intercept_win_start_menu);
         assert_eq!(current_component_selection(&cfg), off);
+    }
+
+    #[test]
+    fn module_enable_toggle_triggers_shortcut_reload_when_live_did_not() {
+        let base = ShellSettings::default();
+        assert!(!should_reload_shortcuts_for_module_toggle(&base, &base));
+
+        let mut toggled_archive = base.clone();
+        toggled_archive.preferences.archive.enabled = !base.preferences.archive.enabled;
+        assert!(should_reload_shortcuts_for_module_toggle(
+            &base,
+            &toggled_archive
+        ));
+
+        let mut toggled_island = base.clone();
+        toggled_island.preferences.island.enabled = !base.preferences.island.enabled;
+        assert!(should_reload_shortcuts_for_module_toggle(
+            &base,
+            &toggled_island
+        ));
+
+        // When `files.enabled` also changed, `apply_settings_changes` already invoked reload.
+        let mut both = toggled_archive.clone();
+        both.preferences.files.enabled = !base.preferences.files.enabled;
+        assert!(!should_reload_shortcuts_for_module_toggle(&base, &both));
     }
 }

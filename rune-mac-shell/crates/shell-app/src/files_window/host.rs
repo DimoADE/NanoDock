@@ -43,7 +43,7 @@ fn on_files_window_geometry(state: &mut NanoFilesState, geom: WindowGeometry, tx
     if let Some(arc) = tx.window_key().and_then(instances::find)
         && let Ok(mut ctrl) = arc.lock()
     {
-        ctrl.on_window_geometry(w_dip, h_dip);
+        ctrl.on_window_geometry(w_dip, h_dip, scale);
     }
     false
 }
@@ -494,8 +494,11 @@ impl FilesWindowController {
         }
     }
 
-    pub(super) fn on_window_geometry(&mut self, width_dip: f32, height_dip: f32) {
+    pub(super) fn on_window_geometry(&mut self, width_dip: f32, height_dip: f32, scale: f32) {
         self.window_size_dip = (width_dip.max(1.0), height_dip.max(1.0));
+        if scale.is_finite() && scale > 0.0 {
+            self.window_scale = scale;
+        }
     }
 
     /// LIFO teardown invoked by Rune's `on_window_released` right before HWND/GPU destruction.

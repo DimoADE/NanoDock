@@ -532,6 +532,15 @@ pub enum Label {
     ShortcutToggleIsland,
     IslandShapeStyle, IslandShapeCapsule, IslandShapeEdgeNotch,
     IslandStyleFrosted, IslandColorScheme, IslandColorSystem, IslandColorLight, IslandColorDark,
+    IslandStyleCreamWarm, IslandStyleFloatingCloud,
+    IslandSectionPrivacyResident, IslandExcludeFromCapture, IslandOledPixelShift,
+    IslandShowResidentClock, IslandShowResidentLunar, IslandShowResidentWeather,
+    IslandSectionV2Modules, IslandEnableShelfClip, IslandEnableMail, IslandEnableDaily,
+    IslandEnableAi, IslandEnablePerformance, IslandEnableDevices,
+    IslandSectionModulePolicies, IslandMailOtpAutoHideSecs, IslandOtpHide30s, IslandOtpHide60s,
+    IslandOtpHide300s, IslandMailOtpOnlyNotify, IslandMailSyncToServer,
+    IslandDailyRemindBeforeMins, IslandRemind5m, IslandRemind15m, IslandRemind30m,
+    IslandImShowPreview, IslandWirelessLowBatteryThreshold,
 }
 
 #[path = "settings_translations.rs"]

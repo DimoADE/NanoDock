@@ -15,9 +15,8 @@ use shell_compositor::{
 use shell_win32::{
     GENIE_SETTLE_EPS_U, GenieCloakPath, GenieHandoffPlanner, GeniePhase, GenieRegistry,
     GenieSnapshotCache, GenieTarget, GenieWin32Command, LayeredRestoreToken, MinAnimateSuppressor,
-    WindowBgraSnapshot, genie_forward_curve, global_focus_intent_clock, is_live_window,
-    is_window_minimized, minimize_window, restore_minimized_window_atomic,
-    try_cloak_via_layered_alpha,
+    WindowBgraSnapshot, global_focus_intent_clock, is_live_window, is_window_minimized,
+    minimize_window, restore_minimized_window_atomic, try_cloak_via_layered_alpha,
 };
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 
@@ -26,16 +25,17 @@ use crate::os_services::live_window_capture::LiveWindowCapture;
 use super::capture_slot::{LiveCaptureSlot, ensure_path_b_wgc_probe};
 use super::client::to_genie_rect;
 use super::routing::{
-    MINIMIZE_SETTLE_POLL, MINIMIZE_SETTLE_TIMEOUT, RESTORE_REOPEN_TIMEOUT,
-    arm_delayed_pre_capture, focus_uncloaked_window, issue_minimize_group_non_blocking,
-    issue_restore_non_blocking, minimize_hwnd_group, poll_non_blocking_restore_settle,
-    restore_sync_with_focus_gate, restore_window_no_activate, run_unhide_handoff_gated,
-    wait_until_minimized,
+    MINIMIZE_SETTLE_POLL, MINIMIZE_SETTLE_TIMEOUT, PassiveMinimizeTickVerdict,
+    RESTORE_REOPEN_TIMEOUT, arm_delayed_pre_capture, evaluate_passive_minimize_tick,
+    focus_uncloaked_window, issue_minimize_group_non_blocking, issue_restore_non_blocking,
+    minimize_hwnd_group, poll_non_blocking_restore_settle, restore_sync_with_focus_gate,
+    restore_window_no_activate, should_force_minimize_for_session, wait_until_minimized,
 };
 use super::scheduler::{
     FinishFlushGate, Frame0Gate, POST_UNCLOAK_REQUIRED_DWM_FLUSHES, RestoreFocusDisposition,
     evaluate_restore_focus,
 };
+pub(super) use super::unhide_session::UnhideSessionController;
 
 /// Session controller state shared by every Win32 commit of one reversible Genie session.
 pub(super) struct GenieSessionControllerImpl {
@@ -73,6 +73,11 @@ pub(super) struct GenieSessionControllerImpl {
     /// Set once Frame 0 has been drawn, shown, and DWM-flushed (`on_after_frame0` ran).
     pub(super) after_frame0_done: Cell<bool>,
     pub(super) final_target: Cell<Option<GenieTarget>>,
+    /// `true` for user-initiated Dock/MenuBar commands; `false` for passive OS minimize hooks.
+    pub(super) is_explicit: Cell<bool>,
+    /// Tracks whether a passive minimize session ever observed `IsIconic(hwnd) == true`.
+    pub(super) saw_iconic_for_passive_minimize: Cell<bool>,
+    pub(super) session_started: Instant,
 }
 
 impl GenieSessionControllerImpl {
@@ -90,6 +95,7 @@ impl GenieSessionControllerImpl {
         target: GenieTarget,
         icon_rect: GenieRect,
         focus_gen: u64,
+        is_explicit: bool,
         now: Instant,
     ) -> Self {
         Self {
@@ -122,6 +128,9 @@ impl GenieSessionControllerImpl {
             pending_finish: Cell::new(false),
             after_frame0_done: Cell::new(false),
             final_target: Cell::new(None),
+            is_explicit: Cell::new(is_explicit),
+            saw_iconic_for_passive_minimize: Cell::new(is_iconic),
+            session_started: now,
         }
     }
 
@@ -212,6 +221,84 @@ impl GenieSessionControllerImpl {
         }
     }
 
+    fn is_explicit(&self) -> bool {
+        Cell::get(&self.is_explicit)
+    }
+
+    pub(super) fn promote_to_explicit(&self) {
+        self.is_explicit.set(true);
+    }
+
+    fn handle_minimize_primary_now(&mut self, leaving_hold: bool) {
+        self.hold_fsm.borrow_mut().take();
+        self.hold_started.set(None);
+        if leaving_hold {
+            self.capture_slot.borrow_mut().close_async();
+        }
+        if self.is_explicit() {
+            self.acquire_hold_min_anim();
+            let _ = minimize_window(self.hwnd);
+            self.planner.set_iconic(true);
+        } else if is_window_minimized(self.hwnd) {
+            self.saw_iconic_for_passive_minimize.set(true);
+            self.planner.set_iconic(true);
+        }
+    }
+
+    fn settle_minimized(&mut self, close_capture_and_uncloak: bool) {
+        if close_capture_and_uncloak {
+            self.capture_slot.borrow_mut().close_async();
+        }
+        if !self.is_explicit() {
+            let iconic = is_window_minimized(self.hwnd);
+            self.planner.set_iconic(iconic);
+            self.hold_min_anim.borrow_mut().take();
+            self.release_cloak();
+            self.pending_finish.set(true);
+            return;
+        }
+        self.acquire_hold_min_anim();
+        let iconic = issue_minimize_group_non_blocking(self.hwnd, &self.all_hwnds);
+        self.planner.set_iconic(iconic);
+        if iconic {
+            self.hold_min_anim.borrow_mut().take();
+            if close_capture_and_uncloak {
+                self.release_cloak();
+            }
+            self.pending_finish.set(true);
+        } else {
+            self.minimize_settle_deadline
+                .set(Some(Instant::now() + MINIMIZE_SETTLE_TIMEOUT));
+        }
+    }
+
+    fn check_passive_minimize_alive(&self, now: Instant) -> bool {
+        if self.is_explicit() {
+            return true;
+        }
+        match evaluate_passive_minimize_tick(
+            Cell::get(&self.saw_iconic_for_passive_minimize),
+            is_window_minimized(self.hwnd),
+            Cell::get(&self.after_frame0_done),
+            now.saturating_duration_since(self.session_started),
+        ) {
+            PassiveMinimizeTickVerdict::Continue { observed_iconic } => {
+                if observed_iconic {
+                    self.saw_iconic_for_passive_minimize.set(true);
+                }
+                true
+            }
+            PassiveMinimizeTickVerdict::AbortExternallyRestored => false,
+        }
+    }
+
+    fn abort_passive_minimize(&mut self, now: Instant) -> GenieSessionStep {
+        self.cleanup_handles();
+        self.release_cloak();
+        self.registry.settle(self.hwnd, now);
+        GenieSessionStep::Finish
+    }
+
     pub(super) fn current_icon_rect(&self) -> GenieRect {
         Cell::get(&self.icon_rect)
     }
@@ -273,14 +360,9 @@ impl GenieSessionControllerImpl {
                 }
                 GenieWin32Command::MinimizePrimaryNow
                 | GenieWin32Command::MinimizePrimaryLeavingHold => {
-                    self.hold_fsm.borrow_mut().take();
-                    self.hold_started.set(None);
-                    if command == GenieWin32Command::MinimizePrimaryLeavingHold {
-                        self.capture_slot.borrow_mut().close_async();
-                    }
-                    self.acquire_hold_min_anim();
-                    let _ = minimize_window(self.hwnd);
-                    self.planner.set_iconic(true);
+                    self.handle_minimize_primary_now(
+                        command == GenieWin32Command::MinimizePrimaryLeavingHold,
+                    );
                 }
                 GenieWin32Command::CommitRestore => {
                     // Path A at u <= 0.35: strictly non-blocking (< 0.1 ms). If focus_gen was
@@ -295,22 +377,7 @@ impl GenieSessionControllerImpl {
                     }
                     self.needs_first_visible_check.set(true);
                 }
-                GenieWin32Command::PathASettleMinimized => {
-                    self.acquire_hold_min_anim();
-                    self.capture_slot.borrow_mut().close_async();
-                    let iconic = issue_minimize_group_non_blocking(self.hwnd, &self.all_hwnds);
-                    self.planner.set_iconic(iconic);
-                    if iconic {
-                        self.hold_min_anim.borrow_mut().take();
-                        self.release_cloak();
-                        self.pending_finish.set(true);
-                    } else {
-                        // Poll non-blockingly across subsequent shared compositor frames so sibling
-                        // concurrent slots never stutter waiting on this HWND's UI thread.
-                        self.minimize_settle_deadline
-                            .set(Some(Instant::now() + MINIMIZE_SETTLE_TIMEOUT));
-                    }
-                }
+                GenieWin32Command::PathASettleMinimized => self.settle_minimized(true),
                 GenieWin32Command::PathASettleRestored => {
                     let mut restored = !is_window_minimized(self.hwnd);
                     if !restored {
@@ -329,18 +396,7 @@ impl GenieSessionControllerImpl {
                             .set(Some(Instant::now() + RESTORE_REOPEN_TIMEOUT));
                     }
                 }
-                GenieWin32Command::PathBSettleMinimized => {
-                    self.acquire_hold_min_anim();
-                    let iconic = issue_minimize_group_non_blocking(self.hwnd, &self.all_hwnds);
-                    self.planner.set_iconic(iconic);
-                    if iconic {
-                        self.hold_min_anim.borrow_mut().take();
-                        self.pending_finish.set(true);
-                    } else {
-                        self.minimize_settle_deadline
-                            .set(Some(Instant::now() + MINIMIZE_SETTLE_TIMEOUT));
-                    }
-                }
+                GenieWin32Command::PathBSettleMinimized => self.settle_minimized(false),
                 GenieWin32Command::PathBSettleRestored => {
                     self.registry.enter_hold(self.hwnd);
                     let mut fsm = HandoffHoldFsm::new(HandoffHoldConfig::default());
@@ -378,11 +434,19 @@ impl GenieSessionControllerImpl {
         self.restore_settle_deadline.set(None);
         self.restore_pending_path_a_uncloak.set(false);
         self.finish_flush_gate.borrow_mut().clear();
+        let settled_target = if target == GenieTarget::Minimized
+            && !self.is_explicit()
+            && !is_window_minimized(self.hwnd)
+        {
+            None
+        } else {
+            Some(target)
+        };
         if self
             .registry
             .settle_if_unchanged(self.hwnd, self.planner.generation(), now)
         {
-            self.final_target.set(Some(target));
+            self.final_target.set(settled_target);
             return GenieSessionStep::Finish;
         }
         let next = match self.registry.peek(self.hwnd) {
@@ -394,7 +458,7 @@ impl GenieSessionControllerImpl {
             _ => None,
         };
         let Some((generation, new_target)) = next else {
-            self.final_target.set(Some(target));
+            self.final_target.set(settled_target);
             return GenieSessionStep::Finish;
         };
         let iconic_now = is_window_minimized(self.hwnd) || !is_live_window(self.hwnd);
@@ -571,7 +635,10 @@ impl GenieSessionControllerImpl {
         match phase {
             GeniePhase::Idle => GenieSessionStep::Finish,
             GeniePhase::HandoffHold { .. } => self.hold_tick(dev, frame),
-            GeniePhase::Animating { .. } => {
+            GeniePhase::Animating { target, .. } => {
+                if target == GenieTarget::Minimized && !self.check_passive_minimize_alive(now) {
+                    return self.abort_passive_minimize(now);
+                }
                 let dt = now
                     .saturating_duration_since(self.last_tick.replace(now))
                     .as_secs_f32();
@@ -632,7 +699,13 @@ impl GenieSessionControllerImpl {
         {
             let _guard = MinAnimateSuppressor::acquire();
             match target {
-                Some(GenieTarget::Minimized) if !iconic => {
+                Some(GenieTarget::Minimized)
+                    if !iconic
+                        && should_force_minimize_for_session(
+                            GenieTarget::Minimized,
+                            self.is_explicit(),
+                        ) =>
+                {
                     minimize_hwnd_group(self.hwnd, &self.all_hwnds);
                     wait_until_minimized(
                         self.hwnd,
@@ -658,180 +731,6 @@ impl GenieSessionControllerImpl {
             focus_uncloaked_window(self.hwnd);
         }
         self.registry.settle(self.hwnd, Instant::now());
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Concurrent UnhideAndFocus Session Controller
-// ---------------------------------------------------------------------------
-
-/// Non-blocking concurrent controller for `UnhideAndFocus`: animates the sheet out of the Dock
-/// (`u: 1.0 -> 0.0`) using Apple's asymmetric restore Bezier, then executes a focus-generation-
-/// gated unhide handoff underneath a Path-B `HandoffHoldFsm` cover while other slots keep running.
-pub(super) struct UnhideSessionController {
-    pub(super) focus_hwnd: isize,
-    pub(super) unhide_hwnds: Vec<isize>,
-    pub(super) z_order_back_to_front: Vec<isize>,
-    pub(super) icon_rect: GenieRect,
-    pub(super) duration_s: f32,
-    pub(super) elapsed_s: f32,
-    pub(super) last_tick: Instant,
-    pub(super) focus_gen: u64,
-    pub(super) handoff_ran: bool,
-    pub(super) hold_fsm: Option<HandoffHoldFsm>,
-    pub(super) hold_started: Option<Instant>,
-    pub(super) hold_min_anim: Option<MinAnimateSuppressor>,
-    pub(super) capture_slot: RefCell<LiveCaptureSlot>,
-    pub(super) pre_restore_frame_seq: AtomicU64,
-}
-
-impl UnhideSessionController {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        focus_hwnd: isize,
-        unhide_hwnds: Vec<isize>,
-        z_order_back_to_front: Vec<isize>,
-        icon_rect: GenieRect,
-        duration_ms: u32,
-        focus_gen: u64,
-        now: Instant,
-    ) -> Self {
-        Self {
-            focus_hwnd,
-            unhide_hwnds,
-            z_order_back_to_front,
-            icon_rect,
-            duration_s: (f32::from(duration_ms.max(80) as u16) / 1000.0).max(0.08),
-            elapsed_s: 0.0,
-            last_tick: now,
-            focus_gen,
-            handoff_ran: false,
-            hold_fsm: None,
-            hold_started: None,
-            hold_min_anim: None,
-            capture_slot: RefCell::new(LiveCaptureSlot::default()),
-            pre_restore_frame_seq: AtomicU64::new(0),
-        }
-    }
-
-    pub(super) fn poll_live_frame(
-        &mut self,
-        dev: &ID3D11Device,
-        ctx: &ID3D11DeviceContext,
-    ) -> Option<LiveTextureUpdate> {
-        self.hold_fsm.as_ref()?;
-        ensure_path_b_wgc_probe(&self.capture_slot, self.focus_hwnd, dev);
-        self.capture_slot.borrow_mut().poll_live_update_for_handoff(
-            self.focus_hwnd,
-            self.pre_restore_frame_seq.load(Ordering::Acquire),
-            dev,
-            ctx,
-        )
-    }
-
-    pub(super) fn tick(
-        &mut self,
-        dev: &ID3D11Device,
-        frame: GenieSessionFrame,
-    ) -> GenieSessionStep {
-        let now = frame.now;
-        let dt = now
-            .saturating_duration_since(std::mem::replace(&mut self.last_tick, now))
-            .as_secs_f32()
-            .clamp(0.0, 0.1);
-
-        if let Some(fsm) = self.hold_fsm.as_mut() {
-            let hold_started = self.hold_started.unwrap_or(now);
-            let wgc_new_frame = self.capture_slot.borrow_mut().take_handoff_ready();
-            let elapsed_ms = now
-                .saturating_duration_since(hold_started)
-                .as_millis()
-                .min(u128::from(u32::MAX)) as u32;
-            let (step, complete) = match fsm.phase() {
-                HandoffPhase::Holding => {
-                    fsm.on_hold_tick(wgc_new_frame, frame.dwm_flushed, elapsed_ms);
-                    (GenieSessionStep::Hold { opacity: fsm.opacity() }, false)
-                }
-                HandoffPhase::Dissolving => {
-                    let (alpha, next) = fsm.advance_dissolve_frame();
-                    (
-                        GenieSessionStep::Hold { opacity: alpha },
-                        next == HandoffPhase::Complete,
-                    )
-                }
-                HandoffPhase::Animating | HandoffPhase::Complete => {
-                    (GenieSessionStep::Hold { opacity: fsm.opacity() }, true)
-                }
-            };
-            if complete {
-                self.cleanup_handles();
-                return GenieSessionStep::Finish;
-            }
-            return step;
-        }
-
-        self.elapsed_s = (self.elapsed_s + dt).min(self.duration_s);
-        let frac = (self.elapsed_s / self.duration_s).clamp(0.0, 1.0);
-        if frac >= 1.0 - 1.0e-5 {
-            self.trigger_handoff(dev, now);
-            return GenieSessionStep::Hold { opacity: 1.0 };
-        }
-        let (eased, _) = genie_forward_curve(GenieTarget::Restored, frac);
-        let u = (1.0 - eased).clamp(0.0, 1.0);
-        GenieSessionStep::Render { u, opacity: 1.0 }
-    }
-
-    fn trigger_handoff(&mut self, dev: &ID3D11Device, now: Instant) {
-        self.handoff_ran = true;
-        if self.hold_min_anim.is_none() {
-            self.hold_min_anim = Some(MinAnimateSuppressor::acquire());
-        }
-        self.pre_restore_frame_seq.store(
-            self.capture_slot
-                .borrow()
-                .capture
-                .as_ref()
-                .map_or(0, LiveWindowCapture::frame_seq),
-            Ordering::Release,
-        );
-        run_unhide_handoff_gated(
-            self.focus_hwnd,
-            &self.unhide_hwnds,
-            &self.z_order_back_to_front,
-            self.focus_gen,
-        );
-        ensure_path_b_wgc_probe(&self.capture_slot, self.focus_hwnd, dev);
-        let mut fsm = HandoffHoldFsm::new(HandoffHoldConfig::default());
-        fsm.begin_hold();
-        self.hold_fsm = Some(fsm);
-        self.hold_started = Some(now);
-    }
-
-    pub(super) fn cleanup_handles(&mut self) {
-        self.capture_slot.borrow_mut().close_async();
-        self.hold_min_anim.take();
-        self.hold_fsm.take();
-        self.hold_started = None;
-    }
-
-    pub(super) fn emergency_cleanup(&mut self) {
-        self.capture_slot.borrow_mut().close();
-        if !self.handoff_ran {
-            let _guard = self
-                .hold_min_anim
-                .take()
-                .unwrap_or_else(MinAnimateSuppressor::acquire);
-            run_unhide_handoff_gated(
-                self.focus_hwnd,
-                &self.unhide_hwnds,
-                &self.z_order_back_to_front,
-                self.focus_gen,
-            );
-            self.handoff_ran = true;
-        }
-        self.hold_min_anim.take();
-        self.hold_fsm.take();
-        self.hold_started = None;
     }
 }
 

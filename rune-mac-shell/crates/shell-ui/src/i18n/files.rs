@@ -135,6 +135,7 @@ define_files_strings! {
     ctx_move_to_trash => ("移入回收站", "丟到垃圾桶", "掉入垃圾桶", "Move to Trash"),
     ctx_delete_permanently => ("直接删除", "直接刪除", "直接刪除", "Delete Immediately"),
     ctx_system_extensions => ("更多系统选项", "更多系統選項", "更多系統選項", "More System Options"),
+    ctx_show_native_menu => ("显示更多选项 (Windows)…", "顯示更多選項 (Windows)…", "顯示更多選項 (Windows)…", "Show More Options (Windows)…"),
     // Dialogs
     dlg_cancel => ("取消", "取消", "取消", "Cancel"),
     dlg_confirm => ("确定", "確定", "確定", "Confirm"),

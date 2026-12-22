@@ -28,7 +28,6 @@ pub const ISLAND_ICONS: &[(&str, &Icon)] = &[
     ("CPU Perf", &MacIcon::CPU_PERF),
     ("Headphones BT", &MacIcon::HEADPHONES_BT),
     ("Message Dot", &MacIcon::MESSAGE_DOT),
-    ("Shield Privacy", &MacIcon::SHIELD_PRIVACY),
     ("Copy Doc", &MacIcon::COPY_DOC),
     ("Camera Lens", &MacIcon::CAMERA_LENS),
     ("Mic Capsule", &MacIcon::MIC_CAPSULE),

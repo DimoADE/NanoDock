@@ -2,7 +2,14 @@
 //! contraction, fullscreen/screenshot yield policy, monitor disconnect clamping, HUD deduplication,
 //! and headless `--snap` scenes.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use shell_compositor::{BackdropStyle, RectPx};
+use shell_island_core::{
+    DailyAction, IslandAction, IslandResidentKind, LiveActivityEntry, LiveActivityKind,
+    SenseAction, ShelfAction, ShelfSubTab,
+};
 use shell_ui::UiLocale;
 use shell_ui::island::{
     IslandPhase, IslandStyleMode, NanoIslandState, nano_island_view,
@@ -15,8 +22,8 @@ use crate::cli::ShellCliArgs;
 use crate::startup::resolve_launch_config;
 
 use super::config::{
-    is_quns_fullscreen_or_presentation, island_backdrop_style, should_enable_island_backdrop,
-    should_suppress_island_for_ecology,
+    apply_compact_oled_shift_px, is_quns_fullscreen_or_presentation, island_backdrop_style,
+    prefs_to_v2_config, should_enable_island_backdrop, should_suppress_island_for_ecology,
 };
 use super::controller::NanoIslandController;
 use super::data_bridge::{
@@ -24,9 +31,13 @@ use super::data_bridge::{
     should_suppress_legacy_volume_hud,
 };
 use super::detached_pool::clamp_detached_slots_for_topology;
+use super::ecosystem_bridge::is_protected_dev_port_pid;
+use super::live_activity::LiveActivityBus;
+use super::module_hub::IslandModuleHub;
 use super::scenes::{
     ISLAND_BRIDGE_SCENE_SIZE_DIP, ISLAND_COMPACT_SCENE_SIZE_DIP, ISLAND_EXPANDED_SCENE_SIZE_DIP,
-    ISLAND_SCENES, ISLAND_VERTICAL_SCENE_SIZE_DIP, resolve_headless_island_size_dip,
+    ISLAND_SCENES, ISLAND_V2_EXPANDED_SCENE_SIZE_DIP, ISLAND_VERTICAL_SCENE_SIZE_DIP,
+    resolve_headless_island_size_dip,
 };
 
 fn build_test_runtime() -> std::sync::Arc<crate::state::ShellRuntime> {
@@ -89,8 +100,12 @@ fn backdrop_enabled_for_liquid_and_frosted_glass_without_reduce_transparency() {
     assert!(!should_enable_island_backdrop(IslandStyleMode::LiquidGlass, true));
     assert!(should_enable_island_backdrop(IslandStyleMode::Frosted, false));
     assert!(!should_enable_island_backdrop(IslandStyleMode::Frosted, true));
+    assert!(should_enable_island_backdrop(IslandStyleMode::FloatingCloud, false));
+    assert!(!should_enable_island_backdrop(IslandStyleMode::FloatingCloud, true));
     assert!(!should_enable_island_backdrop(IslandStyleMode::Classic, false));
     assert!(!should_enable_island_backdrop(IslandStyleMode::Classic, true));
+    assert!(!should_enable_island_backdrop(IslandStyleMode::CreamWarm, false));
+    assert!(!should_enable_island_backdrop(IslandStyleMode::CreamWarm, true));
     assert_eq!(
         island_backdrop_style(30, IslandStyleMode::LiquidGlass),
         BackdropStyle::dock_liquid_glass(30)
@@ -100,7 +115,15 @@ fn backdrop_enabled_for_liquid_and_frosted_glass_without_reduce_transparency() {
         BackdropStyle::regular_glass()
     );
     assert_eq!(
+        island_backdrop_style(30, IslandStyleMode::FloatingCloud),
+        BackdropStyle::regular_glass()
+    );
+    assert_eq!(
         island_backdrop_style(30, IslandStyleMode::Classic),
+        BackdropStyle::clear_glass()
+    );
+    assert_eq!(
+        island_backdrop_style(30, IslandStyleMode::CreamWarm),
         BackdropStyle::clear_glass()
     );
 }
@@ -212,8 +235,8 @@ fn detached_slots_clamp_cleanly_when_secondary_monitor_disconnects() {
 }
 
 #[test]
-fn all_twenty_seven_headless_island_scenes_build_and_resolve_sizes() {
-    assert_eq!(ISLAND_SCENES.len(), 27);
+fn all_thirty_headless_island_scenes_build_and_resolve_sizes() {
+    assert_eq!(ISLAND_SCENES.len(), 33);
     for &(name, apply) in ISLAND_SCENES {
         let mut st = NanoIslandState::default();
         apply(&mut st);
@@ -230,7 +253,10 @@ fn all_twenty_seven_headless_island_scenes_build_and_resolve_sizes() {
         ]);
         let cfg = resolve_launch_config(&cli);
         let sz = resolve_headless_island_size_dip(true, &cfg);
-        if name.starts_with("expanded-")
+        if name.starts_with("v2-expanded-") {
+            assert_eq!(sz, ISLAND_V2_EXPANDED_SCENE_SIZE_DIP);
+            assert_eq!(st.phase, IslandPhase::Expanded);
+        } else if name.starts_with("expanded-")
             || (name.starts_with("notch-") && !name.starts_with("notch-compact-"))
         {
             assert_eq!(sz, ISLAND_EXPANDED_SCENE_SIZE_DIP);
@@ -257,6 +283,12 @@ fn all_twenty_seven_headless_island_scenes_build_and_resolve_sizes() {
         if name.contains("-frosted-") {
             assert_eq!(st.config.style_mode, IslandStyleMode::Frosted);
         }
+        if name.ends_with("-cream") {
+            assert_eq!(st.config.style_mode, IslandStyleMode::CreamWarm);
+        }
+        if name.ends_with("-cloud") {
+            assert_eq!(st.config.style_mode, IslandStyleMode::FloatingCloud);
+        }
         if name.ends_with("-reduce-transparency") {
             assert!(st.reduce_transparency);
         }
@@ -277,4 +309,166 @@ fn all_twenty_seven_headless_island_scenes_build_and_resolve_sizes() {
     let act = media_snapshot_to_island_activity(&snap, "Lyric").expect("active media");
     assert!(act.playing);
     assert_eq!(act.lyric_line, "Lyric");
+}
+
+#[test]
+fn prefs_to_v2_config_maps_switches_orders_and_oled_shift() {
+    let prefs = NanoIslandPreferences {
+        enable_shelf_clip: true,
+        enable_mail: false,
+        enable_daily: true,
+        enable_ai: false,
+        enable_performance: true,
+        enable_devices: false,
+        oled_pixel_shift: true,
+        exclude_from_capture: true,
+        show_resident_clock: true,
+        show_resident_lunar: true,
+        show_resident_weather: false,
+        page_order: vec!["__daily__".to_owned(), "__shelf_clip__".to_owned()],
+        resident_order: vec!["clock".to_owned(), "invalid_key".to_owned(), "live_activity".to_owned()],
+        ..NanoIslandPreferences::default()
+    };
+    let v2 = prefs_to_v2_config(&prefs);
+    assert!(v2.enable_shelf_clip && !v2.enable_mail && v2.enable_daily && !v2.enable_ai);
+    assert!(v2.enable_performance && !v2.enable_devices);
+    assert!(v2.oled_pixel_shift && v2.exclude_from_capture);
+    assert!(v2.show_resident_clock && v2.show_resident_lunar && !v2.show_resident_weather);
+    assert_eq!(v2.page_order, vec!["__daily__", "__shelf_clip__"]);
+    assert_eq!(
+        v2.resident_order,
+        vec![IslandResidentKind::Clock, IslandResidentKind::LiveActivity]
+    );
+
+    let mon = RectPx::new(0, 0, 1920, 1080);
+    let base = RectPx::new(840, 10, 1080, 44);
+    let (unchanged, zero_dip) = apply_compact_oled_shift_px(base, mon, 1.0, true, false);
+    assert_eq!(unchanged, base);
+    assert_eq!(zero_dip, (0.0, 0.0));
+    let (shifted, _) = apply_compact_oled_shift_px(base, mon, 1.0, true, true);
+    assert!(shifted.left >= mon.left && shifted.right <= mon.right);
+    assert!(shifted.top >= mon.top && shifted.bottom <= mon.bottom);
+}
+
+#[test]
+fn live_activity_bus_upsert_clamp_cancel_and_finish() {
+    let bus = LiveActivityBus::new();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_cb = Arc::clone(&cancelled);
+    bus.register_cancel_handler("pack-1", move || {
+        cancelled_cb.store(true, Ordering::SeqCst);
+    });
+    bus.upsert_activity(LiveActivityEntry {
+        task_id: "pack-1".to_owned(),
+        kind: LiveActivityKind::Archive,
+        title: "release.zip".to_owned(),
+        detail: "打包中".to_owned(),
+        progress_01: 1.5,
+        cancellable: true,
+    });
+    let snap = bus.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].progress_01, 1.0);
+    assert!(bus.revision() >= 1);
+
+    assert!(bus.cancel_activity("pack-1"));
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(bus.snapshot().is_empty());
+
+    bus.upsert_activity(LiveActivityEntry {
+        task_id: "copy-2".to_owned(),
+        kind: LiveActivityKind::FileCopy,
+        title: "assets".to_owned(),
+        detail: "复制中".to_owned(),
+        progress_01: f32::NAN,
+        cancellable: false,
+    });
+    assert_eq!(bus.snapshot()[0].progress_01, 0.0);
+    assert!(bus.finish_activity("copy-2"));
+    assert!(bus.snapshot().is_empty());
+}
+
+#[test]
+fn module_hub_lazy_lifecycle_ics_bridge_and_protected_pid_guard() {
+    let hub = Arc::new(IslandModuleHub::new(true));
+    assert_eq!(hub.service_running_flags(), [false, false, false, false, false]);
+
+    let mut prefs = NanoIslandPreferences {
+        enabled: true,
+        enable_shelf_clip: true,
+        enable_mail: false,
+        enable_daily: true,
+        enable_ai: false,
+        enable_performance: false,
+        enable_devices: false,
+        ..NanoIslandPreferences::default()
+    };
+    hub.sync_preferences(&prefs);
+    assert_eq!(hub.service_running_flags(), [true, false, true, false, false]);
+
+    assert_eq!(
+        hub.add_dropped_files(vec!["C:\\Temp\\demo.txt".to_owned()]),
+        1
+    );
+    assert!(hub.dispatch_action(IslandAction::Shelf(ShelfAction::SwitchTab(
+        ShelfSubTab::Clipboard
+    ))));
+    assert!(hub.dispatch_action(IslandAction::Daily(DailyAction::LogWater(250))));
+
+    // Feed a raw RFC822 message with an embedded `.ics` invite and verify auto-bridge to Daily.
+    let raw_mail = concat!(
+        "From: alice@example.com\r\n",
+        "Subject: Weekly Sync Invite\r\n",
+        "Content-Type: text/calendar; charset=utf-8\r\n",
+        "\r\n",
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:bridge-test-evt-1@example.com\r\n",
+        "SUMMARY:NanoIsland Architecture Sync\r\n",
+        "DTSTART:20261222T080000Z\r\n",
+        "DTEND:20261222T090000Z\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+    let _ = hub
+        .mail_service()
+        .ingest_raw_message("acc1", "Work", 1, true, raw_mail.as_bytes());
+    hub.drain_mail_side_effects();
+    let _ = hub.dispatch_action(IslandAction::Daily(DailyAction::SelectDate {
+        year: 2026,
+        month: 12,
+        day: 22,
+    }));
+    let snap = hub.snapshot();
+    assert_eq!(snap.shelf.files.len(), 1);
+    assert_eq!(snap.shelf.active_tab, ShelfSubTab::Clipboard);
+    assert_eq!(snap.daily.health.water_drank_ml, 250);
+    assert!(
+        snap.daily
+            .day_events
+            .iter()
+            .any(|ev| ev.title.contains("NanoIsland Architecture Sync"))
+    );
+
+    // Protected PID guard blocks self PID and PID 0/4.
+    assert!(is_protected_dev_port_pid(0));
+    assert!(is_protected_dev_port_pid(4));
+    assert!(is_protected_dev_port_pid(std::process::id()));
+    assert!(hub.dispatch_action(IslandAction::Sense(SenseAction::ReleaseDevPort {
+        pid: std::process::id(),
+        port: 8080,
+    })));
+    assert!(
+        hub.snapshot()
+            .active_alert
+            .as_ref()
+            .is_some_and(|a| a.title.contains("已拦截"))
+    );
+
+    // Turning master switch off stops every service (zero background threads).
+    prefs.enabled = false;
+    hub.sync_preferences(&prefs);
+    assert_eq!(hub.service_running_flags(), [false, false, false, false, false]);
+    hub.shutdown();
 }

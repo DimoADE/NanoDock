@@ -10,24 +10,22 @@ use shell_ui::{
     StageManagerConfig, StageWindowRecord,
 };
 use shell_win32::read_apps_use_light_theme;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsZoomed, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SetWindowPos,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
 };
 
 use super::bus::{BusEvent, rect_phys_to_dip};
 use super::cloak::{
     FlightHandoffPolicy, cloak_window_zero_flicker, pre_warm_incoming_iconic_window,
     reveal_incoming_group_atomically, self_heal_cloaked_window_before_remove,
-    should_apply_landing_workarea_clamp, should_promote_background_show,
+    should_promote_background_show,
 };
 use super::drag_freeze::{
     handle_move_size_end, handle_move_size_start, should_defer_cloak_purge_during_drag,
 };
-use super::flight_ctrl::FlightTickOutput;
 use super::filter::{
     SingleProbe, is_hwnd_fullscreen_game_or_exclusive, probe_single_window,
     query_extended_or_window_rect, query_reliable_desktop_rect_px,
@@ -49,7 +47,7 @@ use super::service_sidebar_input::{
     handle_sidebar_drag_start,
 };
 use super::sidebar_fan::sync_spring_preset_and_pulse;
-use super::topology::{clamp_window_rect_to_monitor_work_area, is_minimized_or_sentinel_rect};
+use super::topology::is_minimized_or_sentinel_rect;
 
 pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
     let now_ms = now_epoch_ms();
@@ -164,30 +162,14 @@ pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
                 let _ = st.wgc.upload_external_bgra(&st.gpu, hwnd, &bgra, width, height);
             }
         }
-        BusEvent::WinMinimizeStart(hwnd) => {
-            if st.cloaks.contains(hwnd) {
-                st.wgc.freeze_thumbnail(hwnd);
-                return;
-            }
-            if !unsafe { IsIconic(HWND(hwnd as *mut c_void)).as_bool() } {
-                let rc = query_extended_or_window_rect(HWND(hwnd as *mut c_void));
-                if rc.left > -16_000 && rc.top > -16_000 && rc.right > rc.left && rc.bottom > rc.top {
-                    st.saved_desk_rect_px.insert(hwnd, (rc.left, rc.top, rc.right, rc.bottom));
-                }
-                let _ = st.wgc.capture_fresh_before_cloak(&st.gpu, hwnd);
-            }
-            st.wgc.freeze_thumbnail(hwnd);
-            let eff = st.engine.on_minimize_started(hwnd, now_ms);
-            apply_effects(st, eff);
-            if st.cloaks.contains(hwnd) && st.engine.is_hwnd_in_active_stage(hwnd) {
-                reveal_incoming_group_atomically(&[hwnd], Some(hwnd), &mut st.cloaks, st.wal.as_ref());
-                st.wgc.unfreeze_thumbnail(hwnd);
-            }
-            st.mark_all_monitors_dirty();
-        }
+        BusEvent::WinMinimizeStart(hwnd) => handle_win_minimize_start(st, hwnd, now_ms),
         BusEvent::WinMoveSizeStart(hwnd) => handle_move_size_start(st, hwnd),
         BusEvent::WinMoveSizeEnd(hwnd) => handle_move_size_end(st, hwnd),
-        BusEvent::ThemeOrMotionChanged => st.mark_all_monitors_dirty(),
+        BusEvent::ThemeOrMotionChanged => {
+            let reduce_motion = st.effective_reduce_motion();
+            st.min_animate.sync(st.engine.config.enabled, reduce_motion);
+            st.mark_all_monitors_dirty();
+        }
         BusEvent::OverlayYieldChanged {
             screenshot_yielded,
             non_topmost_target_hwnd,
@@ -200,6 +182,28 @@ pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
         ),
         other => handle_interaction_bus_event(st, other, now_ms),
     }
+}
+
+fn handle_win_minimize_start(st: &mut OrchestratorState, hwnd: isize, now_ms: u64) {
+    if st.cloaks.contains(hwnd) {
+        st.wgc.freeze_thumbnail(hwnd);
+        return;
+    }
+    if !unsafe { IsIconic(HWND(hwnd as *mut c_void)).as_bool() } {
+        let rc = query_extended_or_window_rect(HWND(hwnd as *mut c_void));
+        if rc.left > -16_000 && rc.top > -16_000 && rc.right > rc.left && rc.bottom > rc.top {
+            st.saved_desk_rect_px.insert(hwnd, (rc.left, rc.top, rc.right, rc.bottom));
+        }
+        let _ = st.wgc.capture_fresh_before_cloak(&st.gpu, hwnd);
+    }
+    st.wgc.freeze_thumbnail(hwnd);
+    let eff = st.engine.on_minimize_started(hwnd, now_ms);
+    apply_effects(st, eff);
+    if st.cloaks.contains(hwnd) && st.engine.is_hwnd_in_active_stage(hwnd) {
+        reveal_incoming_group_atomically(&[hwnd], Some(hwnd), &mut st.cloaks, st.wal.as_ref());
+        st.wgc.unfreeze_thumbnail(hwnd);
+    }
+    st.mark_all_monitors_dirty();
 }
 
 fn handle_interaction_bus_event(st: &mut OrchestratorState, ev: BusEvent, now_ms: u64) {
@@ -570,6 +574,8 @@ fn apply_config_change(st: &mut OrchestratorState, new_cfg: StageManagerConfig, 
     }
 
     if !was_enabled && new_cfg.enabled {
+        let reduce_motion = st.effective_reduce_motion();
+        st.min_animate.sync(true, reduce_motion);
         sync_all_windows_initial(st);
         let eff = st.engine.enable_all();
         apply_effects(st, eff);
@@ -583,11 +589,14 @@ fn apply_config_change(st: &mut OrchestratorState, new_cfg: StageManagerConfig, 
         st.bus.set_wgc_drag_paused(false);
         let eff = st.engine.disable_all();
         apply_effects(st, eff);
+        st.min_animate.release();
         if st.overlays.hide_all(&st.gpu) {
             st.gpu.commit_dcomp();
         }
         st.wgc.close_all();
     } else {
+        let reduce_motion = st.effective_reduce_motion();
+        st.min_animate.sync(st.engine.config.enabled, reduce_motion);
         apply_effects(st, live_eff);
     }
     st.mark_all_monitors_dirty();
@@ -887,114 +896,29 @@ pub(super) fn process_wake_collapse_deadlines(st: &mut OrchestratorState, now: I
     }
 }
 
-pub(super) fn process_flight_arrivals(
-    st: &mut OrchestratorState,
-    tick_out: FlightTickOutput,
-) {
-    let FlightTickOutput {
-        arrived_in_by_mon,
-        arrived_out,
-        monitors_with_arrived_out,
-    } = tick_out;
-    let now_ms = now_epoch_ms();
-    for (mon, in_hwnds) in arrived_in_by_mon {
-        // Defensive guard against mid-flight interruption: only reveal arrived windows that still
-        // belong to `ws.active_stage` (any superseded window stays cloaked cleanly).
-        let still_active_in: Vec<isize> = st
-            .engine
-            .workspaces
-            .get(&mon)
-            .and_then(|ws| ws.active_stage.and_then(|aid| ws.groups.get(&aid)))
-            .map(|g| {
-                in_hwnds
-                    .into_iter()
-                    .filter(|&h| g.contains_hwnd(h))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !still_active_in.is_empty() {
-            let (ordered_hwnds, focus) =
-                super::flight_ctrl::resolve_landing_zorder_and_focus(&st.engine, &mon, &still_active_in);
-            let min_fallback_set: HashSet<isize> = ordered_hwnds
-                .iter()
-                .copied()
-                .filter(|&h| st.cloaks.is_minimized_fallback(h))
-                .collect();
-            st.engine.on_flight_landing(&mon, &ordered_hwnds, now_ms);
-            reveal_incoming_group_atomically(
-                &ordered_hwnds,
-                focus,
-                &mut st.cloaks,
-                st.wal.as_ref(),
-            );
-            if let Some(topo) = st.topo.iter().find(|t| t.device == mon).cloned() {
-                for &h in &ordered_hwnds {
-                    if let Some(rec) = st.engine.windows.get_mut(&h) {
-                        let hwnd = HWND(h as *mut c_void);
-                        let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
-                        let is_zoomed = unsafe { IsZoomed(hwnd).as_bool() };
-                        let mut rc = RECT::default();
-                        if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
-                            let cur_px = (rc.left, rc.top, rc.right, rc.bottom);
-                            if should_apply_landing_workarea_clamp(
-                                min_fallback_set.contains(&h),
-                                is_iconic,
-                                is_zoomed,
-                                cur_px,
-                            ) && let Some(fix_px) = clamp_window_rect_to_monitor_work_area(
-                                cur_px,
-                                st.saved_desk_rect_px.get(&h).copied(),
-                                topo.work_rect_phys,
-                            ) {
-                                unsafe {
-                                    let _ = SetWindowPos(
-                                        hwnd,
-                                        None,
-                                        fix_px.0,
-                                        fix_px.1,
-                                        (fix_px.2 - fix_px.0).max(120),
-                                        (fix_px.3 - fix_px.1).max(80),
-                                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                                    );
-                                }
-                                st.saved_desk_rect_px.insert(h, fix_px);
-                                rec.desktop_rect_dip = rect_phys_to_dip(
-                                    fix_px.0,
-                                    fix_px.1,
-                                    fix_px.2,
-                                    fix_px.3,
-                                    rec.dpi_scale,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            for &h in &ordered_hwnds {
-                st.wgc.unfreeze_thumbnail(h);
-            }
-            st.mark_monitor_dirty(&mon);
-        }
+/// Cleanly restores all cloaked windows, releases persistent `MinAnimate` suppression, and tears
+/// down overlays/WGC streams when the `T4` orchestrator thread exits.
+pub(super) fn teardown_orchestrator(st: &mut OrchestratorState) {
+    st.drag_visuals.external = None;
+    st.last_drag_sample_at = None;
+    st.wgc_resume_after = None;
+    st.pending_post_drag_wgc_hwnd = None;
+    st.post_drag_cloak_grace.clear();
+    st.pending_cloak_after_frame0.clear();
+    shell_compositor::set_shell_overlay_topmost_drag_paused(false);
+    st.bus.set_stage_enabled(false);
+    st.bus.set_wgc_drag_paused(false);
+    st.bus.set_screenshot_yielded(false);
+    let eff = st.engine.disable_all();
+    apply_effects(st, eff);
+    let lingering = st.cloaks.cloaked_hwnds();
+    if !lingering.is_empty() {
+        reveal_incoming_group_atomically(&lingering, None, &mut st.cloaks, st.wal.as_ref());
     }
-    for h in arrived_out {
-        if !st.engine.is_hwnd_in_active_stage(h) {
-            let _ = cloak_and_freeze_if_minimized(st, h);
-        }
-        if let Some(mon) = st.engine.windows.get(&h).map(|r| r.monitor_device.clone()) {
-            st.mark_monitor_dirty(&mon);
-        }
+    st.min_animate.release();
+    st.proc_watch.clear_all();
+    if st.overlays.hide_all(&st.gpu) {
+        st.gpu.commit_dcomp();
     }
-    for mon in monitors_with_arrived_out {
-        st.mark_monitor_dirty(&mon);
-    }
-    let active_mons: Vec<String> = st.engine.workspaces.keys().cloned().collect();
-    for mon in active_mons {
-        if let Some(ws) = st.engine.workspaces.get_mut(&mon)
-            && ws.transition_in_progress
-            && !st.flights.is_animating_monitor(&mon)
-        {
-            ws.transition_in_progress = false;
-            ws.transition_started_ms = 0;
-        }
-    }
+    st.wgc.close_all();
 }

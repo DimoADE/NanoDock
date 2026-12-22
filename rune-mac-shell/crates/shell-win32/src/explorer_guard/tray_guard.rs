@@ -11,9 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, FindWindowExW, FindWindowW,
     GA_ROOT, GetAncestor, GetMessageW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
     KillTimer, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_HIDE,
-    SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT, WM_TIMER,
+    SetTimer, ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_QUIT, WM_TIMER,
 };
 use windows::core::{PCWSTR, w};
 
@@ -28,6 +27,7 @@ pub use super::tray_discovery::{find_explorer_primary_tray_hwnd, shell_owner_pid
 pub(super) use super::tray_discovery::{
     is_explorer_exe_hwnd, is_tray_window_class, is_valid_explorer_tray_hwnd,
 };
+use super::tray_hide_ops::{hide_tray_window_async, log_rehide_outcome_throttled};
 use super::workarea::{
     HID_SHELL_WINDOWS, backup_and_enable_native_taskbar_autohide,
     ensure_native_taskbar_autohide_if_lost, register_hidden_hwnd, restore_original_tray_state,
@@ -44,7 +44,6 @@ pub(super) static TRAY_GUARD_LOCATION_PID: AtomicU32 = AtomicU32::new(0);
 static FOLLOWUP_TIMER_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(super) static TRAY_WIN_EVENT_PROMOTE_CALLS: AtomicUsize = AtomicUsize::new(0);
-static LAST_REHIDE_WARN_SECS: AtomicU64 = AtomicU64::new(0);
 pub(super) static AUTOHIDE_SETTLED_FAST: AtomicBool = AtomicBool::new(true);
 /// Depth of an active "native tray borrow": while `> 0` the keep-hidden guard must NOT re-hide
 /// Explorer's taskbar, because the borrower deliberately shows it (transparently, alpha `0`) for
@@ -94,7 +93,10 @@ pub(crate) fn hide_native_trays_now() {
         if unsafe { IsWindow(Some(hwnd)).as_bool() } {
             cloak_tray_window(hwnd);
             if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                let outcome = hide_tray_window_async(hwnd);
+                if outcome.still_visible {
+                    log_rehide_outcome_throttled("borrow_release", outcome);
+                }
             }
         }
     }
@@ -161,23 +163,6 @@ pub fn workarea_epoch() -> u64 {
     WORKAREA_EPOCH.load(Ordering::Acquire)
 }
 
-fn log_rehide_throttled(reason: &str, raw_hwnd: isize) {
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let prev = LAST_REHIDE_WARN_SECS.load(Ordering::Acquire);
-    if (prev == 0 || now_secs.saturating_sub(prev) >= 10)
-        && LAST_REHIDE_WARN_SECS
-            .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    {
-        crate::logger::log_warn(format!(
-            "explorer_guard re-hid resurfaced native taskbar hwnd=0x{raw_hwnd:x} via {reason}"
-        ));
-    }
-}
-
 pub(super) fn record_tracked_tray_hwnd(raw: isize) {
     if raw == 0 {
         return;
@@ -213,39 +198,6 @@ pub(super) fn is_tracked_tray_hwnd(raw: isize) -> bool {
         .any(|slot| slot.load(Ordering::Acquire) == raw)
 }
 
-/// Hides and cloaks an Explorer taskbar (`Shell_TrayWnd` or any `Shell_SecondaryTrayWnd`) while
-/// preserving its shell Z-order band (`SWP_NOZORDER`) and original `GWL_EXSTYLE` for 100% lossless
-/// restoration.
-pub(super) fn hide_tray_window_async(hwnd: HWND) {
-    if hwnd.0.is_null() {
-        return;
-    }
-    // Pre-emptively cloak at alpha=0 + WS_EX_TRANSPARENT so Explorer's synchronous SW_SHOW on
-    // primary-screen app open/close composites 0 visible pixels on extended monitors.
-    cloak_tray_window(hwnd);
-    unsafe {
-        let _ = ShowWindowAsync(hwnd, SW_HIDE);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_HIDEWINDOW
-                | SWP_NOMOVE
-                | SWP_NOSIZE
-                | SWP_NOZORDER
-                | SWP_NOACTIVATE
-                | SWP_ASYNCWINDOWPOS,
-        );
-        if !is_own_process_hwnd(hwnd) && IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            cloak_tray_window(hwnd);
-        }
-    }
-}
-
 /// Registers, tracks, cloaks, and hides a newly discovered Explorer taskbar HWND.
 pub(crate) fn suppress_discovered_tray_hwnd(raw: isize) -> bool {
     if raw == 0 {
@@ -257,7 +209,11 @@ pub(crate) fn suppress_discovered_tray_hwnd(raw: isize) -> bool {
     }
     record_tracked_tray_hwnd(raw);
     register_hidden_hwnd(raw);
-    hide_tray_window_async(hwnd);
+    let outcome = hide_tray_window_async(hwnd);
+    if outcome.still_visible {
+        log_rehide_outcome_throttled("discover_suppress", outcome);
+        schedule_tray_guard_followup();
+    }
     true
 }
 
@@ -332,6 +288,31 @@ pub fn notify_display_topology_changed() {
     }
 }
 
+/// Non-blocking verification that native Windows taskbars remain hidden while [`ExplorerGuard`]
+/// is actively suppressing them (e.g. after shortcut recording or hotkey re-registration finishes).
+///
+/// No-op when taskbars are not guarded (`!HID_SHELL_WINDOWS`) or while a native tray borrow is
+/// active. Posts a wake message to the background tray guard thread when running so callers never
+/// block on Explorer RPCs, and schedules a follow-up check to catch delayed Win11 XAML reshows.
+pub fn ensure_taskbars_hidden_if_guarded() {
+    if !HID_SHELL_WINDOWS.load(Ordering::Acquire) || is_native_tray_borrowed() {
+        return;
+    }
+    let guard_tid = TRAY_GUARD_THREAD_ID.load(Ordering::Acquire);
+    if guard_tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(
+                guard_tid,
+                WM_TRAY_GUARD_REVERIFY_HIDDEN,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    } else {
+        rehide_visible_taskbars();
+    }
+}
+
 /// Immediately re-hides and cloaks every native Windows taskbar (`Shell_TrayWnd` /
 /// `Shell_SecondaryTrayWnd`) while [`ExplorerGuard`] is actively suppressing the native taskbar.
 pub(crate) fn rehide_visible_taskbars() {
@@ -339,6 +320,7 @@ pub(crate) fn rehide_visible_taskbars() {
         return;
     }
     let mut rehid_any = false;
+    let mut need_followup = false;
     for raw in find_all_tray_hwnds() {
         record_tracked_tray_hwnd(raw);
         register_hidden_hwnd(raw);
@@ -346,8 +328,9 @@ pub(crate) fn rehide_visible_taskbars() {
         if unsafe { IsWindow(Some(hwnd)).as_bool() } {
             cloak_tray_window(hwnd);
             if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                hide_tray_window_async(hwnd);
-                log_rehide_throttled("sweep", raw);
+                let outcome = hide_tray_window_async(hwnd);
+                log_rehide_outcome_throttled("sweep", outcome);
+                need_followup |= outcome.needs_followup();
                 rehid_any = true;
             }
         }
@@ -361,13 +344,17 @@ pub(crate) fn rehide_visible_taskbars() {
         if unsafe { IsWindow(Some(hwnd)).as_bool() } {
             cloak_tray_window(hwnd);
             if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                hide_tray_window_async(hwnd);
+                let outcome = hide_tray_window_async(hwnd);
+                log_rehide_outcome_throttled("sweep_tracked", outcome);
+                need_followup |= outcome.needs_followup();
                 rehid_any = true;
             }
         }
     }
     if rehid_any {
         ensure_native_taskbar_autohide_if_lost();
+    }
+    if rehid_any || need_followup {
         schedule_tray_guard_followup();
     }
     crate::tray::promote_active_tray_proxy_zorder();
@@ -394,8 +381,11 @@ fn discover_and_suppress_new_secondary_trays_fast() -> bool {
             register_hidden_hwnd(raw);
             cloak_tray_window(sec);
             if unsafe { IsWindowVisible(sec).as_bool() } {
-                hide_tray_window_async(sec);
-                log_rehide_throttled("watchdog_secondary_discover", raw);
+                let outcome = hide_tray_window_async(sec);
+                log_rehide_outcome_throttled("watchdog_secondary_discover", outcome);
+                if outcome.needs_followup() {
+                    schedule_tray_guard_followup();
+                }
                 rehid_any = true;
             }
         }
@@ -417,6 +407,7 @@ pub(super) fn verify_tracked_taskbars_hidden_fast(allow_rediscover: bool) {
     }
     let mut live_tracked = 0usize;
     let mut rehid_any = false;
+    let mut need_followup = false;
     for slot in &TRACKED_TRAY_HWNDS {
         let raw = slot.load(Ordering::Acquire);
         if raw == 0 {
@@ -430,8 +421,9 @@ pub(super) fn verify_tracked_taskbars_hidden_fast(allow_rediscover: bool) {
         live_tracked += 1;
         cloak_tray_window(hwnd);
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
-            hide_tray_window_async(hwnd);
-            log_rehide_throttled("watchdog", raw);
+            let outcome = hide_tray_window_async(hwnd);
+            log_rehide_outcome_throttled("watchdog", outcome);
+            need_followup |= outcome.needs_followup();
             rehid_any = true;
         }
     }
@@ -451,12 +443,16 @@ pub(super) fn verify_tracked_taskbars_hidden_fast(allow_rediscover: bool) {
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 cloak_tray_window(hwnd);
                 if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                    hide_tray_window_async(hwnd);
-                    log_rehide_throttled("watchdog_rediscover", raw);
+                    let outcome = hide_tray_window_async(hwnd);
+                    log_rehide_outcome_throttled("watchdog_rediscover", outcome);
+                    need_followup |= outcome.needs_followup();
                     rehid_any = true;
                 }
             }
         }
+    }
+    if need_followup {
+        schedule_tray_guard_followup();
     }
     if rehid_any {
         ensure_native_taskbar_autohide_if_lost();
@@ -470,6 +466,7 @@ const TRAY_FOLLOWUP_DELAY_MS: u32 = 120;
 const WM_TRAY_GUARD_REBIND_EXPLORER: u32 = WM_APP + 0x201;
 const WM_TRAY_GUARD_SCHEDULE_FOLLOWUP: u32 = WM_APP + 0x202;
 const WM_TRAY_GUARD_DISPLAY_CHANGE: u32 = WM_APP + 0x203;
+const WM_TRAY_GUARD_REVERIFY_HIDDEN: u32 = WM_APP + 0x204;
 
 pub(super) unsafe extern "system" fn tray_keep_hidden_win_event_proc(
     _hook: HWINEVENTHOOK,
@@ -538,8 +535,8 @@ unsafe fn tray_keep_hidden_win_event_proc_inner(event: u32, hwnd: HWND) {
         }
         return;
     }
-    hide_tray_window_async(target);
-    log_rehide_throttled("win_event", raw);
+    let outcome = hide_tray_window_async(target);
+    log_rehide_outcome_throttled("win_event", outcome);
     schedule_tray_guard_followup();
     #[cfg(test)]
     {
@@ -845,6 +842,11 @@ fn run_tray_guard_thread(
         }
         if msg.message == WM_TRAY_GUARD_DISPLAY_CHANGE {
             runtime.on_display_change(run_startup_settle_timers);
+            continue;
+        }
+        if msg.message == WM_TRAY_GUARD_REVERIFY_HIDDEN {
+            rehide_visible_taskbars();
+            runtime.schedule_followup();
             continue;
         }
         if msg.message == WM_TIMER

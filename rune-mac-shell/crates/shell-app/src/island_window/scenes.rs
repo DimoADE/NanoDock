@@ -1,10 +1,21 @@
 //! Deterministic headless `--snap` scenes for `--window nano-island --scene <name>`.
 
+use shell_island_core::{
+    AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaEntry,
+    CalendarEvent, CalendarProviderKind, ClipboardItem, ClipboardKind, DailyHealthSnapshot,
+    HealthState, ImAppKind, ImUnreadEntry, IslandHubSnapshot, ListeningPortEntry,
+    LiveActivityEntry, LiveActivityKind, LunarInfo, MailFilterMode, MailSnapshot,
+    NetworkProxySummary, OtpCard, PrivacyIndicatorState, SenseDevicesSnapshot, ShelfClipSnapshot,
+    ShelfFileEntry, ShelfSubTab, SysPerfSnapshot, TodoItem, TodoRepeatRule, TopProcessEntry,
+    WirelessDeviceEntry, WirelessTransport,
+};
 use shell_ui::UiLocale;
 use shell_ui::island::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandColorScheme, IslandDockMode,
-    IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandPluginCard, IslandShapeStyle,
-    IslandStyleMode, NanoIslandConfig, NanoIslandState,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+    IslandColorScheme, IslandDockMode, IslandMediaActivity, IslandNetworkActivity, IslandPhase,
+    IslandPluginCard, IslandShapeStyle, IslandStyleMode, NanoIslandConfig, NanoIslandState,
+    NanoIslandV2Config,
 };
 
 use crate::startup::StartupLaunchConfig;
@@ -13,6 +24,7 @@ pub(crate) type IslandSceneEntry = (&'static str, fn(&mut NanoIslandState));
 
 pub(crate) const ISLAND_COMPACT_SCENE_SIZE_DIP: (f32, f32) = (280.0, 64.0);
 pub(crate) const ISLAND_EXPANDED_SCENE_SIZE_DIP: (f32, f32) = (392.0, 224.0);
+pub(crate) const ISLAND_V2_EXPANDED_SCENE_SIZE_DIP: (f32, f32) = (492.0, 286.0);
 pub(crate) const ISLAND_VERTICAL_SCENE_SIZE_DIP: (f32, f32) = (76.0, 212.0);
 pub(crate) const ISLAND_BRIDGE_SCENE_SIZE_DIP: (f32, f32) = (440.0, 200.0);
 
@@ -158,9 +170,287 @@ fn bridge_scene(s: &mut NanoIslandState, dark: bool, rt: bool, style: IslandStyl
     s.bridge_opacity.snap(1.0);
 }
 
-/// All 27 deterministic headless `--snap` scenes for window `"nano-island"` covering
-/// Liquid Glass, Frosted Glass, Classic (Light & Dark), Reduce Transparency, Vertical,
-/// Liquid Bridge, and Edge Notch silhouettes.
+fn sample_v2_shelf() -> ShelfClipSnapshot {
+    ShelfClipSnapshot {
+        active_tab: ShelfSubTab::Shelf,
+        files: vec![
+            ShelfFileEntry {
+                id: "f1".to_owned(),
+                path: "C:\\Users\\Demo\\Desktop\\NanoDock_Spec.pdf".to_owned(),
+                display_name: "NanoDock_Spec.pdf".to_owned(),
+                extension: "pdf".to_owned(),
+                is_dir: false,
+                is_image: false,
+                size_bytes: 2_458_000,
+                added_unix_secs: 1_766_380_000,
+            },
+            ShelfFileEntry {
+                id: "f2".to_owned(),
+                path: "C:\\Users\\Demo\\Pictures\\Tahoe_Preview.png".to_owned(),
+                display_name: "Tahoe_Preview.png".to_owned(),
+                extension: "png".to_owned(),
+                is_dir: false,
+                is_image: true,
+                size_bytes: 912_400,
+                added_unix_secs: 1_766_380_120,
+            },
+        ],
+        clipboard_items: vec![ClipboardItem {
+            id: "c1".to_owned(),
+            kind: ClipboardKind::Text,
+            preview: "cargo gc test -p shell-app --test architecture_lints".to_owned(),
+            payload: "cargo gc test -p shell-app --test architecture_lints".to_owned(),
+            source_app: "WindowsTerminal".to_owned(),
+            pinned: true,
+            captured_unix_secs: 1_766_380_200,
+        }],
+        clipboard_enabled: true,
+        last_feedback: Some("已暂存 2 项文件".to_owned()),
+    }
+}
+
+fn sample_v2_mail() -> MailSnapshot {
+    MailSnapshot {
+        connected_accounts: 2,
+        unread_count: 3,
+        filter: MailFilterMode::All,
+        active_otp: Some(OtpCard {
+            mail_id: "m1".to_owned(),
+            account_id: "qq".to_owned(),
+            code: "482910".to_owned(),
+            sender: "GitHub".to_owned(),
+            subject: "验证码 482910 - 登录确认".to_owned(),
+            received_unix_secs: 1_766_380_240,
+            auto_hide_remaining_secs: 45,
+            masked: false,
+        }),
+        messages: Vec::new(),
+        selected_detail: None,
+        sync_actions_to_server: false,
+        otp_only_notify: false,
+        last_sync_status: "已同步 2 个邮箱".to_owned(),
+    }
+}
+
+fn sample_v2_daily() -> DailyHealthSnapshot {
+    DailyHealthSnapshot {
+        selected_year: 2026,
+        selected_month: 12,
+        selected_day: 22,
+        active_subtab: 0,
+        lunar: LunarInfo {
+            month_day_text: "冬月十四".to_owned(),
+            solar_term: Some("冬至".to_owned()),
+            festival: None,
+        },
+        days_with_events: vec![22, 24, 28],
+        day_events: vec![CalendarEvent {
+            id: "ev1".to_owned(),
+            dedup_key: "ev1".to_owned(),
+            source: CalendarProviderKind::Feishu,
+            source_label: "飞书日历".to_owned(),
+            title: "NanoIsland v2 视觉验收".to_owned(),
+            location: "线上会议室".to_owned(),
+            start_unix_secs: 1_766_383_200,
+            end_unix_secs: 1_766_386_800,
+            all_day: false,
+            accent_rgb: [51, 112, 255],
+            meeting_url: Some("https://vc.feishu.cn/j/123456".to_owned()),
+            ignored: false,
+        }],
+        selected_event_id: Some("ev1".to_owned()),
+        todos: vec![TodoItem {
+            id: "t1".to_owned(),
+            title: "完成 NanoIsland v2 视觉回归截图".to_owned(),
+            completed: false,
+            repeat: TodoRepeatRule::Daily,
+            remind_at_unix_secs: None,
+            source_tag: "local".to_owned(),
+        }],
+        health: HealthState {
+            water_drank_ml: 1250,
+            water_goal_ml: 2000,
+            water_cup_ml: 250,
+            water_records_today: vec![250, 250, 250, 250, 250],
+            next_water_mins: 28,
+            next_sedentary_mins: 19,
+            next_eye_care_mins: 12,
+            focus_dnd_active: true,
+        },
+        sync_status: "已同步飞书日历".to_owned(),
+        remind_before_mins: 15,
+    }
+}
+
+fn sample_v2_ai() -> AiHubSnapshot {
+    AiHubSnapshot {
+        active_subtab: 0,
+        quotas: vec![
+            AiQuotaEntry {
+                account_id: "claude-pro".to_owned(),
+                provider: AiProviderKind::Claude,
+                label: "Claude Pro".to_owned(),
+                accent_rgb: AiProviderKind::Claude.default_accent_rgb(),
+                pin_on_resident_bar: true,
+                primary_remaining_01: Some(0.78),
+                primary_text: "5h 剩余 78%".to_owned(),
+                secondary_text: "周额度 64%".to_owned(),
+                reset_countdown_text: "2h15m 重置".to_owned(),
+                healthy: true,
+                error_hint: None,
+                updated_unix_secs: 1_766_380_300,
+            },
+            AiQuotaEntry {
+                account_id: "codex-plus".to_owned(),
+                provider: AiProviderKind::Codex,
+                label: "Codex".to_owned(),
+                accent_rgb: AiProviderKind::Codex.default_accent_rgb(),
+                pin_on_resident_bar: true,
+                primary_remaining_01: Some(0.92),
+                primary_text: "剩余 92%".to_owned(),
+                secondary_text: "今日配额充裕".to_owned(),
+                reset_countdown_text: "4h40m 重置".to_owned(),
+                healthy: true,
+                error_hint: None,
+                updated_unix_secs: 1_766_380_300,
+            },
+        ],
+        agents: vec![AiAgentEntry {
+            session_id: "ag1".to_owned(),
+            kind: AiAgentKind::ClaudeCode,
+            title: "Claude Code".to_owned(),
+            workspace_name: "NanoDock".to_owned(),
+            status: AiAgentStatus::Completed,
+            status_detail: "模块化总装已完成".to_owned(),
+            target_hwnd: 0,
+            updated_unix_secs: 1_766_380_300,
+        }],
+        refreshing: false,
+    }
+}
+
+fn sample_v2_perf() -> SysPerfSnapshot {
+    SysPerfSnapshot {
+        active_subtab: 0,
+        cpu_percent: 24.5,
+        gpu_percent: 16.0,
+        gpu_vram_text: "3.2/12.0 GB".to_owned(),
+        memory_percent: 58.0,
+        memory_text: "18.6/32.0 GB".to_owned(),
+        disk_percent: 8.0,
+        disk_io_text: "R 42.0 / W 14.5 MB/s".to_owned(),
+        down_kbps: 14_848.0,
+        up_kbps: 2_355.0,
+        top_processes: vec![TopProcessEntry {
+            pid: 4210,
+            name: "rust-analyzer.exe".to_owned(),
+            cpu_percent: 11.4,
+            memory_mb: 1_420,
+        }],
+        dev_ports: vec![ListeningPortEntry {
+            protocol: "TCP".to_owned(),
+            port: 5173,
+            pid: 8820,
+            process_name: "node.exe".to_owned(),
+        }],
+        proxy: NetworkProxySummary {
+            tun_active: true,
+            proxy_label: "Mihomo TUN".to_owned(),
+            exit_region: "JP".to_owned(),
+            latency_ms: Some(48),
+        },
+    }
+}
+
+fn sample_v2_devices() -> SenseDevicesSnapshot {
+    SenseDevicesSnapshot {
+        active_subtab: 0,
+        wireless_devices: vec![WirelessDeviceEntry {
+            device_id: "bt1".to_owned(),
+            name: "AirPods Pro 2".to_owned(),
+            category: "耳机".to_owned(),
+            transport: WirelessTransport::Bluetooth,
+            connected: true,
+            battery_percent: Some(85),
+            low_battery: false,
+            pin_on_resident_bar: true,
+        }],
+        im_unreads: vec![ImUnreadEntry {
+            id: "im1".to_owned(),
+            app: ImAppKind::WeChat,
+            account_label: "微信".to_owned(),
+            unread_count: 2,
+            preview_text: None,
+            target_hwnd: 0,
+        }],
+        privacy: PrivacyIndicatorState {
+            camera_active: false,
+            camera_process: None,
+            mic_active: true,
+            mic_process: Some("Feishu.exe".to_owned()),
+            screen_share_active: false,
+            screen_share_process: None,
+        },
+        caps_lock_on: false,
+        ime_label: "中".to_owned(),
+    }
+}
+
+fn sample_v2_hub_snapshot() -> IslandHubSnapshot {
+    IslandHubSnapshot {
+        shelf: sample_v2_shelf(),
+        mail: sample_v2_mail(),
+        daily: sample_v2_daily(),
+        ai: sample_v2_ai(),
+        perf: sample_v2_perf(),
+        devices: sample_v2_devices(),
+        live_activities: vec![LiveActivityEntry {
+            task_id: "pack-1".to_owned(),
+            kind: LiveActivityKind::Archive,
+            title: "NanoDock_Release.zip".to_owned(),
+            detail: "正在压缩 18/24 项".to_owned(),
+            progress_01: 0.74,
+            cancellable: true,
+        }],
+        active_alert: None,
+        clock_text: "14:36".to_owned(),
+        lunar_short: "冬至".to_owned(),
+        weather_text: "22° 晴".to_owned(),
+        focus_remaining_text: "24:18".to_owned(),
+        album_accent_rgb: None,
+    }
+}
+
+fn v2_expanded_scene(
+    s: &mut NanoIslandState,
+    dark: bool,
+    style: IslandStyleMode,
+    active_page: &'static str,
+) {
+    configure_base_scene(
+        s,
+        dark,
+        false,
+        style,
+        IslandDockMode::TopFloating,
+        ISLAND_V2_EXPANDED_SCENE_SIZE_DIP,
+    );
+    s.config.color_scheme = if dark {
+        IslandColorScheme::Dark
+    } else {
+        IslandColorScheme::Light
+    };
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.v2.show_resident_lunar = true;
+    s.set_hub_snapshot(sample_v2_hub_snapshot());
+    s.active_tab_widget_id = Some(active_page.to_owned());
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+}
+
+/// All 30 deterministic headless `--snap` scenes for window `"nano-island"` covering
+/// Liquid Glass, Frosted Glass, Classic (Light & Dark), Cream Warm, Floating Cloud,
+/// Reduce Transparency, Vertical, Liquid Bridge, Edge Notch, and NanoIsland v2 modular cards.
 pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
     ("compact-light", |s| {
         compact_scene(s, false, false, IslandStyleMode::LiquidGlass);
@@ -260,6 +550,24 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         s.config.color_scheme = IslandColorScheme::Light;
         s.config.shape_style = IslandShapeStyle::EdgeNotch;
     }),
+    ("v2-expanded-cream", |s| {
+        v2_expanded_scene(s, false, IslandStyleMode::CreamWarm, ISLAND_PAGE_AI);
+    }),
+    ("v2-expanded-cloud", |s| {
+        v2_expanded_scene(s, false, IslandStyleMode::FloatingCloud, ISLAND_PAGE_SHELF_CLIP);
+    }),
+    ("v2-expanded-liquid-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_PERFORMANCE);
+    }),
+    ("v2-expanded-mail", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_MAIL);
+    }),
+    ("v2-expanded-daily", |s| {
+        v2_expanded_scene(s, false, IslandStyleMode::Frosted, ISLAND_PAGE_DAILY);
+    }),
+    ("v2-expanded-devices", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::FloatingCloud, ISLAND_PAGE_DEVICES);
+    }),
 ];
 
 /// Resolves the headless canvas `(width_dip, height_dip)` for `--window nano-island --scene ...`.
@@ -275,6 +583,9 @@ pub(crate) fn resolve_headless_island_size_dip(
             && launch_cfg.targeted_window.as_deref() == Some("nano-island")
             && let Some(scene_name) = launch_cfg.targeted_scene.as_deref()
         {
+            if scene_name.starts_with("v2-expanded-") {
+                return ISLAND_V2_EXPANDED_SCENE_SIZE_DIP;
+            }
             if scene_name.starts_with("expanded-")
                 || (scene_name.starts_with("notch-") && !scene_name.starts_with("notch-compact-"))
             {

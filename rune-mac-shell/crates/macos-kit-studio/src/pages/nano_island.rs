@@ -1,10 +1,13 @@
 //! `NanoIsland` interactive specimen page for `macos-kit-studio`:
-//! 1. Interactive control bar (Phase picker, Liquid Glass / Obsidian OLED toggle, live
-//!    `0..=96 DIP` Liquid Bridge Gap slider with live `smooth_k` readout);
-//! 2. Live interactive stage (`nano_island_view` + side-by-side `detached_island_view` cards);
-//! 3. Four-state optical matrix (`Light Glass`, `Dark Glass`, `Reduce Transparency`, `Obsidian OLED`).
+//! 1. Interactive control bar (Phase picker, 5-skin material selector including `CreamWarm` &
+//!    `FloatingCloud`, 7-page v2 module switcher, and live `0..=96 DIP` Liquid Bridge Gap slider);
+//! 2. Live interactive stage (`nano_island_view` with realistic v2 `IslandHubSnapshot` + side-by-side
+//!    `detached_island_view` cards);
+//! 3. Eight-state optical matrix (`Light Glass`, `Dark Glass`, `Frosted Light/Dark`, `Warm Cream`,
+//!    `Floating Cloud`, `Reduce Transparency`, `Classic Obsidian OLED`).
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use macos_kit::controls::{BadgeStyle, MacBadge, MacSegmentedControl, MacSlider};
 use macos_kit::icons::MacIcon;
@@ -15,20 +18,67 @@ use macos_optical::smooth_k_for_gap_dip;
 use rune::{Color, El, Pixels, Spring, Transition, col, el, row, text};
 use shell_ui::island::{
     DetachedIslandState, ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_DETACHED_H_DIP,
-    ISLAND_DETACHED_W_DIP, IslandDockMode, IslandMediaActivity, IslandNetworkActivity, IslandPhase,
-    IslandPluginCard, IslandStyleMode, NanoIslandConfig, NanoIslandState, detached_island_view,
+    ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
+    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+    IslandDockMode, IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandPluginCard,
+    IslandStyleMode, NanoIslandConfig, NanoIslandState, NanoIslandV2Config, detached_island_view,
     nano_island_view,
 };
+use shell_ui::popover::gallery_island::populate_demo_island_hub;
 use shell_ui::{UiLocale, load_straight_rgba};
 
 use crate::stage::{header_badge_theme, page_header, stage_card};
 use crate::state::{StudioPageId, StudioState};
 
-const MAIN_STAGE_SIZE: (f32, f32) = (468.0, 244.0);
-const MATRIX_STAGE_SIZE: (f32, f32) = (420.0, 228.0);
+const MAIN_STAGE_SIZE: (f32, f32) = (468.0, 260.0);
+const MATRIX_STAGE_SIZE: (f32, f32) = (456.0, 248.0);
+
+const V2_MODULE_PAGES: [&str; 7] = [
+    ISLAND_PAGE_MEDIA,
+    ISLAND_PAGE_DAILY,
+    ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_PAGE_MAIL,
+    ISLAND_PAGE_AI,
+    ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_DEVICES,
+];
+
+static STUDIO_SKIN_MODE: AtomicUsize = AtomicUsize::new(0);
+static STUDIO_LAST_OBSIDIAN: AtomicBool = AtomicBool::new(false);
+static STUDIO_V2_PAGE_IDX: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static ALBUM_ART_CACHE: RefCell<Option<Pixels>> = const { RefCell::new(None) };
+}
+
+fn resolve_style_mode_idx(state: &StudioState) -> usize {
+    let last_obs = STUDIO_LAST_OBSIDIAN.load(Ordering::Relaxed);
+    if state.island_obsidian != last_obs {
+        let next = usize::from(state.island_obsidian);
+        STUDIO_LAST_OBSIDIAN.store(state.island_obsidian, Ordering::Relaxed);
+        STUDIO_SKIN_MODE.store(next, Ordering::Relaxed);
+        return next;
+    }
+    STUDIO_SKIN_MODE.load(Ordering::Relaxed).min(4)
+}
+
+fn select_style_mode_idx(state: &mut StudioState, idx: usize) {
+    let clamped = idx.min(4);
+    let is_classic = clamped == 1;
+    STUDIO_SKIN_MODE.store(clamped, Ordering::Relaxed);
+    STUDIO_LAST_OBSIDIAN.store(is_classic, Ordering::Relaxed);
+    state.island_obsidian = is_classic;
+    state.backdrop_invalidation_epoch = state.backdrop_invalidation_epoch.wrapping_add(1);
+}
+
+fn active_v2_page_idx() -> usize {
+    STUDIO_V2_PAGE_IDX.load(Ordering::Relaxed).min(V2_MODULE_PAGES.len() - 1)
+}
+
+fn select_v2_page_idx(state: &mut StudioState, idx: usize) {
+    STUDIO_V2_PAGE_IDX.store(idx.min(V2_MODULE_PAGES.len() - 1), Ordering::Relaxed);
+    state.island_phase_idx = 1;
+    state.backdrop_invalidation_epoch = state.backdrop_invalidation_epoch.wrapping_add(1);
 }
 
 fn album_art_pixels() -> Pixels {
@@ -116,6 +166,7 @@ fn sample_mounted_cards(locale: UiLocale) -> Vec<IslandPluginCard> {
 
 struct IslandSampleSpec {
     phase_idx: usize,
+    v2_page_idx: usize,
     dark: bool,
     style_mode: IslandStyleMode,
     reduce_transparency: bool,
@@ -140,6 +191,15 @@ fn build_island_state(spec: &IslandSampleSpec, art: Pixels) -> NanoIslandState {
         show_system_hud: true,
         ..NanoIslandConfig::default()
     });
+    let mut v2 = NanoIslandV2Config::all_enabled();
+    v2.show_resident_clock = true;
+    v2.show_resident_lunar = true;
+    v2.show_resident_weather = true;
+    island.v2 = v2;
+    populate_demo_island_hub(&mut island, spec.locale);
+    let page_id = V2_MODULE_PAGES[spec.v2_page_idx.min(V2_MODULE_PAGES.len() - 1)];
+    island.active_tab_widget_id = Some(page_id.to_owned());
+
     island.locale = spec.locale;
     island.dark_mode = spec.dark;
     island.reduce_transparency = spec.reduce_transparency;
@@ -219,7 +279,12 @@ fn framed_wallpaper_canvas(
         .child(wallpaper).child(content)
 }
 
-fn build_control_bar(state: &StudioState, effective_rm: bool) -> El {
+fn build_control_bar(
+    state: &StudioState,
+    style_idx: usize,
+    v2_page_idx: usize,
+    effective_rm: bool,
+) -> El {
     let theme = &state.theme;
     let palette = theme.palette();
     let phase_labels = [
@@ -230,7 +295,19 @@ fn build_control_bar(state: &StudioState, effective_rm: bool) -> El {
     ];
     let material_labels = [
         theme.tr("Liquid Glass", "液态玻璃"),
-        theme.tr("Obsidian OLED", "曜石黑 OLED"),
+        theme.tr("Obsidian", "经典黑"),
+        theme.tr("Frosted", "毛玻璃"),
+        theme.tr("Warm Cream", "奶油暖白"),
+        theme.tr("Cloud", "悬浮云"),
+    ];
+    let v2_page_labels = [
+        theme.tr("Media", "媒体"),
+        theme.tr("Daily", "日程"),
+        theme.tr("Shelf", "置物"),
+        theme.tr("Mail", "邮箱"),
+        theme.tr("AI Hub", "AI"),
+        theme.tr("Perf", "性能"),
+        theme.tr("Devices", "外设"),
     ];
     let smooth_k = smooth_k_for_gap_dip(state.island_bridge_gap_dip, effective_rm);
     let bridge_status = if state.island_bridge_gap_dip <= ISLAND_BRIDGE_ACTIVATE_GAP_DIP {
@@ -248,10 +325,16 @@ fn build_control_bar(state: &StudioState, effective_rm: bool) -> El {
                 .key("island-phase-seg").size(ControlSize::Small)
                 .on_select(|s: &mut StudioState, idx| s.island_phase_idx = idx.min(3)).build(theme)))
         .child(row().gap(8.0).center_y()
-            .child(text(theme.tr("Material", "材质")).font(MacTypography::single_line(MacTextRole::Subheadline, true)).color(palette.label_secondary))
-            .child(MacSegmentedControl::new(&material_labels, Some(usize::from(state.island_obsidian)))
+            .child(text(theme.tr("Skin", "皮肤")).font(MacTypography::single_line(MacTextRole::Subheadline, true)).color(palette.label_secondary))
+            .child(MacSegmentedControl::new(&material_labels, Some(style_idx.min(4)))
                 .key("island-material-seg").size(ControlSize::Small)
-                .on_select(|s: &mut StudioState, idx| s.island_obsidian = idx == 1).build(theme)));
+                .on_select(select_style_mode_idx).build(theme)));
+
+    let v2_pages_row = row().key("island-controls-v2-pages-row").w_full().gaps(12.0, 8.0).flex_wrap().center_y()
+        .child(text(theme.tr("v2 Module Page", "v2 模块页面")).font(MacTypography::single_line(MacTextRole::Subheadline, true)).color(palette.label_secondary))
+        .child(MacSegmentedControl::new(&v2_page_labels, Some(v2_page_idx.min(6)))
+            .key("island-v2-page-seg").size(ControlSize::Small)
+            .on_select(select_v2_page_idx).build(theme));
 
     let gap_row = row().key("island-controls-gap-row").w_full().gaps(12.0, 8.0).flex_wrap().center_y()
         .child(text(theme.tr("Liquid Bridge Gap", "液态融合间距")).font(MacTypography::single_line(MacTextRole::Subheadline, true)).color(palette.label_secondary))
@@ -273,21 +356,27 @@ fn build_control_bar(state: &StudioState, effective_rm: bool) -> El {
     stage_card(
         theme.tr("1 · Interactive Specimen Controls", "1 · 灵动岛实时交互控制栏"),
         Some(theme.tr(
-            "Switch capsule phase, compare Liquid Glass vs Obsidian OLED, and sweep the Liquid Bridge gap (0..96 DIP) to inspect GPU smooth-min fusion.",
-            "实时切换紧凑/展开/竖栏/液态融合形态，对照液态玻璃与曜石黑 OLED，拖动 0..96 DIP 间距观察 GPU Smooth-Min 融合颈部。",
+            "Switch capsule phase, compare all 5 skins (including Warm Cream & Floating Cloud), preview all 7 v2 modular pages, and sweep the Liquid Bridge gap.",
+            "实时切换形态、5 款视觉皮肤（含奶油暖白与悬浮云）以及 7 大 v2 模块化页面，并拖动 0..96 DIP 间距观察液态融合桥。",
         )),
         theme,
-        col().w_full().gap(12.0).child(controls_top).child(gap_row),
+        col().w_full().gap(12.0).child(controls_top).child(v2_pages_row).child(gap_row),
     )
 }
 
-fn build_live_stage_card(state: &StudioState, effective_rm: bool, art: Pixels) -> El {
+fn build_live_stage_card(
+    state: &StudioState,
+    style_mode: IslandStyleMode,
+    v2_page_idx: usize,
+    effective_rm: bool,
+    art: Pixels,
+) -> El {
     let theme = &state.theme;
     let locale = ui_locale(theme.language);
-    let style_mode = if state.island_obsidian { IslandStyleMode::Classic } else { IslandStyleMode::LiquidGlass };
     let main_state = build_island_state(
         &IslandSampleSpec {
             phase_idx: state.island_phase_idx.min(3),
+            v2_page_idx,
             dark: theme.dark,
             style_mode,
             reduce_transparency: theme.reduce_transparency,
@@ -328,8 +417,8 @@ fn build_live_stage_card(state: &StudioState, effective_rm: bool, art: Pixels) -
     stage_card(
         theme.tr("2 · Live Interactive Stage & Detached Floating Cards", "2 · 实时交互主舞台与分离浮岛预览"),
         Some(theme.tr(
-            "Left: live nano_island_view with media, synced .lrc lyrics, network telemetry & mounted plugins. Right: detached_island_view cards.",
-            "左侧：搭载媒体、同步歌词、网速与插件卡片的实时 nano_island_view；右侧：分离浮岛 detached_island_view 预览。",
+            "Left: live nano_island_view with 7 v2 modular pages, resident bar & lyrics. Right: detached_island_view cards.",
+            "左侧：搭载 7 大 v2 模块化页面、常驻状态栏与同步歌词的实时 nano_island_view；右侧：分离浮岛预览。",
         )),
         theme,
         row().key("island-live-stage-row").w_full().gaps(16.0, 14.0).flex_wrap().items_start()
@@ -337,15 +426,22 @@ fn build_live_stage_card(state: &StudioState, effective_rm: bool, art: Pixels) -
     )
 }
 
-fn build_four_state_matrix_card(state: &StudioState, effective_rm: bool, art: Pixels) -> El {
+fn build_optical_matrix_card(
+    state: &StudioState,
+    v2_page_idx: usize,
+    effective_rm: bool,
+    art: Pixels,
+) -> El {
     let theme = &state.theme;
     let palette = theme.palette();
     let locale = ui_locale(theme.language);
-    let variants: [(&str, &str, &str, bool, IslandStyleMode, bool); 6] = [
+    let variants: [(&str, &str, &str, bool, IslandStyleMode, bool); 8] = [
         ("light", "Light · Liquid Glass", "亮色 · 液态玻璃", false, IslandStyleMode::LiquidGlass, false),
         ("dark", "Dark · Liquid Glass", "暗色 · 液态玻璃", true, IslandStyleMode::LiquidGlass, false),
         ("frosted-light", "Light · Frosted Glass", "亮色 · 毛玻璃", false, IslandStyleMode::Frosted, false),
         ("frosted-dark", "Dark · Frosted Glass", "暗色 · 毛玻璃", true, IslandStyleMode::Frosted, false),
+        ("cream-warm", "Warm Cream Skin", "奶油暖白皮肤", false, IslandStyleMode::CreamWarm, false),
+        ("floating-cloud", "Floating Cloud Skin", "悬浮云皮肤 (专辑染色)", theme.dark, IslandStyleMode::FloatingCloud, false),
         ("rt", "Reduce Transparency", "降低透明度 (实色哑光)", theme.dark, IslandStyleMode::LiquidGlass, true),
         ("obsidian", "Classic Obsidian Dark", "经典暗色 OLED", true, IslandStyleMode::Classic, false),
     ];
@@ -355,6 +451,7 @@ fn build_four_state_matrix_card(state: &StudioState, effective_rm: bool, art: Pi
         let sample = build_island_state(
             &IslandSampleSpec {
                 phase_idx: state.island_phase_idx.min(3),
+                v2_page_idx,
                 dark,
                 style_mode,
                 reduce_transparency: rt,
@@ -365,11 +462,12 @@ fn build_four_state_matrix_card(state: &StudioState, effective_rm: bool, art: Pi
             },
             art.clone(),
         );
+        let dark_wallpaper = dark && !style_mode.is_classic() && !style_mode.is_cream_warm();
         grid = grid.child(
             col().key(format!("island-matrix-tile-{slug}")).gap(6.0)
                 .child(text(theme.tr(en_lbl, zh_lbl)).font(MacTypography::single_line(MacTextRole::Caption1, true)).color(palette.label_secondary))
                 .child(framed_wallpaper_canvas(
-                    format!("island-matrix-canvas-{slug}"), MATRIX_STAGE_SIZE, 14.0, dark && !style_mode.is_classic(), theme.hairline_dip(),
+                    format!("island-matrix-canvas-{slug}"), MATRIX_STAGE_SIZE, 14.0, dark_wallpaper, theme.hairline_dip(),
                     el().key(format!("island-matrix-host-{slug}")).size(MATRIX_STAGE_SIZE.0, MATRIX_STAGE_SIZE.1).inert()
                         .child(nano_island_view(&sample)),
                 )),
@@ -377,10 +475,10 @@ fn build_four_state_matrix_card(state: &StudioState, effective_rm: bool, art: Pi
     }
 
     stage_card(
-        theme.tr("3 · Four-State Optical Verification Matrix", "3 · 四态光学对比矩阵"),
+        theme.tr("3 · Multi-Skin Optical Verification Matrix", "3 · 多皮肤光学对比矩阵"),
         Some(theme.tr(
-            "Side-by-side verification of Light Glass, Dark Glass, Reduce Transparency, and Classic Obsidian OLED under the active phase & bridge gap.",
-            "在当前形态与融合间距下，一屏对比亮色液态玻璃、暗色液态玻璃、降低透明度与经典曜石黑 OLED 效果。",
+            "Side-by-side verification of Liquid Glass, Frosted Glass, Warm Cream, Floating Cloud, Reduce Transparency, and Classic Obsidian OLED.",
+            "一屏对照液态玻璃、毛玻璃、奶油暖白、悬浮云、降低透明度与经典曜石黑 OLED 在当前形态与 v2 模块页下的表现。",
         )),
         theme,
         grid,
@@ -391,14 +489,19 @@ fn build_four_state_matrix_card(state: &StudioState, effective_rm: bool, art: Pi
 pub fn build(state: &StudioState) -> El {
     let theme = &state.theme;
     let effective_rm = theme.reduce_motion || state.island_reduce_motion;
-    let mode_label = if state.island_obsidian {
-        theme.tr("Obsidian OLED", "曜石黑 OLED")
-    } else if theme.reduce_transparency {
-        theme.tr("Reduce Transparency", "降低透明度")
-    } else if theme.dark {
-        theme.tr("Dark · Liquid Glass", "暗色 · 液态玻璃")
-    } else {
-        theme.tr("Light · Liquid Glass", "亮色 · 液态玻璃")
+    let style_idx = resolve_style_mode_idx(state);
+    let style_mode = IslandStyleMode::from_pref(style_idx as u32);
+    let v2_page_idx = active_v2_page_idx();
+    let mode_label = match style_mode {
+        IslandStyleMode::Classic => theme.tr("Obsidian OLED", "曜石黑 OLED"),
+        IslandStyleMode::Frosted => theme.tr("Frosted Glass", "毛玻璃"),
+        IslandStyleMode::CreamWarm => theme.tr("Warm Cream", "奶油暖白"),
+        IslandStyleMode::FloatingCloud => theme.tr("Floating Cloud", "悬浮云"),
+        IslandStyleMode::LiquidGlass if theme.reduce_transparency => {
+            theme.tr("Reduce Transparency", "降低透明度")
+        }
+        IslandStyleMode::LiquidGlass if theme.dark => theme.tr("Dark · Liquid Glass", "暗色 · 液态玻璃"),
+        IslandStyleMode::LiquidGlass => theme.tr("Light · Liquid Glass", "亮色 · 液态玻璃"),
     };
     let mode_badge = MacBadge::new(mode_label)
         .key("nano-island-mode-badge")
@@ -411,7 +514,7 @@ pub fn build(state: &StudioState) -> El {
 
     col().key("page-nano-island-root").w_full().gap(16.0)
         .child(header)
-        .child(build_control_bar(state, effective_rm))
-        .child(build_live_stage_card(state, effective_rm, art.clone()))
-        .child(build_four_state_matrix_card(state, effective_rm, art))
+        .child(build_control_bar(state, style_idx, v2_page_idx, effective_rm))
+        .child(build_live_stage_card(state, style_mode, v2_page_idx, effective_rm, art.clone()))
+        .child(build_optical_matrix_card(state, v2_page_idx, effective_rm, art))
 }

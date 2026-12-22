@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use shell_compositor::{GenieHandoffStrategy, HandoffHoldConfig, HandoffHoldFsm};
 use shell_compositor::{GenieRect, GpuGenieCompositor};
 use shell_win32::{
-    GenieRegistry, GenieSnapshotCache, GenieTarget, MinAnimateSuppressor, Win32WindowActionOps,
-    WindowActionOps, WindowBgraSnapshot, focus_specific_hwnd, global_focus_intent_clock,
-    is_live_window, is_valid_window_snapshot_with, is_window_minimized, launch_reopen_fallback,
-    minimize_foreground_app_windows, minimize_window, order_minimize_hwnds_secondary_first,
-    restore_minimized_window_atomic, restore_or_reopen_hwnd, try_activate_restored_hwnd,
+    GenieRegistry, GenieSnapshotCache, GenieTarget, MinAnimateSuppressor, SNAPSHOT_MIN_FRAME_PX,
+    Win32WindowActionOps, WindowActionOps, WindowBgraSnapshot, focus_specific_hwnd,
+    global_focus_intent_clock, is_live_window, is_valid_window_snapshot_with, is_window_minimized,
+    launch_reopen_fallback, minimize_foreground_app_windows, minimize_window,
+    order_minimize_hwnds_secondary_first, restore_minimized_window_atomic, restore_or_reopen_hwnd,
+    try_activate_restored_hwnd, window_snapshot_body_is_dead,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -46,6 +47,109 @@ pub(super) const DELAYED_PRE_CAPTURE_DELAY: Duration = Duration::from_millis(420
 pub(super) const PERIODIC_DEAD_HWND_PRUNE_INTERVAL: Duration = Duration::from_secs(15);
 /// Idle FSM entries linger this long (snapshot lockout bookkeeping) before the periodic prune.
 pub(super) const GENIE_FSM_IDLE_GRACE: Duration = Duration::from_secs(2);
+/// Grace period for an `HTMINBUTTON` passive minimize (started before OS sets `WS_MINIMIZE`) to
+/// observe `IsIconic(hwnd) == true`; if the window remains non-iconic past Frame 0 + this grace,
+/// assume the application rejected or cancelled minimization and abort without forcing minimize.
+pub(super) const PASSIVE_MINIMIZE_ICONIC_GRACE: Duration = Duration::from_millis(80);
+
+/// Decision for opening a reversible Genie session when the window's FSM is currently `Idle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdleSessionStartDecision {
+    /// Proceed with opening the Genie animation session.
+    Animate,
+    /// Target state is already satisfied; settle registry without animating.
+    AlreadySettled,
+    /// Passive WinEvent minimize arrived for a window that is no longer iconic (e.g. transient
+    /// `MINIMIZESTART -> MINIMIZEEND` activation sequence); abort with zero window mutations.
+    CancelPassiveMinimize,
+}
+
+#[inline]
+pub(super) const fn evaluate_idle_session_start(
+    target: GenieTarget,
+    is_explicit: bool,
+    is_iconic_now: bool,
+    has_caller_snapshot: bool,
+) -> IdleSessionStartDecision {
+    match (target, is_explicit) {
+        (GenieTarget::Restored, _) => {
+            if !is_iconic_now {
+                IdleSessionStartDecision::AlreadySettled
+            } else {
+                IdleSessionStartDecision::Animate
+            }
+        }
+        (GenieTarget::Minimized, true) => {
+            if is_iconic_now {
+                IdleSessionStartDecision::AlreadySettled
+            } else {
+                IdleSessionStartDecision::Animate
+            }
+        }
+        (GenieTarget::Minimized, false) => {
+            if !is_iconic_now && !has_caller_snapshot {
+                IdleSessionStartDecision::CancelPassiveMinimize
+            } else {
+                IdleSessionStartDecision::Animate
+            }
+        }
+    }
+}
+
+/// Per-frame liveness verdict for a passive (`is_explicit == false`) minimize Genie session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PassiveMinimizeTickVerdict {
+    /// Keep animating; `observed_iconic` becomes `true` once `IsIconic(hwnd)` has been seen.
+    Continue { observed_iconic: bool },
+    /// Window was restored externally or never minimized; abort animation without minimizing.
+    AbortExternallyRestored,
+}
+
+#[inline]
+pub(super) fn evaluate_passive_minimize_tick(
+    saw_iconic: bool,
+    is_iconic_now: bool,
+    after_frame0_done: bool,
+    elapsed_since_start: Duration,
+) -> PassiveMinimizeTickVerdict {
+    if is_iconic_now {
+        return PassiveMinimizeTickVerdict::Continue {
+            observed_iconic: true,
+        };
+    }
+    if saw_iconic || (after_frame0_done && elapsed_since_start >= PASSIVE_MINIMIZE_ICONIC_GRACE) {
+        return PassiveMinimizeTickVerdict::AbortExternallyRestored;
+    }
+    PassiveMinimizeTickVerdict::Continue {
+        observed_iconic: false,
+    }
+}
+
+/// Returns `true` only when a Genie session is authorized to force-minimize a window on bypass or
+/// abort (`is_explicit == true`). Passive hook sessions NEVER force-minimize a window.
+#[inline]
+pub(super) const fn should_force_minimize_for_session(
+    target: GenieTarget,
+    is_explicit: bool,
+) -> bool {
+    matches!(target, GenieTarget::Minimized) && is_explicit
+}
+
+/// Validates an already-captured pre-minimize snapshot (from `HTMINBUTTON` press or pre-capture
+/// cache) by its own pixel/dimension integrity when the OS has already turned the window iconic.
+pub(super) fn is_pre_captured_snapshot_usable(snapshot: &WindowBgraSnapshot) -> bool {
+    snapshot.w_px > SNAPSHOT_MIN_FRAME_PX
+        && snapshot.h_px > SNAPSHOT_MIN_FRAME_PX
+        && snapshot.width > 0
+        && snapshot.height > 0
+        && snapshot.bgra.len() == snapshot.width as usize * snapshot.height as usize * 4
+        && !window_snapshot_body_is_dead(
+            snapshot.width,
+            snapshot.height,
+            snapshot.w_px,
+            &snapshot.bgra,
+        )
+}
 
 // ---------------------------------------------------------------------------
 // Pure, Testable Dual-Path Routing & Restore Orchestration
@@ -631,16 +735,23 @@ pub(super) enum GenieSessionCommand {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_collapse_snapshot(
     hwnd: isize,
     try_fresh_wgc: bool,
+    is_iconic_now: bool,
     caller: Option<WindowBgraSnapshot>,
     registry: &GenieRegistry,
     cache: &Arc<Mutex<GenieSnapshotCache>>,
     dev: &ID3D11Device,
 ) -> Option<WindowBgraSnapshot> {
-    let accept = |snap: WindowBgraSnapshot, store: bool| {
-        if !is_valid_window_snapshot_with(registry, hwnd, &snap).is_valid() {
+    let accept_existing = |snap: WindowBgraSnapshot, store: bool| {
+        let valid = if is_iconic_now {
+            is_pre_captured_snapshot_usable(&snap)
+        } else {
+            is_valid_window_snapshot_with(registry, hwnd, &snap).is_valid()
+        };
+        if !valid {
             if store {
                 eprintln!(
                     "[shell-app] Genie snapshot for 0x{hwnd:X} rejected by the integrity gate; keeping the previous texture"
@@ -657,13 +768,13 @@ pub(super) fn resolve_collapse_snapshot(
         Some(snap)
     };
     if let Some(snap) = caller
-        && let Some(accepted) = accept(snap, true)
+        && let Some(accepted) = accept_existing(snap, true)
     {
         return Some(accepted);
     }
     let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).lookup(hwnd);
     if let Some(snap) = cached
-        && let Some(accepted) = accept(snap, false)
+        && let Some(accepted) = accept_existing(snap, false)
     {
         return Some(accepted);
     }
@@ -673,9 +784,13 @@ pub(super) fn resolve_collapse_snapshot(
             Some(dev),
             PATH_B_MINIMIZE_CAPTURE_TIMEOUT,
         )
-        && let Some(accepted) = accept(snap, true)
+        && is_valid_window_snapshot_with(registry, hwnd, &snap).is_valid()
     {
-        return Some(accepted);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert_pre_capture(hwnd, snap.clone());
+        return Some(snap);
     }
     None
 }
@@ -685,20 +800,19 @@ pub(super) fn run_genie_session_bypass(
     hwnd: isize,
     all_hwnds: &[isize],
     target: GenieTarget,
+    is_explicit: bool,
     relaunch_path: Option<&Path>,
     focus_gen: u64,
     registry: &GenieRegistry,
     now: Instant,
     delayed_pre_captures: &mut HashMap<isize, Instant>,
 ) {
-    {
+    if should_force_minimize_for_session(target, is_explicit) {
         let _min_anim = MinAnimateSuppressor::acquire();
-        match target {
-            GenieTarget::Minimized => minimize_hwnd_group(hwnd, all_hwnds),
-            GenieTarget::Restored => {
-                restore_sync_with_focus_gate(hwnd, relaunch_path, focus_gen);
-            }
-        }
+        minimize_hwnd_group(hwnd, all_hwnds);
+    } else if target == GenieTarget::Restored {
+        let _min_anim = MinAnimateSuppressor::acquire();
+        restore_sync_with_focus_gate(hwnd, relaunch_path, focus_gen);
     }
     registry.settle(hwnd, now);
     if target == GenieTarget::Restored {

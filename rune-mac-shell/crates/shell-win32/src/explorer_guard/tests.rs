@@ -1224,6 +1224,9 @@ fn tray_cloak_sets_alpha_zero_transparent_across_primary_and_secondary_and_resto
         }
         assert_eq!(alpha, 0);
         assert_ne!(flags.0 & LWA_ALPHA.0, 0);
+        if let Some(dwm_flags) = read_dwm_cloaked(h) {
+            assert_ne!(dwm_flags, 0, "cloaked tray window should have DWMWA_CLOAKED != 0");
+        }
     }
 
     // Even if Explorer synchronously calls SW_SHOW on the secondary taskbar during primary-screen
@@ -1263,6 +1266,11 @@ fn tray_cloak_sets_alpha_zero_transparent_across_primary_and_secondary_and_resto
     );
     assert!(unsafe { IsWindowVisible(primary) }.as_bool());
     assert!(unsafe { IsWindowVisible(secondary) }.as_bool());
+    for h in [primary, secondary] {
+        if let Some(dwm_flags) = read_dwm_cloaked(h) {
+            assert_eq!(dwm_flags, 0, "restored tray window must clear DWMWA_CLOAK");
+        }
+    }
 }
 
 #[test]
@@ -1332,4 +1340,150 @@ fn suppress_discovered_tray_hwnd_tracks_cloaks_hides_and_emergency_restores() {
     assert!(!is_tray_hwnd_cloaked(sec));
     assert_eq!(unsafe { GetWindowLongPtrW(sec, GWL_EXSTYLE) }, orig_ex);
     assert!(unsafe { IsWindowVisible(sec) }.as_bool());
+}
+
+#[test]
+fn tray_cloak_ledger_dual_layer_and_update_layered_fallback_restore_symmetrically() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use windows::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW};
+
+    struct MockWin {
+        ex_style: isize,
+        layered: Option<SavedTrayLayeredAttrs>,
+        can_read_layered: bool,
+        allow_dwm: bool,
+        dwm_cloaked: u32,
+        write_ex_calls: usize,
+        write_lwa_calls: usize,
+    }
+    struct MockOps(RefCell<HashMap<isize, MockWin>>);
+    impl TrayCloakOps for MockOps {
+        fn is_live_root_window(&self, raw: isize) -> bool {
+            self.0.borrow().contains_key(&raw)
+        }
+        fn read_ex_style(&self, raw: isize) -> Option<isize> {
+            self.0.borrow().get(&raw).map(|w| w.ex_style)
+        }
+        fn write_ex_style(&self, raw: isize, ex_style: isize) -> bool {
+            let mut m = self.0.borrow_mut();
+            let Some(w) = m.get_mut(&raw) else { return false };
+            w.ex_style = ex_style;
+            w.write_ex_calls += 1;
+            true
+        }
+        fn read_layered_attrs(&self, raw: isize) -> Option<SavedTrayLayeredAttrs> {
+            self.0.borrow().get(&raw).and_then(|w| w.can_read_layered.then_some(w.layered).flatten())
+        }
+        fn write_layered_attrs(&self, raw: isize, attrs: SavedTrayLayeredAttrs) -> bool {
+            let mut m = self.0.borrow_mut();
+            let Some(w) = m.get_mut(&raw) else { return false };
+            w.layered = Some(attrs);
+            w.write_lwa_calls += 1;
+            true
+        }
+        fn read_dwm_cloaked(&self, raw: isize) -> Option<u32> {
+            self.0.borrow().get(&raw).map(|w| w.dwm_cloaked)
+        }
+        fn set_dwm_cloak(&self, raw: isize, cloaked: bool) -> bool {
+            let mut m = self.0.borrow_mut();
+            let Some(w) = m.get_mut(&raw) else { return false };
+            if !w.allow_dwm {
+                return false;
+            }
+            w.dwm_cloaked = u32::from(cloaked);
+            true
+        }
+    }
+
+    let base_ex = WS_EX_TOOLWINDOW.0 as isize;
+    let ulw_ex = (WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0) as isize;
+    let mut map = HashMap::new();
+    map.insert(0x101, MockWin { ex_style: base_ex, layered: None, can_read_layered: true, allow_dwm: true, dwm_cloaked: 0, write_ex_calls: 0, write_lwa_calls: 0 });
+    map.insert(0x102, MockWin { ex_style: ulw_ex, layered: None, can_read_layered: false, allow_dwm: true, dwm_cloaked: 0, write_ex_calls: 0, write_lwa_calls: 0 });
+    map.insert(0x103, MockWin { ex_style: ulw_ex, layered: None, can_read_layered: false, allow_dwm: false, dwm_cloaked: 0, write_ex_calls: 0, write_lwa_calls: 0 });
+    let ops = MockOps(RefCell::new(map));
+    let mut ledger = TrayCloakLedger::default();
+
+    // 1. Standard taskbar applies both layered cloak and DWMWA_CLOAK, repairs drift, restores both.
+    assert!(ledger.cloak(0x101, &ops));
+    assert_eq!(ledger.record_for(0x101), Some(SavedTrayCloak { orig_ex_style: base_ex, orig_layered: None, layered_applied: true, dwm_cloaked: true }));
+    {
+        let mut m = ops.0.borrow_mut();
+        let w = m.get_mut(&0x101).unwrap();
+        assert_eq!(w.ex_style, base_ex | TRAY_CLOAK_EX_BITS);
+        assert_eq!(w.layered.map(|a| a.alpha), Some(0));
+        assert_eq!(w.dwm_cloaked, 1);
+        w.dwm_cloaked = 0;
+        w.layered = Some(SavedTrayLayeredAttrs { color_key: 0, alpha: 255, flags: LWA_ALPHA.0 });
+    }
+    assert!(ledger.cloak(0x101, &ops));
+    assert_eq!(ops.0.borrow().get(&0x101).unwrap().dwm_cloaked, 1);
+    assert_eq!(ops.0.borrow().get(&0x101).unwrap().layered.map(|a| a.alpha), Some(0));
+    assert!(ledger.uncloak(0x101, &ops));
+    assert_eq!(ops.0.borrow().get(&0x101).unwrap().dwm_cloaked, 0);
+    assert_eq!(ops.0.borrow().get(&0x101).unwrap().ex_style, base_ex);
+
+    // 2. UpdateLayeredWindow taskbar skips layered mutation yet succeeds via DWMWA_CLOAK.
+    assert!(ledger.cloak(0x102, &ops));
+    assert_eq!(ledger.record_for(0x102), Some(SavedTrayCloak { orig_ex_style: ulw_ex, orig_layered: None, layered_applied: false, dwm_cloaked: true }));
+    assert_eq!(ops.0.borrow().get(&0x102).unwrap().dwm_cloaked, 1);
+    assert_eq!(ops.0.borrow().get(&0x102).unwrap().write_ex_calls, 0);
+    assert_eq!(ops.0.borrow().get(&0x102).unwrap().write_lwa_calls, 0);
+
+    // 3. When both layers fail, no stale entry is left behind.
+    assert!(!ledger.cloak(0x103, &ops));
+    assert!(!ledger.contains(0x103));
+
+    ledger.restore_all(&ops);
+    assert_eq!(ledger.len(), 0);
+    assert_eq!(ops.0.borrow().get(&0x102).unwrap().dwm_cloaked, 0);
+    assert_eq!(ops.0.borrow().get(&0x102).unwrap().write_ex_calls, 0);
+    assert_eq!(ops.0.borrow().get(&0x102).unwrap().write_lwa_calls, 0);
+}
+
+#[test]
+fn tray_hide_outcome_diagnostics_and_ensure_hidden_if_guarded() {
+    let ok_outcome = TrayHideOutcome {
+        hwnd: 0x1111,
+        pid: 4242,
+        cloaked: true,
+        show_async_ok: true,
+        set_pos_ok: true,
+        sync_hide_attempted: false,
+        sync_hide_ok: false,
+        still_visible: false,
+        last_error: 0,
+    };
+    assert!(!ok_outcome.needs_followup());
+    let ok_msg = ok_outcome.format_diagnostic("win_event");
+    assert!(ok_msg.contains("re-hid resurfaced native taskbar"));
+    assert!(ok_msg.contains("pid=4242") && ok_msg.contains("still_visible=false"));
+
+    let fail_outcome = TrayHideOutcome {
+        hwnd: 0x2222,
+        pid: 4242,
+        cloaked: true,
+        show_async_ok: true,
+        set_pos_ok: false,
+        sync_hide_attempted: true,
+        sync_hide_ok: false,
+        still_visible: true,
+        last_error: 5,
+    };
+    assert!(fail_outcome.needs_followup());
+    let fail_msg = fail_outcome.format_diagnostic("win_event");
+    assert!(!fail_msg.contains("re-hid"), "must not misreport failed hide: {fail_msg}");
+    assert!(
+        fail_msg.contains("failed to hide")
+            && fail_msg.contains("hwnd=0x2222")
+            && fail_msg.contains("pid=4242")
+            && fail_msg.contains("still_visible=true")
+            && fail_msg.contains("last_error=0x00000005")
+    );
+
+    // When unguarded (`HID_SHELL_WINDOWS == false`), `ensure_taskbars_hidden_if_guarded` is a no-op.
+    let _state_guard = lock_test_state();
+    HID_SHELL_WINDOWS.store(false, Ordering::Release);
+    ensure_taskbars_hidden_if_guarded();
 }

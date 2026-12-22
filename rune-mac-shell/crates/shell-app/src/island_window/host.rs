@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use rune::{AnyWindowSpec, App, AppHandle, AppSpec, WindowSpec};
+use shell_island_core::LiveActivityEntry;
 use shell_ui::UiLocale;
 use shell_ui::island::{
     IslandCallbacks, IslandMediaActivity, IslandSystemHudActivity, NanoIslandState,
@@ -14,9 +15,10 @@ use crate::app::bootstrap::{extract_win32_hwnd, shell_overlay_window_options};
 use crate::startup::StartupLaunchConfig;
 use crate::state::{IslandRuntimeHooks, ShellRuntime};
 
-use super::config::prefs_to_ui_config;
+use super::config::{prefs_to_ui_config, prefs_to_v2_config};
 use super::controller::{IslandFrameSnapshot, NanoIslandController};
 use super::data_bridge::dispatch_island_widget_action;
+use super::module_hub::IslandModuleHub;
 use super::scenes::{ISLAND_SCENES, resolve_headless_island_size_dip};
 
 /// Builds the Rune `App<NanoIslandState>` with strict zero-FPS polling and all 14 headless scenes.
@@ -28,6 +30,7 @@ pub(crate) fn build_island_app(
 ) -> (App<NanoIslandState>, AppHandle<NanoIslandState>, (f32, f32)) {
     let size_dip = resolve_headless_island_size_dip(is_headless, launch_cfg);
     let initial_cfg = prefs_to_ui_config(initial_prefs);
+    let initial_v2 = prefs_to_v2_config(initial_prefs);
     let spec = AppSpec {
         scenes: ISLAND_SCENES,
         poll: Some(nano_island_poll),
@@ -43,6 +46,7 @@ pub(crate) fn build_island_app(
         .frame_latency(1)
         .init(move || {
             let mut st = NanoIslandState::new(initial_cfg);
+            st.v2 = initial_v2;
             st.locale = initial_locale;
             st.canvas_size_dip = size_dip;
             st
@@ -136,11 +140,16 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     let ctrl_clone = Arc::clone(controller);
     runtime.register_island_controller(ctrl_clone);
 
-    if let Ok(mut ctrl) = controller.lock() {
+    let module_hub = if let Ok(mut ctrl) = controller.lock() {
         ctrl.bind_handle(island_handle.clone());
-    }
+        let hub = ctrl.module_hub();
+        hub.bind_runtime_and_handle(Arc::downgrade(runtime), island_handle.clone());
+        Some(hub)
+    } else {
+        None
+    };
 
-    let callbacks = build_island_callbacks(runtime, controller);
+    let callbacks = build_island_callbacks(runtime, controller, module_hub, island_handle);
     let init_dark = runtime.effective_dark_theme();
     let init_rt = runtime.effective_reduce_transparency();
     let init_rm = runtime.effective_reduce_motion();
@@ -172,9 +181,25 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     }
 }
 
+fn build_hub_action_callback(
+    module_hub: Option<Arc<IslandModuleHub>>,
+    island_handle: &AppHandle<NanoIslandState>,
+) -> Option<shell_ui::island::IslandHubActionCallback> {
+    let hub_handle = island_handle.clone();
+    module_hub.map(|hub| -> shell_ui::island::IslandHubActionCallback {
+        Arc::new(move |action| {
+            let _ = hub.dispatch_action(action);
+            let snap = hub.snapshot();
+            hub_handle.update(move |st, _| st.set_hub_snapshot(snap));
+        })
+    })
+}
+
 fn build_island_callbacks(
     runtime: &Arc<ShellRuntime>,
     controller: &Arc<Mutex<NanoIslandController>>,
+    module_hub: Option<Arc<IslandModuleHub>>,
+    island_handle: &AppHandle<NanoIslandState>,
 ) -> IslandCallbacks {
     let rt_prev = Arc::downgrade(runtime);
     let rt_play = Arc::downgrade(runtime);
@@ -192,34 +217,26 @@ fn build_island_callbacks(
     let ctrl_hits = Arc::downgrade(controller);
     let rt_phase = Arc::downgrade(runtime);
     let ctrl_phase = Arc::downgrade(controller);
+    let on_hub_action = build_hub_action_callback(module_hub, island_handle);
 
     IslandCallbacks {
         on_media_prev: Some(Arc::new(move || {
-            if let Some(rt) = rt_prev.upgrade() {
-                rt.media_skip_previous();
-            }
+            if let Some(rt) = rt_prev.upgrade() { rt.media_skip_previous(); }
         })),
         on_media_play_pause: Some(Arc::new(move || {
-            if let Some(rt) = rt_play.upgrade() {
-                rt.media_toggle_play_pause();
-            }
+            if let Some(rt) = rt_play.upgrade() { rt.media_toggle_play_pause(); }
         })),
         on_media_next: Some(Arc::new(move || {
-            if let Some(rt) = rt_next.upgrade() {
-                rt.media_skip_next();
-            }
+            if let Some(rt) = rt_next.upgrade() { rt.media_skip_next(); }
         })),
         on_widget_action: Some(Arc::new(move |token| {
-            if let Some(rt) = rt_widget.upgrade() {
-                dispatch_island_widget_action(token, &rt);
-            }
+            if let Some(rt) = rt_widget.upgrade() { dispatch_island_widget_action(token, &rt); }
         })),
         on_detach_module: Some(Arc::new(move |widget_id, pos_dip| {
             if let (Some(rt), Some(ctrl_arc)) = (rt_detach.upgrade(), ctrl_detach.upgrade())
                 && let Ok(mut ctrl) = ctrl_arc.lock()
             {
-                let weak = Arc::downgrade(&ctrl_arc);
-                ctrl.detach_module_from_main(&widget_id, pos_dip, &rt, &weak);
+                ctrl.detach_module_from_main(&widget_id, pos_dip, &rt, &Arc::downgrade(&ctrl_arc));
             }
         })),
         on_merge_module: Some(Arc::new(move |widget_id| {
@@ -230,9 +247,7 @@ fn build_island_callbacks(
             }
         })),
         on_drag_main_island: Some(Arc::new(move |_| {
-            let Some(cursor_px) = get_cursor_pos_px() else {
-                return;
-            };
+            let Some(cursor_px) = get_cursor_pos_px() else { return; };
             if let (Some(rt), Some(ctrl_arc)) = (rt_drag.upgrade(), ctrl_drag.upgrade())
                 && let Ok(mut ctrl) = ctrl_arc.lock()
             {
@@ -256,9 +271,7 @@ fn build_island_callbacks(
             }
         })),
         on_recall_all_detached: Some(Arc::new(move || {
-            if let Some(rt) = rt_recall.upgrade() {
-                rt.recall_all_detached_islands();
-            }
+            if let Some(rt) = rt_recall.upgrade() { rt.recall_all_detached_islands(); }
         })),
         on_hit_rects_changed: Some(Arc::new(move |rects| {
             if let Some(ctrl_arc) = ctrl_hits.upgrade()
@@ -274,6 +287,7 @@ fn build_island_callbacks(
                 ctrl.on_phase_changed(next_phase, &rt);
             }
         })),
+        on_hub_action,
     }
 }
 
@@ -422,6 +436,25 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             .try_lock()
             .map(|ctrl| ctrl.all_hwnds())
             .unwrap_or_default()
+    }
+
+    fn push_live_activity(&self, entry: LiveActivityEntry) {
+        if let Ok(ctrl) = self.controller.try_lock() {
+            ctrl.module_hub().push_live_activity(entry);
+        }
+    }
+
+    fn finish_live_activity(&self, task_id: &str) {
+        if let Ok(ctrl) = self.controller.try_lock() {
+            ctrl.module_hub().finish_live_activity(task_id);
+        }
+    }
+
+    fn ingest_im_notification(&self, app_id: &str, title: &str, body: &str) {
+        if let Ok(ctrl) = self.controller.try_lock() {
+            ctrl.module_hub()
+                .ingest_im_notification(app_id, title, body);
+        }
     }
 
     fn shutdown(&self) {

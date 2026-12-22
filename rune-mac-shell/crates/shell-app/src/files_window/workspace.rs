@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Weak};
 
-use shell_files::{BrowseLocation, ConflictPolicy, FileEntry};
+use shell_files::{BrowseLocation, ConflictPolicy, FileEntry, ShellMenuItem};
 use shell_ui::files::{
-    FilesContextMenuState, FilesEntryIconKind, FilesQuickLookState, NanoFilesState,
-    QuickLookPreviewKind,
+    FilesContextMenuState, FilesEntryIconKind, FilesQuickLookState, FilesShellMenuEntry,
+    NanoFilesState, QuickLookPreviewKind,
 };
 use shell_win32::{FilesDropEffect, FilesDropEvent};
 
@@ -571,16 +571,18 @@ impl FilesWindowController {
                     });
                 }
 
-                let Ok(items) = sta.query_system_context_menu(target_clone) else {
-                    return;
+                let items = match sta.query_system_context_menu(target_clone.clone()) {
+                    Ok(items) => items,
+                    Err(err) => {
+                        eprintln!(
+                            "[shell-app] NanoFiles query_system_context_menu failed for '{}': {err}",
+                            target_clone.display()
+                        );
+                        return;
+                    }
                 };
-                let extra: Vec<(u32, String)> = items
-                    .into_iter()
-                    .filter(|i| !i.is_separator && i.enabled)
-                    .filter_map(|i| i.command_id.map(|cid| (cid, i.label)))
-                    .take(12)
-                    .collect();
-                if extra.is_empty() {
+                let shell_extensions = map_shell_menu_entries(&items);
+                if shell_extensions.is_empty() {
                     return;
                 }
                 handle.update(move |st, _| {
@@ -593,11 +595,90 @@ impl FilesWindowController {
                         })
                         .unwrap_or(false);
                     if still_same && st.context_menu.open {
-                        st.context_menu.extra_shell_items = extra;
+                        st.context_menu.shell_extensions = shell_extensions;
                     }
                 });
             });
     }
+}
+
+const MAX_UI_TOP_LEVEL_SHELL_ITEMS: usize = 64;
+const MAX_UI_TOTAL_SHELL_ITEMS: usize = 128;
+
+/// Maps hierarchical `shell-files` Windows Shell menu items into pure-UI entries, preserving
+/// cascading submenus (e.g. WinRAR, TortoiseSVN), deduplicating separators, and bounding total
+/// entries without truncating away installed extensions at 12 items.
+pub(super) fn map_shell_menu_entries(items: &[ShellMenuItem]) -> Vec<FilesShellMenuEntry> {
+    let mut total = 0usize;
+    map_shell_menu_entries_inner(items, true, &mut total)
+}
+
+fn map_shell_menu_entries_inner(
+    items: &[ShellMenuItem],
+    is_top_level: bool,
+    total: &mut usize,
+) -> Vec<FilesShellMenuEntry> {
+    let mut out: Vec<FilesShellMenuEntry> = Vec::new();
+    let mut top_level_count = 0usize;
+
+    for item in items {
+        if *total >= MAX_UI_TOTAL_SHELL_ITEMS
+            || (is_top_level && top_level_count >= MAX_UI_TOP_LEVEL_SHELL_ITEMS)
+        {
+            break;
+        }
+        if item.is_separator {
+            if out.last().is_some_and(|prev| !prev.is_separator) {
+                out.push(FilesShellMenuEntry {
+                    label: String::new(),
+                    command_id: None,
+                    enabled: false,
+                    is_separator: true,
+                    children: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if !item.children.is_empty() {
+            if !item.enabled {
+                continue;
+            }
+            let children = map_shell_menu_entries_inner(&item.children, false, total);
+            if !children.is_empty() {
+                out.push(FilesShellMenuEntry {
+                    label: item.label.clone(),
+                    command_id: None,
+                    enabled: true,
+                    is_separator: false,
+                    children,
+                });
+                if is_top_level {
+                    top_level_count += 1;
+                }
+            }
+            continue;
+        }
+        if item.enabled
+            && let Some(cmd_id) = item.command_id
+        {
+            *total += 1;
+            if is_top_level {
+                top_level_count += 1;
+            }
+            out.push(FilesShellMenuEntry {
+                label: item.label.clone(),
+                command_id: Some(cmd_id),
+                enabled: true,
+                is_separator: false,
+                children: Vec::new(),
+            });
+        }
+    }
+
+    while out.last().is_some_and(|entry| entry.is_separator) {
+        out.pop();
+    }
+    out
 }
 
 fn load_cached_open_with_icon(

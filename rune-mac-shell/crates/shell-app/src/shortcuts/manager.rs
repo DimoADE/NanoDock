@@ -11,9 +11,9 @@ use shell_compositor::{
 use shell_ui::UiLocale;
 use shell_ui::settings_window::{Change, Label, ShortcutStatus};
 use shell_win32::{
-    ParsedShortcut, SHORTCUT_ACTION_COUNT, ShortcutAction, ShortcutSettings, ShortcutTrigger,
-    WinEHotkeyHook, WinStartMenuHook, allow_set_foreground_window_any, get_cursor_pos_px, log_warn,
-    parse_shortcut_chord,
+    ParsedShortcut, Preferences, SHORTCUT_ACTION_COUNT, ShortcutAction, ShortcutSettings,
+    ShortcutTrigger, WinEHotkeyHook, WinStartMenuHook, allow_set_foreground_window_any,
+    get_cursor_pos_px, log_warn, parse_shortcut_chord,
 };
 
 use crate::popovers::PopoverController;
@@ -113,6 +113,107 @@ fn builtin_reserved_chords(locale: UiLocale) -> Vec<(ParsedShortcut, String)> {
         }
     }
     out
+}
+
+pub(crate) fn is_action_module_enabled(action: ShortcutAction, prefs: &Preferences) -> bool {
+    match action {
+        ShortcutAction::OpenDock
+        | ShortcutAction::OpenTray
+        | ShortcutAction::OpenLauncher
+        | ShortcutAction::OpenNotifications
+        | ShortcutAction::RadialMenu
+        | ShortcutAction::OpenSpotlight
+        | ShortcutAction::OpenMonitor => true,
+        ShortcutAction::OpenFiles => prefs.files.enabled,
+        ShortcutAction::CaptureScreenshot | ShortcutAction::OpenShotHistory => prefs.shot.enabled,
+        ShortcutAction::OpenSearch => prefs.search.enabled,
+        ShortcutAction::OpenArchive => prefs.archive.enabled,
+        ShortcutAction::OpenAppManager => prefs.app_manager.enabled,
+        ShortcutAction::ToggleIsland => prefs.island.enabled,
+    }
+}
+
+pub(super) struct ShortcutApplyPlan {
+    pub(super) statuses: [ShortcutStatus; SHORTCUT_ACTION_COUNT],
+    pub(super) pending_specs: Vec<(ShortcutAction, i32, ParsedShortcut, &'static str)>,
+    pub(super) radial_middle_chord: Option<ParsedShortcut>,
+}
+
+pub(super) fn plan_shortcut_registrations(
+    prefs: &Preferences,
+    cfg: &ShortcutSettings,
+    locale: UiLocale,
+    is_headless: bool,
+    probe_available: impl Fn(u32, u32) -> bool,
+) -> ShortcutApplyPlan {
+    let reserved = builtin_reserved_chords(locale);
+    let mut statuses = empty_statuses();
+    let mut claimed: Vec<(ParsedShortcut, String)> = Vec::new();
+    let mut pending_specs: Vec<(ShortcutAction, i32, ParsedShortcut, &'static str)> = Vec::new();
+    let mut radial_middle_chord = None;
+
+    for (action, id, static_name) in ACTION_SPECS {
+        let idx = action.index();
+        if !is_action_module_enabled(action, prefs) {
+            statuses[idx] = ShortcutStatus::Disabled;
+            continue;
+        }
+        let binding = cfg.binding(action);
+        let Some(parsed) = binding.parsed() else {
+            statuses[idx] = ShortcutStatus::Invalid;
+            continue;
+        };
+        // Only RadialMenu supports MiddleMouseHold; other actions require a keyboard key.
+        if matches!(parsed.trigger, ShortcutTrigger::MiddleMouseHold)
+            && action != ShortcutAction::RadialMenu
+        {
+            statuses[idx] = ShortcutStatus::Invalid;
+            continue;
+        }
+        if let Some((_, other_name)) = reserved.iter().find(|(r, _)| *r == parsed) {
+            statuses[idx] = ShortcutStatus::ConflictWithApp(other_name.clone());
+            continue;
+        }
+        if let Some((_, other_name)) = claimed.iter().find(|(c, _)| *c == parsed) {
+            statuses[idx] = ShortcutStatus::ConflictWithApp(other_name.clone());
+            continue;
+        }
+        claimed.push((parsed, action_label(action).text(locale).to_owned()));
+
+        match parsed.trigger {
+            ShortcutTrigger::MiddleMouseHold => {
+                if binding.enabled {
+                    radial_middle_chord = Some(parsed);
+                    statuses[idx] = ShortcutStatus::Available;
+                } else {
+                    statuses[idx] = ShortcutStatus::Disabled;
+                }
+            }
+            ShortcutTrigger::Key(vk) => {
+                if binding.enabled && !is_headless {
+                    pending_specs.push((action, id, parsed, static_name));
+                } else if !is_headless {
+                    statuses[idx] = if probe_available(parsed.modifiers, vk) {
+                        ShortcutStatus::Disabled
+                    } else {
+                        ShortcutStatus::OccupiedBySystem
+                    };
+                } else {
+                    statuses[idx] = if binding.enabled {
+                        ShortcutStatus::Available
+                    } else {
+                        ShortcutStatus::Disabled
+                    };
+                }
+            }
+        }
+    }
+
+    ShortcutApplyPlan {
+        statuses,
+        pending_specs,
+        radial_middle_chord,
+    }
 }
 
 fn empty_statuses() -> [ShortcutStatus; SHORTCUT_ACTION_COUNT] {
@@ -305,80 +406,38 @@ impl ShortcutManager {
         }
 
         let locale = runtime.locale();
-        let reserved = builtin_reserved_chords(locale);
-        let mut statuses = empty_statuses();
-        let mut claimed: Vec<(ParsedShortcut, String)> = Vec::new();
-        let mut pending_specs: Vec<(ShortcutAction, i32, ParsedShortcut, &'static str)> = Vec::new();
+        let prefs = runtime
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .clone();
+        let ShortcutApplyPlan {
+            mut statuses,
+            pending_specs,
+            radial_middle_chord,
+        } = plan_shortcut_registrations(
+            &prefs,
+            cfg,
+            locale,
+            runtime.is_headless,
+            probe_hotkey_available,
+        );
 
-        for (action, id, static_name) in ACTION_SPECS {
-            let idx = action.index();
-            let binding = cfg.binding(action);
-            let Some(parsed) = binding.parsed() else {
-                statuses[idx] = ShortcutStatus::Invalid;
-                continue;
-            };
-            // Only RadialMenu supports MiddleMouseHold; other actions require a keyboard key.
-            if matches!(parsed.trigger, ShortcutTrigger::MiddleMouseHold)
-                && action != ShortcutAction::RadialMenu
-            {
-                statuses[idx] = ShortcutStatus::Invalid;
-                continue;
-            }
-            if let Some((_, other_name)) = reserved.iter().find(|(r, _)| *r == parsed) {
-                statuses[idx] = ShortcutStatus::ConflictWithApp(other_name.clone());
-                continue;
-            }
-            if let Some((_, other_name)) = claimed.iter().find(|(c, _)| *c == parsed) {
-                statuses[idx] = ShortcutStatus::ConflictWithApp(other_name.clone());
-                continue;
-            }
-            claimed.push((parsed, action_label(action).text(locale).to_owned()));
-
-            match parsed.trigger {
-                ShortcutTrigger::MiddleMouseHold => {
-                    if binding.enabled {
-                        if let Ok(mut mid_slot) = self.radial_middle_chord.lock() {
-                            *mid_slot = Some(parsed);
-                        }
-                        statuses[idx] = ShortcutStatus::Available;
-                    } else {
-                        statuses[idx] = ShortcutStatus::Disabled;
-                    }
-                }
-                ShortcutTrigger::Key(vk) => {
-                    if binding.enabled && !runtime.is_headless {
-                        pending_specs.push((action, id, parsed, static_name));
-                    } else if !runtime.is_headless {
-                        statuses[idx] = if probe_hotkey_available(parsed.modifiers, vk) {
-                            ShortcutStatus::Disabled
-                        } else {
-                            ShortcutStatus::OccupiedBySystem
-                        };
-                    } else {
-                        statuses[idx] = if binding.enabled {
-                            ShortcutStatus::Available
-                        } else {
-                            ShortcutStatus::Disabled
-                        };
-                    }
-                }
-            }
+        if let Some(parsed) = radial_middle_chord
+            && let Ok(mut mid_slot) = self.radial_middle_chord.lock()
+        {
+            *mid_slot = Some(parsed);
         }
 
         if !pending_specs.is_empty() && !runtime.is_headless {
             self.register_keyboard_hotkeys(&pending_specs, &mut statuses);
         }
 
-        let files_prefs = runtime.files_preferences();
-        let want_win_e = files_prefs.enabled && files_prefs.intercept_win_e && !runtime.is_headless;
-        let intercept_win_start = runtime
-            .settings_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settings()
-            .preferences
-            .intercept_win_start_menu;
-        let want_win_start = intercept_win_start && !runtime.is_headless;
+        let want_win_e =
+            prefs.files.enabled && prefs.files.intercept_win_e && !runtime.is_headless;
+        let want_win_start = prefs.intercept_win_start_menu && !runtime.is_headless;
 
         shell_win32::set_win_start_out_of_process_relay_enabled(!runtime.is_headless);
         self.reconcile_win_e_hook(want_win_e);
@@ -386,6 +445,9 @@ impl ShortcutManager {
 
         if let Ok(mut slot) = self.statuses.lock() {
             *slot = statuses;
+        }
+        if !runtime.is_headless {
+            shell_win32::ensure_taskbars_hidden_if_guarded();
         }
     }
 

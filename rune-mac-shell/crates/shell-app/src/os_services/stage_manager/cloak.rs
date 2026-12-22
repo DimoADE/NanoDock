@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::Duration;
 
 use shell_win32::{
     CLOAK_LAYERED_ALPHA, LWA_ALPHA_FLAG, LayeredWindowOps, MinAnimateSuppressor,
@@ -180,10 +181,15 @@ pub struct WindowCloakEntry {
     pub method: CloakMethod,
 }
 
-/// Strips transient `WS_EX_TRANSPARENT` click-through pollution from a captured `orig_ex_style`.
+/// Post-handoff delay for Stage Manager-initiated async `SC_MINIMIZE` / `SC_RESTORE` suppression
+/// when the persistent session guard is not held (e.g. during `reduce_motion` or disable teardown).
+const MIN_ANIMATE_ASYNC_OP_DELAY: Duration = Duration::from_millis(250);
+
+/// Strips transient `WS_EX_TRANSPARENT` click-through and `WS_EX_TOPMOST` Z-band pollution
+/// from a captured `orig_ex_style` so Stage Manager never replays topmost onto normal app windows.
 #[inline]
 pub fn sanitize_captured_orig_ex_style(ex_style: isize) -> isize {
-    ex_style & !(WS_EX_TRANSPARENT.0 as isize)
+    ex_style & !((WS_EX_TRANSPARENT.0 | WS_EX_TOPMOST.0) as isize)
 }
 
 /// Returns `true` only when a landed window is live, non-iconic, non-maximized, and carries
@@ -329,6 +335,26 @@ impl WindowCloakTable {
             CloakMethod::MinimizedFallback { saved_normal_rect_px, .. } => saved_normal_rect_px,
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_cloak_entry(&mut self, hwnd: isize, method: CloakMethod) {
+        self.entries.insert(hwnd, WindowCloakEntry { hwnd, method });
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_clean_orig_style(
+        &mut self,
+        hwnd: isize,
+        ex_style: isize,
+        lwa: Option<SavedLayeredAttributes>,
+    ) {
+        self.clean_orig_ex_styles.insert(hwnd, (ex_style, lwa));
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_clean_orig_style(&self, hwnd: isize) -> bool {
+        self.clean_orig_ex_styles.contains_key(&hwnd)
     }
 }
 
@@ -514,7 +540,7 @@ fn try_cloak_layered_alpha(
         return false;
     };
     let (orig_ex_style, saved_lwa) = if let Some(&(clean_ex, clean_lwa)) = table.clean_orig_ex_styles.get(&raw_hwnd) {
-        (clean_ex, clean_lwa)
+        (sanitize_captured_orig_ex_style(clean_ex), clean_lwa)
     } else {
         let had = (raw_ex_style & WS_EX_LAYERED_BIT) != 0;
         let lwa = had
@@ -655,7 +681,7 @@ fn try_cloak_minimize_fallback(
     let ok = if unsafe { IsIconic(hwnd).as_bool() } {
         true
     } else {
-        let _min_sup = MinAnimateSuppressor::acquire();
+        let _min_sup = MinAnimateSuppressor::acquire_with_delay(MIN_ANIMATE_ASYNC_OP_DELAY);
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
         let has_sysmenu = (style & WS_SYSMENU.0) != 0;
         match choose_minimize_cloak_path(is_elevated_uipi) {
@@ -803,7 +829,8 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) {
             }
             Some(CloakMethod::MinimizedFallback { was_maximized, .. }) => {
                 if unsafe { IsIconic(hwnd).as_bool() } {
-                    let _min_sup = MinAnimateSuppressor::acquire();
+                    let _min_sup =
+                        MinAnimateSuppressor::acquire_with_delay(MIN_ANIMATE_ASYNC_OP_DELAY);
                     let mut wp = WINDOWPLACEMENT {
                         length: size_of::<WINDOWPLACEMENT>() as u32,
                         ..Default::default()
@@ -820,7 +847,8 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) {
             }
             Some(CloakMethod::LayeredAlpha { .. }) | None => {
                 if unsafe { IsIconic(hwnd).as_bool() } {
-                    let _min_sup = MinAnimateSuppressor::acquire();
+                    let _min_sup =
+                        MinAnimateSuppressor::acquire_with_delay(MIN_ANIMATE_ASYNC_OP_DELAY);
                     let _ = restore_minimized_window_atomic(raw);
                 }
             }
@@ -863,59 +891,89 @@ fn batch_commit_zorder(live: &[isize]) {
     }
 }
 
+/// Testable core of [`restore_styles_and_wal`]: restores styles, DWM transitions, and WAL ONLY
+/// for windows actually present in `table.entries` (never replaying cached `clean_orig_ex_styles`
+/// onto uncloaked windows) and clears any cached `clean_orig_ex_styles` entry upon reveal.
+pub(super) fn restore_styles_and_wal_with_ops(
+    live: &[isize],
+    table: &mut WindowCloakTable,
+    wal: Option<&WatchdogShmGuard>,
+    ops: &dyn LayeredWindowOps,
+    mut on_style_mutated: impl FnMut(isize),
+    mut on_finish_cloaked: impl FnMut(isize),
+) {
+    for &raw in live {
+        let clean_backup = table.clean_orig_ex_styles.remove(&raw);
+        let Some(entry) = table.entries.remove(&raw) else {
+            // Window was not cloaked by Stage Manager: never replay cached styles or touch WAL.
+            continue;
+        };
+        let was_minimized_fallback =
+            matches!(entry.method, CloakMethod::MinimizedFallback { .. });
+        let (saved_ex, saved_lwa) = match entry.method {
+            CloakMethod::LayeredAlpha { orig_ex_style, orig_layered } => {
+                (Some(sanitize_captured_orig_ex_style(orig_ex_style)), orig_layered)
+            }
+            _ => match clean_backup {
+                Some((ex, lwa)) => (Some(sanitize_captured_orig_ex_style(ex)), lwa),
+                None => (None, None),
+            },
+        };
+        if !was_minimized_fallback
+            && reveal_self_heal_window_with_ops(ops, raw, saved_ex, saved_lwa)
+        {
+            on_style_mutated(raw);
+        }
+        on_finish_cloaked(raw);
+        if let Some(shm) = wal {
+            shm.table().unregister_after_reveal(raw);
+        }
+    }
+}
+
 fn restore_styles_and_wal(
     live: &[isize],
     table: &mut WindowCloakTable,
     wal: Option<&WatchdogShmGuard>,
 ) {
     let ops = Win32LayeredWindowOps;
-    for &raw in live {
-        let hwnd = HWND(raw as *mut c_void);
-        let entry_opt = table.entries.remove(&raw);
-        let was_minimized_fallback =
-            matches!(entry_opt.as_ref().map(|e| e.method), Some(CloakMethod::MinimizedFallback { .. }));
-        let clean_backup = table.clean_orig_ex_styles.get(&raw).copied();
-        let (saved_ex, saved_lwa) = match entry_opt.map(|e| e.method) {
-            Some(CloakMethod::LayeredAlpha { orig_ex_style, orig_layered }) => {
-                (Some(orig_ex_style), orig_layered)
+    restore_styles_and_wal_with_ops(
+        live,
+        table,
+        wal,
+        &ops,
+        |raw| {
+            let hwnd = HWND(raw as *mut c_void);
+            if !unsafe { IsIconic(hwnd).as_bool() } {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_FRAMECHANGED
+                            | SWP_SHOWWINDOW,
+                    );
+                }
             }
-            _ => match clean_backup {
-                Some((ex, lwa)) => (Some(ex), lwa),
-                None => (None, None),
-            },
-        };
-        if !was_minimized_fallback
-            && reveal_self_heal_window_with_ops(&ops, raw, saved_ex, saved_lwa)
-            && !unsafe { IsIconic(hwnd).as_bool() }
-        {
+        },
+        |raw| {
+            let hwnd = HWND(raw as *mut c_void);
+            let zero: u32 = 0;
             unsafe {
-                let _ = SetWindowPos(
+                let _ = DwmSetWindowAttribute(
                     hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE
-                        | SWP_NOSIZE
-                        | SWP_NOZORDER
-                        | SWP_NOACTIVATE
-                        | SWP_FRAMECHANGED
-                        | SWP_SHOWWINDOW,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&zero as *const u32).cast(),
+                    size_of::<u32>() as u32,
                 );
             }
-        }
-        let zero: u32 = 0;
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED,
-                (&zero as *const u32).cast(),
-                size_of::<u32>() as u32,
-            );
-        }
-        if let Some(shm) = wal {
-            shm.table().unregister_after_reveal(raw);
-        }
-    }
+        },
+    );
 }

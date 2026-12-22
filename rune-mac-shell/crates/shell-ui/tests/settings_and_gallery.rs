@@ -1099,11 +1099,42 @@ fn gallery_island_visual_studio_switches_updates_and_renders_cleanly() {
     );
     rt.frame(0.0);
 
-    // Click sidebar item to open NanoIsland WYSIWYG studio.
+    // Click sidebar item to open NanoIsland categorized visual component library.
     assert!(rt.find("gallery-island").is_some());
+    for slug in ["basic", "messages", "schedule", "ai", "utility", "control", "mail"] {
+        assert!(
+            rt.find(&format!("gallery-island-cat-{slug}")).is_some(),
+            "missing NanoIsland sidebar category {slug}"
+        );
+    }
     click(&mut rt, "gallery-island");
     assert!(rt.state.island_studio.active);
     assert!(!rt.state.workshop.active);
+    assert!(rt.find("gallery-island-catalog-workspace").is_some());
+
+    // Select AI category and toggle a catalog card.
+    click(&mut rt, "gallery-island-cat-ai");
+    assert!(rt.find("island-card-ai.dimo").is_some());
+    assert!(rt.find("island-card-toggle-ai.dimo").is_some());
+    click(&mut rt, "island-card-toggle-ai.dimo");
+    assert!(!rt
+        .state
+        .island_studio
+        .settings
+        .enabled_catalog_cards
+        .iter()
+        .any(|id| id == "ai.dimo"));
+    click(&mut rt, "island-card-toggle-ai.dimo");
+    assert!(rt
+        .state
+        .island_studio
+        .settings
+        .enabled_catalog_cards
+        .iter()
+        .any(|id| id == "ai.dimo"));
+
+    // Switch to Appearance & Behavior WYSIWYG preview + settings panel.
+    click(&mut rt, "island-view-settings");
     assert!(rt.find("gallery-island-pane").is_some());
     assert!(rt.find("gallery-island-stage").is_some());
     assert!(rt.find("gallery-island-live-host").is_some());
@@ -1146,21 +1177,15 @@ fn gallery_island_visual_studio_switches_updates_and_renders_cleanly() {
     assert_eq!(rt.state.island_studio.settings.shape_style, 0);
     assert!(rt.find("gallery-island-notch-frame").is_none());
 
-    // Switch through all 3 materials (LiquidGlass=0, Frosted=2, Classic=1) & Appearance (0/1/2).
-    let style_seg = rect_of(&rt, "gallery-island-style-mode");
-    let frosted_x = style_seg[0] + style_seg[2] * 0.50;
-    let style_y = style_seg[1] + style_seg[3] * 0.5;
-    rt.pointer_move(frosted_x, style_y);
-    rt.pointer_down(frosted_x, style_y);
-    rt.pointer_up(frosted_x, style_y);
-    rt.frame(0.03);
+    // Switch through all material skins (Frosted=2, Classic=1, CreamWarm=3, FloatingCloud=4).
+    click(&mut rt, "gallery-island-style-2");
     assert_eq!(rt.state.island_studio.settings.style_mode, 2);
-    let classic_x = style_seg[0] + style_seg[2] * 0.85;
-    rt.pointer_move(classic_x, style_y);
-    rt.pointer_down(classic_x, style_y);
-    rt.pointer_up(classic_x, style_y);
-    rt.frame(0.03);
+    click(&mut rt, "gallery-island-style-1");
     assert_eq!(rt.state.island_studio.settings.style_mode, 1);
+    click(&mut rt, "gallery-island-style-3");
+    assert_eq!(rt.state.island_studio.settings.style_mode, 3);
+    click(&mut rt, "gallery-island-style-4");
+    assert_eq!(rt.state.island_studio.settings.style_mode, 4);
 
     let scheme_seg = rect_of(&rt, "gallery-island-color-scheme");
     let light_x = scheme_seg[0] + scheme_seg[2] * 0.50;
@@ -1253,6 +1278,7 @@ fn gallery_island_visual_studio_switches_updates_and_renders_cleanly() {
                     ..Default::default()
                 };
                 g.select_island();
+                g.island_studio.show_settings_panel = true;
                 g.island_studio.settings.shape_style = shape_style;
                 g.island_studio.preview_mode = mode;
                 let mut preview_rt = Runtime::new(

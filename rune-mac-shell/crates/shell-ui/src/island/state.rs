@@ -224,15 +224,14 @@ impl NanoIslandState {
             ) => {
                 self.hub.devices.active_subtab = *tab;
             }
-            shell_island_core::IslandAction::DismissAlert(id) => {
+            shell_island_core::IslandAction::DismissAlert(id)
                 if self
                     .hub
                     .active_alert
                     .as_ref()
-                    .is_some_and(|a| a.id == *id)
-                {
-                    self.hub.active_alert = None;
-                }
+                    .is_some_and(|a| a.id == *id) =>
+            {
+                self.hub.active_alert = None;
             }
             _ => {}
         }
@@ -357,7 +356,7 @@ impl NanoIslandState {
             || self.v2.enable_performance
             || self.v2.enable_devices;
         if v2_any {
-            (436.0 * scale, 224.0 * scale)
+            (460.0 * scale, 254.0 * scale)
         } else {
             (ISLAND_EXPANDED_W_DIP * scale, ISLAND_EXPANDED_H_DIP * scale)
         }

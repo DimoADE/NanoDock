@@ -7,10 +7,11 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+    GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
     HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, IsWindowVisible, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX,
 };
 
 use crate::{CompositorError, Result};
@@ -85,6 +86,14 @@ pub trait TopmostZOrderOps {
     /// Returns `GWL_EXSTYLE` for `hwnd` (`GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32`).
     fn window_ex_style(&self, hwnd: isize) -> u32;
 
+    /// Returns `GWL_STYLE` for `hwnd` (`GetWindowLongPtrW(hwnd, GWL_STYLE) as u32`).
+    ///
+    /// Defaults to `0` so existing mocks that do not populate `GWL_STYLE` treat external
+    /// `WS_EX_TOPMOST` windows as legitimate floating overlays.
+    fn window_style(&self, _hwnd: isize) -> u32 {
+        0
+    }
+
     /// Returns the owning process ID for `hwnd` (`GetWindowThreadProcessId`), or `0` if unavailable.
     fn window_process_id(&self, hwnd: isize) -> u32;
 
@@ -132,6 +141,12 @@ impl TopmostZOrderOps for Win32TopmostZOrderOps {
     fn window_ex_style(&self, hwnd: isize) -> u32 {
         // SAFETY: Caller validates `hwnd` via `is_window` before reading styles.
         unsafe { GetWindowLongPtrW(HWND(hwnd as *mut _), GWL_EXSTYLE) as u32 }
+    }
+
+    #[inline]
+    fn window_style(&self, hwnd: isize) -> u32 {
+        // SAFETY: Caller validates `hwnd` via `is_window` before reading styles.
+        unsafe { GetWindowLongPtrW(HWND(hwnd as *mut _), GWL_STYLE) as u32 }
     }
 
     #[inline]
@@ -210,6 +225,21 @@ impl TopmostZOrderOps for Win32TopmostZOrderOps {
     }
 }
 
+/// Returns `true` when `style` + `ex_style` describe a standard top-level application main window
+/// (full `WS_CAPTION` titlebar + minimize or maximize box, without `WS_EX_TOOLWINDOW`) rather than
+/// a legitimate floating system overlay (Start Menu, tray popup, tooltip, screenshot mask, or tool
+/// palette). Such windows must not permanently block the Dock/MenuBar from raising above them if
+/// they carry `WS_EX_TOPMOST`.
+#[inline]
+fn is_topmost_standard_app_window(style: u32, ex_style: u32) -> bool {
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_min_or_max = (style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)) != 0;
+    has_caption && has_min_or_max
+}
+
 /// Pure, testable Z-order pre-check determining whether `shell_hwnd` needs a
 /// `SetWindowPos(HWND_TOPMOST)` call.
 ///
@@ -217,25 +247,28 @@ impl TopmostZOrderOps for Win32TopmostZOrderOps {
 /// - `shell_hwnd` is null/invalid (`0` or `!IsWindow`), OR
 /// - `shell_hwnd` still holds `WS_EX_TOPMOST` AND walking upward via `GW_HWNDPREV` (bounded by
 ///   [`MAX_TOPMOST_ZORDER_WALK_STEPS`] = 512) encounters **no** visible, uncloaked external
-///   non-topmost window above `shell_hwnd`.
+///   non-topmost window or standard application main window above `shell_hwnd`.
 ///
 /// Entries skipped while walking upward (`GW_HWNDPREV`):
 /// - Invalid handles (`!IsWindow`, e.g. destroyed concurrently mid-walk);
 /// - Same-process windows (`pid == GetCurrentProcessId()`, e.g. our own MenuBar / Dock / Popover /
 ///   Spotlight / AppsLauncher overlays);
-/// - Legitimate external topmost overlays (`(GWL_EXSTYLE & WS_EX_TOPMOST) != 0`);
 /// - Invisible windows (`!IsWindowVisible`): never composited by DWM, and Windows 11 keeps hidden
 ///   IME / system helper windows permanently in elevated ZBID bands above `ZBID_DESKTOP` topmost
 ///   windows — failing to skip them would falsely trigger `true` on every call;
+/// - Legitimate external topmost overlays (`(GWL_EXSTYLE & WS_EX_TOPMOST) != 0` that are not
+///   standard `WS_CAPTION` + `WS_MINIMIZEBOX | WS_MAXIMIZEBOX` application main windows, e.g.
+///   Start Menu, tray popups, tooltips, screenshot overlays, and `WS_EX_TOOLWINDOW` palettes);
 /// - DWM-cloaked windows (`DWMWA_CLOAKED != 0`): Windows 11 keeps closed UWP/Shell surfaces
 ///   (Start Menu, SearchHost, TextInputHost) in elevated ZBID bands with `WS_VISIBLE` set and
 ///   `DWMWA_CLOAKED != 0`; `SetWindowPos(HWND_TOPMOST)` can never place a desktop topmost window
 ///   above them and they do not render on screen. Note `is_window_cloaked` is only queried for
-///   visible non-topmost external windows, so steady-state walks make zero DWM calls.
+///   visible candidate external windows, so steady-state walks make zero DWM calls.
 ///
 /// Returns `true` when:
 /// - `shell_hwnd` is valid but has lost `WS_EX_TOPMOST`, OR
-/// - Any visible, uncloaked external non-topmost window sits above `shell_hwnd` in Z-order.
+/// - Any visible, uncloaked external non-topmost window (or topmost standard app main window) sits
+///   above `shell_hwnd` in Z-order.
 pub fn needs_topmost_raise_with(
     shell_hwnd: isize,
     ops: &(impl TopmostZOrderOps + ?Sized),
@@ -266,11 +299,13 @@ pub fn needs_topmost_raise_with(
         if prev_pid != 0 && prev_pid == self_pid {
             continue;
         }
-        let prev_ex = ops.window_ex_style(prev);
-        if (prev_ex & WS_EX_TOPMOST.0) != 0 {
+        if !ops.is_window_visible(prev) {
             continue;
         }
-        if !ops.is_window_visible(prev) {
+        let prev_ex = ops.window_ex_style(prev);
+        if (prev_ex & WS_EX_TOPMOST.0) != 0
+            && !is_topmost_standard_app_window(ops.window_style(prev), prev_ex)
+        {
             continue;
         }
         if ops.is_window_cloaked(prev) {
@@ -391,4 +426,167 @@ pub fn yield_shell_overlay_below_screenshot(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod standard_app_topmost_tests {
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows::Win32::UI::WindowsAndMessaging::{WS_BORDER, WS_POPUP, WS_SYSMENU, WS_THICKFRAME};
+
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct StyledFakeWin {
+        pid: u32,
+        style: u32,
+        ex_style: u32,
+        visible: bool,
+        cloaked: bool,
+        prev: Option<isize>,
+    }
+
+    struct StyledMockOps {
+        self_pid: u32,
+        windows: RwLock<HashMap<isize, StyledFakeWin>>,
+        raises: AtomicUsize,
+    }
+
+    impl StyledMockOps {
+        fn new(self_pid: u32) -> Self {
+            Self {
+                self_pid,
+                windows: RwLock::new(HashMap::new()),
+                raises: AtomicUsize::new(0),
+            }
+        }
+
+        fn insert(&self, hwnd: isize, w: StyledFakeWin) {
+            self.windows.write().expect("lock").insert(hwnd, w);
+        }
+    }
+
+    impl TopmostZOrderOps for StyledMockOps {
+        fn current_process_id(&self) -> u32 {
+            self.self_pid
+        }
+        fn is_window(&self, hwnd: isize) -> bool {
+            self.windows.read().expect("lock").contains_key(&hwnd)
+        }
+        fn window_ex_style(&self, hwnd: isize) -> u32 {
+            self.windows.read().expect("lock").get(&hwnd).map_or(0, |w| w.ex_style)
+        }
+        fn window_style(&self, hwnd: isize) -> u32 {
+            self.windows.read().expect("lock").get(&hwnd).map_or(0, |w| w.style)
+        }
+        fn window_process_id(&self, hwnd: isize) -> u32 {
+            self.windows.read().expect("lock").get(&hwnd).map_or(0, |w| w.pid)
+        }
+        fn is_window_visible(&self, hwnd: isize) -> bool {
+            self.windows.read().expect("lock").get(&hwnd).is_some_and(|w| w.visible)
+        }
+        fn is_window_cloaked(&self, hwnd: isize) -> bool {
+            self.windows.read().expect("lock").get(&hwnd).is_some_and(|w| w.cloaked)
+        }
+        fn prev_z_order_window(&self, hwnd: isize) -> Option<isize> {
+            self.windows.read().expect("lock").get(&hwnd).and_then(|w| w.prev)
+        }
+        fn set_window_topmost(&self, hwnd: isize) -> Result<()> {
+            self.raises.fetch_add(1, Ordering::Relaxed);
+            if let Some(w) = self.windows.write().expect("lock").get_mut(&hwnd) {
+                w.ex_style |= WS_EX_TOPMOST_FLAG;
+                w.prev = None;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn topmost_standard_app_main_window_triggers_raise_while_legitimate_overlays_stay_skipped() {
+        const DOCK: isize = 0x10;
+        const POPUP_OVERLAY: isize = 0x20;
+        const TOOL_PALETTE: isize = 0x21;
+        const DIALOG_ONLY: isize = 0x22;
+        const FEISHU_MAIN: isize = 0x30;
+
+        let ops = StyledMockOps::new(100);
+        ops.insert(
+            DOCK,
+            StyledFakeWin {
+                pid: 100,
+                style: WS_POPUP.0,
+                ex_style: WS_EX_TOPMOST_FLAG | WS_EX_TOOLWINDOW.0,
+                visible: true,
+                cloaked: false,
+                prev: Some(POPUP_OVERLAY),
+            },
+        );
+        // Borderless Start Menu / screenshot / tray popup with WS_BORDER (must NOT trigger raise).
+        ops.insert(
+            POPUP_OVERLAY,
+            StyledFakeWin {
+                pid: 200,
+                style: WS_POPUP.0 | WS_BORDER.0,
+                ex_style: WS_EX_TOPMOST_FLAG,
+                visible: true,
+                cloaked: false,
+                prev: Some(TOOL_PALETTE),
+            },
+        );
+        // Floating WS_EX_TOOLWINDOW palette with caption + minimize box (must NOT trigger raise).
+        ops.insert(
+            TOOL_PALETTE,
+            StyledFakeWin {
+                pid: 200,
+                style: WS_CAPTION.0 | WS_MINIMIZEBOX.0,
+                ex_style: WS_EX_TOPMOST_FLAG | WS_EX_TOOLWINDOW.0,
+                visible: true,
+                cloaked: false,
+                prev: Some(DIALOG_ONLY),
+            },
+        );
+        // Plain modal/dialog with WS_CAPTION only, no min/max box (must NOT trigger raise).
+        ops.insert(
+            DIALOG_ONLY,
+            StyledFakeWin {
+                pid: 200,
+                style: WS_CAPTION.0 | WS_SYSMENU.0,
+                ex_style: WS_EX_TOPMOST_FLAG,
+                visible: true,
+                cloaked: false,
+                prev: None,
+            },
+        );
+        assert!(!needs_topmost_raise_with(DOCK, &ops));
+
+        // Now a normal app main window (e.g. Feishu) carrying WS_EX_TOPMOST sits above Dock.
+        ops.insert(
+            FEISHU_MAIN,
+            StyledFakeWin {
+                pid: 300,
+                style: WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0,
+                ex_style: WS_EX_TOPMOST_FLAG,
+                visible: true,
+                cloaked: false,
+                prev: None,
+            },
+        );
+        ops.windows.write().expect("lock").get_mut(&DIALOG_ONLY).unwrap().prev = Some(FEISHU_MAIN);
+        assert!(needs_topmost_raise_with(DOCK, &ops));
+
+        // Hidden or DWM-cloaked topmost main window still does not trigger raise.
+        ops.windows.write().expect("lock").get_mut(&FEISHU_MAIN).unwrap().cloaked = true;
+        assert!(!needs_topmost_raise_with(DOCK, &ops));
+        ops.windows.write().expect("lock").get_mut(&FEISHU_MAIN).unwrap().cloaked = false;
+        ops.windows.write().expect("lock").get_mut(&FEISHU_MAIN).unwrap().visible = false;
+        assert!(!needs_topmost_raise_with(DOCK, &ops));
+
+        // Visible + uncloaked -> single raise places Dock back on top, then returns to 0 churn.
+        ops.windows.write().expect("lock").get_mut(&FEISHU_MAIN).unwrap().visible = true;
+        assert!(ensure_shell_overlay_topmost_with(DOCK, &ops).expect("raise"));
+        assert_eq!(ops.raises.load(Ordering::Relaxed), 1);
+        assert!(!needs_topmost_raise_with(DOCK, &ops));
+    }
 }

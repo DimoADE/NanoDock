@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use super::client::{reanchor_to_placement, snapshot_to_genie_rect};
 use super::routing::{
-    GenieSessionCommand, arm_delayed_pre_capture, ensure_genie_compositor, focus_uncloaked_window,
+    GenieSessionCommand, IdleSessionStartDecision, arm_delayed_pre_capture,
+    ensure_genie_compositor, evaluate_idle_session_start, focus_uncloaked_window,
     minimize_hwnd_group, minimize_route_allows_live_wgc, resolve_collapse_snapshot,
     run_genie_session_bypass, run_unhide_handoff_gated,
 };
@@ -106,6 +107,9 @@ impl ActorRuntimeState {
                 if parsed.focus_gen != 0 {
                     ctrl.set_focus_gen(parsed.focus_gen);
                 }
+                if parsed.is_explicit {
+                    ctrl.promote_to_explicit();
+                }
                 let need_flip = match registry.peek(hwnd) {
                     GeniePhase::Animating { target, .. } => target != parsed.cmd_target,
                     GeniePhase::HandoffHold { .. } => parsed.cmd_target == GenieTarget::Minimized,
@@ -159,6 +163,7 @@ impl ActorRuntimeState {
             return resolve_collapse_snapshot(
                 hwnd,
                 minimize_route_allows_live_wgc(is_explicit, is_iconic_now),
+                is_iconic_now,
                 caller_snapshot,
                 registry,
                 &self.cache,
@@ -187,6 +192,59 @@ impl ActorRuntimeState {
         }
     }
 
+    fn bypass_parsed_reversible(
+        &mut self,
+        parsed: &ParsedReversibleCmd,
+        target: GenieTarget,
+        registry: &'static GenieRegistry,
+        now_tick: Instant,
+    ) {
+        run_genie_session_bypass(
+            parsed.hwnd,
+            &parsed.all_hwnds,
+            target,
+            parsed.is_explicit,
+            parsed.relaunch_path.as_deref(),
+            parsed.focus_gen,
+            registry,
+            now_tick,
+            &mut self.delayed_pre_captures,
+        );
+    }
+
+    /// Returns `true` when the idle start guard settled/cancelled the command so the caller returns.
+    fn handle_idle_start_guard(
+        &mut self,
+        parsed: &ParsedReversibleCmd,
+        is_iconic_now: bool,
+        has_caller_snapshot: bool,
+        registry: &'static GenieRegistry,
+        now_tick: Instant,
+    ) -> bool {
+        match evaluate_idle_session_start(
+            parsed.cmd_target,
+            parsed.is_explicit,
+            is_iconic_now,
+            has_caller_snapshot,
+        ) {
+            IdleSessionStartDecision::AlreadySettled => {
+                registry.settle(parsed.hwnd, now_tick);
+                if parsed.cmd_target == GenieTarget::Restored {
+                    if shell_win32::is_focus_intent_current(parsed.focus_gen) {
+                        focus_uncloaked_window(parsed.hwnd);
+                    }
+                    arm_delayed_pre_capture(&mut self.delayed_pre_captures, parsed.hwnd);
+                }
+                true
+            }
+            IdleSessionStartDecision::CancelPassiveMinimize => {
+                registry.settle(parsed.hwnd, now_tick);
+                true
+            }
+            IdleSessionStartDecision::Animate => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_reversible_slot(
         &mut self,
@@ -195,18 +253,29 @@ impl ActorRuntimeState {
         target: GenieTarget,
         start_u: f32,
         generation: u64,
+        has_caller_snapshot: bool,
         registry: &'static GenieRegistry,
         dev: &ID3D11Device,
         now_tick: Instant,
     ) {
         let hwnd = parsed.hwnd;
+        let iconic_at_controller_start = is_window_minimized(hwnd);
+        // Re-check passive WinEvent minimizes right before opening the overlay slot: if the window
+        // restored itself while preparing the snapshot/compositor, cancel with zero side effects.
+        if target == GenieTarget::Minimized
+            && !parsed.is_explicit
+            && !iconic_at_controller_start
+            && !has_caller_snapshot
+        {
+            registry.settle(hwnd, now_tick);
+            return;
+        }
         let win_rect = reanchor_to_placement(
             snapshot_to_genie_rect(&snapshot),
             snapshot.normal_rect_px,
             query_window_normal_rect_px(hwnd),
         );
         let look = GenieLook::for_window(win_rect, snapshot.is_maximized);
-        let iconic_at_controller_start = is_window_minimized(hwnd);
         let (initial_path, cloak_token) = if parsed.is_explicit {
             if iconic_at_controller_start {
                 match try_cloak_via_layered_alpha(hwnd) {
@@ -247,16 +316,7 @@ impl ActorRuntimeState {
             if let Some(tok) = cloak_token {
                 tok.restore();
             }
-            run_genie_session_bypass(
-                hwnd,
-                &parsed.all_hwnds,
-                target,
-                parsed.relaunch_path.as_deref(),
-                parsed.focus_gen,
-                registry,
-                now_tick,
-                &mut self.delayed_pre_captures,
-            );
+            self.bypass_parsed_reversible(&parsed, target, registry, now_tick);
             return;
         }
 
@@ -273,6 +333,7 @@ impl ActorRuntimeState {
             target,
             parsed.icon_rect,
             parsed.focus_gen,
+            parsed.is_explicit,
             Instant::now(),
         );
         let start_commands = controller.planner.on_session_start();
@@ -350,21 +411,17 @@ impl ActorRuntimeState {
         };
 
         let is_iconic_now = is_window_minimized(hwnd);
-        if was_idle {
-            let already_there = matches!(
-                (parsed.cmd_target, is_iconic_now),
-                (GenieTarget::Minimized, true) | (GenieTarget::Restored, false)
-            );
-            if already_there {
-                registry.settle(hwnd, now_tick);
-                if parsed.cmd_target == GenieTarget::Restored {
-                    if shell_win32::is_focus_intent_current(parsed.focus_gen) {
-                        focus_uncloaked_window(hwnd);
-                    }
-                    arm_delayed_pre_capture(&mut self.delayed_pre_captures, hwnd);
-                }
-                return;
-            }
+        let has_caller_snapshot = parsed.caller_snapshot.is_some();
+        if was_idle
+            && self.handle_idle_start_guard(
+                &parsed,
+                is_iconic_now,
+                has_caller_snapshot,
+                registry,
+                now_tick,
+            )
+        {
+            return;
         }
         if (start_u - target.u()).abs() <= f32::EPSILON {
             registry.settle_if_unchanged(hwnd, generation, now_tick);
@@ -378,16 +435,7 @@ impl ActorRuntimeState {
             now_tick,
         )
         .map(|c| c.d3d11_device().clone()) else {
-            run_genie_session_bypass(
-                hwnd,
-                &parsed.all_hwnds,
-                target,
-                parsed.relaunch_path.as_deref(),
-                parsed.focus_gen,
-                registry,
-                now_tick,
-                &mut self.delayed_pre_captures,
-            );
+            self.bypass_parsed_reversible(&parsed, target, registry, now_tick);
             return;
         };
 
@@ -401,21 +449,20 @@ impl ActorRuntimeState {
             registry,
             &dev,
         ) else {
-            run_genie_session_bypass(
-                hwnd,
-                &parsed.all_hwnds,
-                target,
-                parsed.relaunch_path.as_deref(),
-                parsed.focus_gen,
-                registry,
-                now_tick,
-                &mut self.delayed_pre_captures,
-            );
+            self.bypass_parsed_reversible(&parsed, target, registry, now_tick);
             return;
         };
 
         self.launch_reversible_slot(
-            parsed, snapshot, target, start_u, generation, registry, &dev, now_tick,
+            parsed,
+            snapshot,
+            target,
+            start_u,
+            generation,
+            has_caller_snapshot,
+            registry,
+            &dev,
+            now_tick,
         );
     }
 

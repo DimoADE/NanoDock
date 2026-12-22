@@ -559,7 +559,9 @@ fn apply_pending_dock_dpi_sync_phase2(
         if let Some(ref mut backdrop) = dc.backdrop {
             let _ = backdrop.set_bounds_clip_px(w as f32, h as f32);
         }
-        dc.mark_migration_sync_ready();
+        if pending_dpi.is_none() {
+            dc.mark_migration_sync_ready();
+        }
         if !dc.migration_cloaked
             && let Some(bounds) = dc.latest_bounds
         {
@@ -568,6 +570,7 @@ fn apply_pending_dock_dpi_sync_phase2(
     }
     if let Some(sync_meta) = pending_dpi {
         let rt_snap = Arc::clone(runtime);
+        let dc_ready = Arc::clone(dc_arc);
         let (dw, dh) = sync_meta.target_size_dip;
         let mw = sync_meta.target_monitor_width_dip;
         let target_orientation = sync_meta.target_orientation;
@@ -579,6 +582,9 @@ fn apply_pending_dock_dpi_sync_phase2(
             state.set_window_size(dw, dh);
             apply_dock_post_action_to_state(state, post_action);
             rt_snap.sync_dock_live_hit_snapshot(state);
+            if let Ok(mut dc) = dc_ready.lock() {
+                dc.mark_migration_sync_ready();
+            }
         });
         runtime.dock_handle.wake();
     } else if let Ok(mut dc) = dc_arc.lock() {

@@ -2,5 +2,7 @@
 
 mod actions;
 mod manager;
+#[cfg(test)]
+mod tests;
 
 pub use manager::{ShortcutManager, bootstrap_shortcuts};

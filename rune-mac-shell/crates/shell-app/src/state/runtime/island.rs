@@ -4,6 +4,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
+use shell_island_core::LiveActivityEntry;
 use shell_ui::island::{
     IslandHudKind, IslandMediaActivity, IslandSystemHudActivity, NanoIslandState,
 };
@@ -27,6 +28,9 @@ pub trait IslandRuntimeHooks: Send + Sync {
     fn sync_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]);
     fn sync_widget_trees(&self);
     fn all_island_hwnds(&self) -> Vec<isize>;
+    fn push_live_activity(&self, _entry: LiveActivityEntry) {}
+    fn finish_live_activity(&self, _task_id: &str) {}
+    fn ingest_im_notification(&self, _app_id: &str, _title: &str, _body: &str) {}
     fn shutdown(&self);
 }
 
@@ -202,6 +206,30 @@ impl ShellRuntime {
     pub fn sync_island_widget_trees(&self) {
         if let Some(hooks) = OnceLock::get(&self.island_hooks) {
             hooks.sync_widget_trees();
+        }
+    }
+
+    /// Pushes or updates a real-time ecosystem Live Activity ring inside NanoIsland.
+    #[allow(dead_code)]
+    pub fn push_island_live_activity(&self, entry: LiveActivityEntry) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.push_live_activity(entry);
+        }
+    }
+
+    /// Marks an ecosystem Live Activity task finished and removes its ring from NanoIsland.
+    #[allow(dead_code)]
+    pub fn finish_island_live_activity(&self, task_id: &str) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.finish_live_activity(task_id);
+        }
+    }
+
+    /// Feeds a WPN IM notification into NanoIsland's Sense IM micro-alert monitor.
+    #[allow(dead_code)]
+    pub fn ingest_island_im_notification(&self, app_id: &str, title: &str, body: &str) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.ingest_im_notification(app_id, title, body);
         }
     }
 

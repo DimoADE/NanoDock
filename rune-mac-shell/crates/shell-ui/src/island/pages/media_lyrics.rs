@@ -1,6 +1,6 @@
 //! NanoIsland v2 Page: Enhanced Now Playing Media & High-Readability Synced Lyrics Card.
 //!
-//! Pure declarative Rune UI (zero inline RGBA, Gate 20 compliant).
+//! Content-first borderless minimalism — pure declarative Rune UI (zero inline RGBA, Gate 20).
 
 use std::time::Duration;
 
@@ -41,18 +41,13 @@ fn resolve_volume_level(s: &NanoIslandState) -> f32 {
     0.0
 }
 
-fn render_album_art(
-    media: Option<&IslandMediaActivity>,
-    accent: Color,
-    palette: &IslandPalette,
-) -> El {
+fn render_album_art(media: Option<&IslandMediaActivity>, accent: Color) -> El {
     if let Some(px) = media.and_then(|m| m.thumbnail.as_ref()) {
         return el()
             .key("island-media-v2-art")
             .size(50.0, 50.0)
             .radius(12.0)
             .continuous_corners()
-            .border(1.0, accent.alpha(0.38))
             .clip_rounded(12.0)
             .pixels_fit(px, SurfaceFit::Fit);
     }
@@ -61,16 +56,9 @@ fn render_album_art(
         .size(50.0, 50.0)
         .radius(12.0)
         .continuous_corners()
-        .fill(accent.alpha(0.20))
-        .border(1.0, accent.alpha(0.42))
+        .fill(accent.alpha(0.18))
         .center()
-        .child(
-            el().size(32.0, 32.0)
-                .radius(9.0)
-                .fill(palette.card_subtle_bg)
-                .center()
-                .child(icon(&MacIcon::MUSIC_NOTE, 18.0).color(accent)),
-        )
+        .child(icon(&MacIcon::MUSIC_NOTE, 20.0).color(accent))
 }
 
 fn render_track_header(
@@ -101,9 +89,9 @@ fn render_track_header(
     row()
         .key("island-media-v2-top")
         .w_full()
-        .gap(9.0)
+        .gap(10.0)
         .center_y()
-        .child(render_album_art(media, accent, palette))
+        .child(render_album_art(media, accent))
         .child(
             col()
                 .grow(1.0)
@@ -154,27 +142,40 @@ fn render_lyrics_stage(
     let display = if has_lyric { raw_lyric.to_owned() } else { copy.lyrics_empty.to_owned() };
     let highlight = s.show_lyrics_panel && has_lyric;
 
+    let lyric_size = if highlight { 12.5 } else { 12.0 };
+    let lyric_weight = if highlight {
+        650.0
+    } else if has_lyric {
+        560.0
+    } else {
+        460.0
+    };
+    let lyric_color = if highlight {
+        palette.text_primary
+    } else if has_lyric {
+        palette.text_secondary
+    } else {
+        palette.text_muted
+    };
+
     row()
         .key("island-media-v2-lyrics-stage")
         .role("button")
         .label(copy.lyrics_toggle)
         .w_full()
         .grow(1.0)
-        .px(9.0)
-        .py(6.0)
-        .gap(7.0)
-        .radius(10.0)
-        .continuous_corners()
-        .fill(if highlight { accent.alpha(0.16) } else { palette.card_subtle_bg })
-        .hover(palette.pill_button_hover)
-        .border(0.75, if highlight { accent.alpha(0.40) } else { palette.divider })
+        .px(2.0)
+        .py(4.0)
+        .gap(6.0)
+        .radius(8.0)
+        .hover(palette.card_subtle_bg)
         .center_y()
         .hit()
         .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
             state.show_lyrics_panel = !state.show_lyrics_panel;
             tx.wake_after(Duration::ZERO);
         })
-        .child(icon(&MacIcon::LYRICS_QUOTE, 13.0).color(if has_lyric {
+        .child(icon(&MacIcon::LYRICS_QUOTE, 11.5).color(if has_lyric {
             accent
         } else {
             palette.text_muted
@@ -182,8 +183,8 @@ fn render_lyrics_stage(
         .child(
             text(display)
                 .key("island-media-v2-lyric-text")
-                .font(TextStyle::new(12.0, if has_lyric { 620.0 } else { 480.0 }))
-                .color(if has_lyric { palette.text_primary } else { palette.text_muted })
+                .font(TextStyle::new(lyric_size, lyric_weight))
+                .color(lyric_color)
                 .truncate()
                 .grow(1.0)
                 .shrink()
@@ -203,17 +204,17 @@ fn render_progress_row(
     let mut track = row()
         .key("island-media-v2-progress-track")
         .grow(1.0)
-        .h(4.0)
-        .radius(2.0)
-        .clip_rounded(2.0)
+        .h(3.5)
+        .radius(1.75)
+        .clip_rounded(1.75)
         .fill(palette.progress_track);
 
     if clamped >= 0.999 {
-        track = track.child(el().grow(1.0).h(4.0).radius(2.0).fill(accent).motion(Spring::NONE));
+        track = track.child(el().grow(1.0).h(3.5).radius(1.75).fill(accent).motion(Spring::NONE));
     } else if clamped > 0.005 {
         track = track
-            .child(el().grow(clamped).h(4.0).radius(2.0).fill(accent).motion(Spring::NONE))
-            .child(el().grow(1.0 - clamped).h(4.0));
+            .child(el().grow(clamped).h(3.5).radius(1.75).fill(accent).motion(Spring::NONE))
+            .child(el().grow(1.0 - clamped).h(3.5));
     }
 
     row()
@@ -234,11 +235,10 @@ fn render_progress_row(
         )
 }
 
-fn render_circle_btn(
+fn render_icon_btn(
     key: &'static str,
     label: &'static str,
     glyph: &'static Icon,
-    fill: Color,
     fg: Color,
     hover: Color,
     on_press: fn(&mut NanoIslandState, &mut Tx),
@@ -246,14 +246,13 @@ fn render_circle_btn(
     el().key(key)
         .role("button")
         .label(label)
-        .size(26.0, 26.0)
-        .radius(13.0)
-        .fill(fill)
+        .size(28.0, 28.0)
+        .radius(14.0)
         .hover(hover)
         .center()
         .hit()
         .on_press(on_press)
-        .child(icon(glyph, 12.5).color(fg))
+        .child(icon(glyph, 13.5).color(fg))
 }
 
 fn render_controls_row(
@@ -263,13 +262,12 @@ fn render_controls_row(
     palette: &IslandPalette,
     copy: &'static IslandCopy,
 ) -> El {
-    let prev = render_circle_btn(
+    let prev = render_icon_btn(
         "island-media-v2-prev",
         copy.prev_track,
         &MacIcon::CHEVRON_LEFT,
-        palette.pill_button_bg,
         palette.text_primary,
-        palette.pill_button_hover,
+        palette.pill_button_bg,
         |state, tx| {
             if let Some(cb) = &state.callbacks.on_media_prev {
                 cb();
@@ -277,13 +275,12 @@ fn render_controls_row(
             tx.wake_after(Duration::ZERO);
         },
     );
-    let next = render_circle_btn(
+    let next = render_icon_btn(
         "island-media-v2-next",
         copy.next_track,
         &MacIcon::CHEVRON_RIGHT,
-        palette.pill_button_bg,
         palette.text_primary,
-        palette.pill_button_hover,
+        palette.pill_button_bg,
         |state, tx| {
             if let Some(cb) = &state.callbacks.on_media_next {
                 cb();
@@ -291,13 +288,12 @@ fn render_controls_row(
             tx.wake_after(Duration::ZERO);
         },
     );
-    let lyrics_btn = render_circle_btn(
+    let lyrics_btn = render_icon_btn(
         "island-media-v2-lyrics-toggle",
         copy.lyrics_toggle,
         &MacIcon::LYRICS_QUOTE,
-        if show_lyrics { accent.alpha(0.22) } else { palette.pill_button_bg },
-        if show_lyrics { accent } else { palette.text_secondary },
-        palette.pill_button_hover,
+        if show_lyrics { accent } else { palette.text_muted },
+        palette.pill_button_bg,
         |state, tx| {
             state.show_lyrics_panel = !state.show_lyrics_panel;
             tx.wake_after(Duration::ZERO);
@@ -307,11 +303,9 @@ fn render_controls_row(
         .key("island-media-v2-play-pause")
         .role("button")
         .label(if playing { copy.pause } else { copy.play })
-        .size(30.0, 30.0)
-        .radius(15.0)
-        .fill(accent.alpha(0.24))
-        .hover(accent.alpha(0.36))
-        .border(0.75, accent.alpha(0.45))
+        .size(32.0, 32.0)
+        .radius(16.0)
+        .hover(palette.pill_button_bg)
         .center()
         .hit()
         .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
@@ -323,12 +317,12 @@ fn render_controls_row(
             }
             tx.wake_after(Duration::ZERO);
         })
-        .child(icon(if playing { &MacIcon::PAUSE } else { &MacIcon::PLAY }, 13.5).color(palette.text_primary));
+        .child(icon(if playing { &MacIcon::PAUSE } else { &MacIcon::PLAY }, 17.0).color(accent));
 
     row()
         .key("island-media-v2-controls")
         .w_full()
-        .gap(10.0)
+        .gap(12.0)
         .center()
         .child(prev)
         .child(play_btn)
@@ -343,29 +337,26 @@ fn render_volume_rail(level_01: f32, accent: Color, palette: &IslandPalette) -> 
 
     let mut meter = col()
         .key("island-media-v2-vol-track")
-        .w(4.5)
+        .w(3.5)
         .grow(1.0)
-        .radius(2.25)
-        .clip_rounded(2.25)
+        .radius(1.75)
+        .clip_rounded(1.75)
         .fill(palette.progress_track);
 
     if level >= 0.999 {
-        meter = meter.child(el().w_full().grow(1.0).radius(2.25).fill(fill_color).motion(Spring::NONE));
+        meter = meter.child(el().w_full().grow(1.0).radius(1.75).fill(fill_color).motion(Spring::NONE));
     } else if level > 0.005 {
         meter = meter
             .child(el().w_full().grow(1.0 - level))
-            .child(el().w_full().grow(level).radius(2.25).fill(fill_color).motion(Spring::NONE));
+            .child(el().w_full().grow(level).radius(1.75).fill(fill_color).motion(Spring::NONE));
     }
 
     col()
         .key("island-media-v2-vol-rail")
-        .w(24.0)
+        .w(16.0)
         .h_full()
-        .py(8.0)
+        .py(4.0)
         .gap(6.0)
-        .radius(11.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
         .center()
         .child(meter)
         .child(
@@ -404,7 +395,7 @@ pub fn render_media_lyrics_page(s: &NanoIslandState, palette: &IslandPalette) ->
         .w_full()
         .h_full()
         .grow(1.0)
-        .gap(7.0)
+        .gap(10.0)
         .child(main_col)
         .child(render_volume_rail(volume, accent, palette))
 }

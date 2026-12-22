@@ -16,7 +16,10 @@ use super::actions::{
     delete_to_trash_sta, open_file_sta, open_in_terminal, open_with_app_sta, open_with_dialog_sta,
     query_open_with_apps_sta, show_properties_sta,
 };
-use super::context_menu::{invoke_system_context_menu_sta, query_system_context_menu_sta};
+use super::context_menu::{
+    CachedContextMenu, invoke_system_context_menu_sta, query_system_context_menu_sta,
+    show_native_context_menu_sta,
+};
 
 const STA_CHANNEL_BOUND: usize = 64;
 
@@ -64,6 +67,12 @@ enum StaRequest {
         command_id: u32,
         reply: SyncSender<io::Result<()>>,
     },
+    ShowNativeContextMenu {
+        path: PathBuf,
+        screen_x_px: i32,
+        screen_y_px: i32,
+        reply: SyncSender<io::Result<bool>>,
+    },
     Shutdown,
 }
 
@@ -102,6 +111,7 @@ impl StaShellWorker {
             .name("nanofiles-sta-shell".into())
             .spawn(move || {
                 let _com = StaComGuard::init();
+                let mut menu_cache: Option<CachedContextMenu> = None;
                 while let Ok(req) = rx.recv() {
                     match req {
                         StaRequest::DeleteToTrash { paths, reply } => {
@@ -137,14 +147,31 @@ impl StaShellWorker {
                             let _ = reply.send(open_in_terminal(&dir, terminal));
                         }
                         StaRequest::QueryContextMenu { path, reply } => {
-                            let _ = reply.send(query_system_context_menu_sta(&path));
+                            let _ = reply.send(query_system_context_menu_sta(&path, &mut menu_cache));
                         }
                         StaRequest::InvokeContextMenu {
                             path,
                             command_id,
                             reply,
                         } => {
-                            let _ = reply.send(invoke_system_context_menu_sta(&path, command_id));
+                            let _ = reply.send(invoke_system_context_menu_sta(
+                                &path,
+                                command_id,
+                                &mut menu_cache,
+                            ));
+                        }
+                        StaRequest::ShowNativeContextMenu {
+                            path,
+                            screen_x_px,
+                            screen_y_px,
+                            reply,
+                        } => {
+                            let _ = reply.send(show_native_context_menu_sta(
+                                &path,
+                                screen_x_px,
+                                screen_y_px,
+                                &mut menu_cache,
+                            ));
                         }
                         StaRequest::Shutdown => break,
                     }
@@ -234,6 +261,24 @@ impl StaShellWorker {
         self.send(StaRequest::InvokeContextMenu {
             path,
             command_id,
+            reply,
+        })?;
+        recv_reply(rx)
+    }
+
+    /// Displays the native Windows Shell context menu (`TrackPopupMenuEx`) at physical screen
+    /// coordinates `(screen_x_px, screen_y_px)` and invokes any command selected by the user.
+    pub fn show_native_context_menu(
+        &self,
+        path: PathBuf,
+        screen_x_px: i32,
+        screen_y_px: i32,
+    ) -> io::Result<bool> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(StaRequest::ShowNativeContextMenu {
+            path,
+            screen_x_px,
+            screen_y_px,
             reply,
         })?;
         recv_reply(rx)

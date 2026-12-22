@@ -75,6 +75,35 @@ pub const MAX_WIRELESS_LOW_BATTERY_THRESHOLD: u32 = 50;
 /// Default low-battery notification threshold percentage for wireless peripherals.
 pub const DEFAULT_WIRELESS_LOW_BATTERY_THRESHOLD: u32 = 20;
 
+/// Maximum number of catalog card identifiers retained after normalization.
+pub const MAX_ISLAND_CATALOG_CARDS: usize = 64;
+
+/// Default enabled NanoIsland catalog card IDs across the 7 component groups.
+pub const DEFAULT_ISLAND_CATALOG_CARDS: &[&str] = &[
+    "basic.music",
+    "basic.pomodoro",
+    "basic.calendar",
+    "basic.weather",
+    "msg.wechat",
+    "msg.qq",
+    "msg.feishu",
+    "sched.calendar",
+    "sched.todos",
+    "ai.quota",
+    "ai.claude",
+    "ai.antigravity",
+    "ai.dimo",
+    "util.shelf",
+    "util.clipboard",
+    "util.hardware",
+    "ctrl.volume",
+    "ctrl.brightness",
+    "ctrl.bluetooth",
+    "ctrl.wifi",
+    "mail.otp",
+    "mail.qq",
+];
+
 /// Edge margin (in DIP) used when clamping detached widget slots back into a monitor work area.
 pub const DETACHED_SLOT_EDGE_MARGIN_DIP: i32 = 16;
 
@@ -204,6 +233,8 @@ pub struct NanoIslandPreferences {
     pub im_show_preview: bool,
     /// Low-battery alert threshold percentage for wireless devices (`5..=50`, default `20`).
     pub wireless_low_battery_threshold: u32,
+    /// Ordered list of enabled fine-grained NanoIsland catalog card IDs (max 64).
+    pub enabled_catalog_cards: Vec<String>,
 }
 
 impl Default for NanoIslandPreferences {
@@ -257,6 +288,10 @@ impl Default for NanoIslandPreferences {
             daily_remind_before_mins: DEFAULT_DAILY_REMIND_BEFORE_MINS,
             im_show_preview: false,
             wireless_low_battery_threshold: DEFAULT_WIRELESS_LOW_BATTERY_THRESHOLD,
+            enabled_catalog_cards: DEFAULT_ISLAND_CATALOG_CARDS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
         }
     }
 }
@@ -368,6 +403,13 @@ impl NanoIslandPreferences {
         self.wireless_low_battery_threshold = self
             .wireless_low_battery_threshold
             .clamp(MIN_WIRELESS_LOW_BATTERY_THRESHOLD, MAX_WIRELESS_LOW_BATTERY_THRESHOLD);
+
+        let mut seen_catalog = HashSet::new();
+        self.enabled_catalog_cards.retain_mut(|id| {
+            *id = id.trim().to_owned();
+            !id.is_empty() && seen_catalog.insert(id.to_ascii_lowercase())
+        });
+        self.enabled_catalog_cards.truncate(MAX_ISLAND_CATALOG_CARDS);
     }
 
     /// Ensures every detached slot lies inside a visible monitor work area (`[left, top, right, bottom]`).
@@ -517,6 +559,7 @@ mod tests {
             resident_order: vec!["clock".into(), "privacy".into()],
             mail_otp_auto_hide_secs: 300, mail_otp_only_notify: true, mail_sync_to_server: true,
             daily_remind_before_mins: 30, im_show_preview: true, wireless_low_battery_threshold: 35,
+            enabled_catalog_cards: vec!["basic.music".into(), "ai.dimo".into(), "mail.otp".into()],
         };
         let encoded = serde_json::to_string(&prefs).expect("serialize");
         let decoded: NanoIslandPreferences = serde_json::from_str(&encoded).expect("deserialize");

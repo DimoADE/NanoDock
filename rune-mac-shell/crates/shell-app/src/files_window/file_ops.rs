@@ -6,6 +6,9 @@ use std::sync::{Mutex, Weak};
 
 use shell_files::{BatchRenameRule, ConflictPolicy};
 use shell_ui::files::{FilesAction, FilesDialogState, NanoFilesState};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsWindow};
 
 use super::controller::FilesWindowController;
 use super::mapping::map_shelf_item;
@@ -289,38 +292,10 @@ impl FilesWindowController {
                 }
             }
             FilesAction::InvokeShellMenuCmd(cmd_id) => {
-                if let (Some(target), Some(sta)) =
-                    (self.context_menu_target.clone(), self.sta_shell.clone())
-                {
-                    let handle = self.handle.clone();
-                    let weak = Weak::clone(self_weak);
-                    let _ = std::thread::Builder::new()
-                        .name("nanofiles-shell-cmd".into())
-                        .spawn(move || {
-                            let _ = sta.invoke_system_context_menu(target.clone(), cmd_id);
-                            let mut affected = Vec::new();
-                            if let Some(parent) = target.parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                affected.push(parent.to_path_buf());
-                            }
-                            if target.is_dir() {
-                                affected.push(target);
-                            }
-                            if !affected.is_empty() {
-                                let broadcast = affected.clone();
-                                let weak_bc = Weak::clone(&weak);
-                                handle.update(move |st, _| {
-                                    if let Some(arc) = weak.upgrade()
-                                        && let Ok(mut ctrl) = arc.lock()
-                                    {
-                                        ctrl.on_external_dirs_changed(&affected, st, &weak);
-                                    }
-                                });
-                                super::instances::broadcast_dirs_changed(&weak_bc, broadcast);
-                            }
-                        });
-                }
+                self.invoke_shell_menu_cmd(cmd_id, self_weak);
+            }
+            FilesAction::ShowNativeContextMenu { path, x_dip, y_dip } => {
+                self.show_native_context_menu(path, x_dip, y_dip, self_weak);
             }
             FilesAction::OpenSettings => {
                 if let Some(rt) = self.runtime.upgrade() {
@@ -335,6 +310,63 @@ impl FilesWindowController {
             FilesAction::MinimizeWindow | FilesAction::ZoomWindow => {}
             _ => {}
         }
+    }
+
+    fn invoke_shell_menu_cmd(&self, cmd_id: u32, self_weak: &Weak<Mutex<Self>>) {
+        let (Some(target), Some(sta)) = (self.context_menu_target.clone(), self.sta_shell.clone())
+        else {
+            return;
+        };
+        let handle = self.handle.clone();
+        let weak = Weak::clone(self_weak);
+        let _ = std::thread::Builder::new()
+            .name("nanofiles-shell-cmd".into())
+            .spawn(move || {
+                if let Err(err) = sta.invoke_system_context_menu(target.clone(), cmd_id) {
+                    eprintln!(
+                        "[shell-app] NanoFiles invoke_system_context_menu(cmd={cmd_id}) failed for '{}': {err}",
+                        target.display()
+                    );
+                    return;
+                }
+                notify_dirs_after_shell_cmd(target, handle, weak);
+            });
+    }
+
+    fn show_native_context_menu(
+        &self,
+        raw_path: String,
+        x_dip: f32,
+        y_dip: f32,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        if self.is_headless || raw_path.trim().is_empty() {
+            return;
+        }
+        let Some(sta) = self.sta_shell.clone() else {
+            return;
+        };
+        let target = PathBuf::from(raw_path);
+        let (screen_x_px, screen_y_px) =
+            resolve_context_menu_screen_point(self.hwnd, self.window_scale, x_dip, y_dip);
+        let handle = self.handle.clone();
+        let weak = Weak::clone(self_weak);
+        let _ = std::thread::Builder::new()
+            .name("nanofiles-native-ctx".into())
+            .spawn(move || match sta.show_native_context_menu(
+                target.clone(),
+                screen_x_px,
+                screen_y_px,
+            ) {
+                Ok(true) => notify_dirs_after_shell_cmd(target, handle, weak),
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[shell-app] NanoFiles show_native_context_menu failed for '{}': {err}",
+                        target.display()
+                    );
+                }
+            });
     }
 
     fn selected_paths_in(&self, pane_idx: usize) -> Vec<PathBuf> {
@@ -725,5 +757,67 @@ impl FilesWindowController {
             }
         }
         self.reload_active_pane(self.active_pane);
+    }
+}
+
+fn notify_dirs_after_shell_cmd(
+    target: PathBuf,
+    handle: rune::AppHandle<NanoFilesState>,
+    weak: Weak<Mutex<FilesWindowController>>,
+) {
+    let mut affected = Vec::new();
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        affected.push(parent.to_path_buf());
+    }
+    if target.is_dir() {
+        affected.push(target);
+    }
+    if !affected.is_empty() {
+        let broadcast = affected.clone();
+        let weak_bc = Weak::clone(&weak);
+        handle.update(move |st, _| {
+            if let Some(arc) = weak.upgrade()
+                && let Ok(mut ctrl) = arc.lock()
+            {
+                ctrl.on_external_dirs_changed(&affected, st, &weak);
+            }
+        });
+        super::instances::broadcast_dirs_changed(&weak_bc, broadcast);
+    }
+}
+
+fn resolve_context_menu_screen_point(
+    hwnd: isize,
+    scale_factor: f32,
+    x_dip: f32,
+    y_dip: f32,
+) -> (i32, i32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    if hwnd != 0 && x_dip.is_finite() && y_dip.is_finite() {
+        let hwnd_win = HWND(hwnd as *mut _);
+        let mut pt = POINT {
+            x: (x_dip * scale).round() as i32,
+            y: (y_dip * scale).round() as i32,
+        };
+        // SAFETY: Validates `hwnd_win` via `IsWindow` before translating client coords to screen.
+        let ok = unsafe {
+            IsWindow(Some(hwnd_win)).as_bool() && ClientToScreen(hwnd_win, &mut pt).as_bool()
+        };
+        if ok {
+            return (pt.x, pt.y);
+        }
+    }
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a valid stack `POINT`.
+    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+        (cursor.x, cursor.y)
+    } else {
+        (x_dip.round() as i32, y_dip.round() as i32)
     }
 }

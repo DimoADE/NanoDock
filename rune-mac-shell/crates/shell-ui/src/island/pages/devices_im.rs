@@ -1,7 +1,7 @@
 //! NanoIsland v2 Page: Wireless Peripherals (BT / 2.4G), IM Unread Micro-Alerts, and
 //! Hardware Privacy Guard (Camera / Microphone / Screen Capture).
 //!
-//! Pure declarative Rune UI (zero inline RGBA, Gate 20 compliant).
+//! Content-first borderless minimalism — pure declarative Rune UI (zero inline RGBA, Gate 20).
 
 use std::time::Duration;
 
@@ -68,13 +68,8 @@ fn im_app_label(app: ImAppKind, en: bool) -> &'static str {
     }
 }
 
-fn render_pill_badge(label: impl Into<String>, bg: Color, fg: Color, weight: f32) -> El {
-    el().px(5.5).py(1.0).radius(6.0).fill(bg).child(
-        text(label.into())
-            .font(TextStyle::new(10.5, weight).features("'tnum' 1"))
-            .color(fg)
-            .truncate(),
-    )
+fn render_divider(palette: &IslandPalette) -> El {
+    el().w_full().h(0.75).fill(palette.divider)
 }
 
 fn render_empty_state(
@@ -91,13 +86,7 @@ fn render_empty_state(
         .grow(1.0)
         .gap(6.0)
         .center()
-        .child(
-            el().size(32.0, 32.0)
-                .radius(16.0)
-                .fill(accent.alpha(0.16))
-                .center()
-                .child(icon(glyph, 16.0).color(accent)),
-        )
+        .child(icon(glyph, 20.0).color(accent))
         .child(text(title).font(TextStyle::new(12.0, 600.0)).color(palette.text_primary));
     if let Some(sub) = subtitle {
         empty = empty.child(text(sub).font(TextStyle::new(10.5, 480.0)).color(palette.text_muted));
@@ -129,16 +118,16 @@ fn render_battery_bar(
     let mut track = row()
         .key(key)
         .grow(1.0)
-        .h(4.0)
-        .radius(2.0)
-        .clip_rounded(2.0)
+        .h(3.5)
+        .radius(1.75)
+        .clip_rounded(1.75)
         .fill(palette.progress_track);
     if ratio >= 0.999 {
-        track = track.child(el().grow(1.0).h(4.0).radius(2.0).fill(fill).motion(Spring::NONE));
+        track = track.child(el().grow(1.0).h(3.5).radius(1.75).fill(fill).motion(Spring::NONE));
     } else if ratio > 0.005 {
         track = track
-            .child(el().grow(ratio).h(4.0).radius(2.0).fill(fill).motion(Spring::NONE))
-            .child(el().grow(1.0 - ratio).h(4.0));
+            .child(el().grow(ratio).h(3.5).radius(1.75).fill(fill).motion(Spring::NONE))
+            .child(el().grow(1.0 - ratio).h(3.5));
     }
     (track, pct_text, fill)
 }
@@ -151,19 +140,37 @@ fn render_subtab_chip(
     badge: Option<(Option<String>, Color)>,
     palette: &IslandPalette,
 ) -> El {
-    let bg = if active { palette.chip_active_bg } else { palette.card_subtle_bg };
     let fg = if active { palette.text_primary } else { palette.text_secondary };
-    let mut chip = row()
+    let mut label_row = row()
+        .gap(4.0)
+        .center_y()
+        .child(text(label).font(TextStyle::new(11.0, if active { 650.0 } else { 500.0 })).color(fg));
+
+    if let Some((badge_text, color)) = badge {
+        label_row = label_row.child(el().size(5.0, 5.0).radius(2.5).fill(color));
+        if let Some(txt) = badge_text {
+            label_row = label_row.child(
+                text(txt).font(TextStyle::new(10.5, 640.0).features("'tnum' 1")).color(color),
+            );
+        }
+    }
+
+    let indicator = if active {
+        el().w(14.0).h(2.0).radius(1.0).fill(palette.accent_im)
+    } else {
+        el().w(14.0).h(2.0)
+    };
+
+    col()
         .key(key)
         .role("tab")
         .label(label)
-        .h(22.0)
-        .px(7.5)
-        .gap(4.0)
-        .radius(11.0)
-        .fill(bg)
-        .hover(palette.pill_button_hover)
-        .center_y()
+        .h(24.0)
+        .px(6.0)
+        .gap(2.0)
+        .radius(7.0)
+        .hover(palette.pill_button_bg)
+        .center()
         .hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             state.dispatch_hub_action(IslandAction::Sense(SenseAction::SetDevicesSubTab(
@@ -171,17 +178,8 @@ fn render_subtab_chip(
             )));
             tx.wake_after(Duration::ZERO);
         })
-        .child(text(label).font(TextStyle::new(11.0, if active { 640.0 } else { 520.0 })).color(fg));
-
-    if let Some((badge_text, color)) = badge {
-        chip = chip.child(el().size(5.5, 5.5).radius(2.75).fill(color));
-        if let Some(txt) = badge_text {
-            chip = chip.child(
-                text(txt).font(TextStyle::new(10.5, 640.0).features("'tnum' 1")).color(color),
-            );
-        }
-    }
-    chip
+        .child(label_row)
+        .child(indicator)
 }
 
 fn render_header_trailing(
@@ -195,21 +193,22 @@ fn render_header_trailing(
                 .role("button")
                 .label(if en { "Refresh" } else { "刷新外设" })
                 .size(22.0, 22.0)
-                .radius(11.0)
-                .fill(palette.pill_button_bg)
-                .hover(palette.pill_button_hover)
+                .radius(7.0)
+                .hover(palette.pill_button_bg)
                 .center()
                 .hit()
                 .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
                     state.dispatch_hub_action(IslandAction::Sense(SenseAction::RefreshWireless));
                     tx.wake_after(Duration::ZERO);
                 })
-                .child(icon(&MacIcon::REFRESH, 11.5).color(palette.text_secondary)),
+                .child(icon(&MacIcon::REFRESH, 12.0).color(palette.text_secondary)),
         );
     }
     if devices.caps_lock_on || !devices.ime_label.trim().is_empty() {
         let hint = if devices.caps_lock_on { "CAPS" } else { devices.ime_label.trim() };
-        return Some(render_pill_badge(hint, palette.card_subtle_bg, palette.text_muted, 600.0));
+        return Some(
+            text(hint).font(TextStyle::new(10.5, 600.0)).color(palette.text_muted),
+        );
     }
     None
 }
@@ -233,7 +232,11 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
         (None, color)
     });
 
-    let mut bar = row().key("island-devices-header").w_full().gap(5.0).center_y()
+    let mut bar = row()
+        .key("island-devices-header")
+        .w_full()
+        .gap(4.0)
+        .center_y()
         .child(render_subtab_chip("island-devices-tab-wireless", if en { "Wireless" } else { "无线外设" }, 0, tab == 0, None, palette))
         .child(render_subtab_chip("island-devices-tab-im", if en { "Messages" } else { "消息提醒" }, 1, tab == 1, im_badge, palette))
         .child(render_subtab_chip("island-devices-tab-privacy", if en { "Privacy" } else { "隐私守护" }, 2, tab == 2, privacy_badge, palette))
@@ -262,9 +265,8 @@ fn render_wireless_pin_btn(
         .role("button")
         .label(label)
         .size(22.0, 22.0)
-        .radius(7.0)
-        .fill(if pinned { palette.accent_hud.alpha(0.22) } else { palette.pill_button_bg })
-        .hover(palette.pill_button_hover)
+        .radius(6.0)
+        .hover(palette.pill_button_bg)
         .center()
         .hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
@@ -273,14 +275,14 @@ fn render_wireless_pin_btn(
             )));
             tx.wake_after(Duration::ZERO);
         })
-        .child(icon(&MacIcon::PIN_TACK, 11.5).color(if pinned {
+        .child(icon(&MacIcon::PIN_TACK, 12.0).color(if pinned {
             palette.accent_hud
         } else {
             palette.text_muted
         }))
 }
 
-fn render_wireless_card(
+fn render_wireless_row(
     dev: &WirelessDeviceEntry,
     idx: usize,
     palette: &IslandPalette,
@@ -306,7 +308,7 @@ fn render_wireless_card(
 
     let mut title_row = row()
         .w_full()
-        .gap(5.0)
+        .gap(6.0)
         .center_y()
         .child(
             text(dev.name.clone())
@@ -317,36 +319,30 @@ fn render_wireless_card(
                 .shrink()
                 .min_w(0.0),
         )
-        .child(render_pill_badge(tag, palette.pill_button_bg, palette.text_secondary, 600.0));
+        .child(text(tag).font(TextStyle::new(10.0, 560.0)).color(palette.text_muted));
     if dev.low_battery {
-        title_row = title_row.child(render_pill_badge(
-            if en { "Low" } else { "低电量" },
-            palette.accent_danger.alpha(0.20),
-            palette.accent_danger,
-            640.0,
-        ));
+        title_row = title_row.child(
+            text(if en { "Low" } else { "低电量" })
+                .font(TextStyle::new(10.5, 640.0))
+                .color(palette.accent_danger),
+        );
     }
 
     row()
         .key(format!("island-wireless-card-{idx}"))
         .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(8.0)
-        .radius(11.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
-        .border(0.75, if dev.low_battery { palette.accent_danger.alpha(0.42) } else { palette.divider })
+        .px(4.0)
+        .py(4.5)
+        .gap(9.0)
+        .radius(8.0)
+        .hover(palette.card_subtle_bg)
         .center_y()
-        .child(
-            el().size(28.0, 28.0).radius(9.0).continuous_corners().fill(accent.alpha(0.16)).center()
-                .child(icon(device_icon(dev), 14.0).color(accent)),
-        )
+        .child(icon(device_icon(dev), 16.0).color(accent))
         .child(
             col().grow(1.0).shrink().min_w(0.0).gap(4.0).child(title_row).child(
-                row().w_full().gap(6.0).center_y().child(bar).child(
+                row().w_full().gap(7.0).center_y().child(bar).child(
                     text(pct_text)
-                        .font(TextStyle::new(10.5, 640.0).features("'tnum' 1"))
+                        .font(TextStyle::new(11.0, 640.0).features("'tnum' 1"))
                         .color(bar_color),
                 ),
             ),
@@ -366,9 +362,12 @@ fn render_wireless_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -
             palette,
         );
     }
-    let mut list = col().key("island-wireless-list").w_full().grow(1.0).gap(5.0);
+    let mut list = col().key("island-wireless-list").w_full().grow(1.0).gap(4.0);
     for (idx, dev) in list_data.iter().take(MAX_VISIBLE_DEVICES).enumerate() {
-        list = list.child(render_wireless_card(dev, idx, palette, en));
+        if idx > 0 {
+            list = list.child(render_divider(palette));
+        }
+        list = list.child(render_wireless_row(dev, idx, palette, en));
     }
     list
 }
@@ -380,28 +379,37 @@ fn render_im_meta(entry: &ImUnreadEntry, accent: Color, palette: &IslandPalette,
     } else {
         entry.account_label.clone()
     };
-    let badge_text = if entry.unread_count > 99 { "99+".to_owned() } else { entry.unread_count.to_string() };
+    let badge_text =
+        if entry.unread_count > 99 { "99+".to_owned() } else { entry.unread_count.to_string() };
 
     let mut meta = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         row()
             .w_full()
-            .gap(5.0)
+            .gap(6.0)
             .center_y()
-            .child(render_pill_badge(app_name, accent.alpha(0.20), accent, 640.0))
+            .child(el().size(6.0, 6.0).radius(3.0).fill(accent))
+            .child(text(app_name).font(TextStyle::new(11.0, 640.0)).color(accent))
             .child(
                 text(account)
-                    .font(TextStyle::new(11.5, 620.0))
+                    .font(TextStyle::new(11.5, 600.0))
                     .color(palette.text_primary)
                     .truncate()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0),
             )
-            .child(render_pill_badge(badge_text, palette.accent_danger.alpha(0.22), palette.accent_danger, 660.0)),
+            .child(
+                text(badge_text)
+                    .font(TextStyle::new(11.0, 680.0).features("'tnum' 1"))
+                    .color(palette.accent_danger),
+            ),
     );
     if let Some(preview) = entry.preview_text.as_deref().filter(|p| !p.trim().is_empty()) {
         meta = meta.child(
-            text(preview.to_owned()).font(TextStyle::new(10.5, 480.0)).color(palette.text_secondary).truncate(),
+            text(preview.to_owned())
+                .font(TextStyle::new(10.5, 480.0))
+                .color(palette.text_secondary)
+                .truncate(),
         );
     }
     meta
@@ -416,7 +424,7 @@ fn render_im_row(entry: &ImUnreadEntry, idx: usize, palette: &IslandPalette, en:
     row()
         .key(format!("island-im-row-{idx}"))
         .w_full()
-        .gap(5.0)
+        .gap(4.0)
         .center_y()
         .child(
             row()
@@ -426,17 +434,16 @@ fn render_im_row(entry: &ImUnreadEntry, idx: usize, palette: &IslandPalette, en:
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .px(8.0)
-                .py(5.5)
-                .radius(10.0)
-                .continuous_corners()
-                .fill(palette.card_subtle_bg)
-                .hover(palette.pill_button_hover)
-                .border(0.75, accent.alpha(0.28))
+                .px(4.0)
+                .py(4.5)
+                .radius(8.0)
+                .hover(palette.card_subtle_bg)
                 .center_y()
                 .hit()
                 .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                    state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImWindow(hwnd)));
+                    state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImWindow(
+                        hwnd,
+                    )));
                     tx.wake_after(Duration::ZERO);
                 })
                 .child(render_im_meta(entry, accent, palette, en)),
@@ -445,10 +452,9 @@ fn render_im_row(entry: &ImUnreadEntry, idx: usize, palette: &IslandPalette, en:
             el().key(format!("island-im-clear-{idx}"))
                 .role("button")
                 .label(if en { "Clear unread" } else { "清除提醒" })
-                .size(24.0, 24.0)
-                .radius(8.0)
-                .fill(palette.pill_button_bg)
-                .hover(palette.pill_button_hover)
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .hover(palette.pill_button_bg)
                 .center()
                 .hit()
                 .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
@@ -477,8 +483,11 @@ fn render_im_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
             palette,
         );
     }
-    let mut list = col().key("island-im-list").w_full().grow(1.0).gap(5.0);
+    let mut list = col().key("island-im-list").w_full().grow(1.0).gap(4.0);
     for (idx, entry) in unreads.iter().take(MAX_VISIBLE_IM).enumerate() {
+        if idx > 0 {
+            list = list.child(render_divider(palette));
+        }
         list = list.child(render_im_row(entry, idx, palette, en));
     }
     list
@@ -487,55 +496,57 @@ fn render_im_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
 fn render_privacy_row(spec: PrivacyRowSpec<'_>, palette: &IslandPalette, en: bool) -> El {
     let lamp = if spec.active { spec.active_color } else { palette.text_muted };
     let proc_text = if spec.active {
-        spec.process.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(if en { "In use" } else { "正在占用" })
+        spec.process
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if en { "In use" } else { "正在占用" })
     } else if en {
         "Idle"
     } else {
         "未占用"
     };
 
-    let mut card = row()
+    let mut line = row()
         .key(spec.key)
         .w_full()
-        .px(9.0)
-        .py(6.5)
+        .px(4.0)
+        .py(5.5)
         .gap(8.0)
-        .radius(11.0)
-        .continuous_corners()
-        .fill(if spec.active { spec.active_color.alpha(0.13) } else { palette.card_subtle_bg })
-        .border(0.75, if spec.active { spec.active_color.alpha(0.42) } else { palette.divider })
+        .radius(8.0)
+        .hover(palette.card_subtle_bg)
         .center_y()
         .child(
-            el().size(12.0, 12.0).radius(6.0).fill(lamp.alpha(if spec.active { 0.28 } else { 0.14 })).center()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(lamp)),
+            el().size(6.5, 6.5)
+                .radius(3.25)
+                .fill(if spec.active { lamp } else { lamp.alpha(0.45) }),
         )
         .child(icon(spec.glyph, 14.0).color(lamp))
-        .child(text(spec.title).font(TextStyle::new(11.5, 620.0)).color(palette.text_primary))
+        .child(text(spec.title).font(TextStyle::new(11.5, 600.0)).color(palette.text_primary))
         .child(spacer())
-        .child(render_pill_badge(
-            proc_text,
-            if spec.active { spec.active_color.alpha(0.20) } else { palette.pill_button_bg },
-            if spec.active { spec.active_color } else { palette.text_muted },
-            if spec.active { 640.0 } else { 500.0 },
-        ));
+        .child(
+            text(proc_text)
+                .font(TextStyle::new(11.0, if spec.active { 640.0 } else { 480.0 }))
+                .color(if spec.active { spec.active_color } else { palette.text_muted })
+                .truncate(),
+        );
     if let Some(btn) = spec.extra_action {
-        card = card.child(btn);
+        line = line.child(btn);
     }
-    card
+    line
 }
 
 fn render_privacy_tab(privacy: &PrivacyIndicatorState, palette: &IslandPalette, en: bool) -> El {
-    let mic_fg = if privacy.mic_active { palette.accent_privacy_mic } else { palette.text_secondary };
+    let mic_fg =
+        if privacy.mic_active { palette.accent_privacy_mic } else { palette.text_secondary };
     let mute_btn = row()
         .key("island-privacy-mute-mic")
         .role("button")
         .label(if en { "Mute Microphone" } else { "一键静音麦克风" })
         .h(22.0)
-        .px(7.0)
+        .px(6.0)
         .gap(3.5)
-        .radius(8.0)
-        .fill(if privacy.mic_active { palette.accent_privacy_mic.alpha(0.24) } else { palette.pill_button_bg })
-        .hover(palette.pill_button_hover)
+        .radius(6.0)
+        .hover(palette.pill_button_bg)
         .center_y()
         .hit()
         .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
@@ -549,9 +560,15 @@ fn render_privacy_tab(privacy: &PrivacyIndicatorState, palette: &IslandPalette, 
     let mic = PrivacyRowSpec { key: "island-privacy-mic", glyph: &MacIcon::MIC_CAPSULE, title: if en { "Microphone" } else { "麦克风" }, active: privacy.mic_active, process: privacy.mic_process.as_deref(), active_color: palette.accent_privacy_mic, extra_action: Some(mute_btn) };
     let screen = PrivacyRowSpec { key: "island-privacy-screen", glyph: &MacIcon::DESKTOP, title: if en { "Screen Share" } else { "屏幕共享" }, active: privacy.screen_share_active, process: privacy.screen_share_process.as_deref(), active_color: palette.accent_danger, extra_action: None };
 
-    col().key("island-privacy-tab").w_full().grow(1.0).gap(6.0)
+    col()
+        .key("island-privacy-tab")
+        .w_full()
+        .grow(1.0)
+        .gap(4.0)
         .child(render_privacy_row(cam, palette, en))
+        .child(render_divider(palette))
         .child(render_privacy_row(mic, palette, en))
+        .child(render_divider(palette))
         .child(render_privacy_row(screen, palette, en))
 }
 

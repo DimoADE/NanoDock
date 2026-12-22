@@ -12,7 +12,7 @@ use shell_island_core::{IslandAction, IslandAlertBanner, IslandAlertKind};
 use crate::colors::IslandPalette;
 use crate::i18n::UiLocale;
 
-use super::state::NanoIslandState;
+use super::state::{IslandPhase, NanoIslandState};
 
 /// Returns `true` when `s.hub.active_alert` holds a high-priority banner (such as an OTP
 /// verification code or meeting reminder) that should pierce auto-avoidance.
@@ -35,24 +35,26 @@ pub fn render_alert_banner(
 
 fn banner_shell(
     key: &'static str,
+    embedded: bool,
     border_color: Color,
-    border_w: f32,
     radius: f32,
     dark: bool,
     palette: &IslandPalette,
 ) -> El {
-    row()
-        .key(key).w_full().px(12.0).py(9.0).gap(10.0)
+    let base = row().key(key).w_full().gap(10.0).center_y().motion(Spring::NONE);
+    if embedded {
+        return base.px(4.0).py(4.0);
+    }
+    base.px(12.0).py(9.0)
         .radius(radius).continuous_corners()
         .fill(palette.surface_bg)
-        .border(border_w, border_color)
+        .border(1.0, border_color)
         .box_shadow(Shadow::core_animation(0.0, 6.0, 18.0, Color::BLACK.alpha(if dark { 0.34 } else { 0.16 })))
-        .center_y().motion(Spring::NONE)
 }
 
 fn dismiss_button(alert_id: String, locale: UiLocale, palette: &IslandPalette) -> El {
     el().key("island-alert-dismiss").role("button").label(copy_label(locale, 0))
-        .size(22.0, 22.0).radius(11.0).fill(palette.pill_button_bg).hover(palette.pill_button_hover)
+        .size(22.0, 22.0).radius(11.0).hover(palette.pill_button_bg)
         .center().hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             state.dispatch_hub_action(IslandAction::DismissAlert(alert_id.clone()));
@@ -61,15 +63,14 @@ fn dismiss_button(alert_id: String, locale: UiLocale, palette: &IslandPalette) -
         .child(icon(&MacIcon::XMARK, 11.0).color(palette.text_secondary))
 }
 
-fn pill_visual(label: String, glyph: Option<&'static Icon>, accent: Color) -> El {
+fn action_cue(label: String, glyph: Option<&'static Icon>, accent: Color) -> El {
     let mut btn = row()
-        .h(26.0).px(10.0).gap(5.0).radius(13.0).continuous_corners()
-        .fill(accent.alpha(0.18)).border(0.85, accent.alpha(0.55))
+        .h(24.0).px(6.0).gap(4.0).radius(8.0).continuous_corners()
         .center_y().motion(Spring::NONE);
     if let Some(g) = glyph {
         btn = btn.child(icon(g, 12.0).color(accent));
     }
-    btn.child(text(label).font(TextStyle::new(11.0, 640.0)).color(accent).motion(Spring::NONE))
+    btn.child(text(label).font(TextStyle::new(11.5, 650.0)).color(accent).motion(Spring::NONE))
 }
 
 fn trigger_action_button(
@@ -81,8 +82,8 @@ fn trigger_action_button(
     payload: String,
     palette: &IslandPalette,
 ) -> El {
-    pill_visual(label.clone(), glyph, accent)
-        .key(key).role("button").label(label).hover(palette.pill_button_hover).hit()
+    action_cue(label.clone(), glyph, accent)
+        .key(key).role("button").label(label).hover(palette.pill_button_bg).hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             state.dispatch_hub_action(IslandAction::TriggerAlertAction {
                 alert_id: alert_id.clone(),
@@ -101,11 +102,8 @@ fn otp_info_column(
 ) -> El {
     let source = if alert.title.trim().is_empty() { copy_label(s.locale, 2) } else { alert.title.trim() };
     let header = row().gap(5.0).center_y()
-        .child(
-            el().px(5.0).py(1.5).radius(6.0).fill(accent.alpha(0.20)).child(
-                text(copy_label(s.locale, 1)).font(TextStyle::new(10.5, 680.0)).color(accent).motion(Spring::NONE),
-            ),
-        )
+        .child(text(copy_label(s.locale, 1)).font(TextStyle::new(10.5, 680.0)).color(accent).motion(Spring::NONE))
+        .child(el().size(1.0, 9.0).fill(palette.divider))
         .child(
             text(source).font(TextStyle::new(11.5, 580.0)).color(palette.text_secondary)
                 .truncate().grow(1.0).shrink().min_w(0.0).motion(Spring::NONE),
@@ -128,8 +126,8 @@ fn otp_info_column(
     info
 }
 
-/// High-contrast Daozai-inspired OTP verification banner that pierces avoidance.
-/// Clicking anywhere on the card body or copy pill dispatches `TriggerAlertAction`.
+/// High-contrast OTP verification banner that pierces avoidance.
+/// Clicking anywhere on the banner body or copy cue dispatches `TriggerAlertAction`.
 fn render_otp_banner(
     s: &NanoIslandState,
     alert: &IslandAlertBanner,
@@ -147,7 +145,9 @@ fn render_otp_banner(
 
     let clickable_body = row()
         .key("island-otp-copy-card").role("button").label(copy_text.clone())
-        .grow(1.0).shrink().min_w(0.0).gap(10.0).center_y().hit()
+        .grow(1.0).shrink().min_w(0.0).gap(10.0).px(4.0).py(2.0)
+        .radius(10.0).continuous_corners().hover(palette.pill_button_bg)
+        .center_y().hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             state.dispatch_hub_action(IslandAction::TriggerAlertAction {
                 alert_id: alert_id.clone(),
@@ -156,14 +156,14 @@ fn render_otp_banner(
             tx.wake_after(std::time::Duration::ZERO);
         })
         .child(
-            el().key("island-otp-badge-icon").size(34.0, 34.0).radius(12.0).continuous_corners()
-                .fill(accent.alpha(0.20)).border(1.0, accent.alpha(0.55)).center()
+            el().key("island-otp-badge-icon").size(22.0, 22.0).center()
                 .child(icon(&MacIcon::KEY_OTP, 18.0).color(accent)),
         )
         .child(otp_info_column(s, alert, &code, accent, palette))
-        .child(pill_visual(copy_text, Some(&MacIcon::COPY_DOC), accent).key("island-otp-copy-btn"));
+        .child(action_cue(copy_text, Some(&MacIcon::COPY_DOC), accent).key("island-otp-copy-btn"));
 
-    banner_shell("island-banner-otp", accent.alpha(0.72), 1.25, 18.0, s.effective_dark(), palette)
+    let embedded = s.phase == IslandPhase::Expanded;
+    banner_shell("island-banner-otp", embedded, accent.alpha(0.65), 18.0, s.effective_dark(), palette)
         .child(clickable_body)
         .child(dismiss_button(alert.id.clone(), s.locale, palette))
 }
@@ -184,20 +184,26 @@ fn render_input_hud_pill(
         "Caps Lock"
     };
 
-    let mut pill = row()
-        .key("island-banner-input-hud").px(12.0).py(6.0).gap(7.0).radius(16.0).continuous_corners()
-        .fill(palette.surface_bg).border(1.0, palette.surface_border)
-        .box_shadow(Shadow::core_animation(0.0, 4.0, 12.0, Color::BLACK.alpha(if s.effective_dark() { 0.28 } else { 0.12 })))
-        .center_y().motion(Spring::NONE)
-        .child(el().size(20.0, 20.0).radius(10.0).fill(accent.alpha(0.18)).center().child(icon(glyph, 11.5).color(accent)))
+    let embedded = s.phase == IslandPhase::Expanded;
+    let mut pill = row().key("island-banner-input-hud").gap(7.0).center_y().motion(Spring::NONE);
+    pill = if embedded {
+        pill.w_full().px(4.0).py(3.0)
+    } else {
+        pill.px(12.0).py(6.0).radius(16.0).continuous_corners()
+            .fill(palette.surface_bg).border(1.0, palette.surface_border)
+            .box_shadow(Shadow::core_animation(0.0, 4.0, 12.0, Color::BLACK.alpha(if s.effective_dark() { 0.28 } else { 0.12 })))
+    };
+    pill = pill
+        .child(icon(glyph, 13.0).color(accent))
         .child(text(title).font(TextStyle::new(11.5, 640.0)).color(palette.text_primary).truncate().motion(Spring::NONE));
 
     if !alert.body.trim().is_empty() {
-        pill = pill.child(
-            el().px(6.0).py(2.0).radius(8.0).fill(palette.chip_active_bg).child(
-                text(alert.body.trim()).font(TextStyle::new(10.5, 600.0)).color(palette.text_secondary).truncate().motion(Spring::NONE),
-            ),
-        );
+        pill = pill
+            .child(el().size(1.0, 10.0).fill(palette.divider))
+            .child(
+                text(alert.body.trim()).font(TextStyle::new(10.5, 580.0)).color(palette.text_secondary)
+                    .truncate().motion(Spring::NONE),
+            );
     }
     pill.child(dismiss_button(alert.id.clone(), s.locale, palette))
 }
@@ -264,10 +270,11 @@ fn render_standard_alert(
     } else {
         palette.surface_border
     };
-    let mut shell = banner_shell("island-banner-alert", border, 1.0, 16.0, s.effective_dark(), palette)
+    let embedded = s.phase == IslandPhase::Expanded;
+    let mut shell = banner_shell("island-banner-alert", embedded, border, 16.0, s.effective_dark(), palette)
         .child(
-            el().key("island-alert-icon-badge").size(30.0, 30.0).radius(10.0).continuous_corners()
-                .fill(vis.accent.alpha(0.18)).center().child(icon(vis.glyph, 15.0).color(vis.accent)),
+            el().key("island-alert-icon-badge").size(22.0, 22.0).center()
+                .child(icon(vis.glyph, 16.0).color(vis.accent)),
         )
         .child(text_col);
 

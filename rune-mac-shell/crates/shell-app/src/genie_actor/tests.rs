@@ -1396,3 +1396,91 @@ fn frame0_and_finish_flush_gates_enforce_multi_flush_composition_and_safety_cap(
         Some(true)
     );
 }
+
+#[test]
+fn passive_minimize_guards_cancel_transient_restore_and_never_force_minimize() {
+    // 1. Transient WinEvent minimize (e.g. uTools Alt+Space: MINIMIZESTART -> MINIMIZEEND)
+    //    where window is already non-iconic and has no titlebar click snapshot -> CancelPassiveMinimize.
+    assert_eq!(
+        evaluate_idle_session_start(GenieTarget::Minimized, false, false, false),
+        IdleSessionStartDecision::CancelPassiveMinimize
+    );
+    // Genuine OS minimize (Win+Down / custom chrome) already iconic -> still Animate using cache.
+    assert_eq!(
+        evaluate_idle_session_start(GenieTarget::Minimized, false, true, false),
+        IdleSessionStartDecision::Animate
+    );
+    // Titlebar HTMINBUTTON click carries a caller snapshot and animates whether iconic yet or not.
+    assert_eq!(
+        evaluate_idle_session_start(GenieTarget::Minimized, false, false, true),
+        IdleSessionStartDecision::Animate
+    );
+    assert_eq!(
+        evaluate_idle_session_start(GenieTarget::Minimized, false, true, true),
+        IdleSessionStartDecision::Animate
+    );
+    // Explicit Dock/MenuBar commands keep standard already-settled guards.
+    assert_eq!(
+        evaluate_idle_session_start(GenieTarget::Minimized, true, true, false),
+        IdleSessionStartDecision::AlreadySettled
+    );
+    assert_eq!(
+        evaluate_idle_session_start(GenieTarget::Minimized, true, false, false),
+        IdleSessionStartDecision::Animate
+    );
+    assert_eq!(
+        evaluate_idle_session_start(GenieTarget::Restored, true, false, false),
+        IdleSessionStartDecision::AlreadySettled
+    );
+    assert_eq!(
+        evaluate_idle_session_start(GenieTarget::Restored, true, true, false),
+        IdleSessionStartDecision::Animate
+    );
+
+    // 2. Passive sessions NEVER authorize forced SC_MINIMIZE on bypass or abort.
+    assert!(!should_force_minimize_for_session(GenieTarget::Minimized, false));
+    assert!(!should_force_minimize_for_session(GenieTarget::Restored, true));
+    assert!(should_force_minimize_for_session(GenieTarget::Minimized, true));
+
+    // 3. Per-tick passive liveness aborts immediately once an iconic window restores externally,
+    //    or if a titlebar-click window never turns iconic after Frame 0 + grace.
+    assert_eq!(
+        evaluate_passive_minimize_tick(false, true, false, Duration::from_millis(5)),
+        PassiveMinimizeTickVerdict::Continue { observed_iconic: true }
+    );
+    assert_eq!(
+        evaluate_passive_minimize_tick(true, false, true, Duration::from_millis(12)),
+        PassiveMinimizeTickVerdict::AbortExternallyRestored
+    );
+    assert_eq!(
+        evaluate_passive_minimize_tick(false, false, true, Duration::from_millis(20)),
+        PassiveMinimizeTickVerdict::Continue { observed_iconic: false }
+    );
+    assert_eq!(
+        evaluate_passive_minimize_tick(false, false, true, PASSIVE_MINIMIZE_ICONIC_GRACE),
+        PassiveMinimizeTickVerdict::AbortExternallyRestored
+    );
+
+    // 4. Pre-captured snapshot integrity validates real frames while rejecting 160x28 stubs & dead frames.
+    let good = shell_win32::WindowBgraSnapshot {
+        bgra: [80u8, 140, 220, 255].repeat(400 * 300),
+        width: 400,
+        height: 300,
+        x_px: 100,
+        y_px: 100,
+        w_px: 800,
+        h_px: 600,
+        pid: 7,
+        is_maximized: false,
+        seq: 1,
+        normal_rect_px: None,
+    };
+    assert!(is_pre_captured_snapshot_usable(&good));
+    let mut stub = good.clone();
+    stub.w_px = 160;
+    stub.h_px = 28;
+    assert!(!is_pre_captured_snapshot_usable(&stub));
+    let mut black = good;
+    black.bgra.fill(0);
+    assert!(!is_pre_captured_snapshot_usable(&black));
+}

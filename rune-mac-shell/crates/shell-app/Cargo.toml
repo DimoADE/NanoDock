@@ -30,6 +30,12 @@ shell-archive = { workspace = true }
 shell-capture = { workspace = true }
 shell-compositor = { workspace = true }
 shell-files = { workspace = true }
+shell-island-ai = { workspace = true }
+shell-island-core = { workspace = true }
+shell-island-daily = { workspace = true }
+shell-island-mail = { workspace = true }
+shell-island-sense = { workspace = true }
+shell-island-shelf = { workspace = true }
 shell-search = { workspace = true, features = ["engine"] }
 shell-sysmon = { workspace = true }
 shell-ui = { workspace = true }

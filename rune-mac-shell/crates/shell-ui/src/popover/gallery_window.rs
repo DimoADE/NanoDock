@@ -1,16 +1,14 @@
 //! Independent widget library. Only Save hands the edited order and card styles to the shell.
 use super::{
     gallery_island::{GalleryIslandState, render_gallery_island_pane},
-    gallery_window_nav::gallery_navigation,
+    gallery_window_nav::{gallery_misty_backdrop, gallery_navigation},
     gallery_workshop::{WorkshopState, render_workshop_pane},
     widget_gallery::localized_size_label,
     widget_gallery_grid::render_widget_preview_card_styled,
 };
 use crate::{
     UiLocale,
-    colors::{
-        fg_primary, fg_secondary, gallery_liquid_stage_gradient, popover_card_border,
-    },
+    colors::{fg_primary, fg_secondary, popover_card_border},
     dock::DEFAULT_DOCK_BLUR_PERCENT,
     settings_window::{Label, window_frame_with_controls},
     widget_renderer::WidgetGalleryTemplate,
@@ -44,7 +42,7 @@ const LIBRARY_ROW_STRIDE: f32 = LIBRARY_CARD_H + GAP;
 
 pub const SIZE: (f32, f32) = (1040., 658.);
 pub(super) const SIDEBAR_W: f32 = 204.;
-const PREVIEW_W: f32 = 376.;
+pub(super) const PREVIEW_W: f32 = 376.;
 const DIVIDER: f32 = SIZE.0 - PREVIEW_W;
 const GAP: f32 = 12.;
 pub(super) const SIDEBAR_TOP_INSET: f32 = 16.;
@@ -418,8 +416,13 @@ impl Gallery {
             .hit()
             .on_drag(move |s: &mut Self, d, tx| s.drag(d, &item, None, divider_x, win_size, tx));
         let stage = if self.active_card_style().is_liquid_glass() {
-            let (g_top, g_bot) = gallery_liquid_stage_gradient(self.dark, self.reduced);
-            stage_base.gradient(g_top, g_bot)
+            stage_base.child(gallery_misty_backdrop(
+                stage_w,
+                stage_h,
+                self.dark,
+                self.reduced,
+                index + 2,
+            ))
         } else {
             stage_base.fill(fg_primary(self.dark).alpha(if self.dark { 0.03 } else { 0.025 }))
         }
@@ -856,8 +859,9 @@ impl Gallery {
             .padding(18.)
             .gap(14.);
         let mut panel = if self.active_card_style().is_liquid_glass() {
-            let (g_top, g_bot) = gallery_liquid_stage_gradient(self.dark, self.reduced);
-            base_panel.gradient(g_top, g_bot)
+            base_panel
+                .clip_rounded(0.0)
+                .child(gallery_misty_backdrop(preview_w, body_h, self.dark, self.reduced, 0))
         } else {
             base_panel.fill(fg.alpha(if self.dark { 0.05 } else { 0.035 }))
         }

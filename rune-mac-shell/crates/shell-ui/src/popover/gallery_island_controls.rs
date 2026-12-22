@@ -9,7 +9,11 @@ use macos_kit::{
 };
 use rune::{Color, El, ScrollFade, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 
-use crate::{colors::popover_card_border, island::IslandDockMode, settings_window::Label};
+use crate::{
+    colors::{island_palette_for_style, popover_card_border},
+    island::{IslandDockMode, IslandStyleMode},
+    settings_window::Label,
+};
 
 use super::gallery_island::GalleryIslandAction;
 use super::gallery_window::Gallery;
@@ -143,6 +147,78 @@ fn slider_row(
     form_inline_row(label, trailing, theme)
 }
 
+fn style_mode_row(s: &Gallery, theme: &MacTheme) -> El {
+    let locale = s.locale;
+    let palette = theme.palette();
+    let accent = theme.accent_color();
+    let selected = s.island_studio.settings.style_mode.min(4);
+    let options = [
+        (0u32, IslandStyleMode::LiquidGlass, Label::IslandStyleGlass.text(locale)),
+        (1, IslandStyleMode::Classic, Label::IslandStyleObsidian.text(locale)),
+        (2, IslandStyleMode::Frosted, Label::IslandStyleFrosted.text(locale)),
+        (3, IslandStyleMode::CreamWarm, Label::IslandStyleCreamWarm.text(locale)),
+        (4, IslandStyleMode::FloatingCloud, Label::IslandStyleFloatingCloud.text(locale)),
+    ];
+
+    let mut pills = row().w_full().gaps(6.0, 6.0).flex_wrap().center_y();
+    for (idx, mode, lbl) in options {
+        let active = selected == idx;
+        let skin = island_palette_for_style(s.dark, mode, s.reduced);
+        let (bg, hover, ink) = if active {
+            (accent, accent.alpha(0.88), Color::WHITE)
+        } else {
+            (
+                palette.label_primary.alpha(0.07),
+                palette.label_primary.alpha(0.14),
+                palette.label_primary,
+            )
+        };
+        let swatch = el()
+            .size(10.0, 10.0)
+            .radius(5.0)
+            .fill(skin.surface_bg)
+            .border(1.0, if active { Color::WHITE.alpha(0.85) } else { skin.surface_border })
+            .a11y_hidden();
+        pills = pills.child(
+            row()
+                .key(format!("gallery-island-style-{idx}"))
+                .role("radio")
+                .label(lbl)
+                .h(26.0)
+                .px(10.0)
+                .gap(6.0)
+                .radius(13.0)
+                .center()
+                .fill(bg)
+                .hover(hover)
+                .hit()
+                .on_press(move |g: &mut Gallery| {
+                    g.island_studio.settings.style_mode = idx;
+                    g.island_studio.emit_update();
+                })
+                .child(swatch)
+                .child(
+                    text(lbl)
+                        .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                        .color(ink),
+                ),
+        );
+    }
+
+    col()
+        .key("gallery-island-style-mode")
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(8.0)
+        .child(
+            text(Label::IslandStyleMode.text(locale))
+                .font(TextStyle::new(13.0, 500.0))
+                .color(palette.label_primary),
+        )
+        .child(pills)
+}
+
 fn dock_mode_row(s: &Gallery, theme: &MacTheme) -> El {
     let locale = s.locale;
     let palette = theme.palette();
@@ -198,35 +274,12 @@ fn dock_mode_row(s: &Gallery, theme: &MacTheme) -> El {
         .child(pills)
 }
 
-#[inline]
-const fn style_pref_to_seg(pref: u32) -> usize {
-    match pref {
-        2 => 1,
-        1 => 2,
-        _ => 0,
-    }
-}
-
-#[inline]
-const fn style_seg_to_pref(seg: usize) -> u32 {
-    match seg {
-        1 => 2,
-        2 => 1,
-        _ => 0,
-    }
-}
-
 fn build_general_card(s: &Gallery, theme: &MacTheme) -> El {
     let locale = s.locale;
     let cfg = &s.island_studio.settings;
     let shape_opts = [
         Label::IslandShapeCapsule.text(locale),
         Label::IslandShapeEdgeNotch.text(locale),
-    ];
-    let style_opts = [
-        Label::IslandStyleGlass.text(locale),
-        Label::IslandStyleFrosted.text(locale),
-        Label::IslandStyleObsidian.text(locale),
     ];
     let color_opts = [
         Label::IslandColorSystem.text(locale),
@@ -252,10 +305,7 @@ fn build_general_card(s: &Gallery, theme: &MacTheme) -> El {
             g.island_studio.settings.shape_style = idx as u32;
             g.island_studio.emit_update();
         }),
-        segmented_row("gallery-island-style-mode", Label::IslandStyleMode.text(locale), &style_opts, style_pref_to_seg(cfg.style_mode), theme, |g, idx| {
-            g.island_studio.settings.style_mode = style_seg_to_pref(idx);
-            g.island_studio.emit_update();
-        }),
+        style_mode_row(s, theme),
         segmented_row("gallery-island-color-scheme", Label::IslandColorScheme.text(locale), &color_opts, cfg.color_scheme.min(2) as usize, theme, |g, idx| {
             g.island_studio.settings.color_scheme = (idx as u32).min(2);
             g.island_studio.emit_update();
@@ -280,6 +330,243 @@ fn build_general_card(s: &Gallery, theme: &MacTheme) -> El {
     }));
 
     grouped_card("gallery-island-card-general", Label::IslandSectionGeneral.text(locale), rows, s.dark, theme)
+}
+
+fn build_privacy_resident_card(s: &Gallery, theme: &MacTheme) -> El {
+    let locale = s.locale;
+    let cfg = &s.island_studio.settings;
+    let rows = vec![
+        toggle_row(
+            "gallery-island-exclude-capture",
+            Label::IslandExcludeFromCapture.text(locale),
+            cfg.exclude_from_capture,
+            theme,
+            |g| {
+                g.island_studio.settings.exclude_from_capture =
+                    !g.island_studio.settings.exclude_from_capture;
+                g.island_studio.emit_update();
+            },
+        ),
+        toggle_row(
+            "gallery-island-oled-shift",
+            Label::IslandOledPixelShift.text(locale),
+            cfg.oled_pixel_shift,
+            theme,
+            |g| {
+                g.island_studio.settings.oled_pixel_shift =
+                    !g.island_studio.settings.oled_pixel_shift;
+                g.island_studio.emit_update();
+            },
+        ),
+        toggle_row(
+            "gallery-island-resident-clock",
+            Label::IslandShowResidentClock.text(locale),
+            cfg.show_resident_clock,
+            theme,
+            |g| {
+                g.island_studio.settings.show_resident_clock =
+                    !g.island_studio.settings.show_resident_clock;
+                g.island_studio.emit_update();
+            },
+        ),
+        toggle_row(
+            "gallery-island-resident-lunar",
+            Label::IslandShowResidentLunar.text(locale),
+            cfg.show_resident_lunar,
+            theme,
+            |g| {
+                g.island_studio.settings.show_resident_lunar =
+                    !g.island_studio.settings.show_resident_lunar;
+                g.island_studio.emit_update();
+            },
+        ),
+        toggle_row(
+            "gallery-island-resident-weather",
+            Label::IslandShowResidentWeather.text(locale),
+            cfg.show_resident_weather,
+            theme,
+            |g| {
+                g.island_studio.settings.show_resident_weather =
+                    !g.island_studio.settings.show_resident_weather;
+                g.island_studio.emit_update();
+            },
+        ),
+    ];
+    grouped_card(
+        "gallery-island-card-privacy-resident",
+        Label::IslandSectionPrivacyResident.text(locale),
+        rows,
+        s.dark,
+        theme,
+    )
+}
+
+fn build_v2_modules_card(s: &Gallery, theme: &MacTheme) -> El {
+    let locale = s.locale;
+    let cfg = &s.island_studio.settings;
+    let rows = vec![
+        toggle_row("gallery-island-mod-shelf", Label::IslandEnableShelfClip.text(locale), cfg.enable_shelf_clip, theme, |g| {
+            g.island_studio.settings.enable_shelf_clip = !g.island_studio.settings.enable_shelf_clip;
+            g.island_studio.emit_update();
+        }),
+        toggle_row("gallery-island-mod-mail", Label::IslandEnableMail.text(locale), cfg.enable_mail, theme, |g| {
+            g.island_studio.settings.enable_mail = !g.island_studio.settings.enable_mail;
+            g.island_studio.emit_update();
+        }),
+        toggle_row("gallery-island-mod-daily", Label::IslandEnableDaily.text(locale), cfg.enable_daily, theme, |g| {
+            g.island_studio.settings.enable_daily = !g.island_studio.settings.enable_daily;
+            g.island_studio.emit_update();
+        }),
+        toggle_row("gallery-island-mod-ai", Label::IslandEnableAi.text(locale), cfg.enable_ai, theme, |g| {
+            g.island_studio.settings.enable_ai = !g.island_studio.settings.enable_ai;
+            g.island_studio.emit_update();
+        }),
+        toggle_row("gallery-island-mod-perf", Label::IslandEnablePerformance.text(locale), cfg.enable_performance, theme, |g| {
+            g.island_studio.settings.enable_performance = !g.island_studio.settings.enable_performance;
+            g.island_studio.emit_update();
+        }),
+        toggle_row("gallery-island-mod-devices", Label::IslandEnableDevices.text(locale), cfg.enable_devices, theme, |g| {
+            g.island_studio.settings.enable_devices = !g.island_studio.settings.enable_devices;
+            g.island_studio.emit_update();
+        }),
+    ];
+    grouped_card(
+        "gallery-island-card-v2-modules",
+        Label::IslandSectionV2Modules.text(locale),
+        rows,
+        s.dark,
+        theme,
+    )
+}
+
+#[inline]
+const fn otp_secs_to_seg(secs: u32) -> usize {
+    match secs {
+        30 => 0,
+        300 => 2,
+        _ => 1,
+    }
+}
+
+#[inline]
+const fn otp_seg_to_secs(seg: usize) -> u32 {
+    match seg {
+        0 => 30,
+        2 => 300,
+        _ => 60,
+    }
+}
+
+#[inline]
+const fn remind_mins_to_seg(mins: u32) -> usize {
+    match mins {
+        5 => 0,
+        30 => 2,
+        _ => 1,
+    }
+}
+
+#[inline]
+const fn remind_seg_to_mins(seg: usize) -> u32 {
+    match seg {
+        0 => 5,
+        2 => 30,
+        _ => 15,
+    }
+}
+
+fn build_module_policies_card(s: &Gallery, theme: &MacTheme) -> El {
+    let locale = s.locale;
+    let cfg = &s.island_studio.settings;
+    let otp_opts = [
+        Label::IslandOtpHide30s.text(locale),
+        Label::IslandOtpHide60s.text(locale),
+        Label::IslandOtpHide300s.text(locale),
+    ];
+    let remind_opts = [
+        Label::IslandRemind5m.text(locale),
+        Label::IslandRemind15m.text(locale),
+        Label::IslandRemind30m.text(locale),
+    ];
+
+    let rows = vec![
+        segmented_row(
+            "gallery-island-mail-otp-hide",
+            Label::IslandMailOtpAutoHideSecs.text(locale),
+            &otp_opts,
+            otp_secs_to_seg(cfg.mail_otp_auto_hide_secs),
+            theme,
+            |g, idx| {
+                g.island_studio.settings.mail_otp_auto_hide_secs = otp_seg_to_secs(idx);
+                g.island_studio.emit_update();
+            },
+        ),
+        toggle_row(
+            "gallery-island-mail-otp-only",
+            Label::IslandMailOtpOnlyNotify.text(locale),
+            cfg.mail_otp_only_notify,
+            theme,
+            |g| {
+                g.island_studio.settings.mail_otp_only_notify =
+                    !g.island_studio.settings.mail_otp_only_notify;
+                g.island_studio.emit_update();
+            },
+        ),
+        toggle_row(
+            "gallery-island-mail-sync",
+            Label::IslandMailSyncToServer.text(locale),
+            cfg.mail_sync_to_server,
+            theme,
+            |g| {
+                g.island_studio.settings.mail_sync_to_server =
+                    !g.island_studio.settings.mail_sync_to_server;
+                g.island_studio.emit_update();
+            },
+        ),
+        segmented_row(
+            "gallery-island-daily-remind",
+            Label::IslandDailyRemindBeforeMins.text(locale),
+            &remind_opts,
+            remind_mins_to_seg(cfg.daily_remind_before_mins),
+            theme,
+            |g, idx| {
+                g.island_studio.settings.daily_remind_before_mins = remind_seg_to_mins(idx);
+                g.island_studio.emit_update();
+            },
+        ),
+        toggle_row(
+            "gallery-island-im-preview",
+            Label::IslandImShowPreview.text(locale),
+            cfg.im_show_preview,
+            theme,
+            |g| {
+                g.island_studio.settings.im_show_preview = !g.island_studio.settings.im_show_preview;
+                g.island_studio.emit_update();
+            },
+        ),
+        slider_row(
+            "gallery-island-wireless-low-battery",
+            Label::IslandWirelessLowBatteryThreshold.text(locale),
+            cfg.wireless_low_battery_threshold,
+            (5, 50, 5.0),
+            format!("{}%", cfg.wireless_low_battery_threshold),
+            theme,
+            |g, next| {
+                if g.island_studio.settings.wireless_low_battery_threshold != next {
+                    g.island_studio.settings.wireless_low_battery_threshold = next;
+                    g.island_studio.emit_update();
+                }
+            },
+        ),
+    ];
+
+    grouped_card(
+        "gallery-island-card-module-policies",
+        Label::IslandSectionModulePolicies.text(locale),
+        rows,
+        s.dark,
+        theme,
+    )
 }
 
 fn build_interaction_card(s: &Gallery, theme: &MacTheme) -> El {
@@ -422,6 +709,9 @@ pub(super) fn render_island_controls_scroll(s: &Gallery, theme: &MacTheme) -> El
         .gap(14.0)
         .pb(20.0)
         .child(build_general_card(s, theme))
+        .child(build_privacy_resident_card(s, theme))
+        .child(build_v2_modules_card(s, theme))
+        .child(build_module_policies_card(s, theme))
         .child(build_interaction_card(s, theme))
         .child(build_builtin_card(s, theme))
         .child(build_plugins_card(s, theme));

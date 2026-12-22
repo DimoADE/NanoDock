@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex};
 
 use rune::WindowHandle;
 use shell_compositor::{
-    CursorMonitorInfo, DockSurfaceEvent, TOAST_BANNER_DEFAULT_CORNER_RADIUS_DIP,
-    TOAST_BANNER_DEFAULT_MARGIN_RIGHT_DIP, TOAST_BANNER_DEFAULT_SHADOW_MARGIN_DIP,
-    TOAST_BANNER_DEFAULT_TOP_GAP_DIP, ToastBannerPlacement, ToastBannerSurfaceController,
-    compute_toast_banner_placement, get_cursor_monitor_info,
+    CursorMonitorInfo, DockSurfaceEvent, MAX_SAFE_WINDOW_EXTENT_PX, RectPx, RepositionGuard,
+    TOAST_BANNER_DEFAULT_CORNER_RADIUS_DIP, TOAST_BANNER_DEFAULT_MARGIN_RIGHT_DIP,
+    TOAST_BANNER_DEFAULT_SHADOW_MARGIN_DIP, TOAST_BANNER_DEFAULT_TOP_GAP_DIP,
+    ToastBannerPlacement, ToastBannerSurfaceController, compute_toast_banner_placement,
+    get_cursor_monitor_info, get_hwnd_dpi_scale, get_window_rect_px,
+    notify_window_geometry_sync_at,
 };
 use shell_ui::{
     MENUBAR_HEIGHT_DIP, POPOVER_SHADOW_MARGIN_DIP, RgbaImage, TOAST_BANNER_DEFAULT_HEIGHT_DIP,
@@ -115,18 +117,94 @@ fn estimate_content_size_from_rects(
     )
 }
 
+/// Resolved synchronous Win32 -> Rune geometry synchronization plan for the toast banner window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ToastGeometrySyncPlan {
+    pub(crate) outer_rect_px: RectPx,
+    pub(crate) target_dpi: u32,
+    pub(crate) needs_dpi_sync: bool,
+    pub(crate) needs_geometry_sync: bool,
+}
+
+impl ToastGeometrySyncPlan {
+    #[inline]
+    pub(crate) fn dpi_to_sync(self) -> Option<u32> {
+        self.needs_dpi_sync.then_some(self.target_dpi)
+    }
+}
+
+/// Computes whether and how the toast banner HWND must synchronously notify winit/Rune of DPI
+/// scale and physical viewport dimensions after a placement update.
+///
+/// A mismatch between `rune_scale` and `placement.dpi_scale` never skips geometry sync: it arms
+/// both `needs_dpi_sync` and `needs_geometry_sync` so `notify_window_geometry_sync_at` delivers
+/// `WM_DPICHANGED`, reconciles exact physical bounds, and delivers `WM_SIZE` in order.
+pub(crate) fn compute_toast_geometry_sync_plan(
+    placement: ToastBannerPlacement,
+    rune_scale: Option<f64>,
+    hwnd_scale: f32,
+    pending_dpi_seen: bool,
+    last_synced_geometry: Option<(RectPx, u32)>,
+    live_hwnd_rect_px: Option<RectPx>,
+) -> Option<ToastGeometrySyncPlan> {
+    let rect = placement.outer_window_rect_px;
+    let width = rect.width();
+    let height = rect.height();
+    if width <= 0
+        || height <= 0
+        || width > MAX_SAFE_WINDOW_EXTENT_PX
+        || height > MAX_SAFE_WINDOW_EXTENT_PX
+    {
+        return None;
+    }
+    let target_scale = if placement.dpi_scale.is_finite() {
+        placement.dpi_scale.max(0.5)
+    } else {
+        1.0
+    };
+    let target_dpi = (target_scale * 96.0).round().clamp(48.0, 960.0) as u32;
+    let needs_dpi_sync = pending_dpi_seen
+        || rune_scale
+            .map(|s| (s as f32 - target_scale).abs() > 1e-3)
+            .unwrap_or_else(|| (hwnd_scale - target_scale).abs() > 1e-3);
+    let geometry_changed = last_synced_geometry != Some((rect, target_dpi));
+    let hwnd_drifted = live_hwnd_rect_px.is_some_and(|live| live != rect);
+    let needs_geometry_sync = needs_dpi_sync || geometry_changed || hwnd_drifted;
+    Some(ToastGeometrySyncPlan {
+        outer_rect_px: rect,
+        target_dpi,
+        needs_dpi_sync,
+        needs_geometry_sync,
+    })
+}
+
 /// Pending DPI scale synchronization payload for the toast banner window, returned so callers
 /// can trigger Win32 `WM_DPICHANGED` synthesis strictly after releasing `ToastBannerController`.
 pub struct ToastPendingScaleSync {
     pub window_handle: WindowHandle,
     pub hwnd: isize,
     pub target_scale: f64,
+    outer_rect_px: Option<RectPx>,
 }
 
 impl ToastPendingScaleSync {
     pub fn apply_compositor_sync(&self) {
-        let dpi = (self.target_scale * 96.0).round() as u32;
-        let _ = shell_compositor::sync_window_dpi_scale(self.hwnd, dpi);
+        let dpi = (self.target_scale * 96.0).round().clamp(48.0, 960.0) as u32;
+        if let Some(rect) = self.outer_rect_px
+            && rect.width() > 0
+            && rect.height() > 0
+        {
+            let _ = notify_window_geometry_sync_at(
+                self.hwnd,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                Some(dpi),
+            );
+        } else {
+            let _ = shell_compositor::sync_window_dpi_scale(self.hwnd, dpi);
+        }
     }
 }
 
@@ -137,6 +215,7 @@ pub struct ToastBannerController {
     surface: Option<ToastBannerSurfaceController>,
     active_monitor: Option<CursorMonitorInfo>,
     last_placement: Option<ToastBannerPlacement>,
+    last_synced_geometry: Option<(RectPx, u32)>,
     last_hit_rects_dip: Vec<[f32; 4]>,
     last_backdrop_rects_dip: Vec<[f32; 4]>,
     visible_atomic: Arc<AtomicBool>,
@@ -157,6 +236,7 @@ impl ToastBannerController {
             surface: None,
             active_monitor: None,
             last_placement: None,
+            last_synced_geometry: None,
             last_hit_rects_dip: Vec::new(),
             last_backdrop_rects_dip: Vec::new(),
             visible_atomic: Arc::new(AtomicBool::new(false)),
@@ -191,23 +271,61 @@ impl ToastBannerController {
             window_handle: wh.clone(),
             hwnd,
             target_scale,
+            outer_rect_px: Some(placement.outer_window_rect_px),
         })
     }
 
-    fn sync_window_handle_geometry_if_scale_matches(&self, placement: ToastBannerPlacement) {
-        let Some(wh) = &self.window_handle else {
+    /// Synchronizes winit/Rune's DPI scale and physical swapchain viewport immediately after the
+    /// native layered toast HWND has been sized/positioned to `placement`.
+    ///
+    /// Because `ToastBannerSurfaceController::present_or_hide` updates the layered input mask via
+    /// `UpdateLayeredWindow(Some(&size))` (which changes HWND dimensions without emitting
+    /// `WM_SIZE`) before `SetWindowPos`, relying on `SetWindowPos` or `WindowHandle::resize_instant`
+    /// leaves Rune's viewport stuck at the initial single-card height. Delivering a synchronous
+    /// `notify_window_geometry_sync_at` guarantees DPI sync + exact rect reconciliation + `WM_SIZE`
+    /// on every card-stack growth/shrink and DPI transition.
+    fn sync_window_geometry(&mut self, placement: ToastBannerPlacement, pending_dpi_seen: bool) {
+        let Some(hwnd) = self.surface.as_ref().map(|s| s.hwnd()).filter(|&h| h != 0) else {
             return;
         };
-        let target_scale = f64::from(placement.dpi_scale);
-        let scale_matches = wh
-            .scale()
-            .is_none_or(|cur| (cur - target_scale).abs() <= 1e-3);
-        if scale_matches {
-            wh.resize_instant(placement.outer_window_size_dip);
-            wh.set_position((
-                placement.outer_window_rect_px.left,
-                placement.outer_window_rect_px.top,
-            ));
+        let rune_scale = self.window_handle.as_ref().and_then(WindowHandle::scale);
+        let hwnd_scale = get_hwnd_dpi_scale(hwnd).max(0.5);
+        let live_rect = get_window_rect_px(hwnd);
+        let Some(plan) = compute_toast_geometry_sync_plan(
+            placement,
+            rune_scale,
+            hwnd_scale,
+            pending_dpi_seen,
+            self.last_synced_geometry,
+            live_rect,
+        ) else {
+            return;
+        };
+        if !plan.needs_geometry_sync {
+            return;
+        }
+        let rect = plan.outer_rect_px;
+        match notify_window_geometry_sync_at(
+            hwnd,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            plan.dpi_to_sync(),
+        ) {
+            Ok(()) => {
+                self.last_synced_geometry = Some((rect, plan.target_dpi));
+                if let Some(surface) = self.surface.as_ref() {
+                    let _ = surface.take_pending_dpi_change();
+                    let _ = surface.take_pending_geometry_change();
+                }
+                self.banner_handle.wake();
+            }
+            Err(err) => {
+                shell_win32::log_warn(format!(
+                    "toast_banner notify_window_geometry_sync_at failed: {err}"
+                ));
+            }
         }
     }
 
@@ -220,6 +338,7 @@ impl ToastBannerController {
         runtime: &ShellRuntime,
     ) {
         self.window_handle = Some(handle.clone());
+        self.last_synced_geometry = None;
         runtime.register_own_hwnd(hwnd);
         runtime.set_toast_banner_hwnd(hwnd);
 
@@ -276,12 +395,22 @@ impl ToastBannerController {
                 self.last_placement = Some(p);
                 p
             });
-            if let Some(surface) = self.surface.as_mut()
-                && let Err(err) = surface.prepare_pending_show(placement)
-            {
-                shell_win32::log_warn(format!("toast_banner prepare_pending_show failed: {err}"));
-            }
-            self.sync_window_handle_geometry_if_scale_matches(placement);
+            let pending_dpi_seen = if let Some(surface) = self.surface.as_mut() {
+                let surface_hwnd = surface.hwnd();
+                let res = {
+                    let _reposition_guard = RepositionGuard::enter(surface_hwnd);
+                    surface.prepare_pending_show(placement)
+                };
+                if let Err(err) = res {
+                    shell_win32::log_warn(format!("toast_banner prepare_pending_show failed: {err}"));
+                }
+                let dpi_dirty = surface.take_pending_dpi_change().is_some();
+                let _ = surface.take_pending_geometry_change();
+                dpi_dirty
+            } else {
+                false
+            };
+            self.sync_window_geometry(placement, pending_dpi_seen);
             self.set_visible_flag(true);
         } else {
             self.hide_surface();
@@ -302,6 +431,7 @@ impl ToastBannerController {
             }
         }
         self.window_handle = None;
+        self.last_synced_geometry = None;
         if !self.pending_show {
             self.last_placement = None;
             self.active_monitor = None;
@@ -416,17 +546,32 @@ impl ToastBannerController {
         self.last_placement = Some(placement);
 
         if let Some(surface) = self.surface.as_mut() {
-            if let Err(err) = surface.present_or_hide(
-                placement,
-                &self.last_hit_rects_dip,
-                self.reduce_transparency,
-            ) {
-                shell_win32::log_warn(format!("toast_banner present_or_hide failed: {err}"));
-            } else {
-                let now_visible = surface.is_visible();
-                self.set_visible_flag(now_visible);
+            let surface_hwnd = surface.hwnd();
+            let present_res = {
+                let _reposition_guard = RepositionGuard::enter(surface_hwnd);
+                surface.present_or_hide(
+                    placement,
+                    &self.last_hit_rects_dip,
+                    self.reduce_transparency,
+                )
+            };
+            let pending_dpi_seen = surface.take_pending_dpi_change().is_some();
+            let _ = surface.take_pending_geometry_change();
+            let now_visible = match present_res {
+                Ok(()) => Some(surface.is_visible()),
+                Err(err) => {
+                    shell_win32::log_warn(format!("toast_banner present_or_hide failed: {err}"));
+                    None
+                }
+            };
+            if let Some(vis) = now_visible {
+                self.set_visible_flag(vis);
+                if vis {
+                    self.sync_window_geometry(placement, pending_dpi_seen);
+                } else {
+                    self.last_synced_geometry = None;
+                }
             }
-            self.sync_window_handle_geometry_if_scale_matches(placement);
         } else {
             self.pending_show = true;
             self.banner_handle
@@ -440,6 +585,7 @@ impl ToastBannerController {
         self.set_visible_flag(false);
         self.active_monitor = None;
         self.last_placement = None;
+        self.last_synced_geometry = None;
         self.last_hit_rects_dip.clear();
         self.last_backdrop_rects_dip.clear();
         if let Some(surface) = self.surface.as_mut() {

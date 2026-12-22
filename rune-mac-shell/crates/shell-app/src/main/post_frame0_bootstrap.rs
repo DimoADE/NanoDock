@@ -921,6 +921,10 @@ fn start_genie_services(ctx: &BootstrapContext, services_arc: &Arc<Mutex<LiveSer
                     }
                     // An explicit Dock / menu Genie session already owns this window.
                     if shell_win32::global_genie_registry().is_active(trigger.hwnd) { return; }
+                    // WinEvent-only triggers without a titlebar click snapshot must still be iconic.
+                    if trigger.snapshot.is_none() && !shell_win32::is_window_minimized(trigger.hwnd) {
+                        return;
+                    }
                     let icon_rect = rt_genie.dock_slot_screen_rect_px(None, trigger.hwnd);
                     let dock_hwnd = rt_genie.dock_hwnd();
                     let duration_ms = rt_genie.current_motion_config().measured.minimize_genie_ms;

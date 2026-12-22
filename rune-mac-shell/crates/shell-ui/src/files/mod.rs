@@ -27,6 +27,8 @@ mod win_controls;
 #[cfg(test)]
 mod columns_tests;
 #[cfg(test)]
+mod context_menu_tests;
+#[cfg(test)]
 mod rename_tests;
 #[cfg(test)]
 mod tests;
@@ -39,7 +41,7 @@ pub use model::{
     FilesColumnPreview, FilesContextCommand, FilesContextMenuState, FilesCustomSidebarGroup,
     FilesDialogState, FilesDiskUsage, FilesEntryIconKind, FilesEntryItem, FilesFilter,
     FilesInternalDrag, FilesMarqueeState, FilesNewTemplateItem, FilesOpenWithApp, FilesPaneState,
-    FilesQuickLookState, FilesShelfItem, FilesSidebarEntry, FilesSidebarIcon,
+    FilesQuickLookState, FilesShelfItem, FilesShellMenuEntry, FilesSidebarEntry, FilesSidebarIcon,
     FilesSidebarSectionKind, FilesSortDir, FilesSortField, FilesTabState, FilesToolbarMenu,
     FilesTransferStatus, FilesViewMode, HomeItem, HomeSection, INSPECTOR_MIN_W_DIP,
     MAX_MILLER_COLUMN_W_DIP, MIN_MILLER_COLUMN_W_DIP, NANOFILES_BOTTOM_BAR_HEIGHT_DIP,

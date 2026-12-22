@@ -11,6 +11,7 @@ mod runtime_loop;
 mod scheduler;
 mod session;
 mod session_opener;
+mod unhide_session;
 
 mod preferences;
 pub(crate) use preferences::{animation_ms, apply_preferences};
@@ -62,8 +63,11 @@ use self::client::{
 #[allow(unused_imports)]
 use self::routing::{
     GENIE_OVERLAY_IDLE_TIMEOUT, GENIE_OVERLAY_RETRY_BACKOFF, GenieMinimizePath,
-    GenieOverlayLifecycle, GenieRestoreDriver, GenieRestorePlan, compute_next_actor_deadline,
+    GenieOverlayLifecycle, GenieRestoreDriver, GenieRestorePlan, IdleSessionStartDecision,
+    PASSIVE_MINIMIZE_ICONIC_GRACE, PassiveMinimizeTickVerdict, compute_next_actor_deadline,
+    evaluate_idle_session_start, evaluate_passive_minimize_tick, is_pre_captured_snapshot_usable,
     minimize_route_allows_live_wgc, plan_minimize_with_ledger, plan_restore_with_ledger,
+    should_force_minimize_for_session,
 };
 
 #[cfg(test)]

@@ -1,12 +1,17 @@
 //! Configuration & geometry conversions between `shell-win32::NanoIslandPreferences`,
 //! `shell-ui::island`, and `shell-compositor::island_surface`.
 
-use shell_compositor::island_surface::{IslandDockEdge, IslandHorizontalAlign};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use shell_compositor::island_surface::{
+    IslandDockEdge, IslandHorizontalAlign, apply_oled_shift_px,
+};
 use shell_compositor::{BackdropStyle, RectPx};
+use shell_island_core::{DEFAULT_PAGE_ORDER, DEFAULT_RESIDENT_ORDER, IslandResidentKind};
 use shell_ui::MenuBarTriggerKind;
 use shell_ui::island::{
     IslandAlign, IslandColorScheme, IslandDockMode, IslandExpandTrigger, IslandShapeStyle,
-    IslandStyleMode, NanoIslandConfig,
+    IslandStyleMode, NanoIslandConfig, NanoIslandV2Config, compute_oled_shift_dip,
 };
 use shell_ui::menubar::{
     application_trigger_rects, menubar_trigger_rects_dip, menubar_trigger_rects_dip_for_monitor,
@@ -36,6 +41,69 @@ pub(crate) fn prefs_to_ui_config(prefs: &NanoIslandPreferences) -> NanoIslandCon
         show_network_speed: prefs.show_network_speed,
         show_system_hud: prefs.show_system_hud,
     }
+}
+
+/// Converts persistent [`NanoIslandPreferences`] v2 modular switches, ordering, and display
+/// protection flags into pure-UI [`NanoIslandV2Config`].
+pub(crate) fn prefs_to_v2_config(prefs: &NanoIslandPreferences) -> NanoIslandV2Config {
+    let page_order: Vec<String> = if prefs.page_order.is_empty() {
+        DEFAULT_PAGE_ORDER.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        prefs.page_order.clone()
+    };
+    let mut resident_order: Vec<IslandResidentKind> = prefs
+        .resident_order
+        .iter()
+        .filter_map(|key| IslandResidentKind::from_key(key))
+        .collect();
+    if resident_order.is_empty() {
+        resident_order = DEFAULT_RESIDENT_ORDER.to_vec();
+    }
+    NanoIslandV2Config {
+        enable_shelf_clip: prefs.enable_shelf_clip,
+        enable_mail: prefs.enable_mail,
+        enable_daily: prefs.enable_daily,
+        enable_ai: prefs.enable_ai,
+        enable_performance: prefs.enable_performance,
+        enable_devices: prefs.enable_devices,
+        oled_pixel_shift: prefs.oled_pixel_shift,
+        exclude_from_capture: prefs.exclude_from_capture,
+        show_resident_clock: prefs.show_resident_clock,
+        show_resident_lunar: prefs.show_resident_lunar,
+        show_resident_weather: prefs.show_resident_weather,
+        page_order,
+        resident_order,
+    }
+}
+
+/// Applies OLED anti-burn-in pixel shifting to a compact island rectangle when enabled, returning
+/// `(shifted_rect_px, shift_dip)` clamped safely inside `monitor_bounds_px`.
+pub(crate) fn apply_compact_oled_shift_px(
+    rect_px: RectPx,
+    monitor_bounds_px: RectPx,
+    dpi_scale: f32,
+    horizontal: bool,
+    enabled: bool,
+) -> (RectPx, (f32, f32)) {
+    if !enabled {
+        return (rect_px, (0.0, 0.0));
+    }
+    let scale = if dpi_scale.is_finite() && dpi_scale >= 0.5 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let bucket = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 60)
+        .unwrap_or(0);
+    let (dx_dip, dy_dip) = compute_oled_shift_dip(bucket, horizontal);
+    let dx_px = (dx_dip * scale).round() as i32;
+    let dy_px = (dy_dip * scale).round() as i32;
+    (
+        apply_oled_shift_px(rect_px, dx_px, dy_px, monitor_bounds_px),
+        (dx_dip, dy_dip),
+    )
 }
 
 /// Converts `NanoIslandPreferences::dock_mode` (`0..=4`) to compositor [`IslandDockEdge`].
@@ -100,13 +168,14 @@ pub(crate) fn island_backdrop_style(
 ) -> BackdropStyle {
     match style_mode {
         IslandStyleMode::LiquidGlass => BackdropStyle::dock_liquid_glass(blur_percent),
-        IslandStyleMode::Frosted => BackdropStyle::regular_glass(),
-        IslandStyleMode::Classic => BackdropStyle::clear_glass(),
+        IslandStyleMode::Frosted | IslandStyleMode::FloatingCloud => BackdropStyle::regular_glass(),
+        IslandStyleMode::Classic | IslandStyleMode::CreamWarm => BackdropStyle::clear_glass(),
     }
 }
 
-/// Returns `true` ONLY when DirectComposition `HostBackdrop` should be active (Liquid Glass or
-/// Frosted Glass with Reduce Transparency disabled). Classic and Reduce Transparency disable it.
+/// Returns `true` ONLY when DirectComposition `HostBackdrop` should be active (Liquid Glass,
+/// Frosted Glass, or Floating Cloud with Reduce Transparency disabled). Classic, Cream Warm, and
+/// Reduce Transparency disable it.
 #[inline]
 pub(crate) const fn should_enable_island_backdrop(
     style_mode: IslandStyleMode,
@@ -114,7 +183,7 @@ pub(crate) const fn should_enable_island_backdrop(
 ) -> bool {
     matches!(
         style_mode,
-        IslandStyleMode::LiquidGlass | IslandStyleMode::Frosted
+        IslandStyleMode::LiquidGlass | IslandStyleMode::Frosted | IslandStyleMode::FloatingCloud
     ) && !reduce_transparency
 }
 

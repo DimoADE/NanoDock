@@ -1179,3 +1179,92 @@ fn cut_click_directory_paste_moves_file_and_mutations_refresh_display_immediatel
     ctrl_arc.lock().unwrap().on_window_closed();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shell_menu_mapping_preserves_nested_submenus_and_exceeds_old_12_item_cap() {
+    use super::workspace::map_shell_menu_entries;
+    use shell_files::ShellMenuItem;
+    use shell_ui::files::FilesAction;
+
+    let make_leaf = |id: u32, label: &str, enabled: bool| ShellMenuItem {
+        id: format!("sys-cmd-{id}"),
+        label: label.into(),
+        command_id: Some(id),
+        is_separator: false,
+        enabled,
+        is_system_extension: true,
+        submenu_path: Vec::new(),
+        children: Vec::new(),
+    };
+    let make_sep = || ShellMenuItem {
+        id: "sys-sep".into(),
+        label: String::new(),
+        command_id: None,
+        is_separator: true,
+        enabled: false,
+        is_system_extension: true,
+        submenu_path: Vec::new(),
+        children: Vec::new(),
+    };
+
+    // Build 20 top-level leaves + WinRAR & TortoiseSVN submenus + redundant separators.
+    let mut raw = vec![make_sep()];
+    for i in 0..20 {
+        raw.push(make_leaf(i, &format!("Extension {i}"), true));
+    }
+    raw.push(make_sep());
+    raw.push(make_sep());
+    raw.push(ShellMenuItem {
+        id: "sys-sub-svn".into(),
+        label: "TortoiseSVN".into(),
+        command_id: None,
+        is_separator: false,
+        enabled: true,
+        is_system_extension: true,
+        submenu_path: Vec::new(),
+        children: vec![
+            make_sep(),
+            make_leaf(100, "SVN Update", true),
+            make_leaf(101, "Disabled SVN Cmd", false),
+            make_leaf(102, "SVN Commit...", true),
+            make_sep(),
+        ],
+    });
+    // Empty submenu after filtering disabled items must be dropped cleanly.
+    raw.push(ShellMenuItem {
+        id: "sys-sub-empty".into(),
+        label: "Empty".into(),
+        command_id: None,
+        is_separator: false,
+        enabled: true,
+        is_system_extension: true,
+        submenu_path: Vec::new(),
+        children: vec![make_leaf(200, "Disabled Only", false)],
+    });
+    raw.push(make_sep());
+
+    let mapped = map_shell_menu_entries(&raw);
+    // 20 leaves + 1 deduplicated separator + 1 TortoiseSVN submenu = 22 entries (old cap was 12).
+    assert_eq!(mapped.len(), 22);
+    assert_eq!(mapped[0].label, "Extension 0");
+    assert_eq!(mapped[19].label, "Extension 19");
+    assert!(mapped[20].is_separator);
+    assert_eq!(mapped[21].label, "TortoiseSVN");
+    assert_eq!(mapped[21].children.len(), 2);
+    assert_eq!(mapped[21].children[0].command_id, Some(100));
+    assert_eq!(mapped[21].children[1].command_id, Some(102));
+
+    // Headless controller safely handles ShowNativeContextMenu without panicking.
+    let ctrl_arc = make_test_controller(true);
+    let weak = Arc::downgrade(&ctrl_arc);
+    let mut state = NanoFilesState::default();
+    ctrl_arc.lock().unwrap().handle_action(
+        FilesAction::ShowNativeContextMenu {
+            path: r"C:\Work\demo.txt".into(),
+            x_dip: 120.0,
+            y_dip: 90.0,
+        },
+        &mut state,
+        &weak,
+    );
+}

@@ -38,6 +38,29 @@ fn dispatch_dock_reposition_with_post_action(
         .store(next_hidden, Ordering::Release);
     if next_hidden {
         runtime.dock_peek_active.store(false, Ordering::Release);
+        runtime.set_dock_hide_progress(1.0);
+    }
+
+    // Arm (or clear) the hidden-frame uncloak barrier BEFORE Phase 1 cloaks and moves the HWND,
+    // and pre-snap `DockState` off-screen when migrating into a hidden target so no stale visible
+    // frame from the previous monitor can be uncloaked on the destination monitor.
+    if let Ok(mut dc) = dock_compositor.lock() {
+        dc.set_migration_expect_hidden(next_hidden);
+    }
+    if next_hidden {
+        let rt_snap = Arc::clone(runtime);
+        let dc_ui = Arc::clone(dock_compositor);
+        runtime.dock_handle.update(move |state, tx| {
+            if !rt_snap.dock_currently_hidden.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut dc) = dc_ui.lock() {
+                dc.set_auto_hidden(true);
+            }
+            state.snap_auto_hidden(true);
+            rt_snap.sync_dock_live_hit_snapshot(state);
+            tx.instant();
+        });
     }
 
     if runtime.is_dock_popover_open() {

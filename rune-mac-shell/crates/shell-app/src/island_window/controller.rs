@@ -10,11 +10,11 @@ use shell_compositor::island_surface::{
     IslandDockEdge, IslandPlacementInput, IslandSurfaceController,
     compute_auto_hide_probe_rect_px, compute_island_window_rect_px,
 };
-use shell_compositor::{BackdropRegion, DockSurfaceEvent, RectPx};
+use shell_compositor::{BackdropRegion, RectPx};
 use shell_ui::UiLocale;
 use shell_ui::island::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandColorScheme, IslandMediaActivity,
-    IslandPhase, IslandStyleMode, IslandSystemHudActivity, NanoIslandState,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandColorScheme, IslandDockMode,
+    IslandMediaActivity, IslandPhase, IslandStyleMode, IslandSystemHudActivity, NanoIslandState,
 };
 use shell_win32::{DisplayDescriptor, NanoIslandPreferences, get_cursor_pos_px, log_warn};
 
@@ -23,14 +23,16 @@ use crate::state::ShellRuntime;
 
 use super::bridge::BridgeSession;
 use super::config::{
-    align_to_compositor_align, compute_menubar_safe_center_gap_px, dock_edge_to_island_edge,
-    dock_mode_to_compositor_edge, island_backdrop_style, prefs_to_ui_config,
-    should_enable_island_backdrop, should_suppress_island_for_ecology,
+    align_to_compositor_align, apply_compact_oled_shift_px, compute_menubar_safe_center_gap_px,
+    dock_edge_to_island_edge, dock_mode_to_compositor_edge, island_backdrop_style,
+    prefs_to_ui_config, prefs_to_v2_config, should_enable_island_backdrop,
+    should_suppress_island_for_ecology,
 };
 use super::data_bridge::build_plugin_cards_for_island;
 use super::detached_pool::{
     DetachedAppearance, DetachedIslandPool, clamp_detached_slots_for_topology,
 };
+use super::module_hub::IslandModuleHub;
 
 /// Outer shadow breathing margin (DIP) around the compact/expanded capsule inside the main window.
 const MAIN_WINDOW_SHADOW_PAD_DIP: f32 = 16.0;
@@ -70,6 +72,7 @@ pub struct NanoIslandController {
     last_hit_rects_dip: Vec<[f32; 4]>,
     pub(super) bridge_session: Option<BridgeSession>,
     pub(super) detached_pool: DetachedIslandPool,
+    module_hub: Arc<IslandModuleHub>,
     pending_show: bool,
     preview_scale_override: Option<u32>,
     last_lyric_line: String,
@@ -101,6 +104,7 @@ impl NanoIslandController {
             last_hit_rects_dip: Vec::new(),
             bridge_session: None,
             detached_pool: DetachedIslandPool::default(),
+            module_hub: Arc::new(IslandModuleHub::new(is_headless)),
             pending_show: false,
             preview_scale_override: None,
             last_lyric_line: String::new(),
@@ -110,6 +114,11 @@ impl NanoIslandController {
     /// Binds the Rune [`AppHandle<NanoIslandState>`] after `App` creation.
     pub(crate) fn bind_handle(&mut self, handle: AppHandle<NanoIslandState>) {
         self.island_handle = Some(handle);
+    }
+
+    /// Returns the shared NanoIsland v2 [`IslandModuleHub`].
+    pub(crate) fn module_hub(&self) -> Arc<IslandModuleHub> {
+        Arc::clone(&self.module_hub)
     }
 
     /// Returns `true` only when NanoIsland is enabled in user preferences.
@@ -194,17 +203,14 @@ impl NanoIslandController {
             self.blur_percent,
             IslandStyleMode::from_pref(self.prefs.style_mode),
         );
-        let leave_handle = self.island_handle.clone();
-        let event_hook: shell_compositor::DockSurfaceEventHook = Arc::new(move |ev| {
-            if matches!(ev, DockSurfaceEvent::PointerLeave)
-                && let Some(ref h) = leave_handle
-            {
-                h.update(|st, _| st.on_pointer_leave());
-            }
-        });
+        let event_hook = self
+            .module_hub
+            .build_surface_event_hook(self.island_handle.clone());
         match IslandSurfaceController::attach_with_event_hook(hwnd, style, Some(event_hook)) {
-            Ok(surf) => {
+            Ok(mut surf) => {
                 self.active_dpi_scale = surf.dpi_scale().max(0.5);
+                let _ = surf.set_exclude_from_capture(self.prefs.exclude_from_capture);
+                surf.set_file_drop_enabled(self.prefs.enable_shelf_clip);
                 self.surface = Some(surf);
             }
             Err(err) => {
@@ -296,6 +302,7 @@ impl NanoIslandController {
         self.prefs = next.clone();
         self.preview_scale_override = None;
         self.refresh_cached_appearance(runtime);
+        self.module_hub.sync_preferences(&self.prefs);
 
         if !self.prefs.enabled {
             self.bridge_session = None;
@@ -303,6 +310,10 @@ impl NanoIslandController {
             self.detached_pool.close_all(runtime);
             self.hide_main_surface(true);
             return;
+        }
+        if let Some(surf) = self.surface.as_mut() {
+            let _ = surf.set_exclude_from_capture(self.prefs.exclude_from_capture);
+            surf.set_file_drop_enabled(self.prefs.enable_shelf_clip);
         }
 
         if !was_enabled {
@@ -577,6 +588,7 @@ impl NanoIslandController {
 
     /// Cleanly tears down main and detached island windows during shell exit.
     pub(crate) fn shutdown(&mut self, runtime: &ShellRuntime) {
+        self.module_hub.shutdown();
         self.bridge_session = None;
         self.detached_pool.close_all(runtime);
         self.hide_main_surface(true);
@@ -599,6 +611,8 @@ impl NanoIslandController {
     fn push_config_and_cards_to_ui(&mut self, runtime: &ShellRuntime) {
         let mut ui_cfg = prefs_to_ui_config(&self.prefs);
         ui_cfg.scale_percent = self.effective_scale_percent();
+        let v2_cfg = prefs_to_v2_config(&self.prefs);
+        let hub_snap = self.module_hub.snapshot();
         let dark = self.dark_mode;
         let rt_flag = self.reduce_transparency;
         let rm_flag = self.reduce_motion;
@@ -607,6 +621,8 @@ impl NanoIslandController {
         if let Some(h) = &self.island_handle {
             h.update(move |st, _| {
                 st.config = ui_cfg;
+                st.v2 = v2_cfg;
+                st.set_hub_snapshot(hub_snap);
                 st.dark_mode = dark;
                 st.reduce_transparency = rt_flag;
                 st.reduce_motion = rm_flag;
@@ -655,16 +671,25 @@ impl NanoIslandController {
     }
 
     pub(super) fn reposition_main_window(&mut self, runtime: &ShellRuntime, show: bool) {
-        let (rect_px, safe_width_dip) = self.compute_main_rect_px(runtime, self.phase);
+        let (base_rect_px, safe_width_dip) = self.compute_main_rect_px(runtime, self.phase);
+        let dpi = self.active_dpi_scale.max(0.5);
+        let horizontal = !IslandDockMode::from_pref(self.prefs.dock_mode).is_vertical();
+        let (rect_px, oled_dip) = apply_compact_oled_shift_px(
+            base_rect_px,
+            self.active_monitor_bounds_px,
+            dpi,
+            horizontal,
+            self.prefs.oled_pixel_shift && self.phase == IslandPhase::Compact,
+        );
         if self.phase == IslandPhase::Compact {
             self.last_compact_rect_px = Some(rect_px);
         }
-        let dpi = self.active_dpi_scale.max(0.5);
         let canvas_dip = (rect_px.width() as f32 / dpi, rect_px.height() as f32 / dpi);
         if let Some(h) = &self.island_handle {
             h.update(move |st, _| {
                 st.canvas_size_dip = canvas_dip;
                 st.menubar_safe_width_dip = safe_width_dip;
+                st.oled_shift_dip = oled_dip;
             });
         }
         self.apply_main_bounds_px(rect_px, show);
@@ -728,6 +753,7 @@ impl NanoIslandController {
         let safe_width_dip = safe_gap_px.map(|[l, r]| ((r - l).max(0) as f32) / dpi_scale);
 
         let mut probe_state = NanoIslandState::new(prefs_to_ui_config(&self.prefs));
+        probe_state.v2 = prefs_to_v2_config(&self.prefs);
         probe_state.config.scale_percent = self.effective_scale_percent();
         probe_state.menubar_safe_width_dip = safe_width_dip;
         let (body_w_dip, body_h_dip) = match phase {

@@ -338,6 +338,16 @@ impl PartialEq for FilesOpenWithApp {
     }
 }
 
+/// Single Windows Shell extension command, separator, or cascading submenu in NanoFiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilesShellMenuEntry {
+    pub label: String,
+    pub command_id: Option<u32>,
+    pub enabled: bool,
+    pub is_separator: bool,
+    pub children: Vec<FilesShellMenuEntry>,
+}
+
 /// State of the right-click context menu anchored in window DIP coordinates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FilesContextMenuState {
@@ -349,6 +359,8 @@ pub struct FilesContextMenuState {
     pub is_shelf_background: bool,
     pub from_shelf: bool,
     pub extra_shell_items: Vec<(u32, String)>,
+    /// Hierarchical Windows Shell context menu entries (including cascading submenus).
+    pub shell_extensions: Vec<FilesShellMenuEntry>,
     /// Associated applications queried asynchronously for "Open With" (with extracted app icons).
     pub open_with_apps: Vec<FilesOpenWithApp>,
 }
@@ -609,6 +621,11 @@ pub enum FilesAction {
     CloseContextMenu,
     InvokeContextAction(String),
     InvokeShellMenuCmd(u32),
+    ShowNativeContextMenu {
+        path: String,
+        x_dip: f32,
+        y_dip: f32,
+    },
     ShowProperties(Vec<String>),
     OpenWith(String),
     OpenWithApp {

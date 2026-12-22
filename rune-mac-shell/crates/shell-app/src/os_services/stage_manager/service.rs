@@ -22,25 +22,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::bus::{BusEvent, LockFreeShellBus, OverlayYieldSnapshot, SeamBarrierSnapshot};
-use super::cloak::{
-    ActiveFlightController, WindowCloakTable, reveal_incoming_group_atomically,
-};
+use super::cloak::{ActiveFlightController, WindowCloakTable};
 use super::drag_overlay::StageDragVisualState;
 use super::filter::{enumerate_stage_windows, query_foreground_root_owner_hwnd};
+use super::flight_landing::process_flight_arrivals;
 use super::flight_wnd::StageFlightCanvasWindow;
 use super::fullscreen_guard::{
     FullscreenGuardState, needs_periodic_fullscreen_sweep, next_deferred_rebuild_wait_ms,
     tick_liveness_and_fullscreen,
 };
 use super::icon_extractor::{DockIconLookupFn, IconArrayGpuCache, StaIconWorker};
+use super::min_animate::StageMinAnimateHolder;
 use super::mouse_hook::MouseSeamHookGuard;
 use super::overlay_scene::StageGpuShared;
 use super::overlay_wnd::{OverlayHostSet, StageSidebarWindow};
 use super::process_watch::ProcessExitWatcher;
 use super::drag_freeze::poll_external_drag_sample;
 use super::service_events::{
-    apply_effects, drain_pending_cloaks_after_frame0, handle_bus_event, process_flight_arrivals,
+    apply_effects, drain_pending_cloaks_after_frame0, handle_bus_event,
     process_wake_collapse_deadlines, prune_dead_windows, register_record_bookkeeping,
+    teardown_orchestrator,
 };
 use super::service_render::{
     any_spring_active, render_all_monitors, sync_wgc_tiers, tick_springs,
@@ -612,6 +613,7 @@ pub(super) struct OrchestratorState {
     pub(super) screenshot_non_topmost_target: Option<isize>,
     pub(super) fullscreen_monitor_rects: Vec<(i32, i32, i32, i32)>,
     pub(super) fs_guard: FullscreenGuardState,
+    pub(super) min_animate: StageMinAnimateHolder,
     pub(super) wal: Option<WatchdogShmGuard>,
     pub(super) _icon_worker: StaIconWorker,
     pub(super) _winevent_guard: WinEventPumpGuard,
@@ -698,6 +700,7 @@ fn run_t4_orchestrator(
         screenshot_non_topmost_target: yield_snap.non_topmost_target_hwnd,
         fullscreen_monitor_rects: yield_snap.fullscreen_monitor_rects,
         fs_guard: FullscreenGuardState::default(),
+        min_animate: StageMinAnimateHolder::default(),
         wal,
         _icon_worker: icon_worker,
         _winevent_guard: winevent_guard,
@@ -707,6 +710,8 @@ fn run_t4_orchestrator(
     };
 
     if !st.bus.is_shutdown() && st.engine.config.enabled {
+        let reduce_motion = st.effective_reduce_motion();
+        st.min_animate.sync(true, reduce_motion);
         rebuild_topology_and_hosts(&mut st);
         if st.screenshot_yielded {
             st.overlays
@@ -719,27 +724,7 @@ fn run_t4_orchestrator(
         run_t4_event_loop(&mut st);
     }
 
-    st.drag_visuals.external = None;
-    st.last_drag_sample_at = None;
-    st.wgc_resume_after = None;
-    st.pending_post_drag_wgc_hwnd = None;
-    st.post_drag_cloak_grace.clear();
-    st.pending_cloak_after_frame0.clear();
-    shell_compositor::set_shell_overlay_topmost_drag_paused(false);
-    st.bus.set_stage_enabled(false);
-    st.bus.set_wgc_drag_paused(false);
-    st.bus.set_screenshot_yielded(false);
-    let eff = st.engine.disable_all();
-    apply_effects(&mut st, eff);
-    let lingering = st.cloaks.cloaked_hwnds();
-    if !lingering.is_empty() {
-        reveal_incoming_group_atomically(&lingering, None, &mut st.cloaks, st.wal.as_ref());
-    }
-    st.proc_watch.clear_all();
-    if st.overlays.hide_all(&st.gpu) {
-        st.gpu.commit_dcomp();
-    }
-    st.wgc.close_all();
+    teardown_orchestrator(&mut st);
 }
 
 fn run_t4_event_loop(st: &mut OrchestratorState) {
@@ -864,8 +849,9 @@ fn run_t4_event_loop(st: &mut OrchestratorState) {
         }
 
         let reduce_motion = st.effective_reduce_motion();
+        st.min_animate.sync(st.engine.config.enabled, reduce_motion);
         let tick_out = st.flights.tick(dt, reduce_motion, &st.wgc, now);
-        process_flight_arrivals(st, tick_out);
+        process_flight_arrivals(st, tick_out, now);
 
         for mon in tick_springs(st, dt, reduce_motion) {
             st.mark_monitor_dirty(&mon);

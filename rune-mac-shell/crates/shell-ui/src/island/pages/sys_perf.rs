@@ -1,7 +1,7 @@
 //! NanoIsland v2 Page: System Performance Overview, Top Processes, Dev Port Quick-Release,
 //! and Live Network / TUN Proxy Telemetry (bridged directly from `shell-sysmon`).
 //!
-//! Pure declarative Rune UI (zero inline RGBA, Gate 20 compliant).
+//! Content-first borderless minimalism — pure declarative Rune UI (zero inline RGBA, Gate 20).
 
 use std::time::Duration;
 
@@ -48,6 +48,10 @@ fn load_tone(pct: f32, normal: Color, palette: &IslandPalette) -> Color {
     }
 }
 
+fn render_divider(palette: &IslandPalette) -> El {
+    el().w_full().h(0.75).fill(palette.divider)
+}
+
 fn render_bar(key: String, ratio_01: f32, fill_color: Color, track_color: Color) -> El {
     let ratio = if ratio_01.is_finite() { ratio_01.clamp(0.0, 1.0) } else { 0.0 };
     let mut track = row()
@@ -77,14 +81,21 @@ fn render_subtab_chip(
     active: bool,
     palette: &IslandPalette,
 ) -> El {
-    el().key(key)
+    let indicator = if active {
+        el().w(14.0).h(2.0).radius(1.0).fill(palette.accent_hud)
+    } else {
+        el().w(14.0).h(2.0)
+    };
+
+    col()
+        .key(key)
         .role("tab")
         .label(label)
-        .h(22.0)
-        .px(7.5)
-        .radius(11.0)
-        .fill(if active { palette.chip_active_bg } else { palette.card_subtle_bg })
-        .hover(palette.pill_button_hover)
+        .h(24.0)
+        .px(6.0)
+        .gap(2.0)
+        .radius(7.0)
+        .hover(palette.pill_button_bg)
         .center()
         .hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
@@ -93,9 +104,10 @@ fn render_subtab_chip(
         })
         .child(
             text(label)
-                .font(TextStyle::new(11.0, if active { 640.0 } else { 520.0 }))
+                .font(TextStyle::new(11.0, if active { 650.0 } else { 500.0 }))
                 .color(if active { palette.text_primary } else { palette.text_secondary }),
         )
+        .child(indicator)
 }
 
 fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
@@ -104,29 +116,11 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
     row()
         .key("island-perf-header")
         .w_full()
-        .gap(5.0)
+        .gap(4.0)
         .center_y()
-        .child(render_subtab_chip(
-            "island-perf-tab-overview",
-            if en { "Overview" } else { "总览" },
-            0,
-            tab == 0,
-            palette,
-        ))
-        .child(render_subtab_chip(
-            "island-perf-tab-procs",
-            if en { "Procs/Ports" } else { "进程/端口" },
-            1,
-            tab == 1,
-            palette,
-        ))
-        .child(render_subtab_chip(
-            "island-perf-tab-net",
-            if en { "Net/Proxy" } else { "网络/代理" },
-            2,
-            tab == 2,
-            palette,
-        ))
+        .child(render_subtab_chip("island-perf-tab-overview", if en { "Overview" } else { "总览" }, 0, tab == 0, palette))
+        .child(render_subtab_chip("island-perf-tab-procs", if en { "Procs/Ports" } else { "进程/端口" }, 1, tab == 1, palette))
+        .child(render_subtab_chip("island-perf-tab-net", if en { "Net/Proxy" } else { "网络/代理" }, 2, tab == 2, palette))
         .child(spacer())
         .child(
             row()
@@ -134,11 +128,10 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
                 .role("button")
                 .label(monitor_label)
                 .h(22.0)
-                .px(7.0)
+                .px(6.0)
                 .gap(4.0)
-                .radius(11.0)
-                .fill(palette.pill_button_bg)
-                .hover(palette.pill_button_hover)
+                .radius(7.0)
+                .hover(palette.pill_button_bg)
                 .center_y()
                 .hit()
                 .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
@@ -146,11 +139,11 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
                     tx.wake_after(Duration::ZERO);
                 })
                 .child(icon(&MacIcon::CPU_PERF, 11.5).color(palette.accent_hud))
-                .child(text("Monitor").font(TextStyle::new(10.5, 580.0)).color(palette.text_primary)),
+                .child(text("Monitor").font(TextStyle::new(10.5, 580.0)).color(palette.text_secondary)),
         )
 }
 
-fn render_metric_card(spec: MetricCardSpec, palette: &IslandPalette) -> El {
+fn render_metric_cell(spec: MetricCardSpec, palette: &IslandPalette) -> El {
     let pct = clamp_percent(spec.percent);
     let tone = load_tone(pct, spec.accent, palette);
     let pct_text = format!("{:.0}%", pct.round());
@@ -160,19 +153,15 @@ fn render_metric_card(spec: MetricCardSpec, palette: &IslandPalette) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(8.0)
-        .py(6.0)
+        .px(2.0)
+        .py(2.0)
         .gap(3.5)
-        .radius(11.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
-        .border(0.75, tone.alpha(0.24))
         .child(
             row()
                 .w_full()
                 .gap(5.0)
                 .center_y()
-                .child(icon(spec.glyph, 12.0).color(tone))
+                .child(icon(spec.glyph, 12.5).color(tone))
                 .child(
                     text(spec.title)
                         .font(TextStyle::new(11.0, 560.0))
@@ -184,7 +173,7 @@ fn render_metric_card(spec: MetricCardSpec, palette: &IslandPalette) -> El {
                 )
                 .child(
                     text(pct_text)
-                        .font(TextStyle::new(12.5, 680.0).features("'tnum' 1"))
+                        .font(TextStyle::new(13.5, 700.0).features("'tnum' 1"))
                         .color(tone),
                 ),
         )
@@ -206,43 +195,25 @@ fn render_overview_net_strip(perf: &SysPerfSnapshot, palette: &IslandPalette, en
     let mut strip = row()
         .key("island-perf-net-strip")
         .w_full()
-        .h(22.0)
-        .px(8.0)
+        .h(20.0)
+        .px(2.0)
         .gap(7.0)
-        .radius(9.0)
-        .fill(palette.card_subtle_bg)
         .center_y()
         .child(icon(&MacIcon::SPEED_ARROW_UP_DOWN, 11.5).color(palette.accent_network_down))
-        .child(
-            text(if en { "DN" } else { "下行" })
-                .font(TextStyle::new(10.5, 520.0))
-                .color(palette.text_muted),
-        )
-        .child(
-            text(format_network_rate(perf.down_kbps))
-                .font(TextStyle::new(11.0, 640.0).features("'tnum' 1"))
-                .color(palette.accent_network_down),
-        )
-        .child(el().size(1.0, 10.0).fill(palette.divider))
-        .child(
-            text(if en { "UP" } else { "上行" })
-                .font(TextStyle::new(10.5, 520.0))
-                .color(palette.text_muted),
-        )
-        .child(
-            text(format_network_rate(perf.up_kbps))
-                .font(TextStyle::new(11.0, 640.0).features("'tnum' 1"))
-                .color(palette.accent_network_up),
-        )
+        .child(text(if en { "DN" } else { "下行" }).font(TextStyle::new(10.5, 520.0)).color(palette.text_muted))
+        .child(text(format_network_rate(perf.down_kbps)).font(TextStyle::new(11.0, 640.0).features("'tnum' 1")).color(palette.accent_network_down))
+        .child(el().size(0.75, 10.0).fill(palette.divider))
+        .child(text(if en { "UP" } else { "上行" }).font(TextStyle::new(10.5, 520.0)).color(palette.text_muted))
+        .child(text(format_network_rate(perf.up_kbps)).font(TextStyle::new(11.0, 640.0).features("'tnum' 1")).color(palette.accent_network_up))
         .child(spacer());
 
     if perf.proxy.tun_active {
         strip = strip.child(
-            el().px(5.5).py(1.0).radius(6.0).fill(palette.accent_network_down.alpha(0.18)).child(
-                text("TUN")
-                    .font(TextStyle::new(10.5, 620.0))
-                    .color(palette.accent_network_down),
-            ),
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(el().size(5.5, 5.5).radius(2.75).fill(palette.accent_network_down))
+                .child(text("TUN").font(TextStyle::new(10.5, 640.0)).color(palette.accent_network_down)),
         );
     }
     strip
@@ -253,58 +224,19 @@ fn non_empty_or(raw: &str, fallback: &str) -> String {
 }
 
 fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, en: bool) -> El {
-    let cpu_card = render_metric_card(
-        MetricCardSpec {
-            key: "island-perf-cpu",
-            glyph: &MacIcon::CPU_CHIP,
-            title: "CPU",
-            percent: perf.cpu_percent,
-            detail: if en { "Processor load" } else { "处理器实时负载" }.to_owned(),
-            accent: palette.accent_hud,
-        },
-        palette,
-    );
-    let gpu_card = render_metric_card(
-        MetricCardSpec {
-            key: "island-perf-gpu",
-            glyph: &MacIcon::GPU_CARD,
-            title: "GPU",
-            percent: perf.gpu_percent,
-            detail: non_empty_or(&perf.gpu_vram_text, if en { "VRAM ready" } else { "显存就绪" }),
-            accent: palette.accent_daily,
-        },
-        palette,
-    );
-    let mem_card = render_metric_card(
-        MetricCardSpec {
-            key: "island-perf-mem",
-            glyph: &MacIcon::MEMORY_CHIP,
-            title: if en { "Memory" } else { "内存" },
-            percent: perf.memory_percent,
-            detail: non_empty_or(&perf.memory_text, if en { "System RAM" } else { "物理内存" }),
-            accent: palette.accent_health,
-        },
-        palette,
-    );
-    let disk_card = render_metric_card(
-        MetricCardSpec {
-            key: "island-perf-disk",
-            glyph: &MacIcon::INTERNAL_DRIVE,
-            title: if en { "Disk" } else { "磁盘" },
-            percent: perf.disk_percent,
-            detail: non_empty_or(&perf.disk_io_text, if en { "I/O idle" } else { "读写空闲" }),
-            accent: palette.accent_timer,
-        },
-        palette,
-    );
+    let cpu = render_metric_cell(MetricCardSpec { key: "island-perf-cpu", glyph: &MacIcon::CPU_CHIP, title: "CPU", percent: perf.cpu_percent, detail: if en { "Processor load" } else { "处理器实时负载" }.to_owned(), accent: palette.accent_hud }, palette);
+    let gpu = render_metric_cell(MetricCardSpec { key: "island-perf-gpu", glyph: &MacIcon::GPU_CARD, title: "GPU", percent: perf.gpu_percent, detail: non_empty_or(&perf.gpu_vram_text, if en { "VRAM ready" } else { "显存就绪" }), accent: palette.accent_daily }, palette);
+    let mem = render_metric_cell(MetricCardSpec { key: "island-perf-mem", glyph: &MacIcon::MEMORY_CHIP, title: if en { "Memory" } else { "内存" }, percent: perf.memory_percent, detail: non_empty_or(&perf.memory_text, if en { "System RAM" } else { "物理内存" }), accent: palette.accent_health }, palette);
+    let disk = render_metric_cell(MetricCardSpec { key: "island-perf-disk", glyph: &MacIcon::INTERNAL_DRIVE, title: if en { "Disk" } else { "磁盘" }, percent: perf.disk_percent, detail: non_empty_or(&perf.disk_io_text, if en { "I/O idle" } else { "读写空闲" }), accent: palette.accent_timer }, palette);
 
     col()
         .key("island-perf-overview")
         .w_full()
         .grow(1.0)
-        .gap(5.0)
-        .child(row().w_full().grow(1.0).gap(6.0).child(cpu_card).child(gpu_card))
-        .child(row().w_full().grow(1.0).gap(6.0).child(mem_card).child(disk_card))
+        .gap(6.0)
+        .child(row().w_full().grow(1.0).gap(14.0).child(cpu).child(gpu))
+        .child(row().w_full().grow(1.0).gap(14.0).child(mem).child(disk))
+        .child(render_divider(palette))
         .child(render_overview_net_strip(perf, palette, en))
 }
 
@@ -315,15 +247,15 @@ fn render_process_row(proc_entry: &TopProcessEntry, idx: usize, palette: &Island
     row()
         .key(format!("island-perf-proc-{idx}"))
         .w_full()
-        .px(6.0)
-        .py(4.0)
-        .gap(5.0)
-        .radius(8.0)
-        .fill(palette.pill_button_bg)
+        .px(3.0)
+        .py(3.5)
+        .gap(6.0)
+        .radius(6.0)
+        .hover(palette.card_subtle_bg)
         .center_y()
         .child(
             text(proc_entry.name.clone())
-                .font(TextStyle::new(11.0, 580.0))
+                .font(TextStyle::new(11.0, 560.0))
                 .color(palette.text_primary)
                 .truncate()
                 .grow(1.0)
@@ -332,7 +264,7 @@ fn render_process_row(proc_entry: &TopProcessEntry, idx: usize, palette: &Island
         )
         .child(
             text(format!("{cpu:.0}%"))
-                .font(TextStyle::new(10.5, 620.0).features("'tnum' 1"))
+                .font(TextStyle::new(10.5, 640.0).features("'tnum' 1"))
                 .color(cpu_color),
         )
         .child(
@@ -356,15 +288,15 @@ fn render_port_row(
     row()
         .key(format!("island-perf-port-{idx}"))
         .w_full()
-        .px(6.0)
-        .py(3.5)
+        .px(3.0)
+        .py(3.0)
         .gap(5.0)
-        .radius(8.0)
-        .fill(palette.pill_button_bg)
+        .radius(6.0)
+        .hover(palette.card_subtle_bg)
         .center_y()
         .child(
             text(format!("{proto} :{port} {}", entry.process_name))
-                .font(TextStyle::new(10.5, 580.0).features("'tnum' 1"))
+                .font(TextStyle::new(10.5, 560.0).features("'tnum' 1"))
                 .color(palette.text_primary)
                 .truncate()
                 .grow(1.0)
@@ -376,10 +308,9 @@ fn render_port_row(
                 .role("button")
                 .label(format!("{release_text} :{port}"))
                 .h(20.0)
-                .px(6.0)
+                .px(5.0)
                 .radius(6.0)
-                .fill(palette.accent_danger.alpha(0.18))
-                .hover(palette.accent_danger.alpha(0.32))
+                .hover(palette.accent_danger.alpha(0.18))
                 .center()
                 .hit()
                 .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
@@ -404,11 +335,9 @@ fn render_procs_pane(procs: &[TopProcessEntry], palette: &IslandPalette, en: boo
         .shrink()
         .min_w(0.0)
         .h_full()
-        .padding(7.0)
+        .px(2.0)
+        .py(2.0)
         .gap(4.0)
-        .radius(11.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
         .child(
             row()
                 .w_full()
@@ -443,11 +372,9 @@ fn render_ports_pane(ports: &[ListeningPortEntry], palette: &IslandPalette, en: 
         .shrink()
         .min_w(0.0)
         .h_full()
-        .padding(7.0)
+        .px(2.0)
+        .py(2.0)
         .gap(4.0)
-        .radius(11.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
         .child(
             row()
                 .w_full()
@@ -475,8 +402,9 @@ fn render_ports_pane(ports: &[ListeningPortEntry], palette: &IslandPalette, en: 
     pane
 }
 
-fn render_proxy_card(proxy: &NetworkProxySummary, palette: &IslandPalette, en: bool) -> El {
-    let badge_color = if proxy.tun_active { palette.accent_network_down } else { palette.text_muted };
+fn render_proxy_row(proxy: &NetworkProxySummary, palette: &IslandPalette, en: bool) -> El {
+    let badge_color =
+        if proxy.tun_active { palette.accent_network_down } else { palette.text_muted };
     let status_label = if proxy.tun_active {
         if en { "TUN Active" } else { "TUN 已启用" }
     } else if en {
@@ -500,23 +428,16 @@ fn render_proxy_card(proxy: &NetworkProxySummary, palette: &IslandPalette, en: b
     row()
         .key("island-perf-proxy-card")
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(8.0)
-        .radius(12.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
-        .border(0.75, badge_color.alpha(0.32))
+        .px(2.0)
+        .py(4.0)
+        .gap(7.0)
         .center_y()
-        .child(icon(&MacIcon::GLOBE_CODEPAGE, 14.0).color(badge_color))
-        .child(
-            el().px(6.5).py(2.0).radius(7.0).fill(badge_color.alpha(0.18)).child(
-                text(status_label).font(TextStyle::new(10.5, 640.0)).color(badge_color),
-            ),
-        )
+        .child(icon(&MacIcon::GLOBE_CODEPAGE, 13.5).color(badge_color))
+        .child(el().size(5.5, 5.5).radius(2.75).fill(badge_color))
+        .child(text(status_label).font(TextStyle::new(11.0, 640.0)).color(badge_color))
         .child(
             text(region)
-                .font(TextStyle::new(11.0, 540.0))
+                .font(TextStyle::new(11.0, 520.0))
                 .color(palette.text_primary)
                 .truncate()
                 .grow(1.0)
@@ -530,7 +451,7 @@ fn render_proxy_card(proxy: &NetworkProxySummary, palette: &IslandPalette, en: b
         )
 }
 
-fn render_speed_tile(
+fn render_speed_cell(
     key: &'static str,
     label: &'static str,
     kbps: f32,
@@ -542,29 +463,26 @@ fn render_speed_tile(
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .padding(10.0)
+        .px(4.0)
+        .py(6.0)
         .gap(4.0)
-        .radius(12.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
-        .border(0.75, accent.alpha(0.26))
         .child(text(label).font(TextStyle::new(11.0, 540.0)).color(palette.text_muted))
         .child(
             text(format_network_rate(kbps))
-                .font(TextStyle::new(16.0, 680.0).features("'tnum' 1"))
+                .font(TextStyle::new(18.0, 700.0).features("'tnum' 1"))
                 .color(accent),
         )
 }
 
 fn render_network_proxy_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, en: bool) -> El {
-    let down = render_speed_tile(
+    let down = render_speed_cell(
         "island-perf-net-down",
         if en { "Download" } else { "实时下行" },
         perf.down_kbps,
         palette.accent_network_down,
         palette,
     );
-    let up = render_speed_tile(
+    let up = render_speed_cell(
         "island-perf-net-up",
         if en { "Upload" } else { "实时上行" },
         perf.up_kbps,
@@ -576,9 +494,19 @@ fn render_network_proxy_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, en:
         .key("island-perf-network-proxy")
         .w_full()
         .grow(1.0)
-        .gap(7.0)
-        .child(row().w_full().grow(1.0).gap(7.0).child(down).child(up))
-        .child(render_proxy_card(&perf.proxy, palette, en))
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .gap(12.0)
+                .center_y()
+                .child(down)
+                .child(el().w(0.75).h(34.0).fill(palette.divider))
+                .child(up),
+        )
+        .child(render_divider(palette))
+        .child(render_proxy_row(&perf.proxy, palette, en))
 }
 
 /// Renders the NanoIsland v2 System Performance, Processes/Dev-Ports & Network/Proxy page.
@@ -589,8 +517,9 @@ pub fn render_sys_perf_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
             .key("island-perf-proc-port-tab")
             .w_full()
             .grow(1.0)
-            .gap(6.0)
+            .gap(10.0)
             .child(render_procs_pane(&s.hub.perf.top_processes, palette, en))
+            .child(el().w(0.75).h_full().fill(palette.divider))
             .child(render_ports_pane(&s.hub.perf.dev_ports, palette, en)),
         2 => render_network_proxy_tab(&s.hub.perf, palette, en),
         _ => render_overview_tab(&s.hub.perf, palette, en),

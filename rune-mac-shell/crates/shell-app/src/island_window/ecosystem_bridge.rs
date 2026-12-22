@@ -1,0 +1,541 @@
+//! Decoupled ecosystem bridges for NanoIsland v2:
+//! - [`NanoDockShelfBridge`]: OS open, NanoFiles reveal & Drop Shelf sync, NanoArchive streaming
+//!   compression piped into [`LiveActivityBus`], NanoShot WinRT offline OCR & desktop pin.
+//! - Direct `shell-sysmon` projection into [`SysPerfSnapshot`] + protected-process guard for
+//!   [`shell_island_core::SenseAction::ReleaseDevPort`].
+//! - RFC 5545 `.ics` serializer bridging `MailService::take_extracted_invites()` into
+//!   `DailyService::ingest_mail_ics_invite(...)`, plus local clock & lunar label helpers.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use shell_archive::ops::{CancelToken, PauseFlag, ProgressReporter, run_compress};
+use shell_archive::{CompressFormat, CompressLevel, CompressSpec, SplitPreset, TaskKind};
+use shell_capture::{RgbaBuffer, copy_image_to_clipboard, recognize_rgba};
+use shell_island_core::{
+    CalendarEvent, ListeningPortEntry, LiveActivityEntry, LiveActivityKind, NetworkProxySummary,
+    SysPerfSnapshot, TopProcessEntry,
+};
+use shell_island_daily::lunar_short_label;
+use shell_island_shelf::ShelfEcosystemBridge;
+use shell_sysmon::{SampleOptions, SysmonSampler, SystemSnapshot};
+use shell_win32::{
+    copy_text_to_clipboard, is_protected_system_process, local_utc_offset_secs,
+    nt_query_process_image_path_by_pid, open_path_safely, reveal_in_explorer,
+    write_clipboard_file_paths,
+};
+
+use crate::state::{ShellRuntime, ShotTriggerAction};
+
+use super::live_activity::LiveActivityBus;
+
+const PROTECTED_EXTRA_EXE_NAMES: &[&str] = &[
+    "system",
+    "registry",
+    "services.exe",
+    "svchost.exe",
+    "wininit.exe",
+    "explorer.exe",
+    "dwm.exe",
+    "csrss.exe",
+    "winlogon.exe",
+    "lsass.exe",
+    "smss.exe",
+    "shell-app.exe",
+    "nanodock.exe",
+];
+
+/// Concrete NanoDock ecosystem bridge injected into `shell-island-shelf::ShelfService`.
+pub(crate) struct NanoDockShelfBridge {
+    runtime: Arc<RwLock<Option<Weak<ShellRuntime>>>>,
+    live_activities: Arc<LiveActivityBus>,
+}
+
+impl NanoDockShelfBridge {
+    pub(crate) fn new(
+        runtime: Arc<RwLock<Option<Weak<ShellRuntime>>>>,
+        live_activities: Arc<LiveActivityBus>,
+    ) -> Self {
+        Self {
+            runtime,
+            live_activities,
+        }
+    }
+
+    fn upgrade_runtime(&self) -> Option<Arc<ShellRuntime>> {
+        self.runtime
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+}
+
+impl ShelfEcosystemBridge for NanoDockShelfBridge {
+    fn open_file(&self, path: &str) -> Result<String, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("文件路径为空".to_owned());
+        }
+        open_path_safely(Path::new(trimmed))
+            .map(|()| "已打开文件".to_owned())
+            .map_err(|err| format!("打开文件失败：{err}"))
+    }
+
+    fn reveal_in_nano_files(&self, path: &str) -> Result<String, String> {
+        let p = Path::new(path.trim());
+        if p.as_os_str().is_empty() {
+            return Err("文件路径为空".to_owned());
+        }
+        let (dir, select) = if p.is_dir() {
+            (p.to_path_buf(), None)
+        } else {
+            (
+                p.parent().unwrap_or(p).to_path_buf(),
+                Some(p.to_path_buf()),
+            )
+        };
+        if let Some(rt) = self.upgrade_runtime()
+            && rt.reveal_in_files(dir, select)
+        {
+            return Ok("已在 NanoFiles 中定位".to_owned());
+        }
+        reveal_in_explorer(p)
+            .map(|()| "已在文件资源管理器中定位".to_owned())
+            .map_err(|err| format!("定位文件失败：{err}"))
+    }
+
+    fn pack_files_archive(&self, paths: &[String], format: &str) -> Result<String, String> {
+        let sources: Vec<PathBuf> = paths
+            .iter()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            .collect();
+        if sources.is_empty() {
+            return Err("暂存文件不存在，无法打包".to_owned());
+        }
+        let compress_fmt = parse_compress_format(format);
+        let badge = compress_fmt.to_archive_format().badge();
+        let output_path = build_archive_output_path(&sources[0], compress_fmt);
+        let title = output_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("NanoIsland.{badge}"));
+
+        let now_ms = current_unix_millis();
+        let task_id = format!("island-archive-{now_ms}");
+        let cancel = CancelToken::new();
+        let pause = PauseFlag::new();
+        let cancel_for_bus = cancel.clone();
+        self.live_activities
+            .register_cancel_handler(task_id.clone(), move || cancel_for_bus.cancel());
+        self.live_activities.upsert_activity(LiveActivityEntry {
+            task_id: task_id.clone(),
+            kind: LiveActivityKind::Archive,
+            title: title.clone(),
+            detail: format!("准备打包 {} 项 ({badge})", sources.len()),
+            progress_01: 0.02,
+            cancellable: true,
+        });
+
+        let spec = CompressSpec {
+            sources,
+            output_path,
+            format: compress_fmt,
+            level: CompressLevel::Normal,
+            encryption: None,
+            split: SplitPreset::None,
+            exclude_os_junk: true,
+            exclude_dev_build_dirs: false,
+            comment: None,
+            flatten_roots: false,
+        };
+        let bus = Arc::clone(&self.live_activities);
+        let worker_task_id = task_id.clone();
+        let worker_title = title.clone();
+        let spawned = thread::Builder::new()
+            .name("nanoisland-archive-pack".to_owned())
+            .spawn(move || {
+                let bus_cb = Arc::clone(&bus);
+                let tid_cb = worker_task_id.clone();
+                let title_cb = worker_title.clone();
+                let mut reporter = ProgressReporter::new(
+                    now_ms,
+                    TaskKind::Compress,
+                    worker_title,
+                    badge,
+                    move |snap| {
+                        let detail = if snap.current_entry.trim().is_empty() {
+                            format!("{}/{} 项", snap.completed_items, snap.total_items.max(1))
+                        } else {
+                            snap.current_entry.clone()
+                        };
+                        bus_cb.upsert_activity(LiveActivityEntry {
+                            task_id: tid_cb.clone(),
+                            kind: LiveActivityKind::Archive,
+                            title: title_cb.clone(),
+                            detail,
+                            progress_01: snap.progress_fraction(),
+                            cancellable: true,
+                        });
+                    },
+                );
+                let _ = run_compress(&spec, &cancel, &pause, &mut reporter);
+                bus.finish_activity(&worker_task_id);
+            });
+        if let Err(err) = spawned {
+            self.live_activities.finish_activity(&task_id);
+            return Err(format!("启动打包线程失败：{err}"));
+        }
+        Ok(format!("正在后台打包为 {title}"))
+    }
+
+    fn sync_to_nano_files_shelf(&self, paths: &[String]) -> Result<String, String> {
+        let buf_paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        if buf_paths.is_empty() {
+            return Err("暂存架为空，无需同步".to_owned());
+        }
+        let copied = write_clipboard_file_paths(0, &buf_paths, false);
+        if let Some(rt) = self.upgrade_runtime() {
+            let parent = buf_paths[0].parent().map(Path::to_path_buf);
+            rt.open_files(parent);
+            if copied {
+                return Ok(format!(
+                    "已同步 {} 项到 NanoFiles（并写入剪贴板暂存）",
+                    buf_paths.len()
+                ));
+            }
+            return Ok(format!("已打开 NanoFiles（共 {} 项暂存文件）", buf_paths.len()));
+        }
+        if copied {
+            Ok(format!("已复制 {} 项文件到剪贴板以同步至 NanoFiles", buf_paths.len()))
+        } else {
+            Err("同步 NanoFiles 暂存架失败".to_owned())
+        }
+    }
+
+    fn ocr_extract_text(&self, image_path: &str) -> Result<String, String> {
+        let rgba = decode_image_rgba(image_path)?;
+        match recognize_rgba(&rgba, None) {
+            Ok(res) => {
+                let text = res.full_text.trim();
+                if text.is_empty() {
+                    return Ok("离线 OCR 完成：未识别到文字".to_owned());
+                }
+                let _ = copy_text_to_clipboard(text);
+                Ok(format!("OCR 已提取并复制 {} 字", text.chars().count()))
+            }
+            Err(err) => Err(format!("离线 OCR 不可用：{err}")),
+        }
+    }
+
+    fn pin_image_to_desktop(&self, image_path: &str) -> Result<String, String> {
+        let rgba = decode_image_rgba(image_path)?;
+        copy_image_to_clipboard(&rgba).map_err(|err| format!("准备贴图失败：{err}"))?;
+        if let Some(rt) = self.upgrade_runtime() {
+            rt.trigger_shot_action(ShotTriggerAction::PinClipboard);
+            return Ok("已通过 NanoShot 贴图到桌面".to_owned());
+        }
+        Ok("图片已复制到剪贴板，可按 NanoShot 贴图快捷键置顶".to_owned())
+    }
+}
+
+fn decode_image_rgba(image_path: &str) -> Result<RgbaBuffer, String> {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return Err("图片路径为空".to_owned());
+    }
+    let dyn_img = image::open(trimmed).map_err(|err| format!("读取图片失败：{err}"))?;
+    let rgba = dyn_img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(RgbaBuffer {
+        width,
+        height,
+        pixels: rgba.into_raw(),
+    })
+}
+
+fn parse_compress_format(raw: &str) -> CompressFormat {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "7z" | "sevenz" => CompressFormat::SevenZ,
+        "tar.gz" | "tgz" => CompressFormat::TarGz,
+        "tar.xz" | "txz" => CompressFormat::TarXz,
+        "tar" => CompressFormat::Tar,
+        _ => CompressFormat::Zip,
+    }
+}
+
+fn build_archive_output_path(first_source: &Path, format: CompressFormat) -> PathBuf {
+    let ext = format.to_archive_format().canonical_ext();
+    let parent = first_source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let stem = first_source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("NanoIsland_Shelf");
+    let ts = current_unix_secs();
+    parent.join(format!("{stem}_{ts}.{ext}"))
+}
+
+/// Checks whether `pid` belongs to the current shell or a critical Windows process that MUST NOT
+/// be terminated via `SenseAction::ReleaseDevPort`. Uses handle-less NTDLL image query.
+pub(crate) fn is_protected_dev_port_pid(pid: u32) -> bool {
+    if pid <= 4 || pid == std::process::id() {
+        return true;
+    }
+    let exe_path = nt_query_process_image_path_by_pid(pid);
+    if is_protected_system_process(exe_path.as_deref()) {
+        return true;
+    }
+    exe_path
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            PROTECTED_EXTRA_EXE_NAMES
+                .iter()
+                .any(|blocked| blocked.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Samples a fresh [`SysPerfSnapshot`] directly from `shell-sysmon` (`SysmonSampler`) plus
+/// lightweight network/TUN summary from `ShellRuntime` without duplicate background daemons.
+pub(crate) fn sample_sys_perf_snapshot(
+    sampler: &mut SysmonSampler,
+    active_subtab: u8,
+    include_details: bool,
+    runtime: Option<&ShellRuntime>,
+) -> SysPerfSnapshot {
+    let snap: SystemSnapshot = if include_details {
+        sampler.sample_l1(SampleOptions {
+            include_processes: true,
+            include_static_meta: false,
+            include_ports: true,
+            include_gpu_disk: true,
+            include_nvme_health: false,
+            include_cmdline: false,
+            include_startup: false,
+            include_services: false,
+            include_cpu_temp: false,
+        })
+    } else {
+        sampler.sample_l0()
+    };
+
+    let mut top_procs = snap.processes.clone();
+    top_procs.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then_with(|| b.working_set_bytes.cmp(&a.working_set_bytes))
+    });
+    let top_processes: Vec<TopProcessEntry> = top_procs
+        .into_iter()
+        .take(6)
+        .map(|p| TopProcessEntry {
+            pid: p.pid,
+            name: p.name,
+            cpu_percent: p.cpu_percent,
+            memory_mb: (p.working_set_bytes / (1024 * 1024)) as u32,
+        })
+        .collect();
+
+    let mut ports: Vec<ListeningPortEntry> = snap
+        .network
+        .ports
+        .iter()
+        .filter(|p| {
+            p.local_port > 0
+                && p.pid > 4
+                && (p.state.eq_ignore_ascii_case("LISTEN") || p.state.is_empty())
+        })
+        .map(|p| ListeningPortEntry {
+            protocol: p.protocol.as_str().to_owned(),
+            port: p.local_port,
+            pid: p.pid,
+            process_name: p.process_name.clone(),
+        })
+        .collect();
+    ports.sort_by_key(|p| (p.port, p.pid));
+    ports.dedup_by(|a, b| a.port == b.port && a.pid == b.pid && a.protocol == b.protocol);
+    ports.truncate(12);
+
+    let proxy = build_network_proxy_summary(&snap, runtime);
+    let mem_used_gb = snap.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let mem_total_gb = snap.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let vram_text = if snap.gpu.dedicated_total_bytes > 0 {
+        let used = snap.gpu.dedicated_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let total = snap.gpu.dedicated_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        format!("{used:.1}/{total:.1} GB")
+    } else {
+        "--".to_owned()
+    };
+    let disk_r = snap.disk.read_bytes_per_sec as f64 / (1024.0 * 1024.0);
+    let disk_w = snap.disk.write_bytes_per_sec as f64 / (1024.0 * 1024.0);
+
+    SysPerfSnapshot {
+        active_subtab,
+        cpu_percent: snap.cpu.total_percent,
+        gpu_percent: snap.gpu.usage_percent,
+        gpu_vram_text: vram_text,
+        memory_percent: snap.memory.usage_percent,
+        memory_text: format!("{mem_used_gb:.1}/{mem_total_gb:.1} GB"),
+        disk_percent: snap.disk.active_percent,
+        disk_io_text: format!("R {disk_r:.1} / W {disk_w:.1} MB/s"),
+        down_kbps: (snap.network.rx_bytes_per_sec as f64 / 1024.0) as f32,
+        up_kbps: (snap.network.tx_bytes_per_sec as f64 / 1024.0) as f32,
+        top_processes,
+        dev_ports: ports,
+        proxy,
+    }
+}
+
+fn build_network_proxy_summary(
+    snap: &SystemSnapshot,
+    runtime: Option<&ShellRuntime>,
+) -> NetworkProxySummary {
+    let tun_adapter = snap.network.adapters.iter().find(|a| {
+        if !a.is_up && !a.is_connected {
+            return false;
+        }
+        let lower = a.name.to_ascii_lowercase();
+        lower.contains("tun")
+            || lower.contains("clash")
+            || lower.contains("mihomo")
+            || lower.contains("sing-box")
+            || lower.contains("wireguard")
+            || lower.contains("tailscale")
+            || lower.contains("vpn")
+    });
+    if let Some(tun) = tun_adapter {
+        return NetworkProxySummary {
+            tun_active: true,
+            proxy_label: tun.name.clone(),
+            exit_region: "TUN".to_owned(),
+            latency_ms: None,
+        };
+    }
+    if let Some(rt) = runtime
+        && let Ok(net) = rt.last_network_status.read()
+    {
+        let label = if net.wifi_connected {
+            net.ssid.clone().unwrap_or_else(|| "Wi-Fi".to_owned())
+        } else if net.is_ethernet {
+            "以太网".to_owned()
+        } else if net.connected {
+            "已连接".to_owned()
+        } else {
+            "离线".to_owned()
+        };
+        return NetworkProxySummary {
+            tun_active: false,
+            proxy_label: label,
+            exit_region: if net.connected { "直连".to_owned() } else { "--".to_owned() },
+            latency_ms: None,
+        };
+    }
+    NetworkProxySummary::default()
+}
+
+/// Serializes an extracted mail [`CalendarEvent`] into RFC 5545 `.ics` text so it can be fed
+/// cleanly into `DailyService::ingest_mail_ics_invite(...)`.
+pub(crate) fn calendar_event_to_ics(ev: &CalendarEvent) -> String {
+    let uid = if ev.dedup_key.trim().is_empty() {
+        ev.id.as_str()
+    } else {
+        ev.dedup_key.as_str()
+    };
+    let mut out = String::with_capacity(256);
+    out.push_str("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n");
+    out.push_str(&format!("UID:{}\r\n", escape_ics_field(uid)));
+    out.push_str(&format!("SUMMARY:{}\r\n", escape_ics_field(&ev.title)));
+    if ev.all_day {
+        let (sy, sm, sd, _, _) = unix_to_ymd_hm(ev.start_unix_secs, 0);
+        let (ey, em, ed, _, _) = unix_to_ymd_hm(ev.end_unix_secs.max(ev.start_unix_secs + 86_400), 0);
+        out.push_str(&format!("DTSTART;VALUE=DATE:{sy:04}{sm:02}{sd:02}\r\n"));
+        out.push_str(&format!("DTEND;VALUE=DATE:{ey:04}{em:02}{ed:02}\r\n"));
+    } else {
+        out.push_str(&format!("DTSTART:{}\r\n", format_ics_utc(ev.start_unix_secs)));
+        out.push_str(&format!(
+            "DTEND:{}\r\n",
+            format_ics_utc(ev.end_unix_secs.max(ev.start_unix_secs + 1800))
+        ));
+    }
+    if !ev.location.trim().is_empty() {
+        out.push_str(&format!("LOCATION:{}\r\n", escape_ics_field(&ev.location)));
+    }
+    if let Some(url) = &ev.meeting_url
+        && !url.trim().is_empty()
+    {
+        out.push_str(&format!("URL:{}\r\n", url.trim()));
+    }
+    out.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    out
+}
+
+fn escape_ics_field(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('\r', "")
+        .replace('\n', "\\n")
+        .replace(',', "\\,")
+        .replace(';', "\\;")
+}
+
+fn format_ics_utc(unix_secs: i64) -> String {
+    let (y, m, d, hh, mm) = unix_to_ymd_hm(unix_secs, 0);
+    let ss = unix_secs.rem_euclid(60);
+    format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
+}
+
+/// Computes local `(clock_hh_mm, lunar_short_label)` using current wall clock and OS UTC offset.
+pub(crate) fn local_clock_and_lunar() -> (String, String) {
+    let now = current_unix_secs();
+    let offset = local_utc_offset_secs();
+    let (y, m, d, hh, mm) = unix_to_ymd_hm(now, offset);
+    (format!("{hh:02}:{mm:02}"), lunar_short_label(y, m, d))
+}
+
+/// Returns current Unix timestamp in seconds.
+pub(crate) fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn current_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Pure Howard Hinnant civil-from-days conversion returning `(year, month, day, hour, minute)`.
+pub(crate) fn unix_to_ymd_hm(unix_secs: i64, offset_secs: i32) -> (i32, u8, u8, u8, u8) {
+    let local = unix_secs.saturating_add(i64::from(offset_secs));
+    let days = local.div_euclid(86_400);
+    let sec_of_day = local.rem_euclid(86_400);
+    let hh = (sec_of_day / 3600) as u8;
+    let mm = ((sec_of_day % 3600) / 60) as u8;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m, d, hh, mm)
+}

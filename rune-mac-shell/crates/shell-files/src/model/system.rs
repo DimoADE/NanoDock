@@ -123,4 +123,10 @@ pub struct ShellMenuItem {
     pub is_separator: bool,
     pub enabled: bool,
     pub is_system_extension: bool,
+    /// Ancestor submenu labels from outermost to immediate parent (empty for top-level items).
+    #[serde(default)]
+    pub submenu_path: Vec<String>,
+    /// Nested child items when this entry represents a cascading submenu (e.g. WinRAR, TortoiseSVN).
+    #[serde(default)]
+    pub children: Vec<ShellMenuItem>,
 }

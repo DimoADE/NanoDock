@@ -559,10 +559,35 @@ fn nanoisland_8_icons_are_registered_monochrome_and_rasterize_cleanly() {
         ("mac-speed-arrow-up-down", &MacIcon::SPEED_ARROW_UP_DOWN),
         ("mac-store-bag", &MacIcon::STORE_BAG),
     ];
-    assert_eq!(ISLAND_ICONS.len(), 8);
+    assert_eq!(ISLAND_ICONS.len(), 22);
     assert_eq!(MacIcon::ALL.len(), 129);
 
     let mut ts = rune::text::TextSystem::new(&[], ("sans-serif", "monospace"));
+    for (_, ic) in ISLAND_ICONS {
+        assert_eq!(ic.view, 24.0, "{} must use 24.0 viewBox", ic.name);
+        assert!(
+            ic.body.contains("currentColor"),
+            "{} must use currentColor",
+            ic.name
+        );
+        assert!(
+            !ic.body.contains("<image"),
+            "{} must not embed raster images",
+            ic.name
+        );
+        assert_eq!(
+            ts.icon_kind(ic),
+            rune::text::IconKind::Mono,
+            "{} must classify as monochrome (currentColor)",
+            ic.name
+        );
+        let cov = rune::text::icon_coverage(ic, 24);
+        assert!(
+            cov.iter().any(|&a| a > 0),
+            "{} rasterized empty at 24px",
+            ic.name
+        );
+    }
     for (expected_name, ic) in expected {
         assert_eq!(ic.name, expected_name);
         assert_eq!(ic.view, 24.0, "{expected_name} must use 24.0 viewBox");

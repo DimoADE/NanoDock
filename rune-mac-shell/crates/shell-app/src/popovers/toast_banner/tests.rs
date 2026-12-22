@@ -273,3 +273,171 @@ fn windowless_submit_banner_wakes_only_when_allowed_and_non_empty() {
     let _ = std::fs::remove_file(&pin_path);
     let _ = std::fs::remove_file(&settings_path);
 }
+
+#[test]
+fn multi_toast_stack_grows_outer_window_and_always_syncs_geometry_for_1_2_3_cards() {
+    use shell_compositor::MonitorBoundsPx;
+
+    let monitor = CursorMonitorInfo {
+        monitor_bounds_px: MonitorBoundsPx::new(0, 0, 2560, 1440),
+        work_area_px: MonitorBoundsPx::new(0, 42, 2560, 1440),
+        dpi_scale: 1.5,
+    };
+
+    let mut state = ToastBannerState::default();
+    let mut last_synced: Option<(RectPx, u32)> = None;
+    let mut observed_content_h = Vec::new();
+    let mut observed_outer_h = Vec::new();
+
+    for (idx, (id, title, body)) in [
+        (101, "构建完成", "Release 产物已就绪"),
+        (102, "日历提醒", "设计评审将在 5 分钟后开始"),
+        (103, "系统通知", "云端同步已完成"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = state.push_or_update(ToastBannerInput::new(
+            id,
+            format!("com.test.app{id}"),
+            format!("App {id}"),
+            title,
+            body,
+        ));
+        assert!(matches!(out, ToastPushOutcome::Inserted { .. }));
+        // Pin measured card height to default 77 DIP to verify exact 1/2/3-card stack bounds
+        // (77 / 164 / 251 DIP content -> 149 / 236 / 323 DIP outer window).
+        let inst_id = state.slots()[idx].instance_id;
+        let _ = state.update_measured_card_height(inst_id, TOAST_BANNER_DEFAULT_HEIGHT_DIP);
+        state.snap_all_active();
+
+        let hit_rects = state.interactive_card_rects_dip();
+        let backdrop_rects = state.backdrop_card_rects_dip();
+        assert_eq!(hit_rects.len(), idx + 1);
+        assert_eq!(backdrop_rects.len(), idx + 1);
+
+        let est_content =
+            estimate_content_size_from_rects(&backdrop_rects, &hit_rects, POPOVER_SHADOW_MARGIN_DIP);
+        assert_eq!(est_content, state.content_size_dip());
+
+        let placement = compute_toast_banner_placement(
+            est_content,
+            MENUBAR_HEIGHT_DIP,
+            TOAST_BANNER_DEFAULT_MARGIN_RIGHT_DIP,
+            TOAST_BANNER_DEFAULT_TOP_GAP_DIP,
+            TOAST_BANNER_DEFAULT_SHADOW_MARGIN_DIP,
+            monitor,
+        );
+        observed_content_h.push(est_content.1);
+        observed_outer_h.push(placement.outer_window_size_dip.1);
+
+        let plan = compute_toast_geometry_sync_plan(
+            placement,
+            Some(1.5),
+            1.5,
+            false,
+            last_synced,
+            Some(placement.outer_window_rect_px),
+        )
+        .expect("sync plan must exist for active toast stack");
+        assert!(
+            plan.needs_geometry_sync,
+            "growing stack to {} card(s) must trigger synchronous geometry notification",
+            idx + 1
+        );
+        assert!(!plan.needs_dpi_sync);
+        last_synced = Some((plan.outer_rect_px, plan.target_dpi));
+
+        // Subsequent slide frames with identical outer rect and matching DPI skip redundant WM_SIZE.
+        let steady_plan = compute_toast_geometry_sync_plan(
+            placement,
+            Some(1.5),
+            1.5,
+            false,
+            last_synced,
+            Some(placement.outer_window_rect_px),
+        )
+        .expect("steady sync plan");
+        assert!(!steady_plan.needs_geometry_sync);
+    }
+
+    assert_eq!(observed_content_h, vec![77.0, 164.0, 251.0]);
+    for (actual, expected) in observed_outer_h.iter().zip([149.0_f32, 236.0, 323.0]) {
+        assert!(
+            (*actual - expected).abs() <= 1.0,
+            "expected outer window height ~{expected} DIP, got {actual} DIP"
+        );
+    }
+}
+
+#[test]
+fn toast_geometry_sync_never_skips_when_dpi_scale_differs_or_hwnd_drifts() {
+    use shell_compositor::MonitorBoundsPx;
+
+    let monitor_150 = CursorMonitorInfo {
+        monitor_bounds_px: MonitorBoundsPx::new(0, 0, 2560, 1440),
+        work_area_px: MonitorBoundsPx::new(0, 42, 2560, 1440),
+        dpi_scale: 1.5,
+    };
+    let two_card_placement = compute_toast_banner_placement(
+        (TOAST_BANNER_WIDTH_DIP, 164.0),
+        MENUBAR_HEIGHT_DIP,
+        TOAST_BANNER_DEFAULT_MARGIN_RIGHT_DIP,
+        TOAST_BANNER_DEFAULT_TOP_GAP_DIP,
+        TOAST_BANNER_DEFAULT_SHADOW_MARGIN_DIP,
+        monitor_150,
+    );
+
+    // Even if `last_synced_geometry` already recorded this rect, a stale Rune scale (1.0 vs 1.5)
+    // MUST NOT skip sync — it must arm both `needs_dpi_sync` (144 DPI) and `needs_geometry_sync`.
+    let already_synced = Some((two_card_placement.outer_window_rect_px, 144));
+    let mismatch_plan = compute_toast_geometry_sync_plan(
+        two_card_placement,
+        Some(1.0),
+        1.5,
+        false,
+        already_synced,
+        Some(two_card_placement.outer_window_rect_px),
+    )
+    .expect("dpi mismatch must produce a sync plan");
+    assert!(mismatch_plan.needs_dpi_sync);
+    assert!(mismatch_plan.needs_geometry_sync);
+    assert_eq!(mismatch_plan.dpi_to_sync(), Some(144));
+    assert_eq!(
+        mismatch_plan.outer_rect_px,
+        two_card_placement.outer_window_rect_px
+    );
+
+    // Pending `WM_DPICHANGED` captured while repositioning must also force DPI + geometry sync.
+    let pending_dpi_plan = compute_toast_geometry_sync_plan(
+        two_card_placement,
+        Some(1.5),
+        1.5,
+        true,
+        already_synced,
+        Some(two_card_placement.outer_window_rect_px),
+    )
+    .expect("pending dpi change must produce a sync plan");
+    assert!(pending_dpi_plan.needs_dpi_sync);
+    assert!(pending_dpi_plan.needs_geometry_sync);
+    assert_eq!(pending_dpi_plan.dpi_to_sync(), Some(144));
+
+    // Live HWND rect drift (e.g. winit rescaling back to single-card height) forces geometry sync.
+    let drifted_rect = RectPx::new(
+        two_card_placement.outer_window_rect_px.left,
+        two_card_placement.outer_window_rect_px.top,
+        two_card_placement.outer_window_rect_px.right,
+        two_card_placement.outer_window_rect_px.top + 224,
+    );
+    let drift_plan = compute_toast_geometry_sync_plan(
+        two_card_placement,
+        Some(1.5),
+        1.5,
+        false,
+        already_synced,
+        Some(drifted_rect),
+    )
+    .expect("drifted hwnd must produce a sync plan");
+    assert!(!drift_plan.needs_dpi_sync);
+    assert!(drift_plan.needs_geometry_sync);
+}

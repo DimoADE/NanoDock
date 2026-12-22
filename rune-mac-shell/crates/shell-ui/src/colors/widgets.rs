@@ -660,19 +660,67 @@ pub fn widget_original_card_rim(dark: bool, hovered: bool) -> (Color, Color) {
     }
 }
 
-/// Subtle tinted backdrop gradient inside Widget Library preview stage so Liquid Glass refraction
-/// and translucency read clearly against the window background.
-pub fn gallery_liquid_stage_gradient(dark: bool, reduce_transparency: bool) -> (Color, Color) {
+/// Multi-cloud palette for the irregular hazy blue-pink misty backdrop inside Widget Library
+/// preview stages (`Light`, `Dark`, and `Reduce Transparency`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GalleryMistPalette {
+    pub base_top: Color,
+    pub base_bot: Color,
+    pub sky_blue: Color,
+    pub aqua_mist: Color,
+    pub rose_pink: Color,
+    pub lavender_haze: Color,
+    pub blush_eddy: Color,
+    pub mist_veil: Color,
+}
+
+/// Returns the tuned irregular blue-pink misty palette for Widget Library stages.
+pub fn gallery_mist_palette(dark: bool, reduce_transparency: bool) -> GalleryMistPalette {
     if reduce_transparency {
-        return if dark {
+        let (top, bot) = if dark {
             (srgb_rgba(28, 31, 38, 1.0), srgb_rgba(24, 27, 34, 1.0))
         } else {
             (srgb_rgba(236, 240, 246, 1.0), srgb_rgba(228, 233, 241, 1.0))
         };
+        return GalleryMistPalette {
+            base_top: top,
+            base_bot: bot,
+            sky_blue: Color::TRANSPARENT,
+            aqua_mist: Color::TRANSPARENT,
+            rose_pink: Color::TRANSPARENT,
+            lavender_haze: Color::TRANSPARENT,
+            blush_eddy: Color::TRANSPARENT,
+            mist_veil: Color::TRANSPARENT,
+        };
     }
     if dark {
-        (srgb_rgba(38, 54, 84, 0.42), srgb_rgba(52, 36, 72, 0.34))
+        GalleryMistPalette {
+            base_top: srgb_rgba(21, 24, 37, 0.94),
+            base_bot: srgb_rgba(26, 22, 38, 0.94),
+            sky_blue: srgb_rgba(58, 146, 255, 0.44),
+            aqua_mist: srgb_rgba(78, 196, 255, 0.28),
+            rose_pink: srgb_rgba(246, 98, 182, 0.40),
+            lavender_haze: srgb_rgba(148, 114, 252, 0.30),
+            blush_eddy: srgb_rgba(236, 116, 178, 0.30),
+            mist_veil: srgb_rgba(182, 198, 246, 0.16),
+        }
     } else {
-        (srgb_rgba(176, 208, 244, 0.36), srgb_rgba(218, 198, 242, 0.28))
+        GalleryMistPalette {
+            base_top: srgb_rgba(241, 242, 251, 0.95),
+            base_bot: srgb_rgba(245, 240, 249, 0.95),
+            sky_blue: srgb_rgba(92, 172, 255, 0.56),
+            aqua_mist: srgb_rgba(128, 206, 255, 0.42),
+            rose_pink: srgb_rgba(255, 134, 198, 0.52),
+            lavender_haze: srgb_rgba(178, 152, 255, 0.36),
+            blush_eddy: srgb_rgba(255, 166, 206, 0.40),
+            mist_veil: srgb_rgba(255, 255, 255, 0.58),
+        }
     }
+}
+
+/// Subtle tinted backdrop gradient inside Widget Library preview stage so Liquid Glass refraction
+/// and translucency read clearly against the window background.
+pub fn gallery_liquid_stage_gradient(dark: bool, reduce_transparency: bool) -> (Color, Color) {
+    let p = gallery_mist_palette(dark, reduce_transparency);
+    (p.base_top, p.base_bot)
 }

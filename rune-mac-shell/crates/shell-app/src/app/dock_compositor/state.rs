@@ -55,7 +55,9 @@ pub(crate) struct DockCompositorState {
     pub(crate) latest_lens_rect_px: Option<[i32; 4]>,
     pub(crate) migration_cloaked: bool,
     pub(crate) migration_ready_to_uncloak: bool,
+    pub(crate) migration_expect_hidden: bool,
     pub(crate) migration_cloaked_at: Option<Instant>,
+    pub(crate) last_presented_hide_progress: f32,
 }
 
 const DOCK_MIGRATION_CLOAK_SAFETY_MS: u64 = 180;
@@ -101,14 +103,31 @@ impl DockCompositorState {
             latest_lens_rect_px: None,
             migration_cloaked: false,
             migration_ready_to_uncloak: false,
+            migration_expect_hidden: false,
             migration_cloaked_at: None,
+            last_presented_hide_progress: 0.0,
         }
+    }
+
+    /// Arms or clears whether the upcoming/active cross-monitor migration expects the Dock to
+    /// present a hidden frame on the destination monitor before `DWMWA_CLOAK` may be lifted.
+    pub(crate) fn set_migration_expect_hidden(&mut self, expect_hidden: bool) {
+        self.migration_expect_hidden = expect_hidden;
     }
 
     /// Cloaks the Dock HWND via `DWMWA_CLOAK = 1` and hides `HostBackdrop` before a cross-monitor
     /// reposition so the old swapchain, `WM_DPICHANGED` rescale bounce, and dual surface
     /// reconfigurations never flash on screen while keeping `IsWindowVisible == true` for Rune.
     pub(crate) fn begin_migration_cloak(&mut self) {
+        let expect_hidden = self.migration_expect_hidden || self.auto_hidden;
+        self.begin_migration_cloak_expecting_hidden(expect_hidden);
+    }
+
+    /// Cloaks the Dock HWND via `DWMWA_CLOAK = 1` for a cross-monitor reposition while explicitly
+    /// recording whether the destination monitor must present a hidden frame before uncloaking.
+    pub(crate) fn begin_migration_cloak_expecting_hidden(&mut self, expect_hidden: bool) {
+        self.migration_expect_hidden = expect_hidden;
+        self.last_presented_hide_progress = 0.0;
         if let Some(backdrop) = self.backdrop.as_mut() {
             let _ = backdrop.hide();
         }
@@ -138,6 +157,7 @@ impl DockCompositorState {
         if self.migration_cloaked && (self.migration_ready_to_uncloak || force) {
             self.migration_cloaked = false;
             self.migration_ready_to_uncloak = false;
+            self.migration_expect_hidden = false;
             self.migration_cloaked_at = None;
             set_dock_window_dwm_cloaked(self.hwnd, false);
             if force && !self.fullscreen_hidden && !self.auto_hidden {
@@ -147,6 +167,20 @@ impl DockCompositorState {
                 self.sync_capture();
             }
         }
+    }
+
+    fn is_presented_frame_hidden(&self, raw_bounds: DockBoundsDip, axis_depth_dip: f32) -> bool {
+        self.auto_hidden
+            && (raw_bounds.y >= axis_depth_dip - 1.0 || self.last_presented_hide_progress >= 0.99)
+    }
+
+    fn should_hold_migration_cloak(&self, raw_bounds: DockBoundsDip, axis_depth_dip: f32) -> bool {
+        if !self.migration_cloaked {
+            return false;
+        }
+        !self.migration_ready_to_uncloak
+            || (self.migration_expect_hidden
+                && !self.is_presented_frame_hidden(raw_bounds, axis_depth_dip))
     }
 
     /// Safety deadline guaranteeing the Dock can never remain cloaked if a redraw is suppressed.
@@ -214,7 +248,12 @@ impl DockCompositorState {
         }
     }
 
-    pub(crate) fn sync_presented_hide_progress(&self, hide_progress: f32) {
+    pub(crate) fn sync_presented_hide_progress(&mut self, hide_progress: f32) {
+        self.last_presented_hide_progress = if hide_progress.is_finite() {
+            hide_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if let Some(rt) = self.runtime.as_ref().and_then(Weak::upgrade) {
             let prev = rt.dock_hide_progress();
             rt.set_dock_hide_progress(hide_progress);
@@ -228,6 +267,9 @@ impl DockCompositorState {
 
     pub(crate) fn set_auto_hidden(&mut self, hidden: bool) {
         self.auto_hidden = hidden;
+        if self.migration_cloaked {
+            self.migration_expect_hidden = hidden;
+        }
         self.sync_vsync_hidden_flag();
         self.last_hit_rect_px = None;
         reset_dock_vsync_hit_cache();
@@ -364,9 +406,12 @@ impl DockCompositorState {
         let scale = self.dpi_scale.max(0.5);
         let orientation = self.runtime.as_ref().and_then(Weak::upgrade)
             .map(|rt| rt.current_dock_layout().dock_orientation()).unwrap_or_default();
-        let canvas_width = self.window_size_px.0 as f32 / scale;
-        let bounds = orientation.bounds(canvas_width, bounds);
-        let hit_rect_dip = orientation.bounds(canvas_width, hit_rect_dip);
+        let raw_bounds = bounds;
+        let win_w_dip = self.window_size_px.0 as f32 / scale;
+        let win_h_dip = self.window_size_px.1 as f32 / scale;
+        let axis_depth_dip = orientation.dimensions((win_w_dip, win_h_dip)).1;
+        let bounds = orientation.bounds(win_w_dip, bounds);
+        let hit_rect_dip = orientation.bounds(win_w_dip, hit_rect_dip);
         self.latest_lens_rect_px = Some(compute_lens_rect_px(
             self.window_pos_px,
             self.window_size_px,
@@ -377,7 +422,7 @@ impl DockCompositorState {
         if self.fullscreen_hidden {
             return;
         }
-        if self.migration_cloaked && !self.migration_ready_to_uncloak {
+        if self.should_hold_migration_cloak(raw_bounds, axis_depth_dip) {
             if let Some(backdrop) = self.backdrop.as_mut() {
                 let _ = backdrop.hide();
             }
@@ -387,13 +432,17 @@ impl DockCompositorState {
             self.hit_regions.set_click_through_all(true);
             self.hit_regions.clear();
             self.last_hit_rect_px = None;
-            let window_h_dip = (self.window_size_px.1 as f32) / scale;
             let rt_reduce_motion = self
                 .runtime
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .is_some_and(|rt| rt.effective_reduce_motion());
-            if self.blur_percent == 0 || self.reduce_transparency || rt_reduce_motion || bounds.y >= window_h_dip - 1.0 {
+            if self.blur_percent == 0
+                || self.reduce_transparency
+                || rt_reduce_motion
+                || raw_bounds.y >= axis_depth_dip - 1.0
+                || self.last_presented_hide_progress >= 0.99
+            {
                 if let Some(backdrop) = self.backdrop.as_mut() {
                     let _ = backdrop.hide();
                 }
@@ -404,7 +453,7 @@ impl DockCompositorState {
                         self.window_size_px.1 as f32,
                     );
                 }
-                if let Some(region) = dock_backdrop_region(bounds, window_h_dip) {
+                if let Some(region) = dock_backdrop_region(bounds, win_h_dip) {
                     let _ = backdrop.update_circular_rounded_region(region, scale);
                 } else {
                     let _ = backdrop.hide();
@@ -438,10 +487,9 @@ impl DockCompositorState {
                     self.window_size_px.1 as f32,
                 );
             }
-            let window_h_dip = (self.window_size_px.1 as f32) / scale;
             if self.blur_percent == 0 || self.reduce_transparency {
                 let _ = backdrop.hide();
-            } else if let Some(region) = dock_backdrop_region(bounds, window_h_dip) {
+            } else if let Some(region) = dock_backdrop_region(bounds, win_h_dip) {
                 if let Err(err) = backdrop.update_circular_rounded_region(region, scale) {
                     eprintln!(
                         "[shell-app] Dock HostBackdrop update_circular_rounded_region failed: {err}"
@@ -470,7 +518,8 @@ impl DockCompositorState {
         }
         // Only apply immediately during auto-hide retraction teardown or headless mode; visible
         // hover/slide frames commit `HostBackdrop` strictly post-Present inside `on_frame_drawn`.
-        if self.auto_hidden || self.hwnd == 0 {
+        // Never uncloak a migration-cloaked HWND from pre-Present `on_bounds_changed` callbacks.
+        if !self.migration_cloaked && (self.auto_hidden || self.hwnd == 0) {
             self.apply_bounds(bounds);
         }
     }
@@ -629,9 +678,94 @@ mod migration_cloak_tests {
         let mut dc = DockCompositorState::new();
         dc.migration_cloaked = true;
         dc.migration_ready_to_uncloak = false;
+        dc.migration_expect_hidden = true;
+        dc.auto_hidden = true;
         dc.migration_cloaked_at =
             Some(Instant::now() - Duration::from_millis(DOCK_MIGRATION_CLOAK_SAFETY_MS + 20));
         dc.release_expired_migration_cloak();
         assert!(!dc.migration_cloaked);
+        assert!(!dc.migration_ready_to_uncloak);
+        assert!(!dc.migration_expect_hidden);
+        assert!(dc.migration_cloaked_at.is_none());
+    }
+
+    #[test]
+    fn migration_cloak_expecting_hidden_holds_until_hidden_frame_presents() {
+        let mut dc = DockCompositorState::new();
+        dc.hwnd = 0; // headless: no Win32 DWM call
+        dc.migration_cloaked = true;
+        dc.migration_ready_to_uncloak = false;
+        dc.migration_expect_hidden = true;
+        dc.migration_cloaked_at = Some(Instant::now());
+        dc.mark_migration_sync_ready();
+
+        let visible = DockBoundsDip {
+            x: 400.0,
+            y: 40.0,
+            width: 500.0,
+            height: 64.0,
+            radius: 18.0,
+        };
+        // Even after Phase 2 sync-ready, a stale visible frame before `auto_hidden` flips must stay cloaked.
+        dc.sync_presented_frame(visible, visible, false);
+        assert!(dc.migration_cloaked);
+        assert!(dc.migration_expect_hidden);
+
+        // Phase 1 flips `auto_hidden = true`, yet a stale visible swapchain frame must still stay cloaked.
+        dc.set_auto_hidden(true);
+        dc.sync_presented_hide_progress(0.0);
+        dc.sync_presented_frame(visible, visible, false);
+        assert!(dc.migration_cloaked);
+        assert!(dc.migration_expect_hidden);
+
+        // Pre-Present `on_bounds_changed` callback from `snap_auto_hidden(true)` must NOT uncloak early.
+        let hidden = DockBoundsDip {
+            y: DOCK_WINDOW_HEIGHT_DIP + 36.0,
+            ..visible
+        };
+        let empty_hit = DockBoundsDip {
+            x: 400.0,
+            y: DOCK_WINDOW_HEIGHT_DIP,
+            width: 0.0,
+            height: 0.0,
+            radius: 18.0,
+        };
+        dc.record_bounds_from_callback(hidden);
+        assert!(dc.migration_cloaked);
+
+        // Once the real hidden frame presents, DWM cloak lifts atomically and all flags reset.
+        dc.sync_presented_hide_progress(1.0);
+        dc.sync_presented_frame(hidden, empty_hit, false);
+        assert!(!dc.migration_cloaked);
+        assert!(!dc.migration_ready_to_uncloak);
+        assert!(!dc.migration_expect_hidden);
+        assert!(dc.migration_cloaked_at.is_none());
+    }
+
+    #[test]
+    fn migration_cloak_expecting_hidden_waits_for_reduce_motion_fade_complete() {
+        let mut dc = DockCompositorState::new();
+        dc.hwnd = 0;
+        dc.auto_hidden = true;
+        dc.migration_cloaked = true;
+        dc.migration_expect_hidden = true;
+        dc.migration_cloaked_at = Some(Instant::now());
+        dc.mark_migration_sync_ready();
+
+        let in_place = DockBoundsDip {
+            x: 400.0,
+            y: 40.0,
+            width: 500.0,
+            height: 64.0,
+            radius: 18.0,
+        };
+        dc.sync_presented_hide_progress(0.45);
+        dc.sync_presented_frame(in_place, in_place, false);
+        assert!(dc.migration_cloaked);
+
+        dc.sync_presented_hide_progress(1.0);
+        dc.sync_presented_frame(in_place, in_place, false);
+        assert!(!dc.migration_cloaked);
+        assert!(!dc.migration_expect_hidden);
     }
 }

@@ -1,6 +1,7 @@
 //! NanoIsland v2 Page 3: Calendar, Repeating Todos & Health Rhythm (Water / Sedentary / Eye Care).
 //!
-//! Pure declarative Rune UI aligned with `shell-island-core::daily` snapshots and actions.
+//! Pure declarative Rune UI aligned with `shell-island-core::daily` snapshots and actions,
+//! styled with a content-first frameless layout where the island shell is the sole outer frame.
 
 use std::time::Duration;
 
@@ -83,7 +84,7 @@ fn lunar_badge_text(snap: &DailyHealthSnapshot) -> String {
     snap.lunar.month_day_text.trim().to_owned()
 }
 
-fn render_subtab_chip(
+fn render_subtab(
     key: &'static str,
     label: &'static str,
     glyph: &'static Icon,
@@ -92,64 +93,66 @@ fn render_subtab_chip(
     accent: Color,
     palette: &IslandPalette,
 ) -> El {
-    let bg = if active { palette.chip_active_bg } else { palette.card_subtle_bg };
-    let fg = if active { palette.text_primary } else { palette.text_secondary };
-    row()
+    let fg = if active { accent } else { palette.text_secondary };
+    let glyph_fg = if active { accent } else { palette.text_muted };
+    let underline = if active { accent } else { Color::TRANSPARENT };
+    col()
         .key(key)
         .role("tab")
         .label(label)
-        .px(8.0).py(3.5).gap(4.5).radius(8.5)
-        .fill(bg)
-        .hover(palette.pill_button_hover)
-        .center_y()
+        .px(6.0).py(2.5).gap(2.5).radius(6.0)
+        .hover(palette.pill_button_bg)
+        .center()
         .hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             dispatch_daily(state, tx, DailyAction::SetSubTab(subtab));
         })
-        .child(icon(glyph, 11.5).color(if active { accent } else { palette.text_muted }))
-        .child(text(label).font(TextStyle::new(11.0, if active { 640.0 } else { 520.0 })).color(fg))
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(icon(glyph, 11.5).color(glyph_fg))
+                .child(text(label).font(TextStyle::new(11.0, if active { 660.0 } else { 500.0 })).color(fg)),
+        )
+        .child(el().w(18.0).h(2.0).radius(1.0).fill(underline))
 }
 
-fn render_focus_dnd_pill(active: bool, palette: &IslandPalette) -> El {
-    let bg = if active { palette.accent_daily.alpha(0.24) } else { palette.pill_button_bg };
-    let border = if active { palette.accent_daily.alpha(0.60) } else { palette.surface_border.alpha(0.55) };
-    let fg = if active { palette.text_primary } else { palette.text_secondary };
+fn render_focus_dnd_btn(active: bool, palette: &IslandPalette) -> El {
+    let fg = if active { palette.accent_daily } else { palette.text_secondary };
     let icon_fg = if active { palette.accent_daily } else { palette.text_muted };
     row()
         .key("island-daily-focus-dnd")
         .role("switch")
         .label(if active { "关闭专注勿扰" } else { "开启专注勿扰" })
-        .px(8.0).py(3.5).gap(4.5).radius(10.0)
-        .fill(bg)
-        .border(0.75, border)
-        .hover(palette.pill_button_hover)
+        .px(6.0).py(3.0).gap(4.0).radius(6.0)
+        .hover(palette.pill_button_bg)
         .center_y()
         .hit()
         .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
             dispatch_daily(state, tx, DailyAction::ToggleFocusDnd);
         })
         .child(icon(&MacIcon::MOON, 11.5).color(icon_fg))
-        .child(text("专注勿扰").font(TextStyle::new(10.5, if active { 620.0 } else { 520.0 })).color(fg))
+        .child(text("专注勿扰").font(TextStyle::new(10.5, if active { 640.0 } else { 520.0 })).color(fg))
 }
 
 fn render_top_bar(snap: &DailyHealthSnapshot, palette: &IslandPalette) -> El {
     row()
         .key("island-daily-top-bar")
-        .w_full().gap(5.0).center_y()
-        .child(render_subtab_chip(
+        .w_full().gap(4.0).center_y()
+        .child(render_subtab(
             "island-daily-tab-calendar", "日程", &MacIcon::CALENDAR_DAY,
             snap.active_subtab == 0, 0, palette.accent_daily, palette,
         ))
-        .child(render_subtab_chip(
+        .child(render_subtab(
             "island-daily-tab-todos", "待办", &MacIcon::CHECKMARK_CIRCLE,
             snap.active_subtab == 1, 1, palette.accent_hud, palette,
         ))
-        .child(render_subtab_chip(
+        .child(render_subtab(
             "island-daily-tab-health", "健康", &MacIcon::WATER_DROP,
             snap.active_subtab == 2, 2, palette.accent_health, palette,
         ))
         .child(spacer())
-        .child(render_focus_dnd_pill(snap.health.focus_dnd_active, palette))
+        .child(render_focus_dnd_btn(snap.health.focus_dnd_active, palette))
 }
 
 fn render_month_nav_btn(
@@ -174,7 +177,7 @@ fn render_month_nav_btn(
 
 fn render_month_header(year: i32, month: u8, lunar_badge: String, palette: &IslandPalette) -> El {
     let mut header = row()
-        .w_full().gap(3.0).center_y()
+        .w_full().gap(4.0).center_y()
         .child(render_month_nav_btn("island-cal-prev-month", "上个月", &MacIcon::CHEVRON_LEFT, -1, palette))
         .child(
             text(format!("{year}年{month}月"))
@@ -184,9 +187,10 @@ fn render_month_header(year: i32, month: u8, lunar_badge: String, palette: &Isla
         );
     if !lunar_badge.is_empty() {
         header = header.child(
-            el().px(4.0).py(1.0).radius(5.0).fill(palette.accent_daily.alpha(0.18)).child(
-                text(lunar_badge).font(TextStyle::new(10.5, 560.0)).color(palette.accent_daily).truncate(),
-            ),
+            text(lunar_badge)
+                .font(TextStyle::new(10.0, 580.0))
+                .color(palette.accent_daily)
+                .truncate(),
         );
     }
     header
@@ -207,8 +211,8 @@ fn render_month_day_cell(
         .key(format!("island-cal-day-{day}"))
         .role("button")
         .label(format!("{month}月{day}日"))
-        .grow(1.0).h(18.0).radius(6.0)
-        .fill(if selected { palette.accent_daily.alpha(0.32) } else { Color::TRANSPARENT })
+        .grow(1.0).h(19.0).radius(9.5)
+        .fill(if selected { palette.accent_daily.alpha(0.24) } else { Color::TRANSPARENT })
         .hover(palette.pill_button_bg)
         .center()
         .hit()
@@ -235,7 +239,7 @@ fn render_calendar_month_pane(snap: &DailyHealthSnapshot, palette: &IslandPalett
     let mut week_row = row().w_full().gap(1.0);
     for wd in WEEKDAY_HEADERS {
         week_row = week_row.child(
-            el().grow(1.0).center().child(text(wd).font(TextStyle::new(10.5, 520.0)).color(palette.text_muted)),
+            el().grow(1.0).center().child(text(wd).font(TextStyle::new(10.0, 500.0)).color(palette.text_muted)),
         );
     }
 
@@ -245,7 +249,7 @@ fn render_calendar_month_pane(snap: &DailyHealthSnapshot, palette: &IslandPalett
         for c in 0..7usize {
             let slot = r * 7 + c;
             if slot < lead || slot >= total_cells {
-                r_el = r_el.child(el().grow(1.0).h(18.0));
+                r_el = r_el.child(el().grow(1.0).h(19.0));
             } else {
                 let day = (slot - lead + 1) as u8;
                 let has_event = snap.days_with_events.contains(&day);
@@ -257,9 +261,7 @@ fn render_calendar_month_pane(snap: &DailyHealthSnapshot, palette: &IslandPalett
 
     col()
         .key("island-daily-calendar-left")
-        .w(158.0).padding(6.0).gap(3.0).radius(11.0).continuous_corners()
-        .fill(palette.card_subtle_bg)
-        .border(0.75, palette.surface_border)
+        .w(156.0).px(2.0).gap(3.0)
         .child(render_month_header(year, month, lunar_badge_text(snap), palette))
         .child(week_row)
         .child(grid)
@@ -287,7 +289,7 @@ fn render_event_row(idx: usize, ev: &CalendarEvent, selected: bool, palette: &Is
         .w_full().gap(5.0).center_y()
         .child(
             text(ev.title.clone())
-                .font(TextStyle::new(11.0, 620.0))
+                .font(TextStyle::new(11.0, if selected { 680.0 } else { 600.0 }))
                 .color(palette.text_primary)
                 .truncate().grow(1.0).shrink().min_w(0.0),
         )
@@ -297,15 +299,15 @@ fn render_event_row(idx: usize, ev: &CalendarEvent, selected: bool, palette: &Is
         .key(format!("island-cal-event-{idx}"))
         .role("button")
         .label(format!("选择日程 {}", ev.title))
-        .w_full().px(6.0).py(4.0).gap(6.0).radius(8.5)
-        .fill(if selected { palette.chip_active_bg } else { palette.card_subtle_bg })
-        .hover(palette.pill_button_bg)
+        .w_full().px(4.0).py(4.0).gap(7.0).radius(7.0)
+        .fill(if selected { palette.card_subtle_bg } else { Color::TRANSPARENT })
+        .hover(palette.card_subtle_bg)
         .center_y()
         .hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             dispatch_daily(state, tx, DailyAction::SelectEvent(ev_id.clone()));
         })
-        .child(el().size(3.0, 22.0).radius(1.5).fill(accent))
+        .child(el().size(2.5, 22.0).radius(1.25).fill(accent))
         .child(
             col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(title_row).child(
                 text(sub_meta).font(TextStyle::new(10.5, 460.0)).color(palette.text_muted).truncate(),
@@ -318,34 +320,36 @@ fn render_calendar_agenda_pane(snap: &DailyHealthSnapshot, palette: &IslandPalet
     let mut visible: Vec<&CalendarEvent> = snap.day_events.iter().filter(|e| !e.ignored).collect();
     visible.sort_by_key(|e| (!e.all_day, e.start_unix_secs));
 
-    let day_banner = row()
+    let day_header = row()
         .key("island-daily-selected-day-card")
-        .w_full().px(8.0).py(5.0).gap(6.0).radius(9.5)
-        .fill(palette.accent_daily.alpha(0.14))
-        .border(0.75, palette.accent_daily.alpha(0.32))
-        .center_y()
+        .w_full().px(4.0).py(2.0).gap(6.0).center_y()
         .child(text(format!("{month}月{day}日")).font(TextStyle::new(12.5, 680.0).tabular_nums()).color(palette.text_primary))
         .child(
             text(lunar_badge_text(snap))
-                .font(TextStyle::new(10.5, 520.0))
+                .font(TextStyle::new(10.5, 560.0))
                 .color(palette.accent_daily)
                 .truncate().grow(1.0).shrink().min_w(0.0),
         )
-        .child(text(format!("{} 项", visible.len())).font(TextStyle::new(10.5, 580.0).tabular_nums()).color(palette.text_secondary));
+        .child(text(format!("{} 项", visible.len())).font(TextStyle::new(10.5, 520.0).tabular_nums()).color(palette.text_muted));
 
-    let mut list = col().w_full().grow(1.0).gap(4.0).child(day_banner);
+    let mut list = col()
+        .w_full().grow(1.0).gap(4.0)
+        .child(day_header)
+        .child(el().w_full().h(0.75).fill(palette.divider));
     if visible.is_empty() {
         list = list.child(
             col()
                 .key("island-daily-agenda-empty")
-                .w_full().grow(1.0).padding(8.0).gap(4.0).radius(9.5)
-                .fill(palette.card_subtle_bg)
+                .w_full().grow(1.0).py(8.0).gap(4.0)
                 .center()
                 .child(icon(&MacIcon::CALENDAR_DAY, 16.0).color(palette.text_muted))
-                .child(text("当日暂无日程安排").font(TextStyle::new(11.0, 520.0)).color(palette.text_muted)),
+                .child(text("当日暂无日程安排").font(TextStyle::new(11.0, 500.0)).color(palette.text_muted)),
         );
     } else {
         for (idx, ev) in visible.into_iter().take(MAX_TIMELINE_EVENTS).enumerate() {
+            if idx > 0 {
+                list = list.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.55)));
+            }
             let selected = snap.selected_event_id.as_deref() == Some(ev.id.as_str());
             list = list.child(render_event_row(idx, ev, selected, palette));
         }
@@ -358,6 +362,7 @@ fn render_calendar_tab(snap: &DailyHealthSnapshot, palette: &IslandPalette) -> E
         .key("island-daily-calendar-tab")
         .w_full().grow(1.0).gap(8.0)
         .child(render_calendar_month_pane(snap, palette))
+        .child(el().w(0.75).h_full().fill(palette.divider))
         .child(render_calendar_agenda_pane(snap, palette))
 }
 
@@ -375,7 +380,7 @@ fn render_todo_checkbox(idx: usize, todo: &TodoItem, palette: &IslandPalette) ->
     el().key(format!("island-todo-check-{idx}"))
         .role("checkbox")
         .label(label)
-        .size(18.0, 18.0).radius(9.0)
+        .size(17.0, 17.0).radius(8.5)
         .fill(if todo.completed { palette.accent_daily } else { Color::TRANSPARENT })
         .border(1.4, if todo.completed { palette.accent_daily } else { palette.text_muted })
         .hover(palette.pill_button_hover)
@@ -384,16 +389,15 @@ fn render_todo_checkbox(idx: usize, todo: &TodoItem, palette: &IslandPalette) ->
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             dispatch_daily(state, tx, DailyAction::ToggleTodo(toggle_id.clone()));
         })
-        .child(if todo.completed { icon(&MacIcon::CHECKMARK, 10.5).color(palette.surface_bg) } else { el().size(1.0, 1.0) })
+        .child(if todo.completed { icon(&MacIcon::CHECKMARK, 10.0).color(palette.surface_bg) } else { el().size(1.0, 1.0) })
 }
 
 fn render_todo_row(idx: usize, todo: &TodoItem, palette: &IslandPalette) -> El {
     let delete_id = todo.id.clone();
     let mut content = row()
         .key(format!("island-todo-row-{idx}"))
-        .w_full().px(7.0).py(4.5).gap(7.0).radius(9.5)
-        .fill(palette.card_subtle_bg)
-        .border(0.75, palette.surface_border.alpha(0.65))
+        .w_full().px(6.0).py(4.0).gap(7.0).radius(7.0)
+        .hover(palette.card_subtle_bg)
         .center_y()
         .child(render_todo_checkbox(idx, todo, palette))
         .child(
@@ -405,21 +409,18 @@ fn render_todo_row(idx: usize, todo: &TodoItem, palette: &IslandPalette) -> El {
 
     if let Some(tag) = repeat_badge_label(todo.repeat) {
         content = content.child(
-            el().px(5.5).py(1.5).radius(6.0).fill(palette.accent_daily.alpha(0.18)).child(
-                text(tag).font(TextStyle::new(10.5, 580.0)).color(palette.accent_daily),
-            ),
+            text(tag).font(TextStyle::new(10.0, 580.0)).color(palette.accent_daily),
         );
     }
     if todo.remind_at_unix_secs.is_some() {
-        content = content.child(icon(&MacIcon::BELL, 11.5).color(palette.accent_warning));
+        content = content.child(icon(&MacIcon::BELL, 11.0).color(palette.accent_warning));
     }
     content.child(
         el().key(format!("island-todo-delete-{idx}"))
             .role("button")
             .label(format!("删除待办 {}", todo.title))
             .size(20.0, 20.0).radius(6.0)
-            .fill(palette.pill_button_bg)
-            .hover(palette.accent_danger.alpha(0.22))
+            .hover(palette.accent_danger.alpha(0.20))
             .center()
             .hit()
             .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
@@ -433,16 +434,17 @@ fn render_todos_tab(snap: &DailyHealthSnapshot, palette: &IslandPalette) -> El {
     if snap.todos.is_empty() {
         return col()
             .key("island-daily-todos-empty")
-            .w_full().grow(1.0).padding(12.0).gap(5.0).radius(12.0).continuous_corners()
-            .fill(palette.card_subtle_bg)
-            .border(0.75, palette.surface_border)
+            .w_full().grow(1.0).py(12.0).gap(5.0)
             .center()
             .child(icon(&MacIcon::CHECKMARK_CIRCLE, 18.0).color(palette.accent_hud))
-            .child(text("暂无重复待办，专注当下").font(TextStyle::new(11.5, 580.0)).color(palette.text_secondary));
+            .child(text("暂无重复待办，专注当下").font(TextStyle::new(11.5, 560.0)).color(palette.text_muted));
     }
 
-    let mut list = col().key("island-daily-todos-tab").w_full().grow(1.0).gap(4.0);
+    let mut list = col().key("island-daily-todos-tab").w_full().grow(1.0).gap(2.0);
     for (idx, todo) in snap.todos.iter().take(MAX_VISIBLE_TODOS).enumerate() {
+        if idx > 0 {
+            list = list.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.55)));
+        }
         list = list.child(render_todo_row(idx, todo, palette));
     }
     list
@@ -450,9 +452,9 @@ fn render_todos_tab(snap: &DailyHealthSnapshot, palette: &IslandPalette) -> El {
 
 fn render_water_progress_bar(ratio: f32, palette: &IslandPalette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
-    let mut track = row().key("island-health-water-track").w_full().h(7.0).radius(3.5).fill(palette.progress_track);
+    let mut track = row().key("island-health-water-track").w_full().h(4.0).radius(2.0).fill(palette.progress_track);
     if clamped > 0.001 {
-        track = track.child(el().key("island-health-water-fill").h_full().grow(clamped).radius(3.5).fill(palette.accent_health));
+        track = track.child(el().key("island-health-water-fill").h_full().grow(clamped).radius(2.0).fill(palette.accent_health));
     }
     if clamped < 0.999 {
         track = track.child(el().h_full().grow(1.0 - clamped));
@@ -465,57 +467,53 @@ fn render_water_actions(cup: u32, palette: &IslandPalette) -> El {
         .key("island-health-water-add")
         .role("button")
         .label(format!("喝一杯 +{cup}ml"))
-        .grow(1.0).px(7.0).py(4.0).gap(4.0).radius(8.0)
-        .fill(palette.accent_health.alpha(0.22))
-        .hover(palette.accent_health.alpha(0.34))
-        .center()
+        .px(6.0).py(3.5).gap(4.0).radius(6.0)
+        .hover(palette.accent_health.alpha(0.18))
+        .center_y()
         .hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             dispatch_daily(state, tx, DailyAction::LogWater(cup));
         })
         .child(icon(&MacIcon::PLUS, 10.5).color(palette.accent_health))
-        .child(text(format!("喝一杯 +{cup}ml")).font(TextStyle::new(10.5, 620.0).tabular_nums()).color(palette.text_primary));
+        .child(text(format!("喝一杯 +{cup}ml")).font(TextStyle::new(10.5, 620.0).tabular_nums()).color(palette.accent_health));
     let undo_btn = row()
         .key("island-health-water-undo")
         .role("button")
         .label("撤销最近一次饮水记录")
-        .px(7.0).py(4.0).gap(3.0).radius(8.0)
-        .fill(palette.pill_button_bg)
-        .hover(palette.pill_button_hover)
-        .center()
+        .px(6.0).py(3.5).gap(3.0).radius(6.0)
+        .hover(palette.pill_button_bg)
+        .center_y()
         .hit()
         .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
             dispatch_daily(state, tx, DailyAction::UndoWater);
         })
-        .child(icon(&MacIcon::UNDO, 10.5).color(palette.text_secondary))
-        .child(text("撤销").font(TextStyle::new(10.5, 560.0)).color(palette.text_secondary));
-    row().w_full().gap(5.0).center_y().child(add_btn).child(undo_btn)
+        .child(icon(&MacIcon::UNDO, 10.5).color(palette.text_muted))
+        .child(text("撤销").font(TextStyle::new(10.5, 520.0)).color(palette.text_secondary));
+    row().w_full().gap(6.0).center_y().child(add_btn).child(spacer()).child(undo_btn)
 }
 
-fn render_water_card(health: &HealthState, palette: &IslandPalette) -> El {
+fn render_water_section(health: &HealthState, palette: &IslandPalette) -> El {
     let goal = if health.water_goal_ml > 0 { health.water_goal_ml } else { 2000 };
     let cup = if health.water_cup_ml > 0 { health.water_cup_ml } else { 250 };
     let ratio = (health.water_drank_ml as f32 / goal as f32).clamp(0.0, 1.0);
     let pct = (ratio * 100.0).round() as u32;
     let header = row()
         .w_full().gap(5.0).center_y()
-        .child(icon(&MacIcon::WATER_DROP, 13.5).color(palette.accent_health))
+        .child(icon(&MacIcon::WATER_DROP, 13.0).color(palette.accent_health))
         .child(text("饮水进度").font(TextStyle::new(11.5, 620.0)).color(palette.text_primary))
         .child(spacer())
         .child(text(format!("{pct}%")).font(TextStyle::new(11.0, 640.0).tabular_nums()).color(palette.accent_health));
 
     col()
         .key("island-health-water-card")
-        .grow(1.0).shrink().min_w(0.0).padding(9.0).gap(6.0).radius(12.0).continuous_corners()
-        .fill(palette.card_subtle_bg)
-        .border(0.75, palette.surface_border)
+        .grow(1.0).shrink().min_w(0.0).px(4.0).py(4.0).gap(7.0)
         .child(header)
-        .child(text(format!("{} / {} ml", health.water_drank_ml, goal)).font(TextStyle::new(13.5, 700.0).tabular_nums()).color(palette.text_primary))
+        .child(text(format!("{} / {} ml", health.water_drank_ml, goal)).font(TextStyle::new(14.0, 700.0).tabular_nums()).color(palette.text_primary))
         .child(render_water_progress_bar(ratio, palette))
         .child(render_water_actions(cup, palette))
 }
 
-fn render_rest_tile(
+fn render_rest_row(
     key: &'static str,
     title: &'static str,
     mins: u32,
@@ -528,25 +526,23 @@ fn render_rest_tile(
         .key(format!("{key}-ack"))
         .role("button")
         .label(format!("确认{title}已休息"))
-        .px(7.0).py(3.5).radius(7.5)
-        .fill(accent.alpha(0.20))
-        .hover(accent.alpha(0.32))
+        .px(6.0).py(3.0).radius(6.0)
+        .hover(accent.alpha(0.18))
         .center()
         .hit()
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             dispatch_daily(state, tx, DailyAction::AckHealthReminder(kind));
         })
-        .child(text("已休息").font(TextStyle::new(10.5, 620.0)).color(palette.text_primary));
+        .child(text("已休息").font(TextStyle::new(10.5, 620.0)).color(accent));
 
     row()
         .key(key)
-        .w_full().padding(7.0).gap(6.0).radius(10.0)
-        .fill(palette.card_subtle_bg)
-        .border(0.75, palette.surface_border)
+        .w_full().px(4.0).py(6.0).gap(8.0).radius(7.0)
+        .hover(palette.card_subtle_bg)
         .center_y()
-        .child(el().size(24.0, 24.0).radius(8.0).fill(accent.alpha(0.18)).center().child(icon(glyph, 13.0).color(accent)))
+        .child(icon(glyph, 14.0).color(accent))
         .child(
-            col().grow(1.0).shrink().min_w(0.0).gap(1.0)
+            col().grow(1.0).shrink().min_w(0.0).gap(1.5)
                 .child(text(title).font(TextStyle::new(11.0, 620.0)).color(palette.text_primary).truncate())
                 .child(text(format!("{mins} 分钟后提醒")).font(TextStyle::new(10.5, 480.0).tabular_nums()).color(palette.text_muted).truncate()),
         )
@@ -556,14 +552,16 @@ fn render_rest_tile(
 fn render_health_tab(health: &HealthState, palette: &IslandPalette) -> El {
     let rest_col = col()
         .key("island-health-rest-col")
-        .grow(1.0).shrink().min_w(0.0).gap(6.0)
-        .child(render_rest_tile("island-health-sedentary", "久坐提醒", health.next_sedentary_mins, &MacIcon::TIMER_RING, palette.accent_warning, HealthKind::Sedentary, palette))
-        .child(render_rest_tile("island-health-eyecare", "护眼 20-20-20", health.next_eye_care_mins, &MacIcon::EYE, palette.accent_health, HealthKind::EyeCare, palette));
+        .grow(1.0).shrink().min_w(0.0).gap(4.0)
+        .child(render_rest_row("island-health-sedentary", "久坐提醒", health.next_sedentary_mins, &MacIcon::TIMER_RING, palette.accent_warning, HealthKind::Sedentary, palette))
+        .child(el().w_full().h(0.75).fill(palette.divider))
+        .child(render_rest_row("island-health-eyecare", "护眼 20-20-20", health.next_eye_care_mins, &MacIcon::EYE, palette.accent_health, HealthKind::EyeCare, palette));
 
     row()
         .key("island-daily-health-tab")
-        .w_full().grow(1.0).gap(8.0)
-        .child(render_water_card(health, palette))
+        .w_full().grow(1.0).gap(10.0)
+        .child(render_water_section(health, palette))
+        .child(el().w(0.75).h_full().fill(palette.divider))
         .child(rest_col)
 }
 

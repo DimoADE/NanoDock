@@ -16,10 +16,11 @@ use crate::{Result, utf16_slice_to_string};
 
 use super::tray_cloak::restore_all_cloaked_trays;
 use super::tray_guard::{
-    TaskbarKeepHiddenGuard, clear_tracked_tray_hwnds, hide_tray_window_async,
-    is_explorer_exe_hwnd, is_own_process_hwnd, is_tray_window_class, is_valid_explorer_tray_hwnd,
-    mark_autohide_settled, record_tracked_tray_hwnd, shell_owner_pid,
+    TaskbarKeepHiddenGuard, clear_tracked_tray_hwnds, is_explorer_exe_hwnd, is_own_process_hwnd,
+    is_tray_window_class, is_valid_explorer_tray_hwnd, mark_autohide_settled,
+    record_tracked_tray_hwnd, shell_owner_pid,
 };
+use super::tray_hide_ops::{hide_tray_window_async, log_rehide_outcome_throttled};
 use super::workarea::{
     HID_SHELL_WINDOWS, HOOKS_INSTALLED, capture_original_workarea_once, console_ctrl_handler,
     emergency_restore_all, push_unique, refresh_maximized_windows,
@@ -452,7 +453,10 @@ fn hide_and_track(raw: isize, local: &mut Vec<isize>) {
     register_hidden_hwnd(raw);
     local.push(raw);
     let hwnd = HWND(raw as *mut c_void);
-    hide_tray_window_async(hwnd);
+    let outcome = hide_tray_window_async(hwnd);
+    if outcome.still_visible {
+        log_rehide_outcome_throttled("initial_hide", outcome);
+    }
 }
 
 fn hide_desktop_listview_and_track(raw: isize, local: &mut Vec<isize>) {

@@ -208,6 +208,7 @@ fn handle_dock_migration_action(
             ctx.dock_state.fs_peek.reset();
             ctx.dock_state.fs_peeking = false;
             ctx.dock_state.machine.reset_peek();
+            ctx.dock_state.same_mon_edge_gate.reset();
             ctx.ecology.update_dock_dodge(ctx.runtime, ctx.motion_cfg, target.hmonitor);
             let target_is_fs = ctx.ecology.cached_dock_fs;
             let animate_present = animate_present && !target_is_fs;
@@ -228,6 +229,26 @@ fn handle_dock_migration_action(
                     },
                     0,
                 );
+            } else if !animate_present && remain_hidden {
+                // Direct cross-monitor migration into an auto-hidden/dodged target (e.g.
+                // `pointer_settled` while leaving a visible Dock on the previous monitor):
+                // settle the autohide state machine into hidden mode and arm the hidden-frame
+                // migration cloak expectation before dispatch so no stale visible frame flashes.
+                ctx.dock_state.was_cursor_hitting_dock = false;
+                let _ = ctx.dock_state.machine.update_with_delay(
+                    DockAutoHideInput {
+                        now_ms: ctx.now_ms,
+                        user_auto_hide: ctx.user_auto_hide,
+                        should_dodge_windows: ctx.ecology.cached_should_dodge,
+                        cursor_at_bottom_edge: false,
+                        cursor_in_expanded_dock: false,
+                        dock_popover_open: false,
+                    },
+                    0,
+                );
+                if let Ok(mut dc) = ctx.dock_compositor.lock() {
+                    dc.set_migration_expect_hidden(true);
+                }
             }
             dispatch_dock_reposition_to_target(
                 target,

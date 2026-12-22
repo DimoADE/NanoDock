@@ -1,6 +1,7 @@
 //! Interruptible 3D flight transition controller ([`ActiveFlightController`]) split from [`super::cloak`].
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use shell_ui::{
@@ -9,7 +10,10 @@ use shell_ui::{
     WindowFlightSample, compute_group_badges_layout_with_card, compute_group_cards_layout,
     compute_group_pose, evaluate_flight_frame_with_arc_amp,
 };
+use shell_win32::MinAnimateSuppressor;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
+use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
 use super::cloak::FlightHandoffPolicy;
 use super::wgc_capture::WgcCapturePool;
@@ -24,17 +28,28 @@ pub(super) struct CustomCardFlightSpec {
 }
 
 /// Maximum hold window after flight arrival for non-prewarmable or minimized (`IsIconic`) windows
-/// before releasing the 1:1 landed flight cover if WGC has not yet emitted a fresh post-restore
-/// frame. Incoming windows are never restored mid-flight so no static/live frame can bleed through
-/// at the destination before the 3D card lands; post-landing cover releases immediately on the
-/// first fresh WGC frame or at most `80 ms`.
-pub const NON_PREWARMABLE_HOLD_MAX_MS: u64 = 80;
-const NON_PREWARMABLE_HOLD_MAX_FRAMES: u8 = 12;
+/// before releasing the 1:1 landed flight cover if async `SC_RESTORE` / WGC paint has not yet
+/// completed. Incoming windows stay minimized until landing (`tc == 1.0`) and restore underneath
+/// the opaque 1:1 landed cover; cover releases immediately on the first fresh post-restore WGC
+/// frame (strictly after `!IsIconic`) or at this safety ceiling.
+pub const NON_PREWARMABLE_HOLD_MAX_MS: u64 = 380;
+
+/// Notification emitted when a landed incoming window transitions from `IsIconic` to `!IsIconic`
+/// (or hits the post-landing safety timeout while still awaiting restore).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RestoredIncomingWindow {
+    pub(super) monitor: String,
+    pub(super) hwnd: isize,
+    pub(super) should_activate: bool,
+    pub(super) was_minimized_fallback: bool,
+    pub(super) timed_out: bool,
+}
 
 /// Pure per-tick outputs produced by [`ActiveFlightController::tick`].
 #[derive(Default)]
 pub(super) struct FlightTickOutput {
     pub(super) arrived_in_by_mon: Vec<(String, Vec<isize>)>,
+    pub(super) restored_from_iconic: Vec<RestoredIncomingWindow>,
     pub(super) arrived_out: Vec<isize>,
     pub(super) monitors_with_arrived_out: Vec<String>,
 }
@@ -64,6 +79,18 @@ pub(super) struct ActiveFlightWindow {
     pub(super) finished_committed: bool,
     pub(super) landed_at: Option<Instant>,
     pub(super) hold_until: Option<Instant>,
+    /// `true` while a landed incoming window is still `IsIconic` waiting for async `SC_RESTORE`
+    /// / `SW_SHOWMAXIMIZED` to complete before unfreezing WGC and checking fresh frames.
+    pub(super) awaiting_restore: bool,
+    /// Timestamp when `awaiting_restore` first observed `!IsIconic`; fresh WGC frame checks
+    /// require a frame timestamp at or after this instant.
+    pub(super) restored_at: Option<Instant>,
+    /// Whether `force_activate_stage_leader` should run once async restore finishes (`!IsIconic`).
+    pub(super) needs_post_restore_activate: bool,
+    /// Whether this landed window had been cloaked via `CloakMethod::MinimizedFallback`.
+    pub(super) was_minimized_fallback: bool,
+    /// Optional `MinAnimateSuppressor` held throughout async restore until the cover releases.
+    pub(super) restore_min_anim_guard: Option<MinAnimateSuppressor>,
 }
 
 /// Evaluates all in-flight 3D proxy transitions on `T4` (velocity-preserving reversal + WGC hold).
@@ -95,6 +122,53 @@ impl ActiveFlightController {
             f.companion_hwnds.retain(|&h| h != hwnd);
         }
         self.hold_frames_after_commit.remove(&hwnd);
+    }
+
+    /// Arms explicit async-restore tracking on a just-landed incoming flight window that is still
+    /// `IsIconic` after `reveal_incoming_group_atomically`. Returns `true` if `hwnd` is tracked by
+    /// an active landed incoming flight card (and will later emit [`RestoredIncomingWindow`]).
+    pub(super) fn mark_awaiting_restore(
+        &mut self,
+        hwnd: isize,
+        should_activate: bool,
+        was_minimized_fallback: bool,
+        now: Instant,
+        min_anim_guard: Option<MinAnimateSuppressor>,
+    ) -> bool {
+        if let Some(f) = self
+            .flights
+            .iter_mut()
+            .find(|f| f.hwnd == hwnd && f.is_incoming && f.finished_committed)
+        {
+            f.awaiting_restore = true;
+            f.restored_at = None;
+            f.needs_post_restore_activate = should_activate;
+            f.was_minimized_fallback = was_minimized_fallback;
+            if min_anim_guard.is_some() {
+                f.restore_min_anim_guard = min_anim_guard;
+            }
+            if f.hold_until.is_none() {
+                f.hold_until = Some(now + Duration::from_millis(NON_PREWARMABLE_HOLD_MAX_MS));
+            }
+            self.hold_frames_after_commit.remove(&hwnd);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears `awaiting_restore` when a landed incoming window restored synchronously during
+    /// `reveal_incoming_group_atomically`, recording `restored_at = Some(now)` immediately.
+    pub(super) fn mark_restored_immediately(&mut self, hwnd: isize, now: Instant) {
+        if let Some(f) = self
+            .flights
+            .iter_mut()
+            .find(|f| f.hwnd == hwnd && f.is_incoming && f.finished_committed)
+            && f.awaiting_restore
+        {
+            f.awaiting_restore = false;
+            f.restored_at = Some(now);
+        }
     }
 
     /// Cancels any stale *incoming* flight cards on `monitor` when an external `Alt+Tab`/hotkey
@@ -185,6 +259,11 @@ impl ActiveFlightController {
                 existing.finished_committed = false;
                 existing.landed_at = None;
                 existing.hold_until = None;
+                existing.awaiting_restore = false;
+                existing.restored_at = None;
+                existing.needs_post_restore_activate = false;
+                existing.was_minimized_fallback = false;
+                existing.restore_min_anim_guard = None;
                 let sp = Spring1D::flight_for_preset(
                     existing.spring.value,
                     card.card_index,
@@ -231,6 +310,11 @@ impl ActiveFlightController {
                 finished_committed: false,
                 landed_at: None,
                 hold_until: None,
+                awaiting_restore: false,
+                restored_at: None,
+                needs_post_restore_activate: false,
+                was_minimized_fallback: false,
+                restore_min_anim_guard: None,
             });
         }
     }
@@ -242,27 +326,34 @@ impl ActiveFlightController {
         wgc: &WgcCapturePool,
         now: Instant,
     ) -> FlightTickOutput {
+        self.tick_with(
+            dt,
+            reduce_motion,
+            |hwnd, since| wgc.has_fresh_frame_since(hwnd, since),
+            is_hwnd_iconic_win32,
+            now,
+        )
+    }
+
+    pub(super) fn tick_with(
+        &mut self,
+        dt: f32,
+        reduce_motion: bool,
+        has_fresh_frame: impl Fn(isize, Instant) -> bool,
+        is_iconic: impl Fn(isize) -> bool,
+        now: Instant,
+    ) -> FlightTickOutput {
         let mut arrived_in_by_mon: HashMap<String, Vec<isize>> = HashMap::new();
+        let mut restored_from_iconic = Vec::new();
         let mut arrived_out = Vec::new();
         let mut monitors_with_arrived_out: HashSet<String> = HashSet::new();
 
-        for f in &self.flights {
-            if f.finished_committed && f.is_incoming {
-                let release_early = f.hold_until.is_some_and(|dl| now >= dl)
-                    || f.landed_at
-                        .is_some_and(|t| wgc.has_fresh_frame_since(f.hwnd, t));
-                if release_early
-                    && let Some(rem) = self.hold_frames_after_commit.get_mut(&f.hwnd)
-                {
-                    *rem = (*rem).min(1);
-                }
-            }
-        }
-
-        self.hold_frames_after_commit.retain(|_, frames| {
-            *frames = frames.saturating_sub(1);
-            *frames > 0
-        });
+        self.advance_post_landing_holds(
+            &has_fresh_frame,
+            &is_iconic,
+            now,
+            &mut restored_from_iconic,
+        );
 
         let mut pending_incoming_mons: HashMap<String, bool> = HashMap::new();
         for f in &mut self.flights {
@@ -292,6 +383,107 @@ impl ActiveFlightController {
             }
         }
 
+        self.commit_arrived_incoming_groups(
+            pending_incoming_mons,
+            reduce_motion,
+            &is_iconic,
+            now,
+            &mut arrived_in_by_mon,
+        );
+
+        self.flights.retain(|f| {
+            if !f.finished_committed {
+                return true;
+            }
+            f.is_incoming
+                && (f.hold_until.is_some() || self.hold_frames_after_commit.contains_key(&f.hwnd))
+        });
+        FlightTickOutput {
+            arrived_in_by_mon: arrived_in_by_mon.into_iter().collect(),
+            restored_from_iconic,
+            arrived_out,
+            monitors_with_arrived_out: monitors_with_arrived_out.into_iter().collect(),
+        }
+    }
+
+    fn advance_post_landing_holds(
+        &mut self,
+        has_fresh_frame: &impl Fn(isize, Instant) -> bool,
+        is_iconic: &impl Fn(isize) -> bool,
+        now: Instant,
+        restored_from_iconic: &mut Vec<RestoredIncomingWindow>,
+    ) {
+        for f in &mut self.flights {
+            if !(f.finished_committed && f.is_incoming) {
+                continue;
+            }
+            if let Some(dl) = f.hold_until {
+                let iconic_now = is_iconic(f.hwnd);
+                if now >= dl {
+                    if f.awaiting_restore {
+                        f.awaiting_restore = false;
+                        restored_from_iconic.push(RestoredIncomingWindow {
+                            monitor: f.monitor.clone(),
+                            hwnd: f.hwnd,
+                            should_activate: f.needs_post_restore_activate && !iconic_now,
+                            was_minimized_fallback: f.was_minimized_fallback,
+                            timed_out: iconic_now,
+                        });
+                    }
+                    f.hold_until = None;
+                    f.restore_min_anim_guard = None;
+                    continue;
+                }
+                if iconic_now {
+                    // Window is still minimized (`IsIconic`): hold cover and never let stale
+                    // or transitional WGC frames drop cover early.
+                    f.awaiting_restore = true;
+                    continue;
+                }
+                if f.awaiting_restore {
+                    // Transitioned `IsIconic -> !IsIconic`: record `restored_at` and let the
+                    // orchestrator unfreeze WGC before checking for post-restore fresh frames.
+                    f.awaiting_restore = false;
+                    f.restored_at = Some(now);
+                    restored_from_iconic.push(RestoredIncomingWindow {
+                        monitor: f.monitor.clone(),
+                        hwnd: f.hwnd,
+                        should_activate: f.needs_post_restore_activate,
+                        was_minimized_fallback: f.was_minimized_fallback,
+                        timed_out: false,
+                    });
+                    continue;
+                }
+                let fresh_since = f.restored_at.or(f.landed_at);
+                if fresh_since.is_some_and(|t| has_fresh_frame(f.hwnd, t)) {
+                    f.hold_until = None;
+                    f.restore_min_anim_guard = None;
+                }
+            } else {
+                let release_early = !is_iconic(f.hwnd)
+                    && f.landed_at.is_some_and(|t| has_fresh_frame(f.hwnd, t));
+                if release_early
+                    && let Some(rem) = self.hold_frames_after_commit.get_mut(&f.hwnd)
+                {
+                    *rem = (*rem).min(1);
+                }
+            }
+        }
+
+        self.hold_frames_after_commit.retain(|_, frames| {
+            *frames = frames.saturating_sub(1);
+            *frames > 0
+        });
+    }
+
+    fn commit_arrived_incoming_groups(
+        &mut self,
+        pending_incoming_mons: HashMap<String, bool>,
+        reduce_motion: bool,
+        is_iconic: &impl Fn(isize) -> bool,
+        now: Instant,
+        arrived_in_by_mon: &mut HashMap<String, Vec<isize>>,
+    ) {
         // Atomic group landing per monitor: commit all incoming cards together in strict
         // back-to-front order (`card_index` descending -> `card_index == 0` frontmost last)
         // so companion cards never steal focus from the frontmost stage leader on staggered frames.
@@ -319,11 +511,16 @@ impl ActiveFlightController {
                 let f = &mut self.flights[idx];
                 f.finished_committed = true;
                 f.landed_at = Some(now);
+                f.restored_at = None;
+                f.needs_post_restore_activate = false;
+                f.was_minimized_fallback = false;
                 if f.policy == FlightHandoffPolicy::NonPrewarmableHold180ms && !reduce_motion {
                     f.hold_until = Some(now + Duration::from_millis(NON_PREWARMABLE_HOLD_MAX_MS));
-                    self.hold_frames_after_commit
-                        .insert(f.hwnd, NON_PREWARMABLE_HOLD_MAX_FRAMES);
+                    f.awaiting_restore = is_iconic(f.hwnd);
+                    self.hold_frames_after_commit.remove(&f.hwnd);
                 } else {
+                    f.hold_until = None;
+                    f.awaiting_restore = false;
                     // Hold 2 compositor ticks after uncloak so DWM latches the restored window
                     // before the opaque flight cover detaches (eliminating handoff flicker).
                     self.hold_frames_after_commit.insert(f.hwnd, 2);
@@ -341,18 +538,6 @@ impl ActiveFlightController {
                     list.push(h);
                 }
             }
-        }
-
-        self.flights.retain(|f| {
-            if !f.finished_committed {
-                return true;
-            }
-            f.is_incoming && self.hold_frames_after_commit.contains_key(&f.hwnd)
-        });
-        FlightTickOutput {
-            arrived_in_by_mon: arrived_in_by_mon.into_iter().collect(),
-            arrived_out,
-            monitors_with_arrived_out: monitors_with_arrived_out.into_iter().collect(),
         }
     }
 
@@ -374,6 +559,11 @@ impl ActiveFlightController {
             })
             .collect()
     }
+}
+
+#[inline]
+fn is_hwnd_iconic_win32(raw_hwnd: isize) -> bool {
+    raw_hwnd != 0 && unsafe { IsIconic(HWND(raw_hwnd as *mut c_void)).as_bool() }
 }
 
 /// Orders landing HWNDs strictly back-to-front according to `monitor`'s authoritative

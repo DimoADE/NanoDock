@@ -1,5 +1,7 @@
 //! Unit tests for `crates/shell-app/src/os_services/stage_manager/`.
 
+mod cloak_flight_regressions;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1179,9 +1181,11 @@ fn snap_layouts_xaml_island_excluded_drag_cloak_deferred_and_hold_budget_tight()
         true
     ));
 
-    // Landing hold stays tight (incoming windows are never restored mid-flight before landing).
+    // Landing hold gives async `SC_RESTORE` + post-restore WGC paint enough time without
+    // stalling indefinitely (incoming windows are never restored mid-flight before landing).
     const {
-        assert!(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS <= 80);
+        assert!(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS >= 300);
+        assert!(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS <= 500);
     }
 }
 
@@ -1261,9 +1265,9 @@ fn incoming_flight_never_reveals_before_landing_and_holds_cover_briefly_at_landi
         "landed NonPrewarmableHold180ms card must remain held briefly while real window repaints"
     );
 
-    // Advance past the 80ms post-landing hold budget and confirm the landed cover releases cleanly.
+    // Advance past the post-landing hold budget and confirm the landed cover releases cleanly.
     let mut released = false;
-    for _ in 0..20 {
+    for _ in 0..50 {
         now += std::time::Duration::from_millis(10);
         let out = ctrl.tick(0.010, false, &wgc, now);
         assert!(out.arrived_in_by_mon.is_empty());

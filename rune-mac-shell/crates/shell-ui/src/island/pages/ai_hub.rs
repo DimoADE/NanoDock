@@ -1,6 +1,6 @@
 //! NanoIsland v2 Page: AI Quota Monitor (13+ providers) & Local AI Coding Agent Hub.
 //!
-//! Pure declarative Rune UI (zero inline RGBA, Gate 20 compliant).
+//! Content-first borderless minimalism — pure declarative Rune UI (zero inline RGBA, Gate 20).
 
 use std::time::Duration;
 
@@ -24,11 +24,7 @@ fn is_en(locale: UiLocale) -> bool {
 
 #[inline]
 fn unit_ratio(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
+    if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 }
 }
 
 fn agent_kind_label(kind: AiAgentKind) -> &'static str {
@@ -48,16 +44,18 @@ fn agent_status_visual(
 ) -> (Color, &'static str) {
     match status {
         AiAgentStatus::Thinking => (palette.accent_ai, if en { "Thinking" } else { "思考中" }),
-        AiAgentStatus::NeedsApproval => (
-            palette.accent_warning,
-            if en { "Approval" } else { "待审批" },
-        ),
-        AiAgentStatus::Completed => (
-            palette.accent_privacy_cam,
-            if en { "Done" } else { "已完成" },
-        ),
+        AiAgentStatus::NeedsApproval => {
+            (palette.accent_warning, if en { "Approval" } else { "待审批" })
+        }
+        AiAgentStatus::Completed => {
+            (palette.accent_privacy_cam, if en { "Done" } else { "已完成" })
+        }
         AiAgentStatus::Idle => (palette.text_muted, if en { "Idle" } else { "空闲" }),
     }
+}
+
+fn render_divider(palette: &IslandPalette) -> El {
+    el().w_full().h(0.75).fill(palette.divider)
 }
 
 fn render_progress_bar(
@@ -70,19 +68,19 @@ fn render_progress_bar(
     let mut track = row()
         .key(key)
         .w_full()
-        .h(4.0)
-        .radius(2.0)
-        .clip_rounded(2.0)
+        .h(3.5)
+        .radius(1.75)
+        .clip_rounded(1.75)
         .fill(track_color);
 
     if ratio >= 0.999 {
         track = track.child(
-            el().grow(1.0).h(4.0).radius(2.0).fill(fill_color).motion(Spring::NONE),
+            el().grow(1.0).h(3.5).radius(1.75).fill(fill_color).motion(Spring::NONE),
         );
     } else if ratio > 0.005 {
         track = track
-            .child(el().grow(ratio).h(4.0).radius(2.0).fill(fill_color).motion(Spring::NONE))
-            .child(el().grow(1.0 - ratio).h(4.0));
+            .child(el().grow(ratio).h(3.5).radius(1.75).fill(fill_color).motion(Spring::NONE))
+            .child(el().grow(1.0 - ratio).h(3.5));
     }
     track
 }
@@ -95,30 +93,13 @@ fn render_subtab_chip(
     badge: Option<(String, Color)>,
     palette: &IslandPalette,
 ) -> El {
-    let mut chip = row()
-        .key(key)
-        .role("tab")
-        .label(label)
-        .h(22.0)
-        .px(8.0)
-        .gap(4.0)
-        .radius(11.0)
-        .fill(if active { palette.chip_active_bg } else { palette.card_subtle_bg })
-        .hover(palette.pill_button_hover)
-        .center_y()
-        .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            state.dispatch_hub_action(IslandAction::Ai(AiAction::SetSubTab(target_tab)));
-            tx.wake_after(Duration::ZERO);
-        })
-        .child(
-            text(label)
-                .font(TextStyle::new(11.0, if active { 640.0 } else { 520.0 }))
-                .color(if active { palette.text_primary } else { palette.text_secondary }),
-        );
-
+    let mut label_row = row().gap(4.0).center_y().child(
+        text(label)
+            .font(TextStyle::new(11.0, if active { 650.0 } else { 500.0 }))
+            .color(if active { palette.text_primary } else { palette.text_secondary }),
+    );
     if let Some((count_str, dot_color)) = badge {
-        chip = chip.child(
+        label_row = label_row.child(
             row()
                 .gap(3.0)
                 .center_y()
@@ -130,7 +111,30 @@ fn render_subtab_chip(
                 ),
         );
     }
-    chip
+
+    let indicator = if active {
+        el().w(14.0).h(2.0).radius(1.0).fill(palette.accent_ai)
+    } else {
+        el().w(14.0).h(2.0)
+    };
+
+    col()
+        .key(key)
+        .role("tab")
+        .label(label)
+        .h(24.0)
+        .px(6.0)
+        .gap(2.0)
+        .radius(7.0)
+        .hover(palette.pill_button_bg)
+        .center()
+        .hit()
+        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+            state.dispatch_hub_action(IslandAction::Ai(AiAction::SetSubTab(target_tab)));
+            tx.wake_after(Duration::ZERO);
+        })
+        .child(label_row)
+        .child(indicator)
 }
 
 fn render_refresh_btn(refreshing: bool, palette: &IslandPalette, en: bool) -> El {
@@ -148,11 +152,10 @@ fn render_refresh_btn(refreshing: bool, palette: &IslandPalette, en: bool) -> El
         .role("button")
         .label(label)
         .h(22.0)
-        .px(7.0)
+        .px(6.0)
         .gap(4.0)
-        .radius(11.0)
-        .fill(if refreshing { palette.accent_ai.alpha(0.18) } else { palette.pill_button_bg })
-        .hover(palette.pill_button_hover)
+        .radius(7.0)
+        .hover(palette.pill_button_bg)
         .center_y()
         .hit()
         .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
@@ -183,7 +186,7 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
     row()
         .key("island-ai-header")
         .w_full()
-        .gap(6.0)
+        .gap(4.0)
         .center_y()
         .child(render_subtab_chip(
             "island-ai-tab-quota",
@@ -256,8 +259,7 @@ fn render_quota_header(
             .label(pin_label)
             .size(20.0, 20.0)
             .radius(6.0)
-            .fill(if pinned { accent.alpha(0.22) } else { palette.pill_button_bg })
-            .hover(palette.pill_button_hover)
+            .hover(palette.pill_button_bg)
             .center()
             .hit()
             .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
@@ -266,7 +268,7 @@ fn render_quota_header(
                 )));
                 tx.wake_after(Duration::ZERO);
             })
-            .child(icon(&MacIcon::PIN_TACK, 11.0).color(if pinned {
+            .child(icon(&MacIcon::PIN_TACK, 11.5).color(if pinned {
                 accent
             } else {
                 palette.text_muted
@@ -274,7 +276,7 @@ fn render_quota_header(
     )
 }
 
-fn render_quota_card(
+fn render_quota_item(
     entry: &AiQuotaEntry,
     idx: usize,
     compact: bool,
@@ -282,28 +284,19 @@ fn render_quota_card(
     en: bool,
 ) -> El {
     let accent = island_rgb_color(entry.accent_rgb, 0.95);
-    let border_color = if entry.healthy {
-        accent.alpha(0.28)
-    } else {
-        palette.accent_danger.alpha(0.52)
-    };
-    let mut card = col()
+    let mut item = col()
         .key(format!("island-ai-quota-card-{idx}"))
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(8.0)
-        .py(if compact { 5.0 } else { 7.0 })
+        .px(2.0)
+        .py(if compact { 2.5 } else { 4.0 })
         .gap(if compact { 3.0 } else { 4.0 })
-        .radius(11.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
-        .border(0.75, border_color)
         .child(render_quota_header(entry, idx, compact, palette, en));
 
     if let Some(ratio) = entry.primary_remaining_01 {
         let bar_fill = if entry.healthy { accent } else { palette.accent_danger };
-        card = card.child(render_progress_bar(
+        item = item.child(render_progress_bar(
             format!("island-ai-quota-bar-{idx}"),
             ratio,
             bar_fill,
@@ -311,7 +304,7 @@ fn render_quota_card(
         ));
     }
 
-    card = card.child(
+    item = item.child(
         row()
             .w_full()
             .gap(6.0)
@@ -319,7 +312,7 @@ fn render_quota_card(
             .child(
                 text(entry.primary_text.clone())
                     .font(TextStyle::new(11.0, 620.0).features("'tnum' 1"))
-                    .color(palette.text_primary)
+                    .color(if entry.healthy { palette.text_primary } else { palette.accent_danger })
                     .truncate()
                     .grow(1.0)
                     .shrink()
@@ -333,7 +326,7 @@ fn render_quota_card(
     );
 
     if let Some(err) = entry.error_hint.as_deref().filter(|s| !s.trim().is_empty()) {
-        card = card.child(
+        item = item.child(
             row()
                 .w_full()
                 .gap(4.0)
@@ -350,14 +343,14 @@ fn render_quota_card(
                 ),
         );
     } else if !entry.secondary_text.trim().is_empty() {
-        card = card.child(
+        item = item.child(
             text(entry.secondary_text.clone())
                 .font(TextStyle::new(10.5, 480.0).features("'tnum' 1"))
                 .color(palette.text_secondary)
                 .truncate(),
         );
     }
-    card
+    item
 }
 
 fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> El {
@@ -369,13 +362,7 @@ fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
             .grow(1.0)
             .gap(6.0)
             .center()
-            .child(
-                el().size(32.0, 32.0)
-                    .radius(16.0)
-                    .fill(palette.accent_ai.alpha(0.18))
-                    .center()
-                    .child(icon(&MacIcon::SPARKLES_AI, 16.0).color(palette.accent_ai)),
-            )
+            .child(icon(&MacIcon::SPARKLES_AI, 20.0).color(palette.accent_ai))
             .child(
                 text(if en { "No AI quota accounts yet" } else { "暂未接入 AI 额度账号" })
                     .font(TextStyle::new(12.0, 600.0))
@@ -396,22 +383,32 @@ fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
     if visible.len() <= 2 {
         let mut list = col().key("island-ai-quotas-list").w_full().grow(1.0).gap(6.0);
         for (idx, entry) in visible.into_iter().enumerate() {
-            list = list.child(render_quota_card(entry, idx, false, palette, en));
+            if idx > 0 {
+                list = list.child(render_divider(palette));
+            }
+            list = list.child(render_quota_item(entry, idx, false, palette, en));
         }
         return list;
     }
 
-    let mut top_row = row().w_full().grow(1.0).gap(6.0);
-    let mut bot_row = row().w_full().grow(1.0).gap(6.0);
+    let mut top_row = row().w_full().grow(1.0).gap(14.0);
+    let mut bot_row = row().w_full().grow(1.0).gap(14.0);
     for (idx, entry) in visible.into_iter().enumerate() {
-        let card = render_quota_card(entry, idx, true, palette, en);
+        let item = render_quota_item(entry, idx, true, palette, en);
         if idx < 2 {
-            top_row = top_row.child(card);
+            top_row = top_row.child(item);
         } else {
-            bot_row = bot_row.child(card);
+            bot_row = bot_row.child(item);
         }
     }
-    col().key("island-ai-quotas-grid").w_full().grow(1.0).gap(6.0).child(top_row).child(bot_row)
+    col()
+        .key("island-ai-quotas-grid")
+        .w_full()
+        .grow(1.0)
+        .gap(6.0)
+        .child(top_row)
+        .child(render_divider(palette))
+        .child(bot_row)
 }
 
 fn render_agent_actions(
@@ -428,9 +425,8 @@ fn render_agent_actions(
                 .role("button")
                 .label(if en { "Dismiss" } else { "清除已完成" })
                 .size(22.0, 22.0)
-                .radius(7.0)
-                .fill(palette.pill_button_bg)
-                .hover(palette.pill_button_hover)
+                .radius(6.0)
+                .hover(palette.pill_button_bg)
                 .center()
                 .hit()
                 .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
@@ -439,7 +435,7 @@ fn render_agent_actions(
                     )));
                     tx.wake_after(Duration::ZERO);
                 })
-                .child(icon(&MacIcon::XMARK, 11.0).color(palette.text_muted)),
+                .child(icon(&MacIcon::XMARK, 11.5).color(palette.text_muted)),
         );
     }
 
@@ -452,25 +448,28 @@ fn render_agent_actions(
                 .role("button")
                 .label(focus_text)
                 .h(22.0)
-                .px(7.0)
+                .px(6.0)
                 .gap(3.0)
-                .radius(8.0)
-                .fill(palette.pill_button_bg)
-                .hover(palette.pill_button_hover)
+                .radius(6.0)
+                .hover(palette.pill_button_bg)
                 .center_y()
                 .hit()
                 .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
                     state.dispatch_hub_action(IslandAction::Ai(AiAction::FocusAgentWindow(hwnd)));
                     tx.wake_after(Duration::ZERO);
                 })
-                .child(icon(&MacIcon::DETACH_FLOAT, 11.0).color(palette.text_primary))
-                .child(text(focus_text).font(TextStyle::new(10.5, 580.0)).color(palette.text_primary)),
+                .child(icon(&MacIcon::DETACH_FLOAT, 11.0).color(palette.text_secondary))
+                .child(
+                    text(focus_text)
+                        .font(TextStyle::new(10.5, 560.0))
+                        .color(palette.text_secondary),
+                ),
         );
     }
     actions
 }
 
-fn render_agent_card(
+fn render_agent_row(
     agent: &AiAgentEntry,
     idx: usize,
     palette: &IslandPalette,
@@ -489,17 +488,6 @@ fn render_agent_card(
         agent.status_detail.clone()
     };
 
-    let pulse_dot = el()
-        .size(14.0, 14.0)
-        .radius(7.0)
-        .fill(status_color.alpha(0.22))
-        .center()
-        .child(el().size(6.0, 6.0).radius(3.0).fill(status_color));
-
-    let status_pill = el().px(6.0).py(1.5).radius(7.0).fill(status_color.alpha(0.18)).child(
-        text(status_text).font(TextStyle::new(10.5, 620.0)).color(status_color),
-    );
-
     let info = col()
         .grow(1.0)
         .shrink()
@@ -508,18 +496,20 @@ fn render_agent_card(
         .child(
             row()
                 .w_full()
-                .gap(5.0)
+                .gap(6.0)
                 .center_y()
                 .child(
                     text(headline)
-                        .font(TextStyle::new(11.5, 630.0))
+                        .font(TextStyle::new(11.5, 620.0))
                         .color(palette.text_primary)
                         .truncate()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(status_pill),
+                .child(
+                    text(status_text).font(TextStyle::new(10.5, 620.0)).color(status_color),
+                ),
         )
         .child(
             text(detail)
@@ -531,15 +521,13 @@ fn render_agent_card(
     row()
         .key(format!("island-ai-agent-card-{idx}"))
         .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(7.0)
-        .radius(11.0)
-        .continuous_corners()
-        .fill(palette.card_subtle_bg)
-        .border(0.75, status_color.alpha(0.30))
+        .px(4.0)
+        .py(5.0)
+        .gap(8.0)
+        .radius(8.0)
+        .hover(palette.card_subtle_bg)
         .center_y()
-        .child(pulse_dot)
+        .child(el().size(7.0, 7.0).radius(3.5).fill(status_color))
         .child(info)
         .child(render_agent_actions(agent, idx, palette, en))
 }
@@ -553,13 +541,7 @@ fn render_agents_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
             .grow(1.0)
             .gap(6.0)
             .center()
-            .child(
-                el().size(32.0, 32.0)
-                    .radius(16.0)
-                    .fill(palette.accent_ai.alpha(0.18))
-                    .center()
-                    .child(icon(&MacIcon::TERMINAL, 15.0).color(palette.accent_ai)),
-            )
+            .child(icon(&MacIcon::TERMINAL, 19.0).color(palette.accent_ai))
             .child(
                 text(if en {
                     "No local AI Coding Agents detected"
@@ -580,9 +562,12 @@ fn render_agents_tab(s: &NanoIslandState, palette: &IslandPalette, en: bool) -> 
             );
     }
 
-    let mut list = col().key("island-ai-agents-list").w_full().grow(1.0).gap(5.0);
+    let mut list = col().key("island-ai-agents-list").w_full().grow(1.0).gap(4.0);
     for (idx, agent) in agents.iter().take(MAX_VISIBLE_AGENTS).enumerate() {
-        list = list.child(render_agent_card(agent, idx, palette, en));
+        if idx > 0 {
+            list = list.child(render_divider(palette));
+        }
+        list = list.child(render_agent_row(agent, idx, palette, en));
     }
     list
 }
