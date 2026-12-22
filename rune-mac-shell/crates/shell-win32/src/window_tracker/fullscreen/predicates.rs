@@ -7,6 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::super::enumerate::is_shell_desktop_or_taskbar_class;
+use super::screenshot_overlay::is_screenshot_overlay_window;
 
 /// Pure rectangle helper returning `true` when `win_rc` `(left, top, right, bottom)` covers
 /// the entire monitor rectangle `mon_rc` `(left, top, right, bottom)`.
@@ -215,7 +216,10 @@ pub fn is_fullscreen_window_candidate(
     if (style & WS_CAPTION.0) != 0 {
         return false;
     }
-    if is_screenshot_or_overlay_exe(exe_name) || is_wallpaper_engine_or_lively_exe(exe_name) {
+    if is_screenshot_or_overlay_exe(exe_name)
+        || is_wallpaper_engine_or_lively_exe(exe_name)
+        || is_screenshot_overlay_window(class_name, exe_name, style, ex_style)
+    {
         return false;
     }
     rect_covers_monitor_with_tolerance(window_rect, monitor_rect, 1)
