@@ -287,3 +287,137 @@ fn detect_active_screenshot_overlay_handles_tools_and_exclusions() {
     assert!(neg.covered_monitors.is_empty());
 }
 
+#[test]
+fn weixin_qt5_screenshot_without_toolwindow_is_detected() {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_TOPMOST, WS_THICKFRAME};
+
+    // Captured from Weixin 4.2.1.56. Its Qt5 selection mask is TOPMOST without TOOLWINDOW.
+    let monitor = (0, 0, 1920, 1080);
+    let capture = ScreenshotOverlayProbe {
+        hwnd: 10,
+        is_visible: true,
+        is_iconic: false,
+        is_own_process: false,
+        cloaked: 0,
+        class_name: "Qt51514QWindowIcon",
+        exe_name: "Weixin.exe",
+        style: 0x9600_0000,
+        ex_style: WS_EX_TOPMOST.0,
+        window_rect: monitor,
+        is_behind_desktop_or_wallpaper: false,
+    };
+    let monitors = [(0x100, monitor)];
+    for exe_name in ["Weixin.exe", "WeChat.exe", "weixin.EXE"] {
+        let probe = ScreenshotOverlayProbe { exe_name, ..capture.clone() };
+        let state = detect_active_screenshot_overlay(&[probe], &monitors, &[]);
+        assert!(state.active, "Qt5 capture from {exe_name} must yield shell overlays");
+        assert_eq!(state.primary_hwnd, 10);
+        assert!(state.is_topmost);
+        assert_eq!(state.covered_monitors, vec![0x100]);
+    }
+
+    // Keep ordinary/captioned/resizable windows and other Qt applications out of capture mode.
+    for probe in [
+        ScreenshotOverlayProbe { style: capture.style | WS_CAPTION.0, ..capture.clone() },
+        ScreenshotOverlayProbe { style: capture.style | WS_THICKFRAME.0, ..capture.clone() },
+        ScreenshotOverlayProbe { style: 0x1600_0000, ..capture.clone() },
+        ScreenshotOverlayProbe { ex_style: 0, ..capture.clone() },
+        ScreenshotOverlayProbe { ex_style: WS_EX_TOPMOST.0 | WS_EX_TRANSPARENT.0, ..capture.clone() },
+        ScreenshotOverlayProbe { cloaked: 1, ..capture.clone() },
+        ScreenshotOverlayProbe { is_iconic: true, ..capture.clone() },
+        ScreenshotOverlayProbe { exe_name: "vlc.exe", ..capture.clone() },
+        ScreenshotOverlayProbe { exe_name: "QQ.exe", ..capture.clone() },
+        ScreenshotOverlayProbe { class_name: "WeChatVideoWnd", ..capture.clone() },
+        ScreenshotOverlayProbe { class_name: "QtQWindowIcon", ..capture.clone() },
+        ScreenshotOverlayProbe { window_rect: (100, 100, 900, 700), ..capture },
+    ] {
+        assert!(
+            !detect_active_screenshot_overlay(std::slice::from_ref(&probe), &monitors, &[]).active,
+            "ordinary window must not be treated as a capture mask: {probe:?}",
+        );
+    }
+}
+
+#[test]
+fn weixin_qt5_screenshot_preserves_underlying_monitor_modes() {
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
+
+    // Cover both a primary display and a negative-coordinate secondary display.
+    for monitor in [(0, 0, 1920, 1080), (-1920, 0, 0, 1080)] {
+        let work = (monitor.0, monitor.1 + 35, monitor.2, monitor.3);
+        let capture = MonitorWindowProbe {
+            hwnd: 10,
+            monitor_id: 0x100,
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_foreground: true,
+            is_own_process: false,
+            cloaked: 0,
+            class_name: "Qt51514QWindowIcon",
+            exe_name: "Weixin.exe",
+            style: 0x9600_0000,
+            ex_style: WS_EX_TOPMOST.0,
+            raw_window_rect: Some(monitor),
+            frame_rect: monitor,
+            monitor_rect: monitor,
+            work_rect: work,
+            is_behind_desktop_or_wallpaper: false,
+        };
+        let maximized = MonitorWindowProbe {
+            hwnd: 20,
+            is_foreground: false,
+            is_zoomed: true,
+            // The same Qt5 class is used by Weixin's ordinary maximized main window.
+            style: 0x16CF_0000,
+            ex_style: WS_EX_APPWINDOW.0,
+            raw_window_rect: Some(work),
+            frame_rect: work,
+            ..capture.clone()
+        };
+        let other_monitor = (monitor.2, monitor.1, monitor.2 + 1920, monitor.3);
+        let fullscreen = MonitorWindowProbe {
+            hwnd: 30,
+            monitor_id: 0x200,
+            is_foreground: false,
+            class_name: "WeChatVideoWnd",
+            raw_window_rect: Some(other_monitor),
+            frame_rect: other_monitor,
+            monitor_rect: other_monitor,
+            work_rect: other_monitor,
+            // Genuine fullscreen windows from the same process must remain eligible.
+            ..capture.clone()
+        };
+        for d3d_active in [false, true] {
+            let modes = classify_monitor_window_modes(
+                &[capture.clone(), maximized.clone(), fullscreen.clone()],
+                d3d_active,
+                None,
+                &[],
+            );
+            assert_eq!(modes[&0x100], MonitorWindowMode::Win11MaximizedOrBottomSnap);
+            assert_eq!(modes[&0x200], MonitorWindowMode::BorderlessFullscreen);
+            let same_monitor_fullscreen = MonitorWindowProbe {
+                monitor_id: capture.monitor_id,
+                raw_window_rect: Some(monitor),
+                frame_rect: monitor,
+                monitor_rect: monitor,
+                work_rect: work,
+                ..fullscreen.clone()
+            };
+            let modes = classify_monitor_window_modes(
+                &[capture.clone(), same_monitor_fullscreen], d3d_active, None, &[],
+            );
+            assert_eq!(modes[&0x100], MonitorWindowMode::BorderlessFullscreen);
+        }
+        assert!(!is_fullscreen_window_candidate(
+            capture.class_name,
+            capture.exe_name,
+            capture.style,
+            capture.ex_style,
+            monitor,
+            monitor,
+        ));
+    }
+}
+

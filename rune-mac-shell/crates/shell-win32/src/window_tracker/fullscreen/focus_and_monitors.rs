@@ -28,6 +28,7 @@ use super::predicates::{
     is_bottom_aero_snap_rect, is_fullscreen_window_candidate, is_screenshot_or_overlay_exe,
     is_true_fullscreen_window_on_monitor, is_wallpaper_engine_or_lively_exe,
 };
+use super::screenshot_overlay::is_screenshot_overlay_window;
 
 /// Returns `true` if a Win32 native `#32768` popup context menu is currently visible on screen.
 pub fn is_native_popup_menu_open() -> bool {
@@ -89,7 +90,10 @@ pub fn probe_foreground_window_mode_with_maximized(
         return None;
     }
     let exe_name = read_process_exe_name(pid);
-    if is_screenshot_or_overlay_exe(&exe_name) || is_wallpaper_engine_or_lively_exe(&exe_name) {
+    if is_screenshot_or_overlay_exe(&exe_name)
+        || is_wallpaper_engine_or_lively_exe(&exe_name)
+        || is_screenshot_overlay_window(&class_name, &exe_name, style, ex_style)
+    {
         return None;
     }
 
