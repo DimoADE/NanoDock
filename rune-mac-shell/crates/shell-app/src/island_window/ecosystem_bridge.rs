@@ -32,7 +32,7 @@ use shell_win32::{
 use crate::state::{ShellRuntime, ShotTriggerAction};
 
 use super::live_activity::LiveActivityBus;
-use super::module_hub_media::read_windows_system_proxy_server;
+use super::module_hub_media::{NetworkProbeSnapshot, read_windows_system_proxy_server};
 
 const PROTECTED_EXTRA_EXE_NAMES: &[&str] = &[
     "system",
@@ -312,13 +312,13 @@ pub(crate) fn is_protected_dev_port_pid(pid: u32) -> bool {
 }
 
 /// Samples a fresh [`SysPerfSnapshot`] directly from `shell-sysmon` (`SysmonSampler`) plus
-/// lightweight network/TUN summary and cached TCP RTT from `ShellRuntime`.
+/// lightweight network/TUN summary and cached RTT/GeoIP telemetry from `ShellRuntime`.
 pub(crate) fn sample_sys_perf_snapshot(
     sampler: &mut SysmonSampler,
     active_subtab: u8,
     include_details: bool,
     runtime: Option<&ShellRuntime>,
-    cached_latency_ms: Option<u32>,
+    network_probe: &NetworkProbeSnapshot,
 ) -> SysPerfSnapshot {
     let snap: SystemSnapshot = if include_details {
         sampler.sample_l1(SampleOptions {
@@ -373,7 +373,7 @@ pub(crate) fn sample_sys_perf_snapshot(
     ports.dedup_by(|a, b| a.port == b.port && a.pid == b.pid && a.protocol == b.protocol);
     ports.truncate(12);
 
-    let proxy = build_network_proxy_summary(&snap, runtime, cached_latency_ms);
+    let proxy = build_network_proxy_summary(&snap, runtime, network_probe);
     let mem_used_gb = snap.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let mem_total_gb = snap.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let vram_text = if snap.gpu.dedicated_total_bytes > 0 {
@@ -403,35 +403,106 @@ pub(crate) fn sample_sys_perf_snapshot(
     }
 }
 
-fn build_network_proxy_summary(
+fn is_tunnel_proxy_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "tun", "clash", "mihomo", "sing-box", "wireguard", "tailscale", "vpn", "wintun",
+        "openvpn", "nordlynx", "warp",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_virtual_or_tunnel_adapter_name(name: &str) -> bool {
+    if is_tunnel_proxy_adapter_name(name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    [
+        "vethernet", "hyper-v", "wsl", "vmware", "virtualbox", "vbox", "docker", "loopback",
+        "teredo", "isatap", "bluetooth", "zerotier", "hamachi", "tap",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn find_active_physical_adapter_name(snap: &SystemSnapshot) -> Option<String> {
+    let mut best: Option<(&shell_sysmon::NetworkAdapterSummary, u8)> = None;
+    for adapter in &snap.network.adapters {
+        if (!adapter.is_up && !adapter.is_connected)
+            || adapter.name.trim().is_empty()
+            || is_virtual_or_tunnel_adapter_name(&adapter.name)
+        {
+            continue;
+        }
+        let has_routable_ip = !adapter.ipv4.trim().is_empty()
+            && !adapter.ipv4.starts_with("127.")
+            && !adapter.ipv4.starts_with("169.254.");
+        let score = u8::from(adapter.is_connected) * 4
+            + u8::from(has_routable_ip) * 2
+            + u8::from(adapter.rx_bytes_per_sec > 0 || adapter.tx_bytes_per_sec > 0);
+        if best.is_none_or(|(_, prev)| score > prev) {
+            best = Some((adapter, score));
+        }
+    }
+    best.map(|(a, _)| a.name.trim().to_owned())
+}
+
+fn resolve_physical_network_name(
     snap: &SystemSnapshot,
     runtime: Option<&ShellRuntime>,
-    cached_latency_ms: Option<u32>,
+) -> String {
+    if let Some(rt) = runtime
+        && let Ok(net) = rt.last_network_status.read()
+    {
+        if net.wifi_connected {
+            return net
+                .ssid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Wi-Fi".to_owned());
+        }
+        if net.is_ethernet {
+            return "以太网".to_owned();
+        }
+        if net.connected {
+            return find_active_physical_adapter_name(snap).unwrap_or_else(|| "已连接".to_owned());
+        }
+        return "离线".to_owned();
+    }
+    find_active_physical_adapter_name(snap).unwrap_or_default()
+}
+
+pub(crate) fn build_network_proxy_summary(
+    snap: &SystemSnapshot,
+    runtime: Option<&ShellRuntime>,
+    probe: &NetworkProbeSnapshot,
 ) -> NetworkProxySummary {
     let is_offline = runtime
         .and_then(|rt| rt.last_network_status.read().ok().map(|n| !n.connected))
         .unwrap_or(false);
-    let latency_ms = if is_offline { None } else { cached_latency_ms };
-
-    let tun_adapter = snap.network.adapters.iter().find(|a| {
-        if !a.is_up && !a.is_connected {
-            return false;
-        }
-        let lower = a.name.to_ascii_lowercase();
-        lower.contains("tun")
-            || lower.contains("clash")
-            || lower.contains("mihomo")
-            || lower.contains("sing-box")
-            || lower.contains("wireguard")
-            || lower.contains("tailscale")
-            || lower.contains("vpn")
-    });
-    if let Some(tun) = tun_adapter {
+    let network_name = resolve_physical_network_name(snap, runtime);
+    let (latency_ms, public_ip, ip_location) = if is_offline {
+        (None, String::new(), String::new())
+    } else {
+        (probe.latency_ms, probe.public_ip.clone(), probe.ip_location.clone())
+    };
+    if let Some(tun) = snap
+        .network
+        .adapters
+        .iter()
+        .find(|a| (a.is_up || a.is_connected) && is_tunnel_proxy_adapter_name(&a.name))
+    {
         return NetworkProxySummary {
             tun_active: true,
             proxy_label: tun.name.clone(),
             exit_region: "TUN".to_owned(),
             latency_ms,
+            network_name,
+            public_ip,
+            ip_location,
         };
     }
     if !is_offline
@@ -442,30 +513,19 @@ fn build_network_proxy_summary(
             proxy_label: proxy_srv,
             exit_region: "系统代理".to_owned(),
             latency_ms,
-        };
-    }
-    if let Some(rt) = runtime
-        && let Ok(net) = rt.last_network_status.read()
-    {
-        let label = if net.wifi_connected {
-            net.ssid.clone().unwrap_or_else(|| "Wi-Fi".to_owned())
-        } else if net.is_ethernet {
-            "以太网".to_owned()
-        } else if net.connected {
-            "已连接".to_owned()
-        } else {
-            "离线".to_owned()
-        };
-        return NetworkProxySummary {
-            tun_active: false,
-            proxy_label: label,
-            exit_region: if net.connected { "直连".to_owned() } else { "--".to_owned() },
-            latency_ms,
+            network_name,
+            public_ip,
+            ip_location,
         };
     }
     NetworkProxySummary {
+        tun_active: false,
+        proxy_label: if is_offline { "离线" } else { "直连" }.to_owned(),
+        exit_region: if is_offline { "--" } else { "直连" }.to_owned(),
         latency_ms,
-        ..NetworkProxySummary::default()
+        network_name,
+        public_ip,
+        ip_location,
     }
 }
 

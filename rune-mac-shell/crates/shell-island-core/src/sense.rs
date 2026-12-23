@@ -104,6 +104,15 @@ pub struct NetworkProxySummary {
     pub proxy_label: String,
     pub exit_region: String,
     pub latency_ms: Option<u32>,
+    /// Active physical/OS network name (e.g. Wi-Fi SSID or Ethernet).
+    #[serde(default)]
+    pub network_name: String,
+    /// Detected public exit IP address (e.g. `203.0.113.42`).
+    #[serde(default)]
+    pub public_ip: String,
+    /// Detected geo-location of the exit IP (e.g. `香港 · HK`, `Tokyo, JP`).
+    #[serde(default)]
+    pub ip_location: String,
 }
 
 /// Live system telemetry snapshot bridged directly from `shell-sysmon` (zero duplicate polling).

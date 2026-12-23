@@ -1158,36 +1158,109 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
         assert!(rt.find(&key).is_some(), "missing sidebar island {key}");
     }
 
-    // Root overview renders 14-island ordering & toggles (no fake 36 catalog cards).
+    // Root overview renders 14-island ordering & MacSwitch toggles (no fake 36 catalog cards).
     rt.update(|g, _| g.select_island());
     rt.frame(0.016);
     assert!(rt.find("gallery-island-overview-pane").is_some());
+    assert!(rt.find("island-overview-list-form").is_some());
     assert!(rt.find("island-overview-row-media").is_some());
     assert!(rt.find("island-card-ai.dimo").is_none());
+    click(&mut rt, "island-overview-toggle-calendar");
+    assert!(!rt.state.island_studio.settings.enable_calendar);
+    click(&mut rt, "island-overview-toggle-calendar");
+    assert!(rt.state.island_studio.settings.enable_calendar);
 
-    // Media island config: font size, offset (-0.5s / reset / +0.5s), single-line lyrics.
+    // Media island config: MacSegmentedControl font size, offset (-0.5s / reset / +0.5s), MacSwitch lyrics.
     rt.update(|g, _| g.select_island_category(Some(IslandCatalogCategory::Media)));
     rt.frame(0.016);
     assert!(rt.find("gallery-island-config-pane-media").is_some());
     assert!(rt.find("island-full-card-view-media").is_some());
-    click(&mut rt, "island-media-font-size-2"); // Large 14
+    let media_pane = rect_of(&rt, "gallery-island-config-pane-media");
+    for i in 0..7 {
+        let chip_r = rect_of(&rt, &format!("island-media-source-{i}"));
+        assert!(
+            chip_r[0] + chip_r[2] <= media_pane[0] + media_pane[2] + 1.0,
+            "media source chip {i} overflows left pane: chip={chip_r:?} pane={media_pane:?}"
+        );
+    }
+    click(&mut rt, "island-media-source-2"); // NetEase
+    assert_eq!(rt.state.island_studio.settings.media_source_mode, 2);
+    rt.update(|_, tx| tx.scroll_into_view("island-media-font-size-segment-2"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    click(&mut rt, "island-media-font-size-segment-2"); // 14
     assert_eq!(rt.state.island_studio.settings.media_lyric_font_size, 14);
+    rt.update(|_, tx| tx.scroll_into_view("island-media-offset-plus"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
     click(&mut rt, "island-media-offset-plus");
     assert_eq!(rt.state.island_studio.settings.media_lyric_offset_ms, 500);
     click(&mut rt, "island-media-offset-reset");
     assert_eq!(rt.state.island_studio.settings.media_lyric_offset_ms, 0);
+    rt.update(|_, tx| tx.scroll_into_view("island-media-island-lyrics"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
     click(&mut rt, "island-media-island-lyrics");
     assert!(rt.state.island_studio.settings.resident_lyric_takeover);
 
-    // Mail island config: Outlook OAuth2 tip, quick OTP toggle instant projection, Upsert/Sync/Delete.
+    // Health island config: header MacSwitch + 4 MacSegmentedControl rows.
+    rt.update(|g, _| g.select_island_category(Some(IslandCatalogCategory::Health)));
+    rt.frame(0.016);
+    click(&mut rt, "island-config-enable-health");
+    assert!(!rt.state.island_studio.settings.enable_health);
+    click(&mut rt, "island-config-enable-health");
+    assert!(rt.state.island_studio.settings.enable_health);
+    click(&mut rt, "island-health-goal-segment-2"); // 2.5L -> 2500 ml
+    assert_eq!(rt.state.island_studio.settings.health_water_goal_ml, 2500);
+    click(&mut rt, "island-health-cup-segment-2"); // 350 ml
+    assert_eq!(rt.state.island_studio.settings.health_water_cup_ml, 350);
+    click(&mut rt, "island-health-sedentary-segment-2"); // 60m
+    assert_eq!(rt.state.island_studio.settings.health_sedentary_mins, 60);
+    click(&mut rt, "island-health-eyecare-segment-1"); // 30m
+    assert_eq!(rt.state.island_studio.settings.health_eye_care_mins, 30);
+
+    // Messages & Devices config: MacSwitch + MacSegmentedControl dispatch Update.
+    rt.update(|g, _| g.select_island_category(Some(IslandCatalogCategory::Messages)));
+    rt.frame(0.016);
+    click(&mut rt, "island-im-show-preview");
+    assert!(rt.state.island_studio.settings.im_show_preview);
+    click(&mut rt, "island-im-wechat");
+    assert!(!rt.state.island_studio.settings.im_enable_wechat);
+    rt.update(|g, _| g.select_island_category(Some(IslandCatalogCategory::Devices)));
+    rt.frame(0.016);
+    click(&mut rt, "island-devices-threshold-segment-3"); // 30%
+    assert_eq!(rt.state.island_studio.settings.wireless_low_battery_threshold, 30);
+
+    // Mail island config: Outlook OAuth2 tip, zero-overflow preset grid, MacSecureField reveal,
+    // quick OTP toggle instant projection, Upsert/Sync/Delete.
     rt.update(|g, _| g.select_island_category(Some(IslandCatalogCategory::Mail)));
     rt.frame(0.016);
     assert!(rt.find("gallery-island-config-pane-mail").is_some());
     assert!(rt.find("island-mail-otp-card").is_some());
+    let mail_pane = rect_of(&rt, "gallery-island-config-pane-mail");
+    for i in 0..8 {
+        rt.update(|_, tx| tx.scroll_into_view(format!("island-mail-provider-{i}")));
+        rt.frame(0.016);
+        let chip_r = rect_of(&rt, &format!("island-mail-provider-{i}"));
+        assert!(
+            chip_r[0] + chip_r[2] <= mail_pane[0] + mail_pane[2] + 1.0,
+            "mail provider chip {i} overflows left pane: chip={chip_r:?} pane={mail_pane:?}"
+        );
+    }
     click(&mut rt, "island-mail-provider-4"); // Outlook preset
     assert_eq!(rt.state.island_studio.mail_draft.provider, MailProviderKind::Outlook);
     assert_eq!(rt.state.island_studio.mail_draft.imap_host.text, "outlook.office365.com");
     assert!(rt.find("island-mail-outlook-oauth-tip").is_some());
+    rt.update(|_, tx| tx.scroll_into_view("island-mail-input-password"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    click(&mut rt, "reveal");
+    assert!(rt.state.island_studio.mail_draft.password_revealed);
+    assert!(rt.state.island_studio.mail_draft.password.is_revealed());
     rt.update(|g, _| {
         g.island_studio.mail_draft.email = rune::TextEdit::new("alice@outlook.com");
         g.island_studio.mail_draft.password = rune::TextEdit::new("app-code-1234");
@@ -1198,6 +1271,7 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
         rt.frame(0.05);
     }
     click(&mut rt, "island-mail-submit-btn");
+    assert!(!rt.state.island_studio.mail_draft.password_revealed);
     rt.update(|_, tx| tx.scroll_into_view("island-mail-otp-enabled"));
     for _ in 0..4 {
         rt.frame(0.05);
@@ -1208,6 +1282,12 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
         rt.find("island-mail-otp-card").is_none(),
         "turning off mail_otp_enabled must immediately hide the preview OTP side card"
     );
+    rt.update(|_, tx| tx.scroll_into_view("island-mail-otp-hide-segment-2"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    click(&mut rt, "island-mail-otp-hide-segment-2"); // 5m -> 300s
+    assert_eq!(rt.state.island_studio.settings.mail_otp_auto_hide_secs, 300);
     rt.update(|_, tx| tx.scroll_into_view("island-mail-acct-sync-0"));
     for _ in 0..4 {
         rt.frame(0.05);
@@ -1229,6 +1309,11 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
     click(&mut rt, "island-open-appearance-link");
 
     let captured = actions.lock().unwrap();
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.media_source_mode == 2 && s.media_lyric_font_size == 14)));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.health_water_goal_ml == 2500 && s.health_water_cup_ml == 350 && s.health_sedentary_mins == 60 && s.health_eye_care_mins == 30)));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.im_show_preview && !s.im_enable_wechat)));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.wireless_low_battery_threshold == 30)));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if !s.mail_otp_enabled && s.mail_otp_auto_hide_secs == 300)));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertMailAccount { config, .. } if config.email == "alice@outlook.com")));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::SyncMailNow)));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::DeleteMailAccount(id) if id == "mail:demo@qq.com")));
@@ -1236,14 +1321,28 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertAiAccount { api_key, .. } if api_key == "sk-test-key")));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::OpenIslandSettings)));
 
-    // Render all 14 islands cleanly across Light, Dark, and Reduce Transparency.
+    // Render overview and representative config panels cleanly across Light, Dark, and Reduce Transparency.
     for (dark, reduced) in [(false, false), (true, false), (true, true)] {
-        let mut g = Gallery { locale: UiLocale::ZhCn, dark, reduced, ..Default::default() };
-        g.select_island_category(Some(IslandCatalogCategory::Messages));
-        let mut prt = Runtime::new(g, gallery_window::view, gallery_window::SIZE, Env::new(dark, 1.0));
-        prt.frame(0.0);
-        assert!(prt.find("gallery-island-config-pane-messages").is_some());
-        assert!(prt.find("island-right-live-capsule").is_some());
+        for target in [
+            None,
+            Some(IslandCatalogCategory::Media),
+            Some(IslandCatalogCategory::Mail),
+            Some(IslandCatalogCategory::Health),
+            Some(IslandCatalogCategory::Messages),
+            Some(IslandCatalogCategory::AiQuota),
+        ] {
+            let mut g = Gallery { locale: UiLocale::ZhCn, dark, reduced, ..Default::default() };
+            g.select_island_category(target);
+            let mut prt = Runtime::new(g, gallery_window::view, gallery_window::SIZE, Env::new(dark, 1.0));
+            prt.frame(0.0);
+            if let Some(cat) = target {
+                assert!(prt.find(&format!("gallery-island-config-pane-{}", cat.key_slug())).is_some());
+            } else {
+                assert!(prt.find("gallery-island-overview-pane").is_some());
+                assert!(prt.find("island-overview-list-form").is_some());
+            }
+            assert!(prt.find("island-right-live-capsule").is_some());
+        }
     }
 }
 

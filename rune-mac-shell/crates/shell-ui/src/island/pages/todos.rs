@@ -1,4 +1,4 @@
-//! NanoIsland v3 Page 3: Dedicated Repeating Todos Island (Daozai 2-column layout + real TextEdit).
+//! NanoIsland v3 Page 3: Dedicated Repeating Todos Island (Top-Bottom layout + real TextEdit).
 //!
 //! Pure declarative Rune UI aligned with `shell-island-core::daily` todo snapshots and actions.
 
@@ -32,21 +32,51 @@ fn repeat_badge_label(rule: TodoRepeatRule, locale: UiLocale) -> Option<&'static
 fn render_sort_pills(sort_mode: u8, locale: UiLocale, palette: &IslandPalette) -> El {
     let orig = sort_mode == 0;
     let tab = |key: &'static str, lbl: &'static str, a11y: &'static str, active: bool, mode: u8| {
-        el().key(key).role("tab").label(a11y).grow(1.0).py(2.5).radius(5.5)
-            .fill(if active { palette.chip_active_bg } else { Color::TRANSPARENT })
-            .hover(palette.pill_button_bg).center().hit()
+        el().key(key)
+            .role("tab")
+            .label(a11y)
+            .px(6.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(if active {
+                palette.chip_active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(palette.pill_button_bg)
+            .center()
+            .hit()
             .on_press(press_daily(DailyAction::SetTodoSortMode(mode)))
             .child(
                 text(lbl)
                     .font(TextStyle::new(10.0, if active { 640.0 } else { 500.0 }))
-                    .color(if active { palette.text_primary } else { palette.text_muted }),
+                    .color(if active {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    }),
             )
     };
     row()
         .key("island-todos-sort-pills")
-        .w_full().padding(1.5).gap(2.0).radius(7.0).fill(palette.card_subtle_bg)
-        .child(tab("island-todos-sort-orig", loc4(locale, "原始", "原始", "原始", "Manual"), loc4(locale, "原始排序", "原始排序", "原始排序", "Manual Order"), orig, 0))
-        .child(tab("island-todos-sort-remind", loc4(locale, "提醒", "提醒", "提醒", "Time"), loc4(locale, "按提醒排序", "按提醒排序", "按提醒排序", "By Reminder"), !orig, 1))
+        .padding(1.5)
+        .gap(2.0)
+        .radius(6.5)
+        .fill(palette.card_subtle_bg)
+        .child(tab(
+            "island-todos-sort-orig",
+            loc4(locale, "原始", "原始", "原始", "Manual"),
+            loc4(locale, "原始排序", "原始排序", "原始排序", "Manual Order"),
+            orig,
+            0,
+        ))
+        .child(tab(
+            "island-todos-sort-remind",
+            loc4(locale, "提醒", "提醒", "提醒", "Time"),
+            loc4(locale, "按提醒排序", "按提醒排序", "按提醒排序", "By Reminder"),
+            !orig,
+            1,
+        ))
 }
 
 fn render_focus_dnd_toggle(active: bool, locale: UiLocale, palette: &IslandPalette) -> El {
@@ -58,49 +88,111 @@ fn render_focus_dnd_toggle(active: bool, locale: UiLocale, palette: &IslandPalet
         } else {
             loc4(locale, "开启专注勿扰", "開啟專注勿擾", "開啟專注勿擾", "Enable Focus DND")
         })
-        .w_full().px(7.0).py(4.0).gap(4.0).radius(7.0)
-        .fill(if active { palette.accent_daily.alpha(0.20) } else { palette.card_subtle_bg })
-        .hover(palette.pill_button_bg).center().hit()
+        .h(21.0)
+        .px(6.5)
+        .gap(3.5)
+        .radius(6.5)
+        .fill(if active {
+            palette.accent_daily.alpha(0.20)
+        } else {
+            palette.card_subtle_bg
+        })
+        .hover(palette.pill_button_bg)
+        .center_y()
+        .hit()
         .on_press(press_daily(DailyAction::ToggleFocusDnd))
-        .child(icon(&MacIcon::MOON, 11.0).color(if active { palette.accent_daily } else { palette.text_muted }))
         .child(
-            text(loc4(locale, "专注勿扰", "專注勿擾", "專注勿擾", "Focus DND"))
+            icon(&MacIcon::MOON, 10.5).color(if active {
+                palette.accent_daily
+            } else {
+                palette.text_muted
+            }),
+        )
+        .child(
+            text(loc4(locale, "专注勿扰", "專注勿擾", "專注勿擾", "DND"))
                 .font(TextStyle::new(10.0, if active { 640.0 } else { 520.0 }))
-                .color(if active { palette.accent_daily } else { palette.text_secondary }),
+                .color(if active {
+                    palette.accent_daily
+                } else {
+                    palette.text_secondary
+                }),
         )
 }
 
-fn render_left_summary_pane(s: &NanoIslandState, palette: &IslandPalette) -> El {
+fn render_progress_bar(ratio: f32, palette: &IslandPalette) -> El {
+    let mut track = row()
+        .key("island-todos-progress-track")
+        .w(60.0)
+        .h(4.0)
+        .radius(2.0)
+        .clip_rounded(2.0)
+        .fill(palette.progress_track);
+    if ratio >= 0.999 {
+        track = track.child(
+            el().grow(1.0)
+                .h(4.0)
+                .radius(2.0)
+                .fill(palette.accent_im)
+                .motion(Spring::NONE),
+        );
+    } else if ratio > 0.005 {
+        track = track
+            .child(
+                el().grow(ratio)
+                    .h(4.0)
+                    .radius(2.0)
+                    .fill(palette.accent_im)
+                    .motion(Spring::NONE),
+            )
+            .child(el().grow(1.0 - ratio).h(4.0));
+    }
+    track
+}
+
+fn render_top_summary_bar(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let snap = &s.hub.daily;
     let locale = s.locale;
     let total = snap.todos.len();
     let done = snap.todos.iter().filter(|t| t.completed).count();
-    let ratio = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let ratio = if total > 0 {
+        (done as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
-    let mut progress_track = row()
-        .key("island-todos-progress-track")
-        .w_full().h(4.5).radius(2.25).clip_rounded(2.25).fill(palette.progress_track);
-    if ratio >= 0.999 {
-        progress_track = progress_track.child(el().grow(1.0).h(4.5).radius(2.25).fill(palette.accent_im).motion(Spring::NONE));
-    } else if ratio > 0.005 {
-        progress_track = progress_track
-            .child(el().grow(ratio).h(4.5).radius(2.25).fill(palette.accent_im).motion(Spring::NONE))
-            .child(el().grow(1.0 - ratio).h(4.5));
-    }
-
-    col()
-        .key("island-todos-left-summary")
-        .w(118.0).h_full().py(4.0).gap(7.0)
-        .child(text(loc4(locale, "今日完成", "今日完成", "今日完成", "Completed")).font(TextStyle::new(10.5, 540.0)).color(palette.text_muted))
+    row()
+        .key("island-todos-summary-bar")
+        .w_full()
+        .gap(6.0)
+        .center_y()
         .child(
-            row().gap(2.0).items_end()
-                .child(text(done.to_string()).font(TextStyle::new(22.0, 740.0).tabular_nums()).color(palette.text_primary))
-                .child(text(format!("/{total}")).font(TextStyle::new(13.0, 560.0).tabular_nums()).color(palette.text_muted)),
+            text(loc4(locale, "今日完成", "今日完成", "今日完成", "Done"))
+                .font(TextStyle::new(10.5, 540.0))
+                .color(palette.text_muted),
         )
-        .child(progress_track)
+        .child(
+            row()
+                .gap(1.0)
+                .center_y()
+                .child(
+                    text(done.to_string())
+                        .font(TextStyle::new(12.0, 720.0).tabular_nums())
+                        .color(palette.text_primary),
+                )
+                .child(
+                    text(format!("/{total}"))
+                        .font(TextStyle::new(10.5, 560.0).tabular_nums())
+                        .color(palette.text_muted),
+                ),
+        )
+        .child(render_progress_bar(ratio, palette))
         .child(spacer())
         .child(render_sort_pills(snap.todo_sort_mode, locale, palette))
-        .child(render_focus_dnd_toggle(snap.health.focus_dnd_active, locale, palette))
+        .child(render_focus_dnd_toggle(
+            snap.health.focus_dnd_active,
+            locale,
+            palette,
+        ))
 }
 
 fn render_todo_input_bar(s: &NanoIslandState, palette: &IslandPalette) -> El {
@@ -161,9 +253,17 @@ fn render_todo_row(
     palette: &IslandPalette,
 ) -> El {
     let toggle_label = if todo.completed {
-        format!("{} {}", loc4(locale, "取消完成", "取消完成", "取消完成", "Uncheck"), todo.title)
+        format!(
+            "{} {}",
+            loc4(locale, "取消完成", "取消完成", "取消完成", "Uncheck"),
+            todo.title
+        )
     } else {
-        format!("{} {}", loc4(locale, "完成待办", "完成待辦", "完成待辦", "Complete"), todo.title)
+        format!(
+            "{} {}",
+            loc4(locale, "完成待办", "完成待辦", "完成待辦", "Complete"),
+            todo.title
+        )
     };
     let checkbox = el()
         .key(format!("island-todo-check-{idx}"))
@@ -244,7 +344,7 @@ fn render_todo_row(
     )
 }
 
-/// Renders the dedicated NanoIsland v3 Repeating Todos page.
+/// Renders the dedicated NanoIsland v3 Repeating Todos page in a clean top-bottom layout.
 pub fn render_todos_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let snap = &s.hub.daily;
     let locale = s.locale;
@@ -290,24 +390,14 @@ pub fn render_todos_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             .child(list)
     };
 
-    let right_pane = col()
-        .key("island-todos-right-pane")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .gap(6.0)
-        .child(render_todo_input_bar(s, palette))
-        .child(list_el);
-
-    row()
+    col()
         .key("island-page-todos")
         .w_full()
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(10.0)
-        .child(render_left_summary_pane(s, palette))
-        .child(el().w(0.75).h_full().fill(palette.divider))
-        .child(right_pane)
+        .gap(6.0)
+        .child(render_top_summary_bar(s, palette))
+        .child(render_todo_input_bar(s, palette))
+        .child(list_el)
 }

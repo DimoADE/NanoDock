@@ -6,7 +6,7 @@
 //! and zero hardcoded springs.
 
 use rune::{Color, El, Icon, Pixels, Spring, SurfaceFit, TextStyle, el, icon, text};
-use shell_island_core::ImAppKind;
+use shell_island_core::{AiAgentKind, AiProviderKind, ImAppKind};
 
 use crate::colors::{fallback_monogram, fallback_tile_gradient, island_rgb_color};
 
@@ -108,6 +108,184 @@ pub static NOTIF_SYSTEM_BELL_ICON: Icon = Icon {
     body: r#"<path d="M18 15.2V10a6 6 0 1 0-12 0v5.2l-1.5 1.9a.7.7 0 0 0 .54 1.15h13.92a.7.7 0 0 0 .54-1.15L18 15.2Z" fill="currentColor" opacity="0.22"/><path d="M18 15.2V10a6 6 0 1 0-12 0v5.2l-1.5 1.9a.7.7 0 0 0 .54 1.15h13.92a.7.7 0 0 0 .54-1.15L18 15.2Z" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"/><path d="M9.8 18.8a2.3 2.3 0 0 0 4.4 0" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>"#,
 };
 
+/// Anthropic / Claude iconic 12-ray starburst emblem.
+pub static AI_CLAUDE_ICON: Icon = Icon {
+    name: "brand-ai-claude",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="2.1" fill="currentColor"/><path d="M12.00 9.40L12.00 3.00M13.30 9.75L15.40 6.11M14.25 10.70L19.79 7.50M14.60 12.00L18.80 12.00M14.25 13.30L19.79 16.50M13.30 14.25L15.40 17.89M12.00 14.60L12.00 21.00M10.70 14.25L8.60 17.89M9.75 13.30L4.21 16.50M9.40 12.00L5.20 12.00M9.75 10.70L4.21 7.50M10.70 9.75L8.60 6.11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+};
+
+/// OpenAI / Codex iconic 6-petal interwoven spiral knot emblem.
+pub static AI_CODEX_ICON: Icon = Icon {
+    name: "brand-ai-codex",
+    view: 24.0,
+    body: r#"<path d="M9.88 13.22L9.88 6.86A3.60 3.60 0 1 1 17.07 7.11M9.88 10.78L15.39 7.59A3.60 3.60 0 1 1 18.77 13.95M12.00 9.55L17.51 12.73A3.60 3.60 0 1 1 13.70 18.83M14.12 10.78L14.12 17.14A3.60 3.60 0 1 1 6.93 16.89M14.12 13.22L8.61 16.41A3.60 3.60 0 1 1 5.23 10.05M12.00 14.45L6.49 11.27A3.60 3.60 0 1 1 10.30 5.17" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Antigravity ascending levitation A-peak with orbital arc emblem.
+pub static AI_ANTIGRAVITY_ICON: Icon = Icon {
+    name: "brand-ai-antigravity",
+    view: 24.0,
+    body: r#"<path d="M12 3.2L19.4 18.8L15.7 18.8L12 10.6L8.3 18.8L4.6 18.8L12 3.2Z" fill="currentColor"/><path d="M4.2 15.6C7.6 12.6 16.4 12.6 19.8 15.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="0.72"/><circle cx="12" cy="17.2" r="1.5" fill="currentColor" opacity="0.9"/>"#,
+};
+
+/// Google Gemini iconic four-point concave sparkle star emblem.
+pub static AI_GEMINI_ICON: Icon = Icon {
+    name: "brand-ai-gemini",
+    view: 24.0,
+    body: r#"<path d="M12 2.4C12.5 7.9 16.1 11.5 21.6 12C16.1 12.5 12.5 16.1 12 21.6C11.5 16.1 7.9 12.5 2.4 12C7.9 11.5 11.5 7.9 12 2.4Z" fill="currentColor"/>"#,
+};
+
+/// DeepSeek deep-sea whale silhouette emblem.
+pub static AI_DEEPSEEK_ICON: Icon = Icon {
+    name: "brand-ai-deepseek",
+    view: 24.0,
+    body: r#"<path fill-rule="evenodd" d="M14.2 6.0c-3.9 0-6.8 2.4-7.4 5.7-.9-.3-2.2-.8-3.0-2.0-.4 1.6-.1 3.3.9 4.5-1.0.5-1.5 1.2-1.7 1.9 1.3.4 2.8.1 3.9-.6 1.4 1.6 3.7 2.5 6.4 2.5 4.4 0 7.7-2.5 7.7-6.0 0-3.5-2.8-6.0-6.8-6.0Zm2.5 5.1a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1Z" fill="currentColor"/><path d="M13.6 14.8c1.7.5 3.6.3 4.8-.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.55"/>"#,
+};
+
+/// Moonshot / Kimi geometric K with crescent star emblem.
+pub static AI_KIMI_ICON: Icon = Icon {
+    name: "brand-ai-kimi",
+    view: 24.0,
+    body: r#"<path d="M6.4 5.2v13.6M15.6 6.2L8.4 12.2l7.6 6.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.4 4.2a2.6 2.6 0 1 0 2.4 3.6 2.1 2.1 0 0 1-2.4-3.6Z" fill="currentColor"/>"#,
+};
+
+/// Grok slashed singularity ring emblem.
+pub static AI_GROK_ICON: Icon = Icon {
+    name: "brand-ai-grok",
+    view: 24.0,
+    body: r#"<path d="M16.9 7.1A7.0 7.0 0 1 0 18.8 13.4" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round"/><path d="M5.4 18.8L19.0 5.0" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12.0" cy="12.0" r="1.9" fill="currentColor" opacity="0.72"/>"#,
+};
+
+/// Zhipu GLM hexagonal matrix emblem.
+pub static AI_GLM_ICON: Icon = Icon {
+    name: "brand-ai-glm",
+    view: 24.0,
+    body: r#"<path d="M12.00 3.40L19.45 7.70L19.45 16.30L12.00 20.60L4.55 16.30L4.55 7.70Z" fill="currentColor" opacity="0.18"/><path d="M12.00 3.40L19.45 7.70L19.45 16.30L12.00 20.60L4.55 16.30L4.55 7.70Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.4 9.0h7.2l-7.2 6.0h7.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Kiro friendly ghost silhouette emblem.
+pub static AI_KIRO_ICON: Icon = Icon {
+    name: "brand-ai-kiro",
+    view: 24.0,
+    body: r#"<path fill-rule="evenodd" d="M12 3.6c-4.1 0-7.0 3.0-7.0 7.1v8.2c0 .6.7.9 1.2.6l2.1-1.6 1.9 1.5c.5.4 1.2.4 1.6 0l1.9-1.5 2.1 1.6c.5.3 1.2 0 1.2-.6v-8.2c0-4.1-2.9-7.1-7.0-7.1Zm-2.4 7.7a1.15 1.15 0 1 1 0-2.3 1.15 1.15 0 0 1 0 2.3Zm4.8 0a1.15 1.15 0 1 1 0-2.3 1.15 1.15 0 0 1 0 2.3Z" fill="currentColor"/>"#,
+};
+
+/// Doubao rounded bean chat emblem.
+pub static AI_DOUBAO_ICON: Icon = Icon {
+    name: "brand-ai-doubao",
+    view: 24.0,
+    body: r#"<path fill-rule="evenodd" d="M12 3.8c-4.7 0-8.4 3.4-8.4 7.7 0 2.3 1.0 4.3 2.7 5.7l-.9 2.7 3.0-1.3c1.1.4 2.3.6 3.6.6 4.7 0 8.4-3.4 8.4-7.7S16.7 3.8 12 3.8Zm-2.7 8.2a1.15 1.15 0 1 1 0-2.3 1.15 1.15 0 0 1 0 2.3Zm5.4 0a1.15 1.15 0 1 1 0-2.3 1.15 1.15 0 0 1 0 2.3Zm-5.1 2.2q2.4 1.7 4.8 0l-.5.9q-1.9 1.3-3.8 0l-.5-.9Z" fill="currentColor"/>"#,
+};
+
+/// MiniMax tri-peak acoustic wave emblem.
+pub static AI_MINIMAX_ICON: Icon = Icon {
+    name: "brand-ai-minimax",
+    view: 24.0,
+    body: r#"<path d="M4.6 15.2V9.8M8.3 17.8V6.2M12.0 15.6V8.4M15.7 17.8V6.2M19.4 15.2V9.8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
+};
+
+/// OpenCode Go terminal prompt `>_` emblem.
+pub static AI_OPENCODE_ICON: Icon = Icon {
+    name: "brand-ai-opencode",
+    view: 24.0,
+    body: r#"<rect x="3.4" y="4.8" width="17.2" height="14.4" rx="3.0" fill="currentColor" opacity="0.16"/><rect x="3.4" y="4.8" width="17.2" height="14.4" rx="3.0" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M7.6 9.4l3.2 2.6-3.2 2.6M12.6 14.6h3.8" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// WorkBuddy interlocked collaboration diamonds emblem.
+pub static AI_WORKBUDDY_ICON: Icon = Icon {
+    name: "brand-ai-workbuddy",
+    view: 24.0,
+    body: r#"<path d="M9.4 6.0L15.4 12.0L9.4 18.0L3.4 12.0Z" fill="currentColor" opacity="0.72"/><path d="M14.6 6.0L20.6 12.0L14.6 18.0L8.6 12.0Z" fill="currentColor" opacity="0.94"/>"#,
+};
+
+/// Relay Custom routing nodes emblem.
+pub static AI_RELAY_ICON: Icon = Icon {
+    name: "brand-ai-relay",
+    view: 24.0,
+    body: r#"<path d="M7.6 12.0h4.2l4.4-4.6M11.8 12.0l4.4 4.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><circle cx="5.8" cy="12.0" r="2.2" fill="currentColor"/><circle cx="17.6" cy="6.6" r="2.1" fill="currentColor"/><circle cx="17.6" cy="17.4" r="2.1" fill="currentColor"/>"#,
+};
+
+/// Cursor isometric 3D cube with directional cursor facet emblem.
+pub static AI_CURSOR_ICON: Icon = Icon {
+    name: "brand-ai-cursor",
+    view: 24.0,
+    body: r#"<path d="M12.0 3.0L19.8 7.5v9.0L12.0 21.0L4.2 16.5v-9.0L12.0 3.0Z" fill="currentColor" opacity="0.22"/><path d="M12.0 3.0L19.8 7.5v9.0L12.0 21.0L4.2 16.5v-9.0L12.0 3.0Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12.0 3.4L19.4 7.7L12.0 12.0L4.6 7.7Z" fill="currentColor" opacity="0.52"/><path d="M12.0 12.0L19.4 7.7L12.0 20.4Z" fill="currentColor"/>"#,
+};
+
+/// Windsurf triple flowing wind-wave sails emblem.
+pub static AI_WINDSURF_ICON: Icon = Icon {
+    name: "brand-ai-windsurf",
+    view: 24.0,
+    body: r#"<path d="M4.2 8.8c2.6-2.4 5.2-2.4 7.8 0s5.2 2.4 7.8 0M4.2 12.8c2.6-2.4 5.2-2.4 7.8 0s5.2 2.4 7.8 0M4.2 16.8c2.6-2.4 5.2-2.4 7.8 0s5.2 2.4 7.8 0" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round"/>"#,
+};
+
+/// Returns `(svg_icon, top_rgb, bot_rgb)` for any supported [`AiProviderKind`].
+#[inline]
+pub fn ai_provider_brand_icon(provider: AiProviderKind) -> (&'static Icon, [u8; 3], [u8; 3]) {
+    match provider {
+        AiProviderKind::Claude => (&AI_CLAUDE_ICON, [224, 126, 92], [198, 96, 62]),
+        AiProviderKind::Codex => (&AI_CODEX_ICON, [26, 184, 144], [12, 138, 106]),
+        AiProviderKind::Antigravity => (&AI_ANTIGRAVITY_ICON, [118, 122, 255], [76, 78, 224]),
+        AiProviderKind::Gemini => (&AI_GEMINI_ICON, [82, 148, 255], [126, 88, 246]),
+        AiProviderKind::DeepSeek => (&AI_DEEPSEEK_ICON, [88, 82, 242], [58, 52, 206]),
+        AiProviderKind::Kimi => (&AI_KIMI_ICON, [68, 144, 255], [38, 102, 232]),
+        AiProviderKind::GrokBot => (&AI_GROK_ICON, [168, 88, 248], [118, 50, 214]),
+        AiProviderKind::GlmCodingPlan => (&AI_GLM_ICON, [24, 174, 244], [8, 122, 212]),
+        AiProviderKind::Kiro => (&AI_KIRO_ICON, [148, 102, 255], [104, 60, 224]),
+        AiProviderKind::Doubao => (&AI_DOUBAO_ICON, [250, 82, 114], [216, 44, 82]),
+        AiProviderKind::MiniMaxCodingPlan => (&AI_MINIMAX_ICON, [242, 84, 162], [204, 46, 126]),
+        AiProviderKind::OpenCodeGo => (&AI_OPENCODE_ICON, [248, 168, 28], [214, 124, 8]),
+        AiProviderKind::WorkBuddy => (&AI_WORKBUDDY_ICON, [42, 204, 112], [18, 160, 80]),
+        AiProviderKind::RelayCustom => (&AI_RELAY_ICON, [28, 196, 180], [12, 148, 138]),
+    }
+}
+
+/// Returns `(svg_icon, top_rgb, bot_rgb)` for a monitored local [`AiAgentKind`].
+#[inline]
+pub fn ai_agent_brand_icon(kind: AiAgentKind) -> (&'static Icon, [u8; 3], [u8; 3]) {
+    match kind {
+        AiAgentKind::ClaudeCode => ai_provider_brand_icon(AiProviderKind::Claude),
+        AiAgentKind::CodexCli => ai_provider_brand_icon(AiProviderKind::Codex),
+        AiAgentKind::Antigravity => ai_provider_brand_icon(AiProviderKind::Antigravity),
+        AiAgentKind::Cursor => (&AI_CURSOR_ICON, [64, 74, 96], [30, 36, 52]),
+        AiAgentKind::Windsurf => (&AI_WINDSURF_ICON, [22, 204, 176], [10, 146, 144]),
+    }
+}
+
+fn render_brand_squircle_badge(
+    svg: &'static Icon,
+    top: [u8; 3],
+    bot: [u8; 3],
+    size_dip: f32,
+    radius_dip: f32,
+) -> El {
+    el().size(size_dip, size_dip)
+        .center()
+        .radius(radius_dip)
+        .continuous_corners()
+        .gradient(island_rgb_color(top, 1.0), island_rgb_color(bot, 1.0))
+        .border(0.75, Color::WHITE.alpha(0.18))
+        .motion(Spring::NONE)
+        .child(
+            icon(svg, size_dip * 0.64)
+                .color(Color::WHITE.alpha(0.97))
+                .motion(Spring::NONE),
+        )
+}
+
+/// Renders a crisp vector squircle brand icon for an [`AiProviderKind`].
+pub fn render_ai_provider_icon(provider: AiProviderKind, size_dip: f32, radius_dip: f32) -> El {
+    let (svg, top, bot) = ai_provider_brand_icon(provider);
+    render_brand_squircle_badge(svg, top, bot, size_dip, radius_dip)
+}
+
+/// Renders a crisp vector squircle brand icon for a local [`AiAgentKind`].
+pub fn render_ai_agent_icon(kind: AiAgentKind, size_dip: f32, radius_dip: f32) -> El {
+    let (svg, top, bot) = ai_agent_brand_icon(kind);
+    render_brand_squircle_badge(svg, top, bot, size_dip, radius_dip)
+}
+
 /// Returns `(svg_icon, top_rgb, bot_rgb)` for a supported IM application's squircle badge.
 #[inline]
 pub fn im_brand_icon(app: ImAppKind) -> (&'static Icon, [u8; 3], [u8; 3]) {
@@ -138,18 +316,7 @@ pub fn render_im_app_icon(
             .motion(Spring::NONE);
     }
     let (svg, top, bot) = im_brand_icon(app);
-    el().size(size_dip, size_dip)
-        .center()
-        .radius(radius_dip)
-        .continuous_corners()
-        .gradient(island_rgb_color(top, 1.0), island_rgb_color(bot, 1.0))
-        .border(0.75, Color::WHITE.alpha(0.18))
-        .motion(Spring::NONE)
-        .child(
-            icon(svg, size_dip * 0.64)
-                .color(Color::WHITE.alpha(0.97))
-                .motion(Spring::NONE),
-        )
+    render_brand_squircle_badge(svg, top, bot, size_dip, radius_dip)
 }
 
 #[inline]
@@ -408,6 +575,56 @@ mod tests {
         assert!(
             classify_notification_semantic_icon("com.acme.studio", "Acme Studio", "Export ready")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn all_ai_providers_and_agents_have_distinct_brand_icons() {
+        use std::collections::HashSet;
+
+        let providers = [
+            AiProviderKind::Codex,
+            AiProviderKind::Claude,
+            AiProviderKind::Kimi,
+            AiProviderKind::GrokBot,
+            AiProviderKind::Gemini,
+            AiProviderKind::GlmCodingPlan,
+            AiProviderKind::WorkBuddy,
+            AiProviderKind::DeepSeek,
+            AiProviderKind::Kiro,
+            AiProviderKind::Doubao,
+            AiProviderKind::OpenCodeGo,
+            AiProviderKind::MiniMaxCodingPlan,
+            AiProviderKind::Antigravity,
+            AiProviderKind::RelayCustom,
+        ];
+        let mut names = HashSet::new();
+        for p in providers {
+            let (svg, _, _) = ai_provider_brand_icon(p);
+            assert!(!svg.body.is_empty(), "empty SVG for {p:?}");
+            assert!(names.insert(svg.name), "duplicate AI provider icon {}", svg.name);
+        }
+        assert_eq!(names.len(), 14);
+
+        assert_eq!(
+            ai_agent_brand_icon(AiAgentKind::ClaudeCode).0.name,
+            AI_CLAUDE_ICON.name
+        );
+        assert_eq!(
+            ai_agent_brand_icon(AiAgentKind::CodexCli).0.name,
+            AI_CODEX_ICON.name
+        );
+        assert_eq!(
+            ai_agent_brand_icon(AiAgentKind::Antigravity).0.name,
+            AI_ANTIGRAVITY_ICON.name
+        );
+        assert_eq!(
+            ai_agent_brand_icon(AiAgentKind::Cursor).0.name,
+            AI_CURSOR_ICON.name
+        );
+        assert_eq!(
+            ai_agent_brand_icon(AiAgentKind::Windsurf).0.name,
+            AI_WINDSURF_ICON.name
         );
     }
 }

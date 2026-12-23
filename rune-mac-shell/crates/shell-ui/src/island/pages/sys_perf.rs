@@ -172,7 +172,7 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale)
         )
 }
 
-fn render_liquid_metric_card(spec: MetricCardSpec, palette: &IslandPalette) -> El {
+fn render_metric_cell(spec: MetricCardSpec, palette: &IslandPalette) -> El {
     let pct = clamp_percent(spec.percent);
     let tone = load_tone(pct, spec.accent, palette);
     let pct_text = format!("{:.0}%", pct.round());
@@ -182,12 +182,10 @@ fn render_liquid_metric_card(spec: MetricCardSpec, palette: &IslandPalette) -> E
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(8.0)
-        .py(6.0)
-        .gap(4.0)
-        .radius(10.0)
-        .gradient(tone.alpha(0.06), tone.alpha(0.16))
-        .border(0.75, tone.alpha(0.28))
+        .px(6.0)
+        .py(5.0)
+        .gap(4.5)
+        .center_y()
         .child(
             row()
                 .w_full()
@@ -205,7 +203,7 @@ fn render_liquid_metric_card(spec: MetricCardSpec, palette: &IslandPalette) -> E
                 )
                 .child(
                     text(pct_text)
-                        .font(TextStyle::new(14.5, 720.0).features("'tnum' 1"))
+                        .font(TextStyle::new(15.0, 720.0).features("'tnum' 1"))
                         .color(tone),
                 ),
         )
@@ -232,7 +230,7 @@ fn non_empty_or(raw: &str, fallback: &str) -> String {
 }
 
 fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, locale: UiLocale) -> El {
-    let cpu = render_liquid_metric_card(
+    let cpu = render_metric_cell(
         MetricCardSpec {
             key: "island-perf-cpu",
             glyph: &MacIcon::CPU_CHIP,
@@ -244,7 +242,7 @@ fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, locale: 
         },
         palette,
     );
-    let gpu = render_liquid_metric_card(
+    let gpu = render_metric_cell(
         MetricCardSpec {
             key: "island-perf-gpu",
             glyph: &MacIcon::GPU_CARD,
@@ -258,7 +256,7 @@ fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, locale: 
         },
         palette,
     );
-    let mem = render_liquid_metric_card(
+    let mem = render_metric_cell(
         MetricCardSpec {
             key: "island-perf-mem",
             glyph: &MacIcon::MEMORY_CHIP,
@@ -272,7 +270,7 @@ fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, locale: 
         },
         palette,
     );
-    let disk = render_liquid_metric_card(
+    let disk = render_metric_cell(
         MetricCardSpec {
             key: "island-perf-disk",
             glyph: &MacIcon::INTERNAL_DRIVE,
@@ -287,13 +285,31 @@ fn render_overview_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, locale: 
         palette,
     );
 
+    let sep = palette.divider.alpha(0.42);
     col()
         .key("island-perf-overview")
         .w_full()
         .grow(1.0)
-        .gap(8.0)
-        .child(row().w_full().grow(1.0).gap(8.0).child(cpu).child(gpu))
-        .child(row().w_full().grow(1.0).gap(8.0).child(mem).child(disk))
+        .gap(2.0)
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .gap(4.0)
+                .child(cpu)
+                .child(el().w(0.75).h_full().fill(sep))
+                .child(gpu),
+        )
+        .child(el().w_full().h(0.75).fill(sep))
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .gap(4.0)
+                .child(mem)
+                .child(el().w(0.75).h_full().fill(sep))
+                .child(disk),
+        )
 }
 
 fn render_process_row(proc_entry: &TopProcessEntry, idx: usize, palette: &IslandPalette) -> El {
@@ -457,16 +473,15 @@ fn render_procs_ports_tab(perf: &SysPerfSnapshot, palette: &IslandPalette, local
 pub fn render_sys_perf_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let locale = s.locale;
     let body = match s.hub.perf.active_subtab {
-        1 => render_procs_ports_tab(&s.hub.perf, palette, locale),
+        1 => col()
+            .key("island-perf-scroll-1")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(render_procs_ports_tab(&s.hub.perf, palette, locale)),
         _ => render_overview_tab(&s.hub.perf, palette, locale),
     };
-    let scroll_body = col()
-        .key(format!("island-perf-scroll-{}", s.hub.perf.active_subtab))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(body);
 
     col()
         .key("island-page-sys-perf")
@@ -476,5 +491,5 @@ pub fn render_sys_perf_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
         .min_h(0.0)
         .gap(6.0)
         .child(render_header(s, palette, locale))
-        .child(scroll_body)
+        .child(body)
 }

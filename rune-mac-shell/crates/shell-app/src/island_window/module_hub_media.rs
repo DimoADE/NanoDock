@@ -24,16 +24,39 @@ use super::module_hub::IslandModuleHub;
 const NETWORK_RTT_PROBE_INTERVAL: Duration = Duration::from_secs(20);
 const NETWORK_RTT_FORCE_COOLDOWN: Duration = Duration::from_secs(2);
 const NETWORK_RTT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_200);
+const NETWORK_GEO_PROBE_INTERVAL: Duration = Duration::from_secs(300);
+const NETWORK_GEO_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const NETWORK_GEO_FORCE_COOLDOWN: Duration = Duration::from_secs(5);
+const NETWORK_GEO_HTTP_TIMEOUT: Duration = Duration::from_millis(2_400);
+const NETWORK_GEO_MAX_BODY_BYTES: usize = 32 * 1024;
+const NETWORK_GEO_ENDPOINTS: &[&str] = &[
+    "https://ipwho.is/",
+    "https://api.ip.sb/geoip",
+    "http://ip-api.com/json/?lang=zh-CN",
+];
+
+/// Cached asynchronous network telemetry (TCP connect RTT + public exit IP & geo location).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NetworkProbeSnapshot {
+    pub(crate) latency_ms: Option<u32>,
+    pub(crate) public_ip: String,
+    pub(crate) ip_location: String,
+}
 
 #[derive(Default)]
 struct NetworkRttState {
     latency_ms: Option<u32>,
     last_probe_at: Option<Instant>,
+    public_ip: String,
+    ip_location: String,
+    last_geo_probe_at: Option<Instant>,
 }
 
-/// Non-blocking single-flight TCP connect RTT sampler for the Network & Proxy island.
+/// Non-blocking single-flight TCP connect RTT + public IP/location sampler for the Network &
+/// Proxy island.
 pub(crate) struct NetworkRttProbe {
     in_flight: Arc<AtomicBool>,
+    geo_in_flight: Arc<AtomicBool>,
     state: Arc<Mutex<NetworkRttState>>,
 }
 
@@ -41,23 +64,29 @@ impl Default for NetworkRttProbe {
     fn default() -> Self {
         Self {
             in_flight: Arc::new(AtomicBool::new(false)),
+            geo_in_flight: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(NetworkRttState::default())),
         }
     }
 }
 
 impl NetworkRttProbe {
-    pub(crate) fn cached_latency_ms(&self) -> Option<u32> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .latency_ms
+    pub(crate) fn cached_snapshot(&self) -> NetworkProbeSnapshot {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        NetworkProbeSnapshot {
+            latency_ms: st.latency_ms,
+            public_ip: st.public_ip.clone(),
+            ip_location: st.ip_location.clone(),
+        }
     }
 
     pub(crate) fn clear(&self) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.latency_ms = None;
         st.last_probe_at = None;
+        st.public_ip.clear();
+        st.ip_location.clear();
+        st.last_geo_probe_at = None;
     }
 
     pub(crate) fn maybe_trigger_async(
@@ -65,14 +94,35 @@ impl NetworkRttProbe {
         is_online: bool,
         tun_active: bool,
         force: bool,
-        on_done: impl FnOnce() + Send + 'static,
+        on_done: impl Fn() + Send + Sync + 'static,
     ) {
+        let on_done: Arc<dyn Fn() + Send + Sync> = Arc::new(on_done);
         if !is_online {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let changed =
+                st.latency_ms.is_some() || !st.public_ip.is_empty() || !st.ip_location.is_empty();
             st.latency_ms = None;
-            st.last_probe_at = Some(Instant::now());
+            st.public_ip.clear();
+            st.ip_location.clear();
+            let now = Instant::now();
+            st.last_probe_at = Some(now);
+            st.last_geo_probe_at = Some(now);
+            drop(st);
+            if changed {
+                on_done();
+            }
             return;
         }
+        self.spawn_rtt_probe_if_due(tun_active, force, Arc::clone(&on_done));
+        self.spawn_geo_probe_if_due(tun_active, force, on_done);
+    }
+
+    fn spawn_rtt_probe_if_due(
+        &self,
+        tun_active: bool,
+        force: bool,
+        on_done: Arc<dyn Fn() + Send + Sync>,
+    ) {
         let min_interval = if force {
             NETWORK_RTT_FORCE_COOLDOWN
         } else {
@@ -106,6 +156,55 @@ impl NetworkRttProbe {
             });
         if spawned.is_err() {
             self.in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    fn spawn_geo_probe_if_due(
+        &self,
+        tun_active: bool,
+        force: bool,
+        on_done: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let due = {
+            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let min_interval = if force {
+                NETWORK_GEO_FORCE_COOLDOWN
+            } else if st.public_ip.is_empty() {
+                NETWORK_GEO_RETRY_INTERVAL
+            } else {
+                NETWORK_GEO_PROBE_INTERVAL
+            };
+            st.last_geo_probe_at
+                .is_none_or(|prev| prev.elapsed() >= min_interval)
+        };
+        if !due || self.geo_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let geo_in_flight = Arc::clone(&self.geo_in_flight);
+        let state = Arc::clone(&self.state);
+        let spawned = thread::Builder::new()
+            .name("nanoisland-net-geo".to_owned())
+            .spawn(move || {
+                let probed = probe_public_ip_and_location(tun_active);
+                let updated = {
+                    let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.last_geo_probe_at = Some(Instant::now());
+                    if let Some((ip, loc)) = probed {
+                        let changed = st.public_ip != ip || st.ip_location != loc;
+                        st.public_ip = ip;
+                        st.ip_location = loc;
+                        changed
+                    } else {
+                        false
+                    }
+                };
+                geo_in_flight.store(false, Ordering::Release);
+                if updated {
+                    on_done();
+                }
+            });
+        if spawned.is_err() {
+            self.geo_in_flight.store(false, Ordering::Release);
         }
     }
 }
@@ -179,6 +278,156 @@ fn probe_tcp_rtt_ms(tun_active: bool) -> Option<u32> {
             drop(stream);
             let ms = started.elapsed().as_millis().clamp(1, 9_999) as u32;
             return Some(ms);
+        }
+    }
+    None
+}
+
+/// Extracts an HTTP CONNECT proxy URL (`http://host:port`) from a Windows `ProxyServer` string
+/// (returns `None` for SOCKS-only entries since `ureq` builds without `socks-proxy`).
+pub(crate) fn parse_http_proxy_url(raw: &str) -> Option<String> {
+    let mut fallback_http = None;
+    for part in raw.split(';') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        match entry.split_once('=') {
+            Some((scheme, addr)) if scheme.eq_ignore_ascii_case("https") => {
+                if let Some(url) = normalize_http_proxy_addr(addr) {
+                    return Some(url);
+                }
+            }
+            Some((scheme, addr)) if scheme.eq_ignore_ascii_case("http") => {
+                if fallback_http.is_none() {
+                    fallback_http = normalize_http_proxy_addr(addr);
+                }
+            }
+            Some(_) => continue,
+            None => {
+                if let Some(url) = normalize_http_proxy_addr(entry) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+    fallback_http
+}
+
+fn normalize_http_proxy_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        return None;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+/// Parses public IP and human-readable location (`country · city`) from keyless GeoIP JSON
+/// responses (`ipwho.is`, `api.ip.sb/geoip`, `ip-api.com`).
+pub(crate) fn parse_geo_ip_json(raw: &str) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if value.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+        return None;
+    }
+    if value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.eq_ignore_ascii_case("success"))
+    {
+        return None;
+    }
+    let ip_str = value
+        .get("ip")
+        .or_else(|| value.get("query"))
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if ip_str.parse::<IpAddr>().is_err() {
+        return None;
+    }
+    let country = value
+        .get("country")
+        .or_else(|| value.get("country_name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let city = value
+        .get("city")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let region = value
+        .get("regionName")
+        .or_else(|| value.get("region"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sub = city.or(region);
+    let location = match (country, sub) {
+        (Some(c), Some(s)) if !c.eq_ignore_ascii_case(s) => format!("{c} · {s}"),
+        (Some(c), _) => c.to_owned(),
+        (None, Some(s)) => s.to_owned(),
+        (None, None) => String::new(),
+    };
+    Some((ip_str.to_owned(), location))
+}
+
+fn build_geo_probe_agent(tun_active: bool) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let proxy = if tun_active {
+        None
+    } else {
+        read_windows_system_proxy_server()
+            .and_then(|raw| parse_http_proxy_url(&raw))
+            .and_then(|url| ureq::Proxy::new(&url).ok())
+            .or_else(ureq::Proxy::try_from_env)
+    };
+    let mut builder = ureq::config::Config::builder()
+        .tls_config(tls)
+        .timeout_global(Some(NETWORK_GEO_HTTP_TIMEOUT))
+        .max_redirects(2);
+    if let Some(p) = proxy {
+        builder = builder.proxy(Some(p));
+    }
+    builder.build().into()
+}
+
+fn probe_public_ip_and_location(tun_active: bool) -> Option<(String, String)> {
+    let agent = build_geo_probe_agent(tun_active);
+    for &url in NETWORK_GEO_ENDPOINTS {
+        let Ok(resp) = agent
+            .get(url)
+            .header("User-Agent", concat!("NanoDock/", env!("CARGO_PKG_VERSION")))
+            .header("Accept", "application/json")
+            .call()
+        else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if resp
+            .into_body()
+            .into_reader()
+            .take(NETWORK_GEO_MAX_BODY_BYTES as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        if let Some(parsed) = parse_geo_ip_json(text) {
+            return Some(parsed);
         }
     }
     None
@@ -493,5 +742,71 @@ impl IslandModuleHub {
             self.push_live_media_to_runtime();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_geo_ip_json_supports_all_fallback_providers_and_rejects_errors() {
+        let ipwho = r#"{"ip":"203.0.113.10","success":true,"country":"Japan","city":"Tokyo"}"#;
+        assert_eq!(
+            parse_geo_ip_json(ipwho),
+            Some(("203.0.113.10".to_owned(), "Japan · Tokyo".to_owned()))
+        );
+
+        let ipsb = r#"{"ip":"198.51.100.8","country":"Hong Kong","city":"Hong Kong"}"#;
+        assert_eq!(
+            parse_geo_ip_json(ipsb),
+            Some(("198.51.100.8".to_owned(), "Hong Kong".to_owned()))
+        );
+
+        let ipapi = r#"{"status":"success","country":"日本","regionName":"东京都","city":"东京","query":"192.0.2.5"}"#;
+        assert_eq!(
+            parse_geo_ip_json(ipapi),
+            Some(("192.0.2.5".to_owned(), "日本 · 东京".to_owned()))
+        );
+
+        assert!(parse_geo_ip_json(r#"{"success":false,"ip":"1.1.1.1"}"#).is_none());
+        assert!(parse_geo_ip_json(r#"{"status":"fail","query":"1.1.1.1"}"#).is_none());
+        assert!(parse_geo_ip_json(r#"{"ip":"not-an-ip","country":"JP"}"#).is_none());
+        assert!(parse_geo_ip_json("<html>502 Bad Gateway</html>").is_none());
+    }
+
+    #[test]
+    fn parse_http_proxy_url_extracts_windows_registry_proxy_formats() {
+        assert_eq!(
+            parse_http_proxy_url("127.0.0.1:7890"),
+            Some("http://127.0.0.1:7890".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_url("http=127.0.0.1:7890;https=127.0.0.1:7891;ftp=127.0.0.1:7892"),
+            Some("http://127.0.0.1:7891".to_owned())
+        );
+        assert_eq!(
+            parse_http_proxy_url("http://127.0.0.1:10809"),
+            Some("http://127.0.0.1:10809".to_owned())
+        );
+        assert_eq!(parse_http_proxy_url("socks=127.0.0.1:1080"), None);
+    }
+
+    #[test]
+    fn network_probe_offline_clears_cached_snapshot() {
+        let probe = NetworkRttProbe::default();
+        {
+            let mut st = probe.state.lock().unwrap();
+            st.latency_ms = Some(42);
+            st.public_ip = "203.0.113.5".into();
+            st.ip_location = "日本 · 东京".into();
+        }
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cb = Arc::clone(&called);
+        probe.maybe_trigger_async(false, false, false, move || {
+            called_cb.store(true, Ordering::SeqCst);
+        });
+        assert!(called.load(Ordering::SeqCst));
+        assert_eq!(probe.cached_snapshot(), NetworkProbeSnapshot::default());
     }
 }

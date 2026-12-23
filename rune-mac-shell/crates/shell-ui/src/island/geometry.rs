@@ -6,12 +6,12 @@ use shell_island_core::IslandAlertKind;
 use super::model::{
     ISLAND_COMPACT_H_DIP, ISLAND_COMPACT_MIN_W_DIP, ISLAND_EDGE_STRIP_LONG_DIP,
     ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP, ISLAND_EXPANDED_W_DIP,
-    ISLAND_MAIN_CANVAS_PAD_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA,
-    ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
-    ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
-    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF,
-    ISLAND_PAGE_SHELF_CLIP, ISLAND_PAGE_TODOS, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
-    IslandAlign, IslandDockMode, IslandMediaActivity, IslandPhase, NanoIslandV2Config,
+    ISLAND_MAIN_CANVAS_PAD_DIP, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR,
+    ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL,
+    ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, ISLAND_VERTICAL_H_DIP,
+    ISLAND_VERTICAL_W_DIP, IslandAlign, IslandDockMode, IslandMediaActivity, IslandPhase,
+    NanoIslandV2Config,
 };
 use super::overlays::should_render_compact_banner;
 use super::state::NanoIslandState;
@@ -42,9 +42,16 @@ impl NanoIslandState {
         }
     }
 
-    /// Replaces the v2 configuration and updates the elastic compact-width spring target.
+    /// Replaces the v2 configuration, reconciles `active_tab_widget_id` against still-enabled
+    /// pages, and updates the elastic compact-width spring target.
     pub fn set_v2_config(&mut self, v2: NanoIslandV2Config) {
         self.v2 = v2;
+        if let Some(active) = &self.active_tab_widget_id {
+            let pages = self.available_page_ids();
+            if !pages.iter().any(|id| id == active) {
+                self.active_tab_widget_id = pages.into_iter().next();
+            }
+        }
         self.sync_compact_width_target(self.reduce_motion);
     }
 
@@ -62,9 +69,9 @@ impl NanoIslandState {
 
     /// Returns the ordered carousel page IDs currently active on NanoIsland (strictly filtering
     /// out redundant `"desk_hub"`, normalizing legacy `v2.page_order` keys via
-    /// `shell_island_core::expand_legacy_page_order`, and respecting all 14 independent module
-    /// switches, `enabled_catalog_cards`, and mounted plugin cards).
-    /// Always returns at least one page (`ISLAND_PAGE_MEDIA`).
+    /// `shell_island_core::expand_legacy_page_order`, and using the 14 independent module switches
+    /// as the single source of truth for built-in islands plus mounted plugin cards).
+    /// Always returns at least one page (`ISLAND_PAGE_MEDIA`) as a last-resort fallback.
     pub fn available_page_ids(&self) -> Vec<String> {
         let mut pages = Vec::with_capacity(14 + self.mounted_cards.len());
         let order = shell_island_core::expand_legacy_page_order(&self.v2.page_order);
@@ -75,55 +82,26 @@ impl NanoIslandState {
                 continue;
             }
             let enabled = match id.as_str() {
-                ISLAND_PAGE_MEDIA => {
-                    (self.config.show_media_lyrics || self.media.is_some())
-                        && self.catalog_allows_page(ISLAND_PAGE_MEDIA)
-                }
-                ISLAND_PAGE_CALENDAR => {
-                    self.v2.enable_calendar && self.catalog_allows_page(ISLAND_PAGE_CALENDAR)
-                }
-                ISLAND_PAGE_TODOS => {
-                    self.v2.enable_todos && self.catalog_allows_page(ISLAND_PAGE_TODOS)
-                }
-                ISLAND_PAGE_HEALTH => {
-                    self.v2.enable_health && self.catalog_allows_page(ISLAND_PAGE_HEALTH)
-                }
-                ISLAND_PAGE_SHELF => {
-                    self.v2.enable_shelf && self.catalog_allows_page(ISLAND_PAGE_SHELF)
-                }
-                ISLAND_PAGE_CLIPBOARD => {
-                    self.v2.enable_clipboard && self.catalog_allows_page(ISLAND_PAGE_CLIPBOARD)
-                }
-                ISLAND_PAGE_MAIL => {
-                    self.v2.enable_mail && self.catalog_allows_page(ISLAND_PAGE_MAIL)
-                }
-                ISLAND_PAGE_AI_QUOTA => {
-                    self.v2.enable_ai_quota && self.catalog_allows_page(ISLAND_PAGE_AI_QUOTA)
-                }
-                ISLAND_PAGE_AI_AGENTS => {
-                    self.v2.enable_ai_agents && self.catalog_allows_page(ISLAND_PAGE_AI_AGENTS)
-                }
-                ISLAND_PAGE_PERFORMANCE => {
-                    self.v2.enable_performance
-                        && self.catalog_allows_page(ISLAND_PAGE_PERFORMANCE)
-                }
-                ISLAND_PAGE_DEVICES => {
-                    self.v2.enable_devices && self.catalog_allows_page(ISLAND_PAGE_DEVICES)
-                }
+                ISLAND_PAGE_MEDIA => self.config.show_media_lyrics,
+                ISLAND_PAGE_CALENDAR => self.v2.enable_calendar,
+                ISLAND_PAGE_TODOS => self.v2.enable_todos,
+                ISLAND_PAGE_HEALTH => self.v2.enable_health,
+                ISLAND_PAGE_SHELF => self.v2.enable_shelf,
+                ISLAND_PAGE_CLIPBOARD => self.v2.enable_clipboard,
+                ISLAND_PAGE_MAIL => self.v2.enable_mail,
+                ISLAND_PAGE_AI_QUOTA => self.v2.enable_ai_quota,
+                ISLAND_PAGE_AI_AGENTS => self.v2.enable_ai_agents,
+                ISLAND_PAGE_PERFORMANCE => self.v2.enable_performance,
+                ISLAND_PAGE_DEVICES => self.v2.enable_devices,
                 ISLAND_PAGE_NETWORK => {
-                    let net_on = if has_v2 {
+                    if has_v2 {
                         self.v2.enable_network
                     } else {
                         self.config.show_network_speed
-                    };
-                    net_on && self.catalog_allows_page(ISLAND_PAGE_NETWORK)
+                    }
                 }
-                ISLAND_PAGE_MESSAGES => {
-                    self.v2.enable_messages && self.catalog_allows_page(ISLAND_PAGE_MESSAGES)
-                }
-                ISLAND_PAGE_PRIVACY => {
-                    self.v2.enable_privacy && self.catalog_allows_page(ISLAND_PAGE_PRIVACY)
-                }
+                ISLAND_PAGE_MESSAGES => self.v2.enable_messages,
+                ISLAND_PAGE_PRIVACY => self.v2.enable_privacy,
                 other => {
                     self.mounted_cards.iter().any(|c| c.widget_id == other)
                         && self.catalog_allows_plugin(other)
@@ -147,97 +125,6 @@ impl NanoIslandState {
             pages.push(ISLAND_PAGE_MEDIA.to_owned());
         }
         pages
-    }
-
-    pub(super) fn catalog_allows_page(&self, page_id: &str) -> bool {
-        if self.enabled_catalog_cards.is_empty() {
-            return true;
-        }
-        let ids: &[&str] = match page_id {
-            ISLAND_PAGE_MEDIA => &["basic.music", ISLAND_PAGE_MEDIA],
-            ISLAND_PAGE_CALENDAR => &[
-                "basic.calendar",
-                "sched.calendar",
-                "sched.feishu",
-                "sched.dingtalk",
-                "sched.wecom",
-                ISLAND_PAGE_CALENDAR,
-                ISLAND_PAGE_DAILY,
-            ],
-            ISLAND_PAGE_TODOS => &[
-                "basic.pomodoro",
-                "basic.alarm",
-                "sched.todos",
-                ISLAND_PAGE_TODOS,
-                ISLAND_PAGE_DAILY,
-            ],
-            ISLAND_PAGE_HEALTH => &["daily.health", ISLAND_PAGE_HEALTH, ISLAND_PAGE_DAILY],
-            ISLAND_PAGE_SHELF => &["util.shelf", ISLAND_PAGE_SHELF, ISLAND_PAGE_SHELF_CLIP],
-            ISLAND_PAGE_CLIPBOARD => &[
-                "util.clipboard",
-                ISLAND_PAGE_CLIPBOARD,
-                ISLAND_PAGE_SHELF_CLIP,
-            ],
-            ISLAND_PAGE_MAIL => &[
-                "mail.gmail",
-                "mail.qq",
-                "mail.netease",
-                "mail.outlook",
-                "mail.otp",
-                ISLAND_PAGE_MAIL,
-            ],
-            ISLAND_PAGE_AI_QUOTA => &[
-                "ai.quota",
-                "ai.tokens",
-                "ai.chatgpt",
-                "ai.claude",
-                "ai.antigravity",
-                "ai.dimo",
-                ISLAND_PAGE_AI_QUOTA,
-                ISLAND_PAGE_AI,
-            ],
-            ISLAND_PAGE_AI_AGENTS => &["ai.agents", ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI],
-            ISLAND_PAGE_PERFORMANCE => &[
-                "util.hardware",
-                "perf.ports",
-                ISLAND_PAGE_PERFORMANCE,
-            ],
-            ISLAND_PAGE_DEVICES => &["ctrl.bluetooth", ISLAND_PAGE_DEVICES],
-            ISLAND_PAGE_NETWORK => &["ctrl.wifi", ISLAND_PAGE_NETWORK],
-            ISLAND_PAGE_MESSAGES => &[
-                "msg.qq",
-                "msg.wechat",
-                "msg.feishu",
-                "msg.wecom",
-                "msg.dingtalk",
-                ISLAND_PAGE_MESSAGES,
-            ],
-            ISLAND_PAGE_PRIVACY => &["devices.privacy", ISLAND_PAGE_PRIVACY],
-            ISLAND_PAGE_SHELF_CLIP => &["util.shelf", "util.clipboard", ISLAND_PAGE_SHELF_CLIP],
-            ISLAND_PAGE_DAILY => &[
-                "basic.pomodoro",
-                "basic.alarm",
-                "basic.calendar",
-                "daily.health",
-                "sched.calendar",
-                "sched.todos",
-                "sched.feishu",
-                "sched.dingtalk",
-                "sched.wecom",
-                ISLAND_PAGE_DAILY,
-            ],
-            ISLAND_PAGE_AI => &[
-                "ai.quota",
-                "ai.tokens",
-                "ai.chatgpt",
-                "ai.claude",
-                "ai.antigravity",
-                "ai.dimo",
-                ISLAND_PAGE_AI,
-            ],
-            _ => return true,
-        };
-        ids.iter().any(|id| self.is_catalog_card_enabled(id))
     }
 
     pub(super) fn catalog_allows_plugin(&self, widget_id: &str) -> bool {

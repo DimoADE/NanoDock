@@ -58,21 +58,25 @@ fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale
         .iter()
         .filter(|d| d.connected)
         .count();
-    let title = format!(
-        "{} ({connected})",
-        loc4(locale, "无线设备", "無線裝置", "無線裝置", "Wireless Devices")
-    );
+    let summary = if matches!(locale, UiLocale::EnUs) {
+        format!("{connected} connected")
+    } else {
+        format!(
+            "{connected} {}",
+            loc4(locale, "台已连接", "台已連線", "台已連線", "connected")
+        )
+    };
     let refresh_lbl = loc4(locale, "刷新", "重新整理", "重新整理", "Refresh");
     row()
         .key("island-devices-header")
         .w_full()
         .gap(5.0)
         .center_y()
-        .child(icon(&MacIcon::HEADPHONES_BT, 12.0).color(palette.accent_hud))
+        .child(icon(&MacIcon::HEADPHONES_BT, 11.5).color(palette.accent_hud))
         .child(
-            text(title)
-                .font(TextStyle::new(11.5, 650.0).features("'tnum' 1"))
-                .color(palette.text_primary),
+            text(summary)
+                .font(TextStyle::new(10.5, 560.0).features("'tnum' 1"))
+                .color(palette.text_secondary),
         )
         .child(spacer())
         .child(
@@ -153,16 +157,36 @@ fn render_device_ring_card(
     if dev.low_battery {
         status_row = status_row.child(text(loc4(locale, "低电", "低電", "低電", "Low")).font(TextStyle::new(9.5, 660.0)).color(palette.accent_danger));
     }
-    col()
+    let mut cell = col()
         .key(format!("island-wireless-card-{idx}"))
-        .grow(1.0).shrink().min_w(0.0).px(7.0).py(6.0).gap(4.0).radius(10.0)
-        .fill(palette.card_subtle_bg)
-        .border(0.75, if dev.low_battery { palette.accent_danger.alpha(0.45) } else { Color::TRANSPARENT })
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .px(6.0)
+        .py(5.0)
+        .gap(4.0)
+        .radius(9.0)
+        .hover(palette.card_subtle_bg)
         .center()
         .child(render_device_card_top(dev, idx, palette, locale))
         .child(ring)
         .child(status_row)
-        .child(text(dev.name.clone()).font(TextStyle::new(10.5, 580.0)).color(if dev.connected { palette.text_primary } else { palette.text_muted }).truncate())
+        .child(
+            text(dev.name.clone())
+                .font(TextStyle::new(10.5, 580.0))
+                .color(if dev.connected {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                })
+                .truncate(),
+        );
+    if dev.low_battery {
+        cell = cell
+            .fill(palette.accent_danger.alpha(0.08))
+            .border(0.75, palette.accent_danger.alpha(0.35));
+    }
+    cell
 }
 
 /// Renders the dedicated NanoIsland v3 Wireless Devices page.
@@ -190,9 +214,12 @@ pub fn render_devices_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             )
     } else {
         let visible: Vec<&WirelessDeviceEntry> = devices.iter().take(MAX_VISIBLE_DEVICES).collect();
-        let mut grid = col().key("island-wireless-list").w_full().gap(6.0);
+        let mut grid = col().key("island-wireless-list").w_full().gap(4.0);
         for (row_idx, chunk) in visible.chunks(CARDS_PER_ROW).enumerate() {
-            let mut line = row().w_full().gap(6.0);
+            if row_idx > 0 {
+                grid = grid.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.42)));
+            }
+            let mut line = row().w_full().gap(4.0);
             for (col_idx, dev) in chunk.iter().enumerate() {
                 let idx = row_idx * CARDS_PER_ROW + col_idx;
                 line = line.child(render_device_ring_card(dev, idx, palette, locale));

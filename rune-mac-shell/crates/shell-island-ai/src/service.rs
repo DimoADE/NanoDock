@@ -738,7 +738,7 @@ impl AiHubService {
                     pin_on_resident_bar: acc.pin_on_resident_bar,
                     primary_remaining_01: None,
                     primary_text: "待刷新".to_owned(),
-                    secondary_text: acc.provider.display_name().to_owned(),
+                    secondary_text: String::new(),
                     reset_countdown_text: String::new(),
                     quota_bars: Vec::new(),
                     healthy: true,

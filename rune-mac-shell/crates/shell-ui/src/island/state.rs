@@ -378,6 +378,12 @@ impl NanoIslandState {
             IslandAction::Daily(DailyAction::SetCalendarViewMode(mode)) => {
                 self.hub.daily.calendar_view_mode = (*mode).min(1);
             }
+            IslandAction::Daily(DailyAction::SelectDate { year, month, day }) => {
+                self.hub.daily.selected_year = *year;
+                self.hub.daily.selected_month = *month;
+                self.hub.daily.selected_day = *day;
+                self.hub.daily.calendar_view_mode = 1;
+            }
             IslandAction::Daily(DailyAction::SetTodoSortMode(mode)) => {
                 self.hub.daily.todo_sort_mode = (*mode).min(1);
             }

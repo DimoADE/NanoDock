@@ -781,21 +781,93 @@ fn v3_todos_calendar_draft_and_mail_otp_split_render_cleanly() {
     assert!(rt.find("island-mail-otp-split").is_some());
     assert!(rt.find("island-mail-otp-card").is_some());
 
-    // Todos real TextEdit input
+    // Todos top-bottom layout + real TextEdit input
     rt.update(|st, _| st.active_tab_widget_id = Some(ISLAND_PAGE_TODOS.into()));
     rt.frame(0.016);
     assert!(rt.find("island-page-todos").is_some());
+    assert!(rt.find("island-todos-summary-bar").is_some());
+    assert!(rt.find("island-todos-left-summary").is_none());
     assert!(rt.find("island-todos-draft-input").is_some());
 
-    // Calendar real TextEdit input
-    rt.update(|st, _| st.active_tab_widget_id = Some(ISLAND_PAGE_CALENDAR.into()));
+    // Calendar month view -> click date -> optimistic switch to agenda view with quick-add input
+    rt.update(|st, _| {
+        st.active_tab_widget_id = Some(ISLAND_PAGE_CALENDAR.into());
+        st.hub.daily.selected_year = 2026;
+        st.hub.daily.selected_month = 12;
+        st.hub.daily.selected_day = 1;
+        st.hub.daily.calendar_view_mode = 0;
+    });
     rt.frame(0.032);
     assert!(rt.find("island-page-calendar").is_some());
+    assert!(rt.find("island-daily-calendar-tab").is_some());
+    assert!(rt.find("island-cal-day-15").is_some());
+    assert!(rt.find("island-cal-draft-input").is_none());
+
+    rt.click("island-cal-day-15");
+    rt.frame(0.048);
+    assert_eq!(rt.state.hub.daily.selected_day, 15);
+    assert_eq!(rt.state.hub.daily.calendar_view_mode, 1);
+    assert!(rt.find("island-daily-agenda-view").is_some());
+    assert!(rt.find("island-cal-agenda-overview").is_some());
     assert!(rt.find("island-cal-draft-input").is_some());
+
+    rt.click("island-cal-back-to-month");
+    rt.frame(0.064);
+    assert_eq!(rt.state.hub.daily.calendar_view_mode, 0);
+    assert!(rt.find("island-daily-calendar-tab").is_some());
 
     // Health progress ring
     rt.update(|st, _| st.active_tab_widget_id = Some(ISLAND_PAGE_HEALTH.into()));
-    rt.frame(0.048);
+    rt.frame(0.080);
     assert!(rt.find("island-page-health").is_some());
     assert!(rt.find("island-health-water-ring").is_some());
+}
+
+#[test]
+fn v3_network_core_info_grid_compact_speed_strip_and_frameless_perf_render_cleanly() {
+    use shell_island_core::NetworkProxySummary;
+
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.hub.perf.down_kbps = 14_848.0;
+    s.hub.perf.up_kbps = 2_355.0;
+    s.hub.perf.proxy = NetworkProxySummary {
+        tun_active: true,
+        proxy_label: "mihomo-tun".into(),
+        exit_region: "TUN".into(),
+        latency_ms: Some(42),
+        network_name: "Studio-5G".into(),
+        public_ip: "203.0.113.42".into(),
+        ip_location: "日本 · 东京".into(),
+    };
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+    s.active_tab_widget_id = Some(ISLAND_PAGE_NETWORK.into());
+
+    let mut rt = rune::Runtime::new(
+        s,
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("island-page-network").is_some());
+    assert!(rt.find("island-network-info-grid").is_some());
+    assert!(rt.find("island-network-cell-net").is_some());
+    assert!(rt.find("island-network-cell-proxy").is_some());
+    assert!(rt.find("island-network-cell-rtt").is_some());
+    assert!(rt.find("island-network-cell-ip").is_some());
+    assert!(rt.find("island-network-speed-strip").is_some());
+    assert!(rt.find("island-network-speed-cards").is_none());
+
+    // Frameless 2x2 sys_perf overview
+    rt.update(|st, _| st.active_tab_widget_id = Some(ISLAND_PAGE_PERFORMANCE.into()));
+    rt.frame(0.016);
+    assert!(rt.find("island-perf-overview").is_some());
+    assert!(rt.find("island-perf-cpu").is_some());
+    assert!(rt.find("island-perf-gpu").is_some());
+    assert!(rt.find("island-perf-mem").is_some());
+    assert!(rt.find("island-perf-disk").is_some());
 }

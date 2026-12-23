@@ -220,8 +220,9 @@ fn cohesive_v3_fourteen_page_split_renders_independent_islands_and_ai_quota_bars
     );
     net_rt.frame(0.0);
     assert!(net_rt.find("island-page-network").is_some());
-    assert!(net_rt.find("island-network-speed-cards").is_some());
-    assert!(net_rt.find("island-network-proxy-footer").is_some());
+    assert!(net_rt.find("island-network-cell-net").is_some());
+    assert!(net_rt.find("island-network-cell-proxy").is_some());
+    assert!(net_rt.find("island-network-speed-strip").is_some());
 
     // Verify dedicated IM Messages and Privacy Guard islands render independently.
     s.hub.devices.im_unreads.push(ImUnreadEntry {

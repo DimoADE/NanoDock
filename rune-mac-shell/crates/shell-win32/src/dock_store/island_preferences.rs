@@ -487,7 +487,10 @@ fn migrate_legacy_page_order(list: &mut Vec<String>) {
     for item in list.drain(..) {
         match item.trim() {
             "" => {}
-            "__daily__" => expanded.extend(["__calendar__", "__todos__", "__health__"].map(str::to_owned)),
+            other if other.eq_ignore_ascii_case("desk_hub") => {}
+            "__daily__" => {
+                expanded.extend(["__calendar__", "__todos__", "__health__"].map(str::to_owned))
+            }
             "__shelf_clip__" => expanded.extend(["__shelf__", "__clipboard__"].map(str::to_owned)),
             "__ai__" => expanded.extend(["__ai_quota__", "__ai_agents__"].map(str::to_owned)),
             "__devices__" => {
@@ -506,6 +509,16 @@ fn migrate_legacy_page_order(list: &mut Vec<String>) {
         }
     }
     *list = expanded;
+}
+
+fn ensure_all_builtin_pages_present(list: &mut Vec<String>, max_len: usize) {
+    let mut seen: HashSet<String> = list.iter().map(|id| id.to_ascii_lowercase()).collect();
+    for &builtin in DEFAULT_ISLAND_PAGE_ORDER {
+        if seen.insert(builtin.to_ascii_lowercase()) {
+            list.push(builtin.to_owned());
+        }
+    }
+    list.truncate(max_len);
 }
 
 fn normalize_order_list(list: &mut Vec<String>, defaults: &[&str], max_len: usize) {
@@ -616,6 +629,7 @@ impl NanoIslandPreferences {
             DEFAULT_ISLAND_PAGE_ORDER,
             MAX_ISLAND_PAGE_ORDER,
         );
+        ensure_all_builtin_pages_present(&mut self.page_order, MAX_ISLAND_PAGE_ORDER);
         normalize_order_list(
             &mut self.resident_order,
             DEFAULT_ISLAND_RESIDENT_ORDER,
@@ -643,12 +657,9 @@ impl NanoIslandPreferences {
             .wireless_low_battery_threshold
             .clamp(MIN_WIRELESS_LOW_BATTERY_THRESHOLD, MAX_WIRELESS_LOW_BATTERY_THRESHOLD);
 
-        let mut seen_catalog = HashSet::new();
-        self.enabled_catalog_cards.retain_mut(|id| {
-            *id = id.trim().to_owned();
-            !id.is_empty() && seen_catalog.insert(id.to_ascii_lowercase())
-        });
-        self.enabled_catalog_cards.truncate(MAX_ISLAND_CATALOG_CARDS);
+        // Deprecated legacy catalog card filter is cleared on normalize so the 14 independent
+        // island switches are the single source of truth without phantom filtering from old configs.
+        self.enabled_catalog_cards.clear();
     }
 
     /// Ensures every detached slot lies inside a visible monitor work area (`[left, top, right, bottom]`).
@@ -842,6 +853,7 @@ mod tests {
             media_source_mode: 99, media_lyric_font_size: 40, media_lyric_offset_ms: -99999,
             health_water_goal_ml: 10, health_water_cup_ml: 9999,
             mail_otp_auto_hide_secs: 45, daily_remind_before_mins: 10, wireless_low_battery_threshold: 1,
+            enabled_catalog_cards: vec!["basic.music".into(), "ai.quota".into()],
             ..NanoIslandPreferences::default()
         };
         prefs.normalize();
@@ -850,7 +862,12 @@ mod tests {
         assert_eq!((prefs.scale_percent, prefs.monitor_policy, prefs.expand_trigger), (100, 1, 1));
         assert_eq!((prefs.mounted_plugins.len(), prefs.detached_plugins.len()), (MAX_ISLAND_MOUNTED_PLUGINS, MAX_ISLAND_DETACHED_PLUGINS));
         assert!(!prefs.mounted_plugins.iter().any(|id| id == "desk_hub"));
-        assert_eq!(prefs.page_order, vec!["__ai_quota__", "__ai_agents__", "__mail__"]);
+        assert_eq!(prefs.page_order.len(), DEFAULT_ISLAND_PAGE_ORDER.len());
+        assert_eq!(&prefs.page_order[..3], &["__ai_quota__", "__ai_agents__", "__mail__"]);
+        for &builtin in DEFAULT_ISLAND_PAGE_ORDER {
+            assert!(prefs.page_order.iter().any(|id| id == builtin), "missing builtin {builtin}");
+        }
+        assert!(prefs.enabled_catalog_cards.is_empty(), "deprecated enabled_catalog_cards must be cleared on normalize");
         assert_eq!(prefs.resident_order, vec!["clock", "focus"]);
         assert_eq!((prefs.media_source_mode, prefs.media_lyric_font_size, prefs.media_lyric_offset_ms), (MAX_MEDIA_SOURCE_MODE, MAX_MEDIA_LYRIC_FONT_SIZE, MIN_MEDIA_LYRIC_OFFSET_MS));
         assert_eq!((prefs.health_water_goal_ml, prefs.health_water_cup_ml), (500, 1000));

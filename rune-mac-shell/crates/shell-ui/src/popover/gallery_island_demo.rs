@@ -319,7 +319,7 @@ fn demo_ai_snapshot(locale: UiLocale) -> AiHubSnapshot {
     }
 }
 
-fn demo_perf_snapshot() -> SysPerfSnapshot {
+fn demo_perf_snapshot(locale: UiLocale) -> SysPerfSnapshot {
     SysPerfSnapshot {
         active_subtab: 0,
         cpu_percent: 22.4,
@@ -346,6 +346,9 @@ fn demo_perf_snapshot() -> SysPerfSnapshot {
             proxy_label: "Clash TUN".into(),
             exit_region: "Tokyo".into(),
             latency_ms: Some(38),
+            network_name: "Office-WiFi-5G".into(),
+            public_ip: "198.51.100.88".into(),
+            ip_location: loc(locale, "日本 · 东京", "日本 · 東京", "Tokyo, JP").into(),
         },
     }
 }
@@ -458,7 +461,7 @@ pub fn demo_island_hub_snapshot(locale: UiLocale) -> IslandHubSnapshot {
         mail: demo_mail_snapshot(locale),
         daily: demo_daily_snapshot(locale),
         ai: demo_ai_snapshot(locale),
-        perf: demo_perf_snapshot(),
+        perf: demo_perf_snapshot(locale),
         devices: demo_devices_snapshot(locale, &default_cfg),
         live_activities: vec![LiveActivityEntry {
             task_id: "la1".into(),

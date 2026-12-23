@@ -17,8 +17,8 @@ use crate::providers::antigravity_cli::{
     agy_group_selector_for_account, fetch_agy_usage_cached, parse_agy_usage_json,
 };
 use crate::providers::local_probe::{
-    parse_claude_limits_array, parse_claude_plan_usage_history, parse_claude_stats_cache_json,
-    parse_codex_local_stats_json, probe_claude_local_dir, probe_codex_local_dir,
+    build_window_bars, parse_claude_limits_array, parse_claude_plan_usage_history,
+    probe_claude_local_dir, probe_codex_local_dir,
 };
 
 /// Normalized quota data parsed from a local client cache file or encrypted session response.
@@ -173,12 +173,12 @@ fn join_window_secondary(
         (Some(w), Some(p)) => format!("{w} · {p}"),
         (Some(w), None) => w,
         (None, Some(p)) => format!("{fallback_prefix} {p}"),
-        (None, None) => format!("{fallback_prefix} 本地缓存"),
+        (None, None) => String::new(),
     }
 }
 
-/// Parses Claude Desktop / Claude Code local usage cache JSON, statusline snapshots,
-/// `plan-usage-history.json`, or `~/.claude/stats-cache.json`.
+/// Parses Claude Desktop / Claude Code local subscription usage cache JSON, statusline
+/// snapshots, or `plan-usage-history.json`. Historical token/session stats are ignored.
 pub fn parse_claude_cache_json(
     value: &Value,
     now_unix_secs: i64,
@@ -201,23 +201,31 @@ pub fn parse_claude_cache_json(
         } else {
             reset
         };
-        let weekly = limits_root
+        let weekly_obj = limits_root
             .get("seven_day")
-            .or_else(|| limits_root.get("weekly"))
-            .and_then(extract_window_remaining);
+            .or_else(|| limits_root.get("weekly"));
+        let weekly = weekly_obj.and_then(extract_window_remaining);
+        let weekly_reset = weekly_obj
+            .map(|w| find_reset_text(w, now_unix_secs))
+            .unwrap_or_default();
         let plan = value
             .get("plan")
             .or_else(|| value.get("tier"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let quota_bars = if let Some(w) = weekly {
+            build_window_bars(Some((ratio, reset.clone())), Some((w, weekly_reset)))
+        } else {
+            Vec::new()
+        };
 
         return Ok(ParsedLocalQuota {
             primary_remaining_01: Some(ratio),
             primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
             secondary_text: join_window_secondary(weekly, plan, "Claude"),
             reset_countdown_text: reset,
-            quota_bars: Vec::new(),
+            quota_bars,
         });
     }
 
@@ -227,13 +235,11 @@ pub fn parse_claude_cache_json(
     if let Some(parsed) = parse_claude_plan_usage_history(value, now_unix_secs) {
         return Ok(parsed);
     }
-    if let Some(parsed) = parse_claude_stats_cache_json(value) {
-        return Ok(parsed);
-    }
-    Err("Claude 本地缓存缺少 5h/会话额度或本地统计字段".to_owned())
+    Err("Claude 本地缓存缺少 5h/周套餐额度字段".to_owned())
 }
 
-/// Parses local `~/.codex` rate-limit / quota cache JSON or rollout session token stats.
+/// Parses local `~/.codex` subscription rate-limit / quota cache JSON.
+/// Historical session counts, token totals, and model metadata without quota ratios are ignored.
 pub fn parse_codex_cache_json(
     value: &Value,
     now_unix_secs: i64,
@@ -256,7 +262,11 @@ pub fn parse_codex_cache_json(
         } else {
             reset
         };
-        let weekly = limits.get("secondary").and_then(extract_window_remaining);
+        let secondary_obj = limits.get("secondary");
+        let weekly = secondary_obj.and_then(extract_window_remaining);
+        let weekly_reset = secondary_obj
+            .map(|w| find_reset_text(w, now_unix_secs))
+            .unwrap_or_default();
         let plan = value
             .get("plan_type")
             .or_else(|| value.get("plan"))
@@ -264,20 +274,22 @@ pub fn parse_codex_cache_json(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let quota_bars = if let Some(w) = weekly {
+            build_window_bars(Some((ratio, reset.clone())), Some((w, weekly_reset)))
+        } else {
+            Vec::new()
+        };
 
         return Ok(ParsedLocalQuota {
             primary_remaining_01: Some(ratio),
             primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
             secondary_text: join_window_secondary(weekly, plan, "Codex"),
             reset_countdown_text: reset,
-            quota_bars: Vec::new(),
+            quota_bars,
         });
     }
 
-    if let Some(parsed) = parse_codex_local_stats_json(value) {
-        return Ok(parsed);
-    }
-    Err("Codex 本地缓存缺少额度比率或本地用量字段".to_owned())
+    Err("Codex 本地缓存缺少套餐额度比率字段".to_owned())
 }
 
 /// Parses local Antigravity CLI state & quota cache JSON.
@@ -311,21 +323,15 @@ pub fn parse_antigravity_cache_json(
     }
 
     if let Some(models) = value.get("models").and_then(Value::as_array) {
-        let mut lowest: Option<(f32, String, String)> = None;
+        let mut lowest: Option<(f32, String)> = None;
         for m in models {
             if let Some(r) = extract_window_remaining(m)
-                && lowest.as_ref().is_none_or(|(best, _, _)| r < *best)
+                && lowest.as_ref().is_none_or(|(best, _)| r < *best)
             {
-                let name = m
-                    .get("name")
-                    .or_else(|| m.get("model"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Model")
-                    .to_owned();
-                lowest = Some((r, name, find_reset_text(m, now_unix_secs)));
+                lowest = Some((r, find_reset_text(m, now_unix_secs)));
             }
         }
-        if let Some((ratio, model_name, reset)) = lowest {
+        if let Some((ratio, reset)) = lowest {
             let reset_final = if reset.is_empty() {
                 find_reset_text(value, now_unix_secs)
             } else {
@@ -334,7 +340,7 @@ pub fn parse_antigravity_cache_json(
             return Ok(ParsedLocalQuota {
                 primary_remaining_01: Some(ratio),
                 primary_text: format!("额度剩余 {}%", (ratio * 100.0).round() as u32),
-                secondary_text: format!("{model_name} · {plan}"),
+                secondary_text: plan.to_owned(),
                 reset_countdown_text: reset_final,
                 quota_bars: Vec::new(),
             });
@@ -612,7 +618,6 @@ fn claude_candidate_paths() -> Vec<PathBuf> {
             &[".claude", "daozai-usage.json"],
             &[".claude", "usage_cache.json"],
             &[".claude", "statusline.json"],
-            &[".claude", "stats-cache.json"],
         ],
         &[
             &["Claude", "plan-usage-history.json"],
@@ -706,7 +711,7 @@ impl AiQuotaAdapter for ClaudeAdapter {
             return entry_from_local_result(ctx, Ok(quota), "状态异常");
         }
         if let Some(dir) = claude_home_dir()
-            && let Some(local_status) = probe_claude_local_dir(&dir)
+            && let Some(local_status) = probe_claude_local_dir(&dir, ctx.now_unix_secs)
         {
             return entry_from_local_result(ctx, Ok(local_status), "状态异常");
         }
@@ -755,7 +760,7 @@ impl AiQuotaAdapter for CodexAdapter {
             None => build_error_entry(
                 ctx,
                 "未检测到本地缓存",
-                "未检测到 ~/.codex 本地额度缓存或会话记录，请先运行 codex login",
+                "未检测到 ~/.codex 本地套餐额度缓存，请先运行 codex login",
             ),
         }
     }
@@ -837,7 +842,8 @@ pub(crate) fn has_readable_local_cache(provider: AiProviderKind, now_unix_secs: 
             read_first_parseable_json(&paths, now_unix_secs, parse_claude_cache_json)
                 .0
                 .is_some()
-                || claude_home_dir().is_some_and(|dir| probe_claude_local_dir(&dir).is_some())
+                || claude_home_dir()
+                    .is_some_and(|dir| probe_claude_local_dir(&dir, now_unix_secs).is_some())
         }
         AiProviderKind::Codex => {
             let paths = codex_candidate_paths();

@@ -69,21 +69,22 @@ fn render_icon_btn(
 }
 
 fn render_top_bar(snap: &ShelfClipSnapshot, locale: UiLocale, palette: &IslandPalette) -> El {
-    let title = format!(
-        "{} ({})",
-        loc4(locale, "剪贴板", "剪貼簿", "剪貼簿", "Clipboard"),
-        snap.clipboard_items.len()
-    );
+    let count = snap.clipboard_items.len();
+    let summary = if matches!(locale, UiLocale::EnUs) {
+        format!("{count} items")
+    } else {
+        format!("{count} {}", loc4(locale, "条记录", "筆紀錄", "條記錄", "items"))
+    };
     row()
         .key("island-clip-top-bar")
         .w_full()
         .gap(5.0)
         .center_y()
-        .child(icon(&MacIcon::CLIPBOARD_TEXT, 12.0).color(palette.accent_hud))
+        .child(icon(&MacIcon::CLIPBOARD_TEXT, 11.5).color(palette.accent_hud))
         .child(
-            text(title)
-                .font(TextStyle::new(11.5, 650.0).tabular_nums())
-                .color(palette.text_primary),
+            text(summary)
+                .font(TextStyle::new(10.5, 560.0).tabular_nums())
+                .color(palette.text_secondary),
         )
         .child(spacer())
         .child(render_ghost_action(

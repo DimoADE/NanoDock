@@ -24,21 +24,83 @@ struct PrivacyRowSpec<'a> {
     extra_action: Option<El>,
 }
 
+fn render_capture_exclude_switch(
+    anti_cap_on: bool,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
+    let anti_cap_lbl = loc4(locale, "防录屏", "防錄影", "防錄屏", "Hide Capture");
+    row()
+        .key("island-privacy-capture-exclude")
+        .role("switch")
+        .label(anti_cap_lbl)
+        .h(22.0)
+        .px(7.0)
+        .gap(4.0)
+        .radius(7.0)
+        .fill(if anti_cap_on {
+            palette.accent_privacy_cam.alpha(0.20)
+        } else {
+            palette.card_subtle_bg
+        })
+        .hover(palette.pill_button_bg)
+        .center_y()
+        .hit()
+        .on_press(press_hub_action(IslandAction::Sense(
+            SenseAction::ToggleCaptureExclude,
+        )))
+        .child(icon(&MacIcon::EYE_SLASH, 11.0).color(if anti_cap_on {
+            palette.accent_privacy_cam
+        } else {
+            palette.text_muted
+        }))
+        .child(
+            text(anti_cap_lbl)
+                .font(TextStyle::new(10.0, if anti_cap_on { 640.0 } else { 520.0 }))
+                .color(if anti_cap_on {
+                    palette.accent_privacy_cam
+                } else {
+                    palette.text_secondary
+                }),
+        )
+}
+
 fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let devices = &s.hub.devices;
-    let anti_cap_on = s.v2.exclude_from_capture;
-    let anti_cap_lbl = loc4(locale, "防录屏", "防錄影", "防錄屏", "Hide Capture");
+    let any_active = devices.privacy.any_active();
+    let status_color = if devices.privacy.screen_share_active {
+        palette.accent_danger
+    } else if any_active {
+        palette.accent_warning
+    } else {
+        palette.accent_privacy_cam
+    };
+    let status_text = if any_active {
+        loc4(locale, "正在占用", "使用中", "使用中", "Hardware Active")
+    } else {
+        loc4(
+            locale,
+            "硬件安全正常",
+            "硬體安全正常",
+            "硬件安全正常",
+            "Hardware Secure",
+        )
+    };
 
     let mut bar = row()
         .key("island-privacy-header")
         .w_full()
         .gap(5.0)
         .center_y()
-        .child(icon(&MacIcon::SHIELD_CHECK, 12.0).color(palette.accent_privacy_cam))
+        .child(icon(&MacIcon::SHIELD_CHECK, 11.5).color(status_color))
         .child(
-            text(loc4(locale, "隐私守护", "隱私守護", "私隱守護", "Privacy Guard"))
-                .font(TextStyle::new(11.5, 650.0))
-                .color(palette.text_primary),
+            text(status_text)
+                .font(TextStyle::new(10.5, if any_active { 640.0 } else { 560.0 }))
+                .color(if any_active {
+                    status_color
+                } else {
+                    palette.text_secondary
+                }),
         );
 
     if devices.caps_lock_on {
@@ -68,41 +130,12 @@ fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale
         );
     }
 
-    bar.child(spacer()).child(
-        row()
-            .key("island-privacy-capture-exclude")
-            .role("switch")
-            .label(anti_cap_lbl)
-            .h(22.0)
-            .px(7.0)
-            .gap(4.0)
-            .radius(7.0)
-            .fill(if anti_cap_on {
-                palette.accent_privacy_cam.alpha(0.20)
-            } else {
-                palette.card_subtle_bg
-            })
-            .hover(palette.pill_button_bg)
-            .center_y()
-            .hit()
-            .on_press(press_hub_action(IslandAction::Sense(
-                SenseAction::ToggleCaptureExclude,
-            )))
-            .child(icon(&MacIcon::EYE_SLASH, 11.0).color(if anti_cap_on {
-                palette.accent_privacy_cam
-            } else {
-                palette.text_muted
-            }))
-            .child(
-                text(anti_cap_lbl)
-                    .font(TextStyle::new(10.0, if anti_cap_on { 640.0 } else { 520.0 }))
-                    .color(if anti_cap_on {
-                        palette.accent_privacy_cam
-                    } else {
-                        palette.text_secondary
-                    }),
-            ),
-    )
+    bar.child(spacer())
+        .child(render_capture_exclude_switch(
+            s.v2.exclude_from_capture,
+            palette,
+            locale,
+        ))
 }
 
 fn render_privacy_row(spec: PrivacyRowSpec<'_>, palette: &IslandPalette, locale: UiLocale) -> El {
@@ -123,15 +156,16 @@ fn render_privacy_row(spec: PrivacyRowSpec<'_>, palette: &IslandPalette, locale:
     let mut line = row()
         .key(spec.key)
         .w_full()
-        .px(8.0)
+        .px(6.0)
         .py(8.0)
         .gap(8.0)
-        .radius(9.0)
+        .radius(8.0)
         .fill(if spec.active {
             spec.active_color.alpha(0.10)
         } else {
-            palette.card_subtle_bg
+            Color::TRANSPARENT
         })
+        .hover(palette.card_subtle_bg)
         .center_y()
         .child(
             el().size(7.0, 7.0)
@@ -228,6 +262,7 @@ pub fn render_privacy_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
         extra_action: None,
     };
 
+    let sep = palette.divider.alpha(0.45);
     col()
         .key("island-page-privacy")
         .w_full()
@@ -240,10 +275,12 @@ pub fn render_privacy_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             col()
                 .w_full()
                 .grow(1.0)
-                .gap(6.0)
+                .gap(3.0)
                 .center_y()
                 .child(render_privacy_row(cam, palette, locale))
+                .child(el().w_full().h(0.5).fill(sep))
                 .child(render_privacy_row(mic, palette, locale))
+                .child(el().w_full().h(0.5).fill(sep))
                 .child(render_privacy_row(screen, palette, locale)),
         )
 }

@@ -377,9 +377,10 @@ fn prefs_to_v2_config_maps_switches_orders_and_oled_shift() {
     assert!(v2.enable_performance && !v2.enable_devices);
     assert!(v2.oled_pixel_shift && v2.exclude_from_capture);
     assert!(v2.show_resident_clock && v2.show_resident_lunar && !v2.show_resident_weather);
+    assert_eq!(v2.page_order.len(), shell_island_core::DEFAULT_PAGE_ORDER.len());
     assert_eq!(
-        v2.page_order,
-        vec![
+        &v2.page_order[..5],
+        &[
             "__calendar__",
             "__todos__",
             "__health__",
@@ -387,6 +388,12 @@ fn prefs_to_v2_config_maps_switches_orders_and_oled_shift() {
             "__clipboard__",
         ]
     );
+    for &builtin in shell_island_core::DEFAULT_PAGE_ORDER {
+        assert!(
+            v2.page_order.iter().any(|id| id == builtin),
+            "prefs_to_v2_config must backfill missing builtin key {builtin}"
+        );
+    }
     assert_eq!(
         v2.resident_order,
         vec![IslandResidentKind::Clock, IslandResidentKind::LiveActivity]
@@ -1312,9 +1319,9 @@ fn detached_full_card_initial_state_hydrates_hub_and_interactive_callbacks() {
     assert_eq!(initial_state.window_size_dip(), (508.0, 316.0));
     assert_eq!(initial_state.scale_percent, 100);
     assert_eq!(initial_state.hub.shelf.files.len(), 1);
-    assert_eq!(
-        initial_state.enabled_catalog_cards,
-        vec!["sched.todos".to_owned(), "basic.music".to_owned()]
+    assert!(
+        initial_state.enabled_catalog_cards.is_empty(),
+        "deprecated enabled_catalog_cards must not propagate into DetachedIslandState"
     );
     assert!(initial_state.show_media_lyrics);
     assert!(initial_state.show_network_speed);
@@ -1339,4 +1346,133 @@ fn detached_full_card_initial_state_hydrates_hub_and_interactive_callbacks() {
     on_hub(IslandAction::Daily(DailyAction::LogWater(300)));
     assert_eq!(hub.snapshot().daily.health.water_drank_ml, 300);
     hub.shutdown();
+}
+
+#[test]
+fn hot_sync_preferences_clears_legacy_catalog_backfills_14_pages_and_falls_back_active_tab() {
+    let rt = build_test_runtime();
+    let ctrl_arc = std::sync::Arc::new(std::sync::Mutex::new(NanoIslandController::new(true)));
+    let weak = std::sync::Arc::downgrade(&ctrl_arc);
+
+    let mut ui_rt = rune::Runtime::new(
+        NanoIslandState::default(),
+        |s, _| nano_island_view(s),
+        (460.0, 268.0),
+        rune::Env::new(false, 1.0),
+    );
+    let app = rune::App::new(rune::AppSpec::new(
+        "test-hot-sync-14",
+        (460.0, 268.0),
+        NanoIslandState::default,
+        |_, _| rune::el(),
+    ));
+    let handle = app.handle();
+
+    let mut ctrl = ctrl_arc.lock().expect("test controller lock");
+    ctrl.bind_handle(handle);
+
+    // Simulate a legacy user preferences.json with stale 22-item enabled_catalog_cards (missing
+    // daily.health / ai.agents / devices.privacy) and an incomplete 6-item page_order.
+    let mut legacy_prefs = NanoIslandPreferences {
+        enabled: true,
+        enabled_catalog_cards: [
+            "basic.music",
+            "sched.calendar",
+            "sched.todos",
+            "util.shelf",
+            "util.clipboard",
+            "ai.quota",
+            "msg.wechat",
+            "ctrl.bluetooth",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect(),
+        page_order: vec![
+            "__media__".into(),
+            "__calendar__".into(),
+            "__mail__".into(),
+            "__ai_quota__".into(),
+            "__performance__".into(),
+            "__devices__".into(),
+        ],
+        ..NanoIslandPreferences::default()
+    };
+    legacy_prefs.normalize();
+    assert!(legacy_prefs.enabled_catalog_cards.is_empty());
+    assert_eq!(legacy_prefs.page_order.len(), 14);
+
+    let _ = ctrl.sync_preferences(&legacy_prefs, &rt, &weak);
+    let ui_cfg = super::config::prefs_to_ui_config(&legacy_prefs);
+    let v2_cfg = prefs_to_v2_config(&legacy_prefs);
+    ui_rt.state.enabled_catalog_cards.clear();
+    ui_rt.state.apply_config(ui_cfg);
+    ui_rt.state.set_v2_config(v2_cfg);
+    let pages = ui_rt.state.available_page_ids();
+    assert_eq!(pages.len(), 14, "all 14 enabled built-in islands must appear: {pages:?}");
+    for expected in ["__health__", "__messages__", "__ai_agents__", "__privacy__", "__network__"] {
+        assert!(pages.iter().any(|p| p == expected), "missing {expected}");
+    }
+
+    // Disabling the currently active page falls back active_tab_widget_id cleanly.
+    ui_rt.state.active_tab_widget_id = Some("__health__".into());
+    legacy_prefs.enable_health = false;
+    ui_rt.state.set_v2_config(prefs_to_v2_config(&legacy_prefs));
+    assert_ne!(
+        ui_rt.state.active_tab_widget_id.as_deref(),
+        Some("__health__")
+    );
+    assert!(ui_rt.state.active_tab_widget_id.is_some());
+}
+
+#[test]
+fn build_network_proxy_summary_populates_network_name_and_geo_with_tun_and_direct() {
+    use super::ecosystem_bridge::build_network_proxy_summary;
+    use super::module_hub_media::NetworkProbeSnapshot;
+    use shell_sysmon::{NetworkAdapterSummary, SystemSnapshot};
+
+    let mut snap = SystemSnapshot::default();
+    snap.network.adapters = vec![
+        NetworkAdapterSummary {
+            name: "vEthernet (WSL)".into(),
+            is_up: true,
+            is_connected: true,
+            ipv4: "172.24.0.1".into(),
+            ..Default::default()
+        },
+        NetworkAdapterSummary {
+            name: "Intel(R) Wi-Fi 6E AX211".into(),
+            is_up: true,
+            is_connected: true,
+            ipv4: "192.168.1.25".into(),
+            rx_bytes_per_sec: 1024,
+            ..Default::default()
+        },
+        NetworkAdapterSummary {
+            name: "Mihomo-TUN".into(),
+            is_up: true,
+            is_connected: true,
+            ipv4: "198.18.0.1".into(),
+            ..Default::default()
+        },
+    ];
+    let probe = NetworkProbeSnapshot {
+        latency_ms: Some(38),
+        public_ip: "203.0.113.42".into(),
+        ip_location: "日本 · 东京".into(),
+    };
+    let tun_summary = build_network_proxy_summary(&snap, None, &probe);
+    assert!(tun_summary.tun_active);
+    assert_eq!(tun_summary.proxy_label, "Mihomo-TUN");
+    assert_eq!(tun_summary.exit_region, "TUN");
+    assert_eq!(tun_summary.network_name, "Intel(R) Wi-Fi 6E AX211");
+    assert_eq!(tun_summary.latency_ms, Some(38));
+    assert_eq!(tun_summary.public_ip, "203.0.113.42");
+    assert_eq!(tun_summary.ip_location, "日本 · 东京");
+
+    snap.network.adapters.pop();
+    let direct_summary = build_network_proxy_summary(&snap, None, &probe);
+    assert_eq!(direct_summary.network_name, "Intel(R) Wi-Fi 6E AX211");
+    assert_eq!(direct_summary.public_ip, "203.0.113.42");
+    assert_eq!(direct_summary.ip_location, "日本 · 东京");
 }

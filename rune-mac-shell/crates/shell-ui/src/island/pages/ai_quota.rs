@@ -1,18 +1,19 @@
-//! NanoIsland v3 Page 8: Dedicated AI Quota Monitor Island (Daozai ring + multi-model bars).
+//! NanoIsland v3 Page 8: Dedicated AI Quota Monitor Island (unified vertical quota list).
 //!
-//! Pure declarative Rune UI aligned with `shell-island-core::ai` quota snapshots and actions.
+//! Pure declarative Rune UI displaying all configured/discovered AI subscriptions side-by-side
+//! in a compact scrollable list with crisp vector brand icons and core quota metrics only.
 
 use macos_kit::icons::MacIcon;
 use rune::{Color, El, ScrollSpec, Spring, TextStyle, col, el, icon, row, spacer, text};
 use shell_island_core::{AiAction, AiQuotaBar, AiQuotaEntry, IslandAction};
 
-use crate::charts::{ProgressRingParams, render_progress_ring};
+use crate::brand_icons::render_ai_provider_icon;
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-use super::{press_hub_action, press_select_ai_account};
+use super::press_hub_action;
 
 #[inline]
 fn unit_ratio(value: f32) -> f32 {
@@ -23,86 +24,125 @@ fn unit_ratio(value: f32) -> f32 {
     }
 }
 
-fn render_progress_bar(key: String, ratio_01: f32, fill: Color, track: Color) -> El {
+fn is_non_quota_noise(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const NOISE_TERMS: &[&str] = &[
+        "token",
+        "会话",
+        "會話",
+        "消息",
+        "项目",
+        "項目",
+        "模型",
+        "本地统计",
+        "本地統計",
+        "session",
+        "message",
+    ];
+    NOISE_TERMS.iter().any(|term| lower.contains(term))
+}
+
+fn extract_core_metric_text(entry: &AiQuotaEntry) -> String {
+    if !entry.healthy {
+        let primary = entry.primary_text.trim();
+        return if !primary.is_empty() && !is_non_quota_noise(primary) {
+            primary.to_owned()
+        } else {
+            "--".to_owned()
+        };
+    }
+
+    let primary = entry.primary_text.trim();
+    if primary.contains('¥')
+        || primary.contains('$')
+        || primary.contains('€')
+        || primary.contains('£')
+    {
+        let compact = primary
+            .strip_prefix("余额 ")
+            .or_else(|| primary.strip_prefix("剩余 "))
+            .unwrap_or(primary);
+        return compact.to_owned();
+    }
+
+    if let Some(ratio) = entry.primary_remaining_01 {
+        return format!("{}%", (unit_ratio(ratio) * 100.0).round() as u32);
+    }
+
+    if let Some(first_bar) = entry.quota_bars.first() {
+        return first_bar.percent_text.clone();
+    }
+
+    if !is_non_quota_noise(primary) {
+        let compact = primary
+            .strip_prefix("余额 ")
+            .or_else(|| primary.strip_prefix("剩余 "))
+            .unwrap_or(primary);
+        return compact.to_owned();
+    }
+
+    "--".to_owned()
+}
+
+fn render_progress_bar(key: String, ratio_01: f32, height: f32, fill: Color, track: Color) -> El {
     let ratio = unit_ratio(ratio_01);
+    let r = height * 0.5;
     let mut bar = row()
         .key(key)
         .w_full()
-        .h(4.0)
-        .radius(2.0)
-        .clip_rounded(2.0)
+        .h(height)
+        .radius(r)
+        .clip_rounded(r)
         .fill(track);
     if ratio >= 0.999 {
-        bar = bar.child(el().grow(1.0).h(4.0).radius(2.0).fill(fill).motion(Spring::NONE));
+        bar = bar.child(
+            el().grow(1.0)
+                .h(height)
+                .radius(r)
+                .fill(fill)
+                .motion(Spring::NONE),
+        );
     } else if ratio > 0.005 {
         bar = bar
-            .child(el().grow(ratio).h(4.0).radius(2.0).fill(fill).motion(Spring::NONE))
-            .child(el().grow(1.0 - ratio).h(4.0));
+            .child(
+                el().grow(ratio)
+                    .h(height)
+                    .radius(r)
+                    .fill(fill)
+                    .motion(Spring::NONE),
+            )
+            .child(el().grow(1.0 - ratio).h(height));
     }
     bar
 }
 
-fn render_top_account_bar(
-    s: &NanoIslandState,
-    active_id: Option<&str>,
-    palette: &IslandPalette,
-    locale: UiLocale,
-) -> El {
-    let mut pills = row()
-        .key("island-ai-quota-pills")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .center_y()
-        .clip_x();
-
-    for (idx, q) in s.hub.ai.quotas.iter().enumerate() {
-        let active = active_id == Some(q.account_id.as_str());
-        let accent = island_rgb_color(q.accent_rgb, 0.95);
-        let name = if q.label.trim().is_empty() {
-            q.provider.display_name().to_owned()
+fn render_top_toolbar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
+    let count = s.hub.ai.quotas.len();
+    let summary = if count == 0 {
+        loc4(locale, "暂无订阅", "尚無訂閱", "暫無訂閱", "No subscriptions").to_owned()
+    } else if locale == UiLocale::EnUs {
+        if count == 1 {
+            "1 subscription".to_owned()
         } else {
-            q.label.trim().to_owned()
-        };
-        pills = pills.child(
-            row()
-                .key(format!("island-ai-acct-pill-{idx}"))
-                .role("tab")
-                .label(name.clone())
-                .h(22.0)
-                .px(7.0)
-                .gap(4.0)
-                .radius(11.0)
-                .fill(if active {
-                    palette.chip_active_bg
-                } else {
-                    palette.card_subtle_bg
-                })
-                .hover(palette.pill_button_bg)
-                .center_y()
-                .hit()
-                .on_press(press_select_ai_account(q.account_id.clone()))
-                .child(el().size(5.5, 5.5).radius(2.75).fill(accent))
-                .child(
-                    text(name)
-                        .font(TextStyle::new(10.5, if active { 650.0 } else { 520.0 }))
-                        .color(if active {
-                            palette.text_primary
-                        } else {
-                            palette.text_secondary
-                        })
-                        .max_w(72.0)
-                        .truncate(),
-                ),
-        );
-    }
+            format!("{count} subscriptions")
+        }
+    } else {
+        format!(
+            "{} {count} {}",
+            loc4(locale, "共", "共", "共", ""),
+            loc4(locale, "个订阅", "個訂閱", "個訂閱", "subscriptions")
+        )
+    };
 
     let refresh_lbl = if s.hub.ai.refreshing {
         loc4(locale, "同步中", "同步中", "同步中", "Syncing")
     } else {
         loc4(locale, "刷新", "重新整理", "重新整理", "Refresh")
     };
+
     let refresh_btn = row()
         .key("island-ai-refresh-btn")
         .role("button")
@@ -131,13 +171,20 @@ fn render_top_account_bar(
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(pills)
+        .child(
+            text(summary)
+                .font(TextStyle::new(10.5, 560.0).features("'tnum' 1"))
+                .color(palette.text_secondary)
+                .truncate(),
+        )
+        .child(spacer())
         .child(refresh_btn)
 }
 
-fn render_quota_bar_row(
+fn render_quota_bar_cell(
     bar: &AiQuotaBar,
-    idx: usize,
+    entry_idx: usize,
+    bar_idx: usize,
     default_accent: Color,
     healthy: bool,
     palette: &IslandPalette,
@@ -149,18 +196,25 @@ fn render_quota_bar_row(
     } else {
         default_accent
     };
+    let cell_key = if entry_idx == 0 {
+        format!("island-ai-quota-bar-cell-{bar_idx}")
+    } else {
+        format!("island-ai-quota-bar-cell-{entry_idx}-{bar_idx}")
+    };
     let mut cell = col()
-        .key(format!("island-ai-quota-bar-cell-{idx}"))
-        .w_full()
-        .gap(2.5)
+        .key(cell_key)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
         .child(
             row()
                 .w_full()
-                .gap(5.0)
+                .gap(4.0)
                 .center_y()
                 .child(
                     text(bar.label.clone())
-                        .font(TextStyle::new(10.5, 580.0))
+                        .font(TextStyle::new(9.5, 560.0))
                         .color(palette.text_secondary)
                         .truncate()
                         .grow(1.0)
@@ -169,7 +223,7 @@ fn render_quota_bar_row(
                 )
                 .child(
                     text(bar.percent_text.clone())
-                        .font(TextStyle::new(10.5, 660.0).features("'tnum' 1"))
+                        .font(TextStyle::new(9.5, 660.0).features("'tnum' 1"))
                         .color(if healthy {
                             palette.text_primary
                         } else {
@@ -178,8 +232,9 @@ fn render_quota_bar_row(
                 ),
         )
         .child(render_progress_bar(
-            format!("island-ai-quota-subbar-{idx}"),
+            format!("island-ai-quota-subbar-{entry_idx}-{bar_idx}"),
             bar.remaining_01,
+            3.5,
             fill,
             palette.progress_track,
         ));
@@ -187,7 +242,7 @@ fn render_quota_bar_row(
     if !bar.reset_countdown_text.trim().is_empty() {
         cell = cell.child(
             text(bar.reset_countdown_text.clone())
-                .font(TextStyle::new(9.5, 480.0).features("'tnum' 1"))
+                .font(TextStyle::new(9.0, 460.0).features("'tnum' 1"))
                 .color(palette.text_muted)
                 .truncate(),
         );
@@ -195,110 +250,133 @@ fn render_quota_bar_row(
     cell
 }
 
-fn render_quota_left_ring(
+fn render_quota_bars_grid(
+    bars: &[AiQuotaBar],
+    entry_idx: usize,
+    default_accent: Color,
+    healthy: bool,
+    palette: &IslandPalette,
+) -> El {
+    let mut grid = col()
+        .key(format!("island-ai-quota-bars-{entry_idx}"))
+        .w_full()
+        .gap(5.0);
+    for (pair_idx, pair) in bars.chunks(2).enumerate() {
+        let base = pair_idx * 2;
+        let mut pair_row = row().w_full().gap(8.0);
+        for (offset, bar) in pair.iter().enumerate() {
+            pair_row = pair_row.child(render_quota_bar_cell(
+                bar,
+                entry_idx,
+                base + offset,
+                default_accent,
+                healthy,
+                palette,
+            ));
+        }
+        grid = grid.child(pair_row);
+    }
+    grid
+}
+
+fn render_pin_button(
     entry: &AiQuotaEntry,
+    idx: usize,
     accent: Color,
     palette: &IslandPalette,
     locale: UiLocale,
 ) -> El {
-    let ring_ratio = entry
-        .primary_remaining_01
-        .or_else(|| entry.quota_bars.first().map(|b| b.remaining_01))
-        .map(unit_ratio)
-        .unwrap_or(1.0);
-    let ring_pct_str = entry
-        .primary_remaining_01
-        .or_else(|| entry.quota_bars.first().map(|b| b.remaining_01))
-        .map(|r| format!("{}%", (unit_ratio(r) * 100.0).round() as u32));
     let pinned = entry.pin_on_resident_bar;
     let pin_label = if pinned {
-        loc4(locale, "已置顶常驻栏", "已釘選常駐列", "已置頂常駐欄", "Pinned")
+        loc4(locale, "取消常驻置顶", "取消常駐釘選", "取消常駐置頂", "Unpin from Bar")
     } else {
         loc4(locale, "置顶到常驻栏", "釘選至常駐列", "置頂至常駐欄", "Pin to Bar")
     };
-
-    col()
-        .key("island-ai-quota-ring-col")
-        .w(112.0).h_full().gap(8.0).center()
-        .child(render_progress_ring(
-            "island-ai-quota-ring",
-            ProgressRingParams {
-                value_01: ring_ratio,
-                diameter_dip: 82.0,
-                stroke_dip: 7.0,
-                fg_color: accent,
-                track_color: palette.progress_track,
-                center_color: palette.text_primary,
-                center_label: ring_pct_str.as_deref(),
-                center_icon: if ring_pct_str.is_none() { Some(&MacIcon::SPARKLES_AI) } else { None },
-            },
-        ))
+    el().key(format!("island-ai-pin-{idx}"))
+        .role("switch")
+        .label(pin_label)
+        .size(20.0, 20.0)
+        .radius(6.0)
+        .fill(if pinned {
+            accent.alpha(0.18)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(palette.pill_button_bg)
+        .center()
+        .hit()
+        .on_press(press_hub_action(IslandAction::Ai(
+            AiAction::ToggleResidentPin(entry.account_id.clone()),
+        )))
         .child(
-            row()
-                .key("island-ai-pin-active").role("switch").label(pin_label)
-                .px(7.0).py(2.5).gap(3.5).radius(7.0)
-                .fill(if pinned { accent.alpha(0.20) } else { palette.card_subtle_bg })
-                .hover(palette.pill_button_bg).center_y().hit()
-                .on_press(press_hub_action(IslandAction::Ai(AiAction::ToggleResidentPin(entry.account_id.clone()))))
-                .child(icon(&MacIcon::PIN_TACK, 10.5).color(if pinned { accent } else { palette.text_muted }))
-                .child(
-                    text(if pinned { loc4(locale, "已常驻", "已常駐", "已常駐", "Pinned") } else { loc4(locale, "常驻置顶", "常駐釘選", "常駐置頂", "Pin") })
-                        .font(TextStyle::new(10.0, 580.0))
-                        .color(if pinned { accent } else { palette.text_secondary }),
-                ),
+            icon(&MacIcon::PIN_TACK, 10.5).color(if pinned {
+                accent
+            } else {
+                palette.text_muted
+            }),
         )
 }
 
-fn render_quota_right_bars(entry: &AiQuotaEntry, accent: Color, palette: &IslandPalette) -> El {
+fn render_quota_row_header(
+    entry: &AiQuotaEntry,
+    idx: usize,
+    accent: Color,
+    has_bars: bool,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
     let title = if entry.label.trim().is_empty() {
         entry.provider.display_name().to_owned()
     } else {
         entry.label.trim().to_owned()
     };
-    let mut right = col()
-        .key("island-ai-quota-detail-col")
-        .grow(1.0).shrink().min_w(0.0).gap(6.0)
+    let metric = extract_core_metric_text(entry);
+    let metric_color = if !entry.healthy {
+        palette.accent_danger
+    } else if entry
+        .primary_remaining_01
+        .is_some_and(|r| unit_ratio(r) <= 0.15)
+    {
+        palette.accent_warning
+    } else {
+        palette.text_primary
+    };
+
+    let mut top_line = row()
+        .w_full()
+        .gap(5.0)
+        .center_y()
         .child(
-            row().w_full().gap(5.0).center_y()
-                .child(text(title).font(TextStyle::new(12.5, 680.0)).color(palette.text_primary).truncate())
-                .child(text(entry.provider.display_name()).font(TextStyle::new(10.0, 520.0)).color(palette.text_muted))
-                .child(spacer())
-                .child(text(entry.reset_countdown_text.clone()).font(TextStyle::new(10.0, 520.0).features("'tnum' 1")).color(palette.text_muted)),
+            text(title)
+                .font(TextStyle::new(11.5, 640.0))
+                .color(palette.text_primary)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
         );
 
-    if !entry.quota_bars.is_empty() {
-        let mut bars = col().w_full().gap(6.0);
-        for (idx, bar) in entry.quota_bars.iter().take(4).enumerate() {
-            bars = bars.child(render_quota_bar_row(bar, idx, accent, entry.healthy, palette));
-        }
-        right = right.child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(bars));
-    } else {
-        if let Some(r) = entry.primary_remaining_01 {
-            right = right.child(render_progress_bar("island-ai-primary-bar".to_owned(), r, accent, palette.progress_track));
-        }
-        right = right.child(
-            text(entry.primary_text.clone())
-                .font(TextStyle::new(13.0, 680.0).features("'tnum' 1"))
-                .color(if entry.healthy { palette.text_primary } else { palette.accent_danger })
+    if !has_bars && !entry.reset_countdown_text.trim().is_empty() {
+        top_line = top_line.child(
+            text(entry.reset_countdown_text.clone())
+                .font(TextStyle::new(9.5, 480.0).features("'tnum' 1"))
+                .color(palette.text_muted)
                 .truncate(),
         );
-        if !entry.secondary_text.trim().is_empty() {
-            right = right.child(text(entry.secondary_text.clone()).font(TextStyle::new(10.5, 500.0).features("'tnum' 1")).color(palette.text_secondary).truncate());
-        }
     }
 
-    if let Some(err) = entry.error_hint.as_deref().filter(|v| !v.trim().is_empty()) {
-        right = right.child(
-            row().w_full().gap(4.0).center_y()
-                .child(icon(&MacIcon::EXCLAMATION_TRIANGLE, 11.0).color(palette.accent_danger))
-                .child(text(err.to_owned()).font(TextStyle::new(10.0, 540.0)).color(palette.accent_danger).truncate().grow(1.0).shrink().min_w(0.0)),
-        );
-    }
-    right
+    top_line
+        .child(
+            text(metric)
+                .font(TextStyle::new(11.5, 680.0).features("'tnum' 1"))
+                .color(metric_color),
+        )
+        .child(render_pin_button(entry, idx, accent, palette, locale))
 }
 
-fn render_selected_quota_detail(
+fn render_quota_row(
     entry: &AiQuotaEntry,
+    idx: usize,
     palette: &IslandPalette,
     locale: UiLocale,
 ) -> El {
@@ -307,27 +385,62 @@ fn render_selected_quota_detail(
     } else {
         palette.accent_danger
     };
+    let has_bars = !entry.quota_bars.is_empty();
+
+    let mut content = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(render_quota_row_header(
+            entry, idx, accent, has_bars, palette, locale,
+        ));
+
+    if has_bars {
+        content = content.child(render_quota_bars_grid(
+            &entry.quota_bars,
+            idx,
+            accent,
+            entry.healthy,
+            palette,
+        ));
+    } else if let Some(ratio) = entry.primary_remaining_01 {
+        content = content.child(render_progress_bar(
+            format!("island-ai-primary-bar-{idx}"),
+            ratio,
+            4.0,
+            accent,
+            palette.progress_track,
+        ));
+    } else if !entry.healthy
+        && let Some(err) = entry.error_hint.as_deref().filter(|v| !v.trim().is_empty())
+    {
+        content = content.child(
+            text(err.to_owned())
+                .font(TextStyle::new(9.5, 500.0))
+                .color(palette.accent_danger)
+                .truncate(),
+        );
+    }
+
     row()
-        .key("island-ai-quota-body")
-        .w_full().grow(1.0).min_h(0.0).gap(10.0).center_y()
-        .child(render_quota_left_ring(entry, accent, palette, locale))
-        .child(el().w(0.75).h_full().fill(palette.divider))
-        .child(render_quota_right_bars(entry, accent, palette))
+        .key(format!("island-ai-quota-row-{idx}"))
+        .w_full()
+        .px(4.0)
+        .py(5.0)
+        .gap(8.0)
+        .radius(8.0)
+        .hover(palette.card_subtle_bg)
+        .child(render_ai_provider_icon(entry.provider, 22.0, 6.0))
+        .child(content)
 }
 
-/// Renders the dedicated NanoIsland v3 AI Quota Monitor page.
+/// Renders the dedicated NanoIsland v3 AI Quota Monitor page as a compact unified list.
 pub fn render_ai_quota_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let locale = s.locale;
     let quotas = &s.hub.ai.quotas;
-    let selected = s
-        .selected_ai_account_id
-        .as_deref()
-        .and_then(|id| quotas.iter().find(|q| q.account_id == id))
-        .or_else(|| quotas.first());
 
-    let body = if let Some(entry) = selected {
-        render_selected_quota_detail(entry, palette, locale)
-    } else {
+    let body = if quotas.is_empty() {
         col()
             .key("island-ai-quotas-empty")
             .w_full()
@@ -349,7 +462,7 @@ pub fn render_ai_quota_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
             .child(
                 text(loc4(
                     locale,
-                    "在组件库接入 Claude / Codex / Gemini / DeepSeek 等 13+ 平台",
+                    "在组件库接入 Claude / Codex / Gemini / DeepSeek 等平台",
                     "在組件庫接入 Claude / Codex / Gemini / DeepSeek 等平台",
                     "在組件庫接入 Claude / Codex / Gemini / DeepSeek 等平台",
                     "Connect Claude, Codex, Gemini, DeepSeek & relays",
@@ -357,6 +470,21 @@ pub fn render_ai_quota_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
                 .font(TextStyle::new(10.5, 480.0))
                 .color(palette.text_muted),
             )
+    } else {
+        let mut list = col().key("island-ai-quota-list").w_full().gap(2.0);
+        for (idx, entry) in quotas.iter().enumerate() {
+            if idx > 0 {
+                list = list.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.55)));
+            }
+            list = list.child(render_quota_row(entry, idx, palette, locale));
+        }
+        col()
+            .key("island-ai-quota-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(list)
     };
 
     col()
@@ -365,12 +493,7 @@ pub fn render_ai_quota_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(6.0)
-        .child(render_top_account_bar(
-            s,
-            selected.map(|e| e.account_id.as_str()),
-            palette,
-            locale,
-        ))
+        .gap(5.0)
+        .child(render_top_toolbar(s, palette, locale))
         .child(body)
 }

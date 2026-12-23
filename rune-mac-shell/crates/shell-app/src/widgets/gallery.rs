@@ -14,7 +14,9 @@ use super::{
 use crate::state::ShellRuntime;
 use shell_ui::{
     popover::{
-        gallery_island::{GalleryIslandAction, GalleryIslandSettings, GalleryIslandState},
+        gallery_island::{
+            GalleryIslandAction, GalleryIslandCallback, GalleryIslandSettings, GalleryIslandState,
+        },
         gallery_window::{Draft, Gallery, Item},
     },
     widget_renderer::{CardRectDip, resolve_non_overlapping_position},
@@ -23,28 +25,59 @@ use shell_widgets::{WidgetCommand, WidgetMountSpec};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 impl DesktopWidgetsController {
+    fn sync_visible_gallery_island_state(
+        &self,
+        rt: &Arc<ShellRuntime>,
+        handle: &rune::AppHandle<Gallery>,
+        select_mode: impl FnOnce(&mut Gallery) + Send + 'static,
+    ) {
+        let (tiled_sidebar, island_settings) = {
+            let store = rt
+                .settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prefs = &store.settings().preferences;
+            (
+                prefs.tiled_sidebar,
+                island_prefs_to_gallery_settings(&prefs.island),
+            )
+        };
+        let mail_accounts = rt.island_mail_account_summaries();
+        let calendar_accounts = rt.island_calendar_account_summaries();
+        let ai_accounts = rt.island_ai_account_summaries();
+        let weak_rt = Arc::downgrade(rt);
+        handle.update(move |s, tx| {
+            s.tiled_sidebar = tiled_sidebar;
+            s.island_studio.settings = island_settings;
+            s.island_studio.mail_accounts = mail_accounts;
+            s.island_studio.calendar_accounts = calendar_accounts;
+            s.island_studio.ai_accounts = ai_accounts;
+            if s.island_studio.on_action.is_none()
+                && let Some(rt_ref) = weak_rt.upgrade()
+            {
+                s.island_studio.on_action = Some(build_island_action_callback(&rt_ref));
+            }
+            select_mode(s);
+            tx.wake_after(Duration::ZERO);
+        });
+    }
+
     pub fn open_gallery(&self, rt: &Arc<ShellRuntime>, nc: bool) {
         let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
             return;
         };
         if handle.is_visible() {
-            let tiled_sidebar = rt
-                .settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .settings()
-                .preferences
-                .tiled_sidebar;
-            handle.update(move |s, _| {
-                s.tiled_sidebar = tiled_sidebar;
-                s.select(nc, None);
-            });
+            self.sync_visible_gallery_island_state(rt, handle, move |s| s.select(nc, None));
         } else {
             let snapshot = self.gallery_snapshot(rt, nc);
-            handle.update(move |s, _| *s = snapshot);
+            handle.update(move |s, tx| {
+                *s = snapshot;
+                tx.wake_after(Duration::ZERO);
+            });
         }
         crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
     }
@@ -55,21 +88,14 @@ impl DesktopWidgetsController {
             return;
         };
         if handle.is_visible() {
-            let tiled_sidebar = rt
-                .settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .settings()
-                .preferences
-                .tiled_sidebar;
-            handle.update(move |s, _| {
-                s.tiled_sidebar = tiled_sidebar;
-                s.select_workshop();
-            });
+            self.sync_visible_gallery_island_state(rt, handle, |s| s.select_workshop());
         } else {
             let mut snapshot = self.gallery_snapshot(rt, false);
             snapshot.select_workshop();
-            handle.update(move |s, _| *s = snapshot);
+            handle.update(move |s, tx| {
+                *s = snapshot;
+                tx.wake_after(Duration::ZERO);
+            });
         }
         crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
     }
@@ -80,32 +106,14 @@ impl DesktopWidgetsController {
             return;
         };
         if handle.is_visible() {
-            let (tiled_sidebar, island_settings) = {
-                let store = rt
-                    .settings_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let prefs = &store.settings().preferences;
-                (
-                    prefs.tiled_sidebar,
-                    island_prefs_to_gallery_settings(&prefs.island),
-                )
-            };
-            let mail_accounts = rt.island_mail_account_summaries();
-            let calendar_accounts = rt.island_calendar_account_summaries();
-            let ai_accounts = rt.island_ai_account_summaries();
-            handle.update(move |s, _| {
-                s.tiled_sidebar = tiled_sidebar;
-                s.island_studio.settings = island_settings;
-                s.island_studio.mail_accounts = mail_accounts;
-                s.island_studio.calendar_accounts = calendar_accounts;
-                s.island_studio.ai_accounts = ai_accounts;
-                s.select_island();
-            });
+            self.sync_visible_gallery_island_state(rt, handle, |s| s.select_island());
         } else {
             let mut snapshot = self.gallery_snapshot(rt, false);
             snapshot.select_island();
-            handle.update(move |s, _| *s = snapshot);
+            handle.update(move |s, tx| {
+                *s = snapshot;
+                tx.wake_after(Duration::ZERO);
+            });
         }
         crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
     }
@@ -418,83 +426,7 @@ impl DesktopWidgetsController {
     }
     fn build_island_studio_state(&self, rt: &Arc<ShellRuntime>) -> GalleryIslandState {
         let settings = island_prefs_to_gallery_settings(&rt.island_preferences());
-        let weak = Arc::downgrade(rt);
-        let save_tx = if rt.is_headless {
-            None
-        } else {
-            let (tx, rx) = std::sync::mpsc::channel::<GalleryIslandSettings>();
-            let worker_rt = weak.clone();
-            let _ = std::thread::Builder::new()
-                .name("gallery-island-prefs".into())
-                .spawn(move || {
-                    while let Ok(mut next) = rx.recv() {
-                        while let Ok(newer) = rx.try_recv() {
-                            next = newer;
-                        }
-                        let Some(rt) = worker_rt.upgrade() else {
-                            break;
-                        };
-                        apply_gallery_island_update(&rt, next);
-                    }
-                });
-            Some(tx)
-        };
-        let on_action = Arc::new(move |action: GalleryIslandAction| {
-            let Some(rt) = weak.upgrade() else {
-                return;
-            };
-            match action {
-                GalleryIslandAction::Update(next) => {
-                    if let Some(tx) = &save_tx {
-                        let _ = tx.send(next);
-                    } else {
-                        apply_gallery_island_update(&rt, next);
-                    }
-                }
-                GalleryIslandAction::RecallAllDetached => {
-                    let detached_ids: Vec<String> = rt
-                        .island_preferences()
-                        .detached_plugins
-                        .into_iter()
-                        .map(|slot| slot.widget_id)
-                        .filter(|id| {
-                            !id.is_empty() && !shell_win32::is_builtin_island_page_id(id)
-                        })
-                        .collect();
-                    rt.recall_all_detached_islands();
-                    sync_island_plugin_mounts_for_runtime(&rt);
-                    if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
-                        handle.update(move |s, _| {
-                            s.island_studio.settings.detached_count = 0;
-                            for id in detached_ids {
-                                if !s
-                                    .island_studio
-                                    .settings
-                                    .mounted_plugins
-                                    .iter()
-                                    .any(|m| m.eq_ignore_ascii_case(&id))
-                                {
-                                    s.island_studio.settings.mounted_plugins.push(id);
-                                }
-                            }
-                        });
-                    }
-                }
-                GalleryIslandAction::OpenIslandWorkshop => {
-                    if let Some(ctrl_arc) = super::resolve_widgets_controller(&rt)
-                        && let Ok(ctrl) = ctrl_arc.lock()
-                    {
-                        ctrl.open_gallery_workshop(&rt);
-                    }
-                }
-                GalleryIslandAction::OpenIslandSettings => {
-                    rt.open_settings_page(shell_ui::settings_window::PAGE_ISLAND_GENERAL);
-                }
-                account_action => {
-                    dispatch_gallery_island_account_action(rt, account_action);
-                }
-            }
-        });
+        let on_action = build_island_action_callback(rt);
         GalleryIslandState {
             settings,
             mail_accounts: rt.island_mail_account_summaries(),
@@ -506,16 +438,98 @@ impl DesktopWidgetsController {
     }
 }
 
+fn build_island_action_callback(rt: &Arc<ShellRuntime>) -> GalleryIslandCallback {
+    let weak = Arc::downgrade(rt);
+    let save_tx = if rt.is_headless {
+        None
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel::<GalleryIslandSettings>();
+        let worker_rt = weak.clone();
+        let _ = std::thread::Builder::new()
+            .name("gallery-island-prefs".into())
+            .spawn(move || {
+                while let Ok(mut next) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        next = newer;
+                    }
+                    let Some(rt) = worker_rt.upgrade() else {
+                        break;
+                    };
+                    apply_gallery_island_update(&rt, next);
+                }
+            });
+        Some(tx)
+    };
+    Arc::new(move |action: GalleryIslandAction| {
+        let Some(rt) = weak.upgrade() else {
+            return;
+        };
+        match action {
+            GalleryIslandAction::Update(next) => {
+                if let Some(tx) = &save_tx {
+                    let _ = tx.send(next);
+                } else {
+                    apply_gallery_island_update(&rt, next);
+                }
+            }
+            GalleryIslandAction::RecallAllDetached => {
+                let detached_ids: Vec<String> = rt
+                    .island_preferences()
+                    .detached_plugins
+                    .into_iter()
+                    .map(|slot| slot.widget_id)
+                    .filter(|id| {
+                        !id.is_empty() && !shell_win32::is_builtin_island_page_id(id)
+                    })
+                    .collect();
+                rt.recall_all_detached_islands();
+                sync_island_plugin_mounts_for_runtime(&rt);
+                if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
+                    handle.update(move |s, tx| {
+                        s.island_studio.settings.detached_count = 0;
+                        for id in detached_ids {
+                            if !s
+                                .island_studio
+                                .settings
+                                .mounted_plugins
+                                .iter()
+                                .any(|m| m.eq_ignore_ascii_case(&id))
+                            {
+                                s.island_studio.settings.mounted_plugins.push(id);
+                            }
+                        }
+                        tx.wake_after(Duration::ZERO);
+                    });
+                }
+            }
+            GalleryIslandAction::OpenIslandWorkshop => {
+                if let Some(ctrl_arc) = super::resolve_widgets_controller(&rt)
+                    && let Ok(ctrl) = ctrl_arc.lock()
+                {
+                    ctrl.open_gallery_workshop(&rt);
+                }
+            }
+            GalleryIslandAction::OpenIslandSettings => {
+                rt.open_settings_page(shell_ui::settings_window::PAGE_ISLAND_GENERAL);
+            }
+            account_action => {
+                dispatch_gallery_island_account_action(rt, account_action);
+            }
+        }
+    })
+}
+
 fn push_gallery_island_accounts_feedback(rt: &ShellRuntime, feedback: Option<String>) {
     let mail_accounts = rt.island_mail_account_summaries();
     let calendar_accounts = rt.island_calendar_account_summaries();
     let ai_accounts = rt.island_ai_account_summaries();
     if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
-        handle.update(move |s, _| {
+        handle.update(move |s, tx| {
             s.island_studio.mail_accounts = mail_accounts;
             s.island_studio.calendar_accounts = calendar_accounts;
             s.island_studio.ai_accounts = ai_accounts;
             s.island_studio.account_feedback = feedback;
+            tx.wake_after(Duration::ZERO);
         });
     }
 }

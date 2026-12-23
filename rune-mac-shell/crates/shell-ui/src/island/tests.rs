@@ -1042,11 +1042,42 @@ fn bug03_bug15_bug20_catalog_filtering_page_order_hud_and_validated_jump() {
         vec![ISLAND_PAGE_NETWORK, ISLAND_PAGE_MEDIA]
     );
 
-    // Non-empty enabled_catalog_cards filters fine-grained built-in pages.
+    // Legacy enabled_catalog_cards must NOT silently filter out any of the 14 built-in islands;
+    // the 14 independent enable switches are the single source of truth.
     s.v2 = NanoIslandV2Config::all_enabled();
     s.enabled_catalog_cards = vec!["ai.quota".into(), "mail.otp".into()];
+    assert_eq!(s.available_page_ids().len(), 14);
+
+    // Independent switches strictly control built-in page visibility (including Media even when
+    // media telemetry is present).
+    s.media = Some(IslandMediaActivity {
+        playing: true,
+        title: "Track".into(),
+        ..Default::default()
+    });
+    s.config.show_media_lyrics = false;
+    s.v2 = NanoIslandV2Config {
+        enable_mail: true,
+        enable_ai_quota: true,
+        ..NanoIslandV2Config::default()
+    };
     let filtered = s.available_page_ids();
     assert_eq!(filtered, vec![ISLAND_PAGE_MAIL, ISLAND_PAGE_AI_QUOTA]);
+
+    // set_v2_config falls back active_tab_widget_id when the previously active page is turned off.
+    s.active_tab_widget_id = Some(ISLAND_PAGE_MAIL.into());
+    let mut only_quota = s.v2.clone();
+    only_quota.enable_mail = false;
+    s.set_v2_config(only_quota);
+    assert_eq!(
+        s.active_tab_widget_id.as_deref(),
+        Some(ISLAND_PAGE_AI_QUOTA)
+    );
+
+    // Restore Mail + AI Quota for open_page_and_expand validation.
+    let mut restored = s.v2.clone();
+    restored.enable_mail = true;
+    s.set_v2_config(restored);
 
     // open_page_and_expand validates page_id before setting active_tab_widget_id.
     assert!(!s.open_page_and_expand(ISLAND_PAGE_CALENDAR));

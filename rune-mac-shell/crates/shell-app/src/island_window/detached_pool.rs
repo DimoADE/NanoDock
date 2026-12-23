@@ -306,7 +306,6 @@ impl DetachedIslandPool {
         let hub_summary = format_builtin_page_summary(&entry.slot.widget_id, hub_snap);
         let hub = hub_snap.clone();
         let album_accent = hub_snap.album_accent_rgb.or(appearance.album_accent_rgb);
-        let enabled_catalog_cards = island_prefs.enabled_catalog_cards.clone();
         let show_media_lyrics = island_prefs.show_media_lyrics;
         let show_network_speed = island_prefs.show_network_speed;
         let media_update = if is_media_detached_key(&key) {
@@ -341,7 +340,7 @@ impl DetachedIslandPool {
             st.album_accent_rgb = album_accent;
             st.hub_summary = hub_summary;
             st.hub = hub;
-            st.enabled_catalog_cards = enabled_catalog_cards;
+            st.enabled_catalog_cards.clear();
             st.show_media_lyrics = show_media_lyrics;
             st.show_network_speed = show_network_speed;
             st.scale_percent = 100;

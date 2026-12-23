@@ -87,21 +87,35 @@ fn render_icon_btn(
 }
 
 fn render_top_bar(snap: &ShelfClipSnapshot, locale: UiLocale, palette: &IslandPalette) -> El {
-    let title = format!(
-        "{} ({})",
-        loc4(locale, "置物架", "暫存架", "暫存架", "File Shelf"),
-        snap.files.len()
-    );
+    let count = snap.files.len();
+    let summary = if count == 0 {
+        loc4(
+            locale,
+            "拖入文件暂存",
+            "拖入檔案暫存",
+            "拖入檔案暫存",
+            "Drop files to stage",
+        )
+        .to_owned()
+    } else if matches!(locale, UiLocale::EnUs) {
+        format!("{count} files")
+    } else {
+        format!("{count} {}", loc4(locale, "个文件", "個檔案", "個檔案", "files"))
+    };
     row()
         .key("island-shelf-top-bar")
         .w_full()
         .gap(4.0)
         .center_y()
-        .child(icon(&MacIcon::SHELF_TRAY, 12.0).color(palette.accent_hud))
+        .child(icon(&MacIcon::SHELF_TRAY, 11.5).color(palette.accent_hud))
         .child(
-            text(title)
-                .font(TextStyle::new(11.5, 650.0).tabular_nums())
-                .color(palette.text_primary),
+            text(summary)
+                .font(TextStyle::new(10.5, 560.0).tabular_nums())
+                .color(if count == 0 {
+                    palette.text_muted
+                } else {
+                    palette.text_secondary
+                }),
         )
         .child(spacer())
         .child(render_ghost_action(
@@ -213,7 +227,8 @@ fn render_shelf_file_card(
 
     col()
         .key(format!("island-shelf-card-{idx}"))
-        .grow(1.0).shrink().min_w(0.0).px(7.0).py(5.0).gap(4.0).radius(9.0).fill(palette.card_subtle_bg)
+        .grow(1.0).shrink().min_w(0.0).px(6.0).py(5.0).gap(4.0).radius(8.0)
+        .hover(palette.card_subtle_bg)
         .child(header)
         .child(open_area)
         .child(render_shelf_card_actions(idx, entry, locale, palette))
@@ -232,8 +247,6 @@ pub fn render_shelf_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             .px(12.0)
             .py(12.0)
             .gap(5.0)
-            .radius(12.0)
-            .border(1.0, palette.divider)
             .center()
             .child(icon(&MacIcon::SHELF_TRAY, 20.0).color(palette.accent_hud))
             .child(
@@ -261,9 +274,12 @@ pub fn render_shelf_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             )
     } else {
         let visible: Vec<&ShelfFileEntry> = snap.files.iter().take(MAX_VISIBLE_SHELF_SLOTS).collect();
-        let mut grid = col().key("island-shelf-slots").w_full().gap(6.0);
+        let mut grid = col().key("island-shelf-slots").w_full().gap(4.0);
         for (row_idx, chunk) in visible.chunks(SHELF_SLOTS_PER_ROW).enumerate() {
-            let mut line = row().w_full().gap(6.0);
+            if row_idx > 0 {
+                grid = grid.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.42)));
+            }
+            let mut line = row().w_full().gap(4.0);
             for (col_idx, entry) in chunk.iter().enumerate() {
                 let idx = row_idx * SHELF_SLOTS_PER_ROW + col_idx;
                 line = line.child(render_shelf_file_card(idx, entry, locale, palette));

@@ -1189,10 +1189,10 @@ fn component_library_account_management_api_summaries_upsert_delete_and_arc_call
 }
 
 #[test]
-fn claude_and_codex_local_parsers_support_stats_cache_history_and_rollout_probing() {
+fn claude_and_codex_local_parsers_keep_only_real_subscription_quotas() {
     let now = 1_750_000_000i64;
 
-    // 1. Real Claude Code `~/.claude/stats-cache.json`
+    // 1. Historical `~/.claude/stats-cache.json` contains only session/token counts, NOT quota.
     let stats_cache = json!({
         "version": 1,
         "lastComputedDate": "2026-03-10",
@@ -1211,13 +1211,10 @@ fn claude_and_codex_local_parsers_support_stats_cache_history_and_rollout_probin
         "totalSessions": 18,
         "totalMessages": 420
     });
-    let parsed_stats = parse_claude_cache_json(&stats_cache, now).expect("parse stats-cache.json");
-    assert_eq!(parsed_stats.primary_remaining_01, None);
-    assert_eq!(parsed_stats.primary_text, "本地累计 155.0K Tokens");
-    assert!(parsed_stats.secondary_text.contains("18 会话 · 420 消息"));
-    assert!(parsed_stats.secondary_text.contains("2026-03-10"));
-    assert!(parsed_stats.secondary_text.contains("$1.25"));
-    assert_eq!(parsed_stats.reset_countdown_text, "统计至 2026-03-10");
+    assert!(
+        parse_claude_cache_json(&stats_cache, now).is_err(),
+        "stats-cache.json without real quota ratios must not spoof a quota card"
+    );
 
     // 2. Claude Code statusLine / daozai-usage.json (`rate_limits.five_hour.used_percentage`)
     let statusline = json!({
@@ -1233,8 +1230,13 @@ fn claude_and_codex_local_parsers_support_stats_cache_history_and_rollout_probin
     assert_eq!(parsed_sl.primary_text, "5h 剩余 77%");
     assert_eq!(parsed_sl.secondary_text, "周额度 59%");
     assert_eq!(parsed_sl.reset_countdown_text, "1h 重置");
+    assert_eq!(parsed_sl.quota_bars.len(), 2);
+    assert_eq!(parsed_sl.quota_bars[0].label, "5h");
+    assert_eq!(parsed_sl.quota_bars[0].percent_text, "77%");
+    assert_eq!(parsed_sl.quota_bars[1].label, "周额度");
+    assert_eq!(parsed_sl.quota_bars[1].percent_text, "59%");
 
-    // 3. Claude Desktop `plan-usage-history.json`
+    // 3. Claude Desktop `plan-usage-history.json` (clean quota text, no noisy suffix)
     let history = json!({
         "version": 2,
         "samples": [
@@ -1244,18 +1246,29 @@ fn claude_and_codex_local_parsers_support_stats_cache_history_and_rollout_probin
     let parsed_hist = parse_claude_cache_json(&history, now).expect("parse plan-usage-history");
     assert!((parsed_hist.primary_remaining_01.unwrap() - 0.82).abs() < 0.001);
     assert_eq!(parsed_hist.primary_text, "5h 剩余 82%");
-    assert!(parsed_hist.secondary_text.contains("周额度 38%"));
+    assert_eq!(parsed_hist.secondary_text, "周额度 38%");
+    assert_eq!(parsed_hist.quota_bars.len(), 2);
 
-    // 4. Local `~/.claude` directory fallback probe (no quota cache, only sessions/settings)
+    // 4. Local `~/.claude` directory with only sessions/settings (no quota cache) returns None
     let claude_dir = TempDirGuard::new("claude-dir-probe");
     fs::create_dir_all(claude_dir.path().join("sessions")).unwrap();
     fs::write(claude_dir.path().join("sessions").join("s1.json"), "{}").unwrap();
     fs::write(claude_dir.path().join("settings.json"), "{}").unwrap();
-    let claude_local = probe_claude_local_dir(claude_dir.path()).expect("probe .claude dir");
-    assert_eq!(claude_local.primary_text, "本地 1 个会话");
-    assert!(claude_local.secondary_text.contains("暂无 5h 远端额度缓存"));
+    assert!(
+        probe_claude_local_dir(claude_dir.path(), now).is_none(),
+        "session/settings files without real quota cache must return None"
+    );
 
-    // 5. Local `~/.codex` directory probe: rollout JSONL with rate_limits, token fallback, and config.toml
+    // Adding a real statusline.json with rate_limits makes probe_claude_local_dir succeed
+    fs::write(
+        claude_dir.path().join("statusline.json"),
+        serde_json::to_string(&statusline).unwrap(),
+    )
+    .unwrap();
+    let claude_real = probe_claude_local_dir(claude_dir.path(), now).expect("real claude quota");
+    assert_eq!(claude_real.primary_text, "5h 剩余 77%");
+
+    // 5. Local `~/.codex` directory probe: ignores session/model/token-only files, reads real rate_limits
     let codex_dir = TempDirGuard::new("codex-dir-probe");
     let rollout_dir = codex_dir.path().join("sessions").join("2026").join("03");
     fs::create_dir_all(&rollout_dir).unwrap();
@@ -1266,12 +1279,13 @@ fn claude_and_codex_local_parsers_support_stats_cache_history_and_rollout_probin
     )
     .unwrap();
 
-    // Case A: config.toml + session_index.jsonl without rollout rate limits
-    let codex_cfg_only = probe_codex_local_dir(codex_dir.path(), now).expect("codex config fallback");
-    assert_eq!(codex_cfg_only.primary_text, "本地 2 个会话");
-    assert!(codex_cfg_only.secondary_text.contains("gpt-5.4"));
+    // Case A: config.toml + session_index.jsonl without rollout rate limits -> None
+    assert!(
+        probe_codex_local_dir(codex_dir.path(), now).is_none(),
+        "Codex session counts and model config must not spoof a quota card"
+    );
 
-    // Case B: rollout JSONL with token_usage only
+    // Case B: rollout JSONL with token_usage only -> None
     let rollout_path = rollout_dir.join("rollout-001.jsonl");
     let token_line = json!({
         "type": "event_msg",
@@ -1283,11 +1297,12 @@ fn claude_and_codex_local_parsers_support_stats_cache_history_and_rollout_probin
         }
     });
     fs::write(&rollout_path, format!("{token_line}\n")).unwrap();
-    let codex_tokens = probe_codex_local_dir(codex_dir.path(), now).expect("codex token fallback");
-    assert_eq!(codex_tokens.primary_text, "最近会话 42.5K Tokens");
-    assert!(codex_tokens.secondary_text.contains("gpt-5.4"));
+    assert!(
+        probe_codex_local_dir(codex_dir.path(), now).is_none(),
+        "Codex token usage without rate_limits must return None"
+    );
 
-    // Case C: rollout JSONL with real rate_limits
+    // Case C: rollout JSONL with real rate_limits -> succeeds with 5h + weekly quota bars
     let rate_line = json!({
         "type": "event_msg",
         "payload": {
@@ -1303,6 +1318,9 @@ fn claude_and_codex_local_parsers_support_stats_cache_history_and_rollout_probin
     assert!((codex_rate.primary_remaining_01.unwrap() - 0.80).abs() < 0.001);
     assert_eq!(codex_rate.primary_text, "5h 剩余 80%");
     assert_eq!(codex_rate.reset_countdown_text, "2h 重置");
+    assert_eq!(codex_rate.quota_bars.len(), 2);
+    assert_eq!(codex_rate.quota_bars[0].label, "5h");
+    assert_eq!(codex_rate.quota_bars[1].label, "周额度");
 }
 
 #[test]

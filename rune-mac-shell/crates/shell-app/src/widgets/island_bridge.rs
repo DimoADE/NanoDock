@@ -121,7 +121,7 @@ pub(crate) fn island_prefs_to_gallery_settings(
         im_enable_feishu: island.im_enable_feishu,
         im_enable_dingtalk: island.im_enable_dingtalk,
         wireless_low_battery_threshold: island.wireless_low_battery_threshold,
-        enabled_catalog_cards: island.enabled_catalog_cards.clone(),
+        enabled_catalog_cards: Vec::new(),
         page_order: island.page_order.clone(),
     }
 }
@@ -202,7 +202,7 @@ pub(crate) fn apply_gallery_settings_to_island_prefs(
     island.im_enable_feishu = next.im_enable_feishu;
     island.im_enable_dingtalk = next.im_enable_dingtalk;
     island.wireless_low_battery_threshold = next.wireless_low_battery_threshold;
-    island.enabled_catalog_cards = next.enabled_catalog_cards.clone();
+    island.enabled_catalog_cards.clear();
     island.page_order = next.page_order.clone();
     island.normalize();
 }

@@ -350,6 +350,11 @@ impl MailAccountDraft {
         self.imap_port = rune::TextEdit::new(port.to_string());
         self.use_windows_proxy = matches!(provider, MailProviderKind::Gmail | MailProviderKind::Outlook);
     }
+
+    pub fn toggle_password_revealed(&mut self) {
+        self.password_revealed = !self.password_revealed;
+        self.password.set_revealed(self.password_revealed);
+    }
 }
 
 /// Interactive form draft for connecting a CalDAV / Exchange calendar source.
@@ -396,6 +401,11 @@ impl CalendarAccountDraft {
         self.provider = provider;
         self.endpoint_url = rune::TextEdit::new(Self::preset_endpoint(provider));
     }
+
+    pub fn toggle_password_revealed(&mut self) {
+        self.password_revealed = !self.password_revealed;
+        self.password.set_revealed(self.password_revealed);
+    }
 }
 
 /// Interactive form draft for connecting an AI quota provider or custom relay endpoint.
@@ -430,6 +440,11 @@ impl AiAccountDraft {
         if provider != AiProviderKind::RelayCustom {
             self.endpoint_url = rune::TextEdit::default();
         }
+    }
+
+    pub fn toggle_api_key_revealed(&mut self) {
+        self.api_key_revealed = !self.api_key_revealed;
+        self.api_key.set_revealed(self.api_key_revealed);
     }
 }
 
@@ -751,6 +766,7 @@ impl GalleryIslandState {
         self.emit_action(GalleryIslandAction::UpsertMailAccount { config, password });
         self.mail_draft.password = rune::TextEdit::default();
         self.mail_draft.password.set_secure(true);
+        self.mail_draft.password_revealed = false;
         self.account_feedback = Some(
             loc(
                 locale,
@@ -801,6 +817,7 @@ impl GalleryIslandState {
         });
         self.calendar_draft.password = rune::TextEdit::default();
         self.calendar_draft.password.set_secure(true);
+        self.calendar_draft.password_revealed = false;
         self.account_feedback = Some(
             loc(
                 locale,
@@ -850,6 +867,7 @@ impl GalleryIslandState {
         });
         self.ai_draft.api_key = rune::TextEdit::default();
         self.ai_draft.api_key.set_secure(true);
+        self.ai_draft.api_key_revealed = false;
         self.account_feedback = Some(
             loc(
                 locale,

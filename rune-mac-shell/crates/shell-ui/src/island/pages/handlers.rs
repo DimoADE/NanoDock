@@ -274,6 +274,7 @@ pub(crate) fn submit_calendar_draft() -> TxHandler {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn press_select_ai_account(account_id: String) -> TxHandler {
     TxHandler::from_erased(move |mut sa, tx: &mut Tx| {
         if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {

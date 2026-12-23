@@ -100,7 +100,9 @@ pub const DEFAULT_PAGE_ORDER: &[&str] = &[
 ];
 
 /// Migrates legacy v2 combined page keys (`__daily__`, `__shelf_clip__`, `__ai__`) into their
-/// dedicated v3 split keys in place while preserving user ordering and deduplicating entries.
+/// dedicated v3 split keys in place while preserving user ordering, deduplicating entries, and
+/// appending any missing built-in v3 page keys from [`DEFAULT_PAGE_ORDER`] in default order so
+/// every one of the 14 dedicated islands remains addressable by its independent enable toggle.
 pub fn expand_legacy_page_order(raw: &[String]) -> Vec<String> {
     let has_v3_split_keys = raw.iter().any(|k| {
         matches!(
@@ -118,13 +120,17 @@ pub fn expand_legacy_page_order(raw: &[String]) -> Vec<String> {
     });
     let mut out = Vec::with_capacity(raw.len().max(DEFAULT_PAGE_ORDER.len()));
     let mut push_unique = |id: &str| {
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(id)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(id))
+        {
             out.push(id.to_owned());
         }
     };
     for entry in raw {
         match entry.trim() {
             "" => {}
+            other if other.eq_ignore_ascii_case("desk_hub") => {}
             "__daily__" => {
                 push_unique("__calendar__");
                 push_unique("__todos__");
@@ -153,11 +159,10 @@ pub fn expand_legacy_page_order(raw: &[String]) -> Vec<String> {
             other => push_unique(other),
         }
     }
-    if out.is_empty() {
-        DEFAULT_PAGE_ORDER.iter().map(|s| (*s).to_owned()).collect()
-    } else {
-        out
+    for &builtin in DEFAULT_PAGE_ORDER {
+        push_unique(builtin);
     }
+    out
 }
 
 /// Resident compact-capsule status slots (reorderable & toggleable, mirroring Daozai `bar_layout`).
@@ -262,4 +267,57 @@ pub struct IslandPageMeta {
     pub badge_count: u32,
     pub accent_rgb: [u8; 3],
     pub enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_legacy_page_order_appends_all_missing_builtin_keys() {
+        let empty = expand_legacy_page_order(&[]);
+        assert_eq!(empty.len(), DEFAULT_PAGE_ORDER.len());
+        assert_eq!(
+            empty,
+            DEFAULT_PAGE_ORDER.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+        );
+
+        let partial = vec![
+            "__mail__".to_owned(),
+            "__ai_quota__".to_owned(),
+            "desk_hub".to_owned(),
+            "custom_plugin".to_owned(),
+            "__MAIL__".to_owned(),
+        ];
+        let expanded = expand_legacy_page_order(&partial);
+        assert_eq!(expanded.len(), DEFAULT_PAGE_ORDER.len() + 1);
+        assert_eq!(&expanded[..3], &["__mail__", "__ai_quota__", "custom_plugin"]);
+        for &builtin in DEFAULT_PAGE_ORDER {
+            assert!(
+                expanded.iter().any(|k| k == builtin),
+                "missing builtin key {builtin} in {expanded:?}"
+            );
+        }
+        assert!(!expanded.iter().any(|k| k.eq_ignore_ascii_case("desk_hub")));
+
+        let legacy_v2 = vec![
+            "__daily__".to_owned(),
+            "__shelf_clip__".to_owned(),
+            "__ai__".to_owned(),
+        ];
+        let migrated = expand_legacy_page_order(&legacy_v2);
+        assert_eq!(migrated.len(), DEFAULT_PAGE_ORDER.len());
+        assert_eq!(
+            &migrated[..7],
+            &[
+                "__calendar__",
+                "__todos__",
+                "__health__",
+                "__shelf__",
+                "__clipboard__",
+                "__ai_quota__",
+                "__ai_agents__",
+            ]
+        );
+    }
 }

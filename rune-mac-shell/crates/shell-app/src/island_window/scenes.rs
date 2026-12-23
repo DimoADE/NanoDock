@@ -404,6 +404,9 @@ fn sample_v2_perf() -> SysPerfSnapshot {
             proxy_label: "Mihomo TUN".to_owned(),
             exit_region: "JP".to_owned(),
             latency_ms: Some(48),
+            network_name: "Studio-5G".to_owned(),
+            public_ip: "198.51.100.24".to_owned(),
+            ip_location: "日本 · 东京".to_owned(),
         },
     }
 }

@@ -41,7 +41,6 @@ fn im_app_label(app: ImAppKind, locale: UiLocale) -> &'static str {
 
 fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let total_unread: u32 = s.hub.devices.im_unreads.iter().map(|e| e.unread_count).sum();
-    let title = loc4(locale, "IM 消息", "IM 訊息", "IM 訊息", "IM Messages");
     let clear_all_lbl = loc4(locale, "全部清除", "全部清除", "全部清除", "Clear All");
 
     let mut bar = row()
@@ -49,12 +48,7 @@ fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale
         .w_full()
         .gap(5.0)
         .center_y()
-        .child(icon(&MacIcon::MESSAGE_DOT, 12.0).color(palette.accent_im))
-        .child(
-            text(title)
-                .font(TextStyle::new(11.5, 650.0))
-                .color(palette.text_primary),
-        );
+        .child(icon(&MacIcon::MESSAGE_DOT, 11.5).color(palette.accent_im));
 
     if total_unread > 0 {
         let count_str = if total_unread > 99 {
@@ -62,16 +56,29 @@ fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale
         } else {
             total_unread.to_string()
         };
+        let suffix = loc4(locale, "条未读", "則未讀", "條未讀", "unread");
+        bar = bar
+            .child(
+                el().px(5.5)
+                    .py(1.0)
+                    .radius(6.0)
+                    .fill(palette.accent_danger.alpha(0.18))
+                    .child(
+                        text(count_str)
+                            .font(TextStyle::new(10.0, 680.0).features("'tnum' 1"))
+                            .color(palette.accent_danger),
+                    ),
+            )
+            .child(
+                text(suffix)
+                    .font(TextStyle::new(10.5, 560.0))
+                    .color(palette.text_secondary),
+            );
+    } else {
         bar = bar.child(
-            el().px(5.5)
-                .py(1.0)
-                .radius(6.0)
-                .fill(palette.accent_danger.alpha(0.18))
-                .child(
-                    text(count_str)
-                        .font(TextStyle::new(10.0, 680.0).features("'tnum' 1"))
-                        .color(palette.accent_danger),
-                ),
+            text(loc4(locale, "暂无未读", "尚無未讀", "暫無未讀", "No unread"))
+                .font(TextStyle::new(10.5, 540.0))
+                .color(palette.text_muted),
         );
     }
 

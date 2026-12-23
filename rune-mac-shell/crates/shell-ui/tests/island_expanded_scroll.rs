@@ -142,7 +142,7 @@ fn nano_island_expanded_pages_render_past_legacy_scroll_caps() {
     assert!(rt.find("island-clip-row-9").is_some());
 
     let rt = render_page(s.clone(), ISLAND_PAGE_AI_QUOTA, |_| {});
-    assert!(rt.find("island-ai-acct-pill-6").is_some());
+    assert!(rt.find("island-ai-quota-row-6").is_some());
     let rt = render_page(s.clone(), ISLAND_PAGE_AI_AGENTS, |_| {});
     assert!(rt.find("island-ai-agent-card-5").is_some());
 

@@ -1,11 +1,13 @@
 //! NanoIsland v3 Page 9: Dedicated Local AI Coding Agent Board Island.
 //!
-//! Monitors Claude Code, Codex CLI, Cursor, Antigravity & Windsurf sessions with 1-click focus.
+//! Monitors Claude Code, Codex CLI, Cursor, Antigravity & Windsurf sessions with 1-click focus
+//! and crisp vector brand icons.
 
 use macos_kit::icons::MacIcon;
 use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use shell_island_core::{AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, IslandAction};
 
+use crate::brand_icons::render_ai_agent_icon;
 use crate::colors::IslandPalette;
 use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
@@ -51,6 +53,7 @@ fn agent_status_visual(
 }
 
 fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
+    let total = s.hub.ai.agents.len();
     let active_count = s
         .hub
         .ai
@@ -58,11 +61,25 @@ fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale
         .iter()
         .filter(|a| !matches!(a.status, AiAgentStatus::Idle))
         .count();
-    let title = format!(
-        "{} ({active_count}/{})",
-        loc4(locale, "Agent 看板", "Agent 看板", "Agent 看板", "AI Agents"),
-        s.hub.ai.agents.len()
-    );
+    let summary = if total == 0 {
+        loc4(
+            locale,
+            "暂无活跃 Agent",
+            "尚無活躍 Agent",
+            "暫無活躍 Agent",
+            "No active agents",
+        )
+        .to_owned()
+    } else if locale == UiLocale::EnUs {
+        format!("{active_count} active · {total} total")
+    } else {
+        format!(
+            "{active_count} {} · {} {total} {}",
+            loc4(locale, "运行中", "執行中", "運行中", "active"),
+            loc4(locale, "共", "共", "共", ""),
+            loc4(locale, "项", "項", "項", "total"),
+        )
+    };
     let refresh_lbl = loc4(locale, "刷新", "重新整理", "重新整理", "Refresh");
 
     row()
@@ -70,11 +87,11 @@ fn render_top_bar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale
         .w_full()
         .gap(5.0)
         .center_y()
-        .child(icon(&MacIcon::TERMINAL, 12.0).color(palette.accent_ai))
         .child(
-            text(title)
-                .font(TextStyle::new(11.5, 650.0).features("'tnum' 1"))
-                .color(palette.text_primary),
+            text(summary)
+                .font(TextStyle::new(10.5, 560.0).features("'tnum' 1"))
+                .color(palette.text_secondary)
+                .truncate(),
         )
         .child(spacer())
         .child(
@@ -108,9 +125,31 @@ fn render_agent_dismiss_btn(
     el().key(format!("island-ai-agent-dismiss-{idx}"))
         .role("button")
         .label(loc4(locale, "清除已完成", "清除已完成", "清除已完成", "Dismiss"))
-        .size(22.0, 22.0).radius(6.0).hover(palette.pill_button_bg).center().hit()
-        .on_press(press_hub_action(IslandAction::Ai(AiAction::DismissCompletedAgent(session_id))))
+        .size(22.0, 22.0)
+        .radius(6.0)
+        .hover(palette.pill_button_bg)
+        .center()
+        .hit()
+        .on_press(press_hub_action(IslandAction::Ai(
+            AiAction::DismissCompletedAgent(session_id),
+        )))
         .child(icon(&MacIcon::XMARK, 11.0).color(palette.text_muted))
+}
+
+fn render_agent_status_pill(status_color: Color, status_text: &'static str) -> El {
+    row()
+        .px(6.0)
+        .py(1.5)
+        .gap(4.0)
+        .radius(6.0)
+        .fill(status_color.alpha(0.16))
+        .center_y()
+        .child(el().size(5.0, 5.0).radius(2.5).fill(status_color))
+        .child(
+            text(status_text)
+                .font(TextStyle::new(9.5, 640.0))
+                .color(status_color),
+        )
 }
 
 fn render_agent_row(
@@ -133,25 +172,69 @@ fn render_agent_row(
     };
 
     let focus_row = row()
-        .key(format!("island-ai-agent-focus-{idx}")).role("button")
-        .label(format!("{} {headline}", loc4(locale, "切到窗口", "切回視窗", "切回視窗", "Focus")))
-        .grow(1.0).shrink().min_w(0.0).px(5.0).py(4.5).gap(8.0).radius(8.0)
-        .hover(palette.card_subtle_bg).center_y().hit()
-        .on_press(press_hub_action(IslandAction::Ai(AiAction::FocusAgentWindow(agent.target_hwnd))))
-        .child(el().size(7.0, 7.0).radius(3.5).fill(status_color))
+        .key(format!("island-ai-agent-focus-{idx}"))
+        .role("button")
+        .label(format!(
+            "{} {headline}",
+            loc4(locale, "切到窗口", "切回視窗", "切回視窗", "Focus")
+        ))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .px(5.0)
+        .py(4.5)
+        .gap(8.0)
+        .radius(8.0)
+        .hover(palette.card_subtle_bg)
+        .center_y()
+        .hit()
+        .on_press(press_hub_action(IslandAction::Ai(
+            AiAction::FocusAgentWindow(agent.target_hwnd),
+        )))
+        .child(render_ai_agent_icon(agent.kind, 22.0, 6.0))
         .child(
-            col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
                 .child(
-                    row().w_full().gap(6.0).center_y()
-                        .child(text(headline).font(TextStyle::new(11.5, 620.0)).color(palette.text_primary).truncate().grow(1.0).shrink().min_w(0.0))
-                        .child(el().px(6.0).py(1.5).radius(6.0).fill(status_color.alpha(0.16)).child(text(status_text).font(TextStyle::new(9.5, 640.0)).color(status_color))),
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(headline)
+                                .font(TextStyle::new(11.5, 620.0))
+                                .color(palette.text_primary)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(render_agent_status_pill(status_color, status_text)),
                 )
-                .child(text(detail).font(TextStyle::new(10.5, 480.0)).color(palette.text_secondary).truncate()),
+                .child(
+                    text(detail)
+                        .font(TextStyle::new(10.5, 480.0))
+                        .color(palette.text_secondary)
+                        .truncate(),
+                ),
         );
 
-    let mut card = row().key(format!("island-ai-agent-card-{idx}")).w_full().gap(4.0).center_y().child(focus_row);
+    let mut card = row()
+        .key(format!("island-ai-agent-card-{idx}"))
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(focus_row);
     if agent.status == AiAgentStatus::Completed {
-        card = card.child(render_agent_dismiss_btn(agent.session_id.clone(), idx, palette, locale));
+        card = card.child(render_agent_dismiss_btn(
+            agent.session_id.clone(),
+            idx,
+            palette,
+            locale,
+        ));
     }
     card
 }
@@ -213,7 +296,7 @@ pub fn render_ai_agents_page(s: &NanoIslandState, palette: &IslandPalette) -> El
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(6.0)
+        .gap(5.0)
         .child(render_top_bar(s, palette, locale))
         .child(body)
 }

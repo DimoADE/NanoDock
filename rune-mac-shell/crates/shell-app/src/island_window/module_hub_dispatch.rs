@@ -148,8 +148,8 @@ impl IslandModuleHub {
                 handled
             }
             SenseAction::RefreshNetworkProxy => {
-                self.trigger_network_rtt_probe(true);
                 self.sample_perf_if_due(true);
+                self.trigger_network_rtt_probe(true);
                 true
             }
             SenseAction::ToggleCaptureExclude => {
@@ -341,7 +341,7 @@ impl IslandModuleHub {
             (subtab, force || subtab == 1)
         };
         let rt = self.upgrade_runtime();
-        let cached_latency_ms = self.network_rtt.cached_latency_ms();
+        let net_probe = self.network_rtt.cached_snapshot();
         let perf = {
             let mut sampler_guard = self
                 .perf_sampler
@@ -353,7 +353,7 @@ impl IslandModuleHub {
                 subtab,
                 include_details,
                 rt.as_deref(),
-                cached_latency_ms,
+                &net_probe,
             )
         };
         let mut st = self.lock_state();
@@ -383,18 +383,36 @@ impl IslandModuleHub {
         let handle_arc = Arc::clone(&self.island_handle);
         self.network_rtt
             .maybe_trigger_async(is_online, tun_active, force, move || {
-                let measured = rtt_arc.cached_latency_ms();
-                let mut st = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                if st.flags.perf && st.cached_perf.proxy.latency_ms != measured {
-                    st.cached_perf.proxy.latency_ms = measured;
-                    drop(st);
-                    if let Some(h) = handle_arc
+                let measured = rtt_arc.cached_snapshot();
+                let updated_proxy = {
+                    let mut st = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !st.flags.perf {
+                        None
+                    } else {
+                        let proxy = &mut st.cached_perf.proxy;
+                        let changed = proxy.latency_ms != measured.latency_ms
+                            || proxy.public_ip != measured.public_ip
+                            || proxy.ip_location != measured.ip_location;
+                        if changed {
+                            proxy.latency_ms = measured.latency_ms;
+                            proxy.public_ip = measured.public_ip;
+                            proxy.ip_location = measured.ip_location;
+                            Some(proxy.clone())
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(proxy) = updated_proxy
+                    && let Some(h) = handle_arc
                         .read()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone()
-                    {
-                        h.update(|_, tx| tx.wake_after(Duration::ZERO));
-                    }
+                {
+                    h.update(move |ui_state, tx| {
+                        ui_state.hub.perf.proxy = proxy;
+                        tx.wake_after(Duration::ZERO);
+                    });
                 }
             });
     }

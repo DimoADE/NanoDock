@@ -8,7 +8,7 @@ use shell_compositor::island_surface::{
 };
 use shell_compositor::{BackdropStyle, RectPx};
 use shell_island_core::{
-    DEFAULT_PAGE_ORDER, DEFAULT_RESIDENT_ORDER, IslandResidentKind, expand_legacy_page_order,
+    DEFAULT_RESIDENT_ORDER, IslandResidentKind, expand_legacy_page_order,
 };
 use shell_ui::MenuBarTriggerKind;
 use shell_ui::island::{
@@ -52,11 +52,7 @@ pub(crate) fn prefs_to_ui_config(prefs: &NanoIslandPreferences) -> NanoIslandCon
 /// Converts persistent [`NanoIslandPreferences`] v2/v3 modular switches, ordering, and display
 /// protection flags into pure-UI [`NanoIslandV2Config`].
 pub(crate) fn prefs_to_v2_config(prefs: &NanoIslandPreferences) -> NanoIslandV2Config {
-    let page_order: Vec<String> = if prefs.page_order.is_empty() {
-        DEFAULT_PAGE_ORDER.iter().map(|s| (*s).to_owned()).collect()
-    } else {
-        expand_legacy_page_order(&prefs.page_order)
-    };
+    let page_order = expand_legacy_page_order(&prefs.page_order);
     let mut resident_order: Vec<IslandResidentKind> = prefs
         .resident_order
         .iter()

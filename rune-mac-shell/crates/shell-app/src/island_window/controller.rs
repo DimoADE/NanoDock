@@ -908,7 +908,6 @@ impl NanoIslandController {
         let rm_flag = self.reduce_motion;
         let blur = self.blur_percent;
         let locale = self.locale;
-        let enabled_catalog_cards = self.prefs.enabled_catalog_cards.clone();
         let cards_and_ids =
             try_build_plugin_cards_and_ids(&self.prefs.mounted_plugins, runtime, locale);
         if let Some(h) = &self.island_handle {
@@ -918,15 +917,21 @@ impl NanoIslandController {
                 st.reduce_motion = rm_flag;
                 st.blur_percent = blur;
                 st.locale = locale;
+                st.enabled_catalog_cards.clear();
                 st.apply_config(ui_cfg);
                 st.set_v2_config(v2_cfg);
-                st.enabled_catalog_cards = enabled_catalog_cards;
                 st.set_hub_snapshot(hub_snap);
-                st.sync_compact_width_target(false);
                 if let Some((cards, ids)) = cards_and_ids {
                     st.mounted_cards = cards;
                     st.plugin_instance_ids = ids;
                 }
+                if let Some(active) = &st.active_tab_widget_id {
+                    let pages = st.available_page_ids();
+                    if !pages.iter().any(|id| id == active) {
+                        st.active_tab_widget_id = pages.into_iter().next();
+                    }
+                }
+                st.sync_compact_width_target(false);
                 if st.auto_hide_timer_secs.is_some() || st.is_bounds_animating() {
                     tx.wake_after(Duration::ZERO);
                 }

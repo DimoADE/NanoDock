@@ -181,7 +181,7 @@ pub(crate) fn build_initial_detached_state(
     initial.tree = tree;
     initial.hub_summary = format_builtin_page_summary(&slot.widget_id, hub_snap);
     initial.hub = hub_snap.clone();
-    initial.enabled_catalog_cards = island_prefs.enabled_catalog_cards.clone();
+    initial.enabled_catalog_cards.clear();
     initial.show_media_lyrics = island_prefs.show_media_lyrics;
     initial.show_network_speed = island_prefs.show_network_speed;
     if is_media_detached_key(&key) && island_prefs.show_media_lyrics {
