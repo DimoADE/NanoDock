@@ -225,17 +225,17 @@ pub static AI_WINDSURF_ICON: Icon = Icon {
 #[inline]
 pub fn ai_provider_brand_icon(provider: AiProviderKind) -> (&'static Icon, [u8; 3], [u8; 3]) {
     match provider {
-        AiProviderKind::Claude => (&AI_CLAUDE_ICON, [224, 126, 92], [198, 96, 62]),
-        AiProviderKind::Codex => (&AI_CODEX_ICON, [26, 184, 144], [12, 138, 106]),
-        AiProviderKind::Antigravity => (&AI_ANTIGRAVITY_ICON, [118, 122, 255], [76, 78, 224]),
-        AiProviderKind::Gemini => (&AI_GEMINI_ICON, [82, 148, 255], [126, 88, 246]),
-        AiProviderKind::DeepSeek => (&AI_DEEPSEEK_ICON, [88, 82, 242], [58, 52, 206]),
+        AiProviderKind::Claude => (&AI_CLAUDE_ICON, [217, 119, 87], [198, 96, 62]),
+        AiProviderKind::Codex => (&AI_CODEX_ICON, [16, 163, 127], [12, 138, 106]),
+        AiProviderKind::Antigravity => (&AI_ANTIGRAVITY_ICON, [66, 133, 244], [49, 134, 255]),
+        AiProviderKind::Gemini => (&AI_GEMINI_ICON, [71, 150, 227], [139, 92, 246]),
+        AiProviderKind::DeepSeek => (&AI_DEEPSEEK_ICON, [77, 107, 254], [58, 82, 228]),
         AiProviderKind::Kimi => (&AI_KIMI_ICON, [68, 144, 255], [38, 102, 232]),
-        AiProviderKind::GrokBot => (&AI_GROK_ICON, [168, 88, 248], [118, 50, 214]),
-        AiProviderKind::GlmCodingPlan => (&AI_GLM_ICON, [24, 174, 244], [8, 122, 212]),
+        AiProviderKind::GrokBot => (&AI_GROK_ICON, [196, 181, 253], [168, 85, 247]),
+        AiProviderKind::GlmCodingPlan => (&AI_GLM_ICON, [56, 89, 255], [38, 122, 244]),
         AiProviderKind::Kiro => (&AI_KIRO_ICON, [148, 102, 255], [104, 60, 224]),
         AiProviderKind::Doubao => (&AI_DOUBAO_ICON, [250, 82, 114], [216, 44, 82]),
-        AiProviderKind::MiniMaxCodingPlan => (&AI_MINIMAX_ICON, [242, 84, 162], [204, 46, 126]),
+        AiProviderKind::MiniMaxCodingPlan => (&AI_MINIMAX_ICON, [242, 84, 162], [226, 22, 126]),
         AiProviderKind::OpenCodeGo => (&AI_OPENCODE_ICON, [248, 168, 28], [214, 124, 8]),
         AiProviderKind::WorkBuddy => (&AI_WORKBUDDY_ICON, [42, 204, 112], [18, 160, 80]),
         AiProviderKind::RelayCustom => (&AI_RELAY_ICON, [28, 196, 180], [12, 148, 138]),
@@ -249,7 +249,7 @@ pub fn ai_agent_brand_icon(kind: AiAgentKind) -> (&'static Icon, [u8; 3], [u8; 3
         AiAgentKind::ClaudeCode => ai_provider_brand_icon(AiProviderKind::Claude),
         AiAgentKind::CodexCli => ai_provider_brand_icon(AiProviderKind::Codex),
         AiAgentKind::Antigravity => ai_provider_brand_icon(AiProviderKind::Antigravity),
-        AiAgentKind::Cursor => (&AI_CURSOR_ICON, [64, 74, 96], [30, 36, 52]),
+        AiAgentKind::Cursor => (&AI_CURSOR_ICON, [186, 196, 214], [140, 152, 174]),
         AiAgentKind::Windsurf => (&AI_WINDSURF_ICON, [22, 204, 176], [10, 146, 144]),
     }
 }
@@ -275,16 +275,27 @@ fn render_brand_squircle_badge(
         )
 }
 
-/// Renders a crisp vector squircle brand icon for an [`AiProviderKind`].
-pub fn render_ai_provider_icon(provider: AiProviderKind, size_dip: f32, radius_dip: f32) -> El {
-    let (svg, top, bot) = ai_provider_brand_icon(provider);
-    render_brand_squircle_badge(svg, top, bot, size_dip, radius_dip)
+fn render_clean_brand_glyph(svg: &'static Icon, rgb: [u8; 3], size_dip: f32) -> El {
+    el().size(size_dip, size_dip)
+        .center()
+        .motion(Spring::NONE)
+        .child(
+            icon(svg, size_dip * 0.86)
+                .color(island_rgb_color(rgb, 1.0))
+                .motion(Spring::NONE),
+        )
 }
 
-/// Renders a crisp vector squircle brand icon for a local [`AiAgentKind`].
-pub fn render_ai_agent_icon(kind: AiAgentKind, size_dip: f32, radius_dip: f32) -> El {
-    let (svg, top, bot) = ai_agent_brand_icon(kind);
-    render_brand_squircle_badge(svg, top, bot, size_dip, radius_dip)
+/// Renders a clean, frameless official vector brand icon for an [`AiProviderKind`].
+pub fn render_ai_provider_icon(provider: AiProviderKind, size_dip: f32, _radius_dip: f32) -> El {
+    let (svg, color_rgb, _) = ai_provider_brand_icon(provider);
+    render_clean_brand_glyph(svg, color_rgb, size_dip)
+}
+
+/// Renders a clean, frameless official vector brand icon for a local [`AiAgentKind`].
+pub fn render_ai_agent_icon(kind: AiAgentKind, size_dip: f32, _radius_dip: f32) -> El {
+    let (svg, color_rgb, _) = ai_agent_brand_icon(kind);
+    render_clean_brand_glyph(svg, color_rgb, size_dip)
 }
 
 /// Returns `(svg_icon, top_rgb, bot_rgb)` for a supported IM application's squircle badge.
