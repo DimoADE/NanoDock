@@ -882,7 +882,7 @@ impl PopoverState {
         };
     }
 
-    /// Returns the logical `(width_dip, height_dip)` of the popover glass card itself.
+    /// Returns the logical content canvas, including space reserved for cascading menus.
     pub fn card_size_dip(&self) -> (f32, f32) {
         if let Some(layout) = self.active_menu_layout_dip() {
             return layout.total_size;
@@ -912,14 +912,12 @@ impl PopoverState {
         let m = self.shadow_margin_dip.max(0.0);
         let lx = window_x_dip - m;
         let ly = window_y_dip - m;
-        if let Some(layout) = self.active_menu_layout_dip()
-            && let Some(sr) = layout.submenu_rect
-        {
+        if let Some(layout) = self.active_menu_layout_dip() {
             let in_r = |r: [f32; 4]| {
                 lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
             };
             return in_r(layout.parent_rect)
-                || in_r(sr)
+                || layout.submenu_rect.is_some_and(in_r)
                 || layout.bridge_rect.is_some_and(in_r);
         }
         let (cw, ch) = self.card_size_dip();

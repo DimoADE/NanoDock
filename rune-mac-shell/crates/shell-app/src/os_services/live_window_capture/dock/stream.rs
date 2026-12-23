@@ -20,7 +20,7 @@ use super::super::d3d11::shared_bgra_d3d11_device;
 use super::super::frame::AcquiredWgcFrame;
 use super::Target;
 use super::composite::run_persistent_window_compositor;
-use super::crop::same_capture_session;
+use super::crop::{CopyPlan, copy_and_clamp_edges, ensure_bgra_texture, same_capture_session};
 use super::source::{OpenedSource, Source};
 
 pub(super) const MOTION_TAIL: Duration = Duration::from_millis(260);
@@ -172,7 +172,7 @@ fn apply_rate_mode(session: &Session, current: &mut RateMode, next: RateMode) {
 }
 
 struct CaptureRig {
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     bridge: D3d11FrameBridge,
     _wrapped: IDirect3DDevice,
@@ -245,7 +245,7 @@ fn setup_capture_rig(item: GraphicsCaptureItem, size: SizeInt32) -> Result<Captu
         .SetMinUpdateInterval(RateMode::Idle20.min_interval());
     session.capture.StartCapture().map_err(win_error)?;
     Ok(CaptureRig {
-        _device: device,
+        device,
         context,
         bridge,
         _wrapped: wrapped,
@@ -293,9 +293,11 @@ fn run_monitor_stream(
     mut target: Target,
     mut rig: CaptureRig,
     size: SizeInt32,
-    crop: [u32; 4],
+    plan: CopyPlan,
     io: StreamIo<'_>,
 ) -> Result<StreamExit, String> {
+    let crop = plan.source_rect();
+    let mut staging = None;
     let win_error = |err: windows_core::Error| err.to_string();
     let mut mode = RateMode::Idle20;
     let mut serial = 0u64;
@@ -382,9 +384,15 @@ fn run_monitor_stream(
         {
             return Err(err);
         }
-        let texture = rig
-            .bridge
-            .import_slice_rect(&rig.context, &frame.texture()?, 0, crop)?;
+        let source = frame.texture()?;
+        let texture = match plan {
+            CopyPlan::Direct { crop } => rig.bridge.import_slice_rect(&rig.context, &source, 0, crop)?,
+            CopyPlan::Padded { src, dst, dst_size } => {
+                let tex = ensure_bgra_texture(&rig.device, &mut staging, dst_size)?;
+                copy_and_clamp_edges(&rig.context, &source, tex, src, dst, dst_size);
+                rig.bridge.import_slice(&rig.context, tex, 0)?
+            }
+        };
         serial += 1;
         io.surface.push_shared(texture, serial)?;
     }
@@ -406,9 +414,9 @@ pub(super) fn stream(
         return run_persistent_window_compositor(target, io);
     }
     match source.open(target)? {
-        OpenedSource::Monitor { item, size, crop } => {
+        OpenedSource::Monitor { item, size, plan } => {
             let rig = setup_capture_rig(item, size)?;
-            run_monitor_stream(target, rig, size, crop, io)
+            run_monitor_stream(target, rig, size, plan, io)
         }
     }
 }
@@ -416,7 +424,52 @@ pub(super) fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::os_services::live_window_capture::dock::crop::crop_rect;
+    use crate::os_services::live_window_capture::dock::crop::{crop_rect, plan_monitor_copy};
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn monitor_copy_preserves_parent_pixels_when_reserved_canvas_crosses_either_edge() {
+        let mut monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mut target = Target {
+            allow_screenshots: false,
+            pos: (1464, 170),
+            size: (468, 259),
+            monitor_anchor: Some([1464, 170, 1732, 429]),
+            hwnd: 1,
+            active: true,
+            lens: [1464, 170, 1732, 429],
+        };
+        let size = (1920, 1080);
+        let plan = |t, m| plan_monitor_copy(t, m, size);
+        assert_eq!(
+            plan(target, monitor),
+            Some(CopyPlan::Padded {
+                src: [1464, 170, 456, 259],
+                dst: [0, 0],
+                dst_size: [468, 259],
+            })
+        );
+        assert_eq!(plan(Target { monitor_anchor: None, ..target }, monitor), None);
+        target.size.0 = 440;
+        assert_eq!(plan(target, monitor), Some(CopyPlan::Direct { crop: [1464, 170, 440, 259] }));
+
+        monitor.left = -1920;
+        monitor.right = 0;
+        target.pos.0 = -1932;
+        target.monitor_anchor = Some([-1760, 170, -1492, 429]);
+        assert_eq!(
+            plan(target, monitor),
+            Some(CopyPlan::Padded {
+                src: [0, 170, 428, 259],
+                dst: [12, 0],
+                dst_size: [440, 259],
+            })
+        );
+        let old = target;
+        target.monitor_anchor = Some([-1932, 170, -1664, 429]);
+        assert!(!same_capture_session(old, target));
+        assert_eq!(plan(target, monitor), None);
+    }
 
     #[test]
     fn screen_crop_and_damage_use_monitor_local_physical_pixels() {
@@ -427,6 +480,7 @@ mod tests {
             pos: (-1440, 860),
             size: (900, 220),
             lens: [-1400, 960, -580, 1070],
+            monitor_anchor: None,
         };
         let crop = crop_rect(target, (-1920, 0), (1920, 1080)).unwrap();
         assert_eq!(crop, [480, 860, 900, 220]);

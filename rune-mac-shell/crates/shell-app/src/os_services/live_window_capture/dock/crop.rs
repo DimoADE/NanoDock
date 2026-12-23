@@ -31,6 +31,7 @@ pub(super) fn same_capture_session(a: Target, b: Target) -> bool {
     a.hwnd == b.hwnd
         && a.pos == b.pos
         && a.size == b.size
+        && a.monitor_anchor == b.monitor_anchor
         && a.allow_screenshots == b.allow_screenshots
         && a.active == b.active
 }
@@ -72,6 +73,26 @@ impl CopyPlan {
             Self::Padded { src, .. } => src,
         }
     }
+}
+
+pub(super) fn plan_monitor_copy(
+    target: Target,
+    monitor: RECT,
+    size: (i32, i32),
+) -> Option<CopyPlan> {
+    let origin = (monitor.left, monitor.top);
+    if let Some(crop) = crop_rect(target, origin, size) {
+        return Some(CopyPlan::Direct { crop });
+    }
+    // Never mask a bad crop of the original parent. Only the additional canvas may overflow.
+    let [left, top, right, bottom] = target.monitor_anchor?;
+    let parent = Target {
+        pos: (left, top),
+        size: (right.checked_sub(left)?, bottom.checked_sub(top)?),
+        ..target
+    };
+    crop_rect(parent, origin, size)?;
+    plan_window_copy(target, monitor, origin, size)
 }
 
 pub(super) fn plan_window_copy(
@@ -492,6 +513,7 @@ mod tests {
             pos: (1131, 1880),
             size: (1577, 280),
             lens: [1180, 2037, 2659, 2149],
+            monitor_anchor: None,
             allow_screenshots: true,
             active: true,
         }

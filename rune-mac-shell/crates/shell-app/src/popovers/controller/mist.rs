@@ -224,9 +224,12 @@ impl PopoverController {
         Ok(())
     }
 
-    /// Reveals a deferred `CenterMist` surface on the exact vsync that Rune uncloaks the lazily
-    /// created `PopoverWindow` after Frame 0 presents, eliminating the pre-frame dark veil flash.
+    /// Commit native changes that must not affect the previous popover frame.
     pub fn on_frame_drawn(&mut self) {
+        if let Some(clip) = self.pending_menu_clip.take() {
+            self.apply_menu_clip(Some(clip));
+        }
+        // Reveal CenterMist only once Rune has presented the first popover frame.
         if !self.pending_mist_reveal {
             return;
         }

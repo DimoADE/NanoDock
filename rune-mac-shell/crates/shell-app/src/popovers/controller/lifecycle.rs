@@ -357,6 +357,8 @@ impl PopoverController {
         self.backdrop = None;
         self.surface_subclass = None;
         self.hwnd = 0;
+        self.menu_clip = None;
+        self.pending_menu_clip = None;
         self.window_handle = None;
         self.deferred_release_at = None;
         runtime.set_popover_hwnd(0);
@@ -443,6 +445,7 @@ impl PopoverController {
         self.stop_glass_capture(Some(runtime));
         self.active_content = None;
         self.active_card_rect_px = None;
+        self.pending_menu_clip = None;
         self.active_open_submenu = None;
         self.active_submenu_card_rect_px = None;
         self.active_parent_card_rect_px = None;
@@ -616,6 +619,7 @@ impl PopoverController {
         self.stop_glass_capture(Some(runtime));
         self.active_content = None;
         self.active_card_rect_px = None;
+        self.pending_menu_clip = None;
         self.active_open_submenu = None;
         self.active_submenu_card_rect_px = None;
         self.active_parent_card_rect_px = None;

@@ -568,14 +568,14 @@ impl PopoverController {
         runtime.set_window_fan_open(is_window_fan);
 
         if self.hwnd == 0 {
-            let card_rect_px = compute_popover_rect_px(anchor, size_dip, pre_monitor, pre_scale);
-            self.active_card_rect_px = Some(card_rect_px);
+            self.active_card_rect_px = Some(parent_card_rect_px);
+            let (outer_rect_px, _) = self.initial_window_rects(parent_card_rect_px, pre_scale);
             if !self.release_on_close {
                 let frame_dip = [
-                    card_rect_px.left as f32 / pre_scale,
-                    card_rect_px.top as f32 / pre_scale,
-                    size_dip.0.max(1.0),
-                    size_dip.1.max(1.0),
+                    outer_rect_px.left as f32 / pre_scale,
+                    outer_rect_px.top as f32 / pre_scale,
+                    outer_rect_px.width() as f32 / pre_scale,
+                    outer_rect_px.height() as f32 / pre_scale,
                 ];
                 runtime.popover_handle.update(move |_, tx| {
                     tx.instant();
@@ -584,11 +584,6 @@ impl PopoverController {
                 runtime.popover_handle.show();
                 return;
             }
-            let (outer_rect_px, _) = expand_card_rect_with_shadow_margin_px(
-                card_rect_px,
-                shadow_margin,
-                pre_scale,
-            );
             self.pending_show = Some(pending);
             runtime
                 .popover_handle
@@ -625,7 +620,7 @@ impl PopoverController {
         let card_rect_px =
             compute_popover_rect_px(pending.anchor, pending.size_dip, monitor, scale);
         let (outer_rect_px, inner_card_client_rect_px) =
-            expand_card_rect_with_shadow_margin_px(card_rect_px, self.active_shadow_margin(), scale);
+            self.initial_window_rects(card_rect_px, scale);
         self.active_card_rect_px = Some(card_rect_px);
         self.active_parent_card_rect_px = Some(card_rect_px);
         self.active_submenu_card_rect_px = None;
@@ -664,6 +659,8 @@ impl PopoverController {
         );
 
         let _ = sync_window_click_through_ex_style(self.hwnd, pending.source.is_tooltip());
+        self.pending_menu_clip = None;
+        self.apply_menu_clip(self.menu_clip_for(outer_rect_px, card_rect_px, scale));
         if let Some(wh) = &self.window_handle {
             wh.resize_instant((outer_w_dip, outer_h_dip));
             wh.set_position((outer_rect_px.left, outer_rect_px.top));
@@ -909,15 +906,17 @@ impl PopoverController {
             && !effective_frosted
             && self.hwnd != 0
             && !self.is_window_fan_open();
+        let anchor = self.menu_monitor_anchor(outer_rect_px);
         if want_liquid && let Some(capture) = &mut self.capture {
-            capture.sync_with_lens(
-                self.hwnd,
-                (outer_rect_px.left, outer_rect_px.top),
-                (outer_rect_px.width(), outer_rect_px.height()),
-                Some(lens_rect_px),
-                true,
-                self.allow_screenshots,
-            );
+            let pos = (outer_rect_px.left, outer_rect_px.top);
+            let size = (outer_rect_px.width(), outer_rect_px.height());
+            if let Some(parent) = anchor {
+                capture.sync_monitor_canvas(self.hwnd, pos, size, parent);
+            } else {
+                capture.sync_with_lens(
+                    self.hwnd, pos, size, Some(lens_rect_px), true, self.allow_screenshots,
+                );
+            }
         } else if let Some(capture) = &mut self.capture {
             capture.stop();
         }
@@ -953,9 +952,7 @@ impl PopoverController {
             return;
         };
         let scale = self.dpi_scale.max(0.5);
-        let shadow_margin = self.shadow_margin(content);
-        let (outer_rect_px, inner_card_client) =
-            expand_card_rect_with_shadow_margin_px(card_rect_px, shadow_margin, scale);
+        let (outer_rect_px, inner_card_client) = self.initial_window_rects(card_rect_px, scale);
         let card_offset_dip = (
             inner_card_client.left as f32 / scale,
             inner_card_client.top as f32 / scale,
