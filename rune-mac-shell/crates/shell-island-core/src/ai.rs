@@ -73,6 +73,19 @@ pub struct AiRelayScriptConfig {
     pub allow_localhost: bool,
 }
 
+/// Structured single quota window progress bar rendered inside an [`AiQuotaEntry`] card
+/// (e.g. `Gemini 5h`, `Gemini 1 week`, `Claude & GPT 5h`, `Claude & GPT 1 week`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiQuotaBar {
+    pub label: String,
+    pub remaining_01: f32,
+    pub percent_text: String,
+    #[serde(default)]
+    pub reset_countdown_text: String,
+    #[serde(default)]
+    pub accent_rgb: Option<[u8; 3]>,
+}
+
 /// Normalized quota/balance card for a single configured AI account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiQuotaEntry {
@@ -88,6 +101,9 @@ pub struct AiQuotaEntry {
     /// Secondary window or breakdown (e.g. `周额度 64% · 2h15m 重置`).
     pub secondary_text: String,
     pub reset_countdown_text: String,
+    /// Optional structured multi-window bars rendered in a 2-column grid under a unified agent card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_bars: Vec<AiQuotaBar>,
     pub healthy: bool,
     pub error_hint: Option<String>,
     pub updated_unix_secs: i64,

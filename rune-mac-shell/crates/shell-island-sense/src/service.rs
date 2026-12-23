@@ -80,6 +80,7 @@ impl SenseServiceConfig {
 struct SenseState {
     config: SenseServiceConfig,
     active_subtab: u8,
+    messages_subtab: u8,
     im: ImMonitor,
     privacy: PrivacyMonitor,
     wireless: WirelessMonitor,
@@ -105,6 +106,7 @@ impl SenseState {
         Self {
             config,
             active_subtab: 0,
+            messages_subtab: 0,
             im,
             privacy,
             wireless,
@@ -147,6 +149,7 @@ impl SenseState {
     fn build_snapshot(&self) -> SenseDevicesSnapshot {
         SenseDevicesSnapshot {
             active_subtab: self.active_subtab,
+            messages_subtab: self.messages_subtab,
             wireless_devices: if self.config.enable_wireless_monitor {
                 self.wireless.devices().to_vec()
             } else {
@@ -518,9 +521,22 @@ impl SenseService {
             SenseAction::SetDevicesSubTab(tab) => {
                 let changed = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let next = (*tab).min(2);
+                    let next = (*tab).min(1);
                     let prev = st.active_subtab;
                     st.active_subtab = next;
+                    prev != next
+                };
+                if changed {
+                    fire_on_change(&self.on_change);
+                }
+                true
+            }
+            SenseAction::SetMessagesSubTab(tab) => {
+                let changed = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = (*tab).min(1);
+                    let prev = st.messages_subtab;
+                    st.messages_subtab = next;
                     prev != next
                 };
                 if changed {

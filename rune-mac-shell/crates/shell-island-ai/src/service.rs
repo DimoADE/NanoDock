@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use shell_island_core::{
-    AiAction, AiAgentEntry, AiHubSnapshot, AiProviderKind, AiQuotaEntry, IslandAction,
+    AiAction, AiAgentEntry, AiHubSnapshot, AiQuotaEntry, IslandAction,
     IslandAlertBanner, IslandModuleId, IslandServiceProvider, IslandServiceStatus,
 };
 
@@ -124,9 +124,7 @@ impl ServiceInner {
             if st.accounts.iter().any(|a| a.account_id == acc.account_id) {
                 continue;
             }
-            if acc.provider != AiProviderKind::Antigravity
-                && st.accounts.iter().any(|a| a.provider == acc.provider)
-            {
+            if st.accounts.iter().any(|a| a.provider == acc.provider) {
                 continue;
             }
             st.accounts.push(acc);
@@ -679,6 +677,7 @@ impl AiHubService {
                     primary_text: "待刷新".to_owned(),
                     secondary_text: acc.provider.display_name().to_owned(),
                     reset_countdown_text: String::new(),
+                    quota_bars: Vec::new(),
                     healthy: true,
                     error_hint: None,
                     updated_unix_secs: 0,

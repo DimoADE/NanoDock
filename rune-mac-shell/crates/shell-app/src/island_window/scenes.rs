@@ -1,7 +1,8 @@
 //! Deterministic headless `--snap` scenes for `--window nano-island --scene <name>`.
 
 use shell_island_core::{
-    AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaEntry,
+    AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaBar,
+    AiQuotaEntry,
     CalendarEvent, CalendarProviderKind, ClipboardItem, ClipboardKind, DailyHealthSnapshot,
     HealthState, ImAppKind, ImUnreadEntry, IslandHubSnapshot, ListeningPortEntry,
     LiveActivityEntry, LiveActivityKind, LunarInfo, MailFilterMode, MailSnapshot,
@@ -12,7 +13,8 @@ use shell_island_core::{
 use shell_ui::UiLocale;
 use shell_ui::island::{
     ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_SHELF_CLIP,
     IslandColorScheme, IslandDockMode, IslandMediaActivity, IslandNetworkActivity, IslandPhase,
     IslandPluginCard, IslandShapeStyle, IslandStyleMode, NanoIslandConfig, NanoIslandState,
     NanoIslandV2Config,
@@ -22,9 +24,9 @@ use crate::startup::StartupLaunchConfig;
 
 pub(crate) type IslandSceneEntry = (&'static str, fn(&mut NanoIslandState));
 
-pub(crate) const ISLAND_COMPACT_SCENE_SIZE_DIP: (f32, f32) = (280.0, 64.0);
+pub(crate) const ISLAND_COMPACT_SCENE_SIZE_DIP: (f32, f32) = (640.0, 64.0);
 pub(crate) const ISLAND_EXPANDED_SCENE_SIZE_DIP: (f32, f32) = (392.0, 224.0);
-pub(crate) const ISLAND_V2_EXPANDED_SCENE_SIZE_DIP: (f32, f32) = (492.0, 286.0);
+pub(crate) const ISLAND_V2_EXPANDED_SCENE_SIZE_DIP: (f32, f32) = (580.0, 286.0);
 pub(crate) const ISLAND_VERTICAL_SCENE_SIZE_DIP: (f32, f32) = (76.0, 212.0);
 pub(crate) const ISLAND_BRIDGE_SCENE_SIZE_DIP: (f32, f32) = (440.0, 200.0);
 
@@ -97,7 +99,7 @@ fn configure_base_scene(
     s.reduce_transparency = rt;
     s.reduce_motion = true;
     s.canvas_size_dip = canvas;
-    s.media = Some(sample_media());
+    s.set_media(Some(sample_media()));
     s.network = Some(sample_network());
     s.mounted_cards = sample_cards();
     s.waveform_phase = 0.8;
@@ -107,6 +109,7 @@ fn configure_base_scene(
     s.expand_progress.snap(0.0);
     s.edge_reveal.snap(1.0);
     s.bridge_opacity.snap(0.0);
+    s.sync_compact_width_target(true);
 }
 
 fn compact_scene(s: &mut NanoIslandState, dark: bool, rt: bool, style: IslandStyleMode) {
@@ -118,6 +121,21 @@ fn compact_scene(s: &mut NanoIslandState, dark: bool, rt: bool, style: IslandSty
         IslandDockMode::TopFloating,
         ISLAND_COMPACT_SCENE_SIZE_DIP,
     );
+    s.set_v2_config(NanoIslandV2Config::all_enabled());
+    s.set_hub_snapshot(sample_v2_hub_snapshot());
+    s.sync_compact_width_target(true);
+}
+
+fn notch_compact_scene(s: &mut NanoIslandState, dark: bool, style: IslandStyleMode) {
+    configure_base_scene(
+        s,
+        dark,
+        false,
+        style,
+        IslandDockMode::TopFloating,
+        (300.0, 64.0),
+    );
+    s.config.shape_style = IslandShapeStyle::EdgeNotch;
 }
 
 fn expanded_scene(s: &mut NanoIslandState, dark: bool, rt: bool, style: IslandStyleMode) {
@@ -286,44 +304,58 @@ fn sample_v2_daily() -> DailyHealthSnapshot {
 fn sample_v2_ai() -> AiHubSnapshot {
     AiHubSnapshot {
         active_subtab: 0,
-        quotas: vec![
-            AiQuotaEntry {
-                account_id: "claude-pro".to_owned(),
-                provider: AiProviderKind::Claude,
-                label: "Claude Pro".to_owned(),
-                accent_rgb: AiProviderKind::Claude.default_accent_rgb(),
-                pin_on_resident_bar: true,
-                primary_remaining_01: Some(0.78),
-                primary_text: "5h 剩余 78%".to_owned(),
-                secondary_text: "周额度 64%".to_owned(),
-                reset_countdown_text: "2h15m 重置".to_owned(),
-                healthy: true,
-                error_hint: None,
-                updated_unix_secs: 1_766_380_300,
-            },
-            AiQuotaEntry {
-                account_id: "codex-plus".to_owned(),
-                provider: AiProviderKind::Codex,
-                label: "Codex".to_owned(),
-                accent_rgb: AiProviderKind::Codex.default_accent_rgb(),
-                pin_on_resident_bar: true,
-                primary_remaining_01: Some(0.92),
-                primary_text: "剩余 92%".to_owned(),
-                secondary_text: "今日配额充裕".to_owned(),
-                reset_countdown_text: "4h40m 重置".to_owned(),
-                healthy: true,
-                error_hint: None,
-                updated_unix_secs: 1_766_380_300,
-            },
-        ],
+        quotas: vec![AiQuotaEntry {
+            account_id: "auto:antigravity".to_owned(),
+            provider: AiProviderKind::Antigravity,
+            label: "Antigravity".to_owned(),
+            accent_rgb: AiProviderKind::Antigravity.default_accent_rgb(),
+            pin_on_resident_bar: true,
+            primary_remaining_01: Some(0.98),
+            primary_text: "5h 剩余 98%".to_owned(),
+            secondary_text: String::new(),
+            reset_countdown_text: "4h50m 重置".to_owned(),
+            quota_bars: vec![
+                AiQuotaBar {
+                    label: "Gemini 5h".to_owned(),
+                    remaining_01: 0.98,
+                    percent_text: "98%".to_owned(),
+                    reset_countdown_text: "4h50m 重置".to_owned(),
+                    accent_rgb: Some(AiProviderKind::Gemini.default_accent_rgb()),
+                },
+                AiQuotaBar {
+                    label: "Gemini 1 week".to_owned(),
+                    remaining_01: 0.61,
+                    percent_text: "61%".to_owned(),
+                    reset_countdown_text: "4d9h 重置".to_owned(),
+                    accent_rgb: Some(AiProviderKind::Gemini.default_accent_rgb()),
+                },
+                AiQuotaBar {
+                    label: "Claude & GPT 5h".to_owned(),
+                    remaining_01: 0.86,
+                    percent_text: "86%".to_owned(),
+                    reset_countdown_text: "3h12m 重置".to_owned(),
+                    accent_rgb: Some(AiProviderKind::Claude.default_accent_rgb()),
+                },
+                AiQuotaBar {
+                    label: "Claude & GPT 1 week".to_owned(),
+                    remaining_01: 0.54,
+                    percent_text: "54%".to_owned(),
+                    reset_countdown_text: "5d14h 重置".to_owned(),
+                    accent_rgb: Some(AiProviderKind::Claude.default_accent_rgb()),
+                },
+            ],
+            healthy: true,
+            error_hint: None,
+            updated_unix_secs: 1_766_380_300,
+        }],
         agents: vec![AiAgentEntry {
             session_id: "ag1".to_owned(),
-            kind: AiAgentKind::ClaudeCode,
-            title: "Claude Code".to_owned(),
+            kind: AiAgentKind::Antigravity,
+            title: "Antigravity".to_owned(),
             workspace_name: "NanoDock".to_owned(),
-            status: AiAgentStatus::Completed,
-            status_detail: "模块化总装已完成".to_owned(),
-            target_hwnd: 0,
+            status: AiAgentStatus::Thinking,
+            status_detail: "正在运行分析任务".to_owned(),
+            target_hwnd: 12345,
             updated_unix_secs: 1_766_380_300,
         }],
         refreshing: false,
@@ -366,6 +398,7 @@ fn sample_v2_perf() -> SysPerfSnapshot {
 fn sample_v2_devices() -> SenseDevicesSnapshot {
     SenseDevicesSnapshot {
         active_subtab: 0,
+        messages_subtab: 0,
         wireless_devices: vec![WirelessDeviceEntry {
             device_id: "bt1".to_owned(),
             name: "AirPods Pro 2".to_owned(),
@@ -376,14 +409,24 @@ fn sample_v2_devices() -> SenseDevicesSnapshot {
             low_battery: false,
             pin_on_resident_bar: true,
         }],
-        im_unreads: vec![ImUnreadEntry {
-            id: "im1".to_owned(),
-            app: ImAppKind::WeChat,
-            account_label: "微信".to_owned(),
-            unread_count: 2,
-            preview_text: None,
-            target_hwnd: 0,
-        }],
+        im_unreads: vec![
+            ImUnreadEntry {
+                id: "im1".to_owned(),
+                app: ImAppKind::WeChat,
+                account_label: "微信".to_owned(),
+                unread_count: 2,
+                preview_text: None,
+                target_hwnd: 0,
+            },
+            ImUnreadEntry {
+                id: "im2".to_owned(),
+                app: ImAppKind::Feishu,
+                account_label: "飞书".to_owned(),
+                unread_count: 3,
+                preview_text: None,
+                target_hwnd: 0,
+            },
+        ],
         privacy: PrivacyIndicatorState {
             camera_active: false,
             camera_process: None,
@@ -441,9 +484,11 @@ fn v2_expanded_scene(
     } else {
         IslandColorScheme::Light
     };
-    s.v2 = NanoIslandV2Config::all_enabled();
-    s.v2.show_resident_lunar = true;
+    let mut v2 = NanoIslandV2Config::all_enabled();
+    v2.show_resident_lunar = true;
+    s.set_v2_config(v2);
     s.set_hub_snapshot(sample_v2_hub_snapshot());
+    s.sync_compact_width_target(true);
     s.active_tab_widget_id = Some(active_page.to_owned());
     s.phase = IslandPhase::Expanded;
     s.expand_progress.snap(1.0);
@@ -539,13 +584,11 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         s.config.shape_style = IslandShapeStyle::EdgeNotch;
     }),
     ("notch-compact-obsidian", |s| {
-        compact_scene(s, true, false, IslandStyleMode::Classic);
+        notch_compact_scene(s, true, IslandStyleMode::Classic);
         s.config.color_scheme = IslandColorScheme::Dark;
-        s.config.shape_style = IslandShapeStyle::EdgeNotch;
     }),
     ("notch-compact-light", |s| {
-        compact_scene(s, false, false, IslandStyleMode::LiquidGlass);
-        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+        notch_compact_scene(s, false, IslandStyleMode::LiquidGlass);
     }),
     ("notch-expanded-obsidian", |s| {
         expanded_scene(s, true, false, IslandStyleMode::Classic);
@@ -582,6 +625,19 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
     ("v2-expanded-cream", |s| {
         v2_expanded_scene(s, false, IslandStyleMode::CreamWarm, ISLAND_PAGE_AI);
     }),
+    ("v2-expanded-ai-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_AI);
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+    }),
+    ("v2-expanded-ai-rt", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_AI);
+        s.reduce_transparency = true;
+    }),
+    ("v2-expanded-ai-agents-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_AI);
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+        s.hub.ai.active_subtab = 1;
+    }),
     ("v2-expanded-cloud", |s| {
         v2_expanded_scene(s, false, IslandStyleMode::FloatingCloud, ISLAND_PAGE_SHELF_CLIP);
     }),
@@ -596,6 +652,9 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
     }),
     ("v2-expanded-devices", |s| {
         v2_expanded_scene(s, true, IslandStyleMode::FloatingCloud, ISLAND_PAGE_DEVICES);
+    }),
+    ("v2-expanded-messages", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_MESSAGES);
     }),
 ];
 

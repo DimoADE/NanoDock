@@ -38,6 +38,9 @@ pub struct NanoIslandState {
     pub expand_progress: Spring1D,
     pub edge_reveal: Spring1D,
     pub bridge_opacity: Spring1D,
+    pub compact_width_spring: Spring1D,
+    pub resident_rotation_epoch: usize,
+    pub resident_rotation_timer_secs: Option<f32>,
     pub hover_timer_secs: Option<f32>,
     /// Daozai-aligned debounce timer before collapsing an unpinned expanded card on pointer exit.
     pub leave_delay_secs: Option<f32>,
@@ -52,6 +55,7 @@ pub struct NanoIslandState {
     pub network: Option<IslandNetworkActivity>,
     pub system_hud: Option<IslandSystemHudActivity>,
     pub mounted_cards: Vec<IslandPluginCard>,
+    pub im_app_icons: HashMap<shell_island_core::ImAppKind, rune::Pixels>,
     pub bridge_drag: Option<IslandBridgeDragState>,
     pub waveform_phase: f32,
     pub canvas_size_dip: (f32, f32),
@@ -98,6 +102,9 @@ impl NanoIslandState {
             ),
             edge_reveal: Spring1D::critically_damped(1.0, ISLAND_COLLAPSE_RESPONSE_S),
             bridge_opacity: Spring1D::critically_damped(0.0, ISLAND_BRIDGE_RESPONSE_S),
+            compact_width_spring: Spring1D::critically_damped(ISLAND_COMPACT_W_DIP, 0.24).dip(),
+            resident_rotation_epoch: 0,
+            resident_rotation_timer_secs: None,
             hover_timer_secs: None,
             leave_delay_secs: None,
             auto_hide_timer_secs,
@@ -111,6 +118,7 @@ impl NanoIslandState {
             network: None,
             system_hud: None,
             mounted_cards: Vec::new(),
+            im_app_icons: HashMap::new(),
             bridge_drag: None,
             waveform_phase: 0.0,
             canvas_size_dip: (420.0, 240.0),
@@ -128,7 +136,7 @@ impl NanoIslandState {
 
     #[inline]
     pub fn effective_scale(&self) -> f32 {
-        self.config.scale_percent.clamp(80, 140) as f32 / 100.0
+        1.0
     }
 
     #[inline]
@@ -139,6 +147,7 @@ impl NanoIslandState {
             || self.v2.enable_ai
             || self.v2.enable_performance
             || self.v2.enable_devices
+            || self.v2.enable_messages
     }
 
     /// Returns `true` when `card_id` is enabled in `enabled_catalog_cards` (empty list allows all).
@@ -149,86 +158,6 @@ impl NanoIslandState {
                 .enabled_catalog_cards
                 .iter()
                 .any(|id| id.eq_ignore_ascii_case(card_id))
-    }
-
-    fn catalog_allows_page(&self, page_id: &str) -> bool {
-        if self.enabled_catalog_cards.is_empty() {
-            return true;
-        }
-        let ids: &[&str] = match page_id {
-            ISLAND_PAGE_MEDIA => &["basic.music", ISLAND_PAGE_MEDIA],
-            ISLAND_PAGE_SHELF_CLIP => &["util.shelf", "util.clipboard", ISLAND_PAGE_SHELF_CLIP],
-            ISLAND_PAGE_MAIL => &[
-                "mail.gmail",
-                "mail.qq",
-                "mail.netease",
-                "mail.outlook",
-                "mail.otp",
-                ISLAND_PAGE_MAIL,
-            ],
-            ISLAND_PAGE_DAILY => &[
-                "basic.pomodoro",
-                "basic.alarm",
-                "basic.calendar",
-                "daily.health",
-                "sched.calendar",
-                "sched.todos",
-                "sched.feishu",
-                "sched.dingtalk",
-                "sched.wecom",
-                ISLAND_PAGE_DAILY,
-            ],
-            ISLAND_PAGE_AI => &[
-                "ai.quota",
-                "ai.tokens",
-                "ai.chatgpt",
-                "ai.claude",
-                "ai.antigravity",
-                "ai.dimo",
-                ISLAND_PAGE_AI,
-            ],
-            ISLAND_PAGE_PERFORMANCE => &[
-                "util.hardware",
-                "perf.ports",
-                "ctrl.wifi",
-                ISLAND_PAGE_PERFORMANCE,
-            ],
-            ISLAND_PAGE_DEVICES => &[
-                "msg.qq",
-                "msg.wechat",
-                "msg.feishu",
-                "msg.wecom",
-                "msg.dingtalk",
-                "ctrl.bluetooth",
-                "devices.privacy",
-                ISLAND_PAGE_DEVICES,
-            ],
-            ISLAND_PAGE_NETWORK => &["ctrl.wifi", ISLAND_PAGE_NETWORK],
-            _ => return true,
-        };
-        ids.iter().any(|id| self.is_catalog_card_enabled(id))
-    }
-
-    fn catalog_allows_plugin(&self, widget_id: &str) -> bool {
-        if self.enabled_catalog_cards.is_empty() {
-            return true;
-        }
-        let linked = match widget_id.to_ascii_lowercase().as_str() {
-            "desk_hub" => Some("basic.music"),
-            "focus_pomodoro" => Some("basic.pomodoro"),
-            "world_clock" => Some("basic.alarm"),
-            "holidays_countdown" => Some("basic.calendar"),
-            "weather_air" => Some("basic.weather"),
-            "quick_translate" => Some("util.clipboard"),
-            "system_pulse" => Some("util.hardware"),
-            _ => None,
-        };
-        match linked {
-            Some(card_id) => {
-                self.is_catalog_card_enabled(card_id) || self.is_catalog_card_enabled(widget_id)
-            }
-            None => true,
-        }
     }
 
     /// Hot-applies updated [`NanoIslandConfig`] while keeping `auto_hide` timers and
@@ -258,6 +187,7 @@ impl NanoIslandState {
                     .set_target_with_motion(1.0, self.reduce_motion);
             }
         }
+        self.sync_compact_width_target(self.reduce_motion);
     }
 
     /// Silently cancels any in-flight liquid bridge visual state without firing `on_detach_module`
@@ -295,6 +225,9 @@ impl NanoIslandState {
         self.expand_progress.snap(0.0);
         self.edge_reveal.snap(1.0);
         self.bridge_opacity.snap(0.0);
+        self.compact_width_spring.snap(ISLAND_COMPACT_W_DIP);
+        self.resident_rotation_epoch = 0;
+        self.resident_rotation_timer_secs = None;
     }
 
     /// Pauses hover-expand and auto-hide timers during an active main-island edge drag, and
@@ -345,6 +278,9 @@ impl NanoIslandState {
                 ISLAND_PAGE_DEVICES => {
                     self.v2.enable_devices && self.catalog_allows_page(ISLAND_PAGE_DEVICES)
                 }
+                ISLAND_PAGE_MESSAGES => {
+                    self.v2.enable_messages && self.catalog_allows_page(ISLAND_PAGE_MESSAGES)
+                }
                 ISLAND_PAGE_NETWORK => {
                     self.config.show_network_speed && self.catalog_allows_page(ISLAND_PAGE_NETWORK)
                 }
@@ -364,7 +300,15 @@ impl NanoIslandState {
         {
             pages.push(ISLAND_PAGE_MEDIA.to_owned());
         }
+        if self.v2.enable_messages
+            && self.catalog_allows_page(ISLAND_PAGE_MESSAGES)
+            && !pages.iter().any(|p| p == ISLAND_PAGE_MESSAGES)
+            && !self.v2.page_order.iter().any(|p| p == ISLAND_PAGE_MESSAGES)
+        {
+            pages.push(ISLAND_PAGE_MESSAGES.to_owned());
+        }
         if self.config.show_network_speed
+            && !self.v2.enable_devices
             && self.catalog_allows_page(ISLAND_PAGE_NETWORK)
             && !pages.iter().any(|p| p == ISLAND_PAGE_NETWORK)
         {
@@ -421,6 +365,26 @@ impl NanoIslandState {
     /// Replaces the live aggregated v2 snapshot pushed from `shell-app`'s `ModuleHub`.
     pub fn set_hub_snapshot(&mut self, snapshot: shell_island_core::IslandHubSnapshot) {
         self.hub = snapshot;
+        self.sync_compact_width_target(self.reduce_motion);
+    }
+
+    /// Uploads a real extracted Win32 IM application icon (straight-alpha RGBA8) into the island
+    /// icon cache for `app`. Returns `true` when `img` is valid and uploaded.
+    pub fn set_im_app_icon_rgba(
+        &mut self,
+        app: shell_island_core::ImAppKind,
+        img: &crate::RgbaImage,
+    ) -> bool {
+        if !img.is_valid() {
+            return false;
+        }
+        let px = rune::Pixels::new();
+        if crate::state::load_straight_rgba(&px, img.width, img.height, img.rgba.clone()) {
+            self.im_app_icons.insert(app, px);
+            true
+        } else {
+            false
+        }
     }
 
     /// Dispatches a modular v2 action locally (for instant optimistic tab/pin feedback) and
@@ -441,7 +405,10 @@ impl NanoIslandState {
                 self.hub.perf.active_subtab = *tab;
             }
             IslandAction::Sense(SenseAction::SetDevicesSubTab(tab)) => {
-                self.hub.devices.active_subtab = *tab;
+                self.hub.devices.active_subtab = (*tab).min(1);
+            }
+            IslandAction::Sense(SenseAction::SetMessagesSubTab(tab)) => {
+                self.hub.devices.messages_subtab = (*tab).min(1);
             }
             IslandAction::DismissAlert(id)
                 if self.hub.active_alert.as_ref().is_some_and(|a| a.id == *id) =>
@@ -658,10 +625,15 @@ impl NanoIslandState {
     }
 
     /// Handles pointer leaving from a declarative Rune element's `on_hover_change(false)` handler.
-    /// During the brief post-expand window-resize grace window, ignores stale client-coordinate
-    /// leave notifications caused by the HWND growing/shifting underneath a stationary cursor.
+    /// During the brief post-expand grace window, ignores stale client-coordinate leave
+    /// notifications; when `Expanded`, routes through the 120ms leave debounce instead of
+    /// collapsing immediately so brief boundary gaps never cause collapse/re-expand flicker.
     pub fn on_ui_hover_leave(&mut self) {
-        if self.phase == IslandPhase::Expanded && self.expand_grace_secs > 0.0 {
+        if self.phase == IslandPhase::Expanded {
+            if self.expand_grace_secs > 0.0 || self.keep_expanded {
+                return;
+            }
+            let _ = self.sync_external_cursor_presence(false, 0.0);
             return;
         }
         self.on_pointer_leave();

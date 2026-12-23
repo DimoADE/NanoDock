@@ -645,8 +645,9 @@ fn configure_hud_and_toast_windowless(
                     })
                     .on_frame_drawn(move |rt| {
                         let presented_rt = rt.state.reduce_transparency;
+                        let drawn_viewport_dip = Some(rt.viewport());
                         let scale_sync = if let Ok(mut ctrl) = tb_drawn.lock() {
-                            ctrl.on_frame_drawn(presented_rt);
+                            ctrl.on_frame_drawn(presented_rt, drawn_viewport_dip);
                             ctrl.pending_scale_sync()
                         } else {
                             None

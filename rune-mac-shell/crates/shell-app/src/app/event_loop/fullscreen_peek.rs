@@ -157,7 +157,14 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
     } else {
         0.0
     };
+    let island_excl = (!state.peeking)
+        .then(|| ctx.runtime.island_top_edge_exclusion_x_px(primary_hmon))
+        .flatten();
+    let in_island_wake_zone = island_excl.is_some_and(|(ex_l, ex_r)| {
+        ctx.cursor_opt.is_some_and(|(cx, _)| cx >= ex_l && cx < ex_r)
+    });
     let cursor_at_top_2dip = !suppress_edge_peek
+        && !in_island_wake_zone
         && !ctx.mouse_button_down
         && ctx.cursor_opt.is_some_and(|pt| {
             is_cursor_at_top_wake_edge_with_right_guard(
@@ -426,7 +433,14 @@ fn tick_secondary_menubar_fs_peek(
     } else {
         0.0
     };
+    let island_excl = (!prev_peek)
+        .then(|| ctx.runtime.island_top_edge_exclusion_x_px(sec_rt.hmonitor))
+        .flatten();
+    let in_island_wake_zone = island_excl.is_some_and(|(ex_l, ex_r)| {
+        ctx.cursor_opt.is_some_and(|(cx, _)| cx >= ex_l && cx < ex_r)
+    });
     let at_top_2dip = !suppress_edge_peek
+        && !in_island_wake_zone
         && !ctx.mouse_button_down
         && ctx.cursor_opt.is_some_and(|pt| {
             is_cursor_at_top_wake_edge_with_right_guard(

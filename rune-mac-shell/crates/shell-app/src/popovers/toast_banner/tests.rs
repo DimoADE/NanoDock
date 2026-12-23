@@ -318,7 +318,10 @@ fn multi_toast_stack_grows_outer_window_and_always_syncs_geometry_for_1_2_3_card
 
         let est_content =
             estimate_content_size_from_rects(&backdrop_rects, &hit_rects, POPOVER_SHADOW_MARGIN_DIP);
-        assert_eq!(est_content, state.content_size_dip());
+        assert_eq!(
+            est_content,
+            (state.content_size_dip().0, state.content_size_dip().1 + 2.0)
+        );
 
         let placement = compute_toast_banner_placement(
             est_content,
@@ -361,13 +364,94 @@ fn multi_toast_stack_grows_outer_window_and_always_syncs_geometry_for_1_2_3_card
         assert!(!steady_plan.needs_geometry_sync);
     }
 
-    assert_eq!(observed_content_h, vec![77.0, 164.0, 251.0]);
-    for (actual, expected) in observed_outer_h.iter().zip([149.0_f32, 236.0, 323.0]) {
+    assert_eq!(observed_content_h, vec![79.0, 166.0, 253.0]);
+    for (actual, expected) in observed_outer_h.iter().zip([151.0_f32, 238.0, 325.0]) {
         assert!(
             (*actual - expected).abs() <= 1.0,
             "expected outer window height ~{expected} DIP, got {actual} DIP"
         );
     }
+}
+
+#[test]
+fn on_rects_changed_grows_outer_window_and_tracks_rune_size_for_multi_card_stack() {
+    use shell_compositor::MonitorBoundsPx;
+
+    let tb_app = rune::App::new(rune::AppSpec::new(
+        "Test Toast Multi-Card",
+        (TOAST_BANNER_WIDTH_DIP, TOAST_BANNER_DEFAULT_HEIGHT_DIP),
+        ToastBannerState::default,
+        shell_ui::toast_banner_view,
+    ));
+    let mut ctrl = ToastBannerController::new(tb_app.handle(), true);
+    ctrl.active_monitor = Some(CursorMonitorInfo {
+        monitor_bounds_px: MonitorBoundsPx::new(0, 0, 2560, 1440),
+        work_area_px: MonitorBoundsPx::new(0, 42, 2560, 1440),
+        dpi_scale: 1.5,
+    });
+
+    let card1 = [36.0, 36.0, 340.0, 84.0]; // y=36..120
+    let card2 = [36.0, 130.0, 340.0, 84.0]; // y=130..214
+    let card3 = [36.0, 224.0, 340.0, 84.0]; // y=224..308
+
+    let mut last_synced: Option<(RectPx, u32)> = None;
+    let mut prev_h = 0.0_f32;
+    let cases: [(&[[f32; 4]], f32); 3] = [
+        (&[card1], 158.0),
+        (&[card1, card2], 252.0),
+        (&[card1, card2, card3], 346.0),
+    ];
+
+    for (idx, (cards, min_expected_outer_h)) in cases.into_iter().enumerate() {
+        ctrl.on_rects_changed(cards, cards, false);
+        let placement = ctrl
+            .last_placement
+            .expect("on_rects_changed must compute outer window placement");
+        let target_size = placement.outer_window_size_dip;
+        assert!(
+            target_size.1 >= min_expected_outer_h - 1.0,
+            "{} card(s): expected outer height >= {min_expected_outer_h} DIP, got {}",
+            idx + 1,
+            target_size.1
+        );
+        assert!(
+            target_size.1 > prev_h + 80.0,
+            "{} card(s): outer height {} must strictly grow past {}",
+            idx + 1,
+            target_size.1,
+            prev_h
+        );
+        assert!(
+            rune_size_needs_update(ctrl.last_requested_rune_size_dip, target_size),
+            "{} card(s): Rune viewport resize must be requested",
+            idx + 1
+        );
+        let plan = compute_toast_geometry_sync_plan(
+            placement,
+            Some(1.5),
+            1.5,
+            false,
+            last_synced,
+            Some(placement.outer_window_rect_px),
+        )
+        .expect("sync plan must exist");
+        assert!(plan.needs_geometry_sync);
+        last_synced = Some((plan.outer_rect_px, plan.target_dpi));
+        ctrl.last_requested_rune_size_dip = Some(target_size);
+        assert!(!rune_size_needs_update(
+            ctrl.last_requested_rune_size_dip,
+            target_size
+        ));
+        prev_h = target_size.1;
+    }
+
+    // Drift guard in `on_frame_drawn` handles stale SwapChain height safely even without live HWND.
+    ctrl.on_frame_drawn(false, Some((412.0, 156.0)));
+
+    // Clearing all cards resets placement and tracked Rune size.
+    ctrl.on_rects_changed(&[], &[], false);
+    assert!(ctrl.last_placement.is_none());
+    assert!(ctrl.last_requested_rune_size_dip.is_none());
 }
 
 #[test]

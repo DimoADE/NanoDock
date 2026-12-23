@@ -48,9 +48,10 @@ pub(crate) fn build_island_app(
         .frame_latency(1)
         .init(move || {
             let mut st = NanoIslandState::new(initial_cfg);
-            st.v2 = initial_v2;
+            st.set_v2_config(initial_v2);
             st.locale = initial_locale;
             st.canvas_size_dip = size_dip;
+            st.sync_compact_width_target(true);
             st
         });
     let handle = app.handle();
@@ -107,6 +108,8 @@ pub(crate) fn build_island_window_spec(
                     .map(|d| d.rendered_detached_rect_dip());
                 let alert_rect_dip =
                     st.alert_banner_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1);
+                let im_wing_rect_dip =
+                    st.im_wing_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1);
                 let snap = IslandFrameSnapshot {
                     style_mode: st.config.style_mode,
                     reduce_transparency: st.reduce_transparency,
@@ -117,6 +120,7 @@ pub(crate) fn build_island_window_spec(
                     capsule_radius_dip,
                     detached_rect_dip,
                     alert_rect_dip,
+                    im_wing_rect_dip,
                     animating_bounds: st.is_bounds_animating(),
                 };
                 if let Ok(mut ctrl) = ctrl_drawn.try_lock() {
@@ -183,12 +187,17 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     let ctrl_clone = Arc::clone(controller);
     runtime.register_island_controller(ctrl_clone);
 
-    let (module_hub, visible_for_hud, live_hwnds) = {
+    let (module_hub, visible_for_hud, live_hwnds, top_edge_exclusion) = {
         let mut ctrl = controller.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.bind_handle(island_handle.clone());
         let hub = ctrl.module_hub();
         hub.bind_runtime_and_handle(Arc::downgrade(runtime), island_handle.clone());
-        (hub, ctrl.visible_for_hud_flag(), ctrl.live_hwnds_handle())
+        (
+            hub,
+            ctrl.visible_for_hud_flag(),
+            ctrl.live_hwnds_handle(),
+            ctrl.top_edge_exclusion_handle(),
+        )
     };
 
     let callbacks = build_island_callbacks(runtime, controller, Some(Arc::clone(&module_hub)));
@@ -221,6 +230,7 @@ pub(crate) fn wire_island_callbacks_and_hooks(
         module_hub,
         visible_for_hud,
         live_hwnds,
+        top_edge_exclusion,
         pending_media: Arc::new(Mutex::new(None)),
         pending_ecology: Arc::new(Mutex::new(None)),
         pending_cursor_tick: Arc::new(Mutex::new(None)),
@@ -397,6 +407,7 @@ struct LiveIslandHooks {
     module_hub: Arc<IslandModuleHub>,
     visible_for_hud: Arc<AtomicBool>,
     live_hwnds: Arc<RwLock<Vec<isize>>>,
+    top_edge_exclusion: Arc<RwLock<Option<(isize, i32, i32)>>>,
     pending_media: Arc<Mutex<Option<Option<IslandMediaActivity>>>>,
     pending_ecology: Arc<Mutex<Option<PendingEcologyBatch>>>,
     pending_cursor_tick: Arc<Mutex<Option<PendingCursorTick>>>,
@@ -713,6 +724,19 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn top_edge_exclusion_x_px(&self, monitor_hmon: isize) -> Option<(i32, i32)> {
+        let guard = self
+            .top_edge_exclusion
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let (hmon, left, right) = (*guard)?;
+        if hmon == 0 || monitor_hmon == 0 || hmon == monitor_hmon {
+            Some((left, right))
+        } else {
+            None
+        }
     }
 
     fn push_live_activity(&self, entry: LiveActivityEntry) {

@@ -15,8 +15,7 @@ use crate::{
 use super::{
     gallery_island_catalog::{
         CatalogPreviewKind, IslandCatalogCard, IslandCatalogCategory, filter_catalog_cards,
-        is_builtin_page_enabled, is_catalog_card_enabled, move_catalog_card, toggle_builtin_page,
-        toggle_catalog_card,
+        is_builtin_page_enabled, is_catalog_card_enabled, toggle_builtin_page, toggle_catalog_card,
     },
     gallery_island_preview::render_right_preview_pane,
     gallery_window::Gallery,
@@ -464,46 +463,50 @@ fn render_all_pages_quick_bar(s: &Gallery, theme: &MacTheme) -> El {
     let sub = fg_secondary(s.dark);
     let active_page = s.island_studio.active_preview_page_id();
 
-    let mut chips = row().key("island-catalog-page-chips").w_full().gap(6.0).wrap();
-    for cat in IslandCatalogCategory::ALL {
-        let page_id = cat.default_preview_page();
-        let selected = active_page == page_id;
-        let enabled = is_builtin_page_enabled(&s.island_studio.settings, page_id);
-        let page_accent = catalog_accent_color(cat.accent_rgb(), s.dark);
-        let fill = if selected {
-            page_accent.alpha(if s.dark { 0.24 } else { 0.16 })
-        } else {
-            fg.alpha(if s.dark { 0.06 } else { 0.05 })
-        };
-        let mut chip = row()
-            .key(format!("island-catalog-page-chip-{}", cat.key_slug()))
-            .h(26.0)
-            .px(8.5)
-            .gap(5.0)
-            .radius(13.0)
-            .center_y()
-            .role("button")
-            .label(cat.label(s.locale))
-            .fill(fill)
-            .hover(page_accent.alpha(0.22))
-            .hit()
-            .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                g.select_island_category(Some(cat));
-                tx.wake_after(Duration::ZERO);
-            })
-            .child(icon(cat.icon(), 12.0).color(if enabled { page_accent } else { sub }))
-            .child(
-                text(cat.label(s.locale))
-                    .font(TextStyle::new(11.0, if selected { 620.0 } else { 520.0 }))
-                    .color(if enabled { fg } else { sub }),
-            );
-        if selected {
-            chip = chip.border(1.0, page_accent.alpha(0.65));
+    let mut rows = col().key("island-catalog-page-chips").w_full().gap(6.0);
+    for chunk in IslandCatalogCategory::ALL.chunks(4) {
+        let mut line = row().w_full().gap(6.0);
+        for &cat in chunk {
+            let page_id = cat.default_preview_page();
+            let selected = active_page == page_id;
+            let enabled = is_builtin_page_enabled(&s.island_studio.settings, page_id);
+            let page_accent = catalog_accent_color(cat.accent_rgb(), s.dark);
+            let fill = if selected {
+                page_accent.alpha(if s.dark { 0.24 } else { 0.16 })
+            } else {
+                fg.alpha(if s.dark { 0.06 } else { 0.05 })
+            };
+            let mut chip = row()
+                .key(format!("island-catalog-page-chip-{}", cat.key_slug()))
+                .h(26.0)
+                .px(8.0)
+                .gap(4.5)
+                .radius(13.0)
+                .center_y()
+                .role("button")
+                .label(cat.label(s.locale))
+                .fill(fill)
+                .hover(page_accent.alpha(0.22))
+                .hit()
+                .on_press(move |g: &mut Gallery, tx: &mut Tx| {
+                    g.select_island_category(Some(cat));
+                    tx.wake_after(Duration::ZERO);
+                })
+                .child(icon(cat.icon(), 11.5).color(if enabled { page_accent } else { sub }))
+                .child(
+                    text(cat.label(s.locale))
+                        .font(TextStyle::new(10.5, if selected { 620.0 } else { 520.0 }))
+                        .color(if enabled { fg } else { sub }),
+                );
+            if selected {
+                chip = chip.border(1.0, page_accent.alpha(0.65));
+            }
+            line = line.child(chip);
         }
-        chips = chips.child(chip);
+        rows = rows.child(line);
     }
     let _ = theme;
-    chips
+    rows
 }
 
 fn render_category_page_header(
@@ -599,10 +602,11 @@ fn render_catalog_grid_pane(s: &Gallery, lib_w: f32, body_h: f32, theme: &MacThe
     let category_header = match cat {
         Some(c) => render_category_page_header(s, c, cards.len(), theme),
         None => {
+            let total_pages = IslandCatalogCategory::ALL.len();
             let count_text = if s.locale.is_chinese() {
-                format!("7 个灵动岛页面 · {} 项", cards.len())
+                format!("{total_pages} 个灵动岛页面 · {} 项", cards.len())
             } else {
-                format!("7 NanoIsland Pages · {} cards", cards.len())
+                format!("{total_pages} NanoIsland Pages · {} cards", cards.len())
             };
             row()
                 .key("island-catalog-header")
@@ -669,125 +673,8 @@ fn render_catalog_grid_pane(s: &Gallery, lib_w: f32, body_h: f32, theme: &MacThe
         .child(grid_scroll)
 }
 
-pub(super) fn render_mounted_card_row(
-    s: &Gallery,
-    card: &'static IslandCatalogCard,
-    index: usize,
-    total: usize,
-    theme: &MacTheme,
-) -> El {
-    let fg = fg_primary(s.dark);
-    let sub = fg_secondary(s.dark);
-    let accent = catalog_accent_color(card.accent_rgb, s.dark);
-    let row_bg = theme.window_bg().alpha(if s.dark { 0.62 } else { 0.76 });
-    let card_id = card.id;
-    let page_id = card.preview_page_id;
-    let subtab = card.preview_subtab;
-
-    let ctrl_btn = |key: String, ic: &'static rune::Icon, lbl: &'static str, enabled: bool, on_click: fn(&mut Gallery, &'static str)| {
-        if enabled {
-            el().key(key)
-                .size(21.0, 21.0)
-                .radius(10.5)
-                .center()
-                .role("button")
-                .label(lbl)
-                .hover(fg.alpha(0.12))
-                .hit()
-                .on_press(move |g: &mut Gallery| on_click(g, card_id))
-                .child(icon(ic, 10.0).color(fg))
-        } else {
-            el().key(key)
-                .size(21.0, 21.0)
-                .radius(10.5)
-                .center()
-                .child(icon(ic, 10.0).color(sub.alpha(0.35)))
-        }
-    };
-
-    fn move_up(g: &mut Gallery, id: &'static str) {
-        if move_catalog_card(&mut g.island_studio.settings, id, -1) {
-            g.island_studio.emit_update();
-        }
-    }
-    fn move_down(g: &mut Gallery, id: &'static str) {
-        if move_catalog_card(&mut g.island_studio.settings, id, 1) {
-            g.island_studio.emit_update();
-        }
-    }
-    fn remove_card(g: &mut Gallery, id: &'static str) {
-        toggle_catalog_card(&mut g.island_studio.settings, id);
-        g.island_studio.emit_update();
-    }
-
-    row()
-        .key(format!("island-mounted-{card_id}"))
-        .w_full()
-        .px(10.0)
-        .py(7.0)
-        .gap(7.0)
-        .center_y()
-        .radius(12.0)
-        .continuous_corners()
-        .fill(row_bg)
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .role("button")
-                .label(card.title(s.locale))
-                .hit()
-                .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.select_preview_page(page_id, subtab);
-                    tx.wake_after(Duration::ZERO);
-                })
-                .child(icon(card.icon, 13.5).color(accent))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(card.title(s.locale))
-                                .font(TextStyle::new(12.0, 580.0))
-                                .color(fg)
-                                .truncate(),
-                        )
-                        .child(
-                            text(card.category.label(s.locale))
-                                .font(TextStyle::new(9.5, 480.0))
-                                .color(sub)
-                                .truncate(),
-                        ),
-                ),
-        )
-        .child(ctrl_btn(
-            format!("island-mounted-up-{card_id}"),
-            &MacIcon::CHEVRON_UP,
-            loc(s.locale, "上移", "上移", "Move up"),
-            index > 0,
-            move_up,
-        ))
-        .child(ctrl_btn(
-            format!("island-mounted-down-{card_id}"),
-            &MacIcon::CHEVRON_DOWN,
-            loc(s.locale, "下移", "下移", "Move down"),
-            index + 1 < total,
-            move_down,
-        ))
-        .child(ctrl_btn(
-            format!("island-mounted-rm-{card_id}"),
-            &MacIcon::XMARK,
-            loc(s.locale, "移除", "移除", "Remove"),
-            true,
-            remove_card,
-        ))
-}
-
 /// Renders the categorized NanoIsland visual component library workspace (catalog grid + real
-/// interactive animated NanoIsland preview & 7-page reorderable organizer).
+/// interactive NanoIsland preview & full active component cards showcase).
 pub(super) fn render_island_catalog_workspace(
     s: &Gallery,
     pane_w: f32,

@@ -11,6 +11,7 @@ pub mod app_manager;
 pub mod apps_launcher;
 pub mod apps_launcher_classic;
 pub mod archive;
+pub mod brand_icons;
 pub mod charts;
 pub mod colors;
 pub mod dock;

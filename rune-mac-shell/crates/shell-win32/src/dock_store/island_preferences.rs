@@ -11,7 +11,7 @@ pub const DEFAULT_ISLAND_MOUNTED_PLUGINS: &[&str] = &[
     "weather_air",
 ];
 
-/// Default ordered 7 built-in NanoIsland v2 page keys.
+/// Default ordered 8 built-in NanoIsland v2 page keys.
 pub const DEFAULT_ISLAND_PAGE_ORDER: &[&str] = &[
     "__media__",
     "__daily__",
@@ -20,6 +20,7 @@ pub const DEFAULT_ISLAND_PAGE_ORDER: &[&str] = &[
     "__ai__",
     "__performance__",
     "__devices__",
+    "__messages__",
 ];
 
 /// Default ordered 10 compact-bar resident slot keys.
@@ -143,14 +144,20 @@ impl Default for DetachedIslandSlot {
 }
 
 impl DetachedIslandSlot {
-    /// Trims identifiers and clamps `scale_percent` to valid bounds (`80..=140`).
+    /// Trims identifiers and locks `scale_percent` to `100` (standardized status bar sizing).
     pub fn normalize(&mut self) {
         self.widget_id = self.widget_id.trim().to_owned();
         self.monitor_id = self.monitor_id.trim().to_owned();
-        self.scale_percent = self
-            .scale_percent
-            .clamp(MIN_ISLAND_SCALE_PERCENT, MAX_ISLAND_SCALE_PERCENT);
+        self.scale_percent = 100;
     }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_false() -> bool {
+    false
 }
 
 /// Persistent NanoIsland preferences stored under `Preferences::island`.
@@ -172,7 +179,7 @@ pub struct NanoIslandPreferences {
     pub dock_mode: u32,
     /// Horizontal alignment on horizontal edges: `0`=Center, `1`=Left, `2`=Right (`0..=2`, default `0`).
     pub horizontal_align: u32,
-    /// Global UI scale percentage (`80..=140`, default `100`).
+    /// Legacy global UI scale percentage (kept for serde compatibility; normalized to `100`).
     pub scale_percent: u32,
     /// Monitor selection policy: `0`=Primary, `1`=Follow cursor monitor (`0..=1`, default `0`).
     pub monitor_policy: u32,
@@ -213,6 +220,33 @@ pub struct NanoIslandPreferences {
     pub show_resident_lunar: bool,
     /// Show the compact resident weather capsule (`true`).
     pub show_resident_weather: bool,
+    /// Show the resident music waveform capsule in the compact status bar (`true`).
+    #[serde(default = "default_true")]
+    pub show_resident_music_wave: bool,
+    /// Allow live lyrics to temporarily take over the compact status bar (`false`).
+    #[serde(default = "default_false")]
+    pub resident_lyric_takeover: bool,
+    /// Show the resident AI quota capsule in the compact status bar (`true`).
+    #[serde(default = "default_true")]
+    pub show_resident_ai: bool,
+    /// Show the resident focus timer capsule in the compact status bar (`true`).
+    #[serde(default = "default_true")]
+    pub show_resident_focus: bool,
+    /// Show the resident system performance & network speed capsule (`true`).
+    #[serde(default = "default_true")]
+    pub show_resident_performance: bool,
+    /// Show the resident Bluetooth device battery capsule (`true`).
+    #[serde(default = "default_true")]
+    pub show_resident_bluetooth: bool,
+    /// Show the resident live activity & agent capsule (`true`).
+    #[serde(default = "default_true")]
+    pub show_resident_live_activity: bool,
+    /// Rotate overflowing resident slots every 8 seconds (`true`).
+    #[serde(default = "default_true")]
+    pub resident_overflow_rotate: bool,
+    /// Show the unread IM side-wing capsule beside the island (`true`).
+    #[serde(default = "default_true")]
+    pub show_im_side_wing: bool,
     // NanoIsland v2 modular page switches
     /// Enable the File Drop Shelf & Rich Clipboard module (`true`).
     pub enable_shelf_clip: bool,
@@ -224,9 +258,11 @@ pub struct NanoIslandPreferences {
     pub enable_ai: bool,
     /// Enable the System Performance & Ports module (`true`).
     pub enable_performance: bool,
-    /// Enable the Wireless Devices, IM & Privacy Sense module (`true`).
+    /// Enable the Bluetooth & Network module (`true`).
     pub enable_devices: bool,
-    /// Ordered expanded-panel page keys (deduplicated, non-empty fallback to 7 built-in pages).
+    /// Enable the IM Messages & Privacy Guard module (`true`).
+    pub enable_messages: bool,
+    /// Ordered expanded-panel page keys (deduplicated, non-empty fallback to 8 built-in pages).
     pub page_order: Vec<String>,
     /// Ordered compact-bar resident slot keys (deduplicated, non-empty fallback to 10 slots).
     pub resident_order: Vec<String>,
@@ -278,12 +314,22 @@ impl Default for NanoIslandPreferences {
             show_resident_clock: true,
             show_resident_lunar: false,
             show_resident_weather: true,
+            show_resident_music_wave: true,
+            resident_lyric_takeover: false,
+            show_resident_ai: true,
+            show_resident_focus: true,
+            show_resident_performance: true,
+            show_resident_bluetooth: true,
+            show_resident_live_activity: true,
+            resident_overflow_rotate: true,
+            show_im_side_wing: true,
             enable_shelf_clip: true,
             enable_mail: true,
             enable_daily: true,
             enable_ai: true,
             enable_performance: true,
             enable_devices: true,
+            enable_messages: true,
             page_order: DEFAULT_ISLAND_PAGE_ORDER
                 .iter()
                 .map(|id| (*id).to_owned())
@@ -370,9 +416,7 @@ impl NanoIslandPreferences {
         self.shape_style = self.shape_style.min(1);
         self.dock_mode = self.dock_mode.min(4);
         self.horizontal_align = self.horizontal_align.min(2);
-        self.scale_percent = self
-            .scale_percent
-            .clamp(MIN_ISLAND_SCALE_PERCENT, MAX_ISLAND_SCALE_PERCENT);
+        self.scale_percent = 100;
         self.monitor_policy = self.monitor_policy.min(1);
         self.expand_trigger = self.expand_trigger.min(1);
         self.hover_expand_delay_ms = self
@@ -525,8 +569,19 @@ mod tests {
         assert!(!def.auto_hide && def.hide_in_fullscreen && !def.hide_when_maximized);
         assert!(def.enable_liquid_bridge && def.show_media_lyrics && def.show_network_speed && def.show_system_hud);
         assert!(def.show_resident_clock && !def.show_resident_lunar && def.show_resident_weather);
-        assert!(def.enable_shelf_clip && def.enable_mail && def.enable_daily && def.enable_ai && def.enable_performance && def.enable_devices);
-        assert_eq!((def.page_order.len(), def.resident_order.len()), (7, 10));
+        assert!(
+            def.show_resident_music_wave
+                && !def.resident_lyric_takeover
+                && def.show_resident_ai
+                && def.show_resident_focus
+                && def.show_resident_performance
+                && def.show_resident_bluetooth
+                && def.show_resident_live_activity
+                && def.resident_overflow_rotate
+                && def.show_im_side_wing
+        );
+        assert!(def.enable_shelf_clip && def.enable_mail && def.enable_daily && def.enable_ai && def.enable_performance && def.enable_devices && def.enable_messages);
+        assert_eq!((def.page_order.len(), def.resident_order.len()), (8, 10));
         assert_eq!((def.mail_otp_auto_hide_secs, def.daily_remind_before_mins, def.wireless_low_battery_threshold), (60, 15, 20));
         assert!(!def.mail_otp_only_notify && !def.mail_sync_to_server && !def.im_show_preview);
         assert_eq!(def.mounted_plugins, vec!["desk_hub", "focus_pomodoro", "weather_air"]);
@@ -538,14 +593,28 @@ mod tests {
             serde_json::from_str(r#"{"scale":125,"theme":1}"#).expect("legacy prefs without island");
         assert_eq!(legacy_prefs.island, def);
 
-        let legacy_v1: NanoIslandPreferences = serde_json::from_str(
-            r#"{"enabled":true,"style_mode":2,"dock_mode":1,"mounted_plugins":["desk_hub"]}"#,
+        let mut legacy_v1: NanoIslandPreferences = serde_json::from_str(
+            r#"{"enabled":true,"style_mode":2,"dock_mode":1,"scale_percent":130,"mounted_plugins":["desk_hub"]}"#,
         )
         .expect("legacy v1 json without v2 fields");
         assert!(legacy_v1.enabled && legacy_v1.style_mode == 2 && legacy_v1.dock_mode == 1);
+        assert_eq!(legacy_v1.scale_percent, 130);
         assert_eq!((&legacy_v1.page_order, &legacy_v1.resident_order), (&def.page_order, &def.resident_order));
         assert_eq!((legacy_v1.mail_otp_auto_hide_secs, legacy_v1.wireless_low_battery_threshold), (60, 20));
         assert!(legacy_v1.enable_shelf_clip && legacy_v1.show_resident_clock);
+        assert!(
+            legacy_v1.show_resident_music_wave
+                && !legacy_v1.resident_lyric_takeover
+                && legacy_v1.show_resident_ai
+                && legacy_v1.show_resident_focus
+                && legacy_v1.show_resident_performance
+                && legacy_v1.show_resident_bluetooth
+                && legacy_v1.show_resident_live_activity
+                && legacy_v1.resident_overflow_rotate
+                && legacy_v1.show_im_side_wing
+        );
+        legacy_v1.normalize();
+        assert_eq!(legacy_v1.scale_percent, 100);
     }
 
     #[test]
@@ -563,8 +632,13 @@ mod tests {
             }],
             oled_pixel_shift: true, exclude_from_capture: true,
             show_resident_clock: false, show_resident_lunar: true, show_resident_weather: false,
+            show_resident_music_wave: false, resident_lyric_takeover: true,
+            show_resident_ai: false, show_resident_focus: false,
+            show_resident_performance: false, show_resident_bluetooth: false,
+            show_resident_live_activity: false, resident_overflow_rotate: false,
+            show_im_side_wing: false,
             enable_shelf_clip: false, enable_mail: false, enable_daily: true,
-            enable_ai: false, enable_performance: true, enable_devices: false,
+            enable_ai: false, enable_performance: true, enable_devices: false, enable_messages: false,
             page_order: vec!["__ai__".into(), "__mail__".into()],
             resident_order: vec!["clock".into(), "privacy".into()],
             mail_otp_auto_hide_secs: 300, mail_otp_only_notify: true, mail_sync_to_server: true,
@@ -603,10 +677,10 @@ mod tests {
         prefs.normalize();
 
         assert_eq!((prefs.style_mode, prefs.color_scheme, prefs.shape_style, prefs.dock_mode, prefs.horizontal_align), (4, 2, 1, 4, 2));
-        assert_eq!((prefs.scale_percent, prefs.monitor_policy, prefs.expand_trigger), (80, 1, 1));
+        assert_eq!((prefs.scale_percent, prefs.monitor_policy, prefs.expand_trigger), (100, 1, 1));
         assert_eq!((prefs.hover_expand_delay_ms, prefs.auto_hide_delay_secs), (100, 2));
         assert_eq!((prefs.mounted_plugins.len(), prefs.detached_plugins.len()), (MAX_ISLAND_MOUNTED_PLUGINS, MAX_ISLAND_DETACHED_PLUGINS));
-        assert_eq!((prefs.detached_plugins[0].scale_percent, prefs.detached_plugins[1].scale_percent), (80, 140));
+        assert_eq!((prefs.detached_plugins[0].scale_percent, prefs.detached_plugins[1].scale_percent), (100, 100));
         assert_eq!(prefs.page_order, vec!["__ai__", "__mail__"]);
         assert_eq!(prefs.resident_order, vec!["clock", "focus"]);
         assert_eq!((prefs.mail_otp_auto_hide_secs, prefs.daily_remind_before_mins, prefs.wireless_low_battery_threshold), (60, 15, 5));
@@ -621,7 +695,7 @@ mod tests {
         prefs.wireless_low_battery_threshold = 95;
         prefs.normalize();
         assert_eq!((prefs.page_order.len(), prefs.resident_order.len()), (DEFAULT_ISLAND_PAGE_ORDER.len(), DEFAULT_ISLAND_RESIDENT_ORDER.len()));
-        assert_eq!((prefs.scale_percent, prefs.hover_expand_delay_ms, prefs.auto_hide_delay_secs), (140, 800, 30));
+        assert_eq!((prefs.scale_percent, prefs.hover_expand_delay_ms, prefs.auto_hide_delay_secs), (100, 800, 30));
         assert_eq!((prefs.mail_otp_auto_hide_secs, prefs.daily_remind_before_mins, prefs.wireless_low_battery_threshold), (30, 5, 50));
         for valid in 0..=4 {
             prefs.style_mode = valid;

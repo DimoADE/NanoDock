@@ -29,7 +29,7 @@ pub(crate) fn prefs_to_ui_config(prefs: &NanoIslandPreferences) -> NanoIslandCon
         color_scheme: IslandColorScheme::from_pref(prefs.color_scheme),
         dock_mode: IslandDockMode::from_pref(prefs.dock_mode),
         horizontal_align: IslandAlign::from_pref(prefs.horizontal_align),
-        scale_percent: prefs.scale_percent.clamp(80, 140),
+        scale_percent: 100,
         expand_trigger: IslandExpandTrigger::from_pref(prefs.expand_trigger),
         hover_expand_delay_ms: prefs.hover_expand_delay_ms.clamp(100, 800),
         auto_hide: prefs.auto_hide,
@@ -66,11 +66,21 @@ pub(crate) fn prefs_to_v2_config(prefs: &NanoIslandPreferences) -> NanoIslandV2C
         enable_ai: prefs.enable_ai,
         enable_performance: prefs.enable_performance,
         enable_devices: prefs.enable_devices,
+        enable_messages: prefs.enable_messages,
         oled_pixel_shift: prefs.oled_pixel_shift,
         exclude_from_capture: prefs.exclude_from_capture,
         show_resident_clock: prefs.show_resident_clock,
         show_resident_lunar: prefs.show_resident_lunar,
         show_resident_weather: prefs.show_resident_weather,
+        show_resident_music_wave: prefs.show_resident_music_wave,
+        resident_lyric_takeover: prefs.resident_lyric_takeover,
+        show_resident_ai: prefs.show_resident_ai,
+        show_resident_focus: prefs.show_resident_focus,
+        show_resident_performance: prefs.show_resident_performance,
+        show_resident_bluetooth: prefs.show_resident_bluetooth,
+        show_resident_live_activity: prefs.show_resident_live_activity,
+        resident_overflow_rotate: prefs.resident_overflow_rotate,
+        show_im_side_wing: prefs.show_im_side_wing,
         page_order,
         resident_order,
     }
@@ -339,4 +349,57 @@ pub(crate) fn compute_menubar_safe_center_gap_px(
     let left_px = monitor_bounds_px.left + (safe_l_dip * s).round() as i32;
     let right_px = monitor_bounds_px.left + (safe_r_dip * s).round() as i32;
     (right_px > left_px).then_some([left_px, right_px])
+}
+
+/// Returns `true` when `outer` completely encloses `inner` padded by `pad_px` (clamped to `mon`).
+#[inline]
+pub(super) fn rect_encloses_with_pad(outer: RectPx, inner: RectPx, mon: RectPx, pad_px: i32) -> bool {
+    let need_l = inner.left.saturating_sub(pad_px).max(mon.left);
+    let need_t = inner.top.saturating_sub(pad_px).max(mon.top);
+    let need_r = inner.right.saturating_add(pad_px).min(mon.right);
+    let need_b = inner.bottom.saturating_add(pad_px).min(mon.bottom);
+    outer.left <= need_l && outer.top <= need_t && outer.right >= need_r && outer.bottom >= need_b
+}
+
+/// Computes a static, monitor-clamped bridge envelope covering `main_capsule_px`, `detached_rect_px`,
+/// `base_canvas_px`, and the full `release_gap_dip + pad_dip` reach so the main HWND resizes at
+/// most ONCE per drag session instead of rebuilding the SwapChain on every mouse move.
+pub(super) fn compute_static_bridge_envelope_px(
+    main_capsule_px: RectPx,
+    detached_rect_px: RectPx,
+    base_canvas_px: Option<RectPx>,
+    mon_bounds: RectPx,
+    release_gap_dip: f32,
+    pad_dip: f32,
+    dpi: f32,
+) -> Option<RectPx> {
+    let reach_px = ((release_gap_dip + pad_dip) * dpi).ceil() as i32
+        + detached_rect_px.width().max(detached_rect_px.height());
+    let mut left = main_capsule_px.left.saturating_sub(reach_px).min(detached_rect_px.left);
+    let mut top = main_capsule_px.top.saturating_sub(reach_px).min(detached_rect_px.top);
+    let mut right = main_capsule_px.right.saturating_add(reach_px).max(detached_rect_px.right);
+    let mut bottom = main_capsule_px.bottom.saturating_add(reach_px).max(detached_rect_px.bottom);
+    if let Some(base) = base_canvas_px {
+        left = left.min(base.left);
+        top = top.min(base.top);
+        right = right.max(base.right);
+        bottom = bottom.max(base.bottom);
+    }
+    let clamped = RectPx::new(
+        left.max(mon_bounds.left),
+        top.max(mon_bounds.top),
+        right.min(mon_bounds.right),
+        bottom.min(mon_bounds.bottom),
+    );
+    if clamped.is_empty() {
+        let pad_px = (pad_dip * dpi).round() as i32;
+        shell_compositor::island_surface::compute_bridge_canvas_rect_px(
+            main_capsule_px,
+            detached_rect_px,
+            mon_bounds,
+            pad_px,
+        )
+    } else {
+        Some(clamped)
+    }
 }

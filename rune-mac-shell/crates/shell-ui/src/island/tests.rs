@@ -216,8 +216,9 @@ fn top_menubar_fusion_clamps_width_to_safe_width() {
         scale_percent: 120,
         ..Default::default()
     });
+    assert!((s.effective_scale() - 1.0).abs() < 1e-6);
     let (unclamped_w, _) = s.compact_size_dip();
-    assert!((unclamped_w - 288.0).abs() < 1e-3);
+    assert!((unclamped_w - ISLAND_COMPACT_W_DIP).abs() < 1e-3);
 
     s.menubar_safe_width_dip = Some(168.0);
     let (clamped_w, _) = s.compact_size_dip();
@@ -227,7 +228,7 @@ fn top_menubar_fusion_clamps_width_to_safe_width() {
     // TopFloating is not clamped by menubar_safe_width_dip.
     s.config.dock_mode = IslandDockMode::TopFloating;
     let (floating_w, _) = s.compact_size_dip();
-    assert!((floating_w - 288.0).abs() < 1e-3);
+    assert!((floating_w - ISLAND_COMPACT_W_DIP).abs() < 1e-3);
 }
 
 #[test]
@@ -253,7 +254,7 @@ fn left_and_right_dock_modes_report_vertical_dimensions() {
     assert!(!IslandDockMode::BottomEdge.is_vertical());
 }
 
-fn sample_widget_tree() -> WidgetTree {
+pub(super) fn sample_widget_tree() -> WidgetTree {
     WidgetTree {
         manifest_id: "focus_pomodoro".into(),
         size: WidgetSize::IslandExpanded,
@@ -1070,21 +1071,22 @@ fn bug03_bug15_bug20_catalog_filtering_page_order_hud_and_validated_jump() {
         "system HUD must stay visible in Expanded state even when a tab is active"
     );
 
-    // Unified plugin_instance_ids and DetachedIslandState v2 fields construct cleanly.
+    // Unified plugin_instance_ids and DetachedIslandState full-card v2 fields construct cleanly.
     let mut det = DetachedIslandState::new(ISLAND_PAGE_DAILY, "Daily");
     det.instance_id = Some(4242);
     det.blur_percent = 80;
     det.hub_summary = Some("14:00 Design Review · 2/5".into());
     det.album_accent_rgb = Some([255, 110, 80]);
     det.style_mode = IslandStyleMode::FloatingCloud;
+    let (dw, dh) = det.window_size_dip();
     let mut det_rt = rune::Runtime::new(
         det,
         detached_island_window_view,
-        (220.0, 100.0),
+        (dw, dh),
         rune::Env::new(false, 1.0),
     );
     det_rt.frame(0.0);
-    assert!(det_rt.find("detached-hub-summary").is_some());
+    assert!(det_rt.find("island-page-daily-health").is_some());
 }
 
 #[test]
@@ -1154,22 +1156,21 @@ fn bug22_bug23_resident_bar_budget_priority_and_safe_scale_floors() {
         ..Default::default()
     });
     s.v2 = NanoIslandV2Config::all_enabled();
-    // Safe minimum expanded floors at 80% scale.
+    // Scale is locked to 1.0; v2 expanded size stays canonical 460x268 regardless of scale_percent.
     let (ew80, eh80) = s.expanded_size_dip();
-    assert!(ew80 >= 390.0 && eh80 >= 232.0, "expected >=390x232 floor, got {ew80}x{eh80}");
+    assert!((ew80 - 460.0).abs() < 1e-3 && (eh80 - 268.0).abs() < 1e-3);
 
-    // Default 100% v2 expanded height fits 6-week calendar cleanly.
     s.config.scale_percent = 100;
     let (ew100, eh100) = s.expanded_size_dip();
     assert!((ew100 - 460.0).abs() < 1e-3 && (eh100 - 268.0).abs() < 1e-3);
 
-    // Vertical 140% scale visibly enlarges vertical compact rail.
+    // Vertical compact rail dimensions stay consistent at 1.0 scale.
     s.config.dock_mode = IslandDockMode::LeftVertical;
     let (vw100, vh100) = s.compact_size_dip();
     s.config.scale_percent = 140;
     let (vw140, vh140) = s.compact_size_dip();
-    assert!(vw140 > vw100 && vw140 <= 50.0, "140% vertical width {vw140} should exceed {vw100}");
-    assert!(vh140 > vh100 && vh140 <= 224.0, "140% vertical height {vh140} should exceed {vh100}");
+    assert!((vw140 - vw100).abs() < 1e-3 && (vh140 - vh100).abs() < 1e-3);
+    s.config.dock_mode = IslandDockMode::TopMenubarFusion;
 
     // Populate many resident slots with Bluetooth placed first in resident_order to verify
     // priority budgeting keeps Privacy & ImUnread while dropping low-priority Bluetooth on tight widths.
@@ -1203,6 +1204,7 @@ fn bug22_bug23_resident_bar_budget_priority_and_safe_scale_floors() {
         primary_text: "80%".into(),
         secondary_text: String::new(),
         reset_countdown_text: String::new(),
+        quota_bars: Vec::new(),
         healthy: true,
         error_hint: None,
         updated_unix_secs: 0,
@@ -1218,6 +1220,14 @@ fn bug22_bug23_resident_bar_budget_priority_and_safe_scale_floors() {
         pin_on_resident_bar: true,
     });
 
+    // With show_im_side_wing == true (default), ImUnread renders in external side-wing, not bar.
+    let tight_h_wing = resident_bar::select_visible_horizontal_slots(&s, 124.0);
+    assert!(tight_h_wing.contains(&IslandResidentKind::Privacy));
+    assert!(!tight_h_wing.contains(&IslandResidentKind::ImUnread));
+    assert!(!tight_h_wing.contains(&IslandResidentKind::Bluetooth));
+
+    // With show_im_side_wing == false, ImUnread falls back inside the horizontal bar with high priority.
+    s.v2.show_im_side_wing = false;
     let tight_h = resident_bar::select_visible_horizontal_slots(&s, 124.0);
     assert!(tight_h.contains(&IslandResidentKind::Privacy));
     assert!(tight_h.contains(&IslandResidentKind::ImUnread));
@@ -1380,110 +1390,4 @@ fn daozai_edge_wake_leave_debounce_and_external_focus_loss() {
     s.keep_expanded = false;
     assert!(s.collapse_from_external_focus_loss());
     assert_eq!(s.phase, IslandPhase::Compact);
-}
-
-#[test]
-fn detached_handoff_fallback_timeout_and_zero_double_dispatch() {
-    use std::sync::atomic::AtomicUsize;
-
-    let count = Arc::new(AtomicUsize::new(0));
-    let count_cb = Arc::clone(&count);
-    let mut s = NanoIslandState::new(NanoIslandConfig::default());
-    s.canvas_size_dip = s.fixed_canvas_size_dip();
-    s.callbacks.on_detach_module = Some(Arc::new(move |_, _| {
-        count_cb.fetch_add(1, Ordering::SeqCst);
-    }));
-
-    let anchor = s.current_capsule_rect_dip(s.canvas_size_dip.0, s.canvas_size_dip.1);
-    s.start_animated_detach(
-        "weather_air".into(),
-        anchor,
-        [anchor[0] + 10.0, anchor[1] + 140.0],
-        (ISLAND_DETACHED_W_DIP, ISLAND_DETACHED_H_DIP),
-    );
-    for _ in 0..240 {
-        let _ = s.step(1.0 / 60.0);
-        if count.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-    }
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    let held = s.bridge_drag.as_ref().expect("held during handoff");
-    assert!(held.is_awaiting_handoff());
-    let spec = build_liquid_bridge_spec(&s, anchor, held.rendered_detached_rect_dip(), held.gap_dip);
-    assert_eq!(spec.smooth_k_pt, 0.0, "held pill must have smooth_k == 0.0");
-
-    // Wrong widget_id does not prematurely clear handoff.
-    assert!(!s.complete_detached_handoff("other_widget"));
-    assert!(s.bridge_drag.is_some());
-
-    // Safety 0.40s fallback clears bridge_drag automatically without double-firing callback.
-    let res = s.step(ISLAND_DETACH_HANDOFF_TIMEOUT_SECS + 0.02);
-    assert!(res.structure_changed);
-    assert_eq!(s.phase, IslandPhase::Compact);
-    assert!(s.bridge_drag.is_none());
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn detached_card_window_padding_deadzone_drag_and_stable_hidden_bridge_dom() {
-    use std::sync::Mutex;
-
-    let phases: Arc<Mutex<Vec<IslandDragPhase>>> = Arc::new(Mutex::new(Vec::new()));
-    let phases_cb = Arc::clone(&phases);
-
-    let mut det = DetachedIslandState::new("focus_pomodoro", "Focus");
-    det.blur_percent = 85;
-    det.tree = Some(sample_widget_tree());
-    det.callbacks.on_drag_phase = Some(Arc::new(move |_, ph, _| {
-        phases_cb.lock().unwrap().push(ph);
-    }));
-
-    let (w, h) = det.size_dip();
-    let (win_w, win_h) = det.window_size_dip();
-    assert!((win_w - (w + ISLAND_DETACHED_SHADOW_PAD_DIP * 2.0)).abs() < 1e-3);
-    assert!((win_h - (h + ISLAND_DETACHED_SHADOW_PAD_DIP * 2.0)).abs() < 1e-3);
-
-    let mut rt = rune::Runtime::new(
-        det,
-        detached_island_window_view,
-        (win_w, win_h),
-        rune::Env::new(false, 1.0),
-    );
-    rt.frame(0.0);
-    assert!(rt.find("detached-island-card-focus_pomodoro").is_some());
-    assert!(rt.find("detached-island-content-focus_pomodoro").is_some());
-
-    // Click with < 4 DIP jitter on card body does NOT emit drag phases.
-    let cx = ISLAND_DETACHED_SHADOW_PAD_DIP + w * 0.5;
-    let cy = ISLAND_DETACHED_SHADOW_PAD_DIP + h * 0.65;
-    rt.pointer_down(cx, cy);
-    rt.pointer_move(cx + 1.5, cy + 1.0);
-    rt.pointer_up(cx + 1.5, cy + 1.0);
-    rt.frame(0.016);
-    assert!(phases.lock().unwrap().is_empty());
-
-    // Full-card drag crossing >= 4 DIP emits Down -> Move -> Up even across hidden_for_bridge=true.
-    rt.pointer_down(cx, cy);
-    rt.pointer_move(cx + 10.0, cy + 12.0);
-    rt.update(|st, _| st.hidden_for_bridge = true);
-    rt.frame(0.032);
-    assert!(
-        rt.find("detached-island-card-focus_pomodoro").is_some()
-            && rt.find("detached-island-content-focus_pomodoro").is_some(),
-        "hidden_for_bridge must preserve exact DOM root & card keys"
-    );
-    rt.pointer_move(cx + 22.0, cy + 20.0);
-    rt.pointer_up(cx + 22.0, cy + 20.0);
-    rt.frame(0.048);
-
-    assert_eq!(
-        *phases.lock().unwrap(),
-        vec![
-            IslandDragPhase::Down,
-            IslandDragPhase::Move,
-            IslandDragPhase::Move,
-            IslandDragPhase::Up,
-        ]
-    );
 }

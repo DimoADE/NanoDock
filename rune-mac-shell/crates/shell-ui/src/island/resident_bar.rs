@@ -16,9 +16,12 @@ use crate::i18n::UiLocale;
 
 use super::capsule::render_waveform_bars;
 use super::copy::island_copy;
+use super::im_wing::total_im_unread;
 use super::state::{
-    ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK,
-    ISLAND_PAGE_PERFORMANCE, IslandPhase, NanoIslandState, format_network_rate,
+    ISLAND_COMPACT_MAX_W_DIP, ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP, ISLAND_PAGE_AI,
+    ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
+    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, IslandDockMode, IslandPhase, NanoIslandState,
+    format_network_rate,
 };
 
 /// Computes a slow, balanced OLED burn-in prevention pixel offset (`1..=3` DIP) from a coarse
@@ -32,10 +35,36 @@ pub fn compute_oled_shift_dip(tick_bucket: u64, horizontal: bool) -> (f32, f32) 
     if horizontal { (primary, secondary) } else { (secondary, primary) }
 }
 
-const RESIDENT_H_PAD_DIP: f32 = 20.0;
-const RESIDENT_H_SEP_COST_DIP: f32 = 13.0;
+const RESIDENT_H_PAD_DIP: f32 = 24.0;
+const SLOT_GAP_DIP: f32 = 8.0;
+const COMPACT_ELASTIC_MIN_W_DIP: f32 = 140.0;
+const LYRIC_TAKEOVER_SLOT_W_DIP: f32 = 276.0;
 const RESIDENT_V_PAD_DIP: f32 = 16.0;
 const RESIDENT_V_GAP_DIP: f32 = 6.0;
+
+/// Returns `true` when compact lyric takeover mode is actively taking over the compact bar.
+#[inline]
+pub(crate) fn is_lyric_takeover_active(s: &NanoIslandState) -> bool {
+    s.v2.resident_lyric_takeover
+        && s.config.show_media_lyrics
+        && s.media
+            .as_ref()
+            .is_some_and(|m| m.playing && !m.lyric_line.trim().is_empty())
+}
+
+/// Returns the maximum horizontal compact capsule width (DIP), capped by `menubar_safe_width_dip`
+/// when fused inside the top MenuBar.
+#[inline]
+pub(crate) fn compact_max_width_dip(s: &NanoIslandState) -> f32 {
+    let mut max_w = ISLAND_COMPACT_MAX_W_DIP;
+    if s.config.dock_mode == IslandDockMode::TopMenubarFusion
+        && let Some(safe_w) = s.menubar_safe_width_dip
+        && safe_w.is_finite()
+    {
+        max_w = max_w.min(safe_w.max(ISLAND_COMPACT_MIN_W_DIP.min(safe_w.max(48.0))));
+    }
+    max_w.max(48.0)
+}
 
 #[inline]
 const fn resident_priority(kind: IslandResidentKind) -> u8 {
@@ -57,133 +86,235 @@ fn estimate_horizontal_slot_width(s: &NanoIslandState, kind: IslandResidentKind)
     match kind {
         IslandResidentKind::Privacy => {
             let p = &s.hub.devices.privacy;
-            let count = usize::from(p.camera_active)
-                + usize::from(p.mic_active)
-                + usize::from(p.screen_share_active);
-            (count > 0).then_some(8.0 + count as f32 * 10.5)
+            let n = usize::from(p.camera_active) + usize::from(p.mic_active) + usize::from(p.screen_share_active);
+            (n > 0).then_some(8.0 + n as f32 * 10.5)
         }
-        IslandResidentKind::ImUnread => (total_im_unread(s) > 0).then_some(42.0),
-        IslandResidentKind::LiveActivity => (!s.hub.live_activities.is_empty()).then_some(64.0),
-        IslandResidentKind::MediaLyric => s.media.as_ref().map(|_| 84.0),
+        IslandResidentKind::ImUnread => (!s.v2.show_im_side_wing && total_im_unread(s) > 0).then_some(38.0),
+        IslandResidentKind::LiveActivity => (s.v2.show_resident_live_activity && !s.hub.live_activities.is_empty()).then_some(62.0),
+        IslandResidentKind::MediaLyric => {
+            if is_lyric_takeover_active(s) {
+                Some(LYRIC_TAKEOVER_SLOT_W_DIP)
+            } else if s.v2.show_resident_music_wave && s.media.as_ref().is_some_and(|m| m.playing) {
+                Some(22.0)
+            } else {
+                None
+            }
+        }
         IslandResidentKind::Clock => {
-            let clock = s.hub.clock_text.trim();
-            if !s.v2.show_resident_clock || clock.is_empty() {
+            if !s.v2.show_resident_clock || s.hub.clock_text.trim().is_empty() {
                 return None;
             }
             let has_lunar = s.v2.show_resident_lunar
-                && (!s.hub.lunar_short.trim().is_empty()
-                    || !s.hub.daily.lunar.month_day_text.trim().is_empty());
-            Some(if has_lunar { 90.0 } else { 46.0 })
+                && (!s.hub.lunar_short.trim().is_empty() || !s.hub.daily.lunar.month_day_text.trim().is_empty());
+            Some(if has_lunar { 78.0 } else { 42.0 })
         }
-        IslandResidentKind::Weather => {
-            let weather = s.hub.weather_text.trim();
-            (s.v2.show_resident_weather && !weather.is_empty()).then_some(54.0)
-        }
-        IslandResidentKind::Focus => (!s.hub.focus_remaining_text.trim().is_empty()).then_some(52.0),
+        IslandResidentKind::Weather => (s.v2.show_resident_weather && !s.hub.weather_text.trim().is_empty()).then_some(42.0),
+        IslandResidentKind::Focus => (s.v2.show_resident_focus && !s.hub.focus_remaining_text.trim().is_empty()).then_some(46.0),
         IslandResidentKind::Performance => {
-            let has_perf = s.v2.enable_performance || s.hub.perf.cpu_percent > 0.0;
-            let has_net = s.config.show_network_speed
-                && (s.network.is_some() || s.hub.perf.down_kbps > 0.0);
-            if !has_perf && !has_net {
+            if !s.v2.show_resident_performance {
                 return None;
             }
-            let w = (if has_perf { 42.0 } else { 0.0 })
-                + (if has_net { 64.0 } else { 0.0 })
-                + 10.0;
-            Some(w)
+            let has_perf = s.v2.enable_performance || s.hub.perf.cpu_percent > 0.0;
+            let has_net = s.config.show_network_speed && (s.network.is_some() || s.hub.perf.down_kbps > 0.0);
+            (has_perf || has_net).then_some(if has_perf && has_net { 88.0 } else { 54.0 })
         }
         IslandResidentKind::AiQuota => {
-            let count = s
-                .hub
-                .ai
-                .quotas
-                .iter()
-                .filter(|q| q.pin_on_resident_bar)
-                .take(3)
-                .count();
-            (count > 0).then_some(12.0 + count as f32 * 52.0)
+            if !s.v2.show_resident_ai {
+                return None;
+            }
+            let n = s.hub.ai.quotas.iter().filter(|q| q.pin_on_resident_bar).take(3).count();
+            (n > 0).then_some(n as f32 * 34.0 + n.saturating_sub(1) as f32 * 4.0)
         }
         IslandResidentKind::Bluetooth => {
-            let count = s
-                .hub
-                .devices
-                .wireless_devices
-                .iter()
-                .filter(|d| d.pin_on_resident_bar && d.connected)
-                .take(2)
-                .count();
-            (count > 0).then_some(12.0 + count as f32 * 40.0)
+            if !s.v2.show_resident_bluetooth {
+                return None;
+            }
+            let n = s.hub.devices.wireless_devices.iter().filter(|d| d.pin_on_resident_bar && d.connected).take(2).count();
+            (n > 0).then_some(n as f32 * 38.0 + n.saturating_sub(1) as f32 * 4.0)
         }
     }
 }
 
-fn estimate_vertical_slot_height(s: &NanoIslandState, kind: IslandResidentKind) -> Option<f32> {
-    match kind {
-        IslandResidentKind::Privacy => s.hub.devices.privacy.any_active().then_some(18.0),
-        IslandResidentKind::ImUnread => (total_im_unread(s) > 0).then_some(32.0),
-        IslandResidentKind::LiveActivity => (!s.hub.live_activities.is_empty()).then_some(32.0),
-        IslandResidentKind::MediaLyric => s.media.as_ref().map(|_| 24.0),
-        IslandResidentKind::Clock => {
-            (s.v2.show_resident_clock && !s.hub.clock_text.trim().is_empty()).then_some(30.0)
-        }
-        IslandResidentKind::Weather => {
-            (s.v2.show_resident_weather && !s.hub.weather_text.trim().is_empty()).then_some(32.0)
-        }
-        IslandResidentKind::Focus => (!s.hub.focus_remaining_text.trim().is_empty()).then_some(32.0),
-        IslandResidentKind::Performance => {
-            (s.v2.enable_performance || (s.config.show_network_speed && s.network.is_some()))
-                .then_some(32.0)
-        }
-        IslandResidentKind::AiQuota => s
-            .hub
-            .ai
-            .quotas
-            .iter()
-            .any(|q| q.pin_on_resident_bar)
-            .then_some(28.0),
-        IslandResidentKind::Bluetooth => s
-            .hub
-            .devices
-            .wireless_devices
-            .iter()
-            .any(|d| d.pin_on_resident_bar && d.connected)
-            .then_some(32.0),
+fn horizontal_candidates(s: &NanoIslandState) -> Vec<(IslandResidentKind, f32)> {
+    let ordered = deduped_order(&s.v2.resident_order);
+    if is_lyric_takeover_active(s) {
+        return ordered
+            .into_iter()
+            .filter(|k| matches!(k, IslandResidentKind::Privacy | IslandResidentKind::MediaLyric))
+            .filter_map(|k| estimate_horizontal_slot_width(s, k).map(|w| (k, w)))
+            .collect();
     }
+    ordered
+        .into_iter()
+        .filter_map(|k| estimate_horizontal_slot_width(s, k).map(|w| (k, w)))
+        .collect()
 }
 
-/// Selects the deterministic subset of horizontal resident slots that fit inside `avail_w_dip`
-/// ordered by priority (`Privacy > ImUnread > LiveActivity > MediaLyric > Clock > Weather >
-/// Focus > Performance > AiQuota > Bluetooth`), stopping once remaining budget cannot fit the
-/// next chip, and preserving `s.v2.resident_order` among admitted slots.
-pub(crate) fn select_visible_horizontal_slots(
+/// Returns `true` when at least one horizontal resident micro-slot has live content to render.
+#[inline]
+pub(crate) fn has_any_resident_slot(s: &NanoIslandState) -> bool {
+    !horizontal_candidates(s).is_empty()
+}
+
+/// Computes the elastic target width (DIP) for the horizontal compact capsule from enabled
+/// resident slots plus horizontal padding (`24 DIP`), clamped to `[140.0, max_w]` where `max_w`
+/// honors `ISLAND_COMPACT_MAX_W_DIP` (`480.0`) and `menubar_safe_width_dip` in `TopMenubarFusion`.
+pub fn desired_compact_width_dip(s: &NanoIslandState) -> f32 {
+    let max_w = compact_max_width_dip(s);
+    let min_w = COMPACT_ELASTIC_MIN_W_DIP.min(max_w);
+    if s.config.show_system_hud && s.system_hud.is_some() {
+        return ISLAND_COMPACT_W_DIP.clamp(min_w, max_w);
+    }
+    let candidates = horizontal_candidates(s);
+    if candidates.is_empty() {
+        return if s.has_any_v2_module() {
+            min_w
+        } else {
+            ISLAND_COMPACT_W_DIP.min(max_w).max(48.0)
+        };
+    }
+    let slots_sum: f32 = candidates.iter().map(|(_, w)| *w).sum();
+    let gaps = SLOT_GAP_DIP * candidates.len().saturating_sub(1) as f32;
+    (slots_sum + gaps + RESIDENT_H_PAD_DIP).clamp(min_w, max_w)
+}
+
+fn pack_rotatable_pages(
+    rotatable: Vec<(IslandResidentKind, f32)>,
+    page_budget: f32,
+    has_pinned: bool,
+) -> Vec<Vec<IslandResidentKind>> {
+    let mut pages: Vec<Vec<IslandResidentKind>> = Vec::new();
+    let mut cur_page: Vec<IslandResidentKind> = Vec::new();
+    let mut used = 0.0_f32;
+    for (kind, w) in rotatable {
+        let extra = if cur_page.is_empty() { w } else { SLOT_GAP_DIP + w };
+        if !cur_page.is_empty() && used + extra > page_budget {
+            pages.push(std::mem::take(&mut cur_page));
+            used = 0.0;
+        }
+        let next_extra = if cur_page.is_empty() { w } else { SLOT_GAP_DIP + w };
+        if cur_page.is_empty() && next_extra > page_budget && has_pinned && page_budget < 24.0 {
+            continue;
+        }
+        cur_page.push(kind);
+        used += next_extra;
+    }
+    if !cur_page.is_empty() {
+        pages.push(cur_page);
+    }
+    pages
+}
+
+fn paginate_horizontal_slots(
     s: &NanoIslandState,
     avail_w_dip: f32,
-) -> Vec<IslandResidentKind> {
-    let ordered = deduped_order(&s.v2.resident_order);
-    let mut candidates: Vec<(IslandResidentKind, f32)> = ordered
-        .iter()
-        .filter_map(|&k| estimate_horizontal_slot_width(s, k).map(|w| (k, w)))
-        .collect();
-    candidates.sort_by_key(|(k, _)| resident_priority(*k));
-
+) -> (Vec<IslandResidentKind>, Vec<Vec<IslandResidentKind>>) {
+    let candidates = horizontal_candidates(s);
+    if candidates.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let budget = if avail_w_dip.is_finite() {
         (avail_w_dip - RESIDENT_H_PAD_DIP).max(0.0)
     } else {
         0.0
     };
-    let mut used = 0.0_f32;
-    let mut admitted: Vec<IslandResidentKind> = Vec::with_capacity(candidates.len());
-    for (kind, est_w) in candidates {
-        let extra = if admitted.is_empty() {
-            est_w
+    let total_w: f32 = candidates.iter().map(|(_, w)| *w).sum::<f32>()
+        + SLOT_GAP_DIP * candidates.len().saturating_sub(1) as f32;
+    if total_w <= budget {
+        return (Vec::new(), vec![candidates.into_iter().map(|(k, _)| k).collect()]);
+    }
+
+    let mut by_prio = candidates;
+    by_prio.sort_by_key(|(k, _)| resident_priority(*k));
+
+    if is_lyric_takeover_active(s) {
+        let mut used = 0.0_f32;
+        let mut page = Vec::new();
+        for (kind, w) in by_prio {
+            let extra = if page.is_empty() { w } else { SLOT_GAP_DIP + w };
+            if used + extra <= budget || (page.is_empty() && budget >= 24.0) {
+                used += extra;
+                page.push(kind);
+            }
+        }
+        return (Vec::new(), if page.is_empty() { Vec::new() } else { vec![page] });
+    }
+
+    let mut pinned: Vec<(IslandResidentKind, f32)> = Vec::new();
+    let mut rotatable: Vec<(IslandResidentKind, f32)> = Vec::new();
+    for (kind, w) in by_prio {
+        if kind == IslandResidentKind::Privacy {
+            pinned.push((kind, w));
         } else {
-            RESIDENT_H_SEP_COST_DIP + est_w
+            rotatable.push((kind, w));
+        }
+    }
+    let pinned_w = |items: &[(IslandResidentKind, f32)]| -> f32 {
+        items.iter().map(|(_, w)| *w).sum::<f32>()
+            + SLOT_GAP_DIP * items.len().saturating_sub(1) as f32
+    };
+    if let Some(clock_idx) = rotatable.iter().position(|(k, _)| *k == IslandResidentKind::Clock)
+        && rotatable.len() >= 3
+    {
+        let clock_w = rotatable[clock_idx].1;
+        let next_w = if pinned.is_empty() { clock_w } else { pinned_w(&pinned) + SLOT_GAP_DIP + clock_w };
+        if budget - next_w - SLOT_GAP_DIP >= 56.0 {
+            pinned.push(rotatable.remove(clock_idx));
+        }
+    }
+
+    let page_budget = if pinned.is_empty() {
+        budget
+    } else {
+        (budget - pinned_w(&pinned) - SLOT_GAP_DIP).max(0.0)
+    };
+    let pages = pack_rotatable_pages(rotatable, page_budget, !pinned.is_empty());
+    (pinned.into_iter().map(|(k, _)| k).collect(), pages)
+}
+
+/// Returns `true` when enabled horizontal resident slots overflow `available_w` and require
+/// multi-page rotation.
+pub fn resident_bar_has_overflow(s: &NanoIslandState, available_w: f32) -> bool {
+    if is_lyric_takeover_active(s) {
+        return false;
+    }
+    let (_, pages) = paginate_horizontal_slots(s, available_w);
+    pages.len() > 1
+}
+
+fn estimate_vertical_slot_height(s: &NanoIslandState, kind: IslandResidentKind) -> Option<f32> {
+    match kind {
+        IslandResidentKind::Privacy => s.hub.devices.privacy.any_active().then_some(18.0),
+        IslandResidentKind::ImUnread => (!s.v2.show_im_side_wing && total_im_unread(s) > 0).then_some(32.0),
+        IslandResidentKind::LiveActivity => (s.v2.show_resident_live_activity && !s.hub.live_activities.is_empty()).then_some(32.0),
+        IslandResidentKind::MediaLyric => (s.v2.show_resident_music_wave && s.media.as_ref().is_some_and(|m| m.playing)).then_some(24.0),
+        IslandResidentKind::Clock => (s.v2.show_resident_clock && !s.hub.clock_text.trim().is_empty()).then_some(30.0),
+        IslandResidentKind::Weather => (s.v2.show_resident_weather && !s.hub.weather_text.trim().is_empty()).then_some(32.0),
+        IslandResidentKind::Focus => (s.v2.show_resident_focus && !s.hub.focus_remaining_text.trim().is_empty()).then_some(32.0),
+        IslandResidentKind::Performance => (s.v2.show_resident_performance && (s.v2.enable_performance || (s.config.show_network_speed && s.network.is_some()))).then_some(32.0),
+        IslandResidentKind::AiQuota => (s.v2.show_resident_ai && s.hub.ai.quotas.iter().any(|q| q.pin_on_resident_bar)).then_some(28.0),
+        IslandResidentKind::Bluetooth => (s.v2.show_resident_bluetooth && s.hub.devices.wireless_devices.iter().any(|d| d.pin_on_resident_bar && d.connected)).then_some(32.0),
+    }
+}
+
+/// Selects the deterministic subset of horizontal resident slots that fit inside `avail_w_dip`
+/// (with priority pinning and optional 8s overflow pagination via `s.resident_rotation_epoch`),
+/// preserving `s.v2.resident_order` among admitted slots.
+pub(crate) fn select_visible_horizontal_slots(
+    s: &NanoIslandState,
+    avail_w_dip: f32,
+) -> Vec<IslandResidentKind> {
+    let ordered = deduped_order(&s.v2.resident_order);
+    let (pinned, pages) = paginate_horizontal_slots(s, avail_w_dip);
+    let mut admitted = pinned;
+    if !pages.is_empty() {
+        let page_idx = if s.v2.resident_overflow_rotate && pages.len() > 1 {
+            s.resident_rotation_epoch % pages.len()
+        } else {
+            0
         };
-        if used + extra <= budget || (admitted.is_empty() && budget >= 24.0) {
-            used += extra;
-            admitted.push(kind);
-        } else {
-            break;
+        if let Some(page) = pages.get(page_idx) {
+            admitted.extend(page.iter().copied());
         }
     }
     ordered
@@ -231,21 +362,26 @@ pub(crate) fn select_visible_vertical_slots(
         .collect()
 }
 
-/// Renders the reorderable horizontal compact resident slot bar within `avail_w_dip` DIP budget.
+/// Renders the reorderable horizontal compact resident slot bar within `avail_w_dip` DIP budget
+/// using crisp `8 DIP` Daozai spacing (zero vertical dividers).
 pub fn render_resident_slots(
     s: &NanoIslandState,
     avail_w_dip: f32,
     palette: &IslandPalette,
 ) -> El {
     let mut strip = row()
-        .key("island-resident-bar").w_full().h_full().px(10.0).gap(6.0)
-        .center().shrink().min_w(0.0).motion(Spring::NONE);
+        .key("island-resident-bar")
+        .w_full()
+        .h_full()
+        .px(12.0)
+        .gap(SLOT_GAP_DIP)
+        .center()
+        .shrink()
+        .min_w(0.0)
+        .motion(Spring::NONE);
     let mut rendered = 0usize;
     for kind in select_visible_horizontal_slots(s, avail_w_dip) {
         if let Some(slot) = render_horizontal_slot(s, kind, palette) {
-            if rendered > 0 {
-                strip = strip.child(el().key(format!("island-resident-sep-{rendered}")).size(1.0, 10.0).fill(palette.divider));
-            }
             strip = strip.child(slot);
             rendered += 1;
         }
@@ -327,6 +463,11 @@ fn open_devices_subtab(state: &mut NanoIslandState, subtab: u8, tx: &mut Tx) {
     open_page_and_expand(state, ISLAND_PAGE_DEVICES, tx);
 }
 
+fn open_messages_subtab(state: &mut NanoIslandState, subtab: u8, tx: &mut Tx) {
+    state.dispatch_hub_action(IslandAction::Sense(SenseAction::SetMessagesSubTab(subtab)));
+    open_page_and_expand(state, ISLAND_PAGE_MESSAGES, tx);
+}
+
 fn tnum_text(value: impl Into<String>, size: f32, weight: f32, color: Color) -> El {
     text(value.into())
         .font(TextStyle::new(size, weight).features("'tnum' 1"))
@@ -370,10 +511,6 @@ fn privacy_dots(s: &NanoIslandState, palette: &IslandPalette, prefix: &'static s
     Some(dots)
 }
 
-fn total_im_unread(s: &NanoIslandState) -> u32 {
-    s.hub.devices.im_unreads.iter().fold(0u32, |a, i| a.saturating_add(i.unread_count))
-}
-
 fn badge_count_text(count: u32) -> String {
     if count > 99 { "99+".to_owned() } else { count.to_string() }
 }
@@ -402,11 +539,14 @@ fn slot_privacy(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
     Some(
         chip_shell("island-slot-privacy", slot_label(s.locale, IslandResidentKind::Privacy), palette)
             .child(dots)
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_devices_subtab(state, 2, tx)),
+            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_messages_subtab(state, 1, tx)),
     )
 }
 
 fn slot_im_unread(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
+    if s.v2.show_im_side_wing {
+        return None;
+    }
     let total = total_im_unread(s);
     if total == 0 {
         return None;
@@ -419,7 +559,7 @@ fn slot_im_unread(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
         chip_shell("island-slot-im-unread", slot_label(s.locale, IslandResidentKind::ImUnread), palette)
             .child(icon(&MacIcon::MESSAGE_DOT, 12.0).color(palette.accent_im))
             .child(badge)
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_devices_subtab(state, 1, tx)),
+            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_messages_subtab(state, 0, tx)),
     )
 }
 
@@ -451,30 +591,33 @@ fn slot_weather(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
     if !s.v2.show_resident_weather || weather.is_empty() {
         return None;
     }
+    let compact_w = weather.split_whitespace().next().unwrap_or(weather);
     Some(
         chip_shell("island-slot-weather", slot_label(s.locale, IslandResidentKind::Weather), palette)
             .child(icon(&MacIcon::SUN, 11.5).color(palette.accent_timer))
-            .child(tnum_text(weather, 10.5, 560.0, palette.text_secondary).truncate().max_w(64.0))
+            .child(tnum_text(compact_w, 10.5, 580.0, palette.text_secondary).truncate().max_w(36.0))
             .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_DAILY, tx)),
     )
 }
 
 fn slot_ai_quota(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_ai {
+        return None;
+    }
     let pinned: Vec<&AiQuotaEntry> = s.hub.ai.quotas.iter().filter(|q| q.pin_on_resident_bar).take(3).collect();
     if pinned.is_empty() {
         return None;
     }
-    let mut chip = chip_shell("island-slot-ai-quota", slot_label(s.locale, IslandResidentKind::AiQuota), palette).gap(6.0);
+    let mut chip = chip_shell("island-slot-ai-quota", slot_label(s.locale, IslandResidentKind::AiQuota), palette).gap(4.0);
     for (idx, q) in pinned.into_iter().enumerate() {
         let accent = island_rgb_color(q.accent_rgb, 0.95);
-        let mut item = row().key(format!("island-slot-ai-item-{idx}")).gap(3.5).center_y()
+        let mut item = row().key(format!("island-slot-ai-item-{idx}")).gap(3.0).center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(accent));
         if let Some(r) = q.primary_remaining_01 {
             let pct = format!("{}%", (if r.is_finite() { r.clamp(0.0, 1.0) } else { 0.0 } * 100.0).round() as u32);
-            item = item.child(micro_bar(18.0, r, accent, palette.progress_track))
-                .child(tnum_text(pct, 10.5, 600.0, palette.text_secondary));
+            item = item.child(tnum_text(pct, 10.5, 620.0, palette.text_secondary));
         } else if !q.primary_text.trim().is_empty() {
-            item = item.child(tnum_text(q.primary_text.trim(), 10.5, 580.0, palette.text_secondary).truncate().max_w(48.0));
+            item = item.child(tnum_text(q.primary_text.trim(), 10.5, 580.0, palette.text_secondary).truncate().max_w(36.0));
         }
         chip = chip.child(item);
     }
@@ -483,27 +626,32 @@ fn slot_ai_quota(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
 
 fn slot_media_lyric(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
     let media = s.media.as_ref()?;
-    let line = if s.config.show_media_lyrics && !media.lyric_line.trim().is_empty() {
-        media.lyric_line.trim()
-    } else if !media.title.trim().is_empty() {
-        media.title.trim()
-    } else {
-        island_copy(s.locale).now_playing
-    };
-    let leading = if media.playing {
-        render_waveform_bars(media.audio_levels, s.waveform_phase, true, s.reduce_motion, 12.0, palette.waveform_bar)
-    } else {
-        icon(&MacIcon::WAVEFORM_MUSIC, 11.5).color(palette.accent_media)
-    };
+    if is_lyric_takeover_active(s) {
+        let line = media.lyric_line.trim();
+        return Some(
+            chip_shell("island-slot-media-lyric", slot_label(s.locale, IslandResidentKind::MediaLyric), palette)
+                .key("island-slot-media-lyric-takeover")
+                .shrink().min_w(0.0).gap(6.0)
+                .child(render_waveform_bars(media.audio_levels, s.waveform_phase, true, s.reduce_motion, 12.0, palette.waveform_bar))
+                .child(text(line).font(TextStyle::new(11.0, 580.0)).color(palette.text_primary).truncate().max_w(236.0).min_w(0.0).motion(Spring::NONE))
+                .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_MEDIA, tx)),
+        );
+    }
+    if !s.v2.show_resident_music_wave || !media.playing {
+        return None;
+    }
     Some(
         chip_shell("island-slot-media-lyric", slot_label(s.locale, IslandResidentKind::MediaLyric), palette)
-            .shrink().min_w(0.0).child(leading)
-            .child(text(line).font(TextStyle::new(11.0, 560.0)).color(palette.text_primary).truncate().max_w(132.0).min_w(0.0).motion(Spring::NONE))
+            .px(3.0)
+            .child(render_waveform_bars(media.audio_levels, s.waveform_phase, true, s.reduce_motion, 12.0, palette.waveform_bar))
             .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_MEDIA, tx)),
     )
 }
 
 fn slot_focus(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_focus {
+        return None;
+    }
     let rem = s.hub.focus_remaining_text.trim();
     if rem.is_empty() {
         return None;
@@ -517,6 +665,9 @@ fn slot_focus(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
 }
 
 fn slot_performance(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_performance {
+        return None;
+    }
     let has_perf = s.v2.enable_performance || s.hub.perf.cpu_percent > 0.0;
     let has_net = s.config.show_network_speed && (s.network.is_some() || s.hub.perf.down_kbps > 0.0);
     if !has_perf && !has_net {
@@ -524,12 +675,12 @@ fn slot_performance(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> 
     }
     let cpu = if s.hub.perf.cpu_percent.is_finite() { s.hub.perf.cpu_percent.clamp(0.0, 100.0) } else { 0.0 };
     let down = s.network.map(|n| n.down_kbps).unwrap_or(s.hub.perf.down_kbps);
-    let mut chip = chip_shell("island-slot-performance", slot_label(s.locale, IslandResidentKind::Performance), palette).gap(6.0);
+    let mut chip = chip_shell("island-slot-performance", slot_label(s.locale, IslandResidentKind::Performance), palette).gap(5.0);
     if has_perf {
-        chip = chip.child(row().gap(3.0).center_y().child(icon(&MacIcon::CPU_PERF, 11.0).color(palette.accent_hud)).child(tnum_text(format!("{cpu:.0}%"), 10.5, 600.0, palette.text_secondary)));
+        chip = chip.child(row().gap(2.5).center_y().child(icon(&MacIcon::CPU_PERF, 11.0).color(palette.accent_hud)).child(tnum_text(format!("{cpu:.0}%"), 10.5, 600.0, palette.text_secondary)));
     }
     if has_net {
-        chip = chip.child(row().gap(3.0).center_y().child(icon(&MacIcon::SPEED_ARROW_UP_DOWN, 10.5).color(palette.accent_network_down)).child(tnum_text(format_network_rate(down), 10.5, 580.0, palette.text_secondary)));
+        chip = chip.child(row().gap(2.5).center_y().child(icon(&MacIcon::SPEED_ARROW_UP_DOWN, 10.5).color(palette.accent_network_down)).child(tnum_text(format_network_rate(down), 10.5, 580.0, palette.text_secondary)));
     }
     Some(chip.on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
         let target = if state.v2.enable_performance { ISLAND_PAGE_PERFORMANCE } else { ISLAND_PAGE_NETWORK };
@@ -545,12 +696,15 @@ fn bt_device_tint_pct(dev: &WirelessDeviceEntry, palette: &IslandPalette) -> (Co
 }
 
 fn slot_bluetooth(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_bluetooth {
+        return None;
+    }
     let pinned: Vec<&WirelessDeviceEntry> = s.hub.devices.wireless_devices.iter()
         .filter(|d| d.pin_on_resident_bar && d.connected).take(2).collect();
     if pinned.is_empty() {
         return None;
     }
-    let mut chip = chip_shell("island-slot-bluetooth", slot_label(s.locale, IslandResidentKind::Bluetooth), palette).gap(5.0);
+    let mut chip = chip_shell("island-slot-bluetooth", slot_label(s.locale, IslandResidentKind::Bluetooth), palette).gap(4.0);
     for (idx, dev) in pinned.into_iter().enumerate() {
         let (tint, pct) = bt_device_tint_pct(dev, palette);
         chip = chip.child(
@@ -572,13 +726,16 @@ fn live_activity_icon(kind: LiveActivityKind) -> &'static Icon {
 }
 
 fn slot_live_activity(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_live_activity {
+        return None;
+    }
     let act = s.hub.live_activities.first()?;
     let ratio = if act.progress_01.is_finite() { act.progress_01.clamp(0.0, 1.0) } else { 0.0 };
     let pct = format!("{}%", (ratio * 100.0).round() as u32);
     Some(
         chip_shell("island-slot-live-activity", slot_label(s.locale, IslandResidentKind::LiveActivity), palette)
             .child(icon(live_activity_icon(act.kind), 11.0).color(palette.accent_hud))
-            .child(micro_bar(18.0, ratio, palette.accent_hud, palette.progress_track))
+            .child(micro_bar(16.0, ratio, palette.accent_hud, palette.progress_track))
             .child(tnum_text(pct, 10.5, 620.0, palette.text_primary))
             .on_press(expand_only),
     )
@@ -598,13 +755,16 @@ fn render_vertical_slot(
         IslandResidentKind::Privacy => Some(
             vchip_shell("island-vslot-privacy", lbl, palette)
                 .child(privacy_dots(s, palette, "island-v-privacy")?)
-                .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_devices_subtab(st, 2, tx)),
+                .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_messages_subtab(st, 1, tx)),
         ),
         IslandResidentKind::ImUnread => {
+            if s.v2.show_im_side_wing {
+                return None;
+            }
             let total = total_im_unread(s);
             (total > 0).then(|| {
                 vslot_badge("island-vslot-im", lbl, icon(&MacIcon::MESSAGE_DOT, 12.0).color(palette.accent_im), tnum_text(badge_count_text(total), 10.5, 680.0, palette.accent_danger), palette)
-                    .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_devices_subtab(st, 1, tx))
+                    .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_messages_subtab(st, 0, tx))
             })
         }
         IslandResidentKind::Clock => {
@@ -645,7 +805,10 @@ fn render_vertical_slot(
         }
         IslandResidentKind::AiQuota => vslot_ai_quota(s, lbl, palette),
         IslandResidentKind::MediaLyric => {
-            let m = s.media.as_ref()?;
+            if !s.v2.show_resident_music_wave {
+                return None;
+            }
+            let m = s.media.as_ref().filter(|m| m.playing)?;
             Some(
                 vchip_shell("island-vslot-media", lbl, palette)
                     .child(render_waveform_bars(m.audio_levels, s.waveform_phase, m.playing, s.reduce_motion, 14.0, palette.waveform_bar))
@@ -653,6 +816,9 @@ fn render_vertical_slot(
             )
         }
         IslandResidentKind::Focus => {
+            if !s.v2.show_resident_focus {
+                return None;
+            }
             let rem = s.hub.focus_remaining_text.trim();
             (!rem.is_empty()).then(|| {
                 vslot_badge(
@@ -676,6 +842,9 @@ fn render_vertical_slot(
 }
 
 fn vslot_ai_quota(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_ai {
+        return None;
+    }
     let mut dots = row().gap(3.0).center();
     let mut count = 0usize;
     for (idx, q) in s.hub.ai.quotas.iter().filter(|q| q.pin_on_resident_bar).take(3).enumerate() {
@@ -689,6 +858,9 @@ fn vslot_ai_quota(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalett
 }
 
 fn vslot_performance(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_performance {
+        return None;
+    }
     if !s.v2.enable_performance && !(s.config.show_network_speed && s.network.is_some()) {
         return None;
     }
@@ -703,6 +875,9 @@ fn vslot_performance(s: &NanoIslandState, lbl: &'static str, palette: &IslandPal
 }
 
 fn vslot_bluetooth(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_bluetooth {
+        return None;
+    }
     let dev = s.hub.devices.wireless_devices.iter().find(|d| d.pin_on_resident_bar && d.connected)?;
     let (tint, pct) = bt_device_tint_pct(dev, palette);
     Some(
@@ -712,6 +887,9 @@ fn vslot_bluetooth(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalet
 }
 
 fn vslot_live_activity(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalette) -> Option<El> {
+    if !s.v2.show_resident_live_activity {
+        return None;
+    }
     let act = s.hub.live_activities.first()?;
     let ratio = if act.progress_01.is_finite() { act.progress_01.clamp(0.0, 1.0) } else { 0.0 };
     Some(

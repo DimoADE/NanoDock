@@ -81,10 +81,6 @@ impl ShellRuntime {
         }
         rows.extend([
             (
-                IslandScalePercent,
-                Step(isl.scale_percent.clamp(80, 140), 80, 140, 5),
-            ),
-            (
                 IslandMonitorPolicy,
                 choice(
                     (isl.monitor_policy as usize).min(1),
@@ -120,9 +116,37 @@ impl ShellRuntime {
             (IslandSectionPrivacyResident, Section),
             (IslandExcludeFromCapture, Switch(isl.exclude_from_capture)),
             (IslandOledPixelShift, Switch(isl.oled_pixel_shift)),
+            (IslandSectionResidentBar, Section),
             (IslandShowResidentClock, Switch(isl.show_resident_clock)),
             (IslandShowResidentLunar, Switch(isl.show_resident_lunar)),
             (IslandShowResidentWeather, Switch(isl.show_resident_weather)),
+            (
+                IslandShowResidentMusicWave,
+                Switch(isl.show_resident_music_wave),
+            ),
+            (
+                IslandResidentLyricTakeover,
+                Switch(isl.resident_lyric_takeover),
+            ),
+            (IslandShowResidentAi, Switch(isl.show_resident_ai)),
+            (IslandShowResidentFocus, Switch(isl.show_resident_focus)),
+            (
+                IslandShowResidentPerformance,
+                Switch(isl.show_resident_performance),
+            ),
+            (
+                IslandShowResidentBluetooth,
+                Switch(isl.show_resident_bluetooth),
+            ),
+            (
+                IslandShowResidentLiveActivity,
+                Switch(isl.show_resident_live_activity),
+            ),
+            (
+                IslandResidentOverflowRotate,
+                Switch(isl.resident_overflow_rotate),
+            ),
+            (IslandShowImSideWing, Switch(isl.show_im_side_wing)),
             (IslandSectionModulePolicies, Section),
             (
                 IslandMailOtpAutoHideSecs,
@@ -159,7 +183,6 @@ pub(crate) fn apply_island_set_value(
         IslandColorScheme => isl.color_scheme = v.min(2),
         IslandDockMode => isl.dock_mode = v.min(4),
         IslandHorizontalAlign => isl.horizontal_align = v.min(2),
-        IslandScalePercent => isl.scale_percent = v.clamp(80, 140),
         IslandMonitorPolicy => isl.monitor_policy = v.min(1),
         IslandExpandTrigger => isl.expand_trigger = v.min(1),
         IslandHoverExpandDelayMs => isl.hover_expand_delay_ms = v.clamp(100, 800),
@@ -173,6 +196,15 @@ pub(crate) fn apply_island_set_value(
         IslandShowResidentClock => isl.show_resident_clock = on,
         IslandShowResidentLunar => isl.show_resident_lunar = on,
         IslandShowResidentWeather => isl.show_resident_weather = on,
+        IslandShowResidentMusicWave => isl.show_resident_music_wave = on,
+        IslandResidentLyricTakeover => isl.resident_lyric_takeover = on,
+        IslandShowResidentAi => isl.show_resident_ai = on,
+        IslandShowResidentFocus => isl.show_resident_focus = on,
+        IslandShowResidentPerformance => isl.show_resident_performance = on,
+        IslandShowResidentBluetooth => isl.show_resident_bluetooth = on,
+        IslandShowResidentLiveActivity => isl.show_resident_live_activity = on,
+        IslandResidentOverflowRotate => isl.resident_overflow_rotate = on,
+        IslandShowImSideWing => isl.show_im_side_wing = on,
         IslandMailOtpAutoHideSecs => {
             isl.mail_otp_auto_hide_secs = [30, 60, 300][(v as usize).min(2)];
         }
@@ -203,7 +235,7 @@ pub(crate) fn project_island_prefs_to_gallery(
         color_scheme: island.color_scheme,
         dock_mode: island.dock_mode,
         horizontal_align: island.horizontal_align,
-        scale_percent: island.scale_percent,
+        scale_percent: 100,
         monitor_policy: island.monitor_policy,
         expand_trigger: island.expand_trigger,
         hover_expand_delay_ms: island.hover_expand_delay_ms,
@@ -222,12 +254,22 @@ pub(crate) fn project_island_prefs_to_gallery(
         show_resident_clock: island.show_resident_clock,
         show_resident_lunar: island.show_resident_lunar,
         show_resident_weather: island.show_resident_weather,
+        show_resident_music_wave: island.show_resident_music_wave,
+        resident_lyric_takeover: island.resident_lyric_takeover,
+        show_resident_ai: island.show_resident_ai,
+        show_resident_focus: island.show_resident_focus,
+        show_resident_performance: island.show_resident_performance,
+        show_resident_bluetooth: island.show_resident_bluetooth,
+        show_resident_live_activity: island.show_resident_live_activity,
+        resident_overflow_rotate: island.resident_overflow_rotate,
+        show_im_side_wing: island.show_im_side_wing,
         enable_shelf_clip: island.enable_shelf_clip,
         enable_mail: island.enable_mail,
         enable_daily: island.enable_daily,
         enable_ai: island.enable_ai,
         enable_performance: island.enable_performance,
         enable_devices: island.enable_devices,
+        enable_messages: island.enable_messages,
         mail_otp_auto_hide_secs: island.mail_otp_auto_hide_secs,
         mail_otp_only_notify: island.mail_otp_only_notify,
         mail_sync_to_server: island.mail_sync_to_server,
@@ -252,7 +294,7 @@ mod tests {
         assert!(apply_island_set_value(&mut isl, IslandColorScheme, 2));
         assert!(apply_island_set_value(&mut isl, IslandDockMode, 4));
         assert!(apply_island_set_value(&mut isl, IslandHorizontalAlign, 1));
-        assert!(apply_island_set_value(&mut isl, IslandScalePercent, 125));
+        assert!(!apply_island_set_value(&mut isl, IslandScalePercent, 125));
         assert!(apply_island_set_value(&mut isl, IslandMonitorPolicy, 1));
         assert!(apply_island_set_value(&mut isl, IslandExpandTrigger, 1));
         assert!(apply_island_set_value(&mut isl, IslandHoverExpandDelayMs, 360));
@@ -266,6 +308,15 @@ mod tests {
         assert!(apply_island_set_value(&mut isl, IslandShowResidentClock, 0));
         assert!(apply_island_set_value(&mut isl, IslandShowResidentLunar, 1));
         assert!(apply_island_set_value(&mut isl, IslandShowResidentWeather, 0));
+        assert!(apply_island_set_value(&mut isl, IslandShowResidentMusicWave, 0));
+        assert!(apply_island_set_value(&mut isl, IslandResidentLyricTakeover, 1));
+        assert!(apply_island_set_value(&mut isl, IslandShowResidentAi, 0));
+        assert!(apply_island_set_value(&mut isl, IslandShowResidentFocus, 0));
+        assert!(apply_island_set_value(&mut isl, IslandShowResidentPerformance, 0));
+        assert!(apply_island_set_value(&mut isl, IslandShowResidentBluetooth, 0));
+        assert!(apply_island_set_value(&mut isl, IslandShowResidentLiveActivity, 0));
+        assert!(apply_island_set_value(&mut isl, IslandResidentOverflowRotate, 0));
+        assert!(apply_island_set_value(&mut isl, IslandShowImSideWing, 0));
         assert!(apply_island_set_value(&mut isl, IslandMailOtpAutoHideSecs, 2));
         assert!(apply_island_set_value(&mut isl, IslandMailOtpOnlyNotify, 1));
         assert!(apply_island_set_value(&mut isl, IslandMailSyncToServer, 1));
@@ -280,7 +331,7 @@ mod tests {
         assert_eq!(isl.color_scheme, 2);
         assert_eq!(isl.dock_mode, 4);
         assert_eq!(isl.horizontal_align, 1);
-        assert_eq!(isl.scale_percent, 125);
+        assert_eq!(isl.scale_percent, 100);
         assert_eq!(isl.monitor_policy, 1);
         assert_eq!(isl.expand_trigger, 1);
         assert_eq!(isl.hover_expand_delay_ms, 360);
@@ -294,6 +345,15 @@ mod tests {
         assert!(!isl.show_resident_clock);
         assert!(isl.show_resident_lunar);
         assert!(!isl.show_resident_weather);
+        assert!(!isl.show_resident_music_wave);
+        assert!(isl.resident_lyric_takeover);
+        assert!(!isl.show_resident_ai);
+        assert!(!isl.show_resident_focus);
+        assert!(!isl.show_resident_performance);
+        assert!(!isl.show_resident_bluetooth);
+        assert!(!isl.show_resident_live_activity);
+        assert!(!isl.resident_overflow_rotate);
+        assert!(!isl.show_im_side_wing);
         assert_eq!(isl.mail_otp_auto_hide_secs, 300);
         assert!(isl.mail_otp_only_notify);
         assert!(isl.mail_sync_to_server);

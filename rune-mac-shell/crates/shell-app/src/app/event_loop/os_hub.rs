@@ -405,7 +405,7 @@ fn handle_notifications_changed(
         notifs
             .items
             .retain(|n| prefs.allows_notification(&n.app_id, &n.app_name));
-        prefs.island.enabled && prefs.island.enable_devices
+        prefs.island.enabled && prefs.island.enable_messages
     };
     filter_dismissed_notifications(&mut notifs.items);
     let badge_items = notifs.items.clone();

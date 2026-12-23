@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use shell_island_core::{AiProviderKind, AiQuotaEntry};
+use shell_island_core::{AiProviderKind, AiQuotaBar, AiQuotaEntry};
 
 use crate::adapter::{
     AiQuotaAdapter, QuotaQueryContext, build_error_entry, build_quota_entry,
@@ -24,6 +24,7 @@ pub struct ParsedLocalQuota {
     pub primary_text: String,
     pub secondary_text: String,
     pub reset_countdown_text: String,
+    pub quota_bars: Vec<AiQuotaBar>,
 }
 
 fn env_dir(primary: &str, fallback: Option<&str>) -> Option<PathBuf> {
@@ -196,6 +197,7 @@ pub fn parse_claude_cache_json(
         primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
         secondary_text: join_window_secondary(weekly, plan, "Claude"),
         reset_countdown_text: reset,
+        quota_bars: Vec::new(),
     })
 }
 
@@ -228,6 +230,7 @@ pub fn parse_codex_cache_json(
         primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
         secondary_text: join_window_secondary(weekly, plan, "Codex"),
         reset_countdown_text: reset,
+        quota_bars: Vec::new(),
     })
 }
 
@@ -257,6 +260,7 @@ pub fn parse_antigravity_cache_json(
             primary_text: format!("剩余 {} 积分", format_thousands(rem.round() as i64)),
             secondary_text: secondary,
             reset_countdown_text: find_reset_text(value, now_unix_secs),
+            quota_bars: Vec::new(),
         });
     }
 
@@ -286,6 +290,7 @@ pub fn parse_antigravity_cache_json(
                 primary_text: format!("额度剩余 {}%", (ratio * 100.0).round() as u32),
                 secondary_text: format!("{model_name} · {plan}"),
                 reset_countdown_text: reset_final,
+                quota_bars: Vec::new(),
             });
         }
     }
@@ -297,6 +302,7 @@ pub fn parse_antigravity_cache_json(
         primary_text: format!("额度剩余 {}%", (ratio * 100.0).round() as u32),
         secondary_text: plan.to_owned(),
         reset_countdown_text: find_reset_text(value, now_unix_secs),
+        quota_bars: Vec::new(),
     })
 }
 
@@ -359,6 +365,7 @@ pub fn parse_kiro_cache_json(
         primary_text,
         secondary_text: secondary,
         reset_countdown_text: find_reset_text(value, now_unix_secs),
+        quota_bars: Vec::new(),
     })
 }
 
@@ -389,6 +396,7 @@ pub fn parse_generic_session_quota(
             primary_text: format!("剩余 {}%", (ratio * 100.0).round() as u32),
             secondary_text: secondary,
             reset_countdown_text: find_reset_text(data, now_unix_secs),
+            quota_bars: Vec::new(),
         });
     }
 
@@ -403,6 +411,7 @@ pub fn parse_generic_session_quota(
             primary_text: format!("剩余 {}", format_thousands(rem.round() as i64)),
             secondary_text: format!("{name} 账户余额"),
             reset_countdown_text: find_reset_text(data, now_unix_secs),
+            quota_bars: Vec::new(),
         });
     }
     Err(format!("{name} 响应缺少可识别的额度或余额字段"))
@@ -414,13 +423,17 @@ fn entry_from_local_result(
     err_summary: &str,
 ) -> AiQuotaEntry {
     match parsed {
-        Ok(q) => build_quota_entry(
-            ctx,
-            q.primary_remaining_01,
-            q.primary_text,
-            q.secondary_text,
-            q.reset_countdown_text,
-        ),
+        Ok(q) => {
+            let mut entry = build_quota_entry(
+                ctx,
+                q.primary_remaining_01,
+                q.primary_text,
+                q.secondary_text,
+                q.reset_countdown_text,
+            );
+            entry.quota_bars = q.quota_bars;
+            entry
+        }
         Err(err) => build_error_entry(ctx, err_summary, err),
     }
 }

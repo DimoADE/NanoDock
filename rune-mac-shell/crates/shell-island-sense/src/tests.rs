@@ -548,14 +548,16 @@ fn sense_service_respects_module_switches_and_routes_actions() {
     });
     svc.ingest_im_notification("Tencent.WeChat", "微信", "你好");
 
-    assert!(svc.handle_action(&IslandAction::Sense(SenseAction::SetDevicesSubTab(2))));
+    assert!(svc.handle_action(&IslandAction::Sense(SenseAction::SetDevicesSubTab(1))));
+    assert!(svc.handle_action(&IslandAction::Sense(SenseAction::SetMessagesSubTab(1))));
     assert!(svc.handle_action(&IslandAction::Sense(SenseAction::ToggleWirelessPin(
         "usb:9".to_owned()
     ))));
     assert!(!svc.handle_action(&IslandAction::Sense(SenseAction::OpenNanoMonitor)));
 
     let snap = svc.snapshot();
-    assert_eq!(snap.active_subtab, 2);
+    assert_eq!(snap.active_subtab, 1);
+    assert_eq!(snap.messages_subtab, 1);
     assert_eq!(snap.im_unreads.len(), 1);
     assert_eq!(snap.wireless_devices.len(), 1);
     assert!(snap.wireless_devices[0].pin_on_resident_bar);

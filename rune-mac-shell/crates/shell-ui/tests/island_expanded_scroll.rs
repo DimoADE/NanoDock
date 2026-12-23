@@ -7,9 +7,9 @@ use shell_island_core::{
     ShelfSubTab, TopProcessEntry, WirelessDeviceEntry, WirelessTransport,
 };
 use shell_ui::island::{
-    ISLAND_PAGE_AI, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_PERFORMANCE,
-    ISLAND_PAGE_SHELF_CLIP, IslandPhase, NanoIslandConfig, NanoIslandState, NanoIslandV2Config,
-    nano_island_window_view,
+    ISLAND_PAGE_AI, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MESSAGES,
+    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandPhase, NanoIslandConfig,
+    NanoIslandState, NanoIslandV2Config, nano_island_window_view,
 };
 
 #[test]
@@ -54,6 +54,7 @@ fn nano_island_expanded_pages_render_past_legacy_scroll_caps() {
             primary_text: "50%".into(),
             secondary_text: "Weekly".into(),
             reset_countdown_text: "2h".into(),
+            quota_bars: Vec::new(),
             healthy: true,
             error_hint: None,
             updated_unix_secs: 0,
@@ -151,7 +152,7 @@ fn nano_island_expanded_pages_render_past_legacy_scroll_caps() {
 
     let rt = render_page(s.clone(), ISLAND_PAGE_DEVICES, |st| st.hub.devices.active_subtab = 0);
     assert!(rt.find("island-wireless-card-5").is_some());
-    let rt = render_page(s.clone(), ISLAND_PAGE_DEVICES, |st| st.hub.devices.active_subtab = 1);
+    let rt = render_page(s.clone(), ISLAND_PAGE_MESSAGES, |st| st.hub.devices.messages_subtab = 0);
     assert!(rt.find("island-im-row-5").is_some());
 
     let rt = render_page(s.clone(), ISLAND_PAGE_PERFORMANCE, |st| st.hub.perf.active_subtab = 1);

@@ -1,6 +1,6 @@
 //! Pure declarative NanoIsland state machine, multi-edge capsules, expanded interactive card,
-//! detached floating modules, modular v2 pages, resident bar, alert overlays, and GPU liquid
-//! metaball bridge layer.
+//! detached floating full cards, external IM unread side-wing, modular v2 pages, resident bar,
+//! alert overlays, and GPU liquid metaball bridge layer.
 
 pub mod bridge_layer;
 pub mod capsule;
@@ -9,6 +9,7 @@ pub mod detached;
 pub mod expanded;
 mod expanded_media;
 mod geometry;
+pub mod im_wing;
 pub mod model;
 mod motion;
 pub mod overlays;
@@ -18,6 +19,8 @@ pub mod state;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v2;
 
 pub use bridge_layer::{
     build_liquid_bridge_spec, nano_island_view, nano_island_window_view, render_bridge_layer,
@@ -30,19 +33,25 @@ pub use detached::{
     ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_SHADOW_PAD_DIP, detached_island_view,
     detached_island_window_view,
 };
-pub use expanded::render_expanded_card;
+pub use expanded::{render_expanded_card, render_island_full_card};
+pub use im_wing::{
+    render_im_side_wing, should_show_im_side_wing, total_im_unread, unread_im_apps,
+};
 pub use overlays::{render_alert_banner, should_render_piercing_banner};
 pub use resident_bar::{
-    compute_oled_shift_dip, render_resident_slots, render_vertical_resident_slots,
+    compute_oled_shift_dip, desired_compact_width_dip, render_resident_slots,
+    render_vertical_resident_slots, resident_bar_has_overflow,
 };
 pub use state::{
     ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_COMPACT_H_DIP,
-    ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP, ISLAND_DETACH_HANDOFF_TIMEOUT_SECS,
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_EDGE_STRIP_LONG_DIP,
-    ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP, ISLAND_EXPANDED_W_DIP,
+    ISLAND_COMPACT_MAX_W_DIP, ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP,
+    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP,
+    ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP,
+    ISLAND_EXPANDED_W_DIP, ISLAND_IM_WING_EXPANDED_W_DIP, ISLAND_IM_WING_GAP_DIP,
     ISLAND_LEAVE_DELAY_SECS, ISLAND_MAIN_CANVAS_PAD_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK,
-    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
+    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_RESIDENT_ROTATE_SECS, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
     ISLAND_WHEEL_FLIP_COOLDOWN_SECS, IslandAlign, IslandBridgeAutoAnim, IslandBridgeDragState,
     IslandCallbacks, IslandColorScheme, IslandDetachCallback, IslandDockMode, IslandDragPhase,
     IslandExpandTrigger, IslandHitRectsCallback, IslandHubActionCallback, IslandHudKind,

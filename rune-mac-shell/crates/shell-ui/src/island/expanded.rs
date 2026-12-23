@@ -6,7 +6,7 @@ use macos_kit::icons::MacIcon;
 use rune::{Color, El, Icon, KeyEvent, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
 use shell_widget_ir::WidgetRenderMode;
 
-use crate::colors::{IslandPalette, island_rgb_color};
+use crate::colors::{IslandPalette, island_palette_for_style_tinted, island_rgb_color};
 use crate::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
 use super::capsule::{
@@ -18,14 +18,15 @@ use super::expanded_media::render_media_body;
 use super::overlays::render_alert_banner;
 use super::pages::{
     render_ai_hub_page, render_daily_health_page, render_devices_im_page, render_mail_otp_page,
-    render_media_lyrics_page, render_shelf_clip_page, render_sys_perf_page,
+    render_media_lyrics_page, render_messages_privacy_page, render_shelf_clip_page,
+    render_sys_perf_page,
 };
 use super::state::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK,
-    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandDockMode, IslandHudKind,
-    IslandNetworkActivity, IslandPluginCard, IslandSystemHudActivity, NanoIslandState,
-    format_network_rate,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI,
+    ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
+    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+    IslandDockMode, IslandHudKind, IslandNetworkActivity, IslandPluginCard,
+    IslandSystemHudActivity, NanoIslandState, format_network_rate,
 };
 
 fn header_action_button(
@@ -47,7 +48,7 @@ fn header_action_button(
         .child(icon(glyph, 13.5).color(palette.text_secondary))
 }
 
-fn page_meta(
+pub(crate) fn page_meta(
     s: &NanoIslandState,
     page_id: &str,
     palette: &IslandPalette,
@@ -62,6 +63,7 @@ fn page_meta(
             | ISLAND_PAGE_AI
             | ISLAND_PAGE_PERFORMANCE
             | ISLAND_PAGE_DEVICES
+            | ISLAND_PAGE_MESSAGES
             | ISLAND_PAGE_NETWORK
     ) {
         let accent = match page_id {
@@ -71,7 +73,8 @@ fn page_meta(
             ISLAND_PAGE_DAILY => palette.accent_daily,
             ISLAND_PAGE_AI => palette.accent_ai,
             ISLAND_PAGE_PERFORMANCE | ISLAND_PAGE_NETWORK => palette.accent_network_down,
-            ISLAND_PAGE_DEVICES => palette.accent_im,
+            ISLAND_PAGE_DEVICES => palette.accent_hud,
+            ISLAND_PAGE_MESSAGES => palette.accent_im,
             _ => palette.accent_media,
         };
         return (island_v2_page_title(page_id, s.locale).to_owned(), accent);
@@ -508,15 +511,111 @@ pub(crate) fn stable_widget_instance_id(widget_id: &str) -> u64 {
     })
 }
 
-/// Renders the expanded interactive NanoIsland card with mouse-wheel paging, left/right
-/// borderless chevron arrows, and clickable bottom pagination dots.
-pub fn render_expanded_card(
+/// Renders the interactive body content for `page_id` (covering all 8 built-in v2 pages,
+/// legacy network/media views, and mounted `shell-widget-ir` plugin cards).
+pub(crate) fn render_page_body(
     s: &NanoIslandState,
+    page_id: &str,
     palette: &IslandPalette,
-    rect: [f32; 4],
+    inner_w: f32,
 ) -> El {
     let copy = island_copy(s.locale);
-    let [x, y, w, h] = rect;
+    let v2_active = s.has_any_v2_module();
+    match page_id {
+        ISLAND_PAGE_SHELF_CLIP => render_shelf_clip_page(s, palette),
+        ISLAND_PAGE_MAIL => render_mail_otp_page(s, palette),
+        ISLAND_PAGE_DAILY => render_daily_health_page(s, palette),
+        ISLAND_PAGE_AI => render_ai_hub_page(s, palette),
+        ISLAND_PAGE_PERFORMANCE => render_sys_perf_page(s, palette),
+        ISLAND_PAGE_DEVICES => render_devices_im_page(s, palette),
+        ISLAND_PAGE_MESSAGES => render_messages_privacy_page(s, palette),
+        ISLAND_PAGE_NETWORK | "network" => render_network_body(s.network, palette, copy),
+        ISLAND_PAGE_MEDIA | "media" => {
+            if v2_active {
+                render_media_lyrics_page(s, palette)
+            } else {
+                render_media_body(s, s.media.as_ref(), palette, copy, inner_w)
+            }
+        }
+        other => {
+            if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == other) {
+                render_plugin_body(s, card, palette)
+            } else if v2_active {
+                render_media_lyrics_page(s, palette)
+            } else {
+                render_media_body(s, s.media.as_ref(), palette, copy, inner_w)
+            }
+        }
+    }
+}
+
+/// Renders a complete, self-contained full-card NanoIsland module (header dot + title + full
+/// interactive `render_page_body` wrapped in matching island surface chrome with `24 DIP` radius).
+///
+/// Reused directly by the Widget Library full-cards gallery and detached card previews.
+pub fn render_island_full_card(s: &NanoIslandState, page_id: &str, card_w: f32) -> El {
+    let copy = island_copy(s.locale);
+    let dark = s.effective_dark();
+    let palette = island_palette_for_style_tinted(
+        dark,
+        s.config.style_mode,
+        s.reduce_transparency,
+        s.hub.album_accent_rgb,
+    );
+    let w = if card_w.is_finite() {
+        card_w.max(200.0)
+    } else {
+        ISLAND_DETACHED_W_DIP
+    };
+    let inner_w = (w - 28.0).max(160.0);
+    let (title, dot_color) = page_meta(s, page_id, &palette, copy);
+
+    let header = row()
+        .key(format!("island-full-card-header-{page_id}"))
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+        .child(
+            text(title)
+                .font(TextStyle::new(11.5, 650.0))
+                .color(palette.text_primary)
+                .truncate()
+                .motion(Spring::NONE),
+        );
+
+    let content = col()
+        .key(format!("island-full-card-inner-{page_id}"))
+        .w_full()
+        .h_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(header)
+        .child(render_page_body(s, page_id, &palette, inner_w));
+
+    let shell = el()
+        .key(format!("island-full-card-{page_id}"))
+        .size(w, ISLAND_DETACHED_H_DIP)
+        .clip_rounded(ISLAND_DETACHED_RADIUS_DIP)
+        .motion(Spring::NONE)
+        .child(content);
+
+    island_surface_chrome_with_blur(
+        shell,
+        s.config.style_mode,
+        dark,
+        s.reduce_transparency,
+        Some(s.blur_percent),
+        ISLAND_DETACHED_RADIUS_DIP,
+        &palette,
+    )
+}
+
+/// Builds the expanded interactive NanoIsland card inner layout (without outer shell chrome)
+/// for unified crossfade composition in [`super::bridge_layer::nano_island_view`].
+pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette, w: f32) -> El {
+    let copy = island_copy(s.locale);
     let pages = s.available_page_ids();
     let multi_page = pages.len() > 1;
     let active_idx = s.active_page_index();
@@ -524,37 +623,12 @@ pub fn render_expanded_card(
     let side_arrow_w = if multi_page { 44.0 } else { 0.0 };
     let inner_w = (w - 28.0 - side_arrow_w).max(120.0);
 
-    let v2_active = s.v2.enable_shelf_clip
-        || s.v2.enable_mail
-        || s.v2.enable_daily
-        || s.v2.enable_ai
-        || s.v2.enable_performance
-        || s.v2.enable_devices;
-
     let body = if let Some(hud) = &s.system_hud
         && s.config.show_system_hud
     {
         render_hud_body(hud, palette, copy, inner_w)
-    } else if active_page == ISLAND_PAGE_SHELF_CLIP {
-        render_shelf_clip_page(s, palette)
-    } else if active_page == ISLAND_PAGE_MAIL {
-        render_mail_otp_page(s, palette)
-    } else if active_page == ISLAND_PAGE_DAILY {
-        render_daily_health_page(s, palette)
-    } else if active_page == ISLAND_PAGE_AI {
-        render_ai_hub_page(s, palette)
-    } else if active_page == ISLAND_PAGE_PERFORMANCE {
-        render_sys_perf_page(s, palette)
-    } else if active_page == ISLAND_PAGE_DEVICES {
-        render_devices_im_page(s, palette)
-    } else if active_page == ISLAND_PAGE_NETWORK {
-        render_network_body(s.network, palette, copy)
-    } else if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == active_page) {
-        render_plugin_body(s, card, palette)
-    } else if v2_active {
-        render_media_lyrics_page(s, palette)
     } else {
-        render_media_body(s, s.media.as_ref(), palette, copy, inner_w)
+        render_page_body(s, &active_page, palette, inner_w)
     };
 
     let body_row = if multi_page {
@@ -602,6 +676,19 @@ pub fn render_expanded_card(
         content = content.child(render_pagination_dots(s, &pages, active_idx, palette, copy));
     }
 
+    content
+}
+
+/// Renders the expanded interactive NanoIsland card with mouse-wheel paging, left/right
+/// borderless chevron arrows, and clickable bottom pagination dots.
+pub fn render_expanded_card(
+    s: &NanoIslandState,
+    palette: &IslandPalette,
+    rect: [f32; 4],
+) -> El {
+    let [x, y, w, h] = rect;
+    let content = render_expanded_inner(s, palette, w);
+
     let base = el()
         .key("island-primary-shell")
         .absolute(x, y)
@@ -638,7 +725,7 @@ pub fn render_expanded_card(
     let content_opacity = if s.reduce_motion {
         1.0
     } else {
-        ((s.expand_progress.value() - 0.35) / 0.35).clamp(0.0, 1.0)
+        ((s.expand_progress.value() - 0.25) / 0.35).clamp(0.0, 1.0)
     };
     let clipped_content = el()
         .key("island-expanded-clip")

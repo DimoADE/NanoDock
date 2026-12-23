@@ -589,6 +589,7 @@ impl AiQuotaAdapter for CountingStubAdapter {
             primary_text: format!("5h 剩余 82% (#{n})"),
             secondary_text: "测试适配器".to_owned(),
             reset_countdown_text: format_reset_countdown(ctx.now_unix_secs + 3600, ctx.now_unix_secs),
+            quota_bars: Vec::new(),
             healthy: true,
             error_hint: None,
             updated_unix_secs: ctx.now_unix_secs,
@@ -821,7 +822,22 @@ fn parse_agy_usage_json_extracts_gemini_and_3p_groups_with_countdowns() {
     // 2026-12-22T15:48:19Z -> 1h15m before 17:03:19Z, ~18m before 16:06:12Z
     let now = crate::adapter::parse_reset_timestamp("2026-12-22T15:48:19Z").unwrap();
 
-    let gemini = parse_agy_usage_json(&payload, None, now).expect("parse Gemini group");
+    // Unified default parse returns all 4 bars (Gemini 5h/1 week + Claude & GPT 5h/1 week).
+    let unified = parse_agy_usage_json(&payload, None, now).expect("parse unified Antigravity");
+    assert_eq!(unified.quota_bars.len(), 4);
+    assert_eq!(unified.quota_bars[0].label, "Gemini 5h");
+    assert_eq!(unified.quota_bars[0].percent_text, "90%");
+    assert_eq!(unified.quota_bars[0].reset_countdown_text, "1h15m 重置");
+    assert_eq!(unified.quota_bars[1].label, "Gemini 1 week");
+    assert_eq!(unified.quota_bars[1].percent_text, "63%");
+    assert_eq!(unified.quota_bars[2].label, "Claude & GPT 5h");
+    assert_eq!(unified.quota_bars[2].percent_text, "0%");
+    assert_eq!(unified.quota_bars[2].reset_countdown_text, "18m 重置");
+    assert_eq!(unified.quota_bars[3].label, "Claude & GPT 1 week");
+    assert_eq!(unified.quota_bars[3].percent_text, "50%");
+
+    let gemini =
+        parse_agy_usage_json(&payload, Some("group:gemini"), now).expect("parse Gemini group");
     assert!((gemini.primary_remaining_01.unwrap() - 0.8999).abs() < 0.0005);
     assert_eq!(gemini.primary_text, "5h 剩余 90%");
     assert_eq!(gemini.secondary_text, "周额度 63%");
@@ -865,6 +881,8 @@ fn parse_agy_usage_json_extracts_gemini_and_3p_groups_with_countdowns() {
     assert!(parse_agy_usage_json(&json!({ "status": "UNAUTHENTICATED" }), None, now).is_err());
 
     // Account group selector convention checks.
+    let acc_unified =
+        AiAccountConfig::with_id("auto:antigravity", AiProviderKind::Antigravity, "Antigravity");
     let acc_gemini =
         AiAccountConfig::with_id("auto:antigravity:gemini", AiProviderKind::Antigravity, "G");
     let acc_3p_id =
@@ -872,6 +890,7 @@ fn parse_agy_usage_json_extracts_gemini_and_3p_groups_with_countdowns() {
     let mut acc_3p_custom =
         AiAccountConfig::with_id("custom-agy", AiProviderKind::Antigravity, "3P");
     acc_3p_custom.custom_endpoint = Some("group:3p".to_owned());
+    assert_eq!(agy_group_selector_for_account(&acc_unified), "group:all");
     assert_eq!(agy_group_selector_for_account(&acc_gemini), "group:gemini");
     assert_eq!(agy_group_selector_for_account(&acc_3p_id), "group:3p");
     assert_eq!(agy_group_selector_for_account(&acc_3p_custom), "group:3p");
@@ -944,6 +963,30 @@ fn local_auto_discovery_respects_in_memory_isolation_and_dismissed_auto_ids() {
 
     let fake_discovered = vec![
         AiAccountConfig::with_id(
+            "auto:antigravity",
+            AiProviderKind::Antigravity,
+            "Antigravity",
+        ),
+        AiAccountConfig::with_id("auto:claude", AiProviderKind::Claude, "Claude"),
+    ];
+    assert_eq!(svc.merge_discovered_accounts(fake_discovered.clone()), 2);
+    assert_eq!(svc.accounts().len(), 2);
+
+    // Removing an auto account records it as dismissed so future discovery does not re-add it.
+    assert!(svc.remove_account("auto:claude"));
+    assert_eq!(svc.merge_discovered_accounts(fake_discovered.clone()), 0);
+    assert_eq!(svc.accounts().len(), 1);
+
+    // Reloading preserves the dismissed list across restarts.
+    let reloaded = AiHubService::new_with_storage(store_path.clone());
+    assert_eq!(reloaded.merge_discovered_accounts(fake_discovered), 0);
+    assert_eq!(reloaded.accounts().len(), 1);
+    assert_eq!(reloaded.accounts()[0].account_id, "auto:antigravity");
+
+    // Legacy split Antigravity accounts on disk migrate into a single unified account.
+    let legacy_path = temp.path().join("legacy_split_accounts.json");
+    let legacy_accounts = vec![
+        AiAccountConfig::with_id(
             "auto:antigravity:gemini",
             AiProviderKind::Antigravity,
             "Antigravity · Gemini",
@@ -954,33 +997,23 @@ fn local_auto_discovery_respects_in_memory_isolation_and_dismissed_auto_ids() {
             "Antigravity · Claude/GPT",
         ),
     ];
-    assert_eq!(svc.merge_discovered_accounts(fake_discovered.clone()), 2);
-    assert_eq!(svc.accounts().len(), 2);
+    fs::write(&legacy_path, serde_json::to_string(&legacy_accounts).unwrap()).unwrap();
+    let migrated = AiHubService::new_with_storage(legacy_path);
+    assert_eq!(migrated.accounts().len(), 1);
+    assert_eq!(migrated.accounts()[0].account_id, "auto:antigravity");
+    assert_eq!(migrated.accounts()[0].label, "Antigravity");
 
-    // Removing an auto account records it as dismissed so future discovery does not re-add it.
-    assert!(svc.remove_account("auto:antigravity:3p"));
-    assert_eq!(svc.merge_discovered_accounts(fake_discovered.clone()), 0);
-    assert_eq!(svc.accounts().len(), 1);
-
-    // Reloading preserves the dismissed list across restarts.
-    let reloaded = AiHubService::new_with_storage(store_path);
-    assert_eq!(reloaded.merge_discovered_accounts(fake_discovered), 0);
-    assert_eq!(reloaded.accounts().len(), 1);
-    assert_eq!(reloaded.accounts()[0].account_id, "auto:antigravity:gemini");
-
-    // If `agy.exe` + `~/.gemini/antigravity-cli` exist on this host, discovery returns both groups.
+    // If `agy.exe` + `~/.gemini/antigravity-cli` exist on this host, discovery returns one unified account.
     if find_agy_executable().is_some() && antigravity_cli_state_dir().is_some() {
         let live = discover_local_ai_accounts();
-        assert!(live.iter().any(|a| {
-            a.account_id == "auto:antigravity:gemini"
-                && a.provider == AiProviderKind::Antigravity
-                && a.pin_on_resident_bar
-        }));
-        assert!(live.iter().any(|a| {
-            a.account_id == "auto:antigravity:3p"
-                && a.provider == AiProviderKind::Antigravity
-                && !a.pin_on_resident_bar
-        }));
+        let agy_accounts: Vec<_> = live
+            .iter()
+            .filter(|a| a.provider == AiProviderKind::Antigravity)
+            .collect();
+        assert_eq!(agy_accounts.len(), 1);
+        assert_eq!(agy_accounts[0].account_id, "auto:antigravity");
+        assert_eq!(agy_accounts[0].label, "Antigravity");
+        assert!(agy_accounts[0].pin_on_resident_bar);
     }
 }
 

@@ -57,7 +57,7 @@ pub(crate) fn island_prefs_to_gallery_settings(
         color_scheme: island.color_scheme,
         dock_mode: island.dock_mode,
         horizontal_align: island.horizontal_align,
-        scale_percent: island.scale_percent,
+        scale_percent: 100,
         monitor_policy: island.monitor_policy,
         expand_trigger: island.expand_trigger,
         hover_expand_delay_ms: island.hover_expand_delay_ms,
@@ -76,12 +76,22 @@ pub(crate) fn island_prefs_to_gallery_settings(
         show_resident_clock: island.show_resident_clock,
         show_resident_lunar: island.show_resident_lunar,
         show_resident_weather: island.show_resident_weather,
+        show_resident_music_wave: island.show_resident_music_wave,
+        resident_lyric_takeover: island.resident_lyric_takeover,
+        show_resident_ai: island.show_resident_ai,
+        show_resident_focus: island.show_resident_focus,
+        show_resident_performance: island.show_resident_performance,
+        show_resident_bluetooth: island.show_resident_bluetooth,
+        show_resident_live_activity: island.show_resident_live_activity,
+        resident_overflow_rotate: island.resident_overflow_rotate,
+        show_im_side_wing: island.show_im_side_wing,
         enable_shelf_clip: island.enable_shelf_clip,
         enable_mail: island.enable_mail,
         enable_daily: island.enable_daily,
         enable_ai: island.enable_ai,
         enable_performance: island.enable_performance,
         enable_devices: island.enable_devices,
+        enable_messages: island.enable_messages,
         mail_otp_auto_hide_secs: island.mail_otp_auto_hide_secs,
         mail_otp_only_notify: island.mail_otp_only_notify,
         mail_sync_to_server: island.mail_sync_to_server,
@@ -106,7 +116,7 @@ pub(crate) fn apply_gallery_settings_to_island_prefs(
     island.color_scheme = next.color_scheme;
     island.dock_mode = next.dock_mode;
     island.horizontal_align = next.horizontal_align;
-    island.scale_percent = next.scale_percent;
+    island.scale_percent = 100;
     island.monitor_policy = next.monitor_policy;
     island.expand_trigger = next.expand_trigger;
     island.hover_expand_delay_ms = next.hover_expand_delay_ms;
@@ -124,12 +134,22 @@ pub(crate) fn apply_gallery_settings_to_island_prefs(
     island.show_resident_clock = next.show_resident_clock;
     island.show_resident_lunar = next.show_resident_lunar;
     island.show_resident_weather = next.show_resident_weather;
+    island.show_resident_music_wave = next.show_resident_music_wave;
+    island.resident_lyric_takeover = next.resident_lyric_takeover;
+    island.show_resident_ai = next.show_resident_ai;
+    island.show_resident_focus = next.show_resident_focus;
+    island.show_resident_performance = next.show_resident_performance;
+    island.show_resident_bluetooth = next.show_resident_bluetooth;
+    island.show_resident_live_activity = next.show_resident_live_activity;
+    island.resident_overflow_rotate = next.resident_overflow_rotate;
+    island.show_im_side_wing = next.show_im_side_wing;
     island.enable_shelf_clip = next.enable_shelf_clip;
     island.enable_mail = next.enable_mail;
     island.enable_daily = next.enable_daily;
     island.enable_ai = next.enable_ai;
     island.enable_performance = next.enable_performance;
     island.enable_devices = next.enable_devices;
+    island.enable_messages = next.enable_messages;
     island.mail_otp_auto_hide_secs = next.mail_otp_auto_hide_secs;
     island.mail_otp_only_notify = next.mail_otp_only_notify;
     island.mail_sync_to_server = next.mail_sync_to_server;
@@ -377,7 +397,7 @@ mod tests {
             color_scheme: 2,
             dock_mode: 3,
             horizontal_align: 2,
-            scale_percent: 125,
+            scale_percent: 100,
             monitor_policy: 1,
             expand_trigger: 1,
             hover_expand_delay_ms: 420,
@@ -396,12 +416,22 @@ mod tests {
             show_resident_clock: false,
             show_resident_lunar: true,
             show_resident_weather: false,
+            show_resident_music_wave: false,
+            resident_lyric_takeover: true,
+            show_resident_ai: false,
+            show_resident_focus: false,
+            show_resident_performance: false,
+            show_resident_bluetooth: false,
+            show_resident_live_activity: false,
+            resident_overflow_rotate: false,
+            show_im_side_wing: false,
             enable_shelf_clip: false,
             enable_mail: false,
             enable_daily: true,
             enable_ai: false,
             enable_performance: true,
             enable_devices: false,
+            enable_messages: true,
             mail_otp_auto_hide_secs: 300,
             mail_otp_only_notify: true,
             mail_sync_to_server: true,
@@ -421,6 +451,7 @@ mod tests {
                 "__shelf_clip__".into(),
                 "__performance__".into(),
                 "__devices__".into(),
+                "__messages__".into(),
             ],
         };
 

@@ -3,11 +3,11 @@
 //! Pure declarative Rune UI aligned with `shell-island-core::daily` snapshots and actions,
 //! styled with a content-first frameless layout where the island shell is the sole outer frame.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use macos_kit::MacTextStyleExt;
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, TextStyle, TxHandler, col, el, icon, row, spacer, text};
 use shell_island_core::{
     CalendarEvent, CalendarProviderKind, DailyAction, DailyHealthSnapshot, HealthKind, HealthState,
     IslandAction, TodoItem, TodoRepeatRule,
@@ -17,6 +17,8 @@ use crate::colors::{IslandPalette, island_rgb_color};
 use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
+
+use super::{press_hub_action, press_hub_action_with};
 
 const WEEKDAY_HEADERS_ZH: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 const WEEKDAY_HEADERS_EN: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
@@ -33,9 +35,8 @@ fn next_hour_unix_range() -> (i64, i64) {
     (start, start + 3600)
 }
 
-fn dispatch_daily(state: &mut NanoIslandState, tx: &mut Tx, action: DailyAction) {
-    state.dispatch_hub_action(IslandAction::Daily(action));
-    tx.wake_after(Duration::ZERO);
+fn press_daily(action: DailyAction) -> TxHandler {
+    press_hub_action(IslandAction::Daily(action))
 }
 
 fn days_in_month(year: i32, month: u8) -> u8 {
@@ -116,9 +117,7 @@ fn render_subtab(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::SetSubTab(subtab));
-        })
+        .on_press(press_daily(DailyAction::SetSubTab(subtab)))
         .child(
             row()
                 .gap(4.0)
@@ -144,9 +143,7 @@ fn render_focus_dnd_btn(active: bool, locale: UiLocale, palette: &IslandPalette)
         .hover(palette.pill_button_bg)
         .center_y()
         .hit()
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::ToggleFocusDnd);
-        })
+        .on_press(press_daily(DailyAction::ToggleFocusDnd))
         .child(icon(&MacIcon::MOON, 11.5).color(icon_fg))
         .child(
             text(loc4(locale, "专注勿扰", "專注勿擾", "專注勿擾", "Focus"))
@@ -161,7 +158,7 @@ fn render_top_action_icon(
     glyph: &'static Icon,
     tint: Color,
     palette: &IslandPalette,
-    on_press: impl Fn(&mut NanoIslandState, &mut Tx) + 'static,
+    on_press: TxHandler,
 ) -> El {
     el().key(key)
         .role("button")
@@ -217,7 +214,7 @@ fn render_top_bar(snap: &DailyHealthSnapshot, locale: UiLocale, palette: &Island
                 &MacIcon::REFRESH,
                 palette.text_secondary,
                 palette,
-                |state, tx| dispatch_daily(state, tx, DailyAction::RefreshCalendars),
+                press_daily(DailyAction::RefreshCalendars),
             ))
             .child(render_top_action_icon(
                 "island-daily-add-event",
@@ -225,19 +222,15 @@ fn render_top_bar(snap: &DailyHealthSnapshot, locale: UiLocale, palette: &Island
                 &MacIcon::PLUS,
                 palette.accent_daily,
                 palette,
-                move |state, tx| {
+                press_hub_action_with(move || {
                     let (start_unix_secs, end_unix_secs) = next_hour_unix_range();
-                    dispatch_daily(
-                        state,
-                        tx,
-                        DailyAction::AddLocalEvent {
-                            title: quick_title.to_owned(),
-                            start_unix_secs,
-                            end_unix_secs,
-                            all_day: false,
-                        },
-                    );
-                },
+                    IslandAction::Daily(DailyAction::AddLocalEvent {
+                        title: quick_title.to_owned(),
+                        start_unix_secs,
+                        end_unix_secs,
+                        all_day: false,
+                    })
+                }),
             ));
     } else if snap.active_subtab == 1 {
         let quick_todo = loc4(locale, "快速待办", "快速待辦", "快速待辦", "Quick Todo");
@@ -247,17 +240,11 @@ fn render_top_bar(snap: &DailyHealthSnapshot, locale: UiLocale, palette: &Island
             &MacIcon::PLUS,
             palette.accent_hud,
             palette,
-            move |state, tx| {
-                dispatch_daily(
-                    state,
-                    tx,
-                    DailyAction::AddTodo {
-                        title: quick_todo.to_owned(),
-                        repeat: TodoRepeatRule::Once,
-                        remind_at_unix_secs: None,
-                    },
-                );
-            },
+            press_daily(DailyAction::AddTodo {
+                title: quick_todo.to_owned(),
+                repeat: TodoRepeatRule::Once,
+                remind_at_unix_secs: None,
+            }),
         ));
     }
 
@@ -278,9 +265,7 @@ fn render_month_nav_btn(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::StepMonth(delta));
-        })
+        .on_press(press_daily(DailyAction::StepMonth(delta)))
         .child(icon(glyph, 10.5).color(palette.text_secondary))
 }
 
@@ -358,9 +343,7 @@ fn render_month_day_cell(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::SelectDate { year, month, day });
-        })
+        .on_press(press_daily(DailyAction::SelectDate { year, month, day }))
         .child(
             text(day.to_string())
                 .font(TextStyle::new(10.0, if selected { 700.0 } else { 500.0 }).tabular_nums())
@@ -477,9 +460,7 @@ fn render_event_row(
         .hover(palette.card_subtle_bg)
         .center_y()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::SelectEvent(ev_id.clone()));
-        })
+        .on_press(press_daily(DailyAction::SelectEvent(ev_id)))
         .child(el().size(2.5, 22.0).radius(1.25).fill(accent))
         .child(
             col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(title_row).child(
@@ -598,9 +579,7 @@ fn render_todo_checkbox(
         .hover(palette.pill_button_hover)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::ToggleTodo(toggle_id.clone()));
-        })
+        .on_press(press_daily(DailyAction::ToggleTodo(toggle_id)))
         .child(if todo.completed {
             icon(&MacIcon::CHECKMARK, 10.0).color(palette.on_accent)
         } else {
@@ -645,9 +624,7 @@ fn render_todo_row(
             .hover(palette.accent_danger.alpha(0.20))
             .center()
             .hit()
-            .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                dispatch_daily(state, tx, DailyAction::DeleteTodo(delete_id.clone()));
-            })
+            .on_press(press_daily(DailyAction::DeleteTodo(delete_id)))
             .child(icon(&MacIcon::TRASH, 11.0).color(palette.text_muted)),
     )
 }
@@ -708,9 +685,7 @@ fn render_water_actions(cup: u32, locale: UiLocale, palette: &IslandPalette) -> 
         .hover(palette.accent_health.alpha(0.18))
         .center_y()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::LogWater(cup));
-        })
+        .on_press(press_daily(DailyAction::LogWater(cup)))
         .child(icon(&MacIcon::PLUS, 10.5).color(palette.accent_health))
         .child(text(add_text).font(TextStyle::new(10.5, 620.0).tabular_nums()).color(palette.accent_health));
     let undo_btn = row()
@@ -721,9 +696,7 @@ fn render_water_actions(cup: u32, locale: UiLocale, palette: &IslandPalette) -> 
         .hover(palette.pill_button_bg)
         .center_y()
         .hit()
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::UndoWater);
-        })
+        .on_press(press_daily(DailyAction::UndoWater))
         .child(icon(&MacIcon::UNDO, 10.5).color(palette.text_muted))
         .child(text(loc4(locale, "撤销", "復原", "還原", "Undo")).font(TextStyle::new(10.5, 520.0)).color(palette.text_secondary));
     row().w_full().gap(6.0).center_y().child(add_btn).child(spacer()).child(undo_btn)
@@ -784,9 +757,7 @@ fn render_rest_row(spec: RestRowSpec, locale: UiLocale, palette: &IslandPalette)
         .hover(spec.accent.alpha(0.18))
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_daily(state, tx, DailyAction::AckHealthReminder(kind));
-        })
+        .on_press(press_daily(DailyAction::AckHealthReminder(kind)))
         .child(text(ack_text).font(TextStyle::new(10.5, 620.0)).color(spec.accent));
 
     row()

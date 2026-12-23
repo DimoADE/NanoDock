@@ -56,6 +56,7 @@ struct ActiveFlags {
     ai: bool,
     perf: bool,
     devices: bool,
+    messages: bool,
 }
 
 #[derive(Default)]
@@ -229,13 +230,14 @@ impl IslandModuleHub {
             ai: prefs.enabled && prefs.enable_ai,
             perf: prefs.enabled && prefs.enable_performance,
             devices: prefs.enabled && prefs.enable_devices,
+            messages: prefs.enabled && prefs.enable_messages,
         };
 
         reconcile_service(self.shelf.as_ref(), want.shelf);
         reconcile_service(self.mail.as_ref(), want.mail);
         reconcile_service(self.daily.as_ref(), want.daily);
         reconcile_service(self.ai.as_ref(), want.ai);
-        reconcile_service(self.sense.as_ref(), want.devices);
+        reconcile_service(self.sense.as_ref(), want.devices || want.messages);
 
         {
             let mut st = self.lock_state();
@@ -423,7 +425,8 @@ impl IslandModuleHub {
         body: &str,
         emit_alert: bool,
     ) {
-        if !self.lock_state().flags.devices {
+        let flags = self.lock_state().flags;
+        if !(flags.devices || flags.messages) {
             return;
         }
         self.sense
@@ -433,7 +436,8 @@ impl IslandModuleHub {
 
     /// Feeds a Win32 `HSHELL_FLASH` event into `SenseService`'s IM unread monitor.
     pub(crate) fn ingest_im_window_flash(&self, hwnd: isize, app_id_or_exe: &str, title: &str) {
-        if !self.lock_state().flags.devices {
+        let flags = self.lock_state().flags;
+        if !(flags.devices || flags.messages) {
             return;
         }
         if self.sense.ingest_im_window_flash(hwnd, app_id_or_exe, title) {
@@ -506,7 +510,11 @@ impl IslandModuleHub {
             daily: daily_snap,
             ai: if flags.ai { self.ai.snapshot() } else { Default::default() },
             perf,
-            devices: if flags.devices { self.sense.snapshot() } else { Default::default() },
+            devices: if flags.devices || flags.messages {
+                self.sense.snapshot()
+            } else {
+                Default::default()
+            },
             live_activities: self.live_activities.snapshot(),
             active_alert,
             clock_text,
@@ -644,13 +652,14 @@ impl IslandModuleHub {
             .set_remind_before_mins(prefs.daily_remind_before_mins);
 
         let dev_on = prefs.enabled && prefs.enable_devices;
+        let msg_on = prefs.enabled && prefs.enable_messages;
         self.sense.update_config(SenseServiceConfig {
-            enable_im_monitor: dev_on,
+            enable_im_monitor: msg_on,
             im_show_preview: prefs.im_show_preview,
-            enable_privacy_monitor: dev_on,
+            enable_privacy_monitor: msg_on,
             enable_wireless_monitor: dev_on,
             wireless_low_battery_threshold: prefs.wireless_low_battery_threshold.clamp(5, 50) as u8,
-            enable_input_hud: dev_on,
+            enable_input_hud: msg_on,
             enable_online_lyrics: prefs.enabled && prefs.show_media_lyrics,
             ..SenseServiceConfig::default()
         });
@@ -661,7 +670,7 @@ impl IslandModuleHub {
             SenseAction::SetPerfSubTab(tab) => {
                 {
                     let mut st = self.lock_state();
-                    st.perf_subtab = (*tab).min(2);
+                    st.perf_subtab = (*tab).min(1);
                     st.cached_perf.active_subtab = st.perf_subtab;
                 }
                 self.sample_perf_if_due(true);

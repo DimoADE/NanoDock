@@ -4,7 +4,7 @@ use crate::i18n::UiLocale;
 
 use super::model::{
     ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
-    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
 };
 
 /// Complete localized copy table for NanoIsland compact pills, expanded cards, HUD alerts,
@@ -254,7 +254,13 @@ pub fn island_v2_page_title(page_id: &str, locale: UiLocale) -> &'static str {
             "日程與健康",
             "Daily & Health",
         ),
-        ISLAND_PAGE_AI => loc4(locale, "AI 中心", "AI 中心", "AI 中心", "AI Hub"),
+        ISLAND_PAGE_AI => loc4(
+            locale,
+            "AI 额度与 Token",
+            "AI 額度與 Token",
+            "AI 額度與 Token",
+            "AI Quota & Tokens",
+        ),
         ISLAND_PAGE_PERFORMANCE => loc4(
             locale,
             "系统性能",
@@ -264,10 +270,17 @@ pub fn island_v2_page_title(page_id: &str, locale: UiLocale) -> &'static str {
         ),
         ISLAND_PAGE_DEVICES => loc4(
             locale,
-            "外设与消息",
-            "裝置與訊息",
-            "裝置與訊息",
-            "Devices & IM",
+            "蓝牙与网络",
+            "藍牙與網路",
+            "藍牙與網絡",
+            "Bluetooth & Network",
+        ),
+        ISLAND_PAGE_MESSAGES => loc4(
+            locale,
+            "消息与隐私",
+            "訊息與隱私",
+            "訊息與私隱",
+            "Messages & Privacy",
         ),
         ISLAND_PAGE_NETWORK => copy.network_tab,
         _ => copy.media_tab,

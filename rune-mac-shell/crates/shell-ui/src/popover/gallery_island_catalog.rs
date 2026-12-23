@@ -1,4 +1,4 @@
-//! Categorized NanoIsland component catalog aligned 1:1 with the 7 real built-in NanoIsland
+//! Categorized NanoIsland component catalog aligned 1:1 with the 8 real built-in NanoIsland
 //! pages inside `gallery_window`.
 #![forbid(unsafe_code)]
 
@@ -10,13 +10,13 @@ use crate::{
     UiLocale,
     island::{
         ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL,
-        ISLAND_PAGE_MEDIA, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+        ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
     },
 };
 
 use super::gallery_island::GalleryIslandSettings;
 
-/// Seven user-facing sidebar categories aligned 1:1 with the 7 real built-in NanoIsland pages.
+/// Eight user-facing sidebar categories aligned 1:1 with the 8 real built-in NanoIsland pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IslandCatalogCategory {
     Media,
@@ -26,10 +26,11 @@ pub enum IslandCatalogCategory {
     Ai,
     Performance,
     Devices,
+    Messages,
 }
 
 impl IslandCatalogCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Media,
         Self::Daily,
         Self::ShelfClip,
@@ -37,6 +38,7 @@ impl IslandCatalogCategory {
         Self::Ai,
         Self::Performance,
         Self::Devices,
+        Self::Messages,
     ];
 
     pub const fn key_slug(self) -> &'static str {
@@ -48,6 +50,7 @@ impl IslandCatalogCategory {
             Self::Ai => "ai",
             Self::Performance => "performance",
             Self::Devices => "devices",
+            Self::Messages => "messages",
         }
     }
 
@@ -67,14 +70,20 @@ impl IslandCatalogCategory {
             (Self::Mail, UiLocale::ZhTw) => "信箱與驗證碼",
             (Self::Mail, UiLocale::ZhHk) => "電郵與驗證碼",
             (Self::Mail, UiLocale::EnUs) => "Mail & OTP",
-            (Self::Ai, UiLocale::ZhCn | UiLocale::ZhTw | UiLocale::ZhHk) => "AI 中心",
-            (Self::Ai, UiLocale::EnUs) => "AI Hub",
+            (Self::Ai, UiLocale::ZhCn) => "AI 额度与 Token",
+            (Self::Ai, UiLocale::ZhTw | UiLocale::ZhHk) => "AI 額度與 Token",
+            (Self::Ai, UiLocale::EnUs) => "AI Quota & Tokens",
             (Self::Performance, UiLocale::ZhCn) => "系统性能",
             (Self::Performance, UiLocale::ZhTw | UiLocale::ZhHk) => "系統效能",
             (Self::Performance, UiLocale::EnUs) => "Performance",
-            (Self::Devices, UiLocale::ZhCn) => "外设与消息",
-            (Self::Devices, UiLocale::ZhTw | UiLocale::ZhHk) => "裝置與訊息",
-            (Self::Devices, UiLocale::EnUs) => "Devices & IM",
+            (Self::Devices, UiLocale::ZhCn) => "蓝牙与网络",
+            (Self::Devices, UiLocale::ZhTw) => "藍牙與網路",
+            (Self::Devices, UiLocale::ZhHk) => "藍牙與網絡",
+            (Self::Devices, UiLocale::EnUs) => "Bluetooth & Network",
+            (Self::Messages, UiLocale::ZhCn) => "消息与隐私",
+            (Self::Messages, UiLocale::ZhTw) => "訊息與隱私",
+            (Self::Messages, UiLocale::ZhHk) => "訊息與私隱",
+            (Self::Messages, UiLocale::EnUs) => "Messages & Privacy",
         }
     }
 
@@ -99,9 +108,12 @@ impl IslandCatalogCategory {
             (Self::Performance, UiLocale::ZhCn) => "性能",
             (Self::Performance, UiLocale::ZhTw | UiLocale::ZhHk) => "效能",
             (Self::Performance, UiLocale::EnUs) => "Perf",
-            (Self::Devices, UiLocale::ZhCn) => "外设",
-            (Self::Devices, UiLocale::ZhTw | UiLocale::ZhHk) => "裝置",
-            (Self::Devices, UiLocale::EnUs) => "Devices",
+            (Self::Devices, UiLocale::ZhCn) => "连接",
+            (Self::Devices, UiLocale::ZhTw | UiLocale::ZhHk) => "連線",
+            (Self::Devices, UiLocale::EnUs) => "Net/BT",
+            (Self::Messages, UiLocale::ZhCn) => "消息",
+            (Self::Messages, UiLocale::ZhTw | UiLocale::ZhHk) => "訊息",
+            (Self::Messages, UiLocale::EnUs) => "IM",
         }
     }
 
@@ -114,6 +126,7 @@ impl IslandCatalogCategory {
             Self::Ai => &MacIcon::SPARKLES_AI,
             Self::Performance => &MacIcon::CPU_PERF,
             Self::Devices => &MacIcon::HEADPHONES_BT,
+            Self::Messages => &MacIcon::MESSAGE_DOT,
         }
     }
 
@@ -125,7 +138,8 @@ impl IslandCatalogCategory {
             Self::Mail => [234, 67, 53],
             Self::Ai => [99, 102, 241],
             Self::Performance => [48, 209, 88],
-            Self::Devices => [7, 193, 96],
+            Self::Devices => [10, 132, 255],
+            Self::Messages => [7, 193, 96],
         }
     }
 
@@ -138,6 +152,7 @@ impl IslandCatalogCategory {
             Self::Ai => ISLAND_PAGE_AI,
             Self::Performance => ISLAND_PAGE_PERFORMANCE,
             Self::Devices => ISLAND_PAGE_DEVICES,
+            Self::Messages => ISLAND_PAGE_MESSAGES,
         }
     }
 
@@ -152,6 +167,7 @@ impl IslandCatalogCategory {
             ISLAND_PAGE_AI => Some(Self::Ai),
             ISLAND_PAGE_PERFORMANCE => Some(Self::Performance),
             ISLAND_PAGE_DEVICES => Some(Self::Devices),
+            ISLAND_PAGE_MESSAGES => Some(Self::Messages),
             _ => None,
         }
     }
@@ -166,6 +182,7 @@ impl IslandCatalogCategory {
             Self::Ai => "ai.quota",
             Self::Performance => "util.hardware",
             Self::Devices => "ctrl.bluetooth",
+            Self::Messages => "msg.wechat",
         }
     }
 }
@@ -556,17 +573,7 @@ pub const ISLAND_CATALOG: &[IslandCatalogCard] = &[
         preview_kind: CatalogPreviewKind::HardwareBars, preview_page_id: ISLAND_PAGE_PERFORMANCE,
         preview_subtab: Some(1), linked_plugin_id: None,
     },
-    IslandCatalogCard {
-        id: "ctrl.wifi", category: IslandCatalogCategory::Performance,
-        title_zh: "Wi-Fi 与网络代理", title_hant: "Wi-Fi 與網路代理", title_en: "Wi-Fi & Network Proxy",
-        subtitle_zh: "实时网速、Wi-Fi 状态与 TUN 代理延迟",
-        subtitle_hant: "即時網速、Wi-Fi 狀態與 TUN 代理延遲",
-        subtitle_en: "Live throughput, Wi-Fi & TUN proxy",
-        sample_badge: "TUN", accent_rgb: [48, 209, 88], icon: &MacIcon::SPEED_ARROW_UP_DOWN,
-        preview_kind: CatalogPreviewKind::WifiSignal, preview_page_id: ISLAND_PAGE_PERFORMANCE,
-        preview_subtab: Some(2), linked_plugin_id: None,
-    },
-    // 7. 外设与消息 (__devices__)
+    // 7. 蓝牙与网络 (__devices__)
     IslandCatalogCard {
         id: "ctrl.bluetooth", category: IslandCatalogCategory::Devices,
         title_zh: "无线外设电量", title_hant: "無線裝置電量", title_en: "Bluetooth & 2.4G Devices",
@@ -578,64 +585,75 @@ pub const ISLAND_CATALOG: &[IslandCatalogCard] = &[
         preview_subtab: Some(0), linked_plugin_id: None,
     },
     IslandCatalogCard {
-        id: "msg.wechat", category: IslandCatalogCategory::Devices,
+        id: "ctrl.wifi", category: IslandCatalogCategory::Devices,
+        title_zh: "Wi-Fi 与网络代理", title_hant: "Wi-Fi 與網路代理", title_en: "Wi-Fi & Network Proxy",
+        subtitle_zh: "实时网速、Wi-Fi 状态与 TUN 代理延迟",
+        subtitle_hant: "即時網速、Wi-Fi 狀態與 TUN 代理延遲",
+        subtitle_en: "Live throughput, Wi-Fi & TUN proxy",
+        sample_badge: "TUN", accent_rgb: [48, 209, 88], icon: &MacIcon::SPEED_ARROW_UP_DOWN,
+        preview_kind: CatalogPreviewKind::WifiSignal, preview_page_id: ISLAND_PAGE_DEVICES,
+        preview_subtab: Some(1), linked_plugin_id: None,
+    },
+    // 8. 消息与隐私 (__messages__)
+    IslandCatalogCard {
+        id: "msg.wechat", category: IslandCatalogCategory::Messages,
         title_zh: "微信消息", title_hant: "微信訊息", title_en: "WeChat Alerts",
         subtitle_zh: "支持微信多开分开显示与托盘唤起",
         subtitle_hant: "支援微信多開分開顯示與系統匣喚起",
         subtitle_en: "Multi-instance WeChat unread alerts",
         sample_badge: "3", accent_rgb: [7, 193, 96], icon: &MacIcon::MESSAGE_DOT,
-        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_DEVICES,
-        preview_subtab: Some(1), linked_plugin_id: None,
+        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_MESSAGES,
+        preview_subtab: Some(0), linked_plugin_id: None,
     },
     IslandCatalogCard {
-        id: "msg.qq", category: IslandCatalogCategory::Devices,
+        id: "msg.qq", category: IslandCatalogCategory::Messages,
         title_zh: "QQ 消息", title_hant: "QQ 訊息", title_en: "QQ Alerts",
         subtitle_zh: "QQ 未读红点提醒与一键切窗",
         subtitle_hant: "QQ 未讀紅點提醒與一鍵切窗",
         subtitle_en: "QQ unread badge & instant focus",
         sample_badge: "2", accent_rgb: [18, 183, 245], icon: &MacIcon::MESSAGE_DOT,
-        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_DEVICES,
-        preview_subtab: Some(1), linked_plugin_id: None,
+        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_MESSAGES,
+        preview_subtab: Some(0), linked_plugin_id: None,
     },
     IslandCatalogCard {
-        id: "msg.feishu", category: IslandCatalogCategory::Devices,
+        id: "msg.feishu", category: IslandCatalogCategory::Messages,
         title_zh: "飞书消息", title_hant: "飛書訊息", title_en: "Feishu Alerts",
         subtitle_zh: "飞书新消息脉冲提醒与一键跳转",
         subtitle_hant: "飛書新訊息脈衝提醒與一鍵跳轉",
         subtitle_en: "Feishu unread alerts & jump-to-window",
         sample_badge: "5", accent_rgb: [51, 112, 255], icon: &MacIcon::MESSAGE_DOT,
-        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_DEVICES,
-        preview_subtab: Some(1), linked_plugin_id: None,
+        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_MESSAGES,
+        preview_subtab: Some(0), linked_plugin_id: None,
     },
     IslandCatalogCard {
-        id: "msg.wecom", category: IslandCatalogCategory::Devices,
+        id: "msg.wecom", category: IslandCatalogCategory::Messages,
         title_zh: "企业微信消息", title_hant: "企業微信訊息", title_en: "WeCom Alerts",
         subtitle_zh: "企业微信新消息提示与快捷切换",
         subtitle_hant: "企業微信新訊息提示與快捷切換",
         subtitle_en: "WeCom workspace unread alerts",
         sample_badge: "1", accent_rgb: [43, 127, 255], icon: &MacIcon::MESSAGE_DOT,
-        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_DEVICES,
-        preview_subtab: Some(1), linked_plugin_id: None,
+        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_MESSAGES,
+        preview_subtab: Some(0), linked_plugin_id: None,
     },
     IslandCatalogCard {
-        id: "msg.dingtalk", category: IslandCatalogCategory::Devices,
+        id: "msg.dingtalk", category: IslandCatalogCategory::Messages,
         title_zh: "钉钉消息", title_hant: "釘釘訊息", title_en: "DingTalk Alerts",
         subtitle_zh: "钉钉消息闪动感知与快速直达",
         subtitle_hant: "釘釘訊息閃動感知與快速直達",
         subtitle_en: "DingTalk unread badge & quick focus",
         sample_badge: "4", accent_rgb: [0, 127, 255], icon: &MacIcon::MESSAGE_DOT,
-        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_DEVICES,
-        preview_subtab: Some(1), linked_plugin_id: None,
+        preview_kind: CatalogPreviewKind::ImBadge, preview_page_id: ISLAND_PAGE_MESSAGES,
+        preview_subtab: Some(0), linked_plugin_id: None,
     },
     IslandCatalogCard {
-        id: "devices.privacy", category: IslandCatalogCategory::Devices,
+        id: "devices.privacy", category: IslandCatalogCategory::Messages,
         title_zh: "硬件隐私守护", title_hant: "硬體隱私守護", title_en: "Hardware Privacy Guard",
         subtitle_zh: "摄像头、麦克风、屏幕共享占用指示与一键静音",
         subtitle_hant: "攝影機、麥克風、螢幕分享佔用指示與一鍵靜音",
         subtitle_en: "Camera, mic & screen share indicator + mute",
         sample_badge: "守护中", accent_rgb: [255, 159, 10], icon: &MacIcon::MIC_CAPSULE,
-        preview_kind: CatalogPreviewKind::BluetoothPill, preview_page_id: ISLAND_PAGE_DEVICES,
-        preview_subtab: Some(2), linked_plugin_id: None,
+        preview_kind: CatalogPreviewKind::BluetoothPill, preview_page_id: ISLAND_PAGE_MESSAGES,
+        preview_subtab: Some(1), linked_plugin_id: None,
     },
 ];
 
@@ -707,6 +725,7 @@ pub fn is_builtin_page_enabled(settings: &GalleryIslandSettings, page_id: &str) 
         ISLAND_PAGE_AI => settings.enable_ai,
         ISLAND_PAGE_PERFORMANCE => settings.enable_performance,
         ISLAND_PAGE_DEVICES => settings.enable_devices,
+        ISLAND_PAGE_MESSAGES => settings.enable_messages,
         _ => false,
     }
 }
@@ -732,11 +751,12 @@ pub fn toggle_builtin_page(settings: &mut GalleryIslandSettings, page_id: &str) 
         ISLAND_PAGE_MAIL => settings.enable_mail = next,
         ISLAND_PAGE_DAILY => settings.enable_daily = next,
         ISLAND_PAGE_AI => settings.enable_ai = next,
-        ISLAND_PAGE_PERFORMANCE => {
-            settings.enable_performance = next;
+        ISLAND_PAGE_PERFORMANCE => settings.enable_performance = next,
+        ISLAND_PAGE_DEVICES => {
+            settings.enable_devices = next;
             settings.show_network_speed = next;
         }
-        ISLAND_PAGE_DEVICES => settings.enable_devices = next,
+        ISLAND_PAGE_MESSAGES => settings.enable_messages = next,
         _ => return false,
     }
     if next && let Some(cat) = IslandCatalogCategory::from_page_id(page_id) {
@@ -843,7 +863,8 @@ pub fn sync_settings_from_catalog_cards_for_change(
 
     const MEDIA_IDS: &[&str] = &["basic.music"];
     const WEATHER_IDS: &[&str] = &["basic.weather"];
-    const NET_PERF_IDS: &[&str] = &["ctrl.wifi", "util.hardware", "perf.ports"];
+    const PERF_IDS: &[&str] = &["util.hardware", "perf.ports"];
+    const NET_IDS: &[&str] = &["ctrl.wifi"];
     const HUD_IDS: &[&str] = &["ctrl.volume", "ctrl.brightness", "ctrl.bluetooth"];
     const SHELF_IDS: &[&str] = &["util.shelf", "util.clipboard"];
     const MAIL_IDS: &[&str] = &["mail.gmail", "mail.qq", "mail.netease", "mail.outlook", "mail.otp"];
@@ -854,9 +875,9 @@ pub fn sync_settings_from_catalog_cards_for_change(
     const AI_IDS: &[&str] = &[
         "ai.quota", "ai.tokens", "ai.chatgpt", "ai.claude", "ai.antigravity", "ai.dimo",
     ];
-    const DEVICES_IDS: &[&str] = &[
-        "msg.qq", "msg.wechat", "msg.feishu", "msg.wecom", "msg.dingtalk",
-        "ctrl.bluetooth", "devices.privacy",
+    const DEVICES_IDS: &[&str] = &["ctrl.bluetooth", "ctrl.wifi"];
+    const MESSAGES_IDS: &[&str] = &[
+        "msg.qq", "msg.wechat", "msg.feishu", "msg.wecom", "msg.dingtalk", "devices.privacy",
     ];
 
     if affects(MEDIA_IDS) {
@@ -865,9 +886,11 @@ pub fn sync_settings_from_catalog_cards_for_change(
     if affects(WEATHER_IDS) {
         settings.show_resident_weather = has_any(cards, WEATHER_IDS);
     }
-    if affects(NET_PERF_IDS) {
-        settings.show_network_speed = has_any(cards, NET_PERF_IDS);
-        settings.enable_performance = has_any(cards, NET_PERF_IDS);
+    if affects(PERF_IDS) {
+        settings.enable_performance = has_any(cards, PERF_IDS);
+    }
+    if affects(NET_IDS) {
+        settings.show_network_speed = has_any(cards, NET_IDS);
     }
     if affects(HUD_IDS) {
         settings.show_system_hud = has_any(cards, HUD_IDS);
@@ -886,6 +909,9 @@ pub fn sync_settings_from_catalog_cards_for_change(
     }
     if affects(DEVICES_IDS) {
         settings.enable_devices = has_any(cards, DEVICES_IDS);
+    }
+    if affects(MESSAGES_IDS) {
+        settings.enable_messages = has_any(cards, MESSAGES_IDS);
     }
 }
 
@@ -918,8 +944,10 @@ mod tests {
                 Some(cat)
             );
         }
-        // Searching real NanoIsland page titles ("外设与消息", "邮箱与验证码") must return cards.
-        assert!(!filter_catalog_cards(None, "外设与消息", UiLocale::ZhCn).is_empty());
+        // Searching real NanoIsland page titles ("蓝牙与网络", "消息与隐私", "AI 额度与 Token") must return cards.
+        assert!(!filter_catalog_cards(None, "蓝牙与网络", UiLocale::ZhCn).is_empty());
+        assert!(!filter_catalog_cards(None, "消息与隐私", UiLocale::ZhCn).is_empty());
+        assert!(!filter_catalog_cards(None, "AI 额度与 Token", UiLocale::ZhCn).is_empty());
         assert!(!filter_catalog_cards(None, "邮箱与验证码", UiLocale::ZhCn).is_empty());
         assert!(!filter_catalog_cards(None, "置物与剪贴板", UiLocale::ZhCn).is_empty());
         for &default_id in DEFAULT_CATALOG_CARD_IDS {

@@ -21,9 +21,8 @@ use rune::{
 
 use crate::colors::{
     FloatingElevation, GlassMaterialVariant, apply_floating_elevation_shadow, apply_glass_surface,
-    apply_popover_dual_hairline_bezel_with_accessibility, fallback_monogram,
-    fallback_tile_gradient, fg_muted, fg_primary, fg_secondary, toast_banner_body_hover_fill,
-    toast_banner_close_pill_border, toast_banner_close_pill_fill,
+    apply_popover_dual_hairline_bezel_with_accessibility, fg_muted, fg_primary, fg_secondary,
+    toast_banner_body_hover_fill, toast_banner_close_pill_border, toast_banner_close_pill_fill,
     toast_banner_close_pill_hover_fill,
 };
 use crate::i18n::UiLocale;
@@ -75,17 +74,6 @@ const _: () = {
     assert!(TOAST_BANNER_DEFAULT_LIFETIME_SECS == NOTIFICATION_DEFAULT_LIFETIME_SECS);
     assert!(TOAST_BANNER_DEFAULT_MAX_ACTIVE == NotificationLane::<()>::DEFAULT_MAX_ACTIVE);
 };
-
-mod palette {
-    use rune::Color;
-
-    use crate::colors::srgb_rgba;
-
-    #[inline]
-    pub(super) fn fallback_icon_light_border() -> Color {
-        srgb_rgba(0, 0, 0, 0.12)
-    }
-}
 
 #[inline]
 fn reduce_motion_fade_spring(profile: ShellMotionProfile) -> Spring {
@@ -147,32 +135,15 @@ fn render_toast_icon(slot: &ToastBannerSlot, dark: bool) -> El {
             .pixels_fit(px, SurfaceFit::Fit)
             .motion(Spring::NONE);
     }
-    let monogram = fallback_monogram(&slot.item.app_name, &slot.item.aumid);
-    let (top, bot) = fallback_tile_gradient(if !slot.item.app_name.trim().is_empty() {
-        slot.item.app_name.as_str()
-    } else {
-        slot.item.aumid.as_str()
-    });
-    el().key(key_base)
-        .size(TOAST_BANNER_ICON_SIZE_DIP, TOAST_BANNER_ICON_SIZE_DIP)
-        .center()
-        .radius(TOAST_BANNER_ICON_RADIUS_DIP)
-        .continuous_corners()
-        .gradient(top, bot)
-        .border(
-            1.0,
-            if dark {
-                Color::WHITE.alpha(0.18)
-            } else {
-                palette::fallback_icon_light_border()
-            },
-        )
-        .child(
-            text(monogram)
-                .font(TextStyle::new(16.0, 660.0).lh(18.0))
-                .color(Color::WHITE.alpha(0.96))
-                .motion(Spring::NONE),
-        )
+    crate::brand_icons::render_notification_fallback_badge(
+        Some(key_base),
+        &slot.item.aumid,
+        &slot.item.app_name,
+        &slot.item.title,
+        TOAST_BANNER_ICON_SIZE_DIP,
+        TOAST_BANNER_ICON_RADIUS_DIP,
+        dark,
+    )
 }
 
 struct ToastCardRenderCtx {

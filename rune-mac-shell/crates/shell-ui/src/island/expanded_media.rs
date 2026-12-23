@@ -7,6 +7,9 @@ use crate::colors::IslandPalette;
 
 use super::capsule::render_waveform_bars;
 use super::copy::IslandCopy;
+use super::pages::{
+    press_media_next, press_media_play_pause, press_media_prev, press_toggle_lyrics,
+};
 use super::state::{IslandMediaActivity, NanoIslandState, format_media_time};
 
 fn render_media_art(media: Option<&IslandMediaActivity>, palette: &IslandPalette) -> El {
@@ -198,11 +201,7 @@ fn render_media_controls(
                 .hover(palette.pill_button_hover)
                 .center()
                 .hit()
-                .on_press(|state: &mut NanoIslandState| {
-                    if let Some(cb) = &state.callbacks.on_media_prev {
-                        cb();
-                    }
-                })
+                .on_press(press_media_prev())
                 .child(icon(&MacIcon::CHEVRON_LEFT, 13.0).color(palette.text_primary)),
         )
         .child(
@@ -215,14 +214,7 @@ fn render_media_controls(
                 .hover(palette.surface_highlight)
                 .center()
                 .hit()
-                .on_press(|state: &mut NanoIslandState| {
-                    if let Some(m) = &mut state.media {
-                        m.playing = !m.playing;
-                    }
-                    if let Some(cb) = &state.callbacks.on_media_play_pause {
-                        cb();
-                    }
-                })
+                .on_press(press_media_play_pause())
                 .child(
                     icon(
                         if playing { &MacIcon::PAUSE } else { &MacIcon::PLAY },
@@ -241,11 +233,7 @@ fn render_media_controls(
                 .hover(palette.pill_button_hover)
                 .center()
                 .hit()
-                .on_press(|state: &mut NanoIslandState| {
-                    if let Some(cb) = &state.callbacks.on_media_next {
-                        cb();
-                    }
-                })
+                .on_press(press_media_next())
                 .child(icon(&MacIcon::CHEVRON_RIGHT, 13.0).color(palette.text_primary)),
         )
         .child(
@@ -262,9 +250,7 @@ fn render_media_controls(
                 .hover(palette.pill_button_hover)
                 .center()
                 .hit()
-                .on_press(|state: &mut NanoIslandState| {
-                    state.show_lyrics_panel = !state.show_lyrics_panel;
-                })
+                .on_press(press_toggle_lyrics())
                 .child(icon(&MacIcon::LYRICS_QUOTE, 13.0).color(if show_lyrics {
                     palette.accent_media
                 } else {

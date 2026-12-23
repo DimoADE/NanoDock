@@ -3,11 +3,9 @@
 //! Pure declarative Rune UI aligned with `shell-island-core::mail` snapshots and actions,
 //! styled with a content-first frameless layout where the island shell is the sole outer frame.
 
-use std::time::Duration;
-
 use macos_kit::MacTextStyleExt;
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, TextStyle, TxHandler, col, el, icon, row, spacer, text};
 use shell_island_core::{
     IslandAction, MailAction, MailDetail, MailFilterMode, MailSnapshot, MailSummary, OtpCard,
 };
@@ -17,14 +15,15 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
+use super::press_hub_action;
+
 const MAX_MAIL_ROWS_WITH_OTP: usize = 12;
 const MAX_MAIL_ROWS_NO_OTP: usize = 15;
 const MAX_DETAIL_PARAGRAPHS: usize = 16;
 const MAX_DETAIL_LINKS: usize = 3;
 
-fn dispatch_mail(state: &mut NanoIslandState, tx: &mut Tx, action: MailAction) {
-    state.dispatch_hub_action(IslandAction::Mail(action));
-    tx.wake_after(Duration::ZERO);
+fn press_mail(action: MailAction) -> TxHandler {
+    press_hub_action(IslandAction::Mail(action))
 }
 
 fn render_otp_controls(otp: &OtpCard, locale: UiLocale, palette: &IslandPalette) -> El {
@@ -50,9 +49,7 @@ fn render_otp_controls(otp: &OtpCard, locale: UiLocale, palette: &IslandPalette)
                     .hover(palette.pill_button_bg)
                     .center_y()
                     .hit()
-                    .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                        dispatch_mail(state, tx, MailAction::RevealOtp(reveal_id.clone()));
-                    })
+                    .on_press(press_mail(MailAction::RevealOtp(reveal_id)))
                     .child(icon(&MacIcon::EYE, 11.5).color(palette.accent_otp))
                     .child(
                         text(loc4(locale, "查看", "檢視", "查看", "Show"))
@@ -79,9 +76,7 @@ fn render_otp_controls(otp: &OtpCard, locale: UiLocale, palette: &IslandPalette)
                 .hover(palette.pill_button_bg)
                 .center_y()
                 .hit()
-                .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                    dispatch_mail(state, tx, MailAction::CopyOtp(copy_code.clone()));
-                })
+                .on_press(press_mail(MailAction::CopyOtp(copy_code)))
                 .child(
                     text(otp.code.clone())
                         .font(TextStyle::new(17.5, 760.0).mono().tabular_nums())
@@ -162,9 +157,7 @@ fn render_filter_tab(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_mail(state, tx, MailAction::SetFilter(mode));
-        })
+        .on_press(press_mail(MailAction::SetFilter(mode)))
         .child(
             text(label)
                 .font(TextStyle::new(11.0, if active { 660.0 } else { 500.0 }).tabular_nums())
@@ -192,9 +185,7 @@ fn render_toolbar_btn(
         .hover(palette.pill_button_bg)
         .center_y()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_mail(state, tx, action.clone());
-        })
+        .on_press(press_mail(action))
         .child(icon(glyph, 11.5).color(tint))
         .child(
             text(label)
@@ -287,9 +278,7 @@ fn render_detail_header(detail: &MailDetail, locale: UiLocale, palette: &IslandP
         .hover(palette.pill_button_bg)
         .center_y()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_mail(state, tx, MailAction::OpenFullReaderWindow(full_id.clone()));
-        })
+        .on_press(press_mail(MailAction::OpenFullReaderWindow(full_id)))
         .child(icon(&MacIcon::DETACH_FLOAT, 11.0).color(palette.accent_mail))
         .child(
             text(loc4(locale, "独立全文窗", "獨立全文", "獨立全文", "Pop Out"))
@@ -352,9 +341,7 @@ fn render_detail_links(
                 .hover(palette.pill_button_bg)
                 .center_y()
                 .hit()
-                .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                    dispatch_mail(state, tx, MailAction::OpenLink(target_url.clone()));
-                })
+                .on_press(press_mail(MailAction::OpenLink(target_url)))
                 .child(icon(&MacIcon::ARROW_UP_RIGHT, 10.5).color(palette.accent_mail))
                 .child(
                     text(link_label)
@@ -439,9 +426,7 @@ fn render_mail_row_actions(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_mail(state, tx, MailAction::ToggleRead(toggle_id.clone()));
-        })
+        .on_press(press_mail(MailAction::ToggleRead(toggle_id)))
         .child(
             icon(
                 if msg.unread { &MacIcon::CHECKMARK } else { &MacIcon::MAIL_ENVELOPE },
@@ -466,14 +451,11 @@ fn render_mail_row_actions(
         })
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            let act = if is_trash {
-                MailAction::RestoreFromTrash(trash_id.clone())
-            } else {
-                MailAction::MoveToTrash(trash_id.clone())
-            };
-            dispatch_mail(state, tx, act);
-        })
+        .on_press(press_mail(if is_trash {
+            MailAction::RestoreFromTrash(trash_id)
+        } else {
+            MailAction::MoveToTrash(trash_id)
+        }))
         .child(
             icon(
                 if is_trash { &MacIcon::ARROW_COUNTERCLOCKWISE } else { &MacIcon::TRASH },
@@ -522,9 +504,7 @@ fn render_mail_row(
         .hover(palette.card_subtle_bg)
         .center_y()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_mail(state, tx, MailAction::OpenMessage(open_id.clone()));
-        })
+        .on_press(press_mail(MailAction::OpenMessage(open_id)))
         .child(dot)
         .child(
             text(sender)

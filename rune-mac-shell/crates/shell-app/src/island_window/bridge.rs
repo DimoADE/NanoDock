@@ -16,9 +16,16 @@ use shell_win32::{DetachedIslandSlot, is_builtin_island_page_id};
 
 use crate::state::ShellRuntime;
 
-use super::config::{compositor_align_to_pref, compositor_edge_to_dock_mode, prefs_to_ui_config};
+use super::config::{
+    compositor_align_to_pref, compositor_edge_to_dock_mode, compute_static_bridge_envelope_px,
+    prefs_to_ui_config, rect_encloses_with_pad,
+};
 use super::controller::NanoIslandController;
-use super::detached_pool::{clamp_detached_slots_for_topology, topology_work_areas_dip};
+use super::detached_full_card::{
+    clamp_bridge_envelope_with_pad_px, resolve_monitor_id_for_point_dip,
+    upgrade_top_edge_for_menubar_fusion,
+};
+use super::detached_pool::{clamp_detached_slots_for_topology, full_card_detached_size_px};
 
 /// Padding (DIP) around the union bridge canvas so EdgeNotch concave ears and drop shadows never
 /// clip while bridging.
@@ -36,6 +43,12 @@ pub(crate) struct BridgeSession {
     pub(crate) animated_handoff: bool,
     pub(crate) awaiting_detached_ready: bool,
     pub(crate) main_capsule_px: RectPx,
+    /// True only when the main HWND had to be resized beyond its normal `fixed_canvas` to fit the
+    /// bridge drag; when `false`, bridge entry/move/exit perform ZERO `SetWindowPos` / SwapChain rebuilds.
+    pub(crate) canvas_expanded_for_bridge: bool,
+    /// True after requesting bridge takeover until the main window's `.on_frame_drawn` confirms
+    /// `has_bridge_drag == true`, ensuring two-phase zero-flicker cross-window handoff.
+    pub(crate) pending_hide_detached: bool,
 }
 
 /// Live state tracked while the user drags the main NanoIsland capsule across screen edges.
@@ -114,6 +127,14 @@ impl NanoIslandController {
             .bridge_session
             .as_ref()
             .is_some_and(|s| s.widget_id.eq_ignore_ascii_case(widget_id) && s.bridging);
+        let prev_expanded = self
+            .bridge_session
+            .as_ref()
+            .is_some_and(|s| s.canvas_expanded_for_bridge);
+        let prev_pending_hide = self
+            .bridge_session
+            .as_ref()
+            .is_some_and(|s| s.widget_id.eq_ignore_ascii_case(widget_id) && s.pending_hide_detached);
         let next_bridging = self.prefs.enable_liquid_bridge
             && same_monitor
             && if was_bridging {
@@ -123,14 +144,22 @@ impl NanoIslandController {
             };
 
         let pad_px = (BRIDGE_CANVAS_PAD_DIP * dpi).round() as i32;
-        let bridge_canvas = if next_bridging {
-            compute_bridge_canvas_rect_px(main_capsule_px, detached_rect_px, mon_bounds, pad_px)
+        let (bridge_canvas, canvas_expanded) = if next_bridging {
+            self.resolve_bridge_canvas_px(
+                main_capsule_px,
+                detached_rect_px,
+                mon_bounds,
+                pad_px,
+                dpi,
+            )
+            .map_or((None, false), |(rect, expanded)| (Some(rect), expanded))
         } else {
-            None
+            (None, false)
         };
         let active_bridging = bridge_canvas.is_some();
 
-        let target_canvas_px = if let Some(canvas_px) = bridge_canvas {
+        let (target_canvas_px, pending_hide_detached) = if let Some(canvas_px) = bridge_canvas {
+            let defer_hide = !was_bridging && !self.is_headless;
             self.activate_bridge_canvas(
                 widget_id,
                 canvas_px,
@@ -138,11 +167,18 @@ impl NanoIslandController {
                 detached_rect_px,
                 gap_dip,
                 dpi,
+                defer_hide || prev_pending_hide,
             );
-            canvas_px
+            (canvas_px, defer_hide || prev_pending_hide)
         } else {
-            self.contract_bridge_if_needed(widget_id, detached_rect_px, was_bridging, runtime);
-            self.last_window_rect_px.unwrap_or(main_capsule_px)
+            self.contract_bridge_if_needed(
+                widget_id,
+                detached_rect_px,
+                was_bridging,
+                prev_expanded,
+                runtime,
+            );
+            (self.last_window_rect_px.unwrap_or(main_capsule_px), false)
         };
 
         self.bridge_session = Some(BridgeSession {
@@ -153,6 +189,8 @@ impl NanoIslandController {
             animated_handoff: false,
             awaiting_detached_ready: false,
             main_capsule_px,
+            canvas_expanded_for_bridge: active_bridging && canvas_expanded,
+            pending_hide_detached,
         });
 
         BridgeDragOutcome {
@@ -161,6 +199,58 @@ impl NanoIslandController {
             gap_dip,
             canvas_rect_px: target_canvas_px,
         }
+    }
+
+    /// Selects a flicker-free bridge canvas:
+    /// 1. Reuse the active session's frozen canvas whenever it still encloses `detached_rect_px`.
+    /// 2. Reuse the existing `fixed_canvas` (`last_window_rect_px`) whenever it already encloses
+    ///    both `main_capsule_px` and `detached_rect_px` (zero `SetWindowPos`, zero SwapChain rebuild).
+    /// 3. Otherwise expand ONCE to a static envelope covering the full `80 DIP` release reach.
+    fn resolve_bridge_canvas_px(
+        &self,
+        main_capsule_px: RectPx,
+        detached_rect_px: RectPx,
+        mon_bounds: RectPx,
+        pad_px: i32,
+        dpi: f32,
+    ) -> Option<(RectPx, bool)> {
+        if let Some(sess) = &self.bridge_session
+            && let Some(existing) = sess.canvas_rect_px
+            && rect_encloses_with_pad(existing, main_capsule_px, mon_bounds, pad_px)
+            && rect_encloses_with_pad(existing, detached_rect_px, mon_bounds, pad_px)
+        {
+            return Some((existing, sess.canvas_expanded_for_bridge));
+        }
+        if let Some(fixed) = self.last_window_rect_px
+            && !self
+                .bridge_session
+                .as_ref()
+                .is_some_and(|s| s.canvas_expanded_for_bridge)
+            && rect_encloses_with_pad(fixed, main_capsule_px, mon_bounds, pad_px)
+            && rect_encloses_with_pad(fixed, detached_rect_px, mon_bounds, pad_px)
+        {
+            return Some((fixed, false));
+        }
+        compute_static_bridge_envelope_px(
+            main_capsule_px,
+            detached_rect_px,
+            self.last_window_rect_px,
+            mon_bounds,
+            ISLAND_BRIDGE_RELEASE_GAP_DIP,
+            BRIDGE_CANVAS_PAD_DIP,
+            dpi,
+        )
+        .map(|raw_env| {
+            let env = clamp_bridge_envelope_with_pad_px(
+                raw_env,
+                main_capsule_px,
+                detached_rect_px,
+                mon_bounds,
+                pad_px,
+            );
+            let expanded = self.last_window_rect_px != Some(env);
+            (env, expanded)
+        })
     }
 
     #[inline]
@@ -173,6 +263,7 @@ impl NanoIslandController {
         ]
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn activate_bridge_canvas(
         &mut self,
         widget_id: &str,
@@ -181,12 +272,19 @@ impl NanoIslandController {
         detached_rect_px: RectPx,
         gap_dip: f32,
         dpi: f32,
+        defer_hide_until_main_frame: bool,
     ) {
         self.detached_pool
             .move_detached_window_px(widget_id, detached_rect_px);
-        self.detached_pool
-            .set_window_hidden_for_bridge(widget_id, true);
-        self.apply_main_bounds_px(canvas_px, true);
+        if !defer_hide_until_main_frame {
+            self.detached_pool
+                .set_window_hidden_for_bridge(widget_id, true);
+        }
+        // Only issue `SetWindowPos` if the canvas bounds actually changed — reusing `fixed_canvas`
+        // or the frozen static envelope guarantees ZERO per-frame SwapChain rebuilds.
+        if self.last_window_rect_px != Some(canvas_px) {
+            self.apply_main_bounds_px(canvas_px, true);
+        }
         let local_main_dip = Self::anchored_main_capsule_dip(main_capsule_px, canvas_px, dpi);
         let local_det_dip = [
             (detached_rect_px.left - canvas_px.left) as f32 / dpi,
@@ -218,6 +316,7 @@ impl NanoIslandController {
         widget_id: &str,
         detached_rect_px: RectPx,
         was_bridging: bool,
+        was_canvas_expanded: bool,
         runtime: &ShellRuntime,
     ) {
         self.detached_pool
@@ -226,12 +325,15 @@ impl NanoIslandController {
             .set_window_hidden_for_bridge(widget_id, false);
         if was_bridging {
             if let Some(h_app) = &self.island_handle {
-                h_app.update(|st, _| {
+                h_app.update(|st, tx| {
                     st.cancel_bridge_visual();
+                    tx.wake_after(std::time::Duration::ZERO);
                 });
             }
             self.phase = IslandPhase::Compact;
-            self.reposition_main_window(runtime, true);
+            if was_canvas_expanded {
+                self.reposition_main_window(runtime, true);
+            }
         }
     }
 
@@ -256,7 +358,9 @@ impl NanoIslandController {
             .unwrap_or(fixed_rect_px);
         let mon = self.active_monitor_bounds_px;
         let dpi = self.active_dpi_scale.max(0.5);
-        let (det_w_px, det_h_px) = self.detached_size_px();
+        // Detached full cards are locked to scale 1.0 (460×268 DIP) for zero size mismatch
+        // between the bridged canvas preview and the standalone detached HWND.
+        let (det_w_px, det_h_px) = full_card_detached_size_px(dpi);
         let gap_px = (ANIMATED_DETACH_GAP_DIP * dpi).round() as i32;
         let cx = main_capsule_px.left + (main_capsule_px.width() - det_w_px) / 2;
         let cy = main_capsule_px.top + (main_capsule_px.height() - det_h_px) / 2;
@@ -276,12 +380,24 @@ impl NanoIslandController {
         let can_animate = self.prefs.enable_liquid_bridge
             && !self.reduce_motion
             && self.island_handle.is_some();
-        let canvas_opt = can_animate
-            .then(|| compute_bridge_canvas_rect_px(main_capsule_px, target_rect_px, mon, pad_px))
-            .flatten();
+        let canvas_opt = if can_animate {
+            if rect_encloses_with_pad(fixed_rect_px, main_capsule_px, mon, pad_px)
+                && rect_encloses_with_pad(fixed_rect_px, target_rect_px, mon, pad_px)
+            {
+                // Reuse the existing generous fixed canvas directly — ZERO `SetWindowPos` / SwapChain rebuild.
+                Some((fixed_rect_px, false))
+            } else {
+                compute_bridge_canvas_rect_px(main_capsule_px, target_rect_px, mon, pad_px)
+                    .map(|r| (r, r != fixed_rect_px))
+            }
+        } else {
+            None
+        };
 
-        if let Some(canvas_px) = canvas_opt {
-            self.apply_main_bounds_px(canvas_px, true);
+        if let Some((canvas_px, expanded)) = canvas_opt {
+            if expanded {
+                self.apply_main_bounds_px(canvas_px, true);
+            }
             let local_main_dip = Self::anchored_main_capsule_dip(main_capsule_px, canvas_px, dpi);
             let target_local_xy = [
                 (target_rect_px.left - canvas_px.left) as f32 / dpi,
@@ -300,6 +416,8 @@ impl NanoIslandController {
                 animated_handoff: true,
                 awaiting_detached_ready: false,
                 main_capsule_px,
+                canvas_expanded_for_bridge: expanded,
+                pending_hide_detached: false,
             });
             self.phase = IslandPhase::BridgingMerge;
             let wid = widget_id.to_owned();
@@ -360,13 +478,16 @@ impl NanoIslandController {
         } else {
             self.detached_pool
                 .set_window_hidden_for_bridge(widget_id, false);
+            let was_expanded = session
+                .as_ref()
+                .is_some_and(|s| s.canvas_expanded_for_bridge);
             if let Some(sess) = session {
                 let dpi = self.active_dpi_scale.max(0.5);
                 let (x_dip, y_dip, center_x_dip, center_y_dip) =
                     rect_px_origin_and_center_dip(sess.last_detached_rect_px, dpi);
                 let monitor_id =
                     resolve_monitor_id_for_point_dip(runtime, center_x_dip, center_y_dip);
-                let scale_pct = self.effective_scale_percent();
+                let scale_pct = 100_u32;
                 let wid = widget_id.to_owned();
 
                 // Sync in-memory `self.prefs.detached_plugins` AND `entry.slot`.
@@ -379,6 +500,7 @@ impl NanoIslandController {
                     existing.x_dip = x_dip;
                     existing.y_dip = y_dip;
                     existing.monitor_id = monitor_id.clone();
+                    existing.scale_percent = scale_pct;
                 } else {
                     self.prefs.detached_plugins.push(DetachedIslandSlot {
                         widget_id: wid.clone(),
@@ -401,6 +523,7 @@ impl NanoIslandController {
                         existing.x_dip = x_dip;
                         existing.y_dip = y_dip;
                         existing.monitor_id = monitor_id.clone();
+                        existing.scale_percent = scale_pct;
                     } else {
                         slots.push(DetachedIslandSlot {
                             widget_id: wid,
@@ -414,19 +537,25 @@ impl NanoIslandController {
                 });
             }
             if let Some(h) = &self.island_handle {
-                h.update(|st, _| {
+                h.update(|st, tx| {
                     st.cancel_bridge_visual();
+                    tx.wake_after(std::time::Duration::ZERO);
                 });
             }
-            self.reposition_main_window(runtime, true);
+            if was_expanded {
+                self.reposition_main_window(runtime, true);
+            }
         }
         merged
     }
 
     /// Merges `widget_id` back into the main island, closes its detached window, persists settings,
-    /// and contracts the main window back to tight compact bounds.
+    /// and restores the fixed main window canvas only if it had been expanded for bridging.
     pub(crate) fn merge_detached_module_back(&mut self, widget_id: &str, runtime: &ShellRuntime) {
-        self.bridge_session = None;
+        let was_expanded = self
+            .bridge_session
+            .take()
+            .is_some_and(|s| s.canvas_expanded_for_bridge);
         self.detached_pool.close_slot(widget_id, runtime);
         let wid = widget_id.to_owned();
         self.prefs
@@ -458,12 +587,15 @@ impl NanoIslandController {
         });
         self.phase = IslandPhase::Compact;
         if let Some(h) = &self.island_handle {
-            h.update(|st, _| {
+            h.update(|st, tx| {
                 st.cancel_bridge_visual();
+                tx.wake_after(std::time::Duration::ZERO);
             });
         }
         self.sync_widget_trees(runtime);
-        self.reposition_main_window(runtime, true);
+        if was_expanded {
+            self.reposition_main_window(runtime, true);
+        }
         runtime.refresh_settings_window();
     }
 
@@ -486,27 +618,30 @@ impl NanoIslandController {
         let already_live = self
             .detached_pool
             .has_live_entry(widget_id, self.is_headless);
-        let (screen_x_dip, screen_y_dip, hold_for_handoff) = match self.bridge_session.take() {
-            Some(sess) if sess.animated_handoff => {
-                let coords = if let Some(canvas) = sess.canvas_rect_px {
-                    (
-                        canvas.left as f32 / dpi + pos_dip[0],
-                        canvas.top as f32 / dpi + pos_dip[1],
-                    )
-                } else {
-                    (
-                        sess.last_detached_rect_px.left as f32 / dpi,
-                        sess.last_detached_rect_px.top as f32 / dpi,
-                    )
-                };
-                let should_hold = !self.is_headless
-                    && self.prefs.enable_liquid_bridge
-                    && !self.reduce_motion
-                    && !already_live;
-                (coords.0, coords.1, should_hold.then_some(sess))
-            }
-            _ => (pos_dip[0], pos_dip[1], None),
-        };
+        let (screen_x_dip, screen_y_dip, hold_for_handoff, was_expanded) =
+            match self.bridge_session.take() {
+                Some(sess) if sess.animated_handoff => {
+                    let coords = if let Some(canvas) = sess.canvas_rect_px {
+                        (
+                            canvas.left as f32 / dpi + pos_dip[0],
+                            canvas.top as f32 / dpi + pos_dip[1],
+                        )
+                    } else {
+                        (
+                            sess.last_detached_rect_px.left as f32 / dpi,
+                            sess.last_detached_rect_px.top as f32 / dpi,
+                        )
+                    };
+                    let should_hold = !self.is_headless
+                        && self.prefs.enable_liquid_bridge
+                        && !self.reduce_motion
+                        && !already_live;
+                    let exp = sess.canvas_expanded_for_bridge;
+                    (coords.0, coords.1, should_hold.then_some(sess), exp)
+                }
+                Some(sess) => (pos_dip[0], pos_dip[1], None, sess.canvas_expanded_for_bridge),
+                None => (pos_dip[0], pos_dip[1], None, false),
+            };
         let x_dip = screen_x_dip.round() as i32;
         let y_dip = screen_y_dip.round() as i32;
         let monitor_id = resolve_monitor_id_for_point_dip(runtime, x_dip, y_dip);
@@ -515,7 +650,7 @@ impl NanoIslandController {
             monitor_id,
             x_dip,
             y_dip,
-            scale_percent: self.effective_scale_percent(),
+            scale_percent: 100,
             pinned: false,
         };
         if let Some(existing) = self
@@ -565,14 +700,16 @@ impl NanoIslandController {
                     tx.wake_after(std::time::Duration::ZERO);
                 });
             }
-            self.reposition_main_window(runtime, true);
+            if was_expanded {
+                self.reposition_main_window(runtime, true);
+            }
         }
         runtime.refresh_settings_window();
     }
 
     /// Completes a pending animated-detach handoff the exact frame the newly spawned detached
     /// HWND finishes painting its first frame, clearing the held pill and restoring the fixed
-    /// main canvas with zero flicker.
+    /// main canvas (only when expanded) with zero flicker.
     pub(crate) fn on_detached_first_frame_ready(
         &mut self,
         widget_id: &str,
@@ -584,7 +721,10 @@ impl NanoIslandController {
         if !matches_pending {
             return;
         }
-        self.bridge_session = None;
+        let was_expanded = self
+            .bridge_session
+            .take()
+            .is_some_and(|s| s.canvas_expanded_for_bridge);
         self.phase = IslandPhase::Compact;
         if let Some(h) = &self.island_handle {
             let wid = widget_id.to_owned();
@@ -593,7 +733,9 @@ impl NanoIslandController {
                 tx.wake_after(std::time::Duration::ZERO);
             });
         }
-        self.reposition_main_window(runtime, true);
+        if was_expanded {
+            self.reposition_main_window(runtime, true);
+        }
     }
 
     /// Recalls all detached floating islands back into the main island and persists settings.
@@ -819,31 +961,4 @@ impl NanoIslandController {
             runtime.refresh_settings_window();
         }
     }
-}
-
-fn upgrade_top_edge_for_menubar_fusion(
-    edge: IslandDockEdge,
-    align: IslandHorizontalAlign,
-    cursor_px: (i32, i32),
-    mon_bounds: RectPx,
-    menubar_h_px: i32,
-) -> IslandDockEdge {
-    if edge == IslandDockEdge::TopFloating
-        && align == IslandHorizontalAlign::Center
-        && menubar_h_px > 0
-        && cursor_px.1 <= mon_bounds.top + menubar_h_px
-    {
-        IslandDockEdge::TopMenubarFusion
-    } else {
-        edge
-    }
-}
-
-fn resolve_monitor_id_for_point_dip(runtime: &ShellRuntime, x_dip: i32, y_dip: i32) -> String {
-    let areas = topology_work_areas_dip(&runtime.current_monitor_topology());
-    areas
-        .iter()
-        .find(|(_, [l, t, r, b])| x_dip >= *l && x_dip < *r && y_dip >= *t && y_dip < *b)
-        .map(|(id, _)| id.clone())
-        .unwrap_or_else(|| "PRIMARY".to_owned())
 }

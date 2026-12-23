@@ -2,11 +2,13 @@
 //! `VolumeHud`, and `DesktopWidgetsController` (`WidgetRuntimeHandle`) to NanoIsland.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
-use shell_ui::UiLocale;
+use shell_island_core::{ImAppKind, ImUnreadEntry};
 use shell_ui::island::{
     IslandHudKind, IslandMediaActivity, IslandPluginCard, IslandSystemHudActivity,
 };
+use shell_ui::{RgbaImage, UiLocale};
 use shell_widget_ir::{CallbackToken, KeyedWidgetNode, WidgetNode, WidgetSize, WidgetTree};
 #[cfg(test)]
 use shell_win32::NanoIslandPreferences;
@@ -152,8 +154,8 @@ pub(crate) fn plugin_metadata(widget_id: &str, locale: UiLocale) -> (String, Str
             [48, 209, 88],
         ),
         "__ai__" => (
-            loc3(locale, "AI Hub", "AI 中心", "AI 中心"),
-            loc3(locale, "Quotas & coding agents", "配額與智慧體狀態", "配额与智能体状态"),
+            loc3(locale, "AI Quota & Tokens", "AI 額度與 Token", "AI 额度与 Token"),
+            loc3(locale, "Quotas, tokens & agents", "額度、Token 與 Agent", "额度、Token 与 Agent"),
             [175, 82, 222],
         ),
         "__performance__" => (
@@ -162,8 +164,13 @@ pub(crate) fn plugin_metadata(widget_id: &str, locale: UiLocale) -> (String, Str
             [10, 132, 255],
         ),
         "__devices__" => (
-            loc3(locale, "Devices & IM", "外設與訊息", "外设与消息"),
-            loc3(locale, "Peripherals, IM & privacy", "無線電量、訊息與隱私", "无线电量、消息与隐私"),
+            loc3(locale, "Bluetooth & Network", "藍牙與網路", "蓝牙与网络"),
+            loc3(locale, "Wireless battery & proxy", "無線電量與即時網速", "无线电量与实时网速"),
+            [10, 132, 255],
+        ),
+        "__messages__" => (
+            loc3(locale, "Messages & Privacy", "訊息與隱私", "消息与隐私"),
+            loc3(locale, "IM unread & hardware guard", "未讀訊息與隱私守護", "未读消息与隐私守护"),
             [52, 199, 89],
         ),
         other => (
@@ -384,6 +391,159 @@ pub(crate) fn dispatch_island_widget_action(token: CallbackToken, runtime: &Shel
     }
 }
 
+const IM_ICON_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+
+fn has_ascii_token(haystack_lower: &str, token: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+/// Returns `true` when an app ID, title, AUMID, or executable path matches `app` without
+/// cross-matching sibling apps (e.g., `WeCom` vs `WeChat` or `QQMusic` vs `QQ`).
+pub(crate) fn matches_im_app_text(app: ImAppKind, raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    match app {
+        ImAppKind::WeChat => {
+            !lower.contains("wxwork")
+                && !lower.contains("wecom")
+                && !lower.contains("企业微信")
+                && (lower.contains("wechat")
+                    || lower.contains("weixin")
+                    || lower.contains("微信"))
+        }
+        ImAppKind::Qq => {
+            !lower.contains("music")
+                && !lower.contains("音乐")
+                && !lower.contains("browser")
+                && !lower.contains("浏览器")
+                && !lower.contains("game")
+                && !lower.contains("游戏")
+                && (lower.contains("tencent.qq")
+                    || lower.contains("qqnt")
+                    || has_ascii_token(&lower, "qq")
+                    || has_ascii_token(&lower, "tim"))
+        }
+        ImAppKind::Feishu => {
+            lower.contains("feishu") || lower.contains("lark") || lower.contains("飞书")
+        }
+        ImAppKind::DingTalk => lower.contains("dingtalk") || lower.contains("钉钉"),
+        ImAppKind::WeCom => {
+            lower.contains("wxwork") || lower.contains("wecom") || lower.contains("企业微信")
+        }
+    }
+}
+
+/// Non-blocking Win32 + cached Dock/Launcher icon resolver for active IM applications shown in
+/// NanoIsland (`target_hwnd` Win32 extraction -> Dock `icon_store` -> Spotlight launcher cache).
+pub(crate) fn extract_im_app_icon_rgba(
+    app: ImAppKind,
+    target_hwnd: isize,
+    runtime: &ShellRuntime,
+) -> Option<RgbaImage> {
+    if target_hwnd != 0
+        && let Ok(icon) = shell_win32::extract_icon_from_hwnd(target_hwnd)
+        && let Some(img) = RgbaImage::new(icon.width, icon.height, icon.to_straight_rgba())
+    {
+        return Some(img);
+    }
+
+    if let Ok(entries) = runtime.dock_entries.try_read() {
+        for entry in entries.iter() {
+            let exe_str = entry
+                .exe_path
+                .as_deref()
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_default();
+            let launch_str = entry
+                .launch_path
+                .as_deref()
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_default();
+            if (matches_im_app_text(app, &entry.app_id)
+                || matches_im_app_text(app, &entry.title)
+                || matches_im_app_text(app, &exe_str)
+                || matches_im_app_text(app, &launch_str))
+                && let Some(img) = runtime.icon_store.dock_fallback_rgba(&entry.app_id)
+            {
+                return Some(img);
+            }
+        }
+    }
+
+    if let Some(ref idx) = runtime.spotlight_indexer {
+        let catalog = idx.list_launcher_apps_snapshot();
+        for entry in &catalog {
+            let aumid = entry.aumid.as_deref().unwrap_or("");
+            let launch_str = entry
+                .launch_path
+                .as_deref()
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_default();
+            if (matches_im_app_text(app, &entry.id)
+                || matches_im_app_text(app, &entry.title)
+                || matches_im_app_text(app, aumid)
+                || matches_im_app_text(app, &launch_str))
+                && let Some((w, h, px)) = runtime.icon_store.get_cached_launcher_icon(&entry.id)
+                && let Some(img) = RgbaImage::new(w, h, px)
+            {
+                return Some(img);
+            }
+        }
+    }
+
+    None
+}
+
+/// Per-[`ImAppKind`] extraction cache with negative retry cooldown so real Win32 IM app icons are
+/// extracted at most once per app (retrying immediately if a non-zero `target_hwnd` newly appears).
+#[derive(Default)]
+pub(crate) struct ImAppIconCache {
+    resolved: HashMap<ImAppKind, RgbaImage>,
+    last_miss: HashMap<ImAppKind, (isize, Instant)>,
+}
+
+impl ImAppIconCache {
+    pub(crate) fn clear(&mut self) {
+        self.resolved.clear();
+        self.last_miss.clear();
+    }
+
+    pub(crate) fn collect_new_icons_for_unreads(
+        &mut self,
+        unreads: &[ImUnreadEntry],
+        runtime: &ShellRuntime,
+    ) -> Vec<(ImAppKind, RgbaImage)> {
+        if unreads.is_empty() {
+            return Vec::new();
+        }
+        let mut newly_loaded = Vec::new();
+        for entry in unreads {
+            if self.resolved.contains_key(&entry.app) {
+                continue;
+            }
+            if let Some(&(prev_hwnd, last_at)) = self.last_miss.get(&entry.app) {
+                let got_new_hwnd = entry.target_hwnd != 0 && entry.target_hwnd != prev_hwnd;
+                if !got_new_hwnd && last_at.elapsed() < IM_ICON_RETRY_COOLDOWN {
+                    continue;
+                }
+            }
+            if let Some(img) = extract_im_app_icon_rgba(entry.app, entry.target_hwnd, runtime) {
+                self.last_miss.remove(&entry.app);
+                self.resolved.insert(entry.app, img.clone());
+                newly_loaded.push((entry.app, img));
+            } else {
+                self.last_miss
+                    .insert(entry.app, (entry.target_hwnd, Instant::now()));
+            }
+        }
+        newly_loaded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +621,27 @@ mod tests {
         let mut loading_tree = tree;
         loading_tree.skeleton_loading = true;
         assert_eq!(summarize_weather_tree(&loading_tree), None);
+    }
+
+    #[test]
+    fn matches_im_app_text_separates_wechat_wecom_and_excludes_qq_siblings() {
+        assert!(matches_im_app_text(ImAppKind::WeChat, r"C:\Apps\WeChat\WeChat.exe"));
+        assert!(matches_im_app_text(ImAppKind::WeChat, "微信"));
+        assert!(!matches_im_app_text(ImAppKind::WeChat, "企业微信"));
+        assert!(!matches_im_app_text(ImAppKind::WeChat, "WXWork.exe"));
+
+        assert!(matches_im_app_text(ImAppKind::WeCom, "企业微信"));
+        assert!(matches_im_app_text(ImAppKind::WeCom, "WXWork.exe"));
+
+        assert!(matches_im_app_text(ImAppKind::Qq, r"C:\Tencent\QQ\QQ.exe"));
+        assert!(matches_im_app_text(ImAppKind::Qq, "TIM.exe"));
+        assert!(!matches_im_app_text(ImAppKind::Qq, "QQ音乐"));
+        assert!(!matches_im_app_text(ImAppKind::Qq, "QQBrowser.exe"));
+        assert!(!matches_im_app_text(ImAppKind::Qq, "DateTime"));
+
+        assert!(matches_im_app_text(ImAppKind::Feishu, "Lark.exe"));
+        assert!(matches_im_app_text(ImAppKind::Feishu, "飞书"));
+        assert!(matches_im_app_text(ImAppKind::DingTalk, "DingTalk.exe"));
+        assert!(matches_im_app_text(ImAppKind::DingTalk, "钉钉"));
     }
 }

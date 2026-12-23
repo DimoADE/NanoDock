@@ -15,7 +15,7 @@ pub mod sense;
 pub mod shelf;
 
 pub use ai::{
-    AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind,
+    AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaBar,
     AiQuotaEntry, AiRelayScriptConfig,
 };
 pub use bus::{

@@ -3,11 +3,9 @@
 //! Pure declarative Rune UI aligned with `shell-island-core::shelf` snapshots and actions,
 //! styled with a content-first frameless layout where the island shell is the sole outer frame.
 
-use std::time::Duration;
-
 use macos_kit::MacTextStyleExt;
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, TextStyle, TxHandler, col, el, icon, row, spacer, text};
 use shell_island_core::{
     ClipboardItem, ClipboardKind, IslandAction, ShelfAction, ShelfClipSnapshot, ShelfFileEntry,
     ShelfSubTab,
@@ -17,6 +15,8 @@ use crate::colors::IslandPalette;
 use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
+
+use super::press_hub_action;
 
 const SHELF_SLOTS_PER_ROW: usize = 4;
 const MAX_VISIBLE_SHELF_SLOTS: usize = 12;
@@ -38,9 +38,8 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn dispatch_shelf(state: &mut NanoIslandState, tx: &mut Tx, action: ShelfAction) {
-    state.dispatch_hub_action(IslandAction::Shelf(action));
-    tx.wake_after(Duration::ZERO);
+fn press_shelf(action: ShelfAction) -> TxHandler {
+    press_hub_action(IslandAction::Shelf(action))
 }
 
 fn render_subtab(
@@ -65,9 +64,7 @@ fn render_subtab(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_shelf(state, tx, ShelfAction::SwitchTab(tab));
-        })
+        .on_press(press_shelf(ShelfAction::SwitchTab(tab)))
         .child(
             row()
                 .gap(4.5)
@@ -107,9 +104,7 @@ fn render_ghost_action(
         .hover(palette.pill_button_bg)
         .center_y()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_shelf(state, tx, action.clone());
-        })
+        .on_press(press_shelf(action))
         .child(icon(glyph, icon_sz).color(tint))
         .child(
             text(label)
@@ -135,9 +130,7 @@ fn render_icon_btn(
         .hover(hover_bg)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_shelf(state, tx, action.clone());
-        })
+        .on_press(press_shelf(action))
         .child(icon(glyph, 10.5).color(icon_fg))
 }
 
@@ -339,9 +332,7 @@ fn render_shelf_file_item(
         .radius(6.0)
         .hover(palette.pill_button_bg)
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_shelf(state, tx, ShelfAction::OpenFile(open_id.clone()));
-        })
+        .on_press(press_shelf(ShelfAction::OpenFile(open_id)))
         .child(
             text(entry.display_name.clone())
                 .font(TextStyle::new(11.0, 620.0))
@@ -577,9 +568,7 @@ fn render_clipboard_row(
         .hover(palette.card_subtle_bg)
         .center_y()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            dispatch_shelf(state, tx, ShelfAction::CopyClipItem(copy_id.clone()));
-        })
+        .on_press(press_shelf(ShelfAction::CopyClipItem(copy_id)))
         .child(icon(lead_glyph, 12.0).color(lead_fg))
         .child(
             text(preview_text)

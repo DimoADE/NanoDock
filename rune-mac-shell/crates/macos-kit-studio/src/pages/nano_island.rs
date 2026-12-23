@@ -19,7 +19,8 @@ use rune::{Color, El, Pixels, Spring, Transition, col, el, row, text};
 use shell_ui::island::{
     DetachedIslandState, ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_DETACHED_H_DIP,
     ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
-    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_SHELF_CLIP,
     IslandDockMode, IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandPluginCard,
     IslandStyleMode, NanoIslandConfig, NanoIslandState, NanoIslandV2Config, detached_island_view,
     nano_island_view,
@@ -33,7 +34,7 @@ use crate::state::{StudioPageId, StudioState};
 const MAIN_STAGE_SIZE: (f32, f32) = (468.0, 260.0);
 const MATRIX_STAGE_SIZE: (f32, f32) = (456.0, 248.0);
 
-const V2_MODULE_PAGES: [&str; 7] = [
+const V2_MODULE_PAGES: [&str; 8] = [
     ISLAND_PAGE_MEDIA,
     ISLAND_PAGE_DAILY,
     ISLAND_PAGE_SHELF_CLIP,
@@ -41,6 +42,7 @@ const V2_MODULE_PAGES: [&str; 7] = [
     ISLAND_PAGE_AI,
     ISLAND_PAGE_PERFORMANCE,
     ISLAND_PAGE_DEVICES,
+    ISLAND_PAGE_MESSAGES,
 ];
 
 static STUDIO_SKIN_MODE: AtomicUsize = AtomicUsize::new(0);
@@ -305,9 +307,10 @@ fn build_control_bar(
         theme.tr("Daily", "日程"),
         theme.tr("Shelf", "置物"),
         theme.tr("Mail", "邮箱"),
-        theme.tr("AI Hub", "AI"),
+        theme.tr("AI", "AI 额度"),
         theme.tr("Perf", "性能"),
-        theme.tr("Devices", "外设"),
+        theme.tr("BT/Net", "蓝牙网络"),
+        theme.tr("IM", "消息隐私"),
     ];
     let smooth_k = smooth_k_for_gap_dip(state.island_bridge_gap_dip, effective_rm);
     let bridge_status = if state.island_bridge_gap_dip <= ISLAND_BRIDGE_ACTIVATE_GAP_DIP {
@@ -332,7 +335,7 @@ fn build_control_bar(
 
     let v2_pages_row = row().key("island-controls-v2-pages-row").w_full().gaps(12.0, 8.0).flex_wrap().center_y()
         .child(text(theme.tr("v2 Module Page", "v2 模块页面")).font(MacTypography::single_line(MacTextRole::Subheadline, true)).color(palette.label_secondary))
-        .child(MacSegmentedControl::new(&v2_page_labels, Some(v2_page_idx.min(6)))
+        .child(MacSegmentedControl::new(&v2_page_labels, Some(v2_page_idx.min(V2_MODULE_PAGES.len() - 1)))
             .key("island-v2-page-seg").size(ControlSize::Small)
             .on_select(select_v2_page_idx).build(theme));
 
@@ -356,8 +359,8 @@ fn build_control_bar(
     stage_card(
         theme.tr("1 · Interactive Specimen Controls", "1 · 灵动岛实时交互控制栏"),
         Some(theme.tr(
-            "Switch capsule phase, compare all 5 skins (including Warm Cream & Floating Cloud), preview all 7 v2 modular pages, and sweep the Liquid Bridge gap.",
-            "实时切换形态、5 款视觉皮肤（含奶油暖白与悬浮云）以及 7 大 v2 模块化页面，并拖动 0..96 DIP 间距观察液态融合桥。",
+            "Switch capsule phase, compare all 5 skins (including Warm Cream & Floating Cloud), preview all 8 v2 modular pages, and sweep the Liquid Bridge gap.",
+            "实时切换形态、5 款视觉皮肤（含奶油暖白与悬浮云）以及 8 大 v2 模块化页面，并拖动 0..96 DIP 间距观察液态融合桥。",
         )),
         theme,
         col().w_full().gap(12.0).child(controls_top).child(v2_pages_row).child(gap_row),
@@ -417,8 +420,8 @@ fn build_live_stage_card(
     stage_card(
         theme.tr("2 · Live Interactive Stage & Detached Floating Cards", "2 · 实时交互主舞台与分离浮岛预览"),
         Some(theme.tr(
-            "Left: live nano_island_view with 7 v2 modular pages, resident bar & lyrics. Right: detached_island_view cards.",
-            "左侧：搭载 7 大 v2 模块化页面、常驻状态栏与同步歌词的实时 nano_island_view；右侧：分离浮岛预览。",
+            "Left: live nano_island_view with 8 v2 modular pages, resident bar & lyrics. Right: detached_island_view cards.",
+            "左侧：搭载 8 大 v2 模块化页面、常驻状态栏与同步歌词的实时 nano_island_view；右侧：分离浮岛预览。",
         )),
         theme,
         row().key("island-live-stage-row").w_full().gaps(16.0, 14.0).flex_wrap().items_start()

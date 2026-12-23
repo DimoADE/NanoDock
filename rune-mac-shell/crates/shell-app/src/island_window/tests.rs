@@ -12,8 +12,8 @@ use shell_island_core::{
 };
 use shell_ui::UiLocale;
 use shell_ui::island::{
-    ISLAND_DETACHED_SHADOW_PAD_DIP, ISLAND_MAIN_CANVAS_PAD_DIP, IslandPhase, IslandStyleMode,
-    NanoIslandState, nano_island_view,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_SHADOW_PAD_DIP, ISLAND_DETACHED_W_DIP,
+    ISLAND_MAIN_CANVAS_PAD_DIP, IslandPhase, IslandStyleMode, NanoIslandState, nano_island_view,
 };
 use shell_win32::{
     DetachedIslandSlot, DisplayDescriptor, MonitorMetrics, MonitorTopology, NanoIslandPreferences,
@@ -32,7 +32,11 @@ use super::data_bridge::{
     format_volume_hud_payload, media_snapshot_to_island_activity,
     should_suppress_legacy_volume_hud,
 };
-use super::detached_pool::{card_rect_to_window_rect_px, clamp_detached_slots_for_topology};
+use super::detached_full_card::build_initial_detached_state;
+use super::detached_pool::{
+    DetachedPoolContext, card_rect_to_window_rect_px, clamp_detached_slots_for_topology,
+    full_card_detached_size_px, slot_rect_px,
+};
 use super::ecosystem_bridge::is_protected_dev_port_pid;
 use super::live_activity::LiveActivityBus;
 use super::module_hub::IslandModuleHub;
@@ -148,7 +152,7 @@ fn bridge_hysteresis_vram_contraction_and_cross_monitor_safety() {
         .main_capsule_screen_rect_px(IslandPhase::Compact)
         .expect("compact capsule screen rect");
     let center_x = (main_capsule.left + main_capsule.right) / 2;
-    let det_size = (180, 72);
+    let det_size = (ISLAND_DETACHED_W_DIP as i32, ISLAND_DETACHED_H_DIP as i32);
     let half_h = det_size.1 / 2;
 
     // 1. Far away (120 DIP below actual compact capsule): bridge stays inactive, fixed canvas kept.
@@ -259,13 +263,13 @@ fn detached_slots_clamp_cleanly_when_secondary_monitor_disconnects() {
     assert!(clamp_detached_slots_for_topology(&mut prefs, &primary_only));
     let slot = &prefs.detached_plugins[0];
     assert_eq!(slot.monitor_id, "PRIMARY");
-    assert!(slot.x_dip >= 0 && slot.x_dip < 1920);
-    assert!(slot.y_dip >= 0 && slot.y_dip < 1080);
+    assert!(slot.x_dip >= 0 && slot.x_dip + ISLAND_DETACHED_W_DIP as i32 <= 1920);
+    assert!(slot.y_dip >= 0 && slot.y_dip + ISLAND_DETACHED_H_DIP as i32 <= 1080);
 }
 
 #[test]
 fn all_thirty_headless_island_scenes_build_and_resolve_sizes() {
-    assert_eq!(ISLAND_SCENES.len(), 36);
+    assert_eq!(ISLAND_SCENES.len(), 40);
     for &(name, apply) in ISLAND_SCENES {
         let mut st = NanoIslandState::default();
         apply(&mut st);
@@ -430,6 +434,7 @@ fn module_hub_lazy_lifecycle_ics_bridge_and_protected_pid_guard() {
         enable_ai: false,
         enable_performance: false,
         enable_devices: false,
+        enable_messages: false,
         ..NanoIslandPreferences::default()
     };
     hub.sync_preferences(&prefs);
@@ -707,10 +712,11 @@ fn abort_active_bridge_and_drag_clears_sessions_and_restores_compact_phase() {
         .expect("compact capsule screen rect");
     let cx = (main_cap.left + main_cap.right) / 2;
 
+    let det_size = (ISLAND_DETACHED_W_DIP as i32, ISLAND_DETACHED_H_DIP as i32);
     let outcome = ctrl.begin_or_update_detached_drag(
         "focus_pomodoro",
-        (cx, main_cap.bottom + 30 + 36),
-        (180, 72),
+        (cx, main_cap.bottom + 30 + det_size.1 / 2),
+        det_size,
         &rt,
     );
     assert!(outcome.bridging);
@@ -771,16 +777,20 @@ fn alert_rect_dip_is_included_in_hit_rects_and_backdrop_regions() {
         capsule_radius_dip: 20.0,
         detached_rect_dip: None,
         alert_rect_dip: Some(alert),
+        im_wing_rect_dip: Some([346.0, 16.0, 52.0, 34.0]),
         animating_bounds: false,
     };
     let (hits, regions) = build_frame_hit_and_backdrop_regions(&snap, None);
-    assert_eq!(hits.len(), 2);
+    assert_eq!(hits.len(), 3);
     assert_eq!(hits[1], alert);
-    assert_eq!(regions.len(), 2);
+    assert_eq!(hits[2], [346.0, 16.0, 52.0, 34.0]);
+    assert_eq!(regions.len(), 3);
     assert_eq!(regions[1].x, alert[0]);
     assert_eq!(regions[1].y, alert[1]);
     assert_eq!(regions[1].width, alert[2]);
     assert_eq!(regions[1].height, alert[3]);
+    assert_eq!(regions[2].x, 346.0);
+    assert_eq!(regions[2].width, 52.0);
 }
 
 #[test]
@@ -864,9 +874,16 @@ fn asymmetric_menubar_gap_never_shifts_physical_monitor_center() {
 
 #[test]
 fn card_rect_to_window_rect_px_adds_24_dip_shadow_margin() {
-    let card = RectPx::new(400, 200, 596, 282);
+    let card = RectPx::new(
+        400,
+        200,
+        400 + ISLAND_DETACHED_W_DIP as i32,
+        200 + ISLAND_DETACHED_H_DIP as i32,
+    );
     let pad_1x = ISLAND_DETACHED_SHADOW_PAD_DIP.round() as i32;
     assert_eq!(pad_1x, 24);
+    assert_eq!(card.width(), 460);
+    assert_eq!(card.height(), 268);
 
     let win_1x = card_rect_to_window_rect_px(card, 1.0);
     assert_eq!(
@@ -878,8 +895,8 @@ fn card_rect_to_window_rect_px_adds_24_dip_shadow_margin() {
             card.bottom + 24,
         )
     );
-    assert_eq!(win_1x.width(), card.width() + 48);
-    assert_eq!(win_1x.height(), card.height() + 48);
+    assert_eq!(win_1x.width(), 508);
+    assert_eq!(win_1x.height(), 316);
 
     let win_15x = card_rect_to_window_rect_px(card, 1.5);
     assert_eq!(
@@ -927,11 +944,13 @@ fn on_detached_first_frame_ready_clears_awaiting_handoff_cleanly() {
     ctrl.bridge_session = Some(BridgeSession {
         widget_id: "focus_pomodoro".to_owned(),
         bridging: false,
-        last_detached_rect_px: RectPx::new(862, 146, 1058, 228),
-        canvas_rect_px: Some(RectPx::new(804, 0, 1116, 264)),
+        last_detached_rect_px: RectPx::new(730, 142, 1190, 410),
+        canvas_rect_px: Some(RectPx::new(694, 0, 1226, 446)),
         animated_handoff: true,
         awaiting_detached_ready: true,
         main_capsule_px: RectPx::new(840, 4, 1080, 38),
+        canvas_expanded_for_bridge: true,
+        pending_hide_detached: false,
     });
 
     // Unrelated widget ID must not clear the pending handoff session.
@@ -981,10 +1000,11 @@ fn detached_drag_measures_gap_from_main_capsule_and_updates_slot() {
         "fixed transparent canvas ({fixed_rect:?}) must extend well below compact capsule ({main_cap:?})"
     );
 
-    // Position detached card 110 DIP below the visible compact capsule (still vertically overlapping
-    // the transparent fixed canvas): gap must be measured from `main_cap`, NOT `fixed_rect`.
-    let det_w = 196;
-    let det_h = 82;
+    // Position detached full card (460×268) 110 DIP below the visible compact capsule (still
+    // vertically overlapping the transparent fixed canvas): gap must be measured from `main_cap`,
+    // NOT `fixed_rect`.
+    let det_w = ISLAND_DETACHED_W_DIP as i32;
+    let det_h = ISLAND_DETACHED_H_DIP as i32;
     let cx = (main_cap.left + main_cap.right) / 2;
     let target_top = main_cap.bottom + 110;
     let cy = target_top + det_h / 2;
@@ -1009,4 +1029,291 @@ fn detached_drag_measures_gap_from_main_capsule_and_updates_slot() {
         .expect("detached slot persisted");
     assert_eq!(updated.x_dip, cx - det_w / 2);
     assert_eq!(updated.y_dip, target_top);
+    assert_eq!(updated.scale_percent, 100);
+}
+
+#[test]
+fn top_edge_exclusion_isolates_island_wake_zone_and_bridge_canvas_stays_frozen() {
+    let rt = build_test_runtime();
+    let mut ctrl = NanoIslandController::new(true);
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        dock_mode: 0, // TopMenubarFusion
+        enable_liquid_bridge: true,
+        ..Default::default()
+    });
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+    ctrl.reposition_main_window(&rt, true);
+
+    let main_cap = ctrl
+        .main_capsule_screen_rect_px(IslandPhase::Compact)
+        .expect("compact capsule rect");
+    let excl = *ctrl
+        .top_edge_exclusion_handle()
+        .read()
+        .unwrap();
+    let (_hmon, ex_l, ex_r) = excl.expect("top-docked visible island must reserve top-edge exclusion");
+    assert!(
+        ex_l <= main_cap.left && ex_r >= main_cap.right,
+        "exclusion [{ex_l}, {ex_r}) must cover main capsule [{}, {})",
+        main_cap.left,
+        main_cap.right
+    );
+
+    // Full-card (460×268) bridge drag computes a static bridge envelope once and keeps it
+    // completely frozen across consecutive mouse moves (zero per-frame SwapChain rebuild).
+    let det_size = (ISLAND_DETACHED_W_DIP as i32, ISLAND_DETACHED_H_DIP as i32);
+    let cx = (main_cap.left + main_cap.right) / 2;
+    let first = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (cx, main_cap.bottom + 32 + det_size.1 / 2),
+        det_size,
+        &rt,
+    );
+    assert!(first.bridging);
+    assert!(
+        first.canvas_rect_px.left >= 0
+            && first.canvas_rect_px.top >= 0
+            && first.canvas_rect_px.right <= 1920
+            && first.canvas_rect_px.bottom <= 1080,
+        "bridge envelope must stay clamped inside monitor bounds: {:?}",
+        first.canvas_rect_px
+    );
+    assert!(
+        first.canvas_rect_px.width() >= det_size.0 + 72
+            && first.canvas_rect_px.height() >= main_cap.height() + det_size.1 + 32,
+        "bridge envelope must enclose full 460×268 detached card + main capsule + shadow pad: {:?}",
+        first.canvas_rect_px
+    );
+
+    // Consecutive mouse moves keep exact same canvas_rect_px (zero per-frame SwapChain rebuild).
+    let second = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (cx + 12, main_cap.bottom + 46 + det_size.1 / 2),
+        det_size,
+        &rt,
+    );
+    assert!(second.bridging);
+    assert_eq!(second.canvas_rect_px, first.canvas_rect_px);
+
+    // Switching to LeftVertical clears top-edge exclusion so MenuBar regains full top edge.
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        dock_mode: 2, // LeftVertical
+        ..Default::default()
+    });
+    ctrl.reposition_main_window(&rt, true);
+    assert!(
+        ctrl.top_edge_exclusion_handle().read().unwrap().is_none(),
+        "non-top dock mode must not exclude top MenuBar wake edge"
+    );
+}
+
+#[test]
+fn full_card_detached_slot_clamping_and_rect_px_lock_scale_to_one() {
+    assert_eq!(ISLAND_DETACHED_W_DIP, 460.0);
+    assert_eq!(ISLAND_DETACHED_H_DIP, 268.0);
+    assert_eq!(ISLAND_DETACHED_SHADOW_PAD_DIP, 24.0);
+    assert_eq!(full_card_detached_size_px(1.0), (460, 268));
+    assert_eq!(full_card_detached_size_px(1.5), (690, 402));
+
+    // Legacy non-100% scale_percent values must be ignored; detached cards always lock to 1.0x.
+    let slot_legacy = DetachedIslandSlot {
+        widget_id: "__mail__".to_owned(),
+        monitor_id: "PRIMARY".to_owned(),
+        x_dip: 300,
+        y_dip: 200,
+        scale_percent: 140,
+        pinned: true,
+    };
+    let card_1x = slot_rect_px(&slot_legacy, 1.0);
+    assert_eq!(card_1x, RectPx::new(300, 200, 760, 468));
+    let win_1x = card_rect_to_window_rect_px(card_1x, 1.0);
+    assert_eq!(win_1x, RectPx::new(276, 176, 784, 492));
+    assert_eq!(win_1x.width(), 508);
+    assert_eq!(win_1x.height(), 316);
+
+    let card_15x = slot_rect_px(&slot_legacy, 1.5);
+    assert_eq!(card_15x.width(), 690);
+    assert_eq!(card_15x.height(), 402);
+
+    // Clamping locks to 460×268 even when prefs.scale_percent is 140.
+    let mut prefs = NanoIslandPreferences {
+        scale_percent: 140,
+        detached_plugins: vec![DetachedIslandSlot {
+            widget_id: "__daily__".to_owned(),
+            monitor_id: "PRIMARY".to_owned(),
+            x_dip: 1850,
+            y_dip: 1020,
+            scale_percent: 140,
+            pinned: false,
+        }],
+        ..Default::default()
+    };
+    let topo = MonitorTopology::from_descriptors(vec![DisplayDescriptor {
+        hmonitor: 1,
+        is_primary: true,
+        metrics: MonitorMetrics::from_raw(0, 0, 1920, 1080, 96),
+    }]);
+    assert!(clamp_detached_slots_for_topology(&mut prefs, &topo));
+    let clamped = &prefs.detached_plugins[0];
+    assert!(clamped.x_dip >= 0 && clamped.x_dip <= 1920 - 460);
+    assert!(clamped.y_dip >= 0 && clamped.y_dip <= 1080 - 268);
+}
+
+#[test]
+fn full_card_liquid_bridge_animated_detach_and_merge_proximity() {
+    let rt = build_test_runtime();
+    let ctrl_arc = std::sync::Arc::new(std::sync::Mutex::new(NanoIslandController::new(true)));
+    let weak = std::sync::Arc::downgrade(&ctrl_arc);
+    let app = rune::App::new(rune::AppSpec::new(
+        "test-full-card-bridge",
+        (644.0, 340.0),
+        NanoIslandState::default,
+        |_, _| rune::el(),
+    ));
+    let mut ctrl = ctrl_arc.lock().expect("test controller lock");
+    ctrl.bind_handle(app.handle());
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        enable_liquid_bridge: true,
+        scale_percent: 130,
+        ..Default::default()
+    });
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+    ctrl.reposition_main_window(&rt, true);
+
+    // 1. Animated detach from main island stretches a full 460×268 card (ignoring scale_percent=130).
+    ctrl.request_animated_detach_from_main("__mail__", &rt, &weak);
+    let sess = ctrl
+        .bridge_session()
+        .expect("animated detach bridge session active");
+    assert!(sess.animated_handoff);
+    assert_eq!(sess.last_detached_rect_px.width(), 460);
+    assert_eq!(sess.last_detached_rect_px.height(), 268);
+    let detach_canvas = sess.canvas_rect_px.expect("bridge canvas rect");
+    assert!(
+        detach_canvas.left >= 0
+            && detach_canvas.top >= 0
+            && detach_canvas.right <= 1920
+            && detach_canvas.bottom <= 1080
+    );
+    assert!(
+        detach_canvas.left <= sess.last_detached_rect_px.left
+            && detach_canvas.right >= sess.last_detached_rect_px.right
+            && detach_canvas.top <= sess.last_detached_rect_px.top
+            && detach_canvas.bottom >= sess.last_detached_rect_px.bottom
+    );
+
+    // 2. Completing detach persists scale_percent == 100 and opens the full-card detached slot.
+    ctrl.detach_module_from_main("__mail__", [120.0, 140.0], &rt, &weak);
+    let slot = ctrl
+        .prefs
+        .detached_plugins
+        .iter()
+        .find(|s| s.widget_id == "__mail__")
+        .expect("detached mail slot persisted");
+    assert_eq!(slot.scale_percent, 100);
+    assert_eq!(ctrl.detached_pool_len(), 1);
+
+    // 3. Dragging the 460×268 detached card back within 64 DIP activates Liquid Bridge and merges on release.
+    let main_cap = ctrl
+        .main_capsule_screen_rect_px(IslandPhase::Compact)
+        .expect("compact capsule rect");
+    let cx = (main_cap.left + main_cap.right) / 2;
+    let merge_approach = ctrl.begin_or_update_detached_drag(
+        "__mail__",
+        (cx, main_cap.bottom + 40 + 134),
+        (460, 268),
+        &rt,
+    );
+    assert!(merge_approach.bridging);
+    assert!(merge_approach.gap_dip <= 64.0);
+    assert!(ctrl.finish_detached_drag("__mail__", &rt));
+    assert!(
+        ctrl.bridge_session()
+            .is_some_and(|s| s.animated_handoff && s.widget_id == "__mail__")
+    );
+    ctrl.merge_detached_module_back("__mail__", &rt);
+    assert!(ctrl.bridge_session().is_none());
+    assert_eq!(ctrl.detached_pool_len(), 0);
+    assert!(ctrl.prefs.detached_plugins.is_empty());
+}
+
+#[test]
+fn detached_full_card_initial_state_hydrates_hub_and_interactive_callbacks() {
+    let rt = build_test_runtime();
+    let ctrl_arc = std::sync::Arc::new(std::sync::Mutex::new(NanoIslandController::new(true)));
+    let weak = std::sync::Arc::downgrade(&ctrl_arc);
+
+    let (initial_state, hub) = {
+        let mut ctrl = ctrl_arc.lock().expect("test controller lock");
+        let prefs = NanoIslandPreferences {
+            enabled: true,
+            enable_shelf_clip: true,
+            enable_daily: true,
+            show_media_lyrics: true,
+            show_network_speed: true,
+            enabled_catalog_cards: vec!["sched.todos".to_owned(), "basic.music".to_owned()],
+            ..Default::default()
+        };
+        ctrl.set_test_prefs(prefs.clone());
+        let hub = ctrl.module_hub();
+        hub.sync_preferences(&prefs);
+        let _ = hub.add_dropped_files(vec!["C:\\Temp\\full_card.txt".to_owned()]);
+        let hub_snap = hub.snapshot();
+        let live_hwnds = ctrl.live_hwnds_handle();
+        let ctx = DetachedPoolContext {
+            appearance: ctrl.current_appearance(),
+            is_headless: true,
+            runtime: &rt,
+            controller_weak: &weak,
+            module_hub: hub.as_ref(),
+            last_media: None,
+            last_network: None,
+            live_hwnds: &live_hwnds,
+        };
+        let slot = DetachedIslandSlot {
+            widget_id: "__daily__".to_owned(),
+            monitor_id: "PRIMARY".to_owned(),
+            x_dip: 320,
+            y_dip: 240,
+            scale_percent: 130,
+            pinned: true,
+        };
+        let state = build_initial_detached_state(&slot, &ctx, &hub_snap, &prefs);
+        (state, hub)
+    };
+
+    assert_eq!(initial_state.size_dip(), (460.0, 268.0));
+    assert_eq!(initial_state.window_size_dip(), (508.0, 316.0));
+    assert_eq!(initial_state.scale_percent, 100);
+    assert_eq!(initial_state.hub.shelf.files.len(), 1);
+    assert_eq!(
+        initial_state.enabled_catalog_cards,
+        vec!["sched.todos".to_owned(), "basic.music".to_owned()]
+    );
+    assert!(initial_state.show_media_lyrics);
+    assert!(initial_state.show_network_speed);
+
+    // Verify all 9 interactive callbacks are wired.
+    assert!(initial_state.callbacks.on_merge_back.is_some());
+    assert!(initial_state.callbacks.on_toggle_pin.is_some());
+    assert!(initial_state.callbacks.on_drag_delta.is_some());
+    assert!(initial_state.callbacks.on_drag_phase.is_some());
+    assert!(initial_state.callbacks.on_widget_action.is_some());
+    assert!(initial_state.callbacks.on_hub_action.is_some());
+    assert!(initial_state.callbacks.on_media_prev.is_some());
+    assert!(initial_state.callbacks.on_media_play_pause.is_some());
+    assert!(initial_state.callbacks.on_media_next.is_some());
+
+    // Dispatch a live hub action through the detached callback and verify IslandModuleHub updates.
+    let on_hub = initial_state
+        .callbacks
+        .on_hub_action
+        .as_ref()
+        .expect("on_hub_action wired");
+    on_hub(IslandAction::Daily(DailyAction::LogWater(300)));
+    assert_eq!(hub.snapshot().daily.health.water_drank_ml, 300);
+    hub.shutdown();
 }

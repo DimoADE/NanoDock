@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use shell_island_core::{AiProviderKind, AiQuotaBar};
 
 use crate::adapter::{AiAccountConfig, format_reset_countdown, parse_reset_value};
 use crate::providers::local_clients::ParsedLocalQuota;
@@ -73,11 +74,15 @@ pub fn find_agy_executable() -> Option<PathBuf> {
     None
 }
 
-/// Determines the group selector (`"group:3p"` vs `"group:gemini"`) for an Antigravity account.
+/// Determines the group selector (`"group:all"`, `"group:3p"`, or `"group:gemini"`) for an
+/// Antigravity account. Unified accounts return `"group:all"` to render all 4 quota bars together.
 pub fn agy_group_selector_for_account(account: &AiAccountConfig) -> &'static str {
     let id_lower = account.account_id.trim().to_ascii_lowercase();
     if id_lower.ends_with(":3p") {
         return "group:3p";
+    }
+    if id_lower.ends_with(":gemini") {
+        return "group:gemini";
     }
     if let Some(custom) = account.custom_endpoint.as_deref() {
         let lower = custom.trim().to_ascii_lowercase();
@@ -88,8 +93,58 @@ pub fn agy_group_selector_for_account(account: &AiAccountConfig) -> &'static str
         {
             return "group:3p";
         }
+        if lower == "group:gemini" || lower == "gemini" {
+            return "group:gemini";
+        }
     }
-    "group:gemini"
+    "group:all"
+}
+
+fn wants_unified_all_groups(group_selector: Option<&str>) -> bool {
+    match group_selector.map(|s| s.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(ref s) if s.is_empty() || s == "group:all" || s == "all" => true,
+        _ => false,
+    }
+}
+
+fn build_group_window_bars(
+    group: &Value,
+    prefix: &str,
+    accent: [u8; 3],
+    now_unix_secs: i64,
+    out: &mut Vec<AiQuotaBar>,
+) -> Option<f32> {
+    let buckets = group.get("buckets").and_then(Value::as_array)?;
+    let five_hour = buckets.iter().find(|b| is_bucket_window(b, "5h", "-5h"));
+    let weekly = buckets
+        .iter()
+        .find(|b| is_bucket_window(b, "weekly", "-weekly"));
+    let mut five_h_ratio = None;
+    if let Some(b5) = five_hour
+        && let Some(r5) = bucket_remaining_ratio(b5)
+    {
+        five_h_ratio = Some(r5);
+        out.push(AiQuotaBar {
+            label: format!("{prefix} 5h"),
+            remaining_01: r5,
+            percent_text: format!("{}%", (r5 * 100.0).round() as u32),
+            reset_countdown_text: bucket_reset_text(b5, now_unix_secs),
+            accent_rgb: Some(accent),
+        });
+    }
+    if let Some(bw) = weekly
+        && let Some(rw) = bucket_remaining_ratio(bw)
+    {
+        out.push(AiQuotaBar {
+            label: format!("{prefix} 1 week"),
+            remaining_01: rw,
+            percent_text: format!("{}%", (rw * 100.0).round() as u32),
+            reset_countdown_text: bucket_reset_text(bw, now_unix_secs),
+            accent_rgb: Some(accent),
+        });
+    }
+    five_h_ratio
 }
 
 fn wants_third_party_group(group_selector: Option<&str>) -> bool {
@@ -212,6 +267,56 @@ pub fn parse_agy_usage_json(
         .filter(|arr| !arr.is_empty())
         .ok_or_else(|| "Antigravity CLI 输出缺少额度分组数据".to_owned())?;
 
+    if wants_unified_all_groups(group_selector) {
+        let mut bars = Vec::with_capacity(4);
+        let gemini_5h = groups
+            .iter()
+            .find(|g| group_matches_gemini(g))
+            .and_then(|g| {
+                build_group_window_bars(
+                    g,
+                    "Gemini",
+                    AiProviderKind::Gemini.default_accent_rgb(),
+                    now_unix_secs,
+                    &mut bars,
+                )
+            });
+        let third_party_5h = groups
+            .iter()
+            .find(|g| group_matches_3p(g))
+            .and_then(|g| {
+                build_group_window_bars(
+                    g,
+                    "Claude & GPT",
+                    AiProviderKind::Claude.default_accent_rgb(),
+                    now_unix_secs,
+                    &mut bars,
+                )
+            });
+        if !bars.is_empty() {
+            let primary_ratio = match (gemini_5h, third_party_5h) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => bars.first().map(|b| b.remaining_01),
+            };
+            let primary_text = primary_ratio
+                .map(|r| format!("5h 剩余 {}%", (r * 100.0).round() as u32))
+                .unwrap_or_else(|| "Antigravity".to_owned());
+            let reset_text = bars
+                .iter()
+                .find(|b| !b.reset_countdown_text.is_empty())
+                .map(|b| b.reset_countdown_text.clone())
+                .unwrap_or_default();
+            return Ok(ParsedLocalQuota {
+                primary_remaining_01: primary_ratio,
+                primary_text,
+                secondary_text: String::new(),
+                reset_countdown_text: reset_text,
+                quota_bars: bars,
+            });
+        }
+    }
+
     let want_3p = wants_third_party_group(group_selector);
     let group = if want_3p {
         groups
@@ -268,6 +373,7 @@ pub fn parse_agy_usage_json(
             primary_text: format!("5h 剩余 {}%", (r5 * 100.0).round() as u32),
             secondary_text: secondary,
             reset_countdown_text: reset,
+            quota_bars: Vec::new(),
         });
     }
 
@@ -279,6 +385,7 @@ pub fn parse_agy_usage_json(
             primary_text: format!("周额度 {}%", (rw * 100.0).round() as u32),
             secondary_text: group_name.to_owned(),
             reset_countdown_text: bucket_reset_text(bw, now_unix_secs),
+            quota_bars: Vec::new(),
         });
     }
 

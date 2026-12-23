@@ -49,6 +49,12 @@ pub trait IslandRuntimeHooks: Send + Sync {
     fn sync_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]);
     fn sync_widget_trees(&self);
     fn all_island_hwnds(&self) -> Vec<isize>;
+    /// Returns the exclusive horizontal screen-pixel span `[left, right)` along the top screen
+    /// edge owned by NanoIsland on `monitor_hmon` so auto-hide MenuBar/tray peek does not wake
+    /// inside NanoIsland's dedicated top wake zone.
+    fn top_edge_exclusion_x_px(&self, _monitor_hmon: isize) -> Option<(i32, i32)> {
+        None
+    }
     fn push_live_activity(&self, _entry: LiveActivityEntry) {}
     fn finish_live_activity(&self, _task_id: &str) {}
     fn ingest_im_notification(&self, _app_id: &str, _title: &str, _body: &str) {}
@@ -130,6 +136,18 @@ impl ShellRuntime {
         }
         let main = self.island_hwnd.load(Ordering::Acquire);
         if main != 0 { vec![main] } else { Vec::new() }
+    }
+
+    /// Returns the exclusive top-edge horizontal span `[left_px, right_px)` reserved for
+    /// NanoIsland on `monitor_hmon` (when docked along the top edge and visible), preventing the
+    /// auto-hide MenuBar/tray from waking simultaneously inside NanoIsland's independent wake zone.
+    #[inline]
+    pub fn island_top_edge_exclusion_x_px(&self, monitor_hmon: isize) -> Option<(i32, i32)> {
+        if self.island_hwnd() == 0 {
+            return None;
+        }
+        OnceLock::get(&self.island_hooks)
+            .and_then(|hooks| hooks.top_edge_exclusion_x_px(monitor_hmon))
     }
 
     /// Toggles NanoIsland visibility/expansion from the global `ToggleIsland` shortcut.

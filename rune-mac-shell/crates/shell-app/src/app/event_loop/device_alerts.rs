@@ -25,6 +25,36 @@ fn new_drives(previous: &mut Option<u32>, current: u32) -> u32 {
     previous.replace(current).map_or(0, |old| current & !old)
 }
 
+fn collect_new_bluetooth_arrivals(
+    paired_devices: &[crate::os_services::bluetooth::BluetoothDeviceEntry],
+    previous: Option<&HashSet<String>>,
+) -> (HashSet<String>, Vec<String>) {
+    let mut connected = HashSet::new();
+    let mut seen_names = HashSet::new();
+    if let Some(old) = previous {
+        for device in paired_devices.iter().filter(|d| d.connected) {
+            let id = device.container_id.as_ref().unwrap_or(&device.id);
+            if old.contains(id) {
+                let norm = device.name.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    seen_names.insert(norm);
+                }
+            }
+        }
+    }
+    let mut arrivals = Vec::new();
+    for device in paired_devices.iter().filter(|d| d.connected) {
+        let id = device.container_id.as_ref().unwrap_or(&device.id);
+        if connected.insert(id.clone()) && previous.is_some_and(|old| !old.contains(id)) {
+            let norm_name = device.name.trim().to_ascii_lowercase();
+            if norm_name.is_empty() || seen_names.insert(norm_name) {
+                arrivals.push(device.name.clone());
+            }
+        }
+    }
+    (connected, arrivals)
+}
+
 fn system_notification_sender(locale: shell_ui::UiLocale) -> &'static str {
     match locale {
         shell_ui::UiLocale::ZhCn => "系统通知",
@@ -126,16 +156,8 @@ impl ConnectionAlerts {
                 return;
             }
         }
-        let mut connected = HashSet::new();
-        let mut arrivals = Vec::new();
-        for device in devices.paired.iter().filter(|d| d.connected) {
-            let id = device.container_id.as_ref().unwrap_or(&device.id);
-            if connected.insert(id.clone())
-                && self.paired.as_ref().is_some_and(|old| !old.contains(id))
-            {
-                arrivals.push(device.name.clone());
-            }
-        }
+        let (connected, arrivals) =
+            collect_new_bluetooth_arrivals(&devices.paired, self.paired.as_ref());
         drop(devices);
         self.paired = Some(connected);
         for name in arrivals {
@@ -181,5 +203,59 @@ mod tests {
             system_notification_sender(shell_ui::UiLocale::EnUs),
             "System Notification"
         );
+    }
+
+    #[test]
+    fn bluetooth_arrivals_deduplicate_simultaneous_and_staggered_endpoints_by_name() {
+        use crate::os_services::bluetooth::BluetoothDeviceEntry;
+
+        let mk = |id: &str, name: &str, connected: bool| BluetoothDeviceEntry {
+            id: id.into(),
+            name: name.into(),
+            connected,
+            container_id: None,
+            battery_percent: None,
+        };
+
+        // Initial scan establishes baseline without emitting toasts.
+        let (baseline, init_arrivals) = collect_new_bluetooth_arrivals(
+            &[mk("ep-a2dp", "Xiaomi Air 5", false)],
+            None,
+        );
+        assert!(init_arrivals.is_empty());
+
+        // Simultaneous A2DP + HFP endpoints sharing device name emit only ONE toast.
+        let simultaneous = [
+            mk("ep-a2dp", "Xiaomi Air 5", true),
+            mk("ep-hfp", " xiaomi air 5 ", true),
+            mk("mouse-1", "MX Master 3S", true),
+        ];
+        let (after_connect, arrivals) =
+            collect_new_bluetooth_arrivals(&simultaneous, Some(&baseline));
+        assert_eq!(arrivals, vec!["Xiaomi Air 5", "MX Master 3S"]);
+
+        // Staggered third endpoint for the same already-connected headset emits 0 duplicates.
+        let staggered = [
+            mk("ep-a2dp", "Xiaomi Air 5", true),
+            mk("ep-hfp", " xiaomi air 5 ", true),
+            mk("ep-ble", "XIAOMI AIR 5", true),
+            mk("mouse-1", "MX Master 3S", true),
+        ];
+        let (after_staggered, dup_arrivals) =
+            collect_new_bluetooth_arrivals(&staggered, Some(&after_connect));
+        assert!(dup_arrivals.is_empty());
+
+        // Full disconnect followed by reconnect emits a single fresh toast again.
+        let (after_disconnect, _) =
+            collect_new_bluetooth_arrivals(&[mk("mouse-1", "MX Master 3S", true)], Some(&after_staggered));
+        let (_, reconnect_arrivals) = collect_new_bluetooth_arrivals(
+            &[
+                mk("ep-a2dp", "Xiaomi Air 5", true),
+                mk("ep-hfp", "Xiaomi Air 5", true),
+                mk("mouse-1", "MX Master 3S", true),
+            ],
+            Some(&after_disconnect),
+        );
+        assert_eq!(reconnect_arrivals, vec!["Xiaomi Air 5"]);
     }
 }

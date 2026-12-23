@@ -13,8 +13,7 @@ use rune::{
 };
 
 use crate::colors::{
-    cc_pill_press_energize_fill, fallback_monogram, fallback_tile_gradient, fg_primary,
-    fg_secondary, popover_hover_fill, srgb_rgba,
+    cc_pill_press_energize_fill, fg_primary, fg_secondary, popover_hover_fill,
 };
 use crate::i18n::{I18nStrings, UiLocale};
 use crate::motion::{GLASS_PRESS_PILL_SCALE, ShellMotionProfile, glass_press_motion_pair};
@@ -166,6 +165,7 @@ pub fn compute_notification_center_list_height_dip(nc: &NotificationCenterState)
 fn render_notification_icon_badge(
     icon_key: &str,
     app_name: &str,
+    title: &str,
     size_dip: f32,
     radius_dip: f32,
     icon_map: &HashMap<String, Pixels>,
@@ -181,27 +181,62 @@ fn render_notification_icon_badge(
             .pixels_fit(px, SurfaceFit::Fit)
             .motion(Spring::NONE);
     }
-    let monogram = fallback_monogram(app_name, icon_key);
-    let (top, bot) = fallback_tile_gradient(app_name);
-    el().size(size_dip, size_dip)
-        .center()
-        .radius(radius_dip)
-        .continuous_corners()
-        .gradient(top, bot)
-        .border(
-            1.0,
-            if dark {
-                Color::WHITE.alpha(0.16)
-            } else {
-                srgb_rgba(0, 0, 0, 0.12)
-            },
+    crate::brand_icons::render_notification_fallback_badge(
+        None, icon_key, app_name, title, size_dip, radius_dip, dark,
+    )
+}
+
+#[inline]
+fn is_generic_system_notification(app_name: &str, icon_key: &str) -> bool {
+    let app = app_name.trim();
+    app == "系统通知"
+        || app == "系統通知"
+        || app.eq_ignore_ascii_case("System Notification")
+        || icon_key.starts_with("NanoDock.")
+        || icon_key.starts_with("Windows.SystemToast.")
+}
+
+fn resolve_card_inline_icon(
+    item: &NotificationItemView,
+    app_name: &str,
+    notification_icons: &HashMap<String, Pixels>,
+    dark: bool,
+) -> Option<El> {
+    let has_dedicated_logo =
+        item.icon_key.starts_with("logo:") && notification_icons.contains_key(&item.icon_key);
+    if has_dedicated_logo {
+        return Some(render_notification_icon_badge(
+            &item.icon_key,
+            app_name,
+            &item.title,
+            30.0,
+            8.0,
+            notification_icons,
+            dark,
+        ));
+    }
+    let has_real_icon =
+        !item.icon_key.is_empty() && notification_icons.contains_key(&item.icon_key);
+    if !has_real_icon
+        && is_generic_system_notification(app_name, &item.icon_key)
+        && crate::brand_icons::classify_notification_semantic_icon(
+            &item.icon_key,
+            app_name,
+            &item.title,
         )
-        .child(
-            text(monogram)
-                .font(TextStyle::new((size_dip * 0.56).max(9.0), 650.0))
-                .color(Color::WHITE.alpha(0.95))
-                .motion(Spring::NONE),
-        )
+        .is_some()
+    {
+        return Some(render_notification_icon_badge(
+            &item.icon_key,
+            app_name,
+            &item.title,
+            26.0,
+            7.0,
+            notification_icons,
+            dark,
+        ));
+    }
+    None
 }
 
 struct NotificationPalette {
@@ -252,7 +287,7 @@ fn render_notification_empty_state(
                 .fill(if p.dark {
                     Color::WHITE.alpha(0.08)
                 } else {
-                    srgb_rgba(0, 0, 0, 0.06)
+                    Color::BLACK.alpha(0.06)
                 })
                 .child(icon(empty_icon, 18.0).color(p.muted).motion(Spring::NONE)),
         )
@@ -271,6 +306,37 @@ fn render_notification_empty_state(
     card_surface(empty, p.surface_style, p.dark, p.reduce_transparency)
 }
 
+fn resolve_group_header_icon(
+    grp: &NotificationGroup<'_>,
+    notification_icons: &HashMap<String, Pixels>,
+    dark: bool,
+) -> El {
+    let first_title = grp.items.first().map_or("", |i| i.title.as_str());
+    let has_real_icon =
+        !grp.icon_key.is_empty() && notification_icons.contains_key(grp.icon_key);
+    let (key, title) = if !has_real_icon && grp.items.len() > 1 {
+        let first_kind = crate::brand_icons::classify_notification_semantic_icon(
+            grp.icon_key,
+            grp.app_name,
+            first_title,
+        )
+        .map(|(ic, _, _)| ic.name);
+        let mixed = grp.items.iter().any(|i| {
+            crate::brand_icons::classify_notification_semantic_icon(
+                &i.icon_key,
+                grp.app_name,
+                &i.title,
+            )
+            .map(|(ic, _, _)| ic.name)
+                != first_kind
+        });
+        if mixed { ("", "") } else { (grp.icon_key, first_title) }
+    } else {
+        (grp.icon_key, first_title)
+    };
+    render_notification_icon_badge(key, grp.app_name, title, 16.0, 4.0, notification_icons, dark)
+}
+
 fn render_notification_group_header(
     g_idx: usize,
     grp: &NotificationGroup<'_>,
@@ -280,14 +346,7 @@ fn render_notification_group_header(
     strings: &I18nStrings,
     p: &NotificationPalette,
 ) -> El {
-    let app_icon_el = render_notification_icon_badge(
-        grp.icon_key,
-        grp.app_name,
-        16.0,
-        4.0,
-        notification_icons,
-        p.dark,
-    );
+    let app_icon_el = resolve_group_header_icon(grp, notification_icons, p.dark);
 
     let toggle_key = group_key.to_owned();
     let arrow = if is_expanded {
@@ -460,9 +519,8 @@ fn render_notification_card(
     );
 
     // Sibling 2: Clickable notification body (triggers native app activation!).
-    // If this notification carries a dedicated avatar/logo (`logo:...`), display it inline.
-    let has_dedicated_logo =
-        item.icon_key.starts_with("logo:") && notification_icons.contains_key(&item.icon_key);
+    // Display a dedicated avatar/logo (`logo:...`) or semantic system badge inline when applicable.
+    let inline_icon = resolve_card_inline_icon(item, app_name, notification_icons, p.dark);
 
     let primary_el = if promote_body_as_primary {
         text(title_text)
@@ -516,15 +574,8 @@ fn render_notification_card(
                 cb(notif_id);
             }
         });
-    if has_dedicated_logo {
-        body_click_row = body_click_row.child(render_notification_icon_badge(
-            &item.icon_key,
-            app_name,
-            30.0,
-            8.0,
-            notification_icons,
-            p.dark,
-        ));
+    if let Some(badge) = inline_icon {
+        body_click_row = body_click_row.child(badge);
     }
     body_click_row = body_click_row.child(text_stack);
 

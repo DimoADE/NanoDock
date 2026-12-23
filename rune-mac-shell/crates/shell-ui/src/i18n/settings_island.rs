@@ -4,7 +4,7 @@ use super::UiLocale;
 use super::settings::Label;
 
 #[rustfmt::skip]
-static ISLAND_TRANSLATIONS: [[&str; 4]; 80] = [
+static ISLAND_TRANSLATIONS: [[&str; 4]; 90] = [
     ["灵动岛", "靈動島", "靈動島", "NanoIsland"],
     ["常规与外观", "一般與外觀", "常規與外觀", "General & Appearance"],
     ["模块与插件", "模組與外掛", "模組與插件", "Modules & Plugins"],
@@ -69,9 +69,9 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 80] = [
     ["置物架与剪贴板", "置物架與剪貼簿", "置物架與剪貼簿", "File Shelf & Clipboard"],
     ["邮箱与验证码", "信箱與驗證碼", "郵箱與驗證碼", "Mail & OTP Codes"],
     ["日程待办与饮水健康", "行事曆待辦與飲水健康", "日程待辦與飲水健康", "Calendar, Todos & Health"],
-    ["AI 额度与 Agent 状态", "AI 額度與 Agent 狀態", "AI 額度與 Agent 狀態", "AI Quota & Agent Status"],
+    ["AI 额度与 Token 看板", "AI 額度與 Token 看板", "AI 額度與 Token 看板", "AI Quota & Token Dashboard"],
     ["系统性能与端口监控", "系統效能與連接埠監控", "系統效能與埠監控", "System Performance & Dev Ports"],
-    ["无线外设与消息隐私", "無線周邊與訊息隱私", "無線外設與訊息私隱", "Wireless Devices & IM Privacy"],
+    ["蓝牙与网络", "藍牙與網路", "藍牙與網絡", "Bluetooth & Network"],
     ["模块提醒与隐私策略", "模組提醒與隱私原則", "模組提醒與私隱策略", "Module Alerts & Privacy Policies"],
     ["验证码自动隐藏时长", "驗證碼自動隱藏時長", "驗證碼自動隱藏時長", "OTP Code Auto-Hide Delay"],
     ["30 秒", "30 秒", "30 秒", "30s"],
@@ -85,6 +85,16 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 80] = [
     ["30 分钟", "30 分鐘", "30 分鐘", "30m"],
     ["消息提醒显示脱敏预览", "訊息提醒顯示脫敏預覽", "訊息提醒顯示脫敏預覽", "Show Masked IM Message Preview"],
     ["无线低电量提醒阈值", "無線低電量提醒門檻", "無線低電量提醒閾值", "Wireless Low-Battery Threshold"],
+    ["常驻状态条", "常駐狀態列", "常駐狀態條", "Resident Status Bar"],
+    ["常驻音乐声波", "常駐音樂聲波", "常駐音樂聲波", "Resident Music Waveform"],
+    ["紧凑栏歌词独占模式", "精簡列歌詞獨佔模式", "緊湊欄歌詞獨佔模式", "Compact Bar Lyric Takeover"],
+    ["常驻 AI 额度", "常駐 AI 額度", "常駐 AI 額度", "Resident AI Quota"],
+    ["常驻专注计时", "常駐專注計時", "常駐專注計時", "Resident Focus Timer"],
+    ["常驻系统性能与网速", "常駐系統效能與網速", "常駐系統效能與網速", "Resident Performance & Net"],
+    ["常驻蓝牙设备电量", "常駐藍牙裝置電量", "常駐藍牙裝置電量", "Resident Bluetooth Battery"],
+    ["常驻实况活动与 Agent", "常駐即時活動與 Agent", "常駐實況活動與 Agent", "Resident Live Activity & Agent"],
+    ["槽位溢出时每 8 秒轮播", "槽位溢出時每 8 秒輪播", "槽位溢出時每 8 秒輪播", "Rotate Overflow Slots Every 8s"],
+    ["未读消息侧翼胶囊", "未讀訊息側翼膠囊", "未讀訊息側翼膠囊", "IM Unread Side-Wing Capsule"],
 ];
 
 const fn island_label_index(label: Label) -> Option<usize> {
@@ -169,6 +179,16 @@ const fn island_label_index(label: Label) -> Option<usize> {
         Label::IslandRemind30m => 77,
         Label::IslandImShowPreview => 78,
         Label::IslandWirelessLowBatteryThreshold => 79,
+        Label::IslandSectionResidentBar => 80,
+        Label::IslandShowResidentMusicWave => 81,
+        Label::IslandResidentLyricTakeover => 82,
+        Label::IslandShowResidentAi => 83,
+        Label::IslandShowResidentFocus => 84,
+        Label::IslandShowResidentPerformance => 85,
+        Label::IslandShowResidentBluetooth => 86,
+        Label::IslandShowResidentLiveActivity => 87,
+        Label::IslandResidentOverflowRotate => 88,
+        Label::IslandShowImSideWing => 89,
         _ => return None,
     };
     Some(idx)
@@ -265,6 +285,16 @@ mod tests {
             Label::IslandRemind30m,
             Label::IslandImShowPreview,
             Label::IslandWirelessLowBatteryThreshold,
+            Label::IslandSectionResidentBar,
+            Label::IslandShowResidentMusicWave,
+            Label::IslandResidentLyricTakeover,
+            Label::IslandShowResidentAi,
+            Label::IslandShowResidentFocus,
+            Label::IslandShowResidentPerformance,
+            Label::IslandShowResidentBluetooth,
+            Label::IslandShowResidentLiveActivity,
+            Label::IslandResidentOverflowRotate,
+            Label::IslandShowImSideWing,
         ];
         assert_eq!(labels.len(), ISLAND_TRANSLATIONS.len());
         for lbl in labels {

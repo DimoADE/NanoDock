@@ -149,7 +149,11 @@ pub struct LiveActivityEntry {
 /// Read-only snapshot for Wireless Peripherals, IM Unread, and Privacy Indicators.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SenseDevicesSnapshot {
-    pub active_subtab: u8, // 0=Wireless, 1=IM, 2=Privacy
+    /// Active subtab for the Bluetooth & Network page (`0`=Wireless, `1`=Network/Proxy).
+    pub active_subtab: u8,
+    /// Active subtab for the Messages & Privacy page (`0`=Messages, `1`=Privacy).
+    #[serde(default)]
+    pub messages_subtab: u8,
     pub wireless_devices: Vec<WirelessDeviceEntry>,
     pub im_unreads: Vec<ImUnreadEntry>,
     pub privacy: PrivacyIndicatorState,
@@ -163,6 +167,7 @@ pub struct SenseDevicesSnapshot {
 pub enum SenseAction {
     SetPerfSubTab(u8),
     SetDevicesSubTab(u8),
+    SetMessagesSubTab(u8),
     OpenNanoMonitor,
     ReleaseDevPort { pid: u32, port: u16 },
     FocusImWindow(isize),

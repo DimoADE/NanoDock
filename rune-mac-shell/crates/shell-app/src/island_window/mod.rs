@@ -6,6 +6,7 @@ pub(crate) mod bridge;
 pub(crate) mod config;
 pub(crate) mod controller;
 pub(crate) mod data_bridge;
+pub(crate) mod detached_full_card;
 pub(crate) mod detached_pool;
 pub(crate) mod ecosystem_bridge;
 pub(crate) mod host;

@@ -2,18 +2,18 @@
 //!
 //! Content-first borderless minimalism — pure declarative Rune UI (zero inline RGBA, Gate 20).
 
-use std::time::Duration;
-
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, ScrollSpec, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, ScrollSpec, Spring, TextStyle, col, el, icon, row, spacer, text};
 use shell_island_core::{
-    AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, AiQuotaEntry, IslandAction,
+    AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, AiQuotaBar, AiQuotaEntry, IslandAction,
 };
 
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
+
+use super::press_hub_action;
 
 const MAX_VISIBLE_QUOTAS: usize = 12;
 const MAX_VISIBLE_AGENTS: usize = 10;
@@ -94,27 +94,13 @@ fn render_subtab_chip(
     label: &'static str,
     target_tab: u8,
     active: bool,
-    badge: Option<(String, Color)>,
     palette: &IslandPalette,
 ) -> El {
-    let mut label_row = row().gap(4.0).center_y().child(
+    let label_row = row().gap(4.0).center_y().child(
         text(label)
             .font(TextStyle::new(11.0, if active { 650.0 } else { 500.0 }))
             .color(if active { palette.text_primary } else { palette.text_secondary }),
     );
-    if let Some((count_str, dot_color)) = badge {
-        label_row = label_row.child(
-            row()
-                .gap(3.0)
-                .center_y()
-                .child(el().size(5.0, 5.0).radius(2.5).fill(dot_color))
-                .child(
-                    text(count_str)
-                        .font(TextStyle::new(10.5, 620.0).features("'tnum' 1"))
-                        .color(dot_color),
-                ),
-        );
-    }
 
     let indicator = if active {
         el().w(14.0).h(2.0).radius(1.0).fill(palette.accent_ai)
@@ -133,10 +119,7 @@ fn render_subtab_chip(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-            state.dispatch_hub_action(IslandAction::Ai(AiAction::SetSubTab(target_tab)));
-            tx.wake_after(Duration::ZERO);
-        })
+        .on_press(press_hub_action(IslandAction::Ai(AiAction::SetSubTab(target_tab))))
         .child(label_row)
         .child(indicator)
 }
@@ -160,30 +143,13 @@ fn render_refresh_btn(refreshing: bool, palette: &IslandPalette, locale: UiLocal
         .hover(palette.pill_button_bg)
         .center_y()
         .hit()
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
-            state.dispatch_hub_action(IslandAction::Ai(AiAction::RefreshAll));
-            tx.wake_after(Duration::ZERO);
-        })
+        .on_press(press_hub_action(IslandAction::Ai(AiAction::RefreshAll)))
         .child(icon(&MacIcon::REFRESH, 11.5).color(fg))
         .child(text(label).font(TextStyle::new(10.5, 560.0)).color(fg))
 }
 
 fn render_header(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
     let subtab = s.hub.ai.active_subtab;
-    let active_agents = s
-        .hub
-        .ai
-        .agents
-        .iter()
-        .filter(|a| matches!(a.status, AiAgentStatus::Thinking | AiAgentStatus::NeedsApproval))
-        .count();
-    let badge = if active_agents > 0 {
-        let urgent = s.hub.ai.agents.iter().any(|a| a.status == AiAgentStatus::NeedsApproval);
-        let color = if urgent { palette.accent_warning } else { palette.accent_ai };
-        Some((active_agents.to_string(), color))
-    } else {
-        None
-    };
 
     row()
         .key("island-ai-header")
@@ -192,18 +158,16 @@ fn render_header(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale)
         .center_y()
         .child(render_subtab_chip(
             "island-ai-tab-quota",
-            loc4(locale, "AI 额度", "AI 額度", "AI 額度", "AI Quotas"),
+            loc4(locale, "额度与 Token", "額度與 Token", "額度與 Token", "Quotas & Tokens"),
             0,
             subtab == 0,
-            None,
             palette,
         ))
         .child(render_subtab_chip(
             "island-ai-tab-agents",
-            loc4(locale, "Agent 状态", "Agent 狀態", "Agent 狀態", "Agents"),
+            loc4(locale, "Agent 看板", "Agent 看板", "Agent 看板", "Agents"),
             1,
             subtab == 1,
-            badge,
             palette,
         ))
         .child(spacer())
@@ -268,18 +232,73 @@ fn render_quota_header(
             .hover(palette.pill_button_bg)
             .center()
             .hit()
-            .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                state.dispatch_hub_action(IslandAction::Ai(AiAction::ToggleResidentPin(
-                    account_id.clone(),
-                )));
-                tx.wake_after(Duration::ZERO);
-            })
+            .on_press(press_hub_action(IslandAction::Ai(AiAction::ToggleResidentPin(account_id))))
             .child(icon(&MacIcon::PIN_TACK, 11.5).color(if pinned {
                 accent
             } else {
                 palette.text_muted
             })),
     )
+}
+
+fn render_quota_bar_cell(
+    bar: &AiQuotaBar,
+    entry_idx: usize,
+    bar_idx: usize,
+    default_accent: Color,
+    healthy: bool,
+    palette: &IslandPalette,
+) -> El {
+    let fill = if !healthy {
+        palette.accent_danger
+    } else if let Some(rgb) = bar.accent_rgb {
+        island_rgb_color(rgb, 0.95)
+    } else {
+        default_accent
+    };
+
+    let mut cell = col()
+        .key(format!("island-ai-quota-bar-cell-{entry_idx}-{bar_idx}"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    text(bar.label.clone())
+                        .font(TextStyle::new(10.5, 580.0))
+                        .color(palette.text_secondary)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(bar.percent_text.clone())
+                        .font(TextStyle::new(10.5, 640.0).features("'tnum' 1"))
+                        .color(if healthy { palette.text_primary } else { palette.accent_danger }),
+                ),
+        )
+        .child(render_progress_bar(
+            format!("island-ai-quota-subbar-{entry_idx}-{bar_idx}"),
+            bar.remaining_01,
+            fill,
+            palette.progress_track,
+        ));
+
+    if !bar.reset_countdown_text.trim().is_empty() {
+        cell = cell.child(
+            text(bar.reset_countdown_text.clone())
+                .font(TextStyle::new(9.5, 480.0).features("'tnum' 1"))
+                .color(palette.text_muted)
+                .truncate(),
+        );
+    }
+    cell
 }
 
 fn render_quota_item(
@@ -297,8 +316,57 @@ fn render_quota_item(
         .min_w(0.0)
         .px(2.0)
         .py(if compact { 2.5 } else { 4.0 })
-        .gap(if compact { 3.0 } else { 4.0 })
+        .gap(if compact { 3.0 } else { 5.0 })
         .child(render_quota_header(entry, idx, compact, palette, locale));
+
+    if !entry.quota_bars.is_empty() {
+        let mut bars_grid = col()
+            .key(format!("island-ai-quota-bars-grid-{idx}"))
+            .w_full()
+            .gap(7.0);
+        for (row_idx, pair) in entry.quota_bars.chunks(2).enumerate() {
+            let mut line = row()
+                .key(format!("island-ai-quota-bars-row-{idx}-{row_idx}"))
+                .w_full()
+                .gap(12.0);
+            for (col_idx, bar) in pair.iter().enumerate() {
+                let bar_idx = row_idx * 2 + col_idx;
+                line = line.child(render_quota_bar_cell(
+                    bar,
+                    idx,
+                    bar_idx,
+                    accent,
+                    entry.healthy,
+                    palette,
+                ));
+            }
+            if pair.len() == 1 {
+                line = line.child(el().grow(1.0).shrink().min_w(0.0));
+            }
+            bars_grid = bars_grid.child(line);
+        }
+        item = item.child(bars_grid);
+
+        if let Some(err) = entry.error_hint.as_deref().filter(|s| !s.trim().is_empty()) {
+            item = item.child(
+                row()
+                    .w_full()
+                    .gap(4.0)
+                    .center_y()
+                    .child(icon(&MacIcon::EXCLAMATION_TRIANGLE, 11.0).color(palette.accent_danger))
+                    .child(
+                        text(err.to_owned())
+                            .font(TextStyle::new(10.5, 540.0))
+                            .color(palette.accent_danger)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        return item;
+    }
 
     if let Some(ratio) = entry.primary_remaining_01 {
         let bar_fill = if entry.healthy { accent } else { palette.accent_danger };
@@ -395,7 +463,11 @@ fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLoc
 
     let visible: Vec<&AiQuotaEntry> = quotas.iter().take(MAX_VISIBLE_QUOTAS).collect();
     if visible.len() <= 2 {
-        let mut list = col().key("island-ai-quotas-list").w_full().grow(1.0).gap(6.0);
+        let mut list = col()
+            .key("island-ai-quotas-list")
+            .w_full()
+            .grow(1.0)
+            .gap(6.0);
         for (idx, entry) in visible.into_iter().enumerate() {
             if idx > 0 {
                 list = list.child(render_divider(palette));
@@ -406,79 +478,77 @@ fn render_quotas_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLoc
     }
 
     let mut grid = col().key("island-ai-quotas-grid").w_full().gap(6.0);
-    for (row_idx, pair) in visible.chunks(2).enumerate() {
-        if row_idx > 0 {
+    let mut has_rows = false;
+    let mut pending_single: Option<(usize, &AiQuotaEntry)> = None;
+
+    for (idx, entry) in visible.into_iter().enumerate() {
+        if !entry.quota_bars.is_empty() {
+            if let Some((p_idx, p_entry)) = pending_single.take() {
+                if has_rows {
+                    grid = grid.child(render_divider(palette));
+                }
+                let line = row()
+                    .w_full()
+                    .gap(14.0)
+                    .child(render_quota_item(p_entry, p_idx, true, palette, locale))
+                    .child(el().grow(1.0).shrink().min_w(0.0));
+                grid = grid.child(line);
+                has_rows = true;
+            }
+            if has_rows {
+                grid = grid.child(render_divider(palette));
+            }
+            grid = grid.child(render_quota_item(entry, idx, false, palette, locale));
+            has_rows = true;
+        } else if let Some((p_idx, p_entry)) = pending_single.take() {
+            if has_rows {
+                grid = grid.child(render_divider(palette));
+            }
+            let line = row()
+                .w_full()
+                .gap(14.0)
+                .child(render_quota_item(p_entry, p_idx, true, palette, locale))
+                .child(render_quota_item(entry, idx, true, palette, locale));
+            grid = grid.child(line);
+            has_rows = true;
+        } else {
+            pending_single = Some((idx, entry));
+        }
+    }
+
+    if let Some((p_idx, p_entry)) = pending_single {
+        if has_rows {
             grid = grid.child(render_divider(palette));
         }
-        let mut line = row().w_full().gap(14.0);
-        for (col_idx, entry) in pair.iter().enumerate() {
-            let idx = row_idx * 2 + col_idx;
-            line = line.child(render_quota_item(entry, idx, true, palette, locale));
-        }
-        if pair.len() == 1 {
-            line = line.child(el().grow(1.0).shrink().min_w(0.0));
-        }
+        let line = row()
+            .w_full()
+            .gap(14.0)
+            .child(render_quota_item(p_entry, p_idx, true, palette, locale))
+            .child(el().grow(1.0).shrink().min_w(0.0));
         grid = grid.child(line);
     }
     grid
 }
 
-fn render_agent_actions(
+fn render_agent_dismiss_btn(
     agent: &AiAgentEntry,
     idx: usize,
     palette: &IslandPalette,
     locale: UiLocale,
 ) -> El {
-    let mut actions = row().gap(4.0).center_y();
-    if agent.status == AiAgentStatus::Completed {
-        let session_id = agent.session_id.clone();
-        actions = actions.child(
-            el().key(format!("island-ai-agent-dismiss-{idx}"))
-                .role("button")
-                .label(loc4(locale, "清除已完成", "清除已完成", "清除已完成", "Dismiss"))
-                .size(22.0, 22.0)
-                .radius(6.0)
-                .hover(palette.pill_button_bg)
-                .center()
-                .hit()
-                .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                    state.dispatch_hub_action(IslandAction::Ai(AiAction::DismissCompletedAgent(
-                        session_id.clone(),
-                    )));
-                    tx.wake_after(Duration::ZERO);
-                })
-                .child(icon(&MacIcon::XMARK, 11.5).color(palette.text_muted)),
-        );
-    }
-
-    if agent.target_hwnd != 0 {
-        let hwnd = agent.target_hwnd;
-        let focus_text = loc4(locale, "切回窗口", "切回視窗", "切回視窗", "Focus");
-        actions = actions.child(
-            row()
-                .key(format!("island-ai-agent-focus-{idx}"))
-                .role("button")
-                .label(focus_text)
-                .h(22.0)
-                .px(6.0)
-                .gap(3.0)
-                .radius(6.0)
-                .hover(palette.pill_button_bg)
-                .center_y()
-                .hit()
-                .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                    state.dispatch_hub_action(IslandAction::Ai(AiAction::FocusAgentWindow(hwnd)));
-                    tx.wake_after(Duration::ZERO);
-                })
-                .child(icon(&MacIcon::DETACH_FLOAT, 11.0).color(palette.text_secondary))
-                .child(
-                    text(focus_text)
-                        .font(TextStyle::new(10.5, 560.0))
-                        .color(palette.text_secondary),
-                ),
-        );
-    }
-    actions
+    let session_id = agent.session_id.clone();
+    el().key(format!("island-ai-agent-dismiss-{idx}"))
+        .role("button")
+        .label(loc4(locale, "清除已完成", "清除已完成", "清除已完成", "Dismiss"))
+        .size(22.0, 22.0)
+        .radius(6.0)
+        .hover(palette.pill_button_bg)
+        .center()
+        .hit()
+        .on_press(press_hub_action(IslandAction::Ai(
+            AiAction::DismissCompletedAgent(session_id),
+        )))
+        .child(icon(&MacIcon::XMARK, 11.5).color(palette.text_muted))
 }
 
 fn render_agent_row(
@@ -530,7 +600,7 @@ fn render_agent_row(
                 .truncate(),
         );
 
-    row()
+    let mut card = row()
         .key(format!("island-ai-agent-card-{idx}"))
         .w_full()
         .px(4.0)
@@ -540,8 +610,12 @@ fn render_agent_row(
         .hover(palette.card_subtle_bg)
         .center_y()
         .child(el().size(7.0, 7.0).radius(3.5).fill(status_color))
-        .child(info)
-        .child(render_agent_actions(agent, idx, palette, locale))
+        .child(info);
+
+    if agent.status == AiAgentStatus::Completed {
+        card = card.child(render_agent_dismiss_btn(agent, idx, palette, locale));
+    }
+    card
 }
 
 fn render_agents_tab(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {

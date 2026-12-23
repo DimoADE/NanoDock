@@ -87,8 +87,9 @@ fn color_to_bridge_rgba(c: Color) -> [f32; 4] {
     ]
 }
 
-/// Applies palette-derived straight-sRGB fill & rim tint to `LiquidBridgeSpec` for custom skins
-/// (`CreamWarm` and album-tinted `FloatingCloud`) so EdgeNotch and Liquid Bridge match Capsule.
+/// Aligns `LiquidBridgeSpec` fill & rim colors with the active `IslandPalette` and optical
+/// `SurfaceMaterial` composite density so `EdgeNotch` and Liquid Bridge transitions match the
+/// normal capsule chrome with zero luminance pop.
 #[inline]
 pub(crate) fn apply_skin_bridge_palette(
     spec: LiquidBridgeSpec,
@@ -96,13 +97,18 @@ pub(crate) fn apply_skin_bridge_palette(
     palette: &IslandPalette,
 ) -> LiquidBridgeSpec {
     if style.is_cream_warm() || style.is_floating_cloud() {
-        spec.with_palette(
+        return spec.with_palette(
             color_to_bridge_rgba(palette.surface_bg),
             color_to_bridge_rgba(palette.surface_border),
-        )
-    } else {
-        spec
+        );
     }
+    let mut fill = color_to_bridge_rgba(palette.surface_bg);
+    if style == IslandStyleMode::LiquidGlass && spec.dark_mode && !spec.reduce_transparency {
+        // Match the composite opacity of `SurfaceMaterial::card` + `palette.surface_bg` in dark
+        // Liquid Glass while keeping the tuned specular lens `rim_rgba`.
+        fill[3] = fill[3].max(0.71);
+    }
+    spec.with_palette(fill, spec.rim_rgba)
 }
 
 /// Renders the GPU concave-eared Edge Notch surface silhouette via [`LiquidBridgeSpec`].
@@ -525,35 +531,20 @@ fn compact_trailing_cluster(s: &NanoIslandState, palette: &IslandPalette, width:
     has_child.then_some(cluster)
 }
 
-/// Renders the horizontal `Compact` NanoIsland capsule with adaptive truncation when
-/// `menubar_safe_width_dip` is constrained.
-pub fn render_compact_capsule(
+/// Builds the horizontal compact inner content (without outer shell chrome) for unified
+/// crossfade composition in [`super::bridge_layer::nano_island_view`].
+pub(crate) fn render_compact_inner(
     s: &NanoIslandState,
     palette: &IslandPalette,
-    rect: [f32; 4],
+    w: f32,
+    h: f32,
 ) -> El {
-    let copy = island_copy(s.locale);
-    let [x, y, w, h] = rect;
-    let radius = s.capsule_corner_radius_dip(rect);
     let icon_size = (h - 12.0).clamp(16.0, 24.0);
     let headline = compact_headline_text(s);
-    let reveal_opacity = ((s.edge_reveal.value() - 0.15) / 0.85).clamp(0.0, 1.0);
-    let collapse_opacity = if s.reduce_motion {
-        1.0
-    } else {
-        ((0.35 - s.expand_progress.value()) / 0.25).clamp(0.0, 1.0)
-    };
-    let content_opacity = reveal_opacity.min(collapse_opacity);
-
-    let use_v2_bar = (s.v2.enable_shelf_clip
-        || s.v2.enable_mail
-        || s.v2.enable_daily
-        || s.v2.enable_ai
-        || s.v2.enable_performance
-        || s.v2.enable_devices)
+    let use_v2_bar = (s.has_any_v2_module() || super::resident_bar::has_any_resident_slot(s))
         && !(s.config.show_system_hud && s.system_hud.is_some());
 
-    let content = if use_v2_bar {
+    if use_v2_bar {
         super::resident_bar::render_resident_slots(s, w, palette)
     } else {
         let mut legacy = row()
@@ -579,7 +570,27 @@ pub fn render_compact_capsule(
             legacy = legacy.child(trailing);
         }
         legacy
+    }
+}
+
+/// Renders the horizontal `Compact` NanoIsland capsule with adaptive truncation when
+/// `menubar_safe_width_dip` is constrained.
+pub fn render_compact_capsule(
+    s: &NanoIslandState,
+    palette: &IslandPalette,
+    rect: [f32; 4],
+) -> El {
+    let copy = island_copy(s.locale);
+    let [x, y, w, h] = rect;
+    let radius = s.capsule_corner_radius_dip(rect);
+    let reveal_opacity = ((s.edge_reveal.value() - 0.15) / 0.85).clamp(0.0, 1.0);
+    let collapse_opacity = if s.reduce_motion {
+        1.0
+    } else {
+        ((0.45 - s.expand_progress.value()) / 0.25).clamp(0.0, 1.0)
     };
+    let content_opacity = reveal_opacity.min(collapse_opacity);
+    let content = render_compact_inner(s, palette, w, h);
 
     let base = el()
         .key("island-primary-shell")
@@ -613,16 +624,11 @@ pub fn render_compact_capsule(
 
     let dark = s.effective_dark();
     let effective_notch = s.is_effective_edge_notch();
-    let clip_r = if effective_notch {
-        (h * 0.44).clamp(10.0, 16.0)
-    } else {
-        radius
-    };
     let clipped_content = el()
         .key("island-compact-clip")
         .w_full()
         .h_full()
-        .clip_rounded(clip_r)
+        .clip_rounded(radius)
         .opacity(content_opacity)
         .motion(Spring::NONE)
         .child(content);
@@ -635,7 +641,7 @@ pub fn render_compact_capsule(
         return base
             .child(island_notch_background(
                 (w, h),
-                clip_r,
+                radius,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,
@@ -656,33 +662,16 @@ pub fn render_compact_capsule(
     )
 }
 
-/// Renders the vertical stacked compact rail (`38..42 × 140..196 DIP`) for `LeftVertical` and
-/// `RightVertical` dock modes.
-pub fn render_vertical_capsule(
+/// Builds the vertical stacked compact inner content (without outer shell chrome) for unified
+/// crossfade composition in [`super::bridge_layer::nano_island_view`].
+pub(crate) fn render_vertical_inner(
     s: &NanoIslandState,
     palette: &IslandPalette,
-    rect: [f32; 4],
+    w: f32,
+    h: f32,
 ) -> El {
-    let copy = island_copy(s.locale);
-    let [x, y, w, h] = rect;
-    let radius = s.capsule_corner_radius_dip(rect);
     let glyph_size = (w - 14.0).clamp(18.0, 26.0);
-    let reveal_opacity = ((s.edge_reveal.value() - 0.15) / 0.85).clamp(0.0, 1.0);
-    let collapse_opacity = if s.reduce_motion {
-        1.0
-    } else {
-        ((0.35 - s.expand_progress.value()) / 0.25).clamp(0.0, 1.0)
-    };
-    let content_opacity = reveal_opacity.min(collapse_opacity);
-
-    let use_v2_vertical = s.v2.enable_shelf_clip
-        || s.v2.enable_mail
-        || s.v2.enable_daily
-        || s.v2.enable_ai
-        || s.v2.enable_performance
-        || s.v2.enable_devices;
-
-    let stack = if use_v2_vertical {
+    if s.has_any_v2_module() || super::resident_bar::has_any_resident_slot(s) {
         super::resident_bar::render_vertical_resident_slots(s, h, palette)
     } else {
         let mut legacy = col()
@@ -736,7 +725,27 @@ pub fn render_vertical_capsule(
                 .radius(1.5)
                 .fill(palette.divider),
         )
+    }
+}
+
+/// Renders the vertical stacked compact rail (`38..42 × 140..196 DIP`) for `LeftVertical` and
+/// `RightVertical` dock modes.
+pub fn render_vertical_capsule(
+    s: &NanoIslandState,
+    palette: &IslandPalette,
+    rect: [f32; 4],
+) -> El {
+    let copy = island_copy(s.locale);
+    let [x, y, w, h] = rect;
+    let radius = s.capsule_corner_radius_dip(rect);
+    let reveal_opacity = ((s.edge_reveal.value() - 0.15) / 0.85).clamp(0.0, 1.0);
+    let collapse_opacity = if s.reduce_motion {
+        1.0
+    } else {
+        ((0.45 - s.expand_progress.value()) / 0.25).clamp(0.0, 1.0)
     };
+    let content_opacity = reveal_opacity.min(collapse_opacity);
+    let stack = render_vertical_inner(s, palette, w, h);
 
     let base = el()
         .key("island-primary-shell")
@@ -770,16 +779,11 @@ pub fn render_vertical_capsule(
 
     let dark = s.effective_dark();
     let effective_notch = s.is_effective_edge_notch();
-    let clip_r = if effective_notch {
-        (w * 0.40).clamp(12.0, 18.0)
-    } else {
-        radius
-    };
     let clipped_stack = el()
         .key("island-vertical-clip")
         .w_full()
         .h_full()
-        .clip_rounded(clip_r)
+        .clip_rounded(radius)
         .opacity(content_opacity)
         .motion(Spring::NONE)
         .child(stack);
@@ -792,7 +796,7 @@ pub fn render_vertical_capsule(
         return base
             .child(island_notch_background(
                 (w, h),
-                clip_r,
+                radius,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,

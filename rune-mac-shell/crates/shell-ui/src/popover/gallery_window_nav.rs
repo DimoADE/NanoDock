@@ -9,7 +9,7 @@ use shell_widget_ir::{SfSymbol, WidgetCategory};
 
 use crate::{
     UiLocale,
-    colors::gallery_mist_palette,
+    colors::{gallery_mist_palette, gallery_preview_stage_rim, gallery_preview_stage_shadow},
     settings_window::Label,
     widget_renderer::icon_for_sf_symbol,
 };
@@ -127,6 +127,60 @@ pub(super) fn gallery_misty_backdrop(
         );
     }
     layer
+}
+
+/// Outer inset and rounded container framing the right-hand preview pane so its misty backdrop
+/// reads as a soft, natural floating stage rather than a hard-edged rectangle.
+pub(super) fn gallery_preview_stage_shell(
+    preview_w: f32,
+    body_h: f32,
+    liquid_glass: bool,
+    dark: bool,
+    reduced: bool,
+    plain_fill: Color,
+    children: Vec<El>,
+) -> El {
+    const INSET_T: f32 = 14.0;
+    const INSET_R: f32 = 14.0;
+    const INSET_B: f32 = 14.0;
+    const STAGE_RADIUS: f32 = 22.0;
+
+    let stage_w = (preview_w - INSET_R).max(1.0);
+    let stage_h = (body_h - INSET_T - INSET_B).max(1.0);
+    let mut stage = col()
+        .key("gallery-preview-pane")
+        .w(stage_w)
+        .h(stage_h)
+        .min_h(0.)
+        .padding(16.)
+        .gap(14.)
+        .radius(STAGE_RADIUS)
+        .clip_rounded(STAGE_RADIUS)
+        .border(1.0, gallery_preview_stage_rim(dark, reduced));
+
+    if liquid_glass {
+        stage = stage.child(gallery_misty_backdrop(stage_w, stage_h, dark, reduced, 0));
+    } else {
+        stage = stage.fill(plain_fill);
+    }
+    for child in children {
+        stage = stage.child(child);
+    }
+
+    let mut frame = el().w(stage_w).h(stage_h).radius(STAGE_RADIUS);
+    if !reduced {
+        frame = frame.shadow(4.0, 18.0, gallery_preview_stage_shadow(dark));
+    }
+    let frame = frame.child(stage);
+
+    col()
+        .w(preview_w)
+        .h(body_h)
+        .min_h(0.)
+        .pt(INSET_T)
+        .pr(INSET_R)
+        .pb(INSET_B)
+        .child(frame)
 }
 
 fn category_icon(category: WidgetCategory) -> &'static Icon {

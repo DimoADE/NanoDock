@@ -2,7 +2,7 @@
 pub use super::gallery_island_preview::gallery_poll;
 use super::{
     gallery_island::{GalleryIslandState, render_gallery_island_pane},
-    gallery_window_nav::{gallery_misty_backdrop, gallery_navigation},
+    gallery_window_nav::{gallery_misty_backdrop, gallery_navigation, gallery_preview_stage_shell},
     gallery_workshop::{WorkshopState, render_workshop_pane},
     widget_gallery::localized_size_label,
     widget_gallery_grid::render_widget_preview_card_styled,
@@ -43,7 +43,7 @@ const LIBRARY_ROW_STRIDE: f32 = LIBRARY_CARD_H + GAP;
 
 pub const SIZE: (f32, f32) = (1040., 658.);
 pub(super) const SIDEBAR_W: f32 = 204.;
-pub(super) const PREVIEW_W: f32 = 376.;
+pub(super) const PREVIEW_W: f32 = 388.;
 const DIVIDER: f32 = SIZE.0 - PREVIEW_W;
 const GAP: f32 = 12.;
 pub(super) const SIDEBAR_TOP_INSET: f32 = 16.;
@@ -852,27 +852,20 @@ impl Gallery {
             .child(spacer())
             .child(style_segment);
 
-        let base_panel = col()
-            .key("gallery-preview-pane")
-            .w(preview_w)
-            .h(body_h)
-            .min_h(0.)
-            .padding(18.)
-            .gap(14.);
-        let mut panel = if self.active_card_style().is_liquid_glass() {
-            base_panel
-                .clip_rounded(0.0)
-                .child(gallery_misty_backdrop(preview_w, body_h, self.dark, self.reduced, 0))
-        } else {
-            base_panel.fill(fg.alpha(if self.dark { 0.05 } else { 0.035 }))
-        }
-        .child(header)
-        .child(area_scroll);
-
+        let mut children = vec![header, area_scroll];
         if let Some(err) = &self.error {
-            panel = panel.child(text(err.clone()).color(fg));
+            children.push(text(err.clone()).color(fg));
         }
-        panel.child(self.preview_footer(fg, theme))
+        children.push(self.preview_footer(fg, theme));
+        gallery_preview_stage_shell(
+            preview_w,
+            body_h,
+            self.active_card_style().is_liquid_glass(),
+            self.dark,
+            self.reduced,
+            fg.alpha(if self.dark { 0.05 } else { 0.035 }),
+            children,
+        )
     }
 
     fn preview_footer(&self, fg: Color, theme: &MacTheme) -> El {

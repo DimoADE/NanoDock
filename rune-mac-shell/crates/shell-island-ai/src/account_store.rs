@@ -30,23 +30,14 @@ pub fn discover_local_ai_accounts() -> Vec<AiAccountConfig> {
     let now = now_unix_secs();
 
     if find_agy_executable().is_some() && antigravity_cli_state_dir().is_some() {
-        let mut gemini = AiAccountConfig::with_id(
-            "auto:antigravity:gemini",
+        let mut antigravity = AiAccountConfig::with_id(
+            "auto:antigravity",
             AiProviderKind::Antigravity,
-            "Antigravity · Gemini",
+            "Antigravity",
         );
-        gemini.pin_on_resident_bar = true;
-        gemini.custom_endpoint = Some("group:gemini".to_owned());
-        discovered.push(gemini);
-
-        let mut third_party = AiAccountConfig::with_id(
-            "auto:antigravity:3p",
-            AiProviderKind::Antigravity,
-            "Antigravity · Claude/GPT",
-        );
-        third_party.pin_on_resident_bar = false;
-        third_party.custom_endpoint = Some("group:3p".to_owned());
-        discovered.push(third_party);
+        antigravity.pin_on_resident_bar = true;
+        antigravity.custom_endpoint = None;
+        discovered.push(antigravity);
     }
 
     if has_readable_local_cache(AiProviderKind::Claude, now) {
@@ -88,6 +79,47 @@ const fn default_accounts_schema_version() -> u32 {
     ACCOUNTS_SCHEMA_VERSION
 }
 
+/// Consolidates legacy split `auto:antigravity:gemini` / `auto:antigravity:3p` accounts persisted
+/// by older builds into a single unified `auto:antigravity` account so Antigravity renders as one
+/// agent card with all 4 quota bars.
+fn migrate_legacy_split_antigravity(envelope: &mut PersistedAiAccounts) {
+    let has_split = envelope.accounts.iter().any(|a| {
+        a.account_id == "auto:antigravity:gemini" || a.account_id == "auto:antigravity:3p"
+    });
+    if !has_split {
+        return;
+    }
+    let already_unified = envelope
+        .accounts
+        .iter()
+        .any(|a| a.account_id == "auto:antigravity");
+    let any_pinned = envelope.accounts.iter().any(|a| {
+        (a.account_id == "auto:antigravity:gemini" || a.account_id == "auto:antigravity:3p")
+            && a.pin_on_resident_bar
+    });
+    let first_idx = envelope
+        .accounts
+        .iter()
+        .position(|a| {
+            a.account_id == "auto:antigravity:gemini" || a.account_id == "auto:antigravity:3p"
+        })
+        .unwrap_or(0);
+    envelope.accounts.retain(|a| {
+        a.account_id != "auto:antigravity:gemini" && a.account_id != "auto:antigravity:3p"
+    });
+    if !already_unified {
+        let mut unified = AiAccountConfig::with_id(
+            "auto:antigravity",
+            AiProviderKind::Antigravity,
+            "Antigravity",
+        );
+        unified.pin_on_resident_bar = any_pinned;
+        unified.custom_endpoint = None;
+        let idx = first_idx.min(envelope.accounts.len());
+        envelope.accounts.insert(idx, unified);
+    }
+}
+
 pub(crate) fn load_persisted_accounts_from_file(path: &Path) -> Result<PersistedAiAccounts, String> {
     if !path.exists() {
         return Ok(PersistedAiAccounts {
@@ -97,16 +129,19 @@ pub(crate) fn load_persisted_accounts_from_file(path: &Path) -> Result<Persisted
         });
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("读取 AI 账号配置失败: {e}"))?;
-    if let Ok(envelope) = serde_json::from_str::<PersistedAiAccounts>(&raw) {
-        return Ok(envelope);
-    }
-    let accounts = serde_json::from_str::<Vec<AiAccountConfig>>(&raw)
-        .map_err(|e| format!("解析 AI 账号配置失败: {e}"))?;
-    Ok(PersistedAiAccounts {
-        schema_version: ACCOUNTS_SCHEMA_VERSION,
-        accounts,
-        dismissed_auto_ids: Vec::new(),
-    })
+    let mut envelope = if let Ok(env) = serde_json::from_str::<PersistedAiAccounts>(&raw) {
+        env
+    } else {
+        let accounts = serde_json::from_str::<Vec<AiAccountConfig>>(&raw)
+            .map_err(|e| format!("解析 AI 账号配置失败: {e}"))?;
+        PersistedAiAccounts {
+            schema_version: ACCOUNTS_SCHEMA_VERSION,
+            accounts,
+            dismissed_auto_ids: Vec::new(),
+        }
+    };
+    migrate_legacy_split_antigravity(&mut envelope);
+    Ok(envelope)
 }
 
 pub(crate) fn save_accounts_to_file(

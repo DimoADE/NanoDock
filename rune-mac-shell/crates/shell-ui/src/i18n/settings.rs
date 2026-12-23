@@ -541,6 +541,10 @@ pub enum Label {
     IslandOtpHide300s, IslandMailOtpOnlyNotify, IslandMailSyncToServer,
     IslandDailyRemindBeforeMins, IslandRemind5m, IslandRemind15m, IslandRemind30m,
     IslandImShowPreview, IslandWirelessLowBatteryThreshold,
+    IslandSectionResidentBar, IslandShowResidentMusicWave, IslandResidentLyricTakeover,
+    IslandShowResidentAi, IslandShowResidentFocus, IslandShowResidentPerformance,
+    IslandShowResidentBluetooth, IslandShowResidentLiveActivity,
+    IslandResidentOverflowRotate, IslandShowImSideWing,
 }
 
 #[path = "settings_translations.rs"]

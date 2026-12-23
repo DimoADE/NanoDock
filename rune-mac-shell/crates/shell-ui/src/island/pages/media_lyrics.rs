@@ -2,10 +2,8 @@
 //!
 //! Content-first borderless minimalism — pure declarative Rune UI (zero inline RGBA, Gate 20).
 
-use std::time::Duration;
-
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, ScrollSpec, Spring, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, ScrollSpec, Spring, SurfaceFit, TextStyle, TxHandler, col, el, icon, row, text};
 
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::island::capsule::render_waveform_bars;
@@ -13,6 +11,8 @@ use crate::island::copy::{IslandCopy, island_copy};
 use crate::island::state::{
     IslandHudKind, IslandMediaActivity, NanoIslandState, format_media_time,
 };
+
+use super::{press_media_next, press_media_play_pause, press_media_prev, press_toggle_lyrics};
 
 #[inline]
 fn resolve_media_accent(s: &NanoIslandState, palette: &IslandPalette) -> Color {
@@ -171,10 +171,7 @@ fn render_lyrics_stage(
         .hover(palette.card_subtle_bg)
         .center_y()
         .hit()
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
-            state.show_lyrics_panel = !state.show_lyrics_panel;
-            tx.wake_after(Duration::ZERO);
-        })
+        .on_press(press_toggle_lyrics())
         .child(icon(&MacIcon::LYRICS_QUOTE, 11.5).color(if has_lyric {
             accent
         } else {
@@ -241,7 +238,7 @@ fn render_icon_btn(
     glyph: &'static Icon,
     fg: Color,
     hover: Color,
-    on_press: fn(&mut NanoIslandState, &mut Tx),
+    on_press: TxHandler,
 ) -> El {
     el().key(key)
         .role("button")
@@ -268,12 +265,7 @@ fn render_controls_row(
         &MacIcon::CHEVRON_LEFT,
         palette.text_primary,
         palette.pill_button_bg,
-        |state, tx| {
-            if let Some(cb) = &state.callbacks.on_media_prev {
-                cb();
-            }
-            tx.wake_after(Duration::ZERO);
-        },
+        press_media_prev(),
     );
     let next = render_icon_btn(
         "island-media-v2-next",
@@ -281,12 +273,7 @@ fn render_controls_row(
         &MacIcon::CHEVRON_RIGHT,
         palette.text_primary,
         palette.pill_button_bg,
-        |state, tx| {
-            if let Some(cb) = &state.callbacks.on_media_next {
-                cb();
-            }
-            tx.wake_after(Duration::ZERO);
-        },
+        press_media_next(),
     );
     let lyrics_btn = render_icon_btn(
         "island-media-v2-lyrics-toggle",
@@ -294,10 +281,7 @@ fn render_controls_row(
         &MacIcon::LYRICS_QUOTE,
         if show_lyrics { accent } else { palette.text_muted },
         palette.pill_button_bg,
-        |state, tx| {
-            state.show_lyrics_panel = !state.show_lyrics_panel;
-            tx.wake_after(Duration::ZERO);
-        },
+        press_toggle_lyrics(),
     );
     let play_btn = el()
         .key("island-media-v2-play-pause")
@@ -308,15 +292,7 @@ fn render_controls_row(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
-            if let Some(m) = &mut state.media {
-                m.playing = !m.playing;
-            }
-            if let Some(cb) = &state.callbacks.on_media_play_pause {
-                cb();
-            }
-            tx.wake_after(Duration::ZERO);
-        })
+        .on_press(press_media_play_pause())
         .child(icon(if playing { &MacIcon::PAUSE } else { &MacIcon::PLAY }, 17.0).color(accent));
 
     row()

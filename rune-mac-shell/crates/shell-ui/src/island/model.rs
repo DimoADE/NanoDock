@@ -19,8 +19,10 @@ pub const ISLAND_PAGE_DAILY: &str = "__daily__";
 pub const ISLAND_PAGE_AI: &str = "__ai__";
 /// Built-in page ID for the System Performance, Top Processes & Dev Ports page.
 pub const ISLAND_PAGE_PERFORMANCE: &str = "__performance__";
-/// Built-in page ID for the Wireless Peripherals, IM Unread & Privacy page.
+/// Built-in page ID for the Bluetooth & Network page.
 pub const ISLAND_PAGE_DEVICES: &str = "__devices__";
+/// Built-in page ID for the IM Messages & Privacy Guard page.
+pub const ISLAND_PAGE_MESSAGES: &str = "__messages__";
 /// Built-in page ID for the Live Network Speed carousel page.
 pub const ISLAND_PAGE_NETWORK: &str = "__network__";
 /// Cooldown (seconds) between discrete wheel page flips to prevent trackpad multi-skip.
@@ -52,6 +54,8 @@ pub const ISLAND_COMPACT_W_DIP: f32 = 240.0;
 pub const ISLAND_COMPACT_H_DIP: f32 = 34.0;
 /// Minimum horizontal compact capsule width when menubar center space is tight.
 pub const ISLAND_COMPACT_MIN_W_DIP: f32 = 124.0;
+/// Maximum elastic horizontal compact capsule width in DIP before overflow pagination activates.
+pub const ISLAND_COMPACT_MAX_W_DIP: f32 = 480.0;
 /// Default vertical compact capsule width in DIP (`38..=42`).
 pub const ISLAND_VERTICAL_W_DIP: f32 = 40.0;
 /// Default vertical compact capsule height in DIP (`140..=196`).
@@ -60,10 +64,16 @@ pub const ISLAND_VERTICAL_H_DIP: f32 = 168.0;
 pub const ISLAND_EXPANDED_W_DIP: f32 = 356.0;
 /// Default expanded interactive card height in DIP (includes bottom pagination dots).
 pub const ISLAND_EXPANDED_H_DIP: f32 = 200.0;
-/// Default standalone detached floating module width in DIP.
-pub const ISLAND_DETACHED_W_DIP: f32 = 196.0;
-/// Default standalone detached floating module height in DIP.
-pub const ISLAND_DETACHED_H_DIP: f32 = 82.0;
+/// Default standalone detached floating full-card width in DIP (matches v2 Expanded card).
+pub const ISLAND_DETACHED_W_DIP: f32 = 460.0;
+/// Default standalone detached floating full-card height in DIP (matches v2 Expanded card).
+pub const ISLAND_DETACHED_H_DIP: f32 = 268.0;
+/// Gap (DIP) between the primary island capsule/card and the external IM unread side-wing capsule.
+pub const ISLAND_IM_WING_GAP_DIP: f32 = 6.0;
+/// Width (DIP) of the vertical IM unread side-wing capsule when the main island is Expanded.
+pub const ISLAND_IM_WING_EXPANDED_W_DIP: f32 = 32.0;
+/// Rotation interval (seconds) for cycling overflowing compact resident bar pages.
+pub const ISLAND_RESIDENT_ROTATE_SECS: f32 = 8.0;
 
 /// Visual & interaction lifecycle phase of NanoIsland.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -480,11 +490,21 @@ pub struct NanoIslandV2Config {
     pub enable_ai: bool,
     pub enable_performance: bool,
     pub enable_devices: bool,
+    pub enable_messages: bool,
     pub oled_pixel_shift: bool,
     pub exclude_from_capture: bool,
     pub show_resident_clock: bool,
     pub show_resident_lunar: bool,
     pub show_resident_weather: bool,
+    pub show_resident_music_wave: bool,
+    pub resident_lyric_takeover: bool,
+    pub show_resident_ai: bool,
+    pub show_resident_focus: bool,
+    pub show_resident_performance: bool,
+    pub show_resident_bluetooth: bool,
+    pub show_resident_live_activity: bool,
+    pub resident_overflow_rotate: bool,
+    pub show_im_side_wing: bool,
     pub page_order: Vec<String>,
     pub resident_order: Vec<shell_island_core::IslandResidentKind>,
 }
@@ -498,11 +518,21 @@ impl Default for NanoIslandV2Config {
             enable_ai: false,
             enable_performance: false,
             enable_devices: false,
+            enable_messages: false,
             oled_pixel_shift: false,
             exclude_from_capture: false,
             show_resident_clock: true,
             show_resident_lunar: false,
             show_resident_weather: true,
+            show_resident_music_wave: true,
+            resident_lyric_takeover: false,
+            show_resident_ai: true,
+            show_resident_focus: true,
+            show_resident_performance: true,
+            show_resident_bluetooth: true,
+            show_resident_live_activity: true,
+            resident_overflow_rotate: true,
+            show_im_side_wing: true,
             page_order: shell_island_core::DEFAULT_PAGE_ORDER
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -513,7 +543,7 @@ impl Default for NanoIslandV2Config {
 }
 
 impl NanoIslandV2Config {
-    /// Returns a preset with all 6 modular v2 pages enabled (used by runtime defaults & studio).
+    /// Returns a preset with all 7 modular v2 pages enabled (used by runtime defaults & studio).
     pub fn all_enabled() -> Self {
         Self {
             enable_shelf_clip: true,
@@ -522,6 +552,7 @@ impl NanoIslandV2Config {
             enable_ai: true,
             enable_performance: true,
             enable_devices: true,
+            enable_messages: true,
             ..Self::default()
         }
     }

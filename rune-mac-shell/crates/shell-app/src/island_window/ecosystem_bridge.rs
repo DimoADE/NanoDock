@@ -675,11 +675,15 @@ pub(crate) fn format_builtin_page_summary(
                 .iter()
                 .filter(|d| d.connected)
                 .count();
+            let net_tag = if snap.perf.proxy.tun_active { "TUN" } else { "直连" };
+            Some(format!("{connected} 台外设 · 网络{net_tag}"))
+        }
+        "__messages__" => {
             let unread_im: u32 = snap.devices.im_unreads.iter().map(|u| u.unread_count).sum();
             Some(if snap.devices.privacy.any_active() {
-                format!("隐私硬件占用中 · {connected} 台外设 · {unread_im} 条消息")
+                format!("隐私硬件占用中 · {unread_im} 条未读消息")
             } else {
-                format!("{connected} 台外设 · {unread_im} 条未读消息")
+                format!("{unread_im} 条未读消息 · 隐私守护中")
             })
         }
         _ => None,

@@ -724,3 +724,23 @@ pub fn gallery_liquid_stage_gradient(dark: bool, reduce_transparency: bool) -> (
     let p = gallery_mist_palette(dark, reduce_transparency);
     (p.base_top, p.base_bot)
 }
+
+/// Delicate outer hairline border for the rounded right-hand Widget Library preview stage so its
+/// curved silhouette integrates softly against the window surface.
+pub fn gallery_preview_stage_rim(dark: bool, reduce_transparency: bool) -> Color {
+    match (dark, reduce_transparency) {
+        (true, true) => srgb_rgba(255, 255, 255, 0.14),
+        (true, false) => srgb_rgba(255, 255, 255, 0.09),
+        (false, true) => srgb_rgba(24, 32, 48, 0.14),
+        (false, false) => srgb_rgba(255, 255, 255, 0.72),
+    }
+}
+
+/// Soft ambient outer shadow color for the floating rounded Widget Library preview stage.
+pub fn gallery_preview_stage_shadow(dark: bool) -> Color {
+    if dark {
+        srgb_rgba(0, 0, 0, 0.24)
+    } else {
+        srgb_rgba(88, 108, 152, 0.09)
+    }
+}

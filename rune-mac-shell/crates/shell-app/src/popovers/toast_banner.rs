@@ -113,8 +113,17 @@ fn estimate_content_size_from_rects(
     }
     (
         TOAST_BANNER_WIDTH_DIP,
-        max_bottom.max(TOAST_BANNER_DEFAULT_HEIGHT_DIP).ceil(),
+        (max_bottom + 2.0).max(TOAST_BANNER_DEFAULT_HEIGHT_DIP).ceil(),
     )
+}
+
+#[inline]
+pub(crate) fn rune_size_needs_update(
+    last_requested: Option<(f32, f32)>,
+    target_dip: (f32, f32),
+) -> bool {
+    last_requested
+        .is_none_or(|(w, h)| (w - target_dip.0).abs() > 0.5 || (h - target_dip.1).abs() > 0.5)
 }
 
 /// Resolved synchronous Win32 -> Rune geometry synchronization plan for the toast banner window.
@@ -133,12 +142,7 @@ impl ToastGeometrySyncPlan {
     }
 }
 
-/// Computes whether and how the toast banner HWND must synchronously notify winit/Rune of DPI
-/// scale and physical viewport dimensions after a placement update.
-///
-/// A mismatch between `rune_scale` and `placement.dpi_scale` never skips geometry sync: it arms
-/// both `needs_dpi_sync` and `needs_geometry_sync` so `notify_window_geometry_sync_at` delivers
-/// `WM_DPICHANGED`, reconciles exact physical bounds, and delivers `WM_SIZE` in order.
+/// Computes whether the toast banner HWND must notify winit/Rune of DPI and physical bounds.
 pub(crate) fn compute_toast_geometry_sync_plan(
     placement: ToastBannerPlacement,
     rune_scale: Option<f64>,
@@ -216,6 +220,7 @@ pub struct ToastBannerController {
     active_monitor: Option<CursorMonitorInfo>,
     last_placement: Option<ToastBannerPlacement>,
     last_synced_geometry: Option<(RectPx, u32)>,
+    last_requested_rune_size_dip: Option<(f32, f32)>,
     last_hit_rects_dip: Vec<[f32; 4]>,
     last_backdrop_rects_dip: Vec<[f32; 4]>,
     visible_atomic: Arc<AtomicBool>,
@@ -237,6 +242,7 @@ impl ToastBannerController {
             active_monitor: None,
             last_placement: None,
             last_synced_geometry: None,
+            last_requested_rune_size_dip: None,
             last_hit_rects_dip: Vec::new(),
             last_backdrop_rects_dip: Vec::new(),
             visible_atomic: Arc::new(AtomicBool::new(false)),
@@ -275,19 +281,15 @@ impl ToastBannerController {
         })
     }
 
-    /// Synchronizes winit/Rune's DPI scale and physical swapchain viewport immediately after the
-    /// native layered toast HWND has been sized/positioned to `placement`.
-    ///
-    /// Because `ToastBannerSurfaceController::present_or_hide` updates the layered input mask via
-    /// `UpdateLayeredWindow(Some(&size))` (which changes HWND dimensions without emitting
-    /// `WM_SIZE`) before `SetWindowPos`, relying on `SetWindowPos` or `WindowHandle::resize_instant`
-    /// leaves Rune's viewport stuck at the initial single-card height. Delivering a synchronous
-    /// `notify_window_geometry_sync_at` guarantees DPI sync + exact rect reconciliation + `WM_SIZE`
-    /// on every card-stack growth/shrink and DPI transition.
+    /// Syncs Rune's logical viewport (`WindowHandle::resize_instant` + `set_position`) and Win32
+    /// DPI/physical bounds (`notify_window_geometry_sync_at`) so multi-card growth never stalls.
     fn sync_window_geometry(&mut self, placement: ToastBannerPlacement, pending_dpi_seen: bool) {
         let Some(hwnd) = self.surface.as_ref().map(|s| s.hwnd()).filter(|&h| h != 0) else {
             return;
         };
+        let target_size_dip = placement.outer_window_size_dip;
+        let rune_size_changed =
+            rune_size_needs_update(self.last_requested_rune_size_dip, target_size_dip);
         let rune_scale = self.window_handle.as_ref().and_then(WindowHandle::scale);
         let hwnd_scale = get_hwnd_dpi_scale(hwnd).max(0.5);
         let live_rect = get_window_rect_px(hwnd);
@@ -301,10 +303,15 @@ impl ToastBannerController {
         ) else {
             return;
         };
-        if !plan.needs_geometry_sync {
+        if !plan.needs_geometry_sync && !rune_size_changed {
             return;
         }
         let rect = plan.outer_rect_px;
+        if let Some(wh) = &self.window_handle {
+            wh.resize_instant(target_size_dip);
+            wh.set_position((rect.left, rect.top));
+            self.last_requested_rune_size_dip = Some(target_size_dip);
+        }
         match notify_window_geometry_sync_at(
             hwnd,
             rect.left,
@@ -339,6 +346,7 @@ impl ToastBannerController {
     ) {
         self.window_handle = Some(handle.clone());
         self.last_synced_geometry = None;
+        self.last_requested_rune_size_dip = None;
         runtime.register_own_hwnd(hwnd);
         runtime.set_toast_banner_hwnd(hwnd);
 
@@ -376,10 +384,7 @@ impl ToastBannerController {
                 ));
             }
         } else if self.pending_show {
-            // `submit_banner` woke this windowless surface before `update()` emitted its first
-            // `on_rects_changed`; pre-size/position AND release `WM_PAINT` suppression + `SW_HIDE`
-            // (keeping click-through and backdrop hidden) so Rune pumps Frame 0 and drains the
-            // queued `push_with_policy` update.
+            // Pre-size/show windowless surface before first `on_rects_changed` so Frame 0 pumps.
             let placement = self.last_placement.unwrap_or_else(|| {
                 let monitor = *self
                     .active_monitor
@@ -432,6 +437,7 @@ impl ToastBannerController {
         }
         self.window_handle = None;
         self.last_synced_geometry = None;
+        self.last_requested_rune_size_dip = None;
         if !self.pending_show {
             self.last_placement = None;
             self.active_monitor = None;
@@ -439,9 +445,25 @@ impl ToastBannerController {
         }
     }
 
-    /// Frame-locked DirectComposition `HostBackdrop` sync invoked from Rune's `.on_frame_drawn`.
-    pub fn on_frame_drawn(&mut self, reduce_transparency: bool) {
+    /// Frame-locked DirectComposition `HostBackdrop` sync and SwapChain viewport drift guard.
+    pub fn on_frame_drawn(
+        &mut self,
+        reduce_transparency: bool,
+        drawn_viewport_dip: Option<(f32, f32)>,
+    ) {
         self.reduce_transparency = reduce_transparency;
+        if let (Some((vw, vh)), Some(placement)) = (drawn_viewport_dip, self.last_placement)
+            && let Some(wh) = &self.window_handle
+        {
+            let (tw, th) = placement.outer_window_size_dip;
+            if (vw - tw).abs() > 1.5 || (vh - th).abs() > 1.5 {
+                let rect = placement.outer_window_rect_px;
+                wh.resize_instant((tw, th));
+                wh.set_position((rect.left, rect.top));
+                self.last_requested_rune_size_dip = Some((tw, th));
+                self.banner_handle.wake();
+            }
+        }
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -570,6 +592,7 @@ impl ToastBannerController {
                     self.sync_window_geometry(placement, pending_dpi_seen);
                 } else {
                     self.last_synced_geometry = None;
+                    self.last_requested_rune_size_dip = None;
                 }
             }
         } else {
@@ -586,6 +609,7 @@ impl ToastBannerController {
         self.active_monitor = None;
         self.last_placement = None;
         self.last_synced_geometry = None;
+        self.last_requested_rune_size_dip = None;
         self.last_hit_rects_dip.clear();
         self.last_backdrop_rects_dip.clear();
         if let Some(surface) = self.surface.as_mut() {
@@ -635,13 +659,8 @@ impl ToastBannerController {
         }
     }
 
-    /// Submits an incoming notification payload under `policy` (`3.3` gating) onto the Rune UI
-    /// thread without ever blocking the caller.
-    ///
-    /// Mirrors [`super::VolumeHudController::show`]: because the toast banner window uses
-    /// `.windowless().release_gpu_when_closed()`, controller-side `set_position` + `show()` is
-    /// issued immediately after queuing `banner_handle.update(...)` whenever the banner should
-    /// appear so Rune creates the HWND and drains the queued `push_with_policy` update.
+    /// Submits an incoming notification payload under `policy` onto the Rune UI thread without
+    /// blocking, waking the windowless surface immediately when eligible.
     pub fn submit_banner(
         controller: &Arc<Mutex<Self>>,
         runtime: &ShellRuntime,
@@ -800,13 +819,8 @@ pub fn build_toast_banner_callbacks(
     }
 }
 
-/// Processes a single incoming [`WpnEvent`] off the UI thread (invoked by `WpnServiceHandle`'s
-/// dispatch thread):
-/// 1. Hydrates `48×48` RGBA icon off the UI thread (`wpn_notification_to_system_item_on_mta`).
-/// 2. Updates shell-owned Notification Center history & Dock unread red badges (0 SQLite polling).
-/// 3. Refreshes Notification Center popover in-place if open.
-/// 4. Evaluates 3.3 presentation gating (`QUNS 3/4` + DND + `user_originally_disabled`) and pushes
-///    to `ToastBannerController` when eligible.
+/// Processes an incoming [`WpnEvent`] off the UI thread: hydrates icon, updates Notification
+/// Center & badges, refreshes open popovers, and submits eligible cards to `ToastBannerController`.
 pub fn handle_incoming_wpn_event(
     event: WpnEvent,
     runtime: &Arc<ShellRuntime>,
@@ -827,6 +841,9 @@ pub fn handle_incoming_wpn_event(
                 .or_else(|| runtime.resolve_notification_fallback_icon(&sys_item));
 
             let _snap = runtime.apply_wpn_event(&event, Some(sys_item), removed_from_native);
+            if matches!(&event, WpnEvent::Added(_)) {
+                runtime.ingest_island_im_notification_ex(&notif.aumid, &notif.app_name, &notif.title, &notif.body, true);
+            }
             runtime.refresh_wpn_badges_from_db();
             refresh_notification_center_if_open(runtime, popovers);
 
@@ -899,13 +916,7 @@ pub fn convert_shell_tray_balloon_event(
     convert_tray_balloon(&balloon)
 }
 
-/// Handles a live `Shell_NotifyIconW(NIF_INFO)` balloon notification (or empty-body withdrawal)
-/// emitted by `TrayTracker` / `tray_tap.dll`:
-/// - Non-empty `body`: writes to Notification Center and submits to [`ToastBannerController`]
-///   (which fires `NIN_BALLOONSHOW` on presentation, `NIN_BALLOONUSERCLICK` on click, and
-///   `NIN_BALLOONTIMEOUT` on close/expiry).
-/// - Empty `body`: immediately withdraws any active banner card matching `(aumid, tag)` and
-///   clears matching balloon items from Notification Center.
+/// Handles a live `Shell_NotifyIconW(NIF_INFO)` balloon notification or empty-body withdrawal.
 pub fn handle_incoming_tray_balloon(
     event: ShellTrayBalloonEvent,
     runtime: &Arc<ShellRuntime>,
@@ -931,6 +942,7 @@ pub fn handle_incoming_tray_balloon(
 
             let added_ev = WpnEvent::Added((*notif).clone());
             let _snap = runtime.apply_wpn_event(&added_ev, Some(sys_item), false);
+            runtime.ingest_island_im_notification_ex(&notif.aumid, &notif.app_name, &notif.title, &notif.body, true);
             refresh_notification_center_if_open(runtime, popovers);
 
             if let Some(ctrl) = toast_banner {

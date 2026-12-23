@@ -13,6 +13,7 @@ pub enum IslandModuleId {
     Ai,
     Performance,
     Devices,
+    Messages,
     Network,
     Plugin(String),
 }
@@ -28,6 +29,7 @@ impl IslandModuleId {
             Self::Ai => "__ai__".to_owned(),
             Self::Performance => "__performance__".to_owned(),
             Self::Devices => "__devices__".to_owned(),
+            Self::Messages => "__messages__".to_owned(),
             Self::Network => "__network__".to_owned(),
             Self::Plugin(id) => format!("plugin:{id}"),
         }
@@ -44,6 +46,7 @@ impl IslandModuleId {
             "__ai__" => Some(Self::Ai),
             "__performance__" => Some(Self::Performance),
             "__devices__" => Some(Self::Devices),
+            "__messages__" => Some(Self::Messages),
             "__network__" => Some(Self::Network),
             other => {
                 let id = other.strip_prefix("plugin:").unwrap_or(other).trim();
@@ -53,7 +56,7 @@ impl IslandModuleId {
     }
 }
 
-/// Default ordered built-in page keys matching Daozai ergonomics + NanoDock ecosystem.
+/// Default ordered built-in page keys grouped by cohesion & content volume.
 pub const DEFAULT_PAGE_ORDER: &[&str] = &[
     "__media__",
     "__daily__",
@@ -62,6 +65,7 @@ pub const DEFAULT_PAGE_ORDER: &[&str] = &[
     "__ai__",
     "__performance__",
     "__devices__",
+    "__messages__",
 ];
 
 /// Resident compact-capsule status slots (reorderable & toggleable, mirroring Daozai `bar_layout`).

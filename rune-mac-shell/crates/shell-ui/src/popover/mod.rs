@@ -24,6 +24,7 @@ mod widget_gallery;
 pub mod gallery_island;
 mod gallery_island_cards;
 pub mod gallery_island_catalog;
+mod gallery_island_full_cards;
 mod gallery_island_preview;
 pub mod gallery_window;
 mod gallery_window_nav;

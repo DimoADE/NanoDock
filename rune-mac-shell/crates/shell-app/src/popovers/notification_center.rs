@@ -58,7 +58,14 @@ pub fn build_notification_center_state(runtime: &ShellRuntime) -> NotificationCe
             } else if let Some(fallback) = runtime.resolve_notification_fallback_icon(n) {
                 (format!("app:{group_key}"), Some(fallback))
             } else {
-                (format!("app:{group_key}"), None)
+                let semantic_key = if !n.app_id.trim().is_empty() {
+                    n.app_id.clone()
+                } else if !n.icon_key.trim().is_empty() {
+                    n.icon_key.clone()
+                } else {
+                    format!("app:{group_key}")
+                };
+                (semantic_key, None)
             };
             NotificationItemView {
                 id: n.id,

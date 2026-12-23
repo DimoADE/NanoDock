@@ -8,8 +8,8 @@ use shell_island_core::IslandAlertKind;
 
 use super::model::{
     ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP,
-    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, IslandBridgeAutoAnim, IslandPhase, IslandStepResult,
-    rect_edge_gap_dip_f32,
+    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_RESIDENT_ROTATE_SECS, IslandBridgeAutoAnim,
+    IslandPhase, IslandStepResult, rect_edge_gap_dip_f32,
 };
 use super::state::NanoIslandState;
 
@@ -22,10 +22,12 @@ pub(super) const ISLAND_DETACH_SPRING_RESPONSE_S: f32 = 0.34;
 pub(super) const ISLAND_DETACH_SPRING_DAMPING: f32 = 0.86;
 
 impl NanoIslandState {
-    /// Returns `true` while expand/collapse or edge-reveal springs are still in motion.
+    /// Returns `true` while expand/collapse, edge-reveal, or elastic compact-width springs are in motion.
     #[inline]
     pub fn is_bounds_animating(&self) -> bool {
-        self.expand_progress.is_animating() || self.edge_reveal.is_animating()
+        self.expand_progress.is_animating()
+            || self.edge_reveal.is_animating()
+            || self.compact_width_spring.is_animating()
     }
 
     #[inline]
@@ -33,6 +35,7 @@ impl NanoIslandState {
         self.expand_progress.is_animating()
             || self.edge_reveal.is_animating()
             || self.bridge_opacity.is_animating()
+            || self.compact_width_spring.is_animating()
             || self
                 .bridge_drag
                 .as_ref()
@@ -158,7 +161,38 @@ impl NanoIslandState {
                 }
             }
         }
+        structure_changed |= self.step_resident_rotation_timer(dt);
         structure_changed
+    }
+
+    fn step_resident_rotation_timer(&mut self, dt: f32) -> bool {
+        let can_rotate = self.v2.resident_overflow_rotate
+            && self.phase == IslandPhase::Compact
+            && !self.config.dock_mode.is_vertical()
+            && self.bridge_drag.is_none()
+            && super::resident_bar::resident_bar_has_overflow(
+                self,
+                super::resident_bar::compact_max_width_dip(self),
+            );
+        if can_rotate {
+            match self.resident_rotation_timer_secs.as_mut() {
+                Some(rem) => {
+                    *rem -= dt;
+                    if *rem <= 0.0 {
+                        self.resident_rotation_epoch =
+                            self.resident_rotation_epoch.wrapping_add(1);
+                        *rem = ISLAND_RESIDENT_ROTATE_SECS;
+                        return true;
+                    }
+                }
+                None => {
+                    self.resident_rotation_timer_secs = Some(ISLAND_RESIDENT_ROTATE_SECS);
+                }
+            }
+        } else if self.resident_rotation_timer_secs.is_some() {
+            self.resident_rotation_timer_secs = None;
+        }
+        false
     }
 
     fn step_bridge_auto_anim(&mut self, dt: f32, rm: bool) -> (bool, bool) {
@@ -269,6 +303,20 @@ impl NanoIslandState {
             structure_changed |= (self.bridge_opacity.value() - prev).abs() > 1e-4;
             needs_frame |= self.bridge_opacity.is_animating();
         }
+        let desired_w = super::resident_bar::desired_compact_width_dip(self);
+        if (self.compact_width_spring.target - desired_w).abs() > 0.25 {
+            self.compact_width_spring
+                .set_target_with_motion(desired_w, rm);
+            if rm {
+                structure_changed = true;
+            }
+        }
+        if self.compact_width_spring.is_animating() {
+            let prev = self.compact_width_spring.value();
+            self.compact_width_spring.step_with_motion(dt, rm);
+            structure_changed |= (self.compact_width_spring.value() - prev).abs() > 0.05;
+            needs_frame |= self.compact_width_spring.is_animating();
+        }
         let (b_frame, b_changed) = self.step_bridge_auto_anim(dt, rm);
         (needs_frame || b_frame, structure_changed || b_changed)
     }
@@ -335,6 +383,7 @@ impl NanoIslandState {
                 self.leave_delay_secs,
                 self.auto_hide_timer_secs,
                 self.wake_banner_timer_secs,
+                self.resident_rotation_timer_secs,
                 self.system_hud.as_ref().map(|h| h.expires_in_secs),
                 ambient_wake_secs,
                 handoff_hold_secs,

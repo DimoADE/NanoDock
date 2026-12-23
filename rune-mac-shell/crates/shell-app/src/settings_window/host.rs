@@ -145,11 +145,7 @@ fn handle_change(
 
 // Keep transient slider changes out of the persistent store and layout tracker.
 fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
-    use Label::{Blur, DockBlur, IslandScalePercent, Size, Zoom};
-    if label == IslandScalePercent {
-        rt.preview_island_scale(value);
-        return;
-    }
+    use Label::{Blur, DockBlur, Size, Zoom};
     if !matches!(label, Blur | DockBlur | Size | Zoom) {
         return;
     }

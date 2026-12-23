@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use macos_kit::icons::MacIcon;
-use rune::{Cx, Drag, El, Phase, Spring, TextStyle, Transition, col, el, icon, row, spacer, text};
+use rune::{Cx, Drag, El, Phase, Spring, TextStyle, Transition, col, el, icon, row, text};
 use shell_widget_ir::{CallbackToken, WidgetRenderMode, WidgetTree};
 
 use crate::colors::{island_palette_for_style_tinted, island_rgb_color};
@@ -14,11 +14,14 @@ use crate::widget_renderer::{render_widget_tree_localized, resolve_widget_palett
 
 use super::capsule::{island_surface_chrome_with_blur, widget_background_for_island_style};
 use super::copy::island_copy;
-use super::expanded::stable_widget_instance_id;
+use super::expanded::{render_page_body, stable_widget_instance_id};
 pub use super::model::{ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_SHADOW_PAD_DIP};
 use super::state::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandDragPhase, IslandMediaActivity,
-    IslandNetworkActivity, IslandStyleMode, format_network_rate,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
+    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandDragPhase,
+    IslandHubActionCallback, IslandMediaActivity, IslandNetworkActivity, IslandSimpleCallback,
+    IslandStyleMode, NanoIslandConfig, NanoIslandState, NanoIslandV2Config,
 };
 
 pub type DetachedMergeCallback = Arc<dyn Fn(String) + Send + Sync>;
@@ -35,6 +38,10 @@ pub struct DetachedIslandCallbacks {
     pub on_drag_delta: Option<DetachedDragCallback>,
     pub on_drag_phase: Option<DetachedDragPhaseCallback>,
     pub on_widget_action: Option<DetachedWidgetActionCallback>,
+    pub on_hub_action: Option<IslandHubActionCallback>,
+    pub on_media_prev: Option<IslandSimpleCallback>,
+    pub on_media_play_pause: Option<IslandSimpleCallback>,
+    pub on_media_next: Option<IslandSimpleCallback>,
 }
 
 impl fmt::Debug for DetachedIslandCallbacks {
@@ -45,11 +52,15 @@ impl fmt::Debug for DetachedIslandCallbacks {
             .field("on_drag_delta", &self.on_drag_delta.is_some())
             .field("on_drag_phase", &self.on_drag_phase.is_some())
             .field("on_widget_action", &self.on_widget_action.is_some())
+            .field("on_hub_action", &self.on_hub_action.is_some())
+            .field("on_media_prev", &self.on_media_prev.is_some())
+            .field("on_media_play_pause", &self.on_media_play_pause.is_some())
+            .field("on_media_next", &self.on_media_next.is_some())
             .finish()
     }
 }
 
-/// Complete declarative state for one standalone detached floating island module.
+/// Complete declarative state for one standalone detached floating island full card (`460×268`).
 #[derive(Clone, Debug)]
 pub struct DetachedIslandState {
     pub widget_id: String,
@@ -65,7 +76,7 @@ pub struct DetachedIslandState {
     pub hovered: bool,
     pub merging_proximity: bool,
     /// When `true`, the main island's unified GPU Liquid Bridge canvas is actively rendering this
-    /// pill; the standalone window stays alive (preserving Win32 mouse capture) with zero visible
+    /// card; the standalone window stays alive (preserving Win32 mouse capture) with zero visible
     /// chrome until the drag either merges or pulls apart past `80 DIP`.
     pub hidden_for_bridge: bool,
     pub scale_percent: u32,
@@ -73,6 +84,11 @@ pub struct DetachedIslandState {
     pub instance_id: Option<u64>,
     pub album_accent_rgb: Option<[u8; 3]>,
     pub hub_summary: Option<String>,
+    pub hub: shell_island_core::IslandHubSnapshot,
+    pub enabled_catalog_cards: Vec<String>,
+    pub show_lyrics_panel: bool,
+    pub show_media_lyrics: bool,
+    pub show_network_speed: bool,
     pub tree: Option<WidgetTree>,
     pub media_fallback: Option<IslandMediaActivity>,
     pub network_fallback: Option<IslandNetworkActivity>,
@@ -80,7 +96,7 @@ pub struct DetachedIslandState {
 }
 
 impl DetachedIslandState {
-    /// Creates a standalone detached floating module state.
+    /// Creates a standalone detached floating full-card module state.
     pub fn new(widget_id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
             widget_id: widget_id.into(),
@@ -101,6 +117,11 @@ impl DetachedIslandState {
             instance_id: None,
             album_accent_rgb: None,
             hub_summary: None,
+            hub: shell_island_core::IslandHubSnapshot::default(),
+            enabled_catalog_cards: Vec::new(),
+            show_lyrics_panel: false,
+            show_media_lyrics: true,
+            show_network_speed: true,
             tree: None,
             media_fallback: None,
             network_fallback: None,
@@ -108,11 +129,44 @@ impl DetachedIslandState {
         }
     }
 
-    /// Computes scaled inner card `(width, height)` in DIP for this detached floating island.
+    /// Dispatches a modular v2 action locally (optimistic subtab/filter feedback) and forwards
+    /// it to the host `ModuleHub` via `callbacks.on_hub_action`.
+    pub fn dispatch_hub_action(&mut self, action: shell_island_core::IslandAction) {
+        use shell_island_core::{
+            AiAction, DailyAction, IslandAction, MailAction, SenseAction, ShelfAction,
+        };
+        match &action {
+            IslandAction::Shelf(ShelfAction::SwitchTab(tab)) => self.hub.shelf.active_tab = *tab,
+            IslandAction::Mail(MailAction::SetFilter(f)) => self.hub.mail.filter = *f,
+            IslandAction::Daily(DailyAction::SetSubTab(tab)) => {
+                self.hub.daily.active_subtab = *tab;
+            }
+            IslandAction::Ai(AiAction::SetSubTab(tab)) => self.hub.ai.active_subtab = *tab,
+            IslandAction::Sense(SenseAction::SetPerfSubTab(tab)) => {
+                self.hub.perf.active_subtab = *tab;
+            }
+            IslandAction::Sense(SenseAction::SetDevicesSubTab(tab)) => {
+                self.hub.devices.active_subtab = (*tab).min(1);
+            }
+            IslandAction::Sense(SenseAction::SetMessagesSubTab(tab)) => {
+                self.hub.devices.messages_subtab = (*tab).min(1);
+            }
+            IslandAction::DismissAlert(id)
+                if self.hub.active_alert.as_ref().is_some_and(|a| a.id == *id) =>
+            {
+                self.hub.active_alert = None;
+            }
+            _ => {}
+        }
+        if let Some(cb) = &self.callbacks.on_hub_action {
+            cb(action);
+        }
+    }
+
+    /// Computes inner full-card `(width, height)` in DIP (`460×268`, scale locked to `1.0`).
     #[inline]
     pub fn size_dip(&self) -> (f32, f32) {
-        let scale = self.scale_percent.clamp(80, 140) as f32 / 100.0;
-        (ISLAND_DETACHED_W_DIP * scale, ISLAND_DETACHED_H_DIP * scale)
+        (ISLAND_DETACHED_W_DIP, ISLAND_DETACHED_H_DIP)
     }
 
     /// Computes outer transparent window canvas `(width, height)` in DIP including
@@ -196,7 +250,7 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
         .child(el().size(6.0, 6.0).radius(3.0).fill(accent))
         .child(
             text(s.title.clone())
-                .font(TextStyle::new(11.0, 620.0))
+                .font(TextStyle::new(11.5, 650.0))
                 .color(palette.text_primary)
                 .truncate()
                 .motion(Spring::NONE),
@@ -210,8 +264,8 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
         } else {
             copy.pin_module
         })
-        .size(20.0, 20.0)
-        .radius(10.0)
+        .size(22.0, 22.0)
+        .radius(11.0)
         .fill(if s.pinned {
             palette.accent_hud.alpha(0.24)
         } else {
@@ -226,7 +280,7 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
                 cb(state.widget_id.clone(), state.pinned);
             }
         })
-        .child(icon(&MacIcon::PIN, 11.0).color(if s.pinned {
+        .child(icon(&MacIcon::PIN, 11.5).color(if s.pinned {
             palette.accent_hud
         } else {
             palette.text_secondary
@@ -236,8 +290,8 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
         .key("detached-merge-btn")
         .role("button")
         .label(copy.merge_back)
-        .size(20.0, 20.0)
-        .radius(10.0)
+        .size(22.0, 22.0)
+        .radius(11.0)
         .fill(palette.pill_button_bg)
         .hover(palette.pill_button_hover)
         .center()
@@ -247,7 +301,7 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
                 cb(state.widget_id.clone());
             }
         })
-        .child(icon(&MacIcon::MERGE_BACK, 11.0).color(palette.text_primary));
+        .child(icon(&MacIcon::MERGE_BACK, 11.5).color(palette.text_primary));
 
     row()
         .key("detached-header")
@@ -257,6 +311,45 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
         .child(drag_handle)
         .child(pin_btn)
         .child(merge_btn)
+}
+
+#[inline]
+fn is_builtin_page_id(widget_id: &str) -> bool {
+    matches!(
+        widget_id,
+        ISLAND_PAGE_MEDIA
+            | "media"
+            | ISLAND_PAGE_SHELF_CLIP
+            | ISLAND_PAGE_MAIL
+            | ISLAND_PAGE_DAILY
+            | ISLAND_PAGE_AI
+            | ISLAND_PAGE_PERFORMANCE
+            | ISLAND_PAGE_DEVICES
+            | ISLAND_PAGE_MESSAGES
+            | ISLAND_PAGE_NETWORK
+            | "network"
+    )
+}
+
+fn build_detached_card_adapter(s: &DetachedIslandState) -> NanoIslandState {
+    let mut view = NanoIslandState::new(NanoIslandConfig {
+        style_mode: s.style_mode,
+        show_media_lyrics: s.show_media_lyrics,
+        show_network_speed: s.show_network_speed,
+        ..Default::default()
+    });
+    view.v2 = NanoIslandV2Config::all_enabled();
+    view.hub = s.hub.clone();
+    view.enabled_catalog_cards = s.enabled_catalog_cards.clone();
+    view.locale = s.locale;
+    view.dark_mode = s.dark_mode;
+    view.reduce_transparency = s.reduce_transparency;
+    view.reduce_motion = s.reduce_motion;
+    view.blur_percent = s.blur_percent;
+    view.show_lyrics_panel = s.show_lyrics_panel;
+    view.media = s.media_fallback.clone();
+    view.network = s.network_fallback;
+    view
 }
 
 fn render_detached_body(s: &DetachedIslandState) -> El {
@@ -296,54 +389,20 @@ fn render_detached_body(s: &DetachedIslandState) -> El {
             ));
     }
 
-    if let Some(media) = &s.media_fallback {
-        let primary = if media.title.trim().is_empty() {
-            copy.now_playing
-        } else {
-            media.title.as_str()
-        };
-        let secondary = if !media.lyric_line.trim().is_empty() {
-            media.lyric_line.as_str()
-        } else {
-            media.artist.as_str()
-        };
-        return col()
-            .key("detached-media-fallback")
-            .w_full()
-            .grow(1.0)
-            .gap(2.0)
-            .child(
-                text(primary)
-                    .font(TextStyle::new(12.0, 620.0))
-                    .color(palette.text_primary)
-                    .truncate(),
-            )
-            .child(
-                text(secondary)
-                    .font(TextStyle::new(10.5, 480.0))
-                    .color(palette.text_secondary)
-                    .truncate(),
-            );
+    let inner_w = (ISLAND_DETACHED_W_DIP - 28.0).max(200.0);
+    if is_builtin_page_id(&s.widget_id) {
+        let adapter = build_detached_card_adapter(s);
+        return render_page_body(&adapter, &s.widget_id, &palette, inner_w);
     }
 
-    if let Some(net) = &s.network_fallback {
-        return row()
-            .key("detached-network-fallback")
-            .w_full()
-            .grow(1.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(format_network_rate(net.down_kbps))
-                    .font(TextStyle::new(12.0, 640.0).features("'tnum' 1"))
-                    .color(palette.accent_network_down),
-            )
-            .child(spacer())
-            .child(
-                text(format_network_rate(net.up_kbps))
-                    .font(TextStyle::new(11.0, 560.0).features("'tnum' 1"))
-                    .color(palette.accent_network_up),
-            );
+    if s.media_fallback.is_some() {
+        let adapter = build_detached_card_adapter(s);
+        return render_page_body(&adapter, ISLAND_PAGE_MEDIA, &palette, inner_w);
+    }
+
+    if s.network_fallback.is_some() {
+        let adapter = build_detached_card_adapter(s);
+        return render_page_body(&adapter, ISLAND_PAGE_NETWORK, &palette, inner_w);
     }
 
     if let Some(hub_text) = s
@@ -392,8 +451,9 @@ pub fn detached_island_view(s: &DetachedIslandState) -> El {
         .key(format!("detached-island-content-{}", s.widget_id))
         .w_full()
         .h_full()
-        .padding(10.0)
-        .gap(6.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
         .child(render_detached_header(s))
         .child(render_detached_body(s));
 

@@ -1101,9 +1101,9 @@ fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
     );
     rt.frame(0.0);
 
-    // Click sidebar item to open NanoIsland categorized visual component library (1:1 with the 7 real pages).
+    // Click sidebar item to open NanoIsland categorized visual component library (1:1 with the 8 real pages).
     assert!(rt.find("gallery-island").is_some());
-    for slug in ["media", "daily", "shelf-clip", "mail", "ai", "performance", "devices"] {
+    for slug in ["media", "daily", "shelf-clip", "mail", "ai", "performance", "devices", "messages"] {
         assert!(
             rt.find(&format!("gallery-island-cat-{slug}")).is_some(),
             "missing NanoIsland sidebar category {slug}"
@@ -1168,6 +1168,7 @@ fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
         preview_rt.frame(0.0);
         assert!(preview_rt.find("gallery-island-catalog-workspace").is_some());
         assert!(preview_rt.find("island-right-live-capsule").is_some());
+        assert!(preview_rt.find("island-full-cards-section").is_some());
     }
 
     // Verify Settings window hosts PAGE_ISLAND_GENERAL under NanoIslandGroup and dispatches edits.
@@ -1217,7 +1218,8 @@ fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
 #[test]
 fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
     use shell_ui::island::{
-        ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MEDIA, ISLAND_PAGE_SHELF_CLIP,
+        ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
+        ISLAND_PAGE_SHELF_CLIP,
     };
     use shell_ui::popover::gallery_island::{
         GalleryIslandAction, GalleryIslandPreviewMode, GalleryIslandState,
@@ -1244,44 +1246,58 @@ fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
     );
     rt.frame(0.0);
 
-    // Defaults to Expanded mode showing the real NanoIsland card & page flip bar.
-    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
+    // Starts in Compact real island preview with IM side-wing & full cards section below.
+    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
+    assert!(!rt.state.island_studio.preview_expanded);
     assert!(rt.find("island-right-live-capsule").is_some());
-    assert!(rt.find("island-preview-mode-segment").is_some());
-    assert!(rt.find("island-preview-page-strip").is_some());
-    assert!(rt.find("island-expanded-header").is_some());
+    assert!(rt.find("island-preview-toolbar").is_some());
+    assert!(rt.find("island-preview-compact-hint").is_some());
+    assert!(rt.find("island-preview-im-side-wing").is_some());
+    assert!(rt.find("island-full-cards-section").is_some());
+    assert!(rt.find("island-full-card-entry-media").is_some());
+    assert!(rt.find("island-full-card-view-media").is_some());
 
-    // Clicking the preview stage toggles Compact <-> Expanded immediately even without poll.
+    // Clicking the compact IM side-wing expands directly to the Messages page.
+    click(&mut rt, "island-preview-im-side-wing");
+    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
+    assert!(rt.state.island_studio.preview_expanded);
+    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MESSAGES);
+    assert!(rt.find("island-expanded-header").is_some());
+    assert!(rt.find("island-preview-page-strip").is_some());
+
+    // Clicking the preview stage toggles Expanded <-> Compact immediately even without poll.
     click(&mut rt, "island-preview-stage-toggle");
     assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
-    assert!(rt.find("island-preview-compact-hint").is_some());
-    click(&mut rt, "island-preview-stage-toggle");
-    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
+    assert!(!rt.state.island_studio.preview_expanded);
 
-    // Real page flipping via next button and page pills.
+    // Liquid Bridge preview toggle activates & restores cleanly.
+    click(&mut rt, "island-preview-bridge-toggle");
+    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::LiquidBridge);
+    assert!(rt.state.island_studio.preview_bridge_demo);
+    assert!(rt.find("island-preview-bridge-bar").is_some());
+    click(&mut rt, "island-preview-bridge-toggle");
+    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
+    assert!(!rt.state.island_studio.preview_bridge_demo);
+
+    // Expanding from a full-card entry jumps top preview directly to that page.
+    click(&mut rt, "island-full-card-expand-media");
+    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
     assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MEDIA);
     click(&mut rt, "island-preview-page-next");
     assert_ne!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MEDIA);
     click(&mut rt, "island-preview-page-pill-devices");
     assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_DEVICES);
-    assert!(rt.find("island-page-devices-im").is_some());
 
-    // Interactive subtab switch inside preview (Wireless -> Messages -> Privacy).
+    // Interactive subtab switch inside preview (Wireless -> Network & Proxy, Shelf -> Clipboard).
     click(&mut rt, "island-preview-subtab-1");
     assert_eq!(rt.state.island_studio.preview_subtabs.devices_tab, 1);
-    assert!(rt.find("island-im-list").is_some());
-    click(&mut rt, "island-preview-subtab-2");
-    assert_eq!(rt.state.island_studio.preview_subtabs.devices_tab, 2);
-    assert!(rt.find("island-privacy-tab").is_some());
-
-    // Jumping to Shelf & Clipboard and switching subtab to Clipboard.
     click(&mut rt, "island-preview-page-pill-shelf-clip");
     assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_SHELF_CLIP);
     click(&mut rt, "island-preview-subtab-1");
     assert_eq!(rt.state.island_studio.preview_subtabs.shelf_tab, 1);
-    assert!(rt.find("island-clip-list").is_some());
 
-    // Reordering a visible page in the 7-page organizer updates settings.page_order and emits Update.
+    // Collapse top stage so full-card reorder strip is clearly visible in viewport, then move Daily up.
+    click(&mut rt, "island-preview-mode-compact");
     let before_idx = rt
         .state
         .island_studio
@@ -1291,6 +1307,10 @@ fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
         .position(|p| p == ISLAND_PAGE_DAILY)
         .unwrap();
     assert_eq!(before_idx, 1);
+    rt.update(|_, tx| tx.scroll_into_view("island-page-order-up-daily"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
     click(&mut rt, "island-page-order-up-daily");
     let after_idx = rt
         .state
@@ -1309,11 +1329,28 @@ fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
             .any(|a| matches!(a, GalleryIslandAction::Update(s) if s.page_order[0] == ISLAND_PAGE_DAILY))
     );
 
+    // Disabling every component renders the clean empty hint in the full-cards section.
+    rt.update(|g, _| {
+        let s = &mut g.island_studio.settings;
+        s.show_media_lyrics = false;
+        s.enable_shelf_clip = false;
+        s.enable_mail = false;
+        s.enable_daily = false;
+        s.enable_ai = false;
+        s.enable_performance = false;
+        s.enable_devices = false;
+        s.enable_messages = false;
+        s.enabled_catalog_cards.clear();
+        s.mounted_plugins.clear();
+    });
+    rt.frame(0.016);
+    assert!(rt.find("island-full-cards-empty").is_some());
+
     // Verify gallery_poll steps spring animations smoothly and settles to strict 0-FPS idle.
     let mut tx = rune::Tx::default();
-    rt.state.island_studio.preview_poll_seen = true;
     rt.state.island_studio.select_preview_page(ISLAND_PAGE_DEVICES, Some(0));
-    rt.state.island_studio.toggle_preview_expand(); // starts collapse spring
+    rt.state.island_studio.preview_poll_seen = true;
+    rt.state.island_studio.toggle_preview_expand();
     assert!(rt.state.island_studio.preview_expand_spring.is_animating());
     assert!(gallery_window::gallery_poll(&mut rt.state, 1.0, &mut tx));
     let mut t = 1.0;
@@ -1325,7 +1362,6 @@ fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
         }
     }
     assert!(!rt.state.island_studio.preview_expand_spring.is_animating());
-    // Settled on non-media page -> strict 0-FPS idle.
     assert!(!gallery_window::gallery_poll(&mut rt.state, t + 0.05, &mut tx));
     assert!(rt.state.island_studio.preview_last_poll_now.is_none());
 

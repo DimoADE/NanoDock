@@ -12,8 +12,8 @@ use shell_compositor::RectPx;
 use shell_compositor::island_surface::IslandSurfaceController;
 use shell_ui::UiLocale;
 use shell_ui::island::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, IslandColorScheme, IslandMediaActivity,
-    IslandNetworkActivity, IslandPhase, IslandStyleMode, IslandSystemHudActivity, NanoIslandState,
+    IslandColorScheme, IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandStyleMode,
+    IslandSystemHudActivity, NanoIslandState,
 };
 use shell_win32::NanoIslandPreferences;
 
@@ -24,7 +24,7 @@ use super::bridge::{BridgeSession, MainIslandDragState};
 use super::config::{
     prefs_to_ui_config, prefs_to_v2_config, should_suppress_island_for_ecology,
 };
-use super::data_bridge::try_build_plugin_cards_and_ids;
+use super::data_bridge::{ImAppIconCache, try_build_plugin_cards_and_ids};
 use super::detached_pool::{
     DetachedAppearance, DetachedIslandPool, DetachedPoolContext, clamp_detached_slots_for_topology,
 };
@@ -59,6 +59,7 @@ pub struct NanoIslandController {
     pub(super) last_window_rect_px: Option<RectPx>,
     pub(super) last_compact_rect_px: Option<RectPx>,
     pub(super) last_hit_rects_dip: Vec<[f32; 4]>,
+    pub(super) last_im_wing_rect_dip: Option<[f32; 4]>,
     pub(super) last_polled_cursor_inside: Option<bool>,
     pub(super) bridge_session: Option<BridgeSession>,
     pub(super) main_drag: Option<MainIslandDragState>,
@@ -66,11 +67,12 @@ pub struct NanoIslandController {
     pub(super) module_hub: Arc<IslandModuleHub>,
     pub(super) visible_for_hud: Arc<AtomicBool>,
     pub(super) live_hwnds: Arc<RwLock<Vec<isize>>>,
+    pub(super) top_edge_exclusion: Arc<RwLock<Option<(isize, i32, i32)>>>,
     pub(super) pending_show: bool,
-    preview_scale_override: Option<u32>,
     last_lyric_line: String,
     pub(super) last_media: Option<IslandMediaActivity>,
     pub(super) last_network: Option<IslandNetworkActivity>,
+    im_app_icon_cache: ImAppIconCache,
 }
 
 impl NanoIslandController {
@@ -100,6 +102,7 @@ impl NanoIslandController {
             last_window_rect_px: None,
             last_compact_rect_px: None,
             last_hit_rects_dip: Vec::new(),
+            last_im_wing_rect_dip: None,
             last_polled_cursor_inside: None,
             bridge_session: None,
             main_drag: None,
@@ -107,11 +110,12 @@ impl NanoIslandController {
             module_hub: Arc::new(IslandModuleHub::new(is_headless)),
             visible_for_hud: Arc::new(AtomicBool::new(false)),
             live_hwnds: Arc::new(RwLock::new(Vec::new())),
+            top_edge_exclusion: Arc::new(RwLock::new(None)),
             pending_show: false,
-            preview_scale_override: None,
             last_lyric_line: String::new(),
             last_media: None,
             last_network: None,
+            im_app_icon_cache: ImAppIconCache::default(),
         }
     }
 
@@ -141,10 +145,22 @@ impl NanoIslandController {
         Arc::clone(&self.live_hwnds)
     }
 
+    /// Returns the shared top-edge exclusion span `(hmonitor, left_px, right_px)` read by
+    /// MenuBar auto-hide edge peek so hovering NanoIsland never wakes the top tray/MenuBar.
+    pub(crate) fn top_edge_exclusion_handle(&self) -> Arc<RwLock<Option<(isize, i32, i32)>>> {
+        Arc::clone(&self.top_edge_exclusion)
+    }
+
     #[inline]
     pub(super) fn sync_shared_hud_visibility(&self) {
-        self.visible_for_hud
-            .store(self.should_be_visible(), Ordering::Release);
+        let vis = self.should_be_visible();
+        self.visible_for_hud.store(vis, Ordering::Release);
+        if !vis {
+            *self
+                .top_edge_exclusion
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 
     /// Returns `true` only when NanoIsland is enabled in user preferences.
@@ -178,21 +194,10 @@ impl NanoIslandController {
         out
     }
 
-    /// Returns the expected physical-pixel size of a detached floating pill on the active monitor.
-    pub(crate) fn detached_size_px(&self) -> (i32, i32) {
-        let scale = self.effective_scale_percent() as f32 / 100.0;
-        let dpi = self.active_dpi_scale.max(0.5);
-        (
-            (ISLAND_DETACHED_W_DIP * scale * dpi).round().max(1.0) as i32,
-            (ISLAND_DETACHED_H_DIP * scale * dpi).round().max(1.0) as i32,
-        )
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(super) fn effective_scale_percent(&self) -> u32 {
-        self.preview_scale_override
-            .unwrap_or(self.prefs.scale_percent)
-            .clamp(80, 140)
+        100
     }
 
     #[inline]
@@ -278,7 +283,6 @@ impl NanoIslandController {
         let prev_show_network = self.prefs.show_network_speed;
 
         self.prefs = next.clone();
-        self.preview_scale_override = None;
         self.refresh_cached_appearance(runtime);
         self.module_hub.sync_preferences(&self.prefs);
 
@@ -287,10 +291,12 @@ impl NanoIslandController {
             self.user_toggled_hidden = false;
             self.phase = IslandPhase::Compact;
             self.last_safe_width_dip = None;
+            self.last_im_wing_rect_dip = None;
             self.last_polled_cursor_inside = None;
             self.last_media = None;
             self.last_lyric_line.clear();
             self.last_network = None;
+            self.im_app_icon_cache.clear();
             self.abort_active_bridge_and_drag(runtime);
             if let Some(h) = &self.island_handle {
                 h.update(|st, _| st.reset_for_disable());
@@ -349,20 +355,8 @@ impl NanoIslandController {
         op
     }
 
-    /// Live-previews scale (`80..=140`) without touching disk (`None` restores saved preference).
-    pub(crate) fn preview_scale(&mut self, scale_percent: Option<u32>, runtime: &ShellRuntime) {
-        if !self.prefs.enabled {
-            return;
-        }
-        self.preview_scale_override = scale_percent.map(|v| v.clamp(80, 140));
-        let eff = self.effective_scale_percent();
-        if let Some(h) = &self.island_handle {
-            h.update(move |st, _| st.config.scale_percent = eff);
-        }
-        if self.should_be_visible() {
-            self.reposition_main_window(runtime, true);
-        }
-    }
+    /// Retained for `IslandRuntimeHooks` compatibility; scale is fixed at 100%.
+    pub(crate) fn preview_scale(&mut self, _scale_percent: Option<u32>, _runtime: &ShellRuntime) {}
 
     /// Toggles NanoIsland from the global `ShortcutAction::ToggleIsland` hotkey.
     pub(crate) fn toggle_from_shortcut(
@@ -442,6 +436,7 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             return;
         }
+        self.sync_im_app_icons_to_ui(runtime);
         let prev = self.phase;
         self.phase = next;
         self.last_polled_cursor_inside = None;
@@ -450,6 +445,8 @@ impl NanoIslandController {
         }
         if self.last_window_rect_px.is_none() {
             self.reposition_main_window(runtime, true);
+        } else {
+            self.sync_top_edge_exclusion(runtime);
         }
         if prev == IslandPhase::HiddenEdge
             && matches!(next, IslandPhase::Compact | IslandPhase::Expanded)
@@ -521,7 +518,12 @@ impl NanoIslandController {
                     (None, None) => return,
                 };
                 if mouse_pressed_edge
-                    && cursor_px.is_some_and(|(cx, cy)| !cap_rect.contains(cx, cy))
+                    && cursor_px.is_some_and(|(cx, cy)| {
+                        !cap_rect.contains(cx, cy)
+                            && !self
+                                .im_wing_screen_rect_px()
+                                .is_some_and(|w| w.contains(cx, cy))
+                    })
                 {
                     self.last_polled_cursor_inside = Some(false);
                     if let Some(h) = &self.island_handle {
@@ -534,14 +536,9 @@ impl NanoIslandController {
                     return;
                 }
                 let tol = (8.0 * dpi).round() as i32;
-                let tol_rect = RectPx::new(
-                    cap_rect.left.saturating_sub(tol),
-                    cap_rect.top.saturating_sub(tol),
-                    cap_rect.right.saturating_add(tol),
-                    cap_rect.bottom.saturating_add(tol),
-                );
-                let inside_with_tol =
-                    cursor_px.is_some_and(|(cx, cy)| tol_rect.contains(cx, cy));
+                let inside_with_tol = cursor_px.is_some_and(|(cx, cy)| {
+                    self.cursor_inside_island_or_im_wing_px(cap_rect, cx, cy, tol)
+                });
                 if self.last_polled_cursor_inside != Some(inside_with_tol) {
                     self.last_polled_cursor_inside = Some(inside_with_tol);
                     if let Some(h) = &self.island_handle {
@@ -554,12 +551,20 @@ impl NanoIslandController {
                 }
             }
             IslandPhase::Compact => {
-                let Some(cap_rect) = self.live_capsule_screen_rect_px() else {
+                // Use the settled Compact capsule footprint rather than the live shrinking
+                // Expanded rect so a cursor outside the compact pill cannot falsely re-enter
+                // mid-collapse and bounce the card back open.
+                let Some(cap_rect) = self
+                    .main_capsule_screen_rect_px(IslandPhase::Compact)
+                    .or_else(|| self.live_capsule_screen_rect_px())
+                else {
                     return;
                 };
                 let wake_zone = self.compute_wake_zone_screen_rect_px(runtime);
-                let inside = cursor_px
-                    .is_some_and(|(cx, cy)| cap_rect.contains(cx, cy) || wake_zone.contains(cx, cy));
+                let inside = cursor_px.is_some_and(|(cx, cy)| {
+                    self.cursor_inside_island_or_im_wing_px(cap_rect, cx, cy, 0)
+                        || wake_zone.contains(cx, cy)
+                });
                 if self.last_polled_cursor_inside != Some(inside) {
                     self.last_polled_cursor_inside = Some(inside);
                     if inside
@@ -640,8 +645,11 @@ impl NanoIslandController {
         self.last_media = Some(media.clone());
         self.detached_pool.push_media(&media);
         if let Some(h) = &self.island_handle {
-            h.update(move |st, _| {
-                st.media = Some(media);
+            h.update(move |st, tx| {
+                st.set_media(Some(media));
+                if st.is_bounds_animating() {
+                    tx.wake_after(Duration::ZERO);
+                }
             });
         }
     }
@@ -652,8 +660,11 @@ impl NanoIslandController {
         self.last_lyric_line.clear();
         self.detached_pool.clear_media();
         if let Some(h) = &self.island_handle {
-            h.update(|st, _| {
-                st.media = None;
+            h.update(|st, tx| {
+                st.set_media(None);
+                if st.is_bounds_animating() {
+                    tx.wake_after(Duration::ZERO);
+                }
             });
         }
     }
@@ -663,8 +674,12 @@ impl NanoIslandController {
         self.last_network = None;
         self.detached_pool.clear_network();
         if let Some(h) = &self.island_handle {
-            h.update(|st, _| {
+            h.update(|st, tx| {
                 st.network = None;
+                st.sync_compact_width_target(false);
+                if st.is_bounds_animating() {
+                    tx.wake_after(Duration::ZERO);
+                }
             });
         }
     }
@@ -684,9 +699,13 @@ impl NanoIslandController {
             self.detached_pool.push_media(media);
         }
         if let Some(h) = &self.island_handle {
-            h.update(move |st, _| {
+            h.update(move |st, tx| {
                 if let Some(media) = &mut st.media {
                     media.lyric_line = next;
+                }
+                st.sync_compact_width_target(false);
+                if st.is_bounds_animating() {
+                    tx.wake_after(Duration::ZERO);
                 }
             });
         }
@@ -701,8 +720,12 @@ impl NanoIslandController {
         self.last_network = Some(net);
         self.detached_pool.push_network(net);
         if let Some(h) = &self.island_handle {
-            h.update(move |st, _| {
+            h.update(move |st, tx| {
                 st.network = Some(net);
+                st.sync_compact_width_target(false);
+                if st.is_bounds_animating() {
+                    tx.wake_after(Duration::ZERO);
+                }
             });
         }
     }
@@ -731,6 +754,7 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             return;
         }
+        self.sync_im_app_icons_to_ui(runtime);
         if let Some((cards, ids)) =
             try_build_plugin_cards_and_ids(&self.prefs.mounted_plugins, runtime, self.locale)
             && let Some(h) = &self.island_handle
@@ -755,6 +779,7 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             return MainWindowOp::None;
         }
+        self.sync_im_app_icons_to_ui(runtime);
         let quns = if self.is_headless {
             5
         } else {
@@ -846,7 +871,29 @@ impl NanoIslandController {
             .blur;
     }
 
+    /// Extracts and pushes newly seen real Win32 / Dock / Launcher icons for active IM unreads
+    /// into [`NanoIslandState`] at most once per `ImAppKind`.
+    pub(crate) fn sync_im_app_icons_to_ui(&mut self, runtime: &ShellRuntime) {
+        if !self.prefs.enabled {
+            return;
+        }
+        let snap = self.module_hub.snapshot_cached();
+        let icons = self
+            .im_app_icon_cache
+            .collect_new_icons_for_unreads(&snap.devices.im_unreads, runtime);
+        if !icons.is_empty()
+            && let Some(h) = &self.island_handle
+        {
+            h.update(move |st, _| {
+                for (app, img) in &icons {
+                    let _ = st.set_im_app_icon_rgba(*app, img);
+                }
+            });
+        }
+    }
+
     fn push_config_and_cards_to_ui(&mut self, runtime: &ShellRuntime) {
+        self.sync_im_app_icons_to_ui(runtime);
         let mut ui_cfg = prefs_to_ui_config(&self.prefs);
         ui_cfg.scale_percent = self.effective_scale_percent();
         let v2_cfg = prefs_to_v2_config(&self.prefs);
@@ -867,9 +914,10 @@ impl NanoIslandController {
                 st.blur_percent = blur;
                 st.locale = locale;
                 st.apply_config(ui_cfg);
-                st.v2 = v2_cfg;
+                st.set_v2_config(v2_cfg);
                 st.enabled_catalog_cards = enabled_catalog_cards;
                 st.set_hub_snapshot(hub_snap);
+                st.sync_compact_width_target(false);
                 if let Some((cards, ids)) = cards_and_ids {
                     st.mounted_cards = cards;
                     st.plugin_instance_ids = ids;
