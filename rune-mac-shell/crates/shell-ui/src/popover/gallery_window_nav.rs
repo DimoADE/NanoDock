@@ -274,7 +274,6 @@ fn build_island_sidebar_group(s: &Gallery, mut list: El, theme: &MacTheme) -> El
                 format!("gallery-island-cat-{}", cat.key_slug()),
                 cat.label(s.locale),
             )
-            .icon(cat.icon())
             .depth(1)
             .selected(s.island_studio.active && s.island_studio.selected_category == Some(cat))
             .on_select(move |g: &mut Gallery| g.select_island_category(Some(cat)));

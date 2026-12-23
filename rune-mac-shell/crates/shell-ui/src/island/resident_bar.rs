@@ -95,7 +95,8 @@ fn estimate_horizontal_slot_width(s: &NanoIslandState, kind: IslandResidentKind)
             if is_lyric_takeover_active(s) {
                 Some(LYRIC_TAKEOVER_SLOT_W_DIP)
             } else if s.v2.show_resident_music_wave && s.media.as_ref().is_some_and(|m| m.playing) {
-                Some(22.0)
+                let has_thumb = s.media.as_ref().is_some_and(|m| m.thumbnail.is_some());
+                Some(if has_thumb { 44.0 } else { 22.0 })
             } else {
                 None
             }
@@ -673,10 +674,22 @@ fn slot_media_lyric(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> 
     if !s.v2.show_resident_music_wave || !media.playing {
         return None;
     }
+    let mut chip = chip_shell("island-slot-media-lyric", slot_label(s.locale, IslandResidentKind::MediaLyric), palette)
+        .px(3.0)
+        .gap(5.0);
+    if let Some(px) = &media.thumbnail {
+        chip = chip.child(
+            el().key("island-slot-media-art")
+                .size(18.0, 18.0)
+                .radius(5.0)
+                .continuous_corners()
+                .clip_rounded(5.0)
+                .pixels_fit(px, SurfaceFit::Fit)
+                .motion(Spring::NONE),
+        );
+    }
     Some(
-        chip_shell("island-slot-media-lyric", slot_label(s.locale, IslandResidentKind::MediaLyric), palette)
-            .px(3.0)
-            .child(render_waveform_bars(media.audio_levels, s.waveform_phase, true, s.reduce_motion, 12.0, palette.waveform_bar))
+        chip.child(render_waveform_bars(media.audio_levels, s.waveform_phase, true, s.reduce_motion, 12.0, palette.waveform_bar))
             .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_MEDIA, tx)),
     )
 }

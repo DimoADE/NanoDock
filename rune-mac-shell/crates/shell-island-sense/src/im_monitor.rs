@@ -20,7 +20,7 @@ pub use crate::im_classify::{
     extract_unread_count_from_title, mask_verification_codes,
 };
 use crate::im_win32::{enumerate_live_im_windows, is_window_alive};
-pub use crate::im_win32::{classify_hwnd_im_app, focus_im_window, focus_window};
+pub use crate::im_win32::{classify_hwnd_im_app, focus_im_app, focus_im_window, focus_window};
 
 const fn default_true() -> bool {
     true

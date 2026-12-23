@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
 use rune::{El, Spring, TextStyle, Tx, col, el, icon, row, text};
-use shell_island_core::ImAppKind;
+use shell_island_core::{ImAppKind, IslandAction, SenseAction};
 
 use crate::brand_icons::render_im_app_icon;
 use crate::colors::IslandPalette;
@@ -45,25 +45,28 @@ const fn im_app_brand(app: ImAppKind) -> (&'static str, [u8; 3]) {
     }
 }
 
-/// Aggregates active unread IM apps as `(app_kind, accent_rgb, unread_count)` ordered by first
-/// appearance in `s.hub.devices.im_unreads`.
-fn unread_im_app_entries(s: &NanoIslandState) -> Vec<(ImAppKind, [u8; 3], u32)> {
-    let mut order: Vec<(ImAppKind, u32)> = Vec::new();
+/// Aggregates active unread IM apps as `(app_kind, accent_rgb, unread_count, target_hwnd)`
+/// ordered by first appearance in `s.hub.devices.im_unreads`.
+fn unread_im_app_entries(s: &NanoIslandState) -> Vec<(ImAppKind, [u8; 3], u32, isize)> {
+    let mut order: Vec<(ImAppKind, u32, isize)> = Vec::new();
     for entry in &s.hub.devices.im_unreads {
         if entry.unread_count == 0 {
             continue;
         }
-        if let Some((_, count)) = order.iter_mut().find(|(kind, _)| *kind == entry.app) {
+        if let Some((_, count, hwnd)) = order.iter_mut().find(|(kind, _, _)| *kind == entry.app) {
             *count = count.saturating_add(entry.unread_count);
+            if *hwnd == 0 && entry.target_hwnd != 0 {
+                *hwnd = entry.target_hwnd;
+            }
         } else {
-            order.push((entry.app, entry.unread_count));
+            order.push((entry.app, entry.unread_count, entry.target_hwnd));
         }
     }
     order
         .into_iter()
-        .map(|(kind, count)| {
+        .map(|(kind, count, hwnd)| {
             let (_, rgb) = im_app_brand(kind);
-            (kind, rgb, count)
+            (kind, rgb, count, hwnd)
         })
         .collect()
 }
@@ -73,7 +76,7 @@ fn unread_im_app_entries(s: &NanoIslandState) -> Vec<(ImAppKind, [u8; 3], u32)> 
 pub fn unread_im_apps(s: &NanoIslandState) -> Vec<(&'static str, [u8; 3], u32)> {
     unread_im_app_entries(s)
         .into_iter()
-        .map(|(kind, rgb, count)| (im_app_brand(kind).0, rgb, count))
+        .map(|(kind, rgb, count, _)| (im_app_brand(kind).0, rgb, count))
         .collect()
 }
 
@@ -163,15 +166,31 @@ fn format_badge_count(count: u32) -> String {
 
 fn render_compact_wing_inner(
     s: &NanoIslandState,
-    apps: &[(ImAppKind, [u8; 3], u32)],
+    apps: &[(ImAppKind, [u8; 3], u32, isize)],
     total: u32,
     palette: &IslandPalette,
 ) -> El {
+    let open_prefix = loc4(s.locale, "打开", "開啟", "開啟", "Open");
     let mut icons = row().gap(3.0).center_y();
-    for (idx, (kind, _, _)) in apps.iter().take(2).enumerate() {
+    for (idx, &(kind, _, _, hwnd)) in apps.iter().take(2).enumerate() {
+        let btn_label = format!("{open_prefix} {}", kind.display_name());
         icons = icons.child(
-            render_im_app_icon(*kind, s.im_app_icons.get(kind), 16.0, 4.5)
-                .key(format!("island-im-wing-icon-{idx}")),
+            el().key(format!("island-im-wing-icon-{idx}"))
+                .role("button")
+                .label(btn_label)
+                .size(18.0, 18.0)
+                .radius(5.0)
+                .hover(palette.pill_button_bg)
+                .center()
+                .hit()
+                .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+                    state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
+                        app: kind,
+                        hwnd,
+                    }));
+                    tx.wake_after(Duration::ZERO);
+                })
+                .child(render_im_app_icon(kind, s.im_app_icons.get(&kind), 16.0, 4.5)),
         );
     }
     row()
@@ -192,10 +211,11 @@ fn render_compact_wing_inner(
 
 fn render_vertical_wing_inner(
     s: &NanoIslandState,
-    apps: &[(ImAppKind, [u8; 3], u32)],
+    apps: &[(ImAppKind, [u8; 3], u32, isize)],
     total: u32,
     palette: &IslandPalette,
 ) -> El {
+    let open_prefix = loc4(s.locale, "打开", "開啟", "開啟", "Open");
     let mut stack = col()
         .key("island-im-wing-vertical-inner")
         .w_full()
@@ -215,14 +235,29 @@ fn render_vertical_wing_inner(
             );
     }
 
-    for (idx, (kind, _, count)) in apps.iter().take(4).enumerate() {
+    for (idx, &(kind, _, count, hwnd)) in apps.iter().take(4).enumerate() {
+        let btn_label = format!("{open_prefix} {}", kind.display_name());
         let item = col()
             .key(format!("island-im-wing-app-{idx}"))
+            .role("button")
+            .label(btn_label)
+            .px(3.0)
+            .py(2.0)
             .gap(1.5)
+            .radius(7.0)
+            .hover(palette.pill_button_bg)
             .center()
-            .child(render_im_app_icon(*kind, s.im_app_icons.get(kind), 18.0, 5.0))
+            .hit()
+            .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+                state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
+                    app: kind,
+                    hwnd,
+                }));
+                tx.wake_after(Duration::ZERO);
+            })
+            .child(render_im_app_icon(kind, s.im_app_icons.get(&kind), 18.0, 5.0))
             .child(
-                text(format_badge_count(*count))
+                text(format_badge_count(count))
                     .font(TextStyle::new(8.5, 680.0).features("'tnum' 1"))
                     .color(palette.text_primary)
                     .motion(Spring::NONE),

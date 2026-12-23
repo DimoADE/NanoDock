@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use macos_kit::{
     MacTheme,
-    containers::{
-        FORM_HORIZONTAL_INSET_DIP, MacFormBadge, MacFormBadgeSize, MacFormRow, MacGroupedForm,
-    },
+    containers::{FORM_HORIZONTAL_INSET_DIP, MacFormRow, MacGroupedForm},
     controls::{ButtonRole, MacButton, MacIconButton, MacSwitch},
     icons::MacIcon,
     tokens::{
@@ -64,16 +62,12 @@ fn render_overview_island_row(
     theme: &MacTheme,
 ) -> El {
     let pal = theme.palette();
-    let cat_accent = catalog_accent_color(cat.accent_rgb(), theme.dark);
     let page_id = cat.page_id();
     let slug = cat.key_slug();
     let enabled = is_builtin_page_enabled(&s.island_studio.settings, page_id);
     let locale = s.locale;
     let title_style = TextStyle { weight: FONT_WEIGHT_MEDIUM, ..MacTypography::style(MacTextRole::Body, false) };
     let sub_style = TextStyle { weight: FONT_WEIGHT_MEDIUM, ..MacTypography::style(MacTextRole::Subheadline, false) };
-    let badge = MacFormBadge::new(cat.icon(), if enabled { cat_accent } else { pal.label_tertiary })
-        .size(MacFormBadgeSize::Large)
-        .build(theme);
 
     let open_btn = row()
         .key(format!("island-overview-open-{slug}"))
@@ -94,7 +88,6 @@ fn render_overview_island_row(
             tx.wake_after(Duration::ZERO);
         })
         .child(text(format!("{:02}", index + 1)).font(TextStyle::new(10.5, 560.0).features("'tnum' 1")).color(pal.label_tertiary))
-        .child(badge)
         .child(
             col().grow(1.0).shrink().min_w(0.0).gap(1.5)
                 .child(text(cat.label(locale)).font(title_style).color(if enabled { pal.label_primary } else { pal.label_secondary }).truncate())
@@ -242,7 +235,6 @@ fn render_overview_left_pane(s: &Gallery, lib_w: f32, body_h: f32, theme: &MacTh
 }
 
 fn render_island_header_card(s: &Gallery, cat: IslandCatalogCategory, theme: &MacTheme) -> El {
-    let cat_accent = catalog_accent_color(cat.accent_rgb(), theme.dark);
     let page_id = cat.page_id();
     let slug = cat.key_slug();
     let enabled = is_builtin_page_enabled(&s.island_studio.settings, page_id);
@@ -287,7 +279,6 @@ fn render_island_header_card(s: &Gallery, cat: IslandCatalogCategory, theme: &Ma
         .row(
             MacFormRow::new(cat.label(locale))
                 .subtitle(cat.description(locale))
-                .badge(MacFormBadge::new(cat.icon(), cat_accent))
                 .trailing(enable_switch),
         )
         .row(

@@ -171,18 +171,47 @@ pub fn focus_im_window(hwnd: isize) -> bool {
         }
         ImWakeStrategy::WeChat4HiddenSafe => {
             // Never call SW_SHOW on a hidden WeChat 4.x Qt*QWindowIcon (white screen).
-            // Only focus an already-visible main WeChat window of the same process if one exists.
+            // First focus an already-visible main WeChat window of the same PID; when hidden in
+            // tray, safely invoke single-instance relaunch of `Weixin.exe` / `WeChat.exe`.
             if let Some(visible_main) = find_visible_main_window_of_pid(pid, ImAppKind::WeChat) {
                 if unsafe { IsIconic(visible_main).as_bool() } {
                     let _ = unsafe { ShowWindowAsync(visible_main, SW_RESTORE) };
                 }
                 return attach_and_focus_hwnd(visible_main);
             }
-            false
+            relaunch_single_instance_for_app(pid, ImAppKind::WeChat)
         }
-        ImWakeStrategy::FeishuRelaunch => relaunch_feishu_single_instance(pid),
-        ImWakeStrategy::QqTrayActivate => activate_qq_from_tray(target, pid, &class_name),
+        ImWakeStrategy::FeishuRelaunch => relaunch_single_instance_for_app(pid, ImAppKind::Feishu),
+        ImWakeStrategy::QqTrayActivate => {
+            activate_qq_from_tray(target, pid, &class_name)
+                || relaunch_single_instance_for_app(pid, ImAppKind::Qq)
+        }
     }
+}
+
+/// Opens or brings to foreground an IM application even when `hwnd == 0` (WPN toast) or when the
+/// client is minimized/hidden into the system tray.
+pub fn focus_im_app(app: ImAppKind, hwnd: isize) -> bool {
+    if hwnd != 0 && focus_im_window(hwnd) {
+        return true;
+    }
+    let live = enumerate_live_im_windows();
+    // `enumerate_live_im_windows` places visible/main frames before tray-host fallbacks.
+    for sample in live.iter().filter(|s| s.app == app) {
+        if sample.hwnd != hwnd && focus_im_window(sample.hwnd) {
+            return true;
+        }
+    }
+    // Last-resort single-instance activation via any running process matching `app`.
+    let proc_map = snapshot_process_exe_map();
+    for (pid, exe_name) in proc_map {
+        if classify_im_exe_name(&exe_name) == Some(app)
+            && relaunch_single_instance_for_app(pid, app)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn attach_and_focus_hwnd(target: HWND) -> bool {
@@ -219,12 +248,12 @@ fn attach_and_focus_hwnd(target: HWND) -> bool {
     }
 }
 
-fn relaunch_feishu_single_instance(pid: u32) -> bool {
+fn relaunch_single_instance_for_app(pid: u32, expected_app: ImAppKind) -> bool {
     let Some(exe_path) = query_process_image_path(pid) else {
         return false;
     };
-    let base = exe_basename(&exe_path).to_ascii_lowercase();
-    if base != "feishu.exe" && base != "lark.exe" {
+    let base = exe_basename(&exe_path);
+    if classify_im_exe_name(base) != Some(expected_app) {
         return false;
     }
     let path = Path::new(&exe_path);

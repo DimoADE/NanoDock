@@ -415,7 +415,13 @@ fn im_app_icon_rgba_populates_cache_and_renders_in_island_wing_and_messages_page
         target_hwnd: 43,
     });
 
-    // Compact wing with mixed real icon (WeChat) + vector brand fallback (Feishu).
+    // Compact wing with mixed real icon (WeChat) + vector brand fallback (Feishu), and clicking
+    // an individual IM app icon dispatches `SenseAction::FocusImApp` directly.
+    let actions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let actions_cb = std::sync::Arc::clone(&actions);
+    s.callbacks.on_hub_action = Some(std::sync::Arc::new(move |act| {
+        actions_cb.lock().expect("actions").push(act);
+    }));
     let mut rt = rune::Runtime::new(
         s.clone(),
         nano_island_window_view,
@@ -426,8 +432,17 @@ fn im_app_icon_rgba_populates_cache_and_renders_in_island_wing_and_messages_page
     assert!(rt.find("island-im-side-wing").is_some());
     assert!(rt.find("island-im-wing-icon-0").is_some());
     assert!(rt.find("island-im-wing-icon-1").is_some());
+    rt.click("island-im-wing-icon-0");
+    rt.frame(0.0);
+    assert!(actions.lock().expect("actions").contains(
+        &shell_island_core::IslandAction::Sense(shell_island_core::SenseAction::FocusImApp {
+            app: ImAppKind::WeChat,
+            hwnd: 42,
+        })
+    ));
 
-    // Expanded messages page + expanded vertical wing render cleanly with real & fallback icons.
+    // Expanded messages page + expanded vertical wing render cleanly and clicking an app icon opens it.
+    actions.lock().expect("actions").clear();
     let mut expanded = s;
     expanded.active_tab_widget_id = Some(ISLAND_PAGE_MESSAGES.to_owned());
     expanded.phase = IslandPhase::Expanded;
@@ -442,6 +457,15 @@ fn im_app_icon_rgba_populates_cache_and_renders_in_island_wing_and_messages_page
     assert!(rt_exp.find("island-im-side-wing").is_some());
     assert!(rt_exp.find("island-im-row-0").is_some());
     assert!(rt_exp.find("island-im-row-1").is_some());
+    assert!(rt_exp.find("island-im-wing-app-1").is_some());
+    rt_exp.click("island-im-wing-app-1");
+    rt_exp.frame(0.0);
+    assert!(actions.lock().expect("actions").contains(
+        &shell_island_core::IslandAction::Sense(shell_island_core::SenseAction::FocusImApp {
+            app: ImAppKind::Feishu,
+            hwnd: 43,
+        })
+    ));
 }
 
 #[test]

@@ -235,6 +235,20 @@ pub(crate) fn extract_dominant_accent_rgb(rgba: &(u32, u32, Vec<u8>)) -> Option<
     Some([r.round() as u8, g.round() as u8, b.round() as u8])
 }
 
+fn premultiplied_to_straight_rgba(rgba: &[u8]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let a_u16 = u16::from(a);
+            px[0] = ((u16::from(px[0]) * 255 + a_u16 / 2) / a_u16).min(255) as u8;
+            px[1] = ((u16::from(px[1]) * 255 + a_u16 / 2) / a_u16).min(255) as u8;
+            px[2] = ((u16::from(px[2]) * 255 + a_u16 / 2) / a_u16).min(255) as u8;
+        }
+    }
+    out
+}
+
 /// Converts a live `OsServicesHub` [`MediaPlaybackSnapshot`], optional multi-line synchronized
 /// [`LyricDisplayWindow`], and real master volume/mute state into an [`IslandMediaActivity`].
 pub(crate) fn build_island_media_activity(
@@ -253,7 +267,11 @@ pub(crate) fn build_island_media_activity(
         .as_ref()
         .and_then(|(w, h, rgba)| {
             if *w > 0 && *h > 0 && rgba.len() == (*w as usize) * (*h as usize) * 4 {
-                Some(rune::Pixels::from_rgba(*w, *h, rgba.clone()))
+                Some(rune::Pixels::from_rgba(
+                    *w,
+                    *h,
+                    premultiplied_to_straight_rgba(rgba),
+                ))
             } else {
                 None
             }

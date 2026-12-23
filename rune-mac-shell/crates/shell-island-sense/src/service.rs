@@ -16,7 +16,7 @@ use shell_island_core::{
     IslandServiceStatus, SenseAction, SenseDevicesSnapshot,
 };
 
-use crate::im_monitor::{ImMonitor, ImMonitorConfig, focus_im_window};
+use crate::im_monitor::{ImMonitor, ImMonitorConfig, focus_im_app, focus_im_window};
 use crate::im_win32::{enumerate_live_im_windows, is_window_alive};
 use crate::input_hud::{InputHudMonitor, poll_caps_lock_state, poll_foreground_ime_label};
 use crate::online_lyrics::{LyricDisplayWindow, OnlineLyricsEngine, ParsedLyrics, TrackQuery};
@@ -625,6 +625,10 @@ impl SenseService {
             }
             SenseAction::FocusImWindow(hwnd) => {
                 let _ = focus_im_window(*hwnd);
+                true
+            }
+            SenseAction::FocusImApp { app, hwnd } => {
+                let _ = focus_im_app(*app, *hwnd);
                 true
             }
             SenseAction::ClearImUnread(id) => {

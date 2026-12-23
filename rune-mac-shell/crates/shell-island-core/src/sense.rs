@@ -180,6 +180,7 @@ pub enum SenseAction {
     OpenNanoMonitor,
     ReleaseDevPort { pid: u32, port: u16 },
     FocusImWindow(isize),
+    FocusImApp { app: ImAppKind, hwnd: isize },
     ClearImUnread(String),
     ClearAllImUnreads,
     ToggleWirelessPin(String),

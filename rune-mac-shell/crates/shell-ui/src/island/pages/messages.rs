@@ -153,7 +153,10 @@ fn render_im_row(
                 .label(format!("{} {app_name}", loc4(locale, "切回窗口", "切回視窗", "切回視窗", "Switch to")))
                 .grow(1.0).shrink().min_w(0.0).px(5.0).py(4.5).gap(8.0).radius(8.0)
                 .hover(palette.card_subtle_bg).center_y().hit()
-                .on_press(press_hub_action(IslandAction::Sense(SenseAction::FocusImWindow(entry.target_hwnd))))
+                .on_press(press_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
+                    app: entry.app,
+                    hwnd: entry.target_hwnd,
+                })))
                 .child(render_im_app_icon(entry.app, im_icons.get(&entry.app), 22.0, 6.0))
                 .child(render_im_meta(entry, accent, palette, locale)),
         )

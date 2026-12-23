@@ -86,7 +86,6 @@ fn render_focused_single_card(
     let fg = fg_primary(s.dark);
     let sub = fg_secondary(s.dark);
     let accent = theme.accent_color();
-    let page_accent = catalog_accent_color(cat.accent_rgb(), s.dark);
     let card_w = stage_w.max(320.0);
     let card_state = build_full_card_island_state(s, card_w);
     let page_id = cat.page_id();
@@ -103,7 +102,6 @@ fn render_focused_single_card(
         .w_full()
         .center_y()
         .gap(6.0)
-        .child(icon(cat.icon(), 12.5).color(page_accent))
         .child(
             text(cat.label(s.locale))
                 .font(TextStyle::new(12.0, 640.0))
@@ -177,7 +175,6 @@ fn render_builtin_full_card_entry(
                 .font(TextStyle::new(10.0, 640.0).features("'tnum' 1"))
                 .color(if is_active_preview { accent } else { sub }),
         )
-        .child(icon(cat.icon(), 12.0).color(page_accent))
         .child(
             text(cat.label(s.locale))
                 .font(TextStyle::new(11.5, if is_active_preview { 660.0 } else { 600.0 }))
