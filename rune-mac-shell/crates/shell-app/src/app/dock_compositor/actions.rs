@@ -7,7 +7,8 @@ use shell_compositor::current_pointer_modifiers;
 use shell_ui::{DockState, is_virtual_apps_launcher_id};
 use shell_win32::{
     DockClickAction, DockClickInput, DockModifiers, MinAnimateSuppressor, MonitorMetrics,
-    Win32WindowActionOps, allow_set_foreground_window_any, cancel_previous_tray_menu_owner,
+    Win32WindowActionOps, WindowActionOps, allow_set_foreground_window_any,
+    cancel_previous_tray_menu_owner,
     capture_window_bgra, decide_dock_click, execute_dock_click, restore_or_reopen_hwnd,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -17,6 +18,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::genie_actor::{GenieActorClient, minimize_hwnd_group_direct, restore_window_no_activate};
 use crate::popovers::PopoverController;
 use crate::state::ShellRuntime;
+
+/// Logs a skipped or failed Dock click activation so a silent no-op leaves a trace in
+/// `%TEMP%\rune-mac-shell.log` when debug logging is enabled.
+fn log_dock_click_diag(app_id: &str, message: impl AsRef<str>) {
+    shell_win32::log_info(format!("[dock-click] app={app_id} {}", message.as_ref()));
+}
 
 fn read_dock_click_modifiers() -> DockModifiers {
     let mods_raw = current_pointer_modifiers();
@@ -533,13 +540,15 @@ fn spawn_dock_click_win32_fallback(
         DockClickAction::RestoreMostRecentlyMinimized { hwnd } => Some(hwnd),
         _ => None,
     };
-    let is_pure_activate_without_unhide = matches!(
-        action,
+    let pure_activate_focus_hwnd = match action {
         DockClickAction::ActivateAppPreservingZOrder {
             unhide_hwnds,
+            focus_hwnd,
             ..
-        } if unhide_hwnds.is_empty()
-    );
+        } if unhide_hwnds.is_empty() => Some(*focus_hwnd),
+        _ => None,
+    };
+    let app_id_clone = input.app_id.clone();
     thread::spawn(move || {
         if !animations_disabled
             && let Some(ref client) = genie_client
@@ -564,19 +573,45 @@ fn spawn_dock_click_win32_fallback(
             if shell_win32::is_focus_intent_current(focus_gen) {
                 if let Err(err) = restore_or_reopen_hwnd(hwnd, relaunch_path.as_deref()) {
                     eprintln!("[shell-app] restore_or_reopen_hwnd failed: {err}");
+                    shell_win32::log_warn(format!(
+                        "[dock-click] app={app_id_clone} restore_or_reopen_hwnd hwnd=0x{hwnd:x} failed: {err}"
+                    ));
                 }
             } else {
+                // Superseded by a newer focus intent: still restore the window without stealing
+                // focus, so a Dock click on a minimized app never looks like a no-op.
+                log_dock_click_diag(
+                    &app_id_clone,
+                    "restore focus superseded; restoring without activation",
+                );
                 restore_window_no_activate(hwnd);
             }
             return;
         }
-        if is_pure_activate_without_unhide && !shell_win32::is_focus_intent_current(focus_gen) {
+        if let Some(focus_hwnd) = pure_activate_focus_hwnd
+            && !shell_win32::is_focus_intent_current(focus_gen)
+        {
+            // A newer user action arrived between the press and this worker thread. Swallowing the
+            // click here is what made Dock clicks intermittently "do nothing": demote to a plain
+            // activation instead of dropping the user's request entirely.
+            log_dock_click_diag(
+                &app_id_clone,
+                "activate focus superseded; activating without stealing newer focus",
+            );
+            if let Err(err) = Win32WindowActionOps.focus_window(focus_hwnd) {
+                shell_win32::log_warn(format!(
+                    "[dock-click] app={app_id_clone} focus_window hwnd=0x{focus_hwnd:x} failed: {err}"
+                ));
+            }
             return;
         }
         let _suppress = animations_disabled.then(MinAnimateSuppressor::suppress);
         let mut ops = Win32WindowActionOps;
         if let Err(err) = execute_dock_click(&mut ops, &input) {
             eprintln!("[shell-app] execute_dock_click failed: {err}");
+            shell_win32::log_warn(format!(
+                "[dock-click] app={app_id_clone} execute_dock_click failed: {err}"
+            ));
         }
     });
 }
@@ -600,10 +635,23 @@ pub(crate) fn execute_dock_app_click(
         || rt_click.is_dock_drag_active()
         || rt_click.take_dock_drag_click_suppressed()
     {
-        rt_click.clear_dock_press_snapshot();
-        dock_handle.update(|state, _| {
-            let _ = state.take_suppressed_click();
+        // Only discard the press snapshot when it belongs to the cancelled app. A synthetic click
+        // for a different icon (e.g. the pointer moved off the dragged icon before release) must
+        // not consume the real press snapshot of the next icon, or that next click loses its
+        // press-time foreground ownership.
+        let app_id_owned = app_id.to_owned();
+        let snapshot_app_matches = rt_click
+            .peek_dock_press_snapshot()
+            .is_some_and(|snap| snap.pressed_app_id.as_deref() == Some(app_id));
+        let (tx, rx) = std::sync::mpsc::channel();
+        dock_handle.update(move |state, _| {
+            let _ = tx.send(state.take_suppressed_click_for(&app_id_owned));
         });
+        let same_app = snapshot_app_matches || rx.recv().unwrap_or(false);
+        if same_app {
+            rt_click.clear_dock_press_snapshot();
+        }
+        log_dock_click_diag(app_id, "suppressed by long-press/drag state");
         return;
     }
     let press_snapshot = rt_click
