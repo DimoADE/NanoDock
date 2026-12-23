@@ -329,7 +329,7 @@ fn im_side_wing_geometry_compact_expanded_right_align_and_suppression() {
 
 #[test]
 fn detached_full_card_460x268_renders_interactive_pages_and_full_card_helper() {
-    let mut det = DetachedIslandState::new(ISLAND_PAGE_AI, "AI Hub");
+    let mut det = DetachedIslandState::new(ISLAND_PAGE_AI_QUOTA, "AI Quota");
     det.scale_percent = 80;
     assert_eq!(det.size_dip(), (460.0, 268.0));
     assert_eq!(ISLAND_DETACHED_W_DIP, 460.0);
@@ -344,28 +344,34 @@ fn detached_full_card_460x268_renders_interactive_pages_and_full_card_helper() {
     );
     rt.frame(0.0);
     assert!(
-        rt.find("island-page-ai-hub").is_some(),
+        rt.find("island-page-ai-quota").is_some(),
         "detached built-in page must render full interactive page body"
     );
 
     rt.update(|st, _| {
-        st.dispatch_hub_action(shell_island_core::IslandAction::Ai(
-            shell_island_core::AiAction::SetSubTab(1),
+        st.dispatch_hub_action(shell_island_core::IslandAction::Daily(
+            shell_island_core::DailyAction::SetCalendarViewMode(1),
         ));
     });
-    assert_eq!(rt.state.hub.ai.active_subtab, 1);
+    assert_eq!(rt.state.hub.daily.calendar_view_mode, 1);
 
     let mut island = NanoIslandState::new(NanoIslandConfig::default());
     island.v2 = NanoIslandV2Config::all_enabled();
     for page_id in [
         ISLAND_PAGE_MEDIA,
-        ISLAND_PAGE_SHELF_CLIP,
+        ISLAND_PAGE_CALENDAR,
+        ISLAND_PAGE_TODOS,
+        ISLAND_PAGE_HEALTH,
+        ISLAND_PAGE_SHELF,
+        ISLAND_PAGE_CLIPBOARD,
         ISLAND_PAGE_MAIL,
-        ISLAND_PAGE_DAILY,
-        ISLAND_PAGE_AI,
+        ISLAND_PAGE_AI_QUOTA,
+        ISLAND_PAGE_AI_AGENTS,
         ISLAND_PAGE_PERFORMANCE,
         ISLAND_PAGE_DEVICES,
+        ISLAND_PAGE_NETWORK,
         ISLAND_PAGE_MESSAGES,
+        ISLAND_PAGE_PRIVACY,
     ] {
         let _ = render_island_full_card(&island, page_id, 460.0);
     }
@@ -436,4 +442,360 @@ fn im_app_icon_rgba_populates_cache_and_renders_in_island_wing_and_messages_page
     assert!(rt_exp.find("island-im-side-wing").is_some());
     assert!(rt_exp.find("island-im-row-0").is_some());
     assert!(rt_exp.find("island-im-row-1").is_some());
+}
+
+#[test]
+fn ai_agent_done_alert_floats_outside_without_focus_button_and_supports_swipe_or_hover_dismiss() {
+    use shell_island_core::{IslandAction, IslandAlertBanner, IslandAlertKind};
+    use std::sync::{Arc, Mutex};
+
+    let sample_alert = || IslandAlertBanner {
+        id: "agent-done-42".into(),
+        kind: IslandAlertKind::AiAgentDone,
+        title: "Claude Code 已完成".into(),
+        body: "NanoDock · 已完成代码修改与验证".into(),
+        action_label: Some("回到页面".into()),
+        action_payload: Some("focus_hwnd:98765".into()),
+        ttl_secs: 10,
+    };
+
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.v2 = NanoIslandV2Config::all_enabled();
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+    s.hub.active_alert = Some(sample_alert());
+
+    // 1. Compact phase: floating below compact pill, no "回到页面" / "切回窗口" action button.
+    let cap_compact = s.current_capsule_rect_dip(cw, ch);
+    let rect_compact = s
+        .alert_banner_rect_dip(cw, ch)
+        .expect("AiAgentDone must render externally in Compact phase");
+    assert!(
+        rect_compact[1] >= cap_compact[1] + cap_compact[3],
+        "floating alert must sit below compact pill: cap={cap_compact:?} alert={rect_compact:?}"
+    );
+    assert!(rect_compact[1] + rect_compact[3] <= ch);
+
+    let mut rt_compact = rune::Runtime::new(
+        s.clone(),
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt_compact.frame(0.0);
+    assert!(rt_compact.find("island-piercing-alert-wrap").is_some());
+    assert!(rt_compact.find("island-alert-floating-host").is_some());
+    assert!(
+        rt_compact.find("island-alert-action-btn").is_none(),
+        "AiAgentDone must never show the focus/return button"
+    );
+    assert!(rt_compact.find("island-alert-dismiss").is_some());
+
+    // 2. Expanded phase: MUST NOT embed inside expanded card; stays floating outside below card.
+    let mut expanded = s.clone();
+    expanded.active_tab_widget_id = Some(ISLAND_PAGE_AI.to_owned());
+    expanded.phase = IslandPhase::Expanded;
+    expanded.expand_progress.snap(1.0);
+    let cap_exp = expanded.current_capsule_rect_dip(cw, ch);
+    let rect_exp = expanded
+        .alert_banner_rect_dip(cw, ch)
+        .expect("AiAgentDone must stay floating externally in Expanded phase");
+    assert!(
+        rect_exp[1] >= cap_exp[1] + cap_exp[3],
+        "floating alert must sit outside below expanded card: cap={cap_exp:?} alert={rect_exp:?}"
+    );
+    assert!(
+        rect_exp[1] + rect_exp[3] <= ch,
+        "fixed canvas must provide headroom for floating alert below expanded card (ch={ch})"
+    );
+    let mut rt_exp = rune::Runtime::new(
+        expanded,
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt_exp.frame(0.0);
+    assert!(rt_exp.find("island-piercing-alert-wrap").is_some());
+    assert!(rt_exp.find("island-alert-action-btn").is_none());
+    assert!(rt_exp.find("island-alert-dismiss").is_some());
+
+    // 3. Swipe drag < threshold snaps back without dismissing; swipe left/right >= threshold dismisses.
+    for swipe_dx in [-72.0_f32, 72.0_f32] {
+        let actions: Arc<Mutex<Vec<IslandAction>>> = Arc::new(Mutex::new(Vec::new()));
+        let actions_cb = Arc::clone(&actions);
+        let mut swipe_state = s.clone();
+        swipe_state.callbacks.on_hub_action = Some(Arc::new(move |act| {
+            actions_cb.lock().expect("lock").push(act);
+        }));
+        let mut rt = rune::Runtime::new(
+            swipe_state,
+            nano_island_window_view,
+            (cw, ch),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (cx, cy) = rt.find("island-alert-floating-host").expect("floating host");
+
+        // Short drag (20 DIP) snaps back.
+        rt.pointer_down(cx, cy);
+        rt.pointer_move(cx + 20.0, cy);
+        rt.pointer_up(cx + 20.0, cy);
+        rt.frame(0.016);
+        assert!(rt.state.hub.active_alert.is_some());
+        assert_eq!(rt.state.alert_drag_offset_x, 0.0);
+
+        // Full left/right swipe dismisses cleanly.
+        rt.pointer_down(cx, cy);
+        rt.pointer_move(cx + swipe_dx, cy);
+        rt.pointer_up(cx + swipe_dx, cy);
+        rt.frame(0.032);
+        assert!(rt.state.hub.active_alert.is_none());
+        let recorded = actions.lock().expect("lock");
+        assert!(
+            recorded
+                .iter()
+                .any(|a| matches!(a, IslandAction::DismissAlert(id) if id == "agent-done-42")),
+            "swipe dx={swipe_dx} must dispatch DismissAlert"
+        );
+    }
+
+    // 4. Hover reveals top-right close button and clicking it dismisses the alert.
+    let actions: Arc<Mutex<Vec<IslandAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let actions_cb = Arc::clone(&actions);
+    let mut hover_state = s;
+    hover_state.callbacks.on_hub_action = Some(Arc::new(move |act| {
+        actions_cb.lock().expect("lock").push(act);
+    }));
+    let mut rt_hover = rune::Runtime::new(
+        hover_state,
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt_hover.frame(0.0);
+    let (hx, hy) = rt_hover
+        .find("island-alert-floating-host")
+        .expect("floating host");
+    rt_hover.pointer_move(hx, hy);
+    rt_hover.frame(0.016);
+    assert!(rt_hover.state.alert_hovered, "hovering floating alert must set alert_hovered");
+    let (dx, dy) = rt_hover
+        .find("island-alert-dismiss")
+        .expect("corner dismiss button");
+    assert!(
+        dx > hx + 40.0 && dy < hy,
+        "dismiss button must sit in the top-right corner of the floating banner: host=({hx},{hy}) btn=({dx},{dy})"
+    );
+    rt_hover.click("island-alert-dismiss");
+    rt_hover.frame(0.032);
+    assert!(rt_hover.state.hub.active_alert.is_none());
+    let recorded = actions.lock().expect("lock");
+    assert!(
+        recorded
+            .iter()
+            .any(|a| matches!(a, IslandAction::DismissAlert(id) if id == "agent-done-42"))
+    );
+}
+
+#[test]
+fn v3_fourteen_islands_order_filters_desk_hub_and_expands_legacy_keys() {
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.v2.page_order = vec![
+        ISLAND_PAGE_MEDIA.into(),
+        "desk_hub".into(),
+        ISLAND_PAGE_DAILY.into(),
+        ISLAND_PAGE_SHELF_CLIP.into(),
+        ISLAND_PAGE_MAIL.into(),
+        ISLAND_PAGE_AI.into(),
+        ISLAND_PAGE_PERFORMANCE.into(),
+        ISLAND_PAGE_DEVICES.into(),
+        ISLAND_PAGE_MESSAGES.into(),
+    ];
+    s.mounted_cards.push(IslandPluginCard {
+        widget_id: "desk_hub".into(),
+        title: "Media Hub".into(),
+        summary: String::new(),
+        accent_rgb: [255, 55, 95],
+        tree_compact: None,
+        tree_expanded: None,
+        tree_vertical: None,
+        tree_detached: None,
+    });
+
+    let pages = s.available_page_ids();
+    assert!(!pages.iter().any(|p| p == "desk_hub"), "desk_hub must be strictly filtered");
+    assert_eq!(
+        pages,
+        vec![
+            ISLAND_PAGE_MEDIA,
+            ISLAND_PAGE_CALENDAR,
+            ISLAND_PAGE_TODOS,
+            ISLAND_PAGE_HEALTH,
+            ISLAND_PAGE_SHELF,
+            ISLAND_PAGE_CLIPBOARD,
+            ISLAND_PAGE_MAIL,
+            ISLAND_PAGE_AI_QUOTA,
+            ISLAND_PAGE_AI_AGENTS,
+            ISLAND_PAGE_PERFORMANCE,
+            ISLAND_PAGE_DEVICES,
+            ISLAND_PAGE_NETWORK,
+            ISLAND_PAGE_MESSAGES,
+            ISLAND_PAGE_PRIVACY,
+        ]
+    );
+
+    s.v2.enable_todos = false;
+    s.v2.enable_privacy = false;
+    let trimmed = s.available_page_ids();
+    assert_eq!(trimmed.len(), 12);
+    assert!(!trimmed.iter().any(|p| p == ISLAND_PAGE_TODOS));
+    assert!(!trimmed.iter().any(|p| p == ISLAND_PAGE_PRIVACY));
+}
+
+#[test]
+fn v3_figure2_media_split_lyrics_offset_volume_and_collapsed_single_line_mode() {
+    use shell_island_core::IslandAction;
+    use std::sync::{Arc, Mutex};
+
+    let actions: Arc<Mutex<Vec<IslandAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let actions_cb = Arc::clone(&actions);
+
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.hub.clock_text = "09:41".into();
+    s.media = Some(IslandMediaActivity {
+        playing: true,
+        title: "愿每一个认真生活的人".into(),
+        artist: "The Lanterns".into(),
+        lyric_prev_line: "慢慢走过这段时光".into(),
+        lyric_line: "愿每个认真生活的人都能找到属于自己的光".into(),
+        lyric_next_line: "愿风带你去远方".into(),
+        lyric_has_synced: true,
+        progress_01: 0.28,
+        elapsed_secs: 66,
+        duration_secs: 239,
+        volume_01: 0.72,
+        muted: false,
+        source_label: "QQ 音乐".into(),
+        audio_levels: [0.5, 0.8, 0.6, 0.7],
+        ..Default::default()
+    });
+    s.callbacks.on_hub_action = Some(Arc::new(move |act| {
+        actions_cb.lock().expect("lock").push(act);
+    }));
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+    s.active_tab_widget_id = Some(ISLAND_PAGE_MEDIA.into());
+
+    let mut rt = rune::Runtime::new(
+        s,
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("island-media-left-pane").is_some());
+    assert!(rt.find("island-media-right-lyrics").is_some());
+    assert!(rt.find("island-media-v2-lyric-text").is_some());
+    assert!(rt.find("island-media-v2-seek-hit").is_some());
+    assert!(rt.find("island-media-v2-lyrics-toggle").is_some());
+    assert!(rt.find("island-media-v2-island-lyrics").is_some());
+    assert!(rt.find("island-media-v2-volume-btn").is_some());
+
+    // Toggle inline volume bar open & offset +0.5s & toggle island lyrics.
+    rt.click("island-media-v2-volume-btn");
+    rt.click("island-media-lyric-offset-plus");
+    rt.click("island-media-v2-island-lyrics");
+    rt.frame(0.016);
+    assert!(rt.state.media_volume_open);
+    assert!(rt.find("island-media-inline-volume").is_some());
+    assert_eq!(rt.state.config.media_lyric_offset_ms, 500);
+    assert!(rt.state.v2.resident_lyric_takeover);
+
+    // Collapse into Figure 2 single-line island lyrics capsule.
+    rt.update(|st, _| {
+        st.phase = IslandPhase::Compact;
+        st.expand_progress.snap(0.0);
+        st.sync_compact_width_target(true);
+    });
+    rt.frame(0.032);
+    assert!(rt.find("island-slot-media-lyric-takeover").is_some());
+    assert!(rt.find("island-lyric-takeover-art").is_some());
+    assert!(rt.find("island-lyric-takeover-play-pause").is_some());
+    assert!(rt.find("island-lyric-spectrum-dots").is_some());
+
+    let recorded = actions.lock().expect("lock");
+    assert!(recorded.iter().any(|a| matches!(a, IslandAction::MediaAdjustLyricOffsetMs(500))));
+    assert!(recorded.iter().any(|a| matches!(a, IslandAction::MediaToggleIslandLyrics)));
+}
+
+#[test]
+fn v3_todos_calendar_draft_and_mail_otp_split_render_cleanly() {
+    use shell_island_core::{MailSummary, OtpCard};
+
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.hub.mail.otp_enabled = true;
+    s.hub.mail.active_otp = Some(OtpCard {
+        mail_id: "m1".into(),
+        account_id: "a1".into(),
+        code: "482910".into(),
+        sender: "GitHub".into(),
+        subject: "Verify".into(),
+        received_unix_secs: 0,
+        auto_hide_remaining_secs: 55,
+        masked: false,
+    });
+    s.hub.mail.messages.push(MailSummary {
+        mail_id: "m1".into(),
+        account_id: "a1".into(),
+        account_label: "Work".into(),
+        uid: 1,
+        sender: "GitHub".into(),
+        subject: "Your verification code".into(),
+        snippet: "482910".into(),
+        received_unix_secs: 0,
+        unread: true,
+        in_trash: false,
+        otp_code: Some("482910".into()),
+        has_calendar_invite: false,
+        invite_ignored: false,
+    });
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+
+    // Mail OTP split layout
+    s.active_tab_widget_id = Some(ISLAND_PAGE_MAIL.into());
+    let mut rt = rune::Runtime::new(
+        s,
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("island-mail-otp-split").is_some());
+    assert!(rt.find("island-mail-otp-card").is_some());
+
+    // Todos real TextEdit input
+    rt.update(|st, _| st.active_tab_widget_id = Some(ISLAND_PAGE_TODOS.into()));
+    rt.frame(0.016);
+    assert!(rt.find("island-page-todos").is_some());
+    assert!(rt.find("island-todos-draft-input").is_some());
+
+    // Calendar real TextEdit input
+    rt.update(|st, _| st.active_tab_widget_id = Some(ISLAND_PAGE_CALENDAR.into()));
+    rt.frame(0.032);
+    assert!(rt.find("island-page-calendar").is_some());
+    assert!(rt.find("island-cal-draft-input").is_some());
+
+    // Health progress ring
+    rt.update(|st, _| st.active_tab_widget_id = Some(ISLAND_PAGE_HEALTH.into()));
+    rt.frame(0.048);
+    assert!(rt.find("island-page-health").is_some());
+    assert!(rt.find("island-health-water-ring").is_some());
 }

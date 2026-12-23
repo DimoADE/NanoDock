@@ -172,8 +172,11 @@ pub enum SenseAction {
     ReleaseDevPort { pid: u32, port: u16 },
     FocusImWindow(isize),
     ClearImUnread(String),
+    ClearAllImUnreads,
     ToggleWirelessPin(String),
     RefreshWireless,
+    RefreshNetworkProxy,
     MuteMic,
+    ToggleCaptureExclude,
     CancelLiveActivity(String),
 }

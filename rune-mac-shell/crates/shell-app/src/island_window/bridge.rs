@@ -203,9 +203,9 @@ impl NanoIslandController {
 
     /// Selects a flicker-free bridge canvas:
     /// 1. Reuse the active session's frozen canvas whenever it still encloses `detached_rect_px`.
-    /// 2. Reuse the existing `fixed_canvas` (`last_window_rect_px`) whenever it already encloses
-    ///    both `main_capsule_px` and `detached_rect_px` (zero `SetWindowPos`, zero SwapChain rebuild).
-    /// 3. Otherwise expand ONCE to a static envelope covering the full `80 DIP` release reach.
+    /// 2. Compute the static envelope covering the full `80 DIP` release reach; reuse `fixed`
+    ///    directly only when `fixed` already encloses the entire reach so mid-drag moves never
+    ///    overflow `fixed` and trigger a mid-bridge SwapChain rebuild.
     fn resolve_bridge_canvas_px(
         &self,
         main_capsule_px: RectPx,
@@ -220,16 +220,6 @@ impl NanoIslandController {
             && rect_encloses_with_pad(existing, detached_rect_px, mon_bounds, pad_px)
         {
             return Some((existing, sess.canvas_expanded_for_bridge));
-        }
-        if let Some(fixed) = self.last_window_rect_px
-            && !self
-                .bridge_session
-                .as_ref()
-                .is_some_and(|s| s.canvas_expanded_for_bridge)
-            && rect_encloses_with_pad(fixed, main_capsule_px, mon_bounds, pad_px)
-            && rect_encloses_with_pad(fixed, detached_rect_px, mon_bounds, pad_px)
-        {
-            return Some((fixed, false));
         }
         compute_static_bridge_envelope_px(
             main_capsule_px,
@@ -248,6 +238,18 @@ impl NanoIslandController {
                 mon_bounds,
                 pad_px,
             );
+            if let Some(fixed) = self.last_window_rect_px
+                && !self
+                    .bridge_session
+                    .as_ref()
+                    .is_some_and(|s| s.canvas_expanded_for_bridge)
+                && fixed.left <= env.left
+                && fixed.top <= env.top
+                && fixed.right >= env.right
+                && fixed.bottom >= env.bottom
+            {
+                return (fixed, false);
+            }
             let expanded = self.last_window_rect_px != Some(env);
             (env, expanded)
         })

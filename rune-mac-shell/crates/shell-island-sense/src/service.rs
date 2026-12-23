@@ -16,10 +16,10 @@ use shell_island_core::{
     IslandServiceStatus, SenseAction, SenseDevicesSnapshot,
 };
 
-use crate::im_monitor::{ImMonitor, ImMonitorConfig, focus_window};
+use crate::im_monitor::{ImMonitor, ImMonitorConfig, focus_im_window};
 use crate::im_win32::{enumerate_live_im_windows, is_window_alive};
 use crate::input_hud::{InputHudMonitor, poll_caps_lock_state, poll_foreground_ime_label};
-use crate::online_lyrics::{OnlineLyricsEngine, ParsedLyrics, TrackQuery};
+use crate::online_lyrics::{LyricDisplayWindow, OnlineLyricsEngine, ParsedLyrics, TrackQuery};
 use crate::privacy::{PrivacyMonitor, probe_live_privacy_state, toggle_default_microphone_mute};
 use crate::wireless::{
     DEFAULT_LOW_BATTERY_THRESHOLD, DeviceCompatRule, RawWirelessDevice, WirelessMonitor,
@@ -30,11 +30,25 @@ const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
 const WIRELESS_POLL_EVERY_MS: u64 = 10_000;
 const MAX_PENDING_ALERTS: usize = 32;
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Per-module enable switches and tuning knobs for [`SenseService`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SenseServiceConfig {
     pub enable_im_monitor: bool,
     pub im_show_preview: bool,
+    #[serde(default = "default_true")]
+    pub im_enable_wechat: bool,
+    #[serde(default = "default_true")]
+    pub im_enable_qq: bool,
+    #[serde(default = "default_true")]
+    pub im_enable_wecom: bool,
+    #[serde(default = "default_true")]
+    pub im_enable_feishu: bool,
+    #[serde(default = "default_true")]
+    pub im_enable_dingtalk: bool,
     pub enable_privacy_monitor: bool,
     pub enable_wireless_monitor: bool,
     pub wireless_low_battery_threshold: u8,
@@ -49,6 +63,11 @@ impl Default for SenseServiceConfig {
         Self {
             enable_im_monitor: true,
             im_show_preview: false,
+            im_enable_wechat: true,
+            im_enable_qq: true,
+            im_enable_wecom: true,
+            im_enable_feishu: true,
+            im_enable_dingtalk: true,
             enable_privacy_monitor: true,
             enable_wireless_monitor: true,
             wireless_low_battery_threshold: DEFAULT_LOW_BATTERY_THRESHOLD,
@@ -96,6 +115,11 @@ impl SenseState {
             enabled: config.enable_im_monitor,
             show_preview: config.im_show_preview,
             auto_clear_on_focus: true,
+            enable_wechat: config.im_enable_wechat,
+            enable_qq: config.im_enable_qq,
+            enable_wecom: config.im_enable_wecom,
+            enable_feishu: config.im_enable_feishu,
+            enable_dingtalk: config.im_enable_dingtalk,
         });
         let privacy = PrivacyMonitor::new(config.enable_privacy_monitor);
         let wireless = WirelessMonitor::new(WirelessMonitorConfig {
@@ -122,6 +146,11 @@ impl SenseState {
             enabled: config.enable_im_monitor,
             show_preview: config.im_show_preview,
             auto_clear_on_focus: true,
+            enable_wechat: config.im_enable_wechat,
+            enable_qq: config.im_enable_qq,
+            enable_wecom: config.im_enable_wecom,
+            enable_feishu: config.im_enable_feishu,
+            enable_dingtalk: config.im_enable_dingtalk,
         });
         self.privacy.set_enabled(config.enable_privacy_monitor);
         self.wireless.set_config(WirelessMonitorConfig {
@@ -252,13 +281,17 @@ impl SenseService {
     }
 
     /// Registers a change callback invoked (outside internal locks) whenever IM unreads,
-    /// wireless devices, privacy/input HUD state, or alert queues change.
+    /// wireless devices, privacy/input HUD state, online lyrics cache, or alert queues change.
     pub fn set_on_change<F>(&self, cb: F)
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let mut slot = self.on_change.write().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(Arc::new(cb));
+        let shared: OnChangeCallback = Arc::new(cb);
+        {
+            let mut slot = self.on_change.write().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(Arc::clone(&shared));
+        }
+        self.lyrics.set_on_change(move || shared());
     }
 
     pub fn config(&self) -> SenseServiceConfig {
@@ -422,6 +455,52 @@ impl SenseService {
         self.lyrics.lookup_cached(query)
     }
 
+    /// Queries the multi-line synchronized lyric window (`prev_line` / `current_line` /
+    /// `next_line`) at `elapsed_ms + offset_ms`.
+    ///
+    /// - Hits memory/disk cache first.
+    /// - When uncached and both `allow_online` and `config.enable_online_lyrics` are `true`,
+    ///   triggers an asynchronous online lookup and returns `loading: true`.
+    /// - When confirmed absent, returns `has_lyrics: false` and never uses the song title as lyrics.
+    pub fn query_lyric_window(
+        &self,
+        artist: &str,
+        title: &str,
+        duration_secs: u32,
+        elapsed_ms: i64,
+        offset_ms: i32,
+        allow_online: bool,
+    ) -> LyricDisplayWindow {
+        let online_allowed = allow_online
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config
+                .enable_online_lyrics;
+        self.lyrics.query_lyric_window(
+            artist,
+            title,
+            duration_secs,
+            elapsed_ms,
+            offset_ms,
+            online_allowed,
+        )
+    }
+
+    /// Clears the negative lyrics cache for `(artist, title, duration_secs)` and immediately
+    /// triggers a fresh asynchronous online lookup when online lyrics are enabled.
+    pub fn retry_online_lyrics(&self, artist: &str, title: &str, duration_secs: u32) {
+        let online_enabled = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .enable_online_lyrics;
+        self.lyrics
+            .retry_online_lyrics(artist, title, duration_secs, online_enabled);
+    }
+
     pub fn lyrics_engine(&self) -> &OnlineLyricsEngine {
         &self.lyrics
     }
@@ -505,7 +584,7 @@ impl IslandServiceProvider for SenseService {
                 if let Some(raw_hwnd) = payload.strip_prefix("focus_im:")
                     && let Ok(hwnd) = raw_hwnd.parse::<isize>()
                 {
-                    let _ = focus_window(hwnd);
+                    let _ = focus_im_window(hwnd);
                     return true;
                 }
                 false
@@ -545,13 +624,23 @@ impl SenseService {
                 true
             }
             SenseAction::FocusImWindow(hwnd) => {
-                let _ = focus_window(*hwnd);
+                let _ = focus_im_window(*hwnd);
                 true
             }
             SenseAction::ClearImUnread(id) => {
                 let changed = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.im.clear_unread(id)
+                };
+                if changed {
+                    fire_on_change(&self.on_change);
+                }
+                true
+            }
+            SenseAction::ClearAllImUnreads => {
+                let changed = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.im.clear_all_unreads()
                 };
                 if changed {
                     fire_on_change(&self.on_change);
@@ -585,6 +674,8 @@ impl SenseService {
             SenseAction::SetPerfSubTab(_)
             | SenseAction::OpenNanoMonitor
             | SenseAction::ReleaseDevPort { .. }
+            | SenseAction::RefreshNetworkProxy
+            | SenseAction::ToggleCaptureExclude
             | SenseAction::CancelLiveActivity(_) => false,
         }
     }

@@ -545,6 +545,7 @@ pub enum Label {
     IslandShowResidentAi, IslandShowResidentFocus, IslandShowResidentPerformance,
     IslandShowResidentBluetooth, IslandShowResidentLiveActivity,
     IslandResidentOverflowRotate, IslandShowImSideWing,
+    IslandAppearance, IslandAdvanced,
 }
 
 #[path = "settings_translations.rs"]

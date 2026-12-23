@@ -11,7 +11,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,8 @@ use crate::lyrics_providers::fetch_best_online_lyrics;
 
 const DEFAULT_LRU_CAPACITY: usize = 64;
 const MAX_TIMESTAMPS_PER_LINE: usize = 32;
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_NEGATIVE_CACHE_ENTRIES: usize = 256;
 
 /// Source music player hint used to prioritize matching online lyrics providers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,6 +61,18 @@ impl MusicSourceHint {
             Self::Generic => "generic",
         }
     }
+}
+
+/// Multi-line synchronized lyric display window (prev / current / next) with explicit loading
+/// and empty-state indicators (never substitutes the track title when lyrics are unavailable).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricDisplayWindow {
+    pub prev_line: String,
+    pub current_line: String,
+    pub next_line: String,
+    pub has_lyrics: bool,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 /// A single timestamped lyric line.
@@ -101,6 +116,65 @@ impl ParsedLyrics {
         let line = self.line_at(position_ms)?;
         let text = line.text.trim();
         (!text.is_empty()).then_some(text)
+    }
+
+    /// Slices the synchronized previous, current, and next lyric lines at `elapsed_ms + offset_ms`.
+    ///
+    /// Returns `has_lyrics: false` when no non-empty lyric lines exist (never fabricates lyrics
+    /// from the song title).
+    pub fn display_window_at(&self, elapsed_ms: i64, offset_ms: i32) -> LyricDisplayWindow {
+        let Some(first_non_empty) = self
+            .lines
+            .iter()
+            .find_map(|l| {
+                let trimmed = l.text.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            })
+        else {
+            return LyricDisplayWindow::default();
+        };
+
+        let effective_ms = elapsed_ms.saturating_add(i64::from(offset_ms)).max(0) as u64;
+        let Some(idx) = self.line_index_at(effective_ms) else {
+            return LyricDisplayWindow {
+                prev_line: String::new(),
+                current_line: String::new(),
+                next_line: first_non_empty.to_owned(),
+                has_lyrics: true,
+                loading: false,
+                error: None,
+            };
+        };
+
+        let current_line = self
+            .lines
+            .get(idx)
+            .map(|l| l.text.trim().to_owned())
+            .unwrap_or_default();
+        let prev_line = self.lines[..idx]
+            .iter()
+            .rev()
+            .find_map(|l| {
+                let trimmed = l.text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .unwrap_or_default();
+        let next_line = self.lines[idx + 1..]
+            .iter()
+            .find_map(|l| {
+                let trimmed = l.text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .unwrap_or_default();
+
+        LyricDisplayWindow {
+            prev_line,
+            current_line,
+            next_line,
+            has_lyrics: true,
+            loading: false,
+            error: None,
+        }
     }
 
     /// Attaches translated lyric lines whose timestamps align within `±50 ms`.
@@ -486,11 +560,30 @@ impl LyricsCache {
     }
 }
 
-/// Thread-safe, non-blocking online lyrics engine with LRU + disk cache.
 #[derive(Debug, Clone)]
+struct NegativeCacheEntry {
+    failed_at: Instant,
+    error: Option<String>,
+}
+
+type LyricsOnChange = Arc<dyn Fn() + Send + Sync>;
+
+/// Thread-safe, non-blocking online lyrics engine with LRU + disk cache and negative cache.
+#[derive(Clone)]
 pub struct OnlineLyricsEngine {
     cache: Arc<Mutex<LyricsCache>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
+    negative_cache: Arc<Mutex<HashMap<String, NegativeCacheEntry>>>,
+    on_change: Arc<RwLock<Option<LyricsOnChange>>>,
+}
+
+impl std::fmt::Debug for OnlineLyricsEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnlineLyricsEngine")
+            .field("cache", &self.cache)
+            .field("in_flight", &self.in_flight)
+            .finish()
+    }
 }
 
 impl Default for OnlineLyricsEngine {
@@ -504,7 +597,18 @@ impl OnlineLyricsEngine {
         Self {
             cache: Arc::new(Mutex::new(LyricsCache::new(lru_capacity, cache_dir))),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            negative_cache: Arc::new(Mutex::new(HashMap::new())),
+            on_change: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Registers a completion callback invoked whenever a background lyrics fetch finishes.
+    pub fn set_on_change<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let mut slot = self.on_change.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::new(cb));
     }
 
     /// Synchronously checks memory LRU & disk cache without issuing any network requests.
@@ -520,7 +624,118 @@ impl OnlineLyricsEngine {
     pub fn put_cached(&self, query: &TrackQuery, raw_lrc: Option<&str>, parsed: ParsedLyrics) {
         let key = query.cache_key();
         if key != "|" {
-            self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, raw_lrc, parsed);
+            self.negative_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, raw_lrc, parsed);
+        }
+    }
+
+    /// Removes any negative-cache entry for `query` so a fresh online lookup can be attempted.
+    pub fn clear_negative_cache(&self, query: &TrackQuery) -> bool {
+        let key = query.cache_key();
+        if key == "|" {
+            return false;
+        }
+        self.negative_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_negative_cache(&self, query: &TrackQuery, error: Option<String>) {
+        let key = query.cache_key();
+        if key != "|" {
+            insert_negative_entry(&self.negative_cache, key, error);
+        }
+    }
+
+    fn lookup_negative_cache(&self, key: &str) -> Option<Option<String>> {
+        let mut map = self.negative_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(key) {
+            if entry.failed_at.elapsed() < NEGATIVE_CACHE_TTL {
+                return Some(entry.error.clone());
+            }
+            map.remove(key);
+        }
+        None
+    }
+
+    /// Queries the multi-line [`LyricDisplayWindow`] at `elapsed_ms + offset_ms`.
+    ///
+    /// - Hits memory/disk cache first (even when `allow_online` is `false`).
+    /// - On miss with `allow_online == true`, triggers an asynchronous fetch (unless already
+    ///   negative-cached) and returns `loading: true`.
+    /// - When confirmed absent or disabled, returns `has_lyrics: false` without substituting the
+    ///   song title.
+    pub fn query_lyric_window(
+        &self,
+        artist: &str,
+        title: &str,
+        duration_secs: u32,
+        elapsed_ms: i64,
+        offset_ms: i32,
+        allow_online: bool,
+    ) -> LyricDisplayWindow {
+        let query = build_track_query(artist, title, duration_secs);
+        if query.title.is_empty() || query.cache_key() == "|" {
+            return LyricDisplayWindow::default();
+        }
+        if let Some(parsed) = self.lookup_cached(&query) {
+            return parsed.display_window_at(elapsed_ms, offset_ms);
+        }
+        if !allow_online {
+            return LyricDisplayWindow::default();
+        }
+        let key = query.cache_key();
+        if self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+        {
+            return LyricDisplayWindow {
+                loading: true,
+                ..Default::default()
+            };
+        }
+        if let Some(err) = self.lookup_negative_cache(&key) {
+            return LyricDisplayWindow {
+                has_lyrics: false,
+                loading: false,
+                error: err,
+                ..Default::default()
+            };
+        }
+        let _ = self.request_lyrics_async(query);
+        LyricDisplayWindow {
+            loading: true,
+            ..Default::default()
+        }
+    }
+
+    /// Clears the negative cache for `(artist, title, duration_secs)` and triggers a fresh
+    /// asynchronous lookup when `allow_online` is `true`.
+    pub fn retry_online_lyrics(
+        &self,
+        artist: &str,
+        title: &str,
+        duration_secs: u32,
+        allow_online: bool,
+    ) {
+        let query = build_track_query(artist, title, duration_secs);
+        if query.title.is_empty() {
+            return;
+        }
+        let _ = self.clear_negative_cache(&query);
+        if allow_online {
+            let _ = self.request_lyrics_async(query);
         }
     }
 
@@ -531,7 +746,7 @@ impl OnlineLyricsEngine {
             return Some(hit);
         }
         let key = query.cache_key();
-        if key == "|" {
+        if key == "|" || self.lookup_negative_cache(&key).is_some() {
             return None;
         }
         {
@@ -543,13 +758,35 @@ impl OnlineLyricsEngine {
 
         let cache = Arc::clone(&self.cache);
         let in_flight = Arc::clone(&self.in_flight);
+        let negative_cache = Arc::clone(&self.negative_cache);
+        let on_change = Arc::clone(&self.on_change);
         let _ = std::thread::Builder::new()
             .name("sense-lyrics".to_owned())
             .spawn(move || {
-                if let Some((raw, parsed)) = fetch_best_online_lyrics(&query) {
-                    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Some(&raw), parsed);
+                match fetch_best_online_lyrics(&query) {
+                    Some((raw, parsed)) if !parsed.is_empty() => {
+                        negative_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key.clone(), Some(&raw), parsed);
+                    }
+                    _ => {
+                        insert_negative_entry(
+                            &negative_cache,
+                            key.clone(),
+                            Some("未找到在线歌词".to_owned()),
+                        );
+                    }
                 }
                 in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                let cb = on_change.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(cb) = cb {
+                    cb();
+                }
             });
         None
     }
@@ -561,9 +798,51 @@ impl OnlineLyricsEngine {
         }
         let key = query.cache_key();
         let (raw, parsed) = fetch_best_online_lyrics(query)?;
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Some(&raw), parsed.clone());
+        self.negative_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, Some(&raw), parsed.clone());
         Some(parsed)
     }
+}
+
+fn build_track_query(artist: &str, title: &str, duration_secs: u32) -> TrackQuery {
+    TrackQuery {
+        title: title.trim().to_owned(),
+        artist: artist.trim().to_owned(),
+        duration_ms: (duration_secs > 0).then(|| u64::from(duration_secs) * 1_000),
+        source_hint: MusicSourceHint::Generic,
+    }
+}
+
+fn insert_negative_entry(
+    slot: &Arc<Mutex<HashMap<String, NegativeCacheEntry>>>,
+    key: String,
+    error: Option<String>,
+) {
+    let mut map = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_NEGATIVE_CACHE_ENTRIES {
+        map.retain(|_, v| v.failed_at.elapsed() < NEGATIVE_CACHE_TTL);
+        if map.len() >= MAX_NEGATIVE_CACHE_ENTRIES
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.failed_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(
+        key,
+        NegativeCacheEntry {
+            failed_at: Instant::now(),
+            error,
+        },
+    );
 }
 
 fn strip_parenthesized_noise(input: &str) -> String {

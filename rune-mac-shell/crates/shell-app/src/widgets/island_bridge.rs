@@ -85,18 +85,41 @@ pub(crate) fn island_prefs_to_gallery_settings(
         show_resident_live_activity: island.show_resident_live_activity,
         resident_overflow_rotate: island.resident_overflow_rotate,
         show_im_side_wing: island.show_im_side_wing,
-        enable_shelf_clip: island.enable_shelf_clip,
+        enable_calendar: island.enable_calendar,
+        enable_todos: island.enable_todos,
+        enable_health: island.enable_health,
+        enable_shelf: island.enable_shelf,
+        enable_clipboard: island.enable_clipboard,
         enable_mail: island.enable_mail,
-        enable_daily: island.enable_daily,
-        enable_ai: island.enable_ai,
+        enable_ai_quota: island.enable_ai_quota,
+        enable_ai_agents: island.enable_ai_agents,
         enable_performance: island.enable_performance,
         enable_devices: island.enable_devices,
+        enable_network: island.enable_network,
         enable_messages: island.enable_messages,
+        enable_privacy: island.enable_privacy,
+        enable_shelf_clip: island.enable_shelf_clip,
+        enable_daily: island.enable_daily,
+        enable_ai: island.enable_ai,
+        media_source_mode: island.media_source_mode,
+        media_lyric_font_size: island.media_lyric_font_size,
+        media_lyric_offset_ms: island.media_lyric_offset_ms,
+        media_online_lyrics: island.media_online_lyrics,
+        mail_otp_enabled: island.mail_otp_enabled,
         mail_otp_auto_hide_secs: island.mail_otp_auto_hide_secs,
         mail_otp_only_notify: island.mail_otp_only_notify,
         mail_sync_to_server: island.mail_sync_to_server,
         daily_remind_before_mins: island.daily_remind_before_mins,
+        health_water_goal_ml: island.health_water_goal_ml,
+        health_water_cup_ml: island.health_water_cup_ml,
+        health_sedentary_mins: island.health_sedentary_mins,
+        health_eye_care_mins: island.health_eye_care_mins,
         im_show_preview: island.im_show_preview,
+        im_enable_wechat: island.im_enable_wechat,
+        im_enable_qq: island.im_enable_qq,
+        im_enable_wecom: island.im_enable_wecom,
+        im_enable_feishu: island.im_enable_feishu,
+        im_enable_dingtalk: island.im_enable_dingtalk,
         wireless_low_battery_threshold: island.wireless_low_battery_threshold,
         enabled_catalog_cards: island.enabled_catalog_cards.clone(),
         page_order: island.page_order.clone(),
@@ -143,18 +166,41 @@ pub(crate) fn apply_gallery_settings_to_island_prefs(
     island.show_resident_live_activity = next.show_resident_live_activity;
     island.resident_overflow_rotate = next.resident_overflow_rotate;
     island.show_im_side_wing = next.show_im_side_wing;
-    island.enable_shelf_clip = next.enable_shelf_clip;
+    island.enable_calendar = next.enable_calendar;
+    island.enable_todos = next.enable_todos;
+    island.enable_health = next.enable_health;
+    island.enable_shelf = next.enable_shelf;
+    island.enable_clipboard = next.enable_clipboard;
     island.enable_mail = next.enable_mail;
-    island.enable_daily = next.enable_daily;
-    island.enable_ai = next.enable_ai;
+    island.enable_ai_quota = next.enable_ai_quota;
+    island.enable_ai_agents = next.enable_ai_agents;
     island.enable_performance = next.enable_performance;
     island.enable_devices = next.enable_devices;
+    island.enable_network = next.enable_network;
     island.enable_messages = next.enable_messages;
+    island.enable_privacy = next.enable_privacy;
+    island.enable_shelf_clip = next.enable_shelf || next.enable_clipboard;
+    island.enable_daily = next.enable_calendar || next.enable_todos || next.enable_health;
+    island.enable_ai = next.enable_ai_quota || next.enable_ai_agents;
+    island.media_source_mode = next.media_source_mode;
+    island.media_lyric_font_size = next.media_lyric_font_size;
+    island.media_lyric_offset_ms = next.media_lyric_offset_ms;
+    island.media_online_lyrics = next.media_online_lyrics;
+    island.mail_otp_enabled = next.mail_otp_enabled;
     island.mail_otp_auto_hide_secs = next.mail_otp_auto_hide_secs;
     island.mail_otp_only_notify = next.mail_otp_only_notify;
     island.mail_sync_to_server = next.mail_sync_to_server;
     island.daily_remind_before_mins = next.daily_remind_before_mins;
+    island.health_water_goal_ml = next.health_water_goal_ml;
+    island.health_water_cup_ml = next.health_water_cup_ml;
+    island.health_sedentary_mins = next.health_sedentary_mins;
+    island.health_eye_care_mins = next.health_eye_care_mins;
     island.im_show_preview = next.im_show_preview;
+    island.im_enable_wechat = next.im_enable_wechat;
+    island.im_enable_qq = next.im_enable_qq;
+    island.im_enable_wecom = next.im_enable_wecom;
+    island.im_enable_feishu = next.im_enable_feishu;
+    island.im_enable_dingtalk = next.im_enable_dingtalk;
     island.wireless_low_battery_threshold = next.wireless_low_battery_threshold;
     island.enabled_catalog_cards = next.enabled_catalog_cards.clone();
     island.page_order = next.page_order.clone();
@@ -208,6 +254,7 @@ pub(crate) fn apply_gallery_island_update(rt: &ShellRuntime, next: GalleryIsland
         || before.island.show_media_lyrics != after.island.show_media_lyrics
         || before.island.show_network_speed != after.island.show_network_speed
         || before.island.enable_performance != after.island.enable_performance
+        || before.island.enable_network != after.island.enable_network
     {
         let island_media_after = after.island.enabled && after.island.show_media_lyrics;
         if let Some(hub) = rt.os_services_hub() {
@@ -393,7 +440,7 @@ mod tests {
         let input = GalleryIslandSettings {
             enabled: true,
             shape_style: 1,
-            style_mode: 4,
+            style_mode: 2,
             color_scheme: 2,
             dock_mode: 3,
             horizontal_align: 2,
@@ -425,33 +472,58 @@ mod tests {
             show_resident_live_activity: false,
             resident_overflow_rotate: false,
             show_im_side_wing: false,
-            enable_shelf_clip: false,
+            enable_calendar: true,
+            enable_todos: false,
+            enable_health: true,
+            enable_shelf: false,
+            enable_clipboard: false,
             enable_mail: false,
-            enable_daily: true,
-            enable_ai: false,
+            enable_ai_quota: false,
+            enable_ai_agents: false,
             enable_performance: true,
             enable_devices: false,
+            enable_network: true,
             enable_messages: true,
+            enable_privacy: false,
+            enable_shelf_clip: false,
+            enable_daily: true,
+            enable_ai: false,
+            media_source_mode: 2,
+            media_lyric_font_size: 14,
+            media_lyric_offset_ms: -500,
+            media_online_lyrics: false,
+            mail_otp_enabled: false,
             mail_otp_auto_hide_secs: 300,
             mail_otp_only_notify: true,
             mail_sync_to_server: true,
             daily_remind_before_mins: 30,
+            health_water_goal_ml: 2500,
+            health_water_cup_ml: 300,
+            health_sedentary_mins: 60,
+            health_eye_care_mins: 25,
             im_show_preview: true,
+            im_enable_wechat: true,
+            im_enable_qq: false,
+            im_enable_wecom: true,
+            im_enable_feishu: false,
+            im_enable_dingtalk: true,
             wireless_low_battery_threshold: 35,
-            enabled_catalog_cards: vec![
-                "basic.music".into(),
-                "ai.dimo".into(),
-                "mail.otp".into(),
-            ],
+            enabled_catalog_cards: vec![],
             page_order: vec![
-                "__ai__".into(),
+                "__ai_quota__".into(),
+                "__ai_agents__".into(),
                 "__mail__".into(),
                 "__media__".into(),
-                "__daily__".into(),
-                "__shelf_clip__".into(),
+                "__calendar__".into(),
+                "__todos__".into(),
+                "__health__".into(),
+                "__shelf__".into(),
+                "__clipboard__".into(),
                 "__performance__".into(),
                 "__devices__".into(),
+                "__network__".into(),
                 "__messages__".into(),
+                "__privacy__".into(),
             ],
         };
 

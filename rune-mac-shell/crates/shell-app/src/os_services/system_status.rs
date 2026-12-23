@@ -14,8 +14,8 @@ mod power;
 mod radios;
 
 pub use media::{
-    MediaTransportAction, MediaWatcher, SMTC_POST_ACTION_RECALIBRATE_MS, skip_next, skip_previous,
-    toggle_play_pause,
+    MediaTransportAction, MediaWatcher, SMTC_POST_ACTION_RECALIBRATE_MS, seek_position_ms,
+    skip_next, skip_previous, toggle_play_pause,
 };
 pub use network::{NetworkWatcher, read_network_status};
 pub use power::{PowerWatcher, derive_power_state, read_power_status};

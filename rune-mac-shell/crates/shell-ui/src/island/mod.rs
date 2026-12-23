@@ -7,7 +7,6 @@ pub mod capsule;
 pub mod copy;
 pub mod detached;
 pub mod expanded;
-mod expanded_media;
 mod geometry;
 pub mod im_wing;
 pub mod model;
@@ -37,7 +36,10 @@ pub use expanded::{render_expanded_card, render_island_full_card};
 pub use im_wing::{
     render_im_side_wing, should_show_im_side_wing, total_im_unread, unread_im_apps,
 };
-pub use overlays::{render_alert_banner, should_render_piercing_banner};
+pub use overlays::{
+    ISLAND_ALERT_SWIPE_DISMISS_DIP, render_alert_banner, render_alert_banner_sized,
+    should_render_piercing_banner,
+};
 pub use resident_bar::{
     compute_oled_shift_dip, desired_compact_width_dip, render_resident_slots,
     render_vertical_resident_slots, resident_bar_has_overflow,
@@ -48,10 +50,11 @@ pub use state::{
     ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP,
     ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP,
     ISLAND_EXPANDED_W_DIP, ISLAND_IM_WING_EXPANDED_W_DIP, ISLAND_IM_WING_GAP_DIP,
-    ISLAND_LEAVE_DELAY_SECS, ISLAND_MAIN_CANVAS_PAD_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
-    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
-    ISLAND_RESIDENT_ROTATE_SECS, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
+    ISLAND_LEAVE_DELAY_SECS, ISLAND_MAIN_CANVAS_PAD_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_AI_AGENTS,
+    ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DAILY,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
+    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY,
+    ISLAND_PAGE_SHELF, ISLAND_PAGE_SHELF_CLIP, ISLAND_PAGE_TODOS, ISLAND_RESIDENT_ROTATE_SECS, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
     ISLAND_WHEEL_FLIP_COOLDOWN_SECS, IslandAlign, IslandBridgeAutoAnim, IslandBridgeDragState,
     IslandCallbacks, IslandColorScheme, IslandDetachCallback, IslandDockMode, IslandDragPhase,
     IslandExpandTrigger, IslandHitRectsCallback, IslandHubActionCallback, IslandHudKind,

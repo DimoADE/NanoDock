@@ -1,6 +1,6 @@
-//! Full-cards showcase for all currently enabled NanoIsland components inside `gallery_window`.
-//! Renders the real interactive island card (`crate::island::render_island_full_card`) beneath a
-//! sleek minimal control strip with zero redundant outer double-boxing.
+//! Real NanoIsland full-card preview helper for the right-hand preview pane inside
+//! `gallery_window`: renders either the focused 1:1 island card (when an island is selected)
+//! or the active enabled islands showcase (when the root 14-island overview is selected).
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
@@ -9,31 +9,20 @@ use macos_kit::{MacTheme, icons::MacIcon};
 use rune::{El, ScrollFade, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
 
 use crate::{
-    UiLocale,
     colors::{fg_primary, fg_secondary, island_rgb_color},
     island::{IslandPluginCard, NanoIslandState, render_island_full_card},
 };
 
 use super::{
     gallery_island::{GalleryIslandSettings, build_full_card_island_state},
-    gallery_island_cards::catalog_accent_color,
     gallery_island_catalog::{
         IslandCatalogCategory, is_builtin_page_enabled, normalized_builtin_page_order,
         toggle_builtin_page,
     },
+    gallery_island_forms::{catalog_accent_color, loc},
     gallery_window::Gallery,
 };
 
-fn loc<'a>(locale: UiLocale, zh_cn: &'a str, zh_hant: &'a str, en: &'a str) -> &'a str {
-    match locale {
-        UiLocale::EnUs => en,
-        UiLocale::ZhTw | UiLocale::ZhHk => zh_hant,
-        UiLocale::ZhCn => zh_cn,
-    }
-}
-
-/// Moves `page_id` to swap directly with the adjacent enabled page in `settings.page_order`
-/// so a single click visibly moves the card even when intermediate pages are disabled.
 fn move_enabled_builtin_page(
     settings: &mut GalleryIslandSettings,
     page_id: &str,
@@ -55,22 +44,6 @@ fn move_enabled_builtin_page(
     }
     order.swap(enabled_positions[en_idx], enabled_positions[target_en as usize]);
     settings.page_order = order;
-    true
-}
-
-fn move_mounted_plugin(settings: &mut GalleryIslandSettings, plugin_id: &str, delta: isize) -> bool {
-    let Some(pos) = settings
-        .mounted_plugins
-        .iter()
-        .position(|id| id.eq_ignore_ascii_case(plugin_id))
-    else {
-        return false;
-    };
-    let target = pos as isize + delta;
-    if target < 0 || (target as usize) >= settings.mounted_plugins.len() {
-        return false;
-    }
-    settings.mounted_plugins.swap(pos, target as usize);
     true
 }
 
@@ -104,6 +77,74 @@ fn strip_icon_btn(
     }
 }
 
+fn render_focused_single_card(
+    s: &Gallery,
+    cat: IslandCatalogCategory,
+    stage_w: f32,
+    theme: &MacTheme,
+) -> El {
+    let fg = fg_primary(s.dark);
+    let sub = fg_secondary(s.dark);
+    let accent = theme.accent_color();
+    let page_accent = catalog_accent_color(cat.accent_rgb(), s.dark);
+    let card_w = stage_w.max(320.0);
+    let card_state = build_full_card_island_state(s, card_w);
+    let page_id = cat.page_id();
+    let slug = cat.key_slug();
+    let enabled = is_builtin_page_enabled(&s.island_studio.settings, page_id);
+    let status_lbl = if enabled {
+        loc(s.locale, "实时展开卡片预览", "即時展開卡片預覽", "Live Expanded Card Preview")
+    } else {
+        loc(s.locale, "已关闭（预览模式）", "已關閉（預覽模式）", "Disabled (Preview Only)")
+    };
+
+    let header = row()
+        .key(format!("island-focused-card-header-{slug}"))
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(icon(cat.icon(), 12.5).color(page_accent))
+        .child(
+            text(cat.label(s.locale))
+                .font(TextStyle::new(12.0, 640.0))
+                .color(fg),
+        )
+        .child(spacer())
+        .child(
+            text(status_lbl)
+                .font(TextStyle::new(10.5, 520.0))
+                .color(if enabled { accent } else { sub }),
+        );
+
+    let scroll = col()
+        .key(format!("island-focused-card-scroll-{slug}"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .scroll_fade(ScrollFade::feather(12.0))
+        .child(
+            col()
+                .w(card_w)
+                .pb(16.0)
+                .child(
+                    el().key(format!("island-full-card-view-{slug}"))
+                        .w(card_w)
+                        .inert()
+                        .child(render_island_full_card(&card_state, page_id, card_w)),
+                ),
+        );
+
+    col()
+        .key("island-full-cards-section")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(header)
+        .child(scroll)
+}
+
 fn render_builtin_full_card_entry(
     s: &Gallery,
     card_state: &NanoIslandState,
@@ -119,16 +160,11 @@ fn render_builtin_full_card_entry(
     let accent = theme.accent_color();
     let page_accent = catalog_accent_color(cat.accent_rgb(), s.dark);
     let slug = cat.key_slug();
-    let pid_static = cat.default_preview_page();
+    let pid_static = cat.page_id();
     let is_active_preview =
         s.island_studio.preview_expanded && s.island_studio.active_preview_page_id() == page_id;
-
-    let expand_lbl = loc(
-        s.locale,
-        "在上方预览中展开",
-        "在上方預覽中展開",
-        "Preview Above",
-    );
+    let expand_lbl = loc(s.locale, "上方展开", "上方展開", "Preview");
+    let config_lbl = loc(s.locale, "配置", "設定", "Configure");
 
     let control_strip = row()
         .key(format!("island-full-card-bar-{slug}"))
@@ -150,11 +186,28 @@ fn render_builtin_full_card_entry(
         )
         .child(spacer())
         .child(
+            el().key(format!("island-full-card-config-{slug}"))
+                .h(20.0)
+                .px(7.0)
+                .radius(10.0)
+                .center()
+                .role("button")
+                .label(format!("{} {}", config_lbl, cat.label(s.locale)))
+                .fill(page_accent.alpha(if s.dark { 0.20 } else { 0.14 }))
+                .hover(page_accent.alpha(0.28))
+                .hit()
+                .on_press(move |g: &mut Gallery, tx: &mut Tx| {
+                    g.select_island_category(Some(cat));
+                    tx.wake_after(Duration::ZERO);
+                })
+                .child(text(config_lbl).font(TextStyle::new(9.5, 600.0)).color(page_accent)),
+        )
+        .child(
             row()
                 .key(format!("island-full-card-expand-{slug}"))
                 .h(20.0)
                 .px(7.0)
-                .gap(3.5)
+                .gap(3.0)
                 .radius(10.0)
                 .center()
                 .role("button")
@@ -170,11 +223,7 @@ fn render_builtin_full_card_entry(
                     g.island_studio.select_preview_page(pid_static, None);
                     tx.wake_after(Duration::ZERO);
                 })
-                .child(icon(&MacIcon::CHEVRON_UP, 9.0).color(if is_active_preview {
-                    accent
-                } else {
-                    sub
-                }))
+                .child(icon(&MacIcon::CHEVRON_UP, 9.0).color(if is_active_preview { accent } else { sub }))
                 .child(
                     text(expand_lbl)
                         .font(TextStyle::new(9.5, 580.0))
@@ -208,7 +257,7 @@ fn render_builtin_full_card_entry(
         .child(strip_icon_btn(
             format!("island-full-card-remove-{slug}"),
             &MacIcon::XMARK,
-            loc(s.locale, "停用此组件", "停用此組件", "Disable component"),
+            loc(s.locale, "停用此岛", "停用此島", "Disable island"),
             true,
             s.dark,
             move |g: &mut Gallery| {
@@ -236,112 +285,49 @@ fn render_plugin_full_card_entry(
     s: &Gallery,
     card_state: &NanoIslandState,
     card: &IslandPluginCard,
-    order_info: (usize, usize, usize),
+    order_num: usize,
     card_w: f32,
-    theme: &MacTheme,
 ) -> El {
-    let (order_num, plugin_idx, plugin_total) = order_info;
     let fg = fg_primary(s.dark);
     let sub = fg_secondary(s.dark);
-    let accent = theme.accent_color();
     let plugin_accent = island_rgb_color(card.accent_rgb, 1.0);
     let widget_id = card.widget_id.clone();
-    let id_expand = widget_id.clone();
-    let id_up = widget_id.clone();
-    let id_down = widget_id.clone();
     let id_rm = widget_id.clone();
-    let is_active_preview =
-        s.island_studio.preview_expanded && s.island_studio.active_preview_page_id() == widget_id;
-    let expand_lbl = loc(
-        s.locale,
-        "在上方预览中展开",
-        "在上方預覽中展開",
-        "Preview Above",
-    );
-
-    let control_strip = row()
-        .key(format!("island-full-card-plugin-bar-{widget_id}"))
-        .w_full()
-        .px(2.0)
-        .gap(5.0)
-        .center_y()
-        .child(
-            text(format!("#{order_num}"))
-                .font(TextStyle::new(10.0, 640.0).features("'tnum' 1"))
-                .color(if is_active_preview { accent } else { sub }),
-        )
-        .child(el().size(7.0, 7.0).radius(3.5).fill(plugin_accent))
-        .child(
-            text(card.title.clone())
-                .font(TextStyle::new(11.5, if is_active_preview { 660.0 } else { 600.0 }))
-                .color(if is_active_preview { accent } else { fg })
-                .truncate(),
-        )
-        .child(spacer())
-        .child(
-            row()
-                .key(format!("island-full-card-plugin-expand-{widget_id}"))
-                .h(20.0)
-                .px(7.0)
-                .gap(3.5)
-                .radius(10.0)
-                .center()
-                .role("button")
-                .label(expand_lbl)
-                .fill(fg.alpha(if s.dark { 0.08 } else { 0.06 }))
-                .hover(accent.alpha(0.22))
-                .hit()
-                .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.select_preview_page(&id_expand, None);
-                    tx.wake_after(Duration::ZERO);
-                })
-                .child(icon(&MacIcon::CHEVRON_UP, 9.0).color(sub))
-                .child(text(expand_lbl).font(TextStyle::new(9.5, 580.0)).color(fg)),
-        )
-        .child(strip_icon_btn(
-            format!("island-full-card-plugin-up-{widget_id}"),
-            &MacIcon::CHEVRON_UP,
-            loc(s.locale, "上移插件", "上移外掛", "Move widget up"),
-            plugin_idx > 0,
-            s.dark,
-            move |g: &mut Gallery| {
-                if move_mounted_plugin(&mut g.island_studio.settings, &id_up, -1) {
-                    g.island_studio.emit_update();
-                }
-            },
-        ))
-        .child(strip_icon_btn(
-            format!("island-full-card-plugin-down-{widget_id}"),
-            &MacIcon::CHEVRON_DOWN,
-            loc(s.locale, "下移插件", "下移外掛", "Move widget down"),
-            plugin_idx + 1 < plugin_total,
-            s.dark,
-            move |g: &mut Gallery| {
-                if move_mounted_plugin(&mut g.island_studio.settings, &id_down, 1) {
-                    g.island_studio.emit_update();
-                }
-            },
-        ))
-        .child(strip_icon_btn(
-            format!("island-full-card-plugin-remove-{widget_id}"),
-            &MacIcon::XMARK,
-            loc(s.locale, "移除插件", "移除外掛", "Remove widget"),
-            true,
-            s.dark,
-            move |g: &mut Gallery| {
-                g.island_studio
-                    .settings
-                    .mounted_plugins
-                    .retain(|p| !p.eq_ignore_ascii_case(&id_rm));
-                g.island_studio.emit_update();
-            },
-        ));
 
     col()
         .key(format!("island-full-card-plugin-entry-{widget_id}"))
         .w(card_w)
         .gap(5.0)
-        .child(control_strip)
+        .child(
+            row()
+                .key(format!("island-full-card-plugin-bar-{widget_id}"))
+                .w_full()
+                .px(2.0)
+                .gap(5.0)
+                .center_y()
+                .child(
+                    text(format!("#{order_num}"))
+                        .font(TextStyle::new(10.0, 640.0).features("'tnum' 1"))
+                        .color(sub),
+                )
+                .child(el().size(7.0, 7.0).radius(3.5).fill(plugin_accent))
+                .child(text(card.title.clone()).font(TextStyle::new(11.5, 600.0)).color(fg).truncate())
+                .child(spacer())
+                .child(strip_icon_btn(
+                    format!("island-full-card-plugin-remove-{widget_id}"),
+                    &MacIcon::XMARK,
+                    loc(s.locale, "移除插件", "移除外掛", "Remove widget"),
+                    true,
+                    s.dark,
+                    move |g: &mut Gallery| {
+                        g.island_studio
+                            .settings
+                            .mounted_plugins
+                            .retain(|p| !p.eq_ignore_ascii_case(&id_rm));
+                        g.island_studio.emit_update();
+                    },
+                )),
+        )
         .child(
             el().key(format!("island-full-card-plugin-view-{widget_id}"))
                 .w(card_w)
@@ -350,9 +336,13 @@ fn render_plugin_full_card_entry(
         )
 }
 
-/// Renders the scrollable **"当前已启用组件的完整卡片"** showcase beneath the live NanoIsland
-/// preview stage, displaying the real full card for every active built-in page and mounted plugin.
+/// Renders either the 1:1 focused island full card (when an island is selected) or the scrollable
+/// active islands showcase beneath the top live preview stage (when on the root overview).
 pub(super) fn render_full_cards_section(s: &Gallery, stage_w: f32, theme: &MacTheme) -> El {
+    if let Some(cat) = s.island_studio.selected_category {
+        return render_focused_single_card(s, cat, stage_w, theme);
+    }
+
     let fg = fg_primary(s.dark);
     let sub = fg_secondary(s.dark);
     let card_w = stage_w.max(320.0);
@@ -374,9 +364,9 @@ pub(super) fn render_full_cards_section(s: &Gallery, stage_w: f32, theme: &MacTh
         .child(
             text(loc(
                 s.locale,
-                "当前已启用组件的完整卡片",
-                "目前啟用組件的完整卡片",
-                "Active Component Full Cards",
+                "当前已启用岛的实时卡片",
+                "目前啟用島的即時卡片",
+                "Active NanoIsland Live Cards",
             ))
             .font(TextStyle::new(12.0, 640.0))
             .color(fg),
@@ -401,16 +391,13 @@ pub(super) fn render_full_cards_section(s: &Gallery, stage_w: f32, theme: &MacTh
             list = list.child(entry);
         }
     }
-
-    let plugin_total = plugin_cards.len();
     for (p_idx, plugin) in plugin_cards.iter().enumerate() {
         list = list.child(render_plugin_full_card_entry(
             s,
             &card_state,
             plugin,
-            (builtin_total + p_idx + 1, p_idx, plugin_total),
+            builtin_total + p_idx + 1,
             card_w,
-            theme,
         ));
     }
 
@@ -429,9 +416,9 @@ pub(super) fn render_full_cards_section(s: &Gallery, stage_w: f32, theme: &MacTh
                 .child(
                     text(loc(
                         s.locale,
-                        "暂未启用灵动岛组件",
-                        "尚未啟用靈動島組件",
-                        "No Active NanoIsland Cards",
+                        "暂未启用灵动岛页面",
+                        "尚未啟用靈動島頁面",
+                        "No Active NanoIslands",
                     ))
                     .font(TextStyle::new(12.5, 600.0))
                     .color(fg),
@@ -439,9 +426,9 @@ pub(super) fn render_full_cards_section(s: &Gallery, stage_w: f32, theme: &MacTh
                 .child(
                     text(loc(
                         s.locale,
-                        "请在左侧分类组件库点击 + 添加要展示的组件",
-                        "請在左側分類組件庫點擊 + 新增要展示的組件",
-                        "Click + in the left component catalog to add cards",
+                        "请在左侧 14 岛列表中开启需要显示的独立岛",
+                        "請在左側 14 島清單中開啟需要顯示的獨立島",
+                        "Enable any of the 14 islands in the left panel",
                     ))
                     .font(TextStyle::new(11.0, 480.0))
                     .color(sub),

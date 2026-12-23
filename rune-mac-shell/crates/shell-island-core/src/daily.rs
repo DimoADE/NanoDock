@@ -122,13 +122,35 @@ pub struct HealthState {
     pub focus_dnd_active: bool,
 }
 
+/// Non-secret remote calendar subscription summary rendered inside the Component Library.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarAccountSummary {
+    pub account_id: String,
+    pub label: String,
+    pub provider: CalendarProviderKind,
+    pub endpoint_url: String,
+    pub username: String,
+    pub enabled: bool,
+    pub status_text: String,
+    pub healthy: bool,
+}
+
 /// Read-only UI snapshot emitted by `shell-island-daily`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailyHealthSnapshot {
     pub selected_year: i32,
     pub selected_month: u8,
     pub selected_day: u8,
-    pub active_subtab: u8, // 0=Calendar, 1=Todos, 2=Health
+    pub active_subtab: u8, // 0=Calendar, 1=Todos, 2=Health (legacy)
+    /// Calendar page layout mode: `0`=Month+Day split, `1`=Full agenda list.
+    #[serde(default)]
+    pub calendar_view_mode: u8,
+    /// Todo page sort policy: `0`=Original order, `1`=Reminder time.
+    #[serde(default)]
+    pub todo_sort_mode: u8,
+    /// Selected mode inside the dedicated Health page (`Water` / `Sedentary` / `EyeCare`).
+    #[serde(default)]
+    pub health_kind: HealthKind,
     pub lunar: LunarInfo,
     /// Days in `selected_month` (1..=31) that have at least one scheduled event.
     pub days_with_events: Vec<u8>,
@@ -148,9 +170,14 @@ pub struct DailyHealthSnapshot {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum DailyAction {
     SetSubTab(u8),
+    SetCalendarViewMode(u8),
+    SetTodoSortMode(u8),
+    SelectHealthKind(HealthKind),
+    JumpToToday,
     SelectDate { year: i32, month: u8, day: u8 },
     StepMonth(i32),
     SelectEvent(String),
+    OpenMeetingUrl(String),
     RefreshCalendars,
     AddLocalEvent { title: String, start_unix_secs: i64, end_unix_secs: i64, all_day: bool },
     AddTodo { title: String, repeat: TodoRepeatRule, remind_at_unix_secs: Option<i64> },

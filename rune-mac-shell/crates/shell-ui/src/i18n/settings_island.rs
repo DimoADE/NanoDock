@@ -4,9 +4,9 @@ use super::UiLocale;
 use super::settings::Label;
 
 #[rustfmt::skip]
-static ISLAND_TRANSLATIONS: [[&str; 4]; 90] = [
+static ISLAND_TRANSLATIONS: [[&str; 4]; 92] = [
     ["灵动岛", "靈動島", "靈動島", "NanoIsland"],
-    ["常规与外观", "一般與外觀", "常規與外觀", "General & Appearance"],
+    ["通用", "一般", "通用", "General"],
     ["模块与插件", "模組與外掛", "模組與插件", "Modules & Plugins"],
     ["外观与停靠", "外觀與停靠", "外觀與停靠", "Appearance & Docking"],
     ["启用 NanoIsland 灵动岛", "啟用 NanoIsland 靈動島", "啟用 NanoIsland 靈動島", "Enable NanoIsland"],
@@ -14,11 +14,11 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 90] = [
     ["液态玻璃", "液態玻璃", "液態玻璃", "Liquid Glass"],
     ["经典", "經典", "經典", "Classic"],
     ["停靠位置", "停靠位置", "停靠位置", "Docking Position"],
-    ["融合顶部菜单栏", "融合頂部選單列", "融合頂部選單列", "Fuse with Menu Bar"],
+    ["顶部", "頂部", "頂部", "Top"],
     ["顶部独立悬浮", "頂部獨立懸浮", "頂部獨立懸浮", "Top Floating Pill"],
-    ["左侧竖排贴边", "左側直排貼邊", "左側豎排貼邊", "Left Vertical Rail"],
-    ["右侧竖排贴边", "右側直排貼邊", "右側豎排貼邊", "Right Vertical Rail"],
-    ["底部贴边悬浮", "底部貼邊懸浮", "底部貼邊懸浮", "Bottom Edge Floating"],
+    ["左侧", "左側", "左側", "Left"],
+    ["右侧", "右側", "右側", "Right"],
+    ["底部", "底部", "底部", "Bottom"],
     ["水平对齐方式", "水平對齊方式", "水平對齊方式", "Horizontal Alignment"],
     ["居中", "置中", "置中", "Center"],
     ["靠左", "靠左", "靠左", "Left"],
@@ -59,7 +59,7 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 90] = [
     ["暗色", "暗色", "暗色", "Dark"],
     ["奶油暖白", "奶油暖白", "奶油暖白", "Warm Cream"],
     ["悬浮云", "懸浮雲", "懸浮雲", "Floating Cloud"],
-    ["隐私保护与常驻栏", "隱私保護與常駐列", "私隱保護與常駐欄", "Privacy & Resident Bar"],
+    ["隐私与显示保护", "隱私與顯示保護", "私隱與顯示保護", "Privacy & Display Protection"],
     ["在截图和录屏中隐藏", "在截圖與錄影中隱藏", "在截圖和錄影中隱藏", "Hide from Screenshots & Screen Recording"],
     ["OLED 防烧屏像素微移", "OLED 防烙印像素微移", "OLED 防燒印像素微移", "OLED Anti-Burn-In Pixel Shift"],
     ["常驻时钟", "常駐時鐘", "常駐時鐘", "Resident Clock"],
@@ -95,6 +95,8 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 90] = [
     ["常驻实况活动与 Agent", "常駐即時活動與 Agent", "常駐實況活動與 Agent", "Resident Live Activity & Agent"],
     ["槽位溢出时每 8 秒轮播", "槽位溢出時每 8 秒輪播", "槽位溢出時每 8 秒輪播", "Rotate Overflow Slots Every 8s"],
     ["未读消息侧翼胶囊", "未讀訊息側翼膠囊", "未讀訊息側翼膠囊", "IM Unread Side-Wing Capsule"],
+    ["外观", "外觀", "外觀", "Appearance"],
+    ["高级", "進階", "進階", "Advanced"],
 ];
 
 const fn island_label_index(label: Label) -> Option<usize> {
@@ -189,6 +191,8 @@ const fn island_label_index(label: Label) -> Option<usize> {
         Label::IslandShowResidentLiveActivity => 87,
         Label::IslandResidentOverflowRotate => 88,
         Label::IslandShowImSideWing => 89,
+        Label::IslandAppearance => 90,
+        Label::IslandAdvanced => 91,
         _ => return None,
     };
     Some(idx)
@@ -295,6 +299,8 @@ mod tests {
             Label::IslandShowResidentLiveActivity,
             Label::IslandResidentOverflowRotate,
             Label::IslandShowImSideWing,
+            Label::IslandAppearance,
+            Label::IslandAdvanced,
         ];
         assert_eq!(labels.len(), ISLAND_TRANSLATIONS.len());
         for lbl in labels {

@@ -20,14 +20,14 @@ use crate::adapter::{
     format_reset_countdown, format_thousands,
 };
 use crate::agent_probe_win::{
-    AGENT_THINKING_MTIME_SECS, ProcessAgentSpec, build_process_activity_hint,
-    latest_activity_mtime_secs,
+    AGENT_THINKING_MTIME_SECS, AgentActivityMtimes, ProcessAgentSpec, ProcessSnapshot,
+    build_process_activity_hint, latest_activity_mtime_secs, probe_agents_from_snapshot,
 };
 use crate::agent_watcher::{
     AgentHintSignal, AiAgentWatcher, ObservedWindow, classify_window, read_hint_files_in_dir,
 };
 use crate::credentials::{
-    AiSecretPayload, MemoryCredentialStore, read_encrypted_session_file,
+    AiSecretPayload, CredentialStore, MemoryCredentialStore, read_encrypted_session_file,
     write_encrypted_session_file,
 };
 use crate::providers::antigravity_cli::{
@@ -41,6 +41,7 @@ use crate::providers::local_clients::{
     parse_antigravity_cache_json, parse_claude_cache_json, parse_codex_cache_json,
     parse_generic_session_quota, parse_kiro_cache_json,
 };
+use crate::providers::local_probe::{probe_claude_local_dir, probe_codex_local_dir};
 use crate::providers::relay::{
     RelayDialect, RelayUrlPolicy, extract_json_f64, extract_json_path, parse_relay_response,
     validate_relay_url,
@@ -1118,4 +1119,281 @@ fn dimo_window_and_process_activity_hints_transition_thinking_to_completed_and_i
     assert!(watcher.entries().iter().any(|e| {
         e.kind == AiAgentKind::Antigravity && e.status == AiAgentStatus::Idle
     }));
+}
+
+#[test]
+fn component_library_account_management_api_summaries_upsert_delete_and_arc_callback() {
+    let temp = TempDirGuard::new("gallery-account-api");
+    let store_path = temp.path().join("island_ai_accounts.json");
+    let creds = Arc::new(MemoryCredentialStore::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = AdapterRegistry::with_builtin_adapters();
+    registry.register(Arc::new(CountingStubAdapter {
+        provider: AiProviderKind::DeepSeek,
+        calls: Arc::clone(&calls),
+    }));
+
+    let svc = AiHubService::with_components_and_storage(
+        Vec::new(),
+        registry,
+        Arc::clone(&creds) as Arc<dyn crate::credentials::CredentialStore>,
+        AiAgentWatcher::with_hint_dirs(Vec::new()),
+        Some(store_path),
+    );
+    let change_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&change_hits);
+    svc.set_on_change_arc(Arc::new(move || {
+        hits_clone.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // Upsert API-key account with secret.
+    let mut ds = AiAccountConfig::with_id("ds-1", AiProviderKind::DeepSeek, "DeepSeek 生产");
+    ds.custom_endpoint = Some("https://api.deepseek.com/user/balance".to_owned());
+    ds.pin_on_resident_bar = true;
+    svc.upsert_account_with_secret(ds, Some("sk-test-deepseek-key"))
+        .expect("upsert with api key");
+    let saved_ds = creds.load_secret("ds-1").unwrap().expect("secret stored");
+    assert_eq!(saved_ds.api_key.as_deref(), Some("sk-test-deepseek-key"));
+
+    // Upsert cookie-based account detects cookie format cleanly.
+    let mut kimi = AiAccountConfig::with_id("kimi-1", AiProviderKind::Kimi, "");
+    kimi.custom_endpoint = Some("https://kimi.example.com/quota".to_owned());
+    svc.upsert_account_with_secret(kimi, Some("session=abc; token=xyz"))
+        .expect("upsert with cookie");
+    let saved_kimi = creds.load_secret("kimi-1").unwrap().expect("cookie stored");
+    assert_eq!(saved_kimi.cookie.as_deref(), Some("session=abc; token=xyz"));
+
+    // Refresh updates summary status_text & healthy state.
+    let _ = svc.refresh_account_sync("ds-1");
+    let summaries = svc.account_summaries();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].account_id, "ds-1");
+    assert_eq!(summaries[0].label, "DeepSeek 生产");
+    assert_eq!(
+        summaries[0].endpoint_url,
+        "https://api.deepseek.com/user/balance"
+    );
+    assert!(summaries[0].pin_on_resident_bar);
+    assert!(!summaries[0].auto_discovered);
+    assert!(summaries[0].healthy);
+    assert!(summaries[0].status_text.starts_with("5h 剩余 82%"));
+    assert_eq!(summaries[1].label, "Kimi");
+    assert_eq!(summaries[1].status_text, "待刷新");
+
+    // Delete account clears both config and stored secret.
+    svc.delete_account("ds-1").expect("delete ds-1");
+    assert!(creds.load_secret("ds-1").unwrap().is_none());
+    assert_eq!(svc.account_summaries().len(), 1);
+    assert!(svc.delete_account("nonexistent").is_err());
+    assert!(change_hits.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
+fn claude_and_codex_local_parsers_support_stats_cache_history_and_rollout_probing() {
+    let now = 1_750_000_000i64;
+
+    // 1. Real Claude Code `~/.claude/stats-cache.json`
+    let stats_cache = json!({
+        "version": 1,
+        "lastComputedDate": "2026-03-10",
+        "dailyActivity": [
+            { "date": "2026-03-09", "messageCount": 42, "sessionCount": 3, "toolCallCount": 18 },
+            { "date": "2026-03-10", "messageCount": 15, "sessionCount": 1, "toolCallCount": 7 }
+        ],
+        "modelUsage": {
+            "claude-sonnet-4-5": {
+                "inputTokens": 120000,
+                "outputTokens": 35000,
+                "cacheReadInputTokens": 450000,
+                "costUSD": 1.25
+            }
+        },
+        "totalSessions": 18,
+        "totalMessages": 420
+    });
+    let parsed_stats = parse_claude_cache_json(&stats_cache, now).expect("parse stats-cache.json");
+    assert_eq!(parsed_stats.primary_remaining_01, None);
+    assert_eq!(parsed_stats.primary_text, "本地累计 155.0K Tokens");
+    assert!(parsed_stats.secondary_text.contains("18 会话 · 420 消息"));
+    assert!(parsed_stats.secondary_text.contains("2026-03-10"));
+    assert!(parsed_stats.secondary_text.contains("$1.25"));
+    assert_eq!(parsed_stats.reset_countdown_text, "统计至 2026-03-10");
+
+    // 2. Claude Code statusLine / daozai-usage.json (`rate_limits.five_hour.used_percentage`)
+    let statusline = json!({
+        "version": 1,
+        "at": now - 10,
+        "rate_limits": {
+            "five_hour": { "used_percentage": 23.5, "resets_at": now + 3600 },
+            "seven_day": { "used_percentage": 41.0, "resets_at": now + 86400 }
+        }
+    });
+    let parsed_sl = parse_claude_cache_json(&statusline, now).expect("parse statusline");
+    assert!((parsed_sl.primary_remaining_01.unwrap() - 0.765).abs() < 0.002);
+    assert_eq!(parsed_sl.primary_text, "5h 剩余 77%");
+    assert_eq!(parsed_sl.secondary_text, "周额度 59%");
+    assert_eq!(parsed_sl.reset_countdown_text, "1h 重置");
+
+    // 3. Claude Desktop `plan-usage-history.json`
+    let history = json!({
+        "version": 2,
+        "samples": [
+            { "t": (now - 120) * 1000, "org": "org-1", "u": { "fh": 18, "sd": 62 } }
+        ]
+    });
+    let parsed_hist = parse_claude_cache_json(&history, now).expect("parse plan-usage-history");
+    assert!((parsed_hist.primary_remaining_01.unwrap() - 0.82).abs() < 0.001);
+    assert_eq!(parsed_hist.primary_text, "5h 剩余 82%");
+    assert!(parsed_hist.secondary_text.contains("周额度 38%"));
+
+    // 4. Local `~/.claude` directory fallback probe (no quota cache, only sessions/settings)
+    let claude_dir = TempDirGuard::new("claude-dir-probe");
+    fs::create_dir_all(claude_dir.path().join("sessions")).unwrap();
+    fs::write(claude_dir.path().join("sessions").join("s1.json"), "{}").unwrap();
+    fs::write(claude_dir.path().join("settings.json"), "{}").unwrap();
+    let claude_local = probe_claude_local_dir(claude_dir.path()).expect("probe .claude dir");
+    assert_eq!(claude_local.primary_text, "本地 1 个会话");
+    assert!(claude_local.secondary_text.contains("暂无 5h 远端额度缓存"));
+
+    // 5. Local `~/.codex` directory probe: rollout JSONL with rate_limits, token fallback, and config.toml
+    let codex_dir = TempDirGuard::new("codex-dir-probe");
+    let rollout_dir = codex_dir.path().join("sessions").join("2026").join("03");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    fs::write(codex_dir.path().join("config.toml"), "model = \"gpt-5.4\"\n").unwrap();
+    fs::write(
+        codex_dir.path().join("session_index.jsonl"),
+        "{\"id\":\"s1\"}\n{\"id\":\"s2\"}\n",
+    )
+    .unwrap();
+
+    // Case A: config.toml + session_index.jsonl without rollout rate limits
+    let codex_cfg_only = probe_codex_local_dir(codex_dir.path(), now).expect("codex config fallback");
+    assert_eq!(codex_cfg_only.primary_text, "本地 2 个会话");
+    assert!(codex_cfg_only.secondary_text.contains("gpt-5.4"));
+
+    // Case B: rollout JSONL with token_usage only
+    let rollout_path = rollout_dir.join("rollout-001.jsonl");
+    let token_line = json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": { "input_tokens": 30000, "output_tokens": 12500, "total_tokens": 42500 }
+            }
+        }
+    });
+    fs::write(&rollout_path, format!("{token_line}\n")).unwrap();
+    let codex_tokens = probe_codex_local_dir(codex_dir.path(), now).expect("codex token fallback");
+    assert_eq!(codex_tokens.primary_text, "最近会话 42.5K Tokens");
+    assert!(codex_tokens.secondary_text.contains("gpt-5.4"));
+
+    // Case C: rollout JSONL with real rate_limits
+    let rate_line = json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "rate_limits": {
+                "primary": { "used_percent": 20.0, "resets_at": now + 7200 },
+                "secondary": { "used_percent": 35.0 }
+            }
+        }
+    });
+    fs::write(&rollout_path, format!("{token_line}\n{rate_line}\n")).unwrap();
+    let codex_rate = probe_codex_local_dir(codex_dir.path(), now).expect("codex rollout rate_limits");
+    assert!((codex_rate.primary_remaining_01.unwrap() - 0.80).abs() < 0.001);
+    assert_eq!(codex_rate.primary_text, "5h 剩余 80%");
+    assert_eq!(codex_rate.reset_countdown_text, "2h 重置");
+}
+
+#[test]
+fn agent_probe_detects_hosted_node_pwsh_wt_sessions_and_cursor_windsurf() {
+    let now = 1_750_000_000i64;
+    let mut procs = ProcessSnapshot::default();
+    // Simulate Windows Terminal (pid 100) -> pwsh.exe (pid 200) -> node.exe (pid 300)
+    procs.pid_to_exe.insert(100, "windowsterminal.exe".to_owned());
+    procs.pid_to_exe.insert(200, "pwsh.exe".to_owned());
+    procs.pid_to_exe.insert(300, "node.exe".to_owned());
+    procs.pid_to_exe.insert(400, "powershell.exe".to_owned());
+    procs.pid_to_exe.insert(500, "cursor.exe".to_owned());
+    procs.pid_to_exe.insert(600, "windsurf.exe".to_owned());
+    procs.children_by_parent.insert(100, vec![200]);
+    procs.children_by_parent.insert(200, vec![300]);
+    for exe in procs.pid_to_exe.values().cloned().collect::<Vec<_>>() {
+        procs.running_exes.insert(exe);
+    }
+
+    let windows = vec![
+        ObservedWindow {
+            hwnd: 5001,
+            title: "PS C:\\Users\\dev\\projects\\NanoDock".to_owned(),
+            class_name: "CASCADIA_HOSTING_WINDOW_CLASS".to_owned(),
+            process_id: 100,
+        },
+        ObservedWindow {
+            hwnd: 5002,
+            title: "codex cli - BackendAPI - PowerShell".to_owned(),
+            class_name: "ConsoleWindowClass".to_owned(),
+            process_id: 400,
+        },
+        ObservedWindow {
+            hwnd: 5003,
+            title: "main.rs - MyApp - Cursor".to_owned(),
+            class_name: "Chrome_WidgetWin_1".to_owned(),
+            process_id: 500,
+        },
+        ObservedWindow {
+            hwnd: 5004,
+            title: "index.ts - WebPortal - Windsurf".to_owned(),
+            class_name: "Chrome_WidgetWin_1".to_owned(),
+            process_id: 600,
+        },
+    ];
+
+    let hints = probe_agents_from_snapshot(
+        &procs,
+        &windows,
+        AgentActivityMtimes {
+            antigravity: Some(now - 3600), // stale, should not trigger phantom Antigravity
+            claude: Some(now - 5),         // active within 20s -> Thinking, picks WT with node child!
+            codex: Some(now - 120),        // matched by powershell title -> Idle
+            cursor: Some(now - 4),         // active -> Thinking
+            windsurf: Some(now - 300),     // Idle
+        },
+        now,
+    );
+
+    assert!(
+        hints.iter().all(|h| h.kind != AiAgentKind::Antigravity),
+        "stale Antigravity mtime without direct process/window must not false-positive"
+    );
+
+    let claude = hints
+        .iter()
+        .find(|h| h.kind == AiAgentKind::ClaudeCode)
+        .expect("hosted node.exe Claude Code detected");
+    assert_eq!(claude.status, AiAgentStatus::Thinking);
+    assert_eq!(claude.target_hwnd, Some(5001));
+    assert_eq!(claude.workspace_name, "NanoDock");
+
+    let codex = hints
+        .iter()
+        .find(|h| h.kind == AiAgentKind::CodexCli)
+        .expect("hosted powershell Codex CLI detected");
+    assert_eq!(codex.status, AiAgentStatus::Idle);
+    assert_eq!(codex.target_hwnd, Some(5002));
+    assert_eq!(codex.workspace_name, "BackendAPI");
+
+    let cursor = hints
+        .iter()
+        .find(|h| h.kind == AiAgentKind::Cursor)
+        .expect("Cursor IDE detected");
+    assert_eq!(cursor.status, AiAgentStatus::Thinking);
+    assert_eq!(cursor.workspace_name, "MyApp");
+
+    let windsurf = hints
+        .iter()
+        .find(|h| h.kind == AiAgentKind::Windsurf)
+        .expect("Windsurf IDE detected");
+    assert_eq!(windsurf.status, AiAgentStatus::Idle);
+    assert_eq!(windsurf.workspace_name, "WebPortal");
 }

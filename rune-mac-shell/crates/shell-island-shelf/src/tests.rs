@@ -10,13 +10,14 @@ use shell_island_core::{
 use uuid::Uuid;
 
 use crate::clipboard_win::{
-    ClipboardBackend, ClipboardReadOutcome, can_include_in_history_allows, dib_to_bmp_bytes,
-    is_sensitive_format_name, should_skip_clipboard_formats, should_skip_clipboard_metadata,
+    ClipboardBackend, ClipboardReadOutcome, bmp_bytes_to_dib, build_hdrop_bytes,
+    can_include_in_history_allows, dib_to_bmp_bytes, image_bytes_to_dib, is_sensitive_format_name,
+    parse_hdrop_bytes, should_skip_clipboard_formats, should_skip_clipboard_metadata,
 };
 use crate::service::{ShelfEcosystemBridge, ShelfService};
 use crate::store::{
-    MAX_UNPINNED_CLIPS, ShelfStore, build_text_preview, content_sha256_hex, is_image_extension,
-    normalize_path_key,
+    MAX_UNPINNED_CLIPS, ShelfStore, build_files_preview, build_text_preview, content_sha256_hex,
+    is_image_extension, normalize_path_key,
 };
 
 struct TempWorkspace {
@@ -61,6 +62,8 @@ struct MockClipboardState {
     seq: u32,
     next_outcome: ClipboardReadOutcome,
     written_texts: Vec<String>,
+    written_dibs: Vec<Vec<u8>>,
+    written_files: Vec<Vec<String>>,
 }
 
 struct MockClipboard {
@@ -74,6 +77,8 @@ impl MockClipboard {
                 seq: initial_seq,
                 next_outcome: ClipboardReadOutcome::EmptyOrUnsupported,
                 written_texts: Vec::new(),
+                written_dibs: Vec::new(),
+                written_files: Vec::new(),
             }),
         }
     }
@@ -86,6 +91,14 @@ impl MockClipboard {
 
     fn written_texts(&self) -> Vec<String> {
         self.state.lock().unwrap().written_texts.clone()
+    }
+
+    fn written_dibs(&self) -> Vec<Vec<u8>> {
+        self.state.lock().unwrap().written_dibs.clone()
+    }
+
+    fn written_files(&self) -> Vec<Vec<String>> {
+        self.state.lock().unwrap().written_files.clone()
     }
 }
 
@@ -106,6 +119,20 @@ impl ClipboardBackend for MockClipboard {
             text: text.to_owned(),
             source_app: "NanoIsland".to_owned(),
         };
+        Ok(())
+    }
+
+    fn write_dib(&self, dib_bytes: &[u8]) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        st.seq = st.seq.wrapping_add(1);
+        st.written_dibs.push(dib_bytes.to_vec());
+        Ok(())
+    }
+
+    fn write_files(&self, paths: &[String]) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        st.seq = st.seq.wrapping_add(1);
+        st.written_files.push(paths.to_vec());
         Ok(())
     }
 }
@@ -803,4 +830,160 @@ fn startup_capture_on_change_notification_image_capture_and_manual_refresh() {
     std::thread::sleep(Duration::from_millis(50));
     service.stop();
     assert_eq!(service.snapshot().clipboard_items.len(), 2);
+}
+
+#[test]
+fn copy_image_clip_item_writes_cf_dib_for_bmp_and_png_without_writing_path_text() {
+    let ws = TempWorkspace::new("copy-image-dib");
+    let mock_clip = Arc::new(MockClipboard::new(50));
+    let service = ShelfService::with_components(
+        Some(ws.root.join("island_shelf.json")),
+        Arc::clone(&mock_clip) as Arc<dyn ClipboardBackend>,
+        Arc::new(MockBridge::default()),
+        Duration::from_millis(25),
+    );
+
+    // 1. Capture a BMP via clipboard polling, then copy it back via `ShelfAction::CopyClipItem`.
+    let dib = build_test_dib(40, 2, 2, 32, 0, &[], &[0xABu8; 16]);
+    let (bmp_bytes, w, h) = dib_to_bmp_bytes(&dib).expect("valid bmp");
+    assert_eq!(bmp_bytes_to_dib(&bmp_bytes).expect("bmp->dib"), dib);
+
+    mock_clip.push_outcome(ClipboardReadOutcome::Image {
+        bmp_bytes,
+        width: w,
+        height: h,
+        source_app: "Snipping Tool".to_owned(),
+    });
+    assert!(service.poll_clipboard_once());
+    let bmp_clip_id = service.snapshot().clipboard_items[0].id.clone();
+
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::CopyClipItem(
+        bmp_clip_id
+    ))));
+    assert!(
+        mock_clip.written_texts().is_empty(),
+        "copying an ImageThumb must NEVER write the local path as plain text"
+    );
+    assert_eq!(mock_clip.written_dibs().len(), 1);
+    assert_eq!(mock_clip.written_dibs()[0], dib);
+    assert_eq!(
+        service.snapshot().last_feedback.as_deref(),
+        Some("已复制图片到剪贴板")
+    );
+
+    // 2. Also convert a `.png` file into valid `CF_DIB` and write via `write_dib`.
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([0x10, 0x20, 0x30, 0xFF]));
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+    let converted_dib = image_bytes_to_dib(&png_bytes).expect("png->dib");
+    let (_, cw, ch) = dib_to_bmp_bytes(&converted_dib).expect("valid converted dib");
+    assert_eq!((cw, ch), (3, 2));
+
+    let png_path = ws.write_file("clip.png", &png_bytes);
+    let png_clip = service
+        .record_clipboard_image(&png_path.to_string_lossy(), "3×2 PNG", "NanoShot")
+        .expect("record png clip");
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::CopyClipItem(
+        png_clip.id
+    ))));
+    assert!(mock_clip.written_texts().is_empty());
+    assert_eq!(mock_clip.written_dibs().len(), 2);
+    assert_eq!(mock_clip.written_dibs()[1], converted_dib);
+
+    // 3. Missing cached image reports an error without falling back to writing path text.
+    let missing_clip = service
+        .record_clipboard_image("C:\\nonexistent\\missing_clip.bmp", "Missing", "Test")
+        .expect("record missing clip");
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::CopyClipItem(
+        missing_clip.id
+    ))));
+    assert!(mock_clip.written_texts().is_empty());
+    assert!(
+        service
+            .snapshot()
+            .last_feedback
+            .as_deref()
+            .is_some_and(|m| m.contains("复制图片失败"))
+    );
+}
+
+#[test]
+fn hdrop_codec_and_clipboard_file_list_capture_and_restore() {
+    // 1. Unicode DROPFILES round-trip
+    let sample_paths = vec![
+        "C:\\Users\\Alice\\Documents\\报告.pdf".to_owned(),
+        "D:\\Work\\NanoDock".to_owned(),
+    ];
+    let encoded = build_hdrop_bytes(&sample_paths).expect("encode hdrop");
+    assert_eq!(parse_hdrop_bytes(&encoded), Some(sample_paths.clone()));
+
+    // 2. ANSI DROPFILES (`fWide = 0`) parsing
+    let mut ansi = vec![0u8; 20];
+    ansi[0..4].copy_from_slice(&20u32.to_le_bytes());
+    ansi.extend_from_slice(b"C:\\temp\\a.txt\0C:\\temp\\b.txt\0\0");
+    assert_eq!(
+        parse_hdrop_bytes(&ansi),
+        Some(vec![
+            "C:\\temp\\a.txt".to_owned(),
+            "C:\\temp\\b.txt".to_owned()
+        ])
+    );
+    assert!(parse_hdrop_bytes(&[0u8; 10]).is_none());
+    assert!(build_hdrop_bytes(&[]).is_err());
+
+    // 3. Preview helper formatting
+    assert_eq!(
+        build_files_preview(&["C:\\a\\photo.png".to_owned()]),
+        "[文件] photo.png"
+    );
+    assert_eq!(
+        build_files_preview(&[
+            "C:\\a\\one.txt".to_owned(),
+            "C:\\a\\two.txt".to_owned(),
+            "C:\\a\\three.txt".to_owned(),
+        ]),
+        "[3 个文件] one.txt, two.txt 等"
+    );
+
+    // 4. End-to-end capture from `ClipboardReadOutcome::Files` and restore via `CopyClipItem`
+    let ws = TempWorkspace::new("hdrop-service");
+    let f1 = ws.write_file("alpha.txt", b"a");
+    let f2 = ws.create_dir("beta_dir");
+    let paths = vec![
+        f1.to_string_lossy().into_owned(),
+        f2.to_string_lossy().into_owned(),
+    ];
+
+    let mock_clip = Arc::new(MockClipboard::new(1));
+    let service = ShelfService::with_components(
+        Some(ws.root.join("island_shelf.json")),
+        Arc::clone(&mock_clip) as Arc<dyn ClipboardBackend>,
+        Arc::new(MockBridge::default()),
+        Duration::from_millis(25),
+    );
+
+    mock_clip.push_outcome(ClipboardReadOutcome::Files {
+        paths: paths.clone(),
+        source_app: "文件资源管理器".to_owned(),
+    });
+    assert!(service.poll_clipboard_once());
+    let clip = service.snapshot().clipboard_items[0].clone();
+    assert_eq!(clip.kind, ClipboardKind::Text);
+    assert_eq!(clip.preview, "[2 个文件] alpha.txt, beta_dir");
+    assert_eq!(clip.payload, paths.join("\n"));
+
+    // While files exist on disk, `CopyClipItem` restores `CF_HDROP` via `write_files`.
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::CopyClipItem(
+        clip.id.clone()
+    ))));
+    assert_eq!(mock_clip.written_files(), vec![paths.clone()]);
+    assert!(mock_clip.written_texts().is_empty());
+
+    // After a file is deleted from disk, `CopyClipItem` gracefully falls back to copying path text.
+    fs::remove_file(&f1).unwrap();
+    assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::CopyClipItem(
+        clip.id
+    ))));
+    assert_eq!(mock_clip.written_texts(), vec![paths.join("\n")]);
 }

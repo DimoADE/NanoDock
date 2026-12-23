@@ -78,8 +78,13 @@ fn parse_user_notification(
     let db_meta = db_enrichment.get(&id);
     let app_id = if !winrt_aumid.is_empty() {
         winrt_aumid
+    } else if let Some(m) = db_meta
+        && !m.app_id.is_empty()
+    {
+        m.app_id.clone()
     } else {
-        db_meta.map(|m| m.app_id.clone()).unwrap_or_default()
+        shell_island_sense::lookup_toast_handler_primary_id(id, creation_filetime)
+            .unwrap_or_default()
     };
     let parent_id = db_meta.and_then(|m| m.parent_id.clone());
     let app_name = if !winrt_app_name.is_empty() {

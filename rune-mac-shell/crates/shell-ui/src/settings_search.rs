@@ -331,7 +331,7 @@ fn page_brand_alias(page: usize) -> &'static str {
         PAGE_SEARCH_GENERAL | PAGE_SEARCH_INDEX => "nanosearch",
         PAGE_ARCHIVE_GENERAL | PAGE_ARCHIVE_ASSOCIATION => "nanoarchive",
         PAGE_APPMGR_GENERAL => "nanoappmanager",
-        PAGE_ISLAND_GENERAL => "nanoisland",
+        PAGE_ISLAND_GENERAL | PAGE_ISLAND_APPEARANCE | PAGE_ISLAND_ADVANCED => "nanoisland",
         _ => "",
     }
 }
@@ -358,7 +358,7 @@ pub(super) fn page_name(page: usize, locale: UiLocale) -> String {
                 PAGES[page].text(locale)
             )
         }
-        PAGE_ISLAND_GENERAL => {
+        PAGE_ISLAND_GENERAL | PAGE_ISLAND_APPEARANCE | PAGE_ISLAND_ADVANCED => {
             format!(
                 "{} · {}",
                 NanoIslandGroup.text(locale),

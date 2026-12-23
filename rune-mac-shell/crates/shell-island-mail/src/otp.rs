@@ -108,11 +108,25 @@ impl OtpPrivacyManager {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.active = None;
+    }
+
     pub fn clear_if_mail(&mut self, mail_id: &str) {
         if self
             .active
             .as_ref()
             .is_some_and(|card| card.mail_id == mail_id)
+        {
+            self.active = None;
+        }
+    }
+
+    pub fn clear_if_account(&mut self, account_id: &str) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|card| card.account_id == account_id)
         {
             self.active = None;
         }

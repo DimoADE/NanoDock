@@ -1,7 +1,9 @@
 //! Safe Windows clipboard read/write helpers, sequence-number polling, and sensitive
 //! password-manager format filtering.
 
+use std::fs;
 use std::mem::size_of;
+use std::path::Path;
 use std::ptr::copy_nonoverlapping;
 use std::thread;
 use std::time::Duration;
@@ -25,6 +27,9 @@ const CF_DIB: u32 = 8;
 /// Win32 standard `CF_UNICODETEXT` clipboard format identifier.
 const CF_UNICODETEXT: u32 = 13;
 
+/// Win32 standard `CF_HDROP` shell file-drop clipboard format identifier.
+const CF_HDROP: u32 = 15;
+
 /// Win32 standard `CF_DIBV5` clipboard format identifier.
 const CF_DIBV5: u32 = 17;
 
@@ -33,6 +38,15 @@ const MAX_CLIPBOARD_TEXT_U16: usize = 1_048_576;
 
 /// Defensive cap (32 MiB) when reading clipboard bitmap handles.
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Defensive cap (4 MiB) when reading `CF_HDROP` handles.
+const MAX_CLIPBOARD_HDROP_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of file paths captured from a single `CF_HDROP` operation.
+const MAX_HDROP_PATHS: usize = 512;
+
+/// Win32 `DROPFILES` fixed header length in bytes (`pFiles`, `pt.x`, `pt.y`, `fNC`, `fWide`).
+const DROPFILES_HEADER_LEN: usize = 20;
 
 /// Maximum pixel width/height accepted for clipboard DIB capture.
 const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
@@ -105,7 +119,7 @@ const ALWAYS_SENSITIVE_SUBSTRINGS: &[&str] = &[
     "enpass",
 ];
 
-/// Outcome of safely inspecting the system clipboard for text or image capture.
+/// Outcome of safely inspecting the system clipboard for text, image, or file-list capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardReadOutcome {
     /// Capturable non-empty UTF-8 text and the best-effort foreground window title.
@@ -117,9 +131,14 @@ pub enum ClipboardReadOutcome {
         height: u32,
         source_app: String,
     },
+    /// Capturable Explorer/Shell file or folder list (`CF_HDROP`).
+    Files {
+        paths: Vec<String>,
+        source_app: String,
+    },
     /// Sensitive or password-manager exclusion format detected; must NOT be recorded.
     SensitiveSkipped,
-    /// Clipboard is empty, whitespace-only, or holds no supported text/image format.
+    /// Clipboard is empty, whitespace-only, or holds no supported text/image/file format.
     EmptyOrUnsupported,
     /// Clipboard is temporarily locked by another application.
     Busy,
@@ -130,6 +149,12 @@ pub trait ClipboardBackend: Send + Sync {
     fn sequence_number(&self) -> u32;
     fn read_text(&self) -> ClipboardReadOutcome;
     fn write_text(&self, text: &str) -> Result<(), String>;
+    fn write_dib(&self, _dib_bytes: &[u8]) -> Result<(), String> {
+        Err("当前剪贴板后端不支持位图写入".to_owned())
+    }
+    fn write_files(&self, _paths: &[String]) -> Result<(), String> {
+        Err("当前剪贴板后端不支持文件列表写入".to_owned())
+    }
 }
 
 /// Production Windows clipboard backend backed by Win32 `user32` / `kernel32`.
@@ -147,6 +172,14 @@ impl ClipboardBackend for Win32ClipboardBackend {
 
     fn write_text(&self, text: &str) -> Result<(), String> {
         write_clipboard_text(text)
+    }
+
+    fn write_dib(&self, dib_bytes: &[u8]) -> Result<(), String> {
+        write_clipboard_dib(dib_bytes)
+    }
+
+    fn write_files(&self, paths: &[String]) -> Result<(), String> {
+        write_clipboard_hdrop(paths)
     }
 }
 
@@ -293,7 +326,7 @@ pub fn read_foreground_app_title() -> String {
 }
 
 /// Safely inspects the Windows clipboard, skipping sensitive password-manager formats and
-/// returning UTF-8 text (or a BMP-encoded screenshot when `CF_DIB` / `CF_DIBV5` is present).
+/// returning file lists (`CF_HDROP`), UTF-8 text (`CF_UNICODETEXT`), or BMP images (`CF_DIB`/`CF_DIBV5`).
 pub fn read_clipboard_text_safe() -> ClipboardReadOutcome {
     let Some(clip_guard) = ClipboardGuard::try_open_once() else {
         return ClipboardReadOutcome::Busy;
@@ -303,7 +336,16 @@ pub fn read_clipboard_text_safe() -> ClipboardReadOutcome {
         return ClipboardReadOutcome::SensitiveSkipped;
     }
 
-    // 1. Prefer UTF-16 text (`CF_UNICODETEXT`) when available and non-blank.
+    // 1. Prefer shell file-drop lists (`CF_HDROP`) copied from Explorer / file managers.
+    if let Some(paths) = read_clipboard_hdrop() {
+        drop(clip_guard);
+        return ClipboardReadOutcome::Files {
+            paths,
+            source_app: read_foreground_app_title(),
+        };
+    }
+
+    // 2. Next check UTF-16 text (`CF_UNICODETEXT`) when available and non-blank.
     // SAFETY: Clipboard is currently open under `clip_guard`.
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok()
         && let Ok(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT) })
@@ -317,7 +359,7 @@ pub fn read_clipboard_text_safe() -> ClipboardReadOutcome {
         };
     }
 
-    // 2. Fall back to uncompressed bitmap (`CF_DIB` preferred, then `CF_DIBV5`).
+    // 3. Fall back to uncompressed bitmap (`CF_DIB` preferred, then `CF_DIBV5`).
     if let Some((bmp_bytes, width, height)) = read_clipboard_image_bmp() {
         drop(clip_guard);
         return ClipboardReadOutcome::Image {
@@ -411,6 +453,159 @@ pub fn dib_to_bmp_bytes(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((bmp, width, height))
 }
 
+/// Strips the 14-byte BMP file header and validates the embedded `CF_DIB` payload.
+pub fn bmp_bytes_to_dib(bmp: &[u8]) -> Result<Vec<u8>, String> {
+    if bmp.len() < BMP_FILE_HEADER_LEN + BITMAP_INFO_HEADER_MIN_LEN || &bmp[..2] != b"BM" {
+        return Err("不是有效的 BMP 位图数据".to_owned());
+    }
+    let dib = &bmp[BMP_FILE_HEADER_LEN..];
+    if dib_to_bmp_bytes(dib).is_none() {
+        return Err("BMP 内部 DIB 位图头无效或已损坏".to_owned());
+    }
+    Ok(dib.to_vec())
+}
+
+/// Converts raw BMP, PNG, JPEG, or WebP bytes into an uncompressed Win32 `CF_DIB` buffer.
+pub fn image_bytes_to_dib(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() >= 2 && &raw[..2] == b"BM" {
+        return bmp_bytes_to_dib(raw);
+    }
+    let decoded = image::load_from_memory(raw)
+        .map_err(|e| format!("解析图片数据失败: {e}"))?
+        .to_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0
+        || height == 0
+        || width > MAX_CLIPBOARD_IMAGE_DIM
+        || height > MAX_CLIPBOARD_IMAGE_DIM
+    {
+        return Err("图片尺寸超出剪贴板允许范围".to_owned());
+    }
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "图片像素缓冲区大小溢出".to_owned())?;
+    if BITMAP_INFO_HEADER_MIN_LEN + pixel_bytes > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("图片体积超过 32 MiB 剪贴板上限".to_owned());
+    }
+
+    let mut dib = Vec::with_capacity(BITMAP_INFO_HEADER_MIN_LEN + pixel_bytes);
+    dib.extend_from_slice(&(BITMAP_INFO_HEADER_MIN_LEN as u32).to_le_bytes());
+    dib.extend_from_slice(&(width as i32).to_le_bytes());
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // bottom-up for universal Win32 compatibility
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&BI_RGB.to_le_bytes());
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let raw_rgba = decoded.as_raw();
+    let row_bytes = (width as usize) * 4;
+    for y in (0..height as usize).rev() {
+        let row = &raw_rgba[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.as_chunks::<4>().0 {
+            dib.push(px[2]); // B
+            dib.push(px[1]); // G
+            dib.push(px[0]); // R
+            dib.push(px[3]); // A
+        }
+    }
+    Ok(dib)
+}
+
+/// Reads an image file (`.bmp`, `.png`, `.jpg`, `.webp`) from disk and converts it into `CF_DIB`.
+pub fn image_file_to_dib(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("无法访问缓存图片 {}: {e}", path.display()))?;
+    let max_file = (MAX_CLIPBOARD_IMAGE_BYTES + BMP_FILE_HEADER_LEN) as u64;
+    if meta.len() == 0 || meta.len() > max_file {
+        return Err("缓存图片为空或超过 32 MiB 限制".to_owned());
+    }
+    let bytes =
+        fs::read(path).map_err(|e| format!("读取缓存图片失败 {}: {e}", path.display()))?;
+    image_bytes_to_dib(&bytes)
+}
+
+/// Parses a raw Win32 `CF_HDROP` (`DROPFILES` + double-NUL path list) buffer into file paths.
+pub fn parse_hdrop_bytes(raw: &[u8]) -> Option<Vec<String>> {
+    if !(DROPFILES_HEADER_LEN..=MAX_CLIPBOARD_HDROP_BYTES).contains(&raw.len()) {
+        return None;
+    }
+    let p_files = u32::from_le_bytes(raw.get(0..4)?.try_into().ok()?) as usize;
+    let f_wide = u32::from_le_bytes(raw.get(16..20)?.try_into().ok()?) != 0;
+    if p_files < DROPFILES_HEADER_LEN || p_files >= raw.len() {
+        return None;
+    }
+    let tail = &raw[p_files..];
+    let mut paths = Vec::new();
+    if f_wide {
+        let mut current = Vec::new();
+        for chunk in tail.as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes(*chunk);
+            if unit == 0 {
+                if current.is_empty() {
+                    break;
+                }
+                let s = String::from_utf16_lossy(&current).trim().to_owned();
+                if !s.is_empty() {
+                    paths.push(s);
+                    if paths.len() >= MAX_HDROP_PATHS {
+                        break;
+                    }
+                }
+                current.clear();
+            } else {
+                current.push(unit);
+            }
+        }
+    } else {
+        for segment in tail.split(|&b| b == 0) {
+            if segment.is_empty() {
+                break;
+            }
+            let s = String::from_utf8_lossy(segment).trim().to_owned();
+            if !s.is_empty() {
+                paths.push(s);
+                if paths.len() >= MAX_HDROP_PATHS {
+                    break;
+                }
+            }
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// Builds a Unicode Win32 `CF_HDROP` (`DROPFILES` + UTF-16LE double-NUL path list) buffer.
+pub fn build_hdrop_bytes(paths: &[String]) -> Result<Vec<u8>, String> {
+    let clean: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(MAX_HDROP_PATHS)
+        .collect();
+    if clean.is_empty() {
+        return Err("文件列表为空，无法构造 CF_HDROP".to_owned());
+    }
+    let mut buf = Vec::with_capacity(DROPFILES_HEADER_LEN + clean.len() * 64);
+    buf.extend_from_slice(&(DROPFILES_HEADER_LEN as u32).to_le_bytes()); // pFiles
+    buf.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    buf.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    buf.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    buf.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE
+    for path in clean {
+        for unit in path.encode_utf16() {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes()); // double-NUL terminator
+    Ok(buf)
+}
+
 /// Writes UTF-8 `text` back to the Windows clipboard as `CF_UNICODETEXT` using exponential
 /// backoff retry and RAII memory ownership transfer.
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
@@ -427,6 +622,48 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     // SAFETY: Clipboard is held open by `_clip`.
     unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
     mem.transfer_to_clipboard(CF_UNICODETEXT)
+}
+
+/// Writes an uncompressed `CF_DIB` bitmap buffer to the Windows clipboard.
+pub fn write_clipboard_dib(dib_bytes: &[u8]) -> Result<(), String> {
+    if dib_to_bmp_bytes(dib_bytes).is_none() {
+        return Err("无效的 CF_DIB 位图数据".to_owned());
+    }
+    let mem = OwnedGlobalMem::alloc_bytes(dib_bytes)?;
+    let _clip = ClipboardGuard::open_with_retry()?;
+
+    // SAFETY: Clipboard is held open by `_clip`.
+    unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+    mem.transfer_to_clipboard(CF_DIB)
+}
+
+/// Writes a list of file/folder paths to the Windows clipboard as both `CF_HDROP` (for Explorer
+/// paste) and `CF_UNICODETEXT` (for text editors).
+pub fn write_clipboard_hdrop(paths: &[String]) -> Result<(), String> {
+    let hdrop_bytes = build_hdrop_bytes(paths)?;
+    let text_fallback = paths
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let mut wide: Vec<u16> = text_fallback.encode_utf16().collect();
+    wide.push(0);
+    let text_byte_len = wide
+        .len()
+        .checked_mul(size_of::<u16>())
+        .ok_or_else(|| "clipboard path text length overflow".to_owned())?;
+
+    let hdrop_mem = OwnedGlobalMem::alloc_bytes(&hdrop_bytes)?;
+    let text_mem = OwnedGlobalMem::alloc_u16_slice(&wide, text_byte_len)?;
+    let _clip = ClipboardGuard::open_with_retry()?;
+
+    // SAFETY: Clipboard is held open by `_clip`.
+    unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+    hdrop_mem.transfer_to_clipboard(CF_HDROP)?;
+    let _ = text_mem.transfer_to_clipboard(CF_UNICODETEXT);
+    Ok(())
 }
 
 struct ClipboardGuard;
@@ -478,6 +715,32 @@ struct OwnedGlobalMem {
 }
 
 impl OwnedGlobalMem {
+    fn alloc_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("clipboard buffer is empty".to_owned());
+        }
+        // SAFETY: `GMEM_MOVEABLE` allocation required by `SetClipboardData`.
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+            .map_err(|e| format!("GlobalAlloc({}) failed: {e}", bytes.len()))?;
+        let guard = Self {
+            handle,
+            owned: true,
+        };
+        // SAFETY: `guard.handle` is freshly allocated with `bytes.len()` bytes.
+        let ptr = unsafe { GlobalLock(guard.handle) } as *mut u8;
+        if ptr.is_null() {
+            return Err("GlobalLock returned null".to_owned());
+        }
+        let _unlock = GlobalLockGuard {
+            hglobal: guard.handle,
+        };
+        // SAFETY: `ptr` points to `bytes.len()` writable bytes and does not overlap `bytes`.
+        unsafe {
+            copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+        Ok(guard)
+    }
+
     fn alloc_u16_slice(wide: &[u16], byte_len: usize) -> Result<Self, String> {
         // SAFETY: `GMEM_MOVEABLE` allocation required by `SetClipboardData`.
         let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
@@ -549,6 +812,32 @@ fn clipboard_contains_sensitive_format() -> bool {
     }
 
     should_skip_clipboard_metadata(&format_names, can_include_bytes.as_deref())
+}
+
+fn read_clipboard_hdrop() -> Option<Vec<String>> {
+    // SAFETY: Caller holds an open clipboard.
+    if unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_err() {
+        return None;
+    }
+    let handle = unsafe { GetClipboardData(CF_HDROP) }.ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    if hglobal.0.is_null() {
+        return None;
+    }
+    // SAFETY: `hglobal` is a non-null clipboard handle returned by `GetClipboardData`.
+    let byte_len = unsafe { GlobalSize(hglobal) };
+    if !(DROPFILES_HEADER_LEN..=MAX_CLIPBOARD_HDROP_BYTES).contains(&byte_len) {
+        return None;
+    }
+    // SAFETY: Locking `hglobal` under RAII `GlobalLockGuard`.
+    let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let _unlock = GlobalLockGuard { hglobal };
+    // SAFETY: `byte_len` bytes are valid for read while locked.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, byte_len) };
+    parse_hdrop_bytes(slice)
 }
 
 fn read_clipboard_image_bmp() -> Option<(Vec<u8>, u32, u32)> {

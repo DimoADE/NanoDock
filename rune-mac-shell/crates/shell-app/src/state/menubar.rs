@@ -723,6 +723,51 @@ impl ShellRuntime {
         }
     }
 
+    /// Asynchronously seeks the active GSMTC session to `position_ms` via `OsServicesHub`.
+    pub fn media_seek_position_ms(&self, position_ms: u64) {
+        if self.is_headless {
+            return;
+        }
+        if let Some(hub) = self.os_services_hub() {
+            hub.seek_media_position_ms(position_ms);
+        } else {
+            crate::os_services::system_status::seek_position_ms(position_ms);
+        }
+    }
+
+    /// Applies a volume change (`0..=100`) originating from NanoIsland's inline media control bar.
+    pub fn island_set_media_volume_percent(&self, percent: u8) {
+        let scalar = f32::from(percent.min(100)) / 100.0;
+        self.apply_user_volume_input(scalar, true);
+    }
+
+    /// Sets system mute state originating from NanoIsland's inline media control bar.
+    pub fn island_set_media_muted(&self, next_muted: bool) {
+        let pct = {
+            let mut guard = self
+                .last_system_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.is_muted = next_muted;
+            guard.volume_percent.unwrap_or(0)
+        };
+        {
+            let mut ov = self
+                .volume_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ov.record_user_override(pct, next_muted, Instant::now());
+        }
+        self.sync_audio_into_ui(pct, next_muted);
+        if !self.is_headless {
+            if let Some(hub) = self.os_services_hub() {
+                hub.set_muted(next_muted);
+            } else {
+                request_mute_async(next_muted);
+            }
+        }
+    }
+
 
     /// Snapshot of `(optimistic_volume, volume_user_override_until)` for diagnostics & tests.
     #[allow(dead_code)]

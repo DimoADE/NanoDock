@@ -5,9 +5,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use shell_island_core::AiProviderKind;
+use shell_island_core::{AiAccountSummary, AiProviderKind, AiQuotaEntry};
 
 use crate::adapter::{AiAccountConfig, now_unix_secs};
+use crate::credentials::AiSecretPayload;
 use crate::providers::antigravity_cli::{antigravity_cli_state_dir, find_agy_executable};
 use crate::providers::local_clients::has_readable_local_cache;
 
@@ -157,6 +158,74 @@ pub(crate) fn save_accounts_to_file(
     let payload = serde_json::to_string_pretty(&envelope)
         .map_err(|e| format!("序列化 AI 账号配置失败: {e}"))?;
     write_atomic(path, payload.as_bytes())
+}
+
+/// Builds a non-secret [`AiAccountSummary`] for the Component Library AI configuration panel.
+pub(crate) fn build_account_summary(
+    acc: &AiAccountConfig,
+    quota: Option<&AiQuotaEntry>,
+) -> AiAccountSummary {
+    let endpoint_url = acc
+        .relay
+        .as_ref()
+        .map(|r| r.endpoint_url.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            acc.custom_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            acc.local_cache_override
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+
+    let (status_text, healthy) = match quota {
+        Some(entry) if entry.healthy => (entry.primary_text.clone(), true),
+        Some(entry) => (
+            entry
+                .error_hint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| entry.primary_text.clone()),
+            false,
+        ),
+        None if !acc.enabled => ("已停用".to_owned(), true),
+        None => ("待刷新".to_owned(), true),
+    };
+
+    AiAccountSummary {
+        account_id: acc.account_id.clone(),
+        label: acc.label.clone(),
+        provider: acc.provider,
+        endpoint_url,
+        enabled: acc.enabled,
+        pin_on_resident_bar: acc.pin_on_resident_bar,
+        auto_discovered: acc.account_id.starts_with("auto:"),
+        status_text,
+        healthy,
+    }
+}
+
+/// Converts a raw Component Library secret input (API key, bearer token, or cookie string)
+/// into a structured [`AiSecretPayload`].
+pub(crate) fn build_secret_payload_from_input(raw: &str) -> AiSecretPayload {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("cookie:")
+        .or_else(|| trimmed.strip_prefix("Cookie:"))
+        .or_else(|| trimmed.strip_prefix("COOKIE:"))
+    {
+        return AiSecretPayload::with_session(Some(rest.trim().to_owned()), None);
+    }
+    if trimmed.contains('=') && trimmed.contains(';') && !trimmed.starts_with("sk-") {
+        return AiSecretPayload::with_session(Some(trimmed.to_owned()), None);
+    }
+    AiSecretPayload::with_api_key(trimmed.to_owned())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

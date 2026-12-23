@@ -15,24 +15,24 @@ pub mod sense;
 pub mod shelf;
 
 pub use ai::{
-    AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaBar,
-    AiQuotaEntry, AiRelayScriptConfig,
+    AiAccountSummary, AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot,
+    AiProviderKind, AiQuotaBar, AiQuotaEntry, AiRelayScriptConfig,
 };
 pub use bus::{
     IslandAction, IslandAlertBanner, IslandAlertKind, IslandHubSnapshot, IslandServiceProvider,
     IslandServiceStatus,
 };
 pub use daily::{
-    CalendarEvent, CalendarProviderKind, DailyAction, DailyHealthSnapshot, HealthKind,
-    HealthReminderConfig, HealthState, LunarInfo, TodoItem, TodoRepeatRule,
+    CalendarAccountSummary, CalendarEvent, CalendarProviderKind, DailyAction, DailyHealthSnapshot,
+    HealthKind, HealthReminderConfig, HealthState, LunarInfo, TodoItem, TodoRepeatRule,
 };
 pub use mail::{
-    MailAccountConfig, MailAction, MailDetail, MailFilterMode, MailProviderKind, MailSnapshot,
-    MailSummary, OtpCard,
+    MailAccountConfig, MailAccountSummary, MailAction, MailDetail, MailFilterMode,
+    MailProviderKind, MailSnapshot, MailSummary, OtpCard,
 };
 pub use module::{
     DEFAULT_PAGE_ORDER, DEFAULT_RESIDENT_ORDER, IslandModuleId, IslandPageMeta,
-    IslandResidentKind, IslandSkinPreset,
+    IslandResidentKind, IslandSkinPreset, expand_legacy_page_order,
 };
 pub use sense::{
     ImAppKind, ImUnreadEntry, LiveActivityEntry, LiveActivityKind, ListeningPortEntry,

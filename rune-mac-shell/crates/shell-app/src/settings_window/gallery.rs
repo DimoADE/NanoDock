@@ -67,7 +67,17 @@ pub(crate) fn gallery_spec(
                 s.nc_expanded = false;
                 s.island_studio.settings.enabled = true;
                 s.select_island_category(Some(
-                    shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::Ai,
+                    shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::AiQuota,
+                ));
+            }),
+            ("library-island-media-dark", |s: &mut Gallery| {
+                s.dark = true;
+                s.reduced = false;
+                s.desktop_expanded = false;
+                s.nc_expanded = false;
+                s.island_studio.settings.enabled = true;
+                s.select_island_category(Some(
+                    shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::Media,
                 ));
             }),
             ("library-island-mail-light", |s: &mut Gallery| {

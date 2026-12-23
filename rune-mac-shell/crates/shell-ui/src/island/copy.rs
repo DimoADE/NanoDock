@@ -3,8 +3,11 @@
 use crate::i18n::UiLocale;
 
 use super::model::{
-    ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
-    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_PAGE_AI, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR,
+    ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH,
+    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK,
+    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_PAGE_TODOS,
 };
 
 /// Complete localized copy table for NanoIsland compact pills, expanded cards, HUD alerts,
@@ -228,24 +231,72 @@ pub(crate) const fn loc4(
     }
 }
 
-/// Returns the localized title for a built-in NanoIsland v2 page ID across all 4 locales.
+/// Returns the localized title for a built-in NanoIsland v2/v3 page ID across all 4 locales.
 pub fn island_v2_page_title(page_id: &str, locale: UiLocale) -> &'static str {
     let copy = island_copy(locale);
     match page_id {
-        ISLAND_PAGE_MEDIA => copy.media_tab,
-        ISLAND_PAGE_SHELF_CLIP => loc4(
+        ISLAND_PAGE_MEDIA => loc4(
             locale,
-            "置物与剪贴板",
-            "暫存架與剪貼簿",
-            "暫存架與剪貼簿",
-            "Shelf & Clipboard",
+            "媒体与歌词",
+            "媒體與歌詞",
+            "媒體與歌詞",
+            "Media & Lyrics",
         ),
+        ISLAND_PAGE_CALENDAR => loc4(locale, "日程", "行程", "日程", "Calendar"),
+        ISLAND_PAGE_TODOS => loc4(locale, "待办", "待辦", "待辦", "Todos"),
+        ISLAND_PAGE_HEALTH => loc4(
+            locale,
+            "健康提醒",
+            "健康提醒",
+            "健康提醒",
+            "Health Rhythm",
+        ),
+        ISLAND_PAGE_SHELF => loc4(locale, "置物架", "暫存架", "暫存架", "File Shelf"),
+        ISLAND_PAGE_CLIPBOARD => loc4(locale, "剪贴板", "剪貼簿", "剪貼簿", "Clipboard"),
         ISLAND_PAGE_MAIL => loc4(
             locale,
             "邮箱与验证码",
             "信箱與驗證碼",
             "電郵與驗證碼",
             "Mail & OTP",
+        ),
+        ISLAND_PAGE_AI_QUOTA => loc4(locale, "AI 额度", "AI 額度", "AI 額度", "AI Quota"),
+        ISLAND_PAGE_AI_AGENTS => loc4(
+            locale,
+            "Agent 看板",
+            "Agent 看板",
+            "Agent 看板",
+            "AI Agents",
+        ),
+        ISLAND_PAGE_PERFORMANCE => loc4(
+            locale,
+            "系统性能",
+            "系統效能",
+            "系統效能",
+            "Performance",
+        ),
+        ISLAND_PAGE_DEVICES => loc4(
+            locale,
+            "无线设备",
+            "無線裝置",
+            "無線裝置",
+            "Wireless Devices",
+        ),
+        ISLAND_PAGE_NETWORK => loc4(
+            locale,
+            "网络与代理",
+            "網路與代理",
+            "網絡與代理",
+            "Network & Proxy",
+        ),
+        ISLAND_PAGE_MESSAGES => loc4(locale, "IM 消息", "IM 訊息", "IM 訊息", "IM Messages"),
+        ISLAND_PAGE_PRIVACY => loc4(locale, "隐私守护", "隱私守護", "私隱守護", "Privacy Guard"),
+        ISLAND_PAGE_SHELF_CLIP => loc4(
+            locale,
+            "置物与剪贴板",
+            "暫存架與剪貼簿",
+            "暫存架與剪貼簿",
+            "Shelf & Clipboard",
         ),
         ISLAND_PAGE_DAILY => loc4(
             locale,
@@ -261,28 +312,6 @@ pub fn island_v2_page_title(page_id: &str, locale: UiLocale) -> &'static str {
             "AI 額度與 Token",
             "AI Quota & Tokens",
         ),
-        ISLAND_PAGE_PERFORMANCE => loc4(
-            locale,
-            "系统性能",
-            "系統效能",
-            "系統效能",
-            "Performance",
-        ),
-        ISLAND_PAGE_DEVICES => loc4(
-            locale,
-            "蓝牙与网络",
-            "藍牙與網路",
-            "藍牙與網絡",
-            "Bluetooth & Network",
-        ),
-        ISLAND_PAGE_MESSAGES => loc4(
-            locale,
-            "消息与隐私",
-            "訊息與隱私",
-            "訊息與私隱",
-            "Messages & Privacy",
-        ),
-        ISLAND_PAGE_NETWORK => copy.network_tab,
         _ => copy.media_tab,
     }
 }

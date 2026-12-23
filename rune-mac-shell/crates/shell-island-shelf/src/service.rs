@@ -13,7 +13,9 @@ use shell_island_core::{
     IslandServiceStatus, ShelfAction, ShelfClipSnapshot,
 };
 
-use crate::clipboard_win::{ClipboardBackend, ClipboardReadOutcome, Win32ClipboardBackend};
+use crate::clipboard_win::{
+    ClipboardBackend, ClipboardReadOutcome, Win32ClipboardBackend, image_file_to_dib,
+};
 use crate::store::{
     ShelfStore, bytes_sha256_hex, default_clipboard_thumbs_dir, default_storage_path,
 };
@@ -223,6 +225,18 @@ impl ShelfService {
         Some(item)
     }
 
+    /// Records a captured file/folder path list (`CF_HDROP`) into clipboard history.
+    pub fn record_clipboard_files(
+        &self,
+        paths: &[String],
+        source_app: &str,
+    ) -> Option<ClipboardItem> {
+        let mut inner = self.lock_inner();
+        let item = inner.store.record_clipboard_files(paths, source_app)?;
+        let _ = persist_locked(&mut inner);
+        Some(item)
+    }
+
     /// Enables or disables automatic clipboard history recording.
     pub fn set_clipboard_enabled(&self, enabled: bool) {
         let mut inner = self.lock_inner();
@@ -307,6 +321,41 @@ impl ShelfService {
                 self.lock_inner()
                     .store
                     .set_feedback(format!("写入剪贴板失败：{err}"));
+            }
+        }
+    }
+
+    fn write_clipboard_dib_and_sync_seq(&self, dib_bytes: &[u8], ok_feedback: String) {
+        match self.clipboard.write_dib(dib_bytes) {
+            Ok(()) => {
+                let seq = self.clipboard.sequence_number();
+                let mut inner = self.lock_inner();
+                inner.last_clip_seq = seq;
+                inner.store.set_feedback(ok_feedback);
+            }
+            Err(err) => {
+                self.lock_inner()
+                    .store
+                    .set_feedback(format!("写入图片到剪贴板失败：{err}"));
+            }
+        }
+    }
+
+    fn write_clipboard_files_or_text(&self, paths: &[String], raw_payload: &str) {
+        match self.clipboard.write_files(paths) {
+            Ok(()) => {
+                let seq = self.clipboard.sequence_number();
+                let mut inner = self.lock_inner();
+                inner.last_clip_seq = seq;
+                let msg = if paths.len() == 1 {
+                    "已还原文件到剪贴板".to_owned()
+                } else {
+                    format!("已还原 {} 个文件到剪贴板", paths.len())
+                };
+                inner.store.set_feedback(msg);
+            }
+            Err(_) => {
+                self.write_clipboard_and_sync_seq(raw_payload, "已复制文件路径".to_owned());
             }
         }
     }
@@ -413,16 +462,36 @@ impl ShelfService {
     fn handle_clip_action(&self, action: &ShelfAction) {
         match action {
             ShelfAction::CopyClipItem(clip_id) => {
-                let payload = self
-                    .lock_inner()
-                    .store
-                    .find_clip(clip_id)
-                    .map(|item| item.payload.clone());
-                let Some(payload) = payload else {
+                let item = self.lock_inner().store.find_clip(clip_id).cloned();
+                let Some(item) = item else {
                     self.lock_inner().store.set_feedback("未找到对应剪贴板条目");
                     return;
                 };
-                self.write_clipboard_and_sync_seq(&payload, "已重新复制到剪贴板".to_owned());
+                match item.kind {
+                    ClipboardKind::ImageThumb => match image_file_to_dib(Path::new(&item.payload)) {
+                        Ok(dib_bytes) => {
+                            self.write_clipboard_dib_and_sync_seq(
+                                &dib_bytes,
+                                "已复制图片到剪贴板".to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            self.lock_inner()
+                                .store
+                                .set_feedback(format!("复制图片失败：{err}"));
+                        }
+                    },
+                    ClipboardKind::Text => {
+                        if let Some(paths) = extract_existing_file_paths(&item.payload) {
+                            self.write_clipboard_files_or_text(&paths, &item.payload);
+                        } else {
+                            self.write_clipboard_and_sync_seq(
+                                &item.payload,
+                                "已重新复制到剪贴板".to_owned(),
+                            );
+                        }
+                    }
+                }
             }
             ShelfAction::TogglePinClipItem(clip_id) => {
                 let mut inner = self.lock_inner();
@@ -678,6 +747,20 @@ fn poll_clipboard_impl(
                 false
             }
         },
+        ClipboardReadOutcome::Files { paths, source_app } => {
+            let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            state.last_clip_seq = seq;
+            if state
+                .store
+                .record_clipboard_files(&paths, &source_app)
+                .is_some()
+            {
+                let _ = persist_locked(&mut state);
+                true
+            } else {
+                false
+            }
+        }
         ClipboardReadOutcome::SensitiveSkipped | ClipboardReadOutcome::EmptyOrUnsupported => {
             let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
             state.last_clip_seq = seq;
@@ -690,6 +773,35 @@ fn poll_clipboard_impl(
         notify_on_change(on_change);
     }
     recorded
+}
+
+fn is_windows_absolute_path(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || line.starts_with("\\\\")
+}
+
+fn extract_existing_file_paths(payload: &str) -> Option<Vec<String>> {
+    let lines: Vec<String> = payload
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if lines
+        .iter()
+        .all(|p| is_windows_absolute_path(p) && Path::new(p).exists())
+    {
+        Some(lines)
+    } else {
+        None
+    }
 }
 
 fn sleep_interruptible(total: Duration, running: &AtomicBool) {

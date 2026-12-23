@@ -415,16 +415,12 @@ pub(crate) fn clamp_bridge_envelope_with_pad_px(
 #[inline]
 pub(crate) fn upgrade_top_edge_for_menubar_fusion(
     edge: IslandDockEdge,
-    align: IslandHorizontalAlign,
-    cursor_px: (i32, i32),
-    mon_bounds: RectPx,
-    menubar_h_px: i32,
+    _align: IslandHorizontalAlign,
+    _cursor_px: (i32, i32),
+    _mon_bounds: RectPx,
+    _menubar_h_px: i32,
 ) -> IslandDockEdge {
-    if edge == IslandDockEdge::TopFloating
-        && align == IslandHorizontalAlign::Center
-        && menubar_h_px > 0
-        && cursor_px.1 <= mon_bounds.top + menubar_h_px
-    {
+    if edge == IslandDockEdge::TopFloating {
         IslandDockEdge::TopMenubarFusion
     } else {
         edge

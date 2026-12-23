@@ -91,9 +91,15 @@ impl DesktopWidgetsController {
                     island_prefs_to_gallery_settings(&prefs.island),
                 )
             };
+            let mail_accounts = rt.island_mail_account_summaries();
+            let calendar_accounts = rt.island_calendar_account_summaries();
+            let ai_accounts = rt.island_ai_account_summaries();
             handle.update(move |s, _| {
                 s.tiled_sidebar = tiled_sidebar;
                 s.island_studio.settings = island_settings;
+                s.island_studio.mail_accounts = mail_accounts;
+                s.island_studio.calendar_accounts = calendar_accounts;
+                s.island_studio.ai_accounts = ai_accounts;
                 s.select_island();
             });
         } else {
@@ -484,13 +490,153 @@ impl DesktopWidgetsController {
                 GalleryIslandAction::OpenIslandSettings => {
                     rt.open_settings_page(shell_ui::settings_window::PAGE_ISLAND_GENERAL);
                 }
+                account_action => {
+                    dispatch_gallery_island_account_action(rt, account_action);
+                }
             }
         });
         GalleryIslandState {
             settings,
+            mail_accounts: rt.island_mail_account_summaries(),
+            calendar_accounts: rt.island_calendar_account_summaries(),
+            ai_accounts: rt.island_ai_account_summaries(),
             on_action: Some(on_action),
             ..Default::default()
         }
+    }
+}
+
+fn push_gallery_island_accounts_feedback(rt: &ShellRuntime, feedback: Option<String>) {
+    let mail_accounts = rt.island_mail_account_summaries();
+    let calendar_accounts = rt.island_calendar_account_summaries();
+    let ai_accounts = rt.island_ai_account_summaries();
+    if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
+        handle.update(move |s, _| {
+            s.island_studio.mail_accounts = mail_accounts;
+            s.island_studio.calendar_accounts = calendar_accounts;
+            s.island_studio.ai_accounts = ai_accounts;
+            s.island_studio.account_feedback = feedback;
+        });
+    }
+}
+
+fn dispatch_gallery_island_account_action(rt: Arc<ShellRuntime>, action: GalleryIslandAction) {
+    let is_headless = rt.is_headless;
+    let run = move || {
+        let is_zh = rt.locale().is_chinese();
+        let feedback = match action {
+            GalleryIslandAction::UpsertMailAccount { config, password } => {
+                match rt.island_upsert_mail_account(config, password) {
+                    Ok(()) => Some(if is_zh {
+                        "邮箱账号已保存并开始同步".to_owned()
+                    } else {
+                        "Mail account saved and syncing".to_owned()
+                    }),
+                    Err(e) => Some(e),
+                }
+            }
+            GalleryIslandAction::DeleteMailAccount(id) => {
+                rt.island_delete_mail_account(&id);
+                Some(if is_zh {
+                    "已移除邮箱账号".to_owned()
+                } else {
+                    "Mail account removed".to_owned()
+                })
+            }
+            GalleryIslandAction::SyncMailNow => {
+                rt.island_sync_mail_now();
+                Some(if is_zh {
+                    "已触发邮箱同步".to_owned()
+                } else {
+                    "Mail sync triggered".to_owned()
+                })
+            }
+            GalleryIslandAction::UpsertCalendarAccount {
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                username,
+                password,
+            } => match rt.island_upsert_calendar_account(
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                username,
+                password,
+            ) {
+                Ok(()) => Some(if is_zh {
+                    "日历源已保存并开始同步".to_owned()
+                } else {
+                    "Calendar source saved and syncing".to_owned()
+                }),
+                Err(e) => Some(e),
+            },
+            GalleryIslandAction::DeleteCalendarAccount(id) => {
+                rt.island_delete_calendar_account(&id);
+                Some(if is_zh {
+                    "已移除日历源".to_owned()
+                } else {
+                    "Calendar source removed".to_owned()
+                })
+            }
+            GalleryIslandAction::SyncCalendarNow => {
+                rt.island_sync_calendar_now();
+                Some(if is_zh {
+                    "已触发日历同步".to_owned()
+                } else {
+                    "Calendar sync triggered".to_owned()
+                })
+            }
+            GalleryIslandAction::UpsertAiAccount {
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                api_key,
+                pin_on_resident_bar,
+            } => match rt.island_upsert_ai_account(
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                api_key,
+                pin_on_resident_bar,
+            ) {
+                Ok(()) => Some(if is_zh {
+                    "AI 账号已保存并刷新额度".to_owned()
+                } else {
+                    "AI account saved and refreshing quota".to_owned()
+                }),
+                Err(e) => Some(e),
+            },
+            GalleryIslandAction::DeleteAiAccount(id) => {
+                rt.island_delete_ai_account(&id);
+                Some(if is_zh {
+                    "已移除 AI 账号".to_owned()
+                } else {
+                    "AI account removed".to_owned()
+                })
+            }
+            GalleryIslandAction::SyncAiNow => {
+                rt.island_sync_ai_now();
+                Some(if is_zh {
+                    "已触发 AI 额度刷新".to_owned()
+                } else {
+                    "AI quota refresh triggered".to_owned()
+                })
+            }
+            _ => None,
+        };
+        push_gallery_island_accounts_feedback(&rt, feedback);
+    };
+    if is_headless {
+        run();
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("gallery-island-acct".into())
+            .spawn(run);
     }
 }
 

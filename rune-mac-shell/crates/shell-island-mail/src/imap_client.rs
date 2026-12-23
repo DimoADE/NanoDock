@@ -1,5 +1,6 @@
-//! Pure Rust IMAPS (`TcpStream` + `native-tls`) lightweight client with HTTP CONNECT proxy
-//! tunneling, `INBOX`-only fetching, `MOVE` trash/restore, and `IDLE` + `DONE` push support.
+//! Pure Rust IMAPS (`TcpStream` + `native-tls`) lightweight client with Windows system proxy
+//! HTTP CONNECT tunneling, `INBOX`-only fetching, `BODYSTRUCTURE` segmented downloads, `MOVE`
+//! trash/restore, RFC 2971 `ID` handshake, and `IDLE` + `DONE` push support.
 
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -9,10 +10,15 @@ use std::time::Duration;
 use native_tls::{TlsConnector, TlsStream};
 use shell_island_core::MailAccountConfig;
 
+use crate::imap_mime::{
+    PartTarget, assemble_segmented_rfc822, combine_header_and_text, select_lightweight_parts,
+};
 use crate::imap_transport::{classify_io_error, connect_tcp, connect_via_http_proxy};
 
 pub use crate::imap_transport::{
-    ProxyConfig, default_trash_mailbox, detect_unsupported_outlook, resolve_host_port,
+    OUTLOOK_OAUTH_UNSUPPORTED_MSG, ProxyConfig, WINDOWS_INTERNET_SETTINGS_KEY,
+    default_trash_mailbox, detect_unsupported_outlook, detect_unsupported_outlook_account,
+    needs_pre_login_id, resolve_host_port,
 };
 
 /// Default maximum number of recent inbox messages fetched per sync.
@@ -20,6 +26,16 @@ pub const DEFAULT_FETCH_LIMIT: usize = 20;
 
 /// Default socket connect / command timeout for IMAPS operations.
 pub const DEFAULT_IMAP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum body byte slice fetched for a single text/HTML/calendar part or fallback `BODY[TEXT]`,
+/// preventing huge binary attachments from blocking the mail sync thread.
+pub const MAX_SINGLE_MESSAGE_BODY_BYTES: usize = 256 * 1024;
+
+/// Threshold under which a message is fetched directly in a single `BODY.PEEK[]` round-trip.
+const SMALL_MESSAGE_DIRECT_FETCH_BYTES: usize = 64 * 1024;
+
+/// Absolute safety cap for any single IMAP literal payload read into memory.
+const MAX_IMAP_LITERAL_BYTES: usize = 2 * 1024 * 1024;
 
 /// Friendly categorized errors emitted by the IMAPS client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +82,15 @@ pub struct InboxStatus {
     pub uid_validity: Option<u32>,
 }
 
-/// Raw message payload returned by `FETCH ... (UID FLAGS BODY.PEEK[])`.
+/// Lightweight per-message envelope metadata returned by `FETCH ... (UID FLAGS RFC822.SIZE)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImapEnvelopeMeta {
+    pub uid: u32,
+    pub seen: bool,
+    pub rfc822_size: Option<usize>,
+}
+
+/// Raw message payload returned by full or lightweight segmented `FETCH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawImapMessage {
     pub uid: u32,
@@ -83,6 +107,17 @@ pub enum IdleEvent {
     ServerBye,
 }
 
+type FetchedMimeParts = Vec<(Vec<u8>, Vec<u8>)>;
+
+#[derive(Debug, Default)]
+struct FetchRecord {
+    uid: u32,
+    seen: bool,
+    rfc822_size: Option<usize>,
+    meta_text: String,
+    sections: Vec<(String, Vec<u8>)>,
+}
+
 /// Generic IMAP session over any bidirectional byte stream (TLS socket in production or mock stream
 /// in unit tests).
 pub struct ImapSession<S: Read + Write> {
@@ -96,23 +131,27 @@ pub struct ImapSession<S: Read + Write> {
 pub type ImapClient = ImapSession<TlsStream<TcpStream>>;
 
 impl ImapClient {
-    /// Connects to the account's IMAPS server, optionally tunneling through an HTTP CONNECT proxy.
+    /// Connects to the account's IMAPS server, optionally tunneling through an HTTP CONNECT proxy
+    /// (resolved from explicit override, Windows registry `Internet Settings`, or env fallback).
     pub fn connect(
         account: &MailAccountConfig,
         proxy: Option<&ProxyConfig>,
         timeout: Duration,
     ) -> Result<Self, ImapError> {
-        let (host, port) = resolve_host_port(account);
-        if let Some(reason) = detect_unsupported_outlook(&host, &account.email) {
+        if let Some(reason) = detect_unsupported_outlook_account(account) {
             return Err(ImapError::OAuthUnsupported(reason));
         }
+        let (host, port) = resolve_host_port(account);
         if host.is_empty() {
             return Err(ImapError::ProtocolError("IMAP 服务器地址不能为空".to_owned()));
         }
 
-        let effective_proxy = proxy
-            .cloned()
-            .or_else(|| account.use_windows_proxy.then(ProxyConfig::from_env).flatten());
+        let effective_proxy = proxy.cloned().or_else(|| {
+            account
+                .use_windows_proxy
+                .then(ProxyConfig::from_windows_or_env)
+                .flatten()
+        });
 
         let tcp = match &effective_proxy {
             Some(p) => connect_via_http_proxy(p, &host, port, timeout)?,
@@ -159,13 +198,26 @@ impl<S: Read + Write> ImapSession<S> {
             capabilities: Vec::new(),
             default_timeout: DEFAULT_IMAP_TIMEOUT,
         };
-        let greeting = session.read_line_trimmed()?;
-        if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
-            return Err(ImapError::ProtocolError(format!(
-                "unexpected IMAP greeting: {greeting}"
-            )));
+        for _ in 0..8 {
+            let greeting = session.read_line_trimmed()?;
+            let upper = greeting.to_ascii_uppercase();
+            if upper.starts_with("* OK") || upper.starts_with("* PREAUTH") {
+                return Ok(session);
+            }
+            if upper.starts_with("* BYE") {
+                return Err(ImapError::ProtocolError(format!(
+                    "服务器拒绝连接: {greeting}"
+                )));
+            }
+            if !greeting.is_empty() && !greeting.starts_with("* ") {
+                return Err(ImapError::ProtocolError(format!(
+                    "unexpected IMAP greeting: {greeting}"
+                )));
+            }
         }
-        Ok(session)
+        Err(ImapError::ProtocolError(
+            "unexpected IMAP greeting: missing * OK".to_owned(),
+        ))
     }
 
     /// Consumes the session and returns the underlying stream.
@@ -199,11 +251,15 @@ impl<S: Read + Write> ImapSession<S> {
         Err(ImapError::AuthFailed(status))
     }
 
-    /// Sends optional RFC 2971 client `ID` metadata (required by NetEase 163/126 before `SELECT`).
-    pub fn send_client_id(&mut self) {
-        let _ = self.run_simple_command(
-            "ID (\"name\" \"NanoDock\" \"version\" \"0.2.6\" \"vendor\" \"NanoDock\")",
-        );
+    /// Sends RFC 2971 client `ID` metadata (required by NetEase 163/126 before `LOGIN`/`SELECT`).
+    /// Returns `true` when the server acknowledges `ID` with tagged `OK`.
+    pub fn send_client_id(&mut self) -> bool {
+        match self.run_simple_command(
+            "ID (\"name\" \"NanoDock\" \"version\" \"0.2.6\" \"vendor\" \"NanoDock\" \"contact\" \"support@nanodock.app\")",
+        ) {
+            Ok((_lines, status)) => is_tagged_ok(&status),
+            Err(_) => false,
+        }
     }
 
     /// Selects `INBOX` exclusively (never touches Junk / Spam / Bulk folders).
@@ -236,6 +292,91 @@ impl<S: Read + Write> ImapSession<S> {
         Ok(info)
     }
 
+    /// Fetches lightweight envelope metadata (`UID`, `FLAGS`, `RFC822.SIZE`) for the most recent
+    /// `limit` messages without downloading any message bodies.
+    pub fn fetch_recent_metadata(
+        &mut self,
+        exists: u32,
+        limit: usize,
+    ) -> Result<Vec<ImapEnvelopeMeta>, ImapError> {
+        if exists == 0 {
+            return Ok(Vec::new());
+        }
+        let count = u32::try_from(limit.clamp(1, 60)).unwrap_or(DEFAULT_FETCH_LIMIT as u32);
+        let start = exists.saturating_sub(count.saturating_sub(1)).max(1);
+        let records = self.run_fetch_command(&format!(
+            "FETCH {start}:{exists} (UID FLAGS RFC822.SIZE)"
+        ))?;
+        Ok(records
+            .into_iter()
+            .map(|r| ImapEnvelopeMeta {
+                uid: r.uid,
+                seen: r.seen,
+                rfc822_size: r.rfc822_size,
+            })
+            .collect())
+    }
+
+    /// Fetches a single message by UID using lightweight segmented MIME downloads:
+    /// - Small messages (`<= 64 KiB`) use a single `BODY.PEEK[]` round-trip.
+    /// - Larger or unknown-size messages query `BODYSTRUCTURE` + `BODY.PEEK[HEADER]` and fetch
+    ///   only `text/plain`, `text/html`, `text/calendar`, and `application/ics` parts (bounded by
+    ///   [`MAX_SINGLE_MESSAGE_BODY_BYTES`]), skipping binary attachments completely.
+    /// - If the server rejects `BODYSTRUCTURE` (`NO`/`BAD`), falls back to bounded
+    ///   `BODY.PEEK[HEADER]` + `BODY.PEEK[TEXT]<0.262144>`.
+    pub fn fetch_message_lightweight(
+        &mut self,
+        uid: u32,
+        rfc822_size: Option<usize>,
+        fallback_seen: bool,
+    ) -> Result<Option<RawImapMessage>, ImapError> {
+        if uid == 0 {
+            return Ok(None);
+        }
+        if rfc822_size.is_some_and(|sz| sz <= SMALL_MESSAGE_DIRECT_FETCH_BYTES) {
+            return self.fetch_uid_full_peek(uid, fallback_seen);
+        }
+
+        let probe_cmd = format!("UID FETCH {uid} (UID FLAGS BODYSTRUCTURE BODY.PEEK[HEADER])");
+        match self.run_fetch_command(&probe_cmd) {
+            Ok(records) => {
+                let Some(record) = records.into_iter().find(|r| r.uid == uid || r.uid == 0) else {
+                    return Ok(None);
+                };
+                let seen = record.seen || fallback_seen;
+                let header = find_section(&record.sections, "BODY[HEADER]");
+                if let (Some(header_bytes), Some(targets)) =
+                    (header, select_lightweight_parts(&record.meta_text))
+                {
+                    if targets.is_empty() {
+                        return Ok(Some(RawImapMessage {
+                            uid,
+                            seen,
+                            raw_rfc822: header_bytes.to_vec(),
+                        }));
+                    }
+                    match self.fetch_selected_parts(uid, &targets) {
+                        Ok(Some(fetched_parts)) => {
+                            let assembled =
+                                assemble_segmented_rfc822(header_bytes, &fetched_parts);
+                            return Ok(Some(RawImapMessage {
+                                uid,
+                                seen,
+                                raw_rfc822: assembled,
+                            }));
+                        }
+                        Ok(None) => {}
+                        Err(ImapError::ProtocolError(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                self.fetch_uid_bounded_fallback(uid, seen)
+            }
+            Err(ImapError::ProtocolError(_)) => self.fetch_uid_bounded_fallback(uid, fallback_seen),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Fetches up to `limit` (clamped to `1..=60`) most recent messages from `INBOX` using
     /// `BODY.PEEK[]` so server `\Seen` flags are never mutated unexpectedly.
     pub fn fetch_recent_messages(
@@ -248,25 +389,24 @@ impl<S: Read + Write> ImapSession<S> {
         }
         let count = u32::try_from(limit.clamp(1, 60)).unwrap_or(DEFAULT_FETCH_LIMIT as u32);
         let start = exists.saturating_sub(count.saturating_sub(1)).max(1);
-        let tag = self.next_tag();
-        self.write_command(
-            &tag,
-            &format!("FETCH {start}:{exists} (UID FLAGS BODY.PEEK[])"),
-        )?;
-
-        let mut messages = Vec::new();
-        loop {
-            let line = self.read_line_trimmed()?;
-            if let Some(status) = strip_tag(&line, &tag) {
-                ensure_ok(status, "FETCH")?;
-                break;
-            }
-            if line.starts_with("* ") && line.to_ascii_uppercase().contains(" FETCH ") {
-                let msg = self.read_fetch_entry(&line)?;
-                messages.push(msg);
-            }
-        }
-        Ok(messages)
+        let records =
+            self.run_fetch_command(&format!("FETCH {start}:{exists} (UID FLAGS BODY.PEEK[])"))?;
+        Ok(records
+            .into_iter()
+            .map(|r| {
+                let raw_rfc822 = r
+                    .sections
+                    .into_iter()
+                    .next()
+                    .map(|(_, bytes)| bytes)
+                    .unwrap_or_default();
+                RawImapMessage {
+                    uid: r.uid,
+                    seen: r.seen,
+                    raw_rfc822,
+                }
+            })
+            .collect())
     }
 
     /// Updates the server `\Seen` flag for a single message UID.
@@ -337,30 +477,147 @@ impl<S: Read + Write> ImapSession<S> {
         &self.capabilities
     }
 
-    fn read_fetch_entry(&mut self, header_line: &str) -> Result<RawImapMessage, ImapError> {
-        let mut uid = parse_fetch_uid(header_line);
-        let mut seen = parse_fetch_seen(header_line);
-        let mut raw_rfc822 = Vec::new();
+    fn fetch_uid_full_peek(
+        &mut self,
+        uid: u32,
+        fallback_seen: bool,
+    ) -> Result<Option<RawImapMessage>, ImapError> {
+        let records = self.run_fetch_command(&format!("UID FETCH {uid} (UID FLAGS BODY.PEEK[])"))?;
+        let Some(record) = records.into_iter().find(|r| r.uid == uid || r.uid == 0) else {
+            return Ok(None);
+        };
+        let raw_rfc822 = record
+            .sections
+            .into_iter()
+            .next()
+            .map(|(_, bytes)| bytes)
+            .unwrap_or_default();
+        Ok(Some(RawImapMessage {
+            uid,
+            seen: record.seen || fallback_seen,
+            raw_rfc822,
+        }))
+    }
 
-        if let Some(literal_len) = parse_trailing_literal_len(header_line) {
-            raw_rfc822 = vec![0u8; literal_len];
-            self.reader
-                .read_exact(&mut raw_rfc822)
-                .map_err(classify_io_error)?;
-            let trailer = self.read_line_trimmed()?;
-            if uid == 0 {
-                uid = parse_fetch_uid(&trailer);
+    fn fetch_selected_parts(
+        &mut self,
+        uid: u32,
+        targets: &[PartTarget],
+    ) -> Result<Option<FetchedMimeParts>, ImapError> {
+        let mut assembled = Vec::with_capacity(targets.len());
+        for target in targets {
+            let sec = &target.section;
+            let body_fetch = if target
+                .octets
+                .is_some_and(|n| n <= MAX_SINGLE_MESSAGE_BODY_BYTES)
+            {
+                format!("BODY.PEEK[{sec}]")
+            } else {
+                format!("BODY.PEEK[{sec}]<0.{MAX_SINGLE_MESSAGE_BODY_BYTES}>")
+            };
+            let cmd = if target.needs_mime_header {
+                format!("UID FETCH {uid} (UID BODY.PEEK[{sec}.MIME] {body_fetch})")
+            } else {
+                format!("UID FETCH {uid} (UID {body_fetch})")
+            };
+            let records = self.run_fetch_command(&cmd)?;
+            let Some(record) = records.into_iter().find(|r| r.uid == uid || r.uid == 0) else {
+                return Ok(None);
+            };
+            let body_key = format!("BODY[{sec}]");
+            let Some(body_bytes) = find_section(&record.sections, &body_key) else {
+                return Ok(None);
+            };
+            let mime_bytes = if target.needs_mime_header {
+                let mime_key = format!("BODY[{sec}.MIME]");
+                let Some(mime) = find_section(&record.sections, &mime_key) else {
+                    return Ok(None);
+                };
+                mime.to_vec()
+            } else {
+                Vec::new()
+            };
+            assembled.push((mime_bytes, body_bytes.to_vec()));
+        }
+        Ok(Some(assembled))
+    }
+
+    fn fetch_uid_bounded_fallback(
+        &mut self,
+        uid: u32,
+        fallback_seen: bool,
+    ) -> Result<Option<RawImapMessage>, ImapError> {
+        let cmd = format!(
+            "UID FETCH {uid} (UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.{MAX_SINGLE_MESSAGE_BODY_BYTES}>)"
+        );
+        let records = self.run_fetch_command(&cmd)?;
+        let Some(record) = records.into_iter().find(|r| r.uid == uid || r.uid == 0) else {
+            return Ok(None);
+        };
+        let header = find_section(&record.sections, "BODY[HEADER]").unwrap_or(&[]);
+        let text = find_section(&record.sections, "BODY[TEXT]").unwrap_or(&[]);
+        if header.is_empty() && text.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(RawImapMessage {
+            uid,
+            seen: record.seen || fallback_seen,
+            raw_rfc822: combine_header_and_text(header, text),
+        }))
+    }
+
+    fn run_fetch_command(&mut self, command: &str) -> Result<Vec<FetchRecord>, ImapError> {
+        let tag = self.next_tag();
+        self.write_command(&tag, command)?;
+        let mut records = Vec::new();
+        loop {
+            let line = self.read_line_trimmed()?;
+            if let Some(status) = strip_tag(&line, &tag) {
+                ensure_ok(status, "FETCH")?;
+                break;
             }
-            if !seen {
-                seen = parse_fetch_seen(&trailer);
+            if line.starts_with("* ") && line.to_ascii_uppercase().contains(" FETCH ") {
+                records.push(self.read_fetch_record(&line)?);
             }
         }
+        Ok(records)
+    }
 
-        Ok(RawImapMessage {
-            uid,
-            seen,
-            raw_rfc822,
-        })
+    fn read_fetch_record(&mut self, first_line: &str) -> Result<FetchRecord, ImapError> {
+        let mut record = FetchRecord::default();
+        let mut line = first_line.to_owned();
+
+        loop {
+            if record.uid == 0 {
+                record.uid = parse_fetch_uid(&line);
+            }
+            if !record.seen {
+                record.seen = parse_fetch_seen(&line);
+            }
+            if record.rfc822_size.is_none() {
+                record.rfc822_size = parse_fetch_rfc822_size(&line);
+            }
+            if !record.meta_text.is_empty() {
+                record.meta_text.push(' ');
+            }
+            record.meta_text.push_str(&line);
+
+            let Some(literal_len) = parse_trailing_literal_len(&line) else {
+                break;
+            };
+            if literal_len > MAX_IMAP_LITERAL_BYTES {
+                return Err(ImapError::IoError(format!(
+                    "邮件分段大小超出安全上限 ({literal_len} bytes)"
+                )));
+            }
+            let section_label = parse_trailing_section_label(&line);
+            let mut buf = vec![0u8; literal_len];
+            self.reader.read_exact(&mut buf).map_err(classify_io_error)?;
+            record.sections.push((section_label, buf));
+            line = self.read_line_trimmed()?;
+        }
+
+        Ok(record)
     }
 
     fn run_simple_command(&mut self, command: &str) -> Result<(Vec<String>, String), ImapError> {
@@ -403,6 +660,27 @@ impl<S: Read + Write> ImapSession<S> {
         let s = String::from_utf8_lossy(&buf);
         Ok(s.trim_end_matches(['\r', '\n']).to_owned())
     }
+}
+
+fn find_section<'a>(sections: &'a [(String, Vec<u8>)], key: &str) -> Option<&'a [u8]> {
+    sections
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(key))
+        .map(|(_, bytes)| bytes.as_slice())
+}
+
+fn parse_trailing_section_label(line: &str) -> String {
+    let before_brace = line
+        .trim_end()
+        .rsplit_once('{')
+        .map_or(line, |(head, _)| head)
+        .trim_end();
+    let token = before_brace
+        .rsplit(|c: char| c.is_ascii_whitespace() || c == '(')
+        .next()
+        .unwrap_or_default();
+    let without_partial = token.split('<').next().unwrap_or(token);
+    without_partial.to_ascii_uppercase()
 }
 
 fn imap_quote(value: &str) -> Result<String, ImapError> {
@@ -457,6 +735,16 @@ fn parse_fetch_uid(line: &str) -> u32 {
         .take_while(char::is_ascii_digit)
         .collect();
     digits.parse().unwrap_or(0)
+}
+
+fn parse_fetch_rfc822_size(line: &str) -> Option<usize> {
+    let upper = line.to_ascii_uppercase();
+    let pos = upper.find("RFC822.SIZE ")?;
+    let digits: String = line[pos + "RFC822.SIZE ".len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
 }
 
 fn parse_fetch_seen(line: &str) -> bool {

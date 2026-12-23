@@ -145,6 +145,35 @@ pub fn build_text_preview(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Formats a concise preview caption for a captured `CF_HDROP` file/folder path list.
+pub fn build_files_preview(paths: &[String]) -> String {
+    let names: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(p)
+        })
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [only] => build_text_preview(&format!("[文件] {only}"), MAX_PREVIEW_CHARS),
+        [first, second] => build_text_preview(
+            &format!("[2 个文件] {first}, {second}"),
+            MAX_PREVIEW_CHARS,
+        ),
+        [first, second, ..] => build_text_preview(
+            &format!("[{} 个文件] {first}, {second} 等", names.len()),
+            MAX_PREVIEW_CHARS,
+        ),
+    }
+}
+
 /// Returns the current Unix timestamp in seconds.
 pub fn current_unix_secs() -> i64 {
     SystemTime::now()
@@ -452,6 +481,44 @@ impl ShelfStore {
             ClipboardKind::ImageThumb,
             preview,
             clean_path.to_owned(),
+            source_app.trim().to_owned(),
+            now_secs,
+        ))
+    }
+
+    /// Records an Explorer/Shell file list (`CF_HDROP`) into clipboard history.
+    pub fn record_clipboard_files(
+        &mut self,
+        paths: &[String],
+        source_app: &str,
+    ) -> Option<ClipboardItem> {
+        self.record_clipboard_files_at(paths, source_app, current_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::record_clipboard_files`].
+    pub fn record_clipboard_files_at(
+        &mut self,
+        paths: &[String],
+        source_app: &str,
+        now_secs: i64,
+    ) -> Option<ClipboardItem> {
+        if !self.clipboard_enabled {
+            return None;
+        }
+        let clean: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return None;
+        }
+        let preview = build_files_preview(&clean);
+        let payload = clean.join("\n");
+        Some(self.upsert_clip(
+            ClipboardKind::Text,
+            preview,
+            payload,
             source_app.trim().to_owned(),
             now_secs,
         ))

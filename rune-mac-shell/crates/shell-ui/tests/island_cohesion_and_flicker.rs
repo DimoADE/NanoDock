@@ -1,5 +1,5 @@
-//! Regression tests for NanoIsland expand/collapse anti-flicker transitions and cohesive 8-page
-//! module reorganization (Bluetooth & Network, Messages & Privacy, AI Quota & Token Dashboard).
+//! Regression tests for NanoIsland expand/collapse anti-flicker transitions and v3 14-island
+//! modular split (Wireless Devices, Network & Proxy, IM Messages, Privacy Guard, AI Quota, AI Agents).
 
 use rune::{Env, Runtime};
 use shell_island_core::{
@@ -9,9 +9,10 @@ use shell_island_core::{
 use shell_ui::UiLocale;
 use shell_ui::island::copy::island_v2_page_title;
 use shell_ui::island::{
-    ISLAND_LEAVE_DELAY_SECS, ISLAND_PAGE_AI, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MESSAGES,
-    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, IslandPhase, IslandShapeStyle, NanoIslandConfig,
-    NanoIslandState, NanoIslandV2Config, nano_island_window_view,
+    ISLAND_LEAVE_DELAY_SECS, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_DEVICES,
+    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY,
+    IslandPhase, IslandShapeStyle, NanoIslandConfig, NanoIslandState, NanoIslandV2Config,
+    nano_island_window_view,
 };
 
 #[test]
@@ -84,7 +85,7 @@ fn expanded_ui_hover_leave_uses_120ms_debounce_instead_of_immediate_collapse() {
 }
 
 #[test]
-fn cohesive_eight_page_reorganization_splits_connectivity_messages_and_enhances_ai_tokens() {
+fn cohesive_v3_fourteen_page_split_renders_independent_islands_and_ai_quota_bars() {
     let mut s = NanoIslandState::new(NanoIslandConfig::default());
     s.v2 = NanoIslandV2Config::all_enabled();
     s.locale = UiLocale::ZhCn;
@@ -93,18 +94,26 @@ fn cohesive_eight_page_reorganization_splits_connectivity_messages_and_enhances_
     s.expand_progress.snap(1.0);
 
     let pages = s.available_page_ids();
-    assert!(pages.iter().any(|p| p == ISLAND_PAGE_DEVICES));
-    assert!(pages.iter().any(|p| p == ISLAND_PAGE_MESSAGES));
-    assert!(
-        !pages.iter().any(|p| p == ISLAND_PAGE_NETWORK),
-        "legacy duplicate __network__ must be suppressed when Bluetooth & Network (__devices__) is active"
-    );
+    assert_eq!(pages.len(), 14, "all 14 dedicated v3 islands should be present: {pages:?}");
+    for expected in [
+        ISLAND_PAGE_DEVICES,
+        ISLAND_PAGE_NETWORK,
+        ISLAND_PAGE_MESSAGES,
+        ISLAND_PAGE_PRIVACY,
+        ISLAND_PAGE_AI_QUOTA,
+        ISLAND_PAGE_AI_AGENTS,
+    ] {
+        assert!(pages.iter().any(|p| p == expected), "missing split island {expected}");
+    }
 
-    assert_eq!(island_v2_page_title(ISLAND_PAGE_DEVICES, UiLocale::ZhCn), "蓝牙与网络");
-    assert_eq!(island_v2_page_title(ISLAND_PAGE_MESSAGES, UiLocale::ZhCn), "消息与隐私");
-    assert_eq!(island_v2_page_title(ISLAND_PAGE_AI, UiLocale::ZhCn), "AI 额度与 Token");
+    assert_eq!(island_v2_page_title(ISLAND_PAGE_DEVICES, UiLocale::ZhCn), "无线设备");
+    assert_eq!(island_v2_page_title(ISLAND_PAGE_NETWORK, UiLocale::ZhCn), "网络与代理");
+    assert_eq!(island_v2_page_title(ISLAND_PAGE_MESSAGES, UiLocale::ZhCn), "IM 消息");
+    assert_eq!(island_v2_page_title(ISLAND_PAGE_PRIVACY, UiLocale::ZhCn), "隐私守护");
+    assert_eq!(island_v2_page_title(ISLAND_PAGE_AI_QUOTA, UiLocale::ZhCn), "AI 额度");
+    assert_eq!(island_v2_page_title(ISLAND_PAGE_AI_AGENTS, UiLocale::ZhCn), "Agent 看板");
 
-    // Verify unified Antigravity 4-bar 2x2 grid renders without summary stats or focus-window button.
+    // Verify unified Antigravity 4-bar 2x2 grid renders cleanly on the dedicated AI Quota island.
     s.hub.ai.quotas.push(AiQuotaEntry {
         account_id: "auto:antigravity".into(),
         provider: AiProviderKind::Antigravity,
@@ -159,7 +168,7 @@ fn cohesive_eight_page_reorganization_splits_connectivity_messages_and_enhances_
         target_hwnd: 9999,
         updated_unix_secs: 0,
     });
-    s.active_tab_widget_id = Some(ISLAND_PAGE_AI.to_owned());
+    s.active_tab_widget_id = Some(ISLAND_PAGE_AI_QUOTA.to_owned());
     let mut ai_rt = Runtime::new(
         s.clone(),
         nano_island_window_view,
@@ -167,21 +176,19 @@ fn cohesive_eight_page_reorganization_splits_connectivity_messages_and_enhances_
         Env::new(true, 1.0),
     );
     ai_rt.frame(0.0);
-    assert!(ai_rt.find("island-ai-token-summary").is_none());
-    assert!(ai_rt.find("island-ai-quota-bars-row-0-0").is_some());
-    assert!(ai_rt.find("island-ai-quota-bars-row-0-1").is_some());
+    assert!(ai_rt.find("island-page-ai-quota").is_some());
     for bar_idx in 0..4 {
         assert!(
             ai_rt
-                .find(&format!("island-ai-quota-subbar-0-{bar_idx}"))
+                .find(&format!("island-ai-quota-bar-cell-{bar_idx}"))
                 .is_some(),
             "missing unified Antigravity quota bar {bar_idx}"
         );
     }
 
-    // Verify Agent dashboard omits focus-window button even when target_hwnd != 0.
+    // Verify dedicated Agent Board renders agent card with one-click window focus button.
     let mut s_agents = s.clone();
-    s_agents.hub.ai.active_subtab = 1;
+    s_agents.active_tab_widget_id = Some(ISLAND_PAGE_AI_AGENTS.to_owned());
     let mut agents_rt = Runtime::new(
         s_agents,
         nano_island_window_view,
@@ -189,12 +196,12 @@ fn cohesive_eight_page_reorganization_splits_connectivity_messages_and_enhances_
         Env::new(true, 1.0),
     );
     agents_rt.frame(0.0);
+    assert!(agents_rt.find("island-page-ai-agents").is_some());
     assert!(agents_rt.find("island-ai-agent-card-0").is_some());
-    assert!(agents_rt.find("island-ai-agent-focus-0").is_none());
+    assert!(agents_rt.find("island-ai-agent-focus-0").is_some());
 
-    // Verify Bluetooth & Network page has Wireless + Network/Proxy tabs (no IM tab).
+    // Verify dedicated Wireless Devices and Network & Proxy islands render independently.
     s.active_tab_widget_id = Some(ISLAND_PAGE_DEVICES.to_owned());
-    s.hub.devices.active_subtab = 1;
     let mut dev_rt = Runtime::new(
         s.clone(),
         nano_island_window_view,
@@ -202,11 +209,21 @@ fn cohesive_eight_page_reorganization_splits_connectivity_messages_and_enhances_
         Env::new(true, 1.0),
     );
     dev_rt.frame(0.0);
-    assert!(dev_rt.find("island-devices-tab-network").is_some());
-    assert!(dev_rt.find("island-devices-net-down").is_some());
-    assert!(dev_rt.find("island-devices-tab-im").is_none());
+    assert!(dev_rt.find("island-page-devices").is_some());
 
-    // Verify Messages & Privacy page renders IM alerts and Privacy Guard independently.
+    s.active_tab_widget_id = Some(ISLAND_PAGE_NETWORK.to_owned());
+    let mut net_rt = Runtime::new(
+        s.clone(),
+        nano_island_window_view,
+        (540.0, 340.0),
+        Env::new(true, 1.0),
+    );
+    net_rt.frame(0.0);
+    assert!(net_rt.find("island-page-network").is_some());
+    assert!(net_rt.find("island-network-speed-cards").is_some());
+    assert!(net_rt.find("island-network-proxy-footer").is_some());
+
+    // Verify dedicated IM Messages and Privacy Guard islands render independently.
     s.hub.devices.im_unreads.push(ImUnreadEntry {
         id: "wx-1".into(),
         app: ImAppKind::WeChat,
@@ -216,7 +233,6 @@ fn cohesive_eight_page_reorganization_splits_connectivity_messages_and_enhances_
         target_hwnd: 0,
     });
     s.active_tab_widget_id = Some(ISLAND_PAGE_MESSAGES.to_owned());
-    s.hub.devices.messages_subtab = 0;
     let mut msg_rt = Runtime::new(
         s.clone(),
         nano_island_window_view,
@@ -224,8 +240,18 @@ fn cohesive_eight_page_reorganization_splits_connectivity_messages_and_enhances_
         Env::new(true, 1.0),
     );
     msg_rt.frame(0.0);
-    assert!(msg_rt.find("island-page-messages-privacy").is_some());
+    assert!(msg_rt.find("island-page-messages").is_some());
     assert!(msg_rt.find("island-im-row-0").is_some());
+
+    s.active_tab_widget_id = Some(ISLAND_PAGE_PRIVACY.to_owned());
+    let mut priv_rt = Runtime::new(
+        s.clone(),
+        nano_island_window_view,
+        (540.0, 340.0),
+        Env::new(true, 1.0),
+    );
+    priv_rt.frame(0.0);
+    assert!(priv_rt.find("island-page-privacy").is_some());
 
     // Verify Performance page no longer has a duplicate Net/Proxy subtab.
     s.active_tab_widget_id = Some(ISLAND_PAGE_PERFORMANCE.to_owned());

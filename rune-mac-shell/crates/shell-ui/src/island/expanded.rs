@@ -3,7 +3,7 @@
 //! `shell-widget-ir` plugin tree rendering.
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, KeyEvent, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, KeyEvent, Spring, TextStyle, Tx, col, el, icon, row, text};
 use shell_widget_ir::WidgetRenderMode;
 
 use crate::colors::{IslandPalette, island_palette_for_style_tinted, island_rgb_color};
@@ -14,19 +14,20 @@ use super::capsule::{
     widget_background_for_island_style,
 };
 use super::copy::{IslandCopy, island_copy, island_v2_page_title};
-use super::expanded_media::render_media_body;
 use super::overlays::render_alert_banner;
 use super::pages::{
-    render_ai_hub_page, render_daily_health_page, render_devices_im_page, render_mail_otp_page,
-    render_media_lyrics_page, render_messages_privacy_page, render_shelf_clip_page,
-    render_sys_perf_page,
+    render_ai_agents_page, render_ai_quota_page, render_calendar_page, render_clipboard_page,
+    render_devices_page, render_health_page, render_mail_otp_page, render_media_lyrics_page,
+    render_messages_page, render_network_page, render_privacy_page, render_shelf_page,
+    render_sys_perf_page, render_todos_page,
 };
 use super::state::{
     ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI,
-    ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
-    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
-    IslandDockMode, IslandHudKind, IslandNetworkActivity, IslandPluginCard,
-    IslandSystemHudActivity, NanoIslandState, format_network_rate,
+    ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD,
+    ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL,
+    ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_SHELF_CLIP, ISLAND_PAGE_TODOS,
+    IslandDockMode, IslandHudKind, IslandPluginCard, IslandSystemHudActivity, NanoIslandState,
 };
 
 fn header_action_button(
@@ -57,24 +58,35 @@ pub(crate) fn page_meta(
     if matches!(
         page_id,
         ISLAND_PAGE_MEDIA
-            | ISLAND_PAGE_SHELF_CLIP
+            | ISLAND_PAGE_CALENDAR
+            | ISLAND_PAGE_TODOS
+            | ISLAND_PAGE_HEALTH
+            | ISLAND_PAGE_SHELF
+            | ISLAND_PAGE_CLIPBOARD
             | ISLAND_PAGE_MAIL
-            | ISLAND_PAGE_DAILY
-            | ISLAND_PAGE_AI
+            | ISLAND_PAGE_AI_QUOTA
+            | ISLAND_PAGE_AI_AGENTS
             | ISLAND_PAGE_PERFORMANCE
             | ISLAND_PAGE_DEVICES
-            | ISLAND_PAGE_MESSAGES
             | ISLAND_PAGE_NETWORK
+            | ISLAND_PAGE_MESSAGES
+            | ISLAND_PAGE_PRIVACY
+            | ISLAND_PAGE_SHELF_CLIP
+            | ISLAND_PAGE_DAILY
+            | ISLAND_PAGE_AI
     ) {
         let accent = match page_id {
             ISLAND_PAGE_MEDIA => palette.accent_media,
-            ISLAND_PAGE_SHELF_CLIP => palette.accent_hud,
+            ISLAND_PAGE_CALENDAR | ISLAND_PAGE_DAILY => palette.accent_daily,
+            ISLAND_PAGE_TODOS => palette.accent_im,
+            ISLAND_PAGE_HEALTH => palette.accent_health,
+            ISLAND_PAGE_SHELF | ISLAND_PAGE_CLIPBOARD | ISLAND_PAGE_SHELF_CLIP => palette.accent_hud,
             ISLAND_PAGE_MAIL => palette.accent_mail,
-            ISLAND_PAGE_DAILY => palette.accent_daily,
-            ISLAND_PAGE_AI => palette.accent_ai,
+            ISLAND_PAGE_AI_QUOTA | ISLAND_PAGE_AI_AGENTS | ISLAND_PAGE_AI => palette.accent_ai,
             ISLAND_PAGE_PERFORMANCE | ISLAND_PAGE_NETWORK => palette.accent_network_down,
             ISLAND_PAGE_DEVICES => palette.accent_hud,
             ISLAND_PAGE_MESSAGES => palette.accent_im,
+            ISLAND_PAGE_PRIVACY => palette.accent_privacy_cam,
             _ => palette.accent_media,
         };
         return (island_v2_page_title(page_id, s.locale).to_owned(), accent);
@@ -285,71 +297,6 @@ fn render_expanded_header(
         .child(actions)
 }
 
-fn render_network_body(
-    net: Option<IslandNetworkActivity>,
-    palette: &IslandPalette,
-    copy: &'static IslandCopy,
-) -> El {
-    let data = net.unwrap_or_default();
-    let down_card = col()
-        .key("island-net-down-card")
-        .grow(1.0)
-        .padding(10.0)
-        .gap(4.0)
-        .radius(14.0)
-        .continuous_corners()
-        .fill(palette.pill_button_bg)
-        .child(
-            text(copy.network_download)
-                .font(TextStyle::new(11.0, 520.0))
-                .color(palette.text_muted),
-        )
-        .child(
-            text(format_network_rate(data.down_kbps))
-                .font(TextStyle::new(16.0, 680.0).features("'tnum' 1"))
-                .color(palette.accent_network_down),
-        );
-
-    let up_card = col()
-        .key("island-net-up-card")
-        .grow(1.0)
-        .padding(10.0)
-        .gap(4.0)
-        .radius(14.0)
-        .continuous_corners()
-        .fill(palette.pill_button_bg)
-        .child(
-            text(copy.network_upload)
-                .font(TextStyle::new(11.0, 520.0))
-                .color(palette.text_muted),
-        )
-        .child(
-            text(format_network_rate(data.up_kbps))
-                .font(TextStyle::new(16.0, 680.0).features("'tnum' 1"))
-                .color(palette.accent_network_up),
-        );
-
-    col()
-        .key("island-expanded-network-body")
-        .w_full()
-        .grow(1.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(icon(&MacIcon::SPEED_ARROW_UP_DOWN, 14.0).color(palette.accent_network_down))
-                .child(
-                    text(copy.network_tab)
-                        .font(TextStyle::new(12.5, 620.0))
-                        .color(palette.text_primary),
-                )
-                .child(spacer()),
-        )
-        .child(row().w_full().gap(10.0).child(down_card).child(up_card))
-}
-
 fn hud_kind_label(kind: IslandHudKind, copy: &'static IslandCopy) -> &'static str {
     match kind {
         IslandHudKind::Volume => copy.hud_volume,
@@ -511,39 +458,47 @@ pub(crate) fn stable_widget_instance_id(widget_id: &str) -> u64 {
     })
 }
 
-/// Renders the interactive body content for `page_id` (covering all 8 built-in v2 pages,
-/// legacy network/media views, and mounted `shell-widget-ir` plugin cards).
+/// Renders the interactive body content for `page_id` covering all 14 dedicated v3 pages,
+/// legacy v2 combined page IDs (routed by their legacy subtab), and mounted plugin cards.
 pub(crate) fn render_page_body(
     s: &NanoIslandState,
     page_id: &str,
     palette: &IslandPalette,
-    inner_w: f32,
+    _inner_w: f32,
 ) -> El {
-    let copy = island_copy(s.locale);
-    let v2_active = s.has_any_v2_module();
     match page_id {
-        ISLAND_PAGE_SHELF_CLIP => render_shelf_clip_page(s, palette),
+        ISLAND_PAGE_MEDIA | "media" => render_media_lyrics_page(s, palette),
+        ISLAND_PAGE_CALENDAR => render_calendar_page(s, palette),
+        ISLAND_PAGE_TODOS => render_todos_page(s, palette),
+        ISLAND_PAGE_HEALTH => render_health_page(s, palette),
+        ISLAND_PAGE_SHELF => render_shelf_page(s, palette),
+        ISLAND_PAGE_CLIPBOARD => render_clipboard_page(s, palette),
         ISLAND_PAGE_MAIL => render_mail_otp_page(s, palette),
-        ISLAND_PAGE_DAILY => render_daily_health_page(s, palette),
-        ISLAND_PAGE_AI => render_ai_hub_page(s, palette),
+        ISLAND_PAGE_AI_QUOTA => render_ai_quota_page(s, palette),
+        ISLAND_PAGE_AI_AGENTS => render_ai_agents_page(s, palette),
         ISLAND_PAGE_PERFORMANCE => render_sys_perf_page(s, palette),
-        ISLAND_PAGE_DEVICES => render_devices_im_page(s, palette),
-        ISLAND_PAGE_MESSAGES => render_messages_privacy_page(s, palette),
-        ISLAND_PAGE_NETWORK | "network" => render_network_body(s.network, palette, copy),
-        ISLAND_PAGE_MEDIA | "media" => {
-            if v2_active {
-                render_media_lyrics_page(s, palette)
-            } else {
-                render_media_body(s, s.media.as_ref(), palette, copy, inner_w)
-            }
-        }
+        ISLAND_PAGE_DEVICES => render_devices_page(s, palette),
+        ISLAND_PAGE_NETWORK | "network" => render_network_page(s, palette),
+        ISLAND_PAGE_MESSAGES => render_messages_page(s, palette),
+        ISLAND_PAGE_PRIVACY => render_privacy_page(s, palette),
+        ISLAND_PAGE_DAILY => match s.hub.daily.active_subtab {
+            1 => render_todos_page(s, palette),
+            2 => render_health_page(s, palette),
+            _ => render_calendar_page(s, palette),
+        },
+        ISLAND_PAGE_SHELF_CLIP => match s.hub.shelf.active_tab {
+            shell_island_core::ShelfSubTab::Clipboard => render_clipboard_page(s, palette),
+            shell_island_core::ShelfSubTab::Shelf => render_shelf_page(s, palette),
+        },
+        ISLAND_PAGE_AI => match s.hub.ai.active_subtab {
+            1 => render_ai_agents_page(s, palette),
+            _ => render_ai_quota_page(s, palette),
+        },
         other => {
             if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == other) {
                 render_plugin_body(s, card, palette)
-            } else if v2_active {
-                render_media_lyrics_page(s, palette)
             } else {
-                render_media_body(s, s.media.as_ref(), palette, copy, inner_w)
+                render_media_lyrics_page(s, palette)
             }
         }
     }
@@ -666,7 +621,9 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
         .gap(8.0)
         .child(render_expanded_header(s, palette, copy, &active_page));
 
-    if let Some(alert) = &s.hub.active_alert {
+    if let Some(alert) = &s.hub.active_alert
+        && alert.kind != shell_island_core::IslandAlertKind::AiAgentDone
+    {
         content = content.child(render_alert_banner(s, alert, palette));
     }
 

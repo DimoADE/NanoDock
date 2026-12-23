@@ -14,12 +14,14 @@ use super::capsule::{
 use super::copy::{island_copy, island_v2_page_title};
 use super::expanded::{page_meta, render_expanded_inner, render_page_body};
 use super::im_wing::render_im_side_wing;
-use super::overlays::render_alert_banner;
+use super::overlays::render_alert_banner_sized;
 use super::state::{
-    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_DETACHED_RADIUS_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
-    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandPhase,
-    IslandStyleMode, NanoIslandState,
+    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_DETACHED_RADIUS_DIP, ISLAND_PAGE_AI,
+    ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD,
+    ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL,
+    ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_SHELF_CLIP, ISLAND_PAGE_TODOS,
+    IslandPhase, IslandStyleMode, NanoIslandState,
 };
 
 /// Builds the [`LiquidBridgeSpec`] connecting the main capsule (`main_rect`) and a dragged
@@ -188,7 +190,12 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
             el().key("island-piercing-alert-wrap")
                 .absolute(banner_rect[0], banner_rect[1])
                 .w(banner_rect[2])
-                .child(render_alert_banner(s, alert, &palette)),
+                .child(render_alert_banner_sized(
+                    s,
+                    alert,
+                    &palette,
+                    banner_rect[2],
+                )),
         );
     }
 
@@ -268,6 +275,39 @@ fn render_dragged_full_card_preview(
         )
 }
 
+fn dragged_pill_icon_and_label(
+    s: &NanoIslandState,
+    widget_id: &str,
+) -> (&'static rune::Icon, String) {
+    if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == widget_id) {
+        let g = match card.widget_id.as_str() {
+            "focus_pomodoro" => &MacIcon::TIMER_RING,
+            "system_pulse" => &MacIcon::SPEED_ARROW_UP_DOWN,
+            _ => &MacIcon::DETACH_FLOAT,
+        };
+        return (g, card.title.clone());
+    }
+    let glyph = match widget_id {
+        "media" | ISLAND_PAGE_MEDIA => &MacIcon::WAVEFORM_MUSIC,
+        ISLAND_PAGE_CALENDAR => &MacIcon::CALENDAR_DAY,
+        ISLAND_PAGE_TODOS => &MacIcon::CHECKMARK_CIRCLE,
+        ISLAND_PAGE_HEALTH => &MacIcon::WATER_DROP,
+        ISLAND_PAGE_SHELF | ISLAND_PAGE_SHELF_CLIP => &MacIcon::SHELF_TRAY,
+        ISLAND_PAGE_CLIPBOARD => &MacIcon::CLIPBOARD_TEXT,
+        ISLAND_PAGE_MAIL => &MacIcon::MAIL_ENVELOPE,
+        ISLAND_PAGE_AI_QUOTA | ISLAND_PAGE_AI => &MacIcon::SPARKLES_AI,
+        ISLAND_PAGE_AI_AGENTS => &MacIcon::TERMINAL,
+        ISLAND_PAGE_PERFORMANCE => &MacIcon::CPU_PERF,
+        ISLAND_PAGE_DEVICES => &MacIcon::HEADPHONES_BT,
+        "network" | ISLAND_PAGE_NETWORK => &MacIcon::SPEED_ARROW_UP_DOWN,
+        ISLAND_PAGE_MESSAGES => &MacIcon::MESSAGE_DOT,
+        ISLAND_PAGE_PRIVACY => &MacIcon::SHIELD_CHECK,
+        ISLAND_PAGE_DAILY => &MacIcon::TIMER_RING,
+        _ => return (&MacIcon::DETACH_FLOAT, widget_id.replace('_', " ")),
+    };
+    (glyph, island_v2_page_title(widget_id, s.locale).to_owned())
+}
+
 /// Renders the actual full-card preview content inside the dragged detached card (`rect_b`) while
 /// bridging so detaching and merging feel 100% unified with zero pop (falling back to a compact
 /// icon + title pill when the bridged rect is tiny).
@@ -285,58 +325,7 @@ fn render_dragged_pill_content(
     if dr[2] >= 260.0 && dr[3] >= 140.0 {
         return render_dragged_full_card_preview(s, palette, &drag.widget_id, dr, opacity);
     }
-    let copy = island_copy(s.locale);
-
-    let (glyph, label) = if let Some(card) = s
-        .mounted_cards
-        .iter()
-        .find(|c| c.widget_id == drag.widget_id)
-    {
-        let g = match card.widget_id.as_str() {
-            "focus_pomodoro" => &MacIcon::TIMER_RING,
-            "desk_hub" => &MacIcon::WAVEFORM_MUSIC,
-            "system_pulse" => &MacIcon::SPEED_ARROW_UP_DOWN,
-            _ => &MacIcon::DETACH_FLOAT,
-        };
-        (g, card.title.clone())
-    } else {
-        match drag.widget_id.as_str() {
-            "network" | ISLAND_PAGE_NETWORK => (
-                &MacIcon::SPEED_ARROW_UP_DOWN,
-                copy.network_tab.to_owned(),
-            ),
-            ISLAND_PAGE_SHELF_CLIP => (
-                &MacIcon::DOC,
-                island_v2_page_title(ISLAND_PAGE_SHELF_CLIP, s.locale).to_owned(),
-            ),
-            ISLAND_PAGE_MAIL => (
-                &MacIcon::BELL,
-                island_v2_page_title(ISLAND_PAGE_MAIL, s.locale).to_owned(),
-            ),
-            ISLAND_PAGE_DAILY => (
-                &MacIcon::TIMER_RING,
-                island_v2_page_title(ISLAND_PAGE_DAILY, s.locale).to_owned(),
-            ),
-            ISLAND_PAGE_AI => (
-                &MacIcon::SPARKLES_AI,
-                island_v2_page_title(ISLAND_PAGE_AI, s.locale).to_owned(),
-            ),
-            ISLAND_PAGE_PERFORMANCE => (
-                &MacIcon::CPU_PERF,
-                island_v2_page_title(ISLAND_PAGE_PERFORMANCE, s.locale).to_owned(),
-            ),
-            ISLAND_PAGE_DEVICES => (
-                &MacIcon::HEADPHONES_BT,
-                island_v2_page_title(ISLAND_PAGE_DEVICES, s.locale).to_owned(),
-            ),
-            ISLAND_PAGE_MESSAGES => (
-                &MacIcon::MESSAGE_DOT,
-                island_v2_page_title(ISLAND_PAGE_MESSAGES, s.locale).to_owned(),
-            ),
-            "media" | ISLAND_PAGE_MEDIA => (&MacIcon::WAVEFORM_MUSIC, copy.media_tab.to_owned()),
-            _ => (&MacIcon::DETACH_FLOAT, drag.widget_id.replace('_', " ")),
-        }
-    };
+    let (glyph, label) = dragged_pill_icon_and_label(s, &drag.widget_id);
     el().key("island-bridge-dragged-content")
         .absolute(dr[0], dr[1])
         .size(dr[2].max(1.0), dr[3].max(1.0))

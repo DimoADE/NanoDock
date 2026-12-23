@@ -10,11 +10,15 @@ use serde_json::Value;
 use shell_island_core::{AiProviderKind, AiQuotaBar, AiQuotaEntry};
 
 use crate::adapter::{
-    AiQuotaAdapter, QuotaQueryContext, build_error_entry, build_quota_entry,
+    AiQuotaAdapter, QuotaQueryContext, build_error_entry, build_quota_entry, format_duration_secs,
     format_reset_countdown, format_thousands, http_get_json, parse_reset_value,
 };
 use crate::providers::antigravity_cli::{
     agy_group_selector_for_account, fetch_agy_usage_cached, parse_agy_usage_json,
+};
+use crate::providers::local_probe::{
+    parse_claude_limits_array, parse_claude_plan_usage_history, parse_claude_stats_cache_json,
+    parse_codex_local_stats_json, probe_claude_local_dir, probe_codex_local_dir,
 };
 
 /// Normalized quota data parsed from a local client cache file or encrypted session response.
@@ -122,8 +126,10 @@ fn extract_window_remaining(obj: &Value) -> Option<f32> {
     }
     if let Some(used_pct) = obj
         .get("utilization")
+        .or_else(|| obj.get("used_percentage"))
         .or_else(|| obj.get("used_percent"))
         .or_else(|| obj.get("used_pct"))
+        .or_else(|| obj.get("percent"))
         .and_then(value_f64)
     {
         return Some(norm_ratio(used_pct, true));
@@ -146,6 +152,14 @@ fn find_reset_text(value: &Value, now_unix_secs: i64) -> String {
             return format_reset_countdown(ts, now_unix_secs);
         }
     }
+    if let Some(secs) = value
+        .get("resets_in_seconds")
+        .or_else(|| value.get("reset_after_seconds"))
+        .and_then(value_f64)
+        .filter(|&s| s > 0.0)
+    {
+        return format_duration_secs(secs.round() as i64);
+    }
     String::new()
 }
 
@@ -163,75 +177,107 @@ fn join_window_secondary(
     }
 }
 
-/// Parses Claude Desktop / Claude Code local usage cache JSON or status bar snapshot.
+/// Parses Claude Desktop / Claude Code local usage cache JSON, statusline snapshots,
+/// `plan-usage-history.json`, or `~/.claude/stats-cache.json`.
 pub fn parse_claude_cache_json(
     value: &Value,
     now_unix_secs: i64,
 ) -> Result<ParsedLocalQuota, String> {
     check_session_expired(value, AiProviderKind::Claude)?;
-    let five_hour = value
+    let limits_root = value.get("rate_limits").unwrap_or(value);
+    let five_hour = limits_root
         .get("five_hour")
-        .or_else(|| value.get("session"))
-        .unwrap_or(value);
-    let ratio = extract_window_remaining(five_hour)
-        .ok_or_else(|| "Claude 本地缓存缺少 5h/会话额度字段".to_owned())?;
-    let reset = find_reset_text(five_hour, now_unix_secs);
-    let reset = if reset.is_empty() {
-        find_reset_text(value, now_unix_secs)
-    } else {
-        reset
-    };
-    let weekly = value
-        .get("seven_day")
-        .or_else(|| value.get("weekly"))
-        .and_then(extract_window_remaining);
-    let plan = value
-        .get("plan")
-        .or_else(|| value.get("tier"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .or_else(|| limits_root.get("session"))
+        .unwrap_or(limits_root);
+    if let Some(ratio) = extract_window_remaining(five_hour) {
+        let reset = find_reset_text(five_hour, now_unix_secs);
+        let reset = if reset.is_empty() {
+            find_reset_text(limits_root, now_unix_secs)
+        } else {
+            reset
+        };
+        let reset = if reset.is_empty() {
+            find_reset_text(value, now_unix_secs)
+        } else {
+            reset
+        };
+        let weekly = limits_root
+            .get("seven_day")
+            .or_else(|| limits_root.get("weekly"))
+            .and_then(extract_window_remaining);
+        let plan = value
+            .get("plan")
+            .or_else(|| value.get("tier"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-    Ok(ParsedLocalQuota {
-        primary_remaining_01: Some(ratio),
-        primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
-        secondary_text: join_window_secondary(weekly, plan, "Claude"),
-        reset_countdown_text: reset,
-        quota_bars: Vec::new(),
-    })
+        return Ok(ParsedLocalQuota {
+            primary_remaining_01: Some(ratio),
+            primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
+            secondary_text: join_window_secondary(weekly, plan, "Claude"),
+            reset_countdown_text: reset,
+            quota_bars: Vec::new(),
+        });
+    }
+
+    if let Some(parsed) = parse_claude_limits_array(value, now_unix_secs) {
+        return Ok(parsed);
+    }
+    if let Some(parsed) = parse_claude_plan_usage_history(value, now_unix_secs) {
+        return Ok(parsed);
+    }
+    if let Some(parsed) = parse_claude_stats_cache_json(value) {
+        return Ok(parsed);
+    }
+    Err("Claude 本地缓存缺少 5h/会话额度或本地统计字段".to_owned())
 }
 
-/// Parses local `~/.codex` rate-limit / quota cache JSON.
+/// Parses local `~/.codex` rate-limit / quota cache JSON or rollout session token stats.
 pub fn parse_codex_cache_json(
     value: &Value,
     now_unix_secs: i64,
 ) -> Result<ParsedLocalQuota, String> {
     check_session_expired(value, AiProviderKind::Codex)?;
-    let limits = value.get("rate_limits").unwrap_or(value);
+    let limits = value
+        .get("rate_limits")
+        .or_else(|| value.get("payload").and_then(|p| p.get("rate_limits")))
+        .unwrap_or(value);
     let primary = limits.get("primary").unwrap_or(limits);
-    let ratio = extract_window_remaining(primary)
-        .ok_or_else(|| "Codex 本地缓存缺少额度比率字段".to_owned())?;
-    let reset = find_reset_text(primary, now_unix_secs);
-    let reset = if reset.is_empty() {
-        find_reset_text(value, now_unix_secs)
-    } else {
-        reset
-    };
-    let weekly = limits.get("secondary").and_then(extract_window_remaining);
-    let plan = value
-        .get("plan_type")
-        .or_else(|| value.get("plan"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    if let Some(ratio) = extract_window_remaining(primary) {
+        let reset = find_reset_text(primary, now_unix_secs);
+        let reset = if reset.is_empty() {
+            find_reset_text(limits, now_unix_secs)
+        } else {
+            reset
+        };
+        let reset = if reset.is_empty() {
+            find_reset_text(value, now_unix_secs)
+        } else {
+            reset
+        };
+        let weekly = limits.get("secondary").and_then(extract_window_remaining);
+        let plan = value
+            .get("plan_type")
+            .or_else(|| value.get("plan"))
+            .or_else(|| limits.get("plan_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-    Ok(ParsedLocalQuota {
-        primary_remaining_01: Some(ratio),
-        primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
-        secondary_text: join_window_secondary(weekly, plan, "Codex"),
-        reset_countdown_text: reset,
-        quota_bars: Vec::new(),
-    })
+        return Ok(ParsedLocalQuota {
+            primary_remaining_01: Some(ratio),
+            primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
+            secondary_text: join_window_secondary(weekly, plan, "Codex"),
+            reset_countdown_text: reset,
+            quota_bars: Vec::new(),
+        });
+    }
+
+    if let Some(parsed) = parse_codex_local_stats_json(value) {
+        return Ok(parsed);
+    }
+    Err("Codex 本地缓存缺少额度比率或本地用量字段".to_owned())
 }
 
 /// Parses local Antigravity CLI state & quota cache JSON.
@@ -559,22 +605,161 @@ macro_rules! define_local_adapter {
     };
 }
 
-define_local_adapter!(
-    readonly "Read-only adapter for Claude Desktop / Claude Code local usage cache & status bar snapshots.",
-    ClaudeAdapter, AiProviderKind::Claude,
-    &[&[".claude", "usage_cache.json"], &[".claude", "stats-cache.json"], &[".claude", "statusline.json"]],
-    &[&["Claude", "usage_snapshot.json"]], &[],
-    "未找到本机 Claude Desktop / Claude Code 只读用量缓存，请先登录客户端",
-    parse_claude_cache_json
-);
+fn claude_candidate_paths() -> Vec<PathBuf> {
+    build_candidate_paths(
+        None,
+        &[
+            &[".claude", "daozai-usage.json"],
+            &[".claude", "usage_cache.json"],
+            &[".claude", "statusline.json"],
+            &[".claude", "stats-cache.json"],
+        ],
+        &[
+            &["Claude", "plan-usage-history.json"],
+            &["Claude", "usage_snapshot.json"],
+        ],
+        &[&["Claude", "plan-usage-history.json"]],
+    )
+}
 
-define_local_adapter!(
-    readonly "Read-only adapter for local `~/.codex` session & quota cache.",
-    CodexAdapter, AiProviderKind::Codex,
-    &[&[".codex", "quota.json"], &[".codex", "usage.json"]], &[], &[],
-    "未检测到 ~/.codex 本地额度缓存，请先运行 codex login",
-    parse_codex_cache_json
-);
+fn codex_candidate_paths() -> Vec<PathBuf> {
+    build_candidate_paths(
+        None,
+        &[&[".codex", "quota.json"], &[".codex", "usage.json"]],
+        &[],
+        &[],
+    )
+}
+
+fn read_first_parseable_json<F>(
+    paths: &[PathBuf],
+    now_unix_secs: i64,
+    parser: F,
+) -> (Option<ParsedLocalQuota>, Option<String>)
+where
+    F: Fn(&Value, i64) -> Result<ParsedLocalQuota, String>,
+{
+    let mut last_err: Option<String> = None;
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let raw = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                last_err = Some(format!("无法只读访问缓存 {}: {e}", path.display()));
+                continue;
+            }
+        };
+        let stripped = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        let parsed = match serde_json::from_slice::<Value>(stripped) {
+            Ok(val) => val,
+            Err(e) => {
+                last_err = Some(format!("本地缓存 JSON 解析失败 ({}): {e}", path.display()));
+                continue;
+            }
+        };
+        match parser(&parsed, now_unix_secs) {
+            Ok(quota) => return (Some(quota), None),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    (None, last_err)
+}
+
+fn claude_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env_dir("USERPROFILE", Some("HOME")).map(|h| h.join(".claude")))
+}
+
+fn codex_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env_dir("USERPROFILE", Some("HOME")).map(|h| h.join(".codex")))
+}
+
+/// Read-only adapter for Claude Desktop / Claude Code local usage caches & stats-cache.json.
+#[derive(Debug, Default)]
+pub struct ClaudeAdapter;
+
+impl AiQuotaAdapter for ClaudeAdapter {
+    fn provider(&self) -> AiProviderKind {
+        AiProviderKind::Claude
+    }
+
+    fn fetch_quota(&self, ctx: &QuotaQueryContext<'_>) -> AiQuotaEntry {
+        if let Some(override_path) = ctx.account.local_cache_override.as_deref() {
+            return fetch_readonly_cache(
+                ctx,
+                &[override_path.to_path_buf()],
+                "未找到本机 Claude Desktop / Claude Code 只读用量缓存，请先登录客户端",
+                parse_claude_cache_json,
+            );
+        }
+        let paths = claude_candidate_paths();
+        let (parsed, last_err) =
+            read_first_parseable_json(&paths, ctx.now_unix_secs, parse_claude_cache_json);
+        if let Some(quota) = parsed {
+            return entry_from_local_result(ctx, Ok(quota), "状态异常");
+        }
+        if let Some(dir) = claude_home_dir()
+            && let Some(local_status) = probe_claude_local_dir(&dir)
+        {
+            return entry_from_local_result(ctx, Ok(local_status), "状态异常");
+        }
+        match last_err {
+            Some(err) => build_error_entry(ctx, "状态异常", err),
+            None => build_error_entry(
+                ctx,
+                "未检测到本地缓存",
+                "未找到本机 Claude Desktop / Claude Code 只读用量缓存，请先登录客户端",
+            ),
+        }
+    }
+}
+
+/// Read-only adapter for local `~/.codex` quota cache, rollout session logs, and CLI config.
+#[derive(Debug, Default)]
+pub struct CodexAdapter;
+
+impl AiQuotaAdapter for CodexAdapter {
+    fn provider(&self) -> AiProviderKind {
+        AiProviderKind::Codex
+    }
+
+    fn fetch_quota(&self, ctx: &QuotaQueryContext<'_>) -> AiQuotaEntry {
+        if let Some(override_path) = ctx.account.local_cache_override.as_deref() {
+            return fetch_readonly_cache(
+                ctx,
+                &[override_path.to_path_buf()],
+                "未检测到 ~/.codex 本地额度缓存，请先运行 codex login",
+                parse_codex_cache_json,
+            );
+        }
+        let paths = codex_candidate_paths();
+        let (parsed, last_err) =
+            read_first_parseable_json(&paths, ctx.now_unix_secs, parse_codex_cache_json);
+        if let Some(quota) = parsed {
+            return entry_from_local_result(ctx, Ok(quota), "状态异常");
+        }
+        if let Some(dir) = codex_home_dir()
+            && let Some(local_status) = probe_codex_local_dir(&dir, ctx.now_unix_secs)
+        {
+            return entry_from_local_result(ctx, Ok(local_status), "状态异常");
+        }
+        match last_err {
+            Some(err) => build_error_entry(ctx, "状态异常", err),
+            None => build_error_entry(
+                ctx,
+                "未检测到本地缓存",
+                "未检测到 ~/.codex 本地额度缓存或会话记录，请先运行 codex login",
+            ),
+        }
+    }
+}
 
 /// Read-only adapter for Antigravity CLI (`agy usage --json` primary, local JSON cache fallback).
 #[derive(Debug, Default)]
@@ -644,36 +829,23 @@ impl AiQuotaAdapter for AntigravityAdapter {
     }
 }
 
-/// Returns `true` if a local readable & parseable quota cache file exists for `provider`.
+/// Returns `true` if a local readable & parseable quota cache or local CLI directory exists.
 pub(crate) fn has_readable_local_cache(provider: AiProviderKind, now_unix_secs: i64) -> bool {
     match provider {
         AiProviderKind::Claude => {
-            let paths = build_candidate_paths(
-                None,
-                &[
-                    &[".claude", "usage_cache.json"],
-                    &[".claude", "stats-cache.json"],
-                    &[".claude", "statusline.json"],
-                ],
-                &[&["Claude", "usage_snapshot.json"]],
-                &[],
-            );
-            matches!(
-                read_first_existing_json(&paths),
-                Ok(Some(val)) if parse_claude_cache_json(&val, now_unix_secs).is_ok()
-            )
+            let paths = claude_candidate_paths();
+            read_first_parseable_json(&paths, now_unix_secs, parse_claude_cache_json)
+                .0
+                .is_some()
+                || claude_home_dir().is_some_and(|dir| probe_claude_local_dir(&dir).is_some())
         }
         AiProviderKind::Codex => {
-            let paths = build_candidate_paths(
-                None,
-                &[&[".codex", "quota.json"], &[".codex", "usage.json"]],
-                &[],
-                &[],
-            );
-            matches!(
-                read_first_existing_json(&paths),
-                Ok(Some(val)) if parse_codex_cache_json(&val, now_unix_secs).is_ok()
-            )
+            let paths = codex_candidate_paths();
+            read_first_parseable_json(&paths, now_unix_secs, parse_codex_cache_json)
+                .0
+                .is_some()
+                || codex_home_dir()
+                    .is_some_and(|dir| probe_codex_local_dir(&dir, now_unix_secs).is_some())
         }
         AiProviderKind::Kiro => {
             let paths = build_candidate_paths(

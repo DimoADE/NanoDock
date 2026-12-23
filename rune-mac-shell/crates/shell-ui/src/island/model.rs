@@ -9,22 +9,38 @@ use shell_widget_ir::{CallbackToken, WidgetTree};
 
 /// Built-in page ID for the Media & Lyrics carousel page.
 pub const ISLAND_PAGE_MEDIA: &str = "__media__";
-/// Built-in page ID for the File Drop Shelf & Rich Clipboard page.
-pub const ISLAND_PAGE_SHELF_CLIP: &str = "__shelf_clip__";
+/// Built-in page ID for the dedicated Calendar page.
+pub const ISLAND_PAGE_CALENDAR: &str = "__calendar__";
+/// Built-in page ID for the dedicated Repeating Todos page.
+pub const ISLAND_PAGE_TODOS: &str = "__todos__";
+/// Built-in page ID for the dedicated Health Rhythm page.
+pub const ISLAND_PAGE_HEALTH: &str = "__health__";
+/// Built-in page ID for the dedicated File Drop Shelf page.
+pub const ISLAND_PAGE_SHELF: &str = "__shelf__";
+/// Built-in page ID for the dedicated Rich Clipboard History page.
+pub const ISLAND_PAGE_CLIPBOARD: &str = "__clipboard__";
 /// Built-in page ID for the Multi-Account IMAP Mail & OTP page.
 pub const ISLAND_PAGE_MAIL: &str = "__mail__";
-/// Built-in page ID for the Calendar, Repeating Todos & Health Rhythm page.
-pub const ISLAND_PAGE_DAILY: &str = "__daily__";
-/// Built-in page ID for the AI Quota & Coding Agent Hub page.
-pub const ISLAND_PAGE_AI: &str = "__ai__";
+/// Built-in page ID for the dedicated AI Quota Monitor page.
+pub const ISLAND_PAGE_AI_QUOTA: &str = "__ai_quota__";
+/// Built-in page ID for the dedicated Local AI Coding Agents Board page.
+pub const ISLAND_PAGE_AI_AGENTS: &str = "__ai_agents__";
 /// Built-in page ID for the System Performance, Top Processes & Dev Ports page.
 pub const ISLAND_PAGE_PERFORMANCE: &str = "__performance__";
-/// Built-in page ID for the Bluetooth & Network page.
+/// Built-in page ID for the dedicated Wireless Peripherals page.
 pub const ISLAND_PAGE_DEVICES: &str = "__devices__";
-/// Built-in page ID for the IM Messages & Privacy Guard page.
-pub const ISLAND_PAGE_MESSAGES: &str = "__messages__";
-/// Built-in page ID for the Live Network Speed carousel page.
+/// Built-in page ID for the dedicated Live Network & Proxy page.
 pub const ISLAND_PAGE_NETWORK: &str = "__network__";
+/// Built-in page ID for the dedicated IM Unread Messages page.
+pub const ISLAND_PAGE_MESSAGES: &str = "__messages__";
+/// Built-in page ID for the dedicated Hardware Privacy Guard page.
+pub const ISLAND_PAGE_PRIVACY: &str = "__privacy__";
+/// Legacy combined page ID kept for v2 -> v3 migration compatibility.
+pub const ISLAND_PAGE_SHELF_CLIP: &str = "__shelf_clip__";
+/// Legacy combined page ID kept for v2 -> v3 migration compatibility.
+pub const ISLAND_PAGE_DAILY: &str = "__daily__";
+/// Legacy combined page ID kept for v2 -> v3 migration compatibility.
+pub const ISLAND_PAGE_AI: &str = "__ai__";
 /// Cooldown (seconds) between discrete wheel page flips to prevent trackpad multi-skip.
 pub const ISLAND_WHEEL_FLIP_COOLDOWN_SECS: f64 = 0.18;
 /// Daozai-aligned debounce (seconds) before collapsing an unpinned expanded card when the cursor
@@ -125,11 +141,9 @@ impl IslandStyleMode {
     #[inline]
     pub const fn from_pref(raw: u32) -> Self {
         match raw {
-            1 => Self::Classic,
+            0 => Self::LiquidGlass,
             2 => Self::Frosted,
-            3 => Self::CreamWarm,
-            4 => Self::FloatingCloud,
-            _ => Self::LiquidGlass,
+            _ => Self::Classic,
         }
     }
 
@@ -208,7 +222,6 @@ impl IslandDockMode {
     #[inline]
     pub const fn from_pref(raw: u32) -> Self {
         match raw {
-            1 => Self::TopFloating,
             2 => Self::LeftVertical,
             3 => Self::RightVertical,
             4 => Self::BottomEdge,
@@ -284,18 +297,51 @@ pub enum IslandHudKind {
 }
 
 /// Live media session & synced `.lrc` lyric state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct IslandMediaActivity {
     pub playing: bool,
     pub title: String,
     pub artist: String,
     pub album: String,
     pub lyric_line: String,
+    pub lyric_prev_line: String,
+    pub lyric_next_line: String,
+    pub lyric_loading: bool,
+    pub lyric_error: Option<String>,
+    pub lyric_has_synced: bool,
     pub progress_01: f32,
     pub elapsed_secs: u32,
     pub duration_secs: u32,
     pub thumbnail: Option<rune::Pixels>,
     pub audio_levels: [f32; 4],
+    pub volume_01: f32,
+    pub muted: bool,
+    pub source_label: String,
+}
+
+impl Default for IslandMediaActivity {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            lyric_line: String::new(),
+            lyric_prev_line: String::new(),
+            lyric_next_line: String::new(),
+            lyric_loading: false,
+            lyric_error: None,
+            lyric_has_synced: false,
+            progress_01: 0.0,
+            elapsed_secs: 0,
+            duration_secs: 0,
+            thumbnail: None,
+            audio_levels: [0.0; 4],
+            volume_01: 0.7,
+            muted: false,
+            source_label: String::new(),
+        }
+    }
 }
 
 /// Live network throughput telemetry in KiB/s.
@@ -455,14 +501,18 @@ pub struct NanoIslandConfig {
     pub show_media_lyrics: bool,
     pub show_network_speed: bool,
     pub show_system_hud: bool,
+    pub media_source_mode: u32,
+    pub media_lyric_font_size: u32,
+    pub media_lyric_offset_ms: i32,
+    pub media_online_lyrics: bool,
 }
 
 impl Default for NanoIslandConfig {
     fn default() -> Self {
         Self {
-            shape_style: IslandShapeStyle::Capsule,
-            style_mode: IslandStyleMode::LiquidGlass,
-            color_scheme: IslandColorScheme::System,
+            shape_style: IslandShapeStyle::EdgeNotch,
+            style_mode: IslandStyleMode::Classic,
+            color_scheme: IslandColorScheme::Dark,
             dock_mode: IslandDockMode::TopMenubarFusion,
             horizontal_align: IslandAlign::Center,
             scale_percent: 100,
@@ -476,21 +526,35 @@ impl Default for NanoIslandConfig {
             show_media_lyrics: true,
             show_network_speed: true,
             show_system_hud: true,
+            media_source_mode: 0,
+            media_lyric_font_size: 12,
+            media_lyric_offset_ms: 0,
+            media_online_lyrics: true,
         }
     }
 }
 
-/// NanoIsland v2 modular page switches, resident bar ordering, and privacy/OLED toggles.
-/// Kept separate from [`NanoIslandConfig`] so existing callers stay 100% source-compatible.
+/// NanoIsland v2/v3 modular page switches, resident bar ordering, and privacy/OLED toggles.
+/// Kept separate from [`NanoIslandConfig`] so existing callers stay source-compatible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NanoIslandV2Config {
-    pub enable_shelf_clip: bool,
+    pub enable_calendar: bool,
+    pub enable_todos: bool,
+    pub enable_health: bool,
+    pub enable_shelf: bool,
+    pub enable_clipboard: bool,
     pub enable_mail: bool,
-    pub enable_daily: bool,
-    pub enable_ai: bool,
+    pub enable_ai_quota: bool,
+    pub enable_ai_agents: bool,
     pub enable_performance: bool,
     pub enable_devices: bool,
+    pub enable_network: bool,
     pub enable_messages: bool,
+    pub enable_privacy: bool,
+    /// Legacy combined switches retained for migration compatibility.
+    pub enable_shelf_clip: bool,
+    pub enable_daily: bool,
+    pub enable_ai: bool,
     pub oled_pixel_shift: bool,
     pub exclude_from_capture: bool,
     pub show_resident_clock: bool,
@@ -512,13 +576,22 @@ pub struct NanoIslandV2Config {
 impl Default for NanoIslandV2Config {
     fn default() -> Self {
         Self {
-            enable_shelf_clip: false,
+            enable_calendar: false,
+            enable_todos: false,
+            enable_health: false,
+            enable_shelf: false,
+            enable_clipboard: false,
             enable_mail: false,
-            enable_daily: false,
-            enable_ai: false,
+            enable_ai_quota: false,
+            enable_ai_agents: false,
             enable_performance: false,
             enable_devices: false,
+            enable_network: false,
             enable_messages: false,
+            enable_privacy: false,
+            enable_shelf_clip: false,
+            enable_daily: false,
+            enable_ai: false,
             oled_pixel_shift: false,
             exclude_from_capture: false,
             show_resident_clock: true,
@@ -543,16 +616,25 @@ impl Default for NanoIslandV2Config {
 }
 
 impl NanoIslandV2Config {
-    /// Returns a preset with all 7 modular v2 pages enabled (used by runtime defaults & studio).
+    /// Returns a preset with all 14 modular v3 pages enabled (used by runtime defaults & studio).
     pub fn all_enabled() -> Self {
         Self {
-            enable_shelf_clip: true,
+            enable_calendar: true,
+            enable_todos: true,
+            enable_health: true,
+            enable_shelf: true,
+            enable_clipboard: true,
             enable_mail: true,
-            enable_daily: true,
-            enable_ai: true,
+            enable_ai_quota: true,
+            enable_ai_agents: true,
             enable_performance: true,
             enable_devices: true,
+            enable_network: true,
             enable_messages: true,
+            enable_privacy: true,
+            enable_shelf_clip: true,
+            enable_daily: true,
+            enable_ai: true,
             ..Self::default()
         }
     }

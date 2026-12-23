@@ -492,6 +492,26 @@ const SETTINGS_SCENES: &[SettingsScene] = &[
         s.data.dark = true;
         s.data.reduce_transparency = true;
     }),
+    ("settings-island-appearance-light", |s: &mut SettingsState| {
+        s.page = settings_window::PAGE_ISLAND_APPEARANCE;
+        s.data.dark = false;
+        s.data.reduce_transparency = false;
+    }),
+    ("settings-island-appearance-dark", |s: &mut SettingsState| {
+        s.page = settings_window::PAGE_ISLAND_APPEARANCE;
+        s.data.dark = true;
+        s.data.reduce_transparency = false;
+    }),
+    ("settings-island-appearance-rt", |s: &mut SettingsState| {
+        s.page = settings_window::PAGE_ISLAND_APPEARANCE;
+        s.data.dark = true;
+        s.data.reduce_transparency = true;
+    }),
+    ("settings-island-advanced-dark", |s: &mut SettingsState| {
+        s.page = settings_window::PAGE_ISLAND_ADVANCED;
+        s.data.dark = true;
+        s.data.reduce_transparency = false;
+    }),
 ];
 
 pub fn window_spec(

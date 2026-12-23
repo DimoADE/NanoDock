@@ -1,6 +1,6 @@
 //! Event-driven [`crate::os_services::OsServicesHub`] bridge and per-subsystem dispatchers.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +18,8 @@ use super::super::bootstrap::{
     push_notification_center_update_if_open,
 };
 
+type SeenImNotifsMap = HashMap<u32, (i64, String, String)>;
+
 /// Starts the event-driven [`OsServicesHub`] (0 Hz idle polling for Audio, Output Devices, Power,
 /// Network + Wi-Fi ACM, Bluetooth/Wi-Fi Radios, GSMTC Media, Night Light, Energy Saver, Hotspot,
 /// Personalize, and UWP discovery).
@@ -34,7 +36,7 @@ pub(crate) fn start_os_services_hub(
         let prefs = &store.settings().preferences;
         prefs.media || (prefs.island.enabled && prefs.island.show_media_lyrics)
     };
-    let seen_im_notif_ids: Arc<Mutex<Option<HashSet<u32>>>> = Arc::new(Mutex::new(None));
+    let seen_im_notif_ids: Arc<Mutex<Option<SeenImNotifsMap>>> = Arc::new(Mutex::new(None));
     let hub = Arc::new(OsServicesHub::start_with_media(
         Arc::new(move |event| dispatch_os_service_event(event, &rt, &hud, &pop, &seen_im_notif_ids)),
         enabled,
@@ -91,7 +93,7 @@ fn dispatch_os_service_event(
     rt: &Arc<ShellRuntime>,
     hud: &Arc<Mutex<VolumeHudController>>,
     pop: &Arc<Mutex<PopoverController>>,
-    seen_im_notif_ids: &Arc<Mutex<Option<HashSet<u32>>>>,
+    seen_im_notif_ids: &Arc<Mutex<Option<SeenImNotifsMap>>>,
 ) {
     match event {
         OsServiceEvent::AudioChanged(evt) => handle_audio_changed(evt, rt, hud, pop),
@@ -217,6 +219,7 @@ fn handle_audio_changed(
     if changed || prev_audio.0.is_none() {
         let vol = evt.volume_percent;
         let muted = evt.muted;
+        rt.push_island_media_volume(f32::from(vol.min(100)) / 100.0, muted);
         rt.broadcast_to_all_menubars_if(move |state| {
             let _stage = enter_ui_stage(UiStage::StatusApply);
             if state.volume_percent != vol || state.is_muted != muted {
@@ -360,13 +363,7 @@ fn handle_media_changed(
         return;
     }
     if island_media_enabled {
-        if let Some(act) =
-            crate::island_window::data_bridge::media_snapshot_to_island_activity(&media, "")
-        {
-            rt.push_island_media(act);
-        } else {
-            rt.clear_island_media();
-        }
+        rt.push_island_media_snapshot(media.clone());
     }
     {
         let mut guard = rt
@@ -397,7 +394,7 @@ fn handle_notifications_changed(
     mut notifs: SystemNotificationsSnapshot,
     rt: &Arc<ShellRuntime>,
     pop: &Arc<Mutex<PopoverController>>,
-    seen_im_notif_ids: &Arc<Mutex<Option<HashSet<u32>>>>,
+    seen_im_notif_ids: &Arc<Mutex<Option<SeenImNotifsMap>>>,
 ) {
     let island_im_enabled = {
         let store = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
@@ -418,14 +415,36 @@ fn handle_notifications_changed(
     }
     let (newly_arrived_indices, is_initial_seed): (Vec<usize>, bool) = {
         let mut seen_guard = seen_im_notif_ids.lock().unwrap_or_else(|e| e.into_inner());
-        let current_ids: HashSet<u32> = badge_items.iter().map(|item| item.id).collect();
-        let (indices, initial) = if let Some(prev_ids) = seen_guard.as_ref() {
+        let current_sigs: HashMap<u32, (i64, String, String)> = badge_items
+            .iter()
+            .map(|item| {
+                (
+                    item.id,
+                    (
+                        item.creation_filetime,
+                        item.title.clone(),
+                        item.body.clone(),
+                    ),
+                )
+            })
+            .collect();
+        let (indices, initial) = if let Some(prev_sigs) = seen_guard.as_ref() {
             if island_im_enabled {
                 (
                     badge_items
                         .iter()
                         .enumerate()
-                        .filter_map(|(idx, item)| (!prev_ids.contains(&item.id)).then_some(idx))
+                        .filter_map(|(idx, item)| {
+                            let is_new_or_updated = match prev_sigs.get(&item.id) {
+                                None => true,
+                                Some((prev_ft, prev_t, prev_b)) => {
+                                    *prev_ft != item.creation_filetime
+                                        || prev_t != &item.title
+                                        || prev_b != &item.body
+                                }
+                            };
+                            is_new_or_updated.then_some(idx)
+                        })
                         .collect(),
                     false,
                 )
@@ -438,7 +457,7 @@ fn handle_notifications_changed(
         } else {
             (Vec::new(), true)
         };
-        *seen_guard = Some(current_ids);
+        *seen_guard = Some(current_sigs);
         (indices, initial)
     };
     for idx in newly_arrived_indices {

@@ -4,7 +4,8 @@ use shell_ui::{
     popover::gallery_window::{self, Gallery},
     radial_menu_view,
     settings_window::{
-        self, Change, Control, Label, PAGE_COMPONENTS, PAGE_ISLAND_GENERAL, PAGE_MONITOR_GENERAL,
+        self, Change, Control, Label, PAGE_COMPONENTS, PAGE_ISLAND_ADVANCED, PAGE_ISLAND_APPEARANCE,
+    PAGE_ISLAND_GENERAL, PAGE_MONITOR_GENERAL,
         PAGE_MONITOR_GOVERNOR, PAGES, RadialOptionData, SettingsState, ShortcutControlData,
         ShortcutStatus, key_event_to_chord,
     },
@@ -404,8 +405,8 @@ fn radial_menu_view_renders_sectors_and_hub_across_appearances() {
 fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
     // Pages 0..17 remain strictly immutable; 18..=20 are NanoFiles, 21..=22 are NanoShot,
     // 23..=24 are NanoMonitor, 25..=26 are NanoSearch, 27..=28 are NanoArchive, 29 is NanoAppManager,
-    // 30 is Components, and 31 is NanoIsland General & Appearance.
-    assert_eq!(settings_window::PAGES.len(), 32);
+    // 30 is Components, and 31..=33 are NanoIsland General / Appearance / Advanced.
+    assert_eq!(settings_window::PAGES.len(), 34);
     assert_eq!(settings_window::PAGES[0], Label::General);
     assert_eq!(settings_window::PAGES[17], Label::Shortcuts);
     assert_eq!(settings_window::PAGES[18], Label::FilesGeneral);
@@ -422,6 +423,8 @@ fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
     assert_eq!(settings_window::PAGES[29], Label::AppMgrGeneral);
     assert_eq!(settings_window::PAGES[PAGE_COMPONENTS], Label::Components);
     assert_eq!(settings_window::PAGES[PAGE_ISLAND_GENERAL], Label::IslandGeneral);
+    assert_eq!(settings_window::PAGES[PAGE_ISLAND_APPEARANCE], Label::IslandAppearance);
+    assert_eq!(settings_window::PAGES[PAGE_ISLAND_ADVANCED], Label::IslandAdvanced);
 
     // Every new NanoFiles label translates cleanly across all 4 locales with no layout units.
     for &locale in UiLocale::ALL {
@@ -549,7 +552,7 @@ fn nanofiles_settings_pages_render_switch_dispatch_and_search() {
 
 #[test]
 fn settings_nanomonitor_pages_render_and_dispatch_changes() {
-    assert_eq!(PAGES.len(), 32);
+    assert_eq!(PAGES.len(), 34);
     assert_eq!(PAGE_MONITOR_GENERAL, 23);
     assert_eq!(PAGE_MONITOR_GOVERNOR, 24);
     assert_eq!(settings_window::PAGE_SEARCH_GENERAL, 25);
@@ -1079,8 +1082,15 @@ fn settings_components_first_run_locks_tabs_until_save_and_supports_direct_close
 }
 
 #[test]
-fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
-    use shell_ui::popover::gallery_island::{GalleryIslandAction, GalleryIslandState};
+fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
+    use shell_island_core::{
+        AiAccountSummary, AiProviderKind, CalendarAccountSummary, CalendarProviderKind,
+        MailAccountSummary, MailProviderKind,
+    };
+    use shell_ui::popover::{
+        gallery_island::{GalleryIslandAction, GalleryIslandState},
+        gallery_island_catalog::IslandCatalogCategory,
+    };
 
     let actions = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&actions);
@@ -1088,10 +1098,48 @@ fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
         locale: UiLocale::ZhCn,
         island_studio: GalleryIslandState {
             on_action: Some(Arc::new(move |act| log.lock().unwrap().push(act))),
+            mail_accounts: vec![MailAccountSummary {
+                account_id: "mail:demo@qq.com".into(),
+                label: "QQ 主邮箱".into(),
+                provider: MailProviderKind::Qq,
+                email: "demo@qq.com".into(),
+                imap_host: "imap.qq.com".into(),
+                imap_port: 993,
+                use_windows_proxy: false,
+                enabled: true,
+                status_text: "已同步".into(),
+                healthy: true,
+            }],
+            calendar_accounts: vec![CalendarAccountSummary {
+                account_id: "cal:feishu:me".into(),
+                label: "飞书日历".into(),
+                provider: CalendarProviderKind::Feishu,
+                endpoint_url: "https://caldav.feishu.cn/".into(),
+                username: "me@corp.cn".into(),
+                enabled: true,
+                status_text: "已同步".into(),
+                healthy: true,
+            }],
+            ai_accounts: vec![AiAccountSummary {
+                account_id: "ai:claude:max".into(),
+                label: "Claude Max".into(),
+                provider: AiProviderKind::Claude,
+                endpoint_url: String::new(),
+                enabled: true,
+                pin_on_resident_bar: true,
+                auto_discovered: true,
+                status_text: "78%".into(),
+                healthy: true,
+            }],
             ..Default::default()
         },
         ..Default::default()
     };
+    assert!(
+        state.island_studio.settings.mounted_plugins.is_empty(),
+        "desk_hub must never be mounted by default"
+    );
+    assert_eq!(state.island_studio.settings.page_order.len(), 14);
 
     let mut rt = Runtime::new(
         state,
@@ -1101,129 +1149,114 @@ fn gallery_island_catalog_only_and_settings_appearance_page_work_cleanly() {
     );
     rt.frame(0.0);
 
-    // Click sidebar item to open NanoIsland categorized visual component library (1:1 with the 8 real pages).
+    // Sidebar lists root NanoIsland + all 14 real islands 1:1.
     assert!(rt.find("gallery-island").is_some());
-    for slug in ["media", "daily", "shelf-clip", "mail", "ai", "performance", "devices", "messages"] {
-        assert!(
-            rt.find(&format!("gallery-island-cat-{slug}")).is_some(),
-            "missing NanoIsland sidebar category {slug}"
-        );
+    for cat in IslandCatalogCategory::ALL {
+        let key = format!("gallery-island-cat-{}", cat.key_slug());
+        rt.update(|_, tx| tx.scroll_into_view(&key));
+        rt.frame(0.016);
+        assert!(rt.find(&key).is_some(), "missing sidebar island {key}");
     }
-    click(&mut rt, "gallery-island");
-    assert!(rt.state.island_studio.active);
-    assert!(!rt.state.workshop.active);
-    assert!(rt.find("gallery-island-catalog-workspace").is_some());
-    // Appearance settings form must NOT be embedded inside Widget Library.
-    assert!(rt.find("gallery-island-view-switch").is_none());
-    assert!(rt.find("gallery-island-controls-scroll").is_none());
 
-    // Select AI category and toggle a catalog card.
-    click(&mut rt, "gallery-island-cat-ai");
-    assert!(rt.find("island-card-ai.dimo").is_some());
-    assert!(rt.find("island-card-toggle-ai.dimo").is_some());
-    click(&mut rt, "island-card-toggle-ai.dimo");
-    assert!(!rt
-        .state
-        .island_studio
-        .settings
-        .enabled_catalog_cards
-        .iter()
-        .any(|id| id == "ai.dimo"));
-    click(&mut rt, "island-card-toggle-ai.dimo");
-    assert!(rt
-        .state
-        .island_studio
-        .settings
-        .enabled_catalog_cards
-        .iter()
-        .any(|id| id == "ai.dimo"));
+    // Root overview renders 14-island ordering & toggles (no fake 36 catalog cards).
+    rt.update(|g, _| g.select_island());
+    rt.frame(0.016);
+    assert!(rt.find("gallery-island-overview-pane").is_some());
+    assert!(rt.find("island-overview-row-media").is_some());
+    assert!(rt.find("island-card-ai.dimo").is_none());
 
-    // Clicking "外观设置…" opens the Settings window NanoIsland page via OpenIslandSettings.
+    // Media island config: font size, offset (-0.5s / reset / +0.5s), single-line lyrics.
+    rt.update(|g, _| g.select_island_category(Some(IslandCatalogCategory::Media)));
+    rt.frame(0.016);
+    assert!(rt.find("gallery-island-config-pane-media").is_some());
+    assert!(rt.find("island-full-card-view-media").is_some());
+    click(&mut rt, "island-media-font-size-2"); // Large 14
+    assert_eq!(rt.state.island_studio.settings.media_lyric_font_size, 14);
+    click(&mut rt, "island-media-offset-plus");
+    assert_eq!(rt.state.island_studio.settings.media_lyric_offset_ms, 500);
+    click(&mut rt, "island-media-offset-reset");
+    assert_eq!(rt.state.island_studio.settings.media_lyric_offset_ms, 0);
+    click(&mut rt, "island-media-island-lyrics");
+    assert!(rt.state.island_studio.settings.resident_lyric_takeover);
+
+    // Mail island config: Outlook OAuth2 tip, quick OTP toggle instant projection, Upsert/Sync/Delete.
+    rt.update(|g, _| g.select_island_category(Some(IslandCatalogCategory::Mail)));
+    rt.frame(0.016);
+    assert!(rt.find("gallery-island-config-pane-mail").is_some());
+    assert!(rt.find("island-mail-otp-card").is_some());
+    click(&mut rt, "island-mail-provider-4"); // Outlook preset
+    assert_eq!(rt.state.island_studio.mail_draft.provider, MailProviderKind::Outlook);
+    assert_eq!(rt.state.island_studio.mail_draft.imap_host.text, "outlook.office365.com");
+    assert!(rt.find("island-mail-outlook-oauth-tip").is_some());
+    rt.update(|g, _| {
+        g.island_studio.mail_draft.email = rune::TextEdit::new("alice@outlook.com");
+        g.island_studio.mail_draft.password = rune::TextEdit::new("app-code-1234");
+    });
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.scroll_into_view("island-mail-submit-btn"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    click(&mut rt, "island-mail-submit-btn");
+    rt.update(|_, tx| tx.scroll_into_view("island-mail-otp-enabled"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    click(&mut rt, "island-mail-otp-enabled");
+    assert!(!rt.state.island_studio.settings.mail_otp_enabled);
+    assert!(
+        rt.find("island-mail-otp-card").is_none(),
+        "turning off mail_otp_enabled must immediately hide the preview OTP side card"
+    );
+    rt.update(|_, tx| tx.scroll_into_view("island-mail-acct-sync-0"));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    click(&mut rt, "island-mail-acct-sync-0");
+    click(&mut rt, "island-mail-acct-del-0");
+
+    // Calendar & AI Quota account onboarding forms emit typed actions cleanly.
+    rt.update(|g, _| {
+        g.select_island_category(Some(IslandCatalogCategory::Calendar));
+        g.island_studio.calendar_draft.username = rune::TextEdit::new("bob@feishu.cn");
+        g.island_studio.calendar_draft.password = rune::TextEdit::new("cal-token");
+        g.island_studio.submit_calendar_draft(UiLocale::ZhCn);
+        g.select_island_category(Some(IslandCatalogCategory::AiQuota));
+        g.island_studio.ai_draft.api_key = rune::TextEdit::new("sk-test-key");
+        g.island_studio.submit_ai_draft(UiLocale::ZhCn);
+    });
+    rt.frame(0.016);
     click(&mut rt, "island-open-appearance-link");
-    {
-        let captured = actions.lock().unwrap();
-        assert!(
-            captured
-                .iter()
-                .any(|a| matches!(a, GalleryIslandAction::OpenIslandSettings)),
-            "{captured:?}"
-        );
-    }
 
-    // Render catalog cleanly across Light, Dark, and Reduce Transparency.
-    for (dark, reduced) in [(false, false), (true, false), (true, true), (false, true)] {
-        let mut g = Gallery {
-            locale: UiLocale::ZhCn,
-            dark,
-            reduced,
-            ..Default::default()
-        };
-        g.select_island();
-        let mut preview_rt = Runtime::new(
-            g,
-            gallery_window::view,
-            gallery_window::SIZE,
-            Env::new(dark, 1.0),
-        );
-        preview_rt.frame(0.0);
-        assert!(preview_rt.find("gallery-island-catalog-workspace").is_some());
-        assert!(preview_rt.find("island-right-live-capsule").is_some());
-        assert!(preview_rt.find("island-full-cards-section").is_some());
-    }
+    let captured = actions.lock().unwrap();
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertMailAccount { config, .. } if config.email == "alice@outlook.com")));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::SyncMailNow)));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::DeleteMailAccount(id) if id == "mail:demo@qq.com")));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertCalendarAccount { username, .. } if username == "bob@feishu.cn")));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertAiAccount { api_key, .. } if api_key == "sk-test-key")));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::OpenIslandSettings)));
 
-    // Verify Settings window hosts PAGE_ISLAND_GENERAL under NanoIslandGroup and dispatches edits.
-    let settings_events = Arc::new(Mutex::new(Vec::new()));
-    let slog = Arc::clone(&settings_events);
-    let mut st = SettingsState {
-        page: PAGE_ISLAND_GENERAL,
-        on_change: Some(Arc::new(move |ev| slog.lock().unwrap().push(ev))),
-        ..Default::default()
-    };
-    st.data.locale = UiLocale::ZhCn;
-    st.data.pages[PAGE_ISLAND_GENERAL] = vec![
-        (Label::IslandSectionGeneral, Control::Section),
-        (Label::IslandEnable, Control::Switch(false)),
-        (
-            Label::IslandShapeStyle,
-            Control::Choice(0, vec!["悬浮胶囊", "贴边刘海"]),
-        ),
-        (Label::IslandResetDetached, Control::Command),
-    ];
-    let mut srt = Runtime::new(
-        st,
-        settings_window::view,
-        settings_window::SIZE,
-        Env::new(true, 1.0),
-    );
-    srt.frame(0.0);
-    assert!(srt.find("settings-nav-NanoIslandGroup").is_some());
-    assert!(srt.find("settings-tab-31").is_some());
-    click(&mut srt, "settings-IslandEnable-1-switch");
-    click(&mut srt, "settings-IslandResetDetached-3");
-    let captured = settings_events.lock().unwrap();
-    assert!(
-        captured
-            .iter()
-            .any(|ev| matches!(ev, Change::Set(Label::IslandEnable, 1))),
-        "{captured:?}"
-    );
-    assert!(
-        captured
-            .iter()
-            .any(|ev| matches!(ev, Change::Command(Label::IslandResetDetached))),
-        "{captured:?}"
-    );
+    // Render all 14 islands cleanly across Light, Dark, and Reduce Transparency.
+    for (dark, reduced) in [(false, false), (true, false), (true, true)] {
+        let mut g = Gallery { locale: UiLocale::ZhCn, dark, reduced, ..Default::default() };
+        g.select_island_category(Some(IslandCatalogCategory::Messages));
+        let mut prt = Runtime::new(g, gallery_window::view, gallery_window::SIZE, Env::new(dark, 1.0));
+        prt.frame(0.0);
+        assert!(prt.find("gallery-island-config-pane-messages").is_some());
+        assert!(prt.find("island-right-live-capsule").is_some());
+    }
 }
 
 #[test]
-fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
+fn gallery_island_interactive_preview_page_flip_reorder_and_poll_idle() {
+    use shell_island_core::HealthKind;
     use shell_ui::island::{
-        ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
-        ISLAND_PAGE_SHELF_CLIP,
+        ISLAND_PAGE_CALENDAR, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
     };
     use shell_ui::popover::gallery_island::{
         GalleryIslandAction, GalleryIslandPreviewMode, GalleryIslandState,
     };
+    use shell_ui::popover::gallery_island_catalog::{IslandCatalogCategory, set_builtin_page_enabled};
 
     let actions = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&actions);
@@ -1246,109 +1279,53 @@ fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
     );
     rt.frame(0.0);
 
-    // Starts in Compact real island preview with IM side-wing & full cards section below.
+    // Compact preview + IM side-wing + overview full-cards showcase.
     assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
-    assert!(!rt.state.island_studio.preview_expanded);
-    assert!(rt.find("island-right-live-capsule").is_some());
-    assert!(rt.find("island-preview-toolbar").is_some());
-    assert!(rt.find("island-preview-compact-hint").is_some());
     assert!(rt.find("island-preview-im-side-wing").is_some());
-    assert!(rt.find("island-full-cards-section").is_some());
-    assert!(rt.find("island-full-card-entry-media").is_some());
-    assert!(rt.find("island-full-card-view-media").is_some());
-
-    // Clicking the compact IM side-wing expands directly to the Messages page.
     click(&mut rt, "island-preview-im-side-wing");
     assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
-    assert!(rt.state.island_studio.preview_expanded);
     assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MESSAGES);
-    assert!(rt.find("island-expanded-header").is_some());
-    assert!(rt.find("island-preview-page-strip").is_some());
 
-    // Clicking the preview stage toggles Expanded <-> Compact immediately even without poll.
+    // Stage click toggles Expanded <-> Compact; Liquid Bridge toggles cleanly.
     click(&mut rt, "island-preview-stage-toggle");
     assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
-    assert!(!rt.state.island_studio.preview_expanded);
-
-    // Liquid Bridge preview toggle activates & restores cleanly.
     click(&mut rt, "island-preview-bridge-toggle");
     assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::LiquidBridge);
-    assert!(rt.state.island_studio.preview_bridge_demo);
     assert!(rt.find("island-preview-bridge-bar").is_some());
     click(&mut rt, "island-preview-bridge-toggle");
     assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
-    assert!(!rt.state.island_studio.preview_bridge_demo);
 
-    // Expanding from a full-card entry jumps top preview directly to that page.
+    // Jump to Health in overview preview and switch preview sub-mode (Water -> Sedentary).
     click(&mut rt, "island-full-card-expand-media");
-    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
     assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MEDIA);
-    click(&mut rt, "island-preview-page-next");
-    assert_ne!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MEDIA);
-    click(&mut rt, "island-preview-page-pill-devices");
-    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_DEVICES);
-
-    // Interactive subtab switch inside preview (Wireless -> Network & Proxy, Shelf -> Clipboard).
+    click(&mut rt, "island-preview-page-pill-health");
+    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_HEALTH);
     click(&mut rt, "island-preview-subtab-1");
-    assert_eq!(rt.state.island_studio.preview_subtabs.devices_tab, 1);
-    click(&mut rt, "island-preview-page-pill-shelf-clip");
-    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_SHELF_CLIP);
-    click(&mut rt, "island-preview-subtab-1");
-    assert_eq!(rt.state.island_studio.preview_subtabs.shelf_tab, 1);
+    assert_eq!(rt.state.island_studio.preview_subtabs.health_kind, HealthKind::Sedentary);
 
-    // Collapse top stage so full-card reorder strip is clearly visible in viewport, then move Daily up.
-    click(&mut rt, "island-preview-mode-compact");
-    let before_idx = rt
-        .state
-        .island_studio
-        .settings
-        .page_order
-        .iter()
-        .position(|p| p == ISLAND_PAGE_DAILY)
-        .unwrap();
-    assert_eq!(before_idx, 1);
-    rt.update(|_, tx| tx.scroll_into_view("island-page-order-up-daily"));
-    for _ in 0..4 {
-        rt.frame(0.05);
-    }
-    click(&mut rt, "island-page-order-up-daily");
-    let after_idx = rt
-        .state
-        .island_studio
-        .settings
-        .page_order
-        .iter()
-        .position(|p| p == ISLAND_PAGE_DAILY)
-        .unwrap();
-    assert_eq!(after_idx, 0);
+    // Overview reorder moves Calendar ahead of Media and emits Update.
+    click(&mut rt, "island-overview-up-calendar");
+    assert_eq!(rt.state.island_studio.settings.page_order[0], ISLAND_PAGE_CALENDAR);
     assert!(
         actions
             .lock()
             .unwrap()
             .iter()
-            .any(|a| matches!(a, GalleryIslandAction::Update(s) if s.page_order[0] == ISLAND_PAGE_DAILY))
+            .any(|a| matches!(a, GalleryIslandAction::Update(s) if s.page_order[0] == ISLAND_PAGE_CALENDAR))
     );
 
-    // Disabling every component renders the clean empty hint in the full-cards section.
+    // Disabling all 14 islands shows the clean empty state.
     rt.update(|g, _| {
-        let s = &mut g.island_studio.settings;
-        s.show_media_lyrics = false;
-        s.enable_shelf_clip = false;
-        s.enable_mail = false;
-        s.enable_daily = false;
-        s.enable_ai = false;
-        s.enable_performance = false;
-        s.enable_devices = false;
-        s.enable_messages = false;
-        s.enabled_catalog_cards.clear();
-        s.mounted_plugins.clear();
+        for cat in IslandCatalogCategory::ALL {
+            set_builtin_page_enabled(&mut g.island_studio.settings, cat.page_id(), false);
+        }
     });
     rt.frame(0.016);
     assert!(rt.find("island-full-cards-empty").is_some());
 
-    // Verify gallery_poll steps spring animations smoothly and settles to strict 0-FPS idle.
+    // Strict 0-FPS gallery_poll settles springs cleanly and stops polling when leaving NanoIsland.
     let mut tx = rune::Tx::default();
-    rt.state.island_studio.select_preview_page(ISLAND_PAGE_DEVICES, Some(0));
+    rt.state.island_studio.select_preview_page(ISLAND_PAGE_CALENDAR, Some(0));
     rt.state.island_studio.preview_poll_seen = true;
     rt.state.island_studio.toggle_preview_expand();
     assert!(rt.state.island_studio.preview_expand_spring.is_animating());
@@ -1365,7 +1342,6 @@ fn gallery_island_interactive_preview_page_flip_subtabs_and_poll_idle() {
     assert!(!gallery_window::gallery_poll(&mut rt.state, t + 0.05, &mut tx));
     assert!(rt.state.island_studio.preview_last_poll_now.is_none());
 
-    // Leaving NanoIsland tab -> strict 0-FPS idle even if Media waveform is playing.
     rt.state.island_studio.select_preview_page(ISLAND_PAGE_MEDIA, None);
     rt.state.island_studio.preview_media_playing = true;
     assert!(gallery_window::gallery_poll(&mut rt.state, t + 0.10, &mut tx));

@@ -1,16 +1,18 @@
-//! RFC 5545 `.ics` (iCalendar) parser, basic `DAILY`/`WEEKLY` `RRULE` expander,
-//! conference URL extractor (Tencent Meeting / Feishu / Zoom / DingTalk),
-//! multi-day calendar projection, and cross-source deduplication & merge.
+//! RFC 5545 `.ics` (iCalendar) parser with `RRULE` expansion, `RECURRENCE-ID` overrides,
+//! prioritized meeting URL extraction, multi-day projection, and cross-source deduplication.
+
+use std::collections::{HashMap, HashSet};
 
 use shell_island_core::{CalendarEvent, CalendarProviderKind};
-use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
+use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
 
+pub use crate::meeting_link::{extract_meeting_url, is_supported_meeting_url};
 pub use crate::projection::{
     build_dedup_key, days_with_events_in_month, event_covers_day, events_for_day,
     merge_and_dedup_events,
 };
+use crate::rrule::{expand_rrule_starts, parse_rrule};
 
-const MAX_RRULE_OCCURRENCES: usize = 180;
 const DEFAULT_TIMED_DURATION_SECS: i64 = 3600;
 const DAY_SECS: i64 = 86_400;
 
@@ -65,36 +67,27 @@ struct RawVEvent {
     summary: String,
     location: String,
     description: String,
+    alt_desc: String,
     url: String,
+    google_conference: String,
+    teams_url: String,
+    ms_online_conf_link: String,
+    ms_online_ext_link: String,
     conference: String,
     dtstart: Option<(i64, bool)>,
+    dtstart_tz_offset_secs: Option<i32>,
     dtend: Option<(i64, bool)>,
     duration_secs: Option<i64>,
     rrule: Option<String>,
+    recurrence_id: Option<i64>,
     exdates: Vec<i64>,
     cancelled: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RRuleFreq {
-    Daily,
-    Weekly,
-}
-
-#[derive(Debug, Clone)]
-struct ParsedRRule {
-    freq: RRuleFreq,
-    interval: u32,
-    count: Option<usize>,
-    until_unix: Option<i64>,
-    /// Bitmask of weekdays (`bit 0 = Mon .. bit 6 = Sun`); `0` means use `DTSTART`'s weekday.
-    byday_mask: u8,
 }
 
 /// Unfolds RFC 5545 folded lines (`CRLF` or `LF` followed by a single space or horizontal tab).
 pub fn unfold_ics_lines(raw: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for raw_line in raw.lines() {
+    for raw_line in raw.trim_start_matches('\u{feff}').lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(cont) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')) {
             if let Some(prev) = lines.last_mut() {
@@ -133,10 +126,11 @@ pub fn unescape_ics_text(input: &str) -> String {
     out
 }
 
-/// Parses all `VEVENT` entries from raw RFC 5545 `.ics` text, expanding basic `RRULE` rules.
+/// Parses all `VEVENT` entries from raw RFC 5545 `.ics` text, expanding `DAILY`/`WEEKLY`/
+/// `MONTHLY`/`YEARLY` `RRULE` rules and applying `RECURRENCE-ID` overrides/cancellations.
 pub fn parse_ics_events(raw_ics: &str, opts: &IcsParseOptions) -> Vec<CalendarEvent> {
     let lines = unfold_ics_lines(raw_ics);
-    let mut events = Vec::new();
+    let mut raw_events = Vec::new();
     let mut current: Option<RawVEvent> = None;
     let mut nested_depth = 0usize;
 
@@ -152,7 +146,7 @@ pub fn parse_ics_events(raw_ics: &str, opts: &IcsParseOptions) -> Vec<CalendarEv
         }
         if trimmed.eq_ignore_ascii_case("END:VEVENT") {
             if let Some(ev) = current.take() {
-                expand_raw_event(ev, opts, &mut events);
+                raw_events.push(ev);
             }
             nested_depth = 0;
             continue;
@@ -174,11 +168,29 @@ pub fn parse_ics_events(raw_ics: &str, opts: &IcsParseOptions) -> Vec<CalendarEv
             nested_depth = nested_depth.saturating_sub(1);
             continue;
         }
-        // Ignore nested components such as VALARM so their SUMMARY/DESCRIPTION do not overwrite.
         if nested_depth > 0 {
             continue;
         }
         apply_ics_property(ev, trimmed, opts.default_tz_offset_secs);
+    }
+
+    let mut overrides: HashMap<String, HashSet<i64>> = HashMap::new();
+    for ev in &raw_events {
+        if !ev.uid.is_empty()
+            && let Some(rec_ts) = ev.recurrence_id
+        {
+            overrides.entry(ev.uid.clone()).or_default().insert(rec_ts);
+        }
+    }
+
+    let mut events = Vec::new();
+    for ev in raw_events {
+        let overridden_for_uid = if ev.recurrence_id.is_none() && !ev.uid.is_empty() {
+            overrides.get(&ev.uid)
+        } else {
+            None
+        };
+        expand_raw_event(ev, opts, overridden_for_uid, &mut events);
     }
 
     merge_and_dedup_events(events)
@@ -195,12 +207,28 @@ fn apply_ics_property(ev: &mut RawVEvent, line: &str, default_tz_offset_secs: i3
         "SUMMARY" => ev.summary = unescape_ics_text(value.trim()),
         "LOCATION" => ev.location = unescape_ics_text(value.trim()),
         "DESCRIPTION" => ev.description = unescape_ics_text(value.trim()),
-        "URL" => ev.url = value.trim().to_owned(),
-        "X-GOOGLE-CONFERENCE" => ev.conference = value.trim().to_owned(),
-        "DTSTART" => ev.dtstart = parse_ics_datetime(value, params, default_tz_offset_secs),
+        "X-ALT-DESC" => ev.alt_desc = unescape_ics_text(value.trim()),
+        "URL" => ev.url = unescape_ics_text(value.trim()),
+        "X-GOOGLE-CONFERENCE" => ev.google_conference = unescape_ics_text(value.trim()),
+        "X-MICROSOFT-SKYPETEAMSMEETINGURL" => ev.teams_url = unescape_ics_text(value.trim()),
+        "X-MICROSOFT-ONLINEMEETINGCONFLINK" => {
+            ev.ms_online_conf_link = unescape_ics_text(value.trim());
+        }
+        "X-MICROSOFT-ONLINEMEETINGEXTERNALLINK" => {
+            ev.ms_online_ext_link = unescape_ics_text(value.trim());
+        }
+        "CONFERENCE" => ev.conference = unescape_ics_text(value.trim()),
+        "DTSTART" => {
+            ev.dtstart = parse_ics_datetime(value, params, default_tz_offset_secs);
+            ev.dtstart_tz_offset_secs = resolve_datetime_offset(value, params, default_tz_offset_secs);
+        }
         "DTEND" => ev.dtend = parse_ics_datetime(value, params, default_tz_offset_secs),
         "DURATION" => ev.duration_secs = parse_ics_duration(value),
         "RRULE" => ev.rrule = Some(value.trim().to_owned()),
+        "RECURRENCE-ID" => {
+            ev.recurrence_id =
+                parse_ics_datetime(value, params, default_tz_offset_secs).map(|(ts, _)| ts);
+        }
         "EXDATE" => {
             for part in value.split(',') {
                 if let Some((ts, _)) = parse_ics_datetime(part, params, default_tz_offset_secs) {
@@ -215,7 +243,43 @@ fn apply_ics_property(ev: &mut RawVEvent, line: &str, default_tz_offset_secs: i3
     }
 }
 
-fn expand_raw_event(ev: RawVEvent, opts: &IcsParseOptions, out: &mut Vec<CalendarEvent>) {
+fn resolve_datetime_offset(raw_value: &str, params: &str, default_tz_offset_secs: i32) -> Option<i32> {
+    let trimmed = raw_value.trim();
+    if trimmed.ends_with('Z') || trimmed.ends_with('z') {
+        return Some(0);
+    }
+    if let Some(tzid) = extract_tzid_param(params)
+        && let Some(off) = tzid_to_offset_secs(tzid)
+    {
+        return Some(off);
+    }
+    Some(default_tz_offset_secs)
+}
+
+fn pick_event_meeting_url(ev: &RawVEvent) -> Option<String> {
+    let ordered_fields = [
+        ev.google_conference.as_str(),
+        ev.teams_url.as_str(),
+        ev.ms_online_conf_link.as_str(),
+        ev.ms_online_ext_link.as_str(),
+        ev.conference.as_str(),
+        ev.url.as_str(),
+        ev.location.as_str(),
+        ev.description.as_str(),
+        ev.alt_desc.as_str(),
+    ];
+    ordered_fields
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .find_map(extract_meeting_url)
+}
+
+fn expand_raw_event(
+    ev: RawVEvent,
+    opts: &IcsParseOptions,
+    overridden: Option<&HashSet<i64>>,
+    out: &mut Vec<CalendarEvent>,
+) {
     if ev.cancelled {
         return;
     }
@@ -235,25 +299,36 @@ fn expand_raw_event(ev: RawVEvent, opts: &IcsParseOptions, out: &mut Vec<Calenda
     } else {
         ev.summary.trim().to_owned()
     };
-    let meeting_url = extract_meeting_url(&ev.conference)
-        .or_else(|| extract_meeting_url(&ev.url))
-        .or_else(|| extract_meeting_url(&ev.location))
-        .or_else(|| extract_meeting_url(&ev.description));
+    let meeting_url = pick_event_meeting_url(&ev);
     let uid_opt = (!ev.uid.is_empty()).then_some(ev.uid.as_str());
+    let rule_tz = ev.dtstart_tz_offset_secs.unwrap_or(opts.default_tz_offset_secs);
 
-    let starts = match ev.rrule.as_deref().and_then(|r| parse_rrule(r, opts.default_tz_offset_secs)) {
-        Some(rule) => expand_rrule_starts(
-            start_secs,
-            &rule,
-            opts.default_tz_offset_secs,
-            opts.window_start_unix_secs,
-            opts.window_end_unix_secs,
-        ),
-        None => vec![start_secs],
+    let starts = if ev.recurrence_id.is_some() {
+        vec![start_secs]
+    } else {
+        match ev
+            .rrule
+            .as_deref()
+            .and_then(|r| parse_rrule(r, opts.default_tz_offset_secs))
+        {
+            Some(rule) => expand_rrule_starts(
+                start_secs,
+                &rule,
+                rule_tz,
+                opts.window_start_unix_secs,
+                opts.window_end_unix_secs,
+            ),
+            None => vec![start_secs],
+        }
     };
 
     for (idx, occ_start) in starts.into_iter().enumerate() {
         if ev.exdates.iter().any(|ex| (*ex - occ_start).abs() < 60) {
+            continue;
+        }
+        if let Some(ov) = overridden
+            && ov.iter().any(|&ts| (ts - occ_start).abs() < 60)
+        {
             continue;
         }
         let occ_end = occ_start.saturating_add(duration_secs);
@@ -292,10 +367,7 @@ pub fn parse_ics_datetime(
     if trimmed.is_empty() {
         return None;
     }
-    let compact: String = trimmed
-        .chars()
-        .filter(|&c| c != '-' && c != ':')
-        .collect();
+    let compact: String = trimmed.chars().filter(|&c| c != '-' && c != ':').collect();
     let is_date_param = params.to_ascii_uppercase().contains("VALUE=DATE")
         && !params.to_ascii_uppercase().contains("VALUE=DATE-TIME");
 
@@ -358,6 +430,16 @@ fn extract_tzid_param(params: &str) -> Option<&str> {
 
 fn tzid_to_offset_secs(tzid: &str) -> Option<i32> {
     let lower = tzid.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("etc/gmt") {
+        let hours: i32 = rest.parse().ok()?;
+        return Some(-hours * 3600);
+    }
+    if let Some(rest) = lower.strip_prefix("utc").or_else(|| lower.strip_prefix("gmt"))
+        && !rest.is_empty()
+        && let Ok(hours) = rest.parse::<i32>()
+    {
+        return Some(hours * 3600);
+    }
     match lower.as_str() {
         "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
         "asia/shanghai"
@@ -365,9 +447,7 @@ fn tzid_to_offset_secs(tzid: &str) -> Option<i32> {
         | "asia/hong_kong"
         | "asia/taipei"
         | "asia/singapore"
-        | "china standard time"
-        | "utc+8"
-        | "gmt+8" => Some(8 * 3600),
+        | "china standard time" => Some(8 * 3600),
         "asia/tokyo" | "asia/seoul" | "tokyo standard time" => Some(9 * 3600),
         "europe/berlin" | "europe/paris" | "central european time" => Some(3600),
         "america/new_york" | "eastern standard time" => Some(-5 * 3600),
@@ -384,7 +464,9 @@ fn parse_ics_duration(raw: &str) -> Option<i64> {
     let mut in_time = false;
     for ch in rest.chars() {
         if ch.is_ascii_digit() {
-            num = num.saturating_mul(10).saturating_add(i64::from(ch as u8 - b'0'));
+            num = num
+                .saturating_mul(10)
+                .saturating_add(i64::from(ch as u8 - b'0'));
             continue;
         }
         match ch {
@@ -399,178 +481,4 @@ fn parse_ics_duration(raw: &str) -> Option<i64> {
         num = 0;
     }
     (total > 0).then_some(total)
-}
-
-fn parse_rrule(raw: &str, default_tz_offset_secs: i32) -> Option<ParsedRRule> {
-    let mut freq = None;
-    let mut interval = 1u32;
-    let mut count = None;
-    let mut until_unix = None;
-    let mut byday_mask = 0u8;
-
-    for part in raw.split(';') {
-        let Some((k, v)) = part.split_once('=') else {
-            continue;
-        };
-        match k.trim().to_ascii_uppercase().as_str() {
-            "FREQ" => {
-                freq = match v.trim().to_ascii_uppercase().as_str() {
-                    "DAILY" => Some(RRuleFreq::Daily),
-                    "WEEKLY" => Some(RRuleFreq::Weekly),
-                    _ => None,
-                };
-            }
-            "INTERVAL" => {
-                if let Ok(n) = v.trim().parse::<u32>() {
-                    interval = n.max(1);
-                }
-            }
-            "COUNT" => {
-                if let Ok(n) = v.trim().parse::<usize>() {
-                    count = Some(n.min(MAX_RRULE_OCCURRENCES));
-                }
-            }
-            "UNTIL" => {
-                if let Some((ts, all_day)) = parse_ics_datetime(v, "", default_tz_offset_secs) {
-                    until_unix = Some(if all_day { ts + DAY_SECS - 1 } else { ts });
-                }
-            }
-            "BYDAY" => {
-                for code in v.split(',') {
-                    byday_mask |= parse_ics_weekday_bit(code);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Some(ParsedRRule {
-        freq: freq?,
-        interval,
-        count,
-        until_unix,
-        byday_mask,
-    })
-}
-
-fn parse_ics_weekday_bit(code: &str) -> u8 {
-    let upper = code.trim().to_ascii_uppercase();
-    let suffix = upper
-        .get(upper.len().saturating_sub(2)..)
-        .unwrap_or(upper.as_str());
-    match suffix {
-        "MO" => 1 << 0,
-        "TU" => 1 << 1,
-        "WE" => 1 << 2,
-        "TH" => 1 << 3,
-        "FR" => 1 << 4,
-        "SA" => 1 << 5,
-        "SU" => 1 << 6,
-        _ => 0,
-    }
-}
-
-fn expand_rrule_starts(
-    dtstart: i64,
-    rule: &ParsedRRule,
-    tz_offset_secs: i32,
-    window_start: i64,
-    window_end: i64,
-) -> Vec<i64> {
-    let hard_end = rule.until_unix.map_or(window_end, |u| u.min(window_end));
-    let max_count = rule.count.unwrap_or(MAX_RRULE_OCCURRENCES);
-    let mut out = Vec::new();
-    let mut emitted_total = 0usize;
-
-    match rule.freq {
-        RRuleFreq::Daily => {
-            let step = i64::from(rule.interval) * DAY_SECS;
-            let mut cur = dtstart;
-            while cur <= hard_end && emitted_total < max_count && out.len() < MAX_RRULE_OCCURRENCES
-            {
-                emitted_total += 1;
-                if cur >= window_start - DAY_SECS {
-                    out.push(cur);
-                }
-                cur = cur.saturating_add(step);
-            }
-        }
-        RRuleFreq::Weekly => {
-            let offset = UtcOffset::from_whole_seconds(tz_offset_secs).unwrap_or(UtcOffset::UTC);
-            let start_wd = OffsetDateTime::from_unix_timestamp(dtstart)
-                .map(|dt| dt.to_offset(offset).weekday().number_days_from_monday())
-                .unwrap_or(0);
-            let mask = if rule.byday_mask == 0 {
-                1u8 << start_wd
-            } else {
-                rule.byday_mask
-            };
-            let week_base = dtstart - i64::from(start_wd) * DAY_SECS;
-            let mut week_idx = 0i64;
-            while emitted_total < max_count && out.len() < MAX_RRULE_OCCURRENCES {
-                let week_start = week_base.saturating_add(week_idx * i64::from(rule.interval) * 7 * DAY_SECS);
-                if week_start > hard_end + 7 * DAY_SECS {
-                    break;
-                }
-                for wd in 0u8..7 {
-                    if (mask & (1u8 << wd)) == 0 {
-                        continue;
-                    }
-                    let ts = week_start.saturating_add(i64::from(wd) * DAY_SECS);
-                    if ts < dtstart {
-                        continue;
-                    }
-                    if ts > hard_end || emitted_total >= max_count {
-                        return out;
-                    }
-                    emitted_total += 1;
-                    if ts >= window_start - DAY_SECS {
-                        out.push(ts);
-                    }
-                }
-                week_idx += 1;
-                if week_idx > 260 {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Extracts the first supported online meeting URL (Tencent Meeting, Feishu/Lark, Zoom,
-/// DingTalk, Teams, Google Meet) from free-form event text.
-pub fn extract_meeting_url(text: &str) -> Option<String> {
-    const HOSTS: [&str; 12] = [
-        "meeting.tencent.com",
-        "wemeet.qq.com",
-        "vc.feishu.cn",
-        "meetings.feishu.cn",
-        "vc.larksuite.com",
-        "meetings.larksuite.com",
-        "zoom.us/",
-        "zoom.com.cn/",
-        "meeting.dingtalk.com",
-        "n.dingtalk.com",
-        "teams.microsoft.com/l/meetup-join",
-        "meet.google.com/",
-    ];
-
-    let mut cursor = text;
-    while let Some(pos) = cursor.find("https://").or_else(|| cursor.find("http://")) {
-        let rest = &cursor[pos..];
-        let end = rest
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '，' | '。' | '；')
-            })
-            .unwrap_or(rest.len());
-        let candidate = rest[..end].trim_end_matches(['.', ',', ';', ')']);
-        let lower = candidate.to_ascii_lowercase();
-        if HOSTS.iter().any(|h| lower.contains(h)) {
-            return Some(candidate.to_owned());
-        }
-        cursor = &rest[end.max(1)..];
-    }
-    None
 }

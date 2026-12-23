@@ -85,6 +85,12 @@ pub struct MediaPlaybackSnapshot {
     pub can_toggle: bool,
     /// Optional decoded premultiplied RGBA8 album art (`width`, `height`, `pixels`).
     pub thumbnail_rgba: Option<(u32, u32, Vec<u8>)>,
+    /// Playback position in milliseconds reported by GSMTC `TimelineProperties`.
+    pub position_ms: u64,
+    /// Total track duration in milliseconds (`EndTime - StartTime`) reported by GSMTC.
+    pub duration_ms: u64,
+    /// Unix epoch milliseconds matching GSMTC `TimelineProperties.LastUpdatedTime`.
+    pub timeline_updated_unix_ms: i64,
 }
 
 /// Windows Personalization theme and transparency preference snapshot.

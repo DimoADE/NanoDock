@@ -1,12 +1,72 @@
 //! Dock attention peeks, `HSHELL_FLASH` bounce debouncing, launch bounce reconciliation,
 //! and snapshot window sequence reconciliation.
 
+use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
-use shell_win32::{DockSnapshot, WindowFlashEvent};
+use shell_win32::raii::OwnedHandle;
+use shell_win32::{DockSnapshot, WindowFlashEvent, nt_query_process_image_path_by_pid};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::{
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
+use windows::core::PWSTR;
 
 use crate::state::runtime::ShellRuntime;
 use crate::watchdog::monotonic_now_ms;
+
+fn query_hwnd_fallback_exe_and_title(hwnd_raw: isize) -> (Option<String>, Option<String>) {
+    if hwnd_raw == 0 {
+        return (None, None);
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let mut pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    let exe_path = if pid != 0 {
+        nt_query_process_image_path_by_pid(pid)
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let proc_handle =
+                    OwnedHandle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+                let mut buf = [0u16; 520];
+                let mut len = buf.len() as u32;
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(
+                        proc_handle.0,
+                        PROCESS_NAME_FORMAT(0),
+                        PWSTR(buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                    .is_ok()
+                };
+                if ok && len > 0 {
+                    let s = String::from_utf16_lossy(&buf[..len as usize]);
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    let mut title_buf = [0u16; 256];
+    let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+    let title = if title_len > 0 {
+        let s = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    } else {
+        None
+    };
+
+    (exe_path, title)
+}
 
 /// Per-application debounce interval (`5.0 s`) for incoming `HSHELL_FLASH` attention bounces.
 pub const FLASH_ATTENTION_DEBOUNCE_MS: u64 = 5_000;
@@ -69,7 +129,7 @@ impl ShellRuntime {
     /// (independent of Dock reduce-motion/bounce debounce) so WeChat 4.x / QQ NT / Feishu /
     /// DingTalk / WeCom background flashes always trigger IM unread alerts.
     pub fn forward_window_flash_to_island(&self, ev: &WindowFlashEvent) {
-        let (app_id, title) = {
+        let (mut app_id, mut title) = {
             let entries = self
                 .dock_entries
                 .read()
@@ -107,6 +167,19 @@ impl ShellRuntime {
                 .unwrap_or_default();
             (id_str, title_str)
         };
+        if ev.hwnd != 0 && (app_id.trim().is_empty() || title.trim().is_empty()) {
+            let (fb_exe, fb_title) = query_hwnd_fallback_exe_and_title(ev.hwnd);
+            if app_id.trim().is_empty()
+                && let Some(exe) = fb_exe
+            {
+                app_id = exe;
+            }
+            if title.trim().is_empty()
+                && let Some(win_title) = fb_title
+            {
+                title = win_title;
+            }
+        }
         self.ingest_island_im_window_flash(ev.hwnd, &app_id, &title);
     }
 

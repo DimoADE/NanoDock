@@ -145,6 +145,20 @@ pub struct AiAgentEntry {
     pub updated_unix_secs: i64,
 }
 
+/// Non-secret AI account summary rendered in the Component Library AI Quota configuration panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiAccountSummary {
+    pub account_id: String,
+    pub label: String,
+    pub provider: AiProviderKind,
+    pub endpoint_url: String,
+    pub enabled: bool,
+    pub pin_on_resident_bar: bool,
+    pub auto_discovered: bool,
+    pub status_text: String,
+    pub healthy: bool,
+}
+
 /// Read-only UI snapshot emitted by `shell-island-ai`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AiHubSnapshot {

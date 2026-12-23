@@ -368,7 +368,6 @@ fn compact_leading_glyph(s: &NanoIslandState, palette: &IslandPalette, size: f32
         let accent = island_rgb_color(card.accent_rgb, 0.95);
         let glyph = match card.widget_id.as_str() {
             "focus_pomodoro" => &MacIcon::TIMER_RING,
-            "desk_hub" => &MacIcon::WAVEFORM_MUSIC,
             "system_pulse" => &MacIcon::SPEED_ARROW_UP_DOWN,
             _ => &MacIcon::ISLAND_PILL,
         };

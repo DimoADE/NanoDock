@@ -4223,10 +4223,12 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "sha2",
  "shell-island-core",
  "time",
  "ureq",
  "uuid",
+ "windows",
 ]
 
 [[package]]
@@ -4238,6 +4240,7 @@ dependencies = [
  "shell-island-core",
  "time",
  "windows",
+ "windows-registry",
 ]
 
 [[package]]
@@ -4248,6 +4251,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shell-island-core",
+ "shell-win32",
  "ureq",
  "windows",
  "windows-registry",
@@ -4257,6 +4261,7 @@ dependencies = [
 name = "shell-island-shelf"
 version = "0.2.6"
 dependencies = [
+ "image",
  "serde",
  "serde_json",
  "sha2",

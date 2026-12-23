@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Built-in IMAP provider presets matching Daozai coverage plus Custom IMAP.
+/// Built-in IMAP provider presets matching Daozai coverage plus Outlook and Custom IMAP.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MailProviderKind {
@@ -13,6 +13,7 @@ pub enum MailProviderKind {
     TencentExmail,
     ICloud,
     Gmail,
+    Outlook,
     CustomImap,
 }
 
@@ -25,6 +26,7 @@ impl MailProviderKind {
             Self::TencentExmail => ("imap.exmail.qq.com", 993),
             Self::ICloud => ("imap.mail.me.com", 993),
             Self::Gmail => ("imap.gmail.com", 993),
+            Self::Outlook => ("outlook.office365.com", 993),
             Self::CustomImap => ("", 993),
         }
     }
@@ -37,9 +39,30 @@ impl MailProviderKind {
             Self::TencentExmail => "腾讯企业邮",
             Self::ICloud => "iCloud",
             Self::Gmail => "Gmail",
+            Self::Outlook => "Outlook",
             Self::CustomImap => "自定义 IMAP",
         }
     }
+
+    /// Returns `true` when Microsoft/provider policy requires OAuth2 instead of static passwords.
+    pub const fn requires_oauth2(self) -> bool {
+        matches!(self, Self::Outlook)
+    }
+}
+
+/// Non-secret account view model rendered in the Component Library Mail configuration panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailAccountSummary {
+    pub account_id: String,
+    pub label: String,
+    pub provider: MailProviderKind,
+    pub email: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub use_windows_proxy: bool,
+    pub enabled: bool,
+    pub status_text: String,
+    pub healthy: bool,
 }
 
 /// Non-secret account metadata persisted in settings (passwords live only in Windows Vault / DPAPI).
@@ -128,6 +151,10 @@ pub struct MailDetail {
     pub has_calendar_invite: bool,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Read-only UI snapshot emitted by `shell-island-mail`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailSnapshot {
@@ -139,6 +166,9 @@ pub struct MailSnapshot {
     pub selected_detail: Option<MailDetail>,
     pub sync_actions_to_server: bool,
     pub otp_only_notify: bool,
+    /// Whether quick OTP extraction & highlight card is enabled.
+    #[serde(default = "default_true")]
+    pub otp_enabled: bool,
     pub last_sync_status: String,
 }
 

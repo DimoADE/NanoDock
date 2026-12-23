@@ -42,8 +42,8 @@ use super::live_activity::LiveActivityBus;
 use super::module_hub::IslandModuleHub;
 use super::scenes::{
     ISLAND_BRIDGE_SCENE_SIZE_DIP, ISLAND_COMPACT_SCENE_SIZE_DIP, ISLAND_EXPANDED_SCENE_SIZE_DIP,
-    ISLAND_SCENES, ISLAND_V2_EXPANDED_SCENE_SIZE_DIP, ISLAND_VERTICAL_SCENE_SIZE_DIP,
-    resolve_headless_island_size_dip,
+    ISLAND_SCENES, ISLAND_V2_AGENT_ALERT_SCENE_SIZE_DIP, ISLAND_V2_EXPANDED_SCENE_SIZE_DIP,
+    ISLAND_VERTICAL_SCENE_SIZE_DIP, resolve_headless_island_size_dip,
 };
 
 fn build_test_runtime() -> std::sync::Arc<crate::state::ShellRuntime> {
@@ -269,7 +269,7 @@ fn detached_slots_clamp_cleanly_when_secondary_monitor_disconnects() {
 
 #[test]
 fn all_thirty_headless_island_scenes_build_and_resolve_sizes() {
-    assert_eq!(ISLAND_SCENES.len(), 40);
+    assert_eq!(ISLAND_SCENES.len(), 52);
     for &(name, apply) in ISLAND_SCENES {
         let mut st = NanoIslandState::default();
         apply(&mut st);
@@ -286,7 +286,12 @@ fn all_thirty_headless_island_scenes_build_and_resolve_sizes() {
         ]);
         let cfg = resolve_launch_config(&cli);
         let sz = resolve_headless_island_size_dip(true, &cfg);
-        if name.starts_with("v2-expanded-") {
+        if name.starts_with("v2-expanded-agent-alert-") {
+            assert_eq!(sz, ISLAND_V2_AGENT_ALERT_SCENE_SIZE_DIP);
+            assert_eq!(st.phase, IslandPhase::Expanded);
+        } else if name.starts_with("v2-expanded-")
+            || (name.starts_with("v3-") && !name.starts_with("v3-compact-"))
+        {
             assert_eq!(sz, ISLAND_V2_EXPANDED_SCENE_SIZE_DIP);
             assert_eq!(st.phase, IslandPhase::Expanded);
         } else if name.starts_with("expanded-")
@@ -337,6 +342,9 @@ fn all_thirty_headless_island_scenes_build_and_resolve_sizes() {
         can_prev: true,
         can_next: true,
         can_toggle: true,
+        position_ms: 42_000,
+        duration_ms: 180_000,
+        timeline_updated_unix_ms: 0,
         thumbnail_rgba: None,
     };
     let act = media_snapshot_to_island_activity(&snap, "Lyric").expect("active media");
@@ -351,6 +359,8 @@ fn prefs_to_v2_config_maps_switches_orders_and_oled_shift() {
         enable_mail: false,
         enable_daily: true,
         enable_ai: false,
+        enable_ai_quota: false,
+        enable_ai_agents: false,
         enable_performance: true,
         enable_devices: false,
         oled_pixel_shift: true,
@@ -367,7 +377,16 @@ fn prefs_to_v2_config_maps_switches_orders_and_oled_shift() {
     assert!(v2.enable_performance && !v2.enable_devices);
     assert!(v2.oled_pixel_shift && v2.exclude_from_capture);
     assert!(v2.show_resident_clock && v2.show_resident_lunar && !v2.show_resident_weather);
-    assert_eq!(v2.page_order, vec!["__daily__", "__shelf_clip__"]);
+    assert_eq!(
+        v2.page_order,
+        vec![
+            "__calendar__",
+            "__todos__",
+            "__health__",
+            "__shelf__",
+            "__clipboard__",
+        ]
+    );
     assert_eq!(
         v2.resident_order,
         vec![IslandResidentKind::Clock, IslandResidentKind::LiveActivity]
@@ -428,13 +447,18 @@ fn module_hub_lazy_lifecycle_ics_bridge_and_protected_pid_guard() {
 
     let mut prefs = NanoIslandPreferences {
         enabled: true,
+        show_media_lyrics: false,
         enable_shelf_clip: true,
         enable_mail: false,
         enable_daily: true,
         enable_ai: false,
+        enable_ai_quota: false,
+        enable_ai_agents: false,
         enable_performance: false,
         enable_devices: false,
+        enable_network: false,
         enable_messages: false,
+        enable_privacy: false,
         ..NanoIslandPreferences::default()
     };
     hub.sync_preferences(&prefs);
@@ -821,7 +845,7 @@ fn edge_notch_enforces_ear_padding_and_reports_actually_flush() {
         "EdgeNotch surface must include generous concave ear & shadow padding on both sides"
     );
 
-    // TopFloating + EdgeNotch sits flush beneath the active MenuBar -> actually_flush == true.
+    // Legacy dock_mode = 1 (TopFloating) also anchors flush to monitor top (0 px gap, no blank top strip).
     ctrl.set_test_prefs(NanoIslandPreferences {
         enabled: true,
         shape_style: 1,
@@ -829,14 +853,13 @@ fn edge_notch_enforces_ear_padding_and_reports_actually_flush() {
         ..Default::default()
     });
     let (floating_rect, _, flush_floating) = ctrl.compute_main_rect_px(&rt, IslandPhase::Compact);
-    let menubar_h = rt.current_layout().menubar_size_px.1 as i32;
     assert_eq!(
-        floating_rect.top, menubar_h,
-        "TopFloating EdgeNotch must anchor directly beneath the active MenuBar"
+        floating_rect.top, 0,
+        "Top docking must anchor directly to monitor top without leaving a blank top strip"
     );
     assert!(
         flush_floating,
-        "TopFloating EdgeNotch beneath MenuBar must preserve actually_flush == true (rect={floating_rect:?})"
+        "Top EdgeNotch must preserve actually_flush == true (rect={floating_rect:?})"
     );
 }
 

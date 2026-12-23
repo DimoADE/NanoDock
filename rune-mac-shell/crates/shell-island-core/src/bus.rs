@@ -65,6 +65,16 @@ pub struct IslandAlertBanner {
 #[serde(tag = "module", content = "payload", rename_all = "snake_case")]
 pub enum IslandAction {
     ToggleKeepExpanded,
+    /// Seek active media session to normalized ratio in basis points (`0..=10000`).
+    MediaSeekBps(u16),
+    /// Set active media/master volume in percent (`0..=100`).
+    MediaSetVolumePercent(u8),
+    MediaToggleMute,
+    MediaToggleLyricsPanel,
+    MediaToggleIslandLyrics,
+    MediaAdjustLyricOffsetMs(i32),
+    MediaRetryLyrics,
+    MediaLaunchPlayer,
     Shelf(ShelfAction),
     Mail(MailAction),
     Daily(DailyAction),

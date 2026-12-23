@@ -32,6 +32,7 @@ use shell_win32::{
 use crate::state::{ShellRuntime, ShotTriggerAction};
 
 use super::live_activity::LiveActivityBus;
+use super::module_hub_media::read_windows_system_proxy_server;
 
 const PROTECTED_EXTRA_EXE_NAMES: &[&str] = &[
     "system",
@@ -311,12 +312,13 @@ pub(crate) fn is_protected_dev_port_pid(pid: u32) -> bool {
 }
 
 /// Samples a fresh [`SysPerfSnapshot`] directly from `shell-sysmon` (`SysmonSampler`) plus
-/// lightweight network/TUN summary from `ShellRuntime` without duplicate background daemons.
+/// lightweight network/TUN summary and cached TCP RTT from `ShellRuntime`.
 pub(crate) fn sample_sys_perf_snapshot(
     sampler: &mut SysmonSampler,
     active_subtab: u8,
     include_details: bool,
     runtime: Option<&ShellRuntime>,
+    cached_latency_ms: Option<u32>,
 ) -> SysPerfSnapshot {
     let snap: SystemSnapshot = if include_details {
         sampler.sample_l1(SampleOptions {
@@ -371,7 +373,7 @@ pub(crate) fn sample_sys_perf_snapshot(
     ports.dedup_by(|a, b| a.port == b.port && a.pid == b.pid && a.protocol == b.protocol);
     ports.truncate(12);
 
-    let proxy = build_network_proxy_summary(&snap, runtime);
+    let proxy = build_network_proxy_summary(&snap, runtime, cached_latency_ms);
     let mem_used_gb = snap.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let mem_total_gb = snap.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let vram_text = if snap.gpu.dedicated_total_bytes > 0 {
@@ -404,7 +406,13 @@ pub(crate) fn sample_sys_perf_snapshot(
 fn build_network_proxy_summary(
     snap: &SystemSnapshot,
     runtime: Option<&ShellRuntime>,
+    cached_latency_ms: Option<u32>,
 ) -> NetworkProxySummary {
+    let is_offline = runtime
+        .and_then(|rt| rt.last_network_status.read().ok().map(|n| !n.connected))
+        .unwrap_or(false);
+    let latency_ms = if is_offline { None } else { cached_latency_ms };
+
     let tun_adapter = snap.network.adapters.iter().find(|a| {
         if !a.is_up && !a.is_connected {
             return false;
@@ -423,7 +431,17 @@ fn build_network_proxy_summary(
             tun_active: true,
             proxy_label: tun.name.clone(),
             exit_region: "TUN".to_owned(),
-            latency_ms: None,
+            latency_ms,
+        };
+    }
+    if !is_offline
+        && let Some(proxy_srv) = read_windows_system_proxy_server()
+    {
+        return NetworkProxySummary {
+            tun_active: true,
+            proxy_label: proxy_srv,
+            exit_region: "系统代理".to_owned(),
+            latency_ms,
         };
     }
     if let Some(rt) = runtime
@@ -442,10 +460,13 @@ fn build_network_proxy_summary(
             tun_active: false,
             proxy_label: label,
             exit_region: if net.connected { "直连".to_owned() } else { "--".to_owned() },
-            latency_ms: None,
+            latency_ms,
         };
     }
-    NetworkProxySummary::default()
+    NetworkProxySummary {
+        latency_ms,
+        ..NetworkProxySummary::default()
+    }
 }
 
 /// Serializes an extracted mail [`CalendarEvent`] into RFC 5545 `.ics` text so it can be fed
@@ -602,6 +623,16 @@ pub(crate) fn format_builtin_page_summary(
     snap: &IslandHubSnapshot,
 ) -> Option<String> {
     match widget_id.trim().to_ascii_lowercase().as_str() {
+        "__shelf__" => Some(if snap.shelf.files.is_empty() {
+            "拖入文件暂存".to_owned()
+        } else {
+            format!("{} 个暂存文件", snap.shelf.files.len())
+        }),
+        "__clipboard__" => Some(if snap.shelf.clipboard_items.is_empty() {
+            "剪贴板历史就绪".to_owned()
+        } else {
+            format!("{} 条剪贴板记录", snap.shelf.clipboard_items.len())
+        }),
         "__shelf_clip__" => {
             let files = snap.shelf.files.len();
             let clips = snap.shelf.clipboard_items.len();
@@ -625,6 +656,23 @@ pub(crate) fn format_builtin_page_summary(
         } else {
             "收件箱暂无未读".to_owned()
         }),
+        "__calendar__" => Some(if snap.daily.day_events.is_empty() {
+            "今日暂无日程".to_owned()
+        } else {
+            format!("今日 {} 项日程", snap.daily.day_events.len())
+        }),
+        "__todos__" => {
+            let open_todos = snap.daily.todos.iter().filter(|t| !t.completed).count();
+            Some(format!(
+                "待办 {open_todos}/{}",
+                snap.daily.todos.len()
+            ))
+        }
+        "__health__" => Some(format!(
+            "饮水 {}/{}ml",
+            snap.daily.health.water_drank_ml,
+            snap.daily.health.water_goal_ml.max(1)
+        )),
         "__daily__" => {
             let open_todos = snap.daily.todos.iter().filter(|t| !t.completed).count();
             Some(if snap.daily.health.focus_dnd_active {
@@ -635,6 +683,31 @@ pub(crate) fn format_builtin_page_summary(
                     snap.daily.day_events.len(),
                     snap.daily.health.water_drank_ml
                 )
+            })
+        }
+        "__ai_quota__" => Some(if let Some(first) = snap.ai.quotas.first() {
+            format!("{} {}", first.label, first.primary_text)
+        } else {
+            "AI 额度监控就绪".to_owned()
+        }),
+        "__ai_agents__" => {
+            let active_agents = snap
+                .ai
+                .agents
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a.status,
+                        AiAgentStatus::Thinking | AiAgentStatus::NeedsApproval
+                    )
+                })
+                .count();
+            Some(if active_agents > 0 {
+                format!("{active_agents} 个智能体运行中")
+            } else if !snap.ai.agents.is_empty() {
+                format!("{} 个本地智能体", snap.ai.agents.len())
+            } else {
+                "本地 Agent 监控就绪".to_owned()
             })
         }
         "__ai__" => {
@@ -675,17 +748,32 @@ pub(crate) fn format_builtin_page_summary(
                 .iter()
                 .filter(|d| d.connected)
                 .count();
-            let net_tag = if snap.perf.proxy.tun_active { "TUN" } else { "直连" };
-            Some(format!("{connected} 台外设 · 网络{net_tag}"))
+            Some(format!("{connected} 台无线外设已连接"))
+        }
+        "__network__" | "network" => {
+            let net_tag = if snap.perf.proxy.tun_active {
+                snap.perf.proxy.exit_region.as_str()
+            } else {
+                "直连"
+            };
+            Some(match snap.perf.proxy.latency_ms {
+                Some(ms) => format!("{net_tag} · {ms} ms"),
+                None => format!("网络{net_tag}"),
+            })
         }
         "__messages__" => {
             let unread_im: u32 = snap.devices.im_unreads.iter().map(|u| u.unread_count).sum();
-            Some(if snap.devices.privacy.any_active() {
-                format!("隐私硬件占用中 · {unread_im} 条未读消息")
+            Some(if unread_im > 0 {
+                format!("{unread_im} 条未读 IM 消息")
             } else {
-                format!("{unread_im} 条未读消息 · 隐私守护中")
+                "暂无未读 IM 消息".to_owned()
             })
         }
+        "__privacy__" => Some(if snap.devices.privacy.any_active() {
+            "隐私硬件占用中".to_owned()
+        } else {
+            "隐私守护中".to_owned()
+        }),
         _ => None,
     }
 }
@@ -716,6 +804,7 @@ pub(crate) fn should_offload_ui_action(action: &IslandAction) -> bool {
                 SenseAction::SetPerfSubTab(_)
                     | SenseAction::ReleaseDevPort { .. }
                     | SenseAction::RefreshWireless
+                    | SenseAction::RefreshNetworkProxy
             )
             | IslandAction::Ai(AiAction::RefreshAll | AiAction::RefreshAccount(_))
     )

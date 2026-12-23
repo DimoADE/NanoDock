@@ -143,9 +143,33 @@ impl TodoStore {
 
     /// Returns a UI-ordered snapshot of todos (incomplete items first, completed items after).
     pub fn items(&self) -> Vec<TodoItem> {
-        let mut out: Vec<TodoItem> = self.records.iter().map(|r| r.item.clone()).collect();
-        out.sort_by_key(|item| item.completed);
-        out
+        self.items_sorted(0)
+    }
+
+    /// Returns todos ordered by `sort_mode`:
+    /// - `0`: original insertion order (incomplete first, then completed)
+    /// - `1`: reminder time ascending (`Some(ts)` before `None`, incomplete first)
+    pub fn items_sorted(&self, sort_mode: u8) -> Vec<TodoItem> {
+        let mut indexed: Vec<(usize, TodoItem)> = self
+            .records
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| (idx, r.item.clone()))
+            .collect();
+        if sort_mode == 1 {
+            indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+                a.completed
+                    .cmp(&b.completed)
+                    .then_with(|| a.remind_at_unix_secs.is_none().cmp(&b.remind_at_unix_secs.is_none()))
+                    .then_with(|| a.remind_at_unix_secs.cmp(&b.remind_at_unix_secs))
+                    .then_with(|| idx_a.cmp(idx_b))
+            });
+        } else {
+            indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+                a.completed.cmp(&b.completed).then_with(|| idx_a.cmp(idx_b))
+            });
+        }
+        indexed.into_iter().map(|(_, item)| item).collect()
     }
 
     /// Returns total number of stored todos.

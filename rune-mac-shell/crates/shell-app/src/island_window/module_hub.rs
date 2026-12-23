@@ -8,6 +8,7 @@
 //!   dev-port release, aggregates [`LiveActivityBus`] + local clock/lunar + highest-priority
 //!   [`IslandAlertBanner`] into [`IslandHubSnapshot`], and routes [`IslandAction`] commands.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc};
@@ -19,72 +20,111 @@ use shell_compositor::island_surface::drop_event_paths_as_strings;
 use shell_compositor::{DockSurfaceEvent, DockSurfaceEventHook};
 use shell_island_ai::AiHubService;
 use shell_island_core::{
-    IslandAction, IslandAlertBanner, IslandAlertKind, IslandHubSnapshot, IslandServiceProvider,
-    LiveActivityEntry, SenseAction, ShelfAction, ShelfSubTab, SysPerfSnapshot,
+    IslandAction, IslandAlertBanner, IslandHubSnapshot, IslandServiceProvider, LiveActivityEntry,
+    ShelfAction, ShelfSubTab, SysPerfSnapshot,
 };
 use shell_island_daily::DailyService;
-use shell_island_mail::{MailService, OtpAutoHidePolicy};
-use shell_island_sense::{RawWirelessDevice, SenseService, SenseServiceConfig};
+use shell_island_mail::MailService;
+use shell_island_sense::{RawWirelessDevice, SenseService};
 use shell_island_shelf::ShelfService;
-use shell_sysmon::{SysmonSampler, terminate_process_safe};
+use shell_sysmon::SysmonSampler;
 use shell_ui::island::{IslandPhase, NanoIslandState};
-use shell_win32::{NanoIslandPreferences, copy_text_to_clipboard, open_path_safely};
+use shell_win32::{NanoIslandPreferences, open_path_safely};
 
 use crate::state::ShellRuntime;
 
-use super::data_bridge::extract_cached_weather_text;
 pub(crate) use super::ecosystem_bridge::NanoDockShelfBridge;
 use super::ecosystem_bridge::{
-    calendar_event_to_ics, current_unix_secs, default_daily_storage_path,
-    format_builtin_page_summary, format_mail_reader_text, is_protected_dev_port_pid,
-    local_clock_and_lunar, reconcile_service, sample_sys_perf_snapshot, should_offload_ui_action,
-    sleep_interruptible,
+    current_unix_secs, default_daily_storage_path, format_builtin_page_summary,
+    local_clock_and_lunar, reconcile_service, should_offload_ui_action, sleep_interruptible,
 };
 use super::live_activity::LiveActivityBus;
+use super::module_hub_media::{HubMediaState, NetworkRttProbe};
 
 const COORDINATOR_TICK_INTERVAL: Duration = Duration::from_secs(2);
 const COORDINATOR_SLEEP_SLICE: Duration = Duration::from_millis(80);
-const PERF_MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_500);
-const MAX_DISMISSED_ALERT_IDS: usize = 32;
+const MAX_PENDING_STARTUP_IM: usize = 32;
 
 #[derive(Clone, Copy, Default)]
-struct ActiveFlags {
-    enabled: bool,
-    shelf: bool,
-    mail: bool,
-    daily: bool,
-    ai: bool,
-    perf: bool,
-    devices: bool,
-    messages: bool,
+pub(super) struct ActiveFlags {
+    pub(super) enabled: bool,
+    pub(super) media: bool,
+    pub(super) shelf: bool,
+    pub(super) mail: bool,
+    pub(super) daily: bool,
+    pub(super) ai: bool,
+    pub(super) perf: bool,
+    pub(super) network: bool,
+    pub(super) devices: bool,
+    pub(super) messages: bool,
+    pub(super) privacy: bool,
+}
+
+impl ActiveFlags {
+    #[inline]
+    pub(super) fn from_prefs(prefs: &NanoIslandPreferences) -> Self {
+        let on = prefs.enabled;
+        Self {
+            enabled: on,
+            media: on && prefs.show_media_lyrics,
+            shelf: on && (prefs.enable_shelf || prefs.enable_clipboard),
+            mail: on && prefs.enable_mail,
+            daily: on && (prefs.enable_calendar || prefs.enable_todos || prefs.enable_health),
+            ai: on && (prefs.enable_ai_quota || prefs.enable_ai_agents),
+            perf: on && (prefs.enable_performance || prefs.enable_network),
+            network: on && prefs.enable_network,
+            devices: on && prefs.enable_devices,
+            messages: on && prefs.enable_messages,
+            privacy: on && prefs.enable_privacy,
+        }
+    }
+
+    #[inline]
+    const fn sense_needed(self) -> bool {
+        self.devices || self.messages || self.privacy || self.media
+    }
+}
+
+struct PendingImNotif {
+    app_id: String,
+    app_name: String,
+    title: String,
+    body: String,
+    emit_alert: bool,
 }
 
 #[derive(Default)]
-struct HubMutableState {
-    flags: ActiveFlags,
-    perf_subtab: u8,
-    cached_perf: SysPerfSnapshot,
-    last_perf_sample: Option<Instant>,
-    cached_weather_text: String,
-    active_alert: Option<IslandAlertBanner>,
-    active_alert_expires_at: Option<Instant>,
-    dismissed_alert_ids: Vec<String>,
+pub(super) struct HubMutableState {
+    pub(super) flags: ActiveFlags,
+    pending_flags: Option<ActiveFlags>,
+    last_wireless_devices: Option<Vec<RawWirelessDevice>>,
+    pending_im_notifs: VecDeque<PendingImNotif>,
+    pending_im_flashes: VecDeque<(isize, String, String)>,
+    pub(super) perf_subtab: u8,
+    pub(super) cached_perf: SysPerfSnapshot,
+    pub(super) last_perf_sample: Option<Instant>,
+    pub(super) cached_weather_text: String,
+    pub(super) active_alert: Option<IslandAlertBanner>,
+    pub(super) active_alert_expires_at: Option<Instant>,
+    pub(super) dismissed_alert_ids: Vec<String>,
     last_pushed_snapshot: Option<IslandHubSnapshot>,
 }
 
-/// Central NanoIsland v2 modular hub managing lazy lifecycle, ecosystem bridges, and snapshots.
+/// Central NanoIsland v3 modular hub managing lazy lifecycle, ecosystem bridges, and snapshots.
 pub(crate) struct IslandModuleHub {
-    is_headless: bool,
-    shelf: Arc<ShelfService>,
-    mail: Arc<MailService>,
-    daily: Arc<DailyService>,
-    ai: Arc<AiHubService>,
-    sense: Arc<SenseService>,
-    live_activities: Arc<LiveActivityBus>,
+    pub(super) is_headless: bool,
+    pub(super) shelf: Arc<ShelfService>,
+    pub(super) mail: Arc<MailService>,
+    pub(super) daily: Arc<DailyService>,
+    pub(super) ai: Arc<AiHubService>,
+    pub(super) sense: Arc<SenseService>,
+    pub(super) live_activities: Arc<LiveActivityBus>,
     runtime: Arc<RwLock<Option<Weak<ShellRuntime>>>>,
-    island_handle: Arc<RwLock<Option<AppHandle<NanoIslandState>>>>,
-    state: Arc<Mutex<HubMutableState>>,
-    perf_sampler: Mutex<Option<SysmonSampler>>,
+    pub(super) island_handle: Arc<RwLock<Option<AppHandle<NanoIslandState>>>>,
+    pub(super) state: Arc<Mutex<HubMutableState>>,
+    pub(super) media_state: Mutex<HubMediaState>,
+    pub(super) network_rtt: Arc<NetworkRttProbe>,
+    pub(super) perf_sampler: Mutex<Option<SysmonSampler>>,
     cached_snapshot: Arc<RwLock<IslandHubSnapshot>>,
     prefs_tx: Mutex<Option<mpsc::Sender<NanoIslandPreferences>>>,
     prefs_worker: Mutex<Option<JoinHandle<()>>>,
@@ -137,6 +177,8 @@ impl IslandModuleHub {
             runtime,
             island_handle,
             state: Arc::new(Mutex::new(HubMutableState::default())),
+            media_state: Mutex::new(HubMediaState::new()),
+            network_rtt: Arc::new(NetworkRttProbe::default()),
             perf_sampler: Mutex::new(None),
             cached_snapshot: Arc::new(RwLock::new(IslandHubSnapshot::default())),
             prefs_tx: Mutex::new(None),
@@ -164,10 +206,20 @@ impl IslandModuleHub {
                 hub.push_snapshot_to_ui();
             }
         };
+        let weak_hub_sense = Arc::downgrade(self);
+        let notify_sense = move || {
+            if let Some(hub) = weak_hub_sense.upgrade() {
+                hub.push_snapshot_to_ui();
+                hub.push_live_media_to_runtime();
+            }
+        };
+        let notify_arc: Arc<dyn Fn() + Send + Sync> = Arc::new(notify.clone());
         self.live_activities.set_on_change(notify.clone());
         self.shelf.set_on_change(notify.clone());
-        self.ai.set_on_change(notify.clone());
-        self.sense.set_on_change(notify);
+        self.mail.set_on_change(Arc::clone(&notify_arc));
+        self.daily.set_on_change(notify_arc);
+        self.ai.set_on_change(notify);
+        self.sense.set_on_change(notify_sense);
     }
 
     /// Returns the shared [`LiveActivityBus`] for NanoArchive/NanoFiles/Update/Cleaner progress.
@@ -181,6 +233,11 @@ impl IslandModuleHub {
     /// In live desktop mode (`!self.is_headless`), dispatches reconciliation onto a coalescing
     /// background worker so the Main UI Thread NEVER blocks on service locks or `JoinHandle::join`.
     pub(crate) fn sync_preferences(self: &Arc<Self>, prefs: &NanoIslandPreferences) {
+        let target_flags = ActiveFlags::from_prefs(prefs);
+        {
+            let mut st = self.lock_state();
+            st.pending_flags = Some(target_flags);
+        }
         if self.is_headless {
             self.sync_preferences_inner(prefs);
             return;
@@ -222,28 +279,22 @@ impl IslandModuleHub {
     fn sync_preferences_inner(self: &Arc<Self>, prefs: &NanoIslandPreferences) {
         self.apply_fine_grained_prefs(prefs);
 
-        let want = ActiveFlags {
-            enabled: prefs.enabled,
-            shelf: prefs.enabled && prefs.enable_shelf_clip,
-            mail: prefs.enabled && prefs.enable_mail,
-            daily: prefs.enabled && prefs.enable_daily,
-            ai: prefs.enabled && prefs.enable_ai,
-            perf: prefs.enabled && prefs.enable_performance,
-            devices: prefs.enabled && prefs.enable_devices,
-            messages: prefs.enabled && prefs.enable_messages,
-        };
+        let want = ActiveFlags::from_prefs(prefs);
 
         reconcile_service(self.shelf.as_ref(), want.shelf);
         reconcile_service(self.mail.as_ref(), want.mail);
         reconcile_service(self.daily.as_ref(), want.daily);
         reconcile_service(self.ai.as_ref(), want.ai);
-        reconcile_service(self.sense.as_ref(), want.devices || want.messages);
+        reconcile_service(self.sense.as_ref(), want.sense_needed());
 
-        {
+        let (replay_bt, replay_notifs, replay_flashes) = {
             let mut st = self.lock_state();
             if !want.perf {
                 st.cached_perf = SysPerfSnapshot::default();
                 st.last_perf_sample = None;
+            }
+            if !want.network {
+                self.network_rtt.clear();
             }
             if !want.enabled {
                 st.active_alert = None;
@@ -252,12 +303,52 @@ impl IslandModuleHub {
                 st.last_pushed_snapshot = None;
             }
             st.flags = want;
-        }
+            st.pending_flags = None;
+            let bt = if want.devices {
+                st.last_wireless_devices.clone()
+            } else {
+                None
+            };
+            let notifs: Vec<PendingImNotif> = if want.messages {
+                st.pending_im_notifs.drain(..).collect()
+            } else {
+                st.pending_im_notifs.clear();
+                Vec::new()
+            };
+            let flashes: Vec<(isize, String, String)> = if want.messages {
+                st.pending_im_flashes.drain(..).collect()
+            } else {
+                st.pending_im_flashes.clear();
+                Vec::new()
+            };
+            (bt, notifs, flashes)
+        };
         if !want.perf {
             *self
                 .perf_sampler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        if !want.media {
+            self.media_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear_playback();
+        }
+        if let Some(devices) = replay_bt {
+            self.sense.sync_external_wireless_devices(devices);
+        }
+        for n in replay_notifs {
+            self.sense.ingest_im_notification_ex(
+                &n.app_id,
+                &n.app_name,
+                &n.title,
+                &n.body,
+                n.emit_alert,
+            );
+        }
+        for (hwnd, exe, title) in replay_flashes {
+            let _ = self.sense.ingest_im_window_flash(hwnd, &exe, &title);
         }
 
         if prefs.enabled && !self.is_headless {
@@ -361,7 +452,7 @@ impl IslandModuleHub {
             .clone();
         if let Some(h) = handle {
             h.update(|st, tx| {
-                st.open_page_and_expand("__shelf_clip__");
+                st.open_page_and_expand("__shelf__");
                 tx.wake_after(Duration::ZERO);
             });
         }
@@ -425,8 +516,27 @@ impl IslandModuleHub {
         body: &str,
         emit_alert: bool,
     ) {
-        let flags = self.lock_state().flags;
-        if !(flags.devices || flags.messages) {
+        let ready = {
+            let mut st = self.lock_state();
+            if st.flags.messages {
+                true
+            } else if st.pending_flags.is_some_and(|f| f.messages) {
+                if st.pending_im_notifs.len() >= MAX_PENDING_STARTUP_IM {
+                    st.pending_im_notifs.pop_front();
+                }
+                st.pending_im_notifs.push_back(PendingImNotif {
+                    app_id: app_id.to_owned(),
+                    app_name: app_name.to_owned(),
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    emit_alert,
+                });
+                false
+            } else {
+                false
+            }
+        };
+        if !ready {
             return;
         }
         self.sense
@@ -436,8 +546,25 @@ impl IslandModuleHub {
 
     /// Feeds a Win32 `HSHELL_FLASH` event into `SenseService`'s IM unread monitor.
     pub(crate) fn ingest_im_window_flash(&self, hwnd: isize, app_id_or_exe: &str, title: &str) {
-        let flags = self.lock_state().flags;
-        if !(flags.devices || flags.messages) {
+        let ready = {
+            let mut st = self.lock_state();
+            if st.flags.messages {
+                true
+            } else if st.pending_flags.is_some_and(|f| f.messages) {
+                if st.pending_im_flashes.len() >= MAX_PENDING_STARTUP_IM {
+                    st.pending_im_flashes.pop_front();
+                }
+                st.pending_im_flashes.push_back((
+                    hwnd,
+                    app_id_or_exe.to_owned(),
+                    title.to_owned(),
+                ));
+                false
+            } else {
+                false
+            }
+        };
+        if !ready {
             return;
         }
         if self.sense.ingest_im_window_flash(hwnd, app_id_or_exe, title) {
@@ -446,8 +573,15 @@ impl IslandModuleHub {
     }
 
     /// Synchronizes WinRT Bluetooth peripherals discovered by `OsServicesHub` into `SenseService`.
+    /// Always caches the latest WinRT list so enabling/starting the Devices island never loses
+    /// the initial startup snapshot due to async `sync_preferences` ordering.
     pub(crate) fn sync_external_wireless_devices(&self, devices: Vec<RawWirelessDevice>) {
-        if !self.lock_state().flags.devices {
+        let active_now = {
+            let mut st = self.lock_state();
+            st.last_wireless_devices = Some(devices.clone());
+            st.flags.devices
+        };
+        if !active_now {
             return;
         }
         self.sense.sync_external_wireless_devices(devices);
@@ -457,14 +591,34 @@ impl IslandModuleHub {
     /// Dispatches a unified [`IslandAction`] from the pure Rune UI to the owning service/bridge.
     pub(crate) fn dispatch_action(&self, action: IslandAction) -> bool {
         match &action {
-            IslandAction::ToggleKeepExpanded => true,
+            IslandAction::ToggleKeepExpanded | IslandAction::MediaToggleLyricsPanel => true,
+            IslandAction::MediaSeekBps(bps) => self.handle_media_seek_bps(*bps),
+            IslandAction::MediaSetVolumePercent(pct) => self.handle_media_set_volume_percent(*pct),
+            IslandAction::MediaToggleMute => self.handle_media_toggle_mute(),
+            IslandAction::MediaToggleIslandLyrics => self.handle_media_toggle_island_lyrics(),
+            IslandAction::MediaAdjustLyricOffsetMs(delta) => {
+                self.handle_media_adjust_lyric_offset_ms(*delta)
+            }
+            IslandAction::MediaRetryLyrics => self.handle_media_retry_lyrics(),
+            IslandAction::MediaLaunchPlayer => true,
             IslandAction::Shelf(_) => self.shelf.handle_action(&action),
             IslandAction::Mail(_) => {
                 let ok = self.mail.handle_action(&action);
                 self.drain_mail_side_effects();
                 ok
             }
-            IslandAction::Daily(_) => self.daily.handle_action(&action),
+            IslandAction::Daily(_) => {
+                let ok = self.daily.handle_action(&action);
+                if let Some(url) = self.daily.take_pending_open_url()
+                    && url
+                        .get(..8)
+                        .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+                    && !self.is_headless
+                {
+                    let _ = open_path_safely(Path::new(&url));
+                }
+                ok
+            }
             IslandAction::Ai(_) => self.ai.handle_action(&action),
             IslandAction::Sense(sense_act) => self.handle_sense_or_perf_action(sense_act, &action),
             IslandAction::DismissAlert(id) => {
@@ -510,7 +664,7 @@ impl IslandModuleHub {
             daily: daily_snap,
             ai: if flags.ai { self.ai.snapshot() } else { Default::default() },
             perf,
-            devices: if flags.devices || flags.messages {
+            devices: if flags.devices || flags.messages || flags.privacy {
                 self.sense.snapshot()
             } else {
                 Default::default()
@@ -521,7 +675,7 @@ impl IslandModuleHub {
             lunar_short,
             weather_text,
             focus_remaining_text,
-            album_accent_rgb: None,
+            album_accent_rgb: self.current_album_accent_rgb(),
         };
         *self
             .cached_snapshot
@@ -594,292 +748,6 @@ impl IslandModuleHub {
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Feeds `MailService::take_extracted_invites()` into `DailyService::ingest_mail_ics_invite`
-    /// and executes pending OTP copy, HTTPS link open, and full-reader file launch requests.
-    pub(crate) fn drain_mail_side_effects(&self) {
-        let invites = self.mail.take_extracted_invites();
-        for ev in invites {
-            if ev.ignored {
-                continue;
-            }
-            let raw_ics = calendar_event_to_ics(&ev);
-            let _ = self.daily.ingest_mail_ics_invite(&raw_ics, &ev.source_label);
-        }
-        if let Some(code) = self.mail.take_pending_copy_otp() {
-            let _ = copy_text_to_clipboard(&code);
-        }
-        if let Some(url) = self.mail.take_pending_open_url()
-            && url
-                .get(..8)
-                .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
-            && !self.is_headless
-        {
-            let _ = open_path_safely(Path::new(&url));
-        }
-        if let Some(mail_id) = self.mail.take_pending_full_reader()
-            && let Some(detail) = self
-                .mail
-                .snapshot()
-                .selected_detail
-                .filter(|d| d.mail_id == mail_id)
-        {
-            let text = format_mail_reader_text(&detail);
-            let path = std::env::temp_dir().join("NanoDock_MailReader.txt");
-            if std::fs::write(&path, text).is_ok() {
-                if !self.is_headless {
-                    let _ = open_path_safely(&path);
-                }
-                let body = if detail.subject.trim().is_empty() {
-                    "(无主题)".to_owned()
-                } else {
-                    detail.subject.clone()
-                };
-                self.set_info_alert(
-                    format!("mail:reader:{mail_id}"),
-                    "已打开完整邮件阅读",
-                    body,
-                );
-            }
-        }
-    }
-
-    fn apply_fine_grained_prefs(&self, prefs: &NanoIslandPreferences) {
-        self.mail
-            .set_otp_auto_hide_policy(OtpAutoHidePolicy::from_secs(prefs.mail_otp_auto_hide_secs));
-        self.mail.set_otp_only_notify(prefs.mail_otp_only_notify);
-        self.mail.set_sync_actions_to_server(prefs.mail_sync_to_server);
-        self.daily
-            .set_remind_before_mins(prefs.daily_remind_before_mins);
-
-        let dev_on = prefs.enabled && prefs.enable_devices;
-        let msg_on = prefs.enabled && prefs.enable_messages;
-        self.sense.update_config(SenseServiceConfig {
-            enable_im_monitor: msg_on,
-            im_show_preview: prefs.im_show_preview,
-            enable_privacy_monitor: msg_on,
-            enable_wireless_monitor: dev_on,
-            wireless_low_battery_threshold: prefs.wireless_low_battery_threshold.clamp(5, 50) as u8,
-            enable_input_hud: msg_on,
-            enable_online_lyrics: prefs.enabled && prefs.show_media_lyrics,
-            ..SenseServiceConfig::default()
-        });
-    }
-
-    fn handle_sense_or_perf_action(&self, sense_act: &SenseAction, full: &IslandAction) -> bool {
-        match sense_act {
-            SenseAction::SetPerfSubTab(tab) => {
-                {
-                    let mut st = self.lock_state();
-                    st.perf_subtab = (*tab).min(1);
-                    st.cached_perf.active_subtab = st.perf_subtab;
-                }
-                self.sample_perf_if_due(true);
-                true
-            }
-            SenseAction::OpenNanoMonitor => {
-                if let Some(rt) = self.upgrade_runtime() {
-                    rt.open_monitor_window(None);
-                }
-                true
-            }
-            SenseAction::ReleaseDevPort { pid, port } => {
-                self.release_dev_port(*pid, *port);
-                true
-            }
-            SenseAction::CancelLiveActivity(task_id) => {
-                self.live_activities.cancel_activity(task_id)
-            }
-            _ => self.sense.handle_action(full),
-        }
-    }
-
-    fn release_dev_port(&self, pid: u32, port: u16) {
-        if is_protected_dev_port_pid(pid) {
-            self.set_info_alert(
-                format!("perf:protected:{pid}:{port}"),
-                "已拦截端口释放",
-                format!("PID {pid}（端口 {port}）属于受保护的系统或核心进程，禁止终止"),
-            );
-            return;
-        }
-        match terminate_process_safe(pid, None) {
-            Ok(()) => {
-                self.set_info_alert(
-                    format!("perf:released:{pid}:{port}"),
-                    "开发端口已释放",
-                    format!("已安全结束占用端口 {port} 的进程 (PID {pid})"),
-                );
-                self.sample_perf_if_due(true);
-            }
-            Err(err) => {
-                self.set_info_alert(
-                    format!("perf:release-err:{pid}:{port}"),
-                    "释放端口失败",
-                    format!("无法结束 PID {pid}（端口 {port}）：{err}"),
-                );
-            }
-        }
-    }
-
-    fn set_info_alert(&self, id: String, title: &str, body: String) {
-        let banner = IslandAlertBanner {
-            id,
-            kind: IslandAlertKind::Info,
-            title: title.to_owned(),
-            body,
-            action_label: None,
-            action_payload: None,
-            ttl_secs: 4,
-        };
-        let ttl = Duration::from_secs(u64::from(banner.ttl_secs.max(1)));
-        let mut st = self.lock_state();
-        st.active_alert = Some(banner);
-        st.active_alert_expires_at = Some(Instant::now() + ttl);
-    }
-
-    fn expire_active_alert_if_due(&self) {
-        let mut st = self.lock_state();
-        Self::expire_active_alert_locked(&mut st);
-    }
-
-    fn expire_active_alert_locked(st: &mut HubMutableState) {
-        if st
-            .active_alert_expires_at
-            .is_some_and(|expires_at| Instant::now() >= expires_at)
-        {
-            st.active_alert = None;
-            st.active_alert_expires_at = None;
-        }
-    }
-
-    fn resolve_weather_text(&self) -> String {
-        let Some(rt) = self.upgrade_runtime() else {
-            return String::new();
-        };
-        match extract_cached_weather_text(&rt) {
-            Ok(Some(text)) => {
-                let mut st = self.lock_state();
-                st.cached_weather_text = text.clone();
-                text
-            }
-            Ok(None) => {
-                let mut st = self.lock_state();
-                st.cached_weather_text.clear();
-                String::new()
-            }
-            Err(()) => self.lock_state().cached_weather_text.clone(),
-        }
-    }
-
-    fn dispatch_alert_payload(&self, payload: &str, full: &IslandAction) -> bool {
-        if let Some(code) = payload.strip_prefix("copy_otp:") {
-            let _ = copy_text_to_clipboard(code.trim());
-            return true;
-        }
-        if payload.starts_with("open_mail:") {
-            let handled = self.mail.handle_action(full);
-            self.drain_mail_side_effects();
-            if let Some(handle) = self
-                .island_handle
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-            {
-                handle.update(|st, tx| {
-                    st.open_page_and_expand("__mail__");
-                    tx.wake_after(Duration::ZERO);
-                });
-            }
-            return handled;
-        }
-        let trimmed = payload.trim();
-        if trimmed
-            .get(..8)
-            .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
-        {
-            if !self.is_headless {
-                let _ = open_path_safely(Path::new(trimmed));
-            }
-            return true;
-        }
-        self.daily.handle_action(full)
-            || self.ai.handle_action(full)
-            || self.sense.handle_action(full)
-    }
-
-    fn dismiss_alert(&self, alert_id: &str) {
-        let mut st = self.lock_state();
-        if st.active_alert.as_ref().is_some_and(|a| a.id == alert_id) {
-            st.active_alert = None;
-            st.active_alert_expires_at = None;
-        }
-        if !alert_id.is_empty() && !st.dismissed_alert_ids.iter().any(|id| id == alert_id) {
-            if st.dismissed_alert_ids.len() >= MAX_DISMISSED_ALERT_IDS {
-                st.dismissed_alert_ids.remove(0);
-            }
-            st.dismissed_alert_ids.push(alert_id.to_owned());
-        }
-    }
-
-    fn collect_service_alerts(&self) {
-        let mut incoming = Vec::new();
-        incoming.extend(self.mail.take_alerts());
-        incoming.extend(self.daily.take_alerts());
-        incoming.extend(self.ai.take_alerts());
-        incoming.extend(self.sense.take_alerts());
-        if incoming.is_empty() {
-            return;
-        }
-        let mut st = self.lock_state();
-        Self::expire_active_alert_locked(&mut st);
-        for banner in incoming {
-            if st.dismissed_alert_ids.iter().any(|id| id == &banner.id) {
-                continue;
-            }
-            let replace = st
-                .active_alert
-                .as_ref()
-                .is_none_or(|cur| banner.kind.priority() >= cur.kind.priority());
-            if replace {
-                let ttl = Duration::from_secs(u64::from(banner.ttl_secs.max(1)));
-                st.active_alert = Some(banner);
-                st.active_alert_expires_at = Some(Instant::now() + ttl);
-            }
-        }
-    }
-
-    fn sample_perf_if_due(&self, force: bool) {
-        let (subtab, include_details) = {
-            let st = self.lock_state();
-            if !st.flags.perf {
-                return;
-            }
-            if !force
-                && st
-                    .last_perf_sample
-                    .is_some_and(|prev| prev.elapsed() < PERF_MIN_SAMPLE_INTERVAL)
-            {
-                return;
-            }
-            let subtab = st.perf_subtab;
-            (subtab, force || subtab == 1)
-        };
-        let rt = self.upgrade_runtime();
-        let perf = {
-            let mut sampler_guard = self
-                .perf_sampler
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let sampler = sampler_guard.get_or_insert_with(SysmonSampler::new);
-            sample_sys_perf_snapshot(sampler, subtab, include_details, rt.as_deref())
-        };
-        let mut st = self.lock_state();
-        if st.flags.perf {
-            st.cached_perf = perf;
-            st.last_perf_sample = Some(Instant::now());
-        }
-    }
-
     fn start_coordinator_ticker(self: &Arc<Self>) {
         if self.ticker_running.swap(true, Ordering::AcqRel) {
             return;
@@ -926,9 +794,9 @@ impl IslandModuleHub {
 
     fn coordinator_tick_once(&self) {
         self.expire_active_alert_if_due();
-        let (daily_on, perf_on) = {
+        let (daily_on, perf_on, network_on, media_on) = {
             let st = self.lock_state();
-            (st.flags.daily, st.flags.perf)
+            (st.flags.daily, st.flags.perf, st.flags.network, st.flags.media)
         };
         if daily_on {
             self.daily.tick(current_unix_secs());
@@ -936,10 +804,16 @@ impl IslandModuleHub {
         if perf_on {
             self.sample_perf_if_due(false);
         }
+        if network_on {
+            self.trigger_network_rtt_probe(false);
+        }
+        if media_on {
+            self.push_live_media_to_runtime();
+        }
         self.push_snapshot_to_ui();
     }
 
-    fn upgrade_runtime(&self) -> Option<Arc<ShellRuntime>> {
+    pub(super) fn upgrade_runtime(&self) -> Option<Arc<ShellRuntime>> {
         self.runtime
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -947,7 +821,7 @@ impl IslandModuleHub {
             .and_then(Weak::upgrade)
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, HubMutableState> {
+    pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, HubMutableState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

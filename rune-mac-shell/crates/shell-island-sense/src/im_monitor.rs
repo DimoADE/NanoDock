@@ -11,10 +11,20 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use shell_island_core::{ImAppKind, ImUnreadEntry, IslandAlertBanner, IslandAlertKind};
 
+use crate::im_classify::{
+    app_key, entry_id_for_window, extract_account_suffix, sanitize_notification_preview,
+    truncate_chars,
+};
+pub use crate::im_classify::{
+    classify_im_app_id, classify_im_window, classify_im_window_with_exe,
+    extract_unread_count_from_title, mask_verification_codes,
+};
 use crate::im_win32::{enumerate_live_im_windows, is_window_alive};
-pub use crate::im_win32::focus_window;
+pub use crate::im_win32::{classify_hwnd_im_app, focus_im_window, focus_window};
 
-const MAX_PREVIEW_CHARS: usize = 48;
+const fn default_true() -> bool {
+    true
+}
 
 /// Runtime configuration for [`ImMonitor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +34,16 @@ pub struct ImMonitorConfig {
     pub show_preview: bool,
     /// Automatically clears unread count when the user focuses that IM window.
     pub auto_clear_on_focus: bool,
+    #[serde(default = "default_true")]
+    pub enable_wechat: bool,
+    #[serde(default = "default_true")]
+    pub enable_qq: bool,
+    #[serde(default = "default_true")]
+    pub enable_wecom: bool,
+    #[serde(default = "default_true")]
+    pub enable_feishu: bool,
+    #[serde(default = "default_true")]
+    pub enable_dingtalk: bool,
 }
 
 impl Default for ImMonitorConfig {
@@ -32,6 +52,27 @@ impl Default for ImMonitorConfig {
             enabled: true,
             show_preview: false,
             auto_clear_on_focus: true,
+            enable_wechat: true,
+            enable_qq: true,
+            enable_wecom: true,
+            enable_feishu: true,
+            enable_dingtalk: true,
+        }
+    }
+}
+
+impl ImMonitorConfig {
+    /// Returns `true` if IM monitoring is globally enabled and `app`'s individual switch is on.
+    pub const fn is_app_enabled(&self, app: ImAppKind) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match app {
+            ImAppKind::WeChat => self.enable_wechat,
+            ImAppKind::Qq => self.enable_qq,
+            ImAppKind::WeCom => self.enable_wecom,
+            ImAppKind::Feishu => self.enable_feishu,
+            ImAppKind::DingTalk => self.enable_dingtalk,
         }
     }
 }
@@ -95,6 +136,13 @@ impl ImMonitor {
                 tracked.entry.preview_text = None;
             }
         }
+        if config.enabled {
+            self.entries
+                .retain(|_, tracked| config.is_app_enabled(tracked.entry.app));
+            if !config.enable_wechat {
+                self.wechat_slots.clear();
+            }
+        }
         self.config = config;
     }
 
@@ -144,13 +192,17 @@ impl ImMonitor {
         let mut alerts = Vec::new();
         let wechat_count = samples
             .iter()
-            .filter(|s| s.app == ImAppKind::WeChat && s.hwnd != 0)
+            .filter(|s| {
+                s.app == ImAppKind::WeChat
+                    && s.hwnd != 0
+                    && self.config.is_app_enabled(ImAppKind::WeChat)
+            })
             .map(|s| s.hwnd)
             .collect::<HashSet<_>>()
             .len();
 
         for sample in samples {
-            if sample.hwnd == 0 {
+            if sample.hwnd == 0 || !self.config.is_app_enabled(sample.app) {
                 continue;
             }
             let id = entry_id_for_window(sample.app, sample.hwnd);
@@ -160,19 +212,18 @@ impl ImMonitor {
 
             let title_unread = extract_unread_count_from_title(&sample.title);
             let label = self.build_account_label(sample, wechat_count);
-            if let Some(alert) =
-                self.upsert_window_entry(id, sample, label, title_unread)
-            {
+            if let Some(alert) = self.upsert_window_entry(id, sample, label, title_unread) {
                 alerts.push(alert);
             }
         }
 
-        // Prune closed window-backed entries while keeping standalone notification entries
-        // and unread flash-originated entries (which may belong to tray-hidden IM windows).
+        // Prune closed window-backed entries and entries belonging to disabled apps, while
+        // keeping standalone notification entries and unread flash-originated entries.
         self.entries.retain(|id, tracked| {
-            tracked.entry.target_hwnd == 0
-                || seen_ids.contains(id)
-                || (tracked.pinned_by_flash && tracked.entry.unread_count > 0)
+            self.config.is_app_enabled(tracked.entry.app)
+                && (tracked.entry.target_hwnd == 0
+                    || seen_ids.contains(id)
+                    || (tracked.pinned_by_flash && tracked.entry.unread_count > 0))
         });
 
         let live_wechat_hwnds: HashSet<isize> = self
@@ -208,10 +259,7 @@ impl ImMonitor {
             } else if title_unread > tracked.last_window_unread {
                 emit_delta = title_unread.saturating_sub(tracked.last_window_unread);
                 tracked.entry.unread_count = tracked.entry.unread_count.max(title_unread);
-            } else if title_unread == 0
-                && tracked.last_window_unread > 0
-                && !sample.is_iconic
-            {
+            } else if title_unread == 0 && tracked.last_window_unread > 0 && !sample.is_iconic {
                 tracked.entry.unread_count = 0;
                 tracked.pinned_by_flash = false;
             } else if !sample.is_foreground
@@ -294,11 +342,6 @@ impl ImMonitor {
     }
 
     /// Ingests an external Windows Push Notification (WPN) summary from `shell-app`.
-    ///
-    /// - Returns `None` if `app_id` does not belong to a supported IM client or monitor is disabled.
-    /// - When `config.show_preview == false` (default), `body` is discarded and `preview_text`
-    ///   remains `None`.
-    /// - When `config.show_preview == true`, verification-code digit runs in `body` are masked.
     pub fn ingest_notification(
         &mut self,
         app_id: &str,
@@ -323,6 +366,9 @@ impl ImMonitor {
         }
         let app = classify_im_app_id(app_id, app_name)
             .or_else(|| classify_im_app_id(app_id, title))?;
+        if !self.config.is_app_enabled(app) {
+            return None;
+        }
         let preview = if self.config.show_preview {
             sanitize_notification_preview(body)
         } else {
@@ -395,12 +441,15 @@ impl ImMonitor {
 
         let title_unread = extract_unread_count_from_title(title);
         if hwnd != 0
-            && let Some(existing_id) = self
+            && let Some((existing_id, existing_app)) = self
                 .entries
                 .values()
                 .find(|t| t.entry.target_hwnd == hwnd)
-                .map(|t| t.entry.id.clone())
+                .map(|t| (t.entry.id.clone(), t.entry.app))
         {
+            if !self.config.is_app_enabled(existing_app) {
+                return None;
+            }
             let tracked = self.entries.get_mut(&existing_id)?;
             if tracked.is_foreground {
                 return None;
@@ -420,7 +469,11 @@ impl ImMonitor {
         }
 
         let app = classify_im_app_id(app_id_or_exe, title)
-            .or_else(|| classify_im_window("", title))?;
+            .or_else(|| classify_im_window("", title))
+            .or_else(|| classify_hwnd_im_app(hwnd).map(|(kind, _)| kind))?;
+        if !self.config.is_app_enabled(app) {
+            return None;
+        }
 
         if hwnd != 0 {
             let id = entry_id_for_window(app, hwnd);
@@ -563,12 +616,30 @@ impl ImMonitor {
         true
     }
 
+    /// Clears all active IM unread badges (called by `SenseAction::ClearAllImUnreads`).
+    pub fn clear_all_unreads(&mut self) -> bool {
+        let mut changed = false;
+        self.entries.retain(|_, tracked| {
+            if tracked.entry.unread_count > 0
+                || tracked.entry.preview_text.is_some()
+                || tracked.pinned_by_flash
+            {
+                changed = true;
+            }
+            tracked.entry.unread_count = 0;
+            tracked.entry.preview_text = None;
+            tracked.pinned_by_flash = false;
+            tracked.entry.target_hwnd != 0
+        });
+        changed
+    }
+
     /// Returns all currently active IM unread entries (sorted by unread count desc, then id).
     pub fn unread_entries(&self) -> Vec<ImUnreadEntry> {
         let mut out: Vec<ImUnreadEntry> = self
             .entries
             .values()
-            .filter(|t| t.entry.unread_count > 0)
+            .filter(|t| t.entry.unread_count > 0 && self.config.is_app_enabled(t.entry.app))
             .map(|t| t.entry.clone())
             .collect();
         out.sort_by(|a, b| {
@@ -584,372 +655,10 @@ impl ImMonitor {
         let mut out: Vec<ImUnreadEntry> = self
             .entries
             .values()
+            .filter(|t| self.config.is_app_enabled(t.entry.app))
             .map(|t| t.entry.clone())
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
-}
-
-/// Classifies a top-level Win32 window into an [`ImAppKind`] strictly from its class name
-/// and window title metadata (excluding browsers and login dialogs).
-pub fn classify_im_window(class_name: &str, title: &str) -> Option<ImAppKind> {
-    let class_trim = class_name.trim();
-    let title_trim = title.trim();
-    let class_low = class_trim.to_ascii_lowercase();
-    let title_low = title_trim.to_ascii_lowercase();
-
-    if is_browser_title(&title_low) || class_low.contains("login") {
-        return None;
-    }
-
-    // Check WeCom before WeChat so "企业微信" is never misclassified as WeChat.
-    if class_low.contains("wework")
-        || class_low.contains("wecom")
-        || title_trim.contains("企业微信")
-        || title_low.contains("wecom")
-        || title_low.contains("wxwork")
-    {
-        return Some(ImAppKind::WeCom);
-    }
-
-    if class_trim == "WeChatMainWndForPC"
-        || class_trim == "ChatWnd"
-        || class_low.starts_with("mmui::main")
-        || (class_low.starts_with("wechat") && !class_low.contains("tray"))
-        || ((class_low.starts_with("qt") || class_low.starts_with("mmui"))
-            && (title_trim.starts_with("微信") || title_low.starts_with("wechat")))
-    {
-        return Some(ImAppKind::WeChat);
-    }
-
-    if class_trim == "StandardFrame_DingTalk"
-        || class_low.contains("dingtalk")
-        || (is_electron_like_class(&class_low)
-            && (title_trim.contains("钉钉") || title_low.contains("dingtalk")))
-    {
-        return Some(ImAppKind::DingTalk);
-    }
-
-    if class_low.contains("feishu")
-        || class_low.contains("lark")
-        || (is_electron_like_class(&class_low)
-            && (title_trim.contains("飞书")
-                || title_low.contains("feishu")
-                || title_low.contains("lark")))
-    {
-        return Some(ImAppKind::Feishu);
-    }
-
-    if class_trim == "TXGuiFoundation"
-        || (is_electron_like_class(&class_low)
-            && (title_low == "qq"
-                || title_low.starts_with("qq ")
-                || title_low.starts_with("qq(")
-                || title_low.starts_with("qq（")
-                || title_low.contains(" - qq")))
-    {
-        return Some(ImAppKind::Qq);
-    }
-
-    None
-}
-
-/// Classifies a top-level Win32 window into an [`ImAppKind`] using window class, title,
-/// and process executable basename (e.g. `Weixin.exe`, `QQ.exe`, `TIM.exe`, `Feishu.exe`),
-/// while filtering out helper, login, tray, tooltip, toast, splash, and empty-title windows.
-pub fn classify_im_window_with_exe(
-    class_name: &str,
-    title: &str,
-    exe_name: &str,
-) -> Option<ImAppKind> {
-    let class_low = class_name.trim().to_ascii_lowercase();
-    if is_non_main_im_window_class(&class_low) {
-        return None;
-    }
-    if let Some(app) = classify_im_window(class_name, title) {
-        return Some(app);
-    }
-
-    let title_trim = title.trim();
-    if title_trim.is_empty() {
-        return None;
-    }
-    let title_low = title_trim.to_ascii_lowercase();
-    if is_browser_title(&title_low) {
-        return None;
-    }
-
-    classify_im_exe_name(exe_name)
-}
-
-fn classify_im_exe_name(exe_name: &str) -> Option<ImAppKind> {
-    let base = exe_name
-        .trim()
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "wxwork.exe" | "wework.exe" | "wecom.exe" => Some(ImAppKind::WeCom),
-        "weixin.exe" | "wechat.exe" => Some(ImAppKind::WeChat),
-        "qq.exe" | "tim.exe" => Some(ImAppKind::Qq),
-        "feishu.exe" | "lark.exe" => Some(ImAppKind::Feishu),
-        "dingtalk.exe" => Some(ImAppKind::DingTalk),
-        _ => None,
-    }
-}
-
-fn is_non_main_im_window_class(class_low: &str) -> bool {
-    class_low.contains("login")
-        || class_low.contains("tray")
-        || class_low.contains("tooltip")
-        || class_low.contains("toast")
-        || class_low.contains("splash")
-}
-
-/// Maps a WPN `app_id` (AUMID / executable / display name) and optional `title`/`app_name`
-/// to an [`ImAppKind`].
-pub fn classify_im_app_id(app_id: &str, title: &str) -> Option<ImAppKind> {
-    let id_low = app_id.trim().to_ascii_lowercase();
-    let title_low = title.trim().to_ascii_lowercase();
-
-    if is_browser_app_id(&id_low) {
-        return None;
-    }
-
-    // Check WeCom before WeChat so "企业微信" is never misclassified as WeChat.
-    if id_low.contains("wework")
-        || id_low.contains("wxwork")
-        || id_low.contains("wecom")
-        || app_id.contains("企业微信")
-        || (!is_browser_title(&title_low)
-            && (title_low.contains("wework")
-                || title_low.contains("wxwork")
-                || title_low.contains("wecom")
-                || title.contains("企业微信")))
-    {
-        return Some(ImAppKind::WeCom);
-    }
-
-    if id_low.contains("wechat")
-        || id_low.contains("weixin")
-        || app_id.contains("微信")
-        || (!is_browser_title(&title_low)
-            && (title_low.contains("wechat")
-                || title_low.contains("weixin")
-                || title.contains("微信")))
-    {
-        return Some(ImAppKind::WeChat);
-    }
-
-    if id_low.contains("feishu")
-        || id_low.contains("lark")
-        || id_low.contains("bytedance.feishu")
-        || app_id.contains("飞书")
-        || (!is_browser_title(&title_low)
-            && (title_low.contains("feishu")
-                || contains_ascii_word(&title_low, "lark")
-                || title.contains("飞书")))
-    {
-        return Some(ImAppKind::Feishu);
-    }
-
-    if id_low.contains("dingtalk")
-        || id_low.contains("alibaba.dingtalk")
-        || app_id.contains("钉钉")
-        || (!is_browser_title(&title_low)
-            && (title_low.contains("dingtalk") || title.contains("钉钉")))
-    {
-        return Some(ImAppKind::DingTalk);
-    }
-
-    if !is_non_im_qq_text(&id_low) && !is_non_im_qq_text(&title_low) {
-        let id_is_qq = id_low.contains("tencent.qq")
-            || id_low.contains("tencent.tim")
-            || id_low.contains("qq.exe")
-            || id_low.contains("tim.exe")
-            || id_low.contains("qqnt")
-            || contains_ascii_word(&id_low, "qq");
-        let title_is_qq = !is_browser_title(&title_low)
-            && (title_low.contains("qqnt")
-                || title_low.contains("qq.exe")
-                || title_low.contains("tim.exe")
-                || contains_ascii_word(&title_low, "qq"));
-        if id_is_qq || title_is_qq {
-            return Some(ImAppKind::Qq);
-        }
-    }
-
-    None
-}
-
-fn contains_ascii_word(haystack_low: &str, word_low: &str) -> bool {
-    haystack_low
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| token == word_low)
-}
-
-fn is_browser_app_id(id_low: &str) -> bool {
-    id_low.contains("chrome.exe")
-        || id_low.contains("msedge.exe")
-        || id_low.contains("firefox.exe")
-        || id_low.contains("brave.exe")
-        || id_low.contains("vivaldi.exe")
-        || id_low.contains("google.chrome")
-        || id_low.contains("microsoft.microsoftedge")
-}
-
-fn is_non_im_qq_text(text_low: &str) -> bool {
-    text_low.contains("qqmusic")
-        || text_low.contains("qq音乐")
-        || text_low.contains("qqbrowser")
-        || text_low.contains("qq浏览器")
-        || text_low.contains("qqmail")
-        || text_low.contains("qq邮箱")
-        || text_low.contains("qqplayer")
-        || text_low.contains("qq影音")
-        || text_low.contains("qqpinyin")
-        || text_low.contains("qq输入法")
-        || text_low.contains("qqgame")
-        || text_low.contains("qq游戏")
-}
-
-/// Extracts an unread badge number embedded in a window title such as `"微信 (3)"`,
-/// `"[12] 飞书"`, or `"钉钉（99+）"`.
-pub fn extract_unread_count_from_title(title: &str) -> u32 {
-    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')] {
-        let mut rest = title;
-        while let Some((_, after_open)) = rest.split_once(open) {
-            let Some((inside, after_close)) = after_open.split_once(close) else {
-                break;
-            };
-            let cleaned = inside.trim().trim_end_matches('+');
-            if !cleaned.is_empty()
-                && cleaned.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(count) = cleaned.parse::<u32>()
-                && count > 0
-            {
-                return count;
-            }
-            rest = after_close;
-        }
-    }
-    0
-}
-
-/// Masks 4–8 digit verification-code sequences inside notification preview text so OTP codes
-/// are never leaked in plain text inside IM micro-alerts.
-pub fn mask_verification_codes(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() {
-            let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let len = i - start;
-            let prev_alnum = start > 0 && chars[start - 1].is_ascii_alphanumeric();
-            let next_alnum = i < chars.len() && chars[i].is_ascii_alphanumeric();
-            if (4..=8).contains(&len) && !prev_alnum && !next_alnum {
-                for _ in 0..len {
-                    out.push('*');
-                }
-            } else {
-                for &c in &chars[start..i] {
-                    out.push(c);
-                }
-            }
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn sanitize_notification_preview(body: &str) -> Option<String> {
-    let compact: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.is_empty() {
-        return None;
-    }
-    let masked = mask_verification_codes(&compact);
-    Some(truncate_chars(&masked, MAX_PREVIEW_CHARS))
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}…")
-    } else {
-        taken
-    }
-}
-
-fn is_browser_title(title_low: &str) -> bool {
-    title_low.contains("google chrome")
-        || title_low.contains("microsoft edge")
-        || title_low.contains("mozilla firefox")
-        || title_low.contains("brave")
-        || title_low.contains("vivaldi")
-}
-
-fn is_electron_like_class(class_low: &str) -> bool {
-    class_low.starts_with("chrome_widgetwin") || class_low.starts_with("qt")
-}
-
-fn entry_id_for_window(app: ImAppKind, hwnd: isize) -> String {
-    format!("{}:{hwnd}", app_key(app))
-}
-
-const fn app_key(app: ImAppKind) -> &'static str {
-    match app {
-        ImAppKind::WeChat => "wechat",
-        ImAppKind::Qq => "qq",
-        ImAppKind::Feishu => "feishu",
-        ImAppKind::DingTalk => "dingtalk",
-        ImAppKind::WeCom => "wecom",
-    }
-}
-
-fn extract_account_suffix(title: &str, app: ImAppKind) -> Option<String> {
-    let cleaned = strip_unread_brackets(title);
-    for sep in [" - ", " — ", " | "] {
-        if let Some((left, right)) = cleaned.split_once(sep) {
-            let l = left.trim();
-            let r = right.trim();
-            let app_name = app.display_name();
-            if l.eq_ignore_ascii_case(app_name) && !r.is_empty() {
-                return Some(truncate_chars(r, 16));
-            }
-            if r.eq_ignore_ascii_case(app_name) && !l.is_empty() {
-                return Some(truncate_chars(l, 16));
-            }
-        }
-    }
-    None
-}
-
-fn strip_unread_brackets(title: &str) -> String {
-    let mut out = title.trim().to_owned();
-    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')] {
-        while let Some(start) = out.find(open) {
-            let Some(rel_end) = out[start..].find(close) else {
-                break;
-            };
-            let end = start + rel_end + close.len_utf8();
-            let inside = out[start + open.len_utf8()..start + rel_end]
-                .trim()
-                .trim_end_matches('+');
-            if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) {
-                out.replace_range(start..end, "");
-            } else {
-                break;
-            }
-        }
-    }
-    out.trim().to_owned()
 }

@@ -1,18 +1,16 @@
-//! Polymorphic Rune [`TxHandler`] dispatchers shared by NanoIsland v2 pages so the exact same
-//! page renderers work interactively inside the main island ([`NanoIslandState`]), standalone
+//! Polymorphic Rune handlers shared by all 14 NanoIsland v3 pages so the exact same page
+//! renderers work interactively inside the main island ([`NanoIslandState`]), standalone
 //! detached full cards ([`DetachedIslandState`]), and Widget Library previews.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{Tx, TxHandler};
-use shell_island_core::IslandAction;
+use rune::{Drag, DragHandler, EditLens, Phase, TextEdit, Tx, TxHandler, WheelEvent, WheelHandler};
+use shell_island_core::{DailyAction, IslandAction, TodoRepeatRule};
 
 use crate::island::detached::DetachedIslandState;
 use crate::island::state::NanoIslandState;
 
-/// Dispatches an [`IslandAction`] on whichever island state owns the active window
-/// ([`NanoIslandState`] in the main island, [`DetachedIslandState`] in detached floating cards,
-/// or a safe no-op inside Widget Library gallery previews).
+/// Dispatches an [`IslandAction`] on whichever island state owns the active window.
 pub(crate) fn press_hub_action(action: IslandAction) -> TxHandler {
     TxHandler::from_erased(move |mut sa, tx: &mut Tx| {
         if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
@@ -26,6 +24,7 @@ pub(crate) fn press_hub_action(action: IslandAction) -> TxHandler {
 }
 
 /// Dynamic variant of [`press_hub_action`] for actions computed lazily at click time.
+#[allow(dead_code)]
 pub(crate) fn press_hub_action_with<F>(make: F) -> TxHandler
 where
     F: Fn() -> IslandAction + 'static,
@@ -97,12 +96,191 @@ pub(crate) fn press_media_next() -> TxHandler {
 }
 
 pub(crate) fn press_toggle_lyrics() -> TxHandler {
+    press_hub_action(IslandAction::MediaToggleLyricsPanel)
+}
+
+pub(crate) fn press_toggle_media_volume() -> TxHandler {
     TxHandler::from_erased(|mut sa, tx: &mut Tx| {
         if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
-            state.show_lyrics_panel = !state.show_lyrics_panel;
+            state.media_volume_open = !state.media_volume_open;
             tx.wake_after(Duration::ZERO);
         } else if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
-            det.show_lyrics_panel = !det.show_lyrics_panel;
+            det.media_volume_open = !det.media_volume_open;
+            tx.wake_after(Duration::ZERO);
+        }
+    })
+}
+
+/// Clickable / draggable seek handler computing normalized basis points (`0..=10000`).
+pub(crate) fn drag_media_seek() -> DragHandler {
+    DragHandler::from_erased(|mut sa, d: &mut Drag, tx: &mut Tx| {
+        if d.phase == Phase::Up && d.cancelled() {
+            return;
+        }
+        let w = d.w.max(1.0);
+        let frac = (d.x / w).clamp(0.0, 1.0);
+        let bps = (frac * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+            if let Some(m) = &mut state.media {
+                m.progress_01 = frac;
+                if m.duration_secs > 0 {
+                    m.elapsed_secs = (m.duration_secs as f32 * frac).round() as u32;
+                }
+            }
+            if matches!(d.phase, Phase::Down | Phase::Up) {
+                state.dispatch_hub_action(IslandAction::MediaSeekBps(bps));
+            }
+            tx.wake_after(Duration::ZERO);
+        } else if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
+            if let Some(m) = &mut det.media_fallback {
+                m.progress_01 = frac;
+                if m.duration_secs > 0 {
+                    m.elapsed_secs = (m.duration_secs as f32 * frac).round() as u32;
+                }
+            }
+            if matches!(d.phase, Phase::Down | Phase::Up) {
+                det.dispatch_hub_action(IslandAction::MediaSeekBps(bps));
+            }
+            tx.wake_after(Duration::ZERO);
+        }
+    })
+}
+
+/// Clickable / draggable volume slider handler emitting `MediaSetVolumePercent(0..=100)`.
+pub(crate) fn drag_media_volume() -> DragHandler {
+    DragHandler::from_erased(|mut sa, d: &mut Drag, tx: &mut Tx| {
+        if d.phase == Phase::Up && d.cancelled() {
+            return;
+        }
+        let frac = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+        let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+            state.dispatch_hub_action(IslandAction::MediaSetVolumePercent(pct));
+            tx.wake_after(Duration::ZERO);
+        } else if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
+            det.dispatch_hub_action(IslandAction::MediaSetVolumePercent(pct));
+            tx.wake_after(Duration::ZERO);
+        }
+    })
+}
+
+/// Mouse-wheel volume stepper (`±5%`) attached to the volume button / inline strip.
+pub(crate) fn wheel_media_volume() -> WheelHandler {
+    WheelHandler::from_erased(|mut sa, ev: WheelEvent, tx: &mut Tx| {
+        if !ev.dy.is_finite() || ev.dy.abs() < 0.05 {
+            return false;
+        }
+        let delta: i16 = if ev.dy > 0.0 { 5 } else { -5 };
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+            let cur = state.media.as_ref().map_or(70.0, |m| m.volume_01 * 100.0).round() as i16;
+            let next = (cur + delta).clamp(0, 100) as u8;
+            state.dispatch_hub_action(IslandAction::MediaSetVolumePercent(next));
+            tx.wake_after(Duration::ZERO);
+            return true;
+        }
+        if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
+            let cur = det.media_fallback.as_ref().map_or(70.0, |m| m.volume_01 * 100.0).round() as i16;
+            let next = (cur + delta).clamp(0, 100) as u8;
+            det.dispatch_hub_action(IslandAction::MediaSetVolumePercent(next));
+            tx.wake_after(Duration::ZERO);
+            return true;
+        }
+        false
+    })
+}
+
+pub(crate) fn edit_todo_draft() -> EditLens {
+    EditLens::from_erased_opt(|mut sa| {
+        if sa.reborrow().cast::<NanoIslandState>().is_some() {
+            return sa.cast::<NanoIslandState>().map(|s| &mut s.todo_draft);
+        }
+        sa.cast::<DetachedIslandState>().map(|d| &mut d.todo_draft)
+    })
+}
+
+pub(crate) fn submit_todo_draft() -> TxHandler {
+    TxHandler::from_erased(|mut sa, tx: &mut Tx| {
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+            let title = state.todo_draft.text.trim().to_owned();
+            if !title.is_empty() {
+                state.todo_draft = TextEdit::default();
+                state.dispatch_hub_action(IslandAction::Daily(DailyAction::AddTodo {
+                    title,
+                    repeat: TodoRepeatRule::Once,
+                    remind_at_unix_secs: None,
+                }));
+                tx.wake_after(Duration::ZERO);
+            }
+        } else if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
+            let title = det.todo_draft.text.trim().to_owned();
+            if !title.is_empty() {
+                det.todo_draft = TextEdit::default();
+                det.dispatch_hub_action(IslandAction::Daily(DailyAction::AddTodo {
+                    title,
+                    repeat: TodoRepeatRule::Once,
+                    remind_at_unix_secs: None,
+                }));
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+    })
+}
+
+pub(crate) fn edit_calendar_draft() -> EditLens {
+    EditLens::from_erased_opt(|mut sa| {
+        if sa.reborrow().cast::<NanoIslandState>().is_some() {
+            return sa.cast::<NanoIslandState>().map(|s| &mut s.calendar_draft);
+        }
+        sa.cast::<DetachedIslandState>().map(|d| &mut d.calendar_draft)
+    })
+}
+
+fn next_hour_unix_range() -> (i64, i64) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1_766_383_200, |d| d.as_secs() as i64);
+    let start = ((now / 3600) + 1) * 3600;
+    (start, start + 3600)
+}
+
+pub(crate) fn submit_calendar_draft() -> TxHandler {
+    TxHandler::from_erased(|mut sa, tx: &mut Tx| {
+        let (start_unix_secs, end_unix_secs) = next_hour_unix_range();
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+            let title = state.calendar_draft.text.trim().to_owned();
+            if !title.is_empty() {
+                state.calendar_draft = TextEdit::default();
+                state.dispatch_hub_action(IslandAction::Daily(DailyAction::AddLocalEvent {
+                    title,
+                    start_unix_secs,
+                    end_unix_secs,
+                    all_day: false,
+                }));
+                tx.wake_after(Duration::ZERO);
+            }
+        } else if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
+            let title = det.calendar_draft.text.trim().to_owned();
+            if !title.is_empty() {
+                det.calendar_draft = TextEdit::default();
+                det.dispatch_hub_action(IslandAction::Daily(DailyAction::AddLocalEvent {
+                    title,
+                    start_unix_secs,
+                    end_unix_secs,
+                    all_day: false,
+                }));
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+    })
+}
+
+pub(crate) fn press_select_ai_account(account_id: String) -> TxHandler {
+    TxHandler::from_erased(move |mut sa, tx: &mut Tx| {
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+            state.selected_ai_account_id = Some(account_id.clone());
+            tx.wake_after(Duration::ZERO);
+        } else if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
+            det.selected_ai_account_id = Some(account_id.clone());
             tx.wake_after(Duration::ZERO);
         }
     })

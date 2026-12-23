@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
 use rune::{El, Spring, TextStyle, Tx, col, el, icon, row, text};
-use shell_island_core::{ImAppKind, IslandAction, SenseAction};
+use shell_island_core::ImAppKind;
 
 use crate::brand_icons::render_im_app_icon;
 use crate::colors::IslandPalette;
@@ -278,7 +278,6 @@ pub fn render_im_side_wing(
             }
         })
         .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
-            state.dispatch_hub_action(IslandAction::Sense(SenseAction::SetMessagesSubTab(0)));
             let _ = state.expand_to_page(ISLAND_PAGE_MESSAGES);
             tx.wake_after(Duration::ZERO);
         })

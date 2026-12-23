@@ -1,0 +1,401 @@
+//! Action side-effects, fine-grained preference sync, alert lifecycle, performance sampling,
+//! and TCP RTT probe helpers for [`IslandModuleHub`].
+
+use std::path::Path;
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
+
+use shell_island_core::{
+    HealthReminderConfig, IslandAction, IslandAlertBanner, IslandAlertKind, IslandServiceProvider,
+    SenseAction,
+};
+use shell_island_mail::OtpAutoHidePolicy;
+use shell_island_sense::SenseServiceConfig;
+use shell_sysmon::{SysmonSampler, terminate_process_safe};
+use shell_win32::{NanoIslandPreferences, copy_text_to_clipboard, open_path_safely};
+
+use super::data_bridge::extract_cached_weather_text;
+use super::ecosystem_bridge::{
+    calendar_event_to_ics, format_mail_reader_text, is_protected_dev_port_pid,
+    sample_sys_perf_snapshot,
+};
+use super::module_hub::{ActiveFlags, HubMutableState, IslandModuleHub};
+
+const PERF_MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_500);
+const MAX_DISMISSED_ALERT_IDS: usize = 32;
+
+impl IslandModuleHub {
+    /// Feeds `MailService::take_extracted_invites()` into `DailyService::ingest_mail_ics_invite`
+    /// and executes pending OTP copy, HTTPS link open, and full-reader file launch requests.
+    pub(crate) fn drain_mail_side_effects(&self) {
+        let invites = self.mail.take_extracted_invites();
+        for ev in invites {
+            if ev.ignored {
+                continue;
+            }
+            let raw_ics = calendar_event_to_ics(&ev);
+            let _ = self.daily.ingest_mail_ics_invite(&raw_ics, &ev.source_label);
+        }
+        if let Some(code) = self.mail.take_pending_copy_otp() {
+            let _ = copy_text_to_clipboard(&code);
+        }
+        if let Some(url) = self.mail.take_pending_open_url()
+            && url
+                .get(..8)
+                .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+            && !self.is_headless
+        {
+            let _ = open_path_safely(Path::new(&url));
+        }
+        if let Some(mail_id) = self.mail.take_pending_full_reader()
+            && let Some(detail) = self
+                .mail
+                .snapshot()
+                .selected_detail
+                .filter(|d| d.mail_id == mail_id)
+        {
+            let text = format_mail_reader_text(&detail);
+            let path = std::env::temp_dir().join("NanoDock_MailReader.txt");
+            if std::fs::write(&path, text).is_ok() {
+                if !self.is_headless {
+                    let _ = open_path_safely(&path);
+                }
+                let body = if detail.subject.trim().is_empty() {
+                    "(无主题)".to_owned()
+                } else {
+                    detail.subject.clone()
+                };
+                self.set_info_alert(
+                    format!("mail:reader:{mail_id}"),
+                    "已打开完整邮件阅读",
+                    body,
+                );
+            }
+        }
+    }
+
+    pub(super) fn apply_fine_grained_prefs(&self, prefs: &NanoIslandPreferences) {
+        self.mail.set_otp_enabled(prefs.mail_otp_enabled);
+        self.mail
+            .set_otp_auto_hide_policy(OtpAutoHidePolicy::from_secs(prefs.mail_otp_auto_hide_secs));
+        self.mail.set_otp_only_notify(prefs.mail_otp_only_notify);
+        self.mail.set_sync_actions_to_server(prefs.mail_sync_to_server);
+        self.daily
+            .set_remind_before_mins(prefs.daily_remind_before_mins);
+        self.daily.set_health_config(HealthReminderConfig {
+            water_daily_goal_ml: prefs.health_water_goal_ml.clamp(500, 6000),
+            water_cup_ml: prefs.health_water_cup_ml.clamp(50, 1000),
+            sedentary_interval_mins: prefs.health_sedentary_mins.clamp(15, 180),
+            eye_care_interval_mins: prefs.health_eye_care_mins.clamp(10, 120),
+            ..HealthReminderConfig::default()
+        });
+
+        let want = ActiveFlags::from_prefs(prefs);
+        self.sense.update_config(SenseServiceConfig {
+            enable_im_monitor: want.messages,
+            im_show_preview: prefs.im_show_preview,
+            im_enable_wechat: prefs.im_enable_wechat,
+            im_enable_qq: prefs.im_enable_qq,
+            im_enable_wecom: prefs.im_enable_wecom,
+            im_enable_feishu: prefs.im_enable_feishu,
+            im_enable_dingtalk: prefs.im_enable_dingtalk,
+            enable_privacy_monitor: want.privacy,
+            enable_wireless_monitor: want.devices,
+            wireless_low_battery_threshold: prefs.wireless_low_battery_threshold.clamp(5, 50) as u8,
+            enable_input_hud: want.privacy,
+            enable_online_lyrics: want.media && prefs.media_online_lyrics,
+            ..SenseServiceConfig::default()
+        });
+
+        let mut media = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
+        media.source_mode = prefs.media_source_mode.min(6);
+        media.online_lyrics_enabled = prefs.media_online_lyrics;
+        media.lyric_offset_ms = prefs.media_lyric_offset_ms.clamp(-5000, 5000);
+    }
+
+    pub(super) fn handle_sense_or_perf_action(
+        &self,
+        sense_act: &SenseAction,
+        full: &IslandAction,
+    ) -> bool {
+        match sense_act {
+            SenseAction::SetPerfSubTab(tab) => {
+                {
+                    let mut st = self.lock_state();
+                    st.perf_subtab = (*tab).min(1);
+                    st.cached_perf.active_subtab = st.perf_subtab;
+                }
+                self.sample_perf_if_due(true);
+                true
+            }
+            SenseAction::OpenNanoMonitor => {
+                if let Some(rt) = self.upgrade_runtime() {
+                    rt.open_monitor_window(None);
+                }
+                true
+            }
+            SenseAction::ReleaseDevPort { pid, port } => {
+                self.release_dev_port(*pid, *port);
+                true
+            }
+            SenseAction::RefreshWireless => {
+                let handled = self.sense.handle_action(full);
+                if let Some(rt) = self.upgrade_runtime()
+                    && let Some(os_hub) = rt.os_services_hub()
+                {
+                    os_hub.refresh_bluetooth_devices_async();
+                }
+                handled
+            }
+            SenseAction::RefreshNetworkProxy => {
+                self.trigger_network_rtt_probe(true);
+                self.sample_perf_if_due(true);
+                true
+            }
+            SenseAction::ToggleCaptureExclude => {
+                if let Some(rt) = self.upgrade_runtime() {
+                    let _ = rt.commit_settings(|cfg| {
+                        cfg.preferences.island.exclude_from_capture =
+                            !cfg.preferences.island.exclude_from_capture;
+                    });
+                    rt.sync_island_preferences();
+                }
+                true
+            }
+            SenseAction::CancelLiveActivity(task_id) => {
+                self.live_activities.cancel_activity(task_id)
+            }
+            _ => self.sense.handle_action(full),
+        }
+    }
+
+    fn release_dev_port(&self, pid: u32, port: u16) {
+        if is_protected_dev_port_pid(pid) {
+            self.set_info_alert(
+                format!("perf:protected:{pid}:{port}"),
+                "已拦截端口释放",
+                format!("PID {pid}（端口 {port}）属于受保护的系统或核心进程，禁止终止"),
+            );
+            return;
+        }
+        match terminate_process_safe(pid, None) {
+            Ok(()) => {
+                self.set_info_alert(
+                    format!("perf:released:{pid}:{port}"),
+                    "开发端口已释放",
+                    format!("已安全结束占用端口 {port} 的进程 (PID {pid})"),
+                );
+                self.sample_perf_if_due(true);
+            }
+            Err(err) => {
+                self.set_info_alert(
+                    format!("perf:release-err:{pid}:{port}"),
+                    "释放端口失败",
+                    format!("无法结束 PID {pid}（端口 {port}）：{err}"),
+                );
+            }
+        }
+    }
+
+    pub(super) fn set_info_alert(&self, id: String, title: &str, body: String) {
+        let banner = IslandAlertBanner {
+            id,
+            kind: IslandAlertKind::Info,
+            title: title.to_owned(),
+            body,
+            action_label: None,
+            action_payload: None,
+            ttl_secs: 4,
+        };
+        let ttl = Duration::from_secs(u64::from(banner.ttl_secs.max(1)));
+        let mut st = self.lock_state();
+        st.active_alert = Some(banner);
+        st.active_alert_expires_at = Some(Instant::now() + ttl);
+    }
+
+    pub(super) fn expire_active_alert_if_due(&self) {
+        let mut st = self.lock_state();
+        Self::expire_active_alert_locked(&mut st);
+    }
+
+    pub(super) fn expire_active_alert_locked(st: &mut HubMutableState) {
+        if st
+            .active_alert_expires_at
+            .is_some_and(|expires_at| Instant::now() >= expires_at)
+        {
+            st.active_alert = None;
+            st.active_alert_expires_at = None;
+        }
+    }
+
+    pub(super) fn resolve_weather_text(&self) -> String {
+        let Some(rt) = self.upgrade_runtime() else {
+            return String::new();
+        };
+        match extract_cached_weather_text(&rt) {
+            Ok(Some(text)) => {
+                let mut st = self.lock_state();
+                st.cached_weather_text = text.clone();
+                text
+            }
+            Ok(None) => {
+                let mut st = self.lock_state();
+                st.cached_weather_text.clear();
+                String::new()
+            }
+            Err(()) => self.lock_state().cached_weather_text.clone(),
+        }
+    }
+
+    pub(super) fn dispatch_alert_payload(&self, payload: &str, full: &IslandAction) -> bool {
+        if let Some(code) = payload.strip_prefix("copy_otp:") {
+            let _ = copy_text_to_clipboard(code.trim());
+            return true;
+        }
+        if payload.starts_with("open_mail:") {
+            let handled = self.mail.handle_action(full);
+            self.drain_mail_side_effects();
+            if let Some(handle) = self
+                .island_handle
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                handle.update(|st, tx| {
+                    st.open_page_and_expand("__mail__");
+                    tx.wake_after(Duration::ZERO);
+                });
+            }
+            return handled;
+        }
+        let trimmed = payload.trim();
+        if trimmed
+            .get(..8)
+            .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+        {
+            if !self.is_headless {
+                let _ = open_path_safely(Path::new(trimmed));
+            }
+            return true;
+        }
+        self.daily.handle_action(full)
+            || self.ai.handle_action(full)
+            || self.sense.handle_action(full)
+    }
+
+    pub(super) fn dismiss_alert(&self, alert_id: &str) {
+        let mut st = self.lock_state();
+        if st.active_alert.as_ref().is_some_and(|a| a.id == alert_id) {
+            st.active_alert = None;
+            st.active_alert_expires_at = None;
+        }
+        if !alert_id.is_empty() && !st.dismissed_alert_ids.iter().any(|id| id == alert_id) {
+            if st.dismissed_alert_ids.len() >= MAX_DISMISSED_ALERT_IDS {
+                st.dismissed_alert_ids.remove(0);
+            }
+            st.dismissed_alert_ids.push(alert_id.to_owned());
+        }
+    }
+
+    pub(super) fn collect_service_alerts(&self) {
+        let mut incoming = Vec::new();
+        incoming.extend(self.mail.take_alerts());
+        incoming.extend(self.daily.take_alerts());
+        incoming.extend(self.ai.take_alerts());
+        incoming.extend(self.sense.take_alerts());
+        if incoming.is_empty() {
+            return;
+        }
+        let mut st = self.lock_state();
+        Self::expire_active_alert_locked(&mut st);
+        for banner in incoming {
+            if st.dismissed_alert_ids.iter().any(|id| id == &banner.id) {
+                continue;
+            }
+            let replace = st
+                .active_alert
+                .as_ref()
+                .is_none_or(|cur| banner.kind.priority() >= cur.kind.priority());
+            if replace {
+                let ttl = Duration::from_secs(u64::from(banner.ttl_secs.max(1)));
+                st.active_alert = Some(banner);
+                st.active_alert_expires_at = Some(Instant::now() + ttl);
+            }
+        }
+    }
+
+    pub(super) fn sample_perf_if_due(&self, force: bool) {
+        let (subtab, include_details) = {
+            let st = self.lock_state();
+            if !st.flags.perf {
+                return;
+            }
+            if !force
+                && st
+                    .last_perf_sample
+                    .is_some_and(|prev| prev.elapsed() < PERF_MIN_SAMPLE_INTERVAL)
+            {
+                return;
+            }
+            let subtab = st.perf_subtab;
+            (subtab, force || subtab == 1)
+        };
+        let rt = self.upgrade_runtime();
+        let cached_latency_ms = self.network_rtt.cached_latency_ms();
+        let perf = {
+            let mut sampler_guard = self
+                .perf_sampler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sampler = sampler_guard.get_or_insert_with(SysmonSampler::new);
+            sample_sys_perf_snapshot(
+                sampler,
+                subtab,
+                include_details,
+                rt.as_deref(),
+                cached_latency_ms,
+            )
+        };
+        let mut st = self.lock_state();
+        if st.flags.perf {
+            st.cached_perf = perf;
+            st.last_perf_sample = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn trigger_network_rtt_probe(&self, force: bool) {
+        if self.is_headless {
+            return;
+        }
+        let (network_on, tun_active) = {
+            let st = self.lock_state();
+            (st.flags.network, st.cached_perf.proxy.tun_active)
+        };
+        if !network_on {
+            return;
+        }
+        let is_online = self
+            .upgrade_runtime()
+            .and_then(|rt| rt.last_network_status.read().ok().map(|n| n.connected))
+            .unwrap_or(true);
+        let state_arc = Arc::clone(&self.state);
+        let rtt_arc = Arc::clone(&self.network_rtt);
+        let handle_arc = Arc::clone(&self.island_handle);
+        self.network_rtt
+            .maybe_trigger_async(is_online, tun_active, force, move || {
+                let measured = rtt_arc.cached_latency_ms();
+                let mut st = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.flags.perf && st.cached_perf.proxy.latency_ms != measured {
+                    st.cached_perf.proxy.latency_ms = measured;
+                    drop(st);
+                    if let Some(h) = handle_arc
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                    {
+                        h.update(|_, tx| tx.wake_after(Duration::ZERO));
+                    }
+                }
+            });
+    }
+}

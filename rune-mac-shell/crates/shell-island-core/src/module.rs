@@ -7,14 +7,23 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum IslandModuleId {
     Media,
-    ShelfClip,
+    Calendar,
+    Todos,
+    Health,
+    Shelf,
+    Clipboard,
     Mail,
-    Daily,
-    Ai,
+    AiQuota,
+    AiAgents,
     Performance,
     Devices,
-    Messages,
     Network,
+    Messages,
+    Privacy,
+    /// Legacy combined identifiers kept for service-provider registration & v2 migration.
+    ShelfClip,
+    Daily,
+    Ai,
     Plugin(String),
 }
 
@@ -23,14 +32,22 @@ impl IslandModuleId {
     pub fn key(&self) -> String {
         match self {
             Self::Media => "__media__".to_owned(),
-            Self::ShelfClip => "__shelf_clip__".to_owned(),
+            Self::Calendar => "__calendar__".to_owned(),
+            Self::Todos => "__todos__".to_owned(),
+            Self::Health => "__health__".to_owned(),
+            Self::Shelf => "__shelf__".to_owned(),
+            Self::Clipboard => "__clipboard__".to_owned(),
             Self::Mail => "__mail__".to_owned(),
-            Self::Daily => "__daily__".to_owned(),
-            Self::Ai => "__ai__".to_owned(),
+            Self::AiQuota => "__ai_quota__".to_owned(),
+            Self::AiAgents => "__ai_agents__".to_owned(),
             Self::Performance => "__performance__".to_owned(),
             Self::Devices => "__devices__".to_owned(),
-            Self::Messages => "__messages__".to_owned(),
             Self::Network => "__network__".to_owned(),
+            Self::Messages => "__messages__".to_owned(),
+            Self::Privacy => "__privacy__".to_owned(),
+            Self::ShelfClip => "__shelf_clip__".to_owned(),
+            Self::Daily => "__daily__".to_owned(),
+            Self::Ai => "__ai__".to_owned(),
             Self::Plugin(id) => format!("plugin:{id}"),
         }
     }
@@ -39,15 +56,23 @@ impl IslandModuleId {
     pub fn from_key(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         match trimmed {
-            "__media__" => Some(Self::Media),
-            "__shelf_clip__" => Some(Self::ShelfClip),
+            "__media__" | "media" => Some(Self::Media),
+            "__calendar__" => Some(Self::Calendar),
+            "__todos__" => Some(Self::Todos),
+            "__health__" => Some(Self::Health),
+            "__shelf__" => Some(Self::Shelf),
+            "__clipboard__" => Some(Self::Clipboard),
             "__mail__" => Some(Self::Mail),
-            "__daily__" => Some(Self::Daily),
-            "__ai__" => Some(Self::Ai),
+            "__ai_quota__" => Some(Self::AiQuota),
+            "__ai_agents__" => Some(Self::AiAgents),
             "__performance__" => Some(Self::Performance),
             "__devices__" => Some(Self::Devices),
+            "__network__" | "network" => Some(Self::Network),
             "__messages__" => Some(Self::Messages),
-            "__network__" => Some(Self::Network),
+            "__privacy__" => Some(Self::Privacy),
+            "__shelf_clip__" => Some(Self::ShelfClip),
+            "__daily__" => Some(Self::Daily),
+            "__ai__" => Some(Self::Ai),
             other => {
                 let id = other.strip_prefix("plugin:").unwrap_or(other).trim();
                 (!id.is_empty()).then(|| Self::Plugin(id.to_owned()))
@@ -56,17 +81,84 @@ impl IslandModuleId {
     }
 }
 
-/// Default ordered built-in page keys grouped by cohesion & content volume.
+/// Default ordered 14 dedicated built-in NanoIsland page keys (v3 split architecture).
 pub const DEFAULT_PAGE_ORDER: &[&str] = &[
     "__media__",
-    "__daily__",
-    "__shelf_clip__",
+    "__calendar__",
+    "__todos__",
+    "__health__",
+    "__shelf__",
+    "__clipboard__",
     "__mail__",
-    "__ai__",
+    "__ai_quota__",
+    "__ai_agents__",
     "__performance__",
     "__devices__",
+    "__network__",
     "__messages__",
+    "__privacy__",
 ];
+
+/// Migrates legacy v2 combined page keys (`__daily__`, `__shelf_clip__`, `__ai__`) into their
+/// dedicated v3 split keys in place while preserving user ordering and deduplicating entries.
+pub fn expand_legacy_page_order(raw: &[String]) -> Vec<String> {
+    let has_v3_split_keys = raw.iter().any(|k| {
+        matches!(
+            k.trim(),
+            "__calendar__"
+                | "__todos__"
+                | "__health__"
+                | "__shelf__"
+                | "__clipboard__"
+                | "__ai_quota__"
+                | "__ai_agents__"
+                | "__network__"
+                | "__privacy__"
+        )
+    });
+    let mut out = Vec::with_capacity(raw.len().max(DEFAULT_PAGE_ORDER.len()));
+    let mut push_unique = |id: &str| {
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(id)) {
+            out.push(id.to_owned());
+        }
+    };
+    for entry in raw {
+        match entry.trim() {
+            "" => {}
+            "__daily__" => {
+                push_unique("__calendar__");
+                push_unique("__todos__");
+                push_unique("__health__");
+            }
+            "__shelf_clip__" => {
+                push_unique("__shelf__");
+                push_unique("__clipboard__");
+            }
+            "__ai__" => {
+                push_unique("__ai_quota__");
+                push_unique("__ai_agents__");
+            }
+            "__devices__" => {
+                push_unique("__devices__");
+                if !has_v3_split_keys {
+                    push_unique("__network__");
+                }
+            }
+            "__messages__" => {
+                push_unique("__messages__");
+                if !has_v3_split_keys {
+                    push_unique("__privacy__");
+                }
+            }
+            other => push_unique(other),
+        }
+    }
+    if out.is_empty() {
+        DEFAULT_PAGE_ORDER.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        out
+    }
+}
 
 /// Resident compact-capsule status slots (reorderable & toggleable, mirroring Daozai `bar_layout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

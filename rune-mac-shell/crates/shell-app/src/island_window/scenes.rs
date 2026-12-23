@@ -2,19 +2,19 @@
 
 use shell_island_core::{
     AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaBar,
-    AiQuotaEntry,
-    CalendarEvent, CalendarProviderKind, ClipboardItem, ClipboardKind, DailyHealthSnapshot,
-    HealthState, ImAppKind, ImUnreadEntry, IslandHubSnapshot, ListeningPortEntry,
-    LiveActivityEntry, LiveActivityKind, LunarInfo, MailFilterMode, MailSnapshot,
-    NetworkProxySummary, OtpCard, PrivacyIndicatorState, SenseDevicesSnapshot, ShelfClipSnapshot,
-    ShelfFileEntry, ShelfSubTab, SysPerfSnapshot, TodoItem, TodoRepeatRule, TopProcessEntry,
-    WirelessDeviceEntry, WirelessTransport,
+    AiQuotaEntry, CalendarEvent, CalendarProviderKind, ClipboardItem, ClipboardKind,
+    DailyHealthSnapshot, HealthKind, HealthState, ImAppKind, ImUnreadEntry, IslandAlertBanner,
+    IslandAlertKind, IslandHubSnapshot, ListeningPortEntry, LiveActivityEntry, LiveActivityKind,
+    LunarInfo, MailFilterMode, MailSnapshot, NetworkProxySummary, OtpCard, PrivacyIndicatorState,
+    SenseDevicesSnapshot, ShelfClipSnapshot, ShelfFileEntry, ShelfSubTab, SysPerfSnapshot,
+    TodoItem, TodoRepeatRule, TopProcessEntry, WirelessDeviceEntry, WirelessTransport,
 };
 use shell_ui::UiLocale;
 use shell_ui::island::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_PERFORMANCE,
-    ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA,
+    ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH,
+    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK,
+    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS,
     IslandColorScheme, IslandDockMode, IslandMediaActivity, IslandNetworkActivity, IslandPhase,
     IslandPluginCard, IslandShapeStyle, IslandStyleMode, NanoIslandConfig, NanoIslandState,
     NanoIslandV2Config,
@@ -27,6 +27,7 @@ pub(crate) type IslandSceneEntry = (&'static str, fn(&mut NanoIslandState));
 pub(crate) const ISLAND_COMPACT_SCENE_SIZE_DIP: (f32, f32) = (640.0, 64.0);
 pub(crate) const ISLAND_EXPANDED_SCENE_SIZE_DIP: (f32, f32) = (392.0, 224.0);
 pub(crate) const ISLAND_V2_EXPANDED_SCENE_SIZE_DIP: (f32, f32) = (580.0, 286.0);
+pub(crate) const ISLAND_V2_AGENT_ALERT_SCENE_SIZE_DIP: (f32, f32) = (580.0, 360.0);
 pub(crate) const ISLAND_VERTICAL_SCENE_SIZE_DIP: (f32, f32) = (76.0, 212.0);
 pub(crate) const ISLAND_BRIDGE_SCENE_SIZE_DIP: (f32, f32) = (440.0, 200.0);
 
@@ -37,11 +38,19 @@ fn sample_media() -> IslandMediaActivity {
         artist: "Liquid Waves".to_owned(),
         album: "Tahoe Sessions".to_owned(),
         lyric_line: "晚风拂过海面，玻璃微光闪烁".to_owned(),
+        lyric_prev_line: "城市灯火在夜色中渐渐安静".to_owned(),
+        lyric_next_line: "每一次呼吸都与节拍共振".to_owned(),
+        lyric_loading: false,
+        lyric_error: None,
+        lyric_has_synced: true,
         progress_01: 0.42,
         elapsed_secs: 98,
         duration_secs: 234,
         thumbnail: None,
         audio_levels: [0.58, 0.92, 0.72, 0.46],
+        volume_01: 0.72,
+        muted: false,
+        source_label: "网易云音乐".to_owned(),
     }
 }
 
@@ -245,6 +254,7 @@ fn sample_v2_mail() -> MailSnapshot {
         messages: Vec::new(),
         selected_detail: None,
         sync_actions_to_server: false,
+        otp_enabled: true,
         otp_only_notify: false,
         last_sync_status: "已同步 2 个邮箱".to_owned(),
     }
@@ -256,6 +266,9 @@ fn sample_v2_daily() -> DailyHealthSnapshot {
         selected_month: 12,
         selected_day: 22,
         active_subtab: 0,
+        calendar_view_mode: 0,
+        todo_sort_mode: 0,
+        health_kind: HealthKind::Water,
         lunar: LunarInfo {
             month_day_text: "冬月十四".to_owned(),
             solar_term: Some("冬至".to_owned()),
@@ -494,7 +507,30 @@ fn v2_expanded_scene(
     s.expand_progress.snap(1.0);
 }
 
-/// All 30 deterministic headless `--snap` scenes for window `"nano-island"` covering
+fn v2_agent_alert_scene(
+    s: &mut NanoIslandState,
+    dark: bool,
+    rt: bool,
+    style: IslandStyleMode,
+    hovered: bool,
+) {
+    v2_expanded_scene(s, dark, style, ISLAND_PAGE_AI_AGENTS);
+    s.reduce_transparency = rt;
+    s.canvas_size_dip = ISLAND_V2_AGENT_ALERT_SCENE_SIZE_DIP;
+    s.hub.ai.active_subtab = 1;
+    s.hub.active_alert = Some(IslandAlertBanner {
+        id: "agent-done-scene".to_owned(),
+        kind: IslandAlertKind::AiAgentDone,
+        title: "Claude Code 已完成".to_owned(),
+        body: "NanoDock · 重构与全部测试通过".to_owned(),
+        action_label: Some("回到页面".to_owned()),
+        action_payload: Some("focus_hwnd:12345".to_owned()),
+        ttl_secs: 10,
+    });
+    s.alert_hovered = hovered;
+}
+
+/// All deterministic headless `--snap` scenes for window `"nano-island"` covering
 /// Liquid Glass, Frosted Glass, Classic (Light & Dark), Cream Warm, Floating Cloud,
 /// Reduce Transparency, Vertical, Liquid Bridge, Edge Notch, and NanoIsland v2 modular cards.
 pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
@@ -623,23 +659,23 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         s.config.shape_style = IslandShapeStyle::EdgeNotch;
     }),
     ("v2-expanded-cream", |s| {
-        v2_expanded_scene(s, false, IslandStyleMode::CreamWarm, ISLAND_PAGE_AI);
+        v2_expanded_scene(s, false, IslandStyleMode::CreamWarm, ISLAND_PAGE_AI_QUOTA);
     }),
     ("v2-expanded-ai-dark", |s| {
-        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_AI);
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_AI_QUOTA);
         s.config.shape_style = IslandShapeStyle::EdgeNotch;
     }),
     ("v2-expanded-ai-rt", |s| {
-        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_AI);
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_AI_QUOTA);
         s.reduce_transparency = true;
     }),
     ("v2-expanded-ai-agents-dark", |s| {
-        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_AI);
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_AI_AGENTS);
         s.config.shape_style = IslandShapeStyle::EdgeNotch;
         s.hub.ai.active_subtab = 1;
     }),
     ("v2-expanded-cloud", |s| {
-        v2_expanded_scene(s, false, IslandStyleMode::FloatingCloud, ISLAND_PAGE_SHELF_CLIP);
+        v2_expanded_scene(s, false, IslandStyleMode::FloatingCloud, ISLAND_PAGE_SHELF);
     }),
     ("v2-expanded-liquid-dark", |s| {
         v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_PERFORMANCE);
@@ -648,13 +684,57 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_MAIL);
     }),
     ("v2-expanded-daily", |s| {
-        v2_expanded_scene(s, false, IslandStyleMode::Frosted, ISLAND_PAGE_DAILY);
+        v2_expanded_scene(s, false, IslandStyleMode::Frosted, ISLAND_PAGE_CALENDAR);
     }),
     ("v2-expanded-devices", |s| {
         v2_expanded_scene(s, true, IslandStyleMode::FloatingCloud, ISLAND_PAGE_DEVICES);
     }),
     ("v2-expanded-messages", |s| {
         v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_MESSAGES);
+    }),
+    ("v3-media-light", |s| {
+        v2_expanded_scene(s, false, IslandStyleMode::LiquidGlass, ISLAND_PAGE_MEDIA);
+        s.show_lyrics_panel = true;
+    }),
+    ("v3-media-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_MEDIA);
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+        s.show_lyrics_panel = true;
+    }),
+    ("v3-media-rt", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_MEDIA);
+        s.reduce_transparency = true;
+        s.show_lyrics_panel = true;
+    }),
+    ("v3-compact-lyric-dark", |s| {
+        compact_scene(s, true, false, IslandStyleMode::Classic);
+        s.config.color_scheme = IslandColorScheme::Dark;
+        s.v2.resident_lyric_takeover = true;
+        s.sync_compact_width_target(true);
+    }),
+    ("v3-todos-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_TODOS);
+    }),
+    ("v3-health-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_HEALTH);
+    }),
+    ("v3-clipboard-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_CLIPBOARD);
+    }),
+    ("v3-network-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_NETWORK);
+    }),
+    ("v3-privacy-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_PRIVACY);
+    }),
+    ("v2-expanded-agent-alert-light", |s| {
+        v2_agent_alert_scene(s, false, false, IslandStyleMode::LiquidGlass, true);
+    }),
+    ("v2-expanded-agent-alert-dark", |s| {
+        v2_agent_alert_scene(s, true, false, IslandStyleMode::LiquidGlass, true);
+    }),
+    ("v2-expanded-agent-alert-rt", |s| {
+        v2_agent_alert_scene(s, true, true, IslandStyleMode::LiquidGlass, false);
     }),
 ];
 
@@ -671,7 +751,12 @@ pub(crate) fn resolve_headless_island_size_dip(
             && launch_cfg.targeted_window.as_deref() == Some("nano-island")
             && let Some(scene_name) = launch_cfg.targeted_scene.as_deref()
         {
-            if scene_name.starts_with("v2-expanded-") {
+            if scene_name.starts_with("v2-expanded-agent-alert-") {
+                return ISLAND_V2_AGENT_ALERT_SCENE_SIZE_DIP;
+            }
+            if scene_name.starts_with("v2-expanded-")
+                || (scene_name.starts_with("v3-") && !scene_name.starts_with("v3-compact-"))
+            {
                 return ISLAND_V2_EXPANDED_SCENE_SIZE_DIP;
             }
             if scene_name.starts_with("expanded-")

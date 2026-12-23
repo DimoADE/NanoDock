@@ -4,12 +4,12 @@ use rune::{Env, Runtime};
 use shell_island_core::{
     AiAgentEntry, AiAgentKind, AiAgentStatus, AiProviderKind, AiQuotaEntry, ClipboardItem,
     ClipboardKind, ImAppKind, ImUnreadEntry, ListeningPortEntry, MailSummary, ShelfFileEntry,
-    ShelfSubTab, TopProcessEntry, WirelessDeviceEntry, WirelessTransport,
+    TopProcessEntry, WirelessDeviceEntry, WirelessTransport,
 };
 use shell_ui::island::{
-    ISLAND_PAGE_AI, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MESSAGES,
-    ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandPhase, NanoIslandConfig,
-    NanoIslandState, NanoIslandV2Config, nano_island_window_view,
+    ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES,
+    ISLAND_PAGE_MAIL, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF,
+    IslandPhase, NanoIslandConfig, NanoIslandState, NanoIslandV2Config, nano_island_window_view,
 };
 
 #[test]
@@ -136,23 +136,19 @@ fn nano_island_expanded_pages_render_past_legacy_scroll_caps() {
         rt
     };
 
-    let rt = render_page(s.clone(), ISLAND_PAGE_SHELF_CLIP, |st| {
-        st.hub.shelf.active_tab = ShelfSubTab::Shelf;
-    });
+    let rt = render_page(s.clone(), ISLAND_PAGE_SHELF, |_| {});
     assert!(rt.find("island-shelf-card-7").is_some());
-    let rt = render_page(s.clone(), ISLAND_PAGE_SHELF_CLIP, |st| {
-        st.hub.shelf.active_tab = ShelfSubTab::Clipboard;
-    });
+    let rt = render_page(s.clone(), ISLAND_PAGE_CLIPBOARD, |_| {});
     assert!(rt.find("island-clip-row-9").is_some());
 
-    let rt = render_page(s.clone(), ISLAND_PAGE_AI, |st| st.hub.ai.active_subtab = 0);
-    assert!(rt.find("island-ai-quota-card-6").is_some());
-    let rt = render_page(s.clone(), ISLAND_PAGE_AI, |st| st.hub.ai.active_subtab = 1);
+    let rt = render_page(s.clone(), ISLAND_PAGE_AI_QUOTA, |_| {});
+    assert!(rt.find("island-ai-acct-pill-6").is_some());
+    let rt = render_page(s.clone(), ISLAND_PAGE_AI_AGENTS, |_| {});
     assert!(rt.find("island-ai-agent-card-5").is_some());
 
-    let rt = render_page(s.clone(), ISLAND_PAGE_DEVICES, |st| st.hub.devices.active_subtab = 0);
+    let rt = render_page(s.clone(), ISLAND_PAGE_DEVICES, |_| {});
     assert!(rt.find("island-wireless-card-5").is_some());
-    let rt = render_page(s.clone(), ISLAND_PAGE_MESSAGES, |st| st.hub.devices.messages_subtab = 0);
+    let rt = render_page(s.clone(), ISLAND_PAGE_MESSAGES, |_| {});
     assert!(rt.find("island-im-row-5").is_some());
 
     let rt = render_page(s.clone(), ISLAND_PAGE_PERFORMANCE, |st| st.hub.perf.active_subtab = 1);

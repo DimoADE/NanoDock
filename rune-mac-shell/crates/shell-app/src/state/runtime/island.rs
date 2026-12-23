@@ -4,7 +4,10 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-use shell_island_core::LiveActivityEntry;
+use shell_island_core::{
+    AiAccountSummary, AiProviderKind, CalendarAccountSummary, CalendarProviderKind,
+    LiveActivityEntry, MailAccountConfig, MailAccountSummary,
+};
 use shell_ui::island::{
     IslandHudKind, IslandMediaActivity, IslandSystemHudActivity, NanoIslandState,
 };
@@ -23,6 +26,8 @@ pub trait IslandRuntimeHooks: Send + Sync {
     fn sync_appearance(&self);
     fn recall_all_detached(&self);
     fn push_media(&self, media: IslandMediaActivity);
+    fn push_media_snapshot(&self, _media: crate::os_services::MediaPlaybackSnapshot) {}
+    fn push_media_volume(&self, _volume_01: f32, _muted: bool) {}
     fn clear_media(&self) {}
     fn push_lyric(&self, lyric: Option<String>);
     fn push_network(&self, down_kbps: f32, up_kbps: f32);
@@ -70,6 +75,52 @@ pub trait IslandRuntimeHooks: Send + Sync {
     }
     fn ingest_im_window_flash(&self, _hwnd: isize, _app_id_or_exe: &str, _title: &str) {}
     fn sync_wireless_devices(&self, _devices: Vec<shell_island_sense::RawWirelessDevice>) {}
+    fn mail_account_summaries(&self) -> Vec<MailAccountSummary> {
+        Vec::new()
+    }
+    fn upsert_mail_account(
+        &self,
+        _config: MailAccountConfig,
+        _password: String,
+    ) -> Result<(), String> {
+        Err("NanoIsland hub unavailable".to_owned())
+    }
+    fn delete_mail_account(&self, _account_id: &str) {}
+    fn sync_mail_now(&self) {}
+    fn calendar_account_summaries(&self) -> Vec<CalendarAccountSummary> {
+        Vec::new()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_calendar_account(
+        &self,
+        _account_id: String,
+        _label: String,
+        _provider: CalendarProviderKind,
+        _endpoint_url: String,
+        _username: String,
+        _password: String,
+    ) -> Result<(), String> {
+        Err("NanoIsland hub unavailable".to_owned())
+    }
+    fn delete_calendar_account(&self, _account_id: &str) {}
+    fn sync_calendar_now(&self) {}
+    fn ai_account_summaries(&self) -> Vec<AiAccountSummary> {
+        Vec::new()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_ai_account(
+        &self,
+        _account_id: String,
+        _label: String,
+        _provider: AiProviderKind,
+        _endpoint_url: String,
+        _api_key: String,
+        _pin_on_resident_bar: bool,
+    ) -> Result<(), String> {
+        Err("NanoIsland hub unavailable".to_owned())
+    }
+    fn delete_ai_account(&self, _account_id: &str) {}
+    fn sync_ai_now(&self) {}
     fn shutdown(&self);
 }
 
@@ -207,6 +258,59 @@ impl ShellRuntime {
         if let Some(hooks) = OnceLock::get(&self.island_hooks) {
             hooks.push_media(media);
         }
+    }
+
+    /// Pushes a raw GSMTC playback snapshot through NanoIsland's source filter, dominant color
+    /// extractor, and local/online lyrics pipeline.
+    pub fn push_island_media_snapshot(&self, media: crate::os_services::MediaPlaybackSnapshot) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.push_media_snapshot(media);
+        }
+    }
+
+    /// Synchronizes live master audio volume/mute into NanoIsland's inline media bar.
+    pub fn push_island_media_volume(&self, volume_01: f32, muted: bool) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.push_media_volume(volume_01, muted);
+        }
+    }
+
+    /// Toggles compact single-line island lyrics (`resident_lyric_takeover`) and persists it.
+    pub fn island_toggle_resident_lyric_takeover(&self) -> bool {
+        let next = self
+            .commit_settings(|cfg| {
+                cfg.preferences.island.resident_lyric_takeover =
+                    !cfg.preferences.island.resident_lyric_takeover;
+                cfg.preferences.island.normalize();
+            })
+            .map(|c| c.saved.preferences.island.resident_lyric_takeover)
+            .unwrap_or(false);
+        self.sync_island_preferences();
+        self.refresh_settings_window();
+        next
+    }
+
+    /// Adjusts `media_lyric_offset_ms` by `delta_ms` (`0` resets to `0`), persists, and syncs.
+    pub fn island_adjust_lyric_offset_ms(&self, delta_ms: i32) -> i32 {
+        let next = self
+            .commit_settings(|cfg| {
+                if delta_ms == 0 {
+                    cfg.preferences.island.media_lyric_offset_ms = 0;
+                } else {
+                    cfg.preferences.island.media_lyric_offset_ms = cfg
+                        .preferences
+                        .island
+                        .media_lyric_offset_ms
+                        .saturating_add(delta_ms)
+                        .clamp(-5000, 5000);
+                }
+                cfg.preferences.island.normalize();
+            })
+            .map(|c| c.saved.preferences.island.media_lyric_offset_ms)
+            .unwrap_or(0);
+        self.sync_island_preferences();
+        self.refresh_settings_window();
+        next
     }
 
     /// Clears stale media playback state inside NanoIsland when the player stops or closes.
@@ -380,6 +484,119 @@ impl ShellRuntime {
     ) {
         if let Some(hooks) = OnceLock::get(&self.island_hooks) {
             hooks.sync_wireless_devices(devices);
+        }
+    }
+
+    /// Returns non-secret summaries of configured IMAP mail accounts in NanoIsland.
+    pub fn island_mail_account_summaries(&self) -> Vec<MailAccountSummary> {
+        OnceLock::get(&self.island_hooks)
+            .map(|hooks| hooks.mail_account_summaries())
+            .unwrap_or_default()
+    }
+
+    /// Creates or updates a NanoIsland IMAP mail account and triggers sync.
+    pub fn island_upsert_mail_account(
+        &self,
+        config: MailAccountConfig,
+        password: String,
+    ) -> Result<(), String> {
+        OnceLock::get(&self.island_hooks)
+            .ok_or_else(|| "NanoIsland hub unavailable".to_owned())?
+            .upsert_mail_account(config, password)
+    }
+
+    /// Deletes a NanoIsland IMAP mail account and its stored credential.
+    pub fn island_delete_mail_account(&self, account_id: &str) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.delete_mail_account(account_id);
+        }
+    }
+
+    /// Triggers an immediate IMAP sync across configured mail accounts.
+    pub fn island_sync_mail_now(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.sync_mail_now();
+        }
+    }
+
+    /// Returns non-secret summaries of configured remote calendar accounts in NanoIsland.
+    pub fn island_calendar_account_summaries(&self) -> Vec<CalendarAccountSummary> {
+        OnceLock::get(&self.island_hooks)
+            .map(|hooks| hooks.calendar_account_summaries())
+            .unwrap_or_default()
+    }
+
+    /// Creates or updates a NanoIsland remote calendar account and triggers sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn island_upsert_calendar_account(
+        &self,
+        account_id: String,
+        label: String,
+        provider: CalendarProviderKind,
+        endpoint_url: String,
+        username: String,
+        password: String,
+    ) -> Result<(), String> {
+        OnceLock::get(&self.island_hooks)
+            .ok_or_else(|| "NanoIsland hub unavailable".to_owned())?
+            .upsert_calendar_account(account_id, label, provider, endpoint_url, username, password)
+    }
+
+    /// Deletes a NanoIsland remote calendar account and its stored credential.
+    pub fn island_delete_calendar_account(&self, account_id: &str) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.delete_calendar_account(account_id);
+        }
+    }
+
+    /// Triggers an immediate sync across configured calendar sources.
+    pub fn island_sync_calendar_now(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.sync_calendar_now();
+        }
+    }
+
+    /// Returns non-secret summaries of configured AI quota accounts in NanoIsland.
+    pub fn island_ai_account_summaries(&self) -> Vec<AiAccountSummary> {
+        OnceLock::get(&self.island_hooks)
+            .map(|hooks| hooks.ai_account_summaries())
+            .unwrap_or_default()
+    }
+
+    /// Creates or updates a NanoIsland AI quota account and triggers refresh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn island_upsert_ai_account(
+        &self,
+        account_id: String,
+        label: String,
+        provider: AiProviderKind,
+        endpoint_url: String,
+        api_key: String,
+        pin_on_resident_bar: bool,
+    ) -> Result<(), String> {
+        OnceLock::get(&self.island_hooks)
+            .ok_or_else(|| "NanoIsland hub unavailable".to_owned())?
+            .upsert_ai_account(
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                api_key,
+                pin_on_resident_bar,
+            )
+    }
+
+    /// Deletes a NanoIsland AI quota account and its stored credential.
+    pub fn island_delete_ai_account(&self, account_id: &str) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.delete_ai_account(account_id);
+        }
+    }
+
+    /// Triggers an immediate quota refresh across configured AI accounts.
+    pub fn island_sync_ai_now(&self) {
+        if let Some(hooks) = OnceLock::get(&self.island_hooks) {
+            hooks.sync_ai_now();
         }
     }
 

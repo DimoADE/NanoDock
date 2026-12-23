@@ -60,6 +60,7 @@ pub struct NanoIslandController {
     pub(super) last_compact_rect_px: Option<RectPx>,
     pub(super) last_hit_rects_dip: Vec<[f32; 4]>,
     pub(super) last_im_wing_rect_dip: Option<[f32; 4]>,
+    pub(super) last_alert_rect_dip: Option<[f32; 4]>,
     pub(super) last_polled_cursor_inside: Option<bool>,
     pub(super) bridge_session: Option<BridgeSession>,
     pub(super) main_drag: Option<MainIslandDragState>,
@@ -103,6 +104,7 @@ impl NanoIslandController {
             last_compact_rect_px: None,
             last_hit_rects_dip: Vec::new(),
             last_im_wing_rect_dip: None,
+            last_alert_rect_dip: None,
             last_polled_cursor_inside: None,
             bridge_session: None,
             main_drag: None,
@@ -523,6 +525,9 @@ impl NanoIslandController {
                             && !self
                                 .im_wing_screen_rect_px()
                                 .is_some_and(|w| w.contains(cx, cy))
+                            && !self
+                                .alert_screen_rect_px()
+                                .is_some_and(|a| a.contains(cx, cy))
                     })
                 {
                     self.last_polled_cursor_inside = Some(false);
@@ -537,7 +542,7 @@ impl NanoIslandController {
                 }
                 let tol = (8.0 * dpi).round() as i32;
                 let inside_with_tol = cursor_px.is_some_and(|(cx, cy)| {
-                    self.cursor_inside_island_or_im_wing_px(cap_rect, cx, cy, tol)
+                    self.cursor_inside_island_or_im_wing_px(cap_rect, cx, cy, tol, true)
                 });
                 if self.last_polled_cursor_inside != Some(inside_with_tol) {
                     self.last_polled_cursor_inside = Some(inside_with_tol);
@@ -562,7 +567,7 @@ impl NanoIslandController {
                 };
                 let wake_zone = self.compute_wake_zone_screen_rect_px(runtime);
                 let inside = cursor_px.is_some_and(|(cx, cy)| {
-                    self.cursor_inside_island_or_im_wing_px(cap_rect, cx, cy, 0)
+                    self.cursor_inside_island_or_im_wing_px(cap_rect, cx, cy, 0, false)
                         || wake_zone.contains(cx, cy)
                 });
                 if self.last_polled_cursor_inside != Some(inside) {

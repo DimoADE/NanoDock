@@ -310,6 +310,7 @@ fn views_construct_cleanly_across_all_optical_modes_and_phases() {
             duration_secs: 243,
             thumbnail: None,
             audio_levels: [0.4, 0.8, 0.6, 0.5],
+            ..Default::default()
         });
         s.network = Some(IslandNetworkActivity {
             down_kbps: 2450.0,
@@ -577,7 +578,10 @@ fn edge_notch_flush_geometry_and_notch_edge_codes_cover_all_edges() {
     assert!((ry - (ch - rh) * 0.5).abs() < 1e-3);
 
     // Capsule keeps floating gap (`y == 4.0` on TopMenubarFusion, `x == 8.0` on LeftVertical).
-    let floating = NanoIslandState::new(NanoIslandConfig::default());
+    let floating = NanoIslandState::new(NanoIslandConfig {
+        shape_style: IslandShapeStyle::Capsule,
+        ..Default::default()
+    });
     assert_eq!(floating.current_capsule_rect_dip(cw, ch)[1], 4.0);
 }
 
@@ -688,6 +692,7 @@ fn hidden_edge_probe_rect_stays_strictly_inside_6dip_window_on_all_edges_and_ani
 
     // Continuous edge_reveal and expand_progress interpolation (monotonic, no sudden snap).
     let mut anim = NanoIslandState::new(NanoIslandConfig {
+        shape_style: IslandShapeStyle::Capsule,
         dock_mode: IslandDockMode::TopFloating,
         ..Default::default()
     });
@@ -1041,13 +1046,13 @@ fn bug03_bug15_bug20_catalog_filtering_page_order_hud_and_validated_jump() {
     s.v2 = NanoIslandV2Config::all_enabled();
     s.enabled_catalog_cards = vec!["ai.quota".into(), "mail.otp".into()];
     let filtered = s.available_page_ids();
-    assert_eq!(filtered, vec![ISLAND_PAGE_MAIL, ISLAND_PAGE_AI]);
+    assert_eq!(filtered, vec![ISLAND_PAGE_MAIL, ISLAND_PAGE_AI_QUOTA]);
 
     // open_page_and_expand validates page_id before setting active_tab_widget_id.
-    assert!(!s.open_page_and_expand(ISLAND_PAGE_DAILY));
-    assert_ne!(s.active_tab_widget_id.as_deref(), Some(ISLAND_PAGE_DAILY));
-    assert!(s.open_page_and_expand(ISLAND_PAGE_AI));
-    assert_eq!(s.active_tab_widget_id.as_deref(), Some(ISLAND_PAGE_AI));
+    assert!(!s.open_page_and_expand(ISLAND_PAGE_CALENDAR));
+    assert_ne!(s.active_tab_widget_id.as_deref(), Some(ISLAND_PAGE_CALENDAR));
+    assert!(s.open_page_and_expand(ISLAND_PAGE_AI_QUOTA));
+    assert_eq!(s.active_tab_widget_id.as_deref(), Some(ISLAND_PAGE_AI_QUOTA));
 
     // Expanded system_hud remains visible even when active_tab_widget_id is Some.
     s.expand_progress.snap(1.0);
@@ -1071,8 +1076,8 @@ fn bug03_bug15_bug20_catalog_filtering_page_order_hud_and_validated_jump() {
         "system HUD must stay visible in Expanded state even when a tab is active"
     );
 
-    // Unified plugin_instance_ids and DetachedIslandState full-card v2 fields construct cleanly.
-    let mut det = DetachedIslandState::new(ISLAND_PAGE_DAILY, "Daily");
+    // Unified plugin_instance_ids and DetachedIslandState full-card v3 fields construct cleanly.
+    let mut det = DetachedIslandState::new(ISLAND_PAGE_CALENDAR, "Calendar");
     det.instance_id = Some(4242);
     det.blur_percent = 80;
     det.hub_summary = Some("14:00 Design Review · 2/5".into());
@@ -1086,7 +1091,7 @@ fn bug03_bug15_bug20_catalog_filtering_page_order_hud_and_validated_jump() {
         rune::Env::new(false, 1.0),
     );
     det_rt.frame(0.0);
-    assert!(det_rt.find("island-page-daily-health").is_some());
+    assert!(det_rt.find("island-page-calendar").is_some());
 }
 
 #[test]

@@ -155,6 +155,7 @@ pub(super) fn gallery_preview_stage_shell(
         .padding(16.)
         .gap(14.)
         .radius(STAGE_RADIUS)
+        .continuous_corners()
         .clip_rounded(STAGE_RADIUS)
         .border(1.0, gallery_preview_stage_rim(dark, reduced));
 
@@ -167,7 +168,7 @@ pub(super) fn gallery_preview_stage_shell(
         stage = stage.child(child);
     }
 
-    let mut frame = el().w(stage_w).h(stage_h).radius(STAGE_RADIUS);
+    let mut frame = el().w(stage_w).h(stage_h).radius(STAGE_RADIUS).continuous_corners();
     if !reduced {
         frame = frame.shadow(4.0, 18.0, gallery_preview_stage_shadow(dark));
     }
@@ -299,8 +300,6 @@ pub(super) fn gallery_navigation(s: &Gallery, theme: &MacTheme) -> El {
     list = list.child(el().h(10.));
     list = build_sidebar_group(s, list, true, theme);
     list = list.child(el().h(10.));
-    list = build_island_sidebar_group(s, list, theme);
-    list = list.child(el().h(10.));
     let ws_label = match s.locale {
         UiLocale::ZhCn => "创意工坊",
         UiLocale::ZhTw | UiLocale::ZhHk => "創意工坊",
@@ -313,6 +312,8 @@ pub(super) fn gallery_navigation(s: &Gallery, theme: &MacTheme) -> El {
             .on_select(|g: &mut Gallery| g.select_workshop())
             .build(theme),
     );
+    list = list.child(el().h(10.));
+    list = build_island_sidebar_group(s, list, theme);
 
     let stops = if theme.reduce_transparency {
         [(0.72, 0.), (0.82, 0.04), (0.90, 0.62)]

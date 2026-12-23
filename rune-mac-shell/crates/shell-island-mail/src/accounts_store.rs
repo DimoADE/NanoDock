@@ -3,12 +3,16 @@
 //! Secrets (IMAP authorization codes / app passwords) are NEVER written here and live
 //! exclusively inside [`crate::vault::SecretVault`] (Windows Credential Manager).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use shell_island_core::{MailAccountConfig, MailProviderKind};
+use shell_island_core::{MailAccountConfig, MailAccountSummary, MailProviderKind};
+
+use crate::imap_client::{detect_unsupported_outlook_account, resolve_host_port};
+use crate::service::AccountRuntimeStatus;
 
 /// Default JSON file name persisted under `%APPDATA%\rune-mac-shell\`.
 pub const DEFAULT_ACCOUNTS_FILE_NAME: &str = "island_mail_accounts.json";
@@ -40,6 +44,76 @@ pub(crate) fn save_accounts_to_file(
 ) -> Result<(), String> {
     let json = serialize_accounts_json(accounts);
     write_atomic(path, json.as_bytes())
+}
+
+pub(crate) fn normalize_account_config(config: &mut MailAccountConfig) -> Result<(), String> {
+    config.account_id = config.account_id.trim().to_owned();
+    config.label = config.label.trim().to_owned();
+    config.email = config.email.trim().to_owned();
+    config.imap_host = config.imap_host.trim().to_owned();
+    config.username = config.username.trim().to_owned();
+
+    if config.email.is_empty() {
+        return Err("邮箱地址不能为空".to_owned());
+    }
+    if config.account_id.is_empty() {
+        config.account_id = config.email.to_ascii_lowercase();
+    }
+    let (default_host, default_port) = config.provider.default_host_port();
+    if config.imap_host.is_empty() {
+        config.imap_host = default_host.to_owned();
+    }
+    if config.imap_port == 0 {
+        config.imap_port = default_port;
+    }
+    if config.provider == MailProviderKind::CustomImap && config.imap_host.is_empty() {
+        return Err("自定义 IMAP 服务器地址不能为空".to_owned());
+    }
+    if config.label.is_empty() {
+        config.label = config.provider.display_name().to_owned();
+    }
+    if config.username.is_empty() {
+        config.username = config.email.clone();
+    }
+    Ok(())
+}
+
+pub(crate) fn build_account_summaries(
+    accounts: &[MailAccountConfig],
+    statuses: &HashMap<String, AccountRuntimeStatus>,
+) -> Vec<MailAccountSummary> {
+    accounts
+        .iter()
+        .map(|acc| {
+            let (imap_host, imap_port) = resolve_host_port(acc);
+            let label = if acc.label.trim().is_empty() {
+                acc.provider.display_name().to_owned()
+            } else {
+                acc.label.clone()
+            };
+            let (status_text, healthy) = if let Some(rt) = statuses.get(&acc.account_id) {
+                (rt.status_text.clone(), rt.healthy)
+            } else if let Some(reason) = detect_unsupported_outlook_account(acc) {
+                (reason, false)
+            } else if !acc.enabled {
+                ("已停用".to_owned(), true)
+            } else {
+                ("等待同步".to_owned(), true)
+            };
+            MailAccountSummary {
+                account_id: acc.account_id.clone(),
+                label,
+                provider: acc.provider,
+                email: acc.email.clone(),
+                imap_host,
+                imap_port,
+                use_windows_proxy: acc.use_windows_proxy,
+                enabled: acc.enabled,
+                status_text,
+                healthy,
+            }
+        })
+        .collect()
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -136,6 +210,7 @@ const fn provider_to_str(provider: MailProviderKind) -> &'static str {
         MailProviderKind::TencentExmail => "tencent_exmail",
         MailProviderKind::ICloud => "i_cloud",
         MailProviderKind::Gmail => "gmail",
+        MailProviderKind::Outlook => "outlook",
         MailProviderKind::CustomImap => "custom_imap",
     }
 }
@@ -148,6 +223,7 @@ fn str_to_provider(raw: &str) -> Result<MailProviderKind, String> {
         "tencent_exmail" => Ok(MailProviderKind::TencentExmail),
         "i_cloud" | "icloud" => Ok(MailProviderKind::ICloud),
         "gmail" => Ok(MailProviderKind::Gmail),
+        "outlook" | "microsoft" | "hotmail" | "live" => Ok(MailProviderKind::Outlook),
         "custom_imap" => Ok(MailProviderKind::CustomImap),
         other => Err(format!("未知邮箱服务商: {other}")),
     }

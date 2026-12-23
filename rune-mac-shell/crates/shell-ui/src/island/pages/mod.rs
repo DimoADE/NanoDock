@@ -1,25 +1,38 @@
-//! Decoupled declarative Rune UI pages for NanoIsland v2 (Daozai-inspired visual parity
-//! implemented on NanoDock's native Liquid Glass / Obsidian / CreamWarm / FloatingCloud stack).
+//! Decoupled declarative Rune UI pages for NanoIsland v3 (14 dedicated single-purpose islands).
 
-pub mod ai_hub;
-pub mod daily_health;
-pub mod devices_im;
+pub mod ai_agents;
+pub mod ai_quota;
+pub mod calendar;
+pub mod clipboard;
+pub mod devices;
 mod handlers;
+pub mod health;
 pub mod mail_otp;
 pub mod media_lyrics;
-pub mod messages_privacy;
-pub mod shelf_clip;
+pub mod messages;
+pub mod network;
+pub mod privacy;
+pub mod shelf;
 pub mod sys_perf;
+pub mod todos;
 
-pub use ai_hub::render_ai_hub_page;
-pub use daily_health::render_daily_health_page;
-pub use devices_im::render_devices_im_page;
+pub use ai_agents::render_ai_agents_page;
+pub use ai_quota::render_ai_quota_page;
+pub use calendar::render_calendar_page;
+pub use clipboard::render_clipboard_page;
+pub use devices::render_devices_page;
 pub(crate) use handlers::{
-    press_hub_action, press_hub_action_with, press_media_next, press_media_play_pause,
-    press_media_prev, press_toggle_lyrics,
+    drag_media_seek, drag_media_volume, edit_calendar_draft, edit_todo_draft, press_hub_action,
+    press_media_next, press_media_play_pause, press_media_prev, press_select_ai_account,
+    press_toggle_lyrics, press_toggle_media_volume, submit_calendar_draft, submit_todo_draft,
+    wheel_media_volume,
 };
+pub use health::render_health_page;
 pub use mail_otp::render_mail_otp_page;
 pub use media_lyrics::render_media_lyrics_page;
-pub use messages_privacy::render_messages_privacy_page;
-pub use shelf_clip::render_shelf_clip_page;
+pub use messages::render_messages_page;
+pub use network::render_network_page;
+pub use privacy::render_privacy_page;
+pub use shelf::render_shelf_page;
 pub use sys_perf::render_sys_perf_page;
+pub use todos::render_todos_page;

@@ -799,15 +799,64 @@ pub fn query_action_center_toast_details(max_items: usize) -> Vec<ActionCenterTo
         .unwrap_or_default()
 }
 
-/// Registers this module's read-only queries into `shell_win32::badges` (idempotent once-init) so
-/// any remaining callers of `shell_win32::query_action_center_toasts*` use the single SQLite
-/// implementation here.
+/// Strictly read-only lookup returning `NotificationHandler.PrimaryId` for a toast matched by
+/// `(notification_id, arrival_time)` without reading notification payload or message body text.
+pub fn lookup_toast_handler_primary_id_at(
+    src_db: &Path,
+    notification_id: u32,
+    arrival_time: i64,
+) -> Option<String> {
+    if notification_id == 0 || arrival_time == 0 {
+        return None;
+    }
+    let sql = format!(
+        "SELECT COALESCE(h.PrimaryId, '') \
+         FROM Notification n \
+         JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+         WHERE n.Id = {notification_id} \
+           AND ABS(n.ArrivalTime - {arrival_time}) <= 10000000 \
+         ORDER BY ABS(n.ArrivalTime - {arrival_time}) ASC \
+         LIMIT 1"
+    );
+    with_db_ro_at(src_db, |api, db| unsafe {
+        let c_sql = CString::new(sql.as_str()).map_err(|_| -1)?;
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        let rc = (api.prepare_v2)(db, c_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        if rc != SQLITE_OK || stmt.is_null() {
+            return Err(rc);
+        }
+        let step_rc = (api.step)(stmt);
+        let res = if step_rc == SQLITE_ROW {
+            let id = read_utf8_col(api, stmt, 0).trim().to_owned();
+            Ok((!id.is_empty()).then_some(id))
+        } else if step_rc == SQLITE_DONE {
+            Ok(None)
+        } else {
+            Err(step_rc)
+        };
+        (api.finalize)(stmt);
+        res
+    })
+    .flatten()
+}
+
+/// Strictly read-only `NotificationHandler.PrimaryId` lookup against the system `wpndatabase.db`
+/// (zero message-body access), registered into `shell_island_sense::register_toast_handler_lookup`.
+pub fn lookup_toast_handler_primary_id(notification_id: u32, arrival_time: i64) -> Option<String> {
+    default_wpndatabase_path()
+        .and_then(|p| lookup_toast_handler_primary_id_at(&p, notification_id, arrival_time))
+}
+
+/// Registers this module's read-only queries into `shell_win32::badges` and
+/// `shell_island_sense::wpn_fallback` (idempotent once-init) so all callers route through the
+/// single SQLite reader here.
 pub fn install_badges_db_hooks() {
     BADGES_HOOKS_INIT.call_once(|| {
         shell_win32::badges::register_action_center_toast_reader(Some(query_action_center_toasts));
         shell_win32::badges::register_action_center_toast_detail_reader(Some(
             query_action_center_toast_details,
         ));
+        shell_island_sense::register_toast_handler_lookup(Some(lookup_toast_handler_primary_id));
     });
 }
 

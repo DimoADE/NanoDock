@@ -214,6 +214,7 @@ impl NanoIslandController {
         let (hit_rects, backdrop_regions) =
             build_frame_hit_and_backdrop_regions(snap, expanded_target);
         self.last_im_wing_rect_dip = snap.im_wing_rect_dip;
+        self.last_alert_rect_dip = snap.alert_rect_dip;
         self.sync_hit_regions(&hit_rects);
 
         let enable_bd = should_enable_island_backdrop(snap.style_mode, snap.reduce_transparency);
@@ -352,13 +353,22 @@ impl NanoIslandController {
     /// Returns the screen-space physical pixel rectangle of the live external IM side-wing
     /// capsule from the most recent drawn frame, if visible.
     pub(super) fn im_wing_screen_rect_px(&self) -> Option<RectPx> {
+        self.client_dip_rect_to_screen_px(self.last_im_wing_rect_dip?)
+    }
+
+    /// Returns the screen-space physical pixel rectangle of the live floating alert banner
+    /// from the most recent drawn frame, if visible.
+    pub(super) fn alert_screen_rect_px(&self) -> Option<RectPx> {
+        self.client_dip_rect_to_screen_px(self.last_alert_rect_dip?)
+    }
+
+    fn client_dip_rect_to_screen_px(&self, rect: [f32; 4]) -> Option<RectPx> {
         let win = self.last_window_rect_px?;
-        let wing = self.last_im_wing_rect_dip?;
-        if wing[2] <= 0.5 || wing[3] <= 0.5 {
+        if rect[2] <= 0.5 || rect[3] <= 0.5 {
             return None;
         }
         let dpi = self.active_dpi_scale.max(0.5);
-        let local = RectPx::from_dip(wing[0], wing[1], wing[2], wing[3], dpi);
+        let local = RectPx::from_dip(rect[0], rect[1], rect[2], rect[3], dpi);
         Some(RectPx::new(
             win.left.saturating_add(local.left),
             win.top.saturating_add(local.top),
@@ -368,15 +378,15 @@ impl NanoIslandController {
     }
 
     /// Returns `true` when screen cursor `(cx, cy)` lies inside `cap_rect` (padded by `tol_px`),
-    /// inside the external IM side-wing capsule (padded by `tol_px`), or inside the narrow gap
-    /// bridging `cap_rect` and the IM side-wing so gliding across the 6 DIP gap never triggers a
-    /// false hover-leave collapse.
+    /// inside the external IM side-wing (or floating alert banner when `include_alert`), or inside
+    /// the narrow gap bridging `cap_rect` and that companion surface.
     pub(super) fn cursor_inside_island_or_im_wing_px(
         &self,
         cap_rect: RectPx,
         cx: i32,
         cy: i32,
         tol_px: i32,
+        include_alert: bool,
     ) -> bool {
         let pad_rect = |r: RectPx, p: i32| {
             RectPx::new(
@@ -389,44 +399,25 @@ impl NanoIslandController {
         if pad_rect(cap_rect, tol_px).contains(cx, cy) {
             return true;
         }
-        let Some(wing) = self.im_wing_screen_rect_px() else {
-            return false;
+        let aux_contains = |aux: RectPx| -> bool {
+            if pad_rect(aux, tol_px).contains(cx, cy) {
+                return true;
+            }
+            let bridge = if aux.left >= cap_rect.right {
+                RectPx::new(cap_rect.right, aux.top.saturating_sub(tol_px), aux.left, aux.bottom.saturating_add(tol_px))
+            } else if aux.right <= cap_rect.left {
+                RectPx::new(aux.right, aux.top.saturating_sub(tol_px), cap_rect.left, aux.bottom.saturating_add(tol_px))
+            } else if aux.top >= cap_rect.bottom {
+                RectPx::new(aux.left.saturating_sub(tol_px), cap_rect.bottom, aux.right.saturating_add(tol_px), aux.top)
+            } else if aux.bottom <= cap_rect.top {
+                RectPx::new(aux.left.saturating_sub(tol_px), aux.bottom, aux.right.saturating_add(tol_px), cap_rect.top)
+            } else {
+                return false;
+            };
+            bridge.contains(cx, cy)
         };
-        if pad_rect(wing, tol_px).contains(cx, cy) {
-            return true;
-        }
-        let bridge = if wing.left >= cap_rect.right {
-            RectPx::new(
-                cap_rect.right,
-                wing.top.saturating_sub(tol_px),
-                wing.left,
-                wing.bottom.saturating_add(tol_px),
-            )
-        } else if wing.right <= cap_rect.left {
-            RectPx::new(
-                wing.right,
-                wing.top.saturating_sub(tol_px),
-                cap_rect.left,
-                wing.bottom.saturating_add(tol_px),
-            )
-        } else if wing.top >= cap_rect.bottom {
-            RectPx::new(
-                wing.left.saturating_sub(tol_px),
-                cap_rect.bottom,
-                wing.right.saturating_add(tol_px),
-                wing.top,
-            )
-        } else if wing.bottom <= cap_rect.top {
-            RectPx::new(
-                wing.left.saturating_sub(tol_px),
-                wing.bottom,
-                wing.right.saturating_add(tol_px),
-                cap_rect.top,
-            )
-        } else {
-            return false;
-        };
-        bridge.contains(cx, cy)
+        self.im_wing_screen_rect_px().is_some_and(aux_contains)
+            || (include_alert && self.alert_screen_rect_px().is_some_and(aux_contains))
     }
 
     /// Computes the generous screen-space physical pixel wake hot-zone along the docked edge
@@ -841,6 +832,7 @@ impl NanoIslandController {
         }
         self.window_handle = None;
         self.last_im_wing_rect_dip = None;
+        self.last_alert_rect_dip = None;
         if !self.pending_show {
             self.last_window_rect_px = None;
             *self
@@ -944,6 +936,7 @@ impl NanoIslandController {
     pub(super) fn hide_main_surface(&mut self, release_gpu: bool) -> MainWindowOp {
         self.pending_show = false;
         self.last_im_wing_rect_dip = None;
+        self.last_alert_rect_dip = None;
         self.last_polled_cursor_inside = None;
         *self
             .top_edge_exclusion

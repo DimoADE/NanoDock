@@ -11,13 +11,15 @@ use shell_island_core::{
 };
 
 use crate::im_monitor::{
-    ImMonitor, ImMonitorConfig, ImWindowSample, classify_im_app_id, classify_im_window,
-    classify_im_window_with_exe, extract_unread_count_from_title, mask_verification_codes,
+    ImMonitor, ImMonitorConfig, ImWindowSample, classify_hwnd_im_app, classify_im_app_id,
+    classify_im_window, classify_im_window_with_exe, extract_unread_count_from_title,
+    focus_im_window, mask_verification_codes,
 };
+use crate::im_win32::{ImWakeStrategy, choose_im_wake_strategy};
 use crate::input_hud::{InputHudMonitor, langid_to_ime_label};
 use crate::online_lyrics::{
-    LyricCandidate, LyricsCache, MusicSourceHint, TrackQuery, normalize_track_text, parse_lrc,
-    score_candidate,
+    LyricCandidate, LyricDisplayWindow, LyricsCache, MusicSourceHint, TrackQuery,
+    normalize_track_text, parse_lrc, score_candidate,
 };
 use crate::privacy::{
     PrivacyMonitor, detect_screen_share_from_windows, is_consent_entry_active,
@@ -27,6 +29,9 @@ use crate::service::{SenseService, SenseServiceConfig};
 use crate::wireless::{
     DeviceCompatRule, MAX_PINNED_WIRELESS_DEVICES, RawWirelessDevice, WirelessMonitor,
     WirelessMonitorConfig, classify_wireless_device, default_compat_rules,
+};
+use crate::wpn_fallback::{
+    WpnToastEventWake, lookup_toast_handler_primary_id, register_toast_handler_lookup,
 };
 
 // ---------------------------------------------------------------------------
@@ -163,6 +168,7 @@ fn im_notification_hides_body_by_default_and_masks_otp_when_preview_enabled() {
         enabled: true,
         show_preview: true,
         auto_clear_on_focus: true,
+        ..ImMonitorConfig::default()
     });
     let alert_preview = preview
         .ingest_notification(
@@ -506,6 +512,7 @@ fn sense_service_respects_module_switches_and_routes_actions() {
         enable_online_lyrics: false,
         poll_interval_ms: 500,
         lyrics_cache_dir: None,
+        ..SenseServiceConfig::default()
     };
     let svc = SenseService::new(disabled_cfg);
     assert_eq!(svc.module_id(), IslandModuleId::Devices);
@@ -537,6 +544,7 @@ fn sense_service_respects_module_switches_and_routes_actions() {
         enable_online_lyrics: false,
         poll_interval_ms: 500,
         lyrics_cache_dir: None,
+        ..SenseServiceConfig::default()
     });
     svc.ingest_wireless_device(RawWirelessDevice {
         device_id: "usb:9".to_owned(),
@@ -626,6 +634,7 @@ fn wireless_reconcile_discovered_bluetooth_merges_external_and_refresh_action_is
         enable_online_lyrics: false,
         poll_interval_ms: 500,
         lyrics_cache_dir: None,
+        ..SenseServiceConfig::default()
     };
     let svc = SenseService::new(cfg);
     svc.ingest_wireless_device(RawWirelessDevice {
@@ -810,6 +819,7 @@ fn sense_service_on_change_and_external_bluetooth_sync_prune_stale_devices() {
         enable_online_lyrics: false,
         poll_interval_ms: 500,
         lyrics_cache_dir: None,
+        ..SenseServiceConfig::default()
     };
     let svc = Arc::new(SenseService::new(cfg));
     let changes = Arc::new(AtomicUsize::new(0));
@@ -889,4 +899,270 @@ fn sense_service_on_change_and_external_bluetooth_sync_prune_stale_devices() {
     assert_eq!(svc.snapshot().im_unreads.len(), 2);
     // Only the flash emitted an alert banner (the seeded WPN notification had emit_alert=false).
     assert_eq!(svc.take_alerts().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Stage 1-A: Per-client IM switches, ClearAllImUnreads, Safe Wake Routing,
+//    HWND Classification, WPN Fallback/EventWake, and Multi-line Lyric Window
+// ---------------------------------------------------------------------------
+
+#[test]
+fn im_per_client_switches_filter_windows_notifications_flashes_and_clear_all() {
+    let mut cfg = SenseServiceConfig {
+        enable_im_monitor: true,
+        enable_privacy_monitor: false,
+        enable_wireless_monitor: false,
+        enable_input_hud: false,
+        enable_online_lyrics: false,
+        im_enable_wechat: true,
+        im_enable_qq: false,
+        im_enable_wecom: true,
+        im_enable_feishu: false,
+        im_enable_dingtalk: true,
+        ..SenseServiceConfig::default()
+    };
+    let svc = SenseService::new(cfg.clone());
+
+    // QQ and Feishu are disabled -> notifications and flashes are dropped.
+    svc.ingest_im_notification("QQ.exe", "好友", "你好");
+    svc.ingest_im_notification("com.bytedance.feishu", "飞书", "会议提醒");
+    assert!(!svc.ingest_im_window_flash(0x5001, "QQ.exe", "QQ"));
+    assert!(!svc.ingest_im_window_flash(0x5002, "Feishu.exe", "飞书"));
+    assert!(svc.snapshot().im_unreads.is_empty());
+
+    // WeChat, WeCom, and DingTalk are enabled -> recorded cleanly.
+    assert!(svc.ingest_im_window_flash(0x5003, "Weixin.exe", "微信"));
+    svc.ingest_im_notification("WXWork.exe", "企微", "审批通过");
+    svc.ingest_im_notification("DingTalk.exe", "钉钉", "日程");
+    assert_eq!(svc.snapshot().im_unreads.len(), 3);
+
+    // Turning WeCom off prunes its existing unread entry immediately.
+    cfg.im_enable_wecom = false;
+    svc.update_config(cfg);
+    let after_prune = svc.snapshot().im_unreads;
+    assert_eq!(after_prune.len(), 2);
+    assert!(after_prune.iter().all(|e| e.app != ImAppKind::WeCom));
+
+    // ClearAllImUnreads empties all remaining unreads in one action.
+    assert!(svc.handle_action(&IslandAction::Sense(SenseAction::ClearAllImUnreads)));
+    assert!(svc.snapshot().im_unreads.is_empty());
+}
+
+#[test]
+fn im_wake_strategy_protects_wechat4_feishu_and_qq_in_tray() {
+    // WeChat 4.x hidden in tray MUST NOT use SW_SHOW (anti-white-screen).
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::WeChat), "Qt51514QWindowIcon", false, false),
+        ImWakeStrategy::WeChat4HiddenSafe
+    );
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::WeChat), "Qt51514QWindowIcon", true, true),
+        ImWakeStrategy::FocusOrRestore
+    );
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::WeChat), "WeChatMainWndForPC", false, false),
+        ImWakeStrategy::ShowAndFocus
+    );
+
+    // Feishu hidden in tray MUST relaunch single-instance Feishu.exe (anti-skeleton-freeze).
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::Feishu), "Chrome_WidgetWin_1", false, false),
+        ImWakeStrategy::FeishuRelaunch
+    );
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::Feishu), "Chrome_WidgetWin_1", true, true),
+        ImWakeStrategy::FocusOrRestore
+    );
+
+    // QQ tray host or hidden QQ window routes to QQ tray activation.
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::Qq), "Electron_NotifyIconHostWindow", false, false),
+        ImWakeStrategy::QqTrayActivate
+    );
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::Qq), "Chrome_WidgetWin_1", false, false),
+        ImWakeStrategy::QqTrayActivate
+    );
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::Qq), "Chrome_WidgetWin_1", true, false),
+        ImWakeStrategy::FocusOrRestore
+    );
+
+    // WeCom / DingTalk hidden windows keep ShowAndFocus.
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::WeCom), "WeWorkWindow", false, false),
+        ImWakeStrategy::ShowAndFocus
+    );
+    assert_eq!(
+        choose_im_wake_strategy(Some(ImAppKind::DingTalk), "StandardFrame_DingTalk", false, false),
+        ImWakeStrategy::ShowAndFocus
+    );
+}
+
+#[test]
+fn classify_hwnd_and_wechat4_hidden_focus_never_shows_hidden_qt_window() {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, RegisterClassW,
+        WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
+
+    assert_eq!(classify_hwnd_im_app(0), None);
+    assert!(!focus_im_window(0));
+
+    unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap().into();
+        let class = w!("Qt51514QWindowIcon");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("微信"),
+            WS_OVERLAPPEDWINDOW,
+            -10_000,
+            -10_000,
+            600,
+            500,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("create synthetic hidden WeChat 4.x window");
+
+        let raw = hwnd.0 as isize;
+        let classified = classify_hwnd_im_app(raw);
+        assert_eq!(classified.map(|(k, _)| k), Some(ImAppKind::WeChat));
+
+        // Hidden Qt*QWindowIcon MUST NOT be force-shown with SW_SHOW (anti-white-screen).
+        assert!(!focus_im_window(raw));
+        assert!(!IsWindowVisible(hwnd).as_bool());
+
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn wpn_fallback_lookup_hook_and_event_wake_degrade_safely() {
+    use std::time::Duration;
+
+    fn mock_lookup(id: u32, arrival_time: i64) -> Option<String> {
+        match (id, arrival_time) {
+            (10, 133_500_000_000_000_000) => Some("QQ".to_owned()),
+            (11, 133_500_000_000_000_001) => Some("Tencent.Weixin".to_owned()),
+            _ => None,
+        }
+    }
+
+    register_toast_handler_lookup(Some(mock_lookup));
+    assert_eq!(
+        lookup_toast_handler_primary_id(10, 133_500_000_000_000_000).as_deref(),
+        Some("QQ")
+    );
+    assert_eq!(
+        lookup_toast_handler_primary_id(10, 133_500_000_000_000_999),
+        None
+    );
+    assert_eq!(lookup_toast_handler_primary_id(0, 100), None);
+    register_toast_handler_lookup(None);
+
+    // Degraded wake never panics and returns false cleanly.
+    let dormant = WpnToastEventWake::degraded();
+    assert!(!dormant.is_active());
+    assert!(!dormant.take_signaled());
+    assert!(!dormant.wait_timeout(Duration::from_millis(1)));
+
+    // Live EventLog wake initializes or degrades safely without panicking.
+    let live = WpnToastEventWake::new();
+    let _ = live.take_signaled();
+    let _ = live.wait_timeout(Duration::from_millis(1));
+    live.signal_wake();
+    let _ = live.take_signaled();
+}
+
+#[test]
+fn query_lyric_window_slices_prev_curr_next_with_offset_and_negative_cache_retry() {
+    let svc = SenseService::new(SenseServiceConfig {
+        enable_im_monitor: false,
+        enable_privacy_monitor: false,
+        enable_wireless_monitor: false,
+        enable_input_hud: false,
+        enable_online_lyrics: false,
+        ..SenseServiceConfig::default()
+    });
+
+    let lrc = "[00:10.00]第一句歌词\n[00:20.00]第二句歌词\n[00:25.00]\n[00:30.00]第三句歌词\n";
+    let query = TrackQuery::new("晴天", "周杰伦");
+    svc.lyrics_engine()
+        .put_cached(&query, Some(lrc), parse_lrc(lrc));
+
+    // Before first line (intro): prev/current empty, next shows first upcoming line.
+    let intro = svc.query_lyric_window("周杰伦", "晴天", 269, 4_000, 0, false);
+    assert_eq!(
+        intro,
+        LyricDisplayWindow {
+            prev_line: String::new(),
+            current_line: String::new(),
+            next_line: "第一句歌词".to_owned(),
+            has_lyrics: true,
+            loading: false,
+            error: None,
+        }
+    );
+
+    // Middle line with +500ms offset advances [00:20.00] to trigger at 19_500ms.
+    let shifted = svc.query_lyric_window("周杰伦", "晴天", 269, 19_500, 500, false);
+    assert_eq!(shifted.prev_line, "第一句歌词");
+    assert_eq!(shifted.current_line, "第二句歌词");
+    assert_eq!(shifted.next_line, "第三句歌词");
+    assert!(shifted.has_lyrics);
+    assert!(!shifted.loading);
+
+    // Negative offset (-1000ms) delays back to line 1 at 20_500ms.
+    let delayed = svc.query_lyric_window("周杰伦", "晴天", 269, 20_500, -1_000, false);
+    assert_eq!(delayed.current_line, "第一句歌词");
+    assert_eq!(delayed.next_line, "第二句歌词");
+
+    // Instrumental break skips empty line when finding prev/next.
+    let gap = svc.query_lyric_window("周杰伦", "晴天", 269, 26_000, 0, false);
+    assert_eq!(gap.prev_line, "第二句歌词");
+    assert_eq!(gap.current_line, "");
+    assert_eq!(gap.next_line, "第三句歌词");
+    assert!(gap.has_lyrics);
+
+    // Uncached track with allow_online == false returns has_lyrics: false and NEVER uses title!
+    let missing = svc.query_lyric_window("Unknown", "Some Song Title", 180, 15_000, 0, false);
+    assert!(!missing.has_lyrics);
+    assert!(!missing.loading);
+    assert!(missing.current_line.is_empty());
+    assert!(!missing.current_line.contains("Some Song Title"));
+
+    // Negative cache returns has_lyrics: false with stored error, and retry clears negative cache.
+    let neg_query = TrackQuery::new("NoLyricsSong", "NoArtist");
+    svc.lyrics_engine()
+        .record_negative_cache(&neg_query, Some("未找到在线歌词".to_owned()));
+    let neg_win = svc
+        .lyrics_engine()
+        .query_lyric_window("NoArtist", "NoLyricsSong", 200, 10_000, 0, true);
+    assert!(!neg_win.has_lyrics);
+    assert!(!neg_win.loading);
+    assert_eq!(neg_win.error.as_deref(), Some("未找到在线歌词"));
+
+    // retry_online_lyrics clears the negative cache entry (with online disabled in test so zero
+    // network calls occur).
+    svc.retry_online_lyrics("NoArtist", "NoLyricsSong", 200);
+    assert!(!svc.lyrics_engine().clear_negative_cache(&neg_query));
 }

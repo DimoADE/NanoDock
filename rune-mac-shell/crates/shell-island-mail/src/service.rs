@@ -1,5 +1,6 @@
 //! Multi-account IMAP mail & OTP service implementing [`IslandServiceProvider`].
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,20 +8,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use shell_island_core::{
-    CalendarEvent, IslandAction, IslandAlertBanner, IslandModuleId, IslandServiceProvider,
-    IslandServiceStatus, MailAccountConfig, MailAction, MailDetail, MailFilterMode, MailSnapshot,
-    MailSummary,
+    CalendarEvent, IslandAction, IslandAlertBanner, IslandAlertKind, IslandModuleId,
+    IslandServiceProvider, IslandServiceStatus, MailAccountConfig, MailAccountSummary, MailAction,
+    MailDetail, MailFilterMode, MailSnapshot, MailSummary,
 };
 
 pub use crate::accounts_store::{DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path};
-use crate::accounts_store::{load_accounts_from_file, save_accounts_to_file};
+use crate::accounts_store::{
+    build_account_summaries, load_accounts_from_file, normalize_account_config,
+    save_accounts_to_file,
+};
 
-use crate::imap_client::ProxyConfig;
+use crate::imap_client::{ProxyConfig, detect_unsupported_outlook_account};
 use crate::otp::{OtpAutoHidePolicy, OtpPrivacyManager};
 use crate::parser::IcsInvite;
 use crate::sync::{
     insert_parsed_message, push_or_replace_invite, sync_accounts_once, sync_remote_seen,
-    sync_remote_trash,
+    sync_remote_trash, sync_single_account_by_id,
 };
 use crate::vault::{SecretVault, VaultError, WindowsCredentialVault};
 
@@ -30,6 +34,8 @@ pub const MAX_CACHED_MESSAGES: usize = 60;
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const WORKER_SLEEP_SLICE: Duration = Duration::from_millis(50);
 
+type OnChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub(crate) struct CachedMessage {
     pub(crate) summary: MailSummary,
@@ -37,12 +43,21 @@ pub(crate) struct CachedMessage {
     pub(crate) invites: Vec<IcsInvite>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct AccountRuntimeStatus {
+    pub(crate) status_text: String,
+    pub(crate) healthy: bool,
+    pub(crate) oauth_blocked: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct MailServiceState {
     pub(crate) accounts: Vec<MailAccountConfig>,
+    pub(crate) account_statuses: HashMap<String, AccountRuntimeStatus>,
     pub(crate) proxy: Option<ProxyConfig>,
     pub(crate) filter: MailFilterMode,
     pub(crate) sync_actions_to_server: bool,
+    pub(crate) otp_enabled: bool,
     pub(crate) otp_only_notify: bool,
     pub(crate) otp_manager: OtpPrivacyManager,
     pub(crate) messages: Vec<CachedMessage>,
@@ -61,9 +76,11 @@ impl Default for MailServiceState {
     fn default() -> Self {
         Self {
             accounts: Vec::new(),
+            account_statuses: HashMap::new(),
             proxy: None,
             filter: MailFilterMode::All,
             sync_actions_to_server: false,
+            otp_enabled: true,
             otp_only_notify: false,
             otp_manager: OtpPrivacyManager::new(OtpAutoHidePolicy::Secs60),
             messages: Vec::new(),
@@ -85,6 +102,7 @@ pub struct MailService {
     state: Arc<Mutex<MailServiceState>>,
     vault: Arc<dyn SecretVault>,
     storage_path: Option<PathBuf>,
+    on_change: Arc<Mutex<Option<OnChangeCallback>>>,
     running: Arc<AtomicBool>,
     refresh_requested: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -134,9 +152,18 @@ impl MailService {
             state: Arc::new(Mutex::new(initial)),
             vault,
             storage_path,
+            on_change: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             refresh_requested: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
+        }
+    }
+
+    /// Registers a real-time host UI change notification callback invoked after sync completion,
+    /// account CRUD changes, or mail/OTP state updates.
+    pub fn set_on_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.on_change.lock() {
+            *slot = Some(cb);
         }
     }
 
@@ -150,6 +177,10 @@ impl MailService {
             if accounts.is_empty() {
                 st.last_sync_status = "未配置邮箱账号".to_owned();
                 st.connected_accounts = 0;
+                st.account_statuses.clear();
+            } else {
+                st.account_statuses
+                    .retain(|id, _| accounts.iter().any(|a| &a.account_id == id));
             }
             st.accounts = accounts;
             self.storage_path.as_ref().map(|_| st.accounts.clone())
@@ -157,6 +188,7 @@ impl MailService {
         if let (Some(path), Some(snapshot)) = (&self.storage_path, to_save) {
             let _ = save_accounts_to_file(path, &snapshot);
         }
+        self.notify_change();
     }
 
     /// Returns a snapshot of configured mail accounts.
@@ -165,6 +197,121 @@ impl MailService {
             .lock()
             .map(|st| st.accounts.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns non-secret account summaries with per-account connection status for the Component
+    /// Library configuration UI.
+    pub fn account_summaries(&self) -> Vec<MailAccountSummary> {
+        let Ok(st) = self.state.lock() else {
+            return Vec::new();
+        };
+        build_account_summaries(&st.accounts, &st.account_statuses)
+    }
+
+    /// Inserts or updates a mail account configuration. When `secret` is `Some(non_empty)`, it is
+    /// stored exclusively in the configured [`SecretVault`] (Windows Credential Manager) and never
+    /// written to JSON.
+    pub fn upsert_account(
+        &self,
+        mut config: MailAccountConfig,
+        secret: Option<&str>,
+    ) -> Result<(), String> {
+        normalize_account_config(&mut config)?;
+
+        if let Some(raw_secret) = secret {
+            let trimmed = raw_secret.trim();
+            if !trimmed.is_empty() {
+                self.vault
+                    .store_secret(&config.account_id, &config.username, trimmed)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        let to_save = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| "邮箱服务状态锁异常".to_owned())?;
+            let outlook_msg = detect_unsupported_outlook_account(&config);
+            if let Some(existing) = st
+                .accounts
+                .iter_mut()
+                .find(|a| a.account_id == config.account_id)
+            {
+                *existing = config.clone();
+            } else {
+                st.accounts.push(config.clone());
+            }
+            if let Some(reason) = outlook_msg {
+                st.account_statuses.insert(
+                    config.account_id.clone(),
+                    AccountRuntimeStatus {
+                        status_text: reason.clone(),
+                        healthy: false,
+                        oauth_blocked: true,
+                    },
+                );
+                st.last_sync_status = reason;
+            } else {
+                st.account_statuses.remove(&config.account_id);
+            }
+            self.storage_path.as_ref().map(|_| st.accounts.clone())
+        };
+
+        if let (Some(path), Some(snapshot)) = (&self.storage_path, to_save) {
+            save_accounts_to_file(path, &snapshot)?;
+        }
+        self.notify_change();
+        Ok(())
+    }
+
+    /// Deletes a configured mail account, removes its credential from the [`SecretVault`], clears
+    /// cached messages belonging to it, persists metadata, and notifies listeners.
+    pub fn delete_account(&self, account_id: &str) -> Result<(), String> {
+        let id = account_id.trim();
+        if id.is_empty() {
+            return Err("邮箱账号标识不能为空".to_owned());
+        }
+
+        self.vault.delete_secret(id).map_err(|e| e.to_string())?;
+
+        let to_save = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| "邮箱服务状态锁异常".to_owned())?;
+            st.accounts.retain(|a| a.account_id != id);
+            st.account_statuses.remove(id);
+            st.messages.retain(|m| m.summary.account_id != id);
+            if let Some(selected) = st.selected_mail_id.as_deref()
+                && !st.messages.iter().any(|m| m.summary.mail_id == selected)
+            {
+                st.selected_mail_id = None;
+            }
+            st.otp_manager.clear_if_account(id);
+            if st.accounts.is_empty() {
+                st.connected_accounts = 0;
+                st.healthy = true;
+                st.last_sync_status = "未配置邮箱账号".to_owned();
+            }
+            self.storage_path.as_ref().map(|_| st.accounts.clone())
+        };
+
+        if let (Some(path), Some(snapshot)) = (&self.storage_path, to_save) {
+            save_accounts_to_file(path, &snapshot)?;
+        }
+        self.notify_change();
+        Ok(())
+    }
+
+    /// Synchronizes a single configured account immediately and notifies host UI listeners.
+    pub fn sync_account_now(&self, account_id: &str) {
+        let id = account_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let _ = sync_single_account_by_id(&self.state, &self.vault, id);
+        self.notify_change();
     }
 
     /// Stores an account's authorization code / app password in the configured [`SecretVault`].
@@ -182,7 +329,7 @@ impl MailService {
         self.vault.delete_secret(account_id)
     }
 
-    /// Sets an optional manual HTTP CONNECT proxy (used for on-demand Gmail tunneling).
+    /// Sets an optional manual HTTP CONNECT proxy (overriding Windows registry / env proxy).
     pub fn set_proxy(&self, proxy: Option<ProxyConfig>) {
         if let Ok(mut st) = self.state.lock() {
             st.proxy = proxy;
@@ -191,31 +338,84 @@ impl MailService {
 
     /// Configures whether read/trash actions also synchronize back to the remote IMAP server.
     pub fn set_sync_actions_to_server(&self, enabled: bool) {
-        if let Ok(mut st) = self.state.lock() {
-            st.sync_actions_to_server = enabled;
+        let changed = self
+            .state
+            .lock()
+            .map(|mut st| {
+                let diff = st.sync_actions_to_server != enabled;
+                st.sync_actions_to_server = enabled;
+                diff
+            })
+            .unwrap_or(false);
+        if changed {
+            self.notify_change();
+        }
+    }
+
+    /// Enables or disables quick OTP extraction, active OTP highlight card, and OTP alert banners.
+    pub fn set_otp_enabled(&self, enabled: bool) {
+        let changed = self
+            .state
+            .lock()
+            .map(|mut st| {
+                let diff = st.otp_enabled != enabled;
+                st.otp_enabled = enabled;
+                if !enabled {
+                    st.otp_manager.clear();
+                    st.alerts
+                        .retain(|a| a.kind != IslandAlertKind::OtpVerification);
+                }
+                diff
+            })
+            .unwrap_or(false);
+        if changed {
+            self.notify_change();
         }
     }
 
     /// Configures whether only verification-code emails emit alert banners.
     pub fn set_otp_only_notify(&self, enabled: bool) {
-        if let Ok(mut st) = self.state.lock() {
-            st.otp_only_notify = enabled;
+        let changed = self
+            .state
+            .lock()
+            .map(|mut st| {
+                let diff = st.otp_only_notify != enabled;
+                st.otp_only_notify = enabled;
+                diff
+            })
+            .unwrap_or(false);
+        if changed {
+            self.notify_change();
         }
     }
 
     /// Configures the OTP auto-hide countdown duration (`30 / 60 / 300` seconds).
     pub fn set_otp_auto_hide_policy(&self, policy: OtpAutoHidePolicy) {
-        if let Ok(mut st) = self.state.lock() {
-            st.otp_manager.set_policy(policy);
+        let changed = self
+            .state
+            .lock()
+            .map(|mut st| {
+                let diff = st.otp_manager.policy() != policy;
+                st.otp_manager.set_policy(policy);
+                diff
+            })
+            .unwrap_or(false);
+        if changed {
+            self.notify_change();
         }
     }
 
     /// Advances the active OTP auto-hide countdown by `elapsed_secs`.
     pub fn tick_otp_countdown(&self, elapsed_secs: u32) -> bool {
-        self.state
+        let changed = self
+            .state
             .lock()
             .map(|mut st| st.otp_manager.tick(elapsed_secs))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if changed {
+            self.notify_change();
+        }
+        changed
     }
 
     /// Parses and ingests a raw RFC822 message into the bounded in-memory cache, updating active
@@ -228,13 +428,21 @@ impl MailService {
         unread: bool,
         raw_rfc822: &[u8],
     ) -> Option<MailSummary> {
-        let mut st = self.state.lock().ok()?;
-        insert_parsed_message(&mut st, account_id, account_label, uid, unread, raw_rfc822)
+        let inserted = {
+            let mut st = self.state.lock().ok()?;
+            insert_parsed_message(&mut st, account_id, account_label, uid, unread, raw_rfc822)
+        };
+        if inserted.is_some() {
+            self.notify_change();
+        }
+        inserted
     }
 
     /// Synchronizes all enabled accounts once over IMAPS (`INBOX` only, recent 20 messages).
     pub fn sync_all_now(&self) -> String {
-        sync_accounts_once(&self.state, &self.vault)
+        let status = sync_accounts_once(&self.state, &self.vault);
+        self.notify_change();
+        status
     }
 
     /// Returns a read-only UI snapshot reflecting current filter, unread counts, OTP card, and
@@ -267,15 +475,22 @@ impl MailService {
                 .map(|m| m.detail.clone())
         });
 
+        let active_otp = if st.otp_enabled {
+            st.otp_manager.active_card()
+        } else {
+            None
+        };
+
         MailSnapshot {
             connected_accounts: st.connected_accounts,
             unread_count,
             filter: st.filter,
-            active_otp: st.otp_manager.active_card(),
+            active_otp,
             messages,
             selected_detail,
             sync_actions_to_server: st.sync_actions_to_server,
             otp_only_notify: st.otp_only_notify,
+            otp_enabled: st.otp_enabled,
             last_sync_status: st.last_sync_status.clone(),
         }
     }
@@ -322,6 +537,10 @@ impl MailService {
             .and_then(|mut st| st.pending_full_reader.take())
     }
 
+    fn notify_change(&self) {
+        fire_on_change(&self.on_change);
+    }
+
     fn handle_mail_action(&self, action: &MailAction) {
         match action {
             MailAction::RefreshAll => {
@@ -335,15 +554,22 @@ impl MailService {
                 if let Ok(mut st) = self.state.lock() {
                     st.filter = *mode;
                 }
+                self.notify_change();
             }
             MailAction::CopyOtp(code) => {
                 if let Ok(mut st) = self.state.lock() {
                     st.pending_copy_otp = Some(code.clone());
                 }
+                self.notify_change();
             }
             MailAction::RevealOtp(mail_id) => {
-                if let Ok(mut st) = self.state.lock() {
-                    st.otp_manager.reveal(mail_id);
+                let changed = self
+                    .state
+                    .lock()
+                    .map(|mut st| st.otp_enabled && st.otp_manager.reveal(mail_id))
+                    .unwrap_or(false);
+                if changed {
+                    self.notify_change();
                 }
             }
             MailAction::OpenMessage(mail_id) => self.open_message(mail_id),
@@ -351,12 +577,14 @@ impl MailService {
                 if let Ok(mut st) = self.state.lock() {
                     st.selected_mail_id = None;
                 }
+                self.notify_change();
             }
             MailAction::OpenFullReaderWindow(mail_id) => {
                 if let Ok(mut st) = self.state.lock() {
                     st.selected_mail_id = Some(mail_id.clone());
                     st.pending_full_reader = Some(mail_id.clone());
                 }
+                self.notify_change();
             }
             MailAction::ToggleRead(mail_id) => self.toggle_read(mail_id),
             MailAction::MarkAllRead => self.mark_all_read(),
@@ -397,6 +625,7 @@ impl MailService {
         if let Some((account_id, uid)) = sync_target {
             sync_remote_seen(&self.state, &self.vault, &account_id, &[uid], true);
         }
+        self.notify_change();
     }
 
     fn toggle_read(&self, mail_id: &str) {
@@ -421,6 +650,7 @@ impl MailService {
         if let Some((account_id, uid, seen)) = sync_target {
             sync_remote_seen(&self.state, &self.vault, &account_id, &[uid], seen);
         }
+        self.notify_change();
     }
 
     fn mark_all_read(&self) {
@@ -451,6 +681,7 @@ impl MailService {
         for (account_id, uids) in sync_batches {
             sync_remote_seen(&self.state, &self.vault, &account_id, &uids, true);
         }
+        self.notify_change();
     }
 
     fn set_trash_state(&self, mail_id: &str, to_trash: bool) {
@@ -479,32 +710,56 @@ impl MailService {
         if let Some((account_id, uid)) = sync_target {
             sync_remote_trash(&self.state, &self.vault, &account_id, uid, to_trash);
         }
+        self.notify_change();
     }
 
     fn set_invite_ignored(&self, mail_id: &str, ignored: bool) {
-        let Ok(mut st) = self.state.lock() else {
-            return;
-        };
-        let updated: Vec<CalendarEvent> = match st
-            .messages
-            .iter_mut()
-            .find(|m| m.summary.mail_id == mail_id)
         {
-            Some(entry) => {
-                entry.summary.invite_ignored = ignored;
-                let label = entry.summary.account_label.clone();
-                entry
-                    .invites
-                    .iter()
-                    .map(|inv| inv.to_calendar_event(mail_id, &label, ignored))
-                    .collect()
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            let updated: Vec<CalendarEvent> = match st
+                .messages
+                .iter_mut()
+                .find(|m| m.summary.mail_id == mail_id)
+            {
+                Some(entry) => {
+                    entry.summary.invite_ignored = ignored;
+                    let label = entry.summary.account_label.clone();
+                    entry
+                        .invites
+                        .iter()
+                        .map(|inv| inv.to_calendar_event(mail_id, &label, ignored))
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            for ev in updated {
+                push_or_replace_invite(&mut st.extracted_invites, ev);
             }
-            None => Vec::new(),
-        };
-        for ev in updated {
-            push_or_replace_invite(&mut st.extracted_invites, ev);
         }
+        self.notify_change();
     }
+}
+
+fn fire_on_change(slot: &Arc<Mutex<Option<OnChangeCallback>>>) {
+    let cb = slot.lock().ok().and_then(|guard| guard.clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+fn has_pollable_enabled_account(state: &Arc<Mutex<MailServiceState>>) -> bool {
+    let Ok(st) = state.lock() else {
+        return false;
+    };
+    st.accounts.iter().any(|acc| {
+        acc.enabled
+            && !st
+                .account_statuses
+                .get(&acc.account_id)
+                .is_some_and(|rt| rt.oauth_blocked)
+    })
 }
 
 impl Drop for MailService {
@@ -528,6 +783,7 @@ impl IslandServiceProvider for MailService {
         }
         let state = Arc::clone(&self.state);
         let vault = Arc::clone(&self.vault);
+        let on_change = Arc::clone(&self.on_change);
         let running = Arc::clone(&self.running);
         let refresh = Arc::clone(&self.refresh_requested);
 
@@ -543,19 +799,28 @@ impl IslandServiceProvider for MailService {
                     if last_otp_tick.elapsed() >= Duration::from_secs(1) {
                         let secs = last_otp_tick.elapsed().as_secs().min(u32::MAX as u64) as u32;
                         last_otp_tick = Instant::now();
-                        if let Ok(mut st) = state.lock() {
-                            st.otp_manager.tick(secs);
+                        let otp_changed = state
+                            .lock()
+                            .map(|mut st| st.otp_manager.tick(secs))
+                            .unwrap_or(false);
+                        if otp_changed {
+                            fire_on_change(&on_change);
                         }
                     }
 
                     let manual = refresh.swap(false, Ordering::SeqCst);
-                    let has_enabled = state
-                        .lock()
-                        .map(|st| st.accounts.iter().any(|a| a.enabled))
-                        .unwrap_or(false);
-                    if has_enabled && (manual || last_sync.elapsed() >= BACKGROUND_POLL_INTERVAL) {
+                    let periodic_due = last_sync.elapsed() >= BACKGROUND_POLL_INTERVAL
+                        && has_pollable_enabled_account(&state);
+                    let manual_has_enabled = manual
+                        && state
+                            .lock()
+                            .map(|st| st.accounts.iter().any(|a| a.enabled))
+                            .unwrap_or(false);
+
+                    if manual_has_enabled || periodic_due {
                         let _ = sync_accounts_once(&state, &vault);
                         last_sync = Instant::now();
+                        fire_on_change(&on_change);
                     }
                     thread::sleep(WORKER_SLEEP_SLICE);
                 }

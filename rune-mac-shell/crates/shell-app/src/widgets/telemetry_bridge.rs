@@ -150,6 +150,9 @@ pub fn sample_os_telemetry_background(
             can_prev: guard.can_prev,
             can_next: guard.can_next,
             can_toggle: guard.can_toggle,
+            position_ms: guard.position_ms,
+            duration_ms: guard.duration_ms,
+            timeline_updated_unix_ms: guard.timeline_updated_unix_ms,
             thumbnail_rgba: None,
         }
     };

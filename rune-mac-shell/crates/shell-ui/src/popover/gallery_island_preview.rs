@@ -1,20 +1,21 @@
-//! Real interactive NanoIsland live preview stage (Compact + IM side-wing, Expanded with
-//! live page flip & subtabs, Liquid Bridge detach preview) and strict 0-FPS `gallery_poll` driver
-//! for `gallery_window`. Bottom full-cards showcase lives in `gallery_island_full_cards`.
+//! Real interactive NanoIsland live preview stage (Compact + IM side-wing, Expanded card,
+//! Liquid Bridge detach preview) and strict 0-FPS `gallery_poll` driver for `gallery_window`.
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
 use macos_kit::{MacTheme, icons::MacIcon};
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, spacer, text};
+use shell_island_core::HealthKind;
 
 use crate::{
-    UiLocale,
-    colors::{fg_primary, fg_secondary},
+    colors::{
+        fg_primary, fg_secondary, gallery_preview_stage_rim, gallery_preview_stage_shadow,
+    },
     island::{
-        ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL,
-        ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP,
-        IslandDockMode, IslandShapeStyle, copy::island_v2_page_title, nano_island_view,
+        ISLAND_PAGE_CALENDAR, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
+        ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_TODOS, IslandDockMode, IslandShapeStyle,
+        copy::island_v2_page_title, nano_island_view,
     },
     settings_window::Label,
 };
@@ -23,8 +24,8 @@ use super::{
     gallery_island::{
         GalleryIslandAction, GalleryIslandPreviewMode, build_preview_island_state,
     },
-    gallery_island_cards::catalog_accent_color,
     gallery_island_catalog::IslandCatalogCategory,
+    gallery_island_forms::{catalog_accent_color, loc},
     gallery_island_full_cards::render_full_cards_section,
     gallery_window::Gallery,
     gallery_window_nav::gallery_misty_backdrop,
@@ -33,14 +34,6 @@ use super::{
 const COMPACT_STAGE_H: f32 = 78.0;
 const EXPANDED_STAGE_H: f32 = 242.0;
 const BRIDGE_STAGE_H: f32 = 152.0;
-
-fn loc<'a>(locale: UiLocale, zh_cn: &'a str, zh_hant: &'a str, en: &'a str) -> &'a str {
-    match locale {
-        UiLocale::EnUs => en,
-        UiLocale::ZhTw | UiLocale::ZhHk => zh_hant,
-        UiLocale::ZhCn => zh_cn,
-    }
-}
 
 /// Strict zero-FPS Rune poll driver for [`Gallery`], stepping live NanoIsland preview springs
 /// (expand/collapse, Liquid Bridge separation) and Media waveform animation only while active.
@@ -110,7 +103,7 @@ fn render_live_island_stage(s: &Gallery, stage_w: f32, theme: &MacTheme) -> El {
         _ => COMPACT_STAGE_H + (EXPANDED_STAGE_H - COMPACT_STAGE_H) * expand_t,
     };
     let mut preview_state = build_preview_island_state(s, (stage_w, stage_h));
-    preview_state.config.dock_mode = IslandDockMode::TopFloating;
+    preview_state.config.dock_mode = IslandDockMode::TopMenubarFusion;
 
     let shape = IslandShapeStyle::from_pref(studio.settings.shape_style);
     let fg = fg_primary(s.dark);
@@ -132,7 +125,6 @@ fn render_live_island_stage(s: &Gallery, stage_w: f32, theme: &MacTheme) -> El {
         .border(1.0, fg.alpha(if s.dark { 0.12 } else { 0.10 }))
         .child(gallery_misty_backdrop(stage_w, stage_h, s.dark, s.reduced, 5));
 
-    // Subtle simulated desktop topbar strip for Floating Capsule mode; EdgeNotch stays flush at y=0.
     if !shape.is_edge_notch() {
         stage = stage.child(
             el().absolute(0.0, 0.0)
@@ -163,7 +155,6 @@ fn render_live_island_stage(s: &Gallery, stage_w: f32, theme: &MacTheme) -> El {
                 .child(nano_island_view(&preview_state)),
         );
 
-    // Interactive IM side-wing hit target aligned with the compact right-hand IM capsule.
     if studio.preview_mode == GalleryIslandPreviewMode::Compact
         && expand_t <= 0.1
         && studio.settings.show_im_side_wing
@@ -182,9 +173,9 @@ fn render_live_island_stage(s: &Gallery, stage_w: f32, theme: &MacTheme) -> El {
                 .role("button")
                 .label(loc(
                     s.locale,
-                    "点击侧翼展开消息与隐私",
-                    "點擊側翼展開訊息與隱私",
-                    "Open Messages from side-wing",
+                    "点击侧翼展开 IM 消息",
+                    "點擊側翼展開 IM 訊息",
+                    "Open IM Messages from side-wing",
                 ))
                 .hover(accent.alpha(0.18))
                 .hit()
@@ -195,7 +186,6 @@ fn render_live_island_stage(s: &Gallery, stage_w: f32, theme: &MacTheme) -> El {
         );
     }
 
-    // Subtle bottom hint inviting click-to-expand while compact.
     if studio.preview_mode == GalleryIslandPreviewMode::Compact && expand_t <= 0.1 {
         stage = stage.child(
             row()
@@ -209,8 +199,10 @@ fn render_live_island_stage(s: &Gallery, stage_w: f32, theme: &MacTheme) -> El {
         );
     }
 
-    // Floating left/right arrows overlaid on Expanded card edges for instant page flipping.
-    if studio.preview_mode == GalleryIslandPreviewMode::Expanded && expand_t > 0.6 {
+    if studio.selected_category.is_none()
+        && studio.preview_mode == GalleryIslandPreviewMode::Expanded
+        && expand_t > 0.6
+    {
         let arrow_y = ((stage_h - 40.0) * 0.5).max(8.0);
         let btn_bg = theme.window_bg().alpha(if s.dark { 0.52 } else { 0.70 });
         stage = stage
@@ -268,11 +260,7 @@ fn render_stage_toolbar(s: &Gallery, theme: &MacTheme) -> El {
             .center()
             .role("button")
             .label(lbl)
-            .fill(if active {
-                accent
-            } else {
-                fg.alpha(if s.dark { 0.08 } else { 0.06 })
-            })
+            .fill(if active { accent } else { fg.alpha(if s.dark { 0.08 } else { 0.06 }) })
             .hover(if active { accent.alpha(0.86) } else { fg.alpha(0.15) })
             .hit()
             .on_press(move |g: &mut Gallery, tx: &mut Tx| {
@@ -286,7 +274,7 @@ fn render_stage_toolbar(s: &Gallery, theme: &MacTheme) -> El {
             )
     };
 
-    let bridge_lbl = loc(s.locale, "液桥分离预览", "液橋分離預覽", "Liquid Bridge");
+    let bridge_lbl = loc(s.locale, "液桥预览", "液橋預覽", "Liquid Bridge");
     let bridge_btn = el()
         .key("island-preview-bridge-toggle")
         .h(22.0)
@@ -295,11 +283,7 @@ fn render_stage_toolbar(s: &Gallery, theme: &MacTheme) -> El {
         .center()
         .role("button")
         .label(bridge_lbl)
-        .fill(if is_bridge {
-            accent
-        } else {
-            fg.alpha(if s.dark { 0.08 } else { 0.06 })
-        })
+        .fill(if is_bridge { accent } else { fg.alpha(if s.dark { 0.08 } else { 0.06 }) })
         .hover(if is_bridge { accent.alpha(0.86) } else { fg.alpha(0.15) })
         .hit()
         .on_press(|g: &mut Gallery, tx: &mut Tx| {
@@ -319,20 +303,20 @@ fn render_stage_toolbar(s: &Gallery, theme: &MacTheme) -> El {
         .gap(5.0)
         .child(mode_pill(
             "island-preview-mode-compact",
-            loc(s.locale, "紧凑", "精簡", "Compact"),
+            loc(s.locale, "紧凑胶囊", "精簡膠囊", "Compact"),
             is_compact,
             GalleryIslandPreviewMode::Compact,
         ))
         .child(mode_pill(
             "island-preview-mode-expanded",
-            loc(s.locale, "展开", "展開", "Expanded"),
+            loc(s.locale, "展开卡片", "展開卡片", "Expanded"),
             is_expanded,
             GalleryIslandPreviewMode::Expanded,
         ))
         .child(bridge_btn)
         .child(spacer());
 
-    if is_expanded {
+    if studio.selected_category.is_none() && is_expanded {
         let step_btn = |key: &'static str, lbl: &'static str, ic: &'static rune::Icon, delta: isize| {
             el().key(key)
                 .size(22.0, 22.0)
@@ -366,55 +350,51 @@ fn render_stage_toolbar(s: &Gallery, theme: &MacTheme) -> El {
     bar
 }
 
-fn render_page_jump_strip(s: &Gallery) -> El {
+fn render_overview_page_jump_strip(s: &Gallery) -> El {
     let fg = fg_primary(s.dark);
     let sub = fg_secondary(s.dark);
     let enabled_pages = s.island_studio.enabled_preview_pages();
     let active_page = s.island_studio.active_preview_page_id();
 
-    let mut pills = row()
-        .key("island-preview-page-strip")
-        .w_full()
-        .gap(3.0)
-        .center();
-    for page_id in &enabled_pages {
-        let Some(cat) = IslandCatalogCategory::from_page_id(page_id) else {
-            continue;
-        };
-        let selected = page_id == &active_page;
-        let pill_accent = catalog_accent_color(cat.accent_rgb(), s.dark);
-        let target_id = cat.default_preview_page();
-        pills = pills.child(
-            el().key(format!("island-preview-page-pill-{}", cat.key_slug()))
-                .h(20.0)
-                .px(6.0)
-                .radius(10.0)
-                .center()
-                .role("tab")
-                .label(cat.label(s.locale))
-                .fill(if selected {
-                    pill_accent
-                } else {
-                    fg.alpha(if s.dark { 0.08 } else { 0.06 })
-                })
-                .hover(if selected {
-                    pill_accent.alpha(0.88)
-                } else {
-                    fg.alpha(0.14)
-                })
-                .hit()
-                .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.select_preview_page(target_id, None);
-                    tx.wake_after(Duration::ZERO);
-                })
-                .child(
-                    text(cat.short_label(s.locale))
-                        .font(TextStyle::new(9.5, if selected { 640.0 } else { 520.0 }))
-                        .color(if selected { Color::WHITE } else { sub }),
-                ),
-        );
+    let mut rows = col().key("island-preview-page-strip").w_full().gap(4.0);
+    for chunk in enabled_pages.chunks(7) {
+        let mut line = row().w_full().gap(3.0).center();
+        for page_id in chunk {
+            let Some(cat) = IslandCatalogCategory::from_page_id(page_id) else {
+                continue;
+            };
+            let selected = page_id == &active_page;
+            let pill_accent = catalog_accent_color(cat.accent_rgb(), s.dark);
+            let target_id = cat.page_id();
+            line = line.child(
+                el().key(format!("island-preview-page-pill-{}", cat.key_slug()))
+                    .h(19.0)
+                    .px(5.5)
+                    .radius(9.5)
+                    .center()
+                    .role("tab")
+                    .label(cat.label(s.locale))
+                    .fill(if selected {
+                        pill_accent
+                    } else {
+                        fg.alpha(if s.dark { 0.08 } else { 0.06 })
+                    })
+                    .hover(if selected { pill_accent.alpha(0.88) } else { fg.alpha(0.14) })
+                    .hit()
+                    .on_press(move |g: &mut Gallery, tx: &mut Tx| {
+                        g.island_studio.select_preview_page(target_id, None);
+                        tx.wake_after(Duration::ZERO);
+                    })
+                    .child(
+                        text(cat.short_label(s.locale))
+                            .font(TextStyle::new(9.0, if selected { 640.0 } else { 520.0 }))
+                            .color(if selected { Color::WHITE } else { sub }),
+                    ),
+            );
+        }
+        rows = rows.child(line);
     }
-    pills
+    rows
 }
 
 fn render_bridge_gap_bar(s: &Gallery, theme: &MacTheme) -> El {
@@ -439,12 +419,9 @@ fn render_bridge_gap_bar(s: &Gallery, theme: &MacTheme) -> El {
         .fill(fg.alpha(if s.dark { 0.06 } else { 0.05 }))
         .center_y()
         .child(
-            text(format!(
-                "{} {cur_gap}",
-                loc(s.locale, "液桥距离", "液橋距離", "Bridge Gap"),
-            ))
-            .font(TextStyle::new(10.5, 580.0).features("'tnum' 1"))
-            .color(sub),
+            text(format!("{} {cur_gap}", loc(s.locale, "液桥距离", "液橋距離", "Bridge Gap")))
+                .font(TextStyle::new(10.5, 580.0).features("'tnum' 1"))
+                .color(sub),
         )
         .child(spacer());
 
@@ -479,13 +456,15 @@ fn render_media_waveform_strip(s: &Gallery, theme: &MacTheme) -> El {
     let fg = fg_primary(s.dark);
     let sub = fg_secondary(s.dark);
     let accent = theme.accent_color();
+    let cfg = &s.island_studio.settings;
     let playing = s.island_studio.preview_media_playing;
     let play_lbl = if playing {
-        loc(s.locale, "波形动画：播放中", "波形動畫：播放中", "Waveform: Live")
+        loc(s.locale, "波形：播放", "波形：播放", "Wave: Live")
     } else {
-        loc(s.locale, "波形动画：已暂停", "波形動畫：已暫停", "Waveform: Paused")
+        loc(s.locale, "波形：暂停", "波形：暫停", "Wave: Paused")
     };
     let play_ic = if playing { &MacIcon::PAUSE } else { &MacIcon::PLAY };
+    let lyric_meta = format!("{}pt · {:+}ms", cfg.media_lyric_font_size, cfg.media_lyric_offset_ms);
     row()
         .key("island-preview-subtab-strip")
         .w_full()
@@ -496,8 +475,8 @@ fn render_media_waveform_strip(s: &Gallery, theme: &MacTheme) -> El {
         .fill(fg.alpha(if s.dark { 0.06 } else { 0.045 }))
         .center_y()
         .child(
-            text(island_v2_page_title(ISLAND_PAGE_MEDIA, s.locale))
-                .font(TextStyle::new(10.5, 600.0))
+            text(lyric_meta)
+                .font(TextStyle::new(10.0, 580.0).features("'tnum' 1"))
                 .color(sub),
         )
         .child(spacer())
@@ -515,8 +494,7 @@ fn render_media_waveform_strip(s: &Gallery, theme: &MacTheme) -> El {
                 .hover(if playing { accent.alpha(0.86) } else { fg.alpha(0.16) })
                 .hit()
                 .on_press(|g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.preview_media_playing =
-                        !g.island_studio.preview_media_playing;
+                    g.island_studio.preview_media_playing = !g.island_studio.preview_media_playing;
                     tx.wake_after(Duration::ZERO);
                 })
                 .child(icon(play_ic, 9.5).color(if playing { Color::WHITE } else { fg }))
@@ -547,11 +525,30 @@ fn render_subtab_strip(s: &Gallery, theme: &MacTheme) -> Option<El> {
     }
 
     let (current_tab, items): (u8, Vec<(&'static str, u8)>) = match active_page.as_str() {
-        ISLAND_PAGE_SHELF_CLIP => (
-            studio.preview_subtabs.shelf_tab,
+        ISLAND_PAGE_CALENDAR => (
+            studio.preview_subtabs.calendar_view_mode,
             vec![
-                (loc(s.locale, "置物架", "暫存架", "Shelf"), 0),
-                (loc(s.locale, "剪贴板", "剪貼簿", "Clipboard"), 1),
+                (loc(s.locale, "月历分栏", "月曆分欄", "Month"), 0),
+                (loc(s.locale, "日程列表", "行程清單", "List"), 1),
+            ],
+        ),
+        ISLAND_PAGE_TODOS => (
+            studio.preview_subtabs.todo_sort_mode,
+            vec![
+                (loc(s.locale, "原始排序", "原始排序", "Manual"), 0),
+                (loc(s.locale, "提醒时间", "提醒時間", "By Time"), 1),
+            ],
+        ),
+        ISLAND_PAGE_HEALTH => (
+            match studio.preview_subtabs.health_kind {
+                HealthKind::Water => 0,
+                HealthKind::Sedentary => 1,
+                HealthKind::EyeCare => 2,
+            },
+            vec![
+                (loc(s.locale, "喝水", "喝水", "Water"), 0),
+                (loc(s.locale, "久坐", "久坐", "Stand"), 1),
+                (loc(s.locale, "护眼", "護眼", "Eye"), 2),
             ],
         ),
         ISLAND_PAGE_MAIL => (
@@ -562,40 +559,11 @@ fn render_subtab_strip(s: &Gallery, theme: &MacTheme) -> Option<El> {
                 (loc(s.locale, "回收站", "垃圾桶", "Trash"), 2),
             ],
         ),
-        ISLAND_PAGE_DAILY => (
-            studio.preview_subtabs.daily_tab,
-            vec![
-                (loc(s.locale, "日历", "月曆", "Calendar"), 0),
-                (loc(s.locale, "待办", "待辦", "Todos"), 1),
-                (loc(s.locale, "健康", "健康", "Health"), 2),
-            ],
-        ),
-        ISLAND_PAGE_AI => (
-            studio.preview_subtabs.ai_tab,
-            vec![
-                (loc(s.locale, "额度与 Token", "額度與 Token", "Quotas & Tokens"), 0),
-                (loc(s.locale, "Agent 看板", "Agent 看板", "Agents"), 1),
-            ],
-        ),
         ISLAND_PAGE_PERFORMANCE => (
             studio.preview_subtabs.perf_tab,
             vec![
                 (loc(s.locale, "硬件总览", "硬體總覽", "Overview"), 0),
                 (loc(s.locale, "进程/端口", "程序/連接埠", "Procs/Ports"), 1),
-            ],
-        ),
-        ISLAND_PAGE_DEVICES => (
-            studio.preview_subtabs.devices_tab,
-            vec![
-                (loc(s.locale, "无线外设", "無線裝置", "Wireless"), 0),
-                (loc(s.locale, "网络与代理", "網路與代理", "Network & Proxy"), 1),
-            ],
-        ),
-        ISLAND_PAGE_MESSAGES => (
-            studio.preview_subtabs.messages_tab,
-            vec![
-                (loc(s.locale, "消息提醒", "訊息提醒", "Messages"), 0),
-                (loc(s.locale, "隐私守护", "隱私守護", "Privacy"), 1),
             ],
         ),
         _ => return None,
@@ -648,8 +616,7 @@ fn render_subtab_strip(s: &Gallery, theme: &MacTheme) -> Option<El> {
     Some(strip)
 }
 
-/// Renders the right pane of the NanoIsland Widget Library: real interactive NanoIsland preview
-/// stage at top + full cards of all enabled components below.
+/// Renders the right live preview pane of the NanoIsland 1:1 workbench.
 pub(super) fn render_right_preview_pane(
     s: &Gallery,
     preview_w: f32,
@@ -731,27 +698,52 @@ pub(super) fn render_right_preview_pane(
                 .child(text(toggle_lbl).font(TextStyle::new(10.5, 600.0)).color(tog_ink)),
         );
 
-    let stage_w = (preview_w - 28.0).max(348.0);
+    const INSET_T: f32 = 12.0;
+    const INSET_R: f32 = 14.0;
+    const INSET_B: f32 = 14.0;
+    const STAGE_RADIUS: f32 = 22.0;
+
+    let card_w = (preview_w - INSET_R).max(1.0);
+    let card_h = (body_h - INSET_T - INSET_B).max(1.0);
+    let stage_w = (card_w - 28.0).max(336.0);
     let mut pane = col()
         .key("gallery-island-preview-pane")
-        .w(preview_w)
-        .h(body_h)
+        .w(card_w)
+        .h(card_h)
         .min_h(0.0)
         .px(14.0)
         .py(12.0)
         .gap(8.0)
-        .clip_rounded(0.0)
-        .child(gallery_misty_backdrop(preview_w, body_h, s.dark, s.reduced, 0))
+        .radius(STAGE_RADIUS)
+        .continuous_corners()
+        .clip_rounded(STAGE_RADIUS)
+        .border(1.0, gallery_preview_stage_rim(s.dark, s.reduced))
+        .child(gallery_misty_backdrop(card_w, card_h, s.dark, s.reduced, 0))
         .child(header)
         .child(render_live_island_stage(s, stage_w, theme))
         .child(render_stage_toolbar(s, theme));
 
-    if s.island_studio.preview_mode == GalleryIslandPreviewMode::Expanded {
-        pane = pane.child(render_page_jump_strip(s));
+    if s.island_studio.selected_category.is_none()
+        && s.island_studio.preview_mode == GalleryIslandPreviewMode::Expanded
+    {
+        pane = pane.child(render_overview_page_jump_strip(s));
     }
     if let Some(subtab_bar) = render_subtab_strip(s, theme) {
         pane = pane.child(subtab_bar);
     }
 
-    pane.child(render_full_cards_section(s, stage_w, theme))
+    let pane = pane.child(render_full_cards_section(s, stage_w, theme));
+    let mut frame = el().w(card_w).h(card_h).radius(STAGE_RADIUS).continuous_corners();
+    if !s.reduced {
+        frame = frame.shadow(4.0, 18.0, gallery_preview_stage_shadow(s.dark));
+    }
+
+    col()
+        .w(preview_w)
+        .h(body_h)
+        .min_h(0.0)
+        .pt(INSET_T)
+        .pr(INSET_R)
+        .pb(INSET_B)
+        .child(frame.child(pane))
 }

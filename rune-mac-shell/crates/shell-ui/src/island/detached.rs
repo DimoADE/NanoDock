@@ -17,9 +17,11 @@ use super::copy::island_copy;
 use super::expanded::{render_page_body, stable_widget_instance_id};
 pub use super::model::{ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_SHADOW_PAD_DIP};
 use super::state::{
-    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_DEVICES, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
-    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF_CLIP, IslandDragPhase,
+    ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_AI_AGENTS,
+    ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DAILY,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
+    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY,
+    ISLAND_PAGE_SHELF, ISLAND_PAGE_SHELF_CLIP, ISLAND_PAGE_TODOS, IslandDragPhase,
     IslandHubActionCallback, IslandMediaActivity, IslandNetworkActivity, IslandSimpleCallback,
     IslandStyleMode, NanoIslandConfig, NanoIslandState, NanoIslandV2Config,
 };
@@ -87,6 +89,12 @@ pub struct DetachedIslandState {
     pub hub: shell_island_core::IslandHubSnapshot,
     pub enabled_catalog_cards: Vec<String>,
     pub show_lyrics_panel: bool,
+    pub media_volume_open: bool,
+    pub media_lyric_font_size: u32,
+    pub media_lyric_offset_ms: i32,
+    pub todo_draft: rune::TextEdit,
+    pub calendar_draft: rune::TextEdit,
+    pub selected_ai_account_id: Option<String>,
     pub show_media_lyrics: bool,
     pub show_network_speed: bool,
     pub tree: Option<WidgetTree>,
@@ -119,7 +127,13 @@ impl DetachedIslandState {
             hub_summary: None,
             hub: shell_island_core::IslandHubSnapshot::default(),
             enabled_catalog_cards: Vec::new(),
-            show_lyrics_panel: false,
+            show_lyrics_panel: true,
+            media_volume_open: false,
+            media_lyric_font_size: 12,
+            media_lyric_offset_ms: 0,
+            todo_draft: rune::TextEdit::default(),
+            calendar_draft: rune::TextEdit::default(),
+            selected_ai_account_id: None,
             show_media_lyrics: true,
             show_network_speed: true,
             tree: None,
@@ -136,10 +150,45 @@ impl DetachedIslandState {
             AiAction, DailyAction, IslandAction, MailAction, SenseAction, ShelfAction,
         };
         match &action {
+            IslandAction::MediaToggleLyricsPanel => {
+                self.show_lyrics_panel = !self.show_lyrics_panel;
+            }
+            IslandAction::MediaAdjustLyricOffsetMs(delta) => {
+                self.media_lyric_offset_ms = (self.media_lyric_offset_ms + *delta).clamp(-3000, 3000);
+            }
+            IslandAction::MediaSeekBps(bps) => {
+                if let Some(m) = &mut self.media_fallback {
+                    let frac = (f32::from((*bps).min(10_000)) / 10_000.0).clamp(0.0, 1.0);
+                    m.progress_01 = frac;
+                    if m.duration_secs > 0 {
+                        m.elapsed_secs = (m.duration_secs as f32 * frac).round() as u32;
+                    }
+                }
+            }
+            IslandAction::MediaSetVolumePercent(pct) => {
+                if let Some(m) = &mut self.media_fallback {
+                    m.volume_01 = (f32::from((*pct).min(100)) / 100.0).clamp(0.0, 1.0);
+                    m.muted = false;
+                }
+            }
+            IslandAction::MediaToggleMute => {
+                if let Some(m) = &mut self.media_fallback {
+                    m.muted = !m.muted;
+                }
+            }
             IslandAction::Shelf(ShelfAction::SwitchTab(tab)) => self.hub.shelf.active_tab = *tab,
             IslandAction::Mail(MailAction::SetFilter(f)) => self.hub.mail.filter = *f,
             IslandAction::Daily(DailyAction::SetSubTab(tab)) => {
                 self.hub.daily.active_subtab = *tab;
+            }
+            IslandAction::Daily(DailyAction::SetCalendarViewMode(mode)) => {
+                self.hub.daily.calendar_view_mode = (*mode).min(1);
+            }
+            IslandAction::Daily(DailyAction::SetTodoSortMode(mode)) => {
+                self.hub.daily.todo_sort_mode = (*mode).min(1);
+            }
+            IslandAction::Daily(DailyAction::SelectHealthKind(kind)) => {
+                self.hub.daily.health_kind = *kind;
             }
             IslandAction::Ai(AiAction::SetSubTab(tab)) => self.hub.ai.active_subtab = *tab,
             IslandAction::Sense(SenseAction::SetPerfSubTab(tab)) => {
@@ -319,15 +368,23 @@ fn is_builtin_page_id(widget_id: &str) -> bool {
         widget_id,
         ISLAND_PAGE_MEDIA
             | "media"
-            | ISLAND_PAGE_SHELF_CLIP
+            | ISLAND_PAGE_CALENDAR
+            | ISLAND_PAGE_TODOS
+            | ISLAND_PAGE_HEALTH
+            | ISLAND_PAGE_SHELF
+            | ISLAND_PAGE_CLIPBOARD
             | ISLAND_PAGE_MAIL
-            | ISLAND_PAGE_DAILY
-            | ISLAND_PAGE_AI
+            | ISLAND_PAGE_AI_QUOTA
+            | ISLAND_PAGE_AI_AGENTS
             | ISLAND_PAGE_PERFORMANCE
             | ISLAND_PAGE_DEVICES
-            | ISLAND_PAGE_MESSAGES
             | ISLAND_PAGE_NETWORK
             | "network"
+            | ISLAND_PAGE_MESSAGES
+            | ISLAND_PAGE_PRIVACY
+            | ISLAND_PAGE_SHELF_CLIP
+            | ISLAND_PAGE_DAILY
+            | ISLAND_PAGE_AI
     )
 }
 
@@ -336,6 +393,8 @@ fn build_detached_card_adapter(s: &DetachedIslandState) -> NanoIslandState {
         style_mode: s.style_mode,
         show_media_lyrics: s.show_media_lyrics,
         show_network_speed: s.show_network_speed,
+        media_lyric_font_size: s.media_lyric_font_size,
+        media_lyric_offset_ms: s.media_lyric_offset_ms,
         ..Default::default()
     });
     view.v2 = NanoIslandV2Config::all_enabled();
@@ -347,6 +406,10 @@ fn build_detached_card_adapter(s: &DetachedIslandState) -> NanoIslandState {
     view.reduce_motion = s.reduce_motion;
     view.blur_percent = s.blur_percent;
     view.show_lyrics_panel = s.show_lyrics_panel;
+    view.media_volume_open = s.media_volume_open;
+    view.todo_draft = s.todo_draft.clone();
+    view.calendar_draft = s.calendar_draft.clone();
+    view.selected_ai_account_id = s.selected_ai_account_id.clone();
     view.media = s.media_fallback.clone();
     view.network = s.network_fallback;
     view

@@ -7,7 +7,9 @@ use shell_compositor::island_surface::{
     IslandDockEdge, IslandHorizontalAlign, apply_oled_shift_for_edge_px,
 };
 use shell_compositor::{BackdropStyle, RectPx};
-use shell_island_core::{DEFAULT_PAGE_ORDER, DEFAULT_RESIDENT_ORDER, IslandResidentKind};
+use shell_island_core::{
+    DEFAULT_PAGE_ORDER, DEFAULT_RESIDENT_ORDER, IslandResidentKind, expand_legacy_page_order,
+};
 use shell_ui::MenuBarTriggerKind;
 use shell_ui::island::{
     IslandAlign, IslandColorScheme, IslandDockMode, IslandExpandTrigger, IslandShapeStyle,
@@ -40,16 +42,20 @@ pub(crate) fn prefs_to_ui_config(prefs: &NanoIslandPreferences) -> NanoIslandCon
         show_media_lyrics: prefs.show_media_lyrics,
         show_network_speed: prefs.show_network_speed,
         show_system_hud: prefs.show_system_hud,
+        media_source_mode: prefs.media_source_mode.min(6),
+        media_lyric_font_size: prefs.media_lyric_font_size.clamp(10, 18),
+        media_lyric_offset_ms: prefs.media_lyric_offset_ms.clamp(-5000, 5000),
+        media_online_lyrics: prefs.media_online_lyrics,
     }
 }
 
-/// Converts persistent [`NanoIslandPreferences`] v2 modular switches, ordering, and display
+/// Converts persistent [`NanoIslandPreferences`] v2/v3 modular switches, ordering, and display
 /// protection flags into pure-UI [`NanoIslandV2Config`].
 pub(crate) fn prefs_to_v2_config(prefs: &NanoIslandPreferences) -> NanoIslandV2Config {
     let page_order: Vec<String> = if prefs.page_order.is_empty() {
         DEFAULT_PAGE_ORDER.iter().map(|s| (*s).to_owned()).collect()
     } else {
-        prefs.page_order.clone()
+        expand_legacy_page_order(&prefs.page_order)
     };
     let mut resident_order: Vec<IslandResidentKind> = prefs
         .resident_order
@@ -59,14 +65,26 @@ pub(crate) fn prefs_to_v2_config(prefs: &NanoIslandPreferences) -> NanoIslandV2C
     if resident_order.is_empty() {
         resident_order = DEFAULT_RESIDENT_ORDER.to_vec();
     }
+    let enable_shelf_clip = prefs.enable_shelf || prefs.enable_clipboard;
+    let enable_daily = prefs.enable_calendar || prefs.enable_todos || prefs.enable_health;
+    let enable_ai = prefs.enable_ai_quota || prefs.enable_ai_agents;
     NanoIslandV2Config {
-        enable_shelf_clip: prefs.enable_shelf_clip,
+        enable_calendar: prefs.enable_calendar,
+        enable_todos: prefs.enable_todos,
+        enable_health: prefs.enable_health,
+        enable_shelf: prefs.enable_shelf,
+        enable_clipboard: prefs.enable_clipboard,
         enable_mail: prefs.enable_mail,
-        enable_daily: prefs.enable_daily,
-        enable_ai: prefs.enable_ai,
+        enable_ai_quota: prefs.enable_ai_quota,
+        enable_ai_agents: prefs.enable_ai_agents,
         enable_performance: prefs.enable_performance,
         enable_devices: prefs.enable_devices,
+        enable_network: prefs.enable_network,
         enable_messages: prefs.enable_messages,
+        enable_privacy: prefs.enable_privacy,
+        enable_shelf_clip,
+        enable_daily,
+        enable_ai,
         oled_pixel_shift: prefs.oled_pixel_shift,
         exclude_from_capture: prefs.exclude_from_capture,
         show_resident_clock: prefs.show_resident_clock,
@@ -162,11 +180,11 @@ pub(crate) fn apply_compact_oled_shift_px(
     )
 }
 
-/// Converts `NanoIslandPreferences::dock_mode` (`0..=4`) to compositor [`IslandDockEdge`].
+/// Converts `NanoIslandPreferences::dock_mode` (`0`=Top, `2`=Left, `3`=Right, `4`=Bottom;
+/// legacy `1` resolves to Top) to compositor [`IslandDockEdge`].
 #[inline]
 pub(crate) const fn dock_mode_to_compositor_edge(dock_mode: u32) -> IslandDockEdge {
     match dock_mode {
-        1 => IslandDockEdge::TopFloating,
         2 => IslandDockEdge::LeftVertical,
         3 => IslandDockEdge::RightVertical,
         4 => IslandDockEdge::BottomEdge,
@@ -174,12 +192,12 @@ pub(crate) const fn dock_mode_to_compositor_edge(dock_mode: u32) -> IslandDockEd
     }
 }
 
-/// Converts compositor [`IslandDockEdge`] back to persistent `dock_mode` (`0..=4`).
+/// Converts compositor [`IslandDockEdge`] back to persistent `dock_mode` (`0`=Top, `2`=Left,
+/// `3`=Right, `4`=Bottom).
 #[inline]
 pub(crate) const fn compositor_edge_to_dock_mode(edge: IslandDockEdge) -> u32 {
     match edge {
-        IslandDockEdge::TopMenubarFusion => 0,
-        IslandDockEdge::TopFloating => 1,
+        IslandDockEdge::TopMenubarFusion | IslandDockEdge::TopFloating => 0,
         IslandDockEdge::LeftVertical => 2,
         IslandDockEdge::RightVertical => 3,
         IslandDockEdge::BottomEdge => 4,

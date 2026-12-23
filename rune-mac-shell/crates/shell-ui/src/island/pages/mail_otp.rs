@@ -1,7 +1,7 @@
-//! NanoIsland v2 Page 2: Multi-Account IMAP Mail & OTP Verification Code Hub.
+//! NanoIsland v3 Page 7: Multi-Account IMAP Mail & Verification Code (OTP) Hub.
 //!
-//! Pure declarative Rune UI aligned with `shell-island-core::mail` snapshots and actions,
-//! styled with a content-first frameless layout where the island shell is the sole outer frame.
+//! Uses Daozai's left-right split layout whenever `mail.otp_enabled && active_otp.is_some()`:
+//! left `146 DIP` large green OTP highlight card + right compact scrollable mail list.
 
 use macos_kit::MacTextStyleExt;
 use macos_kit::icons::MacIcon;
@@ -17,8 +17,7 @@ use crate::island::state::NanoIslandState;
 
 use super::press_hub_action;
 
-const MAX_MAIL_ROWS_WITH_OTP: usize = 12;
-const MAX_MAIL_ROWS_NO_OTP: usize = 15;
+const MAX_MAIL_ROWS: usize = 16;
 const MAX_DETAIL_PARAGRAPHS: usize = 16;
 const MAX_DETAIL_LINKS: usize = 3;
 
@@ -26,115 +25,57 @@ fn press_mail(action: MailAction) -> TxHandler {
     press_hub_action(IslandAction::Mail(action))
 }
 
-fn render_otp_controls(otp: &OtpCard, locale: UiLocale, palette: &IslandPalette) -> El {
+fn render_otp_code_block(otp: &OtpCard, green: Color, locale: UiLocale, palette: &IslandPalette) -> El {
     if otp.masked {
-        let reveal_id = otp.mail_id.clone();
-        return row()
-            .gap(6.0)
-            .center_y()
+        let reveal_lbl = loc4(locale, "查看验证码", "檢視驗證碼", "查看驗證碼", "Reveal OTP");
+        return col()
+            .key("island-mail-otp-reveal").role("button").label(reveal_lbl)
+            .w_full().py(6.0).gap(4.0).radius(8.0).hover(palette.pill_button_bg).center().hit()
+            .on_press(press_mail(MailAction::RevealOtp(otp.mail_id.clone())))
+            .child(text("••••••").font(TextStyle::new(20.0, 760.0).mono().tabular_nums()).color(green))
             .child(
-                text("••••••")
-                    .font(TextStyle::new(16.5, 740.0).mono().tabular_nums())
-                    .color(palette.accent_otp),
-            )
-            .child(
-                row()
-                    .key("island-mail-otp-reveal")
-                    .role("button")
-                    .label(loc4(locale, "查看验证码", "檢視驗證碼", "查看驗證碼", "Reveal OTP"))
-                    .px(6.0)
-                    .py(2.5)
-                    .gap(3.5)
-                    .radius(6.0)
-                    .hover(palette.pill_button_bg)
-                    .center_y()
-                    .hit()
-                    .on_press(press_mail(MailAction::RevealOtp(reveal_id)))
-                    .child(icon(&MacIcon::EYE, 11.5).color(palette.accent_otp))
-                    .child(
-                        text(loc4(locale, "查看", "檢視", "查看", "Show"))
-                            .font(TextStyle::new(11.0, 620.0))
-                            .color(palette.accent_otp),
-                    ),
+                row().gap(3.5).center_y()
+                    .child(icon(&MacIcon::EYE, 11.0).color(green))
+                    .child(text(loc4(locale, "点击查看", "點擊檢視", "點擊查看", "Tap to reveal")).font(TextStyle::new(10.0, 620.0)).color(green)),
             );
     }
-
-    let copy_code = otp.code.clone();
-    let copy_prefix = loc4(locale, "点击复制验证码", "點擊複製驗證碼", "點擊複製驗證碼", "Copy OTP");
-    row()
-        .gap(7.0)
-        .center_y()
+    let copy_prefix = loc4(locale, "复制验证码", "複製驗證碼", "複製驗證碼", "Copy OTP");
+    col()
+        .key("island-mail-otp-copy").role("button").label(format!("{copy_prefix} {}", otp.code))
+        .w_full().py(6.0).gap(4.0).radius(8.0).hover(palette.pill_button_bg).center().hit()
+        .on_press(press_mail(MailAction::CopyOtp(otp.code.clone())))
+        .child(text(otp.code.clone()).font(TextStyle::new(22.0, 780.0).mono().tabular_nums()).color(green).truncate())
         .child(
-            row()
-                .key("island-mail-otp-copy")
-                .role("button")
-                .label(format!("{copy_prefix} {}", otp.code))
-                .px(6.0)
-                .py(2.0)
-                .gap(5.0)
-                .radius(6.0)
-                .hover(palette.pill_button_bg)
-                .center_y()
-                .hit()
-                .on_press(press_mail(MailAction::CopyOtp(copy_code)))
-                .child(
-                    text(otp.code.clone())
-                        .font(TextStyle::new(17.5, 760.0).mono().tabular_nums())
-                        .color(palette.accent_otp),
-                )
-                .child(icon(&MacIcon::COPY_DOC, 11.5).color(palette.accent_otp.alpha(0.80))),
-        )
-        .child(
-            text(format!("{}s", otp.auto_hide_remaining_secs))
-                .font(TextStyle::new(10.5, 520.0).tabular_nums())
-                .color(palette.text_muted),
+            row().gap(4.0).center_y()
+                .child(icon(&MacIcon::COPY_DOC, 10.5).color(green.alpha(0.85)))
+                .child(text(loc4(locale, "一键复制", "一鍵複製", "一鍵複製", "Click to Copy")).font(TextStyle::new(10.0, 620.0)).color(green)),
         )
 }
 
-fn render_otp_strip(otp: &OtpCard, locale: UiLocale, palette: &IslandPalette) -> El {
-    let source = match (otp.sender.trim().is_empty(), otp.subject.trim().is_empty()) {
-        (false, false) => format!("{} · {}", otp.sender.trim(), otp.subject.trim()),
-        (false, true) => otp.sender.trim().to_owned(),
-        (true, false) => otp.subject.trim().to_owned(),
-        (true, true) => loc4(locale, "安全验证", "安全驗證", "安全驗證", "Security").to_owned(),
+fn render_otp_side_card(otp: &OtpCard, locale: UiLocale, palette: &IslandPalette) -> El {
+    let green = palette.accent_im;
+    let source = if !otp.sender.trim().is_empty() {
+        otp.sender.trim().to_owned()
+    } else if !otp.subject.trim().is_empty() {
+        otp.subject.trim().to_owned()
+    } else {
+        loc4(locale, "安全验证", "安全驗證", "安全驗證", "Security").to_owned()
     };
-    let strip = row()
-        .key("island-mail-otp-card")
-        .w_full()
-        .px(4.0)
-        .py(2.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(&MacIcon::KEY_OTP, 14.0).color(palette.accent_otp))
-        .child(
-            row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(4.0)
-                .center_y()
-                .child(
-                    text(loc4(locale, "验证码", "驗證碼", "驗證碼", "OTP"))
-                        .font(TextStyle::new(11.5, 640.0))
-                        .color(palette.accent_otp),
-                )
-                .child(
-                    text(format!("· {source}"))
-                        .font(TextStyle::new(11.0, 500.0))
-                        .color(palette.text_secondary)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        )
-        .child(render_otp_controls(otp, locale, palette));
-
     col()
-        .w_full()
-        .gap(5.0)
-        .child(strip)
-        .child(el().w_full().h(0.75).fill(palette.divider))
+        .key("island-mail-otp-card")
+        .w(144.0).h_full().px(8.0).py(7.0).gap(5.0).radius(10.0)
+        .fill(green.alpha(0.11)).border(0.75, green.alpha(0.32))
+        .child(
+            row().w_full().gap(4.0).center_y()
+                .child(icon(&MacIcon::KEY_OTP, 12.0).color(green))
+                .child(text(loc4(locale, "验证码", "驗證碼", "驗證碼", "OTP")).font(TextStyle::new(10.5, 660.0)).color(green))
+                .child(spacer())
+                .child(text(format!("{}s", otp.auto_hide_remaining_secs)).font(TextStyle::new(10.0, 560.0).tabular_nums()).color(palette.text_muted)),
+        )
+        .child(spacer())
+        .child(render_otp_code_block(otp, green, locale, palette))
+        .child(spacer())
+        .child(text(source).font(TextStyle::new(10.0, 520.0)).color(palette.text_secondary).truncate())
 }
 
 fn render_filter_tab(
@@ -151,8 +92,8 @@ fn render_filter_tab(
         .role("tab")
         .label(label.clone())
         .px(6.0)
-        .py(2.5)
-        .gap(2.5)
+        .py(2.0)
+        .gap(2.0)
         .radius(6.0)
         .hover(palette.pill_button_bg)
         .center()
@@ -178,15 +119,15 @@ fn render_toolbar_btn(
         .key(key)
         .role("button")
         .label(label)
-        .px(6.0)
-        .py(3.0)
-        .gap(4.0)
+        .px(5.5)
+        .py(2.5)
+        .gap(3.5)
         .radius(6.0)
         .hover(palette.pill_button_bg)
         .center_y()
         .hit()
         .on_press(press_mail(action))
-        .child(icon(glyph, 11.5).color(tint))
+        .child(icon(glyph, 11.0).color(tint))
         .child(
             text(label)
                 .font(TextStyle::new(10.5, 540.0))
@@ -225,7 +166,7 @@ fn render_filter_bar(snap: &MailSnapshot, locale: UiLocale, palette: &IslandPale
         .child(spacer())
         .child(render_toolbar_btn(
             "island-mail-mark-all-read",
-            loc4(locale, "全部已读", "全部已讀", "全部已讀", "Read All"),
+            loc4(locale, "全已读", "全已讀", "全已讀", "Read All"),
             &MacIcon::CHECKMARK_CIRCLE,
             palette.accent_mail,
             palette,
@@ -242,7 +183,6 @@ fn render_filter_bar(snap: &MailSnapshot, locale: UiLocale, palette: &IslandPale
 }
 
 fn render_detail_header(detail: &MailDetail, locale: UiLocale, palette: &IslandPalette) -> El {
-    let full_id = detail.mail_id.clone();
     let subject = if detail.subject.trim().is_empty() {
         loc4(locale, "(无主题)", "(無主旨)", "(無主題)", "(No Subject)").to_owned()
     } else {
@@ -253,228 +193,72 @@ fn render_detail_header(detail: &MailDetail, locale: UiLocale, palette: &IslandP
     } else {
         format!("{} · {}", detail.sender.trim(), detail.received_text.trim())
     };
-    let back_btn = render_toolbar_btn(
-        "island-mail-detail-back",
-        loc4(locale, "返回", "返回", "返回", "Back"),
-        &MacIcon::CHEVRON_LEFT,
-        palette.text_secondary,
-        palette,
-        MailAction::CloseDetail,
-    );
-    let popout_btn = row()
-        .key("island-mail-detail-popout")
-        .role("button")
-        .label(loc4(
-            locale,
-            "打开独立全文窗",
-            "開啟獨立全文視窗",
-            "開啟獨立全文視窗",
-            "Open Full Reader",
-        ))
-        .px(6.0)
-        .py(3.0)
-        .gap(4.0)
-        .radius(6.0)
-        .hover(palette.pill_button_bg)
-        .center_y()
-        .hit()
-        .on_press(press_mail(MailAction::OpenFullReaderWindow(full_id)))
-        .child(icon(&MacIcon::DETACH_FLOAT, 11.0).color(palette.accent_mail))
-        .child(
-            text(loc4(locale, "独立全文窗", "獨立全文", "獨立全文", "Pop Out"))
-                .font(TextStyle::new(10.5, 600.0))
-                .color(palette.accent_mail),
-        );
-
     row()
         .key("island-mail-detail-header")
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(back_btn)
+        .w_full().gap(6.0).center_y()
+        .child(render_toolbar_btn("island-mail-detail-back", loc4(locale, "返回", "返回", "返回", "Back"), &MacIcon::CHEVRON_LEFT, palette.text_secondary, palette, MailAction::CloseDetail))
         .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(subject)
-                        .font(TextStyle::new(11.5, 640.0))
-                        .color(palette.text_primary)
-                        .truncate(),
-                )
-                .child(
-                    text(sub_line)
-                        .font(TextStyle::new(10.5, 460.0))
-                        .color(palette.text_muted)
-                        .truncate(),
-                ),
+            col().grow(1.0).shrink().min_w(0.0).gap(1.0)
+                .child(text(subject).font(TextStyle::new(11.5, 640.0)).color(palette.text_primary).truncate())
+                .child(text(sub_line).font(TextStyle::new(10.0, 460.0)).color(palette.text_muted).truncate()),
         )
-        .child(popout_btn)
+        .child(render_toolbar_btn("island-mail-detail-popout", loc4(locale, "全文窗", "全文窗", "全文窗", "Pop Out"), &MacIcon::DETACH_FLOAT, palette.accent_mail, palette, MailAction::OpenFullReaderWindow(detail.mail_id.clone())))
 }
 
-fn render_detail_links(
-    links: &[(String, String)],
-    locale: UiLocale,
-    palette: &IslandPalette,
-) -> El {
-    let mut row_el = row().key("island-mail-detail-links").w_full().gap(6.0).wrap();
-    let open_link_default = loc4(locale, "打开链接", "開啟連結", "開啟連結", "Open Link");
-    let open_ext_prefix = loc4(locale, "打开外链", "開啟外連", "開啟連結", "Open");
-    for (idx, (label, url)) in links.iter().take(MAX_DETAIL_LINKS).enumerate() {
-        let link_label = if label.trim().is_empty() {
-            open_link_default.to_owned()
-        } else {
-            label.trim().to_owned()
-        };
-        let target_url = url.clone();
-        row_el = row_el.child(
-            row()
-                .key(format!("island-mail-link-{idx}"))
-                .role("link")
-                .label(format!("{open_ext_prefix} {link_label}"))
-                .px(5.0)
-                .py(2.0)
-                .gap(3.0)
-                .radius(6.0)
-                .hover(palette.pill_button_bg)
-                .center_y()
-                .hit()
-                .on_press(press_mail(MailAction::OpenLink(target_url)))
-                .child(icon(&MacIcon::ARROW_UP_RIGHT, 10.5).color(palette.accent_mail))
-                .child(
-                    text(link_label)
-                        .font(TextStyle::new(10.5, 560.0))
-                        .color(palette.accent_mail)
-                        .truncate(),
-                ),
-        );
-    }
-    row_el
-}
-
-fn render_mail_detail_view(detail: &MailDetail, locale: UiLocale, palette: &IslandPalette) -> El {
+fn render_detail_view(detail: &MailDetail, locale: UiLocale, palette: &IslandPalette) -> El {
     let mut body_col = col()
         .key("island-mail-detail-body-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .px(4.0)
-        .gap(4.0)
+        .w_full().grow(1.0).min_h(0.0).px(4.0).gap(4.0)
         .scroll(ScrollSpec::default());
     if detail.paragraphs.is_empty() {
         body_col = body_col.child(
-            text(loc4(
-                locale,
-                "暂无可显示的安全正文内容",
-                "尚無可顯示的安全正文內容",
-                "暫無可顯示的安全正文內容",
-                "No safe text content available",
-            ))
-            .font(TextStyle::new(11.0, 460.0))
-            .color(palette.text_muted),
+            text(loc4(locale, "暂无可显示的安全正文内容", "尚無可顯示的安全正文內容", "暫無可顯示的安全正文內容", "No safe text content available"))
+                .font(TextStyle::new(11.0, 460.0)).color(palette.text_muted),
         );
     } else {
         for (idx, para) in detail.paragraphs.iter().take(MAX_DETAIL_PARAGRAPHS).enumerate() {
             body_col = body_col.child(
-                text(para.clone())
-                    .key(format!("island-mail-detail-p-{idx}"))
-                    .font(TextStyle::new(11.0, 460.0))
-                    .color(palette.text_secondary)
-                    .wrap(),
+                text(para.clone()).key(format!("island-mail-detail-p-{idx}"))
+                    .font(TextStyle::new(11.0, 460.0)).color(palette.text_secondary).wrap(),
             );
         }
     }
-
     let mut view = col()
         .key("island-mail-detail-card")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .py(2.0)
-        .gap(5.0)
+        .w_full().grow(1.0).min_h(0.0).gap(5.0)
         .child(render_detail_header(detail, locale, palette))
         .child(el().w_full().h(0.75).fill(palette.divider))
         .child(body_col);
-
     if !detail.links.is_empty() {
-        view = view.child(render_detail_links(&detail.links, locale, palette));
+        let mut links_row = row().key("island-mail-detail-links").w_full().gap(6.0).wrap();
+        for (idx, (label, url)) in detail.links.iter().take(MAX_DETAIL_LINKS).enumerate() {
+            let link_label = if label.trim().is_empty() {
+                loc4(locale, "打开链接", "開啟連結", "開啟連結", "Open Link").to_owned()
+            } else {
+                label.trim().to_owned()
+            };
+            links_row = links_row.child(
+                row().key(format!("island-mail-link-{idx}")).role("link").label(link_label.clone())
+                    .px(5.0).py(2.0).gap(3.0).radius(6.0).hover(palette.pill_button_bg).center_y().hit()
+                    .on_press(press_mail(MailAction::OpenLink(url.clone())))
+                    .child(icon(&MacIcon::ARROW_UP_RIGHT, 10.5).color(palette.accent_mail))
+                    .child(text(link_label).font(TextStyle::new(10.5, 560.0)).color(palette.accent_mail).truncate()),
+            );
+        }
+        view = view.child(links_row);
     }
     view
 }
 
-fn render_mail_row_actions(
+fn render_mail_row_open_area(
     idx: usize,
     msg: &MailSummary,
+    compact: bool,
     locale: UiLocale,
     palette: &IslandPalette,
 ) -> El {
-    let toggle_id = msg.mail_id.clone();
-    let trash_id = msg.mail_id.clone();
-    let is_trash = msg.in_trash;
-    let toggle_btn = el()
-        .key(format!("island-mail-toggle-read-{idx}"))
-        .role("button")
-        .label(if msg.unread {
-            loc4(locale, "标为已读", "標示為已讀", "標為已讀", "Mark Read")
-        } else {
-            loc4(locale, "标为未读", "標示為未讀", "標為未讀", "Mark Unread")
-        })
-        .size(20.0, 20.0)
-        .radius(6.0)
-        .hover(palette.pill_button_bg)
-        .center()
-        .hit()
-        .on_press(press_mail(MailAction::ToggleRead(toggle_id)))
-        .child(
-            icon(
-                if msg.unread { &MacIcon::CHECKMARK } else { &MacIcon::MAIL_ENVELOPE },
-                11.0,
-            )
-            .color(if msg.unread { palette.accent_mail } else { palette.text_muted }),
-        );
-    let trash_btn = el()
-        .key(format!("island-mail-trash-op-{idx}"))
-        .role("button")
-        .label(if is_trash {
-            loc4(locale, "从回收站恢复", "從垃圾桶還原", "從垃圾桶還原", "Restore from Trash")
-        } else {
-            loc4(locale, "移入回收站", "移至垃圾桶", "移至垃圾桶", "Move to Trash")
-        })
-        .size(20.0, 20.0)
-        .radius(6.0)
-        .hover(if is_trash {
-            palette.accent_mail.alpha(0.20)
-        } else {
-            palette.accent_danger.alpha(0.20)
-        })
-        .center()
-        .hit()
-        .on_press(press_mail(if is_trash {
-            MailAction::RestoreFromTrash(trash_id)
-        } else {
-            MailAction::MoveToTrash(trash_id)
-        }))
-        .child(
-            icon(
-                if is_trash { &MacIcon::ARROW_COUNTERCLOCKWISE } else { &MacIcon::TRASH },
-                11.0,
-            )
-            .color(if is_trash { palette.accent_mail } else { palette.text_muted }),
-        );
-    row().gap(3.0).center_y().child(toggle_btn).child(trash_btn)
-}
-
-fn render_mail_row(
-    idx: usize,
-    msg: &MailSummary,
-    locale: UiLocale,
-    palette: &IslandPalette,
-) -> El {
-    let open_id = msg.mail_id.clone();
     let sender = if msg.sender.trim().is_empty() {
-        loc4(locale, "未知发件人", "未知寄件者", "未知寄件人", "Unknown Sender").to_owned()
+        loc4(locale, "未知发件人", "未知寄件者", "未知寄件人", "Unknown").to_owned()
     } else {
         msg.sender.trim().to_owned()
     };
@@ -483,77 +267,74 @@ fn render_mail_row(
     } else {
         msg.subject.trim().to_owned()
     };
-    let dot = if msg.unread {
-        el().size(5.5, 5.5).radius(2.75).fill(palette.accent_mail)
-    } else {
-        el().size(5.5, 5.5)
-    };
+    let dot = if msg.unread { el().size(5.0, 5.0).radius(2.5).fill(palette.accent_mail) } else { el().size(5.0, 5.0) };
     let read_prefix = loc4(locale, "阅读邮件", "閱讀郵件", "閱讀電郵", "Read mail");
-
-    let mut open_area = row()
-        .key(format!("island-mail-open-{idx}"))
-        .role("button")
-        .label(format!("{read_prefix} {subject}"))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(6.0)
-        .px(4.0)
-        .py(2.0)
-        .radius(6.0)
-        .hover(palette.card_subtle_bg)
-        .center_y()
-        .hit()
-        .on_press(press_mail(MailAction::OpenMessage(open_id)))
-        .child(dot)
-        .child(
-            text(sender)
-                .font(TextStyle::new(11.0, if msg.unread { 660.0 } else { 520.0 }))
-                .color(palette.text_primary)
-                .max_w(110.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            text(subject)
-                .font(TextStyle::new(11.0, if msg.unread { 540.0 } else { 450.0 }))
-                .color(if msg.unread { palette.text_secondary } else { palette.text_muted })
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
-    if msg.otp_code.is_some() {
-        open_area = open_area.child(
-            text("OTP")
-                .font(TextStyle::new(10.0, 660.0))
-                .color(palette.accent_otp),
+    let base = row()
+        .key(format!("island-mail-open-{idx}")).role("button").label(format!("{read_prefix} {subject}"))
+        .grow(1.0).shrink().min_w(0.0).gap(if compact { 5.0 } else { 6.0 })
+        .px(if compact { 3.0 } else { 4.0 }).py(2.0).radius(6.0).hover(palette.card_subtle_bg)
+        .center_y().hit().on_press(press_mail(MailAction::OpenMessage(msg.mail_id.clone()))).child(dot);
+    if compact {
+        return base.child(
+            col().grow(1.0).shrink().min_w(0.0).gap(1.0)
+                .child(text(sender).font(TextStyle::new(10.5, if msg.unread { 660.0 } else { 520.0 })).color(palette.text_primary).truncate())
+                .child(text(subject).font(TextStyle::new(10.0, 460.0)).color(palette.text_muted).truncate()),
         );
     }
+    let mut r = base
+        .child(text(sender).font(TextStyle::new(11.0, if msg.unread { 660.0 } else { 520.0 })).color(palette.text_primary).max_w(108.0).shrink().min_w(0.0).truncate())
+        .child(text(subject).font(TextStyle::new(11.0, if msg.unread { 540.0 } else { 450.0 })).color(if msg.unread { palette.text_secondary } else { palette.text_muted }).truncate().grow(1.0).shrink().min_w(0.0));
+    if msg.otp_code.is_some() {
+        r = r.child(text("OTP").font(TextStyle::new(9.5, 660.0)).color(palette.accent_im));
+    }
+    r
+}
 
+fn render_mail_row_actions(idx: usize, msg: &MailSummary, locale: UiLocale, palette: &IslandPalette) -> El {
+    let is_trash = msg.in_trash;
+    let toggle_btn = el()
+        .key(format!("island-mail-toggle-read-{idx}")).role("button")
+        .label(if msg.unread { loc4(locale, "标为已读", "標示為已讀", "標為已讀", "Mark Read") } else { loc4(locale, "标为未读", "標示為未讀", "標為未讀", "Mark Unread") })
+        .size(19.0, 19.0).radius(5.0).hover(palette.pill_button_bg).center().hit()
+        .on_press(press_mail(MailAction::ToggleRead(msg.mail_id.clone())))
+        .child(icon(if msg.unread { &MacIcon::CHECKMARK } else { &MacIcon::MAIL_ENVELOPE }, 10.5).color(if msg.unread { palette.accent_mail } else { palette.text_muted }));
+    let trash_btn = el()
+        .key(format!("island-mail-trash-op-{idx}")).role("button")
+        .label(if is_trash { loc4(locale, "恢复邮件", "還原郵件", "還原電郵", "Restore") } else { loc4(locale, "移入回收站", "移至垃圾桶", "移至垃圾桶", "Move to Trash") })
+        .size(19.0, 19.0).radius(5.0).hover(palette.accent_danger.alpha(0.20)).center().hit()
+        .on_press(press_mail(if is_trash { MailAction::RestoreFromTrash(msg.mail_id.clone()) } else { MailAction::MoveToTrash(msg.mail_id.clone()) }))
+        .child(icon(if is_trash { &MacIcon::ARROW_COUNTERCLOCKWISE } else { &MacIcon::TRASH }, 10.5).color(if is_trash { palette.accent_mail } else { palette.text_muted }));
+    row().gap(2.0).center_y().child(toggle_btn).child(trash_btn)
+}
+
+fn render_mail_row(
+    idx: usize,
+    msg: &MailSummary,
+    compact: bool,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     row()
         .key(format!("island-mail-row-{idx}"))
-        .w_full()
-        .px(6.0)
-        .py(3.5)
-        .gap(5.0)
-        .radius(7.0)
-        .hover(palette.card_subtle_bg)
-        .center_y()
-        .child(open_area)
+        .w_full().px(4.0).py(3.0).gap(4.0).radius(7.0).hover(palette.card_subtle_bg).center_y()
+        .child(render_mail_row_open_area(idx, msg, compact, locale, palette))
         .child(render_mail_row_actions(idx, msg, locale, palette))
 }
 
-fn render_mail_list_view(snap: &MailSnapshot, locale: UiLocale, palette: &IslandPalette) -> El {
+fn render_mail_list_view(
+    snap: &MailSnapshot,
+    compact: bool,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     if snap.messages.is_empty() {
         let empty_text = if snap.connected_accounts == 0 {
             loc4(
                 locale,
-                "尚未配置邮箱账号，可在设置中接入 IMAP",
-                "尚未設定信箱帳號，可在設定中接入 IMAP",
-                "尚未設定電郵帳戶，可在設定中接入 IMAP",
-                "No IMAP accounts yet — configure in Settings",
+                "尚未接入邮箱，请在组件库配置 IMAP",
+                "尚未接入信箱，請於組件庫設定 IMAP",
+                "尚未接入電郵，請於組件庫設定 IMAP",
+                "No IMAP accounts — configure in Widget Library",
             )
         } else {
             match snap.filter {
@@ -570,8 +351,9 @@ fn render_mail_list_view(snap: &MailSnapshot, locale: UiLocale, palette: &Island
         };
         return col()
             .key("island-mail-empty")
-            .w_full()
             .grow(1.0)
+            .shrink()
+            .min_w(0.0)
             .min_h(0.0)
             .py(12.0)
             .gap(5.0)
@@ -579,50 +361,58 @@ fn render_mail_list_view(snap: &MailSnapshot, locale: UiLocale, palette: &Island
             .child(icon(&MacIcon::MAIL_ENVELOPE, 18.0).color(palette.text_muted))
             .child(
                 text(empty_text)
-                    .font(TextStyle::new(11.5, 560.0))
-                    .color(palette.text_muted),
+                    .font(TextStyle::new(11.0, 540.0))
+                    .color(palette.text_muted)
+                    .truncate(),
             );
     }
 
-    let max_rows = if snap.active_otp.is_some() {
-        MAX_MAIL_ROWS_WITH_OTP
-    } else {
-        MAX_MAIL_ROWS_NO_OTP
-    };
     let mut list = col().key("island-mail-list").w_full().gap(2.0);
-    for (idx, msg) in snap.messages.iter().take(max_rows).enumerate() {
+    for (idx, msg) in snap.messages.iter().take(MAX_MAIL_ROWS).enumerate() {
         if idx > 0 {
             list = list.child(el().w_full().h(0.5).fill(palette.divider.alpha(0.55)));
         }
-        list = list.child(render_mail_row(idx, msg, locale, palette));
+        list = list.child(render_mail_row(idx, msg, compact, locale, palette));
     }
     col()
         .key("island-mail-list-scroll")
-        .w_full()
         .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(list)
 }
 
-/// Renders the NanoIsland v2 Mail & OTP Verification Code page.
+/// Renders the dedicated NanoIsland v3 Mail & OTP Verification Code page.
 pub fn render_mail_otp_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let snap = &s.hub.mail;
     let locale = s.locale;
-    let mut root = col()
+    let body = if let Some(detail) = snap.selected_detail.as_ref() {
+        render_detail_view(detail, locale, palette)
+    } else if snap.otp_enabled
+        && let Some(otp) = snap.active_otp.as_ref()
+    {
+        row()
+            .key("island-mail-otp-split")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .child(render_otp_side_card(otp, locale, palette))
+            .child(el().w(0.75).h_full().fill(palette.divider))
+            .child(render_mail_list_view(snap, true, locale, palette))
+    } else {
+        render_mail_list_view(snap, false, locale, palette)
+    };
+
+    col()
         .key("island-page-mail-otp")
         .w_full()
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(5.0);
-    if let Some(otp) = snap.active_otp.as_ref() {
-        root = root.child(render_otp_strip(otp, locale, palette));
-    }
-    let body = if let Some(detail) = snap.selected_detail.as_ref() {
-        render_mail_detail_view(detail, locale, palette)
-    } else {
-        render_mail_list_view(snap, locale, palette)
-    };
-    root.child(render_filter_bar(snap, locale, palette)).child(body)
+        .gap(5.0)
+        .child(render_filter_bar(snap, locale, palette))
+        .child(body)
 }

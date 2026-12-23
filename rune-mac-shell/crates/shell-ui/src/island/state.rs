@@ -26,6 +26,10 @@ pub struct NanoIslandState {
     pub actually_flush: bool,
     pub plugin_instance_ids: HashMap<String, u64>,
     pub alert_pulse_phase: f32,
+    /// Live horizontal swipe-to-dismiss offset (DIP) for the floating external alert banner.
+    pub alert_drag_offset_x: f32,
+    /// True while the pointer hovers the floating external alert banner (reveals top-right `×`).
+    pub alert_hovered: bool,
     pub keep_expanded: bool,
     pub oled_shift_dip: (f32, f32),
     pub locale: UiLocale,
@@ -51,6 +55,10 @@ pub struct NanoIslandState {
     pub menubar_safe_width_dip: Option<f32>,
     pub active_tab_widget_id: Option<String>,
     pub show_lyrics_panel: bool,
+    pub media_volume_open: bool,
+    pub todo_draft: rune::TextEdit,
+    pub calendar_draft: rune::TextEdit,
+    pub selected_ai_account_id: Option<String>,
     pub media: Option<IslandMediaActivity>,
     pub network: Option<IslandNetworkActivity>,
     pub system_hud: Option<IslandSystemHudActivity>,
@@ -87,6 +95,8 @@ impl NanoIslandState {
             actually_flush: true,
             plugin_instance_ids: HashMap::new(),
             alert_pulse_phase: 0.0,
+            alert_drag_offset_x: 0.0,
+            alert_hovered: false,
             keep_expanded: false,
             oled_shift_dip: (0.0, 0.0),
             locale: UiLocale::ZhCn,
@@ -113,7 +123,11 @@ impl NanoIslandState {
             pointer_inside: false,
             menubar_safe_width_dip: None,
             active_tab_widget_id: None,
-            show_lyrics_panel: false,
+            show_lyrics_panel: true,
+            media_volume_open: false,
+            todo_draft: rune::TextEdit::default(),
+            calendar_draft: rune::TextEdit::default(),
+            selected_ai_account_id: None,
             media: None,
             network: None,
             system_hud: None,
@@ -141,13 +155,22 @@ impl NanoIslandState {
 
     #[inline]
     pub(super) fn has_any_v2_module(&self) -> bool {
-        self.v2.enable_shelf_clip
+        self.v2.enable_calendar
+            || self.v2.enable_todos
+            || self.v2.enable_health
+            || self.v2.enable_shelf
+            || self.v2.enable_clipboard
             || self.v2.enable_mail
-            || self.v2.enable_daily
-            || self.v2.enable_ai
+            || self.v2.enable_ai_quota
+            || self.v2.enable_ai_agents
             || self.v2.enable_performance
             || self.v2.enable_devices
+            || self.v2.enable_network
             || self.v2.enable_messages
+            || self.v2.enable_privacy
+            || self.v2.enable_shelf_clip
+            || self.v2.enable_daily
+            || self.v2.enable_ai
     }
 
     /// Returns `true` when `card_id` is enabled in `enabled_catalog_cards` (empty list allows all).
@@ -221,6 +244,8 @@ impl NanoIslandState {
         self.last_wheel_flip_at = None;
         self.waveform_phase = 0.0;
         self.alert_pulse_phase = 0.0;
+        self.alert_drag_offset_x = 0.0;
+        self.alert_hovered = false;
         self.phase = IslandPhase::Compact;
         self.expand_progress.snap(0.0);
         self.edge_reveal.snap(1.0);
@@ -239,93 +264,6 @@ impl NanoIslandState {
         } else if !self.pointer_inside && !self.keep_expanded {
             self.arm_auto_hide_if_enabled();
         }
-    }
-
-    /// Returns the ordered carousel page IDs currently active on NanoIsland (respecting
-    /// `v2.page_order` consistently, `enabled_catalog_cards`, and mounted plugin cards).
-    /// Always returns at least one page (`ISLAND_PAGE_MEDIA`).
-    pub fn available_page_ids(&self) -> Vec<String> {
-        let mut pages = Vec::with_capacity(8 + self.mounted_cards.len());
-        let order: Vec<String> = if self.v2.page_order.is_empty() {
-            shell_island_core::DEFAULT_PAGE_ORDER
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect()
-        } else {
-            self.v2.page_order.clone()
-        };
-
-        for id in order {
-            let enabled = match id.as_str() {
-                ISLAND_PAGE_MEDIA => {
-                    (self.config.show_media_lyrics || self.media.is_some())
-                        && self.catalog_allows_page(ISLAND_PAGE_MEDIA)
-                }
-                ISLAND_PAGE_SHELF_CLIP => {
-                    self.v2.enable_shelf_clip && self.catalog_allows_page(ISLAND_PAGE_SHELF_CLIP)
-                }
-                ISLAND_PAGE_MAIL => {
-                    self.v2.enable_mail && self.catalog_allows_page(ISLAND_PAGE_MAIL)
-                }
-                ISLAND_PAGE_DAILY => {
-                    self.v2.enable_daily && self.catalog_allows_page(ISLAND_PAGE_DAILY)
-                }
-                ISLAND_PAGE_AI => self.v2.enable_ai && self.catalog_allows_page(ISLAND_PAGE_AI),
-                ISLAND_PAGE_PERFORMANCE => {
-                    self.v2.enable_performance
-                        && self.catalog_allows_page(ISLAND_PAGE_PERFORMANCE)
-                }
-                ISLAND_PAGE_DEVICES => {
-                    self.v2.enable_devices && self.catalog_allows_page(ISLAND_PAGE_DEVICES)
-                }
-                ISLAND_PAGE_MESSAGES => {
-                    self.v2.enable_messages && self.catalog_allows_page(ISLAND_PAGE_MESSAGES)
-                }
-                ISLAND_PAGE_NETWORK => {
-                    self.config.show_network_speed && self.catalog_allows_page(ISLAND_PAGE_NETWORK)
-                }
-                other => {
-                    self.mounted_cards.iter().any(|c| c.widget_id == other)
-                        && self.catalog_allows_plugin(other)
-                }
-            };
-            if enabled && !pages.iter().any(|p| p == &id) {
-                pages.push(id);
-            }
-        }
-
-        if (self.config.show_media_lyrics || self.media.is_some())
-            && self.catalog_allows_page(ISLAND_PAGE_MEDIA)
-            && !pages.iter().any(|p| p == ISLAND_PAGE_MEDIA)
-        {
-            pages.push(ISLAND_PAGE_MEDIA.to_owned());
-        }
-        if self.v2.enable_messages
-            && self.catalog_allows_page(ISLAND_PAGE_MESSAGES)
-            && !pages.iter().any(|p| p == ISLAND_PAGE_MESSAGES)
-            && !self.v2.page_order.iter().any(|p| p == ISLAND_PAGE_MESSAGES)
-        {
-            pages.push(ISLAND_PAGE_MESSAGES.to_owned());
-        }
-        if self.config.show_network_speed
-            && !self.v2.enable_devices
-            && self.catalog_allows_page(ISLAND_PAGE_NETWORK)
-            && !pages.iter().any(|p| p == ISLAND_PAGE_NETWORK)
-        {
-            pages.push(ISLAND_PAGE_NETWORK.to_owned());
-        }
-        for card in &self.mounted_cards {
-            if !card.widget_id.is_empty()
-                && self.catalog_allows_plugin(&card.widget_id)
-                && !pages.iter().any(|id| id == &card.widget_id)
-            {
-                pages.push(card.widget_id.clone());
-            }
-        }
-        if pages.is_empty() {
-            pages.push(ISLAND_PAGE_MEDIA.to_owned());
-        }
-        pages
     }
 
     /// Toggles the Daozai-style "keep expanded" pin so moving the pointer away keeps the card open.
@@ -364,6 +302,12 @@ impl NanoIslandState {
 
     /// Replaces the live aggregated v2 snapshot pushed from `shell-app`'s `ModuleHub`.
     pub fn set_hub_snapshot(&mut self, snapshot: shell_island_core::IslandHubSnapshot) {
+        let prev_alert_id = self.hub.active_alert.as_ref().map(|a| a.id.as_str());
+        let next_alert_id = snapshot.active_alert.as_ref().map(|a| a.id.as_str());
+        if prev_alert_id != next_alert_id {
+            self.alert_drag_offset_x = 0.0;
+            self.alert_hovered = false;
+        }
         self.hub = snapshot;
         self.sync_compact_width_target(self.reduce_motion);
     }
@@ -395,10 +339,50 @@ impl NanoIslandState {
         };
         match &action {
             IslandAction::ToggleKeepExpanded => self.toggle_keep_expanded(),
+            IslandAction::MediaToggleLyricsPanel => {
+                self.show_lyrics_panel = !self.show_lyrics_panel;
+            }
+            IslandAction::MediaToggleIslandLyrics => {
+                self.v2.resident_lyric_takeover = !self.v2.resident_lyric_takeover;
+                self.sync_compact_width_target(self.reduce_motion);
+            }
+            IslandAction::MediaAdjustLyricOffsetMs(delta) => {
+                self.config.media_lyric_offset_ms =
+                    (self.config.media_lyric_offset_ms + *delta).clamp(-3000, 3000);
+            }
+            IslandAction::MediaSeekBps(bps) => {
+                if let Some(m) = &mut self.media {
+                    let frac = (f32::from((*bps).min(10_000)) / 10_000.0).clamp(0.0, 1.0);
+                    m.progress_01 = frac;
+                    if m.duration_secs > 0 {
+                        m.elapsed_secs = (m.duration_secs as f32 * frac).round() as u32;
+                    }
+                }
+            }
+            IslandAction::MediaSetVolumePercent(pct) => {
+                if let Some(m) = &mut self.media {
+                    m.volume_01 = (f32::from((*pct).min(100)) / 100.0).clamp(0.0, 1.0);
+                    m.muted = false;
+                }
+            }
+            IslandAction::MediaToggleMute => {
+                if let Some(m) = &mut self.media {
+                    m.muted = !m.muted;
+                }
+            }
             IslandAction::Shelf(ShelfAction::SwitchTab(tab)) => self.hub.shelf.active_tab = *tab,
             IslandAction::Mail(MailAction::SetFilter(f)) => self.hub.mail.filter = *f,
             IslandAction::Daily(DailyAction::SetSubTab(tab)) => {
                 self.hub.daily.active_subtab = *tab;
+            }
+            IslandAction::Daily(DailyAction::SetCalendarViewMode(mode)) => {
+                self.hub.daily.calendar_view_mode = (*mode).min(1);
+            }
+            IslandAction::Daily(DailyAction::SetTodoSortMode(mode)) => {
+                self.hub.daily.todo_sort_mode = (*mode).min(1);
+            }
+            IslandAction::Daily(DailyAction::SelectHealthKind(kind)) => {
+                self.hub.daily.health_kind = *kind;
             }
             IslandAction::Ai(AiAction::SetSubTab(tab)) => self.hub.ai.active_subtab = *tab,
             IslandAction::Sense(SenseAction::SetPerfSubTab(tab)) => {
@@ -410,10 +394,15 @@ impl NanoIslandState {
             IslandAction::Sense(SenseAction::SetMessagesSubTab(tab)) => {
                 self.hub.devices.messages_subtab = (*tab).min(1);
             }
+            IslandAction::Sense(SenseAction::ToggleCaptureExclude) => {
+                self.v2.exclude_from_capture = !self.v2.exclude_from_capture;
+            }
             IslandAction::DismissAlert(id)
                 if self.hub.active_alert.as_ref().is_some_and(|a| a.id == *id) =>
             {
                 self.hub.active_alert = None;
+                self.alert_drag_offset_x = 0.0;
+                self.alert_hovered = false;
             }
             _ => {}
         }

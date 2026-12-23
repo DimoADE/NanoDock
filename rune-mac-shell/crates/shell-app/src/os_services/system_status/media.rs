@@ -10,7 +10,7 @@ use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
-    PlaybackInfoChangedEventArgs,
+    PlaybackInfoChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 
 use super::super::MediaPlaybackSnapshot;
@@ -31,6 +31,53 @@ pub enum MediaTransportAction {
     TogglePlayPause,
     SkipNext,
     SkipPrevious,
+    SeekPositionMs(u64),
+}
+
+/// Milliseconds between Windows FILETIME / WinRT epoch (1601-01-01) and Unix epoch (1970-01-01).
+const WINRT_TO_UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn winrt_universal_time_to_unix_ms(universal_time: i64) -> i64 {
+    if universal_time <= 0 {
+        return 0;
+    }
+    (universal_time / 10_000)
+        .saturating_sub(WINRT_TO_UNIX_EPOCH_MS)
+        .max(0)
+}
+
+fn read_session_timeline_on_mta(
+    session: &GlobalSystemMediaTransportControlsSession,
+) -> (u64, u64, i64) {
+    let Ok(tl) = session.GetTimelineProperties() else {
+        return (0, 0, 0);
+    };
+    let start_ticks = tl.StartTime().map(|t| t.Duration.max(0)).unwrap_or(0);
+    let end_ticks = tl.EndTime().map(|t| t.Duration.max(0)).unwrap_or(0);
+    let pos_ticks = tl.Position().map(|t| t.Duration.max(0)).unwrap_or(0);
+    let duration_ms = (end_ticks.saturating_sub(start_ticks).max(0) as u64) / 10_000;
+    let raw_pos_ms = (pos_ticks.saturating_sub(start_ticks).max(0) as u64) / 10_000;
+    let position_ms = if duration_ms > 0 {
+        raw_pos_ms.min(duration_ms)
+    } else {
+        raw_pos_ms
+    };
+    let raw_updated = tl.LastUpdatedTime().map(|dt| dt.UniversalTime).unwrap_or(0);
+    let updated_unix_ms = if raw_updated > 0 {
+        winrt_universal_time_to_unix_ms(raw_updated)
+    } else if duration_ms > 0 || position_ms > 0 {
+        current_unix_ms()
+    } else {
+        0
+    };
+    (position_ms, duration_ms, updated_unix_ms)
 }
 
 fn read_session_snapshot_on_mta(
@@ -90,6 +137,9 @@ fn read_session_snapshot_on_mta(
         Err(_) => (String::new(), String::new(), String::new(), None),
     };
 
+    let (position_ms, duration_ms, timeline_updated_unix_ms) =
+        read_session_timeline_on_mta(session);
+
     MediaPlaybackSnapshot {
         active: true,
         is_playing,
@@ -101,6 +151,9 @@ fn read_session_snapshot_on_mta(
         can_next,
         can_toggle,
         thumbnail_rgba,
+        position_ms,
+        duration_ms,
+        timeline_updated_unix_ms,
     }
 }
 
@@ -108,6 +161,7 @@ struct ActiveMediaSessionBinding {
     session: GlobalSystemMediaTransportControlsSession,
     playback_token: Option<i64>,
     properties_token: Option<i64>,
+    timeline_token: Option<i64>,
 }
 
 impl ActiveMediaSessionBinding {
@@ -120,6 +174,9 @@ impl ActiveMediaSessionBinding {
         }
         if let Some(tok) = self.properties_token {
             let _ = self.session.RemoveMediaPropertiesChanged(tok);
+        }
+        if let Some(tok) = self.timeline_token {
+            let _ = self.session.RemoveTimelinePropertiesChanged(tok);
         }
     }
 }
@@ -274,14 +331,27 @@ impl MediaWatcherInner {
             Ok(())
         });
 
+        let weak_timeline = Arc::downgrade(self);
+        let timeline_handler = TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSession,
+            TimelinePropertiesChangedEventArgs,
+        >::new(move |_sender, _args| {
+            if let Some(inner) = weak_timeline.upgrade() {
+                inner.schedule_snapshot_refresh();
+            }
+            Ok(())
+        });
+
         let playback_token = session.PlaybackInfoChanged(&playback_handler).ok();
         let properties_token = session.MediaPropertiesChanged(&props_handler).ok();
+        let timeline_token = session.TimelinePropertiesChanged(&timeline_handler).ok();
         let snap = read_session_snapshot_on_mta(&session);
 
         let binding = ActiveMediaSessionBinding {
             session,
             playback_token,
             properties_token,
+            timeline_token,
         };
         let abandoned = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,6 +465,10 @@ fn execute_media_transport_on_session(
         MediaTransportAction::TogglePlayPause => session.TryTogglePlayPauseAsync(),
         MediaTransportAction::SkipNext => session.TrySkipNextAsync(),
         MediaTransportAction::SkipPrevious => session.TrySkipPreviousAsync(),
+        MediaTransportAction::SeekPositionMs(position_ms) => {
+            let ticks = (position_ms.min(i64::MAX as u64 / 10_000) as i64).saturating_mul(10_000);
+            session.TryChangePlaybackPositionAsync(ticks)
+        }
     }
     .map_err(|e| format!("GSMTC {action:?} failed: {e}"))?;
     op.join()
@@ -459,6 +533,12 @@ impl MediaWatcher {
         self.inner
             .dispatch_transport(MediaTransportAction::SkipPrevious);
     }
+
+    /// Asynchronously seeks the active GSMTC session to `position_ms` (in milliseconds).
+    pub fn seek_position_ms(&self, position_ms: u64) {
+        self.inner
+            .dispatch_transport(MediaTransportAction::SeekPositionMs(position_ms));
+    }
 }
 
 impl Drop for MediaWatcher {
@@ -487,6 +567,11 @@ pub fn skip_next() {
 /// Standalone asynchronous helper skipping to the previous track on the active GSMTC session.
 pub fn skip_previous() {
     dispatch_standalone_media_action(MediaTransportAction::SkipPrevious);
+}
+
+/// Standalone asynchronous helper seeking the active GSMTC session to `position_ms`.
+pub fn seek_position_ms(position_ms: u64) {
+    dispatch_standalone_media_action(MediaTransportAction::SeekPositionMs(position_ms));
 }
 
 fn dispatch_standalone_media_action(action: MediaTransportAction) {

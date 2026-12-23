@@ -1,9 +1,10 @@
 //! Read-only multi-source remote calendar sync client supporting:
-//! - Feishu / DingTalk / WeCom / iCloud / Generic CalDAV (`REPORT calendar-query` XML)
+//! - Feishu / DingTalk / iCloud / Generic CalDAV (`PROPFIND` service discovery,
+//!   Basic/Digest auth, `REPORT calendar-query` + `calendar-multiget` fallback)
+//! - WeCom / Exchange ActiveSync 14.0 (`POST` MS-ASWBXML `Provision` / `FolderSync` / `Sync`)
 //! - ICS subscription URLs (`https://` / `webcal://` HTTP GET)
-//! - Exchange ActiveSync compatible read-only XML/ICS adapter
 //!
-//! Strictly read-only: never issues `PUT`, `DELETE`, `PROPPATCH`, or `MKCALENDAR`.
+//! Strictly read-only: never issues `PUT`, `DELETE`, `PROPPATCH`, `MKCALENDAR`, or EAS writes.
 
 use std::io::Read;
 use std::time::Duration;
@@ -14,13 +15,15 @@ use serde::{Deserialize, Serialize};
 use shell_island_core::{CalendarEvent, CalendarProviderKind};
 use time::OffsetDateTime;
 
+use crate::caldav_discovery::fetch_caldav_account;
+use crate::eas_wbxml::fetch_eas_calendar;
 use crate::ics::{
     IcsParseOptions, build_dedup_key, default_accent_rgb, extract_meeting_url,
     merge_and_dedup_events, parse_ics_datetime, parse_ics_events,
 };
 
 const MAX_REMOTE_CALENDAR_BYTES: usize = 4 * 1024 * 1024;
-const HTTP_TIMEOUT_SECS: u64 = 12;
+const HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// Authentication scheme for a remote read-only calendar subscription.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +68,25 @@ impl CalendarAccountConfig {
             self.accent_rgb
         }
     }
+
+    /// Returns the configured login username for `Basic` auth, or `""` otherwise.
+    pub fn username(&self) -> &str {
+        match &self.auth {
+            CalendarAuthKind::Basic { username, .. } => username.trim(),
+            _ => "",
+        }
+    }
+
+    /// Returns a copy with password/token scrubbed so secrets are never written to plaintext JSON.
+    pub fn scrubbed(&self) -> Self {
+        let mut copy = self.clone();
+        match &mut copy.auth {
+            CalendarAuthKind::Basic { password, .. } => password.clear(),
+            CalendarAuthKind::Bearer { token } => token.clear(),
+            CalendarAuthKind::None => {}
+        }
+        copy
+    }
 }
 
 /// User-facing credential & setup guidance metadata for each remote calendar provider.
@@ -80,54 +102,54 @@ pub struct CalendarProviderGuide {
 
 /// Returns explicit credential guidance and read-only protocol notes for `provider`.
 pub const fn provider_guide(provider: CalendarProviderKind) -> CalendarProviderGuide {
-    const READONLY_NOTE: &str = "仅只读拉取（REPORT/GET），绝不反向修改或删除远端日程";
+    const READONLY_NOTE: &str = "仅只读拉取（PROPFIND/REPORT/GET/EAS 只读同步），绝不反向修改或删除远端日程";
     match provider {
         CalendarProviderKind::Feishu => CalendarProviderGuide {
             provider,
             display_name: "飞书日历",
-            default_endpoint_hint: "https://caldav.feishu.cn/ 或飞书日历 ICS 订阅链接",
-            credential_hint: "在飞书日历「设置 → 第三方日历客户端」生成 CalDAV 专用账号与密码，或复制只读 ICS 链接",
-            protocol_note: "支持 CalDAV REPORT 与 webcal/ICS 只读订阅",
+            default_endpoint_hint: "https://caldav.feishu.cn/calendars/",
+            credential_hint: "在飞书桌面端「设置 → 日历 → CalDAV 同步配置 → 其它设备」生成专用账号与密码",
+            protocol_note: "支持 CalDAV 自动发现（PROPFIND）与 REPORT/multiget 只读查询",
             readonly_guarantee: READONLY_NOTE,
         },
         CalendarProviderKind::DingTalk => CalendarProviderGuide {
             provider,
             display_name: "钉钉日历",
-            default_endpoint_hint: "https://calendar.dingtalk.com/dav/ 或钉钉日程订阅链接",
-            credential_hint: "在钉钉「日程设置 → CalDAV/外部订阅」开启并获取专用密码或 ICS 订阅 URL",
-            protocol_note: "支持 CalDAV REPORT 与 ICS 订阅拉取",
+            default_endpoint_hint: "https://calendar.dingtalk.com",
+            credential_hint: "在钉钉「日历 → 日历设置 → 同步至其他日历 / CalDAV」生成专用账号与密码",
+            protocol_note: "支持 CalDAV 自动发现与 Basic/Digest 只读拉取",
             readonly_guarantee: READONLY_NOTE,
         },
         CalendarProviderKind::WeCom => CalendarProviderGuide {
             provider,
             display_name: "企业微信日历",
-            default_endpoint_hint: "https://caldav.wecom.work/ 或企微日历 CalDAV 集合地址",
-            credential_hint: "在企业微信「日程 → 同步到第三方客户端」获取 CalDAV 服务器地址与专属密码",
-            protocol_note: "支持标准 CalDAV REPORT calendar-query 只读查询",
+            default_endpoint_hint: "https://wecom.work/Microsoft-Server-ActiveSync",
+            credential_hint: "在企业微信「工作台 → 日程 → 日程设置 → 同步至其他日历（Exchange）」获取完整用户名与专用密码",
+            protocol_note: "采用标准 Exchange ActiveSync 14.0 WBXML POST 只读协议（仅同步日历文件夹）",
             readonly_guarantee: READONLY_NOTE,
         },
         CalendarProviderKind::ICloud => CalendarProviderGuide {
             provider,
             display_name: "iCloud 日历",
-            default_endpoint_hint: "https://caldav.icloud.com/<dsid>/calendars/<id>/",
-            credential_hint: "使用 Apple ID 邮箱与在 appleid.apple.com 生成的「App 专用密码」",
-            protocol_note: "支持 Apple CalDAV REPORT 只读查询及公共 webcal 订阅",
+            default_endpoint_hint: "https://caldav.icloud.com/",
+            credential_hint: "使用 Apple ID 邮箱与在 account.apple.com 生成的「App 专用密码」",
+            protocol_note: "支持 Apple CalDAV 跨分区发现（pNN-caldav.icloud.com）与全量 VEVENT 日历同步",
             readonly_guarantee: READONLY_NOTE,
         },
         CalendarProviderKind::CalDav => CalendarProviderGuide {
             provider,
             display_name: "自定义 CalDAV",
-            default_endpoint_hint: "https://dav.example.com/calendars/user/default/",
-            credential_hint: "填写标准 RFC 4791 CalDAV 日历集合 URL 与 Basic / Bearer 凭据",
-            protocol_note: "使用 Depth: 1 的 REPORT calendar-query 拉取时间窗内 VEVENT",
+            default_endpoint_hint: "https://dav.example.com/remote.php/dav",
+            credential_hint: "填写标准 RFC 4791 CalDAV 服务地址与 Basic / Digest / Bearer 凭据",
+            protocol_note: "自动发现 current-user-principal / calendar-home-set 并只读拉取 VEVENT",
             readonly_guarantee: READONLY_NOTE,
         },
         CalendarProviderKind::ExchangeActiveSync => CalendarProviderGuide {
             provider,
             display_name: "Exchange ActiveSync",
-            default_endpoint_hint: "https://outlook.office365.com/Microsoft-Server-ActiveSync",
-            credential_hint: "填写企业邮箱 EAS/OAuth 网关地址与只读 Bearer Token 或应用密码",
-            protocol_note: "支持 EAS XML 日历响应解析与 ICS 桥接回退（严格只读）",
+            default_endpoint_hint: "https://mail.example.com/Microsoft-Server-ActiveSync",
+            credential_hint: "填写自建/第三方 Exchange 服务器地址、邮箱（或域\\用户名）与密码",
+            protocol_note: "采用标准 EAS 14.0 WBXML POST（支持只读策略握手，拒绝远程擦除）",
             readonly_guarantee: READONLY_NOTE,
         },
         CalendarProviderKind::IcsImport => CalendarProviderGuide {
@@ -210,6 +232,10 @@ pub fn normalize_calendar_url(raw: &str) -> Result<String, String> {
         format!("https://{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("webcals://") {
         format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("caldav://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("caldavs://") {
+        format!("https://{rest}")
     } else {
         trimmed.to_owned()
     };
@@ -228,7 +254,9 @@ pub fn build_caldav_report_xml(start_unix_secs: i64, end_unix_secs: i64) -> Stri
 <C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <D:prop>
     <D:getetag/>
-    <C:calendar-data/>
+    <C:calendar-data>
+      <C:expand start="{start_str}" end="{end_str}"/>
+    </C:calendar-data>
   </D:prop>
   <C:filter>
     <C:comp-filter name="VCALENDAR">
@@ -248,10 +276,7 @@ pub fn parse_caldav_multistatus_xml(xml: &str) -> Result<Vec<String>, String> {
     let mut payloads = Vec::new();
     for node in doc.descendants() {
         if node.is_element() && node.tag_name().name().eq_ignore_ascii_case("calendar-data") {
-            let text: String = node
-                .children()
-                .filter_map(|child| child.text())
-                .collect();
+            let text: String = node.children().filter_map(|child| child.text()).collect();
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 payloads.push(trimmed.to_owned());
@@ -330,6 +355,7 @@ pub fn parse_eas_calendar_xml(
 #[derive(Clone)]
 pub struct CalendarSyncClient {
     agent: ureq::Agent,
+    loopback_agent: ureq::Agent,
 }
 
 impl Default for CalendarSyncClient {
@@ -346,10 +372,32 @@ impl CalendarSyncClient {
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build();
         let cfg = ureq::config::Config::builder()
-            .tls_config(tls)
+            .tls_config(tls.clone())
+            .allow_non_standard_methods(true)
+            .http_status_as_error(false)
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)))
             .build();
-        Self { agent: cfg.into() }
+        let loopback_cfg = ureq::config::Config::builder()
+            .tls_config(tls)
+            .proxy(None)
+            .allow_non_standard_methods(true)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)))
+            .build();
+        Self {
+            agent: cfg.into(),
+            loopback_agent: loopback_cfg.into(),
+        }
+    }
+
+    fn agent_for_url(&self, url: &str) -> &ureq::Agent {
+        if crate::caldav_discovery::ParsedUrl::parse(url).is_ok_and(|u| u.is_loopback()) {
+            &self.loopback_agent
+        } else {
+            &self.agent
+        }
     }
 
     /// Synchronizes a single configured calendar account (strictly read-only).
@@ -367,7 +415,10 @@ impl CalendarSyncClient {
                 return CalendarSyncOutcome {
                     account_id: account.id.clone(),
                     events: Vec::new(),
-                    status_message: format!("{} 配置无效：{msg}（{}）", guide.display_name, guide.credential_hint),
+                    status_message: format!(
+                        "{} 配置无效：{msg}（{}）",
+                        guide.display_name, guide.credential_hint
+                    ),
                     ok: false,
                 };
             }
@@ -386,12 +437,13 @@ impl CalendarSyncClient {
             window_end_unix_secs: window_end,
         };
 
+        let agent = self.agent_for_url(&url);
         let result = if is_direct_ics_subscription(account.provider, &url) {
             self.fetch_ics_subscription(&url, account, &opts)
-        } else if account.provider == CalendarProviderKind::ExchangeActiveSync {
-            self.fetch_eas_readonly(&url, account, &opts)
+        } else if is_eas_provider(account.provider, &url) {
+            fetch_eas_calendar(agent, account, &opts)
         } else {
-            self.fetch_caldav_report(&url, account, &opts)
+            fetch_caldav_account(agent, account, &url, &opts)
         };
 
         match result {
@@ -410,31 +462,36 @@ impl CalendarSyncClient {
         }
     }
 
-    /// Synchronizes all enabled accounts and returns deduplicated merged events plus summary status.
-    pub fn sync_all(
+    /// Synchronizes all enabled accounts and returns merged events, summary status, and per-account outcomes.
+    pub fn sync_all_with_outcomes(
         &self,
         accounts: &[CalendarAccountConfig],
         window_start: i64,
         window_end: i64,
         tz_offset_secs: i32,
-    ) -> (Vec<CalendarEvent>, String) {
-        let active: Vec<&CalendarAccountConfig> =
-            accounts.iter().filter(|a| a.enabled).collect();
+    ) -> (Vec<CalendarEvent>, String, Vec<CalendarSyncOutcome>) {
+        let active: Vec<&CalendarAccountConfig> = accounts.iter().filter(|a| a.enabled).collect();
         if active.is_empty() {
-            return (Vec::new(), "仅本地日程（未启用远端日历）".to_owned());
+            return (
+                Vec::new(),
+                "仅本地日程（未启用远端日历）".to_owned(),
+                Vec::new(),
+            );
         }
 
         let mut all_events = Vec::new();
+        let mut outcomes = Vec::with_capacity(active.len());
         let mut ok_count = 0usize;
         let mut errs = Vec::new();
         for acc in &active {
             let outcome = self.sync_account(acc, window_start, window_end, tz_offset_secs);
             if outcome.ok {
                 ok_count += 1;
-                all_events.extend(outcome.events);
+                all_events.extend(outcome.events.iter().cloned());
             } else {
-                errs.push(outcome.status_message);
+                errs.push(outcome.status_message.clone());
             }
+            outcomes.push(outcome);
         }
         let merged = merge_and_dedup_events(all_events);
         let status = if errs.is_empty() {
@@ -448,6 +505,19 @@ impl CalendarSyncClient {
         } else {
             errs.join("；")
         };
+        (merged, status, outcomes)
+    }
+
+    /// Synchronizes all enabled accounts and returns deduplicated merged events plus summary status.
+    pub fn sync_all(
+        &self,
+        accounts: &[CalendarAccountConfig],
+        window_start: i64,
+        window_end: i64,
+        tz_offset_secs: i32,
+    ) -> (Vec<CalendarEvent>, String) {
+        let (merged, status, _) =
+            self.sync_all_with_outcomes(accounts, window_start, window_end, tz_offset_secs);
         (merged, status)
     }
 
@@ -457,101 +527,55 @@ impl CalendarSyncClient {
         account: &CalendarAccountConfig,
         opts: &IcsParseOptions,
     ) -> Result<Vec<CalendarEvent>, String> {
-        let mut builder = ureq::http::Request::builder()
-            .method("GET")
-            .uri(url)
-            .header("Accept", "text/calendar, text/plain;q=0.9")
-            .header("User-Agent", "NanoIsland-Daily/2.0 (ReadOnly)");
-        if let Some(auth) = build_auth_header(&account.auth) {
-            builder = builder.header("Authorization", auth);
+        let mut current = url.to_owned();
+        for attempt in 0..=3 {
+            let mut builder = ureq::http::Request::builder()
+                .method("GET")
+                .uri(&current)
+                .header("Accept", "text/calendar, text/plain;q=0.9")
+                .header("User-Agent", "NanoIsland-Daily/3.0 (ReadOnly)");
+            if let Some(auth) = build_auth_header(&account.auth) {
+                builder = builder.header("Authorization", auth);
+            }
+            let req = builder
+                .body(())
+                .map_err(|e| format!("构造 ICS 请求失败: {e}"))?;
+            let resp = self
+                .agent_for_url(&current)
+                .run(req)
+                .map_err(|e| format_ureq_error(account.provider, &e))?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) && attempt < 3 {
+                let loc = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "ICS 订阅重定向缺少 Location".to_owned())?;
+                current = normalize_calendar_url(loc)?;
+                continue;
+            }
+            if status >= 300 {
+                return Err(format_ureq_error(
+                    account.provider,
+                    &ureq::Error::StatusCode(status),
+                ));
+            }
+            let mut reader = resp
+                .into_body()
+                .into_reader()
+                .take((MAX_REMOTE_CALENDAR_BYTES + 1) as u64);
+            let mut buf = Vec::with_capacity(8192);
+            reader
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("读取远端 ICS 响应失败: {e}"))?;
+            if buf.len() > MAX_REMOTE_CALENDAR_BYTES {
+                return Err("远端日历响应超过 4 MiB 安全上限".to_owned());
+            }
+            let text = String::from_utf8(buf)
+                .map_err(|_| "远端日历内容不是有效的 UTF-8 文本".to_owned())?;
+            return Ok(parse_ics_events(&text, opts));
         }
-        let req = builder
-            .body(())
-            .map_err(|e| format!("构造 ICS 请求失败: {e}"))?;
-        let text = self.execute_text_request(req, account.provider)?;
-        Ok(parse_ics_events(&text, opts))
-    }
-
-    fn fetch_caldav_report(
-        &self,
-        url: &str,
-        account: &CalendarAccountConfig,
-        opts: &IcsParseOptions,
-    ) -> Result<Vec<CalendarEvent>, String> {
-        let report_xml =
-            build_caldav_report_xml(opts.window_start_unix_secs, opts.window_end_unix_secs);
-        let mut builder = ureq::http::Request::builder()
-            .method("REPORT")
-            .uri(url)
-            .header("Depth", "1")
-            .header("Content-Type", "application/xml; charset=utf-8")
-            .header("User-Agent", "NanoIsland-Daily/2.0 (ReadOnly)");
-        if let Some(auth) = build_auth_header(&account.auth) {
-            builder = builder.header("Authorization", auth);
-        }
-        let req = builder
-            .body(report_xml)
-            .map_err(|e| format!("构造 CalDAV REPORT 请求失败: {e}"))?;
-        let body = self.execute_text_request(req, account.provider)?;
-        let ics_chunks = parse_caldav_multistatus_xml(&body)?;
-        let mut events = Vec::new();
-        for chunk in ics_chunks {
-            events.extend(parse_ics_events(&chunk, opts));
-        }
-        Ok(merge_and_dedup_events(events))
-    }
-
-    fn fetch_eas_readonly(
-        &self,
-        url: &str,
-        account: &CalendarAccountConfig,
-        opts: &IcsParseOptions,
-    ) -> Result<Vec<CalendarEvent>, String> {
-        let mut builder = ureq::http::Request::builder()
-            .method("GET")
-            .uri(url)
-            .header("MS-ASProtocolVersion", "14.1")
-            .header("Accept", "application/xml, text/xml, text/calendar;q=0.8")
-            .header("User-Agent", "NanoIsland-Daily/2.0 (ReadOnly-EAS)");
-        if let Some(auth) = build_auth_header(&account.auth) {
-            builder = builder.header("Authorization", auth);
-        }
-        let req = builder
-            .body(())
-            .map_err(|e| format!("构造 EAS 只读请求失败: {e}"))?;
-        let body = self.execute_text_request(req, account.provider)?;
-        if body.contains("BEGIN:VCALENDAR") {
-            return Ok(parse_ics_events(&body, opts));
-        }
-        parse_eas_calendar_xml(
-            &body,
-            &opts.source_label,
-            opts.accent_rgb,
-            opts.default_tz_offset_secs,
-        )
-    }
-
-    fn execute_text_request<B: ureq::AsSendBody>(
-        &self,
-        req: ureq::http::Request<B>,
-        provider: CalendarProviderKind,
-    ) -> Result<String, String> {
-        let resp = self
-            .agent
-            .run(req)
-            .map_err(|e| format_ureq_error(provider, &e))?;
-        let mut reader = resp
-            .into_body()
-            .into_reader()
-            .take((MAX_REMOTE_CALENDAR_BYTES + 1) as u64);
-        let mut buf = Vec::with_capacity(8192);
-        reader
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("读取远端响应失败: {e}"))?;
-        if buf.len() > MAX_REMOTE_CALENDAR_BYTES {
-            return Err("远端日历响应超过 4 MiB 安全上限".to_owned());
-        }
-        String::from_utf8(buf).map_err(|_| "远端日历内容不是有效的 UTF-8 文本".to_owned())
+        Err("ICS 订阅重定向次数过多".to_owned())
     }
 }
 
@@ -564,6 +588,15 @@ fn is_direct_ics_subscription(provider: CalendarProviderKind, url: &str) -> bool
     path_part.ends_with(".ics") || lower.contains("format=ics")
 }
 
+fn is_eas_provider(provider: CalendarProviderKind, url: &str) -> bool {
+    matches!(
+        provider,
+        CalendarProviderKind::WeCom | CalendarProviderKind::ExchangeActiveSync
+    ) || url
+        .to_ascii_lowercase()
+        .contains("/microsoft-server-activesync")
+}
+
 fn format_ureq_error(provider: CalendarProviderKind, err: &ureq::Error) -> String {
     let guide = provider_guide(provider);
     match err {
@@ -571,10 +604,13 @@ fn format_ureq_error(provider: CalendarProviderKind, err: &ureq::Error) -> Strin
             format!("鉴权失败（HTTP 401/403），请检查凭据：{}", guide.credential_hint)
         }
         ureq::Error::StatusCode(404) => {
-            format!("未找到日历集合（HTTP 404），请确认地址格式：{}", guide.default_endpoint_hint)
+            format!(
+                "未找到日历集合（HTTP 404），请确认地址格式：{}",
+                guide.default_endpoint_hint
+            )
         }
         ureq::Error::StatusCode(code) => format!("远端返回 HTTP {code}"),
-        ureq::Error::Timeout(_) => "连接远端日历超时（12 秒）".to_owned(),
+        ureq::Error::Timeout(_) => "连接远端日历超时（15 秒）".to_owned(),
         ureq::Error::HostNotFound => "无法解析远端日历域名，请检查网络或地址".to_owned(),
         ureq::Error::ConnectionFailed => "无法连接到远端日历服务器".to_owned(),
         ureq::Error::Tls(msg) => format!("TLS 安全校验失败：{msg}"),

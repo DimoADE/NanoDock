@@ -1,12 +1,12 @@
-//! Settings window page (`PAGE_ISLAND_GENERAL`) and preference mutators for NanoIsland
-//! appearance, docking, interaction, privacy, resident bar, and module policies.
+//! Settings window pages (`PAGE_ISLAND_GENERAL`, `PAGE_ISLAND_APPEARANCE`,
+//! `PAGE_ISLAND_ADVANCED`) and preference mutators for NanoIsland.
 
 use super::{Pages, choices};
 use crate::state::ShellRuntime;
 use shell_ui::settings_window::{
     Control::{self, *},
     Label::{self, *},
-    PAGE_ISLAND_GENERAL,
+    PAGE_ISLAND_ADVANCED, PAGE_ISLAND_APPEARANCE, PAGE_ISLAND_GENERAL,
 };
 use shell_win32::{NanoIslandPreferences, ShellSettings};
 
@@ -15,6 +15,17 @@ impl ShellRuntime {
         let locale = self.locale();
         let choice = choices(locale);
         let isl = &cfg.preferences.island;
+        let style_idx = if isl.style_mode <= 2 {
+            isl.style_mode as usize
+        } else {
+            1
+        };
+        let dock_idx = match isl.dock_mode {
+            2 => 1,
+            3 => 2,
+            4 => 3,
+            _ => 0,
+        };
         let otp_idx = match isl.mail_otp_auto_hide_secs {
             0..=45 => 0,
             46..=180 => 1,
@@ -26,60 +37,10 @@ impl ShellRuntime {
             _ => 2,
         };
 
-        let mut rows: Vec<(Label, Control)> = vec![
-            (IslandSectionGeneral, Section),
+        // Page 1: 通用 (General)
+        let mut general_rows: Vec<(Label, Control)> = vec![
+            (Common, Section),
             (IslandEnable, Switch(isl.enabled)),
-            (
-                IslandShapeStyle,
-                choice(
-                    (isl.shape_style as usize).min(1),
-                    &[IslandShapeCapsule, IslandShapeEdgeNotch],
-                ),
-            ),
-            (
-                IslandStyleMode,
-                choice(
-                    (isl.style_mode as usize).min(4),
-                    &[
-                        IslandStyleGlass,
-                        IslandStyleObsidian,
-                        IslandStyleFrosted,
-                        IslandStyleCreamWarm,
-                        IslandStyleFloatingCloud,
-                    ],
-                ),
-            ),
-            (
-                IslandColorScheme,
-                choice(
-                    (isl.color_scheme as usize).min(2),
-                    &[IslandColorSystem, IslandColorLight, IslandColorDark],
-                ),
-            ),
-            (
-                IslandDockMode,
-                choice(
-                    (isl.dock_mode as usize).min(4),
-                    &[
-                        IslandDockMenubarFusion,
-                        IslandDockTopFloating,
-                        IslandDockLeftVertical,
-                        IslandDockRightVertical,
-                        IslandDockBottomEdge,
-                    ],
-                ),
-            ),
-        ];
-        if !matches!(isl.dock_mode, 2 | 3) {
-            rows.push((
-                IslandHorizontalAlign,
-                choice(
-                    (isl.horizontal_align as usize).min(2),
-                    &[IslandAlignCenter, IslandAlignLeft, IslandAlignRight],
-                ),
-            ));
-        }
-        rows.extend([
             (
                 IslandMonitorPolicy,
                 choice(
@@ -95,27 +56,75 @@ impl ShellRuntime {
                     &[IslandExpandHover, IslandExpandClick],
                 ),
             ),
-        ]);
+        ];
         if isl.expand_trigger == 0 {
-            rows.push((
+            general_rows.push((
                 IslandHoverExpandDelayMs,
                 Step(isl.hover_expand_delay_ms.clamp(100, 800), 100, 800, 20),
             ));
         }
-        rows.push((IslandAutoHide, Switch(isl.auto_hide)));
+        general_rows.push((IslandAutoHide, Switch(isl.auto_hide)));
         if isl.auto_hide {
-            rows.push((
+            general_rows.push((
                 IslandAutoHideDelaySecs,
                 Step(isl.auto_hide_delay_secs.clamp(2, 30), 2, 30, 1),
             ));
         }
-        rows.extend([
+        general_rows.extend([
             (IslandHideInFullscreen, Switch(isl.hide_in_fullscreen)),
             (IslandHideWhenMaximized, Switch(isl.hide_when_maximized)),
+            (IslandOpenWorkshop, Command),
+        ]);
+        pages[PAGE_ISLAND_GENERAL] = general_rows;
+
+        // Page 2: 外观 (Appearance)
+        let mut appearance_rows: Vec<(Label, Control)> = vec![
+            (IslandSectionGeneral, Section),
+            (
+                IslandShapeStyle,
+                choice(
+                    (isl.shape_style as usize).min(1),
+                    &[IslandShapeCapsule, IslandShapeEdgeNotch],
+                ),
+            ),
+            (
+                IslandStyleMode,
+                choice(
+                    style_idx,
+                    &[IslandStyleGlass, IslandStyleObsidian, IslandStyleFrosted],
+                ),
+            ),
+            (
+                IslandColorScheme,
+                choice(
+                    (isl.color_scheme as usize).min(2),
+                    &[IslandColorSystem, IslandColorLight, IslandColorDark],
+                ),
+            ),
+            (
+                IslandDockMode,
+                choice(
+                    dock_idx,
+                    &[
+                        IslandDockMenubarFusion,
+                        IslandDockLeftVertical,
+                        IslandDockRightVertical,
+                        IslandDockBottomEdge,
+                    ],
+                ),
+            ),
+        ];
+        if !matches!(isl.dock_mode, 2 | 3) {
+            appearance_rows.push((
+                IslandHorizontalAlign,
+                choice(
+                    (isl.horizontal_align as usize).min(2),
+                    &[IslandAlignCenter, IslandAlignLeft, IslandAlignRight],
+                ),
+            ));
+        }
+        appearance_rows.extend([
             (IslandEnableLiquidBridge, Switch(isl.enable_liquid_bridge)),
-            (IslandSectionPrivacyResident, Section),
-            (IslandExcludeFromCapture, Switch(isl.exclude_from_capture)),
-            (IslandOledPixelShift, Switch(isl.oled_pixel_shift)),
             (IslandSectionResidentBar, Section),
             (IslandShowResidentClock, Switch(isl.show_resident_clock)),
             (IslandShowResidentLunar, Switch(isl.show_resident_lunar)),
@@ -147,6 +156,14 @@ impl ShellRuntime {
                 Switch(isl.resident_overflow_rotate),
             ),
             (IslandShowImSideWing, Switch(isl.show_im_side_wing)),
+        ]);
+        pages[PAGE_ISLAND_APPEARANCE] = appearance_rows;
+
+        // Page 3: 高级 (Advanced)
+        pages[PAGE_ISLAND_ADVANCED] = vec![
+            (IslandSectionPrivacyResident, Section),
+            (IslandExcludeFromCapture, Switch(isl.exclude_from_capture)),
+            (IslandOledPixelShift, Switch(isl.oled_pixel_shift)),
             (IslandSectionModulePolicies, Section),
             (
                 IslandMailOtpAutoHideSecs,
@@ -164,9 +181,7 @@ impl ShellRuntime {
                 Step(isl.wireless_low_battery_threshold.clamp(5, 50), 5, 50, 5),
             ),
             (IslandResetDetached, Command),
-            (IslandOpenWorkshop, Command),
-        ]);
-        pages[PAGE_ISLAND_GENERAL] = rows;
+        ];
     }
 }
 
@@ -179,9 +194,16 @@ pub(crate) fn apply_island_set_value(
     match label {
         IslandEnable => isl.enabled = on,
         IslandShapeStyle => isl.shape_style = v.min(1),
-        IslandStyleMode => isl.style_mode = v.min(4),
+        IslandStyleMode => isl.style_mode = v.min(2),
         IslandColorScheme => isl.color_scheme = v.min(2),
-        IslandDockMode => isl.dock_mode = v.min(4),
+        IslandDockMode => {
+            isl.dock_mode = match v {
+                1 => 2,
+                2 => 3,
+                3 => 4,
+                _ => 0,
+            };
+        }
         IslandHorizontalAlign => isl.horizontal_align = v.min(2),
         IslandMonitorPolicy => isl.monitor_policy = v.min(1),
         IslandExpandTrigger => isl.expand_trigger = v.min(1),
@@ -263,18 +285,41 @@ pub(crate) fn project_island_prefs_to_gallery(
         show_resident_live_activity: island.show_resident_live_activity,
         resident_overflow_rotate: island.resident_overflow_rotate,
         show_im_side_wing: island.show_im_side_wing,
-        enable_shelf_clip: island.enable_shelf_clip,
+        enable_calendar: island.enable_calendar,
+        enable_todos: island.enable_todos,
+        enable_health: island.enable_health,
+        enable_shelf: island.enable_shelf,
+        enable_clipboard: island.enable_clipboard,
         enable_mail: island.enable_mail,
-        enable_daily: island.enable_daily,
-        enable_ai: island.enable_ai,
+        enable_ai_quota: island.enable_ai_quota,
+        enable_ai_agents: island.enable_ai_agents,
         enable_performance: island.enable_performance,
         enable_devices: island.enable_devices,
+        enable_network: island.enable_network,
         enable_messages: island.enable_messages,
+        enable_privacy: island.enable_privacy,
+        enable_shelf_clip: island.enable_shelf_clip,
+        enable_daily: island.enable_daily,
+        enable_ai: island.enable_ai,
+        media_source_mode: island.media_source_mode,
+        media_lyric_font_size: island.media_lyric_font_size,
+        media_lyric_offset_ms: island.media_lyric_offset_ms,
+        media_online_lyrics: island.media_online_lyrics,
+        mail_otp_enabled: island.mail_otp_enabled,
         mail_otp_auto_hide_secs: island.mail_otp_auto_hide_secs,
         mail_otp_only_notify: island.mail_otp_only_notify,
         mail_sync_to_server: island.mail_sync_to_server,
         daily_remind_before_mins: island.daily_remind_before_mins,
+        health_water_goal_ml: island.health_water_goal_ml,
+        health_water_cup_ml: island.health_water_cup_ml,
+        health_sedentary_mins: island.health_sedentary_mins,
+        health_eye_care_mins: island.health_eye_care_mins,
         im_show_preview: island.im_show_preview,
+        im_enable_wechat: island.im_enable_wechat,
+        im_enable_qq: island.im_enable_qq,
+        im_enable_wecom: island.im_enable_wecom,
+        im_enable_feishu: island.im_enable_feishu,
+        im_enable_dingtalk: island.im_enable_dingtalk,
         wireless_low_battery_threshold: island.wireless_low_battery_threshold,
         enabled_catalog_cards: island.enabled_catalog_cards.clone(),
         page_order: island.page_order.clone(),
@@ -289,10 +334,10 @@ mod tests {
     fn apply_island_set_value_updates_all_appearance_and_policy_fields() {
         let mut isl = NanoIslandPreferences::default();
         assert!(apply_island_set_value(&mut isl, IslandEnable, 1));
-        assert!(apply_island_set_value(&mut isl, IslandShapeStyle, 1));
-        assert!(apply_island_set_value(&mut isl, IslandStyleMode, 3));
-        assert!(apply_island_set_value(&mut isl, IslandColorScheme, 2));
-        assert!(apply_island_set_value(&mut isl, IslandDockMode, 4));
+        assert!(apply_island_set_value(&mut isl, IslandShapeStyle, 0));
+        assert!(apply_island_set_value(&mut isl, IslandStyleMode, 2));
+        assert!(apply_island_set_value(&mut isl, IslandColorScheme, 1));
+        assert!(apply_island_set_value(&mut isl, IslandDockMode, 3));
         assert!(apply_island_set_value(&mut isl, IslandHorizontalAlign, 1));
         assert!(!apply_island_set_value(&mut isl, IslandScalePercent, 125));
         assert!(apply_island_set_value(&mut isl, IslandMonitorPolicy, 1));
@@ -326,9 +371,9 @@ mod tests {
         assert!(!apply_island_set_value(&mut isl, General, 1));
 
         assert!(isl.enabled);
-        assert_eq!(isl.shape_style, 1);
-        assert_eq!(isl.style_mode, 3);
-        assert_eq!(isl.color_scheme, 2);
+        assert_eq!(isl.shape_style, 0);
+        assert_eq!(isl.style_mode, 2);
+        assert_eq!(isl.color_scheme, 1);
         assert_eq!(isl.dock_mode, 4);
         assert_eq!(isl.horizontal_align, 1);
         assert_eq!(isl.scale_percent, 100);
@@ -360,5 +405,27 @@ mod tests {
         assert_eq!(isl.daily_remind_before_mins, 5);
         assert!(isl.im_show_preview);
         assert_eq!(isl.wireless_low_battery_threshold, 35);
+    }
+
+    #[test]
+    fn island_defaults_and_dock_style_choice_mappings_match_requirements() {
+        let def = NanoIslandPreferences::default();
+        assert_eq!(def.shape_style, 1, "default shape must be EdgeNotch (贴边刘海)");
+        assert_eq!(def.style_mode, 1, "default material must be Classic (经典)");
+        assert_eq!(def.color_scheme, 2, "default polarity must be Dark (暗色)");
+        assert_eq!(def.dock_mode, 0, "default dock edge must be Top (顶部)");
+        assert!(def.hide_in_fullscreen, "hide_in_fullscreen must default to true");
+
+        // 4 dock mode UI choices: 0=Top(0), 1=Left(2), 2=Right(3), 3=Bottom(4).
+        let mut isl = NanoIslandPreferences::default();
+        for (ui_idx, expected_pref) in [(0, 0), (1, 2), (2, 3), (3, 4)] {
+            assert!(apply_island_set_value(&mut isl, IslandDockMode, ui_idx));
+            assert_eq!(isl.dock_mode, expected_pref);
+        }
+        // Only 3 material styles: 0=LiquidGlass, 1=Classic, 2=Frosted (no CreamWarm / FloatingCloud).
+        for (ui_idx, expected_pref) in [(0, 0), (1, 1), (2, 2), (3, 2)] {
+            assert!(apply_island_set_value(&mut isl, IslandStyleMode, ui_idx));
+            assert_eq!(isl.style_mode, expected_pref);
+        }
     }
 }

@@ -18,12 +18,12 @@ use macos_optical::smooth_k_for_gap_dip;
 use rune::{Color, El, Pixels, Spring, Transition, col, el, row, text};
 use shell_ui::island::{
     DetachedIslandState, ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_DETACHED_H_DIP,
-    ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
-    ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_PERFORMANCE,
-    ISLAND_PAGE_SHELF_CLIP,
-    IslandDockMode, IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandPluginCard,
-    IslandStyleMode, NanoIslandConfig, NanoIslandState, NanoIslandV2Config, detached_island_view,
-    nano_island_view,
+    ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR,
+    ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL,
+    ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
+    ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, IslandDockMode,
+    IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandPluginCard, IslandStyleMode,
+    NanoIslandConfig, NanoIslandState, NanoIslandV2Config, detached_island_view, nano_island_view,
 };
 use shell_ui::popover::gallery_island::populate_demo_island_hub;
 use shell_ui::{UiLocale, load_straight_rgba};
@@ -34,15 +34,21 @@ use crate::state::{StudioPageId, StudioState};
 const MAIN_STAGE_SIZE: (f32, f32) = (468.0, 260.0);
 const MATRIX_STAGE_SIZE: (f32, f32) = (456.0, 248.0);
 
-const V2_MODULE_PAGES: [&str; 8] = [
+const V3_MODULE_PAGES: [&str; 14] = [
     ISLAND_PAGE_MEDIA,
-    ISLAND_PAGE_DAILY,
-    ISLAND_PAGE_SHELF_CLIP,
+    ISLAND_PAGE_CALENDAR,
+    ISLAND_PAGE_TODOS,
+    ISLAND_PAGE_HEALTH,
+    ISLAND_PAGE_SHELF,
+    ISLAND_PAGE_CLIPBOARD,
     ISLAND_PAGE_MAIL,
-    ISLAND_PAGE_AI,
+    ISLAND_PAGE_AI_QUOTA,
+    ISLAND_PAGE_AI_AGENTS,
     ISLAND_PAGE_PERFORMANCE,
     ISLAND_PAGE_DEVICES,
+    ISLAND_PAGE_NETWORK,
     ISLAND_PAGE_MESSAGES,
+    ISLAND_PAGE_PRIVACY,
 ];
 
 static STUDIO_SKIN_MODE: AtomicUsize = AtomicUsize::new(0);
@@ -74,11 +80,11 @@ fn select_style_mode_idx(state: &mut StudioState, idx: usize) {
 }
 
 fn active_v2_page_idx() -> usize {
-    STUDIO_V2_PAGE_IDX.load(Ordering::Relaxed).min(V2_MODULE_PAGES.len() - 1)
+    STUDIO_V2_PAGE_IDX.load(Ordering::Relaxed).min(V3_MODULE_PAGES.len() - 1)
 }
 
 fn select_v2_page_idx(state: &mut StudioState, idx: usize) {
-    STUDIO_V2_PAGE_IDX.store(idx.min(V2_MODULE_PAGES.len() - 1), Ordering::Relaxed);
+    STUDIO_V2_PAGE_IDX.store(idx.min(V3_MODULE_PAGES.len() - 1), Ordering::Relaxed);
     state.island_phase_idx = 1;
     state.backdrop_invalidation_epoch = state.backdrop_invalidation_epoch.wrapping_add(1);
 }
@@ -132,11 +138,31 @@ fn sample_media(locale: UiLocale, thumb: Pixels) -> IslandMediaActivity {
         artist: "M83".into(),
         album: album.into(),
         lyric_line: lyric.into(),
+        lyric_prev_line: if locale.is_chinese() {
+            "夜色沿着海岸线缓缓铺开".into()
+        } else {
+            "Looking at the city lights from afar".into()
+        },
+        lyric_next_line: if locale.is_chinese() {
+            "霓虹与潮声在玻璃上流转".into()
+        } else {
+            "The city is my church, it wraps me in the sparkling twilight".into()
+        },
+        lyric_loading: false,
+        lyric_error: None,
+        lyric_has_synced: true,
         progress_01: 0.44,
         elapsed_secs: 106,
         duration_secs: 243,
         thumbnail: Some(thumb),
         audio_levels: [0.48, 0.88, 0.64, 0.76],
+        volume_01: 0.72,
+        muted: false,
+        source_label: if locale.is_chinese() {
+            "网易云音乐".into()
+        } else {
+            "Spotify".into()
+        },
     }
 }
 
@@ -199,7 +225,7 @@ fn build_island_state(spec: &IslandSampleSpec, art: Pixels) -> NanoIslandState {
     v2.show_resident_weather = true;
     island.v2 = v2;
     populate_demo_island_hub(&mut island, spec.locale);
-    let page_id = V2_MODULE_PAGES[spec.v2_page_idx.min(V2_MODULE_PAGES.len() - 1)];
+    let page_id = V3_MODULE_PAGES[spec.v2_page_idx.min(V3_MODULE_PAGES.len() - 1)];
     island.active_tab_widget_id = Some(page_id.to_owned());
 
     island.locale = spec.locale;
@@ -302,15 +328,21 @@ fn build_control_bar(
         theme.tr("Warm Cream", "奶油暖白"),
         theme.tr("Cloud", "悬浮云"),
     ];
-    let v2_page_labels = [
+    let v3_page_labels = [
         theme.tr("Media", "媒体"),
-        theme.tr("Daily", "日程"),
+        theme.tr("Cal", "日程"),
+        theme.tr("Todo", "待办"),
+        theme.tr("Health", "健康"),
         theme.tr("Shelf", "置物"),
+        theme.tr("Clip", "剪贴"),
         theme.tr("Mail", "邮箱"),
-        theme.tr("AI", "AI 额度"),
+        theme.tr("Quota", "AI 额"),
+        theme.tr("Agent", "Agent"),
         theme.tr("Perf", "性能"),
-        theme.tr("BT/Net", "蓝牙网络"),
-        theme.tr("IM", "消息隐私"),
+        theme.tr("BT", "设备"),
+        theme.tr("Net", "网络"),
+        theme.tr("IM", "消息"),
+        theme.tr("Priv", "隐私"),
     ];
     let smooth_k = smooth_k_for_gap_dip(state.island_bridge_gap_dip, effective_rm);
     let bridge_status = if state.island_bridge_gap_dip <= ISLAND_BRIDGE_ACTIVATE_GAP_DIP {
@@ -334,8 +366,8 @@ fn build_control_bar(
                 .on_select(select_style_mode_idx).build(theme)));
 
     let v2_pages_row = row().key("island-controls-v2-pages-row").w_full().gaps(12.0, 8.0).flex_wrap().center_y()
-        .child(text(theme.tr("v2 Module Page", "v2 模块页面")).font(MacTypography::single_line(MacTextRole::Subheadline, true)).color(palette.label_secondary))
-        .child(MacSegmentedControl::new(&v2_page_labels, Some(v2_page_idx.min(V2_MODULE_PAGES.len() - 1)))
+        .child(text(theme.tr("v3 Island Page", "v3 独立岛页面")).font(MacTypography::single_line(MacTextRole::Subheadline, true)).color(palette.label_secondary))
+        .child(MacSegmentedControl::new(&v3_page_labels, Some(v2_page_idx.min(V3_MODULE_PAGES.len() - 1)))
             .key("island-v2-page-seg").size(ControlSize::Small)
             .on_select(select_v2_page_idx).build(theme));
 

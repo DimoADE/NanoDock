@@ -6,8 +6,11 @@
 //! literals (all colors come from [`IslandPalette`]).
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, El, Icon, Shadow, Spring, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Drag, El, Icon, Phase, Shadow, Spring, TextStyle, Tx, col, el, icon, row, text};
 use shell_island_core::{IslandAction, IslandAlertBanner, IslandAlertKind};
+
+/// Horizontal drag distance (DIP, left or right) required to swipe-dismiss a floating alert banner.
+pub const ISLAND_ALERT_SWIPE_DISMISS_DIP: f32 = 56.0;
 
 use crate::colors::IslandPalette;
 use crate::i18n::UiLocale;
@@ -48,16 +51,28 @@ fn strip_copy_otp_prefix(raw: &str) -> &str {
     trimmed.strip_prefix("copy_otp:").map_or(trimmed, str::trim)
 }
 
-/// Renders the active transient alert banner or CapsLock / IME input HUD pill.
+/// Renders the active transient alert banner or CapsLock / IME input HUD pill using the default
+/// standard banner width (`276 DIP`).
 pub fn render_alert_banner(
     s: &NanoIslandState,
     alert: &IslandAlertBanner,
     palette: &IslandPalette,
 ) -> El {
+    render_alert_banner_sized(s, alert, palette, 276.0)
+}
+
+/// Renders the active transient alert banner or CapsLock / IME input HUD pill for a known
+/// container width (`banner_w_dip`) so floating top-right hover controls stay anchored cleanly.
+pub fn render_alert_banner_sized(
+    s: &NanoIslandState,
+    alert: &IslandAlertBanner,
+    palette: &IslandPalette,
+    banner_w_dip: f32,
+) -> El {
     match alert.kind {
         IslandAlertKind::OtpVerification => render_otp_banner(s, alert, palette),
         IslandAlertKind::InputHud => render_input_hud_pill(s, alert, palette),
-        _ => render_standard_alert(s, alert, palette),
+        _ => render_standard_alert(s, alert, palette, banner_w_dip),
     }
 }
 
@@ -78,6 +93,75 @@ fn banner_shell(
         .fill(palette.surface_bg)
         .border(1.0, border_color)
         .box_shadow(Shadow::core_animation(0.0, 6.0, 18.0, Color::BLACK.alpha(if dark { 0.34 } else { 0.16 })))
+}
+
+fn hover_corner_dismiss_button(
+    alert_id: String,
+    visible: bool,
+    banner_w_dip: f32,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
+    let x = (banner_w_dip - 22.0).max(4.0);
+    el().key("island-alert-dismiss")
+        .role("button")
+        .label(copy_label(locale, 0))
+        .absolute(x, 4.0)
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .fill(palette.pill_button_bg)
+        .hover(palette.pill_button_hover)
+        .border(0.75, palette.surface_border)
+        .center()
+        .hit()
+        .group_opacity(if visible { 1.0 } else { 0.0 }, 1.0)
+        .motion(Spring::NONE)
+        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+            state.dispatch_hub_action(IslandAction::DismissAlert(alert_id.clone()));
+            tx.wake_after(std::time::Duration::ZERO);
+        })
+        .child(icon(&MacIcon::XMARK, 9.5).color(palette.text_secondary))
+}
+
+fn attach_floating_alert_gestures(shell: El, s: &NanoIslandState, alert_id: String) -> El {
+    let offset_x = if s.alert_drag_offset_x.is_finite() {
+        s.alert_drag_offset_x.clamp(-180.0, 180.0)
+    } else {
+        0.0
+    };
+    let swipe_alpha = (1.0 - (offset_x.abs() / 130.0)).clamp(0.25, 1.0);
+    shell
+        .offset(offset_x, 0.0)
+        .opacity(swipe_alpha)
+        .hit()
+        .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
+            if state.alert_hovered != inside {
+                state.alert_hovered = inside;
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        })
+        .on_drag(move |state: &mut NanoIslandState, d: &mut Drag, tx: &mut Tx| {
+            match d.phase {
+                Phase::Down => {
+                    state.alert_drag_offset_x = 0.0;
+                }
+                Phase::Move => {
+                    state.alert_drag_offset_x =
+                        (state.alert_drag_offset_x + d.dx).clamp(-180.0, 180.0);
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+                Phase::Up => {
+                    if !d.cancelled()
+                        && state.alert_drag_offset_x.abs() >= ISLAND_ALERT_SWIPE_DISMISS_DIP
+                    {
+                        state.dispatch_hub_action(IslandAction::DismissAlert(alert_id.clone()));
+                    } else {
+                        state.alert_drag_offset_x = 0.0;
+                    }
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+            }
+        })
 }
 
 fn dismiss_button(alert_id: String, locale: UiLocale, palette: &IslandPalette) -> El {
@@ -280,6 +364,7 @@ fn render_standard_alert(
     s: &NanoIslandState,
     alert: &IslandAlertBanner,
     palette: &IslandPalette,
+    banner_w_dip: f32,
 ) -> El {
     let vis = alert_visual(s, alert.kind, palette);
     let pulse_a = if vis.pulse_lamp && !s.reduce_motion {
@@ -308,7 +393,7 @@ fn render_standard_alert(
     } else {
         palette.surface_border
     };
-    let embedded = s.phase == IslandPhase::Expanded;
+    let embedded = s.phase == IslandPhase::Expanded && alert.kind != IslandAlertKind::AiAgentDone;
     let mut shell = banner_shell("island-banner-alert", embedded, border, 16.0, effective_surface_dark(s), palette)
         .child(
             el().key("island-alert-icon-badge").size(22.0, 22.0).center()
@@ -316,18 +401,37 @@ fn render_standard_alert(
         )
         .child(text_col);
 
-    let action_label = alert
-        .action_label
-        .as_deref()
-        .map(strip_copy_otp_prefix)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
-        .or_else(|| (alert.kind == IslandAlertKind::AiAgentDone).then(|| copy_label(s.locale, 4).to_owned()));
-    if let Some(label) = action_label {
-        let payload = alert.action_payload.clone().unwrap_or_default();
-        shell = shell.child(trigger_action_button("island-alert-action-btn", label, vis.action_glyph, vis.accent, alert.id.clone(), payload, palette));
+    if alert.kind != IslandAlertKind::AiAgentDone {
+        let action_label = alert
+            .action_label
+            .as_deref()
+            .map(strip_copy_otp_prefix)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        if let Some(label) = action_label {
+            let payload = alert.action_payload.clone().unwrap_or_default();
+            shell = shell.child(trigger_action_button("island-alert-action-btn", label, vis.action_glyph, vis.accent, alert.id.clone(), payload, palette));
+        }
     }
-    shell.child(dismiss_button(alert.id.clone(), s.locale, palette))
+
+    if embedded {
+        shell.child(dismiss_button(alert.id.clone(), s.locale, palette))
+    } else {
+        let host = el()
+            .key("island-alert-floating-host")
+            .w_full()
+            .hover_group()
+            .motion(Spring::NONE)
+            .child(shell)
+            .child(hover_corner_dismiss_button(
+                alert.id.clone(),
+                s.alert_hovered,
+                banner_w_dip,
+                s.locale,
+                palette,
+            ));
+        attach_floating_alert_gestures(host, s, alert.id.clone())
+    }
 }
 
 const fn copy_label(locale: UiLocale, idx: u8) -> &'static str {

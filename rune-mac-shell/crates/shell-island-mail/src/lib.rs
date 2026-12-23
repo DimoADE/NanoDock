@@ -7,14 +7,15 @@
 //!   filtering and 30/60/300s auto-hide privacy management.
 //! - [`parser`]: RFC 2047 header decoding, MIME multipart parsing, remote-image-stripping HTML
 //!   sanitization, and formal `.ics` `VEVENT` meeting invite extraction.
-//! - [`imap_client`]: Pure Rust IMAPS (`TcpStream` + `native-tls`) lightweight client with HTTP
-//!   CONNECT tunneling, `INBOX`-only fetching, `MOVE` trash/restore, `IDLE` + `DONE`, and
-//!   Outlook/M365 OAuth rejection.
+//! - [`imap_client`]: Pure Rust IMAPS (`TcpStream` + `native-tls`) lightweight client with Windows
+//!   system proxy HTTP CONNECT tunneling, `INBOX`-only segmented fetching, `MOVE` trash/restore,
+//!   `IDLE` + `DONE`, RFC 2971 `ID` handshake, and Outlook/M365 OAuth rejection.
 //! - [`service`]: [`MailService`] implementing [`shell_island_core::IslandServiceProvider`].
 
 mod accounts_store;
 mod html_sanitize;
 mod ics;
+mod imap_mime;
 mod imap_transport;
 mod sync;
 
@@ -26,10 +27,14 @@ pub mod vault;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v3;
 
 pub use imap_client::{
-    DEFAULT_FETCH_LIMIT, DEFAULT_IMAP_TIMEOUT, IdleEvent, ImapClient, ImapError, ImapSession,
-    InboxStatus, ProxyConfig, RawImapMessage, default_trash_mailbox, detect_unsupported_outlook,
+    DEFAULT_FETCH_LIMIT, DEFAULT_IMAP_TIMEOUT, IdleEvent, ImapClient, ImapEnvelopeMeta, ImapError,
+    ImapSession, InboxStatus, MAX_SINGLE_MESSAGE_BODY_BYTES, OUTLOOK_OAUTH_UNSUPPORTED_MSG,
+    ProxyConfig, RawImapMessage, WINDOWS_INTERNET_SETTINGS_KEY, default_trash_mailbox,
+    detect_unsupported_outlook, detect_unsupported_outlook_account, needs_pre_login_id,
     resolve_host_port,
 };
 pub use otp::{OtpAutoHidePolicy, OtpPrivacyManager, display_otp_code, extract_otp};

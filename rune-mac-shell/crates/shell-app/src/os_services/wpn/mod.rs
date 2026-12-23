@@ -24,6 +24,7 @@
 pub mod activate;
 pub mod balloon;
 pub mod datasink;
+pub mod event_wake;
 pub mod service;
 pub mod state;
 pub mod suppress;
@@ -47,6 +48,8 @@ pub use balloon::{
 };
 #[allow(unused_imports)]
 pub use datasink::DataSinkGuard;
+#[allow(unused_imports)]
+pub use event_wake::WpnEventWakeGuard;
 #[allow(unused_imports)]
 pub use service::{
     WpnEvent, WpnNotification, WpnServiceConfig, WpnServiceHandle, WpnSourceMode,
@@ -72,6 +75,7 @@ pub use wnf::{
 #[allow(unused_imports)]
 pub use wpndb::{
     QueryPathUsed, ToastRow, default_notifications_dir, default_wpndatabase_path,
-    install_badges_db_hooks, max_toast_id, query_action_center_toast_details,
-    query_action_center_toasts, toast_by_id, toasts_since, toasts_since_with_retry,
+    install_badges_db_hooks, lookup_toast_handler_primary_id, max_toast_id,
+    query_action_center_toast_details, query_action_center_toasts, toast_by_id, toasts_since,
+    toasts_since_with_retry,
 };

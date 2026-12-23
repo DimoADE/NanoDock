@@ -6,6 +6,7 @@
 pub mod antigravity_cli;
 pub mod api_billing;
 pub mod local_clients;
+pub(crate) mod local_probe;
 pub mod relay;
 
 pub use antigravity_cli::{

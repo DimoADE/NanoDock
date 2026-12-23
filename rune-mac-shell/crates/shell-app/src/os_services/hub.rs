@@ -20,6 +20,7 @@ use super::bluetooth::{BluetoothDevicesSnapshot, BluetoothNearbyScanner, Bluetoo
 use super::ethernet::{EthernetToggleResult, EthernetWatcher};
 use super::system_status::{MediaWatcher, NetworkWatcher, PowerWatcher, RadioWatcher};
 use super::wifi::{WifiAcmEvent, WifiAcmWatcher, WifiSecurity};
+use super::wpn::{self, WpnEventWakeGuard};
 
 /// Central coordinator owning all event-driven OS service watchers (Audio + Output Devices,
 /// Power, Network + Physical Ethernet + Wi-Fi ACM, Bluetooth/Wi-Fi Radios, GSMTC Media) plus
@@ -33,6 +34,7 @@ pub struct OsServicesHub {
     _ethernet: EthernetWatcher,
     _wifi_acm: WifiAcmWatcher,
     _radio: RadioWatcher,
+    _wpn_event_wake: Option<WpnEventWakeGuard>,
     media: Mutex<Option<MediaWatcher>>,
     bt_nearby_scanner: Mutex<Option<BluetoothNearbyScanner>>,
 }
@@ -218,12 +220,27 @@ impl OsServicesHub {
         (on_event)(OsServiceEvent::NightLightChanged(initial_night_light));
         (on_event)(OsServiceEvent::EnergySaverChanged(initial_energy_saver));
 
+        wpn::install_badges_db_hooks();
         let audio_watcher = start_audio_watcher(&snapshot, &on_event);
         let power_watcher = start_power_watcher(&snapshot, &on_event);
         let network_watcher = start_network_watcher(&snapshot, &on_event);
         let ethernet_watcher = start_ethernet_watcher(&snapshot, &on_event);
         let wifi_acm_watcher = start_wifi_acm_watcher(&snapshot, &on_event);
         let radio_watcher = start_radio_watcher(&snapshot, &on_event);
+        let wpn_event_wake = {
+            let snap_wpn = Arc::clone(&snapshot);
+            let emit_wpn = Arc::clone(&on_event);
+            WpnEventWakeGuard::try_start(move || {
+                let snap_cb = Arc::clone(&snap_wpn);
+                let emit_cb = Arc::clone(&emit_wpn);
+                let _ = notifications::refresh_system_notifications_async(move |notifs| {
+                    if let Ok(mut guard) = snap_cb.write() {
+                        guard.notifications = notifs.clone();
+                    }
+                    (emit_cb)(OsServiceEvent::NotificationsChanged(notifs));
+                });
+            })
+        };
         let media_watcher = collect_media.then(|| start_media_watcher(&snapshot, &on_event));
 
         Self {
@@ -235,6 +252,7 @@ impl OsServicesHub {
             _ethernet: ethernet_watcher,
             _wifi_acm: wifi_acm_watcher,
             _radio: radio_watcher,
+            _wpn_event_wake: wpn_event_wake,
             media: Mutex::new(media_watcher),
             bt_nearby_scanner: Mutex::new(None),
         }
@@ -762,6 +780,13 @@ impl OsServicesHub {
     pub fn media_skip_previous(&self) {
         if let Some(watcher) = self.media.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             watcher.skip_previous();
+        }
+    }
+
+    /// Asynchronously seeks the active GSMTC session to `position_ms` (with 300ms recalibration).
+    pub fn seek_media_position_ms(&self, position_ms: u64) {
+        if let Some(watcher) = self.media.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            watcher.seek_position_ms(position_ms);
         }
     }
 

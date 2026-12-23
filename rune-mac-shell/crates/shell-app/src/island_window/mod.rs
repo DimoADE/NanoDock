@@ -12,6 +12,9 @@ pub(crate) mod ecosystem_bridge;
 pub(crate) mod host;
 pub(crate) mod live_activity;
 pub(crate) mod module_hub;
+pub(crate) mod module_hub_accounts;
+pub(crate) mod module_hub_dispatch;
+pub(crate) mod module_hub_media;
 pub(crate) mod placement;
 pub(crate) mod scenes;
 

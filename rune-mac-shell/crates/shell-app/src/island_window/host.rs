@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rune::{AnyWindowSpec, App, AppHandle, AppSpec, WindowSpec};
-use shell_island_core::LiveActivityEntry;
+use shell_island_core::{
+    AiAccountSummary, AiProviderKind, CalendarAccountSummary, CalendarProviderKind,
+    LiveActivityEntry, MailAccountConfig, MailAccountSummary,
+};
 use shell_ui::UiLocale;
 use shell_ui::island::{
     IslandCallbacks, IslandMediaActivity, IslandSystemHudActivity, NanoIslandState,
@@ -529,6 +532,31 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         self.schedule_media_update(Some(media));
     }
 
+    fn push_media_snapshot(&self, media: crate::os_services::MediaPlaybackSnapshot) {
+        let (vol_01, muted) = self
+            .runtime
+            .upgrade()
+            .map(|rt| {
+                let st = rt
+                    .last_system_status
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    f32::from(st.volume_percent.unwrap_or(70).min(100)) / 100.0,
+                    st.is_muted,
+                )
+            })
+            .unwrap_or((0.7, false));
+        let act = self.module_hub.update_media_snapshot(media, vol_01, muted);
+        self.schedule_media_update(act);
+    }
+
+    fn push_media_volume(&self, volume_01: f32, muted: bool) {
+        if let Some(act) = self.module_hub.update_media_volume(volume_01, muted) {
+            self.schedule_media_update(Some(act));
+        }
+    }
+
     fn clear_media(&self) {
         self.schedule_media_update(None);
     }
@@ -771,6 +799,88 @@ impl IslandRuntimeHooks for LiveIslandHooks {
 
     fn sync_wireless_devices(&self, devices: Vec<shell_island_sense::RawWirelessDevice>) {
         self.module_hub.sync_external_wireless_devices(devices);
+    }
+
+    fn mail_account_summaries(&self) -> Vec<MailAccountSummary> {
+        self.module_hub.mail_account_summaries()
+    }
+
+    fn upsert_mail_account(
+        &self,
+        config: MailAccountConfig,
+        password: String,
+    ) -> Result<(), String> {
+        self.module_hub.upsert_mail_account(config, password)
+    }
+
+    fn delete_mail_account(&self, account_id: &str) {
+        self.module_hub.delete_mail_account(account_id);
+    }
+
+    fn sync_mail_now(&self) {
+        self.module_hub.sync_mail_now();
+    }
+
+    fn calendar_account_summaries(&self) -> Vec<CalendarAccountSummary> {
+        self.module_hub.calendar_account_summaries()
+    }
+
+    fn upsert_calendar_account(
+        &self,
+        account_id: String,
+        label: String,
+        provider: CalendarProviderKind,
+        endpoint_url: String,
+        username: String,
+        password: String,
+    ) -> Result<(), String> {
+        self.module_hub.upsert_calendar_account(
+            account_id,
+            label,
+            provider,
+            endpoint_url,
+            username,
+            password,
+        )
+    }
+
+    fn delete_calendar_account(&self, account_id: &str) {
+        self.module_hub.delete_calendar_account(account_id);
+    }
+
+    fn sync_calendar_now(&self) {
+        self.module_hub.sync_calendar_now();
+    }
+
+    fn ai_account_summaries(&self) -> Vec<AiAccountSummary> {
+        self.module_hub.ai_account_summaries()
+    }
+
+    fn upsert_ai_account(
+        &self,
+        account_id: String,
+        label: String,
+        provider: AiProviderKind,
+        endpoint_url: String,
+        api_key: String,
+        pin_on_resident_bar: bool,
+    ) -> Result<(), String> {
+        self.module_hub.upsert_ai_account(
+            account_id,
+            label,
+            provider,
+            endpoint_url,
+            api_key,
+            pin_on_resident_bar,
+        )
+    }
+
+    fn delete_ai_account(&self, account_id: &str) {
+        self.module_hub.delete_ai_account(account_id);
+    }
+
+    fn sync_ai_now(&self) {
+        self.module_hub.sync_ai_now();
     }
 
     fn shutdown(&self) {

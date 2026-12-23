@@ -9,14 +9,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use shell_island_core::{
-    AiAction, AiAgentEntry, AiHubSnapshot, AiQuotaEntry, IslandAction,
+    AiAccountSummary, AiAction, AiAgentEntry, AiHubSnapshot, AiQuotaEntry, IslandAction,
     IslandAlertBanner, IslandModuleId, IslandServiceProvider, IslandServiceStatus,
 };
 
 pub use crate::account_store::{
     DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path, discover_local_ai_accounts,
 };
-use crate::account_store::{load_persisted_accounts_from_file, save_accounts_to_file};
+use crate::account_store::{
+    build_account_summary, build_secret_payload_from_input, load_persisted_accounts_from_file,
+    save_accounts_to_file,
+};
 use crate::adapter::{
     AdapterRegistry, AiAccountConfig, AiQuotaAdapter, QuotaQueryContext, now_unix_secs,
 };
@@ -363,17 +366,22 @@ impl AiHubService {
         }
     }
 
-    /// Registers a callback invoked after quota refreshes and when detected local agents or alerts change.
+    /// Registers a callback invoked after quota refreshes, account mutations, and agent changes.
     pub fn set_on_change<F>(&self, cb: F)
     where
         F: Fn() + Send + Sync + 'static,
     {
+        self.set_on_change_arc(Arc::new(cb));
+    }
+
+    /// Registers a pre-boxed shared `Arc` change callback.
+    pub fn set_on_change_arc(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         let mut slot = self
             .inner
             .on_change
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        *slot = Some(Arc::new(cb));
+        *slot = Some(cb);
     }
 
     /// Merges auto-discovered accounts into this service, skipping existing or explicitly dismissed IDs.
@@ -407,6 +415,57 @@ impl AiHubService {
         st.accounts.clone()
     }
 
+    /// Returns non-secret account summaries for the Component Library AI configuration panel.
+    pub fn account_summaries(&self) -> Vec<AiAccountSummary> {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.accounts
+            .iter()
+            .map(|acc| build_account_summary(acc, st.quotas.get(&acc.account_id)))
+            .collect()
+    }
+
+    /// Adds or updates an account and optionally persists its API key or session cookie/token.
+    pub fn upsert_account_with_secret(
+        &self,
+        mut config: AiAccountConfig,
+        secret: Option<&str>,
+    ) -> Result<(), String> {
+        let account_id = config.account_id.trim().to_owned();
+        if account_id.is_empty() {
+            return Err("账号 ID 不能为空".to_owned());
+        }
+        config.account_id = account_id.clone();
+        if config.label.trim().is_empty() {
+            config.label = config.provider.display_name().to_owned();
+        }
+        if let Some(raw_secret) = secret.map(str::trim).filter(|s| !s.is_empty()) {
+            let payload = build_secret_payload_from_input(raw_secret);
+            self.save_account_secret(&account_id, &payload)?;
+        }
+        self.upsert_account(config);
+        if self.inner.running.load(Ordering::Acquire) {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.pending_refresh_accounts.iter().any(|id| id == &account_id) {
+                st.pending_refresh_accounts.push(account_id);
+            }
+            self.inner.wake_cond.notify_all();
+        }
+        Ok(())
+    }
+
+    /// Deletes an account configuration, its cached quota entry, and any stored credential.
+    pub fn delete_account(&self, account_id: &str) -> Result<(), String> {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() {
+            return Err("账号 ID 不能为空".to_owned());
+        }
+        if !self.remove_account(trimmed) {
+            return Err(format!("未找到 AI 账号: {trimmed}"));
+        }
+        let _ = self.delete_account_secret(trimmed);
+        Ok(())
+    }
+
     /// Adds a new account or updates an existing account with the same `account_id`.
     pub fn upsert_account(&self, config: AiAccountConfig) {
         let to_save = {
@@ -435,6 +494,7 @@ impl AiHubService {
             self.inner
                 .persist_accounts_if_configured(&accounts, &dismissed);
         }
+        self.inner.notify_on_change();
     }
 
     /// Removes an account configuration and its cached quota entry.
@@ -459,6 +519,9 @@ impl AiHubService {
         if let Some((accounts, dismissed)) = to_save {
             self.inner
                 .persist_accounts_if_configured(&accounts, &dismissed);
+        }
+        if removed {
+            self.inner.notify_on_change();
         }
         removed
     }
