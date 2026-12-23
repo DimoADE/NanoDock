@@ -17,9 +17,9 @@ use shell_win32::{NanoIslandPreferences, copy_text_to_clipboard, open_path_safel
 use super::data_bridge::extract_cached_weather_text;
 use super::ecosystem_bridge::{
     calendar_event_to_ics, format_mail_reader_text, is_protected_dev_port_pid,
-    sample_sys_perf_snapshot,
 };
 use super::module_hub::{ActiveFlags, HubMutableState, IslandModuleHub};
+use super::perf_bridge::sample_sys_perf_snapshot;
 
 const PERF_MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_500);
 const MAX_DISMISSED_ALERT_IDS: usize = 32;
@@ -163,6 +163,7 @@ impl IslandModuleHub {
                 true
             }
             SenseAction::CancelLiveActivity(task_id) => {
+                self.bridge_server.on_live_activity_cancelled(task_id);
                 self.live_activities.cancel_activity(task_id)
             }
             _ => self.sense.handle_action(full),
@@ -250,6 +251,21 @@ impl IslandModuleHub {
     pub(super) fn dispatch_alert_payload(&self, payload: &str, full: &IslandAction) -> bool {
         if let Some(code) = payload.strip_prefix("copy_otp:") {
             let _ = copy_text_to_clipboard(code.trim());
+            return true;
+        }
+        if let Some(page_id) = payload.strip_prefix("open_page:") {
+            let page = page_id.trim().to_owned();
+            if let Some(handle) = self
+                .island_handle
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                handle.update(move |st, tx| {
+                    st.open_page_and_expand(&page);
+                    tx.wake_after(Duration::ZERO);
+                });
+            }
             return true;
         }
         if payload.starts_with("open_mail:") {
@@ -347,11 +363,17 @@ impl IslandModuleHub {
                 .perf_sampler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let mut disk_hist_guard = self
+                .perf_disk_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let sampler = sampler_guard.get_or_insert_with(SysmonSampler::new);
             sample_sys_perf_snapshot(
                 sampler,
+                &mut disk_hist_guard,
                 subtab,
                 include_details,
+                !self.is_headless,
                 rt.as_deref(),
                 &net_probe,
             )

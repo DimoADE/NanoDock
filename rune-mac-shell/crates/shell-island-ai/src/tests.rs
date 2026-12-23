@@ -1415,3 +1415,43 @@ fn agent_probe_detects_hosted_node_pwsh_wt_sessions_and_cursor_windsurf() {
     assert_eq!(windsurf.status, AiAgentStatus::Idle);
     assert_eq!(windsurf.workspace_name, "WebPortal");
 }
+
+struct MissingLocalStubAdapter(AiProviderKind);
+
+impl AiQuotaAdapter for MissingLocalStubAdapter {
+    fn provider(&self) -> AiProviderKind {
+        self.0
+    }
+
+    fn fetch_quota(&self, ctx: &QuotaQueryContext<'_>) -> AiQuotaEntry {
+        crate::adapter::build_error_entry(
+            ctx,
+            "未检测到本地缓存",
+            "未找到本机 Claude Desktop / Claude Code 只读用量缓存，请先登录客户端",
+        )
+    }
+}
+
+#[test]
+fn snapshot_hides_pure_auto_discovered_account_when_local_agent_is_missing() {
+    let mut registry = AdapterRegistry::with_builtin_adapters();
+    registry.register(Arc::new(MissingLocalStubAdapter(AiProviderKind::Claude)));
+    let accounts = vec![AiAccountConfig::with_id(
+        "auto:claude:local",
+        AiProviderKind::Claude,
+        "Claude 本地",
+    )];
+    let svc = AiHubService::with_components(
+        accounts,
+        registry,
+        Arc::new(MemoryCredentialStore::new()),
+        AiAgentWatcher::with_hint_dirs(Vec::new()),
+    );
+    let _ = svc.refresh_all_sync();
+    let snap = svc.snapshot();
+    assert!(
+        snap.quotas.is_empty(),
+        "pure auto-discovered account reporting missing local cache must be omitted from snapshot: {:?}",
+        snap.quotas
+    );
+}

@@ -1051,3 +1051,179 @@ fn mmui_hw_render_child_and_dcomp_predicates_match_wechat4_and_reject_normal_win
     assert!(!is_dcomp_layered_unreliable_window("Qt51514QWindowIcon", false));
     assert!(is_dcomp_layered_unreliable_window("Qt51514QWindowIcon", true));
 }
+
+fn make_child_probe(
+    hwnd: isize,
+    class_name: &str,
+    visible: bool,
+    ex_style: u32,
+) -> super::layered_cloak::ChildWindowProbe {
+    super::layered_cloak::ChildWindowProbe {
+        hwnd,
+        class_name: class_name.to_string(),
+        visible,
+        ex_style,
+    }
+}
+
+fn probe_dcomp_tree(
+    root: isize,
+    tree: &HashMap<isize, Vec<super::layered_cloak::ChildWindowProbe>>,
+) -> bool {
+    use super::layered_cloak::{
+        DCOMP_DESCENDANT_MAX_DEPTH, DCOMP_DESCENDANT_MAX_VISITED,
+        probe_unreliable_dcomp_descendants_bfs,
+    };
+    probe_unreliable_dcomp_descendants_bfs(
+        root,
+        DCOMP_DESCENDANT_MAX_DEPTH,
+        DCOMP_DESCENDANT_MAX_VISITED,
+        |parent, visit| {
+            if let Some(children) = tree.get(&parent) {
+                for child in children {
+                    if !visit(child.clone()) {
+                        break;
+                    }
+                }
+            }
+        },
+    )
+}
+
+#[test]
+fn dcomp_descendant_bfs_detects_wails_webview2_grandchild_and_great_grandchild() {
+    use super::layered_cloak::is_dcomp_layered_unreliable_child_class;
+
+    assert!(is_dcomp_layered_unreliable_child_class("Intermediate D3D Window"));
+    assert!(is_dcomp_layered_unreliable_child_class("D3DProxyWindow"));
+    assert!(is_dcomp_layered_unreliable_child_class("Chrome_RenderWidgetHostHWND"));
+    assert!(is_dcomp_layered_unreliable_child_class("Chrome_WidgetWin_1"));
+    assert!(!is_dcomp_layered_unreliable_child_class("Chrome_WidgetWin_0"));
+
+    // 1. Magpie (Wails/WebView2): WailsWebviewWindow -> Chrome_WidgetWin_0 -> Chrome_WidgetWin_1
+    //    -> (Chrome_RenderWidgetHostHWND, Intermediate D3D Window).
+    let wails_tree = HashMap::from([
+        (0x100, vec![make_child_probe(0x101, "Chrome_WidgetWin_0", true, 0)]),
+        (0x101, vec![make_child_probe(0x102, "Chrome_WidgetWin_1", true, 0)]),
+        (
+            0x102,
+            vec![
+                make_child_probe(0x103, "Chrome_RenderWidgetHostHWND", true, 0),
+                make_child_probe(0x104, "Intermediate D3D Window", true, 0),
+            ],
+        ),
+    ]);
+    assert!(probe_dcomp_tree(0x100, &wails_tree));
+
+    // 2. Depth 3 great-grandchild `Intermediate D3D Window` beneath neutral containers.
+    let depth3_tree = HashMap::from([
+        (0x200, vec![make_child_probe(0x201, "Chrome_WidgetWin_0", true, 0)]),
+        (0x201, vec![make_child_probe(0x202, "HostContainerPane", true, 0)]),
+        (0x202, vec![make_child_probe(0x203, "Intermediate D3D Window", false, 0)]),
+    ]);
+    assert!(probe_dcomp_tree(0x200, &depth3_tree));
+
+    // 3. Depth 4 boundary (`DCOMP_DESCENDANT_MAX_DEPTH == 4`) still matches `D3DProxyWindow`,
+    //    and visible layered / no-redirection grandchildren also match.
+    let depth4_tree = HashMap::from([
+        (0x300, vec![make_child_probe(0x301, "L1", true, 0)]),
+        (0x301, vec![make_child_probe(0x302, "L2", true, 0)]),
+        (0x302, vec![make_child_probe(0x303, "L3", true, 0)]),
+        (0x303, vec![make_child_probe(0x304, "D3DProxyWindow", false, 0)]),
+    ]);
+    assert!(probe_dcomp_tree(0x300, &depth4_tree));
+
+    let layered_grandchild = HashMap::from([
+        (0x350, vec![make_child_probe(0x351, "Chrome_WidgetWin_0", true, 0)]),
+        (
+            0x351,
+            vec![make_child_probe(
+                0x352,
+                "CustomDCompHost",
+                true,
+                WS_EX_NOREDIRECTIONBITMAP_BIT as u32,
+            )],
+        ),
+    ]);
+    assert!(probe_dcomp_tree(0x350, &layered_grandchild));
+
+    // 4. Plain `Chrome_WidgetWin_0` container without DComp/layered descendants is NOT misclassified.
+    let plain_tree = HashMap::from([
+        (0x400, vec![make_child_probe(0x401, "Chrome_WidgetWin_0", true, 0)]),
+        (
+            0x401,
+            vec![
+                make_child_probe(0x402, "Edit", true, 0),
+                make_child_probe(0x403, "Static", false, WS_EX_LAYERED_BIT as u32),
+            ],
+        ),
+    ]);
+    assert!(!probe_dcomp_tree(0x400, &plain_tree));
+}
+
+#[test]
+fn dcomp_descendant_bfs_enforces_depth_limit_visit_budget_and_cycle_safety() {
+    use super::layered_cloak::{
+        DCOMP_DESCENDANT_MAX_DEPTH, DCOMP_DESCENDANT_MAX_VISITED,
+        probe_unreliable_dcomp_descendants_bfs,
+    };
+
+    // 1. Depth 5 exceeds `DCOMP_DESCENDANT_MAX_DEPTH` (4) and must not be scanned.
+    let mut depth5_tree = HashMap::new();
+    for depth in 0..DCOMP_DESCENDANT_MAX_DEPTH {
+        let name = format!("Layer{depth}");
+        depth5_tree.insert(
+            0x500 + depth as isize,
+            vec![make_child_probe(0x500 + depth as isize + 1, &name, true, 0)],
+        );
+    }
+    depth5_tree.insert(
+        0x500 + DCOMP_DESCENDANT_MAX_DEPTH as isize,
+        vec![make_child_probe(0x599, "Intermediate D3D Window", true, 0)],
+    );
+    assert!(!probe_dcomp_tree(0x500, &depth5_tree));
+
+    // 2. Visit budget stops cleanly at `DCOMP_DESCENDANT_MAX_VISITED` (96).
+    let mut wide_children: Vec<_> = (0..DCOMP_DESCENDANT_MAX_VISITED)
+        .map(|i| make_child_probe(0x6000 + i as isize, "Static", true, 0))
+        .collect();
+    wide_children.push(make_child_probe(0x6999, "Intermediate D3D Window", true, 0));
+    let mut inspected = 0usize;
+    let hit_over_budget = probe_unreliable_dcomp_descendants_bfs(
+        0x600,
+        DCOMP_DESCENDANT_MAX_DEPTH,
+        DCOMP_DESCENDANT_MAX_VISITED,
+        |parent, visit| {
+            if parent == 0x600 {
+                for child in &wide_children {
+                    inspected += 1;
+                    if !visit(child.clone()) {
+                        break;
+                    }
+                }
+            }
+        },
+    );
+    assert!(!hit_over_budget);
+    assert_eq!(inspected, DCOMP_DESCENDANT_MAX_VISITED);
+
+    // 3. Cycles (root -> A -> B -> A and self-loop B -> B) terminate cleanly without looping.
+    let cyclic_tree = HashMap::from([
+        (0x700, vec![make_child_probe(0x701, "PaneA", true, 0)]),
+        (0x701, vec![make_child_probe(0x702, "PaneB", true, 0)]),
+        (
+            0x702,
+            vec![
+                make_child_probe(0x700, "RootBackEdge", true, 0),
+                make_child_probe(0x701, "ParentBackEdge", true, 0),
+                make_child_probe(0x702, "SelfEdge", true, 0),
+            ],
+        ),
+    ]);
+    assert!(!probe_dcomp_tree(0x700, &cyclic_tree));
+
+    // 4. Zero / degenerate bounds return false immediately.
+    assert!(!probe_unreliable_dcomp_descendants_bfs(0, 4, 96, |_, _| {}));
+    assert!(!probe_unreliable_dcomp_descendants_bfs(0x700, 0, 96, |_, _| {}));
+    assert!(!probe_unreliable_dcomp_descendants_bfs(0x700, 4, 0, |_, _| {}));
+}

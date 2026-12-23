@@ -28,6 +28,7 @@ use super::predicates::{
     is_bottom_aero_snap_rect, is_screenshot_or_overlay_exe, is_true_fullscreen_window_on_monitor,
     is_wallpaper_engine_or_lively_exe,
 };
+use super::screenshot_overlay::is_screenshot_overlay_window;
 
 /// Four-state Win11 per-`HMONITOR` window ecology classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -196,6 +197,7 @@ fn classify_window_snapshot(
             || is_tool
             || is_noactivate_tool
             || is_screenshot_or_overlay_exe(w.exe_name)
+            || is_screenshot_overlay_window(w.class_name, w.exe_name, w.style, w.ex_style)
         {
             continue;
         }

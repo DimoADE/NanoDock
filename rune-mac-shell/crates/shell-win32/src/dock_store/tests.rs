@@ -1012,6 +1012,7 @@ fn nanoshot_preferences_backward_compat_defaults_and_normalize() {
     assert_eq!(def.history_limit, 20);
     assert_eq!(def.pin_default_opacity, 100);
     assert!(def.pin_keep_shadow);
+    assert!(def.record_show_selection_border);
     assert!(def.control_center_uses_nanoshot);
     assert_eq!(def.custom_send_command, "");
 
@@ -1050,6 +1051,7 @@ fn nanoshot_preferences_backward_compat_defaults_and_normalize() {
     assert_eq!(shot.ocr_language_tag, "zh-Hans-CN");
     assert_eq!(shot.history_limit, 20);
     assert_eq!(shot.pin_default_opacity, 50);
+    assert!(shot.record_show_selection_border);
     assert_eq!(shot.custom_send_command, "code {path}");
 
     // Verify stroke width snapping across 2 / 4 / 6 and upper clamps.

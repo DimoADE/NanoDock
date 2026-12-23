@@ -72,6 +72,7 @@ pub const fn agent_kind_label(kind: AiAgentKind) -> &'static str {
     match kind {
         AiAgentKind::ClaudeCode => "Claude Code",
         AiAgentKind::CodexCli => "Codex CLI",
+        AiAgentKind::OpenCode => "OpenCode",
         AiAgentKind::Cursor => "Cursor",
         AiAgentKind::Antigravity => "Antigravity",
         AiAgentKind::Windsurf => "Windsurf",

@@ -24,6 +24,30 @@ fn unit_ratio(value: f32) -> f32 {
     }
 }
 
+/// Returns `true` when `entry` represents a local AI Agent / subscription whose client or cache
+/// was not found on this machine and therefore should stay hidden from the AI Quota island.
+pub(crate) fn is_unfound_agent_quota(entry: &AiQuotaEntry) -> bool {
+    if entry.healthy || entry.primary_remaining_01.is_some() || !entry.quota_bars.is_empty() {
+        return false;
+    }
+    let primary = entry.primary_text.trim();
+    let hint = entry.error_hint.as_deref().unwrap_or("").trim();
+    let combined = format!("{primary} {hint}").to_ascii_lowercase();
+    if entry.account_id.starts_with("auto:") {
+        return true;
+    }
+    const UNFOUND_TERMS: &[&str] = &[
+        "未检测到本地缓存",
+        "未检测到",
+        "未找到本机",
+        "未找到",
+        "未登录 / 未配置",
+        "not found",
+        "missing local",
+    ];
+    UNFOUND_TERMS.iter().any(|term| combined.contains(term))
+}
+
 fn is_non_quota_noise(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -119,8 +143,13 @@ fn render_progress_bar(key: String, ratio_01: f32, height: f32, fill: Color, tra
     bar
 }
 
-fn render_top_toolbar(s: &NanoIslandState, palette: &IslandPalette, locale: UiLocale) -> El {
-    let count = s.hub.ai.quotas.len();
+fn render_top_toolbar(
+    s: &NanoIslandState,
+    visible_count: usize,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
+    let count = visible_count;
     let summary = if count == 0 {
         loc4(locale, "暂无订阅", "尚無訂閱", "暫無訂閱", "No subscriptions").to_owned()
     } else if locale == UiLocale::EnUs {
@@ -438,7 +467,13 @@ fn render_quota_row(
 /// Renders the dedicated NanoIsland v3 AI Quota Monitor page as a compact unified list.
 pub fn render_ai_quota_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let locale = s.locale;
-    let quotas = &s.hub.ai.quotas;
+    let quotas: Vec<&AiQuotaEntry> = s
+        .hub
+        .ai
+        .quotas
+        .iter()
+        .filter(|entry| !is_unfound_agent_quota(entry))
+        .collect();
 
     let body = if quotas.is_empty() {
         col()
@@ -494,6 +529,6 @@ pub fn render_ai_quota_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
         .grow(1.0)
         .min_h(0.0)
         .gap(5.0)
-        .child(render_top_toolbar(s, palette, locale))
+        .child(render_top_toolbar(s, quotas.len(), palette, locale))
         .child(body)
 }

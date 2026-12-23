@@ -13,6 +13,7 @@ mod overlay_host;
 mod overlay_sync;
 mod pin_interaction;
 mod pin_pool;
+mod record_border;
 mod record_host;
 mod record_hud;
 mod session_state;

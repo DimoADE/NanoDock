@@ -13,9 +13,14 @@ use super::model::{
 };
 use super::state::NanoIslandState;
 
-pub(super) const ISLAND_EXPAND_RESPONSE_S: f32 = 0.24;
-pub(super) const ISLAND_EXPAND_DAMPING: f32 = 0.90;
-pub(super) const ISLAND_COLLAPSE_RESPONSE_S: f32 = 0.18;
+pub(super) const ISLAND_EXPAND_RESPONSE_S: f32 = 0.34;
+pub(super) const ISLAND_EXPAND_DAMPING: f32 = 0.78;
+pub(super) const ISLAND_COLLAPSE_RESPONSE_S: f32 = 0.24;
+pub(super) const ISLAND_COLLAPSE_DAMPING: f32 = 0.92;
+pub(super) const ISLAND_REVEAL_RESPONSE_S: f32 = 0.30;
+pub(super) const ISLAND_REVEAL_DAMPING: f32 = 0.78;
+pub(super) const ISLAND_HIDE_RESPONSE_S: f32 = 0.24;
+pub(super) const ISLAND_HIDE_DAMPING: f32 = 0.94;
 pub(super) const ISLAND_BRIDGE_RESPONSE_S: f32 = 0.16;
 pub(super) const ISLAND_REDUCE_MOTION_FADE_RESPONSE_S: f32 = 0.024;
 pub(super) const ISLAND_DETACH_SPRING_RESPONSE_S: f32 = 0.34;
@@ -48,9 +53,21 @@ impl NanoIslandState {
                 .set_apple_params(ISLAND_EXPAND_RESPONSE_S, ISLAND_EXPAND_DAMPING);
         } else {
             self.expand_progress
-                .set_apple_params(ISLAND_COLLAPSE_RESPONSE_S, 1.0);
+                .set_apple_params(ISLAND_COLLAPSE_RESPONSE_S, ISLAND_COLLAPSE_DAMPING);
         }
         self.expand_progress
+            .set_target_with_motion(target, self.reduce_motion);
+    }
+
+    pub(super) fn apply_edge_reveal_target(&mut self, target: f32) {
+        if target > 0.5 {
+            self.edge_reveal
+                .set_apple_params(ISLAND_REVEAL_RESPONSE_S, ISLAND_REVEAL_DAMPING);
+        } else {
+            self.edge_reveal
+                .set_apple_params(ISLAND_HIDE_RESPONSE_S, ISLAND_HIDE_DAMPING);
+        }
+        self.edge_reveal
             .set_target_with_motion(target, self.reduce_motion);
     }
 
@@ -136,8 +153,7 @@ impl NanoIslandState {
                 {
                     self.return_to_hidden_after_wake = false;
                     structure_changed |= self.set_phase(IslandPhase::HiddenEdge);
-                    self.edge_reveal
-                        .set_target_with_motion(0.0, self.reduce_motion);
+                    self.apply_edge_reveal_target(0.0);
                 } else {
                     self.return_to_hidden_after_wake = false;
                     self.arm_auto_hide_if_enabled();
@@ -156,8 +172,7 @@ impl NanoIslandState {
                     && self.bridge_drag.is_none()
                 {
                     structure_changed |= self.set_phase(IslandPhase::HiddenEdge);
-                    self.edge_reveal
-                        .set_target_with_motion(0.0, self.reduce_motion);
+                    self.apply_edge_reveal_target(0.0);
                 }
             }
         }
@@ -351,7 +366,9 @@ impl NanoIslandState {
         let alert_pulsing = self.hub.active_alert.as_ref().is_some_and(|a| {
             matches!(
                 a.kind,
-                IslandAlertKind::PrivacyWarning | IslandAlertKind::AiAgentDone
+                IslandAlertKind::PrivacyWarning
+                    | IslandAlertKind::AiAgentApproval
+                    | IslandAlertKind::AiAgentDone
             )
         }) && self.phase != IslandPhase::HiddenEdge
             && !self.reduce_motion;
@@ -402,6 +419,160 @@ impl NanoIslandState {
     /// settled with no pending timers and no actively playing media waveform or pulsing alert.
     pub fn step(&mut self, dt: f32) -> IslandStepResult {
         self.step_with_dts(dt, dt)
+    }
+
+    /// Launches a smooth spring-choreographed Liquid Bridge detachment out of `main_rect_dip`
+    /// toward `target_xy_dip` (`detached_size_dip`), stretching and cleanly snapping the metaball
+    /// neck before invoking `callbacks.on_detach_module`.
+    pub fn start_animated_detach(
+        &mut self,
+        widget_id: String,
+        main_rect_dip: [f32; 4],
+        target_xy_dip: [f32; 2],
+        detached_size_dip: (f32, f32),
+    ) {
+        let start_x = main_rect_dip[0] + (main_rect_dip[2] - detached_size_dip.0) * 0.5;
+        let start_y = main_rect_dip[1] + (main_rect_dip[3] - detached_size_dip.1) * 0.5;
+        let start_rect = [start_x, start_y, detached_size_dip.0, detached_size_dip.1];
+        self.begin_detach_drag_anchored(widget_id, start_rect, Some(main_rect_dip));
+        self.expand_progress.snap(0.0);
+        if self.reduce_motion || !self.config.enable_liquid_bridge {
+            let final_rect = [
+                target_xy_dip[0],
+                target_xy_dip[1],
+                detached_size_dip.0,
+                detached_size_dip.1,
+            ];
+            let gap = rect_edge_gap_dip_f32(main_rect_dip, final_rect)
+                .max(ISLAND_BRIDGE_RELEASE_GAP_DIP + 1.0);
+            self.update_bridge_proximity(final_rect, gap);
+            let _ = self.finish_detach_drag();
+            return;
+        }
+        if let Some(drag) = &mut self.bridge_drag {
+            drag.detached_rect_dip = [
+                target_xy_dip[0],
+                target_xy_dip[1],
+                detached_size_dip.0,
+                detached_size_dip.1,
+            ];
+            drag.spring.set_target_with_motion(target_xy_dip, false);
+            drag.auto_anim = Some(IslandBridgeAutoAnim::Detaching { target_xy_dip });
+        }
+    }
+
+    /// Smoothly pulls an active bridged pill into the main capsule center before finalizing merge
+    /// via `callbacks.on_merge_module`.
+    pub fn start_animated_merge(&mut self) -> bool {
+        let main_rect =
+            self.current_capsule_rect_dip(self.canvas_size_dip.0, self.canvas_size_dip.1);
+        if self.reduce_motion || !self.config.enable_liquid_bridge {
+            return self.finish_detach_drag();
+        }
+        let Some(drag) = &mut self.bridge_drag else {
+            return false;
+        };
+        let target_xy = [
+            main_rect[0] + (main_rect[2] - drag.detached_rect_dip[2]) * 0.5,
+            main_rect[1] + (main_rect[3] - drag.detached_rect_dip[3]) * 0.5,
+        ];
+        drag.spring.set_target_with_motion(target_xy, false);
+        drag.auto_anim = Some(IslandBridgeAutoAnim::Merging {
+            target_xy_dip: target_xy,
+        });
+        self.set_phase(IslandPhase::BridgingMerge);
+        self.apply_bridge_opacity_target(1.0);
+        true
+    }
+
+    /// Updates the anchored `main_rect_dip` of an active bridge drag without resetting springs.
+    pub fn set_bridge_main_rect(&mut self, main_rect_dip: Option<[f32; 4]>) {
+        if let Some(drag) = &mut self.bridge_drag {
+            drag.main_rect_dip = main_rect_dip;
+        }
+    }
+
+    /// Updates detached capsule position & gap with strict `64 DIP` activate / `80 DIP` release
+    /// hysteresis for the GPU liquid merge bridge.
+    pub fn update_bridge_proximity(&mut self, detached_rect_dip: [f32; 4], gap_dip: f32) {
+        let safe_gap = if gap_dip.is_finite() {
+            gap_dip.max(0.0)
+        } else {
+            f32::INFINITY
+        };
+        let currently_bridging = self.phase == IslandPhase::BridgingMerge;
+        let next_bridging = if currently_bridging {
+            safe_gap <= ISLAND_BRIDGE_RELEASE_GAP_DIP
+        } else {
+            safe_gap <= ISLAND_BRIDGE_ACTIVATE_GAP_DIP
+        };
+        let bridge_t = if next_bridging {
+            ((ISLAND_BRIDGE_RELEASE_GAP_DIP - safe_gap) / ISLAND_BRIDGE_RELEASE_GAP_DIP)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let reduce_motion = self.reduce_motion;
+        if let Some(drag) = &mut self.bridge_drag {
+            drag.detached_rect_dip = detached_rect_dip;
+            drag.gap_dip = safe_gap;
+            drag.bridge_t = bridge_t;
+            drag.spring.set_target_with_motion(
+                [detached_rect_dip[0], detached_rect_dip[1]],
+                reduce_motion,
+            );
+        }
+        if next_bridging {
+            self.set_phase(IslandPhase::BridgingMerge);
+            self.apply_bridge_opacity_target(1.0);
+        } else {
+            self.set_phase(IslandPhase::DraggingDetach);
+            self.apply_bridge_opacity_target(0.0);
+        }
+    }
+
+    /// Finalizes a pending detached-window handoff the exact frame the standalone detached HWND
+    /// paints its first frame, clearing the held pill from the main canvas without flicker.
+    pub fn complete_detached_handoff(&mut self, widget_id: &str) -> bool {
+        let matches_pending = self.bridge_drag.as_ref().is_some_and(|drag| {
+            drag.is_awaiting_handoff() && (widget_id.is_empty() || drag.widget_id == widget_id)
+        });
+        if !matches_pending {
+            return false;
+        }
+        self.bridge_drag = None;
+        self.bridge_opacity.snap(0.0);
+        self.set_phase(IslandPhase::Compact);
+        if !self.pointer_inside {
+            self.arm_auto_hide_if_enabled();
+        }
+        true
+    }
+
+    /// Completes an active detach/merge drag. Returns `true` if merged back into the main island,
+    /// or `false` if detached as a standalone floating island.
+    pub fn finish_detach_drag(&mut self) -> bool {
+        let merged = self.phase == IslandPhase::BridgingMerge;
+        if let Some(drag) = self.bridge_drag.take() {
+            if merged {
+                if let Some(cb) = &self.callbacks.on_merge_module {
+                    cb(drag.widget_id);
+                }
+            } else if !drag.detach_dispatched
+                && let Some(cb) = &self.callbacks.on_detach_module
+            {
+                cb(
+                    drag.widget_id,
+                    [drag.detached_rect_dip[0], drag.detached_rect_dip[1]],
+                );
+            }
+        }
+        self.set_phase(IslandPhase::Compact);
+        self.apply_bridge_opacity_target(0.0);
+        if !self.pointer_inside {
+            self.arm_auto_hide_if_enabled();
+        }
+        merged
     }
 }
 

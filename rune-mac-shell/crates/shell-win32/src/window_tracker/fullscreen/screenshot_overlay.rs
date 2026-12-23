@@ -6,13 +6,14 @@
 //! FastStone, Flameshot, etc.) without hiding shell UI elements or stealing mouse drags.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    IsIconic, IsWindow, IsWindowVisible, WS_CAPTION, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
@@ -73,19 +74,50 @@ pub fn is_screenshot_overlay_class(class_name: &str) -> bool {
             .any(|pat| lower.contains(pat))
 }
 
-fn classify_screenshot_candidate(w: &ScreenshotOverlayProbe<'_>) -> bool {
-    if is_known_screenshot_tool_exe(w.exe_name) || is_screenshot_overlay_class(w.class_name) {
+/// Shared window-level identity check for screenshot yield and fullscreen exclusion.
+/// Callers separately check visibility, cloaking, transparency, and monitor coverage.
+pub(super) fn is_screenshot_overlay_window(
+    class_name: &str,
+    exe_name: &str,
+    style: u32,
+    ex_style: u32,
+) -> bool {
+    if is_known_screenshot_tool_exe(exe_name) || is_screenshot_overlay_class(class_name) {
         return true;
     }
-    let is_topmost = (w.ex_style & WS_EX_TOPMOST.0) != 0;
+    let is_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
     if !is_topmost {
         return false;
     }
-    // A topmost borderless player or game is not a capture mask.
-    (w.ex_style & WS_EX_TOOLWINDOW.0) != 0
+
+    let exe_base = Path::new(exe_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe_name)
+        .trim();
+
+    // Weixin 4.2.1.56 uses a Qt5 POPUP capture mask with TOPMOST but no TOOLWINDOW.
+    // Limit that exception to its versioned Qt5 class and non-resizable popup style.
+    let is_wechat = ["Weixin.exe", "WeChat.exe"]
+        .iter()
+        .any(|exe| exe_base.eq_ignore_ascii_case(exe));
+    let is_qt5_capture_class = class_name
+        .strip_prefix("Qt5")
+        .and_then(|rest| rest.strip_suffix("QWindowIcon"))
+        .is_some_and(|version| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()));
+    if is_wechat
+        && is_qt5_capture_class
+        && (style & WS_POPUP.0) != 0
+        && (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) == 0
+    {
+        return true;
+    }
+
+    // Preserve the existing tool-window path for other WeChat/QQ/TIM capture masks.
+    (ex_style & WS_EX_TOOLWINDOW.0) != 0
         && ["Weixin.exe", "WeChat.exe", "QQ.exe", "TIM.exe"]
             .iter()
-            .any(|exe| w.exe_name.eq_ignore_ascii_case(exe))
+            .any(|exe| exe_base.eq_ignore_ascii_case(exe))
 }
 
 /// Pure, unit-testable detector evaluating whether any visible non-transparent external window
@@ -129,7 +161,9 @@ pub fn detect_active_screenshot_overlay(
                 rect_covers_monitor_with_tolerance(w.window_rect, mon_rc, 2).then_some(hmon)
             })
             .collect();
-        if matching_mons.is_empty() || !classify_screenshot_candidate(w) {
+        if matching_mons.is_empty()
+            || !is_screenshot_overlay_window(w.class_name, w.exe_name, w.style, w.ex_style)
+        {
             continue;
         }
 

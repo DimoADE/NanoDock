@@ -274,24 +274,48 @@ pub(crate) fn render_waveform_bars(
     max_height: f32,
     bar_color: Color,
 ) -> El {
+    render_waveform_bars_ex(levels, phase, playing, false, reduce_motion, max_height, bar_color)
+}
+
+/// Renders the 4-bar audio waveform indicator, driving bar heights directly from live
+/// per-process FFT bands when `real_fft` is `true` and falling back smoothly to synthetic wave
+/// motion otherwise.
+pub(crate) fn render_waveform_bars_ex(
+    levels: [f32; 4],
+    phase: f32,
+    playing: bool,
+    real_fft: bool,
+    reduce_motion: bool,
+    max_height: f32,
+    bar_color: Color,
+) -> El {
     let mut bars = row()
         .key("island-waveform")
         .gap(2.0)
         .h(max_height)
         .center_y();
     for (idx, level) in levels.into_iter().enumerate() {
-        let base_lvl = if level.is_finite() {
-            level.clamp(0.18, 1.0)
+        let animated = if playing && real_fft && !reduce_motion {
+            let safe = if level.is_finite() {
+                level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (0.18 + safe * 0.82).clamp(0.18, 1.0)
         } else {
-            0.25
-        };
-        let animated = if playing && !reduce_motion {
-            let wave = ((phase + idx as f32 * 1.15).sin() * 0.5 + 0.5).clamp(0.15, 1.0);
-            (base_lvl * 0.55 + wave * 0.45).clamp(0.20, 1.0)
-        } else if playing {
-            base_lvl
-        } else {
-            0.24
+            let base_lvl = if level.is_finite() {
+                level.clamp(0.18, 1.0)
+            } else {
+                0.25
+            };
+            if playing && !reduce_motion {
+                let wave = ((phase + idx as f32 * 1.15).sin() * 0.5 + 0.5).clamp(0.15, 1.0);
+                (base_lvl * 0.55 + wave * 0.45).clamp(0.20, 1.0)
+            } else if playing {
+                base_lvl
+            } else {
+                0.24
+            }
         };
         let h = (max_height * animated).max(3.0);
         bars = bars.child(
@@ -472,10 +496,15 @@ fn compact_trailing_cluster(s: &NanoIslandState, palette: &IslandPalette, width:
     if active == ISLAND_PAGE_MEDIA
         && let Some(media) = &s.media
     {
-        cluster = cluster.child(render_waveform_bars(
-            media.audio_levels,
+        let (levels, real_fft) = match s.live_audio_levels {
+            Some(real) if media.playing => (real, true),
+            _ => (media.audio_levels, false),
+        };
+        cluster = cluster.child(render_waveform_bars_ex(
+            levels,
             s.waveform_phase,
             media.playing,
+            real_fft,
             s.reduce_motion,
             13.0,
             palette.waveform_bar,

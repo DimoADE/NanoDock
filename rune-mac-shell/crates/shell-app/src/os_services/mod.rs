@@ -18,6 +18,7 @@ pub mod app_activator;
 pub mod app_discovery;
 pub(crate) mod apps_folder;
 pub mod audio_endpoint;
+pub mod audio_mixer;
 pub mod bluetooth;
 pub mod display_brightness;
 pub mod ethernet;

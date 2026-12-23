@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -55,23 +55,103 @@ pub fn is_dcomp_layered_unreliable_window(class_name: &str, has_dcomp_child: boo
         || class_name.eq_ignore_ascii_case("MozillaWindowClass")
 }
 
-/// Identifies direct child windows using DirectComposition / GPU / independent layered surfaces
-/// (e.g., Chromium `Intermediate D3D Window`, `D3DProxyWindow`, WeChat 4.0 `MMUIRenderSubWindowHW`,
-/// or any visible child carrying `WS_EX_LAYERED` / `WS_EX_NOREDIRECTIONBITMAP`) whose visuals
-/// remain visible or freeze when the parent is cloaked via top-level `WS_EX_LAYERED` + `LWA_ALPHA`.
+/// Maximum descendant depth probed by [`window_has_unreliable_layered_dcomp`] (`1` = direct
+/// child, `4` = great-great-grandchild, covering nested Wails / WebView2 / Electron / WinUI hosts
+/// such as `WailsWebviewWindow -> Chrome_WidgetWin_0 -> Chrome_WidgetWin_1 -> Intermediate D3D Window`).
+pub(crate) const DCOMP_DESCENDANT_MAX_DEPTH: usize = 4;
+
+/// Maximum total descendant windows inspected per top-level probe to guarantee bounded latency.
+pub(crate) const DCOMP_DESCENDANT_MAX_VISITED: usize = 96;
+
+/// Pure classification of child/descendant window class names known to host DirectComposition or
+/// Chromium/WebView2 GPU swapchains whose visuals detach or freeze under top-level `LWA_ALPHA`.
+///
+/// Note: `Chrome_WidgetWin_0` is intentionally NOT matched directly as a child class because
+/// WebView2 uses it as an intermediate wrapper container; bounded descendant traversal continues
+/// beneath it to detect `Chrome_WidgetWin_1` / `Chrome_RenderWidgetHostHWND` /
+/// `Intermediate D3D Window` without misclassifying unrelated non-DComp windows.
+#[inline]
+pub(crate) fn is_dcomp_layered_unreliable_child_class(child_class_name: &str) -> bool {
+    child_class_name.eq_ignore_ascii_case("Intermediate D3D Window")
+        || child_class_name.eq_ignore_ascii_case("D3DProxyWindow")
+        || child_class_name.eq_ignore_ascii_case("Chrome_RenderWidgetHostHWND")
+        || child_class_name.eq_ignore_ascii_case("Chrome_WidgetWin_1")
+        || is_mmui_hw_render_child(child_class_name)
+}
+
+/// Identifies child or descendant windows using DirectComposition / GPU / independent layered
+/// surfaces (e.g., Chromium/WebView2 `Intermediate D3D Window`, `D3DProxyWindow`,
+/// `Chrome_RenderWidgetHostHWND`, `Chrome_WidgetWin_1`, WeChat 4.0 `MMUIRenderSubWindowHW`, or any
+/// visible child carrying `WS_EX_LAYERED` / `WS_EX_NOREDIRECTIONBITMAP`) whose visuals remain
+/// visible or freeze when the parent is cloaked via top-level `WS_EX_LAYERED` + `LWA_ALPHA`.
 #[inline]
 pub fn is_dcomp_layered_unreliable_child(
     child_class_name: &str,
     child_visible: bool,
     child_ex_style: u32,
 ) -> bool {
-    let known_hw_child = child_class_name.eq_ignore_ascii_case("Intermediate D3D Window")
-        || child_class_name.eq_ignore_ascii_case("D3DProxyWindow")
-        || is_mmui_hw_render_child(child_class_name);
-    if known_hw_child {
+    if is_dcomp_layered_unreliable_child_class(child_class_name) {
         return true;
     }
     child_visible && (child_ex_style & (WS_EX_LAYERED.0 | WS_EX_NOREDIRECTIONBITMAP.0)) != 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChildWindowProbe {
+    pub hwnd: isize,
+    pub class_name: String,
+    pub visible: bool,
+    pub ex_style: u32,
+}
+
+/// Bounded iterative BFS over descendant windows of `root_hwnd` (`<= max_depth` levels deep and
+/// `<= max_visited` unique descendants inspected, cycle-safe via a visited set).
+pub(crate) fn probe_unreliable_dcomp_descendants_bfs<F>(
+    root_hwnd: isize,
+    max_depth: usize,
+    max_visited: usize,
+    mut for_each_direct_child: F,
+) -> bool
+where
+    F: FnMut(isize, &mut dyn FnMut(ChildWindowProbe) -> bool),
+{
+    if root_hwnd == 0 || max_depth == 0 || max_visited == 0 {
+        return false;
+    }
+    let mut queue = VecDeque::new();
+    let mut seen = HashSet::new();
+    seen.insert(root_hwnd);
+    queue.push_back((root_hwnd, 0usize));
+
+    let mut visited = 0usize;
+    while let Some((parent, depth)) = queue.pop_front() {
+        if visited >= max_visited {
+            break;
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let next_depth = depth + 1;
+        let mut found = false;
+        for_each_direct_child(parent, &mut |child| {
+            if child.hwnd == 0 || !seen.insert(child.hwnd) {
+                return true;
+            }
+            visited += 1;
+            if is_dcomp_layered_unreliable_child(&child.class_name, child.visible, child.ex_style) {
+                found = true;
+                return false;
+            }
+            if next_depth < max_depth && visited < max_visited {
+                queue.push_back((child.hwnd, next_depth));
+            }
+            visited < max_visited
+        });
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_window_class_name(hwnd: HWND) -> String {
@@ -84,8 +164,9 @@ fn read_window_class_name(hwnd: HWND) -> String {
     }
 }
 
-/// Probes `hwnd` and up to 64 direct child windows for DirectComposition / hardware layered
-/// surfaces where mutating top-level `WS_EX_LAYERED` + `LWA_ALPHA` is unsafe or ineffective.
+/// Probes `hwnd` and bounded descendants (BFS up to depth 4, max 96 descendants) for
+/// DirectComposition / Chromium / WebView2 / hardware layered surfaces where mutating top-level
+/// `WS_EX_LAYERED` + `LWA_ALPHA` is unsafe or ineffective.
 pub fn window_has_unreliable_layered_dcomp(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
         return false;
@@ -98,32 +179,41 @@ pub fn window_has_unreliable_layered_dcomp(hwnd_raw: isize) -> bool {
     if is_dcomp_layered_unreliable_window(&class_name, false) {
         return true;
     }
-    let mut has_dcomp_child = false;
-    let mut child = HWND::default();
-    for _ in 0..64 {
-        let next = unsafe {
-            FindWindowExW(
-                Some(hwnd),
-                (!child.0.is_null()).then_some(child),
-                PCWSTR::null(),
-                PCWSTR::null(),
-            )
-        };
-        let Ok(next_hwnd) = next else {
-            break;
-        };
-        if next_hwnd.0.is_null() {
-            break;
-        }
-        let child_class = read_window_class_name(next_hwnd);
-        let child_visible = unsafe { IsWindowVisible(next_hwnd).as_bool() };
-        let child_ex = unsafe { GetWindowLongPtrW(next_hwnd, GWL_EXSTYLE) } as u32;
-        if is_dcomp_layered_unreliable_child(&child_class, child_visible, child_ex) {
-            has_dcomp_child = true;
-            break;
-        }
-        child = next_hwnd;
-    }
+    let has_dcomp_child = probe_unreliable_dcomp_descendants_bfs(
+        hwnd_raw,
+        DCOMP_DESCENDANT_MAX_DEPTH,
+        DCOMP_DESCENDANT_MAX_VISITED,
+        |parent_raw, visit| {
+            let parent = HWND(parent_raw as *mut c_void);
+            let mut child = HWND::default();
+            for _ in 0..DCOMP_DESCENDANT_MAX_VISITED {
+                let next = unsafe {
+                    FindWindowExW(
+                        Some(parent),
+                        (!child.0.is_null()).then_some(child),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                    )
+                };
+                let Ok(next_hwnd) = next else {
+                    break;
+                };
+                if next_hwnd.0.is_null() {
+                    break;
+                }
+                let probe = ChildWindowProbe {
+                    hwnd: next_hwnd.0 as isize,
+                    class_name: read_window_class_name(next_hwnd),
+                    visible: unsafe { IsWindowVisible(next_hwnd).as_bool() },
+                    ex_style: unsafe { GetWindowLongPtrW(next_hwnd, GWL_EXSTYLE) } as u32,
+                };
+                if !visit(probe) {
+                    break;
+                }
+                child = next_hwnd;
+            }
+        },
+    );
     is_dcomp_layered_unreliable_window(&class_name, has_dcomp_child)
 }
 

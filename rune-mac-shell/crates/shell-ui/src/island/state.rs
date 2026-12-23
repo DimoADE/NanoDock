@@ -12,8 +12,9 @@ pub use super::model::*;
 pub use super::motion::nano_island_poll;
 
 use super::motion::{
-    ISLAND_BRIDGE_RESPONSE_S, ISLAND_COLLAPSE_RESPONSE_S, ISLAND_DETACH_SPRING_DAMPING,
-    ISLAND_DETACH_SPRING_RESPONSE_S, ISLAND_EXPAND_DAMPING, ISLAND_EXPAND_RESPONSE_S,
+    ISLAND_BRIDGE_RESPONSE_S, ISLAND_DETACH_SPRING_DAMPING, ISLAND_DETACH_SPRING_RESPONSE_S,
+    ISLAND_EXPAND_DAMPING, ISLAND_EXPAND_RESPONSE_S, ISLAND_REVEAL_DAMPING,
+    ISLAND_REVEAL_RESPONSE_S,
 };
 
 /// Complete declarative state for the main NanoIsland surface.
@@ -56,6 +57,11 @@ pub struct NanoIslandState {
     pub active_tab_widget_id: Option<String>,
     pub show_lyrics_panel: bool,
     pub media_volume_open: bool,
+    /// Toggles the compact hook installer panel on the AI Agents page.
+    pub show_agent_hooks_panel: bool,
+    /// Real per-process WASAPI loopback FFT levels (`[bass, low-mid, high-mid, presence]`),
+    /// `None` when silent or unavailable (falls back seamlessly to synthetic waveform).
+    pub live_audio_levels: Option<[f32; 4]>,
     pub todo_draft: rune::TextEdit,
     pub calendar_draft: rune::TextEdit,
     pub selected_ai_account_id: Option<String>,
@@ -110,9 +116,13 @@ impl NanoIslandState {
                 ISLAND_EXPAND_RESPONSE_S,
                 ISLAND_EXPAND_DAMPING,
             ),
-            edge_reveal: Spring1D::critically_damped(1.0, ISLAND_COLLAPSE_RESPONSE_S),
+            edge_reveal: Spring1D::from_apple(
+                1.0,
+                ISLAND_REVEAL_RESPONSE_S,
+                ISLAND_REVEAL_DAMPING,
+            ),
             bridge_opacity: Spring1D::critically_damped(0.0, ISLAND_BRIDGE_RESPONSE_S),
-            compact_width_spring: Spring1D::critically_damped(ISLAND_COMPACT_W_DIP, 0.24).dip(),
+            compact_width_spring: Spring1D::from_apple(ISLAND_COMPACT_W_DIP, 0.30, 0.86).dip(),
             resident_rotation_epoch: 0,
             resident_rotation_timer_secs: None,
             hover_timer_secs: None,
@@ -125,6 +135,8 @@ impl NanoIslandState {
             active_tab_widget_id: None,
             show_lyrics_panel: true,
             media_volume_open: false,
+            show_agent_hooks_panel: false,
+            live_audio_levels: None,
             todo_draft: rune::TextEdit::default(),
             calendar_draft: rune::TextEdit::default(),
             selected_ai_account_id: None,
@@ -206,8 +218,7 @@ impl NanoIslandState {
             self.return_to_hidden_after_wake = false;
             if self.phase == IslandPhase::HiddenEdge {
                 self.set_phase(IslandPhase::Compact);
-                self.edge_reveal
-                    .set_target_with_motion(1.0, self.reduce_motion);
+                self.apply_edge_reveal_target(1.0);
             }
         }
         self.sync_compact_width_target(self.reduce_motion);
@@ -237,6 +248,7 @@ impl NanoIslandState {
         self.pointer_inside = false;
         self.keep_expanded = false;
         self.media = None;
+        self.live_audio_levels = None;
         self.network = None;
         self.system_hud = None;
         self.return_to_hidden_after_wake = false;
@@ -298,6 +310,25 @@ impl NanoIslandState {
             self.toggle_expand();
         }
         matched
+    }
+
+    /// Updates real per-process WASAPI FFT spectrum levels without cloning full media state.
+    pub fn set_live_audio_levels(&mut self, levels: Option<[f32; 4]>) -> bool {
+        let next = levels.map(|arr| {
+            arr.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+        });
+        let changed = match (self.live_audio_levels, next) {
+            (None, None) => false,
+            (Some(a), Some(b)) => a
+                .iter()
+                .zip(b.iter())
+                .any(|(x, y)| (*x - *y).abs() > 0.015),
+            _ => true,
+        };
+        if changed {
+            self.live_audio_levels = next;
+        }
+        changed
     }
 
     /// Replaces the live aggregated v2 snapshot pushed from `shell-app`'s `ModuleHub`.
@@ -461,6 +492,58 @@ impl NanoIslandState {
         self.select_page_by_index(next)
     }
 
+    /// Returns `true` when the currently active expanded page hosts an internal vertical scroll
+    /// list (Clipboard, AI Quota, AI Agents, Shelf, Mail, Todos, Calendar, Devices, IM Messages,
+    /// Performance Procs/Ports). Vertical wheel gestures over those pages scroll the list instead
+    /// of flipping islands.
+    pub fn active_page_has_scroll_list(&self) -> bool {
+        if self.config.show_system_hud && self.system_hud.is_some() {
+            return false;
+        }
+        match self.active_page_id().as_str() {
+            ISLAND_PAGE_CLIPBOARD
+            | ISLAND_PAGE_AI_QUOTA
+            | ISLAND_PAGE_AI_AGENTS
+            | ISLAND_PAGE_SHELF
+            | ISLAND_PAGE_MAIL
+            | ISLAND_PAGE_TODOS
+            | ISLAND_PAGE_CALENDAR
+            | ISLAND_PAGE_DEVICES
+            | ISLAND_PAGE_MESSAGES
+            | ISLAND_PAGE_SHELF_CLIP
+            | ISLAND_PAGE_AI => true,
+            ISLAND_PAGE_DAILY => self.hub.daily.active_subtab != 2,
+            ISLAND_PAGE_PERFORMANCE => self.hub.perf.active_subtab == 1,
+            _ => false,
+        }
+    }
+
+    /// Routes wheel gestures on the expanded island shell:
+    /// - Horizontal wheel / trackpad swipe (`|dx| > |dy|`) or `Shift + wheel` always flips pages.
+    /// - Plain vertical wheel on list/scrollable pages declines (`false`) so Rune's native inner
+    ///   `ScrollSpec` viewport scrolls smoothly.
+    /// - Plain vertical wheel on non-scrolling pages preserves convenient page flipping.
+    pub fn handle_expanded_shell_wheel(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        shift: bool,
+        now: f64,
+    ) -> bool {
+        let safe_dx = if dx.is_finite() { dx } else { 0.0 };
+        let safe_dy = if dy.is_finite() { dy } else { 0.0 };
+        if safe_dx.abs() > safe_dy.abs() && safe_dx.abs() >= 0.1 {
+            return self.handle_wheel_page_flip(safe_dx, now);
+        }
+        if shift && safe_dy.abs() >= 0.1 {
+            return self.handle_wheel_page_flip(safe_dy, now);
+        }
+        if self.active_page_has_scroll_list() {
+            return false;
+        }
+        self.handle_wheel_page_flip(safe_dy, now)
+    }
+
     /// Handles a mouse-wheel / precision-trackpad vertical scroll gesture (`dy`) to step pages
     /// with a `180 ms` cooldown preventing high-resolution trackpad multi-skips.
     pub fn handle_wheel_page_flip(&mut self, delta_y: f32, now: f64) -> bool {
@@ -524,8 +607,7 @@ impl NanoIslandState {
         self.return_to_hidden_after_wake = false;
         if self.phase == IslandPhase::HiddenEdge {
             self.set_phase(IslandPhase::Compact);
-            self.edge_reveal
-                .set_target_with_motion(1.0, self.reduce_motion);
+            self.apply_edge_reveal_target(1.0);
         }
         if self.phase == IslandPhase::Compact
             && self.bridge_drag.is_none()
@@ -546,8 +628,7 @@ impl NanoIslandState {
         self.auto_hide_timer_secs = None;
         self.return_to_hidden_after_wake = false;
         self.set_phase(IslandPhase::Compact);
-        self.edge_reveal
-            .set_target_with_motion(1.0, self.reduce_motion);
+        self.apply_edge_reveal_target(1.0);
         if self.config.expand_trigger == IslandExpandTrigger::Hover {
             let delay = self.config.hover_expand_delay_ms.clamp(100, 800) as f32 / 1000.0;
             self.hover_timer_secs = Some(delay);
@@ -669,8 +750,7 @@ impl NanoIslandState {
         }
         self.auto_hide_timer_secs = None;
         self.expand_grace_secs = 0.28;
-        self.edge_reveal
-            .set_target_with_motion(1.0, self.reduce_motion);
+        self.apply_edge_reveal_target(1.0);
         self.set_phase(IslandPhase::Expanded);
         self.apply_expand_target(1.0);
     }
@@ -694,8 +774,7 @@ impl NanoIslandState {
         if self.phase == IslandPhase::HiddenEdge {
             self.return_to_hidden_after_wake = true;
             self.set_phase(IslandPhase::Compact);
-            self.edge_reveal
-                .set_target_with_motion(1.0, self.reduce_motion);
+            self.apply_edge_reveal_target(1.0);
         }
         self.auto_hide_timer_secs = None;
         self.wake_banner_timer_secs = Some(
@@ -738,8 +817,7 @@ impl NanoIslandState {
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
         self.apply_expand_target(0.0);
-        self.edge_reveal
-            .set_target_with_motion(1.0, self.reduce_motion);
+        self.apply_edge_reveal_target(1.0);
         let spring = Spring2D::from_apple(
             [start_rect_dip[0], start_rect_dip[1]],
             ISLAND_DETACH_SPRING_RESPONSE_S,
@@ -759,160 +837,6 @@ impl NanoIslandState {
         });
         self.set_phase(IslandPhase::BridgingMerge);
         self.apply_bridge_opacity_target(1.0);
-    }
-
-    /// Launches a smooth spring-choreographed Liquid Bridge detachment out of `main_rect_dip`
-    /// toward `target_xy_dip` (`detached_size_dip`), stretching and cleanly snapping the metaball
-    /// neck before invoking `callbacks.on_detach_module`.
-    pub fn start_animated_detach(
-        &mut self,
-        widget_id: String,
-        main_rect_dip: [f32; 4],
-        target_xy_dip: [f32; 2],
-        detached_size_dip: (f32, f32),
-    ) {
-        let start_x = main_rect_dip[0] + (main_rect_dip[2] - detached_size_dip.0) * 0.5;
-        let start_y = main_rect_dip[1] + (main_rect_dip[3] - detached_size_dip.1) * 0.5;
-        let start_rect = [start_x, start_y, detached_size_dip.0, detached_size_dip.1];
-        self.begin_detach_drag_anchored(widget_id, start_rect, Some(main_rect_dip));
-        self.expand_progress.snap(0.0);
-        if self.reduce_motion || !self.config.enable_liquid_bridge {
-            let final_rect = [
-                target_xy_dip[0],
-                target_xy_dip[1],
-                detached_size_dip.0,
-                detached_size_dip.1,
-            ];
-            let gap = rect_edge_gap_dip_f32(main_rect_dip, final_rect)
-                .max(ISLAND_BRIDGE_RELEASE_GAP_DIP + 1.0);
-            self.update_bridge_proximity(final_rect, gap);
-            let _ = self.finish_detach_drag();
-            return;
-        }
-        if let Some(drag) = &mut self.bridge_drag {
-            drag.detached_rect_dip = [
-                target_xy_dip[0],
-                target_xy_dip[1],
-                detached_size_dip.0,
-                detached_size_dip.1,
-            ];
-            drag.spring.set_target_with_motion(target_xy_dip, false);
-            drag.auto_anim = Some(IslandBridgeAutoAnim::Detaching { target_xy_dip });
-        }
-    }
-
-    /// Smoothly pulls an active bridged pill into the main capsule center before finalizing merge
-    /// via `callbacks.on_merge_module`.
-    pub fn start_animated_merge(&mut self) -> bool {
-        let main_rect =
-            self.current_capsule_rect_dip(self.canvas_size_dip.0, self.canvas_size_dip.1);
-        if self.reduce_motion || !self.config.enable_liquid_bridge {
-            return self.finish_detach_drag();
-        }
-        let Some(drag) = &mut self.bridge_drag else {
-            return false;
-        };
-        let target_xy = [
-            main_rect[0] + (main_rect[2] - drag.detached_rect_dip[2]) * 0.5,
-            main_rect[1] + (main_rect[3] - drag.detached_rect_dip[3]) * 0.5,
-        ];
-        drag.spring.set_target_with_motion(target_xy, false);
-        drag.auto_anim = Some(IslandBridgeAutoAnim::Merging {
-            target_xy_dip: target_xy,
-        });
-        self.set_phase(IslandPhase::BridgingMerge);
-        self.apply_bridge_opacity_target(1.0);
-        true
-    }
-
-    /// Updates the anchored `main_rect_dip` of an active bridge drag without resetting springs.
-    pub fn set_bridge_main_rect(&mut self, main_rect_dip: Option<[f32; 4]>) {
-        if let Some(drag) = &mut self.bridge_drag {
-            drag.main_rect_dip = main_rect_dip;
-        }
-    }
-
-    /// Updates detached capsule position & gap with strict `64 DIP` activate / `80 DIP` release
-    /// hysteresis for the GPU liquid merge bridge.
-    pub fn update_bridge_proximity(&mut self, detached_rect_dip: [f32; 4], gap_dip: f32) {
-        let safe_gap = if gap_dip.is_finite() {
-            gap_dip.max(0.0)
-        } else {
-            f32::INFINITY
-        };
-        let currently_bridging = self.phase == IslandPhase::BridgingMerge;
-        let next_bridging = if currently_bridging {
-            safe_gap <= ISLAND_BRIDGE_RELEASE_GAP_DIP
-        } else {
-            safe_gap <= ISLAND_BRIDGE_ACTIVATE_GAP_DIP
-        };
-        let bridge_t = if next_bridging {
-            ((ISLAND_BRIDGE_RELEASE_GAP_DIP - safe_gap) / ISLAND_BRIDGE_RELEASE_GAP_DIP)
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let reduce_motion = self.reduce_motion;
-        if let Some(drag) = &mut self.bridge_drag {
-            drag.detached_rect_dip = detached_rect_dip;
-            drag.gap_dip = safe_gap;
-            drag.bridge_t = bridge_t;
-            drag.spring.set_target_with_motion(
-                [detached_rect_dip[0], detached_rect_dip[1]],
-                reduce_motion,
-            );
-        }
-        if next_bridging {
-            self.set_phase(IslandPhase::BridgingMerge);
-            self.apply_bridge_opacity_target(1.0);
-        } else {
-            self.set_phase(IslandPhase::DraggingDetach);
-            self.apply_bridge_opacity_target(0.0);
-        }
-    }
-
-    /// Finalizes a pending detached-window handoff the exact frame the standalone detached HWND
-    /// paints its first frame, clearing the held pill from the main canvas without flicker.
-    pub fn complete_detached_handoff(&mut self, widget_id: &str) -> bool {
-        let matches_pending = self.bridge_drag.as_ref().is_some_and(|drag| {
-            drag.is_awaiting_handoff() && (widget_id.is_empty() || drag.widget_id == widget_id)
-        });
-        if !matches_pending {
-            return false;
-        }
-        self.bridge_drag = None;
-        self.bridge_opacity.snap(0.0);
-        self.set_phase(IslandPhase::Compact);
-        if !self.pointer_inside {
-            self.arm_auto_hide_if_enabled();
-        }
-        true
-    }
-
-    /// Completes an active detach/merge drag. Returns `true` if merged back into the main island,
-    /// or `false` if detached as a standalone floating island.
-    pub fn finish_detach_drag(&mut self) -> bool {
-        let merged = self.phase == IslandPhase::BridgingMerge;
-        if let Some(drag) = self.bridge_drag.take() {
-            if merged {
-                if let Some(cb) = &self.callbacks.on_merge_module {
-                    cb(drag.widget_id);
-                }
-            } else if !drag.detach_dispatched
-                && let Some(cb) = &self.callbacks.on_detach_module
-            {
-                cb(
-                    drag.widget_id,
-                    [drag.detached_rect_dip[0], drag.detached_rect_dip[1]],
-                );
-            }
-        }
-        self.set_phase(IslandPhase::Compact);
-        self.apply_bridge_opacity_target(0.0);
-        if !self.pointer_inside {
-            self.arm_auto_hide_if_enabled();
-        }
-        merged
     }
 
     pub(super) fn arm_auto_hide_if_enabled(&mut self) {

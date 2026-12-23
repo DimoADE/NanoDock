@@ -4,21 +4,23 @@
 
 use macos_kit::icons::MacIcon;
 use rune::{
-    Color, El, Icon, Spring, SurfaceFit, TextStyle, TxHandler, col, el, icon, row, spacer, text,
+    Color, El, Icon, ScrollSpec, Spring, SurfaceFit, TextStyle, TxHandler, col, el, icon, row,
+    spacer, text,
 };
-use shell_island_core::IslandAction;
+use shell_island_core::{AudioAppSessionEntry, IslandAction};
 
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::i18n::UiLocale;
-use crate::island::capsule::render_waveform_bars;
+use crate::island::capsule::render_waveform_bars_ex;
 use crate::island::copy::{IslandCopy, island_copy, loc4};
 use crate::island::state::{
     IslandHudKind, IslandMediaActivity, NanoIslandState, format_media_time,
 };
 
 use super::{
-    drag_media_seek, drag_media_volume, press_hub_action, press_media_next, press_media_play_pause,
-    press_media_prev, press_toggle_lyrics, press_toggle_media_volume, wheel_media_volume,
+    drag_app_volume, drag_media_seek, drag_media_volume, press_hub_action, press_media_next,
+    press_media_play_pause, press_media_prev, press_toggle_lyrics, press_toggle_media_volume,
+    wheel_app_volume, wheel_media_volume,
 };
 
 #[inline]
@@ -57,7 +59,10 @@ fn render_top_status(
 ) -> El {
     let clock = s.hub.clock_text.trim();
     let playing = media.is_some_and(|m| m.playing);
-    let levels = media.map_or([0.22; 4], |m| m.audio_levels);
+    let (levels, real_fft) = match s.live_audio_levels {
+        Some(real) if playing => (real, true),
+        _ => (media.map_or([0.22; 4], |m| m.audio_levels), false),
+    };
     let mut bar = row()
         .key("island-media-v3-top-status")
         .w_full()
@@ -85,10 +90,11 @@ fn render_top_status(
                 .min_w(0.0),
         );
     }
-    bar.child(spacer()).child(render_waveform_bars(
+    bar.child(spacer()).child(render_waveform_bars_ex(
         levels,
         s.waveform_phase,
         playing,
+        real_fft,
         s.reduce_motion,
         12.0,
         if playing { accent } else { palette.text_muted },
@@ -636,6 +642,269 @@ fn render_bottom_bar(
         .child(render_bottom_right_controls(s, muted, palette))
 }
 
+fn render_app_mixer_row(
+    session: &AudioAppSessionEntry,
+    idx: usize,
+    accent: Color,
+    palette: &IslandPalette,
+    locale: UiLocale,
+) -> El {
+    let level = if session.muted {
+        0.0
+    } else {
+        session.volume_01.clamp(0.0, 1.0)
+    };
+    let pct = format!("{}%", (session.volume_01.clamp(0.0, 1.0) * 100.0).round() as u32);
+    let fill_color = if session.is_current_media {
+        accent
+    } else {
+        palette.progress_fill
+    };
+    let mut track = row()
+        .key(format!("island-mixer-track-{idx}"))
+        .w_full()
+        .h(3.5)
+        .radius(1.75)
+        .clip_rounded(1.75)
+        .fill(palette.progress_track);
+    if level >= 0.999 {
+        track = track.child(
+            el().grow(1.0)
+                .h(3.5)
+                .radius(1.75)
+                .fill(fill_color)
+                .motion(Spring::NONE),
+        );
+    } else if level > 0.005 {
+        track = track
+            .child(
+                el().grow(level)
+                    .h(3.5)
+                    .radius(1.75)
+                    .fill(fill_color)
+                    .motion(Spring::NONE),
+            )
+            .child(el().grow(1.0 - level).h(3.5));
+    }
+
+    row()
+        .key(format!("island-mixer-row-{idx}"))
+        .w_full()
+        .h(22.0)
+        .px(6.0)
+        .gap(6.0)
+        .radius(6.0)
+        .fill(if session.is_current_media {
+            palette.pill_button_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if session.is_current_media {
+                accent.alpha(0.38)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .center_y()
+        .on_wheel_handler(wheel_app_volume(session.group_id, session.volume_01))
+        .child(
+            el().key(format!("island-mixer-mute-{idx}"))
+                .role("button")
+                .label(format!(
+                    "{} {}",
+                    if session.muted {
+                        loc4(locale, "取消静音", "取消靜音", "取消靜音", "Unmute")
+                    } else {
+                        loc4(locale, "静音", "靜音", "靜音", "Mute")
+                    },
+                    session.name
+                ))
+                .size(16.0, 16.0)
+                .radius(4.0)
+                .hover(palette.pill_button_bg)
+                .center()
+                .hit()
+                .on_press(press_hub_action(IslandAction::MediaToggleAppMute(
+                    session.group_id,
+                )))
+                .child(
+                    icon(
+                        if session.muted {
+                            &MacIcon::SPEAKER_SLASH
+                        } else {
+                            &MacIcon::SPEAKER_WAVE
+                        },
+                        10.5,
+                    )
+                    .color(if session.muted {
+                        palette.accent_danger
+                    } else if session.is_current_media {
+                        accent
+                    } else {
+                        palette.text_secondary
+                    }),
+                ),
+        )
+        .child(
+            text(&session.name)
+                .font(TextStyle::new(10.0, if session.is_current_media { 640.0 } else { 520.0 }))
+                .color(if session.muted {
+                    palette.text_muted
+                } else {
+                    palette.text_primary
+                })
+                .w(66.0)
+                .truncate(),
+        )
+        .child(
+            el().key(format!("island-mixer-slider-{idx}"))
+                .role("slider")
+                .label(format!(
+                    "{} {}",
+                    session.name,
+                    loc4(locale, "音量", "音量", "音量", "Volume")
+                ))
+                .grow(1.0)
+                .h(14.0)
+                .center_y()
+                .hit()
+                .on_drag_handler(drag_app_volume(session.group_id))
+                .child(track),
+        )
+        .child(
+            text(pct)
+                .font(TextStyle::new(9.5, 600.0).features("'tnum' 1"))
+                .color(if session.muted {
+                    palette.text_muted
+                } else {
+                    palette.text_secondary
+                })
+                .w(28.0),
+        )
+}
+
+fn render_compact_now_playing_strip(
+    media: Option<&IslandMediaActivity>,
+    palette: &IslandPalette,
+    copy: &'static IslandCopy,
+) -> El {
+    let title = media
+        .map(|m| m.title.trim())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(copy.not_playing);
+    let artist = media
+        .map(|m| m.artist.trim())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("");
+    let mini_art = if let Some(px) = media.and_then(|m| m.thumbnail.as_ref()) {
+        el().key("island-media-v3-mini-art")
+            .size(28.0, 28.0)
+            .radius(7.0)
+            .continuous_corners()
+            .clip_rounded(7.0)
+            .pixels_fit(px, SurfaceFit::Fit)
+            .motion(Spring::NONE)
+    } else {
+        let grad_top = island_rgb_color([168, 85, 247], 1.0);
+        let grad_bot = island_rgb_color([236, 72, 153], 1.0);
+        el().key("island-media-v3-mini-art-fallback")
+            .size(28.0, 28.0)
+            .radius(7.0)
+            .continuous_corners()
+            .gradient(grad_top, grad_bot)
+            .center()
+            .child(icon(&MacIcon::MUSIC_NOTE, 13.0).color(Color::WHITE))
+    };
+
+    let mut info = row()
+        .key("island-media-v3-mini-strip")
+        .w_full()
+        .h(30.0)
+        .gap(8.0)
+        .center_y()
+        .child(mini_art)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(title)
+                        .font(TextStyle::new(11.5, 650.0))
+                        .color(palette.text_primary)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(artist)
+                        .font(TextStyle::new(9.5, 500.0))
+                        .color(palette.text_secondary)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+
+    if let Some(m) = media
+        && m.duration_secs > 0
+    {
+        let time_str = format!(
+            "{} / {}",
+            format_media_time(m.elapsed_secs),
+            format_media_time(m.duration_secs)
+        );
+        info = info.child(
+            text(time_str)
+                .font(TextStyle::new(9.5, 580.0).features("'tnum' 1"))
+                .color(palette.text_muted),
+        );
+    }
+    info
+}
+
+fn render_volume_mixer_panel(
+    s: &NanoIslandState,
+    volume_01: f32,
+    muted: bool,
+    accent: Color,
+    palette: &IslandPalette,
+) -> El {
+    let locale = s.locale;
+    let sessions = &s.hub.audio_sessions;
+    if sessions.is_empty() {
+        return render_inline_volume_bar(volume_01, muted, palette, locale);
+    }
+
+    let mut list = col().key("island-media-mixer-list").w_full().gap(3.0);
+    for (idx, session) in sessions.iter().take(6).enumerate() {
+        list = list.child(render_app_mixer_row(session, idx, accent, palette, locale));
+    }
+
+    col()
+        .key("island-media-volume-mixer")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(5.0)
+        .child(render_inline_volume_bar(volume_01, muted, palette, locale))
+        .child(
+            col()
+                .key("island-media-mixer-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(4.0)
+                .py(4.0)
+                .radius(9.0)
+                .fill(palette.card_subtle_bg)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+}
+
 /// Renders the Figure 2 split Media & Synced Lyrics page.
 pub fn render_media_lyrics_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let copy = island_copy(s.locale);
@@ -643,17 +912,7 @@ pub fn render_media_lyrics_page(s: &NanoIslandState, palette: &IslandPalette) ->
     let accent = resolve_media_accent(s, palette);
     let (volume_01, muted) = resolve_volume_state(s);
     let playing = media.is_some_and(|m| m.playing);
-
-    let split_body = row()
-        .key("island-media-v3-split")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(10.0)
-        .center_y()
-        .child(render_left_player_pane(media, palette, copy, s.locale))
-        .child(el().w(0.75).h_full().fill(palette.divider))
-        .child(render_right_lyrics_pane(s, media, palette, s.locale));
+    let mixer_open = s.media_volume_open && !s.hub.audio_sessions.is_empty();
 
     let mut root = col()
         .key("island-page-media-lyrics")
@@ -662,11 +921,27 @@ pub fn render_media_lyrics_page(s: &NanoIslandState, palette: &IslandPalette) ->
         .grow(1.0)
         .min_h(0.0)
         .gap(5.0)
-        .child(render_top_status(s, media, accent, palette))
-        .child(split_body);
+        .child(render_top_status(s, media, accent, palette));
 
-    if s.media_volume_open {
-        root = root.child(render_inline_volume_bar(volume_01, muted, palette, s.locale));
+    if mixer_open {
+        root = root
+            .child(render_compact_now_playing_strip(media, palette, copy))
+            .child(render_volume_mixer_panel(s, volume_01, muted, accent, palette));
+    } else {
+        let split_body = row()
+            .key("island-media-v3-split")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(10.0)
+            .center_y()
+            .child(render_left_player_pane(media, palette, copy, s.locale))
+            .child(el().w(0.75).h_full().fill(palette.divider))
+            .child(render_right_lyrics_pane(s, media, palette, s.locale));
+        root = root.child(split_body);
+        if s.media_volume_open {
+            root = root.child(render_inline_volume_bar(volume_01, muted, palette, s.locale));
+        }
     }
 
     root.child(render_bottom_bar(s, playing, muted, palette, copy))

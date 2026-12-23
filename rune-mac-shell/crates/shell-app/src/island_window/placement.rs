@@ -136,7 +136,7 @@ pub(crate) fn build_frame_hit_and_backdrop_regions(
 
     let mut backdrop_regions = Vec::with_capacity(4);
     let min_extent = snap.capsule_rect_dip[2].min(snap.capsule_rect_dip[3]);
-    let skip_primary_backdrop = snap.phase == IslandPhase::HiddenEdge || min_extent <= 8.0;
+    let skip_primary_backdrop = min_extent <= 10.0;
     if !skip_primary_backdrop {
         let cap_r = snap
             .capsule_radius_dip

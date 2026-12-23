@@ -2250,6 +2250,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanodock-bridge"
+version = "0.2.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shell-island-ai",
+ "shell-island-core",
+ "windows",
+]
+
+[[package]]
 name = "nanorand"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

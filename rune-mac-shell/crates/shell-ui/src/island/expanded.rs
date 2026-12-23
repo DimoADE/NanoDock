@@ -97,6 +97,16 @@ pub(crate) fn page_meta(
     (copy.media_tab.to_owned(), palette.accent_media)
 }
 
+fn handle_nav_zone_wheel(state: &mut NanoIslandState, ev: &rune::WheelEvent, tx: &mut Tx) -> bool {
+    let delta = if ev.dx.abs() > ev.dy.abs() { ev.dx } else { ev.dy };
+    if state.handle_wheel_page_flip(delta, tx.clock()) {
+        tx.wake_after(std::time::Duration::ZERO);
+        true
+    } else {
+        false
+    }
+}
+
 fn page_arrow_button(
     key: &'static str,
     label: &'static str,
@@ -112,6 +122,9 @@ fn page_arrow_button(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
+        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+            handle_nav_zone_wheel(state, &ev, tx)
+        })
         .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
             if state.step_page(delta) {
                 tx.wake_after(std::time::Duration::ZERO);
@@ -132,7 +145,11 @@ fn render_pagination_dots(
         .w_full()
         .h(14.0)
         .gap(5.0)
-        .center();
+        .center()
+        .hit()
+        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+            handle_nav_zone_wheel(state, &ev, tx)
+        });
 
     for (idx, page_id) in pages.iter().enumerate() {
         let active = idx == active_idx;
@@ -293,6 +310,10 @@ fn render_expanded_header(
         .w_full()
         .gap(6.0)
         .center_y()
+        .hit()
+        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+            handle_nav_zone_wheel(state, &ev, tx)
+        })
         .child(active_badge)
         .child(actions)
 }
@@ -591,6 +612,7 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
             .key("island-expanded-carousel-row")
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .gap(4.0)
             .center_y()
             .child(page_arrow_button(
@@ -600,7 +622,14 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
                 palette,
                 -1,
             ))
-            .child(el().grow(1.0).shrink().min_w(0.0).h_full().child(body))
+            .child(
+                el().grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .h_full()
+                    .child(body),
+            )
             .child(page_arrow_button(
                 "island-page-next",
                 copy.next_page,
@@ -661,7 +690,7 @@ pub fn render_expanded_card(
             tx.wake_after(std::time::Duration::ZERO);
         })
         .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
-            if state.handle_wheel_page_flip(ev.dy, tx.clock()) {
+            if state.handle_expanded_shell_wheel(ev.dx, ev.dy, ev.mods.shift, tx.clock()) {
                 tx.wake_after(std::time::Duration::ZERO);
                 true
             } else {

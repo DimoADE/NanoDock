@@ -101,6 +101,8 @@ pub struct NanoShotPreferences {
     pub record_audio_source: u32,
     pub record_show_cursor: bool,
     pub record_show_input_hud: bool,
+    #[serde(default = "default_true")]
+    pub record_show_selection_border: bool,
     // 入口与扩展
     pub control_center_uses_nanoshot: bool,
     pub custom_send_command: String,
@@ -151,6 +153,7 @@ impl Default for NanoShotPreferences {
             record_audio_source: 0,
             record_show_cursor: true,
             record_show_input_hud: true,
+            record_show_selection_border: true,
             control_center_uses_nanoshot: true,
             custom_send_command: String::new(),
         }

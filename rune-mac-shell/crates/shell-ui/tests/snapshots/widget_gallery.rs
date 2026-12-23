@@ -350,3 +350,65 @@ fn snapshot_settings_about_updater_modes() {
         write_png(&dir.join(filename), w, h, &pixels);
     }
 }
+
+#[test]
+fn snapshot_settings_shot_record_border_modes() {
+    use shell_ui::settings_window::{self, Control, Label, SettingsState};
+
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("skipping settings_shot_record_border snapshots: no headless GPU adapter");
+        return;
+    };
+    let dir = snapshot_output_dir("shell-ui-snapshots");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let size = settings_window::SIZE;
+    let (w, h) = (size.0 as u32, size.1 as u32);
+
+    let variants = [
+        ("settings_shot_record_border_light.png", false, false),
+        ("settings_shot_record_border_dark.png", true, false),
+        ("settings_shot_record_border_rt.png", true, true),
+    ];
+
+    for (filename, dark, reduced) in variants {
+        let mut state = SettingsState {
+            page: 21,
+            ..Default::default()
+        };
+        state.data.locale = UiLocale::ZhCn;
+        state.data.dark = dark;
+        state.data.reduce_transparency = reduced;
+        state.data.pages[21] = vec![
+            (Label::ShotRecordSection, Control::Section),
+            (
+                Label::ShotRecordFormat,
+                Control::Choice(0, vec!["MP4 (H.264)", "GIF"]),
+            ),
+            (Label::ShotRecordFps, Control::Stops(30, vec![15, 24, 30, 60])),
+            (Label::ShotRecordDelay, Control::Stops(3, vec![0, 3, 5, 10])),
+            (
+                Label::ShotRecordAudio,
+                Control::Choice(0, vec!["无音频", "系统音频", "麦克风", "系统+麦克风"]),
+            ),
+            (Label::ShotRecordShowCursor, Control::Switch(true)),
+            (Label::ShotRecordShowHud, Control::Switch(true)),
+            (Label::ShotRecordShowSelectionBorder, Control::Switch(true)),
+            (Label::ShotIntegrationSection, Control::Section),
+            (Label::ShotShowCompletionToast, Control::Switch(true)),
+        ];
+
+        let mut rt = Runtime::new(state, settings_window::view, size, Env::new(dark, 1.0));
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, w, h);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        let pixels = target.read(&gpu.device);
+        write_png(&dir.join(filename), w, h, &pixels);
+    }
+}

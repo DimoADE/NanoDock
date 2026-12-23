@@ -11,7 +11,7 @@ use shell_win32::{
     SavedLayeredAttributes, WS_EX_LAYERED_BIT, Win32LayeredWindowOps,
     allow_set_foreground_window_any, is_window_uipi_elevated, restore_minimized_window_atomic,
 };
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
 };
@@ -19,10 +19,10 @@ use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, 
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowThreadProcessId, GWL_STYLE, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, LWA_ALPHA, PostMessageW,
-    SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, GWL_STYLE,
+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, LWA_ALPHA,
+    PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND,
     WPF_RESTORETOMAXIMIZED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_SYSMENU,
@@ -207,6 +207,23 @@ pub fn should_apply_landing_workarea_clamp(
         && !is_iconic
         && !is_zoomed
         && !super::topology::is_minimized_or_sentinel_rect(is_iconic, cur_px)
+}
+
+/// Returns `true` only when a window whose layered/extended style was just restored is settled on
+/// the desktop (not newly async-restored via `SC_RESTORE`, not `IsIconic`, and not at a minimized
+/// `-32000` sentinel rect). Issuing `SetWindowPos(..., SWP_FRAMECHANGED | SWP_SHOWWINDOW)` while
+/// `WS_MINIMIZE` has cleared before the window leaves `(-32000, -32000)` permanently bakes the
+/// sentinel rect into `rcNormalPosition`.
+#[inline]
+pub fn should_apply_post_reveal_frame_changed(
+    was_async_restored: bool,
+    is_iconic: bool,
+    cur_rect_px: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    !was_async_restored
+        && !is_iconic
+        && cur_rect_px
+            .is_some_and(|rect| !super::topology::is_minimized_or_sentinel_rect(false, rect))
 }
 
 /// Unconditionally self-heals non-ULW windows returning to stage (`alpha = 255`, stripping transient
@@ -394,25 +411,10 @@ pub fn force_activate_stage_leader(raw_hwnd: isize) {
         .get_ex_style(raw_hwnd)
         .is_some_and(|ex| (ex & (WS_EX_TOPMOST.0 as isize)) != 0);
     if !was_topmost {
+        let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags);
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_flags);
         }
     }
     unsafe {
@@ -689,29 +691,20 @@ fn try_cloak_minimize_fallback(
                 // UIPI permits `PostMessageW(WM_SYSCOMMAND, SC_MINIMIZE)` across integrity levels
                 // for elevated apps like `argus-admin.exe` where `ShowWindowAsync` fails.
                 let posted = unsafe {
-                    PostMessageW(
-                        Some(hwnd),
-                        WM_SYSCOMMAND,
-                        WPARAM(SC_MINIMIZE as usize),
-                        LPARAM(0),
-                    )
+                    PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0))
                 }
                 .is_ok();
                 if posted && !has_sysmenu {
                     // Frameless elevated tools without `WS_SYSMENU` may ignore `SC_MINIMIZE`;
                     // keep `ShowWindowAsync` as best-effort secondary nudge.
-                    unsafe {
-                        let _ = ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
-                    }
+                    unsafe { let _ = ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE); }
                 }
                 posted || unsafe { ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE).as_bool() }
             }
             MinimizeCloakPath::ShowWindowAsyncFirst => {
-                let sw_ok = unsafe { ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE).as_bool() };
-                if sw_ok {
-                    true
-                } else {
-                    unsafe {
+                let minimized = unsafe { ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE).as_bool() };
+                minimized
+                    || unsafe {
                         PostMessageW(
                             Some(hwnd),
                             WM_SYSCOMMAND,
@@ -720,7 +713,6 @@ fn try_cloak_minimize_fallback(
                         )
                     }
                     .is_ok()
-                }
             }
         }
     };
@@ -769,9 +761,9 @@ pub fn reveal_incoming_group_atomically(
         live.push(fh);
     }
 
-    restore_cloaked_or_iconic_states(&live, table);
-    batch_commit_zorder(&live);
-    restore_styles_and_wal(&live, table, wal);
+    let async_restored = restore_cloaked_or_iconic_states(&live, table);
+    batch_commit_zorder(&live, &async_restored);
+    restore_styles_and_wal(&live, &async_restored, table, wal);
 
     if let Some(fh) = focus_hwnd.filter(|h| live.contains(h)) {
         force_activate_stage_leader(fh);
@@ -808,11 +800,12 @@ pub fn self_heal_cloaked_window_before_remove(
             );
         }
     }
-    restore_styles_and_wal(&[raw_hwnd], table, wal);
+    restore_styles_and_wal(&[raw_hwnd], &[], table, wal);
     table.clean_orig_ex_styles.remove(&raw_hwnd);
 }
 
-fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) {
+fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) -> Vec<isize> {
+    let mut async_restored = Vec::new();
     for &raw in live {
         let hwnd = HWND(raw as *mut c_void);
         match table.entries.get(&raw).map(|e| e.method) {
@@ -843,6 +836,7 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) {
                     } else {
                         let _ = restore_minimized_window_atomic(raw);
                     }
+                    async_restored.push(raw);
                 }
             }
             Some(CloakMethod::LayeredAlpha { .. }) | None => {
@@ -850,44 +844,39 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) {
                     let _min_sup =
                         MinAnimateSuppressor::acquire_with_delay(MIN_ANIMATE_ASYNC_OP_DELAY);
                     let _ = restore_minimized_window_atomic(raw);
+                    async_restored.push(raw);
                 }
             }
         }
     }
+    async_restored
 }
 
-fn batch_commit_zorder(live: &[isize]) {
+fn batch_commit_zorder(live: &[isize], async_restored: &[isize]) {
     let non_iconic: Vec<isize> = live
         .iter()
         .copied()
-        .filter(|&raw| !unsafe { IsIconic(HWND(raw as *mut c_void)).as_bool() })
+        .filter(|&raw| {
+            !async_restored.contains(&raw)
+                && !unsafe { IsIconic(HWND(raw as *mut c_void)).as_bool() }
+        })
         .collect();
     if non_iconic.is_empty() {
         return;
     }
     if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos(non_iconic.len() as i32) } {
         let mut insert_after = HWND_TOP;
+        let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         for &raw in non_iconic.iter().rev() {
             let hwnd = HWND(raw as *mut c_void);
-            if let Ok(next_hdwp) = unsafe {
-                DeferWindowPos(
-                    hdwp,
-                    hwnd,
-                    Some(insert_after),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-            } {
+            if let Ok(next_hdwp) =
+                unsafe { DeferWindowPos(hdwp, hwnd, Some(insert_after), 0, 0, 0, 0, z_flags) }
+            {
                 hdwp = next_hdwp;
                 insert_after = hwnd;
             }
         }
-        unsafe {
-            let _ = EndDeferWindowPos(hdwp);
-        }
+        unsafe { let _ = EndDeferWindowPos(hdwp); }
     }
 }
 
@@ -933,6 +922,7 @@ pub(super) fn restore_styles_and_wal_with_ops(
 
 fn restore_styles_and_wal(
     live: &[isize],
+    async_restored: &[isize],
     table: &mut WindowCloakTable,
     wal: Option<&WatchdogShmGuard>,
 ) {
@@ -944,23 +934,23 @@ fn restore_styles_and_wal(
         &ops,
         |raw| {
             let hwnd = HWND(raw as *mut c_void);
-            if !unsafe { IsIconic(hwnd).as_bool() } {
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE
-                            | SWP_NOSIZE
-                            | SWP_NOZORDER
-                            | SWP_NOACTIVATE
-                            | SWP_FRAMECHANGED
-                            | SWP_SHOWWINDOW,
-                    );
-                }
+            let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+            let mut rc = RECT::default();
+            let cur_rect_px = unsafe { GetWindowRect(hwnd, &mut rc) }
+                .is_ok()
+                .then_some((rc.left, rc.top, rc.right, rc.bottom));
+            if should_apply_post_reveal_frame_changed(
+                async_restored.contains(&raw),
+                is_iconic,
+                cur_rect_px,
+            ) {
+                let flags = SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_SHOWWINDOW;
+                unsafe { let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags); }
             }
         },
         |raw| {
@@ -976,4 +966,115 @@ fn restore_styles_and_wal(
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_APPWINDOW;
+
+    #[derive(Default)]
+    struct MockLayeredOps {
+        ex_styles: Mutex<HashMap<isize, isize>>,
+        lwa: Mutex<HashMap<isize, SavedLayeredAttributes>>,
+    }
+
+    impl LayeredWindowOps for MockLayeredOps {
+        fn is_window(&self, hwnd: isize) -> bool {
+            self.ex_styles.lock().unwrap().contains_key(&hwnd)
+        }
+        fn get_ex_style(&self, hwnd: isize) -> Option<isize> {
+            self.ex_styles.lock().unwrap().get(&hwnd).copied()
+        }
+        fn set_ex_style(&self, hwnd: isize, ex_style: isize) -> bool {
+            self.ex_styles.lock().unwrap().insert(hwnd, ex_style);
+            true
+        }
+        fn get_layered_attributes(&self, hwnd: isize) -> Option<SavedLayeredAttributes> {
+            self.lwa.lock().unwrap().get(&hwnd).copied()
+        }
+        fn set_layered_attributes(&self, hwnd: isize, color_key: u32, alpha: u8, flags: u32) -> bool {
+            self.lwa
+                .lock()
+                .unwrap()
+                .insert(hwnd, SavedLayeredAttributes { color_key, alpha, flags });
+            true
+        }
+    }
+
+    #[test]
+    fn post_reveal_frame_changed_guard_blocks_async_restored_iconic_and_sentinel_rects() {
+        let sentinel = Some((-32000, -32000, -31840, -31972));
+        let normal = Some((120, 80, 1280, 820));
+        let left_monitor = Some((-1920, 40, -640, 840));
+
+        assert!(!should_apply_post_reveal_frame_changed(true, false, normal));
+        assert!(!should_apply_post_reveal_frame_changed(true, false, sentinel));
+        assert!(!should_apply_post_reveal_frame_changed(false, true, normal));
+        assert!(!should_apply_post_reveal_frame_changed(false, false, sentinel));
+        assert!(!should_apply_post_reveal_frame_changed(false, false, None));
+        assert!(!should_apply_post_reveal_frame_changed(false, false, Some((100, 100, 100, 400))));
+
+        assert!(should_apply_post_reveal_frame_changed(false, false, normal));
+        assert!(should_apply_post_reveal_frame_changed(false, false, left_monitor));
+    }
+
+    #[test]
+    fn restore_styles_and_wal_skips_frame_changed_for_async_restored_or_sentinel_layered_window() {
+        const ASYNC_HWND: isize = 0x9101;
+        const SENTINEL_HWND: isize = 0x9102;
+        const SETTLED_HWND: isize = 0x9103;
+
+        let orig_ex = WS_EX_APPWINDOW.0 as isize;
+        let cloaked_ex = orig_ex | WS_EX_LAYERED_BIT | (WS_EX_TRANSPARENT.0 as isize);
+        let ops = MockLayeredOps::default();
+        let mut table = WindowCloakTable::default();
+        for hwnd in [ASYNC_HWND, SENTINEL_HWND, SETTLED_HWND] {
+            ops.ex_styles.lock().unwrap().insert(hwnd, cloaked_ex);
+            ops.lwa.lock().unwrap().insert(
+                hwnd,
+                SavedLayeredAttributes { color_key: 0, alpha: 1, flags: LWA_ALPHA_FLAG },
+            );
+            table.insert_test_cloak_entry(
+                hwnd,
+                CloakMethod::LayeredAlpha { orig_ex_style: orig_ex, orig_layered: None },
+            );
+        }
+
+        let async_restored = [ASYNC_HWND];
+        let rects = HashMap::from([
+            (ASYNC_HWND, (-32000, -32000, -31840, -31972)),
+            (SENTINEL_HWND, (-32000, -32000, -31840, -31972)),
+            (SETTLED_HWND, (200, 120, 1400, 900)),
+        ]);
+        let mut swp_called = Vec::new();
+        let mut finished = Vec::new();
+        restore_styles_and_wal_with_ops(
+            &[ASYNC_HWND, SENTINEL_HWND, SETTLED_HWND],
+            &mut table,
+            None,
+            &ops,
+            |raw| {
+                if should_apply_post_reveal_frame_changed(
+                    async_restored.contains(&raw),
+                    false,
+                    rects.get(&raw).copied(),
+                ) {
+                    swp_called.push(raw);
+                }
+            },
+            |raw| finished.push(raw),
+        );
+
+        // Styles, alpha, and DWM finish still complete for all three windows.
+        for hwnd in [ASYNC_HWND, SENTINEL_HWND, SETTLED_HWND] {
+            assert_eq!(ops.ex_styles.lock().unwrap()[&hwnd], orig_ex);
+            assert_eq!(ops.lwa.lock().unwrap()[&hwnd].alpha, 255);
+            assert!(!table.contains(hwnd));
+        }
+        assert_eq!(finished, vec![ASYNC_HWND, SENTINEL_HWND, SETTLED_HWND]);
+        // Only the settled on-screen window may receive SWP_FRAMECHANGED | SWP_SHOWWINDOW.
+        assert_eq!(swp_called, vec![SETTLED_HWND]);
+    }
 }

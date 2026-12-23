@@ -366,6 +366,7 @@ pub(super) static TRANSLATIONS: [[&str; 4]; Label::RadialSearch as usize + 1] = 
     ["录屏音频来源", "錄影音訊來源", "錄影音訊來源", "Audio source"],
     ["录屏包含鼠标光标", "錄影包含滑鼠游標", "錄影包含滑鼠游標", "Capture mouse cursor"],
     ["录屏显示实时键鼠提示 HUD", "錄影顯示即時鍵鼠提示 HUD", "錄影顯示即時鍵鼠提示 HUD", "Show live key/mouse HUD"],
+    ["录屏时显示选区边框", "錄影時顯示選區邊框", "錄影時顯示選區邊框", "Show recording area border"],
     ["截图 NanoShot", "截圖 NanoShot", "截圖 NanoShot", "Capture Screenshot (NanoShot)"],
     ["任务管理器", "工作管理員", "工作管理員", "Task Manager"],
     ["常规与采样", "一般與取樣", "一般與取樣", "General & Sampling"],

@@ -272,6 +272,11 @@ fn is_direct_window_match(win: &ObservedWindow, kind: AiAgentKind, exe_lower: Op
                 || exe_lower.is_some_and(|e| e == "codex.exe")
                 || (shell_like && contains_word_token(&lower, "codex"))
         }
+        AiAgentKind::OpenCode => {
+            lower.contains("opencode")
+                || exe_lower.is_some_and(|e| e == "opencode.exe")
+                || (shell_like && contains_word_token(&lower, "opencode"))
+        }
         AiAgentKind::Cursor => {
             exe_lower.is_some_and(|e| e == "cursor.exe")
                 || lower == "cursor"

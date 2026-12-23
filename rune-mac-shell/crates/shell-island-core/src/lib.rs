@@ -7,6 +7,7 @@
 //! alerts, and provider traits defined here.
 
 pub mod ai;
+pub mod bridge_ipc;
 pub mod bus;
 pub mod daily;
 pub mod mail;
@@ -15,8 +16,15 @@ pub mod sense;
 pub mod shelf;
 
 pub use ai::{
+    AgentApprovalCard, AgentApprovalChoice, AgentApprovalKind, AgentHookInstallStatus,
     AiAccountSummary, AiAction, AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot,
-    AiProviderKind, AiQuotaBar, AiQuotaEntry, AiRelayScriptConfig,
+    AiProviderKind, AiQuotaBar, AiQuotaEntry, AiRelayScriptConfig, TerminalCommandNotice,
+};
+pub use bridge_ipc::{
+    AgentHookEnvelope, BRIDGE_MAX_PAYLOAD_BYTES, BRIDGE_PROTOCOL_VERSION, BridgeAgentSource,
+    BridgeFrame, BridgeProcessOrigin, BridgeRequest, BridgeResponse, CliActivityPhase,
+    CliActivityUpdate, ShellFinishedReport, bridge_pipe_name_for_user, default_bridge_pipe_name,
+    sanitize_bridge_text, sanitize_bridge_token,
 };
 pub use bus::{
     IslandAction, IslandAlertBanner, IslandAlertKind, IslandHubSnapshot, IslandServiceProvider,
@@ -35,9 +43,9 @@ pub use module::{
     IslandResidentKind, IslandSkinPreset, expand_legacy_page_order,
 };
 pub use sense::{
-    ImAppKind, ImUnreadEntry, LiveActivityEntry, LiveActivityKind, ListeningPortEntry,
-    NetworkProxySummary, PrivacyIndicatorState, SenseAction, SenseDevicesSnapshot,
-    SysPerfSnapshot, TopProcessEntry, WirelessDeviceEntry, WirelessTransport,
+    AudioAppSessionEntry, ImAppKind, ImUnreadEntry, LiveActivityEntry, LiveActivityKind,
+    ListeningPortEntry, NetworkProxySummary, PrivacyIndicatorState, SenseAction,
+    SenseDevicesSnapshot, SysPerfSnapshot, TopProcessEntry, WirelessDeviceEntry, WirelessTransport,
 };
 pub use shelf::{
     ClipboardItem, ClipboardKind, ShelfAction, ShelfClipSnapshot, ShelfFileEntry, ShelfSubTab,

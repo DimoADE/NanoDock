@@ -17,8 +17,8 @@ pub use crate::account_store::{
     DEFAULT_ACCOUNTS_FILE_NAME, default_accounts_storage_path, discover_local_ai_accounts,
 };
 use crate::account_store::{
-    build_account_summary, build_secret_payload_from_input, load_persisted_accounts_from_file,
-    save_accounts_to_file,
+    build_account_summary, build_secret_payload_from_input, is_missing_local_agent_quota,
+    is_pure_auto_discovered, load_persisted_accounts_from_file, save_accounts_to_file,
 };
 use crate::adapter::{
     AdapterRegistry, AiAccountConfig, AiQuotaAdapter, QuotaQueryContext, now_unix_secs,
@@ -28,6 +28,7 @@ use crate::agent_watcher::{
     AgentHintSignal, AiAgentWatcher, ObservedWindow, enumerate_top_level_windows,
     focus_agent_window, merge_file_and_probe_hints, read_hint_files_in_dir,
 };
+use crate::approval::ApprovalCenter;
 use crate::credentials::{AiSecretPayload, CredentialStore, WindowsCredentialStore};
 
 const DEFAULT_REFRESH_ALL_DEBOUNCE_SECS: u64 = 15;
@@ -36,11 +37,11 @@ const DEFAULT_QUOTA_POLL_INTERVAL_SECS: u64 = 300;
 const DEFAULT_AGENT_POLL_INTERVAL_SECS: u64 = 2;
 
 #[derive(Debug, Clone, Copy)]
-struct RefreshPolicy {
-    refresh_all_debounce: Duration,
-    account_debounce: Duration,
-    quota_poll_interval: Duration,
-    agent_poll_interval: Duration,
+pub(crate) struct RefreshPolicy {
+    pub(crate) refresh_all_debounce: Duration,
+    pub(crate) account_debounce: Duration,
+    pub(crate) quota_poll_interval: Duration,
+    pub(crate) agent_poll_interval: Duration,
 }
 
 impl Default for RefreshPolicy {
@@ -71,31 +72,32 @@ fn agent_entries_changed(prev: &[AiAgentEntry], next: &[AiAgentEntry]) -> bool {
     })
 }
 
-struct HubState {
-    active_subtab: u8,
-    accounts: Vec<AiAccountConfig>,
-    dismissed_auto_ids: Vec<String>,
-    quotas: HashMap<String, AiQuotaEntry>,
-    watcher: AiAgentWatcher,
-    pending_alerts: Vec<IslandAlertBanner>,
-    refreshing: bool,
-    last_refresh_all_at: Option<Instant>,
-    last_account_refresh_at: HashMap<String, Instant>,
-    pending_refresh_all: bool,
-    pending_refresh_accounts: Vec<String>,
-    last_status_message: String,
+pub(crate) struct HubState {
+    pub(crate) active_subtab: u8,
+    pub(crate) accounts: Vec<AiAccountConfig>,
+    pub(crate) dismissed_auto_ids: Vec<String>,
+    pub(crate) quotas: HashMap<String, AiQuotaEntry>,
+    pub(crate) watcher: AiAgentWatcher,
+    pub(crate) pending_alerts: Vec<IslandAlertBanner>,
+    pub(crate) refreshing: bool,
+    pub(crate) last_refresh_all_at: Option<Instant>,
+    pub(crate) last_account_refresh_at: HashMap<String, Instant>,
+    pub(crate) pending_refresh_all: bool,
+    pub(crate) pending_refresh_accounts: Vec<String>,
+    pub(crate) last_status_message: String,
 }
 
-struct ServiceInner {
+pub(crate) struct ServiceInner {
     registry: RwLock<AdapterRegistry>,
     credentials: Arc<dyn CredentialStore>,
     storage_path: Option<PathBuf>,
-    auto_discover_local: bool,
-    state: Mutex<HubState>,
-    wake_cond: Condvar,
-    running: AtomicBool,
-    policy: Mutex<RefreshPolicy>,
+    pub(crate) auto_discover_local: bool,
+    pub(crate) state: Mutex<HubState>,
+    pub(crate) wake_cond: Condvar,
+    pub(crate) running: AtomicBool,
+    pub(crate) policy: Mutex<RefreshPolicy>,
     on_change: RwLock<Option<OnChangeCallback>>,
+    approval: Arc<ApprovalCenter>,
 }
 
 impl ServiceInner {
@@ -136,15 +138,54 @@ impl ServiceInner {
         added
     }
 
-    fn sync_discovered_local_accounts(&self) -> usize {
+    pub(crate) fn sync_discovered_local_accounts(&self) -> usize {
         if !self.auto_discover_local {
             return 0;
         }
         let discovered = discover_local_ai_accounts();
-        self.merge_discovered_accounts(discovered)
+        let (pruned, to_save_after_prune) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed_ids = Vec::new();
+            st.accounts.retain(|acc| {
+                if !is_pure_auto_discovered(acc) {
+                    return true;
+                }
+                let still_present = discovered.iter().any(|d| d.account_id == acc.account_id);
+                if !still_present {
+                    removed_ids.push(acc.account_id.clone());
+                }
+                still_present
+            });
+            for id in &removed_ids {
+                st.quotas.remove(id);
+                st.last_account_refresh_at.remove(id);
+            }
+            let pruned = removed_ids.len();
+            let snapshot = (pruned > 0 && self.storage_path.is_some())
+                .then(|| (st.accounts.clone(), st.dismissed_auto_ids.clone()));
+            (pruned, snapshot)
+        };
+        let added = self.merge_discovered_accounts(discovered);
+        if added > 0 {
+            let to_save = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.storage_path
+                    .as_ref()
+                    .map(|_| (st.accounts.clone(), st.dismissed_auto_ids.clone()))
+            };
+            if let Some((accounts, dismissed)) = to_save {
+                self.persist_accounts_if_configured(&accounts, &dismissed);
+            }
+        } else if let Some((accounts, dismissed)) = to_save_after_prune {
+            self.persist_accounts_if_configured(&accounts, &dismissed);
+        }
+        if pruned > 0 || added > 0 {
+            self.notify_on_change();
+        }
+        added
     }
 
-    fn refresh_accounts_list(&self, targets: Vec<AiAccountConfig>) -> Vec<AiQuotaEntry> {
+    pub(crate) fn refresh_accounts_list(&self, targets: Vec<AiAccountConfig>) -> Vec<AiQuotaEntry> {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.refreshing = true;
@@ -197,7 +238,7 @@ impl ServiceInner {
         results
     }
 
-    fn poll_agents_once(&self) -> Vec<IslandAlertBanner> {
+    pub(crate) fn poll_agents_once(&self) -> Vec<IslandAlertBanner> {
         let now = now_unix_secs();
         let hint_dirs = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -359,6 +400,7 @@ impl AiHubService {
             running: AtomicBool::new(false),
             policy: Mutex::new(RefreshPolicy::default()),
             on_change: RwLock::new(None),
+            approval: Arc::new(ApprovalCenter::new()),
         });
         Self {
             inner,
@@ -376,6 +418,7 @@ impl AiHubService {
 
     /// Registers a pre-boxed shared `Arc` change callback.
     pub fn set_on_change_arc(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.approval.set_on_change(Arc::clone(&cb));
         let mut slot = self
             .inner
             .on_change
@@ -728,6 +771,9 @@ impl AiHubService {
                 continue;
             }
             if let Some(cached) = st.quotas.get(&acc.account_id) {
+                if is_pure_auto_discovered(acc) && is_missing_local_agent_quota(cached) {
+                    continue;
+                }
                 quotas.push(cached.clone());
             } else {
                 quotas.push(AiQuotaEntry {
@@ -747,12 +793,26 @@ impl AiHubService {
                 });
             }
         }
+        let mut agents = self.inner.approval.hook_sessions();
+        for entry in st.watcher.entries() {
+            if !agents.iter().any(|h| h.target_hwnd != 0 && h.target_hwnd == entry.target_hwnd) {
+                agents.push(entry.clone());
+            }
+        }
         AiHubSnapshot {
             active_subtab: st.active_subtab,
             quotas,
-            agents: st.watcher.entries().to_vec(),
+            agents,
+            pending_approvals: self.inner.approval.pending_approvals(),
+            terminal_notices: self.inner.approval.terminal_notices(),
+            hook_status: self.inner.approval.hook_status(),
             refreshing: st.refreshing,
         }
+    }
+
+    /// Returns the shared full-duplex [`ApprovalCenter`] for Named Pipe bridge integration.
+    pub fn approval_center(&self) -> Arc<ApprovalCenter> {
+        Arc::clone(&self.inner.approval)
     }
 
     /// Returns quota cards currently pinned to NanoIsland's compact resident status bar.
@@ -769,6 +829,7 @@ impl AiHubService {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let extra = st.watcher.take_alerts();
         st.pending_alerts.extend(extra);
+        st.pending_alerts.extend(self.inner.approval.take_alerts());
         std::mem::take(&mut st.pending_alerts)
     }
 }
@@ -796,7 +857,7 @@ impl IslandServiceProvider for AiHubService {
         let inner = Arc::clone(&self.inner);
         let spawned = thread::Builder::new()
             .name("nanoisland-ai-hub".to_owned())
-            .spawn(move || background_worker_loop(&inner));
+            .spawn(move || crate::worker::background_worker_loop(&inner));
         if let Ok(handle) = spawned {
             let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             *slot = Some(handle);
@@ -807,6 +868,7 @@ impl IslandServiceProvider for AiHubService {
 
     fn stop(&self) {
         self.inner.running.store(false, Ordering::Release);
+        self.inner.approval.cancel_all_waiters();
         self.inner.wake_cond.notify_all();
         let maybe_handle = {
             let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -859,6 +921,18 @@ impl IslandServiceProvider for AiHubService {
                     let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.watcher.dismiss_completed(session_id)
                 }
+                AiAction::ResolveApproval { moment_id, decision_id } => {
+                    self.inner.approval.resolve_approval(moment_id, decision_id)
+                }
+                AiAction::FocusApprovalTerminal(moment_id) => {
+                    self.inner.approval.focus_approval_terminal(moment_id)
+                }
+                AiAction::DismissTerminalNotice(notice_id) => {
+                    self.inner.approval.dismiss_terminal_notice(notice_id)
+                }
+                AiAction::ToggleAgentHook { target, enable } => {
+                    self.inner.approval.toggle_hook(target, *enable, None)
+                }
             },
             IslandAction::TriggerAlertAction { payload, .. } => {
                 if let Some(raw_hwnd) = payload.strip_prefix("focus_hwnd:")
@@ -877,67 +951,5 @@ impl IslandServiceProvider for AiHubService {
 impl Drop for AiHubService {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-fn background_worker_loop(inner: &ServiceInner) {
-    let mut last_quota_poll: Option<Instant> = None;
-    let mut last_agent_poll: Option<Instant> = None;
-
-    while inner.running.load(Ordering::Acquire) {
-        let policy = *inner.policy.lock().unwrap_or_else(|e| e.into_inner());
-
-        let (need_discover, do_all, specific_ids) = {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let periodic_due = (!st.accounts.is_empty() || inner.auto_discover_local)
-                && last_quota_poll.is_none_or(|t| t.elapsed() >= policy.quota_poll_interval);
-            let do_all = st.pending_refresh_all || periodic_due;
-            st.pending_refresh_all = false;
-            let specific_ids = std::mem::take(&mut st.pending_refresh_accounts);
-            let need_discover = do_all && inner.auto_discover_local;
-            (need_discover, do_all, specific_ids)
-        };
-
-        if need_discover {
-            let _ = inner.sync_discovered_local_accounts();
-        }
-
-        if do_all {
-            let all_accounts = {
-                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.accounts.clone()
-            };
-            if !all_accounts.is_empty() {
-                let _ = inner.refresh_accounts_list(all_accounts);
-            }
-            last_quota_poll = Some(Instant::now());
-        } else if !specific_ids.is_empty() {
-            let targets: Vec<AiAccountConfig> = {
-                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.accounts
-                    .iter()
-                    .filter(|a| specific_ids.iter().any(|id| id == &a.account_id))
-                    .cloned()
-                    .collect()
-            };
-            if !targets.is_empty() {
-                let _ = inner.refresh_accounts_list(targets);
-            }
-        }
-
-        if last_agent_poll.is_none_or(|t| t.elapsed() >= policy.agent_poll_interval) {
-            let _ = inner.poll_agents_once();
-            last_agent_poll = Some(Instant::now());
-        }
-
-        let guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.running.load(Ordering::Acquire) {
-            break;
-        }
-        if guard.pending_refresh_all || !guard.pending_refresh_accounts.is_empty() {
-            continue;
-        }
-        let wait_dur = policy.agent_poll_interval.min(Duration::from_secs(2));
-        let _ = inner.wake_cond.wait_timeout(guard, wait_dur);
     }
 }

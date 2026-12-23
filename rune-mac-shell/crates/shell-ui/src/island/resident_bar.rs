@@ -768,6 +768,7 @@ fn live_activity_icon(kind: LiveActivityKind) -> &'static Icon {
         LiveActivityKind::FileCopy => &MacIcon::DOC,
         LiveActivityKind::AppUpdate => &MacIcon::DOWNLOAD_CIRCLE,
         LiveActivityKind::AppClean => &MacIcon::BROOM_CLEAN,
+        LiveActivityKind::Build | LiveActivityKind::Script => &MacIcon::TERMINAL,
     }
 }
 

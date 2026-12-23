@@ -471,7 +471,7 @@ impl Default for NanoIslandPreferences {
 fn migrate_legacy_page_order(list: &mut Vec<String>) {
     let has_v3_split = list.iter().any(|k| {
         matches!(
-            k.trim(),
+            k.trim().to_ascii_lowercase().as_str(),
             "__calendar__"
                 | "__todos__"
                 | "__health__"
@@ -485,9 +485,9 @@ fn migrate_legacy_page_order(list: &mut Vec<String>) {
     });
     let mut expanded = Vec::with_capacity(list.len().max(DEFAULT_ISLAND_PAGE_ORDER.len()));
     for item in list.drain(..) {
-        match item.trim() {
-            "" => {}
-            other if other.eq_ignore_ascii_case("desk_hub") => {}
+        let trimmed = item.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "" | "desk_hub" => {}
             "__daily__" => {
                 expanded.extend(["__calendar__", "__todos__", "__health__"].map(str::to_owned))
             }
@@ -505,7 +505,7 @@ fn migrate_legacy_page_order(list: &mut Vec<String>) {
                     expanded.push("__privacy__".to_owned());
                 }
             }
-            other => expanded.push(other.to_owned()),
+            _ => expanded.push(trimmed.to_owned()),
         }
     }
     *list = expanded;

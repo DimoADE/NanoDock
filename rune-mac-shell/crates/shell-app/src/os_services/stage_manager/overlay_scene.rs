@@ -32,8 +32,8 @@ use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDNEXT, GWL_EXSTYLE, GetTopWindow, GetWindow, GetWindowLongW, HWND_NOTOPMOST,
-    HWND_TOPMOST, IsWindow, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
+    HWND_TOPMOST, IsWindow, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
 };
 use windows_core::Interface;
 
@@ -313,29 +313,77 @@ pub(super) fn clear_swap_transparent(
     }
 }
 
-pub(super) fn position_stage_window_below_shell_overlays(
-    hwnd: HWND,
-    anchors: &[isize],
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    needs_show: bool,
-) {
-    if shell_compositor::is_shell_overlay_screenshot_yielded() {
-        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        if needs_show {
-            flags |= SWP_SHOWWINDOW;
-        }
-        unsafe {
-            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), x, y, w.max(8), h.max(8), flags);
-            if needs_show {
-                let _ = ShowWindow(hwnd, SW_SHOWNA);
-            }
-        }
-        return;
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ZOrderPrimaryTarget {
+    DemoteNoTopmost,
+    Topmost,
+    BelowAnchor(isize),
+}
 
+/// Pure Z-order restoration plan for positioning a stage overlay window below topmost shell anchors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ZOrderRestorePlan {
+    /// In Win32, calling `SetWindowPos(non_topmost, Some(topmost_anchor), ...)` does not promote
+    /// `non_topmost` into the topmost Z-band; promote via `HWND_TOPMOST` first.
+    pub(super) promote_to_topmost_before_anchor: bool,
+    pub(super) primary_target: ZOrderPrimaryTarget,
+}
+
+#[inline]
+pub(super) fn should_promote_to_topmost_before_anchor(
+    screenshot_yielded: bool,
+    has_topmost_ex_style: bool,
+    valid_anchor: Option<isize>,
+) -> bool {
+    !screenshot_yielded && !has_topmost_ex_style && valid_anchor.is_some()
+}
+
+#[inline]
+pub(super) fn plan_stage_zorder_restore(
+    screenshot_yielded: bool,
+    has_topmost_ex_style: bool,
+    valid_anchor: Option<isize>,
+) -> ZOrderRestorePlan {
+    if screenshot_yielded {
+        return ZOrderRestorePlan {
+            promote_to_topmost_before_anchor: false,
+            primary_target: ZOrderPrimaryTarget::DemoteNoTopmost,
+        };
+    }
+    match valid_anchor {
+        Some(anchor) => ZOrderRestorePlan {
+            promote_to_topmost_before_anchor: should_promote_to_topmost_before_anchor(
+                false,
+                has_topmost_ex_style,
+                Some(anchor),
+            ),
+            primary_target: ZOrderPrimaryTarget::BelowAnchor(anchor),
+        },
+        None => ZOrderRestorePlan {
+            promote_to_topmost_before_anchor: false,
+            primary_target: ZOrderPrimaryTarget::Topmost,
+        },
+    }
+}
+
+#[inline]
+pub(super) fn should_fallback_to_topmost_after_position(
+    screenshot_yielded: bool,
+    has_topmost_after: bool,
+) -> bool {
+    !screenshot_yielded && !has_topmost_after
+}
+
+#[inline]
+pub(super) fn hwnd_has_topmost_ex_style(hwnd: HWND) -> bool {
+    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    (ex & WS_EX_TOPMOST.0) != 0
+}
+
+fn find_lowest_topmost_shell_anchor(hwnd: HWND, anchors: &[isize]) -> Option<isize> {
+    if anchors.is_empty() {
+        return None;
+    }
     let mut insert_after: Option<HWND> = None;
     let mut cur_opt = unsafe { GetTopWindow(None) }.ok();
     for _ in 0..48 {
@@ -345,31 +393,81 @@ pub(super) fn position_stage_window_below_shell_overlays(
         if cur.0.is_null() {
             break;
         }
-        let ex = unsafe { GetWindowLongW(cur, GWL_EXSTYLE) } as u32;
-        if (ex & WS_EX_TOPMOST.0) == 0 {
+        if !hwnd_has_topmost_ex_style(cur) {
             break;
         }
         let raw = cur.0 as isize;
-        if raw != 0 && anchors.contains(&raw) {
+        if raw != 0 && cur != hwnd && anchors.contains(&raw) {
             insert_after = Some(cur);
         }
         cur_opt = unsafe { GetWindow(cur, GW_HWNDNEXT) }.ok();
     }
-
-    let z_target = insert_after
+    insert_after
         .filter(|h_after| *h_after != hwnd && unsafe { IsWindow(Some(*h_after)).as_bool() })
-        .unwrap_or(HWND_TOPMOST);
+        .map(|h| h.0 as isize)
+}
+
+pub(super) fn position_stage_window_below_shell_overlays(
+    hwnd: HWND,
+    anchors: &[isize],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    needs_show: bool,
+) {
+    let w = w.max(8);
+    let h = h.max(8);
+    let screenshot_yielded = shell_compositor::is_shell_overlay_screenshot_yielded();
+    if screenshot_yielded {
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if needs_show {
+            flags |= SWP_SHOWWINDOW;
+        }
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), x, y, w, h, flags);
+            if needs_show {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+            }
+        }
+        return;
+    }
+
+    let has_topmost_before = hwnd_has_topmost_ex_style(hwnd);
+    let valid_anchor = find_lowest_topmost_shell_anchor(hwnd, anchors);
+    let plan = plan_stage_zorder_restore(screenshot_yielded, has_topmost_before, valid_anchor);
+
+    if plan.promote_to_topmost_before_anchor {
+        let promote_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, promote_flags);
+        }
+    }
 
     let mut flags = SWP_NOACTIVATE;
     if needs_show {
         flags |= SWP_SHOWWINDOW;
     }
-    if insert_after.is_some_and(|a| a == hwnd) {
-        flags |= SWP_NOZORDER;
-    }
+    flags &= !SWP_NOZORDER;
+
+    let z_target = match plan.primary_target {
+        ZOrderPrimaryTarget::BelowAnchor(raw) => HWND(raw as *mut std::ffi::c_void),
+        ZOrderPrimaryTarget::Topmost => HWND_TOPMOST,
+        ZOrderPrimaryTarget::DemoteNoTopmost => HWND_NOTOPMOST,
+    };
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(z_target), x, y, w.max(8), h.max(8), flags);
-        if needs_show {
+        let _ = SetWindowPos(hwnd, Some(z_target), x, y, w, h, flags);
+    }
+
+    let has_topmost_after = hwnd_has_topmost_ex_style(hwnd);
+    if should_fallback_to_topmost_after_position(screenshot_yielded, has_topmost_after) {
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags & !SWP_NOZORDER);
+        }
+    }
+
+    if needs_show {
+        unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNA);
         }
     }
@@ -673,5 +771,81 @@ pub(super) unsafe fn upload_dynamic_bytes(
             copy_nonoverlapping(bytes.as_ptr(), mapped.pData.cast::<u8>(), bytes.len());
             ctx.Unmap(buf, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod zorder_restore_tests {
+    use super::*;
+
+    #[test]
+    fn missing_topmost_with_shell_anchor_promotes_before_anchoring() {
+        assert!(should_promote_to_topmost_before_anchor(
+            false,
+            false,
+            Some(0x1234)
+        ));
+        let plan = plan_stage_zorder_restore(false, false, Some(0x1234));
+        assert_eq!(
+            plan,
+            ZOrderRestorePlan {
+                promote_to_topmost_before_anchor: true,
+                primary_target: ZOrderPrimaryTarget::BelowAnchor(0x1234),
+            }
+        );
+    }
+
+    #[test]
+    fn existing_topmost_with_shell_anchor_skips_pre_promotion() {
+        assert!(!should_promote_to_topmost_before_anchor(
+            false,
+            true,
+            Some(0x1234)
+        ));
+        let plan = plan_stage_zorder_restore(false, true, Some(0x1234));
+        assert_eq!(
+            plan,
+            ZOrderRestorePlan {
+                promote_to_topmost_before_anchor: false,
+                primary_target: ZOrderPrimaryTarget::BelowAnchor(0x1234),
+            }
+        );
+    }
+
+    #[test]
+    fn missing_topmost_without_anchor_targets_hwnd_topmost_directly() {
+        assert!(!should_promote_to_topmost_before_anchor(false, false, None));
+        let plan = plan_stage_zorder_restore(false, false, None);
+        assert_eq!(
+            plan,
+            ZOrderRestorePlan {
+                promote_to_topmost_before_anchor: false,
+                primary_target: ZOrderPrimaryTarget::Topmost,
+            }
+        );
+    }
+
+    #[test]
+    fn screenshot_yield_demotes_and_suppresses_promote_and_fallback() {
+        assert!(!should_promote_to_topmost_before_anchor(
+            true,
+            false,
+            Some(0x1234)
+        ));
+        let plan = plan_stage_zorder_restore(true, false, Some(0x1234));
+        assert_eq!(
+            plan,
+            ZOrderRestorePlan {
+                promote_to_topmost_before_anchor: false,
+                primary_target: ZOrderPrimaryTarget::DemoteNoTopmost,
+            }
+        );
+        assert!(!should_fallback_to_topmost_after_position(true, false));
+    }
+
+    #[test]
+    fn fallback_runs_only_when_topmost_is_still_missing_after_position() {
+        assert!(should_fallback_to_topmost_after_position(false, false));
+        assert!(!should_fallback_to_topmost_after_position(false, true));
     }
 }

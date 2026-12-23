@@ -751,35 +751,109 @@ impl ShellRuntime {
         next
     }
 
-    pub fn request_user_quit(&self) {
-        if !self.is_headless && self.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.protect_exit {
-            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW,MB_YESNO,MB_ICONQUESTION,MB_DEFBUTTON2,IDYES};
-            use windows::core::w;
-            let prompt=if self.is_zh(){w!("确认退出 NanoDock？")}else{w!("Quit NanoDock?")};
-            if unsafe {MessageBoxW(None,prompt,w!("NanoDock"),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)}!=IDYES {return;}
+    pub fn request_user_quit(self: &Arc<Self>) {
+        if self.shell_quitting.load(Ordering::Acquire) {
+            self.request_rune_loop_exit();
+            return;
         }
-        self.quit_shell();
+        let protect_exit = !self.is_headless
+            && self
+                .settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settings()
+                .preferences
+                .protect_exit;
+        if protect_exit {
+            if self
+                .core_flags
+                .quit_confirm_open
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                focus_existing_quit_confirm_dialog();
+                return;
+            }
+            let rt = Arc::clone(self);
+            let locale = self.locale();
+            if std::thread::Builder::new()
+                .name("nanodock-quit-confirm".into())
+                .spawn(move || {
+                    struct QuitConfirmGuard<'a>(&'a AtomicBool);
+                    impl Drop for QuitConfirmGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _guard = QuitConfirmGuard(&rt.core_flags.quit_confirm_open);
+                    if show_topmost_quit_confirm_dialog(locale) {
+                        rt.quit_shell();
+                    }
+                })
+                .is_err()
+            {
+                self.core_flags
+                    .quit_confirm_open
+                    .store(false, Ordering::Release);
+                self.spawn_quit_shell_async();
+            }
+            return;
+        }
+        if self.is_headless {
+            self.quit_shell();
+        } else {
+            self.spawn_quit_shell_async();
+        }
     }
 
     /// Cleanly relaunches the current NanoDock executable after this instance exits (waiting for
     /// our PID to terminate so hooks, workarea, and single-instance resources release first).
-    pub fn request_user_restart(&self) {
+    pub fn request_user_restart(self: &Arc<Self>) {
         if !self.is_headless
             && let Ok(exe) = std::env::current_exe()
         {
             spawn_delayed_relaunch_helper(std::process::id(), &exe);
         }
-        self.quit_shell();
+        if self.is_headless {
+            self.quit_shell();
+        } else {
+            self.spawn_quit_shell_async();
+        }
+    }
+
+    fn spawn_quit_shell_async(self: &Arc<Self>) {
+        if self.shell_quitting.swap(true, Ordering::SeqCst) {
+            self.request_rune_loop_exit();
+            return;
+        }
+        let rt = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("nanodock-quit".into())
+            .spawn(move || rt.finish_quit_shell_marked())
+            .is_err()
+        {
+            self.finish_quit_shell_marked();
+        }
     }
 
     /// Cleanly restores Explorer & quits the entire multi-window Rune shell.
     pub fn quit_shell(&self) {
-        self.shell_quitting.store(true, Ordering::SeqCst);
+        if self.shell_quitting.swap(true, Ordering::SeqCst) {
+            self.request_rune_loop_exit();
+            return;
+        }
+        self.finish_quit_shell_marked();
+    }
+
+    fn finish_quit_shell_marked(&self) {
         self.workarea_state
             .enforce_menubar_workarea
             .store(false, Ordering::SeqCst);
         if let Some(flag) = self.workarea_stop_flag() {
             flag.store(true, Ordering::SeqCst);
+        }
+        if !self.is_headless {
+            spawn_quit_watchdog();
         }
         self.shutdown_monitor_service();
         self.shutdown_archive_services();
@@ -790,9 +864,79 @@ impl ShellRuntime {
         if !self.is_headless {
             shell_win32::emergency_restore_all();
         }
-        self.menubar_handle.quit();
-        self.wake_menubar_surface();
+        self.request_rune_loop_exit();
     }
+
+    fn request_rune_loop_exit(&self) {
+        self.menubar_handle.quit();
+        self.dock_handle.quit();
+        self.wake_menubar_surface();
+        self.wake_dock_surface();
+    }
+}
+
+pub(in crate::state) fn quit_confirm_prompt_for_locale(locale: UiLocale) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => "确认退出 NanoDock？",
+        UiLocale::ZhTw | UiLocale::ZhHk => "確認結束 NanoDock？",
+        UiLocale::EnUs => "Quit NanoDock?",
+    }
+}
+
+fn show_topmost_quit_confirm_dialog(locale: UiLocale) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    use windows::core::{HSTRING, w};
+
+    let prompt = HSTRING::from(quit_confirm_prompt_for_locale(locale));
+    // Run off the Rune UI thread with `MB_TOPMOST | MB_SETFOREGROUND` so the dialog never blocks
+    // winit's `ApplicationHandler` with a nested modal loop and never spawns buried behind active
+    // applications while the native taskbar is hidden.
+    unsafe {
+        MessageBoxW(
+            None,
+            &prompt,
+            w!("NanoDock"),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        ) == IDYES
+    }
+}
+
+fn focus_existing_quit_confirm_dialog() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowThreadProcessId, HWND_TOPMOST, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE,
+        SetForegroundWindow, SetWindowPos, ShowWindow,
+    };
+    use windows::core::w;
+
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("#32770"), w!("NanoDock")) else {
+            return;
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() {
+            return;
+        }
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn spawn_quit_watchdog() {
+    let _ = std::thread::Builder::new()
+        .name("nanodock-quit-watchdog".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            shell_win32::log_warn(format!(
+                "pid={} quit_shell watchdog expired after 5s; forcing emergency restore and exit",
+                std::process::id()
+            ));
+            shell_win32::emergency_restore_all();
+            std::process::exit(0);
+        });
 }
 
 fn spawn_delayed_relaunch_helper(parent_pid: u32, exe: &std::path::Path) {

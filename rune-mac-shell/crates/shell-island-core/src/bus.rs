@@ -8,7 +8,7 @@ use crate::daily::{DailyAction, DailyHealthSnapshot};
 use crate::mail::{MailAction, MailSnapshot};
 use crate::module::IslandModuleId;
 use crate::sense::{
-    LiveActivityEntry, SenseAction, SenseDevicesSnapshot, SysPerfSnapshot,
+    AudioAppSessionEntry, LiveActivityEntry, SenseAction, SenseDevicesSnapshot, SysPerfSnapshot,
 };
 use crate::shelf::{ShelfAction, ShelfClipSnapshot};
 
@@ -18,9 +18,13 @@ use crate::shelf::{ShelfAction, ShelfClipSnapshot};
 pub enum IslandAlertKind {
     /// Highest priority: still surfaces briefly even when main island is auto-avoiding.
     OtpVerification,
+    /// Coding Agent permission/question/plan request awaiting user decision.
+    AiAgentApproval,
     MeetingReminder,
     PrivacyWarning,
     AiAgentDone,
+    /// Long-running terminal command finished while its terminal was in the background.
+    TerminalCommandDone,
     HealthReminder,
     ImMessage,
     InputHud,
@@ -32,9 +36,11 @@ impl IslandAlertKind {
     pub const fn priority(self) -> u8 {
         match self {
             Self::OtpVerification => 100,
+            Self::AiAgentApproval => 95,
             Self::PrivacyWarning => 90,
             Self::MeetingReminder => 80,
             Self::AiAgentDone => 70,
+            Self::TerminalCommandDone => 65,
             Self::HealthReminder => 60,
             Self::ImMessage => 50,
             Self::InputHud => 40,
@@ -43,7 +49,10 @@ impl IslandAlertKind {
     }
 
     pub const fn pierces_avoidance(self) -> bool {
-        matches!(self, Self::OtpVerification | Self::MeetingReminder)
+        matches!(
+            self,
+            Self::OtpVerification | Self::AiAgentApproval | Self::MeetingReminder
+        )
     }
 }
 
@@ -67,9 +76,13 @@ pub enum IslandAction {
     ToggleKeepExpanded,
     /// Seek active media session to normalized ratio in basis points (`0..=10000`).
     MediaSeekBps(u16),
-    /// Set active media/master volume in percent (`0..=100`).
+    /// Set active media app (or fallback master) volume in percent (`0..=100`).
     MediaSetVolumePercent(u8),
     MediaToggleMute,
+    /// Set a specific audio mixer app session's volume in percent (`0..=100`).
+    MediaSetAppVolume { group_id: u64, percent: u8 },
+    /// Toggle mute for a specific audio mixer app session.
+    MediaToggleAppMute(u64),
     MediaToggleLyricsPanel,
     MediaToggleIslandLyrics,
     MediaAdjustLyricOffsetMs(i32),
@@ -94,6 +107,8 @@ pub struct IslandHubSnapshot {
     pub perf: SysPerfSnapshot,
     pub devices: SenseDevicesSnapshot,
     pub live_activities: Vec<LiveActivityEntry>,
+    #[serde(default)]
+    pub audio_sessions: Vec<AudioAppSessionEntry>,
     pub active_alert: Option<IslandAlertBanner>,
     /// Compact bar quick summary strings (clock/lunar/weather supplied by host).
     pub clock_text: String,

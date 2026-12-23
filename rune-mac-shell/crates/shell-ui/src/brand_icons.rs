@@ -248,6 +248,7 @@ pub fn ai_agent_brand_icon(kind: AiAgentKind) -> (&'static Icon, [u8; 3], [u8; 3
     match kind {
         AiAgentKind::ClaudeCode => ai_provider_brand_icon(AiProviderKind::Claude),
         AiAgentKind::CodexCli => ai_provider_brand_icon(AiProviderKind::Codex),
+        AiAgentKind::OpenCode => ai_provider_brand_icon(AiProviderKind::OpenCodeGo),
         AiAgentKind::Antigravity => ai_provider_brand_icon(AiProviderKind::Antigravity),
         AiAgentKind::Cursor => (&AI_CURSOR_ICON, [186, 196, 214], [140, 152, 174]),
         AiAgentKind::Windsurf => (&AI_WINDSURF_ICON, [22, 204, 176], [10, 146, 144]),

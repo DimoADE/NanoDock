@@ -14,6 +14,8 @@ mod types;
 mod workers;
 
 pub use callbacks::register_updater_hooks;
+#[cfg(test)]
+pub(super) use init::quit_confirm_prompt_for_locale;
 pub use init::{system_to_ui_locale, ui_to_system_locale};
 pub use island::IslandRuntimeHooks;
 pub use motion::{

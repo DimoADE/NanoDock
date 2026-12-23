@@ -540,7 +540,7 @@ impl IslandModuleHub {
             .as_ref()
             .and_then(extract_dominant_accent_rgb);
 
-        let accepted = {
+        let (accepted, app_id, playing) = {
             let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
             m.volume_01 = if volume_01.is_finite() {
                 volume_01.clamp(0.0, 1.0)
@@ -552,14 +552,17 @@ impl IslandModuleHub {
                 || !media_source_matches_mode(&snap.app_id, m.source_mode)
             {
                 m.clear_playback();
-                false
+                (false, String::new(), false)
             } else {
+                let app_id = snap.app_id.clone();
+                let playing = snap.is_playing;
                 m.snapshot = Some(snap);
                 m.album_accent_rgb = accent;
-                true
+                (true, app_id, playing)
             }
         };
 
+        self.audio_bridge.sync_media_source(&app_id, playing);
         self.push_snapshot_to_ui();
         if !accepted {
             return None;
@@ -627,7 +630,11 @@ impl IslandModuleHub {
             LyricDisplayWindow::default()
         };
 
-        build_island_media_activity(&snap, Some(&lyric_window), "", volume_01, muted, now_ms)
+        let (eff_vol, eff_muted) = self
+            .audio_bridge
+            .current_media_session_volume()
+            .unwrap_or((volume_01, muted));
+        build_island_media_activity(&snap, Some(&lyric_window), "", eff_vol, eff_muted, now_ms)
     }
 
     /// Re-evaluates the active media activity (progress + lyrics) and pushes it to `ShellRuntime`
@@ -680,7 +687,11 @@ impl IslandModuleHub {
             m.volume_01 = f32::from(clamped) / 100.0;
             m.muted = false;
         }
-        if let Some(rt) = self.upgrade_runtime() {
+        // Prefer per-app CoreAudio session volume for the active media player; fall back to
+        // master volume only when no matching session is present.
+        if !self.audio_bridge.set_current_media_volume_percent(clamped)
+            && let Some(rt) = self.upgrade_runtime()
+        {
             rt.island_set_media_volume_percent(clamped);
         }
         self.push_live_media_to_runtime();
@@ -688,6 +699,13 @@ impl IslandModuleHub {
     }
 
     pub(super) fn handle_media_toggle_mute(&self) -> bool {
+        if let Some(next_muted) = self.audio_bridge.toggle_current_media_mute() {
+            let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
+            m.muted = next_muted;
+            drop(m);
+            self.push_live_media_to_runtime();
+            return true;
+        }
         let next_muted = {
             let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
             m.muted = !m.muted;
@@ -698,6 +716,24 @@ impl IslandModuleHub {
         }
         self.push_live_media_to_runtime();
         true
+    }
+
+    pub(super) fn handle_media_set_app_volume(&self, group_id: u64, percent: u8) -> bool {
+        let ok = self
+            .audio_bridge
+            .set_app_volume_percent(group_id, percent.min(100));
+        if ok {
+            self.push_live_media_to_runtime();
+        }
+        ok
+    }
+
+    pub(super) fn handle_media_toggle_app_mute(&self, group_id: u64) -> bool {
+        let ok = self.audio_bridge.toggle_app_mute(group_id).is_some();
+        if ok {
+            self.push_live_media_to_runtime();
+        }
+        ok
     }
 
     pub(super) fn handle_media_toggle_island_lyrics(&self) -> bool {

@@ -370,6 +370,7 @@ pub enum Label {
     ShotRecordAudio,
     ShotRecordShowCursor,
     ShotRecordShowHud,
+    ShotRecordShowSelectionBorder,
     ShortcutCaptureScreenshot,
     NanoMonitor,
     MonitorGeneral,

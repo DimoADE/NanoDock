@@ -1,6 +1,6 @@
 //! Verifies NanoIsland expanded pages render beyond legacy 3/4-item scroll truncation caps.
 
-use rune::{Env, Runtime};
+use rune::{Env, Mods, Runtime, WheelEvent};
 use shell_island_core::{
     AiAgentEntry, AiAgentKind, AiAgentStatus, AiProviderKind, AiQuotaEntry, ClipboardItem,
     ClipboardKind, ImAppKind, ImUnreadEntry, ListeningPortEntry, MailSummary, ShelfFileEntry,
@@ -9,7 +9,8 @@ use shell_island_core::{
 use shell_ui::island::{
     ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES,
     ISLAND_PAGE_MAIL, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_SHELF,
-    IslandPhase, NanoIslandConfig, NanoIslandState, NanoIslandV2Config, nano_island_window_view,
+    IslandExpandTrigger, IslandPhase, NanoIslandConfig, NanoIslandState, NanoIslandV2Config,
+    nano_island_window_view,
 };
 
 #[test]
@@ -157,4 +158,245 @@ fn nano_island_expanded_pages_render_past_legacy_scroll_caps() {
 
     let rt = render_page(s, ISLAND_PAGE_MAIL, |_| {});
     assert!(rt.find("island-mail-row-7").is_some());
+}
+
+#[test]
+fn list_island_wheel_scrolls_list_while_header_dots_and_shift_flip_pages() {
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+    s.canvas_size_dip = (520.0, 340.0);
+    s.active_tab_widget_id = Some(ISLAND_PAGE_CLIPBOARD.to_owned());
+    s.hub.shelf.clipboard_items = (0..14)
+        .map(|i| ClipboardItem {
+            id: format!("c{i}"),
+            kind: ClipboardKind::Text,
+            preview: format!("clipboard-entry-{i}"),
+            payload: format!("clipboard-entry-{i}"),
+            source_app: "Editor".into(),
+            pinned: false,
+            captured_unix_secs: 0,
+        })
+        .collect();
+
+    let mut rt = Runtime::new(s, nano_island_window_view, (520.0, 340.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let (scroll_x, scroll_y) = rt.find("island-clip-scroll").expect("clipboard scroll viewport");
+    let before_top = rt.find("island-clip-row-0").expect("first clip row").1;
+
+    // 1. Plain vertical wheel inside the clipboard list runs through the real `on_wheel` chain,
+    //    declines page flipping, and scrolls the native clipboard list instead.
+    rt.wheel_xy(scroll_x, scroll_y, 0.0, -80.0);
+    for _ in 0..12 {
+        rt.frame(0.016);
+    }
+    assert_eq!(
+        rt.state.active_page_id(),
+        ISLAND_PAGE_CLIPBOARD,
+        "vertical wheel inside clipboard list must scroll the list, not flip island pages"
+    );
+    let after_top = rt.find("island-clip-row-0").expect("first clip row after scroll").1;
+    assert!(
+        after_top < before_top - 4.0,
+        "clipboard scroll list must actually move upward on wheel down: before={before_top}, after={after_top}"
+    );
+
+    // Let Rune's 0.1s unphased wheel gesture end cleanly before starting the next gesture.
+    rt.frame(0.35);
+
+    // 2. Vertical wheel on the expanded header flips pages cleanly even on a list page.
+    let (hdr_x, hdr_y) = rt.find("island-expanded-header").expect("expanded header");
+    rt.wheel_xy(hdr_x, hdr_y, 0.0, -40.0);
+    rt.frame(0.016);
+    assert_ne!(
+        rt.state.active_page_id(),
+        ISLAND_PAGE_CLIPBOARD,
+        "wheel over expanded header must flip to the next island page"
+    );
+
+    // 3. Switch back to Clipboard and verify Shift + wheel and horizontal wheel flip pages anywhere.
+    rt.state.active_tab_widget_id = Some(ISLAND_PAGE_CLIPBOARD.to_owned());
+    rt.frame(0.35);
+    let shift_mods = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(scroll_x, scroll_y).mods(shift_mods));
+    rt.frame(0.016);
+    assert_ne!(
+        rt.state.active_page_id(),
+        ISLAND_PAGE_CLIPBOARD,
+        "Shift + wheel over list body must flip island pages"
+    );
+
+    rt.state.active_tab_widget_id = Some(ISLAND_PAGE_CLIPBOARD.to_owned());
+    rt.frame(0.35);
+    rt.wheel_xy(scroll_x, scroll_y, -40.0, 0.0);
+    rt.frame(0.016);
+    assert_ne!(
+        rt.state.active_page_id(),
+        ISLAND_PAGE_CLIPBOARD,
+        "horizontal wheel over list body must flip island pages"
+    );
+
+    // 4. Plain vertical wheel on non-list Hardware Overview still flips pages.
+    rt.state.active_tab_widget_id = Some(ISLAND_PAGE_PERFORMANCE.to_owned());
+    rt.state.hub.perf.active_subtab = 0;
+    rt.frame(0.35);
+    assert!(!rt.state.active_page_has_scroll_list());
+    rt.wheel_xy(scroll_x, scroll_y, 0.0, -40.0);
+    rt.frame(0.016);
+    assert_ne!(rt.state.active_page_id(), ISLAND_PAGE_PERFORMANCE);
+}
+
+#[test]
+fn ai_quota_page_hides_unfound_local_agents() {
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+    s.canvas_size_dip = (520.0, 340.0);
+    s.active_tab_widget_id = Some(ISLAND_PAGE_AI_QUOTA.to_owned());
+
+    s.hub.ai.quotas = vec![
+        AiQuotaEntry {
+            account_id: "auto:antigravity".into(),
+            provider: AiProviderKind::Antigravity,
+            label: "Antigravity".into(),
+            accent_rgb: [99, 102, 241],
+            pin_on_resident_bar: true,
+            primary_remaining_01: Some(0.92),
+            primary_text: "5h 剩余 92%".into(),
+            secondary_text: String::new(),
+            reset_countdown_text: "3h".into(),
+            quota_bars: Vec::new(),
+            healthy: true,
+            error_hint: None,
+            updated_unix_secs: 100,
+        },
+        AiQuotaEntry {
+            account_id: "auto:claude:local".into(),
+            provider: AiProviderKind::Claude,
+            label: "Claude 本地".into(),
+            accent_rgb: [217, 119, 87],
+            pin_on_resident_bar: false,
+            primary_remaining_01: None,
+            primary_text: "未检测到本地缓存".into(),
+            secondary_text: String::new(),
+            reset_countdown_text: String::new(),
+            quota_bars: Vec::new(),
+            healthy: false,
+            error_hint: Some("未找到本机 Claude Desktop / Claude Code 只读用量缓存".into()),
+            updated_unix_secs: 100,
+        },
+    ];
+
+    let mut rt = Runtime::new(s.clone(), nano_island_window_view, (520.0, 340.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("island-ai-quota-row-0").is_some());
+    assert!(
+        rt.find("island-ai-quota-row-1").is_none(),
+        "missing local agent entry must not be rendered on the AI Quota page"
+    );
+
+    // When all entries are unfound local agents, show the clean empty state.
+    s.hub.ai.quotas.remove(0);
+    let mut rt_empty = Runtime::new(s, nano_island_window_view, (520.0, 340.0), Env::new(true, 1.0));
+    rt_empty.frame(0.0);
+    assert!(rt_empty.find("island-ai-quotas-empty").is_some());
+}
+
+#[test]
+fn hardware_overview_renders_four_nanomonitor_units_without_separators() {
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+    s.canvas_size_dip = (520.0, 340.0);
+    s.active_tab_widget_id = Some(ISLAND_PAGE_PERFORMANCE.to_owned());
+    s.hub.perf.active_subtab = 0;
+    s.hub.perf.cpu_percent = 28.0;
+    s.hub.perf.cpu_kernel_percent = 6.0;
+    s.hub.perf.cpu_history = vec![20.0, 24.0, 28.0];
+    s.hub.perf.cpu_kernel_history = vec![4.0, 5.0, 6.0];
+    s.hub.perf.mem_used_bytes = 16 * 1024 * 1024 * 1024;
+    s.hub.perf.mem_total_bytes = 32 * 1024 * 1024 * 1024;
+    s.hub.perf.mem_history = vec![48.0, 49.0, 50.0];
+    s.hub.perf.gpu_percent = 18.0;
+    s.hub.perf.gpu_history = vec![12.0, 15.0, 18.0];
+    s.hub.perf.disk_read_bps = 40 * 1024 * 1024;
+    s.hub.perf.disk_write_bps = 12 * 1024 * 1024;
+    s.hub.perf.disk_read_history = vec![20.0, 30.0, 40.0];
+    s.hub.perf.disk_write_history = vec![5.0, 8.0, 12.0];
+
+    let mut rt = Runtime::new(s, nano_island_window_view, (520.0, 340.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for key in [
+        "island-perf-overview",
+        "island-perf-cpu",
+        "island-perf-cpu-spark",
+        "island-perf-mem",
+        "island-perf-mem-spark",
+        "island-perf-mem-bar",
+        "island-perf-gpu",
+        "island-perf-gpu-spark",
+        "island-perf-disk",
+        "island-perf-disk-spark",
+    ] {
+        assert!(rt.find(key).is_some(), "missing NanoMonitor overview unit element {key}");
+    }
+}
+
+#[test]
+fn three_phase_morph_animation_preserves_unified_shell_overshoot_and_zero_fps_settle() {
+    let mut s = NanoIslandState::new(NanoIslandConfig {
+        expand_trigger: IslandExpandTrigger::ClickOnly,
+        ..NanoIslandConfig::default()
+    });
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.canvas_size_dip = s.fixed_canvas_size_dip();
+    s.phase = IslandPhase::HiddenEdge;
+    s.edge_reveal.snap(0.0);
+    s.expand_progress.snap(0.0);
+
+    // Wake HiddenEdge -> Compact and confirm elastic spring animates smoothly without sudden cut.
+    assert!(s.wake_from_edge_proximity());
+    let mut saw_reveal_overshoot = false;
+    let mut mid_reveal_rect = None;
+    for i in 0..180 {
+        let step = s.step(1.0 / 60.0);
+        if i == 3 {
+            mid_reveal_rect = Some(s.current_capsule_rect_dip(s.canvas_size_dip.0, s.canvas_size_dip.1));
+        }
+        if s.edge_reveal.value() > 1.002 {
+            saw_reveal_overshoot = true;
+        }
+        if !step.needs_frame {
+            break;
+        }
+    }
+    assert!(saw_reveal_overshoot, "HiddenEdge -> Compact should exhibit gentle Apple spring overshoot");
+    assert!(mid_reveal_rect.is_some());
+
+    // Expand Compact -> Expanded and confirm subtle overshoot + smooth settle to 0 FPS.
+    s.toggle_expand();
+    let (exp_w, _) = s.expanded_size_dip();
+    let mut max_w = 0.0_f32;
+    let mut settled = false;
+    for _ in 0..240 {
+        let step = s.step(1.0 / 60.0);
+        let rect = s.current_capsule_rect_dip(s.canvas_size_dip.0, s.canvas_size_dip.1);
+        max_w = max_w.max(rect[2]);
+        if !step.needs_frame {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "Expanded spring must settle cleanly to 0 FPS");
+    assert!(
+        max_w > exp_w + 1.0 && max_w <= s.canvas_size_dip.0,
+        "Compact -> Expanded should allow gentle elastic overshoot within canvas: max_w={max_w}, exp_w={exp_w}"
+    );
 }

@@ -169,7 +169,10 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         root = root.child(render_dragged_pill_content(s, &palette, drag));
     }
 
-    let primary = if s.phase == IslandPhase::HiddenEdge && s.edge_reveal.value() <= 0.15 {
+    let primary = if s.phase == IslandPhase::HiddenEdge
+        && !s.edge_reveal.is_animating()
+        && s.edge_reveal.value() <= 0.01
+    {
         render_hidden_edge_strip(s, &palette, rect)
     } else {
         render_unified_primary_shell(s, &palette, rect)
@@ -347,9 +350,188 @@ fn render_dragged_pill_content(
         )
 }
 
-/// Renders a single persistent primary shell (`island-primary-shell`) across `Compact <-> Expanded`
-/// transitions so outer surface chrome, backdrop material, and `EdgeNotch` concave ears never
-/// remount or flash while compact and expanded inner content smoothly crossfade.
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn morph_origin_for_dock(dock_mode: super::state::IslandDockMode) -> (f32, f32) {
+    match dock_mode {
+        super::state::IslandDockMode::TopMenubarFusion
+        | super::state::IslandDockMode::TopFloating => (0.5, 0.0),
+        super::state::IslandDockMode::BottomEdge => (0.5, 1.0),
+        super::state::IslandDockMode::LeftVertical => (0.0, 0.5),
+        super::state::IslandDockMode::RightVertical => (1.0, 0.5),
+    }
+}
+
+#[inline]
+fn anchored_layer_pos(
+    dock_mode: super::state::IslandDockMode,
+    shell_w: f32,
+    shell_h: f32,
+    layer_w: f32,
+    layer_h: f32,
+) -> (f32, f32) {
+    match dock_mode {
+        super::state::IslandDockMode::TopMenubarFusion
+        | super::state::IslandDockMode::TopFloating => ((shell_w - layer_w) * 0.5, 0.0),
+        super::state::IslandDockMode::BottomEdge => ((shell_w - layer_w) * 0.5, shell_h - layer_h),
+        super::state::IslandDockMode::LeftVertical => (0.0, (shell_h - layer_h) * 0.5),
+        super::state::IslandDockMode::RightVertical => (shell_w - layer_w, (shell_h - layer_h) * 0.5),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MorphFrame {
+    w: f32,
+    h: f32,
+    reveal_t: f32,
+    expand_t: f32,
+    compact_opacity: f32,
+    expanded_opacity: f32,
+    strip_blend_opacity: f32,
+    show_compact: bool,
+    show_expanded: bool,
+    expanded_interactive: bool,
+}
+
+impl MorphFrame {
+    fn compute(s: &NanoIslandState, w: f32, h: f32) -> Self {
+        let expand_t = s.expand_progress.value().clamp(0.0, 1.0);
+        let reveal_t = s.edge_reveal.value().clamp(0.0, 1.0);
+        let reveal_opacity = if s.reduce_motion {
+            if reveal_t > 0.15 { 1.0 } else { 0.0 }
+        } else {
+            smoothstep(0.18, 0.78, reveal_t)
+        };
+        let strip_blend_opacity = if s.reduce_motion || expand_t > 0.05 {
+            0.0
+        } else {
+            smoothstep(0.32, 0.0, reveal_t)
+        };
+        let expanded_interactive =
+            expand_t > 0.35 || (s.phase == IslandPhase::Expanded && s.reduce_motion);
+        let show_expanded = if s.reduce_motion {
+            s.phase == IslandPhase::Expanded
+        } else {
+            expand_t > 0.24
+        };
+        let show_compact = if s.reduce_motion {
+            s.phase != IslandPhase::Expanded
+        } else {
+            expand_t < 0.48 && reveal_t > 0.16
+        };
+        let compact_opacity = if s.reduce_motion {
+            reveal_opacity
+        } else {
+            reveal_opacity.min(smoothstep(0.48, 0.16, expand_t))
+        };
+        let expanded_opacity = if s.reduce_motion {
+            1.0
+        } else {
+            smoothstep(0.24, 0.70, expand_t)
+        };
+        Self {
+            w,
+            h,
+            reveal_t,
+            expand_t,
+            compact_opacity,
+            expanded_opacity,
+            strip_blend_opacity,
+            show_compact,
+            show_expanded,
+            expanded_interactive,
+        }
+    }
+}
+
+fn render_morph_compact_layer(s: &NanoIslandState, palette: &IslandPalette, m: MorphFrame) -> El {
+    let (target_cw, target_ch) = s.compact_size_dip();
+    let (cw, ch) = if s.reduce_motion || (m.reveal_t >= 0.995 && m.expand_t <= 0.005) {
+        (m.w, m.h)
+    } else {
+        (target_cw, target_ch)
+    };
+    let (cx, cy) = if (cw - m.w).abs() < 0.25 && (ch - m.h).abs() < 0.25 {
+        (0.0, 0.0)
+    } else if m.expand_t > 0.01 {
+        anchored_layer_pos(s.config.dock_mode, m.w, m.h, cw, ch)
+    } else {
+        ((m.w - cw) * 0.5, (m.h - ch) * 0.5)
+    };
+    let compact_inner = if s.config.dock_mode.is_vertical() {
+        render_vertical_inner(s, palette, cw, ch)
+    } else {
+        render_compact_inner(s, palette, cw, ch)
+    };
+    let compact_scale = if s.reduce_motion {
+        1.0
+    } else {
+        let reveal_scale = 0.88 + 0.12 * smoothstep(0.18, 0.92, m.reveal_t);
+        let exit_scale = 1.0 - 0.05 * smoothstep(0.05, 0.48, m.expand_t);
+        reveal_scale * exit_scale
+    };
+    let mut layer = el()
+        .key("island-compact-layer")
+        .absolute(cx, cy)
+        .size(cw, ch)
+        .opacity(m.compact_opacity)
+        .motion(Spring::NONE)
+        .child(compact_inner);
+    if (compact_scale - 1.0).abs() > 0.002 {
+        layer = layer.origin(0.5, 0.5).scale(compact_scale);
+    }
+    if m.expanded_interactive {
+        layer = layer.inert();
+    }
+    layer
+}
+
+fn render_morph_expanded_layer(s: &NanoIslandState, palette: &IslandPalette, m: MorphFrame) -> El {
+    let (target_ew, target_eh) = s.expanded_size_dip();
+    let (ew, eh) = if s.reduce_motion || m.expand_t >= 0.995 {
+        (m.w, m.h)
+    } else {
+        (target_ew, target_eh)
+    };
+    let (ex, ey) = if (ew - m.w).abs() < 0.25 && (eh - m.h).abs() < 0.25 {
+        (0.0, 0.0)
+    } else {
+        anchored_layer_pos(s.config.dock_mode, m.w, m.h, ew, eh)
+    };
+    let (origin_x, origin_y) = morph_origin_for_dock(s.config.dock_mode);
+    let expanded_scale = if s.reduce_motion {
+        1.0
+    } else {
+        0.92 + 0.08 * smoothstep(0.15, 0.88, m.expand_t)
+    };
+    let mut layer = el()
+        .key("island-expanded-layer")
+        .absolute(ex, ey)
+        .size(ew, eh)
+        .opacity(m.expanded_opacity)
+        .motion(Spring::NONE)
+        .child(render_expanded_inner(s, palette, ew));
+    if (expanded_scale - 1.0).abs() > 0.002 {
+        layer = layer.origin(origin_x, origin_y).scale(expanded_scale);
+    }
+    if !m.expanded_interactive {
+        layer = layer.inert();
+    }
+    layer
+}
+
+/// Renders a single persistent primary shell (`island-primary-shell`) across
+/// `HiddenEdge <-> Compact <-> Expanded` transitions so outer surface chrome, backdrop material,
+/// and `EdgeNotch` concave ears never remount or flash while fixed-layout compact and expanded
+/// inner layers crossfade with gentle scale morphing and zero per-frame reflow thrashing.
 fn render_unified_primary_shell(
     s: &NanoIslandState,
     palette: &IslandPalette,
@@ -360,30 +542,8 @@ fn render_unified_primary_shell(
     let dark = s.effective_dark();
     let effective_notch = s.is_effective_edge_notch();
     let corner_r = s.capsule_corner_radius_dip(rect);
-    let expand_t = s.expand_progress.value().clamp(0.0, 1.0);
-    let reveal_opacity = ((s.edge_reveal.value() - 0.15) / 0.85).clamp(0.0, 1.0);
-
-    let expanded_interactive = expand_t > 0.35 || (s.phase == IslandPhase::Expanded && s.reduce_motion);
-    let show_expanded = if s.reduce_motion {
-        s.phase == IslandPhase::Expanded
-    } else {
-        expand_t > 0.25
-    };
-    let show_compact = if s.reduce_motion {
-        s.phase != IslandPhase::Expanded
-    } else {
-        expand_t < 0.45
-    };
-    let compact_opacity = if s.reduce_motion {
-        reveal_opacity
-    } else {
-        reveal_opacity.min(((0.45 - expand_t) / 0.25).clamp(0.0, 1.0))
-    };
-    let expanded_opacity = if s.reduce_motion {
-        1.0
-    } else {
-        ((expand_t - 0.25) / 0.35).clamp(0.0, 1.0)
-    };
+    let m = MorphFrame::compute(s, w, h);
+    let expanded_interactive = m.expanded_interactive;
 
     let mut base = el()
         .key("island-primary-shell")
@@ -401,8 +561,14 @@ fn render_unified_primary_shell(
             }
             tx.wake_after(std::time::Duration::ZERO);
         })
-        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
-            if state.handle_wheel_page_flip(ev.dy, tx.clock()) {
+        .on_wheel(move |state: &mut NanoIslandState, ev, tx: &mut Tx| {
+            let handled = if expanded_interactive {
+                state.handle_expanded_shell_wheel(ev.dx, ev.dy, ev.mods.shift, tx.clock())
+            } else {
+                let delta = if ev.dx.abs() > ev.dy.abs() { ev.dx } else { ev.dy };
+                state.handle_wheel_page_flip(delta, tx.clock())
+            };
+            if handled {
                 tx.wake_after(std::time::Duration::ZERO);
                 true
             } else {
@@ -437,37 +603,23 @@ fn render_unified_primary_shell(
         .clip_rounded(corner_r)
         .motion(Spring::NONE);
 
-    if show_compact {
-        let compact_inner = if s.config.dock_mode.is_vertical() {
-            render_vertical_inner(s, palette, w, h)
-        } else {
-            render_compact_inner(s, palette, w, h)
-        };
-        let mut layer = el()
-            .key("island-compact-layer")
-            .absolute(0.0, 0.0)
-            .size(w, h)
-            .opacity(compact_opacity)
-            .motion(Spring::NONE)
-            .child(compact_inner);
-        if expanded_interactive {
-            layer = layer.inert();
-        }
-        content_clip = content_clip.child(layer);
+    if m.strip_blend_opacity > 0.01 {
+        content_clip = content_clip.child(
+            el().key("island-strip-morph-veil")
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .radius(corner_r)
+                .fill(palette.edge_strip_fill)
+                .opacity(m.strip_blend_opacity)
+                .motion(Spring::NONE)
+                .inert(),
+        );
     }
-
-    if show_expanded {
-        let mut layer = el()
-            .key("island-expanded-layer")
-            .absolute(0.0, 0.0)
-            .size(w, h)
-            .opacity(expanded_opacity)
-            .motion(Spring::NONE)
-            .child(render_expanded_inner(s, palette, w));
-        if !expanded_interactive {
-            layer = layer.inert();
-        }
-        content_clip = content_clip.child(layer);
+    if m.show_compact {
+        content_clip = content_clip.child(render_morph_compact_layer(s, palette, m));
+    }
+    if m.show_expanded {
+        content_clip = content_clip.child(render_morph_expanded_layer(s, palette, m));
     }
 
     if is_liquid_bridge_covering_main(s) {

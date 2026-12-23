@@ -269,7 +269,7 @@ fn detached_slots_clamp_cleanly_when_secondary_monitor_disconnects() {
 
 #[test]
 fn all_thirty_headless_island_scenes_build_and_resolve_sizes() {
-    assert_eq!(ISLAND_SCENES.len(), 52);
+    assert_eq!(ISLAND_SCENES.len(), 60);
     for &(name, apply) in ISLAND_SCENES {
         let mut st = NanoIslandState::default();
         apply(&mut st);

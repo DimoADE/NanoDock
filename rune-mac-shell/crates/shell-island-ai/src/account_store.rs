@@ -25,6 +25,35 @@ pub fn default_accounts_storage_path() -> PathBuf {
     base.join("rune-mac-shell").join(DEFAULT_ACCOUNTS_FILE_NAME)
 }
 
+/// Returns `true` when `acc` is a purely auto-discovered local account without custom overrides.
+pub(crate) fn is_pure_auto_discovered(acc: &AiAccountConfig) -> bool {
+    acc.account_id.starts_with("auto:")
+        && acc.local_cache_override.is_none()
+        && acc.custom_endpoint.is_none()
+        && acc.relay.is_none()
+}
+
+/// Returns `true` when a failed quota probe indicates the local AI client/cache is missing.
+pub(crate) fn is_missing_local_agent_quota(entry: &AiQuotaEntry) -> bool {
+    if entry.healthy || entry.primary_remaining_01.is_some() || !entry.quota_bars.is_empty() {
+        return false;
+    }
+    let combined = format!(
+        "{} {}",
+        entry.primary_text.trim(),
+        entry.error_hint.as_deref().unwrap_or("").trim()
+    );
+    const MISSING_MARKERS: &[&str] = &[
+        "未检测到本地缓存",
+        "未检测到",
+        "未找到本机",
+        "未找到",
+        "未登录 / 未配置",
+        "not found",
+    ];
+    MISSING_MARKERS.iter().any(|m| combined.contains(m))
+}
+
 /// Discovers locally installed & logged-in AI CLIs / readable quota caches without mutating files.
 pub fn discover_local_ai_accounts() -> Vec<AiAccountConfig> {
     let mut discovered = Vec::new();

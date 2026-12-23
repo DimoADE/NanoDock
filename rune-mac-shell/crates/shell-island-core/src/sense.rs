@@ -131,9 +131,100 @@ pub struct SysPerfSnapshot {
     pub top_processes: Vec<TopProcessEntry>,
     pub dev_ports: Vec<ListeningPortEntry>,
     pub proxy: NetworkProxySummary,
+
+    // Rich NanoMonitor-aligned CPU telemetry
+    #[serde(default)]
+    pub cpu_model: String,
+    #[serde(default)]
+    pub cpu_kernel_percent: f32,
+    #[serde(default)]
+    pub cpu_freq_ghz: Option<f32>,
+    #[serde(default)]
+    pub cpu_temp_c: Option<f32>,
+    #[serde(default)]
+    pub cpu_power_w: Option<f32>,
+    #[serde(default)]
+    pub cpu_p_cores: u32,
+    #[serde(default)]
+    pub cpu_e_cores: u32,
+    #[serde(default)]
+    pub cpu_logical_cores: u32,
+    #[serde(default)]
+    pub cpu_peak_core_index: u32,
+    #[serde(default)]
+    pub cpu_peak_core_percent: f32,
+    #[serde(default)]
+    pub cpu_history: Vec<f32>,
+    #[serde(default)]
+    pub cpu_kernel_history: Vec<f32>,
+
+    // Rich NanoMonitor-aligned Memory telemetry
+    #[serde(default)]
+    pub mem_used_bytes: u64,
+    #[serde(default)]
+    pub mem_total_bytes: u64,
+    #[serde(default)]
+    pub mem_cached_bytes: u64,
+    #[serde(default)]
+    pub mem_compressed_bytes: u64,
+    #[serde(default)]
+    pub mem_committed_bytes: u64,
+    #[serde(default)]
+    pub mem_commit_limit_bytes: u64,
+    #[serde(default)]
+    pub mem_speed_mhz: Option<u32>,
+    /// Memory pressure classification (`0 = Normal`, `1 = Warning`, `2 = Critical`).
+    #[serde(default)]
+    pub mem_pressure: u8,
+    #[serde(default)]
+    pub mem_history: Vec<f32>,
+
+    // Rich NanoMonitor-aligned GPU telemetry
+    #[serde(default)]
+    pub gpu_name: String,
+    #[serde(default)]
+    pub gpu_engine_3d_percent: f32,
+    #[serde(default)]
+    pub gpu_engine_video_percent: f32,
+    #[serde(default)]
+    pub gpu_engine_copy_percent: f32,
+    #[serde(default)]
+    pub gpu_temp_c: Option<f32>,
+    #[serde(default)]
+    pub gpu_power_w: Option<f32>,
+    #[serde(default)]
+    pub gpu_vram_used_bytes: u64,
+    #[serde(default)]
+    pub gpu_vram_budget_bytes: u64,
+    #[serde(default)]
+    pub gpu_shared_vram_used_bytes: u64,
+    #[serde(default)]
+    pub gpu_history: Vec<f32>,
+
+    // Rich NanoMonitor-aligned Disk telemetry
+    #[serde(default)]
+    pub disk_read_bps: u64,
+    #[serde(default)]
+    pub disk_write_bps: u64,
+    #[serde(default)]
+    pub disk_drive_count: u32,
+    #[serde(default)]
+    pub disk_primary_name: String,
+    #[serde(default)]
+    pub disk_primary_active_percent: f32,
+    #[serde(default)]
+    pub disk_primary_temp_c: Option<f32>,
+    #[serde(default)]
+    pub disk_primary_wear_percent: Option<u8>,
+    #[serde(default)]
+    pub disk_primary_avg_latency_ms: f32,
+    #[serde(default)]
+    pub disk_read_history: Vec<f32>,
+    #[serde(default)]
+    pub disk_write_history: Vec<f32>,
 }
 
-/// Ecosystem long-running background task surfaced as an island Live Activity ring.
+/// Ecosystem or external CLI long-running background task surfaced as an island Live Activity ring.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveActivityKind {
@@ -142,6 +233,8 @@ pub enum LiveActivityKind {
     FileCopy,
     AppUpdate,
     AppClean,
+    Build,
+    Script,
 }
 
 /// Single live task progress entry in `LiveActivityBus`.
@@ -153,6 +246,18 @@ pub struct LiveActivityEntry {
     pub detail: String,
     pub progress_01: f32,
     pub cancellable: bool,
+}
+
+/// Per-application audio volume/mute row surfaced in the Media island's live volume mixer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioAppSessionEntry {
+    pub group_id: u64,
+    pub name: String,
+    pub volume_01: f32,
+    pub muted: bool,
+    pub active: bool,
+    #[serde(default)]
+    pub is_current_media: bool,
 }
 
 /// Read-only snapshot for Wireless Peripherals, IM Unread, and Privacy Indicators.

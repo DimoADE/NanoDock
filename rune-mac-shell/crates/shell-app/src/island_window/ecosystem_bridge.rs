@@ -17,12 +17,12 @@ use shell_archive::{CompressFormat, CompressLevel, CompressSpec, SplitPreset, Ta
 use shell_capture::{RgbaBuffer, copy_image_to_clipboard, recognize_rgba};
 use shell_island_core::{
     AiAction, AiAgentStatus, CalendarEvent, DailyAction, IslandAction, IslandHubSnapshot,
-    IslandServiceProvider, ListeningPortEntry, LiveActivityEntry, LiveActivityKind, MailAction,
-    MailDetail, NetworkProxySummary, SenseAction, ShelfAction, SysPerfSnapshot, TopProcessEntry,
+    IslandServiceProvider, LiveActivityEntry, LiveActivityKind, MailAction, MailDetail,
+    NetworkProxySummary, SenseAction, ShelfAction,
 };
 use shell_island_daily::lunar_short_label;
 use shell_island_shelf::ShelfEcosystemBridge;
-use shell_sysmon::{SampleOptions, SysmonSampler, SystemSnapshot};
+use shell_sysmon::SystemSnapshot;
 use shell_win32::{
     copy_text_to_clipboard, is_protected_system_process, local_utc_offset_secs,
     nt_query_process_image_path_by_pid, open_path_safely, reveal_in_explorer,
@@ -309,98 +309,6 @@ pub(crate) fn is_protected_dev_port_pid(pid: u32) -> bool {
                 .iter()
                 .any(|blocked| blocked.eq_ignore_ascii_case(name))
         })
-}
-
-/// Samples a fresh [`SysPerfSnapshot`] directly from `shell-sysmon` (`SysmonSampler`) plus
-/// lightweight network/TUN summary and cached RTT/GeoIP telemetry from `ShellRuntime`.
-pub(crate) fn sample_sys_perf_snapshot(
-    sampler: &mut SysmonSampler,
-    active_subtab: u8,
-    include_details: bool,
-    runtime: Option<&ShellRuntime>,
-    network_probe: &NetworkProbeSnapshot,
-) -> SysPerfSnapshot {
-    let snap: SystemSnapshot = if include_details {
-        sampler.sample_l1(SampleOptions {
-            include_processes: true,
-            include_static_meta: false,
-            include_ports: true,
-            include_gpu_disk: true,
-            include_nvme_health: false,
-            include_cmdline: false,
-            include_startup: false,
-            include_services: false,
-            include_cpu_temp: false,
-        })
-    } else {
-        sampler.sample_l0()
-    };
-
-    let mut top_procs = snap.processes.clone();
-    top_procs.sort_by(|a, b| {
-        b.cpu_percent
-            .total_cmp(&a.cpu_percent)
-            .then_with(|| b.working_set_bytes.cmp(&a.working_set_bytes))
-    });
-    let top_processes: Vec<TopProcessEntry> = top_procs
-        .into_iter()
-        .take(6)
-        .map(|p| TopProcessEntry {
-            pid: p.pid,
-            name: p.name,
-            cpu_percent: p.cpu_percent,
-            memory_mb: (p.working_set_bytes / (1024 * 1024)) as u32,
-        })
-        .collect();
-
-    let mut ports: Vec<ListeningPortEntry> = snap
-        .network
-        .ports
-        .iter()
-        .filter(|p| {
-            p.local_port > 0
-                && p.pid > 4
-                && (p.state.eq_ignore_ascii_case("LISTEN") || p.state.is_empty())
-        })
-        .map(|p| ListeningPortEntry {
-            protocol: p.protocol.as_str().to_owned(),
-            port: p.local_port,
-            pid: p.pid,
-            process_name: p.process_name.clone(),
-        })
-        .collect();
-    ports.sort_by_key(|p| (p.port, p.pid));
-    ports.dedup_by(|a, b| a.port == b.port && a.pid == b.pid && a.protocol == b.protocol);
-    ports.truncate(12);
-
-    let proxy = build_network_proxy_summary(&snap, runtime, network_probe);
-    let mem_used_gb = snap.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let mem_total_gb = snap.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let vram_text = if snap.gpu.dedicated_total_bytes > 0 {
-        let used = snap.gpu.dedicated_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let total = snap.gpu.dedicated_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        format!("{used:.1}/{total:.1} GB")
-    } else {
-        "--".to_owned()
-    };
-    let disk_r = snap.disk.read_bytes_per_sec as f64 / (1024.0 * 1024.0);
-    let disk_w = snap.disk.write_bytes_per_sec as f64 / (1024.0 * 1024.0);
-
-    SysPerfSnapshot {
-        active_subtab,
-        cpu_percent: snap.cpu.total_percent,
-        gpu_percent: snap.gpu.usage_percent,
-        gpu_vram_text: vram_text,
-        memory_percent: snap.memory.usage_percent,
-        memory_text: format!("{mem_used_gb:.1}/{mem_total_gb:.1} GB"),
-        disk_percent: snap.disk.active_percent,
-        disk_io_text: format!("R {disk_r:.1} / W {disk_w:.1} MB/s"),
-        down_kbps: (snap.network.rx_bytes_per_sec as f64 / 1024.0) as f32,
-        up_kbps: (snap.network.tx_bytes_per_sec as f64 / 1024.0) as f32,
-        top_processes,
-        dev_ports: ports,
-        proxy,
-    }
 }
 
 fn is_tunnel_proxy_adapter_name(name: &str) -> bool {

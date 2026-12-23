@@ -211,6 +211,9 @@ impl NanoShotController {
         if let Some(history) = std::sync::OnceLock::get(&self.history) {
             history.sync_preferences(&prefs);
         }
+        if let Some(recorder) = std::sync::OnceLock::get(&self.recorder) {
+            recorder.sync_preferences(&prefs);
+        }
     }
 
     /// Synchronizes live global material (`LiquidGlass` vs `Frosted`, `Clear` vs `Tinted`, blur),

@@ -2,7 +2,9 @@
 //! coordination, v2 modular service hub, live activity bus, zero-redundancy data bridge, and
 //! headless `--snap` scene builders.
 
+pub(crate) mod audio_bridge;
 pub(crate) mod bridge;
+pub(crate) mod bridge_server;
 pub(crate) mod config;
 pub(crate) mod controller;
 pub(crate) mod data_bridge;
@@ -15,6 +17,7 @@ pub(crate) mod module_hub;
 pub(crate) mod module_hub_accounts;
 pub(crate) mod module_hub_dispatch;
 pub(crate) mod module_hub_media;
+pub(crate) mod perf_bridge;
 pub(crate) mod placement;
 pub(crate) mod scenes;
 

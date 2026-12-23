@@ -259,6 +259,7 @@ fn nanoshot_labels_and_strings_cover_all_four_locales_without_layout_units() {
         Label::ShotRecordAudio,
         Label::ShotRecordShowCursor,
         Label::ShotRecordShowHud,
+        Label::ShotRecordShowSelectionBorder,
         Label::ShortcutCaptureScreenshot,
         Label::ShortcutOpenShotHistory,
     ];

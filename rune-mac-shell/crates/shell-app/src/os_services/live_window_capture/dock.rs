@@ -3,6 +3,7 @@
 
 mod composite;
 mod crop;
+mod display_affinity;
 mod source;
 mod stream;
 mod wallpaper;

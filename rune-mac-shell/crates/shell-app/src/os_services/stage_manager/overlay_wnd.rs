@@ -33,8 +33,8 @@ use super::bus::{BusEvent, LockFreeShellBus};
 use super::flight_wnd::StageFlightCanvasWindow;
 use super::overlay_scene::{
     StageGpuShared, StageSidebarRenderInput, clear_swap_transparent, create_dcomp_swap_chain,
-    draw_stage_scene, position_stage_window_below_shell_overlays, prepare_swap_geometry,
-    recreate_swap_rtv, reveal_stage_window,
+    draw_stage_scene, hwnd_has_topmost_ex_style, position_stage_window_below_shell_overlays,
+    prepare_swap_geometry, recreate_swap_rtv, reveal_stage_window,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -61,6 +61,48 @@ struct SidebarWindowContext {
     slot_rects_px: Mutex<Vec<(i32, i32, i32, i32)>>,
     hit_slots_px: Mutex<Vec<StageFanHitSlotPx>>,
     drag_press: Mutex<Option<DragPressState>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SidebarZOrderCheck {
+    pub(super) was_visible: bool,
+    pub(super) skip_zorder_mutation: bool,
+    pub(super) screenshot_yielded: bool,
+    pub(super) geometry_changed: bool,
+    pub(super) prev_mode: SidebarWindowMode,
+    pub(super) next_mode: SidebarWindowMode,
+    pub(super) has_topmost_ex_style: bool,
+}
+
+/// Returns `true` when a visible stage sidebar lost `WS_EX_TOPMOST` while neither screenshot-yielded
+/// nor frozen for an external drag, so it must self-heal back into the topmost Z-band.
+#[inline]
+pub(super) fn needs_topmost_self_heal(
+    is_visible: bool,
+    skip_zorder_mutation: bool,
+    screenshot_yielded: bool,
+    has_topmost_ex_style: bool,
+) -> bool {
+    is_visible && !skip_zorder_mutation && !screenshot_yielded && !has_topmost_ex_style
+}
+
+/// Decides whether [`StageSidebarWindow::render_frame`] must call
+/// [`position_stage_window_below_shell_overlays`] after [`prepare_swap_geometry`].
+#[inline]
+pub(super) fn should_refresh_sidebar_zorder_in_render_frame(check: SidebarZOrderCheck) -> bool {
+    if !check.was_visible || check.skip_zorder_mutation || check.screenshot_yielded {
+        return false;
+    }
+    if needs_topmost_self_heal(
+        check.was_visible,
+        check.skip_zorder_mutation,
+        check.screenshot_yielded,
+        check.has_topmost_ex_style,
+    ) {
+        return true;
+    }
+    !check.geometry_changed
+        && (check.next_mode == SidebarWindowMode::WakeStrip || check.prev_mode != check.next_mode)
 }
 
 /// Compact per-monitor Stage Manager sidebar window (`184 DIP` expanded or `14×160 DIP` strip).
@@ -210,7 +252,7 @@ impl StageSidebarWindow {
     }
 
     pub(super) fn restore_zorder_below_shell(&self, anchors: &[isize]) {
-        if self.visible {
+        if self.visible && !shell_compositor::is_shell_overlay_screenshot_yielded() {
             position_stage_window_below_shell_overlays(
                 self.hwnd,
                 anchors,
@@ -251,15 +293,26 @@ impl StageSidebarWindow {
             was_visible,
             !input.skip_zorder_and_rgn_mutation,
         )?;
-        // When the window stays visible at the same bounds in `WakeStrip` mode (e.g. after a
-        // foreground app maximizes or gains focus), refresh its Z-order right below MenuBar/Dock
-        // so the thin wake strip can never be buried behind a newly focused window.
-        if was_visible
-            && !input.skip_zorder_and_rgn_mutation
-            && self.origin_phys == prev_origin
-            && self.size_phys == prev_size
-            && (input.mode == SidebarWindowMode::WakeStrip || prev_mode != input.mode)
-        {
+        let geometry_changed = self.origin_phys != prev_origin || self.size_phys != prev_size;
+        let screenshot_yielded = shell_compositor::is_shell_overlay_screenshot_yielded();
+        let has_topmost_ex_style =
+            if was_visible && !input.skip_zorder_and_rgn_mutation && !screenshot_yielded {
+                hwnd_has_topmost_ex_style(self.hwnd)
+            } else {
+                true
+            };
+        // When the window stays visible, refresh its Z-order right below MenuBar/Dock whenever
+        // `WS_EX_TOPMOST` was lost (self-heal after screenshot yield or external Z-order tamper)
+        // or when keeping `WakeStrip`/mode transitions above newly focused fullscreen windows.
+        if should_refresh_sidebar_zorder_in_render_frame(SidebarZOrderCheck {
+            was_visible,
+            skip_zorder_mutation: input.skip_zorder_and_rgn_mutation,
+            screenshot_yielded,
+            geometry_changed,
+            prev_mode,
+            next_mode: input.mode,
+            has_topmost_ex_style,
+        }) {
             position_stage_window_below_shell_overlays(
                 self.hwnd,
                 &input.shell_anchors,
@@ -753,4 +806,100 @@ fn client_to_screen_phys(hwnd: HWND, cx: i32, cy: i32) -> (i32, i32) {
         let _ = ClientToScreen(hwnd, &mut pt);
     }
     (pt.x, pt.y)
+}
+
+#[cfg(test)]
+mod topmost_self_heal_tests {
+    use super::*;
+
+    #[test]
+    fn needs_topmost_self_heal_requires_visible_unyielded_missing_topmost() {
+        assert!(needs_topmost_self_heal(true, false, false, false));
+        assert!(!needs_topmost_self_heal(true, false, false, true));
+        assert!(!needs_topmost_self_heal(false, false, false, false));
+        assert!(!needs_topmost_self_heal(true, true, false, false));
+        assert!(!needs_topmost_self_heal(true, false, true, false));
+    }
+
+    #[test]
+    fn render_frame_self_heals_missing_topmost_even_in_unchanged_expanded_mode() {
+        assert!(should_refresh_sidebar_zorder_in_render_frame(
+            SidebarZOrderCheck {
+                was_visible: true,
+                skip_zorder_mutation: false,
+                screenshot_yielded: false,
+                geometry_changed: false,
+                prev_mode: SidebarWindowMode::Expanded,
+                next_mode: SidebarWindowMode::Expanded,
+                has_topmost_ex_style: false,
+            }
+        ));
+        assert!(!should_refresh_sidebar_zorder_in_render_frame(
+            SidebarZOrderCheck {
+                was_visible: true,
+                skip_zorder_mutation: false,
+                screenshot_yielded: false,
+                geometry_changed: false,
+                prev_mode: SidebarWindowMode::Expanded,
+                next_mode: SidebarWindowMode::Expanded,
+                has_topmost_ex_style: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn render_frame_refreshes_wake_strip_and_mode_switches_when_bounds_unchanged() {
+        assert!(should_refresh_sidebar_zorder_in_render_frame(
+            SidebarZOrderCheck {
+                was_visible: true,
+                skip_zorder_mutation: false,
+                screenshot_yielded: false,
+                geometry_changed: false,
+                prev_mode: SidebarWindowMode::WakeStrip,
+                next_mode: SidebarWindowMode::WakeStrip,
+                has_topmost_ex_style: true,
+            }
+        ));
+        assert!(should_refresh_sidebar_zorder_in_render_frame(
+            SidebarZOrderCheck {
+                was_visible: true,
+                skip_zorder_mutation: false,
+                screenshot_yielded: false,
+                geometry_changed: false,
+                prev_mode: SidebarWindowMode::Expanded,
+                next_mode: SidebarWindowMode::WakeStrip,
+                has_topmost_ex_style: true,
+            }
+        ));
+        assert!(!should_refresh_sidebar_zorder_in_render_frame(
+            SidebarZOrderCheck {
+                was_visible: true,
+                skip_zorder_mutation: false,
+                screenshot_yielded: false,
+                geometry_changed: true,
+                prev_mode: SidebarWindowMode::WakeStrip,
+                next_mode: SidebarWindowMode::WakeStrip,
+                has_topmost_ex_style: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn render_frame_never_mutates_zorder_when_hidden_drag_frozen_or_yielded() {
+        for (was_visible, skip_zorder_mutation, screenshot_yielded) in
+            [(false, false, false), (true, true, false), (true, false, true)]
+        {
+            assert!(!should_refresh_sidebar_zorder_in_render_frame(
+                SidebarZOrderCheck {
+                    was_visible,
+                    skip_zorder_mutation,
+                    screenshot_yielded,
+                    geometry_changed: false,
+                    prev_mode: SidebarWindowMode::WakeStrip,
+                    next_mode: SidebarWindowMode::WakeStrip,
+                    has_topmost_ex_style: false,
+                }
+            ));
+        }
+    }
 }

@@ -282,7 +282,8 @@ impl NanoIslandState {
 
         let cw = canvas_w.max(1.0);
         let ch = canvas_h.max(1.0);
-        let reveal = self.edge_reveal.value().clamp(0.0, 1.0);
+        let reveal_raw = self.edge_reveal.value().clamp(0.0, 1.08);
+        let reveal = reveal_raw.clamp(0.0, 1.0);
         let (strip_w, strip_h) = if self.config.dock_mode.is_vertical() {
             (ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EDGE_STRIP_LONG_DIP)
         } else {
@@ -290,10 +291,15 @@ impl NanoIslandState {
         };
         let (compact_w, compact_h) = self.compact_size_dip();
         let (exp_w, exp_h) = self.expanded_size_dip();
-        let base_w = lerp(strip_w, compact_w, reveal);
-        let base_h = lerp(strip_h, compact_h, reveal);
-        let t = self.expand_progress.value().clamp(0.0, 1.0);
-        let (w, h) = (lerp(base_w, exp_w, t).min(cw), lerp(base_h, exp_h, t).min(ch));
+        let base_w = lerp(strip_w, compact_w, reveal_raw);
+        let base_h = lerp(strip_h, compact_h, reveal_raw);
+        let t_raw = self.expand_progress.value().clamp(0.0, 1.08);
+        let min_w = strip_w.min(compact_w).min(cw);
+        let min_h = strip_h.min(compact_h).min(ch);
+        let (w, h) = (
+            lerp(base_w, exp_w, t_raw).clamp(min_w, cw),
+            lerp(base_h, exp_h, t_raw).clamp(min_h, ch),
+        );
 
         let pad_in = ISLAND_MAIN_CANVAS_PAD_DIP
             .min(((cw - w) * 0.5).max(0.0));
@@ -364,7 +370,12 @@ impl NanoIslandState {
             return None;
         }
         let alert = self.hub.active_alert.as_ref()?;
-        if self.phase == IslandPhase::Expanded && alert.kind != IslandAlertKind::AiAgentDone {
+        if self.phase == IslandPhase::Expanded
+            && !matches!(
+                alert.kind,
+                IslandAlertKind::AiAgentDone | IslandAlertKind::AiAgentApproval
+            )
+        {
             return None;
         }
         if !should_render_compact_banner(alert) {

@@ -124,3 +124,84 @@ fn p2_01_and_p2_04_settings_commit_keeps_runtime_and_disk_consistent_on_failure(
     }
 }
 
+#[test]
+fn quit_shell_is_idempotent_wakes_both_primary_surfaces_and_guards_confirm_reentrancy() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::state::runtime::quit_confirm_prompt_for_locale;
+
+    assert_eq!(quit_confirm_prompt_for_locale(UiLocale::ZhCn), "确认退出 NanoDock？");
+    assert_eq!(quit_confirm_prompt_for_locale(UiLocale::ZhTw), "確認結束 NanoDock？");
+    assert_eq!(quit_confirm_prompt_for_locale(UiLocale::ZhHk), "確認結束 NanoDock？");
+    assert_eq!(quit_confirm_prompt_for_locale(UiLocale::EnUs), "Quit NanoDock?");
+
+    let (runtime, primary_wakes, _, _, cleanup) = make_test_headless_runtime("quit_idempotent");
+    let dock_wakes = Arc::new(AtomicUsize::new(0));
+    let dw = Arc::clone(&dock_wakes);
+    runtime.set_dock_wake(Arc::new(move || {
+        dw.fetch_add(1, Ordering::AcqRel);
+    }));
+
+    let monitor_shutdowns = Arc::new(AtomicUsize::new(0));
+    let ms = Arc::clone(&monitor_shutdowns);
+    let _ = runtime.monitor_shutdown_cb.set(Arc::new(move || {
+        ms.fetch_add(1, Ordering::AcqRel);
+    }));
+    let archive_shutdowns = Arc::new(AtomicUsize::new(0));
+    let as_cnt = Arc::clone(&archive_shutdowns);
+    let _ = runtime.archive_shutdown_cb.set(Arc::new(move || {
+        as_cnt.fetch_add(1, Ordering::AcqRel);
+    }));
+    let appmgr_shutdowns = Arc::new(AtomicUsize::new(0));
+    let am_cnt = Arc::clone(&appmgr_shutdowns);
+    let _ = runtime.appmgr_shutdown_cb.set(Arc::new(move || {
+        am_cnt.fetch_add(1, Ordering::AcqRel);
+    }));
+
+    runtime
+        .workarea_state
+        .enforce_menubar_workarea
+        .store(true, Ordering::SeqCst);
+
+    let rt = Arc::new(runtime);
+    rt.request_user_quit();
+    assert!(rt.shell_quitting.load(Ordering::Acquire));
+    assert!(!rt.workarea_state.enforce_menubar_workarea.load(Ordering::Acquire));
+    assert_eq!(monitor_shutdowns.load(Ordering::Acquire), 1);
+    assert_eq!(archive_shutdowns.load(Ordering::Acquire), 1);
+    assert_eq!(appmgr_shutdowns.load(Ordering::Acquire), 1);
+    assert_eq!(primary_wakes.load(Ordering::Acquire), 1);
+    assert_eq!(dock_wakes.load(Ordering::Acquire), 1);
+
+    // Calling quit_shell a second time must not re-run teardown callbacks, while still nudging
+    // the Rune event loop exit path.
+    rt.quit_shell();
+    assert_eq!(monitor_shutdowns.load(Ordering::Acquire), 1);
+    assert_eq!(archive_shutdowns.load(Ordering::Acquire), 1);
+    assert_eq!(appmgr_shutdowns.load(Ordering::Acquire), 1);
+    assert_eq!(primary_wakes.load(Ordering::Acquire), 2);
+    assert_eq!(dock_wakes.load(Ordering::Acquire), 2);
+
+    for p in cleanup {
+        let _ = fs::remove_file(p);
+    }
+
+    // When `protect_exit` is enabled in live mode and a confirmation dialog is already open,
+    // a duplicate `request_user_quit` must return immediately without opening a second dialog
+    // or mutating `shell_quitting`.
+    let (mut live_rt, _, _, _, live_cleanup) = make_test_headless_runtime("quit_confirm_guard");
+    live_rt.is_headless = false;
+    live_rt
+        .core_flags
+        .quit_confirm_open
+        .store(true, Ordering::SeqCst);
+    let live_rt = Arc::new(live_rt);
+    live_rt.request_user_quit();
+    assert!(!live_rt.shell_quitting.load(Ordering::Acquire));
+    assert!(live_rt.core_flags.quit_confirm_open.load(Ordering::Acquire));
+
+    for p in live_cleanup {
+        let _ = fs::remove_file(p);
+    }
+}
+

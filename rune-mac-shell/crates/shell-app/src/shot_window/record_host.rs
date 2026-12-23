@@ -38,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::bootstrap::extract_win32_hwnd;
 use crate::state::ShellRuntime;
 
+use super::record_border::{ActiveRecordBorder, RecordBorderVisualState};
 use super::record_hud::ActiveRecordHud;
 
 const RECORD_BAR_W_DIP: f32 = 680.0;
@@ -60,12 +61,15 @@ struct ActiveRecordSession {
     window_handle: Option<WindowHandle>,
     app_handle: AppHandle<ShotRecordState>,
     hud: Option<ActiveRecordHud>,
+    border: Option<ActiveRecordBorder>,
+    border_state: RecordBorderVisualState,
     format: ShotRecordFormat,
     fps_idx: usize,
     countdown_idx: usize,
     audio: ShotRecordAudio,
     include_cursor: bool,
     show_hud: bool,
+    show_selection_border: bool,
     running_stop: Option<Arc<AtomicBool>>,
     running_save: Option<Arc<AtomicBool>>,
     running_paused: Option<Arc<AtomicBool>>,
@@ -114,6 +118,7 @@ impl RecordSessionHost {
         };
         let include_cursor = prefs.record_show_cursor;
         let show_hud = prefs.record_show_input_hud;
+        let show_selection_border = prefs.record_show_selection_border;
 
         let initial_state = ShotRecordState {
             recording: false,
@@ -159,12 +164,15 @@ impl RecordSessionHost {
                 window_handle: None,
                 app_handle,
                 hud: None,
+                border: None,
+                border_state: RecordBorderVisualState::Idle,
                 format,
                 fps_idx,
                 countdown_idx,
                 audio,
                 include_cursor,
                 show_hud,
+                show_selection_border,
                 running_stop: None,
                 running_save: None,
                 running_paused: None,
@@ -223,12 +231,18 @@ impl RecordSessionHost {
     }
 
     fn attach_hwnd(&self, hwnd: isize, origin_px: (i32, i32), size_px: (u32, u32)) -> bool {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sess) = guard.as_mut() else {
-            return false;
+        let border_launch = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(sess) = guard.as_mut() else {
+                return false;
+            };
+            sess.hwnd = hwnd;
+            if sess.show_selection_border && sess.border.is_none() {
+                Some((sess.rect, sess.border_state))
+            } else {
+                None
+            }
         };
-        sess.hwnd = hwnd;
-        drop(guard);
 
         self.runtime.register_own_hwnd(hwnd);
         let _ = configure_spotlight_window(hwnd);
@@ -251,6 +265,29 @@ impl RecordSessionHost {
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             );
+        }
+
+        if let Some((rect, border_state)) = border_launch {
+            let border = ActiveRecordBorder::start(
+                Arc::clone(&self.runtime),
+                rect,
+                border_state,
+                hwnd,
+            );
+            let mut stale_border = None;
+            {
+                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sess) = guard.as_mut()
+                    && sess.hwnd == hwnd
+                    && sess.show_selection_border
+                    && sess.border.is_none()
+                {
+                    sess.border = Some(border);
+                } else {
+                    stale_border = Some(border);
+                }
+            }
+            drop(stale_border);
         }
         true
     }
@@ -324,13 +361,74 @@ impl RecordSessionHost {
         }
     }
 
+    fn set_border_state(&self, state: RecordBorderVisualState) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.as_mut() {
+            sess.border_state = state;
+            if let Some(border) = sess.border.as_ref() {
+                border.set_visual_state(state);
+            }
+        }
+    }
+
+    /// Applies live [`NanoShotPreferences`] updates (e.g. toggling the selection border) to any
+    /// currently open recording session.
+    pub(crate) fn sync_preferences(&self, prefs: &NanoShotPreferences) {
+        let want_border = prefs.record_show_selection_border;
+        let mut dropped_border: Option<ActiveRecordBorder> = None;
+        let mut spawn_args: Option<(SelectionRect, RecordBorderVisualState, isize)> = None;
+        {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sess) = guard.as_mut() {
+                sess.show_selection_border = want_border;
+                if !want_border {
+                    dropped_border = sess.border.take();
+                } else if sess.border.is_none() && sess.hwnd != 0 {
+                    spawn_args = Some((sess.rect, sess.border_state, sess.hwnd));
+                }
+            }
+        }
+        drop(dropped_border);
+        if let Some((rect, state, bar_hwnd)) = spawn_args {
+            let border = ActiveRecordBorder::start(
+                Arc::clone(&self.runtime),
+                rect,
+                state,
+                bar_hwnd,
+            );
+            let mut stale_border = None;
+            {
+                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sess) = guard.as_mut()
+                    && sess.hwnd == bar_hwnd
+                    && sess.show_selection_border
+                    && sess.border.is_none()
+                {
+                    sess.border = Some(border);
+                } else {
+                    stale_border = Some(border);
+                }
+            }
+            drop(stale_border);
+        }
+    }
+
     fn toggle_pause(&self) {
-        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sess) = guard.as_ref()
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.as_mut()
             && let Some(paused_flag) = &sess.running_paused
         {
             let next = !paused_flag.load(Ordering::Acquire);
             paused_flag.store(next, Ordering::Release);
+            let next_border = if next {
+                RecordBorderVisualState::Paused
+            } else {
+                RecordBorderVisualState::Recording
+            };
+            sess.border_state = next_border;
+            if let Some(border) = sess.border.as_ref() {
+                border.set_visual_state(next_border);
+            }
         }
     }
 
@@ -423,6 +521,10 @@ impl RecordSessionHost {
             sess.running_stop = None;
             sess.running_save = None;
             sess.running_paused = None;
+            sess.border_state = RecordBorderVisualState::Idle;
+            if let Some(border) = sess.border.as_ref() {
+                border.set_visual_state(RecordBorderVisualState::Idle);
+            }
             if let Some(hud) = sess.hud.take() {
                 hud.close();
             }
@@ -450,6 +552,9 @@ impl RecordSessionHost {
             if let Some(stop) = sess.running_stop.take() {
                 stop.store(true, Ordering::Release);
             }
+            if let Some(mut border) = sess.border.take() {
+                border.stop();
+            }
             if let Some(hud) = sess.hud.take() {
                 hud.close();
             }
@@ -469,6 +574,9 @@ impl RecordSessionHost {
             stop_record_hotkey_thread(&sess.hotkey_tid);
             if let Some(stop) = sess.running_stop.take() {
                 stop.store(true, Ordering::Release);
+            }
+            if let Some(mut border) = sess.border.take() {
+                border.stop();
             }
             if let Some(hud) = sess.hud.take() {
                 hud.close();
@@ -503,6 +611,11 @@ fn run_recording_thread(
     paused: Arc<AtomicBool>,
 ) {
     // Countdown phase (50ms polling steps so Stop / Esc cancels immediately).
+    if args.delay_secs > 0
+        && let Some(host) = args.weak_host.upgrade()
+    {
+        host.set_border_state(RecordBorderVisualState::Countdown);
+    }
     for rem in (1..=args.delay_secs).rev() {
         if stop.load(Ordering::Acquire) {
             return;
@@ -577,6 +690,9 @@ fn run_recording_thread(
         st.elapsed_secs = 0.0;
         st.status_text.clear();
     });
+    if let Some(host) = args.weak_host.upgrade() {
+        host.set_border_state(RecordBorderVisualState::Recording);
+    }
 
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(args.fps.clamp(10, 60)));
     let delay_ms = (1000 / args.fps.clamp(10, 60)).max(16);

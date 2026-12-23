@@ -33,6 +33,8 @@ use shell_win32::{NanoIslandPreferences, open_path_safely};
 
 use crate::state::ShellRuntime;
 
+use super::audio_bridge::IslandAudioBridge;
+use super::bridge_server::IslandBridgeServer;
 pub(crate) use super::ecosystem_bridge::NanoDockShelfBridge;
 use super::ecosystem_bridge::{
     current_unix_secs, default_daily_storage_path, format_builtin_page_summary,
@@ -40,6 +42,7 @@ use super::ecosystem_bridge::{
 };
 use super::live_activity::LiveActivityBus;
 use super::module_hub_media::{HubMediaState, NetworkRttProbe};
+use super::perf_bridge::PerfDiskHistory;
 
 const COORDINATOR_TICK_INTERVAL: Duration = Duration::from_secs(2);
 const COORDINATOR_SLEEP_SLICE: Duration = Duration::from_millis(80);
@@ -119,12 +122,15 @@ pub(crate) struct IslandModuleHub {
     pub(super) ai: Arc<AiHubService>,
     pub(super) sense: Arc<SenseService>,
     pub(super) live_activities: Arc<LiveActivityBus>,
+    pub(super) audio_bridge: Arc<IslandAudioBridge>,
+    pub(super) bridge_server: Arc<IslandBridgeServer>,
     runtime: Arc<RwLock<Option<Weak<ShellRuntime>>>>,
     pub(super) island_handle: Arc<RwLock<Option<AppHandle<NanoIslandState>>>>,
     pub(super) state: Arc<Mutex<HubMutableState>>,
     pub(super) media_state: Mutex<HubMediaState>,
     pub(super) network_rtt: Arc<NetworkRttProbe>,
     pub(super) perf_sampler: Mutex<Option<SysmonSampler>>,
+    pub(super) perf_disk_history: Mutex<PerfDiskHistory>,
     cached_snapshot: Arc<RwLock<IslandHubSnapshot>>,
     prefs_tx: Mutex<Option<mpsc::Sender<NanoIslandPreferences>>>,
     prefs_worker: Mutex<Option<JoinHandle<()>>>,
@@ -138,6 +144,10 @@ impl IslandModuleHub {
         let runtime = Arc::new(RwLock::new(None));
         let island_handle = Arc::new(RwLock::new(None));
         let live_activities = Arc::new(LiveActivityBus::new());
+        let audio_bridge = Arc::new(IslandAudioBridge::new(
+            is_headless,
+            Arc::clone(&island_handle),
+        ));
 
         let shelf = Arc::new(if is_headless {
             ShelfService::new(None)
@@ -165,6 +175,10 @@ impl IslandModuleHub {
         } else {
             AiHubService::new_default()
         });
+        let bridge_server = Arc::new(IslandBridgeServer::new(
+            ai.approval_center(),
+            Arc::clone(&live_activities),
+        ));
 
         Self {
             is_headless,
@@ -174,12 +188,15 @@ impl IslandModuleHub {
             ai,
             sense: Arc::new(SenseService::with_defaults()),
             live_activities,
+            audio_bridge,
+            bridge_server,
             runtime,
             island_handle,
             state: Arc::new(Mutex::new(HubMutableState::default())),
             media_state: Mutex::new(HubMediaState::new()),
             network_rtt: Arc::new(NetworkRttProbe::default()),
             perf_sampler: Mutex::new(None),
+            perf_disk_history: Mutex::new(PerfDiskHistory::default()),
             cached_snapshot: Arc::new(RwLock::new(IslandHubSnapshot::default())),
             prefs_tx: Mutex::new(None),
             prefs_worker: Mutex::new(None),
@@ -215,6 +232,8 @@ impl IslandModuleHub {
         };
         let notify_arc: Arc<dyn Fn() + Send + Sync> = Arc::new(notify.clone());
         self.live_activities.set_on_change(notify.clone());
+        self.audio_bridge
+            .set_on_sessions_changed(Arc::clone(&notify_arc));
         self.shelf.set_on_change(notify.clone());
         self.mail.set_on_change(Arc::clone(&notify_arc));
         self.daily.set_on_change(notify_arc);
@@ -286,6 +305,7 @@ impl IslandModuleHub {
         reconcile_service(self.daily.as_ref(), want.daily);
         reconcile_service(self.ai.as_ref(), want.ai);
         reconcile_service(self.sense.as_ref(), want.sense_needed());
+        self.audio_bridge.set_enabled(want.media);
 
         let (replay_bt, replay_notifs, replay_flashes) = {
             let mut st = self.lock_state();
@@ -328,6 +348,10 @@ impl IslandModuleHub {
                 .perf_sampler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = None;
+            self.perf_disk_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
         }
         if !want.media {
             self.media_state
@@ -352,9 +376,11 @@ impl IslandModuleHub {
         }
 
         if prefs.enabled && !self.is_headless {
+            self.bridge_server.start();
             self.start_coordinator_ticker();
             self.push_snapshot_to_ui();
         } else {
+            self.bridge_server.stop();
             self.stop_coordinator_ticker();
             if !prefs.enabled {
                 *self
@@ -595,6 +621,12 @@ impl IslandModuleHub {
             IslandAction::MediaSeekBps(bps) => self.handle_media_seek_bps(*bps),
             IslandAction::MediaSetVolumePercent(pct) => self.handle_media_set_volume_percent(*pct),
             IslandAction::MediaToggleMute => self.handle_media_toggle_mute(),
+            IslandAction::MediaSetAppVolume { group_id, percent } => {
+                self.handle_media_set_app_volume(*group_id, *percent)
+            }
+            IslandAction::MediaToggleAppMute(group_id) => {
+                self.handle_media_toggle_app_mute(*group_id)
+            }
             IslandAction::MediaToggleIslandLyrics => self.handle_media_toggle_island_lyrics(),
             IslandAction::MediaAdjustLyricOffsetMs(delta) => {
                 self.handle_media_adjust_lyric_offset_ms(*delta)
@@ -670,6 +702,11 @@ impl IslandModuleHub {
                 Default::default()
             },
             live_activities: self.live_activities.snapshot(),
+            audio_sessions: if flags.media {
+                self.audio_bridge.mixer_entries()
+            } else {
+                Vec::new()
+            },
             active_alert,
             clock_text,
             lunar_short,
@@ -726,11 +763,13 @@ impl IslandModuleHub {
             let _ = handle.join();
         }
         self.stop_coordinator_ticker();
+        self.bridge_server.stop();
         self.shelf.stop();
         self.mail.stop();
         self.daily.stop();
         self.ai.stop();
         self.sense.stop();
+        self.audio_bridge.stop_all();
         self.live_activities.clear();
         {
             let mut st = self.lock_state();
@@ -746,6 +785,10 @@ impl IslandModuleHub {
             .perf_sampler
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        self.perf_disk_history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     fn start_coordinator_ticker(self: &Arc<Self>) {
@@ -794,6 +837,7 @@ impl IslandModuleHub {
 
     fn coordinator_tick_once(&self) {
         self.expire_active_alert_if_due();
+        self.bridge_server.tick_expire_cli_activities();
         let (daily_on, perf_on, network_on, media_on) = {
             let st = self.lock_state();
             (st.flags.daily, st.flags.perf, st.flags.network, st.flags.media)

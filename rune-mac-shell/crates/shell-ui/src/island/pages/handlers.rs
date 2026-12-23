@@ -189,6 +189,57 @@ pub(crate) fn wheel_media_volume() -> WheelHandler {
     })
 }
 
+/// Draggable per-app volume slider emitting `MediaSetAppVolume { group_id, percent }`.
+pub(crate) fn drag_app_volume(group_id: u64) -> DragHandler {
+    DragHandler::from_erased(move |mut sa, d: &mut Drag, tx: &mut Tx| {
+        if d.phase == Phase::Up && d.cancelled() {
+            return;
+        }
+        let frac = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+        let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+            state.dispatch_hub_action(IslandAction::MediaSetAppVolume {
+                group_id,
+                percent: pct,
+            });
+            tx.wake_after(Duration::ZERO);
+        } else if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
+            det.dispatch_hub_action(IslandAction::MediaSetAppVolume {
+                group_id,
+                percent: pct,
+            });
+            tx.wake_after(Duration::ZERO);
+        }
+    })
+}
+
+/// Mouse-wheel per-app volume stepper (`±5%`) emitting `MediaSetAppVolume`.
+pub(crate) fn wheel_app_volume(group_id: u64, current_vol_01: f32) -> WheelHandler {
+    WheelHandler::from_erased(move |mut sa, ev: WheelEvent, tx: &mut Tx| {
+        if !ev.dy.is_finite() || ev.dy.abs() < 0.05 {
+            return false;
+        }
+        let delta: i16 = if ev.dy > 0.0 { 5 } else { -5 };
+        let cur = (current_vol_01.clamp(0.0, 1.0) * 100.0).round() as i16;
+        let next = (cur + delta).clamp(0, 100) as u8;
+        let action = IslandAction::MediaSetAppVolume {
+            group_id,
+            percent: next,
+        };
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+            state.dispatch_hub_action(action);
+            tx.wake_after(Duration::ZERO);
+            return true;
+        }
+        if let Some(det) = sa.reborrow().cast::<DetachedIslandState>() {
+            det.dispatch_hub_action(action);
+            tx.wake_after(Duration::ZERO);
+            return true;
+        }
+        false
+    })
+}
+
 pub(crate) fn edit_todo_draft() -> EditLens {
     EditLens::from_erased_opt(|mut sa| {
         if sa.reborrow().cast::<NanoIslandState>().is_some() {

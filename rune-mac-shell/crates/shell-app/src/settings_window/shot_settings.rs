@@ -215,6 +215,10 @@ impl ShellRuntime {
             ),
             (ShotRecordShowCursor, Switch(shot.record_show_cursor)),
             (ShotRecordShowHud, Switch(shot.record_show_input_hud)),
+            (
+                ShotRecordShowSelectionBorder,
+                Switch(shot.record_show_selection_border),
+            ),
             (ShotIntegrationSection, Section),
             (ShotShowCompletionToast, Switch(shot.show_completion_toast)),
             (
@@ -372,6 +376,7 @@ pub(super) fn apply_shot_set_value(
         ShotRecordAudio => shot.record_audio_source = v.min(3),
         ShotRecordShowCursor => shot.record_show_cursor = on,
         ShotRecordShowHud => shot.record_show_input_hud = on,
+        ShotRecordShowSelectionBorder => shot.record_show_selection_border = on,
         ShotShowCompletionToast => shot.show_completion_toast = on,
         ShotControlCenterUsesNanoShot => shot.control_center_uses_nanoshot = on,
         ShotDefaultStrokeWidth => {

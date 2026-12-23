@@ -4,9 +4,18 @@ pub mod account_store;
 pub mod adapter;
 pub mod agent_probe_win;
 pub mod agent_watcher;
+pub mod approval;
 pub mod credentials;
 pub mod providers;
+pub mod secrets;
 pub mod service;
+mod worker;
+
+pub use approval::{
+    ApprovalCenter, HookTarget, detect_hook_install_status, focus_origin, is_origin_in_front,
+    locate_bridge_executable, pick_terminal_window, toggle_hook_install,
+};
+pub use secrets::{SECRET_MASK, looks_secret, mask_secrets};
 
 pub use adapter::{
     ALL_PROVIDERS, AdapterRegistry, AiAccountConfig, AiQuotaAdapter, QuotaQueryContext,

@@ -371,11 +371,60 @@ fn sample_v2_ai() -> AiHubSnapshot {
             target_hwnd: 12345,
             updated_unix_secs: 1_766_380_300,
         }],
+        pending_approvals: vec![shell_island_core::AgentApprovalCard {
+            moment_id: "snap-apr-1".to_owned(),
+            session_id: "ag1".to_owned(),
+            agent: AiAgentKind::ClaudeCode,
+            kind: shell_island_core::AgentApprovalKind::Permission,
+            workspace_name: "NanoDock".to_owned(),
+            tool_name: "Bash".to_owned(),
+            headline: "cargo gc test -p shell-island-ai".to_owned(),
+            detail: "运行单元测试".to_owned(),
+            body_preview: String::new(),
+            choices: vec![
+                shell_island_core::AgentApprovalChoice {
+                    id: "allow".to_owned(),
+                    label: "允许".to_owned(),
+                    tone: 1,
+                },
+                shell_island_core::AgentApprovalChoice {
+                    id: "always".to_owned(),
+                    label: "始终允许".to_owned(),
+                    tone: 0,
+                },
+                shell_island_core::AgentApprovalChoice {
+                    id: "deny".to_owned(),
+                    label: "拒绝".to_owned(),
+                    tone: 2,
+                },
+            ],
+            can_focus_terminal: true,
+            created_unix_secs: 1_766_380_310,
+        }],
+        terminal_notices: vec![shell_island_core::TerminalCommandNotice {
+            notice_id: "snap-cmd-1".to_owned(),
+            shell: "powershell".to_owned(),
+            command: "cargo gc build --release".to_owned(),
+            exit_code: 0,
+            duration_secs: 38,
+            target_hwnd: 12345,
+            finished_unix_secs: 1_766_380_305,
+        }],
+        hook_status: shell_island_core::AgentHookInstallStatus {
+            bridge_available: true,
+            claude_installed: true,
+            codex_installed: false,
+            opencode_installed: false,
+            powershell_installed: true,
+            bash_installed: false,
+            last_message: String::new(),
+        },
         refreshing: false,
     }
 }
 
 fn sample_v2_perf() -> SysPerfSnapshot {
+    const GIB: u64 = 1024 * 1024 * 1024;
     SysPerfSnapshot {
         active_subtab: 0,
         cpu_percent: 24.5,
@@ -408,6 +457,59 @@ fn sample_v2_perf() -> SysPerfSnapshot {
             public_ip: "198.51.100.24".to_owned(),
             ip_location: "日本 · 东京".to_owned(),
         },
+        cpu_model: "Core Ultra 9 285K".to_owned(),
+        cpu_kernel_percent: 5.8,
+        cpu_freq_ghz: Some(4.92),
+        cpu_temp_c: Some(58.0),
+        cpu_power_w: Some(42.0),
+        cpu_p_cores: 8,
+        cpu_e_cores: 16,
+        cpu_logical_cores: 24,
+        cpu_peak_core_index: 1,
+        cpu_peak_core_percent: 52.4,
+        cpu_history: vec![
+            18.0, 21.5, 26.0, 24.0, 29.5, 34.0, 28.0, 23.0, 25.5, 22.0, 26.5, 24.5,
+        ],
+        cpu_kernel_history: vec![
+            4.5, 5.2, 6.0, 5.4, 7.0, 8.2, 6.5, 5.0, 5.8, 5.1, 6.1, 5.8,
+        ],
+        mem_used_bytes: 19_970_000_000,
+        mem_total_bytes: 32 * GIB,
+        mem_cached_bytes: 6 * GIB,
+        mem_compressed_bytes: 2_100_000_000,
+        mem_committed_bytes: 22 * GIB,
+        mem_commit_limit_bytes: 36 * GIB,
+        mem_speed_mhz: Some(6000),
+        mem_pressure: 0,
+        mem_history: vec![
+            54.0, 55.2, 55.8, 56.4, 57.0, 57.5, 58.2, 57.8, 57.9, 58.1, 57.7, 58.0,
+        ],
+        gpu_name: "RTX 4070 Super".to_owned(),
+        gpu_engine_3d_percent: 15.0,
+        gpu_engine_video_percent: 4.0,
+        gpu_engine_copy_percent: 2.0,
+        gpu_temp_c: Some(47.0),
+        gpu_power_w: Some(46.0),
+        gpu_vram_used_bytes: 3_435_000_000,
+        gpu_vram_budget_bytes: 12 * GIB,
+        gpu_shared_vram_used_bytes: 640 * 1024 * 1024,
+        gpu_history: vec![
+            12.0, 14.5, 19.0, 22.0, 18.5, 15.0, 17.5, 21.0, 18.0, 15.5, 16.5, 16.0,
+        ],
+        disk_read_bps: 44_040_192,
+        disk_write_bps: 15_204_352,
+        disk_drive_count: 2,
+        disk_primary_name: "NVMe0 · 990 PRO".to_owned(),
+        disk_primary_active_percent: 8.0,
+        disk_primary_temp_c: Some(40.0),
+        disk_primary_wear_percent: Some(2),
+        disk_primary_avg_latency_ms: 0.3,
+        disk_read_history: vec![
+            18.0, 28.0, 46.0, 62.0, 38.0, 30.0, 44.0, 54.0, 48.0, 36.0, 40.0, 42.0,
+        ],
+        disk_write_history: vec![
+            8.0, 12.0, 19.0, 24.0, 15.0, 11.0, 17.0, 21.0, 16.0, 13.0, 15.0, 14.5,
+        ],
     }
 }
 
@@ -472,6 +574,24 @@ fn sample_v2_hub_snapshot() -> IslandHubSnapshot {
             progress_01: 0.74,
             cancellable: true,
         }],
+        audio_sessions: vec![
+            shell_island_core::AudioAppSessionEntry {
+                group_id: 1,
+                name: "Spotify".to_owned(),
+                volume_01: 0.80,
+                muted: false,
+                active: true,
+                is_current_media: true,
+            },
+            shell_island_core::AudioAppSessionEntry {
+                group_id: 2,
+                name: "Chrome".to_owned(),
+                volume_01: 0.45,
+                muted: false,
+                active: true,
+                is_current_media: false,
+            },
+        ],
         active_alert: None,
         clock_text: "14:36".to_owned(),
         lunar_short: "冬至".to_owned(),
@@ -672,9 +792,18 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_AI_QUOTA);
         s.reduce_transparency = true;
     }),
+    ("v2-expanded-ai-agents-light", |s| {
+        v2_expanded_scene(s, false, IslandStyleMode::LiquidGlass, ISLAND_PAGE_AI_AGENTS);
+        s.hub.ai.active_subtab = 1;
+    }),
     ("v2-expanded-ai-agents-dark", |s| {
         v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_AI_AGENTS);
         s.config.shape_style = IslandShapeStyle::EdgeNotch;
+        s.hub.ai.active_subtab = 1;
+    }),
+    ("v2-expanded-ai-agents-rt", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_AI_AGENTS);
+        s.reduce_transparency = true;
         s.hub.ai.active_subtab = 1;
     }),
     ("v2-expanded-cloud", |s| {
@@ -709,6 +838,23 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
         s.reduce_transparency = true;
         s.show_lyrics_panel = true;
     }),
+    ("v3-media-mixer-light", |s| {
+        v2_expanded_scene(s, false, IslandStyleMode::LiquidGlass, ISLAND_PAGE_MEDIA);
+        s.media_volume_open = true;
+        s.live_audio_levels = Some([0.74, 0.92, 0.64, 0.48]);
+    }),
+    ("v3-media-mixer-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_MEDIA);
+        s.config.shape_style = IslandShapeStyle::EdgeNotch;
+        s.media_volume_open = true;
+        s.live_audio_levels = Some([0.74, 0.92, 0.64, 0.48]);
+    }),
+    ("v3-media-mixer-rt", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_MEDIA);
+        s.reduce_transparency = true;
+        s.media_volume_open = true;
+        s.live_audio_levels = Some([0.74, 0.92, 0.64, 0.48]);
+    }),
     ("v3-compact-lyric-dark", |s| {
         compact_scene(s, true, false, IslandStyleMode::Classic);
         s.config.color_scheme = IslandColorScheme::Dark;
@@ -729,6 +875,16 @@ pub(crate) const ISLAND_SCENES: &[IslandSceneEntry] = &[
     }),
     ("v3-privacy-dark", |s| {
         v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_PRIVACY);
+    }),
+    ("v3-perf-light", |s| {
+        v2_expanded_scene(s, false, IslandStyleMode::LiquidGlass, ISLAND_PAGE_PERFORMANCE);
+    }),
+    ("v3-perf-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_PERFORMANCE);
+    }),
+    ("v3-perf-rt", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_PERFORMANCE);
+        s.reduce_transparency = true;
     }),
     ("v2-expanded-agent-alert-light", |s| {
         v2_agent_alert_scene(s, false, false, IslandStyleMode::LiquidGlass, true);

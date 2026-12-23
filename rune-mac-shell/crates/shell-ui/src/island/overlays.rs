@@ -30,9 +30,11 @@ pub fn should_render_compact_banner(alert: &IslandAlertBanner) -> bool {
     matches!(
         alert.kind,
         IslandAlertKind::OtpVerification
+            | IslandAlertKind::AiAgentApproval
             | IslandAlertKind::MeetingReminder
             | IslandAlertKind::PrivacyWarning
             | IslandAlertKind::AiAgentDone
+            | IslandAlertKind::TerminalCommandDone
             | IslandAlertKind::HealthReminder
             | IslandAlertKind::ImMessage
             | IslandAlertKind::InputHud
@@ -352,7 +354,9 @@ fn alert_visual(s: &NanoIslandState, kind: IslandAlertKind, palette: &IslandPale
             };
             AlertVisual { accent, glyph, action_glyph: None, pulse_lamp: true }
         }
+        IslandAlertKind::AiAgentApproval => AlertVisual { accent: palette.accent_warning, glyph: &MacIcon::SHIELD_CHECK, action_glyph: Some(&MacIcon::TERMINAL), pulse_lamp: true },
         IslandAlertKind::AiAgentDone => AlertVisual { accent: palette.accent_ai, glyph: &MacIcon::SPARKLES_AI, action_glyph: Some(&MacIcon::TERMINAL), pulse_lamp: true },
+        IslandAlertKind::TerminalCommandDone => AlertVisual { accent: palette.accent_hud, glyph: &MacIcon::TERMINAL, action_glyph: Some(&MacIcon::TERMINAL), pulse_lamp: false },
         IslandAlertKind::HealthReminder => AlertVisual { accent: palette.accent_health, glyph: &MacIcon::WATER_DROP, action_glyph: Some(&MacIcon::CHECKMARK), pulse_lamp: false },
         IslandAlertKind::ImMessage => AlertVisual { accent: palette.accent_im, glyph: &MacIcon::MESSAGE_DOT, action_glyph: None, pulse_lamp: false },
         IslandAlertKind::OtpVerification => AlertVisual { accent: palette.accent_otp, glyph: &MacIcon::KEY_OTP, action_glyph: Some(&MacIcon::COPY_DOC), pulse_lamp: false },
@@ -388,12 +392,23 @@ fn render_standard_alert(
             text(alert.body.trim()).font(TextStyle::new(11.0, 480.0)).color(palette.text_secondary).truncate().motion(Spring::NONE),
         );
     }
-    let border = if matches!(alert.kind, IslandAlertKind::MeetingReminder | IslandAlertKind::PrivacyWarning | IslandAlertKind::AiAgentDone) {
+    let border = if matches!(
+        alert.kind,
+        IslandAlertKind::MeetingReminder
+            | IslandAlertKind::PrivacyWarning
+            | IslandAlertKind::AiAgentApproval
+            | IslandAlertKind::AiAgentDone
+            | IslandAlertKind::TerminalCommandDone
+    ) {
         vis.accent.alpha(0.55)
     } else {
         palette.surface_border
     };
-    let embedded = s.phase == IslandPhase::Expanded && alert.kind != IslandAlertKind::AiAgentDone;
+    let embedded = s.phase == IslandPhase::Expanded
+        && !matches!(
+            alert.kind,
+            IslandAlertKind::AiAgentDone | IslandAlertKind::AiAgentApproval
+        );
     let mut shell = banner_shell("island-banner-alert", embedded, border, 16.0, effective_surface_dark(s), palette)
         .child(
             el().key("island-alert-icon-badge").size(22.0, 22.0).center()

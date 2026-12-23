@@ -11,6 +11,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::Target;
 use super::crop::same_capture_session;
+use super::display_affinity::{
+    monitor_uses_virtual_display_adapter_cached, monitor_uses_virtual_display_adapter_for_rect,
+    resolve_effective_allow_screenshots,
+};
 use super::source::Source;
 use super::stream::{StreamExit, stream};
 use crate::os_services::thread_pool::MtaComGuard;
@@ -110,9 +114,16 @@ impl BackdropCapture {
             pos.0.saturating_add(size.0),
             pos.1.saturating_add(size.1),
         ]);
+        let active = visible && size.0 > 0 && size.1 > 0;
+        let effective_allow_screenshots = if allow_screenshots || !active || hwnd == 0 {
+            allow_screenshots
+        } else {
+            let on_virtual = monitor_uses_virtual_display_adapter_cached(pos, size);
+            resolve_effective_allow_screenshots(allow_screenshots, on_virtual)
+        };
         let target = (hwnd != 0).then_some(Target {
-            active: visible && size.0 > 0 && size.1 > 0,
-            allow_screenshots,
+            active,
+            allow_screenshots: effective_allow_screenshots,
             hwnd,
             pos,
             size,
@@ -158,6 +169,20 @@ fn wait_for_idle_retry(
     }
 }
 
+fn resolve_effective_target(active: Target) -> Target {
+    if active.allow_screenshots {
+        return active;
+    }
+    let on_virtual = monitor_uses_virtual_display_adapter_for_rect(active.pos, active.size);
+    Target {
+        allow_screenshots: resolve_effective_allow_screenshots(
+            active.allow_screenshots,
+            on_virtual,
+        ),
+        ..active
+    }
+}
+
 fn run_worker_loop(
     surface: NativeSurface,
     updates: Receiver<Option<Target>>,
@@ -181,14 +206,21 @@ fn run_worker_loop(
         // Drain stale WinEvents before resolving Z-order so any change arriving during
         // `Source::resolve` or `Source::open` wakes the stream immediately.
         for _ in win_events.try_iter() {}
-        let candidate = Source::resolve(active);
+        let effective_active = resolve_effective_target(active);
+        let candidate = Source::resolve(effective_active);
+        if effective_active.allow_screenshots || candidate != Some(Source::Monitor) {
+            // Release any prior `WDA_EXCLUDEFROMCAPTURE` immediately before idle/fallback retries
+            // (e.g. when migrating onto a virtual display adapter whose desktop yields to DWM
+            // `HostBackdropController`), so the window can never stay hidden.
+            drop(exclusion.take());
+        }
         if candidate.is_none() {
             failed_source = None;
             surface.clear();
         }
         let is_cooling_down = |s: &Source| {
             failed_source.as_ref().is_some_and(|(ft, fs, at)| {
-                same_capture_session(*ft, active)
+                same_capture_session(*ft, effective_active)
                     && fs == s
                     && at.elapsed() < FAILED_SOURCE_RETRY_COOLDOWN
             })
@@ -197,7 +229,7 @@ fn run_worker_loop(
             next = wait_for_idle_retry(target, &updates, &win_events, probe_at);
             continue;
         };
-        let exclude = (source == Source::Monitor).then_some(HWND(active.hwnd as *mut _));
+        let exclude = (source == Source::Monitor).then_some(HWND(effective_active.hwnd as *mut _));
         if exclusion.as_ref().map(|e| e.0) != exclude {
             drop(exclusion.take());
             if let Some(hwnd) = exclude {
@@ -206,7 +238,7 @@ fn run_worker_loop(
                     Err(err) => {
                         eprintln!("[Glass] cannot exclude window from screenshots: {err}");
                         surface.clear();
-                        failed_source = Some((active, source, Instant::now()));
+                        failed_source = Some((effective_active, source, Instant::now()));
                         next = wait_for_idle_retry(target, &updates, &win_events, probe_at);
                         continue;
                     }
@@ -214,10 +246,13 @@ fn run_worker_loop(
             }
         }
         failed_source = None;
-        match stream(active, source.clone(), &updates, &win_events, &surface) {
+        match stream(effective_active, source.clone(), &updates, &win_events, &surface) {
             Ok(StreamExit::Update(updated)) => {
                 let keep_frame = updated.is_some_and(|u| {
-                    u.active && u.hwnd == active.hwnd && u.pos == active.pos && u.size == active.size
+                    u.active
+                        && u.hwnd == effective_active.hwnd
+                        && u.pos == effective_active.pos
+                        && u.size == effective_active.size
                 });
                 if !keep_frame {
                     surface.clear();
@@ -232,7 +267,7 @@ fn run_worker_loop(
                     // excluded while display capture recovers transiently.
                     drop(exclusion.take());
                 }
-                failed_source = Some((active, source, Instant::now()));
+                failed_source = Some((effective_active, source, Instant::now()));
                 next = Some(Some(active));
             }
         }

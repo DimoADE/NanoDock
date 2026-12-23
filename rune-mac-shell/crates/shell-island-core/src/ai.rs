@@ -109,13 +109,14 @@ pub struct AiQuotaEntry {
     pub updated_unix_secs: i64,
 }
 
-/// Local AI Coding Agent family monitored by `AiAgentWatcher`.
+/// Local AI Coding Agent family monitored by `AiAgentWatcher` or connected via `nanodock-bridge`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiAgentKind {
     #[default]
     ClaudeCode,
     CodexCli,
+    OpenCode,
     Cursor,
     Antigravity,
     Windsurf,
@@ -130,6 +131,79 @@ pub enum AiAgentStatus {
     Thinking,
     NeedsApproval,
     Completed,
+}
+
+/// Interactive Coding Agent moment category surfaced for full-duplex approval in NanoIsland.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentApprovalKind {
+    #[default]
+    Permission,
+    Question,
+    Plan,
+    McpForm,
+    FailedTurn,
+}
+
+/// Single clickable decision button rendered on an [`AgentApprovalCard`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentApprovalChoice {
+    /// Stable decision token passed back in [`AiAction::ResolveApproval`].
+    pub id: String,
+    pub label: String,
+    /// `0` = neutral, `1` = positive/allow, `2` = destructive/deny.
+    #[serde(default)]
+    pub tone: u8,
+}
+
+/// Blocking interactive approval / question / plan card received from `nanodock-bridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentApprovalCard {
+    pub moment_id: String,
+    pub session_id: String,
+    pub agent: AiAgentKind,
+    pub kind: AgentApprovalKind,
+    pub workspace_name: String,
+    pub tool_name: String,
+    /// Concise headline (command or filename), already scrubbed by secret masking.
+    pub headline: String,
+    /// Secondary facts (e.g. `"Edit · src · +2 −1"`, `"Bash · 3 lines"`), scrubbed.
+    #[serde(default)]
+    pub detail: String,
+    /// Optional multi-line scrubbed command/diff/plan excerpt.
+    #[serde(default)]
+    pub body_preview: String,
+    /// Interactive answer choices (empty for read-only failed turn or terminal-only fallback).
+    #[serde(default)]
+    pub choices: Vec<AgentApprovalChoice>,
+    pub can_focus_terminal: bool,
+    pub created_unix_secs: i64,
+}
+
+/// Completed long-running terminal command notification forwarded by PowerShell/Bash hooks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalCommandNotice {
+    pub notice_id: String,
+    pub shell: String,
+    /// Scrubbed command line summary.
+    pub command: String,
+    pub exit_code: i32,
+    pub duration_secs: u64,
+    pub target_hwnd: isize,
+    pub finished_unix_secs: i64,
+}
+
+/// Installation state for coding-agent and shell long-command hooks managed by `nanodock-bridge`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentHookInstallStatus {
+    pub bridge_available: bool,
+    pub claude_installed: bool,
+    pub codex_installed: bool,
+    pub opencode_installed: bool,
+    pub powershell_installed: bool,
+    pub bash_installed: bool,
+    #[serde(default)]
+    pub last_message: String,
 }
 
 /// Single local AI agent instance surfaced in the island for instant window switching.
@@ -165,6 +239,12 @@ pub struct AiHubSnapshot {
     pub active_subtab: u8, // 0=Quota, 1=Agents
     pub quotas: Vec<AiQuotaEntry>,
     pub agents: Vec<AiAgentEntry>,
+    #[serde(default)]
+    pub pending_approvals: Vec<AgentApprovalCard>,
+    #[serde(default)]
+    pub terminal_notices: Vec<TerminalCommandNotice>,
+    #[serde(default)]
+    pub hook_status: AgentHookInstallStatus,
     pub refreshing: bool,
 }
 
@@ -178,4 +258,20 @@ pub enum AiAction {
     ToggleResidentPin(String),
     FocusAgentWindow(isize),
     DismissCompletedAgent(String),
+    /// Resolves a blocking [`AgentApprovalCard`] (`decision_id`: `"allow"`, `"always"`, `"deny"`,
+    /// `"accept"`, `"decline"`, `"terminal"`, or `"opt:<idx>"`).
+    ResolveApproval {
+        moment_id: String,
+        decision_id: String,
+    },
+    /// Brings the originating terminal window for a pending approval forward.
+    FocusApprovalTerminal(String),
+    /// Dismisses a completed long-running terminal command notice.
+    DismissTerminalNotice(String),
+    /// Installs or removes a coding-agent or shell hook (`target`: `"claude"`, `"codex"`,
+    /// `"opencode"`, `"powershell"`, `"bash"`).
+    ToggleAgentHook {
+        target: String,
+        enable: bool,
+    },
 }
