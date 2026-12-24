@@ -1130,7 +1130,7 @@ fn query_lyric_window_slices_prev_curr_next_with_offset_and_negative_cache_retry
     svc.lyrics_engine()
         .put_cached(&query, Some(lrc), parse_lrc(lrc));
 
-    // Before first line (intro): prev/current empty, next shows first upcoming line.
+    // Before first line (intro): prev/current empty, next shows upcoming lines.
     let intro = svc.query_lyric_window("周杰伦", "晴天", 269, 4_000, 0, false);
     assert_eq!(
         intro,
@@ -1138,11 +1138,31 @@ fn query_lyric_window_slices_prev_curr_next_with_offset_and_negative_cache_retry
             prev_line: String::new(),
             current_line: String::new(),
             next_line: "第一句歌词".to_owned(),
+            prev_lines: Vec::new(),
+            next_lines: vec![
+                "第一句歌词".to_owned(),
+                "第二句歌词".to_owned(),
+                "第三句歌词".to_owned(),
+            ],
             has_lyrics: true,
             loading: false,
             error: None,
         }
     );
+
+    // 6-line lyric file verifies symmetric 5-line window (2 prev + current + 2 next).
+    let lrc6 = "[00:05.00]第1句\n[00:10.00]第2句\n[00:15.00]第3句\n[00:20.00]第4句\n[00:25.00]第5句\n[00:30.00]第6句\n";
+    let parsed6 = parse_lrc(lrc6);
+    let mid6 = parsed6.display_window_at(16_000, 0);
+    assert_eq!(mid6.prev_lines, vec!["第1句", "第2句"]);
+    assert_eq!(mid6.current_line, "第3句");
+    assert_eq!(mid6.next_lines, vec!["第4句", "第5句"]);
+    assert_eq!(mid6.prev_line, "第2句");
+    assert_eq!(mid6.next_line, "第4句");
+    let start6 = parsed6.display_window_at(6_000, 0);
+    assert!(start6.prev_lines.is_empty());
+    assert_eq!(start6.current_line, "第1句");
+    assert_eq!(start6.next_lines, vec!["第2句", "第3句", "第4句", "第5句"]);
 
     // Middle line with +500ms offset advances [00:20.00] to trigger at 19_500ms.
     let shifted = svc.query_lyric_window("周杰伦", "晴天", 269, 19_500, 500, false);

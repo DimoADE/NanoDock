@@ -4,7 +4,8 @@
 
 use macos_kit::icons::MacIcon;
 use rune::{
-    Color, El, Icon, Spring, SurfaceFit, TextStyle, TxHandler, col, el, icon, row, spacer, text,
+    Align, Color, El, Icon, Spring, SurfaceFit, TextStyle, TxHandler, col, el, icon, row, spacer,
+    text,
 };
 use shell_island_core::IslandAction;
 
@@ -313,7 +314,7 @@ fn render_single_player_pane(
         .grow(1.0)
         .min_h(0.0)
         .gap(7.0)
-        .center_y()
+        .center()
         .child(
             row()
                 .w_full()
@@ -358,7 +359,7 @@ fn render_left_player_pane(
         .min_w(0.0)
         .h_full()
         .gap(8.0)
-        .center_y()
+        .center()
         .child(
             row()
                 .w_full()
@@ -445,6 +446,46 @@ fn render_lyric_offset_bar(offset_ms: i32, palette: &IslandPalette, locale: UiLo
     ))
 }
 
+fn resolve_lyric_context_lines<'a>(list: &'a [String], fallback: &'a str) -> Vec<&'a str> {
+    if !list.is_empty() {
+        list.iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        let trimmed = fallback.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed]
+        }
+    }
+}
+
+fn render_lyric_context_line(
+    line: &str,
+    dist: usize,
+    palette: &IslandPalette,
+    key: Option<&'static str>,
+) -> El {
+    let (font_size, weight, alpha) = if dist == 1 {
+        (10.5, 500.0, 0.78)
+    } else {
+        (9.5, 450.0, 0.42)
+    };
+    let mut item = text(line)
+        .w_full()
+        .font(TextStyle::new(font_size, weight))
+        .color(palette.text_muted.alpha(alpha))
+        .align(Align::Center)
+        .truncate();
+    if let Some(k) = key {
+        item = item.key(k);
+    }
+    item
+}
+
 fn render_lyrics_lines_body(
     media: Option<&IslandMediaActivity>,
     current_font: f32,
@@ -486,27 +527,52 @@ fn render_lyrics_lines_body(
                     .child(text(loc4(locale, "重试", "重試", "重試", "Retry")).font(TextStyle::new(10.0, 600.0)).color(palette.accent_media)),
             );
     }
-    if let Some(m) = media.filter(|m| !m.lyric_line.trim().is_empty()) {
-        let mut lines = col()
-            .key("island-media-v2-lyrics-stage")
-            .role("button")
-            .label(loc4(locale, "返回单行歌词", "返回單行歌詞", "返回單行歌詞", "Return to single-line lyrics"))
-            .w_full().grow(1.0).px(4.0).gap(4.0).radius(8.0).hover(palette.card_subtle_bg).center_y().hit()
-            .on_press(press_toggle_lyrics());
-        if !m.lyric_prev_line.trim().is_empty() {
-            lines = lines.child(text(m.lyric_prev_line.trim()).font(TextStyle::new(10.0, 460.0)).color(palette.text_muted.alpha(0.72)).truncate());
+    if let Some(m) = media {
+        let current_trimmed = m.lyric_line.trim();
+        let prev_lines = resolve_lyric_context_lines(&m.lyric_prev_lines, &m.lyric_prev_line);
+        let next_lines = resolve_lyric_context_lines(&m.lyric_next_lines, &m.lyric_next_line);
+        let has_displayable = !current_trimmed.is_empty()
+            || (m.lyric_has_synced && (!prev_lines.is_empty() || !next_lines.is_empty()));
+        if has_displayable {
+            let mut lines = col()
+                .key("island-media-v2-lyrics-stage")
+                .role("button")
+                .label(loc4(locale, "返回单行歌词", "返回單行歌詞", "返回單行歌詞", "Return to single-line lyrics"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(6.0)
+                .py(4.0)
+                .gap(4.5)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .hover(palette.card_subtle_bg)
+                .center()
+                .hit()
+                .on_press(press_toggle_lyrics());
+
+            let prev_len = prev_lines.len();
+            for (idx, line) in prev_lines.iter().enumerate() {
+                lines = lines.child(render_lyric_context_line(line, prev_len - idx, palette, None));
+            }
+            if !current_trimmed.is_empty() {
+                lines = lines.child(
+                    text(current_trimmed)
+                        .key("island-media-v2-lyric-text")
+                        .w_full()
+                        .font(TextStyle::new(current_font, 700.0))
+                        .color(palette.text_primary)
+                        .align(Align::Center)
+                        .wrap(),
+                );
+            }
+            for (idx, line) in next_lines.iter().enumerate() {
+                let key = (current_trimmed.is_empty() && idx == 0)
+                    .then_some("island-media-v2-lyric-text");
+                lines = lines.child(render_lyric_context_line(line, idx + 1, palette, key));
+            }
+            return lines;
         }
-        lines = lines.child(
-            text(m.lyric_line.trim())
-                .key("island-media-v2-lyric-text")
-                .font(TextStyle::new(current_font, 700.0))
-                .color(palette.text_primary)
-                .wrap(),
-        );
-        if !m.lyric_next_line.trim().is_empty() {
-            lines = lines.child(text(m.lyric_next_line.trim()).font(TextStyle::new(10.0, 460.0)).color(palette.text_muted.alpha(0.72)).truncate());
-        }
-        return lines;
     }
     col().key("island-media-v2-lyrics-stage")
         .role("button")
@@ -578,26 +644,23 @@ fn render_bottom_right_controls(
         .key("island-media-v2-island-lyrics")
         .role("switch")
         .label(island_lyrics_label)
-        .h(22.0)
-        .px(8.0)
-        .radius(11.0)
+        .size(24.0, 24.0)
+        .radius(12.0)
         .fill(if island_lyrics_on {
             palette.chip_active_bg
         } else {
-            palette.pill_button_bg
+            Color::TRANSPARENT
         })
-        .hover(palette.pill_button_hover)
+        .hover(palette.pill_button_bg)
         .center()
         .hit()
         .on_press(press_hub_action(IslandAction::MediaToggleIslandLyrics))
         .child(
-            text(island_lyrics_label)
-                .font(TextStyle::new(10.0, 620.0))
-                .color(if island_lyrics_on {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                }),
+            icon(&MacIcon::ISLAND_PILL, 15.0).color(if island_lyrics_on {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            }),
         );
 
     let volume_btn = el()
@@ -665,14 +728,31 @@ fn render_bottom_bar(
             palette.text_primary, palette.pill_button_bg, press_media_next(),
         ));
 
+    let left_slot = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .child(lyrics_btn)
+        .child(spacer());
+
+    let right_slot = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .child(spacer())
+        .child(render_bottom_right_controls(s, muted, palette));
+
     row()
         .key("island-media-v3-bottom-bar")
-        .w_full().h(26.0).gap(6.0).center_y()
-        .child(lyrics_btn)
-        .child(spacer())
+        .w_full()
+        .h(26.0)
+        .gap(6.0)
+        .center_y()
+        .child(left_slot)
         .child(transport)
-        .child(spacer())
-        .child(render_bottom_right_controls(s, muted, palette))
+        .child(right_slot)
 }
 
 pub fn render_media_lyrics_page(s: &NanoIslandState, palette: &IslandPalette) -> El {

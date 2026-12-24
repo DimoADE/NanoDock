@@ -40,6 +40,14 @@ fn sample_media() -> IslandMediaActivity {
         lyric_line: "晚风拂过海面，玻璃微光闪烁".to_owned(),
         lyric_prev_line: "城市灯火在夜色中渐渐安静".to_owned(),
         lyric_next_line: "每一次呼吸都与节拍共振".to_owned(),
+        lyric_prev_lines: vec![
+            "雨滴敲打着午夜的窗棂".to_owned(),
+            "城市灯火在夜色中渐渐安静".to_owned(),
+        ],
+        lyric_next_lines: vec![
+            "每一次呼吸都与节拍共振".to_owned(),
+            "直到天明前最后一缕余韵".to_owned(),
+        ],
         lyric_loading: false,
         lyric_error: None,
         lyric_has_synced: true,

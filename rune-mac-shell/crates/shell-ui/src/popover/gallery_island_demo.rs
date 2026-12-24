@@ -623,6 +623,22 @@ fn sample_media(
         } else {
             String::new()
         },
+        lyric_prev_lines: if has_synced {
+            vec![
+                loc(locale, "星光洒落在安静的街角", "星光灑落在安靜的街角", "Driving down the quiet avenue").into(),
+                loc(locale, "海风轻抚过午夜的高架桥", "海風輕撫過午夜的高架橋", "Waiting in a car, waiting for a ride").into(),
+            ]
+        } else {
+            Vec::new()
+        },
+        lyric_next_lines: if has_synced {
+            vec![
+                loc(locale, "沉入星辰与城市脉搏的回响", "沉入星辰與城市脈搏的迴響", "Looking at the sky, neon lights glowing").into(),
+                loc(locale, "直到黎明的第一缕微光亮起", "直到黎明的第一縷微光亮起", "Holding onto the rhythm of the night").into(),
+            ]
+        } else {
+            Vec::new()
+        },
         lyric_loading: false,
         lyric_error: None,
         lyric_has_synced: has_synced,

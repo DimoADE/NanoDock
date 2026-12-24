@@ -63,13 +63,20 @@ impl MusicSourceHint {
     }
 }
 
-/// Multi-line synchronized lyric display window (prev / current / next) with explicit loading
-/// and empty-state indicators (never substitutes the track title when lyrics are unavailable).
+/// Multi-line synchronized lyric display window (up to 5 lines centered on `current_line`)
+/// with explicit loading and empty-state indicators (never substitutes the track title when
+/// lyrics are unavailable).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricDisplayWindow {
     pub prev_line: String,
     pub current_line: String,
     pub next_line: String,
+    /// Up to 4 preceding non-empty lines in chronological order (typically 2; expands near end).
+    #[serde(default)]
+    pub prev_lines: Vec<String>,
+    /// Up to 4 following non-empty lines in chronological order (typically 2; expands near start).
+    #[serde(default)]
+    pub next_lines: Vec<String>,
     pub has_lyrics: bool,
     pub loading: bool,
     pub error: Option<String>,
@@ -118,19 +125,25 @@ impl ParsedLyrics {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Slices the synchronized previous, current, and next lyric lines at `elapsed_ms + offset_ms`.
+    /// Slices up to 5 synchronized lyric lines centered on `elapsed_ms + offset_ms`
+    /// (typically 2 previous + current + 2 next, expanding smoothly at intro/outro).
     ///
     /// Returns `has_lyrics: false` when no non-empty lyric lines exist (never fabricates lyrics
     /// from the song title).
     pub fn display_window_at(&self, elapsed_ms: i64, offset_ms: i32) -> LyricDisplayWindow {
-        let Some(first_non_empty) = self
+        const CONTEXT_RADIUS: usize = 2;
+        const MAX_NEIGHBORS: usize = CONTEXT_RADIUS * 2;
+
+        let upcoming_from_start: Vec<String> = self
             .lines
             .iter()
-            .find_map(|l| {
+            .filter_map(|l| {
                 let trimmed = l.text.trim();
-                (!trimmed.is_empty()).then_some(trimmed)
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
             })
-        else {
+            .take(MAX_NEIGHBORS)
+            .collect();
+        let Some(first_non_empty) = upcoming_from_start.first() else {
             return LyricDisplayWindow::default();
         };
 
@@ -139,7 +152,9 @@ impl ParsedLyrics {
             return LyricDisplayWindow {
                 prev_line: String::new(),
                 current_line: String::new(),
-                next_line: first_non_empty.to_owned(),
+                next_line: first_non_empty.clone(),
+                prev_lines: Vec::new(),
+                next_lines: upcoming_from_start,
                 has_lyrics: true,
                 loading: false,
                 error: None,
@@ -151,26 +166,43 @@ impl ParsedLyrics {
             .get(idx)
             .map(|l| l.text.trim().to_owned())
             .unwrap_or_default();
-        let prev_line = self.lines[..idx]
+        let all_prev: Vec<String> = self.lines[..idx]
             .iter()
             .rev()
-            .find_map(|l| {
+            .filter_map(|l| {
                 let trimmed = l.text.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_owned())
             })
-            .unwrap_or_default();
-        let next_line = self.lines[idx + 1..]
+            .take(MAX_NEIGHBORS)
+            .collect();
+        let all_next: Vec<String> = self.lines[idx + 1..]
             .iter()
-            .find_map(|l| {
+            .filter_map(|l| {
                 let trimmed = l.text.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_owned())
             })
-            .unwrap_or_default();
+            .take(MAX_NEIGHBORS)
+            .collect();
+
+        let prev_take = all_prev
+            .len()
+            .min(CONTEXT_RADIUS + CONTEXT_RADIUS.saturating_sub(all_next.len()));
+        let next_take = all_next
+            .len()
+            .min(CONTEXT_RADIUS + CONTEXT_RADIUS.saturating_sub(all_prev.len()));
+
+        let mut prev_lines: Vec<String> = all_prev.into_iter().take(prev_take).collect();
+        prev_lines.reverse();
+        let next_lines: Vec<String> = all_next.into_iter().take(next_take).collect();
+        let prev_line = prev_lines.last().cloned().unwrap_or_default();
+        let next_line = next_lines.first().cloned().unwrap_or_default();
 
         LyricDisplayWindow {
             prev_line,
             current_line,
             next_line,
+            prev_lines,
+            next_lines,
             has_lyrics: true,
             loading: false,
             error: None,

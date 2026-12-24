@@ -148,6 +148,28 @@ fn sample_media(locale: UiLocale, thumb: Pixels) -> IslandMediaActivity {
         } else {
             "The city is my church, it wraps me in the sparkling twilight".into()
         },
+        lyric_prev_lines: if locale.is_chinese() {
+            vec![
+                "星光洒在安静的海平面".into(),
+                "夜色沿着海岸线缓缓铺开".into(),
+            ]
+        } else {
+            vec![
+                "Driving past the boulevard at midnight".into(),
+                "Looking at the city lights from afar".into(),
+            ]
+        },
+        lyric_next_lines: if locale.is_chinese() {
+            vec![
+                "霓虹与潮声在玻璃上流转".into(),
+                "夜风将远方的回声轻轻带回".into(),
+            ]
+        } else {
+            vec![
+                "The city is my church, it wraps me in the sparkling twilight".into(),
+                "Glowing softly into the endless dawn".into(),
+            ]
+        },
         lyric_loading: false,
         lyric_error: None,
         lyric_has_synced: true,
