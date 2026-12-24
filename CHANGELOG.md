@@ -4,6 +4,56 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.3.1] - 2026-12-25
+
+# NanoDock v0.3.1 发布公告
+
+## 重点修复与体验优化
+
+- **台前调度与窗口最小化/还原动画平滑修复**：
+  - 修复点击台前调度窗口展开落地后出现抖动或闪烁的问题：激活前排窗口时改用 `HWND_TOP` 替代 `HWND_TOPMOST -> HWND_NOTOPMOST` 脉冲以避免穿透飞行覆盖层，并将窗口完成恢复后的覆盖层等待上限收紧至 `80 ms`，消除静止窗口长时间滞留后的跳变。
+  - 修复窗口最小化到台前调度或 Dock 栏（以及从 Dock 栏还原）时出现原窗口视图短暂残留的问题：台前调度 Frame 0 刷新后立即触发隐藏并在异步最小化完成前短时原位覆盖；Dock Genie Path B 最小化增加非阻塞原位覆盖等待，并对非 `WS_EX_NOREDIRECTIONBITMAP` 窗口采用 `80 ms` 快速交接。
+  - 移除关闭桌面最后一个窗口时自动弹开台前调度中窗口的逻辑，关闭后干净保持空桌面。
+  - 修复启用台前调度且已有窗口打开时，打开小组件库窗口直接退入台前调度侧边栏的问题，确保内置窗口始终正确前置呈现。
+- **微信等关闭到托盘应用从 Dock 点击可靠唤起**：
+  - 全面升级 Dock 后台托盘唤醒链路（`send_tray_wake_click`）：补齐代理回调学习、反应观察、未知版本 `NOTIFYICON_VERSION_4` 自动重放与缓存、UIA `NotifyIconView` 与 Explorer `ToolbarWindow32` 回退转发，达到与直接点击系统托盘图标一致的唤起成功率。
+  - 增强托盘进程与安装目录子进程匹配，并在菜单栏托盘缓存未命中时按需补扫系统托盘项，修复微信（`Weixin.exe`）及其他托盘常驻应用关闭窗口后从 Dock 点击无响应的问题。
+- **NanoIsland 灵动岛与小组件库预览打磨**：
+  - 为灵动岛展开态右上角操作按钮（保持展开/取消置顶、拆离悬浮、组件工坊、灵动岛设置、收起灵动岛）及翻页控件补充 macOS 风格悬停文字提示（Tooltip），降低新手上手成本。
+  - 优化小组件库中的灵动岛预览：修正紧凑岛各常驻槽位宽度估算并按预览舞台宽度动态约束，解决信息过多挤出胶囊的问题；预览区隐藏外部 IM 消息侧翼胶囊以防遮挡；展开动画期间将内容层与目标宽度同步夹紧至预览画布，消除内容先偏移裁切再跳回正常的异常。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.3.1-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.3.1-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.3.1 Release Notes
+
+## Bug Fixes & UX Refinements
+
+- **Stage Manager & Window Minimize/Restore Animation Polish**:
+  - Fixed post-landing flicker/jitter when expanding windows from Stage Manager by switching leader activation to `HWND_TOP` (never piercing the topmost flight cover overlay) and tightening post-restore cover hold to `80 ms` once `!IsIconic` is confirmed.
+  - Eliminated residual real-window ghosting during minimize/restore in both Stage Manager and Dock Genie: outgoing Stage Manager windows now cloak immediately after Frame 0 `DwmFlush()` with a short pre-takeoff iconic hold, while Genie Path B holds a brief non-blocking pre-minimize cover and uses a fast `80 ms` restore handoff for standard DComp windows.
+  - Removed auto-opening of the next Stage Manager sidebar window when closing the last active desktop window so the desktop stays clean.
+  - Fixed Widget Library (and other built-in NanoDock windows) retreating into the Stage Manager sidebar when opened while another window is active.
+- **Reliable Dock Wake for Close-to-Tray Apps (WeChat & Others)**:
+  - Upgraded `send_tray_wake_click` to match direct tray-click reliability: full callback resolution and proxy re-registration, reaction verification, automatic `NOTIFYICON_VERSION_4` replay and caching, and UIA / Explorer `ToolbarWindow32` fallback without moving the cursor.
+  - Added install-directory tray matching and on-demand tray enumeration fallback when the MenuBar tray cache misses, restoring Dock-click wake for WeChat (`Weixin.exe`) and similar close-to-tray apps.
+- **NanoIsland Tooltips & Widget Library Preview Fixes**:
+  - Added macOS-style hover tooltips to NanoIsland's top-right action buttons (Keep Expanded / Unpin, Detach Floating, Widget Workshop, Island Settings, Collapse) and pagination controls.
+  - Refined the Widget Library NanoIsland preview: calibrated compact resident slot width estimates and stage-safe width budgets so pills never overflow, suppressed the external IM side-wing capsule in preview to prevent occlusion, and clamped expanded morph layers to the preview canvas width so expansion matches the desktop island with zero offset snap.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.3.1-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.3.1-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.3.0] - 2026-12-24
 
 # NanoDock v0.3.0 发布公告
