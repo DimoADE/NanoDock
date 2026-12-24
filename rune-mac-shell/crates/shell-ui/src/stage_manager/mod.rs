@@ -1,9 +1,10 @@
 //! Pure-Rust Stage Manager kernel (`crates/shell-ui/src/stage_manager/`).
 //!
-//! Zero `windows*` dependencies (`#![forbid(unsafe_code)]`): houses the interruptible 2nd-order
-//! spring physics, Left/Right edge-pivoted single-axis 3D perspective projection, dual-mode card
-//! parallax layout, overlapping positive-depth app icon badge solver, deterministic multi-monitor
-//! grouping FSM, WGSL shaders, and headless `wgpu` preview renderer.
+//! Zero `windows*` or `wgpu` dependencies (`#![forbid(unsafe_code)]`): houses the interruptible
+//! 2nd-order spring physics, Left/Right edge-pivoted single-axis 3D perspective projection,
+//! dual-mode card parallax layout, overlapping positive-depth app icon badge solver, deterministic
+//! multi-monitor grouping FSM, and WGSL shaders. Offscreen preview renderers live in
+//! `crates/shell-gpu-preview::stage_manager`.
 
 pub mod fan_layout;
 pub mod fsm;
@@ -12,8 +13,6 @@ mod fsm_ops;
 pub mod fsm_types;
 pub mod layout;
 pub mod matrix3d;
-pub mod preview_flight;
-pub mod preview_renderer;
 pub mod spring;
 
 #[cfg(test)]
@@ -69,11 +68,5 @@ pub use matrix3d::{
     compute_sidebar_local_slot_rects, compute_sidebar_slot_rects,
     compute_sidebar_window_bounds_dip, mul_mat4_col_major, project_explicit_3d_vertex,
     project_local_vertex_to_clip, sidebar_slot_gap_dip, transpose_4x4,
-};
-pub use preview_flight::{
-    render_stage_manager_5groups_preview_rgba, render_stage_manager_flight_sharpness_rgba,
-};
-pub use preview_renderer::{
-    StagePreviewConfig, render_stage_manager_fan_preview_rgba, render_stage_manager_preview_rgba,
 };
 pub use spring::{STAGE_SPRING_TARGET_DEADZONE_PX, Spring1D};

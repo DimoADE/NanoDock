@@ -13,25 +13,6 @@
 //! 4. `PointerDown` (`WM_LBUTTONDOWN`) foreground ownership snapshot immunity against mid-click
 //!    focus drift before `WM_LBUTTONUP`, plus drag/cancel/expiry cleanup.
 
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -57,12 +38,12 @@ use shell_win32::{
     restore_minimized_window_atomic_with,
 };
 
-use genie_actor::{
+use shell_app::genie_actor::{
     WindowTransitionOps, execute_minimize_transition_with, execute_pre_capture_with,
     execute_restore_transition_with, execute_unhide_transition_with,
 };
-use layout::compute_shell_layout;
-use state::{
+use shell_app::layout::compute_shell_layout;
+use shell_app::state::{
     DOCK_PRESS_RELEASE_GRACE, DOCK_PRESS_SNAPSHOT_MAX_AGE, ShellRuntime,
     TOPMOST_REASSERT_COALESCE_MS, TopmostReassertCoalescer, UiIconStore,
     compute_window_animations_disabled, evaluate_coalesced_topmost_with,

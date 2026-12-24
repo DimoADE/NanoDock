@@ -1,96 +1,100 @@
 use crate::app::standalone;
+use shell_ui::popover::gallery_window::{Gallery, SIZE, gallery_poll, view};
+
+type GalleryScene = (&'static str, fn(&mut Gallery));
+
+const GALLERY_SCENES: &[GalleryScene] = &[
+    ("library-light", |s: &mut Gallery| s.dark = false),
+    ("library-dark", |s: &mut Gallery| s.dark = true),
+    ("library-rt", |s: &mut Gallery| {
+        s.dark = true;
+        s.reduced = true;
+    }),
+    ("library-tiled-light", |s: &mut Gallery| {
+        s.dark = false;
+        s.tiled_sidebar = true;
+    }),
+    ("library-tiled-dark", |s: &mut Gallery| {
+        s.dark = true;
+        s.tiled_sidebar = true;
+    }),
+    ("library-tiled-rt", |s: &mut Gallery| {
+        s.dark = true;
+        s.reduced = true;
+        s.tiled_sidebar = true;
+    }),
+    ("library-nc", |s: &mut Gallery| s.select(true, None)),
+    ("library-original", |s: &mut Gallery| {
+        s.dark = true;
+        s.set_active_card_style(shell_widget_ir::WidgetCardStyle::OriginalCard);
+    }),
+    ("library-island-light", |s: &mut Gallery| {
+        s.dark = false;
+        s.reduced = false;
+        s.island_studio.settings.enabled = true;
+        s.select_island();
+    }),
+    ("library-island-dark", |s: &mut Gallery| {
+        s.dark = true;
+        s.reduced = false;
+        s.island_studio.settings.enabled = true;
+        s.select_island();
+    }),
+    ("library-island-rt", |s: &mut Gallery| {
+        s.dark = true;
+        s.reduced = true;
+        s.island_studio.settings.enabled = true;
+        s.select_island();
+    }),
+    ("library-island-notch-dark", |s: &mut Gallery| {
+        s.dark = true;
+        s.reduced = false;
+        s.island_studio.settings.enabled = true;
+        s.island_studio.settings.shape_style = 1;
+        s.island_studio.settings.style_mode = 1;
+        s.island_studio.settings.color_scheme = 2;
+        s.select_island();
+    }),
+    ("library-island-ai-dark", |s: &mut Gallery| {
+        s.dark = true;
+        s.reduced = false;
+        s.desktop_expanded = false;
+        s.nc_expanded = false;
+        s.island_studio.settings.enabled = true;
+        s.select_island_category(Some(
+            shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::AiQuota,
+        ));
+    }),
+    ("library-island-media-dark", |s: &mut Gallery| {
+        s.dark = true;
+        s.reduced = false;
+        s.desktop_expanded = false;
+        s.nc_expanded = false;
+        s.island_studio.settings.enabled = true;
+        s.select_island_category(Some(
+            shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::Media,
+        ));
+    }),
+    ("library-island-mail-light", |s: &mut Gallery| {
+        s.dark = false;
+        s.reduced = false;
+        s.desktop_expanded = false;
+        s.nc_expanded = false;
+        s.island_studio.settings.enabled = true;
+        s.select_island_category(Some(
+            shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::Mail,
+        ));
+    }),
+];
 
 pub(crate) fn gallery_spec(
     runtime: &std::sync::Arc<crate::state::ShellRuntime>,
     visible: bool,
     controller: &std::sync::Arc<std::sync::Mutex<crate::widgets::DesktopWidgetsController>>,
 ) -> rune::AnyWindowSpec {
-    use shell_ui::popover::gallery_window::{Gallery, SIZE, gallery_poll, view};
     let spec = rune::AppSpec {
         poll: Some(gallery_poll),
-        scenes: &[
-            ("library-light", |s: &mut Gallery| s.dark = false),
-            ("library-dark", |s: &mut Gallery| s.dark = true),
-            ("library-rt", |s: &mut Gallery| {
-                s.dark = true;
-                s.reduced = true;
-            }),
-            ("library-tiled-light", |s: &mut Gallery| {
-                s.dark = false;
-                s.tiled_sidebar = true;
-            }),
-            ("library-tiled-dark", |s: &mut Gallery| {
-                s.dark = true;
-                s.tiled_sidebar = true;
-            }),
-            ("library-tiled-rt", |s: &mut Gallery| {
-                s.dark = true;
-                s.reduced = true;
-                s.tiled_sidebar = true;
-            }),
-            ("library-nc", |s: &mut Gallery| s.select(true, None)),
-            ("library-original", |s: &mut Gallery| {
-                s.dark = true;
-                s.set_active_card_style(shell_widget_ir::WidgetCardStyle::OriginalCard);
-            }),
-            ("library-island-light", |s: &mut Gallery| {
-                s.dark = false;
-                s.reduced = false;
-                s.island_studio.settings.enabled = true;
-                s.select_island();
-            }),
-            ("library-island-dark", |s: &mut Gallery| {
-                s.dark = true;
-                s.reduced = false;
-                s.island_studio.settings.enabled = true;
-                s.select_island();
-            }),
-            ("library-island-rt", |s: &mut Gallery| {
-                s.dark = true;
-                s.reduced = true;
-                s.island_studio.settings.enabled = true;
-                s.select_island();
-            }),
-            ("library-island-notch-dark", |s: &mut Gallery| {
-                s.dark = true;
-                s.reduced = false;
-                s.island_studio.settings.enabled = true;
-                s.island_studio.settings.shape_style = 1;
-                s.island_studio.settings.style_mode = 1;
-                s.island_studio.settings.color_scheme = 2;
-                s.select_island();
-            }),
-            ("library-island-ai-dark", |s: &mut Gallery| {
-                s.dark = true;
-                s.reduced = false;
-                s.desktop_expanded = false;
-                s.nc_expanded = false;
-                s.island_studio.settings.enabled = true;
-                s.select_island_category(Some(
-                    shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::AiQuota,
-                ));
-            }),
-            ("library-island-media-dark", |s: &mut Gallery| {
-                s.dark = true;
-                s.reduced = false;
-                s.desktop_expanded = false;
-                s.nc_expanded = false;
-                s.island_studio.settings.enabled = true;
-                s.select_island_category(Some(
-                    shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::Media,
-                ));
-            }),
-            ("library-island-mail-light", |s: &mut Gallery| {
-                s.dark = false;
-                s.reduced = false;
-                s.desktop_expanded = false;
-                s.nc_expanded = false;
-                s.island_studio.settings.enabled = true;
-                s.select_island_category(Some(
-                    shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::Mail,
-                ));
-            }),
-        ],
+        scenes: GALLERY_SCENES,
         ..rune::AppSpec::new("NanoDock · Widgets", SIZE, Gallery::default, view)
     };
     let initial = if runtime.is_headless && visible {

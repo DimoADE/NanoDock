@@ -178,7 +178,6 @@ pub(crate) fn build_initial_detached_state(
     initial.tree = tree;
     initial.hub_summary = format_builtin_page_summary(&slot.widget_id, hub_snap);
     initial.hub = hub_snap.clone();
-    initial.enabled_catalog_cards.clear();
     initial.show_media_lyrics = island_prefs.show_media_lyrics;
     initial.show_network_speed = island_prefs.show_network_speed;
     if is_media_detached_key(&key) && island_prefs.show_media_lyrics {
@@ -189,6 +188,141 @@ pub(crate) fn build_initial_detached_state(
     }
     initial.callbacks = build_detached_callbacks(ctx.runtime, ctx.controller_weak);
     initial
+}
+
+fn handle_detached_toggle_pin(
+    rt_pin: &Weak<ShellRuntime>,
+    ctrl_pin: &Weak<Mutex<NanoIslandController>>,
+    widget_id: &str,
+    pinned: bool,
+) {
+    if let Some(ctrl_arc) = ctrl_pin.upgrade()
+        && let Ok(mut ctrl) = ctrl_arc.lock()
+    {
+        if let Some(slot) = ctrl
+            .prefs
+            .detached_plugins
+            .iter_mut()
+            .find(|s| s.widget_id.eq_ignore_ascii_case(widget_id))
+        {
+            slot.pinned = pinned;
+        }
+        ctrl.detached_pool.set_slot_pinned(widget_id, pinned);
+    }
+    if let Some(rt) = rt_pin.upgrade() {
+        let _ = rt.commit_settings(|cfg| {
+            if let Some(slot) = cfg
+                .preferences
+                .island
+                .detached_plugins
+                .iter_mut()
+                .find(|s| s.widget_id.eq_ignore_ascii_case(widget_id))
+            {
+                slot.pinned = pinned;
+            }
+        });
+    }
+}
+
+fn handle_detached_drag_delta(
+    rt_drag: &Weak<ShellRuntime>,
+    ctrl_drag: &Weak<Mutex<NanoIslandController>>,
+    widget_id: &str,
+) {
+    let Some(cursor_px) = get_cursor_pos_px() else {
+        return;
+    };
+    if let (Some(rt), Some(ctrl_arc)) = (rt_drag.upgrade(), ctrl_drag.upgrade())
+        && let Ok(mut ctrl) = ctrl_arc.lock()
+    {
+        if !shell_compositor::is_left_mouse_button_down() {
+            ctrl.detached_pool.clear_drag_grab(widget_id);
+            let _ = ctrl.finish_detached_drag(widget_id, &rt);
+        } else {
+            ctrl.detached_pool.ensure_drag_grab(widget_id, cursor_px);
+            let size_px = full_card_detached_size_px(ctrl.active_dpi_scale);
+            ctrl.begin_or_update_detached_drag(widget_id, cursor_px, size_px, &rt);
+        }
+    }
+}
+
+fn handle_detached_drag_phase(
+    rt_drag_phase: &Weak<ShellRuntime>,
+    ctrl_drag_phase: &Weak<Mutex<NanoIslandController>>,
+    widget_id: &str,
+    phase: IslandDragPhase,
+) {
+    let cursor_px = get_cursor_pos_px();
+    if let (Some(rt), Some(ctrl_arc)) = (rt_drag_phase.upgrade(), ctrl_drag_phase.upgrade())
+        && let Ok(mut ctrl) = ctrl_arc.lock()
+    {
+        match phase {
+            IslandDragPhase::Down => {
+                if let Some(pos) = cursor_px {
+                    ctrl.detached_pool.begin_drag_grab(widget_id, pos);
+                }
+            }
+            IslandDragPhase::Move => {
+                if let Some(pos) = cursor_px {
+                    ctrl.detached_pool.ensure_drag_grab(widget_id, pos);
+                    let size_px = full_card_detached_size_px(ctrl.active_dpi_scale);
+                    ctrl.begin_or_update_detached_drag(widget_id, pos, size_px, &rt);
+                }
+            }
+            IslandDragPhase::Up | IslandDragPhase::Cancel => {
+                ctrl.detached_pool.clear_drag_grab(widget_id);
+                let _ = ctrl.finish_detached_drag(widget_id, &rt);
+            }
+        }
+    }
+}
+
+fn handle_detached_hub_action(
+    rt_hub: &Weak<ShellRuntime>,
+    ctrl_hub: &Weak<Mutex<NanoIslandController>>,
+    action: IslandAction,
+) {
+    let Some(ctrl_arc) = ctrl_hub.upgrade() else {
+        return;
+    };
+    let (hub, is_headless) = {
+        let Ok(ctrl) = ctrl_arc.lock() else {
+            return;
+        };
+        (ctrl.module_hub(), ctrl.is_headless)
+    };
+    if !is_headless && should_offload_ui_action(&action) {
+        let ctrl_after = Arc::downgrade(&ctrl_arc);
+        let rt_after = Weak::clone(rt_hub);
+        let _ = std::thread::Builder::new()
+            .name("detached-island-hub-action".into())
+            .spawn(move || {
+                hub.dispatch_action(action);
+                hub.push_snapshot_to_ui();
+                let snap = hub.snapshot_cached();
+                if let Some(rt) = rt_after.upgrade() {
+                    rt.menubar_handle.update_if(move |_, _| {
+                        if let Some(c_arc) = ctrl_after.upgrade()
+                            && let Ok(c) = c_arc.lock()
+                        {
+                            c.detached_pool.push_hub_snapshot(&snap);
+                        }
+                        false
+                    });
+                } else if let Some(c_arc) = ctrl_after.upgrade()
+                    && let Ok(c) = c_arc.lock()
+                {
+                    c.detached_pool.push_hub_snapshot(&snap);
+                }
+            });
+        return;
+    }
+    hub.dispatch_action(action);
+    hub.push_snapshot_to_ui();
+    let snap = hub.snapshot_cached();
+    if let Ok(ctrl) = ctrl_arc.lock() {
+        ctrl.detached_pool.push_hub_snapshot(&snap);
+    }
 }
 
 /// Wires all interactive callbacks for a detached full-card NanoIsland window (drag/bridge,
@@ -210,81 +344,20 @@ pub(crate) fn build_detached_callbacks(
     let rt_pin = Arc::downgrade(runtime);
     let ctrl_pin = Weak::clone(controller_weak);
     let on_toggle_pin = Arc::new(move |widget_id: String, pinned: bool| {
-        if let Some(ctrl_arc) = ctrl_pin.upgrade()
-            && let Ok(mut ctrl) = ctrl_arc.lock()
-        {
-            if let Some(slot) = ctrl
-                .prefs
-                .detached_plugins
-                .iter_mut()
-                .find(|s| s.widget_id.eq_ignore_ascii_case(&widget_id))
-            {
-                slot.pinned = pinned;
-            }
-            ctrl.detached_pool.set_slot_pinned(&widget_id, pinned);
-        }
-        if let Some(rt) = rt_pin.upgrade() {
-            let _ = rt.commit_settings(|cfg| {
-                if let Some(slot) = cfg
-                    .preferences
-                    .island
-                    .detached_plugins
-                    .iter_mut()
-                    .find(|s| s.widget_id.eq_ignore_ascii_case(&widget_id))
-                {
-                    slot.pinned = pinned;
-                }
-            });
-        }
+        handle_detached_toggle_pin(&rt_pin, &ctrl_pin, &widget_id, pinned);
     });
 
     let rt_drag = Arc::downgrade(runtime);
     let ctrl_drag = Weak::clone(controller_weak);
     let on_drag_delta = Arc::new(move |widget_id: String, _delta: [f32; 2]| {
-        let Some(cursor_px) = get_cursor_pos_px() else {
-            return;
-        };
-        if let (Some(rt), Some(ctrl_arc)) = (rt_drag.upgrade(), ctrl_drag.upgrade())
-            && let Ok(mut ctrl) = ctrl_arc.lock()
-        {
-            if !shell_compositor::is_left_mouse_button_down() {
-                ctrl.detached_pool.clear_drag_grab(&widget_id);
-                let _ = ctrl.finish_detached_drag(&widget_id, &rt);
-            } else {
-                ctrl.detached_pool.ensure_drag_grab(&widget_id, cursor_px);
-                let size_px = full_card_detached_size_px(ctrl.active_dpi_scale);
-                ctrl.begin_or_update_detached_drag(&widget_id, cursor_px, size_px, &rt);
-            }
-        }
+        handle_detached_drag_delta(&rt_drag, &ctrl_drag, &widget_id);
     });
 
     let rt_drag_phase = Arc::downgrade(runtime);
     let ctrl_drag_phase = Weak::clone(controller_weak);
     let on_drag_phase = Arc::new(
         move |widget_id: String, phase: IslandDragPhase, _delta: [f32; 2]| {
-            let cursor_px = get_cursor_pos_px();
-            if let (Some(rt), Some(ctrl_arc)) = (rt_drag_phase.upgrade(), ctrl_drag_phase.upgrade())
-                && let Ok(mut ctrl) = ctrl_arc.lock()
-            {
-                match phase {
-                    IslandDragPhase::Down => {
-                        if let Some(pos) = cursor_px {
-                            ctrl.detached_pool.begin_drag_grab(&widget_id, pos);
-                        }
-                    }
-                    IslandDragPhase::Move => {
-                        if let Some(pos) = cursor_px {
-                            ctrl.detached_pool.ensure_drag_grab(&widget_id, pos);
-                            let size_px = full_card_detached_size_px(ctrl.active_dpi_scale);
-                            ctrl.begin_or_update_detached_drag(&widget_id, pos, size_px, &rt);
-                        }
-                    }
-                    IslandDragPhase::Up | IslandDragPhase::Cancel => {
-                        ctrl.detached_pool.clear_drag_grab(&widget_id);
-                        let _ = ctrl.finish_detached_drag(&widget_id, &rt);
-                    }
-                }
-            }
+            handle_detached_drag_phase(&rt_drag_phase, &ctrl_drag_phase, &widget_id, phase);
         },
     );
 
@@ -298,47 +371,7 @@ pub(crate) fn build_detached_callbacks(
     let rt_hub = Arc::downgrade(runtime);
     let ctrl_hub = Weak::clone(controller_weak);
     let on_hub_action = Arc::new(move |action: IslandAction| {
-        let Some(ctrl_arc) = ctrl_hub.upgrade() else {
-            return;
-        };
-        let (hub, is_headless) = {
-            let Ok(ctrl) = ctrl_arc.lock() else {
-                return;
-            };
-            (ctrl.module_hub(), ctrl.is_headless)
-        };
-        if !is_headless && should_offload_ui_action(&action) {
-            let ctrl_after = Arc::downgrade(&ctrl_arc);
-            let rt_after = Weak::clone(&rt_hub);
-            let _ = std::thread::Builder::new()
-                .name("detached-island-hub-action".into())
-                .spawn(move || {
-                    hub.dispatch_action(action);
-                    hub.push_snapshot_to_ui();
-                    let snap = hub.snapshot_cached();
-                    if let Some(rt) = rt_after.upgrade() {
-                        rt.menubar_handle.update_if(move |_, _| {
-                            if let Some(c_arc) = ctrl_after.upgrade()
-                                && let Ok(c) = c_arc.lock()
-                            {
-                                c.detached_pool.push_hub_snapshot(&snap);
-                            }
-                            false
-                        });
-                    } else if let Some(c_arc) = ctrl_after.upgrade()
-                        && let Ok(c) = c_arc.lock()
-                    {
-                        c.detached_pool.push_hub_snapshot(&snap);
-                    }
-                });
-            return;
-        }
-        hub.dispatch_action(action);
-        hub.push_snapshot_to_ui();
-        let snap = hub.snapshot_cached();
-        if let Ok(ctrl) = ctrl_arc.lock() {
-            ctrl.detached_pool.push_hub_snapshot(&snap);
-        }
+        handle_detached_hub_action(&rt_hub, &ctrl_hub, action);
     });
 
     let rt_prev = Arc::downgrade(runtime);

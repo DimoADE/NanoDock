@@ -152,13 +152,10 @@ pub use motion_config::{
 };
 pub use optical_lab::{
     AutoFlickSequence, ComponentTuningSpec, CrossSectionRay, CrossSectionTrace,
-    DualSpringOscilloscope, LAB_LOUPE_CROP_PX, LAB_LOUPE_PX, LAB_STAGE_DIP, LabBackdropKind,
-    LabParamId, LabRenderOutput, LabRenderRequest, LabSpecimenKind, LiquidGlassUniforms,
+    DualSpringOscilloscope, LabBackdropKind, LabParamId, LabSpecimenKind, LiquidGlassUniforms,
     OpticalSpring1D, OpticalTuning, OscilloscopeSample, PhysicsTuning, PopoverArrowAlign,
-    PopoverArrowSide, RayConvergence, ShaderDebugView, SpecimenGeometryDip, SurfaceProfile,
-    measure_air_identity_gpu_mae, popover_safe_arrow_offset, release_lab_gpu_resources,
-    render_lab_stage_and_loupe, render_pure_backdrop_pixels, resolve_component_tuning,
-    rubber_band_asymptotic, trace_cross_section_17_rays,
+    PopoverArrowSide, RayConvergence, ShaderDebugView, SurfaceProfile, popover_safe_arrow_offset,
+    resolve_component_tuning, rubber_band_asymptotic, trace_cross_section_17_rays,
 };
 pub use popover::{
     ABOUT_PC_WIDTH_DIP, BATTERY_POPOVER_BAR_HEIGHT_DIP, BATTERY_POPOVER_HEIGHT_DIP,
@@ -384,7 +381,7 @@ pub use stage_manager::{
     StageBadgeInput, StageBadgeLayout, StageCardInput, StageCardLayout, StageEffect,
     StageFanCardInput, StageFanCardSolved, StageFanGroupParams, StageFanGroupSolved,
     StageFanHitSlotPx, StageFanIconSolved, StageFanWindowHitPx, StageGroup, StageId,
-    StageManagerConfig, StageManagerEngine, StageMoveContext, StagePreviewConfig,
+    StageManagerConfig, StageManagerEngine, StageMoveContext,
     StageSpringPreset, StageStackMode, StageWindowRecord, WindowFlightEndpoints,
     WindowFlightSample, adaptive_sidebar_slot_height_dip, build_group_projection_matrix_col_major,
     compute_expanded_sidebar_width_dip, compute_group_badges_layout,
@@ -395,9 +392,7 @@ pub use stage_manager::{
     evaluate_flight_frame_physical_with_motion, evaluate_flight_frame_with_arc_amp,
     hit_test_sidebar_fan_px, hit_test_sidebar_slot,
     hit_test_sidebar_slot_px, mul_mat4_col_major, project_explicit_3d_vertex,
-    project_local_vertex_to_clip, render_stage_manager_5groups_preview_rgba,
-    render_stage_manager_fan_preview_rgba, render_stage_manager_flight_sharpness_rgba,
-    render_stage_manager_preview_rgba, sidebar_base_center_x_dip, sidebar_edge_pivot_x_dip,
+    project_local_vertex_to_clip, sidebar_base_center_x_dip, sidebar_edge_pivot_x_dip,
     sidebar_slot_gap_dip, solve_stage_fan_group, transpose_4x4,
 };
 pub use radial_menu::{

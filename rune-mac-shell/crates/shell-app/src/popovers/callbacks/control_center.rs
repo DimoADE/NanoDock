@@ -91,33 +91,34 @@ pub(super) fn wire_audio_media_callbacks(
     callbacks.on_media_next = Some(Arc::new(move || rt_next.media_skip_next()));
 }
 
-pub(super) fn wire_system_toggle_callbacks(
+fn wire_theme_and_settings_callbacks(
     callbacks: &mut PopoverCallbacks,
     runtime: &Arc<ShellRuntime>,
-    popovers: &Arc<Mutex<PopoverController>>,
-    spotlight: &Arc<Mutex<SpotlightController>>,
 ) {
-    if !runtime.is_headless {
-        let theme_runtime = Arc::clone(runtime);
-        callbacks.on_toggle_theme = Some(Arc::new(move || {
-            let rt = Arc::clone(&theme_runtime);
-            crate::os_services::thread_pool::submit_mta(move || {
-                if let Err(err) = shell_win32::controls::toggle_system_theme() {
-                    eprintln!("[shell-app] theme switch failed: {err}");
-                }
-                rt.refresh_personalize_from_os();
-                rt.refresh_settings_window();
-            });
-        }));
-        callbacks.on_open_system_settings = Some(Arc::new(|| {
-            crate::os_services::thread_pool::submit_mta(|| {
-                if let Err(err) = shell_win32::open_system_settings() {
-                    eprintln!("[shell-app] Windows settings failed: {err}");
-                }
-            });
-        }));
+    if runtime.is_headless {
+        return;
     }
+    let theme_runtime = Arc::clone(runtime);
+    callbacks.on_toggle_theme = Some(Arc::new(move || {
+        let rt = Arc::clone(&theme_runtime);
+        crate::os_services::thread_pool::submit_mta(move || {
+            if let Err(err) = shell_win32::controls::toggle_system_theme() {
+                eprintln!("[shell-app] theme switch failed: {err}");
+            }
+            rt.refresh_personalize_from_os();
+            rt.refresh_settings_window();
+        });
+    }));
+    callbacks.on_open_system_settings = Some(Arc::new(|| {
+        crate::os_services::thread_pool::submit_mta(|| {
+            if let Err(err) = shell_win32::open_system_settings() {
+                eprintln!("[shell-app] Windows settings failed: {err}");
+            }
+        });
+    }));
+}
 
+fn wire_nanoshot_callbacks(callbacks: &mut PopoverCallbacks, runtime: &Arc<ShellRuntime>) {
     // Control Center NanoShot single-entry capture & RustPin pin/history callbacks.
     let rt_shot_region = Arc::clone(runtime);
     callbacks.on_shot_region = Some(Arc::new(move || {
@@ -156,6 +157,68 @@ pub(super) fn wire_system_toggle_callbacks(
     callbacks.on_shot_open_settings = Some(Arc::new(move || {
         rt_shot_settings.open_settings_page(21);
     }));
+}
+
+fn wire_stage_manager_callbacks(callbacks: &mut PopoverCallbacks, runtime: &Arc<ShellRuntime>) {
+    // Control Center Stage Manager Bento tile & option sheet toggles (`0 ms` optimistic update).
+    let make_sm_toggle =
+        |mutate: fn(&mut shell_ui::StageManagerConfig)| -> Arc<dyn Fn() + Send + Sync> {
+            let rt_sm = Arc::clone(runtime);
+            Arc::new(move || {
+                if let Some(sm) = rt_sm.stage_manager_handle() {
+                    let mut cfg = sm.current_config();
+                    mutate(&mut cfg);
+                    sm.update_config(cfg);
+                }
+                let next_cc = build_control_center_state(&rt_sm);
+                push_control_center_if_changed(&rt_sm, next_cc);
+            })
+        };
+    callbacks.on_toggle_stage_manager = Some(make_sm_toggle(|c| c.enabled = !c.enabled));
+    callbacks.on_toggle_stage_sidebar = Some(make_sm_toggle(|c| {
+        c.show_recent_apps_sidebar = !c.show_recent_apps_sidebar;
+    }));
+    callbacks.on_toggle_stage_wallpaper_reveal = Some(make_sm_toggle(|c| {
+        c.click_wallpaper_to_reveal_desktop = !c.click_wallpaper_to_reveal_desktop;
+    }));
+    callbacks.on_toggle_stage_group_same_app = Some(make_sm_toggle(|c| {
+        c.group_same_app_windows_together = !c.group_same_app_windows_together;
+    }));
+    callbacks.on_toggle_stage_force_left_all = Some(make_sm_toggle(|c| {
+        c.force_left_on_all_monitors = !c.force_left_on_all_monitors;
+    }));
+
+    let rt_sm_anim = Arc::clone(runtime);
+    callbacks.on_set_stage_anim_mode = Some(Arc::new(move |mode| {
+        if let Some(sm) = rt_sm_anim.stage_manager_handle() {
+            let mut cfg = sm.current_config();
+            cfg.anim_mode = mode;
+            sm.update_config(cfg);
+        }
+        let next_cc = build_control_center_state(&rt_sm_anim);
+        push_control_center_if_changed(&rt_sm_anim, next_cc);
+    }));
+
+    let rt_sm_spring = Arc::clone(runtime);
+    callbacks.on_set_stage_spring_preset = Some(Arc::new(move |preset| {
+        if let Some(sm) = rt_sm_spring.stage_manager_handle() {
+            let mut cfg = sm.current_config();
+            cfg.spring_preset = preset;
+            sm.update_config(cfg);
+        }
+        let next_cc = build_control_center_state(&rt_sm_spring);
+        push_control_center_if_changed(&rt_sm_spring, next_cc);
+    }));
+}
+
+pub(super) fn wire_system_toggle_callbacks(
+    callbacks: &mut PopoverCallbacks,
+    runtime: &Arc<ShellRuntime>,
+    popovers: &Arc<Mutex<PopoverController>>,
+    spotlight: &Arc<Mutex<SpotlightController>>,
+) {
+    wire_theme_and_settings_callbacks(callbacks, runtime);
+    wire_nanoshot_callbacks(callbacks, runtime);
 
     // Control Center Dock Auto-Hide toggle (persisted to settings.json)
     let rt_auto = Arc::clone(runtime);
@@ -243,53 +306,5 @@ pub(super) fn wire_system_toggle_callbacks(
         rt_es.toggle_energy_saver();
     }));
 
-    // Control Center Stage Manager Bento tile & option sheet toggles (`0 ms` optimistic update).
-    let make_sm_toggle =
-        |mutate: fn(&mut shell_ui::StageManagerConfig)| -> Arc<dyn Fn() + Send + Sync> {
-            let rt_sm = Arc::clone(runtime);
-            Arc::new(move || {
-                if let Some(sm) = rt_sm.stage_manager_handle() {
-                    let mut cfg = sm.current_config();
-                    mutate(&mut cfg);
-                    sm.update_config(cfg);
-                }
-                let next_cc = build_control_center_state(&rt_sm);
-                push_control_center_if_changed(&rt_sm, next_cc);
-            })
-        };
-    callbacks.on_toggle_stage_manager = Some(make_sm_toggle(|c| c.enabled = !c.enabled));
-    callbacks.on_toggle_stage_sidebar = Some(make_sm_toggle(|c| {
-        c.show_recent_apps_sidebar = !c.show_recent_apps_sidebar;
-    }));
-    callbacks.on_toggle_stage_wallpaper_reveal = Some(make_sm_toggle(|c| {
-        c.click_wallpaper_to_reveal_desktop = !c.click_wallpaper_to_reveal_desktop;
-    }));
-    callbacks.on_toggle_stage_group_same_app = Some(make_sm_toggle(|c| {
-        c.group_same_app_windows_together = !c.group_same_app_windows_together;
-    }));
-    callbacks.on_toggle_stage_force_left_all = Some(make_sm_toggle(|c| {
-        c.force_left_on_all_monitors = !c.force_left_on_all_monitors;
-    }));
-
-    let rt_sm_anim = Arc::clone(runtime);
-    callbacks.on_set_stage_anim_mode = Some(Arc::new(move |mode| {
-        if let Some(sm) = rt_sm_anim.stage_manager_handle() {
-            let mut cfg = sm.current_config();
-            cfg.anim_mode = mode;
-            sm.update_config(cfg);
-        }
-        let next_cc = build_control_center_state(&rt_sm_anim);
-        push_control_center_if_changed(&rt_sm_anim, next_cc);
-    }));
-
-    let rt_sm_spring = Arc::clone(runtime);
-    callbacks.on_set_stage_spring_preset = Some(Arc::new(move |preset| {
-        if let Some(sm) = rt_sm_spring.stage_manager_handle() {
-            let mut cfg = sm.current_config();
-            cfg.spring_preset = preset;
-            sm.update_config(cfg);
-        }
-        let next_cc = build_control_center_state(&rt_sm_spring);
-        push_control_center_if_changed(&rt_sm_spring, next_cc);
-    }));
+    wire_stage_manager_callbacks(callbacks, runtime);
 }

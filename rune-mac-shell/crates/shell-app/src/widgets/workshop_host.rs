@@ -167,6 +167,34 @@ fn collect_all_preview_trees(
     trees
 }
 
+fn review_workshop_source(
+    src: &str,
+    hint: &str,
+    source_ref: &str,
+    is_url: bool,
+    err_prefix: &str,
+) -> Result<WorkshopSyncResult, String> {
+    let report = inspect_widget_source(src, hint).map_err(|errs| {
+        errs.first()
+            .map(|e| format!("{err_prefix} (L{}:{}): {}", e.line, e.col, e.message))
+            .unwrap_or_else(|| err_prefix.into())
+    })?;
+    Ok(WorkshopSyncResult {
+        pending_review: Some(WorkshopPendingReview {
+            widget_id: report.widget_id,
+            display_name: report.manifest.name,
+            author: report.manifest.author,
+            description: report.manifest.description,
+            permissions: report.manifest.permissions,
+            allow_domains: report.manifest.allow_domains,
+            source_ref: source_ref.to_owned(),
+            is_url,
+        }),
+        notice: None,
+        ..Default::default()
+    })
+}
+
 fn resolve_catalog_script_source(catalog_id: &str) -> Result<String, String> {
     let entry = workshop_catalog_cache()
         .lock()
@@ -253,6 +281,54 @@ impl DesktopWidgetsController {
         }
     }
 
+    fn create_starter_workshop_widget(
+        &self,
+        template_index: usize,
+        custom_name: &str,
+        locale: UiLocale,
+    ) -> Result<WorkshopSyncResult, String> {
+        let kind = WorkshopTemplateKind::ALL
+            .get(template_index)
+            .copied()
+            .unwrap_or(WorkshopTemplateKind::Counter);
+        let name_opt = (!custom_name.trim().is_empty()).then_some(custom_name);
+        let created = create_starter_widget(&self.scripts_dir, kind, None, name_opt)?;
+        if let Some(h) = &self.runtime_handle {
+            h.send(WidgetCommand::ForceReloadAll);
+        }
+        let path = created.script_path.clone();
+        std::thread::spawn(move || {
+            let _ = open_path_safely(&path);
+        });
+        let msg = format!(
+            "已创建 `{}.rn` 并打开编辑器，保存即 100ms 热重载生效！",
+            created.widget_id
+        );
+        Ok(self.full_workshop_sync(locale, Some(msg)))
+    }
+
+    fn confirm_install_workshop_widget(
+        &self,
+        source_ref: &str,
+        is_url: bool,
+        locale: UiLocale,
+    ) -> Result<WorkshopSyncResult, String> {
+        let (src, preferred_id) = if is_url {
+            (fetch_workshop_script(source_ref)?, None)
+        } else {
+            (resolve_catalog_script_source(source_ref)?, Some(source_ref))
+        };
+        let installed = install_widget_source(&self.scripts_dir, &src, preferred_id, true)?;
+        if let Some(h) = &self.runtime_handle {
+            h.send(WidgetCommand::ForceReloadAll);
+        }
+        let msg = format!(
+            "已安全安装 `{}.rn`！点击「+ 添加」并保存即可放上桌面。",
+            installed.widget_id
+        );
+        Ok(self.full_workshop_sync(locale, Some(msg)))
+    }
+
     fn handle_workshop_action(
         &mut self,
         action: WorkshopAction,
@@ -263,47 +339,10 @@ impl DesktopWidgetsController {
             WorkshopAction::CreateStarter {
                 template_index,
                 custom_name,
-            } => {
-                let kind = WorkshopTemplateKind::ALL
-                    .get(template_index)
-                    .copied()
-                    .unwrap_or(WorkshopTemplateKind::Counter);
-                let name_opt = (!custom_name.trim().is_empty()).then_some(custom_name.as_str());
-                let created = create_starter_widget(&self.scripts_dir, kind, None, name_opt)?;
-                if let Some(h) = &self.runtime_handle {
-                    h.send(WidgetCommand::ForceReloadAll);
-                }
-                let path = created.script_path.clone();
-                std::thread::spawn(move || {
-                    let _ = open_path_safely(&path);
-                });
-                let msg = format!(
-                    "已创建 `{}.rn` 并打开编辑器，保存即 100ms 热重载生效！",
-                    created.widget_id
-                );
-                Ok(self.full_workshop_sync(locale, Some(msg)))
-            }
+            } => self.create_starter_workshop_widget(template_index, &custom_name, locale),
             WorkshopAction::ReviewCatalogItem { catalog_id } => {
                 let src = resolve_catalog_script_source(&catalog_id)?;
-                let report = inspect_widget_source(&src, &catalog_id).map_err(|errs| {
-                    errs.first()
-                        .map(|e| format!("脚本预检失败 (L{}:{}): {}", e.line, e.col, e.message))
-                        .unwrap_or_else(|| "脚本预检失败".into())
-                })?;
-                Ok(WorkshopSyncResult {
-                    pending_review: Some(WorkshopPendingReview {
-                        widget_id: report.widget_id,
-                        display_name: report.manifest.name,
-                        author: report.manifest.author,
-                        description: report.manifest.description,
-                        permissions: report.manifest.permissions,
-                        allow_domains: report.manifest.allow_domains,
-                        source_ref: catalog_id,
-                        is_url: false,
-                    }),
-                    notice: None,
-                    ..Default::default()
-                })
+                review_workshop_source(&src, &catalog_id, &catalog_id, false, "脚本预检失败")
             }
             WorkshopAction::ReviewUrl { url } => {
                 let src = fetch_workshop_script(&url)?;
@@ -314,44 +353,10 @@ impl DesktopWidgetsController {
                     .split('?')
                     .next()
                     .unwrap_or("diy_remote");
-                let report = inspect_widget_source(&src, hint).map_err(|errs| {
-                    errs.first()
-                        .map(|e| format!("远端脚本编译失败 (L{}:{}): {}", e.line, e.col, e.message))
-                        .unwrap_or_else(|| "远端脚本编译失败".into())
-                })?;
-                Ok(WorkshopSyncResult {
-                    pending_review: Some(WorkshopPendingReview {
-                        widget_id: report.widget_id,
-                        display_name: report.manifest.name,
-                        author: report.manifest.author,
-                        description: report.manifest.description,
-                        permissions: report.manifest.permissions,
-                        allow_domains: report.manifest.allow_domains,
-                        source_ref: url,
-                        is_url: true,
-                    }),
-                    notice: None,
-                    ..Default::default()
-                })
+                review_workshop_source(&src, hint, &url, true, "远端脚本编译失败")
             }
             WorkshopAction::ConfirmInstall { source_ref, is_url } => {
-                let (src, preferred_id) = if is_url {
-                    (fetch_workshop_script(&source_ref)?, None)
-                } else {
-                    (
-                        resolve_catalog_script_source(&source_ref)?,
-                        Some(source_ref.as_str()),
-                    )
-                };
-                let installed = install_widget_source(&self.scripts_dir, &src, preferred_id, true)?;
-                if let Some(h) = &self.runtime_handle {
-                    h.send(WidgetCommand::ForceReloadAll);
-                }
-                let msg = format!(
-                    "已安全安装 `{}.rn`！点击「+ 添加」并保存即可放上桌面。",
-                    installed.widget_id
-                );
-                Ok(self.full_workshop_sync(locale, Some(msg)))
+                self.confirm_install_workshop_widget(&source_ref, is_url, locale)
             }
             WorkshopAction::DeleteCustom { widget_id } => {
                 self.unmount_all_instances_of_widget(&widget_id, rt);

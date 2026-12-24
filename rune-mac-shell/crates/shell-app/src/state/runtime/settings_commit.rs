@@ -4,6 +4,8 @@
 //! `ShellSettingsStore::update_debounced` (zero synchronous UI-thread disk I/O on normal paths),
 //! and exposes an explicit flush hook for deterministic shutdown teardown.
 
+use std::sync::Arc;
+
 use shell_win32::ShellSettings;
 
 use super::types::ShellRuntime;
@@ -17,14 +19,17 @@ pub(crate) struct SettingsCommit {
 }
 
 impl ShellRuntime {
-    /// Returns a cloned snapshot of the current persisted [`ShellSettings`].
-    #[allow(dead_code)]
+    /// Lock-free hot-path read of the latest committed [`ShellSettings`] via `ArcSwap`.
+    #[inline]
+    pub(crate) fn settings_arc(&self) -> Arc<ShellSettings> {
+        self.settings_snapshot_cache.load_full()
+    }
+
+    /// Returns a cloned snapshot of the current persisted [`ShellSettings`] without acquiring
+    /// `settings_store`'s mutex.
+    #[inline]
     pub(crate) fn settings_snapshot(&self) -> ShellSettings {
-        self.settings_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settings()
-            .clone()
+        (**self.settings_snapshot_cache.load()).clone()
     }
 
     /// Flushes any pending debounced `settings.json` writes synchronously (e.g. during shutdown).
@@ -89,6 +94,7 @@ impl ShellRuntime {
         };
         let saved = store.settings().clone();
         drop(store);
+        self.settings_snapshot_cache.store(Arc::new(saved.clone()));
         if wrote_synchronously {
             self.record_self_settings_write();
         }

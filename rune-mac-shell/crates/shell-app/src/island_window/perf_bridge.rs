@@ -73,6 +73,117 @@ fn map_pressure_code(level: MemoryPressureLevel) -> u8 {
     }
 }
 
+struct PrimaryDiskMetrics {
+    drive_count: u32,
+    name: String,
+    active_percent: f32,
+    temp_c: Option<f32>,
+    wear_percent: Option<u8>,
+    avg_latency_ms: f32,
+}
+
+fn extract_top_processes(
+    snap: &SystemSnapshot,
+    include_processes: bool,
+    prev: Option<&SysPerfSnapshot>,
+) -> Vec<TopProcessEntry> {
+    if !include_processes {
+        return prev.map(|p| p.top_processes.clone()).unwrap_or_default();
+    }
+    let mut top_procs = snap.processes.clone();
+    top_procs.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then_with(|| b.working_set_bytes.cmp(&a.working_set_bytes))
+    });
+    top_procs
+        .into_iter()
+        .take(8)
+        .map(|p| TopProcessEntry {
+            pid: p.pid,
+            name: p.name,
+            cpu_percent: p.cpu_percent,
+            memory_mb: (p.working_set_bytes / (1024 * 1024)) as u32,
+        })
+        .collect()
+}
+
+fn extract_listening_ports(
+    snap: &SystemSnapshot,
+    include_ports: bool,
+    prev: Option<&SysPerfSnapshot>,
+) -> Vec<ListeningPortEntry> {
+    if !include_ports {
+        return prev.map(|p| p.dev_ports.clone()).unwrap_or_default();
+    }
+    let mut list: Vec<ListeningPortEntry> = snap
+        .network
+        .ports
+        .iter()
+        .filter(|p| {
+            p.local_port > 0
+                && p.pid > 4
+                && (p.state.eq_ignore_ascii_case("LISTEN") || p.state.is_empty())
+        })
+        .map(|p| ListeningPortEntry {
+            protocol: p.protocol.as_str().to_owned(),
+            port: p.local_port,
+            pid: p.pid,
+            process_name: p.process_name.clone(),
+        })
+        .collect();
+    list.sort_by_key(|p| (p.port, p.pid));
+    list.dedup_by(|a, b| a.port == b.port && a.pid == b.pid && a.protocol == b.protocol);
+    list.truncate(12);
+    list
+}
+
+fn format_gpu_vram(snap: &SystemSnapshot) -> (u64, String) {
+    let gpu_budget = if snap.gpu.dedicated_budget_bytes > 0 {
+        snap.gpu.dedicated_budget_bytes
+    } else {
+        snap.gpu.dedicated_total_bytes
+    };
+    let vram_text = if gpu_budget > 0 {
+        let used = snap.gpu.dedicated_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let total = gpu_budget as f64 / (1024.0 * 1024.0 * 1024.0);
+        format!("{used:.1}/{total:.1} GB")
+    } else {
+        "--".to_owned()
+    };
+    (gpu_budget, vram_text)
+}
+
+fn extract_primary_disk_metrics(snap: &SystemSnapshot) -> PrimaryDiskMetrics {
+    let accessible_drives: Vec<&shell_sysmon::DiskHealthInfo> =
+        snap.disk.drives.iter().filter(|d| d.accessible).collect();
+    let drive_count = accessible_drives.len() as u32;
+    if let Some(first) = accessible_drives.first() {
+        let name = if first.model.is_empty() {
+            format!("NVMe{}", first.drive_index)
+        } else {
+            format!("NVMe{} · {}", first.drive_index, first.model)
+        };
+        PrimaryDiskMetrics {
+            drive_count,
+            name,
+            active_percent: first.active_percent,
+            temp_c: first.temperature_celsius.map(|t| t as f32),
+            wear_percent: first.available_spare_percent.map(|s| 100u8.saturating_sub(s)),
+            avg_latency_ms: first.avg_latency_ms,
+        }
+    } else {
+        PrimaryDiskMetrics {
+            drive_count,
+            name: String::new(),
+            active_percent: snap.disk.active_percent,
+            temp_c: None,
+            wear_percent: None,
+            avg_latency_ms: 0.0,
+        }
+    }
+}
+
 /// Samples a NanoMonitor-aligned [`SysPerfSnapshot`] from `shell-sysmon` plus network/TUN
 /// summary, cached RTT/GeoIP telemetry, and battery/power meter fusion from `ShellRuntime`.
 ///
@@ -107,67 +218,12 @@ pub(crate) fn sample_sys_perf_snapshot(
         disk_history.push(snap.disk.read_bytes_per_sec, snap.disk.write_bytes_per_sec);
     }
 
-    let top_processes: Vec<TopProcessEntry> = if include_processes {
-        let mut top_procs = snap.processes.clone();
-        top_procs.sort_by(|a, b| {
-            b.cpu_percent
-                .total_cmp(&a.cpu_percent)
-                .then_with(|| b.working_set_bytes.cmp(&a.working_set_bytes))
-        });
-        top_procs
-            .into_iter()
-            .take(8)
-            .map(|p| TopProcessEntry {
-                pid: p.pid,
-                name: p.name,
-                cpu_percent: p.cpu_percent,
-                memory_mb: (p.working_set_bytes / (1024 * 1024)) as u32,
-            })
-            .collect()
-    } else {
-        prev.map(|p| p.top_processes.clone()).unwrap_or_default()
-    };
-
-    let ports: Vec<ListeningPortEntry> = if include_ports {
-        let mut list: Vec<ListeningPortEntry> = snap
-            .network
-            .ports
-            .iter()
-            .filter(|p| {
-                p.local_port > 0
-                    && p.pid > 4
-                    && (p.state.eq_ignore_ascii_case("LISTEN") || p.state.is_empty())
-            })
-            .map(|p| ListeningPortEntry {
-                protocol: p.protocol.as_str().to_owned(),
-                port: p.local_port,
-                pid: p.pid,
-                process_name: p.process_name.clone(),
-            })
-            .collect();
-        list.sort_by_key(|p| (p.port, p.pid));
-        list.dedup_by(|a, b| a.port == b.port && a.pid == b.pid && a.protocol == b.protocol);
-        list.truncate(12);
-        list
-    } else {
-        prev.map(|p| p.dev_ports.clone()).unwrap_or_default()
-    };
-
+    let top_processes = extract_top_processes(&snap, include_processes, prev);
+    let ports = extract_listening_ports(&snap, include_ports, prev);
     let proxy = build_network_proxy_summary(&snap, runtime, network_probe);
     let mem_used_gb = snap.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let mem_total_gb = snap.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let gpu_budget = if snap.gpu.dedicated_budget_bytes > 0 {
-        snap.gpu.dedicated_budget_bytes
-    } else {
-        snap.gpu.dedicated_total_bytes
-    };
-    let vram_text = if gpu_budget > 0 {
-        let used = snap.gpu.dedicated_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let total = gpu_budget as f64 / (1024.0 * 1024.0 * 1024.0);
-        format!("{used:.1}/{total:.1} GB")
-    } else {
-        "--".to_owned()
-    };
+    let (gpu_budget, vram_text) = format_gpu_vram(&snap);
     let disk_r = snap.disk.read_bytes_per_sec as f64 / (1024.0 * 1024.0);
     let disk_w = snap.disk.write_bytes_per_sec as f64 / (1024.0 * 1024.0);
 
@@ -181,31 +237,7 @@ pub(crate) fn sample_sys_perf_snapshot(
         .gpu
         .power_watts
         .or_else(|| power_sample.and_then(|p| p.gpu_w).map(|w| w as f32));
-
-    let accessible_drives: Vec<&shell_sysmon::DiskHealthInfo> =
-        snap.disk.drives.iter().filter(|d| d.accessible).collect();
-    let (
-        disk_primary_name,
-        disk_primary_active_percent,
-        disk_primary_temp_c,
-        disk_primary_wear_percent,
-        disk_primary_avg_latency_ms,
-    ) = if let Some(first) = accessible_drives.first() {
-        let name = if first.model.is_empty() {
-            format!("NVMe{}", first.drive_index)
-        } else {
-            format!("NVMe{} · {}", first.drive_index, first.model)
-        };
-        (
-            name,
-            first.active_percent,
-            first.temperature_celsius.map(|t| t as f32),
-            first.available_spare_percent.map(|s| 100u8.saturating_sub(s)),
-            first.avg_latency_ms,
-        )
-    } else {
-        (String::new(), snap.disk.active_percent, None, None, 0.0)
-    };
+    let primary_disk = extract_primary_disk_metrics(&snap);
 
     SysPerfSnapshot {
         active_subtab,
@@ -257,12 +289,12 @@ pub(crate) fn sample_sys_perf_snapshot(
         gpu_history: snap.history.gpu_percent.iter().copied().collect(),
         disk_read_bps: snap.disk.read_bytes_per_sec,
         disk_write_bps: snap.disk.write_bytes_per_sec,
-        disk_drive_count: accessible_drives.len() as u32,
-        disk_primary_name,
-        disk_primary_active_percent,
-        disk_primary_temp_c,
-        disk_primary_wear_percent,
-        disk_primary_avg_latency_ms,
+        disk_drive_count: primary_disk.drive_count,
+        disk_primary_name: primary_disk.name,
+        disk_primary_active_percent: primary_disk.active_percent,
+        disk_primary_temp_c: primary_disk.temp_c,
+        disk_primary_wear_percent: primary_disk.wear_percent,
+        disk_primary_avg_latency_ms: primary_disk.avg_latency_ms,
         disk_read_history: disk_history.read_vec(),
         disk_write_history: disk_history.write_vec(),
     }

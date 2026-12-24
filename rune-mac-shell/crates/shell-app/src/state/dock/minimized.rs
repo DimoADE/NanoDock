@@ -157,7 +157,7 @@ impl ShellRuntime {
         }
     }
 
-    pub(crate) fn remember_window_preview(&self, hwnd: isize, w: u32, h: u32, rgba: Vec<u8>) {
+    pub fn remember_window_preview(&self, hwnd: isize, w: u32, h: u32, rgba: Vec<u8>) {
         let (image, pending_tile) = {
             let mut cache = self.window_fan.previews.lock().unwrap_or_else(|e| e.into_inner());
             let preview = cache.entry(hwnd).or_default();

@@ -1,10 +1,7 @@
 //! Library editing keeps the staged order separate from mounted instances.
 use super::{
     DesktopWidgetsController,
-    island_bridge::{
-        apply_gallery_island_update, island_prefs_to_gallery_settings,
-        sync_island_plugin_mounts_for_runtime,
-    },
+    island_bridge::{apply_gallery_island_update, sync_island_plugin_mounts_for_runtime},
     layout_store::{
         PersistedAccessorySlot, PersistedWidgetCard, PersistedWidgetItem, WidgetsLayoutFile,
         save_layout_atomic, script_path_for,
@@ -29,14 +26,7 @@ use std::{
 };
 
 fn resolved_ui_font(rt: &ShellRuntime) -> &'static str {
-    let font_pref = rt
-        .settings_store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .settings()
-        .preferences
-        .font;
-    match font_pref {
+    match rt.settings_arc().preferences.font {
         1 => "Segoe UI",
         2 => "Microsoft YaHei",
         _ => "system-ui",
@@ -51,21 +41,14 @@ impl DesktopWidgetsController {
         select_mode: impl FnOnce(&mut Gallery) + Send + 'static,
     ) {
         let (tiled_sidebar, font, island_settings) = {
-            let store = rt
-                .settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let prefs = &store.settings().preferences;
+            let cfg = rt.settings_snapshot();
+            let prefs = &cfg.preferences;
             let font = match prefs.font {
                 1 => "Segoe UI",
                 2 => "Microsoft YaHei",
                 _ => "system-ui",
             };
-            (
-                prefs.tiled_sidebar,
-                font,
-                island_prefs_to_gallery_settings(&prefs.island),
-            )
+            (prefs.tiled_sidebar, font, prefs.island.clone())
         };
         let mail_accounts = rt.island_mail_account_summaries();
         let calendar_accounts = rt.island_calendar_account_summaries();
@@ -453,7 +436,7 @@ impl DesktopWidgetsController {
         }
     }
     fn build_island_studio_state(&self, rt: &Arc<ShellRuntime>) -> GalleryIslandState {
-        let settings = island_prefs_to_gallery_settings(&rt.island_preferences());
+        let settings = rt.island_preferences();
         let on_action = build_island_action_callback(rt);
         let mut studio = GalleryIslandState {
             committed_settings: settings.clone(),
@@ -527,7 +510,7 @@ fn build_island_action_callback(rt: &Arc<ShellRuntime>) -> GalleryIslandCallback
                 sync_island_plugin_mounts_for_runtime(&rt);
                 if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
                     handle.update(move |s, tx| {
-                        s.island_studio.settings.detached_count = 0;
+                        s.island_studio.settings.detached_plugins.clear();
                         for id in detached_ids {
                             if !s
                                 .island_studio

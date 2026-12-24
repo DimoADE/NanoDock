@@ -233,66 +233,21 @@ fn prepare_runtime_boot_context(
     }
 }
 
-impl ShellRuntime {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        layout: ShellWindowLayout,
-        is_headless: bool,
-        icon_store: Arc<UiIconStore>,
-        menubar_handle: AppHandle<MenuBarState>,
-        dock_handle: AppHandle<DockState>,
-        popover_handle: AppHandle<PopoverState>,
-        spotlight_handle: AppHandle<SpotlightState>,
-        initial_entries: Vec<DockAppEntry>,
-        pin_store: PinStore,
-        settings_store: ShellSettingsStore,
-        initial_locale: UiLocale,
-        initial_dock_auto_hide: bool,
-        spotlight_indexer: Option<SpotlightIndexer>,
-    ) -> Self {
-        let cfg = settings_store.settings().clone().normalized();
-        if !is_headless {
-            crate::genie_actor::apply_preferences(&cfg);
-        }
-        let boot = prepare_runtime_boot_context(
-            is_headless,
-            initial_locale,
-            cfg.genie_enabled && cfg.preferences.animations,
-            &settings_store,
-            &spotlight_indexer,
-            &initial_entries,
-        );
-        let dock_pos_px = layout.dock_pos_px;
-        let initial_dock_pill_h_bits = layout.current_dock_pill_height_dip().to_bits();
-
+macro_rules! build_shell_runtime {
+    ($($field:ident $(: $val:expr)?),* $(,)?) => {
         Self {
-            layout: RwLock::new(layout),
+            $($field $(: $val)?,)*
             primary_monitor_id: AtomicIsize::new(0),
             active_dock_monitor: AtomicIsize::new(0),
             active_focus_monitor: AtomicIsize::new(0),
-            active_dock_layout: RwLock::new(layout),
-            monitor_tracking: MonitorTrackingState::new(initial_monitor_topology(layout)),
             workarea_state: WorkareaRuntimeState::default(),
             workarea_setup_in_flight: AtomicBool::new(false),
             workarea_setup_dirty: AtomicBool::new(false),
             shell_quitting: Arc::new(AtomicBool::new(false)),
-            is_headless,
-            icon_store,
-            menubar_handle,
             finder: Default::default(),
-            dock_handle,
-            popover_handle,
-            spotlight_handle,
-            dock_entries: RwLock::new(initial_entries),
             tray_entries: RwLock::new(Vec::new()),
             tray_screen_rects: RwLock::new(Default::default()),
             tray_tracker_rects: Mutex::new(None),
-            tray_layout_store: Mutex::new(boot.stores.tray_layout_store),
-            pin_store: Mutex::new(pin_store),
-            recent_store: Mutex::new(boot.stores.recent_store),
-            icon_override_store: Mutex::new(boot.stores.icon_override_store),
-            apps_recent_store: Mutex::new(boot.stores.apps_recent_store),
-            settings_store: Mutex::new(settings_store),
             widget_gallery: Default::default(),
             add_apps_dialog: Default::default(),
             onboarding_window: Default::default(),
@@ -304,9 +259,6 @@ impl ShellRuntime {
             monitor_prefs_sync_cb: Default::default(),
             monitor_open_sync_cb: Default::default(),
             monitor_shutdown_cb: Default::default(),
-            search_session: super::types::SearchSessionState::new(
-                cfg.preferences.search.enabled && cfg.preferences.search.accelerate_nanofiles_search,
-            ),
             shortcut_reload_cb: Default::default(),
             shortcut_statuses_cb: Default::default(),
             shortcut_recording_cb: Default::default(),
@@ -347,16 +299,12 @@ impl ShellRuntime {
             notification_service_sync: Default::default(),
             refresh_service_panels: Default::default(),
             populate_empty_desktop: Default::default(),
-            spotlight_indexer,
             apps_launcher_handle: Mutex::new(None),
             apps_launcher_toggle_cb: Mutex::new(None),
             start_menu_toggle_cb: Mutex::new(None),
             wpn_notifications: RwLock::new(HashMap::new()),
             secondary_menubar_handles: RwLock::new(HashMap::new()),
             window_fan: WindowFanRuntimeState::default(),
-            raw_tracker_apps: RwLock::new(boot.initial_raw_apps),
-            prev_unpinned_running: Mutex::new(boot.initial_unpinned_running),
-            last_system_status: RwLock::new(boot.initial_status),
             last_battery_sample: RwLock::new(None),
             last_media_status: RwLock::new(MediaStatus::default()),
             last_recycle_status: RwLock::new(initial_recycle_bin_status()),
@@ -384,7 +332,6 @@ impl ShellRuntime {
             nc_collapsed_groups: RwLock::new(Vec::new()),
             nc_icon_warm_busy: AtomicBool::new(false),
             last_media_playback: RwLock::new(MediaPlaybackSnapshot::default()),
-            last_personalize: RwLock::new(boot.initial_personalize),
             discovered_uwp_apps: RwLock::new(Vec::new()),
             last_installed_apps_fingerprint: AtomicU64::new(0),
             app_catalog_refresh_in_flight: AtomicBool::new(false),
@@ -397,7 +344,6 @@ impl ShellRuntime {
             last_target_hwnd: AtomicIsize::new(0),
             menubar_hwnd: AtomicIsize::new(0),
             dock_hwnd: AtomicIsize::new(0),
-            dock_auto_hide_enabled: AtomicBool::new(initial_dock_auto_hide),
             dock_currently_hidden: AtomicBool::new(false),
             dock_dodge_active: AtomicBool::new(false),
             dock_peek_active: AtomicBool::new(false),
@@ -411,7 +357,6 @@ impl ShellRuntime {
             is_window_fan_open: AtomicBool::new(false),
             tooltip_release_deadline_ms: AtomicU64::new(0),
             dock_hit_regions: InteractiveHitRegions::new(),
-            dock_surface: DockSurfaceMetricsState::new(dock_pos_px),
             status_ui_pending: AtomicBool::new(false),
             cc_ui_pending: AtomicBool::new(false),
             dock_ui_pending: AtomicBool::new(false),
@@ -421,7 +366,6 @@ impl ShellRuntime {
             pending_ui_dock_items: Mutex::new(None),
             last_tray_ui_sig: Mutex::new(None),
             fullscreen_active: AtomicBool::new(false),
-            desktop_icons_visible: AtomicBool::new(!cfg.preferences.hide_desktop),
             cli_hide_desktop_icons: AtomicBool::new(false),
             core_callbacks: RuntimeCoreCallbacks::default(),
             tray_local_layout_sync_cb: Mutex::new(None),
@@ -429,6 +373,100 @@ impl ShellRuntime {
             dock_layout_reconfigure_cb: Mutex::new(None),
             dock_screenshot_sync: OnceLock::new(),
             taskbar_visibility_sync: OnceLock::new(),
+            use_dark_running_dots: AtomicBool::new(false),
+            menubar_light_wallpaper: AtomicBool::new(false),
+            dock_attention: DockAttentionState::default(),
+            do_not_disturb: AtomicBool::new(false),
+            option_alt_held: AtomicBool::new(false),
+            popover_hwnd: AtomicIsize::new(0),
+            center_mist_hwnd: AtomicIsize::new(0),
+            volume_hud_hwnd: AtomicIsize::new(0),
+            menubar_popover_open: AtomicBool::new(false),
+            dock_drag: DockDragRuntimeState::default(),
+            dock_live_hit: Arc::new(RwLock::new(None)),
+            window_seq_tracker: Mutex::new(DockWindowSeqTracker::default()),
+            menu_session: Mutex::new(MenuSessionFsm::new()),
+            volume_override: Mutex::new(VolumeOverrideTracker::default()),
+            latest_toasts: RwLock::new(Vec::new()),
+            latest_wpn_badges: RwLock::new(Vec::new()),
+            click_guards: DockClickGuardState::default(),
+            home_indicator: HomeIndicatorRuntimeState::default(),
+            widget_summary: RwLock::new(WidgetRuntimeSummary::default()),
+            desktop_widgets_ctrl: Mutex::new(None),
+            desktop_widgets_surface_wake: OnceLock::new(),
+            desktop_widgets_handle: OnceLock::new(),
+            secondary_desktop_widgets_surfaces: RwLock::new(HashMap::new()),
+            island_handle: OnceLock::new(),
+            island_controller: OnceLock::new(),
+            island_hooks: OnceLock::new(),
+            island_hwnd: AtomicIsize::new(0),
+        }
+    };
+}
+
+impl ShellRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        layout: ShellWindowLayout,
+        is_headless: bool,
+        icon_store: Arc<UiIconStore>,
+        menubar_handle: AppHandle<MenuBarState>,
+        dock_handle: AppHandle<DockState>,
+        popover_handle: AppHandle<PopoverState>,
+        spotlight_handle: AppHandle<SpotlightState>,
+        initial_entries: Vec<DockAppEntry>,
+        pin_store: PinStore,
+        settings_store: ShellSettingsStore,
+        initial_locale: UiLocale,
+        initial_dock_auto_hide: bool,
+        spotlight_indexer: Option<SpotlightIndexer>,
+    ) -> Self {
+        let cfg = settings_store.settings().clone().normalized();
+        if !is_headless {
+            crate::genie_actor::apply_preferences(&cfg);
+        }
+        let boot = prepare_runtime_boot_context(
+            is_headless,
+            initial_locale,
+            cfg.genie_enabled && cfg.preferences.animations,
+            &settings_store,
+            &spotlight_indexer,
+            &initial_entries,
+        );
+        let dock_pos_px = layout.dock_pos_px;
+        let initial_dock_pill_h_bits = layout.current_dock_pill_height_dip().to_bits();
+
+        build_shell_runtime! {
+            layout: RwLock::new(layout),
+            active_dock_layout: RwLock::new(layout),
+            monitor_tracking: MonitorTrackingState::new(initial_monitor_topology(layout)),
+            is_headless,
+            icon_store,
+            menubar_handle,
+            dock_handle,
+            popover_handle,
+            spotlight_handle,
+            dock_entries: RwLock::new(initial_entries),
+            tray_layout_store: Mutex::new(boot.stores.tray_layout_store),
+            pin_store: Mutex::new(pin_store),
+            recent_store: Mutex::new(boot.stores.recent_store),
+            icon_override_store: Mutex::new(boot.stores.icon_override_store),
+            apps_recent_store: Mutex::new(boot.stores.apps_recent_store),
+            settings_snapshot_cache: arc_swap::ArcSwap::from_pointee(
+                settings_store.settings().clone(),
+            ),
+            settings_store: Mutex::new(settings_store),
+            search_session: super::types::SearchSessionState::new(
+                cfg.preferences.search.enabled && cfg.preferences.search.accelerate_nanofiles_search,
+            ),
+            spotlight_indexer,
+            raw_tracker_apps: RwLock::new(boot.initial_raw_apps),
+            prev_unpinned_running: Mutex::new(boot.initial_unpinned_running),
+            last_system_status: RwLock::new(boot.initial_status),
+            last_personalize: RwLock::new(boot.initial_personalize),
+            dock_auto_hide_enabled: AtomicBool::new(initial_dock_auto_hide),
+            dock_surface: DockSurfaceMetricsState::new(dock_pos_px),
+            desktop_icons_visible: AtomicBool::new(!cfg.preferences.hide_desktop),
             motion_state: boot.motion_state,
             show_recents: AtomicBool::new(cfg.show_recents),
             downloads_stack: AtomicBool::new(cfg.downloads_stack),
@@ -440,43 +478,16 @@ impl ShellRuntime {
             dock_position: RwLock::new(cfg.dock_position),
             dock_icon_size_dip: AtomicU32::new(cfg.dock_icon_size_dip),
             dock_magnify_percent: AtomicU32::new(cfg.dock_magnify_percent),
-            use_dark_running_dots: AtomicBool::new(false),
-            menubar_light_wallpaper: AtomicBool::new(false),
-            dock_attention: DockAttentionState::default(),
-            do_not_disturb: AtomicBool::new(false),
             dodge_maximized_enabled: AtomicBool::new(cfg.dodge_maximized),
-            option_alt_held: AtomicBool::new(false),
-            popover_hwnd: AtomicIsize::new(0),
-            center_mist_hwnd: AtomicIsize::new(0),
-            volume_hud_hwnd: AtomicIsize::new(0),
-            menubar_popover_open: AtomicBool::new(false),
-            dock_drag: DockDragRuntimeState::default(),
             dock_pill_height_dip_bits: Arc::new(AtomicU32::new(initial_dock_pill_h_bits)),
-            dock_live_hit: Arc::new(RwLock::new(None)),
-            window_seq_tracker: Mutex::new(DockWindowSeqTracker::default()),
-            menu_session: Mutex::new(MenuSessionFsm::new()),
-            volume_override: Mutex::new(VolumeOverrideTracker::default()),
             badge_seen: Mutex::new(boot.stores.badge_seen),
-            latest_toasts: RwLock::new(Vec::new()),
-            latest_wpn_badges: RwLock::new(Vec::new()),
             dock_badges_enabled: AtomicBool::new(cfg.dock_badges_enabled),
             genie_enabled: AtomicBool::new(cfg.genie_enabled && cfg.preferences.animations),
-            click_guards: DockClickGuardState::default(),
             core_flags: RuntimeCoreFlags::new(
                 initial_locale,
                 cfg.tray_proxy_on_demand,
                 cfg.hot_corners,
             ),
-            home_indicator: HomeIndicatorRuntimeState::default(),
-            widget_summary: RwLock::new(WidgetRuntimeSummary::default()),
-            desktop_widgets_ctrl: Mutex::new(None),
-            desktop_widgets_surface_wake: OnceLock::new(),
-            desktop_widgets_handle: OnceLock::new(),
-            secondary_desktop_widgets_surfaces: RwLock::new(HashMap::new()),
-            island_handle: OnceLock::new(),
-            island_controller: OnceLock::new(),
-            island_hooks: OnceLock::new(),
-            island_hwnd: AtomicIsize::new(0),
         }
     }
 

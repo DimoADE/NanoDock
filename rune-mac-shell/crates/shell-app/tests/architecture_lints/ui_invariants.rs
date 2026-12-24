@@ -234,7 +234,6 @@ fn redline_shell_ui_views_ratchet_inline_srgb_rgba_and_spring_literals() {
         ("apps_launcher.rs", 1),
         ("dock.rs", 21),
         ("menubar.rs", 5),
-        ("optical_lab/pipeline.rs", 12),
         ("popover/control_center.rs", 22),
         ("popover/control_center_sheets.rs", 23),
         ("popover/menu.rs", 1),

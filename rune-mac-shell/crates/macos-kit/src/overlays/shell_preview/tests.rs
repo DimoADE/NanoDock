@@ -1,6 +1,6 @@
 use super::*;
 use crate::theme::MacTheme;
-use crate::tokens::DOCK_CORNER_RADIUS_DIP;
+use crate::tokens::UIKIT_55PT_DOCK_CORNER_RADIUS_DIP;
 use rune::{Cx, El, Env, Runtime, col};
 
 #[test]
@@ -10,7 +10,7 @@ fn menubar_polarity_hysteresis_and_proled_pill_geometry_work() {
     assert_eq!(DOCK_PREVIEW_ICON_GAP_DIP, 9.0);
     assert_eq!(DOCK_PREVIEW_PAD_X_DIP, 8.0);
     assert_eq!(DOCK_PREVIEW_PAD_BOTTOM_DIP, 4.0);
-    assert_eq!(DOCK_CORNER_RADIUS_DIP, 15.0);
+    assert_eq!(UIKIT_55PT_DOCK_CORNER_RADIUS_DIP, 15.0);
 
     let mut pol = MenuBarPolarityState::new(MenuBarPolarity::OverDark);
     assert_eq!(pol.light_blend(), 0.0);

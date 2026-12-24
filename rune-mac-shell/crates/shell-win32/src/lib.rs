@@ -385,7 +385,7 @@ pub use window_tracker::{
     force_quit_app, resolve_window_app_name,
     force_quit_app_by_hwnd, format_macos_datetime, format_macos_datetime_for_locale,
     format_macos_datetime_localized, format_macos_datetime_parts,
-    format_macos_datetime_parts_for_locale, fullscreen_monitor_ids,
+    format_macos_datetime_parts_for_locale, format_preferences_clock_text, fullscreen_monitor_ids,
     fullscreen_monitor_ids_ignoring, get_cursor_pos_px, get_foreground_info, get_system_status,
     get_system_status_for_locale, get_system_status_localized, has_tasklist_deleted_prop,
     interpolate_window_rect, is_bottom_aero_snap_rect,

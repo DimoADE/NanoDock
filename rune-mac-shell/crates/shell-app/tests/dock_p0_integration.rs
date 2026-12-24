@@ -6,34 +6,6 @@
 //!   and `PopoverAnchor::AboveDock` (`current_dock_top_y_dip()`).
 //! - Drop-to-launch bounce gating (`!is_running && !reduce_motion`).
 
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -52,8 +24,8 @@ use shell_win32::{
     ShellSettingsStore,
 };
 
-use layout::compute_shell_layout;
-use state::{DockSlotHit, ShellRuntime, UiIconStore, should_trigger_drop_launch_bounce};
+use shell_app::layout::compute_shell_layout;
+use shell_app::state::{DockSlotHit, ShellRuntime, UiIconStore, should_trigger_drop_launch_bounce};
 
 struct TempFilesGuard(Vec<PathBuf>);
 

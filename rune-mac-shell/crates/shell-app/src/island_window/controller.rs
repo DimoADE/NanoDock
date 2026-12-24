@@ -826,7 +826,6 @@ impl NanoIslandController {
                 st.reduce_motion = rm_flag;
                 st.blur_percent = blur;
                 st.locale = locale;
-                st.enabled_catalog_cards.clear();
                 st.apply_config(ui_cfg);
                 st.set_v2_config(v2_cfg);
                 st.set_hub_snapshot(hub_snap);

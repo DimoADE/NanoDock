@@ -1048,10 +1048,8 @@ fn bug03_bug15_bug20_catalog_filtering_page_order_hud_and_validated_jump() {
         vec![ISLAND_PAGE_NETWORK, ISLAND_PAGE_MEDIA]
     );
 
-    // Legacy enabled_catalog_cards must NOT silently filter out any of the 14 built-in islands;
-    // the 14 independent enable switches are the single source of truth.
+    // The 14 independent enable switches are the single source of truth for built-in islands.
     s.v2 = NanoIslandV2Config::all_enabled();
-    s.enabled_catalog_cards = vec!["ai.quota".into(), "mail.otp".into()];
     assert_eq!(s.available_page_ids().len(), 14);
 
     // Independent switches strictly control built-in page visibility (including Media even when

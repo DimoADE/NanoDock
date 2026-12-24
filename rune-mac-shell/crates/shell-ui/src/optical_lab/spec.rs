@@ -260,9 +260,9 @@ impl PopoverArrowAlign {
 }
 
 /// Strict 16-byte-aligned 96-byte GPU Uniform contract shared between Rust (`crates/shell-ui`)
-/// and WGSL (`shaders.wgsl`).
+/// and WGSL (`crates/shell-gpu-preview/src/optical_lab/shaders.wgsl`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiquidGlassUniforms {
     // Offset 0..16
     pub rect_center: [f32; 2],

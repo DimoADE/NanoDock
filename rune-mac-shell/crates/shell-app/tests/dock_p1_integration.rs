@@ -10,34 +10,6 @@
 //! - Wallpaper bottom-strip luminance hysteresis (`> 0.53` / `<= 0.45`) and `HSHELL_FLASH` 5s
 //!   per-app debounce + `5500 ms` auto-hide peek + foreground / `Reduce Motion` suppression.
 
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -61,9 +33,9 @@ use shell_win32::{
     encode_settings_json, fit_custom_icon, load_custom_icon_from_path,
 };
 
-use layout::{ShellWindowLayout, compute_shell_layout};
-use popovers::{build_dock_app_menu_content, build_downloads_stack_content};
-use state::{
+use shell_app::layout::{ShellWindowLayout, compute_shell_layout};
+use shell_app::popovers::{build_dock_app_menu_content, build_downloads_stack_content};
+use shell_app::state::{
     DockSlotHit, FLASH_ATTENTION_DEBOUNCE_MS, ShellRuntime, UiIconStore,
     compute_wallpaper_bottom_strip_luma,
 };

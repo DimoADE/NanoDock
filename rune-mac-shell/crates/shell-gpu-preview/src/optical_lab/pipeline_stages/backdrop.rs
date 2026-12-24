@@ -5,7 +5,7 @@ use macos_kit::tokens::typography::{MACOS_KIT_FONT_MONO, MACOS_KIT_FONT_SANS, Ma
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Cx, El, Env, Runtime, col, el, row, text};
 
-use super::super::spec::{LabBackdropKind, LabSpecimenKind, PopoverArrowSide};
+use shell_ui::optical_lab::spec::{LabBackdropKind, LabSpecimenKind, PopoverArrowSide};
 use super::geometry::resolve_specimen_geometry;
 use super::{LAB_STAGE_DIP, LabRenderRequest, palette};
 

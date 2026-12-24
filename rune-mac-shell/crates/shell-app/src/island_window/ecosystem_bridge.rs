@@ -590,7 +590,8 @@ pub(crate) fn format_builtin_page_summary(
     widget_id: &str,
     snap: &IslandHubSnapshot,
 ) -> Option<String> {
-    match widget_id.trim().to_ascii_lowercase().as_str() {
+    let key = widget_id.trim().to_ascii_lowercase();
+    match key.as_str() {
         "__shelf__" => Some(if snap.shelf.files.is_empty() {
             "拖入文件暂存".to_owned()
         } else {
@@ -610,20 +611,36 @@ pub(crate) fn format_builtin_page_summary(
                 format!("{files} 个文件 · {clips} 条剪贴板")
             })
         }
-        "__mail__" => Some(if let Some(otp) = &snap.mail.active_otp {
-            let shown = if otp.masked {
-                "••••••"
-            } else {
-                otp.code.as_str()
-            };
-            format!("验证码 {shown} · {} 未读", snap.mail.unread_count)
-        } else if snap.mail.unread_count > 0 {
-            format!("{} 封未读邮件", snap.mail.unread_count)
-        } else if snap.mail.connected_accounts > 0 {
-            format!("{} 个邮箱已连接 · 暂无未读", snap.mail.connected_accounts)
+        "__mail__" => Some(format_mail_page_summary(snap)),
+        "__calendar__" | "__todos__" | "__health__" | "__daily__" => {
+            format_daily_page_summary(key.as_str(), snap)
+        }
+        "__ai_quota__" | "__ai_agents__" | "__ai__" => format_ai_page_summary(key.as_str(), snap),
+        "__performance__" | "__devices__" | "__network__" | "network" | "__messages__"
+        | "__privacy__" => format_sense_page_summary(key.as_str(), snap),
+        _ => None,
+    }
+}
+
+fn format_mail_page_summary(snap: &IslandHubSnapshot) -> String {
+    if let Some(otp) = &snap.mail.active_otp {
+        let shown = if otp.masked {
+            "••••••"
         } else {
-            "收件箱暂无未读".to_owned()
-        }),
+            otp.code.as_str()
+        };
+        format!("验证码 {shown} · {} 未读", snap.mail.unread_count)
+    } else if snap.mail.unread_count > 0 {
+        format!("{} 封未读邮件", snap.mail.unread_count)
+    } else if snap.mail.connected_accounts > 0 {
+        format!("{} 个邮箱已连接 · 暂无未读", snap.mail.connected_accounts)
+    } else {
+        "收件箱暂无未读".to_owned()
+    }
+}
+
+fn format_daily_page_summary(key: &str, snap: &IslandHubSnapshot) -> Option<String> {
+    match key {
         "__calendar__" => Some(if snap.daily.day_events.is_empty() {
             "今日暂无日程".to_owned()
         } else {
@@ -631,10 +648,7 @@ pub(crate) fn format_builtin_page_summary(
         }),
         "__todos__" => {
             let open_todos = snap.daily.todos.iter().filter(|t| !t.completed).count();
-            Some(format!(
-                "待办 {open_todos}/{}",
-                snap.daily.todos.len()
-            ))
+            Some(format!("待办 {open_todos}/{}", snap.daily.todos.len()))
         }
         "__health__" => Some(format!(
             "饮水 {}/{}ml",
@@ -653,56 +667,53 @@ pub(crate) fn format_builtin_page_summary(
                 )
             })
         }
+        _ => None,
+    }
+}
+
+fn format_ai_page_summary(key: &str, snap: &IslandHubSnapshot) -> Option<String> {
+    let active_agents = snap
+        .ai
+        .agents
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.status,
+                AiAgentStatus::Thinking | AiAgentStatus::NeedsApproval
+            )
+        })
+        .count();
+    match key {
         "__ai_quota__" => Some(if let Some(first) = snap.ai.quotas.first() {
             format!("{} {}", first.label, first.primary_text)
         } else {
             "AI 额度监控就绪".to_owned()
         }),
-        "__ai_agents__" => {
-            let active_agents = snap
-                .ai
-                .agents
-                .iter()
-                .filter(|a| {
-                    matches!(
-                        a.status,
-                        AiAgentStatus::Thinking | AiAgentStatus::NeedsApproval
-                    )
-                })
-                .count();
-            Some(if active_agents > 0 {
-                format!("{active_agents} 个智能体运行中")
-            } else if !snap.ai.agents.is_empty() {
-                format!("{} 个本地智能体", snap.ai.agents.len())
-            } else {
-                "本地 Agent 监控就绪".to_owned()
-            })
-        }
-        "__ai__" => {
-            let active_agents = snap
-                .ai
-                .agents
-                .iter()
-                .filter(|a| {
-                    matches!(
-                        a.status,
-                        AiAgentStatus::Thinking | AiAgentStatus::NeedsApproval
-                    )
-                })
-                .count();
-            Some(if active_agents > 0 {
-                format!(
-                    "{active_agents} 个智能体运行中 · {} 项配额",
-                    snap.ai.quotas.len()
-                )
-            } else if let Some(first) = snap.ai.quotas.first() {
-                format!("{} {}", first.label, first.primary_text)
-            } else if !snap.ai.agents.is_empty() {
-                format!("{} 个本地智能体", snap.ai.agents.len())
-            } else {
-                "AI 配额与智能体就绪".to_owned()
-            })
-        }
+        "__ai_agents__" => Some(if active_agents > 0 {
+            format!("{active_agents} 个智能体运行中")
+        } else if !snap.ai.agents.is_empty() {
+            format!("{} 个本地智能体", snap.ai.agents.len())
+        } else {
+            "本地 Agent 监控就绪".to_owned()
+        }),
+        "__ai__" => Some(if active_agents > 0 {
+            format!(
+                "{active_agents} 个智能体运行中 · {} 项配额",
+                snap.ai.quotas.len()
+            )
+        } else if let Some(first) = snap.ai.quotas.first() {
+            format!("{} {}", first.label, first.primary_text)
+        } else if !snap.ai.agents.is_empty() {
+            format!("{} 个本地智能体", snap.ai.agents.len())
+        } else {
+            "AI 配额与智能体就绪".to_owned()
+        }),
+        _ => None,
+    }
+}
+
+fn format_sense_page_summary(key: &str, snap: &IslandHubSnapshot) -> Option<String> {
+    match key {
         "__performance__" => Some(format!(
             "CPU {:.0}% · 内存 {:.0}% · 端口 {}",
             snap.perf.cpu_percent,

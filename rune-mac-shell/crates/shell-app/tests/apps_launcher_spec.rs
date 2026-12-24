@@ -5,37 +5,6 @@
 //!   across `.url` multi-frame `.ico`, Squirrel `Update.exe` `.lnk`, and legacy 32px `.ico`
 //!   (verifying zero double white framing through `normalize_icon_to_square` + `apply_squircle_tile`).
 
-#[allow(dead_code)]
-#[path = "../src/apps_launcher.rs"]
-mod apps_launcher;
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,9 +24,9 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersi
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{HSTRING, Interface};
 
-use apps_launcher::filter_apps_for_launcher;
-use layout::compute_shell_layout;
-use state::{ShellRuntime, UiIconStore};
+use shell_app::apps_launcher::filter_apps_for_launcher;
+use shell_app::layout::compute_shell_layout;
+use shell_app::state::{ShellRuntime, UiIconStore};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

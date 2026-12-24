@@ -1,13 +1,12 @@
 //! macOS 27 Optical & Physics Laboratory (`crates/shell-ui::optical_lab`).
 //!
-//! Houses the dual-track [`ComponentTuningSpec`] architecture, exact shared CPU/WGSL 5-profile
-//! analytic heightfield & 3D Snell refraction equations, momentum-inheriting [`OpticalSpring1D`]
-//! with `120Hz` [`DualSpringOscilloscope`], and the independent 2-Pass offscreen `wgpu` pipeline
-//! with a true `wgpu::FilterMode::Nearest` `4x` Texel Loupe.
+//! Pure-CPU module housing the dual-track [`ComponentTuningSpec`] architecture, exact shared
+//! CPU/WGSL 5-profile analytic heightfield & 3D Snell refraction equations, and momentum-inheriting
+//! [`OpticalSpring1D`] with `120Hz` [`DualSpringOscilloscope`]. The offscreen GPU preview pipeline
+//! lives in `crates/shell-gpu-preview::optical_lab`.
 
 pub mod math;
 pub mod physics;
-pub mod pipeline;
 pub mod spec;
 
 pub use math::{
@@ -21,12 +20,6 @@ pub use physics::{
     FreeLensJelly2D, OSCILLOSCOPE_CAPACITY, OSCILLOSCOPE_HZ, OSCILLOSCOPE_WINDOW_SECS,
     OpticalSpring1D, OscilloscopeSample, REDUCE_MOTION_SNAP_SECS, SPRING_SETTLE_POS_EPS,
     SPRING_SETTLE_VEL_EPS, rubber_band_asymptotic,
-};
-pub use pipeline::{
-    LAB_LOUPE_CROP_PX, LAB_LOUPE_PX, LAB_STAGE_DIP, LabRenderOutput, LabRenderRequest,
-    SpecimenGeometryDip, build_pass1_backdrop_rgba, invalidate_optical_backdrop_caches,
-    measure_air_identity_gpu_mae, release_lab_gpu_resources, render_lab_stage_and_loupe,
-    render_pure_backdrop_pixels, resolve_specimen_geometry,
 };
 pub use spec::{
     ComponentTuningSpec, LabBackdropKind, LabParamId, LabSpecimenKind, LiquidGlassUniforms,

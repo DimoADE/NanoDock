@@ -128,27 +128,7 @@ impl NanoIslandState {
     }
 
     pub(super) fn catalog_allows_plugin(&self, widget_id: &str) -> bool {
-        if widget_id.eq_ignore_ascii_case("desk_hub") {
-            return false;
-        }
-        if self.enabled_catalog_cards.is_empty() {
-            return true;
-        }
-        let linked = match widget_id.to_ascii_lowercase().as_str() {
-            "focus_pomodoro" => Some("basic.pomodoro"),
-            "world_clock" => Some("basic.alarm"),
-            "holidays_countdown" => Some("basic.calendar"),
-            "weather_air" => Some("basic.weather"),
-            "quick_translate" => Some("util.clipboard"),
-            "system_pulse" => Some("util.hardware"),
-            _ => None,
-        };
-        match linked {
-            Some(card_id) => {
-                self.is_catalog_card_enabled(card_id) || self.is_catalog_card_enabled(widget_id)
-            }
-            None => true,
-        }
+        !widget_id.eq_ignore_ascii_case("desk_hub")
     }
     /// Returns `true` when NanoIsland should render with flush `EdgeNotch` geometry & concave ears.
     /// Downgrades cleanly to floating `Capsule` when the same-side Dock pushes the island off the

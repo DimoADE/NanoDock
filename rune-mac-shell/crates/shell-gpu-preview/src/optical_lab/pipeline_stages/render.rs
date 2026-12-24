@@ -2,16 +2,17 @@ use std::sync::Mutex;
 
 use rune::Pixels;
 
-use super::super::math::eval_snell_shift_px;
-use super::super::spec::{
+use shell_ui::optical_lab::math::eval_snell_shift_px;
+use shell_ui::optical_lab::spec::{
     LabBackdropKind, LabSpecimenKind, OpticalTuning, PopoverArrowAlign, PopoverArrowSide,
     ShaderDebugView, SurfaceProfile, optical_to_uniforms,
 };
 use super::backdrop::{build_pass1_backdrop_rgba, clear_cpu_backdrop_caches, sd_pill_cpu};
 use super::geometry::resolve_specimen_geometry;
 use super::gpu_targets::{
-    BlurUniforms, LoupeUniforms, OpticalGpuContext, StageAuxUniforms, StageGpuTargets,
-    clear_texture_pass, finish_readback, run_fullscreen_pass, window_bg_clear_color,
+    BlurUniforms, LiquidGlassGpuUniforms, LoupeUniforms, OpticalGpuContext, StageAuxUniforms,
+    StageGpuTargets, clear_texture_pass, finish_readback, run_fullscreen_pass,
+    window_bg_clear_color,
 };
 use super::{LAB_LOUPE_CROP_PX, LAB_LOUPE_PX, LAB_STAGE_DIP, LabRenderOutput, LabRenderRequest, SpecimenGeometryDip};
 
@@ -66,10 +67,11 @@ impl OpticalGpuContext {
             geom.arrow_offset_dip * sf,
             sf,
         );
+        let gpu_uniforms = LiquidGlassGpuUniforms::from(uniforms);
         let aux = build_stage_aux_uniforms(req, &geom, sf);
 
         self.queue
-            .write_buffer(&targets.glass_ubuf, 0, bytemuck::bytes_of(&uniforms));
+            .write_buffer(&targets.glass_ubuf, 0, bytemuck::bytes_of(&gpu_uniforms));
         self.queue
             .write_buffer(&targets.aux_ubuf, 0, bytemuck::bytes_of(&aux));
 

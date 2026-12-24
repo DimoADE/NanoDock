@@ -7,23 +7,19 @@ repository.workspace = true
 description = "Pure declarative Rune UI for macOS-inspired Liquid Glass MenuBar and Dock."
 
 [dependencies]
-bytemuck = { version = "1.25", features = ["derive"] }
 macos-kit = { workspace = true, features = ["serde"] }
 macos-optical = { workspace = true }
-pollster = "1"
+nano-config = { workspace = true }
+nano-core = { workspace = true }
 rune = { workspace = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 shell-island-core = { workspace = true }
 shell-widget-ir = { workspace = true }
-wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
 
 [dev-dependencies]
 image = { workspace = true }
-png = "0.18"
+png = { workspace = true }
 
 [lints]
 workspace = true

@@ -1284,7 +1284,6 @@ fn detached_full_card_initial_state_hydrates_hub_and_interactive_callbacks() {
             enable_daily: true,
             show_media_lyrics: true,
             show_network_speed: true,
-            enabled_catalog_cards: vec!["sched.todos".to_owned(), "basic.music".to_owned()],
             ..Default::default()
         };
         ctrl.set_test_prefs(prefs.clone());
@@ -1319,10 +1318,6 @@ fn detached_full_card_initial_state_hydrates_hub_and_interactive_callbacks() {
     assert_eq!(initial_state.window_size_dip(), (508.0, 316.0));
     assert_eq!(initial_state.scale_percent, 100);
     assert_eq!(initial_state.hub.shelf.files.len(), 1);
-    assert!(
-        initial_state.enabled_catalog_cards.is_empty(),
-        "deprecated enabled_catalog_cards must not propagate into DetachedIslandState"
-    );
     assert!(initial_state.show_media_lyrics);
     assert!(initial_state.show_network_speed);
 
@@ -1371,41 +1366,38 @@ fn hot_sync_preferences_clears_legacy_catalog_backfills_14_pages_and_falls_back_
     let mut ctrl = ctrl_arc.lock().expect("test controller lock");
     ctrl.bind_handle(handle);
 
-    // Simulate a legacy user preferences.json with stale 22-item enabled_catalog_cards (missing
-    // daily.health / ai.agents / devices.privacy) and an incomplete 6-item page_order.
-    let mut legacy_prefs = NanoIslandPreferences {
-        enabled: true,
-        enabled_catalog_cards: [
-            "basic.music",
-            "sched.calendar",
-            "sched.todos",
-            "util.shelf",
-            "util.clipboard",
-            "ai.quota",
-            "msg.wechat",
-            "ctrl.bluetooth",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect(),
-        page_order: vec![
-            "__media__".into(),
-            "__calendar__".into(),
-            "__mail__".into(),
-            "__ai_quota__".into(),
-            "__performance__".into(),
-            "__devices__".into(),
-        ],
-        ..NanoIslandPreferences::default()
-    };
+    // Simulate a legacy user preferences.json with stale 22-item `enabled_catalog_cards`
+    // (ignored by serde) and an incomplete 6-item `page_order`.
+    let mut legacy_prefs: NanoIslandPreferences = serde_json::from_str(
+        r#"{
+            "enabled": true,
+            "enabled_catalog_cards": [
+                "basic.music",
+                "sched.calendar",
+                "sched.todos",
+                "util.shelf",
+                "util.clipboard",
+                "ai.quota",
+                "msg.wechat",
+                "ctrl.bluetooth"
+            ],
+            "page_order": [
+                "__media__",
+                "__calendar__",
+                "__mail__",
+                "__ai_quota__",
+                "__performance__",
+                "__devices__"
+            ]
+        }"#,
+    )
+    .expect("legacy preferences JSON with enabled_catalog_cards must deserialize cleanly");
     legacy_prefs.normalize();
-    assert!(legacy_prefs.enabled_catalog_cards.is_empty());
     assert_eq!(legacy_prefs.page_order.len(), 14);
 
     let _ = ctrl.sync_preferences(&legacy_prefs, &rt, &weak);
     let ui_cfg = super::config::prefs_to_ui_config(&legacy_prefs);
     let v2_cfg = prefs_to_v2_config(&legacy_prefs);
-    ui_rt.state.enabled_catalog_cards.clear();
     ui_rt.state.apply_config(ui_cfg);
     ui_rt.state.set_v2_config(v2_cfg);
     let pages = ui_rt.state.available_page_ids();

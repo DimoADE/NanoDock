@@ -133,8 +133,7 @@ impl ShellRuntime {
             }
             self.sync_island_preferences();
             if let Some(gallery) = std::sync::OnceLock::get(&self.widget_gallery) {
-                let next_island =
-                    super::settings_pages::island_pages::project_island_prefs_to_gallery(&after.island);
+                let next_island = after.island.clone();
                 gallery.update(move |g, _| {
                     g.island_studio.settings = next_island;
                 });

@@ -9,8 +9,7 @@ description = "NanoMonitor system telemetry, process tree, deep inspector, safe 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-shell-win32 = { path = "../shell-win32" }
-windows-core = { workspace = true }
+shell-win32 = { workspace = true }
 windows-registry = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",

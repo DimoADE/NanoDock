@@ -1,40 +1,6 @@
 //! Automated startup, atomic handoff, console-free Release, and pure-desktop MenuBar fallback
 //! tests for `shell-app` (`Req 1`, `Req 2`, `Req 4`, `Req 6`, `Req 7`).
 
-#[allow(dead_code)]
-#[path = "../src/cli.rs"]
-mod cli;
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../src/startup_metrics.rs"]
-mod startup_metrics;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,10 +16,10 @@ use shell_ui::{
 };
 use shell_win32::{DockSnapshot, ForegroundInfo, PinStore, ShellSettingsStore};
 
-use cli::{DEFAULT_BENCHMARK_SETTLE_MS, ShellCliArgs, should_attach_parent_console};
-use layout::compute_shell_layout;
-use startup_metrics::{StartupHandoffAction, StartupTelemetry};
-use state::{ShellRuntime, UiIconStore};
+use shell_app::cli::{DEFAULT_BENCHMARK_SETTLE_MS, ShellCliArgs, should_attach_parent_console};
+use shell_app::layout::compute_shell_layout;
+use shell_app::startup_metrics::{StartupHandoffAction, StartupTelemetry};
+use shell_app::state::{ShellRuntime, UiIconStore};
 
 fn main_rs_source() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))

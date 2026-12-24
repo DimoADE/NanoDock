@@ -5,7 +5,7 @@
 //! are strictly refused.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use crate::data_mgr::storage::is_directory_junction_or_reparse;
 use crate::model::{AppDataPath, AppDataPathKind, AppMgrResult};
@@ -104,55 +104,6 @@ pub fn clean_app_cache(paths: &[AppDataPath]) -> AppMgrResult<u64> {
     }
 
     Ok(total_freed)
-}
-
-/// Discovers allowlisted cache/log subdirectories under `base_dir` (including nested Chromium /
-/// Electron / AppX profile containers such as `User Data\Default\Cache` or `LocalCache`).
-/// Standalone cache-subdirectory discovery. Storage measurement now performs an equivalent
-/// fused single-pass walk, so this helper is retained for internal reuse/diagnostics.
-#[allow(dead_code)]
-pub(crate) fn discover_cache_subdirs(base_dir: &Path) -> Vec<(PathBuf, AppDataPathKind)> {
-    let mut found = Vec::new();
-    discover_cache_subdirs_depth(base_dir, 0, &mut found);
-    found
-}
-
-fn discover_cache_subdirs_depth(
-    base_dir: &Path,
-    depth: usize,
-    found: &mut Vec<(PathBuf, AppDataPathKind)>,
-) {
-    let Ok(entries) = fs::read_dir(base_dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let child = entry.path();
-        if is_directory_junction_or_reparse(&child) || !child.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-
-        if ALLOWED_CACHE_LEAF_NAMES.contains(&name.as_str()) && is_safe_cache_dir(&child) {
-            found.push((child, AppDataPathKind::Cache));
-        } else if ALLOWED_LOG_LEAF_NAMES.contains(&name.as_str()) && is_safe_cache_dir(&child) {
-            found.push((child, AppDataPathKind::Logs));
-        } else {
-            let mut matched_two_part = false;
-            for &(parent, leaf) in ALLOWED_TWO_PART_TAILS {
-                if name == parent {
-                    let nested = child.join(leaf);
-                    if nested.is_dir() && is_safe_cache_dir(&nested) {
-                        found.push((nested, AppDataPathKind::Cache));
-                        matched_two_part = true;
-                    }
-                }
-            }
-            if !matched_two_part && depth < 2 && is_profile_container_dir(&name) {
-                discover_cache_subdirs_depth(&child, depth + 1, found);
-            }
-        }
-    }
 }
 
 fn is_profile_container_dir(lower_name: &str) -> bool {

@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use rune::{Drag, Phase, Tx};
-use shell_ui::optical_lab::{LAB_STAGE_DIP, LabSpecimenKind, rubber_band_asymptotic};
+use shell_gpu_preview::optical_lab::LAB_STAGE_DIP;
+use shell_ui::optical_lab::{LabSpecimenKind, rubber_band_asymptotic};
 
 use crate::state::StudioState;
 

@@ -92,101 +92,115 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
-    let _com = MtaComGuard::enter();
-    let mut options = Options::default();
-    let mut next_thermal = Instant::now();
-    let mut next_metrics = Instant::now();
-    let mut values = StatusCapsules::default();
-    let mut lyrics = super::lyrics::Lyrics::default();
-    let mut thermal_probe = SystemThermalProbe::new();
-    let mut cpu_sampler = CpuDeltaSampler::default();
-    let mut fast_cpu_warmup = false;
-    let mut last_island_lyric: Option<Option<String>> = None;
-    let mut last_island_network: Option<(u32, u32)> = None;
-    let mut last_media_playing = false;
-    loop {
-        let wait_delay = if fast_cpu_warmup && options.cpu {
+struct StatusWorkerState {
+    options: Options,
+    next_thermal: Instant,
+    next_metrics: Instant,
+    values: StatusCapsules,
+    lyrics: super::lyrics::Lyrics,
+    thermal_probe: SystemThermalProbe,
+    cpu_sampler: CpuDeltaSampler,
+    fast_cpu_warmup: bool,
+    last_island_lyric: Option<Option<String>>,
+    last_island_network: Option<(u32, u32)>,
+    last_media_playing: bool,
+}
+
+impl StatusWorkerState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            options: Options::default(),
+            next_thermal: now,
+            next_metrics: now,
+            values: StatusCapsules::default(),
+            lyrics: super::lyrics::Lyrics::default(),
+            thermal_probe: SystemThermalProbe::new(),
+            cpu_sampler: CpuDeltaSampler::default(),
+            fast_cpu_warmup: false,
+            last_island_lyric: None,
+            last_island_network: None,
+            last_media_playing: false,
+        }
+    }
+
+    fn wait_delay(&self) -> Option<Duration> {
+        if self.fast_cpu_warmup && self.options.cpu {
             Some(Duration::from_millis(250))
-        } else if options.island_lyrics && !options.ime && !options.lyrics && !last_media_playing {
+        } else if self.options.island_lyrics
+            && !self.options.ime
+            && !self.options.lyrics
+            && !self.last_media_playing
+        {
             // Do not elevate the global status thread to 2 Hz when NanoIsland lyrics are enabled
             // but no media is actively playing.
             Options {
                 island_lyrics: false,
-                ..options
+                ..self.options
             }
             .interval()
             .or(Some(Duration::from_secs(2)))
         } else {
-            options.interval()
-        };
-        let message = match wait_delay {
-            Some(delay) => match rx.recv_timeout(delay) {
-                Ok(message) => Some(message),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match rx.recv() {
-                Ok(message) => Some(message),
-                Err(_) => break,
-            },
-        };
-        if let Some(config) = message {
-            if options == config {
-                continue;
-            }
-            let prev = options;
-            options = config;
-            if !options.network {
-                values.network = None;
-            }
-            if !options.cpu {
-                values.cpu = None;
-                fast_cpu_warmup = false;
-            }
-            if !options.memory {
-                values.memory = None;
-            }
-            if !options.temperature {
-                values.temperature = None;
-                values.temperature_unavailable = false;
-            }
-            if !options.ime {
-                values.ime = None;
-            }
-            if !options.lyrics {
-                values.lyrics = None;
-            }
-            if !options.lyrics && !options.island_lyrics {
-                lyrics = Default::default();
-                last_media_playing = false;
-            }
-            if !options.island_lyrics {
-                last_island_lyric = None;
-            }
-            if !options.island_network {
-                last_island_network = None;
-            }
-            let now = Instant::now();
-            if ((options.network || options.island_network)
-                && !(prev.network || prev.island_network))
-                || (options.cpu && !prev.cpu)
-                || (options.memory && !prev.memory)
-            {
-                next_metrics = now;
-            }
-            if options.temperature && !prev.temperature {
-                next_thermal = now;
-            }
+            self.options.interval()
         }
-        let Some(runtime) = runtime.upgrade() else {
-            break;
-        };
-        if options.ime {
+    }
+
+    fn apply_options(&mut self, config: Options) -> bool {
+        if self.options == config {
+            return false;
+        }
+        let prev = self.options;
+        self.options = config;
+        if !self.options.network {
+            self.values.network = None;
+        }
+        if !self.options.cpu {
+            self.values.cpu = None;
+            self.fast_cpu_warmup = false;
+        }
+        if !self.options.memory {
+            self.values.memory = None;
+        }
+        if !self.options.temperature {
+            self.values.temperature = None;
+            self.values.temperature_unavailable = false;
+        }
+        if !self.options.ime {
+            self.values.ime = None;
+        }
+        if !self.options.lyrics {
+            self.values.lyrics = None;
+        }
+        if !self.options.lyrics && !self.options.island_lyrics {
+            self.lyrics = Default::default();
+            self.last_media_playing = false;
+        }
+        if !self.options.island_lyrics {
+            self.last_island_lyric = None;
+        }
+        if !self.options.island_network {
+            self.last_island_network = None;
+        }
+        let now = Instant::now();
+        if ((self.options.network || self.options.island_network)
+            && !(prev.network || prev.island_network))
+            || (self.options.cpu && !prev.cpu)
+            || (self.options.memory && !prev.memory)
+        {
+            self.next_metrics = now;
+        }
+        if self.options.temperature && !prev.temperature {
+            self.next_thermal = now;
+        }
+        true
+    }
+
+    fn poll_ime_and_lyrics(&mut self, runtime: &ShellRuntime) {
+        if self.options.ime {
             let fg_fallback = runtime.active_foreground_target_hwnd().unwrap_or(0);
             let snap = query_live_ime_snapshot(fg_fallback);
             if snap.capsule_label.is_some() || !snap.profiles.is_empty() {
-                values.ime = snap.capsule_label.clone();
+                self.values.ime = snap.capsule_label.clone();
             }
             let ime_changed = {
                 let mut slot = runtime
@@ -215,77 +229,112 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
                 });
             }
         }
-        if options.lyrics || options.island_lyrics {
-            let line = lyrics.current(&runtime);
-            last_media_playing = line.is_some();
-            if options.lyrics {
-                values.lyrics = line.clone();
+        if self.options.lyrics || self.options.island_lyrics {
+            let line = self.lyrics.current(runtime);
+            self.last_media_playing = line.is_some();
+            if self.options.lyrics {
+                self.values.lyrics = line.clone();
             }
-            if options.island_lyrics && last_island_lyric.as_ref() != Some(&line) {
-                last_island_lyric = Some(line.clone());
+            if self.options.island_lyrics && self.last_island_lyric.as_ref() != Some(&line) {
+                self.last_island_lyric = Some(line.clone());
                 runtime.push_island_lyric(line);
             }
         }
+    }
+
+    fn poll_hardware_metrics(&mut self, runtime: &ShellRuntime) {
         let now = Instant::now();
-        if options.temperature && now >= next_thermal {
-            match thermal_probe.sample() {
+        if self.options.temperature && now >= self.next_thermal {
+            match self.thermal_probe.sample() {
                 Some(reading) => {
-                    values.temperature = Some(reading.celsius.round() as i32);
-                    values.temperature_unavailable = false;
+                    self.values.temperature = Some(reading.celsius.round() as i32);
+                    self.values.temperature_unavailable = false;
                 }
                 None => {
-                    values.temperature = None;
-                    values.temperature_unavailable = true;
+                    self.values.temperature = None;
+                    self.values.temperature_unavailable = true;
                 }
             }
-            next_thermal = now + Duration::from_secs(3);
+            self.next_thermal = now + Duration::from_secs(3);
         }
-        if now >= next_metrics || (fast_cpu_warmup && options.cpu) {
-            if (options.network || options.island_network) && now >= next_metrics {
+        if now >= self.next_metrics || (self.fast_cpu_warmup && self.options.cpu) {
+            if (self.options.network || self.options.island_network) && now >= self.next_metrics {
                 let (rx, tx) = sample_physical_network_kbps();
-                if options.network {
-                    values.network = Some(format!("↓{} ↑{}", speed(rx), speed(tx)));
+                if self.options.network {
+                    self.values.network = Some(format!("↓{} ↑{}", speed(rx), speed(tx)));
                 }
-                if options.island_network && last_island_network != Some((rx, tx)) {
-                    last_island_network = Some((rx, tx));
+                if self.options.island_network && self.last_island_network != Some((rx, tx)) {
+                    self.last_island_network = Some((rx, tx));
                     runtime.push_island_network(rx as f32, tx as f32);
                 }
             }
-            if options.cpu {
-                match cpu_sampler.sample_percent() {
+            if self.options.cpu {
+                match self.cpu_sampler.sample_percent() {
                     Some(cpu) => {
-                        values.cpu = Some(cpu);
-                        fast_cpu_warmup = false;
+                        self.values.cpu = Some(cpu);
+                        self.fast_cpu_warmup = false;
                     }
                     None => {
-                        fast_cpu_warmup = values.cpu.is_none();
+                        self.fast_cpu_warmup = self.values.cpu.is_none();
                     }
                 }
             }
-            if options.memory && now >= next_metrics {
-                    values.memory = shell_win32::sample_memory_percent_only();
+            if self.options.memory && now >= self.next_metrics {
+                self.values.memory = shell_win32::sample_memory_percent_only();
             }
-            if now >= next_metrics {
-                next_metrics = now + Duration::from_secs(1);
+            if now >= self.next_metrics {
+                self.next_metrics = now + Duration::from_secs(1);
             }
         }
+    }
+
+    fn publish_if_changed(&self, runtime: &ShellRuntime) {
         {
             let mut previous = runtime
                 .finder
                 .status
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if *previous == values {
-                continue;
+            if *previous == self.values {
+                return;
             }
-            previous.clone_from(&values);
+            previous.clone_from(&self.values);
         }
-        let current = values.clone();
+        let current = self.values.clone();
         runtime.broadcast_to_all_menubars_if(move |state| {
             state.status_capsules.clone_from(&current);
             true
         });
         runtime.wake_all_menubar_surfaces();
+    }
+}
+
+pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
+    let _com = MtaComGuard::enter();
+    let mut state = StatusWorkerState::new();
+    loop {
+        let message = match state.wait_delay() {
+            Some(delay) => match rx.recv_timeout(delay) {
+                Ok(message) => Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(message) => Some(message),
+                Err(_) => break,
+            },
+        };
+        if let Some(config) = message
+            && !state.apply_options(config)
+        {
+            continue;
+        }
+        let Some(runtime) = runtime.upgrade() else {
+            break;
+        };
+        state.poll_ime_and_lyrics(&runtime);
+        state.poll_hardware_metrics(&runtime);
+        state.publish_if_changed(&runtime);
     }
 }
 

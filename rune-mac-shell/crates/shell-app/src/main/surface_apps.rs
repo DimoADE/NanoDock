@@ -252,113 +252,20 @@ pub(super) fn build_shell_surface_apps(
     }
 }
 
-fn prepare_initial_dock_state(
-    displays: &[Display],
-    is_headless: bool,
-    launch_cfg: &StartupLaunchConfig,
-    settings_store: ShellSettingsStore,
-    initial_locale: UiLocale,
-    hosts: &ShellHostBundle,
-) -> InitialDockPrep {
-    let base_layout = select_primary_display(displays);
-    let icon_store = if is_headless {
-        Arc::new(UiIconStore::default())
+fn load_initial_dock_stores(is_headless: bool) -> (RecentAppStore, IconOverrideStore) {
+    if is_headless {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        (
+            RecentAppStore::load_or_empty_at(dir.join(format!("rune_shell_headless_init_recents_{pid}.json"))),
+            IconOverrideStore::load_or_empty_at(dir.join(format!("rune_shell_headless_init_overrides_{pid}.json"))),
+        )
     } else {
-        Arc::new(UiIconStore::with_async_loader(Arc::new(
-            AsyncDockIconLoader::start_default(),
-        )))
-    };
-    let initial_settings = settings_store.settings().clone().normalized();
-    let mut pin_store = PinStore::load_or_seed_for_source(initial_settings.preferences.dock_source);
-    let prefs=&initial_settings.preferences;
-    shell_ui::tokens::configure_spacing(prefs.spacing,prefs.tray_spacing,prefs.dock_offset);
-    *icon_store.dock_style.lock().unwrap_or_else(|e|e.into_inner())=(initial_settings.preferences.dark_tiles,initial_settings.preferences.mac_icons);
-    icon_store.set_launcher_tile_style(
-        initial_settings.icon_tiles,
-        initial_settings.preferences.dark_tiles,
-    );
-    if !is_headless {
-        let _ = sync_apps_launcher_pin(
-            &mut pin_store,
-            initial_settings.show_apps_launcher,
-            initial_locale,
-        );
+        (RecentAppStore::load_or_empty(), IconOverrideStore::load_or_empty())
     }
-    let initial_recent_store = if is_headless {
-        RecentAppStore::load_or_empty_at(std::env::temp_dir().join(format!(
-            "rune_shell_headless_init_recents_{}.json",
-            std::process::id()
-        )))
-    } else {
-        RecentAppStore::load_or_empty()
-    };
-    let initial_override_store = if is_headless {
-        IconOverrideStore::load_or_empty_at(std::env::temp_dir().join(format!(
-            "rune_shell_headless_init_overrides_{}.json",
-            std::process::id()
-        )))
-    } else {
-        IconOverrideStore::load_or_empty()
-    };
+}
 
-    let (initial_entries, initial_recent_ids) = if is_headless {
-        build_initial_dock_entries_with_recents(
-            &pin_store,
-            &initial_recent_store,
-            initial_settings.show_recents,
-        )
-    } else {
-        build_fast_initial_dock_entries_with_recents(
-            &pin_store,
-            &initial_recent_store,
-            initial_settings.show_recents,
-        )
-    };
-    let initial_pinned_count = initial_entries.iter().filter(|e| e.is_pinned).count();
-    let initial_dock_cfg = DockLayoutConfig {
-        base_icon_dip: initial_settings.dock_icon_size_dip as f32,
-        max_scale: initial_settings.dock_magnify_percent as f32 / 100.0,
-        pinned_count: initial_pinned_count,
-        trailing_utility_count: if initial_settings.downloads_stack { 2 } else { 1 },
-    };
-    let layout = if is_headless {
-        base_layout.with_dock_scale_metrics_for_layout(initial_entries.len(), initial_dock_cfg)
-    } else {
-        base_layout.with_edge(initial_settings.dock_position).with_dock_layout_config(initial_entries.len(), initial_dock_cfg)
-    };
-    shell_win32::set_files_binds_to_explorer_pin(
-        initial_settings.preferences.files.enabled
-            && initial_settings.preferences.files.intercept_dock_finder,
-    );
-    let initial_items = if initial_entries.is_empty() && is_headless {
-        build_fallback_demo_items()
-    } else {
-        let mut items = icon_store.build_dock_items_with_options(
-            &initial_entries,
-            initial_settings.icon_tiles,
-            Some(&initial_override_store),
-        );
-        for (entry, item) in initial_entries.iter().zip(items.iter_mut()) {
-            item.title =
-                crate::state::localized_dock_entry_title(entry, initial_locale);
-        }
-        items
-    };
-    icon_store.set_utility_icons(&initial_override_store);
-    let initial_downloads_path =
-        resolve_downloads_folder(initial_settings.downloads_folder.as_deref());
-    let initial_downloads_stack = icon_store.build_downloads_stack_view(
-        initial_settings.downloads_stack,
-        initial_downloads_path.as_deref(),
-        initial_locale,
-    );
-
-    let initial_dock_size_dip = if is_headless && !launch_cfg.is_virtual_desktop {
-        launch_cfg.requested_size_dip.unwrap_or(layout.dock_size_dip)
-    } else {
-        layout.dock_size_dip
-    };
-
+fn build_initial_dock_callbacks(hosts: &ShellHostBundle) -> DockCallbacks {
     // Dynamic Dock squircle bounds mirror (live `HostBackdrop` commits post-Present in
     // `.on_frame_drawn`, while `InteractiveHitRegions` updates lockstep on every frame).
     let dock_comp_for_bounds = Arc::clone(&hosts.dock_compositor);
@@ -374,35 +281,126 @@ fn prepare_initial_dock_state(
             comp.set_anim_timer_active(active);
         }
     });
-
-    let initial_dock_callbacks = DockCallbacks {
+    DockCallbacks {
         on_bounds_changed: Some(on_bounds_changed),
         on_animation_active: Some(on_animation_active),
         ..Default::default()
+    }
+}
+
+fn apply_initial_dock_surface_settings(
+    state: &mut DockState,
+    is_headless: bool,
+    layout: ShellWindowLayout,
+    dock_cfg: DockLayoutConfig,
+    dock_size_dip: (f32, f32),
+    monitor_width_dip: f32,
+    settings: &shell_win32::ShellSettings,
+) {
+    state.blur_percent = settings.preferences.effective_dock_blur();
+    state.glass_tinted = settings.glass_style == shell_win32::dock_store::GlassStyle::Tinted;
+    state.frosted = settings.preferences.frosted;
+    state.host_backdrop_unavailable =
+        !is_headless && !shell_compositor::is_host_backdrop_supported();
+    state.set_orientation(layout.dock_orientation());
+    state.set_window_size(dock_size_dip.0, dock_size_dip.1);
+    state.set_external_cursor_sampling(!is_headless);
+    state.set_monitor_width_dip(monitor_width_dip);
+    state.set_base_icon_size_dip(dock_cfg.base_icon_dip);
+    state.set_max_scale(dock_cfg.max_scale);
+}
+
+fn prepare_initial_dock_state(
+    displays: &[Display],
+    is_headless: bool,
+    launch_cfg: &StartupLaunchConfig,
+    settings_store: ShellSettingsStore,
+    initial_locale: UiLocale,
+    hosts: &ShellHostBundle,
+) -> InitialDockPrep {
+    let base_layout = select_primary_display(displays);
+    let icon_store = if is_headless {
+        Arc::new(UiIconStore::default())
+    } else {
+        Arc::new(UiIconStore::with_async_loader(Arc::new(AsyncDockIconLoader::start_default())))
     };
+    let initial_settings = settings_store.settings().clone().normalized();
+    let mut pin_store = PinStore::load_or_seed_for_source(initial_settings.preferences.dock_source);
+    let prefs = &initial_settings.preferences;
+    shell_ui::tokens::configure_spacing(prefs.spacing, prefs.tray_spacing, prefs.dock_offset);
+    *icon_store.dock_style.lock().unwrap_or_else(|e| e.into_inner()) =
+        (prefs.dark_tiles, prefs.mac_icons);
+    icon_store.set_launcher_tile_style(initial_settings.icon_tiles, prefs.dark_tiles);
+    if !is_headless {
+        let _ = sync_apps_launcher_pin(
+            &mut pin_store,
+            initial_settings.show_apps_launcher,
+            initial_locale,
+        );
+    }
+    let (initial_recent_store, initial_override_store) = load_initial_dock_stores(is_headless);
+    let (initial_entries, initial_recent_ids) = if is_headless {
+        build_initial_dock_entries_with_recents(&pin_store, &initial_recent_store, initial_settings.show_recents)
+    } else {
+        build_fast_initial_dock_entries_with_recents(&pin_store, &initial_recent_store, initial_settings.show_recents)
+    };
+    let initial_pinned_count = initial_entries.iter().filter(|e| e.is_pinned).count();
+    let initial_dock_cfg = DockLayoutConfig {
+        base_icon_dip: initial_settings.dock_icon_size_dip as f32,
+        max_scale: initial_settings.dock_magnify_percent as f32 / 100.0,
+        pinned_count: initial_pinned_count,
+        trailing_utility_count: if initial_settings.downloads_stack { 2 } else { 1 },
+    };
+    let layout = if is_headless {
+        base_layout.with_dock_scale_metrics_for_layout(initial_entries.len(), initial_dock_cfg)
+    } else {
+        base_layout.with_edge(initial_settings.dock_position).with_dock_layout_config(initial_entries.len(), initial_dock_cfg)
+    };
+    shell_win32::set_files_binds_to_explorer_pin(
+        prefs.files.enabled && prefs.files.intercept_dock_finder,
+    );
+    let initial_items = if initial_entries.is_empty() && is_headless {
+        build_fallback_demo_items()
+    } else {
+        let mut items = icon_store.build_dock_items_with_options(
+            &initial_entries,
+            initial_settings.icon_tiles,
+            Some(&initial_override_store),
+        );
+        for (entry, item) in initial_entries.iter().zip(items.iter_mut()) {
+            item.title = crate::state::localized_dock_entry_title(entry, initial_locale);
+        }
+        items
+    };
+    icon_store.set_utility_icons(&initial_override_store);
+    let initial_downloads_path = resolve_downloads_folder(initial_settings.downloads_folder.as_deref());
+    let initial_downloads_stack = icon_store.build_downloads_stack_view(
+        initial_settings.downloads_stack,
+        initial_downloads_path.as_deref(),
+        initial_locale,
+    );
+    let initial_dock_size_dip = if is_headless && !launch_cfg.is_virtual_desktop {
+        launch_cfg.requested_size_dip.unwrap_or(layout.dock_size_dip)
+    } else {
+        layout.dock_size_dip
+    };
+    let initial_dock_callbacks = build_initial_dock_callbacks(hosts);
     let initial_monitor_width_dip = if is_headless && !launch_cfg.is_virtual_desktop {
-        launch_cfg
-            .requested_size_dip
-            .map(|(w, _)| w)
-            .unwrap_or(layout.monitor_width_dip())
+        launch_cfg.requested_size_dip.map(|(w, _)| w).unwrap_or(layout.monitor_width_dip())
     } else {
         publish_live_dock_monitor_width_dip(layout.dock_axis_extent());
         layout.dock_axis_extent()
     };
-    let mut initial_dock_state =
-        DockState::new(initial_items, initial_dock_callbacks, initial_dock_size_dip);
-    initial_dock_state.blur_percent = initial_settings.preferences.effective_dock_blur();
-    initial_dock_state.glass_tinted =
-        initial_settings.glass_style == shell_win32::dock_store::GlassStyle::Tinted;
-    initial_dock_state.frosted = initial_settings.preferences.frosted;
-    initial_dock_state.host_backdrop_unavailable =
-        !is_headless && !shell_compositor::is_host_backdrop_supported();
-    initial_dock_state.set_orientation(layout.dock_orientation());
-    initial_dock_state.set_window_size(initial_dock_size_dip.0, initial_dock_size_dip.1);
-    initial_dock_state.set_external_cursor_sampling(!is_headless);
-    initial_dock_state.set_monitor_width_dip(initial_monitor_width_dip);
-    initial_dock_state.set_base_icon_size_dip(initial_dock_cfg.base_icon_dip);
-    initial_dock_state.set_max_scale(initial_dock_cfg.max_scale);
+    let mut initial_dock_state = DockState::new(initial_items, initial_dock_callbacks, initial_dock_size_dip);
+    apply_initial_dock_surface_settings(
+        &mut initial_dock_state,
+        is_headless,
+        layout,
+        initial_dock_cfg,
+        initial_dock_size_dip,
+        initial_monitor_width_dip,
+        &initial_settings,
+    );
     initial_dock_state.set_recent_app_ids(initial_recent_ids);
     initial_dock_state.set_locale(initial_locale);
     initial_dock_state.set_downloads_stack(initial_downloads_stack);
@@ -411,9 +409,7 @@ fn prepare_initial_dock_state(
     } else {
         shell_win32::initial_recycle_bin_status()
     };
-    let initial_recycle =
-        icon_store.build_recycle_bin_view(initial_recycle_status, initial_locale);
-    initial_dock_state.set_recycle_bin(initial_recycle);
+    initial_dock_state.set_recycle_bin(icon_store.build_recycle_bin_view(initial_recycle_status, initial_locale));
 
     InitialDockPrep {
         layout,

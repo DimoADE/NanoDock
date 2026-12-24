@@ -13,10 +13,10 @@ serde = ["dep:serde"]
 [dependencies]
 macos-optical = { workspace = true }
 rune = { workspace = true }
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
-png = "0.18"
+png = { workspace = true }
 
 [lints]
 workspace = true

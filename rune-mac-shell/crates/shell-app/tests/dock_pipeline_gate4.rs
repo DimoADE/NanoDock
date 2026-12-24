@@ -14,37 +14,6 @@
 //!    while right-click / Window Fan / Downloads Stack popovers and Genie `slot_x` anchors stay
 //!    strictly aligned with the fixed maximum-capacity Dock canvas.
 
-#[allow(dead_code)]
-#[path = "../src/apps_launcher.rs"]
-mod apps_launcher;
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -67,8 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use layout::{compute_dock_window_size_dip_for_layout, compute_shell_layout};
-use popovers::compute_dock_popover_rects_px;
+use shell_app::layout::{compute_dock_window_size_dip_for_layout, compute_shell_layout};
+use shell_app::popovers::compute_dock_popover_rects_px;
 
 /// Serializes tests that touch the process-global tracked Dock HWND telemetry counter.
 static TELEMETRY_TEST_LOCK: Mutex<()> = Mutex::new(());

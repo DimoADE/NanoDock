@@ -208,21 +208,14 @@ impl DetachedSurfaceOps for IslandSurfaceController {
 }
 
 #[inline]
-fn sync_detached_backdrop<S: DetachedSurfaceOps>(
-    surf: &mut S,
-    card_dip: (f32, f32),
-    style_mode: IslandStyleMode,
-    reduce_transparency: bool,
-    blur_percent: u32,
-    hidden: bool,
-) {
-    let style = island_backdrop_style(blur_percent, style_mode);
-    if !hidden && should_enable_island_backdrop(style_mode, reduce_transparency) {
+fn sync_detached_backdrop<S: DetachedSurfaceOps>(surf: &mut S, bd: PendingDetachedBackdrop) {
+    let style = island_backdrop_style(bd.blur_percent, bd.style_mode);
+    if !bd.hidden && should_enable_island_backdrop(bd.style_mode, bd.reduce_transparency) {
         let reg = BackdropRegion::new(
             ISLAND_DETACHED_SHADOW_PAD_DIP,
             ISLAND_DETACHED_SHADOW_PAD_DIP,
-            card_dip.0,
-            card_dip.1,
+            bd.card_dip.0,
+            bd.card_dip.1,
             ISLAND_DETACHED_RADIUS_DIP,
         );
         surf.apply_backdrop_regions(&[reg], style, true);
@@ -235,7 +228,7 @@ fn apply_suppressed_to_surface<S: DetachedSurfaceOps>(
     surf: &mut S,
     last_rect_px: RectPx,
     dpi_scale: f32,
-    bd: PendingDetachedBackdrop,
+    mut bd: PendingDetachedBackdrop,
     suppressed: bool,
 ) {
     if suppressed {
@@ -244,53 +237,151 @@ fn apply_suppressed_to_surface<S: DetachedSurfaceOps>(
         let win_rect_px = card_rect_to_window_rect_px(last_rect_px, dpi_scale);
         surf.apply_hit_regions(vec![detached_card_hit_rect_px(last_rect_px, dpi_scale)]);
         surf.apply_bounds_px(win_rect_px, true);
-        sync_detached_backdrop(surf, bd.card_dip, bd.style_mode, bd.reduce_transparency, bd.blur_percent, false);
+        bd.hidden = false;
+        sync_detached_backdrop(surf, bd);
+    }
+}
+
+#[derive(Clone)]
+struct DetachedSharedState {
+    surface: Arc<Mutex<Option<IslandSurfaceController>>>,
+    hwnd: Arc<AtomicIsize>,
+    live_hwnds: Arc<RwLock<Vec<isize>>>,
+    closing_intentionally: Arc<AtomicBool>,
+    released_or_failed: Arc<AtomicBool>,
+    suppressed: Arc<AtomicBool>,
+    pending_backdrop: Arc<Mutex<Option<PendingDetachedBackdrop>>>,
+}
+
+fn handle_detached_window_attached(
+    hwnd: isize,
+    shared: &DetachedSharedState,
+    rt_weak: &Weak<ShellRuntime>,
+    appearance: DetachedAppearance,
+    dpi_scale: f32,
+    rect_px: RectPx,
+    card_size_dip: (f32, f32),
+) {
+    shared.hwnd.store(hwnd, Ordering::Release);
+    register_live_hwnd(&shared.live_hwnds, hwnd);
+    if let Some(rt) = rt_weak.upgrade() {
+        rt.register_own_hwnd(hwnd);
+    }
+    let style = island_backdrop_style(appearance.blur_percent, appearance.style_mode);
+    match IslandSurfaceController::attach(hwnd, style) {
+        Ok(mut surf) => {
+            let _ = surf.set_exclude_from_capture(appearance.exclude_from_capture);
+            surf.set_dpi_scale(dpi_scale);
+            surf.update_hit_regions(vec![detached_card_hit_rect_px(rect_px, dpi_scale)]);
+            if shared.suppressed.load(Ordering::Acquire) {
+                let _ = surf.hide();
+            } else {
+                // Position & show HWND for frame 1, deferring `HostBackdrop` blur until `.on_frame_drawn`.
+                let _ = surf.set_bounds_px(card_rect_to_window_rect_px(rect_px, dpi_scale), true);
+                sync_detached_backdrop(&mut surf, PendingDetachedBackdrop {
+                    card_dip: card_size_dip, style_mode: appearance.style_mode,
+                    reduce_transparency: appearance.reduce_transparency, blur_percent: appearance.blur_percent, hidden: true,
+                });
+            }
+            if let Ok(mut g) = shared.surface.lock() { *g = Some(surf); }
+        }
+        Err(err) => {
+            shared.released_or_failed.store(true, Ordering::Release);
+            log_warn(format!("detached island attach failed: {err}"));
+        }
+    }
+}
+
+fn handle_detached_frame_drawn(
+    st: &DetachedIslandState,
+    shared: &DetachedSharedState,
+    first_frame_notified: &AtomicBool,
+    rt_weak: &Weak<ShellRuntime>,
+    ctrl_weak: &Weak<Mutex<NanoIslandController>>,
+    wid: &str,
+) {
+    let mut bd = PendingDetachedBackdrop {
+        card_dip: st.size_dip(), style_mode: st.style_mode,
+        reduce_transparency: st.reduce_transparency, blur_percent: st.blur_percent, hidden: st.hidden_for_bridge,
+    };
+    if let Ok(mut g) = shared.surface.try_lock() {
+        clear_pending_backdrop(&shared.pending_backdrop);
+        if let Some(surf) = g.as_mut() {
+            bd.hidden |= shared.suppressed.load(Ordering::Acquire);
+            sync_detached_backdrop(surf, bd);
+        }
+    } else if queue_pending_backdrop(&shared.pending_backdrop, bd) && let Some(rt) = rt_weak.upgrade() {
+        let s_flush = shared.clone();
+        rt.menubar_handle.update_if(move |_, _| {
+            if let Some(mut latest) = s_flush.pending_backdrop.lock().ok().and_then(|mut g| g.take())
+                && let Ok(mut g) = s_flush.surface.lock()
+                && let Some(surf) = g.as_mut()
+            {
+                latest.hidden |= s_flush.suppressed.load(Ordering::Acquire);
+                sync_detached_backdrop(surf, latest);
+            }
+            false
+        });
+    }
+    if !first_frame_notified.swap(true, Ordering::AcqRel)
+        && let (Some(rt), Some(ctrl_arc)) = (rt_weak.upgrade(), ctrl_weak.upgrade())
+    {
+        let wid = wid.to_owned();
+        let rt_ui = Arc::clone(&rt);
+        rt.menubar_handle.update_if(move |_, _| {
+            if let Ok(mut ctrl) = ctrl_arc.lock() { ctrl.on_detached_first_frame_ready(&wid, &rt_ui); }
+            false
+        });
+    }
+}
+
+fn handle_detached_window_released(
+    shared: &DetachedSharedState,
+    rt_weak: &Weak<ShellRuntime>,
+    ctrl_weak: &Weak<Mutex<NanoIslandController>>,
+    wid: &str,
+    generation: u64,
+) {
+    let old = shared.hwnd.swap(0, Ordering::AcqRel);
+    shared.released_or_failed.store(true, Ordering::Release);
+    if let Ok(mut g) = shared.surface.lock() { g.take(); }
+    unregister_live_hwnd(&shared.live_hwnds, old);
+    if let Some(rt) = rt_weak.upgrade() {
+        if old != 0 { rt.unregister_own_hwnd(old); }
+        if !shared.closing_intentionally.load(Ordering::Acquire) && let Some(ctrl_arc) = ctrl_weak.upgrade() {
+            let wid = wid.to_owned();
+            let rt_ui = Arc::clone(&rt);
+            rt.menubar_handle.update_if(move |_, _| {
+                if let Ok(mut ctrl) = ctrl_arc.lock() {
+                    ctrl.on_detached_window_closed_externally(&wid, generation, &rt_ui);
+                }
+                false
+            });
+        }
     }
 }
 
 impl DetachedIslandPool {
     /// Returns the number of active detached entries in the pool.
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
+    pub(crate) fn len(&self) -> usize { self.entries.len() }
 
     /// Returns `true` when `widget_id` already has a live (non-zombie) detached entry in the pool.
     pub(crate) fn has_live_entry(&self, widget_id: &str, is_headless: bool) -> bool {
-        self.entries
-            .get(&widget_id.to_ascii_lowercase())
-            .is_some_and(|e| !e.is_zombie(is_headless))
+        self.entries.get(&widget_id.to_ascii_lowercase()).is_some_and(|e| !e.is_zombie(is_headless))
     }
 
     /// Returns all currently attached Win32 HWNDs across detached floating windows.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn all_hwnds(&self) -> Vec<isize> {
-        self.entries
-            .values()
-            .filter_map(|e| {
-                let h = e.current_hwnd();
-                (h != 0).then_some(h)
-            })
-            .collect()
+        self.entries.values().filter_map(|e| { let h = e.current_hwnd(); (h != 0).then_some(h) }).collect()
     }
 
     /// Reconciles live detached windows against `slots` (opening missing windows in live mode,
     /// respawning externally-closed zombie entries, updating existing ones, and closing removed ones).
-    pub(crate) fn reconcile_slots(
-        &mut self,
-        slots: &[DetachedIslandSlot],
-        ctx: &DetachedPoolContext<'_>,
-    ) {
-        let wanted: Vec<String> = slots
-            .iter()
-            .map(|s| s.widget_id.to_ascii_lowercase())
-            .collect();
-        let stale: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| !wanted.contains(k))
-            .cloned()
-            .collect();
+    pub(crate) fn reconcile_slots(&mut self, slots: &[DetachedIslandSlot], ctx: &DetachedPoolContext<'_>) {
+        let wanted: Vec<String> = slots.iter().map(|s| s.widget_id.to_ascii_lowercase()).collect();
+        let stale: Vec<String> = self.entries.keys().filter(|k| !wanted.contains(k)).cloned().collect();
         for key in stale {
             self.close_slot_key(&key, ctx.runtime);
         }
@@ -303,15 +394,9 @@ impl DetachedIslandPool {
             let key = slot.widget_id.to_ascii_lowercase();
             let mon_scale = resolve_slot_dpi_scale(slot, &topo, fallback_scale);
             let rect_px = slot_rect_px(slot, mon_scale);
-
-            if self
-                .entries
-                .get(&key)
-                .is_some_and(|e| e.is_zombie(ctx.is_headless))
-            {
+            if self.entries.get(&key).is_some_and(|e| e.is_zombie(ctx.is_headless)) {
                 self.close_slot_key(&key, ctx.runtime);
             }
-
             if let Some(entry) = self.entries.get_mut(&key) {
                 entry.slot = slot.clone();
                 entry.slot.scale_percent = 100;
@@ -320,33 +405,28 @@ impl DetachedIslandPool {
                 entry.style_mode = ctx.appearance.style_mode;
                 entry.reduce_transparency = ctx.appearance.reduce_transparency;
                 entry.blur_percent = ctx.appearance.blur_percent;
-                entry
-                    .suppressed
-                    .store(ctx.appearance.suppressed, Ordering::Release);
+                entry.suppressed.store(ctx.appearance.suppressed, Ordering::Release);
                 Self::push_state_update(entry, ctx, &hub_snap, &island_prefs);
-                if let Ok(mut surf_guard) = entry.surface.lock()
-                    && let Some(surf) = surf_guard.as_mut()
-                {
+                if let Ok(mut surf_guard) = entry.surface.lock() && let Some(surf) = surf_guard.as_mut() {
                     clear_pending_backdrop(&entry.pending_backdrop);
                     let _ = surf.set_exclude_from_capture(ctx.appearance.exclude_from_capture);
                     surf.set_dpi_scale(mon_scale);
                     surf.update_hit_regions(vec![detached_card_hit_rect_px(rect_px, mon_scale)]);
                     if !entry.hidden_for_bridge {
-                        if ctx.appearance.suppressed {
-                            let _ = surf.hide();
-                        } else {
-                            let win_rect_px = card_rect_to_window_rect_px(rect_px, mon_scale);
-                            let _ = surf.set_bounds_px(win_rect_px, true);
-                            let s = mon_scale.max(0.5);
-                            let card_dip = (rect_px.width() as f32 / s, rect_px.height() as f32 / s);
-                            sync_detached_backdrop(surf, card_dip, ctx.appearance.style_mode, ctx.appearance.reduce_transparency, ctx.appearance.blur_percent, false);
-                        }
+                        let s = mon_scale.max(0.5);
+                        let bd = PendingDetachedBackdrop {
+                            card_dip: (rect_px.width() as f32 / s, rect_px.height() as f32 / s),
+                            style_mode: ctx.appearance.style_mode,
+                            reduce_transparency: ctx.appearance.reduce_transparency,
+                            blur_percent: ctx.appearance.blur_percent,
+                            hidden: false,
+                        };
+                        apply_suppressed_to_surface(surf, rect_px, mon_scale, bd, ctx.appearance.suppressed);
                     }
                 }
                 continue;
             }
-            let entry =
-                self.spawn_detached_entry(slot, rect_px, mon_scale, ctx, &hub_snap, &island_prefs);
+            let entry = self.spawn_detached_entry(slot, rect_px, mon_scale, ctx, &hub_snap, &island_prefs);
             self.entries.insert(key, entry);
         }
     }
@@ -357,38 +437,18 @@ impl DetachedIslandPool {
         hub_snap: &IslandHubSnapshot,
         island_prefs: &NanoIslandPreferences,
     ) {
-        let Some(handle) = &entry.app_handle else {
-            return;
-        };
+        let Some(handle) = &entry.app_handle else { return; };
         let appearance = ctx.appearance;
         let key = entry.slot.widget_id.to_ascii_lowercase();
-        let (title, summary, accent_rgb) =
-            plugin_metadata(&entry.slot.widget_id, appearance.locale);
-        let tree_update =
-            try_resolve_detached_tree(&entry.slot.widget_id, appearance.locale, ctx.runtime);
+        let (title, summary, accent_rgb) = plugin_metadata(&entry.slot.widget_id, appearance.locale);
+        let tree_update = try_resolve_detached_tree(&entry.slot.widget_id, appearance.locale, ctx.runtime);
         let hub_summary = format_builtin_page_summary(&entry.slot.widget_id, hub_snap);
         let hub = hub_snap.clone();
         let album_accent = hub_snap.album_accent_rgb.or(appearance.album_accent_rgb);
         let show_media_lyrics = island_prefs.show_media_lyrics;
         let show_network_speed = island_prefs.show_network_speed;
-        let media_update = if is_media_detached_key(&key) {
-            Some(if show_media_lyrics {
-                ctx.last_media.cloned()
-            } else {
-                None
-            })
-        } else {
-            None
-        };
-        let network_update = if is_network_detached_key(&key) {
-            Some(if show_network_speed {
-                ctx.last_network
-            } else {
-                None
-            })
-        } else {
-            None
-        };
+        let media_update = is_media_detached_key(&key).then(|| show_media_lyrics.then(|| ctx.last_media.cloned()).flatten());
+        let network_update = is_network_detached_key(&key).then(|| show_network_speed.then_some(ctx.last_network).flatten());
         let pinned = entry.slot.pinned;
         handle.update(move |st, _| {
             st.title = title;
@@ -403,17 +463,12 @@ impl DetachedIslandPool {
             st.album_accent_rgb = album_accent;
             st.hub_summary = hub_summary;
             st.hub = hub;
-            st.enabled_catalog_cards.clear();
             st.show_media_lyrics = show_media_lyrics;
             st.show_network_speed = show_network_speed;
             st.scale_percent = 100;
             st.pinned = pinned;
-            if let Some(media) = media_update {
-                st.media_fallback = media;
-            }
-            if let Some(net) = network_update {
-                st.network_fallback = net;
-            }
+            if let Some(media) = media_update { st.media_fallback = media; }
+            if let Some(net) = network_update { st.network_fallback = net; }
             if let Some((tree, inst_id)) = tree_update {
                 st.instance_id = Some(inst_id);
                 st.tree = tree;
@@ -458,18 +513,19 @@ impl DetachedIslandPool {
     ) -> DetachedWindowEntry {
         let generation = NEXT_DETACHED_ENTRY_GEN.fetch_add(1, Ordering::Relaxed);
         let appearance = ctx.appearance;
-        let surface_slot: Arc<Mutex<Option<IslandSurfaceController>>> = Arc::new(Mutex::new(None));
-        let hwnd_atom = Arc::new(AtomicIsize::new(0));
-        let closing_intentionally = Arc::new(AtomicBool::new(false));
-        let released_or_failed = Arc::new(AtomicBool::new(false));
-        let suppressed_atom = Arc::new(AtomicBool::new(appearance.suppressed));
-        let pending_backdrop: Arc<Mutex<Option<PendingDetachedBackdrop>>> =
-            Arc::new(Mutex::new(None));
+        let shared = DetachedSharedState {
+            surface: Arc::new(Mutex::new(None)),
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            live_hwnds: Arc::clone(ctx.live_hwnds),
+            closing_intentionally: Arc::new(AtomicBool::new(false)),
+            released_or_failed: Arc::new(AtomicBool::new(false)),
+            suppressed: Arc::new(AtomicBool::new(appearance.suppressed)),
+            pending_backdrop: Arc::new(Mutex::new(None)),
+        };
         let (app_handle, window_handle) = if ctx.is_headless {
             (None, None)
         } else {
             let initial = build_initial_detached_state(slot, ctx, hub_snap, island_prefs);
-
             let card_size_dip = initial.size_dip();
             let win_rect_px = card_rect_to_window_rect_px(rect_px, dpi_scale);
             let spec = AppSpec::new(
@@ -478,29 +534,16 @@ impl DetachedIslandPool {
                 move || DetachedIslandState::new("", ""),
                 detached_island_window_view,
             );
-            let surf_on_win = Arc::clone(&surface_slot);
-            let hwnd_on_win = Arc::clone(&hwnd_atom);
-            let live_hwnds_win = Arc::clone(ctx.live_hwnds);
-            let rt_on_win = Arc::downgrade(ctx.runtime);
-            let suppressed_win = Arc::clone(&suppressed_atom);
-            let failed_win = Arc::clone(&released_or_failed);
-            let style_on_win = island_backdrop_style(appearance.blur_percent, appearance.style_mode);
-
-            let surf_drawn = Arc::clone(&surface_slot);
-            let pending_bd_drawn = Arc::clone(&pending_backdrop);
-            let suppressed_drawn = Arc::clone(&suppressed_atom);
-            let first_frame_notified = Arc::new(AtomicBool::new(false));
+            let s_win = shared.clone();
+            let rt_win = Arc::downgrade(ctx.runtime);
+            let s_drawn = shared.clone();
+            let first_frame = Arc::new(AtomicBool::new(false));
             let rt_drawn = Arc::downgrade(ctx.runtime);
             let ctrl_drawn = Weak::clone(ctx.controller_weak);
             let wid_drawn = slot.widget_id.clone();
-
-            let surf_rel = Arc::clone(&surface_slot);
-            let hwnd_rel = Arc::clone(&hwnd_atom);
-            let live_hwnds_rel = Arc::clone(ctx.live_hwnds);
+            let s_rel = shared.clone();
             let rt_rel = Arc::downgrade(ctx.runtime);
             let ctrl_rel = Weak::clone(ctx.controller_weak);
-            let closing_rel = Arc::clone(&closing_intentionally);
-            let released_rel = Arc::clone(&released_or_failed);
             let wid_rel = slot.widget_id.clone();
 
             let app = App::new(spec)
@@ -509,105 +552,18 @@ impl DetachedIslandPool {
                 .init(move || initial)
                 .on_window(move |wh| {
                     if let Some(hwnd) = extract_win32_hwnd(wh) {
-                        hwnd_on_win.store(hwnd, Ordering::Release);
-                        register_live_hwnd(&live_hwnds_win, hwnd);
-                        if let Some(rt) = rt_on_win.upgrade() {
-                            rt.register_own_hwnd(hwnd);
-                        }
-                        match IslandSurfaceController::attach(hwnd, style_on_win) {
-                            Ok(mut surf) => {
-                                let _ = surf.set_exclude_from_capture(appearance.exclude_from_capture);
-                                surf.set_dpi_scale(dpi_scale);
-                                surf.update_hit_regions(vec![detached_card_hit_rect_px(rect_px, dpi_scale)]);
-                                if suppressed_win.load(Ordering::Acquire) {
-                                    let _ = surf.hide();
-                                } else {
-                                    // Position & show the HWND so Rune paints frame 1, but defer
-                                    // `HostBackdrop` blur until `.on_frame_drawn` so no bare glass
-                                    // rectangle flashes before card content is composited.
-                                    let _ = surf.set_bounds_px(win_rect_px, true);
-                                    sync_detached_backdrop(&mut surf, card_size_dip, appearance.style_mode, appearance.reduce_transparency, appearance.blur_percent, true);
-                                }
-                                if let Ok(mut g) = surf_on_win.lock() {
-                                    *g = Some(surf);
-                                }
-                            }
-                            Err(err) => {
-                                failed_win.store(true, Ordering::Release);
-                                log_warn(format!("detached island attach failed: {err}"));
-                            }
-                        }
+                        handle_detached_window_attached(
+                            hwnd, &s_win, &rt_win, appearance, dpi_scale, rect_px, card_size_dip,
+                        );
                     }
                 })
                 .on_frame_drawn(move |rt_frame| {
-                    let st = &rt_frame.state;
-                    let bd = PendingDetachedBackdrop {
-                        card_dip: st.size_dip(),
-                        style_mode: st.style_mode,
-                        reduce_transparency: st.reduce_transparency,
-                        blur_percent: st.blur_percent,
-                        hidden: st.hidden_for_bridge,
-                    };
-                    if let Ok(mut g) = surf_drawn.try_lock() {
-                        clear_pending_backdrop(&pending_bd_drawn);
-                        if let Some(surf) = g.as_mut() {
-                            let hidden = bd.hidden || suppressed_drawn.load(Ordering::Acquire);
-                            sync_detached_backdrop(surf, bd.card_dip, bd.style_mode, bd.reduce_transparency, bd.blur_percent, hidden);
-                        }
-                    } else if queue_pending_backdrop(&pending_bd_drawn, bd)
-                        && let Some(rt) = rt_drawn.upgrade()
-                    {
-                        let surf_flush = Arc::clone(&surf_drawn);
-                        let pending_flush = Arc::clone(&pending_bd_drawn);
-                        let suppressed_flush = Arc::clone(&suppressed_drawn);
-                        rt.menubar_handle.update_if(move |_, _| {
-                            if let Some(latest_bd) = pending_flush.lock().ok().and_then(|mut g| g.take())
-                                && let Ok(mut g) = surf_flush.lock()
-                                && let Some(surf) = g.as_mut()
-                            {
-                                let hidden = latest_bd.hidden || suppressed_flush.load(Ordering::Acquire);
-                                sync_detached_backdrop(surf, latest_bd.card_dip, latest_bd.style_mode, latest_bd.reduce_transparency, latest_bd.blur_percent, hidden);
-                            }
-                            false
-                        });
-                    }
-                    if !first_frame_notified.swap(true, Ordering::AcqRel)
-                        && let (Some(rt), Some(ctrl_arc)) = (rt_drawn.upgrade(), ctrl_drawn.upgrade())
-                    {
-                        let wid = wid_drawn.clone();
-                        let rt_ui = Arc::clone(&rt);
-                        rt.menubar_handle.update_if(move |_, _| {
-                            if let Ok(mut ctrl) = ctrl_arc.lock() {
-                                ctrl.on_detached_first_frame_ready(&wid, &rt_ui);
-                            }
-                            false
-                        });
-                    }
+                    handle_detached_frame_drawn(
+                        &rt_frame.state, &s_drawn, &first_frame, &rt_drawn, &ctrl_drawn, &wid_drawn,
+                    );
                 })
                 .on_window_released(move |_| {
-                    let old = hwnd_rel.swap(0, Ordering::AcqRel);
-                    released_rel.store(true, Ordering::Release);
-                    if let Ok(mut g) = surf_rel.lock() {
-                        g.take();
-                    }
-                    unregister_live_hwnd(&live_hwnds_rel, old);
-                    if let Some(rt) = rt_rel.upgrade() {
-                        if old != 0 {
-                            rt.unregister_own_hwnd(old);
-                        }
-                        if !closing_rel.load(Ordering::Acquire)
-                            && let Some(ctrl_arc) = ctrl_rel.upgrade()
-                        {
-                            let wid = wid_rel.clone();
-                            let rt_ui = Arc::clone(&rt);
-                            rt.menubar_handle.update_if(move |_, _| {
-                                if let Ok(mut ctrl) = ctrl_arc.lock() {
-                                    ctrl.on_detached_window_closed_externally(&wid, generation, &rt_ui);
-                                }
-                                false
-                            });
-                        }
-                    }
+                    handle_detached_window_released(&s_rel, &rt_rel, &ctrl_rel, &wid_rel, generation);
                 });
             let handle = app.handle();
             let opts = shell_overlay_window_options(
@@ -626,13 +582,13 @@ impl DetachedIslandPool {
             slot: normalized_slot,
             app_handle,
             window_handle,
-            surface: surface_slot,
-            hwnd: hwnd_atom,
-            live_hwnds: Arc::clone(ctx.live_hwnds),
-            closing_intentionally,
-            released_or_failed,
-            suppressed: suppressed_atom,
-            pending_backdrop,
+            surface: shared.surface,
+            hwnd: shared.hwnd,
+            live_hwnds: shared.live_hwnds,
+            closing_intentionally: shared.closing_intentionally,
+            released_or_failed: shared.released_or_failed,
+            suppressed: shared.suppressed,
+            pending_backdrop: shared.pending_backdrop,
             hidden_for_bridge: false,
             drag_grab_offset_px: None,
             dpi_scale,
@@ -742,7 +698,9 @@ impl DetachedIslandPool {
             let s = entry.dpi_scale.max(0.5);
             let card_dip = (entry.last_rect_px.width() as f32 / s, entry.last_rect_px.height() as f32 / s);
             if hidden {
-                sync_detached_backdrop(surf, card_dip, entry.style_mode, entry.reduce_transparency, entry.blur_percent, true);
+                sync_detached_backdrop(surf, PendingDetachedBackdrop {
+                    card_dip, style_mode: entry.style_mode, reduce_transparency: entry.reduce_transparency, blur_percent: entry.blur_percent, hidden: true,
+                });
             } else if !entry.suppressed.load(Ordering::Acquire) {
                 let win_rect_px = card_rect_to_window_rect_px(entry.last_rect_px, entry.dpi_scale);
                 surf.update_hit_regions(vec![detached_card_hit_rect_px(entry.last_rect_px, entry.dpi_scale)]);
@@ -787,10 +745,8 @@ impl DetachedIslandPool {
     /// Forwards live media activity into any visible detached Media full card.
     pub(crate) fn push_media(&self, media: &IslandMediaActivity) {
         for (key, entry) in &self.entries {
-            if entry.suppressed.load(Ordering::Acquire) {
-                continue;
-            }
-            if is_media_detached_key(key.as_str())
+            if !entry.suppressed.load(Ordering::Acquire)
+                && is_media_detached_key(key.as_str())
                 && let Some(h) = &entry.app_handle
             {
                 let payload = media.clone();
@@ -802,16 +758,8 @@ impl DetachedIslandPool {
     /// Clears stale media playback state across all detached Media full cards.
     pub(crate) fn clear_media(&self) {
         for (key, entry) in &self.entries {
-            if is_media_detached_key(key.as_str())
-                && let Some(h) = &entry.app_handle
-            {
-                h.update_if(|st, _| {
-                    if st.media_fallback.is_none() {
-                        return false;
-                    }
-                    st.media_fallback = None;
-                    true
-                });
+            if is_media_detached_key(key.as_str()) && let Some(h) = &entry.app_handle {
+                h.update_if(|st, _| st.media_fallback.take().is_some());
             }
         }
     }
@@ -820,18 +768,12 @@ impl DetachedIslandPool {
     /// only when throughput values actually changed.
     pub(crate) fn push_network(&self, net: IslandNetworkActivity) {
         for (key, entry) in &self.entries {
-            if entry.suppressed.load(Ordering::Acquire) {
-                continue;
-            }
-            if is_network_detached_key(key.as_str())
+            if !entry.suppressed.load(Ordering::Acquire)
+                && is_network_detached_key(key.as_str())
                 && let Some(h) = &entry.app_handle
             {
                 h.update_if(move |st, _| {
-                    if st.network_fallback == Some(net) {
-                        return false;
-                    }
-                    st.network_fallback = Some(net);
-                    true
+                    if st.network_fallback == Some(net) { false } else { st.network_fallback = Some(net); true }
                 });
             }
         }
@@ -840,16 +782,8 @@ impl DetachedIslandPool {
     /// Clears cached network throughput telemetry across detached Network / Performance cards.
     pub(crate) fn clear_network(&self) {
         for (key, entry) in &self.entries {
-            if is_network_detached_key(key.as_str())
-                && let Some(h) = &entry.app_handle
-            {
-                h.update_if(|st, _| {
-                    if st.network_fallback.is_none() {
-                        return false;
-                    }
-                    st.network_fallback = None;
-                    true
-                });
+            if is_network_detached_key(key.as_str()) && let Some(h) = &entry.app_handle {
+                h.update_if(|st, _| st.network_fallback.take().is_some());
             }
         }
     }

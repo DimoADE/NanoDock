@@ -10,37 +10,6 @@
 //! - Headless GPU visual snapshot probes for mixed-DPI singleton Dock, active vs `0.55`-dimmed
 //!   MenuBar foreground polarity, Window Fan flyout, and Apps Launcher grid.
 
-#[allow(dead_code)]
-#[path = "../../src/apps_launcher.rs"]
-mod apps_launcher;
-#[allow(dead_code)]
-#[path = "../../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../../src/watchdog.rs"]
-mod watchdog;
-
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::fs;
 pub(crate) use std::path::PathBuf;
@@ -70,18 +39,18 @@ pub(crate) use shell_win32::{
     build_apps_launcher_icon, encode_rgba_png_wic,
 };
 
-pub(crate) use apps_launcher::{
+pub(crate) use shell_app::apps_launcher::{
     compute_apps_launcher_card_rect_px, filter_apps_for_launcher,
     resolve_pinned_launcher_item_ids,
 };
-pub(crate) use layout::compute_shell_layout;
-pub(crate) use multi_monitor::{
+pub(crate) use shell_app::layout::compute_shell_layout;
+pub(crate) use shell_app::multi_monitor::{
     MULTI_MONITOR_RECONCILE_DEBOUNCE_MS, MultiMonitorReconcileScheduler, MultiMonitorSurfaceCounts,
     compute_monitor_shell_layout, filter_fullscreen_monitors, format_secondary_menubar_window_key,
     plan_secondary_menubar_reconciliation,
 };
-pub(crate) use popovers::{build_window_fan_content, compute_dock_popover_rects_px};
-pub(crate) use state::{
+pub(crate) use shell_app::popovers::{build_window_fan_content, compute_dock_popover_rects_px};
+pub(crate) use shell_app::state::{
     ShellRuntime, UiIconStore, WINDOW_FAN_SEAM_GRACE_MS, WindowFanAction, WindowFanHoveredSlot,
     WindowFanTickInput, sync_apps_launcher_pin,
 };

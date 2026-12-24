@@ -79,7 +79,7 @@ impl StudioState {
                 self.lab_click_pulse_rem_s = 0.0;
                 self.lab_dragging = false;
                 self.lab_free_lens_last_drag = None;
-                shell_ui::optical_lab::release_lab_gpu_resources();
+                shell_gpu_preview::optical_lab::release_lab_gpu_resources();
                 crate::pages::motion_lab::clear_plot_caches();
             } else if prev == StudioPageId::Overview {
                 crate::bench::clear_bench_caches();
@@ -93,7 +93,7 @@ impl StudioState {
             self.route_cut_frames = 2;
             let _ = macos_kit::optical::invalidate_backdrop_caches();
             self.backdrop_invalidation_epoch =
-                shell_ui::optical_lab::invalidate_optical_backdrop_caches(self.theme.dark);
+                shell_gpu_preview::optical_lab::invalidate_optical_backdrop_caches(self.theme.dark);
         }
     }
 

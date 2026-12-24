@@ -372,24 +372,26 @@ fn zoned_time(zone:u32) -> windows::Win32::Foundation::SYSTEMTIME {
     unsafe { GetLocalTime() }
 }
 
-impl crate::dock_store::Preferences {
-    pub fn clock_text(&self,locale:SystemLocale) -> String {
-        let st=zoned_time(self.zone);
-        let (year,month,day,hour,minute)=(st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute);
-        let local=format_macos_datetime_parts_for_locale(month,day,st.wDayOfWeek,hour,minute,locale);
-        let date=match self.date_style {
-            1=>format!("{year:04}/{month:02}/{day:02}"),
-            2=>format!("{year:04}-{month:02}-{day:02}"),
-            3=>format!("{month:02}/{day:02}"),
-            _ if !self.twelve_hour=>return local,
-            _=>local.rsplit_once(' ').map_or("",|(date,_)|date).to_owned(),
-        };
-        if self.twelve_hour {
-            let period=if hour<12 {"AM"}else{"PM"};
-            format!("{date} {period} {}:{minute:02}",(hour+11)%12+1)
-        }else{
-            format!("{date} {hour:02}:{minute:02}")
-        }
+/// Formats the live MenuBar clock string according to persisted clock [`Preferences`].
+pub fn format_preferences_clock_text(
+    prefs: &crate::dock_store::Preferences,
+    locale: SystemLocale,
+) -> String {
+    let st = zoned_time(prefs.zone);
+    let (year, month, day, hour, minute) = (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    let local = format_macos_datetime_parts_for_locale(month, day, st.wDayOfWeek, hour, minute, locale);
+    let date = match prefs.date_style {
+        1 => format!("{year:04}/{month:02}/{day:02}"),
+        2 => format!("{year:04}-{month:02}-{day:02}"),
+        3 => format!("{month:02}/{day:02}"),
+        _ if !prefs.twelve_hour => return local,
+        _ => local.rsplit_once(' ').map_or("", |(date, _)| date).to_owned(),
+    };
+    if prefs.twelve_hour {
+        let period = if hour < 12 { "AM" } else { "PM" };
+        format!("{date} {period} {}:{minute:02}", (hour + 11) % 12 + 1)
+    } else {
+        format!("{date} {hour:02}:{minute:02}")
     }
 }
 

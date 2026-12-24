@@ -450,6 +450,102 @@ impl AppsLauncherController {
     }
 }
 
+fn wire_item_menu_callbacks(
+    callbacks: &mut AppsLauncherCallbacks,
+    runtime: &Arc<ShellRuntime>,
+    controller: &Arc<Mutex<AppsLauncherController>>,
+) {
+    let rt_folder = Arc::clone(runtime);
+    let ctrl_folder = Arc::clone(controller);
+    callbacks.on_open_in_folder = Some(Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_folder.lock() {
+            ctrl.open_app_in_folder(app_id, &rt_folder);
+        }
+    }));
+
+    let rt_rename = Arc::clone(runtime);
+    let ctrl_rename = Arc::clone(controller);
+    callbacks.on_rename_app = Some(Arc::new(move |app_id: &str, new_name: &str| {
+        if let Ok(mut ctrl) = ctrl_rename.lock() {
+            ctrl.rename_app(app_id, new_name, &rt_rename);
+        }
+    }));
+
+    let rt_remove = Arc::clone(runtime);
+    let ctrl_remove = Arc::clone(controller);
+    callbacks.on_remove_app = Some(Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_remove.lock() {
+            ctrl.remove_app_from_launcher(app_id, &rt_remove);
+        }
+    }));
+
+    let rt_props = Arc::clone(runtime);
+    let ctrl_props = Arc::clone(controller);
+    callbacks.on_show_properties = Some(Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_props.lock() {
+            ctrl.show_app_properties(app_id, &rt_props);
+        }
+    }));
+
+    let rt_uninstall = Arc::clone(runtime);
+    let ctrl_uninstall = Arc::clone(controller);
+    callbacks.on_uninstall_app = Some(Arc::new(move |app_id: &str| {
+        if let Ok(mut ctrl) = ctrl_uninstall.lock() {
+            ctrl.uninstall_app(app_id, &rt_uninstall);
+        }
+    }));
+}
+
+fn wire_toolbar_and_start_callbacks(
+    callbacks: &mut AppsLauncherCallbacks,
+    runtime: &Arc<ShellRuntime>,
+    controller: &Arc<Mutex<AppsLauncherController>>,
+    popovers: &Arc<Mutex<PopoverController>>,
+) {
+    let rt_toolbar = Arc::clone(runtime);
+    let ctrl_toolbar = Arc::clone(controller);
+    callbacks.on_toolbar_action = Some(Arc::new(move |action: LauncherToolbarAction| {
+        if let Ok(mut ctrl) = ctrl_toolbar.lock() {
+            ctrl.handle_toolbar_action(action, &rt_toolbar);
+        }
+    }));
+
+    let rt_drop = Arc::clone(runtime);
+    callbacks.on_drop_add_apps = Some(Arc::new(move |paths: Vec<PathBuf>| {
+        if !paths.is_empty() {
+            let _ = rt_drop.add_custom_apps_to_launchpad(&paths);
+        }
+    }));
+
+    let rt_start = Arc::clone(runtime);
+    let ctrl_start = Arc::clone(controller);
+    let pop_start = Arc::clone(popovers);
+    callbacks.on_start_menu_action = Some(Arc::new(move |action: StartMenuAction| {
+        if let Ok(mut ctrl) = ctrl_start.lock() {
+            ctrl.handle_start_menu_action(action, &rt_start, &pop_start);
+        }
+    }));
+
+    let ctrl_progress = Arc::clone(controller);
+    callbacks.on_open_progress = Some(Arc::new(move |progress: f32| {
+        if let Ok(mut ctrl) = ctrl_progress.lock() {
+            ctrl.sync_backdrop_opacity(progress);
+        }
+    }));
+
+    let rt_close_done = Arc::clone(runtime);
+    let ctrl_close_done = Arc::clone(controller);
+    callbacks.on_close_animation_complete = Some(Arc::new(move || {
+        let rt_ui = Arc::clone(&rt_close_done);
+        let ctrl_ui = Arc::clone(&ctrl_close_done);
+        rt_close_done.update_apps_launcher(move |state| {
+            if let Ok(mut ctrl) = ctrl_ui.lock() {
+                ctrl.finish_close_animation(state, &rt_ui);
+            }
+        });
+    }));
+}
+
 /// Builds [`AppsLauncherCallbacks`] routing search/category filtering, launch + recent tracking,
 /// live Pin/Unpin, Start Menu footer/power actions, and Escape dismissal into
 /// `AppsLauncherController` and `ShellRuntime`.
@@ -532,90 +628,7 @@ pub fn build_apps_launcher_callbacks(
         visible_start.store(first_idx, Ordering::Relaxed);
     });
 
-    let rt_folder = Arc::clone(&runtime);
-    let ctrl_folder = Arc::clone(&controller);
-    let on_open_in_folder = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_folder.lock() {
-            ctrl.open_app_in_folder(app_id, &rt_folder);
-        }
-    });
-
-    let rt_rename = Arc::clone(&runtime);
-    let ctrl_rename = Arc::clone(&controller);
-    let on_rename_app = Arc::new(move |app_id: &str, new_name: &str| {
-        if let Ok(mut ctrl) = ctrl_rename.lock() {
-            ctrl.rename_app(app_id, new_name, &rt_rename);
-        }
-    });
-
-    let rt_remove = Arc::clone(&runtime);
-    let ctrl_remove = Arc::clone(&controller);
-    let on_remove_app = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_remove.lock() {
-            ctrl.remove_app_from_launcher(app_id, &rt_remove);
-        }
-    });
-
-    let rt_props = Arc::clone(&runtime);
-    let ctrl_props = Arc::clone(&controller);
-    let on_show_properties = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_props.lock() {
-            ctrl.show_app_properties(app_id, &rt_props);
-        }
-    });
-
-    let rt_uninstall = Arc::clone(&runtime);
-    let ctrl_uninstall = Arc::clone(&controller);
-    let on_uninstall_app = Arc::new(move |app_id: &str| {
-        if let Ok(mut ctrl) = ctrl_uninstall.lock() {
-            ctrl.uninstall_app(app_id, &rt_uninstall);
-        }
-    });
-
-    let rt_toolbar = Arc::clone(&runtime);
-    let ctrl_toolbar = Arc::clone(&controller);
-    let on_toolbar_action = Arc::new(move |action: LauncherToolbarAction| {
-        if let Ok(mut ctrl) = ctrl_toolbar.lock() {
-            ctrl.handle_toolbar_action(action, &rt_toolbar);
-        }
-    });
-
-    let rt_drop = Arc::clone(&runtime);
-    let on_drop_add_apps = Arc::new(move |paths: Vec<PathBuf>| {
-        if !paths.is_empty() {
-            let _ = rt_drop.add_custom_apps_to_launchpad(&paths);
-        }
-    });
-
-    let rt_start = Arc::clone(&runtime);
-    let ctrl_start = Arc::clone(&controller);
-    let pop_start = Arc::clone(&popovers);
-    let on_start_menu_action = Arc::new(move |action: StartMenuAction| {
-        if let Ok(mut ctrl) = ctrl_start.lock() {
-            ctrl.handle_start_menu_action(action, &rt_start, &pop_start);
-        }
-    });
-
-    let ctrl_progress = Arc::clone(&controller);
-    let on_open_progress = Arc::new(move |progress: f32| {
-        if let Ok(mut ctrl) = ctrl_progress.lock() {
-            ctrl.sync_backdrop_opacity(progress);
-        }
-    });
-
-    let rt_close_done = Arc::clone(&runtime);
-    let ctrl_close_done = Arc::clone(&controller);
-    let on_close_animation_complete = Arc::new(move || {
-        let rt_ui = Arc::clone(&rt_close_done);
-        let ctrl_ui = Arc::clone(&ctrl_close_done);
-        rt_close_done.update_apps_launcher(move |state| {
-            if let Ok(mut ctrl) = ctrl_ui.lock() {
-                ctrl.finish_close_animation(state, &rt_ui);
-            }
-        });
-    });
-
-    AppsLauncherCallbacks {
+    let mut callbacks = AppsLauncherCallbacks {
         on_query_or_category_change: None,
         on_query_or_category_change_sync: Some(on_query_or_category_change_sync),
         on_start_search_sync: Some(on_start_search_sync),
@@ -623,17 +636,20 @@ pub fn build_apps_launcher_callbacks(
         on_view_mode_change: Some(on_view_mode_change),
         on_launch_app: Some(on_launch_app),
         on_toggle_pin_app: Some(on_toggle_pin_app),
-        on_open_in_folder: Some(on_open_in_folder),
-        on_rename_app: Some(on_rename_app),
-        on_remove_app: Some(on_remove_app),
-        on_show_properties: Some(on_show_properties),
-        on_uninstall_app: Some(on_uninstall_app),
-        on_toolbar_action: Some(on_toolbar_action),
-        on_drop_add_apps: Some(on_drop_add_apps),
-        on_start_menu_action: Some(on_start_menu_action),
+        on_open_in_folder: None,
+        on_rename_app: None,
+        on_remove_app: None,
+        on_show_properties: None,
+        on_uninstall_app: None,
+        on_toolbar_action: None,
+        on_drop_add_apps: None,
+        on_start_menu_action: None,
         on_dismiss: Some(on_dismiss),
         on_visible_range_change: Some(on_visible_range_change),
-        on_open_progress: Some(on_open_progress),
-        on_close_animation_complete: Some(on_close_animation_complete),
-    }
+        on_open_progress: None,
+        on_close_animation_complete: None,
+    };
+    wire_item_menu_callbacks(&mut callbacks, &runtime, &controller);
+    wire_toolbar_and_start_callbacks(&mut callbacks, &runtime, &controller, &popovers);
+    callbacks
 }

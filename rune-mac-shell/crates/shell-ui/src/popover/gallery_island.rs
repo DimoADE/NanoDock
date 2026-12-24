@@ -8,7 +8,7 @@ use macos_kit::MacTheme;
 use rune::El;
 use shell_island_core::{
     AiAccountSummary, AiProviderKind, CalendarAccountSummary, CalendarProviderKind,
-    DEFAULT_PAGE_ORDER, MailAccountConfig, MailAccountSummary, MailProviderKind,
+    MailAccountConfig, MailAccountSummary, MailProviderKind,
 };
 
 use crate::{
@@ -35,226 +35,19 @@ pub struct PreviewDetachedCard {
     pub dragging: bool,
 }
 
-/// Complete declarative settings model synchronized 1:1 between Widget Gallery and `NanoIslandPreferences`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GalleryIslandSettings {
-    pub enabled: bool,
-    pub shape_style: u32,
-    pub style_mode: u32,
-    pub color_scheme: u32,
-    pub dock_mode: u32,
-    pub horizontal_align: u32,
-    pub scale_percent: u32,
-    pub monitor_policy: u32,
-    pub expand_trigger: u32,
-    pub hover_expand_delay_ms: u32,
-    pub wheel_switch_enabled: bool,
-    pub auto_hide: bool,
-    pub auto_hide_delay_secs: u32,
-    pub hide_in_fullscreen: bool,
-    pub hide_when_maximized: bool,
-    pub enable_liquid_bridge: bool,
-    pub show_media_lyrics: bool,
-    pub show_network_speed: bool,
-    pub show_system_hud: bool,
-    pub mounted_plugins: Vec<String>,
-    pub detached_count: usize,
-    // Display protection & resident bar
-    pub oled_pixel_shift: bool,
-    pub exclude_from_capture: bool,
-    pub show_resident_clock: bool,
-    pub show_resident_lunar: bool,
-    pub show_resident_weather: bool,
-    pub show_resident_music_wave: bool,
-    pub resident_lyric_takeover: bool,
-    pub show_resident_ai: bool,
-    pub show_resident_focus: bool,
-    pub show_resident_performance: bool,
-    pub show_resident_bluetooth: bool,
-    pub show_resident_live_activity: bool,
-    pub resident_overflow_rotate: bool,
-    pub show_im_side_wing: bool,
-    // 14 dedicated island switches (Media uses `show_media_lyrics`)
-    pub enable_calendar: bool,
-    pub enable_todos: bool,
-    pub enable_health: bool,
-    pub enable_shelf: bool,
-    pub enable_clipboard: bool,
-    pub enable_mail: bool,
-    pub enable_ai_quota: bool,
-    pub enable_ai_agents: bool,
-    pub enable_performance: bool,
-    pub enable_devices: bool,
-    pub enable_network: bool,
-    pub enable_messages: bool,
-    pub enable_privacy: bool,
-    // Derived legacy compatibility switches (kept synced with the 14 split toggles)
-    pub enable_shelf_clip: bool,
-    pub enable_daily: bool,
-    pub enable_ai: bool,
-    // Media & lyrics options
-    pub media_source_mode: u32,
-    pub media_lyric_font_size: u32,
-    pub media_lyric_offset_ms: i32,
-    pub media_online_lyrics: bool,
-    // Mail & quick OTP options
-    pub mail_otp_enabled: bool,
-    pub mail_otp_auto_hide_secs: u32,
-    pub mail_otp_only_notify: bool,
-    pub mail_sync_to_server: bool,
-    // Calendar & health options
-    pub daily_remind_before_mins: u32,
-    pub health_water_goal_ml: u32,
-    pub health_water_cup_ml: u32,
-    pub health_sedentary_mins: u32,
-    pub health_eye_care_mins: u32,
-    // IM per-client options
-    pub im_show_preview: bool,
-    pub im_enable_wechat: bool,
-    pub im_enable_qq: bool,
-    pub im_enable_wecom: bool,
-    pub im_enable_feishu: bool,
-    pub im_enable_dingtalk: bool,
-    // Wireless options
-    pub wireless_low_battery_threshold: u32,
-    // Legacy catalog cards field kept empty for compatibility
-    pub enabled_catalog_cards: Vec<String>,
-    /// Ordered 14 built-in NanoIsland page IDs matching `NanoIslandV2Config::page_order`.
-    pub page_order: Vec<String>,
-}
+/// Single source of truth for NanoIsland settings edited inside Widget Gallery: directly aliases
+/// [`nano_config::NanoIslandPreferences`] with zero duplicated mirror struct or field-copy bridge.
+pub type GalleryIslandSettings = nano_config::NanoIslandPreferences;
 
 /// Source-compatible alias matching gallery settings terminology.
 pub type GalleryIslandConfig = GalleryIslandSettings;
 
-impl Default for GalleryIslandSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            shape_style: 1,
-            style_mode: 1,
-            color_scheme: 2,
-            dock_mode: 0,
-            horizontal_align: 0,
-            scale_percent: 100,
-            monitor_policy: 0,
-            expand_trigger: 0,
-            hover_expand_delay_ms: 220,
-            wheel_switch_enabled: false,
-            auto_hide: false,
-            auto_hide_delay_secs: 5,
-            hide_in_fullscreen: true,
-            hide_when_maximized: false,
-            enable_liquid_bridge: true,
-            show_media_lyrics: true,
-            show_network_speed: true,
-            show_system_hud: true,
-            mounted_plugins: Vec::new(),
-            detached_count: 0,
-            oled_pixel_shift: false,
-            exclude_from_capture: false,
-            show_resident_clock: true,
-            show_resident_lunar: false,
-            show_resident_weather: true,
-            show_resident_music_wave: true,
-            resident_lyric_takeover: false,
-            show_resident_ai: true,
-            show_resident_focus: true,
-            show_resident_performance: true,
-            show_resident_bluetooth: true,
-            show_resident_live_activity: true,
-            resident_overflow_rotate: true,
-            show_im_side_wing: true,
-            enable_calendar: true,
-            enable_todos: true,
-            enable_health: true,
-            enable_shelf: true,
-            enable_clipboard: true,
-            enable_mail: true,
-            enable_ai_quota: true,
-            enable_ai_agents: true,
-            enable_performance: true,
-            enable_devices: true,
-            enable_network: true,
-            enable_messages: true,
-            enable_privacy: true,
-            enable_shelf_clip: true,
-            enable_daily: true,
-            enable_ai: true,
-            media_source_mode: 0,
-            media_lyric_font_size: 12,
-            media_lyric_offset_ms: 0,
-            media_online_lyrics: true,
-            mail_otp_enabled: true,
-            mail_otp_auto_hide_secs: 60,
-            mail_otp_only_notify: false,
-            mail_sync_to_server: false,
-            daily_remind_before_mins: 15,
-            health_water_goal_ml: 2000,
-            health_water_cup_ml: 250,
-            health_sedentary_mins: 45,
-            health_eye_care_mins: 20,
-            im_show_preview: false,
-            im_enable_wechat: true,
-            im_enable_qq: true,
-            im_enable_wecom: true,
-            im_enable_feishu: true,
-            im_enable_dingtalk: true,
-            wireless_low_battery_threshold: 20,
-            enabled_catalog_cards: Vec::new(),
-            page_order: DEFAULT_PAGE_ORDER
-                .iter()
-                .map(|id| (*id).to_owned())
-                .collect(),
-        }
-    }
-}
-
-impl GalleryIslandSettings {
-    /// Synchronizes legacy derived switches (`enable_shelf_clip`, `enable_daily`, `enable_ai`)
-    /// from the 14 independent island switches.
-    pub fn sync_derived_switches(&mut self) {
-        self.enable_shelf_clip = self.enable_shelf || self.enable_clipboard;
-        self.enable_daily = self.enable_calendar || self.enable_todos || self.enable_health;
-        self.enable_ai = self.enable_ai_quota || self.enable_ai_agents;
-    }
-
-    /// Projects all 14 island switches, resident slots, and ordering into [`NanoIslandV2Config`].
-    pub(super) fn to_v2_config(&self) -> NanoIslandV2Config {
-        NanoIslandV2Config {
-            enable_calendar: self.enable_calendar,
-            enable_todos: self.enable_todos,
-            enable_health: self.enable_health,
-            enable_shelf: self.enable_shelf,
-            enable_clipboard: self.enable_clipboard,
-            enable_mail: self.enable_mail,
-            enable_ai_quota: self.enable_ai_quota,
-            enable_ai_agents: self.enable_ai_agents,
-            enable_performance: self.enable_performance,
-            enable_devices: self.enable_devices,
-            enable_network: self.enable_network,
-            enable_messages: self.enable_messages,
-            enable_privacy: self.enable_privacy,
-            enable_shelf_clip: self.enable_shelf || self.enable_clipboard,
-            enable_daily: self.enable_calendar || self.enable_todos || self.enable_health,
-            enable_ai: self.enable_ai_quota || self.enable_ai_agents,
-            oled_pixel_shift: self.oled_pixel_shift,
-            exclude_from_capture: self.exclude_from_capture,
-            show_resident_clock: self.show_resident_clock,
-            show_resident_lunar: self.show_resident_lunar,
-            show_resident_weather: self.show_resident_weather,
-            show_resident_music_wave: self.show_resident_music_wave,
-            resident_lyric_takeover: self.resident_lyric_takeover,
-            show_resident_ai: self.show_resident_ai,
-            show_resident_focus: self.show_resident_focus,
-            show_resident_performance: self.show_resident_performance,
-            show_resident_bluetooth: self.show_resident_bluetooth,
-            show_resident_live_activity: self.show_resident_live_activity,
-            resident_overflow_rotate: self.resident_overflow_rotate,
-            show_im_side_wing: self.show_im_side_wing,
-            page_order: normalized_builtin_page_order(self),
-            ..NanoIslandV2Config::default()
-        }
-    }
+/// Projects all 14 island switches, resident slots, and normalized ordering from
+/// [`GalleryIslandSettings`] into [`NanoIslandV2Config`].
+pub(super) fn gallery_settings_to_v2_config(settings: &GalleryIslandSettings) -> NanoIslandV2Config {
+    let mut v2 = NanoIslandV2Config::from_preferences(settings);
+    v2.page_order = normalized_builtin_page_order(settings);
+    v2
 }
 
 /// User actions emitted from the NanoIsland workbench pane to `shell-app`.

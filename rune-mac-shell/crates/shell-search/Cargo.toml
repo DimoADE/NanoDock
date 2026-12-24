@@ -12,6 +12,7 @@ engine = ["dep:flate2", "dep:notify", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 flate2 = { workspace = true, optional = true }
+nano-core = { workspace = true }
 notify = { workspace = true, optional = true }
 parking_lot = "0.12"
 rustc-hash = "2"
@@ -33,7 +34,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = { workspace = true }
 
 [lints]
 workspace = true

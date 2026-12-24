@@ -74,6 +74,8 @@ jobs:
 
       - name: Run core pure-Rust & headless unit tests
         run: |
+          cargo test -p nano-core
+          cargo test -p nano-config
           cargo test -p tray-tap-dll
           cargo test -p shell-widget-ir
           cargo test -p shell-widgets
@@ -94,9 +96,9 @@ jobs:
           cargo test -p shell-win32 --lib dock_store
           cargo test -p shell-win32 --lib replace_listener_tests
           cargo test -p shell-ui --lib
-          cargo test -p shell-app --bin shell-app updater::
-          cargo test -p shell-app --bin shell-app archive_window::tests::
-          cargo test -p shell-app --bin shell-app state::tests::runtime::
+          cargo test -p shell-app --lib updater::
+          cargo test -p shell-app --lib archive_window::tests::
+          cargo test -p shell-app --lib state::tests::runtime::
 
       - name: Run macos-optical CPU/layout tests
         run: |

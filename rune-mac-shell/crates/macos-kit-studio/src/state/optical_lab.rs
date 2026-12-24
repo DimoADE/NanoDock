@@ -1,7 +1,8 @@
 use macos_kit::OpticalComponentKind;
+use shell_gpu_preview::optical_lab::LabRenderRequest;
 use shell_ui::MotionConfig;
 use shell_ui::optical_lab::{
-    ComponentTuningSpec, DualSpringOscilloscope, LabParamId, LabRenderRequest, LabSpecimenKind,
+    ComponentTuningSpec, DualSpringOscilloscope, LabParamId, LabSpecimenKind,
 };
 
 use super::model::StudioState;

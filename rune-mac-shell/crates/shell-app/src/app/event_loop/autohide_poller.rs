@@ -336,6 +336,105 @@ fn tick_hot_corners(
     });
 }
 
+fn tick_multi_monitor_dock_and_migration(
+    svc: &PollerServices,
+    state: &mut PollerLoopState,
+    frame: &CursorMotionFrame,
+    now_ms: u64,
+    topology: &shell_win32::MonitorTopology,
+) {
+    let cursor_hmon = frame
+        .cursor_opt
+        .and_then(|(x, y)| topology.monitor_at_point(x, y))
+        .map(|d| d.hmonitor);
+    if cursor_hmon != state.last_cursor_monitor {
+        let had_prev = state.last_cursor_monitor.is_some();
+        state.last_cursor_monitor = cursor_hmon;
+        if had_prev && cursor_hmon.is_some() {
+            let island = svc.runtime.island_preferences();
+            if island.enabled && island.monitor_policy == 1 {
+                svc.runtime.notify_island_cursor_monitor_changed();
+            }
+        }
+    }
+    if svc.runtime.dock_all_displays.load(Ordering::Acquire)
+        && let Ok(mut docks) = svc.secondary_docks.try_lock()
+    {
+        docks.tick(
+            &svc.runtime,
+            now_ms,
+            frame.cursor_opt,
+            state.ecology.game_monitor,
+            frame.mouse_button_down || frame.window_movesize_active,
+            frame.motion_cfg.tunables.dock_maximized_policy,
+        );
+    }
+    tick_dock_migration_and_wake(DockMigrationTickCtx {
+        now_ms,
+        cursor_opt: frame.cursor_opt,
+        raw_mouse_dy_px: frame.raw_mouse_dy_px,
+        raw_mouse_is_absolute: frame.raw_mouse_is_absolute,
+        mouse_button_down: frame.mouse_button_down,
+        window_movesize_active: frame.window_movesize_active,
+        user_auto_hide: frame.user_auto_hide,
+        reduce_motion: frame.reduce_motion,
+        motion_cfg: &frame.motion_cfg,
+        topology,
+        runtime: &svc.runtime,
+        dock_compositor: &svc.dock_compositor,
+        popovers: &svc.popovers,
+        apps_launcher: &svc.apps_launcher,
+        migration_ctrl: &mut state.migration_ctrl,
+        ecology: &mut state.ecology,
+        dock_state: &mut state.dock_state,
+    });
+}
+
+fn tick_dock_surface_pass(
+    svc: &PollerServices,
+    state: &mut PollerLoopState,
+    frame: &CursorMotionFrame,
+    now_ms: u64,
+    topology: &shell_win32::MonitorTopology,
+) -> super::dock_autohide::DockAutohideTickResult {
+    let is_migrating = state.migration_ctrl.is_migrating();
+    let dock_res = tick_dock_fullscreen_and_autohide(
+        &mut state.dock_state,
+        &DockAutohideTickCtx {
+            now_ms,
+            app_count: frame.app_count,
+            cursor_opt: frame.cursor_opt,
+            raw_mouse_dy_px: frame.raw_mouse_dy_px,
+            raw_mouse_is_absolute: frame.raw_mouse_is_absolute,
+            mouse_button_down: frame.mouse_button_down,
+            window_movesize_active: frame.window_movesize_active,
+            dock_horiz_speed_dip_per_sec: frame.dock_horiz_speed_dip_per_sec,
+            dock_vert_speed_dip_per_sec: frame.dock_vert_speed_dip_per_sec,
+            user_auto_hide: frame.user_auto_hide,
+            protected_game: state.ecology.game_monitor == Some(svc.runtime.active_dock_monitor()),
+            cached_dock_fs: state.ecology.cached_dock_fs,
+            cached_should_dodge: state.ecology.cached_should_dodge,
+            is_migrating,
+            motion_cfg: &frame.motion_cfg,
+            topology,
+            runtime: &svc.runtime,
+            dock_compositor: &svc.dock_compositor,
+            popovers: &svc.popovers,
+            apps_launcher: &svc.apps_launcher,
+        },
+    );
+    sync_desktop_widgets_click_through(
+        &mut state.hitting_widget_monitors,
+        &svc.runtime,
+        frame.cursor_opt,
+        frame.mouse_button_down,
+        false,
+        &state.ecology.cached_fs_monitors,
+        state.ecology.game_monitor,
+    );
+    dock_res
+}
+
 fn tick_dock_and_overlay_surfaces(
     svc: &PollerServices,
     state: &mut PollerLoopState,
@@ -371,84 +470,13 @@ fn tick_dock_and_overlay_surfaces(
     );
 
     let topology = svc.runtime.current_monitor_topology();
-    let cursor_hmon = frame
-        .cursor_opt
-        .and_then(|(x, y)| topology.monitor_at_point(x, y))
-        .map(|d| d.hmonitor);
-    if cursor_hmon != state.last_cursor_monitor {
-        let had_prev = state.last_cursor_monitor.is_some();
-        state.last_cursor_monitor = cursor_hmon;
-        if had_prev && cursor_hmon.is_some() {
-            let island = svc.runtime.island_preferences();
-            if island.enabled && island.monitor_policy == 1 {
-                svc.runtime.notify_island_cursor_monitor_changed();
-            }
-        }
-    }
-    if svc.runtime.dock_all_displays.load(Ordering::Acquire)
-        && let Ok(mut docks) = svc.secondary_docks.try_lock()
-    {
-        docks.tick(&svc.runtime, now_ms, frame.cursor_opt, state.ecology.game_monitor,
-            frame.mouse_button_down || frame.window_movesize_active, frame.motion_cfg.tunables.dock_maximized_policy);
-    }
-    tick_dock_migration_and_wake(DockMigrationTickCtx {
-        now_ms,
-        cursor_opt: frame.cursor_opt,
-        raw_mouse_dy_px: frame.raw_mouse_dy_px,
-        raw_mouse_is_absolute: frame.raw_mouse_is_absolute,
-        mouse_button_down: frame.mouse_button_down,
-        window_movesize_active: frame.window_movesize_active,
-        user_auto_hide: frame.user_auto_hide,
-        reduce_motion: frame.reduce_motion,
-        motion_cfg: &frame.motion_cfg,
-        topology: &topology,
-        runtime: &svc.runtime,
-        dock_compositor: &svc.dock_compositor,
-        popovers: &svc.popovers,
-        apps_launcher: &svc.apps_launcher,
-        migration_ctrl: &mut state.migration_ctrl,
-        ecology: &mut state.ecology,
-        dock_state: &mut state.dock_state,
-    });
+    tick_multi_monitor_dock_and_migration(svc, state, frame, now_ms, &topology);
 
     let is_migrating = state.migration_ctrl.is_migrating();
     let mb_fs_active = mb_fs_armed
         || state.mb_fs.machine.has_delayed_show()
         || state.mb_fs.machine.is_transitioning();
-    let dock_res = tick_dock_fullscreen_and_autohide(
-        &mut state.dock_state,
-        &DockAutohideTickCtx {
-            now_ms,
-            app_count: frame.app_count,
-            cursor_opt: frame.cursor_opt,
-            raw_mouse_dy_px: frame.raw_mouse_dy_px,
-            raw_mouse_is_absolute: frame.raw_mouse_is_absolute,
-            mouse_button_down: frame.mouse_button_down,
-            window_movesize_active: frame.window_movesize_active,
-            dock_horiz_speed_dip_per_sec: frame.dock_horiz_speed_dip_per_sec,
-            dock_vert_speed_dip_per_sec: frame.dock_vert_speed_dip_per_sec,
-            user_auto_hide: frame.user_auto_hide,
-            protected_game: state.ecology.game_monitor == Some(svc.runtime.active_dock_monitor()),
-            cached_dock_fs: state.ecology.cached_dock_fs,
-            cached_should_dodge: state.ecology.cached_should_dodge,
-            is_migrating,
-            motion_cfg: &frame.motion_cfg,
-            topology: &topology,
-            runtime: &svc.runtime,
-            dock_compositor: &svc.dock_compositor,
-            popovers: &svc.popovers,
-            apps_launcher: &svc.apps_launcher,
-        },
-    );
-    sync_desktop_widgets_click_through(
-        &mut state.hitting_widget_monitors,
-        &svc.runtime,
-        frame.cursor_opt,
-        frame.mouse_button_down,
-        false,
-        &state.ecology.cached_fs_monitors,
-        state.ecology.game_monitor,
-    );
+    let dock_res = tick_dock_surface_pass(svc, state, frame, now_ms, &topology);
 
     let sec_active = tick_secondary_menubars_fullscreen(SecondaryMenubarsFsCtx {
         now_ms,

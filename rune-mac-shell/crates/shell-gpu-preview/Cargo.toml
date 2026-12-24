@@ -1,0 +1,26 @@
+[package]
+name = "shell-gpu-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offscreen wgpu preview renderers (Optical Lab 2-Pass pipeline & Stage Manager 3D preview) decoupled from pure shell-ui."
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+macos-kit = { workspace = true }
+macos-optical = { workspace = true }
+pollster = "1"
+rune = { workspace = true }
+shell-ui = { workspace = true }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
+
+[dev-dependencies]
+image = { workspace = true }
+png = { workspace = true }
+
+[lints]
+workspace = true

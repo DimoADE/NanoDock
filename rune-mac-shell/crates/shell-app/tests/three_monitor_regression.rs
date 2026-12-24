@@ -11,25 +11,6 @@
 //! 4. Primary monitor sacred anchoring, `N = 3` MenuBar cardinality + `all_menubar_hwnds_with_monitors`,
 //!    and fast seam pass-through suppression vs deliberate 220 ms slow-dwell recall.
 
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -57,16 +38,16 @@ use shell_win32::{
     take_external_foreground_zorder_dirty, take_foreground_location_dirty,
 };
 
-use crate::layout::{
+use shell_app::layout::{
     MAX_GPU_SURFACE_DIM_PX, compute_shell_layout, menubar_interactive_client_rect_px,
     validate_surface_size_px,
 };
-use crate::multi_monitor::{
+use shell_app::multi_monitor::{
     ForegroundLocationTracker, ForegroundLocationUpdate, MultiMonitorSurfaceCounts,
     compute_monitor_shell_layout, plan_secondary_menubar_reconciliation,
     resolve_menubar_backdrop_mode,
 };
-use crate::state::{ShellRuntime, UiIconStore};
+use shell_app::state::{ShellRuntime, UiIconStore};
 
 const HMON_RIGHT_PRIMARY: isize = 0x1001;
 const HMON_LEFT_SECONDARY: isize = 0x2002;

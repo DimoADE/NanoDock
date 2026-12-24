@@ -11,37 +11,6 @@
 //! 3. **Generation tokens** — the deferred `SC_MINIMIZE` finalize armed by the first click
 //!    (`gen = 1`) is completely ignored once the second click (`gen = 2`) reversed the session.
 
-#[allow(dead_code)]
-#[path = "../src/apps_launcher.rs"]
-mod apps_launcher;
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW,
 };
 
-use genie_actor::store_gated_pre_capture;
+use shell_app::genie_actor::store_gated_pre_capture;
 
 const MIN_MS: Duration = Duration::from_millis(495);
 const UNMIN_MS: Duration = Duration::from_millis(497);

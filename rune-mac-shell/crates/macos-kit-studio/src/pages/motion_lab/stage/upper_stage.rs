@@ -5,9 +5,9 @@ use macos_kit::tokens::colors::srgb_rgba;
 use macos_kit::tokens::typography::{MacTextRole, MacTextStyleExt, MacTypography};
 use macos_kit::MacLanguage;
 use rune::{Color, El, col, el, icon, row, text};
+use shell_gpu_preview::optical_lab::{LabRenderOutput, render_pure_backdrop_pixels};
 use shell_ui::optical_lab::{
-    LabRenderOutput, LabSpecimenKind, PopoverArrowAlign, PopoverArrowSide, ShaderDebugView,
-    render_pure_backdrop_pixels,
+    LabSpecimenKind, PopoverArrowAlign, PopoverArrowSide, ShaderDebugView,
 };
 
 use crate::state::StudioState;

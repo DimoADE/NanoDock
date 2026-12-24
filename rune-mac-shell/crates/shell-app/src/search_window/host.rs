@@ -459,62 +459,7 @@ fn bind_row_action_callbacks(
     cached_rows: &CachedRows,
     coord: &Arc<QueryCoordinator>,
 ) {
-    cbs.on_select_row = Some({
-        let h = handle.clone();
-        let rows = Arc::clone(cached_rows);
-        Arc::new(move |idx| {
-            let entry = rows
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(idx)
-                .cloned();
-            if let Some((node_id, path, is_dir)) = entry {
-                let h_ui = h.clone();
-                crate::os_services::thread_pool::submit_mta(move || {
-                    let preview = load_quicklook_text(&path, is_dir);
-                    h_ui.update(move |st, _| {
-                        if st.selected_row().is_some_and(|r| r.node_id == node_id) {
-                            st.quicklook_preview_text = preview;
-                        }
-                    });
-                });
-            }
-        })
-    });
-
-    cbs.on_quicklook_toggle = Some({
-        let h = handle.clone();
-        let rows = Arc::clone(cached_rows);
-        Arc::new(move |open| {
-            if !open {
-                return;
-            }
-            let h_read = h.clone();
-            let rows_ql = Arc::clone(&rows);
-            h.update(move |st, _| {
-                st.quicklook_preview_text = None;
-                let Some(idx) = st.selected_index else {
-                    return;
-                };
-                let entry = rows_ql
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(idx)
-                    .cloned();
-                if let Some((node_id, path, is_dir)) = entry {
-                    let h_ui = h_read.clone();
-                    crate::os_services::thread_pool::submit_mta(move || {
-                        let preview = load_quicklook_text(&path, is_dir);
-                        h_ui.update(move |st, _| {
-                            if st.selected_row().is_some_and(|r| r.node_id == node_id) {
-                                st.quicklook_preview_text = preview;
-                            }
-                        });
-                    });
-                }
-            });
-        })
-    });
+    bind_quicklook_callbacks(cbs, handle, cached_rows);
 
     cbs.on_open_row = Some({
         let rt = Arc::clone(runtime);
@@ -610,6 +555,67 @@ fn bind_row_action_callbacks(
         })
     });
 
+    bind_context_action_callback(cbs, runtime, engine, handle, query_params, cached_rows, coord);
+}
+
+fn spawn_quicklook_preview(handle: &AppHandle<NanoSearchState>, rows: &CachedRows, idx: usize) {
+    let entry = rows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(idx)
+        .cloned();
+    if let Some((node_id, path, is_dir)) = entry {
+        let h_ui = handle.clone();
+        crate::os_services::thread_pool::submit_mta(move || {
+            let preview = load_quicklook_text(&path, is_dir);
+            h_ui.update(move |st, _| {
+                if st.selected_row().is_some_and(|r| r.node_id == node_id) {
+                    st.quicklook_preview_text = preview;
+                }
+            });
+        });
+    }
+}
+
+fn bind_quicklook_callbacks(
+    cbs: &mut NanoSearchCallbacks,
+    handle: &AppHandle<NanoSearchState>,
+    cached_rows: &CachedRows,
+) {
+    cbs.on_select_row = Some({
+        let h = handle.clone();
+        let rows = Arc::clone(cached_rows);
+        Arc::new(move |idx| spawn_quicklook_preview(&h, &rows, idx))
+    });
+
+    cbs.on_quicklook_toggle = Some({
+        let h = handle.clone();
+        let rows = Arc::clone(cached_rows);
+        Arc::new(move |open| {
+            if !open {
+                return;
+            }
+            let h_read = h.clone();
+            let rows_ql = Arc::clone(&rows);
+            h.update(move |st, _| {
+                st.quicklook_preview_text = None;
+                if let Some(idx) = st.selected_index {
+                    spawn_quicklook_preview(&h_read, &rows_ql, idx);
+                }
+            });
+        })
+    });
+}
+
+fn bind_context_action_callback(
+    cbs: &mut NanoSearchCallbacks,
+    runtime: &Arc<ShellRuntime>,
+    engine: &SharedEngine,
+    handle: &AppHandle<NanoSearchState>,
+    query_params: &Arc<Mutex<LiveQueryParams>>,
+    cached_rows: &CachedRows,
+    coord: &Arc<QueryCoordinator>,
+) {
     cbs.on_context_action = Some({
         let rt = Arc::clone(runtime);
         let eng = Arc::clone(engine);

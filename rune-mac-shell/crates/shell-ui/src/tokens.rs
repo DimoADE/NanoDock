@@ -4,31 +4,12 @@
 //! are centralized here so UI rendering code stays free of magic numbers.
 
 // ---------------------------------------------------------------------------
-// Global Curvature & Corner Concentricity Law
+// Global Curvature & Corner Concentricity Law (SSOT: `macos_kit::tokens::glass`)
 // ---------------------------------------------------------------------------
 
-/// Global continuous superellipse exponent (`n = 4.0`) for all macOS squircle containers.
-pub const SQUIRCLE_EXPONENT: f32 = 4.0;
-
-/// Maximum permitted error (`|R_outer - (R_inner + Padding)|`) in DIPs under the Corner
-/// Concentricity Law.
-pub const CONCENTRICITY_MAX_ERROR_DIP: f32 = 1.0;
-
-/// Auditable nested corner-radius relationship verified by automated architecture lints.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ConcentricCornerSpec {
-    pub name: &'static str,
-    pub r_outer: f32,
-    pub r_inner: f32,
-    pub padding: f32,
-}
-
-impl ConcentricCornerSpec {
-    #[inline]
-    pub const fn error_dip(self) -> f32 {
-        (self.r_outer - (self.r_inner + self.padding)).abs()
-    }
-}
+pub use macos_kit::tokens::glass::{
+    CONCENTRICITY_MAX_ERROR_DIP, ConcentricCornerSpec, SQUIRCLE_EXPONENT,
+};
 
 // ---------------------------------------------------------------------------
 // Liquid Glass Edge Optics
@@ -150,8 +131,11 @@ pub const MENUBAR_TRAY_PRESS_BORDER_ALPHA: f32 = 0.28;
 pub const MENUBAR_VOLUME_SCROLL_STEP: i8 = 4;
 
 // ---------------------------------------------------------------------------
-// Floating Dock Tokens
+// Floating Dock Tokens (64pt Desktop Runtime Dock)
 // ---------------------------------------------------------------------------
+// Note: These runtime Dock constants (`64.0 DIP` pill height, `r = 19.0`, `pad_x = 10.0`,
+// `pad_top = 9.0`, `bottom = 6.0`) are intentionally distinct from `macos-kit`'s `55pt`
+// Figma UI Kit preview constants (`macos_kit::tokens::sizes::UIKIT_55PT_DOCK_*`, `r = 15.0`).
 
 /// Full Dock transparent overlay window height in DIPs (`(44.0 * 1.48 + 94.0).ceil() = 160.0 DIP`:
 /// bottom margin + pill + peak 1.48x magnification + 10 DIP gap + 6 DIP arrow + 24 DIP tooltip +
@@ -450,8 +434,8 @@ pub const POPOVER_TOOLTIP_CORNER_RADIUS_DIP: f32 = 7.0;
 
 /// Fixed outer width of Control Center in DIPs.
 pub const CONTROL_CENTER_WIDTH_DIP: f32 = 320.0;
-/// Default radius of a standard popover.
-pub const POPOVER_CORNER_RADIUS_DIP: f32 = 20.0;
+/// Default radius of a standard popover (`20.0 DIP`, SSOT: `macos_kit::tokens::sizes`).
+pub use macos_kit::tokens::sizes::POPOVER_CORNER_RADIUS_DIP;
 /// Outer padding inside Control Center (`10.0 DIP`).
 pub const CC_PAD_DIP: f32 = 10.0;
 /// Bento grid gap between Control Center modules (`8.0 DIP`).
@@ -606,7 +590,8 @@ pub const SPOTLIGHT_MAX_VISIBLE_RESULTS: usize = 8;
 /// `ControlCenter`, `AboutThisPC`, `Spotlight`, `AppsLauncher`, `VolumeHud`, `ToastBanner`) so
 /// 2-layer elevation shadows decay cleanly to `< 1 LSB` well before `clip_fade` and remain strictly
 /// `Alpha == 0` on the outermost 1px HWND perimeter with zero rectangular cutoff halo.
-pub const POPOVER_SHADOW_MARGIN_DIP: f32 = 36.0;
+/// Single source of truth: `macos_kit::tokens::glass::POPOVER_SHADOW_MARGIN_DIP`.
+pub use macos_kit::tokens::glass::POPOVER_SHADOW_MARGIN_DIP;
 
 // ---------------------------------------------------------------------------
 // Desktop Toast Notification Banner Tokens (macOS 27 Tier 3 Liquid Glass)
@@ -698,40 +683,25 @@ pub const HOME_INDICATOR_DOCK_RETRACT_EMERGE_PROGRESS: f32 = 0.60;
 /// Default maximum number of concurrently active desktop toast banners (`3`).
 pub const TOAST_BANNER_DEFAULT_MAX_ACTIVE: usize = 3;
 /// Width of the soft edge fade inside `POPOVER_SHADOW_MARGIN_DIP` for horizontal/top sides.
-pub const POPOVER_SOFT_CLIP_EDGE_DIP: f32 = 12.0;
+pub const POPOVER_SOFT_CLIP_EDGE_DIP: f32 = macos_kit::tokens::glass::SOFT_CLIP_EDGE;
 /// Width of the soft edge fade at the bottom of the expanded floating window shadow box.
-pub const POPOVER_SOFT_CLIP_BOTTOM_DIP: f32 = 14.0;
-/// Ambient vertical drop-shadow offset (DIPs) beneath compact floating popovers/menus.
-pub const POPOVER_SHADOW_OFFSET_Y_DIP: f32 = 7.0;
-/// Ambient Gaussian drop-shadow radius (DIPs) beneath compact floating popovers/menus.
-pub const POPOVER_SHADOW_BLUR_DIP: f32 = 10.5;
-/// Ambient drop-shadow opacity beneath dark-mode compact floating popovers (`rgba(0, 0, 0, 0.24)`).
-pub const POPOVER_SHADOW_ALPHA: f32 = 0.24;
-/// Tight contact vertical drop-shadow offset (DIPs) anchoring compact floating popovers/menus.
-pub const POPOVER_CONTACT_SHADOW_OFFSET_Y_DIP: f32 = 1.5;
-/// Tight contact Gaussian radius (DIPs) anchoring compact floating popovers/menus.
-pub const POPOVER_CONTACT_SHADOW_BLUR_DIP: f32 = 2.5;
-/// Tight contact drop-shadow opacity beneath dark-mode compact popovers (`rgba(0, 0, 0, 0.12)`).
-pub const POPOVER_CONTACT_SHADOW_ALPHA: f32 = 0.12;
-/// Ambient vertical drop-shadow offset (DIPs) beneath larger floating panels (`ControlCenter`,
-/// `AppsLauncher`, `Spotlight`).
-pub const PANEL_SHADOW_OFFSET_Y_DIP: f32 = 9.0;
-/// Ambient Gaussian drop-shadow radius (DIPs) beneath larger floating panels.
-pub const PANEL_SHADOW_BLUR_DIP: f32 = 12.5;
-/// Ambient drop-shadow opacity beneath dark-mode floating panels (`rgba(0, 0, 0, 0.28)`).
-pub const PANEL_SHADOW_ALPHA: f32 = 0.28;
-/// Tight contact vertical drop-shadow offset (DIPs) beneath larger floating panels.
-pub const PANEL_CONTACT_SHADOW_OFFSET_Y_DIP: f32 = 2.0;
-/// Tight contact Gaussian radius (DIPs) beneath larger floating panels.
-pub const PANEL_CONTACT_SHADOW_BLUR_DIP: f32 = 3.0;
-/// Tight contact drop-shadow opacity beneath dark-mode floating panels (`rgba(0, 0, 0, 0.13)`).
-pub const PANEL_CONTACT_SHADOW_ALPHA: f32 = 0.13;
+pub const POPOVER_SOFT_CLIP_BOTTOM_DIP: f32 = macos_kit::tokens::glass::SOFT_CLIP_BOTTOM;
+/// Shared 12-constant floating popover & panel elevation shadow palette re-exported directly from
+/// `macos_kit::tokens::glass` as the single source of truth.
+pub use macos_kit::tokens::glass::{
+    PANEL_CONTACT_SHADOW_ALPHA, PANEL_CONTACT_SHADOW_BLUR_DIP,
+    PANEL_CONTACT_SHADOW_OFFSET_Y_DIP, PANEL_SHADOW_ALPHA, PANEL_SHADOW_BLUR_DIP,
+    PANEL_SHADOW_OFFSET_Y_DIP, POPOVER_CONTACT_SHADOW_ALPHA, POPOVER_CONTACT_SHADOW_BLUR_DIP,
+    POPOVER_CONTACT_SHADOW_OFFSET_Y_DIP, POPOVER_SHADOW_ALPHA, POPOVER_SHADOW_BLUR_DIP,
+    POPOVER_SHADOW_OFFSET_Y_DIP,
+};
 /// Outer 1px dark contour contrast outline opacity (`rgba(0, 0, 0, 0.28)`).
-pub const POPOVER_OUTLINE_ALPHA: f32 = 0.28;
+pub const POPOVER_OUTLINE_ALPHA: f32 = macos_kit::tokens::glass::OUTLINE_ALPHA_DARK;
 /// Top opacity of the continuous 1px inner specular highlight (`rgba(255, 255, 255, 0.20)`).
-pub const POPOVER_INNER_BEZEL_TOP_ALPHA: f32 = 0.20;
+pub const POPOVER_INNER_BEZEL_TOP_ALPHA: f32 = macos_kit::tokens::glass::BEZEL_INNER_TOP_DARK_ALPHA;
 /// Bottom opacity of the continuous 1px inner specular highlight (`rgba(255, 255, 255, 0.07)`).
-pub const POPOVER_INNER_BEZEL_BOTTOM_ALPHA: f32 = 0.07;
+pub const POPOVER_INNER_BEZEL_BOTTOM_ALPHA: f32 =
+    macos_kit::tokens::glass::BEZEL_INNER_BOTTOM_DARK_ALPHA;
 
 /// All nested corner-radius specifications enforced against the Corner Concentricity Law.
 pub const CONCENTRIC_CORNER_SPECS: &[ConcentricCornerSpec] = &[

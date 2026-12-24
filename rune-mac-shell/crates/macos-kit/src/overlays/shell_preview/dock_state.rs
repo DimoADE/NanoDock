@@ -6,18 +6,21 @@ use rune::Icon;
 
 use crate::icons::MacIcon;
 use crate::motion::{AnalyticSpring1D, SPRING_DOCK_ENVELOPE};
-use crate::tokens::{DOCK_BOTTOM_MARGIN_DIP, DOCK_GAP_DIP, DOCK_PAD_X_DIP, DOCK_SLOT_W_DIP, MacAccent};
+use crate::tokens::{
+    MacAccent, UIKIT_55PT_DOCK_BOTTOM_MARGIN_DIP, UIKIT_55PT_DOCK_GAP_DIP,
+    UIKIT_55PT_DOCK_PAD_X_DIP, UIKIT_55PT_DOCK_SLOT_W_DIP,
+};
 
 /// Resting square icon size inside [`super::MacDockPreview`] (`36.0 × 47.0` slot).
-pub const DOCK_PREVIEW_ICON_SIZE_DIP: f32 = DOCK_SLOT_W_DIP;
+pub const DOCK_PREVIEW_ICON_SIZE_DIP: f32 = UIKIT_55PT_DOCK_SLOT_W_DIP;
 /// Official resting horizontal gap between adjacent slots (`9.0 DIP`, `T3-P2-03`).
-pub const DOCK_PREVIEW_ICON_GAP_DIP: f32 = DOCK_GAP_DIP;
+pub const DOCK_PREVIEW_ICON_GAP_DIP: f32 = UIKIT_55PT_DOCK_GAP_DIP;
 /// Official outer symmetric horizontal end-cap padding inside the `55pt` Dock capsule (`8.0 DIP`).
-pub const DOCK_PREVIEW_PAD_X_DIP: f32 = DOCK_PAD_X_DIP;
+pub const DOCK_PREVIEW_PAD_X_DIP: f32 = UIKIT_55PT_DOCK_PAD_X_DIP;
 /// Vertical gap between icon bottom and `4×4` running dot inside each `36×47` slot.
 pub const DOCK_PREVIEW_DOT_GAP_DIP: f32 = 3.0;
 /// Official bottom margin below the `4×4` running dot inside the `55pt` capsule (`4.0 DIP`).
-pub const DOCK_PREVIEW_PAD_BOTTOM_DIP: f32 = DOCK_BOTTOM_MARGIN_DIP;
+pub const DOCK_PREVIEW_PAD_BOTTOM_DIP: f32 = UIKIT_55PT_DOCK_BOTTOM_MARGIN_DIP;
 /// Cosine-bell fisheye influence radius in DIPs.
 pub const DOCK_PREVIEW_FISHEYE_RADIUS_DIP: f32 = 130.0;
 /// Peak cosine-bell fisheye magnification factor.

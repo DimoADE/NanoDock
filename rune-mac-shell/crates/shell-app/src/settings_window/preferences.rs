@@ -37,12 +37,7 @@ impl ShellRuntime {
     }
 
     pub fn is_onboarding_completed(&self) -> bool {
-        self.settings_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settings()
-            .preferences
-            .onboarding_completed
+        self.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.onboarding_completed
     }
 
     pub fn complete_first_run_with_all_enabled(&self) {
@@ -116,6 +111,33 @@ impl ShellRuntime {
         self.show_settings_window(page, true);
     }
 
+    fn reset_settings_window_state(
+        &self,
+        window: &rune::AppHandle<shell_ui::settings_window::SettingsState>,
+        page: Option<usize>,
+    ) {
+        let data = self.settings_data();
+        let prompt = self.pending_archive_recommend_prompt();
+        window.update(move |s, _| {
+            s.first_run_setup_locked = false;
+            s.lock_notice = None;
+            s.components_saved_feedback = false;
+            s.component_draft = data.components;
+            if let Some(page) = page.filter(|&i| i < data.pages.len()) {
+                s.page = page;
+            } else if s.page == PAGE_COMPONENTS {
+                s.page = 0;
+            }
+            s.data = data;
+            s.archive_recommend_prompt = prompt;
+            s.error = None;
+            s.confirming = None;
+            s.open_list = None;
+            s.sliding = None;
+            s.set_recording_shortcut(None);
+        });
+    }
+
     fn show_settings_window(&self, page: Option<usize>, force_new: bool) {
         if !self.is_onboarding_completed() && !self.is_headless {
             self.open_first_run_components_settings();
@@ -124,29 +146,9 @@ impl ShellRuntime {
         let prefer_existing = !force_new
             && self.nano_window_open_behavior()
                 == shell_win32::NanoWindowOpenBehavior::PreferExisting;
-        let existing = self.pick_existing_settings_window();
-        if let Some((hwnd, target)) = existing {
+        if let Some((hwnd, target)) = self.pick_existing_settings_window() {
             if prefer_existing {
-                let data = self.settings_data();
-                let prompt = self.pending_archive_recommend_prompt();
-                target.update(move |s, _| {
-                    s.first_run_setup_locked = false;
-                    s.lock_notice = None;
-                    s.components_saved_feedback = false;
-                    s.component_draft = data.components;
-                    if let Some(page) = page.filter(|&i| i < data.pages.len()) {
-                        s.page = page;
-                    } else if s.page == PAGE_COMPONENTS {
-                        s.page = 0;
-                    }
-                    s.data = data;
-                    s.archive_recommend_prompt = prompt;
-                    s.error = None;
-                    s.confirming = None;
-                    s.open_list = None;
-                    s.sliding = None;
-                    s.set_recording_shortcut(None);
-                });
+                self.reset_settings_window_state(&target, page);
                 crate::state::window_focus::present_window_handle(&target, hwnd);
                 return;
             }
@@ -156,26 +158,7 @@ impl ShellRuntime {
             }
         }
         if let Some(window) = std::sync::OnceLock::get(&self.settings_window) {
-            let data = self.settings_data();
-            let prompt = self.pending_archive_recommend_prompt();
-            window.update(move |s, _| {
-                s.first_run_setup_locked = false;
-                s.lock_notice = None;
-                s.components_saved_feedback = false;
-                s.component_draft = data.components;
-                if let Some(page) = page.filter(|&i| i < data.pages.len()) {
-                    s.page = page;
-                } else if s.page == PAGE_COMPONENTS {
-                    s.page = 0;
-                }
-                s.data = data;
-                s.archive_recommend_prompt = prompt;
-                s.error = None;
-                s.confirming = None;
-                s.open_list = None;
-                s.sliding = None;
-                s.set_recording_shortcut(None);
-            });
+            self.reset_settings_window_state(window, page);
             window.open();
             window.show();
             window.focus();
@@ -186,13 +169,7 @@ impl ShellRuntime {
         match change {
             Change::Set(HideDesktop, value) => Some(*value == 0),
             Change::Command(Reset | ClearData)
-                if self
-                    .settings_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .settings()
-                    .preferences
-                    .hide_desktop =>
+                if self.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.hide_desktop =>
             {
                 Some(true)
             }
@@ -207,111 +184,17 @@ impl ShellRuntime {
         ) {
             return self.edit_dock_preference(change);
         }
-        if matches!(change, Change::Command(ClearCache)) {
-            return self.clear_icon_cache();
-        }
-        if matches!(change, Change::Command(ShotClearHistory)) {
-            shell_capture::ShotHistoryStore::default_store().clear_all()?;
-            self.trigger_shot_action(ShotTriggerAction::ClearHistory);
-            self.refresh_settings_window();
-            return Ok(());
-        }
-        if matches!(change, Change::Command(FilesClearThumbnailCache)) {
-            if let Some(cache) =
-                shell_win32::icon_cache::DiskIconCache::open_default_file_thumbnails()
-            {
-                let _ = cache.clear_all();
-            }
-            return Ok(());
-        }
-        if matches!(change, Change::Command(ArchiveClearVault)) {
-            shell_archive::crypto::DpapiPasswordVault::new()
-                .clear()
-                .map_err(|e| e.to_string())?;
-            self.sync_archive_prefs(&self.archive_preferences());
-            self.refresh_settings_window();
-            return Ok(());
-        }
-        if let Change::Command(label) = change
-            && let Some(res) =
-                super::settings_pages::search_pages::try_handle_search_command(self, label)
-                    .or_else(|| {
-                        super::settings_pages::appmgr_pages::try_handle_appmgr_command(self, label)
-                    })
-        {
+        if let Some(res) = self.try_handle_immediate_preference_command(&change) {
             return res;
-        }
-        if matches!(change, Change::Command(CheckShortcutConflicts)) {
-            if let Some(cb) = std::sync::OnceLock::get(&self.shortcut_reload_cb) {
-                cb();
-            }
-            self.refresh_settings_window();
-            return Ok(());
         }
         let desktop_change = self.desktop_visibility_change(&change);
         let restore_files = matches!(change, Change::Command(FilesRestoreExplorer));
         let restore_archive = matches!(change, Change::Command(ArchiveRestoreAssoc));
         let clear_all = matches!(change, Change::Command(ClearData));
-        let components_changed = matches!(
-            change,
-            Change::SaveComponents(_) | Change::DismissFirstRunSetup
-        );
-        let chosen = if matches!(
-            change,
-            Change::Command(Exclusions | DockBlock | NotificationBlock | CustomTray)
-        ) {
-            let Some(path) = shell_win32::icons::pick_application_file(0) else {
-                return Ok(());
-            };
-            Some(path)
-        } else if matches!(change, Change::Command(RadialAddCustom)) {
-            let Some(path) = shell_win32::icons::pick_shortcut_or_exe_file(0) else {
-                return Ok(());
-            };
-            Some(path)
-        } else if matches!(
-            change,
-            Change::Command(ShotChooseSaveDirectory | ShotChooseRecordSaveDirectory)
-        ) {
-            if self.is_headless {
-                return Ok(());
-            }
-            let is_record = matches!(change, Change::Command(ShotChooseRecordSaveDirectory));
-            let current_dir = {
-                let store = self
-                    .settings_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let shot = &store.settings().preferences.shot;
-                let raw = if is_record {
-                    shot.effective_record_save_dir()
-                } else {
-                    let s = shot.save_directory.trim();
-                    (!s.is_empty()).then_some(s)
-                };
-                Some(raw.map(std::path::PathBuf::from).unwrap_or_else(shell_capture::default_save_directory))
-            };
-            let Some(path) = pick_shot_save_directory_sta(current_dir) else {
-                return Ok(());
-            };
-            Some(path)
-        } else if matches!(change, Change::Command(FilesAddBookmark)) {
-            if self.is_headless {
-                return Ok(());
-            }
-            let title = FilesAddBookmark.text(self.locale()).to_owned();
-            let picked = std::thread::Builder::new()
-                .name("files-bookmark-picker".into())
-                .spawn(move || shell_win32::pick_folder_dialog(0, &title))
-                .ok()
-                .and_then(|handle| handle.join().ok())
-                .flatten();
-            let Some(path) = picked else {
-                return Ok(());
-            };
-            Some(path)
-        } else {
-            None
+        let components_changed =
+            matches!(change, Change::SaveComponents(_) | Change::DismissFirstRunSetup);
+        let Some(chosen) = self.pick_path_for_preference_change(&change) else {
+            return Ok(());
         };
         // Do RPC before taking the shared settings lock. Re-read the latest snapshot
         // afterwards so that concurrent edits to other pages are preserved.
@@ -337,13 +220,134 @@ impl ShellRuntime {
         } else {
             None
         };
-        let mut store = self
-            .settings_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut store = self.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let previous = store.settings().clone();
         let mut cfg = previous.clone();
+        if !self.apply_preference_change_to_settings(&mut cfg, change, chosen)? {
+            return Ok(());
+        }
+        if let Err(err) = store.update(cfg) {
+            drop(store);
+            if let Some(show) = old_desktop {
+                let _ = shell_win32::set_desktop_icons_visible(show);
+            }
+            return Err(rollback_login(old, self.locale(), err.to_string()));
+        }
+        let saved = store.settings().clone();
+        drop(store);
+        if let Some(show) = desktop_change {
+            self.desktop_icons_visible
+                .store(show, std::sync::atomic::Ordering::Release);
+        }
+        self.apply_preference_post_save_effects(
+            &previous,
+            &saved,
+            restore_files,
+            restore_archive,
+            clear_all,
+            components_changed,
+        )
+    }
 
+    fn try_handle_immediate_preference_command(
+        &self,
+        change: &Change,
+    ) -> Option<Result<(), String>> {
+        match change {
+            Change::Command(ClearCache) => Some(self.clear_icon_cache()),
+            Change::Command(ShotClearHistory) => {
+                if let Err(e) = shell_capture::ShotHistoryStore::default_store().clear_all() {
+                    return Some(Err(e));
+                }
+                self.trigger_shot_action(ShotTriggerAction::ClearHistory);
+                self.refresh_settings_window();
+                Some(Ok(()))
+            }
+            Change::Command(FilesClearThumbnailCache) => {
+                if let Some(cache) =
+                    shell_win32::icon_cache::DiskIconCache::open_default_file_thumbnails()
+                {
+                    let _ = cache.clear_all();
+                }
+                Some(Ok(()))
+            }
+            Change::Command(ArchiveClearVault) => {
+                if let Err(e) = shell_archive::crypto::DpapiPasswordVault::new().clear() {
+                    return Some(Err(e.to_string()));
+                }
+                self.sync_archive_prefs(&self.archive_preferences());
+                self.refresh_settings_window();
+                Some(Ok(()))
+            }
+            Change::Command(CheckShortcutConflicts) => {
+                if let Some(cb) = std::sync::OnceLock::get(&self.shortcut_reload_cb) {
+                    cb();
+                }
+                self.refresh_settings_window();
+                Some(Ok(()))
+            }
+            Change::Command(label) => {
+                super::settings_pages::search_pages::try_handle_search_command(self, *label)
+                    .or_else(|| {
+                        super::settings_pages::appmgr_pages::try_handle_appmgr_command(self, *label)
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    fn pick_path_for_preference_change(&self, change: &Change) -> Option<Option<std::path::PathBuf>> {
+        match change {
+            Change::Command(Exclusions | DockBlock | NotificationBlock | CustomTray) => {
+                shell_win32::icons::pick_application_file(0).map(Some)
+            }
+            Change::Command(RadialAddCustom) => {
+                shell_win32::icons::pick_shortcut_or_exe_file(0).map(Some)
+            }
+            Change::Command(ShotChooseSaveDirectory | ShotChooseRecordSaveDirectory) => {
+                if self.is_headless {
+                    return None;
+                }
+                let is_record = matches!(change, Change::Command(ShotChooseRecordSaveDirectory));
+                let current_dir = {
+                    let store = self.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+                    let shot = &store.settings().preferences.shot;
+                    let raw = if is_record {
+                        shot.effective_record_save_dir()
+                    } else {
+                        let s = shot.save_directory.trim();
+                        (!s.is_empty()).then_some(s)
+                    };
+                    Some(
+                        raw.map(std::path::PathBuf::from)
+                            .unwrap_or_else(shell_capture::default_save_directory),
+                    )
+                };
+                pick_shot_save_directory_sta(current_dir).map(Some)
+            }
+            Change::Command(FilesAddBookmark) => {
+                if self.is_headless {
+                    return None;
+                }
+                let title = FilesAddBookmark.text(self.locale()).to_owned();
+                let picked = std::thread::Builder::new()
+                    .name("files-bookmark-picker".into())
+                    .spawn(move || shell_win32::pick_folder_dialog(0, &title))
+                    .ok()
+                    .and_then(|handle| handle.join().ok())
+                    .flatten();
+                picked.map(Some)
+            }
+            _ => Some(None),
+        }
+    }
+
+    fn apply_preference_change_to_settings(
+        &self,
+        cfg: &mut ShellSettings,
+        change: Change,
+        chosen: Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
         match change {
             Change::StackChoice(path, label, index) => {
                 use shell_win32::dock_store::{StackSort, StackView};
@@ -366,104 +370,31 @@ impl ShellRuntime {
                     edit,
                 );
             }
-            Change::Command(RestoreDockMenu) => cfg.preferences.dock_menu.clear(),
             Change::ToggleAccessory(id, shown) => {
-                cfg.hidden_notification_widgets
-                    .retain(|widget| widget != &id);
+                cfg.hidden_notification_widgets.retain(|widget| widget != &id);
                 if !shown {
                     cfg.hidden_notification_widgets.push(id);
                 }
             }
-            Change::ConfigureAccessory(_) => return Ok(()),
+            Change::ConfigureAccessory(_) | Change::ToggleTray(..) => return Ok(false),
             Change::RemoveEntry(FilesNewMenuSection, entry) => {
                 super::settings_pages::files_pages::remove_new_file_template(
                     &mut cfg.preferences.files.new_file_templates,
                     &entry,
                 );
             }
-            Change::RemoveEntry(label, name) => entry_list(&mut cfg, label).retain(|p| p != &name),
+            Change::RemoveEntry(label, name) => entry_list(cfg, label).retain(|p| p != &name),
             Change::ControlEnabled(index, on) => cfg.preferences.controls[index] = on,
             Change::ControlCard(index, on) => cfg.preferences.cards[index] = on,
-            Change::DropApps(paths) => add_tray_apps(&mut cfg, paths)?,
-            Change::Command(CustomTray) => add_tray_apps(&mut cfg, chosen.into_iter().collect())?,
-            Change::Command(label @ (Exclusions | DockBlock | NotificationBlock)) => {
-                if let Some(name) = chosen.as_ref().and_then(|path| path.file_name()) {
-                    entry_list(&mut cfg, label).push(name.to_string_lossy().into_owned());
-                }
-            }
-            Change::Command(RadialAddCustom) => {
-                if let Some(path) = chosen.as_ref() {
-                    let _ = cfg.preferences.shortcuts.radial.add_custom_path(path);
-                }
-            }
-            Change::Command(ShotChooseSaveDirectory) => {
-                if let Some(path) = chosen.as_ref() {
-                    cfg.preferences.shot.save_directory = path.to_string_lossy().into_owned();
-                }
-            }
-            Change::Command(ShotChooseRecordSaveDirectory) => {
-                if let Some(path) = chosen.as_ref() {
-                    cfg.preferences.shot.record_save_directory =
-                        path.to_string_lossy().into_owned();
-                }
-            }
-            Change::Command(FilesAddBookmark) => {
-                if let Some(path) = chosen.as_ref() {
-                    cfg.preferences
-                        .files
-                        .custom_bookmarks
-                        .push(path.to_string_lossy().into_owned());
-                }
-            }
-            Change::Command(FilesResetBookmarks) => {
-                cfg.preferences.files.custom_bookmarks.clear();
-            }
-            Change::Command(FilesRestoreExplorer) => {
-                let files = &mut cfg.preferences.files;
-                files.default_file_manager = false;
-                files.intercept_win_e = false;
-                files.intercept_external_folders = false;
-                files.intercept_reveal = false;
-            }
-            Change::Command(FilesAddNewTemplate) => {
-                super::settings_pages::files_pages::append_next_new_file_template(
-                    &mut cfg.preferences.files.new_file_templates,
-                    self.locale(),
-                );
-            }
-            Change::Command(FilesResetNewTemplates) => {
-                cfg.preferences.files.new_file_templates =
-                    shell_win32::default_new_file_templates();
-            }
-            Change::Command(RestoreDefaultShortcuts) => {
-                cfg.preferences.shortcuts.reset_bindings_to_default();
-                cfg.preferences.shortcuts.radial = shell_win32::RadialMenuConfig::default();
-            }
-            Change::Command(MonitorRulesClearAll) => {
-                cfg.preferences.nano_monitor.app_rules.clear();
-            }
-            Change::Command(ArchiveRestoreAssoc) => {
-                cfg.preferences.archive.register_file_associations = false;
-                cfg.preferences.archive.register_explorer_menu = false;
-            }
-            Change::Command(SearchResetExcludedPatterns) => {
-                cfg.preferences.search.excluded_patterns =
-                    shell_win32::default_nanosearch_excluded_patterns();
-            }
-            Change::Command(Reset | ClearData) => cfg = ShellSettings::default(),
-            Change::Command(label) => {
-                if let Some(i) = CORNERS.iter().position(|l| *l == label) {
-                    cfg.hot_corners[i] =
-                        ACTIONS[(cfg.hot_corners[i] as usize + 1) % ACTIONS.len()].0;
-                }
-            }
+            Change::DropApps(paths) => add_tray_apps(cfg, paths)?,
+            Change::Command(label) => self.apply_preference_command(cfg, label, chosen)?,
             Change::Set(Refresh, v) => {
                 cfg.preferences.refresh_rate =
                     shell_win32::dpi::capped_refresh_rate(v, self.active_dock_monitor())
             }
             Change::Set(label, v) => {
-                if !apply_shot_set_value(self.is_headless, &mut cfg, label, v) {
-                    set_value(&mut cfg, label, v);
+                if !apply_shot_set_value(self.is_headless, cfg, label, v) {
+                    set_value(cfg, label, v);
                 }
             }
             Change::ToggleShortcut(idx, enabled) => {
@@ -483,7 +414,7 @@ impl ShellRuntime {
                 }
             }
             Change::ToggleRadialOption(id) => {
-                cfg.preferences.shortcuts.radial.toggle_selected(&id);
+                let _ = cfg.preferences.shortcuts.radial.toggle_selected(&id);
             }
             Change::RemoveRadialCustom(id) => {
                 cfg.preferences.shortcuts.radial.remove_custom_item(&id);
@@ -494,20 +425,14 @@ impl ShellRuntime {
                 }
             }
             Change::ToggleMonitorRule(name, enabled) => {
-                if let Some(rule) = cfg
-                    .preferences
-                    .nano_monitor
-                    .app_rules
-                    .iter_mut()
+                if let Some(rule) = cfg.preferences.nano_monitor.app_rules.iter_mut()
                     .find(|r| r.process_name.eq_ignore_ascii_case(&name))
                 {
                     rule.enabled = enabled;
                 }
             }
             Change::RemoveMonitorRule(name) => {
-                cfg.preferences
-                    .nano_monitor
-                    .app_rules
+                cfg.preferences.nano_monitor.app_rules
                     .retain(|r| !r.process_name.eq_ignore_ascii_case(&name));
             }
             Change::ArchiveEnableAndReplace => {
@@ -516,39 +441,102 @@ impl ShellRuntime {
                 cfg.preferences.archive.register_explorer_menu = true;
                 cfg.preferences.archive.onboarding_prompt_dismissed = true;
             }
-            Change::ArchiveDismissRecommendation => {
-                cfg.preferences.archive.onboarding_prompt_dismissed = true;
-            }
-            Change::SaveComponents(sel) => {
-                apply_component_selection_to_settings(&mut cfg, sel);
-            }
+            Change::ArchiveDismissRecommendation => cfg.preferences.archive.onboarding_prompt_dismissed = true,
+            Change::SaveComponents(sel) => apply_component_selection_to_settings(cfg, sel),
             Change::DismissFirstRunSetup => {
                 if cfg.preferences.onboarding_completed {
-                    return Ok(());
+                    return Ok(false);
                 }
-                apply_component_selection_to_settings(
-                    &mut cfg,
-                    OnboardingSelection::all_enabled(),
-                );
+                apply_component_selection_to_settings(cfg, OnboardingSelection::all_enabled());
             }
-            Change::ToggleTray(..) => return Ok(()),
         }
-        if let Err(err) = store.update(cfg) {
-            drop(store);
-            if let Some(show) = old_desktop {
-                let _ = shell_win32::set_desktop_icons_visible(show);
+        Ok(true)
+    }
+
+    fn apply_preference_command(
+        &self,
+        cfg: &mut ShellSettings,
+        label: Label,
+        chosen: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
+        match label {
+            RestoreDockMenu => cfg.preferences.dock_menu.clear(),
+            CustomTray => add_tray_apps(cfg, chosen.into_iter().collect())?,
+            Exclusions | DockBlock | NotificationBlock => {
+                if let Some(name) = chosen.as_ref().and_then(|path| path.file_name()) {
+                    entry_list(cfg, label).push(name.to_string_lossy().into_owned());
+                }
             }
-            return Err(rollback_login(old, self.locale(), err.to_string()));
+            RadialAddCustom => {
+                if let Some(path) = chosen.as_ref() {
+                    let _ = cfg.preferences.shortcuts.radial.add_custom_path(path);
+                }
+            }
+            ShotChooseSaveDirectory => {
+                if let Some(path) = chosen.as_ref() {
+                    cfg.preferences.shot.save_directory = path.to_string_lossy().into_owned();
+                }
+            }
+            ShotChooseRecordSaveDirectory => {
+                if let Some(path) = chosen.as_ref() {
+                    cfg.preferences.shot.record_save_directory = path.to_string_lossy().into_owned();
+                }
+            }
+            FilesAddBookmark => {
+                if let Some(path) = chosen.as_ref() {
+                    cfg.preferences.files.custom_bookmarks.push(path.to_string_lossy().into_owned());
+                }
+            }
+            FilesResetBookmarks => cfg.preferences.files.custom_bookmarks.clear(),
+            FilesRestoreExplorer => {
+                let files = &mut cfg.preferences.files;
+                files.default_file_manager = false;
+                files.intercept_win_e = false;
+                files.intercept_external_folders = false;
+                files.intercept_reveal = false;
+            }
+            FilesAddNewTemplate => super::settings_pages::files_pages::append_next_new_file_template(
+                &mut cfg.preferences.files.new_file_templates,
+                self.locale(),
+            ),
+            FilesResetNewTemplates => {
+                cfg.preferences.files.new_file_templates = shell_win32::default_new_file_templates();
+            }
+            RestoreDefaultShortcuts => {
+                cfg.preferences.shortcuts.reset_bindings_to_default();
+                cfg.preferences.shortcuts.radial = shell_win32::RadialMenuConfig::default();
+            }
+            MonitorRulesClearAll => cfg.preferences.nano_monitor.app_rules.clear(),
+            ArchiveRestoreAssoc => {
+                cfg.preferences.archive.register_file_associations = false;
+                cfg.preferences.archive.register_explorer_menu = false;
+            }
+            SearchResetExcludedPatterns => {
+                cfg.preferences.search.excluded_patterns = shell_win32::default_nanosearch_excluded_patterns();
+            }
+            Reset | ClearData => *cfg = ShellSettings::default(),
+            other => {
+                if let Some(i) = CORNERS.iter().position(|l| *l == other) {
+                    cfg.hot_corners[i] =
+                        ACTIONS[(cfg.hot_corners[i] as usize + 1) % ACTIONS.len()].0;
+                }
+            }
         }
-        let saved = store.settings().clone();
-        drop(store);
-        if let Some(show) = desktop_change {
-            self.desktop_icons_visible
-                .store(show, std::sync::atomic::Ordering::Release);
-        }
+        Ok(())
+    }
+
+    fn apply_preference_post_save_effects(
+        &self,
+        previous: &ShellSettings,
+        saved: &ShellSettings,
+        restore_files: bool,
+        restore_archive: bool,
+        clear_all: bool,
+        components_changed: bool,
+    ) -> Result<(), String> {
         self.record_self_settings_write();
-        self.apply_settings_changes(&previous, &saved);
-        self.reload_shortcuts_if_module_toggled(&previous, &saved);
+        self.apply_settings_changes(previous, saved);
+        self.reload_shortcuts_if_module_toggled(previous, saved);
         if previous.preferences.archive != saved.preferences.archive {
             super::settings_pages::archive_pages::sync_live_archive_associations(
                 &previous.preferences.archive,
@@ -769,14 +757,15 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
         ClockMode => cfg.preferences.twelve_hour = on,
         Zone => cfg.preferences.zone = v,
         NotificationMaterial => cfg.notification_frosted_cards = on,
+        _ => set_dock_and_module_value(cfg, label, v),
+    }
+}
+
+fn set_dock_and_module_value(cfg: &mut ShellSettings, label: Label, v: u32) {
+    let on = v != 0;
+    match label {
         Login => cfg.autostart = login_mode(v),
-        Glass => {
-            cfg.glass_style = if on {
-                GlassStyle::Tinted
-            } else {
-                GlassStyle::Clear
-            }
-        }
+        Glass => cfg.glass_style = if on { GlassStyle::Tinted } else { GlassStyle::Clear },
         Position => {
             cfg.dock_position = match v {
                 0 => DockEdge::Left,
@@ -802,11 +791,7 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
         AllowScreenshots => cfg.dock_allow_screenshots = on,
         Follow => cfg.separate_spaces = on,
         Effect => {
-            cfg.minimize_effect = if on {
-                MinimizeEffect::Scale
-            } else {
-                MinimizeEffect::Genie
-            };
+            cfg.minimize_effect = if on { MinimizeEffect::Scale } else { MinimizeEffect::Genie };
         }
         Speed => cfg.minimize_speed_percent = v,
         Progress => cfg.dock_progress = on,
@@ -900,11 +885,7 @@ fn set_files_value(files: &mut shell_win32::NanoFilesPreferences, label: Label, 
     }
 }
 
-fn set_monitor_value(
-    mon: &mut shell_win32::NanoMonitorPreferences,
-    label: Label,
-    v: u32,
-) {
+fn set_monitor_value(mon: &mut shell_win32::NanoMonitorPreferences, label: Label, v: u32) {
     let on = v != 0;
     match label {
         MonitorEnabled => mon.enabled = on,

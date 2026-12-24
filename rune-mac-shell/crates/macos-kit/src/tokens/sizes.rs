@@ -495,7 +495,11 @@ pub const SCROLLBAR_TRACK_WIDTH_DIP: f32 = 12.0;
 pub const SCROLLBAR_INSET_DIP: f32 = 3.0;
 pub const SCROLLBAR_THUMB_REST_WIDTH_DIP: f32 = 6.0;
 
-// MenuBar & Dock (macOS 27.0.2 Shell & `55pt` Official UI Kit Preview Mode)
+// MenuBar & Dock (macOS 27.0.2 Shell & `55pt` Official UI Kit Preview Mode).
+// Prefix `UIKIT_55PT_DOCK_*` explicitly separates the `55pt` Figma UI Kit preview Dock geometry
+// (`r = 15.0pt`, `pad = 8.0pt`, `bottom = 4.0pt`) from `shell-ui`'s `64pt` desktop runtime `DOCK_*`
+// tokens (`r = 19.0pt`, `pad_x = 10.0pt`, `pad_top = 9.0pt`, `bottom = 6.0pt`) so cross-crate imports
+// can never silently drift under identical constant names.
 pub const MENUBAR_SHELL_HEIGHT_DIP: f32 = 28.0;
 pub const MENUBAR_REF_HEIGHT_DIP: f32 = 45.0;
 pub const MENUBAR_ITEM_H_DIP: f32 = 24.0;
@@ -505,19 +509,19 @@ pub const MENUBAR_ITEM_RADIUS_DIP: f32 = 4.0;
 pub const MENUBAR_SELECTION_CAPSULE_RADIUS_DIP: f32 = 100.0;
 /// Visible Tahoe MenuBar `Selection` capsule height (`552:10835..10847`, `h = 25.0pt`).
 pub const MENUBAR_SELECTION_CAPSULE_H_DIP: f32 = 25.0;
-pub const DOCK_HEIGHT_DIP: f32 = 55.0;
-pub const DOCK_SLOT_W_DIP: f32 = 36.0;
-pub const DOCK_SLOT_H_DIP: f32 = 47.0;
-pub const DOCK_DOT_SIZE_DIP: f32 = 4.0;
+pub const UIKIT_55PT_DOCK_HEIGHT_DIP: f32 = 55.0;
+pub const UIKIT_55PT_DOCK_SLOT_W_DIP: f32 = 36.0;
+pub const UIKIT_55PT_DOCK_SLOT_H_DIP: f32 = 47.0;
+pub const UIKIT_55PT_DOCK_DOT_SIZE_DIP: f32 = 4.0;
 /// Official `55pt` UI Kit Dock background corner radius (`4355:11465`, `r = 15.0pt`, `sm = 0.6`).
-pub const DOCK_CORNER_RADIUS_DIP: f32 = 15.0;
+pub const UIKIT_55PT_DOCK_CORNER_RADIUS_DIP: f32 = 15.0;
 /// Official `55pt` UI Kit Dock icon gap (`4355:8233`, `9.0pt`).
-pub const DOCK_GAP_DIP: f32 = 9.0;
+pub const UIKIT_55PT_DOCK_GAP_DIP: f32 = 9.0;
 /// Official `55pt` UI Kit Dock horizontal & top padding (`4355:8233`, `8.0pt`).
-pub const DOCK_PAD_X_DIP: f32 = 8.0;
-pub const DOCK_PAD_TOP_DIP: f32 = 8.0;
+pub const UIKIT_55PT_DOCK_PAD_X_DIP: f32 = 8.0;
+pub const UIKIT_55PT_DOCK_PAD_TOP_DIP: f32 = 8.0;
 /// Official `55pt` UI Kit Dock bottom screen clearance (`1512×993` template, `4.0pt`).
-pub const DOCK_BOTTOM_MARGIN_DIP: f32 = 4.0;
+pub const UIKIT_55PT_DOCK_BOTTOM_MARGIN_DIP: f32 = 4.0;
 
 #[cfg(test)]
 mod tests {
@@ -617,8 +621,8 @@ mod tests {
                 MENUBAR_REF_HEIGHT_DIP,
                 MENUBAR_ITEM_RADIUS_DIP,
                 MENUBAR_SELECTION_CAPSULE_RADIUS_DIP,
-                DOCK_HEIGHT_DIP,
-                DOCK_CORNER_RADIUS_DIP,
+                UIKIT_55PT_DOCK_HEIGHT_DIP,
+                UIKIT_55PT_DOCK_CORNER_RADIUS_DIP,
             ),
             (28.0, 45.0, 4.0, 100.0, 55.0, 15.0)
         );

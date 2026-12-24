@@ -6,8 +6,8 @@ use macos_kit::theme::{ControlState, MacTheme};
 use macos_kit::tokens::colors::srgb_rgba;
 use macos_kit::tokens::glass::GlassTier;
 use macos_kit::tokens::sizes::{
-    CAPSULE_RADIUS_DIP, ControlSize, DOCK_CORNER_RADIUS_DIP, MENU_CORNER_RADIUS_DIP,
-    SwitchSizeMetrics,
+    CAPSULE_RADIUS_DIP, ControlSize, MENU_CORNER_RADIUS_DIP, SwitchSizeMetrics,
+    UIKIT_55PT_DOCK_CORNER_RADIUS_DIP,
 };
 use macos_kit::{OpticalComponentKind, OpticalTuningHandle};
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
@@ -297,7 +297,7 @@ fn specular_rim_linear_dodge_and_conic_wheel() {
                 .child(apply_liquid_glass_dock(
                     el().absolute(180.0, 36.0).size(160.0, 56.0),
                     &dark,
-                    DOCK_CORNER_RADIUS_DIP,
+                    UIKIT_55PT_DOCK_CORNER_RADIUS_DIP,
                 ))
                 .child(apply_liquid_glass_with_spec(
                     el().absolute(360.0, 36.0).size(140.0, 56.0),
@@ -333,7 +333,7 @@ fn specular_rim_linear_dodge_and_conic_wheel() {
                 .child(apply_liquid_glass_dock(
                     el().absolute(180.0, 176.0).size(160.0, 56.0),
                     &light,
-                    DOCK_CORNER_RADIUS_DIP,
+                    UIKIT_55PT_DOCK_CORNER_RADIUS_DIP,
                 ))
                 .child(apply_liquid_glass_with_spec(
                     el().absolute(360.0, 176.0).size(140.0, 56.0),

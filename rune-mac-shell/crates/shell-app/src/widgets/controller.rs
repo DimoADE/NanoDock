@@ -86,10 +86,10 @@ pub fn resolve_widgets_controller(
 /// `shell-ui`, `shell-compositor`, and `ShellRuntime`.
 pub struct DesktopWidgetsController {
     pub(crate) is_headless: bool,
-    pub(crate) layout_path: PathBuf,
+    pub layout_path: PathBuf,
     pub(crate) scripts_dir: PathBuf,
     pub(crate) kv_dir: PathBuf,
-    pub(crate) layout: WidgetsLayoutFile,
+    pub layout: WidgetsLayoutFile,
     pub(crate) work_area_dip: [f32; 4],
     pub(crate) work_area_origin_px: (i32, i32),
     pub(crate) dpi_scale: f32,
@@ -755,7 +755,7 @@ impl DesktopWidgetsController {
     }
 
     /// UI-thread `on_frame_drawn` handler: never blocks on controller lock and never calls `SetWindowPos`.
-    pub fn handle_desktop_widgets_frame_drawn(
+    pub(crate) fn handle_desktop_widgets_frame_drawn(
         rt: &rune::Runtime<DesktopWidgetsState>,
         controller: &Arc<Mutex<Self>>,
         surface_slot: &Arc<Mutex<Option<DesktopWidgetsSurfaceController>>>,
@@ -860,7 +860,7 @@ impl DesktopWidgetsController {
         )
     }
 
-    pub(crate) fn sync_ui_and_surface(&mut self) {
+    pub fn sync_ui_and_surface(&mut self) {
         self.sync_all_monitor_surfaces(false);
     }
 

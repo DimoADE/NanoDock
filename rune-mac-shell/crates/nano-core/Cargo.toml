@@ -1,0 +1,12 @@
+[package]
+name = "nano-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Layer 0 pure-Rust zero-Win32/zero-GPU shared contracts, runtime signals, formatting, and pinyin utilities for NanoDock."
+
+[dependencies]
+
+[lints]
+workspace = true

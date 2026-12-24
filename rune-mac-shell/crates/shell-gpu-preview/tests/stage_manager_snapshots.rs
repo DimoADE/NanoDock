@@ -9,12 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Color, Cx, El, Env, Runtime, el};
-use shell_ui::{
-    ControlCenterSheetKind, ControlCenterState, PopoverCallbacks, PopoverContent, PopoverState,
-    SidebarEdge, StageAnimMode, StageManagerCcState, StagePreviewConfig, StageSpringPreset,
-    UiLocale, compute_popover_size_dip, popover_view, render_stage_manager_5groups_preview_rgba,
+use shell_gpu_preview::stage_manager::{
+    StagePreviewConfig, render_stage_manager_5groups_preview_rgba,
     render_stage_manager_fan_preview_rgba, render_stage_manager_flight_sharpness_rgba,
     render_stage_manager_preview_rgba,
+};
+use shell_ui::{
+    ControlCenterSheetKind, ControlCenterState, PopoverCallbacks, PopoverContent, PopoverState,
+    SidebarEdge, StageAnimMode, StageManagerCcState, StageSpringPreset, UiLocale,
+    compute_popover_size_dip, popover_view,
 };
 
 fn srgba(r: u8, g: u8, b: u8, a: f32) -> Color {

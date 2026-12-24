@@ -262,7 +262,6 @@ impl OutsideClickDismissGuard {
             rearm_generation: AtomicUsize::new(0),
             rearm_left_down: AtomicBool::new(false),
             rearm_right_down: AtomicBool::new(false),
-            pending_raw_buttons: Mutex::new(VecDeque::new()),
         });
 
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<()>>(1);

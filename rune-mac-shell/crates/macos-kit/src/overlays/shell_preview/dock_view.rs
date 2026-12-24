@@ -6,8 +6,9 @@ use crate::materials::{apply_density_glass, apply_elevation_shadow, apply_liquid
 use crate::motion::{GLASS_PRESS_DOCK_ICON_SCALE, apply_glass_press_energize};
 use crate::theme::MacTheme;
 use crate::tokens::{
-    DOCK_CORNER_RADIUS_DIP, DOCK_DOT_SIZE_DIP, DOCK_HEIGHT_DIP, DOCK_SLOT_H_DIP, DOCK_SLOT_W_DIP,
-    FloatingElevation, MacTextRole, MacTypography, OpticalDensityTier, srgb_rgba,
+    FloatingElevation, MacTextRole, MacTypography, OpticalDensityTier,
+    UIKIT_55PT_DOCK_CORNER_RADIUS_DIP, UIKIT_55PT_DOCK_DOT_SIZE_DIP, UIKIT_55PT_DOCK_HEIGHT_DIP,
+    UIKIT_55PT_DOCK_SLOT_H_DIP, UIKIT_55PT_DOCK_SLOT_W_DIP, srgb_rgba,
 };
 
 use super::dock_state::{
@@ -164,16 +165,16 @@ impl MacDockPreview {
             + DOCK_PREVIEW_ICON_SIZE_DIP * (self.state.max_scale - 1.0) * 4.0
             + 32.0;
         let pill_x = (canvas_w - pill_w) * 0.5;
-        let pill_y = (self.headroom_dip - DOCK_HEIGHT_DIP).max(0.0);
+        let pill_y = (self.headroom_dip - UIKIT_55PT_DOCK_HEIGHT_DIP).max(0.0);
 
         // Official macOS 27 `Dock` Liquid Glass optical preset (`apply_liquid_glass_dock`,
-        // `DOCK_CORNER_RADIUS_DIP = 15.0`, `T3-P2-03`).
+        // `UIKIT_55PT_DOCK_CORNER_RADIUS_DIP = 15.0`, `T3-P2-03`).
         let mut pill_bg = el()
             .key("mac-dock-preview-pill")
             .motion(rune::Spring::NONE)
             .absolute(pill_x, pill_y)
-            .size(pill_w, DOCK_HEIGHT_DIP);
-        pill_bg = apply_liquid_glass_dock(pill_bg, theme, DOCK_CORNER_RADIUS_DIP);
+            .size(pill_w, UIKIT_55PT_DOCK_HEIGHT_DIP);
+        pill_bg = apply_liquid_glass_dock(pill_bg, theme, UIKIT_55PT_DOCK_CORNER_RADIUS_DIP);
         pill_bg = apply_elevation_shadow(pill_bg, FloatingElevation::Popover, theme.dark);
 
         let resting_x = (canvas_w - resting_w) * 0.5;
@@ -181,10 +182,10 @@ impl MacDockPreview {
             .key("mac-dock-preview-slots")
             .motion(rune::Spring::NONE)
             .absolute(resting_x, pill_y)
-            .size(resting_w, DOCK_HEIGHT_DIP)
+            .size(resting_w, UIKIT_55PT_DOCK_HEIGHT_DIP)
             .pl(DOCK_PREVIEW_PAD_X_DIP)
             .pr(DOCK_PREVIEW_PAD_X_DIP)
-            .pt((DOCK_HEIGHT_DIP - DOCK_SLOT_H_DIP - DOCK_PREVIEW_PAD_BOTTOM_DIP).max(0.0))
+            .pt((UIKIT_55PT_DOCK_HEIGHT_DIP - UIKIT_55PT_DOCK_SLOT_H_DIP - DOCK_PREVIEW_PAD_BOTTOM_DIP).max(0.0))
             .pb(DOCK_PREVIEW_PAD_BOTTOM_DIP)
             .gap(DOCK_PREVIEW_ICON_GAP_DIP)
             .items_end();
@@ -299,15 +300,15 @@ fn build_dock_preview_slot(
     let dot = el()
         .key(format!("mac-dock-preview-dot-{}", item.id))
         .motion(rune::Spring::NONE)
-        .size(DOCK_DOT_SIZE_DIP, DOCK_DOT_SIZE_DIP)
-        .radius(DOCK_DOT_SIZE_DIP * 0.5)
+        .size(UIKIT_55PT_DOCK_DOT_SIZE_DIP, UIKIT_55PT_DOCK_DOT_SIZE_DIP)
+        .radius(UIKIT_55PT_DOCK_DOT_SIZE_DIP * 0.5)
         .fill(dot_color)
         .opacity(if item.is_running { 1.0 } else { 0.0 })
         .offset(t.offset_x, t.dot_offset_y);
 
     col()
         .key(format!("mac-dock-preview-slot-{}", item.id))
-        .size(DOCK_SLOT_W_DIP, DOCK_SLOT_H_DIP)
+        .size(UIKIT_55PT_DOCK_SLOT_W_DIP, UIKIT_55PT_DOCK_SLOT_H_DIP)
         .justify_end()
         .items_center()
         .gap(DOCK_PREVIEW_DOT_GAP_DIP)
@@ -325,8 +326,8 @@ fn build_dock_hover_tooltip(
 ) -> El {
     let cx = resting_x + DockPreviewState::slot_center_x(hovered_idx) + t.offset_x;
     let icon_top = pill_y
-        + (DOCK_HEIGHT_DIP - DOCK_SLOT_H_DIP)
-        + (DOCK_SLOT_H_DIP - DOCK_PREVIEW_DOT_GAP_DIP - DOCK_DOT_SIZE_DIP)
+        + (UIKIT_55PT_DOCK_HEIGHT_DIP - UIKIT_55PT_DOCK_SLOT_H_DIP)
+        + (UIKIT_55PT_DOCK_SLOT_H_DIP - DOCK_PREVIEW_DOT_GAP_DIP - UIKIT_55PT_DOCK_DOT_SIZE_DIP)
         - DOCK_PREVIEW_ICON_SIZE_DIP * t.scale;
     let tip_y = (icon_top - 30.0).max(2.0);
     let tip_palette = theme.palette();

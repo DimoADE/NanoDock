@@ -660,7 +660,6 @@ pub(crate) fn enumerate_im_and_screen_share(
 
 /// Enumerates live IM windows including visible, minimized, tray-hidden main windows, and
 /// tray-host fallback windows (for processes that destroy/hide their main frame when sent to tray).
-#[allow(dead_code)]
 pub(crate) fn enumerate_live_im_windows() -> Vec<ImWindowSample> {
     enumerate_im_and_screen_share(true, false).0
 }

@@ -7,12 +7,8 @@ use shell_compositor::island_surface::{
     IslandDockEdge, IslandHorizontalAlign, apply_oled_shift_for_edge_px,
 };
 use shell_compositor::{BackdropStyle, RectPx};
-use shell_island_core::{
-    DEFAULT_RESIDENT_ORDER, IslandResidentKind, expand_legacy_page_order,
-};
 use shell_ui::MenuBarTriggerKind;
 use shell_ui::island::{
-    IslandAlign, IslandColorScheme, IslandDockMode, IslandExpandTrigger, IslandShapeStyle,
     IslandStyleMode, NanoIslandConfig, NanoIslandV2Config, compute_oled_shift_dip,
 };
 use shell_ui::menubar::{
@@ -24,81 +20,16 @@ use shell_win32::{DockEdge, NanoIslandPreferences};
 const MENUBAR_FUSION_CLEARANCE_DIP: f32 = 12.0;
 
 /// Converts persistent [`NanoIslandPreferences`] into pure-UI [`NanoIslandConfig`].
+#[inline]
 pub(crate) fn prefs_to_ui_config(prefs: &NanoIslandPreferences) -> NanoIslandConfig {
-    NanoIslandConfig {
-        shape_style: IslandShapeStyle::from_pref(prefs.shape_style),
-        style_mode: IslandStyleMode::from_pref(prefs.style_mode),
-        color_scheme: IslandColorScheme::from_pref(prefs.color_scheme),
-        dock_mode: IslandDockMode::from_pref(prefs.dock_mode),
-        horizontal_align: IslandAlign::from_pref(prefs.horizontal_align),
-        scale_percent: 100,
-        expand_trigger: IslandExpandTrigger::from_pref(prefs.expand_trigger),
-        hover_expand_delay_ms: prefs.hover_expand_delay_ms.clamp(100, 800),
-        wheel_switch_enabled: prefs.wheel_switch_enabled,
-        auto_hide: prefs.auto_hide,
-        auto_hide_delay_secs: prefs.auto_hide_delay_secs.clamp(2, 30),
-        hide_in_fullscreen: prefs.hide_in_fullscreen,
-        hide_when_maximized: prefs.hide_when_maximized,
-        enable_liquid_bridge: prefs.enable_liquid_bridge,
-        show_media_lyrics: prefs.show_media_lyrics,
-        show_network_speed: prefs.show_network_speed,
-        show_system_hud: prefs.show_system_hud,
-        media_source_mode: prefs.media_source_mode.min(6),
-        media_lyric_font_size: prefs.media_lyric_font_size.clamp(10, 18),
-        media_lyric_offset_ms: prefs.media_lyric_offset_ms.clamp(-5000, 5000),
-        media_online_lyrics: prefs.media_online_lyrics,
-    }
+    NanoIslandConfig::from_preferences(prefs)
 }
 
 /// Converts persistent [`NanoIslandPreferences`] v2/v3 modular switches, ordering, and display
 /// protection flags into pure-UI [`NanoIslandV2Config`].
+#[inline]
 pub(crate) fn prefs_to_v2_config(prefs: &NanoIslandPreferences) -> NanoIslandV2Config {
-    let page_order = expand_legacy_page_order(&prefs.page_order);
-    let mut resident_order: Vec<IslandResidentKind> = prefs
-        .resident_order
-        .iter()
-        .filter_map(|key| IslandResidentKind::from_key(key))
-        .collect();
-    if resident_order.is_empty() {
-        resident_order = DEFAULT_RESIDENT_ORDER.to_vec();
-    }
-    let enable_shelf_clip = prefs.enable_shelf || prefs.enable_clipboard;
-    let enable_daily = prefs.enable_calendar || prefs.enable_todos || prefs.enable_health;
-    let enable_ai = prefs.enable_ai_quota || prefs.enable_ai_agents;
-    NanoIslandV2Config {
-        enable_calendar: prefs.enable_calendar,
-        enable_todos: prefs.enable_todos,
-        enable_health: prefs.enable_health,
-        enable_shelf: prefs.enable_shelf,
-        enable_clipboard: prefs.enable_clipboard,
-        enable_mail: prefs.enable_mail,
-        enable_ai_quota: prefs.enable_ai_quota,
-        enable_ai_agents: prefs.enable_ai_agents,
-        enable_performance: prefs.enable_performance,
-        enable_devices: prefs.enable_devices,
-        enable_network: prefs.enable_network,
-        enable_messages: prefs.enable_messages,
-        enable_privacy: prefs.enable_privacy,
-        enable_shelf_clip,
-        enable_daily,
-        enable_ai,
-        oled_pixel_shift: prefs.oled_pixel_shift,
-        exclude_from_capture: prefs.exclude_from_capture,
-        show_resident_clock: prefs.show_resident_clock,
-        show_resident_lunar: prefs.show_resident_lunar,
-        show_resident_weather: prefs.show_resident_weather,
-        show_resident_music_wave: prefs.show_resident_music_wave,
-        resident_lyric_takeover: prefs.resident_lyric_takeover,
-        show_resident_ai: prefs.show_resident_ai,
-        show_resident_focus: prefs.show_resident_focus,
-        show_resident_performance: prefs.show_resident_performance,
-        show_resident_bluetooth: prefs.show_resident_bluetooth,
-        show_resident_live_activity: prefs.show_resident_live_activity,
-        resident_overflow_rotate: prefs.resident_overflow_rotate,
-        show_im_side_wing: prefs.show_im_side_wing,
-        page_order,
-        resident_order,
-    }
+    NanoIslandV2Config::from_preferences(prefs)
 }
 
 /// Applies OLED anti-burn-in pixel shifting to a compact island rectangle while respecting the

@@ -537,33 +537,13 @@ pub fn window_spec(
     settings_spec(runtime, pop, spot, visible, None, true).boxed()
 }
 
-fn settings_spec(
+fn spawn_preference_worker(
     runtime: &Arc<ShellRuntime>,
-    pop: &Arc<Mutex<PopoverController>>,
-    spot: &Arc<Mutex<SpotlightController>>,
-    visible: bool,
-    page: Option<usize>,
-    primary: bool,
-) -> WindowSpec<SettingsState> {
-    let spec = AppSpec {
-        scenes: SETTINGS_SCENES,
-        ..AppSpec::new(
-            "NanoDock",
-            settings_window::SIZE,
-            SettingsState::default,
-            settings_window::view,
-        )
-    };
-    let app = standalone::app(spec).on_key_capture(settings_window::handle_recording_key);
-    let handle = app.handle();
-    let worker_handle = handle.clone();
-    let change_handle = handle.clone();
-    let rt = Arc::downgrade(runtime);
-    let pop = Arc::downgrade(pop);
-    let spot = Arc::downgrade(spot);
+    worker_handle: rune::AppHandle<SettingsState>,
+) -> std::sync::mpsc::Sender<Change> {
     let (preference_tx, preference_rx) = std::sync::mpsc::channel();
     if !runtime.is_headless {
-        let worker = rt.clone();
+        let worker = Arc::downgrade(runtime);
         let _ = std::thread::Builder::new()
             .name("settings-preferences".into())
             .spawn(move || {
@@ -593,6 +573,20 @@ fn settings_spec(
                 }
             });
     }
+    preference_tx
+}
+
+fn build_initial_settings_state(
+    runtime: &Arc<ShellRuntime>,
+    pop: &Arc<Mutex<PopoverController>>,
+    spot: &Arc<Mutex<SpotlightController>>,
+    page: Option<usize>,
+    preference_tx: std::sync::mpsc::Sender<Change>,
+    change_handle: rune::AppHandle<SettingsState>,
+) -> SettingsState {
+    let rt = Arc::downgrade(runtime);
+    let pop = Arc::downgrade(pop);
+    let spot = Arc::downgrade(spot);
     let preview = rt.clone();
     let rec_rt = rt.clone();
     let data = runtime.settings_data();
@@ -607,7 +601,7 @@ fn settings_spec(
     } else {
         data.components
     };
-    let initial = SettingsState {
+    SettingsState {
         page: if first_run_locked {
             settings_window::PAGE_COMPONENTS
         } else {
@@ -643,7 +637,37 @@ fn settings_spec(
             }
         })),
         ..Default::default()
+    }
+}
+
+fn settings_spec(
+    runtime: &Arc<ShellRuntime>,
+    pop: &Arc<Mutex<PopoverController>>,
+    spot: &Arc<Mutex<SpotlightController>>,
+    visible: bool,
+    page: Option<usize>,
+    primary: bool,
+) -> WindowSpec<SettingsState> {
+    let spec = AppSpec {
+        scenes: SETTINGS_SCENES,
+        ..AppSpec::new(
+            "NanoDock",
+            settings_window::SIZE,
+            SettingsState::default,
+            settings_window::view,
+        )
     };
+    let app = standalone::app(spec).on_key_capture(settings_window::handle_recording_key);
+    let handle = app.handle();
+    let preference_tx = spawn_preference_worker(runtime, handle.clone());
+    let initial = build_initial_settings_state(
+        runtime,
+        pop,
+        spot,
+        page,
+        preference_tx,
+        handle.clone(),
+    );
     let mut app = app.init(move || initial);
     if !runtime.is_headless {
         let tracked_hwnd = Arc::new(std::sync::atomic::AtomicIsize::new(0));

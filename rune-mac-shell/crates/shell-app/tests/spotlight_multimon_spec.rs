@@ -17,34 +17,6 @@
 //!    same-monitor repeat trigger) both as pure transitions and end-to-end through
 //!    [`spotlight::SpotlightController`].
 
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -60,14 +32,14 @@ use shell_win32::{
     DisplayDescriptor, DockAppEntry, MonitorTopology, PinStore, ShellSettingsStore,
 };
 
-use layout::compute_shell_layout;
-use popovers::PopoverController;
-use spotlight::{
+use shell_app::layout::compute_shell_layout;
+use shell_app::popovers::PopoverController;
+use shell_app::spotlight::{
     SpotlightController, SpotlightTriggerAction, compute_spotlight_placement_for_monitor,
     decide_spotlight_trigger_action, exact_spotlight_height_dip,
     resolve_spotlight_target_monitor, resolve_spotlight_target_monitor_with_fallback,
 };
-use state::{ShellRuntime, UiIconStore};
+use shell_app::state::{ShellRuntime, UiIconStore};
 
 const HMON_RIGHT_PRIMARY: isize = 0x1001;
 const HMON_LEFT_SECONDARY: isize = 0x2002;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tokens::sizes::{DOCK_CORNER_RADIUS_DIP, POPOVER_CORNER_RADIUS_DIP};
+use crate::tokens::sizes::{POPOVER_CORNER_RADIUS_DIP, UIKIT_55PT_DOCK_CORNER_RADIUS_DIP};
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, precompiled_misses};
 use rune::{Cx, Env, Runtime, col, row};
 
@@ -142,7 +142,7 @@ fn liquid_glass_and_material_honor_backdrop_mode_and_reduce_transparency() {
         );
         let shadowed = apply_elevation_shadow(card, FloatingElevation::Popover, theme.dark);
         let wrapped = shadow_wrapper_default(shadowed);
-        let dock = apply_liquid_glass_dock(el().size(200.0, 55.0), theme, DOCK_CORNER_RADIUS_DIP);
+        let dock = apply_liquid_glass_dock(el().size(200.0, 55.0), theme, UIKIT_55PT_DOCK_CORNER_RADIUS_DIP);
         let lens = apply_magnify_lens(el().size(39.0, 24.0), theme, 12.0, 1.0, true);
         let mat = apply_material_with_radius(
             el().size(120.0, 40.0),
@@ -253,7 +253,7 @@ fn offscreen_gpu_all_8_tiers_magnify_lens_progressive_blur_and_reduce_transparen
             tiers_row = tiers_row.child(tile);
         }
 
-        let dock = apply_liquid_glass_dock(el().size(180.0, 52.0), theme, DOCK_CORNER_RADIUS_DIP);
+        let dock = apply_liquid_glass_dock(el().size(180.0, 52.0), theme, UIKIT_55PT_DOCK_CORNER_RADIUS_DIP);
         let lens = apply_magnify_lens(el().size(52.0, 30.0), theme, 15.0, 1.0, true);
         let ultra = apply_material_with_radius(
             el().size(96.0, 44.0),

@@ -19,6 +19,9 @@ repository = "https://github.com/DimoADE/NanoDock"
 
 [workspace.dependencies]
 # Internal workspace crates.
+nano-core = { path = "crates/nano-core" }
+nano-config = { path = "crates/nano-config" }
+shell-gpu-preview = { path = "crates/shell-gpu-preview" }
 macos-optical = { path = "crates/macos-optical" }
 shell-win32 = { path = "crates/shell-win32" }
 shell-compositor = { path = "crates/shell-compositor" }

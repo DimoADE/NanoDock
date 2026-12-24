@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use rune::WindowHandle;
 use shell_compositor::{FocusDismissSubclass, HostBackdropController, MenuSurfaceSubclass, OutsideClickDismissGuard};
+use shell_ui::apps_launcher_classic::{ClassicState, EditHandler, Tile};
 use shell_ui::{
     AppsLauncherCategory, AppsLauncherItem, AppsLauncherState, GlobalSurfaceStyle,
-    POPOVER_SHADOW_MARGIN_DIP, UiLocale,
+    LauncherSortMode, POPOVER_SHADOW_MARGIN_DIP, UiLocale,
 };
 use shell_win32::dock_store::GlassStyle;
 use shell_win32::{
@@ -35,6 +36,19 @@ use super::hydration::{
 };
 use super::classic;
 use super::window::begin_open_latency_trace;
+
+struct OpenLauncherData {
+    waiting: bool,
+    expected_gen: u64,
+    all_items: Vec<AppsLauncherItem>,
+    recent_items: Vec<AppsLauncherItem>,
+    misses: Vec<LauncherIconMiss>,
+    priority_ids: Vec<String>,
+    sort_mode: LauncherSortMode,
+    scroll_mode: bool,
+    classic_state: Option<ClassicState>,
+    floating_layout: Option<(Vec<Tile>, EditHandler)>,
+}
 
 /// Live Win32 compositor, focus-dismiss subclass, and catalog/icon coordinator for the dedicated
 /// focusable `"apps_launcher"` Rune window.
@@ -251,6 +265,55 @@ impl AppsLauncherController {
             .unwrap_or_else(|| (runtime.merged_launcher_catalog(Vec::new()), self.fullscreen))
     }
 
+    fn prepare_open_launcher_data(
+        &mut self,
+        runtime: &Arc<ShellRuntime>,
+        start_pinned: &[String],
+        classic: Option<&classic::Config>,
+        locale: UiLocale,
+    ) -> OpenLauncherData {
+        let (mut catalog, waiting) = self.collect_open_catalog(runtime);
+        runtime.check_installed_apps_freshness_async();
+        let (path, per_page, doc) = classic::load_layout_and_merge_catalog(runtime, &mut catalog);
+        self.catalog = catalog.clone();
+        self.last_ranked_entries = catalog.clone();
+        let expected_gen = self.query_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let pinned_ids = runtime.pinned_app_id_set();
+        let (recents, recent_items, mut misses) = if self.fullscreen {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            super::catalog::collect_start_recents(
+                start_pinned, &catalog, &pinned_ids, runtime, &self.session_icons,
+            )
+        };
+        let recent_miss_ids: HashSet<String> = misses.iter().map(|m| m.app_id.clone()).collect();
+        let (all_items, grid_misses) =
+            build_apps_launcher_items_cached_only(&catalog, &pinned_ids, runtime, &self.session_icons);
+        misses.extend(grid_misses.into_iter().filter(|m| !recent_miss_ids.contains(&m.app_id)));
+        let (tiles, edit, final_layout) = classic::prepare_tiles_and_handler(
+            path, per_page, doc, &catalog, &all_items, locale, !waiting,
+        );
+        remap_misses_to_tile_order(&mut misses, &tiles);
+        let priority_ids = ordered_priority_app_ids(&tiles, &recents);
+        self.warm_priority_ids = priority_ids.clone();
+        let (classic_state, floating_layout) = match classic {
+            Some(c) => (Some(ClassicState::new(c.columns, c.rows, tiles, Some(edit))), None),
+            None => (None, Some((tiles, edit))),
+        };
+        OpenLauncherData {
+            waiting,
+            expected_gen,
+            all_items,
+            recent_items,
+            misses,
+            priority_ids,
+            sort_mode: classic::map_store_sort(final_layout.sort_mode()),
+            scroll_mode: final_layout.scroll_mode(),
+            classic_state,
+            floating_layout,
+        }
+    }
+
     fn open_impl(
         &mut self,
         state_opt: Option<&mut AppsLauncherState>,
@@ -290,35 +353,6 @@ impl AppsLauncherController {
         self.last_category = AppsLauncherCategory::All;
         self.visible_start_idx.store(0, Ordering::Release);
 
-        let (mut catalog, waiting_for_initial_scan) = self.collect_open_catalog(runtime);
-        runtime.check_installed_apps_freshness_async();
-        let (layout_path, per_page, layout_doc) =
-            classic::load_layout_and_merge_catalog(runtime, &mut catalog);
-        self.catalog = catalog.clone();
-        self.last_ranked_entries = catalog.clone();
-        let expected_gen = self.query_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-
-        let pinned_ids = runtime.pinned_app_id_set();
-        let (recents, recent_ui_items, mut misses) = if self.fullscreen {
-            (Vec::new(), Vec::new(), Vec::new())
-        } else {
-            super::catalog::collect_start_recents(
-                &preferences.start_menu_pinned_ids, &catalog, &pinned_ids, runtime, &self.session_icons,
-            )
-        };
-        let recent_miss_ids: HashSet<String> = misses.iter().map(|m| m.app_id.clone()).collect();
-        let (all_ui_items, grid_misses) = build_apps_launcher_items_cached_only(
-            &catalog,
-            &pinned_ids,
-            runtime,
-            &self.session_icons,
-        );
-        misses.extend(
-            grid_misses
-                .into_iter()
-                .filter(|m| !recent_miss_ids.contains(&m.app_id)),
-        );
-
         let locale = runtime.locale();
         let cfg = runtime.current_motion_config();
         let rm = runtime.effective_reduce_motion();
@@ -331,32 +365,13 @@ impl AppsLauncherController {
         } else {
             0.0
         };
-        let (built_tiles, edit_handler, final_layout) = classic::prepare_tiles_and_handler(
-            layout_path,
-            per_page,
-            layout_doc,
-            &catalog,
-            &all_ui_items,
-            locale,
-            !waiting_for_initial_scan,
+        let OpenLauncherData {
+            waiting: waiting_for_initial_scan, expected_gen, all_items: all_ui_items,
+            recent_items: recent_ui_items, misses, priority_ids, sort_mode, scroll_mode,
+            classic_state, floating_layout,
+        } = self.prepare_open_launcher_data(
+            runtime, &preferences.start_menu_pinned_ids, classic.as_ref(), locale,
         );
-        remap_misses_to_tile_order(&mut misses, &built_tiles);
-        let priority_ids = ordered_priority_app_ids(&built_tiles, &recents);
-        self.warm_priority_ids = priority_ids.clone();
-        let sort_mode = classic::map_store_sort(final_layout.sort_mode());
-        let scroll_mode = final_layout.scroll_mode();
-        let (classic_state, floating_layout) = match classic.clone() {
-            Some(c_cfg) => (
-                Some(shell_ui::apps_launcher_classic::ClassicState::new(
-                    c_cfg.columns,
-                    c_cfg.rows,
-                    built_tiles,
-                    Some(edit_handler),
-                )),
-                None,
-            ),
-            None => (None, Some((built_tiles, edit_handler))),
-        };
         let is_classic = classic_state.is_some();
         let (user_name, user_avatar) =
             super::window::load_start_menu_user_profile(is_classic, is_headless);
@@ -916,13 +931,7 @@ impl AppsLauncherController {
         clear_closed_launcher_state(state);
     }
 
-    pub fn close_with_state(&mut self, state: &mut AppsLauncherState, runtime: &ShellRuntime) {
-        if runtime.is_headless || self.hwnd == 0 {
-            self.close_immediate_with_state(state, runtime);
-            return;
-        }
-        let _stage = enter_ui_stage(UiStage::SpotlightToggle);
-        self.disarm_outside_click_dismiss_guard();
+    fn reset_close_session_state(&mut self) {
         self.set_open_state(false);
         self.query_gen.fetch_add(1, Ordering::AcqRel);
         self.pending_open = false;
@@ -933,6 +942,16 @@ impl AppsLauncherController {
         self.last_query.clear();
         self.last_category = AppsLauncherCategory::All;
         self.clear_closed_catalog();
+    }
+
+    pub fn close_with_state(&mut self, state: &mut AppsLauncherState, runtime: &ShellRuntime) {
+        if runtime.is_headless || self.hwnd == 0 {
+            self.close_immediate_with_state(state, runtime);
+            return;
+        }
+        let _stage = enter_ui_stage(UiStage::SpotlightToggle);
+        self.disarm_outside_click_dismiss_guard();
+        self.reset_close_session_state();
         if state.begin_close_animation() {
             runtime.set_apps_launcher_closing();
             self.closing_anim = true;
@@ -949,16 +968,7 @@ impl AppsLauncherController {
         let _stage = enter_ui_stage(UiStage::SpotlightToggle);
         self.disarm_outside_click_dismiss_guard();
         let was_open = self.is_open || self.pending_open || self.hwnd != 0;
-        self.set_open_state(false);
-        self.query_gen.fetch_add(1, Ordering::AcqRel);
-        self.pending_open = false;
-        self.pending_reveal_focus = false;
-        if let Some(sub) = self.focus_subclass.as_ref() {
-            sub.set_enabled(false);
-        }
-        self.last_query.clear();
-        self.last_category = AppsLauncherCategory::All;
-        self.clear_closed_catalog();
+        self.reset_close_session_state();
         if !was_open {
             return;
         }

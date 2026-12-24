@@ -207,7 +207,7 @@ pub(crate) fn search_builtin_cities_for_locale(
     scored.into_iter().take(6).map(|(_, c)| c).collect()
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn search_builtin_cities(query: &str) -> Vec<WeatherCityCandidate> {
     search_builtin_cities_for_locale(query, WidgetLocale::ZhCn)
 }

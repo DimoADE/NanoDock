@@ -487,8 +487,3 @@ pub fn build_inspector(state: &StudioState) -> El {
     }
     panel
 }
-
-#[allow(dead_code)]
-fn _inspector_theme_guard(theme: &MacTheme) -> MacTheme {
-    *theme
-}

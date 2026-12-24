@@ -2,34 +2,6 @@
 //! capture, 300ms Core Audio optimistic poll suppression, Volume HUD mutual exclusion, 20 DIP
 //! shadow margin geometry, and Desktop-focus MenuBar menu behavior.
 
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -53,14 +25,14 @@ use shell_win32::{
     ShellSettingsStore,
 };
 
-use layout::compute_shell_layout;
-use popovers::{
+use shell_app::layout::compute_shell_layout;
+use shell_app::popovers::{
     PopoverController, VolumeHudController, build_control_center_state, build_dock_app_menu_content,
     build_popover_callbacks, handle_menubar_trigger, switch_menubar_menu_in_place,
     volume_scalar_from_slider_rect_x_dip,
 };
-use spotlight::SpotlightController;
-use state::{ShellRuntime, UiIconStore, VOLUME_USER_OVERRIDE_MS, VolumeOverrideTracker};
+use shell_app::spotlight::SpotlightController;
+use shell_app::state::{ShellRuntime, UiIconStore, VOLUME_USER_OVERRIDE_MS, VolumeOverrideTracker};
 
 struct TempFilesGuard(Vec<PathBuf>);
 
@@ -939,7 +911,7 @@ fn dock_nanodock_menu_uses_safe_quit_and_omits_new_window_and_bottom_quit() {
 
 #[test]
 fn notification_center_grouping_icons_expand_group_dismiss_and_clear_all_end_to_end() {
-    use crate::popovers::build_notification_center_state;
+    use shell_app::popovers::build_notification_center_state;
     use shell_ui::{compute_popover_size_dip, group_notification_items};
 
     let h = build_test_harness("nc_e2e");
@@ -955,7 +927,7 @@ fn notification_center_grouping_icons_expand_group_dismiss_and_clear_all_end_to_
                      body: &str,
                      icon_key: &str,
                      icon_rgba: Option<(u32, u32, Vec<u8>)>,
-                     ft: i64| crate::os_services::SystemNotificationItem {
+                     ft: i64| shell_app::os_services::SystemNotificationItem {
         id,
         group_key: group_key.to_string(),
         app_id: app_id.to_string(),
@@ -975,7 +947,7 @@ fn notification_center_grouping_icons_expand_group_dismiss_and_clear_all_end_to_
 
     {
         let mut guard = rt.last_notifications.write().unwrap();
-        guard.source = crate::os_services::NotificationDataSource::WinRtListener;
+        guard.source = shell_app::os_services::NotificationDataSource::WinRtListener;
         guard.items = vec![
             make_item(
                 10,

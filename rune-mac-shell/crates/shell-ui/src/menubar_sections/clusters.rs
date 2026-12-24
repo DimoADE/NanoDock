@@ -62,7 +62,6 @@ static MONITOR_ICON: Icon = Icon {
 
 /// Crisp monochrome crescent moon icon rendered left of the clock when Do Not Disturb is active,
 /// centered strictly at `(12.00, 12.00)` on a unified `24×24` canvas (`[3.54, 20.46]²`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) static DND_MOON_ICON: Icon = Icon {
     name: "menubar-dnd-moon",
     view: 24.0,

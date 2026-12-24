@@ -1,8 +1,67 @@
 use rune::Pixels;
 use rune::render::Gpu;
+use shell_ui::optical_lab::spec::LiquidGlassUniforms;
 
-use super::super::spec::LiquidGlassUniforms;
 use super::{LAB_LOUPE_PX, LAB_SHADER_WGSL};
+
+/// `bytemuck::Pod` mirror of [`LiquidGlassUniforms`] (96 bytes, 16-byte aligned) so `shell-ui`
+/// stays completely free of `bytemuck` while GPU uploads remain `#![forbid(unsafe_code)]`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct LiquidGlassGpuUniforms {
+    pub rect_center: [f32; 2],
+    pub half_size: [f32; 2],
+    pub viewport_size: [f32; 2],
+    pub corner_radius: f32,
+    pub squircle_n: f32,
+    pub bezel_width_px: f32,
+    pub glass_thickness_px: f32,
+    pub ior: f32,
+    pub dispersion: f32,
+    pub lip_mix: f32,
+    pub frost_mix: f32,
+    pub tint_alpha: f32,
+    pub light_angle_rad: f32,
+    pub specular_opacity: f32,
+    pub specular_falloff: f32,
+    pub specular_saturation: f32,
+    pub opposite_rim_gain: f32,
+    pub profile_mode: u32,
+    pub debug_view: u32,
+    pub arrow_packed_side: u32,
+    pub arrow_offset_px: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<LiquidGlassGpuUniforms>() == 96);
+
+impl From<LiquidGlassUniforms> for LiquidGlassGpuUniforms {
+    #[inline]
+    fn from(u: LiquidGlassUniforms) -> Self {
+        Self {
+            rect_center: u.rect_center,
+            half_size: u.half_size,
+            viewport_size: u.viewport_size,
+            corner_radius: u.corner_radius,
+            squircle_n: u.squircle_n,
+            bezel_width_px: u.bezel_width_px,
+            glass_thickness_px: u.glass_thickness_px,
+            ior: u.ior,
+            dispersion: u.dispersion,
+            lip_mix: u.lip_mix,
+            frost_mix: u.frost_mix,
+            tint_alpha: u.tint_alpha,
+            light_angle_rad: u.light_angle_rad,
+            specular_opacity: u.specular_opacity,
+            specular_falloff: u.specular_falloff,
+            specular_saturation: u.specular_saturation,
+            opposite_rim_gain: u.opposite_rim_gain,
+            profile_mode: u.profile_mode,
+            debug_view: u.debug_view,
+            arrow_packed_side: u.arrow_packed_side,
+            arrow_offset_px: u.arrow_offset_px,
+        }
+    }
+}
 
 /// Number of multi-level Dual-Kawase pyramid mip levels (`1x`, `1/2x`, `1/4x`, `1/8x`, `1/16x`)
 /// supporting full-radius Gaussian blurs (`sigma = 0..160 px`) with zero kernel truncation.
@@ -115,7 +174,7 @@ impl StageGpuTargets {
         let glass_ubuf = create_empty_uniform_buf(
             &ctx.device,
             "glass-u",
-            std::mem::size_of::<LiquidGlassUniforms>() as u64,
+            std::mem::size_of::<LiquidGlassGpuUniforms>() as u64,
         );
         let aux_ubuf = create_empty_uniform_buf(
             &ctx.device,
@@ -433,7 +492,7 @@ impl OpticalGpuContext {
             1_024.min(adapter_limits.max_non_sampler_bindings);
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("shell-ui-optical-lab"),
+            label: Some("shell-gpu-preview-optical-lab"),
             required_features: wgpu::Features::empty(),
             required_limits,
             memory_hints: wgpu::MemoryHints::Manual {
@@ -481,7 +540,7 @@ impl OpticalGpuContext {
                 tex_entry(0),
                 tex_entry(1),
                 sampler_entry(2),
-                uniform_entry(3, std::mem::size_of::<LiquidGlassUniforms>() as u64),
+                uniform_entry(3, std::mem::size_of::<LiquidGlassGpuUniforms>() as u64),
                 uniform_entry(4, std::mem::size_of::<StageAuxUniforms>() as u64),
             ],
         });

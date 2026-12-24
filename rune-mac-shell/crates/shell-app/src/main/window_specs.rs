@@ -20,7 +20,7 @@ use crate::app::dock_compositor::{
 };
 use crate::app::event_loop::apply_live_display_layout;
 use crate::app::tray_hover::TrayHoverSessionState;
-use crate::layout::compute_shell_layout_from_metrics;
+use crate::layout::{ShellWindowLayout, compute_shell_layout_from_metrics};
 use crate::popovers::{ToastBannerController, VolumeHudController};
 use crate::spotlight::SpotlightController;
 use crate::state::ShellRuntime;
@@ -29,6 +29,149 @@ use crate::watchdog::{UiStage, enter_ui_stage};
 use super::host_bundle::ShellHostBundle;
 use super::startup::StartupLaunchConfig;
 use super::surface_apps::ShellSurfaceApps;
+
+struct CoreOverlayApps {
+    popover: App<PopoverState>,
+    spotlight: App<SpotlightState>,
+    apps_launcher: App<AppsLauncherState>,
+    volume_hud: App<PopoverState>,
+}
+
+fn push_core_overlay_window_specs(
+    windows: &mut Vec<AnyWindowSpec>,
+    is_headless: bool,
+    use_layout_px: bool,
+    launch_cfg: &StartupLaunchConfig,
+    layout: ShellWindowLayout,
+    popover_size_dip: (f32, f32),
+    apps: CoreOverlayApps,
+) {
+    let popover_initially_visible = !launch_cfg.is_virtual_desktop
+        && launch_cfg.targeted_window.as_deref() == Some("popover");
+    let spotlight_initially_visible = !launch_cfg.is_virtual_desktop
+        && launch_cfg.targeted_window.as_deref() == Some("spotlight");
+    let apps_launcher_initially_visible = !launch_cfg.is_virtual_desktop
+        && launch_cfg.targeted_window.as_deref() == Some("apps_launcher");
+
+    let headless_popover_size_px = (is_headless && use_layout_px).then(|| {
+        let scale = (layout.scale as f32).max(0.5);
+        (
+            (popover_size_dip.0 * scale).ceil().max(1.0) as u32,
+            (popover_size_dip.1 * scale).ceil().max(1.0) as u32,
+        )
+    });
+    windows.push(
+        WindowSpec::from_app("popover", apps.popover)
+            .options(shell_overlay_window_options(
+                layout.monitor_origin,
+                headless_popover_size_px,
+                true, // WS_EX_NOACTIVATE: never steals focus from foreground apps
+                popover_initially_visible,
+            ))
+            .boxed(),
+    );
+    windows.push(
+        WindowSpec::from_app("spotlight", apps.spotlight)
+            .options(shell_overlay_window_options(
+                layout.monitor_origin,
+                (is_headless && use_layout_px).then_some(layout.initial_spotlight_size_px()),
+                false, // Focusable: Spotlight accepts immediate keyboard input!
+                spotlight_initially_visible,
+            ))
+            .boxed(),
+    );
+    windows.push(
+        WindowSpec::from_app("apps_launcher", apps.apps_launcher)
+            .options(shell_overlay_window_options(
+                layout.monitor_origin,
+                None,
+                false, // Focusable: Apps Launcher accepts search & arrow-key input
+                apps_launcher_initially_visible,
+            ))
+            .boxed(),
+    );
+    windows.push(
+        WindowSpec::from_app("volume_hud", apps.volume_hud)
+            .options(shell_overlay_window_options(
+                layout.monitor_origin,
+                None,
+                true, // WS_EX_NOACTIVATE: Tahoe Volume HUD never steals keyboard focus
+                false,
+            ))
+            .boxed(),
+    );
+}
+
+fn push_secondary_app_window_specs(
+    windows: &mut Vec<AnyWindowSpec>,
+    is_headless: bool,
+    launch_cfg: &StartupLaunchConfig,
+    runtime: &Arc<ShellRuntime>,
+    hosts: &ShellHostBundle,
+    desktop_widgets_controller: &Arc<Mutex<crate::widgets::DesktopWidgetsController>>,
+) {
+    windows.push(crate::settings_window::window_spec(
+        runtime,
+        &hosts.popover_controller,
+        &hosts.spotlight_controller,
+        launch_cfg.targeted_window.as_deref() == Some("settings"),
+    ));
+    windows.push(crate::monitor_window::window_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("monitor"),
+        launch_cfg.open_monitor_on_start,
+    ));
+    windows.push(crate::search_window::window_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("search"),
+    ));
+    windows.push(crate::settings_window::gallery_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("widget_library"),
+        desktop_widgets_controller,
+    ));
+    windows.push(crate::apps_launcher::add_apps_dialog_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("add_apps_dialog"),
+    ));
+    windows.push(crate::onboarding_window::window_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("onboarding"),
+    ));
+    windows.push(crate::updater::update_prompt_window_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("update_prompt"),
+    ));
+    windows.push(crate::radial_menu::radial_menu_window_spec(
+        runtime,
+        is_headless,
+        launch_cfg.targeted_window.as_deref() == Some("radial_menu"),
+    ));
+    windows.push(crate::files_window::window_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("files"),
+        (
+            runtime.effective_dark_theme(),
+            runtime.effective_reduce_transparency(),
+        ),
+        is_headless,
+        launch_cfg.targeted_scene.as_deref(),
+    ));
+    windows.extend(crate::archive_window::window_specs(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("archive"),
+        launch_cfg.targeted_window.as_deref() == Some("archive_wizard"),
+        launch_cfg.targeted_window.as_deref() == Some("archive_hud"),
+        is_headless,
+        launch_cfg.targeted_scene.as_deref(),
+    ));
+    windows.push(crate::appmgr_window::window_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("app_manager"),
+        is_headless,
+        launch_cfg.targeted_scene.as_deref(),
+    ));
+}
 
 /// Builds all Rune [`AnyWindowSpec`] descriptors with Win32 compositor HWND attachment and
 /// `.windowless().release_gpu_when_closed()` hooks for secondary overlays.
@@ -43,12 +186,6 @@ pub(super) fn build_all_window_specs(
     // drive physical surface dimensions; in live and `--desktop` modes use exact `layout`.
     let use_layout_px =
         !is_headless || launch_cfg.is_virtual_desktop || launch_cfg.requested_size_dip.is_none();
-    let popover_initially_visible = !launch_cfg.is_virtual_desktop
-        && launch_cfg.targeted_window.as_deref() == Some("popover");
-    let spotlight_initially_visible = !launch_cfg.is_virtual_desktop
-        && launch_cfg.targeted_window.as_deref() == Some("spotlight");
-    let apps_launcher_initially_visible = !launch_cfg.is_virtual_desktop
-        && launch_cfg.targeted_window.as_deref() == Some("apps_launcher");
 
     let layout = surface.layout;
     let runtime = surface.runtime;
@@ -96,115 +233,29 @@ pub(super) fn build_all_window_specs(
             )
         };
 
-    let headless_popover_size_px = (is_headless && use_layout_px).then(|| {
-        let scale = (layout.scale as f32).max(0.5);
-        (
-            (surface.popover_size_dip.0 * scale).ceil().max(1.0) as u32,
-            (surface.popover_size_dip.1 * scale).ceil().max(1.0) as u32,
-        )
-    });
-    let popover_window = WindowSpec::from_app("popover", popover_app)
-        .options(shell_overlay_window_options(
-            layout.monitor_origin,
-            headless_popover_size_px,
-            true, // WS_EX_NOACTIVATE: never steals focus from foreground apps
-            popover_initially_visible,
-        ))
-        .boxed();
-
-    let spotlight_window = WindowSpec::from_app("spotlight", spotlight_app)
-        .options(shell_overlay_window_options(
-            layout.monitor_origin,
-            (is_headless && use_layout_px).then_some(layout.initial_spotlight_size_px()),
-            false, // Focusable: Spotlight accepts immediate keyboard input!
-            spotlight_initially_visible,
-        ))
-        .boxed();
-
-    let apps_launcher_window = WindowSpec::from_app("apps_launcher", apps_launcher_app)
-        .options(shell_overlay_window_options(
-            layout.monitor_origin,
-            None,
-            false, // Focusable: Apps Launcher accepts search & arrow-key input
-            apps_launcher_initially_visible,
-        ))
-        .boxed();
-
-    let volume_hud_window = WindowSpec::from_app("volume_hud", volume_hud_app)
-        .options(shell_overlay_window_options(
-            layout.monitor_origin,
-            None,
-            true, // WS_EX_NOACTIVATE: Tahoe Volume HUD never steals keyboard focus
-            false,
-        ))
-        .boxed();
-
-    let mut windows = vec![
-        menubar_window,
-        dock_window,
-        popover_window,
-        spotlight_window,
-        apps_launcher_window,
-        volume_hud_window,
-    ];
-    windows.push(crate::settings_window::window_spec(
-        &runtime,
-        &hosts.popover_controller,
-        &hosts.spotlight_controller,
-        launch_cfg.targeted_window.as_deref() == Some("settings"),
-    ));
-    windows.push(crate::monitor_window::window_spec(
-        &runtime,
-        launch_cfg.targeted_window.as_deref() == Some("monitor"),
-        launch_cfg.open_monitor_on_start,
-    ));
-    windows.push(crate::search_window::window_spec(
-        &runtime,
-        launch_cfg.targeted_window.as_deref() == Some("search"),
-    ));
-    windows.push(crate::settings_window::gallery_spec(&runtime,
-        launch_cfg.targeted_window.as_deref()==Some("widget_library"),&desktop_widgets_controller));
-    windows.push(crate::apps_launcher::add_apps_dialog_spec(
-        &runtime,
-        launch_cfg.targeted_window.as_deref() == Some("add_apps_dialog"),
-    ));
-    windows.push(crate::onboarding_window::window_spec(
-        &runtime,
-        launch_cfg.targeted_window.as_deref() == Some("onboarding"),
-    ));
-    windows.push(crate::updater::update_prompt_window_spec(
-        &runtime,
-        launch_cfg.targeted_window.as_deref() == Some("update_prompt"),
-    ));
-    windows.push(crate::radial_menu::radial_menu_window_spec(
-        &runtime,
+    let mut windows = vec![menubar_window, dock_window];
+    push_core_overlay_window_specs(
+        &mut windows,
         is_headless,
-        launch_cfg.targeted_window.as_deref() == Some("radial_menu"),
-    ));
-    windows.push(crate::files_window::window_spec(
-        &runtime,
-        launch_cfg.targeted_window.as_deref() == Some("files"),
-        (
-            runtime.effective_dark_theme(),
-            runtime.effective_reduce_transparency(),
-        ),
+        use_layout_px,
+        launch_cfg,
+        layout,
+        surface.popover_size_dip,
+        CoreOverlayApps {
+            popover: popover_app,
+            spotlight: spotlight_app,
+            apps_launcher: apps_launcher_app,
+            volume_hud: volume_hud_app,
+        },
+    );
+    push_secondary_app_window_specs(
+        &mut windows,
         is_headless,
-        launch_cfg.targeted_scene.as_deref(),
-    ));
-    windows.extend(crate::archive_window::window_specs(
+        launch_cfg,
         &runtime,
-        launch_cfg.targeted_window.as_deref() == Some("archive"),
-        launch_cfg.targeted_window.as_deref() == Some("archive_wizard"),
-        launch_cfg.targeted_window.as_deref() == Some("archive_hud"),
-        is_headless,
-        launch_cfg.targeted_scene.as_deref(),
-    ));
-    windows.push(crate::appmgr_window::window_spec(
-        &runtime,
-        launch_cfg.targeted_window.as_deref() == Some("app_manager"),
-        is_headless,
-        launch_cfg.targeted_scene.as_deref(),
-    ));
+        hosts,
+        &desktop_widgets_controller,
+    );
     if let Some(tb_app) = toast_banner_app {
         let toast_banner_window = WindowSpec::from_app("toast_banner", tb_app)
             .options(shell_overlay_window_options(

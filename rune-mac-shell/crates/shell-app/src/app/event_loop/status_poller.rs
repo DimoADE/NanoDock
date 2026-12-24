@@ -173,13 +173,10 @@ fn sync_status_clock_tick(
 ) {
     // Lightweight local clock tick (`GetLocalTime`, < 0.05 ms; zero hardware audio,
     // battery, Wi-Fi, Bluetooth, or GSMTC polling — all driven by `OsServicesHub`).
-    let formatted_datetime = runtime
-        .settings_store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .settings()
-        .preferences
-        .clock_text(ui_to_system_locale(locale));
+    let formatted_datetime = shell_win32::format_preferences_clock_text(
+        &runtime.settings_arc().preferences,
+        ui_to_system_locale(locale),
+    );
     let clock_dirty = last_clock_sig
         .as_ref()
         .is_none_or(|(prev_loc, prev_dt)| *prev_loc != locale || *prev_dt != formatted_datetime);

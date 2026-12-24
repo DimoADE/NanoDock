@@ -7,6 +7,8 @@ use crate::*;
 fn redline_pure_ui_crates_have_zero_windows_dependencies() {
     let crates_dir = workspace_crates_dir();
     let pure_crates = [
+        ("nano-core", "src/lib.rs"),
+        ("nano-config", "src/lib.rs"),
         ("shell-ui", "src/lib.rs"),
         ("macos-kit", "src/lib.rs"),
         ("macos-kit-studio", "src/main.rs"),
@@ -344,6 +346,159 @@ fn redline_widget_dual_rune_and_sandbox_isolation() {
     assert!(
         violations.is_empty(),
         "widget dual-rune / sandbox isolation violated: {violations:?}"
+    );
+}
+
+/// Wave 1 Gate: `shell-ui` stays strictly pure declarative UI without `wgpu`, `bytemuck`,
+/// or `pollster` dependencies (all offscreen GPU preview pipelines live in `shell-gpu-preview`).
+#[test]
+fn redline_shell_ui_zero_gpu_wgpu_dependencies() {
+    let crates_dir = workspace_crates_dir();
+    let ui_toml = strip_toml_comments(
+        &fs::read_to_string(crates_dir.join("shell-ui").join("Cargo.toml"))
+            .expect("shell-ui Cargo.toml"),
+    );
+    let mut violations = Vec::new();
+    for forbidden in ["wgpu", "bytemuck", "pollster"] {
+        for (idx, raw) in ui_toml.lines().enumerate() {
+            let line = raw.trim();
+            if let Some((key, _)) = line.split_once('=')
+                && key.trim().trim_matches('"').trim_matches('\'') == forbidden
+            {
+                violations.push(format!(
+                    "crates/shell-ui/Cargo.toml:{}: forbidden GPU preview dep `{forbidden}` in pure shell-ui",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "shell-ui GPU isolation redline violated: {violations:?}"
+    );
+}
+
+/// Wave 1 Gate: Lower-layer platform, contract, and backend crates must never introduce reverse
+/// dependencies (including `[dev-dependencies]`) on `shell-ui`, `rune`, `shell-compositor`, or
+/// `macos-kit`.
+#[test]
+fn redline_lower_crates_forbid_reverse_ui_dev_dependencies() {
+    let crates_dir = workspace_crates_dir();
+    let lower_crates = [
+        "nano-core",
+        "nano-config",
+        "shell-win32",
+        "shell-search",
+        "shell-sysmon",
+        "shell-archive",
+        "shell-files",
+        "shell-appmgr",
+        "shell-capture",
+        "shell-island-core",
+        "shell-island-shelf",
+        "shell-island-mail",
+        "shell-island-daily",
+        "shell-island-ai",
+        "shell-island-sense",
+        "nanosearch-svc",
+        "nanodock-bridge",
+        "tray-tap-dll",
+    ];
+    let forbidden_deps = ["shell-ui", "rune", "shell-compositor", "macos-kit", "shell-gpu-preview"];
+    let mut violations = Vec::new();
+
+    for crate_name in lower_crates {
+        let toml_path = crates_dir.join(crate_name).join("Cargo.toml");
+        let clean = strip_toml_comments(
+            &fs::read_to_string(&toml_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", toml_path.display())),
+        );
+        let mut in_deps = false;
+        for (idx, raw) in clean.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let header = line.trim_matches(|c| c == '[' || c == ']').trim();
+                in_deps = header == "dependencies"
+                    || header == "dev-dependencies"
+                    || header == "build-dependencies"
+                    || header.ends_with(".dependencies")
+                    || header.ends_with(".dev-dependencies")
+                    || header.ends_with(".build-dependencies");
+                continue;
+            }
+            if !in_deps {
+                continue;
+            }
+            if let Some((key, _)) = line.split_once('=') {
+                let dep = key.trim().trim_matches('"').trim_matches('\'');
+                if forbidden_deps.contains(&dep) {
+                    violations.push(format!(
+                        "crates/{crate_name}/Cargo.toml:{}: forbidden reverse UI/compositor dependency `{dep}`",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "lower-crate reverse dependency redline violated: {violations:?}"
+    );
+}
+
+/// Wave 1 Gate: Ratchet `#[allow(dead_code)]` occurrences across every workspace crate so dead
+/// code suppressions can only shrink over time and never grow back.
+#[test]
+fn redline_dead_code_allow_ratchet() {
+    let crates_dir = workspace_crates_dir();
+    let ceilings: &[(&str, usize)] = &[
+        ("macos-optical", 1),
+        ("nanosearch-svc", 1),
+        ("shell-ui", 2),
+        ("shell-win32", 6),
+        ("shell-app", 226),
+    ];
+
+    let mut violations = Vec::new();
+    for entry in fs::read_dir(&crates_dir).expect("read crates dir").flatten() {
+        let crate_dir = entry.path();
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let Some(crate_name) = crate_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let src_dir = crate_dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_prod_rs_files(&src_dir, &mut files);
+        let mut count = 0usize;
+        for file in files {
+            let prod = strip_comments_and_inline_tests(
+                &fs::read_to_string(&file).expect("read crate production .rs"),
+            );
+            count += prod.matches("allow(dead_code)").count();
+        }
+        let ceiling = ceilings
+            .iter()
+            .find(|(k, _)| *k == crate_name)
+            .map_or(0, |(_, v)| *v);
+        if count > ceiling {
+            violations.push(format!(
+                "crates/{crate_name}: {count} `allow(dead_code)` attributes exceed Wave 1 ratchet ceiling {ceiling}"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "dead_code allow ratchet violated: {violations:?}"
     );
 }
 

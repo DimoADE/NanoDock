@@ -4,20 +4,20 @@
 use bytemuck::{Pod, Zeroable};
 use rune::render::Gpu;
 
-use super::fan_layout::{
+use shell_ui::stage_manager::fan_layout::{
     StageFanCardInput, StageFanGroupParams, solve_stage_fan_group,
 };
-use super::fsm_types::StageAnimMode;
-use super::layout::{
+use shell_ui::stage_manager::fsm_types::StageAnimMode;
+use shell_ui::stage_manager::layout::{
     STAGE_BADGE_QUAD_PAD_RATIO, STAGE_CARD_CORNER_RADIUS_SIDE_DIP, STAGE_CARD_SHADOW_MARGIN_DIP,
     StageBadgeInput, StageCardInput, compute_group_badges_layout_with_card,
     compute_group_cards_layout,
 };
-use super::matrix3d::{
-    Rect2D, STAGE_PERSPECTIVE_D_DIP, SidebarEdge, GroupPose3D, compute_group_pose,
+use shell_ui::stage_manager::matrix3d::{
+    GroupPose3D, Rect2D, STAGE_PERSPECTIVE_D_DIP, SidebarEdge, compute_group_pose,
     compute_sidebar_slot_rects,
 };
-use super::{BADGE_ICON_WGSL, CARD_3D_WGSL};
+use shell_ui::stage_manager::{BADGE_ICON_WGSL, CARD_3D_WGSL};
 
 /// Configuration for rendering an offscreen Stage Manager M1 verification snapshot.
 #[derive(Clone, Copy, Debug)]

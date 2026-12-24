@@ -1,7 +1,7 @@
 use super::super::colors::FigmaBlendMode;
 use super::super::sizes::{
-    ALERT_CORNER_RADIUS_DIP, DOCK_CORNER_RADIUS_DIP, MENU_CORNER_RADIUS_DIP,
-    NOTIFICATION_CORNER_RADIUS_DIP, POPOVER_CORNER_RADIUS_DIP,
+    ALERT_CORNER_RADIUS_DIP, MENU_CORNER_RADIUS_DIP, NOTIFICATION_CORNER_RADIUS_DIP,
+    POPOVER_CORNER_RADIUS_DIP, UIKIT_55PT_DOCK_CORNER_RADIUS_DIP,
 };
 
 /// A single sRGB fill layer inside a Figma `Liquid Glass` `Fill + Shadow` stack.
@@ -313,7 +313,7 @@ pub const LIQUID_GLASS_PRESETS: [LiquidGlassPreset; 9] = [
         light_intensity: 0.10,
         dispersion: 0.20,
         splay: 0.20,
-        default_radius: DOCK_CORNER_RADIUS_DIP,
+        default_radius: UIKIT_55PT_DOCK_CORNER_RADIUS_DIP,
         corner_smoothing: 0.6,
         shell_corner_smoothing: 0.6,
         light_base_layers: &[

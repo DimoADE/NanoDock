@@ -17,10 +17,9 @@ use crate::{
         ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA,
         ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH,
         ISLAND_PAGE_MAIL, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
-        ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, IslandAlign, IslandColorScheme,
-        IslandDockMode, IslandExpandTrigger, IslandMediaActivity, IslandNetworkActivity,
-        IslandPhase, IslandPluginCard, IslandShapeStyle, IslandStyleMode, NanoIslandConfig,
-        NanoIslandState, NanoIslandV2Config, compute_oled_shift_dip,
+        ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, IslandAlign, IslandDockMode,
+        IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandPluginCard,
+        NanoIslandConfig, NanoIslandState, NanoIslandV2Config, compute_oled_shift_dip,
     },
 };
 
@@ -701,29 +700,12 @@ pub(super) const LIVE_PREVIEW_DEFAULT_STAGE: (f32, f32) = (408.0, 420.0);
 
 fn build_island_config(cfg: &GalleryIslandSettings, canvas_w: f32) -> NanoIslandConfig {
     let preview_scale = ((canvas_w / 460.0) * 100.0).round().clamp(80.0, 96.0) as u32;
-    NanoIslandConfig {
-        shape_style: IslandShapeStyle::from_pref(cfg.shape_style),
-        style_mode: IslandStyleMode::from_pref(cfg.style_mode),
-        color_scheme: IslandColorScheme::from_pref(cfg.color_scheme),
-        dock_mode: IslandDockMode::TopMenubarFusion,
-        horizontal_align: IslandAlign::Center,
-        scale_percent: preview_scale,
-        expand_trigger: IslandExpandTrigger::from_pref(cfg.expand_trigger),
-        hover_expand_delay_ms: cfg.hover_expand_delay_ms.clamp(100, 800),
-        wheel_switch_enabled: cfg.wheel_switch_enabled,
-        auto_hide: false,
-        auto_hide_delay_secs: cfg.auto_hide_delay_secs.clamp(2, 30),
-        hide_in_fullscreen: cfg.hide_in_fullscreen,
-        hide_when_maximized: cfg.hide_when_maximized,
-        enable_liquid_bridge: cfg.enable_liquid_bridge,
-        show_media_lyrics: cfg.show_media_lyrics,
-        show_network_speed: cfg.show_network_speed,
-        show_system_hud: cfg.show_system_hud,
-        media_source_mode: cfg.media_source_mode,
-        media_lyric_font_size: cfg.media_lyric_font_size.clamp(10, 18),
-        media_lyric_offset_ms: cfg.media_lyric_offset_ms.clamp(-5000, 5000),
-        media_online_lyrics: cfg.media_online_lyrics,
-    }
+    let mut out = NanoIslandConfig::from_preferences(cfg);
+    out.dock_mode = IslandDockMode::TopMenubarFusion;
+    out.horizontal_align = IslandAlign::Center;
+    out.scale_percent = preview_scale;
+    out.auto_hide = false;
+    out
 }
 
 /// Hydrates a brand-new real interactive [`NanoIslandState`] for the Widget Gallery live preview
@@ -774,11 +756,10 @@ pub(super) fn apply_settings_to_live_island(
 ) {
     let locale_changed = island.locale != locale;
     island.config = build_island_config(cfg, canvas_size.0);
-    island.v2 = cfg.to_v2_config();
+    island.v2 = super::gallery_island::gallery_settings_to_v2_config(cfg);
     if let Some(page_id) = forced_page {
         force_preview_page_visible(&mut island.v2, page_id);
     }
-    island.enabled_catalog_cards = Vec::new();
     island.actually_flush = true;
     island.blur_percent = blur_percent;
     island.oled_shift_dip = if cfg.oled_pixel_shift {

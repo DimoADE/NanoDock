@@ -2,43 +2,18 @@
 //! background workers + simulated UI thread ticks, merge `force_zorder_check` cleanly,
 //! clamp coordinates on display layout changes, and are excluded by Stage Manager eligibility.
 
-#[allow(dead_code)]
-#[path = "../src/genie_actor/mod.rs"]
-mod genie_actor;
-#[allow(dead_code)]
-#[path = "../src/layout/mod.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/multi_monitor.rs"]
-mod multi_monitor;
-#[allow(dead_code)]
-#[path = "../src/os_services/mod.rs"]
-mod os_services;
-#[allow(dead_code)]
-#[path = "../src/popovers/mod.rs"]
-mod popovers;
-#[allow(dead_code)]
-#[path = "../src/spotlight.rs"]
-mod spotlight;
-#[allow(dead_code)]
-#[path = "../src/state/mod.rs"]
-mod state;
-#[allow(dead_code)]
-#[path = "../src/watchdog.rs"]
-mod watchdog;
-#[allow(dead_code)]
-#[path = "../src/widgets/mod.rs"]
-mod widgets;
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use layout::compute_shell_layout;
-use os_services::stage_manager::filter::{
+use shell_app::layout::compute_shell_layout;
+use shell_app::os_services::stage_manager::filter::{
     WindowEligibility, WindowFilterInput, classify_window_eligibility,
 };
+use shell_app::popovers;
+use shell_app::state::{ShellRuntime, UiIconStore};
+use shell_app::widgets::{self, DesktopWidgetsController};
 use rune::{App, AppSpec};
 use shell_compositor::{DesktopWidgetsSurfaceTarget, DesktopWidgetsSurfaceWakeHandle, RectPx};
 use shell_ui::{
@@ -48,8 +23,6 @@ use shell_ui::{
     spotlight_view,
 };
 use shell_win32::{PinStore, ShellSettingsStore};
-use state::{ShellRuntime, UiIconStore};
-use widgets::DesktopWidgetsController;
 
 struct TempFilesGuard(Vec<PathBuf>);
 

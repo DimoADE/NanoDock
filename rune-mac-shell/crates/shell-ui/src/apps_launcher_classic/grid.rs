@@ -155,15 +155,6 @@ impl Grid {
         )
     }
 
-    /// Hit-test for dropping a dragged item across the entire cell grid.
-    /// Returns `(slot_index, is_merge_center)`.
-    #[allow(dead_code)]
-    pub fn hit(self, [x, y]: [f32; 2]) -> Option<(usize, bool)> {
-        let cell = self.hit_cell([x, y])?;
-        let center = (cell.fx - 0.5).abs() < 0.24 && (cell.fy - 0.44).abs() < 0.28;
-        Some((cell.slot, center))
-    }
-
     /// Fractional hit-test in paged grid coordinates, returning exact cell coordinates for the
     /// drag-reorder & folder-merge state machine.
     pub fn hit_cell(self, [x, y]: [f32; 2]) -> Option<super::reorder::CellHit> {

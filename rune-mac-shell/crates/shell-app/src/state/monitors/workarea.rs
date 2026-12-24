@@ -104,7 +104,7 @@ where
 }
 
 impl ShellRuntime {
-    pub(crate) fn set_tray_covering_windows(&self, windows: HashMap<isize, isize>) {
+    pub fn set_tray_covering_windows(&self, windows: HashMap<isize, isize>) {
         *self
             .workarea_state
             .tray_covering_windows
@@ -114,7 +114,7 @@ impl ShellRuntime {
 
     /// A location probe describes only its HWND. Other windows on the same
     /// display keep their reservation policy until they change or disappear.
-    pub(crate) fn update_tray_covering_window(
+    pub fn update_tray_covering_window(
         &self,
         hwnd: isize,
         monitor: isize,
@@ -142,7 +142,7 @@ impl ShellRuntime {
     }
 
     /// A floating window taking focus leaves the browser underneath at the Dock edge.
-    pub(crate) fn should_dodge_dock_on_monitor(
+    pub fn should_dodge_dock_on_monitor(
         &self,
         monitor: isize,
         mode: MonitorWindowMode,
@@ -351,8 +351,7 @@ impl ShellRuntime {
         );
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn request_workarea_setup_with_runner<R>(
+    pub fn request_workarea_setup_with_runner<R>(
         self: &Arc<Self>,
         stop_flag: Option<Arc<AtomicBool>>,
         allow_headless_for_test: bool,

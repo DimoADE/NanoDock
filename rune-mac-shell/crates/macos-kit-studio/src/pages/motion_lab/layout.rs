@@ -6,7 +6,8 @@ use macos_kit::tokens::colors::srgb_rgba;
 use macos_kit::tokens::typography::{MacTextRole, MacTypography};
 use macos_kit::{ControlSize, GlassBackdropMode, MacLanguage, MacTheme, SurfaceContext};
 use rune::{Color, El, Spring, Tx, col, el, row, text};
-use shell_ui::optical_lab::{LabBackdropKind, LabSpecimenKind, render_lab_stage_and_loupe};
+use shell_gpu_preview::optical_lab::render_lab_stage_and_loupe;
+use shell_ui::optical_lab::{LabBackdropKind, LabSpecimenKind};
 
 use crate::state::StudioState;
 

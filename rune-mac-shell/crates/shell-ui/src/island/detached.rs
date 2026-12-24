@@ -87,7 +87,6 @@ pub struct DetachedIslandState {
     pub album_accent_rgb: Option<[u8; 3]>,
     pub hub_summary: Option<String>,
     pub hub: shell_island_core::IslandHubSnapshot,
-    pub enabled_catalog_cards: Vec<String>,
     pub show_lyrics_panel: bool,
     pub media_volume_open: bool,
     pub media_lyric_font_size: u32,
@@ -126,7 +125,6 @@ impl DetachedIslandState {
             album_accent_rgb: None,
             hub_summary: None,
             hub: shell_island_core::IslandHubSnapshot::default(),
-            enabled_catalog_cards: Vec::new(),
             show_lyrics_panel: false,
             media_volume_open: false,
             media_lyric_font_size: 12,
@@ -399,7 +397,6 @@ fn build_detached_card_adapter(s: &DetachedIslandState) -> NanoIslandState {
     });
     view.v2 = NanoIslandV2Config::all_enabled();
     view.hub = s.hub.clone();
-    view.enabled_catalog_cards = s.enabled_catalog_cards.clone();
     view.locale = s.locale;
     view.dark_mode = s.dark_mode;
     view.reduce_transparency = s.reduce_transparency;

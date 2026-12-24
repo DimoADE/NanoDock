@@ -1,5 +1,5 @@
-use super::super::math::popover_safe_arrow_offset;
-use super::super::spec::{LabSpecimenKind, PopoverArrowSide};
+use shell_ui::optical_lab::math::popover_safe_arrow_offset;
+use shell_ui::optical_lab::spec::{LabSpecimenKind, PopoverArrowSide};
 use super::{LAB_STAGE_DIP, LabRenderRequest, SpecimenGeometryDip};
 
 /// Computes exact stage-local DIP geometry for Pass 2 lens/glass & Pass 1 rest knob.

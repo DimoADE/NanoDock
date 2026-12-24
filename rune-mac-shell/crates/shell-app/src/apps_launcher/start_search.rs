@@ -85,20 +85,108 @@ fn is_runas_eligible_path(path: Option<&PathBuf>) -> bool {
     })
 }
 
-/// Runs the unified local Start Menu search across all local providers in `< 5 ms`.
-pub(super) fn run_start_menu_search(
-    query: &str,
-    runtime: &Arc<ShellRuntime>,
+struct StartSearchCollector {
+    items: Vec<StartSearchItem>,
+    targets: HashMap<String, StartSearchTarget>,
+    misses: Vec<LauncherIconMiss>,
+    seen_ids: HashSet<String>,
+    seen_titles: HashSet<String>,
+}
+
+impl StartSearchCollector {
+    fn new() -> Self {
+        Self {
+            items: Vec::with_capacity(32),
+            targets: HashMap::with_capacity(32),
+            misses: Vec::new(),
+            seen_ids: HashSet::with_capacity(32),
+            seen_titles: HashSet::with_capacity(32),
+        }
+    }
+}
+
+fn append_direct_run_hit(
+    trimmed: &str,
+    runtime: &ShellRuntime,
+    out: &mut StartSearchCollector,
+) {
+    let Some(direct) = parse_direct_run_target(trimmed, runtime.system_locale()) else {
+        return;
+    };
+    let id = direct.id.clone();
+    if !out.seen_ids.insert(id.clone()) {
+        return;
+    }
+    match direct.kind {
+        SpotlightItemKind::Folder | SpotlightItemKind::File => {
+            if let Some(path) = direct.launch_path.clone() {
+                let is_dir = direct.kind == SpotlightItemKind::Folder;
+                let mut ui = StartSearchItem::new(
+                    id.clone(),
+                    direct.title.clone(),
+                    direct.subtitle.clone(),
+                    if is_dir {
+                        StartSearchResultKind::Folder
+                    } else {
+                        StartSearchResultKind::File
+                    },
+                );
+                ui.detail_path = path.display().to_string();
+                ui.can_open_location = true;
+                ui.can_properties = true;
+                ui.copy_payload = Some(ui.detail_path.clone());
+                out.targets.insert(id, StartSearchTarget::FileOrFolder { path, is_dir });
+                out.items.push(ui);
+            }
+        }
+        _ => {
+            let Some(cmd_id) = direct.command_id.clone() else {
+                return;
+            };
+            if let Some(setting_uri) = cmd_id.strip_prefix(CMD_WIN_SETTING_PREFIX) {
+                let mut ui = StartSearchItem::new(
+                    id.clone(),
+                    direct.title.clone(),
+                    direct.subtitle.clone(),
+                    StartSearchResultKind::Setting,
+                );
+                ui.detail_path = setting_uri.to_owned();
+                out.targets.insert(
+                    id,
+                    StartSearchTarget::Setting {
+                        target: setting_uri.to_owned(),
+                    },
+                );
+                out.items.push(ui);
+            } else if let Some(raw_cmd) = cmd_id.strip_prefix(CMD_WIN_RUN_PREFIX) {
+                let mut ui = StartSearchItem::new(
+                    id.clone(),
+                    direct.title.clone(),
+                    direct.subtitle.clone(),
+                    StartSearchResultKind::Command,
+                );
+                ui.detail_path = raw_cmd.to_owned();
+                ui.can_run_as_admin = true;
+                ui.copy_payload = Some(raw_cmd.to_owned());
+                out.targets.insert(
+                    id,
+                    StartSearchTarget::RunCommand {
+                        raw: raw_cmd.to_owned(),
+                    },
+                );
+                out.items.push(ui);
+            }
+        }
+    }
+}
+
+fn append_installed_app_hits(
+    trimmed: &str,
+    runtime: &ShellRuntime,
     fallback_catalog: &[SpotlightEntry],
     session_icons: &SessionIconHandles,
-) -> (Vec<StartSearchItem>, HashMap<String, StartSearchTarget>, Vec<LauncherIconMiss>) {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return (Vec::new(), HashMap::new(), Vec::new());
-    }
-
-    let is_zh = runtime.is_zh();
-    let sys_locale = runtime.system_locale();
+    out: &mut StartSearchCollector,
+) {
     let pinned_ids = runtime.pinned_app_id_set();
     let start_pinned_ids: HashSet<String> = runtime
         .settings_store
@@ -110,98 +198,6 @@ pub(super) fn run_start_menu_search(
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
-
-    let mut items: Vec<StartSearchItem> = Vec::with_capacity(32);
-    let mut targets: HashMap<String, StartSearchTarget> = HashMap::with_capacity(32);
-    let mut misses: Vec<LauncherIconMiss> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::with_capacity(32);
-    let mut seen_titles: HashSet<String> = HashSet::with_capacity(32);
-
-    // 1. Instant Calculator & Unit / Base Conversions (highest priority when matched).
-    if let Some(calc_val) = evaluate_calculator(trimmed) {
-        let id = format!("start:calc:{calc_val}");
-        let mut item = StartSearchItem::new(
-            id.clone(),
-            calc_val.clone(),
-            format!("= {trimmed}"),
-            StartSearchResultKind::Calculator,
-        );
-        item.copy_payload = Some(calc_val.clone());
-        item.detail_path = format!("{trimmed} = {calc_val}");
-        seen_ids.insert(id.clone());
-        targets.insert(id, StartSearchTarget::Calculator { result: calc_val });
-        items.push(item);
-    }
-
-    // 2. Direct Run Command or Filesystem Path (`cmd`, `services.msc`, `C:\Users`, `%appdata%`, `ms-settings:...`).
-    if let Some(direct) = parse_direct_run_target(trimmed, sys_locale) {
-        let id = direct.id.clone();
-        if seen_ids.insert(id.clone()) {
-            match direct.kind {
-                SpotlightItemKind::Folder | SpotlightItemKind::File => {
-                    if let Some(path) = direct.launch_path.clone() {
-                        let is_dir = direct.kind == SpotlightItemKind::Folder;
-                        let mut ui = StartSearchItem::new(
-                            id.clone(),
-                            direct.title.clone(),
-                            direct.subtitle.clone(),
-                            if is_dir {
-                                StartSearchResultKind::Folder
-                            } else {
-                                StartSearchResultKind::File
-                            },
-                        );
-                        ui.detail_path = path.display().to_string();
-                        ui.can_open_location = true;
-                        ui.can_properties = true;
-                        ui.copy_payload = Some(ui.detail_path.clone());
-                        targets.insert(id, StartSearchTarget::FileOrFolder { path, is_dir });
-                        items.push(ui);
-                    }
-                }
-                _ => {
-                    if let Some(cmd_id) = direct.command_id.clone() {
-                        if let Some(setting_uri) = cmd_id.strip_prefix(CMD_WIN_SETTING_PREFIX) {
-                            let mut ui = StartSearchItem::new(
-                                id.clone(),
-                                direct.title.clone(),
-                                direct.subtitle.clone(),
-                                StartSearchResultKind::Setting,
-                            );
-                            ui.detail_path = setting_uri.to_owned();
-                            targets.insert(
-                                id,
-                                StartSearchTarget::Setting {
-                                    target: setting_uri.to_owned(),
-                                },
-                            );
-                            items.push(ui);
-                        } else if let Some(raw_cmd) = cmd_id.strip_prefix(CMD_WIN_RUN_PREFIX) {
-                            let mut ui = StartSearchItem::new(
-                                id.clone(),
-                                direct.title.clone(),
-                                direct.subtitle.clone(),
-                                StartSearchResultKind::Command,
-                            );
-                            ui.detail_path = raw_cmd.to_owned();
-                            ui.can_run_as_admin = true;
-                            ui.copy_payload = Some(raw_cmd.to_owned());
-                            targets.insert(
-                                id,
-                                StartSearchTarget::RunCommand {
-                                    raw: raw_cmd.to_owned(),
-                                },
-                            );
-                            items.push(ui);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Full Installed Apps + Custom Added Apps + System Tools (Start Menu + Desktop + UWP +
-    // Registry GUI + user-added custom_apps + System Tools, honoring custom renames & hidden_ids).
     // Always query `full_app_catalog()` so UWP/MSIX apps (e.g. `Claude`) remain searchable even
     // when Launchpad's grid source is restricted to Desktop-only or UWP discovery completed after
     // `self.catalog` was snapshotted, while preserving any extra test/session entries in
@@ -220,34 +216,30 @@ pub(super) fn run_start_menu_search(
             }
         }
     }
-    let ranked_apps = filter_and_rank_apps(&catalog, trimmed, AppCategory::All, is_zh);
+    let ranked_apps = filter_and_rank_apps(&catalog, trimmed, AppCategory::All, runtime.is_zh());
     for entry in ranked_apps.into_iter().take(START_SEARCH_MAX_APPS) {
-        if !seen_ids.insert(entry.id.clone()) {
+        if !out.seen_ids.insert(entry.id.clone()) {
             continue;
         }
-        seen_titles.insert(entry.title.trim().to_lowercase());
-        let is_pinned = entry_matches_pinned(&entry, &pinned_ids);
-        let is_start_pinned = start_pinned_ids.contains(&entry.id.to_ascii_lowercase());
+        out.seen_titles.insert(entry.title.trim().to_lowercase());
         let can_open_loc = entry
             .launch_path
             .as_ref()
             .is_some_and(|p| !p.to_string_lossy().to_ascii_lowercase().starts_with("shell:"));
-        let can_admin = is_runas_eligible_path(entry.launch_path.as_ref());
-        let can_uninstall = !is_windows_utility_or_system_tool(&entry);
         let mut ui = StartSearchItem::new(
             entry.id.clone(),
             entry.title.clone(),
             entry.subtitle.clone(),
             StartSearchResultKind::App,
         );
-        ui.is_pinned = is_pinned;
-        ui.is_start_pinned = is_start_pinned;
+        ui.is_pinned = entry_matches_pinned(&entry, &pinned_ids);
+        ui.is_start_pinned = start_pinned_ids.contains(&entry.id.to_ascii_lowercase());
         ui.can_pin = true;
         ui.can_start_pin = true;
         ui.can_open_location = can_open_loc || entry.aumid.is_some();
-        ui.can_run_as_admin = can_admin;
+        ui.can_run_as_admin = is_runas_eligible_path(entry.launch_path.as_ref());
         ui.can_properties = can_open_loc || entry.aumid.is_some();
-        ui.can_uninstall = can_uninstall;
+        ui.can_uninstall = !is_windows_utility_or_system_tool(&entry);
         if let Some(ref lp) = entry.launch_path
             && can_open_loc
         {
@@ -257,7 +249,7 @@ pub(super) fn run_start_menu_search(
         if let Some(handle) = session_icon_handle(session_icons, runtime, &entry.id) {
             ui.set_gpu_icon(handle);
         } else if entry.icon_path.is_some() || entry.launch_path.is_some() || entry.aumid.is_some() {
-            misses.push(LauncherIconMiss {
+            out.misses.push(LauncherIconMiss {
                 grid_idx: None,
                 app_id: entry.id.clone(),
                 icon_path: entry.icon_path.clone(),
@@ -265,11 +257,17 @@ pub(super) fn run_start_menu_search(
                 aumid: entry.aumid.clone(),
             });
         }
-        targets.insert(entry.id.clone(), StartSearchTarget::App { entry });
-        items.push(ui);
+        out.targets.insert(entry.id.clone(), StartSearchTarget::App { entry });
+        out.items.push(ui);
     }
+}
 
-    // 4. Live Open Windows (switch directly to running window by title).
+fn append_open_window_hits(
+    trimmed: &str,
+    runtime: &ShellRuntime,
+    session_icons: &SessionIconHandles,
+    out: &mut StartSearchCollector,
+) {
     let dock_entries = runtime
         .dock_entries
         .read()
@@ -304,43 +302,41 @@ pub(super) fn run_start_menu_search(
     }
     win_matches.sort_by_key(|m| std::cmp::Reverse(m.score));
     for m in win_matches.into_iter().take(START_SEARCH_MAX_WINDOWS) {
-        let WindowMatch {
-            hwnd,
-            title,
-            app_title,
-            fallback_path,
-            fallback_aumid,
-            ..
-        } = m;
-        let id = format!("start:win:{hwnd}");
-        if !seen_ids.insert(id.clone()) {
+        let id = format!("start:win:{}", m.hwnd);
+        if !out.seen_ids.insert(id.clone()) {
             continue;
         }
         let mut ui = StartSearchItem::new(
             id.clone(),
-            title,
-            app_title,
+            m.title,
+            m.app_title,
             StartSearchResultKind::OpenWindow,
         );
-        if let Some(ref a_id) = fallback_aumid
+        if let Some(ref a_id) = m.fallback_aumid
             && let Some(handle) = session_icon_handle(session_icons, runtime, a_id)
         {
             ui.set_gpu_icon(handle);
         }
-        targets.insert(
+        out.targets.insert(
             id,
             StartSearchTarget::OpenWindow {
-                hwnd,
-                fallback_path,
-                fallback_aumid,
+                hwnd: m.hwnd,
+                fallback_path: m.fallback_path,
+                fallback_aumid: m.fallback_aumid,
             },
         );
-        items.push(ui);
+        out.items.push(ui);
     }
+}
 
-    // 5. Windows Settings (`ms-settings:`) & Control Panel deep-links.
+fn append_settings_and_builtin_hits(
+    trimmed: &str,
+    runtime: &ShellRuntime,
+    out: &mut StartSearchCollector,
+) {
+    let sys_locale = runtime.system_locale();
     for setting in search_windows_settings(trimmed, sys_locale, START_SEARCH_MAX_SETTINGS) {
-        if !seen_ids.insert(setting.id.clone()) {
+        if !out.seen_ids.insert(setting.id.clone()) {
             continue;
         }
         let Some(cmd_id) = setting.command_id.as_deref() else {
@@ -359,11 +355,10 @@ pub(super) fn run_start_menu_search(
         ui.detail_path = target.clone();
         ui.copy_payload = Some(target.clone());
         ui.can_run_as_admin = target.ends_with(".msc") || target.ends_with(".exe");
-        targets.insert(setting.id, StartSearchTarget::Setting { target });
-        items.push(ui);
+        out.targets.insert(setting.id, StartSearchTarget::Setting { target });
+        out.items.push(ui);
     }
 
-    // 6. Built-in Shell & System Commands.
     let mut scored_cmds: Vec<(i32, SpotlightEntry)> = builtin_commands_for_locale(sys_locale)
         .into_iter()
         .filter_map(|cmd| {
@@ -374,7 +369,8 @@ pub(super) fn run_start_menu_search(
         .collect();
     scored_cmds.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, cmd) in scored_cmds.into_iter().take(5) {
-        if seen_titles.contains(&cmd.title.trim().to_lowercase()) || !seen_ids.insert(cmd.id.clone())
+        if out.seen_titles.contains(&cmd.title.trim().to_lowercase())
+            || !out.seen_ids.insert(cmd.id.clone())
         {
             continue;
         }
@@ -387,16 +383,62 @@ pub(super) fn run_start_menu_search(
             cmd.subtitle,
             StartSearchResultKind::Command,
         );
-        targets.insert(cmd.id, StartSearchTarget::BuiltinCommand { command_id });
-        items.push(ui);
+        out.targets
+            .insert(cmd.id, StartSearchTarget::BuiltinCommand { command_id });
+        out.items.push(ui);
+    }
+}
+
+/// Runs the unified local Start Menu search across all local providers in `< 5 ms`.
+pub(super) fn run_start_menu_search(
+    query: &str,
+    runtime: &Arc<ShellRuntime>,
+    fallback_catalog: &[SpotlightEntry],
+    session_icons: &SessionIconHandles,
+) -> (Vec<StartSearchItem>, HashMap<String, StartSearchTarget>, Vec<LauncherIconMiss>) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), HashMap::new(), Vec::new());
+    }
+    let mut out = StartSearchCollector::new();
+
+    // 1. Instant Calculator & Unit / Base Conversions (highest priority when matched).
+    if let Some(calc_val) = evaluate_calculator(trimmed) {
+        let id = format!("start:calc:{calc_val}");
+        let mut item = StartSearchItem::new(
+            id.clone(),
+            calc_val.clone(),
+            format!("= {trimmed}"),
+            StartSearchResultKind::Calculator,
+        );
+        item.copy_payload = Some(calc_val.clone());
+        item.detail_path = format!("{trimmed} = {calc_val}");
+        out.seen_ids.insert(id.clone());
+        out.targets.insert(id, StartSearchTarget::Calculator { result: calc_val });
+        out.items.push(item);
     }
 
+    // 2. Direct Run Command or Filesystem Path.
+    append_direct_run_hit(trimmed, runtime, &mut out);
+    // 3. Full Installed Apps + Custom Added Apps + System Tools.
+    append_installed_app_hits(trimmed, runtime, fallback_catalog, session_icons, &mut out);
+    // 4. Live Open Windows.
+    append_open_window_hits(trimmed, runtime, session_icons, &mut out);
+    // 5 & 6. Windows Settings & Built-in Shell Commands.
+    append_settings_and_builtin_hits(trimmed, runtime, &mut out);
     // 7. Local Files & Folders via NanoSearch (zero-copy NTFS/USN instant search, <= 6ms timeout).
     if trimmed.chars().count() >= 2 {
-        append_local_file_hits(trimmed, runtime, is_zh, &mut items, &mut targets, &mut seen_ids);
+        append_local_file_hits(
+            trimmed,
+            runtime,
+            runtime.is_zh(),
+            &mut out.items,
+            &mut out.targets,
+            &mut out.seen_ids,
+        );
     }
 
-    (items, targets, misses)
+    (out.items, out.targets, out.misses)
 }
 
 fn append_local_file_hits(
@@ -596,34 +638,25 @@ impl AppsLauncherController {
         items
     }
 
-    /// Executes an action (`Open`, `RunAsAdmin`, `OpenLocation`, `CopyText`, `TogglePin`) on a
-    /// Nano Start Menu search hit.
-    pub fn execute_start_search_action(
+    fn ensure_ranked_entry(&mut self, entry: &SpotlightEntry) {
+        if !self.last_ranked_entries.iter().any(|e| e.id == entry.id) {
+            self.last_ranked_entries.push(entry.clone());
+        }
+    }
+
+    fn execute_start_search_app_action(
         &mut self,
         item_id: &str,
+        entry: SpotlightEntry,
         action: StartSearchAction,
         runtime: &Arc<ShellRuntime>,
     ) {
-        let Some(target) = self.start_search_targets.get(item_id).cloned() else {
-            // Fallback to normal app launch if target was an app ID.
-            if action == StartSearchAction::Open {
-                self.launch_app_by_id(item_id, runtime);
-            }
-            return;
-        };
-
-        match (target, action) {
-            (StartSearchTarget::Calculator { result }, _) => {
-                self.close(runtime);
-                let _ = copy_text_to_clipboard(&result);
-            }
-            (StartSearchTarget::App { entry }, StartSearchAction::Open) => {
-                if !self.last_ranked_entries.iter().any(|e| e.id == entry.id) {
-                    self.last_ranked_entries.push(entry.clone());
-                }
+        match action {
+            StartSearchAction::Open => {
+                self.ensure_ranked_entry(&entry);
                 self.launch_app_by_id(&entry.id, runtime);
             }
-            (StartSearchTarget::App { entry }, StartSearchAction::RunAsAdmin) => {
+            StartSearchAction::RunAsAdmin => {
                 self.close(runtime);
                 if let Some(lp) = entry.launch_path {
                     let target_str = lp.display().to_string();
@@ -633,18 +666,14 @@ impl AppsLauncherController {
                     });
                 }
             }
-            (StartSearchTarget::App { entry }, StartSearchAction::OpenLocation) => {
-                if !self.last_ranked_entries.iter().any(|e| e.id == entry.id) {
-                    self.last_ranked_entries.push(entry.clone());
-                }
+            StartSearchAction::OpenLocation => {
+                self.ensure_ranked_entry(&entry);
                 self.open_app_in_folder(&entry.id, runtime);
             }
-            (StartSearchTarget::App { entry }, StartSearchAction::TogglePin) => {
+            StartSearchAction::TogglePin => {
                 let pinned = runtime.pinned_app_id_set();
                 let currently_pinned = entry_matches_pinned(&entry, &pinned);
-                if !self.last_ranked_entries.iter().any(|e| e.id == entry.id) {
-                    self.last_ranked_entries.push(entry.clone());
-                }
+                self.ensure_ranked_entry(&entry);
                 self.toggle_pin_app(&entry.id, !currently_pinned, runtime);
                 let id_owned = item_id.to_owned();
                 let next_pinned = !currently_pinned;
@@ -656,7 +685,7 @@ impl AppsLauncherController {
                     }
                 });
             }
-            (StartSearchTarget::App { entry }, StartSearchAction::ToggleStartPin) => {
+            StartSearchAction::ToggleStartPin => {
                 let target_id = entry.id.clone();
                 let next_pinned = {
                     let mut store = runtime
@@ -692,22 +721,93 @@ impl AppsLauncherController {
                     }
                 });
             }
-            (StartSearchTarget::App { entry }, StartSearchAction::Properties) => {
-                if !self.last_ranked_entries.iter().any(|e| e.id == entry.id) {
-                    self.last_ranked_entries.push(entry.clone());
-                }
+            StartSearchAction::Properties => {
+                self.ensure_ranked_entry(&entry);
                 self.show_app_properties(&entry.id, runtime);
             }
-            (StartSearchTarget::App { entry }, StartSearchAction::Uninstall) => {
-                if !self.last_ranked_entries.iter().any(|e| e.id == entry.id) {
-                    self.last_ranked_entries.push(entry.clone());
-                }
+            StartSearchAction::Uninstall => {
+                self.ensure_ranked_entry(&entry);
                 self.uninstall_app(&entry.id, runtime);
             }
-            (StartSearchTarget::App { entry }, StartSearchAction::CopyText) => {
+            StartSearchAction::CopyText => {
                 if let Some(lp) = entry.launch_path {
                     let _ = copy_text_to_clipboard(&lp.display().to_string());
                 }
+            }
+        }
+    }
+
+    fn execute_start_search_file_action(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        action: StartSearchAction,
+        runtime: &Arc<ShellRuntime>,
+    ) {
+        match action {
+            StartSearchAction::Properties => {
+                self.close(runtime);
+                crate::os_services::thread_pool::submit_mta(move || {
+                    let _ = show_file_properties(0, &path);
+                });
+            }
+            StartSearchAction::CopyText => {
+                let _ = copy_text_to_clipboard(&path.display().to_string());
+            }
+            StartSearchAction::OpenLocation => {
+                self.close(runtime);
+                let target_dir = path.parent().map(PathBuf::from);
+                if runtime.files_preferences().enabled
+                    && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
+                {
+                    cb(target_dir);
+                } else {
+                    crate::os_services::thread_pool::submit_mta(move || {
+                        allow_set_foreground_window_any();
+                        let _ = reveal_in_explorer(&path);
+                    });
+                }
+            }
+            _ => {
+                self.close(runtime);
+                if is_dir
+                    && runtime.files_preferences().enabled
+                    && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
+                {
+                    cb(Some(path));
+                } else {
+                    crate::os_services::thread_pool::submit_mta(move || {
+                        allow_set_foreground_window_any();
+                        let _ = open_path_safely(&path);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Executes an action (`Open`, `RunAsAdmin`, `OpenLocation`, `CopyText`, `TogglePin`) on a
+    /// Nano Start Menu search hit.
+    pub fn execute_start_search_action(
+        &mut self,
+        item_id: &str,
+        action: StartSearchAction,
+        runtime: &Arc<ShellRuntime>,
+    ) {
+        let Some(target) = self.start_search_targets.get(item_id).cloned() else {
+            // Fallback to normal app launch if target was an app ID.
+            if action == StartSearchAction::Open {
+                self.launch_app_by_id(item_id, runtime);
+            }
+            return;
+        };
+
+        match (target, action) {
+            (StartSearchTarget::Calculator { result }, _) => {
+                self.close(runtime);
+                let _ = copy_text_to_clipboard(&result);
+            }
+            (StartSearchTarget::App { entry }, act) => {
+                self.execute_start_search_app_action(item_id, entry, act, runtime);
             }
             (
                 StartSearchTarget::OpenWindow {
@@ -775,42 +875,8 @@ impl AppsLauncherController {
                     let _ = shell_execute_with_result(None, &file, args.as_deref());
                 });
             }
-            (StartSearchTarget::FileOrFolder { path, .. }, StartSearchAction::Properties) => {
-                self.close(runtime);
-                crate::os_services::thread_pool::submit_mta(move || {
-                    let _ = show_file_properties(0, &path);
-                });
-            }
-            (StartSearchTarget::FileOrFolder { path, .. }, StartSearchAction::CopyText) => {
-                let _ = copy_text_to_clipboard(&path.display().to_string());
-            }
-            (StartSearchTarget::FileOrFolder { path, .. }, StartSearchAction::OpenLocation) => {
-                self.close(runtime);
-                let target_dir = path.parent().map(PathBuf::from);
-                if runtime.files_preferences().enabled
-                    && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
-                {
-                    cb(target_dir);
-                } else {
-                    crate::os_services::thread_pool::submit_mta(move || {
-                        allow_set_foreground_window_any();
-                        let _ = reveal_in_explorer(&path);
-                    });
-                }
-            }
-            (StartSearchTarget::FileOrFolder { path, is_dir }, _) => {
-                self.close(runtime);
-                if is_dir
-                    && runtime.files_preferences().enabled
-                    && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
-                {
-                    cb(Some(path));
-                } else {
-                    crate::os_services::thread_pool::submit_mta(move || {
-                        allow_set_foreground_window_any();
-                        let _ = open_path_safely(&path);
-                    });
-                }
+            (StartSearchTarget::FileOrFolder { path, is_dir }, act) => {
+                self.execute_start_search_file_action(path, is_dir, act, runtime);
             }
             (StartSearchTarget::BuiltinCommand { command_id }, _) => {
                 self.close(runtime);

@@ -9,81 +9,12 @@ use crate::{Result, ShellWin32Error};
 use super::json::DebouncedJsonWriter;
 use serde::{Deserialize, Serialize};
 
-pub const SHELL_SETTINGS_SCHEMA_VERSION: u32 = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AutostartMode {
-    Off,
-    CurrentUserRun,
-    ScheduledTaskElevated,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StackView {
-    List,
-    Grid,
-    Fan,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StackSort {
-    Modified,
-    Name,
-    Added,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HotCornerAction {
-    Off,
-    Launcher,
-    Desktop,
-    TaskView,
-    ControlCenter,
-    Notifications,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LauncherMode {
-    FloatingMacOS26,
-    ClassicFullscreen,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MinimizeEffect {
-    Genie,
-    Scale,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GlassStyle {
-    Clear,
-    Tinted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlTile {
-    Connectivity,
-    Toggles,
-    NightLight,
-    Display,
-    Sound,
-    Media,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FolderStackSettings {
-    pub path: String,
-    pub view: StackView,
-    pub sort: StackSort,
-}
+pub use nano_config::settings::{
+    AutostartMode, ControlTile, DEFAULT_DOCK_ICON_SIZE_DIP, DEFAULT_DOCK_MAGNIFY_PERCENT,
+    FolderStackSettings, GlassStyle, HotCornerAction, LauncherMode, MAX_DOCK_ICON_SIZE_DIP,
+    MAX_DOCK_MAGNIFY_PERCENT, MIN_DOCK_ICON_SIZE_DIP, MIN_DOCK_MAGNIFY_PERCENT, MinimizeEffect,
+    SHELL_SETTINGS_SCHEMA_VERSION, StackSort, StackView,
+};
 
 fn legacy_version() -> u32 {
     1
@@ -103,20 +34,6 @@ mod edge {
         String::deserialize(deserializer).map(|name| DockEdge::from_str_lossy(&name))
     }
 }
-
-/// Default resting Dock icon size in DIP (`44 DIP`).
-pub const DEFAULT_DOCK_ICON_SIZE_DIP: u32 = 44;
-/// Minimum configurable resting Dock icon size in DIP (`32 DIP`).
-pub const MIN_DOCK_ICON_SIZE_DIP: u32 = 32;
-/// Maximum configurable resting Dock icon size in DIP (`72 DIP`).
-pub const MAX_DOCK_ICON_SIZE_DIP: u32 = 72;
-
-/// Default hover magnification percentage (`148` = `1.48x`).
-pub const DEFAULT_DOCK_MAGNIFY_PERCENT: u32 = 148;
-/// Minimum hover magnification percentage (`100` = `1.00x`, fisheye disabled).
-pub const MIN_DOCK_MAGNIFY_PERCENT: u32 = 100;
-/// Maximum hover magnification percentage (`200` = `2.00x`).
-pub const MAX_DOCK_MAGNIFY_PERCENT: u32 = 200;
 
 /// Persistent user preferences backed by `%APPDATA%\rune-mac-shell\settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,14 +157,7 @@ impl Default for ShellSettings {
             glass_style: GlassStyle::Tinted,
             notification_frosted_cards: false,
             hidden_notification_widgets: Vec::new(),
-            control_tiles: vec![
-                ControlTile::Connectivity,
-                ControlTile::Media,
-                ControlTile::Toggles,
-                ControlTile::NightLight,
-                ControlTile::Display,
-                ControlTile::Sound,
-            ],
+            control_tiles: nano_config::default_control_tiles(),
             launcher_mode: LauncherMode::ClassicFullscreen,
             launcher_columns: 7,
             launcher_rows: 5,
@@ -268,73 +178,87 @@ impl ShellSettings {
     }
 
     /// Returns a copy with `dock_icon_size_dip` (`32..=72`), `dock_magnify_percent` (`100..=200`),
-    /// and optional `downloads_folder` normalized cleanly.
+    /// and optional `downloads_folder` normalized cleanly via [`nano_config`].
     pub fn normalized(mut self) -> Self {
-        self.preferences.normalize();
-        self.dock_icon_size_dip = self
-            .dock_icon_size_dip
-            .clamp(MIN_DOCK_ICON_SIZE_DIP, MAX_DOCK_ICON_SIZE_DIP);
-        self.dock_magnify_percent = self
-            .dock_magnify_percent
-            .clamp(MIN_DOCK_MAGNIFY_PERCENT, MAX_DOCK_MAGNIFY_PERCENT);
-        self.downloads_folder = self
-            .downloads_folder
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self.language = self.language.trim().to_owned();
-        if self.language.is_empty() {
-            self.language = detect_system_locale().code().to_owned();
-        }
-        self.dock_preview_size = self.dock_preview_size.min(2);
-        self.indicator_length = self.indicator_length.clamp(48, 168);
-        self.indicator_thickness = self.indicator_thickness.clamp(2, 10);
-        self.launcher_columns = self.launcher_columns.clamp(4, 10);
-        self.launcher_rows = self.launcher_rows.clamp(3, 8);
-        self.minimize_speed_percent = self.minimize_speed_percent.clamp(25, 400);
-        let mut seen = std::collections::HashSet::new();
-        self.control_tiles.retain(|tile| seen.insert(*tile));
-        // Only migrate the original default order. A later edit can still put Media last.
-        if self.schema_version < 6
-            && self.control_tiles == [
-                ControlTile::Connectivity,
-                ControlTile::Toggles,
-                ControlTile::NightLight,
-                ControlTile::Display,
-                ControlTile::Sound,
-                ControlTile::Media,
-            ]
-        {
-            self.control_tiles[1..].rotate_right(1);
-        }
-        // Schema v7 migration:
-        // - Preserve legacy `source == 2` ("All executables") as `1` ("All apps: Start Menu +
-        //   Desktop + Store") so existing installations never narrow unexpectedly.
-        // - Preserve legacy `sync_desktop == true` as `dock_source = 1` ("Desktop apps").
-        if self.schema_version < 7 {
-            if self.preferences.source == 2 {
-                self.preferences.source = 1;
-            }
-            if self.preferences.sync_desktop && self.preferences.dock_source == 0 {
-                self.preferences.dock_source = 1;
-            }
-        }
-        // Schema v8 migration: enable Win+E takeover automatically when NanoFiles is enabled so
-        // existing installations upgrading from the legacy `intercept_win_e = false` default
-        // receive out-of-the-box Win+E interception without manual toggling in Settings.
-        if self.schema_version < 8 && self.preferences.files.enabled {
-            self.preferences.files.intercept_win_e = true;
-        }
-        let mut names = std::collections::HashSet::new();
-        self.excluded_processes.retain_mut(|name| {
-            *name = name.trim().to_owned();
-            !name.is_empty() && names.insert(name.to_lowercase())
-        });
-        names.clear();
-        self.folder_stacks.retain_mut(|item| {
-            item.path = item.path.trim().to_owned();
-            !item.path.is_empty() && names.insert(item.path.to_lowercase())
-        });
+        let fallback_lang = detect_system_locale().code();
+        nano_config::normalize_shell_settings_common(
+            nano_config::ShellSettingsNormalizeView {
+                preferences: &mut self.preferences,
+                schema_version: self.schema_version,
+                language: &mut self.language,
+                dock_icon_size_dip: &mut self.dock_icon_size_dip,
+                dock_magnify_percent: &mut self.dock_magnify_percent,
+                downloads_folder: &mut self.downloads_folder,
+                dock_preview_size: &mut self.dock_preview_size,
+                indicator_length: &mut self.indicator_length,
+                indicator_thickness: &mut self.indicator_thickness,
+                launcher_columns: &mut self.launcher_columns,
+                launcher_rows: &mut self.launcher_rows,
+                minimize_speed_percent: &mut self.minimize_speed_percent,
+                control_tiles: &mut self.control_tiles,
+                excluded_processes: &mut self.excluded_processes,
+                folder_stacks: &mut self.folder_stacks,
+            },
+            fallback_lang,
+        );
         self
+    }
+
+    /// Converts into the pure L0 [`nano_config::ShellSettings`] schema snapshot.
+    pub fn to_pure_config(&self) -> nano_config::ShellSettings {
+        let dock_position = match self.dock_position {
+            DockEdge::Bottom => nano_config::DockEdge::Bottom,
+            DockEdge::Left => nano_config::DockEdge::Left,
+            DockEdge::Right => nano_config::DockEdge::Right,
+        };
+        nano_config::ShellSettings {
+            preferences: self.preferences.clone(),
+            schema_version: self.schema_version,
+            language: self.language.clone(),
+            dock_auto_hide: self.dock_auto_hide,
+            dock_allow_screenshots: self.dock_allow_screenshots,
+            dodge_maximized: self.dodge_maximized,
+            tray_proxy_on_demand: self.tray_proxy_on_demand,
+            dock_badges_enabled: self.dock_badges_enabled,
+            genie_enabled: self.genie_enabled,
+            dock_separate_minimized: self.dock_separate_minimized,
+            dock_preview_size: self.dock_preview_size,
+            dock_preview_fullscreen: self.dock_preview_fullscreen,
+            indicator_length: self.indicator_length,
+            indicator_thickness: self.indicator_thickness,
+            indicator_white: self.indicator_white,
+            show_recents: self.show_recents,
+            downloads_stack: self.downloads_stack,
+            downloads_folder: self.downloads_folder.clone(),
+            icon_tiles: self.icon_tiles,
+            dock_icon_size_dip: self.dock_icon_size_dip,
+            dock_magnify_percent: self.dock_magnify_percent,
+            secondary_docks: self.secondary_docks,
+            dock_position,
+            separate_spaces: self.separate_spaces,
+            show_apps_launcher: self.show_apps_launcher,
+            autostart: self.autostart,
+            folder_stacks: self.folder_stacks.clone(),
+            hot_corners: self.hot_corners,
+            excluded_processes: self.excluded_processes.clone(),
+            dock_progress: self.dock_progress,
+            minimize_effect: self.minimize_effect,
+            minimize_speed_percent: self.minimize_speed_percent,
+            global_menu: self.global_menu,
+            show_network_speed: self.show_network_speed,
+            show_cpu: self.show_cpu,
+            show_memory: self.show_memory,
+            show_temperature: self.show_temperature,
+            show_ime: self.show_ime,
+            show_lyrics: self.show_lyrics,
+            glass_style: self.glass_style,
+            notification_frosted_cards: self.notification_frosted_cards,
+            hidden_notification_widgets: self.hidden_notification_widgets.clone(),
+            control_tiles: self.control_tiles.clone(),
+            launcher_mode: self.launcher_mode,
+            launcher_columns: self.launcher_columns,
+            launcher_rows: self.launcher_rows,
+        }
     }
 
     /// Returns the clamped resting Dock icon size in DIP as `f32` (`32.0..=72.0`).

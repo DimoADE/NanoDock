@@ -434,6 +434,153 @@ fn try_route_dock_click_to_stage_manager(
     }
 }
 
+fn try_handle_special_dock_item_click(
+    app_id: &str,
+    trigger_monitor: Option<MonitorMetrics>,
+    rt_click: &Arc<ShellRuntime>,
+    pop_for_dock_click: &Arc<Mutex<PopoverController>>,
+    dock_handle: &rune::AppHandle<DockState>,
+    wake_surface: &dyn Fn(),
+) -> bool {
+    if let Some(bg_app_id) = app_id.strip_prefix(crate::state::MINIMIZED_BG_APP_PREFIX) {
+        crate::popovers::wake_background_resident_app_by_id(bg_app_id, rt_click);
+        return true;
+    }
+    if app_id.starts_with("rune:minimized:") {
+        if let Some(entry) = rt_click.find_dock_entry_by_app_id(app_id)
+            && let Some(window) = entry.windows.first()
+        {
+            crate::popovers::handle_window_fan_select_action(window.hwnd, true, rt_click);
+        }
+        return true;
+    }
+    if let Some(path) = app_id.strip_prefix("rune:stack:") {
+        if let Some(stack) = rt_click.stack_settings(path) {
+            let rt = Arc::clone(rt_click);
+            let pop = Arc::clone(pop_for_dock_click);
+            let id = app_id.to_owned();
+            dock_handle.update(move |state, _| {
+                if let Some(index) = state.find_live_app_index(&id) {
+                    crate::popovers::open_folder_stack(
+                        state.slot_anchor_x_dip(index),
+                        crate::popovers::PopoverMonitorContext::active_dock(&rt),
+                        Some(stack),
+                        &rt,
+                        &pop,
+                    );
+                }
+            });
+            wake_surface();
+        }
+        return true;
+    }
+    if is_virtual_apps_launcher_id(app_id) {
+        let _ = rt_click.advance_focus_intent_gen();
+        rt_click.toggle_apps_launcher(trigger_monitor);
+        return true;
+    }
+    false
+}
+
+fn try_route_dock_click_to_files(
+    app_id: &str,
+    shift_only: bool,
+    rt_click: &Arc<ShellRuntime>,
+) -> bool {
+    let Some(entry) = rt_click.find_dock_entry_by_app_id(app_id) else {
+        return false;
+    };
+    if shell_win32::is_explorer_dock_entry(&entry)
+        && rt_click.should_route_dock_finder_to_files()
+        && (shift_only || entry.windows.is_empty())
+    {
+        let _ = rt_click.advance_focus_intent_gen();
+        if shift_only {
+            rt_click.open_new_files(None);
+        } else {
+            rt_click.open_files(None);
+        }
+        return true;
+    }
+    if rt_click.files_preferences().enabled
+        && let Some(dir) = entry
+            .launch_path
+            .as_deref()
+            .or(entry.exe_path.as_deref())
+            .filter(|p| p.is_dir())
+    {
+        let _ = rt_click.advance_focus_intent_gen();
+        if shift_only {
+            rt_click.open_new_files(Some(dir.to_path_buf()));
+        } else {
+            rt_click.open_files(Some(dir.to_path_buf()));
+        }
+        return true;
+    }
+    false
+}
+
+fn spawn_dock_click_win32_fallback(
+    input: DockClickInput,
+    action: &DockClickAction,
+    focus_gen: u64,
+    animations_disabled: bool,
+    genie_client: Option<GenieActorClient>,
+    pre_hide_hwnds: Vec<isize>,
+) {
+    let relaunch_path = input.effective_launch_path().map(Path::to_path_buf);
+    let non_genie_restore_hwnd = match *action {
+        DockClickAction::RestoreMostRecentlyMinimized { hwnd } => Some(hwnd),
+        _ => None,
+    };
+    let is_pure_activate_without_unhide = matches!(
+        action,
+        DockClickAction::ActivateAppPreservingZOrder {
+            unhide_hwnds,
+            ..
+        } if unhide_hwnds.is_empty()
+    );
+    thread::spawn(move || {
+        if !animations_disabled
+            && let Some(ref client) = genie_client
+        {
+            for h in pre_hide_hwnds {
+                let snap = if shell_win32::is_own_app_window(h) {
+                    crate::os_services::live_window_capture::capture_single_bgra_frame(
+                        h,
+                        Duration::from_millis(120),
+                    )
+                    .or_else(|| capture_window_bgra(h))
+                } else {
+                    capture_window_bgra(h)
+                };
+                if let Some(snap) = snap {
+                    client.cache_pre_capture(h, snap);
+                }
+            }
+        }
+        if let Some(hwnd) = non_genie_restore_hwnd {
+            let _suppress = animations_disabled.then(MinAnimateSuppressor::suppress);
+            if shell_win32::is_focus_intent_current(focus_gen) {
+                if let Err(err) = restore_or_reopen_hwnd(hwnd, relaunch_path.as_deref()) {
+                    eprintln!("[shell-app] restore_or_reopen_hwnd failed: {err}");
+                }
+            } else {
+                restore_window_no_activate(hwnd);
+            }
+            return;
+        }
+        if is_pure_activate_without_unhide && !shell_win32::is_focus_intent_current(focus_gen) {
+            return;
+        }
+        let _suppress = animations_disabled.then(MinAnimateSuppressor::suppress);
+        let mut ops = Win32WindowActionOps;
+        if let Err(err) = execute_dock_click(&mut ops, &input) {
+            eprintln!("[shell-app] execute_dock_click failed: {err}");
+        }
+    });
+}
+
 /// Shared macOS Dock app-icon click executor used by both the primary Dock and floating
 /// multi-monitor secondary Docks (routes virtual `rune:apps` to the monitor-aware Apps Launcher,
 /// dismisses any open Window Fan, and dispatches Genie minimize/restore or `decide_dock_click`).
@@ -465,39 +612,14 @@ pub(crate) fn execute_dock_app_click(
     if let Ok(mut ctrl) = pop_for_dock_click.lock() {
         ctrl.close(rt_click);
     }
-    if let Some(bg_app_id) = app_id.strip_prefix(crate::state::MINIMIZED_BG_APP_PREFIX) {
-        crate::popovers::wake_background_resident_app_by_id(bg_app_id, rt_click);
-        return;
-    }
-    if app_id.starts_with("rune:minimized:") {
-        if let Some(entry) = rt_click.find_dock_entry_by_app_id(app_id)
-            && let Some(window) = entry.windows.first()
-        {
-            crate::popovers::handle_window_fan_select_action(window.hwnd, true, rt_click);
-        }
-        return;
-    }
-    if let Some(path) = app_id.strip_prefix("rune:stack:") {
-        if let Some(stack) = rt_click.stack_settings(path) {
-            let rt = Arc::clone(rt_click);
-            let pop = Arc::clone(pop_for_dock_click);
-            let id = app_id.to_owned();
-            dock_handle.update(move |state, _| {
-                if let Some(index) = state.find_live_app_index(&id) {
-                    crate::popovers::open_folder_stack(
-                        state.slot_anchor_x_dip(index),
-                        crate::popovers::PopoverMonitorContext::active_dock(&rt),
-                        Some(stack), &rt, &pop,
-                    );
-                }
-            });
-            wake_surface();
-        }
-        return;
-    }
-    if is_virtual_apps_launcher_id(app_id) {
-        let _ = rt_click.advance_focus_intent_gen();
-        rt_click.toggle_apps_launcher(trigger_monitor);
+    if try_handle_special_dock_item_click(
+        app_id,
+        trigger_monitor,
+        rt_click,
+        pop_for_dock_click,
+        dock_handle,
+        wake_surface,
+    ) {
         return;
     }
     // Hardware micro-switch bounce (< 45 ms on the same icon) never reaches the Genie FSM.
@@ -506,34 +628,8 @@ pub(crate) fn execute_dock_app_click(
     }
     let modifiers = read_dock_click_modifiers();
     let shift_only = modifiers.shift && !modifiers.ctrl && !modifiers.win && !modifiers.alt;
-    if let Some(entry) = rt_click.find_dock_entry_by_app_id(app_id) {
-        if shell_win32::is_explorer_dock_entry(&entry)
-            && rt_click.should_route_dock_finder_to_files()
-            && (shift_only || entry.windows.is_empty())
-        {
-            let _ = rt_click.advance_focus_intent_gen();
-            if shift_only {
-                rt_click.open_new_files(None);
-            } else {
-                rt_click.open_files(None);
-            }
-            return;
-        }
-        if rt_click.files_preferences().enabled
-            && let Some(dir) = entry
-                .launch_path
-                .as_deref()
-                .or(entry.exe_path.as_deref())
-                .filter(|p| p.is_dir())
-        {
-            let _ = rt_click.advance_focus_intent_gen();
-            if shift_only {
-                rt_click.open_new_files(Some(dir.to_path_buf()));
-            } else {
-                rt_click.open_files(Some(dir.to_path_buf()));
-            }
-            return;
-        }
+    if try_route_dock_click_to_files(app_id, shift_only, rt_click) {
+        return;
     }
     // Shift + Left Click explicitly requests a fresh instance (multi-instance escape hatch),
     // skipping Genie minimize/restore and Single-Instance Reuse wake checks.
@@ -592,56 +688,14 @@ pub(crate) fn execute_dock_app_click(
         return;
     }
 
-    let non_genie_restore_hwnd = match action {
-        DockClickAction::RestoreMostRecentlyMinimized { hwnd } => Some(hwnd),
-        _ => None,
-    };
-    let is_pure_activate_without_unhide = matches!(
-        action,
-        DockClickAction::ActivateAppPreservingZOrder {
-            ref unhide_hwnds,
-            ..
-        } if unhide_hwnds.is_empty()
+    spawn_dock_click_win32_fallback(
+        input,
+        &action,
+        focus_gen,
+        animations_disabled,
+        genie_client,
+        pre_hide_hwnds,
     );
-    thread::spawn(move || {
-        if !animations_disabled
-            && let Some(ref client) = genie_client
-        {
-            for h in pre_hide_hwnds {
-                let snap = if shell_win32::is_own_app_window(h) {
-                    crate::os_services::live_window_capture::capture_single_bgra_frame(
-                        h,
-                        Duration::from_millis(120),
-                    )
-                    .or_else(|| capture_window_bgra(h))
-                } else {
-                    capture_window_bgra(h)
-                };
-                if let Some(snap) = snap {
-                    client.cache_pre_capture(h, snap);
-                }
-            }
-        }
-        if let Some(hwnd) = non_genie_restore_hwnd {
-            let _suppress = animations_disabled.then(MinAnimateSuppressor::suppress);
-            if shell_win32::is_focus_intent_current(focus_gen) {
-                if let Err(err) = restore_or_reopen_hwnd(hwnd, relaunch_path.as_deref()) {
-                    eprintln!("[shell-app] restore_or_reopen_hwnd failed: {err}");
-                }
-            } else {
-                restore_window_no_activate(hwnd);
-            }
-            return;
-        }
-        if is_pure_activate_without_unhide && !shell_win32::is_focus_intent_current(focus_gen) {
-            return;
-        }
-        let _suppress = animations_disabled.then(MinAnimateSuppressor::suppress);
-        let mut ops = Win32WindowActionOps;
-        if let Err(err) = execute_dock_click(&mut ops, &input) {
-            eprintln!("[shell-app] execute_dock_click failed: {err}");
-        }
-    });
 }
 
 /// Handles a middle-button (scroll-wheel) press on a Dock icon: enforces the `300 ms` debounce

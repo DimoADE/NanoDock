@@ -455,8 +455,8 @@ pub struct ShellRuntime {
     pub(in crate::state) active_dock_layout: RwLock<ShellWindowLayout>,
     pub(in crate::state) monitor_tracking: MonitorTrackingState,
     pub(in crate::state) workarea_state: WorkareaRuntimeState,
-    pub(crate) workarea_setup_in_flight: AtomicBool,
-    pub(crate) workarea_setup_dirty: AtomicBool,
+    pub workarea_setup_in_flight: AtomicBool,
+    pub workarea_setup_dirty: AtomicBool,
     pub(in crate::state) shell_quitting: Arc<AtomicBool>,
     pub is_headless: bool,
     pub icon_store: Arc<UiIconStore>,
@@ -477,6 +477,9 @@ pub struct ShellRuntime {
     pub icon_override_store: Mutex<IconOverrideStore>,
     pub apps_recent_store: Mutex<AppsRecentStore>,
     pub settings_store: Mutex<ShellSettingsStore>,
+    /// Lock-free read-optimized snapshot of persisted [`shell_win32::ShellSettings`], updated
+    /// atomically on every [`ShellRuntime::commit_settings`] transaction.
+    pub(crate) settings_snapshot_cache: arc_swap::ArcSwap<shell_win32::ShellSettings>,
     pub widget_gallery:OnceLock<AppHandle<shell_ui::popover::gallery_window::Gallery>>,
     pub add_apps_dialog: OnceLock<AppHandle<shell_ui::add_apps_dialog::AddAppsDialogState>>,
     pub onboarding_window: OnceLock<AppHandle<shell_ui::onboarding::OnboardingState>>,

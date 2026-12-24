@@ -1,16 +1,17 @@
 [package]
 name = "macos-kit-studio"
-version = "0.2.6"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
 
 [dependencies]
 macos-kit = { workspace = true }
 macos-optical = { workspace = true }
+shell-gpu-preview = { workspace = true }
 shell-ui = { workspace = true }
 rune = { workspace = true, features = ["tooling"] }
 mimalloc = { workspace = true }
-png = "0.18"
+png = { workspace = true }
 
 [lints]
 workspace = true

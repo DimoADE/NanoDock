@@ -4,16 +4,16 @@
 use bytemuck::{Pod, Zeroable};
 use rune::render::Gpu;
 
-use super::layout::{
+use shell_ui::stage_manager::layout::{
     STAGE_BADGE_QUAD_PAD_RATIO, STAGE_CARD_CORNER_RADIUS_SIDE_DIP, STAGE_CARD_SHADOW_MARGIN_DIP,
     StageBadgeInput, StageCardInput, WindowFlightEndpoints, compute_group_badges_layout_with_card,
     compute_group_cards_layout, evaluate_flight_frame_physical,
 };
-use super::matrix3d::{
+use shell_ui::stage_manager::matrix3d::{
     Rect2D, STAGE_PERSPECTIVE_D_DIP, SidebarEdge, compute_group_pose,
     compute_physical_swapchain_size, compute_sidebar_slot_rects,
 };
-use super::{BADGE_ICON_WGSL, CARD_3D_WGSL};
+use shell_ui::stage_manager::{BADGE_ICON_WGSL, CARD_3D_WGSL};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

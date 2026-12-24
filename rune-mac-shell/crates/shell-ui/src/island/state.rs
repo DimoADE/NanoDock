@@ -23,7 +23,6 @@ pub struct NanoIslandState {
     pub config: NanoIslandConfig,
     pub v2: NanoIslandV2Config,
     pub hub: shell_island_core::IslandHubSnapshot,
-    pub enabled_catalog_cards: Vec<String>,
     pub actually_flush: bool,
     pub plugin_instance_ids: HashMap<String, u64>,
     pub alert_pulse_phase: f32,
@@ -98,7 +97,6 @@ impl NanoIslandState {
             config,
             v2: NanoIslandV2Config::default(),
             hub: shell_island_core::IslandHubSnapshot::default(),
-            enabled_catalog_cards: Vec::new(),
             actually_flush: true,
             plugin_instance_ids: HashMap::new(),
             alert_pulse_phase: 0.0,
@@ -185,16 +183,6 @@ impl NanoIslandState {
             || self.v2.enable_shelf_clip
             || self.v2.enable_daily
             || self.v2.enable_ai
-    }
-
-    /// Returns `true` when `card_id` is enabled in `enabled_catalog_cards` (empty list allows all).
-    #[inline]
-    pub fn is_catalog_card_enabled(&self, card_id: &str) -> bool {
-        self.enabled_catalog_cards.is_empty()
-            || self
-                .enabled_catalog_cards
-                .iter()
-                .any(|id| id.eq_ignore_ascii_case(card_id))
     }
 
     /// Hot-applies updated [`NanoIslandConfig`] while keeping `auto_hide` timers and

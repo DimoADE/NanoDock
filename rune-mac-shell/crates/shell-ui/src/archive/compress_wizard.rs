@@ -15,8 +15,8 @@ use crate::win_controls::{WinControlsStyle, build_caption_controls};
 
 use super::model::{
     ARCHIVE_TITLEBAR_HEIGHT_DIP, ArchiveAction, ArchiveFormatPreset, ArchiveSplitPreset,
-    ArchiveWindowControl, CompressWizardState, CompressWizardWindowState, WizardSourceItem,
-    format_bytes, password_strength_score,
+    ArchiveWindowControl, CompressWizardWindowState, WizardSourceItem, format_bytes,
+    password_strength_score,
 };
 use super::state::NanoArchiveState;
 
@@ -678,6 +678,3 @@ fn drawer_switch(
         .child(text(label).font(TextStyle::new(11.5, 460.0)).color(if disabled { p.label_tertiary } else { p.label_primary }).truncate().grow(1.0).shrink())
         .child(MacSwitch::new(on).key(key).label(label).hide_label().disabled(disabled).on_toggle(on_toggle).build(theme))
 }
-
-#[allow(dead_code)]
-fn _keep_state_import(_: &CompressWizardState) {}

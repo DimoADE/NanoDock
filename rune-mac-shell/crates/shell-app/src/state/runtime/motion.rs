@@ -558,6 +558,8 @@ impl ShellRuntime {
             *self.motion_state.settings_file_mtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
             std::mem::replace(store.settings_mut(), normalized.clone())
         };
+        self.settings_snapshot_cache
+            .store(std::sync::Arc::new(normalized.clone()));
         self.apply_settings_changes(&previous, &normalized);
         true
     }

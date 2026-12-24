@@ -1,11 +1,10 @@
 //! Independent 2-Pass offscreen `wgpu` optical pipeline (`Pass 1A` sharp backdrop + base track ->
 //! `Pass 1B` separable GPU Gaussian blur -> `Pass 2` 3D Snell Liquid Glass composite + 5 shader
 //! debug views -> `Pass 3` true `wgpu::FilterMode::Nearest` 4x Texel Loupe) housed cleanly in
-//! `crates/shell-ui` with ZERO modifications to `vendor/rune`.
+//! `crates/shell-gpu-preview` with ZERO modifications to `vendor/rune`.
 
 use rune::Pixels;
-
-use super::spec::{
+use shell_ui::optical_lab::spec::{
     LabBackdropKind, LabSpecimenKind, OpticalTuning, PopoverArrowAlign, PopoverArrowSide,
     ShaderDebugView,
 };
