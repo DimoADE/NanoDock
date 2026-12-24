@@ -14,6 +14,7 @@ use super::capsule::{
     widget_background_for_island_style,
 };
 use super::copy::{IslandCopy, island_copy, island_v2_page_title};
+use super::host_handlers::{island_hover, island_key, island_press, island_wheel};
 use super::overlays::render_alert_banner;
 use super::pages::{
     render_ai_agents_page, render_ai_quota_page, render_calendar_page, render_clipboard_page,
@@ -45,7 +46,7 @@ fn header_action_button(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(on_press)
+        .on_press(island_press(on_press))
         .child(icon(glyph, 13.5).color(palette.text_secondary))
 }
 
@@ -122,14 +123,14 @@ fn page_arrow_button(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+        .on_wheel_handler(island_wheel(|state, ev, tx| {
             handle_nav_zone_wheel(state, &ev, tx)
-        })
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+        }))
+        .on_press(island_press(move |state, tx| {
             if state.step_page(delta) {
                 tx.wake_after(std::time::Duration::ZERO);
             }
-        })
+        }))
         .child(icon(glyph, 12.0).color(palette.text_muted))
 }
 
@@ -147,9 +148,9 @@ fn render_pagination_dots(
         .gap(5.0)
         .center()
         .hit()
-        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+        .on_wheel_handler(island_wheel(|state, ev, tx| {
             handle_nav_zone_wheel(state, &ev, tx)
-        });
+        }));
 
     for (idx, page_id) in pages.iter().enumerate() {
         let active = idx == active_idx;
@@ -169,11 +170,11 @@ fn render_pagination_dots(
                 .hover(palette.pill_button_bg)
                 .center()
                 .hit()
-                .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+                .on_press(island_press(move |state, tx| {
                     if state.select_page_by_index(idx) {
                         tx.wake_after(std::time::Duration::ZERO);
                     }
-                })
+                }))
                 .child(el().size(dot_w, 5.0).radius(2.5).fill(dot_fill)),
         );
     }
@@ -218,10 +219,10 @@ fn render_expanded_header(
         .hover(palette.pill_button_bg)
         .center()
         .hit()
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
+        .on_press(island_press(|state, tx| {
             state.dispatch_hub_action(shell_island_core::IslandAction::ToggleKeepExpanded);
             tx.wake_after(std::time::Duration::ZERO);
-        })
+        }))
         .child(icon(&MacIcon::PIN_TACK, 13.0).color(if s.keep_expanded {
             palette.accent_hud
         } else {
@@ -272,28 +273,48 @@ fn render_expanded_header(
                 tx.wake_after(std::time::Duration::ZERO);
             },
         ))
-        .child(header_action_button(
-            "island-action-workshop",
-            copy.widget_workshop,
-            &MacIcon::STORE_BAG,
-            palette,
-            |state, _| {
-                if let Some(cb) = &state.callbacks.on_open_workshop {
-                    cb();
-                }
-            },
-        ))
-        .child(header_action_button(
-            "island-action-settings",
-            copy.island_settings,
-            &MacIcon::GEAR,
-            palette,
-            |state, _| {
-                if let Some(cb) = &state.callbacks.on_open_settings {
-                    cb();
-                }
-            },
-        ))
+        .child(
+            el().key("island-action-workshop")
+                .role("button")
+                .label(copy.widget_workshop)
+                .size(24.0, 24.0)
+                .radius(8.0)
+                .hover(palette.pill_button_bg)
+                .center()
+                .hit()
+                .on_press(rune::TxHandler::from_erased(|mut sa, _| {
+                    if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+                        if let Some(cb) = &state.callbacks.on_open_workshop {
+                            cb();
+                        }
+                    } else if let Some(g) = sa.cast::<crate::popover::gallery_window::Gallery>() {
+                        g.select_workshop();
+                    }
+                }))
+                .child(icon(&MacIcon::STORE_BAG, 13.5).color(palette.text_secondary)),
+        )
+        .child(
+            el().key("island-action-settings")
+                .role("button")
+                .label(copy.island_settings)
+                .size(24.0, 24.0)
+                .radius(8.0)
+                .hover(palette.pill_button_bg)
+                .center()
+                .hit()
+                .on_press(rune::TxHandler::from_erased(|mut sa, _| {
+                    if let Some(state) = sa.reborrow().cast::<NanoIslandState>() {
+                        if let Some(cb) = &state.callbacks.on_open_settings {
+                            cb();
+                        }
+                    } else if let Some(g) = sa.cast::<crate::popover::gallery_window::Gallery>()
+                        && let Some(cb) = &g.island_studio.on_action
+                    {
+                        cb(crate::popover::gallery_island::GalleryIslandAction::OpenIslandSettings);
+                    }
+                }))
+                .child(icon(&MacIcon::GEAR, 13.5).color(palette.text_secondary)),
+        )
         .child(header_action_button(
             "island-action-collapse",
             copy.collapse_island,
@@ -311,9 +332,9 @@ fn render_expanded_header(
         .gap(6.0)
         .center_y()
         .hit()
-        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+        .on_wheel_handler(island_wheel(|state, ev, tx| {
             handle_nav_zone_wheel(state, &ev, tx)
-        })
+        }))
         .child(active_badge)
         .child(actions)
 }
@@ -681,30 +702,30 @@ pub fn render_expanded_card(
         .size(w, h)
         .motion(Spring::NONE)
         .hit()
-        .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
+        .on_hover_change_handler(island_hover(|state, inside, tx| {
             if inside {
                 state.on_pointer_enter();
             } else if state.phase == super::state::IslandPhase::Expanded {
                 state.on_ui_hover_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
-        })
-        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+        }))
+        .on_wheel_handler(island_wheel(|state, ev, tx| {
             if state.handle_expanded_shell_wheel(ev.dx, ev.dy, ev.mods.shift, tx.clock()) {
                 tx.wake_after(std::time::Duration::ZERO);
                 true
             } else {
                 false
             }
-        })
-        .on_key_preview(|state: &mut NanoIslandState, ev: &KeyEvent, tx: &mut Tx| {
+        }))
+        .on_key_preview_handler(island_key(|state, ev: &KeyEvent, tx| {
             if state.handle_key_page_nav(&ev.key) {
                 tx.wake_after(std::time::Duration::ZERO);
                 true
             } else {
                 false
             }
-        });
+        }));
 
     let dark = s.effective_dark();
     let corner_r = s.capsule_corner_radius_dip(rect);

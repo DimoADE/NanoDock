@@ -13,6 +13,7 @@ use crate::surface_material::{
 };
 
 use super::copy::island_copy;
+use super::host_handlers::{island_hover, island_main_drag, island_press, island_wheel};
 use super::state::{
     ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, IslandDragPhase, IslandHudKind, IslandPhase,
     IslandStyleMode, NanoIslandState, format_network_rate,
@@ -348,16 +349,16 @@ pub fn render_hidden_edge_strip(
         .border(0.75, palette.surface_border)
         .motion(Spring::NONE)
         .hit()
-        .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
+        .on_hover_change_handler(island_hover(|state, inside, tx| {
             if inside {
                 state.on_pointer_enter();
                 tx.wake_after(std::time::Duration::ZERO);
             }
-        })
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
+        }))
+        .on_press(island_press(|state, tx| {
             state.on_pointer_enter();
             tx.wake_after(std::time::Duration::ZERO);
-        })
+        }))
 }
 
 fn compact_leading_glyph(s: &NanoIslandState, palette: &IslandPalette, size: f32) -> El {
@@ -628,27 +629,27 @@ pub fn render_compact_capsule(
         .size(w, h)
         .motion(Spring::NONE)
         .hit()
-        .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
+        .on_hover_change_handler(island_hover(|state, inside, tx| {
             if inside {
                 state.on_pointer_enter();
             } else if state.phase != super::state::IslandPhase::Expanded {
                 state.on_pointer_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
-        })
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
+        }))
+        .on_press(island_press(|state, tx| {
             state.toggle_expand();
             tx.wake_after(std::time::Duration::ZERO);
-        })
-        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+        }))
+        .on_wheel_handler(island_wheel(|state, ev, tx| {
             if state.handle_wheel_page_flip(ev.dy, tx.clock()) {
                 tx.wake_after(std::time::Duration::ZERO);
                 true
             } else {
                 false
             }
-        })
-        .on_drag(dispatch_main_island_drag);
+        }))
+        .on_drag_handler(island_main_drag());
 
     let dark = s.effective_dark();
     let effective_notch = s.is_effective_edge_notch();
@@ -783,27 +784,27 @@ pub fn render_vertical_capsule(
         .size(w, h)
         .motion(Spring::NONE)
         .hit()
-        .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
+        .on_hover_change_handler(island_hover(|state, inside, tx| {
             if inside {
                 state.on_pointer_enter();
             } else if state.phase != super::state::IslandPhase::Expanded {
                 state.on_pointer_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
-        })
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
+        }))
+        .on_press(island_press(|state, tx| {
             state.toggle_expand();
             tx.wake_after(std::time::Duration::ZERO);
-        })
-        .on_wheel(|state: &mut NanoIslandState, ev, tx: &mut Tx| {
+        }))
+        .on_wheel_handler(island_wheel(|state, ev, tx| {
             if state.handle_wheel_page_flip(ev.dy, tx.clock()) {
                 tx.wake_after(std::time::Duration::ZERO);
                 true
             } else {
                 false
             }
-        })
-        .on_drag(dispatch_main_island_drag);
+        }))
+        .on_drag_handler(island_main_drag());
 
     let dark = s.effective_dark();
     let effective_notch = s.is_effective_edge_notch();

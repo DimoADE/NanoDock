@@ -13,9 +13,103 @@ use super::super::{
     BLUR_SIGMA_ANIMATABLE_PROP, BackdropStyle, PhysicalBackdropRegion, saturation_color_matrix,
     try_create_color_matrix_effect_brush,
 };
-use super::HostBackdropController;
+use super::{HostBackdropController, update_sprite_visual_region};
+
+/// Resolves the corner smoothing passed to DirectComposition clip updates:
+/// while `animating == true`, forces `0.0` so clips stay on zero-CPU-tessellation
+/// `CompositionRoundedRectangleGeometry`; when settled (`animating == false`), restores the
+/// exact requested Figma/Apple squircle smoothing.
+#[inline]
+pub(super) const fn effective_clip_corner_smoothing(
+    requested_smoothing: f32,
+    animating: bool,
+) -> f32 {
+    if animating {
+        0.0
+    } else {
+        requested_smoothing
+    }
+}
 
 impl HostBackdropController {
+    /// Toggles animation mode for DirectComposition clip updates:
+    ///
+    /// - When `animating == true`, subsequent geometry updates skip CPU Direct2D squircle path
+    ///   tessellation (`ID2D1PathGeometry` + `CompositionPath`) and update a GPU
+    ///   `CompositionRoundedRectangleGeometry` in place.
+    /// - When `animating` transitions from `true` back to `false`, any visible backdrop visual
+    ///   whose requested corner smoothing is `> 0` immediately refreshes to its exact continuous
+    ///   squircle contour.
+    pub fn set_animating(&mut self, animating: bool) {
+        if self.animating == animating {
+            return;
+        }
+        self.animating = animating;
+        if animating {
+            return;
+        }
+
+        let mut needs_commit = false;
+        if self.is_visible
+            && let Some(phys) = self.last_region
+            && !phys.is_empty()
+            && self.requested_corner_smoothing > 0.001
+            && phys.corner_radius > 0.0
+            && !self.clip.is_squircle()
+            && let Ok(changed) = update_sprite_visual_region(
+                &self.compositor,
+                self.d2d_factory.as_ref(),
+                &self.visual,
+                &mut self.clip,
+                &mut self.last_region,
+                &mut self.last_clip_region,
+                &mut self.last_corner_smoothing,
+                &mut self.is_visible,
+                &mut self.cleared_hidden,
+                &mut self.last_fallback_reason,
+                phys,
+                self.requested_corner_smoothing,
+            )
+        {
+            needs_commit |= changed;
+        }
+
+        for slot in &mut self.extra_visuals {
+            if slot.is_visible
+                && let Some(phys) = slot.last_region
+                && !phys.is_empty()
+                && slot.requested_corner_smoothing > 0.001
+                && phys.corner_radius > 0.0
+                && !slot.clip.is_squircle()
+                && let Ok(changed) = update_sprite_visual_region(
+                    &self.compositor,
+                    self.d2d_factory.as_ref(),
+                    &slot.visual,
+                    &mut slot.clip,
+                    &mut slot.last_region,
+                    &mut slot.last_clip_region,
+                    &mut slot.last_corner_smoothing,
+                    &mut slot.is_visible,
+                    &mut slot.cleared_hidden,
+                    &mut self.last_fallback_reason,
+                    phys,
+                    slot.requested_corner_smoothing,
+                )
+            {
+                needs_commit |= changed;
+            }
+        }
+
+        if needs_commit {
+            self.request_commit();
+        }
+    }
+
+    /// Returns `true` while animation mode is active (using lightweight rounded-rect clips).
+    #[inline]
+    pub const fn is_animating(&self) -> bool {
+        self.animating
+    }
     /// Updates the DirectComposition root visual opacity in `[0.0, 1.0]` so behind-window DWM
     /// blur fades smoothly in lockstep with Rune open/close transitions.
     pub fn set_opacity(&mut self, opacity: f32) -> Result<()> {

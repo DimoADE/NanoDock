@@ -13,8 +13,9 @@ use shell_island_core::{
 use crate::colors::{IslandPalette, island_rgb_color};
 use crate::i18n::UiLocale;
 
-use super::capsule::render_waveform_bars;
+use super::capsule::{render_waveform_bars, render_waveform_bars_ex};
 use super::copy::island_copy;
+use super::host_handlers::{island_main_drag, island_press};
 use super::im_wing::total_im_unread;
 use super::pages::press_media_play_pause;
 use super::state::{
@@ -475,13 +476,13 @@ fn micro_bar(width: f32, ratio: f32, fill: Color, track: Color) -> El {
 fn chip_shell(key: &'static str, label: &'static str, palette: &IslandPalette) -> El {
     row().key(key).role("button").label(label).h(22.0).px(4.0).gap(4.0)
         .radius(8.0).continuous_corners().hover(palette.pill_button_bg)
-        .center_y().hit().on_drag(super::capsule::dispatch_main_island_drag).motion(Spring::NONE)
+        .center_y().hit().on_drag_handler(island_main_drag()).motion(Spring::NONE)
 }
 
 fn vchip_shell(key: &'static str, label: &'static str, palette: &IslandPalette) -> El {
     col().key(key).role("button").label(label).w(36.0).py(3.0).gap(2.0)
         .radius(8.0).continuous_corners().hover(palette.pill_button_bg)
-        .center().hit().on_drag(super::capsule::dispatch_main_island_drag).motion(Spring::NONE)
+        .center().hit().on_drag_handler(island_main_drag()).motion(Spring::NONE)
 }
 
 fn privacy_dots(s: &NanoIslandState, palette: &IslandPalette, prefix: &'static str) -> Option<El> {
@@ -530,7 +531,7 @@ fn slot_privacy(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
     Some(
         chip_shell("island-slot-privacy", slot_label(s.locale, IslandResidentKind::Privacy), palette)
             .child(dots)
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_PRIVACY, tx)),
+            .on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_PRIVACY, tx))),
     )
 }
 
@@ -550,7 +551,7 @@ fn slot_im_unread(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
         chip_shell("island-slot-im-unread", slot_label(s.locale, IslandResidentKind::ImUnread), palette)
             .child(icon(&MacIcon::MESSAGE_DOT, 12.0).color(palette.accent_im))
             .child(badge)
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_MESSAGES, tx)),
+            .on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_MESSAGES, tx))),
     )
 }
 
@@ -574,7 +575,7 @@ fn slot_clock(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
             );
         }
     }
-    Some(chip.on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_CALENDAR, tx)))
+    Some(chip.on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_CALENDAR, tx))))
 }
 
 fn slot_weather(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
@@ -587,7 +588,7 @@ fn slot_weather(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
         chip_shell("island-slot-weather", slot_label(s.locale, IslandResidentKind::Weather), palette)
             .child(icon(&MacIcon::SUN, 11.5).color(palette.accent_timer))
             .child(tnum_text(compact_w, 10.5, 580.0, palette.text_secondary).truncate().max_w(36.0))
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_CALENDAR, tx)),
+            .on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_CALENDAR, tx))),
     )
 }
 
@@ -612,25 +613,35 @@ fn slot_ai_quota(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
         }
         chip = chip.child(item);
     }
-    Some(chip.on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_AI_QUOTA, tx)))
+    Some(chip.on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_AI_QUOTA, tx))))
 }
 
 fn render_five_dot_spectrum(
     levels: [f32; 4],
     phase: f32,
     playing: bool,
+    real_fft: bool,
     reduce_motion: bool,
     color: Color,
 ) -> El {
     let mut dots = row().key("island-lyric-spectrum-dots").gap(2.5).h(12.0).center_y();
     for idx in 0..5usize {
-        let base = levels[idx % 4];
-        let base_c = if base.is_finite() { base.clamp(0.2, 1.0) } else { 0.35 };
-        let h = if playing && !reduce_motion {
-            let w = ((phase * 1.15 + idx as f32 * 0.95).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-            2.6 + (base_c * 0.45 + w * 0.55) * 6.4
+        let base = if idx == 4 {
+            (levels[1] + levels[3]) * 0.5
         } else {
-            3.0
+            levels[idx]
+        };
+        let h = if playing && real_fft && !reduce_motion {
+            let safe = if base.is_finite() { base.clamp(0.0, 1.0) } else { 0.0 };
+            2.6 + safe * 6.4
+        } else {
+            let base_c = if base.is_finite() { base.clamp(0.2, 1.0) } else { 0.35 };
+            if playing && !reduce_motion {
+                let w = ((phase * 1.15 + idx as f32 * 0.95).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                2.6 + (base_c * 0.45 + w * 0.55) * 6.4
+            } else {
+                3.0
+            }
         };
         dots = dots.child(
             el().key(format!("island-lyric-dot-{idx}")).size(2.6, h.clamp(2.6, 9.0))
@@ -661,10 +672,14 @@ fn slot_media_lyric(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> 
         let text_btn = row().key("island-lyric-takeover-text-btn").role("button")
             .label(slot_label(s.locale, IslandResidentKind::MediaLyric))
             .grow(1.0).shrink().min_w(0.0).center().hit()
-            .on_drag(super::capsule::dispatch_main_island_drag)
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_MEDIA, tx))
+            .on_drag_handler(island_main_drag())
+            .on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_MEDIA, tx)))
             .child(text(line).font(TextStyle::new(11.5, 660.0)).color(palette.text_primary).truncate().max_w(196.0).min_w(0.0).motion(Spring::NONE));
-        let dots = render_five_dot_spectrum(media.audio_levels, s.waveform_phase, media.playing, s.reduce_motion, palette.text_primary.alpha(0.88));
+        let (levels, real_fft) = match s.live_audio_levels {
+            Some(real) if media.playing => (real, true),
+            _ => (media.audio_levels, false),
+        };
+        let dots = render_five_dot_spectrum(levels, s.waveform_phase, media.playing, real_fft, s.reduce_motion, palette.text_primary.alpha(0.88));
         return Some(
             row().key("island-slot-media-lyric-takeover").w_full().h(24.0).gap(7.0)
                 .center_y().shrink().min_w(0.0).motion(Spring::NONE)
@@ -688,9 +703,13 @@ fn slot_media_lyric(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> 
                 .motion(Spring::NONE),
         );
     }
+    let (levels, real_fft) = match s.live_audio_levels {
+        Some(real) => (real, true),
+        None => (media.audio_levels, false),
+    };
     Some(
-        chip.child(render_waveform_bars(media.audio_levels, s.waveform_phase, true, s.reduce_motion, 12.0, palette.waveform_bar))
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_MEDIA, tx)),
+        chip.child(render_waveform_bars_ex(levels, s.waveform_phase, true, real_fft, s.reduce_motion, 12.0, palette.waveform_bar))
+            .on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_MEDIA, tx))),
     )
 }
 
@@ -706,7 +725,7 @@ fn slot_focus(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
         chip_shell("island-slot-focus", slot_label(s.locale, IslandResidentKind::Focus), palette)
             .child(icon(&MacIcon::TIMER_RING, 11.5).color(palette.accent_timer))
             .child(tnum_text(rem, 10.5, 640.0, palette.accent_timer))
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_TODOS, tx)),
+            .on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_TODOS, tx))),
     )
 }
 
@@ -728,10 +747,10 @@ fn slot_performance(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> 
     if has_net {
         chip = chip.child(row().gap(2.5).center_y().child(icon(&MacIcon::SPEED_ARROW_UP_DOWN, 10.5).color(palette.accent_network_down)).child(tnum_text(format_network_rate(down), 10.5, 580.0, palette.text_secondary)));
     }
-    Some(chip.on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
+    Some(chip.on_press(island_press(|state, tx| {
         let target = if state.v2.enable_performance { ISLAND_PAGE_PERFORMANCE } else { ISLAND_PAGE_NETWORK };
         open_page_and_expand(state, target, tx);
-    }))
+    })))
 }
 
 fn bt_device_tint_pct(dev: &WirelessDeviceEntry, palette: &IslandPalette) -> (Color, String) {
@@ -759,7 +778,7 @@ fn slot_bluetooth(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
                 .child(tnum_text(pct, 10.5, 600.0, tint)),
         );
     }
-    Some(chip.on_press(|state: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(state, ISLAND_PAGE_DEVICES, tx)))
+    Some(chip.on_press(island_press(|state, tx| open_page_and_expand(state, ISLAND_PAGE_DEVICES, tx))))
 }
 
 fn live_activity_icon(kind: LiveActivityKind) -> &'static Icon {
@@ -784,7 +803,7 @@ fn slot_live_activity(s: &NanoIslandState, palette: &IslandPalette) -> Option<El
             .child(icon(live_activity_icon(act.kind), 11.0).color(palette.accent_hud))
             .child(micro_bar(16.0, ratio, palette.accent_hud, palette.progress_track))
             .child(tnum_text(pct, 10.5, 620.0, palette.text_primary))
-            .on_press(expand_only),
+            .on_press(island_press(expand_only)),
     )
 }
 
@@ -802,7 +821,7 @@ fn render_vertical_slot(
         IslandResidentKind::Privacy => Some(
             vchip_shell("island-vslot-privacy", lbl, palette)
                 .child(privacy_dots(s, palette, "island-v-privacy")?)
-                .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(st, ISLAND_PAGE_PRIVACY, tx)),
+                .on_press(island_press(|st, tx| open_page_and_expand(st, ISLAND_PAGE_PRIVACY, tx))),
         ),
         IslandResidentKind::ImUnread => {
             if s.v2.show_im_side_wing {
@@ -811,7 +830,7 @@ fn render_vertical_slot(
             let total = total_im_unread(s);
             (total > 0).then(|| {
                 vslot_badge("island-vslot-im", lbl, icon(&MacIcon::MESSAGE_DOT, 12.0).color(palette.accent_im), tnum_text(badge_count_text(total), 10.5, 680.0, palette.accent_danger), palette)
-                    .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(st, ISLAND_PAGE_MESSAGES, tx))
+                    .on_press(island_press(|st, tx| open_page_and_expand(st, ISLAND_PAGE_MESSAGES, tx)))
             })
         }
         IslandResidentKind::Clock => {
@@ -827,9 +846,9 @@ fn render_vertical_slot(
                         tnum_text(c, 9.5, 620.0, palette.text_primary).truncate().max_w(36.0),
                     );
                 }
-                shell.on_press(|st: &mut NanoIslandState, tx: &mut Tx| {
+                shell.on_press(island_press(|st, tx| {
                     open_page_and_expand(st, ISLAND_PAGE_CALENDAR, tx)
-                })
+                }))
             })
         }
         IslandResidentKind::Weather => {
@@ -845,9 +864,9 @@ fn render_vertical_slot(
                         .max_w(36.0),
                     palette,
                 )
-                .on_press(|st: &mut NanoIslandState, tx: &mut Tx| {
+                .on_press(island_press(|st, tx| {
                     open_page_and_expand(st, ISLAND_PAGE_CALENDAR, tx)
-                })
+                }))
             })
         }
         IslandResidentKind::AiQuota => vslot_ai_quota(s, lbl, palette),
@@ -859,7 +878,7 @@ fn render_vertical_slot(
             Some(
                 vchip_shell("island-vslot-media", lbl, palette)
                     .child(render_waveform_bars(m.audio_levels, s.waveform_phase, m.playing, s.reduce_motion, 14.0, palette.waveform_bar))
-                    .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(st, ISLAND_PAGE_MEDIA, tx)),
+                    .on_press(island_press(|st, tx| open_page_and_expand(st, ISLAND_PAGE_MEDIA, tx))),
             )
         }
         IslandResidentKind::Focus => {
@@ -877,9 +896,9 @@ fn render_vertical_slot(
                         .max_w(36.0),
                     palette,
                 )
-                .on_press(|st: &mut NanoIslandState, tx: &mut Tx| {
+                .on_press(island_press(|st, tx| {
                     open_page_and_expand(st, ISLAND_PAGE_TODOS, tx)
-                })
+                }))
             })
         }
         IslandResidentKind::Performance => vslot_performance(s, lbl, palette),
@@ -900,7 +919,7 @@ fn vslot_ai_quota(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalett
     }
     (count > 0).then(|| {
         vslot_badge("island-vslot-ai", lbl, icon(&MacIcon::SPARKLES_AI, 11.5).color(palette.accent_ai), dots, palette)
-            .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(st, ISLAND_PAGE_AI_QUOTA, tx))
+            .on_press(island_press(|st, tx| open_page_and_expand(st, ISLAND_PAGE_AI_QUOTA, tx)))
     })
 }
 
@@ -914,10 +933,10 @@ fn vslot_performance(s: &NanoIslandState, lbl: &'static str, palette: &IslandPal
     let cpu = if s.hub.perf.cpu_percent.is_finite() { s.hub.perf.cpu_percent.clamp(0.0, 100.0) } else { 0.0 };
     Some(
         vslot_badge("island-vslot-perf", lbl, icon(&MacIcon::CPU_PERF, 11.5).color(palette.accent_hud), tnum_text(format!("{cpu:.0}%"), 10.5, 600.0, palette.text_secondary), palette)
-            .on_press(|st: &mut NanoIslandState, tx: &mut Tx| {
+            .on_press(island_press(|st, tx| {
                 let target = if st.v2.enable_performance { ISLAND_PAGE_PERFORMANCE } else { ISLAND_PAGE_NETWORK };
                 open_page_and_expand(st, target, tx);
-            }),
+            })),
     )
 }
 
@@ -929,7 +948,7 @@ fn vslot_bluetooth(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalet
     let (tint, pct) = bt_device_tint_pct(dev, palette);
     Some(
         vslot_badge("island-vslot-bt", lbl, icon(&MacIcon::HEADPHONES_BT, 11.5).color(tint), tnum_text(pct, 10.5, 600.0, tint), palette)
-            .on_press(|st: &mut NanoIslandState, tx: &mut Tx| open_page_and_expand(st, ISLAND_PAGE_DEVICES, tx)),
+            .on_press(island_press(|st, tx| open_page_and_expand(st, ISLAND_PAGE_DEVICES, tx))),
     )
 }
 
@@ -941,7 +960,7 @@ fn vslot_live_activity(s: &NanoIslandState, lbl: &'static str, palette: &IslandP
     let ratio = if act.progress_01.is_finite() { act.progress_01.clamp(0.0, 1.0) } else { 0.0 };
     Some(
         vslot_badge("island-vslot-live", lbl, icon(live_activity_icon(act.kind), 11.5).color(palette.accent_hud), tnum_text(format!("{}%", (ratio * 100.0).round() as u32), 10.5, 620.0, palette.text_primary), palette)
-            .on_press(expand_only),
+            .on_press(island_press(expand_only)),
     )
 }
 

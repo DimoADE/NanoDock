@@ -16,8 +16,8 @@ use shell_ui::island::IslandMediaActivity;
 use crate::os_services::MediaPlaybackSnapshot;
 
 use super::data_bridge::{
-    build_island_media_activity, compute_extrapolated_position_ms, extract_dominant_accent_rgb,
-    media_source_matches_mode,
+    build_island_media_activity_with_thumbnail, compute_extrapolated_position_ms,
+    decode_media_thumbnail_pixels, extract_dominant_accent_rgb, media_source_matches_mode,
 };
 use super::module_hub::IslandModuleHub;
 
@@ -437,10 +437,64 @@ fn probe_public_ip_and_location(tun_active: bool) -> Option<(String, String)> {
 // Live Media + Lyrics Tracker owned by IslandModuleHub
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MediaPushSignature {
+    playing: bool,
+    title: String,
+    artist: String,
+    album: String,
+    elapsed_secs: u32,
+    duration_secs: u32,
+    lyric_line: String,
+    lyric_prev_line: String,
+    lyric_next_line: String,
+    lyric_loading: bool,
+    lyric_error: Option<String>,
+    volume_pct: u8,
+    muted: bool,
+    thumbnail_sig: Option<(u32, u32, usize, u64)>,
+}
+
+impl MediaPushSignature {
+    fn from_activity(act: &IslandMediaActivity, thumbnail_sig: Option<(u32, u32, usize, u64)>) -> Self {
+        Self {
+            playing: act.playing,
+            title: act.title.clone(),
+            artist: act.artist.clone(),
+            album: act.album.clone(),
+            elapsed_secs: act.elapsed_secs,
+            duration_secs: act.duration_secs,
+            lyric_line: act.lyric_line.clone(),
+            lyric_prev_line: act.lyric_prev_line.clone(),
+            lyric_next_line: act.lyric_next_line.clone(),
+            lyric_loading: act.lyric_loading,
+            lyric_error: act.lyric_error.clone(),
+            volume_pct: (act.volume_01.clamp(0.0, 1.0) * 100.0).round() as u8,
+            muted: act.muted,
+            thumbnail_sig,
+        }
+    }
+}
+
+fn thumbnail_fingerprint(rgba: &(u32, u32, Vec<u8>)) -> (u32, u32, usize, u64) {
+    let (w, h, bytes) = rgba;
+    let len = bytes.len();
+    let stride = (len / 64).max(1);
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes.iter().step_by(stride) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (*w, *h, len, hash)
+}
+
 #[derive(Default)]
 pub(super) struct HubMediaState {
     pub(super) snapshot: Option<MediaPlaybackSnapshot>,
     pub(super) album_accent_rgb: Option<[u8; 3]>,
+    cached_thumbnail_sig: Option<(u32, u32, usize, u64)>,
+    cached_thumbnail_pixels: Option<rune::Pixels>,
+    last_pushed_sig: Option<MediaPushSignature>,
     pub(super) volume_01: f32,
     pub(super) muted: bool,
     pub(super) source_mode: u32,
@@ -462,6 +516,9 @@ impl HubMediaState {
     pub(super) fn clear_playback(&mut self) {
         self.snapshot = None;
         self.album_accent_rgb = None;
+        self.cached_thumbnail_sig = None;
+        self.cached_thumbnail_pixels = None;
+        self.last_pushed_sig = None;
         self.local_lrc_track = (String::new(), String::new());
         self.local_lrc_parsed = None;
     }
@@ -535,10 +592,24 @@ impl IslandModuleHub {
         volume_01: f32,
         muted: bool,
     ) -> Option<IslandMediaActivity> {
-        let accent = snap
-            .thumbnail_rgba
-            .as_ref()
-            .and_then(extract_dominant_accent_rgb);
+        let next_thumb_sig = snap.thumbnail_rgba.as_ref().map(thumbnail_fingerprint);
+        let need_decode_thumb = {
+            let m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
+            m.cached_thumbnail_sig != next_thumb_sig
+        };
+        let decoded_thumb = if need_decode_thumb {
+            let accent = snap
+                .thumbnail_rgba
+                .as_ref()
+                .and_then(extract_dominant_accent_rgb);
+            let pixels = snap
+                .thumbnail_rgba
+                .as_ref()
+                .and_then(decode_media_thumbnail_pixels);
+            Some((accent, pixels))
+        } else {
+            None
+        };
 
         let (accepted, app_id, playing) = {
             let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -556,8 +627,13 @@ impl IslandModuleHub {
             } else {
                 let app_id = snap.app_id.clone();
                 let playing = snap.is_playing;
+                if let Some((accent, pixels)) = decoded_thumb {
+                    m.album_accent_rgb = accent;
+                    m.cached_thumbnail_sig = next_thumb_sig;
+                    m.cached_thumbnail_pixels = pixels;
+                }
                 m.snapshot = Some(snap);
-                m.album_accent_rgb = accent;
+                m.last_pushed_sig = None;
                 (true, app_id, playing)
             }
         };
@@ -567,7 +643,12 @@ impl IslandModuleHub {
         if !accepted {
             return None;
         }
-        self.build_live_media_activity()
+        let act = self.build_live_media_activity();
+        if let Some(ref a) = act {
+            let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
+            m.last_pushed_sig = Some(MediaPushSignature::from_activity(a, m.cached_thumbnail_sig));
+        }
+        act
     }
 
     /// Updates cached master volume/mute state and returns a refreshed [`IslandMediaActivity`]
@@ -595,16 +676,18 @@ impl IslandModuleHub {
         let lyrics_dir = resolve_lyrics_dir(rt.as_deref());
         let now_ms = current_unix_ms();
 
-        let (snap, volume_01, muted, offset_ms, allow_online, local_win) = {
+        let (snap, cached_pixels, volume_01, muted, offset_ms, allow_online, local_win) = {
             let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
             let snap = m.snapshot.clone()?;
             let pos_ms = compute_extrapolated_position_ms(&snap, now_ms) as i64;
             let offset_ms = m.lyric_offset_ms;
+            let cached_pixels = m.cached_thumbnail_pixels.clone();
             let local_win = m
                 .resolve_local_lrc(lyrics_dir.as_deref(), &snap.artist, &snap.title)
                 .map(|parsed| parsed.display_window_at(pos_ms, offset_ms));
             (
                 snap,
+                cached_pixels,
                 m.volume_01,
                 m.muted,
                 offset_ms,
@@ -634,21 +717,61 @@ impl IslandModuleHub {
             .audio_bridge
             .current_media_session_volume()
             .unwrap_or((volume_01, muted));
-        build_island_media_activity(&snap, Some(&lyric_window), "", eff_vol, eff_muted, now_ms)
+        build_island_media_activity_with_thumbnail(
+            &snap,
+            Some(cached_pixels),
+            Some(&lyric_window),
+            "",
+            eff_vol,
+            eff_muted,
+            now_ms,
+        )
     }
 
     /// Re-evaluates the active media activity (progress + lyrics) and pushes it to `ShellRuntime`
-    /// if a track is currently loaded.
+    /// only when something visible actually changed (skipping idle/paused redundant pushes).
     pub(crate) fn push_live_media_to_runtime(&self) {
         if !self.lock_state().flags.media {
+            return;
+        }
+        let has_snapshot = {
+            let m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
+            match m.snapshot.as_ref() {
+                None => false,
+                // When paused and already pushed at least once, timeline does not advance;
+                // user actions (seek/volume/mute/lyrics retry) invalidate `last_pushed_sig`.
+                Some(snap) if !snap.is_playing && m.last_pushed_sig.is_some() => false,
+                Some(_) => true,
+            }
+        };
+        if !has_snapshot {
             return;
         }
         let Some(rt) = self.upgrade_runtime() else {
             return;
         };
         if let Some(act) = self.build_live_media_activity() {
-            rt.push_island_media(act);
+            let should_push = {
+                let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
+                let sig = MediaPushSignature::from_activity(&act, m.cached_thumbnail_sig);
+                if m.last_pushed_sig.as_ref() == Some(&sig) {
+                    false
+                } else {
+                    m.last_pushed_sig = Some(sig);
+                    true
+                }
+            };
+            if should_push {
+                rt.push_island_media(act);
+            }
         }
+    }
+
+    pub(super) fn invalidate_last_media_push(&self) {
+        self.media_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_pushed_sig = None;
     }
 
     pub(super) fn current_album_accent_rgb(&self) -> Option<[u8; 3]> {
@@ -676,6 +799,7 @@ impl IslandModuleHub {
         if let Some(rt) = self.upgrade_runtime() {
             rt.media_seek_position_ms(target_ms);
         }
+        self.invalidate_last_media_push();
         self.push_live_media_to_runtime();
         true
     }
@@ -686,6 +810,7 @@ impl IslandModuleHub {
             let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
             m.volume_01 = f32::from(clamped) / 100.0;
             m.muted = false;
+            m.last_pushed_sig = None;
         }
         // Prefer per-app CoreAudio session volume for the active media player; fall back to
         // master volume only when no matching session is present.
@@ -702,6 +827,7 @@ impl IslandModuleHub {
         if let Some(next_muted) = self.audio_bridge.toggle_current_media_mute() {
             let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
             m.muted = next_muted;
+            m.last_pushed_sig = None;
             drop(m);
             self.push_live_media_to_runtime();
             return true;
@@ -709,6 +835,7 @@ impl IslandModuleHub {
         let next_muted = {
             let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
             m.muted = !m.muted;
+            m.last_pushed_sig = None;
             m.muted
         };
         if let Some(rt) = self.upgrade_runtime() {
@@ -723,6 +850,7 @@ impl IslandModuleHub {
             .audio_bridge
             .set_app_volume_percent(group_id, percent.min(100));
         if ok {
+            self.invalidate_last_media_push();
             self.push_live_media_to_runtime();
         }
         ok
@@ -731,6 +859,7 @@ impl IslandModuleHub {
     pub(super) fn handle_media_toggle_app_mute(&self, group_id: u64) -> bool {
         let ok = self.audio_bridge.toggle_app_mute(group_id).is_some();
         if ok {
+            self.invalidate_last_media_push();
             self.push_live_media_to_runtime();
         }
         ok
@@ -754,6 +883,7 @@ impl IslandModuleHub {
         {
             let mut m = self.media_state.lock().unwrap_or_else(PoisonError::into_inner);
             m.lyric_offset_ms = updated;
+            m.last_pushed_sig = None;
         }
         self.push_live_media_to_runtime();
         true
@@ -775,6 +905,7 @@ impl IslandModuleHub {
         {
             self.sense
                 .retry_online_lyrics(&artist, &title, duration_secs);
+            self.invalidate_last_media_push();
             self.push_live_media_to_runtime();
         }
         true

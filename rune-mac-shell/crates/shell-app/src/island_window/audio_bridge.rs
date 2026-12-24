@@ -33,6 +33,7 @@ struct AudioBridgeState {
     current_pid: Option<u32>,
     current_group_id: Option<u64>,
     playing: bool,
+    ui_visible: bool,
 }
 
 type SessionsChangedCallback = Arc<dyn Fn() + Send + Sync>;
@@ -121,7 +122,7 @@ impl IslandAudioBridge {
             st.current_pid = pid;
             st.playing = playing;
             st.current_group_id = resolve_current_group_id(st.mixer.lines(), pid, trimmed);
-            if playing {
+            if playing && st.ui_visible {
                 st.visualizer.follow(pid);
             } else {
                 st.visualizer.follow(None);
@@ -129,6 +130,38 @@ impl IslandAudioBridge {
             st.visualizer.is_capturing()
         };
 
+        if should_run_feeder {
+            self.ensure_spectrum_feeder();
+        } else {
+            self.stop_spectrum_feeder();
+            self.push_live_levels(None);
+        }
+    }
+
+    /// Pauses WASAPI per-process loopback capture & 30 Hz FFT pushes whenever NanoIsland is
+    /// hidden, fullscreen-suppressed, or collapsed to `HiddenEdge`, resuming seamlessly when
+    /// visible again while media is playing.
+    pub(crate) fn set_ui_visible(self: &Arc<Self>, visible: bool) {
+        if self.is_headless {
+            return;
+        }
+        let (changed, should_run_feeder) = {
+            let mut st = self.lock_state();
+            if st.ui_visible == visible {
+                return;
+            }
+            st.ui_visible = visible;
+            let pid = st.current_pid;
+            if visible && st.playing {
+                st.visualizer.follow(pid);
+            } else {
+                st.visualizer.follow(None);
+            }
+            (true, st.visualizer.is_capturing())
+        };
+        if !changed {
+            return;
+        }
         if should_run_feeder {
             self.ensure_spectrum_feeder();
         } else {
@@ -328,9 +361,12 @@ impl IslandAudioBridge {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(h) = handle {
-            h.update(move |ui_state, tx| {
+            h.update_if(move |ui_state, tx| {
                 if ui_state.set_live_audio_levels(levels) {
                     tx.wake_after(Duration::ZERO);
+                    true
+                } else {
+                    false
                 }
             });
         }

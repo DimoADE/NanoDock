@@ -192,10 +192,13 @@ pub fn configure_menubar_overlay_window(hwnd: isize) -> Result<()> {
 /// inline inside the fixed-capacity Dock canvas):
 ///
 /// - Enforces `WS_POPUP` and strips `WS_VISIBLE` so the window remains hidden until shown.
-/// - Enforces `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED` (stripping
-///   `WS_EX_APPWINDOW`) so opening a popover never steals keyboard focus from the user's active
-///   application. `WS_EX_LAYERED` is retained because passive Tooltip mode toggles
-///   `WS_EX_TRANSPARENT` for cross-process click-through.
+/// - Enforces `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` while explicitly stripping
+///   `WS_EX_APPWINDOW`, `WS_EX_TRANSPARENT`, and `WS_EX_LAYERED` (skipping
+///   `SetLayeredWindowAttributes`, aligned with MenuBar and Spotlight) to avoid DWM
+///   `WS_EX_NOREDIRECTIONBITMAP` + `HostBackdrop` dual-slot black-background corruption on
+///   interactive menus and popovers. Passive Tooltip click-through mode enables
+///   `WS_EX_LAYERED | WS_EX_TRANSPARENT` strictly on demand via
+///   [`set_popover_click_through_layered`].
 /// - Sets `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND` so Rune + `HostBackdrop` own the
 ///   exact continuous corner silhouette with zero DWM shadow artifacts.
 pub fn configure_popover_window(hwnd: isize) -> Result<()> {
@@ -203,7 +206,7 @@ pub fn configure_popover_window(hwnd: isize) -> Result<()> {
         hwnd,
         false,
         true,
-        true,
+        false,
         false,
         "SetWindowPos(configure_popover_window)",
     )
@@ -266,19 +269,7 @@ pub fn configure_toast_banner_window(hwnd: isize) -> Result<()> {
 
     // Start from the clean, non-layered style above: a previously applied uniform
     // alpha would prevent UpdateLayeredWindow from supplying per-pixel coverage.
-    let window = validate_hwnd(hwnd)?;
-    // SAFETY: the toast HWND is valid and still hidden during configuration.
-    unsafe {
-        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
-        if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0 {
-            return Err(CompositorError::win32(
-                "configure_toast_banner_window",
-                "failed to enable layered input",
-            ));
-        }
-    }
-    Ok(())
+    crate::layered_input_mask::enable_layered_input_mask(hwnd, "configure_toast_banner_window")
 }
 
 /// Configures a lightweight multi-monitor bottom Home Indicator host window (`180 x 20 DIP`):
@@ -621,6 +612,47 @@ pub fn set_menubar_fullscreen_hidden(
         let _ = strip_window_transparent_ex_style(hwnd)?;
     }
     set_shell_overlay_fullscreen_hidden(hwnd, hidden, backdrop, restore_region)
+}
+
+/// Computes the target `GWL_EXSTYLE` bits for [`set_popover_click_through_layered`].
+#[inline]
+pub(crate) const fn compute_popover_click_through_ex_style(
+    ex_style: u32,
+    click_through: bool,
+) -> u32 {
+    if click_through {
+        ex_style | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0
+    } else {
+        ex_style & !(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)
+    }
+}
+
+/// Switches a popover HWND between passive click-through Tooltip mode and clean interactive
+/// DirectComposition dual-slot mode:
+///
+/// - `click_through == true`: enables `WS_EX_LAYERED | WS_EX_TRANSPARENT` on demand for
+///   cross-process click-through (applying uniform opaque alpha only when `WS_EX_LAYERED` was
+///   newly added so the layered tooltip remains composited).
+/// - `click_through == false`: strips both `WS_EX_TRANSPARENT` and `WS_EX_LAYERED` without
+///   calling `SetLayeredWindowAttributes`, restoring pure `WS_EX_NOREDIRECTIONBITMAP` +
+///   `HostBackdrop` dual-slot composition for interactive context menus, dropdowns, and Control
+///   Center.
+pub fn set_popover_click_through_layered(hwnd: isize, click_through: bool) -> Result<()> {
+    let hwnd_win = validate_hwnd(hwnd)?;
+    // SAFETY: `hwnd_win` passed `IsWindow`. Updating `GWL_EXSTYLE` avoids `SetWindowPos` churn.
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32;
+        let next = compute_popover_click_through_ex_style(ex_style, click_through);
+        if next == ex_style {
+            return Ok(());
+        }
+        let added_layered = click_through && (ex_style & WS_EX_LAYERED.0) == 0;
+        SetWindowLongPtrW(hwnd_win, GWL_EXSTYLE, next as isize);
+        if added_layered {
+            let _ = SetLayeredWindowAttributes(hwnd_win, COLORREF(0), 255, LWA_ALPHA);
+        }
+    }
+    Ok(())
 }
 
 /// Synchronizes `WS_EX_TRANSPARENT` on a Dock overlay window without stealing focus, enabling

@@ -9,13 +9,14 @@
 use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
-use rune::{El, Spring, TextStyle, Tx, col, el, icon, row, text};
+use rune::{El, Spring, TextStyle, col, el, icon, row, text};
 use shell_island_core::{ImAppKind, IslandAction, SenseAction};
 
 use crate::brand_icons::render_im_app_icon;
 use crate::colors::IslandPalette;
 
 use super::capsule::island_surface_chrome_with_blur;
+use super::host_handlers::{island_hover, island_press};
 use super::copy::loc4;
 use super::model::{
     ISLAND_IM_WING_EXPANDED_W_DIP, ISLAND_IM_WING_GAP_DIP, ISLAND_PAGE_MESSAGES, IslandAlign,
@@ -129,6 +130,9 @@ pub(crate) fn compute_im_wing_rect_dip(
         } else {
             cap[0] + cap[2] + gap
         };
+        if raw_x < -0.5 || raw_x + w > cw + 0.5 {
+            return None;
+        }
         let x = raw_x.clamp(0.0, (cw - w).max(0.0));
         let y = (cap[1] + 22.0).clamp(0.0, (ch - h).max(0.0));
         return Some([x, y, w, h]);
@@ -183,13 +187,17 @@ fn render_compact_wing_inner(
                 .hover(palette.pill_button_bg)
                 .center()
                 .hit()
-                .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                    state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
-                        app: kind,
-                        hwnd,
-                    }));
+                .on_press(island_press(move |state, tx| {
+                    if state.callbacks.on_hub_action.is_none() {
+                        let _ = state.expand_to_page(ISLAND_PAGE_MESSAGES);
+                    } else {
+                        state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
+                            app: kind,
+                            hwnd,
+                        }));
+                    }
                     tx.wake_after(Duration::ZERO);
-                })
+                }))
                 .child(render_im_app_icon(kind, s.im_app_icons.get(&kind), 16.0, 4.5)),
         );
     }
@@ -248,13 +256,17 @@ fn render_vertical_wing_inner(
             .hover(palette.pill_button_bg)
             .center()
             .hit()
-            .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
-                state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
-                    app: kind,
-                    hwnd,
-                }));
+            .on_press(island_press(move |state, tx| {
+                if state.callbacks.on_hub_action.is_none() {
+                    let _ = state.expand_to_page(ISLAND_PAGE_MESSAGES);
+                } else {
+                    state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
+                        app: kind,
+                        hwnd,
+                    }));
+                }
                 tx.wake_after(Duration::ZERO);
-            })
+            }))
             .child(render_im_app_icon(kind, s.im_app_icons.get(&kind), 18.0, 5.0))
             .child(
                 text(format_badge_count(count))
@@ -304,18 +316,18 @@ pub fn render_im_side_wing(
         .size(w.max(1.0), h.max(1.0))
         .motion(Spring::NONE)
         .hit()
-        .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
+        .on_hover_change_handler(island_hover(|state, inside, tx| {
             if inside {
                 state.pointer_inside = true;
                 state.leave_delay_secs = None;
                 state.auto_hide_timer_secs = None;
                 tx.wake_after(Duration::ZERO);
             }
-        })
-        .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
+        }))
+        .on_press(island_press(|state, tx| {
             let _ = state.expand_to_page(ISLAND_PAGE_MESSAGES);
             tx.wake_after(Duration::ZERO);
-        })
+        }))
         .child(inner);
 
     island_surface_chrome_with_blur(

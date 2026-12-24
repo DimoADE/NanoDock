@@ -106,6 +106,7 @@ pub(super) struct HubMutableState {
     pub(super) perf_subtab: u8,
     pub(super) cached_perf: SysPerfSnapshot,
     pub(super) last_perf_sample: Option<Instant>,
+    pub(super) last_perf_was_full: bool,
     pub(super) cached_weather_text: String,
     pub(super) active_alert: Option<IslandAlertBanner>,
     pub(super) active_alert_expires_at: Option<Instant>,
@@ -131,6 +132,11 @@ pub(crate) struct IslandModuleHub {
     pub(super) network_rtt: Arc<NetworkRttProbe>,
     pub(super) perf_sampler: Mutex<Option<SysmonSampler>>,
     pub(super) perf_disk_history: Mutex<PerfDiskHistory>,
+    pub(super) ui_visible: AtomicBool,
+    pub(super) ui_expanded: AtomicBool,
+    pub(super) has_detached_perf: AtomicBool,
+    pub(super) show_resident_perf: AtomicBool,
+    perf_refresh_in_flight: Arc<AtomicBool>,
     cached_snapshot: Arc<RwLock<IslandHubSnapshot>>,
     prefs_tx: Mutex<Option<mpsc::Sender<NanoIslandPreferences>>>,
     prefs_worker: Mutex<Option<JoinHandle<()>>>,
@@ -197,6 +203,11 @@ impl IslandModuleHub {
             network_rtt: Arc::new(NetworkRttProbe::default()),
             perf_sampler: Mutex::new(None),
             perf_disk_history: Mutex::new(PerfDiskHistory::default()),
+            ui_visible: AtomicBool::new(is_headless),
+            ui_expanded: AtomicBool::new(false),
+            has_detached_perf: AtomicBool::new(false),
+            show_resident_perf: AtomicBool::new(true),
+            perf_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             cached_snapshot: Arc::new(RwLock::new(IslandHubSnapshot::default())),
             prefs_tx: Mutex::new(None),
             prefs_worker: Mutex::new(None),
@@ -312,6 +323,7 @@ impl IslandModuleHub {
             if !want.perf {
                 st.cached_perf = SysPerfSnapshot::default();
                 st.last_perf_sample = None;
+                st.last_perf_was_full = false;
             }
             if !want.network {
                 self.network_rtt.clear();
@@ -397,6 +409,87 @@ impl IslandModuleHub {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Reads only the cached album dominant accent RGB without cloning the full snapshot.
+    #[inline]
+    pub(crate) fn album_accent_rgb_cached(&self) -> Option<[u8; 3]> {
+        self.cached_snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .album_accent_rgb
+    }
+
+    /// Reads only the cached IM unread list without cloning the full [`IslandHubSnapshot`].
+    pub(crate) fn im_unreads_cached(&self) -> Vec<shell_island_core::ImUnreadEntry> {
+        let guard = self
+            .cached_snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.devices.im_unreads.is_empty() {
+            Vec::new()
+        } else {
+            guard.devices.im_unreads.clone()
+        }
+    }
+
+    /// Synchronizes live UI visibility & phase from [`NanoIslandController`] so collapsed /
+    /// hidden states automatically throttle expensive background telemetry and pause FFT capture,
+    /// while expanding immediately hydrates full telemetry asynchronously.
+    pub(crate) fn set_ui_visibility(self: &Arc<Self>, visible: bool, phase: IslandPhase) {
+        let was_visible = self.ui_visible.swap(visible, Ordering::AcqRel);
+        let expanded = visible && phase == IslandPhase::Expanded;
+        let was_expanded = self.ui_expanded.swap(expanded, Ordering::AcqRel);
+        let wave_visible = visible && phase != IslandPhase::HiddenEdge;
+        self.audio_bridge.set_ui_visible(wave_visible);
+
+        if expanded && !was_expanded {
+            self.trigger_perf_refresh_async();
+        } else if visible && !was_visible {
+            let hub = Arc::clone(self);
+            if !self.is_headless {
+                let _ = thread::Builder::new()
+                    .name("island-hub-wake-sync".into())
+                    .spawn(move || {
+                        hub.push_snapshot_to_ui();
+                        hub.push_live_media_to_runtime();
+                    });
+            }
+        }
+    }
+
+    /// Tracks whether any standalone detached performance/network full card is open so full
+    /// telemetry stays live even when the main island is collapsed.
+    #[inline]
+    pub(crate) fn set_has_detached_perf(&self, has: bool) {
+        self.has_detached_perf.store(has, Ordering::Release);
+    }
+
+    /// Triggers a single-flight background full performance refresh (e.g. immediately upon
+    /// expanding the island from lightweight Compact mode).
+    pub(crate) fn trigger_perf_refresh_async(self: &Arc<Self>) {
+        if self.is_headless {
+            return;
+        }
+        let need = {
+            let st = self.lock_state();
+            st.flags.perf && !st.last_perf_was_full
+        };
+        if !need || self.perf_refresh_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hub = Arc::clone(self);
+        let in_flight = Arc::clone(&self.perf_refresh_in_flight);
+        let spawned = thread::Builder::new()
+            .name("island-perf-hydrate".into())
+            .spawn(move || {
+                hub.sample_perf_if_due(true);
+                hub.push_snapshot_to_ui();
+                in_flight.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.perf_refresh_in_flight.store(false, Ordering::Release);
+        }
     }
 
     /// Returns `true` when an unexpired alert banner is currently active for compact display.
@@ -727,6 +820,13 @@ impl IslandModuleHub {
         if !self.lock_state().flags.enabled {
             return;
         }
+        if !self.is_headless
+            && !self.ui_visible.load(Ordering::Acquire)
+            && !self.has_detached_perf.load(Ordering::Acquire)
+            && !self.has_active_compact_alert()
+        {
+            return;
+        }
         let handle = self
             .island_handle
             .read()
@@ -842,19 +942,23 @@ impl IslandModuleHub {
             let st = self.lock_state();
             (st.flags.daily, st.flags.perf, st.flags.network, st.flags.media)
         };
+        let ui_vis = self.is_headless || self.ui_visible.load(Ordering::Acquire);
+        let detached_perf = self.has_detached_perf.load(Ordering::Acquire);
         if daily_on {
             self.daily.tick(current_unix_secs());
         }
-        if perf_on {
+        if perf_on && (ui_vis || detached_perf) {
             self.sample_perf_if_due(false);
         }
-        if network_on {
+        if network_on && (ui_vis || detached_perf) {
             self.trigger_network_rtt_probe(false);
         }
-        if media_on {
+        if media_on && ui_vis {
             self.push_live_media_to_runtime();
         }
-        self.push_snapshot_to_ui();
+        if ui_vis || detached_perf || self.has_active_compact_alert() {
+            self.push_snapshot_to_ui();
+        }
     }
 
     pub(super) fn upgrade_runtime(&self) -> Option<Arc<ShellRuntime>> {

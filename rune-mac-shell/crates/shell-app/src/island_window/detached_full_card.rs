@@ -93,10 +93,7 @@ pub(crate) fn is_media_detached_key(key: &str) -> bool {
 
 #[inline]
 pub(crate) fn is_network_detached_key(key: &str) -> bool {
-    matches!(
-        key,
-        "__network__" | "network" | "__performance__" | "__devices__"
-    )
+    matches!(key, "__network__" | "network" | "__performance__")
 }
 
 /// Resolves a detached plugin widget's full interactive [`WidgetTree`] and matching `instance_id`,
@@ -318,7 +315,7 @@ pub(crate) fn build_detached_callbacks(
                 .spawn(move || {
                     hub.dispatch_action(action);
                     hub.push_snapshot_to_ui();
-                    let snap = hub.snapshot();
+                    let snap = hub.snapshot_cached();
                     if let Some(rt) = rt_after.upgrade() {
                         rt.menubar_handle.update_if(move |_, _| {
                             if let Some(c_arc) = ctrl_after.upgrade()
@@ -338,7 +335,7 @@ pub(crate) fn build_detached_callbacks(
         }
         hub.dispatch_action(action);
         hub.push_snapshot_to_ui();
-        let snap = hub.snapshot();
+        let snap = hub.snapshot_cached();
         if let Ok(ctrl) = ctrl_arc.lock() {
             ctrl.detached_pool.push_hub_snapshot(&snap);
         }

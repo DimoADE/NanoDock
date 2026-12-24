@@ -47,7 +47,7 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 93] = [
     ["实时天气胶囊", "即時天氣膠囊", "即時天氣膠囊", "Live Weather Capsule"],
     ["系统性能脉搏", "系統效能脈動", "系統效能脈搏", "System Pulse Monitor"],
     ["重置所有已拖出浮窗位置", "重設所有已拖出浮動視窗位置", "重設所有已拖出浮窗位置", "Reset Detached Mini-Card Positions"],
-    ["前往小组件创意工坊…", "前往小工具創意工坊…", "前往小工具創意工坊…", "Open Widget Workshop…"],
+    ["灵动岛组件编辑", "靈動島組件編輯", "靈動島組件編輯", "Edit NanoIsland Modules"],
     ["显示 / 隐藏 NanoIsland", "顯示 / 隱藏 NanoIsland", "顯示 / 隱藏 NanoIsland", "Toggle NanoIsland"],
     ["岛体形态", "島體形態", "島體形態", "Island Shape"],
     ["悬浮胶囊", "懸浮膠囊", "懸浮膠囊", "Floating Capsule"],

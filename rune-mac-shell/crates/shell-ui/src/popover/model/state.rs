@@ -6,12 +6,12 @@ use rune::{Live, Pixels, TextEdit, Tx};
 
 use crate::i18n::UiLocale;
 use crate::motion::{
-    AnalyticSpring1D, PANEL_POP_INITIAL_SCALE, SPRING_STACK_EDITOR_CAROUSEL,
-    SPRING_WINDOW_FAN_LIFT, SPRING_WINDOW_FAN_OPEN, set_live_with_motion,
+    AnalyticSpring1D, PANEL_POP_INITIAL_SCALE, set_live_with_motion,
 };
 use crate::motion_config::MotionConfig;
 use crate::tokens::{WINDOW_FAN_ARC_DEFAULT_ASPECT, WINDOW_FAN_MAX_CARDS};
 
+use super::state_motion::{StackEditorSlotLive, WindowFanCardLive};
 use super::state_textures::{CachedTextureSig, rgba_image_sig};
 
 use super::super::battery::BatteryPopoverState;
@@ -43,6 +43,10 @@ pub struct PopoverState {
     /// Per-surface frosted override (e.g. Dock right-click context menus) that survives
     /// global preference sync without modifying the user's global `frosted` setting.
     pub force_frosted: bool,
+    /// Integrated / low-bandwidth GPU optimization flag propagated into [`GlobalSurfaceStyle`].
+    pub low_cost_igpu: bool,
+    /// True on Windows 10 or when DWM `HostBackdrop` attachment fails, elevating safe surface opacity.
+    pub host_backdrop_unavailable: bool,
     pub locale: UiLocale,
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
@@ -108,6 +112,8 @@ pub struct PopoverState {
     pub(crate) downloads_stack_icon_sigs: HashMap<String, CachedTextureSig>,
     pub(crate) window_fan_open: AnalyticSpring1D,
     pub(crate) window_fan_lifts: Vec<AnalyticSpring1D>,
+    pub(crate) window_fan_live: Vec<WindowFanCardLive>,
+    pub(crate) stack_editor_live: HashMap<u64, StackEditorSlotLive>,
     pub(crate) window_fan_hovered: Option<usize>,
     pub(crate) window_fan_top: Option<usize>,
     pub(crate) window_fan_last_step_now: f64,
@@ -170,6 +176,8 @@ impl PopoverState {
             glass_tinted: true,
             frosted: false,
             force_frosted: false,
+            low_cost_igpu: false,
+            host_backdrop_unavailable: false,
             locale,
             reduce_motion: false,
             reduce_transparency: false,
@@ -237,6 +245,8 @@ impl PopoverState {
             downloads_stack_icon_sigs: HashMap::new(),
             window_fan_open: AnalyticSpring1D::normalized(1.0),
             window_fan_lifts: Vec::new(),
+            window_fan_live: Vec::new(),
+            stack_editor_live: HashMap::new(),
             window_fan_hovered: None,
             window_fan_top: None,
             window_fan_last_step_now: 0.0,
@@ -253,6 +263,7 @@ impl PopoverState {
         };
         st.sync_window_fan_textures();
         st.sync_window_fan_motion_slots(false);
+        st.sync_stack_editor_live_handles();
         st.sync_downloads_stack_icons();
         st.sync_notification_icons();
         st
@@ -266,6 +277,20 @@ impl PopoverState {
             self.glass_tinted,
             self.blur_percent,
         )
+        .with_low_cost_igpu(self.low_cost_igpu)
+        .with_host_backdrop_unavailable(self.host_backdrop_unavailable)
+    }
+
+    /// Updates the integrated-GPU low-cost mode flag for this Popover window.
+    #[inline]
+    pub fn set_low_cost_igpu(&mut self, low_cost_igpu: bool) {
+        self.low_cost_igpu = low_cost_igpu;
+    }
+
+    /// Updates the DWM `HostBackdrop` unavailability fallback flag for this Popover window.
+    #[inline]
+    pub fn set_host_backdrop_unavailable(&mut self, unavailable: bool) {
+        self.host_backdrop_unavailable = unavailable;
     }
 
     /// Registers an optional dedicated callback invoked when a file/folder or "Open in Explorer"
@@ -342,6 +367,7 @@ impl PopoverState {
             card.aspect_ratio_milli = Some((WINDOW_FAN_ARC_DEFAULT_ASPECT * 1000.0).round() as u16);
         }
         card.thumbnail = Some(thumbnail);
+        self.sync_window_fan_live_handles();
         true
     }
 
@@ -399,6 +425,7 @@ impl PopoverState {
         };
         if count == 0 {
             self.window_fan_lifts.clear();
+            self.window_fan_live.clear();
             self.window_fan_hovered = None;
             self.window_fan_top = None;
             self.window_fan_last_step_now = 0.0;
@@ -426,6 +453,7 @@ impl PopoverState {
                 self.window_fan_top = None;
             }
         }
+        self.sync_window_fan_live_handles();
     }
 
     /// Updates anti-oscillation hover focus inside an open [`PopoverContent::WindowFan`].
@@ -497,71 +525,7 @@ impl PopoverState {
         for (i, spring) in self.window_fan_lifts.iter_mut().enumerate() {
             spring.snap_to(if valid == Some(i) { 1.0 } else { 0.0 });
         }
-    }
-
-    pub(crate) fn step_stack_editor_spring(&mut self, dt: f32) -> (bool, bool) {
-        if !matches!(self.content, PopoverContent::StackEditor(_))
-            || self.stack_editor_scroll.settled
-        {
-            return (false, false);
-        }
-        let changed = self.stack_editor_scroll.step_with_motion(
-            SPRING_STACK_EDITOR_CAROUSEL,
-            dt,
-            self.reduce_motion,
-        );
-        (changed, !self.stack_editor_scroll.settled)
-    }
-
-    pub(crate) fn step_window_fan_springs(&mut self, now: f64, fallback_dt: f32) -> (bool, bool) {
-        if !matches!(self.content, PopoverContent::WindowFan { .. }) {
-            return (false, false);
-        }
-        let open_moving = !self.window_fan_open.settled;
-        let lift_moving = self.window_fan_lifts.iter().any(|s| !s.settled);
-        if !open_moving && !lift_moving {
-            if self.window_fan_hovered.is_none()
-                && self
-                    .window_fan_top
-                    .is_some_and(|i| self.window_fan_lifts.get(i).is_none_or(|s| s.pos <= 0.005))
-            {
-                self.window_fan_top = None;
-                return (true, false);
-            }
-            return (false, false);
-        }
-        let step_dt = if self.window_fan_last_step_now > 0.0 && now > self.window_fan_last_step_now
-        {
-            (now - self.window_fan_last_step_now).clamp(1.0 / 360.0, 0.05) as f32
-        } else {
-            fallback_dt
-        };
-        let mut changed = false;
-        if open_moving {
-            changed |=
-                self.window_fan_open
-                    .step_with_motion(SPRING_WINDOW_FAN_OPEN, step_dt, self.reduce_motion);
-        }
-        for spring in &mut self.window_fan_lifts {
-            if !spring.settled {
-                changed |= spring.step_with_motion(SPRING_WINDOW_FAN_LIFT, step_dt, self.reduce_motion);
-            }
-        }
-        self.window_fan_last_step_now = now;
-        if self.window_fan_hovered.is_none()
-            && self
-                .window_fan_top
-                .is_some_and(|i| self.window_fan_lifts.get(i).is_none_or(|s| s.pos <= 0.005))
-        {
-            self.window_fan_top = None;
-            changed = true;
-        }
-        let still_active =
-            !self.window_fan_open.settled || self.window_fan_lifts.iter().any(|s| !s.settled);
-        if !still_active {
-            self.window_fan_last_step_now = 0.0;
-        }
-        (changed, still_active)
+        self.sync_window_fan_live_handles();
     }
 
     /// Updates `reduce_motion` and snaps any spatial scale to `1.0` if active.
@@ -574,6 +538,7 @@ impl PopoverState {
             for (i, spring) in self.window_fan_lifts.iter_mut().enumerate() {
                 spring.snap_to(if self.window_fan_hovered == Some(i) { 1.0 } else { 0.0 });
             }
+            self.sync_window_fan_live_handles();
         }
     }
 
@@ -653,6 +618,7 @@ impl PopoverState {
         self.sync_photo_cache_for_content();
         self.sync_window_fan_textures();
         self.sync_window_fan_motion_slots(true);
+        self.sync_stack_editor_live_handles();
         self.sync_downloads_stack_icons();
         self.sync_notification_icons();
         self.is_open = true;
@@ -710,6 +676,7 @@ impl PopoverState {
         self.sync_photo_cache_for_content();
         self.sync_window_fan_textures();
         self.sync_window_fan_motion_slots(true);
+        self.sync_stack_editor_live_handles();
         self.sync_downloads_stack_icons();
         self.sync_notification_icons();
         self.is_open = true;
@@ -718,6 +685,8 @@ impl PopoverState {
         self.content_opacity.snap(1.0);
         self.window_fan_open.snap_to(1.0);
         self.window_fan_last_step_now = 0.0;
+        self.sync_window_fan_live_handles();
+        self.sync_stack_editor_live_handles();
     }
 
     /// Closes the popover and resets entrance/flash state.
@@ -803,6 +772,8 @@ impl PopoverState {
         self.content_opacity.snap(1.0);
         self.window_fan_open.snap_to(1.0);
         self.window_fan_last_step_now = 0.0;
+        self.sync_window_fan_live_handles();
+        self.sync_stack_editor_live_handles();
     }
 
     /// Updates Control Center metrics/media in-place when Control Center is already open without
@@ -973,6 +944,7 @@ impl PopoverState {
     /// Snaps the visual Stack Editor carousel spring directly to `index`.
     pub fn snap_stack_editor_scroll(&mut self, index: f32) {
         self.stack_editor_scroll.snap_to(index);
+        self.sync_stack_editor_live_handles();
     }
 
     /// Animates the visual Stack Editor carousel spring toward `index`.

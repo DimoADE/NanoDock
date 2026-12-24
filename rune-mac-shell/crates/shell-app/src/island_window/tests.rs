@@ -46,7 +46,7 @@ use super::scenes::{
     ISLAND_VERTICAL_SCENE_SIZE_DIP, resolve_headless_island_size_dip,
 };
 
-fn build_test_runtime() -> std::sync::Arc<crate::state::ShellRuntime> {
+pub(super) fn build_test_runtime() -> std::sync::Arc<crate::state::ShellRuntime> {
     use rune::{App, AppSpec};
     use shell_ui::{DockState, MenuBarState, PopoverState, SpotlightState};
     use shell_win32::{PinStore, ShellSettingsStore};

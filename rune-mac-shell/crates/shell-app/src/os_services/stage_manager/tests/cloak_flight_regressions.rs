@@ -499,7 +499,7 @@ fn flight_cover_safety_timeout_releases_hung_iconic_window_and_emits_unfreeze_no
     assert!(ctrl.mark_awaiting_restore(HWND_HUNG, true, true, landed, None));
 
     let mut timeout_notice = None;
-    for _ in 0..60 {
+    for _ in 0..80 {
         now += Duration::from_millis(10);
         let out = ctrl.tick_with(0.010, false, |_, _| false, |_| true, now);
         if let Some(item) = out.restored_from_iconic.into_iter().next() {

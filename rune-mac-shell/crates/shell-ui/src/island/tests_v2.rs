@@ -911,3 +911,34 @@ fn v3_network_core_info_grid_compact_speed_strip_and_frameless_perf_render_clean
     assert!(rt.find("island-perf-mem").is_some());
     assert!(rt.find("island-perf-disk").is_some());
 }
+
+#[test]
+fn capsule_expand_spring_runs_live_only_on_intermediate_non_boundary_frames() {
+    let mut s = NanoIslandState::new(NanoIslandConfig {
+        shape_style: IslandShapeStyle::Capsule,
+        ..Default::default()
+    });
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+    s.toggle_expand();
+    assert_eq!(s.phase, IslandPhase::Expanded);
+
+    let mut live_only_frames = 0u32;
+    let mut rebuild_frames = 0u32;
+    for _ in 0..90 {
+        let res = s.step(1.0 / 120.0);
+        if res.needs_frame {
+            if res.structure_changed {
+                rebuild_frames += 1;
+            } else {
+                live_only_frames += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(
+        live_only_frames > rebuild_frames,
+        "most intermediate expand frames should use live_only (live_only={live_only_frames}, rebuild={rebuild_frames})"
+    );
+}

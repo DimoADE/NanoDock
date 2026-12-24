@@ -17,17 +17,19 @@ use shell_island_core::{
 };
 
 use crate::im_monitor::{ImMonitor, ImMonitorConfig, focus_im_app, focus_im_window};
-use crate::im_win32::{enumerate_live_im_windows, is_window_alive};
+use crate::im_win32::{enumerate_im_and_screen_share, is_window_alive};
 use crate::input_hud::{InputHudMonitor, poll_caps_lock_state, poll_foreground_ime_label};
 use crate::online_lyrics::{LyricDisplayWindow, OnlineLyricsEngine, ParsedLyrics, TrackQuery};
-use crate::privacy::{PrivacyMonitor, probe_live_privacy_state, toggle_default_microphone_mute};
+use crate::privacy::{
+    PrivacyMonitor, probe_live_privacy_state_with_screen_share, toggle_default_microphone_mute,
+};
 use crate::wireless::{
     DEFAULT_LOW_BATTERY_THRESHOLD, DeviceCompatRule, RawWirelessDevice, WirelessMonitor,
     WirelessMonitorConfig, discover_win32_bluetooth_devices,
 };
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
-const WIRELESS_POLL_EVERY_MS: u64 = 10_000;
+const WIRELESS_POLL_EVERY_MS: u64 = 30_000;
 const MAX_PENDING_ALERTS: usize = 32;
 
 const fn default_true() -> bool {
@@ -729,7 +731,14 @@ fn poll_enabled_sensors_unlocked(
     }
 
     // Step 2 (UNLOCKED): perform all Win32/Registry/Bluetooth OS probes without holding `state`.
-    let im_samples = plan.poll_im.then(enumerate_live_im_windows);
+    // Share a single `EnumWindows` pass across IM window tracking and Privacy screen-share
+    // detection, and read webcam/mic ConsentStore via event-driven `RegNotifyChangeKeyValue`.
+    let (im_samples, screen_share) = if plan.poll_im || plan.poll_privacy {
+        let (im, share) = enumerate_im_and_screen_share(plan.poll_im, plan.poll_privacy);
+        (plan.poll_im.then_some(im), share)
+    } else {
+        (None, None)
+    };
     let dead_flash_hwnds: Vec<isize> = if plan.poll_im {
         plan.flash_pinned_hwnds
             .into_iter()
@@ -738,47 +747,59 @@ fn poll_enabled_sensors_unlocked(
     } else {
         Vec::new()
     };
-    let privacy_sample = plan.poll_privacy.then(probe_live_privacy_state);
+    let privacy_sample = plan
+        .poll_privacy
+        .then(|| probe_live_privacy_state_with_screen_share(screen_share));
     let input_sample = plan
         .poll_input_hud
         .then(|| (poll_caps_lock_state(), poll_foreground_ime_label().1));
     let wireless_sample = plan.poll_wireless.then(discover_win32_bluetooth_devices);
 
-    // Step 3 (short lock): reconcile collected samples into state and enqueue resulting alerts.
+    // Step 3 (short lock): reconcile collected samples into state and detect changes per sensor
+    // without cloning the entire `SenseDevicesSnapshot` twice every second.
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-    let before_snap = st.build_snapshot();
-    let mut produced_alerts = false;
+    let mut changed = false;
 
     if let Some(samples) = im_samples
         && st.config.enable_im_monitor
     {
+        let before_im = st.im.unread_entries();
         let alerts = st.im.reconcile_windows(&samples);
-        produced_alerts |= !alerts.is_empty();
+        changed |= !alerts.is_empty();
         st.push_alerts(alerts);
         st.im.prune_dead_flash_hwnds(&dead_flash_hwnds);
+        if !changed {
+            changed = st.im.unread_entries() != before_im;
+        }
     }
     if let Some(next_privacy) = privacy_sample
         && st.config.enable_privacy_monitor
     {
+        let privacy_diff = *st.privacy.state() != next_privacy;
         let alerts = st.privacy.reconcile(next_privacy);
-        produced_alerts |= !alerts.is_empty();
+        changed |= privacy_diff || !alerts.is_empty();
         st.push_alerts(alerts);
     }
     if let Some((caps_on, ime_label)) = input_sample
         && st.config.enable_input_hud
     {
+        let input_diff = st.input_hud.caps_lock_on() != caps_on
+            || st.input_hud.ime_label() != ime_label;
         let alerts = st.input_hud.reconcile(caps_on, ime_label);
-        produced_alerts |= !alerts.is_empty();
+        changed |= input_diff || !alerts.is_empty();
         st.push_alerts(alerts);
     }
     if let Some(raw_bt) = wireless_sample
         && st.config.enable_wireless_monitor
     {
+        let before_bt = st.wireless.devices().to_vec();
         let alerts = st.wireless.reconcile_discovered_bluetooth(raw_bt);
-        produced_alerts |= !alerts.is_empty();
+        changed |= !alerts.is_empty();
         st.push_alerts(alerts);
+        if !changed {
+            changed = st.wireless.devices() != before_bt.as_slice();
+        }
     }
-    let changed = produced_alerts || st.build_snapshot() != before_snap;
     (
         st.config.any_polling_enabled(),
         st.config.poll_interval_ms.clamp(150, 10_000),

@@ -5,19 +5,30 @@
 //!    in-process NanoFiles window opened from a third-party app joins the active desktop stage
 //!    alongside that app instead of being cloaked into the sidebar or evicting the caller.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, IsWindowVisible};
+use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible};
 
 use super::bus::BusEvent;
-use super::filter::{SingleProbe, probe_single_window};
-use super::service::{OrchestratorState, StageManagerHandle, snapshot_own_hwnds};
-use super::service_events::{apply_effects, register_record_bookkeeping};
+use super::cloak::reveal_incoming_group_atomically;
+use super::filter::{
+    SingleProbe, is_hwnd_eligible_for_stage_minimize, probe_single_window,
+    query_extended_or_window_rect,
+};
+use super::fullscreen_guard::{needs_periodic_fullscreen_sweep, next_deferred_rebuild_wait_ms};
+use super::overlay_scene::StageGpuShared;
+use super::service::{
+    OrchestratorState, StageManagerHandle, rebuild_topology_and_hosts, snapshot_own_hwnds,
+};
+use super::service_events::{apply_effects, handle_win_show_with_focus, register_record_bookkeeping};
 
 const JOIN_ACTIVE_STAGE_TTL: Duration = Duration::from_secs(2);
+const DEVICE_RECOVERY_COOLDOWN: Duration = Duration::from_millis(500);
 
 impl StageManagerHandle {
     /// Records visible shell overlay HWNDs (MenuBars, Dock, Popover) whose own pointer handlers
@@ -114,6 +125,253 @@ impl StageManagerHandle {
                 pending.remove(&hwnd).is_some()
             })
     }
+
+    /// Unified minimize arbitration predicate for Wave 2 callers (MenuBar `"win:minimize"`,
+    /// `GenieMinimizeHook`, Dock actions).
+    ///
+    /// Returns `true` whenever Stage Manager is enabled and either:
+    /// - `hwnd` is already present in the published `managed_hwnds` snapshot (including
+    ///   `owned_popups`), OR
+    /// - `hwnd` is a normal Stage-Manager-eligible top-level app window that `T4` has not yet
+    ///   finished publishing into `managed_hwnds` (eliminating dual-flight races on slow iGPUs).
+    #[allow(dead_code)]
+    pub(crate) fn is_enabled_and_should_handle_minimize(&self, hwnd: isize) -> bool {
+        if hwnd == 0 || !self.is_enabled() {
+            return false;
+        }
+        let managed = self.managed_hwnds.load();
+        if managed.contains(&hwnd) {
+            return true;
+        }
+        let mut own_set: HashSet<isize> = self
+            .own_hwnds
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for &h in self.shell_anchors.load().iter() {
+            if h != 0 {
+                own_set.insert(h);
+            }
+        }
+        for &h in self.popover_exempt_hwnds.load().iter() {
+            if h != 0 {
+                own_set.insert(h);
+            }
+        }
+        for &h in self.desktop_widgets_hwnds.load().iter() {
+            if h != 0 {
+                own_set.insert(h);
+            }
+        }
+        let pop = self.popover_hwnd();
+        if pop != 0 {
+            own_set.insert(pop);
+        }
+        is_hwnd_eligible_for_stage_minimize(HWND(hwnd as *mut c_void), &own_set, &managed)
+    }
+
+    /// Returns `true` when Stage Manager is enabled and `hwnd` is either managed by Stage Manager
+    /// (sidebar, active stage, or `owned_popups`) or cloaked via `MinimizedFallback`, so the Dock
+    /// minimized-tile strip suppresses duplicate tiles.
+    #[allow(dead_code)]
+    pub(crate) fn is_enabled_and_hides_from_dock_minimized(&self, hwnd: isize) -> bool {
+        if hwnd == 0 || !self.is_enabled() {
+            return false;
+        }
+        self.managed_hwnds.load().contains(&hwnd)
+            || self.minimized_fallback_hwnds.load().contains(&hwnd)
+    }
+
+    /// Routes an explicit minimize/stash request (e.g. MenuBar `"win:minimize"`) to `T4` when
+    /// Stage Manager is enabled and owns `hwnd`, triggering Stage Manager's flight-and-cloak path
+    /// instead of Dock Genie. Returns `true` if Stage Manager accepted the request.
+    #[allow(dead_code)]
+    pub(crate) fn request_minimize_window(&self, hwnd: isize) -> bool {
+        if !self.is_enabled_and_should_handle_minimize(hwnd) {
+            return false;
+        }
+        self.post_if_active(BusEvent::RequestMinimizeWindow(hwnd));
+        true
+    }
+}
+
+/// Computes a safe animation step `dt` after draining the current `BusEvent` batch.
+///
+/// When transitioning from idle (`!was_animating`) into a newly launched animation
+/// (`animating_now`), returns `0.001` so takeoff never jumps across an idle sleep interval.
+#[inline]
+pub(super) fn compute_animation_dt(
+    was_animating: bool,
+    animating_now: bool,
+    now: Instant,
+    last_tick: Instant,
+) -> f32 {
+    if was_animating && animating_now {
+        now.saturating_duration_since(last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.050)
+    } else {
+        0.001
+    }
+}
+
+/// Computes remaining `MsgWaitForMultipleObjectsEx` timeout (in ms) to pace active animations
+/// against the display refresh interval without spinning or flooding iGPU command queues.
+#[inline]
+pub(super) fn remaining_frame_wait_ms(
+    last_present: Instant,
+    frame_interval: Duration,
+    now: Instant,
+) -> u32 {
+    let target = last_present + frame_interval;
+    match target.checked_duration_since(now) {
+        Some(rem) => (rem.as_millis() as u32).clamp(1, 17),
+        None => 0,
+    }
+}
+
+/// Computes the idle `MsgWaitForMultipleObjectsEx` timeout across wake collapse, delayed flight
+/// swapchain shrinking (`8 s`), WGC drag-resume, deferred rebuild, and liveness sweeps.
+pub(super) fn compute_idle_wait_timeout_ms(st: &OrchestratorState, now_wait: Instant) -> u32 {
+    let mut next_ms = super::service_sidebar_input::next_wake_wait_ms(st, now_wait);
+    if let Some(shrink_ms) = st.overlays.next_flight_shrink_wait_ms(now_wait) {
+        next_ms = Some(next_ms.map_or(shrink_ms, |w| w.min(shrink_ms)));
+    }
+    if let Some(resume_dl) = st.wgc_resume_after {
+        let wgc_ms = resume_dl
+            .saturating_duration_since(now_wait)
+            .as_millis()
+            .clamp(8, 250) as u32;
+        next_ms = Some(next_ms.map_or(wgc_ms, |w| w.min(wgc_ms)));
+    }
+    if let Some(rebuild_ms) = next_deferred_rebuild_wait_ms(st, now_wait) {
+        next_ms = Some(next_ms.map_or(rebuild_ms, |w| w.min(rebuild_ms)));
+    }
+    if st.engine.config.enabled
+        && (!st.engine.windows.is_empty() || needs_periodic_fullscreen_sweep(st))
+    {
+        let sweep_due = st.last_liveness_sweep_at + Duration::from_millis(1000);
+        let sweep_ms = sweep_due
+            .saturating_duration_since(now_wait)
+            .as_millis()
+            .clamp(8, 1000) as u32;
+        next_ms = Some(next_ms.map_or(sweep_ms, |w| w.min(sweep_ms)));
+    }
+    next_ms.unwrap_or(INFINITE)
+}
+
+/// Handles an explicit minimize/stash request routed from shell UI (e.g. MenuBar `"win:minimize"`
+/// via [`StageManagerHandle::request_minimize_window`]). Admits freshly-opened untracked windows
+/// on demand and routes them through Stage Manager's flight-and-cloak path instead of Dock Genie.
+pub(super) fn handle_request_minimize_window(
+    st: &mut OrchestratorState,
+    hwnd: isize,
+    now_ms: u64,
+) {
+    if !st.engine.config.enabled || hwnd == 0 {
+        return;
+    }
+    let target_hwnd = st
+        .engine
+        .windows
+        .iter()
+        .find_map(|(&owner, rec)| rec.owned_popups.contains(&hwnd).then_some(owner))
+        .unwrap_or(hwnd);
+    if !st.engine.is_tracked(target_hwnd) {
+        handle_win_show_with_focus(st, target_hwnd, true);
+    }
+    if st.cloaks.contains(target_hwnd) {
+        st.wgc.freeze_thumbnail(target_hwnd);
+        return;
+    }
+    if !unsafe { IsIconic(HWND(target_hwnd as *mut c_void)).as_bool() } {
+        let rc = query_extended_or_window_rect(HWND(target_hwnd as *mut c_void));
+        if rc.left > -16_000 && rc.top > -16_000 && rc.right > rc.left && rc.bottom > rc.top {
+            st.saved_desk_rect_px
+                .insert(target_hwnd, (rc.left, rc.top, rc.right, rc.bottom));
+        }
+        let _ = st.wgc.capture_fresh_before_cloak(&st.gpu, target_hwnd);
+    }
+    let mut eff = st.engine.on_minimize_started(target_hwnd, now_ms);
+    if eff.is_empty()
+        && st.engine.is_hwnd_in_active_stage(target_hwnd)
+        && let Some(rec) = st.engine.windows.get(&target_hwnd).cloned()
+    {
+        // Explicit user minimize right after a flight landing may hit `self_mutations`: fall
+        // back to stashing the active app when it is the sole window of that app in the stage.
+        let same_app_count = st
+            .engine
+            .workspaces
+            .get(&rec.monitor_device)
+            .and_then(|ws| ws.active_stage.and_then(|aid| ws.groups.get(&aid)))
+            .map_or(0, |g| {
+                g.windows
+                    .iter()
+                    .filter(|h| {
+                        st.engine
+                            .windows
+                            .get(h)
+                            .is_some_and(|r| r.app_key == rec.app_key)
+                    })
+                    .count()
+            });
+        if same_app_count <= 1 {
+            eff = st
+                .engine
+                .eject_or_stash_active_app(&rec.monitor_device, &rec.app_key, now_ms);
+        }
+    }
+    if !eff.is_empty() {
+        st.wgc.freeze_thumbnail(target_hwnd);
+        apply_effects(st, eff);
+        st.mark_all_monitors_dirty();
+    }
+}
+
+/// Self-heals `T4` graphics state after D3D11 Device Lost (e.g. iGPU TDR or sleep/wake reset)
+/// by dropping stale WGC sessions/overlays, recreating [`StageGpuShared`] and the icon array,
+/// rebuilding every monitor's sidebar and flight windows, and ensuring active-stage windows are
+/// never left stranded behind a cancelled flight.
+pub(super) fn recover_from_device_lost(st: &mut OrchestratorState) -> bool {
+    let now = Instant::now();
+    if st
+        .last_device_recovery_at
+        .is_some_and(|t| now.saturating_duration_since(t) < DEVICE_RECOVERY_COOLDOWN)
+    {
+        return false;
+    }
+    st.last_device_recovery_at = Some(now);
+
+    st.wgc.close_all();
+    st.flights.flights.clear();
+    st.drag_visuals.clear_gpu_caches();
+    st.overlays.clear_all();
+
+    // Ensure no currently active-stage window stays cloaked if a flight was interrupted by TDR.
+    let active_cloaked: Vec<isize> = st
+        .cloaks
+        .cloaked_hwnds()
+        .into_iter()
+        .filter(|&h| st.engine.is_hwnd_in_active_stage(h))
+        .collect();
+    if !active_cloaked.is_empty() {
+        reveal_incoming_group_atomically(&active_cloaked, None, &mut st.cloaks, st.wal.as_ref());
+    }
+
+    let Ok(new_gpu) = StageGpuShared::new() else {
+        return false;
+    };
+    if st.icons.rebuild_for_device(&new_gpu).is_err() {
+        return false;
+    }
+    st.gpu = new_gpu;
+    rebuild_topology_and_hosts(st);
+    if st.screenshot_yielded {
+        st.overlays
+            .demote_all_below_screenshot(st.screenshot_non_topmost_target);
+    }
+    st.mark_all_monitors_dirty();
+    true
 }
 
 /// Pure rectangle containment helper (`left <= x <= right && top <= y <= bottom`) for tests and
@@ -173,5 +431,31 @@ pub(super) fn handle_own_app_join_active_stage(st: &mut OrchestratorState, hwnd:
         let eff = st.engine.upsert_window_joining_active_stage(rec);
         apply_effects(st, eff);
         st.mark_monitor_dirty(&mon);
+    }
+}
+
+#[cfg(test)]
+mod interop_timing_tests {
+    use super::*;
+
+    #[test]
+    fn compute_animation_dt_avoids_idle_takeoff_jump() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(500);
+        // Idle -> animating takeoff must clamp to 1 ms instead of jumping across idle sleep.
+        assert!((compute_animation_dt(false, true, t1, t0) - 0.001).abs() < 1e-6);
+        // Steady animation uses real frame delta clamped to 50 ms ceiling.
+        let t2 = t0 + Duration::from_millis(16);
+        assert!((compute_animation_dt(true, true, t2, t0) - 0.016).abs() < 0.001);
+        assert!((compute_animation_dt(true, true, t1, t0) - 0.050).abs() < 1e-6);
+        assert!((compute_animation_dt(true, false, t2, t0) - 0.001).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remaining_frame_wait_ms_tracks_refresh_budget() {
+        let t0 = Instant::now();
+        let interval = Duration::from_millis(16);
+        assert_eq!(remaining_frame_wait_ms(t0, interval, t0 + Duration::from_millis(6)), 10);
+        assert_eq!(remaining_frame_wait_ms(t0, interval, t0 + Duration::from_millis(20)), 0);
     }
 }

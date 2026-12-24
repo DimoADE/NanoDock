@@ -2,6 +2,7 @@
 //! and TCP RTT probe helpers for [`IslandModuleHub`].
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use super::module_hub::{ActiveFlags, HubMutableState, IslandModuleHub};
 use super::perf_bridge::sample_sys_perf_snapshot;
 
 const PERF_MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_500);
+const PERF_COMPACT_SAMPLE_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_DISMISSED_ALERT_IDS: usize = 32;
 
 impl IslandModuleHub {
@@ -111,6 +113,9 @@ impl IslandModuleHub {
         media.source_mode = prefs.media_source_mode.min(6);
         media.online_lyrics_enabled = prefs.media_online_lyrics;
         media.lyric_offset_ms = prefs.media_lyric_offset_ms.clamp(-5000, 5000);
+        drop(media);
+        self.show_resident_perf
+            .store(prefs.show_resident_performance, Ordering::Release);
     }
 
     pub(super) fn handle_sense_or_perf_action(
@@ -341,12 +346,32 @@ impl IslandModuleHub {
     }
 
     pub(super) fn sample_perf_if_due(&self, force: bool) {
-        let (subtab, include_details) = {
+        let need_full = force
+            || self.is_headless
+            || self.ui_expanded.load(Ordering::Acquire)
+            || self.has_detached_perf.load(Ordering::Acquire);
+        let resident_perf = self.show_resident_perf.load(Ordering::Acquire);
+
+        let (subtab, include_processes, include_ports, include_hardware, prev_snap) = {
             let st = self.lock_state();
             if !st.flags.perf {
                 return;
             }
-            if !force
+            if !need_full {
+                // When collapsed in Compact mode and resident performance chip is off, skip
+                // background sampling completely once initial summary exists; expanding immediately
+                // triggers a fresh full sample asynchronously.
+                if !resident_perf && st.last_perf_sample.is_some() {
+                    return;
+                }
+                if st
+                    .last_perf_sample
+                    .is_some_and(|prev| prev.elapsed() < PERF_COMPACT_SAMPLE_INTERVAL)
+                {
+                    return;
+                }
+            } else if !force
+                && st.last_perf_was_full
                 && st
                     .last_perf_sample
                     .is_some_and(|prev| prev.elapsed() < PERF_MIN_SAMPLE_INTERVAL)
@@ -354,7 +379,11 @@ impl IslandModuleHub {
                 return;
             }
             let subtab = st.perf_subtab;
-            (subtab, force || subtab == 1)
+            let include_procs = need_full;
+            let include_ports = need_full && (force || subtab == 1);
+            let include_hw = need_full && !self.is_headless;
+            let prev = (!need_full).then(|| st.cached_perf.clone());
+            (subtab, include_procs, include_ports, include_hw, prev)
         };
         let rt = self.upgrade_runtime();
         let net_probe = self.network_rtt.cached_snapshot();
@@ -372,8 +401,10 @@ impl IslandModuleHub {
                 sampler,
                 &mut disk_hist_guard,
                 subtab,
-                include_details,
-                !self.is_headless,
+                include_processes,
+                include_ports,
+                include_hardware,
+                prev_snap.as_ref(),
                 rt.as_deref(),
                 &net_probe,
             )
@@ -382,6 +413,7 @@ impl IslandModuleHub {
         if st.flags.perf {
             st.cached_perf = perf;
             st.last_perf_sample = Some(Instant::now());
+            st.last_perf_was_full = need_full;
         }
     }
 

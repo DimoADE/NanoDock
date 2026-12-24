@@ -20,7 +20,8 @@ use super::geometry_interop::{
     create_squircle_path_geometry, update_rounded_rect_geometry, vec2_zero,
 };
 use super::thread_state::{
-    ensure_dispatcher_queue, set_dwm_host_backdrop, shared_compositor, shared_d2d_factory,
+    ensure_dispatcher_queue, is_host_backdrop_supported, set_dwm_host_backdrop, shared_compositor,
+    shared_d2d_factory,
 };
 use super::{
     BackdropRegion, BackdropStyle, CenterMistStyle,
@@ -31,14 +32,15 @@ use super::{
 #[path = "controller_lifecycle.rs"]
 mod lifecycle;
 
-struct ExtraBackdropSlot {
-    visual: SpriteVisual,
-    clip: ActiveClip,
-    last_region: Option<PhysicalBackdropRegion>,
-    last_clip_region: Option<PhysicalBackdropRegion>,
-    last_corner_smoothing: f32,
-    is_visible: bool,
-    cleared_hidden: bool,
+pub(super) struct ExtraBackdropSlot {
+    pub(super) visual: SpriteVisual,
+    pub(super) clip: ActiveClip,
+    pub(super) last_region: Option<PhysicalBackdropRegion>,
+    pub(super) last_clip_region: Option<PhysicalBackdropRegion>,
+    pub(super) last_corner_smoothing: f32,
+    pub(super) requested_corner_smoothing: f32,
+    pub(super) is_visible: bool,
+    pub(super) cleared_hidden: bool,
 }
 
 impl ExtraBackdropSlot {
@@ -203,7 +205,7 @@ fn same_clip_geometry(previous: PhysicalBackdropRegion, next: PhysicalBackdropRe
 }
 
 #[allow(clippy::too_many_arguments)]
-fn update_sprite_visual_region(
+pub(super) fn update_sprite_visual_region(
     compositor: &Compositor,
     d2d_factory: Option<&ID2D1Factory>,
     visual: &SpriteVisual,
@@ -324,24 +326,26 @@ pub struct HostBackdropController {
     compositor: Compositor,
     target: DesktopWindowTarget,
     pub(super) root: ContainerVisual,
-    visual: SpriteVisual,
-    extra_visuals: Vec<ExtraBackdropSlot>,
+    pub(super) visual: SpriteVisual,
+    pub(super) extra_visuals: Vec<ExtraBackdropSlot>,
     host_backdrop: CompositionBackdropBrush,
     active_brush: CompositionBrush,
     panel_feathered: bool,
     effect_factory: Option<CompositionEffectFactory>,
     blur_sigma_animatable: bool,
-    d2d_factory: Option<ID2D1Factory>,
+    pub(super) d2d_factory: Option<ID2D1Factory>,
     pub(super) clip: ActiveClip,
     root_clip: ActiveClip,
     root_clip_size_px: Option<(i32, i32)>,
-    last_region: Option<PhysicalBackdropRegion>,
-    last_clip_region: Option<PhysicalBackdropRegion>,
-    last_corner_smoothing: f32,
+    pub(super) last_region: Option<PhysicalBackdropRegion>,
+    pub(super) last_clip_region: Option<PhysicalBackdropRegion>,
+    pub(super) last_corner_smoothing: f32,
+    pub(super) requested_corner_smoothing: f32,
+    pub(super) animating: bool,
     pub(super) last_opacity: f32,
-    is_visible: bool,
-    cleared_hidden: bool,
-    last_fallback_reason: Option<String>,
+    pub(super) is_visible: bool,
+    pub(super) cleared_hidden: bool,
+    pub(super) last_fallback_reason: Option<String>,
     scratch_phys: Vec<PhysicalBackdropRegion>,
     scratch_regions: Vec<BackdropRegion>,
 }
@@ -376,6 +380,16 @@ impl HostBackdropController {
         // SAFETY: `IsWindow` safely validates any HWND value.
         if unsafe { !IsWindow(Some(hwnd_win)).as_bool() } {
             return Err(CompositorError::InvalidHwnd(hwnd));
+        }
+
+        // 0. Guard Win10 (Build < 22000) and explicit `NANODOCK_DISABLE_HOST_BACKDROP=1`:
+        //    never create or attach `CreateHostBackdropBrush()` where DWM would render a solid
+        //    black backing on Win32 HWNDs.
+        if !is_host_backdrop_supported() {
+            return Err(CompositorError::win32(
+                "HostBackdropController::attach",
+                "HostBackdropBrush is unsupported on this OS build or disabled via NANODOCK_DISABLE_HOST_BACKDROP",
+            ));
         }
 
         // 1. Enable DWM host backdrop brush sampling for this HWND (Windows 11 Build 22000+).
@@ -514,6 +528,8 @@ impl HostBackdropController {
             last_region: None,
             last_clip_region: None,
             last_corner_smoothing: FIGMA_CORNER_SMOOTHING_DEFAULT,
+            requested_corner_smoothing: FIGMA_CORNER_SMOOTHING_DEFAULT,
+            animating: false,
             last_opacity: 1.0,
             is_visible: false,
             cleared_hidden: false,
@@ -695,6 +711,8 @@ impl HostBackdropController {
         }
 
         let primary_phys = self.scratch_phys[0];
+        self.requested_corner_smoothing = eff_sm;
+        let clip_sm = lifecycle::effective_clip_corner_smoothing(eff_sm, self.animating);
         let mut needs_commit = update_sprite_visual_region(
             &self.compositor,
             self.d2d_factory.as_ref(),
@@ -707,7 +725,7 @@ impl HostBackdropController {
             &mut self.cleared_hidden,
             &mut self.last_fallback_reason,
             primary_phys,
-            eff_sm,
+            clip_sm,
         )?;
 
         let needed_extra = self.scratch_phys.len().saturating_sub(1);
@@ -733,7 +751,8 @@ impl HostBackdropController {
                 clip: ActiveClip::None,
                 last_region: None,
                 last_clip_region: None,
-                last_corner_smoothing: eff_sm,
+                last_corner_smoothing: clip_sm,
+                requested_corner_smoothing: eff_sm,
                 is_visible: false,
                 cleared_hidden: false,
             });
@@ -743,6 +762,7 @@ impl HostBackdropController {
         for slot_idx in 0..needed_extra {
             let phys = self.scratch_phys[slot_idx + 1];
             let slot = &mut self.extra_visuals[slot_idx];
+            slot.requested_corner_smoothing = eff_sm;
             if update_sprite_visual_region(
                 &self.compositor,
                 self.d2d_factory.as_ref(),
@@ -755,7 +775,7 @@ impl HostBackdropController {
                 &mut slot.cleared_hidden,
                 &mut self.last_fallback_reason,
                 phys,
-                eff_sm,
+                clip_sm,
             )? {
                 needs_commit = true;
             }
@@ -802,6 +822,8 @@ impl HostBackdropController {
         }
 
         let eff_sm = corner_smoothing.clamp(0.0, 1.0);
+        self.requested_corner_smoothing = eff_sm;
+        let clip_sm = lifecycle::effective_clip_corner_smoothing(eff_sm, self.animating);
         let primary_changed = update_sprite_visual_region(
             &self.compositor,
             self.d2d_factory.as_ref(),
@@ -814,7 +836,7 @@ impl HostBackdropController {
             &mut self.cleared_hidden,
             &mut self.last_fallback_reason,
             phys,
-            eff_sm,
+            clip_sm,
         )?;
         if primary_changed || extra_changed {
             self.request_commit();

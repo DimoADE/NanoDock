@@ -39,6 +39,7 @@ impl ShellRuntime {
 
         // Page 1: 通用 (General)
         let mut general_rows: Vec<(Label, Control)> = vec![
+            (IslandOpenWorkshop, Command),
             (Common, Section),
             (IslandEnable, Switch(isl.enabled)),
             (
@@ -74,12 +75,12 @@ impl ShellRuntime {
         general_rows.extend([
             (IslandHideInFullscreen, Switch(isl.hide_in_fullscreen)),
             (IslandHideWhenMaximized, Switch(isl.hide_when_maximized)),
-            (IslandOpenWorkshop, Command),
         ]);
         pages[PAGE_ISLAND_GENERAL] = general_rows;
 
         // Page 2: 外观 (Appearance)
         let mut appearance_rows: Vec<(Label, Control)> = vec![
+            (IslandOpenWorkshop, Command),
             (IslandSectionGeneral, Section),
             (
                 IslandShapeStyle,
@@ -162,6 +163,7 @@ impl ShellRuntime {
 
         // Page 3: 高级 (Advanced)
         pages[PAGE_ISLAND_ADVANCED] = vec![
+            (IslandOpenWorkshop, Command),
             (IslandSectionPrivacyResident, Section),
             (IslandExcludeFromCapture, Switch(isl.exclude_from_capture)),
             (IslandOledPixelShift, Switch(isl.oled_pixel_shift)),
@@ -433,5 +435,9 @@ mod tests {
             assert!(apply_island_set_value(&mut isl, IslandStyleMode, ui_idx));
             assert_eq!(isl.style_mode, expected_pref);
         }
+        assert_eq!(
+            IslandOpenWorkshop.text(shell_ui::UiLocale::ZhCn),
+            "灵动岛组件编辑"
+        );
     }
 }

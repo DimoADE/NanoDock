@@ -3,7 +3,7 @@
 //! Surface attachment, multi-edge placement, monitor/OLED tracking, and `HostBackdrop` sync live
 //! in [`super::placement`]; cross-window Liquid Bridge & dragging live in [`super::bridge`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ use super::detached_pool::{
     DetachedAppearance, DetachedIslandPool, DetachedPoolContext, clamp_detached_slots_for_topology,
 };
 use super::module_hub::IslandModuleHub;
+pub(crate) use super::cursor_hit::{CursorFastEval, IslandCursorHitCache};
 pub(crate) use super::placement::{
     IslandFrameSnapshot, MainWindowOp, register_live_hwnd, unregister_live_hwnd,
 };
@@ -59,9 +60,13 @@ pub struct NanoIslandController {
     pub(super) last_window_rect_px: Option<RectPx>,
     pub(super) last_compact_rect_px: Option<RectPx>,
     pub(super) last_hit_rects_dip: Vec<[f32; 4]>,
+    pub(super) cached_compact_rect_dip: Option<[f32; 4]>,
+    pub(super) cached_wake_zone_px: Option<RectPx>,
     pub(super) last_im_wing_rect_dip: Option<[f32; 4]>,
     pub(super) last_alert_rect_dip: Option<[f32; 4]>,
     pub(super) last_polled_cursor_inside: Option<bool>,
+    pub(super) shared_polled_inside: Arc<AtomicU8>,
+    pub(super) cursor_hit_cache: Arc<RwLock<IslandCursorHitCache>>,
     pub(super) bridge_session: Option<BridgeSession>,
     pub(super) main_drag: Option<MainIslandDragState>,
     pub(super) detached_pool: DetachedIslandPool,
@@ -103,9 +108,13 @@ impl NanoIslandController {
             last_window_rect_px: None,
             last_compact_rect_px: None,
             last_hit_rects_dip: Vec::new(),
+            cached_compact_rect_dip: None,
+            cached_wake_zone_px: None,
             last_im_wing_rect_dip: None,
             last_alert_rect_dip: None,
             last_polled_cursor_inside: None,
+            shared_polled_inside: Arc::new(AtomicU8::new(0)),
+            cursor_hit_cache: Arc::new(RwLock::new(IslandCursorHitCache::default())),
             bridge_session: None,
             main_drag: None,
             detached_pool: DetachedIslandPool::default(),
@@ -157,6 +166,8 @@ impl NanoIslandController {
     pub(super) fn sync_shared_hud_visibility(&self) {
         let vis = self.should_be_visible();
         self.visible_for_hud.store(vis, Ordering::Release);
+        self.module_hub.set_ui_visibility(vis, self.phase);
+        self.sync_cursor_hit_cache_active();
         if !vis {
             *self
                 .top_edge_exclusion
@@ -206,7 +217,7 @@ impl NanoIslandController {
     pub(super) fn current_appearance(&self) -> DetachedAppearance {
         let dark_mode =
             IslandColorScheme::from_pref(self.prefs.color_scheme).resolve_dark(self.dark_mode);
-        let album_accent_rgb = self.module_hub.snapshot_cached().album_accent_rgb;
+        let album_accent_rgb = self.module_hub.album_accent_rgb_cached();
         DetachedAppearance {
             style_mode: IslandStyleMode::from_pref(self.prefs.style_mode),
             locale: self.locale,
@@ -237,6 +248,14 @@ impl NanoIslandController {
         };
         self.detached_pool
             .reconcile_slots(&self.prefs.detached_plugins, &ctx);
+        let has_detached_perf = self.should_be_visible()
+            && self.prefs.detached_plugins.iter().any(|s| {
+                matches!(
+                    s.widget_id.trim().to_ascii_lowercase().as_str(),
+                    "__performance__" | "__network__" | "network"
+                )
+            });
+        self.module_hub.set_has_detached_perf(has_detached_perf);
     }
 
     /// Safely aborts any active cross-window Liquid Bridge or main-island drag session without
@@ -257,7 +276,8 @@ impl NanoIslandController {
         if had_phase {
             self.phase = IslandPhase::Compact;
         }
-        self.last_polled_cursor_inside = None;
+        self.set_polled_cursor_inside(None);
+        self.sync_cursor_hit_cache_active();
         if let Some(h) = &self.island_handle {
             h.update(|st, _| {
                 st.set_main_dragging(false);
@@ -293,8 +313,10 @@ impl NanoIslandController {
             self.user_toggled_hidden = false;
             self.phase = IslandPhase::Compact;
             self.last_safe_width_dip = None;
+            self.cached_compact_rect_dip = None;
+            self.cached_wake_zone_px = None;
             self.last_im_wing_rect_dip = None;
-            self.last_polled_cursor_inside = None;
+            self.set_polled_cursor_inside(None);
             self.last_media = None;
             self.last_lyric_line.clear();
             self.last_network = None;
@@ -328,7 +350,7 @@ impl NanoIslandController {
         }
         if !self.prefs.auto_hide && self.phase == IslandPhase::HiddenEdge {
             self.phase = IslandPhase::Compact;
-            self.last_polled_cursor_inside = None;
+            self.set_polled_cursor_inside(None);
         }
         if let Some(surf) = self.surface.as_mut() {
             let _ = surf.set_exclude_from_capture(self.prefs.exclude_from_capture);
@@ -397,11 +419,11 @@ impl NanoIslandController {
             if !suppressed {
                 return self.ensure_main_window_shown(runtime);
             }
-        } else if let Some(h) = &self.island_handle {
+        } else if let Some(h) = self.island_handle.clone() {
             if self.phase == IslandPhase::Expanded {
                 self.user_toggled_hidden = true;
                 self.phase = IslandPhase::Compact;
-                self.last_polled_cursor_inside = None;
+                self.set_polled_cursor_inside(None);
                 self.sync_shared_hud_visibility();
                 h.update(|st, tx| {
                     st.collapse();
@@ -416,13 +438,18 @@ impl NanoIslandController {
                     tx.wake_after(Duration::ZERO);
                 });
                 self.phase = IslandPhase::Expanded;
-                self.last_polled_cursor_inside = None;
+                self.set_polled_cursor_inside(None);
+                self.module_hub
+                    .set_ui_visibility(self.should_be_visible(), self.phase);
                 if self.last_window_rect_px.is_none() {
                     self.reposition_main_window(runtime, true);
-                } else if !self.screenshot_yielded
-                    && let Some(surf) = self.surface.as_ref()
-                {
-                    let _ = surf.ensure_topmost();
+                } else {
+                    self.refresh_cursor_hit_cache(runtime);
+                    if !self.screenshot_yielded
+                        && let Some(surf) = self.surface.as_ref()
+                    {
+                        let _ = surf.ensure_topmost();
+                    }
                 }
             }
         }
@@ -441,14 +468,18 @@ impl NanoIslandController {
         self.sync_im_app_icons_to_ui(runtime);
         let prev = self.phase;
         self.phase = next;
-        self.last_polled_cursor_inside = None;
+        self.set_polled_cursor_inside(None);
+        self.module_hub
+            .set_ui_visibility(self.should_be_visible(), next);
         if self.bridge_session.is_some() || self.main_drag.is_some() || !self.should_be_visible() {
+            self.sync_cursor_hit_cache_active();
             return;
         }
         if self.last_window_rect_px.is_none() {
             self.reposition_main_window(runtime, true);
         } else {
             self.sync_top_edge_exclusion(runtime);
+            self.refresh_cursor_hit_cache(runtime);
         }
         if prev == IslandPhase::HiddenEdge
             && matches!(next, IslandPhase::Compact | IslandPhase::Expanded)
@@ -456,138 +487,6 @@ impl NanoIslandController {
             && let Some(surf) = self.surface.as_ref()
         {
             let _ = surf.ensure_topmost();
-        }
-    }
-
-    /// Processes coalesced cursor & mouse-press ticks from the global `autohide_poller`:
-    /// - `HiddenEdge`: wakes cleanly when the cursor enters the generous edge wake hot-zone.
-    /// - `Expanded`: collapses immediately on outside click, and drives Daozai's 120ms hover-leave
-    ///   watchdog via `sync_external_cursor_presence` ONLY on inside/outside edge transitions.
-    /// - `Compact`: reliably drives hover entry even if MenuBar briefly raced Z-order.
-    pub(crate) fn on_cursor_poller_tick(
-        &mut self,
-        cursor_px: Option<(i32, i32)>,
-        mouse_pressed_edge: bool,
-        now_ms: u64,
-        runtime: &ShellRuntime,
-    ) {
-        if !self.prefs.enabled
-            || !self.should_be_visible()
-            || self.bridge_session.is_some()
-            || self.main_drag.is_some()
-        {
-            return;
-        }
-        let dpi = self.active_dpi_scale.max(0.5);
-        let now_secs = now_ms as f64 / 1000.0;
-        match self.phase {
-            IslandPhase::HiddenEdge => {
-                let inside_wake = cursor_px.is_some_and(|(cx, cy)| {
-                    self.compute_wake_zone_screen_rect_px(runtime)
-                        .contains(cx, cy)
-                });
-                if self.last_polled_cursor_inside == Some(inside_wake) {
-                    return;
-                }
-                self.last_polled_cursor_inside = Some(inside_wake);
-                if inside_wake {
-                    if !self.screenshot_yielded
-                        && let Some(surf) = self.surface.as_ref()
-                    {
-                        let _ = surf.ensure_topmost();
-                    }
-                    if let Some(h) = &self.island_handle {
-                        h.update(|st, tx| {
-                            if st.wake_from_edge_proximity() {
-                                tx.wake_after(Duration::ZERO);
-                            }
-                        });
-                    }
-                }
-            }
-            IslandPhase::Expanded => {
-                let cap_rect = match (
-                    self.live_capsule_screen_rect_px(),
-                    self.main_capsule_screen_rect_px(IslandPhase::Expanded),
-                ) {
-                    (Some(a), Some(b)) => RectPx::new(
-                        a.left.min(b.left),
-                        a.top.min(b.top),
-                        a.right.max(b.right),
-                        a.bottom.max(b.bottom),
-                    ),
-                    (Some(a), None) | (None, Some(a)) => a,
-                    (None, None) => return,
-                };
-                if mouse_pressed_edge
-                    && cursor_px.is_some_and(|(cx, cy)| {
-                        !cap_rect.contains(cx, cy)
-                            && !self
-                                .im_wing_screen_rect_px()
-                                .is_some_and(|w| w.contains(cx, cy))
-                            && !self
-                                .alert_screen_rect_px()
-                                .is_some_and(|a| a.contains(cx, cy))
-                    })
-                {
-                    self.last_polled_cursor_inside = Some(false);
-                    if let Some(h) = &self.island_handle {
-                        h.update(|st, tx| {
-                            if st.collapse_from_external_focus_loss() {
-                                tx.wake_after(Duration::ZERO);
-                            }
-                        });
-                    }
-                    return;
-                }
-                let tol = (8.0 * dpi).round() as i32;
-                let inside_with_tol = cursor_px.is_some_and(|(cx, cy)| {
-                    self.cursor_inside_island_or_im_wing_px(cap_rect, cx, cy, tol, true)
-                });
-                if self.last_polled_cursor_inside != Some(inside_with_tol) {
-                    self.last_polled_cursor_inside = Some(inside_with_tol);
-                    if let Some(h) = &self.island_handle {
-                        h.update(move |st, tx| {
-                            if st.sync_external_cursor_presence(inside_with_tol, now_secs) {
-                                tx.wake_after(Duration::ZERO);
-                            }
-                        });
-                    }
-                }
-            }
-            IslandPhase::Compact => {
-                // Use the settled Compact capsule footprint rather than the live shrinking
-                // Expanded rect so a cursor outside the compact pill cannot falsely re-enter
-                // mid-collapse and bounce the card back open.
-                let Some(cap_rect) = self
-                    .main_capsule_screen_rect_px(IslandPhase::Compact)
-                    .or_else(|| self.live_capsule_screen_rect_px())
-                else {
-                    return;
-                };
-                let wake_zone = self.compute_wake_zone_screen_rect_px(runtime);
-                let inside = cursor_px.is_some_and(|(cx, cy)| {
-                    self.cursor_inside_island_or_im_wing_px(cap_rect, cx, cy, 0, false)
-                        || wake_zone.contains(cx, cy)
-                });
-                if self.last_polled_cursor_inside != Some(inside) {
-                    self.last_polled_cursor_inside = Some(inside);
-                    if inside
-                        && !self.screenshot_yielded
-                        && let Some(surf) = self.surface.as_ref()
-                    {
-                        let _ = surf.ensure_topmost();
-                    }
-                    if let Some(h) = &self.island_handle {
-                        h.update(move |st, tx| {
-                            if st.sync_external_cursor_presence(inside, now_secs) {
-                                tx.wake_after(Duration::ZERO);
-                            }
-                        });
-                    }
-                }
-            }
-            IslandPhase::DraggingDetach | IslandPhase::BridgingMerge => {}
         }
     }
 
@@ -602,7 +501,7 @@ impl NanoIslandController {
         {
             return;
         }
-        self.last_polled_cursor_inside = Some(false);
+        self.set_polled_cursor_inside(Some(false));
         if let Some(h) = &self.island_handle {
             h.update(|st, tx| {
                 if st.collapse_from_external_focus_loss() {
@@ -716,12 +615,15 @@ impl NanoIslandController {
         }
     }
 
-    /// Pushes live `(down_kbps, up_kbps)` throughput (no-op when disabled or feature off).
+    /// Pushes live `(down_kbps, up_kbps)` throughput (no-op when disabled, feature off, or unchanged).
     pub(crate) fn push_network(&mut self, down_kbps: f32, up_kbps: f32) {
         if !self.prefs.enabled || !self.prefs.show_network_speed {
             return;
         }
         let net = IslandNetworkActivity { down_kbps, up_kbps };
+        if self.last_network == Some(net) {
+            return;
+        }
         self.last_network = Some(net);
         self.detached_pool.push_network(net);
         if let Some(h) = &self.island_handle {
@@ -882,10 +784,13 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             return;
         }
-        let snap = self.module_hub.snapshot_cached();
+        let unreads = self.module_hub.im_unreads_cached();
+        if unreads.is_empty() {
+            return;
+        }
         let icons = self
             .im_app_icon_cache
-            .collect_new_icons_for_unreads(&snap.devices.im_unreads, runtime);
+            .collect_new_icons_for_unreads(&unreads, runtime);
         if !icons.is_empty()
             && let Some(h) = &self.island_handle
         {

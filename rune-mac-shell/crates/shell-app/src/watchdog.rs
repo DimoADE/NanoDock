@@ -46,10 +46,14 @@ const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 const FREEZE_LOG_THROTTLE_MS: u64 = 10_000;
 const SPIN_LOG_THROTTLE_MS: u64 = 15_000;
 const GDI_LOG_THROTTLE_MS: u32 = 30_000;
+/// Healthy low-overhead cadence for probing the primary UI message pump via `WM_NULL`.
+const UI_PUMP_PROBE_INTERVAL_MS: u64 = 10_000;
 /// Single-core UI thread CPU percentage threshold over a 5-second interval considered a spin.
 pub const UI_SPIN_CPU_PCT_THRESHOLD: u64 = 80;
 /// Number of consecutive 5-second hot samples (`>= 10 s`) required before logging a UI spin.
 pub const UI_SPIN_CONSECUTIVE_SAMPLES: u32 = 2;
+/// Number of consecutive failed `WM_NULL` probes (`>= ~6.5 s`) required before logging a pump hang.
+pub const UI_PUMP_UNRESPONSIVE_CONSECUTIVE: u32 = 2;
 
 /// Diagnostic execution stage recorded around UI-thread callbacks so any stall identifies
 /// the exact operation in `%TEMP%\rune-mac-shell-freeze.log`.
@@ -123,10 +127,9 @@ static UI_LOOP_STARTED: AtomicBool = AtomicBool::new(false);
 static UI_MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static UI_PROBE_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Registers a top-level UI-thread `HWND` (e.g. primary MenuBar) used ONLY when a UI-thread CPU
-/// spin is already detected to verify whether the Win32 message pump is still responsive.
+/// Registers a top-level UI-thread `HWND` (primary MenuBar) probed via `SendMessageTimeoutW(WM_NULL)`
+/// to detect both low-CPU UI message-pump deadlocks and high-CPU UI-thread spins.
 #[inline]
-#[allow(dead_code)]
 pub fn register_ui_probe_hwnd(hwnd: isize) {
     UI_PROBE_HWND.store(hwnd, Ordering::Release);
 }
@@ -243,6 +246,24 @@ pub const fn evaluate_ui_thread_spin(
         (next, alert)
     } else {
         (0, None)
+    }
+}
+
+/// Pure evaluator detecting low-CPU UI message-pump hangs (e.g. cross-thread Mutex / Win32
+/// deadlocks while `CURRENT_UI_STAGE` sits at `UiStage::Idle`).
+///
+/// Returns `(next_consecutive_unresponsive, should_alert)` once consecutive failed
+/// `SendMessageTimeoutW(WM_NULL)` probes reach [`UI_PUMP_UNRESPONSIVE_CONSECUTIVE`].
+pub const fn evaluate_ui_pump_hang(
+    pump_responsive: Option<bool>,
+    consecutive_unresponsive: u32,
+) -> (u32, bool) {
+    match pump_responsive {
+        Some(false) => {
+            let next = consecutive_unresponsive.saturating_add(1);
+            (next, next >= UI_PUMP_UNRESPONSIVE_CONSECUTIVE)
+        }
+        Some(true) | None => (0, false),
     }
 }
 
@@ -430,6 +451,66 @@ fn append_freeze_log_line(line: &str) {
     }
 }
 
+struct PumpHangTracker {
+    last_probe_ms: u64,
+    last_log_ms: u64,
+    consecutive_unresponsive: u32,
+}
+
+impl PumpHangTracker {
+    const fn new() -> Self {
+        Self {
+            last_probe_ms: 0,
+            last_log_ms: 0,
+            consecutive_unresponsive: 0,
+        }
+    }
+
+    fn poll_and_log(
+        &mut self,
+        ui_started: bool,
+        ui_tid: u32,
+        now_ms: u64,
+        stale_ms: u64,
+        alert: WatchdogAlert,
+        res: shell_win32::ProcessResourceSnapshot,
+    ) {
+        if !ui_started {
+            return;
+        }
+        let due = self.consecutive_unresponsive > 0
+            || self.last_probe_ms == 0
+            || now_ms.saturating_sub(self.last_probe_ms) >= UI_PUMP_PROBE_INTERVAL_MS;
+        if !due {
+            return;
+        }
+        self.last_probe_ms = now_ms;
+        let (next_streak, should_alert) =
+            evaluate_ui_pump_hang(probe_ui_pump_responsive(), self.consecutive_unresponsive);
+        self.consecutive_unresponsive = next_streak;
+        if should_alert
+            && (self.last_log_ms == 0
+                || now_ms.saturating_sub(self.last_log_ms) >= FREEZE_LOG_THROTTLE_MS)
+        {
+            self.last_log_ms = now_ms;
+            let private_kb = res.private_bytes / 1024;
+            let thread_diag = sample_process_thread_modules(THREAD_DIAG_TOP_MODULES);
+            let msg = format!(
+                "UI_PUMP_HANG_DETECTED tid={ui_tid} streak={next_streak} stage={} stale_ms={stale_ms} gdi={} user={} handles={} private_kb={private_kb} threads={} unnamed={} top_mods={}",
+                alert.stage_name,
+                alert.gdi_objects,
+                alert.user_objects,
+                res.kernel_handles,
+                thread_diag.total_threads,
+                thread_diag.unnamed_threads,
+                thread_diag.format_top_modules(),
+            );
+            append_freeze_log_line(&msg);
+            log_warn(msg);
+        }
+    }
+}
+
 /// RAII handle for the 5-second background UI freeze & GDI/USER handle-leak watchdog thread.
 pub struct ShellWatchdog {
     stop: Arc<(Mutex<bool>, Condvar)>,
@@ -463,6 +544,7 @@ impl ShellWatchdog {
                     .as_ref()
                     .and_then(|h| query_thread_cpu_ms(h.raw()).map(|cpu| (monotonic_now_ms(), cpu)));
                 let mut consecutive_hot_samples: u32 = 0;
+                let mut pump_hang = PumpHangTracker::new();
 
                 loop {
                     let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -493,6 +575,14 @@ impl ShellWatchdog {
                         res.user_objects,
                     );
                     let private_kb = res.private_bytes / 1024;
+                    pump_hang.poll_and_log(
+                        ui_started,
+                        ui_tid,
+                        now_ms,
+                        now_ms.saturating_sub(last_hb),
+                        alert,
+                        res,
+                    );
 
                     if res.kernel_handles > NT_HANDLE_LEAK_WARN_THRESHOLD
                         && (last_nt_log_ms == 0
@@ -754,5 +844,20 @@ mod tests {
         assert_eq!(alert2, Some(93));
         // Dropping back to idle immediately resets streak.
         assert_eq!(evaluate_ui_thread_spin(5_000, 10, hot2), (0, None));
+    }
+
+    #[test]
+    fn evaluate_ui_pump_hang_requires_consecutive_unresponsive_probes_and_resets() {
+        // Missing HWND or healthy probe keeps streak at 0.
+        assert_eq!(evaluate_ui_pump_hang(None, 0), (0, false));
+        assert_eq!(evaluate_ui_pump_hang(Some(true), 1), (0, false));
+        // First 1.5s timeout arms streak = 1 without alerting on transient OS spikes.
+        let (s1, a1) = evaluate_ui_pump_hang(Some(false), 0);
+        assert_eq!((s1, a1), (1, false));
+        // Second consecutive failed WM_NULL probe fires UI_PUMP_HANG_DETECTED.
+        let (s2, a2) = evaluate_ui_pump_hang(Some(false), s1);
+        assert_eq!((s2, a2), (2, true));
+        // Recovery resets streak cleanly.
+        assert_eq!(evaluate_ui_pump_hang(Some(true), s2), (0, false));
     }
 }

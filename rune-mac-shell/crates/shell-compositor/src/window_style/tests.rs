@@ -908,3 +908,96 @@ fn live_hwnd_screenshot_yield_demotes_and_suppresses_topmost_raises() {
     ensure_shell_overlay_topmost(hwnd).expect("restored ensure_shell_overlay_topmost");
     assert!(is_window_topmost(hwnd));
 }
+
+#[test]
+fn popover_click_through_ex_style_logic_and_live_hwnd_toggle() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP,
+    };
+    use windows_core::w;
+
+    // Pure bit-manipulation invariants.
+    let base = WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+    let enabled = compute_popover_click_through_ex_style(base, true);
+    assert_ne!(enabled & WS_EX_LAYERED.0, 0);
+    assert_ne!(enabled & WS_EX_TRANSPARENT.0, 0);
+    assert_ne!(enabled & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+
+    let disabled = compute_popover_click_through_ex_style(enabled, false);
+    assert_eq!(disabled & WS_EX_LAYERED.0, 0);
+    assert_eq!(disabled & WS_EX_TRANSPARENT.0, 0);
+    assert_eq!(disabled, base);
+
+    // Invalid HWND rejected cleanly.
+    assert!(matches!(
+        set_popover_click_through_layered(0, true),
+        Err(CompositorError::InvalidHwnd(0))
+    ));
+    assert!(matches!(
+        set_popover_click_through_layered(0, false),
+        Err(CompositorError::InvalidHwnd(0))
+    ));
+
+    // Live HWND verification: configure_popover_window strips WS_EX_LAYERED by default,
+    // set_popover_click_through_layered(true) adds WS_EX_LAYERED | WS_EX_TRANSPARENT, and
+    // set_popover_click_through_layered(false) strips both while preserving WS_EX_NOREDIRECTIONBITMAP.
+    struct DestroyGuard(HWND);
+    impl Drop for DestroyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    let hinstance = unsafe { GetModuleHandleW(None).expect("GetModuleHandleW") };
+    let pop = DestroyGuard(unsafe {
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_APPWINDOW,
+            w!("STATIC"),
+            w!("shell-compositor-test-popover-no-layered"),
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            260,
+            320,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW popover")
+    });
+    let hwnd = pop.0.0 as isize;
+    configure_popover_window(hwnd).expect("configure_popover_window");
+    let ex_default = unsafe { GetWindowLongPtrW(pop.0, GWL_EXSTYLE) } as u32;
+    assert_eq!(
+        ex_default & WS_EX_LAYERED.0,
+        0,
+        "configure_popover_window must strip WS_EX_LAYERED by default"
+    );
+    assert_eq!(ex_default & WS_EX_TRANSPARENT.0, 0);
+    assert_ne!(ex_default & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+    assert_ne!(ex_default & WS_EX_NOACTIVATE.0, 0);
+
+    set_popover_click_through_layered(hwnd, true).expect("enable tooltip click-through");
+    let ex_tooltip = unsafe { GetWindowLongPtrW(pop.0, GWL_EXSTYLE) } as u32;
+    assert_ne!(ex_tooltip & WS_EX_LAYERED.0, 0);
+    assert_ne!(ex_tooltip & WS_EX_TRANSPARENT.0, 0);
+    assert_ne!(ex_tooltip & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+
+    set_popover_click_through_layered(hwnd, false).expect("restore interactive popover");
+    let ex_restored = unsafe { GetWindowLongPtrW(pop.0, GWL_EXSTYLE) } as u32;
+    assert_eq!(
+        ex_restored & WS_EX_LAYERED.0,
+        0,
+        "interactive popover must strip WS_EX_LAYERED"
+    );
+    assert_eq!(
+        ex_restored & WS_EX_TRANSPARENT.0,
+        0,
+        "interactive popover must strip WS_EX_TRANSPARENT"
+    );
+    assert_ne!(ex_restored & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+}

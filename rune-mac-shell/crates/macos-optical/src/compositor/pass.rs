@@ -8,6 +8,7 @@ use rune::wgpu;
 use super::descriptors::{INITIAL_CAPACITY, SLOT, make_uniform_buffer};
 use super::device_cache::SharedOpticalCache;
 use crate::pyramid::{LAYER_FORMAT, PyramidPass};
+use crate::quality::OpticalQualityTier;
 use crate::spec::{
     AnalyticDotUniform, ConicWheelUniform, LiquidBridgeSpec, LiquidBridgeUniform, LiquidGlassSpec,
     LiquidGlassUniform, ProgressiveBlurSpec, ProgressiveBlurUniform, SlotFrameUniform,
@@ -152,6 +153,8 @@ pub(super) type LensPyramidPlan = ([f32; 4], f32, [i32; 2], [u32; 2]);
 
 pub(crate) struct OpticalPass {
     pub(super) cache: Arc<SharedOpticalCache>,
+    pub(super) quality_tier: OpticalQualityTier,
+    pub(super) lens_cache_footprint: Option<[f32; 4]>,
     pub(super) dummy_tex: wgpu::TextureView,
     pub(super) lens_source: Option<wgpu::TextureView>,
     pub(super) lens_origin_px: [i32; 2],
@@ -220,7 +223,16 @@ pub(crate) struct OpticalPass {
 }
 
 impl OpticalPass {
+    #[cfg(test)]
     pub(crate) fn new(device: &wgpu::Device, cache: Arc<SharedOpticalCache>) -> Self {
+        Self::new_with_tier(device, cache, OpticalQualityTier::Full)
+    }
+
+    pub(crate) fn new_with_tier(
+        device: &wgpu::Device,
+        cache: Arc<SharedOpticalCache>,
+        quality_tier: OpticalQualityTier,
+    ) -> Self {
         let dummy_tex = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("optical stand-in"),
@@ -241,6 +253,8 @@ impl OpticalPass {
 
         Self {
             cache,
+            quality_tier,
+            lens_cache_footprint: None,
             dummy_tex,
             lens_source: None,
             lens_origin_px: [0, 0],
@@ -299,6 +313,26 @@ impl OpticalPass {
             icon_views: HashMap::new(),
             seen_icons: HashSet::new(),
         }
+    }
+
+    pub(crate) fn set_quality_tier(&mut self, tier: OpticalQualityTier) {
+        if self.quality_tier == tier {
+            return;
+        }
+        self.quality_tier = tier;
+        self.pyramid = None;
+        self.lens_pyramid_pass = None;
+        self.lens_blur_ready = false;
+        self.lens_region = None;
+        self.lg_binds.clear();
+        self.pb_binds.clear();
+        self.lb_binds.clear();
+    }
+
+    pub(crate) fn set_lens_cache_footprint(&mut self, rect_px: Option<[f32; 4]>) {
+        self.lens_cache_footprint = rect_px.filter(|r| {
+            r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0
+        });
     }
 
     pub(crate) fn clear_frame_refs(&mut self) {
@@ -477,6 +511,23 @@ impl OpticalPass {
     #[cfg(test)]
     pub(crate) fn has_lens_source_for_test(&self) -> bool {
         self.lens_source.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lens_blur_ready_for_test(&self) -> bool {
+        self.lens_blur_ready
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lens_pyramid_generation_for_test(&self) -> Option<u64> {
+        self.lens_pyramid_pass.as_ref().map(PyramidPass::generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lens_pyramid_format_for_test(&self) -> Option<wgpu::TextureFormat> {
+        self.lens_pyramid_pass
+            .as_ref()
+            .map(PyramidPass::texture_format)
     }
 
     #[cfg(test)]

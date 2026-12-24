@@ -3,6 +3,7 @@
 
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
+use std::time::Duration;
 
 use shell_ui::{
     GroupPose3D, Rect2D, STAGE_BADGE_QUAD_PAD_RATIO, STAGE_CARD_SHADOW_MARGIN_DIP,
@@ -18,6 +19,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -252,6 +256,45 @@ impl StageGpuShared {
             let _ = self.dcomp.Commit();
         }
     }
+
+    /// Returns `true` when the underlying D3D11 device has been removed/reset (e.g. iGPU TDR or
+    /// sleep/wake GPU reset) so `T4` can rebuild GPU resources and swapchains cleanly.
+    #[inline]
+    pub(crate) fn is_device_lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+}
+
+/// Queries the active DWM composition refresh interval clamped to `[4 ms, 17 ms]` (falling back to
+/// `16 ms` for 60 Hz) so animation ticks pace smoothly to the display refresh rate instead of
+/// flooding integrated GPU command queues with uncapped 8 ms polls.
+pub(super) fn query_dwm_frame_interval() -> Duration {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.is_ok()
+        && info.rateRefresh.uiNumerator > 0
+        && info.rateRefresh.uiDenominator > 0
+    {
+        let hz = (info.rateRefresh.uiNumerator as f64) / (info.rateRefresh.uiDenominator as f64);
+        if hz.is_finite() && (24.0..=360.0).contains(&hz) {
+            let us = (1_000_000.0 / hz).round().clamp(4_000.0, 17_000.0) as u64;
+            return Duration::from_micros(us);
+        }
+    }
+    Duration::from_millis(16)
+}
+
+/// Synchronizes a presented animation frame with the next DWM VBlank on local sessions so the
+/// shared D3D11/DComp pipeline never builds up multi-frame latency on integrated GPUs.
+#[inline]
+pub(super) fn pace_animation_vblank(is_rdp: bool) {
+    if !is_rdp {
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
 }
 
 pub(super) fn create_dcomp_swap_chain(
@@ -304,6 +347,7 @@ pub(super) fn clear_swap_transparent(
 ) {
     if let Some(rtv) = rtv {
         let clear = [0.0f32, 0.0, 0.0, 0.0];
+        let _ctx_guard = StageContextLockGuard::enter(&gpu.context);
         unsafe {
             gpu.context.ClearRenderTargetView(rtv, &clear);
             gpu.context.OMSetRenderTargets(None, None);
@@ -578,7 +622,7 @@ pub(super) fn draw_stage_scene(
     solid_pills: &[(Rect2D, f32, [f32; 4])],
     cards: &[StageCardDrawCmd],
     badge_groups: &[StageBadgeGroupDrawCmd],
-) {
+) -> Result<(), String> {
     let vp = D3D11_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,
@@ -604,11 +648,15 @@ pub(super) fn draw_stage_scene(
     draw_cards_pass(gpu, view_dip, cards);
     draw_badges_pass(gpu, icon_array_srv, view_dip, badge_groups);
 
-    unsafe {
+    let present_hr = unsafe {
         gpu.context.OMSetRenderTargets(None, None);
-        let _ = swap.Present(0, DXGI_PRESENT(0));
+        let hr = swap.Present(0, DXGI_PRESENT(0));
         let _ = ValidateRect(Some(hwnd), None);
-    }
+        hr
+    };
+    present_hr
+        .ok()
+        .map_err(|e| format!("SwapChain::Present(Stage): {e}"))
 }
 
 fn draw_solid_pills(

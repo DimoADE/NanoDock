@@ -659,29 +659,43 @@ impl DetachedIslandPool {
         }
     }
 
-    /// Pushes a live [`IslandHubSnapshot`] into every detached full-card window so OTP, todos,
-    /// shelf, mail, performance, AI, and device cards stay synchronized with the main island.
+    /// Pushes a live [`IslandHubSnapshot`] into visible detached full-card windows, redrawing
+    /// each window strictly when the snapshot slice relevant to its `widget_id` actually changed.
     pub(crate) fn push_hub_snapshot(&self, snap: &IslandHubSnapshot) {
         for entry in self.entries.values() {
+            if entry.suppressed.load(Ordering::Acquire) {
+                continue;
+            }
             let Some(h) = &entry.app_handle else {
                 continue;
             };
             let next_hub = snap.clone();
             let next_summary = format_builtin_page_summary(&entry.slot.widget_id, snap);
             let accent = snap.album_accent_rgb;
-            h.update(move |st, _| {
+            let key = entry.slot.widget_id.to_ascii_lowercase();
+            h.update_if(move |st, _| {
+                let slice_changed = detached_hub_slice_changed(&key, &st.hub, &next_hub);
+                let summary_changed = st.hub_summary != next_summary;
+                let accent_changed = accent.is_some() && st.album_accent_rgb != accent;
+                if !slice_changed && !summary_changed && !accent_changed {
+                    return false;
+                }
                 st.hub = next_hub;
                 st.hub_summary = next_summary;
                 if accent.is_some() {
                     st.album_accent_rgb = accent;
                 }
+                true
             });
         }
     }
 
-    /// Forwards live media activity into any detached Media full card.
+    /// Forwards live media activity into any visible detached Media full card.
     pub(crate) fn push_media(&self, media: &IslandMediaActivity) {
         for (key, entry) in &self.entries {
+            if entry.suppressed.load(Ordering::Acquire) {
+                continue;
+            }
             if is_media_detached_key(key.as_str())
                 && let Some(h) = &entry.app_handle
             {
@@ -697,29 +711,51 @@ impl DetachedIslandPool {
             if is_media_detached_key(key.as_str())
                 && let Some(h) = &entry.app_handle
             {
-                h.update(|st, _| st.media_fallback = None);
+                h.update_if(|st, _| {
+                    if st.media_fallback.is_none() {
+                        return false;
+                    }
+                    st.media_fallback = None;
+                    true
+                });
             }
         }
     }
 
-    /// Forwards live network speed telemetry into any detached Network / Performance / Devices card.
+    /// Forwards live network speed telemetry into visible detached Network / Performance cards
+    /// only when throughput values actually changed.
     pub(crate) fn push_network(&self, net: IslandNetworkActivity) {
         for (key, entry) in &self.entries {
+            if entry.suppressed.load(Ordering::Acquire) {
+                continue;
+            }
             if is_network_detached_key(key.as_str())
                 && let Some(h) = &entry.app_handle
             {
-                h.update(move |st, _| st.network_fallback = Some(net));
+                h.update_if(move |st, _| {
+                    if st.network_fallback == Some(net) {
+                        return false;
+                    }
+                    st.network_fallback = Some(net);
+                    true
+                });
             }
         }
     }
 
-    /// Clears cached network throughput telemetry across detached Network / Performance / Devices cards.
+    /// Clears cached network throughput telemetry across detached Network / Performance cards.
     pub(crate) fn clear_network(&self) {
         for (key, entry) in &self.entries {
             if is_network_detached_key(key.as_str())
                 && let Some(h) = &entry.app_handle
             {
-                h.update(|st, _| st.network_fallback = None);
+                h.update_if(|st, _| {
+                    if st.network_fallback.is_none() {
+                        return false;
+                    }
+                    st.network_fallback = None;
+                    true
+                });
             }
         }
     }
@@ -831,5 +867,32 @@ impl DetachedIslandPool {
         for key in keys {
             self.close_slot_key(&key, runtime);
         }
+    }
+}
+
+/// Returns `true` only when the slice of [`IslandHubSnapshot`] actually rendered by the
+/// detached card identified by `widget_key` (lowercased) differs between `prev` and `next`.
+fn detached_hub_slice_changed(
+    widget_key: &str,
+    prev: &IslandHubSnapshot,
+    next: &IslandHubSnapshot,
+) -> bool {
+    match widget_key {
+        "__media__" | "media" => prev.audio_sessions != next.audio_sessions,
+        "__calendar__" | "__todos__" | "__health__" | "__daily__" => {
+            prev.daily != next.daily
+                || prev.clock_text != next.clock_text
+                || prev.lunar_short != next.lunar_short
+                || prev.weather_text != next.weather_text
+                || prev.focus_remaining_text != next.focus_remaining_text
+        }
+        "__shelf__" | "__clipboard__" | "__shelf_clip__" => prev.shelf != next.shelf,
+        "__mail__" => prev.mail != next.mail,
+        "__ai_quota__" | "__ai_agents__" | "__ai__" => prev.ai != next.ai,
+        "__performance__" | "__network__" | "network" => prev.perf != next.perf,
+        "__devices__" | "__messages__" | "__privacy__" => {
+            prev.devices != next.devices || prev.live_activities != next.live_activities
+        }
+        _ => prev != next,
     }
 }

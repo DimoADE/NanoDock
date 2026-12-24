@@ -60,6 +60,7 @@ pub enum BusEvent {
     ProcessTerminated(u32),
     WinForeground(isize),
     WinMinimizeStart(isize),
+    RequestMinimizeWindow(isize),
     PreMinimizeSnapshot { hwnd: isize, bgra: Vec<u8>, width: u32, height: u32 },
     WinMoveSizeStart(isize),
     WinMoveSizeEnd(isize),

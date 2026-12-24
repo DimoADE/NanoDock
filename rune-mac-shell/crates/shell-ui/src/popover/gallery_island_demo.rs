@@ -14,7 +14,7 @@ use shell_island_core::{
 use crate::{
     UiLocale,
     island::{
-        ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA,
+        ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA,
         ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH,
         ISLAND_PAGE_MAIL, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
         ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, IslandAlign, IslandColorScheme,
@@ -24,9 +24,7 @@ use crate::{
     },
 };
 
-use super::gallery_island::{
-    GalleryIslandPreviewMode, GalleryIslandSettings, media_source_label,
-};
+use super::gallery_island::{GalleryIslandSettings, media_source_label};
 use super::gallery_window::Gallery;
 
 fn loc<'a>(locale: UiLocale, zh_cn: &'a str, zh_hant: &'a str, en: &'a str) -> &'a str {
@@ -680,27 +678,6 @@ fn sample_mounted_cards(locale: UiLocale, mounted: &[String]) -> Vec<IslandPlugi
         .collect()
 }
 
-fn compute_detached_preview_rect(
-    dock: IslandDockMode,
-    main_rect: [f32; 4],
-    canvas: (f32, f32),
-    gap_dip: f32,
-) -> [f32; 4] {
-    let (det_w, det_h, gap) = (160.0_f32, 44.0_f32, gap_dip.clamp(0.0, 96.0));
-    let [mx, my, mw, mh] = main_rect;
-    let cx = (mx + (mw - det_w) * 0.5).clamp(8.0, (canvas.0 - det_w - 8.0).max(8.0));
-    let cy = (my + (mh - det_h) * 0.5).clamp(4.0, (canvas.1 - det_h - 4.0).max(4.0));
-    let (x, y) = match dock {
-        IslandDockMode::TopMenubarFusion | IslandDockMode::TopFloating => {
-            (cx, (my + mh + gap).min((canvas.1 - det_h - 4.0).max(4.0)))
-        }
-        IslandDockMode::BottomEdge => (cx, (my - gap - det_h).max(4.0)),
-        IslandDockMode::LeftVertical => ((mx + mw + gap).min((canvas.0 - det_w - 8.0).max(8.0)), cy),
-        IslandDockMode::RightVertical => ((mx - gap - det_w).max(8.0), cy),
-    };
-    [x, y, det_w, det_h]
-}
-
 fn force_preview_page_visible(v2: &mut NanoIslandV2Config, page_id: &str) {
     match page_id {
         ISLAND_PAGE_CALENDAR => v2.enable_calendar = true,
@@ -720,20 +697,15 @@ fn force_preview_page_visible(v2: &mut NanoIslandV2Config, page_id: &str) {
     }
 }
 
-pub(super) fn build_preview_island_state(s: &Gallery, canvas_size: (f32, f32)) -> NanoIslandState {
-    let studio = &s.island_studio;
-    let cfg = &studio.settings;
-    let dock_mode = if studio.preview_mode == GalleryIslandPreviewMode::Vertical {
-        IslandDockMode::LeftVertical
-    } else {
-        IslandDockMode::TopMenubarFusion
-    };
-    let preview_scale = ((canvas_size.0 / 460.0) * 100.0).round().clamp(80.0, 100.0) as u32;
-    let mut island = NanoIslandState::new(NanoIslandConfig {
+pub(super) const LIVE_PREVIEW_DEFAULT_STAGE: (f32, f32) = (408.0, 420.0);
+
+fn build_island_config(cfg: &GalleryIslandSettings, canvas_w: f32) -> NanoIslandConfig {
+    let preview_scale = ((canvas_w / 460.0) * 100.0).round().clamp(80.0, 96.0) as u32;
+    NanoIslandConfig {
         shape_style: IslandShapeStyle::from_pref(cfg.shape_style),
         style_mode: IslandStyleMode::from_pref(cfg.style_mode),
         color_scheme: IslandColorScheme::from_pref(cfg.color_scheme),
-        dock_mode,
+        dock_mode: IslandDockMode::TopMenubarFusion,
         horizontal_align: IslandAlign::Center,
         scale_percent: preview_scale,
         expand_trigger: IslandExpandTrigger::from_pref(cfg.expand_trigger),
@@ -751,96 +723,119 @@ pub(super) fn build_preview_island_state(s: &Gallery, canvas_size: (f32, f32)) -
         media_lyric_font_size: cfg.media_lyric_font_size.clamp(10, 18),
         media_lyric_offset_ms: cfg.media_lyric_offset_ms.clamp(-5000, 5000),
         media_online_lyrics: cfg.media_online_lyrics,
-    });
-    island.v2 = cfg.to_v2_config();
-    island.enabled_catalog_cards = Vec::new();
+    }
+}
+
+/// Hydrates a brand-new real interactive [`NanoIslandState`] for the Widget Gallery live preview
+/// with localized demo data across all 14 NanoIsland modules.
+pub(super) fn init_live_island(
+    cfg: &GalleryIslandSettings,
+    locale: UiLocale,
+    dark: bool,
+    reduced: bool,
+    blur_percent: u32,
+    canvas_size: (f32, f32),
+) -> NanoIslandState {
+    let mut island = NanoIslandState::new(build_island_config(cfg, canvas_size.0));
     island.actually_flush = true;
-    island.blur_percent = s.blur_percent;
-    island.oled_shift_dip = if cfg.oled_pixel_shift {
-        compute_oled_shift_dip(2, !dock_mode.is_vertical())
-    } else {
-        (0.0, 0.0)
-    };
-    island.locale = s.locale;
-    island.dark_mode = s.dark;
-    island.reduce_transparency = s.reduced;
+    island.phase = IslandPhase::Compact;
+    island.expand_progress.snap(0.0);
+    island.show_lyrics_panel = false;
+    island.locale = locale;
+    island.dark_mode = dark;
+    island.reduce_transparency = reduced;
+    island.blur_percent = blur_percent;
     island.canvas_size_dip = canvas_size;
-    island.media = Some(sample_media(s.locale, studio.preview_media_playing, cfg));
+    island.media = Some(sample_media(locale, true, cfg));
     island.network = Some(IslandNetworkActivity {
         down_kbps: 14_848.0,
         up_kbps: 2_355.0,
     });
-    island.mounted_cards = sample_mounted_cards(s.locale, &cfg.mounted_plugins);
-    island.waveform_phase = studio.preview_waveform_phase;
-
-    let mut hub = demo_island_hub_snapshot(s.locale);
-    hub.mail.filter = match studio.preview_subtabs.mail_filter {
-        1 => MailFilterMode::Unread,
-        2 => MailFilterMode::Trash,
-        _ => MailFilterMode::All,
-    };
-    hub.mail.otp_enabled = cfg.mail_otp_enabled;
-    hub.mail.otp_only_notify = cfg.mail_otp_only_notify;
-    hub.mail.sync_actions_to_server = cfg.mail_sync_to_server;
-    if let Some(otp) = &mut hub.mail.active_otp {
-        otp.auto_hide_remaining_secs = cfg.mail_otp_auto_hide_secs;
-    }
-    hub.daily.calendar_view_mode = studio.preview_subtabs.calendar_view_mode.min(1);
-    hub.daily.todo_sort_mode = studio.preview_subtabs.todo_sort_mode.min(1);
-    hub.daily.health_kind = studio.preview_subtabs.health_kind;
-    hub.daily.remind_before_mins = cfg.daily_remind_before_mins;
-    hub.daily.health.water_goal_ml = cfg.health_water_goal_ml;
-    hub.daily.health.water_cup_ml = cfg.health_water_cup_ml;
-    hub.daily.health.next_sedentary_mins = cfg.health_sedentary_mins;
-    hub.daily.health.next_eye_care_mins = cfg.health_eye_care_mins;
-    hub.perf.active_subtab = studio.preview_subtabs.perf_tab.min(1);
-    hub.devices = demo_devices_snapshot(s.locale, cfg);
+    let mut hub = demo_island_hub_snapshot(locale);
+    hub.devices = demo_devices_snapshot(locale, cfg);
     island.set_hub_snapshot(hub);
-
-    let active_page = studio.active_preview_page_id();
-    force_preview_page_visible(&mut island.v2, &active_page);
-    island.active_tab_widget_id = Some(active_page.clone());
-
-    match studio.preview_mode {
-        GalleryIslandPreviewMode::LiquidBridge => {
-            island.phase = IslandPhase::Compact;
-            island.expand_progress.snap(0.0);
-            let main_rect = island.current_capsule_rect_dip(canvas_size.0, canvas_size.1);
-            let gap = studio.preview_bridge_spring.value().clamp(0.0, 96.0);
-            let det_rect = compute_detached_preview_rect(dock_mode, main_rect, canvas_size, gap);
-            island.begin_detach_drag(active_page, det_rect);
-            if gap > ISLAND_BRIDGE_ACTIVATE_GAP_DIP {
-                island.phase = IslandPhase::DraggingDetach;
-            }
-            island.update_bridge_proximity(det_rect, gap);
-            island.bridge_opacity.snap(1.0);
-        }
-        GalleryIslandPreviewMode::Expanded
-        | GalleryIslandPreviewMode::Compact
-        | GalleryIslandPreviewMode::Vertical => {
-            let expand_t = studio.preview_expand_spring.value().clamp(0.0, 1.0);
-            island.expand_progress.snap(expand_t);
-            island.phase = if expand_t > 0.35
-                || studio.preview_mode == GalleryIslandPreviewMode::Expanded
-            {
-                IslandPhase::Expanded
-            } else {
-                IslandPhase::Compact
-            };
-            island.show_lyrics_panel = false;
-        }
-    }
+    apply_settings_to_live_island(&mut island, cfg, None, locale, dark, reduced, blur_percent, canvas_size);
     island
 }
 
-/// Builds a settled expanded [`NanoIslandState`] populated with live/sample data for rendering
-/// standalone full component cards via [`crate::island::render_island_full_card`].
-pub(super) fn build_full_card_island_state(s: &Gallery, card_w: f32) -> NanoIslandState {
-    let mut island = build_preview_island_state(s, (card_w.max(320.0), 232.0));
-    island.config.shape_style = IslandShapeStyle::Capsule;
-    island.config.dock_mode = IslandDockMode::TopFloating;
-    island.phase = IslandPhase::Expanded;
-    island.expand_progress.snap(1.0);
-    island.show_lyrics_panel = false;
+/// Applies draft [`GalleryIslandSettings`] and window appearance onto the persistent live
+/// preview [`NanoIslandState`] without clobbering interactive runtime state (expand/collapse,
+/// active tab, media playback toggle, lyrics split toggle, water intake, todo toggles, etc.).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_settings_to_live_island(
+    island: &mut NanoIslandState,
+    cfg: &GalleryIslandSettings,
+    forced_page: Option<&str>,
+    locale: UiLocale,
+    dark: bool,
+    reduced: bool,
+    blur_percent: u32,
+    canvas_size: (f32, f32),
+) {
+    let locale_changed = island.locale != locale;
+    island.config = build_island_config(cfg, canvas_size.0);
+    island.v2 = cfg.to_v2_config();
+    if let Some(page_id) = forced_page {
+        force_preview_page_visible(&mut island.v2, page_id);
+    }
+    island.enabled_catalog_cards = Vec::new();
+    island.actually_flush = true;
+    island.blur_percent = blur_percent;
+    island.oled_shift_dip = if cfg.oled_pixel_shift {
+        compute_oled_shift_dip(2, true)
+    } else {
+        (0.0, 0.0)
+    };
+    island.locale = locale;
+    island.dark_mode = dark;
+    island.reduce_transparency = reduced;
+    island.canvas_size_dip = canvas_size;
+    island.mounted_cards = sample_mounted_cards(locale, &cfg.mounted_plugins);
+
+    if locale_changed || island.media.is_none() {
+        let was_playing = island.media.as_ref().is_none_or(|m| m.playing);
+        island.media = Some(sample_media(locale, was_playing, cfg));
+    } else if let Some(m) = &mut island.media {
+        m.source_label = media_source_label(cfg.media_source_mode, locale).to_owned();
+    }
+
+    if locale_changed {
+        let mut hub = demo_island_hub_snapshot(locale);
+        hub.devices = demo_devices_snapshot(locale, cfg);
+        island.set_hub_snapshot(hub);
+    }
+
+    island.hub.mail.otp_enabled = cfg.mail_otp_enabled;
+    island.hub.mail.otp_only_notify = cfg.mail_otp_only_notify;
+    island.hub.mail.sync_actions_to_server = cfg.mail_sync_to_server;
+    if let Some(otp) = &mut island.hub.mail.active_otp {
+        otp.auto_hide_remaining_secs = cfg.mail_otp_auto_hide_secs;
+    }
+    island.hub.daily.remind_before_mins = cfg.daily_remind_before_mins;
+    island.hub.daily.health.water_goal_ml = cfg.health_water_goal_ml;
+    island.hub.daily.health.water_cup_ml = cfg.health_water_cup_ml;
+    island.hub.daily.health.next_sedentary_mins = cfg.health_sedentary_mins;
+    island.hub.daily.health.next_eye_care_mins = cfg.health_eye_care_mins;
+    let demo_devs = demo_devices_snapshot(locale, cfg);
+    island.hub.devices.wireless_devices = demo_devs.wireless_devices;
+    island.hub.devices.im_unreads = demo_devs.im_unreads;
+    island.sync_compact_width_target(island.reduce_motion);
+}
+
+/// Produces a frame-accurate [`NanoIslandState`] reflecting `s`'s current theme/locale/settings
+/// for declarative rendering in `view` (zero mutation required).
+pub(super) fn resolved_live_island_for_view(s: &Gallery, canvas_size: (f32, f32)) -> NanoIslandState {
+    let mut island = s.island_studio.live_island.clone();
+    let forced = s.island_studio.selected_category.map(|c| c.page_id());
+    apply_settings_to_live_island(
+        &mut island,
+        &s.island_studio.settings,
+        forced,
+        s.locale,
+        s.dark,
+        s.reduced,
+        s.blur_percent,
+        canvas_size,
+    );
     island
 }

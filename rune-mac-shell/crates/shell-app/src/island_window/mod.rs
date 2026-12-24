@@ -7,6 +7,7 @@ pub(crate) mod bridge;
 pub(crate) mod bridge_server;
 pub(crate) mod config;
 pub(crate) mod controller;
+pub(crate) mod cursor_hit;
 pub(crate) mod data_bridge;
 pub(crate) mod detached_full_card;
 pub(crate) mod detached_pool;
@@ -21,6 +22,8 @@ pub(crate) mod perf_bridge;
 pub(crate) mod placement;
 pub(crate) mod scenes;
 
+#[cfg(test)]
+mod host_tests;
 #[cfg(test)]
 mod tests;
 

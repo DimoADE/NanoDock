@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,6 @@ use crate::vault::{SecretVault, VaultError, WindowsCredentialVault};
 pub const MAX_CACHED_MESSAGES: usize = 60;
 
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(60);
-const WORKER_SLEEP_SLICE: Duration = Duration::from_millis(50);
 
 type OnChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -105,6 +104,8 @@ pub struct MailService {
     on_change: Arc<Mutex<Option<OnChangeCallback>>>,
     running: Arc<AtomicBool>,
     refresh_requested: Arc<AtomicBool>,
+    wake_mu: Arc<Mutex<()>>,
+    wake_cv: Arc<Condvar>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -155,6 +156,8 @@ impl MailService {
             on_change: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             refresh_requested: Arc::new(AtomicBool::new(false)),
+            wake_mu: Arc::new(Mutex::new(())),
+            wake_cv: Arc::new(Condvar::new()),
             worker: Mutex::new(None),
         }
     }
@@ -261,6 +264,7 @@ impl MailService {
         if let (Some(path), Some(snapshot)) = (&self.storage_path, to_save) {
             save_accounts_to_file(path, &snapshot)?;
         }
+        self.wake_cv.notify_all();
         self.notify_change();
         Ok(())
     }
@@ -300,6 +304,7 @@ impl MailService {
         if let (Some(path), Some(snapshot)) = (&self.storage_path, to_save) {
             save_accounts_to_file(path, &snapshot)?;
         }
+        self.wake_cv.notify_all();
         self.notify_change();
         Ok(())
     }
@@ -433,6 +438,7 @@ impl MailService {
             insert_parsed_message(&mut st, account_id, account_label, uid, unread, raw_rfc822)
         };
         if inserted.is_some() {
+            self.wake_cv.notify_all();
             self.notify_change();
         }
         inserted
@@ -546,6 +552,7 @@ impl MailService {
             MailAction::RefreshAll => {
                 if self.running.load(Ordering::SeqCst) {
                     self.refresh_requested.store(true, Ordering::SeqCst);
+                    self.wake_cv.notify_all();
                 } else {
                     let _ = self.sync_all_now();
                 }
@@ -749,19 +756,6 @@ fn fire_on_change(slot: &Arc<Mutex<Option<OnChangeCallback>>>) {
     }
 }
 
-fn has_pollable_enabled_account(state: &Arc<Mutex<MailServiceState>>) -> bool {
-    let Ok(st) = state.lock() else {
-        return false;
-    };
-    st.accounts.iter().any(|acc| {
-        acc.enabled
-            && !st
-                .account_statuses
-                .get(&acc.account_id)
-                .is_some_and(|rt| rt.oauth_blocked)
-    })
-}
-
 impl Drop for MailService {
     fn drop(&mut self) {
         self.stop();
@@ -786,43 +780,111 @@ impl IslandServiceProvider for MailService {
         let on_change = Arc::clone(&self.on_change);
         let running = Arc::clone(&self.running);
         let refresh = Arc::clone(&self.refresh_requested);
+        let wake_mu = Arc::clone(&self.wake_mu);
+        let wake_cv = Arc::clone(&self.wake_cv);
 
         let spawned = thread::Builder::new()
             .name("island-mail-sync".to_owned())
             .spawn(move || {
-                let mut last_sync = Instant::now()
-                    .checked_sub(BACKGROUND_POLL_INTERVAL)
-                    .unwrap_or_else(Instant::now);
+                let mut last_sync: Option<Instant> = None;
                 let mut last_otp_tick = Instant::now();
 
                 while running.load(Ordering::SeqCst) {
-                    if last_otp_tick.elapsed() >= Duration::from_secs(1) {
-                        let secs = last_otp_tick.elapsed().as_secs().min(u32::MAX as u64) as u32;
-                        last_otp_tick = Instant::now();
-                        let otp_changed = state
-                            .lock()
-                            .map(|mut st| st.otp_manager.tick(secs))
-                            .unwrap_or(false);
-                        if otp_changed {
-                            fire_on_change(&on_change);
+                    let (has_active_otp, has_pollable, has_enabled) = state
+                        .lock()
+                        .map(|st| {
+                            let otp = st.otp_manager.active_card().is_some();
+                            let enabled = st.accounts.iter().any(|a| a.enabled);
+                            let pollable = st.accounts.iter().any(|acc| {
+                                acc.enabled
+                                    && !st
+                                        .account_statuses
+                                        .get(&acc.account_id)
+                                        .is_some_and(|rt| rt.oauth_blocked)
+                            });
+                            (otp, pollable, enabled)
+                        })
+                        .unwrap_or((false, false, false));
+
+                    if has_active_otp {
+                        let elapsed = last_otp_tick.elapsed();
+                        if elapsed >= Duration::from_secs(1) {
+                            let secs = elapsed.as_secs().min(u32::MAX as u64) as u32;
+                            last_otp_tick = Instant::now();
+                            let otp_changed = state
+                                .lock()
+                                .map(|mut st| st.otp_manager.tick(secs))
+                                .unwrap_or(false);
+                            if otp_changed {
+                                fire_on_change(&on_change);
+                            }
                         }
+                    } else {
+                        last_otp_tick = Instant::now();
                     }
 
                     let manual = refresh.swap(false, Ordering::SeqCst);
-                    let periodic_due = last_sync.elapsed() >= BACKGROUND_POLL_INTERVAL
-                        && has_pollable_enabled_account(&state);
-                    let manual_has_enabled = manual
-                        && state
-                            .lock()
-                            .map(|st| st.accounts.iter().any(|a| a.enabled))
-                            .unwrap_or(false);
+                    let periodic_due = has_pollable
+                        && last_sync
+                            .is_none_or(|prev| prev.elapsed() >= BACKGROUND_POLL_INTERVAL);
+                    let manual_has_enabled = manual && has_enabled;
 
                     if manual_has_enabled || periodic_due {
                         let _ = sync_accounts_once(&state, &vault);
-                        last_sync = Instant::now();
+                        last_sync = Some(Instant::now());
                         fire_on_change(&on_change);
                     }
-                    thread::sleep(WORKER_SLEEP_SLICE);
+
+                    if !running.load(Ordering::SeqCst) {
+                        break;
+                    }
+
+                    // Re-evaluate post-sync wait budget: park indefinitely (0 wakeups/sec) when
+                    // no accounts are pollable and no OTP countdown is active.
+                    let wait_dur = {
+                        let (otp_now, pollable_now) = state
+                            .lock()
+                            .map(|st| {
+                                let otp = st.otp_manager.active_card().is_some();
+                                let pollable = st.accounts.iter().any(|acc| {
+                                    acc.enabled
+                                        && !st
+                                            .account_statuses
+                                            .get(&acc.account_id)
+                                            .is_some_and(|rt| rt.oauth_blocked)
+                                });
+                                (otp, pollable)
+                            })
+                            .unwrap_or((false, false));
+
+                        let otp_wait = otp_now.then(|| {
+                            Duration::from_secs(1).saturating_sub(last_otp_tick.elapsed())
+                        });
+                        let sync_wait = pollable_now.then(|| {
+                            last_sync.map_or(Duration::ZERO, |prev| {
+                                BACKGROUND_POLL_INTERVAL.saturating_sub(prev.elapsed())
+                            })
+                        });
+                        match (otp_wait, sync_wait) {
+                            (Some(a), Some(b)) => Some(a.min(b).max(Duration::from_millis(20))),
+                            (Some(a), None) => Some(a.max(Duration::from_millis(20))),
+                            (None, Some(b)) => Some(b.max(Duration::from_millis(20))),
+                            (None, None) => None,
+                        }
+                    };
+
+                    let guard = wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if !running.load(Ordering::SeqCst) || refresh.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    match wait_dur {
+                        Some(dur) => {
+                            drop(wake_cv.wait_timeout(guard, dur));
+                        }
+                        None => {
+                            drop(wake_cv.wait(guard));
+                        }
+                    }
                 }
             });
 
@@ -835,6 +897,7 @@ impl IslandServiceProvider for MailService {
 
     fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.wake_cv.notify_all();
         if let Ok(mut slot) = self.worker.lock()
             && let Some(handle) = slot.take()
         {

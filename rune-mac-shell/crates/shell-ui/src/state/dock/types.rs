@@ -531,6 +531,10 @@ pub struct DockState {
     pub glass_tinted: bool,
     /// Switches the Dock pill from Liquid Glass lens to Frosted Glass when `true`.
     pub frosted: bool,
+    /// Integrated / low-bandwidth GPU optimization flag propagated into [`GlobalSurfaceStyle`].
+    pub low_cost_igpu: bool,
+    /// True on Windows 10 or when DWM `HostBackdrop` attachment failed, elevating safe pill opacity.
+    pub host_backdrop_unavailable: bool,
     pub launch_bounce: bool,
     pub activity_bounce: bool,
     pub reduce_motion: bool,
@@ -668,6 +672,8 @@ impl DockState {
             blur_percent: crate::dock::DEFAULT_DOCK_BLUR_PERCENT,
             glass_tinted: true,
             frosted: false,
+            low_cost_igpu: false,
+            host_backdrop_unavailable: false,
             launch_bounce: true,
             activity_bounce:true,
             reduce_motion: false,

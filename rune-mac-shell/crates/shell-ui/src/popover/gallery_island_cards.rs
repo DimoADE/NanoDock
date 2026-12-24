@@ -101,7 +101,7 @@ fn render_overview_island_row(
         .hide_label()
         .on_toggle_tx(move |g: &mut Gallery, tx: &mut Tx| {
             toggle_builtin_page(&mut g.island_studio.settings, page_id);
-            g.island_studio.emit_update();
+            g.island_studio.mark_draft_changed();
             tx.wake_after(Duration::ZERO);
         })
         .build(theme);
@@ -115,7 +115,7 @@ fn render_overview_island_row(
             loc(locale, "上移轮播顺序", "上移輪播順序", "Move up"),
             index > 0,
             theme,
-            move |g| { if move_builtin_page(&mut g.island_studio.settings, page_id, -1) { g.island_studio.emit_update(); } },
+            move |g| { if move_builtin_page(&mut g.island_studio.settings, page_id, -1) { g.island_studio.mark_draft_changed(); } },
         ))
         .child(order_icon_btn(
             format!("island-overview-down-{slug}"),
@@ -123,7 +123,7 @@ fn render_overview_island_row(
             loc(locale, "下移轮播顺序", "下移輪播順序", "Move down"),
             index + 1 < total,
             theme,
-            move |g| { if move_builtin_page(&mut g.island_studio.settings, page_id, 1) { g.island_studio.emit_update(); } },
+            move |g| { if move_builtin_page(&mut g.island_studio.settings, page_id, 1) { g.island_studio.mark_draft_changed(); } },
         ))
         .child(toggle_switch);
 
@@ -249,7 +249,7 @@ fn render_island_header_card(s: &Gallery, cat: IslandCatalogCategory, theme: &Ma
         .hide_label()
         .on_toggle_tx(move |g: &mut Gallery, tx: &mut Tx| {
             toggle_builtin_page(&mut g.island_studio.settings, page_id);
-            g.island_studio.emit_update();
+            g.island_studio.mark_draft_changed();
             tx.wake_after(Duration::ZERO);
         })
         .build(theme);
@@ -263,7 +263,7 @@ fn render_island_header_card(s: &Gallery, cat: IslandCatalogCategory, theme: &Ma
             loc(locale, "轮播前移", "輪播前移", "Move earlier"),
             pos > 0,
             theme,
-            move |g| { if move_builtin_page(&mut g.island_studio.settings, page_id, -1) { g.island_studio.emit_update(); } },
+            move |g| { if move_builtin_page(&mut g.island_studio.settings, page_id, -1) { g.island_studio.mark_draft_changed(); } },
         ))
         .child(order_icon_btn(
             format!("island-config-order-down-{slug}"),
@@ -271,7 +271,7 @@ fn render_island_header_card(s: &Gallery, cat: IslandCatalogCategory, theme: &Ma
             loc(locale, "轮播后移", "輪播後移", "Move later"),
             pos + 1 < total,
             theme,
-            move |g| { if move_builtin_page(&mut g.island_studio.settings, page_id, 1) { g.island_studio.emit_update(); } },
+            move |g| { if move_builtin_page(&mut g.island_studio.settings, page_id, 1) { g.island_studio.mark_draft_changed(); } },
         ));
 
     MacGroupedForm::new()
@@ -304,7 +304,7 @@ fn render_media_offset_row(s: &Gallery, theme: &MacTheme) -> MacFormRow {
                     None => 0,
                 };
                 g.island_studio.settings.media_lyric_offset_ms = next;
-                g.island_studio.emit_update();
+                g.island_studio.mark_draft_changed();
                 tx.wake_after(Duration::ZERO);
             })
             .build(theme)
@@ -334,7 +334,7 @@ fn render_media_lyrics_card(s: &Gallery, theme: &MacTheme) -> El {
             Some(loc(locale, "右侧展示多行滚动同步歌词", "右側展示多行捲動同步歌詞", "Multi-line synced lyrics beside playback controls")),
             cfg.show_media_lyrics,
             theme,
-            |g| { g.island_studio.settings.show_media_lyrics = !g.island_studio.settings.show_media_lyrics; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.show_media_lyrics = !g.island_studio.settings.show_media_lyrics; g.island_studio.mark_draft_changed(); },
         ))
         .row(mac_switch_row(
             "island-media-island-lyrics",
@@ -342,7 +342,7 @@ fn render_media_lyrics_card(s: &Gallery, theme: &MacTheme) -> El {
             Some(loc(locale, "播放时在紧凑胶囊滚动显示当前歌词", "播放時於精簡膠囊捲動顯示目前歌詞", "Scroll active lyric line inside compact pill")),
             cfg.resident_lyric_takeover,
             theme,
-            |g| { g.island_studio.settings.resident_lyric_takeover = !g.island_studio.settings.resident_lyric_takeover; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.resident_lyric_takeover = !g.island_studio.settings.resident_lyric_takeover; g.island_studio.mark_draft_changed(); },
         ))
         .row(mac_segmented_row(
             SegmentedRowSpec {
@@ -353,7 +353,7 @@ fn render_media_lyrics_card(s: &Gallery, theme: &MacTheme) -> El {
                 current: cfg.media_lyric_font_size,
             },
             theme,
-            |g, sz| { g.island_studio.settings.media_lyric_font_size = sz; g.island_studio.emit_update(); },
+            |g, sz| { g.island_studio.settings.media_lyric_font_size = sz; g.island_studio.mark_draft_changed(); },
         ))
         .row(render_media_offset_row(s, theme))
         .row(mac_switch_row(
@@ -362,7 +362,7 @@ fn render_media_lyrics_card(s: &Gallery, theme: &MacTheme) -> El {
             Some(loc(locale, "无本地 .lrc 时自动检索网易云 / QQ / LRCLIB", "無本機 .lrc 時自動檢索網易雲 / QQ / LRCLIB", "Fetch synced lyrics online when local .lrc is missing")),
             cfg.media_online_lyrics,
             theme,
-            |g| { g.island_studio.settings.media_online_lyrics = !g.island_studio.settings.media_online_lyrics; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.media_online_lyrics = !g.island_studio.settings.media_online_lyrics; g.island_studio.mark_draft_changed(); },
         ))
         .build(theme)
 }
@@ -392,7 +392,7 @@ fn render_media_config_sections(s: &Gallery, theme: &MacTheme) -> Vec<El> {
                     per_row: 3,
                 },
                 theme,
-                |g, mode| { g.island_studio.settings.media_source_mode = mode; g.island_studio.emit_update(); },
+                |g, mode| { g.island_studio.settings.media_source_mode = mode; g.island_studio.mark_draft_changed(); },
             ))
             .row(mac_switch_row(
                 "island-media-resident-wave",
@@ -400,7 +400,7 @@ fn render_media_config_sections(s: &Gallery, theme: &MacTheme) -> Vec<El> {
                 None,
                 cfg.show_resident_music_wave,
                 theme,
-                |g| { g.island_studio.settings.show_resident_music_wave = !g.island_studio.settings.show_resident_music_wave; g.island_studio.emit_update(); },
+                |g| { g.island_studio.settings.show_resident_music_wave = !g.island_studio.settings.show_resident_music_wave; g.island_studio.mark_draft_changed(); },
             ))
             .build(theme),
         render_media_lyrics_card(s, theme),
@@ -429,12 +429,12 @@ fn render_health_config_sections(s: &Gallery, theme: &MacTheme) -> Vec<El> {
             .row(mac_segmented_row(
                 SegmentedRowSpec { key: "island-health-goal", title: loc(locale, "每日饮水目标", "每日飲水目標", "Daily Water Goal"), subtitle: None, options: &goals, current: cfg.health_water_goal_ml },
                 theme,
-                |g, v| { g.island_studio.settings.health_water_goal_ml = v; g.island_studio.emit_update(); },
+                |g, v| { g.island_studio.settings.health_water_goal_ml = v; g.island_studio.mark_draft_changed(); },
             ))
             .row(mac_segmented_row(
                 SegmentedRowSpec { key: "island-health-cup", title: loc(locale, "单杯水量", "單杯水量", "Cup Increment"), subtitle: None, options: &cups, current: cfg.health_water_cup_ml },
                 theme,
-                |g, v| { g.island_studio.settings.health_water_cup_ml = v; g.island_studio.emit_update(); },
+                |g, v| { g.island_studio.settings.health_water_cup_ml = v; g.island_studio.mark_draft_changed(); },
             ))
             .build(theme),
         MacGroupedForm::new()
@@ -443,12 +443,12 @@ fn render_health_config_sections(s: &Gallery, theme: &MacTheme) -> Vec<El> {
             .row(mac_segmented_row(
                 SegmentedRowSpec { key: "island-health-sedentary", title: loc(locale, "久坐提醒间隔", "久坐提醒間隔", "Sedentary Interval"), subtitle: None, options: &sed_opts, current: cfg.health_sedentary_mins },
                 theme,
-                |g, v| { g.island_studio.settings.health_sedentary_mins = v; g.island_studio.emit_update(); },
+                |g, v| { g.island_studio.settings.health_sedentary_mins = v; g.island_studio.mark_draft_changed(); },
             ))
             .row(mac_segmented_row(
                 SegmentedRowSpec { key: "island-health-eyecare", title: loc(locale, "护眼提醒间隔", "護眼提醒間隔", "Eye-Care Interval"), subtitle: None, options: &eye_opts, current: cfg.health_eye_care_mins },
                 theme,
-                |g, v| { g.island_studio.settings.health_eye_care_mins = v; g.island_studio.emit_update(); },
+                |g, v| { g.island_studio.settings.health_eye_care_mins = v; g.island_studio.mark_draft_changed(); },
             ))
             .build(theme),
     ]
@@ -467,7 +467,7 @@ fn render_messages_config_sections(s: &Gallery, theme: &MacTheme) -> Vec<El> {
                 Some(loc(locale, "收起态旁独立展示未读角标，点击直达消息岛", "收合態旁獨立展示未讀角標，點擊直達訊息島", "Standalone badge pill beside compact capsule")),
                 cfg.show_im_side_wing,
                 theme,
-                |g| { g.island_studio.settings.show_im_side_wing = !g.island_studio.settings.show_im_side_wing; g.island_studio.emit_update(); },
+                |g| { g.island_studio.settings.show_im_side_wing = !g.island_studio.settings.show_im_side_wing; g.island_studio.mark_draft_changed(); },
             ))
             .row(mac_switch_row(
                 "island-im-show-preview",
@@ -475,17 +475,17 @@ fn render_messages_config_sections(s: &Gallery, theme: &MacTheme) -> Vec<El> {
                 Some(loc(locale, "开启后显示 QQ 等系统通知的发送人与正文（自动遮罩验证码）；微信仅靠任务栏闪动提醒，不读取聊天正文", "開啟後顯示 QQ 等系統通知的傳送人與正文（自動遮罩驗證碼）；微信僅靠工作列閃動提醒，不讀取聊天正文", "Show sender & masked body for system toasts (e.g. QQ); WeChat never reads chat content")),
                 cfg.im_show_preview,
                 theme,
-                |g| { g.island_studio.settings.im_show_preview = !g.island_studio.settings.im_show_preview; g.island_studio.emit_update(); },
+                |g| { g.island_studio.settings.im_show_preview = !g.island_studio.settings.im_show_preview; g.island_studio.mark_draft_changed(); },
             ))
             .build(theme),
         MacGroupedForm::new()
             .key("island-im-clients-card")
             .header(loc(locale, "分客户端监控开关", "分客戶端監控開關", "Monitored IM Clients"))
-            .row(mac_switch_row("island-im-wechat", loc(locale, "微信（支持多开）", "微信（支援多開）", "WeChat (Multi-Instance)"), None, cfg.im_enable_wechat, theme, |g| { g.island_studio.settings.im_enable_wechat = !g.island_studio.settings.im_enable_wechat; g.island_studio.emit_update(); }))
-            .row(mac_switch_row("island-im-qq", "QQ", None, cfg.im_enable_qq, theme, |g| { g.island_studio.settings.im_enable_qq = !g.island_studio.settings.im_enable_qq; g.island_studio.emit_update(); }))
-            .row(mac_switch_row("island-im-wecom", loc(locale, "企业微信", "企業微信", "WeCom"), None, cfg.im_enable_wecom, theme, |g| { g.island_studio.settings.im_enable_wecom = !g.island_studio.settings.im_enable_wecom; g.island_studio.emit_update(); }))
-            .row(mac_switch_row("island-im-feishu", loc(locale, "飞书", "飛書", "Feishu"), None, cfg.im_enable_feishu, theme, |g| { g.island_studio.settings.im_enable_feishu = !g.island_studio.settings.im_enable_feishu; g.island_studio.emit_update(); }))
-            .row(mac_switch_row("island-im-dingtalk", loc(locale, "钉钉", "釘釘", "DingTalk"), None, cfg.im_enable_dingtalk, theme, |g| { g.island_studio.settings.im_enable_dingtalk = !g.island_studio.settings.im_enable_dingtalk; g.island_studio.emit_update(); }))
+            .row(mac_switch_row("island-im-wechat", loc(locale, "微信（支持多开）", "微信（支援多開）", "WeChat (Multi-Instance)"), None, cfg.im_enable_wechat, theme, |g| { g.island_studio.settings.im_enable_wechat = !g.island_studio.settings.im_enable_wechat; g.island_studio.mark_draft_changed(); }))
+            .row(mac_switch_row("island-im-qq", "QQ", None, cfg.im_enable_qq, theme, |g| { g.island_studio.settings.im_enable_qq = !g.island_studio.settings.im_enable_qq; g.island_studio.mark_draft_changed(); }))
+            .row(mac_switch_row("island-im-wecom", loc(locale, "企业微信", "企業微信", "WeCom"), None, cfg.im_enable_wecom, theme, |g| { g.island_studio.settings.im_enable_wecom = !g.island_studio.settings.im_enable_wecom; g.island_studio.mark_draft_changed(); }))
+            .row(mac_switch_row("island-im-feishu", loc(locale, "飞书", "飛書", "Feishu"), None, cfg.im_enable_feishu, theme, |g| { g.island_studio.settings.im_enable_feishu = !g.island_studio.settings.im_enable_feishu; g.island_studio.mark_draft_changed(); }))
+            .row(mac_switch_row("island-im-dingtalk", loc(locale, "钉钉", "釘釘", "DingTalk"), None, cfg.im_enable_dingtalk, theme, |g| { g.island_studio.settings.im_enable_dingtalk = !g.island_studio.settings.im_enable_dingtalk; g.island_studio.mark_draft_changed(); }))
             .build(theme),
     ]
 }
@@ -528,11 +528,11 @@ fn render_devices_network_privacy(s: &Gallery, cat: IslandCatalogCategory, theme
                 MacGroupedForm::new()
                     .key("island-devices-config-card")
                     .header(loc(locale, "无线外设与低电量预警", "無線周邊與低電量預警", "Wireless & Low-Battery Alert"))
-                    .row(mac_switch_row("island-devices-resident-bt", loc(locale, "常驻栏显示蓝牙电量槽", "常駐列顯示藍牙電量槽", "Show Bluetooth Battery on Bar"), None, cfg.show_resident_bluetooth, theme, |g| { g.island_studio.settings.show_resident_bluetooth = !g.island_studio.settings.show_resident_bluetooth; g.island_studio.emit_update(); }))
+                    .row(mac_switch_row("island-devices-resident-bt", loc(locale, "常驻栏显示蓝牙电量槽", "常駐列顯示藍牙電量槽", "Show Bluetooth Battery on Bar"), None, cfg.show_resident_bluetooth, theme, |g| { g.island_studio.settings.show_resident_bluetooth = !g.island_studio.settings.show_resident_bluetooth; g.island_studio.mark_draft_changed(); }))
                     .row(mac_segmented_row(
                         SegmentedRowSpec { key: "island-devices-threshold", title: loc(locale, "低电量预警阈值", "低電量預警門檻", "Low-Battery Threshold"), subtitle: None, options: &thresholds, current: cfg.wireless_low_battery_threshold },
                         theme,
-                        |g, pct| { g.island_studio.settings.wireless_low_battery_threshold = pct; g.island_studio.emit_update(); },
+                        |g, pct| { g.island_studio.settings.wireless_low_battery_threshold = pct; g.island_studio.mark_draft_changed(); },
                     ))
                     .build(theme),
             ]
@@ -541,16 +541,16 @@ fn render_devices_network_privacy(s: &Gallery, cat: IslandCatalogCategory, theme
             MacGroupedForm::new()
                 .key("island-network-config-card")
                 .header(loc(locale, "网速与代理显示", "網速與代理顯示", "Throughput & Proxy Display"))
-                .row(mac_switch_row("island-network-speed-switch", loc(locale, "显示实时上下行网速", "顯示即時上下行網速", "Show Live Network Speed"), None, cfg.show_network_speed, theme, |g| { g.island_studio.settings.show_network_speed = !g.island_studio.settings.show_network_speed; g.island_studio.emit_update(); }))
-                .row(mac_switch_row("island-network-resident-perf", loc(locale, "常驻栏显示性能与网速槽", "常駐列顯示效能與網速槽", "Show Network Speed on Bar"), None, cfg.show_resident_performance, theme, |g| { g.island_studio.settings.show_resident_performance = !g.island_studio.settings.show_resident_performance; g.island_studio.emit_update(); }))
+                .row(mac_switch_row("island-network-speed-switch", loc(locale, "显示实时上下行网速", "顯示即時上下行網速", "Show Live Network Speed"), None, cfg.show_network_speed, theme, |g| { g.island_studio.settings.show_network_speed = !g.island_studio.settings.show_network_speed; g.island_studio.mark_draft_changed(); }))
+                .row(mac_switch_row("island-network-resident-perf", loc(locale, "常驻栏显示性能与网速槽", "常駐列顯示效能與網速槽", "Show Network Speed on Bar"), None, cfg.show_resident_performance, theme, |g| { g.island_studio.settings.show_resident_performance = !g.island_studio.settings.show_resident_performance; g.island_studio.mark_draft_changed(); }))
                 .build(theme),
         ],
         IslandCatalogCategory::Privacy => vec![
             MacGroupedForm::new()
                 .key("island-privacy-config-card")
                 .header(loc(locale, "隐私与屏幕保护", "隱私與螢幕保護", "Privacy & Display Protection"))
-                .row(mac_switch_row("island-privacy-exclude-capture", loc(locale, "防截屏 / 录屏隐藏灵动岛", "防截圖 / 錄影隱藏靈動島", "Hide from Screen Capture"), Some(loc(locale, "开启后录屏与共享屏幕将自动隐藏岛体", "開啟後錄影與分享螢幕將自動隱藏島體", "Excludes island surface from screenshots and screen shares")), cfg.exclude_from_capture, theme, |g| { g.island_studio.settings.exclude_from_capture = !g.island_studio.settings.exclude_from_capture; g.island_studio.emit_update(); }))
-                .row(mac_switch_row("island-privacy-oled-shift", loc(locale, "OLED 防烧屏像素微移", "OLED 防烙印像素微移", "OLED Anti-Burn-In Shift"), Some(loc(locale, "周期性微幅平移岛体保护 OLED 面板", "週期性微幅平移島體保護 OLED 面板", "Subtly shifts island pixels over time to protect OLED displays")), cfg.oled_pixel_shift, theme, |g| { g.island_studio.settings.oled_pixel_shift = !g.island_studio.settings.oled_pixel_shift; g.island_studio.emit_update(); }))
+                .row(mac_switch_row("island-privacy-exclude-capture", loc(locale, "防截屏 / 录屏隐藏灵动岛", "防截圖 / 錄影隱藏靈動島", "Hide from Screen Capture"), Some(loc(locale, "开启后录屏与共享屏幕将自动隐藏岛体", "開啟後錄影與分享螢幕將自動隱藏島體", "Excludes island surface from screenshots and screen shares")), cfg.exclude_from_capture, theme, |g| { g.island_studio.settings.exclude_from_capture = !g.island_studio.settings.exclude_from_capture; g.island_studio.mark_draft_changed(); }))
+                .row(mac_switch_row("island-privacy-oled-shift", loc(locale, "OLED 防烧屏像素微移", "OLED 防烙印像素微移", "OLED Anti-Burn-In Shift"), Some(loc(locale, "周期性微幅平移岛体保护 OLED 面板", "週期性微幅平移島體保護 OLED 面板", "Subtly shifts island pixels over time to protect OLED displays")), cfg.oled_pixel_shift, theme, |g| { g.island_studio.settings.oled_pixel_shift = !g.island_studio.settings.oled_pixel_shift; g.island_studio.mark_draft_changed(); }))
                 .build(theme),
         ],
         _ => Vec::new(),
@@ -576,7 +576,7 @@ fn render_simple_island_sections(s: &Gallery, cat: IslandCatalogCategory, theme:
             },
             cat_accent,
             theme,
-            |g| { g.island_studio.settings.show_resident_focus = !g.island_studio.settings.show_resident_focus; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.show_resident_focus = !g.island_studio.settings.show_resident_focus; g.island_studio.mark_draft_changed(); },
         ),
         IslandCatalogCategory::Shelf => render_resident_with_info(
             ResidentInfoSpec {
@@ -592,7 +592,7 @@ fn render_simple_island_sections(s: &Gallery, cat: IslandCatalogCategory, theme:
             },
             cat_accent,
             theme,
-            |g| { g.island_studio.settings.show_resident_live_activity = !g.island_studio.settings.show_resident_live_activity; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.show_resident_live_activity = !g.island_studio.settings.show_resident_live_activity; g.island_studio.mark_draft_changed(); },
         ),
         IslandCatalogCategory::Clipboard => vec![config_info_card(
             "island-clip-info",
@@ -616,7 +616,7 @@ fn render_simple_island_sections(s: &Gallery, cat: IslandCatalogCategory, theme:
             },
             cat_accent,
             theme,
-            |g| { g.island_studio.settings.show_resident_live_activity = !g.island_studio.settings.show_resident_live_activity; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.show_resident_live_activity = !g.island_studio.settings.show_resident_live_activity; g.island_studio.mark_draft_changed(); },
         ),
         IslandCatalogCategory::Performance => render_resident_with_info(
             ResidentInfoSpec {
@@ -632,7 +632,7 @@ fn render_simple_island_sections(s: &Gallery, cat: IslandCatalogCategory, theme:
             },
             cat_accent,
             theme,
-            |g| { g.island_studio.settings.show_resident_performance = !g.island_studio.settings.show_resident_performance; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.show_resident_performance = !g.island_studio.settings.show_resident_performance; g.island_studio.mark_draft_changed(); },
         ),
         _ => render_devices_network_privacy(s, cat, theme),
     }

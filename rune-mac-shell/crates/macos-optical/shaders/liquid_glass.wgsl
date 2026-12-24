@@ -604,7 +604,7 @@ fn sample_backdrop_srgba(p_px: vec2<f32>, use_blur: bool) -> vec4<f32> {
 
 // WGC and its blur pyramid contain display-encoded BGRA, including at the curved lip.
 fn desktop_frost(p: vec2<f32>, boost_chroma: bool) -> vec4<f32> {
-    let uv = (p - u.pyramid_place.xy) / u.pyramid_place.zw;
+    let uv = (p - u.pyramid_place.xy) / max(u.pyramid_place.zw, vec2<f32>(1.0));
     let sample = textureSampleLevel(blurred, smp, uv, 0.0);
     var rgb = sample.rgb;
     if (boost_chroma) {
@@ -612,6 +612,14 @@ fn desktop_frost(p: vec2<f32>, boost_chroma: bool) -> vec4<f32> {
         rgb = clamp(mix(vec3<f32>(luma), rgb, 1.18), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     return vec4<f32>(rgb, sample.a * u.phys_surf.y);
+}
+
+// Promotes desktop-lens alpha to opaque `1.0` for tinted glass bodies only when the sampled
+// backdrop carries valid alpha; when the lens texture is all-zero/invalid (`sample.a < 0.02`),
+// transitions cleanly to a safe base instead of locking `rgb = 0` into an opaque black slab.
+fn stabilize_tinted_desktop_base(sample: vec4<f32>, safe_rgb: vec3<f32>) -> vec4<f32> {
+    let valid = smoothstep(0.02, 0.25, sample.a);
+    return vec4<f32>(mix(safe_rgb, sample.rgb, valid), valid);
 }
 
 // Compact 4-tap rotated anti-aliasing kernel on the sharp captured desktop so curved
@@ -770,8 +778,10 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let desktop = (flags & 4096u) != 0u && has_blur;
         let mist_lens = desktop && (flags & 8192u) != 0u;
         let directional = (flags & 1024u) != 0u;
+        let low_cost_igpu = (flags & 16384u) != 0u;
         let dark_tint = select(vec3<f32>(0.96, 0.98, 1.0), vec3<f32>(0.0), directional);
         let tint_col = select(vec3<f32>(1.0), dark_tint, dark_mode);
+        let safe_tinted_rgb = mix(tint_col, u.base_fill0_rgba.rgb, clamp(u.base_fill0_rgba.a, 0.0, 1.0));
         // The flat body needs no ray tracing. Use the same coating and tint stack as the lip.
         let has_tinted_body = u.base_fill0_rgba.a > 0.01;
         if (desktop && u_bezel >= 1.0) {
@@ -785,7 +795,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             }
             var frost = desktop_frost(p, directional);
             if (has_tinted_body) {
-                frost = vec4<f32>(frost.rgb, 1.0);
+                frost = stabilize_tinted_desktop_base(frost, safe_tinted_rgb);
             }
             var body = apply_blend_srgba(frost, tint_col, u.phys_surf.z * pres_body, 0u);
             body = apply_blend_srgba(body, u.base_fill0_rgba.rgb, u.base_fill0_rgba.a * pres_body, u.blend_modes.x);
@@ -829,10 +839,23 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             if (wall > 0.0) {
                 let disp_r = (shift_r - shift_g) * 1.45;
                 let disp_b = (shift_b - shift_g) * 1.45;
-                let rr = filtered_bezel_rgb(ray_base + disp_r, s).r;
-                let rg = filtered_bezel_rgb(ray_base, s).g;
-                let rb = filtered_bezel_rgb(ray_base + disp_b, s).b;
-                var sharp_col = vec3<f32>(rr, rg, rb);
+                var sharp_col: vec3<f32>;
+                if (low_cost_igpu) {
+                    let vp = max(u.viewport_flags.xy, vec2<f32>(1.0));
+                    let uv_r = clamp((ray_base + disp_r) / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+                    let uv_g = clamp(ray_base / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+                    let uv_b = clamp((ray_base + disp_b) / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+                    sharp_col = vec3<f32>(
+                        textureSampleLevel(backdrop, smp, uv_r, 0.0).r,
+                        textureSampleLevel(backdrop, smp, uv_g, 0.0).g,
+                        textureSampleLevel(backdrop, smp, uv_b, 0.0).b,
+                    );
+                } else {
+                    let rr = filtered_bezel_rgb(ray_base + disp_r, s).r;
+                    let rg = filtered_bezel_rgb(ray_base, s).g;
+                    let rb = filtered_bezel_rgb(ray_base + disp_b, s).b;
+                    sharp_col = vec3<f32>(rr, rg, rb);
+                }
                 let sharp_luma = dot(sharp_col, vec3<f32>(0.2126, 0.7152, 0.0722));
                 sharp_col = clamp(mix(vec3<f32>(sharp_luma), sharp_col, 1.22), vec3<f32>(0.0), vec3<f32>(1.0));
                 combined_rgb = mix(frost_ray.rgb, sharp_col, 0.62 * wall);
@@ -846,7 +869,14 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             let ray = p + shift_g - n_out * (eff_thick * wall * pres);
             glass = desktop_frost(ray, true);
             if (wall > 0.0) {
-                let detail = filtered_lip(ray, s);
+                var detail: vec3<f32>;
+                if (low_cost_igpu) {
+                    let vp = max(u.viewport_flags.xy, vec2<f32>(1.0));
+                    let uv = clamp(ray / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+                    detail = textureSampleLevel(backdrop, smp, uv, 0.0).rgb;
+                } else {
+                    detail = filtered_lip(ray, s);
+                }
                 glass = vec4<f32>(mix(glass.rgb, detail, 0.22 * wall), glass.a);
             }
         } else if (desktop) {
@@ -884,7 +914,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             glass = mix(glass, blur_col, frost_mix * pres);
         }
         if (desktop && has_tinted_body) {
-            glass = vec4<f32>(glass.rgb, 1.0);
+            glass = stabilize_tinted_desktop_base(glass, safe_tinted_rgb);
         }
         let refracted_rgb = select(glass.rgb, mist_refr_raw, mist_lens && directional);
 

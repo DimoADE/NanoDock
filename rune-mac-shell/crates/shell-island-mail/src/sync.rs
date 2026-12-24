@@ -224,19 +224,28 @@ fn sync_single_account(
         fetch_uncached_messages(&mut client, inbox.exists, DEFAULT_FETCH_LIMIT, &cached_uids)?;
     client.logout();
 
+    if raw_messages.is_empty() {
+        return Ok(());
+    }
     let label = display_account_label(account);
-    for raw in raw_messages {
-        let Ok(mut st) = state.lock() else {
-            break;
-        };
-        let _ = insert_parsed_message(
-            &mut st,
-            &account.account_id,
-            &label,
-            raw.uid,
-            !raw.seen,
-            &raw.raw_rfc822,
-        );
+    // Parse RFC822 MIME / HTML / OTP / ICS payloads outside `state.lock()` so UI reads never
+    // stall on heavy MIME decoding, then batch-insert and sort once.
+    let pre_parsed: Vec<_> = raw_messages
+        .into_iter()
+        .map(|raw| (raw.uid, !raw.seen, parse_rfc822_message(&raw.raw_rfc822)))
+        .collect();
+    if let Ok(mut st) = state.lock() {
+        let mut inserted_any = false;
+        for (uid, unread, parsed) in pre_parsed {
+            if insert_pre_parsed_message(&mut st, &account.account_id, &label, uid, unread, parsed, false)
+                .is_some()
+            {
+                inserted_any = true;
+            }
+        }
+        if inserted_any {
+            sort_and_trim_cache(&mut st);
+        }
     }
 
     Ok(())
@@ -254,8 +263,23 @@ pub(crate) fn insert_parsed_message(
     if st.messages.iter().any(|m| m.summary.mail_id == mail_id) {
         return None;
     }
-
     let parsed = parse_rfc822_message(raw_rfc822);
+    insert_pre_parsed_message(st, account_id, account_label, uid, unread, parsed, true)
+}
+
+fn insert_pre_parsed_message(
+    st: &mut MailServiceState,
+    account_id: &str,
+    account_label: &str,
+    uid: u32,
+    unread: bool,
+    parsed: crate::parser::ParsedMail,
+    sort_now: bool,
+) -> Option<MailSummary> {
+    let mail_id = format!("{account_id}:{uid}");
+    if st.messages.iter().any(|m| m.summary.mail_id == mail_id) {
+        return None;
+    }
     let effective_otp = if st.otp_enabled {
         parsed.otp_code.clone()
     } else {
@@ -331,7 +355,9 @@ pub(crate) fn insert_parsed_message(
         detail,
         invites: parsed.invites,
     });
-    sort_and_trim_cache(st);
+    if sort_now {
+        sort_and_trim_cache(st);
+    }
     Some(summary)
 }
 

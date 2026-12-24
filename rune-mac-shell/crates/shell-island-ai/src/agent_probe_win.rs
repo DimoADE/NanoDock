@@ -624,51 +624,104 @@ pub(crate) fn probe_agents_from_snapshot(
 /// Strictly read-only probe of running local AI CLI/IDE processes (`agy.exe`, `claude.exe`,
 /// `codex.exe`, `cursor.exe`, `windsurf.exe`, and sessions hosted in `node.exe`/`pwsh.exe`/
 /// `powershell.exe`/`wt.exe`) paired with local activity mtimes and best host window HWNDs.
+///
+/// Prunes filesystem `mtime` scans strictly to products whose direct process or host runtime
+/// (and IDE window for Cursor/Windsurf) is actually running right now, eliminating thousands of
+/// redundant `fs::metadata` syscalls every 2 seconds when idle.
 pub fn probe_local_agent_activity(
     windows: &[ObservedWindow],
     now_unix_secs: i64,
 ) -> Vec<AgentHintSignal> {
     let procs = snapshot_running_processes();
-    let home = user_home_dir();
-    let appdata = appdata_dir();
+    let has_host_runtime = procs.has_any(HOST_RUNTIME_EXES);
+    let agy_candidate = procs.has_any(&["agy.exe", "antigravity.exe"]) || has_host_runtime;
+    let claude_candidate = procs.has_any(&["claude.exe"]) || has_host_runtime;
+    let codex_candidate = procs.has_any(&["codex.exe"]) || has_host_runtime;
+    let cursor_candidate = procs.has_any(&["cursor.exe"])
+        || (has_host_runtime && select_direct_host_window(windows, AiAgentKind::Cursor, &procs).is_some());
+    let windsurf_candidate = procs.has_any(&["windsurf.exe"])
+        || (has_host_runtime
+            && select_direct_host_window(windows, AiAgentKind::Windsurf, &procs).is_some());
 
-    let antigravity = home.as_ref().and_then(|h| {
-        let root = h.join(".gemini").join("antigravity-cli");
-        latest_activity_mtime_secs(&[
-            (root.join("conversations"), 1),
-            (root.join("conversation_summaries.db"), 0),
-            (root.join("conversation_summaries.db-wal"), 0),
-            (root.join("brain"), 2),
-        ])
-    });
-    let claude = home.as_ref().and_then(|h| {
-        let root = h.join(".claude");
-        latest_activity_mtime_secs(&[(root.join("projects"), 2), (root.join("sessions"), 1)])
-    });
-    let codex = home.as_ref().and_then(|h| {
-        let root = h.join(".codex");
-        latest_activity_mtime_secs(&[
-            (root.join("sessions"), 4),
-            (root.join("state_5.sqlite"), 0),
-            (root.join("state_5.sqlite-wal"), 0),
-            (root.join("thread_history_1.sqlite"), 0),
-            (root.join("thread_history_1.sqlite-wal"), 0),
-        ])
-    });
-    let cursor = appdata.as_ref().and_then(|a| {
-        let root = a.join("Cursor").join("User");
-        latest_activity_mtime_secs(&[
-            (root.join("workspaceStorage"), 2),
-            (root.join("globalStorage").join("state.vscdb-wal"), 0),
-        ])
-    });
-    let windsurf = appdata.as_ref().and_then(|a| {
-        let root = a.join("Windsurf").join("User");
-        latest_activity_mtime_secs(&[
-            (root.join("workspaceStorage"), 2),
-            (root.join("globalStorage").join("state.vscdb-wal"), 0),
-        ])
-    });
+    let home = (agy_candidate || claude_candidate || codex_candidate)
+        .then(user_home_dir)
+        .flatten();
+    let appdata = (cursor_candidate || windsurf_candidate)
+        .then(appdata_dir)
+        .flatten();
+
+    let antigravity = agy_candidate
+        .then(|| {
+            home.as_ref().and_then(|h| {
+                let root = h.join(".gemini").join("antigravity-cli");
+                if !root.exists() {
+                    return None;
+                }
+                latest_activity_mtime_secs(&[
+                    (root.join("conversations"), 1),
+                    (root.join("conversation_summaries.db"), 0),
+                    (root.join("conversation_summaries.db-wal"), 0),
+                    (root.join("brain"), 2),
+                ])
+            })
+        })
+        .flatten();
+    let claude = claude_candidate
+        .then(|| {
+            home.as_ref().and_then(|h| {
+                let root = h.join(".claude");
+                if !root.exists() {
+                    return None;
+                }
+                latest_activity_mtime_secs(&[(root.join("projects"), 2), (root.join("sessions"), 1)])
+            })
+        })
+        .flatten();
+    let codex = codex_candidate
+        .then(|| {
+            home.as_ref().and_then(|h| {
+                let root = h.join(".codex");
+                if !root.exists() {
+                    return None;
+                }
+                latest_activity_mtime_secs(&[
+                    (root.join("sessions"), 4),
+                    (root.join("state_5.sqlite"), 0),
+                    (root.join("state_5.sqlite-wal"), 0),
+                    (root.join("thread_history_1.sqlite"), 0),
+                    (root.join("thread_history_1.sqlite-wal"), 0),
+                ])
+            })
+        })
+        .flatten();
+    let cursor = cursor_candidate
+        .then(|| {
+            appdata.as_ref().and_then(|a| {
+                let root = a.join("Cursor").join("User");
+                if !root.exists() {
+                    return None;
+                }
+                latest_activity_mtime_secs(&[
+                    (root.join("workspaceStorage"), 2),
+                    (root.join("globalStorage").join("state.vscdb-wal"), 0),
+                ])
+            })
+        })
+        .flatten();
+    let windsurf = windsurf_candidate
+        .then(|| {
+            appdata.as_ref().and_then(|a| {
+                let root = a.join("Windsurf").join("User");
+                if !root.exists() {
+                    return None;
+                }
+                latest_activity_mtime_secs(&[
+                    (root.join("workspaceStorage"), 2),
+                    (root.join("globalStorage").join("state.vscdb-wal"), 0),
+                ])
+            })
+        })
+        .flatten();
 
     probe_agents_from_snapshot(
         &procs,

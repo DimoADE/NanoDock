@@ -29,6 +29,7 @@ use super::config::{
     island_backdrop_style, prefs_to_ui_config, prefs_to_v2_config, should_enable_island_backdrop,
 };
 use super::controller::NanoIslandController;
+use super::cursor_hit::point_inside_capsule_or_aux_px;
 use super::detached_pool::clamp_detached_slots_for_topology;
 
 /// Deferred main-window visibility command returned from locked [`NanoIslandController`]
@@ -204,6 +205,9 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             return;
         }
+        if snap.phase == IslandPhase::Compact && !snap.animating_bounds {
+            self.cached_compact_rect_dip = Some(snap.capsule_rect_dip);
+        }
         let expanded_target = if snap.phase == IslandPhase::Expanded && snap.animating_bounds {
             // While expanding, immediately cover the target expanded footprint in client coordinates
             // so WM_NCHITTEST never drops to HTTRANSPARENT mid-spring and causes hover jitter.
@@ -216,6 +220,7 @@ impl NanoIslandController {
         self.last_im_wing_rect_dip = snap.im_wing_rect_dip;
         self.last_alert_rect_dip = snap.alert_rect_dip;
         self.sync_hit_regions(&hit_rects);
+        self.sync_cursor_hit_cache_frame(snap);
 
         let enable_bd = should_enable_island_backdrop(snap.style_mode, snap.reduce_transparency);
         let style = island_backdrop_style(self.blur_percent, snap.style_mode);
@@ -259,8 +264,11 @@ impl NanoIslandController {
 
     /// Forwards exact client-local DIP interactive hit rects in physical pixels to
     /// [`IslandSurfaceController::update_hit_regions`] so transparent canvas outside the pill
-    /// passes clicks straight through (`HTTRANSPARENT`).
+    /// passes clicks straight through (`HTTRANSPARENT`). Skips lock/mask churn when unchanged.
     pub(crate) fn sync_hit_regions(&mut self, rects_dip: &[[f32; 4]]) {
+        if self.last_hit_rects_dip.as_slice() == rects_dip {
+            return;
+        }
         self.last_hit_rects_dip = rects_dip.to_vec();
         let Some(surf) = self.surface.as_ref() else {
             return;
@@ -287,6 +295,11 @@ impl NanoIslandController {
         let Some(rect_px) = self.last_window_rect_px else {
             return [0.0, 0.0, 260.0, 44.0];
         };
+        if phase == IslandPhase::Compact
+            && let Some(cached) = self.cached_compact_rect_dip
+        {
+            return cached;
+        }
         let canvas_w = (rect_px.width() as f32 / dpi).max(1.0);
         let canvas_h = (rect_px.height() as f32 / dpi).max(1.0);
         let mut probe = NanoIslandState::new(prefs_to_ui_config(&self.prefs));
@@ -294,9 +307,13 @@ impl NanoIslandController {
         probe.config.scale_percent = self.effective_scale_percent();
         probe.menubar_safe_width_dip = self.last_safe_width_dip;
         probe.actually_flush = self.last_actually_flush;
-        probe.hub = self.module_hub.snapshot_cached();
-        probe.media = self.last_media.clone();
-        probe.sync_compact_width_target(true);
+        // `Expanded` and `HiddenEdge` geometry depends strictly on preferences/dock_mode, never
+        // on live `IslandHubSnapshot` or `media`; avoid deep-cloning the hub snapshot for them.
+        if phase == IslandPhase::Compact {
+            probe.hub = self.module_hub.snapshot_cached();
+            probe.media = self.last_media.clone();
+            probe.sync_compact_width_target(true);
+        }
         probe.phase = phase;
         match phase {
             IslandPhase::HiddenEdge => {
@@ -362,7 +379,7 @@ impl NanoIslandController {
         self.client_dip_rect_to_screen_px(self.last_alert_rect_dip?)
     }
 
-    fn client_dip_rect_to_screen_px(&self, rect: [f32; 4]) -> Option<RectPx> {
+    pub(super) fn client_dip_rect_to_screen_px(&self, rect: [f32; 4]) -> Option<RectPx> {
         let win = self.last_window_rect_px?;
         if rect[2] <= 0.5 || rect[3] <= 0.5 {
             return None;
@@ -388,36 +405,18 @@ impl NanoIslandController {
         tol_px: i32,
         include_alert: bool,
     ) -> bool {
-        let pad_rect = |r: RectPx, p: i32| {
-            RectPx::new(
-                r.left.saturating_sub(p),
-                r.top.saturating_sub(p),
-                r.right.saturating_add(p),
-                r.bottom.saturating_add(p),
-            )
-        };
-        if pad_rect(cap_rect, tol_px).contains(cx, cy) {
-            return true;
-        }
-        let aux_contains = |aux: RectPx| -> bool {
-            if pad_rect(aux, tol_px).contains(cx, cy) {
-                return true;
-            }
-            let bridge = if aux.left >= cap_rect.right {
-                RectPx::new(cap_rect.right, aux.top.saturating_sub(tol_px), aux.left, aux.bottom.saturating_add(tol_px))
-            } else if aux.right <= cap_rect.left {
-                RectPx::new(aux.right, aux.top.saturating_sub(tol_px), cap_rect.left, aux.bottom.saturating_add(tol_px))
-            } else if aux.top >= cap_rect.bottom {
-                RectPx::new(aux.left.saturating_sub(tol_px), cap_rect.bottom, aux.right.saturating_add(tol_px), aux.top)
-            } else if aux.bottom <= cap_rect.top {
-                RectPx::new(aux.left.saturating_sub(tol_px), aux.bottom, aux.right.saturating_add(tol_px), cap_rect.top)
+        point_inside_capsule_or_aux_px(
+            cap_rect,
+            self.im_wing_screen_rect_px(),
+            if include_alert {
+                self.alert_screen_rect_px()
             } else {
-                return false;
-            };
-            bridge.contains(cx, cy)
-        };
-        self.im_wing_screen_rect_px().is_some_and(aux_contains)
-            || (include_alert && self.alert_screen_rect_px().is_some_and(aux_contains))
+                None
+            },
+            cx,
+            cy,
+            tol_px,
+        )
     }
 
     /// Computes the generous screen-space physical pixel wake hot-zone along the docked edge
@@ -551,8 +550,12 @@ impl NanoIslandController {
         // `SetWindowPos`, so synchronous `WM_NCHITTEST` fired during resize never returns
         // `HTTRANSPARENT` and triggers a spurious hover-collapse oscillation.
         self.last_window_rect_px = Some(rect_px);
+        self.cached_compact_rect_dip = None;
         if show {
             let target_hit = self.target_capsule_rect_dip_for_phase(self.phase);
+            if self.phase == IslandPhase::Compact {
+                self.cached_compact_rect_dip = Some(target_hit);
+            }
             self.sync_hit_regions(&[target_hit]);
         }
         if let Some(h) = &self.island_handle {
@@ -566,6 +569,7 @@ impl NanoIslandController {
         }
         self.apply_main_bounds_px(rect_px, show);
         self.sync_top_edge_exclusion(runtime);
+        self.refresh_cursor_hit_cache(runtime);
     }
 
     pub(super) fn resolve_target_monitor(&self, runtime: &ShellRuntime) -> Option<DisplayDescriptor> {
@@ -833,6 +837,10 @@ impl NanoIslandController {
         self.window_handle = None;
         self.last_im_wing_rect_dip = None;
         self.last_alert_rect_dip = None;
+        self.cached_compact_rect_dip = None;
+        self.cached_wake_zone_px = None;
+        self.last_hit_rects_dip.clear();
+        self.sync_cursor_hit_cache_active();
         if !self.pending_show {
             self.last_window_rect_px = None;
             *self
@@ -937,7 +945,8 @@ impl NanoIslandController {
         self.pending_show = false;
         self.last_im_wing_rect_dip = None;
         self.last_alert_rect_dip = None;
-        self.last_polled_cursor_inside = None;
+        self.set_polled_cursor_inside(None);
+        self.sync_cursor_hit_cache_active();
         *self
             .top_edge_exclusion
             .write()

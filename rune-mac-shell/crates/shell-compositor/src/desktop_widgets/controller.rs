@@ -597,20 +597,24 @@ impl DesktopWidgetsSurfaceController {
         )?;
 
         let initial_blur_percent = 24;
-        let backdrop = match HostBackdropController::attach_with_style(
-            hwnd,
-            BackdropStyle::dock_liquid_glass(initial_blur_percent),
-        ) {
-            Ok(mut bd) => {
-                let _ = bd.atomic_clear_and_hide();
-                Some(bd)
+        let backdrop = if crate::backdrop::is_host_backdrop_supported() {
+            match HostBackdropController::attach_with_style(
+                hwnd,
+                BackdropStyle::dock_liquid_glass(initial_blur_percent),
+            ) {
+                Ok(mut bd) => {
+                    let _ = bd.atomic_clear_and_hide();
+                    Some(bd)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[shell-compositor] warning: DesktopWidgets HostBackdropController attach failed: {err}"
+                    );
+                    None
+                }
             }
-            Err(err) => {
-                eprintln!(
-                    "[shell-compositor] warning: DesktopWidgets HostBackdropController attach failed: {err}"
-                );
-                None
-            }
+        } else {
+            None
         };
 
         let _ = hide_desktop_widgets_window(hwnd, None, None);

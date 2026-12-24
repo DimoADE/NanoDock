@@ -349,6 +349,7 @@ fn card_top_right_controls(
 }
 
 fn render_arc_fan_card(
+    s: &PopoverState,
     idx: usize,
     total_cards: usize,
     card: &WindowFanCard,
@@ -389,10 +390,11 @@ fn render_arc_fan_card(
     };
 
     let theme_shadow = if ctx.dark { 1.0 } else { 0.72 };
-    let amb_y = 5.0 + 4.0 * lift;
-    let amb_blur = 8.0 + 4.0 * lift;
-    let amb_alpha = (0.28 + 0.14 * lift) * theme_shadow;
-    let con_alpha = (0.14 + 0.06 * lift) * theme_shadow;
+    let shadow_lift = if is_hovered { lift.max(0.85) } else { lift };
+    let amb_y = 5.0 + 4.0 * shadow_lift;
+    let amb_blur = 8.0 + 4.0 * shadow_lift;
+    let amb_alpha = (0.28 + 0.14 * shadow_lift) * theme_shadow;
+    let con_alpha = (0.14 + 0.06 * shadow_lift) * theme_shadow;
 
     let hwnd = card.hwnd;
     let is_minimized = card.is_minimized;
@@ -402,16 +404,30 @@ fn render_arc_fan_card(
         idx as i16
     };
 
-    col()
+    let mut card_el = col()
         .key(format!("window-fan-card-{idx}"))
-        .role("button")
-        .label(title_label.to_string())
         .absolute(left, top)
         .size(pose.width, pose.height)
-        .origin(0.5, 1.0)
-        .rotate(pose.angle_deg.to_radians())
-        .scale(pose.scale)
-        .opacity(alpha)
+        .origin(0.5, 1.0);
+    if let Some(live) = s.window_fan_live.get(idx) {
+        live.rect.snap([left, top, pose.width, pose.height]);
+        live.rotation.snap(pose.angle_deg.to_radians());
+        live.scale.snap(pose.scale);
+        live.opacity.snap(alpha);
+        card_el = card_el
+            .live_rect(&live.rect)
+            .live_rotation(&live.rotation)
+            .live_scale(&live.scale)
+            .live_opacity(&live.opacity);
+    } else {
+        card_el = card_el
+            .rotate(pose.angle_deg.to_radians())
+            .scale(pose.scale)
+            .opacity(alpha);
+    }
+    card_el
+        .role("button")
+        .label(title_label.to_string())
         .paint_order(z_order)
         .radius(WINDOW_FAN_ARC_CORNER_RADIUS_DIP)
         .continuous_corners()
@@ -479,6 +495,7 @@ pub(super) fn window_fan_body(
 
     for (idx, card) in visible.iter().enumerate() {
         stage = stage.child(render_arc_fan_card(
+            s,
             idx,
             visible.len(),
             card,

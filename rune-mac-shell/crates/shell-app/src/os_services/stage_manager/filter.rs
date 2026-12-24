@@ -305,6 +305,99 @@ pub(super) enum SingleProbe {
     Skip,
 }
 
+/// Fast non-blocking eligibility check used by [`super::service::StageManagerHandle::is_enabled_and_should_handle_minimize`]
+/// when `T4` has not yet published a freshly opened window into `managed_hwnds`.
+///
+/// Reuses the exact 7-layer [`classify_window_eligibility`] filter while treating `is_iconic = false`
+/// so an in-progress minimize cannot be misclassified as `minimized_in_dock`.
+pub(super) fn is_hwnd_eligible_for_stage_minimize(
+    hwnd: HWND,
+    own_hwnds: &HashSet<isize>,
+    managed_hwnds: &HashSet<isize>,
+) -> bool {
+    let raw = hwnd.0 as isize;
+    if raw == 0
+        || own_hwnds.contains(&raw)
+        || shell_win32::folder_handler::is_explorer_handoff_in_flight(raw)
+        || !unsafe { IsWindow(Some(hwnd)).as_bool() }
+        || !unsafe { IsWindowVisible(hwnd).as_bool() }
+    {
+        return false;
+    }
+    let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    let mut cloaked_val: u32 = 0;
+    let dwm_cloaked = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked_val as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked_val != 0;
+    let (l, t, r, b) = if is_iconic {
+        query_reliable_desktop_rect_px(hwnd, None)
+    } else {
+        let rc = query_extended_or_window_rect(hwnd);
+        (rc.left, rc.top, rc.right, rc.bottom)
+    };
+    let owner_opt = unsafe { GetWindow(hwnd, GW_OWNER) }
+        .ok()
+        .map(|o| o.0 as isize)
+        .filter(|&o| o != 0);
+    let cls = window_class_name(hwnd);
+    let exe_path = query_hwnd_exe_path(hwnd);
+    let proc_lower = exe_path
+        .as_deref()
+        .and_then(|p| Path::new(p).file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let is_root_window = unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd;
+    let has_tasklist_deleted_prop =
+        unsafe { !GetPropW(hwnd, w!("ITaskList_Deleted")).is_invalid() };
+    let is_fullscreen_transparent_mask = (ex_style & WS_EX_TRANSPARENT.0) != 0
+        && (ex_style & WS_EX_LAYERED.0) != 0
+        && (ex_style & WS_EX_APPWINDOW.0) == 0;
+    let mut owner_pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+    }
+    let is_own_process = owner_pid == std::process::id();
+    let is_own_shell_hwnd = own_hwnds.contains(&raw)
+        || (is_own_process && !shell_win32::is_own_app_window(raw));
+    let is_fullscreen_covering_monitor = !is_iconic && is_rect_covering_monitor(hwnd, (l, t, r, b));
+    let filter_in = WindowFilterInput {
+        hwnd: raw,
+        is_valid_window: true,
+        is_visible: true,
+        is_iconic: false,
+        is_dwm_cloaked: dwm_cloaked,
+        is_stage_cloaked: false,
+        style,
+        ex_style,
+        width_px: (r - l).max(0),
+        height_px: (b - t).max(0),
+        is_own_shell_hwnd,
+        class_name: cls,
+        process_name_lower: proc_lower,
+        title: read_window_title_fast(hwnd),
+        is_root_window,
+        has_tasklist_deleted_prop,
+        is_fullscreen_transparent_mask,
+        is_fullscreen_covering_monitor,
+        owner_hwnd: owner_opt,
+    };
+    match classify_window_eligibility(&filter_in) {
+        WindowEligibility::ManagedTopLevel => true,
+        WindowEligibility::OwnedPopup { owner_hwnd } => managed_hwnds.contains(&owner_hwnd),
+        WindowEligibility::Excluded(_) => false,
+    }
+}
+
 pub(super) fn probe_single_window(
     hwnd: HWND,
     own_hwnds: &HashSet<isize>,

@@ -27,15 +27,14 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 use windows_core::IInspectable;
 
-use super::super::d3d11::shared_bgra_d3d11_device;
+use super::super::d3d11::{current_target_adapter_luid, shared_bgra_d3d11_device};
 use super::super::frame::{
     AcquiredWgcFrame, compute_visible_crop, query_window_raw_and_extended_rects,
 };
 use super::Target;
 use super::crop::{
     CopyPlan, WindowComposer, blit_window_layer, copy_and_clamp_edges, effective_lens,
-    ensure_bgra_texture,
-    query_window_copy_plan,
+    ensure_bgra_texture, query_window_copy_plan,
 };
 use super::source::Source;
 use super::stream::{
@@ -353,6 +352,7 @@ type CompositeSignature = (Option<isize>, u64, Vec<LayerSignature>);
 struct PersistentCompositor {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    device_luid: Option<u64>,
     bridge: D3d11FrameBridge,
     wrapped: IDirect3DDevice,
     interop: IGraphicsCaptureItemInterop,
@@ -530,13 +530,17 @@ impl PersistentCompositor {
 
         for &hwnd in &self.active_windows {
             if let Some(layer) = self.pool.get(&hwnd) {
-                let has_frame = layer.composer.cached_texture().is_some();
+                let has_frame =
+                    layer.composer.confirmed_visible() && layer.composer.cached_texture().is_some();
                 let age = now.saturating_duration_since(layer.opened_at);
                 layer_states.push((has_frame, age));
-                let plan = layer.composer.cached_size().and_then(|[cw, ch]| {
-                    query_window_copy_plan(layer.hwnd, target, (cw as i32, ch as i32))
-                        .map(|(_, p)| p)
-                });
+                let plan = has_frame
+                    .then(|| layer.composer.cached_size())
+                    .flatten()
+                    .and_then(|[cw, ch]| {
+                        query_window_copy_plan(layer.hwnd, target, (cw as i32, ch as i32))
+                            .map(|(_, p)| p)
+                    });
                 plans.push(plan);
                 sig_layers.push((hwnd, layer.frame_gen, plan));
             } else {
@@ -554,6 +558,9 @@ impl PersistentCompositor {
         }
         if !has_wallpaper && plans.first().copied().flatten().is_none() {
             return Ok(());
+        }
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            return Err("D3D11 device lost during backdrop compose".into());
         }
 
         let wp_sig = if has_wallpaper { self.wallpaper_gen } else { 0 };
@@ -637,6 +644,7 @@ pub(super) fn run_persistent_window_compositor(
     let device = shared.device;
     let context = shared.context;
     let wrapped = shared.wrapped;
+    let device_luid = shared.adapter_luid;
     let bridge = D3d11FrameBridge::new(&device)?;
     let interop = windows_core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
         .map_err(win_error)?;
@@ -648,6 +656,7 @@ pub(super) fn run_persistent_window_compositor(
     let mut st = PersistentCompositor {
         device,
         context,
+        device_luid,
         bridge,
         wrapped,
         interop,
@@ -678,6 +687,9 @@ pub(super) fn run_persistent_window_compositor(
     let never = crossbeam_channel::never::<Instant>();
 
     loop {
+        if st.device_luid != current_target_adapter_luid() {
+            return Ok(StreamExit::Update(Some(target)));
+        }
         let moving =
             Instant::now() < st.motion_until || is_drag_active() || is_left_button_down();
         let poll = if moving { &drag_tick } else { &never };

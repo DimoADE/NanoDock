@@ -355,11 +355,14 @@ fn query_live_foreground_hwnd(runtime: &ShellRuntime) -> Option<(isize, bool)> {
 /// Re-asserts visible NanoIsland overlays (main capsule & detached modules) above MenuBar so
 /// `TopMenubarFusion` is never buried after `reassert_non_fullscreen_menubars_topmost`, while
 /// yielding whenever Spotlight or screenshot/drag topmost pauses are active.
+///
+/// Pre-checks Z-order (`shell_compositor::needs_topmost_raise` + own MenuBar HWND check) so
+/// already-topmost islands issue **0** `SetWindowPos` calls during normal focus changes.
 fn reassert_visible_island_overlays_topmost(runtime: &ShellRuntime) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOPMOST, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SetWindowPos,
+        GW_HWNDPREV, GetWindow, HWND_TOPMOST, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
     };
 
     if shell_compositor::is_shell_overlay_topmost_drag_paused()
@@ -368,12 +371,35 @@ fn reassert_visible_island_overlays_topmost(runtime: &ShellRuntime) {
     {
         return;
     }
+    let menubar_hwnd = runtime.menubar_hwnd();
     for hwnd in runtime.all_island_hwnds() {
         if hwnd == 0 {
             continue;
         }
         let h = HWND(hwnd as *mut _);
-        if unsafe { IsWindowVisible(h).as_bool() } {
+        if !unsafe { IsWindowVisible(h).as_bool() } {
+            continue;
+        }
+        let mut need_raise = shell_compositor::needs_topmost_raise(hwnd);
+        if !need_raise && menubar_hwnd != 0 {
+            // Walk upward in Z-order (bounded) to verify MenuBar did not climb above NanoIsland.
+            let mut cur = h;
+            for _ in 0..16 {
+                let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+                    break;
+                };
+                let prev_raw = prev.0 as isize;
+                if prev_raw == 0 || prev_raw == cur.0 as isize {
+                    break;
+                }
+                if prev_raw == menubar_hwnd {
+                    need_raise = true;
+                    break;
+                }
+                cur = prev;
+            }
+        }
+        if need_raise {
             let _ = unsafe {
                 SetWindowPos(
                     h,

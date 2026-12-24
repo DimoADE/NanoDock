@@ -27,6 +27,7 @@ pub mod hit_test;
 pub mod home_indicator;
 pub mod hotkey;
 pub mod island_surface;
+mod layered_input_mask;
 pub mod popover;
 pub mod raw_mouse_hub;
 pub mod timer;
@@ -37,8 +38,8 @@ use std::fmt;
 
 pub use backdrop::{
     BackdropRegion, BackdropStyle, CenterMistStyle, HostBackdropController, PhysicalBackdropRegion,
-    generate_apple_continuous_contour, generate_squircle_contour, release_thread_backdrop_state,
-    saturation_color_matrix, tinted_saturation_color_matrix,
+    generate_apple_continuous_contour, generate_squircle_contour, is_host_backdrop_supported,
+    release_thread_backdrop_state, saturation_color_matrix, tinted_saturation_color_matrix,
 };
 pub use desktop_widgets::{
     DesktopWidgetsSurfaceController, DesktopWidgetsSurfaceTarget, DesktopWidgetsSurfaceWakeHandle,
@@ -135,9 +136,9 @@ pub use window_style::{
     notify_window_geometry_sync, notify_window_geometry_sync_at, position_window_px,
     position_window_px_no_zorder, register_tracked_dock_hwnd, reposition_window_px_atomic,
     reset_dock_set_window_pos_count, set_menubar_fullscreen_hidden,
-    set_shell_overlay_fullscreen_hidden, set_shell_overlay_screenshot_yielded,
-    set_shell_overlay_topmost_drag_paused, should_reconcile_post_dpi_rect,
-    show_home_indicator_window, strip_window_transparent_ex_style,
+    set_popover_click_through_layered, set_shell_overlay_fullscreen_hidden,
+    set_shell_overlay_screenshot_yielded, set_shell_overlay_topmost_drag_paused,
+    should_reconcile_post_dpi_rect, show_home_indicator_window, strip_window_transparent_ex_style,
     sync_window_click_through_ex_style, sync_window_dpi_scale, total_set_window_pos_count,
     yield_shell_overlay_below_screenshot,
 };

@@ -815,13 +815,22 @@ impl AiHubService {
         Arc::clone(&self.inner.approval)
     }
 
-    /// Returns quota cards currently pinned to NanoIsland's compact resident status bar.
+    /// Returns quota cards currently pinned to NanoIsland's compact resident status bar
+    /// without cloning agents, approvals, or hook statuses.
     pub fn pinned_quotas(&self) -> Vec<AiQuotaEntry> {
-        self.snapshot()
-            .quotas
-            .into_iter()
-            .filter(|q| q.pin_on_resident_bar)
-            .collect()
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for acc in &st.accounts {
+            if !acc.enabled || !acc.pin_on_resident_bar {
+                continue;
+            }
+            if let Some(entry) = st.quotas.get(&acc.account_id)
+                && entry.pin_on_resident_bar
+            {
+                out.push(entry.clone());
+            }
+        }
+        out
     }
 
     /// Drains queued high-visibility alert banners (e.g. `AiAgentDone` completion/approval alerts).

@@ -1,6 +1,8 @@
 //! Thread-local WinRT `DispatcherQueue` / `Compositor` / `ID2D1Factory` initialization and LIFO cleanup.
 
 use std::cell::RefCell;
+#[cfg(test)]
+use std::cell::Cell;
 use std::mem::size_of;
 
 use windows::System::{DispatcherQueue, DispatcherQueueController};
@@ -113,6 +115,51 @@ pub(super) fn ensure_dispatcher_queue() -> Result<()> {
             detail,
         ))
     }
+}
+
+/// Environment variable allowing users or diagnostics to force-disable DirectComposition
+/// `HostBackdropBrush` (e.g. on problematic iGPU drivers) and fall back to opaque/matte UI glass.
+pub(super) const DISABLE_HOST_BACKDROP_ENV: &str = "NANODOCK_DISABLE_HOST_BACKDROP";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_BACKDROP_SUPPORTED_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_test_host_backdrop_supported_override(val: Option<bool>) {
+    TEST_HOST_BACKDROP_SUPPORTED_OVERRIDE.with(|cell| cell.set(val));
+}
+
+pub(super) fn parse_disable_host_backdrop_env(val: Option<&str>) -> bool {
+    val.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+pub(super) fn is_host_backdrop_supported_for(
+    win11_or_newer: bool,
+    disable_env: Option<&str>,
+) -> bool {
+    win11_or_newer && !parse_disable_host_backdrop_env(disable_env)
+}
+
+/// Returns `true` when DirectComposition `HostBackdropBrush` is supported on the current OS
+/// (Windows 11 Build >= 22000) and has not been force-disabled via
+/// `NANODOCK_DISABLE_HOST_BACKDROP=1`.
+///
+/// On Windows 10 (where `DWMWA_USE_HOSTBACKDROPBRUSH` is unavailable and `CreateHostBackdropBrush`
+/// renders a solid black backing on Win32 HWNDs) or when explicitly disabled, returns `false` so
+/// controllers skip mounting a broken backdrop visual and the UI switches to a safe frosted base.
+pub fn is_host_backdrop_supported() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_HOST_BACKDROP_SUPPORTED_OVERRIDE.with(Cell::get) {
+        return override_val;
+    }
+    is_host_backdrop_supported_for(
+        crate::window_style::is_win11_or_newer(),
+        std::env::var(DISABLE_HOST_BACKDROP_ENV).ok().as_deref(),
+    )
 }
 
 /// Calls `DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &enabled, 4)` on Windows 11

@@ -120,7 +120,11 @@ fn render_volume_slider(
     let visual_travel_w = (slider_track_w - CC_SLIDER_THUMB_REST_W_DIP - THUMB_INSET * 2.0).max(1.0);
     let fill_frac = f32::from(vol) / 100.0;
     let thumb_center_x = THUMB_INSET + CC_SLIDER_THUMB_REST_W_DIP * 0.5 + visual_travel_w * fill_frac;
-    let fill_pill_w = if volume_dragging && !ctx.reduce_transparency {
+    let use_glass_lens = volume_dragging
+        && !ctx.reduce_transparency
+        && !ctx.surface_style.low_cost_igpu
+        && !ctx.reduce_motion;
+    let fill_pill_w = if use_glass_lens {
         (thumb_center_x - THUMB_INSET).clamp(2.0, slider_track_w - 4.0)
     } else {
         (thumb_center_x - THUMB_INSET + CC_SLIDER_THUMB_REST_W_DIP * 0.5)
@@ -205,6 +209,7 @@ fn render_volume_slider(
             ctx.dark,
             ctx.reduce_transparency,
             ctx.reduce_motion,
+            ctx.surface_style.low_cost_igpu,
         ))
 }
 
@@ -433,7 +438,11 @@ fn render_brightness_slider(
     let b_center_x = THUMB_INSET
         + CC_SLIDER_THUMB_REST_W_DIP * 0.5
         + full_visual_travel_w * (f32::from(bright) / 100.0);
-    let b_fill_w = if brightness_dragging && !ctx.reduce_transparency {
+    let use_glass_lens = brightness_dragging
+        && !ctx.reduce_transparency
+        && !ctx.surface_style.low_cost_igpu
+        && !ctx.reduce_motion;
+    let b_fill_w = if use_glass_lens {
         (b_center_x - THUMB_INSET).clamp(2.0, full_slider_track_w - 4.0)
     } else {
         (b_center_x - THUMB_INSET + CC_SLIDER_THUMB_REST_W_DIP * 0.5)
@@ -507,6 +516,7 @@ fn render_brightness_slider(
             ctx.dark,
             ctx.reduce_transparency,
             ctx.reduce_motion,
+            ctx.surface_style.low_cost_igpu,
         ))
 }
 

@@ -158,7 +158,7 @@ pub(super) fn mist_backed_card_fill(
     dark: bool,
     reduce_transparency: bool,
 ) -> rune::Color {
-    if !reduce_transparency && style.is_liquid_glass() {
+    if !reduce_transparency && style.is_liquid_glass() && !style.host_backdrop_unavailable {
         rune::Color::TRANSPARENT
     } else {
         crate::surface_material::SurfaceMaterial::card(style, dark, reduce_transparency)
@@ -197,6 +197,7 @@ mod tests {
                     mode: GlobalMaterialMode::LiquidGlass,
                     glass_tinted: tinted,
                     blur_percent: 25,
+                    ..GlobalSurfaceStyle::default()
                 };
                 assert_eq!(
                     mist_backed_card_fill(liquid, dark, false),

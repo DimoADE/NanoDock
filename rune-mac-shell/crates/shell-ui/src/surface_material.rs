@@ -15,7 +15,7 @@ use rune::{Color, El, Shadow};
 
 use crate::colors::{
     GlassMaterialVariant, apply_dock_liquid_glass_rim_with_accessibility, apply_glass_surface,
-    frosted_surface_fill, popover_card_border,
+    frosted_surface_fill, host_backdrop_unavailable_surface_fill, popover_card_border,
 };
 
 /// Default blur strength percentage shared by Dock, cards, and overlays.
@@ -62,6 +62,11 @@ pub struct GlobalSurfaceStyle {
     pub mode: GlobalMaterialMode,
     pub glass_tinted: bool,
     pub blur_percent: u32,
+    /// Integrated / low-bandwidth GPU mode (disables expensive in-window blur lenses).
+    pub low_cost_igpu: bool,
+    /// True on Windows 10 or when DWM `HostBackdrop` attachment fails so glass/frosted surfaces
+    /// elevate to a clean high-opacity matte-frosted backing instead of turning muddy or black.
+    pub host_backdrop_unavailable: bool,
 }
 
 impl Default for GlobalSurfaceStyle {
@@ -70,6 +75,8 @@ impl Default for GlobalSurfaceStyle {
             mode: GlobalMaterialMode::LiquidGlass,
             glass_tinted: true,
             blur_percent: DEFAULT_SURFACE_BLUR_PERCENT,
+            low_cost_igpu: false,
+            host_backdrop_unavailable: false,
         }
     }
 }
@@ -81,7 +88,24 @@ impl GlobalSurfaceStyle {
             mode: GlobalMaterialMode::from_frosted(frosted),
             glass_tinted,
             blur_percent,
+            low_cost_igpu: false,
+            host_backdrop_unavailable: false,
         }
+    }
+
+    #[inline]
+    pub const fn with_low_cost_igpu(mut self, low_cost_igpu: bool) -> Self {
+        self.low_cost_igpu = low_cost_igpu;
+        self
+    }
+
+    #[inline]
+    pub const fn with_host_backdrop_unavailable(
+        mut self,
+        host_backdrop_unavailable: bool,
+    ) -> Self {
+        self.host_backdrop_unavailable = host_backdrop_unavailable;
+        self
     }
 
     #[inline]
@@ -404,12 +428,15 @@ impl SurfaceMaterial {
     }
 
     /// Resolves the canonical fill color for this surface (Liquid Glass track vs Frosted fill vs
-    /// Reduce Transparency solid fill).
+    /// HostBackdrop-unavailable safe matte fill vs Reduce Transparency solid fill).
     pub fn backdrop_fill(&self) -> Color {
         if let Some(fill) = self.frosted_fill_override
             && !self.is_liquid_glass()
         {
             return fill;
+        }
+        if !self.reduce_transparency && self.style.host_backdrop_unavailable {
+            return host_backdrop_unavailable_surface_fill(self.dark, self.style.glass_tinted);
         }
         if self.is_liquid_glass() {
             lens_track_color(self.dark)
@@ -483,11 +510,16 @@ impl SurfaceMaterial {
             };
             policy.customize_reduced_surface(reduced, ctx)
         } else if self.style.is_frosted() {
+            let safe_no_backdrop = self.style.host_backdrop_unavailable;
             let frosted = match self.role {
                 SurfaceRole::Dock => {
-                    let fill = self
-                        .frosted_fill_override
-                        .unwrap_or_else(|| frosted_surface_fill(dark, false, false));
+                    let fill = self.frosted_fill_override.unwrap_or_else(|| {
+                        if safe_no_backdrop {
+                            host_backdrop_unavailable_surface_fill(dark, self.style.glass_tinted)
+                        } else {
+                            frosted_surface_fill(dark, false, false)
+                        }
+                    });
                     apply_dock_liquid_glass_rim_with_accessibility(
                         base.fill(fill),
                         self.dpi_scale,
@@ -496,7 +528,7 @@ impl SurfaceMaterial {
                     )
                 }
                 SurfaceRole::Card => {
-                    let card = if self.apply_frosted_fill {
+                    let card = if self.apply_frosted_fill || safe_no_backdrop {
                         base.fill(self.backdrop_fill())
                     } else {
                         base
@@ -506,6 +538,11 @@ impl SurfaceMaterial {
                 SurfaceRole::Popover(variant) => {
                     if let Some(fill) = self.frosted_fill_override {
                         base.fill(fill)
+                    } else if safe_no_backdrop {
+                        base.fill(host_backdrop_unavailable_surface_fill(
+                            dark,
+                            self.style.glass_tinted,
+                        ))
                     } else {
                         apply_glass_surface(base, variant, dark, false)
                     }
@@ -515,10 +552,22 @@ impl SurfaceMaterial {
         } else {
             let mut spec = self.liquid_glass_spec();
             policy.customize_liquid_spec(&mut spec, ctx);
+            let safe_no_backdrop = self.style.host_backdrop_unavailable;
             match self.role {
-                SurfaceRole::Popover(_) => base
+                SurfaceRole::Popover(_) => {
+                    let backing = if safe_no_backdrop {
+                        host_backdrop_unavailable_surface_fill(dark, self.style.glass_tinted)
+                    } else {
+                        popover_lens_track_color(dark, self.style.glass_tinted)
+                    };
+                    base.continuous_corners().fill(backing).liquid_glass(spec)
+                }
+                SurfaceRole::Card if safe_no_backdrop => base
                     .continuous_corners()
-                    .fill(popover_lens_track_color(dark, self.style.glass_tinted))
+                    .fill(host_backdrop_unavailable_surface_fill(
+                        dark,
+                        self.style.glass_tinted,
+                    ))
                     .liquid_glass(spec),
                 SurfaceRole::Dock | SurfaceRole::Card => {
                     base.continuous_corners().liquid_glass(spec)
@@ -679,5 +728,22 @@ mod tests {
         );
         assert!(popover_lens_track_color(false, true).a > popover_lens_track_color(false, false).a);
         assert!(popover_lens_track_color(true, true).a > popover_lens_track_color(true, false).a);
+    }
+
+    #[test]
+    fn host_backdrop_unavailable_elevates_safe_opacity_and_defaults_false() {
+        let def = GlobalSurfaceStyle::default();
+        assert!(!def.low_cost_igpu);
+        assert!(!def.host_backdrop_unavailable);
+
+        let fallback = def.with_frosted(true).with_low_cost_igpu(true).with_host_backdrop_unavailable(true);
+        assert!(fallback.low_cost_igpu && fallback.host_backdrop_unavailable);
+
+        for tinted in [false, true] {
+            let light = SurfaceMaterial::popover(GlassMaterialVariant::Regular, fallback.with_tinted(tinted), false, false).backdrop_fill();
+            let dark = SurfaceMaterial::popover(GlassMaterialVariant::Regular, fallback.with_tinted(tinted), true, false).backdrop_fill();
+            assert!(light.a >= 0.90, "light fallback alpha must be >= 0.90, got {}", light.a);
+            assert!(dark.a >= 0.88, "dark fallback alpha must be >= 0.88, got {}", dark.a);
+        }
     }
 }

@@ -9,7 +9,7 @@ use shell_widget_ir::{SfSymbol, WidgetCategory};
 
 use crate::{
     UiLocale,
-    colors::{gallery_mist_palette, gallery_preview_stage_rim, gallery_preview_stage_shadow},
+    colors::{gallery_preview_stage_rim, gallery_preview_stage_shadow},
     settings_window::Label,
     widget_renderer::icon_for_sf_symbol,
 };
@@ -68,76 +68,15 @@ impl Gallery {
     }
 }
 
-/// Builds an organic, irregular hazy blue-pink misty backdrop layer composed of overlapping
-/// asymmetric elliptical radial clouds over a soft mist base.
-///
-/// `seed` subtly shifts the cloud anchors so individual widget cards exhibit natural organic
-/// variation rather than a uniform repeated gradient. Under `reduce_transparency`, degrades to
-/// a calm solid matte surface.
-pub(super) fn gallery_misty_backdrop(
-    w: f32,
-    h: f32,
-    dark: bool,
-    reduced: bool,
-    seed: usize,
-) -> El {
-    let w = w.max(1.0);
-    let h = h.max(1.0);
-    let p = gallery_mist_palette(dark, reduced);
-    let mut layer = el()
-        .absolute(0.0, 0.0)
-        .size(w, h)
-        .gradient(p.base_top, p.base_bot)
-        .inert();
-    if reduced {
-        return layer;
-    }
-
-    let sx = ((((seed * 7) % 11) as f32) / 10.0 - 0.5) * 0.22;
-    let sy = ((((seed * 13) % 9) as f32) / 8.0 - 0.5) * 0.20;
-    let flip = if seed % 2 == 1 { -1.0 } else { 1.0 };
-    // Interleaved asymmetric blue/pink/lavender fog plumes + translucent mist veil to avoid a
-    // linear diagonal gradient and produce organic, drifting atmospheric haze.
-    let clouds: [([f32; 2], [f32; 2], Color); 7] = [
-        ([0.14 + sx * 0.7, 0.24 + sy * 0.6], [w * 0.48, h * 0.58], p.sky_blue),
-        ([0.82 - sx * 0.6, 0.30 - sy * 0.7], [w * 0.50, h * 0.44], p.rose_pink),
-        ([0.28 - sy * 0.6, 0.84 + sx * 0.5], [w * 0.54, h * 0.42], p.aqua_mist),
-        ([0.84 + sy * 0.5, 0.84 - sx * 0.6], [w * 0.44, h * 0.54], p.blush_eddy),
-        ([0.52 + sx * 0.8 * flip, 0.14 - sy * 0.5], [w * 0.46, h * 0.36], p.lavender_haze),
-        ([0.08 + sy * 0.5, 0.64 - sx * 0.4], [w * 0.34, h * 0.38], p.blush_eddy),
-        ([0.46 - sx * 0.5, 0.52 + sy * 0.6], [w * 0.62, h * 0.32], p.mist_veil),
-    ];
-    for (center, radii, col) in clouds {
-        let mid = col.alpha(col.a * 0.58);
-        let feather = col.alpha(col.a * 0.18);
-        layer = layer.child(
-            el().absolute(0.0, 0.0)
-                .size(w, h)
-                .radial_gradient(
-                    center,
-                    radii,
-                    [
-                        (0.0, col),
-                        (0.34, mid),
-                        (0.68, feather),
-                        (1.0, Color::TRANSPARENT),
-                    ],
-                )
-                .inert(),
-        );
-    }
-    layer
-}
-
-/// Outer inset and rounded container framing the right-hand preview pane so its misty backdrop
-/// reads as a soft, natural floating stage rather than a hard-edged rectangle.
+/// Outer inset and rounded container framing the right-hand preview pane with the same calm
+/// clean surface fill across Original Card, Liquid Glass, and NanoIsland modes.
 pub(super) fn gallery_preview_stage_shell(
     preview_w: f32,
     body_h: f32,
-    liquid_glass: bool,
     dark: bool,
     reduced: bool,
     plain_fill: Color,
+    wheel_scroll_key: Option<String>,
     children: Vec<El>,
 ) -> El {
     const INSET_T: f32 = 14.0;
@@ -157,13 +96,12 @@ pub(super) fn gallery_preview_stage_shell(
         .radius(STAGE_RADIUS)
         .continuous_corners()
         .clip_rounded(STAGE_RADIUS)
+        .fill(plain_fill)
         .border(1.0, gallery_preview_stage_rim(dark, reduced));
-
-    if liquid_glass {
-        stage = stage.child(gallery_misty_backdrop(stage_w, stage_h, dark, reduced, 0));
-    } else {
-        stage = stage.fill(plain_fill);
+    if let Some(scroll_key) = wheel_scroll_key {
+        stage = stage.wheel_scrolls(scroll_key);
     }
+
     for child in children {
         stage = stage.child(child);
     }
@@ -274,6 +212,7 @@ fn build_island_sidebar_group(s: &Gallery, mut list: El, theme: &MacTheme) -> El
                 format!("gallery-island-cat-{}", cat.key_slug()),
                 cat.label(s.locale),
             )
+            .icon(cat.icon())
             .depth(1)
             .selected(s.island_studio.active && s.island_studio.selected_category == Some(cat))
             .on_select(move |g: &mut Gallery| g.select_island_category(Some(cat)));

@@ -525,8 +525,16 @@ pub fn classify_wireless_device(
 ) -> (String, WirelessTransport) {
     let low = name.trim().to_ascii_lowercase();
     for rule in rules {
-        let pat = rule.name_pattern.trim().to_ascii_lowercase();
-        if !pat.is_empty() && low.contains(&pat) {
+        let trimmed = rule.name_pattern.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let matched = if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            low.contains(trimmed)
+        } else {
+            low.contains(&trimmed.to_ascii_lowercase())
+        };
+        if matched {
             return (rule.category.clone(), rule.transport);
         }
     }

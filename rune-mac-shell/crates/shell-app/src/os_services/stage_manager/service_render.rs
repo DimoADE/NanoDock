@@ -50,14 +50,22 @@ pub(super) fn publish_sidebar_app_keys(st: &OrchestratorState) {
     let mut keys = HashSet::new();
     let mut active_keys = HashSet::new();
     let mut hwnd_mon = HashMap::new();
-    let managed: HashSet<isize> = if st.engine.config.enabled {
-        st.engine.windows.keys().copied().collect()
-    } else {
-        HashSet::new()
-    };
+    let mut managed: HashSet<isize> = HashSet::new();
+    let mut min_fallback: HashSet<isize> = HashSet::new();
     if st.engine.config.enabled {
         for (&hwnd, rec) in &st.engine.windows {
+            managed.insert(hwnd);
+            for &popup in &rec.owned_popups {
+                if popup != 0 {
+                    managed.insert(popup);
+                }
+            }
             hwnd_mon.insert(hwnd, (rec.monitor_device.clone(), rec.app_key.clone()));
+        }
+        for hwnd in st.cloaks.cloaked_hwnds() {
+            if st.cloaks.is_minimized_fallback(hwnd) {
+                min_fallback.insert(hwnd);
+            }
         }
         for (monitor, ws) in &st.engine.workspaces {
             if let Some(aid) = ws.active_stage
@@ -86,6 +94,7 @@ pub(super) fn publish_sidebar_app_keys(st: &OrchestratorState) {
     st.handle.sidebar_app_keys.store(Arc::new(keys));
     st.handle.active_app_keys.store(Arc::new(active_keys));
     st.handle.managed_hwnds.store(Arc::new(managed));
+    st.handle.minimized_fallback_hwnds.store(Arc::new(min_fallback));
     st.handle.hwnd_to_monitor.store(Arc::new(hwnd_mon));
 }
 
@@ -402,7 +411,7 @@ pub(super) fn collect_hidden_sidebar_card_hwnds(
     hwnds
 }
 
-pub(super) fn render_all_monitors(st: &mut OrchestratorState) {
+pub(super) fn render_all_monitors(st: &mut OrchestratorState) -> bool {
     publish_sidebar_app_keys(st);
     if !st.engine.config.enabled {
         let mons: Vec<String> = st.topo.iter().map(|t| t.device.clone()).collect();
@@ -413,7 +422,12 @@ pub(super) fn render_all_monitors(st: &mut OrchestratorState) {
             st.gpu.commit_dcomp();
         }
         st.dirty_monitors.clear();
-        return;
+        return false;
+    }
+
+    if st.gpu.is_device_lost() {
+        let _ = super::service_interop::recover_from_device_lost(st);
+        return false;
     }
 
     let dark = !read_apps_use_light_theme();
@@ -472,11 +486,20 @@ pub(super) fn render_all_monitors(st: &mut OrchestratorState) {
         {
             any_gpu_updated = true;
         }
+        if st.gpu.is_device_lost() {
+            let _ = super::service_interop::recover_from_device_lost(st);
+            return false;
+        }
     }
 
     if any_gpu_updated {
         st.gpu.commit_dcomp();
+        if st.gpu.is_device_lost() {
+            let _ = super::service_interop::recover_from_device_lost(st);
+            return false;
+        }
     }
+    any_gpu_updated
 }
 
 pub(super) fn render_monitor_sidebar(

@@ -96,6 +96,7 @@ fn render_sound_sheet_slider(
             style.dark,
             style.reduce_transparency,
             style.reduce_motion,
+            s.low_cost_igpu,
         ))
 }
 

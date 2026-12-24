@@ -249,10 +249,29 @@ fn premultiplied_to_straight_rgba(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Converts a premultiplied RGBA8 album cover `(width, height, rgba)` into a reusable
+/// [`rune::Pixels`] handle once per track change (avoiding per-tick GPU texture re-upload).
+pub(crate) fn decode_media_thumbnail_pixels(
+    rgba: &(u32, u32, Vec<u8>),
+) -> Option<rune::Pixels> {
+    let (w, h, pixels) = rgba;
+    if *w > 0 && *h > 0 && pixels.len() == (*w as usize) * (*h as usize) * 4 {
+        Some(rune::Pixels::from_rgba(
+            *w,
+            *h,
+            premultiplied_to_straight_rgba(pixels),
+        ))
+    } else {
+        None
+    }
+}
+
 /// Converts a live `OsServicesHub` [`MediaPlaybackSnapshot`], optional multi-line synchronized
-/// [`LyricDisplayWindow`], and real master volume/mute state into an [`IslandMediaActivity`].
-pub(crate) fn build_island_media_activity(
+/// [`LyricDisplayWindow`], and real master volume/mute state into an [`IslandMediaActivity`],
+/// reusing `predecoded_thumbnail` when provided to avoid recreating GPU textures every tick.
+pub(crate) fn build_island_media_activity_with_thumbnail(
     snap: &MediaPlaybackSnapshot,
+    predecoded_thumbnail: Option<Option<rune::Pixels>>,
     lyric_window: Option<&LyricDisplayWindow>,
     fallback_lyric: &str,
     volume_01: f32,
@@ -262,20 +281,13 @@ pub(crate) fn build_island_media_activity(
     if !snap.active && snap.title.trim().is_empty() && snap.artist.trim().is_empty() {
         return None;
     }
-    let thumbnail = snap
-        .thumbnail_rgba
-        .as_ref()
-        .and_then(|(w, h, rgba)| {
-            if *w > 0 && *h > 0 && rgba.len() == (*w as usize) * (*h as usize) * 4 {
-                Some(rune::Pixels::from_rgba(
-                    *w,
-                    *h,
-                    premultiplied_to_straight_rgba(rgba),
-                ))
-            } else {
-                None
-            }
-        });
+    let thumbnail = match predecoded_thumbnail {
+        Some(cached) => cached,
+        None => snap
+            .thumbnail_rgba
+            .as_ref()
+            .and_then(decode_media_thumbnail_pixels),
+    };
     let pos_ms = compute_extrapolated_position_ms(snap, now_unix_ms);
     let duration_secs = (snap.duration_ms / 1000).min(u32::MAX as u64) as u32;
     let elapsed_secs = (pos_ms / 1000).min(u32::MAX as u64) as u32;
@@ -341,6 +353,28 @@ pub(crate) fn build_island_media_activity(
         muted,
         source_label: format_media_source_label(&snap.app_id),
     })
+}
+
+/// Converts a live `OsServicesHub` [`MediaPlaybackSnapshot`], optional multi-line synchronized
+/// [`LyricDisplayWindow`], and real master volume/mute state into an [`IslandMediaActivity`].
+#[cfg(test)]
+pub(crate) fn build_island_media_activity(
+    snap: &MediaPlaybackSnapshot,
+    lyric_window: Option<&LyricDisplayWindow>,
+    fallback_lyric: &str,
+    volume_01: f32,
+    muted: bool,
+    now_unix_ms: i64,
+) -> Option<IslandMediaActivity> {
+    build_island_media_activity_with_thumbnail(
+        snap,
+        None,
+        lyric_window,
+        fallback_lyric,
+        volume_01,
+        muted,
+        now_unix_ms,
+    )
 }
 
 /// Converts a live `OsServicesHub` [`MediaPlaybackSnapshot`] and optional synced `.lrc` line into

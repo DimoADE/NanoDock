@@ -195,6 +195,7 @@ pub(super) fn build_cc_slider_thumb(
     dark: bool,
     reduce_transparency: bool,
     reduce_motion: bool,
+    low_cost_igpu: bool,
 ) -> El {
     let thumb_motion = if reduce_motion {
         Spring::NONE
@@ -206,11 +207,15 @@ pub(super) fn build_cc_slider_thumb(
         let h = CC_SLIDER_LENS_H_DIP;
         let x = (center_x - w * 0.5).clamp(-2.0, (track_w - w + 2.0).max(-2.0));
         let y = (track_h - h) * 0.5;
-        if reduce_transparency {
-            let rim = if dark {
-                Color::BLACK.alpha(0.38)
+        if reduce_transparency || low_cost_igpu || reduce_motion {
+            let rim = if reduce_transparency {
+                if dark {
+                    Color::BLACK.alpha(0.38)
+                } else {
+                    Color::BLACK.alpha(0.28)
+                }
             } else {
-                Color::BLACK.alpha(0.28)
+                Color::BLACK.alpha(0.14)
             };
             return el()
                 .key(key)
@@ -220,7 +225,7 @@ pub(super) fn build_cc_slider_thumb(
                 .radius(h * 0.5)
                 .continuous_corners()
                 .fill(thumb_color)
-                .border(1.0, rim)
+                .border(if reduce_transparency { 1.0 } else { 0.75 }, rim)
                 .box_shadow(Shadow::core_animation(
                     0.0,
                     2.0,

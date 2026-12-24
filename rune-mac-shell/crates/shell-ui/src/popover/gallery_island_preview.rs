@@ -1,622 +1,469 @@
-//! Real interactive NanoIsland live preview stage (Compact + IM side-wing, Expanded card,
-//! Liquid Bridge detach preview) and strict 0-FPS `gallery_poll` driver for `gallery_window`.
+//! Truly interactive live NanoIsland preview stage for `gallery_window`:
+//! - Renders the real [`nano_island_view`] directly with full native interactivity (hover/click
+//!   expand & collapse, page flip, IM side-wing click, interactive controls inside all 14 pages,
+//!   and live GPU liquid-bridge detach & merge).
+//! - Top-right material switcher (`液态玻璃` / `纯黑` / `磨砂`), scrollable preview stage,
+//!   calm Original-Card surface backdrop, and bottom `取消 / 保存` commit footer.
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
-use macos_kit::{MacTheme, icons::MacIcon};
-use rune::{Color, El, TextStyle, Tx, col, el, icon, row, spacer, text};
-use shell_island_core::HealthKind;
+use macos_kit::{
+    MacTheme,
+    controls::MacSegmentedControl,
+    icons::MacIcon,
+    tokens::{
+        sizes::ControlSize,
+        typography::{MacTextRole, MacTypography},
+    },
+};
+use rune::{
+    Color, Drag, El, Phase, ScrollFade, ScrollSpec, Spring, TextStyle, Tx, col, el, icon, row,
+    spacer, text,
+};
 
 use crate::{
     colors::{
         fg_primary, fg_secondary, gallery_preview_stage_rim, gallery_preview_stage_shadow,
+        island_palette_for_style_tinted,
     },
     island::{
-        ISLAND_PAGE_CALENDAR, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
-        ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_TODOS, IslandDockMode, IslandShapeStyle,
-        copy::island_v2_page_title, nano_island_view,
+        ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_DETACHED_H_DIP,
+        ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_W_DIP, IslandPhase, IslandShapeStyle,
+        NanoIslandState,
+        capsule::island_surface_chrome_with_blur,
+        copy::island_v2_page_title,
+        nano_island_poll, nano_island_view, rect_edge_gap_dip_f32, render_island_full_card,
     },
     settings_window::Label,
 };
 
 use super::{
-    gallery_island::{
-        GalleryIslandAction, GalleryIslandPreviewMode, build_preview_island_state,
-    },
-    gallery_island_catalog::IslandCatalogCategory,
-    gallery_island_forms::{catalog_accent_color, loc},
-    gallery_island_full_cards::render_full_cards_section,
+    gallery_island::{GalleryIslandState, PreviewDetachedCard, resolved_live_island_for_view},
+    gallery_island_forms::loc,
     gallery_window::Gallery,
-    gallery_window_nav::gallery_misty_backdrop,
 };
 
-const COMPACT_STAGE_H: f32 = 78.0;
-const EXPANDED_STAGE_H: f32 = 242.0;
-const BRIDGE_STAGE_H: f32 = 152.0;
+const LIVE_STAGE_MIN_H: f32 = 420.0;
 
-/// Strict zero-FPS Rune poll driver for [`Gallery`], stepping live NanoIsland preview springs
-/// (expand/collapse, Liquid Bridge separation) and Media waveform animation only while active.
+impl GalleryIslandState {
+    /// Computes a stage-clamped detached card size scaled to fit cleanly in the live preview.
+    pub(super) fn preview_detached_size(&self) -> (f32, f32) {
+        let (sw, _sh) = self.preview_stage_size;
+        let scale = self.live_island.effective_scale().clamp(0.76, 0.92);
+        let w = (ISLAND_DETACHED_W_DIP * scale).min((sw - 24.0).max(200.0));
+        let h = (ISLAND_DETACHED_H_DIP * scale).clamp(112.0, 142.0);
+        (w, h)
+    }
+
+    /// Handles downward pull-out drag directly from the compact preview capsule to stretch a live
+    /// GPU liquid bridge and detach a floating mini-card inside the preview stage.
+    pub(crate) fn handle_preview_capsule_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
+        let (sw, sh) = self.preview_stage_size;
+        let main_rect = self.live_island.current_capsule_rect_dip(sw, sh);
+        match d.phase {
+            Phase::Down => {
+                d.data = 0.0;
+            }
+            Phase::Move => {
+                if d.data <= 0.5 && d.dy >= 16.0 {
+                    d.data = 1.0;
+                    let page_id = self.live_island.active_page_id();
+                    let (dw, dh) = self.preview_detached_size();
+                    let x = (main_rect[0] + (main_rect[2] - dw) * 0.5)
+                        .clamp(8.0, (sw - dw - 8.0).max(8.0));
+                    let y = (main_rect[1] + main_rect[3] + (d.dy - 12.0).max(4.0))
+                        .clamp(main_rect[1] + main_rect[3] + 2.0, (sh - dh - 10.0).max(8.0));
+                    let det_rect = [x, y, dw, dh];
+                    let gap = rect_edge_gap_dip_f32(main_rect, det_rect);
+                    self.live_island.begin_detach_drag(page_id, det_rect);
+                    self.live_island.set_bridge_main_rect(Some(main_rect));
+                    self.live_island.update_bridge_proximity(det_rect, gap);
+                    tx.wake_after(Duration::ZERO);
+                } else if d.data > 0.5
+                    && let Some(drag) = &self.live_island.bridge_drag
+                {
+                    let [_, _, dw, dh] = drag.detached_rect_dip;
+                    let x = (main_rect[0] + (main_rect[2] - dw) * 0.5 + d.dx)
+                        .clamp(8.0, (sw - dw - 8.0).max(8.0));
+                    let y = (main_rect[1] + main_rect[3] + d.dy)
+                        .clamp(main_rect[1] + 6.0, (sh - dh - 10.0).max(8.0));
+                    let det_rect = [x, y, dw, dh];
+                    let gap = rect_edge_gap_dip_f32(main_rect, det_rect);
+                    self.live_island.update_bridge_proximity(det_rect, gap);
+                    tx.wake_after(Duration::ZERO);
+                }
+            }
+            Phase::Up => {
+                if d.data > 0.5 {
+                    let detached = self.live_island.bridge_drag.as_ref().and_then(|drag| {
+                        let gap = rect_edge_gap_dip_f32(main_rect, drag.detached_rect_dip);
+                        if !d.cancelled() && gap > ISLAND_BRIDGE_ACTIVATE_GAP_DIP {
+                            Some(PreviewDetachedCard {
+                                widget_id: drag.widget_id.clone(),
+                                rect: drag.detached_rect_dip,
+                                dragging: false,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(card) = detached {
+                        self.live_island.bridge_drag = None;
+                        self.live_island.bridge_opacity.snap(0.0);
+                        self.live_island.phase = IslandPhase::Compact;
+                        self.preview_detached = Some(card);
+                    } else {
+                        self.live_island.start_animated_merge();
+                    }
+                    tx.wake_after(Duration::ZERO);
+                }
+                d.data = 0.0;
+            }
+        }
+    }
+
+    /// Handles dragging an already-detached floating mini-card inside the preview stage, engaging
+    /// the real GPU liquid bridge when dragged near the main island and fusing back on drop.
+    pub(super) fn handle_preview_detached_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
+        let (sw, sh) = self.preview_stage_size;
+        let main_rect = self.live_island.current_capsule_rect_dip(sw, sh);
+        match d.phase {
+            Phase::Down => {
+                if let Some(card) = &mut self.preview_detached {
+                    card.dragging = true;
+                    d.data = card.rect[0] + card.rect[1] * 10_000.0;
+                    let rect = card.rect;
+                    let widget_id = card.widget_id.clone();
+                    let gap = rect_edge_gap_dip_f32(main_rect, rect);
+                    self.live_island.begin_detach_drag(widget_id, rect);
+                    self.live_island.set_bridge_main_rect(Some(main_rect));
+                    self.live_island.update_bridge_proximity(rect, gap);
+                    tx.wake_after(Duration::ZERO);
+                }
+            }
+            Phase::Move => {
+                if let Some(card) = &mut self.preview_detached {
+                    let start_y = (d.data / 10_000.0).floor();
+                    let start_x = d.data - start_y * 10_000.0;
+                    let [_, _, dw, dh] = card.rect;
+                    let nx = (start_x + d.dx).clamp(8.0, (sw - dw - 8.0).max(8.0));
+                    let ny = (start_y + d.dy).clamp(main_rect[1] + 6.0, (sh - dh - 10.0).max(8.0));
+                    card.rect[0] = nx;
+                    card.rect[1] = ny;
+                    let rect = card.rect;
+                    let gap = rect_edge_gap_dip_f32(main_rect, rect);
+                    self.live_island.update_bridge_proximity(rect, gap);
+                    tx.wake_after(Duration::ZERO);
+                }
+            }
+            Phase::Up => {
+                let should_merge = self.preview_detached.as_ref().is_some_and(|card| {
+                    let gap = rect_edge_gap_dip_f32(main_rect, card.rect);
+                    !d.cancelled()
+                        && (self.live_island.phase == IslandPhase::BridgingMerge
+                            || gap <= ISLAND_BRIDGE_RELEASE_GAP_DIP)
+                });
+                if should_merge {
+                    self.preview_detached = None;
+                    self.live_island.start_animated_merge();
+                } else {
+                    if let Some(card) = &mut self.preview_detached {
+                        card.dragging = false;
+                    }
+                    self.live_island.bridge_drag = None;
+                    self.live_island.bridge_opacity.snap(0.0);
+                    self.live_island.phase = IslandPhase::Compact;
+                }
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+    }
+
+    /// Triggers animated liquid-bridge fusion of the floating detached preview card back into the island.
+    pub(super) fn recall_preview_detached(&mut self) {
+        let Some(card) = self.preview_detached.take() else {
+            return;
+        };
+        let (sw, sh) = self.preview_stage_size;
+        let main_rect = self.live_island.current_capsule_rect_dip(sw, sh);
+        self.live_island
+            .begin_detach_drag(card.widget_id, card.rect);
+        self.live_island.set_bridge_main_rect(Some(main_rect));
+        self.live_island.start_animated_merge();
+    }
+}
+
+/// Strict zero-FPS Rune poll driver for [`Gallery`], stepping the embedded live
+/// [`NanoIslandState`] springs, timers, waveform, and animated liquid-bridge handoff only while
+/// the NanoIsland workbench tab is active.
 pub fn gallery_poll(s: &mut Gallery, now: f64, tx: &mut Tx) -> bool {
-    let studio = &mut s.island_studio;
-    studio.preview_poll_seen = true;
-    if !studio.active {
-        studio.preview_last_poll_now = None;
+    if !s.island_studio.active {
         return false;
     }
 
-    let dt = match studio.preview_last_poll_now {
-        Some(prev) if now > prev => (now - prev).clamp(0.0, 1.0 / 30.0) as f32,
-        _ => 0.0,
-    };
-    studio.preview_last_poll_now = Some(now);
+    let locale = s.locale;
+    let dark = s.dark;
+    let reduced = s.reduced;
+    let blur = s.blur_percent;
+    s.island_studio
+        .sync_live_island_appearance(locale, dark, reduced, blur);
 
-    let mut changed = false;
-    let mut needs_fast_frame = false;
+    let mut changed = nano_island_poll(&mut s.island_studio.live_island, now, tx);
 
-    if studio.preview_expand_spring.is_animating() {
-        let prev = studio.preview_expand_spring.value();
-        studio.preview_expand_spring.step(dt);
-        changed |= (studio.preview_expand_spring.value() - prev).abs() > 1e-4;
-        needs_fast_frame |= studio.preview_expand_spring.is_animating();
-    }
-    if studio.preview_bridge_spring.is_animating() {
-        let prev = studio.preview_bridge_spring.value();
-        studio.preview_bridge_spring.step(dt);
-        changed |= (studio.preview_bridge_spring.value() - prev).abs() > 1e-4;
-        needs_fast_frame |= studio.preview_bridge_spring.is_animating();
-    }
-
-    let active_page = studio.active_preview_page_id();
-    let media_waveform_active = studio.preview_media_playing
-        && studio.preview_mode == GalleryIslandPreviewMode::Expanded
-        && active_page == ISLAND_PAGE_MEDIA;
-
-    if needs_fast_frame {
-        if media_waveform_active {
-            studio.preview_waveform_phase =
-                (studio.preview_waveform_phase + dt * std::f32::consts::TAU * 1.4)
-                    % std::f32::consts::TAU;
-        }
-        tx.wake_after(Duration::from_millis(16));
-        return true;
-    }
-
-    if media_waveform_active {
-        let phase_dt = if dt > 0.0 { dt } else { 1.0 / 30.0 };
-        studio.preview_waveform_phase =
-            (studio.preview_waveform_phase + phase_dt * std::f32::consts::TAU * 1.4)
-                % std::f32::consts::TAU;
-        tx.wake_after(Duration::from_millis(33));
-        return true;
+    // Promote an animated liquid-bridge detach into a draggable floating preview card the exact
+    // frame it reaches handoff readiness, without flicker.
+    let pending_handoff = s
+        .island_studio
+        .live_island
+        .bridge_drag
+        .as_ref()
+        .and_then(|drag| {
+            drag.is_awaiting_handoff()
+                .then(|| (drag.widget_id.clone(), drag.rendered_detached_rect_dip()))
+        });
+    if let Some((widget_id, raw_rect)) = pending_handoff {
+        let (sw, sh) = s.island_studio.preview_stage_size;
+        let (dw, dh) = s.island_studio.preview_detached_size();
+        let x = raw_rect[0].clamp(8.0, (sw - dw - 8.0).max(8.0));
+        let y = raw_rect[1].clamp(64.0, (sh - dh - 12.0).max(64.0));
+        let _ = s
+            .island_studio
+            .live_island
+            .complete_detached_handoff(&widget_id);
+        s.island_studio.preview_detached = Some(PreviewDetachedCard {
+            widget_id,
+            rect: [x, y, dw, dh],
+            dragging: false,
+        });
+        changed = true;
     }
 
-    studio.preview_last_poll_now = None;
     changed
 }
 
-fn render_live_island_stage(s: &Gallery, stage_w: f32, theme: &MacTheme) -> El {
-    let studio = &s.island_studio;
-    let expand_t = studio.preview_expand_spring.value().clamp(0.0, 1.0);
-    let stage_h = match studio.preview_mode {
-        GalleryIslandPreviewMode::LiquidBridge => BRIDGE_STAGE_H,
-        _ => COMPACT_STAGE_H + (EXPANDED_STAGE_H - COMPACT_STAGE_H) * expand_t,
-    };
-    let mut preview_state = build_preview_island_state(s, (stage_w, stage_h));
-    preview_state.config.dock_mode = IslandDockMode::TopMenubarFusion;
+fn render_preview_detached_card(
+    s: &Gallery,
+    island: &NanoIslandState,
+    card: &PreviewDetachedCard,
+) -> El {
+    let [x, y, w, h] = card.rect;
+    let dark = island.effective_dark();
+    let palette = island_palette_for_style_tinted(
+        dark,
+        island.config.style_mode,
+        island.reduce_transparency,
+        island.hub.album_accent_rgb,
+    );
+    let radius = ISLAND_DETACHED_RADIUS_DIP.min(w.min(h) * 0.5);
+    let title = island_v2_page_title(&card.widget_id, s.locale);
+    let recall_lbl = loc(
+        s.locale,
+        "融合回灵动岛",
+        "融合回靈動島",
+        "Merge back into NanoIsland",
+    );
 
-    let shape = IslandShapeStyle::from_pref(studio.settings.shape_style);
+    let header = row()
+        .key("island-preview-detached-header")
+        .w_full()
+        .h(24.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .hit()
+        .on_drag(|g: &mut Gallery, d, tx| {
+            g.island_studio.handle_preview_detached_drag(d, tx);
+        })
+        .child(
+            text(title)
+                .font(TextStyle::new(11.0, 640.0))
+                .color(palette.text_primary)
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(
+            el().key("island-preview-detached-recall")
+                .size(20.0, 20.0)
+                .radius(6.0)
+                .center()
+                .role("button")
+                .label(recall_lbl)
+                .hover(palette.pill_button_hover)
+                .hit()
+                .on_press(|g: &mut Gallery, tx: &mut Tx| {
+                    g.island_studio.recall_preview_detached();
+                    tx.wake_after(Duration::ZERO);
+                })
+                .child(icon(&MacIcon::XMARK, 9.5).color(palette.text_secondary)),
+        );
+
+    let body_w = (w - 16.0).max(160.0);
+    let body = el()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(8.0)
+        .pb(8.0)
+        .clip_rounded(10.0)
+        .child(render_island_full_card(island, &card.widget_id, body_w));
+
+    let shell = col()
+        .key("island-preview-detached-card")
+        .absolute(x, y)
+        .size(w, h)
+        .opacity(if card.dragging { 0.0 } else { 1.0 })
+        .motion(Spring::NONE)
+        .hit()
+        .on_drag(|g: &mut Gallery, d, tx| {
+            g.island_studio.handle_preview_detached_drag(d, tx);
+        })
+        .child(header)
+        .child(body);
+
+    island_surface_chrome_with_blur(
+        shell,
+        island.config.style_mode,
+        dark,
+        island.reduce_transparency,
+        Some(island.blur_percent),
+        radius,
+        &palette,
+    )
+}
+
+fn render_live_island_stage(s: &Gallery, stage_w: f32, stage_h: f32) -> El {
+    let stage_size = (stage_w.max(320.0), stage_h.max(LIVE_STAGE_MIN_H));
+    let island = resolved_live_island_for_view(s, stage_size);
+    let shape = IslandShapeStyle::from_pref(s.island_studio.settings.shape_style);
     let fg = fg_primary(s.dark);
     let sub = fg_secondary(s.dark);
-    let accent = theme.accent_color();
-    let toggle_lbl = if studio.preview_mode == GalleryIslandPreviewMode::Expanded {
-        loc(s.locale, "点击收起为紧凑胶囊", "點擊收合為精簡膠囊", "Click to collapse")
-    } else {
-        loc(s.locale, "点击展开灵动岛卡片", "點擊展開靈動島卡片", "Click to expand")
-    };
 
+    let stage_fill = fg.alpha(if s.dark { 0.03 } else { 0.025 });
     let mut stage = el()
         .key("island-right-live-capsule")
-        .w(stage_w)
-        .h(stage_h)
+        .w(stage_size.0)
+        .h(stage_size.1)
         .radius(16.0)
         .continuous_corners()
         .clip_rounded(16.0)
-        .border(1.0, fg.alpha(if s.dark { 0.12 } else { 0.10 }))
-        .child(gallery_misty_backdrop(stage_w, stage_h, s.dark, s.reduced, 5));
+        .fill(stage_fill)
+        .border(1.0, fg.alpha(if s.dark { 0.10 } else { 0.08 }))
+        .on_layout_tx(move |g: &mut Gallery, rect, tx: &mut Tx| {
+            let next = (rect[2].max(320.0), rect[3].max(LIVE_STAGE_MIN_H));
+            if (g.island_studio.preview_stage_size.0 - next.0).abs() > 0.5
+                || (g.island_studio.preview_stage_size.1 - next.1).abs() > 0.5
+            {
+                g.island_studio.preview_stage_size = next;
+                g.island_studio.live_island.canvas_size_dip = next;
+            }
+            tx.live_only();
+        });
 
     if !shape.is_edge_notch() {
         stage = stage.child(
             el().absolute(0.0, 0.0)
-                .w(stage_w)
+                .w(stage_size.0)
                 .h(20.0)
-                .fill(fg.alpha(if s.dark { 0.05 } else { 0.04 }))
+                .fill(fg.alpha(if s.dark { 0.04 } else { 0.035 }))
                 .inert(),
         );
     }
 
-    stage = stage
-        .child(
-            el().key("island-preview-stage-toggle")
-                .absolute(0.0, 0.0)
-                .size(stage_w, stage_h)
-                .role("button")
-                .label(toggle_lbl)
-                .hit()
-                .on_press(|g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.toggle_preview_expand();
-                    tx.wake_after(Duration::ZERO);
-                }),
-        )
-        .child(
-            el().absolute(0.0, 0.0)
-                .size(stage_w, stage_h)
-                .inert()
-                .child(nano_island_view(&preview_state)),
-        );
+    // Real interactive NanoIsland tree (no `.inert()`): supports hover/click expand & collapse,
+    // native page arrows/dots/wheel flip, real controls inside all 14 islands, IM side-wing click,
+    // and live GPU liquid-bridge detach & merge.
+    stage = stage.child(
+        el().key("island-preview-live-host")
+            .absolute(0.0, 0.0)
+            .size(stage_size.0, stage_size.1)
+            .child(nano_island_view(&island)),
+    );
 
-    if studio.preview_mode == GalleryIslandPreviewMode::Compact
-        && expand_t <= 0.1
-        && studio.settings.show_im_side_wing
-        && studio.settings.enable_messages
-    {
-        let main_rect = preview_state.current_capsule_rect_dip(stage_w, stage_h);
-        let wing_h = main_rect[3].max(28.0);
-        let wing_w = 36.0_f32;
-        let wing_x = (main_rect[0] + main_rect[2] + 6.0).min((stage_w - wing_w - 6.0).max(8.0));
-        let wing_y = main_rect[1];
-        stage = stage.child(
-            el().key("island-preview-im-side-wing")
-                .absolute(wing_x, wing_y)
-                .size(wing_w, wing_h)
-                .radius(wing_h * 0.5)
-                .role("button")
-                .label(loc(
-                    s.locale,
-                    "点击侧翼展开 IM 消息",
-                    "點擊側翼展開 IM 訊息",
-                    "Open IM Messages from side-wing",
-                ))
-                .hover(accent.alpha(0.18))
-                .hit()
-                .on_press(|g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.open_messages_from_side_wing();
-                    tx.wake_after(Duration::ZERO);
-                }),
-        );
+    if let Some(card) = &s.island_studio.preview_detached {
+        stage = stage.child(render_preview_detached_card(s, &island, card));
     }
 
-    if studio.preview_mode == GalleryIslandPreviewMode::Compact && expand_t <= 0.1 {
-        stage = stage.child(
-            row()
-                .key("island-preview-compact-hint")
-                .absolute(0.0, stage_h - 21.0)
-                .w(stage_w)
-                .h(18.0)
-                .center()
-                .inert()
-                .child(text(toggle_lbl).font(TextStyle::new(10.0, 520.0)).color(sub)),
-        );
-    }
-
-    if studio.selected_category.is_none()
-        && studio.preview_mode == GalleryIslandPreviewMode::Expanded
-        && expand_t > 0.6
-    {
-        let arrow_y = ((stage_h - 40.0) * 0.5).max(8.0);
-        let btn_bg = theme.window_bg().alpha(if s.dark { 0.52 } else { 0.70 });
-        stage = stage
+    let hint = loc(
+        s.locale,
+        "直接悬停或点击体验展开/收起 · 拖出或点分离体验液桥分离与融合",
+        "直接懸停或點按體驗展開/收合 · 拖出或點分離體驗液橋分離與融合",
+        "Hover or click to expand · Drag out or click detach for Liquid Bridge",
+    );
+    stage = stage.child(
+        row()
+            .key("island-preview-interact-hint")
+            .absolute(12.0, (stage_size.1 - 24.0).max(8.0))
+            .w((stage_size.0 - 24.0).max(80.0))
+            .h(18.0)
+            .center()
+            .inert()
             .child(
-                el().key("island-preview-stage-prev")
-                    .absolute(6.0, arrow_y)
-                    .size(22.0, 40.0)
-                    .radius(11.0)
-                    .center()
-                    .role("button")
-                    .label(loc(s.locale, "上一页", "上一頁", "Previous page"))
-                    .fill(btn_bg)
-                    .hover(accent.alpha(0.24))
-                    .hit()
-                    .on_press(|g: &mut Gallery, tx: &mut Tx| {
-                        g.island_studio.step_preview_page(-1);
-                        tx.wake_after(Duration::ZERO);
-                    })
-                    .child(icon(&MacIcon::CHEVRON_LEFT, 11.0).color(fg)),
-            )
-            .child(
-                el().key("island-preview-stage-next")
-                    .absolute((stage_w - 28.0).max(6.0), arrow_y)
-                    .size(22.0, 40.0)
-                    .radius(11.0)
-                    .center()
-                    .role("button")
-                    .label(loc(s.locale, "下一页", "下一頁", "Next page"))
-                    .fill(btn_bg)
-                    .hover(accent.alpha(0.24))
-                    .hit()
-                    .on_press(|g: &mut Gallery, tx: &mut Tx| {
-                        g.island_studio.step_preview_page(1);
-                        tx.wake_after(Duration::ZERO);
-                    })
-                    .child(icon(&MacIcon::CHEVRON_RIGHT, 11.0).color(fg)),
-            );
-    }
+                text(hint)
+                    .font(TextStyle::new(10.5, 480.0))
+                    .color(sub)
+                    .truncate(),
+            ),
+    );
+
     stage
 }
 
-fn render_stage_toolbar(s: &Gallery, theme: &MacTheme) -> El {
-    let studio = &s.island_studio;
-    let fg = fg_primary(s.dark);
-    let accent = theme.accent_color();
-    let is_compact = studio.preview_mode == GalleryIslandPreviewMode::Compact;
-    let is_expanded = studio.preview_mode == GalleryIslandPreviewMode::Expanded;
-    let is_bridge = studio.preview_mode == GalleryIslandPreviewMode::LiquidBridge;
-
-    let mode_pill = |key: &'static str, lbl: &'static str, active: bool, target: GalleryIslandPreviewMode| {
-        el().key(key)
-            .h(22.0)
-            .px(8.5)
-            .radius(11.0)
-            .center()
-            .role("button")
-            .label(lbl)
-            .fill(if active { accent } else { fg.alpha(if s.dark { 0.08 } else { 0.06 }) })
-            .hover(if active { accent.alpha(0.86) } else { fg.alpha(0.15) })
-            .hit()
-            .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                g.island_studio.set_preview_mode(target);
-                tx.wake_after(Duration::ZERO);
-            })
-            .child(
-                text(lbl)
-                    .font(TextStyle::new(10.5, if active { 620.0 } else { 520.0 }))
-                    .color(if active { Color::WHITE } else { fg }),
-            )
-    };
-
-    let bridge_lbl = loc(s.locale, "液桥预览", "液橋預覽", "Liquid Bridge");
-    let bridge_btn = el()
-        .key("island-preview-bridge-toggle")
-        .h(22.0)
-        .px(8.5)
-        .radius(11.0)
-        .center()
-        .role("button")
-        .label(bridge_lbl)
-        .fill(if is_bridge { accent } else { fg.alpha(if s.dark { 0.08 } else { 0.06 }) })
-        .hover(if is_bridge { accent.alpha(0.86) } else { fg.alpha(0.15) })
-        .hit()
-        .on_press(|g: &mut Gallery, tx: &mut Tx| {
-            g.island_studio.toggle_preview_bridge_demo();
-            tx.wake_after(Duration::ZERO);
-        })
-        .child(
-            text(bridge_lbl)
-                .font(TextStyle::new(10.5, if is_bridge { 620.0 } else { 520.0 }))
-                .color(if is_bridge { Color::WHITE } else { fg }),
-        );
-
-    let mut bar = row()
-        .key("island-preview-toolbar")
-        .w_full()
-        .center_y()
-        .gap(5.0)
-        .child(mode_pill(
-            "island-preview-mode-compact",
-            loc(s.locale, "紧凑胶囊", "精簡膠囊", "Compact"),
-            is_compact,
-            GalleryIslandPreviewMode::Compact,
-        ))
-        .child(mode_pill(
-            "island-preview-mode-expanded",
-            loc(s.locale, "展开卡片", "展開卡片", "Expanded"),
-            is_expanded,
-            GalleryIslandPreviewMode::Expanded,
-        ))
-        .child(bridge_btn)
-        .child(spacer());
-
-    if studio.selected_category.is_none() && is_expanded {
-        let step_btn = |key: &'static str, lbl: &'static str, ic: &'static rune::Icon, delta: isize| {
-            el().key(key)
-                .size(22.0, 22.0)
-                .radius(11.0)
-                .center()
-                .role("button")
-                .label(lbl)
-                .fill(fg.alpha(0.08))
-                .hover(accent.alpha(0.20))
-                .hit()
-                .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.step_preview_page(delta);
-                    tx.wake_after(Duration::ZERO);
-                })
-                .child(icon(ic, 10.5).color(fg))
-        };
-        bar = bar
-            .child(step_btn(
-                "island-preview-page-prev",
-                loc(s.locale, "上一页", "上一頁", "Previous page"),
-                &MacIcon::CHEVRON_LEFT,
-                -1,
-            ))
-            .child(step_btn(
-                "island-preview-page-next",
-                loc(s.locale, "下一页", "下一頁", "Next page"),
-                &MacIcon::CHEVRON_RIGHT,
-                1,
-            ));
-    }
-    bar
-}
-
-fn render_overview_page_jump_strip(s: &Gallery) -> El {
-    let fg = fg_primary(s.dark);
-    let sub = fg_secondary(s.dark);
-    let enabled_pages = s.island_studio.enabled_preview_pages();
-    let active_page = s.island_studio.active_preview_page_id();
-
-    let mut rows = col().key("island-preview-page-strip").w_full().gap(4.0);
-    for chunk in enabled_pages.chunks(7) {
-        let mut line = row().w_full().gap(3.0).center();
-        for page_id in chunk {
-            let Some(cat) = IslandCatalogCategory::from_page_id(page_id) else {
-                continue;
-            };
-            let selected = page_id == &active_page;
-            let pill_accent = catalog_accent_color(cat.accent_rgb(), s.dark);
-            let target_id = cat.page_id();
-            line = line.child(
-                el().key(format!("island-preview-page-pill-{}", cat.key_slug()))
-                    .h(19.0)
-                    .px(5.5)
-                    .radius(9.5)
-                    .center()
-                    .role("tab")
-                    .label(cat.label(s.locale))
-                    .fill(if selected {
-                        pill_accent
-                    } else {
-                        fg.alpha(if s.dark { 0.08 } else { 0.06 })
-                    })
-                    .hover(if selected { pill_accent.alpha(0.88) } else { fg.alpha(0.14) })
-                    .hit()
-                    .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                        g.island_studio.select_preview_page(target_id, None);
-                        tx.wake_after(Duration::ZERO);
-                    })
-                    .child(
-                        text(cat.short_label(s.locale))
-                            .font(TextStyle::new(9.0, if selected { 640.0 } else { 520.0 }))
-                            .color(if selected { Color::WHITE } else { sub }),
-                    ),
-            );
-        }
-        rows = rows.child(line);
-    }
-    rows
-}
-
-fn render_bridge_gap_bar(s: &Gallery, theme: &MacTheme) -> El {
-    let fg = fg_primary(s.dark);
-    let sub = fg_secondary(s.dark);
-    let accent = theme.accent_color();
-    let cur_gap = s.island_studio.bridge_gap_dip.round() as i32;
-    let presets: [(&'static str, f32); 4] = [
-        (loc(s.locale, "紧贴", "緊貼", "Close"), 10.0),
-        (loc(s.locale, "拉丝", "拉絲", "Bridge"), 24.0),
-        (loc(s.locale, "临界", "臨界", "Stretch"), 54.0),
-        (loc(s.locale, "分离", "分離", "Split"), 84.0),
-    ];
-
-    let mut bar = row()
-        .key("island-preview-bridge-bar")
-        .w_full()
-        .px(8.0)
-        .py(4.0)
-        .gap(5.0)
-        .radius(10.0)
-        .fill(fg.alpha(if s.dark { 0.06 } else { 0.05 }))
-        .center_y()
-        .child(
-            text(format!("{} {cur_gap}", loc(s.locale, "液桥距离", "液橋距離", "Bridge Gap")))
-                .font(TextStyle::new(10.5, 580.0).features("'tnum' 1"))
-                .color(sub),
-        )
-        .child(spacer());
-
-    for (idx, (lbl, gap)) in presets.into_iter().enumerate() {
-        let active = (s.island_studio.bridge_gap_dip - gap).abs() < 6.0;
-        bar = bar.child(
-            el().key(format!("island-bridge-preset-{idx}"))
-                .h(20.0)
-                .px(7.0)
-                .radius(10.0)
-                .center()
-                .role("button")
-                .label(lbl)
-                .fill(if active { accent } else { fg.alpha(0.08) })
-                .hover(if active { accent.alpha(0.86) } else { fg.alpha(0.15) })
-                .hit()
-                .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.set_preview_bridge_gap(gap);
-                    tx.wake_after(Duration::ZERO);
-                })
-                .child(
-                    text(lbl)
-                        .font(TextStyle::new(10.0, if active { 620.0 } else { 500.0 }))
-                        .color(if active { Color::WHITE } else { fg }),
-                ),
-        );
-    }
-    bar
-}
-
-fn render_media_waveform_strip(s: &Gallery, theme: &MacTheme) -> El {
-    let fg = fg_primary(s.dark);
-    let sub = fg_secondary(s.dark);
-    let accent = theme.accent_color();
-    let cfg = &s.island_studio.settings;
-    let playing = s.island_studio.preview_media_playing;
-    let play_lbl = if playing {
-        loc(s.locale, "波形：播放", "波形：播放", "Wave: Live")
-    } else {
-        loc(s.locale, "波形：暂停", "波形：暫停", "Wave: Paused")
-    };
-    let play_ic = if playing { &MacIcon::PAUSE } else { &MacIcon::PLAY };
-    let lyric_meta = format!("{}pt · {:+}ms", cfg.media_lyric_font_size, cfg.media_lyric_offset_ms);
+fn render_island_preview_footer(s: &Gallery, fg: Color, theme: &MacTheme) -> El {
+    let save_lbl = loc(s.locale, "保存", "儲存", "Save");
+    let cancel_lbl = Label::Cancel.text(s.locale);
+    let btn_font = MacTypography::style(MacTextRole::Body, false);
     row()
-        .key("island-preview-subtab-strip")
+        .key("gallery-island-preview-footer")
         .w_full()
-        .px(8.0)
-        .py(4.0)
-        .gap(6.0)
-        .radius(10.0)
-        .fill(fg.alpha(if s.dark { 0.06 } else { 0.045 }))
+        .gap(10.0)
         .center_y()
-        .child(
-            text(lyric_meta)
-                .font(TextStyle::new(10.0, 580.0).features("'tnum' 1"))
-                .color(sub),
-        )
         .child(spacer())
         .child(
             row()
-                .key("island-preview-media-play-toggle")
-                .h(20.0)
-                .px(8.0)
-                .gap(4.0)
-                .radius(10.0)
+                .key("gallery-island-cancel")
+                .size(76.0, 32.0)
                 .center()
                 .role("button")
-                .label(play_lbl)
-                .fill(if playing { accent } else { fg.alpha(0.09) })
-                .hover(if playing { accent.alpha(0.86) } else { fg.alpha(0.16) })
-                .hit()
+                .label(cancel_lbl)
+                .radius(16.0)
+                .fill(fg.alpha(0.07))
+                .hover(fg.alpha(0.13))
                 .on_press(|g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio.preview_media_playing = !g.island_studio.preview_media_playing;
-                    tx.wake_after(Duration::ZERO);
+                    g.island_studio.discard_draft();
+                    tx.close_window();
                 })
-                .child(icon(play_ic, 9.5).color(if playing { Color::WHITE } else { fg }))
-                .child(
-                    text(play_lbl)
-                        .font(TextStyle::new(10.0, 580.0))
-                        .color(if playing { Color::WHITE } else { fg }),
-                ),
+                .child(text(cancel_lbl).font(btn_font).color(fg)),
         )
-}
-
-fn render_subtab_strip(s: &Gallery, theme: &MacTheme) -> Option<El> {
-    let studio = &s.island_studio;
-    if studio.preview_mode == GalleryIslandPreviewMode::LiquidBridge {
-        return Some(render_bridge_gap_bar(s, theme));
-    }
-    if studio.preview_mode != GalleryIslandPreviewMode::Expanded {
-        return None;
-    }
-
-    let fg = fg_primary(s.dark);
-    let sub = fg_secondary(s.dark);
-    let accent = theme.accent_color();
-    let active_page = studio.active_preview_page_id();
-
-    if active_page == ISLAND_PAGE_MEDIA {
-        return Some(render_media_waveform_strip(s, theme));
-    }
-
-    let (current_tab, items): (u8, Vec<(&'static str, u8)>) = match active_page.as_str() {
-        ISLAND_PAGE_CALENDAR => (
-            studio.preview_subtabs.calendar_view_mode,
-            vec![
-                (loc(s.locale, "月历分栏", "月曆分欄", "Month"), 0),
-                (loc(s.locale, "日程列表", "行程清單", "List"), 1),
-            ],
-        ),
-        ISLAND_PAGE_TODOS => (
-            studio.preview_subtabs.todo_sort_mode,
-            vec![
-                (loc(s.locale, "原始排序", "原始排序", "Manual"), 0),
-                (loc(s.locale, "提醒时间", "提醒時間", "By Time"), 1),
-            ],
-        ),
-        ISLAND_PAGE_HEALTH => (
-            match studio.preview_subtabs.health_kind {
-                HealthKind::Water => 0,
-                HealthKind::Sedentary => 1,
-                HealthKind::EyeCare => 2,
-            },
-            vec![
-                (loc(s.locale, "喝水", "喝水", "Water"), 0),
-                (loc(s.locale, "久坐", "久坐", "Stand"), 1),
-                (loc(s.locale, "护眼", "護眼", "Eye"), 2),
-            ],
-        ),
-        ISLAND_PAGE_MAIL => (
-            studio.preview_subtabs.mail_filter,
-            vec![
-                (loc(s.locale, "全部", "全部", "All"), 0),
-                (loc(s.locale, "未读", "未讀", "Unread"), 1),
-                (loc(s.locale, "回收站", "垃圾桶", "Trash"), 2),
-            ],
-        ),
-        ISLAND_PAGE_PERFORMANCE => (
-            studio.preview_subtabs.perf_tab,
-            vec![
-                (loc(s.locale, "硬件总览", "硬體總覽", "Overview"), 0),
-                (loc(s.locale, "进程/端口", "程序/連接埠", "Procs/Ports"), 1),
-            ],
-        ),
-        _ => return None,
-    };
-
-    let page_title = island_v2_page_title(&active_page, s.locale);
-    let mut strip = row()
-        .key("island-preview-subtab-strip")
-        .w_full()
-        .px(8.0)
-        .py(4.0)
-        .gap(5.0)
-        .radius(10.0)
-        .fill(fg.alpha(if s.dark { 0.06 } else { 0.045 }))
-        .center_y()
         .child(
-            text(page_title)
-                .font(TextStyle::new(10.5, 600.0))
-                .color(sub)
-                .truncate(),
-        )
-        .child(spacer());
-
-    for (label, tab_idx) in items {
-        let active = current_tab == tab_idx;
-        let page_owned = active_page.clone();
-        strip = strip.child(
-            el().key(format!("island-preview-subtab-{tab_idx}"))
-                .h(20.0)
-                .px(7.5)
-                .radius(10.0)
+            row()
+                .key("gallery-island-save")
+                .size(80.0, 32.0)
                 .center()
-                .role("tab")
-                .label(label)
-                .fill(if active { accent } else { fg.alpha(0.08) })
-                .hover(if active { accent.alpha(0.86) } else { fg.alpha(0.15) })
-                .hit()
-                .on_press(move |g: &mut Gallery, tx: &mut Tx| {
-                    g.island_studio
-                        .set_active_preview_subtab(&page_owned, tab_idx);
-                    tx.wake_after(Duration::ZERO);
+                .role("button")
+                .label(save_lbl)
+                .radius(16.0)
+                .fill(theme.accent_color())
+                .hover(theme.accent_color().alpha(0.88))
+                .on_press(|g: &mut Gallery, tx: &mut Tx| {
+                    g.island_studio.commit_draft();
+                    if let Some(save) = &g.save {
+                        match save(&g.draft) {
+                            Ok(()) => tx.close_window(),
+                            Err(error) => g.error = Some(error),
+                        }
+                    } else {
+                        tx.close_window();
+                    }
                 })
-                .child(
-                    text(label)
-                        .font(TextStyle::new(10.0, if active { 620.0 } else { 500.0 }))
-                        .color(if active { Color::WHITE } else { fg }),
-                ),
-        );
-    }
-    Some(strip)
+                .child(text(save_lbl).font(btn_font).color(Color::WHITE)),
+        )
 }
 
-/// Renders the right live preview pane of the NanoIsland 1:1 workbench.
+/// Renders the right-hand NanoIsland live interactive preview pane:
+/// clean Original-Card backdrop, top-right material switcher, scrollable single full-stage real
+/// interactive NanoIsland, and bottom `取消 / 保存` buttons.
 pub(super) fn render_right_preview_pane(
     s: &Gallery,
     preview_w: f32,
@@ -624,66 +471,53 @@ pub(super) fn render_right_preview_pane(
     theme: &MacTheme,
 ) -> El {
     let fg = fg_primary(s.dark);
-    let sub = fg_secondary(s.dark);
     let accent = theme.accent_color();
     let enabled = s.island_studio.settings.enabled;
-    let enabled_pages_count = s.island_studio.active_enabled_pages().len();
-    let total_pages = IslandCatalogCategory::ALL.len();
+    let title = loc(s.locale, "灵动岛预览", "靈動島預覽", "NanoIsland Preview");
     let toggle_lbl = if enabled {
-        loc(s.locale, "已启用", "已啟用", "Enabled")
+        loc(s.locale, "已开启", "已開啟", "On")
     } else {
-        loc(s.locale, "未启用", "未啟用", "Off")
+        loc(s.locale, "未开启", "未開啟", "Off")
     };
     let (tog_bg, tog_hover, tog_ink) = if enabled {
         (accent, accent.alpha(0.86), Color::WHITE)
     } else {
-        (fg.alpha(0.09), fg.alpha(0.16), fg)
+        (fg.alpha(0.08), fg.alpha(0.15), fg)
     };
-    let appearance_lbl = loc(s.locale, "外观设置…", "外觀設定…", "Appearance…");
+
+    let material_labels = [
+        Label::IslandStyleGlass.text(s.locale),
+        loc(s.locale, "纯黑", "純黑", "Black"),
+        Label::IslandStyleFrosted.text(s.locale),
+    ];
+    let selected_material = (s.island_studio.settings.style_mode as usize).min(2);
+    let material_switcher = MacSegmentedControl::new(&material_labels, Some(selected_material))
+        .key("island-preview-material-segment")
+        .label(Label::IslandStyleMode.text(s.locale))
+        .size(ControlSize::Small)
+        .on_select_tx(|g: &mut Gallery, idx, tx: &mut Tx| {
+            g.island_studio.settings.style_mode = (idx as u32).min(2);
+            g.island_studio.mark_draft_changed();
+            tx.wake_after(Duration::ZERO);
+        })
+        .build(theme);
 
     let header = row()
+        .key("island-preview-header")
         .w_full()
         .center_y()
         .gap(6.0)
         .child(
-            text(Label::NanoIslandGroup.text(s.locale))
-                .font(TextStyle::new(14.5, 650.0))
-                .color(fg),
-        )
-        .child(
-            text(format!("{enabled_pages_count}/{total_pages}"))
-                .font(TextStyle::new(11.0, 540.0).features("'tnum' 1"))
-                .color(sub),
-        )
-        .child(spacer())
-        .child(
-            row()
-                .key("island-open-appearance-link")
-                .h(22.0)
-                .px(7.0)
-                .radius(8.0)
-                .center()
-                .gap(4.0)
-                .role("button")
-                .label(appearance_lbl)
-                .hover(fg.alpha(0.09))
-                .hit()
-                .on_press(|g: &mut Gallery| {
-                    g.island_studio
-                        .emit_action(GalleryIslandAction::OpenIslandSettings);
-                })
-                .child(icon(&MacIcon::SLIDERS_HORIZONTAL, 10.5).color(accent))
-                .child(
-                    text(appearance_lbl)
-                        .font(TextStyle::new(10.5, 560.0))
-                        .color(accent),
-                ),
+            text(title)
+                .font(TextStyle::new(14.0, 650.0))
+                .color(fg)
+                .truncate(),
         )
         .child(
             row()
                 .key("island-quick-enable-pill")
                 .h(22.0)
-                .px(9.0)
+                .px(8.5)
                 .radius(11.0)
                 .center()
                 .role("switch")
@@ -691,49 +525,71 @@ pub(super) fn render_right_preview_pane(
                 .fill(tog_bg)
                 .hover(tog_hover)
                 .hit()
-                .on_press(|g: &mut Gallery| {
+                .on_press(|g: &mut Gallery, tx: &mut Tx| {
                     g.island_studio.settings.enabled = !g.island_studio.settings.enabled;
-                    g.island_studio.emit_update();
+                    g.island_studio.mark_draft_changed();
+                    tx.wake_after(Duration::ZERO);
                 })
                 .child(text(toggle_lbl).font(TextStyle::new(10.5, 600.0)).color(tog_ink)),
-        );
+        )
+        .child(spacer())
+        .child(material_switcher);
 
-    const INSET_T: f32 = 12.0;
+    const INSET_T: f32 = 14.0;
     const INSET_R: f32 = 14.0;
     const INSET_B: f32 = 14.0;
     const STAGE_RADIUS: f32 = 22.0;
 
     let card_w = (preview_w - INSET_R).max(1.0);
     let card_h = (body_h - INSET_T - INSET_B).max(1.0);
-    let stage_w = (card_w - 28.0).max(336.0);
+    let stage_w = (card_w - 32.0).max(320.0);
+    let viewport_stage_h = (card_h - 116.0).max(LIVE_STAGE_MIN_H);
+    let plain_fill = fg.alpha(if s.dark { 0.05 } else { 0.035 });
+
+    let stage_scroll = col()
+        .key("gallery-island-preview-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .scroll_fade(ScrollFade::feather(14.0))
+        .child(
+            col()
+                .w_full()
+                .pb(8.0)
+                .child(render_live_island_stage(s, stage_w, viewport_stage_h)),
+        );
+
     let mut pane = col()
         .key("gallery-island-preview-pane")
         .w(card_w)
         .h(card_h)
         .min_h(0.0)
-        .px(14.0)
-        .py(12.0)
-        .gap(8.0)
+        .padding(16.0)
+        .gap(12.0)
         .radius(STAGE_RADIUS)
         .continuous_corners()
         .clip_rounded(STAGE_RADIUS)
+        .fill(plain_fill)
         .border(1.0, gallery_preview_stage_rim(s.dark, s.reduced))
-        .child(gallery_misty_backdrop(card_w, card_h, s.dark, s.reduced, 0))
+        .wheel_scrolls("gallery-island-preview-scroll")
         .child(header)
-        .child(render_live_island_stage(s, stage_w, theme))
-        .child(render_stage_toolbar(s, theme));
+        .child(stage_scroll);
 
-    if s.island_studio.selected_category.is_none()
-        && s.island_studio.preview_mode == GalleryIslandPreviewMode::Expanded
-    {
-        pane = pane.child(render_overview_page_jump_strip(s));
+    if let Some(err) = &s.error {
+        pane = pane.child(
+            text(err.clone())
+                .font(MacTypography::style(MacTextRole::Body, false))
+                .color(fg),
+        );
     }
-    if let Some(subtab_bar) = render_subtab_strip(s, theme) {
-        pane = pane.child(subtab_bar);
-    }
+    let pane = pane.child(render_island_preview_footer(s, fg, theme));
 
-    let pane = pane.child(render_full_cards_section(s, stage_w, theme));
-    let mut frame = el().w(card_w).h(card_h).radius(STAGE_RADIUS).continuous_corners();
+    let mut frame = el()
+        .w(card_w)
+        .h(card_h)
+        .radius(STAGE_RADIUS)
+        .continuous_corners();
     if !s.reduced {
         frame = frame.shadow(4.0, 18.0, gallery_preview_stage_shadow(s.dark));
     }

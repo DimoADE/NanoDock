@@ -10,8 +10,9 @@
 
 use crate::Result;
 use crate::hit_test::{
-    ClickThroughSubclass, DockSurfaceEventHook, InteractiveHitRegions, RectPx,
+    ClickThroughSubclass, DockSurfaceEventHook, InteractiveHitRegions, RectPx, RepositionGuard,
 };
+use crate::layered_input_mask::{enable_layered_input_mask, publish_input_mask};
 use crate::window_style::{
     configure_home_indicator_window, get_hwnd_dpi_scale, hide_home_indicator_window,
     show_home_indicator_window,
@@ -25,23 +26,64 @@ pub struct HomeIndicatorSurfaceController {
     click_through: ClickThroughSubclass,
     visible: bool,
     last_rect_px: Option<RectPx>,
+    last_interactive_rect: Option<Option<RectPx>>,
 }
 
-/// Win32 show/hide action prepared inside `HomeIndicatorSurfaceController` and executed **outside**
-/// all locks via [`HomeIndicatorSurfaceAction::apply_unlocked`].
+/// Win32 show/hide/input-mask action prepared inside `HomeIndicatorSurfaceController` and executed
+/// **outside** all locks via [`HomeIndicatorSurfaceAction::apply_unlocked`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeIndicatorSurfaceAction {
     None,
-    Show { hwnd: isize, rect: RectPx },
-    Hide { hwnd: isize },
+    Show {
+        hwnd: isize,
+        rect: RectPx,
+        interactive_rect: Option<RectPx>,
+    },
+    UpdateInputMask {
+        hwnd: isize,
+        rect: RectPx,
+        interactive_rect: Option<RectPx>,
+    },
+    Hide {
+        hwnd: isize,
+    },
 }
 
 impl HomeIndicatorSurfaceAction {
-    /// Applies the Win32 `SetWindowPos` / `ShowWindow` operation cleanly with zero locks held.
+    /// Applies the Win32 `UpdateLayeredWindow` / `SetWindowPos` / `ShowWindow` operation cleanly
+    /// with zero locks held.
     pub fn apply_unlocked(self) -> Result<()> {
         match self {
             Self::None => Ok(()),
-            Self::Show { hwnd, rect } => show_home_indicator_window(hwnd, rect),
+            Self::Show {
+                hwnd,
+                rect,
+                interactive_rect,
+            } => {
+                {
+                    let _reposition_guard = RepositionGuard::enter(hwnd);
+                    publish_input_mask(
+                        hwnd,
+                        rect,
+                        interactive_rect.as_slice(),
+                        "UpdateLayeredWindow(home_indicator)",
+                    )?;
+                }
+                show_home_indicator_window(hwnd, rect)
+            }
+            Self::UpdateInputMask {
+                hwnd,
+                rect,
+                interactive_rect,
+            } => {
+                let _reposition_guard = RepositionGuard::enter(hwnd);
+                publish_input_mask(
+                    hwnd,
+                    rect,
+                    interactive_rect.as_slice(),
+                    "UpdateLayeredWindow(home_indicator)",
+                )
+            }
             Self::Hide { hwnd } => hide_home_indicator_window(hwnd),
         }
     }
@@ -51,6 +93,7 @@ impl HomeIndicatorSurfaceController {
     /// Configures styles, installs zero-polling `ClickThroughSubclass`, and starts hidden (`0 fps`).
     pub fn attach(hwnd: isize, on_event: Option<DockSurfaceEventHook>) -> Result<Self> {
         configure_home_indicator_window(hwnd)?;
+        enable_layered_input_mask(hwnd, "HomeIndicatorSurfaceController::attach")?;
         let dpi_scale = get_hwnd_dpi_scale(hwnd).max(0.5);
         let hit_regions = InteractiveHitRegions::new();
         hit_regions.set_click_through_all(true);
@@ -69,6 +112,7 @@ impl HomeIndicatorSurfaceController {
             click_through,
             visible: false,
             last_rect_px: None,
+            last_interactive_rect: None,
         })
     }
 
@@ -101,12 +145,21 @@ impl HomeIndicatorSurfaceController {
             .set_interactive_client_rect(interactive_client_rect);
 
         let need_swp = !self.visible || self.last_rect_px != Some(window_rect_px);
+        let need_mask = need_swp || self.last_interactive_rect != Some(interactive_client_rect);
         self.visible = true;
         self.last_rect_px = Some(window_rect_px);
+        self.last_interactive_rect = Some(interactive_client_rect);
         if need_swp {
             HomeIndicatorSurfaceAction::Show {
                 hwnd: self.hwnd,
                 rect: window_rect_px,
+                interactive_rect: interactive_client_rect,
+            }
+        } else if need_mask {
+            HomeIndicatorSurfaceAction::UpdateInputMask {
+                hwnd: self.hwnd,
+                rect: window_rect_px,
+                interactive_rect: interactive_client_rect,
             }
         } else {
             HomeIndicatorSurfaceAction::None
@@ -119,11 +172,31 @@ impl HomeIndicatorSurfaceController {
         self.click_through.set_interactive_client_rect(None);
     }
 
+    /// Same as [`Self::prepare_release_hit_keep_visible`], additionally returning an unlocked
+    /// [`HomeIndicatorSurfaceAction::UpdateInputMask`] so cross-process clicks pass through
+    /// immediately during fadeout animations.
+    pub fn prepare_release_hit_keep_visible_action(&mut self) -> HomeIndicatorSurfaceAction {
+        self.click_through.set_interactive_client_rect(None);
+        if self.visible
+            && let Some(rect) = self.last_rect_px
+            && self.last_interactive_rect != Some(None)
+        {
+            self.last_interactive_rect = Some(None);
+            return HomeIndicatorSurfaceAction::UpdateInputMask {
+                hwnd: self.hwnd,
+                rect,
+                interactive_rect: None,
+            };
+        }
+        HomeIndicatorSurfaceAction::None
+    }
+
     /// Prepares full hidden state (`HTTRANSPARENT` + `WM_PAINT` suppressed) and returns
     /// [`HomeIndicatorSurfaceAction::Hide`] if currently visible, to execute **after dropping locks**.
     pub fn prepare_hide_action(&mut self) -> HomeIndicatorSurfaceAction {
         self.click_through.set_interactive_client_rect(None);
         self.click_through.set_paint_suppressed(true);
+        self.last_interactive_rect = None;
         if self.visible {
             self.visible = false;
             self.last_rect_px = None;
@@ -229,7 +302,7 @@ mod tests {
         assert_ne!(ex_style & WS_EX_TOPMOST.0, 0, "must have WS_EX_TOPMOST");
         assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0, "must have WS_EX_TOOLWINDOW");
         assert_ne!(ex_style & WS_EX_NOACTIVATE.0, 0, "must have WS_EX_NOACTIVATE");
-        assert_eq!(ex_style & WS_EX_LAYERED.0, 0, "must NOT set WS_EX_LAYERED");
+        assert_ne!(ex_style & WS_EX_LAYERED.0, 0, "need per-pixel layered input coverage");
         assert_eq!(ex_style & WS_EX_TRANSPARENT.0, 0, "must NOT set WS_EX_TRANSPARENT");
 
         // WM_MOUSEACTIVATE unconditionally returns MA_NOACTIVATE.

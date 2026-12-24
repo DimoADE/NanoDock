@@ -103,6 +103,10 @@ impl Drop for OwnedGdiObj {
 }
 
 impl StageDragVisualState {
+    pub(super) fn clear_gpu_caches(&mut self) {
+        self.overflow_badges.clear();
+    }
+
     pub(super) fn pill_overflow_badge(
         &mut self,
         device: &ID3D11Device,

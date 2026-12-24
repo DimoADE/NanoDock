@@ -428,7 +428,7 @@ fn live_island_surface_controller_styles_hit_regions_bounds_dedup_and_hide() {
     assert_ne!(ex_style & WS_EX_TOPMOST.0, 0, "must set WS_EX_TOPMOST");
     assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0, "must set WS_EX_TOOLWINDOW");
     assert_ne!(ex_style & WS_EX_NOACTIVATE.0, 0, "must set WS_EX_NOACTIVATE");
-    assert_eq!(ex_style & WS_EX_LAYERED.0, 0, "must NEVER set WS_EX_LAYERED on HostBackdrop island");
+    assert_ne!(ex_style & WS_EX_LAYERED.0, 0, "need per-pixel layered input coverage");
     assert_eq!(ex_style & WS_EX_TRANSPARENT.0, 0, "must NOT set WS_EX_TRANSPARENT");
 
     // WM_MOUSEACTIVATE unconditionally returns MA_NOACTIVATE.
@@ -1308,4 +1308,182 @@ fn apply_oled_shift_for_edge_px_zeros_attached_axis_when_flush_to_edge() {
         apply_oled_shift_for_edge_px(left_flush, 3, -2, IslandDockEdge::LeftVertical, false, mon),
         RectPx::new(3, 398, 51, 618)
     );
+}
+
+#[test]
+fn live_island_surface_passes_cross_thread_window_from_point_through_transparent_canvas() {
+    use std::sync::mpsc;
+    use std::thread;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, HWND_TOPMOST, MSG, PostThreadMessageW, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SetWindowPos, TranslateMessage, WM_QUIT, WindowFromPoint,
+    };
+
+    let win_rect = RectPx::new(640, 260, 960, 380);
+    let (tx, rx) = mpsc::channel::<(u32, isize)>();
+    let bg_thread = thread::spawn(move || {
+        let tid = unsafe { GetCurrentThreadId() };
+        let hinstance = unsafe { GetModuleHandleW(None).expect("GetModuleHandleW") };
+        let bg_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("shell-compositor-test-island-bg"),
+                WS_POPUP,
+                win_rect.left,
+                win_rect.top,
+                win_rect.width(),
+                win_rect.height(),
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("CreateWindowExW bg")
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                bg_hwnd,
+                Some(HWND_TOPMOST),
+                win_rect.left,
+                win_rect.top,
+                win_rect.width(),
+                win_rect.height(),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        tx.send((tid, bg_hwnd.0 as isize)).expect("send bg hwnd");
+        let mut msg = MSG::default();
+        while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(bg_hwnd);
+        }
+    });
+
+    let (bg_tid, bg_raw) = rx.recv().expect("recv bg hwnd");
+    let island_hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-island-cross-thread"),
+            WS_POPUP,
+            win_rect.left,
+            win_rect.top,
+            win_rect.width(),
+            win_rect.height(),
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW island")
+    };
+
+    let ctrl = IslandSurfaceController::attach(island_hwnd.0 as isize, BackdropStyle::clear_glass())
+        .expect("attach IslandSurfaceController");
+    // Only [40..180, 20..60] is interactive; surrounding shadow/headroom canvas is click-through.
+    ctrl.update_hit_regions(vec![RectPx::new(40, 20, 180, 60)]);
+    ctrl.set_bounds_px(win_rect, true).expect("show island");
+
+    let probe_from_other_thread = |pt: POINT| -> isize {
+        thread::spawn(move || unsafe { WindowFromPoint(pt).0 as isize })
+            .join()
+            .expect("probe WindowFromPoint")
+    };
+
+    let pill_pt = POINT { x: win_rect.left + 100, y: win_rect.top + 40 };
+    let air_pt = POINT { x: win_rect.left + 20, y: win_rect.top + 95 };
+    assert_eq!(
+        probe_from_other_thread(pill_pt),
+        island_hwnd.0 as isize,
+        "interactive capsule must catch cross-thread input"
+    );
+    assert_eq!(
+        probe_from_other_thread(air_pt),
+        bg_raw,
+        "transparent canvas air must pass cross-thread WindowFromPoint through to underlying window"
+    );
+
+    ctrl.set_click_through_all(true);
+    assert_eq!(
+        probe_from_other_thread(pill_pt),
+        bg_raw,
+        "set_click_through_all(true) must pass cross-thread input through everywhere"
+    );
+
+    ctrl.set_click_through_all(false);
+    assert_eq!(
+        probe_from_other_thread(pill_pt),
+        island_hwnd.0 as isize,
+        "set_click_through_all(false) must restore capsule hit-testing"
+    );
+
+    drop(ctrl);
+    unsafe {
+        let _ = DestroyWindow(island_hwnd);
+        let _ = PostThreadMessageW(bg_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+    }
+    let _ = bg_thread.join();
+}
+
+#[test]
+fn live_island_surface_set_animating_defers_mask_shrink_and_flushes_on_settle() {
+    let win_rect = RectPx::new(500, 200, 820, 320);
+    let hwnd = unsafe {
+        let hi = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-island-animating"),
+            WS_POPUP,
+            win_rect.left, win_rect.top, win_rect.width(), win_rect.height(),
+            None, None, Some(hi.into()), None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let mut ctrl = IslandSurfaceController::attach(hwnd.0 as isize, BackdropStyle::clear_glass())
+        .expect("attach");
+    assert!(!ctrl.is_animating());
+    ctrl.update_hit_regions(vec![RectPx::new(20, 10, 260, 70)]);
+    ctrl.set_bounds_px(win_rect, true).expect("show");
+    ctrl.sync_backdrop_regions(
+        &[BackdropRegion::new(20.0, 10.0, 240.0, 60.0, 20.0)],
+        BackdropStyle::clear_glass(),
+        true,
+    )
+    .expect("sync backdrop");
+    if let Some(bd) = ctrl.backdrop() {
+        assert!(bd.uses_squircle_clip());
+    }
+
+    ctrl.set_animating(true);
+    assert!(ctrl.is_animating());
+    ctrl.update_hit_regions(vec![RectPx::new(60, 10, 220, 70)]);
+    ctrl.sync_backdrop_regions(
+        &[BackdropRegion::new(60.0, 10.0, 160.0, 60.0, 20.0)],
+        BackdropStyle::clear_glass(),
+        true,
+    )
+    .expect("sync backdrop animating");
+    if let Some(bd) = ctrl.backdrop() {
+        assert!(bd.is_animating() && !bd.uses_squircle_clip());
+    }
+
+    ctrl.set_animating(false);
+    assert!(!ctrl.is_animating());
+    if let Some(bd) = ctrl.backdrop() {
+        assert!(!bd.is_animating() && bd.uses_squircle_clip());
+    }
+
+    drop(ctrl);
+    unsafe { let _ = DestroyWindow(hwnd); }
 }

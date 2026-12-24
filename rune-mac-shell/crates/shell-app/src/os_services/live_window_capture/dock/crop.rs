@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 
 use super::super::d3d11::create_staging_texture;
 use super::super::frame::{compute_visible_crop, query_window_raw_and_extended_rects};
-use super::super::readback::bgra_buffer_has_any_alpha;
+use super::super::readback::{bgra_buffer_has_any_alpha, check_frame_region_has_alpha};
 use super::Target;
 
 /// Returns the active physical glass rectangle to cover, falling back to the full target window.
@@ -223,19 +223,55 @@ impl RemoteFrameGuard {
     }
 }
 
+/// Empty-frame validation policy for [`WindowComposer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FrameGuardMode {
+    /// No readback guard (used only in tests contrasting raw unguarded copies).
+    #[cfg(test)]
+    Disabled,
+    /// Local GPU / iGPU first-frame guard: rejects all-zero initial frames until the WGC session
+    /// produces at least one non-zero alpha frame (`confirmed_visible = true`), then switches to
+    /// the zero-readback fast path for all subsequent frames.
+    FirstFrameUntilVisible,
+    /// RDP / remote session guard: validates every frame's glass-overlap row so transient empty
+    /// WGC copies never overwrite a valid cached texture.
+    EveryFrame,
+}
+
 /// Retains the latest WGC window frame so window drags can re-crop on the GPU immediately
 /// without tearing down or waiting for a new WGC frame.
 pub(super) struct WindowComposer {
     cached: Option<(ID3D11Texture2D, [u32; 2])>,
+    mode: FrameGuardMode,
+    confirmed_visible: bool,
     guard: Option<RemoteFrameGuard>,
 }
 
 impl WindowComposer {
-    pub(super) fn new(guard_empty_frames: bool) -> Self {
+    pub(super) fn new(guard_every_frame: bool) -> Self {
+        Self::with_mode(if guard_every_frame {
+            FrameGuardMode::EveryFrame
+        } else {
+            FrameGuardMode::FirstFrameUntilVisible
+        })
+    }
+
+    pub(super) fn with_mode(mode: FrameGuardMode) -> Self {
+        let needs_guard = matches!(
+            mode,
+            FrameGuardMode::FirstFrameUntilVisible | FrameGuardMode::EveryFrame
+        );
         Self {
             cached: None,
-            guard: guard_empty_frames.then(RemoteFrameGuard::default),
+            mode,
+            confirmed_visible: false,
+            guard: needs_guard.then(RemoteFrameGuard::default),
         }
+    }
+
+    #[inline]
+    pub(super) fn confirmed_visible(&self) -> bool {
+        self.confirmed_visible
     }
 
     pub(super) fn cache_frame(
@@ -262,6 +298,40 @@ impl WindowComposer {
             }
             Ok(())
         };
+
+        match self.mode {
+            #[cfg(test)]
+            FrameGuardMode::Disabled => {
+                copy(&mut self.cached)?;
+                self.confirmed_visible = true;
+                return Ok(Some(clamped));
+            }
+            FrameGuardMode::FirstFrameUntilVisible if self.confirmed_visible => {
+                // Once the session has produced a confirmed non-empty frame, subsequent copies
+                // run with zero CPU readback overhead.
+                copy(&mut self.cached)?;
+                return Ok(Some(clamped));
+            }
+            FrameGuardMode::FirstFrameUntilVisible => {
+                let probe_region = overlap(clamped).unwrap_or([0, 0, copy_w, copy_h]);
+                let guard = self.guard.get_or_insert_with(RemoteFrameGuard::default);
+                for _ in 0..2 {
+                    copy(&mut guard.candidate)?;
+                    if let Some((cand_tex, _)) = guard.candidate.as_ref()
+                        && check_frame_region_has_alpha(device, context, cand_tex, probe_region)
+                    {
+                        std::mem::swap(&mut self.cached, &mut guard.candidate);
+                        self.confirmed_visible = true;
+                        // Release the candidate staging texture once confirmed to save VRAM.
+                        self.guard = None;
+                        return Ok(Some(clamped));
+                    }
+                }
+                return Ok(None);
+            }
+            FrameGuardMode::EveryFrame => {}
+        }
+
         let Some(guard) = &mut self.guard else {
             copy(&mut self.cached)?;
             return Ok(Some(clamped));
@@ -275,6 +345,7 @@ impl WindowComposer {
             copy(&mut guard.candidate)?;
             if guard.has_alpha(device, context, region)? {
                 std::mem::swap(&mut self.cached, &mut guard.candidate);
+                self.confirmed_visible = true;
                 return Ok(Some(clamped));
             }
         }
@@ -447,7 +518,8 @@ mod tests {
         let mut slot = None;
         let source = ensure_bgra_texture(&device, &mut slot, [8, 8]).unwrap();
         let mut remote = WindowComposer::new(true);
-        let mut direct = WindowComposer::new(false);
+        let mut direct = WindowComposer::with_mode(FrameGuardMode::Disabled);
+        let mut local_first = WindowComposer::new(false);
         let upload = |composer: &mut WindowComposer, size: [u32; 2], pixels: &[[u8; 4]; 64]| {
             unsafe { context.UpdateSubresource(source, 0, None, pixels.as_ptr().cast(), 32, 0) };
             composer
@@ -460,8 +532,17 @@ mod tests {
         assert_eq!(upload(&mut direct, [8, 8], &empty), Some([8, 8]));
         assert_eq!(upload(&mut remote, [8, 8], &empty), None);
         assert!(remote.cached_texture().is_none());
+        // Local first-frame guard must also reject all-zero initial frames before confirmation.
+        assert_eq!(upload(&mut local_first, [8, 8], &empty), None);
+        assert!(!local_first.confirmed_visible());
+        assert!(local_first.cached_texture().is_none());
 
         let white = [[255; 4]; 64];
+        assert_eq!(upload(&mut local_first, [8, 8], &white), Some([8, 8]));
+        assert!(local_first.confirmed_visible());
+        // After confirmation, subsequent updates take the zero-readback fast path.
+        assert_eq!(upload(&mut local_first, [8, 8], &empty), Some([8, 8]));
+
         assert_eq!(upload(&mut remote, [8, 8], &white), Some([8, 8]));
         // Valid pixels above the glass and outside its right edge must not mask an empty overlap.
         let mut partial = empty;
@@ -500,32 +581,15 @@ mod tests {
     #[test]
     fn direct_copy_when_window_covers_full_dock_hwnd() {
         let target = dock_target();
-        let visible = RECT {
-            left: 376,
-            top: 412,
-            right: 3604,
-            bottom: 2432,
-        };
+        let visible = RECT { left: 376, top: 412, right: 3604, bottom: 2432 };
         let plan = plan_window_copy(target, visible, (370, 412), (3240, 2028)).unwrap();
-        assert_eq!(
-            plan,
-            CopyPlan::Direct {
-                crop: [761, 1468, 1577, 280]
-            }
-        );
+        assert_eq!(plan, CopyPlan::Direct { crop: [761, 1468, 1577, 280] });
     }
 
     #[test]
     fn padded_copy_when_window_stops_at_dock_bottom_margin_or_above_headroom() {
         let target = dock_target();
-        // Matches a Chrome window whose extended bottom is 2150 (10px above monitor bottom 2160)
-        // while still covering the entire glass pill [2037..2149].
-        let visible = RECT {
-            left: 831,
-            top: 1960,
-            right: 3288,
-            bottom: 2150,
-        };
+        let visible = RECT { left: 831, top: 1960, right: 3288, bottom: 2150 };
         let plan = plan_window_copy(target, visible, (824, 1960), (2471, 197)).unwrap();
         assert_eq!(
             plan,
@@ -535,13 +599,7 @@ mod tests {
                 dst_size: [1577, 280],
             }
         );
-
-        // The texture extends 7 px below the visible window. Only 4 rows cover this lens.
-        let lens = Target {
-            pos: (target.pos.0, 2146),
-            size: (target.size.0, 64),
-            ..target
-        };
+        let lens = Target { pos: (target.pos.0, 2146), size: (target.size.0, 64), ..target };
         let plan = plan_window_copy(lens, visible, (824, 1960), (2471, 197)).unwrap();
         assert_eq!(plan.source_rect(), [307, 186, 1577, 4]);
     }

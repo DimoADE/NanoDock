@@ -512,7 +512,7 @@ fn render_mail_policy_section(s: &Gallery, theme: &MacTheme) -> El {
             Some(loc(locale, "在邮箱岛左侧自动提取并高亮展示最新验证码", "在信箱島左側自動擷取並高亮展示最新驗證碼", "Extract & highlight latest OTP codes on the left side")),
             cfg.mail_otp_enabled,
             theme,
-            |g| { g.island_studio.settings.mail_otp_enabled = !g.island_studio.settings.mail_otp_enabled; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.mail_otp_enabled = !g.island_studio.settings.mail_otp_enabled; g.island_studio.mark_draft_changed(); },
         ))
         .row(mac_switch_row(
             "island-mail-otp-only-notify",
@@ -520,7 +520,7 @@ fn render_mail_policy_section(s: &Gallery, theme: &MacTheme) -> El {
             None,
             cfg.mail_otp_only_notify,
             theme,
-            |g| { g.island_studio.settings.mail_otp_only_notify = !g.island_studio.settings.mail_otp_only_notify; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.mail_otp_only_notify = !g.island_studio.settings.mail_otp_only_notify; g.island_studio.mark_draft_changed(); },
         ))
         .row(mac_segmented_row(
             SegmentedRowSpec {
@@ -531,7 +531,7 @@ fn render_mail_policy_section(s: &Gallery, theme: &MacTheme) -> El {
                 current: cfg.mail_otp_auto_hide_secs,
             },
             theme,
-            |g, secs| { g.island_studio.settings.mail_otp_auto_hide_secs = secs; g.island_studio.emit_update(); },
+            |g, secs| { g.island_studio.settings.mail_otp_auto_hide_secs = secs; g.island_studio.mark_draft_changed(); },
         ))
         .row(mac_switch_row(
             "island-mail-sync-server",
@@ -539,7 +539,7 @@ fn render_mail_policy_section(s: &Gallery, theme: &MacTheme) -> El {
             None,
             cfg.mail_sync_to_server,
             theme,
-            |g| { g.island_studio.settings.mail_sync_to_server = !g.island_studio.settings.mail_sync_to_server; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.mail_sync_to_server = !g.island_studio.settings.mail_sync_to_server; g.island_studio.mark_draft_changed(); },
         ))
         .build(theme)
 }
@@ -675,7 +675,7 @@ pub(super) fn render_calendar_config_sections(s: &Gallery, theme: &MacTheme) -> 
                     current: cfg.daily_remind_before_mins,
                 },
                 theme,
-                |g, mins| { g.island_studio.settings.daily_remind_before_mins = mins; g.island_studio.emit_update(); },
+                |g, mins| { g.island_studio.settings.daily_remind_before_mins = mins; g.island_studio.mark_draft_changed(); },
             ))
             .row(mac_switch_row(
                 "island-cal-resident-lunar",
@@ -683,7 +683,7 @@ pub(super) fn render_calendar_config_sections(s: &Gallery, theme: &MacTheme) -> 
                 None,
                 cfg.show_resident_lunar,
                 theme,
-                |g| { g.island_studio.settings.show_resident_lunar = !g.island_studio.settings.show_resident_lunar; g.island_studio.emit_update(); },
+                |g| { g.island_studio.settings.show_resident_lunar = !g.island_studio.settings.show_resident_lunar; g.island_studio.mark_draft_changed(); },
             ))
             .build(theme),
     );
@@ -701,7 +701,7 @@ fn render_ai_accounts_section(s: &Gallery, theme: &MacTheme) -> El {
             None,
             s.island_studio.settings.show_resident_ai,
             theme,
-            |g| { g.island_studio.settings.show_resident_ai = !g.island_studio.settings.show_resident_ai; g.island_studio.emit_update(); },
+            |g| { g.island_studio.settings.show_resident_ai = !g.island_studio.settings.show_resident_ai; g.island_studio.mark_draft_changed(); },
         ));
     if s.island_studio.ai_accounts.is_empty() {
         form = form.custom_row(empty_accounts_custom_row(

@@ -23,5 +23,7 @@ pub use optical_compositor::{
 #[cfg(test)]
 pub(crate) use optical_compositor::resolve_lens_frame_subrect;
 #[cfg(test)]
-pub(crate) use pass_prepare::shift_desktop_lens_uniforms;
+pub(crate) use pass_prepare::{
+    can_reuse_lens_pyramid, rect_contains_rect, shift_desktop_lens_uniforms,
+};
 pub(crate) use pass::OpticalPass;

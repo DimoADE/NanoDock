@@ -4,11 +4,12 @@ use rune::render::EffectSite;
 use rune::wgpu;
 
 use super::descriptors::{LG_SLOT, SLOT};
-use super::pass::{OpticalPass, PreResolvedSpec, PreparedBatch, PreparedKind};
+use super::pass::{LensPyramidPlan, OpticalPass, PreResolvedSpec, PreparedBatch, PreparedKind};
 use crate::pyramid::{
     PyramidPass, pyramid_request_for_liquid_bridge, pyramid_request_for_liquid_glass,
     pyramid_request_for_progressive_blur,
 };
+use crate::quality::OPTICAL_FLAG_LOW_COST_IGPU;
 use crate::spec::{
     AnalyticDotUniform, ConicWheelUniform, LiquidBridgeSpec, LiquidGlassSpec, MARK_ANALYTIC_DOT,
     MARK_CONIC_WHEEL, MARK_LIQUID_BRIDGE, MARK_LIQUID_GLASS, MARK_PROGRESSIVE_BLUR,
@@ -17,6 +18,41 @@ use crate::spec::{
     lookup_liquid_glass, lookup_progressive_blur, lookup_squircle_icon, read_liquid_bridge_pool,
     read_liquid_glass_pool, read_progressive_blur_pool,
 };
+
+/// Returns `true` when `outer` (`[x, y, w, h]`) fully encloses `inner` (`[x, y, w, h]`).
+pub(crate) fn rect_contains_rect(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    if outer[2] <= 0.0 || outer[3] <= 0.0 || inner[2] <= 0.0 || inner[3] <= 0.0 {
+        return false;
+    }
+    const EPS: f32 = 1e-3;
+    inner[0] >= outer[0] - EPS
+        && inner[1] >= outer[1] - EPS
+        && (inner[0] + inner[2]) <= (outer[0] + outer[2]) + EPS
+        && (inner[1] + inner[3]) <= (outer[1] + outer[3]) + EPS
+}
+
+/// Returns `true` when an already-rendered desktop-lens blur pyramid can be reused directly for
+/// `bounds` without re-blurring (same sigma and lens source crop, and `bounds` fits inside the
+/// previously blurred region).
+pub(crate) fn can_reuse_lens_pyramid(
+    lens_blur_ready: bool,
+    cached: Option<LensPyramidPlan>,
+    bounds: [f32; 4],
+    sigma: f32,
+    lens_origin: [i32; 2],
+    lens_size: [u32; 2],
+) -> bool {
+    if !lens_blur_ready {
+        return false;
+    }
+    let Some((cached_bounds, cached_sigma, cached_origin, cached_size)) = cached else {
+        return false;
+    };
+    (sigma - cached_sigma).abs() <= 1e-4
+        && lens_origin == cached_origin
+        && lens_size == cached_size
+        && rect_contains_rect(cached_bounds, bounds)
+}
 
 /// Shifts a desktop-lens slot's window-space uniforms into `lens_source`-local coordinates so
 /// `liquid_glass.wgsl` samples `p / viewport_flags.xy` at `(p_win - lens_origin) / lens_size`
@@ -238,23 +274,48 @@ impl OpticalPass {
         frame_size: (u32, u32),
         desktop_request: Option<(u32, [f32; 4], f32, bool)>,
     ) {
-        // Hover and text updates can repaint the UI without a new capture. Reuse
-        // the previous blur only if its footprint, sigma, crop origin/size and allocation match.
+        // Hover and magnification animations can repaint the UI without a new capture.
+        // Reuse the previous blur whenever sigma, source crop, and allocation match and the
+        // current bounds fit inside either the configured cache footprint or the cached region.
         let lens_origin_i = self.lens_origin_px;
         let lens_size_u = if self.lens_size_px[0] > 0 && self.lens_size_px[1] > 0 {
             self.lens_size_px
         } else {
             [frame_size.0, frame_size.1]
         };
-        let region = desktop_request
-            .map(|(_, bounds, sigma, _)| (bounds, sigma, lens_origin_i, lens_size_u));
-        self.lens_blur_ready &= region.is_some() && region == self.lens_region;
-        self.lens_region = region;
-        if let Some(request) = desktop_request {
+        let effective_request = if let Some((site_idx, raw_bounds, sigma, down_only)) = desktop_request
+        {
+            let target_bounds = self
+                .lens_cache_footprint
+                .filter(|&fp| rect_contains_rect(fp, raw_bounds))
+                .unwrap_or(raw_bounds);
+            let reused = can_reuse_lens_pyramid(
+                self.lens_blur_ready,
+                self.lens_region,
+                target_bounds,
+                sigma,
+                lens_origin_i,
+                lens_size_u,
+            );
+            let blur_bounds = if reused {
+                self.lens_region.map_or(target_bounds, |(cached, _, _, _)| cached)
+            } else {
+                self.lens_blur_ready = false;
+                self.lens_region = Some((target_bounds, sigma, lens_origin_i, lens_size_u));
+                target_bounds
+            };
+            Some((site_idx, blur_bounds, sigma, down_only))
+        } else {
+            self.lens_blur_ready = false;
+            self.lens_region = None;
+            None
+        };
+        if let Some(request) = effective_request {
             self.lens_pyramid = Some(request.0);
             if self.lens_pyramid_pass.is_none() {
-                let warmed = self.cache.warmed_pyramid(device);
-                self.lens_pyramid_pass = Some(PyramidPass::new(device, warmed));
+                let warmed = self.cache.warmed_pyramid(device, self.quality_tier);
+                self.lens_pyramid_pass =
+                    Some(PyramidPass::new_with_tier(device, warmed, self.quality_tier));
             }
             if let Some(p) = &mut self.lens_pyramid_pass {
                 let generation = p.generation();
@@ -280,8 +341,9 @@ impl OpticalPass {
         }
         if !self.pyr_requests.is_empty() {
             if self.pyramid.is_none() {
-                let warmed = self.cache.warmed_pyramid(device);
-                self.pyramid = Some(PyramidPass::new(device, warmed));
+                let warmed = self.cache.warmed_pyramid(device, self.quality_tier);
+                self.pyramid =
+                    Some(PyramidPass::new_with_tier(device, warmed, self.quality_tier));
             }
             if let Some(p) = &mut self.pyramid
                 && p.prepare(device, queue, frame_size, &self.pyr_requests)
@@ -418,11 +480,19 @@ impl OpticalPass {
             site.srgb_blend,
             has_pyramid,
         );
+        let mut extra_flags = 0u32;
         if desktop && has_pyramid {
-            u.viewport_flags[3] += 4096.0;
+            extra_flags |= 4096;
             if self.lens_backdrop_tint[3] > 0.001 && spec.base_fills[0].0[3] <= 0.01 {
-                u.viewport_flags[3] += 8192.0;
+                extra_flags |= 8192;
             }
+        }
+        if self.quality_tier.is_low_cost_igpu() {
+            extra_flags |= OPTICAL_FLAG_LOW_COST_IGPU;
+        }
+        if extra_flags != 0 {
+            let base_flags = u.viewport_flags[3] as u32;
+            u.viewport_flags[3] = (base_flags | extra_flags) as f32;
         }
         let slot = self.batch.lg_uniforms.len();
         self.batch.lg_uniforms.push(u);

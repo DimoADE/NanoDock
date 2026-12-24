@@ -10,13 +10,17 @@ use super::matrix3d::{Rect2D, SidebarEdge};
 pub const STAGE_SIDEBAR_MAX_VISIBLE_GROUPS: usize = 6;
 /// Self-mutation echo suppression window (`150 ms`).
 pub const STAGE_SELF_MUTATION_GUARD_MS: u64 = 150;
-/// Extended self-mutation echo suppression window armed at flight launch (`650 ms`).
-pub const STAGE_FLIGHT_START_GUARD_MS: u64 = 650;
-/// Short OS focus-bounce guard (`120 ms`) right after flight launch while outgoing windows cloak;
+/// Extended self-mutation echo suppression window armed at flight launch (`950 ms`) to survive
+/// integrated-GPU frame stalls without premature echo bleed-through.
+pub const STAGE_FLIGHT_START_GUARD_MS: u64 = 950;
+/// OS focus-bounce guard (`220 ms`) right after flight launch while outgoing windows cloak;
 /// genuine external `Alt+Tab` / hotkey switches after this window interrupt ongoing flights cleanly.
-pub const STAGE_FLIGHT_INTERRUPT_GUARD_MS: u64 = 120;
-/// Renewal self-mutation echo suppression window armed on flight landing before `SetForegroundWindow` (`300 ms`).
-pub const STAGE_FLIGHT_LANDING_GUARD_MS: u64 = 300;
+pub const STAGE_FLIGHT_INTERRUPT_GUARD_MS: u64 = 220;
+/// Renewal self-mutation echo suppression window armed on flight landing before `SetForegroundWindow` (`450 ms`).
+pub const STAGE_FLIGHT_LANDING_GUARD_MS: u64 = 450;
+/// External foreground echo suppression window (`380 ms`) after stashing or minimizing the last
+/// active window so delayed Win32 focus bounces do not pop background groups on low-FPS iGPUs.
+pub const STAGE_MINIMIZE_EXTERNAL_FG_GUARD_MS: u64 = 380;
 /// Drag-out distance threshold (`> 36.0 DIP`) detaching/merging a sidebar group.
 pub const STAGE_DRAG_OUT_MERGE_DIP: f32 = 36.0;
 /// Sidebar dock drop-zone strip width (`198.0 DIP`) along the monitor's sidebar edge.

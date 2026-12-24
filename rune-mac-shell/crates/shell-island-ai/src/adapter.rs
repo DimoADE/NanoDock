@@ -319,24 +319,37 @@ pub(crate) fn build_error_entry(
     }
 }
 
+fn shared_http_agent(allow_localhost: bool) -> &'static ureq::Agent {
+    static HTTPS_ONLY: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    static ALLOW_LOCAL: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let slot = if allow_localhost {
+        &ALLOW_LOCAL
+    } else {
+        &HTTPS_ONLY
+    };
+    slot.get_or_init(|| {
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
+        Config::builder()
+            .https_only(!allow_localhost)
+            .http_status_as_error(false)
+            .tls_config(tls)
+            .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)))
+            .max_redirects(3)
+            .build()
+            .into()
+    })
+}
+
 pub(crate) fn http_get_json(
     url: &str,
     headers: &[(&str, &str)],
     allow_localhost: bool,
 ) -> Result<(u16, Value), String> {
     let safe_url = validate_relay_url(url, RelayUrlPolicy { allow_localhost })?;
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
-    let cfg = Config::builder()
-        .https_only(!allow_localhost)
-        .http_status_as_error(false)
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)))
-        .max_redirects(3)
-        .build();
-    let agent: ureq::Agent = cfg.into();
+    let agent = shared_http_agent(allow_localhost);
 
     let mut req = agent
         .get(&safe_url)

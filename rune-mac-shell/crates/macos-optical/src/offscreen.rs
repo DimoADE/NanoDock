@@ -32,7 +32,8 @@ pub fn render_runtime_to_offscreen<S: 'static>(
     renderer.prepare(device, queue, &mut rt.text.atlas, &rt.instances, size);
 
     let cache = shared_cache_for_offscreen(device);
-    let mut pass = OpticalPass::new(device, cache);
+    let tier = crate::quality::detect_quality_tier(device);
+    let mut pass = OpticalPass::new_with_tier(device, cache, tier);
     let sites = renderer.effect_sites();
     pass.prepare_sites(device, queue, &sites, size);
 

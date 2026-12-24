@@ -61,20 +61,21 @@ impl DailyShared {
         let Some(path) = &self.storage_path else {
             return Ok(());
         };
-        let payload = {
+        // Clone state under the short mutex lock, then scrub + pretty-serialize unlocked.
+        let mut sanitized = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| "DailyService 状态锁异常".to_owned())?;
-            let mut sanitized = guard.persisted.clone();
-            sanitized.accounts = sanitized
-                .accounts
-                .iter()
-                .map(CalendarAccountConfig::scrubbed)
-                .collect();
-            serde_json::to_string_pretty(&sanitized)
-                .map_err(|e| format!("序列化本地日程数据失败: {e}"))?
+            guard.persisted.clone()
         };
+        sanitized.accounts = sanitized
+            .accounts
+            .iter()
+            .map(CalendarAccountConfig::scrubbed)
+            .collect();
+        let payload = serde_json::to_string_pretty(&sanitized)
+            .map_err(|e| format!("序列化本地日程数据失败: {e}"))?;
         write_atomic(path, payload.as_bytes())
     }
 
@@ -95,6 +96,7 @@ impl DailyShared {
         }
         if let Ok(mut guard) = self.inner.lock() {
             guard.persisted = parsed;
+            guard.invalidate_merged_events();
         }
         Ok(())
     }
@@ -140,12 +142,19 @@ impl DailyShared {
             tz,
         );
 
+        let mut remote_changed = false;
         if let Ok(mut guard) = self.inner.lock() {
             let has_enabled = guard.persisted.accounts.iter().any(|a| a.enabled);
             if has_enabled {
-                guard.persisted.remote_events = events;
-            } else if !guard.persisted.accounts.is_empty() {
+                if guard.persisted.remote_events != events {
+                    guard.persisted.remote_events = events;
+                    guard.invalidate_merged_events();
+                    remote_changed = true;
+                }
+            } else if !guard.persisted.accounts.is_empty() && !guard.persisted.remote_events.is_empty() {
                 guard.persisted.remote_events.clear();
+                guard.invalidate_merged_events();
+                remote_changed = true;
             }
             for outcome in outcomes {
                 guard.account_statuses.insert(
@@ -159,7 +168,9 @@ impl DailyShared {
             guard.sync_status = status.clone();
             guard.status_message = status;
         }
-        let _ = self.save_to_disk();
+        if remote_changed {
+            let _ = self.save_to_disk();
+        }
         self.notify_on_change();
     }
 
@@ -412,6 +423,7 @@ impl DailyService {
             let remaining = guard.persisted.accounts.iter().any(|a| a.enabled);
             if removed && !remaining {
                 guard.persisted.remote_events.clear();
+                guard.invalidate_merged_events();
                 guard.sync_status = "仅本地日程（未启用远端日历）".to_owned();
             }
             (removed, remaining)
@@ -469,6 +481,9 @@ impl DailyService {
                     ));
                 }
             }
+            if n > 0 {
+                guard.invalidate_merged_events();
+            }
             n
         } else {
             0
@@ -486,6 +501,7 @@ impl DailyService {
             guard.persisted.remote_events.extend(events);
             guard.persisted.remote_events =
                 merge_and_dedup_events(std::mem::take(&mut guard.persisted.remote_events));
+            guard.invalidate_merged_events();
         }
         let _ = self.save_to_disk();
         self.shared.notify_on_change();
@@ -511,8 +527,10 @@ impl DailyService {
                 guard.pending_alerts.extend(todo_alerts);
             }
 
-            let all_events = guard.merged_events();
-            let health_alerts = guard.persisted.health.tick(now_unix_secs, tz, &all_events);
+            let inner = &mut *guard;
+            let _ = inner.ensure_merged_events();
+            let merged_ref = inner.merged_events_cache.as_deref().unwrap_or(&[]);
+            let health_alerts = inner.persisted.health.tick(now_unix_secs, tz, merged_ref);
             if !health_alerts.is_empty() {
                 alerted = true;
                 guard.pending_alerts.extend(health_alerts);
@@ -823,9 +841,23 @@ fn background_sync_loop(shared: Arc<DailyShared>) {
             let Ok(mut guard) = shared.inner.lock() else {
                 break;
             };
+            let has_enabled = guard.persisted.accounts.iter().any(|a| a.enabled);
             if guard.pending_sync {
                 guard.pending_sync = false;
-                guard.persisted.accounts.iter().any(|a| a.enabled)
+                has_enabled
+            } else if !has_enabled {
+                // Park indefinitely (0 wakeups) until a remote calendar account is added/enabled
+                // or `stop()` notifies the condition variable.
+                let mut guard = shared
+                    .wake_cond
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !shared.running.load(Ordering::Acquire) {
+                    break;
+                }
+                let triggered = guard.pending_sync;
+                guard.pending_sync = false;
+                triggered && guard.persisted.accounts.iter().any(|a| a.enabled)
             } else {
                 let wait = next_sync_at.saturating_duration_since(Instant::now());
                 let (mut guard, wait_res) = shared

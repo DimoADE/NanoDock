@@ -395,8 +395,8 @@ fn delayed_260ms_flight_landing_echo_is_blocked_and_stage_sets_stay_disjoint() {
 
     // Immediate Windows EVENT_SYSTEM_FOREGROUND echo at t = 290ms MUST be swallowed!
     assert!(eng.on_external_foreground(101, 290).is_empty());
-    // And even late bounce at t = 540ms (< 280 + 300) is swallowed cleanly without re-cloning.
-    assert!(eng.on_external_foreground(101, 540).is_empty());
+    // And even late bounce inside STAGE_FLIGHT_LANDING_GUARD_MS (< 280 + 450) is swallowed cleanly.
+    assert!(eng.on_external_foreground(101, 280 + STAGE_FLIGHT_LANDING_GUARD_MS - 10).is_empty());
     assert!(eng.is_disjoint_invariant_valid("MON1"));
 }
 
@@ -1396,10 +1396,10 @@ fn macos_alignment_zorder_seed_dock_cycle_bg_show_empty_wallpaper_interrupt_and_
     assert!(bg_eff.iter().any(|e| matches!(e, StageEffect::CloakWindowGroup { hwnds, .. } if hwnds == &vec![40])));
     assert_eq!(eng.workspaces["MON1"].groups[&eng.workspaces["MON1"].active_stage.unwrap()].windows, vec![20]);
 
-    // #9 Interruptible transition: after 120ms guard (or immediately for uncloaked window), external FG switches cleanly.
+    // #9 Interruptible transition: after STAGE_FLIGHT_INTERRUPT_GUARD_MS (220ms) guard (or immediately for uncloaked window), external FG switches cleanly.
     eng.mark_transition_started("MON1", 1_000);
-    assert!(eng.on_external_foreground_with_cloak_hint(10, 1_050, true).is_empty());
-    let intr = eng.on_external_foreground_with_cloak_hint(10, 1_130, true);
+    assert!(eng.on_external_foreground_with_cloak_hint(10, 1_000 + STAGE_FLIGHT_INTERRUPT_GUARD_MS - 10, true).is_empty());
+    let intr = eng.on_external_foreground_with_cloak_hint(10, 1_000 + STAGE_FLIGHT_INTERRUPT_GUARD_MS + 10, true);
     assert!(intr.iter().any(|e| matches!(e, StageEffect::ShowWindowGroup { focus_hwnd: Some(10), .. })));
 
     // #12 Dragging a sidebar card out to desktop drop position moves the window near drop point clamped to work area.

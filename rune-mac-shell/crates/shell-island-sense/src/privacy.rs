@@ -7,14 +7,22 @@
 //! alerts, and supports quick CoreAudio microphone mute.
 
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
 
 use shell_island_core::{IslandAlertBanner, IslandAlertKind, PrivacyIndicatorState};
-use windows::Win32::Foundation::{HWND, LPARAM, S_FALSE, S_OK, TRUE};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, S_FALSE, S_OK, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::Registry::{
+    HKEY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC,
+    RegNotifyChangeKeyValue,
+};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
@@ -243,12 +251,131 @@ pub fn detect_screen_share_from_windows(windows: &[(String, String)]) -> Option<
     None
 }
 
-/// Probes live webcam, microphone, and screen-share states from the OS.
-pub fn probe_live_privacy_state() -> PrivacyIndicatorState {
-    let camera_process = find_active_consent_process(CURRENT_USER, CONSENT_STORE_WEBCAM);
-    let mic_process = find_active_consent_process(CURRENT_USER, CONSENT_STORE_MICROPHONE);
-    let screen_share_process = detect_live_screen_share();
+/// Event-driven Win32 `RegNotifyChangeKeyValue` watcher for a single `ConsentStore` capability
+/// subtree (`webcam` or `microphone`). When no registry write has occurred since the previous
+/// probe (`WaitForSingleObject(event, 0) == WAIT_TIMEOUT`), returns the cached active process in
+/// `< 1 µs` with **0** registry tree scans.
+struct ConsentKeyWatch {
+    key: Key,
+    event: HANDLE,
+    armed: bool,
+    cached: Option<String>,
+}
 
+// SAFETY: Access to `ConsentKeyWatch` is serialized behind a `Mutex` and `REG_NOTIFY_THREAD_AGNOSTIC`
+// decouples registry notification lifetime from any single OS thread.
+unsafe impl Send for ConsentKeyWatch {}
+
+impl Drop for ConsentKeyWatch {
+    fn drop(&mut self) {
+        if !self.event.is_invalid() {
+            let _ = unsafe { CloseHandle(self.event) };
+        }
+    }
+}
+
+impl ConsentKeyWatch {
+    fn open(subkey_path: &str) -> Option<Self> {
+        let key = CURRENT_USER.open(subkey_path).ok()?;
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            return None;
+        };
+        let mut watch = Self {
+            key,
+            event,
+            armed: false,
+            cached: None,
+        };
+        watch.arm();
+        watch.cached = find_active_consent_process(CURRENT_USER, subkey_path);
+        Some(watch)
+    }
+
+    fn arm(&mut self) -> bool {
+        let flags =
+            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC;
+        let ok = unsafe {
+            RegNotifyChangeKeyValue(
+                HKEY(self.key.as_raw()),
+                true,
+                flags,
+                Some(self.event),
+                true,
+            )
+        }
+        .is_ok();
+        self.armed = ok;
+        ok
+    }
+
+    fn query(&mut self, subkey_path: &str) -> Option<String> {
+        if self.armed {
+            let wait = unsafe { WaitForSingleObject(self.event, 0) };
+            if wait == WAIT_TIMEOUT {
+                return self.cached.clone();
+            }
+            if wait == WAIT_OBJECT_0 {
+                // Re-arm BEFORE scanning so concurrent writes during the scan cannot be missed.
+                self.arm();
+                self.cached = find_active_consent_process(CURRENT_USER, subkey_path);
+                return self.cached.clone();
+            }
+        }
+        self.arm();
+        self.cached = find_active_consent_process(CURRENT_USER, subkey_path);
+        self.cached.clone()
+    }
+}
+
+struct ConsentWatchPair {
+    webcam: Option<ConsentKeyWatch>,
+    mic: Option<ConsentKeyWatch>,
+}
+
+fn probe_live_consent_cached() -> (Option<String>, Option<String>) {
+    static WATCHERS: OnceLock<Mutex<ConsentWatchPair>> = OnceLock::new();
+    let lock = WATCHERS.get_or_init(|| {
+        Mutex::new(ConsentWatchPair {
+            webcam: ConsentKeyWatch::open(CONSENT_STORE_WEBCAM),
+            mic: ConsentKeyWatch::open(CONSENT_STORE_MICROPHONE),
+        })
+    });
+    if let Ok(mut pair) = lock.lock() {
+        let cam = match pair.webcam.as_mut() {
+            Some(w) => w.query(CONSENT_STORE_WEBCAM),
+            None => {
+                pair.webcam = ConsentKeyWatch::open(CONSENT_STORE_WEBCAM);
+                match pair.webcam.as_ref() {
+                    Some(w) => w.cached.clone(),
+                    None => find_active_consent_process(CURRENT_USER, CONSENT_STORE_WEBCAM),
+                }
+            }
+        };
+        let mic = match pair.mic.as_mut() {
+            Some(w) => w.query(CONSENT_STORE_MICROPHONE),
+            None => {
+                pair.mic = ConsentKeyWatch::open(CONSENT_STORE_MICROPHONE);
+                match pair.mic.as_ref() {
+                    Some(w) => w.cached.clone(),
+                    None => find_active_consent_process(CURRENT_USER, CONSENT_STORE_MICROPHONE),
+                }
+            }
+        };
+        (cam, mic)
+    } else {
+        (
+            find_active_consent_process(CURRENT_USER, CONSENT_STORE_WEBCAM),
+            find_active_consent_process(CURRENT_USER, CONSENT_STORE_MICROPHONE),
+        )
+    }
+}
+
+/// Probes live webcam and microphone states via event-driven `RegNotifyChangeKeyValue` cache,
+/// combined with an already-collected screen-share indicator from a shared `EnumWindows` pass.
+pub(crate) fn probe_live_privacy_state_with_screen_share(
+    screen_share_process: Option<String>,
+) -> PrivacyIndicatorState {
+    let (camera_process, mic_process) = probe_live_consent_cached();
     PrivacyIndicatorState {
         camera_active: camera_process.is_some(),
         camera_process,
@@ -257,6 +384,11 @@ pub fn probe_live_privacy_state() -> PrivacyIndicatorState {
         screen_share_active: screen_share_process.is_some(),
         screen_share_process,
     }
+}
+
+/// Probes live webcam, microphone, and screen-share states from the OS.
+pub fn probe_live_privacy_state() -> PrivacyIndicatorState {
+    probe_live_privacy_state_with_screen_share(detect_live_screen_share())
 }
 
 /// Queries a `CapabilityAccessManager\ConsentStore\<capability>` root for the most recently

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::Instant;
 
 use shell_ui::{
     Rect2D, SidebarEdge, SidebarWindowMode, StageFanHitSlotPx, hit_test_sidebar_fan_px,
@@ -350,7 +351,7 @@ impl StageSidebarWindow {
             &pills,
             &input.cards,
             &input.badge_groups,
-        );
+        )?;
         if !was_visible {
             gpu.commit_dcomp();
             reveal_stage_window(
@@ -495,6 +496,28 @@ impl OverlayHostSet {
     pub(super) fn retain_monitors(&mut self, active: &[String]) {
         self.sidebars.retain(|k, _| active.iter().any(|a| a == k));
         self.flights.retain(|k, _| active.iter().any(|a| a == k));
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.sidebars.clear();
+        self.flights.clear();
+    }
+
+    pub(super) fn shrink_idle_flights(&mut self, gpu: &StageGpuShared, now: Instant) -> bool {
+        let mut shrunk = false;
+        for f in self.flights.values_mut() {
+            if f.shrink_if_idle(gpu, now) {
+                shrunk = true;
+            }
+        }
+        shrunk
+    }
+
+    pub(super) fn next_flight_shrink_wait_ms(&self, now: Instant) -> Option<u32> {
+        self.flights
+            .values()
+            .filter_map(|f| f.next_shrink_wait_ms(now))
+            .min()
     }
 
     pub(super) fn hide_all(&mut self, gpu: &StageGpuShared) -> bool {

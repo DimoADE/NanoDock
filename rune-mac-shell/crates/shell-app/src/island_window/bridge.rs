@@ -192,6 +192,7 @@ impl NanoIslandController {
             canvas_expanded_for_bridge: active_bridging && canvas_expanded,
             pending_hide_detached,
         });
+        self.sync_cursor_hit_cache_active();
 
         BridgeDragOutcome {
             bridging: active_bridging,
@@ -422,6 +423,7 @@ impl NanoIslandController {
                 pending_hide_detached: false,
             });
             self.phase = IslandPhase::BridgingMerge;
+            self.sync_cursor_hit_cache_active();
             let wid = widget_id.to_owned();
             if let Some(h) = &self.island_handle {
                 h.update(move |st, tx_wake| {
@@ -677,6 +679,7 @@ impl NanoIslandController {
                 awaiting_detached_ready: true,
                 ..sess
             });
+            self.sync_cursor_hit_cache_active();
             self.reconcile_detached_pool(runtime, self_weak);
             if let Some(media) = &self.last_media {
                 self.detached_pool.push_media(media);
@@ -728,6 +731,7 @@ impl NanoIslandController {
             .take()
             .is_some_and(|s| s.canvas_expanded_for_bridge);
         self.phase = IslandPhase::Compact;
+        self.sync_cursor_hit_cache_active();
         if let Some(h) = &self.island_handle {
             let wid = widget_id.to_owned();
             h.update(move |st, tx| {
@@ -743,6 +747,7 @@ impl NanoIslandController {
     /// Recalls all detached floating islands back into the main island and persists settings.
     pub(crate) fn recall_all_detached(&mut self, runtime: &ShellRuntime) {
         self.bridge_session = None;
+        self.sync_cursor_hit_cache_active();
         self.detached_pool.close_all(runtime);
         for slot in self.prefs.detached_plugins.drain(..) {
             if !slot.widget_id.is_empty()
@@ -800,6 +805,7 @@ impl NanoIslandController {
                     window_size_px: (win.width().max(1), win.height().max(1)),
                     snapped_on_edge: true,
                 });
+                self.sync_cursor_hit_cache_active();
                 if let Some(surf) = self.surface.as_ref() {
                     let _ = surf.begin_pointer_drag_capture();
                 }
@@ -904,6 +910,7 @@ impl NanoIslandController {
             }
             IslandDragPhase::Cancel => {
                 self.main_drag = None;
+                self.sync_cursor_hit_cache_active();
                 if let Some(surf) = self.surface.as_ref() {
                     let _ = surf.end_pointer_drag_capture();
                 }

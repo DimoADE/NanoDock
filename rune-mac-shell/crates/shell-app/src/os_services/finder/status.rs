@@ -102,9 +102,21 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
     let mut thermal_probe = SystemThermalProbe::new();
     let mut cpu_sampler = CpuDeltaSampler::default();
     let mut fast_cpu_warmup = false;
+    let mut last_island_lyric: Option<Option<String>> = None;
+    let mut last_island_network: Option<(u32, u32)> = None;
+    let mut last_media_playing = false;
     loop {
         let wait_delay = if fast_cpu_warmup && options.cpu {
             Some(Duration::from_millis(250))
+        } else if options.island_lyrics && !options.ime && !options.lyrics && !last_media_playing {
+            // Do not elevate the global status thread to 2 Hz when NanoIsland lyrics are enabled
+            // but no media is actively playing.
+            Options {
+                island_lyrics: false,
+                ..options
+            }
+            .interval()
+            .or(Some(Duration::from_secs(2)))
         } else {
             options.interval()
         };
@@ -147,6 +159,13 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
             }
             if !options.lyrics && !options.island_lyrics {
                 lyrics = Default::default();
+                last_media_playing = false;
+            }
+            if !options.island_lyrics {
+                last_island_lyric = None;
+            }
+            if !options.island_network {
+                last_island_network = None;
             }
             let now = Instant::now();
             if ((options.network || options.island_network)
@@ -198,10 +217,12 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
         }
         if options.lyrics || options.island_lyrics {
             let line = lyrics.current(&runtime);
+            last_media_playing = line.is_some();
             if options.lyrics {
                 values.lyrics = line.clone();
             }
-            if options.island_lyrics {
+            if options.island_lyrics && last_island_lyric.as_ref() != Some(&line) {
+                last_island_lyric = Some(line.clone());
                 runtime.push_island_lyric(line);
             }
         }
@@ -225,7 +246,8 @@ pub(super) fn worker(runtime: Weak<ShellRuntime>, rx: mpsc::Receiver<Options>) {
                 if options.network {
                     values.network = Some(format!("↓{} ↑{}", speed(rx), speed(tx)));
                 }
-                if options.island_network {
+                if options.island_network && last_island_network != Some((rx, tx)) {
+                    last_island_network = Some((rx, tx));
                     runtime.push_island_network(rx as f32, tx as f32);
                 }
             }

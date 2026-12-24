@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet};
 pub use super::fsm_types::{
     MonitorStageLayoutHint, MonitorWorkspace, STAGE_DESKTOP_REVEAL_MAX_MOVE_PX,
     STAGE_DOCK_SNAP_BAND_DIP, STAGE_DRAG_OUT_MERGE_DIP, STAGE_FLIGHT_INTERRUPT_GUARD_MS,
-    STAGE_FLIGHT_LANDING_GUARD_MS, STAGE_FLIGHT_START_GUARD_MS, STAGE_SELF_MUTATION_GUARD_MS,
+    STAGE_FLIGHT_LANDING_GUARD_MS, STAGE_FLIGHT_START_GUARD_MS,
+    STAGE_MINIMIZE_EXTERNAL_FG_GUARD_MS, STAGE_SELF_MUTATION_GUARD_MS,
     STAGE_SIDEBAR_MAX_VISIBLE_GROUPS, StageEffect, StageGroup, StageId, StageManagerConfig,
     StageMoveContext, StageWindowRecord,
 };
@@ -690,7 +691,7 @@ impl StageManagerEngine {
 
     /// Variant of [`Self::on_external_foreground`] informed whether `hwnd` is currently cloaked by
     /// Stage Manager: uncloaked external windows interrupt ongoing flights immediately, while
-    /// still-cloaked windows observe a tight `120 ms` (`STAGE_FLIGHT_INTERRUPT_GUARD_MS`) OS
+    /// still-cloaked windows observe a `220 ms` (`STAGE_FLIGHT_INTERRUPT_GUARD_MS`) OS
     /// focus-bounce guard before interrupting cleanly.
     pub fn on_external_foreground_with_cloak_hint(
         &mut self,

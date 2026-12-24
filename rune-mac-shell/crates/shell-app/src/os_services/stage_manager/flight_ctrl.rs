@@ -31,8 +31,13 @@ pub(super) struct CustomCardFlightSpec {
 /// before releasing the 1:1 landed flight cover if async `SC_RESTORE` / WGC paint has not yet
 /// completed. Incoming windows stay minimized until landing (`tc == 1.0`) and restore underneath
 /// the opaque 1:1 landed cover; cover releases immediately on the first fresh post-restore WGC
-/// frame (strictly after `!IsIconic`) or at this safety ceiling.
-pub const NON_PREWARMABLE_HOLD_MAX_MS: u64 = 380;
+/// frame (strictly after `!IsIconic`) or at this safety ceiling (relaxed to `650 ms` for iGPUs).
+pub const NON_PREWARMABLE_HOLD_MAX_MS: u64 = 650;
+
+/// Minimum wall-clock hold time (`32 ms`, ~2 frames at 60 Hz) after standard flight landing
+/// commit so high-refresh displays or burst ticks never drop the landed flight cover before DWM
+/// latches the uncloaked real window.
+pub const MIN_COMMIT_HOLD_MS: u64 = 32;
 
 /// Notification emitted when a landed incoming window transitions from `IsIconic` to `!IsIconic`
 /// (or hits the post-landing safety timeout while still awaiting restore).
@@ -97,7 +102,7 @@ pub(super) struct ActiveFlightWindow {
 #[derive(Default)]
 pub(super) struct ActiveFlightController {
     pub(super) flights: Vec<ActiveFlightWindow>,
-    hold_frames_after_commit: HashMap<isize, u8>,
+    hold_frames_after_commit: HashMap<isize, (u8, Instant)>,
 }
 
 impl ActiveFlightController {
@@ -463,16 +468,17 @@ impl ActiveFlightController {
                 let release_early = !is_iconic(f.hwnd)
                     && f.landed_at.is_some_and(|t| has_fresh_frame(f.hwnd, t));
                 if release_early
-                    && let Some(rem) = self.hold_frames_after_commit.get_mut(&f.hwnd)
+                    && let Some((rem, min_until)) = self.hold_frames_after_commit.get_mut(&f.hwnd)
+                    && now >= *min_until
                 {
                     *rem = (*rem).min(1);
                 }
             }
         }
 
-        self.hold_frames_after_commit.retain(|_, frames| {
+        self.hold_frames_after_commit.retain(|_, (frames, min_until)| {
             *frames = frames.saturating_sub(1);
-            *frames > 0
+            *frames > 0 || now < *min_until
         });
     }
 
@@ -521,9 +527,13 @@ impl ActiveFlightController {
                 } else {
                     f.hold_until = None;
                     f.awaiting_restore = false;
-                    // Hold 2 compositor ticks after uncloak so DWM latches the restored window
-                    // before the opaque flight cover detaches (eliminating handoff flicker).
-                    self.hold_frames_after_commit.insert(f.hwnd, 2);
+                    // Hold at least 2 compositor ticks AND `MIN_COMMIT_HOLD_MS` (32 ms) after
+                    // uncloak so DWM latches the restored window on iGPUs before the opaque
+                    // flight cover detaches (eliminating handoff flicker).
+                    self.hold_frames_after_commit.insert(
+                        f.hwnd,
+                        (2, now + Duration::from_millis(MIN_COMMIT_HOLD_MS)),
+                    );
                 }
                 extra_back_companions.extend_from_slice(&f.companion_hwnds);
             }

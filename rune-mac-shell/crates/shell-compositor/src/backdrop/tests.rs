@@ -981,3 +981,169 @@ fn accelerated_figma_squircle_contour_matches_reference_24_step_bisection() {
         }
     }
 }
+
+#[test]
+fn saturation_color_matrix_named_property_mapping_rejects_standard_deviation_and_maps_matrix_props()
+{
+    let source_param: IGraphicsEffectSource =
+        CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))
+            .expect("CompositionEffectSourceParameter::Create")
+            .cast()
+            .expect("cast IGraphicsEffectSource");
+    let effect: IGraphicsEffectD2D1Interop = SaturationColorMatrixEffect {
+        name: RefCell::new(HSTRING::from("TestBackdropSaturation")),
+        source: source_param,
+        matrix: saturation_color_matrix(1.25),
+    }
+    .into();
+
+    let mut idx = u32::MAX;
+    let mut mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING::default();
+    let bad = unsafe {
+        effect.GetNamedPropertyMapping(w!("StandardDeviation"), &mut idx, &mut mapping)
+    };
+    assert!(
+        bad.is_err(),
+        "SaturationColorMatrixEffect must reject GaussianBlur's StandardDeviation property"
+    );
+
+    for (prop_name, expected_idx) in [
+        (w!("ColorMatrix"), D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32),
+        (w!("AlphaMode"), D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32),
+        (w!("ClampOutput"), D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32),
+    ] {
+        idx = u32::MAX;
+        mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING::default();
+        unsafe { effect.GetNamedPropertyMapping(prop_name, &mut idx, &mut mapping) }
+            .expect("expected valid ColorMatrix property mapping");
+        assert_eq!(idx, expected_idx);
+        assert_eq!(mapping, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT);
+    }
+}
+
+#[test]
+fn is_host_backdrop_supported_predicates_and_disabled_attach_guard() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    assert!(!parse_disable_host_backdrop_env(None));
+    assert!(!parse_disable_host_backdrop_env(Some("")));
+    assert!(!parse_disable_host_backdrop_env(Some("0")));
+    assert!(!parse_disable_host_backdrop_env(Some("false")));
+    assert!(parse_disable_host_backdrop_env(Some("1")));
+    assert!(parse_disable_host_backdrop_env(Some(" true ")));
+    assert!(parse_disable_host_backdrop_env(Some("YES")));
+
+    assert!(is_host_backdrop_supported_for(true, None));
+    assert!(is_host_backdrop_supported_for(true, Some("0")));
+    assert!(!is_host_backdrop_supported_for(true, Some("1")));
+    assert!(!is_host_backdrop_supported_for(false, None));
+    assert!(!is_host_backdrop_supported_for(false, Some("0")));
+
+    struct SupportOverrideReset;
+    impl Drop for SupportOverrideReset {
+        fn drop(&mut self) {
+            set_test_host_backdrop_supported_override(None);
+        }
+    }
+    let _reset = SupportOverrideReset;
+
+    let hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-backdrop-disabled"),
+            WS_POPUP,
+            0,
+            0,
+            200,
+            80,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    set_test_host_backdrop_supported_override(Some(false));
+    assert!(!is_host_backdrop_supported());
+    assert!(
+        HostBackdropController::attach_with_style(hwnd.0 as isize, BackdropStyle::default())
+            .is_err(),
+        "attach_with_style must refuse to mount HostBackdropBrush when unsupported/disabled"
+    );
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn live_hwnd_host_backdrop_set_animating_switches_to_rounded_rect_and_restores_squircle() {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let hwnd = unsafe {
+        let hinstance = GetModuleHandleW(None).expect("GetModuleHandleW");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("shell-compositor-test-backdrop-animating"),
+            WS_POPUP,
+            0,
+            0,
+            600,
+            120,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let Ok(mut controller) = HostBackdropController::attach(hwnd.0 as isize) else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    };
+
+    assert!(!controller.is_animating());
+    controller
+        .update_region(BackdropRegion::new(40.0, 20.0, 240.0, 56.0, 18.0), 1.5)
+        .expect("initial squircle update");
+    assert!(controller.uses_squircle_clip());
+
+    // Enter animating mode -> resizing drops to zero-CPU RoundedRectangleGeometry.
+    controller.set_animating(true);
+    assert!(controller.is_animating());
+    controller
+        .update_region(BackdropRegion::new(20.0, 20.0, 320.0, 56.0, 18.0), 1.5)
+        .expect("animating resize update");
+    assert!(
+        !controller.uses_squircle_clip(),
+        "while animating == true, clip must use RoundedRectangleGeometry instead of D2D squircle"
+    );
+
+    // Leave animating mode -> immediately restores exact squircle contour without another caller update.
+    controller.set_animating(false);
+    assert!(!controller.is_animating());
+    assert!(
+        controller.uses_squircle_clip(),
+        "transitioning animating true -> false must immediately restore exact squircle clip"
+    );
+
+    drop(controller);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}

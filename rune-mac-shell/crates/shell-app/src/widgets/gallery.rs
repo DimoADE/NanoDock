@@ -28,6 +28,21 @@ use std::{
     time::Duration,
 };
 
+fn resolved_ui_font(rt: &ShellRuntime) -> &'static str {
+    let font_pref = rt
+        .settings_store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settings()
+        .preferences
+        .font;
+    match font_pref {
+        1 => "Segoe UI",
+        2 => "Microsoft YaHei",
+        _ => "system-ui",
+    }
+}
+
 impl DesktopWidgetsController {
     fn sync_visible_gallery_island_state(
         &self,
@@ -35,14 +50,20 @@ impl DesktopWidgetsController {
         handle: &rune::AppHandle<Gallery>,
         select_mode: impl FnOnce(&mut Gallery) + Send + 'static,
     ) {
-        let (tiled_sidebar, island_settings) = {
+        let (tiled_sidebar, font, island_settings) = {
             let store = rt
                 .settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let prefs = &store.settings().preferences;
+            let font = match prefs.font {
+                1 => "Segoe UI",
+                2 => "Microsoft YaHei",
+                _ => "system-ui",
+            };
             (
                 prefs.tiled_sidebar,
+                font,
                 island_prefs_to_gallery_settings(&prefs.island),
             )
         };
@@ -51,8 +72,9 @@ impl DesktopWidgetsController {
         let ai_accounts = rt.island_ai_account_summaries();
         let weak_rt = Arc::downgrade(rt);
         handle.update(move |s, tx| {
+            tx.set_font_families(font, "Consolas");
             s.tiled_sidebar = tiled_sidebar;
-            s.island_studio.settings = island_settings;
+            s.island_studio.sync_committed_settings(island_settings);
             s.island_studio.mail_accounts = mail_accounts;
             s.island_studio.calendar_accounts = calendar_accounts;
             s.island_studio.ai_accounts = ai_accounts;
@@ -70,11 +92,13 @@ impl DesktopWidgetsController {
         let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
             return;
         };
+        let font = resolved_ui_font(rt);
         if handle.is_visible() {
             self.sync_visible_gallery_island_state(rt, handle, move |s| s.select(nc, None));
         } else {
             let snapshot = self.gallery_snapshot(rt, nc);
             handle.update(move |s, tx| {
+                tx.set_font_families(font, "Consolas");
                 *s = snapshot;
                 tx.wake_after(Duration::ZERO);
             });
@@ -87,12 +111,14 @@ impl DesktopWidgetsController {
         let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
             return;
         };
+        let font = resolved_ui_font(rt);
         if handle.is_visible() {
             self.sync_visible_gallery_island_state(rt, handle, |s| s.select_workshop());
         } else {
             let mut snapshot = self.gallery_snapshot(rt, false);
             snapshot.select_workshop();
             handle.update(move |s, tx| {
+                tx.set_font_families(font, "Consolas");
                 *s = snapshot;
                 tx.wake_after(Duration::ZERO);
             });
@@ -105,12 +131,14 @@ impl DesktopWidgetsController {
         let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
             return;
         };
+        let font = resolved_ui_font(rt);
         if handle.is_visible() {
             self.sync_visible_gallery_island_state(rt, handle, |s| s.select_island());
         } else {
             let mut snapshot = self.gallery_snapshot(rt, false);
             snapshot.select_island();
             handle.update(move |s, tx| {
+                tx.set_font_families(font, "Consolas");
                 *s = snapshot;
                 tx.wake_after(Duration::ZERO);
             });
@@ -427,14 +455,27 @@ impl DesktopWidgetsController {
     fn build_island_studio_state(&self, rt: &Arc<ShellRuntime>) -> GalleryIslandState {
         let settings = island_prefs_to_gallery_settings(&rt.island_preferences());
         let on_action = build_island_action_callback(rt);
-        GalleryIslandState {
+        let mut studio = GalleryIslandState {
+            committed_settings: settings.clone(),
             settings,
             mail_accounts: rt.island_mail_account_summaries(),
             calendar_accounts: rt.island_calendar_account_summaries(),
             ai_accounts: rt.island_ai_account_summaries(),
             on_action: Some(on_action),
             ..Default::default()
-        }
+        };
+        studio.sync_live_island_appearance(
+            rt.locale(),
+            rt.effective_dark_theme(),
+            rt.effective_reduce_transparency(),
+            rt.settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settings()
+                .preferences
+                .blur,
+        );
+        studio
     }
 }
 

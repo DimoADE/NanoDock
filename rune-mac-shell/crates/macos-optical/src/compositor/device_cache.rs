@@ -8,6 +8,7 @@ use super::program_cache::{ProgramKind, SharedProgramCache};
 use crate::dxbc::{self, DeviceId, Shaders};
 use crate::mip_icon::{MipmapIconHandle, MipmapIconState};
 use crate::pyramid::{LAYER_FORMAT, WarmedPyramid};
+use crate::quality::{OpticalQualityTier, detect_quality_tier};
 
 struct CachedMipIcon {
     weak: Weak<Mutex<MipmapIconState>>,
@@ -22,7 +23,7 @@ pub(crate) struct SharedOpticalCache {
     pub(crate) si: SharedProgramCache,
     pub(crate) ad: SharedProgramCache,
     pub(crate) lb: SharedProgramCache,
-    pyramid: Mutex<Option<Arc<WarmedPyramid>>>,
+    pyramids: Mutex<HashMap<wgpu::TextureFormat, Arc<WarmedPyramid>>>,
     pub(crate) sampler: wgpu::Sampler,
     pub(crate) icon_sampler: wgpu::Sampler,
     pub(crate) dummy_srgb_tex: wgpu::TextureView,
@@ -72,7 +73,7 @@ impl SharedOpticalCache {
             si: SharedProgramCache::new(ProgramKind::SquircleIcon),
             ad: SharedProgramCache::new(ProgramKind::AnalyticDot),
             lb: SharedProgramCache::new(ProgramKind::LiquidBridge),
-            pyramid: Mutex::new(None),
+            pyramids: Mutex::new(HashMap::new()),
             sampler,
             icon_sampler,
             dummy_srgb_tex,
@@ -157,13 +158,18 @@ impl SharedOpticalCache {
         }
     }
 
-    pub(crate) fn warmed_pyramid(&self, device: &wgpu::Device) -> Arc<WarmedPyramid> {
-        let mut slot = self.pyramid.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = slot.as_ref() {
+    pub(crate) fn warmed_pyramid(
+        &self,
+        device: &wgpu::Device,
+        tier: OpticalQualityTier,
+    ) -> Arc<WarmedPyramid> {
+        let format = tier.pyramid_format();
+        let mut map = self.pyramids.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = map.get(&format) {
             return Arc::clone(p);
         }
-        let created = Arc::new(WarmedPyramid::new(device));
-        *slot = Some(Arc::clone(&created));
+        let created = Arc::new(WarmedPyramid::new_with_format(device, format));
+        map.insert(format, Arc::clone(&created));
         created
     }
 }
@@ -237,7 +243,8 @@ pub fn prewarm_optical_pipelines(device: &wgpu::Device) {
         };
         shared_cache_for_device_id(device, id)
     };
-    let _ = cache.warmed_pyramid(device);
+    let tier = detect_quality_tier(device);
+    let _ = cache.warmed_pyramid(device, tier);
     for fmt in [wgpu::TextureFormat::Bgra8Unorm, LAYER_FORMAT] {
         let _ = cache.lg.pipeline(device, fmt);
         let _ = cache.pb.pipeline(device, fmt);

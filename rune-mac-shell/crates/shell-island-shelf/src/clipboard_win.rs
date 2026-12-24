@@ -373,9 +373,9 @@ pub fn read_clipboard_text_safe() -> ClipboardReadOutcome {
     ClipboardReadOutcome::EmptyOrUnsupported
 }
 
-/// Converts a raw Win32 `CF_DIB` / `CF_DIBV5` buffer into a standalone `.bmp` file byte vector
-/// and returns `(bmp_bytes, width, height)`.
-pub fn dib_to_bmp_bytes(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+/// Validates a raw Win32 `CF_DIB` / `CF_DIBV5` buffer header and returns
+/// `(width, height, dib_pixel_offset)` with zero heap allocation or pixel copying.
+fn validate_dib_header(dib: &[u8]) -> Option<(u32, u32, usize)> {
     if !(BITMAP_INFO_HEADER_MIN_LEN..=MAX_CLIPBOARD_IMAGE_BYTES).contains(&dib.len()) {
         return None;
     }
@@ -438,7 +438,13 @@ pub fn dib_to_bmp_bytes(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     if dib.len() < dib_pixel_offset.checked_add(min_pixel_bytes)? {
         return None;
     }
+    Some((width, height, dib_pixel_offset))
+}
 
+/// Converts a raw Win32 `CF_DIB` / `CF_DIBV5` buffer into a standalone `.bmp` file byte vector
+/// and returns `(bmp_bytes, width, height)`.
+pub fn dib_to_bmp_bytes(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let (width, height, dib_pixel_offset) = validate_dib_header(dib)?;
     let file_size_usize = BMP_FILE_HEADER_LEN.checked_add(dib.len())?;
     let file_size = u32::try_from(file_size_usize).ok()?;
     let pixel_offset = u32::try_from(BMP_FILE_HEADER_LEN.checked_add(dib_pixel_offset)?).ok()?;
@@ -459,7 +465,7 @@ pub fn bmp_bytes_to_dib(bmp: &[u8]) -> Result<Vec<u8>, String> {
         return Err("不是有效的 BMP 位图数据".to_owned());
     }
     let dib = &bmp[BMP_FILE_HEADER_LEN..];
-    if dib_to_bmp_bytes(dib).is_none() {
+    if validate_dib_header(dib).is_none() {
         return Err("BMP 内部 DIB 位图头无效或已损坏".to_owned());
     }
     Ok(dib.to_vec())
@@ -626,7 +632,7 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
 
 /// Writes an uncompressed `CF_DIB` bitmap buffer to the Windows clipboard.
 pub fn write_clipboard_dib(dib_bytes: &[u8]) -> Result<(), String> {
-    if dib_to_bmp_bytes(dib_bytes).is_none() {
+    if validate_dib_header(dib_bytes).is_none() {
         return Err("无效的 CF_DIB 位图数据".to_owned());
     }
     let mem = OwnedGlobalMem::alloc_bytes(dib_bytes)?;

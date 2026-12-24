@@ -12,6 +12,7 @@ mod dxbc_hash;
 pub mod mip_icon;
 mod offscreen;
 mod pyramid;
+mod quality;
 mod spec;
 
 pub use compositor::{
@@ -25,6 +26,7 @@ pub use mip_icon::{
     srgb_to_linear,
 };
 pub use offscreen::render_runtime_to_offscreen;
+pub use quality::{OPTICAL_FLAG_LOW_COST_IGPU, OpticalQualityTier, detect_quality_tier};
 pub use spec::{
     AnalyticDotSpec, AnalyticDotUniform, CartoucheSpec, ConicWheelSpec, ConicWheelUniform,
     FigmaBlendMode, InnerShadowSpec, LiquidBridgeSpec, LiquidBridgeUniform, LiquidGlassSpec,
@@ -40,5 +42,7 @@ pub use spec::{
 mod tests;
 #[cfg(test)]
 mod tests_liquid_bridge;
+#[cfg(test)]
+mod tests_quality;
 #[cfg(test)]
 mod tests_subrect;

@@ -14,7 +14,7 @@ pub use super::motion::nano_island_poll;
 use super::motion::{
     ISLAND_BRIDGE_RESPONSE_S, ISLAND_DETACH_SPRING_DAMPING, ISLAND_DETACH_SPRING_RESPONSE_S,
     ISLAND_EXPAND_DAMPING, ISLAND_EXPAND_RESPONSE_S, ISLAND_REVEAL_DAMPING,
-    ISLAND_REVEAL_RESPONSE_S,
+    ISLAND_REVEAL_RESPONSE_S, IslandLiveMotion,
 };
 
 /// Complete declarative state for the main NanoIsland surface.
@@ -77,6 +77,7 @@ pub struct NanoIslandState {
     pub(super) last_poll_now: Option<f64>,
     last_wheel_flip_at: Option<f64>,
     pub(super) return_to_hidden_after_wake: bool,
+    pub(super) live_motion: IslandLiveMotion,
 }
 
 impl Default for NanoIslandState {
@@ -152,6 +153,7 @@ impl NanoIslandState {
             last_poll_now: None,
             last_wheel_flip_at: None,
             return_to_hidden_after_wake: false,
+            live_motion: IslandLiveMotion::default(),
         }
     }
 

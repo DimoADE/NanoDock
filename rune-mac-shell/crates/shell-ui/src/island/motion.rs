@@ -3,15 +3,61 @@
 
 use std::time::Duration;
 
-use rune::Tx;
+use rune::{Live, Tx};
 use shell_island_core::IslandAlertKind;
 
+use super::bridge_layer::{
+    MorphFrame, MorphTopology, compute_compact_layer_geom, compute_expanded_layer_geom,
+    is_hidden_edge_strip_active,
+};
 use super::model::{
     ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP,
-    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_RESIDENT_ROTATE_SECS, IslandBridgeAutoAnim,
-    IslandPhase, IslandStepResult, rect_edge_gap_dip_f32,
+    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_PAGE_MEDIA, ISLAND_RESIDENT_ROTATE_SECS,
+    IslandBridgeAutoAnim, IslandPhase, IslandStepResult, rect_edge_gap_dip_f32,
 };
 use super::state::NanoIslandState;
+
+/// Pure-`f32` live animation bindings shared between `island/bridge_layer.rs` and `step_springs`
+/// so intermediate `expand_progress` / `edge_reveal` frames skip full view-tree rebuilds via
+/// `tx.live_only()`.
+#[derive(Clone)]
+pub(super) struct IslandLiveMotion {
+    pub shell_rect: Live<[f32; 4]>,
+    pub content_clip_rect: Live<[f32; 4]>,
+    pub compact_rect: Live<[f32; 4]>,
+    pub compact_opacity: Live<f32>,
+    pub compact_scale: Live<f32>,
+    pub expanded_rect: Live<[f32; 4]>,
+    pub expanded_opacity: Live<f32>,
+    pub expanded_scale: Live<f32>,
+    pub strip_veil_opacity: Live<f32>,
+    pub last_built_corner_r: f32,
+}
+
+impl Default for IslandLiveMotion {
+    fn default() -> Self {
+        Self {
+            shell_rect: Live::new([0.0, 0.0, 1.0, 1.0]),
+            content_clip_rect: Live::new([0.0, 0.0, 1.0, 1.0]),
+            compact_rect: Live::new([0.0, 0.0, 1.0, 1.0]),
+            compact_opacity: Live::new(1.0),
+            compact_scale: Live::new(1.0),
+            expanded_rect: Live::new([0.0, 0.0, 1.0, 1.0]),
+            expanded_opacity: Live::new(0.0),
+            expanded_scale: Live::new(1.0),
+            strip_veil_opacity: Live::new(0.0),
+            last_built_corner_r: 0.0,
+        }
+    }
+}
+
+impl std::fmt::Debug for IslandLiveMotion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IslandLiveMotion")
+            .field("last_built_corner_r", &self.last_built_corner_r)
+            .finish_non_exhaustive()
+    }
+}
 
 pub(super) const ISLAND_EXPAND_RESPONSE_S: f32 = 0.34;
 pub(super) const ISLAND_EXPAND_DAMPING: f32 = 0.78;
@@ -295,21 +341,56 @@ impl NanoIslandState {
         (needs_frame, structure_changed)
     }
 
+    /// Pushes current pure-`f32` shell/layer geometry, opacity, and scale into `live_motion`
+    /// handles so `tx.live_only()` frames move smoothly without view-tree reconstruction.
+    pub(super) fn sync_live_motion_handles_for(&self, canvas_w: f32, canvas_h: f32) {
+        let cw = canvas_w.max(1.0);
+        let ch = canvas_h.max(1.0);
+        let rect = self.current_capsule_rect_dip(cw, ch);
+        let m = MorphFrame::compute(self, rect[2], rect[3]);
+        let (compact_rect, compact_scale) = compute_compact_layer_geom(self, m);
+        let (expanded_rect, expanded_scale) = compute_expanded_layer_geom(self, m);
+        self.live_motion.shell_rect.snap(rect);
+        self.live_motion
+            .content_clip_rect
+            .snap([0.0, 0.0, rect[2], rect[3]]);
+        self.live_motion.compact_rect.snap(compact_rect);
+        self.live_motion.compact_opacity.snap(m.compact_opacity);
+        self.live_motion.compact_scale.snap(compact_scale);
+        self.live_motion.expanded_rect.snap(expanded_rect);
+        self.live_motion.expanded_opacity.snap(m.expanded_opacity);
+        self.live_motion.expanded_scale.snap(expanded_scale);
+        self.live_motion
+            .strip_veil_opacity
+            .snap(m.strip_blend_opacity);
+    }
+
     fn step_springs(&mut self, dt: f32) -> (bool, bool) {
         let rm = self.reduce_motion;
         let mut needs_frame = false;
         let mut structure_changed = false;
 
+        let (cw, ch) = (
+            self.canvas_size_dip.0.max(1.0),
+            self.canvas_size_dip.1.max(1.0),
+        );
+        let prev_rect = self.current_capsule_rect_dip(cw, ch);
+        let prev_hidden = is_hidden_edge_strip_active(self);
+        let prev_topo = MorphTopology::of(self, prev_rect[2], prev_rect[3]);
+        let prev_morph_animating =
+            self.expand_progress.is_animating() || self.edge_reveal.is_animating();
+
+        let mut morph_moved = false;
         if self.expand_progress.is_animating() {
             let prev = self.expand_progress.value();
             self.expand_progress.step_with_motion(dt, rm);
-            structure_changed |= (self.expand_progress.value() - prev).abs() > 1e-4;
+            morph_moved |= (self.expand_progress.value() - prev).abs() > 1e-4;
             needs_frame |= self.expand_progress.is_animating();
         }
         if self.edge_reveal.is_animating() {
             let prev = self.edge_reveal.value();
             self.edge_reveal.step_with_motion(dt, rm);
-            structure_changed |= (self.edge_reveal.value() - prev).abs() > 1e-4;
+            morph_moved |= (self.edge_reveal.value() - prev).abs() > 1e-4;
             needs_frame |= self.edge_reveal.is_animating();
         }
         if self.bridge_opacity.is_animating() {
@@ -332,6 +413,30 @@ impl NanoIslandState {
             structure_changed |= (self.compact_width_spring.value() - prev).abs() > 0.05;
             needs_frame |= self.compact_width_spring.is_animating();
         }
+
+        if morph_moved || structure_changed {
+            let next_rect = self.current_capsule_rect_dip(cw, ch);
+            let next_hidden = is_hidden_edge_strip_active(self);
+            let next_topo = MorphTopology::of(self, next_rect[2], next_rect[3]);
+            let next_corner_r = self.capsule_corner_radius_dip(next_rect);
+            let next_morph_animating =
+                self.expand_progress.is_animating() || self.edge_reveal.is_animating();
+            let radius_step = (next_corner_r - self.live_motion.last_built_corner_r).abs() >= 1.25;
+            let needs_morph_rebuild = prev_hidden != next_hidden
+                || prev_topo != next_topo
+                || (prev_morph_animating && !next_morph_animating)
+                || radius_step
+                || self.is_effective_edge_notch()
+                || self.bridge_drag.is_some()
+                || self.im_wing_rect_dip(cw, ch).is_some()
+                || self.alert_banner_rect_dip(cw, ch).is_some();
+            if needs_morph_rebuild {
+                self.live_motion.last_built_corner_r = next_corner_r;
+                structure_changed = true;
+            }
+            self.sync_live_motion_handles_for(cw, ch);
+        }
+
         let (b_frame, b_changed) = self.step_bridge_auto_anim(dt, rm);
         (needs_frame || b_frame, structure_changed || b_changed)
     }
@@ -360,8 +465,24 @@ impl NanoIslandState {
         let needs_frame = springs_need_frame || self.has_animating_springs();
         let mut structure_changed = timer_changed || spring_changed;
 
+        let waveform_visible = match self.phase {
+            IslandPhase::HiddenEdge => false,
+            IslandPhase::Expanded => self.active_page_id() == ISLAND_PAGE_MEDIA,
+            _ => {
+                if self.has_any_v2_module() {
+                    self.v2.show_resident_music_wave
+                        || super::resident_bar::is_lyric_takeover_active(self)
+                } else {
+                    self.active_page_id() == ISLAND_PAGE_MEDIA
+                }
+            }
+        };
+        // When live per-process WASAPI FFT (`live_audio_levels`) is actively feeding 30 Hz updates,
+        // avoid stacking a second phase-offset 30 Hz synthetic timer on top of it (which doubled
+        // redraws to 45–60 Hz). Also stay strictly 0 FPS when no waveform is visible.
         let media_playing = self.media.as_ref().is_some_and(|m| m.playing)
-            && self.phase != IslandPhase::HiddenEdge
+            && waveform_visible
+            && self.live_audio_levels.is_none()
             && !self.reduce_motion;
         let alert_pulsing = self.hub.active_alert.as_ref().is_some_and(|a| {
             matches!(
@@ -587,10 +708,19 @@ pub fn nano_island_poll(s: &mut NanoIslandState, now: f64, tx: &mut Tx) -> bool 
     s.last_poll_now = Some(now);
     let res = s.step_with_dts(wall_dt, anim_dt);
     if res.needs_frame {
+        if !res.structure_changed {
+            tx.live_only();
+        }
         tx.wake_after(Duration::ZERO);
     } else if let Some(rem) = res.next_wake_secs {
+        if !res.structure_changed {
+            tx.live_only();
+        }
         tx.wake_at(now + f64::from(rem).max(1.0 / 360.0));
     } else {
+        if !res.structure_changed {
+            tx.live_only();
+        }
         s.last_poll_now = None;
     }
     res.structure_changed

@@ -289,13 +289,14 @@ fn gallery_all_three_panes_scroll_to_last_item_without_truncation() {
         "library last card clipped: item={last_lib:?} vp={lib_vp:?}"
     );
 
-    // 3. Preview: 10 placed widgets (indices 0..9)
-    scroll_to_bottom(&mut rt, prev_vp);
+    // 3. Preview: wheeling directly on top of a placed card also scrolls all the way to placed-9.
+    let first_card = rect_of(&rt, "placed-0");
+    let (card_cx, card_cy) = (first_card[0] + first_card[2] * 0.5, first_card[1] + first_card[3] * 0.5);
+    rt.pointer_move(card_cx, card_cy);
+    for _ in 0..24 { rt.wheel(card_cx, card_cy, -320.0); rt.frame(0.016); }
+    for _ in 0..8 { rt.frame(0.05); }
     let last_prev = rect_of(&rt, "placed-9");
-    assert!(
-        last_prev[1] + last_prev[3] <= prev_vp[1] + prev_vp[3] + 1.0,
-        "preview last card clipped: item={last_prev:?} vp={prev_vp:?}"
-    );
+    assert!(last_prev[1] + last_prev[3] <= prev_vp[1] + prev_vp[3] + 1.0, "preview last card clipped: item={last_prev:?} vp={prev_vp:?}");
 }
 
 #[test]
@@ -1174,7 +1175,8 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
     rt.update(|g, _| g.select_island_category(Some(IslandCatalogCategory::Media)));
     rt.frame(0.016);
     assert!(rt.find("gallery-island-config-pane-media").is_some());
-    assert!(rt.find("island-full-card-view-media").is_some());
+    assert!(rt.find("island-preview-live-host").is_some());
+    assert!(rt.find("island-full-cards-section").is_none());
     let media_pane = rect_of(&rt, "gallery-island-config-pane-media");
     for i in 0..7 {
         let chip_r = rect_of(&rt, &format!("island-media-source-{i}"));
@@ -1340,14 +1342,23 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
         assert!(g.island_studio.submit_ai_draft(UiLocale::ZhCn));
     });
     rt.frame(0.016);
-    click(&mut rt, "island-open-appearance-link");
+    click(&mut rt, "island-action-settings");
+
+    // All edits stay staged in draft until Save is clicked, keeping live preview updated immediately.
+    assert!(rt.state.island_studio.is_dirty());
+    assert!(
+        actions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|a| !matches!(a, GalleryIslandAction::Update(_))),
+        "draft edits must not commit to desktop NanoIsland before clicking Save"
+    );
+    click(&mut rt, "gallery-island-save");
+    assert!(!rt.state.island_studio.is_dirty());
 
     let captured = actions.lock().unwrap();
-    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.media_source_mode == 2 && s.media_lyric_font_size == 14)));
-    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.health_water_goal_ml == 2500 && s.health_water_cup_ml == 350 && s.health_sedentary_mins == 60 && s.health_eye_care_mins == 30)));
-    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.im_show_preview && !s.im_enable_wechat)));
-    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.wireless_low_battery_threshold == 30)));
-    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if !s.mail_otp_enabled && s.mail_otp_auto_hide_secs == 300)));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.media_source_mode == 2 && s.media_lyric_font_size == 14 && s.health_water_goal_ml == 2500 && s.health_water_cup_ml == 350 && s.health_sedentary_mins == 60 && s.health_eye_care_mins == 30 && s.im_show_preview && !s.im_enable_wechat && s.wireless_low_battery_threshold == 30 && !s.mail_otp_enabled && s.mail_otp_auto_hide_secs == 300)));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertMailAccount { config, .. } if config.email == "alice@outlook.com")));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::SyncMailNow)));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::DeleteMailAccount(id) if id == "mail:demo@qq.com")));
@@ -1385,14 +1396,10 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
 
 #[test]
 fn gallery_island_interactive_preview_page_flip_reorder_and_poll_idle() {
-    use shell_island_core::HealthKind;
     use shell_ui::island::{
-        ISLAND_PAGE_CALENDAR, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
+        ISLAND_PAGE_CALENDAR, ISLAND_PAGE_MESSAGES, IslandPhase, IslandStyleMode,
     };
-    use shell_ui::popover::gallery_island::{
-        GalleryIslandAction, GalleryIslandPreviewMode, GalleryIslandState,
-    };
-    use shell_ui::popover::gallery_island_catalog::{IslandCatalogCategory, set_builtin_page_enabled};
+    use shell_ui::popover::gallery_island::{GalleryIslandAction, GalleryIslandState};
 
     let actions = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&actions);
@@ -1406,81 +1413,85 @@ fn gallery_island_interactive_preview_page_flip_reorder_and_poll_idle() {
         ..Default::default()
     };
     state.select_island();
-
-    let mut rt = Runtime::new(
-        state,
-        gallery_window::view,
-        gallery_window::SIZE,
-        Env::new(true, 1.0),
-    );
+    let mut rt = Runtime::new(state, gallery_window::view, gallery_window::SIZE, Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // Compact preview + IM side-wing + overview full-cards showcase.
-    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
-    assert!(rt.find("island-preview-im-side-wing").is_some());
-    click(&mut rt, "island-preview-im-side-wing");
-    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Expanded);
+    // Real interactive NanoIsland stage: no bottom full-cards section, top-right material switcher,
+    // scrollable preview container, sidebar icons, and Cancel/Save buttons.
+    assert!(rt.find("island-full-cards-section").is_none());
+    assert!(rt.find("island-preview-material-segment").is_some());
+    assert!(rt.find("gallery-island-preview-scroll").is_some());
+    assert!(rt.find("gallery-island-cancel").is_some() && rt.find("gallery-island-save").is_some());
+    assert!(rt.find("gallery-island-cat-media-icon").is_some());
+
+    // Clicking the real IM side-wing capsule expands the live NanoIsland directly onto IM Messages.
+    assert_eq!(rt.state.island_studio.live_island.phase, IslandPhase::Compact);
+    assert!(rt.find("island-im-side-wing").is_some());
+    click(&mut rt, "island-im-side-wing");
+    assert_eq!(rt.state.island_studio.live_island.phase, IslandPhase::Expanded);
     assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MESSAGES);
 
-    // Stage click toggles Expanded <-> Compact; Liquid Bridge toggles cleanly.
-    click(&mut rt, "island-preview-stage-toggle");
-    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
-    click(&mut rt, "island-preview-bridge-toggle");
-    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::LiquidBridge);
-    assert!(rt.find("island-preview-bridge-bar").is_some());
-    click(&mut rt, "island-preview-bridge-toggle");
-    assert_eq!(rt.state.island_studio.preview_mode, GalleryIslandPreviewMode::Compact);
+    let mut t = 0.05;
+    let step_poll = |rt: &mut Runtime<Gallery>, t: &mut f64, n: usize| {
+        for _ in 0..n {
+            *t += 1.0 / 60.0;
+            let now = *t;
+            rt.update(move |s, tx| {
+                let _ = gallery_window::gallery_poll(s, now, tx);
+            });
+        }
+        rt.frame(*t);
+    };
+    // Step expand animation to completion while pointer stays on the island, then collapse via real button.
+    step_poll(&mut rt, &mut t, 45);
+    assert_eq!(rt.state.island_studio.live_island.phase, IslandPhase::Expanded);
+    click(&mut rt, "island-action-collapse");
+    assert_eq!(rt.state.island_studio.live_island.phase, IslandPhase::Compact);
 
-    // Jump to Health in overview preview and switch preview sub-mode (Water -> Sedentary).
-    click(&mut rt, "island-full-card-expand-media");
-    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MEDIA);
-    click(&mut rt, "island-preview-page-pill-health");
-    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_HEALTH);
-    click(&mut rt, "island-preview-subtab-1");
-    assert_eq!(rt.state.island_studio.preview_subtabs.health_kind, HealthKind::Sedentary);
+    // Top-right material switcher updates draft + live preview immediately without committing yet.
+    click(&mut rt, "island-preview-material-segment-segment-0");
+    assert_eq!(rt.state.island_studio.settings.style_mode, 0);
+    assert_eq!(rt.state.island_studio.live_island.config.style_mode, IslandStyleMode::LiquidGlass);
+    assert!(actions.lock().unwrap().is_empty());
 
-    // Overview reorder moves Calendar ahead of Media and emits Update.
+    // Clicking the real compact capsule expands it again, and clicking Detach triggers liquid bridge.
+    step_poll(&mut rt, &mut t, 45);
+    click(&mut rt, "island-primary-shell");
+    assert_eq!(rt.state.island_studio.live_island.phase, IslandPhase::Expanded);
+    step_poll(&mut rt, &mut t, 45);
+    click(&mut rt, "island-action-detach");
+    assert!(matches!(
+        rt.state.island_studio.live_island.phase,
+        IslandPhase::BridgingMerge | IslandPhase::DraggingDetach
+    ));
+    for _ in 0..90 {
+        t += 1.0 / 60.0;
+        let now = t;
+        rt.update(move |s, tx| {
+            let _ = gallery_window::gallery_poll(s, now, tx);
+        });
+        if rt.state.island_studio.preview_detached.is_some() { break; }
+    }
+    assert!(rt.state.island_studio.preview_detached.is_some());
+    rt.frame(t);
+    click(&mut rt, "island-preview-detached-recall");
+    assert!(rt.state.island_studio.preview_detached.is_none());
+    assert_eq!(rt.state.island_studio.live_island.phase, IslandPhase::BridgingMerge);
+
+    // Overview reorder updates draft; Cancel discards; re-applying + Save commits Update.
     click(&mut rt, "island-overview-up-calendar");
     assert_eq!(rt.state.island_studio.settings.page_order[0], ISLAND_PAGE_CALENDAR);
-    assert!(
-        actions
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|a| matches!(a, GalleryIslandAction::Update(s) if s.page_order[0] == ISLAND_PAGE_CALENDAR))
-    );
+    assert!(actions.lock().unwrap().is_empty());
+    click(&mut rt, "gallery-island-cancel");
+    assert_ne!(rt.state.island_studio.settings.page_order[0], ISLAND_PAGE_CALENDAR);
+    assert!(actions.lock().unwrap().is_empty());
 
-    // Disabling all 14 islands shows the clean empty state.
-    rt.update(|g, _| {
-        for cat in IslandCatalogCategory::ALL {
-            set_builtin_page_enabled(&mut g.island_studio.settings, cat.page_id(), false);
-        }
-    });
-    rt.frame(0.016);
-    assert!(rt.find("island-full-cards-empty").is_some());
+    click(&mut rt, "island-overview-up-calendar");
+    click(&mut rt, "gallery-island-save");
+    assert!(actions.lock().unwrap().iter().any(|a| matches!(a, GalleryIslandAction::Update(s) if s.page_order[0] == ISLAND_PAGE_CALENDAR)));
 
-    // Strict 0-FPS gallery_poll settles springs cleanly and stops polling when leaving NanoIsland.
+    // Leaving NanoIsland stops gallery_poll immediately (strict 0-FPS idle).
     let mut tx = rune::Tx::default();
-    rt.state.island_studio.select_preview_page(ISLAND_PAGE_CALENDAR, Some(0));
-    rt.state.island_studio.preview_poll_seen = true;
-    rt.state.island_studio.toggle_preview_expand();
-    assert!(rt.state.island_studio.preview_expand_spring.is_animating());
-    assert!(gallery_window::gallery_poll(&mut rt.state, 1.0, &mut tx));
-    let mut t = 1.0;
-    for _ in 0..120 {
-        t += 1.0 / 60.0;
-        let _ = gallery_window::gallery_poll(&mut rt.state, t, &mut tx);
-        if !rt.state.island_studio.preview_expand_spring.is_animating() {
-            break;
-        }
-    }
-    assert!(!rt.state.island_studio.preview_expand_spring.is_animating());
-    assert!(!gallery_window::gallery_poll(&mut rt.state, t + 0.05, &mut tx));
-    assert!(rt.state.island_studio.preview_last_poll_now.is_none());
-
-    rt.state.island_studio.select_preview_page(ISLAND_PAGE_MEDIA, None);
-    rt.state.island_studio.preview_media_playing = true;
-    assert!(gallery_window::gallery_poll(&mut rt.state, t + 0.10, &mut tx));
     rt.state.select(false, None);
     assert!(!gallery_window::gallery_poll(&mut rt.state, t + 0.15, &mut tx));
 }

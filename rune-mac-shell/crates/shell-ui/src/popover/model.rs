@@ -4,6 +4,7 @@ mod menu_items;
 mod state;
 mod state_control_center;
 mod state_menu;
+mod state_motion;
 mod state_textures;
 
 pub use content::{

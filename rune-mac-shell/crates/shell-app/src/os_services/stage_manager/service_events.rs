@@ -163,6 +163,9 @@ pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
             }
         }
         BusEvent::WinMinimizeStart(hwnd) => handle_win_minimize_start(st, hwnd, now_ms),
+        BusEvent::RequestMinimizeWindow(hwnd) => {
+            super::service_interop::handle_request_minimize_window(st, hwnd, now_ms);
+        }
         BusEvent::WinMoveSizeStart(hwnd) => handle_move_size_start(st, hwnd),
         BusEvent::WinMoveSizeEnd(hwnd) => handle_move_size_end(st, hwnd),
         BusEvent::ThemeOrMotionChanged => {
@@ -483,7 +486,11 @@ pub(super) fn handle_win_show(st: &mut OrchestratorState, hwnd: isize) {
     handle_win_show_with_focus(st, hwnd, false);
 }
 
-fn handle_win_show_with_focus(st: &mut OrchestratorState, hwnd: isize, force_foreground: bool) {
+pub(super) fn handle_win_show_with_focus(
+    st: &mut OrchestratorState,
+    hwnd: isize,
+    force_foreground: bool,
+) {
     if !st.engine.config.enabled {
         return;
     }
@@ -740,6 +747,10 @@ fn execute_begin_flight(
                 unsafe {
                     let _ = DwmFlush();
                 }
+                let presented_at = Instant::now();
+                if let Some((_, _, armed_at)) = st.pending_cloak_after_frame0.last_mut() {
+                    *armed_at = presented_at;
+                }
             }
         }
     }
@@ -842,6 +853,11 @@ fn handle_overlay_yield_changed(
     }
 }
 
+/// Minimum delay (`32 ms`, ~2 refresh cycles at 60 Hz) after Frame 0 presentation before
+/// cloaking outgoing real windows so integrated GPUs whose single-frame latency exceeds 16 ms
+/// never hide the real window before the flight overlay is visibly latched on screen.
+const FRAME0_CLOAK_DELAY: Duration = Duration::from_millis(32);
+
 pub(super) fn drain_pending_cloaks_after_frame0(st: &mut OrchestratorState, now: Instant) {
     if st.pending_cloak_after_frame0.is_empty() {
         return;
@@ -849,7 +865,7 @@ pub(super) fn drain_pending_cloaks_after_frame0(st: &mut OrchestratorState, now:
     let mut keep = Vec::new();
     let items = std::mem::take(&mut st.pending_cloak_after_frame0);
     for (mon, hwnds, armed_at) in items {
-        if now.saturating_duration_since(armed_at) >= Duration::from_millis(16) {
+        if now.saturating_duration_since(armed_at) >= FRAME0_CLOAK_DELAY {
             for h in hwnds {
                 if !st.engine.is_hwnd_in_active_stage(h) {
                     let _ = cloak_and_freeze_if_minimized(st, h);

@@ -1,7 +1,7 @@
 //! Rune `App` / `WindowSpec` builder and lock-free / coalesced [`IslandRuntimeHooks`]
 //! implementation for NanoIsland.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rune::{AnyWindowSpec, App, AppHandle, AppSpec, WindowSpec};
@@ -21,7 +21,9 @@ use crate::startup::StartupLaunchConfig;
 use crate::state::{IslandRuntimeHooks, ShellRuntime};
 
 use super::config::{prefs_to_ui_config, prefs_to_v2_config};
-use super::controller::{IslandFrameSnapshot, MainWindowOp, NanoIslandController};
+use super::controller::{
+    CursorFastEval, IslandCursorHitCache, IslandFrameSnapshot, MainWindowOp, NanoIslandController,
+};
 use super::data_bridge::dispatch_island_widget_action;
 use super::module_hub::IslandModuleHub;
 use super::scenes::{ISLAND_SCENES, resolve_headless_island_size_dip};
@@ -190,16 +192,19 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     let ctrl_clone = Arc::clone(controller);
     runtime.register_island_controller(ctrl_clone);
 
-    let (module_hub, visible_for_hud, live_hwnds, top_edge_exclusion) = {
+    let (module_hub, visible_for_hud, live_hwnds, top_edge_exclusion, cursor_hit_cache, shared_polled_inside) = {
         let mut ctrl = controller.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.bind_handle(island_handle.clone());
         let hub = ctrl.module_hub();
         hub.bind_runtime_and_handle(Arc::downgrade(runtime), island_handle.clone());
+        let (hit_cache, polled_inside) = ctrl.cursor_hit_cache_handles();
         (
             hub,
             ctrl.visible_for_hud_flag(),
             ctrl.live_hwnds_handle(),
             ctrl.top_edge_exclusion_handle(),
+            hit_cache,
+            polled_inside,
         )
     };
 
@@ -234,7 +239,13 @@ pub(crate) fn wire_island_callbacks_and_hooks(
         visible_for_hud,
         live_hwnds,
         top_edge_exclusion,
+        cursor_hit_cache,
+        shared_polled_inside,
         pending_media: Arc::new(Mutex::new(None)),
+        pending_hud: Arc::new(Mutex::new(None)),
+        pending_lyric: Arc::new(Mutex::new(None)),
+        pending_network: Arc::new(Mutex::new(None)),
+        pending_widget_trees: Arc::new(AtomicBool::new(false)),
         pending_ecology: Arc::new(Mutex::new(None)),
         pending_cursor_tick: Arc::new(Mutex::new(None)),
     });
@@ -411,7 +422,13 @@ struct LiveIslandHooks {
     visible_for_hud: Arc<AtomicBool>,
     live_hwnds: Arc<RwLock<Vec<isize>>>,
     top_edge_exclusion: Arc<RwLock<Option<(isize, i32, i32)>>>,
+    cursor_hit_cache: Arc<RwLock<IslandCursorHitCache>>,
+    shared_polled_inside: Arc<AtomicU8>,
     pending_media: Arc<Mutex<Option<Option<IslandMediaActivity>>>>,
+    pending_hud: Arc<Mutex<Option<IslandSystemHudActivity>>>,
+    pending_lyric: Arc<Mutex<Option<Option<String>>>>,
+    pending_network: Arc<Mutex<Option<(f32, f32)>>>,
+    pending_widget_trees: Arc<AtomicBool>,
     pending_ecology: Arc<Mutex<Option<PendingEcologyBatch>>>,
     pending_cursor_tick: Arc<Mutex<Option<PendingCursorTick>>>,
 }
@@ -562,13 +579,23 @@ impl IslandRuntimeHooks for LiveIslandHooks {
     }
 
     fn push_lyric(&self, lyric: Option<String>) {
-        if let Ok(mut ctrl) = self.controller.try_lock() {
-            ctrl.push_lyric(lyric);
-        } else if let Some(rt) = self.runtime.upgrade() {
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let should_schedule = self
+            .pending_lyric
+            .lock()
+            .map(|mut pending| pending.replace(lyric).is_none())
+            .unwrap_or(false);
+        if should_schedule {
             let ctrl_arc = Arc::clone(&self.controller);
+            let pending_lyric = Arc::clone(&self.pending_lyric);
             rt.menubar_handle.update_if(move |_, _| {
-                if let Ok(mut ctrl) = ctrl_arc.lock() {
-                    ctrl.push_lyric(lyric);
+                let latest = pending_lyric.lock().ok().and_then(|mut g| g.take());
+                if let Some(lyric_opt) = latest
+                    && let Ok(mut ctrl) = ctrl_arc.lock()
+                {
+                    ctrl.push_lyric(lyric_opt);
                 }
                 false
             });
@@ -576,8 +603,26 @@ impl IslandRuntimeHooks for LiveIslandHooks {
     }
 
     fn push_network(&self, down_kbps: f32, up_kbps: f32) {
-        if let Ok(mut ctrl) = self.controller.try_lock() {
-            ctrl.push_network(down_kbps, up_kbps);
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let should_schedule = self
+            .pending_network
+            .lock()
+            .map(|mut pending| pending.replace((down_kbps, up_kbps)).is_none())
+            .unwrap_or(false);
+        if should_schedule {
+            let ctrl_arc = Arc::clone(&self.controller);
+            let pending_network = Arc::clone(&self.pending_network);
+            rt.menubar_handle.update_if(move |_, _| {
+                let latest = pending_network.lock().ok().and_then(|mut g| g.take());
+                if let Some((down, up)) = latest
+                    && let Ok(mut ctrl) = ctrl_arc.lock()
+                {
+                    ctrl.push_network(down, up);
+                }
+                false
+            });
         }
     }
 
@@ -585,14 +630,38 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let Some(rt) = self.runtime.upgrade() else {
             return false;
         };
-        let (handled, handle_opt, op) = if let Ok(mut ctrl) = self.controller.lock() {
-            let (ok, op) = ctrl.push_hud(hud, &rt);
-            (ok, ctrl.app_handle_clone(), op)
-        } else {
-            (false, None, MainWindowOp::None)
-        };
-        op.apply(handle_opt.as_ref());
-        handled
+        // Fast lock-free eligibility check on the caller thread so background audio/device
+        // threads NEVER acquire `Mutex<NanoIslandController>` or invoke cross-thread
+        // `SetWindowPos` on the UI-thread-owned island HWND (preventing AB-BA AppHang deadlocks).
+        if !self.visible_for_hud.load(Ordering::Acquire)
+            || !rt.island_preferences().show_system_hud
+        {
+            return false;
+        }
+        let should_schedule = self
+            .pending_hud
+            .lock()
+            .map(|mut pending| pending.replace(hud).is_none())
+            .unwrap_or(false);
+        if should_schedule {
+            let ctrl_arc = Arc::clone(&self.controller);
+            let pending_hud = Arc::clone(&self.pending_hud);
+            let rt_ui = Arc::clone(&rt);
+            rt.menubar_handle.update_if(move |_, _| {
+                let latest = pending_hud.lock().ok().and_then(|mut g| g.take());
+                if let Some(next_hud) = latest {
+                    let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
+                        let (_, op) = ctrl.push_hud(next_hud, &rt_ui);
+                        (ctrl.app_handle_clone(), op)
+                    } else {
+                        (None, MainWindowOp::None)
+                    };
+                    op.apply(handle_opt.as_ref());
+                }
+                false
+            });
+        }
+        true
     }
 
     fn is_visible_for_hud(&self) -> bool {
@@ -650,6 +719,24 @@ impl IslandRuntimeHooks for LiveIslandHooks {
     ) {
         if !self.visible_for_hud.load(Ordering::Acquire) {
             return;
+        }
+        // Fast lock-free geometric hit test on the `autohide_poller` thread: only wake the main
+        // UI thread when cursor inside/outside state actually flips or an outside click occurs
+        // while Expanded (eliminating the 50 Hz main-thread wake & snapshot-clone storm).
+        let fast_eval = self
+            .cursor_hit_cache
+            .read()
+            .map(|cache| cache.evaluate(cursor_px, mouse_pressed_edge))
+            .unwrap_or(CursorFastEval::Ignore);
+        match fast_eval {
+            CursorFastEval::Ignore => return,
+            CursorFastEval::Inside(inside) => {
+                let code = if inside { 2 } else { 1 };
+                if self.shared_polled_inside.load(Ordering::Acquire) == code {
+                    return;
+                }
+            }
+            CursorFastEval::OutsideClick => {}
         }
         let Some(rt) = self.runtime.upgrade() else {
             return;
@@ -733,12 +820,12 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let Some(rt) = self.runtime.upgrade() else {
             return;
         };
-        if let Ok(mut ctrl) = self.controller.try_lock() {
-            ctrl.sync_widget_trees(&rt);
-        } else {
+        if !self.pending_widget_trees.swap(true, Ordering::AcqRel) {
             let ctrl_arc = Arc::clone(&self.controller);
+            let pending_flag = Arc::clone(&self.pending_widget_trees);
             let rt_ui = Arc::clone(&rt);
             rt.menubar_handle.update_if(move |_, _| {
+                pending_flag.store(false, Ordering::Release);
                 if let Ok(mut ctrl) = ctrl_arc.lock() {
                     ctrl.sync_widget_trees(&rt_ui);
                 }

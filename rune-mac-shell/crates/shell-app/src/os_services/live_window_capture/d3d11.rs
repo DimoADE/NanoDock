@@ -65,13 +65,42 @@ fn find_dxgi_adapter_by_luid(high: i32, low: u32) -> Option<IDXGIAdapter> {
     None
 }
 
+/// Packs a Win32 DXGI adapter LUID `(HighPart, LowPart)` into a single comparable `u64`.
+#[inline]
+pub(crate) fn pack_adapter_luid(high: i32, low: u32) -> u64 {
+    ((high as u32 as u64) << 32) | u64::from(low)
+}
+
+/// Returns the DXGI adapter LUID currently published by Rune's D3D12 device, packed into `u64`.
+#[inline]
+pub(crate) fn current_target_adapter_luid() -> Option<u64> {
+    rune::native_surface::windows::adapter_luid().map(|(high, low)| pack_adapter_luid(high, low))
+}
+
+/// Pure policy deciding whether an existing process-wide D3D11 device may be reused.
+#[inline]
+fn should_reuse_shared_device(
+    device_ok: bool,
+    cached_luid: Option<u64>,
+    current_luid: Option<u64>,
+) -> bool {
+    device_ok && cached_luid == current_luid
+}
+
+#[cfg(test)]
 pub(super) fn create_bgra_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    create_bgra_d3d11_device_for_luid(rune::native_surface::windows::adapter_luid())
+}
+
+fn create_bgra_d3d11_device_for_luid(
+    target_luid: Option<(i32, u32)>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
     let mut last_err = String::new();
 
     // Prefer the exact DXGI adapter Rune's D3D12 device is presenting on (`adapter_luid()` returns
     // `(HighPart, LowPart)`) so zero-copy shared NT handles work reliably on dual-GPU laptops.
-    if let Some((high, low)) = rune::native_surface::windows::adapter_luid()
+    if let Some((high, low)) = target_luid
         && let Some(adapter) = find_dxgi_adapter_by_luid(high, low)
     {
         let mut dev_opt: Option<ID3D11Device> = None;
@@ -147,13 +176,15 @@ pub(super) fn wrap_d3d11_as_winrt_device(device: &ID3D11Device) -> Result<IDirec
         .map_err(|e| format!("IInspectable -> IDirect3DDevice cast failed: {e}"))
 }
 
-/// Cloneable handle to the process-wide shared BGRA D3D11 device, its immediate context, and the
-/// WinRT `IDirect3DDevice` wrapper used by WGC frame pools.
+/// Cloneable handle to the process-wide shared BGRA D3D11 device, its immediate context, the
+/// WinRT `IDirect3DDevice` wrapper used by WGC frame pools, and the Rune DXGI adapter LUID it
+/// was aligned against at creation time.
 #[derive(Clone)]
 pub(crate) struct SharedD3d11Device {
     pub(crate) device: ID3D11Device,
     pub(crate) context: ID3D11DeviceContext,
     pub(crate) wrapped: IDirect3DDevice,
+    pub(crate) adapter_luid: Option<u64>,
 }
 
 // SAFETY: The shared device is created with `SetMultithreadProtected(true)` (D3D10/D3D11
@@ -169,24 +200,30 @@ fn shared_device_slot() -> &'static Mutex<Option<SharedD3d11Device>> {
 }
 
 /// Returns the process-wide shared BGRA D3D11 device, creating it on first use and transparently
-/// recreating it if the previous device was lost (`GetDeviceRemovedReason` failed).
+/// recreating it if the previous device was lost (`GetDeviceRemovedReason` failed) or Rune's
+/// active D3D12 adapter LUID changed (including `None -> Some(luid)` after startup initialization).
 pub(crate) fn shared_bgra_d3d11_device() -> Result<SharedD3d11Device, String> {
+    let target_luid_pair = rune::native_surface::windows::adapter_luid();
+    let target_luid = target_luid_pair.map(|(high, low)| pack_adapter_luid(high, low));
     let mut guard = shared_device_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.as_ref() {
-        if unsafe { existing.device.GetDeviceRemovedReason() }.is_ok() {
+        let device_ok = unsafe { existing.device.GetDeviceRemovedReason() }.is_ok();
+        if should_reuse_shared_device(device_ok, existing.adapter_luid, target_luid) {
             return Ok(existing.clone());
         }
-        // Device lost: drop the stale device before recreating so driver resources are released.
+        // Device lost or adapter LUID changed: drop the stale device before recreating so driver
+        // resources are released and shared NT handles match Rune's active D3D12 adapter.
         *guard = None;
     }
-    let (device, context) = create_bgra_d3d11_device()?;
+    let (device, context) = create_bgra_d3d11_device_for_luid(target_luid_pair)?;
     let wrapped = wrap_d3d11_as_winrt_device(&device)?;
     let shared = SharedD3d11Device {
         device,
         context,
         wrapped,
+        adapter_luid: target_luid,
     };
     *guard = Some(shared.clone());
     Ok(shared)
@@ -262,5 +299,17 @@ mod tests {
     #[test]
     fn create_bgra_d3d11_device_succeeds_with_luid_fallback() {
         let (_dev, _ctx) = create_bgra_d3d11_device().expect("D3D11 device creation");
+    }
+
+    #[test]
+    fn shared_device_reuse_requires_healthy_device_and_matching_adapter_luid() {
+        let luid_a = Some(pack_adapter_luid(0, 0x10DE_0001));
+        let luid_b = Some(pack_adapter_luid(1, 0x8086_0002));
+        assert!(should_reuse_shared_device(true, None, None));
+        assert!(should_reuse_shared_device(true, luid_a, luid_a));
+        assert!(!should_reuse_shared_device(true, None, luid_a));
+        assert!(!should_reuse_shared_device(true, luid_a, None));
+        assert!(!should_reuse_shared_device(true, luid_a, luid_b));
+        assert!(!should_reuse_shared_device(false, luid_a, luid_a));
     }
 }

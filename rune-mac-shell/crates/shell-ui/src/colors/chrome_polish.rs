@@ -127,3 +127,50 @@ pub fn cc_telemetry_divider_color(dark: bool) -> Color {
         srgb_rgba(0, 0, 0, 0.12)
     }
 }
+
+/// Native high-craft Dock tooltip capsule fill gradient `(top, bottom)` across Light, Dark, and
+/// Reduce Transparency states without triggering an `InWindowBlur` render-pass split.
+#[inline]
+pub fn dock_tooltip_capsule_gradient(dark: bool, reduce_transparency: bool) -> (Color, Color) {
+    if reduce_transparency {
+        if dark {
+            (srgb_rgba(32, 34, 42, 0.97), srgb_rgba(25, 27, 34, 0.97))
+        } else {
+            (srgb_rgba(248, 249, 252, 0.98), srgb_rgba(241, 243, 248, 0.98))
+        }
+    } else if dark {
+        (srgb_rgba(36, 38, 46, 0.86), srgb_rgba(26, 28, 35, 0.83))
+    } else {
+        (srgb_rgba(250, 251, 254, 0.90), srgb_rgba(241, 244, 250, 0.87))
+    }
+}
+
+/// Crisp hairline border color for the native Dock tooltip capsule across Light, Dark, and
+/// Reduce Transparency states.
+#[inline]
+pub fn dock_tooltip_capsule_border(dark: bool, reduce_transparency: bool) -> Color {
+    if reduce_transparency {
+        if dark {
+            Color::WHITE.alpha(0.34)
+        } else {
+            srgb_rgba(0, 0, 0, 0.30)
+        }
+    } else if dark {
+        Color::WHITE.alpha(0.22)
+    } else {
+        srgb_rgba(0, 0, 0, 0.14)
+    }
+}
+
+/// Safe elevated-opacity matte-frosted fallback fill used when DWM `HostBackdrop` is unavailable
+/// (e.g. Windows 10 or DirectComposition backdrop attachment failure) so glass surfaces stay
+/// clean and legible (`>= 0.90` light / `>= 0.88` dark) instead of turning muddy or black.
+#[inline]
+pub fn host_backdrop_unavailable_surface_fill(dark: bool, tinted: bool) -> Color {
+    match (dark, tinted) {
+        (true, true) => srgb_rgba(34, 36, 46, 0.90),
+        (true, false) => srgb_rgba(38, 40, 48, 0.88),
+        (false, true) => srgb_rgba(244, 246, 252, 0.93),
+        (false, false) => srgb_rgba(248, 249, 253, 0.91),
+    }
+}

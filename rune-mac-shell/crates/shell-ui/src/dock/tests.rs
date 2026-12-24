@@ -482,3 +482,44 @@ fn native_dock_icon_omits_rectangular_shadow_plate() {
         "tiled squircle icons retain their contact shadow plate"
     );
 }
+
+#[test]
+fn dock_tooltip_native_capsule_preserves_three_visual_states_without_in_window_blur() {
+    use crate::colors::{dock_tooltip_capsule_border, dock_tooltip_capsule_gradient};
+
+    let (light_top, light_bot) = dock_tooltip_capsule_gradient(false, false);
+    let (dark_top, dark_bot) = dock_tooltip_capsule_gradient(true, false);
+    let (rt_light_top, rt_light_bot) = dock_tooltip_capsule_gradient(false, true);
+    let (rt_dark_top, rt_dark_bot) = dock_tooltip_capsule_gradient(true, true);
+
+    assert!((0.84..=0.92).contains(&light_top.a) && (0.84..=0.92).contains(&light_bot.a));
+    assert!((0.80..=0.88).contains(&dark_top.a) && (0.80..=0.88).contains(&dark_bot.a));
+    assert!(rt_light_top.a >= 0.96 && rt_light_bot.a >= 0.96);
+    assert!(rt_dark_top.a >= 0.96 && rt_dark_bot.a >= 0.96);
+    assert!(dock_tooltip_capsule_border(false, true).a > dock_tooltip_capsule_border(false, false).a);
+    assert!(dock_tooltip_capsule_border(true, true).a > dock_tooltip_capsule_border(true, false).a);
+
+    for (dark, rt_mode) in [(false, false), (true, false), (true, true)] {
+        let mut state = DockState::new(
+            vec![DockItemState::new("notes", "Notes")],
+            crate::state::DockCallbacks::default(),
+            (720.0, DOCK_WINDOW_HEIGHT_DIP),
+        );
+        state.dark = dark;
+        state.reduce_transparency = rt_mode;
+        state.snap_fisheye_envelope(1.0);
+        let bounds = state.current_resting_bounds();
+        state.set_hover_window_x(Some(bounds.x + dock_slot_center_x(0, 1)));
+        assert!(state.is_tooltip_visible());
+
+        let mut rt = rune::Runtime::new(
+            state,
+            dock_view,
+            (720.0, DOCK_WINDOW_HEIGHT_DIP),
+            rune::Env::new(dark, 1.5),
+        );
+        rt.frame(0.0);
+        assert!(rt.presented("dock-tooltip-capsule").is_some());
+        assert!(rt.presented("dock-tooltip-label").is_some());
+    }
+}

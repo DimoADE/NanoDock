@@ -254,6 +254,16 @@ impl IconArrayGpuCache {
         Ok(cache)
     }
 
+    pub(super) fn rebuild_for_device(&mut self, gpu: &StageGpuShared) -> Result<(), String> {
+        let fresh = Self::new(gpu)?;
+        self.tex = fresh.tex;
+        self.srv = fresh.srv;
+        self.mip_levels = fresh.mip_levels;
+        self.uploaded_keys.clear();
+        self.pending_keys.clear();
+        Ok(())
+    }
+
     /// Resolves `slice_idx` for `app_key`, returning slice `0` until async extraction finishes.
     pub(super) fn resolve_or_enqueue(
         &mut self,
@@ -324,6 +334,7 @@ impl IconArrayGpuCache {
     ) -> Result<(), String> {
         let row_pitch = STAGE_ICON_SIZE * 4;
         let subres = slice_idx * self.mip_levels; // D3D11CalcSubresource(0, slice_idx, mip_levels)
+        let _ctx_guard = super::overlay_scene::StageContextLockGuard::enter(&gpu.context);
         unsafe {
             gpu.context.UpdateSubresource(
                 &self.tex,

@@ -558,8 +558,11 @@ impl HomeIndicatorHost {
         } else {
             inst.pending_recheck_deadline_ms = None;
             if !prev_immersive && immersive_hidden && prev_want_visible {
-                if let Some(ref surface) = inst.surface {
-                    surface.prepare_release_hit_keep_visible();
+                if let Some(ref mut surface) = inst.surface {
+                    let action = surface.prepare_release_hit_keep_visible_action();
+                    if !matches!(action, HomeIndicatorSurfaceAction::None) {
+                        win32_actions.push((action, None));
+                    }
                 }
                 inst.hide_window_after_ms =
                     Some(mono_ms.saturating_add(HOME_INDICATOR_IMMERSIVE_HIDE_DELAY_MS));
@@ -568,8 +571,11 @@ impl HomeIndicatorHost {
                     true,
                 ));
             } else if !inst.was_dock_expanded_here && dock_expanded_here && prev_want_visible {
-                if let Some(ref surface) = inst.surface {
-                    surface.prepare_release_hit_keep_visible();
+                if let Some(ref mut surface) = inst.surface {
+                    let action = surface.prepare_release_hit_keep_visible_action();
+                    if !matches!(action, HomeIndicatorSurfaceAction::None) {
+                        win32_actions.push((action, None));
+                    }
                 }
                 inst.hide_window_after_ms =
                     Some(mono_ms.saturating_add(HOME_INDICATOR_WAKE_MORPH_HIDE_DELAY_MS));

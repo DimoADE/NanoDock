@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use super::fsm::StageManagerEngine;
 use super::fsm_types::{
     MonitorStageLayoutHint, MonitorWorkspace, STAGE_DESKTOP_REVEAL_MAX_MOVE_PX,
-    STAGE_DOCK_SNAP_BAND_DIP, StageEffect, StageGroup, StageId, StageMoveContext,
+    STAGE_DOCK_SNAP_BAND_DIP, STAGE_MINIMIZE_EXTERNAL_FG_GUARD_MS, StageEffect, StageGroup,
+    StageId, StageMoveContext,
 };
 use super::matrix3d::{Rect2D, SidebarEdge};
 
@@ -52,7 +53,8 @@ impl StageManagerEngine {
             if let Some(ws_mut) = self.workspaces.get_mut(&rec.monitor_device) {
                 ws_mut.active_stage = None;
                 ws_mut.groups.remove(&active_sid);
-                ws_mut.suppress_external_fg_until_ms = now_ms.saturating_add(250);
+                ws_mut.suppress_external_fg_until_ms =
+                    now_ms.saturating_add(STAGE_MINIMIZE_EXTERNAL_FG_GUARD_MS);
             }
             let stowed =
                 self.stash_windows_honoring_origins(&rec.monitor_device, &[hwnd], None, false);
@@ -66,7 +68,8 @@ impl StageManagerEngine {
             };
             ws_mut.active_stage = None;
             ws_mut.last_stowed_stage = Some(active_sid);
-            ws_mut.suppress_external_fg_until_ms = now_ms.saturating_add(250);
+            ws_mut.suppress_external_fg_until_ms =
+                now_ms.saturating_add(STAGE_MINIMIZE_EXTERNAL_FG_GUARD_MS);
             ws_mut.push_sidebar_front(active_sid);
             ws_mut.clamp_scroll_offset();
             Some(active_sid)
@@ -407,7 +410,8 @@ impl StageManagerEngine {
                 ws.active_stage = None;
                 ws.desktop_revealed_stage = None;
                 ws.groups.remove(&active_sid);
-                ws.suppress_external_fg_until_ms = now_ms.saturating_add(250);
+                ws.suppress_external_fg_until_ms =
+                    now_ms.saturating_add(STAGE_MINIMIZE_EXTERNAL_FG_GUARD_MS);
             }
             let dest = self.stash_windows_honoring_origins(monitor, &matching, None, false);
             if let Some(ws) = self.workspaces.get_mut(monitor) {
@@ -419,7 +423,8 @@ impl StageManagerEngine {
                 ws.active_stage = None;
                 ws.desktop_revealed_stage = None;
                 ws.last_stowed_stage = Some(active_sid);
-                ws.suppress_external_fg_until_ms = now_ms.saturating_add(250);
+                ws.suppress_external_fg_until_ms =
+                    now_ms.saturating_add(STAGE_MINIMIZE_EXTERNAL_FG_GUARD_MS);
                 ws.push_sidebar_front(active_sid);
                 ws.clamp_scroll_offset();
             }

@@ -438,7 +438,11 @@ impl WgcCapturePool {
             };
             if entry.verify_post_cloak || entry.verify_post_restore {
                 let (cw, ch) = frame.content_size();
-                if !check_frame_has_visible_content(&gpu.device, &gpu.context, &src_tex, cw, ch) {
+                let visible = {
+                    let _g = StageContextLockGuard::enter(&gpu.context);
+                    check_frame_has_visible_content(&gpu.device, &gpu.context, &src_tex, cw, ch)
+                };
+                if !visible {
                     if entry.verify_post_cloak {
                         entry.verify_post_cloak = false;
                         entry.frozen = true;
@@ -519,9 +523,11 @@ impl WgcCapturePool {
             && let Ok(src_tex) = frame.texture()
         {
             let (cw, ch) = frame.content_size();
-            if check_frame_has_visible_content(&gpu.device, &gpu.context, &src_tex, cw, ch)
-                && blit_wgc_frame_dual_tier(gpu, entry, &frame, &src_tex)
-            {
+            let visible = {
+                let _g = StageContextLockGuard::enter(&gpu.context);
+                check_frame_has_visible_content(&gpu.device, &gpu.context, &src_tex, cw, ch)
+            };
+            if visible && blit_wgc_frame_dual_tier(gpu, entry, &frame, &src_tex) {
                 let now = Instant::now();
                 entry.has_frame = true;
                 entry.last_blit_at = Some(now);
@@ -856,26 +862,9 @@ fn blit_wgc_frame_dual_tier(
                 && cy.saturating_add(vh) <= src_desc.Height
                 && let Some(ref dst_tex) = entry.full_res_tex
             {
-                let src_box = D3D11_BOX {
-                    left: cx,
-                    top: cy,
-                    front: 0,
-                    right: cx + vw,
-                    bottom: cy + vh,
-                    back: 1,
-                };
-                unsafe {
-                    gpu.context.CopySubresourceRegion(
-                        dst_tex,
-                        0,
-                        0,
-                        0,
-                        0,
-                        src_tex,
-                        0,
-                        Some(&src_box),
-                    );
-                }
+                let src_box = D3D11_BOX { left: cx, top: cy, front: 0, right: cx + vw, bottom: cy + vh, back: 1 };
+                let _g = StageContextLockGuard::enter(&gpu.context);
+                unsafe { gpu.context.CopySubresourceRegion(dst_tex, 0, 0, 0, 0, src_tex, 0, Some(&src_box)); }
                 entry.has_full_res = true;
             } else if let Some(ref full_rtv) = entry.full_res_rtv
                 && blit_srv_to_target(gpu, &src_srv, [u0, v0, du, dv], fw, fh, full_rtv, None)
@@ -936,13 +925,9 @@ fn upload_bgra_dual_tier(
     if entry.keep_full_res {
         let (fw, fh) = compute_full_res_target_size(width, height);
         if ensure_full_res_target(gpu, entry, fw, fh) {
-            if fw == width
-                && fh == height
-                && let Some(ref dst_tex) = entry.full_res_tex
-            {
-                unsafe {
-                    gpu.context.CopyResource(dst_tex, &src_tex);
-                }
+            if fw == width && fh == height && let Some(ref dst_tex) = entry.full_res_tex {
+                let _g = StageContextLockGuard::enter(&gpu.context);
+                unsafe { gpu.context.CopyResource(dst_tex, &src_tex); }
                 entry.has_full_res = true;
             } else if let Some(ref full_rtv) = entry.full_res_rtv
                 && blit_srv_to_target(gpu, &src_srv, [0.0, 0.0, 1.0, 1.0], fw, fh, full_rtv, None)

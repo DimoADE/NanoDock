@@ -145,7 +145,21 @@ pub(crate) fn gallery_spec(
                 }
             });
     }
-    let _ = runtime.widget_gallery.set(app.handle());
+    let handle = app.handle();
+    let initial_font = runtime
+        .settings_store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settings()
+        .preferences
+        .font;
+    let font = match initial_font {
+        1 => "Segoe UI",
+        2 => "Microsoft YaHei",
+        _ => "system-ui",
+    };
+    handle.update(move |_, tx| tx.set_font_families(font, "Consolas"));
+    let _ = runtime.widget_gallery.set(handle);
     rune::WindowSpec::from_app("widget_library", app)
         // Leave room for both columns of preview cards beside the library.
         .options(standalone::options(runtime, SIZE, (990., 500.), visible, 0))

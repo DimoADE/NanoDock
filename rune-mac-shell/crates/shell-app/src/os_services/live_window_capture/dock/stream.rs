@@ -16,8 +16,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo};
 use windows_core::IInspectable;
 
-use super::super::d3d11::shared_bgra_d3d11_device;
+use super::super::d3d11::{current_target_adapter_luid, shared_bgra_d3d11_device};
 use super::super::frame::AcquiredWgcFrame;
+use super::super::readback::check_frame_region_has_alpha;
 use super::Target;
 use super::composite::run_persistent_window_compositor;
 use super::crop::same_capture_session;
@@ -172,8 +173,9 @@ fn apply_rate_mode(session: &Session, current: &mut RateMode, next: RateMode) {
 }
 
 struct CaptureRig {
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
+    device_luid: Option<u64>,
     bridge: D3d11FrameBridge,
     _wrapped: IDirect3DDevice,
     session: Session,
@@ -188,6 +190,7 @@ fn setup_capture_rig(item: GraphicsCaptureItem, size: SizeInt32) -> Result<Captu
     let device = shared.device;
     let context = shared.context;
     let wrapped = shared.wrapped;
+    let device_luid = shared.adapter_luid;
     let bridge = D3d11FrameBridge::new(&device)?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &wrapped,
@@ -245,8 +248,9 @@ fn setup_capture_rig(item: GraphicsCaptureItem, size: SizeInt32) -> Result<Captu
         .SetMinUpdateInterval(RateMode::Idle20.min_interval());
     session.capture.StartCapture().map_err(win_error)?;
     Ok(CaptureRig {
-        _device: device,
+        device,
         context,
+        device_luid,
         bridge,
         _wrapped: wrapped,
         session,
@@ -303,6 +307,9 @@ fn run_monitor_stream(
     let mut earliest = last_change;
     let mut motion_until = Instant::now();
     loop {
+        if rig.device_luid != current_target_adapter_luid() {
+            return Ok(StreamExit::Update(Some(target)));
+        }
         select_biased! {
             recv(io.updates) -> update => {
                 if let Some(exit) = drain_target_updates(&mut target, update.unwrap_or(None), io.updates) {
@@ -382,9 +389,13 @@ fn run_monitor_stream(
         {
             return Err(err);
         }
+        let src_tex = frame.texture()?;
+        if serial == 0 && !check_frame_region_has_alpha(&rig.device, &rig.context, &src_tex, crop) {
+            continue;
+        }
         let texture = rig
             .bridge
-            .import_slice_rect(&rig.context, &frame.texture()?, 0, crop)?;
+            .import_slice_rect(&rig.context, &src_tex, 0, crop)?;
         serial += 1;
         io.surface.push_shared(texture, serial)?;
     }

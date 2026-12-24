@@ -294,16 +294,32 @@ pub(crate) fn connect_via_http_proxy(
         .flush()
         .map_err(|e| ImapError::ProxyError(e.to_string()))?;
 
-    let mut header_bytes = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut header_bytes = Vec::with_capacity(256);
+    let mut peek_buf = [0u8; 1024];
     while header_bytes.len() < 8_192 {
-        let n = stream
-            .read(&mut byte)
+        let peeked = stream
+            .peek(&mut peek_buf)
             .map_err(|e| ImapError::ProxyError(e.to_string()))?;
-        if n == 0 {
+        if peeked == 0 {
             return Err(ImapError::ProxyError("代理提前关闭连接".to_owned()));
         }
-        header_bytes.push(byte[0]);
+        let max_take = (8_192 - header_bytes.len()).min(peeked);
+        // Find `\r\n\r\n` boundary across the existing tail + peeked chunk without consuming
+        // any bytes belonging to the subsequent TLS handshake.
+        let tail_start = header_bytes.len().saturating_sub(3);
+        let mut combined = Vec::with_capacity((header_bytes.len() - tail_start) + max_take);
+        combined.extend_from_slice(&header_bytes[tail_start..]);
+        combined.extend_from_slice(&peek_buf[..max_take]);
+        let end_in_peek = combined
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|pos| pos + 4 - (header_bytes.len() - tail_start));
+        let consume_len = end_in_peek.unwrap_or(max_take);
+        let mut discard = [0u8; 1024];
+        stream
+            .read_exact(&mut discard[..consume_len])
+            .map_err(|e| ImapError::ProxyError(e.to_string()))?;
+        header_bytes.extend_from_slice(&discard[..consume_len]);
         if header_bytes.ends_with(b"\r\n\r\n") {
             let resp = String::from_utf8_lossy(&header_bytes);
             let status_line = resp.lines().next().unwrap_or_default();

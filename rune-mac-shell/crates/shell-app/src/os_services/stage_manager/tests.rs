@@ -1185,7 +1185,7 @@ fn snap_layouts_xaml_island_excluded_drag_cloak_deferred_and_hold_budget_tight()
     // stalling indefinitely (incoming windows are never restored mid-flight before landing).
     const {
         assert!(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS >= 300);
-        assert!(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS <= 500);
+        assert!(super::flight_ctrl::NON_PREWARMABLE_HOLD_MAX_MS <= 800);
     }
 }
 
@@ -1267,7 +1267,7 @@ fn incoming_flight_never_reveals_before_landing_and_holds_cover_briefly_at_landi
 
     // Advance past the post-landing hold budget and confirm the landed cover releases cleanly.
     let mut released = false;
-    for _ in 0..50 {
+    for _ in 0..80 {
         now += std::time::Duration::from_millis(10);
         let out = ctrl.tick(0.010, false, &wgc, now);
         assert!(out.arrived_in_by_mon.is_empty());

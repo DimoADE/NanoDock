@@ -1,15 +1,76 @@
 //! BGRA visibility probing and tight GPU-to-CPU staging readback helpers.
 
+use std::cell::RefCell;
+
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM};
+use windows_core::Interface;
 
 use super::d3d11::create_staging_texture;
 
 const PROBE_TILE_SIZE: u32 = 16;
 const PROBE_TILE_COUNT: u32 = 5;
+const MAX_CACHED_PROBE_DIM: u32 = 128;
+
+struct CachedProbeStaging {
+    device: ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    texture: ID3D11Texture2D,
+}
+
+thread_local! {
+    static PROBE_STAGING_CACHE: RefCell<Option<CachedProbeStaging>> = const { RefCell::new(None) };
+}
+
+fn acquire_cached_probe_staging(
+    device: &ID3D11Device,
+    min_w: u32,
+    min_h: u32,
+    format: DXGI_FORMAT,
+) -> Option<ID3D11Texture2D> {
+    if min_w == 0 || min_h == 0 {
+        return None;
+    }
+    let dev_raw = device.as_raw();
+    if min_w <= MAX_CACHED_PROBE_DIM && min_h <= MAX_CACHED_PROBE_DIM {
+        if let Some(hit) = PROBE_STAGING_CACHE.with(|slot| {
+            slot.borrow().as_ref().and_then(|c| {
+                (c.device.as_raw() == dev_raw
+                    && c.format == format
+                    && c.width >= min_w
+                    && c.height >= min_h)
+                    .then(|| c.texture.clone())
+            })
+        }) {
+            return Some(hit);
+        }
+        let alloc_w = min_w.clamp(PROBE_TILE_SIZE * PROBE_TILE_COUNT, MAX_CACHED_PROBE_DIM);
+        let alloc_h = min_h.clamp(PROBE_TILE_SIZE, MAX_CACHED_PROBE_DIM);
+        let texture = create_staging_texture(device, alloc_w, alloc_h, format)?;
+        PROBE_STAGING_CACHE.with(|slot| {
+            *slot.borrow_mut() = Some(CachedProbeStaging {
+                device: device.clone(),
+                width: alloc_w,
+                height: alloc_h,
+                format,
+                texture: texture.clone(),
+            });
+        });
+        return Some(texture);
+    }
+    create_staging_texture(device, min_w, min_h, format)
+}
+
+fn invalidate_cached_probe_staging() {
+    PROBE_STAGING_CACHE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
 
 /// Pure helper inspecting a mapped BGRA8 buffer (respecting `row_pitch`) for non-transparent,
 /// non-zero visible RGB content (`a > 0 && (b | g | r) > 0`).
@@ -53,11 +114,46 @@ pub(super) fn bgra_buffer_has_any_alpha(bgra: &[u8]) -> bool {
     bgra.as_chunks::<4>().0.iter().any(|px| px[3] > 0)
 }
 
+/// Pure helper inspecting a mapped BGRA8 buffer (respecting `row_pitch`) for any pixel with
+/// non-zero alpha (`a > 0`), distinguishing valid opaque dark windows from all-zero empty frames.
+pub(super) fn bgra_buffer_region_has_any_alpha(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: u32,
+) -> bool {
+    let Some(row_bytes) = (width as usize).checked_mul(4) else {
+        return false;
+    };
+    let pitch = row_pitch as usize;
+    if width == 0 || height == 0 || pitch < row_bytes {
+        return false;
+    }
+    let Some(min_len) = (height as usize)
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(pitch))
+        .and_then(|off| off.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    if bgra.len() < min_len {
+        return false;
+    }
+    for y in 0..(height as usize) {
+        let row = &bgra[y * pitch..y * pitch + row_bytes];
+        if bgra_buffer_has_any_alpha(row) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fast GPU-to-staging probe verifying whether `tex` contains visible non-transparent RGB pixels.
 ///
-/// For windows larger than `128x128`, samples 5 interior `16x16` tiles (top-center titlebar,
-/// center, upper-left, upper-right, lower-center) into a single `80x16` (`5 KB`) staging texture
-/// so Path B `HandoffHold` can verify a non-empty WGC frame in sub-millisecond time even at 4K.
+/// Reuses a thread-local small staging texture (at most `128x128`, typically `80x16` = 5 KB) to
+/// avoid per-call `CreateTexture2D` driver allocations and pipeline stalls on integrated GPUs.
+/// For windows larger than `128x128`, samples 5 interior `16x16` tiles into a single `80x16`
+/// staging slice so Path B `HandoffHold` verifies a non-empty WGC frame in sub-millisecond time.
 pub fn check_frame_has_visible_content(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
@@ -81,8 +177,10 @@ pub fn check_frame_has_visible_content(
         desc.Format
     };
 
-    let (stage_w, stage_h, staging) = if eff_w <= 128 && eff_h <= 128 {
-        let Some(st) = create_staging_texture(device, eff_w, eff_h, format) else {
+    let (stage_w, stage_h, staging) = if eff_w <= MAX_CACHED_PROBE_DIM
+        && eff_h <= MAX_CACHED_PROBE_DIM
+    {
+        let Some(st) = acquire_cached_probe_staging(device, eff_w, eff_h, format) else {
             return false;
         };
         let src_box = D3D11_BOX {
@@ -101,7 +199,7 @@ pub fn check_frame_has_visible_content(
         let tile = PROBE_TILE_SIZE.min(eff_w).min(eff_h);
         let sw = tile * PROBE_TILE_COUNT;
         let sh = tile;
-        let Some(st) = create_staging_texture(device, sw, sh, format) else {
+        let Some(st) = acquire_cached_probe_staging(device, sw, sh, format) else {
             return false;
         };
         let max_x = eff_w - tile;
@@ -145,6 +243,7 @@ pub fn check_frame_has_visible_content(
 
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     if unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_err() {
+        invalidate_cached_probe_staging();
         return false;
     }
 
@@ -167,6 +266,118 @@ pub fn check_frame_has_visible_content(
         context.Unmap(&staging, 0);
     }
     visible
+}
+
+/// Lightweight GPU-to-staging non-zero alpha probe over `region` (`[x, y, width, height]`)
+/// reusing the thread-local small staging texture. Used by Dock WGC first-frame empty-frame
+/// protection so all-zero frames never enter the glass texture cache while valid opaque dark
+/// windows (`[0, 0, 0, 255]`) pass immediately.
+pub(super) fn check_frame_region_has_alpha(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+    region: [u32; 4],
+) -> bool {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe {
+        tex.GetDesc(&mut desc);
+    }
+    if desc.Width == 0 || desc.Height == 0 {
+        return false;
+    }
+    let rx = region[0].min(desc.Width);
+    let ry = region[1].min(desc.Height);
+    let rw = region[2].min(desc.Width.saturating_sub(rx));
+    let rh = region[3].min(desc.Height.saturating_sub(ry));
+    if rw == 0 || rh == 0 {
+        return false;
+    }
+    let format = if desc.Format.0 == 0 {
+        DXGI_FORMAT_B8G8R8A8_UNORM
+    } else {
+        desc.Format
+    };
+
+    let (stage_w, stage_h, staging) = if rw <= MAX_CACHED_PROBE_DIM && rh <= MAX_CACHED_PROBE_DIM {
+        let Some(st) = acquire_cached_probe_staging(device, rw, rh, format) else {
+            return false;
+        };
+        let src_box = D3D11_BOX {
+            left: rx,
+            top: ry,
+            front: 0,
+            right: rx + rw,
+            bottom: ry + rh,
+            back: 1,
+        };
+        unsafe {
+            context.CopySubresourceRegion(&st, 0, 0, 0, 0, tex, 0, Some(&src_box));
+        }
+        (rw, rh, st)
+    } else {
+        let tile = PROBE_TILE_SIZE.min(rw).min(rh);
+        let sw = tile * PROBE_TILE_COUNT;
+        let sh = tile;
+        let Some(st) = acquire_cached_probe_staging(device, sw, sh, format) else {
+            return false;
+        };
+        let max_dx = rw - tile;
+        let max_dy = rh - tile;
+        let mid_dy = (rh / 2).saturating_sub(tile / 2).min(max_dy);
+        let origins = [
+            (rx, ry + mid_dy),
+            (rx + (rw / 4).min(max_dx), ry + mid_dy),
+            (rx + (rw / 2).saturating_sub(tile / 2).min(max_dx), ry + mid_dy),
+            (rx + ((rw * 3) / 4).saturating_sub(tile).min(max_dx), ry + mid_dy),
+            (rx + max_dx, ry + mid_dy),
+        ];
+        for (idx, (ox, oy)) in origins.into_iter().enumerate() {
+            let src_box = D3D11_BOX {
+                left: ox,
+                top: oy,
+                front: 0,
+                right: ox + tile,
+                bottom: oy + tile,
+                back: 1,
+            };
+            unsafe {
+                context.CopySubresourceRegion(
+                    &st,
+                    0,
+                    (idx as u32) * tile,
+                    0,
+                    0,
+                    tex,
+                    0,
+                    Some(&src_box),
+                );
+            }
+        }
+        (sw, sh, st)
+    };
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    if unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_err() {
+        invalidate_cached_probe_staging();
+        return false;
+    }
+    let has_alpha = if mapped.pData.is_null() {
+        false
+    } else {
+        let pitch = mapped.RowPitch as usize;
+        match (stage_h as usize).checked_mul(pitch) {
+            Some(byte_len) if byte_len > 0 => {
+                let slice =
+                    unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), byte_len) };
+                bgra_buffer_region_has_any_alpha(slice, stage_w, stage_h, mapped.RowPitch)
+            }
+            _ => false,
+        }
+    };
+    unsafe {
+        context.Unmap(&staging, 0);
+    }
+    has_alpha
 }
 
 pub(super) fn readback_cropped_bgra(

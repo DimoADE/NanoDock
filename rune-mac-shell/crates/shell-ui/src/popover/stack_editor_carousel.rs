@@ -265,9 +265,20 @@ fn render_carousel_slot(
     let mut slot = el()
         .key(format!("stack-ed-slot-{inst_id}"))
         .absolute(card_x + dx, card_y + dy)
-        .size(disp_w, disp_h + 26.0)
-        .scale(slot_scale)
-        .opacity(slot_alpha)
+        .size(disp_w, disp_h + 26.0);
+    if let Some(live) = s.stack_editor_live.get(&inst_id) {
+        live.rect
+            .snap([card_x + dx, card_y + dy, disp_w, disp_h + 26.0]);
+        live.scale.snap(slot_scale);
+        live.opacity.snap(slot_alpha);
+        slot = slot
+            .live_rect(&live.rect)
+            .live_scale(&live.scale)
+            .live_opacity(&live.opacity);
+    } else {
+        slot = slot.scale(slot_scale).opacity(slot_alpha);
+    }
+    slot = slot
         .child(card_holder)
         .child(
             row()

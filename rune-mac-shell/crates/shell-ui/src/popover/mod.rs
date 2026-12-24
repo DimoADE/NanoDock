@@ -26,7 +26,6 @@ mod gallery_island_cards;
 pub mod gallery_island_catalog;
 mod gallery_island_demo;
 mod gallery_island_forms;
-mod gallery_island_full_cards;
 mod gallery_island_mail_help;
 mod gallery_island_preview;
 pub mod gallery_window;

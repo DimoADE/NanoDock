@@ -3,14 +3,16 @@
 //! flat running dots, macOS vertical divider + live Recycle Bin, Smart Auto-Hide slide, and
 //! hovering `TooltipPill`.
 
-use macos_kit::materials::liquid_glass_spec_for_tier;
+#[cfg(test)]
+use macos_kit::MacTheme;
 #[cfg(test)]
 use macos_kit::optical::OpticalComponentKind;
-use macos_kit::{GlassBackdropMode, GlassTier, MacTheme};
-use macos_optical::{CartoucheSpec, FigmaBlendMode, LiquidGlassSpec, MacosOpticalElExt};
-use rune::{Color, Cx, El, PointerEvent, TextStyle, Transition, Tx, el, text};
+use macos_optical::{FigmaBlendMode, LiquidGlassSpec, MacosOpticalElExt};
+use rune::{Color, Cx, El, PointerEvent, Shadow, TextStyle, Transition, Tx, el, text};
 
-use crate::colors::dock_divider_color;
+use crate::colors::{
+    dock_divider_color, dock_tooltip_capsule_border, dock_tooltip_capsule_gradient,
+};
 use crate::motion::REDUCE_MOTION_MAX_FADE_MS;
 #[cfg(test)]
 use crate::state::DockItemState;
@@ -242,7 +244,9 @@ fn build_dock_glass_pill(s: &DockState, metrics: &DockScaleMetrics, dpi_scale: f
         s.frosted,
         s.glass_tinted,
         s.blur_percent,
-    );
+    )
+    .with_low_cost_igpu(s.low_cost_igpu)
+    .with_host_backdrop_unavailable(s.host_backdrop_unavailable);
     crate::surface_material::SurfaceMaterial::dock(style, s.dark, s.reduce_transparency)
         .with_dpi_scale(dpi_scale)
         .apply(base_pill)
@@ -250,57 +254,12 @@ fn build_dock_glass_pill(s: &DockState, metrics: &DockScaleMetrics, dpi_scale: f
         .hit()
 }
 
-fn build_dock_tooltip_elements(s: &DockState, dark: bool, dpi_scale: f32) -> (El, El) {
-    // Same-canvas `0ms` hard-snapped arrowed `TooltipPill` + pre-cached `LiveText` label.
-    // Zero horizontal spring lag, zero Taffy relayout, zero view rebuild on icon switch!
-    let tooltip_theme = MacTheme {
-        dark,
-        reduce_transparency: s.reduce_transparency,
-        reduce_motion: s.reduce_motion,
-        dpi_scale,
-        backdrop_mode: GlassBackdropMode::InWindowBlur,
-        ..MacTheme::default()
-    };
-    let mut tooltip_spec = liquid_glass_spec_for_tier(
-        GlassTier::Popover,
-        &tooltip_theme,
-        Some(CartoucheSpec {
-            edge: match s.orientation {
-                DockOrientation::Bottom => 1,
-                DockOrientation::Left => 2,
-                DockOrientation::Right => 3,
-            },
-            offset: 0.0,
-            corner_anchored: false,
-            compact_tooltip: true,
-        }),
-        1.0,
-    );
-    tooltip_spec.corner_smoothing = 0.6;
-    tooltip_spec.physical = None;
-    tooltip_spec.directional_specular_rim = true;
-    if !s.reduce_transparency {
-        tooltip_spec.frost_radius = 18.0;
-        tooltip_spec.refraction = 0.0;
-        tooltip_spec.light_intensity = 0.45;
-        tooltip_spec.base_fills[0] = if dark {
-            (
-                [28.0 / 255.0, 30.0 / 255.0, 38.0 / 255.0, 0.78],
-                FigmaBlendMode::Normal,
-            )
-        } else {
-            (
-                [246.0 / 255.0, 248.0 / 255.0, 252.0 / 255.0, 0.84],
-                FigmaBlendMode::Normal,
-            )
-        };
-        tooltip_spec.inside_stroke = Some((
-            1.0,
-            if dark { 0.24 } else { 0.36 },
-            FigmaBlendMode::Normal,
-        ));
-        tooltip_spec.unified_drop_shadow = Some((4.0, 10.0));
-    }
+fn build_dock_tooltip_elements(s: &DockState, dark: bool) -> (El, El) {
+    // Same-canvas `0ms` hard-snapped native translucent `TooltipPill` + pre-cached `LiveText`
+    // label. Avoids `InWindowBlur` / `.liquid_glass(...)` to eliminate per-frame RenderPass
+    // splits and secondary blur pyramids during Dock hover magnification.
+    let (fill_top, fill_bottom) = dock_tooltip_capsule_gradient(dark, s.reduce_transparency);
+    let border_color = dock_tooltip_capsule_border(dark, s.reduce_transparency);
     let fade_spring = tooltip_fade_spring(s);
     let tooltip_capsule = el()
         .key("dock-tooltip-capsule")
@@ -310,7 +269,20 @@ fn build_dock_tooltip_elements(s: &DockState, dark: bool, dpi_scale: f32) -> (El
         .live_opacity(s.tooltip_opacity.smooth(fade_spring))
         .radius(DOCK_TOOLTIP_RADIUS_DIP)
         .continuous_corners()
-        .liquid_glass(tooltip_spec)
+        .gradient(fill_top, fill_bottom)
+        .border(1.0, border_color)
+        .box_shadow(Shadow::core_animation(
+            0.0,
+            4.0,
+            10.0,
+            Color::BLACK.alpha(if dark { 0.34 } else { 0.18 }),
+        ))
+        .box_shadow(Shadow::core_animation(
+            0.0,
+            1.0,
+            2.5,
+            Color::BLACK.alpha(if dark { 0.22 } else { 0.10 }),
+        ))
         .transition(Transition::none())
         .inert();
 
@@ -323,9 +295,9 @@ fn build_dock_tooltip_elements(s: &DockState, dark: bool, dpi_scale: f32) -> (El
         .live_text(&s.tooltip_live_text)
         .font(dock_tooltip_text_style())
         .color(if dark {
-            Color::WHITE.alpha(0.95)
+            Color::WHITE.alpha(if s.reduce_transparency { 0.98 } else { 0.95 })
         } else {
-            Color::BLACK.alpha(0.88)
+            Color::BLACK.alpha(if s.reduce_transparency { 0.94 } else { 0.88 })
         })
         .transition(Transition::none())
         .inert();
@@ -522,8 +494,8 @@ pub fn dock_view(s: &DockState, cx: &mut Cx<DockState>) -> El {
     );
     origin_layer = origin_layer.child(trash_dot).child(trash_icon);
 
-    // 3. Same-canvas `0ms` hard-snapped arrowed `TooltipPill` + pre-cached `LiveText` label.
-    let (tooltip_capsule, tooltip_label) = build_dock_tooltip_elements(s, dark, dpi_scale);
+    // 3. Same-canvas `0ms` hard-snapped native translucent `TooltipPill` + pre-cached `LiveText` label.
+    let (tooltip_capsule, tooltip_label) = build_dock_tooltip_elements(s, dark);
     origin_layer = origin_layer.child(tooltip_capsule).child(tooltip_label);
 
     // Wrap `origin_layer` in a `1.0 DIP`-inset soft edge fade (`6 DIP` sides, `4 DIP` top/bottom —

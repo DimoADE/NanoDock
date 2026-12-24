@@ -2,17 +2,18 @@
 
 use macos_kit::MacIcon;
 use macos_optical::{LiquidBridgeSpec, MacosOpticalElExt, smooth_k_for_gap_dip_with_max};
-use rune::{Cx, El, KeyEvent, Spring, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Cx, El, KeyEvent, Spring, TextStyle, Transition, col, el, icon, row, text};
 
 use crate::colors::{IslandPalette, island_palette_for_style_tinted};
 
 use super::capsule::{
-    apply_skin_bridge_palette, dispatch_main_island_drag, is_liquid_bridge_covering_main,
+    apply_skin_bridge_palette, is_liquid_bridge_covering_main,
     island_notch_background, island_surface_chrome_with_blur, render_compact_inner,
     render_hidden_edge_strip, render_vertical_inner,
 };
 use super::copy::{island_copy, island_v2_page_title};
 use super::expanded::{page_meta, render_expanded_inner, render_page_body};
+use super::host_handlers::{island_hover, island_key, island_main_drag, island_press, island_wheel};
 use super::im_wing::render_im_side_wing;
 use super::overlays::render_alert_banner_sized;
 use super::state::{
@@ -169,12 +170,10 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         root = root.child(render_dragged_pill_content(s, &palette, drag));
     }
 
-    let primary = if s.phase == IslandPhase::HiddenEdge
-        && !s.edge_reveal.is_animating()
-        && s.edge_reveal.value() <= 0.01
-    {
+    let primary = if is_hidden_edge_strip_active(s) {
         render_hidden_edge_strip(s, &palette, rect)
     } else {
+        s.sync_live_motion_handles_for(canvas_w, canvas_h);
         render_unified_primary_shell(s, &palette, rect)
     };
     root = root.child(primary);
@@ -387,22 +386,54 @@ fn anchored_layer_pos(
     }
 }
 
+#[inline]
+pub(super) fn is_hidden_edge_strip_active(s: &NanoIslandState) -> bool {
+    s.phase == IslandPhase::HiddenEdge
+        && !s.edge_reveal.is_animating()
+        && s.edge_reveal.value() <= 0.01
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct MorphTopology {
+    pub show_compact: bool,
+    pub show_expanded: bool,
+    pub expanded_interactive: bool,
+    pub show_strip_veil: bool,
+    pub compact_uses_shell_size: bool,
+    pub expanded_uses_shell_size: bool,
+}
+
+impl MorphTopology {
+    pub(super) fn of(s: &NanoIslandState, w: f32, h: f32) -> Self {
+        let m = MorphFrame::compute(s, w, h);
+        Self {
+            show_compact: m.show_compact,
+            show_expanded: m.show_expanded,
+            expanded_interactive: m.expanded_interactive,
+            show_strip_veil: m.strip_blend_opacity > 0.01,
+            compact_uses_shell_size: s.reduce_motion
+                || (m.reveal_t >= 0.995 && m.expand_t <= 0.005),
+            expanded_uses_shell_size: s.reduce_motion || m.expand_t >= 0.995,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-struct MorphFrame {
-    w: f32,
-    h: f32,
-    reveal_t: f32,
-    expand_t: f32,
-    compact_opacity: f32,
-    expanded_opacity: f32,
-    strip_blend_opacity: f32,
-    show_compact: bool,
-    show_expanded: bool,
-    expanded_interactive: bool,
+pub(super) struct MorphFrame {
+    pub w: f32,
+    pub h: f32,
+    pub reveal_t: f32,
+    pub expand_t: f32,
+    pub compact_opacity: f32,
+    pub expanded_opacity: f32,
+    pub strip_blend_opacity: f32,
+    pub show_compact: bool,
+    pub show_expanded: bool,
+    pub expanded_interactive: bool,
 }
 
 impl MorphFrame {
-    fn compute(s: &NanoIslandState, w: f32, h: f32) -> Self {
+    pub(super) fn compute(s: &NanoIslandState, w: f32, h: f32) -> Self {
         let expand_t = s.expand_progress.value().clamp(0.0, 1.0);
         let reveal_t = s.edge_reveal.value().clamp(0.0, 1.0);
         let reveal_opacity = if s.reduce_motion {
@@ -452,7 +483,10 @@ impl MorphFrame {
     }
 }
 
-fn render_morph_compact_layer(s: &NanoIslandState, palette: &IslandPalette, m: MorphFrame) -> El {
+pub(super) fn compute_compact_layer_geom(
+    s: &NanoIslandState,
+    m: MorphFrame,
+) -> ([f32; 4], f32) {
     let (target_cw, target_ch) = s.compact_size_dip();
     let (cw, ch) = if s.reduce_motion || (m.reveal_t >= 0.995 && m.expand_t <= 0.005) {
         (m.w, m.h)
@@ -466,11 +500,6 @@ fn render_morph_compact_layer(s: &NanoIslandState, palette: &IslandPalette, m: M
     } else {
         ((m.w - cw) * 0.5, (m.h - ch) * 0.5)
     };
-    let compact_inner = if s.config.dock_mode.is_vertical() {
-        render_vertical_inner(s, palette, cw, ch)
-    } else {
-        render_compact_inner(s, palette, cw, ch)
-    };
     let compact_scale = if s.reduce_motion {
         1.0
     } else {
@@ -478,23 +507,13 @@ fn render_morph_compact_layer(s: &NanoIslandState, palette: &IslandPalette, m: M
         let exit_scale = 1.0 - 0.05 * smoothstep(0.05, 0.48, m.expand_t);
         reveal_scale * exit_scale
     };
-    let mut layer = el()
-        .key("island-compact-layer")
-        .absolute(cx, cy)
-        .size(cw, ch)
-        .opacity(m.compact_opacity)
-        .motion(Spring::NONE)
-        .child(compact_inner);
-    if (compact_scale - 1.0).abs() > 0.002 {
-        layer = layer.origin(0.5, 0.5).scale(compact_scale);
-    }
-    if m.expanded_interactive {
-        layer = layer.inert();
-    }
-    layer
+    ([cx, cy, cw, ch], compact_scale)
 }
 
-fn render_morph_expanded_layer(s: &NanoIslandState, palette: &IslandPalette, m: MorphFrame) -> El {
+pub(super) fn compute_expanded_layer_geom(
+    s: &NanoIslandState,
+    m: MorphFrame,
+) -> ([f32; 4], f32) {
     let (target_ew, target_eh) = s.expanded_size_dip();
     let (ew, eh) = if s.reduce_motion || m.expand_t >= 0.995 {
         (m.w, m.h)
@@ -506,22 +525,50 @@ fn render_morph_expanded_layer(s: &NanoIslandState, palette: &IslandPalette, m: 
     } else {
         anchored_layer_pos(s.config.dock_mode, m.w, m.h, ew, eh)
     };
-    let (origin_x, origin_y) = morph_origin_for_dock(s.config.dock_mode);
     let expanded_scale = if s.reduce_motion {
         1.0
     } else {
         0.92 + 0.08 * smoothstep(0.15, 0.88, m.expand_t)
     };
+    ([ex, ey, ew, eh], expanded_scale)
+}
+
+fn render_morph_compact_layer(s: &NanoIslandState, palette: &IslandPalette, m: MorphFrame) -> El {
+    let ([cx, cy, cw, ch], _compact_scale) = compute_compact_layer_geom(s, m);
+    let compact_inner = if s.config.dock_mode.is_vertical() {
+        render_vertical_inner(s, palette, cw, ch)
+    } else {
+        render_compact_inner(s, palette, cw, ch)
+    };
+    let mut layer = el()
+        .key("island-compact-layer")
+        .absolute(cx, cy)
+        .size(cw, ch)
+        .live_rect(&s.live_motion.compact_rect)
+        .live_opacity(&s.live_motion.compact_opacity)
+        .origin(0.5, 0.5)
+        .live_scale(&s.live_motion.compact_scale)
+        .motion(Spring::NONE)
+        .child(compact_inner);
+    if m.expanded_interactive {
+        layer = layer.inert();
+    }
+    layer
+}
+
+fn render_morph_expanded_layer(s: &NanoIslandState, palette: &IslandPalette, m: MorphFrame) -> El {
+    let ([ex, ey, ew, eh], _expanded_scale) = compute_expanded_layer_geom(s, m);
+    let (origin_x, origin_y) = morph_origin_for_dock(s.config.dock_mode);
     let mut layer = el()
         .key("island-expanded-layer")
         .absolute(ex, ey)
         .size(ew, eh)
-        .opacity(m.expanded_opacity)
+        .live_rect(&s.live_motion.expanded_rect)
+        .live_opacity(&s.live_motion.expanded_opacity)
+        .origin(origin_x, origin_y)
+        .live_scale(&s.live_motion.expanded_scale)
         .motion(Spring::NONE)
         .child(render_expanded_inner(s, palette, ew));
-    if (expanded_scale - 1.0).abs() > 0.002 {
-        layer = layer.origin(origin_x, origin_y).scale(expanded_scale);
-    }
     if !m.expanded_interactive {
         layer = layer.inert();
     }
@@ -549,9 +596,10 @@ fn render_unified_primary_shell(
         .key("island-primary-shell")
         .absolute(x, y)
         .size(w, h)
+        .live_rect(&s.live_motion.shell_rect)
         .motion(Spring::NONE)
         .hit()
-        .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
+        .on_hover_change_handler(island_hover(|state, inside, tx| {
             if inside {
                 state.on_pointer_enter();
             } else if state.phase == IslandPhase::Expanded {
@@ -560,8 +608,8 @@ fn render_unified_primary_shell(
                 state.on_pointer_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
-        })
-        .on_wheel(move |state: &mut NanoIslandState, ev, tx: &mut Tx| {
+        }))
+        .on_wheel_handler(island_wheel(move |state, ev, tx| {
             let handled = if expanded_interactive {
                 state.handle_expanded_shell_wheel(ev.dx, ev.dy, ev.mods.shift, tx.clock())
             } else {
@@ -574,32 +622,33 @@ fn render_unified_primary_shell(
             } else {
                 false
             }
-        });
+        }));
 
     if expanded_interactive {
-        base = base.on_key_preview(|state: &mut NanoIslandState, ev: &KeyEvent, tx: &mut Tx| {
+        base = base.on_key_preview_handler(island_key(|state, ev: &KeyEvent, tx| {
             if state.handle_key_page_nav(&ev.key) {
                 tx.wake_after(std::time::Duration::ZERO);
                 true
             } else {
                 false
             }
-        });
+        }));
     } else {
         base = base
             .role("button")
             .label(copy.expand_island)
-            .on_press(|state: &mut NanoIslandState, tx: &mut Tx| {
+            .on_press(island_press(|state, tx| {
                 state.toggle_expand();
                 tx.wake_after(std::time::Duration::ZERO);
-            })
-            .on_drag(dispatch_main_island_drag);
+            }))
+            .on_drag_handler(island_main_drag());
     }
 
     let mut content_clip = el()
         .key("island-content-clip")
-        .w_full()
-        .h_full()
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .live_rect(&s.live_motion.content_clip_rect)
         .clip_rounded(corner_r)
         .motion(Spring::NONE);
 
@@ -608,9 +657,10 @@ fn render_unified_primary_shell(
             el().key("island-strip-morph-veil")
                 .absolute(0.0, 0.0)
                 .size(w, h)
+                .live_rect(&s.live_motion.content_clip_rect)
                 .radius(corner_r)
                 .fill(palette.edge_strip_fill)
-                .opacity(m.strip_blend_opacity)
+                .live_opacity(&s.live_motion.strip_veil_opacity)
                 .motion(Spring::NONE)
                 .inert(),
         );

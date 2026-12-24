@@ -577,23 +577,54 @@ fn snapshot_process_exe_map() -> HashMap<u32, String> {
 
 struct EnumImCtx {
     fg_hwnd: isize,
+    collect_im: bool,
+    collect_screen_share: bool,
     pid_exe_map: HashMap<u32, String>,
     main_samples: Vec<(u32, ImWindowSample)>,
     tray_hosts: Vec<(u32, ImWindowSample)>,
+    screen_share_windows: Vec<(String, String)>,
 }
 
-/// Enumerates live IM windows including visible, minimized, tray-hidden main windows, and
-/// tray-host fallback windows (for processes that destroy/hide their main frame when sent to tray).
-pub(crate) fn enumerate_live_im_windows() -> Vec<ImWindowSample> {
-    let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+/// Enumerates live IM windows and/or screen-share indicators in a **single** `EnumWindows` pass
+/// (halving top-level window enumeration & cross-process `GetWindowTextW` overhead when both IM
+/// and Privacy monitors are enabled, and skipping `CreateToolhelp32Snapshot` when IM is off).
+pub(crate) fn enumerate_im_and_screen_share(
+    collect_im: bool,
+    collect_screen_share: bool,
+) -> (Vec<ImWindowSample>, Option<String>) {
+    if !collect_im && !collect_screen_share {
+        return (Vec::new(), None);
+    }
+    let fg_hwnd = if collect_im {
+        unsafe { GetForegroundWindow().0 as isize }
+    } else {
+        0
+    };
     let mut ctx = EnumImCtx {
         fg_hwnd,
-        pid_exe_map: snapshot_process_exe_map(),
+        collect_im,
+        collect_screen_share,
+        pid_exe_map: if collect_im {
+            snapshot_process_exe_map()
+        } else {
+            HashMap::new()
+        },
         main_samples: Vec::new(),
         tray_hosts: Vec::new(),
+        screen_share_windows: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_im_window_proc), LPARAM(&raw mut ctx as isize));
+    }
+
+    let screen_share = if collect_screen_share {
+        crate::privacy::detect_screen_share_from_windows(&ctx.screen_share_windows)
+    } else {
+        None
+    };
+
+    if !collect_im {
+        return (Vec::new(), screen_share);
     }
 
     // DingTalk 9.x keeps hidden Qt helper dialogs alongside `StandardFrame_DingTalk`; drop
@@ -624,7 +655,14 @@ pub(crate) fn enumerate_live_im_windows() -> Vec<ImWindowSample> {
             out.push(host);
         }
     }
-    out
+    (out, screen_share)
+}
+
+/// Enumerates live IM windows including visible, minimized, tray-hidden main windows, and
+/// tray-host fallback windows (for processes that destroy/hide their main frame when sent to tray).
+#[allow(dead_code)]
+pub(crate) fn enumerate_live_im_windows() -> Vec<ImWindowSample> {
+    enumerate_im_and_screen_share(true, false).0
 }
 
 unsafe extern "system" fn enum_im_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -644,12 +682,14 @@ unsafe extern "system" fn enum_im_window_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     let is_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
     let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
     let ctx = unsafe { &mut *(lparam.0 as *mut EnumImCtx) };
-    let exe_name = ctx.pid_exe_map.get(&pid).map(String::as_str).unwrap_or("");
-    let exe_app = classify_im_exe_name(exe_name);
 
-    // Fast path: skip hidden windows that do not belong to a known IM executable.
+    // Fast path: skip hidden windows unless IM monitoring needs tray-hidden IM main frames.
     if !is_visible && !is_iconic {
-        let Some(app) = exe_app else {
+        if !ctx.collect_im {
+            return TRUE;
+        }
+        let exe_name = ctx.pid_exe_map.get(&pid).map(String::as_str).unwrap_or("");
+        let Some(app) = classify_im_exe_name(exe_name) else {
             return TRUE;
         };
         if unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok() {
@@ -696,22 +736,29 @@ unsafe extern "system" fn enum_im_window_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     }
 
     let class_name = read_window_class(hwnd);
-    if class_name.is_empty() {
+    if class_name.is_empty() && !ctx.collect_screen_share {
         return TRUE;
     }
     let title = read_window_title(hwnd);
-    if let Some(app) = classify_im_window_with_exe(&class_name, &title, exe_name) {
-        ctx.main_samples.push((
-            pid,
-            ImWindowSample {
-                hwnd: raw_hwnd,
-                app,
-                class_name,
-                title,
-                is_foreground: raw_hwnd == ctx.fg_hwnd,
-                is_iconic,
-            },
-        ));
+    if ctx.collect_screen_share && is_visible && !title.is_empty() {
+        ctx.screen_share_windows
+            .push((class_name.clone(), title.clone()));
+    }
+    if ctx.collect_im && !class_name.is_empty() {
+        let exe_name = ctx.pid_exe_map.get(&pid).map(String::as_str).unwrap_or("");
+        if let Some(app) = classify_im_window_with_exe(&class_name, &title, exe_name) {
+            ctx.main_samples.push((
+                pid,
+                ImWindowSample {
+                    hwnd: raw_hwnd,
+                    app,
+                    class_name,
+                    title,
+                    is_foreground: raw_hwnd == ctx.fg_hwnd,
+                    is_iconic,
+                },
+            ));
+        }
     }
     TRUE
 }

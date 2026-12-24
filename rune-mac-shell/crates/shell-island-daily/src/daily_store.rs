@@ -66,6 +66,7 @@ pub(crate) struct AccountSyncStatus {
 
 pub(crate) struct DailyInner {
     pub(crate) persisted: PersistedDailyState,
+    pub(crate) merged_events_cache: Option<Vec<CalendarEvent>>,
     pub(crate) selected_year: i32,
     pub(crate) selected_month: u8,
     pub(crate) selected_day: u8,
@@ -90,6 +91,7 @@ impl DailyInner {
         let (year, month, day) = unix_to_local_ymd(now_unix_secs, tz_offset_secs);
         Self {
             persisted: PersistedDailyState::default(),
+            merged_events_cache: None,
             selected_year: year,
             selected_month: month,
             selected_day: day,
@@ -164,9 +166,32 @@ impl DailyInner {
         });
         self.persisted.local_events =
             merge_and_dedup_events(std::mem::take(&mut self.persisted.local_events));
+        self.invalidate_merged_events();
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_merged_events(&mut self) {
+        self.merged_events_cache = None;
+    }
+
+    pub(crate) fn ensure_merged_events(&mut self) -> &[CalendarEvent] {
+        if self.merged_events_cache.is_none() {
+            let cap = self.persisted.local_events.len()
+                + self.persisted.remote_events.len()
+                + self.persisted.mail_invite_events.len();
+            let mut combined = Vec::with_capacity(cap);
+            combined.extend(self.persisted.local_events.iter().cloned());
+            combined.extend(self.persisted.remote_events.iter().cloned());
+            combined.extend(self.persisted.mail_invite_events.iter().cloned());
+            self.merged_events_cache = Some(merge_and_dedup_events(combined));
+        }
+        self.merged_events_cache.as_deref().unwrap_or(&[])
     }
 
     pub(crate) fn merged_events(&self) -> Vec<CalendarEvent> {
+        if let Some(cached) = &self.merged_events_cache {
+            return cached.clone();
+        }
         let cap = self.persisted.local_events.len()
             + self.persisted.remote_events.len()
             + self.persisted.mail_invite_events.len();
@@ -178,15 +203,21 @@ impl DailyInner {
     }
 
     pub(crate) fn build_snapshot(&self) -> DailyHealthSnapshot {
-        let all_events = self.merged_events();
+        let owned;
+        let all_events: &[CalendarEvent] = if let Some(cached) = &self.merged_events_cache {
+            cached
+        } else {
+            owned = self.merged_events();
+            &owned
+        };
         let days_with_events = days_with_events_in_month(
-            &all_events,
+            all_events,
             self.selected_year,
             self.selected_month,
             self.tz_offset_secs,
         );
         let day_events = events_for_day(
-            &all_events,
+            all_events,
             self.selected_year,
             self.selected_month,
             self.selected_day,

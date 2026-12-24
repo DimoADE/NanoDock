@@ -2,6 +2,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -12,11 +13,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backdrop::{
     BackdropRegion, BackdropStyle, FIGMA_CORNER_SMOOTHING_DEFAULT, HostBackdropController,
+    is_host_backdrop_supported,
 };
 use crate::hit_test::{
     ClickThroughSubclass, DisplayChangeHook, DockDragCancelHook, DockDragCaptureHandle,
     DockSurfaceEventHook, InteractiveHitRegions, PendingDpiReposition, PendingGeometryChange,
     RectPx, RepositionGuard,
+};
+use crate::layered_input_mask::{
+    clip_rects_to_mask_bounds, enable_layered_input_mask, publish_input_mask, rect_list_bbox,
+    should_defer_anim_input_mask_publish,
 };
 use crate::window_style::{
     apply_overlay_styles, ensure_shell_overlay_topmost, get_hwnd_dpi_scale,
@@ -25,22 +31,32 @@ use crate::window_style::{
 };
 use crate::{CompositorError, Result};
 
-/// Configures a NanoIsland overlay window for pure DirectComposition + `HostBackdrop` rendering:
+/// Configures a NanoIsland overlay window for DirectComposition + `HostBackdrop` rendering with
+/// per-pixel cross-process layered hit-testing:
 ///
 /// - Enforces `WS_POPUP` and strips `WS_VISIBLE` so the surface starts hidden (`0 fps`).
-/// - Enforces `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` while explicitly stripping
-///   `WS_EX_APPWINDOW`, `WS_EX_LAYERED`, and `WS_EX_TRANSPARENT` so DirectComposition
-///   `WS_EX_NOREDIRECTIONBITMAP` + `HostBackdrop` never suffers layered-window corruption and
-///   [`ClickThroughSubclass`] owns precision `WM_NCHITTEST` routing (`HTCLIENT` vs `HTTRANSPARENT`).
+/// - Enforces `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` while stripping
+///   `WS_EX_APPWINDOW` and `WS_EX_TRANSPARENT`.
+/// - Enables `WS_EX_LAYERED` **without** `SetLayeredWindowAttributes` so per-pixel
+///   `UpdateLayeredWindow(ULW_ALPHA)` coverage masks pass transparent canvas air clicks and drags
+///   straight through to cross-process underlying windows while [`ClickThroughSubclass`] handles
+///   same-thread `WM_NCHITTEST` (`HTCLIENT` vs `HTTRANSPARENT`).
 /// - Sets `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND` on Windows 11+.
 pub fn configure_island_overlay_window(hwnd: isize) -> Result<()> {
-    apply_overlay_styles(hwnd, false, true, false, false, "island_overlay")
+    apply_overlay_styles(hwnd, false, true, false, false, "island_overlay")?;
+    // Start from the clean non-layered style above so no uniform `LWA_ALPHA` blocks
+    // subsequent `UpdateLayeredWindow` per-pixel input coverage updates.
+    enable_layered_input_mask(hwnd, "configure_island_overlay_window")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CachedBoundsState {
     rect_px: Option<RectPx>,
     visible: bool,
+    mask_size_px: Option<(i32, i32)>,
+    mask_rects_px: Option<Vec<RectPx>>,
+    mask_bbox_px: Option<RectPx>,
+    last_mask_publish_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +102,7 @@ pub struct IslandSurfaceController {
     backdrop_enabled: bool,
     capture_exclusion: CaptureExclusionCache,
     visible: AtomicBool,
+    animating: AtomicBool,
     bounds_cache: Mutex<CachedBoundsState>,
 }
 
@@ -114,18 +131,11 @@ impl IslandSurfaceController {
         click_through.set_long_press_enabled(false);
         click_through.set_paint_suppressed(true);
 
-        let backdrop = match HostBackdropController::attach_with_style(hwnd, style) {
-            Ok(mut bd) => {
-                let _ = bd.atomic_clear_and_hide();
-                Some(bd)
-            }
-            Err(err) => {
-                eprintln!(
-                    "[shell-compositor] warning: IslandSurface HostBackdropController attach failed: {err}"
-                );
-                None
-            }
-        };
+        // Lazy `HostBackdropController`: do NOT allocate DWM `DesktopWindowTarget` /
+        // `HostBackdropBrush` / D2D `GaussianBlur` EffectBrush on attach, because Classic
+        // (Obsidian/Porcelain) and Reduce Transparency modes never need host backdrop blur.
+        // `sync_backdrop_regions` attaches it on first `enabled == true` frame automatically.
+        let backdrop = None;
 
         let hwnd_win = validate_hwnd(hwnd)?;
         // SAFETY: `hwnd_win` passed `IsWindow`; ensure initial hidden + validated state (`0 fps`).
@@ -141,18 +151,45 @@ impl IslandSurfaceController {
             click_through,
             backdrop,
             backdrop_style: style,
-            backdrop_enabled: true,
+            backdrop_enabled: false,
             capture_exclusion: CaptureExclusionCache::new(),
             visible: AtomicBool::new(false),
+            animating: AtomicBool::new(false),
             bounds_cache: Mutex::new(CachedBoundsState::default()),
         })
     }
 
-    /// Replaces the client-local physical-pixel interactive rectangles (`HTCLIENT`).
+    /// Toggles animation mode for this NanoIsland surface:
+    ///
+    /// - Forwards `animating` to the internal [`HostBackdropController`] so per-frame squircle
+    ///   path tessellation drops to lightweight `RoundedRectangleGeometry` during motion.
+    /// - While `animating == true`, throttles/defers synchronous `CreateDIBSection +
+    ///   UpdateLayeredWindow` mask uploads in [`Self::update_hit_regions`] whenever the updated
+    ///   hit regions remain within the published mask bounding box or within the throttle window.
+    /// - When transitioning from `true` back to `false`, immediately flushes the exact final
+    ///   per-pixel input mask and restores exact squircle backdrop clipping.
+    pub fn set_animating(&mut self, animating: bool) {
+        let prev = self.animating.swap(animating, Ordering::AcqRel);
+        if let Some(bd) = self.backdrop.as_mut() {
+            bd.set_animating(animating);
+        }
+        if prev && !animating {
+            self.sync_input_mask_for_current_bounds(true);
+        }
+    }
+
+    /// Returns `true` while animation mode is active on this NanoIsland surface.
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.animating.load(Ordering::Acquire)
+    }
+
+    /// Replaces the client-local physical-pixel interactive rectangles (`HTCLIENT`) and updates
+    /// the per-pixel layered input mask for cross-process click-through.
     ///
     /// Updates both the lock-free atomic bounding cache and exact region list inside
     /// [`InteractiveHitRegions`]. Passing an empty list (or only empty rectangles) makes the
-    /// entire window click-through (`HTTRANSPARENT`).
+    /// entire window click-through (`HTTRANSPARENT` + alpha `0`).
     pub fn update_hit_regions(&self, rects_px: Vec<RectPx>) {
         let active: Vec<RectPx> = rects_px.into_iter().filter(|r| !r.is_empty()).collect();
         if active.is_empty() {
@@ -162,12 +199,86 @@ impl IslandSurfaceController {
             self.hit_regions.set_regions(&active);
             self.hit_regions.set_click_through_all(false);
         }
+        self.sync_input_mask_for_current_bounds(false);
     }
 
-    /// Enables or disables unconditional whole-window `WM_NCHITTEST -> HTTRANSPARENT` passthrough.
-    #[inline]
+    /// Enables or disables unconditional whole-window click-through (`WM_NCHITTEST -> HTTRANSPARENT`
+    /// plus an all-transparent layered input mask for cross-process passthrough).
     pub fn set_click_through_all(&self, enabled: bool) {
         self.hit_regions.set_click_through_all(enabled);
+        self.sync_input_mask_for_current_bounds(true);
+    }
+
+    fn effective_input_rects(&self) -> Vec<RectPx> {
+        if self.hit_regions.is_click_through_all() {
+            Vec::new()
+        } else {
+            self.hit_regions.regions()
+        }
+    }
+
+    fn sync_input_mask_for_current_bounds(&self, force: bool) {
+        let effective_rects = self.effective_input_rects();
+        let animating = !force && self.animating.load(Ordering::Acquire);
+        let (target_bounds, clipped_rects) = {
+            let guard = self
+                .bounds_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(rect_px) = guard.rect_px else {
+                return;
+            };
+            let size_px = (rect_px.width(), rect_px.height());
+            if size_px.0 <= 0 || size_px.1 <= 0 {
+                return;
+            }
+            let clipped = clip_rects_to_mask_bounds(rect_px, &effective_rects);
+            let size_unchanged = guard.mask_size_px == Some(size_px);
+            if size_unchanged && guard.mask_rects_px.as_deref() == Some(clipped.as_slice()) {
+                return;
+            }
+            let elapsed_ms = guard
+                .last_mask_publish_at
+                .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            if should_defer_anim_input_mask_publish(
+                animating,
+                size_unchanged,
+                guard.mask_bbox_px,
+                &clipped,
+                elapsed_ms,
+            ) {
+                return;
+            }
+            (rect_px, clipped)
+        };
+
+        let published = {
+            let _reposition_guard = RepositionGuard::enter(self.hwnd);
+            publish_input_mask(
+                self.hwnd,
+                target_bounds,
+                &clipped_rects,
+                "UpdateLayeredWindow(island)",
+            )
+        };
+        match published {
+            Ok(()) => {
+                let published_bbox = rect_list_bbox(&clipped_rects);
+                let mut guard = self
+                    .bounds_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.rect_px == Some(target_bounds) {
+                    guard.mask_size_px = Some((target_bounds.width(), target_bounds.height()));
+                    guard.mask_rects_px = Some(clipped_rects);
+                    guard.mask_bbox_px = published_bbox;
+                    guard.last_mask_publish_at = Some(Instant::now());
+                }
+            }
+            Err(err) => {
+                eprintln!("[shell-compositor] failed to update island input mask: {err}");
+            }
+        }
     }
 
     /// Synchronizes DirectComposition `HostBackdrop` squircle clips for the active NanoIsland
@@ -183,7 +294,7 @@ impl IslandSurfaceController {
         enabled: bool,
     ) -> Result<()> {
         self.backdrop_enabled = enabled;
-        if !enabled || regions.is_empty() || !self.is_visible() {
+        if !enabled || regions.is_empty() || !self.is_visible() || !is_host_backdrop_supported() {
             if let Some(bd) = self.backdrop.as_mut() {
                 bd.atomic_clear_and_hide()?;
             }
@@ -197,7 +308,8 @@ impl IslandSurfaceController {
             // Release any existing `DesktopWindowTarget` before re-attaching with a new effect brush.
             self.backdrop = None;
             match HostBackdropController::attach_with_style(self.hwnd, style) {
-                Ok(bd) => {
+                Ok(mut bd) => {
+                    bd.set_animating(self.is_animating());
                     self.backdrop = Some(bd);
                     self.backdrop_style = style;
                 }
@@ -232,7 +344,8 @@ impl IslandSurfaceController {
             return Ok(());
         }
 
-        let (unchanged, size_changed) = {
+        let effective_rects = clip_rects_to_mask_bounds(rect_px, &self.effective_input_rects());
+        let (unchanged, size_changed, need_mask_publish) = {
             let guard = self
                 .bounds_cache
                 .lock()
@@ -241,9 +354,22 @@ impl IslandSurfaceController {
             let resized = guard
                 .rect_px
                 .is_none_or(|prev| prev.width() != w || prev.height() != h);
-            (same, resized)
+            let size_unchanged = guard.mask_size_px == Some((w, h));
+            let rects_differ = guard.mask_rects_px.as_deref() != Some(effective_rects.as_slice());
+            let elapsed_ms = guard
+                .last_mask_publish_at
+                .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            let mask_stale = (!size_unchanged || rects_differ)
+                && !should_defer_anim_input_mask_publish(
+                    self.animating.load(Ordering::Acquire),
+                    size_unchanged,
+                    guard.mask_bbox_px,
+                    &effective_rects,
+                    elapsed_ms,
+                );
+            (same, resized, mask_stale)
         };
-        if unchanged {
+        if unchanged && !need_mask_publish {
             return Ok(());
         }
 
@@ -253,34 +379,55 @@ impl IslandSurfaceController {
 
         {
             let _reposition_guard = RepositionGuard::enter(self.hwnd);
-            record_set_window_pos(self.hwnd);
-            let (z_insert, flags) = if show {
-                let z = if is_shell_overlay_screenshot_yielded() {
-                    HWND_NOTOPMOST
-                } else {
-                    HWND_TOPMOST
-                };
-                (Some(z), SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
-            } else {
-                (None, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)
-            };
-
-            // SAFETY: `hwnd_win` passed `IsWindow`; `RepositionGuard` defers synchronous reentrancy.
-            unsafe {
-                SetWindowPos(hwnd_win, z_insert, rect_px.left, rect_px.top, w, h, flags).map_err(
-                    |e| CompositorError::win32("SetWindowPos(island_surface::set_bounds_px)", e.to_string()),
+            if need_mask_publish {
+                publish_input_mask(
+                    self.hwnd,
+                    rect_px,
+                    &effective_rects,
+                    "UpdateLayeredWindow(island)",
                 )?;
+            }
+            if !unchanged {
+                record_set_window_pos(self.hwnd);
+                let (z_insert, flags) = if show {
+                    let z = if is_shell_overlay_screenshot_yielded() {
+                        HWND_NOTOPMOST
+                    } else {
+                        HWND_TOPMOST
+                    };
+                    (Some(z), SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
+                } else {
+                    (None, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)
+                };
+
+                // SAFETY: `hwnd_win` passed `IsWindow`; `RepositionGuard` defers synchronous reentrancy.
+                unsafe {
+                    SetWindowPos(hwnd_win, z_insert, rect_px.left, rect_px.top, w, h, flags)
+                        .map_err(|e| {
+                            CompositorError::win32(
+                                "SetWindowPos(island_surface::set_bounds_px)",
+                                e.to_string(),
+                            )
+                        })?;
+                }
             }
         }
 
         self.visible.store(show, Ordering::Release);
         {
+            let published_bbox = need_mask_publish.then(|| rect_list_bbox(&effective_rects)).flatten();
             let mut guard = self
                 .bounds_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.rect_px = Some(rect_px);
             guard.visible = show;
+            if need_mask_publish {
+                guard.mask_size_px = Some((w, h));
+                guard.mask_rects_px = Some(effective_rects);
+                guard.mask_bbox_px = published_bbox;
+                guard.last_mask_publish_at = Some(Instant::now());
+            }
         }
 
         // `RepositionGuard` swallows synchronous `WM_SIZE`/`WM_WINDOWPOSCHANGED`/`WM_DPICHANGED`
@@ -318,6 +465,10 @@ impl IslandSurfaceController {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.rect_px = None;
             guard.visible = false;
+            guard.mask_size_px = None;
+            guard.mask_rects_px = None;
+            guard.mask_bbox_px = None;
+            guard.last_mask_publish_at = None;
         }
         if let Some(bd) = self.backdrop.as_mut() {
             bd.atomic_clear_and_hide()?;

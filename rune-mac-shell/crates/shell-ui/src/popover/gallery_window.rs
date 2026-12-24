@@ -2,7 +2,7 @@
 pub use super::gallery_island_preview::gallery_poll;
 use super::{
     gallery_island::{GalleryIslandState, render_gallery_island_pane},
-    gallery_window_nav::{gallery_misty_backdrop, gallery_navigation, gallery_preview_stage_shell},
+    gallery_window_nav::{gallery_navigation, gallery_preview_stage_shell},
     gallery_workshop::{WorkshopState, render_workshop_pane},
     widget_gallery::localized_size_label,
     widget_gallery_grid::render_widget_preview_card_styled,
@@ -23,7 +23,10 @@ use macos_kit::{
     compute_virtual_slice,
     controls::MacSegmentedControl,
     icons::MacIcon,
-    tokens::sizes::ControlSize,
+    tokens::{
+        sizes::ControlSize,
+        typography::{MacTextRole, MacTypography},
+    },
 };
 use rune::{
     Color, Cx, Drag, El, Live, Phase, ScrollFade, ScrollPos, ScrollSpec, TextStyle, Tx, col, el,
@@ -409,25 +412,15 @@ impl Gallery {
         let size = localized_size_label(self.locale, item.size);
         let stage_w = (card_w - 20.).max(120.);
         let stage_h = 116.;
-        let stage_base = el()
+        let stage = el()
             .size(stage_w, stage_h)
             .radius(12.)
             .continuous_corners()
             .clip_rounded(12.)
+            .fill(fg_primary(self.dark).alpha(if self.dark { 0.03 } else { 0.025 }))
             .hit()
-            .on_drag(move |s: &mut Self, d, tx| s.drag(d, &item, None, divider_x, win_size, tx));
-        let stage = if self.active_card_style().is_liquid_glass() {
-            stage_base.child(gallery_misty_backdrop(
-                stage_w,
-                stage_h,
-                self.dark,
-                self.reduced,
-                index + 2,
-            ))
-        } else {
-            stage_base.fill(fg_primary(self.dark).alpha(if self.dark { 0.03 } else { 0.025 }))
-        }
-        .child(self.face(&plus, &key, index as u64 + 1000, stage_w, stage_h));
+            .on_drag(move |s: &mut Self, d, tx| s.drag(d, &item, None, divider_x, win_size, tx))
+            .child(self.face(&plus, &key, index as u64 + 1000, stage_w, stage_h));
 
         let mut footer = row()
             .w_full()
@@ -830,8 +823,9 @@ impl Gallery {
                 );
             }
         }
+        let preview_scroll_key = format!("preview-{}", self.notifications);
         let area_scroll = col()
-            .key(format!("preview-{}", self.notifications))
+            .key(preview_scroll_key.clone())
             .w_full()
             .grow(1.)
             .min_h(0.)
@@ -854,16 +848,20 @@ impl Gallery {
 
         let mut children = vec![header, area_scroll];
         if let Some(err) = &self.error {
-            children.push(text(err.clone()).color(fg));
+            children.push(
+                text(err.clone())
+                    .font(MacTypography::style(MacTextRole::Body, false))
+                    .color(fg),
+            );
         }
         children.push(self.preview_footer(fg, theme));
         gallery_preview_stage_shell(
             preview_w,
             body_h,
-            self.active_card_style().is_liquid_glass(),
             self.dark,
             self.reduced,
             fg.alpha(if self.dark { 0.05 } else { 0.035 }),
+            Some(preview_scroll_key),
             children,
         )
     }
@@ -871,6 +869,7 @@ impl Gallery {
     fn preview_footer(&self, fg: Color, theme: &MacTheme) -> El {
         let save = self.message("保存", "Save");
         let cancel = Label::Cancel.text(self.locale);
+        let btn_font = MacTypography::style(MacTextRole::Body, false);
         row()
             .w_full()
             .gap(10.)
@@ -886,8 +885,11 @@ impl Gallery {
                     .radius(16.)
                     .fill(fg.alpha(0.07))
                     .hover(fg.alpha(0.13))
-                    .on_press(|_: &mut Self, tx: &mut Tx| tx.close_window())
-                    .child(text(cancel).color(fg)),
+                    .on_press(|s: &mut Self, tx: &mut Tx| {
+                        s.island_studio.discard_draft();
+                        tx.close_window();
+                    })
+                    .child(text(cancel).font(btn_font).color(fg)),
             )
             .child(
                 row()
@@ -900,19 +902,25 @@ impl Gallery {
                     .fill(theme.accent_color())
                     .hover(theme.accent_color().alpha(0.88))
                     .on_press(|s: &mut Self, tx: &mut Tx| {
+                        if s.island_studio.is_dirty() {
+                            s.island_studio.commit_draft();
+                        }
                         if let Some(save) = &s.save {
                             match save(&s.draft) {
                                 Ok(()) => tx.close_window(),
                                 Err(error) => s.error = Some(error),
                             }
+                        } else {
+                            tx.close_window();
                         }
                     })
-                    .child(text(save).color(Color::WHITE)),
+                    .child(text(save).font(btn_font).color(Color::WHITE)),
             )
     }
 }
 
 pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
+    cx.zoom(crate::tokens::shell_scale() as f32);
     let (raw_w, raw_h) = cx.window_size();
     let width = if raw_w > 100. { raw_w } else { SIZE.0 };
     let height = if raw_h > 100. { raw_h } else { SIZE.1 };

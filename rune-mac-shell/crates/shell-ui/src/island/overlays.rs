@@ -6,7 +6,7 @@
 //! literals (all colors come from [`IslandPalette`]).
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, Drag, El, Icon, Phase, Shadow, Spring, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Drag, El, Icon, Phase, Shadow, Spring, TextStyle, col, el, icon, row, text};
 use shell_island_core::{IslandAction, IslandAlertBanner, IslandAlertKind};
 
 /// Horizontal drag distance (DIP, left or right) required to swipe-dismiss a floating alert banner.
@@ -15,6 +15,7 @@ pub const ISLAND_ALERT_SWIPE_DISMISS_DIP: f32 = 56.0;
 use crate::colors::IslandPalette;
 use crate::i18n::UiLocale;
 
+use super::host_handlers::{island_drag, island_hover, island_press};
 use super::state::{IslandPhase, NanoIslandState};
 
 /// Returns `true` when `s.hub.active_alert` holds a high-priority banner (such as an OTP
@@ -118,10 +119,10 @@ fn hover_corner_dismiss_button(
         .hit()
         .group_opacity(if visible { 1.0 } else { 0.0 }, 1.0)
         .motion(Spring::NONE)
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+        .on_press(island_press(move |state, tx| {
             state.dispatch_hub_action(IslandAction::DismissAlert(alert_id.clone()));
             tx.wake_after(std::time::Duration::ZERO);
-        })
+        }))
         .child(icon(&MacIcon::XMARK, 9.5).color(palette.text_secondary))
 }
 
@@ -136,13 +137,13 @@ fn attach_floating_alert_gestures(shell: El, s: &NanoIslandState, alert_id: Stri
         .offset(offset_x, 0.0)
         .opacity(swipe_alpha)
         .hit()
-        .on_hover_change(|state: &mut NanoIslandState, inside: bool, tx: &mut Tx| {
+        .on_hover_change_handler(island_hover(|state, inside, tx| {
             if state.alert_hovered != inside {
                 state.alert_hovered = inside;
                 tx.wake_after(std::time::Duration::ZERO);
             }
-        })
-        .on_drag(move |state: &mut NanoIslandState, d: &mut Drag, tx: &mut Tx| {
+        }))
+        .on_drag_handler(island_drag(move |state, d: &mut Drag, tx| {
             match d.phase {
                 Phase::Down => {
                     state.alert_drag_offset_x = 0.0;
@@ -163,17 +164,17 @@ fn attach_floating_alert_gestures(shell: El, s: &NanoIslandState, alert_id: Stri
                     tx.wake_after(std::time::Duration::ZERO);
                 }
             }
-        })
+        }))
 }
 
 fn dismiss_button(alert_id: String, locale: UiLocale, palette: &IslandPalette) -> El {
     el().key("island-alert-dismiss").role("button").label(copy_label(locale, 0))
         .size(22.0, 22.0).radius(11.0).hover(palette.pill_button_bg)
         .center().hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+        .on_press(island_press(move |state, tx| {
             state.dispatch_hub_action(IslandAction::DismissAlert(alert_id.clone()));
             tx.wake_after(std::time::Duration::ZERO);
-        })
+        }))
         .child(icon(&MacIcon::XMARK, 11.0).color(palette.text_secondary))
 }
 
@@ -198,13 +199,13 @@ fn trigger_action_button(
 ) -> El {
     action_cue(label.clone(), glyph, accent)
         .key(key).role("button").label(label).hover(palette.pill_button_bg).hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+        .on_press(island_press(move |state, tx| {
             state.dispatch_hub_action(IslandAction::TriggerAlertAction {
                 alert_id: alert_id.clone(),
                 payload: payload.clone(),
             });
             tx.wake_after(std::time::Duration::ZERO);
-        })
+        }))
 }
 
 fn otp_info_column(
@@ -272,13 +273,13 @@ fn render_otp_banner(
         .grow(1.0).shrink().min_w(0.0).gap(10.0).px(4.0).py(2.0)
         .radius(10.0).continuous_corners().hover(palette.pill_button_bg)
         .center_y().hit()
-        .on_press(move |state: &mut NanoIslandState, tx: &mut Tx| {
+        .on_press(island_press(move |state, tx| {
             state.dispatch_hub_action(IslandAction::TriggerAlertAction {
                 alert_id: alert_id.clone(),
                 payload: payload.clone(),
             });
             tx.wake_after(std::time::Duration::ZERO);
-        })
+        }))
         .child(
             el().key("island-otp-badge-icon").size(22.0, 22.0).center()
                 .child(icon(&MacIcon::KEY_OTP, 18.0).color(accent)),

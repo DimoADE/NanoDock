@@ -27,10 +27,7 @@ use super::drag_overlay::StageDragVisualState;
 use super::filter::{enumerate_stage_windows, query_foreground_root_owner_hwnd};
 use super::flight_landing::process_flight_arrivals;
 use super::flight_wnd::StageFlightCanvasWindow;
-use super::fullscreen_guard::{
-    FullscreenGuardState, needs_periodic_fullscreen_sweep, next_deferred_rebuild_wait_ms,
-    tick_liveness_and_fullscreen,
-};
+use super::fullscreen_guard::{FullscreenGuardState, tick_liveness_and_fullscreen};
 use super::icon_extractor::{DockIconLookupFn, IconArrayGpuCache, StaIconWorker};
 use super::min_animate::StageMinAnimateHolder;
 use super::mouse_hook::MouseSeamHookGuard;
@@ -133,6 +130,7 @@ pub struct StageManagerHandle {
     pub(super) sidebar_app_keys: Arc<ArcSwap<HashSet<(String, String)>>>,
     pub(super) active_app_keys: Arc<ArcSwap<HashSet<(String, String)>>>,
     pub(super) managed_hwnds: Arc<ArcSwap<HashSet<isize>>>,
+    pub(super) minimized_fallback_hwnds: Arc<ArcSwap<HashSet<isize>>>,
     pub(super) hwnd_to_monitor: Arc<ArcSwap<HashMap<isize, (String, String)>>>,
     pub(super) shell_anchors: Arc<ArcSwap<Vec<isize>>>,
     pub(super) popover_exempt_hwnds: Arc<ArcSwap<Vec<isize>>>,
@@ -529,6 +527,7 @@ impl StageManagerService {
             sidebar_app_keys: Arc::new(ArcSwap::from_pointee(HashSet::new())),
             active_app_keys: Arc::new(ArcSwap::from_pointee(HashSet::new())),
             managed_hwnds: Arc::new(ArcSwap::from_pointee(HashSet::new())),
+            minimized_fallback_hwnds: Arc::new(ArcSwap::from_pointee(HashSet::new())),
             hwnd_to_monitor: Arc::new(ArcSwap::from_pointee(HashMap::new())),
             shell_anchors: Arc::new(ArcSwap::from_pointee(Vec::new())),
             popover_exempt_hwnds: Arc::new(ArcSwap::from_pointee(Vec::new())),
@@ -607,6 +606,8 @@ pub(super) struct OrchestratorState {
     pub(super) proc_watch: ProcessExitWatcher,
     pub(super) saved_desk_rect_px: HashMap<isize, (i32, i32, i32, i32)>,
     pub(super) last_liveness_sweep_at: Instant,
+    pub(super) last_device_recovery_at: Option<Instant>,
+    pub(super) frame_interval: Duration,
     pub(super) dismiss_popovers: Option<DismissPopoversFn>,
     pub(super) dirty_monitors: HashSet<String>,
     pub(super) screenshot_yielded: bool,
@@ -694,6 +695,8 @@ fn run_t4_orchestrator(
         proc_watch: ProcessExitWatcher::default(),
         saved_desk_rect_px: HashMap::new(),
         last_liveness_sweep_at: Instant::now(),
+        last_device_recovery_at: None,
+        frame_interval: super::overlay_scene::query_dwm_frame_interval(),
         dismiss_popovers,
         dirty_monitors: HashSet::new(),
         screenshot_yielded: yield_snap.screenshot_yielded,
@@ -729,6 +732,8 @@ fn run_t4_orchestrator(
 
 fn run_t4_event_loop(st: &mut OrchestratorState) {
     let mut last_tick = Instant::now();
+    let mut last_present_at = last_tick;
+    let mut was_animating = false;
     loop {
         let now_wait = Instant::now();
         let in_move_size = st.drag_visuals.external.is_some();
@@ -737,38 +742,21 @@ fn run_t4_event_loop(st: &mut OrchestratorState) {
             .external
             .as_ref()
             .is_some_and(|e| e.intent == super::drag_overlay::DragIntent::TitlebarMove);
-        let animating = st.flights.is_animating()
+        let animating_before = st.flights.is_animating()
             || any_spring_active(st)
             || !st.pending_cloak_after_frame0.is_empty();
         let timeout_ms = if titlebar_drag {
             32
         } else if in_move_size {
             INFINITE
-        } else if animating {
-            8
+        } else if animating_before {
+            super::service_interop::remaining_frame_wait_ms(
+                last_present_at,
+                st.frame_interval,
+                now_wait,
+            )
         } else {
-            let mut next_ms = super::service_sidebar_input::next_wake_wait_ms(st, now_wait);
-            if let Some(resume_dl) = st.wgc_resume_after {
-                let wgc_ms = resume_dl
-                    .saturating_duration_since(now_wait)
-                    .as_millis()
-                    .clamp(8, 250) as u32;
-                next_ms = Some(next_ms.map_or(wgc_ms, |w| w.min(wgc_ms)));
-            }
-            if let Some(rebuild_ms) = next_deferred_rebuild_wait_ms(st, now_wait) {
-                next_ms = Some(next_ms.map_or(rebuild_ms, |w| w.min(rebuild_ms)));
-            }
-            if st.engine.config.enabled
-                && (!st.engine.windows.is_empty() || needs_periodic_fullscreen_sweep(st))
-            {
-                let sweep_due = st.last_liveness_sweep_at + Duration::from_millis(1000);
-                let sweep_ms = sweep_due
-                    .saturating_duration_since(now_wait)
-                    .as_millis()
-                    .clamp(8, 1000) as u32;
-                next_ms = Some(next_ms.map_or(sweep_ms, |w| w.min(sweep_ms)));
-            }
-            next_ms.unwrap_or(INFINITE)
+            super::service_interop::compute_idle_wait_timeout_ms(st, now_wait)
         };
         let wake_handles = [st.bus.wake_handle()];
         unsafe {
@@ -806,12 +794,21 @@ fn run_t4_event_loop(st: &mut OrchestratorState) {
         let now = Instant::now();
         let in_move_size_now = st.drag_visuals.external.is_some();
         tick_liveness_and_fullscreen(st, now, in_move_size_now);
-        let dt = if animating {
-            now.saturating_duration_since(last_tick).as_secs_f32().clamp(0.001, 0.064)
-        } else {
-            0.001
-        };
+        // Re-evaluate animation state AFTER consuming all BusEvents so idle-to-flight takeoff
+        // uses a clean initial `dt` instead of jumping across an idle sleep interval.
+        let animating_now = st.flights.is_animating()
+            || any_spring_active(st)
+            || !st.pending_cloak_after_frame0.is_empty();
+        let dt = super::service_interop::compute_animation_dt(
+            was_animating,
+            animating_now,
+            now,
+            last_tick,
+        );
         last_tick = now;
+        if !animating_now && !in_move_size_now {
+            st.overlays.shrink_idle_flights(&st.gpu, now);
+        }
 
         drain_pending_cloaks_after_frame0(st, now);
         if st
@@ -873,8 +870,20 @@ fn run_t4_event_loop(st: &mut OrchestratorState) {
             }
         }
 
-        if !st.dirty_monitors.is_empty() {
-            render_all_monitors(st);
+        let presented = if !st.dirty_monitors.is_empty() {
+            render_all_monitors(st)
+        } else {
+            false
+        };
+        let animating_after = st.flights.is_animating()
+            || any_spring_active(st)
+            || !st.pending_cloak_after_frame0.is_empty();
+        was_animating = animating_after;
+        if presented {
+            if animating_after {
+                super::overlay_scene::pace_animation_vblank(st.is_rdp);
+            }
+            last_present_at = Instant::now();
         }
     }
 }
@@ -919,6 +928,7 @@ pub(super) fn sync_all_windows_initial(st: &mut OrchestratorState) {
 }
 
 pub(super) fn rebuild_topology_and_hosts(st: &mut OrchestratorState) {
+    st.frame_interval = super::overlay_scene::query_dwm_frame_interval();
     st.topo = build_multi_monitor_topology(
         &enumerate_monitor_geo_inputs(),
         st.engine.config.force_left_on_all_monitors,

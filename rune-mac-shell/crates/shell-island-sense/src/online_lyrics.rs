@@ -483,7 +483,7 @@ const fn variant_alignment_score(query_has: bool, cand_has: bool, match_bonus: i
 pub struct LyricsCache {
     capacity: usize,
     order: VecDeque<String>,
-    entries: HashMap<String, ParsedLyrics>,
+    entries: HashMap<String, Arc<ParsedLyrics>>,
     disk_dir: Option<PathBuf>,
 }
 
@@ -505,8 +505,9 @@ impl LyricsCache {
         self.entries.is_empty()
     }
 
-    /// Looks up cached lyrics by key, promoting hits in the LRU and falling back to disk cache.
-    pub fn lookup(&mut self, key: &str) -> Option<ParsedLyrics> {
+    /// Looks up cached lyrics by key as an `Arc<ParsedLyrics>` (zero deep cloning on hot path),
+    /// promoting hits in the LRU and falling back to disk cache.
+    pub fn lookup_arc(&mut self, key: &str) -> Option<Arc<ParsedLyrics>> {
         if let Some(hit) = self.entries.get(key).cloned() {
             self.promote_key(key);
             return Some(hit);
@@ -517,8 +518,14 @@ impl LyricsCache {
         if parsed.is_empty() {
             return None;
         }
-        self.insert_memory_only(key.to_owned(), parsed.clone());
-        Some(parsed)
+        let shared = Arc::new(parsed);
+        self.insert_memory_only(key.to_owned(), Arc::clone(&shared));
+        Some(shared)
+    }
+
+    /// Looks up cached lyrics by key, promoting hits in the LRU and falling back to disk cache.
+    pub fn lookup(&mut self, key: &str) -> Option<ParsedLyrics> {
+        self.lookup_arc(key).map(|arc| (*arc).clone())
     }
 
     /// Inserts lyrics into memory LRU (evicting oldest entry if full) and persists raw LRC to disk.
@@ -529,10 +536,10 @@ impl LyricsCache {
             }
             let _ = fs::write(path, raw);
         }
-        self.insert_memory_only(key, parsed);
+        self.insert_memory_only(key, Arc::new(parsed));
     }
 
-    fn insert_memory_only(&mut self, key: String, parsed: ParsedLyrics) {
+    fn insert_memory_only(&mut self, key: String, parsed: Arc<ParsedLyrics>) {
         if self.entries.contains_key(&key) {
             self.entries.insert(key.clone(), parsed);
             self.promote_key(&key);
@@ -613,11 +620,18 @@ impl OnlineLyricsEngine {
 
     /// Synchronously checks memory LRU & disk cache without issuing any network requests.
     pub fn lookup_cached(&self, query: &TrackQuery) -> Option<ParsedLyrics> {
+        self.lookup_cached_arc(query).map(|arc| (*arc).clone())
+    }
+
+    fn lookup_cached_arc(&self, query: &TrackQuery) -> Option<Arc<ParsedLyrics>> {
         let key = query.cache_key();
         if key == "|" {
             return None;
         }
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).lookup(&key)
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_arc(&key)
     }
 
     /// Inserts pre-parsed lyrics directly into the engine cache (useful for local fallback/tests).
@@ -687,7 +701,7 @@ impl OnlineLyricsEngine {
         if query.title.is_empty() || query.cache_key() == "|" {
             return LyricDisplayWindow::default();
         }
-        if let Some(parsed) = self.lookup_cached(&query) {
+        if let Some(parsed) = self.lookup_cached_arc(&query) {
             return parsed.display_window_at(elapsed_ms, offset_ms);
         }
         if !allow_online {

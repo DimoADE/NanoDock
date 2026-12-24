@@ -73,19 +73,26 @@ fn map_pressure_code(level: MemoryPressureLevel) -> u8 {
     }
 }
 
-/// Samples a full NanoMonitor-aligned [`SysPerfSnapshot`] from `shell-sysmon` plus network/TUN
+/// Samples a NanoMonitor-aligned [`SysPerfSnapshot`] from `shell-sysmon` plus network/TUN
 /// summary, cached RTT/GeoIP telemetry, and battery/power meter fusion from `ShellRuntime`.
+///
+/// When `include_processes` and `include_hardware_probes` are both `false` (used while NanoIsland
+/// is collapsed in `Compact` mode), skips expensive process/GPU/NVMe/temperature probes and
+/// preserves previous detailed fields from `prev` so expanding never flashes empty data.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_sys_perf_snapshot(
     sampler: &mut SysmonSampler,
     disk_history: &mut PerfDiskHistory,
     active_subtab: u8,
+    include_processes: bool,
     include_ports: bool,
     include_hardware_probes: bool,
+    prev: Option<&SysPerfSnapshot>,
     runtime: Option<&ShellRuntime>,
     network_probe: &NetworkProbeSnapshot,
 ) -> SysPerfSnapshot {
     let snap: SystemSnapshot = sampler.sample_l1(SampleOptions {
-        include_processes: true,
+        include_processes,
         include_static_meta: false,
         include_ports,
         include_gpu_disk: include_hardware_probes,
@@ -96,44 +103,55 @@ pub(crate) fn sample_sys_perf_snapshot(
         include_cpu_temp: include_hardware_probes,
     });
 
-    disk_history.push(snap.disk.read_bytes_per_sec, snap.disk.write_bytes_per_sec);
+    if include_hardware_probes {
+        disk_history.push(snap.disk.read_bytes_per_sec, snap.disk.write_bytes_per_sec);
+    }
 
-    let mut top_procs = snap.processes.clone();
-    top_procs.sort_by(|a, b| {
-        b.cpu_percent
-            .total_cmp(&a.cpu_percent)
-            .then_with(|| b.working_set_bytes.cmp(&a.working_set_bytes))
-    });
-    let top_processes: Vec<TopProcessEntry> = top_procs
-        .into_iter()
-        .take(8)
-        .map(|p| TopProcessEntry {
-            pid: p.pid,
-            name: p.name,
-            cpu_percent: p.cpu_percent,
-            memory_mb: (p.working_set_bytes / (1024 * 1024)) as u32,
-        })
-        .collect();
+    let top_processes: Vec<TopProcessEntry> = if include_processes {
+        let mut top_procs = snap.processes.clone();
+        top_procs.sort_by(|a, b| {
+            b.cpu_percent
+                .total_cmp(&a.cpu_percent)
+                .then_with(|| b.working_set_bytes.cmp(&a.working_set_bytes))
+        });
+        top_procs
+            .into_iter()
+            .take(8)
+            .map(|p| TopProcessEntry {
+                pid: p.pid,
+                name: p.name,
+                cpu_percent: p.cpu_percent,
+                memory_mb: (p.working_set_bytes / (1024 * 1024)) as u32,
+            })
+            .collect()
+    } else {
+        prev.map(|p| p.top_processes.clone()).unwrap_or_default()
+    };
 
-    let mut ports: Vec<ListeningPortEntry> = snap
-        .network
-        .ports
-        .iter()
-        .filter(|p| {
-            p.local_port > 0
-                && p.pid > 4
-                && (p.state.eq_ignore_ascii_case("LISTEN") || p.state.is_empty())
-        })
-        .map(|p| ListeningPortEntry {
-            protocol: p.protocol.as_str().to_owned(),
-            port: p.local_port,
-            pid: p.pid,
-            process_name: p.process_name.clone(),
-        })
-        .collect();
-    ports.sort_by_key(|p| (p.port, p.pid));
-    ports.dedup_by(|a, b| a.port == b.port && a.pid == b.pid && a.protocol == b.protocol);
-    ports.truncate(12);
+    let ports: Vec<ListeningPortEntry> = if include_ports {
+        let mut list: Vec<ListeningPortEntry> = snap
+            .network
+            .ports
+            .iter()
+            .filter(|p| {
+                p.local_port > 0
+                    && p.pid > 4
+                    && (p.state.eq_ignore_ascii_case("LISTEN") || p.state.is_empty())
+            })
+            .map(|p| ListeningPortEntry {
+                protocol: p.protocol.as_str().to_owned(),
+                port: p.local_port,
+                pid: p.pid,
+                process_name: p.process_name.clone(),
+            })
+            .collect();
+        list.sort_by_key(|p| (p.port, p.pid));
+        list.dedup_by(|a, b| a.port == b.port && a.pid == b.pid && a.protocol == b.protocol);
+        list.truncate(12);
+        list
+    } else {
+        prev.map(|p| p.dev_ports.clone()).unwrap_or_default()
+    };
 
     let proxy = build_network_proxy_summary(&snap, runtime, network_probe);
     let mem_used_gb = snap.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);

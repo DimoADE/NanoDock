@@ -9,6 +9,7 @@
 
 use std::mem::{size_of, zeroed};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11ShaderResourceView};
@@ -41,6 +42,23 @@ pub const STAGE_FLIGHT_WINDOW_EX_STYLE: u32 = WS_EX_NOREDIRECTIONBITMAP.0
 
 static FLIGHT_CLASS_ONCE: Once = Once::new();
 
+/// Delay before shrinking a hidden fullscreen flight swapchain back to `1x1` so back-to-back
+/// Stage Manager switches on integrated GPUs avoid synchronous `Flush() + ResizeBuffers` stalls.
+pub(crate) const FLIGHT_SWAPCHAIN_IDLE_SHRINK_DELAY: Duration = Duration::from_secs(8);
+
+/// Pure policy deciding whether a hidden flight canvas swapchain should be shrunk to `1x1`.
+#[inline]
+pub(crate) fn should_shrink_idle_flight(
+    visible: bool,
+    size_phys: (u32, u32),
+    has_rtv: bool,
+    idle_elapsed: Option<Duration>,
+) -> bool {
+    !visible
+        && (size_phys != (1, 1) || has_rtv)
+        && idle_elapsed.is_some_and(|elapsed| elapsed >= FLIGHT_SWAPCHAIN_IDLE_SHRINK_DELAY)
+}
+
 /// Per-monitor flight transition input payload rendered in true monitor physical pixels.
 pub(super) struct StageFlightRenderInput {
     pub(super) origin_phys: (i32, i32),
@@ -64,6 +82,7 @@ pub(super) struct StageFlightCanvasWindow {
     origin_phys: (i32, i32),
     size_phys: (u32, u32),
     visible: bool,
+    idle_since: Option<Instant>,
 }
 
 impl StageFlightCanvasWindow {
@@ -113,6 +132,7 @@ impl StageFlightCanvasWindow {
             origin_phys,
             size_phys: (w, h),
             visible: false,
+            idle_since: Some(Instant::now()),
         };
         win.rtv = Some(recreate_swap_rtv(&win.swap, &gpu.device)?);
         clear_swap_transparent(&win.swap, win.rtv.as_ref(), gpu);
@@ -124,11 +144,10 @@ impl StageFlightCanvasWindow {
         Ok(win)
     }
 
-    /// Hides the flight HWND, detaches its DComp visual tree, and shrinks the full-screen
-    /// swapchain back to a minimal 1x1 buffer (dropping the RTV first) so DWM performs 0
-    /// compositing work and 32-64 MB of VRAM per monitor is released while hidden.
-    /// `render_frame`/`prepare_swap_geometry` resizes it back to the monitor on the next flight.
-    pub(super) fn hide(&mut self, gpu: &StageGpuShared) -> bool {
+    /// Hides the flight HWND and detaches its DComp visual tree while deferring swapchain
+    /// shrinking for [`FLIGHT_SWAPCHAIN_IDLE_SHRINK_DELAY`] (`8 s`) so back-to-back flights on
+    /// integrated GPUs never stall on `Flush() + ResizeBuffers(1, 1)` every transition.
+    pub(super) fn hide(&mut self, _gpu: &StageGpuShared) -> bool {
         let mut changed = false;
         if self.visual_attached {
             unsafe {
@@ -145,34 +164,61 @@ impl StageFlightCanvasWindow {
             changed = true;
         }
         if self.size_phys != (1, 1) || self.rtv.is_some() {
-            // Unbind & flush before ResizeBuffers (DXGI requires zero outstanding buffer refs).
-            let _ctx_guard = super::overlay_scene::StageContextLockGuard::enter(&gpu.context);
-            unsafe {
-                gpu.context.OMSetRenderTargets(None, None);
-            }
-            self.rtv = None;
-            unsafe {
-                gpu.context.Flush();
-            }
-            let resized = unsafe {
-                self.swap
-                    .ResizeBuffers(
-                        2,
-                        1,
-                        1,
-                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-                        windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-                    )
-                    .is_ok()
-            };
-            if resized {
-                // Keep `size_phys` in sync with the shrunk swapchain so `prepare_swap_geometry`
-                // detects `(1, 1) != (w, h)` and resizes back to the monitor on the next flight.
-                self.size_phys = (1, 1);
-            }
-            changed = true;
+            self.idle_since.get_or_insert_with(Instant::now);
         }
         changed
+    }
+
+    /// Shrinks a hidden fullscreen flight swapchain to `1x1` once it has remained idle for at
+    /// least [`FLIGHT_SWAPCHAIN_IDLE_SHRINK_DELAY`] (`8 s`), reclaiming VRAM without stalling
+    /// consecutive flight animations.
+    pub(crate) fn shrink_if_idle(&mut self, gpu: &StageGpuShared, now: Instant) -> bool {
+        if self.visible {
+            self.idle_since = None;
+            return false;
+        }
+        let elapsed = self.idle_since.map(|t| now.saturating_duration_since(t));
+        if !should_shrink_idle_flight(self.visible, self.size_phys, self.rtv.is_some(), elapsed) {
+            return false;
+        }
+        let _ctx_guard = super::overlay_scene::StageContextLockGuard::enter(&gpu.context);
+        unsafe {
+            gpu.context.OMSetRenderTargets(None, None);
+        }
+        self.rtv = None;
+        unsafe {
+            gpu.context.Flush();
+        }
+        let resized = unsafe {
+            self.swap
+                .ResizeBuffers(
+                    2,
+                    1,
+                    1,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .is_ok()
+        };
+        if resized {
+            // Keep `size_phys` in sync with the shrunk swapchain so `prepare_swap_geometry`
+            // detects `(1, 1) != (w, h)` and resizes back to the monitor on the next flight.
+            self.size_phys = (1, 1);
+        }
+        self.idle_since = None;
+        true
+    }
+
+    /// Returns milliseconds remaining until [`Self::shrink_if_idle`] is due, or `None` when active
+    /// or already shrunk.
+    pub(super) fn next_shrink_wait_ms(&self, now: Instant) -> Option<u32> {
+        if self.visible || (self.size_phys == (1, 1) && self.rtv.is_none()) {
+            return None;
+        }
+        let since = self.idle_since?;
+        let dl = since + FLIGHT_SWAPCHAIN_IDLE_SHRINK_DELAY;
+        let rem = dl.saturating_duration_since(now).as_millis();
+        Some(rem.clamp(16, 8_000) as u32)
     }
 
     #[inline]
@@ -213,6 +259,7 @@ impl StageFlightCanvasWindow {
             let _ = self.hide(gpu);
             return Ok(());
         }
+        self.idle_since = None;
         let was_visible = self.visible;
         // Frame-0-First invariant: resize & draw BEFORE attaching DComp visual or calling
         // ShowWindow so DWM never composites an uninitialized/black swapchain buffer.
@@ -252,7 +299,7 @@ impl StageFlightCanvasWindow {
             &input.solid_pills,
             &input.cards,
             &input.badge_groups,
-        );
+        )?;
 
         if !self.visual_attached {
             unsafe {
@@ -313,4 +360,37 @@ unsafe extern "system" fn stage_flight_wnd_proc(
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }))
     .unwrap_or(LRESULT(0))
+}
+
+#[cfg(test)]
+mod idle_shrink_tests {
+    use super::*;
+
+    #[test]
+    fn flight_swapchain_shrink_waits_for_eight_seconds_idle() {
+        assert!(!should_shrink_idle_flight(
+            true,
+            (1920, 1080),
+            true,
+            Some(Duration::from_secs(10)),
+        ));
+        assert!(!should_shrink_idle_flight(
+            false,
+            (1920, 1080),
+            true,
+            Some(Duration::from_secs(7)),
+        ));
+        assert!(should_shrink_idle_flight(
+            false,
+            (1920, 1080),
+            true,
+            Some(FLIGHT_SWAPCHAIN_IDLE_SHRINK_DELAY),
+        ));
+        assert!(!should_shrink_idle_flight(
+            false,
+            (1, 1),
+            false,
+            Some(Duration::from_secs(20)),
+        ));
+    }
 }

@@ -57,7 +57,7 @@ pub use contour::{
     generate_apple_continuous_contour, generate_figma_squircle_contour, generate_squircle_contour,
 };
 pub use controller::HostBackdropController;
-pub use thread_state::release_thread_backdrop_state;
+pub use thread_state::{is_host_backdrop_supported, release_thread_backdrop_state};
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -65,6 +65,12 @@ use contour::{APPLE_CONTINUOUS_K, apple_continuous_rho};
 #[cfg(test)]
 #[allow(unused_imports)]
 use geometry_interop::ActiveClip;
+#[cfg(test)]
+#[allow(unused_imports)]
+use thread_state::{
+    is_host_backdrop_supported_for, parse_disable_host_backdrop_env,
+    set_test_host_backdrop_supported_override,
+};
 
 /// DIP-space region describing the position, size, and continuous corner radius of a backdrop pill
 /// or bar within its host window.
@@ -508,23 +514,35 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationColorMatrixEffect_Impl {
         if name.is_null() || index.is_null() || mapping.is_null() {
             return Err(E_INVALIDARG.into());
         }
-        const STANDARD_DEVIATION_UTF16: [u16; 17] = [
-            b'S' as u16, b't' as u16, b'a' as u16, b'n' as u16, b'd' as u16, b'a' as u16,
-            b'r' as u16, b'd' as u16, b'D' as u16, b'e' as u16, b'v' as u16, b'i' as u16,
-            b'a' as u16, b't' as u16, b'i' as u16, b'o' as u16, b'n' as u16,
+        const COLOR_MATRIX_UTF16: [u16; 11] = [
+            b'C' as u16, b'o' as u16, b'l' as u16, b'o' as u16, b'r' as u16, b'M' as u16,
+            b'a' as u16, b't' as u16, b'r' as u16, b'i' as u16, b'x' as u16,
+        ];
+        const ALPHA_MODE_UTF16: [u16; 9] = [
+            b'A' as u16, b'l' as u16, b'p' as u16, b'h' as u16, b'a' as u16, b'M' as u16,
+            b'o' as u16, b'd' as u16, b'e' as u16,
+        ];
+        const CLAMP_OUTPUT_UTF16: [u16; 11] = [
+            b'C' as u16, b'l' as u16, b'a' as u16, b'm' as u16, b'p' as u16, b'O' as u16,
+            b'u' as u16, b't' as u16, b'p' as u16, b'u' as u16, b't' as u16,
         ];
         // SAFETY: `name` is a non-null NUL-terminated UTF-16 string supplied by DirectComposition,
         // and `index`/`mapping` were verified non-null above.
         let wide = unsafe { name.as_wide() };
-        if wide == STANDARD_DEVIATION_UTF16 {
-            unsafe {
-                *index = D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32;
-                *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
-            }
-            Ok(())
+        let prop_index = if wide == COLOR_MATRIX_UTF16 {
+            D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32
+        } else if wide == ALPHA_MODE_UTF16 {
+            D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32
+        } else if wide == CLAMP_OUTPUT_UTF16 {
+            D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32
         } else {
-            Err(E_INVALIDARG.into())
+            return Err(E_INVALIDARG.into());
+        };
+        unsafe {
+            *index = prop_index;
+            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
         }
+        Ok(())
     }
 
     fn GetPropertyCount(&self) -> windows_core::Result<u32> {

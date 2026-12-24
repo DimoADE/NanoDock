@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use rune::wgpu;
 
 use crate::dxbc;
+use crate::quality::OpticalQualityTier;
 use crate::spec::{
     BACKDROP_BLUR_WGSL, LiquidBridgeSpec, LiquidGlassSpec, ProgressiveBlurSpec,
 };
@@ -89,12 +90,22 @@ pub(crate) fn levels(sigma: f32, top: usize) -> (usize, f32) {
     (n, ((sigma * sigma - a * a) / (b * b - a * a)).clamp(0.0, 1.0))
 }
 
+#[cfg(test)]
 pub(crate) fn plan_region_for_rect_in_bounds(
     rect: [f32; 4],
     sigma: f32,
     bounds: [f32; 4],
 ) -> Option<Plan> {
-    let (n, share) = levels(sigma, MIPS as usize - 1);
+    plan_region_for_rect_in_bounds_with_top(rect, sigma, bounds, MIPS as usize - 1)
+}
+
+pub(crate) fn plan_region_for_rect_in_bounds_with_top(
+    rect: [f32; 4],
+    sigma: f32,
+    bounds: [f32; 4],
+    max_top: usize,
+) -> Option<Plan> {
+    let (n, share) = levels(sigma, max_top);
     let reach = sigma.min(SIGMAS[n]) * 3.0 + 2.0;
     let region = [
         (rect[0] - reach).max(bounds[0]),
@@ -119,6 +130,28 @@ pub(crate) fn plan_region_for_rect_in_bounds(
         region,
         origin,
         size,
+    })
+}
+
+/// Computes a high-water pyramid texture allocation size to prevent thrashing when hover
+/// animations slightly oscillate a glass surface's width/height.
+pub(crate) fn compute_high_water_pyramid_size(
+    have: [u32; 2],
+    need: [u32; 2],
+    cap: [u32; 2],
+) -> [u32; 2] {
+    [0, 1].map(|k| {
+        let req = need[k].max(STEP);
+        let limit = cap[k].max(req);
+        if have[k] == 0 {
+            req.min(limit)
+        } else if req > have[k] {
+            req.saturating_add(STEP).next_multiple_of(STEP).min(limit)
+        } else if have[k] > limit.saturating_add(STEP * 2) {
+            limit
+        } else {
+            have[k]
+        }
     })
 }
 
@@ -203,6 +236,7 @@ pub(crate) fn pyramid_request_for_progressive_blur(
 
 /// Shared immutable pyramid pipelines, bind layout, and sampler cached per GPU device.
 pub(crate) struct WarmedPyramid {
+    pub(crate) format: wgpu::TextureFormat,
     pub(crate) level_layout: wgpu::BindGroupLayout,
     pub(crate) down: wgpu::RenderPipeline,
     pub(crate) up: wgpu::RenderPipeline,
@@ -211,6 +245,10 @@ pub(crate) struct WarmedPyramid {
 
 impl WarmedPyramid {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self::new_with_format(device, LAYER_FORMAT)
+    }
+
+    pub(crate) fn new_with_format(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -264,7 +302,7 @@ impl WarmedPyramid {
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: LAYER_FORMAT,
+                        format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -290,11 +328,17 @@ impl WarmedPyramid {
             ..Default::default()
         });
         Self {
+            format,
             level_layout,
             down,
             up,
             sampler,
         }
+    }
+
+    #[inline]
+    pub(crate) fn format(&self) -> wgpu::TextureFormat {
+        self.format
     }
 }
 
@@ -305,6 +349,9 @@ struct Pyramid {
     up: Vec<wgpu::TextureView>,
     down_binds: Vec<wgpu::BindGroup>,
     up_binds: Vec<(wgpu::BindGroup, Option<wgpu::BindGroup>)>,
+    needs_initial_clear: bool,
+    down_cleared_mask: u8,
+    up_cleared_mask: u8,
 }
 
 type PlacedBlur = (u32, usize, f32, [f32; 4], [f32; 2], bool);
@@ -312,6 +359,7 @@ type PlacedBlur = (u32, usize, f32, [f32; 4], [f32; 2], bool);
 /// Per-renderer / per-compositor blur pyramid textures, level uniforms, and cached backdrop bindings.
 pub(crate) struct PyramidPass {
     warmed: std::sync::Arc<WarmedPyramid>,
+    quality_tier: OpticalQualityTier,
     dummy: wgpu::TextureView,
     uniforms: wgpu::Buffer,
     capacity: usize,
@@ -325,7 +373,16 @@ pub(crate) struct PyramidPass {
 }
 
 impl PyramidPass {
+    #[cfg(test)]
     pub(crate) fn new(device: &wgpu::Device, warmed: std::sync::Arc<WarmedPyramid>) -> Self {
+        Self::new_with_tier(device, warmed, OpticalQualityTier::Full)
+    }
+
+    pub(crate) fn new_with_tier(
+        device: &wgpu::Device,
+        warmed: std::sync::Arc<WarmedPyramid>,
+        quality_tier: OpticalQualityTier,
+    ) -> Self {
         let dummy = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("optical pyramid stand-in"),
@@ -337,7 +394,7 @@ impl PyramidPass {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: LAYER_FORMAT,
+                format: warmed.format(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
@@ -351,6 +408,7 @@ impl PyramidPass {
         });
         Self {
             warmed,
+            quality_tier,
             dummy,
             uniforms,
             capacity,
@@ -391,6 +449,23 @@ impl PyramidPass {
     #[cfg(test)]
     pub(crate) fn has_pyramid(&self) -> bool {
         self.pyramid.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needs_initial_clear(&self) -> bool {
+        self.pyramid
+            .as_ref()
+            .is_some_and(|p| p.needs_initial_clear)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pyramid_size(&self) -> Option<[u32; 2]> {
+        self.pyramid.as_ref().map(|p| p.size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn texture_format(&self) -> wgpu::TextureFormat {
+        self.warmed.format()
     }
 
     pub(crate) fn retain_backdrops(&mut self, seen: &[wgpu::TextureView]) {
@@ -482,11 +557,15 @@ impl PyramidPass {
 
     fn ensure_pyramid(&mut self, device: &wgpu::Device, need: [u32; 2], cap: [u32; 2]) {
         let have = self.pyramid.as_ref().map_or([0; 2], |p| p.size);
-        let size = [0, 1].map(|k| have[k].min(cap[k]).max(need[k]));
+        let max_dim = device.limits().max_texture_dimension_2d.max(STEP);
+        let clamped_cap = cap.map(|v| v.min(max_dim));
+        let clamped_need = need.map(|v| v.min(max_dim));
+        let size = compute_high_water_pyramid_size(have, clamped_need, clamped_cap);
         if size == have {
             return;
         }
         let mips = MIPS;
+        let format = self.warmed.format();
         let chain = |label| {
             let t = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -498,7 +577,7 @@ impl PyramidPass {
                 mip_level_count: mips,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: LAYER_FORMAT,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
@@ -535,6 +614,9 @@ impl PyramidPass {
             up,
             down_binds,
             up_binds,
+            needs_initial_clear: true,
+            down_cleared_mask: 0,
+            up_cleared_mask: 0,
         });
         self.generation = self.generation.wrapping_add(1);
     }
@@ -570,9 +652,11 @@ impl PyramidPass {
             source_origin[1] + sh as f32,
         ];
 
+        let max_top = self.quality_tier.max_pyramid_top_level();
         let mut need = [STEP; 2];
         for &(site_index, rect, sigma, down_only) in requests {
-            let Some(plan) = plan_region_for_rect_in_bounds(rect, sigma, bounds) else {
+            let Some(plan) = plan_region_for_rect_in_bounds_with_top(rect, sigma, bounds, max_top)
+            else {
                 continue;
             };
             for (n, s) in need.iter_mut().zip(plan.size) {
@@ -674,25 +758,33 @@ impl PyramidPass {
             return;
         };
         let record = self.records[rec_idx];
-        if !self.first.iter().any(|(v, _)| v == backdrop) {
+        let first_idx = if let Some(idx) = self.first.iter().position(|(v, _)| v == backdrop) {
+            idx
+        } else {
             let bind = self.level_bind(device, backdrop, &self.dummy);
             self.first.push((backdrop.clone(), bind));
-        }
-        let (Some(pyramid), Some((_, first))) = (
-            &self.pyramid,
-            self.first.iter().find(|(v, _)| v == backdrop),
-        ) else {
+            self.first.len() - 1
+        };
+        let Some(pyramid) = self.pyramid.as_mut() else {
             return;
         };
+        let first = &self.first[first_idx].1;
+        let pyr_size = pyramid.size;
         let scissor = |m: usize| {
-            let (x, y, r, b) = level_scissor(record.region, record.origin, pyramid.size, m);
+            let (x, y, r, b) = level_scissor(record.region, record.origin, pyr_size, m);
             (x, y, r - x, b - y)
         };
         let mut run = |pipeline: &wgpu::RenderPipeline,
                        dst: &wgpu::TextureView,
                        bind: &wgpu::BindGroup,
                        m: usize,
-                       uniform: usize| {
+                       uniform: usize,
+                       clear_attachment: bool| {
+            let load = if clear_attachment {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                wgpu::LoadOp::Load
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("optical backdrop blur"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -700,10 +792,10 @@ impl PyramidPass {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // `level_scissor` pads `u.region` by ±2 texels on every mip while
-                        // `backdrop_blur.wgsl` clamps bilinear UVs strictly inside `u.region`,
-                        // avoiding full-attachment `LoadOp::Clear` bandwidth across 7..11 passes.
-                        load: wgpu::LoadOp::Load,
+                        // Freshly allocated pyramid textures run an explicit full-attachment Clear
+                        // to prevent uninitialized VRAM NaNs from poisoning iGPU mip chains;
+                        // subsequent frames reuse `LoadOp::Load` + padded scissor.
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -724,9 +816,19 @@ impl PyramidPass {
         };
 
         let n = record.levels;
+        let force_clear = pyramid.needs_initial_clear;
         for m in 0..=n {
+            let bit = 1u8 << m;
+            let clear = force_clear || (pyramid.down_cleared_mask & bit) == 0;
             if m == 0 {
-                run(&self.warmed.down, &pyramid.down[0], first, 0, MIPS as usize);
+                run(
+                    &self.warmed.down,
+                    &pyramid.down[0],
+                    first,
+                    0,
+                    MIPS as usize,
+                    clear,
+                );
             } else {
                 run(
                     &self.warmed.down,
@@ -734,19 +836,25 @@ impl PyramidPass {
                     &pyramid.down_binds[m - 1],
                     m,
                     m,
+                    clear,
                 );
             }
+            pyramid.down_cleared_mask |= bit;
         }
         if !record.down_only {
             for m in (0..n).rev() {
+                let bit = 1u8 << m;
+                let clear = force_clear || (pyramid.up_cleared_mask & bit) == 0;
                 let (from_down, from_up) = &pyramid.up_binds[m];
                 let bind = if m + 1 == n {
                     from_down
                 } else {
                     from_up.as_ref().expect("pyramid up bind")
                 };
-                run(&self.warmed.up, &pyramid.up[m], bind, m, m);
+                run(&self.warmed.up, &pyramid.up[m], bind, m, m, clear);
+                pyramid.up_cleared_mask |= bit;
             }
         }
+        pyramid.needs_initial_clear = false;
     }
 }

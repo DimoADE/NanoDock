@@ -6,6 +6,7 @@ use rune::compose::{Compositor, DeviceKey, Frame};
 use super::device_cache::shared_cache_for_compositor;
 use super::pass::OpticalPass;
 use crate::dxbc::DeviceId;
+use crate::quality::{OpticalQualityTier, detect_quality_tier};
 use crate::spec::{
     MARK_LIQUID_BRIDGE, MARK_LIQUID_GLASS, is_optical_effect_mark, lookup_liquid_bridge,
     lookup_liquid_glass,
@@ -121,6 +122,9 @@ pub struct OpticalCompositor {
     device_key: Option<DeviceKey>,
     device_id: Option<DeviceId>,
     pass: Option<OpticalPass>,
+    quality_tier: Option<OpticalQualityTier>,
+    explicit_quality_tier: bool,
+    lens_cache_footprint: Option<[f32; 4]>,
     lens_surface: Option<rune::NativeSurface>,
     lens_revision: u64,
     lens_subrect: Option<LensSubrectPx>,
@@ -141,11 +145,49 @@ impl OpticalCompositor {
             device_key: None,
             device_id: None,
             pass: None,
+            quality_tier: None,
+            explicit_quality_tier: false,
+            lens_cache_footprint: None,
             lens_surface: None,
             lens_revision: 0,
             lens_subrect: None,
             lens_backdrop_tint: None,
             last_lens_tint: [0.0; 4],
+        }
+    }
+
+    /// Overrides the active [`OpticalQualityTier`] (`None` restores automatic per-device detection
+    /// on the next frame).
+    pub fn set_quality_tier(&mut self, tier: Option<OpticalQualityTier>) {
+        self.quality_tier = tier;
+        self.explicit_quality_tier = tier.is_some();
+        if let (Some(t), Some(pass)) = (tier, self.pass.as_mut()) {
+            pass.set_quality_tier(t);
+        }
+    }
+
+    /// Returns the currently configured or auto-detected [`OpticalQualityTier`], if known.
+    pub fn quality_tier(&self) -> Option<OpticalQualityTier> {
+        self.quality_tier
+    }
+
+    /// Returns `true` when an external desktop `lens_source` texture was validly bound for the
+    /// latest rendered frame.
+    pub fn has_live_lens_frame(&self) -> bool {
+        self.pass
+            .as_ref()
+            .is_some_and(|pass| pass.lens_source.is_some())
+    }
+
+    /// Configures a fixed physical-pixel bounding envelope `[x, y, w, h]` used to cache the
+    /// desktop-lens blur pyramid across hover/magnification animations (such as Dock zoom).
+    pub fn set_lens_cache_footprint(&mut self, rect_px: Option<[f32; 4]>) {
+        let valid = rect_px.filter(|r| {
+            r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0
+        });
+        self.lens_cache_footprint = valid;
+        if let Some(pass) = self.pass.as_mut() {
+            pass.set_lens_cache_footprint(valid);
         }
     }
 
@@ -277,16 +319,29 @@ impl<S: 'static> Compositor<S> for OpticalCompositor {
             return;
         }
 
+        let active_tier = if self.explicit_quality_tier {
+            self.quality_tier
+                .unwrap_or_else(|| detect_quality_tier(f.device))
+        } else {
+            *self
+                .quality_tier
+                .get_or_insert_with(|| detect_quality_tier(f.device))
+        };
+
         if self.device_key != Some(f.device_key()) || self.pass.is_none() {
             let cache = shared_cache_for_compositor(f.device);
             self.device_key = Some(f.device_key());
             self.device_id = DeviceId::of(f.device);
-            self.pass = Some(OpticalPass::new(f.device, cache));
+            let mut pass = OpticalPass::new_with_tier(f.device, cache, active_tier);
+            pass.set_lens_cache_footprint(self.lens_cache_footprint);
+            self.pass = Some(pass);
         }
         let Some(pass) = &mut self.pass else {
             f.draw_ui();
             return;
         };
+        pass.set_quality_tier(active_tier);
+        pass.set_lens_cache_footprint(self.lens_cache_footprint);
 
         let subrect_changed = Self::sync_lens_source(
             self.lens_surface.as_ref(),
@@ -368,6 +423,9 @@ impl<S: 'static> Compositor<S> for OpticalCompositor {
         self.pass = None;
         self.device_key = None;
         self.device_id = None;
+        if !self.explicit_quality_tier {
+            self.quality_tier = None;
+        }
     }
 
     fn on_rest(&mut self, _all: bool) {
