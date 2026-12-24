@@ -7,10 +7,8 @@
 
 pub mod add_apps_dialog;
 pub mod onboarding;
-pub mod app_manager;
 pub mod apps_launcher;
 pub mod apps_launcher_classic;
-pub mod archive;
 pub mod brand_icons;
 pub mod charts;
 pub mod colors;
@@ -38,26 +36,8 @@ pub mod tokens;
 pub mod tray_strip;
 pub mod update_prompt;
 pub mod widget_renderer;
-pub(crate) mod win_controls;
+pub mod win_controls;
 
-pub use app_manager::{
-    APPMGR_LIST_MAX_WIDTH_DIP, APPMGR_LIST_MIN_WIDTH_DIP, APPMGR_LIST_WIDTH_DIP,
-    APPMGR_SIDEBAR_WIDTH_DIP, APPMGR_TITLEBAR_HEIGHT_DIP, AppBrandTone, AppDataPath, AppDetailTab,
-    AppEntry, AppFilter, AppMgrAction, AppMgrActionCallback, AppMgrNav, AppMgrPopupMenu,
-    AppMgrPreferences, AppMgrSheet, AppMgrStrings, AppMgrWindowControl,
-    AppMgrWindowControlCallback, AppPermissionRecord, AppProcessEntry, AppSortMode, DataPathKind,
-    LeftoverConfidence, LeftoverItem, MigrateSheetState, MigrationDriveOption,
-    NANOAPPMGR_DEFAULT_SIZE, NANOAPPMGR_MIN_SIZE, NanoAppManagerState, PermissionKind,
-    PrivacyPageFilter, QuarantineBatch, QuarantineItem, StartupEntry, StartupImpact, StartupSource,
-    UninstallMode, UninstallStep, UninstallWizardState, app_manager_view, app_mgr_strings,
-    format_mb, handle_app_manager_key_shortcut, sample_filter_menu_open_state, sample_main_state,
-    sample_migrate_state, sample_permissions_tab_state, sample_privacy_state,
-    sample_quarantine_state, sample_startup_state, sample_uninstall_wizard_state,
-};
-pub use archive::{
-    CompressWizardWindowState, NanoArchiveState, archive_view, compress_wizard_window_view,
-    progress_hud_view,
-};
 pub use macos_optical::{MipmapIconHandle, MipmapIconPayload};
 pub use apps_launcher::{
     APPS_LAUNCHER_CHIPS_HEIGHT_DIP, APPS_LAUNCHER_CORNER_RADIUS_DIP, APPS_LAUNCHER_GRID_COLUMNS,

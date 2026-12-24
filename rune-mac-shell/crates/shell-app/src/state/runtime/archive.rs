@@ -1,7 +1,7 @@
 //! NanoArchive runtime bridge: preferences snapshot, command dispatch, appearance sync, and IPC lifecycle.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use shell_archive::ExtractMode;
 
@@ -116,19 +116,8 @@ impl ShellRuntime {
         }
     }
 
-    /// Stores the live NanoArchive IPC server guard so it is cleanly shut down on exit.
-    #[allow(dead_code)]
-    pub fn set_archive_ipc_server(&self, server: Arc<dyn std::any::Any + Send + Sync>) {
-        if let Ok(mut slot) = self.hooks.archive_ipc_server.lock() {
-            *slot = Some(server);
-        }
-    }
-
-    /// Stops the NanoArchive IPC server and tears down active temp-edit watchers cleanly.
+    /// Stops NanoArchive background services and active temp-edit watchers cleanly.
     pub fn shutdown_archive_services(&self) {
-        if let Ok(mut slot) = self.hooks.archive_ipc_server.lock() {
-            slot.take();
-        }
         if let Some(cb) = OnceLock::get(&self.hooks.archive_shutdown_cb) {
             cb();
         }

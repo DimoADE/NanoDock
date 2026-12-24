@@ -157,7 +157,7 @@ fn push_secondary_app_window_specs(
         is_headless,
         launch_cfg.targeted_scene.as_deref(),
     ));
-    windows.extend(crate::archive_window::window_specs(
+    windows.extend(crate::features::archive_bridge::build_archive_windows(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("archive"),
         launch_cfg.targeted_window.as_deref() == Some("archive_wizard"),
@@ -165,7 +165,8 @@ fn push_secondary_app_window_specs(
         is_headless,
         launch_cfg.targeted_scene.as_deref(),
     ));
-    windows.push(crate::appmgr_window::window_spec(
+    #[cfg(feature = "feat-appmgr")]
+    windows.push(crate::features::appmgr_bridge::build_appmgr_window(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("app_manager"),
         is_headless,

@@ -1,6 +1,7 @@
 //! Unit tests for safe uninstall runner, Restart Manager lock check, two-stage leftover scanner,
 //! UTF-16LE `.reg` export/restore, and reversible quarantine lifecycle.
 
+mod quarantine;
 mod security;
 
 use std::path::{Path, PathBuf};

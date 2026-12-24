@@ -1205,6 +1205,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "feat-appmgr"
+version = "0.3.0"
+dependencies = [
+ "image",
+ "macos-kit",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-appmgr",
+ "shell-compositor",
+ "shell-ui",
+ "shell-win32",
+ "windows",
+]
+
+[[package]]
+name = "feat-archive"
+version = "0.3.0"
+dependencies = [
+ "image",
+ "macos-kit",
+ "macos-optical",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "png",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-archive",
+ "shell-compositor",
+ "shell-ui",
+ "shell-win32",
+ "windows",
+]
+
+[[package]]
 name = "filetime"
 version = "0.2.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4180,6 +4222,8 @@ version = "0.3.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
+ "feat-appmgr",
+ "feat-archive",
  "image",
  "libmimalloc-sys",
  "macos-optical",

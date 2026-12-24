@@ -34,6 +34,13 @@ fn attach_parent_console_on_demand() {
 fn main() {
     let dpi_v2_ok = shell_win32::dpi::enable_process_per_monitor_dpi_v2();
     os_services::memory_trim::configure_mimalloc_for_desktop_shell();
+    // Isolated short-lived UAC worker entrypoint (`--elevated-worker --pipe <id>` or legacy
+    // `--appmgr-elevated <req.json> <res.json>`): exits immediately before any UI, GPU, DComp,
+    // or ExplorerGuard initialization.
+    let early_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = shell_appmgr::elevated::dispatch_elevated_worker_cli(&early_args) {
+        std::process::exit(code);
+    }
     if let Some(code) = shell_app::dispatch_monitor_inspection_helper() {
         std::process::exit(code);
     }
@@ -71,12 +78,6 @@ fn main() {
     let Some(cli) = shell_app::parse_cli_or_exit(raw_args) else {
         return;
     };
-
-    // On-demand UAC helper for NanoAppManager (`--appmgr-elevated <req.json> <res.json>`):
-    // runs strictly headless and exits immediately without touching Explorer, taskbar, or GPU.
-    if let Some((ref req, ref res)) = cli.appmgr_elevated_files {
-        std::process::exit(shell_appmgr::elevated::run_elevated_helper_files(req, res));
-    }
 
     // Fast single-instance IPC handoff for `--archive-*` GUI commands: forwards in < 20ms
     // when a live NanoDock shell or standalone NanoArchive instance is already running.

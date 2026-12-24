@@ -78,6 +78,8 @@ jobs:
           cargo test -p nano-config
           cargo test -p nano-i18n
           cargo test -p nano-shell-api
+          cargo test -p feat-archive
+          cargo test -p feat-appmgr
           cargo test -p tray-tap-dll
           cargo test -p shell-widget-ir
           cargo test -p shell-widgets
@@ -99,8 +101,8 @@ jobs:
           cargo test -p shell-win32 --lib replace_listener_tests
           cargo test -p shell-ui --lib
           cargo test -p shell-app --lib updater::
-          cargo test -p shell-app --lib archive_window::tests::
           cargo test -p shell-app --lib state::tests::runtime::
+          cargo check -p shell-app --no-default-features
 
       - name: Run macos-optical CPU/layout tests
         run: |
@@ -116,7 +118,7 @@ jobs:
           cargo build --release -p nanosearch-svc
           cargo build --release -p nanodock-bridge
           $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = (Resolve-Path "target/release/tray_tap.dll").Path
-          cargo build --release --no-default-features -p shell-app
+          cargo build --release --no-default-features --features feat-archive,feat-appmgr -p shell-app
           foreach ($bin in @(
             "target/release/shell-app.exe",
             "target/release/tray_tap.dll",

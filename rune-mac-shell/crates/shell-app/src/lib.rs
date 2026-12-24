@@ -4,10 +4,9 @@
 #![cfg_attr(not(test), warn(clippy::too_many_lines))]
 
 mod app;
-mod appmgr_window;
 pub mod apps_launcher;
-mod archive_window;
 pub mod cli;
+pub mod features;
 mod files_window;
 pub mod genie_actor;
 mod island_window;
@@ -78,19 +77,14 @@ pub fn parse_cli_or_exit(raw_args: Vec<String>) -> Option<ShellCliArgs> {
 
 /// Attempts fast single-instance IPC handoff for `--archive-*` GUI commands.
 pub fn try_forward_archive_gui_command(cli: &ShellCliArgs) -> bool {
-    cli.has_archive_gui_command()
-        && cli.archive_action.as_ref().is_some_and(|action| {
-            archive_window::try_forward_to_running_instance(
-                &archive_window::ArchiveIpcCommand::from(action.clone()),
-            )
-        })
+    features::archive_bridge::try_forward_archive_gui_command(cli)
 }
 
 /// Runs standalone NanoArchive tool mode if `--archive-*` was requested, returning exit code.
 pub fn run_standalone_archive_mode_if_requested(cli: &ShellCliArgs) -> Option<i32> {
     cli.archive_action
         .clone()
-        .map(|action| archive_window::run_standalone_archive_mode(action, cli))
+        .map(|action| features::archive_bridge::run_standalone_archive(action, cli))
 }
 
 /// Releases main-thread TLS guards before `OleUninitialize`.

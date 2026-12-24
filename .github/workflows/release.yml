@@ -76,8 +76,9 @@ jobs:
           cargo test -p shell-win32 --lib dock_store
           cargo test -p shell-win32 --lib replace_listener_tests
           cargo test -p shell-ui --lib
+          cargo test -p feat-archive
+          cargo test -p feat-appmgr
           cargo test -p shell-app --lib updater::
-          cargo test -p shell-app --lib archive_window::tests::
           cargo test -p shell-app --lib state::tests::runtime::
 
       - name: Build & Package NanoDock Installer, Portable Bundle & Update Manifest

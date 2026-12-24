@@ -194,8 +194,8 @@ if (-not $SkipBuild) {
             throw "cargo build nanodock-bridge failed with exit code $LASTEXITCODE"
         }
 
-        Write-Host "[4/6] Building shell-app (NanoDock.exe, --no-default-features)..." -ForegroundColor Cyan
-        & cargo @commonArgs -p shell-app --no-default-features
+        Write-Host "[4/6] Building shell-app (NanoDock.exe, --no-default-features --features feat-archive,feat-appmgr)..." -ForegroundColor Cyan
+        & cargo @commonArgs -p shell-app --no-default-features --features feat-archive,feat-appmgr
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build shell-app failed with exit code $LASTEXITCODE"
         }

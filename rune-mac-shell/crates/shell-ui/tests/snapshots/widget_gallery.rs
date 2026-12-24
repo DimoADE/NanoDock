@@ -419,18 +419,14 @@ fn snapshot_settings_shot_record_border_modes() {
 }
 
 #[test]
-fn snapshot_stitch_toolbar_and_archive_7z_modes() {
-    use shell_ui::archive::{
-        ArchiveFormatPreset, CompressWizardWindowState, WizardSourceItem,
-        compress_wizard_window_view,
-    };
+fn snapshot_stitch_toolbar_modes() {
     use shell_ui::shot::{
         STITCH_TOOLBAR_WIN_H_DIP, STITCH_TOOLBAR_WIN_W_DIP, ShotStitchToolbarState,
         shot_stitch_toolbar_view,
     };
 
     let Some(gpu) = Gpu::test_headless() else {
-        eprintln!("skipping stitch/archive snapshots: no headless GPU adapter");
+        eprintln!("skipping stitch toolbar snapshots: no headless GPU adapter");
         return;
     };
     let dir = snapshot_output_dir("shell-ui-snapshots");
@@ -474,43 +470,6 @@ fn snapshot_stitch_toolbar_and_archive_7z_modes() {
             sw,
             sh,
             &target.read(&gpu.device),
-        );
-
-        let wiz_size = (460.0f32, 420.0f32);
-        let mut wiz = CompressWizardWindowState {
-            dark,
-            reduce_transparency: reduced,
-            locale: UiLocale::ZhCn,
-            window_active: true,
-            ..CompressWizardWindowState::default()
-        };
-        wiz.wizard.format = ArchiveFormatPreset::SevenZ;
-        wiz.wizard.output_name = rune::TextEdit::new("Release_v0.2.7");
-        wiz.wizard.output_dir = r"D:\Exports".to_owned();
-        wiz.wizard.source_paths = vec![r"D:\Work\NanoDock".to_owned()];
-        wiz.wizard.source_total_bytes = 24 * 1024 * 1024;
-        wiz.wizard.preview_items = vec![WizardSourceItem {
-            path: r"D:\Work\NanoDock".to_owned(),
-            name: "NanoDock".to_owned(),
-            is_dir: true,
-            size_bytes: 24 * 1024 * 1024,
-        }];
-        let mut wrt = Runtime::new(wiz, compress_wizard_window_view, wiz_size, Env::new(dark, 1.0));
-        wrt.set_transparent(true);
-        wrt.frame(0.0);
-        let wtarget = Offscreen::new(&gpu.device, wiz_size.0 as u32, wiz_size.1 as u32);
-        macos_optical::render_runtime_to_offscreen(
-            &mut renderer,
-            &gpu.device,
-            &gpu.queue,
-            &wtarget,
-            &mut wrt,
-        );
-        write_png(
-            &dir.join(format!("archive_wizard_7z_{tag}.png")),
-            wiz_size.0 as u32,
-            wiz_size.1 as u32,
-            &wtarget.read(&gpu.device),
         );
     }
 }

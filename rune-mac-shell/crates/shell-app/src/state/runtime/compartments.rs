@@ -254,7 +254,6 @@ pub struct LegacyLateHooks {
     pub archive_quick_compress_cb: OnceLock<ArchiveQuickCompressFn>,
     pub archive_test_cb: OnceLock<ArchiveTestFn>,
     pub archive_shutdown_cb: OnceLock<SurfaceWakeFn>,
-    pub archive_ipc_server: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     pub appmgr_open_cb: OnceLock<AppMgrOpenFn>,
     pub appmgr_prefs_sync_cb: OnceLock<AppMgrPrefsSyncFn>,
     pub appmgr_appearance_sync_cb: OnceLock<AppMgrAppearanceSyncFn>,

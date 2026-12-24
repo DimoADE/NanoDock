@@ -63,7 +63,7 @@ pub(super) fn parse_cli_or_exit(raw_args: Vec<String>) -> Option<ShellCliArgs> {
         std::process::exit(crate::widgets::run_widget_audit_cli(&audit_args));
     }
     if let Some(archive_args) = cli.archive_cli_args {
-        std::process::exit(crate::archive_window::run_headless_archive_cli(&archive_args));
+        std::process::exit(crate::features::archive_bridge::run_headless_archive_cli(&archive_args));
     }
     if cli.restore_archive_assoc {
         match shell_archive::win_assoc::restore_all_associations() {

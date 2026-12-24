@@ -625,7 +625,7 @@ fn push_well_known_app_data_dirs(
     }
 }
 
-fn build_app_folder_candidates(app: &AppRecord) -> Vec<String> {
+pub(super) fn build_app_folder_candidates(app: &AppRecord) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_token = |raw: &str| {
         if let Some(tok) = sanitize_folder_candidate(raw)
@@ -654,7 +654,7 @@ fn build_app_folder_candidates(app: &AppRecord) -> Vec<String> {
     out
 }
 
-fn build_publisher_candidates(publisher: &str) -> Vec<String> {
+pub(super) fn build_publisher_candidates(publisher: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_token = |raw: &str| {
         if let Some(tok) = sanitize_folder_candidate(raw)
@@ -672,7 +672,7 @@ fn build_publisher_candidates(publisher: &str) -> Vec<String> {
     out
 }
 
-fn strip_trailing_version_token(name: &str) -> &str {
+pub(super) fn strip_trailing_version_token(name: &str) -> &str {
     let Some((head, tail)) = name.rsplit_once(' ') else {
         return name;
     };
@@ -701,7 +701,7 @@ fn sanitize_folder_candidate(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn is_safe_folder_token(token: &str) -> bool {
+pub(super) fn is_safe_folder_token(token: &str) -> bool {
     if token.len() < 3
         || token.contains('\\')
         || token.contains('/')

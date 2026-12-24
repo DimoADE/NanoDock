@@ -8,6 +8,8 @@ mod tree_ops;
 pub mod volumes;
 
 #[cfg(test)]
+mod storage_tests;
+#[cfg(test)]
 mod tests;
 
 pub use cache::{clean_app_cache, is_safe_cache_dir};

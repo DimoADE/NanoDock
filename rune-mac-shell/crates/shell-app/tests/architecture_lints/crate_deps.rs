@@ -702,7 +702,7 @@ fn extract_struct_body(src: &str, struct_header: &str) -> String {
 #[test]
 fn redline_legacy_late_hooks_ratchet_only_shrinks() {
     const LEGACY_ONCE_LOCK_CEILING: usize = 42;
-    const LEGACY_DYN_ANY_CEILING: usize = 5;
+    const LEGACY_DYN_ANY_CEILING: usize = 4;
     const RUNTIME_TOP_ONCE_LOCK_CEILING: usize = 1;
     const RUNTIME_TOP_DYN_ANY_CEILING: usize = 0;
 
