@@ -254,9 +254,11 @@ impl<S: Read + Write> ImapSession<S> {
     /// Sends RFC 2971 client `ID` metadata (required by NetEase 163/126 before `LOGIN`/`SELECT`).
     /// Returns `true` when the server acknowledges `ID` with tagged `OK`.
     pub fn send_client_id(&mut self) -> bool {
-        match self.run_simple_command(
-            "ID (\"name\" \"NanoDock\" \"version\" \"0.2.6\" \"vendor\" \"NanoDock\" \"contact\" \"support@nanodock.app\")",
-        ) {
+        match self.run_simple_command(concat!(
+            "ID (\"name\" \"NanoDock\" \"version\" \"",
+            env!("CARGO_PKG_VERSION"),
+            "\" \"vendor\" \"NanoDock\" \"contact\" \"support@nanodock.app\")"
+        )) {
             Ok((_lines, status)) => is_tagged_ok(&status),
             Err(_) => false,
         }

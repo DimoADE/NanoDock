@@ -4,6 +4,62 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.3.0] - 2026-12-24
+
+# NanoDock v0.3.0 发布公告
+
+## 重大新特性与体验升级
+
+- **全新 NanoIsland v3 灵动岛系统（14 页面全生态协同）**：
+  - 全新推出 **NanoIsland 灵动岛**，支持顶部胶囊、边缘刘海（Edge Notch）与分离悬浮窗（Detached Floating Pill）三种形态，内置 14 个独立功能页（媒体歌词、系统音量混音、文件暂存架、剪贴板历史、IMAP 邮箱与验证码、日程与重复待办、健康节律、AI 额度与编码 Agent 审批看板、系统性能、无线外设电量、网络与代理、IM 消息侧翼、隐私守护等）以及常驻信息栏与多形态皮肤（Liquid Glass、Classic、Obsidian、Cream、Cloud）。
+  - 新增独立轻量级桥接程序 **`nanodock-bridge.exe`**（已纳入安装包与便携包），支持 Claude Code、Codex CLI、OpenCode 及终端长任务通过本地受保护命名管道向灵动岛推送实时审批卡片与状态提示。
+  - 全面打磨媒体与同步歌词体验：右侧歌词分栏升级为**最多 5 行居中分层展示**（2 行上文 + 当前高光行 + 2 行下文，首尾自动补足并支持 `±0.5s` 偏移微调），支持「岛上歌词」顶部胶囊接管与仅图标快捷切换按钮，底部播放控制三键严格水平居中对齐，并新增每应用 WASAPI 音量混音面板。
+- **核显光学渲染、台前调度与灵动岛深度性能优化**：
+  - 全面优化核显（iGPU）与动画帧率：`macos-optical` 补齐 `liquid_bridge.wgsl` / `liquid_glass.wgsl` 的低开销核显分支（`OPTICAL_FLAG_LOW_COST_IGPU`），接通 `has_live_lens_frame`（透镜活跃时自动避免同区双重模糊叠加）、`set_lens_cache_footprint` 与 `set_animating`，大幅降低 Dock 缩放及动画期间的 GPU 带宽占用。
+  - 修复分离浮窗退出全屏后命中区与毛玻璃丢失、Handoff 超时轮询残留及 `try_lock` 丢帧问题；全面消除主线程同步写盘（`ShellSettingsStore` 接入 200ms 防抖异步落盘，`ShelfService` 改为无锁快照后台持久化并移除常规 `sync_all`）。
+- **全链路 P0 安全加固**：
+  - `nanosearch-svc` 新增本地固定 NTFS/ReFS 卷白名单（阻断 UNC/物理设备打开）、`ERROR_PIPE_BUSY` 并发限流恢复（16 实例）与单客户端 `SubscribeUsn` 上限 32 去重。
+  - `shell-appmgr` 提权路径防穿越/8.3 短名/重解析点校验，隔离区恢复路径约束，注册表备份恢复两阶段保护（拦截 IFEO / Winlogon / Services / Run），以及全部系统工具改走 `System32` 绝对路径。
+  - `bridge_server` 重写为显式重叠 I/O（带超时、有界读取与 fail-closed ACL）；`shell-archive` 补齐全格式流式实时 ZipBomb 字节/膨胀率拦截、受控 RAR 解压及符号/硬链接拒绝。
+- **架构解耦与工程基础设施升级（Wave 1 + 官网）**：
+  - 抽离零 `unsafe` / 零平台依赖的 L0 底座 `nano-core`、`nano-config`（配置 SSOT + `ArcSwap` 无锁热读）及 `shell-gpu-preview`，移除 `shell-ui` 的 `wgpu` 依赖并建立 `shell-app` 公共库根，增量测试编译提速 80%+；补齐 24 个 crate 的 `clippy::too_many_lines` 门禁与 50 项架构红线。
+  - 修复微信自隐藏窗口在激活时假死的问题，并上线全新 NanoDock 官方网站源码与 1:1 交互演示。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.3.0-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.3.0-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.3.0 Release Notes
+
+## Major Features & Improvements
+
+- **All-New NanoIsland v3 Dynamic Island Suite (14 Modular Pages)**:
+  - Introduced **NanoIsland**, featuring Compact Pill, Edge Notch, and Detached Floating Window modes across 14 integrated pages (Media & Synced Lyrics, Per-App WASAPI Volume Mixer, File Drop Shelf, Clipboard History, Multi-Account IMAP Mail & OTP, Calendar & Todos, Health Rhythm, AI Quota & Coding Agent Approval Hub, System Performance, Wireless Peripherals, Network & Proxy, IM Wing Alerts, and Privacy Guard) with multiple visual styles (Liquid Glass, Classic, Obsidian, Cream, Cloud).
+  - Shipped **`nanodock-bridge.exe`** (bundled in both installer and portable packages) enabling Claude Code, Codex CLI, OpenCode, and long-running terminal commands to stream interactive approval cards and completion alerts to NanoIsland over a user-scoped Named Pipe.
+  - Refined Media & Synced Lyrics UX: upgraded the split lyrics panel to a **centered 5-line hierarchical view** (2 previous + highlighted active + 2 upcoming lines with automatic intro/outro fill and `±0.5s` sync offset), converted the Bar Lyrics toggle into a clean icon-only pill switch, centered the bottom transport controls symmetrically, and added a per-app WASAPI audio mixer.
+- **iGPU Optical Pipeline, Stage Manager & NanoIsland Performance Optimization**:
+  - Added `OPTICAL_FLAG_LOW_COST_IGPU` fast paths across `liquid_bridge.wgsl` and `liquid_glass.wgsl`, wired `has_live_lens_frame` (eliminating redundant double-blur overlap with `HostBackdropController`), `set_lens_cache_footprint`, and `set_animating` for smoother animations and lower GPU bandwidth on integrated graphics.
+  - Fixed detached island suppression restore, handoff timeout cursor cleanup, and `try_lock` coalescing; eliminated UI-thread synchronous disk writes via 200ms debounced async `ShellSettingsStore` persistence and lock-free async `ShelfService` snapshots.
+- **End-to-End P0 Security Hardening**:
+  - Hardened `nanosearch-svc` with a local fixed NTFS/ReFS volume whitelist (blocking UNC/raw device access), bounded `ERROR_PIPE_BUSY` recovery, and per-client `SubscribeUsn` deduplication/cap (32).
+  - Hardened `shell-appmgr` against path traversal, 8.3 short names, and reparse points; confined quarantine manifest restores; enforced two-phase protected registry restore checks (blocking IFEO/Winlogon/Services/Run); and pinned all system tools to absolute `System32` paths.
+  - Rewrote `bridge_server` with explicit overlapped I/O, timeouts, bounded payload reads, and fail-closed DACLs; enforced real-time streaming `ZipBombPolicy` across all archive codecs, controlled RAR extraction, and symlink/hardlink rejection in `shell-archive`.
+- **Architecture & Build Overhaul (Wave 1 + Official Website)**:
+  - Extracted `#![forbid(unsafe_code)]` L0 crates (`nano-core`, `nano-config` with `ArcSwap` lock-free config reads) and `shell-gpu-preview`, stripped `wgpu` from pure `shell-ui`, introduced `shell-app/src/lib.rs` cutting incremental test compile times by >80%, and enforced 50 automated architecture lints across the workspace.
+  - Fixed self-hidden WeChat windows freezing on reactivation and added the NanoDock official website with interactive 1:1 demos.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.3.0-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.3.0-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.2.6] - 2026-12-21
 
 # NanoDock v0.2.6 发布公告

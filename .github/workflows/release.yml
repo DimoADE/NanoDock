@@ -51,8 +51,11 @@ jobs:
         working-directory: rune-mac-shell
         run: |
           cargo clippy --workspace --tests -- -D warnings
+          cargo clippy --workspace --lib --bins --exclude shell-app -- -D warnings
           cargo test --workspace --no-run
           cargo test -p shell-app --test architecture_lints
+          cargo test -p nano-core
+          cargo test -p nano-config
           cargo test -p tray-tap-dll
           cargo test -p shell-widget-ir
           cargo test -p shell-widgets
@@ -73,9 +76,9 @@ jobs:
           cargo test -p shell-win32 --lib dock_store
           cargo test -p shell-win32 --lib replace_listener_tests
           cargo test -p shell-ui --lib
-          cargo test -p shell-app --bin shell-app updater::
-          cargo test -p shell-app --bin shell-app archive_window::tests::
-          cargo test -p shell-app --bin shell-app state::tests::runtime::
+          cargo test -p shell-app --lib updater::
+          cargo test -p shell-app --lib archive_window::tests::
+          cargo test -p shell-app --lib state::tests::runtime::
 
       - name: Build & Package NanoDock Installer, Portable Bundle & Update Manifest
         env:
