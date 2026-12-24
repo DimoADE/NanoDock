@@ -15,7 +15,7 @@ use super::super::notification_center::build_notification_center_state;
 
 fn should_use_nanoshot_from_control_center(runtime: &ShellRuntime) -> bool {
     let store = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let shot = &store.settings().preferences.shot;
@@ -33,7 +33,7 @@ fn run_legacy_fullscreen_capture() {
 }
 
 fn push_control_center_if_changed(runtime: &ShellRuntime, next_cc: ControlCenterState) {
-    runtime.popover_handle.update_if(move |state, _| match &state.content {
+    runtime.windows.popover_handle.update_if(move |state, _| match &state.content {
         PopoverContent::ControlCenter(cur) if *cur != next_cc => {
             state.update_control_center(next_cc);
             true
@@ -276,7 +276,7 @@ pub(super) fn wire_system_toggle_callbacks(
         let _ = rt_dnd.toggle_do_not_disturb();
         let next_cc = build_control_center_state(&rt_dnd);
         let next_nc = build_notification_center_state(&rt_dnd);
-        rt_dnd.popover_handle.update_if(move |state, _| match &state.content {
+        rt_dnd.windows.popover_handle.update_if(move |state, _| match &state.content {
             PopoverContent::ControlCenter(cur) if *cur != next_cc => {
                 state.update_control_center(next_cc);
                 true

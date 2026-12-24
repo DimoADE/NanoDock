@@ -1,0 +1,12 @@
+[package]
+name = "nano-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Layer 0 pure-Rust zero-Win32/zero-GPU four-locale i18n kernel and structured user-error translation for NanoDock."
+
+[dependencies]
+
+[lints]
+workspace = true

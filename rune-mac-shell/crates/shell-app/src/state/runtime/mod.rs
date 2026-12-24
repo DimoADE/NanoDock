@@ -4,6 +4,7 @@
 mod appmgr;
 mod archive;
 mod callbacks;
+mod compartments;
 mod foreground;
 mod init;
 mod island;
@@ -14,6 +15,7 @@ mod types;
 mod workers;
 
 pub use callbacks::register_updater_hooks;
+pub use compartments::{LegacyLateHooks, OsTelemetryStore, PersistenceStores, WindowRegistry};
 #[cfg(test)]
 pub(super) use init::quit_confirm_prompt_for_locale;
 pub use init::{system_to_ui_locale, ui_to_system_locale};

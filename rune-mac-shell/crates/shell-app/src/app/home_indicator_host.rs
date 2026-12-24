@@ -659,7 +659,7 @@ impl HomeIndicatorHost {
         let dock_hide_progress = runtime.dock_hide_progress();
         let dock_fs_hidden = fs_monitors.contains(&active_dock_hmon) && dock_hidden;
         let (enabled,style) = {
-            let Ok(store) = runtime.settings_store.try_lock() else {
+            let Ok(store) = runtime.stores.settings_store.try_lock() else {
                 return true;
             };
             let cfg = store.settings();

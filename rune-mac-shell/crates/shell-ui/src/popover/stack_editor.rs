@@ -438,7 +438,7 @@ fn render_stack_reorder_button(
             };
             if can_move {
                 let target_idx = if delta < 0 { active_idx - 1 } else { active_idx + 1 };
-                st.stack_editor_scroll.retarget(target_idx as f32);
+                st.retarget_stack_editor_scroll(target_idx as f32);
                 if let PopoverContent::StackEditor(inner) = &mut st.content
                     && active_idx < inner.entries.len()
                     && target_idx < inner.entries.len()
@@ -562,7 +562,7 @@ fn render_add_2x5_grid(
                         } else {
                             0
                         };
-                        st.stack_editor_scroll.retarget(next_idx as f32);
+                        st.retarget_stack_editor_scroll(next_idx as f32);
                         if let Some(cb) = &st.callbacks.on_stack_editor_action {
                             cb(StackEditorAction::AddWidget {
                                 card_id,

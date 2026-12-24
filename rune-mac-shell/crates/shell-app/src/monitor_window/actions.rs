@@ -339,7 +339,7 @@ fn spawn_reveal_executable(runtime: &Arc<ShellRuntime>, exe_path: String) {
         .spawn(move || {
             let path = Path::new(&exe_path);
             if rt.files_preferences().enabled
-                && std::sync::OnceLock::get(&rt.open_files_cb).is_some()
+                && std::sync::OnceLock::get(&rt.hooks.open_files_cb).is_some()
                 && let Some(dir) = path.parent()
                 && dir.is_dir()
             {
@@ -645,7 +645,7 @@ pub(crate) fn spawn_launch_native_taskmgr_bypass(runtime: &Arc<ShellRuntime>) {
 
 fn sync_takeover_ui_status(runtime: &ShellRuntime) {
     let hook_on = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()

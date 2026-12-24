@@ -30,7 +30,7 @@ impl DesktopSyncScheduler {
     }
 
     fn is_enabled(rt: &ShellRuntime) -> bool {
-        rt.settings_store
+        rt.stores.settings_store
             .lock()
             .map(|s| s.settings().preferences.dock_source == 1)
             .unwrap_or(false)
@@ -108,7 +108,7 @@ impl DesktopSyncScheduler {
                     continue;
                 }
                 let changed = {
-                    let mut store = rt_bg.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut store = rt_bg.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
                     match store.import_desktop_apps(desktop_apps) {
                         Ok(changed) => changed,
                         Err(err) => {

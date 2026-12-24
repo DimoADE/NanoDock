@@ -169,7 +169,7 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
         let apps_ui = Arc::clone(&apps_bd_sync);
         let hud_ui = Arc::clone(&hud_bd_sync);
         let rt_ui = Arc::clone(&rt_live);
-        rt_live.menubar_handle.update_if(move |_, _| {
+        rt_live.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut pop) = pop_ui.lock() {
                 pop.sync_reduce_transparency_backdrop(reduce_tp, &rt_ui);
             }
@@ -226,7 +226,7 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
                 }
                 .as_bool()
                 && rt.is_window_fan_open()
-                && rt.settings_store.lock().is_ok_and(|s| s.settings().dock_preview_fullscreen)
+                && rt.stores.settings_store.lock().is_ok_and(|s| s.settings().dock_preview_fullscreen)
         });
         shell_win32::window_preview::show_window_preview(rt.popover_hwnd(), source);
     });
@@ -295,7 +295,7 @@ fn wire_dock_click_and_trash_callbacks(
             None,
             &rt_click,
             &pop_for_dock_click,
-            &rt_click.dock_handle,
+            &rt_click.windows.dock_handle,
             &|| {
                 if let Ok(dc) = dock_comp_for_click.lock() {
                     let _ = dc.post_state_updated();
@@ -312,7 +312,7 @@ fn wire_dock_click_and_trash_callbacks(
             app_id,
             &rt_mid,
             &pop_mid,
-            &rt_mid.dock_handle,
+            &rt_mid.windows.dock_handle,
             &|| {
                 if let Ok(dc) = dock_comp_mid.lock() {
                     let _ = dc.post_state_updated();
@@ -340,7 +340,7 @@ fn wire_dock_click_and_trash_callbacks(
             return;
         }
         let rt_ui = Arc::clone(&rt_live);
-        rt_live.menubar_handle.update_if(move |_, _| {
+        rt_live.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = pop_live.lock() {
                 ctrl.refresh_recycle_bin_if_open(&rt_ui, &pop_live);
             }
@@ -359,7 +359,7 @@ fn wire_dock_click_and_trash_callbacks(
                     || rt_trash.is_dock_drag_active()
                     || rt_trash.take_dock_drag_click_suppressed()
                 {
-                    rt_trash.dock_handle.update(|state, _| {
+                    rt_trash.windows.dock_handle.update(|state, _| {
                         let _ = state.take_suppressed_click();
                     });
                     return;
@@ -424,7 +424,7 @@ fn wire_dock_drag_and_downloads_callbacks(
                     eprintln!("[shell-app] Dock set_pointer_drag_capture(true) failed: {err}");
                     rt_drag_cap.set_dock_drag_active(false);
                     rt_drag_cap.set_dock_drag_click_suppressed(false);
-                    rt_drag_cap.dock_handle.update(|state, _| {
+                    rt_drag_cap.windows.dock_handle.update(|state, _| {
                         state.cancel_drag();
                     });
                     rt_drag_cap.wake_dock_surface();
@@ -446,7 +446,7 @@ fn wire_dock_drag_and_downloads_callbacks(
                     || rt_dl_click.is_dock_drag_active()
                     || rt_dl_click.take_dock_drag_click_suppressed()
                 {
-                    rt_dl_click.dock_handle.update(|state, _| {
+                    rt_dl_click.windows.dock_handle.update(|state, _| {
                         let _ = state.take_suppressed_click();
                     });
                     return;
@@ -624,7 +624,7 @@ fn wire_nanoshot_controller(
         };
         let task_slot = Arc::new(Mutex::new(Some(task)));
         let task_ui = Arc::clone(&task_slot);
-        rt_live.menubar_handle.update_if(move |_, _| {
+        rt_live.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut guard) = task_ui.lock()
                 && let Some(job) = guard.take()
             {

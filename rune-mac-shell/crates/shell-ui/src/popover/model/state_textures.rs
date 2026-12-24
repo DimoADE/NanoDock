@@ -6,6 +6,7 @@ use rune::Pixels;
 use crate::state::load_straight_rgba;
 use crate::tokens::{DOWNLOADS_STACK_MAX_ITEMS, WINDOW_FAN_MAX_CARDS};
 
+use super::PopoverActiveRuntime;
 use super::content::{PopoverContent, RgbaImage};
 use super::state::PopoverState;
 
@@ -92,15 +93,7 @@ impl PopoverState {
     /// `photo_cache`, `gallery_drag_tree`) and large cached preview trees without altering
     /// `self.content` variant identity.
     pub fn clear_cached_textures(&mut self) {
-        self.clear_photo_cache();
-        self.window_fan_thumbs.clear();
-        self.window_fan_thumb_sigs.clear();
-        self.window_fan_icons.clear();
-        self.window_fan_icon_sigs.clear();
-        self.downloads_stack_icons.clear();
-        self.downloads_stack_icon_sigs.clear();
-        self.notification_icons.clear();
-        self.gallery_drag_tree = None;
+        self.active_runtime.clear_cached_textures();
         if let PopoverContent::WidgetGallery(gal) = &mut self.content {
             gal.preview_cache.clear();
             gal.active_drag = None;
@@ -113,64 +106,62 @@ impl PopoverState {
         self.clear_cached_textures();
         if !self.is_open {
             self.content = PopoverContent::default();
+            self.active_runtime = PopoverActiveRuntime::None;
         }
     }
 
     pub(crate) fn sync_window_fan_textures(&mut self) {
-        let PopoverContent::WindowFan { ref windows, .. } = self.content else {
-            self.window_fan_thumbs.clear();
-            self.window_fan_thumb_sigs.clear();
-            self.window_fan_icons.clear();
-            self.window_fan_icon_sigs.clear();
+        let (PopoverContent::WindowFan { windows, .. }, PopoverActiveRuntime::WindowFan(rt)) =
+            (&self.content, &mut self.active_runtime)
+        else {
+            if let PopoverActiveRuntime::WindowFan(rt) = &mut self.active_runtime {
+                rt.clear_textures();
+            }
             return;
         };
         let visible = &windows[..windows.len().min(WINDOW_FAN_MAX_CARDS)];
         let live_hwnds: HashSet<isize> = visible.iter().map(|c| c.hwnd).collect();
-        self.window_fan_thumbs
-            .retain(|hwnd, _| live_hwnds.contains(hwnd));
-        self.window_fan_thumb_sigs
-            .retain(|hwnd, _| live_hwnds.contains(hwnd));
-        self.window_fan_icons
-            .retain(|hwnd, _| live_hwnds.contains(hwnd));
-        self.window_fan_icon_sigs
-            .retain(|hwnd, _| live_hwnds.contains(hwnd));
+        rt.thumbs.retain(|hwnd, _| live_hwnds.contains(hwnd));
+        rt.thumb_sigs.retain(|hwnd, _| live_hwnds.contains(hwnd));
+        rt.icons.retain(|hwnd, _| live_hwnds.contains(hwnd));
+        rt.icon_sigs.retain(|hwnd, _| live_hwnds.contains(hwnd));
 
         for card in visible {
             if let Some(ref thumb) = card.thumbnail
                 && thumb.is_valid()
             {
                 let sig = rgba_image_sig(thumb);
-                if self.window_fan_thumb_sigs.get(&card.hwnd) != Some(&sig)
-                    || !self.window_fan_thumbs.contains_key(&card.hwnd)
+                if rt.thumb_sigs.get(&card.hwnd) != Some(&sig)
+                    || !rt.thumbs.contains_key(&card.hwnd)
                 {
-                    let px = self.window_fan_thumbs.entry(card.hwnd).or_default();
+                    let px = rt.thumbs.entry(card.hwnd).or_default();
                     px.set(thumb.width, thumb.height, thumb.rgba.clone());
-                    self.window_fan_thumb_sigs.insert(card.hwnd, sig);
+                    rt.thumb_sigs.insert(card.hwnd, sig);
                 }
             } else {
-                self.window_fan_thumbs.remove(&card.hwnd);
-                self.window_fan_thumb_sigs.remove(&card.hwnd);
+                rt.thumbs.remove(&card.hwnd);
+                rt.thumb_sigs.remove(&card.hwnd);
             }
 
             if let Some(ref icon_img) = card.app_icon
                 && icon_img.is_valid()
             {
                 let sig = rgba_image_sig(icon_img);
-                if self.window_fan_icon_sigs.get(&card.hwnd) != Some(&sig)
-                    || !self.window_fan_icons.contains_key(&card.hwnd)
+                if rt.icon_sigs.get(&card.hwnd) != Some(&sig)
+                    || !rt.icons.contains_key(&card.hwnd)
                 {
-                    let px = self.window_fan_icons.entry(card.hwnd).or_default();
+                    let px = rt.icons.entry(card.hwnd).or_default();
                     let _ = load_straight_rgba(
                         px,
                         icon_img.width,
                         icon_img.height,
                         icon_img.rgba.clone(),
                     );
-                    self.window_fan_icon_sigs.insert(card.hwnd, sig);
+                    rt.icon_sigs.insert(card.hwnd, sig);
                 }
             } else {
-                self.window_fan_icons.remove(&card.hwnd);
-                self.window_fan_icon_sigs.remove(&card.hwnd);
+                rt.icons.remove(&card.hwnd);
+                rt.icon_sigs.remove(&card.hwnd);
             }
         }
     }
@@ -227,34 +218,47 @@ impl PopoverState {
     /// Removes a closed window card from the active [`PopoverContent::WindowFan`] in place and
     /// returns the number of remaining visible cards.
     pub fn remove_window_fan_card(&mut self, hwnd: isize) -> usize {
-        let PopoverContent::WindowFan {
-            ref mut windows, ..
-        } = self.content
-        else {
-            return 0;
-        };
-        if let Some(pos) = windows.iter().position(|c| c.hwnd == hwnd) {
-            windows.remove(pos);
-            if pos < self.window_fan_lifts.len() {
-                self.window_fan_lifts.remove(pos);
+        let remaining = {
+            let PopoverContent::WindowFan {
+                ref mut windows, ..
+            } = self.content
+            else {
+                return 0;
+            };
+            let removed_pos = windows.iter().position(|c| c.hwnd == hwnd);
+            if let Some(pos) = removed_pos {
+                windows.remove(pos);
             }
-        }
-        self.window_fan_thumbs.remove(&hwnd);
-        self.window_fan_thumb_sigs.remove(&hwnd);
-        self.window_fan_icons.remove(&hwnd);
-        self.window_fan_icon_sigs.remove(&hwnd);
-        self.window_fan_hovered = None;
-        self.window_fan_top = None;
+            if let PopoverActiveRuntime::WindowFan(rt) = &mut self.active_runtime {
+                if let Some(pos) = removed_pos
+                    && pos < rt.lifts.len()
+                {
+                    rt.lifts.remove(pos);
+                }
+                rt.thumbs.remove(&hwnd);
+                rt.thumb_sigs.remove(&hwnd);
+                rt.icons.remove(&hwnd);
+                rt.icon_sigs.remove(&hwnd);
+                rt.hovered = None;
+                rt.top = None;
+            }
+            windows.len()
+        };
         if let Some(cb) = &self.on_window_fan_preview {
             cb(None);
         }
-        windows.len()
+        remaining
     }
 
     pub(crate) fn sync_downloads_stack_icons(&mut self) {
-        let PopoverContent::DownloadsStack { ref items, .. } = self.content else {
-            self.downloads_stack_icons.clear();
-            self.downloads_stack_icon_sigs.clear();
+        let (
+            PopoverContent::DownloadsStack { items, .. },
+            PopoverActiveRuntime::DownloadsStack(rt),
+        ) = (&self.content, &mut self.active_runtime)
+        else {
+            if let PopoverActiveRuntime::DownloadsStack(rt) = &mut self.active_runtime {
+                rt.clear_textures();
+            }
             return;
         };
         let visible = &items[..items.len().min(DOWNLOADS_STACK_MAX_ITEMS)];
@@ -264,10 +268,8 @@ impl PopoverState {
                 live_paths.insert(item.full_path.as_str());
             }
         }
-        self.downloads_stack_icons
-            .retain(|k, _| live_paths.contains(k.as_str()));
-        self.downloads_stack_icon_sigs
-            .retain(|k, _| live_paths.contains(k.as_str()));
+        rt.icons.retain(|k, _| live_paths.contains(k.as_str()));
+        rt.icon_sigs.retain(|k, _| live_paths.contains(k.as_str()));
 
         for item in visible {
             let Some(ref img) = item.icon else {
@@ -277,28 +279,30 @@ impl PopoverState {
                 continue;
             }
             let sig = rgba_image_sig(img);
-            if self.downloads_stack_icon_sigs.get(&item.full_path) == Some(&sig)
-                && self.downloads_stack_icons.contains_key(&item.full_path)
+            if rt.icon_sigs.get(&item.full_path) == Some(&sig)
+                && rt.icons.contains_key(&item.full_path)
             {
                 continue;
             }
-            let px = self
-                .downloads_stack_icons
-                .entry(item.full_path.clone())
-                .or_default();
+            let px = rt.icons.entry(item.full_path.clone()).or_default();
             if load_straight_rgba(px, img.width, img.height, img.rgba.clone()) {
-                self.downloads_stack_icon_sigs
-                    .insert(item.full_path.clone(), sig);
+                rt.icon_sigs.insert(item.full_path.clone(), sig);
             } else {
-                self.downloads_stack_icons.remove(&item.full_path);
-                self.downloads_stack_icon_sigs.remove(&item.full_path);
+                rt.icons.remove(&item.full_path);
+                rt.icon_sigs.remove(&item.full_path);
             }
         }
     }
 
     pub(crate) fn sync_notification_icons(&mut self) {
-        let PopoverContent::NotificationCenter(ref nc) = self.content else {
-            self.notification_icons.clear();
+        let (
+            PopoverContent::NotificationCenter(nc),
+            PopoverActiveRuntime::NotificationCenter(rt),
+        ) = (&self.content, &mut self.active_runtime)
+        else {
+            if let PopoverActiveRuntime::NotificationCenter(rt) = &mut self.active_runtime {
+                rt.icons.clear();
+            }
             return;
         };
         let mut live_keys: HashSet<&str> = HashSet::new();
@@ -307,8 +311,7 @@ impl PopoverState {
                 live_keys.insert(item.icon_key.as_str());
             }
         }
-        self.notification_icons
-            .retain(|k, _| live_keys.contains(k.as_str()));
+        rt.icons.retain(|k, _| live_keys.contains(k.as_str()));
 
         for item in &nc.items {
             if item.icon_key.is_empty() {
@@ -316,11 +319,11 @@ impl PopoverState {
             }
             if let Some(ref img) = item.icon
                 && img.is_valid()
-                && !self.notification_icons.contains_key(&item.icon_key)
+                && !rt.icons.contains_key(&item.icon_key)
             {
                 let px = Pixels::new();
                 if load_straight_rgba(&px, img.width, img.height, img.rgba.clone()) {
-                    self.notification_icons.insert(item.icon_key.clone(), px);
+                    rt.icons.insert(item.icon_key.clone(), px);
                 }
             }
         }

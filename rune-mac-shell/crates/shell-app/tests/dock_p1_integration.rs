@@ -332,7 +332,7 @@ fn recent_apps_quit_record_in_place_promotion_remove_and_pin_prune() {
     assert!(after_remove.iter().all(|e| e.app_id != "unpinned.notepad"));
 
     {
-        let mut pins_guard = fx.runtime.pin_store.lock().unwrap();
+        let mut pins_guard = fx.runtime.stores.pin_store.lock().unwrap();
         let _ = pins_guard.pin_app(make_pin("unpinned.calc", "Calculator"));
     }
     fx.runtime.prune_recents_matching_pins();
@@ -696,7 +696,7 @@ fn wallpaper_bottom_strip_luma_hysteresis_and_hshell_flash_debounce_peek() {
     // popping the Dock pill (`is_dock_attention_peek_active` stays false), and suppresses in fullscreen.
     assert!(fx.runtime.handle_window_flash_event_at(&bg_flash, 10_000));
     assert!(!fx.runtime.is_dock_attention_peek_active(10_000));
-    fx.runtime.dock_handle.update(|state, _| {
+    fx.runtime.windows.dock_handle.update(|state, _| {
         assert!(state.has_active_bounce());
     });
     fx.runtime.fullscreen_active.store(true, Ordering::Release);

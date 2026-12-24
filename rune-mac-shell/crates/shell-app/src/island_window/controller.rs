@@ -403,7 +403,7 @@ impl NanoIslandController {
             }
             runtime.refresh_finder_services();
             runtime.sync_island_plugin_mounts();
-            if let Some(cb) = std::sync::OnceLock::get(&runtime.shortcut_reload_cb) {
+            if let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.shortcut_reload_cb) {
                 cb();
             }
             let op = self.sync_preferences(&next, runtime, self_weak);
@@ -774,7 +774,7 @@ impl NanoIslandController {
         self.reduce_motion = runtime.effective_reduce_motion();
         self.locale = runtime.locale();
         self.blur_percent = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()

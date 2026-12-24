@@ -60,7 +60,7 @@ pub(super) fn tick_dock_migration_and_wake(mut ctx: DockMigrationTickCtx<'_>) {
         if ctx.migration_ctrl.is_migrating() {
             ctx.migration_ctrl.set_active_dock_monitor(rt_active_dock);
         }
-        let preferred=ctx.runtime.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.monitor;
+        let preferred=ctx.runtime.stores.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.monitor;
         if let Some(monitor)=ctx.topology.monitors().get(preferred as usize) {
             if monitor.hmonitor!=rt_active_dock {
                 ctx.runtime.schedule_multi_monitor_reconcile_immediate();
@@ -171,7 +171,7 @@ fn handle_dock_migration_action(
             let rt_close = Arc::clone(ctx.runtime);
             let pop_close = Arc::clone(ctx.popovers);
             let apps_close = Arc::clone(ctx.apps_launcher);
-            ctx.runtime.dock_handle.update(move |_, _| {
+            ctx.runtime.windows.dock_handle.update(move |_, _| {
                 if let Ok(mut ctrl) = pop_close.try_lock()
                     && rt_close.is_dock_popover_open()
                 {
@@ -190,7 +190,7 @@ fn handle_dock_migration_action(
                 .store(true, Ordering::Release);
             ctx.runtime.dock_peek_active.store(false, Ordering::Release);
             let dc_ui = Arc::clone(ctx.dock_compositor);
-            ctx.runtime.dock_handle.update(move |state, _| {
+            ctx.runtime.windows.dock_handle.update(move |state, _| {
                 state.start_migration_retract(duration_ms as u32);
                 if let Ok(mut dc) = dc_ui.lock() {
                     dc.set_auto_hidden(true);
@@ -296,7 +296,7 @@ fn wake_dock_on_current_monitor(ctx: &mut DockMigrationTickCtx<'_>) {
     ctx.runtime.set_dock_hide_progress(0.0);
     let dc_ui = Arc::clone(ctx.dock_compositor);
     let fs_now = ctx.ecology.cached_dock_fs;
-    ctx.runtime.dock_handle.update(move |state, _| {
+    ctx.runtime.windows.dock_handle.update(move |state, _| {
         let _stage = enter_ui_stage(UiStage::DockSync);
         let resting = state.current_resting_bounds();
         if let Ok(mut comp) = dc_ui.lock() {
@@ -320,7 +320,7 @@ fn recall_dock_to_target_monitor(
     if ctx.runtime.is_dock_popover_open() {
         let rt_close = Arc::clone(ctx.runtime);
         let pop_close = Arc::clone(ctx.popovers);
-        ctx.runtime.dock_handle.update(move |_, _| {
+        ctx.runtime.windows.dock_handle.update(move |_, _| {
             if rt_close.is_dock_popover_open()
                 && let Ok(mut ctrl) = pop_close.try_lock()
             {
@@ -331,7 +331,7 @@ fn recall_dock_to_target_monitor(
     if ctx.apps_launcher.try_lock().is_ok_and(|a| a.is_open()) {
         let rt_close = Arc::clone(ctx.runtime);
         let apps_close = Arc::clone(ctx.apps_launcher);
-        ctx.runtime.dock_handle.update(move |_, _| {
+        ctx.runtime.windows.dock_handle.update(move |_, _| {
             if let Ok(mut apps) = apps_close.try_lock()
                 && apps.is_open()
             {

@@ -129,7 +129,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn set_apps_launcher_handle(&self, handle: AppHandle<AppsLauncherState>) {
         *self
-            .apps_launcher_handle
+            .windows.apps_launcher_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
@@ -210,7 +210,7 @@ impl ShellRuntime {
         F: FnOnce(&mut AppsLauncherState) + Send + 'static,
     {
         let handle = self
-            .apps_launcher_handle
+            .windows.apps_launcher_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -222,7 +222,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn open_apps_launcher_window(&self) {
         if let Some(h) = self
-            .apps_launcher_handle
+            .windows.apps_launcher_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -238,7 +238,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn open_apps_launcher_window_at(&self, pos_px: (i32, i32)) {
         if let Some(h) = self
-            .apps_launcher_handle
+            .windows.apps_launcher_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -254,7 +254,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn prewarm_apps_launcher_window(&self) {
         if let Some(h) = self
-            .apps_launcher_handle
+            .windows.apps_launcher_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -266,7 +266,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn wake_apps_launcher_window(&self) {
         if let Some(h) = self
-            .apps_launcher_handle
+            .windows.apps_launcher_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -278,7 +278,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn hide_apps_launcher_window(&self) {
         if let Some(h) = self
-            .apps_launcher_handle
+            .windows.apps_launcher_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -290,7 +290,7 @@ impl ShellRuntime {
     /// Returns a cloned snapshot of recently launched Apps Launcher records (MRU, max 6).
     #[allow(dead_code)]
     pub fn apps_recent_records(&self) -> Vec<AppsRecentRecord> {
-        self.apps_recent_store
+        self.stores.apps_recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .items()
@@ -301,7 +301,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn record_apps_launcher_launch(&self, record: AppsRecentRecord) {
         let mut store = self
-            .apps_recent_store
+            .stores.apps_recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Err(err) = store.record_launch(record) {
@@ -313,7 +313,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn open_add_apps_dialog(self: &std::sync::Arc<Self>) {
         self.check_installed_apps_freshness_async();
-        let Some(handle) = std::sync::OnceLock::get(&self.add_apps_dialog).cloned() else {
+        let Some(handle) = std::sync::OnceLock::get(&self.windows.add_apps_dialog).cloned() else {
             return;
         };
         let locale = self.locale();
@@ -364,7 +364,7 @@ impl ShellRuntime {
 
         let (layout_path, per_page) = {
             let store = self
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let s = store.settings();

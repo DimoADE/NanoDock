@@ -126,7 +126,7 @@ impl ShellRuntime {
             out.push(primary);
         }
         let guard = self
-            .secondary_desktop_widgets_surfaces
+            .windows.secondary_desktop_widgets_surfaces
             .read()
             .unwrap_or_else(|e| e.into_inner());
         for (_, _, hwnd) in guard.values() {
@@ -147,7 +147,7 @@ impl ShellRuntime {
 
     /// Records the live top MenuBar window `HWND` and registers it in `own_hwnds`.
     pub fn set_menubar_hwnd(&self, hwnd: isize) {
-        self.menubar_hwnd.store(hwnd, Ordering::Release);
+        self.windows.menubar_hwnd.store(hwnd, Ordering::Release);
         self.register_own_hwnd(hwnd);
         self.sync_stage_manager_anchors();
     }
@@ -156,12 +156,12 @@ impl ShellRuntime {
     #[allow(dead_code)]
     #[inline]
     pub fn menubar_hwnd(&self) -> isize {
-        self.menubar_hwnd.load(Ordering::Acquire)
+        self.windows.menubar_hwnd.load(Ordering::Acquire)
     }
 
     /// Records the live bottom Dock window `HWND` and registers it in `own_hwnds`.
     pub fn set_dock_hwnd(&self, hwnd: isize) {
-        self.dock_hwnd.store(hwnd, Ordering::Release);
+        self.windows.dock_hwnd.store(hwnd, Ordering::Release);
         self.register_own_hwnd(hwnd);
         self.sync_stage_manager_anchors();
     }
@@ -170,7 +170,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     #[inline]
     pub fn dock_hwnd(&self) -> isize {
-        self.dock_hwnd.load(Ordering::Acquire)
+        self.windows.dock_hwnd.load(Ordering::Acquire)
     }
 
     /// Marks window state dirty so the read-only Smart Dodge poller refreshes immediately.

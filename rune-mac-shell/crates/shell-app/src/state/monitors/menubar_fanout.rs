@@ -37,7 +37,7 @@ impl ShellRuntime {
             });
         }
         let prev = self
-            .secondary_menubar_handles
+            .windows.secondary_menubar_handles
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(hmonitor, (handle, wake, hwnd))
@@ -57,7 +57,7 @@ impl ShellRuntime {
     pub fn set_secondary_menubar_hwnd(&self, hmonitor: isize, hwnd: isize) {
         let mut prev = 0;
         if let Some(entry) = self
-            .secondary_menubar_handles
+            .windows.secondary_menubar_handles
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(&hmonitor)
@@ -78,7 +78,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn unregister_secondary_menubar_handle(&self, hmonitor: isize) {
         let removed_hwnd = self
-            .secondary_menubar_handles
+            .windows.secondary_menubar_handles
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&hmonitor)
@@ -93,7 +93,7 @@ impl ShellRuntime {
     /// Returns the number of registered non-primary `MenuBar` instances.
     #[inline]
     pub fn secondary_menubar_count(&self) -> usize {
-        self.secondary_menubar_handles
+        self.windows.secondary_menubar_handles
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()
@@ -103,7 +103,7 @@ impl ShellRuntime {
     pub fn menubar_hwnd_for_monitor(&self, monitor_id: isize) -> isize {
         if monitor_id != 0 && monitor_id != self.primary_monitor_id.load(Ordering::Acquire) {
             let guard = self
-                .secondary_menubar_handles
+                .windows.secondary_menubar_handles
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((_, _, hwnd)) = guard.get(&monitor_id)
@@ -125,7 +125,7 @@ impl ShellRuntime {
             out.push((self.primary_monitor_id(), primary_hwnd));
         }
         let guard = self
-            .secondary_menubar_handles
+            .windows.secondary_menubar_handles
             .read()
             .unwrap_or_else(|e| e.into_inner());
         for (&hmon, (_, _, hwnd)) in guard.iter() {
@@ -148,7 +148,7 @@ impl ShellRuntime {
     pub(crate) fn snapshot_secondary_menubar_handles(
         &self,
     ) -> Vec<(isize, AppHandle<MenuBarState>, SurfaceWakeFn, isize)> {
-        self.secondary_menubar_handles
+        self.windows.secondary_menubar_handles
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -176,7 +176,7 @@ impl ShellRuntime {
         }
         let primary_id = self.primary_monitor_id.load(Ordering::Acquire);
         let primary_active = primary_id == 0 || hmonitor == primary_id;
-        self.menubar_handle.update_if(move |state, tx| {
+        self.windows.menubar_handle.update_if(move |state, tx| {
             let mut dirty = false;
             if state.monitor_id != primary_id {
                 let prev_id = state.monitor_id;
@@ -221,7 +221,7 @@ impl ShellRuntime {
         F: FnMut(&mut MenuBarState) + Send + Sync + Clone + 'static,
     {
         let mut f_primary = f.clone();
-        self.menubar_handle.update(move |state, _| {
+        self.windows.menubar_handle.update(move |state, _| {
             f_primary(state);
         });
         for (_, handle, wake, _) in self.snapshot_secondary_menubar_handles() {
@@ -244,7 +244,7 @@ impl ShellRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        self.menubar_handle.update_if(move |state, _| {
+        self.windows.menubar_handle.update_if(move |state, _| {
             let changed = f_primary(state);
             if changed && let Some(wake) = primary_wake {
                 wake();
@@ -269,7 +269,7 @@ impl ShellRuntime {
         F: FnMut(&mut MenuBarState, &mut Tx) -> bool + Send + Sync + Clone + 'static,
     {
         let mut f_primary = f.clone();
-        self.menubar_handle
+        self.windows.menubar_handle
             .update_if(move |state, tx| f_primary(state, tx));
         for (_, handle, wake, _) in self.snapshot_secondary_menubar_handles() {
             let mut f_sec = f.clone();

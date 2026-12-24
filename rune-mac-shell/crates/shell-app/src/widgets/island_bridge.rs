@@ -97,7 +97,7 @@ pub(crate) fn apply_gallery_island_update(rt: &ShellRuntime, next: GalleryIsland
     }
     rt.sync_island_preferences();
     if before.island.enabled != after.island.enabled
-        && let Some(cb) = std::sync::OnceLock::get(&rt.shortcut_reload_cb)
+        && let Some(cb) = std::sync::OnceLock::get(&rt.hooks.shortcut_reload_cb)
     {
         cb();
     }

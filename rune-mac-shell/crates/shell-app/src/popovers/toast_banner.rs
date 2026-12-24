@@ -43,7 +43,7 @@ fn refresh_notification_center_if_open(
     }
     let rt_nc = Arc::clone(runtime);
     let pop_nc = Arc::clone(popovers);
-    runtime.popover_handle.update(move |state, _| {
+    runtime.windows.popover_handle.update(move |state, _| {
         let _stage = enter_ui_stage(UiStage::StatusApply);
         if let Ok(mut ctrl) = pop_nc.try_lock() {
             ctrl.refresh_open_notification_center_in_place_with_state(
@@ -830,7 +830,7 @@ pub fn handle_incoming_wpn_event(
 ) {
     match &event {
         WpnEvent::Added(notif) | WpnEvent::Updated(notif) => {
-            if !runtime.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.allows_notification(&notif.aumid,&notif.app_name) {
+            if !runtime.stores.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.allows_notification(&notif.aumid,&notif.app_name) {
                 return;
             }
             let sys_item = wpn_notification_to_system_item_on_mta(notif);
@@ -926,7 +926,7 @@ pub fn handle_incoming_tray_balloon(
     let synthetic_id = allocate_tray_balloon_id();
     match convert_shell_tray_balloon_event(&event, synthetic_id) {
         TrayBalloonAction::Show(notif) => {
-            if !runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner())
+            if !runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner())
                 .settings().preferences.allows_notification(&notif.aumid, &notif.app_name) {
                 return;
             }

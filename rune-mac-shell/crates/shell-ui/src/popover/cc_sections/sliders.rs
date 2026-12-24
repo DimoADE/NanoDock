@@ -62,14 +62,16 @@ fn render_mute_button(
     let mute_disc = mute_disc
         .hit()
         .on_hover_change(|state: &mut PopoverState, hovered: bool, tx: &mut Tx| {
-            if hovered {
-                if state.cc_hovered_circle != Some(ControlCenterSheetKind::Sound) {
-                    state.cc_hovered_circle = Some(ControlCenterSheetKind::Sound);
+            if let Some(rt) = state.cc_runtime_mut() {
+                if hovered {
+                    if rt.hovered_circle != Some(ControlCenterSheetKind::Sound) {
+                        rt.hovered_circle = Some(ControlCenterSheetKind::Sound);
+                        tx.instant();
+                    }
+                } else if rt.hovered_circle == Some(ControlCenterSheetKind::Sound) {
+                    rt.hovered_circle = None;
                     tx.instant();
                 }
-            } else if state.cc_hovered_circle == Some(ControlCenterSheetKind::Sound) {
-                state.cc_hovered_circle = None;
-                tx.instant();
             }
         })
         .on_drag(|state: &mut PopoverState, d: &mut Drag, tx: &mut Tx| {
@@ -157,13 +159,17 @@ fn render_volume_slider(
             }
             if d.phase == Phase::Up {
                 state.active_slider_drag = false;
-                state.active_slider_target = None;
+                if let Some(rt) = state.cc_runtime_mut() {
+                    rt.active_slider_target = None;
+                }
                 if d.cancelled() {
                     return;
                 }
             } else {
                 state.active_slider_drag = true;
-                state.active_slider_target = Some(ControlCenterSliderKind::Volume);
+                if let Some(rt) = state.cc_runtime_mut() {
+                    rt.active_slider_target = Some(ControlCenterSliderKind::Volume);
+                }
             }
             let min_center = THUMB_INSET + POINTER_THUMB_SIZE * 0.5;
             let span = (d.w - POINTER_THUMB_SIZE - THUMB_INSET * 2.0).max(1.0);
@@ -279,14 +285,16 @@ fn render_sound_header_row(
         })
         .hit()
         .on_hover_change(|state: &mut PopoverState, hovered: bool, tx: &mut Tx| {
-            if hovered {
-                if state.cc_hovered_outer != Some(ControlCenterSheetKind::Sound) {
-                    state.cc_hovered_outer = Some(ControlCenterSheetKind::Sound);
+            if let Some(rt) = state.cc_runtime_mut() {
+                if hovered {
+                    if rt.hovered_outer != Some(ControlCenterSheetKind::Sound) {
+                        rt.hovered_outer = Some(ControlCenterSheetKind::Sound);
+                        tx.instant();
+                    }
+                } else if rt.hovered_outer == Some(ControlCenterSheetKind::Sound) {
+                    rt.hovered_outer = None;
                     tx.instant();
                 }
-            } else if state.cc_hovered_outer == Some(ControlCenterSheetKind::Sound) {
-                state.cc_hovered_outer = None;
-                tx.instant();
             }
         })
         .on_drag(|state: &mut PopoverState, d: &mut Drag, tx: &mut Tx| {
@@ -335,15 +343,17 @@ pub(super) fn build_sound_card(
     let volume_dragging =
         ctx.lock_other_controls && ctx.active_slider_target != Some(ControlCenterSliderKind::Brightness);
 
-    let mute_hovered = s.cc_hovered_circle == Some(ControlCenterSheetKind::Sound)
+    let cc_rt = s.cc_runtime();
+    let mute_hovered = cc_rt.and_then(|rt| rt.hovered_circle) == Some(ControlCenterSheetKind::Sound)
         && !ctx.sheet_open
         && !ctx.lock_other_controls;
-    let sound_header_hovered = s.cc_hovered_outer == Some(ControlCenterSheetKind::Sound)
-        && s.cc_hovered_circle != Some(ControlCenterSheetKind::Sound)
+    let sound_header_hovered = cc_rt.and_then(|rt| rt.hovered_outer)
+        == Some(ControlCenterSheetKind::Sound)
+        && cc_rt.and_then(|rt| rt.hovered_circle) != Some(ControlCenterSheetKind::Sound)
         && !ctx.sheet_open
         && !ctx.lock_other_controls;
-    let sound_pull_dy = s
-        .cc_pull_preview
+    let sound_pull_dy = cc_rt
+        .and_then(|rt| rt.pull_preview)
         .filter(|(k, _)| *k == ControlCenterSheetKind::Sound)
         .map(|(_, dy)| dy)
         .unwrap_or(0.0);
@@ -405,10 +415,12 @@ pub(super) fn build_sound_card(
             .on_layout_tx(|state: &mut PopoverState, rect: [f32; 4], tx: &mut Tx| {
                 if rect[2] > 0.5 && rect[3] > 0.5 {
                     let m = state.shadow_margin_dip.max(0.0);
-                    state.cc_row_rects_dip.insert(
-                        ControlCenterSheetKind::Sound,
-                        [rect[0] - m, rect[1] - m, rect[2], rect[3]],
-                    );
+                    if let Some(rt) = state.cc_runtime_mut() {
+                        rt.row_rects_dip.insert(
+                            ControlCenterSheetKind::Sound,
+                            [rect[0] - m, rect[1] - m, rect[2], rect[3]],
+                        );
+                    }
                 }
                 tx.live_only();
             })
@@ -462,13 +474,17 @@ fn render_brightness_slider(
             }
             if d.phase == Phase::Up {
                 state.active_slider_drag = false;
-                state.active_slider_target = None;
+                if let Some(rt) = state.cc_runtime_mut() {
+                    rt.active_slider_target = None;
+                }
                 if d.cancelled() {
                     return;
                 }
             } else {
                 state.active_slider_drag = true;
-                state.active_slider_target = Some(ControlCenterSliderKind::Brightness);
+                if let Some(rt) = state.cc_runtime_mut() {
+                    rt.active_slider_target = Some(ControlCenterSliderKind::Brightness);
+                }
             }
             let min_center = THUMB_INSET + POINTER_THUMB_SIZE * 0.5;
             let span = (d.w - POINTER_THUMB_SIZE - THUMB_INSET * 2.0).max(1.0);

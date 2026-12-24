@@ -424,7 +424,7 @@ fn apply_pending_dock_reposition_phase1(
     if !cloaked_for_migration {
         // Same-monitor in-place update without cross-monitor cloak: apply UI state immediately.
         let rt_snap = Arc::clone(runtime);
-        runtime.dock_handle.update(move |state, _| {
+        runtime.windows.dock_handle.update(move |state, _| {
             state.set_pixel_scale(live_scale);
             state.set_orientation(target_orientation);
             state.set_monitor_width_dip(mw);
@@ -575,7 +575,7 @@ fn apply_pending_dock_dpi_sync_phase2(
         let mw = sync_meta.target_monitor_width_dip;
         let target_orientation = sync_meta.target_orientation;
         let post_action = sync_meta.post_action;
-        runtime.dock_handle.update(move |state, _| {
+        runtime.windows.dock_handle.update(move |state, _| {
             state.set_pixel_scale(reconciled_scale);
             state.set_orientation(target_orientation);
             state.set_monitor_width_dip(mw);
@@ -586,7 +586,7 @@ fn apply_pending_dock_dpi_sync_phase2(
                 dc.mark_migration_sync_ready();
             }
         });
-        runtime.dock_handle.wake();
+        runtime.windows.dock_handle.wake();
     } else if let Ok(mut dc) = dc_arc.lock() {
         dc.finish_migration_uncloak_if_ready(false);
     }

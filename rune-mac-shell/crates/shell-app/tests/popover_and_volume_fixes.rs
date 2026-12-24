@@ -134,7 +134,7 @@ fn control_center_diagonal_500_step_volume_sweep_blocks_stale_polls_focus_and_hu
     let initial_focus = rt.is_do_not_disturb();
     rt.apply_user_volume_input(0.84, true);
     assert_eq!(
-        rt.last_system_status
+        rt.telemetry.last_system_status
             .read()
             .unwrap()
             .volume_percent,
@@ -238,7 +238,7 @@ fn control_center_diagonal_500_step_volume_sweep_blocks_stale_polls_focus_and_hu
         rt.apply_user_volume_input(scalar, true);
 
         let cur_vol = rt
-            .last_system_status
+            .telemetry.last_system_status
             .read()
             .unwrap()
             .volume_percent
@@ -261,10 +261,10 @@ fn control_center_diagonal_500_step_volume_sweep_blocks_stale_polls_focus_and_hu
             "step {step}: stale COM poll accepted during VolumeSlider drag"
         );
         assert_eq!(
-            rt.last_system_status.read().unwrap().volume_percent,
+            rt.telemetry.last_system_status.read().unwrap().volume_percent,
             Some(cur_vol)
         );
-        assert!(!rt.last_system_status.read().unwrap().is_muted);
+        assert!(!rt.telemetry.last_system_status.read().unwrap().is_muted);
 
         // Moving or clicking over Focus during a slider drag must leave it unchanged.
         if step % 100 == 50 {
@@ -302,7 +302,7 @@ fn control_center_diagonal_500_step_volume_sweep_blocks_stale_polls_focus_and_hu
     // Within 300ms post-release, stale polled COM readbacks like 7% are STILL rejected.
     assert!(!rt.accept_polled_system_volume(7, true));
     assert_eq!(
-        rt.last_system_status.read().unwrap().volume_percent,
+        rt.telemetry.last_system_status.read().unwrap().volume_percent,
         Some(68)
     );
     let snap_ov = rt.volume_override_snapshot();
@@ -946,7 +946,7 @@ fn notification_center_grouping_icons_expand_group_dismiss_and_clear_all_end_to_
     };
 
     {
-        let mut guard = rt.last_notifications.write().unwrap();
+        let mut guard = rt.telemetry.last_notifications.write().unwrap();
         guard.source = shell_app::os_services::NotificationDataSource::WinRtListener;
         guard.items = vec![
             make_item(

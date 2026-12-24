@@ -233,7 +233,7 @@ impl AppsLauncherController {
         runtime: &ShellRuntime,
     ) -> (shell_win32::dock_store::Preferences, GlobalSurfaceStyle) {
         let store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let settings = store.settings();

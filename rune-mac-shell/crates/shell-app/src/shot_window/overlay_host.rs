@@ -130,7 +130,7 @@ impl OverlaySessionHost {
 
         let blur_percent = self
             .runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()

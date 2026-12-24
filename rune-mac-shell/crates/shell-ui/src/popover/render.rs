@@ -96,9 +96,11 @@ pub fn popover_poll(s: &mut PopoverState, now: f64, tx: &mut rune::Tx) -> bool {
     }
 
     // Expire transient `"Copied"` feedback badge in Wired floating sheet (zero spinning wakeups).
-    if let Some((_, expiry)) = s.cc_copied_ip_flash {
+    if let Some(cc_rt) = s.cc_runtime_mut()
+        && let Some((_, expiry)) = cc_rt.copied_ip_flash
+    {
         if now >= expiry {
-            s.cc_copied_ip_flash = None;
+            cc_rt.copied_ip_flash = None;
             needs_rebuild = true;
         } else {
             tx.wake_at(expiry);
@@ -364,16 +366,20 @@ fn build_popover_body(
         PopoverContent::NetworkMenu(net) => {
             network_menu_body(s, net, dark, scale, motion_profile)
         }
-        PopoverContent::NotificationCenter(nc) => notification_center_body(
-            s,
-            nc,
-            &s.notification_icons,
-            dark,
-            s.surface_style(),
-            s.reduce_transparency,
-            motion_profile,
-            s.callbacks.on_widget_node_action.clone(),
-        ),
+        PopoverContent::NotificationCenter(nc) => {
+            let empty_icons = std::collections::HashMap::new();
+            let icons = s.notification_runtime().map_or(&empty_icons, |rt| &rt.icons);
+            notification_center_body(
+                s,
+                nc,
+                icons,
+                dark,
+                s.surface_style(),
+                s.reduce_transparency,
+                motion_profile,
+                s.callbacks.on_widget_node_action.clone(),
+            )
+        }
         PopoverContent::Battery(bat) => {
             battery_popover_body(bat, dark, scale, s.surface_style(), s.reduce_transparency)
         }
@@ -395,16 +401,20 @@ fn build_popover_body(
             items,
             error_or_empty_hint,
             locale,
-        } => downloads_stack_body(
-            *presentation,
-            folder_title,
-            folder_path,
-            items,
-            &s.downloads_stack_icons,
-            error_or_empty_hint.as_deref(),
-            *locale,
-            dark,
-        ),
+        } => {
+            let empty_icons = std::collections::HashMap::new();
+            let icons = s.downloads_stack_runtime().map_or(&empty_icons, |rt| &rt.icons);
+            downloads_stack_body(
+                *presentation,
+                folder_title,
+                folder_path,
+                items,
+                icons,
+                error_or_empty_hint.as_deref(),
+                *locale,
+                dark,
+            )
+        }
         PopoverContent::WindowFan {
             app_id,
             app_name,
@@ -553,7 +563,7 @@ pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
         cfg.opacity_spring,
         cfg.content_open_anim,
     );
-    let card = if s.drag_out_dimmed {
+    let card = if s.drag_out_dimmed() {
         card.opacity(0.16)
     } else {
         card

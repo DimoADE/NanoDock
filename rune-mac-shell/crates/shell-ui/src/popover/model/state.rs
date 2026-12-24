@@ -1,8 +1,6 @@
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 
-use rune::{Live, Pixels, TextEdit, Tx};
+use rune::{Live, TextEdit, Tx};
 
 use crate::i18n::UiLocale;
 use crate::motion::{
@@ -11,8 +9,8 @@ use crate::motion::{
 use crate::motion_config::MotionConfig;
 use crate::tokens::{WINDOW_FAN_ARC_DEFAULT_ASPECT, WINDOW_FAN_MAX_CARDS};
 
-use super::state_motion::{StackEditorSlotLive, WindowFanCardLive};
-use super::state_textures::{CachedTextureSig, rgba_image_sig};
+use super::PopoverActiveRuntime;
+use super::state_textures::rgba_image_sig;
 
 use super::super::battery::BatteryPopoverState;
 use super::super::hit_test::hit_test_window_fan_card_with_motion;
@@ -27,9 +25,7 @@ use super::content::{
     PopoverCallbacks, PopoverContent, PopoverMenuActionCallback, RgbaImage,
     popover_corner_radius_dip,
 };
-use super::control_center::{
-    CcRowGestureState, ControlCenterSheetKind, ControlCenterSliderKind, ControlCenterState,
-};
+use super::control_center::{ControlCenterSheetKind, ControlCenterState};
 use super::menu_items::{MenuConfirmFlash, MenuSubmenuSide, PopoverSubmenuChangedCallback};
 
 /// Complete state owned by the shared `PopoverWindow` Rune surface.
@@ -67,30 +63,6 @@ pub struct PopoverState {
     pub(crate) sheet_anim: AnalyticSpring1D,
     pub(crate) sheet_last_step_now: f64,
     pub(crate) sheet_push_up_dy: f32,
-    pub(crate) cc_row_rects_dip: HashMap<ControlCenterSheetKind, [f32; 4]>,
-    pub(crate) cc_hovered_circle: Option<ControlCenterSheetKind>,
-    pub(crate) cc_hovered_outer: Option<ControlCenterSheetKind>,
-    pub(crate) cc_pressed_circle: Option<ControlCenterSheetKind>,
-    pub(crate) cc_row_gesture: Option<CcRowGestureState>,
-    pub(crate) cc_pull_preview: Option<(ControlCenterSheetKind, f32)>,
-    pub(crate) cc_copied_ip_flash: Option<(String, f64)>,
-    pub(crate) wifi_password_target_ssid: Option<String>,
-    pub(crate) wifi_password_target_security: String,
-    pub(crate) wifi_password_target_cipher: String,
-    pub(crate) wifi_password_target_guid: u128,
-    pub(crate) wifi_password_edit: TextEdit,
-    pub(crate) widget_settings_edit: TextEdit,
-    pub(crate) widget_settings_edit_alt: TextEdit,
-    pub(crate) gallery_search_edit: TextEdit,
-    pub(crate) gallery_scroll_bits: Arc<(AtomicU32, AtomicU32)>,
-    pub(crate) stack_editor_scroll: AnalyticSpring1D,
-    pub(crate) stack_wheel_cooldown_until: f64,
-    pub(crate) drag_out_dimmed: bool,
-    pub(crate) photo_cache: HashMap<String, Pixels>,
-    pub(crate) photo_cache_order: std::collections::VecDeque<String>,
-    pub(crate) wifi_password_revealed: bool,
-    pub(crate) wifi_password_error: Option<String>,
-    pub(crate) active_slider_target: Option<ControlCenterSliderKind>,
     pub(crate) open_generation: u64,
     pub(crate) hover_switch_instant: bool,
     pub(crate) confirm_flash: Option<MenuConfirmFlash>,
@@ -104,29 +76,13 @@ pub struct PopoverState {
     pub(crate) on_window_fan_maximize: Option<WindowFanSelectCallback>,
     pub(crate) on_window_fan_close: Option<WindowFanCloseCallback>,
     pub(crate) on_submenu_changed: Option<PopoverSubmenuChangedCallback>,
-    pub(crate) window_fan_thumbs: HashMap<isize, Pixels>,
-    pub(crate) window_fan_thumb_sigs: HashMap<isize, CachedTextureSig>,
-    pub(crate) window_fan_icons: HashMap<isize, Pixels>,
-    pub(crate) window_fan_icon_sigs: HashMap<isize, CachedTextureSig>,
-    pub(crate) downloads_stack_icons: HashMap<String, Pixels>,
-    pub(crate) downloads_stack_icon_sigs: HashMap<String, CachedTextureSig>,
-    pub(crate) window_fan_open: AnalyticSpring1D,
-    pub(crate) window_fan_lifts: Vec<AnalyticSpring1D>,
-    pub(crate) window_fan_live: Vec<WindowFanCardLive>,
-    pub(crate) stack_editor_live: HashMap<u64, StackEditorSlotLive>,
-    pub(crate) window_fan_hovered: Option<usize>,
-    pub(crate) window_fan_top: Option<usize>,
-    pub(crate) window_fan_last_step_now: f64,
-    pub(crate) notification_icons: HashMap<String, Pixels>,
-    pub(crate) nc_scroll_y_bits: Arc<AtomicU32>,
-    pub(crate) nc_visible_range: (usize, usize),
     pub(crate) sheet_live_offset: Live<[f32; 2]>,
     pub(crate) sheet_live_scale: Live<f32>,
     pub(crate) sheet_live_opacity: Live<f32>,
     pub(crate) bento_live_opacity: Live<f32>,
     pub(crate) bento_live_scale: Live<f32>,
-    pub(crate) gallery_drag_offset: Live<[f32; 2]>,
-    pub(crate) gallery_drag_tree: Option<Arc<shell_widget_ir::WidgetTree>>,
+    /// Mutually exclusive per-popover runtime compartment synchronized with [`Self::content`].
+    pub(crate) active_runtime: PopoverActiveRuntime,
 }
 
 impl Default for PopoverState {
@@ -155,19 +111,7 @@ impl PopoverState {
             | PopoverContent::WindowFan { locale, .. } => *locale,
             PopoverContent::Menu { .. } | PopoverContent::Tooltip(_) => UiLocale::default(),
         };
-        let mut pw_edit = TextEdit::default();
-        pw_edit.set_single_line(true);
-        pw_edit.set_secure(true);
-        let mut settings_edit = TextEdit::default();
-        settings_edit.set_single_line(true);
-        let mut settings_edit_alt = TextEdit::default();
-        settings_edit_alt.set_single_line(true);
-        let mut gallery_edit = TextEdit::default();
-        gallery_edit.set_single_line(true);
-        let stack_init = match &content {
-            PopoverContent::StackEditor(ed) => ed.active_index as f32,
-            _ => 0.0,
-        };
+        let active_runtime = PopoverActiveRuntime::for_content(&content);
         let mut st = Self {
             content,
             is_open: false,
@@ -197,33 +141,6 @@ impl PopoverState {
             sheet_anim: AnalyticSpring1D::with_tolerance(0.0, 0.005, 0.05),
             sheet_last_step_now: 0.0,
             sheet_push_up_dy: 0.0,
-            cc_row_rects_dip: HashMap::new(),
-            cc_hovered_circle: None,
-            cc_hovered_outer: None,
-            cc_pressed_circle: None,
-            cc_row_gesture: None,
-            cc_pull_preview: None,
-            cc_copied_ip_flash: None,
-            wifi_password_target_ssid: None,
-            wifi_password_target_security: String::new(),
-            wifi_password_target_cipher: String::new(),
-            wifi_password_target_guid: 0,
-            wifi_password_edit: pw_edit,
-            widget_settings_edit: settings_edit,
-            widget_settings_edit_alt: settings_edit_alt,
-            gallery_search_edit: gallery_edit,
-            gallery_scroll_bits: Arc::new((
-                AtomicU32::new(0.0_f32.to_bits()),
-                AtomicU32::new(420.0_f32.to_bits()),
-            )),
-            stack_editor_scroll: AnalyticSpring1D::with_tolerance(stack_init, 0.005, 0.02),
-            stack_wheel_cooldown_until: 0.0,
-            drag_out_dimmed: false,
-            photo_cache: HashMap::new(),
-            photo_cache_order: std::collections::VecDeque::new(),
-            wifi_password_revealed: false,
-            wifi_password_error: None,
-            active_slider_target: None,
             open_generation: 0,
             hover_switch_instant: false,
             confirm_flash: None,
@@ -237,29 +154,12 @@ impl PopoverState {
             on_window_fan_maximize: None,
             on_window_fan_close: None,
             on_submenu_changed: None,
-            window_fan_thumbs: HashMap::new(),
-            window_fan_thumb_sigs: HashMap::new(),
-            window_fan_icons: HashMap::new(),
-            window_fan_icon_sigs: HashMap::new(),
-            downloads_stack_icons: HashMap::new(),
-            downloads_stack_icon_sigs: HashMap::new(),
-            window_fan_open: AnalyticSpring1D::normalized(1.0),
-            window_fan_lifts: Vec::new(),
-            window_fan_live: Vec::new(),
-            stack_editor_live: HashMap::new(),
-            window_fan_hovered: None,
-            window_fan_top: None,
-            window_fan_last_step_now: 0.0,
-            notification_icons: HashMap::new(),
-            nc_scroll_y_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
-            nc_visible_range: (0, 20),
             sheet_live_offset: Live::new([0.0, 0.0]),
             sheet_live_scale: Live::new(1.0),
             sheet_live_opacity: Live::new(1.0),
             bento_live_opacity: Live::new(1.0),
             bento_live_scale: Live::new(1.0),
-            gallery_drag_offset: Live::new([0.0, 0.0]),
-            gallery_drag_tree: None,
+            active_runtime,
         };
         st.sync_window_fan_textures();
         st.sync_window_fan_motion_slots(false);
@@ -346,9 +246,16 @@ impl PopoverState {
         if !thumbnail.is_valid() {
             return false;
         }
-        let PopoverContent::WindowFan {
-            ref mut windows, ..
-        } = self.content
+        if !matches!(self.content, PopoverContent::WindowFan { .. }) {
+            return false;
+        }
+        if !matches!(self.active_runtime, PopoverActiveRuntime::WindowFan(_)) {
+            self.active_runtime = PopoverActiveRuntime::WindowFan(Box::default());
+        }
+        let (
+            PopoverContent::WindowFan { windows, .. },
+            PopoverActiveRuntime::WindowFan(rt),
+        ) = (&mut self.content, &mut self.active_runtime)
         else {
             return false;
         };
@@ -356,12 +263,10 @@ impl PopoverState {
             return false;
         };
         let sig = rgba_image_sig(&thumbnail);
-        if self.window_fan_thumb_sigs.get(&hwnd) != Some(&sig)
-            || !self.window_fan_thumbs.contains_key(&hwnd)
-        {
-            let px = self.window_fan_thumbs.entry(hwnd).or_default();
+        if rt.thumb_sigs.get(&hwnd) != Some(&sig) || !rt.thumbs.contains_key(&hwnd) {
+            let px = rt.thumbs.entry(hwnd).or_default();
             px.set(thumbnail.width, thumbnail.height, thumbnail.rgba.clone());
-            self.window_fan_thumb_sigs.insert(hwnd, sig);
+            rt.thumb_sigs.insert(hwnd, sig);
         }
         if card.aspect_ratio_milli.is_none() && card.thumbnail.is_none() {
             card.aspect_ratio_milli = Some((WINDOW_FAN_ARC_DEFAULT_ASPECT * 1000.0).round() as u16);
@@ -374,17 +279,21 @@ impl PopoverState {
     /// Replaces the card list of an already-open [`PopoverContent::WindowFan`] in place while
     /// preserving active textures and avoiding entrance re-animation.
     pub fn update_window_fan_cards(&mut self, next_windows: Vec<WindowFanCard>) -> bool {
+        let hovered = self.window_fan_runtime().and_then(|rt| rt.hovered);
         let PopoverContent::WindowFan {
             ref mut windows, ..
         } = self.content
         else {
             return false;
         };
-        let hover_changed = self.window_fan_hovered.is_some_and(|index| {
+        let hover_changed = hovered.is_some_and(|index| {
             windows.get(index).map(|card| card.hwnd)
                 != next_windows.get(index).map(|card| card.hwnd)
         });
         *windows = next_windows;
+        if !matches!(self.active_runtime, PopoverActiveRuntime::WindowFan(_)) {
+            self.active_runtime = PopoverActiveRuntime::WindowFan(Box::default());
+        }
         if hover_changed {
             self.clear_window_fan_hover(None);
         }
@@ -402,17 +311,19 @@ impl PopoverState {
     ) -> Option<WindowFanCardHit> {
         let m = self.shadow_margin_dip.max(0.0);
         let lifts = self.window_fan_lifts_pos();
+        let top = self.window_fan_runtime().and_then(|rt| rt.top);
         hit_test_window_fan_card_with_motion(
             &self.content,
             &lifts,
-            self.window_fan_top,
+            top,
             local_x_dip - m,
             local_y_dip - m,
         )
     }
 
     pub(crate) fn window_fan_lifts_pos(&self) -> Vec<f32> {
-        self.window_fan_lifts.iter().map(|s| s.pos).collect()
+        self.window_fan_runtime()
+            .map_or_else(Vec::new, |rt| rt.lifts.iter().map(|s| s.pos).collect())
     }
 
     fn sync_window_fan_motion_slots(&mut self, reset_open: bool) {
@@ -423,34 +334,37 @@ impl PopoverState {
             PopoverContent::WindowFan { windows, .. } => windows.len().min(WINDOW_FAN_MAX_CARDS),
             _ => 0,
         };
+        let reduce_motion = self.reduce_motion;
+        let Some(rt) = self.window_fan_runtime_mut() else {
+            return;
+        };
         if count == 0 {
-            self.window_fan_lifts.clear();
-            self.window_fan_live.clear();
-            self.window_fan_hovered = None;
-            self.window_fan_top = None;
-            self.window_fan_last_step_now = 0.0;
-            self.window_fan_open.snap_to(1.0);
+            rt.lifts.clear();
+            rt.live.clear();
+            rt.hovered = None;
+            rt.top = None;
+            rt.last_step_now = 0.0;
+            rt.open.snap_to(1.0);
             return;
         }
         if reset_open {
-            self.window_fan_hovered = None;
-            self.window_fan_top = None;
-            self.window_fan_last_step_now = 0.0;
-            self.window_fan_lifts = vec![AnalyticSpring1D::normalized(0.0); count];
-            if self.reduce_motion {
-                self.window_fan_open.snap_to(1.0);
+            rt.hovered = None;
+            rt.top = None;
+            rt.last_step_now = 0.0;
+            rt.lifts = vec![AnalyticSpring1D::normalized(0.0); count];
+            if reduce_motion {
+                rt.open.snap_to(1.0);
             } else {
-                self.window_fan_open.snap_to(0.0);
-                self.window_fan_open.retarget(1.0);
+                rt.open.snap_to(0.0);
+                rt.open.retarget(1.0);
             }
         } else {
-            self.window_fan_lifts
-                .resize(count, AnalyticSpring1D::normalized(0.0));
-            if self.window_fan_hovered.is_some_and(|i| i >= count) {
-                self.window_fan_hovered = None;
+            rt.lifts.resize(count, AnalyticSpring1D::normalized(0.0));
+            if rt.hovered.is_some_and(|i| i >= count) {
+                rt.hovered = None;
             }
-            if self.window_fan_top.is_some_and(|i| i >= count) {
-                self.window_fan_top = None;
+            if rt.top.is_some_and(|i| i >= count) {
+                rt.top = None;
             }
         }
         self.sync_window_fan_live_handles();
@@ -463,31 +377,38 @@ impl PopoverState {
         stage_y_dip: f32,
         tx: Option<&mut Tx>,
     ) -> bool {
-        let PopoverContent::WindowFan { ref windows, .. } = self.content else {
-            return false;
+        let cur_hovered = self.window_fan_runtime().and_then(|rt| rt.hovered);
+        let (next, preview_hwnd) = {
+            let PopoverContent::WindowFan { ref windows, .. } = self.content else {
+                return false;
+            };
+            let visible = &windows[..windows.len().min(WINDOW_FAN_MAX_CARDS)];
+            if visible.is_empty() {
+                return false;
+            }
+            let layout = compute_window_fan_arc_layout(visible);
+            let lifts = self.window_fan_lifts_pos();
+            let next = hover_card_at(&layout, &lifts, cur_hovered, stage_x_dip, stage_y_dip);
+            if next == cur_hovered {
+                return false;
+            }
+            (next, next.map(|index| visible[index].hwnd))
         };
-        let visible = &windows[..windows.len().min(WINDOW_FAN_MAX_CARDS)];
-        if visible.is_empty() {
-            return false;
+        let reduce_motion = self.reduce_motion;
+        if let Some(rt) = self.window_fan_runtime_mut() {
+            rt.hovered = next;
+            if let Some(i) = next {
+                rt.top = Some(i);
+            }
+            for (i, spring) in rt.lifts.iter_mut().enumerate() {
+                let target = if next == Some(i) { 1.0 } else { 0.0 };
+                spring.set_target_with_motion(target, reduce_motion);
+            }
+            rt.last_step_now = 0.0;
         }
-        let layout = compute_window_fan_arc_layout(visible);
-        let lifts = self.window_fan_lifts_pos();
-        let next = hover_card_at(&layout, &lifts, self.window_fan_hovered, stage_x_dip, stage_y_dip);
-        if next == self.window_fan_hovered {
-            return false;
-        }
-        self.window_fan_hovered = next;
         if let Some(preview) = &self.on_window_fan_preview {
-            preview(next.map(|index| visible[index].hwnd));
+            preview(preview_hwnd);
         }
-        if let Some(i) = next {
-            self.window_fan_top = Some(i);
-        }
-        for (i, spring) in self.window_fan_lifts.iter_mut().enumerate() {
-            let target = if next == Some(i) { 1.0 } else { 0.0 };
-            spring.set_target_with_motion(target, self.reduce_motion);
-        }
-        self.window_fan_last_step_now = 0.0;
         if let Some(t) = tx {
             t.wake_after(std::time::Duration::ZERO);
         }
@@ -496,18 +417,21 @@ impl PopoverState {
 
     /// Clears hover focus inside [`PopoverContent::WindowFan`] while letting elevated `top` settle.
     pub fn clear_window_fan_hover(&mut self, tx: Option<&mut Tx>) -> bool {
-        if self.window_fan_hovered.is_none() {
+        if self.window_fan_runtime().and_then(|rt| rt.hovered).is_none() {
             return false;
         }
-        self.window_fan_hovered = None;
+        let reduce_motion = self.reduce_motion;
+        if let Some(rt) = self.window_fan_runtime_mut() {
+            rt.hovered = None;
+            for spring in &mut rt.lifts {
+                spring.set_target_with_motion(0.0, reduce_motion);
+            }
+            if reduce_motion {
+                rt.top = None;
+            }
+        }
         if let Some(preview) = &self.on_window_fan_preview {
             preview(None);
-        }
-        for spring in &mut self.window_fan_lifts {
-            spring.set_target_with_motion(0.0, self.reduce_motion);
-        }
-        if self.reduce_motion {
-            self.window_fan_top = None;
         }
         if let Some(t) = tx {
             t.wake_after(std::time::Duration::ZERO);
@@ -518,12 +442,14 @@ impl PopoverState {
     /// Snaps a specific fan card to its lifted & top-ordered hover state (for snapshot scenes).
     pub fn snap_window_fan_hovered_for_scene(&mut self, idx: Option<usize>) {
         self.snap_open_settled();
-        let count = self.window_fan_lifts.len();
-        let valid = idx.filter(|&i| i < count);
-        self.window_fan_hovered = valid;
-        self.window_fan_top = valid;
-        for (i, spring) in self.window_fan_lifts.iter_mut().enumerate() {
-            spring.snap_to(if valid == Some(i) { 1.0 } else { 0.0 });
+        if let Some(rt) = self.window_fan_runtime_mut() {
+            let count = rt.lifts.len();
+            let valid = idx.filter(|&i| i < count);
+            rt.hovered = valid;
+            rt.top = valid;
+            for (i, spring) in rt.lifts.iter_mut().enumerate() {
+                spring.snap_to(if valid == Some(i) { 1.0 } else { 0.0 });
+            }
         }
         self.sync_window_fan_live_handles();
     }
@@ -534,9 +460,12 @@ impl PopoverState {
         if reduce_motion {
             self.enter_scale.snap(1.0);
             self.content_opacity.snap(1.0);
-            self.window_fan_open.snap_to(1.0);
-            for (i, spring) in self.window_fan_lifts.iter_mut().enumerate() {
-                spring.snap_to(if self.window_fan_hovered == Some(i) { 1.0 } else { 0.0 });
+            if let Some(rt) = self.window_fan_runtime_mut() {
+                rt.open.snap_to(1.0);
+                let hovered = rt.hovered;
+                for (i, spring) in rt.lifts.iter_mut().enumerate() {
+                    spring.snap_to(if hovered == Some(i) { 1.0 } else { 0.0 });
+                }
             }
             self.sync_window_fan_live_handles();
         }
@@ -568,24 +497,33 @@ impl PopoverState {
             PopoverContent::AboutPc(about) => self.locale = about.locale,
             PopoverContent::WidgetGallery(gal) => {
                 self.locale = gal.locale;
-                self.gallery_search_edit = TextEdit::new(&gal.search_query);
-                self.gallery_search_edit.set_single_line(true);
+                if let Some(rt) = self.widget_gallery_runtime_mut() {
+                    rt.search_edit = TextEdit::new(&gal.search_query);
+                    rt.search_edit.set_single_line(true);
+                }
             }
             PopoverContent::StackEditor(ed) => {
                 self.locale = ed.locale;
-                self.stack_editor_scroll.snap_to(ed.active_index as f32);
+                if let Some(rt) = self.stack_editor_runtime_mut() {
+                    rt.scroll.snap_to(ed.active_index as f32);
+                }
             }
             PopoverContent::WidgetInspector(insp) => self.locale = insp.locale,
             PopoverContent::WidgetSettings(ws) => {
                 self.locale = ws.locale;
-                self.widget_settings_edit = TextEdit::new(
-                    ws.settings.get("caption").map(String::as_str).unwrap_or(""),
-                );
-                self.widget_settings_edit.set_single_line(true);
-                self.widget_settings_edit_alt = TextEdit::new(
-                    ws.settings.get("photo_dir").map(String::as_str).unwrap_or(""),
-                );
-                self.widget_settings_edit_alt.set_single_line(true);
+                if let Some(rt) = self.widget_settings_runtime_mut() {
+                    rt.edit = TextEdit::new(
+                        ws.settings.get("caption").map(String::as_str).unwrap_or(""),
+                    );
+                    rt.edit.set_single_line(true);
+                    rt.edit_alt = TextEdit::new(
+                        ws.settings
+                            .get("photo_dir")
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                    );
+                    rt.edit_alt.set_single_line(true);
+                }
             }
             PopoverContent::VolumeHud { locale, .. }
             | PopoverContent::DownloadsStack { locale, .. }
@@ -598,24 +536,19 @@ impl PopoverState {
     /// (`SPRING_PANEL_POP` `0.96 -> 1.0` for Control Center / About PC, `TRANSITION_MENU_OPEN`
     /// `0.08s` for dropdown menus, or pure opacity fade without spatial scale when `reduce_motion` is true).
     pub fn open(&mut self, content: PopoverContent) {
+        self.clear_window_fan_hover(None);
         self.flush_confirm_flash_action();
-        self.sync_incoming_content_state(&content);
-        self.drag_out_dimmed = false;
         self.hover_switch_instant = false;
         self.confirm_flash = None;
         self.hovered_menu_index = None;
         self.open_submenu_index = None;
         self.hovered_submenu_item_index = None;
         self.active_slider_drag = false;
-        self.active_slider_target = None;
         self.volume_slider_card_rect_dip = None;
         self.reset_cc_sheet_state(false);
+        self.active_runtime = PopoverActiveRuntime::for_content(&content);
+        self.sync_incoming_content_state(&content);
         self.content = content;
-        self.gallery_drag_tree = None;
-        self.nc_scroll_y_bits
-            .store(0.0_f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        self.nc_visible_range = (0, 20);
-        self.sync_photo_cache_for_content();
         self.sync_window_fan_textures();
         self.sync_window_fan_motion_slots(true);
         self.sync_stack_editor_live_handles();
@@ -654,26 +587,43 @@ impl PopoverState {
     /// Seamlessly replaces the popover's content in-place while already open (e.g. macOS MenuBar
     /// Hover-to-Switch or moving between tray tooltips) with `0.00s` instant cut.
     pub fn switch_content(&mut self, content: PopoverContent) {
+        let same_variant =
+            std::mem::discriminant(&self.content) == std::mem::discriminant(&content);
         self.flush_confirm_flash_action();
-        self.sync_incoming_content_state(&content);
-        self.drag_out_dimmed = false;
+        if !same_variant {
+            self.clear_window_fan_hover(None);
+        }
         self.hover_switch_instant = true;
         self.confirm_flash = None;
         self.hovered_menu_index = None;
         self.open_submenu_index = None;
         self.hovered_submenu_item_index = None;
         self.active_slider_drag = false;
-        self.active_slider_target = None;
-        if !matches!(content, PopoverContent::ControlCenter(_)) {
+        if let Some(cc_rt) = self.cc_runtime_mut() {
+            cc_rt.active_slider_target = None;
+        }
+        if !same_variant {
             self.volume_slider_card_rect_dip = None;
             self.reset_cc_sheet_state(true);
+            self.active_runtime = PopoverActiveRuntime::for_content(&content);
+        } else if !self.active_runtime.matches_content(&content) {
+            self.active_runtime = PopoverActiveRuntime::for_content(&content);
         }
+        self.sync_incoming_content_state(&content);
         self.content = content;
-        self.gallery_drag_tree = None;
-        self.nc_scroll_y_bits
-            .store(0.0_f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        self.nc_visible_range = (0, 20);
-        self.sync_photo_cache_for_content();
+        if let Some(gal_rt) = self.widget_gallery_runtime_mut() {
+            gal_rt.drag_out_dimmed = false;
+            gal_rt.drag_tree = None;
+        }
+        if let Some(se_rt) = self.stack_editor_runtime_mut() {
+            se_rt.drag_out_dimmed = false;
+        }
+        if let Some(nc_rt) = self.notification_runtime_mut() {
+            nc_rt
+                .scroll_y_bits
+                .store(0.0_f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            nc_rt.visible_range = (0, 20);
+        }
         self.sync_window_fan_textures();
         self.sync_window_fan_motion_slots(true);
         self.sync_stack_editor_live_handles();
@@ -683,8 +633,10 @@ impl PopoverState {
         self.enter_scale.snap(1.0);
         self.enter_opacity.snap(1.0);
         self.content_opacity.snap(1.0);
-        self.window_fan_open.snap_to(1.0);
-        self.window_fan_last_step_now = 0.0;
+        if let Some(fan_rt) = self.window_fan_runtime_mut() {
+            fan_rt.open.snap_to(1.0);
+            fan_rt.last_step_now = 0.0;
+        }
         self.sync_window_fan_live_handles();
         self.sync_stack_editor_live_handles();
     }
@@ -693,18 +645,17 @@ impl PopoverState {
     pub fn close(&mut self) {
         self.clear_window_fan_hover(None);
         self.flush_confirm_flash_action();
+        self.reset_cc_sheet_state(true);
         self.clear_cached_textures();
+        self.active_runtime = PopoverActiveRuntime::None;
         self.is_open = false;
-        self.drag_out_dimmed = false;
         self.hover_switch_instant = false;
         self.confirm_flash = None;
         self.hovered_menu_index = None;
         self.open_submenu_index = None;
         self.hovered_submenu_item_index = None;
         self.active_slider_drag = false;
-        self.active_slider_target = None;
         self.volume_slider_card_rect_dip = None;
-        self.reset_cc_sheet_state(true);
         let target_scale = if self.reduce_motion {
             1.0
         } else {
@@ -725,18 +676,17 @@ impl PopoverState {
     pub fn hard_hide(&mut self) {
         self.clear_window_fan_hover(None);
         self.flush_confirm_flash_action();
+        self.reset_cc_sheet_state(true);
         self.clear_cached_textures();
+        self.active_runtime = PopoverActiveRuntime::None;
         self.is_open = false;
-        self.drag_out_dimmed = false;
         self.hover_switch_instant = false;
         self.confirm_flash = None;
         self.hovered_menu_index = None;
         self.open_submenu_index = None;
         self.hovered_submenu_item_index = None;
         self.active_slider_drag = false;
-        self.active_slider_target = None;
         self.volume_slider_card_rect_dip = None;
-        self.reset_cc_sheet_state(true);
         self.enter_scale.snap(1.0);
         self.enter_opacity.snap(0.0);
         self.content_opacity.snap(0.0);
@@ -756,7 +706,9 @@ impl PopoverState {
 
     /// Snaps the entrance spring directly to its settled pose (`scale = 1.0`, `opacity = 1.0`).
     pub fn snap_open_settled(&mut self) {
-        self.sync_photo_cache_for_content();
+        if !self.active_runtime.matches_content(&self.content) {
+            self.active_runtime = PopoverActiveRuntime::for_content(&self.content);
+        }
         self.sync_window_fan_textures();
         self.sync_downloads_stack_icons();
         self.sync_notification_icons();
@@ -766,12 +718,16 @@ impl PopoverState {
         self.open_submenu_index = None;
         self.hovered_submenu_item_index = None;
         self.active_slider_drag = false;
-        self.active_slider_target = None;
+        if let Some(cc_rt) = self.cc_runtime_mut() {
+            cc_rt.active_slider_target = None;
+        }
         self.enter_scale.snap(1.0);
         self.enter_opacity.snap(1.0);
         self.content_opacity.snap(1.0);
-        self.window_fan_open.snap_to(1.0);
-        self.window_fan_last_step_now = 0.0;
+        if let Some(fan_rt) = self.window_fan_runtime_mut() {
+            fan_rt.open.snap_to(1.0);
+            fan_rt.last_step_now = 0.0;
+        }
         self.sync_window_fan_live_handles();
         self.sync_stack_editor_live_handles();
     }
@@ -782,6 +738,9 @@ impl PopoverState {
         if matches!(self.content, PopoverContent::ControlCenter(_)) {
             self.locale = next.locale;
             self.content = PopoverContent::ControlCenter(next);
+            if !matches!(self.active_runtime, PopoverActiveRuntime::ControlCenter(_)) {
+                self.active_runtime = PopoverActiveRuntime::ControlCenter(Box::default());
+            }
         }
     }
 
@@ -791,6 +750,9 @@ impl PopoverState {
         if let PopoverContent::NetworkMenu(ref mut net) = self.content {
             self.locale = next_cc.locale;
             net.cc = next_cc;
+            if !matches!(self.active_runtime, PopoverActiveRuntime::ControlCenter(_)) {
+                self.active_runtime = PopoverActiveRuntime::ControlCenter(Box::default());
+            }
         }
     }
 
@@ -799,6 +761,12 @@ impl PopoverState {
         if matches!(self.content, PopoverContent::NotificationCenter(_)) {
             self.locale = next.locale;
             self.content = PopoverContent::NotificationCenter(next);
+            if !matches!(
+                self.active_runtime,
+                PopoverActiveRuntime::NotificationCenter(_)
+            ) {
+                self.active_runtime = PopoverActiveRuntime::NotificationCenter(Box::default());
+            }
             self.sync_notification_icons();
         }
     }
@@ -920,7 +888,7 @@ impl PopoverState {
         if matches!(
             self.content,
             PopoverContent::ControlCenter(_) | PopoverContent::NetworkMenu(_)
-        ) && self.wifi_password_target_ssid.is_some()
+        ) && self.is_wifi_password_open()
         {
             self.close_wifi_password(true);
             return true;
@@ -936,19 +904,21 @@ impl PopoverState {
 
     /// Updates cross-window drag dimming on the popover card; returns `true` when changed.
     pub fn set_drag_out_dimmed(&mut self, dimmed: bool) -> bool {
-        let changed = self.drag_out_dimmed != dimmed;
-        self.drag_out_dimmed = dimmed;
-        changed
+        self.active_runtime.set_drag_out_dimmed(dimmed)
     }
 
     /// Snaps the visual Stack Editor carousel spring directly to `index`.
     pub fn snap_stack_editor_scroll(&mut self, index: f32) {
-        self.stack_editor_scroll.snap_to(index);
+        if let Some(rt) = self.stack_editor_runtime_mut() {
+            rt.scroll.snap_to(index);
+        }
         self.sync_stack_editor_live_handles();
     }
 
     /// Animates the visual Stack Editor carousel spring toward `index`.
     pub fn retarget_stack_editor_scroll(&mut self, index: f32) {
-        self.stack_editor_scroll.retarget(index);
+        if let Some(rt) = self.stack_editor_runtime_mut() {
+            rt.scroll.retarget(index);
+        }
     }
 }

@@ -430,7 +430,7 @@ impl IslandModuleHub {
         }
         let is_online = self
             .upgrade_runtime()
-            .and_then(|rt| rt.last_network_status.read().ok().map(|n| n.connected))
+            .and_then(|rt| rt.telemetry.last_network_status.read().ok().map(|n| n.connected))
             .unwrap_or(true);
         let state_arc = Arc::clone(&self.state);
         let rtt_arc = Arc::clone(&self.network_rtt);

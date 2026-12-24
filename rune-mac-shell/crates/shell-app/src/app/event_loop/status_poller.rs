@@ -58,6 +58,7 @@ pub(crate) fn spawn_status_and_media_poller(
                 let _media_woken = runtime.take_media_refresh_requested();
 
                 poll_deferred_tooltip_release(&runtime, &popovers);
+                let _ = runtime.drain_app_commands(64);
                 runtime.refresh_dock_progress(false);
                 sync_status_clock_tick(&runtime, locale, &mut last_clock_sig);
 
@@ -153,7 +154,7 @@ fn poll_deferred_tooltip_release(
     {
         let rt_tip = Arc::clone(runtime);
         let pop_tip = Arc::clone(popovers);
-        runtime.popover_handle.update_if(move |_, _| {
+        runtime.windows.popover_handle.update_if(move |_, _| {
             let _stage = enter_ui_stage(UiStage::WindowLifecycle);
             rt_tip
                 .tooltip_release_ui_pending
@@ -185,7 +186,7 @@ fn sync_status_clock_tick(
     }
     {
         let mut guard = runtime
-            .last_system_status
+            .telemetry.last_system_status
             .write()
             .unwrap_or_else(|e| e.into_inner());
         guard.formatted_datetime.clone_from(&formatted_datetime);
@@ -199,14 +200,14 @@ fn sync_status_clock_tick(
         let active_locale = runtime.locale();
         let latest = Arc::new(
             runtime
-                .last_system_status
+                .telemetry.last_system_status
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
         );
         let rt_primary = Arc::clone(runtime);
         let latest_primary = Arc::clone(&latest);
-        runtime.menubar_handle.update_if(move |state, tx| {
+        runtime.windows.menubar_handle.update_if(move |state, tx| {
             let _stage = enter_ui_stage(UiStage::StatusApply);
             rt_primary.status_ui_pending.store(false, Ordering::Release);
             apply_system_status_live(state, &latest_primary, active_locale, tx)
@@ -229,7 +230,7 @@ fn poll_control_center_telemetry(
     locale: UiLocale,
 ) {
     if !runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -241,7 +242,7 @@ fn poll_control_center_telemetry(
     let telemetry = get_system_status_for_locale(ui_to_system_locale(locale));
     {
         let mut guard = runtime
-            .last_system_status
+            .telemetry.last_system_status
             .write()
             .unwrap_or_else(|e| e.into_inner());
         guard.memory_load_percent = telemetry.memory_load_percent;
@@ -254,7 +255,7 @@ fn poll_control_center_telemetry(
 
 fn sync_desktop_apps(runtime: &ShellRuntime, previous: &mut Vec<Option<std::time::SystemTime>>) {
     let uses_desktop = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -292,10 +293,10 @@ fn has_any_overlay_open(runtime: &ShellRuntime) -> bool {
         || runtime.menubar_popover_open.load(Ordering::Acquire)
         || runtime.is_apps_launcher_open()
         || runtime.spotlight_hwnd() != 0
-        || !runtime.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-        || !runtime.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-        || std::sync::OnceLock::get(&runtime.widget_gallery).is_some_and(|w| w.is_visible())
-        || std::sync::OnceLock::get(&runtime.add_apps_dialog).is_some_and(|w| w.is_visible())
-        || std::sync::OnceLock::get(&runtime.onboarding_window).is_some_and(|w| w.is_visible())
-        || std::sync::OnceLock::get(&runtime.update_prompt_window).is_some_and(|w| w.is_visible())
+        || !runtime.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || !runtime.windows.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || std::sync::OnceLock::get(&runtime.windows.widget_gallery).is_some_and(|w| w.is_visible())
+        || std::sync::OnceLock::get(&runtime.windows.add_apps_dialog).is_some_and(|w| w.is_visible())
+        || std::sync::OnceLock::get(&runtime.windows.onboarding_window).is_some_and(|w| w.is_visible())
+        || std::sync::OnceLock::get(&runtime.windows.update_prompt_window).is_some_and(|w| w.is_visible())
 }

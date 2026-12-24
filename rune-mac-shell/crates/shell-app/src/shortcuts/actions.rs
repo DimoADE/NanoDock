@@ -22,7 +22,7 @@ use crate::state::{ShellRuntime, ShotTriggerAction};
 fn resolve_radial_controller(
     runtime: &ShellRuntime,
 ) -> Option<&Mutex<RadialMenuController>> {
-    OnceLock::get(&runtime.radial_menu_controller)?
+    OnceLock::get(&runtime.hooks.radial_menu_controller)?
         .downcast_ref::<Mutex<RadialMenuController>>()
 }
 
@@ -104,7 +104,7 @@ pub(crate) fn trigger_instant_action(
 
 fn trigger_shot_if_enabled(runtime: &Arc<ShellRuntime>, action: ShotTriggerAction) {
     let enabled = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -147,7 +147,7 @@ fn trigger_open_notifications(
     let rt = Arc::clone(runtime);
     let pop = Arc::clone(popovers);
     let spot = Arc::clone(spotlight);
-    runtime.menubar_handle.update_if(move |_, _| {
+    runtime.windows.menubar_handle.update_if(move |_, _| {
         toggle_notification_center_from_hotkey(&rt, &pop, &spot);
         false
     });
@@ -161,14 +161,14 @@ fn trigger_open_spotlight(
     let rt = Arc::clone(runtime);
     let pop = Arc::clone(popovers);
     let spot = Arc::clone(spotlight);
-    runtime.spotlight_handle.update(move |state, _| {
+    runtime.windows.spotlight_handle.update(move |state, _| {
         let _ = SpotlightController::trigger_with_state(&spot, None, state, &rt, &pop);
     });
 }
 
 fn trigger_open_files(runtime: &Arc<ShellRuntime>) {
     if runtime.files_preferences().enabled
-        && let Some(cb) = OnceLock::get(&runtime.open_files_cb)
+        && let Some(cb) = OnceLock::get(&runtime.hooks.open_files_cb)
     {
         cb(None);
     } else {

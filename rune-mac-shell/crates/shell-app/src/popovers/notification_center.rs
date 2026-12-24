@@ -16,7 +16,7 @@ pub fn build_notification_center_state(runtime: &ShellRuntime) -> NotificationCe
     let mut ws = runtime.widget_summary_snapshot();
     let (glass_tinted, frosted_cards,prefs) = {
         let store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let cfg = store.settings();
@@ -33,7 +33,7 @@ pub fn build_notification_center_state(runtime: &ShellRuntime) -> NotificationCe
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let snap = runtime
-        .last_notifications
+        .telemetry.last_notifications
         .read()
         .unwrap_or_else(|e| e.into_inner());
     let items = snap
@@ -113,7 +113,7 @@ pub(super) fn kickoff_notification_center_async_refresh(
         if rt_warm.is_notification_center_open() {
             let rt_ui = Arc::clone(&rt_warm);
             let pop_ui = Arc::clone(&pop_warm);
-            rt_warm.popover_handle.update(move |state, _| {
+            rt_warm.windows.popover_handle.update(move |state, _| {
                 if let Ok(mut ctrl) = pop_ui.try_lock() {
                     ctrl.refresh_open_notification_center_in_place_with_state(
                         Some(state),

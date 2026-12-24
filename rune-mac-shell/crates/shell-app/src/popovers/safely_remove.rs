@@ -122,7 +122,7 @@ pub fn kickoff_safely_remove_scan(
         });
         let rt_ui = Arc::clone(&rt_bg);
         let pop_ui = Arc::clone(&pop_bg);
-        rt_bg.menubar_handle.update_if(move |_, _| {
+        rt_bg.windows.menubar_handle.update_if(move |_, _| {
             if SAFELY_REMOVE_REQ_GEN.load(Ordering::Acquire) != req {
                 return false;
             }
@@ -155,7 +155,7 @@ pub fn handle_safely_remove_action(
 ) {
     match action {
         SafelyRemoveAction::Refresh => {
-            runtime.popover_handle.update(|st, _| {
+            runtime.windows.popover_handle.update(|st, _| {
                 if let PopoverContent::SafelyRemove(sr) = &mut st.content {
                     sr.loading = true;
                     sr.feedback = None;
@@ -188,7 +188,7 @@ pub fn handle_safely_remove_action(
         }
         SafelyRemoveAction::Eject(device_instance_id) => {
             let id_mark = device_instance_id.clone();
-            runtime.popover_handle.update(move |st, _| {
+            runtime.windows.popover_handle.update(move |st, _| {
                 if let PopoverContent::SafelyRemove(sr) = &mut st.content {
                     sr.feedback = None;
                     for dev in &mut sr.devices {

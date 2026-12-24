@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use nano_i18n::AppUserError;
 use shell_ui::{ControlCenterSheetKind, NetworkMenuTab, PopoverCallbacks, PopoverContent};
 use shell_win32::{DragTarget, MenuSessionEvent, copy_text_to_clipboard, open_settings_uri};
 
@@ -25,18 +26,18 @@ pub(super) fn wire_wired_callbacks(
                 crate::os_services::EthernetToggleResult::Success(snap) => {
                     {
                         let mut guard = rt_done
-                            .last_ethernet_status
+                            .telemetry.last_ethernet_status
                             .write()
                             .unwrap_or_else(|e| e.into_inner());
                         *guard = snap;
                     }
                     rt_done.sync_menubar_network_icon();
                     *rt_done
-                        .cc_wired_permission_hint
+                        .telemetry.cc_wired_permission_hint
                         .write()
                         .unwrap_or_else(|e| e.into_inner()) = None;
                     let next_cc = build_control_center_state(&rt_done);
-                    rt_done.popover_handle.update(move |state, _| {
+                    rt_done.windows.popover_handle.update(move |state, _| {
                         state.update_control_center(next_cc.clone());
                         state.update_network_menu(next_cc);
                     });
@@ -45,11 +46,11 @@ pub(super) fn wire_wired_callbacks(
                 | crate::os_services::EthernetToggleResult::Failed(_) => {
                     let hint = rt_done.locale().strings().cc_wired_admin_hint.to_string();
                     *rt_done
-                        .cc_wired_permission_hint
+                        .telemetry.cc_wired_permission_hint
                         .write()
                         .unwrap_or_else(|e| e.into_inner()) = Some(hint);
                     let next_cc = build_control_center_state(&rt_done);
-                    rt_done.popover_handle.update(move |state, tx| {
+                    rt_done.windows.popover_handle.update(move |state, tx| {
                         if matches!(state.content, PopoverContent::NetworkMenu(_)) {
                             state.update_network_menu(next_cc);
                             state.switch_cc_network_sheet(ControlCenterSheetKind::Wired);
@@ -77,18 +78,18 @@ pub(super) fn wire_wifi_callbacks(
 ) {
     let rt_wifi_tog = Arc::clone(runtime);
     callbacks.on_toggle_wifi = Some(Arc::new(move || {
-        let next = !rt_wifi_tog.last_wifi_radio_on.load(Ordering::Acquire);
+        let next = !rt_wifi_tog.telemetry.last_wifi_radio_on.load(Ordering::Acquire);
         rt_wifi_tog.set_wifi_radio_enabled(next);
     }));
 
     let rt_wifi_saved = Arc::clone(runtime);
     callbacks.on_wifi_connect_saved = Some(Arc::new(move |ssid: &str, guid: u128| {
         *rt_wifi_saved
-            .cc_wifi_connecting_ssid
+            .telemetry.cc_wifi_connecting_ssid
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(ssid.to_string());
         *rt_wifi_saved
-            .cc_wifi_status_error
+            .telemetry.cc_wifi_status_error
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(hub) = rt_wifi_saved.os_services_hub() {
@@ -96,17 +97,17 @@ pub(super) fn wire_wifi_callbacks(
             let adapter_guid = (guid != 0).then_some(guid);
             hub.connect_wifi_saved_async(ssid.to_string(), adapter_guid, move |res| {
                 *rt_done
-                    .cc_wifi_connecting_ssid
+                    .telemetry.cc_wifi_connecting_ssid
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = None;
                 if let Err(err) = res {
                     *rt_done
-                        .cc_wifi_status_error
+                        .telemetry.cc_wifi_status_error
                         .write()
                         .unwrap_or_else(|e| e.into_inner()) = Some(err);
                 }
                 let next_cc = build_control_center_state(&rt_done);
-                rt_done.popover_handle.update(move |state, _| {
+                rt_done.windows.popover_handle.update(move |state, _| {
                     state.update_control_center(next_cc.clone());
                     state.update_network_menu(next_cc);
                 });
@@ -118,11 +119,11 @@ pub(super) fn wire_wifi_callbacks(
     callbacks.on_wifi_connect_password = Some(Arc::new(
         move |ssid: &str, pw_bytes: &[u8], sec_tag: &str, cipher_tag: &str, guid: u128| {
             *rt_wifi_pw
-                .cc_wifi_connecting_ssid
+                .telemetry.cc_wifi_connecting_ssid
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = Some(ssid.to_string());
             *rt_wifi_pw
-                .cc_wifi_status_error
+                .telemetry.cc_wifi_status_error
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             let tkip = cipher_tag.eq_ignore_ascii_case("TKIP");
@@ -134,7 +135,7 @@ pub(super) fn wire_wifi_callbacks(
                 _ => crate::os_services::WifiSecurity::Wpa2 { tkip },
             };
             let raw_ssid = rt_wifi_pw
-                .last_wifi_networks
+                .telemetry.last_wifi_networks
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
@@ -153,17 +154,17 @@ pub(super) fn wire_wifi_callbacks(
                     adapter_guid,
                     move |res| {
                         *rt_done
-                            .cc_wifi_connecting_ssid
+                            .telemetry.cc_wifi_connecting_ssid
                             .write()
                             .unwrap_or_else(|e| e.into_inner()) = None;
                         if let Err(err) = res {
                             *rt_done
-                                .cc_wifi_status_error
+                                .telemetry.cc_wifi_status_error
                                 .write()
                                 .unwrap_or_else(|e| e.into_inner()) = Some(err);
                         }
                         let next_cc = build_control_center_state(&rt_done);
-                        rt_done.popover_handle.update(move |state, _| {
+                        rt_done.windows.popover_handle.update(move |state, _| {
                             state.update_control_center(next_cc.clone());
                             state.update_network_menu(next_cc);
                         });
@@ -198,7 +199,7 @@ pub(super) fn wire_bluetooth_callbacks(
     callbacks.on_toggle_bluetooth = Some(Arc::new(move || {
         let next = {
             let bt = rt_bt_tog
-                .last_bluetooth_status
+                .telemetry.last_bluetooth_status
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             !bt.enabled
@@ -210,7 +211,7 @@ pub(super) fn wire_bluetooth_callbacks(
     callbacks.on_bt_toggle_device = Some(Arc::new(
         move |device_id: &str, container_id: Option<&str>, currently_connected: bool| {
             rt_bt_dev
-                .cc_bt_connecting_ids
+                .telemetry.cc_bt_connecting_ids
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(device_id.to_string());
@@ -224,18 +225,24 @@ pub(super) fn wire_bluetooth_callbacks(
                     target_connect,
                     move |res| {
                         rt_done
-                            .cc_bt_connecting_ids
+                            .telemetry.cc_bt_connecting_ids
                             .write()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&id_done);
-                        if let Err(err) = res {
+                        if res.is_err() {
+                            let hint = if target_connect {
+                                AppUserError::BluetoothAudioConnectUnsupported
+                            } else {
+                                AppUserError::BluetoothAudioDisconnectUnsupported
+                            }
+                            .localize(rt_done.locale());
                             *rt_done
-                                .cc_bt_status_hint
+                                .telemetry.cc_bt_status_hint
                                 .write()
-                                .unwrap_or_else(|e| e.into_inner()) = Some(err);
+                                .unwrap_or_else(|e| e.into_inner()) = Some(hint);
                         } else {
                             *rt_done
-                                .cc_bt_status_hint
+                                .telemetry.cc_bt_status_hint
                                 .write()
                                 .unwrap_or_else(|e| e.into_inner()) = None;
                         }
@@ -243,7 +250,7 @@ pub(super) fn wire_bluetooth_callbacks(
                             h.refresh_bluetooth_devices_async();
                         }
                         let next_cc = build_control_center_state(&rt_done);
-                        rt_done.popover_handle.update(move |state, _| {
+                        rt_done.windows.popover_handle.update(move |state, _| {
                             state.update_control_center(next_cc);
                         });
                     },
@@ -255,7 +262,7 @@ pub(super) fn wire_bluetooth_callbacks(
     let rt_bt_pair = Arc::clone(runtime);
     callbacks.on_bt_pair_device = Some(Arc::new(move |device_id: &str| {
         rt_bt_pair
-            .cc_bt_connecting_ids
+            .telemetry.cc_bt_connecting_ids
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(device_id.to_string());
@@ -264,23 +271,25 @@ pub(super) fn wire_bluetooth_callbacks(
             let id_done = device_id.to_string();
             hub.pair_bluetooth_device_async(device_id.to_string(), None, move |outcome| {
                 rt_done
-                    .cc_bt_connecting_ids
+                    .telemetry.cc_bt_connecting_ids
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id_done);
-                if !outcome.paired && !outcome.message.trim().is_empty() {
+                if !outcome.paired {
+                    let msg = outcome.localized_message(rt_done.locale());
                     *rt_done
-                        .cc_bt_status_hint
+                        .telemetry.cc_bt_status_hint
                         .write()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(outcome.message);
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        (!msg.trim().is_empty()).then_some(msg);
                 } else {
                     *rt_done
-                        .cc_bt_status_hint
+                        .telemetry.cc_bt_status_hint
                         .write()
                         .unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 let next_cc = build_control_center_state(&rt_done);
-                rt_done.popover_handle.update(move |state, _| {
+                rt_done.windows.popover_handle.update(move |state, _| {
                     state.update_control_center(next_cc);
                 });
             });
@@ -320,24 +329,24 @@ pub(super) fn wire_sheet_and_settings_callbacks(
         match sheet {
             Some(ControlCenterSheetKind::Wired) => {
                 hub.stop_bluetooth_nearby_scan();
-                rt_sheet.cc_bt_scanning_nearby.store(false, Ordering::Release);
+                rt_sheet.telemetry.cc_bt_scanning_nearby.store(false, Ordering::Release);
                 hub.refresh_ethernet_async();
             }
             Some(ControlCenterSheetKind::Wifi) => {
                 hub.stop_bluetooth_nearby_scan();
-                rt_sheet.cc_bt_scanning_nearby.store(false, Ordering::Release);
-                rt_sheet.cc_wifi_scanning.store(true, Ordering::Release);
+                rt_sheet.telemetry.cc_bt_scanning_nearby.store(false, Ordering::Release);
+                rt_sheet.telemetry.cc_wifi_scanning.store(true, Ordering::Release);
                 let next_cc = build_control_center_state(&rt_sheet);
-                rt_sheet.popover_handle.update(move |state, _| {
+                rt_sheet.windows.popover_handle.update(move |state, _| {
                     state.update_control_center(next_cc.clone());
                     state.update_network_menu(next_cc);
                 });
                 hub.open_wifi_sheet_scan_async();
             }
             Some(ControlCenterSheetKind::Bluetooth) => {
-                rt_sheet.cc_bt_scanning_nearby.store(true, Ordering::Release);
+                rt_sheet.telemetry.cc_bt_scanning_nearby.store(true, Ordering::Release);
                 let next_cc = build_control_center_state(&rt_sheet);
-                rt_sheet.popover_handle.update(move |state, _| {
+                rt_sheet.windows.popover_handle.update(move |state, _| {
                     state.update_control_center(next_cc);
                 });
                 hub.refresh_bluetooth_devices_async();

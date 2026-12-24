@@ -195,7 +195,7 @@ pub(super) fn open_new(runtime: &Weak<ShellRuntime>) -> bool {
         return false;
     }
     let runtime = runtime.clone();
-    rt.menubar_handle.update_if(move |_, _| {
+    rt.windows.menubar_handle.update_if(move |_, _| {
         if let Some(runtime) = runtime.upgrade() {
             spawn_on_ui_joining_stage(&runtime, None);
         }

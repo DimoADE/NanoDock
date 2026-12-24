@@ -312,7 +312,7 @@ fn spawn_enter_new_tray_hover_worker(
         if let Some((reentered_ctx, detected_hwnds, init_geo)) = reentered_opt {
             let rt_ui = Arc::clone(&args.runtime);
             let pop_ui = Arc::clone(&args.popovers);
-            args.runtime.menubar_handle.update(move |_, _| {
+            args.runtime.windows.menubar_handle.update(move |_, _| {
                 hard_hide_tray_tooltip_bubble(&rt_ui, &pop_ui);
             });
             args.runtime.broadcast_to_all_menubars(move |state| {
@@ -533,7 +533,7 @@ fn probe_and_stabilize_hover_popup_after_dispatch(
         if let Some((is_known_flyout, detected_hwnds)) = detected_opt {
             let rt_ui = Arc::clone(runtime);
             let pop_ui = Arc::clone(popovers);
-            runtime.menubar_handle.update(move |_, _| {
+            runtime.windows.menubar_handle.update(move |_, _| {
                 hard_hide_tray_tooltip_bubble(&rt_ui, &pop_ui);
             });
             let known_id = is_known_flyout.then(|| active_ctx.entry.id.clone());

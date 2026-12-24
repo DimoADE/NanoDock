@@ -585,7 +585,7 @@ impl AppsLauncherController {
         self.reduce_transparency = reduce_transparency;
         {
             let store = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let s = store.settings();

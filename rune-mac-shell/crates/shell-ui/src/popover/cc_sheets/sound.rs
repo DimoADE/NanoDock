@@ -54,13 +54,17 @@ fn render_sound_sheet_slider(
         .on_drag(move |state: &mut PopoverState, d: &mut Drag, _tx: &mut Tx| {
             if d.phase == Phase::Up {
                 state.active_slider_drag = false;
-                state.active_slider_target = None;
+                if let Some(rt) = state.cc_runtime_mut() {
+                    rt.active_slider_target = None;
+                }
                 if d.cancelled() {
                     return;
                 }
             } else {
                 state.active_slider_drag = true;
-                state.active_slider_target = Some(ControlCenterSliderKind::Volume);
+                if let Some(rt) = state.cc_runtime_mut() {
+                    rt.active_slider_target = Some(ControlCenterSliderKind::Volume);
+                }
             }
             let min_center = thumb_inset + pointer_thumb_size * 0.5;
             let span = (d.w - pointer_thumb_size - thumb_inset * 2.0).max(1.0);

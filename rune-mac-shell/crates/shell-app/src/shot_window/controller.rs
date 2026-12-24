@@ -50,7 +50,7 @@ impl NanoShotController {
     /// Creates a new thread-safe [`NanoShotController`] bound to `runtime` and `ui_dispatcher`.
     pub fn new(runtime: Arc<ShellRuntime>, ui_dispatcher: UiDispatcher) -> Arc<Self> {
         let initial_prefs = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()

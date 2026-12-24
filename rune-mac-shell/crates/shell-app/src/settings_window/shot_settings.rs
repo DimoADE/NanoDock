@@ -401,7 +401,7 @@ impl ShellRuntime {
     pub(crate) fn update_shot_record_save_directory(&self, dir: PathBuf) {
         let dir_str = dir.to_string_lossy().trim().to_owned();
         let mut store = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut cfg = store.settings().clone();

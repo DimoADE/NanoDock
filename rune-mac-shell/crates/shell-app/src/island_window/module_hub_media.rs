@@ -582,7 +582,7 @@ fn load_local_lrc_parsed(dir: &Path, artist: &str, title: &str) -> Option<Parsed
 
 fn resolve_lyrics_dir(rt: Option<&crate::state::ShellRuntime>) -> Option<PathBuf> {
     let rt = rt?;
-    let store = rt.settings_store.lock().ok()?;
+    let store = rt.stores.settings_store.lock().ok()?;
     Some(store.path().parent()?.join("lyrics"))
 }
 

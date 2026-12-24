@@ -258,13 +258,13 @@ impl FilesWindowController {
         if let Some(rt) = self.runtime.upgrade() {
             self.prefs = rt.files_preferences();
             self.archive_enabled = rt.archive_preferences().enabled;
-            self.visits = rt.files_visits.lock().unwrap_or_else(|e| e.into_inner())
+            self.visits = rt.stores.files_visits.lock().unwrap_or_else(|e| e.into_inner())
                 .get_or_insert_with(|| self.prefs.recent_directories.clone()).clone();
             self.dark = rt.effective_dark_theme();
             self.reduce_transparency = rt.effective_reduce_transparency();
             self.locale = rt.locale();
             self.tiled_sidebar = rt
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .settings()

@@ -279,7 +279,7 @@ fn build_outside_click_guard(
                     .unwrap_or_else(|e| e.into_inner()) = Some((active_kind, Instant::now()));
             }
         }
-        runtime_clone.popover_handle.update(move |state, tx| {
+        runtime_clone.windows.popover_handle.update(move |state, tx| {
             let matches_gen = weak_ui
                 .upgrade()
                 .and_then(|ctrl_arc| {

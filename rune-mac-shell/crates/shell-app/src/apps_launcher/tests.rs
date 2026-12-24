@@ -648,7 +648,7 @@ fn settings_launcher_mode_restores_floating_and_fullscreen_behavior() {
         Control::Choice(0, opts) if opts == &["浮窗", "经典全屏"]
     ));
     assert_eq!(
-        runtime.settings_store.lock().unwrap().settings().launcher_mode,
+        runtime.stores.settings_store.lock().unwrap().settings().launcher_mode,
         LauncherMode::FloatingMacOS26
     );
 
@@ -678,7 +678,7 @@ fn settings_launcher_mode_restores_floating_and_fullscreen_behavior() {
         .change_preference(Change::Set(Label::Mode, 1))
         .expect("set classic fullscreen mode");
     assert_eq!(
-        runtime.settings_store.lock().unwrap().settings().launcher_mode,
+        runtime.stores.settings_store.lock().unwrap().settings().launcher_mode,
         LauncherMode::ClassicFullscreen
     );
     ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);

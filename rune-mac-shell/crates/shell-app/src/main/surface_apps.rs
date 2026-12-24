@@ -484,14 +484,14 @@ fn build_dock_app(
                     let want_igpu = guard.is_low_cost_igpu();
                     let want_bd_unavail = !is_headless && guard.is_host_backdrop_unavailable();
                     if runtime.set_low_cost_igpu(want_igpu) {
-                        runtime.popover_handle.update(move |st, _| {
+                        runtime.windows.popover_handle.update(move |st, _| {
                             st.set_low_cost_igpu(want_igpu);
                         });
                     }
                     if rt.state.low_cost_igpu != want_igpu
                         || rt.state.host_backdrop_unavailable != want_bd_unavail
                     {
-                        runtime.dock_handle.update(move |st, _| {
+                        runtime.windows.dock_handle.update(move |st, _| {
                             st.low_cost_igpu = want_igpu;
                             st.host_backdrop_unavailable = want_bd_unavail;
                         });
@@ -761,7 +761,7 @@ fn create_and_bind_runtime(
     runtime.set_enforce_menubar_workarea(launch_cfg.enforce_menubar_workarea);
     runtime.set_hide_native_taskbars(launch_cfg.want_hide_taskbar);
     runtime.set_cli_hide_desktop_icons(launch_cfg.cli_hide_desktop_icons);
-    let cfg=runtime.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().clone();
+    let cfg=runtime.stores.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().clone();
     runtime.apply_surface_preferences(&cfg);
 
     sync_initial_motion_and_toast_callbacks(
@@ -837,7 +837,7 @@ fn sync_initial_motion_and_toast_callbacks(
     let cfg_apps = init_cfg.clone();
     let init_surface_style = {
         let store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let s = store.settings();
@@ -902,7 +902,7 @@ fn bind_runtime_compositor_hooks(
     let popovers = Arc::downgrade(&hosts.popover_controller);
     let launcher = Arc::downgrade(&hosts.apps_launcher_controller);
     let rt_weak = Arc::downgrade(runtime);
-    let sync = runtime.dock_screenshot_sync.get_or_init(|| {
+    let sync = runtime.hooks.dock_screenshot_sync.get_or_init(|| {
         Arc::new(move |allow| {
             if let Some(host) = dock.upgrade()
                 && let Ok(mut host) = host.lock()
@@ -932,7 +932,7 @@ fn bind_runtime_compositor_hooks(
         })
     });
     let allow = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -980,7 +980,7 @@ fn bind_runtime_compositor_hooks(
         }
     }));
     let menu_comp_weak = Arc::downgrade(&hosts.menubar_compositor);
-    let primary_mb_wake_handle = runtime.menubar_handle.clone();
+    let primary_mb_wake_handle = runtime.windows.menubar_handle.clone();
     runtime.set_menubar_wake(Arc::new(move || {
         if let Some(comp_arc) = menu_comp_weak.upgrade()
             && let Ok(mc) = comp_arc.lock()

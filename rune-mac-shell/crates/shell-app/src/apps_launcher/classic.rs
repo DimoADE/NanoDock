@@ -246,7 +246,7 @@ pub(super) fn map_store_sort(mode: StoreSortMode) -> LauncherSortMode {
 
 pub(super) fn layout_path_and_per_page(runtime: &ShellRuntime) -> (PathBuf, u32, u32, usize) {
     let store = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let settings = store.settings();
@@ -442,7 +442,7 @@ fn apply_refreshed_launcher_preferences(
 ) -> shell_win32::dock_store::Preferences {
     let (prefs, surface_style, icon_tiles) = {
         let store = ui
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let settings = store.settings();
@@ -658,7 +658,7 @@ pub(super) fn wire_refresh(
             return;
         };
         let ui = Arc::clone(&rt);
-        rt.menubar_handle.update(move |_, _| {
+        rt.windows.menubar_handle.update(move |_, _| {
             let mut ctrl = ctrl.lock().unwrap_or_else(|e| e.into_inner());
             refresh_open_apps_launcher(&mut ctrl, &ui);
         });
@@ -680,7 +680,7 @@ pub(super) fn cursor_monitor() -> MonitorMetrics {
 
 pub(super) fn launchpad_wants_fullscreen(runtime: &ShellRuntime) -> bool {
     let store = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     store.settings().launcher_mode == LauncherMode::ClassicFullscreen
@@ -696,7 +696,7 @@ pub(super) struct Config {
 impl Config {
     pub(super) fn for_launchpad(runtime: &ShellRuntime) -> Self {
         let store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let settings = store.settings();

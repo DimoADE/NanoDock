@@ -48,7 +48,8 @@ fn render_connectivity_circle(
     ctx: &CcThemeContext,
 ) -> El {
     let kind = spec.kind;
-    let circle_pressed = s.cc_pressed_circle == Some(kind) && !ctx.sheet_open;
+    let circle_pressed =
+        s.cc_runtime().and_then(|rt| rt.pressed_circle) == Some(kind) && !ctx.sheet_open;
     let circle_base_fill = if spec.active {
         if circle_hovered {
             ctx.medallion_blue.mix(Color::WHITE, 0.16)
@@ -92,14 +93,16 @@ fn render_connectivity_circle(
         .motion(circle_spring)
         .hit()
         .on_hover_change(move |state: &mut PopoverState, hovered: bool, tx: &mut Tx| {
-            if hovered {
-                if state.cc_hovered_circle != Some(kind) {
-                    state.cc_hovered_circle = Some(kind);
+            if let Some(rt) = state.cc_runtime_mut() {
+                if hovered {
+                    if rt.hovered_circle != Some(kind) {
+                        rt.hovered_circle = Some(kind);
+                        tx.instant();
+                    }
+                } else if rt.hovered_circle == Some(kind) {
+                    rt.hovered_circle = None;
                     tx.instant();
                 }
-            } else if state.cc_hovered_circle == Some(kind) {
-                state.cc_hovered_circle = None;
-                tx.instant();
             }
         })
         .on_drag(move |state: &mut PopoverState, d: &mut Drag, tx: &mut Tx| {
@@ -122,14 +125,16 @@ fn render_connectivity_row(
     ctx: &CcThemeContext,
 ) -> El {
     let kind = spec.kind;
-    let circle_hovered =
-        s.cc_hovered_circle == Some(kind) && !ctx.sheet_open && !ctx.lock_other_controls;
-    let outer_hovered = s.cc_hovered_outer == Some(kind)
-        && s.cc_hovered_circle != Some(kind)
+    let cc_rt = s.cc_runtime();
+    let circle_hovered = cc_rt.and_then(|rt| rt.hovered_circle) == Some(kind)
         && !ctx.sheet_open
         && !ctx.lock_other_controls;
-    let pull_dy = s
-        .cc_pull_preview
+    let outer_hovered = cc_rt.and_then(|rt| rt.hovered_outer) == Some(kind)
+        && cc_rt.and_then(|rt| rt.hovered_circle) != Some(kind)
+        && !ctx.sheet_open
+        && !ctx.lock_other_controls;
+    let pull_dy = cc_rt
+        .and_then(|rt| rt.pull_preview)
         .filter(|(k, _)| *k == kind)
         .map(|(_, dy)| dy)
         .unwrap_or(0.0);
@@ -206,22 +211,25 @@ fn render_connectivity_row(
         .on_layout_tx(move |state: &mut PopoverState, rect: [f32; 4], tx: &mut Tx| {
             if rect[2] > 0.5 && rect[3] > 0.5 {
                 let m = state.shadow_margin_dip.max(0.0);
-                state
-                    .cc_row_rects_dip
-                    .insert(kind, [rect[0] - m, rect[1] - m, rect[2], rect[3]]);
+                if let Some(rt) = state.cc_runtime_mut() {
+                    rt.row_rects_dip
+                        .insert(kind, [rect[0] - m, rect[1] - m, rect[2], rect[3]]);
+                }
             }
             tx.live_only();
         })
         .hit()
         .on_hover_change(move |state: &mut PopoverState, hovered: bool, tx: &mut Tx| {
-            if hovered {
-                if state.cc_hovered_outer != Some(kind) {
-                    state.cc_hovered_outer = Some(kind);
+            if let Some(rt) = state.cc_runtime_mut() {
+                if hovered {
+                    if rt.hovered_outer != Some(kind) {
+                        rt.hovered_outer = Some(kind);
+                        tx.instant();
+                    }
+                } else if rt.hovered_outer == Some(kind) {
+                    rt.hovered_outer = None;
                     tx.instant();
                 }
-            } else if state.cc_hovered_outer == Some(kind) {
-                state.cc_hovered_outer = None;
-                tx.instant();
             }
         })
         .on_drag(move |state: &mut PopoverState, d: &mut Drag, tx: &mut Tx| {
@@ -262,11 +270,12 @@ pub(super) fn build_connectivity_card(
                 | ControlCenterSheetKind::Bluetooth
         )
     };
-    let conn_hovered_circle = s.cc_hovered_circle.filter(|&k| is_conn_kind(k));
-    let conn_hovered_outer = s.cc_hovered_outer.filter(|&k| is_conn_kind(k));
-    let conn_pressed_circle = s.cc_pressed_circle.filter(|&k| is_conn_kind(k));
-    let conn_pull_preview = s
-        .cc_pull_preview
+    let cc_rt = s.cc_runtime();
+    let conn_hovered_circle = cc_rt.and_then(|rt| rt.hovered_circle).filter(|&k| is_conn_kind(k));
+    let conn_hovered_outer = cc_rt.and_then(|rt| rt.hovered_outer).filter(|&k| is_conn_kind(k));
+    let conn_pressed_circle = cc_rt.and_then(|rt| rt.pressed_circle).filter(|&k| is_conn_kind(k));
+    let conn_pull_preview = cc_rt
+        .and_then(|rt| rt.pull_preview)
         .filter(|(k, _)| is_conn_kind(*k))
         .map(|(k, dy)| (k, f32_bits(dy)));
 
@@ -525,10 +534,12 @@ fn build_screenshot_shortcut(title: &'static str, ctx: &CcThemeContext) -> El {
     )
     .on_layout_tx(|s: &mut PopoverState, rect: [f32; 4], tx: &mut Tx| {
         let margin = s.shadow_margin_dip.max(0.0);
-        s.cc_row_rects_dip.insert(
-            ControlCenterSheetKind::Screenshot,
-            [rect[0] - margin, rect[1] - margin, rect[2], rect[3]],
-        );
+        if let Some(rt) = s.cc_runtime_mut() {
+            rt.row_rects_dip.insert(
+                ControlCenterSheetKind::Screenshot,
+                [rect[0] - margin, rect[1] - margin, rect[2], rect[3]],
+            );
+        }
         tx.live_only();
     })
     .on_secondary_press(|s: &mut PopoverState, _, tx: &mut Tx| {
@@ -615,10 +626,12 @@ pub(super) fn build_bento_row2(cc: &ControlCenterState, ctx: &CcThemeContext) ->
     )
     .on_layout_tx(|s: &mut PopoverState, rect: [f32; 4], tx: &mut Tx| {
         let margin = s.shadow_margin_dip.max(0.0);
-        s.cc_row_rects_dip.insert(
-            ControlCenterSheetKind::StageManager,
-            [rect[0] - margin, rect[1] - margin, rect[2], rect[3]],
-        );
+        if let Some(rt) = s.cc_runtime_mut() {
+            rt.row_rects_dip.insert(
+                ControlCenterSheetKind::StageManager,
+                [rect[0] - margin, rect[1] - margin, rect[2], rect[3]],
+            );
+        }
         tx.live_only();
     })
     .on_secondary_press(|s: &mut PopoverState, _, tx: &mut Tx| {

@@ -35,7 +35,7 @@ pub(super) fn choices(locale: shell_ui::UiLocale) -> impl Fn(usize, &[Label]) ->
 impl ShellRuntime {
     pub fn settings_data(&self) -> SettingsData {
         let cfg = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -550,7 +550,7 @@ impl ShellRuntime {
     fn shortcuts_settings(&self, cfg: &ShellSettings, pages: &mut Pages) {
         let locale = self.locale();
         let sc = &cfg.preferences.shortcuts;
-        let statuses = std::sync::OnceLock::get(&self.shortcut_statuses_cb)
+        let statuses = std::sync::OnceLock::get(&self.hooks.shortcut_statuses_cb)
             .map(|cb| cb())
             .unwrap_or_else(|| offline_shortcut_statuses(self, sc));
         let mid_token = middle_hold_token_text(locale);

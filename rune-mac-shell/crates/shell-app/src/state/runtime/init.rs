@@ -1,10 +1,10 @@
 //! `ShellRuntime::new`, store/motion boot helpers, locale switching, auto-hide toggle,
 //! genie flag management, and clean shutdown (`quit_shell`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use rune::AppHandle;
@@ -14,11 +14,12 @@ use shell_win32::dock_store::HotCornerAction;
 use shell_win32::tray::TrayLayoutStore;
 use shell_win32::{
     AppsRecentStore, BadgeSeenStore, DisplayDescriptor, DockAppEntry, IconOverrideStore,
-    MediaStatus, MenuSessionFsm, MonitorMetrics, MonitorTopology, PinStore, RecentAppStore,
-    ShellSettingsStore, SpotlightIndexer, SystemLocale, SystemStatus, TrayProxyMode, WifiStatus,
-    format_macos_datetime_for_locale, initial_recycle_bin_status, query_system_min_animate,
-    query_system_reduce_motion, query_system_reduce_transparency,
+    MenuSessionFsm, MonitorMetrics, MonitorTopology, PinStore, RecentAppStore, ShellSettingsStore,
+    SpotlightIndexer, SystemLocale, SystemStatus, TrayProxyMode, format_macos_datetime_for_locale,
+    query_system_min_animate, query_system_reduce_motion, query_system_reduce_transparency,
 };
+
+use super::compartments::{LegacyLateHooks, OsTelemetryStore, PersistenceStores, WindowRegistry};
 
 use super::motion::{
     compute_window_animations_disabled, default_motion_config_path, load_or_init_motion_config_at,
@@ -52,11 +53,7 @@ pub const fn system_to_ui_locale(locale: SystemLocale) -> UiLocale {
     }
 }
 use crate::layout::ShellWindowLayout;
-use crate::os_services::{
-    BluetoothDevicesSnapshot, BluetoothStatusSnapshot, EthernetStatusSnapshot,
-    HotspotStatusSnapshot, MediaPlaybackSnapshot, NetworkStatusSnapshot, PersonalizeSnapshot,
-    SystemNotificationsSnapshot,
-};
+use crate::os_services::PersonalizeSnapshot;
 use crate::state::dock::DockWindowSeqTracker;
 use crate::state::icons::UiIconStore;
 use crate::state::menubar::VolumeOverrideTracker;
@@ -237,6 +234,7 @@ macro_rules! build_shell_runtime {
     ($($field:ident $(: $val:expr)?),* $(,)?) => {
         Self {
             $($field $(: $val)?,)*
+            hooks: LegacyLateHooks::default(),
             primary_monitor_id: AtomicIsize::new(0),
             active_dock_monitor: AtomicIsize::new(0),
             active_focus_monitor: AtomicIsize::new(0),
@@ -248,102 +246,14 @@ macro_rules! build_shell_runtime {
             tray_entries: RwLock::new(Vec::new()),
             tray_screen_rects: RwLock::new(Default::default()),
             tray_tracker_rects: Mutex::new(None),
-            widget_gallery: Default::default(),
-            add_apps_dialog: Default::default(),
-            onboarding_window: Default::default(),
-            update_prompt_window: Default::default(),
-            settings_window: Default::default(),
-            monitor_window: Default::default(),
-            monitor_service_ctrl: Default::default(),
             monitor_authorization: Default::default(),
-            monitor_prefs_sync_cb: Default::default(),
-            monitor_open_sync_cb: Default::default(),
-            monitor_shutdown_cb: Default::default(),
-            shortcut_reload_cb: Default::default(),
-            shortcut_statuses_cb: Default::default(),
-            shortcut_recording_cb: Default::default(),
-            files_visits: Default::default(),
-            monitor_windows: Default::default(),
-            settings_windows: Default::default(),
-            new_settings_cb: Default::default(),
-            new_monitor_cb: Default::default(),
-            files_prefs_sync_cb: Default::default(),
-            files_archive_enabled_sync_cb: Default::default(),
-            files_appearance_sync_cb: Default::default(),
-            open_files_cb: Default::default(),
-            open_new_files_cb: Default::default(),
-            reveal_files_cb: Default::default(),
-            open_shell_folder_cb: Default::default(),
-            archive_prefs_sync_cb: Default::default(),
-            archive_appearance_sync_cb: Default::default(),
-            archive_open_cb: Default::default(),
-            archive_smart_extract_cb: Default::default(),
-            archive_compress_wizard_cb: Default::default(),
-            archive_extract_cb: Default::default(),
-            archive_quick_compress_cb: Default::default(),
-            archive_test_cb: Default::default(),
-            archive_shutdown_cb: Default::default(),
-            archive_ipc_server: Mutex::new(None),
-            appmgr_open_cb: Default::default(),
-            appmgr_prefs_sync_cb: Default::default(),
-            appmgr_appearance_sync_cb: Default::default(),
-            appmgr_shutdown_cb: Default::default(),
-            shot_trigger_cb: OnceLock::new(),
-            shot_prefs_changed_cb: OnceLock::new(),
-            shot_appearance_sync_cb: OnceLock::new(),
-            shot_toast_click_cb: OnceLock::new(),
-            radial_backdrop_sync_cb: Default::default(),
-            surface_style_sync_cb: Default::default(),
-            radial_menu_controller: Default::default(),
             spotlight_hotkey_chord: RwLock::new("Alt+Space".to_owned()),
-            notification_service_sync: Default::default(),
-            refresh_service_panels: Default::default(),
-            populate_empty_desktop: Default::default(),
-            apps_launcher_handle: Mutex::new(None),
             apps_launcher_toggle_cb: Mutex::new(None),
             start_menu_toggle_cb: Mutex::new(None),
-            wpn_notifications: RwLock::new(HashMap::new()),
-            secondary_menubar_handles: RwLock::new(HashMap::new()),
             window_fan: WindowFanRuntimeState::default(),
-            last_battery_sample: RwLock::new(None),
-            last_media_status: RwLock::new(MediaStatus::default()),
-            last_recycle_status: RwLock::new(initial_recycle_bin_status()),
-            // Populated asynchronously after Dock Frame 0 (`WlanOpenHandle` & `\\.\LCD`).
-            last_wifi_status: RwLock::new(WifiStatus::default()),
-            last_network_status: RwLock::new(NetworkStatusSnapshot::default()),
-            last_ethernet_status: RwLock::new(EthernetStatusSnapshot::default()),
-            last_wifi_networks: RwLock::new(Vec::new()),
-            last_wifi_radio_on: AtomicBool::new(false),
-            last_bluetooth_status: RwLock::new(BluetoothStatusSnapshot::default()),
-            last_bluetooth_devices: RwLock::new(BluetoothDevicesSnapshot::default()),
-            last_bluetooth_nearby: RwLock::new(Vec::new()),
-            cc_wifi_scanning: AtomicBool::new(false),
-            cc_bt_scanning_nearby: AtomicBool::new(false),
-            cc_wifi_connecting_ssid: RwLock::new(None),
-            cc_wifi_status_error: RwLock::new(None),
-            cc_wired_permission_hint: RwLock::new(None),
-            cc_bt_status_hint: RwLock::new(None),
-            cc_bt_connecting_ids: RwLock::new(HashSet::new()),
-            last_audio_outputs: RwLock::new(Vec::new()),
-            last_night_light: RwLock::new(None),
-            last_energy_saver: RwLock::new(None),
-            last_hotspot: RwLock::new(HotspotStatusSnapshot::default()),
-            last_notifications: RwLock::new(SystemNotificationsSnapshot::default()),
-            nc_collapsed_groups: RwLock::new(Vec::new()),
-            nc_icon_warm_busy: AtomicBool::new(false),
-            last_media_playback: RwLock::new(MediaPlaybackSnapshot::default()),
-            discovered_uwp_apps: RwLock::new(Vec::new()),
-            last_installed_apps_fingerprint: AtomicU64::new(0),
-            app_catalog_refresh_in_flight: AtomicBool::new(false),
-            os_services_hub: Mutex::new(None),
-            last_brightness: AtomicU8::new(u8::MAX),
-            cc_sound_outputs_expanded: AtomicBool::new(false),
-            cc_active_hmonitor: AtomicIsize::new(0),
             active_foreground_hwnd: AtomicIsize::new(0),
             dock_progress_sample: Mutex::default(),
             last_target_hwnd: AtomicIsize::new(0),
-            menubar_hwnd: AtomicIsize::new(0),
-            dock_hwnd: AtomicIsize::new(0),
             dock_currently_hidden: AtomicBool::new(false),
             dock_dodge_active: AtomicBool::new(false),
             dock_peek_active: AtomicBool::new(false),
@@ -371,35 +281,23 @@ macro_rules! build_shell_runtime {
             tray_local_layout_sync_cb: Mutex::new(None),
             tray_click_notify_cb: Mutex::new(None),
             dock_layout_reconfigure_cb: Mutex::new(None),
-            dock_screenshot_sync: OnceLock::new(),
-            taskbar_visibility_sync: OnceLock::new(),
             use_dark_running_dots: AtomicBool::new(false),
             menubar_light_wallpaper: AtomicBool::new(false),
             dock_attention: DockAttentionState::default(),
             do_not_disturb: AtomicBool::new(false),
             option_alt_held: AtomicBool::new(false),
-            popover_hwnd: AtomicIsize::new(0),
-            center_mist_hwnd: AtomicIsize::new(0),
-            volume_hud_hwnd: AtomicIsize::new(0),
             menubar_popover_open: AtomicBool::new(false),
             dock_drag: DockDragRuntimeState::default(),
             dock_live_hit: Arc::new(RwLock::new(None)),
             window_seq_tracker: Mutex::new(DockWindowSeqTracker::default()),
             menu_session: Mutex::new(MenuSessionFsm::new()),
             volume_override: Mutex::new(VolumeOverrideTracker::default()),
-            latest_toasts: RwLock::new(Vec::new()),
-            latest_wpn_badges: RwLock::new(Vec::new()),
             click_guards: DockClickGuardState::default(),
             home_indicator: HomeIndicatorRuntimeState::default(),
             widget_summary: RwLock::new(WidgetRuntimeSummary::default()),
-            desktop_widgets_ctrl: Mutex::new(None),
-            desktop_widgets_surface_wake: OnceLock::new(),
-            desktop_widgets_handle: OnceLock::new(),
-            secondary_desktop_widgets_surfaces: RwLock::new(HashMap::new()),
-            island_handle: OnceLock::new(),
-            island_controller: OnceLock::new(),
             island_hooks: OnceLock::new(),
-            island_hwnd: AtomicIsize::new(0),
+            feature_registry: Arc::new(nano_shell_api::FeatureRegistry::new()),
+            command_bus: crate::app::command_bus::AppCommandBus::new(),
         }
     };
 }
@@ -435,35 +333,39 @@ impl ShellRuntime {
         );
         let dock_pos_px = layout.dock_pos_px;
         let initial_dock_pill_h_bits = layout.current_dock_pill_height_dip().to_bits();
+        let settings_snapshot = settings_store.settings().clone();
 
         build_shell_runtime! {
+            stores: PersistenceStores {
+                tray_layout_store: Mutex::new(boot.stores.tray_layout_store),
+                pin_store: Mutex::new(pin_store),
+                recent_store: Mutex::new(boot.stores.recent_store),
+                icon_override_store: Mutex::new(boot.stores.icon_override_store),
+                apps_recent_store: Mutex::new(boot.stores.apps_recent_store),
+                settings_snapshot_cache: arc_swap::ArcSwap::from_pointee(settings_snapshot),
+                settings_store: Mutex::new(settings_store),
+                badge_seen: Mutex::new(boot.stores.badge_seen),
+                files_visits: Mutex::new(None),
+            },
+            telemetry: OsTelemetryStore::new(boot.initial_status, boot.initial_personalize),
+            windows: WindowRegistry::new(
+                menubar_handle,
+                dock_handle,
+                popover_handle,
+                spotlight_handle,
+            ),
             layout: RwLock::new(layout),
             active_dock_layout: RwLock::new(layout),
             monitor_tracking: MonitorTrackingState::new(initial_monitor_topology(layout)),
             is_headless,
             icon_store,
-            menubar_handle,
-            dock_handle,
-            popover_handle,
-            spotlight_handle,
             dock_entries: RwLock::new(initial_entries),
-            tray_layout_store: Mutex::new(boot.stores.tray_layout_store),
-            pin_store: Mutex::new(pin_store),
-            recent_store: Mutex::new(boot.stores.recent_store),
-            icon_override_store: Mutex::new(boot.stores.icon_override_store),
-            apps_recent_store: Mutex::new(boot.stores.apps_recent_store),
-            settings_snapshot_cache: arc_swap::ArcSwap::from_pointee(
-                settings_store.settings().clone(),
-            ),
-            settings_store: Mutex::new(settings_store),
             search_session: super::types::SearchSessionState::new(
                 cfg.preferences.search.enabled && cfg.preferences.search.accelerate_nanofiles_search,
             ),
             spotlight_indexer,
             raw_tracker_apps: RwLock::new(boot.initial_raw_apps),
             prev_unpinned_running: Mutex::new(boot.initial_unpinned_running),
-            last_system_status: RwLock::new(boot.initial_status),
-            last_personalize: RwLock::new(boot.initial_personalize),
             dock_auto_hide_enabled: AtomicBool::new(initial_dock_auto_hide),
             dock_surface: DockSurfaceMetricsState::new(dock_pos_px),
             desktop_icons_visible: AtomicBool::new(!cfg.preferences.hide_desktop),
@@ -480,7 +382,6 @@ impl ShellRuntime {
             dock_magnify_percent: AtomicU32::new(cfg.dock_magnify_percent),
             dodge_maximized_enabled: AtomicBool::new(cfg.dodge_maximized),
             dock_pill_height_dip_bits: Arc::new(AtomicU32::new(initial_dock_pill_h_bits)),
-            badge_seen: Mutex::new(boot.stores.badge_seen),
             dock_badges_enabled: AtomicBool::new(cfg.dock_badges_enabled),
             genie_enabled: AtomicBool::new(cfg.genie_enabled && cfg.preferences.animations),
             core_flags: RuntimeCoreFlags::new(
@@ -690,7 +591,7 @@ impl ShellRuntime {
         let clock_text = format_macos_datetime_for_locale(sys_locale);
         {
             let mut sys = self
-                .last_system_status
+                .telemetry.last_system_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             sys.formatted_datetime = clock_text.clone();
@@ -701,10 +602,10 @@ impl ShellRuntime {
             state.locale = locale;
             let _ = state.set_clock_text(clock_sec.clone());
         });
-        self.dock_handle.update(move |state, _| {
+        self.windows.dock_handle.update(move |state, _| {
             state.set_locale(locale);
         });
-        self.popover_handle.update(move |state, _| {
+        self.windows.popover_handle.update(move |state, _| {
             state.set_locale(locale);
         });
         self.update_apps_launcher(move |state| {
@@ -751,7 +652,7 @@ impl ShellRuntime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            self.dock_handle.update(move |state, _| {
+            self.windows.dock_handle.update(move |state, _| {
                 state.set_auto_hidden(false);
                 if let Some(ref cb) = sync_cb {
                     cb(false);
@@ -769,7 +670,7 @@ impl ShellRuntime {
         }
         let protect_exit = !self.is_headless
             && self
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .settings()
@@ -869,7 +770,7 @@ impl ShellRuntime {
         self.shutdown_monitor_service();
         self.shutdown_archive_services();
         self.shutdown_appmgr_services();
-        if let Ok(store) = self.recent_store.lock() {
+        if let Ok(store) = self.stores.recent_store.lock() {
             let _ = store.flush();
         }
         self.flush_settings_store();
@@ -880,8 +781,8 @@ impl ShellRuntime {
     }
 
     fn request_rune_loop_exit(&self) {
-        self.menubar_handle.quit();
-        self.dock_handle.quit();
+        self.windows.menubar_handle.quit();
+        self.windows.dock_handle.quit();
         self.wake_menubar_surface();
         self.wake_dock_surface();
     }

@@ -694,7 +694,7 @@ impl DesktopWidgetsController {
             "widgets:gallery" => {
                 let target = self.monitor_target_for_id(mon_id);
                 self.last_active_widget_monitor_id = target.monitor_id;
-                if std::sync::OnceLock::get(&runtime.widget_gallery).is_some() {
+                if std::sync::OnceLock::get(&runtime.windows.widget_gallery).is_some() {
                     if let Ok(mut pop) = popovers.try_lock() {
                         pop.close(runtime);
                     }
@@ -782,7 +782,7 @@ impl DesktopWidgetsController {
                             p.close(runtime);
                         }
                         let use_monitor = runtime
-                            .settings_store
+                            .stores.settings_store
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .settings()

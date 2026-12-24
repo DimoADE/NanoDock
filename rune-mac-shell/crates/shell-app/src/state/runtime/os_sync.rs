@@ -115,7 +115,7 @@ fn is_desktop_entry(entry: &SpotlightEntry, desktop_roots: &[String]) -> bool {
 impl ShellRuntime {
     /// Returns a cloned snapshot of persisted `NanoFilesPreferences`.
     pub fn files_preferences(&self) -> shell_win32::NanoFilesPreferences {
-        self.settings_store
+        self.stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -146,9 +146,9 @@ impl ShellRuntime {
     /// Synchronizes theme, Reduce Transparency, locale, and sidebar presentation into NanoFiles.
     pub fn sync_files_appearance(&self) {
         shell_win32::set_files_binds_to_explorer_pin(self.should_route_dock_finder_to_files());
-        if let Some(cb) = std::sync::OnceLock::get(&self.files_appearance_sync_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.files_appearance_sync_cb) {
             let tiled = self
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .settings()
@@ -165,7 +165,7 @@ impl ShellRuntime {
 
     /// Returns the user-configured default open behavior for Nano component windows.
     pub fn nano_window_open_behavior(&self) -> shell_win32::NanoWindowOpenBehavior {
-        self.settings_store
+        self.stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -179,7 +179,7 @@ impl ShellRuntime {
     ) -> Option<(isize, AppHandle<shell_ui::settings_window::SettingsState>)> {
         let preferred = crate::state::window_focus::last_focused_hwnd("settings");
         let windows = self
-            .settings_windows
+            .windows.settings_windows
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if preferred != 0
@@ -191,7 +191,7 @@ impl ShellRuntime {
             return Some((hwnd, handle.clone()));
         }
         drop(windows);
-        std::sync::OnceLock::get(&self.settings_window)
+        std::sync::OnceLock::get(&self.windows.settings_window)
             .filter(|w| w.is_visible())
             .map(|w| (0, w.clone()))
     }
@@ -202,7 +202,7 @@ impl ShellRuntime {
     ) -> Option<(isize, AppHandle<shell_ui::monitor::NanoMonitorState>)> {
         let preferred = crate::state::window_focus::last_focused_hwnd("monitor");
         let windows = self
-            .monitor_windows
+            .windows.monitor_windows
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if preferred != 0
@@ -214,14 +214,14 @@ impl ShellRuntime {
             return Some((hwnd, handle.clone()));
         }
         drop(windows);
-        std::sync::OnceLock::get(&self.monitor_window)
+        std::sync::OnceLock::get(&self.windows.monitor_window)
             .filter(|w| w.is_visible())
             .map(|w| (0, w.clone()))
     }
 
     /// Opens or focuses NanoFiles at `initial_path`, falling back to Windows File Explorer.
     pub fn open_files(&self, initial_path: Option<std::path::PathBuf>) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.open_files_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.open_files_cb) {
             cb(initial_path);
         } else if let Some(path) = initial_path {
             let _ = shell_win32::open_path_safely(&path);
@@ -232,7 +232,7 @@ impl ShellRuntime {
 
     /// Explicitly opens a new NanoFiles window regardless of the default reuse preference.
     pub fn open_new_files(&self, initial_path: Option<std::path::PathBuf>) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.open_new_files_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.open_new_files_cb) {
             cb(initial_path);
         } else {
             self.open_files(initial_path);
@@ -246,7 +246,7 @@ impl ShellRuntime {
         dir: std::path::PathBuf,
         select: Option<std::path::PathBuf>,
     ) -> bool {
-        if let Some(cb) = std::sync::OnceLock::get(&self.reveal_files_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.reveal_files_cb) {
             cb(dir, select);
             true
         } else {
@@ -361,12 +361,12 @@ impl ShellRuntime {
     /// there and the shell preference on Windows 11, unless the user chose a fixed theme.
     #[inline]
     pub fn effective_dark_theme(&self) -> bool {
-        match self.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.theme {
+        match self.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.theme {
             1 => return false,
             2 => return true,
             _ => {}
         }
-        let prefs = *self.last_personalize.read().unwrap_or_else(|e| e.into_inner());
+        let prefs = *self.telemetry.last_personalize.read().unwrap_or_else(|e| e.into_inner());
         prefs.dark_for_build(crate::os_services::OsBuildInfo::current())
     }
 
@@ -375,7 +375,7 @@ impl ShellRuntime {
         &self,
         id: u32,
     ) -> Option<crate::os_services::wpn::WpnNotification> {
-        self.wpn_notifications
+        self.telemetry.wpn_notifications
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
@@ -387,7 +387,7 @@ impl ShellRuntime {
         if aumid.is_empty() || tag.is_empty() {
             return Vec::new();
         }
-        self.wpn_notifications
+        self.telemetry.wpn_notifications
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
@@ -399,14 +399,14 @@ impl ShellRuntime {
     /// Registers or clears the live event-driven [`crate::os_services::OsServicesHub`] handle.
     pub fn set_os_services_hub(&self, hub: Option<Arc<crate::os_services::OsServicesHub>>) {
         *self
-            .os_services_hub
+            .telemetry.os_services_hub
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hub;
     }
 
     /// Clones the live [`crate::os_services::OsServicesHub`] handle if started.
     pub fn os_services_hub(&self) -> Option<Arc<crate::os_services::OsServicesHub>> {
-        self.os_services_hub
+        self.telemetry.os_services_hub
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -417,7 +417,7 @@ impl ShellRuntime {
     pub fn apply_personalize_snapshot(&self, snap: crate::os_services::PersonalizeSnapshot) {
         let changed = {
             let mut guard = self
-                .last_personalize
+                .telemetry.last_personalize
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let prev = *guard;
@@ -434,16 +434,16 @@ impl ShellRuntime {
             state.set_dark(dark);
         });
         if !self.is_headless {
-            self.dock_handle.update(move |state, _| {
+            self.windows.dock_handle.update(move |state, _| {
                 state.dark = dark;
             });
             self.broadcast_to_all_menubars(move |state| {
                 state.dark = dark;
             });
-            self.popover_handle.update(move |state, _| {
+            self.windows.popover_handle.update(move |state, _| {
                 state.dark = dark;
             });
-            self.spotlight_handle.update(move |state, _| {
+            self.windows.spotlight_handle.update(move |state, _| {
                 state.dark = dark;
             });
             self.update_apps_launcher(move |state| {
@@ -473,7 +473,7 @@ impl ShellRuntime {
     pub fn refresh_personalize_from_os(&self) -> crate::os_services::PersonalizeSnapshot {
         if self.is_headless {
             return *self
-                .last_personalize
+                .telemetry.last_personalize
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
         }
@@ -490,7 +490,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn personalize_snapshot(&self) -> crate::os_services::PersonalizeSnapshot {
         *self
-            .last_personalize
+            .telemetry.last_personalize
             .read()
             .unwrap_or_else(|e| e.into_inner())
     }
@@ -501,13 +501,13 @@ impl ShellRuntime {
             .uwp_discovery_started
             .store(true, Ordering::Release);
         *self
-            .discovered_uwp_apps
+            .telemetry.discovered_uwp_apps
             .write()
             .unwrap_or_else(|e| e.into_inner()) = apps;
         if !self.is_headless
-            && self.last_installed_apps_fingerprint.load(Ordering::Acquire) == 0
+            && self.telemetry.last_installed_apps_fingerprint.load(Ordering::Acquire) == 0
         {
-            let _ = self.last_installed_apps_fingerprint.compare_exchange(
+            let _ = self.telemetry.last_installed_apps_fingerprint.compare_exchange(
                 0,
                 crate::os_services::apps_folder::installed_apps_fingerprint(),
                 Ordering::AcqRel,
@@ -555,13 +555,13 @@ impl ShellRuntime {
         }
         let fp = crate::os_services::apps_folder::installed_apps_fingerprint();
         let prev = self
-            .last_installed_apps_fingerprint
+            .telemetry.last_installed_apps_fingerprint
             .swap(fp, Ordering::AcqRel);
         if !force && (prev == 0 || prev == fp) {
             return false;
         }
         if self
-            .app_catalog_refresh_in_flight
+            .telemetry.app_catalog_refresh_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
@@ -587,10 +587,10 @@ impl ShellRuntime {
             let rt_done = Arc::clone(self);
             idx.refresh_with_on_complete(move || {
                 rt_done
-                    .app_catalog_refresh_in_flight
+                    .telemetry.app_catalog_refresh_in_flight
                     .store(false, Ordering::Release);
                 let uses_desktop = rt_done
-                    .settings_store
+                    .stores.settings_store
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .settings()
@@ -602,7 +602,7 @@ impl ShellRuntime {
                     if !desktop_apps.is_empty() {
                         let changed = {
                             let mut store = rt_done
-                                .pin_store
+                                .stores.pin_store
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
                             store.import_desktop_apps(desktop_apps).unwrap_or(false)
@@ -620,7 +620,7 @@ impl ShellRuntime {
                 }
             });
         } else {
-            self.app_catalog_refresh_in_flight
+            self.telemetry.app_catalog_refresh_in_flight
                 .store(false, Ordering::Release);
         }
         true
@@ -640,7 +640,7 @@ impl ShellRuntime {
 
     /// Returns a cloned snapshot of discovered UWP/MSIX applications.
     pub fn discovered_uwp_apps_snapshot(&self) -> Vec<crate::os_services::AppLaunchEntry> {
-        self.discovered_uwp_apps
+        self.telemetry.discovered_uwp_apps
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -667,7 +667,7 @@ impl ShellRuntime {
     /// - `3`: Desktop apps only.
     pub fn merged_launcher_catalog(&self, shortcuts: Vec<SpotlightEntry>) -> Vec<SpotlightEntry> {
         let source = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -712,7 +712,7 @@ impl ShellRuntime {
         &self,
         f: impl FnOnce(&mut shell_ui::monitor::NanoMonitorState) + Clone + Send + 'static,
     ) {
-        for handle in self.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for handle in self.windows.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
             let f = f.clone();
             handle.update(move |state, _| f(state));
         }
@@ -733,7 +733,7 @@ impl ShellRuntime {
         tab: Option<shell_ui::monitor::MonitorTab>,
         force_new: bool,
     ) {
-        let Some(window) = std::sync::OnceLock::get(&self.monitor_window) else {
+        let Some(window) = std::sync::OnceLock::get(&self.windows.monitor_window) else {
             return;
         };
         let prefer_existing = !force_new
@@ -749,21 +749,21 @@ impl ShellRuntime {
                             state.sort_col = t.default_sort_column();
                         }
                     });
-                    if let Some(cb) = std::sync::OnceLock::get(&self.monitor_open_sync_cb) {
+                    if let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_open_sync_cb) {
                         cb(true, Some(t));
                     }
                 }
                 crate::state::window_focus::present_window_handle(&target, hwnd);
                 return;
             }
-            if let Some(open) = std::sync::OnceLock::get(&self.new_monitor_cb) {
+            if let Some(open) = std::sync::OnceLock::get(&self.hooks.new_monitor_cb) {
                 open(tab);
                 return;
             }
         }
         let was_visible = window.is_visible();
         let prefs = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -786,8 +786,8 @@ impl ShellRuntime {
         } else {
             query_live_monitor_takeover_state(mon.intercept_ctrl_shift_esc)
         };
-        if self.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && let Some(cb) = std::sync::OnceLock::get(&self.monitor_prefs_sync_cb)
+        if self.windows.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_prefs_sync_cb)
         {
             cb(&mon);
         }
@@ -829,14 +829,14 @@ impl ShellRuntime {
         window.open();
         window.show();
         window.focus();
-        if let Some(cb) = std::sync::OnceLock::get(&self.monitor_open_sync_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_open_sync_cb) {
             cb(true, target_tab);
         }
     }
 
     /// Gracefully shuts down the background NanoMonitor telemetry/Governor service if attached.
     pub fn shutdown_monitor_service(&self) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.monitor_shutdown_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_shutdown_cb) {
             cb();
         }
     }
@@ -848,7 +848,7 @@ impl ShellRuntime {
         let rt = self.effective_reduce_transparency();
         let rm = self.effective_reduce_motion();
         let tiled = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -866,14 +866,14 @@ impl ShellRuntime {
     /// Synchronizes theme, Reduce Transparency, locale, and sidebar presentation into the
     /// standalone Widget Library window.
     pub fn sync_widget_gallery_appearance(&self) {
-        let Some(gallery) = std::sync::OnceLock::get(&self.widget_gallery) else {
+        let Some(gallery) = std::sync::OnceLock::get(&self.windows.widget_gallery) else {
             return;
         };
         let locale = self.locale();
         let dark = self.effective_dark_theme();
         let rt = self.effective_reduce_transparency();
         let tiled = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -890,14 +890,14 @@ impl ShellRuntime {
     /// Synchronizes persisted `NanoMonitorPreferences` into both `MonitorService` and the UI window.
     pub fn sync_monitor_preferences(&self) {
         let mon = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
             .preferences
             .nano_monitor
             .clone();
-        if let Some(cb) = std::sync::OnceLock::get(&self.monitor_prefs_sync_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_prefs_sync_cb) {
             cb(&mon);
         }
         let rules: Vec<shell_ui::monitor::MonitorGovernorRule> = mon

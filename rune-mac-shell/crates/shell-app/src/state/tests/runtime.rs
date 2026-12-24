@@ -87,7 +87,7 @@ fn p2_01_and_p2_04_settings_commit_keeps_runtime_and_disk_consistent_on_failure(
     ));
     let _ = fs::remove_dir_all(&bad_dir);
     fs::create_dir_all(&bad_dir).expect("create blocking directory at settings path");
-    *runtime.settings_store.lock().unwrap() = ShellSettingsStore::load_or_default_at(bad_dir.clone());
+    *runtime.stores.settings_store.lock().unwrap() = ShellSettingsStore::load_or_default_at(bad_dir.clone());
     runtime.is_headless = false;
 
     let before_recents = runtime.show_recents_enabled();
@@ -144,17 +144,17 @@ fn quit_shell_is_idempotent_wakes_both_primary_surfaces_and_guards_confirm_reent
 
     let monitor_shutdowns = Arc::new(AtomicUsize::new(0));
     let ms = Arc::clone(&monitor_shutdowns);
-    let _ = runtime.monitor_shutdown_cb.set(Arc::new(move || {
+    let _ = runtime.hooks.monitor_shutdown_cb.set(Arc::new(move || {
         ms.fetch_add(1, Ordering::AcqRel);
     }));
     let archive_shutdowns = Arc::new(AtomicUsize::new(0));
     let as_cnt = Arc::clone(&archive_shutdowns);
-    let _ = runtime.archive_shutdown_cb.set(Arc::new(move || {
+    let _ = runtime.hooks.archive_shutdown_cb.set(Arc::new(move || {
         as_cnt.fetch_add(1, Ordering::AcqRel);
     }));
     let appmgr_shutdowns = Arc::new(AtomicUsize::new(0));
     let am_cnt = Arc::clone(&appmgr_shutdowns);
-    let _ = runtime.appmgr_shutdown_cb.set(Arc::new(move || {
+    let _ = runtime.hooks.appmgr_shutdown_cb.set(Arc::new(move || {
         am_cnt.fetch_add(1, Ordering::AcqRel);
     }));
 
@@ -201,6 +201,83 @@ fn quit_shell_is_idempotent_wakes_both_primary_surfaces_and_guards_confirm_reent
     assert!(live_rt.core_flags.quit_confirm_open.load(Ordering::Acquire));
 
     for p in live_cleanup {
+        let _ = fs::remove_file(p);
+    }
+}
+
+#[test]
+fn runtime_command_bus_drains_broadcasts_and_shuts_down_features() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use nano_shell_api::{
+        AppCommand, CommandHandled, FeatureId, FeatureRuntimeCtx, ShellFeature, WindowSurfaceKind,
+    };
+
+    struct ProbeFeature {
+        handled: Arc<AtomicUsize>,
+        settings_updates: Arc<AtomicUsize>,
+        shut_down: Arc<AtomicBool>,
+    }
+
+    impl ShellFeature for ProbeFeature {
+        fn id(&self) -> FeatureId {
+            FeatureId::new("test.runtime.probe")
+        }
+
+        fn init(
+            &self,
+            _ctx: &nano_shell_api::FeatureInitCtx,
+        ) -> Result<(), nano_shell_api::FeatureError> {
+            Ok(())
+        }
+
+        fn handle_command(&self, _cmd: &AppCommand, _ctx: &FeatureRuntimeCtx) -> CommandHandled {
+            self.handled.fetch_add(1, Ordering::SeqCst);
+            CommandHandled::Handled
+        }
+
+        fn on_settings_changed(&self, _settings: &Arc<nano_config::ShellSettings>) {
+            self.settings_updates.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn shutdown(&self) {
+            self.shut_down.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (rt, _, _, _, cleanup) = make_test_headless_runtime("command_bus");
+    let handled = Arc::new(AtomicUsize::new(0));
+    let settings_updates = Arc::new(AtomicUsize::new(0));
+    let shut_down = Arc::new(AtomicBool::new(false));
+    rt.feature_registry()
+        .register_feature(Arc::new(ProbeFeature {
+            handled: Arc::clone(&handled),
+            settings_updates: Arc::clone(&settings_updates),
+            shut_down: Arc::clone(&shut_down),
+        }))
+        .expect("register probe feature");
+
+    rt.command_sender()
+        .try_send(AppCommand::OpenWindow(WindowSurfaceKind::Settings {
+            page: Some("general".to_string()),
+        }))
+        .expect("enqueue command");
+    let report = rt.drain_app_commands(16);
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.handled, 1);
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+
+    let _ = rt
+        .commit_settings(|cfg| {
+            cfg.dock_auto_hide = !cfg.dock_auto_hide;
+        })
+        .expect("commit settings");
+    assert_eq!(settings_updates.load(Ordering::SeqCst), 1);
+
+    rt.shutdown_feature_registry();
+    assert!(shut_down.load(Ordering::SeqCst));
+
+    for p in cleanup {
         let _ = fs::remove_file(p);
     }
 }

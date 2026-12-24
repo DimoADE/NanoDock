@@ -81,7 +81,7 @@ pub(super) fn build_window(
     let locale = runtime.locale();
     let prefs = runtime.files_preferences();
     let tiled_sidebar = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -215,11 +215,11 @@ fn wire_runtime_callbacks(
 ) {
     let primary = Arc::downgrade(controller);
     let owner = Arc::downgrade(runtime);
-    let _ = runtime.open_files_cb.set(Arc::new(move |path| {
+    let _ = runtime.hooks.open_files_cb.set(Arc::new(move |path| {
         let Some(runtime) = owner.upgrade() else { return };
         let rt = runtime.clone();
         let primary = primary.clone();
-        runtime.menubar_handle.update_if(move |_, _| {
+        runtime.windows.menubar_handle.update_if(move |_, _| {
             let target = instances::preferred(&primary);
             let Some(host) = target.upgrade() else { return false };
             let Ok(mut ctrl) = host.lock() else { return false };
@@ -241,11 +241,11 @@ fn wire_runtime_callbacks(
 
     let new_primary = Arc::downgrade(controller);
     let new_owner = Arc::downgrade(runtime);
-    let _ = runtime.open_new_files_cb.set(Arc::new(move |path| {
+    let _ = runtime.hooks.open_new_files_cb.set(Arc::new(move |path| {
         let Some(runtime) = new_owner.upgrade() else { return };
         let rt = runtime.clone();
         let primary = new_primary.clone();
-        runtime.menubar_handle.update_if(move |_, _| {
+        runtime.windows.menubar_handle.update_if(move |_, _| {
             let target = instances::preferred(&primary);
             let Some(host) = target.upgrade() else { return false };
             let Ok(mut ctrl) = host.lock() else { return false };
@@ -261,11 +261,11 @@ fn wire_runtime_callbacks(
 
     let reveal_primary = Arc::downgrade(controller);
     let reveal_owner = Arc::downgrade(runtime);
-    let _ = runtime.reveal_files_cb.set(Arc::new(move |dir, select| {
+    let _ = runtime.hooks.reveal_files_cb.set(Arc::new(move |dir, select| {
         let Some(runtime) = reveal_owner.upgrade() else { return };
         let rt = runtime.clone();
         let primary = reveal_primary.clone();
-        runtime.menubar_handle.update_if(move |_, _| {
+        runtime.windows.menubar_handle.update_if(move |_, _| {
             let target = instances::preferred(&primary);
             let Some(host) = target.upgrade() else { return false };
             let Ok(mut ctrl) = host.lock() else { return false };
@@ -282,7 +282,7 @@ fn wire_runtime_callbacks(
 
     let external = Arc::downgrade(controller);
     let rt = Arc::downgrade(runtime);
-    let _ = runtime.open_shell_folder_cb.set(Arc::new(move |request| {
+    let _ = runtime.hooks.open_shell_folder_cb.set(Arc::new(move |request| {
         match request {
             FolderOpen::NewWindow => {
                 if let Some(runtime) = rt.upgrade()
@@ -290,7 +290,7 @@ fn wire_runtime_callbacks(
                         == shell_win32::NanoWindowOpenBehavior::PreferExisting
                 {
                     let primary = external.clone();
-                    runtime.menubar_handle.update_if(move |_, _| {
+                    runtime.windows.menubar_handle.update_if(move |_, _| {
                         let target = instances::preferred(&primary);
                         let Some(host) = target.upgrade() else { return false };
                         let Ok(mut ctrl) = host.lock() else { return false };
@@ -316,7 +316,7 @@ fn wire_runtime_callbacks(
         }
     }));
 
-    let _ = runtime.files_prefs_sync_cb.set(Arc::new(move |prefs| {
+    let _ = runtime.hooks.files_prefs_sync_cb.set(Arc::new(move |prefs| {
         for arc in instances::live() {
             if let Ok(mut ctrl) = arc.lock() {
                 ctrl.apply_preferences(prefs);
@@ -324,7 +324,7 @@ fn wire_runtime_callbacks(
         }
     }));
 
-    let _ = runtime.files_archive_enabled_sync_cb.set(Arc::new(move |enabled| {
+    let _ = runtime.hooks.files_archive_enabled_sync_cb.set(Arc::new(move |enabled| {
         for arc in instances::live() {
             if let Ok(mut ctrl) = arc.lock() {
                 ctrl.apply_archive_enabled(enabled);
@@ -333,7 +333,7 @@ fn wire_runtime_callbacks(
     }));
 
     let _ = runtime
-        .files_appearance_sync_cb
+        .hooks.files_appearance_sync_cb
         .set(Arc::new(move |dark, reduce_tp, locale, tiled| {
             for arc in instances::live() {
                 if let Ok(mut ctrl) = arc.lock() {

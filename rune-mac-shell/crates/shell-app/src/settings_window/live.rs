@@ -5,7 +5,7 @@ use shell_win32::{NanoFilesPreferences, ShellSettings};
 
 impl ShellRuntime {
     pub fn notify_files_preferences_changed(&self, prefs: &NanoFilesPreferences) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.files_prefs_sync_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.files_prefs_sync_cb) {
             cb(prefs);
         }
     }
@@ -46,7 +46,7 @@ impl ShellRuntime {
         if before.theme != after.theme {
             self.apply_personalize_snapshot(self.personalize_snapshot());
             self.sync_search_appearance();
-            if let Some(cb) = std::sync::OnceLock::get(&self.radial_backdrop_sync_cb) {
+            if let Some(cb) = std::sync::OnceLock::get(&self.hooks.radial_backdrop_sync_cb) {
                 cb(self.effective_reduce_transparency());
             }
         }
@@ -102,7 +102,7 @@ impl ShellRuntime {
             || before.intercept_win_start_menu != after.intercept_win_start_menu
             || before.files.enabled != after.files.enabled
             || before.files.intercept_win_e != after.files.intercept_win_e)
-            && let Some(cb) = std::sync::OnceLock::get(&self.shortcut_reload_cb)
+            && let Some(cb) = std::sync::OnceLock::get(&self.hooks.shortcut_reload_cb)
         {
             cb();
         }
@@ -132,7 +132,7 @@ impl ShellRuntime {
                 self.sync_island_plugin_mounts();
             }
             self.sync_island_preferences();
-            if let Some(gallery) = std::sync::OnceLock::get(&self.widget_gallery) {
+            if let Some(gallery) = std::sync::OnceLock::get(&self.windows.widget_gallery) {
                 let next_island = after.island.clone();
                 gallery.update(move |g, _| {
                     g.island_studio.settings = next_island;

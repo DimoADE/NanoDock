@@ -72,7 +72,7 @@ impl ConnectionAlerts {
     ) {
         let (drives, bluetooth) = {
             let store = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let prefs = &store.settings().preferences;
@@ -140,7 +140,7 @@ impl ConnectionAlerts {
             );
         }
         let devices = runtime
-            .last_bluetooth_devices
+            .telemetry.last_bluetooth_devices
             .read()
             .unwrap_or_else(|e| e.into_inner());
         if !devices.available {

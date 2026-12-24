@@ -189,7 +189,7 @@ fn append_installed_app_hits(
 ) {
     let pinned_ids = runtime.pinned_app_id_set();
     let start_pinned_ids: HashSet<String> = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -606,7 +606,7 @@ impl AppsLauncherController {
         let rt_save = Arc::clone(runtime);
         crate::os_services::thread_pool::submit_mta(move || {
             let mut store = rt_save
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if store.settings().preferences.start_menu_view_mode != raw {
@@ -689,7 +689,7 @@ impl AppsLauncherController {
                 let target_id = entry.id.clone();
                 let next_pinned = {
                     let mut store = runtime
-                        .settings_store
+                        .stores.settings_store
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     let list = &mut store.settings_mut().preferences.start_menu_pinned_ids;
@@ -705,7 +705,7 @@ impl AppsLauncherController {
                 let rt_save = Arc::clone(runtime);
                 crate::os_services::thread_pool::submit_mta(move || {
                     let store = rt_save
-                        .settings_store
+                        .stores.settings_store
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if let Err(err) = store.save() {
@@ -758,7 +758,7 @@ impl AppsLauncherController {
                 self.close(runtime);
                 let target_dir = path.parent().map(PathBuf::from);
                 if runtime.files_preferences().enabled
-                    && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
+                    && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
                 {
                     cb(target_dir);
                 } else {
@@ -772,7 +772,7 @@ impl AppsLauncherController {
                 self.close(runtime);
                 if is_dir
                     && runtime.files_preferences().enabled
-                    && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
+                    && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
                 {
                     cb(Some(path));
                 } else {
@@ -916,7 +916,7 @@ fn execute_start_builtin_command(cmd_id: &str, runtime: &Arc<ShellRuntime>) {
         }
         CMD_TASK_MANAGER => {
             let use_monitor = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .settings()

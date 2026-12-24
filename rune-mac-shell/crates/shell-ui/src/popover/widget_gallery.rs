@@ -209,7 +209,11 @@ fn render_gallery_search_box(
     card_border: Color,
     accent: Color,
 ) -> El {
-    let search_input = text_input(&s.gallery_search_edit, TextStyle::new(12.0, 480.0))
+    let fallback_edit = rune::TextEdit::default();
+    let search_edit = s
+        .widget_gallery_runtime()
+        .map_or(&fallback_edit, |rt| &rt.search_edit);
+    let search_input = text_input(search_edit, TextStyle::new(12.0, 480.0))
         .key("gal-search-input")
         .label(placeholder)
         .single_line()
@@ -218,10 +222,13 @@ fn render_gallery_search_box(
         .color(pri)
         .caret(accent, accent.alpha(0.32))
         .placeholder(placeholder, mut_fg)
-        .on_edit(|st: &mut PopoverState| &mut st.gallery_search_edit)
+        .on_edit(|st: &mut PopoverState| &mut st.widget_gallery_runtime_mut_or_init().search_edit)
         .on_input_change(|st: &mut PopoverState, _tx| {
             let mut req = Vec::new();
-            let q = st.gallery_search_edit.text.clone();
+            let q = st
+                .widget_gallery_runtime()
+                .map(|rt| rt.search_edit.text.clone())
+                .unwrap_or_default();
             if let PopoverContent::WidgetGallery(inner) = &mut st.content {
                 inner.search_query = q.clone();
                 inner.visible_row_range = (0, 3);
@@ -320,7 +327,7 @@ fn render_category_sidebar(
                 .hover(if selected { accent } else { hover_bg })
                 .hit()
                 .on_press(move |st: &mut PopoverState| {
-                    let q = st.gallery_search_edit.text.clone();
+                    let q = st.widget_gallery_runtime().map_or_else(String::new, |rt| rt.search_edit.text.clone());
                     let mut req = Vec::new();
                     if let PopoverContent::WidgetGallery(inner) = &mut st.content {
                         inner.selected_category = cat;
@@ -581,8 +588,10 @@ fn render_detail_stage(
     let disp_h = raw_h * fit_scale;
 
     let is_dragging_detail = gal.active_drag.as_ref().is_some_and(|d| !d.outside);
+    let empty_photos = std::collections::HashMap::new();
+    let photo_cache = s.photo_cache().unwrap_or(&empty_photos);
     let preview_card = render_widget_preview_card(
-        &s.photo_cache,
+        photo_cache,
         "gal-detail-card",
         99_999,
         gal.selected_size,

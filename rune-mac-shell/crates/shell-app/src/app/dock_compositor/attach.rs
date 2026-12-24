@@ -49,7 +49,7 @@ fn handle_dock_pointer_up(
         rt.set_dock_drag_click_suppressed(true);
     }
     let rt_up = Arc::clone(rt);
-    rt.dock_handle.update_if(move |state, _| {
+    rt.windows.dock_handle.update_if(move |state, _| {
         let mut changed = false;
         if state.drag_drop_hover_index.is_some() {
             state.set_drag_drop_hover_index(None);
@@ -87,7 +87,7 @@ fn handle_dock_long_press(
         return;
     };
     let rt_lp = Arc::clone(rt);
-    rt.dock_handle.update(move |state, _| {
+    rt.windows.dock_handle.update(move |state, _| {
         if state.is_dragging() {
             return;
         }
@@ -143,7 +143,7 @@ fn handle_dock_drop_files(
         return;
     }
     let rt_drop = Arc::clone(rt);
-    rt.dock_handle.update(move |state, _| {
+    rt.windows.dock_handle.update(move |state, _| {
         state.set_drag_drop_hover_index(None);
         if let Some(app_id) = state.hit_test_app_id_dip(cx_dip, cy_dip).map(str::to_owned)
             && !is_virtual_apps_launcher_id(&app_id)
@@ -204,7 +204,7 @@ fn build_dock_surface_event_hook(
                 rt.dismiss_window_fan_visit();
                 rt.set_dock_long_press_consumed(false);
                 rt.set_dock_drag_click_suppressed(false);
-                rt.dock_handle.update(move |state, _| {
+                rt.windows.dock_handle.update(move |state, _| {
                     state.on_pointer_down_drag(client_x_dip, client_y_dip);
                 });
                 rt.wake_dock_surface();
@@ -221,7 +221,7 @@ fn build_dock_surface_event_hook(
                         return;
                     }
                     let rt_move = Arc::clone(&rt);
-                    rt.dock_handle.update_if(move |state, _| {
+                    rt.windows.dock_handle.update_if(move |state, _| {
                         if state.is_drag_pending_or_active() {
                             let active = state.on_pointer_move_drag(client_x_dip, client_y_dip);
                             if active {
@@ -244,27 +244,27 @@ fn build_dock_surface_event_hook(
                 ..
             } => handle_dock_pointer_up(&rt, client_x_dip, client_y_dip, dragged),
             DockSurfaceEvent::PointerLeave => {
-                rt.dock_handle.update(|state, _| {
+                rt.windows.dock_handle.update(|state, _| {
                     state.on_pointer_leave();
                 });
-                rt.dock_handle.wake();
+                rt.windows.dock_handle.wake();
             }
             DockSurfaceEvent::AnimTick => {
                 // Spring integration and live cursor sampling run strictly once per display
                 // frame in `shell_dock_poll`; only refresh slot hit snapshots when slots are
                 // entering/leaving or sliding during drag.
                 let rt_tick = Arc::clone(&rt);
-                rt.dock_handle.update_if(move |state, _| {
+                rt.windows.dock_handle.update_if(move |state, _| {
                     if state.has_active_presence_transitions() || state.has_active_drag_slide() {
                         rt_tick.sync_dock_live_hit_snapshot(state);
                     }
                     false
                 });
-                rt.dock_handle.wake();
+                rt.windows.dock_handle.wake();
             }
             DockSurfaceEvent::StateUpdated => {
                 flush_pending_dock_reposition_unlocked(&rt);
-                rt.dock_handle.wake();
+                rt.windows.dock_handle.wake();
             }
             DockSurfaceEvent::LongPress {
                 client_x_dip,
@@ -319,7 +319,7 @@ fn handle_ole_drop_files(
     files: Vec<PathBuf>,
 ) -> DropZoneEffect {
     if files.is_empty() {
-        rt.dock_handle.update_if(|state, _| {
+        rt.windows.dock_handle.update_if(|state, _| {
             let preview = state.set_external_pin_preview(None);
             if state.drag_drop_hover_index.is_some() || preview {
                 state.set_drag_drop_hover_index(None);
@@ -336,7 +336,7 @@ fn handle_ole_drop_files(
     let cy_dip = client_y_px as f32 / scale;
     let effect = resolve_dock_drop_zone_effect(rt, cx_dip, cy_dip);
     if let Some(index) = external_pin_index(rt, cx_dip, cy_dip) {
-        rt.dock_handle.update(|state, _| {
+        rt.windows.dock_handle.update(|state, _| {
             state.set_drag_drop_hover_index(None);
             state.set_external_pin_preview(None);
         });
@@ -345,7 +345,7 @@ fn handle_ole_drop_files(
         return DropZoneEffect::PinItem;
     }
     let rt_drop = Arc::clone(rt);
-    rt.dock_handle.update(move |state, _| {
+    rt.windows.dock_handle.update(move |state, _| {
         state.set_external_pin_preview(None);
         if state.drag_drop_hover_index.is_some() {
             state.set_drag_drop_hover_index(None);
@@ -408,7 +408,7 @@ fn build_dock_ole_drop_handler(hwnd: isize, rt_weak: Weak<ShellRuntime>) -> Drop
                 let cy_dip = client_y_px as f32 / scale;
                 let effect = resolve_dock_drop_zone_effect(&rt, cx_dip, cy_dip);
                 let preview = external_pin_index(&rt, cx_dip, cy_dip);
-                rt.dock_handle.update_if(move |state, _| {
+                rt.windows.dock_handle.update_if(move |state, _| {
                     let preview_changed = state.set_external_pin_preview(preview);
                     let target_idx = state
                         .hit_test_slot_dip(cx_dip, cy_dip)
@@ -424,7 +424,7 @@ fn build_dock_ole_drop_handler(hwnd: isize, rt_weak: Weak<ShellRuntime>) -> Drop
                 effect
             }
             DropTargetEvent::DragLeave => {
-                rt.dock_handle.update_if(|state, _| {
+                rt.windows.dock_handle.update_if(|state, _| {
                     let preview_changed = state.set_external_pin_preview(None);
                     if state.drag_drop_hover_index.is_some() || preview_changed {
                         state.set_drag_drop_hover_index(None);
@@ -485,7 +485,7 @@ impl DockCompositorState {
                             rt.set_dock_drag_active(false);
                             rt.set_dock_drag_click_suppressed(false);
                             let rt_ui = Arc::clone(&rt);
-                            rt.dock_handle.update(move |state, _| {
+                            rt.windows.dock_handle.update(move |state, _| {
                                 state.cancel_drag();
                                 rt_ui.sync_dock_live_hit_snapshot(state);
                             });
@@ -563,7 +563,7 @@ impl DockCompositorState {
         if self.is_host_backdrop_unavailable()
             && let Some(rt) = self.runtime.as_ref().and_then(Weak::upgrade)
         {
-            rt.dock_handle.update(|st, _| {
+            rt.windows.dock_handle.update(|st, _| {
                 st.host_backdrop_unavailable = true;
             });
         }

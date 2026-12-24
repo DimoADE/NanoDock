@@ -268,7 +268,7 @@ fn start_cycle_and_winx_hotkeys(ctx: &BootstrapContext, services_arc: &Arc<Mutex
             let rt_ui = Arc::clone(&rt_winx);
             let pop_ui = Arc::clone(&pop_winx);
             let sp_ui = Arc::clone(&sp_winx);
-            rt_winx.menubar_handle.update_if(move |_, _| {
+            rt_winx.windows.menubar_handle.update_if(move |_, _| {
                 toggle_apple_menu_from_hotkey(&rt_ui, &pop_ui, &sp_ui);
                 false
             });
@@ -441,7 +441,7 @@ fn start_window_tracker(ctx: &BootstrapContext, services_arc: &Arc<Mutex<LiveSer
     if ctx.stop_boot.load(Ordering::Acquire) {
         return;
     }
-    let ignore_bg = ctx.rt_boot.settings_store.lock()
+    let ignore_bg = ctx.rt_boot.stores.settings_store.lock()
         .map(|s| s.settings().preferences.ignore_background_processes).unwrap_or(true);
     shell_win32::set_ignore_background_processes(ignore_bg);
     let rt_tracker = Arc::clone(&ctx.rt_boot);
@@ -606,7 +606,7 @@ fn sync_dock_snapshot_layout_and_ui(
     {
         let rt_ui = Arc::clone(rt_tracker);
         let dc_resize = Arc::clone(dock_comp_for_tracker);
-        rt_tracker.dock_handle.update(move |state, _| {
+        rt_tracker.windows.dock_handle.update(move |state, _| {
             let _tick_probe = startup_metrics::MainThreadTickProbe::enter();
             let _stage = enter_ui_stage(UiStage::DockSync);
             rt_ui.dock_ui_pending.store(false, Ordering::Release);
@@ -825,7 +825,7 @@ fn start_os_services_and_wpn(ctx: &BootstrapContext, services_arc: &Arc<Mutex<Li
                 }
             });
         });
-        let _ = ctx.rt_boot.notification_service_sync.set(Arc::clone(&sync));
+        let _ = ctx.rt_boot.hooks.notification_service_sync.set(Arc::clone(&sync));
         crate::os_services::wpn::wpndb::install_badges_db_hooks();
         sync();
     }

@@ -83,7 +83,7 @@ struct OpenHistoryWindow {
 
 fn current_history_surface_style(runtime: &ShellRuntime) -> (GlobalSurfaceStyle, bool) {
     let store = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let s = store.settings();
@@ -744,7 +744,7 @@ fn compute_right_rail_window_px(runtime: &ShellRuntime) -> HistoryRailGeometry {
     let dock_on_this_monitor = !dock_auto_hide
         && (active_dock_mon == 0 || active_dock_mon == desc.hmonitor);
     let dock_icon_dip = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()

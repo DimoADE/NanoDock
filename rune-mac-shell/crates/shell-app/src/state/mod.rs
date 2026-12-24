@@ -73,7 +73,8 @@ pub(crate) use runtime::{detected_low_cost_igpu, record_detected_low_cost_igpu};
 #[allow(unused_imports)]
 pub use runtime::{
     AppMgrFocusTarget, DockAutoHideSyncFn, DockLayoutReconfigureFn, IslandRuntimeHooks,
-    RefreshTrackerFn, ShellRuntime, ShotTriggerAction, SurfaceWakeFn, WidgetRuntimeSummary,
+    LegacyLateHooks, OsTelemetryStore, PersistenceStores, RefreshTrackerFn, ShellRuntime,
+    ShotTriggerAction, SurfaceWakeFn, WidgetRuntimeSummary, WindowRegistry,
     compute_window_animations_disabled, default_motion_config_path, load_or_init_motion_config_at,
     persist_motion_config_at, register_updater_hooks, system_to_ui_locale, ui_to_system_locale,
 };

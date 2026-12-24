@@ -20,7 +20,7 @@ use crate::watchdog::{UiStage, enter_ui_stage};
 use super::super::menubar_compositor::{MenuBarCompositorState, SecondaryMenuBarHost};
 
 fn tray_peek_delays(rt: &ShellRuntime) -> (u64, u64) {
-    let store = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+    let store = rt.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
     let prefs = &store.settings().preferences;
     if prefs.tray_visibility != 0 {
         (prefs.tray_delay.into(), prefs.hide_delay.into())
@@ -91,7 +91,7 @@ fn handle_primary_menubar_fs_event(
             state.peek.reset();
             let pop_fs = Arc::clone(ctx.popovers);
             let rt_fs = Arc::clone(ctx.runtime);
-            ctx.runtime.popover_handle.update(move |pop_state, _| {
+            ctx.runtime.windows.popover_handle.update(move |pop_state, _| {
                 if !rt_fs.is_dock_popover_open()
                     && let Ok(mut pop) = pop_fs.lock()
                 {
@@ -99,7 +99,7 @@ fn handle_primary_menubar_fs_event(
                 }
             });
             let menu_comp_ui = Arc::clone(ctx.menubar_compositor);
-            ctx.runtime.menubar_handle.update(move |mb_state, _| {
+            ctx.runtime.windows.menubar_handle.update(move |mb_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 mb_state.set_fullscreen_hidden(true);
                 if let Ok(mut comp) = menu_comp_ui.lock() {
@@ -109,7 +109,7 @@ fn handle_primary_menubar_fs_event(
         }
         FullscreenTransitionEvent::FinishHide => {
             let menu_comp_ui = Arc::clone(ctx.menubar_compositor);
-            ctx.runtime.menubar_handle.update_if(move |_state, _| {
+            ctx.runtime.windows.menubar_handle.update_if(move |_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 if let Ok(mut comp) = menu_comp_ui.lock() {
                     comp.finish_fullscreen_hide();
@@ -123,7 +123,7 @@ fn handle_primary_menubar_fs_event(
             state.peek_hide_deadline_ms = None;
             let reduce_motion = ctx.runtime.effective_reduce_motion();
             let menu_comp_ui = Arc::clone(ctx.menubar_compositor);
-            ctx.runtime.menubar_handle.update(move |mb_state, _| {
+            ctx.runtime.windows.menubar_handle.update(move |mb_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 if let Ok(mut comp) = menu_comp_ui.lock() {
                     comp.begin_fullscreen_show_animated(reduce_motion);
@@ -133,7 +133,7 @@ fn handle_primary_menubar_fs_event(
         }
         FullscreenTransitionEvent::FinishShow => {
             let menu_comp_ui = Arc::clone(ctx.menubar_compositor);
-            ctx.runtime.menubar_handle.update_if(move |_state, _| {
+            ctx.runtime.windows.menubar_handle.update_if(move |_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 if let Ok(mut comp) = menu_comp_ui.lock() {
                     comp.finish_fullscreen_show();
@@ -215,7 +215,7 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
         {
             state.peek_hide_deadline_ms = None;
             let mc_ui = Arc::clone(ctx.menubar_compositor);
-            ctx.runtime.menubar_handle.update_if(move |_state, _| {
+            ctx.runtime.windows.menubar_handle.update_if(move |_state, _| {
                 if let Ok(mut comp) = mc_ui.lock() {
                     comp.finish_fullscreen_hide();
                 }
@@ -230,7 +230,7 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
     let mc_ui = Arc::clone(ctx.menubar_compositor);
     if show {
         state.peek_hide_deadline_ms = None;
-        ctx.runtime.menubar_handle.update(move |mb_state, _| {
+        ctx.runtime.windows.menubar_handle.update(move |mb_state, _| {
             if let Ok(mut comp) = mc_ui.lock() {
                 comp.begin_fullscreen_show_animated(reduce_motion);
             }
@@ -241,7 +241,7 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
         });
     } else if reduce_motion {
         state.peek_hide_deadline_ms = None;
-        ctx.runtime.menubar_handle.update(move |mb_state, _| {
+        ctx.runtime.windows.menubar_handle.update(move |mb_state, _| {
             mb_state.set_fullscreen_hidden(true);
             if let Ok(mut comp) = mc_ui.lock() {
                 comp.finish_fullscreen_hide();
@@ -252,7 +252,7 @@ fn tick_primary_menubar_fs_peek(state: &mut PrimaryMenubarFsState, ctx: &Primary
             ctx.now_ms
                 .saturating_add(shell_win32::FULLSCREEN_SLIDE_SETTLE_MS),
         );
-        ctx.runtime.menubar_handle.update(move |mb_state, _| {
+        ctx.runtime.windows.menubar_handle.update(move |mb_state, _| {
             mb_state.set_fullscreen_hidden(true);
         });
     }

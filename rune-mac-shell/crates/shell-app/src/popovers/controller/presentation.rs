@@ -68,7 +68,7 @@ fn push_popover_state_content(
     let low_cost_igpu = runtime.is_low_cost_igpu();
     let (frosted, glass_tinted, blur_percent) = {
         let store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let s = store.settings();
@@ -104,7 +104,7 @@ fn push_popover_state_content(
     if let Some(state) = state {
         apply_common(state);
     } else {
-        runtime.popover_handle.update(move |state, _| {
+        runtime.windows.popover_handle.update(move |state, _| {
             apply_common(state);
         });
     }
@@ -194,7 +194,7 @@ fn sync_control_center_slider_cache(
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let slider_cache = Arc::clone(&ctrl.slider_rect_win_dip);
-        runtime.popover_handle.update(move |st, _| {
+        runtime.windows.popover_handle.update(move |st, _| {
             if let Some(r) = st.volume_slider_rect_in_window_dip() {
                 *slider_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             }
@@ -332,7 +332,7 @@ impl PopoverController {
             let arc_ui = Arc::clone(self_arc);
             let source = ActivePopoverSource::TrayTooltip(tray_id);
             let was_visible = self.active_source.is_some();
-            runtime.popover_handle.update(move |state, _| {
+            runtime.windows.popover_handle.update(move |state, _| {
                 let Some(ctrl_arc) = self_weak.upgrade() else {
                     return;
                 };
@@ -584,11 +584,11 @@ impl PopoverController {
                     size_dip.0.max(1.0),
                     size_dip.1.max(1.0),
                 ];
-                runtime.popover_handle.update(move |_, tx| {
+                runtime.windows.popover_handle.update(move |_, tx| {
                     tx.instant();
                     tx.set_window_frame(frame_dip);
                 });
-                runtime.popover_handle.show();
+                runtime.windows.popover_handle.show();
                 return;
             }
             let (outer_rect_px, _) = expand_card_rect_with_shadow_margin_px(
@@ -598,14 +598,14 @@ impl PopoverController {
             );
             self.pending_show = Some(pending);
             runtime
-                .popover_handle
+                .windows.popover_handle
                 .set_position((outer_rect_px.left, outer_rect_px.top));
-            runtime.popover_handle.show();
+            runtime.windows.popover_handle.show();
             return;
         }
 
         // Route show through `AppHandle` to cancel any pending queued `Hide` before revealing.
-        runtime.popover_handle.show();
+        runtime.windows.popover_handle.show();
         self.present_on_live_hwnd(pending, false, runtime, self_arc);
     }
 
@@ -698,7 +698,7 @@ impl PopoverController {
             self.set_keyboard_focusable(false);
         }
         let blur_percent = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -892,7 +892,7 @@ impl PopoverController {
     ) {
         let (frosted, blur_percent) = {
             let store = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let p = &store.settings().preferences;

@@ -32,7 +32,7 @@ pub(crate) fn start_os_services_hub(
     let hud = Arc::clone(&volume_hud);
     let pop = Arc::clone(&popovers);
     let enabled = {
-        let store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let prefs = &store.settings().preferences;
         prefs.media || (prefs.island.enabled && prefs.island.show_media_lyrics)
     };
@@ -44,7 +44,7 @@ pub(crate) fn start_os_services_hub(
     runtime.set_os_services_hub(Some(Arc::clone(&hub)));
     let weak_runtime = Arc::downgrade(&runtime);
     let weak_pop = Arc::downgrade(&popovers);
-    let _ = runtime.refresh_service_panels.set(Arc::new(move || {
+    let _ = runtime.hooks.refresh_service_panels.set(Arc::new(move || {
         if let (Some(rt), Some(pop)) = (weak_runtime.upgrade(), weak_pop.upgrade()) {
             push_control_center_update_if_open(&rt, &pop);
             push_notification_center_update_if_open(&rt, &pop);
@@ -52,7 +52,7 @@ pub(crate) fn start_os_services_hub(
     }));
     // A settings change can race the asynchronous startup of the other watchers.
     let current = {
-        let store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let prefs = &store.settings().preferences;
         prefs.media || (prefs.island.enabled && prefs.island.show_media_lyrics)
     };
@@ -67,22 +67,22 @@ fn seed_initial_os_hub_snapshot(runtime: &ShellRuntime, hub: &OsServicesHub) {
     let initial_snap = hub.snapshot();
     sync_bt_devices_to_island(runtime, &initial_snap.bluetooth_devices);
     *runtime
-        .last_network_status
+        .telemetry.last_network_status
         .write()
         .unwrap_or_else(|e| e.into_inner()) = initial_snap.network.clone();
     *runtime
-        .last_ethernet_status
+        .telemetry.last_ethernet_status
         .write()
         .unwrap_or_else(|e| e.into_inner()) = initial_snap.ethernet.clone();
     *runtime
-        .last_bluetooth_status
+        .telemetry.last_bluetooth_status
         .write()
         .unwrap_or_else(|e| e.into_inner()) = initial_snap.bluetooth.clone();
     *runtime
-        .last_bluetooth_devices
+        .telemetry.last_bluetooth_devices
         .write()
         .unwrap_or_else(|e| e.into_inner()) = initial_snap.bluetooth_devices.clone();
-    runtime.last_wifi_radio_on.store(
+    runtime.telemetry.last_wifi_radio_on.store(
         initial_snap.network.wifi_radio_on || initial_snap.network.wifi_connected,
         Ordering::Release,
     );
@@ -98,7 +98,7 @@ fn dispatch_os_service_event(
     match event {
         OsServiceEvent::AudioChanged(evt) => handle_audio_changed(evt, rt, hud, pop),
         OsServiceEvent::AudioOutputsChanged(devices) => {
-            *rt.last_audio_outputs
+            *rt.telemetry.last_audio_outputs
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = devices;
             push_control_center_update_if_open(rt, pop);
@@ -106,39 +106,39 @@ fn dispatch_os_service_event(
         OsServiceEvent::PowerChanged(pwr) => handle_power_changed(pwr, rt, pop),
         OsServiceEvent::NetworkChanged(net) => handle_network_changed(net, rt, pop),
         OsServiceEvent::EthernetChanged(eth) => {
-            *rt.last_ethernet_status
+            *rt.telemetry.last_ethernet_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = eth;
             rt.sync_menubar_network_icon();
             push_control_center_update_if_open(rt, pop);
         }
         OsServiceEvent::WifiNetworksChanged(nets) => {
-            rt.cc_wifi_scanning.store(false, Ordering::Release);
-            *rt.last_wifi_networks
+            rt.telemetry.cc_wifi_scanning.store(false, Ordering::Release);
+            *rt.telemetry.last_wifi_networks
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = nets;
             push_control_center_update_if_open(rt, pop);
         }
         OsServiceEvent::WifiAcmNotification(acm) => handle_wifi_acm_notification(acm, rt, pop),
         OsServiceEvent::BluetoothChanged(bt) => {
-            *rt.last_bluetooth_status
+            *rt.telemetry.last_bluetooth_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = bt;
             push_control_center_update_if_open(rt, pop);
         }
         OsServiceEvent::BluetoothDevicesChanged(snap) => {
             sync_bt_devices_to_island(rt, &snap);
-            *rt.last_bluetooth_devices
+            *rt.telemetry.last_bluetooth_devices
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = snap;
-            rt.cc_bt_connecting_ids
+            rt.telemetry.cc_bt_connecting_ids
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             push_control_center_update_if_open(rt, pop);
         }
         OsServiceEvent::BluetoothNearbyChanged(devs) => {
-            *rt.last_bluetooth_nearby
+            *rt.telemetry.last_bluetooth_nearby
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = devs;
             push_control_center_update_if_open(rt, pop);
@@ -146,19 +146,19 @@ fn dispatch_os_service_event(
         OsServiceEvent::MediaChanged(media) => handle_media_changed(media, rt, pop),
         OsServiceEvent::PersonalizeChanged(p) => rt.apply_personalize_snapshot(p),
         OsServiceEvent::NightLightChanged(nl) => {
-            *rt.last_night_light
+            *rt.telemetry.last_night_light
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = nl;
             push_control_center_update_if_open(rt, pop);
         }
         OsServiceEvent::EnergySaverChanged(es) => {
-            *rt.last_energy_saver
+            *rt.telemetry.last_energy_saver
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = es;
             push_control_center_update_if_open(rt, pop);
         }
         OsServiceEvent::HotspotChanged(hs) => {
-            *rt.last_hotspot
+            *rt.telemetry.last_hotspot
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = hs;
         }
@@ -192,7 +192,7 @@ fn handle_audio_changed(
 ) {
     let prev_audio = {
         let guard = rt
-            .last_system_status
+            .telemetry.last_system_status
             .read()
             .unwrap_or_else(|e| e.into_inner());
         (guard.volume_percent, guard.is_muted)
@@ -250,7 +250,7 @@ fn handle_power_changed(
     let charging = pwr.has_battery && pwr.power_plugged_or_charging;
     {
         let mut guard = rt
-            .last_system_status
+            .telemetry.last_system_status
             .write()
             .unwrap_or_else(|e| e.into_inner());
         guard.has_battery = pwr.has_battery;
@@ -279,17 +279,17 @@ fn handle_network_changed(
     pop: &Arc<Mutex<PopoverController>>,
 ) {
     let wifi_radio_on = net.wifi_radio_on || net.wifi_connected;
-    rt.last_wifi_radio_on.store(wifi_radio_on, Ordering::Release);
+    rt.telemetry.last_wifi_radio_on.store(wifi_radio_on, Ordering::Release);
     {
         let mut guard = rt
-            .last_network_status
+            .telemetry.last_network_status
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = net.clone();
     }
     {
         let mut legacy = rt
-            .last_wifi_status
+            .telemetry.last_wifi_status
             .write()
             .unwrap_or_else(|e| e.into_inner());
         legacy.connected = net.wifi_connected;
@@ -317,10 +317,10 @@ fn handle_wifi_acm_notification(
 ) {
     match acm {
         WifiAcmEvent::ConnectionSucceeded { .. } => {
-            *rt.cc_wifi_connecting_ssid
+            *rt.telemetry.cc_wifi_connecting_ssid
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
-            *rt.cc_wifi_status_error
+            *rt.telemetry.cc_wifi_status_error
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             push_control_center_update_if_open(rt, pop);
@@ -334,13 +334,13 @@ fn handle_wifi_acm_notification(
             shell_win32::log_warn(format!(
                 "wifi connection failed profile='{profile_name}' deleted_profile={deleted_new_profile}: {message}"
             ));
-            *rt.cc_wifi_connecting_ssid
+            *rt.telemetry.cc_wifi_connecting_ssid
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             let err_msg = rt
                 .locale()
                 .format_wifi_join_error(&profile_name, &message, deleted_new_profile);
-            *rt.cc_wifi_status_error
+            *rt.telemetry.cc_wifi_status_error
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = Some(err_msg);
             push_control_center_update_if_open(rt, pop);
@@ -355,7 +355,7 @@ fn handle_media_changed(
     pop: &Arc<Mutex<PopoverController>>,
 ) {
     let (media_enabled, island_media_enabled) = {
-        let store = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = rt.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let prefs = &store.settings().preferences;
         (prefs.media, prefs.island.enabled && prefs.island.show_media_lyrics)
     };
@@ -367,7 +367,7 @@ fn handle_media_changed(
     }
     {
         let mut guard = rt
-            .last_media_playback
+            .telemetry.last_media_playback
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = media.clone();
@@ -377,7 +377,7 @@ fn handle_media_changed(
     }
     {
         let mut legacy = rt
-            .last_media_status
+            .telemetry.last_media_status
             .write()
             .unwrap_or_else(|e| e.into_inner());
         legacy.has_session = media.active;
@@ -397,7 +397,7 @@ fn handle_notifications_changed(
     seen_im_notif_ids: &Arc<Mutex<Option<SeenImNotifsMap>>>,
 ) {
     let island_im_enabled = {
-        let store = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = rt.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let prefs = &store.settings().preferences;
         notifs
             .items
@@ -408,7 +408,7 @@ fn handle_notifications_changed(
     let badge_items = notifs.items.clone();
     {
         let mut guard = rt
-            .last_notifications
+            .telemetry.last_notifications
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = notifs;

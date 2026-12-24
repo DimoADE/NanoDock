@@ -46,10 +46,10 @@ pub fn radial_menu_window_spec(
     let handle = app.handle();
     let controller = Arc::new(Mutex::new(RadialMenuController::new(handle, !is_headless)));
     let _ = runtime
-        .radial_menu_controller
+        .hooks.radial_menu_controller
         .set(Arc::clone(&controller) as Arc<dyn std::any::Any + Send + Sync>);
     let ctrl_rt = Arc::downgrade(&controller);
-    let _ = runtime.radial_backdrop_sync_cb.set(Arc::new(move |rt_flag| {
+    let _ = runtime.hooks.radial_backdrop_sync_cb.set(Arc::new(move |rt_flag| {
         if let Some(ctrl_arc) = ctrl_rt.upgrade()
             && let Ok(mut ctrl) = ctrl_arc.lock()
         {

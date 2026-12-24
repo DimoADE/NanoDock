@@ -57,18 +57,23 @@ fn render_wifi_password_drawer(
     strings: &I18nStrings,
     p: &WifiSheetPalette,
 ) -> El {
-    let pw_field = text_input(&s.wifi_password_edit, TextStyle::new(12.2, 480.0))
+    let fallback_edit = rune::TextEdit::default();
+    let (pw_edit, pw_revealed) = match s.cc_runtime() {
+        Some(rt) => (&rt.wifi_password_edit, rt.wifi_password_revealed),
+        None => (&fallback_edit, false),
+    };
+    let pw_field = text_input(pw_edit, TextStyle::new(12.2, 480.0))
         .key("cc-wifi-password-input")
         .label(strings.cc_password_placeholder)
         .single_line()
         .secure()
-        .revealed(s.wifi_password_revealed)
+        .revealed(pw_revealed)
         .grow(1.0)
         .min_w(0.0)
         .color(p.primary)
         .caret(p.caret_blue, p.caret_blue.alpha(0.32))
         .placeholder(strings.cc_password_placeholder, p.muted)
-        .on_edit(|state: &mut PopoverState| &mut state.wifi_password_edit)
+        .on_edit(|state: &mut PopoverState| &mut state.cc_runtime_mut_or_init().wifi_password_edit)
         .on_input_key(|state: &mut PopoverState, ev: &KeyEvent, _tx: &mut Tx| {
             if ev.key == Key::Enter {
                 state.submit_wifi_password();
@@ -90,11 +95,13 @@ fn render_wifi_password_drawer(
         .hover(p.hover_bg)
         .hit()
         .on_press(|state: &mut PopoverState| {
-            state.wifi_password_revealed = !state.wifi_password_revealed;
+            if let Some(rt) = state.cc_runtime_mut() {
+                rt.wifi_password_revealed = !rt.wifi_password_revealed;
+            }
         })
         .child(
             icon(
-                if s.wifi_password_revealed {
+                if pw_revealed {
                     &EYE_OPEN_ICON
                 } else {
                     &EYE_CLOSED_ICON
@@ -347,9 +354,7 @@ pub(in super::super) fn build_wifi_sheet_content(
 
     let mut list = col().key("cc-wifi-list").w_full().gap(6.0).py(2.0);
 
-    if let Some(err) = s
-        .wifi_password_error
-        .as_deref()
+    if let Some(err) = s.cc_runtime().and_then(|rt| rt.wifi_password_error.as_deref())
         .or(cc.wifi_status_error.as_deref())
         .filter(|e| !e.trim().is_empty())
     {
@@ -373,7 +378,7 @@ pub(in super::super) fn build_wifi_sheet_content(
 
     // Keep the join controls in view even for a network near the bottom of a
     // long scan. A rescan may temporarily omit the selected SSID.
-    if let Some(ssid) = s.wifi_password_target_ssid.as_deref() {
+    if let Some(ssid) = s.cc_runtime().and_then(|rt| rt.wifi_password_target_ssid.as_deref()) {
         return list
             .child(
                 row()

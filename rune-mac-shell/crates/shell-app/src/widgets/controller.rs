@@ -44,7 +44,7 @@ pub fn register_widgets_controller(
         super::island_bridge::sync_island_plugin_mounts_for_runtime,
     );
     let weak_ctrl = Arc::downgrade(ctrl);
-    let _ = runtime.surface_style_sync_cb.set(Arc::new(move |style| {
+    let _ = runtime.hooks.surface_style_sync_cb.set(Arc::new(move |style| {
         if let Some(ctrl_arc) = weak_ctrl.upgrade()
             && let Ok(mut guard) = ctrl_arc.lock()
         {
@@ -52,7 +52,7 @@ pub fn register_widgets_controller(
         }
     }));
     let (initial_style, allow_screenshots) = {
-        let store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = store.settings();
         (
             shell_ui::GlobalSurfaceStyle::from_flags(
@@ -492,7 +492,7 @@ impl DesktopWidgetsController {
         }
         if touched_accessory && runtime.is_notification_center_open() {
             let next_nc = crate::popovers::build_notification_center_state(runtime);
-            runtime.popover_handle.update(move |st, _| {
+            runtime.windows.popover_handle.update(move |st, _| {
                 st.update_notification_center(next_nc);
             });
         }
@@ -545,7 +545,7 @@ impl DesktopWidgetsController {
     /// Samples OS telemetry OUTSIDE any controller lock and applies updates non-blockingly (`try_lock`).
     /// Skips kernel/network/clipboard syscalls completely while no worker is running or no widgets are visible.
     pub fn push_telemetry_from_background(ctrl_arc: &Arc<Mutex<Self>>, runtime: &ShellRuntime) {
-        if !std::sync::OnceLock::get(&runtime.widget_gallery).is_some_and(|w| w.is_visible()) {
+        if !std::sync::OnceLock::get(&runtime.windows.widget_gallery).is_some_and(|w| w.is_visible()) {
             super::smart_stack::clear_builtin_preview_cache_if_idle(std::time::Duration::from_secs(30));
         }
         Self::sync_occlusion_from_runtime(runtime);
@@ -682,7 +682,7 @@ impl DesktopWidgetsController {
                 }
             }
             if let Ok(dec) = res {
-                rt_bg.popover_handle.update(move |st, tx| {
+                rt_bg.windows.popover_handle.update(move |st, tx| {
                     st.set_photo_rgba(path_owned, dec.width, dec.height, dec.rgba);
                     if st.is_open {
                         tx.wake_after(std::time::Duration::ZERO);
@@ -987,7 +987,7 @@ impl DesktopWidgetsController {
                 },
             ],
         };
-        *runtime.last_notifications.write().unwrap_or_else(|e| e.into_inner()) =
+        *runtime.telemetry.last_notifications.write().unwrap_or_else(|e| e.into_inner()) =
             demo_notifications;
     }
 }

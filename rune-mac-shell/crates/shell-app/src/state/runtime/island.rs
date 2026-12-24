@@ -127,7 +127,7 @@ pub trait IslandRuntimeHooks: Send + Sync {
 impl ShellRuntime {
     /// Returns a cloned snapshot of persisted `NanoIslandPreferences`.
     pub fn island_preferences(&self) -> NanoIslandPreferences {
-        self.settings_store
+        self.stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -149,12 +149,12 @@ impl ShellRuntime {
 
     /// Registers the NanoIsland Rune `AppHandle`.
     pub fn register_island_handle(&self, handle: rune::AppHandle<NanoIslandState>) {
-        let _ = self.island_handle.set(handle);
+        let _ = self.windows.island_handle.set(handle);
     }
 
     /// Registers the concrete `Arc<Mutex<NanoIslandController>>` as type-erased `Any`.
     pub fn register_island_controller(&self, ctrl: Arc<dyn std::any::Any + Send + Sync>) {
-        let _ = self.island_controller.set(ctrl);
+        let _ = self.hooks.island_controller.set(ctrl);
     }
 
     /// Registers the runtime hooks bridging `ShellRuntime` to `NanoIslandController`.
@@ -165,7 +165,7 @@ impl ShellRuntime {
     /// Records the primary NanoIsland overlay HWND in `own_hwnds` for screenshot/tracker exclusion.
     #[inline]
     pub fn set_island_hwnd(&self, hwnd: isize) {
-        let prev = self.island_hwnd.swap(hwnd, Ordering::AcqRel);
+        let prev = self.windows.island_hwnd.swap(hwnd, Ordering::AcqRel);
         if prev != 0 && prev != hwnd {
             self.unregister_own_hwnd(prev);
         }
@@ -177,7 +177,7 @@ impl ShellRuntime {
     /// Returns the primary NanoIsland overlay HWND (`0` when windowless / not attached).
     #[inline]
     pub fn island_hwnd(&self) -> isize {
-        self.island_hwnd.load(Ordering::Acquire)
+        self.windows.island_hwnd.load(Ordering::Acquire)
     }
 
     /// Returns every live NanoIsland HWND (main island + any detached floating modules).
@@ -185,7 +185,7 @@ impl ShellRuntime {
         if let Some(hooks) = OnceLock::get(&self.island_hooks) {
             return hooks.all_island_hwnds();
         }
-        let main = self.island_hwnd.load(Ordering::Acquire);
+        let main = self.windows.island_hwnd.load(Ordering::Acquire);
         if main != 0 { vec![main] } else { Vec::new() }
     }
 

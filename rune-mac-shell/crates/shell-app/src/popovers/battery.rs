@@ -61,7 +61,7 @@ pub fn power_sample_to_battery_popover_state(
 pub fn build_battery_popover_state(runtime: &ShellRuntime) -> BatteryPopoverState {
     let locale = runtime.locale();
     let glass_tinted = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -79,7 +79,7 @@ pub fn build_battery_popover_state(runtime: &ShellRuntime) -> BatteryPopoverStat
         return st;
     }
     let sys = runtime
-        .last_system_status
+        .telemetry.last_system_status
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -110,7 +110,7 @@ pub fn kickoff_battery_popover_refresh(
         let chg = sample.present && (sample.charging || sample.on_ac);
         let bar_changed = {
             let mut guard = rt
-                .last_system_status
+                .telemetry.last_system_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let dirty = guard.has_battery != sample.present
@@ -137,7 +137,7 @@ pub fn kickoff_battery_popover_refresh(
         if rt.is_battery_popover_open() {
             let rt_ui = Arc::clone(&rt);
             let pop_ui = Arc::clone(&pop);
-            rt.popover_handle.update(move |state, _| {
+            rt.windows.popover_handle.update(move |state, _| {
                 let _stage = enter_ui_stage(UiStage::StatusApply);
                 if let Ok(mut ctrl) = pop_ui.try_lock() {
                     ctrl.refresh_open_battery_in_place_with_state(Some(state), &rt_ui, &pop_ui);

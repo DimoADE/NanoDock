@@ -18,7 +18,7 @@ use super::takeover::query_live_takeover_state;
 
 /// Resolves the registered [`MonitorService`] from `runtime`.
 pub(super) fn resolve_monitor_service(runtime: &ShellRuntime) -> Option<&MonitorService> {
-    std::sync::OnceLock::get(&runtime.monitor_service_ctrl)?.downcast_ref::<MonitorService>()
+    std::sync::OnceLock::get(&runtime.hooks.monitor_service_ctrl)?.downcast_ref::<MonitorService>()
 }
 
 /// Builds the standalone `"monitor"` [`AnyWindowSpec`] backed by `shell_ui::monitor::view`.
@@ -28,7 +28,7 @@ pub fn window_spec(
     open_on_start: bool,
 ) -> AnyWindowSpec {
     let initial_mon = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -36,15 +36,15 @@ pub fn window_spec(
         .nano_monitor
         .clone();
     let mut service = MonitorService::new(initial_mon, runtime.is_headless, open_on_start);
-    service.bind_windows(runtime.monitor_windows.clone());
+    service.bind_windows(runtime.windows.monitor_windows.clone());
     service.attach_runtime(runtime);
     let service = Arc::new(service);
     register_service_hooks(runtime, &service);
     let weak = Arc::downgrade(runtime);
     let sampler = service.clone();
-    let _ = runtime.new_monitor_cb.set(Arc::new(move |tab| {
+    let _ = runtime.hooks.new_monitor_cb.set(Arc::new(move |tab| {
         let Some(rt) = weak.upgrade() else { return };
-        let ui = rt.menubar_handle.clone();
+        let ui = rt.windows.menubar_handle.clone();
         let service = sampler.clone();
         ui.update(move |_, _| {
             rune::open_window(monitor_spec(&rt, &service, true, tab, false)).focus();
@@ -65,7 +65,7 @@ fn monitor_spec(
         ..AppSpec::new("NanoMonitor", SIZE, NanoMonitorState::default, view)
     };
     let mut opts = standalone::options(runtime, SIZE, (860.0, 560.0), visible, 0);
-    let count = runtime.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let count = runtime.windows.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).len();
     let key = crate::settings_window::window_key("monitor", primary, count, &mut opts);
     let mut initial = build_initial_state(runtime, key.clone());
     if let Some(tab) = tab {
@@ -78,7 +78,7 @@ fn monitor_spec(
     let handle = app.handle();
     apply_initial_font(runtime, &handle);
     if primary {
-        let _ = runtime.monitor_window.set(handle.clone());
+        let _ = runtime.windows.monitor_window.set(handle.clone());
     }
     if !runtime.is_headless {
         let rt_open = Arc::clone(runtime);
@@ -132,11 +132,11 @@ fn monitor_spec(
 
 fn register_service_hooks(runtime: &ShellRuntime, service: &Arc<MonitorService>) {
     let _ = runtime
-        .monitor_service_ctrl
+        .hooks.monitor_service_ctrl
         .set(Arc::clone(service) as Arc<dyn std::any::Any + Send + Sync>);
 
     let svc_prefs = Arc::downgrade(service);
-    let _ = runtime.monitor_prefs_sync_cb.set(Arc::new(move |prefs| {
+    let _ = runtime.hooks.monitor_prefs_sync_cb.set(Arc::new(move |prefs| {
         if let Some(svc) = svc_prefs.upgrade() {
             svc.apply_preferences(prefs);
         }
@@ -144,7 +144,7 @@ fn register_service_hooks(runtime: &ShellRuntime, service: &Arc<MonitorService>)
 
     let svc_open = Arc::downgrade(service);
     let _ = runtime
-        .monitor_open_sync_cb
+        .hooks.monitor_open_sync_cb
         .set(Arc::new(move |open, tab| {
             if let Some(svc) = svc_open.upgrade() {
                 if let Some(t) = tab {
@@ -155,7 +155,7 @@ fn register_service_hooks(runtime: &ShellRuntime, service: &Arc<MonitorService>)
         }));
 
     let svc_shut = Arc::downgrade(service);
-    let _ = runtime.monitor_shutdown_cb.set(Arc::new(move || {
+    let _ = runtime.hooks.monitor_shutdown_cb.set(Arc::new(move || {
         if let Some(svc) = svc_shut.upgrade() {
             svc.shutdown();
         }
@@ -164,7 +164,7 @@ fn register_service_hooks(runtime: &ShellRuntime, service: &Arc<MonitorService>)
 
 fn build_initial_state(runtime: &Arc<ShellRuntime>, key: String) -> NanoMonitorState {
     let prefs = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -219,7 +219,7 @@ fn build_initial_state(runtime: &Arc<ShellRuntime>, key: String) -> NanoMonitorS
 
 fn apply_initial_font(runtime: &ShellRuntime, handle: &rune::AppHandle<NanoMonitorState>) {
     let font_id = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()

@@ -83,7 +83,7 @@ pub fn window_specs(
     let dark = runtime.effective_dark_theme();
     let reduce_tp = runtime.effective_reduce_transparency();
     let tiled = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -617,7 +617,7 @@ fn wire_runtime_callbacks(
     controller: &Arc<Mutex<ArchiveWindowController>>,
 ) {
     let weak_open = Arc::downgrade(controller);
-    let _ = runtime.archive_open_cb.set(Arc::new(move |path| {
+    let _ = runtime.hooks.archive_open_cb.set(Arc::new(move |path| {
         if let Some(arc) = weak_open.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -629,7 +629,7 @@ fn wire_runtime_callbacks(
     }));
 
     let weak_smart_ext = Arc::downgrade(controller);
-    let _ = runtime.archive_smart_extract_cb.set(Arc::new(move |path| {
+    let _ = runtime.hooks.archive_smart_extract_cb.set(Arc::new(move |path| {
         if let Some(arc) = weak_smart_ext.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -638,7 +638,7 @@ fn wire_runtime_callbacks(
     }));
 
     let weak_wiz = Arc::downgrade(controller);
-    let _ = runtime.archive_compress_wizard_cb.set(Arc::new(move |sources| {
+    let _ = runtime.hooks.archive_compress_wizard_cb.set(Arc::new(move |sources| {
         if let Some(arc) = weak_wiz.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -647,7 +647,7 @@ fn wire_runtime_callbacks(
     }));
 
     let weak_ext = Arc::downgrade(controller);
-    let _ = runtime.archive_extract_cb.set(Arc::new(move |archive, mode, dest| {
+    let _ = runtime.hooks.archive_extract_cb.set(Arc::new(move |archive, mode, dest| {
         if let Some(arc) = weak_ext.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -656,7 +656,7 @@ fn wire_runtime_callbacks(
     }));
 
     let weak_qcomp = Arc::downgrade(controller);
-    let _ = runtime.archive_quick_compress_cb.set(Arc::new(move |sources, use_7z| {
+    let _ = runtime.hooks.archive_quick_compress_cb.set(Arc::new(move |sources, use_7z| {
         if let Some(arc) = weak_qcomp.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -665,7 +665,7 @@ fn wire_runtime_callbacks(
     }));
 
     let weak_test = Arc::downgrade(controller);
-    let _ = runtime.archive_test_cb.set(Arc::new(move |archive| {
+    let _ = runtime.hooks.archive_test_cb.set(Arc::new(move |archive| {
         if let Some(arc) = weak_test.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -674,7 +674,7 @@ fn wire_runtime_callbacks(
     }));
 
     let weak_prefs = Arc::downgrade(controller);
-    let _ = runtime.archive_prefs_sync_cb.set(Arc::new(move |prefs| {
+    let _ = runtime.hooks.archive_prefs_sync_cb.set(Arc::new(move |prefs| {
         if let Some(arc) = weak_prefs.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -684,7 +684,7 @@ fn wire_runtime_callbacks(
 
     let weak_app = Arc::downgrade(controller);
     let _ = runtime
-        .archive_appearance_sync_cb
+        .hooks.archive_appearance_sync_cb
         .set(Arc::new(move |dark, reduce_tp, locale, tiled| {
             if let Some(arc) = weak_app.upgrade()
                 && let Ok(mut ctrl) = arc.lock()
@@ -694,7 +694,7 @@ fn wire_runtime_callbacks(
         }));
 
     let weak_shut = Arc::downgrade(controller);
-    let _ = runtime.archive_shutdown_cb.set(Arc::new(move || {
+    let _ = runtime.hooks.archive_shutdown_cb.set(Arc::new(move || {
         if let Some(arc) = weak_shut.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {

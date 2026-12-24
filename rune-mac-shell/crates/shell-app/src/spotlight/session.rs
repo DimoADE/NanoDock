@@ -73,10 +73,10 @@ impl SpotlightController {    /// Monitor-aware, lock-free Spotlight trigger whe
                     runtime.set_active_focus_monitor(target.hmonitor);
                 }
                 if let Some(pos) = pending_pos {
-                    runtime.spotlight_handle.set_position(pos);
-                    runtime.spotlight_handle.open();
+                    runtime.windows.spotlight_handle.set_position(pos);
+                    runtime.windows.spotlight_handle.open();
                 } else if let Some(plan) = plan_opt {
-                    runtime.spotlight_handle.open();
+                    runtime.windows.spotlight_handle.open();
                     let (plan_hwnd, backdrop, ok) = execute_present_plan(plan);
                     if let Ok(mut ctrl) = spotlight.lock() {
                         ctrl.finish_present_plan(plan_hwnd, backdrop, ok, true);
@@ -98,10 +98,10 @@ impl SpotlightController {    /// Monitor-aware, lock-free Spotlight trigger whe
                     runtime.set_active_focus_monitor(target.hmonitor);
                 }
                 if let Some(pos) = pending_pos {
-                    runtime.spotlight_handle.set_position(pos);
-                    runtime.spotlight_handle.open();
+                    runtime.windows.spotlight_handle.set_position(pos);
+                    runtime.windows.spotlight_handle.open();
                 } else if let Some(plan) = plan_opt {
-                    runtime.spotlight_handle.open();
+                    runtime.windows.spotlight_handle.open();
                     let (plan_hwnd, backdrop, ok) = execute_present_plan(plan);
                     if let Ok(mut ctrl) = spotlight.lock() {
                         ctrl.finish_present_plan(plan_hwnd, backdrop, ok, true);
@@ -195,10 +195,10 @@ impl SpotlightController {    /// Monitor-aware, lock-free Spotlight trigger whe
             runtime.set_active_focus_monitor(target.hmonitor);
         }
         if let Some(pos) = pending_pos {
-            runtime.spotlight_handle.set_position(pos);
-            runtime.spotlight_handle.open();
+            runtime.windows.spotlight_handle.set_position(pos);
+            runtime.windows.spotlight_handle.open();
         } else if let Some(plan) = plan_opt {
-            runtime.spotlight_handle.open();
+            runtime.windows.spotlight_handle.open();
             let (plan_hwnd, backdrop, ok) = execute_present_plan(plan);
             if let Ok(mut ctrl) = spotlight.lock() {
                 ctrl.finish_present_plan(plan_hwnd, backdrop, ok, true);
@@ -225,10 +225,10 @@ impl SpotlightController {    /// Monitor-aware, lock-free Spotlight trigger whe
             runtime.set_active_focus_monitor(target.hmonitor);
         }
         if let Some(pos) = pending_pos {
-            runtime.spotlight_handle.set_position(pos);
-            runtime.spotlight_handle.open();
+            runtime.windows.spotlight_handle.set_position(pos);
+            runtime.windows.spotlight_handle.open();
         } else if let Some(plan) = plan_opt {
-            runtime.spotlight_handle.open();
+            runtime.windows.spotlight_handle.open();
             let (plan_hwnd, backdrop, ok) = execute_present_plan(plan);
             if let Ok(mut ctrl) = spotlight.lock() {
                 ctrl.finish_present_plan(plan_hwnd, backdrop, ok, true);
@@ -324,7 +324,7 @@ impl SpotlightController {    /// Monitor-aware, lock-free Spotlight trigger whe
         let is_headless = runtime.is_headless;
         let dark = runtime.effective_dark_theme();
         let calc_for_ui = calc.clone();
-        runtime.spotlight_handle.update(move |state, _| {
+        runtime.windows.spotlight_handle.update(move |state, _| {
             state.set_locale(locale);
             if !is_headless {
                 state.dark = dark;
@@ -356,7 +356,7 @@ impl SpotlightController {    /// Monitor-aware, lock-free Spotlight trigger whe
         self.reduce_transparency = active_rt;
         let is_headless = runtime.is_headless;
         let dark = runtime.effective_dark_theme();
-        runtime.spotlight_handle.update(move |state, _| {
+        runtime.windows.spotlight_handle.update(move |state, _| {
             state.set_locale(locale);
             if !is_headless {
                 state.dark = dark;
@@ -505,10 +505,10 @@ impl SpotlightController {    /// Monitor-aware, lock-free Spotlight trigger whe
         runtime: &ShellRuntime,
     ) {
         if let Some(pos) = pending_pos {
-            runtime.spotlight_handle.set_position(pos);
-            runtime.spotlight_handle.open();
+            runtime.windows.spotlight_handle.set_position(pos);
+            runtime.windows.spotlight_handle.open();
         } else if let Some(plan) = plan_opt {
-            runtime.spotlight_handle.open();
+            runtime.windows.spotlight_handle.open();
             let (plan_hwnd, backdrop, ok) = execute_present_plan(plan);
             self.finish_present_plan(plan_hwnd, backdrop, ok, true);
         }
@@ -641,7 +641,7 @@ impl SpotlightController {    /// Monitor-aware, lock-free Spotlight trigger whe
         runtime: &Arc<ShellRuntime>,
     ) -> Option<SpotlightPresentPlan> {
         let (ui_items, calc, plan_opt, _, _) = self.prepare_query_change_inner(query, runtime);
-        runtime.spotlight_handle.update(move |state, _| {
+        runtime.windows.spotlight_handle.update(move |state, _| {
             state.set_results(ui_items, calc);
         });
         plan_opt

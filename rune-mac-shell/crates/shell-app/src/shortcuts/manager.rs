@@ -281,7 +281,7 @@ impl ShortcutManager {
                         let _ = std::thread::Builder::new()
                             .name("shell-shortcut-record".into())
                             .spawn(move || {
-                                for win in rt_save.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                                for win in rt_save.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
                                     win.update(|s, _| s.recording_shortcut = None);
                                 }
                                 let _ = rt_save.change_preference(Change::SetShortcutChord(
@@ -371,7 +371,7 @@ impl ShortcutManager {
             return;
         };
         let cfg = rt
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -407,7 +407,7 @@ impl ShortcutManager {
 
         let locale = runtime.locale();
         let prefs = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -504,7 +504,7 @@ impl ShortcutManager {
                 shell_win32::log_info("[NanoFiles] Win+E dispatched");
                 allow_set_foreground_window_any();
                 if !shell_win32::folder_handler::queue_win_e()
-                    && let Some(open) = std::sync::OnceLock::get(&rt.open_shell_folder_cb)
+                    && let Some(open) = std::sync::OnceLock::get(&rt.hooks.open_shell_folder_cb)
                 {
                     open(shell_win32::folder_handler::FolderOpen::NewWindow);
                 }
@@ -639,20 +639,20 @@ pub fn bootstrap_shortcuts(
     }
     let mgr = ShortcutManager::start(runtime, popovers, spotlight);
     let mgr_reload = Arc::downgrade(&mgr);
-    let _ = runtime.shortcut_reload_cb.set(Arc::new(move || {
+    let _ = runtime.hooks.shortcut_reload_cb.set(Arc::new(move || {
         if let Some(m) = mgr_reload.upgrade() {
             m.reload_from_runtime();
         }
     }));
     let mgr_status = Arc::downgrade(&mgr);
-    let _ = runtime.shortcut_statuses_cb.set(Arc::new(move || {
+    let _ = runtime.hooks.shortcut_statuses_cb.set(Arc::new(move || {
         mgr_status
             .upgrade()
             .map(|m| m.statuses_snapshot())
             .unwrap_or_else(empty_statuses)
     }));
     let mgr_rec = Arc::downgrade(&mgr);
-    let _ = runtime.shortcut_recording_cb.set(Arc::new(move |action| {
+    let _ = runtime.hooks.shortcut_recording_cb.set(Arc::new(move |action| {
         if let Some(m) = mgr_rec.upgrade() {
             m.set_recording_action(action);
         }

@@ -23,7 +23,7 @@ use crate::state::runtime::ShellRuntime;
 impl ShellRuntime {
     /// Returns a snapshot of currently collapsed Notification Center application group keys.
     pub fn nc_collapsed_groups_snapshot(&self) -> Vec<String> {
-        self.nc_collapsed_groups
+        self.telemetry.nc_collapsed_groups
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -36,7 +36,7 @@ impl ShellRuntime {
             return;
         }
         let mut guard = self
-            .nc_collapsed_groups
+            .telemetry.nc_collapsed_groups
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.iter().position(|k| k == trimmed) {
@@ -48,7 +48,7 @@ impl ShellRuntime {
 
     /// Expands all Notification Center groups (called when opening fresh or clearing all).
     pub fn clear_notification_collapsed_groups(&self) {
-        self.nc_collapsed_groups
+        self.telemetry.nc_collapsed_groups
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -59,7 +59,7 @@ impl ShellRuntime {
             return;
         }
         let now_ft = current_windows_filetime().max(max_filetime);
-        let mut seen = self.badge_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.stores.badge_seen.lock().unwrap_or_else(|e| e.into_inner());
         for key in app_keys {
             if !key.trim().is_empty() {
                 seen.mark_seen(key, now_ft);
@@ -120,29 +120,29 @@ impl ShellRuntime {
             return;
         }
         if self
-            .nc_icon_warm_busy
+            .telemetry.nc_icon_warm_busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return;
         }
         let Some(ref idx) = self.spotlight_indexer else {
-            self.nc_icon_warm_busy.store(false, Ordering::Release);
+            self.telemetry.nc_icon_warm_busy.store(false, Ordering::Release);
             return;
         };
         let items = self
-            .last_notifications
+            .telemetry.last_notifications
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .items
             .clone();
         if items.is_empty() {
-            self.nc_icon_warm_busy.store(false, Ordering::Release);
+            self.telemetry.nc_icon_warm_busy.store(false, Ordering::Release);
             return;
         }
         let catalog = idx.list_launcher_apps_snapshot();
         if catalog.is_empty() {
-            self.nc_icon_warm_busy.store(false, Ordering::Release);
+            self.telemetry.nc_icon_warm_busy.store(false, Ordering::Release);
             return;
         }
 
@@ -166,7 +166,7 @@ impl ShellRuntime {
             }
         }
         if jobs.is_empty() {
-            self.nc_icon_warm_busy.store(false, Ordering::Release);
+            self.telemetry.nc_icon_warm_busy.store(false, Ordering::Release);
             return;
         }
 
@@ -180,7 +180,7 @@ impl ShellRuntime {
                         self.0.store(false, Ordering::Release);
                     }
                 }
-                let _reset = BusyReset(&rt.nc_icon_warm_busy);
+                let _reset = BusyReset(&rt.telemetry.nc_icon_warm_busy);
 
                 let mut decoded_any = false;
                 for (entry_id, icon_path, launch_path) in jobs {
@@ -218,7 +218,7 @@ impl ShellRuntime {
             crate::os_services::wpn::WpnEvent::Added(notif)
             | crate::os_services::wpn::WpnEvent::Updated(notif) => {
                 let mut map = self
-                    .wpn_notifications
+                    .telemetry.wpn_notifications
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 if map.len() >= crate::os_services::MAX_NOTIFICATION_ITEMS * 2
@@ -229,7 +229,7 @@ impl ShellRuntime {
                 map.insert(notif.id, notif.clone());
             }
             crate::os_services::wpn::WpnEvent::Deleted(Some(id)) => {
-                self.wpn_notifications
+                self.telemetry.wpn_notifications
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(id);
@@ -245,7 +245,7 @@ impl ShellRuntime {
         );
         {
             let mut guard = self
-                .last_notifications
+                .telemetry.last_notifications
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             *guard = snap.clone();
@@ -262,7 +262,7 @@ impl ShellRuntime {
         let mut removed_ft = 0_i64;
         let remaining_items = {
             let mut guard = self
-                .last_notifications
+                .telemetry.last_notifications
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             for n in &guard.items {
@@ -279,7 +279,7 @@ impl ShellRuntime {
             guard.items.retain(|n| n.id != id);
             guard.items.clone()
         };
-        self.wpn_notifications
+        self.telemetry.wpn_notifications
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
@@ -310,7 +310,7 @@ impl ShellRuntime {
         let mut seen_keys = Vec::new();
         let remaining_items = {
             let mut guard = self
-                .last_notifications
+                .telemetry.last_notifications
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.items.retain(|n| {
@@ -337,7 +337,7 @@ impl ShellRuntime {
         };
         {
             let mut map = self
-                .wpn_notifications
+                .telemetry.wpn_notifications
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             for &id in &ids {
@@ -346,7 +346,7 @@ impl ShellRuntime {
         }
         {
             let mut collapsed = self
-                .nc_collapsed_groups
+                .telemetry.nc_collapsed_groups
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             collapsed.retain(|k| !k.eq_ignore_ascii_case(&norm_key));
@@ -380,7 +380,7 @@ impl ShellRuntime {
     pub fn clear_all_notifications(&self) {
         let (current_ids, max_filetime, seen_keys) = {
             let mut guard = self
-                .last_notifications
+                .telemetry.last_notifications
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let ids: Vec<u32> = guard.items.iter().map(|n| n.id).collect();
@@ -402,7 +402,7 @@ impl ShellRuntime {
             guard.items.clear();
             (ids, max_ft, keys)
         };
-        self.wpn_notifications
+        self.telemetry.wpn_notifications
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -443,7 +443,7 @@ impl ShellRuntime {
     pub fn activate_notification(&self, id: u32) {
         let item = {
             let guard = self
-                .last_notifications
+                .telemetry.last_notifications
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             guard.items.iter().find(|n| n.id == id).cloned()

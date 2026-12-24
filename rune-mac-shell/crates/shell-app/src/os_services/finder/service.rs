@@ -112,7 +112,7 @@ impl ShellRuntime {
     pub(crate) fn refresh_finder_services(&self) {
         let (enabled, options) = {
             let settings = self
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             (
@@ -157,7 +157,7 @@ impl ShellRuntime {
             *guard = snap;
         }
         let show_ime = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()

@@ -223,7 +223,7 @@ impl WindowEcologyState {
         );
         if desired_menubar_mode != self.cached_menubar_mode {
             self.cached_menubar_mode = desired_menubar_mode;
-            runtime.menubar_handle.update_if(move |state, _| {
+            runtime.windows.menubar_handle.update_if(move |state, _| {
                 if state.backdrop_mode != desired_menubar_mode {
                     state.backdrop_mode = desired_menubar_mode;
                     true

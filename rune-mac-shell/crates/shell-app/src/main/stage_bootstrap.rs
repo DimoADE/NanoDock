@@ -33,7 +33,7 @@ pub(super) fn start_stage_manager_and_hotkey(
         };
         let pop_weak = pop_for_sm.clone();
         let rt_ui = Arc::clone(&rt_up);
-        rt_up.popover_handle.update(move |state, _| {
+        rt_up.windows.popover_handle.update(move |state, _| {
             if let Some(pop_arc) = pop_weak.upgrade()
                 && let Ok(mut ctrl) = pop_arc.lock()
                 && ctrl.active_source.is_some()
@@ -82,7 +82,7 @@ pub(super) fn start_stage_manager_and_hotkey(
                 Arc::new(move |_| {
                     let _ = sm_handle.toggle_enabled();
                     let next_cc = build_control_center_state(&rt_sm);
-                    rt_sm.popover_handle.update_if(move |state, _| match &state.content {
+                    rt_sm.windows.popover_handle.update_if(move |state, _| match &state.content {
                         shell_ui::PopoverContent::ControlCenter(cur) if *cur != next_cc => {
                             state.update_control_center(next_cc);
                             true

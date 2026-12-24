@@ -223,7 +223,7 @@ impl ShellRuntime {
             .map(|_| self.full_app_catalog())
             .unwrap_or_default();
         let overrides = self
-            .icon_override_store
+            .stores.icon_override_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut items = self.icon_store.build_dock_items_with_options_and_catalog(
@@ -237,7 +237,7 @@ impl ShellRuntime {
         for (entry, item) in entries.iter().zip(items.iter_mut()) {
             item.title = localized_dock_entry_title(entry, locale);
         }
-        if self.settings_store.lock().is_ok_and(|store| store.settings().dock_progress) {
+        if self.stores.settings_store.lock().is_ok_and(|store| store.settings().dock_progress) {
             let progress = self.dock_progress_sample.lock().unwrap_or_else(|e| e.into_inner());
             let foreground = self.active_foreground_hwnd.load(Ordering::Acquire);
             for (entry, item) in entries.iter().zip(&mut items) {
@@ -325,7 +325,7 @@ impl ShellRuntime {
         let (dw, dh) = active_layout.dock_size_dip;
         let live_hit = Arc::clone(&self.dock_live_hit);
         let pill_h_bits = Arc::clone(&self.dock_pill_height_dip_bits);
-        self.dock_handle.update(move |state, _| {
+        self.windows.dock_handle.update(move |state, _| {
             state.set_monitor_width_dip(mw);
             state.set_window_size(dw, dh);
             state.set_recent_app_ids(recent_ids);

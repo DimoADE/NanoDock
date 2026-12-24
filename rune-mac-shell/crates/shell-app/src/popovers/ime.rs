@@ -32,7 +32,7 @@ pub fn ime_snapshot_to_popover_state(
 pub fn build_ime_popover_state(runtime: &ShellRuntime) -> ImePopoverState {
     let locale = runtime.locale();
     let glass_tinted = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -51,7 +51,7 @@ fn push_ime_popover_refresh(
     }
     let rt_ui = Arc::clone(runtime);
     let pop_ui = Arc::clone(popovers);
-    runtime.popover_handle.update(move |state, _| {
+    runtime.windows.popover_handle.update(move |state, _| {
         let _stage = enter_ui_stage(UiStage::StatusApply);
         if let Ok(mut ctrl) = pop_ui.try_lock() {
             ctrl.refresh_open_ime_in_place_with_state(Some(state), &rt_ui, &pop_ui);

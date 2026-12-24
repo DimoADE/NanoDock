@@ -316,7 +316,7 @@ fn wire_actions(
     let runtime = Arc::clone(rt);
     let pop = Arc::clone(popovers);
     callbacks.on_click_app = Some(Arc::new(move |id| {
-        execute_dock_app_click(id, Some(desc.metrics), &runtime, &pop, &runtime.dock_handle,
+        execute_dock_app_click(id, Some(desc.metrics), &runtime, &pop, &runtime.windows.dock_handle,
             &|| runtime.wake_dock_surface());
     }));
     let runtime = Arc::clone(rt);

@@ -691,7 +691,8 @@ fn render_notification_list_section(
 
     if needs_scroll {
         let flat = flatten_notification_rows(&groups, &nc.collapsed_groups);
-        let scroll_y = f32::from_bits(s.nc_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
+        let scroll_bits = s.notification_runtime().map(|rt| rt.scroll_y_bits.clone()).unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)));
+        let scroll_y = f32::from_bits(scroll_bits.load(Ordering::Relaxed)).max(0.0);
         let (start, end) = compute_nc_virtual_range(&flat, total_h, scroll_y, list_h);
         let top_spacer = flat.get(start).map_or(0.0, |r| r.y_start);
         let bottom_y = flat
@@ -746,7 +747,7 @@ fn render_notification_list_section(
             );
         }
 
-        let scroll_bits_write = s.nc_scroll_y_bits.clone();
+        let scroll_bits_write = scroll_bits;
         return col()
             .key("nc-scroll-viewport")
             .w_full()
@@ -760,23 +761,20 @@ fn render_notification_list_section(
             })
             .child(groups_col.on_layout_tx(
                 move |st: &mut PopoverState, _rect, tx: &mut Tx| {
-                    let cur_y =
-                        f32::from_bits(st.nc_scroll_y_bits.load(Ordering::Relaxed)).max(0.0);
-                    let changed = if let PopoverContent::NotificationCenter(inner) = &st.content {
+                    let cur_y = st.notification_runtime().map_or(0.0, |rt| f32::from_bits(rt.scroll_y_bits.load(Ordering::Relaxed)).max(0.0));
+                    let next_range = if let PopoverContent::NotificationCenter(inner) = &st.content {
                         let grps = group_notification_items(&inner.items);
-                        let (lh, th, _) =
-                            compute_list_height_from_groups(&grps, &inner.collapsed_groups);
+                        let (lh, th, _) = compute_list_height_from_groups(&grps, &inner.collapsed_groups);
                         let rows = flatten_notification_rows(&grps, &inner.collapsed_groups);
-                        let next_range = compute_nc_virtual_range(&rows, th, cur_y, lh);
-                        if next_range != st.nc_visible_range {
-                            st.nc_visible_range = next_range;
-                            true
-                        } else {
-                            false
-                        }
+                        Some(compute_nc_virtual_range(&rows, th, cur_y, lh))
                     } else {
-                        false
+                        None
                     };
+                    let changed = next_range.zip(st.notification_runtime_mut()).is_some_and(|(nr, rt)| {
+                        let c = nr != rt.visible_range;
+                        rt.visible_range = nr;
+                        c
+                    });
                     if !changed {
                         tx.live_only();
                     }

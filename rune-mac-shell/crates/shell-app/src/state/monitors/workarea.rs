@@ -166,7 +166,7 @@ impl ShellRuntime {
             return true;
         }
         let visibility = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -191,7 +191,7 @@ impl ShellRuntime {
             return false;
         }
         let visibility = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -263,7 +263,7 @@ impl ShellRuntime {
             return None;
         }
         let mb_list = self.all_menubar_hwnds_with_monitors();
-        let primary_mb = self.menubar_hwnd.load(Ordering::Acquire);
+        let primary_mb = self.windows.menubar_hwnd.load(Ordering::Acquire);
         let mut sig = Vec::with_capacity(monitors.len());
         let mut hwnds = Vec::with_capacity(monitors.len());
 

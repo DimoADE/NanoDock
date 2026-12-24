@@ -11,7 +11,7 @@ fn apps_launcher_virtual_pin_search_override_recents_and_live_pin_sync() {
 
     // 1. Virtual `rune:apps` seeding at index 0, preserving drag-reordered position, and toggling off.
     {
-        let mut ps = fx.runtime.pin_store.lock().unwrap();
+        let mut ps = fx.runtime.stores.pin_store.lock().unwrap();
         assert!(sync_apps_launcher_pin(&mut ps, true, UiLocale::ZhCn));
         assert_eq!(ps.pins()[0].app_id, APPS_LAUNCHER_APP_ID);
         // Drag-reorder `rune:apps` to index 2 and re-sync -> index 2 must be preserved!
@@ -40,7 +40,7 @@ fn apps_launcher_virtual_pin_search_override_recents_and_live_pin_sync() {
     assert!(!fx.runtime.show_apps_launcher_enabled());
     assert!(
         !fx.runtime
-            .pin_store
+            .stores.pin_store
             .lock()
             .unwrap()
             .is_pinned(APPS_LAUNCHER_APP_ID)
@@ -49,7 +49,7 @@ fn apps_launcher_virtual_pin_search_override_recents_and_live_pin_sync() {
     fx.runtime.set_show_apps_launcher(true);
     assert!(fx.runtime.show_apps_launcher_enabled());
     assert_eq!(
-        fx.runtime.pin_store.lock().unwrap().pins()[0].app_id,
+        fx.runtime.stores.pin_store.lock().unwrap().pins()[0].app_id,
         APPS_LAUNCHER_APP_ID
     );
 

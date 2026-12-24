@@ -217,14 +217,14 @@ impl StatusWorkerState {
             if ime_changed && runtime.is_ime_popover_open() {
                 let locale = runtime.locale();
                 let glass_tinted = runtime
-                    .settings_store
+                    .stores.settings_store
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .settings()
                     .glass_style
                     == shell_win32::dock_store::GlassStyle::Tinted;
                 let next_ime = snap.to_popover_state(locale, glass_tinted);
-                runtime.popover_handle.update(move |state, _| {
+                runtime.windows.popover_handle.update(move |state, _| {
                     state.update_ime_popover(next_ime);
                 });
             }

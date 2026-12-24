@@ -382,7 +382,7 @@ impl AppsLauncherController {
         match action {
             StartMenuAction::OpenFiles => {
                 if runtime.files_preferences().enabled
-                    && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
+                    && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
                 {
                     cb(None);
                 } else {

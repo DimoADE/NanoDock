@@ -9,6 +9,8 @@ fn redline_pure_ui_crates_have_zero_windows_dependencies() {
     let pure_crates = [
         ("nano-core", "src/lib.rs"),
         ("nano-config", "src/lib.rs"),
+        ("nano-i18n", "src/lib.rs"),
+        ("nano-shell-api", "src/lib.rs"),
         ("shell-ui", "src/lib.rs"),
         ("macos-kit", "src/lib.rs"),
         ("macos-kit-studio", "src/main.rs"),
@@ -387,6 +389,7 @@ fn redline_lower_crates_forbid_reverse_ui_dev_dependencies() {
     let lower_crates = [
         "nano-core",
         "nano-config",
+        "nano-i18n",
         "shell-win32",
         "shell-search",
         "shell-sysmon",
@@ -499,6 +502,258 @@ fn redline_dead_code_allow_ratchet() {
     assert!(
         violations.is_empty(),
         "dead_code allow ratchet violated: {violations:?}"
+    );
+}
+
+fn workspace_crate_tier(name: &str) -> Option<u8> {
+    if name.starts_with("feat-") {
+        return Some(3);
+    }
+    match name {
+        // Tier 0: Pure zero-Win32 / zero-GPU contracts, config SSOT, and i18n kernel
+        "nano-core" | "nano-config" | "nano-i18n" => Some(0),
+        // Tier 1: Platform foundation, design system, optical/compositor, and domain engines
+        "macos-optical"
+        | "macos-kit"
+        | "shell-compositor"
+        | "shell-win32"
+        | "shell-widget-ir"
+        | "shell-widgets"
+        | "shell-ui"
+        | "shell-gpu-preview"
+        | "shell-island-core"
+        | "shell-island-shelf"
+        | "shell-island-mail"
+        | "shell-island-daily"
+        | "shell-island-ai"
+        | "shell-island-sense"
+        | "shell-archive"
+        | "shell-appmgr"
+        | "shell-capture"
+        | "shell-files"
+        | "shell-search"
+        | "shell-sysmon" => Some(1),
+        // Tier 2: Microkernel extension contracts & core shell
+        "nano-shell-api" | "nano-shell-core" => Some(2),
+        // Tier 4: Thin assembly binaries, services, CLI bridge, and observation DLL
+        "shell-app"
+        | "nanodock-app"
+        | "macos-kit-studio"
+        | "nanosearch-svc"
+        | "nanodock-bridge"
+        | "tray-tap-dll" => Some(4),
+        _ => None,
+    }
+}
+
+fn parse_internal_deps(manifest: &str, workspace_crates: &std::collections::HashSet<String>) -> Vec<String> {
+    let clean = strip_toml_comments(manifest);
+    let mut deps = Vec::new();
+    let mut in_deps = false;
+    for raw in clean.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
+            in_deps = header == "dependencies"
+                || header == "dev-dependencies"
+                || header == "build-dependencies"
+                || header.ends_with(".dependencies")
+                || header.ends_with(".dev-dependencies")
+                || header.ends_with(".build-dependencies");
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            let dep = key.trim().trim_matches('"').trim_matches('\'');
+            if workspace_crates.contains(dep) {
+                deps.push(dep.to_string());
+            }
+        }
+    }
+    deps
+}
+
+/// Wave 3 Gate (T3.6): Enforce strict Tier 0..4 acyclic workspace dependency DAG:
+/// - No upward cross-tier dependency (including `[dev-dependencies]`);
+/// - No sibling coupling between Layer 3 vertical feature crates (`feat-*` -> `feat-*`);
+/// - No cycles anywhere in the internal workspace crate graph.
+#[test]
+fn redline_workspace_layer_dag_strictly_acyclic() {
+    use std::collections::{BTreeMap, HashSet};
+
+    let crates_dir = workspace_crates_dir();
+    let mut all_crates = HashSet::new();
+    let mut manifests = BTreeMap::new();
+    for entry in fs::read_dir(&crates_dir).expect("read crates dir").flatten() {
+        let dir = entry.path();
+        let toml_path = dir.join("Cargo.toml");
+        if toml_path.is_file()
+            && let Some(name) = dir.file_name().and_then(|n| n.to_str())
+        {
+            all_crates.insert(name.to_string());
+            manifests.insert(
+                name.to_string(),
+                fs::read_to_string(&toml_path).expect("read workspace crate Cargo.toml"),
+            );
+        }
+    }
+
+    let mut violations = Vec::new();
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (crate_name, manifest) in &manifests {
+        let Some(src_tier) = workspace_crate_tier(crate_name) else {
+            violations.push(format!(
+                "crates/{crate_name}: unregistered in Tier 0..4 architecture matrix (update workspace_crate_tier)"
+            ));
+            continue;
+        };
+        let deps = parse_internal_deps(manifest, &all_crates);
+        for dep in &deps {
+            let Some(dst_tier) = workspace_crate_tier(dep) else {
+                continue;
+            };
+            if dst_tier > src_tier {
+                violations.push(format!(
+                    "crates/{crate_name} (Tier {src_tier}) -> `{dep}` (Tier {dst_tier}): upward cross-layer dependency forbidden"
+                ));
+            }
+            if src_tier == 3 && dst_tier == 3 && crate_name != dep {
+                violations.push(format!(
+                    "crates/{crate_name} (L3 feat-*) -> `{dep}` (L3 feat-*): horizontal sibling feature coupling forbidden"
+                ));
+            }
+        }
+        edges.insert(crate_name.clone(), deps);
+    }
+
+    // Standard 3-color DFS cycle detection across the entire internal crate graph.
+    fn dfs_cycle(
+        node: &str,
+        edges: &BTreeMap<String, Vec<String>>,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+    ) -> Option<String> {
+        if !visiting.insert(node.to_string()) {
+            return Some(node.to_string());
+        }
+        if let Some(neighbors) = edges.get(node) {
+            for next in neighbors {
+                if !visited.contains(next)
+                    && let Some(cycle_hit) = dfs_cycle(next, edges, visiting, visited)
+                {
+                    return Some(format!("{node} -> {cycle_hit}"));
+                }
+            }
+        }
+        visiting.remove(node);
+        visited.insert(node.to_string());
+        None
+    }
+
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    for node in edges.keys() {
+        if !visited.contains(node)
+            && let Some(cycle) = dfs_cycle(node, &edges, &mut visiting, &mut visited)
+        {
+            violations.push(format!("workspace crate dependency cycle detected: {cycle}"));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Tier 0..4 workspace DAG redline violated: {violations:?}"
+    );
+}
+
+fn extract_struct_body(src: &str, struct_header: &str) -> String {
+    let start = src
+        .find(struct_header)
+        .unwrap_or_else(|| panic!("expected `{struct_header}` in source"));
+    let brace_open = src[start..]
+        .find('{')
+        .map(|off| start + off)
+        .unwrap_or_else(|| panic!("expected opening brace for `{struct_header}`"));
+    let mut depth = 0usize;
+    for (rel_idx, ch) in src[brace_open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return src[brace_open..=brace_open + rel_idx].to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unclosed struct body for `{struct_header}`");
+}
+
+/// Wave 3 Gate (T3.6): `ShellRuntime`'s `LegacyLateHooks` compartment is strictly ratcheted so
+/// `OnceLock` callback hooks and `dyn Any` type-erased slots can only shrink over time, and new
+/// `OnceLock`/`dyn Any` fields cannot sneak back onto top-level `ShellRuntime`.
+#[test]
+fn redline_legacy_late_hooks_ratchet_only_shrinks() {
+    const LEGACY_ONCE_LOCK_CEILING: usize = 42;
+    const LEGACY_DYN_ANY_CEILING: usize = 5;
+    const RUNTIME_TOP_ONCE_LOCK_CEILING: usize = 1;
+    const RUNTIME_TOP_DYN_ANY_CEILING: usize = 0;
+
+    let runtime_dir = workspace_crates_dir()
+        .join("shell-app")
+        .join("src")
+        .join("state")
+        .join("runtime");
+
+    let compartments_src = strip_comments_and_inline_tests(
+        &fs::read_to_string(runtime_dir.join("compartments.rs"))
+            .expect("read state/runtime/compartments.rs"),
+    );
+    let hooks_body = extract_struct_body(&compartments_src, "pub struct LegacyLateHooks");
+    let hooks_once_locks = hooks_body.matches("OnceLock<").count();
+    let hooks_dyn_any =
+        hooks_body.matches("dyn std::any::Any").count() + hooks_body.matches("dyn Any").count();
+
+    let types_src = strip_comments_and_inline_tests(
+        &fs::read_to_string(runtime_dir.join("types.rs")).expect("read state/runtime/types.rs"),
+    );
+    let runtime_body = extract_struct_body(&types_src, "pub struct ShellRuntime");
+    let runtime_once_locks = runtime_body.matches("OnceLock<").count();
+    let runtime_dyn_any =
+        runtime_body.matches("dyn std::any::Any").count() + runtime_body.matches("dyn Any").count();
+
+    let mut violations = Vec::new();
+    if hooks_once_locks > LEGACY_ONCE_LOCK_CEILING {
+        violations.push(format!(
+            "LegacyLateHooks OnceLock count {hooks_once_locks} exceeds Wave 3 ratchet ceiling {LEGACY_ONCE_LOCK_CEILING}; use FeatureRegistry/AppCommand instead"
+        ));
+    }
+    if hooks_dyn_any > LEGACY_DYN_ANY_CEILING {
+        violations.push(format!(
+            "LegacyLateHooks dyn Any count {hooks_dyn_any} exceeds Wave 3 ratchet ceiling {LEGACY_DYN_ANY_CEILING}; use typed traits instead"
+        ));
+    }
+    if runtime_once_locks > RUNTIME_TOP_ONCE_LOCK_CEILING {
+        violations.push(format!(
+            "ShellRuntime top-level OnceLock count {runtime_once_locks} exceeds ceiling {RUNTIME_TOP_ONCE_LOCK_CEILING}; never add late-bound hooks to ShellRuntime"
+        ));
+    }
+    if runtime_dyn_any > RUNTIME_TOP_DYN_ANY_CEILING {
+        violations.push(format!(
+            "ShellRuntime top-level dyn Any count {runtime_dyn_any} exceeds ceiling {RUNTIME_TOP_DYN_ANY_CEILING}"
+        ));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "LegacyLateHooks / ShellRuntime ratchet violated: {violations:?}"
     );
 }
 

@@ -37,7 +37,7 @@ pub fn build_window_fan_content(
         return None;
     }
     let entry = runtime.find_dock_entry_by_app_id(app_id)?;
-    let preview_size = runtime.settings_store.lock()
+    let preview_size = runtime.stores.settings_store.lock()
         .unwrap_or_else(|e| e.into_inner()).settings().dock_preview_size;
     if let Some(bg_app_id) = entry.app_id.strip_prefix(MINIMIZED_BG_APP_PREFIX) {
         let target_entry = runtime
@@ -167,7 +167,7 @@ pub fn spawn_window_fan_thumbnail_worker(
             {
                 runtime.remember_window_preview(hwnd, w, h, img.rgba.clone());
                 let rt_check = Arc::clone(&runtime);
-                runtime.popover_handle.update_if(move |state, _| {
+                runtime.windows.popover_handle.update_if(move |state, _| {
                     if rt_check.current_fan_request_id() != req_id {
                         return false;
                     }
@@ -190,7 +190,7 @@ pub fn open_window_fan_on_monitor(
     runtime: &Arc<ShellRuntime>,
     popovers: &Arc<Mutex<PopoverController>>,
 ) -> bool {
-    if !runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.preview { return false; }
+    if !runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.preview { return false; }
     let locale = runtime.locale();
     let Some((content, targets)) = build_window_fan_content(app_id, locale, runtime) else {
         return false;

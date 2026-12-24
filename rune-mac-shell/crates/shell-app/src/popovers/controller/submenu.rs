@@ -235,7 +235,7 @@ impl PopoverController {
             // Wake Rune's event loop (without calling `popover_handle.update`) so any
             // `WindowEvent::Resized` buffered while inside `RedrawRequested` / `WakeEvent::App`
             // drains on the immediate next turn with zero stall.
-            runtime.popover_handle.wake();
+            runtime.windows.popover_handle.wake();
         }
     }
 

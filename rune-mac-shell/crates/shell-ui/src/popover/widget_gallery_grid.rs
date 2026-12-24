@@ -312,7 +312,7 @@ pub(super) fn render_gallery_browse_pane(
     hover_bg: Color,
     accent: Color,
 ) -> El {
-    let entries = filtered_gallery_entries(gal, &s.gallery_search_edit.text);
+    let entries = filtered_gallery_entries(gal, s.widget_gallery_runtime().map_or("", |rt| rt.search_edit.text.as_str()));
     let header = render_browse_header(
         gal,
         entries.len(),
@@ -395,7 +395,7 @@ fn render_browse_header(
                 .border(1.0, if active { accent } else { card_border })
                 .hit()
                 .on_press(move |st: &mut PopoverState| {
-                    let query_now = st.gallery_search_edit.text.clone();
+                    let query_now = st.widget_gallery_runtime().map_or_else(String::new, |rt| rt.search_edit.text.clone());
                     let mut req = Vec::new();
                     if let PopoverContent::WidgetGallery(inner) = &mut st.content {
                         inner.size_filter = flt;
@@ -521,7 +521,9 @@ fn render_virtual_scroll_grid(
         }
     }
 
-    let scroll_bits_write = s.gallery_scroll_bits.clone();
+    let scroll_bits_write = s.widget_gallery_runtime().map(|rt| rt.scroll_bits.clone()).unwrap_or_else(|| {
+        Arc::new((std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(420.0_f32.to_bits())))
+    });
     col()
         .key("gal-browse-scroll")
         .w_full()
@@ -538,12 +540,15 @@ fn render_virtual_scroll_grid(
                 .store(pos.viewport[1].max(260.0).to_bits(), Ordering::Relaxed);
         })
         .child(grid.on_layout_tx(|st: &mut PopoverState, _rect, tx: &mut Tx| {
-            let scroll_y =
-                f32::from_bits(st.gallery_scroll_bits.0.load(Ordering::Relaxed)).max(0.0);
-            let viewport_h =
-                f32::from_bits(st.gallery_scroll_bits.1.load(Ordering::Relaxed)).max(360.0);
+            let (scroll_y, viewport_h, live_query) = match st.widget_gallery_runtime() {
+                Some(rt) => (
+                    f32::from_bits(rt.scroll_bits.0.load(Ordering::Relaxed)).max(0.0),
+                    f32::from_bits(rt.scroll_bits.1.load(Ordering::Relaxed)).max(360.0),
+                    rt.search_edit.text.clone(),
+                ),
+                None => (0.0, 360.0, String::new()),
+            };
             let stride = GALLERY_ROW_HEIGHT_DIP + GALLERY_ROW_GAP_DIP;
-            let live_query = st.gallery_search_edit.text.clone();
             let mut req = Vec::new();
             let changed = if let PopoverContent::WidgetGallery(inner) = &mut st.content {
                 let n_rows = filtered_gallery_entries(inner, &live_query).len().div_ceil(2);
@@ -602,8 +607,9 @@ fn render_gallery_showcase_tile(
     let disp_h = raw_h * fit_scale;
     let cached_tree = gal.preview_cache.get(&(tpl.widget_id.clone(), display_sz));
 
+    let empty_photos = HashMap::new();
     let preview = render_widget_preview_card(
-        &s.photo_cache,
+        s.photo_cache().unwrap_or(&empty_photos),
         &format!("gal-card-{}-{}", tpl.widget_id, slot_idx),
         90_000 + slot_idx as u64,
         display_sz,
@@ -743,16 +749,14 @@ pub(super) fn handle_gallery_card_drag(
             }
             let [wx, wy] = d.window_point();
             let outside = !st.is_point_in_card_dip(wx, wy);
-            let prev_dimmed = st.drag_out_dimmed;
-            st.drag_out_dimmed = outside;
             let (raw_w, raw_h) = sz_drag.dimensions_dip();
             let fit_scale = (360.0 / raw_w).min(240.0 / raw_h).min(1.0);
             let disp_w = raw_w * fit_scale;
             let disp_h = raw_h * fit_scale;
-            st.gallery_drag_offset
-                .snap([wx - disp_w * 0.5, wy - disp_h * 0.5]);
-
-            let mut started_or_crossed = prev_dimmed != outside;
+            let mut started_or_crossed = st.set_drag_out_dimmed(outside);
+            if let Some(rt) = st.widget_gallery_runtime_mut() {
+                rt.drag_offset.snap([wx - disp_w * 0.5, wy - disp_h * 0.5]);
+            }
             let mut entered_outside = false;
             if let PopoverContent::WidgetGallery(inner) = &mut st.content {
                 if let Some(ref mut existing) = inner.active_drag
@@ -781,7 +785,9 @@ pub(super) fn handle_gallery_card_drag(
                         })
                         .cloned()
                         .map(Arc::new);
-                    st.gallery_drag_tree = cached;
+                    if let super::model::PopoverActiveRuntime::WidgetGallery(rt) = &mut st.active_runtime {
+                        rt.drag_tree = cached;
+                    }
                     inner.active_drag = Some(WidgetGalleryActiveDrag {
                         widget_id: wid_drag.to_string(),
                         display_name: name_drag.to_string(),
@@ -799,11 +805,9 @@ pub(super) fn handle_gallery_card_drag(
             {
                 // Avoid deep-cloning `WidgetTree` on every WM_MOUSEMOVE: inside the gallery the
                 // host ignores `tree`, and outside it caches by `(widget_id, size)` after handoff.
-                let handoff_tree = if entered_outside {
-                    st.gallery_drag_tree.as_deref().cloned().map(Box::new)
-                } else {
-                    None
-                };
+                let handoff_tree = entered_outside
+                    .then(|| st.widget_gallery_runtime().and_then(|rt| rt.drag_tree.as_deref().cloned().map(Box::new)))
+                    .flatten();
                 cb(PopoverWidgetDragEvent::Move {
                     source: PopoverWidgetDragSource::Gallery,
                     widget_id: wid_drag.to_string(),
@@ -820,8 +824,10 @@ pub(super) fn handle_gallery_card_drag(
             }
         }
         Phase::Up => {
-            st.drag_out_dimmed = false;
-            st.gallery_drag_tree = None;
+            if let Some(rt) = st.widget_gallery_runtime_mut() {
+                rt.drag_out_dimmed = false;
+                rt.drag_tree = None;
+            }
             if let PopoverContent::WidgetGallery(inner) = &mut st.content {
                 inner.active_drag = None;
             }
@@ -870,16 +876,15 @@ pub(super) fn render_gallery_drag_overlay(
     dark: bool,
     reduce_transparency: bool,
 ) -> Option<El> {
-    if s.drag_out_dimmed {
-        return None;
-    }
+    let rt = s.widget_gallery_runtime()?;
+    if rt.drag_out_dimmed { return None; }
     let drag = gal.active_drag.as_ref().filter(|d| !d.outside)?;
     let (raw_w, raw_h) = drag.size.dimensions_dip();
     let fit_scale = (360.0 / raw_w).min(240.0 / raw_h).min(1.0);
     let disp_w = raw_w * fit_scale;
     let disp_h = raw_h * fit_scale;
-    let live_tree = s
-        .gallery_drag_tree
+    let live_tree = rt
+        .drag_tree
         .as_deref()
         .or(drag.tree.as_ref())
         .or_else(|| gal.preview_cache.get(&(drag.widget_id.clone(), drag.size)));
@@ -888,7 +893,7 @@ pub(super) fn render_gallery_drag_overlay(
     let muted = fg_muted(dark);
     let border = popover_card_border(dark);
     let mut face = render_widget_preview_card(
-        &s.photo_cache,
+        &rt.photos.cache,
         "gal-drag-ghost-card",
         98_765,
         drag.size,
@@ -910,14 +915,14 @@ pub(super) fn render_gallery_drag_overlay(
     if live_tree.is_none() {
         face = face.fill(popover_card_fill_accessible(dark, reduce_transparency));
     }
-    s.gallery_drag_offset.snap([
+    rt.drag_offset.snap([
         drag.pointer_window_dip[0] - disp_w * 0.5,
         drag.pointer_window_dip[1] - disp_h * 0.5,
     ]);
     Some(
         el().key("gal-drag-ghost")
             .absolute(0.0, 0.0)
-            .live_offset(&s.gallery_drag_offset)
+            .live_offset(&rt.drag_offset)
             .size(disp_w, disp_h)
             .radius(outer_r)
             .continuous_corners()

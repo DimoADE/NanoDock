@@ -52,7 +52,7 @@ pub(super) fn frequent_directories(visits: &[String]) -> Vec<String> {
 impl FilesWindowController {
     pub(super) fn save_visits(&mut self) {
         let Some(runtime) = self.runtime.upgrade() else { return };
-        if let Some(visits) = runtime.files_visits.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(visits) = runtime.stores.files_visits.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             self.visits.clone_from(visits);
         }
         if self.visits == self.prefs.recent_directories { return; }
@@ -110,9 +110,9 @@ impl FilesWindowController {
             };
             if saved {
                 let weak = Arc::downgrade(&runtime);
-                runtime.menubar_handle.update_if(move |_, _| {
+                runtime.windows.menubar_handle.update_if(move |_, _| {
                     if let Some(runtime) = weak.upgrade()
-                        && let Some(sync) = std::sync::OnceLock::get(&runtime.files_prefs_sync_cb)
+                        && let Some(sync) = std::sync::OnceLock::get(&runtime.hooks.files_prefs_sync_cb)
                     {
                         sync(&runtime.files_preferences());
                     }

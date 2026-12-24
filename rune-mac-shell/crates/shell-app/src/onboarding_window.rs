@@ -92,7 +92,7 @@ pub(crate) fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> rune::A
                 }
             });
     }
-    let _ = runtime.onboarding_window.set(app.handle());
+    let _ = runtime.windows.onboarding_window.set(app.handle());
     rune::WindowSpec::from_app("onboarding", app)
         .options(welcome_window_options(runtime, visible))
         .boxed()
@@ -101,7 +101,7 @@ pub(crate) fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> rune::A
 /// Opens the centered borderless `Hello Nano's World` welcome splash and transitions directly
 /// into the Settings "组件管理" page once the splash finishes.
 pub(crate) fn open_welcome_splash(runtime: &Arc<ShellRuntime>) {
-    let Some(handle) = OnceLock::get(&runtime.onboarding_window).cloned() else {
+    let Some(handle) = OnceLock::get(&runtime.windows.onboarding_window).cloned() else {
         runtime.open_first_run_components_settings();
         return;
     };

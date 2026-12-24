@@ -125,7 +125,7 @@ fn try_open_own_managed_app(app_id: &str, rt: &ShellRuntime, force_new: bool) ->
         return true;
     }
     if trimmed.eq_ignore_ascii_case(shell_win32::OWN_APP_ID_WIDGETS)
-        && let Some(gallery) = std::sync::OnceLock::get(&rt.widget_gallery)
+        && let Some(gallery) = std::sync::OnceLock::get(&rt.windows.widget_gallery)
     {
         rt.sync_widget_gallery_appearance();
         crate::app::standalone::present_own_app_window(gallery, shell_win32::OWN_APP_ID_WIDGETS);

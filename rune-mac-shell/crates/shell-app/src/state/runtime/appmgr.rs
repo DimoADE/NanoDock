@@ -8,7 +8,7 @@ use super::types::{AppMgrFocusTarget, ShellRuntime};
 impl ShellRuntime {
     /// Returns a cloned snapshot of persisted `NanoAppManagerPreferences`.
     pub fn appmgr_preferences(&self) -> shell_win32::NanoAppManagerPreferences {
-        self.settings_store
+        self.stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -24,7 +24,7 @@ impl ShellRuntime {
             title,
             ..Default::default()
         });
-        if let Some(cb) = OnceLock::get(&self.appmgr_open_cb) {
+        if let Some(cb) = OnceLock::get(&self.hooks.appmgr_open_cb) {
             cb(target, start_uninstall);
         }
     }
@@ -33,7 +33,7 @@ impl ShellRuntime {
     /// Dock identity hints (`title`, `app_id`, resolved `exe_path`, `aumid`). Returns `true` when
     /// NanoAppManager handled the request.
     pub fn open_app_manager_for_uninstall(&self, target: AppMgrFocusTarget) -> bool {
-        if let Some(cb) = OnceLock::get(&self.appmgr_open_cb) {
+        if let Some(cb) = OnceLock::get(&self.hooks.appmgr_open_cb) {
             cb(Some(target), true);
             true
         } else {
@@ -43,7 +43,7 @@ impl ShellRuntime {
 
     /// Pushes updated `NanoAppManagerPreferences` to the mounted NanoAppManager controller.
     pub fn sync_appmgr_prefs(&self, prefs: &shell_win32::NanoAppManagerPreferences) {
-        if let Some(cb) = OnceLock::get(&self.appmgr_prefs_sync_cb) {
+        if let Some(cb) = OnceLock::get(&self.hooks.appmgr_prefs_sync_cb) {
             cb(prefs);
         }
     }
@@ -51,9 +51,9 @@ impl ShellRuntime {
     /// Synchronizes theme, Reduce Transparency, Reduce Motion, locale, and sidebar style into
     /// NanoAppManager.
     pub fn sync_appmgr_appearance(&self) {
-        if let Some(cb) = OnceLock::get(&self.appmgr_appearance_sync_cb) {
+        if let Some(cb) = OnceLock::get(&self.hooks.appmgr_appearance_sync_cb) {
             let tiled = self
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .settings()
@@ -71,7 +71,7 @@ impl ShellRuntime {
 
     /// Stops any active NanoAppManager backdrop/resources cleanly on shell shutdown.
     pub fn shutdown_appmgr_services(&self) {
-        if let Some(cb) = OnceLock::get(&self.appmgr_shutdown_cb) {
+        if let Some(cb) = OnceLock::get(&self.hooks.appmgr_shutdown_cb) {
             cb();
         }
     }

@@ -165,7 +165,7 @@ impl ShellRuntime {
             state.is_muted = muted;
             false
         });
-        self.popover_handle.update_if(move |state, _| {
+        self.windows.popover_handle.update_if(move |state, _| {
             if let PopoverContent::ControlCenter(ref mut cc) = state.content
                 && (cc.volume_percent != vol || cc.is_muted != muted)
             {
@@ -189,7 +189,7 @@ impl ShellRuntime {
         let pct = (clamped * 100.0).round().clamp(0.0, 100.0) as u8;
         let (prev_vol, cur_muted) = {
             let guard = self
-                .last_system_status
+                .telemetry.last_system_status
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             (guard.volume_percent, guard.is_muted)
@@ -213,7 +213,7 @@ impl ShellRuntime {
         }
         {
             let mut guard = self
-                .last_system_status
+                .telemetry.last_system_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.volume_percent = Some(pct);
@@ -233,7 +233,7 @@ impl ShellRuntime {
     /// override & non-blocking `AUDIO_ACTOR` pipeline, returning `(pct, muted)`.
     pub fn apply_user_volume_delta(&self, delta_percent: i8) -> (u8, bool) {
         let cur = self
-            .last_system_status
+            .telemetry.last_system_status
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .volume_percent
@@ -249,7 +249,7 @@ impl ShellRuntime {
     pub fn apply_user_mute_toggle(&self) -> (u8, bool) {
         let (pct, next_muted) = {
             let guard = self
-                .last_system_status
+                .telemetry.last_system_status
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             (guard.volume_percent.unwrap_or(0), !guard.is_muted)
@@ -263,7 +263,7 @@ impl ShellRuntime {
         }
         {
             let mut guard = self
-                .last_system_status
+                .telemetry.last_system_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.is_muted = next_muted;
@@ -297,7 +297,7 @@ impl ShellRuntime {
         }
         let clamped = pct.min(100);
         let mut guard = self
-            .last_system_status
+            .telemetry.last_system_status
             .write()
             .unwrap_or_else(|e| e.into_inner());
         guard.volume_percent = Some(clamped);
@@ -308,12 +308,12 @@ impl ShellRuntime {
     /// Records the `HMONITOR` handle of the display on which Control Center was triggered so
     /// desktop DDC/CI brightness reads & writes target that exact physical monitor.
     pub fn set_control_center_active_hmonitor(&self, hmonitor: isize) {
-        self.cc_active_hmonitor.store(hmonitor, Ordering::Release);
+        self.telemetry.cc_active_hmonitor.store(hmonitor, Ordering::Release);
     }
 
     /// Returns the active Control Center `HMONITOR`, falling back to the primary monitor handle.
     pub fn control_center_active_hmonitor(&self) -> isize {
-        let hmon = self.cc_active_hmonitor.load(Ordering::Acquire);
+        let hmon = self.telemetry.cc_active_hmonitor.load(Ordering::Acquire);
         if hmon != 0 {
             hmon
         } else {
@@ -323,7 +323,7 @@ impl ShellRuntime {
 
     /// Sets whether the Control Center secondary audio output switcher is expanded.
     pub fn set_sound_outputs_expanded(&self, expanded: bool) {
-        self.cc_sound_outputs_expanded
+        self.telemetry.cc_sound_outputs_expanded
             .store(expanded, Ordering::Release);
     }
 
@@ -331,7 +331,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn toggle_sound_outputs_expanded(&self) -> bool {
         let prev = self
-            .cc_sound_outputs_expanded
+            .telemetry.cc_sound_outputs_expanded
             .fetch_xor(true, Ordering::AcqRel);
         !prev
     }
@@ -340,12 +340,12 @@ impl ShellRuntime {
     /// across all displays (`Wi-Fi connected` -> signal arcs > `Ethernet connected` -> RJ45 > `Disconnected`).
     pub fn sync_menubar_network_icon(&self) {
         let net = self
-            .last_network_status
+            .telemetry.last_network_status
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let eth = self
-            .last_ethernet_status
+            .telemetry.last_ethernet_status
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -371,21 +371,21 @@ impl ShellRuntime {
 
     /// Clears transient Control Center floating sheet scanning/hint states when Control Center closes.
     pub fn clear_cc_transient_sheet_state(&self) {
-        self.cc_wifi_scanning.store(false, Ordering::Release);
-        self.cc_bt_scanning_nearby.store(false, Ordering::Release);
+        self.telemetry.cc_wifi_scanning.store(false, Ordering::Release);
+        self.telemetry.cc_bt_scanning_nearby.store(false, Ordering::Release);
         *self
-            .cc_wired_permission_hint
+            .telemetry.cc_wired_permission_hint
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self
-            .cc_wifi_status_error
+            .telemetry.cc_wifi_status_error
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self
-            .cc_bt_status_hint
+            .telemetry.cc_bt_status_hint
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.cc_bt_connecting_ids
+        self.telemetry.cc_bt_connecting_ids
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -400,7 +400,7 @@ impl ShellRuntime {
         }
         let optimistic_ui_devices: Vec<shell_ui::AudioOutputDeviceItem> = {
             let mut guard = self
-                .last_audio_outputs
+                .telemetry.last_audio_outputs
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             for dev in guard.iter_mut() {
@@ -416,7 +416,7 @@ impl ShellRuntime {
                 .collect()
         };
         if self.is_control_center_open() {
-            self.popover_handle.update_if(move |state, _| {
+            self.windows.popover_handle.update_if(move |state, _| {
                 if let PopoverContent::ControlCenter(cc) = &mut state.content
                     && cc.audio_output_devices != optimistic_ui_devices
                 {
@@ -441,7 +441,7 @@ impl ShellRuntime {
     pub fn toggle_night_light(&self) {
         let next = {
             let mut guard = self
-                .last_night_light
+                .telemetry.last_night_light
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let target = !guard.unwrap_or(false);
@@ -449,7 +449,7 @@ impl ShellRuntime {
             target
         };
         if self.is_control_center_open() {
-            self.popover_handle.update_if(move |state, _| {
+            self.windows.popover_handle.update_if(move |state, _| {
                 if let PopoverContent::ControlCenter(cc) = &mut state.content
                     && cc.night_light_enabled != Some(next)
                 {
@@ -474,7 +474,7 @@ impl ShellRuntime {
     pub fn toggle_energy_saver(&self) {
         let next = {
             let mut guard = self
-                .last_energy_saver
+                .telemetry.last_energy_saver
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let target = !guard.unwrap_or(false);
@@ -482,7 +482,7 @@ impl ShellRuntime {
             target
         };
         if self.is_control_center_open() {
-            self.popover_handle.update_if(move |state, _| {
+            self.windows.popover_handle.update_if(move |state, _| {
                 if let PopoverContent::ControlCenter(cc) = &mut state.content
                     && cc.energy_saver_enabled != Some(next)
                 {
@@ -507,9 +507,9 @@ impl ShellRuntime {
     /// IOCTL -> WMI -> `dxva2.dll` DDC/CI targeting `cc_active_hmonitor`).
     pub fn apply_user_brightness_input(&self, percent: u8) {
         let clamped = percent.min(100);
-        self.last_brightness.store(clamped, Ordering::Release);
+        self.telemetry.last_brightness.store(clamped, Ordering::Release);
         if self.is_control_center_open() {
-            self.popover_handle.update_if(move |state, _| {
+            self.windows.popover_handle.update_if(move |state, _| {
                 if let PopoverContent::ControlCenter(cc) = &mut state.content
                     && cc.brightness_percent != Some(clamped)
                 {
@@ -534,17 +534,17 @@ impl ShellRuntime {
         }
         let net = crate::os_services::read_network_status();
         let wifi_radio_on = net.wifi_radio_on || (net.is_wifi && net.connected);
-        self.last_wifi_radio_on.store(wifi_radio_on, Ordering::Release);
+        self.telemetry.last_wifi_radio_on.store(wifi_radio_on, Ordering::Release);
         {
             let mut guard = self
-                .last_network_status
+                .telemetry.last_network_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             *guard = net.clone();
         }
         {
             let mut legacy = self
-                .last_wifi_status
+                .telemetry.last_wifi_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             legacy.connected = net.connected;
@@ -568,17 +568,17 @@ impl ShellRuntime {
         let encoded = crate::os_services::display_brightness::probe_display_brightness_for_monitor(hmon)
             .map(|snap| snap.percent.min(100))
             .unwrap_or(u8::MAX);
-        self.last_brightness.store(encoded, Ordering::Release);
+        self.telemetry.last_brightness.store(encoded, Ordering::Release);
     }
 
 
     /// Optimistically (`0ms`) updates Wi-Fi radio UI state, then toggles the hardware radio via
     /// the two-step WinRT `Radio` -> `WlanSetInterface` fallback on MTA and reconciles afterwards.
     pub fn set_wifi_radio_enabled(&self, enabled: bool) {
-        self.last_wifi_radio_on.store(enabled, Ordering::Release);
+        self.telemetry.last_wifi_radio_on.store(enabled, Ordering::Release);
         {
             let mut net = self
-                .last_network_status
+                .telemetry.last_network_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             net.wifi_radio_on = enabled;
@@ -594,7 +594,7 @@ impl ShellRuntime {
         }
         self.sync_menubar_network_icon();
         if self.is_control_center_open() || self.is_network_menu_open() {
-            self.popover_handle.update_if(move |state, _| {
+            self.windows.popover_handle.update_if(move |state, _| {
                 let cc_opt = match &mut state.content {
                     PopoverContent::ControlCenter(cc) => Some(cc),
                     PopoverContent::NetworkMenu(net) => Some(&mut net.cc),
@@ -629,7 +629,7 @@ impl ShellRuntime {
     pub fn set_bluetooth_radio_enabled(&self, enabled: bool) {
         let available = {
             let mut bt = self
-                .last_bluetooth_status
+                .telemetry.last_bluetooth_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if bt.available {
@@ -638,7 +638,7 @@ impl ShellRuntime {
             bt.available
         };
         if available && self.is_control_center_open() {
-            self.popover_handle.update_if(move |state, _| {
+            self.windows.popover_handle.update_if(move |state, _| {
                 if let PopoverContent::ControlCenter(cc) = &mut state.content
                     && cc.bluetooth_enabled != enabled
                 {
@@ -666,7 +666,7 @@ impl ShellRuntime {
     pub fn media_toggle_play_pause(&self) {
         let optimistic_playing = {
             let mut media = self
-                .last_media_playback
+                .telemetry.last_media_playback
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if media.active {
@@ -679,7 +679,7 @@ impl ShellRuntime {
         if let Some(is_playing) = optimistic_playing
             && self.is_control_center_open()
         {
-            self.popover_handle.update_if(move |state, _| {
+            self.windows.popover_handle.update_if(move |state, _| {
                 if let PopoverContent::ControlCenter(cc) = &mut state.content
                     && cc.media_is_playing != is_playing
                 {
@@ -745,7 +745,7 @@ impl ShellRuntime {
     pub fn island_set_media_muted(&self, next_muted: bool) {
         let pct = {
             let mut guard = self
-                .last_system_status
+                .telemetry.last_system_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.is_muted = next_muted;

@@ -87,7 +87,7 @@ fn sync(runtime: &ShellRuntime, error: Option<MonitorLabel>) {
     runtime.refresh_settings_window();
     if let Some(label) = error {
         for window in runtime
-            .settings_windows
+            .windows.settings_windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()

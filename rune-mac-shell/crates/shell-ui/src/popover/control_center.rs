@@ -301,7 +301,7 @@ pub(super) fn control_center_body(
         reduce_transparency,
         reduce_motion,
         lock_other_controls,
-        active_slider_target: s.active_slider_target,
+        active_slider_target: s.cc_runtime().and_then(|rt| rt.active_slider_target),
         sheet_open,
         primary,
         secondary,

@@ -140,7 +140,7 @@ impl ShellRuntime {
                 false
             }
         });
-        self.popover_handle.update_if(move |state, _| {
+        self.windows.popover_handle.update_if(move |state, _| {
             if let shell_ui::PopoverContent::ControlCenter(ref mut cc) = state.content
                 && cc.do_not_disturb != enabled
             {
@@ -173,7 +173,7 @@ impl ShellRuntime {
                 false
             }
         });
-        self.dock_handle.update_if(move |state, _| {
+        self.windows.dock_handle.update_if(move |state, _| {
             if state.option_alt_held != held {
                 state.option_alt_held = held;
                 true
@@ -181,7 +181,7 @@ impl ShellRuntime {
                 false
             }
         });
-        self.popover_handle.update_if(move |state, _| {
+        self.windows.popover_handle.update_if(move |state, _| {
             if state.option_alt_held != held {
                 state.set_option_alt_held(held);
                 true
@@ -198,19 +198,19 @@ impl ShellRuntime {
 
     #[inline]
     pub fn set_popover_hwnd(&self, hwnd: isize) {
-        self.popover_hwnd.store(hwnd, Ordering::Release);
+        self.windows.popover_hwnd.store(hwnd, Ordering::Release);
         self.register_own_hwnd(hwnd);
         self.sync_stage_manager_anchors();
     }
 
     #[inline]
     pub fn popover_hwnd(&self) -> isize {
-        self.popover_hwnd.load(Ordering::Acquire)
+        self.windows.popover_hwnd.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn set_center_mist_hwnd(&self, hwnd: isize) {
-        let prev = self.center_mist_hwnd.swap(hwnd, Ordering::AcqRel);
+        let prev = self.windows.center_mist_hwnd.swap(hwnd, Ordering::AcqRel);
         if prev != 0 && prev != hwnd {
             self.unregister_own_hwnd(prev);
         }
@@ -220,12 +220,12 @@ impl ShellRuntime {
 
     #[inline]
     pub fn center_mist_hwnd(&self) -> isize {
-        self.center_mist_hwnd.load(Ordering::Acquire)
+        self.windows.center_mist_hwnd.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn set_volume_hud_hwnd(&self, hwnd: isize) {
-        let prev = self.volume_hud_hwnd.swap(hwnd, Ordering::AcqRel);
+        let prev = self.windows.volume_hud_hwnd.swap(hwnd, Ordering::AcqRel);
         if prev != 0 && prev != hwnd {
             self.unregister_own_hwnd(prev);
         }
@@ -235,7 +235,7 @@ impl ShellRuntime {
 
     #[inline]
     pub fn volume_hud_hwnd(&self) -> isize {
-        self.volume_hud_hwnd.load(Ordering::Acquire)
+        self.windows.volume_hud_hwnd.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -408,7 +408,7 @@ impl ShellRuntime {
         if prev == reduce_transparency {
             return;
         }
-        self.dock_handle.update(move |state, _| {
+        self.windows.dock_handle.update(move |state, _| {
             state.set_reduce_transparency(reduce_transparency);
         });
         self.update_apps_launcher(move |state| {
@@ -417,10 +417,10 @@ impl ShellRuntime {
         self.broadcast_to_all_menubars(move |state| {
             state.set_reduce_transparency(reduce_transparency);
         });
-        self.popover_handle.update(move |state, _| {
+        self.windows.popover_handle.update(move |state, _| {
             state.set_reduce_transparency(reduce_transparency);
         });
-        self.spotlight_handle.update(move |state, _| {
+        self.windows.spotlight_handle.update(move |state, _| {
             state.set_reduce_transparency(reduce_transparency);
         });
         self.update_volume_hud(move |state| {
@@ -497,7 +497,7 @@ impl ShellRuntime {
         }
         let motion_reloaded = self.poll_motion_config_reload_from(&motion_path);
         let settings_path = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .ok()
             .map(|s| s.path().to_path_buf());
@@ -545,7 +545,7 @@ impl ShellRuntime {
         };
         let normalized = decoded.normalized();
         let previous = {
-            let mut store = self.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = self.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
             // Do not let an in-flight debounced write from a prior batch overwrite fresher
             // in-memory preferences (e.g. while continuously dragging a settings slider).
             if store.has_pending_write() {
@@ -558,8 +558,11 @@ impl ShellRuntime {
             *self.motion_state.settings_file_mtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
             std::mem::replace(store.settings_mut(), normalized.clone())
         };
-        self.settings_snapshot_cache
+        self.stores
+            .settings_snapshot_cache
             .store(std::sync::Arc::new(normalized.clone()));
+        let pure_cfg = std::sync::Arc::new(normalized.to_pure_config());
+        self.feature_registry.broadcast_settings(&pure_cfg);
         self.apply_settings_changes(&previous, &normalized);
         true
     }
@@ -571,7 +574,7 @@ impl ShellRuntime {
         // Only record `settings.json`'s own `(mtime, len)` signature; never drain the shared
         // directory change watcher here so a concurrent external edit to `motion_config.json`
         // in the same folder is never swallowed.
-        if let Ok(store) = self.settings_store.lock()
+        if let Ok(store) = self.stores.settings_store.lock()
             && let Some(sig) = file_metadata_sig(store.path())
             && let Ok(mut guard) = self.motion_state.settings_file_mtime.lock()
         {
@@ -628,7 +631,7 @@ impl ShellRuntime {
 
     fn push_motion_into_windows(&self, cfg: MotionConfig, effective_rm: bool) {
         let cfg_dock = cfg.clone();
-        self.dock_handle.update(move |state, _| {
+        self.windows.dock_handle.update(move |state, _| {
             state.set_motion_config(cfg_dock);
             state.set_reduce_motion(effective_rm);
         });
@@ -643,7 +646,7 @@ impl ShellRuntime {
             state.reduce_motion = effective_rm;
         });
         let cfg_sp = cfg.clone();
-        self.spotlight_handle.update(move |state, _| {
+        self.windows.spotlight_handle.update(move |state, _| {
             state.set_motion_config(cfg_sp);
             state.set_reduce_motion(effective_rm);
         });
@@ -661,7 +664,7 @@ impl ShellRuntime {
             state.reduce_motion = effective_rm;
         });
         self.sync_appmgr_appearance();
-        self.popover_handle.update(move |state, _| {
+        self.windows.popover_handle.update(move |state, _| {
             state.set_motion_config(cfg);
             state.set_reduce_motion(effective_rm);
             if let shell_ui::PopoverContent::ControlCenter(ref mut cc) = state.content {

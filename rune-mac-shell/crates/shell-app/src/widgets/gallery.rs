@@ -9,6 +9,7 @@ use super::{
     monitor_surfaces::WidgetMonitorTarget,
 };
 use crate::state::ShellRuntime;
+use nano_i18n::{AppUserError, UiLocale};
 use shell_ui::{
     popover::{
         gallery_island::{
@@ -72,7 +73,7 @@ impl DesktopWidgetsController {
     }
 
     pub fn open_gallery(&self, rt: &Arc<ShellRuntime>, nc: bool) {
-        let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
+        let Some(handle) = std::sync::OnceLock::get(&rt.windows.widget_gallery) else {
             return;
         };
         let font = resolved_ui_font(rt);
@@ -91,7 +92,7 @@ impl DesktopWidgetsController {
 
     /// Opens the Widget Gallery directly on the Workshop / DIY Studio tab (e.g. from NanoIsland).
     pub fn open_gallery_workshop(&self, rt: &Arc<ShellRuntime>) {
-        let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
+        let Some(handle) = std::sync::OnceLock::get(&rt.windows.widget_gallery) else {
             return;
         };
         let font = resolved_ui_font(rt);
@@ -111,7 +112,7 @@ impl DesktopWidgetsController {
 
     /// Opens the Widget Gallery directly on the NanoIsland WYSIWYG configuration studio tab.
     pub fn open_gallery_island(&self, rt: &Arc<ShellRuntime>) {
-        let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
+        let Some(handle) = std::sync::OnceLock::get(&rt.windows.widget_gallery) else {
             return;
         };
         let font = resolved_ui_font(rt);
@@ -134,6 +135,7 @@ impl DesktopWidgetsController {
         let target = self.monitor_target_for_id(Some(self.last_active_widget_monitor_id));
         let (hidden, blur_percent, glass_tinted, frosted, tiled_sidebar) = {
             let store = rt
+                .stores
                 .settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -210,6 +212,7 @@ impl DesktopWidgetsController {
             }
         }
         gallery.notices = rt
+            .telemetry
             .last_notifications
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -221,8 +224,11 @@ impl DesktopWidgetsController {
         let base = gallery.draft.clone();
         let weak = Arc::downgrade(rt);
         gallery.save = Some(Arc::new(move |draft| {
-            let rt = weak.upgrade().ok_or("NanoDock")?;
-            let widgets = super::resolve_widgets_controller(&rt).ok_or("Widgets")?;
+            let rt = weak
+                .upgrade()
+                .ok_or_else(|| AppUserError::WorkshopRuntimeClosed.localize(locale))?;
+            let widgets = super::resolve_widgets_controller(&rt)
+                .ok_or_else(|| AppUserError::WorkshopControllerUninitialized.localize(rt.locale()))?;
             {
                 let mut ctrl = widgets.lock().unwrap_or_else(|e| e.into_inner());
                 ctrl.commit_gallery(&base, draft, &target, &rt)?;
@@ -243,7 +249,12 @@ impl DesktopWidgetsController {
         if base == draft {
             return Ok(());
         }
-        let mut settings = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let locale = rt.locale();
+        let mut settings = rt
+            .stores
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let old = settings.settings().clone();
         let mut cfg = old.clone();
         let mut next = self.layout.clone();
@@ -263,13 +274,13 @@ impl DesktopWidgetsController {
                     .filter_map(|item| item.existing)
                     .collect::<Vec<_>>()
             {
-                return Err("桌面布局已改变，请重新打开小组件库".into());
+                return Err(AppUserError::WidgetDesktopLayoutChanged.localize(locale));
             }
             let updated = self.monitor_target_for_id(Some(target.monitor_id));
             if updated.monitor_id != target.monitor_id {
-                return Err("显示器已断开".into());
+                return Err(AppUserError::WidgetMonitorDisconnected.localize(locale));
             }
-            let packed = self.pack_desktop(&draft.desktop, &updated)?;
+            let packed = self.pack_desktop(&draft.desktop, &updated, locale)?;
             next.cards.retain(|card| !live.contains(&card.card_id));
             next.cards.extend(packed);
             if !draft.desktop.is_empty() {
@@ -285,7 +296,7 @@ impl DesktopWidgetsController {
                 .filter(|slot| !hidden.contains(&slot.widget_id))
                 .map(|s| s.instance_id);
             if !live.eq(base.accessories.iter().filter_map(|item| item.existing)) {
-                return Err("通知中心布局已改变，请重新打开小组件库".into());
+                return Err(AppUserError::WidgetNotificationLayoutChanged.localize(locale));
             }
             next.accessory_slots.clear();
             for item in &draft.accessories {
@@ -295,7 +306,7 @@ impl DesktopWidgetsController {
                         .iter()
                         .find(|s| s.instance_id == id)
                         .cloned()
-                        .ok_or("小组件已移除")?
+                        .ok_or_else(|| AppUserError::WidgetAlreadyRemoved.localize(locale))?
                 } else {
                     PersistedAccessorySlot {
                         instance_id: self.alloc_id(),
@@ -338,6 +349,7 @@ impl DesktopWidgetsController {
         &mut self,
         items: &[Item],
         target: &WidgetMonitorTarget,
+        locale: UiLocale,
     ) -> Result<Vec<PersistedWidgetCard>, String> {
         let mut occupied = Vec::new();
         let mut result = Vec::new();
@@ -355,7 +367,7 @@ impl DesktopWidgetsController {
                 || x + w > target.work_area_dip[0] + target.work_area_dip[2] + 1.
                 || y + h > target.work_area_dip[1] + target.work_area_dip[3] + 1.
             {
-                return Err("桌面空间不足，请移除小组件或选择较小尺寸".into());
+                return Err(AppUserError::WidgetDesktopSpaceInsufficient.localize(locale));
             }
             occupied.push(rect);
             let mut card = if let Some(id) = item.existing {
@@ -364,7 +376,7 @@ impl DesktopWidgetsController {
                     .iter()
                     .find(|c| c.card_id == id)
                     .cloned()
-                    .ok_or("小组件已移除")?
+                    .ok_or_else(|| AppUserError::WidgetAlreadyRemoved.localize(locale))?
             } else {
                 PersistedWidgetCard {
                     card_id: self.alloc_id(),
@@ -429,7 +441,7 @@ impl DesktopWidgetsController {
         self.sync_ui_and_surface();
         if rt.is_notification_center_open() {
             let next_nc = crate::popovers::build_notification_center_state(rt);
-            rt.popover_handle.update(move |st, tx| {
+            rt.windows.popover_handle.update(move |st, tx| {
                 st.update_notification_center(next_nc);
                 tx.wake_after(std::time::Duration::ZERO);
             });
@@ -451,7 +463,8 @@ impl DesktopWidgetsController {
             rt.locale(),
             rt.effective_dark_theme(),
             rt.effective_reduce_transparency(),
-            rt.settings_store
+            rt.stores
+                .settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .settings()
@@ -508,7 +521,7 @@ fn build_island_action_callback(rt: &Arc<ShellRuntime>) -> GalleryIslandCallback
                     .collect();
                 rt.recall_all_detached_islands();
                 sync_island_plugin_mounts_for_runtime(&rt);
-                if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
+                if let Some(handle) = std::sync::OnceLock::get(&rt.windows.widget_gallery) {
                     handle.update(move |s, tx| {
                         s.island_studio.settings.detached_plugins.clear();
                         for id in detached_ids {
@@ -557,7 +570,7 @@ fn push_gallery_island_accounts_feedback(rt: &ShellRuntime, feedback: Option<Str
     let mail_accounts = rt.island_mail_account_summaries();
     let calendar_accounts = rt.island_calendar_account_summaries();
     let ai_accounts = rt.island_ai_account_summaries();
-    if let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) {
+    if let Some(handle) = std::sync::OnceLock::get(&rt.windows.widget_gallery) {
         handle.update(move |s, tx| {
             s.island_studio.mail_accounts = mail_accounts;
             s.island_studio.calendar_accounts = calendar_accounts;
@@ -571,33 +584,21 @@ fn push_gallery_island_accounts_feedback(rt: &ShellRuntime, feedback: Option<Str
 fn dispatch_gallery_island_account_action(rt: Arc<ShellRuntime>, action: GalleryIslandAction) {
     let is_headless = rt.is_headless;
     let run = move || {
-        let is_zh = rt.locale().is_chinese();
+        let locale = rt.locale();
         let feedback = match action {
             GalleryIslandAction::UpsertMailAccount { config, password } => {
                 match rt.island_upsert_mail_account(config, password) {
-                    Ok(()) => Some(if is_zh {
-                        "邮箱账号已保存并开始同步".to_owned()
-                    } else {
-                        "Mail account saved and syncing".to_owned()
-                    }),
+                    Ok(()) => Some(AppUserError::IslandMailAccountSaved.localize(locale)),
                     Err(e) => Some(e),
                 }
             }
             GalleryIslandAction::DeleteMailAccount(id) => {
                 rt.island_delete_mail_account(&id);
-                Some(if is_zh {
-                    "已移除邮箱账号".to_owned()
-                } else {
-                    "Mail account removed".to_owned()
-                })
+                Some(AppUserError::IslandMailAccountRemoved.localize(locale))
             }
             GalleryIslandAction::SyncMailNow => {
                 rt.island_sync_mail_now();
-                Some(if is_zh {
-                    "已触发邮箱同步".to_owned()
-                } else {
-                    "Mail sync triggered".to_owned()
-                })
+                Some(AppUserError::IslandMailSyncTriggered.localize(locale))
             }
             GalleryIslandAction::UpsertCalendarAccount {
                 account_id,
@@ -614,28 +615,16 @@ fn dispatch_gallery_island_account_action(rt: Arc<ShellRuntime>, action: Gallery
                 username,
                 password,
             ) {
-                Ok(()) => Some(if is_zh {
-                    "日历源已保存并开始同步".to_owned()
-                } else {
-                    "Calendar source saved and syncing".to_owned()
-                }),
+                Ok(()) => Some(AppUserError::IslandCalendarAccountSaved.localize(locale)),
                 Err(e) => Some(e),
             },
             GalleryIslandAction::DeleteCalendarAccount(id) => {
                 rt.island_delete_calendar_account(&id);
-                Some(if is_zh {
-                    "已移除日历源".to_owned()
-                } else {
-                    "Calendar source removed".to_owned()
-                })
+                Some(AppUserError::IslandCalendarAccountRemoved.localize(locale))
             }
             GalleryIslandAction::SyncCalendarNow => {
                 rt.island_sync_calendar_now();
-                Some(if is_zh {
-                    "已触发日历同步".to_owned()
-                } else {
-                    "Calendar sync triggered".to_owned()
-                })
+                Some(AppUserError::IslandCalendarSyncTriggered.localize(locale))
             }
             GalleryIslandAction::UpsertAiAccount {
                 account_id,
@@ -652,28 +641,16 @@ fn dispatch_gallery_island_account_action(rt: Arc<ShellRuntime>, action: Gallery
                 api_key,
                 pin_on_resident_bar,
             ) {
-                Ok(()) => Some(if is_zh {
-                    "AI 账号已保存并刷新额度".to_owned()
-                } else {
-                    "AI account saved and refreshing quota".to_owned()
-                }),
+                Ok(()) => Some(AppUserError::IslandAiAccountSaved.localize(locale)),
                 Err(e) => Some(e),
             },
             GalleryIslandAction::DeleteAiAccount(id) => {
                 rt.island_delete_ai_account(&id);
-                Some(if is_zh {
-                    "已移除 AI 账号".to_owned()
-                } else {
-                    "AI account removed".to_owned()
-                })
+                Some(AppUserError::IslandAiAccountRemoved.localize(locale))
             }
             GalleryIslandAction::SyncAiNow => {
                 rt.island_sync_ai_now();
-                Some(if is_zh {
-                    "已触发 AI 额度刷新".to_owned()
-                } else {
-                    "AI quota refresh triggered".to_owned()
-                })
+                Some(AppUserError::IslandAiSyncTriggered.localize(locale))
             }
             _ => None,
         };

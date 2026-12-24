@@ -233,7 +233,7 @@ fn minimized_tiles_follow_each_window_and_leave_the_app_group_intact() {
     let runtime = &fx.runtime;
     assert_eq!(runtime.compose_dock_entries_with_recents(&entries).0, entries);
     {
-        let mut store = runtime.settings_store.lock().unwrap();
+        let mut store = runtime.stores.settings_store.lock().unwrap();
         let mut settings = store.settings().clone();
         settings.dock_separate_minimized = true;
         settings.dock_preview_size = 2;
@@ -295,7 +295,7 @@ fn closed_to_tray_app_retains_thumbnail_in_minimized_strip_and_window_fan() {
     let fx = build_p2_runtime("closed_tray_preview", vec![], vec![open_entry.clone()]);
     let runtime = &fx.runtime;
     {
-        let mut store = runtime.settings_store.lock().unwrap();
+        let mut store = runtime.stores.settings_store.lock().unwrap();
         let mut settings = store.settings().clone();
         settings.dock_separate_minimized = true;
         store.update(settings).unwrap();

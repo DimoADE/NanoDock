@@ -744,7 +744,7 @@ impl NanoIslandController {
                     if let (Some(rt), Some(ctrl_arc)) = (rt_cancel.upgrade(), ctrl_cancel.upgrade())
                     {
                         let rt_ui = Arc::clone(&rt);
-                        rt.menubar_handle.update_if(move |_, _| {
+                        rt.windows.menubar_handle.update_if(move |_, _| {
                             if let Ok(mut ctrl) = ctrl_arc.lock() {
                                 ctrl.abort_active_bridge_and_drag(&rt_ui);
                             }

@@ -184,7 +184,7 @@ impl SpotlightController {
                 }
                 let (updated_items, _) =
                     rt.icon_store.build_spotlight_items_cached_only(&entries_mta);
-                rt.spotlight_handle.update(move |state, _| {
+                rt.windows.spotlight_handle.update(move |state, _| {
                     if gen_ref.load(Ordering::Acquire) == expected_gen
                         && open_ref.load(Ordering::Acquire)
                     {
@@ -213,7 +213,7 @@ impl SpotlightController {
                     }
                     let (updated_items, _) =
                         rt.icon_store.build_spotlight_items_cached_only(&entries);
-                    rt.spotlight_handle.update(move |state, _| {
+                    rt.windows.spotlight_handle.update(move |state, _| {
                         if gen_ref.load(Ordering::Acquire) == expected_gen
                             && open_ref.load(Ordering::Acquire)
                         {
@@ -267,7 +267,7 @@ impl SpotlightController {
             };
             let weak_ui = self_weak.clone();
             let rt_for_cb = Arc::clone(&rt_ui);
-            rt_ui.spotlight_handle.update(move |state, _| {
+            rt_ui.windows.spotlight_handle.update(move |state, _| {
                 if let Some(ctrl_arc) = weak_ui.upgrade() {
                     Self::close_if_open_with_state(&ctrl_arc, state, &rt_for_cb);
                 }
@@ -418,7 +418,7 @@ impl SpotlightController {
                     ctrl.finish_hide_plan(plan_hwnd, backdrop);
                 }
                 if release_on_close {
-                    runtime.spotlight_handle.hide();
+                    runtime.windows.spotlight_handle.hide();
                 }
             }
             PostAttach::None => {}
@@ -448,7 +448,7 @@ impl SpotlightController {
             }
             let _ = hide_overlay_window(hwnd, self.backdrop.as_mut());
             if self.release_on_close {
-                runtime.spotlight_handle.hide();
+                runtime.windows.spotlight_handle.hide();
             }
         }
     }
@@ -543,7 +543,7 @@ impl SpotlightController {
         runtime: &Arc<ShellRuntime>,
     ) -> Option<SpotlightPresentPlan> {
         if !self.is_open {
-            runtime.spotlight_handle.update(move |state, _| {
+            runtime.windows.spotlight_handle.update(move |state, _| {
                 state.set_locale(locale);
             });
             return None;
@@ -558,7 +558,7 @@ impl SpotlightController {
         self.current_entries = entries.clone();
 
         let calc_for_ui = calc.clone();
-        runtime.spotlight_handle.update(move |state, _| {
+        runtime.windows.spotlight_handle.update(move |state, _| {
             state.set_locale(locale);
             state.set_results(ui_items, calc_for_ui);
         });
@@ -645,7 +645,7 @@ impl SpotlightController {
                 ctrl.finish_hide_plan(plan_hwnd, backdrop);
             }
         }
-        runtime.spotlight_handle.hide();
+        runtime.windows.spotlight_handle.hide();
         state.close();
         runtime.icon_store.clear_spotlight_icons();
     }
@@ -667,8 +667,8 @@ impl SpotlightController {
             }
         }
         if was_open {
-            runtime.spotlight_handle.hide();
-            runtime.spotlight_handle.update(|state, _| {
+            runtime.windows.spotlight_handle.hide();
+            runtime.windows.spotlight_handle.update(|state, _| {
                 state.close();
             });
             runtime.icon_store.clear_spotlight_icons();
@@ -689,7 +689,7 @@ impl SpotlightController {
             let (plan_hwnd, backdrop) = execute_hide_plan(plan);
             self.finish_hide_plan(plan_hwnd, backdrop);
         }
-        runtime.spotlight_handle.hide();
+        runtime.windows.spotlight_handle.hide();
         state.close();
         runtime.icon_store.clear_spotlight_icons();
     }
@@ -704,8 +704,8 @@ impl SpotlightController {
             self.finish_hide_plan(plan_hwnd, backdrop);
         }
         if was_open {
-            runtime.spotlight_handle.hide();
-            runtime.spotlight_handle.update(|state, _| {
+            runtime.windows.spotlight_handle.hide();
+            runtime.windows.spotlight_handle.update(|state, _| {
                 state.close();
             });
             runtime.icon_store.clear_spotlight_icons();

@@ -383,7 +383,7 @@ impl DesktopWidgetsController {
     fn apply_set_card_size_action(&mut self, card_id: u64, size: WidgetSize, runtime: &ShellRuntime) {
         self.resize_card_in_place(card_id, size);
         if let Some(ws) = self.build_settings_state_for_card(card_id, runtime.locale()) {
-            runtime.popover_handle.update(move |st, _| {
+            runtime.windows.popover_handle.update(move |st, _| {
                 if let PopoverContent::WidgetSettings(cur) = &mut st.content {
                     cur.current_size = ws.current_size;
                 }
@@ -418,7 +418,7 @@ impl DesktopWidgetsController {
             UiLocale::ZhTw | UiLocale::ZhHk => format!("已設為 {city}"),
             UiLocale::EnUs => format!("Selected {city}"),
         };
-        runtime.popover_handle.update(move |st, _| {
+        runtime.windows.popover_handle.update(move |st, _| {
             if let PopoverContent::WidgetSettings(cur) = &mut st.content
                 && cur.instance_id == instance_id
             {
@@ -648,7 +648,7 @@ impl DesktopWidgetsController {
 
     fn sync_popover_settings_snapshot(&self, instance_id: u64, runtime: &ShellRuntime) {
         if let Some(ws) = self.build_settings_state_for_instance(instance_id, runtime.locale()) {
-            runtime.popover_handle.update(move |st, _| {
+            runtime.windows.popover_handle.update(move |st, _| {
                 if let PopoverContent::WidgetSettings(cur) = &mut st.content
                     && cur.instance_id == instance_id
                 {
@@ -717,7 +717,7 @@ fn spawn_weather_location_detection(
             ctrl.persist_layout();
         }
         let loc_gen_ui = Arc::clone(&loc_gen);
-        rt_bg.popover_handle.update(move |st, _| {
+        rt_bg.windows.popover_handle.update(move |st, _| {
             if loc_gen_ui.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
                 return;
             }
@@ -750,7 +750,7 @@ fn spawn_weather_city_search(
         if search_gen.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
             return;
         }
-        rt_bg.popover_handle.update(move |st, _| {
+        rt_bg.windows.popover_handle.update(move |st, _| {
             if search_gen.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
                 return;
             }

@@ -8,7 +8,7 @@ use crate::state::ShellRuntime;
 
 impl ShellRuntime {
     pub fn stack_settings(&self, path: &str) -> Option<FolderStackSettings> {
-        let store = self.settings_store.lock().ok()?;
+        let store = self.stores.settings_store.lock().ok()?;
         store.settings().folder_stacks.iter().find(|item| item.path == path).cloned()
     }
 
@@ -48,7 +48,7 @@ impl ShellRuntime {
             for path in files {
                 match resolve_dropped_pin(&path) {
                     Some(DroppedPin::App(pin)) => {
-                        let mut store = rt.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut store = rt.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
                         match store.pin_app_at(pin, index) {
                             Ok(true) => {
                                 index = index.saturating_add(1);
@@ -77,7 +77,7 @@ impl ShellRuntime {
     }
 
     pub(super) fn apply_dock_filters(&self, entries: &mut Vec<DockAppEntry>, ids: &mut Vec<String>) {
-        let store = self.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = self.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let settings = store.settings();
         if !settings.excluded_processes.is_empty() {
             entries.retain(|entry| entry.is_pinned || !entry.exe_path.as_deref().is_some_and(|path|

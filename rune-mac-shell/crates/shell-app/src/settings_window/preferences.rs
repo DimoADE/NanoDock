@@ -37,7 +37,7 @@ impl ShellRuntime {
     }
 
     pub fn is_onboarding_completed(&self) -> bool {
-        self.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.onboarding_completed
+        self.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.onboarding_completed
     }
 
     pub fn complete_first_run_with_all_enabled(&self) {
@@ -48,7 +48,7 @@ impl ShellRuntime {
     }
 
     pub fn open_first_run_components_settings(&self) {
-        if let Some(window) = std::sync::OnceLock::get(&self.settings_window) {
+        if let Some(window) = std::sync::OnceLock::get(&self.windows.settings_window) {
             let data = self.settings_data();
             let already_done = data.onboarding_completed;
             window.update(move |s, _| {
@@ -69,7 +69,7 @@ impl ShellRuntime {
     }
 
     pub fn refresh_settings_window(&self) {
-        let windows = self.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let windows = self.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if windows.is_empty() { return; }
         let data = self.settings_data();
         let clear_prompt = {
@@ -152,12 +152,12 @@ impl ShellRuntime {
                 crate::state::window_focus::present_window_handle(&target, hwnd);
                 return;
             }
-            if let Some(open) = std::sync::OnceLock::get(&self.new_settings_cb) {
+            if let Some(open) = std::sync::OnceLock::get(&self.hooks.new_settings_cb) {
                 open(page);
                 return;
             }
         }
-        if let Some(window) = std::sync::OnceLock::get(&self.settings_window) {
+        if let Some(window) = std::sync::OnceLock::get(&self.windows.settings_window) {
             self.reset_settings_window_state(window, page);
             window.open();
             window.show();
@@ -169,7 +169,7 @@ impl ShellRuntime {
         match change {
             Change::Set(HideDesktop, value) => Some(*value == 0),
             Change::Command(Reset | ClearData)
-                if self.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.hide_desktop =>
+                if self.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().preferences.hide_desktop =>
             {
                 Some(true)
             }
@@ -220,7 +220,7 @@ impl ShellRuntime {
         } else {
             None
         };
-        let mut store = self.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let previous = store.settings().clone();
         let mut cfg = previous.clone();
         if !self.apply_preference_change_to_settings(&mut cfg, change, chosen)? {
@@ -280,7 +280,7 @@ impl ShellRuntime {
                 Some(Ok(()))
             }
             Change::Command(CheckShortcutConflicts) => {
-                if let Some(cb) = std::sync::OnceLock::get(&self.shortcut_reload_cb) {
+                if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shortcut_reload_cb) {
                     cb();
                 }
                 self.refresh_settings_window();
@@ -310,7 +310,7 @@ impl ShellRuntime {
                 }
                 let is_record = matches!(change, Change::Command(ShotChooseRecordSaveDirectory));
                 let current_dir = {
-                    let store = self.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+                    let store = self.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
                     let shot = &store.settings().preferences.shot;
                     let raw = if is_record {
                         shot.effective_record_save_dir()
@@ -595,7 +595,7 @@ impl ShellRuntime {
         if !should_reload_shortcuts_for_module_toggle(previous, saved) {
             return;
         }
-        if let Some(cb) = std::sync::OnceLock::get(&self.shortcut_reload_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shortcut_reload_cb) {
             cb();
         }
         self.refresh_settings_window();

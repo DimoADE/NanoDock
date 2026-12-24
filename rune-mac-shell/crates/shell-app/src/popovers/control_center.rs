@@ -70,7 +70,7 @@ pub(super) fn finish_volume_slider_drag(
     {
         sub.end_drag_capture();
     }
-    runtime.popover_handle.update(|st, _| {
+    runtime.windows.popover_handle.update(|st, _| {
         st.set_active_slider_drag(false);
     });
     let _ = runtime.handle_menu_session(MenuSessionEvent::ReleasePointer {
@@ -98,7 +98,7 @@ struct EthernetControlSection {
 
 fn build_ethernet_section(runtime: &ShellRuntime) -> EthernetControlSection {
     let eth = runtime
-        .last_ethernet_status
+        .telemetry.last_ethernet_status
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -126,7 +126,7 @@ fn build_ethernet_section(runtime: &ShellRuntime) -> EthernetControlSection {
         eth.any_admin_enabled
     };
     let wired_permission_hint = runtime
-        .cc_wired_permission_hint
+        .telemetry.cc_wired_permission_hint
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -185,17 +185,17 @@ fn map_wifi_network_item(n: WifiNetworkEntry) -> WifiNetworkViewItem {
 
 fn build_wifi_section(runtime: &ShellRuntime, ethernet_connected: bool) -> WifiControlSection {
     let wifi_legacy = runtime
-        .last_wifi_status
+        .telemetry.last_wifi_status
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let net = runtime
-        .last_network_status
+        .telemetry.last_network_status
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let wifi_nets_raw = runtime
-        .last_wifi_networks
+        .telemetry.last_wifi_networks
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -204,7 +204,7 @@ fn build_wifi_section(runtime: &ShellRuntime, ethernet_connected: bool) -> WifiC
     let adapter_present = net.has_wifi_adapter || !wifi_nets_raw.is_empty();
     let connected = adapter_present && (net.wifi_connected || wifi_legacy.connected);
     let radio_on = adapter_present
-        && (runtime.last_wifi_radio_on.load(Ordering::Acquire) || net.wifi_radio_on || connected);
+        && (runtime.telemetry.last_wifi_radio_on.load(Ordering::Acquire) || net.wifi_radio_on || connected);
     let ssid = if connected {
         net.ssid
             .filter(|s| !s.is_empty())
@@ -213,14 +213,14 @@ fn build_wifi_section(runtime: &ShellRuntime, ethernet_connected: bool) -> WifiC
         None
     };
     let networks = wifi_nets_raw.into_iter().map(map_wifi_network_item).collect();
-    let scanning = runtime.cc_wifi_scanning.load(Ordering::Acquire);
+    let scanning = runtime.telemetry.cc_wifi_scanning.load(Ordering::Acquire);
     let connecting_ssid = runtime
-        .cc_wifi_connecting_ssid
+        .telemetry.cc_wifi_connecting_ssid
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let status_error = runtime
-        .cc_wifi_status_error
+        .telemetry.cc_wifi_status_error
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -300,22 +300,22 @@ struct BluetoothControlSection {
 
 fn build_bluetooth_section(runtime: &ShellRuntime) -> BluetoothControlSection {
     let bt = runtime
-        .last_bluetooth_status
+        .telemetry.last_bluetooth_status
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let bt_devices_snap = runtime
-        .last_bluetooth_devices
+        .telemetry.last_bluetooth_devices
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let bt_nearby_raw = runtime
-        .last_bluetooth_nearby
+        .telemetry.last_bluetooth_nearby
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let bt_connecting_ids = runtime
-        .cc_bt_connecting_ids
+        .telemetry.cc_bt_connecting_ids
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -332,9 +332,9 @@ fn build_bluetooth_section(runtime: &ShellRuntime) -> BluetoothControlSection {
         .into_iter()
         .map(|d| map_bt_device_item(d, false, false, &bt_connecting_ids))
         .collect();
-    let scanning_nearby = runtime.cc_bt_scanning_nearby.load(Ordering::Acquire);
+    let scanning_nearby = runtime.telemetry.cc_bt_scanning_nearby.load(Ordering::Acquire);
     let status_hint = runtime
-        .cc_bt_status_hint
+        .telemetry.cc_bt_status_hint
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -358,12 +358,12 @@ struct MediaPlaybackSection {
 
 fn build_media_playback_section(runtime: &ShellRuntime) -> MediaPlaybackSection {
     let media_legacy = runtime
-        .last_media_status
+        .telemetry.last_media_status
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let media_live = runtime
-        .last_media_playback
+        .telemetry.last_media_playback
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -399,7 +399,7 @@ pub fn build_control_center_state(runtime: &ShellRuntime) -> ControlCenterState 
     use shell_win32::dock_store::{ControlTile as Stored, GlassStyle};
     use shell_ui::popover::ControlTile;
     let (control_tiles, glass_tinted,item_styles) = {
-        let store = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
         let prefs = store.settings();
         let tiles = prefs.control_tiles.iter().map(|tile| match tile {
             Stored::Connectivity => ControlTile::Connectivity,
@@ -417,12 +417,12 @@ pub fn build_control_center_state(runtime: &ShellRuntime) -> ControlCenterState 
         (tiles, prefs.glass_style == GlassStyle::Tinted,customized.then_some(style))
     };
     let sys = runtime
-        .last_system_status
+        .telemetry.last_system_status
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let audio_output_devices: Vec<AudioOutputDeviceItem> = runtime
-        .last_audio_outputs
+        .telemetry.last_audio_outputs
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -432,16 +432,16 @@ pub fn build_control_center_state(runtime: &ShellRuntime) -> ControlCenterState 
             is_default: d.is_default,
         })
         .collect();
-    let sound_outputs_expanded = runtime.cc_sound_outputs_expanded.load(Ordering::Acquire);
+    let sound_outputs_expanded = runtime.telemetry.cc_sound_outputs_expanded.load(Ordering::Acquire);
     let night_light_enabled = *runtime
-        .last_night_light
+        .telemetry.last_night_light
         .read()
         .unwrap_or_else(|e| e.into_inner());
     let energy_saver_enabled = *runtime
-        .last_energy_saver
+        .telemetry.last_energy_saver
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    let brightness_raw = runtime.last_brightness.load(Ordering::Acquire);
+    let brightness_raw = runtime.telemetry.last_brightness.load(Ordering::Acquire);
 
     let ethernet = build_ethernet_section(runtime);
     let wifi = build_wifi_section(runtime, ethernet.connected);
@@ -562,11 +562,11 @@ pub(super) fn kickoff_control_center_async_probes(
                 return;
             }
             let encoded = snap.map(|s| s.percent.min(100)).unwrap_or(u8::MAX);
-            let prev = rt_br.last_brightness.swap(encoded, Ordering::AcqRel);
+            let prev = rt_br.telemetry.last_brightness.swap(encoded, Ordering::AcqRel);
             if prev != encoded && rt_br.is_control_center_open() {
                 let rt_ui = Arc::clone(&rt_br);
                 let pop_ui = Arc::clone(&pop_br);
-                rt_br.popover_handle.update(move |state, _| {
+                rt_br.windows.popover_handle.update(move |state, _| {
                     if let Ok(mut ctrl) = pop_ui.try_lock() {
                         ctrl.refresh_open_control_center_in_place_with_state(
                             Some(state),
@@ -596,18 +596,18 @@ pub(super) fn kickoff_network_menu_async_refresh(runtime: &Arc<ShellRuntime>) {
     hub.refresh_ethernet_async();
     let wifi_scan_ready = {
         let net = runtime
-            .last_network_status
+            .telemetry.last_network_status
             .read()
             .unwrap_or_else(|e| e.into_inner());
         net.has_wifi_adapter
             && (net.wifi_radio_on
                 || net.wifi_connected
-                || runtime.last_wifi_radio_on.load(Ordering::Acquire))
+                || runtime.telemetry.last_wifi_radio_on.load(Ordering::Acquire))
     };
     if wifi_scan_ready {
-        runtime.cc_wifi_scanning.store(true, Ordering::Release);
+        runtime.telemetry.cc_wifi_scanning.store(true, Ordering::Release);
         let next_cc = build_control_center_state(runtime);
-        runtime.popover_handle.update(move |state, _| {
+        runtime.windows.popover_handle.update(move |state, _| {
             state.update_network_menu(next_cc);
         });
         hub.open_wifi_sheet_scan_async();

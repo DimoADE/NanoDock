@@ -230,7 +230,7 @@ fn dispatch_apple_system_tool_action(action_id: &str, runtime: &Arc<ShellRuntime
         }
         "apple:taskmgr" | "ws:taskmgr" => {
             let use_monitor = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .settings()
@@ -562,7 +562,7 @@ pub(super) fn dispatch_menu_action(
     if action_id == "cc:monitor" {
         let use_monitor = {
             let store = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mon = &store.settings().preferences.nano_monitor;

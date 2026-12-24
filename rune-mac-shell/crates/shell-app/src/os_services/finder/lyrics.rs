@@ -14,7 +14,7 @@ pub(super) struct Lyrics {
 impl Lyrics {
     pub(super) fn current(&mut self, runtime: &ShellRuntime) -> Option<String> {
         let track = {
-            let media = runtime.last_media_playback.read().ok()?;
+            let media = runtime.telemetry.last_media_playback.read().ok()?;
             if !media.active || !media.is_playing || media.title.trim().is_empty() {
                 return None;
             }
@@ -22,7 +22,7 @@ impl Lyrics {
         };
         if self.track != track {
             let dir = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .ok()?
                 .path()

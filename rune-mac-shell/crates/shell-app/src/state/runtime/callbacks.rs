@@ -17,12 +17,12 @@ use crate::state::tray::{TrayClickNotifyFn, TrayLocalLayoutSyncFn};
 impl ShellRuntime {
     /// Registers the `NanoShotController` action trigger callback.
     pub fn set_shot_trigger_callback(&self, cb: Arc<dyn Fn(ShotTriggerAction) + Send + Sync>) {
-        let _ = self.shot_trigger_cb.set(cb);
+        let _ = self.hooks.shot_trigger_cb.set(cb);
     }
 
     /// Dispatches a NanoShot action to the mounted `NanoShotController`, if wired.
     pub fn trigger_shot_action(&self, action: ShotTriggerAction) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.shot_trigger_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shot_trigger_cb) {
             cb(action);
         }
     }
@@ -32,12 +32,12 @@ impl ShellRuntime {
         &self,
         cb: Arc<dyn Fn(shell_win32::NanoShotPreferences) + Send + Sync>,
     ) {
-        let _ = self.shot_prefs_changed_cb.set(cb);
+        let _ = self.hooks.shot_prefs_changed_cb.set(cb);
     }
 
     /// Notifies the mounted `NanoShotController` that `NanoShotPreferences` were updated.
     pub fn notify_shot_prefs_changed(&self, prefs: shell_win32::NanoShotPreferences) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.shot_prefs_changed_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shot_prefs_changed_cb) {
             cb(prefs);
         }
     }
@@ -45,36 +45,36 @@ impl ShellRuntime {
     /// Registers a callback notified whenever global surface material, theme, Reduce Transparency,
     /// or locale changes so open NanoShot surfaces (such as the History rail) stay in sync.
     pub fn set_shot_appearance_sync_callback(&self, cb: SurfaceWakeFn) {
-        let _ = self.shot_appearance_sync_cb.set(cb);
+        let _ = self.hooks.shot_appearance_sync_cb.set(cb);
     }
 
     /// Synchronizes global surface material, theme, Reduce Transparency, and locale into NanoShot.
     pub fn sync_shot_appearance(&self) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.shot_appearance_sync_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shot_appearance_sync_cb) {
             cb();
         }
     }
 
     /// Registers a click interceptor for NanoShot completion toast banners.
     pub fn set_shot_toast_click_callback(&self, cb: Arc<dyn Fn(u32) -> bool + Send + Sync>) {
-        let _ = self.shot_toast_click_cb.set(cb);
+        let _ = self.hooks.shot_toast_click_cb.set(cb);
     }
 
     /// Attempts to handle a toast banner click belonging to NanoShot.
     pub fn try_handle_shot_toast_click(&self, id: u32) -> bool {
-        std::sync::OnceLock::get(&self.shot_toast_click_cb).is_some_and(|cb| cb(id))
+        std::sync::OnceLock::get(&self.hooks.shot_toast_click_cb).is_some_and(|cb| cb(id))
     }
 
     /// Registers the live `ExplorerGuard` taskbar visibility synchronization callback.
     pub fn set_taskbar_visibility_sync(&self, cb: Arc<dyn Fn(bool) + Send + Sync>) {
-        let _ = self.taskbar_visibility_sync.set(cb);
+        let _ = self.hooks.taskbar_visibility_sync.set(cb);
     }
 
     /// Dynamically hides or restores native Windows taskbars at runtime via `ExplorerGuard`
     /// and updates the workarea taskbar-hiding flag.
     pub fn sync_taskbar_visibility(&self, hide: bool) {
         self.set_hide_native_taskbars(hide);
-        if let Some(cb) = std::sync::OnceLock::get(&self.taskbar_visibility_sync) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.taskbar_visibility_sync) {
             cb(hide);
         }
     }
@@ -221,7 +221,7 @@ impl ShellRuntime {
     pub fn apply_recycle_bin_status(&self, status: RecycleBinStatus) {
         let changed = {
             let mut guard = self
-                .last_recycle_status
+                .telemetry.last_recycle_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if *guard == status {
@@ -237,7 +237,7 @@ impl ShellRuntime {
         let view = self
             .icon_store
             .build_recycle_bin_view(status, self.locale());
-        self.dock_handle.update(move |state, _| {
+        self.windows.dock_handle.update(move |state, _| {
             state.set_recycle_bin(view);
         });
         self.wake_dock_surface();
@@ -269,7 +269,7 @@ impl ShellRuntime {
         if self.cli_hide_desktop_icons.load(Ordering::Acquire) {
             return true;
         }
-        self.settings_store
+        self.stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -359,7 +359,7 @@ impl ShellRuntime {
         ctrl: std::sync::Weak<dyn std::any::Any + Send + Sync>,
     ) {
         *self
-            .desktop_widgets_ctrl
+            .hooks.desktop_widgets_ctrl
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(ctrl);
     }
@@ -368,7 +368,7 @@ impl ShellRuntime {
     pub fn desktop_widgets_controller_any(
         &self,
     ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
-        self.desktop_widgets_ctrl
+        self.hooks.desktop_widgets_ctrl
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -380,14 +380,14 @@ impl ShellRuntime {
         &self,
         wake: shell_compositor::DesktopWidgetsSurfaceWakeHandle,
     ) {
-        let _ = self.desktop_widgets_surface_wake.set(wake);
+        let _ = self.windows.desktop_widgets_surface_wake.set(wake);
     }
 
     /// Returns the lock-free `DesktopWidgetsSurfaceWakeHandle` when mounted.
     pub fn desktop_widgets_surface_wake(
         &self,
     ) -> Option<&shell_compositor::DesktopWidgetsSurfaceWakeHandle> {
-        std::sync::OnceLock::get(&self.desktop_widgets_surface_wake)
+        std::sync::OnceLock::get(&self.windows.desktop_widgets_surface_wake)
     }
 
     /// Registers the desktop widgets Rune `AppHandle` for lock-free hover clearing.
@@ -395,14 +395,14 @@ impl ShellRuntime {
         &self,
         handle: rune::AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>,
     ) {
-        let _ = self.desktop_widgets_handle.set(handle);
+        let _ = self.windows.desktop_widgets_handle.set(handle);
     }
 
     /// Returns the desktop widgets Rune `AppHandle` when mounted.
     pub fn desktop_widgets_handle(
         &self,
     ) -> Option<&rune::AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>> {
-        std::sync::OnceLock::get(&self.desktop_widgets_handle)
+        std::sync::OnceLock::get(&self.windows.desktop_widgets_handle)
     }
 
     /// Registers a secondary display's `desktop_widgets` surface handle, wake handle, and `HWND`.
@@ -417,7 +417,7 @@ impl ShellRuntime {
             return;
         }
         self.register_own_hwnd(hwnd);
-        self.secondary_desktop_widgets_surfaces
+        self.windows.secondary_desktop_widgets_surfaces
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(monitor_id, (wake, handle, hwnd));
@@ -427,7 +427,7 @@ impl ShellRuntime {
     /// Unregisters a detached secondary display's `desktop_widgets` surface and `HWND`.
     pub fn unregister_secondary_desktop_widgets_surface(&self, monitor_id: isize) {
         let removed = self
-            .secondary_desktop_widgets_surfaces
+            .windows.secondary_desktop_widgets_surfaces
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&monitor_id);
@@ -451,7 +451,7 @@ impl ShellRuntime {
             out.push((0, wake.clone(), self.desktop_widgets_handle().cloned()));
         }
         let guard = self
-            .secondary_desktop_widgets_surfaces
+            .windows.secondary_desktop_widgets_surfaces
             .read()
             .unwrap_or_else(|e| e.into_inner());
         for (&hmon, (wake, handle, _)) in guard.iter() {
@@ -462,7 +462,7 @@ impl ShellRuntime {
 
     /// Returns a cloned snapshot of persisted `NanoSearchPreferences`.
     pub fn search_preferences(&self) -> shell_win32::NanoSearchPreferences {
-        self.settings_store
+        self.stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()

@@ -409,7 +409,7 @@ fn render_arc_fan_card(
         .absolute(left, top)
         .size(pose.width, pose.height)
         .origin(0.5, 1.0);
-    if let Some(live) = s.window_fan_live.get(idx) {
+    if let Some(live) = s.window_fan_runtime().and_then(|rt| rt.live.get(idx)) {
         live.rect.snap([left, top, pose.width, pose.height]);
         live.rotation.snap(pose.angle_deg.to_radians());
         live.scale.snap(pose.scale);
@@ -461,22 +461,25 @@ pub(super) fn window_fan_body(
 ) -> El {
     let visible = &windows[..windows.len().min(WINDOW_FAN_MAX_CARDS)];
     let layout = compute_window_fan_arc_layout(visible);
+    let empty_thumbs = HashMap::new();
+    let empty_icons = HashMap::new();
+    let (thumbs, icons, open_t, hovered_idx, top_idx) = match s.window_fan_runtime() {
+        Some(rt) => (&rt.thumbs, &rt.icons, rt.open.pos, rt.hovered, rt.top),
+        None => (&empty_thumbs, &empty_icons, 1.0, None, None),
+    };
+    let lifts = s.window_fan_lifts_pos();
     let ctx = WindowFanRenderCtx {
         app_id,
         app_name,
-        thumbs: &s.window_fan_thumbs,
-        icons: &s.window_fan_icons,
+        thumbs,
+        icons,
         locale,
         dark,
         reduce_transparency: s.reduce_transparency,
-        open_t: if matches!(s.content, super::model::PopoverContent::WindowFan { .. }) {
-            s.window_fan_open.pos
-        } else {
-            1.0
-        },
-        hovered_idx: s.window_fan_hovered,
-        top_idx: s.window_fan_top,
-        lifts: &s.window_fan_lifts_pos(),
+        open_t,
+        hovered_idx,
+        top_idx,
+        lifts: &lifts,
     };
 
     let mut stage = el()

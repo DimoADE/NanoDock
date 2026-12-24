@@ -319,6 +319,54 @@ pub type PopoverWidgetDragCallback = Arc<dyn Fn(PopoverWidgetDragEvent) + Send +
 pub type PopoverBtToggleDeviceCallback =
     Arc<dyn Fn(&str, Option<&str>, bool) + Send + Sync>;
 
+/// Strongly-typed unified action emitted by popover UI surfaces via
+/// [`PopoverCallbacks::on_action`].
+///
+/// Covers representative high-frequency popover interactions so callers can progressively route
+/// popover events into the host command bus while keeping all 66 legacy callback fields intact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PopoverAction {
+    /// Dismiss the active popover surface.
+    Dismiss,
+    /// Open NanoDock or system settings, optionally targeting a specific settings page ID.
+    OpenSettings { page: Option<String> },
+    /// Toggle global light/dark theme.
+    ToggleTheme,
+    /// Toggle Do Not Disturb / Focus mode.
+    ToggleDoNotDisturb,
+    /// Toggle Bluetooth radio state.
+    ToggleBluetooth,
+    /// Toggle Wi-Fi radio state.
+    ToggleWifi,
+    /// Set master output volume percentage (`0..=100`).
+    SetVolume(u8),
+    /// Toggle master audio mute.
+    ToggleMute,
+    /// Set primary display brightness percentage (`0..=100`).
+    SetBrightness(u8),
+    /// Execute a named dropdown menu action identifier.
+    MenuAction(String),
+    /// Media transport: skip to previous track.
+    MediaPrev,
+    /// Media transport: toggle play/pause.
+    MediaPlayPause,
+    /// Media transport: skip to next track.
+    MediaNext,
+    /// Select and focus a window card inside the Dock Window Fan flyout.
+    WindowFanSelect { hwnd: isize },
+    /// Close a window card inside the Dock Window Fan flyout.
+    WindowFanClose { hwnd: isize },
+    /// Open a file or subfolder row from the Downloads Stack popover.
+    DownloadsStackOpenItem { path: String },
+    /// Open the backing folder of the Downloads Stack popover.
+    DownloadsStackOpenFolder { path: String },
+    /// Switch the active display locale.
+    SetLocale(UiLocale),
+}
+
+/// Unified strongly-typed action callback emitted by [`super::super::render::popover_view`].
+pub type PopoverActionCallback = Arc<dyn Fn(PopoverAction) + Send + Sync>;
+
 /// Action callbacks emitted by [`super::super::render::popover_view`].
 #[derive(Clone, Default)]
 pub struct PopoverCallbacks {
@@ -394,4 +442,63 @@ pub struct PopoverCallbacks {
     pub on_widget_node_action: Option<PopoverWidgetNodeCallback>,
     pub on_widget_settings_action: Option<PopoverWidgetSettingsCallback>,
     pub on_widget_settings_focus_changed: Option<PopoverBoolCallback>,
+    /// Unified strongly-typed action dispatcher (coexists with all 66 legacy callback fields).
+    pub on_action: Option<PopoverActionCallback>,
+}
+
+impl PopoverCallbacks {
+    /// Emits a strongly-typed [`PopoverAction`] via [`Self::on_action`] when wired.
+    ///
+    /// Returns `true` if `on_action` was present and invoked, or `false` otherwise.
+    #[inline]
+    pub fn emit_action(&self, action: PopoverAction) -> bool {
+        if let Some(cb) = &self.on_action {
+            cb(action);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl fmt::Debug for PopoverCallbacks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PopoverCallbacks")
+            .field("has_on_action", &self.on_action.is_some())
+            .field("has_on_menu_action", &self.on_menu_action.is_some())
+            .field("has_on_dismiss", &self.on_dismiss.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{PopoverAction, PopoverCallbacks};
+
+    #[test]
+    fn popover_callbacks_emit_action_and_debug_format() {
+        let empty = PopoverCallbacks::default();
+        assert!(!empty.emit_action(PopoverAction::Dismiss));
+        assert!(format!("{empty:?}").contains("has_on_action: false"));
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let callbacks = PopoverCallbacks {
+            on_action: Some(Arc::new(move |action| {
+                sink.lock().unwrap().push(action);
+            })),
+            ..Default::default()
+        };
+
+        assert!(callbacks.emit_action(PopoverAction::SetVolume(65)));
+        assert!(callbacks.emit_action(PopoverAction::MenuAction("apple:about".to_string())));
+        assert!(callbacks.emit_action(PopoverAction::WindowFanSelect { hwnd: 42 }));
+        assert!(callbacks.emit_action(PopoverAction::DownloadsStackOpenFolder {
+            path: "C:\\Users\\demo\\Downloads".to_string(),
+        }));
+        assert!(format!("{callbacks:?}").contains("has_on_action: true"));
+        assert_eq!(captured.lock().unwrap().len(), 4);
+    }
 }

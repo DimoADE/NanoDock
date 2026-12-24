@@ -38,7 +38,7 @@ pub fn window_spec(
     let reduce_tp = runtime.effective_reduce_transparency();
     let reduce_motion = runtime.effective_reduce_motion();
     let tiled = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -208,7 +208,7 @@ fn wire_runtime_callbacks(
     controller: &Arc<Mutex<AppMgrWindowController>>,
 ) {
     let weak_open = Arc::downgrade(controller);
-    let _ = runtime.appmgr_open_cb.set(Arc::new(move |focus_app, start_uninstall| {
+    let _ = runtime.hooks.appmgr_open_cb.set(Arc::new(move |focus_app, start_uninstall| {
         if let Some(arc) = weak_open.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -217,7 +217,7 @@ fn wire_runtime_callbacks(
     }));
 
     let weak_prefs = Arc::downgrade(controller);
-    let _ = runtime.appmgr_prefs_sync_cb.set(Arc::new(move |prefs| {
+    let _ = runtime.hooks.appmgr_prefs_sync_cb.set(Arc::new(move |prefs| {
         if let Some(arc) = weak_prefs.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {
@@ -227,7 +227,7 @@ fn wire_runtime_callbacks(
 
     let weak_app = Arc::downgrade(controller);
     let _ = runtime
-        .appmgr_appearance_sync_cb
+        .hooks.appmgr_appearance_sync_cb
         .set(Arc::new(move |dark, reduce_tp, reduce_motion, locale, tiled| {
             if let Some(arc) = weak_app.upgrade()
                 && let Ok(mut ctrl) = arc.lock()
@@ -237,7 +237,7 @@ fn wire_runtime_callbacks(
         }));
 
     let weak_shut = Arc::downgrade(controller);
-    let _ = runtime.appmgr_shutdown_cb.set(Arc::new(move || {
+    let _ = runtime.hooks.appmgr_shutdown_cb.set(Arc::new(move || {
         if let Some(arc) = weak_shut.upgrade()
             && let Ok(mut ctrl) = arc.lock()
         {

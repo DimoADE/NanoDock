@@ -22,6 +22,8 @@ macos-optical = { workspace = true }
 mimalloc = { workspace = true }
 nano-config = { workspace = true }
 nano-core = { workspace = true }
+nano-i18n = { workspace = true }
+nano-shell-api = { workspace = true }
 notify = { workspace = true }
 rune = { workspace = true }
 serde = { workspace = true }

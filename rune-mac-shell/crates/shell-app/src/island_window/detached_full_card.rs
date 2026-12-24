@@ -301,7 +301,7 @@ fn handle_detached_hub_action(
                 hub.push_snapshot_to_ui();
                 let snap = hub.snapshot_cached();
                 if let Some(rt) = rt_after.upgrade() {
-                    rt.menubar_handle.update_if(move |_, _| {
+                    rt.windows.menubar_handle.update_if(move |_, _| {
                         if let Some(c_arc) = ctrl_after.upgrade()
                             && let Ok(c) = c_arc.lock()
                         {

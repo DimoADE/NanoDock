@@ -64,7 +64,7 @@ fn handle_slider_mouse_down(
         {
             eprintln!("[shell-app] Popover begin_drag_capture failed: {err}");
         }
-        rt_ev.popover_handle.update(move |st, _| {
+        rt_ev.windows.popover_handle.update(move |st, _| {
             st.set_active_slider_drag(true);
         });
         rt_ev.apply_user_volume_input(scalar, true);
@@ -88,7 +88,7 @@ fn handle_slider_mouse_move(
             if let Some(rect) = rect_opt {
                 // Map X ONLY during active volume slider drag (ignore Y completely).
                 let scalar = volume_scalar_from_slider_rect_x_dip(rect, win_x_dip);
-                rt_ev.popover_handle.update_if(|st, _| {
+                rt_ev.windows.popover_handle.update_if(|st, _| {
                     if st.active_slider_drag {
                         false
                     } else {
@@ -110,7 +110,7 @@ fn handle_slider_mouse_move(
             .is_none()
     {
         let cache_fill = Arc::clone(slider_cache);
-        rt_ev.popover_handle.update(move |st, _| {
+        rt_ev.windows.popover_handle.update(move |st, _| {
             if let Some(r) = st.volume_slider_rect_in_window_dip() {
                 *cache_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             }
@@ -135,7 +135,7 @@ fn handle_slider_mouse_up_or_capture_changed(
             {
                 sub_locked.end_drag_capture();
             }
-            rt_ev.popover_handle.update_if(|st, _| {
+            rt_ev.windows.popover_handle.update_if(|st, _| {
                 if st.active_slider_drag {
                     st.set_active_slider_drag(false);
                     true
@@ -196,7 +196,7 @@ fn handle_popover_surface_event(
                 let eff_scale = get_hwnd_dpi_scale(hwnd).max(0.5);
                 let win_x_dip = client_x as f32 / eff_scale;
                 let win_y_dip = client_y as f32 / eff_scale;
-                rt_ev.popover_handle.update_if(move |st, tx| {
+                rt_ev.windows.popover_handle.update_if(move |st, tx| {
                     let m = st.shadow_margin_dip.max(0.0);
                     st.update_window_fan_pointer(win_x_dip - m, win_y_dip - m, Some(tx))
                 });
@@ -216,7 +216,7 @@ fn handle_popover_surface_event(
             handle_slider_mouse_up_or_capture_changed(rt_ev, pop_weak, sub_for_hook);
         }
         MenuSurfaceEvent::MouseLeave => {
-            rt_ev.popover_handle.update_if(|st, tx| {
+            rt_ev.windows.popover_handle.update_if(|st, tx| {
                 let mut changed = false;
                 if (st.hovered_menu_index.is_some() || st.hovered_submenu_item_index.is_some())
                     && !st.active_slider_drag
@@ -233,13 +233,13 @@ fn handle_popover_surface_event(
         MenuSurfaceEvent::StateUpdated => {
             if rt_ev.is_control_center_open() {
                 let cache_fill = Arc::clone(slider_cache);
-                rt_ev.popover_handle.update(move |st, _| {
+                rt_ev.windows.popover_handle.update(move |st, _| {
                     if let Some(r) = st.volume_slider_rect_in_window_dip() {
                         *cache_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                     }
                 });
             } else {
-                rt_ev.popover_handle.wake();
+                rt_ev.windows.popover_handle.wake();
             }
         }
         _ => {}
@@ -344,7 +344,7 @@ impl PopoverController {
         let backdrop_unavailable =
             !runtime.is_headless && (self.backdrop_attach_failed || self.backdrop.is_none());
         let low_cost_igpu = runtime.is_low_cost_igpu();
-        runtime.popover_handle.update(move |st, _| {
+        runtime.windows.popover_handle.update(move |st, _| {
             st.set_low_cost_igpu(low_cost_igpu);
             st.set_host_backdrop_unavailable(backdrop_unavailable);
         });
@@ -359,7 +359,7 @@ impl PopoverController {
             // Stale creation: popover was already closed before `Host::create` ran.
             let _ = hide_overlay_window(hwnd, self.backdrop.as_mut());
             if self.release_on_close {
-                runtime.popover_handle.hide();
+                runtime.windows.popover_handle.hide();
             }
         }
     }
@@ -398,7 +398,7 @@ impl PopoverController {
         {
             self.deferred_release_at = None;
             runtime.set_tooltip_release_delay(None);
-            runtime.popover_handle.hide();
+            runtime.windows.popover_handle.hide();
         }
     }
 
@@ -416,7 +416,7 @@ impl PopoverController {
         }
         if !self.release_on_close {
             runtime.set_tooltip_release_delay(None);
-            runtime.popover_handle.hide();
+            runtime.windows.popover_handle.hide();
         } else if defer_gpu_release && self.hwnd != 0 {
             // Visually hidden immediately; defer DX12 SwapChain teardown briefly so sliding
             // horizontally across adjacent tray icons reuses the live surface without GPU thrash.
@@ -428,7 +428,7 @@ impl PopoverController {
             runtime.set_tooltip_release_delay(None);
             // Always route hide/release strictly through `AppHandle` (`on_window_released`
             // detaches `backdrop` / `surface_subclass` / `hwnd` when `Host::release()` runs).
-            runtime.popover_handle.hide();
+            runtime.windows.popover_handle.hide();
         }
     }
 
@@ -506,12 +506,12 @@ impl PopoverController {
         if was_open {
             self.hide_and_release_native(runtime, defer_gpu_release);
             if hard_hide {
-                runtime.popover_handle.update(|state, tx| {
+                runtime.windows.popover_handle.update(|state, tx| {
                     state.hard_hide();
                     tx.instant();
                 });
             } else {
-                runtime.popover_handle.update(|state, _| {
+                runtime.windows.popover_handle.update(|state, _| {
                     state.close();
                 });
             }

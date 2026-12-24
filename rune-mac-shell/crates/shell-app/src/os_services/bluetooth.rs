@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nano_i18n::{AppUserError, UiLocale};
 use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
 use windows::Devices::Enumeration::{
     DeviceInformation, DeviceInformationUpdate, DevicePairingKinds,
@@ -95,6 +96,14 @@ pub struct BluetoothPairOutcome {
     pub paired: bool,
     pub needs_settings_pin: bool,
     pub message: String,
+    pub user_error: AppUserError,
+}
+
+impl BluetoothPairOutcome {
+    /// Renders this pairing outcome's message in the requested [`UiLocale`].
+    pub fn localized_message(&self, locale: UiLocale) -> String {
+        self.user_error.localize(locale)
+    }
 }
 
 /// Pure-Rust radio kind classification for unit-testable Airplane Mode boundary logic.
@@ -403,12 +412,21 @@ pub fn set_bluetooth_enabled_async(
     on: bool,
     on_done: impl FnOnce(Result<(), String>, BluetoothDevicesSnapshot) + Send + 'static,
 ) {
+    set_bluetooth_enabled_localized_async(on, UiLocale::default(), on_done);
+}
+
+/// Locale-aware variant of [`set_bluetooth_enabled_async`] rendering user errors in `locale`.
+pub fn set_bluetooth_enabled_localized_async(
+    on: bool,
+    locale: UiLocale,
+    on_done: impl FnOnce(Result<(), String>, BluetoothDevicesSnapshot) + Send + 'static,
+) {
     submit_mta(move || {
         let _com = MtaComGuard::enter();
         let target = if on { RadioState::On } else { RadioState::Off };
         let radios = fetch_all_radios_on_mta();
         let mut matched = false;
-        let mut last_err: Option<String> = None;
+        let mut last_err: Option<AppUserError> = None;
 
         for radio in radios {
             if radio.Kind().ok() != Some(RadioKind::Bluetooth) {
@@ -417,15 +435,21 @@ pub fn set_bluetooth_enabled_async(
             matched = true;
             match radio.SetStateAsync(target).and_then(|op| op.join()) {
                 Ok(RadioAccessStatus::Allowed) => {}
-                Ok(other) => last_err = Some(format!("Bluetooth radio returned {other:?}")),
-                Err(e) => last_err = Some(format!("Bluetooth SetStateAsync failed: {e}")),
+                Ok(other) => {
+                    last_err = Some(AppUserError::BluetoothRadioAccessDenied(format!(
+                        "{other:?}"
+                    )));
+                }
+                Err(e) => {
+                    last_err = Some(AppUserError::BluetoothToggleFailed(e.to_string()));
+                }
             }
         }
 
         let res = if !matched {
-            Err("未找到蓝牙硬件适配器".to_string())
+            Err(AppUserError::BluetoothNoAdapter.localize(locale))
         } else if let Some(err) = last_err {
-            Err(err)
+            Err(err.localize(locale))
         } else {
             Ok(())
         };
@@ -434,49 +458,60 @@ pub fn set_bluetooth_enabled_async(
     });
 }
 
-/// Maps `DevicePairingResultStatus` into a user-friendly Chinese outcome, signaling
+/// Maps `DevicePairingResultStatus` into a localized outcome using the default locale, signaling
 /// `needs_settings_pin = true` when the device requires keyboard PIN entry.
 pub fn classify_pairing_result_status(status: DevicePairingResultStatus) -> BluetoothPairOutcome {
-    match status {
-        DevicePairingResultStatus::Paired => BluetoothPairOutcome {
-            paired: true,
-            needs_settings_pin: false,
-            message: "蓝牙设备已配对".to_string(),
-        },
-        DevicePairingResultStatus::AlreadyPaired => BluetoothPairOutcome {
-            paired: true,
-            needs_settings_pin: false,
-            message: "该设备已完成配对".to_string(),
-        },
+    classify_pairing_result_status_localized(status, UiLocale::default())
+}
+
+/// Maps `DevicePairingResultStatus` into a four-locale outcome for `locale`, signaling
+/// `needs_settings_pin = true` when the device requires keyboard PIN entry.
+pub fn classify_pairing_result_status_localized(
+    status: DevicePairingResultStatus,
+    locale: UiLocale,
+) -> BluetoothPairOutcome {
+    let (paired, needs_settings_pin, user_error) = match status {
+        DevicePairingResultStatus::Paired => (true, false, AppUserError::BluetoothPaired),
+        DevicePairingResultStatus::AlreadyPaired => {
+            (true, false, AppUserError::BluetoothAlreadyPaired)
+        }
         DevicePairingResultStatus::AuthenticationFailure
-        | DevicePairingResultStatus::AuthenticationNotAllowed => BluetoothPairOutcome {
-            paired: false,
-            needs_settings_pin: false,
-            message: "设备拒绝了配对请求".to_string(),
-        },
+        | DevicePairingResultStatus::AuthenticationNotAllowed => {
+            (false, false, AppUserError::BluetoothPairingRejected)
+        }
         DevicePairingResultStatus::RequiredHandlerNotRegistered
-        | DevicePairingResultStatus::RejectedByHandler => BluetoothPairOutcome {
-            paired: false,
-            needs_settings_pin: true,
-            message: "此设备需要输入 PIN 码，正在打开系统蓝牙设置…".to_string(),
-        },
-        other => BluetoothPairOutcome {
-            paired: false,
-            needs_settings_pin: false,
-            message: format!("配对未成功（状态码 {}）", other.0),
-        },
+        | DevicePairingResultStatus::RejectedByHandler => {
+            (false, true, AppUserError::BluetoothPinRequiredOpenSettings)
+        }
+        other => (
+            false,
+            false,
+            AppUserError::BluetoothPairingFailedCode(other.0),
+        ),
+    };
+    BluetoothPairOutcome {
+        paired,
+        needs_settings_pin,
+        message: user_error.localize(locale),
+        user_error,
     }
 }
 
 /// Pairs a discovered Bluetooth device asynchronously on MTA supporting
 /// `ConfirmOnly | DisplayPin | ConfirmPinMatch`.
-///
-/// - When the device displays or requests PIN confirmation, `on_pin_prompt` is invoked with the
-///   PIN string so the UI displays it for comparison before accepting.
-/// - When `RequiredHandlerNotRegistered` or `RejectedByHandler` occurs, returns
-///   `"此设备需要输入 PIN 码，正在打开系统蓝牙设置…"` AND opens `ms-settings:bluetooth`.
 pub fn pair_bluetooth_device_async(
     device_id: String,
+    on_pin_prompt: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_done: impl FnOnce(BluetoothPairOutcome, BluetoothDevicesSnapshot) + Send + 'static,
+) {
+    pair_bluetooth_device_localized_async(device_id, UiLocale::default(), on_pin_prompt, on_done);
+}
+
+/// Locale-aware variant of [`pair_bluetooth_device_async`] rendering PIN prompts and pairing
+/// outcomes in `locale`.
+pub fn pair_bluetooth_device_localized_async(
+    device_id: String,
+    locale: UiLocale,
     on_pin_prompt: Option<Arc<dyn Fn(String) + Send + Sync>>,
     on_done: impl FnOnce(BluetoothPairOutcome, BluetoothDevicesSnapshot) + Send + 'static,
 ) {
@@ -495,7 +530,8 @@ pub fn pair_bluetooth_device_async(
                             && let Ok(pin) = req.Pin()
                             && let Some(ref cb) = pin_cb
                         {
-                            cb(format!("配对 PIN 码：{}（请与设备核对）", pin));
+                            cb(AppUserError::BluetoothPinCodeCheck(pin.to_string())
+                                .localize(locale));
                         }
                         req.Accept()?;
                     }
@@ -509,12 +545,16 @@ pub fn pair_bluetooth_device_async(
             let result = custom.PairAsync(kinds)?.join();
             let _ = custom.RemovePairingRequested(token);
             let status = result?.Status()?;
-            Ok(classify_pairing_result_status(status))
+            Ok(classify_pairing_result_status_localized(status, locale))
         })()
-        .unwrap_or_else(|e| BluetoothPairOutcome {
-            paired: false,
-            needs_settings_pin: false,
-            message: format!("无法发起配对：{}", e.message()),
+        .unwrap_or_else(|e| {
+            let user_error = AppUserError::BluetoothPairingStartFailed(e.message().to_string());
+            BluetoothPairOutcome {
+                paired: false,
+                needs_settings_pin: false,
+                message: user_error.localize(locale),
+                user_error,
+            }
         });
 
         if outcome.needs_settings_pin {
@@ -534,22 +574,36 @@ pub fn unpair_bluetooth_device_async(
     device_id: String,
     on_done: impl FnOnce(Result<(), String>, BluetoothDevicesSnapshot) + Send + 'static,
 ) {
+    unpair_bluetooth_device_localized_async(device_id, UiLocale::default(), on_done);
+}
+
+/// Locale-aware variant of [`unpair_bluetooth_device_async`] rendering errors in `locale`.
+pub fn unpair_bluetooth_device_localized_async(
+    device_id: String,
+    locale: UiLocale,
+    on_done: impl FnOnce(Result<(), String>, BluetoothDevicesSnapshot) + Send + 'static,
+) {
     submit_mta(move || {
         let _com = MtaComGuard::enter();
         let res = (|| -> Result<(), String> {
             let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(&device_id))
                 .and_then(|op| op.join())
-                .map_err(|e| format!("查找设备失败：{}", e.message()))?;
+                .map_err(|e| {
+                    AppUserError::BluetoothDeviceFindFailed(e.message().to_string())
+                        .localize(locale)
+                })?;
             let status = info
                 .Pairing()
                 .and_then(|p| p.UnpairAsync())
                 .and_then(|op| op.join())
                 .and_then(|r| r.Status())
-                .map_err(|e| format!("移除配对失败：{}", e.message()))?;
+                .map_err(|e| {
+                    AppUserError::BluetoothUnpairFailed(e.message().to_string()).localize(locale)
+                })?;
             if status == DeviceUnpairingResultStatus::Unpaired {
                 Ok(())
             } else {
-                Err(format!("未能移除设备（状态码 {}）", status.0))
+                Err(AppUserError::BluetoothUnpairStatusFailed(status.0).localize(locale))
             }
         })();
         let snap = read_bluetooth_snapshot_on_mta();
@@ -618,6 +672,24 @@ pub fn toggle_bluetooth_audio_connection_async(
     connect: bool,
     on_done: impl FnOnce(Result<(), String>, BluetoothDevicesSnapshot) + Send + 'static,
 ) {
+    toggle_bluetooth_audio_connection_localized_async(
+        device_id,
+        container_id,
+        connect,
+        UiLocale::default(),
+        on_done,
+    );
+}
+
+/// Locale-aware variant of [`toggle_bluetooth_audio_connection_async`] rendering fallback errors
+/// in `locale`.
+pub fn toggle_bluetooth_audio_connection_localized_async(
+    device_id: String,
+    container_id: Option<String>,
+    connect: bool,
+    locale: UiLocale,
+    on_done: impl FnOnce(Result<(), String>, BluetoothDevicesSnapshot) + Send + 'static,
+) {
     submit_mta(move || {
         let _com = MtaComGuard::enter();
 
@@ -658,9 +730,9 @@ pub fn toggle_bluetooth_audio_connection_async(
             std::thread::sleep(Duration::from_millis(450));
             Ok(())
         } else if connect {
-            Err("该设备未暴露蓝牙音频连接接口，请直接在设备上发起连接或前往蓝牙设置".to_string())
+            Err(AppUserError::BluetoothAudioConnectUnsupported.localize(locale))
         } else {
-            Err("该设备不支持快速断开音频接口，请在系统蓝牙设置中断开".to_string())
+            Err(AppUserError::BluetoothAudioDisconnectUnsupported.localize(locale))
         };
 
         let snap = read_bluetooth_snapshot_on_mta();
@@ -983,5 +1055,21 @@ mod tests {
         let ok = classify_pairing_result_status(DevicePairingResultStatus::Paired);
         assert!(ok.paired);
         assert!(!ok.needs_settings_pin);
+
+        let en = classify_pairing_result_status_localized(
+            DevicePairingResultStatus::RequiredHandlerNotRegistered,
+            UiLocale::EnUs,
+        );
+        assert!(en.needs_settings_pin);
+        assert!(en.message.contains("PIN"));
+        assert!(en.message.is_ascii() || en.message.contains('…'));
+        assert_eq!(
+            en.localized_message(UiLocale::ZhTw),
+            "此裝置需要輸入 PIN 碼，正在開啟系統藍牙設定…"
+        );
+        assert_eq!(
+            en.localized_message(UiLocale::ZhHk),
+            "此裝置需要輸入 PIN 碼，正在開啟系統藍牙設定…"
+        );
     }
 }

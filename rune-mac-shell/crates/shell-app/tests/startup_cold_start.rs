@@ -208,7 +208,7 @@ fn req4_shell_runtime_new_is_non_blocking_and_well_within_cold_start_budget() {
         elapsed < Duration::from_millis(250),
         "ShellRuntime::new took {elapsed:?}, exceeding non-blocking startup budget"
     );
-    assert!(rt.last_recycle_status.read().unwrap().is_empty);
+    assert!(rt.telemetry.last_recycle_status.read().unwrap().is_empty);
     assert_eq!(rt.active_foreground_hwnd.load(Ordering::Acquire), 0);
 }
 

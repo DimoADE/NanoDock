@@ -18,7 +18,7 @@ impl ShellRuntime {
         if !self.is_headless {
             DOCK_POPOVER_OPEN_GLOBAL.store(dock_open, Ordering::Release);
             if prev_dock_open != dock_open {
-                self.dock_handle.wake();
+                self.windows.dock_handle.wake();
                 self.wake_dock_surface();
             }
         }
@@ -96,7 +96,7 @@ impl ShellRuntime {
     #[inline]
     pub fn set_last_battery_sample(&self, sample: crate::os_services::PowerMeterSample) {
         *self
-            .last_battery_sample
+            .telemetry.last_battery_sample
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(sample);
     }
@@ -105,7 +105,7 @@ impl ShellRuntime {
     #[inline]
     pub fn last_battery_sample(&self) -> Option<crate::os_services::PowerMeterSample> {
         *self
-            .last_battery_sample
+            .telemetry.last_battery_sample
             .read()
             .unwrap_or_else(|e| e.into_inner())
     }

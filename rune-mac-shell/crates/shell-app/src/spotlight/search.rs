@@ -84,7 +84,7 @@ fn schedule_spotlight_close_on_ui(
     runtime: Arc<ShellRuntime>,
 ) {
     let rt_ui = Arc::clone(&runtime);
-    runtime.spotlight_handle.update(move |state, _| {
+    runtime.windows.spotlight_handle.update(move |state, _| {
         SpotlightController::close_if_open_with_state(&spotlight, state, &rt_ui);
     });
 }
@@ -184,7 +184,7 @@ fn dispatch_activated_spotlight_entry(
             SpotlightController::close_arc(spotlight, runtime);
             let path = entry.launch_path;
             if runtime.files_preferences().enabled
-                && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
+                && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
             {
                 cb(path);
             } else if let Some(dir) = path {
@@ -202,7 +202,7 @@ fn dispatch_activated_spotlight_entry(
             if let Some(file_path) = entry.launch_path {
                 if shift_held {
                     if runtime.files_preferences().enabled
-                        && let Some(cb) = std::sync::OnceLock::get(&runtime.open_files_cb)
+                        && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
                     {
                         cb(Some(file_path));
                     } else {
@@ -386,7 +386,7 @@ fn execute_spotlight_command(
         }
         CMD_TASK_MANAGER => {
             let use_monitor = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .settings()
@@ -720,7 +720,7 @@ pub(super) fn spawn_spotlight_file_search_async(
             }
             ctrl.current_entries = merged;
         }
-        rt.spotlight_handle.update(move |state, _| {
+        rt.windows.spotlight_handle.update(move |state, _| {
             if gen_ref.load(Ordering::Acquire) == expected_gen && open_ref.load(Ordering::Acquire) {
                 state.set_results(ui_items, calc);
             }

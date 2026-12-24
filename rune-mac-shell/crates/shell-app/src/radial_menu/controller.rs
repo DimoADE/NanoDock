@@ -133,7 +133,7 @@ impl RadialMenuController {
             compute_radial_disk_rect_px(cursor_px, monitor.monitor_bounds_px, scale);
 
         let radial_cfg = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -218,7 +218,7 @@ impl RadialMenuController {
             }
             let (radial_cfg, intercept_taskmgr) = {
                 let store = runtime
-                    .settings_store
+                    .stores.settings_store
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let prefs = &store.settings().preferences;

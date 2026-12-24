@@ -121,7 +121,7 @@ pub(crate) fn handle_tray_hover_winevent_signal(
 
     let rt_ui = Arc::clone(runtime);
     let pop_ui = Arc::clone(popovers);
-    runtime.menubar_handle.update(move |_, _| {
+    runtime.windows.menubar_handle.update(move |_, _| {
         hard_hide_tray_tooltip_bubble(&rt_ui, &pop_ui);
     });
     let known_id = is_known_flyout.then(|| active_ctx.entry.id.clone());

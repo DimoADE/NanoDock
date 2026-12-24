@@ -3,25 +3,21 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, AtomicU64};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::SystemTime;
 
 use rune::AppHandle;
 use shell_compositor::{DockDragCaptureHandle, InteractiveHitRegions};
 use shell_ui::widget_renderer::DesktopWidgetItemView;
-use shell_ui::{
-    AppsLauncherState, DockItemState, DockState, MenuBarState, MotionConfig, PopoverState,
-    SpotlightState, ToastBannerState, UiLocale,
-};
+use shell_ui::{DockItemState, MenuBarState, MotionConfig, PopoverState, ToastBannerState, UiLocale};
 use shell_widget_ir::{WidgetAppearancePolicy, WidgetCardStyle};
 use shell_win32::dock_store::HotCornerAction;
-use shell_win32::tray::TrayLayoutStore;
 use shell_win32::{
-    AboutPcInfo, ActionCenterToast, AppsRecentStore, BadgeSeenStore, DirChangeWatcher, DockAppEntry,
-    DockEdge, IconOverrideStore, MediaStatus, MenuSessionFsm, MonitorMetrics, MonitorTopology,
-    MonitorWindowMode, PinStore, RecentAppStore, RecycleBinStatus, ShellSettingsStore,
-    SpotlightIndexer, SystemStatus, TrayIconEntry, TrayScreenRectMap, WifiStatus,
+    AboutPcInfo, DirChangeWatcher, DockAppEntry, DockEdge, MenuSessionFsm, MonitorMetrics,
+    MonitorTopology, MonitorWindowMode, SpotlightIndexer, TrayIconEntry, TrayScreenRectMap,
 };
+
+use super::compartments::{LegacyLateHooks, OsTelemetryStore, PersistenceStores, WindowRegistry};
 
 use crate::layout::ShellWindowLayout;
 use crate::state::dock::{DockLiveHitSnapshot, DockPressSnapshot, DockWindowSeqTracker};
@@ -448,6 +444,11 @@ impl SearchSessionState {
 /// MenuBars, singleton migrating `dock`, `popover`, `spotlight`, `apps_launcher`, `volume_hud`)
 /// and Win32 backend services.
 pub struct ShellRuntime {
+    pub stores: PersistenceStores,
+    pub telemetry: OsTelemetryStore,
+    pub windows: WindowRegistry,
+    pub hooks: LegacyLateHooks,
+
     pub(in crate::state) layout: RwLock<ShellWindowLayout>,
     pub(in crate::state) primary_monitor_id: AtomicIsize,
     pub(in crate::state) active_dock_monitor: AtomicIsize,
@@ -461,145 +462,27 @@ pub struct ShellRuntime {
     pub is_headless: bool,
     pub icon_store: Arc<UiIconStore>,
 
-    pub menubar_handle: AppHandle<MenuBarState>,
     pub(crate) finder: crate::os_services::finder::FinderServices,
-    pub dock_handle: AppHandle<DockState>,
-    pub popover_handle: AppHandle<PopoverState>,
-    pub spotlight_handle: AppHandle<SpotlightState>,
 
     pub dock_entries: RwLock<Vec<DockAppEntry>>,
     pub tray_entries: RwLock<Vec<TrayIconEntry>>,
     pub tray_screen_rects: RwLock<TrayScreenRectMap>,
     pub(in crate::state) tray_tracker_rects: Mutex<Option<Arc<RwLock<TrayScreenRectMap>>>>,
-    pub tray_layout_store: Mutex<TrayLayoutStore>,
-    pub pin_store: Mutex<PinStore>,
-    pub recent_store: Mutex<RecentAppStore>,
-    pub icon_override_store: Mutex<IconOverrideStore>,
-    pub apps_recent_store: Mutex<AppsRecentStore>,
-    pub settings_store: Mutex<ShellSettingsStore>,
-    /// Lock-free read-optimized snapshot of persisted [`shell_win32::ShellSettings`], updated
-    /// atomically on every [`ShellRuntime::commit_settings`] transaction.
-    pub(crate) settings_snapshot_cache: arc_swap::ArcSwap<shell_win32::ShellSettings>,
-    pub widget_gallery:OnceLock<AppHandle<shell_ui::popover::gallery_window::Gallery>>,
-    pub add_apps_dialog: OnceLock<AppHandle<shell_ui::add_apps_dialog::AddAppsDialogState>>,
-    pub onboarding_window: OnceLock<AppHandle<shell_ui::onboarding::OnboardingState>>,
-    pub update_prompt_window: OnceLock<AppHandle<shell_ui::update_prompt::UpdatePromptState>>,
-    pub settings_window: OnceLock<AppHandle<shell_ui::settings_window::SettingsState>>,
-    pub monitor_window: OnceLock<AppHandle<shell_ui::monitor::NanoMonitorState>>,
-    pub monitor_service_ctrl: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     pub monitor_authorization: Mutex<shell_ui::monitor::AdminAuthorization>,
-    pub monitor_prefs_sync_cb: OnceLock<MonitorPrefsSyncFn>,
-    pub monitor_open_sync_cb: OnceLock<MonitorOpenSyncFn>,
-    pub monitor_shutdown_cb: OnceLock<SurfaceWakeFn>,
     pub(in crate::state) search_session: SearchSessionState,
-    pub shortcut_reload_cb: OnceLock<SurfaceWakeFn>,
-    pub shortcut_statuses_cb: OnceLock<
-        Arc<
-            dyn Fn() -> [shell_ui::settings_window::ShortcutStatus;
-                    shell_win32::SHORTCUT_ACTION_COUNT]
-                + Send
-                + Sync,
-        >,
-    >,
-    pub shortcut_recording_cb: OnceLock<Arc<dyn Fn(Option<usize>) + Send + Sync>>,
-    pub files_visits: Mutex<Option<Vec<String>>>,
-    pub monitor_windows: Arc<Mutex<HashMap<isize, AppHandle<shell_ui::monitor::NanoMonitorState>>>>,
-    pub settings_windows: Mutex<HashMap<isize, AppHandle<shell_ui::settings_window::SettingsState>>>,
-    pub new_settings_cb: OnceLock<Arc<dyn Fn(Option<usize>) + Send + Sync>>,
-    pub new_monitor_cb: OnceLock<Arc<dyn Fn(Option<shell_ui::monitor::MonitorTab>) + Send + Sync>>,
-    pub files_prefs_sync_cb: OnceLock<FilesPrefsSyncFn>,
-    pub files_archive_enabled_sync_cb: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub files_appearance_sync_cb: OnceLock<FilesAppearanceSyncFn>,
-    pub open_files_cb: OnceLock<OpenFilesFn>,
-    pub open_new_files_cb: OnceLock<OpenFilesFn>,
-    pub reveal_files_cb: OnceLock<RevealFilesFn>,
-    pub open_shell_folder_cb: OnceLock<OpenShellFolderFn>,
-    pub archive_prefs_sync_cb: OnceLock<ArchivePrefsSyncFn>,
-    pub archive_appearance_sync_cb: OnceLock<ArchiveAppearanceSyncFn>,
-    pub archive_open_cb: OnceLock<ArchiveOpenFn>,
-    pub archive_smart_extract_cb: OnceLock<Arc<dyn Fn(PathBuf) + Send + Sync>>,
-    pub archive_compress_wizard_cb: OnceLock<ArchiveCompressWizardFn>,
-    pub archive_extract_cb: OnceLock<ArchiveExtractFn>,
-    pub archive_quick_compress_cb: OnceLock<ArchiveQuickCompressFn>,
-    pub archive_test_cb: OnceLock<ArchiveTestFn>,
-    pub archive_shutdown_cb: OnceLock<SurfaceWakeFn>,
-    pub archive_ipc_server: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
-    pub appmgr_open_cb: OnceLock<AppMgrOpenFn>,
-    pub appmgr_prefs_sync_cb: OnceLock<AppMgrPrefsSyncFn>,
-    pub appmgr_appearance_sync_cb: OnceLock<AppMgrAppearanceSyncFn>,
-    pub appmgr_shutdown_cb: OnceLock<SurfaceWakeFn>,
-    pub shot_trigger_cb: OnceLock<Arc<dyn Fn(ShotTriggerAction) + Send + Sync>>,
-    pub shot_prefs_changed_cb:
-        OnceLock<Arc<dyn Fn(shell_win32::NanoShotPreferences) + Send + Sync>>,
-    pub shot_appearance_sync_cb: OnceLock<SurfaceWakeFn>,
-    pub shot_toast_click_cb: OnceLock<Arc<dyn Fn(u32) -> bool + Send + Sync>>,
-    pub radial_backdrop_sync_cb: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub surface_style_sync_cb:
-        OnceLock<Arc<dyn Fn(shell_ui::GlobalSurfaceStyle) + Send + Sync>>,
-    pub radial_menu_controller: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     pub spotlight_hotkey_chord: RwLock<String>,
-    pub notification_service_sync: OnceLock<SurfaceWakeFn>,
-    pub refresh_service_panels: OnceLock<SurfaceWakeFn>,
-    pub populate_empty_desktop: OnceLock<SurfaceWakeFn>,
-    pub dock_screenshot_sync: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub taskbar_visibility_sync: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
     pub spotlight_indexer: Option<SpotlightIndexer>,
-    pub(in crate::state) apps_launcher_handle: Mutex<Option<AppHandle<AppsLauncherState>>>,
     pub(in crate::state) apps_launcher_toggle_cb: Mutex<Option<AppsLauncherToggleFn>>,
     pub(in crate::state) start_menu_toggle_cb: Mutex<Option<AppsLauncherToggleFn>>,
-    pub(in crate::state) wpn_notifications:
-        RwLock<HashMap<u32, crate::os_services::wpn::WpnNotification>>,
-    pub(in crate::state) secondary_menubar_handles:
-        RwLock<HashMap<isize, SecondaryMenuBarHandleEntry>>,
     pub(in crate::state) window_fan: WindowFanRuntimeState,
     pub(in crate::state) raw_tracker_apps: RwLock<Vec<DockAppEntry>>,
     pub(in crate::state) prev_unpinned_running: Mutex<HashMap<String, DockAppEntry>>,
-
-    pub last_system_status: RwLock<SystemStatus>,
-    pub last_battery_sample: RwLock<Option<crate::os_services::PowerMeterSample>>,
-    pub last_media_status: RwLock<MediaStatus>,
-    pub last_recycle_status: RwLock<RecycleBinStatus>,
-    pub last_wifi_status: RwLock<WifiStatus>,
-    pub last_network_status: RwLock<crate::os_services::NetworkStatusSnapshot>,
-    pub last_ethernet_status: RwLock<crate::os_services::EthernetStatusSnapshot>,
-    pub last_wifi_networks: RwLock<Vec<crate::os_services::WifiNetworkEntry>>,
-    pub last_wifi_radio_on: AtomicBool,
-    pub last_bluetooth_status: RwLock<crate::os_services::BluetoothStatusSnapshot>,
-    pub last_bluetooth_devices: RwLock<crate::os_services::BluetoothDevicesSnapshot>,
-    pub last_bluetooth_nearby: RwLock<Vec<crate::os_services::BluetoothDeviceEntry>>,
-    pub cc_wifi_scanning: AtomicBool,
-    pub cc_bt_scanning_nearby: AtomicBool,
-    pub cc_wifi_connecting_ssid: RwLock<Option<String>>,
-    pub cc_wifi_status_error: RwLock<Option<String>>,
-    pub cc_wired_permission_hint: RwLock<Option<String>>,
-    pub cc_bt_status_hint: RwLock<Option<String>>,
-    pub cc_bt_connecting_ids: RwLock<HashSet<String>>,
-    pub last_audio_outputs: RwLock<Vec<crate::os_services::AudioOutputDevice>>,
-    pub last_night_light: RwLock<Option<bool>>,
-    pub last_energy_saver: RwLock<Option<bool>>,
-    pub last_hotspot: RwLock<crate::os_services::HotspotStatusSnapshot>,
-    pub last_notifications: RwLock<crate::os_services::SystemNotificationsSnapshot>,
-    pub nc_collapsed_groups: RwLock<Vec<String>>,
-    pub(in crate::state) nc_icon_warm_busy: AtomicBool,
-    pub last_media_playback: RwLock<crate::os_services::MediaPlaybackSnapshot>,
-    pub last_personalize: RwLock<crate::os_services::PersonalizeSnapshot>,
-    pub discovered_uwp_apps: RwLock<Vec<crate::os_services::AppLaunchEntry>>,
-    pub(in crate::state) last_installed_apps_fingerprint: AtomicU64,
-    pub(in crate::state) app_catalog_refresh_in_flight: AtomicBool,
-    pub(in crate::state) os_services_hub: Mutex<Option<Arc<crate::os_services::OsServicesHub>>>,
-    pub last_brightness: AtomicU8,
-    pub cc_sound_outputs_expanded: AtomicBool,
-    pub cc_active_hmonitor: AtomicIsize,
 
     /// Currently focused real external (non-shell) foreground HWND (`0` when Desktop/taskbar focused).
     pub active_foreground_hwnd: AtomicIsize,
     pub(in crate::state) dock_progress_sample: Mutex<crate::state::dock::ProgressSample>,
     /// Last known real external (non-shell) foreground HWND (kept separately from Desktop focus).
     pub last_target_hwnd: AtomicIsize,
-    /// Live top MenuBar window `HWND` (registered on window creation).
-    pub menubar_hwnd: AtomicIsize,
-    /// Live bottom Dock window `HWND` (registered on window creation).
-    pub dock_hwnd: AtomicIsize,
 
     /// Always Auto-Hide preference (persisted in `ShellSettingsStore`) and live Dock dodge/peek state.
     pub dock_auto_hide_enabled: AtomicBool,
@@ -664,9 +547,6 @@ pub struct ShellRuntime {
     pub do_not_disturb: AtomicBool,
     pub dodge_maximized_enabled: AtomicBool,
     pub option_alt_held: AtomicBool,
-    pub popover_hwnd: AtomicIsize,
-    pub center_mist_hwnd: AtomicIsize,
-    pub volume_hud_hwnd: AtomicIsize,
     pub menubar_popover_open: AtomicBool,
     pub(in crate::state) dock_drag: DockDragRuntimeState,
     pub(in crate::state) dock_pill_height_dip_bits: Arc<AtomicU32>,
@@ -674,25 +554,14 @@ pub struct ShellRuntime {
     pub(in crate::state) window_seq_tracker: Mutex<DockWindowSeqTracker>,
     pub(in crate::state) menu_session: Mutex<MenuSessionFsm>,
     pub(in crate::state) volume_override: Mutex<VolumeOverrideTracker>,
-    pub(in crate::state) badge_seen: Mutex<BadgeSeenStore>,
-    pub(in crate::state) latest_toasts: RwLock<Vec<ActionCenterToast>>,
-    pub(in crate::state) latest_wpn_badges:
-        RwLock<Vec<crate::os_services::wpn::wpndb::ActionCenterBadge>>,
     pub(in crate::state) dock_badges_enabled: AtomicBool,
     pub(in crate::state) genie_enabled: AtomicBool,
     pub(in crate::state) click_guards: DockClickGuardState,
     pub(in crate::state) core_flags: RuntimeCoreFlags,
     pub(in crate::state) home_indicator: HomeIndicatorRuntimeState,
     pub(crate) widget_summary: RwLock<WidgetRuntimeSummary>,
-    pub(crate) desktop_widgets_ctrl: Mutex<Option<Weak<dyn std::any::Any + Send + Sync>>>,
-    pub(crate) desktop_widgets_surface_wake:
-        OnceLock<shell_compositor::DesktopWidgetsSurfaceWakeHandle>,
-    pub(crate) desktop_widgets_handle:
-        OnceLock<AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>>,
-    pub(crate) secondary_desktop_widgets_surfaces:
-        RwLock<HashMap<isize, SecondaryDesktopWidgetsSurfaceEntry>>,
-    pub island_handle: OnceLock<AppHandle<shell_ui::island::NanoIslandState>>,
-    pub island_controller: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     pub(in crate::state) island_hooks: OnceLock<Arc<dyn super::island::IslandRuntimeHooks>>,
-    pub island_hwnd: AtomicIsize,
+    /// Layer 2 microkernel feature registry & bounded `AppCommand` bus (Wave 3).
+    pub(crate) feature_registry: Arc<nano_shell_api::FeatureRegistry>,
+    pub(crate) command_bus: crate::app::command_bus::AppCommandBus,
 }

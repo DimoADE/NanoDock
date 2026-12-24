@@ -377,7 +377,7 @@ impl ShellRuntime {
         self.monitor_tracking
             .multi_monitor_reconcile_due_ms
             .store(due, Ordering::Release);
-        self.dock_handle.wake();
+        self.windows.dock_handle.wake();
         self.wake_dock_surface();
     }
 
@@ -386,7 +386,7 @@ impl ShellRuntime {
         self.monitor_tracking
             .multi_monitor_reconcile_due_ms
             .store(1, Ordering::Release);
-        self.dock_handle.wake();
+        self.windows.dock_handle.wake();
         self.wake_dock_surface();
     }
 

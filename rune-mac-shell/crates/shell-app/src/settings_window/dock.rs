@@ -10,7 +10,7 @@ use shell_win32::{
 impl ShellRuntime {
     pub(super) fn append_dock_preferences(&self, rows: &mut Vec<(Label, Control)>) {
         let pins = self
-            .pin_store
+            .stores.pin_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pins()
@@ -79,20 +79,20 @@ impl ShellRuntime {
                 }
                 if matches!(id.as_str(), "rune:trash" | "rune:downloads") {
                     let overrides = self
-                        .icon_override_store
+                        .stores.icon_override_store
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     self.icon_store.set_utility_icons(&overrides);
                     let downloads = self.build_current_downloads_stack_view();
                     let status = *self
-                        .last_recycle_status
+                        .telemetry.last_recycle_status
                         .read()
                         .unwrap_or_else(|e| e.into_inner());
                     let trash = self
                         .icon_store
                         .build_recycle_bin_view(status, self.locale());
-                    self.dock_handle.update(move |s, _| {
+                    self.windows.dock_handle.update(move |s, _| {
                         s.set_downloads_stack(downloads);
                         s.set_recycle_bin(trash);
                     });
@@ -123,7 +123,7 @@ impl ShellRuntime {
                     Change::Command(ImportDesktop) => PinStore::desktop_apps(),
                     _ => Vec::new(),
                 };
-                let mut store = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
                 let changed = match other {
                     Change::DockAction(id, Remove) => store.unpin_app(&id),
                     Change::DockAction(id, direction @ (MoveUp | MoveDown)) => {
@@ -161,7 +161,7 @@ impl ShellRuntime {
         show_apps_launcher: bool,
     ) -> Result<(), String> {
         let seeded = PinStore::seed_for_source(dock_source);
-        let mut store = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
         let replaced = store
             .replace_pins(seeded)
             .map_err(|err| err.to_string())?;

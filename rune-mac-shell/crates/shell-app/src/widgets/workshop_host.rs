@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use nano_i18n::AppUserError;
 use shell_ui::UiLocale;
 use shell_ui::popover::gallery_workshop::{
     CustomWidgetStatusView, WorkshopAction, WorkshopCatalogItemView, WorkshopPendingReview,
@@ -83,12 +84,17 @@ fn catalog_views(scripts_dir: &Path, locale: UiLocale) -> Vec<WorkshopCatalogIte
         .collect()
 }
 
-fn custom_status_views(scripts_dir: &Path) -> Vec<CustomWidgetStatusView> {
+fn custom_status_views(scripts_dir: &Path, locale: UiLocale) -> Vec<CustomWidgetStatusView> {
     scan_custom_widgets(scripts_dir)
         .into_iter()
         .map(|entry| {
             let compile_error = entry.compile_errors.first().map(|e| {
-                format!("编译错误 L{}:{}: {}", e.line, e.col, e.message)
+                AppUserError::WorkshopCompileError {
+                    line: e.line,
+                    col: e.col,
+                    message: e.message.clone(),
+                }
+                .localize(locale)
             });
             if let Some(m) = entry.manifest {
                 CustomWidgetStatusView {
@@ -172,12 +178,24 @@ fn review_workshop_source(
     hint: &str,
     source_ref: &str,
     is_url: bool,
-    err_prefix: &str,
+    locale: UiLocale,
 ) -> Result<WorkshopSyncResult, String> {
     let report = inspect_widget_source(src, hint).map_err(|errs| {
-        errs.first()
-            .map(|e| format!("{err_prefix} (L{}:{}): {}", e.line, e.col, e.message))
-            .unwrap_or_else(|| err_prefix.into())
+        let err = match (is_url, errs.first()) {
+            (true, Some(e)) => AppUserError::WorkshopRemoteCompileFailedAt {
+                line: e.line,
+                col: e.col,
+                message: e.message.clone(),
+            },
+            (true, None) => AppUserError::WorkshopRemoteCompileFailed,
+            (false, Some(e)) => AppUserError::WorkshopPreflightFailedAt {
+                line: e.line,
+                col: e.col,
+                message: e.message.clone(),
+            },
+            (false, None) => AppUserError::WorkshopPreflightFailed,
+        };
+        err.localize(locale)
     })?;
     Ok(WorkshopSyncResult {
         pending_review: Some(WorkshopPendingReview {
@@ -195,21 +213,23 @@ fn review_workshop_source(
     })
 }
 
-fn resolve_catalog_script_source(catalog_id: &str) -> Result<String, String> {
+fn resolve_catalog_script_source(catalog_id: &str, locale: UiLocale) -> Result<String, String> {
     let entry = workshop_catalog_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|e| e.id == catalog_id)
         .cloned()
-        .ok_or_else(|| format!("工坊中未找到 `{catalog_id}`"))?;
+        .ok_or_else(|| {
+            AppUserError::WorkshopCatalogItemNotFound(catalog_id.to_owned()).localize(locale)
+        })?;
     if let Some(bundled) = entry.bundled_source.filter(|s| !s.trim().is_empty()) {
         return Ok(bundled);
     }
     if !entry.script_url.trim().is_empty() {
         return fetch_workshop_script(&entry.script_url);
     }
-    Err(format!("工坊条目 `{catalog_id}` 缺少脚本地址"))
+    Err(AppUserError::WorkshopCatalogMissingScriptUrl(catalog_id.to_owned()).localize(locale))
 }
 
 impl DesktopWidgetsController {
@@ -250,16 +270,19 @@ impl DesktopWidgetsController {
         WorkshopState {
             active: false,
             dev_mode: self.dev_mode,
-            custom_widgets: custom_status_views(&self.scripts_dir),
+            custom_widgets: custom_status_views(&self.scripts_dir, locale),
             catalog: catalog_views(&self.scripts_dir, locale),
             pending_review: None,
             notice: None,
             diy_name_input: Default::default(),
             url_input: Default::default(),
             on_action: Some(Arc::new(move |action| {
-                let rt = weak.upgrade().ok_or_else(|| "NanoDock 运行时已关闭".to_string())?;
-                let widgets = super::resolve_widgets_controller(&rt)
-                    .ok_or_else(|| "小组件控制器未初始化".to_string())?;
+                let rt = weak
+                    .upgrade()
+                    .ok_or_else(|| AppUserError::WorkshopRuntimeClosed.localize(locale))?;
+                let widgets = super::resolve_widgets_controller(&rt).ok_or_else(|| {
+                    AppUserError::WorkshopControllerUninitialized.localize(rt.locale())
+                })?;
                 let mut ctrl = widgets.lock().unwrap_or_else(|e| e.into_inner());
                 ctrl.handle_workshop_action(action, &rt)
             })),
@@ -272,7 +295,7 @@ impl DesktopWidgetsController {
         WorkshopSyncResult {
             templates: Some(templates),
             trees: Some(trees),
-            custom_widgets: Some(custom_status_views(&self.scripts_dir)),
+            custom_widgets: Some(custom_status_views(&self.scripts_dir, locale)),
             catalog: Some(catalog_views(&self.scripts_dir, locale)),
             pending_review: None,
             clear_review: true,
@@ -300,10 +323,7 @@ impl DesktopWidgetsController {
         std::thread::spawn(move || {
             let _ = open_path_safely(&path);
         });
-        let msg = format!(
-            "已创建 `{}.rn` 并打开编辑器，保存即 100ms 热重载生效！",
-            created.widget_id
-        );
+        let msg = AppUserError::WorkshopStarterCreated(created.widget_id).localize(locale);
         Ok(self.full_workshop_sync(locale, Some(msg)))
     }
 
@@ -316,16 +336,16 @@ impl DesktopWidgetsController {
         let (src, preferred_id) = if is_url {
             (fetch_workshop_script(source_ref)?, None)
         } else {
-            (resolve_catalog_script_source(source_ref)?, Some(source_ref))
+            (
+                resolve_catalog_script_source(source_ref, locale)?,
+                Some(source_ref),
+            )
         };
         let installed = install_widget_source(&self.scripts_dir, &src, preferred_id, true)?;
         if let Some(h) = &self.runtime_handle {
             h.send(WidgetCommand::ForceReloadAll);
         }
-        let msg = format!(
-            "已安全安装 `{}.rn`！点击「+ 添加」并保存即可放上桌面。",
-            installed.widget_id
-        );
+        let msg = AppUserError::WorkshopInstalled(installed.widget_id).localize(locale);
         Ok(self.full_workshop_sync(locale, Some(msg)))
     }
 
@@ -341,8 +361,8 @@ impl DesktopWidgetsController {
                 custom_name,
             } => self.create_starter_workshop_widget(template_index, &custom_name, locale),
             WorkshopAction::ReviewCatalogItem { catalog_id } => {
-                let src = resolve_catalog_script_source(&catalog_id)?;
-                review_workshop_source(&src, &catalog_id, &catalog_id, false, "脚本预检失败")
+                let src = resolve_catalog_script_source(&catalog_id, locale)?;
+                review_workshop_source(&src, &catalog_id, &catalog_id, false, locale)
             }
             WorkshopAction::ReviewUrl { url } => {
                 let src = fetch_workshop_script(&url)?;
@@ -353,7 +373,7 @@ impl DesktopWidgetsController {
                     .split('?')
                     .next()
                     .unwrap_or("diy_remote");
-                review_workshop_source(&src, hint, &url, true, "远端脚本编译失败")
+                review_workshop_source(&src, hint, &url, true, locale)
             }
             WorkshopAction::ConfirmInstall { source_ref, is_url } => {
                 self.confirm_install_workshop_widget(&source_ref, is_url, locale)
@@ -361,19 +381,22 @@ impl DesktopWidgetsController {
             WorkshopAction::DeleteCustom { widget_id } => {
                 self.unmount_all_instances_of_widget(&widget_id, rt);
                 delete_custom_widget(&self.scripts_dir, &widget_id)?;
-                let msg = format!("已卸载并删除自定义小组件 `{widget_id}.rn`");
+                let msg = AppUserError::WorkshopDeleted(widget_id).localize(locale);
                 Ok(self.full_workshop_sync(locale, Some(msg)))
             }
             WorkshopAction::EditCustom { widget_id } => {
                 let path = script_path_for(&self.scripts_dir, &widget_id);
                 if !path.is_file() {
-                    return Err(format!("找不到脚本 `{}`", path.display()));
+                    return Err(
+                        AppUserError::WorkshopScriptNotFound(path.display().to_string())
+                            .localize(locale),
+                    );
                 }
                 std::thread::spawn(move || {
                     let _ = open_path_safely(&path);
                 });
                 Ok(WorkshopSyncResult {
-                    notice: Some(format!("已打开 `{widget_id}.rn`，修改保存后自动热重载")),
+                    notice: Some(AppUserError::WorkshopOpenedForEdit(widget_id).localize(locale)),
                     ..Default::default()
                 })
             }
@@ -388,7 +411,7 @@ impl DesktopWidgetsController {
                     });
                 }
                 Ok(WorkshopSyncResult {
-                    notice: Some("已打开本地小组件脚本目录".into()),
+                    notice: Some(AppUserError::WorkshopScriptsFolderOpened.localize(locale)),
                     ..Default::default()
                 })
             }
@@ -398,9 +421,9 @@ impl DesktopWidgetsController {
                     *workshop_catalog_cache()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = entries;
-                    warn.or_else(|| Some("已同步社区创意工坊与本地自定义脚本".into()))
+                    warn.or_else(|| Some(AppUserError::WorkshopCatalogSynced.localize(locale)))
                 } else {
-                    Some("已刷新本地自定义脚本列表".into())
+                    Some(AppUserError::WorkshopLocalScriptsRefreshed.localize(locale))
                 };
                 if let Some(h) = &self.runtime_handle {
                     h.send(WidgetCommand::ForceReloadAll);
@@ -412,11 +435,14 @@ impl DesktopWidgetsController {
                 self.set_dev_mode(next, rt);
                 Ok(WorkshopSyncResult {
                     dev_mode: Some(next),
-                    notice: Some(if next {
-                        "已开启小组件 Dev Mode（右键卡片可打开诊断检查器）".into()
-                    } else {
-                        "已关闭小组件 Dev Mode".into()
-                    }),
+                    notice: Some(
+                        if next {
+                            AppUserError::WorkshopDevModeEnabled
+                        } else {
+                            AppUserError::WorkshopDevModeDisabled
+                        }
+                        .localize(locale),
+                    ),
                     ..Default::default()
                 })
             }

@@ -368,7 +368,10 @@ fn notification_center_toggles_groups_dismisses_and_opens_widget_settings() {
     assert!(initial_sz.1 > empty_sz.1);
 
     let mut st = PopoverState::new(PopoverContent::NotificationCenter(nc), callbacks);
-    assert!(st.notification_icons.contains_key("app:electron.app.antigravity"));
+    assert!(
+        st.notification_runtime()
+            .is_some_and(|rt| rt.icons.contains_key("app:electron.app.antigravity"))
+    );
     st.snap_open_settled();
     let mut rt = Runtime::new(st, popover_view, initial_sz, Env::new(true, 1.0));
     rt.frame(0.0);
@@ -598,7 +601,7 @@ fn standalone_menubar_network_menu_supports_tab_switch_wifi_connect_password_and
     // 3. Re-open password drawer, enter password, click Join -> submits & zeroizes edit buffer.
     click(&mut rt, "cc-wifi-other-0");
     rt.update(|s, _| {
-        s.wifi_password_edit = TextEdit::new("supersecret99");
+        s.cc_runtime_mut().expect("cc runtime").wifi_password_edit = TextEdit::new("supersecret99");
     });
     rt.frame(1.0 / 60.0);
     click(&mut rt, "cc-wifi-password-join");
@@ -607,7 +610,11 @@ fn standalone_menubar_network_menu_supports_tab_switch_wifi_connect_password_and
         &[("Guest-Lab".to_string(), "supersecret99".to_string())]
     );
     assert!(!rt.state.is_wifi_password_open());
-    assert!(rt.state.wifi_password_edit.text.is_empty());
+    assert!(
+        rt.state
+            .cc_runtime()
+            .is_none_or(|rt| rt.wifi_password_edit.text.is_empty())
+    );
 
     // 4. Disconnect button & footer Wi-Fi settings work directly inside standalone NetworkMenu.
     click(&mut rt, "cc-wifi-disconnect-0");

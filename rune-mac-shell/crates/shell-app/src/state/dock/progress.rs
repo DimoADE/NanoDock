@@ -26,7 +26,7 @@ impl ProgressSample {
 impl ShellRuntime {
     pub fn refresh_dock_progress(self: &Arc<Self>, tracker_event: bool) {
         static BUSY: AtomicBool = AtomicBool::new(false);
-        if self.is_headless || !self.settings_store.try_lock().is_ok_and(|s| s.settings().dock_progress) {
+        if self.is_headless || !self.stores.settings_store.try_lock().is_ok_and(|s| s.settings().dock_progress) {
             return;
         }
         let hwnd = self.active_foreground_hwnd.load(Ordering::Acquire);
@@ -50,7 +50,7 @@ impl ShellRuntime {
             let value = foreground_progress(hwnd).filter(|n| *n < 100);
             let Some(rt) = runtime.upgrade() else { return };
             if rt.active_foreground_hwnd.load(Ordering::Acquire) != hwnd
-                || !rt.settings_store.lock().is_ok_and(|s| s.settings().dock_progress) {
+                || !rt.stores.settings_store.lock().is_ok_and(|s| s.settings().dock_progress) {
                 return;
             }
             let mut sample = rt.dock_progress_sample.lock().unwrap_or_else(|e| e.into_inner());
@@ -59,7 +59,7 @@ impl ShellRuntime {
             sample.value = value;
             drop(sample);
             let live = Arc::downgrade(&rt);
-            rt.dock_handle.update_if(move |state, _| {
+            rt.windows.dock_handle.update_if(move |state, _| {
                 let Some(rt) = live.upgrade() else { return false };
                 let current = rt.dock_progress_sample.lock().unwrap_or_else(|e| e.into_inner());
                 if current.hwnd != hwnd || current.app != app || current.value != value { return false; }

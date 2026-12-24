@@ -1000,7 +1000,7 @@ fn tray_reservations_follow_visibility_per_monitor_and_restore_after_fullscreen(
     ));
     rt.register_secondary_menubar_handle(lower.hmonitor, secondary.handle(), Arc::new(|| {}), 0xA002);
     let set_visibility = |value| {
-        rt.settings_store.lock().unwrap().settings_mut().preferences.tray_visibility = value;
+        rt.stores.settings_store.lock().unwrap().settings_mut().preferences.tray_visibility = value;
     };
     let snapshot = || rt.complete_workarea_topology_snapshot().unwrap();
     let top = |desc: &DisplayDescriptor| rt.usable_desktop_rect_for_monitor(desc).top;

@@ -125,7 +125,7 @@ impl ShellRuntime {
     pub fn reorder_pinned_dock_app(&self, from_idx: usize, to_idx: usize, _app_id: &str) -> bool {
         let result = {
             let mut store = self
-                .pin_store
+                .stores.pin_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             store.move_pin(from_idx, to_idx)
@@ -166,7 +166,7 @@ impl ShellRuntime {
     pub fn unpin_dock_app_from_drag(&self, app_id: &str) -> bool {
         let result = {
             let mut store = self
-                .pin_store
+                .stores.pin_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             store.unpin_app(app_id)
@@ -226,7 +226,7 @@ impl ShellRuntime {
                 let ui_items = self.build_dock_items_for_entries(&updated_entries);
                 let live_hit = Arc::clone(&self.dock_live_hit);
                 let pill_h_bits = Arc::clone(&self.dock_pill_height_dip_bits);
-                self.dock_handle.update(move |state, _| {
+                self.windows.dock_handle.update(move |state, _| {
                     state.set_items(ui_items);
                     write_dock_live_hit_snapshot(&live_hit, &pill_h_bits, state);
                 });
@@ -268,7 +268,7 @@ impl ShellRuntime {
             return false;
         };
         let result = self
-            .pin_store
+            .stores.pin_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pin_app_at(shortcut, to_idx);
@@ -299,7 +299,7 @@ impl ShellRuntime {
         }
         let live_hit = Arc::clone(&self.dock_live_hit);
         let pill_h_bits = Arc::clone(&self.dock_pill_height_dip_bits);
-        self.dock_handle.update(move |state, _| {
+        self.windows.dock_handle.update(move |state, _| {
             state.cancel_drag();
             write_dock_live_hit_snapshot(&live_hit, &pill_h_bits, state);
         });
@@ -310,7 +310,7 @@ impl ShellRuntime {
     /// Launcher tile badges stay synchronized with `PinStore`.
     #[allow(dead_code)]
     pub fn pinned_app_id_set(&self) -> HashSet<String> {
-        let store = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
         let mut set = HashSet::new();
         for p in store.pins() {
             let id_key = p.app_id.trim().to_ascii_lowercase();
@@ -329,7 +329,7 @@ impl ShellRuntime {
     /// edits reflect in `rebuild_and_push_dock_items` even before `WindowTracker` rescans.
     pub fn sync_raw_apps_from_pins(&self) {
         let pins = self
-            .pin_store
+            .stores.pin_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pins()
@@ -389,7 +389,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn pin_app_from_apps_launcher(&self, pin: PinnedShortcut) -> bool {
         let changed = {
-            let mut store = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
             store.pin_app(pin).unwrap_or_else(|err| {
                 eprintln!("[shell-app] PinStore::pin_app failed: {err}");
                 false
@@ -413,7 +413,7 @@ impl ShellRuntime {
         launch_path: Option<&Path>,
     ) -> bool {
         let removed = {
-            let mut store = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
             let mut did = store.unpin_app(app_id).unwrap_or_else(|err| {
                 eprintln!("[shell-app] PinStore::unpin_app failed: {err}");
                 false
@@ -455,7 +455,7 @@ impl ShellRuntime {
         self.show_apps_launcher.store(enabled, Ordering::Release);
         let locale = self.locale();
         let pin_changed = {
-            let mut pins = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pins = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
             sync_apps_launcher_pin(&mut pins, enabled, locale)
         };
         if pin_changed {

@@ -159,7 +159,7 @@ fn wire_widget_gallery_callbacks(
                 .as_ref()
                 .and_then(|t| ctrl.evaluate_preview_tree(&t.widget_id, t.default_size, loc));
             drop(ctrl);
-            rt_cat.popover_handle.update(move |st, _| {
+            rt_cat.windows.popover_handle.update(move |st, _| {
                 if let shell_ui::PopoverContent::WidgetGallery(gal) = &mut st.content {
                     gal.preview_tree = preview;
                 }
@@ -175,7 +175,7 @@ fn wire_widget_gallery_callbacks(
             rt_sz.locale(),
         );
         let key = (widget_id.to_string(), size);
-        rt_sz.popover_handle.update(move |st, _| {
+        rt_sz.windows.popover_handle.update(move |st, _| {
             if let shell_ui::PopoverContent::WidgetGallery(gal) = &mut st.content {
                 if let Some(ref tree) = preview {
                     gal.preview_cache.insert(key, tree.clone());
@@ -209,7 +209,7 @@ fn wire_widget_gallery_callbacks(
                 if built.is_empty() {
                     return;
                 }
-                rt_bg.popover_handle.update(move |st, tx| {
+                rt_bg.windows.popover_handle.update(move |st, tx| {
                     if let shell_ui::PopoverContent::WidgetGallery(gal) = &mut st.content {
                         for (k, tree) in built {
                             gal.preview_cache.insert(k, tree);
@@ -264,7 +264,7 @@ fn wire_widget_stack_and_settings_callbacks(
             return;
         }
         if let Some(ed) = next_ed {
-            rt_stack.popover_handle.update(move |st, _| {
+            rt_stack.windows.popover_handle.update(move |st, _| {
                 if let shell_ui::PopoverContent::StackEditor(cur) = &mut st.content {
                     cur.active_index = ed.active_index;
                     cur.smart_rotate = ed.smart_rotate;
@@ -295,7 +295,7 @@ fn wire_widget_stack_and_settings_callbacks(
             let wireframe_on = ctrl.wireframe_on;
             let snap = target_id.and_then(|id| ctrl.dev_snapshot_for(id));
             drop(ctrl);
-            rt_dev.popover_handle.update(move |st, _| {
+            rt_dev.windows.popover_handle.update(move |st, _| {
                 if let shell_ui::PopoverContent::WidgetInspector(insp) = &mut st.content {
                     insp.wireframe_on = wireframe_on;
                     if let Some(s) = snap {

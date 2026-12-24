@@ -140,7 +140,7 @@ impl ShellRuntime {
 
     /// Returns the persisted dual-zone tray strip expand state from `tray_layout.json`.
     pub fn tray_is_expanded(&self) -> bool {
-        self.tray_layout_store
+        self.stores.tray_layout_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .config()
@@ -193,7 +193,7 @@ impl ShellRuntime {
     ) -> (Vec<TrayIconEntry>, Vec<TrayIconViewItem>, bool) {
         let visible: Vec<TrayIconEntry> = raw_items.into_iter().filter(|i| i.is_visible).collect();
         let partition = self
-            .tray_layout_store
+            .stores.tray_layout_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sync_with_windows_and_partition(&visible, !self.is_headless);
@@ -274,7 +274,7 @@ impl ShellRuntime {
         let primary_items = ui_items.clone();
         self.refresh_settings_window();
         let hook_primary = on_ui_apply.clone();
-        self.menubar_handle.update_if(move |state, tx| {
+        self.windows.menubar_handle.update_if(move |state, tx| {
             let _guard = hook_primary();
             if state.tray_items.is_empty()
                 && !state.is_tray_dragging()
@@ -363,7 +363,7 @@ impl ShellRuntime {
         }
 
         let ids_primary = cleared_ids.clone();
-        self.menubar_handle.update_if(move |state, tx| {
+        self.windows.menubar_handle.update_if(move |state, tx| {
             let mut any = false;
             for id in &ids_primary {
                 any |= state.clear_tray_item_blinking(id);
@@ -404,7 +404,7 @@ impl ShellRuntime {
             .clone();
         let (collapsible_entries, pinned_entries, ordered) = {
             let mut store = self
-                .tray_layout_store
+                .stores.tray_layout_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let _ = store.apply_zone_lists(
@@ -478,7 +478,7 @@ impl ShellRuntime {
     pub fn set_tray_expanded_from_ui(&self, expanded: bool, source_monitor_id: isize) {
         {
             let mut store = self
-                .tray_layout_store
+                .stores.tray_layout_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let _ = store.set_expanded(expanded);

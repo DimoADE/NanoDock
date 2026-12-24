@@ -151,7 +151,7 @@ pub(crate) fn gallery_spec(
     }
     let handle = app.handle();
     let initial_font = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -163,7 +163,7 @@ pub(crate) fn gallery_spec(
         _ => "system-ui",
     };
     handle.update(move |_, tx| tx.set_font_families(font, "Consolas"));
-    let _ = runtime.widget_gallery.set(handle);
+    let _ = runtime.windows.widget_gallery.set(handle);
     rune::WindowSpec::from_app("widget_library", app)
         // Leave room for both columns of preview cards beside the library.
         .options(standalone::options(runtime, SIZE, (990., 500.), visible, 0))

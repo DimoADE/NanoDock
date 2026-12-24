@@ -2314,6 +2314,20 @@ name = "nano-core"
 version = "0.3.0"
 
 [[package]]
+name = "nano-i18n"
+version = "0.3.0"
+
+[[package]]
+name = "nano-shell-api"
+version = "0.3.0"
+dependencies = [
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "rune 0.0.1",
+]
+
+[[package]]
 name = "nanodock-bridge"
 version = "0.3.0"
 dependencies = [
@@ -4172,6 +4186,8 @@ dependencies = [
  "mimalloc",
  "nano-config",
  "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
  "notify",
  "rune 0.0.1",
  "serde",
@@ -4397,6 +4413,7 @@ dependencies = [
  "macos-optical",
  "nano-config",
  "nano-core",
+ "nano-i18n",
  "png",
  "rune 0.0.1",
  "serde",

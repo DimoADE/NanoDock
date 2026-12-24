@@ -237,7 +237,7 @@ impl ShellRuntime {
         }
 
         let app_id_ui = entry.app_id.clone();
-        self.dock_handle.update(move |state, _| {
+        self.windows.dock_handle.update(move |state, _| {
             let _ = state.start_attention_bounce_for_app(&app_id_ui);
         });
         self.wake_dock_surface();

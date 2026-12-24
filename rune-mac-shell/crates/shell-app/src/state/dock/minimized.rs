@@ -205,7 +205,7 @@ impl ShellRuntime {
         }
         // A window can minimize while its foreground capture is still finishing.
         if pending_tile {
-            self.dock_handle.update(|_, _| {});
+            self.windows.dock_handle.update(|_, _| {});
         }
     }
 
@@ -418,7 +418,7 @@ impl ShellRuntime {
             preview.retry_at = Some(now + Duration::from_secs(3));
             let target = item.icon.clone();
             let client = self.genie_client();
-            let dock = self.dock_handle.clone();
+            let dock = self.windows.dock_handle.clone();
             crate::os_services::thread_pool::submit_mta(move || {
                 if let Some((w, h, rgba)) = Self::load_minimized_preview(hwnd, client.as_ref())
                     && target.size().0 == 0

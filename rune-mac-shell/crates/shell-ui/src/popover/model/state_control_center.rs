@@ -4,6 +4,7 @@ use rune::{Drag, Phase, TextEdit, Tx, WheelEvent};
 
 use crate::tokens::{CC_GESTURE_CLICK_SLOP_DIP, CC_PULL_DOWN_OPEN_THRESHOLD_DIP};
 
+use super::ControlCenterRuntime;
 use super::super::layout::default_cc_sheet_origin_rect;
 use super::content::PopoverContent;
 use super::control_center::{
@@ -32,12 +33,14 @@ impl PopoverState {
     /// Marks whether an active Control Center volume-slider pointer drag is locking all other controls.
     pub fn set_active_slider_drag(&mut self, active: bool) {
         self.active_slider_drag = active;
-        if active {
-            if self.active_slider_target.is_none() {
-                self.active_slider_target = Some(ControlCenterSliderKind::Volume);
+        if let Some(rt) = self.cc_runtime_mut() {
+            if active {
+                if rt.active_slider_target.is_none() {
+                    rt.active_slider_target = Some(ControlCenterSliderKind::Volume);
+                }
+            } else {
+                rt.active_slider_target = None;
             }
-        } else {
-            self.active_slider_target = None;
         }
     }
 
@@ -99,25 +102,14 @@ impl PopoverState {
 
     pub(crate) fn reset_cc_sheet_state(&mut self, notify_callbacks: bool) {
         let had_sheet = self.active_floating_sheet.is_some();
-        let had_pw = self.wifi_password_target_ssid.is_some();
+        let had_pw = self
+            .cc_runtime_mut()
+            .is_some_and(ControlCenterRuntime::reset_sheet_interaction);
         self.active_floating_sheet = None;
         self.sheet_render_kind = None;
         self.sheet_anim.snap_to(0.0);
         self.sheet_last_step_now = 0.0;
         self.sheet_push_up_dy = 0.0;
-        self.cc_hovered_circle = None;
-        self.cc_hovered_outer = None;
-        self.cc_pressed_circle = None;
-        self.cc_row_gesture = None;
-        self.cc_pull_preview = None;
-        self.cc_copied_ip_flash = None;
-        self.wifi_password_target_ssid = None;
-        self.wifi_password_target_security.clear();
-        self.wifi_password_target_cipher.clear();
-        self.wifi_password_target_guid = 0;
-        self.wifi_password_edit.clear();
-        self.wifi_password_revealed = false;
-        self.wifi_password_error = None;
         if notify_callbacks {
             if had_pw && let Some(cb) = &self.callbacks.on_wifi_password_focus_changed {
                 cb(false);
@@ -131,24 +123,26 @@ impl PopoverState {
     /// Returns `true` when Control Center currently has an inline Wi-Fi password input open.
     #[inline]
     pub fn is_wifi_password_open(&self) -> bool {
-        self.wifi_password_target_ssid.is_some()
+        self.cc_runtime()
+            .is_some_and(|rt| rt.wifi_password_target_ssid.is_some())
     }
 
     /// Opens an iOS-style morphing floating sheet (`Wired` / `Wifi` / `Bluetooth` / `Sound`)
     /// anchored from its Bento row rect with spring `response = 0.22s, zeta = 0.94`.
     pub fn open_cc_floating_sheet(&mut self, kind: ControlCenterSheetKind, tx: Option<&mut Tx>) {
         let origin = self
-            .cc_row_rects_dip
-            .get(&kind)
-            .copied()
+            .cc_runtime()
+            .and_then(|rt| rt.row_rects_dip.get(&kind).copied())
             .unwrap_or_else(|| default_cc_sheet_origin_rect(kind));
         self.sheet_origin_rect_dip = origin;
         self.sheet_render_kind = Some(kind);
         self.sheet_push_up_dy = 0.0;
-        self.cc_hovered_circle = None;
-        self.cc_hovered_outer = None;
-        self.cc_pressed_circle = None;
-        self.cc_pull_preview = None;
+        if let Some(rt) = self.cc_runtime_mut() {
+            rt.hovered_circle = None;
+            rt.hovered_outer = None;
+            rt.pressed_circle = None;
+            rt.pull_preview = None;
+        }
         let prev = self.active_floating_sheet;
         self.active_floating_sheet = Some(kind);
         if kind != ControlCenterSheetKind::Wifi {
@@ -194,7 +188,10 @@ impl PopoverState {
             }
             return;
         }
-        if let Some(origin) = self.cc_row_rects_dip.get(&kind).copied() {
+        if let Some(origin) = self
+            .cc_runtime()
+            .and_then(|rt| rt.row_rects_dip.get(&kind).copied())
+        {
             self.sheet_origin_rect_dip = origin;
         }
         let prev = self.active_floating_sheet;
@@ -215,7 +212,9 @@ impl PopoverState {
         self.close_wifi_password(true);
         let prev = self.active_floating_sheet.take();
         self.sheet_push_up_dy = 0.0;
-        self.cc_pull_preview = None;
+        if let Some(rt) = self.cc_runtime_mut() {
+            rt.pull_preview = None;
+        }
         self.sheet_anim.retarget(0.0);
         self.sheet_last_step_now = 0.0;
         if let Some(t) = tx {
@@ -233,9 +232,8 @@ impl PopoverState {
     /// spring) for deterministic headless `--snap` exports and unit tests.
     pub fn snap_cc_floating_sheet_settled(&mut self, kind: ControlCenterSheetKind) {
         self.sheet_origin_rect_dip = self
-            .cc_row_rects_dip
-            .get(&kind)
-            .copied()
+            .cc_runtime()
+            .and_then(|rt| rt.row_rects_dip.get(&kind).copied())
             .unwrap_or_else(|| default_cc_sheet_origin_rect(kind));
         self.active_floating_sheet = Some(kind);
         self.sheet_render_kind = Some(kind);
@@ -253,15 +251,16 @@ impl PopoverState {
         interface_guid_u128: u128,
         tx: Option<&mut Tx>,
     ) {
-        self.wifi_password_target_ssid = Some(ssid);
-        self.wifi_password_target_security = security_tag;
-        self.wifi_password_target_cipher = cipher_tag;
-        self.wifi_password_target_guid = interface_guid_u128;
-        self.wifi_password_edit.clear();
-        self.wifi_password_edit.set_single_line(true);
-        self.wifi_password_edit.set_secure(true);
-        self.wifi_password_revealed = false;
-        self.wifi_password_error = None;
+        let rt = self.cc_runtime_mut_or_init();
+        rt.wifi_password_target_ssid = Some(ssid);
+        rt.wifi_password_target_security = security_tag;
+        rt.wifi_password_target_cipher = cipher_tag;
+        rt.wifi_password_target_guid = interface_guid_u128;
+        rt.wifi_password_edit.clear();
+        rt.wifi_password_edit.set_single_line(true);
+        rt.wifi_password_edit.set_secure(true);
+        rt.wifi_password_revealed = false;
+        rt.wifi_password_error = None;
         if let Some(t) = tx {
             t.focus("cc-wifi-password-input", true);
         }
@@ -279,27 +278,23 @@ impl PopoverState {
         sample_password: &str,
         error_hint: Option<String>,
     ) {
-        self.wifi_password_target_ssid = Some(ssid.into());
-        self.wifi_password_target_security = security_tag.into();
-        self.wifi_password_target_cipher = cipher_tag.into();
-        self.wifi_password_target_guid = 0;
-        self.wifi_password_edit = TextEdit::new(sample_password);
-        self.wifi_password_edit.set_single_line(true);
-        self.wifi_password_edit.set_secure(true);
-        self.wifi_password_revealed = false;
-        self.wifi_password_error = error_hint;
+        let rt = self.cc_runtime_mut_or_init();
+        rt.wifi_password_target_ssid = Some(ssid.into());
+        rt.wifi_password_target_security = security_tag.into();
+        rt.wifi_password_target_cipher = cipher_tag.into();
+        rt.wifi_password_target_guid = 0;
+        rt.wifi_password_edit = TextEdit::new(sample_password);
+        rt.wifi_password_edit.set_single_line(true);
+        rt.wifi_password_edit.set_secure(true);
+        rt.wifi_password_revealed = false;
+        rt.wifi_password_error = error_hint;
     }
 
     /// Closes the inline Wi-Fi password input drawer and wipes its memory buffer cleanly.
     pub fn close_wifi_password(&mut self, notify_focus: bool) {
-        let was_open = self.wifi_password_target_ssid.is_some();
-        self.wifi_password_target_ssid = None;
-        self.wifi_password_target_security.clear();
-        self.wifi_password_target_cipher.clear();
-        self.wifi_password_target_guid = 0;
-        self.wifi_password_edit.clear();
-        self.wifi_password_revealed = false;
-        self.wifi_password_error = None;
+        let was_open = self
+            .cc_runtime_mut()
+            .is_some_and(ControlCenterRuntime::clear_wifi_password);
         if notify_focus
             && was_open
             && let Some(cb) = &self.callbacks.on_wifi_password_focus_changed
@@ -310,21 +305,29 @@ impl PopoverState {
 
     /// Submits the inline Wi-Fi password, immediately zeroizing temporary secret buffers.
     pub fn submit_wifi_password(&mut self) {
-        let Some(ssid) = self.wifi_password_target_ssid.clone() else {
-            return;
+        let (ssid, mut pw_bytes, security, cipher, guid) = match self.cc_runtime() {
+            Some(rt) => {
+                let Some(ssid) = rt.wifi_password_target_ssid.clone() else {
+                    return;
+                };
+                (
+                    ssid,
+                    rt.wifi_password_edit.text.as_bytes().to_vec(),
+                    rt.wifi_password_target_security.clone(),
+                    rt.wifi_password_target_cipher.clone(),
+                    rt.wifi_password_target_guid,
+                )
+            }
+            None => return,
         };
-        let mut pw_bytes = self.wifi_password_edit.text.as_bytes().to_vec();
-        if pw_bytes.len() < 8
-            && !self.wifi_password_target_security.eq_ignore_ascii_case("open")
-        {
+        if pw_bytes.len() < 8 && !security.eq_ignore_ascii_case("open") {
             pw_bytes.fill(0);
-            self.wifi_password_error =
-                Some(self.locale.strings().cc_wifi_password_too_short.to_string());
+            let err = self.locale.strings().cc_wifi_password_too_short.to_string();
+            if let Some(rt) = self.cc_runtime_mut() {
+                rt.wifi_password_error = Some(err);
+            }
             return;
         }
-        let security = self.wifi_password_target_security.clone();
-        let cipher = self.wifi_password_target_cipher.clone();
-        let guid = self.wifi_password_target_guid;
         if let Some(inner) = self.control_center_mut() {
             inner.wifi_connecting_ssid = Some(ssid.clone());
             inner.wifi_status_error = None;
@@ -424,22 +427,25 @@ impl PopoverState {
         }
         match d.phase {
             Phase::Down => {
-                if start_zone == ControlCenterHitZone::CircleToggleZone {
-                    self.cc_pressed_circle = Some(kind);
+                if let Some(rt) = self.cc_runtime_mut() {
+                    if start_zone == ControlCenterHitZone::CircleToggleZone {
+                        rt.pressed_circle = Some(kind);
+                    }
+                    rt.row_gesture = Some(CcRowGestureState {
+                        target: kind,
+                        start_zone,
+                        moved_max: 0.0,
+                        promoted_to_pull: false,
+                        triggered_sheet: false,
+                    });
+                    rt.pull_preview = None;
                 }
-                self.cc_row_gesture = Some(CcRowGestureState {
-                    target: kind,
-                    start_zone,
-                    moved_max: 0.0,
-                    promoted_to_pull: false,
-                    triggered_sheet: false,
-                });
-                self.cc_pull_preview = None;
             }
             Phase::Move => {
                 let dist = d.dx.hypot(d.dy);
                 let mut should_open = false;
-                if let Some(ref mut g) = self.cc_row_gesture
+                if let Some(rt) = self.cc_runtime_mut()
+                    && let Some(ref mut g) = rt.row_gesture
                     && g.target == kind
                 {
                     g.moved_max = g.moved_max.max(dist);
@@ -447,17 +453,17 @@ impl PopoverState {
                         if d.dy >= CC_PULL_DOWN_OPEN_THRESHOLD_DIP && !g.triggered_sheet {
                             g.promoted_to_pull = true;
                             g.triggered_sheet = true;
-                            self.cc_pressed_circle = None;
-                            self.cc_pull_preview = None;
+                            rt.pressed_circle = None;
+                            rt.pull_preview = None;
                             should_open = true;
                         } else if d.dy > 1.5 {
                             g.promoted_to_pull = true;
-                            self.cc_pressed_circle = None;
-                            self.cc_pull_preview =
+                            rt.pressed_circle = None;
+                            rt.pull_preview =
                                 Some((kind, d.dy.clamp(0.0, CC_PULL_DOWN_OPEN_THRESHOLD_DIP)));
                         }
                     } else if g.moved_max >= CC_GESTURE_CLICK_SLOP_DIP {
-                        self.cc_pressed_circle = None;
+                        rt.pressed_circle = None;
                     }
                 }
                 if should_open {
@@ -465,9 +471,11 @@ impl PopoverState {
                 }
             }
             Phase::Up => {
-                self.cc_pressed_circle = None;
-                self.cc_pull_preview = None;
-                let gesture = self.cc_row_gesture.take();
+                let gesture = self.cc_runtime_mut().and_then(|rt| {
+                    rt.pressed_circle = None;
+                    rt.pull_preview = None;
+                    rt.row_gesture.take()
+                });
                 if d.cancelled() {
                     return;
                 }

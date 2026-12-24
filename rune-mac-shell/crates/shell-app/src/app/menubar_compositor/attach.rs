@@ -338,7 +338,7 @@ fn handle_menubar_drag_move(
         &pop_card_rects,
     ) {
         MenuDragTarget::MenuBar { .. } => {
-            ctx.rt.popover_handle.update(|st, _| {
+            ctx.rt.windows.popover_handle.update(|st, _| {
                 let _ = st.set_drag_hover_point(None);
             });
         }
@@ -350,17 +350,17 @@ fn handle_menubar_drag_move(
                 .is_some_and(|p| p.is_window_point_in_card_dip(client_dip.0, client_dip.1));
             if in_card {
                 let _ = ctx.rt.handle_menu_session(MenuSessionEvent::EnterPopoverContent);
-                ctx.rt.popover_handle.update(move |st, _| {
+                ctx.rt.windows.popover_handle.update(move |st, _| {
                     let _ = st.set_drag_hover_point(Some(client_dip));
                 });
             } else {
-                ctx.rt.popover_handle.update(|st, _| {
+                ctx.rt.windows.popover_handle.update(|st, _| {
                     let _ = st.set_drag_hover_point(None);
                 });
             }
         }
         MenuDragTarget::Outside => {
-            ctx.rt.popover_handle.update(|st, _| {
+            ctx.rt.windows.popover_handle.update(|st, _| {
                 let _ = st.set_drag_hover_point(None);
             });
         }
@@ -452,7 +452,7 @@ fn handle_menubar_mouse_up(ctx: &MenuBarEventCtx<'_>, screen_x: i32, screen_y: i
                 && let Ok(p) = ctx.pop.lock()
                 && let Some(hit) = p.hit_test_active_menu(pt.0, pt.1, alt_held)
             {
-                ctx.rt.popover_handle.update(move |st, tx| {
+                ctx.rt.windows.popover_handle.update(move |st, tx| {
                     if st.execute_menu_hit_with_flash(&hit) {
                         tx.wake_after(Duration::ZERO);
                     }

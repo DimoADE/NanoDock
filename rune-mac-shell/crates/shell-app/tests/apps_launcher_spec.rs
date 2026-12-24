@@ -325,7 +325,7 @@ fn apps_launcher_four_source_catalog_search_and_high_dpi_icon_hydration() {
 
     // Verify source == 3 (Desktop only) excludes Start Menu apps while keeping Desktop apps.
     {
-        let mut store = rt.settings_store.lock().unwrap();
+        let mut store = rt.stores.settings_store.lock().unwrap();
         let mut cfg = store.settings().clone();
         cfg.preferences.source = 3;
         store.update(cfg).unwrap();
@@ -341,7 +341,7 @@ fn apps_launcher_four_source_catalog_search_and_high_dpi_icon_hydration() {
     // Verify legacy `source == 0` stays decoupled from Dock pins and returns the full installed
     // application catalog (Dock holds frequent pins; Launchpad & Start Menu expose all apps).
     {
-        let mut pins = rt.pin_store.lock().unwrap();
+        let mut pins = rt.stores.pin_store.lock().unwrap();
         pins.pin_app(shell_win32::PinnedShortcut {
             app_id: "rune:apps".into(),
             title: "启动台".into(),
@@ -360,7 +360,7 @@ fn apps_launcher_four_source_catalog_search_and_high_dpi_icon_hydration() {
         .unwrap();
     }
     {
-        let mut store = rt.settings_store.lock().unwrap();
+        let mut store = rt.stores.settings_store.lock().unwrap();
         let mut cfg = store.settings().clone();
         cfg.preferences.source = 0;
         store.update(cfg).unwrap();

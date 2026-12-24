@@ -134,15 +134,27 @@ impl UiLocale {
     ) -> String {
         let s = self.strings();
         let fallback_ssid = s.cc_connected;
-        let ssid = wifi_ssid.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(fallback_ssid);
+        let ssid = wifi_ssid
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(fallback_ssid);
         let radio_off = has_wifi_adapter && !wifi_radio_on;
 
         match (self, wifi_connected, eth_connected) {
             (Self::ZhCn | Self::ZhTw | Self::ZhHk, true, true) => {
                 if let Some(sp) = eth_speed {
-                    format!("{}：{ssid} · {} {sp}", wire_wireless_short(self), wired_short(self))
+                    format!(
+                        "{}：{ssid} · {} {sp}",
+                        wire_wireless_short(self),
+                        wired_short(self)
+                    )
                 } else {
-                    format!("{}：{ssid} · {}{}", wire_wireless_short(self), wired_short(self), s.cc_connected)
+                    format!(
+                        "{}：{ssid} · {}{}",
+                        wire_wireless_short(self),
+                        wired_short(self),
+                        s.cc_connected
+                    )
                 }
             }
             (Self::ZhCn | Self::ZhTw | Self::ZhHk, true, false) => {
@@ -161,7 +173,12 @@ impl UiLocale {
             }
             (Self::ZhCn | Self::ZhTw | Self::ZhHk, false, false) => {
                 if radio_off {
-                    format!("{}：{}（{}）", s.cc_network, s.cc_disconnected, wireless_off_short(self))
+                    format!(
+                        "{}：{}（{}）",
+                        s.cc_network,
+                        s.cc_disconnected,
+                        wireless_off_short(self)
+                    )
                 } else {
                     format!("{}：{}", s.cc_network, s.cc_disconnected)
                 }
@@ -196,6 +213,57 @@ impl UiLocale {
             }
         }
     }
+}
+
+/// Free-function helper for [`UiLocale::format_duration`].
+#[inline]
+pub fn format_duration(locale: UiLocale, secs: u32) -> String {
+    locale.format_duration(secs)
+}
+
+/// Free-function helper for [`UiLocale::format_relative_file_time`].
+#[inline]
+pub fn format_relative_file_time(
+    locale: UiLocale,
+    timestamp_unix_secs: u64,
+    now_unix_secs: u64,
+) -> String {
+    locale.format_relative_file_time(timestamp_unix_secs, now_unix_secs)
+}
+
+/// Free-function helper for [`UiLocale::format_wifi_join_error`].
+#[inline]
+pub fn format_wifi_join_error(
+    locale: UiLocale,
+    profile_name: &str,
+    message: &str,
+    deleted_new_profile: bool,
+) -> String {
+    locale.format_wifi_join_error(profile_name, message, deleted_new_profile)
+}
+
+/// Free-function helper for [`UiLocale::format_menubar_network_tooltip`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn format_menubar_network_tooltip(
+    locale: UiLocale,
+    wifi_connected: bool,
+    wifi_ssid: Option<&str>,
+    no_internet: bool,
+    has_wifi_adapter: bool,
+    wifi_radio_on: bool,
+    eth_connected: bool,
+    eth_speed: Option<&str>,
+) -> String {
+    locale.format_menubar_network_tooltip(
+        wifi_connected,
+        wifi_ssid,
+        no_internet,
+        has_wifi_adapter,
+        wifi_radio_on,
+        eth_connected,
+        eth_speed,
+    )
 }
 
 const fn wire_wireless_short(locale: UiLocale) -> &'static str {

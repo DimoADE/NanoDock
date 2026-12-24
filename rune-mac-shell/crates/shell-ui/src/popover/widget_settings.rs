@@ -457,11 +457,10 @@ pub(super) fn render_text_action_bar(
     p: &SettingsPalette,
 ) -> El {
     let uses_alt = matches!(kind, TextActionKind::SavePhotoFolder);
-    let active_edit = if uses_alt {
-        &s.widget_settings_edit_alt
-    } else {
-        &s.widget_settings_edit
-    };
+    let fallback_edit = rune::TextEdit::default();
+    let active_edit = s.widget_settings_runtime().map_or(&fallback_edit, |rt| {
+        if uses_alt { &rt.edit_alt } else { &rt.edit }
+    });
     let field = text_input(active_edit, TextStyle::new(12.0, 480.0))
         .key(format!("{key}-input"))
         .label(placeholder)
@@ -472,10 +471,11 @@ pub(super) fn render_text_action_bar(
         .caret(p.accent, p.accent.alpha(0.32))
         .placeholder(placeholder, p.muted)
         .on_edit(move |st: &mut PopoverState| {
+            let rt = st.widget_settings_runtime_mut_or_init();
             if uses_alt {
-                &mut st.widget_settings_edit_alt
+                &mut rt.edit_alt
             } else {
-                &mut st.widget_settings_edit
+                &mut rt.edit
             }
         })
         .on_input_key(move |st: &mut PopoverState, ev: &KeyEvent, _tx: &mut Tx| {
@@ -524,11 +524,16 @@ pub(super) fn render_text_action_bar(
 
 fn submit_text_action(st: &mut PopoverState, inst_id: u64, kind: TextActionKind) {
     let uses_alt = matches!(kind, TextActionKind::SavePhotoFolder);
-    let txt = if uses_alt {
-        st.widget_settings_edit_alt.text.trim().to_string()
-    } else {
-        st.widget_settings_edit.text.trim().to_string()
-    };
+    let txt = st
+        .widget_settings_runtime()
+        .map(|rt| {
+            if uses_alt {
+                rt.edit_alt.text.trim().to_string()
+            } else {
+                rt.edit.text.trim().to_string()
+            }
+        })
+        .unwrap_or_default();
     if txt.is_empty() {
         return;
     }
@@ -538,7 +543,9 @@ fn submit_text_action(st: &mut PopoverState, inst_id: u64, kind: TextActionKind)
             query: txt,
         },
         TextActionKind::AddReminderTask => {
-            st.widget_settings_edit.clear();
+            if let Some(rt) = st.widget_settings_runtime_mut() {
+                rt.edit.clear();
+            }
             WidgetSettingsAction::AddReminderTask {
                 instance_id: inst_id,
                 text: txt,
@@ -555,7 +562,9 @@ fn submit_text_action(st: &mut PopoverState, inst_id: u64, kind: TextActionKind)
             value: txt,
         },
         TextActionKind::AddNoteItem => {
-            st.widget_settings_edit.clear();
+            if let Some(rt) = st.widget_settings_runtime_mut() {
+                rt.edit.clear();
+            }
             WidgetSettingsAction::AddNoteItem {
                 instance_id: inst_id,
                 text: txt,

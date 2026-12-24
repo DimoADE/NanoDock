@@ -221,7 +221,7 @@ fn recover_missing_dock(ctx: &DockAutohideTickCtx<'_>) {
     }
     let runtime = Arc::clone(ctx.runtime);
     let compositor = Arc::clone(ctx.dock_compositor);
-    ctx.runtime.dock_handle.update_if(move |dock, _| {
+    ctx.runtime.windows.dock_handle.update_if(move |dock, _| {
         if runtime.dock_hwnd() != hwnd || runtime.dock_currently_hidden.load(Ordering::Acquire)
             || runtime.is_screenshot_yield_active() || is_internal_shot_active()
             || is_hwnd_visible(hwnd)
@@ -263,7 +263,7 @@ fn handle_dock_fs_transition_event(
             ctx.runtime.dock_peek_active.store(false, Ordering::Release);
             let pop_fs = Arc::clone(ctx.popovers);
             let rt_fs = Arc::clone(ctx.runtime);
-            ctx.runtime.popover_handle.update(move |pop_state, _| {
+            ctx.runtime.windows.popover_handle.update(move |pop_state, _| {
                 if rt_fs.is_dock_popover_open()
                     && let Ok(mut pop) = pop_fs.lock()
                 {
@@ -277,7 +277,7 @@ fn handle_dock_fs_transition_event(
             ctx.runtime.set_dock_drag_click_suppressed(false);
             let dock_comp_ui = Arc::clone(ctx.dock_compositor);
             let immediate_game_hide = ctx.protected_game;
-            ctx.runtime.dock_handle.update(move |dock_state, _| {
+            ctx.runtime.windows.dock_handle.update(move |dock_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 dock_state.cancel_drag();
                 if immediate_game_hide {
@@ -301,7 +301,7 @@ fn handle_dock_fs_transition_event(
             ctx.runtime.set_dock_drag_active(false);
             ctx.runtime.set_dock_drag_click_suppressed(false);
             let dock_comp_ui = Arc::clone(ctx.dock_compositor);
-            ctx.runtime.dock_handle.update(move |dock_state, _| {
+            ctx.runtime.windows.dock_handle.update(move |dock_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 dock_state.cancel_drag();
                 dock_state.snap_auto_hidden(true);
@@ -327,7 +327,7 @@ fn handle_dock_fs_transition_event(
                 ctx.runtime.set_dock_hide_progress(1.0);
             }
             let dock_comp_ui = Arc::clone(ctx.dock_compositor);
-            ctx.runtime.dock_handle.update(move |dock_state, _| {
+            ctx.runtime.windows.dock_handle.update(move |dock_state, _| {
                 let _stage = enter_ui_stage(UiStage::WindowLifecycle);
                 let resting = dock_state.current_resting_bounds();
                 let mut was_os_hidden = true;
@@ -461,7 +461,7 @@ fn tick_dock_fullscreen_peek(
                 ctx.runtime.set_dock_drag_click_suppressed(false);
             }
             let dc_ui = Arc::clone(ctx.dock_compositor);
-            ctx.runtime.dock_handle.update(move |dock_state, _| {
+            ctx.runtime.windows.dock_handle.update(move |dock_state, _| {
                 let resting = dock_state.current_resting_bounds();
                 if show {
                     dock_state.snap_auto_hidden(true);
@@ -584,7 +584,7 @@ fn tick_dock_normal_autohide(
             ctx.runtime.set_dock_drag_click_suppressed(false);
         }
         let dock_comp_ui = Arc::clone(ctx.dock_compositor);
-        ctx.runtime.dock_handle.update(move |dock_state, _| {
+        ctx.runtime.windows.dock_handle.update(move |dock_state, _| {
             let _stage = enter_ui_stage(UiStage::DockSync);
             if next_hidden {
                 dock_state.cancel_drag();
@@ -639,7 +639,7 @@ fn sync_dock_click_through_and_hover(
         runtime.wake_dock_surface();
     }
     if state.was_cursor_hitting_dock && !cursor_hits_dock && !dock_drag_active {
-        runtime.dock_handle.update_if(|dock_state, _| {
+        runtime.windows.dock_handle.update_if(|dock_state, _| {
             if dock_state.is_hovering() || dock_state.hovered_index.is_some() {
                 dock_state.on_pointer_leave();
                 true

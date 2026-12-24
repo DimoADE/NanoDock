@@ -606,7 +606,10 @@ fn control_center_hotzones_pull_down_title_return_and_push_up() {
     rt.pointer_move(bx, by + 6.0);
     rt.frame(1.50);
     assert!(
-        rt.state.cc_pull_preview.is_some(),
+        rt.state
+            .cc_runtime()
+            .and_then(|cc_rt| cc_rt.pull_preview)
+            .is_some(),
         "0 < dy < 12 DIP should activate rubber-band pull preview"
     );
     rt.pointer_move(bx, by + 16.0);
@@ -802,7 +805,8 @@ fn stage_manager_registers_icon_anchor_and_opens_options_on_secondary_press() {
     // Advance one tick so queued `on_layout_tx` notifications flush into `PopoverState`.
     rt.frame(1.0 / 60.0);
 
-    let anchored = rt.state.cc_row_rects_dip[&ControlCenterSheetKind::StageManager];
+    let anchored = rt.state.cc_runtime().expect("cc runtime").row_rects_dip
+        [&ControlCenterSheetKind::StageManager];
     assert_eq!(anchored[2..], [40.0, 40.0]);
     let (x, y) = rt.find("cc-stage-circle-toggle").unwrap();
     rt.secondary_down(x, y);
@@ -842,7 +846,8 @@ fn screenshot_button_triggers_region_or_fallback_and_opens_nanoshot_sheet() {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
-    let anchored = rt.state.cc_row_rects_dip[&ControlCenterSheetKind::Screenshot];
+    let anchored = rt.state.cc_runtime().expect("cc runtime").row_rects_dip
+        [&ControlCenterSheetKind::Screenshot];
     assert_eq!(anchored[2..], [40.0, 40.0]);
 
     let (x, y) = rt.find("cc-screenshot").unwrap();

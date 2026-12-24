@@ -161,7 +161,7 @@ impl PopoverController {
             let content = build_downloads_stack_content(folder_override.as_deref(), locale);
             let rt_ui = Arc::clone(&rt_bg);
             let pop_ui = Arc::clone(&pop_bg);
-            rt_bg.menubar_handle.update_if(move |_, _| {
+            rt_bg.windows.menubar_handle.update_if(move |_, _| {
                 if let Ok(mut ctrl) = pop_ui.lock()
                     && ctrl.active_source == Some(ActivePopoverSource::DockDownloadsStack)
                     && let Some(cur_anchor) = ctrl.last_anchor
@@ -274,7 +274,7 @@ impl PopoverController {
             if let Some(st) = state {
                 st.update_control_center(next_cc);
             } else {
-                runtime.popover_handle.update(move |st, _| {
+                runtime.windows.popover_handle.update(move |st, _| {
                     st.update_control_center(next_cc);
                 });
             }
@@ -317,7 +317,7 @@ impl PopoverController {
             st.update_network_menu(next_cc.clone());
         } else {
             let push_cc = next_cc.clone();
-            runtime.popover_handle.update(move |st, _| {
+            runtime.windows.popover_handle.update(move |st, _| {
                 st.update_network_menu(push_cc);
             });
         }
@@ -360,7 +360,7 @@ impl PopoverController {
             if let Some(st) = state {
                 st.update_notification_center(next_nc);
             } else {
-                runtime.popover_handle.update(move |st, _| {
+                runtime.windows.popover_handle.update(move |st, _| {
                     st.update_notification_center(next_nc);
                 });
             }
@@ -407,7 +407,7 @@ impl PopoverController {
             if let Some(st) = state {
                 st.update_battery_popover(next_bat);
             } else {
-                runtime.popover_handle.update(move |st, _| {
+                runtime.windows.popover_handle.update(move |st, _| {
                     st.update_battery_popover(next_bat);
                 });
             }
@@ -454,7 +454,7 @@ impl PopoverController {
             if let Some(st) = state {
                 st.update_ime_popover(next_ime);
             } else {
-                runtime.popover_handle.update(move |st, _| {
+                runtime.windows.popover_handle.update(move |st, _| {
                     st.update_ime_popover(next_ime);
                 });
             }

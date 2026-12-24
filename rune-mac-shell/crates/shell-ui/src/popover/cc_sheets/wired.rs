@@ -49,8 +49,8 @@ fn render_wired_ipv4_row(
     let muted = fg_muted(dark);
     let ip_clone = ipv4.to_string();
     let is_copied = s
-        .cc_copied_ip_flash
-        .as_ref()
+        .cc_runtime()
+        .and_then(|rt| rt.copied_ip_flash.as_ref())
         .is_some_and(|(copied_ip, _)| copied_ip == ipv4);
 
     let copy_btn = row()
@@ -78,7 +78,9 @@ fn render_wired_ipv4_row(
                 cb(&ip_clone);
             }
             let expiry = state.clock_now + 1.4;
-            state.cc_copied_ip_flash = Some((ip_clone.clone(), expiry));
+            if let Some(rt) = state.cc_runtime_mut() {
+                rt.copied_ip_flash = Some((ip_clone.clone(), expiry));
+            }
             tx.wake_after(Duration::from_millis(1400));
         })
         .child(

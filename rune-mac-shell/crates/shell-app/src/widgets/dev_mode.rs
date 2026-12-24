@@ -33,7 +33,7 @@ pub fn start_widget_dev_hotkey(
         Arc::new(move |_| {
             let ctrl_ui = Arc::clone(&controller);
             let rt_ui = Arc::clone(&runtime);
-            runtime.menubar_handle.update(move |_, _| {
+            runtime.windows.menubar_handle.update(move |_, _| {
                 if let Ok(mut ctrl) = ctrl_ui.lock() {
                     let next = !ctrl.is_dev_mode();
                     ctrl.set_dev_mode(next, &rt_ui);

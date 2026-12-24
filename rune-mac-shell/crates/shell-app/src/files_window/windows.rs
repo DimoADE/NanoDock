@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
 
 pub(super) fn record_visit(rt: &ShellRuntime, path: String) -> Vec<String> {
     let visits = {
-        let mut guard = rt.files_visits.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = rt.stores.files_visits.lock().unwrap_or_else(|e| e.into_inner());
         let history = guard.get_or_insert_default();
         history.insert(0, path);
         history.truncate(64);

@@ -88,7 +88,7 @@ pub fn sample_os_telemetry_background(
 ) -> OsTelemetrySample {
     // SAFETY: `GetLocalTime` writes into stack-allocated `SYSTEMTIME`.
     let st: SYSTEMTIME = unsafe { GetLocalTime() };
-    let hardware = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner())
+    let hardware = runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner())
         .settings().preferences.hardware;
     let (fast, (net_down_kbps, net_up_kbps)) = if hardware {
         (sample_fast_cpu_memory_battery(), sample_physical_network_kbps())
@@ -97,7 +97,7 @@ pub fn sample_os_telemetry_background(
     };
     let bt_connected: Vec<BluetoothDeviceEntry> = {
         let guard = runtime
-            .last_bluetooth_devices
+            .telemetry.last_bluetooth_devices
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(guard.paired.len().min(3));
@@ -119,7 +119,7 @@ pub fn sample_os_telemetry_background(
     };
     let sys = {
         let guard = runtime
-            .last_system_status
+            .telemetry.last_system_status
             .read()
             .unwrap_or_else(|e| e.into_inner());
         SystemStatus {
@@ -137,7 +137,7 @@ pub fn sample_os_telemetry_background(
     };
     let media_rt = {
         let guard = runtime
-            .last_media_playback
+            .telemetry.last_media_playback
             .read()
             .unwrap_or_else(|e| e.into_inner());
         MediaPlaybackSnapshot {
@@ -161,7 +161,7 @@ pub fn sample_os_telemetry_background(
             MediaStatus::default()
         } else {
             runtime
-                .last_media_status
+                .telemetry.last_media_status
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()

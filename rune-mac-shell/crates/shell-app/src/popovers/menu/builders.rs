@@ -114,7 +114,7 @@ pub fn build_dock_app_menu_content(
     }
 
     let is_pinned = runtime
-        .pin_store
+        .stores.pin_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_pinned(&entry.app_id)
@@ -357,7 +357,7 @@ pub(crate) fn build_dock_settings_menu_content(
     runtime: &ShellRuntime,
 ) -> PopoverContent {
     use shell_ui::i18n::dock_menu::{DockMenuState, build_dock_menu};
-    let saved = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner())
+    let saved = runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner())
         .settings().preferences.dock_menu.clone();
     let state = DockMenuState {
         auto_hide: runtime.dock_auto_hide_enabled.load(Ordering::Acquire),
@@ -375,7 +375,7 @@ pub(crate) fn build_recycle_bin_menu_content(
     runtime: &ShellRuntime,
 ) -> PopoverContent {
     let status = *runtime
-        .last_recycle_status
+        .telemetry.last_recycle_status
         .read()
         .unwrap_or_else(|e| e.into_inner());
     let (title, items) = build_trash_menu(locale, status.is_empty, status.item_count);

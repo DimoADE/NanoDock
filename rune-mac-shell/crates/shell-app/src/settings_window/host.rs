@@ -149,7 +149,7 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
     if !matches!(label, Blur | DockBlur | Size | Zoom) {
         return;
     }
-    let store = rt.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+    let store = rt.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = store.settings();
     let p = &cfg.preferences;
     let popover_blur = (label == Blur).then(|| value.unwrap_or(p.blur));
@@ -160,19 +160,19 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
         _ => value.unwrap_or(p.dock_blur) * p.blur / 100,
     };
     drop(store);
-    rt.dock_handle.update(move |dock, _| match label {
+    rt.windows.dock_handle.update(move |dock, _| match label {
         Size => dock.set_base_icon_size_dip(next as f32),
         Zoom => dock.set_max_scale(next as f32 / 100.0),
         _ => dock.blur_percent = next,
     });
     if let Some(blur) = popover_blur {
         let visible = rt.is_popover_open();
-        rt.popover_handle.update_if(move |pop, _| {
+        rt.windows.popover_handle.update_if(move |pop, _| {
             let changed = pop.blur_percent != blur;
             pop.blur_percent = blur;
             visible && changed
         });
-        if let Some(gallery) = std::sync::OnceLock::get(&rt.widget_gallery) {
+        if let Some(gallery) = std::sync::OnceLock::get(&rt.windows.widget_gallery) {
             gallery.update(move |g, _| {
                 g.blur_percent = blur;
             });
@@ -524,10 +524,10 @@ pub fn window_spec(
     let weak = Arc::downgrade(runtime);
     let pop_ref = Arc::downgrade(pop);
     let spot_ref = Arc::downgrade(spot);
-    let _ = runtime.new_settings_cb.set(Arc::new(move |page| {
+    let _ = runtime.hooks.new_settings_cb.set(Arc::new(move |page| {
         let (Some(rt), Some(pop), Some(spot)) = (weak.upgrade(), pop_ref.upgrade(), spot_ref.upgrade())
             else { return };
-        let ui = rt.menubar_handle.clone();
+        let ui = rt.windows.menubar_handle.clone();
         ui.update_if(move |_, _| {
             let spec = settings_spec(&rt, &pop, &spot, true, page, false);
             rune::open_window(spec).focus();
@@ -613,7 +613,7 @@ fn build_initial_settings_state(
         archive_recommend_prompt,
         on_recording_changed: Some(Arc::new(move |action| {
             if let Some(rt) = rec_rt.upgrade()
-                && let Some(cb) = OnceLock::get(&rt.shortcut_recording_cb)
+                && let Some(cb) = OnceLock::get(&rt.hooks.shortcut_recording_cb)
             {
                 cb(action);
             }
@@ -701,7 +701,7 @@ fn settings_spec(
                     );
                     standalone::register_focus_window(handle.key(), hwnd);
                     if let Some(rt) = rt_open.upgrade() {
-                        let mut windows = rt.settings_windows.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut windows = rt.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner());
                         windows.remove(&prev);
                         windows.insert(hwnd, live.clone());
                         drop(windows);
@@ -719,9 +719,9 @@ fn settings_spec(
                     standalone::unregister_focus_window(handle.key(), prev);
                     shell_win32::unregister_own_app_window(prev);
                     if let Some(rt) = rt_rel.upgrade() {
-                        rt.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).remove(&prev);
+                        rt.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).remove(&prev);
                         rt.notify_stage_manager_own_app_closed(prev);
-                        if let Some(cb) = OnceLock::get(&rt.shortcut_recording_cb) {
+                        if let Some(cb) = OnceLock::get(&rt.hooks.shortcut_recording_cb) {
                             cb(None);
                         }
                         if !rt.is_onboarding_completed() {
@@ -736,7 +736,7 @@ fn settings_spec(
             });
     }
     let initial_font = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -751,10 +751,10 @@ fn settings_spec(
         handle.update(move |_, tx| tx.set_font_families(font, "Consolas"));
     }
     if primary {
-        let _ = runtime.settings_window.set(handle);
+        let _ = runtime.windows.settings_window.set(handle);
     }
     let mut opts = standalone::options(runtime, settings_window::SIZE, (760., 440.), visible, 0);
-    let count = runtime.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let count = runtime.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).len();
     let key = window_key("settings", primary, count, &mut opts);
     WindowSpec::from_app(key, app).options(opts)
 }
@@ -817,7 +817,7 @@ fn wire_tray_launchers(
             "monitor" | "monitor:cpu" | "monitor:memory" | "monitor:network" | "monitor:disk" => {
                 let use_monitor = {
                     let store = runtime
-                        .settings_store
+                        .stores.settings_store
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     let mon = &store.settings().preferences.nano_monitor;
@@ -840,7 +840,7 @@ fn wire_tray_launchers(
             }
             path => {
                 let allowed = runtime
-                    .settings_store
+                    .stores.settings_store
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .settings()

@@ -4,7 +4,7 @@ use shell_win32::ShellSettings;
 
 impl ShellRuntime {
     pub fn notifications_enabled(&self) -> bool {
-        self.settings_store
+        self.stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -17,7 +17,7 @@ impl ShellRuntime {
         let after = &cfg.preferences;
         if !before.auto_widgets
             && after.auto_widgets
-            && let Some(populate) = std::sync::OnceLock::get(&self.populate_empty_desktop)
+            && let Some(populate) = std::sync::OnceLock::get(&self.hooks.populate_empty_desktop)
         {
             populate();
         }
@@ -29,19 +29,19 @@ impl ShellRuntime {
             if !after.media {
                 if !island_media_after {
                     *self
-                        .last_media_playback
+                        .telemetry.last_media_playback
                         .write()
                         .unwrap_or_else(|e| e.into_inner()) = Default::default();
                 }
                 *self
-                    .last_media_status
+                    .telemetry.last_media_status
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = Default::default();
             }
         }
         if before.hardware != after.hardware && !after.hardware {
             let mut status = self
-                .last_system_status
+                .telemetry.last_system_status
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             status.cpu_usage_percent = None;
@@ -53,7 +53,7 @@ impl ShellRuntime {
             self.notify_status_worker();
         }
         if before.notifications != after.notifications
-            && let Some(sync) = std::sync::OnceLock::get(&self.notification_service_sync)
+            && let Some(sync) = std::sync::OnceLock::get(&self.hooks.notification_service_sync)
         {
             sync();
         }
@@ -63,7 +63,7 @@ impl ShellRuntime {
             || before.bluetooth_alert != after.bluetooth_alert;
         if filters_changed {
             let items = self
-                .last_notifications
+                .telemetry.last_notifications
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .items
@@ -103,7 +103,7 @@ impl ShellRuntime {
             || previous.glass_style != cfg.glass_style
             || previous.notification_frosted_cards != cfg.notification_frosted_cards
             || previous.hidden_notification_widgets != cfg.hidden_notification_widgets)
-            && let Some(refresh) = std::sync::OnceLock::get(&self.refresh_service_panels)
+            && let Some(refresh) = std::sync::OnceLock::get(&self.hooks.refresh_service_panels)
         {
             refresh();
         }

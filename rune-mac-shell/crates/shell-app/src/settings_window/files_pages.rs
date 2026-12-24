@@ -284,13 +284,13 @@ mod tests {
         let (runtime, cleanup) = build_headless_runtime("persist");
         let synced: Arc<Mutex<Vec<NanoFilesPreferences>>> = Arc::new(Mutex::new(Vec::new()));
         let synced_cb = Arc::clone(&synced);
-        let _ = runtime.files_prefs_sync_cb.set(Arc::new(move |prefs| {
+        let _ = runtime.hooks.files_prefs_sync_cb.set(Arc::new(move |prefs| {
             synced_cb.lock().unwrap().push(prefs.clone());
         }));
 
         let opened: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
         let opened_cb = Arc::clone(&opened);
-        let _ = runtime.open_files_cb.set(Arc::new(move |path| {
+        let _ = runtime.hooks.open_files_cb.set(Arc::new(move |path| {
             opened_cb.lock().unwrap().push(path);
         }));
 
@@ -342,7 +342,7 @@ mod tests {
 
         // Seed custom bookmarks, remove one, then reset all via FilesResetBookmarks.
         {
-            let mut store = runtime.settings_store.lock().unwrap();
+            let mut store = runtime.stores.settings_store.lock().unwrap();
             let mut cfg = store.settings().clone();
             cfg.preferences.files.custom_bookmarks =
                 vec![r"C:\Projects".into(), r"D:\Archive".into()];

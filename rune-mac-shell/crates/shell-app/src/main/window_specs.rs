@@ -381,7 +381,7 @@ fn handle_menubar_window_created(
     let (dw, dh) = live_layout.dock_size_dip;
     let scale_f32 = live_layout.scale as f32;
     let rt_dock_sync = Arc::clone(rt_menu_created);
-    rt_menu_created.dock_handle.update(move |ds, _| {
+    rt_menu_created.windows.dock_handle.update(move |ds, _| {
         if is_active_dock {
             ds.set_pixel_scale(scale_f32);
             ds.set_monitor_width_dip(mw);
@@ -389,7 +389,7 @@ fn handle_menubar_window_created(
             rt_dock_sync.sync_dock_live_hit_snapshot(ds);
         }
     });
-    rt_menu_created.menubar_handle.update(move |mb, _| {
+    rt_menu_created.windows.menubar_handle.update(move |mb, _| {
         let prev_id = mb.monitor_id;
         mb.monitor_id = primary_hmon;
         shell_ui::menubar::migrate_menubar_trigger_rects(prev_id, primary_hmon);
@@ -428,7 +428,7 @@ fn handle_menubar_window_created(
             hwnd,
             primary_hmon,
             live_layout,
-            rt_menu_created.menubar_handle.clone(),
+            rt_menu_created.windows.menubar_handle.clone(),
             on_display_change,
             hover_for_mb,
             rt_menu_created,
@@ -473,7 +473,7 @@ fn create_menubar_display_change_callback(
         shell_win32::explorer_guard::notify_display_topology_changed();
         let rt_bar = Arc::clone(&rt_ui);
         let reason = format!("wm:{kind:?}");
-        rt_bar.menubar_handle.update(move |mb_state, _| {
+        rt_bar.windows.menubar_handle.update(move |mb_state, _| {
             let _stage = enter_ui_stage(UiStage::DisplayChange);
             apply_live_display_layout(
                 mb_state, hwnd, &rt_ui, &mc_ui, &dc_ui, &pop_ui, &sp_ui, &apps_ui, &reason,
@@ -508,7 +508,7 @@ fn build_dock_window_spec(
                 let (dw, dh) = live_layout.dock_size_dip;
                 let scale_f32 = live_layout.scale as f32;
                 let rt_dock_sync = Arc::clone(&rt_dock_created);
-                rt_dock_created.dock_handle.update(move |ds, _| {
+                rt_dock_created.windows.dock_handle.update(move |ds, _| {
                     ds.set_pixel_scale(scale_f32);
                     ds.set_monitor_width_dip(mw);
                     ds.set_window_size(dw, dh);

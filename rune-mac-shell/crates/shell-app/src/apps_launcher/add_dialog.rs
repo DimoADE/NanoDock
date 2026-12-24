@@ -91,7 +91,7 @@ pub(crate) fn add_apps_dialog_spec(runtime: &Arc<ShellRuntime>, visible: bool) -
                 }
             });
     }
-    let _ = runtime.add_apps_dialog.set(app.handle());
+    let _ = runtime.windows.add_apps_dialog.set(app.handle());
     rune::WindowSpec::from_app("add_apps_dialog", app)
         .options(dialog_window_options(runtime, SIZE, visible))
         .boxed()

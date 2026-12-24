@@ -47,7 +47,7 @@ impl ShellRuntime {
         use shell_win32::dock_store::launchpad_layout::{FILE_NAME, Layout};
         self.close_apps_launcher();
         let layout_path = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .path()
@@ -57,25 +57,25 @@ impl ShellRuntime {
             .map_err(|e| e.to_string())?;
         {
             let mut tray = self
-                .tray_layout_store
+                .stores.tray_layout_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             tray.set_config(Default::default());
             tray.save_sync().map_err(|e| e.to_string())?;
         }
-        self.recent_store
+        self.stores.recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear()
             .map_err(|e| e.to_string())?;
-        self.apps_recent_store
+        self.stores.apps_recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear()
             .map_err(|e| e.to_string())?;
         {
             let mut overrides = self
-                .icon_override_store
+                .stores.icon_override_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for id in overrides.entries().keys().cloned().collect::<Vec<_>>() {
@@ -84,7 +84,7 @@ impl ShellRuntime {
             self.icon_store.set_utility_icons(&overrides);
         }
         {
-            let mut pins = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pins = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
             for pin in pins.pins().to_vec() {
                 if !shell_ui::is_virtual_apps_launcher_id(&pin.app_id) {
                     pins.unpin_app(&pin.app_id).map_err(|e| e.to_string())?;

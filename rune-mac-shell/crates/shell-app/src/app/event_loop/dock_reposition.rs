@@ -50,7 +50,7 @@ fn dispatch_dock_reposition_with_post_action(
     if next_hidden {
         let rt_snap = Arc::clone(runtime);
         let dc_ui = Arc::clone(dock_compositor);
-        runtime.dock_handle.update(move |state, tx| {
+        runtime.windows.dock_handle.update(move |state, tx| {
             if !rt_snap.dock_currently_hidden.load(Ordering::Acquire) {
                 return;
             }
@@ -66,7 +66,7 @@ fn dispatch_dock_reposition_with_post_action(
     if runtime.is_dock_popover_open() {
         let rt_close = Arc::clone(runtime);
         let pop_ui = Arc::clone(popovers);
-        runtime.dock_handle.update(move |_, _| {
+        runtime.windows.dock_handle.update(move |_, _| {
             if rt_close.is_dock_popover_open()
                 && let Ok(mut ctrl) = pop_ui.try_lock()
             {

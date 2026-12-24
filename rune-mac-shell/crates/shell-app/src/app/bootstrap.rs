@@ -859,7 +859,7 @@ pub(crate) fn enqueue_volume_hud_show(
     let hud_ref = Arc::clone(volume_hud);
     let rt_hud = Arc::clone(runtime);
     let shown_ms = monotonic_now_ms();
-    runtime.menubar_handle.update_if(move |_, _| {
+    runtime.windows.menubar_handle.update_if(move |_, _| {
         if !rt_hud.is_control_center_open()
             && let Ok(mut hud) = hud_ref.lock()
         {
@@ -881,7 +881,7 @@ pub(crate) fn push_control_center_update_if_open(
     {
         let rt_cc = Arc::clone(runtime);
         let pop_cc = Arc::clone(popovers);
-        runtime.popover_handle.update(move |state, _| {
+        runtime.windows.popover_handle.update(move |state, _| {
             let _stage = enter_ui_stage(UiStage::StatusApply);
             rt_cc.cc_ui_pending.store(false, Ordering::Release);
             if let Ok(mut ctrl) = pop_cc.try_lock() {
@@ -910,7 +910,7 @@ pub(crate) fn push_notification_center_update_if_open(
     if runtime.is_notification_center_open() {
         let rt_nc = Arc::clone(runtime);
         let pop_nc = Arc::clone(popovers);
-        runtime.popover_handle.update(move |state, _| {
+        runtime.windows.popover_handle.update(move |state, _| {
             let _stage = enter_ui_stage(UiStage::StatusApply);
             if let Ok(mut ctrl) = pop_nc.try_lock() {
                 ctrl.refresh_open_notification_center_in_place_with_state(
@@ -929,7 +929,7 @@ pub(crate) fn push_notification_center_update_if_open(
             if rt_warm.is_notification_center_open() {
                 let rt_ui = Arc::clone(&rt_warm);
                 let pop_ui = Arc::clone(&pop_warm);
-                rt_warm.popover_handle.update(move |state, _| {
+                rt_warm.windows.popover_handle.update(move |state, _| {
                     if let Ok(mut ctrl) = pop_ui.try_lock() {
                         ctrl.refresh_open_notification_center_in_place_with_state(
                             Some(state),

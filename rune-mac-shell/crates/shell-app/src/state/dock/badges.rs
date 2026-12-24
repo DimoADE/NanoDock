@@ -115,13 +115,13 @@ impl ShellRuntime {
             return changed;
         }
 
-        let mut seen = self.badge_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.stores.badge_seen.lock().unwrap_or_else(|e| e.into_inner());
         let toasts = self
-            .latest_toasts
+            .telemetry.latest_toasts
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let wpn_badges = self
-            .latest_wpn_badges
+            .telemetry.latest_wpn_badges
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let trays = self.tray_entries_snapshot();
@@ -188,7 +188,7 @@ impl ShellRuntime {
             return;
         }
         let prefs = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -201,7 +201,7 @@ impl ShellRuntime {
             next_badges.retain(|item| prefs.allows_notification(&item.app_id, ""));
             {
                 let mut guard = self
-                    .latest_wpn_badges
+                    .telemetry.latest_wpn_badges
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 *guard = next_badges;
@@ -217,7 +217,7 @@ impl ShellRuntime {
             return;
         }
         let prefs = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -230,7 +230,7 @@ impl ShellRuntime {
         next_badges.retain(|item| prefs.allows_notification(&item.app_id, ""));
         {
             let mut guard = self
-                .latest_wpn_badges
+                .telemetry.latest_wpn_badges
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if *guard == next_badges {
@@ -251,7 +251,7 @@ impl ShellRuntime {
             return;
         }
         let prefs = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
@@ -292,7 +292,7 @@ impl ShellRuntime {
             }
         };
         if let Some(counts) = updated_counts {
-            self.dock_handle
+            self.windows.dock_handle
                 .update_if(move |state, _| state.sync_unread_counts_by_app_id(&counts));
             self.wake_dock_surface();
         }
@@ -301,7 +301,7 @@ impl ShellRuntime {
     fn apply_latest_toasts_to_dock_badges(&self, next_toasts: Vec<ActionCenterToast>) {
         {
             let mut guard = self
-                .latest_toasts
+                .telemetry.latest_toasts
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             *guard = next_toasts;
@@ -315,7 +315,7 @@ impl ShellRuntime {
         let prev = self.use_dark_running_dots.load(Ordering::Acquire);
         let next = next_dark_running_dots_for_luma(prev, mean_luma);
         self.use_dark_running_dots.store(next, Ordering::Release);
-        self.dock_handle.update_if(move |state, _| {
+        self.windows.dock_handle.update_if(move |state, _| {
             let before = state.use_dark_running_dots;
             let after = state.update_running_dot_contrast_for_luma(mean_luma);
             before != after

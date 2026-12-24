@@ -58,7 +58,7 @@ pub(crate) fn display_layout_needs_refresh(runtime: &ShellRuntime) -> bool {
     if dock_hwnd != 0 {
         let prev_dock = runtime.current_dock_layout();
         let active_dock_hmon = runtime.active_dock_monitor();
-        let preferred=runtime.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.monitor;
+        let preferred=runtime.stores.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.monitor;
         let selected=(!runtime.separate_spaces_enabled()).then(||topo.monitors().get(preferred as usize)).flatten().copied();
         if let Some(resolved) = selected.or_else(||topo.resolve_active_dock_monitor(
             active_dock_hmon,
@@ -141,7 +141,7 @@ pub(crate) fn apply_live_display_layout(
     let menubar_drift = hwnd_rect_drifted(hwnd, new_layout.menubar_rect_px());
 
     let cur_dock_hmon = rt_ui.active_dock_monitor();
-    let preferred=rt_ui.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.monitor;
+    let preferred=rt_ui.stores.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().preferences.monitor;
     let resolved_dock_desc = if separate_spaces {
         topo.resolve_active_dock_monitor(cur_dock_hmon,dock_pos,true)
     } else {topo.monitors().get(preferred as usize).or_else(||topo.primary()).copied()};

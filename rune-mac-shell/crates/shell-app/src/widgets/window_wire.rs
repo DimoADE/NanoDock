@@ -269,7 +269,7 @@ pub fn init_desktop_widgets_surface(
                     );
                 }
             }
-            let auto_add = runtime.settings_store.lock().unwrap_or_else(|e| e.into_inner())
+            let auto_add = runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner())
                 .settings().preferences.auto_widgets;
             if auto_add {
                 c.populate_empty_desktop(runtime);
@@ -283,7 +283,7 @@ pub fn init_desktop_widgets_surface(
         register_widgets_controller(runtime, &ctrl);
         let weak_ctrl = Arc::downgrade(&ctrl);
         let weak_runtime = Arc::downgrade(runtime);
-        let _ = runtime.populate_empty_desktop.set(Arc::new(move || {
+        let _ = runtime.hooks.populate_empty_desktop.set(Arc::new(move || {
             if let (Some(controller), Some(rt)) = (weak_ctrl.upgrade(), weak_runtime.upgrade()) {
                 controller.lock().unwrap_or_else(|e| e.into_inner()).populate_empty_desktop(&rt);
             }

@@ -5,6 +5,7 @@ use crate::motion::{
 };
 use crate::tokens::{CC_PAD_DIP, WINDOW_FAN_MAX_CARDS};
 
+use super::PopoverActiveRuntime;
 use super::super::stack_editor::stack_editor_size_dip;
 use super::super::window_fan_layout::{animated_card_pose, compute_window_fan_arc_layout};
 use super::content::PopoverContent;
@@ -53,25 +54,29 @@ impl PopoverState {
     /// Synchronizes all [`WindowFanCardLive`] handles to the current spring positions.
     /// Returns `true` if the live-slot vector length changed and requires a tree rebuild to bind.
     pub(crate) fn sync_window_fan_live_handles(&mut self) -> bool {
-        let PopoverContent::WindowFan { ref windows, .. } = self.content else {
-            let had = !self.window_fan_live.is_empty();
-            self.window_fan_live.clear();
-            return had;
+        let (PopoverContent::WindowFan { windows, .. }, PopoverActiveRuntime::WindowFan(rt)) =
+            (&self.content, &mut self.active_runtime)
+        else {
+            if let PopoverActiveRuntime::WindowFan(rt) = &mut self.active_runtime {
+                let had = !rt.live.is_empty();
+                rt.live.clear();
+                return had;
+            }
+            return false;
         };
         let count = windows.len().min(WINDOW_FAN_MAX_CARDS);
-        let len_changed = self.window_fan_live.len() != count;
+        let len_changed = rt.live.len() != count;
         if len_changed {
-            self.window_fan_live
-                .resize_with(count, WindowFanCardLive::default);
+            rt.live.resize_with(count, WindowFanCardLive::default);
         }
         if count == 0 {
             return len_changed;
         }
         let visible = &windows[..count];
         let layout = compute_window_fan_arc_layout(visible);
-        let open_t = self.window_fan_open.pos;
-        for (idx, live) in self.window_fan_live.iter().enumerate() {
-            let lift = self.window_fan_lifts.get(idx).map_or(0.0, |s| s.pos);
+        let open_t = rt.open.pos;
+        for (idx, live) in rt.live.iter().enumerate() {
+            let lift = rt.lifts.get(idx).map_or(0.0, |s| s.pos);
             let (pose, alpha) = animated_card_pose(&layout, idx, open_t, lift);
             let left = pose.center_x - pose.width * 0.5;
             let top = pose.center_y - pose.height;
@@ -83,13 +88,18 @@ impl PopoverState {
         len_changed
     }
 
-    /// Synchronizes all [`StackEditorSlotLive`] handles to `self.stack_editor_scroll.pos`.
+    /// Synchronizes all [`StackEditorSlotLive`] handles to the stack editor carousel spring.
     /// Returns `true` if a new live entry was inserted and requires a tree rebuild to bind.
     pub(crate) fn sync_stack_editor_live_handles(&mut self) -> bool {
-        let PopoverContent::StackEditor(ref ed) = self.content else {
-            let had = !self.stack_editor_live.is_empty();
-            self.stack_editor_live.clear();
-            return had;
+        let (PopoverContent::StackEditor(ed), PopoverActiveRuntime::StackEditor(rt)) =
+            (&self.content, &mut self.active_runtime)
+        else {
+            if let PopoverActiveRuntime::StackEditor(rt) = &mut self.active_runtime {
+                let had = !rt.live.is_empty();
+                rt.live.clear();
+                return had;
+            }
+            return false;
         };
         let mut inserted = false;
         let (panel_w, panel_h) = stack_editor_size_dip(ed);
@@ -103,10 +113,10 @@ impl PopoverState {
         let disp_h = raw_h * fit_scale;
         let stride = disp_h + 46.0;
         let base_top = ((well_h - disp_h) * 0.5 - 10.0).max(18.0);
-        let scroll_pos = self.stack_editor_scroll.pos;
+        let scroll_pos = rt.scroll.pos;
         let card_x = (well_w - disp_w) * 0.5;
 
-        self.stack_editor_live
+        rt.live
             .retain(|id, _| ed.entries.iter().any(|e| e.instance_id == *id));
 
         for (idx, entry) in ed.entries.iter().enumerate() {
@@ -120,13 +130,10 @@ impl PopoverState {
             } else {
                 (0.0, 0.0)
             };
-            let live = self
-                .stack_editor_live
-                .entry(entry.instance_id)
-                .or_insert_with(|| {
-                    inserted = true;
-                    StackEditorSlotLive::default()
-                });
+            let live = rt.live.entry(entry.instance_id).or_insert_with(|| {
+                inserted = true;
+                StackEditorSlotLive::default()
+            });
             live.rect
                 .snap([card_x + dx, card_y + dy, disp_w, disp_h + 26.0]);
             live.scale.snap(slot_scale);
@@ -136,9 +143,11 @@ impl PopoverState {
     }
 
     pub(crate) fn step_stack_editor_spring(&mut self, dt: f32) -> (bool, bool) {
-        let prev_visible_mask = match &self.content {
-            PopoverContent::StackEditor(ed) if !self.stack_editor_scroll.settled => {
-                let pos = self.stack_editor_scroll.pos;
+        let prev_visible_mask = match (&self.content, &self.active_runtime) {
+            (PopoverContent::StackEditor(ed), PopoverActiveRuntime::StackEditor(rt))
+                if !rt.scroll.settled =>
+            {
+                let pos = rt.scroll.pos;
                 let mut vis = Vec::with_capacity(ed.entries.len());
                 for (idx, entry) in ed.entries.iter().enumerate() {
                     if (idx as f32 - pos).abs() <= 1.7 {
@@ -150,15 +159,19 @@ impl PopoverState {
             _ => return (false, false),
         };
 
-        let moved = self.stack_editor_scroll.step_with_motion(
-            SPRING_STACK_EDITOR_CAROUSEL,
-            dt,
-            self.reduce_motion,
-        );
-        let settled = self.stack_editor_scroll.settled;
-        let next_visible_mask = match &self.content {
-            PopoverContent::StackEditor(ed) => {
-                let pos = self.stack_editor_scroll.pos;
+        let reduce_motion = self.reduce_motion;
+        let (moved, settled) = {
+            let Some(rt) = self.stack_editor_runtime_mut() else {
+                return (false, false);
+            };
+            let moved =
+                rt.scroll
+                    .step_with_motion(SPRING_STACK_EDITOR_CAROUSEL, dt, reduce_motion);
+            (moved, rt.scroll.settled)
+        };
+        let next_visible_mask = match (&self.content, &self.active_runtime) {
+            (PopoverContent::StackEditor(ed), PopoverActiveRuntime::StackEditor(rt)) => {
+                let pos = rt.scroll.pos;
                 let mut vis = Vec::with_capacity(ed.entries.len());
                 for (idx, entry) in ed.entries.iter().enumerate() {
                     if (idx as f32 - pos).abs() <= 1.7 {
@@ -179,58 +192,58 @@ impl PopoverState {
         if !matches!(self.content, PopoverContent::WindowFan { .. }) {
             return (false, false);
         }
-        let open_moving = !self.window_fan_open.settled;
-        let lift_moving = self.window_fan_lifts.iter().any(|s| !s.settled);
-        if !open_moving && !lift_moving {
-            if self.window_fan_hovered.is_none()
-                && self
-                    .window_fan_top
-                    .is_some_and(|i| self.window_fan_lifts.get(i).is_none_or(|s| s.pos <= 0.005))
+        let reduce_motion = self.reduce_motion;
+        let (changed, topology_changed, still_active) = {
+            let Some(rt) = self.window_fan_runtime_mut() else {
+                return (false, false);
+            };
+            let open_moving = !rt.open.settled;
+            let lift_moving = rt.lifts.iter().any(|s| !s.settled);
+            if !open_moving && !lift_moving {
+                if rt.hovered.is_none()
+                    && rt
+                        .top
+                        .is_some_and(|i| rt.lifts.get(i).is_none_or(|s| s.pos <= 0.005))
+                {
+                    rt.top = None;
+                    return (true, false);
+                }
+                return (false, false);
+            }
+            let step_dt = if rt.last_step_now > 0.0 && now > rt.last_step_now {
+                (now - rt.last_step_now).clamp(1.0 / 360.0, 0.05) as f32
+            } else {
+                fallback_dt
+            };
+            let mut changed = false;
+            if open_moving {
+                changed |= rt
+                    .open
+                    .step_with_motion(SPRING_WINDOW_FAN_OPEN, step_dt, reduce_motion);
+            }
+            for spring in &mut rt.lifts {
+                if !spring.settled {
+                    changed |=
+                        spring.step_with_motion(SPRING_WINDOW_FAN_LIFT, step_dt, reduce_motion);
+                }
+            }
+            rt.last_step_now = now;
+            let mut topology_changed = false;
+            if rt.hovered.is_none()
+                && rt
+                    .top
+                    .is_some_and(|i| rt.lifts.get(i).is_none_or(|s| s.pos <= 0.005))
             {
-                self.window_fan_top = None;
-                return (true, false);
+                rt.top = None;
+                topology_changed = true;
             }
-            return (false, false);
-        }
-        let step_dt = if self.window_fan_last_step_now > 0.0 && now > self.window_fan_last_step_now
-        {
-            (now - self.window_fan_last_step_now).clamp(1.0 / 360.0, 0.05) as f32
-        } else {
-            fallback_dt
+            let still_active = !rt.open.settled || rt.lifts.iter().any(|s| !s.settled);
+            if !still_active {
+                rt.last_step_now = 0.0;
+            }
+            (changed, topology_changed, still_active)
         };
-        let mut changed = false;
-        if open_moving {
-            changed |= self.window_fan_open.step_with_motion(
-                SPRING_WINDOW_FAN_OPEN,
-                step_dt,
-                self.reduce_motion,
-            );
-        }
-        for spring in &mut self.window_fan_lifts {
-            if !spring.settled {
-                changed |= spring.step_with_motion(
-                    SPRING_WINDOW_FAN_LIFT,
-                    step_dt,
-                    self.reduce_motion,
-                );
-            }
-        }
-        self.window_fan_last_step_now = now;
-        let mut topology_changed = false;
-        if self.window_fan_hovered.is_none()
-            && self
-                .window_fan_top
-                .is_some_and(|i| self.window_fan_lifts.get(i).is_none_or(|s| s.pos <= 0.005))
-        {
-            self.window_fan_top = None;
-            topology_changed = true;
-        }
         let handles_changed = self.sync_window_fan_live_handles();
-        let still_active =
-            !self.window_fan_open.settled || self.window_fan_lifts.iter().any(|s| !s.settled);
-        if !still_active {
-            self.window_fan_last_step_now = 0.0;
-        }
         // Intermediate spring frames push pure-f32 Live rect/rotation/scale/opacity handles via
         // `tx.live_only()` with zero tree rebuild; rebuild only on paint-order change, handle
         // allocation, or final settle.

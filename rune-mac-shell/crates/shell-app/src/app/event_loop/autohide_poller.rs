@@ -302,7 +302,7 @@ fn tick_hot_corners(
     let rt = Arc::clone(&svc.runtime);
     let popovers = Arc::clone(&svc.popovers);
     let spotlight = Arc::clone(&svc.spotlight);
-    svc.runtime.menubar_handle.update_if(move |_, _| {
+    svc.runtime.windows.menubar_handle.update_if(move |_, _| {
         if rt.is_screenshot_yield_active() { return false; }
         match action {
             HotCornerAction::Off => (),
@@ -631,7 +631,7 @@ fn poll_display_change_burst(
             let pop_ui = Arc::clone(&svc.popovers);
             let sp_ui = Arc::clone(&svc.spotlight);
             let apps_ui = Arc::clone(&svc.apps_launcher);
-            svc.runtime.menubar_handle.update(move |mb_state, _| {
+            svc.runtime.windows.menubar_handle.update(move |mb_state, _| {
                 let _stage = enter_ui_stage(UiStage::DisplayChange);
                 apply_live_display_layout(
                     mb_state,
@@ -674,7 +674,7 @@ fn poll_hud_expiry_and_hot_actions(svc: &PollerServices) -> bool {
             .runtime
             .has_due_multi_monitor_reconcile(monotonic_now_ms())
     {
-        svc.runtime.dock_handle.wake();
+        svc.runtime.windows.dock_handle.wake();
         svc.runtime.wake_dock_surface();
     }
 
@@ -683,7 +683,7 @@ fn poll_hud_expiry_and_hot_actions(svc: &PollerServices) -> bool {
     if svc.volume_hud_visible.load(Ordering::Acquire) {
         let now_mono = monotonic_now_ms();
         let hud_ref = Arc::clone(&svc.volume_hud);
-        svc.runtime.menubar_handle.update_if(move |state, _| {
+        svc.runtime.windows.menubar_handle.update_if(move |state, _| {
             let expired =
                 now_mono >= state.volume_hud_deadline_ms || !state.tick_volume_hud(now_mono);
             if expired {

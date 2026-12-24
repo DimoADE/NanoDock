@@ -15,7 +15,7 @@ fn dock_blur_is_a_general_slider_and_respects_global_blur_after_reload() {
     )));
     runtime.change_preference(Change::Set(Label::DockBlur, 64)).unwrap();
     runtime.change_preference(Change::Set(Label::Blur, 75)).unwrap();
-    let path = runtime.settings_store.lock().unwrap().path().to_owned();
+    let path = runtime.stores.settings_store.lock().unwrap().path().to_owned();
     let stored = ShellSettingsStore::load_or_default_at(path);
     assert_eq!(stored.settings().preferences.dock_blur, 64);
     assert_eq!(stored.settings().preferences.effective_dock_blur(), 48);
@@ -29,7 +29,7 @@ fn dock_menu_preferences_round_trip_and_reset_without_changing_other_settings() 
     let fixture = build_p2_runtime("dock_menu_layout", vec![], vec![]);
     let runtime = &fixture.runtime;
     let (original, path) = {
-        let store = runtime.settings_store.lock().unwrap();
+        let store = runtime.stores.settings_store.lock().unwrap();
         (store.settings().clone(), store.path().to_owned())
     };
     runtime.change_preference(Change::EditDockMenu("apps:open", DockMenuEdit::Visible(false))).unwrap();
@@ -37,7 +37,7 @@ fn dock_menu_preferences_round_trip_and_reset_without_changing_other_settings() 
     runtime.change_preference(Change::EditDockMenu("apple:desktop", DockMenuEdit::Up)).unwrap();
     let stored = ShellSettingsStore::load_or_default_at(path.clone());
     let saved = &stored.settings().preferences.dock_menu;
-    assert_eq!(*saved, runtime.settings_store.lock().unwrap().settings().preferences.dock_menu);
+    assert_eq!(*saved, runtime.stores.settings_store.lock().unwrap().settings().preferences.dock_menu);
     let items = build_dock_menu(UiLocale::EnUs, saved, DockMenuState::default());
     assert_eq!(items[0].effective_id(false), Some("apple:desktop"));
     assert!(items.iter().any(|item| item.effective_id(false) == Some("dock_cfg:autohide")));
@@ -52,7 +52,7 @@ fn settings_apply_badges_and_layout_immediately_and_reload_from_disk() {
 
     let fixture = build_p2_runtime("live_preferences", vec![], vec![]);
     let runtime = &fixture.runtime;
-    let path = runtime.settings_store.lock().unwrap().path().to_owned();
+    let path = runtime.stores.settings_store.lock().unwrap().path().to_owned();
     runtime.change_preference(Change::Set(Label::Badges, 0)).unwrap();
     assert!(!runtime.dock_badges_enabled());
     runtime.change_preference(Change::Set(Label::Size, 56)).unwrap();

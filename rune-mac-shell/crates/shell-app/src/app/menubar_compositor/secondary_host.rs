@@ -86,7 +86,7 @@ impl<'a> SecondarySpawnSnapshot<'a> {
         let primary_hmon = shell_rt.primary_monitor_id();
         let (tray_background, blur_percent, monitor_icon) = {
             let store = shell_rt
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let p = &store.settings().preferences;
@@ -105,7 +105,7 @@ impl<'a> SecondarySpawnSnapshot<'a> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             last_sys: shell_rt
-                .last_system_status
+                .telemetry.last_system_status
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),

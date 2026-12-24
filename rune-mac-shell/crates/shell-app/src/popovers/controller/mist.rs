@@ -30,7 +30,7 @@ fn resolve_center_mist_style(runtime: Option<&ShellRuntime>) -> CenterMistStyle 
     let dark = rt.effective_dark_theme();
     let (frosted, tinted, blur_percent) = {
         let store = rt
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let cfg = store.settings();

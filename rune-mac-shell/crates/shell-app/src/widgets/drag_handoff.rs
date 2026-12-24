@@ -170,7 +170,7 @@ fn handle_drag_move(
         true
     };
 
-    runtime.popover_handle.update_if(move |st, _| {
+    runtime.windows.popover_handle.update_if(move |st, _| {
         let mut changed = st.set_drag_out_dimmed(!inside);
         if let PopoverContent::StackEditor(ed) = &mut st.content
             && ed.drag_outside != !inside
@@ -268,7 +268,7 @@ fn handle_drag_drop(
         true
     };
 
-    runtime.popover_handle.update(|st, _| {
+    runtime.windows.popover_handle.update(|st, _| {
         st.set_drag_out_dimmed(false);
         if let PopoverContent::StackEditor(ed) = &mut st.content {
             ed.drag_active_instance = None;
@@ -324,7 +324,7 @@ fn handle_drag_drop(
                     pop.close(runtime);
                 }
             } else if let Some(ed) = next_ed {
-                runtime.popover_handle.update(move |st, _| {
+                runtime.windows.popover_handle.update(move |st, _| {
                     if let PopoverContent::StackEditor(cur) = &mut st.content {
                         cur.active_index = ed.active_index;
                         cur.smart_rotate = ed.smart_rotate;
@@ -341,7 +341,7 @@ fn handle_drag_cancel(runtime: &Arc<ShellRuntime>, popovers: &Arc<Mutex<PopoverC
     if let Ok(mut pop) = popovers.lock() {
         pop.set_dismiss_guard_override(false, runtime);
     }
-    runtime.popover_handle.update(|st, _| {
+    runtime.windows.popover_handle.update(|st, _| {
         st.set_drag_out_dimmed(false);
         if let PopoverContent::StackEditor(ed) = &mut st.content {
             ed.drag_active_instance = None;

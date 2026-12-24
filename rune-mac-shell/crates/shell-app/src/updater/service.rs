@@ -177,7 +177,7 @@ fn sleep_interruptible(stop_flag: &AtomicBool, total: Duration) -> bool {
 
 fn is_auto_check_enabled(runtime: &ShellRuntime) -> bool {
     runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -187,7 +187,7 @@ fn is_auto_check_enabled(runtime: &ShellRuntime) -> bool {
 
 fn is_auto_install_enabled(runtime: &ShellRuntime) -> bool {
     runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -197,7 +197,7 @@ fn is_auto_install_enabled(runtime: &ShellRuntime) -> bool {
 
 fn skipped_version(runtime: &ShellRuntime) -> String {
     runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -215,7 +215,7 @@ pub(crate) fn set_auto_install_updates(
 ) -> Result<(), String> {
     let changed = {
         let mut store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut cfg = store.settings().clone();
@@ -247,7 +247,7 @@ fn record_pending_update_version(runtime: &ShellRuntime, target_version: &str) {
     }
     let updated = {
         let mut store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut cfg = store.settings().clone();
@@ -303,7 +303,7 @@ pub(crate) fn evaluate_post_update_notice(
 fn check_and_notify_post_update(runtime: &ShellRuntime) {
     let (last_seen, pending_target) = {
         let store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prefs = &store.settings().preferences;
@@ -319,7 +319,7 @@ fn check_and_notify_post_update(runtime: &ShellRuntime) {
     if should_persist {
         let saved = {
             let mut store = runtime
-                .settings_store
+                .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut cfg = store.settings().clone();
@@ -663,7 +663,7 @@ pub fn skip_available_version(runtime: &ShellRuntime) -> Result<(), String> {
 
     {
         let mut store = runtime
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut cfg = store.settings().clone();

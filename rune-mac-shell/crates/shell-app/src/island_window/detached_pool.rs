@@ -312,7 +312,7 @@ fn handle_detached_frame_drawn(
         }
     } else if queue_pending_backdrop(&shared.pending_backdrop, bd) && let Some(rt) = rt_weak.upgrade() {
         let s_flush = shared.clone();
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Some(mut latest) = s_flush.pending_backdrop.lock().ok().and_then(|mut g| g.take())
                 && let Ok(mut g) = s_flush.surface.lock()
                 && let Some(surf) = g.as_mut()
@@ -328,7 +328,7 @@ fn handle_detached_frame_drawn(
     {
         let wid = wid.to_owned();
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = ctrl_arc.lock() { ctrl.on_detached_first_frame_ready(&wid, &rt_ui); }
             false
         });
@@ -351,7 +351,7 @@ fn handle_detached_window_released(
         if !shared.closing_intentionally.load(Ordering::Acquire) && let Some(ctrl_arc) = ctrl_weak.upgrade() {
             let wid = wid.to_owned();
             let rt_ui = Arc::clone(&rt);
-            rt.menubar_handle.update_if(move |_, _| {
+            rt.windows.menubar_handle.update_if(move |_, _| {
                 if let Ok(mut ctrl) = ctrl_arc.lock() {
                     ctrl.on_detached_window_closed_externally(&wid, generation, &rt_ui);
                 }

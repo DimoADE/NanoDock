@@ -171,7 +171,7 @@ impl ShellRuntime {
             2 => "Microsoft YaHei",
             _ => "system-ui",
         };
-        self.dock_handle.update(move |s, tx| {
+        self.windows.dock_handle.update(move |s, tx| {
             tx.set_font_families(font, "Consolas");
             s.blur_percent = dock_blur_percent;
             s.glass_tinted = glass_tinted;
@@ -181,7 +181,7 @@ impl ShellRuntime {
             s.launch_bounce = launch;
             s.activity_bounce = attention;
         });
-        self.popover_handle.update(move |s, tx| {
+        self.windows.popover_handle.update(move |s, tx| {
             tx.set_font_families(font, "Consolas");
             s.blur_percent = global_blur_percent;
             s.glass_tinted = glass_tinted;
@@ -192,7 +192,7 @@ impl ShellRuntime {
             }
         });
         let tiled_sidebar = p.tiled_sidebar;
-        if let Some(gallery) = std::sync::OnceLock::get(&self.widget_gallery) {
+        if let Some(gallery) = std::sync::OnceLock::get(&self.windows.widget_gallery) {
             gallery.update(move |s, tx| {
                 tx.set_font_families(font, "Consolas");
                 s.blur_percent = global_blur_percent;
@@ -201,7 +201,7 @@ impl ShellRuntime {
                 s.tiled_sidebar = tiled_sidebar;
             });
         }
-        if let Some(cb) = std::sync::OnceLock::get(&self.surface_style_sync_cb) {
+        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.surface_style_sync_cb) {
             cb(dock_surface_style);
         }
         self.sync_shot_appearance();
@@ -214,11 +214,11 @@ impl ShellRuntime {
         {
             cb(self.effective_reduce_transparency());
         }
-        self.spotlight_handle.update(move |_, tx| {
+        self.windows.spotlight_handle.update(move |_, tx| {
             tx.set_font_families(font, "Consolas");
         });
         if let Some(handle) = self
-            .apps_launcher_handle
+            .windows.apps_launcher_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -265,25 +265,25 @@ impl ShellRuntime {
     }
 
     fn apply_font_to_auxiliary_surfaces(&self, font: &'static str, tiled_sidebar: bool) {
-        for handle in self.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for handle in self.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
             handle.update(move |_, tx| {
                 tx.set_font_families(font, "Consolas");
             });
         }
-        for handle in self.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for handle in self.windows.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
             handle.update(move |s, tx| {
                 tx.set_font_families(font, "Consolas");
                 s.tiled_sidebar = tiled_sidebar;
             });
         }
         self.sync_files_appearance();
-        if let Some(handle) = std::sync::OnceLock::get(&self.desktop_widgets_handle) {
+        if let Some(handle) = std::sync::OnceLock::get(&self.windows.desktop_widgets_handle) {
             handle.update(move |_, tx| {
                 tx.set_font_families(font, "Consolas");
             });
         }
         let secondary_widget_handles: Vec<_> = self
-            .secondary_desktop_widgets_surfaces
+            .windows.secondary_desktop_widgets_surfaces
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
@@ -294,17 +294,17 @@ impl ShellRuntime {
                 tx.set_font_families(font, "Consolas");
             });
         }
-        if let Some(handle) = std::sync::OnceLock::get(&self.add_apps_dialog) {
+        if let Some(handle) = std::sync::OnceLock::get(&self.windows.add_apps_dialog) {
             handle.update(move |_, tx| {
                 tx.set_font_families(font, "Consolas");
             });
         }
-        if let Some(handle) = std::sync::OnceLock::get(&self.onboarding_window) {
+        if let Some(handle) = std::sync::OnceLock::get(&self.windows.onboarding_window) {
             handle.update(move |_, tx| {
                 tx.set_font_families(font, "Consolas");
             });
         }
-        if let Some(handle) = std::sync::OnceLock::get(&self.update_prompt_window) {
+        if let Some(handle) = std::sync::OnceLock::get(&self.windows.update_prompt_window) {
             handle.update(move |_, tx| {
                 tx.set_font_families(font, "Consolas");
             });
@@ -351,7 +351,7 @@ impl ShellRuntime {
             self.wake_all_menubar_surfaces();
         }
         if previous.is_none_or(|old| old.dock_allow_screenshots != norm.dock_allow_screenshots) {
-            if let Some(sync) = std::sync::OnceLock::get(&self.dock_screenshot_sync) {
+            if let Some(sync) = std::sync::OnceLock::get(&self.hooks.dock_screenshot_sync) {
                 sync(norm.dock_allow_screenshots);
             }
             self.sync_shot_appearance();
@@ -370,7 +370,7 @@ impl ShellRuntime {
         let badges_changed = self.dock_badges_enabled.swap(norm.dock_badges_enabled, Ordering::AcqRel)
             != norm.dock_badges_enabled;
         if badges_changed && norm.dock_badges_enabled {
-            let items = self.last_notifications.read().unwrap_or_else(|e| e.into_inner()).items.clone();
+            let items = self.telemetry.last_notifications.read().unwrap_or_else(|e| e.into_inner()).items.clone();
             self.sync_dock_badges_from_notifications(&items);
         }
         let prev_tiles = self.icon_tiles.swap(norm.icon_tiles, Ordering::AcqRel);
@@ -427,7 +427,7 @@ impl ShellRuntime {
         if prev_apps_pin != norm.show_apps_launcher {
             let locale = self.locale();
             let pin_changed = {
-                let mut pins = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pins = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
                 sync_apps_launcher_pin(&mut pins, norm.show_apps_launcher, locale)
             };
             if pin_changed {
@@ -508,7 +508,7 @@ impl ShellRuntime {
         let (dw, dh) = next_layout.dock_size_dip;
         let live_hit = Arc::clone(&self.dock_live_hit);
         let pill_h_bits = Arc::clone(&self.dock_pill_height_dip_bits);
-        self.dock_handle.update(move |state, _| {
+        self.windows.dock_handle.update(move |state, _| {
             state.set_orientation(next_layout.dock_orientation());
             state.set_monitor_width_dip(mw);
             state.set_base_icon_size_dip(base_icon_dip);

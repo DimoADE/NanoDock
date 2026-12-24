@@ -43,7 +43,7 @@ pub(super) fn render_carousel_row(
     let disp_h = raw_h * fit_scale;
     let stride = disp_h + 46.0;
     let base_top = ((well_h - disp_h) * 0.5 - 10.0).max(18.0);
-    let scroll_pos = s.stack_editor_scroll.pos;
+    let scroll_pos = s.stack_editor_runtime().map_or(active_idx as f32, |rt| rt.scroll.pos);
     let (well_top, well_bot, rim_top, rim_bot, badge_bg, badge_fg) =
         widget_stack_carousel_chrome(dark, reduce_transparency);
 
@@ -95,16 +95,19 @@ pub(super) fn render_carousel_row(
             if total <= 1 || ev.dy.abs() < 0.01 {
                 return false;
             }
-            if st.clock_now > 0.0 && st.clock_now < st.stack_wheel_cooldown_until {
-                return true;
+            let now = st.clock_now;
+            if let Some(rt) = st.stack_editor_runtime_mut() {
+                if now > 0.0 && now < rt.wheel_cooldown_until {
+                    return true;
+                }
+                rt.wheel_cooldown_until = now + 0.16;
             }
-            st.stack_wheel_cooldown_until = st.clock_now + 0.16;
             let next_idx = if ev.dy < 0.0 {
                 (active_idx + 1) % total
             } else {
                 (active_idx + total - 1) % total
             };
-            st.stack_editor_scroll.retarget(next_idx as f32);
+            st.retarget_stack_editor_scroll(next_idx as f32);
             if let PopoverContent::StackEditor(inner) = &mut st.content {
                 inner.active_index = next_idx;
             }
@@ -133,7 +136,7 @@ pub(super) fn render_carousel_row(
                 .center()
                 .hit()
                 .on_press(move |st: &mut PopoverState| {
-                    st.stack_editor_scroll.retarget(idx as f32);
+                    st.retarget_stack_editor_scroll(idx as f32);
                     if let PopoverContent::StackEditor(inner) = &mut st.content {
                         inner.active_index = idx;
                     }
@@ -194,8 +197,9 @@ fn render_carousel_slot(
         (0.0, 0.0)
     };
 
+    let empty_photos = std::collections::HashMap::new();
     let face = render_widget_preview_card(
-        &s.photo_cache,
+        s.photo_cache().unwrap_or(&empty_photos),
         &format!("stack-ed-preview-{inst_id}"),
         inst_id,
         ed.size,
@@ -250,7 +254,7 @@ fn render_carousel_slot(
             .size(disp_w, disp_h)
             .hit()
             .on_press(move |st: &mut PopoverState| {
-                st.stack_editor_scroll.retarget(idx as f32);
+                st.retarget_stack_editor_scroll(idx as f32);
                 if let PopoverContent::StackEditor(inner) = &mut st.content {
                     inner.active_index = idx;
                 }
@@ -266,7 +270,7 @@ fn render_carousel_slot(
         .key(format!("stack-ed-slot-{inst_id}"))
         .absolute(card_x + dx, card_y + dy)
         .size(disp_w, disp_h + 26.0);
-    if let Some(live) = s.stack_editor_live.get(&inst_id) {
+    if let Some(live) = s.stack_editor_runtime().and_then(|rt| rt.live.get(&inst_id)) {
         live.rect
             .snap([card_x + dx, card_y + dy, disp_w, disp_h + 26.0]);
         live.scale.snap(slot_scale);
@@ -314,8 +318,8 @@ fn render_carousel_slot(
                         inner.entries.retain(|e| e.instance_id != inst_id);
                         inner.active_index =
                             inner.active_index.min(inner.entries.len().saturating_sub(1));
-                        st.stack_editor_scroll
-                            .retarget(inner.active_index as f32);
+                        let target = inner.active_index as f32;
+                        st.retarget_stack_editor_scroll(target);
                     }
                     if let Some(cb) = &st.callbacks.on_stack_editor_action {
                         cb(StackEditorAction::RemoveEntry {
@@ -355,7 +359,7 @@ fn handle_carousel_card_drag(
             }
             let [wx, wy] = d.window_point();
             let outside = !st.is_point_in_card_dip(wx, wy);
-            st.drag_out_dimmed = outside && can_remove;
+            st.set_drag_out_dimmed(outside && can_remove);
             if let PopoverContent::StackEditor(inner) = &mut st.content {
                 inner.drag_active_instance = Some(inst_id);
                 inner.drag_offset_dip = [d.dx, d.dy];
@@ -382,7 +386,7 @@ fn handle_carousel_card_drag(
         Phase::Up => {
             let [wx, wy] = d.window_point();
             let outside = !st.is_point_in_card_dip(wx, wy);
-            st.drag_out_dimmed = false;
+            st.set_drag_out_dimmed(false);
             if let PopoverContent::StackEditor(inner) = &mut st.content {
                 inner.drag_active_instance = None;
                 inner.drag_offset_dip = [0.0, 0.0];
@@ -416,7 +420,7 @@ fn handle_carousel_card_drag(
             if !d.cancelled() && moved && d.dy.abs() > 42.0 && total > 1 {
                 let delta_page = if d.dy < 0.0 { 1 } else { -1 };
                 let next_idx = ((idx as isize + delta_page).rem_euclid(total as isize)) as usize;
-                st.stack_editor_scroll.retarget(next_idx as f32);
+                st.retarget_stack_editor_scroll(next_idx as f32);
                 if let PopoverContent::StackEditor(inner) = &mut st.content {
                     inner.active_index = next_idx;
                 }

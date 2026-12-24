@@ -15,7 +15,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn set_recent_store(&self, store: RecentAppStore) {
         *self
-            .recent_store
+            .stores.recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = store;
     }
@@ -24,7 +24,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn set_icon_override_store(&self, store: IconOverrideStore) {
         *self
-            .icon_override_store
+            .stores.icon_override_store
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = store;
     }
@@ -33,7 +33,7 @@ impl ShellRuntime {
     #[allow(dead_code)]
     pub fn set_apps_recent_store(&self, store: AppsRecentStore) {
         *self
-            .apps_recent_store
+            .stores.apps_recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = store;
     }
@@ -49,7 +49,7 @@ impl ShellRuntime {
         // A window can close before the tracker handles the queued pin reload. Keep the
         // committed order and launch targets even when that snapshot contains no windows.
         let reconciled = {
-            let store = self.pin_store.lock().unwrap_or_else(|e| e.into_inner());
+            let store = self.stores.pin_store.lock().unwrap_or_else(|e| e.into_inner());
             let tracked = raw_apps.iter().filter(|entry| entry.is_pinned);
             let matches = tracked.map(|entry| &entry.app_id).eq(store.pins().iter().map(|p| &p.app_id));
             (!matches).then(|| Self::apply_stored_pins(store.pins(), raw_apps))
@@ -77,13 +77,13 @@ impl ShellRuntime {
 
         if !newly_quit.is_empty() && self.show_recents_enabled() {
             let pins_snapshot = self
-                .pin_store
+                .stores.pin_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pins()
                 .to_vec();
             let mut rstore = self
-                .recent_store
+                .stores.recent_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for entry in newly_quit {
@@ -134,7 +134,7 @@ impl ShellRuntime {
             return (raw_apps.to_vec(), Vec::new());
         }
         let recents: Vec<RecentAppRecord> = self
-            .recent_store
+            .stores.recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .recents()
@@ -233,7 +233,7 @@ impl ShellRuntime {
             return false;
         }
         let in_recents = self
-            .recent_store
+            .stores.recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .recents()
@@ -250,7 +250,7 @@ impl ShellRuntime {
     pub fn remove_recent_app(&self, app_id: &str) -> bool {
         let removed = {
             let mut store = self
-                .recent_store
+                .stores.recent_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match store.remove(app_id) {
@@ -270,13 +270,13 @@ impl ShellRuntime {
     /// Removes any recent entries matching currently pinned apps (called after `PinStore::pin_app`).
     pub fn prune_recents_matching_pins(&self) {
         let pins = self
-            .pin_store
+            .stores.pin_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pins()
             .to_vec();
         let mut store = self
-            .recent_store
+            .stores.recent_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Err(err) = store.prune_pinned(&pins) {
@@ -286,7 +286,7 @@ impl ShellRuntime {
 
     /// Returns `true` if `app_id` has an active custom icon override in [`IconOverrideStore`].
     pub fn has_custom_icon_override(&self, app_id: &str) -> bool {
-        self.icon_override_store
+        self.stores.icon_override_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(app_id)
@@ -297,7 +297,7 @@ impl ShellRuntime {
     pub fn apply_custom_icon_override(&self, app_id: &str, icon_path: PathBuf) -> bool {
         let changed = {
             let mut store = self
-                .icon_override_store
+                .stores.icon_override_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match store.set_override(app_id, icon_path) {
@@ -318,7 +318,7 @@ impl ShellRuntime {
     pub fn reset_custom_icon_override(&self, app_id: &str) -> bool {
         let removed = {
             let mut store = self
-                .icon_override_store
+                .stores.icon_override_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match store.remove_override(app_id) {

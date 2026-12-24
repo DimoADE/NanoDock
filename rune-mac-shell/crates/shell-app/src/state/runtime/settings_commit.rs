@@ -22,19 +22,19 @@ impl ShellRuntime {
     /// Lock-free hot-path read of the latest committed [`ShellSettings`] via `ArcSwap`.
     #[inline]
     pub(crate) fn settings_arc(&self) -> Arc<ShellSettings> {
-        self.settings_snapshot_cache.load_full()
+        self.stores.settings_snapshot_cache.load_full()
     }
 
     /// Returns a cloned snapshot of the current persisted [`ShellSettings`] without acquiring
     /// `settings_store`'s mutex.
     #[inline]
     pub(crate) fn settings_snapshot(&self) -> ShellSettings {
-        (**self.settings_snapshot_cache.load()).clone()
+        (**self.stores.settings_snapshot_cache.load()).clone()
     }
 
     /// Flushes any pending debounced `settings.json` writes synchronously (e.g. during shutdown).
     pub(crate) fn flush_settings_store(&self) {
-        if let Ok(store) = self.settings_store.lock() {
+        if let Ok(store) = self.stores.settings_store.lock() {
             let _ = store.flush();
         }
         self.record_self_settings_write();
@@ -71,7 +71,7 @@ impl ShellRuntime {
         mutate: impl FnOnce(&mut ShellSettings),
     ) -> Result<SettingsCommit, String> {
         let mut store = self
-            .settings_store
+            .stores.settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let previous = store.settings().clone();
@@ -94,7 +94,11 @@ impl ShellRuntime {
         };
         let saved = store.settings().clone();
         drop(store);
-        self.settings_snapshot_cache.store(Arc::new(saved.clone()));
+        self.stores
+            .settings_snapshot_cache
+            .store(Arc::new(saved.clone()));
+        let pure_cfg = Arc::new(saved.to_pure_config());
+        self.feature_registry.broadcast_settings(&pure_cfg);
         if wrote_synchronously {
             self.record_self_settings_write();
         }
@@ -103,5 +107,68 @@ impl ShellRuntime {
             saved,
             changed: true,
         })
+    }
+
+    /// Returns a cloneable non-blocking sender for submitting strongly-typed [`nano_shell_api::AppCommand`]s.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn command_sender(&self) -> crate::app::command_bus::AppCommandSender {
+        self.command_bus.sender()
+    }
+
+    /// Returns the shared Layer 2 microkernel [`nano_shell_api::FeatureRegistry`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn feature_registry(&self) -> &Arc<nano_shell_api::FeatureRegistry> {
+        &self.feature_registry
+    }
+
+    /// Non-blocking batch drain of queued [`nano_shell_api::AppCommand`]s into `feature_registry`.
+    pub(crate) fn drain_app_commands(
+        &self,
+        max_batch: usize,
+    ) -> crate::app::command_bus::DrainReport {
+        let sender = self.command_bus.sender();
+        let pure_settings = Arc::new(self.settings_arc().to_pure_config());
+        let topology = Arc::new(self.api_display_topology());
+        let ctx = nano_shell_api::FeatureRuntimeCtx::new(pure_settings, self.locale(), topology)
+            .with_dispatcher(sender.into_dispatch_fn());
+        self.command_bus
+            .drain_into(&self.feature_registry, &ctx, max_batch)
+    }
+
+    fn api_display_topology(&self) -> nano_shell_api::DisplayTopology {
+        let topo = self.current_monitor_topology();
+        let primary_id = self.primary_monitor_id();
+        let displays = topo
+            .monitors()
+            .iter()
+            .map(|d| nano_shell_api::DisplayInfo {
+                id: format!("hmonitor:{}", d.hmonitor),
+                primary: d.is_primary || d.hmonitor == primary_id,
+                scale: d.metrics.scale,
+                bounds_px: nano_shell_api::DisplayRect {
+                    x: d.metrics.origin_phys.0,
+                    y: d.metrics.origin_phys.1,
+                    width: d.metrics.size_phys.0.max(0) as u32,
+                    height: d.metrics.size_phys.1.max(0) as u32,
+                },
+                work_area_px: nano_shell_api::DisplayRect {
+                    x: d.metrics.work_rect_px.0,
+                    y: d.metrics.work_rect_px.1,
+                    width: (d.metrics.work_rect_px.2 - d.metrics.work_rect_px.0).max(0) as u32,
+                    height: (d.metrics.work_rect_px.3 - d.metrics.work_rect_px.1).max(0) as u32,
+                },
+            })
+            .collect();
+        nano_shell_api::DisplayTopology {
+            generation: 0,
+            displays,
+        }
+    }
+
+    /// Shuts down all registered microkernel features in strict reverse registration order.
+    pub(crate) fn shutdown_feature_registry(&self) {
+        self.feature_registry.shutdown_all();
     }
 }

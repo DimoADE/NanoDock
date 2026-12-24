@@ -56,7 +56,7 @@ fn dispatch_hit_rects_update(
     {
         let ctrl_flush = Arc::clone(ctrl_arc);
         let pending_flush = Arc::clone(pending_hit_rects);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Some(latest) = pending_flush.lock().ok().and_then(|mut g| g.take())
                 && let Ok(mut ctrl) = ctrl_flush.lock()
             {
@@ -176,7 +176,7 @@ pub(crate) fn build_island_window_spec(
                     let ctrl_flush = Arc::clone(&ctrl_drawn);
                     let rt_flush = Arc::clone(&rt_drawn);
                     let pending_flush = Arc::clone(&pending_frame_snap);
-                    rt_drawn.menubar_handle.update_if(move |_, _| {
+                    rt_drawn.windows.menubar_handle.update_if(move |_, _| {
                         let latest = pending_flush.lock().ok().and_then(|mut g| g.take());
                         if let Some(latest_snap) = latest
                             && let Ok(mut ctrl) = ctrl_flush.lock()
@@ -247,7 +247,7 @@ pub(crate) fn wire_island_callbacks_and_hooks(
     let init_rm = runtime.effective_reduce_motion();
     let init_locale = runtime.locale();
     let init_blur = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -432,7 +432,7 @@ fn build_island_callbacks(
                     ctrl.on_phase_changed(next_phase, &rt);
                 } else {
                     let rt_ui = Arc::clone(&rt);
-                    rt.menubar_handle.update_if(move |_, _| {
+                    rt.windows.menubar_handle.update_if(move |_, _| {
                         if let Ok(mut ctrl) = ctrl_arc.lock() {
                             ctrl.on_phase_changed(next_phase, &rt_ui);
                         }
@@ -474,7 +474,7 @@ impl LiveIslandHooks {
         if coalesce_pending(&self.pending_media, next) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_media = Arc::clone(&self.pending_media);
-            rt.menubar_handle.update_if(move |_, _| {
+            rt.windows.menubar_handle.update_if(move |_, _| {
                 let latest = pending_media.lock().ok().and_then(|mut g| g.take());
                 if let Some(media_opt) = latest
                     && let Ok(mut ctrl) = ctrl_arc.lock()
@@ -498,7 +498,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let weak = Arc::downgrade(&self.controller);
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
                 let op = ctrl.toggle_from_shortcut(&rt_ui, &weak);
                 (ctrl.app_handle_clone(), op)
@@ -518,7 +518,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let weak = Arc::downgrade(&self.controller);
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
                 let op = ctrl.sync_preferences(&next, &rt_ui, &weak);
                 (ctrl.app_handle_clone(), op)
@@ -536,7 +536,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         };
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = ctrl_arc.lock() {
                 ctrl.preview_scale(scale_percent, &rt_ui);
             }
@@ -551,7 +551,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let weak = Arc::downgrade(&self.controller);
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = ctrl_arc.lock() {
                 ctrl.sync_appearance(&rt_ui, &weak);
             }
@@ -565,7 +565,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         };
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = ctrl_arc.lock() {
                 ctrl.recall_all_detached(&rt_ui);
             }
@@ -583,7 +583,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             .upgrade()
             .map(|rt| {
                 let st = rt
-                    .last_system_status
+                    .telemetry.last_system_status
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
                 (
@@ -613,7 +613,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         if coalesce_pending(&self.pending_lyric, lyric) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_lyric = Arc::clone(&self.pending_lyric);
-            rt.menubar_handle.update_if(move |_, _| {
+            rt.windows.menubar_handle.update_if(move |_, _| {
                 let latest = pending_lyric.lock().ok().and_then(|mut g| g.take());
                 if let Some(lyric_opt) = latest
                     && let Ok(mut ctrl) = ctrl_arc.lock()
@@ -632,7 +632,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         if coalesce_pending(&self.pending_network, (down_kbps, up_kbps)) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_network = Arc::clone(&self.pending_network);
-            rt.menubar_handle.update_if(move |_, _| {
+            rt.windows.menubar_handle.update_if(move |_, _| {
                 let latest = pending_network.lock().ok().and_then(|mut g| g.take());
                 if let Some((down, up)) = latest
                     && let Ok(mut ctrl) = ctrl_arc.lock()
@@ -660,7 +660,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_hud = Arc::clone(&self.pending_hud);
             let rt_ui = Arc::clone(&rt);
-            rt.menubar_handle.update_if(move |_, _| {
+            rt.windows.menubar_handle.update_if(move |_, _| {
                 let latest = pending_hud.lock().ok().and_then(|mut g| g.take());
                 if let Some(next_hud) = latest {
                     let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
@@ -688,7 +688,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let weak = Arc::downgrade(&self.controller);
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = ctrl_arc.lock() {
                 ctrl.on_display_topology_changed(&rt_ui, &weak);
             }
@@ -702,7 +702,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         };
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = ctrl_arc.lock() {
                 ctrl.on_cursor_monitor_changed(&rt_ui);
             }
@@ -716,7 +716,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         };
         let ctrl_arc = Arc::clone(&self.controller);
         let rt_ui = Arc::clone(&rt);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = ctrl_arc.lock() {
                 ctrl.on_oled_shift_tick(&rt_ui);
             }
@@ -768,7 +768,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_tick = Arc::clone(&self.pending_cursor_tick);
             let rt_ui = Arc::clone(&rt);
-            rt.menubar_handle.update_if(move |_, _| {
+            rt.windows.menubar_handle.update_if(move |_, _| {
                 let latest = pending_tick.lock().ok().and_then(|mut g| g.take());
                 if let Some((cursor, clicked, ts_ms)) = latest
                     && let Ok(mut ctrl) = ctrl_arc.lock()
@@ -788,7 +788,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             return;
         };
         let ctrl_arc = Arc::clone(&self.controller);
-        rt.menubar_handle.update_if(move |_, _| {
+        rt.windows.menubar_handle.update_if(move |_, _| {
             if let Ok(mut ctrl) = ctrl_arc.lock() {
                 ctrl.on_external_foreground_changed();
             }
@@ -807,7 +807,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_ecology = Arc::clone(&self.pending_ecology);
             let rt_ui = Arc::clone(&rt);
-            rt.menubar_handle.update_if(move |_, _| {
+            rt.windows.menubar_handle.update_if(move |_, _| {
                 let latest = pending_ecology.lock().ok().and_then(|mut g| g.take());
                 if let Some((fs, mx)) = latest {
                     let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
@@ -831,7 +831,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_flag = Arc::clone(&self.pending_widget_trees);
             let rt_ui = Arc::clone(&rt);
-            rt.menubar_handle.update_if(move |_, _| {
+            rt.windows.menubar_handle.update_if(move |_, _| {
                 pending_flag.store(false, Ordering::Release);
                 if let Ok(mut ctrl) = ctrl_arc.lock() {
                     ctrl.sync_widget_trees(&rt_ui);

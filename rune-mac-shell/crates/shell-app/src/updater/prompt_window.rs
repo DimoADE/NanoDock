@@ -72,7 +72,7 @@ pub(crate) fn window_spec(runtime: &Arc<ShellRuntime>, visible: bool) -> rune::A
     if !runtime.is_headless {
         app = app.windowless().release_gpu_when_closed();
     }
-    let _ = runtime.update_prompt_window.set(app.handle());
+    let _ = runtime.windows.update_prompt_window.set(app.handle());
     rune::WindowSpec::from_app("update_prompt", app)
         .options(prompt_window_options(runtime, visible))
         .boxed()
@@ -96,14 +96,14 @@ pub(crate) fn open_update_prompt(
     update: &AvailableUpdate,
     status: &UpdateStatus,
 ) -> bool {
-    let Some(handle) = OnceLock::get(&runtime.update_prompt_window).cloned() else {
+    let Some(handle) = OnceLock::get(&runtime.windows.update_prompt_window).cloned() else {
         return false;
     };
     let locale = runtime.locale();
     let dark = runtime.effective_dark_theme();
     let reduce_transparency = runtime.effective_reduce_transparency();
     let auto_install = runtime
-        .settings_store
+        .stores.settings_store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .settings()
@@ -181,7 +181,7 @@ pub(crate) fn open_update_prompt(
 
 /// Pushes live download/verify/install/error progress to the open update prompt window.
 pub(crate) fn sync_update_prompt_status(runtime: &ShellRuntime, status: &UpdateStatus) {
-    let Some(handle) = OnceLock::get(&runtime.update_prompt_window).cloned() else {
+    let Some(handle) = OnceLock::get(&runtime.windows.update_prompt_window).cloned() else {
         return;
     };
     if !handle.is_visible() {

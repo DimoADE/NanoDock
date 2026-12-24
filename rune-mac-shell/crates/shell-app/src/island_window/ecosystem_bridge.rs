@@ -12,6 +12,7 @@ use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use nano_i18n::{AppUserError, UiLocale};
 use shell_archive::ops::{CancelToken, PauseFlag, ProgressReporter, run_compress};
 use shell_archive::{CompressFormat, CompressLevel, CompressSpec, SplitPreset, TaskKind};
 use shell_capture::{RgbaBuffer, copy_image_to_clipboard, recognize_rgba};
@@ -74,23 +75,31 @@ impl NanoDockShelfBridge {
             .as_ref()
             .and_then(Weak::upgrade)
     }
+
+    fn locale(&self) -> UiLocale {
+        self.upgrade_runtime()
+            .map(|rt| rt.locale())
+            .unwrap_or_default()
+    }
 }
 
 impl ShelfEcosystemBridge for NanoDockShelfBridge {
     fn open_file(&self, path: &str) -> Result<String, String> {
+        let locale = self.locale();
         let trimmed = path.trim();
         if trimmed.is_empty() {
-            return Err("文件路径为空".to_owned());
+            return Err(AppUserError::IslandFilePathEmpty.localize(locale));
         }
         open_path_safely(Path::new(trimmed))
-            .map(|()| "已打开文件".to_owned())
-            .map_err(|err| format!("打开文件失败：{err}"))
+            .map(|()| AppUserError::IslandFileOpened.localize(locale))
+            .map_err(|err| AppUserError::IslandFileOpenFailed(err.to_string()).localize(locale))
     }
 
     fn reveal_in_nano_files(&self, path: &str) -> Result<String, String> {
+        let locale = self.locale();
         let p = Path::new(path.trim());
         if p.as_os_str().is_empty() {
-            return Err("文件路径为空".to_owned());
+            return Err(AppUserError::IslandFilePathEmpty.localize(locale));
         }
         let (dir, select) = if p.is_dir() {
             (p.to_path_buf(), None)
@@ -103,21 +112,22 @@ impl ShelfEcosystemBridge for NanoDockShelfBridge {
         if let Some(rt) = self.upgrade_runtime()
             && rt.reveal_in_files(dir, select)
         {
-            return Ok("已在 NanoFiles 中定位".to_owned());
+            return Ok(AppUserError::IslandRevealedInNanoFiles.localize(locale));
         }
         reveal_in_explorer(p)
-            .map(|()| "已在文件资源管理器中定位".to_owned())
-            .map_err(|err| format!("定位文件失败：{err}"))
+            .map(|()| AppUserError::IslandRevealedInExplorer.localize(locale))
+            .map_err(|err| AppUserError::IslandFileRevealFailed(err.to_string()).localize(locale))
     }
 
     fn pack_files_archive(&self, paths: &[String], format: &str) -> Result<String, String> {
+        let locale = self.locale();
         let sources: Vec<PathBuf> = paths
             .iter()
             .map(|s| PathBuf::from(s.trim()))
             .filter(|p| !p.as_os_str().is_empty() && p.exists())
             .collect();
         if sources.is_empty() {
-            return Err("暂存文件不存在，无法打包".to_owned());
+            return Err(AppUserError::IslandShelfFilesMissingForArchive.localize(locale));
         }
         let compress_fmt = parse_compress_format(format);
         let badge = compress_fmt.to_archive_format().badge();
@@ -138,7 +148,11 @@ impl ShelfEcosystemBridge for NanoDockShelfBridge {
             task_id: task_id.clone(),
             kind: LiveActivityKind::Archive,
             title: title.clone(),
-            detail: format!("准备打包 {} 项 ({badge})", sources.len()),
+            detail: AppUserError::IslandArchivePreparing {
+                count: sources.len(),
+                format_badge: badge.to_owned(),
+            }
+            .localize(locale),
             progress_01: 0.02,
             cancellable: true,
         });
@@ -171,7 +185,11 @@ impl ShelfEcosystemBridge for NanoDockShelfBridge {
                     badge,
                     move |snap| {
                         let detail = if snap.current_entry.trim().is_empty() {
-                            format!("{}/{} 项", snap.completed_items, snap.total_items.max(1))
+                            AppUserError::IslandArchiveProgressItems {
+                                completed: snap.completed_items,
+                                total: snap.total_items.max(1),
+                            }
+                            .localize(locale)
                         } else {
                             snap.current_entry.clone()
                         };
@@ -190,71 +208,77 @@ impl ShelfEcosystemBridge for NanoDockShelfBridge {
             });
         if let Err(err) = spawned {
             self.live_activities.finish_activity(&task_id);
-            return Err(format!("启动打包线程失败：{err}"));
+            return Err(
+                AppUserError::IslandArchiveStartThreadFailed(err.to_string()).localize(locale),
+            );
         }
-        Ok(format!("正在后台打包为 {title}"))
+        Ok(AppUserError::IslandArchivePackingBackground(title).localize(locale))
     }
 
     fn sync_to_nano_files_shelf(&self, paths: &[String]) -> Result<String, String> {
+        let locale = self.locale();
         let buf_paths: Vec<PathBuf> = paths
             .iter()
             .map(|s| PathBuf::from(s.trim()))
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
         if buf_paths.is_empty() {
-            return Err("暂存架为空，无需同步".to_owned());
+            return Err(AppUserError::IslandShelfEmptyNothingToSync.localize(locale));
         }
         let copied = write_clipboard_file_paths(0, &buf_paths, false);
         if let Some(rt) = self.upgrade_runtime() {
             let parent = buf_paths[0].parent().map(Path::to_path_buf);
             rt.open_files(parent);
             if copied {
-                return Ok(format!(
-                    "已同步 {} 项到 NanoFiles（并写入剪贴板暂存）",
-                    buf_paths.len()
-                ));
+                return Ok(
+                    AppUserError::IslandShelfSyncedWithClipboard(buf_paths.len()).localize(locale)
+                );
             }
-            return Ok(format!("已打开 NanoFiles（共 {} 项暂存文件）", buf_paths.len()));
+            return Ok(AppUserError::IslandShelfOpenedNanoFiles(buf_paths.len()).localize(locale));
         }
         if copied {
-            Ok(format!("已复制 {} 项文件到剪贴板以同步至 NanoFiles", buf_paths.len()))
+            Ok(AppUserError::IslandShelfCopiedToClipboard(buf_paths.len()).localize(locale))
         } else {
-            Err("同步 NanoFiles 暂存架失败".to_owned())
+            Err(AppUserError::IslandShelfSyncFailed.localize(locale))
         }
     }
 
     fn ocr_extract_text(&self, image_path: &str) -> Result<String, String> {
-        let rgba = decode_image_rgba(image_path)?;
+        let locale = self.locale();
+        let rgba = decode_image_rgba(image_path, locale)?;
         match recognize_rgba(&rgba, None) {
             Ok(res) => {
                 let text = res.full_text.trim();
                 if text.is_empty() {
-                    return Ok("离线 OCR 完成：未识别到文字".to_owned());
+                    return Ok(AppUserError::IslandOcrNoTextFound.localize(locale));
                 }
                 let _ = copy_text_to_clipboard(text);
-                Ok(format!("OCR 已提取并复制 {} 字", text.chars().count()))
+                Ok(AppUserError::IslandOcrExtractedChars(text.chars().count()).localize(locale))
             }
-            Err(err) => Err(format!("离线 OCR 不可用：{err}")),
+            Err(err) => Err(AppUserError::IslandOcrUnavailable(err.to_string()).localize(locale)),
         }
     }
 
     fn pin_image_to_desktop(&self, image_path: &str) -> Result<String, String> {
-        let rgba = decode_image_rgba(image_path)?;
-        copy_image_to_clipboard(&rgba).map_err(|err| format!("准备贴图失败：{err}"))?;
+        let locale = self.locale();
+        let rgba = decode_image_rgba(image_path, locale)?;
+        copy_image_to_clipboard(&rgba)
+            .map_err(|err| AppUserError::IslandPinImagePrepFailed(err.to_string()).localize(locale))?;
         if let Some(rt) = self.upgrade_runtime() {
             rt.trigger_shot_action(ShotTriggerAction::PinClipboard);
-            return Ok("已通过 NanoShot 贴图到桌面".to_owned());
+            return Ok(AppUserError::IslandPinImageSuccess.localize(locale));
         }
-        Ok("图片已复制到剪贴板，可按 NanoShot 贴图快捷键置顶".to_owned())
+        Ok(AppUserError::IslandPinImageCopiedFallback.localize(locale))
     }
 }
 
-fn decode_image_rgba(image_path: &str) -> Result<RgbaBuffer, String> {
+fn decode_image_rgba(image_path: &str, locale: UiLocale) -> Result<RgbaBuffer, String> {
     let trimmed = image_path.trim();
     if trimmed.is_empty() {
-        return Err("图片路径为空".to_owned());
+        return Err(AppUserError::IslandImagePathEmpty.localize(locale));
     }
-    let dyn_img = image::open(trimmed).map_err(|err| format!("读取图片失败：{err}"))?;
+    let dyn_img = image::open(trimmed)
+        .map_err(|err| AppUserError::IslandImageReadFailed(err.to_string()).localize(locale))?;
     let rgba = dyn_img.to_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(RgbaBuffer {
@@ -361,8 +385,9 @@ fn resolve_physical_network_name(
     runtime: Option<&ShellRuntime>,
 ) -> String {
     if let Some(rt) = runtime
-        && let Ok(net) = rt.last_network_status.read()
+        && let Ok(net) = rt.telemetry.last_network_status.read()
     {
+        let locale = rt.locale();
         if net.wifi_connected {
             return net
                 .ssid
@@ -373,12 +398,13 @@ fn resolve_physical_network_name(
                 .unwrap_or_else(|| "Wi-Fi".to_owned());
         }
         if net.is_ethernet {
-            return "以太网".to_owned();
+            return locale.strings().cc_ethernet.to_owned();
         }
         if net.connected {
-            return find_active_physical_adapter_name(snap).unwrap_or_else(|| "已连接".to_owned());
+            return find_active_physical_adapter_name(snap)
+                .unwrap_or_else(|| locale.strings().cc_connected.to_owned());
         }
-        return "离线".to_owned();
+        return AppUserError::IslandNetworkOffline.localize(locale);
     }
     find_active_physical_adapter_name(snap).unwrap_or_default()
 }
@@ -388,8 +414,9 @@ pub(crate) fn build_network_proxy_summary(
     runtime: Option<&ShellRuntime>,
     probe: &NetworkProbeSnapshot,
 ) -> NetworkProxySummary {
+    let locale = runtime.map(ShellRuntime::locale).unwrap_or_default();
     let is_offline = runtime
-        .and_then(|rt| rt.last_network_status.read().ok().map(|n| !n.connected))
+        .and_then(|rt| rt.telemetry.last_network_status.read().ok().map(|n| !n.connected))
         .unwrap_or(false);
     let network_name = resolve_physical_network_name(snap, runtime);
     let (latency_ms, public_ip, ip_location) = if is_offline {
@@ -419,7 +446,7 @@ pub(crate) fn build_network_proxy_summary(
         return NetworkProxySummary {
             tun_active: true,
             proxy_label: proxy_srv,
-            exit_region: "系统代理".to_owned(),
+            exit_region: AppUserError::IslandNetworkSystemProxy.localize(locale),
             latency_ms,
             network_name,
             public_ip,
@@ -428,8 +455,16 @@ pub(crate) fn build_network_proxy_summary(
     }
     NetworkProxySummary {
         tun_active: false,
-        proxy_label: if is_offline { "离线" } else { "直连" }.to_owned(),
-        exit_region: if is_offline { "--" } else { "直连" }.to_owned(),
+        proxy_label: if is_offline {
+            AppUserError::IslandNetworkOffline.localize(locale)
+        } else {
+            AppUserError::IslandNetworkDirect.localize(locale)
+        },
+        exit_region: if is_offline {
+            "--".to_owned()
+        } else {
+            AppUserError::IslandNetworkDirect.localize(locale)
+        },
         latency_ms,
         network_name,
         public_ip,
@@ -907,5 +942,41 @@ mod tests {
 
         hub.shutdown();
         assert!(!hub.has_active_compact_alert());
+    }
+
+    #[test]
+    fn shelf_bridge_errors_localize_across_all_four_locales() {
+        let bridge = NanoDockShelfBridge::new(
+            Arc::new(RwLock::new(None)),
+            Arc::new(LiveActivityBus::new()),
+        );
+        assert_eq!(
+            bridge.open_file("   ").unwrap_err(),
+            AppUserError::IslandFilePathEmpty.localize(UiLocale::ZhCn)
+        );
+        assert_eq!(
+            bridge.sync_to_nano_files_shelf(&[]).unwrap_err(),
+            AppUserError::IslandShelfEmptyNothingToSync.localize(UiLocale::ZhCn)
+        );
+        assert_eq!(
+            decode_image_rgba("  ", UiLocale::EnUs).unwrap_err(),
+            "Image path is empty"
+        );
+        assert_eq!(
+            decode_image_rgba("  ", UiLocale::ZhTw).unwrap_err(),
+            "圖片路徑為空"
+        );
+        assert_eq!(
+            AppUserError::IslandShelfSyncedWithClipboard(2).localize(UiLocale::EnUs),
+            "Synced 2 item(s) to NanoFiles and copied to clipboard"
+        );
+        assert_eq!(
+            AppUserError::IslandPinImageSuccess.localize(UiLocale::ZhTw),
+            "已透過 NanoShot 釘選到桌面"
+        );
+        assert_eq!(
+            AppUserError::IslandPinImageSuccess.localize(UiLocale::ZhHk),
+            "已透過 NanoShot 貼圖到桌面"
+        );
     }
 }
