@@ -363,8 +363,10 @@ fn rasterize_gdi_alpha_mask_uncached(
     }
 
     // Trim tight ink bounding box so centering and bubble sizing stay exact.
-    let bw = buf_w as usize;
-    let bh = buf_h as usize;
+    trim_alpha_mask_from_bgra(buf_slice, buf_w as usize, buf_h as usize)
+}
+
+fn trim_alpha_mask_from_bgra(buf_slice: &[u8], bw: usize, bh: usize) -> Option<AlphaMask> {
     let mut min_x = bw;
     let mut min_y = bh;
     let mut max_x = 0usize;

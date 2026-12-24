@@ -259,6 +259,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let has_blur = (flags & 8u) != 0u;
     let desktop_lens = (flags & 16u) != 0u;
     let notch_edge = (flags >> 5u) & 7u;
+    let low_cost_igpu = (flags & 16384u) != 0u;
     let has_notch = notch_edge >= 1u && notch_edge <= 4u;
     let pres = clamp(u.optics.w, 0.0, 1.0);
 
@@ -360,6 +361,17 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             glass = mix(base_s, blur_s, clamp(u.optics.y, 0.0, 1.0));
         } else {
             glass = base_s;
+        }
+    } else if (low_cost_igpu || shift <= 0.001) {
+        // Low-cost iGPU / zero-refraction frosted fast path: single-ray sampling at `p_g`
+        // (1-2 taps instead of 3-6 RGB chromatic dispersion taps).
+        let sg = sample_backdrop_srgba(p_g, false, desktop_lens);
+        if (use_blur) {
+            let bg = sample_backdrop_srgba(p_g, true, desktop_lens);
+            let eff_blur = clamp(u.optics.y * mix(0.35, 1.0, smoothstep(0.0, 0.55, u_bevel)), 0.0, 1.0);
+            glass = mix(sg, bg, eff_blur);
+        } else {
+            glass = sg;
         }
     } else if (use_blur) {
         let sr = sample_backdrop_srgba(p_r, false, desktop_lens);

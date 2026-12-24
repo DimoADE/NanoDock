@@ -598,25 +598,6 @@ impl WgcCapturePool {
         }
     }
 
-    /// Backwards-compatible alias invoking [`Self::capture_fresh_before_cloak`].
-    #[allow(dead_code)]
-    pub(super) fn ensure_thumbnail_before_cloak(
-        &mut self,
-        gpu: &StageGpuShared,
-        hwnd: isize,
-    ) -> bool {
-        if self.has_valid_thumbnail(hwnd)
-            && self
-                .hwnd_to_slot
-                .get(&hwnd)
-                .and_then(|&i| self.slots.get(i as usize).and_then(|s| s.as_ref()))
-                .is_some_and(|e| e.has_full_res)
-        {
-            return true;
-        }
-        self.capture_fresh_before_cloak(gpu, hwnd)
-    }
-
     /// Releases WGC stream, `tex_512`, and `full_res_tex` for a purged/dead window.
     pub(super) fn remove_window(&mut self, hwnd: isize) {
         if let Some(slot_idx) = self.hwnd_to_slot.remove(&hwnd) {
@@ -667,7 +648,6 @@ impl WgcCapturePool {
     }
 
     /// Returns `true` when `hwnd` received a fresh valid frame at or after `since`.
-    #[allow(dead_code)]
     pub(super) fn has_fresh_frame_since(&self, hwnd: isize, since: Instant) -> bool {
         let Some(&idx) = self.hwnd_to_slot.get(&hwnd) else {
             return false;

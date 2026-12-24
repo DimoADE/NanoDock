@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -184,17 +186,318 @@ pub fn current_unix_secs() -> i64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedShelfFile {
+pub(crate) struct PersistedShelfFile {
     #[serde(default = "default_schema_version")]
-    version: u32,
+    pub(crate) version: u32,
     #[serde(default)]
-    active_tab: ShelfSubTab,
+    pub(crate) active_tab: ShelfSubTab,
     #[serde(default)]
-    files: Vec<ShelfFileEntry>,
+    pub(crate) files: Vec<ShelfFileEntry>,
     #[serde(default)]
-    clipboard_items: Vec<ClipboardItem>,
+    pub(crate) clipboard_items: Vec<ClipboardItem>,
     #[serde(default = "default_true")]
-    clipboard_enabled: bool,
+    pub(crate) clipboard_enabled: bool,
+}
+
+impl PersistedShelfFile {
+    /// Atomically writes the snapshot as pretty JSON via sibling temp file + rename.
+    ///
+    /// Deliberately omits blocking `file.sync_all()` (`FlushFileBuffers`) on routine interactive
+    /// writes while keeping temp-file + rename atomicity to prevent half-written JSON files.
+    pub(crate) fn write_to_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create shelf dir {}: {e}", parent.display()))?;
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("failed to serialize shelf store: {e}"))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(DEFAULT_STORAGE_FILE_NAME);
+        let tmp_path = path.with_file_name(format!(
+            "{file_name}.{}.{}.tmp",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let write_result = File::create(&tmp_path)
+            .and_then(|mut file| file.write_all(&json))
+            .map_err(|e| format!("failed to write temp shelf file {}: {e}", tmp_path.display()));
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to replace shelf store {}: {err}", path.display()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn referenced_thumb_names(&self) -> HashSet<String> {
+        self.clipboard_items
+            .iter()
+            .filter(|it| it.kind == ClipboardKind::ImageThumb)
+            .filter_map(|it| {
+                Path::new(&it.payload)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_ascii_lowercase)
+            })
+            .collect()
+    }
+}
+
+/// Removes unreferenced `clip_*.bmp` / `clip_*.png` files inside `clipboard_thumbs/` off-lock
+/// using an immutable persisted snapshot.
+pub(crate) fn gc_orphan_clipboard_thumbs_for_snapshot(
+    storage_path: &Path,
+    snapshot: &PersistedShelfFile,
+) {
+    let dir = storage_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|parent| parent.join("clipboard_thumbs"))
+        .unwrap_or_else(default_clipboard_thumbs_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let referenced = snapshot.referenced_thumb_names();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_managed_thumb =
+            lower.starts_with("clip_") && (lower.ends_with(".bmp") || lower.ends_with(".png"));
+        if is_managed_thumb && !referenced.contains(&lower) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(crate) struct PersistRequest {
+    pub(crate) path: PathBuf,
+    pub(crate) snapshot: PersistedShelfFile,
+    pub(crate) gc_thumbs: bool,
+}
+
+struct PendingPersist {
+    request: Option<PersistRequest>,
+    deadline: Option<Instant>,
+    scheduled_gen: u64,
+    completed_gen: u64,
+    last_result: Result<(), String>,
+    worker_running: bool,
+    shutting_down: bool,
+}
+
+type PersistCompleteCallback = Arc<dyn Fn(Result<(), String>) + Send + Sync>;
+
+/// Single lazy-started background persistence worker for [`crate::ShelfService`].
+///
+/// Coalesces bursty shelf/clipboard mutations off the caller's lock and flushes deterministically
+/// on [`Self::flush`] or [`Self::shutdown_and_join`].
+pub(crate) struct AsyncShelfPersister {
+    state: Mutex<PendingPersist>,
+    cv: Condvar,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    debounce: Duration,
+    on_complete: PersistCompleteCallback,
+    #[cfg(test)]
+    gc_runs: std::sync::atomic::AtomicUsize,
+}
+
+impl AsyncShelfPersister {
+    pub(crate) const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(120);
+
+    pub(crate) fn new(debounce: Duration, on_complete: PersistCompleteCallback) -> Self {
+        Self {
+            state: Mutex::new(PendingPersist {
+                request: None,
+                deadline: None,
+                scheduled_gen: 0,
+                completed_gen: 0,
+                last_result: Ok(()),
+                worker_running: false,
+                shutting_down: false,
+            }),
+            cv: Condvar::new(),
+            worker: Mutex::new(None),
+            debounce,
+            on_complete,
+            #[cfg(test)]
+            gc_runs: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn enqueue(self: &Arc<Self>, mut req: PersistRequest) {
+        let need_spawn = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let merged_gc =
+                req.gc_thumbs || st.request.as_ref().is_some_and(|prev| prev.gc_thumbs);
+            req.gc_thumbs = merged_gc;
+            if st.request.is_none() || st.deadline.is_some() {
+                st.deadline = Some(Instant::now() + self.debounce);
+            }
+            st.request = Some(req);
+            st.scheduled_gen += 1;
+            st.shutting_down = false;
+            let spawn = !st.worker_running;
+            self.cv.notify_all();
+            spawn
+        };
+        if need_spawn {
+            self.ensure_worker_started();
+        }
+    }
+
+    pub(crate) fn flush(self: &Arc<Self>) -> Result<(), String> {
+        loop {
+            let inline_job = {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let target = st.scheduled_gen;
+                if st.completed_gen >= target {
+                    return st.last_result.clone();
+                }
+                st.deadline = None;
+                self.cv.notify_all();
+                if st.worker_running {
+                    while st.completed_gen < target && st.worker_running {
+                        st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if st.completed_gen >= target {
+                        return st.last_result.clone();
+                    }
+                }
+                st.request.take().map(|req| (req, st.scheduled_gen))
+            };
+            if let Some((req, generation)) = inline_job {
+                self.execute_request(req, generation);
+            } else {
+                let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                return st.last_result.clone();
+            }
+        }
+    }
+
+    pub(crate) fn shutdown_and_join(self: &Arc<Self>) {
+        let _ = self.flush();
+        let join_handle = {
+            let mut slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.deadline = None;
+            st.shutting_down = true;
+            self.cv.notify_all();
+            drop(st);
+            slot.take()
+        };
+        if let Some(join_handle) = join_handle {
+            let _ = join_handle.join();
+        }
+        let _ = self.flush();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.request.is_some() || st.completed_gen < st.scheduled_gen
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gc_run_count(&self) -> usize {
+        self.gc_runs.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn ensure_worker_started(self: &Arc<Self>) {
+        let mut slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.worker_running || st.request.is_none() || st.shutting_down {
+                return;
+            }
+            st.worker_running = true;
+        }
+        if let Some(prev_handle) = slot.take() {
+            let _ = prev_handle.join();
+        }
+        let queue = Arc::clone(self);
+        match thread::Builder::new()
+            .name("nanoisland-shelf-persist".to_owned())
+            .spawn(move || queue.worker_loop())
+        {
+            Ok(join_handle) => {
+                *slot = Some(join_handle);
+            }
+            Err(_) => {
+                {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.worker_running = false;
+                    self.cv.notify_all();
+                }
+                drop(slot);
+                let _ = self.flush();
+            }
+        }
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let job = {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if st.request.is_some() {
+                        if !st.shutting_down
+                            && let Some(deadline) = st.deadline
+                        {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if !remaining.is_zero() {
+                                (st, _) = self
+                                    .cv
+                                    .wait_timeout(st, remaining)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                continue;
+                            }
+                        }
+                        let req = st.request.take().expect("pending shelf persist request");
+                        let generation = st.scheduled_gen;
+                        st.deadline = None;
+                        break Some((req, generation));
+                    }
+                    if st.shutting_down {
+                        st.worker_running = false;
+                        self.cv.notify_all();
+                        break None;
+                    }
+                    st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let Some((req, generation)) = job else {
+                break;
+            };
+            self.execute_request(req, generation);
+        }
+    }
+
+    fn execute_request(&self, req: PersistRequest, generation: u64) {
+        let result = req.snapshot.write_to_file(&req.path);
+        if req.gc_thumbs {
+            gc_orphan_clipboard_thumbs_for_snapshot(&req.path, &req.snapshot);
+            #[cfg(test)]
+            self.gc_runs
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        (self.on_complete)(result.clone());
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if generation > st.completed_gen {
+            st.completed_gen = generation;
+        }
+        st.last_result = result;
+        self.cv.notify_all();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +514,7 @@ pub struct ShelfStore {
     clips: Vec<StoredClip>,
     clipboard_enabled: bool,
     last_feedback: Option<String>,
+    image_thumb_gc_needed: bool,
 }
 
 impl Default for ShelfStore {
@@ -228,6 +532,7 @@ impl ShelfStore {
             clips: Vec::new(),
             clipboard_enabled: true,
             last_feedback: None,
+            image_thumb_gc_needed: false,
         }
     }
 
@@ -272,52 +577,33 @@ impl ShelfStore {
             clips,
             clipboard_enabled: persisted.clipboard_enabled,
             last_feedback: None,
+            image_thumb_gc_needed: false,
         };
         store.normalize_clipboard_order_and_cap();
         Ok(store)
     }
 
-    /// Atomically persists the store as pretty JSON to `path` via write-temp + rename.
-    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create shelf dir {}: {e}", parent.display()))?;
-        }
-        let payload = PersistedShelfFile {
+    /// Captures a lightweight, serializable snapshot of the current store state without
+    /// performing JSON encoding or disk I/O.
+    pub(crate) fn persisted_snapshot(&self) -> PersistedShelfFile {
+        PersistedShelfFile {
             version: SCHEMA_VERSION,
             active_tab: self.active_tab,
             files: self.files.clone(),
             clipboard_items: self.clipboard_items(),
             clipboard_enabled: self.clipboard_enabled,
-        };
-        let json = serde_json::to_vec_pretty(&payload)
-            .map_err(|e| format!("failed to serialize shelf store: {e}"))?;
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(DEFAULT_STORAGE_FILE_NAME);
-        let tmp_path = path.with_file_name(format!(
-            "{file_name}.{}.{}.tmp",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        let write_result = File::create(&tmp_path)
-            .and_then(|mut file| {
-                file.write_all(&json)?;
-                file.sync_all()
-            })
-            .map_err(|e| format!("failed to write temp shelf file {}: {e}", tmp_path.display()));
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("failed to replace shelf store {}: {err}", path.display()));
-        }
-        Ok(())
+    }
+
+    /// Returns `true` (and resets the flag) if an `ImageThumb` clipboard entry was deleted or
+    /// evicted since the last persistence snapshot.
+    pub(crate) fn take_image_thumb_gc_needed(&mut self) -> bool {
+        std::mem::replace(&mut self.image_thumb_gc_needed, false)
+    }
+
+    /// Atomically persists the store as pretty JSON to `path` via write-temp + rename.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        self.persisted_snapshot().write_to_file(path)
     }
 
     /// Emits a read-only UI snapshot matching `shell-island-core`.
@@ -536,13 +822,30 @@ impl ShelfStore {
     /// Deletes a clipboard history entry by id.
     pub fn delete_clip(&mut self, clip_id: &str) -> Option<ClipboardItem> {
         let pos = self.clips.iter().position(|c| c.item.id == clip_id)?;
-        Some(self.clips.remove(pos).item)
+        let removed = self.clips.remove(pos).item;
+        if removed.kind == ClipboardKind::ImageThumb {
+            self.image_thumb_gc_needed = true;
+        }
+        Some(removed)
     }
 
     /// Clears all unpinned clipboard history items while keeping every pinned item intact.
     pub fn clear_unpinned_clips(&mut self) -> usize {
         let before = self.clips.len();
-        self.clips.retain(|c| c.item.pinned);
+        let mut removed_image = false;
+        self.clips.retain(|c| {
+            if c.item.pinned {
+                true
+            } else {
+                if c.item.kind == ClipboardKind::ImageThumb {
+                    removed_image = true;
+                }
+                false
+            }
+        });
+        if removed_image {
+            self.image_thumb_gc_needed = true;
+        }
         before - self.clips.len()
     }
 
@@ -620,13 +923,21 @@ impl ShelfStore {
         });
 
         let mut unpinned_seen = 0usize;
+        let mut evicted_image = false;
         self.clips.retain(|entry| {
             if entry.item.pinned {
                 return true;
             }
             unpinned_seen += 1;
-            unpinned_seen <= MAX_UNPINNED_CLIPS
+            let keep = unpinned_seen <= MAX_UNPINNED_CLIPS;
+            if !keep && entry.item.kind == ClipboardKind::ImageThumb {
+                evicted_image = true;
+            }
+            keep
         });
+        if evicted_image {
+            self.image_thumb_gc_needed = true;
+        }
     }
 }
 

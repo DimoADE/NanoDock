@@ -1,7 +1,8 @@
 //! Centralized settings commit gateway on `ShellRuntime`.
 //!
-//! Ensures every settings mutation normalizes, persists to disk *before* updating
-//! runtime/UI state (when persistence is active), and records self-writes consistently.
+//! Ensures every settings mutation normalizes, schedules coalesced background persistence via
+//! `ShellSettingsStore::update_debounced` (zero synchronous UI-thread disk I/O on normal paths),
+//! and exposes an explicit flush hook for deterministic shutdown teardown.
 
 use shell_win32::ShellSettings;
 
@@ -26,11 +27,20 @@ impl ShellRuntime {
             .clone()
     }
 
+    /// Flushes any pending debounced `settings.json` writes synchronously (e.g. during shutdown).
+    pub(crate) fn flush_settings_store(&self) {
+        if let Ok(store) = self.settings_store.lock() {
+            let _ = store.flush();
+        }
+        self.record_self_settings_write();
+    }
+
     /// Commits a settings mutation through the single store lock.
     ///
-    /// In live desktop mode (`!self.is_headless`), disk persistence happens first;
-    /// if saving fails, neither the store nor caller runtime state is modified.
-    /// In headless snapshot mode (`self.is_headless`), the mutation updates the
+    /// In live desktop mode (`!self.is_headless`), schedules debounced background persistence
+    /// (`200 ms` coalescing) without blocking the UI thread; if the target path is known
+    /// unwritable, persistence fails immediately and neither the store nor caller runtime state
+    /// is modified. In headless snapshot mode (`self.is_headless`), the mutation updates the
     /// in-memory store without touching the user's real `%APPDATA%` file.
     pub(crate) fn commit_settings(
         &self,
@@ -70,14 +80,16 @@ impl ShellRuntime {
                 changed: false,
             });
         }
-        if persist_to_disk {
-            store.update(next).map_err(|err| err.to_string())?;
+        let wrote_synchronously = if persist_to_disk {
+            store.update_debounced(next).map_err(|err| err.to_string())?;
+            !store.has_pending_write()
         } else {
             *store.settings_mut() = next;
-        }
+            false
+        };
         let saved = store.settings().clone();
         drop(store);
-        if persist_to_disk {
+        if wrote_synchronously {
             self.record_self_settings_write();
         }
         Ok(SettingsCommit {

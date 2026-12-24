@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 #[cfg(test)]
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
@@ -19,6 +19,10 @@ use std::time::Duration;
 
 use shell_search::ipc::{IpcVolumeInfo, PackedMftRecord, PackedUsnRecord};
 use shell_search::usn::{Usn, VolumeFsKind, VolumeHandle, list_local_volumes, usn_error};
+
+use crate::volume_whitelist::{LocalVolumeWhitelist, canonical_volume_key};
+#[cfg(test)]
+use crate::volume_whitelist::validate_strict_volume_guid;
 
 const DEFAULT_JOURNAL_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_JOURNAL_ALLOC_DELTA: u64 = 4 * 1024 * 1024;
@@ -62,8 +66,24 @@ pub enum UsnPollOutcome {
     Error { code: u32, message: String },
 }
 
+const ERROR_ACCESS_DENIED_CODE: u32 = 5;
+const ERROR_INVALID_PARAMETER_CODE: u32 = 87;
+
+fn auth_error_code(err: &io::Error) -> u32 {
+    match err.kind() {
+        io::ErrorKind::InvalidInput => ERROR_INVALID_PARAMETER_CODE,
+        io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED_CODE,
+        _ => err.raw_os_error().unwrap_or(1) as u32,
+    }
+}
+
 /// Strictly read-only volume access interface consumed by [`crate::pipe_server::PipeServer`].
 pub trait ServiceVolumeSource: Send + Sync {
+    /// Strictly validates `volume_guid` format (`\\?\Volume{GUID}`) and checks membership in
+    /// the server's authorized volume whitelist, returning the canonical device path without
+    /// a trailing backslash.
+    fn authorize_volume(&self, volume_guid: &str) -> io::Result<String>;
+
     /// Lists eligible local volumes, optionally including removable NTFS/ReFS volumes.
     fn list_volumes(&self, include_removable: bool) -> io::Result<Vec<IpcVolumeInfo>>;
 
@@ -98,20 +118,32 @@ struct ActiveVolumeOp {
 
 /// Production read-only live volume source backed by `shell_search::usn::VolumeHandle`.
 ///
-/// Tracks per-volume active handles and cancellation tokens so `SERVICE_CONTROL_DEVICEEVENT`
+/// Enforces a local fixed (`DRIVE_FIXED`) NTFS/ReFS volume whitelist and tracks per-volume
+/// active handles and cancellation tokens so `SERVICE_CONTROL_DEVICEEVENT`
 /// (`DBT_DEVICEQUERYREMOVE`) and service shutdown immediately cancel in-flight overlapped
 /// `DeviceIoControl` calls and release handles in <1ms.
-#[derive(Default)]
 pub struct LiveVolumeSource {
     all_cancelled: AtomicBool,
     active_ops: Mutex<HashMap<String, Vec<ActiveVolumeOp>>>,
     usn_handles: Mutex<HashMap<String, Arc<VolumeHandle>>>,
+    whitelist: LocalVolumeWhitelist,
+}
+
+impl Default for LiveVolumeSource {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LiveVolumeSource {
-    /// Creates a new production live volume source.
+    /// Creates a new production live volume source with a local fixed NTFS/ReFS whitelist.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            all_cancelled: AtomicBool::new(false),
+            active_ops: Mutex::new(HashMap::new()),
+            usn_handles: Mutex::new(HashMap::new()),
+            whitelist: LocalVolumeWhitelist::new_live(),
+        }
     }
 
     fn register_op(
@@ -224,14 +256,22 @@ fn is_journal_invalidated_error(err: &io::Error) -> bool {
 }
 
 impl ServiceVolumeSource for LiveVolumeSource {
-    fn list_volumes(&self, include_removable: bool) -> io::Result<Vec<IpcVolumeInfo>> {
-        let descriptors = list_local_volumes(include_removable)?;
+    fn authorize_volume(&self, volume_guid: &str) -> io::Result<String> {
+        self.whitelist.authorize_volume(volume_guid)
+    }
+
+    fn list_volumes(&self, _include_removable: bool) -> io::Result<Vec<IpcVolumeInfo>> {
+        // Only advertise local fixed NTFS/ReFS volumes that satisfy the server whitelist.
+        let descriptors = list_local_volumes(false)?;
         let mut out = Vec::new();
         for desc in descriptors {
             if !matches!(desc.fs_kind, VolumeFsKind::Ntfs | VolumeFsKind::Refs) {
                 continue;
             }
-            let Ok(handle) = VolumeHandle::open_read_only(&desc.volume_guid) else {
+            let Ok(canonical_path) = self.authorize_volume(&desc.volume_guid) else {
+                continue;
+            };
+            let Ok(handle) = VolumeHandle::open_read_only(&canonical_path) else {
                 continue;
             };
             let (journal_id, lowest_valid_usn, next_usn) = match query_or_create_usn_journal(&handle)
@@ -266,8 +306,9 @@ impl ServiceVolumeSource for LiveVolumeSource {
             ));
         }
 
-        let key = volume_guid.to_ascii_lowercase();
-        let handle = Arc::new(VolumeHandle::open_read_only(volume_guid)?);
+        let canonical_path = self.authorize_volume(volume_guid)?;
+        let key = canonical_path.to_ascii_lowercase();
+        let handle = Arc::new(VolumeHandle::open_read_only(&canonical_path)?);
         let op_cancel = Arc::new(AtomicBool::new(false));
         let _guard = self.register_op(&key, Arc::clone(&op_cancel), Arc::clone(&handle));
 
@@ -333,8 +374,17 @@ impl ServiceVolumeSource for LiveVolumeSource {
         if cancel.load(Ordering::Acquire) || self.all_cancelled.load(Ordering::Acquire) {
             return UsnPollOutcome::Idle;
         }
-        let key = volume_guid.to_ascii_lowercase();
-        let handle = match self.get_or_open_usn_handle(&key, volume_guid) {
+        let canonical_path = match self.authorize_volume(volume_guid) {
+            Ok(path) => path,
+            Err(err) => {
+                return UsnPollOutcome::Error {
+                    code: auth_error_code(&err),
+                    message: err.to_string(),
+                };
+            }
+        };
+        let key = canonical_path.to_ascii_lowercase();
+        let handle = match self.get_or_open_usn_handle(&key, &canonical_path) {
             Ok(h) => h,
             Err(err) if is_volume_removed_error(&err) => return UsnPollOutcome::VolumeRemoved,
             Err(err) => {
@@ -415,7 +465,7 @@ impl ServiceVolumeSource for LiveVolumeSource {
     }
 
     fn cancel_volume(&self, volume_guid: &str) {
-        let key = volume_guid.to_ascii_lowercase();
+        let key = canonical_volume_key(volume_guid);
         let ops: Vec<(Arc<AtomicBool>, Arc<VolumeHandle>)> = {
             let map = self.active_ops.lock().unwrap_or_else(|e| e.into_inner());
             map.get(&key)
@@ -469,6 +519,7 @@ pub struct MockVolumeSource {
 #[derive(Default)]
 struct MockVolumeState {
     volumes: Vec<IpcVolumeInfo>,
+    whitelist: HashSet<String>,
     mft_chunks: HashMap<String, (Vec<Vec<PackedMftRecord>>, MftStreamSummary)>,
     usn_queues: HashMap<String, VecDeque<UsnPollOutcome>>,
     cancelled_volumes: Vec<String>,
@@ -486,6 +537,9 @@ impl MockVolumeSource {
 
     pub fn add_volume(&self, vol: IpcVolumeInfo) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(canonical) = validate_strict_volume_guid(&vol.volume_guid) {
+            st.whitelist.insert(canonical.to_ascii_lowercase());
+        }
         st.volumes.push(vol);
     }
 
@@ -497,13 +551,13 @@ impl MockVolumeSource {
     ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.mft_chunks
-            .insert(volume_guid.to_ascii_lowercase(), (chunks, summary));
+            .insert(canonical_volume_key(volume_guid), (chunks, summary));
     }
 
     pub fn push_usn_event(&self, volume_guid: &str, outcome: UsnPollOutcome) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.usn_queues
-            .entry(volume_guid.to_ascii_lowercase())
+            .entry(canonical_volume_key(volume_guid))
             .or_default()
             .push_back(outcome);
         self.cv.notify_all();
@@ -517,6 +571,20 @@ impl MockVolumeSource {
 
 #[cfg(test)]
 impl ServiceVolumeSource for MockVolumeSource {
+    fn authorize_volume(&self, volume_guid: &str) -> io::Result<String> {
+        let canonical = validate_strict_volume_guid(volume_guid)?;
+        let key = canonical.to_ascii_lowercase();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.whitelist.contains(&key) {
+            Ok(canonical)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("volume is not in local fixed volume whitelist: {canonical}"),
+            ))
+        }
+    }
+
     fn list_volumes(&self, include_removable: bool) -> io::Result<Vec<IpcVolumeInfo>> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(st
@@ -533,7 +601,8 @@ impl ServiceVolumeSource for MockVolumeSource {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(Vec<PackedMftRecord>) -> io::Result<()>,
     ) -> io::Result<MftStreamSummary> {
-        let key = volume_guid.to_ascii_lowercase();
+        let canonical = self.authorize_volume(volume_guid)?;
+        let key = canonical.to_ascii_lowercase();
         let (chunks, summary) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.mft_chunks.get(&key).cloned().ok_or_else(|| {
@@ -562,7 +631,16 @@ impl ServiceVolumeSource for MockVolumeSource {
         _start_usn: Usn,
         cancel: &AtomicBool,
     ) -> UsnPollOutcome {
-        let key = volume_guid.to_ascii_lowercase();
+        let canonical = match self.authorize_volume(volume_guid) {
+            Ok(p) => p,
+            Err(err) => {
+                return UsnPollOutcome::Error {
+                    code: auth_error_code(&err),
+                    message: err.to_string(),
+                };
+            }
+        };
+        let key = canonical.to_ascii_lowercase();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ev) = st.usn_queues.get_mut(&key).and_then(VecDeque::pop_front) {
             return ev;

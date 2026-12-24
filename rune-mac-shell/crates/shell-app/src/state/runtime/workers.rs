@@ -1,7 +1,25 @@
 //! Home Indicator registration, cursor samples, worker condvar wakeups, and About PC cache.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static DETECTED_GPU_READY: AtomicBool = AtomicBool::new(false);
+static DETECTED_LOW_COST_IGPU: AtomicBool = AtomicBool::new(false);
+
+/// Records the process-wide detected integrated-GPU mode flag once a GPU device initializes.
+#[inline]
+pub(crate) fn record_detected_low_cost_igpu(low_cost: bool) {
+    DETECTED_LOW_COST_IGPU.store(low_cost, Ordering::Release);
+    DETECTED_GPU_READY.store(true, Ordering::Release);
+}
+
+/// Returns the process-wide detected integrated-GPU mode flag once any GPU frame has run.
+#[inline]
+pub(crate) fn detected_low_cost_igpu() -> Option<bool> {
+    DETECTED_GPU_READY
+        .load(Ordering::Acquire)
+        .then(|| DETECTED_LOW_COST_IGPU.load(Ordering::Acquire))
+}
 
 use shell_win32::{AboutPcInfo, get_about_pc_summary};
 
@@ -202,5 +220,22 @@ impl ShellRuntime {
             .about_pc_cache
             .get_or_init(get_about_pc_summary)
             .clone()
+    }
+
+    /// Returns `true` when the active GPU was classified as an integrated / low-bandwidth tier
+    /// (`OpticalQualityTier::IntegratedGpu`), either cached on `ShellRuntime` or globally detected.
+    #[inline]
+    pub fn is_low_cost_igpu(&self) -> bool {
+        self.core_flags.is_low_cost_igpu.load(Ordering::Acquire)
+            || detected_low_cost_igpu().unwrap_or(false)
+    }
+
+    /// Updates the cached integrated-GPU flag and returns `true` when the value changed.
+    #[inline]
+    pub fn set_low_cost_igpu(&self, low_cost: bool) -> bool {
+        self.core_flags
+            .is_low_cost_igpu
+            .swap(low_cost, Ordering::AcqRel)
+            != low_cost
     }
 }

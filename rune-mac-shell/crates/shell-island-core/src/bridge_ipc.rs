@@ -110,7 +110,7 @@ pub struct CliActivityUpdate {
     pub progress: Option<f32>,
     #[serde(default)]
     pub phase: CliActivityPhase,
-    #[serde(default)]
+    #[serde(default, rename = "activity_kind")]
     pub kind: Option<LiveActivityKind>,
     /// Optional override for how long a finished activity lingers (ms, clamped to 60 s).
     #[serde(default)]
@@ -204,4 +204,31 @@ pub fn sanitize_bridge_text(raw: &str, max_chars: usize) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_activity_request_roundtrips_with_kind_without_tag_collision() {
+        let frame = BridgeFrame {
+            version: BRIDGE_PROTOCOL_VERSION,
+            request: BridgeRequest::LiveActivity(CliActivityUpdate {
+                id: "build".into(),
+                source: Some("cargo".into()),
+                title: Some("Build".into()),
+                detail: None,
+                progress: Some(0.5),
+                phase: CliActivityPhase::Running,
+                kind: Some(LiveActivityKind::Build),
+                linger_ms: None,
+                keep: false,
+                end: false,
+            }),
+        };
+        let wire = serde_json::to_string(&frame).expect("serialize");
+        let parsed: BridgeFrame = serde_json::from_str(&wire).expect("deserialize");
+        assert_eq!(parsed, frame);
+    }
 }

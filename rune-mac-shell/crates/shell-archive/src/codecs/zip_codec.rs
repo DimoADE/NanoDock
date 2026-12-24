@@ -27,7 +27,9 @@ use crate::model::{
     TestReport,
 };
 use crate::ops::queue::{CancelToken, PauseFlag, ProgressReporter};
-use crate::security::{check_zip_bomb, is_safe_symlink_target, resolve_safe_extract_path};
+use crate::security::{
+    StreamBombGuard, check_zip_bomb, is_safe_symlink_target, resolve_safe_extract_path,
+};
 use crate::smart_extract::{ConflictResolution, plan_smart_extract, resolve_conflict_path};
 use crate::volumes::{MultiVolumeReader, SplitWriter};
 
@@ -141,6 +143,9 @@ pub fn extract_zip(
 
     let mut summary = ExtractSummary { output_dir: plan.target_dir.clone(), ..ExtractSummary::default() };
     let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut bomb_guard = options.zip_bomb_guard.then(|| {
+        StreamBombGuard::with_default_policy(path, index.stats.archive_file_bytes, &plan.target_dir)
+    });
 
     for meta in &index.entries {
         pause.wait_or_cancel(cancel)?;
@@ -170,8 +175,18 @@ pub fn extract_zip(
                 continue;
             }
         };
-        write_stream_checked(
-            path, &write_path, &mut entry, &mut buf, options.inherit_motw_zone, cancel, pause, progress, &mut summary,
+        let _ = write_stream_checked(
+            path,
+            &write_path,
+            &mut entry,
+            &mut buf,
+            options.inherit_motw_zone,
+            bomb_guard.as_mut(),
+            meta.compressed_bytes,
+            cancel,
+            pause,
+            progress,
+            &mut summary,
         )?;
         progress.advance_item(&rel_str);
     }

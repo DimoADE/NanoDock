@@ -14,3 +14,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 shell-widget-ir = { workspace = true }
 ureq = { workspace = true }
+
+[lints]
+workspace = true

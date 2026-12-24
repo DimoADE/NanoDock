@@ -24,9 +24,10 @@ use crate::app::bootstrap::{
     menubar_scene_battery_full_charging, select_primary_display,
 };
 use crate::app::dock_compositor::{
-    DOCK_COMPOSITOR_SLOT, DOCK_LIVE_MONITOR_WIDTH_DIP_BITS, PendingDockReposition,
-    current_dock_vsync_dpi, enqueue_dock_reposition, publish_dock_vsync_dpi,
-    publish_live_dock_monitor_width_dip, shell_dock_poll, shell_dock_view,
+    DOCK_COMPOSITOR_SLOT, DOCK_LIVE_MONITOR_WIDTH_DIP_BITS, OpticalBridgeHandle,
+    PendingDockReposition, TrackedOpticalCompositor, current_dock_vsync_dpi,
+    enqueue_dock_reposition, publish_dock_vsync_dpi, publish_live_dock_monitor_width_dip,
+    shell_dock_poll, shell_dock_view,
 };
 use crate::app::menubar_compositor::MENUBAR_COMPOSITOR_SLOT;
 use crate::app::safety::sync_wgpu_ready_metric;
@@ -369,7 +370,7 @@ fn prepare_initial_dock_state(
     });
     let dock_comp_for_anim = Arc::clone(&hosts.dock_compositor);
     let on_animation_active = Arc::new(move |active: bool| {
-        if let Ok(comp) = dock_comp_for_anim.lock() {
+        if let Ok(mut comp) = dock_comp_for_anim.lock() {
             comp.set_anim_timer_active(active);
         }
     });
@@ -394,6 +395,8 @@ fn prepare_initial_dock_state(
     initial_dock_state.glass_tinted =
         initial_settings.glass_style == shell_win32::dock_store::GlassStyle::Tinted;
     initial_dock_state.frosted = initial_settings.preferences.frosted;
+    initial_dock_state.host_backdrop_unavailable =
+        !is_headless && !shell_compositor::is_host_backdrop_supported();
     initial_dock_state.set_orientation(layout.dock_orientation());
     initial_dock_state.set_window_size(initial_dock_size_dip.0, initial_dock_size_dip.1);
     initial_dock_state.set_external_cursor_sampling(!is_headless);
@@ -456,12 +459,13 @@ fn build_dock_app(
     let dock_comp_for_frame = Arc::clone(&hosts.dock_compositor);
     let frame0_gate_for_dock = Arc::clone(&hosts.frame0_gate);
     let surface = rune::NativeSurface::new();
+    let optical_bridge = OpticalBridgeHandle::new();
     let mut optics = macos_optical::OpticalCompositor::new();
     if !is_headless {
         optics = optics.with_lens_surface(surface.clone());
     }
     let mut dock_app = App::new(dock_spec)
-        .compositor(optics)
+        .compositor(TrackedOpticalCompositor::new(optics, optical_bridge.clone()))
         .frame_latency(1)
         .init(move || initial_dock_state)
         .on_frame_drawn(move |rt| {
@@ -471,9 +475,31 @@ fn build_dock_app(
             let presented_hit_rect = rt.state.current_pill_hit_rect();
             let presented_hide_progress = rt.state.hide_progress();
             if let Ok(mut guard) = dock_comp_for_frame.lock() {
+                guard.sync_presented_optical_state(
+                    rt.state.frosted,
+                    rt.state.current_resting_bounds(),
+                    presented_bounds,
+                    rt.state.max_scale(),
+                    rt.state.is_animating(),
+                );
                 // Hover-only fisheye motion can move slots without changing the item list.
                 if let Some(runtime) = guard.runtime.as_ref().and_then(Weak::upgrade) {
                     runtime.sync_dock_live_hit_snapshot(&rt.state);
+                    let want_igpu = guard.is_low_cost_igpu();
+                    let want_bd_unavail = !is_headless && guard.is_host_backdrop_unavailable();
+                    if runtime.set_low_cost_igpu(want_igpu) {
+                        runtime.popover_handle.update(move |st, _| {
+                            st.set_low_cost_igpu(want_igpu);
+                        });
+                    }
+                    if rt.state.low_cost_igpu != want_igpu
+                        || rt.state.host_backdrop_unavailable != want_bd_unavail
+                    {
+                        runtime.dock_handle.update(move |st, _| {
+                            st.low_cost_igpu = want_igpu;
+                            st.host_backdrop_unavailable = want_bd_unavail;
+                        });
+                    }
                 }
                 guard.sync_presented_hide_progress(presented_hide_progress);
                 guard.set_blur_percent(rt.state.blur_percent);
@@ -530,12 +556,16 @@ fn build_dock_app(
             .on_quit(on_primary_shell_window_quit);
     }
     let dock_handle = dock_app.handle();
-    if !is_headless && let Ok(mut host) = hosts.dock_compositor.lock() {
-        let wake = dock_handle.clone();
-        host.capture = crate::os_services::live_window_capture::dock::worker::BackdropCapture::start(
-            surface,
-            move || wake.wake(),
-        );
+    if let Ok(mut host) = hosts.dock_compositor.lock() {
+        host.optical_bridge = Some(optical_bridge);
+        if !is_headless {
+            let wake = dock_handle.clone();
+            host.capture =
+                crate::os_services::live_window_capture::dock::worker::BackdropCapture::start(
+                    surface,
+                    move || wake.wake(),
+                );
+        }
     }
     (dock_app, dock_handle)
 }
@@ -787,8 +817,12 @@ fn sync_initial_motion_and_toast_callbacks(
         st.set_reduce_transparency(init_rt);
     });
     let cfg_p = init_cfg.clone();
+    let init_igpu = runtime.is_low_cost_igpu();
+    let init_bd_unavail = !is_headless && !shell_compositor::is_host_backdrop_supported();
     popover_handle.update(move |st, _| {
         st.set_motion_config(cfg_p);
+        st.set_low_cost_igpu(init_igpu);
+        st.set_host_backdrop_unavailable(init_bd_unavail);
         if !is_headless {
             st.dark = init_dark;
             st.set_reduce_motion(init_rm);
@@ -816,6 +850,8 @@ fn sync_initial_motion_and_toast_callbacks(
             s.glass_style == shell_win32::dock_store::GlassStyle::Tinted,
             s.preferences.blur,
         )
+        .with_low_cost_igpu(init_igpu)
+        .with_host_backdrop_unavailable(init_bd_unavail)
     };
     overlays.apps_launcher_handle.update(move |st, _| {
         st.set_motion_config(cfg_apps);

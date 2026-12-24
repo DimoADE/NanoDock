@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::model::{AppMgrError, AppMgrResult, AppRecord, FirewallRuleState};
+use crate::system_tools::system32_tool_path;
 
 /// Canonical prefix for all outbound firewall rules managed by NanoAppManager.
 pub const FIREWALL_RULE_PREFIX: &str = "NanoAppManager Block - ";
@@ -322,7 +323,7 @@ fn validate_firewall_exe_path(exe_path: &Path) -> AppMgrResult<()> {
 }
 
 fn run_netsh(args: &[&str]) -> AppMgrResult<std::process::Output> {
-    let mut cmd = Command::new("netsh");
+    let mut cmd = Command::new(system32_tool_path("netsh.exe"));
     cmd.args(args);
     #[cfg(windows)]
     {

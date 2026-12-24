@@ -682,7 +682,7 @@ impl OpticalPass {
         } else {
             (site.instance.rect, pyramid_place, frame_size)
         };
-        let u = spec.to_uniform(
+        let mut u = spec.to_uniform(
             rect_for_u,
             scale,
             presence,
@@ -692,6 +692,10 @@ impl OpticalPass {
             has_pyramid,
             desktop,
         );
+        if self.quality_tier.is_low_cost_igpu() {
+            let base_flags = u.viewport_flags[3] as u32;
+            u.viewport_flags[3] = (base_flags | OPTICAL_FLAG_LOW_COST_IGPU) as f32;
+        }
         let slot = self.batch.lb_uniforms.len();
         self.batch.lb_uniforms.push(u);
         let frame_slot = self.batch.frame_uniforms.len();

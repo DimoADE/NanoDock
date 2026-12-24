@@ -254,6 +254,22 @@ pub fn handle_window_fan_select_action(hwnd: isize, is_minimized: bool, runtime:
         return;
     }
     let raw_hwnd = HWND(hwnd as *mut _);
+    if let Some(sm) = runtime.stage_manager_handle().filter(|sm| {
+        sm.is_enabled()
+            && (sm.is_enabled_and_manages(hwnd)
+                || sm.is_enabled_and_hides_from_dock_minimized(hwnd))
+    }) {
+        let (monitor, app_key) = sm.tracked_hwnd_location(hwnd).unwrap_or_else(|| {
+            (
+                crate::os_services::stage_manager::filter::query_monitor_device_name(raw_hwnd),
+                crate::os_services::stage_manager::filter::resolve_window_app_key(raw_hwnd),
+            )
+        });
+        if !monitor.is_empty() && !app_key.is_empty() {
+            sm.on_dock_app_click(&monitor, &app_key, false);
+            return;
+        }
+    }
     if !unsafe { IsWindowVisible(raw_hwnd) }.as_bool() && !is_hwnd_app_hidden(hwnd) {
         // Window was hidden by the app itself (close-to-tray `SW_HIDE`): wake via `app_activator`
         // if we can resolve its Dock entry, preventing Qt/WeChat `ShowWindowAsync` freezes.

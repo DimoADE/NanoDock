@@ -914,7 +914,7 @@ fn start_genie_services(ctx: &BootstrapContext, services_arc: &Arc<Mutex<LiveSer
                 Arc::clone(&anim_disabled_flag),
                 move |trigger| {
                     if rt_genie.are_window_animations_disabled() { return; }
-                    if let Some(sm) = rt_genie.stage_manager_handle().filter(|sm| sm.is_enabled_and_manages(trigger.hwnd)) {
+                    if let Some(sm) = rt_genie.stage_manager_handle().filter(|sm| sm.is_enabled_and_should_handle_minimize(trigger.hwnd)) {
                         if let Some(s) = trigger.snapshot {
                             sm.supply_pre_minimize_snapshot(trigger.hwnd, s.bgra, s.width, s.height);
                         }

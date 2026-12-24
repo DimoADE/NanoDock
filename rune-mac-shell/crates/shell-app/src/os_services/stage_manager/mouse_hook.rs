@@ -171,7 +171,6 @@ fn detect_seam_crossing(b: &SeamBarrierZone, prev_x: i32, new_x: i32) -> f32 {
 
 /// Zero-hook placeholder preserving orchestrator lifecycle compatibility after removing global
 /// `WH_MOUSE_LL`. Spawns zero threads and installs zero system hooks.
-#[allow(dead_code)]
 pub(super) struct MouseSeamHookGuard;
 
 impl MouseSeamHookGuard {

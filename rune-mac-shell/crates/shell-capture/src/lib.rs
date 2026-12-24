@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! `shell-capture`: RustPin-powered screenshot capture (DXGI+HDR+GDI black-frame proof),
 //! smart UIA window/element snapping, bidirectional scroll stitching, native MP4/GIF screen
 //! recording, multi-engine OCR & translation, non-destructive vector annotations, history/color

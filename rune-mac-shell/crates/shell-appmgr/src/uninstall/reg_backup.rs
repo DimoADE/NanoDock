@@ -36,17 +36,27 @@ impl RegistryHive {
 
 /// Parses a registry path such as `HKCU\Software\Demo` or `HKEY_LOCAL_MACHINE\SOFTWARE\Demo`.
 pub fn parse_registry_path(raw: &str) -> AppMgrResult<(RegistryHive, String)> {
+    if raw.contains(['\0', '\r', '\n']) {
+        return Err(AppMgrError::InvalidInput(
+            "registry path contains forbidden control characters".into(),
+        ));
+    }
     let trimmed = raw.trim().replace('/', r"\");
     let (hive_part, subkey_raw) = trimmed.split_once('\\').ok_or_else(|| {
         AppMgrError::InvalidInput(format!("registry path missing hive separator: {raw}"))
     })?;
-    let subkey = subkey_raw.trim_matches('\\').to_owned();
-    if subkey.is_empty() {
+    let segments: Vec<&str> = subkey_raw
+        .split('\\')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
         return Err(AppMgrError::ProtectedTarget(format!(
             "refusing to target hive root: {raw}"
         )));
     }
-    let hive = match hive_part.to_ascii_uppercase().as_str() {
+    let subkey = segments.join(r"\");
+    let hive = match hive_part.trim().to_ascii_uppercase().as_str() {
         "HKCU" | "HKEY_CURRENT_USER" => RegistryHive::CurrentUser,
         "HKLM" | "HKEY_LOCAL_MACHINE" => RegistryHive::LocalMachine,
         _ => {
@@ -58,54 +68,105 @@ pub fn parse_registry_path(raw: &str) -> AppMgrResult<(RegistryHive, String)> {
     Ok((hive, subkey))
 }
 
-/// Returns `true` when `raw` points to a critical Windows registry hive or system root that
-/// must never be deleted by leftover cleanup.
+/// Returns `true` when `raw` points to a critical Windows registry hive, persistence/hijack
+/// location (IFEO, Winlogon, Services, Run/RunOnce, Policies, Classes, etc.), or NanoDock key
+/// that must never be modified, restored, or deleted by leftover cleanup.
 pub fn is_protected_registry_path(raw: &str) -> bool {
     let Ok((hive, subkey)) = parse_registry_path(raw) else {
         return true;
     };
     let lower = subkey.to_ascii_lowercase();
     let segments: Vec<&str> = lower.split('\\').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
-        return true;
-    }
-    // Never delete top-level roots like `Software`, `System`, `Hardware`, `SAM`, `Security`.
-    if segments.len() == 1 {
+    // Never touch hive roots or top-level keys like `Software`, `System`, `Hardware`, `SAM`, `Security`.
+    if segments.len() <= 1 {
         return true;
     }
     if matches!(
         segments[0],
-        "system" | "hardware" | "sam" | "security" | "bcd00000000"
+        "system" | "hardware" | "sam" | "security" | "bcd00000000" | "environment"
     ) {
         return true;
     }
-    if segments[0] == "software"
-        && segments.len() == 2
-        && matches!(
-            segments[1],
-            "microsoft" | "policies" | "classes" | "wow6432node" | "clients" | "registeredapplications"
-        )
-    {
+    if lower.contains("nanodock") {
         return true;
     }
-    if lower.starts_with(r"software\microsoft\windows nt\")
-        || lower == r"software\microsoft\windows nt"
-        || lower == r"software\microsoft\windows"
-        || lower == r"software\microsoft\windows\currentversion"
-        || lower == r"software\microsoft\windows\currentversion\uninstall"
-        || lower == r"software\wow6432node\microsoft\windows\currentversion\uninstall"
-        || lower == r"software\microsoft\windows\currentversion\run"
-        || lower.contains("nanodock")
-    {
+    if is_protected_normalized_subkey(hive, &lower) {
         return true;
     }
+    // Also evaluate the WOW6432Node-collapsed view so 32-bit redirected keys cannot bypass guards.
+    if let Some(rest) = lower.strip_prefix(r"software\wow6432node\") {
+        let logical = format!(r"software\{rest}");
+        if is_protected_normalized_subkey(hive, &logical) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_protected_normalized_subkey(hive: RegistryHive, lower: &str) -> bool {
+    const EXACT_PROTECTED_ROOTS: [&str; 10] = [
+        r"software\microsoft",
+        r"software\policies",
+        r"software\classes",
+        r"software\wow6432node",
+        r"software\clients",
+        r"software\registeredapplications",
+        r"software\microsoft\windows",
+        r"software\microsoft\windows\currentversion",
+        r"software\microsoft\windows\currentversion\uninstall",
+        r"software\microsoft\windows\currentversion\explorer",
+    ];
+    if EXACT_PROTECTED_ROOTS.contains(&lower) {
+        return true;
+    }
+
+    const PROTECTED_SUBTREES: [&str; 22] = [
+        // Covers Image File Execution Options (IFEO), Winlogon, AppInit_DLLs, SilentProcessExit,
+        // Schedule, AppCompatFlags, AeDebug, Drivers32, ProfileList, Accessibility, etc.
+        r"software\microsoft\windows nt",
+        r"software\microsoft\windows\currentversion\run",
+        r"software\microsoft\windows\currentversion\runonce",
+        r"software\microsoft\windows\currentversion\runonceex",
+        r"software\microsoft\windows\currentversion\runservices",
+        r"software\microsoft\windows\currentversion\runservicesonce",
+        r"software\microsoft\windows\currentversion\policies",
+        r"software\microsoft\windows\currentversion\explorer\startupapproved",
+        r"software\microsoft\windows\currentversion\explorer\shellexecutehooks",
+        r"software\microsoft\windows\currentversion\explorer\browser helper objects",
+        r"software\microsoft\windows\currentversion\explorer\shell folders",
+        r"software\microsoft\windows\currentversion\explorer\user shell folders",
+        r"software\microsoft\windows\currentversion\shellserviceobjectdelayload",
+        r"software\microsoft\windows\currentversion\authentication",
+        r"software\microsoft\windows\currentversion\group policy",
+        r"software\microsoft\windows\currentversion\app paths",
+        r"software\policies\microsoft\windows",
+        r"software\microsoft\windows defender",
+        r"software\microsoft\command processor",
+        r"software\microsoft\active setup",
+        r"software\microsoft\cryptography",
+        r"software\microsoft\systemcertificates",
+    ];
+    for prefix in PROTECTED_SUBTREES {
+        if lower == prefix || starts_with_reg_segment(lower, prefix) {
+            return true;
+        }
+    }
+
+    if lower == r"software\classes" || starts_with_reg_segment(lower, r"software\classes") {
+        return true;
+    }
+
     if hive == RegistryHive::LocalMachine
-        && (lower.starts_with(r"software\microsoft\windows\currentversion\policies")
-            || lower.starts_with(r"software\policies\microsoft\windows"))
+        && (lower == r"software\policies" || starts_with_reg_segment(lower, r"software\policies"))
     {
         return true;
     }
     false
+}
+
+fn starts_with_reg_segment(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// Encodes `.reg` text into standard Windows UTF-16LE with BOM (`0xFF 0xFE`).
@@ -285,7 +346,27 @@ pub fn restore_reg_backup_file(reg_path: &Path) -> AppMgrResult<usize> {
 }
 
 /// Parses and applies Windows Registry Editor Version 5.00 text directly via `windows_registry`.
+///
+/// Validates every registry section header against [`is_protected_registry_path`] before creating
+/// or modifying any key so a tampered `.reg` backup cannot write to protected system keys such as
+/// IFEO, Winlogon, Services, or Run/RunOnce.
 pub fn restore_reg_backup_text(content: &str) -> AppMgrResult<usize> {
+    // Phase 1: pre-validate every section header atomically before touching the registry.
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
+            let raw_spec = &line[1..line.len() - 1];
+            let key_spec = raw_spec.strip_prefix('-').unwrap_or(raw_spec);
+            let _ = parse_registry_path(key_spec)?;
+            if is_protected_registry_path(key_spec) {
+                return Err(AppMgrError::ProtectedTarget(format!(
+                    "refusing to restore protected registry key: {key_spec}"
+                )));
+            }
+        }
+    }
+
+    // Phase 2: apply validated keys and values.
     let mut current_key: Option<Key> = None;
     let mut restored_keys = 0usize;
 
@@ -302,6 +383,11 @@ pub fn restore_reg_backup_text(content: &str) -> AppMgrResult<usize> {
             if key_spec.starts_with('-') {
                 current_key = None;
                 continue;
+            }
+            if is_protected_registry_path(key_spec) {
+                return Err(AppMgrError::ProtectedTarget(format!(
+                    "refusing to restore protected registry key: {key_spec}"
+                )));
             }
             let (hive, subkey) = parse_registry_path(key_spec)?;
             let created = hive.root_key().create(&subkey).map_err(|e| {

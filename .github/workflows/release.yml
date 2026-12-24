@@ -62,6 +62,14 @@ jobs:
           cargo test -p shell-capture
           cargo test -p shell-appmgr
           cargo test -p shell-files
+          cargo test -p nanosearch-svc
+          cargo test -p nanodock-bridge
+          cargo test -p shell-island-core
+          cargo test -p shell-island-shelf
+          cargo test -p shell-island-mail
+          cargo test -p shell-island-daily
+          cargo test -p shell-island-ai
+          cargo test -p shell-island-sense
           cargo test -p shell-win32 --lib dock_store
           cargo test -p shell-win32 --lib replace_listener_tests
           cargo test -p shell-ui --lib

@@ -28,6 +28,45 @@ use super::data_bridge::dispatch_island_widget_action;
 use super::module_hub::IslandModuleHub;
 use super::scenes::{ISLAND_SCENES, resolve_headless_island_size_dip};
 
+/// Stores `value` into `slot` (replacing any older queued update) and returns `true` only on the
+/// `None -> Some` transition so at most one deferred UI-thread flush is scheduled at a time.
+#[inline]
+fn coalesce_pending<T>(slot: &Mutex<Option<T>>, value: T) -> bool {
+    slot.lock()
+        .map(|mut pending| pending.replace(value).is_none())
+        .unwrap_or(false)
+}
+
+/// Applies hit-region updates immediately when `ctrl_arc` is uncontended; on lock contention,
+/// coalesces the latest rects into `pending_hit_rects` and schedules a main-thread flush so
+/// `WM_NCHITTEST` hit regions are never silently dropped.
+fn dispatch_hit_rects_update(
+    ctrl_arc: &Arc<Mutex<NanoIslandController>>,
+    pending_hit_rects: &Arc<Mutex<Option<Vec<[f32; 4]>>>>,
+    rt_weak: &Weak<ShellRuntime>,
+    rects: Vec<[f32; 4]>,
+) {
+    if let Ok(mut ctrl) = ctrl_arc.try_lock() {
+        if let Ok(mut pending) = pending_hit_rects.lock() {
+            *pending = None;
+        }
+        ctrl.sync_hit_regions(&rects);
+    } else if coalesce_pending(pending_hit_rects, rects)
+        && let Some(rt) = rt_weak.upgrade()
+    {
+        let ctrl_flush = Arc::clone(ctrl_arc);
+        let pending_flush = Arc::clone(pending_hit_rects);
+        rt.menubar_handle.update_if(move |_, _| {
+            if let Some(latest) = pending_flush.lock().ok().and_then(|mut g| g.take())
+                && let Ok(mut ctrl) = ctrl_flush.lock()
+            {
+                ctrl.sync_hit_regions(&latest);
+            }
+            false
+        });
+    }
+}
+
 /// Builds the Rune `App<NanoIslandState>` with strict zero-FPS polling and all headless scenes.
 pub(crate) fn build_island_app(
     is_headless: bool,
@@ -133,25 +172,19 @@ pub(crate) fn build_island_window_spec(
                         *pending = None;
                     }
                     ctrl.sync_frame_backdrop(&snap, &rt_drawn);
-                } else {
-                    let should_schedule = pending_frame_snap
-                        .lock()
-                        .map(|mut pending| pending.replace(snap).is_none())
-                        .unwrap_or(false);
-                    if should_schedule {
-                        let ctrl_flush = Arc::clone(&ctrl_drawn);
-                        let rt_flush = Arc::clone(&rt_drawn);
-                        let pending_flush = Arc::clone(&pending_frame_snap);
-                        rt_drawn.menubar_handle.update_if(move |_, _| {
-                            let latest = pending_flush.lock().ok().and_then(|mut g| g.take());
-                            if let Some(latest_snap) = latest
-                                && let Ok(mut ctrl) = ctrl_flush.lock()
-                            {
-                                ctrl.sync_frame_backdrop(&latest_snap, &rt_flush);
-                            }
-                            false
-                        });
-                    }
+                } else if coalesce_pending(&pending_frame_snap, snap) {
+                    let ctrl_flush = Arc::clone(&ctrl_drawn);
+                    let rt_flush = Arc::clone(&rt_drawn);
+                    let pending_flush = Arc::clone(&pending_frame_snap);
+                    rt_drawn.menubar_handle.update_if(move |_, _| {
+                        let latest = pending_flush.lock().ok().and_then(|mut g| g.take());
+                        if let Some(latest_snap) = latest
+                            && let Ok(mut ctrl) = ctrl_flush.lock()
+                        {
+                            ctrl.sync_frame_backdrop(&latest_snap, &rt_flush);
+                        }
+                        false
+                    });
                 }
             })
             .on_window_released(move |_| {
@@ -297,7 +330,9 @@ fn build_island_callbacks(
     let rt_settings = Arc::downgrade(runtime);
     let rt_workshop = Arc::downgrade(runtime);
     let rt_recall = Arc::downgrade(runtime);
+    let rt_hits = Arc::downgrade(runtime);
     let ctrl_hits = Arc::downgrade(controller);
+    let pending_hit_rects: Arc<Mutex<Option<Vec<[f32; 4]>>>> = Arc::new(Mutex::new(None));
     let rt_phase = Arc::downgrade(runtime);
     let ctrl_phase = Arc::downgrade(controller);
     let on_hub_action = build_hub_action_callback(module_hub);
@@ -387,10 +422,8 @@ fn build_island_callbacks(
             }
         })),
         on_hit_rects_changed: Some(Arc::new(move |rects| {
-            if let Some(ctrl_arc) = ctrl_hits.upgrade()
-                && let Ok(mut ctrl) = ctrl_arc.try_lock()
-            {
-                ctrl.sync_hit_regions(&rects);
+            if let Some(ctrl_arc) = ctrl_hits.upgrade() {
+                dispatch_hit_rects_update(&ctrl_arc, &pending_hit_rects, &rt_hits, rects);
             }
         })),
         on_phase_changed: Some(Arc::new(move |next_phase| {
@@ -438,12 +471,7 @@ impl LiveIslandHooks {
         let Some(rt) = self.runtime.upgrade() else {
             return;
         };
-        let should_schedule = self
-            .pending_media
-            .lock()
-            .map(|mut pending| pending.replace(next).is_none())
-            .unwrap_or(false);
-        if should_schedule {
+        if coalesce_pending(&self.pending_media, next) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_media = Arc::clone(&self.pending_media);
             rt.menubar_handle.update_if(move |_, _| {
@@ -582,12 +610,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let Some(rt) = self.runtime.upgrade() else {
             return;
         };
-        let should_schedule = self
-            .pending_lyric
-            .lock()
-            .map(|mut pending| pending.replace(lyric).is_none())
-            .unwrap_or(false);
-        if should_schedule {
+        if coalesce_pending(&self.pending_lyric, lyric) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_lyric = Arc::clone(&self.pending_lyric);
             rt.menubar_handle.update_if(move |_, _| {
@@ -606,12 +629,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let Some(rt) = self.runtime.upgrade() else {
             return;
         };
-        let should_schedule = self
-            .pending_network
-            .lock()
-            .map(|mut pending| pending.replace((down_kbps, up_kbps)).is_none())
-            .unwrap_or(false);
-        if should_schedule {
+        if coalesce_pending(&self.pending_network, (down_kbps, up_kbps)) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_network = Arc::clone(&self.pending_network);
             rt.menubar_handle.update_if(move |_, _| {
@@ -638,12 +656,7 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         {
             return false;
         }
-        let should_schedule = self
-            .pending_hud
-            .lock()
-            .map(|mut pending| pending.replace(hud).is_none())
-            .unwrap_or(false);
-        if should_schedule {
+        if coalesce_pending(&self.pending_hud, hud) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_hud = Arc::clone(&self.pending_hud);
             let rt_ui = Arc::clone(&rt);
@@ -787,16 +800,10 @@ impl IslandRuntimeHooks for LiveIslandHooks {
         let Some(rt) = self.runtime.upgrade() else {
             return;
         };
-        let should_schedule = self
-            .pending_ecology
-            .lock()
-            .map(|mut pending| {
-                pending
-                    .replace((fullscreen_monitors.to_vec(), maximized_monitors.to_vec()))
-                    .is_none()
-            })
-            .unwrap_or(false);
-        if should_schedule {
+        if coalesce_pending(
+            &self.pending_ecology,
+            (fullscreen_monitors.to_vec(), maximized_monitors.to_vec()),
+        ) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_ecology = Arc::clone(&self.pending_ecology);
             let rt_ui = Arc::clone(&rt);
@@ -981,5 +988,48 @@ impl IslandRuntimeHooks for LiveIslandHooks {
             op.apply(handle_opt.as_ref());
         }
         self.module_hub.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod pending_hit_rects_tests {
+    use super::*;
+    use crate::island_window::tests::build_test_runtime;
+
+    #[test]
+    fn coalesce_pending_schedules_once_and_keeps_latest_value() {
+        let slot: Mutex<Option<Vec<[f32; 4]>>> = Mutex::new(None);
+        let first = vec![[10.0, 10.0, 200.0, 40.0]];
+        let second = vec![[12.0, 12.0, 360.0, 180.0]];
+        assert!(coalesce_pending(&slot, first));
+        assert!(!coalesce_pending(&slot, second.clone()));
+        assert_eq!(slot.lock().unwrap().take(), Some(second));
+        assert!(coalesce_pending(&slot, vec![[0.0, 0.0, 100.0, 32.0]]));
+    }
+
+    #[test]
+    fn on_hit_rects_changed_coalesces_under_lock_contention_and_clears_on_uncontended_sync() {
+        let rt = build_test_runtime();
+        let ctrl_arc = Arc::new(Mutex::new(NanoIslandController::new(true)));
+        let pending: Arc<Mutex<Option<Vec<[f32; 4]>>>> = Arc::new(Mutex::new(None));
+        let rt_weak = Arc::downgrade(&rt);
+
+        let rect_stale = vec![[16.0, 16.0, 240.0, 44.0]];
+        let rect_latest = vec![[16.0, 16.0, 460.0, 268.0]];
+        {
+            let _held = ctrl_arc.lock().expect("hold controller lock");
+            dispatch_hit_rects_update(&ctrl_arc, &pending, &rt_weak, rect_stale);
+            dispatch_hit_rects_update(&ctrl_arc, &pending, &rt_weak, rect_latest.clone());
+            assert_eq!(
+                *pending.lock().unwrap(),
+                Some(rect_latest.clone()),
+                "contended try_lock must retain latest hit rects instead of dropping them"
+            );
+        }
+
+        let rect_after = vec![[20.0, 16.0, 280.0, 44.0]];
+        dispatch_hit_rects_update(&ctrl_arc, &pending, &rt_weak, rect_after.clone());
+        assert!(pending.lock().unwrap().is_none());
+        assert_eq!(ctrl_arc.lock().unwrap().last_hit_rects_dip, rect_after);
     }
 }

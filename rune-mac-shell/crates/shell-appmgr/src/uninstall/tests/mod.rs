@@ -1,6 +1,8 @@
 //! Unit tests for safe uninstall runner, Restart Manager lock check, two-stage leftover scanner,
 //! UTF-16LE `.reg` export/restore, and reversible quarantine lifecycle.
 
+mod security;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -414,7 +416,15 @@ fn runner_resolves_standard_quiet_msi_and_appx_invocations() {
     let inv = resolve_uninstall_invocation(&app, UninstallMode::Quiet)
         .expect("resolve quiet msi")
         .expect("invocation present");
-    assert_eq!(inv.executable, "msiexec.exe");
+    assert!(
+        Path::new(&inv.executable).is_absolute()
+            && inv
+                .executable
+                .to_ascii_lowercase()
+                .ends_with(r"\system32\msiexec.exe"),
+        "expected absolute System32 msiexec.exe path, got: {}",
+        inv.executable
+    );
     assert_eq!(
         inv.arguments.as_deref(),
         Some("/x {12345678-1234-1234-1234-1234567890AB} /qn /norestart")
@@ -432,7 +442,15 @@ fn runner_resolves_standard_quiet_msi_and_appx_invocations() {
     let appx_inv = resolve_uninstall_invocation(&appx, UninstallMode::Standard)
         .expect("resolve appx")
         .expect("appx invocation");
-    assert_eq!(appx_inv.executable, "powershell.exe");
+    assert!(
+        Path::new(&appx_inv.executable).is_absolute()
+            && appx_inv
+                .executable
+                .to_ascii_lowercase()
+                .ends_with(r"\system32\windowspowershell\v1.0\powershell.exe"),
+        "expected absolute System32 powershell.exe path, got: {}",
+        appx_inv.executable
+    );
     assert!(
         appx_inv
             .arguments

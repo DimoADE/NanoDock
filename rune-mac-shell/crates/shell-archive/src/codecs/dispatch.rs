@@ -14,7 +14,7 @@ use crate::model::{
     ExtractOptions, ExtractSummary, TestReport,
 };
 use crate::ops::queue::{CancelToken, PauseFlag, ProgressReporter};
-use crate::security::inherit_motw_zone;
+use crate::security::{StreamBombGuard, inherit_motw_zone};
 use crate::smart_extract::{is_dev_build_entry, is_os_junk_entry};
 
 /// Probes for an optional external `7z.exe` binary.
@@ -42,7 +42,9 @@ pub fn open_archive_with_external(
         ArchiveFormat::SevenZ => {
             sevenz_codec::open_sevenz_with_external(path, password, external_7z_path)
         }
-        ArchiveFormat::Rar => rar_codec::open_rar(path, password, preferred_locale),
+        ArchiveFormat::Rar => {
+            rar_codec::open_rar_with_external(path, password, preferred_locale, external_7z_path)
+        }
         _ => tar_codec::open_tar_or_stream(path, format, preferred_locale),
     }
 }
@@ -357,35 +359,63 @@ pub(crate) fn write_stream_checked(
     src: &mut dyn Read,
     buf: &mut [u8],
     do_motw: bool,
+    mut quota: Option<&mut StreamBombGuard>,
+    entry_compressed_bytes: Option<u64>,
     cancel: &CancelToken,
     pause: &PauseFlag,
     progress: &mut ProgressReporter,
     summary: &mut ExtractSummary,
-) -> ArchiveResult<()> {
+) -> ArchiveResult<u64> {
+    if let Some(guard) = quota.as_deref_mut() {
+        guard.begin_entry(entry_compressed_bytes);
+    }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut out = File::create(dst)?;
+    let mut entry_written = 0u64;
     loop {
         if let Err(e) = pause.wait_or_cancel(cancel) {
             drop(out);
             let _ = fs::remove_file(dst);
             return Err(e);
         }
-        let n = src.read(buf)?;
-        if n == 0 {
-            break;
+        let n = match src.read(buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(out);
+                let _ = fs::remove_file(dst);
+                return Err(ArchiveError::Io(e));
+            }
+        };
+        if let Some(guard) = quota.as_deref_mut()
+            && let Err(alert) = guard.check_and_record(n as u64)
+        {
+            drop(out);
+            let _ = fs::remove_file(dst);
+            return Err(ArchiveError::SecurityBlocked(Box::new(alert)));
         }
-        out.write_all(&buf[..n])?;
+        if let Err(e) = out.write_all(&buf[..n]) {
+            drop(out);
+            let _ = fs::remove_file(dst);
+            return Err(ArchiveError::Io(e));
+        }
+        entry_written = entry_written.saturating_add(n as u64);
         summary.extracted_bytes = summary.extracted_bytes.saturating_add(n as u64);
         progress.add_bytes(n as u64);
     }
-    out.flush()?;
+    if let Err(e) = out.flush() {
+        drop(out);
+        let _ = fs::remove_file(dst);
+        return Err(ArchiveError::Io(e));
+    }
+    drop(out);
     if do_motw && inherit_motw_zone(archive_path, dst) {
         summary.motw_tagged_files += 1;
     }
     summary.extracted_files += 1;
-    Ok(())
+    Ok(entry_written)
 }
 
 pub(crate) fn compute_stats(
@@ -477,4 +507,59 @@ pub(crate) fn dos_datetime_to_unix(dos_date: u16, dos_time: u16) -> i64 {
     let minute = ((dos_time >> 5) & 0x3F).min(59) as u8;
     let second = ((dos_time & 0x1F) * 2).min(59) as u8;
     civil_datetime_to_unix(year, month, day, hour, minute, second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TaskKind;
+    use crate::security::ZipBombPolicy;
+
+    #[test]
+    fn write_stream_checked_aborts_and_deletes_file_on_forged_small_stream_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanoarchive-dispatch-quota-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("forged.zip");
+        let dst = dir.join("payload.bin");
+
+        // Stream outputs 256 KiB despite an archive compressed size of 512 bytes (512:1 ratio).
+        let payload = vec![0u8; 256 * 1024];
+        let mut cursor = std::io::Cursor::new(payload);
+        let policy = ZipBombPolicy {
+            max_total_uncompressed_bytes: 1024 * 1024,
+            max_single_file_bytes: 128 * 1024,
+            max_expansion_ratio: 100.0,
+            ratio_min_uncompressed_bytes: 64 * 1024,
+        };
+        let mut guard = StreamBombGuard::new(&archive, 512, &dir, policy);
+        let cancel = CancelToken::new();
+        let pause = PauseFlag::new();
+        let mut progress = ProgressReporter::noop(TaskKind::Extract);
+        let mut summary = ExtractSummary::default();
+        let mut buf = vec![0u8; 16 * 1024];
+
+        let err = write_stream_checked(
+            &archive,
+            &dst,
+            &mut cursor,
+            &mut buf,
+            false,
+            Some(&mut guard),
+            Some(512),
+            &cancel,
+            &pause,
+            &mut progress,
+            &mut summary,
+        )
+        .expect_err("forged small stream exceeding quota must be blocked");
+
+        assert!(matches!(err, ArchiveError::SecurityBlocked(_)));
+        assert!(!dst.exists(), "partial output file must be deleted on quota abort");
+        assert_eq!(summary.extracted_files, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

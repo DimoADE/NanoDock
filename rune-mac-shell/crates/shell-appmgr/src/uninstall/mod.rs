@@ -2,7 +2,7 @@
 
 mod leftovers;
 mod lock_check;
-mod path_guard;
+pub(crate) mod path_guard;
 mod quarantine;
 mod reg_backup;
 mod runner;

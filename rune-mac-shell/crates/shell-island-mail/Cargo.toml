@@ -12,3 +12,6 @@ shell-island-core = { workspace = true }
 time = { workspace = true }
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 windows-registry = { workspace = true }
+
+[lints]
+workspace = true

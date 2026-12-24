@@ -86,6 +86,13 @@ fn try_reverse_active_genie_session(app_id: &str, rt_click: &Arc<ShellRuntime>) 
     let Some(&primary) = hwnds.first() else {
         return false;
     };
+    // Stage Manager takes priority over Genie whenever it is enabled and owns any window of this
+    // app so a stale/accidental Genie session can never preempt Stage Manager routing.
+    if rt_click.stage_manager_handle().is_some_and(|sm| {
+        sm.is_enabled() && hwnds.iter().any(|&h| sm.is_enabled_and_should_handle_minimize(h))
+    }) {
+        return false;
+    }
     let cfg = rt_click.current_motion_config();
     let intent = shell_win32::resolve_dock_click_genie_intent_with_clock(
         shell_win32::global_genie_registry(),
@@ -396,7 +403,10 @@ fn try_route_dock_click_to_stage_manager(
             is_in_active,
             is_bg,
             is_fg_min_intent,
-            input.windows.iter().any(|w| sm.is_enabled_and_manages(w.hwnd)),
+            input
+                .windows
+                .iter()
+                .any(|w| sm.is_enabled_and_should_handle_minimize(w.hwnd)),
         );
     match crate::os_services::stage_manager::process_watch::decide_stage_dock_click_route(
         true,

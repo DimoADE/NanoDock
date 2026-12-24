@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rune::{App, AppHandle, AppSpec, WindowHandle, WindowSpec};
 use shell_compositor::island_surface::IslandSurfaceController;
-use shell_compositor::{BackdropRegion, RectPx};
+use shell_compositor::{BackdropRegion, BackdropStyle, RectPx};
 use shell_island_core::IslandHubSnapshot;
 use shell_ui::UiLocale;
 use shell_ui::island::{
@@ -73,6 +73,7 @@ pub(crate) struct DetachedWindowEntry {
     pub(crate) closing_intentionally: Arc<AtomicBool>,
     pub(crate) released_or_failed: Arc<AtomicBool>,
     pub(crate) suppressed: Arc<AtomicBool>,
+    pub(crate) pending_backdrop: Arc<Mutex<Option<PendingDetachedBackdrop>>>,
     pub(crate) hidden_for_bridge: bool,
     pub(crate) drag_grab_offset_px: Option<(i32, i32)>,
     pub(crate) dpi_scale: f32,
@@ -99,6 +100,13 @@ impl DetachedWindowEntry {
 #[derive(Default)]
 pub(crate) struct DetachedIslandPool {
     entries: HashMap<String, DetachedWindowEntry>,
+}
+
+#[cfg(test)]
+impl DetachedIslandPool {
+    pub(crate) fn insert_test_entry(&mut self, widget_id: String, entry: DetachedWindowEntry) {
+        self.entries.insert(widget_id, entry);
+    }
 }
 
 /// Converts a live [`MonitorTopology`] into `(monitor_id, work_area_dip)` pairs for clamping.
@@ -162,9 +170,46 @@ pub(crate) fn clamp_detached_slots_for_topology(
     prefs.clamp_detached_slots_to_work_areas(&areas, slot_w, slot_h)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PendingDetachedBackdrop {
+    card_dip: (f32, f32),
+    style_mode: IslandStyleMode,
+    reduce_transparency: bool,
+    blur_percent: u32,
+    hidden: bool,
+}
+
 #[inline]
-fn sync_detached_backdrop(
-    surf: &mut IslandSurfaceController,
+fn queue_pending_backdrop(slot: &Mutex<Option<PendingDetachedBackdrop>>, next: PendingDetachedBackdrop) -> bool {
+    slot.lock().map(|mut p| p.replace(next).is_none()).unwrap_or(false)
+}
+
+#[inline]
+fn clear_pending_backdrop(slot: &Mutex<Option<PendingDetachedBackdrop>>) {
+    if let Ok(mut p) = slot.lock() {
+        *p = None;
+    }
+}
+
+trait DetachedSurfaceOps {
+    fn hide_surface(&mut self);
+    fn apply_hit_regions(&self, rects: Vec<RectPx>);
+    fn apply_bounds_px(&self, rect: RectPx, show: bool);
+    fn apply_backdrop_regions(&mut self, regions: &[BackdropRegion], style: BackdropStyle, enable: bool);
+}
+
+impl DetachedSurfaceOps for IslandSurfaceController {
+    fn hide_surface(&mut self) { let _ = self.hide(); }
+    fn apply_hit_regions(&self, rects: Vec<RectPx>) { self.update_hit_regions(rects); }
+    fn apply_bounds_px(&self, rect: RectPx, show: bool) { let _ = self.set_bounds_px(rect, show); }
+    fn apply_backdrop_regions(&mut self, regions: &[BackdropRegion], style: BackdropStyle, enable: bool) {
+        let _ = self.sync_backdrop_regions(regions, style, enable);
+    }
+}
+
+#[inline]
+fn sync_detached_backdrop<S: DetachedSurfaceOps>(
+    surf: &mut S,
     card_dip: (f32, f32),
     style_mode: IslandStyleMode,
     reduce_transparency: bool,
@@ -180,9 +225,26 @@ fn sync_detached_backdrop(
             card_dip.1,
             ISLAND_DETACHED_RADIUS_DIP,
         );
-        let _ = surf.sync_backdrop_regions(&[reg], style, true);
+        surf.apply_backdrop_regions(&[reg], style, true);
     } else {
-        let _ = surf.sync_backdrop_regions(&[], style, false);
+        surf.apply_backdrop_regions(&[], style, false);
+    }
+}
+
+fn apply_suppressed_to_surface<S: DetachedSurfaceOps>(
+    surf: &mut S,
+    last_rect_px: RectPx,
+    dpi_scale: f32,
+    bd: PendingDetachedBackdrop,
+    suppressed: bool,
+) {
+    if suppressed {
+        surf.hide_surface();
+    } else {
+        let win_rect_px = card_rect_to_window_rect_px(last_rect_px, dpi_scale);
+        surf.apply_hit_regions(vec![detached_card_hit_rect_px(last_rect_px, dpi_scale)]);
+        surf.apply_bounds_px(win_rect_px, true);
+        sync_detached_backdrop(surf, bd.card_dip, bd.style_mode, bd.reduce_transparency, bd.blur_percent, false);
     }
 }
 
@@ -265,6 +327,7 @@ impl DetachedIslandPool {
                 if let Ok(mut surf_guard) = entry.surface.lock()
                     && let Some(surf) = surf_guard.as_mut()
                 {
+                    clear_pending_backdrop(&entry.pending_backdrop);
                     let _ = surf.set_exclude_from_capture(ctx.appearance.exclude_from_capture);
                     surf.set_dpi_scale(mon_scale);
                     surf.update_hit_regions(vec![detached_card_hit_rect_px(rect_px, mon_scale)]);
@@ -400,6 +463,8 @@ impl DetachedIslandPool {
         let closing_intentionally = Arc::new(AtomicBool::new(false));
         let released_or_failed = Arc::new(AtomicBool::new(false));
         let suppressed_atom = Arc::new(AtomicBool::new(appearance.suppressed));
+        let pending_backdrop: Arc<Mutex<Option<PendingDetachedBackdrop>>> =
+            Arc::new(Mutex::new(None));
         let (app_handle, window_handle) = if ctx.is_headless {
             (None, None)
         } else {
@@ -422,6 +487,8 @@ impl DetachedIslandPool {
             let style_on_win = island_backdrop_style(appearance.blur_percent, appearance.style_mode);
 
             let surf_drawn = Arc::clone(&surface_slot);
+            let pending_bd_drawn = Arc::clone(&pending_backdrop);
+            let suppressed_drawn = Arc::clone(&suppressed_atom);
             let first_frame_notified = Arc::new(AtomicBool::new(false));
             let rt_drawn = Arc::downgrade(ctx.runtime);
             let ctrl_drawn = Weak::clone(ctx.controller_weak);
@@ -474,10 +541,35 @@ impl DetachedIslandPool {
                 })
                 .on_frame_drawn(move |rt_frame| {
                     let st = &rt_frame.state;
-                    if let Ok(mut g) = surf_drawn.try_lock()
-                        && let Some(surf) = g.as_mut()
+                    let bd = PendingDetachedBackdrop {
+                        card_dip: st.size_dip(),
+                        style_mode: st.style_mode,
+                        reduce_transparency: st.reduce_transparency,
+                        blur_percent: st.blur_percent,
+                        hidden: st.hidden_for_bridge,
+                    };
+                    if let Ok(mut g) = surf_drawn.try_lock() {
+                        clear_pending_backdrop(&pending_bd_drawn);
+                        if let Some(surf) = g.as_mut() {
+                            let hidden = bd.hidden || suppressed_drawn.load(Ordering::Acquire);
+                            sync_detached_backdrop(surf, bd.card_dip, bd.style_mode, bd.reduce_transparency, bd.blur_percent, hidden);
+                        }
+                    } else if queue_pending_backdrop(&pending_bd_drawn, bd)
+                        && let Some(rt) = rt_drawn.upgrade()
                     {
-                        sync_detached_backdrop(surf, st.size_dip(), st.style_mode, st.reduce_transparency, st.blur_percent, st.hidden_for_bridge);
+                        let surf_flush = Arc::clone(&surf_drawn);
+                        let pending_flush = Arc::clone(&pending_bd_drawn);
+                        let suppressed_flush = Arc::clone(&suppressed_drawn);
+                        rt.menubar_handle.update_if(move |_, _| {
+                            if let Some(latest_bd) = pending_flush.lock().ok().and_then(|mut g| g.take())
+                                && let Ok(mut g) = surf_flush.lock()
+                                && let Some(surf) = g.as_mut()
+                            {
+                                let hidden = latest_bd.hidden || suppressed_flush.load(Ordering::Acquire);
+                                sync_detached_backdrop(surf, latest_bd.card_dip, latest_bd.style_mode, latest_bd.reduce_transparency, latest_bd.blur_percent, hidden);
+                            }
+                            false
+                        });
                     }
                     if !first_frame_notified.swap(true, Ordering::AcqRel)
                         && let (Some(rt), Some(ctrl_arc)) = (rt_drawn.upgrade(), ctrl_drawn.upgrade())
@@ -540,6 +632,7 @@ impl DetachedIslandPool {
             closing_intentionally,
             released_or_failed,
             suppressed: suppressed_atom,
+            pending_backdrop,
             hidden_for_bridge: false,
             drag_grab_offset_px: None,
             dpi_scale,
@@ -645,6 +738,7 @@ impl DetachedIslandPool {
         if let Ok(mut g) = entry.surface.lock()
             && let Some(surf) = g.as_mut()
         {
+            clear_pending_backdrop(&entry.pending_backdrop);
             let s = entry.dpi_scale.max(0.5);
             let card_dip = (entry.last_rect_px.width() as f32 / s, entry.last_rect_px.height() as f32 / s);
             if hidden {
@@ -784,19 +878,22 @@ impl DetachedIslandPool {
     pub(crate) fn set_suppressed(&mut self, suppressed: bool) {
         for entry in self.entries.values_mut() {
             entry.suppressed.store(suppressed, Ordering::Release);
+            clear_pending_backdrop(&entry.pending_backdrop);
             if entry.hidden_for_bridge {
                 continue;
             }
             if let Ok(mut g) = entry.surface.lock()
                 && let Some(surf) = g.as_mut()
             {
-                if suppressed {
-                    let _ = surf.hide();
-                } else {
-                    let win_rect_px =
-                        card_rect_to_window_rect_px(entry.last_rect_px, entry.dpi_scale);
-                    let _ = surf.set_bounds_px(win_rect_px, true);
-                }
+                let s = entry.dpi_scale.max(0.5);
+                let bd = PendingDetachedBackdrop {
+                    card_dip: (entry.last_rect_px.width() as f32 / s, entry.last_rect_px.height() as f32 / s),
+                    style_mode: entry.style_mode,
+                    reduce_transparency: entry.reduce_transparency,
+                    blur_percent: entry.blur_percent,
+                    hidden: false,
+                };
+                apply_suppressed_to_surface(surf, entry.last_rect_px, entry.dpi_scale, bd, suppressed);
             }
         }
     }
@@ -845,6 +942,7 @@ impl DetachedIslandPool {
     fn close_slot_key(&mut self, key: &str, runtime: &ShellRuntime) {
         if let Some(mut entry) = self.entries.remove(key) {
             entry.closing_intentionally.store(true, Ordering::Release);
+            clear_pending_backdrop(&entry.pending_backdrop);
             if let Ok(mut g) = entry.surface.lock()
                 && let Some(mut surf) = g.take()
             {
@@ -894,5 +992,155 @@ fn detached_hub_slice_changed(
             prev.devices != next.devices || prev.live_activities != next.live_activities
         }
         _ => prev != next,
+    }
+}
+
+#[cfg(test)]
+mod detached_pool_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordedSurfaceCalls {
+        hidden_calls: usize,
+        hit_regions: Vec<Vec<RectPx>>,
+        bounds_calls: Vec<(RectPx, bool)>,
+        backdrop_calls: Vec<(Vec<BackdropRegion>, BackdropStyle, bool)>,
+    }
+
+    struct RecordingDetachedSurface {
+        inner: Mutex<RecordedSurfaceCalls>,
+    }
+
+    impl RecordingDetachedSurface {
+        fn new() -> Self {
+            Self {
+                inner: Mutex::new(RecordedSurfaceCalls::default()),
+            }
+        }
+    }
+
+    impl DetachedSurfaceOps for RecordingDetachedSurface {
+        fn hide_surface(&mut self) {
+            self.inner.lock().unwrap().hidden_calls += 1;
+        }
+
+        fn apply_hit_regions(&self, rects: Vec<RectPx>) {
+            self.inner.lock().unwrap().hit_regions.push(rects);
+        }
+
+        fn apply_bounds_px(&self, rect: RectPx, show: bool) {
+            self.inner.lock().unwrap().bounds_calls.push((rect, show));
+        }
+
+        fn apply_backdrop_regions(
+            &mut self,
+            regions: &[BackdropRegion],
+            style: BackdropStyle,
+            enable: bool,
+        ) {
+            self.inner
+                .lock()
+                .unwrap()
+                .backdrop_calls
+                .push((regions.to_vec(), style, enable));
+        }
+    }
+
+    #[test]
+    fn unsuppress_restores_hit_regions_bounds_and_backdrop_after_fullscreen() {
+        let card_rect_px = RectPx::new(150, 120, 150 + 690, 120 + 402);
+        let dpi = 1.5;
+        let bd = PendingDetachedBackdrop {
+            card_dip: (460.0, 268.0),
+            style_mode: IslandStyleMode::LiquidGlass,
+            reduce_transparency: false,
+            blur_percent: 60,
+            hidden: false,
+        };
+        let mut surf = RecordingDetachedSurface::new();
+
+        apply_suppressed_to_surface(&mut surf, card_rect_px, dpi, bd, true);
+        {
+            let rec = surf.inner.lock().unwrap();
+            assert_eq!(rec.hidden_calls, 1);
+            assert!(rec.hit_regions.is_empty());
+            assert!(rec.bounds_calls.is_empty());
+            assert!(rec.backdrop_calls.is_empty());
+        }
+
+        apply_suppressed_to_surface(&mut surf, card_rect_px, dpi, bd, false);
+        let rec = surf.inner.lock().unwrap();
+        assert_eq!(rec.hidden_calls, 1);
+        assert_eq!(
+            rec.hit_regions,
+            vec![vec![detached_card_hit_rect_px(card_rect_px, dpi)]]
+        );
+        assert_eq!(
+            rec.bounds_calls,
+            vec![(card_rect_to_window_rect_px(card_rect_px, dpi), true)]
+        );
+        assert_eq!(rec.backdrop_calls.len(), 1);
+        let (regions, style, enabled) = &rec.backdrop_calls[0];
+        assert!(*enabled);
+        assert_eq!(*style, island_backdrop_style(60, IslandStyleMode::LiquidGlass));
+        assert_eq!(regions.len(), 1);
+        assert!((regions[0].x - ISLAND_DETACHED_SHADOW_PAD_DIP).abs() < 1e-3);
+        assert!((regions[0].y - ISLAND_DETACHED_SHADOW_PAD_DIP).abs() < 1e-3);
+        assert!((regions[0].width - 460.0).abs() < 1e-3);
+        assert!((regions[0].height - 268.0).abs() < 1e-3);
+        assert!((regions[0].corner_radius - ISLAND_DETACHED_RADIUS_DIP).abs() < 1e-3);
+    }
+
+    #[test]
+    fn unsuppress_disables_backdrop_when_reduce_transparency_or_classic() {
+        let card_rect_px = RectPx::new(100, 100, 560, 368);
+        let mut surf = RecordingDetachedSurface::new();
+        let bd_rt = PendingDetachedBackdrop {
+            card_dip: (460.0, 268.0),
+            style_mode: IslandStyleMode::LiquidGlass,
+            reduce_transparency: true,
+            blur_percent: 80,
+            hidden: false,
+        };
+        let bd_classic = PendingDetachedBackdrop {
+            card_dip: (460.0, 268.0),
+            style_mode: IslandStyleMode::Classic,
+            reduce_transparency: false,
+            blur_percent: 80,
+            hidden: false,
+        };
+        apply_suppressed_to_surface(&mut surf, card_rect_px, 1.0, bd_rt, false);
+        apply_suppressed_to_surface(&mut surf, card_rect_px, 1.0, bd_classic, false);
+        let rec = surf.inner.lock().unwrap();
+        assert_eq!(rec.hit_regions.len(), 2);
+        assert_eq!(rec.bounds_calls.len(), 2);
+        assert_eq!(rec.backdrop_calls.len(), 2);
+        assert!(rec.backdrop_calls.iter().all(|(r, _, en)| r.is_empty() && !*en));
+    }
+
+    #[test]
+    fn pending_detached_backdrop_coalesces_to_latest_and_clears_cleanly() {
+        let slot: Mutex<Option<PendingDetachedBackdrop>> = Mutex::new(None);
+        let first = PendingDetachedBackdrop {
+            card_dip: (460.0, 268.0),
+            style_mode: IslandStyleMode::LiquidGlass,
+            reduce_transparency: false,
+            blur_percent: 40,
+            hidden: false,
+        };
+        let second = PendingDetachedBackdrop {
+            card_dip: (460.0, 268.0),
+            style_mode: IslandStyleMode::Frosted,
+            reduce_transparency: true,
+            blur_percent: 90,
+            hidden: true,
+        };
+        assert!(queue_pending_backdrop(&slot, first));
+        assert!(!queue_pending_backdrop(&slot, second));
+        assert_eq!(*slot.lock().unwrap(), Some(second));
+
+        clear_pending_backdrop(&slot);
+        assert!(slot.lock().unwrap().is_none());
+        assert!(queue_pending_backdrop(&slot, first));
     }
 }

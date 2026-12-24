@@ -96,13 +96,17 @@ pub(super) fn render_card_face_for_entry(
             .continuous_corners()
             .child(clipped_body);
         if material.is_frosted() {
-            material
-                .with_frosted_fill(crate::colors::frosted_surface_fill(
-                    state.dark,
-                    false,
-                    state.glass_tinted,
-                ))
-                .apply(base)
+            if state.host_backdrop_unavailable {
+                material.apply(base)
+            } else {
+                material
+                    .with_frosted_fill(crate::colors::frosted_surface_fill(
+                        state.dark,
+                        false,
+                        state.glass_tinted,
+                    ))
+                    .apply(base)
+            }
         } else {
             // Reuse the exact Dock Liquid Glass pipeline (`base.continuous_corners().liquid_glass(spec)`
             // with zero extra `.fill(...)` or `.gradient(...)` underneath) so desktop widgets match

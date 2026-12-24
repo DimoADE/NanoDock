@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! Decoupled IM Micro-Alerts, Privacy Indicator, Wireless Peripherals Battery,
 //! Input HUD, WPN Fallback Wakeup, and Online Lyrics service crate for NanoIsland.
 

@@ -100,6 +100,7 @@ Name: "nanosearchsvc"; Description: "{cm:TaskNanoSearchSvc}"; GroupDescription: 
 [Files]
 ; NanoAppManager is built into NanoDock.exe (on-demand UAC via `--appmgr-elevated`; no extra helper binary).
 Source: "{#MyStageDir}\NanoDock.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyStageDir}\nanodock-bridge.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\nanosearch-svc.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Check: ShouldInstallNanoSearchSvc
 Source: "{#MyStageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion

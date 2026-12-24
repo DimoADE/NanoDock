@@ -13,6 +13,7 @@ mod pipe_server;
 mod security;
 mod service_loop;
 mod volume_actor;
+mod volume_whitelist;
 
 #[cfg(test)]
 mod tests;

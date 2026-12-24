@@ -11,6 +11,12 @@ license = "GPL-3.0-only"
 version = "0.2.6"
 repository = "https://github.com/DimoADE/NanoDock"
 
+[workspace.lints.clippy]
+# Workspace-level shared Clippy lints inherited by every member crate via `[lints] workspace = true`.
+# Note: `too_many_lines` is enforced on production targets via `#![cfg_attr(not(test), warn(clippy::too_many_lines))]`
+# in all 24 crate roots (and verified by `architecture_lints::size_budget`) so integration test suites
+# are not blocked by the 150-line production function threshold.
+
 [workspace.dependencies]
 # Internal workspace crates.
 macos-optical = { path = "crates/macos-optical" }
@@ -87,7 +93,6 @@ windows-version = "0.1.7"
 wgpu-hal = { path = "vendor/rune/vendor/wgpu-hal" }
 naga = { path = "vendor/rune/vendor/naga" }
 winit = { path = "vendor/rune/vendor/winit" }
-sctk-adwaita = { path = "vendor/rune/vendor/sctk-adwaita" }
 parley_engine = { path = "vendor/rune/vendor/parley_engine" }
 accesskit_windows = { path = "vendor/rune/vendor/accesskit_windows" }
 accesskit_atspi_common = { path = "vendor/rune/vendor/accesskit_atspi_common" }

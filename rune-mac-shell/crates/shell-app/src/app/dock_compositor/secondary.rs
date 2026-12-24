@@ -172,6 +172,8 @@ fn model_update(source: &DockState) -> impl FnOnce(&mut DockState) + Send + 'sta
     let dark = source.dark;
     let tinted = source.glass_tinted;
     let frosted = source.frosted;
+    let low_cost_igpu = source.low_cost_igpu;
+    let host_backdrop_unavailable = source.host_backdrop_unavailable;
     let blur = source.blur_percent;
     let launch = source.launch_bounce;
     let activity = source.activity_bounce;
@@ -187,6 +189,8 @@ fn model_update(source: &DockState) -> impl FnOnce(&mut DockState) + Send + 'sta
         state.dark = dark;
         state.glass_tinted = tinted;
         state.frosted = frosted;
+        state.low_cost_igpu = low_cost_igpu;
+        state.host_backdrop_unavailable = host_backdrop_unavailable;
         state.blur_percent = blur;
         state.launch_bounce = launch;
         state.activity_bounce = activity;
@@ -250,6 +254,7 @@ fn open_display(
             }
         });
     let handle = app.handle();
+    let handle_created = handle.clone();
     let created = Arc::clone(&hwnd);
     let runtime = Arc::clone(rt);
     let blur = source.blur_percent;
@@ -267,7 +272,20 @@ fn open_display(
                 let _ = shell_compositor::set_shell_overlay_fullscreen_hidden(raw, true, None, None);
             }
             if let Ok(subclass) = ClickThroughSubclass::install(raw, regions) {
-                let backdrop = HostBackdropController::attach_with_style(raw, BackdropStyle::dock_liquid_glass(blur)).ok();
+                let backdrop = if shell_compositor::is_host_backdrop_supported() {
+                    HostBackdropController::attach_with_style(
+                        raw,
+                        BackdropStyle::dock_liquid_glass(blur),
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                if backdrop.is_none() {
+                    handle_created.update(|st, _| {
+                        st.host_backdrop_unavailable = true;
+                    });
+                }
                 *resources.lock().unwrap_or_else(|e| e.into_inner()) = Some((subclass, backdrop));
             }
         });

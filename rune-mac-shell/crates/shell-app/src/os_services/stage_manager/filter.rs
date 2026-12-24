@@ -105,7 +105,7 @@ pub struct WindowFilterInput {
 }
 
 /// Alias highlighting borderless `WS_POPUP` main-window eligibility checks in tests and filter probes.
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline]
 pub fn is_stage_manageable_window(input: &WindowFilterInput) -> WindowEligibility {
     classify_window_eligibility(input)
@@ -643,7 +643,6 @@ pub(super) fn query_extended_or_window_rect(hwnd: HWND) -> RECT {
 }
 
 /// Non-blocking title lookup via `InternalGetWindowText` (never sends `WM_GETTEXT` across processes).
-#[allow(dead_code)]
 pub(crate) fn read_window_title_fast(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { InternalGetWindowText(hwnd, &mut buf) };

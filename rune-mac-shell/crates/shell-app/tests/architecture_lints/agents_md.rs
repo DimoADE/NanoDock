@@ -212,6 +212,7 @@ fn collect_agent_doc_and_skill_paths(repo_root: &Path) -> Vec<String> {
             "docs/nanomonitor-integration-plan.md",
             "docs/nanosearch-integration-plan.md",
             "docs/nanoshot-integration-plan.md",
+            "docs/northstar-architecture-refactor-plan.md",
         ],
         &mut paths,
     );

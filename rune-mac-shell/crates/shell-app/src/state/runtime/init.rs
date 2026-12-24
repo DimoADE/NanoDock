@@ -861,6 +861,7 @@ impl ShellRuntime {
         if let Ok(store) = self.recent_store.lock() {
             let _ = store.flush();
         }
+        self.flush_settings_store();
         if !self.is_headless {
             shell_win32::emergency_restore_all();
         }

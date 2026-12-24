@@ -16,3 +16,6 @@ time = { workspace = true }
 ureq = { workspace = true }
 uuid = { workspace = true }
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[lints]
+workspace = true

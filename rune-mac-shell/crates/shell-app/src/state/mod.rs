@@ -5,6 +5,7 @@ mod dock;
 mod icons;
 mod menubar;
 mod monitors;
+mod optical_bridge;
 mod overlays;
 mod runtime;
 #[path = "../settings_window/preferences.rs"]
@@ -57,12 +58,18 @@ pub use monitors::{
     TOPMOST_REASSERT_COALESCE_MS, TopmostReassertCoalescer, evaluate_coalesced_topmost_with,
 };
 #[allow(unused_imports)]
+pub(crate) use optical_bridge::{
+    OpticalBridgeHandle, TrackedOpticalCompositor, should_hide_dock_host_backdrop_for_optical_lens,
+};
+#[allow(unused_imports)]
 pub(crate) use overlays::{bump_launchpad_layout_cache_epoch, launchpad_layout_cache_epoch};
 #[allow(unused_imports)]
 pub use overlays::{
     WINDOW_FAN_SEAM_GRACE_MS, WindowFanAction, WindowFanCorridorGeometry, WindowFanHoverMachine,
     WindowFanHoveredSlot, WindowFanTickInput,
 };
+#[allow(unused_imports)]
+pub(crate) use runtime::{detected_low_cost_igpu, record_detected_low_cost_igpu};
 #[allow(unused_imports)]
 pub use runtime::{
     AppMgrFocusTarget, DockAutoHideSyncFn, DockLayoutReconfigureFn, IslandRuntimeHooks,

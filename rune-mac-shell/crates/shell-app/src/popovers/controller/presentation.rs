@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use shell_compositor::{
     MonitorBoundsPx, PopoverAnchor, RectPx, compute_popover_rect_px,
     expand_card_rect_with_shadow_margin_px, get_hwnd_dpi_scale, get_primary_monitor_bounds_px,
-    is_alt_key_down, show_popover_window_with_margin, sync_window_click_through_ex_style,
+    is_alt_key_down, set_popover_click_through_layered, show_popover_window_with_margin,
     sync_window_dpi_scale,
 };
 use shell_ui::{
@@ -57,6 +57,7 @@ fn push_popover_state_content(
     submenu_side: MenuSubmenuSide,
     active_alt: bool,
     force_frosted: bool,
+    host_backdrop_unavailable: bool,
 ) {
     let active_locale = runtime.locale();
     let active_rm = runtime.effective_reduce_motion();
@@ -64,6 +65,7 @@ fn push_popover_state_content(
     let active_cfg = runtime.current_motion_config();
     let is_headless = runtime.is_headless;
     let active_dark = runtime.effective_dark_theme();
+    let low_cost_igpu = runtime.is_low_cost_igpu();
     let (frosted, glass_tinted, blur_percent) = {
         let store = runtime
             .settings_store
@@ -85,6 +87,8 @@ fn push_popover_state_content(
         state.force_frosted = force_frosted;
         state.glass_tinted = glass_tinted;
         state.blur_percent = blur_percent;
+        state.set_low_cost_igpu(low_cost_igpu);
+        state.set_host_backdrop_unavailable(host_backdrop_unavailable);
         state.set_motion_config(active_cfg);
         state.set_reduce_motion(active_rm);
         state.set_reduce_transparency(active_rt);
@@ -504,6 +508,8 @@ impl PopoverController {
         let submenu_side =
             compute_submenu_side_for_content(&content, pre_monitor, parent_card_rect_px, pre_scale);
         let cached_content = content.clone();
+        let backdrop_unavailable = !runtime.is_headless
+            && (!shell_compositor::is_host_backdrop_supported() || self.backdrop_attach_failed);
         push_popover_state_content(
             state,
             runtime,
@@ -513,6 +519,7 @@ impl PopoverController {
             submenu_side,
             active_alt,
             source.is_dock_context_menu(),
+            backdrop_unavailable,
         );
         sync_menubar_active_trigger(runtime, monitor_ctx, menubar_trigger);
 
@@ -663,7 +670,7 @@ impl PopoverController {
             (inner_card_client_rect_px.top as f32) / scale,
         );
 
-        let _ = sync_window_click_through_ex_style(self.hwnd, pending.source.is_tooltip());
+        let _ = set_popover_click_through_layered(self.hwnd, pending.source.is_tooltip());
         if let Some(wh) = &self.window_handle {
             wh.resize_instant((outer_w_dip, outer_h_dip));
             wh.set_position((outer_rect_px.left, outer_rect_px.top));
@@ -806,7 +813,9 @@ impl PopoverController {
         if !liquid || self.active_card_rect_px.is_none() {
             self.stop_glass_capture(runtime);
         }
-        let mist = liquid && self.active_content.as_ref().is_some_and(shell_ui::popover::has_center_mist);
+        let mist = liquid
+            && self.active_content.as_ref().is_some_and(shell_ui::popover::has_center_mist)
+            && !super::mist::should_suppress_center_mist(runtime);
         if !mist {
             self.mist = None;
             self.pending_mist_reveal = false;

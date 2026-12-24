@@ -24,7 +24,7 @@ use shell_widgets::{
 };
 
 use crate::popovers::PopoverController;
-use crate::state::ShellRuntime;
+use crate::state::{OpticalBridgeHandle, ShellRuntime, TrackedOpticalCompositor};
 
 use super::controller::{
     DesktopWidgetsController, default_item_view_with_locale, localized_widget_display_name,
@@ -80,6 +80,30 @@ pub fn build_desktop_widgets_app_with_lens(
     reduce_transparency: bool,
     lens_surface: Option<rune::NativeSurface>,
 ) -> (App<DesktopWidgetsState>, AppHandle<DesktopWidgetsState>) {
+    let (app, handle, _) = build_desktop_widgets_app_with_lens_bridge(
+        dev_mode,
+        work_area_dip,
+        dark,
+        reduce_transparency,
+        lens_surface,
+    );
+    (app, handle)
+}
+
+/// Variant of [`build_desktop_widgets_app_with_lens`] that also returns the window's
+/// [`OpticalBridgeHandle`] so `on_frame_drawn` can suppress redundant DWM `HostBackdrop` blur
+/// whenever the external Liquid Glass desktop lens is actively delivering frames.
+pub(crate) fn build_desktop_widgets_app_with_lens_bridge(
+    dev_mode: bool,
+    work_area_dip: [f32; 4],
+    dark: bool,
+    reduce_transparency: bool,
+    lens_surface: Option<rune::NativeSurface>,
+) -> (
+    App<DesktopWidgetsState>,
+    AppHandle<DesktopWidgetsState>,
+    OpticalBridgeHandle,
+) {
     let app_spec = AppSpec {
         scenes: &[
             ("dark", scene_dark),
@@ -103,16 +127,20 @@ pub fn build_desktop_widgets_app_with_lens(
     if let Some(surface) = lens_surface {
         optics = optics.with_lens_surface(surface);
     }
+    let optical_bridge = OpticalBridgeHandle::new();
+    let host_backdrop_unavailable = !shell_compositor::is_host_backdrop_supported();
     let app = App::new(app_spec)
-        .compositor(optics)
+        .compositor(TrackedOpticalCompositor::new(optics, optical_bridge.clone()))
         .frame_latency(1)
         .init(move || {
             let mut st = DesktopWidgetsState::new(work_area_dip, dark, reduce_transparency);
             st.dev_mode = dev_mode;
+            st.host_backdrop_unavailable = host_backdrop_unavailable;
+            st.low_cost_igpu = crate::state::detected_low_cost_igpu().unwrap_or(false);
             st
         });
     let handle = app.handle();
-    (app, handle)
+    (app, handle, optical_bridge)
 }
 
 /// Attaches HWND creation, DPI tracking, and frame-drawn DComp backdrop synchronization.
@@ -135,11 +163,17 @@ pub fn build_desktop_widgets_window_spec(
         .map(|c| c.surface_wake())
         .unwrap_or_else(|_| DesktopWidgetsSurfaceWakeHandle::new(1.0));
 
+    let optical_bridge = controller
+        .lock()
+        .map(|c| c.primary_optical_bridge.clone())
+        .unwrap_or_default();
+
     if !is_headless {
         let ctrl_drawn = Arc::clone(controller);
         let slot_drawn = Arc::clone(&surface_slot);
         let wake_drawn = surface_wake.clone();
         let cap_drawn = Arc::clone(&capture_slot);
+        let bridge_drawn = optical_bridge;
         app = app.on_frame_drawn(move |rt| {
             DesktopWidgetsController::handle_desktop_widgets_frame_drawn(
                 rt,
@@ -147,6 +181,7 @@ pub fn build_desktop_widgets_window_spec(
                 &slot_drawn,
                 &wake_drawn,
                 &cap_drawn,
+                Some(&bridge_drawn),
             );
         });
     }
@@ -215,7 +250,7 @@ pub fn init_desktop_widgets_surface(
         rt_trans,
     )));
     let lens_surface = (!is_headless).then(rune::NativeSurface::new);
-    let (app, handle) = build_desktop_widgets_app_with_lens(
+    let (app, handle, optical_bridge) = build_desktop_widgets_app_with_lens_bridge(
         dev_mode,
         work_area_dip,
         dark,
@@ -224,6 +259,7 @@ pub fn init_desktop_widgets_surface(
     );
     if !is_headless {
         if let Ok(mut c) = ctrl.lock() {
+            c.primary_optical_bridge = optical_bridge;
             if let Some(surface) = lens_surface {
                 let wake_handle = handle.clone();
                 if let Ok(mut cap) = c.primary_backdrop_capture.lock() {

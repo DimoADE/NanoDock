@@ -22,6 +22,7 @@ use crate::startup::matching::{
 use crate::startup::registry_run::{
     collect_registry_and_folder_startup_entries, set_registry_or_folder_startup_enabled,
 };
+use crate::system_tools::{system32_dir, system32_tool_path};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SERVICES_REG_ROOT: &str = r"SYSTEM\CurrentControlSet\Services";
@@ -230,7 +231,7 @@ fn set_scheduled_task_enabled(entry: &StartupEntry, enabled: bool) -> AppMgrResu
         return Err(AppMgrError::InvalidInput("empty scheduled task name".to_owned()));
     }
     let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
-    let output = Command::new("schtasks.exe")
+    let output = Command::new(system32_tool_path("schtasks.exe"))
         .args(["/Change", "/TN", task_name, flag])
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
@@ -338,8 +339,5 @@ fn read_task_xml_lossy(path: &Path) -> std::io::Result<String> {
 }
 
 fn system_tasks_xml_root() -> PathBuf {
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    sys_root.join("System32").join("Tasks")
+    system32_dir().join("Tasks")
 }

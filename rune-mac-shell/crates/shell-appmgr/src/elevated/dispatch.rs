@@ -24,6 +24,7 @@ use crate::elevated::protocol::{
     validate_elevated_request, validate_helper_exe_path, write_request_file, write_result_file,
 };
 use crate::model::{AppMgrError, AppMgrResult, ElevatedOpRequest, ElevatedOpResult};
+use crate::system_tools::system32_tool_path;
 use crate::uninstall::{
     DEFAULT_QUARANTINE_RETENTION_DAYS, delete_registry_key_safely, quarantine_items_in,
     restore_quarantine_batch_in,
@@ -222,7 +223,7 @@ fn exec_toggle_machine_startup(
 
 fn toggle_scheduled_task(task_name: &str, enabled: bool) -> AppMgrResult<(String, Vec<String>)> {
     let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
-    let output = Command::new("schtasks.exe")
+    let output = Command::new(system32_tool_path("schtasks.exe"))
         .args(["/Change", "/TN", task_name, flag])
         .creation_flags(CREATE_NO_WINDOW.0)
         .output()?;
@@ -240,7 +241,7 @@ fn toggle_scheduled_task(task_name: &str, enabled: bool) -> AppMgrResult<(String
 
 fn toggle_windows_service(service_name: &str, enabled: bool) -> AppMgrResult<(String, Vec<String>)> {
     let start_mode = if enabled { "auto" } else { "disabled" };
-    let output = Command::new("sc.exe")
+    let output = Command::new(system32_tool_path("sc.exe"))
         .args(["config", service_name, "start=", start_mode])
         .creation_flags(CREATE_NO_WINDOW.0)
         .output()?;
@@ -264,9 +265,10 @@ fn exec_set_firewall_block(
     let exe_str = executable_path.to_string_lossy().into_owned();
     let name_arg = format!("name={rule_name}");
     let program_arg = format!("program={exe_str}");
+    let netsh = system32_tool_path("netsh.exe");
 
     let output = if blocked {
-        Command::new("netsh.exe")
+        Command::new(&netsh)
             .args([
                 "advfirewall",
                 "firewall",
@@ -281,7 +283,7 @@ fn exec_set_firewall_block(
             .creation_flags(CREATE_NO_WINDOW.0)
             .output()?
     } else {
-        Command::new("netsh.exe")
+        Command::new(&netsh)
             .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
             .creation_flags(CREATE_NO_WINDOW.0)
             .output()?

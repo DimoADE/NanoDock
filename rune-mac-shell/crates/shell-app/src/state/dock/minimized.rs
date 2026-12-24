@@ -43,11 +43,13 @@ fn is_hidden_main_window_still_alive(hwnd: isize, expected_pid: u32, headless: b
     tid != 0 && cur_pid == expected_pid
 }
 
-/// Pure helper appending both classic `IsIconic` minimized tiles and close-to-tray background tiles.
+/// Pure helper appending both classic `IsIconic` minimized tiles and close-to-tray background
+/// tiles while omitting any window hidden by `should_hide_minimized` (e.g. owned by Stage Manager).
 pub(super) fn append_minimized_windows_with_bg(
     entries: &mut Vec<DockAppEntry>,
     group: bool,
     bg_previews: &HashMap<String, ClosedAppPreview>,
+    mut should_hide_minimized: impl FnMut(isize) -> bool,
 ) {
     let mut tiles: Vec<DockAppEntry> = Vec::new();
     for app in entries.iter() {
@@ -57,7 +59,7 @@ pub(super) fn append_minimized_windows_with_bg(
         let start = tiles.len();
         let mut added_iconic = false;
         for window in &app.windows {
-            if !window.is_minimized || window.hwnd == 0 {
+            if !window.is_minimized || window.hwnd == 0 || should_hide_minimized(window.hwnd) {
                 continue;
             }
             added_iconic = true;
@@ -89,6 +91,7 @@ pub(super) fn append_minimized_windows_with_bg(
         if !added_iconic
             && app.windows.is_empty()
             && let Some(bg) = bg_previews.get(&app.app_id.trim().to_ascii_lowercase())
+            && (bg.hwnd == 0 || !should_hide_minimized(bg.hwnd))
         {
             let title = if bg.title.trim().is_empty() {
                 app.title.clone()
@@ -282,7 +285,12 @@ impl ShellRuntime {
                 bg_previews.insert(app.app_id.trim().to_ascii_lowercase(), bg);
             }
         }
-        append_minimized_windows_with_bg(entries, group, &bg_previews);
+        let stage_manager = self.stage_manager_handle();
+        append_minimized_windows_with_bg(entries, group, &bg_previews, |hwnd| {
+            stage_manager
+                .as_ref()
+                .is_some_and(|sm| sm.is_enabled_and_hides_from_dock_minimized(hwnd))
+        });
     }
 
     pub(crate) fn set_window_fan_bg_target(&self, target: Option<(isize, String)>) {
@@ -420,5 +428,53 @@ impl ShellRuntime {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_app_with_minimized(hwnds: &[isize]) -> DockAppEntry {
+        DockAppEntry {
+            app_id: "notepad".to_owned(),
+            title: "Notepad".to_owned(),
+            exe_path: None,
+            launch_path: None,
+            hwnds: hwnds.to_vec(),
+            windows: hwnds
+                .iter()
+                .map(|&hwnd| DockWindowItem {
+                    hwnd,
+                    title: format!("Doc {hwnd}"),
+                    is_minimized: true,
+                    is_active: false,
+                })
+                .collect(),
+            is_pinned: true,
+            is_running: true,
+            is_active: false,
+            is_flashing: false,
+            unread_count: 0,
+            first_seen_seq: 1,
+        }
+    }
+
+    #[test]
+    fn stage_manager_owned_iconic_windows_are_omitted_from_dock_minimized_strip() {
+        let mut entries = vec![sample_app_with_minimized(&[101, 202])];
+        let bg = HashMap::new();
+        append_minimized_windows_with_bg(&mut entries, false, &bg, |hwnd| hwnd == 101);
+        let tile_ids: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.app_id.starts_with("rune:minimized:"))
+            .map(|e| e.app_id.as_str())
+            .collect();
+        assert_eq!(tile_ids, vec!["rune:minimized:202"]);
+
+        // Grouped mode also excludes Stage Manager owned HWNDs completely.
+        let mut grouped = vec![sample_app_with_minimized(&[101])];
+        append_minimized_windows_with_bg(&mut grouped, true, &bg, |hwnd| hwnd == 101);
+        assert!(grouped.iter().all(|e| !e.app_id.starts_with("rune:minimized:")));
     }
 }

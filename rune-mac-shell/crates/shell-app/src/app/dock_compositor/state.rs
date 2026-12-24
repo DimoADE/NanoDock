@@ -19,6 +19,10 @@ use crate::layout::ShellWindowLayout;
 use crate::os_services::live_window_capture::dock::worker::BackdropCapture;
 use crate::state::{DOCK_FISHEYE_HEADROOM_DIP, ShellRuntime};
 
+use super::optical_bridge::{
+    OpticalBridgeHandle, compute_dock_lens_cache_footprint_px,
+    should_hide_dock_host_backdrop_for_optical_lens,
+};
 use super::vsync_bridge::{
     DOCK_VSYNC_HANDLES, DOCK_VSYNC_HIDDEN, DOCK_VSYNC_POPOVER_OPEN,
     compute_effective_dock_hit_rect_px, dock_backdrop_region, keep_open_popover_above_dock,
@@ -49,6 +53,9 @@ pub(crate) struct DockCompositorState {
     pub(crate) subclass: Option<ClickThroughSubclass>,
     pub(crate) pending_dpi_slot: Option<Arc<PendingDpiSlot>>,
     pub(crate) backdrop: Option<HostBackdropController>,
+    pub(crate) optical_bridge: Option<OpticalBridgeHandle>,
+    pub(crate) dock_frosted: bool,
+    pub(crate) host_backdrop_attach_failed: bool,
     pub(crate) latest_bounds: Option<DockBoundsDip>,
     pub(crate) latest_hit_rect: Option<DockBoundsDip>,
     pub(crate) last_hit_rect_px: Option<RectPx>,
@@ -97,6 +104,9 @@ impl DockCompositorState {
             subclass: None,
             pending_dpi_slot: None,
             backdrop: None,
+            optical_bridge: None,
+            dock_frosted: false,
+            host_backdrop_attach_failed: !shell_compositor::is_host_backdrop_supported(),
             latest_bounds: None,
             latest_hit_rect: None,
             last_hit_rect_px: None,
@@ -380,6 +390,69 @@ impl DockCompositorState {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_host_backdrop_unavailable(&self) -> bool {
+        !shell_compositor::is_host_backdrop_supported() || self.host_backdrop_attach_failed
+    }
+
+    #[inline]
+    pub(crate) fn is_low_cost_igpu(&self) -> bool {
+        self.optical_bridge
+            .as_ref()
+            .is_some_and(OpticalBridgeHandle::is_low_cost_igpu)
+    }
+
+    #[inline]
+    pub(crate) fn is_optical_desktop_lens_live(&self) -> bool {
+        let has_live = self
+            .optical_bridge
+            .as_ref()
+            .is_some_and(OpticalBridgeHandle::has_live_lens_frame);
+        should_hide_dock_host_backdrop_for_optical_lens(
+            self.reduce_transparency,
+            self.dock_frosted,
+            self.blur_percent,
+            has_live,
+        )
+    }
+
+    /// Synchronizes Dock frosted mode, `HostBackdropController::set_animating`, and the fixed
+    /// physical-pixel blur-pyramid cache envelope so hover magnification avoids re-blurring.
+    pub(crate) fn sync_presented_optical_state(
+        &mut self,
+        frosted: bool,
+        resting_bounds: DockBoundsDip,
+        animated_bounds: DockBoundsDip,
+        max_scale: f32,
+        is_animating: bool,
+    ) {
+        self.dock_frosted = frosted;
+        if let Some(backdrop) = self.backdrop.as_mut() {
+            backdrop.set_animating(is_animating);
+        }
+        if let Some(ref bridge) = self.optical_bridge {
+            let scale = self.dpi_scale.max(0.5);
+            let orientation = self
+                .runtime
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|rt| rt.current_dock_layout().dock_orientation())
+                .unwrap_or_default();
+            let win_w_dip = self.window_size_px.0 as f32 / scale;
+            let resting_oriented = orientation.bounds(win_w_dip, resting_bounds);
+            let animated_oriented = orientation.bounds(win_w_dip, animated_bounds);
+            let footprint = compute_dock_lens_cache_footprint_px(
+                resting_oriented,
+                animated_oriented,
+                self.window_size_px,
+                scale,
+                max_scale,
+                orientation,
+            );
+            bridge.set_lens_cache_footprint(footprint);
+        }
+    }
+
     /// Synchronizes DirectComposition `HostBackdrop` and `InteractiveHitRegions` strictly AFTER
     /// Rune presents the matching DX12 frame (`App::on_frame_drawn`), guaranteeing 1:1 lockstep
     /// dual-slot commits with zero mid-frame tearing and zero per-mousemove Win32 churn.
@@ -428,6 +501,7 @@ impl DockCompositorState {
             }
             return;
         }
+        let hide_backdrop_for_optical_lens = self.is_optical_desktop_lens_live();
         if self.auto_hidden {
             self.hit_regions.set_click_through_all(true);
             self.hit_regions.clear();
@@ -439,6 +513,7 @@ impl DockCompositorState {
                 .is_some_and(|rt| rt.effective_reduce_motion());
             if self.blur_percent == 0
                 || self.reduce_transparency
+                || hide_backdrop_for_optical_lens
                 || rt_reduce_motion
                 || raw_bounds.y >= axis_depth_dip - 1.0
                 || self.last_presented_hide_progress >= 0.99
@@ -487,7 +562,10 @@ impl DockCompositorState {
                     self.window_size_px.1 as f32,
                 );
             }
-            if self.blur_percent == 0 || self.reduce_transparency {
+            if self.blur_percent == 0
+                || self.reduce_transparency
+                || hide_backdrop_for_optical_lens
+            {
                 let _ = backdrop.hide();
             } else if let Some(region) = dock_backdrop_region(bounds, win_h_dip) {
                 if let Err(err) = backdrop.update_circular_rounded_region(region, scale) {
@@ -610,7 +688,10 @@ impl DockCompositorState {
             .is_some_and(ClickThroughSubclass::post_state_updated)
     }
 
-    pub(crate) fn set_anim_timer_active(&self, active: bool) {
+    pub(crate) fn set_anim_timer_active(&mut self, active: bool) {
+        if let Some(ref mut backdrop) = self.backdrop {
+            backdrop.set_animating(active);
+        }
         if let Some(ref sub) = self.subclass {
             sub.set_anim_timer_active(active);
         }
@@ -767,5 +848,23 @@ mod migration_cloak_tests {
         dc.sync_presented_frame(in_place, in_place, false);
         assert!(!dc.migration_cloaked);
         assert!(!dc.migration_expect_hidden);
+    }
+
+    #[test]
+    fn optical_desktop_lens_suppresses_double_blur_backdrop_only_in_liquid_glass_mode() {
+        let mut dc = DockCompositorState::new();
+        let bridge = OpticalBridgeHandle::new();
+        dc.optical_bridge = Some(bridge.clone());
+        assert!(!dc.is_optical_desktop_lens_live());
+
+        bridge.set_live_lens_frame_for_test(true);
+        assert!(dc.is_optical_desktop_lens_live());
+
+        // Switching to Frosted mode or Reduce Transparency immediately restores HostBackdrop path.
+        dc.dock_frosted = true;
+        assert!(!dc.is_optical_desktop_lens_live());
+        dc.dock_frosted = false;
+        dc.reduce_transparency = true;
+        assert!(!dc.is_optical_desktop_lens_live());
     }
 }

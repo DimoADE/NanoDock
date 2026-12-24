@@ -534,21 +534,38 @@ impl DockCompositorState {
 
     fn attach_dock_host_backdrop(&mut self, hwnd: isize, layout: ShellWindowLayout) {
         // Match the current GPU blur while the first capture frame is pending.
-        let dock_glass = BackdropStyle::dock_liquid_glass(self.blur_percent);
-        match HostBackdropController::attach_with_style(hwnd, dock_glass) {
-            Ok(mut controller) => {
-                if !controller.uses_effect_brush() {
-                    eprintln!(
-                        "[shell-app] warning: Dock HostBackdrop fell back to raw HostBackdropBrush (no D2D1 effect)"
+        if !shell_compositor::is_host_backdrop_supported() {
+            self.backdrop = None;
+            self.host_backdrop_attach_failed = true;
+        } else {
+            let dock_glass = BackdropStyle::dock_liquid_glass(self.blur_percent);
+            match HostBackdropController::attach_with_style(hwnd, dock_glass) {
+                Ok(mut controller) => {
+                    if !controller.uses_effect_brush() {
+                        eprintln!(
+                            "[shell-app] warning: Dock HostBackdrop fell back to raw HostBackdropBrush (no D2D1 effect)"
+                        );
+                    }
+                    let _ = controller.set_bounds_clip_px(
+                        self.window_size_px.0 as f32,
+                        self.window_size_px.1 as f32,
                     );
+                    self.backdrop = Some(controller);
+                    self.host_backdrop_attach_failed = false;
                 }
-                let _ = controller.set_bounds_clip_px(
-                    self.window_size_px.0 as f32,
-                    self.window_size_px.1 as f32,
-                );
-                self.backdrop = Some(controller);
+                Err(err) => {
+                    eprintln!("[shell-app] Dock HostBackdropController failed: {err}");
+                    self.backdrop = None;
+                    self.host_backdrop_attach_failed = true;
+                }
             }
-            Err(err) => eprintln!("[shell-app] Dock HostBackdropController failed: {err}"),
+        }
+        if self.is_host_backdrop_unavailable()
+            && let Some(rt) = self.runtime.as_ref().and_then(Weak::upgrade)
+        {
+            rt.dock_handle.update(|st, _| {
+                st.host_backdrop_unavailable = true;
+            });
         }
 
         let initial_bounds = self.latest_bounds.unwrap_or_else(|| {

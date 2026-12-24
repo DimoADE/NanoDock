@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! Pure-Rust asynchronous file management core engine for NanoFiles.
 
 pub mod archive;

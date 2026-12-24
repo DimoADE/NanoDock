@@ -134,7 +134,6 @@ impl StageManagerHandle {
     ///   `owned_popups`), OR
     /// - `hwnd` is a normal Stage-Manager-eligible top-level app window that `T4` has not yet
     ///   finished publishing into `managed_hwnds` (eliminating dual-flight races on slow iGPUs).
-    #[allow(dead_code)]
     pub(crate) fn is_enabled_and_should_handle_minimize(&self, hwnd: isize) -> bool {
         if hwnd == 0 || !self.is_enabled() {
             return false;
@@ -173,7 +172,6 @@ impl StageManagerHandle {
     /// Returns `true` when Stage Manager is enabled and `hwnd` is either managed by Stage Manager
     /// (sidebar, active stage, or `owned_popups`) or cloaked via `MinimizedFallback`, so the Dock
     /// minimized-tile strip suppresses duplicate tiles.
-    #[allow(dead_code)]
     pub(crate) fn is_enabled_and_hides_from_dock_minimized(&self, hwnd: isize) -> bool {
         if hwnd == 0 || !self.is_enabled() {
             return false;
@@ -185,7 +183,6 @@ impl StageManagerHandle {
     /// Routes an explicit minimize/stash request (e.g. MenuBar `"win:minimize"`) to `T4` when
     /// Stage Manager is enabled and owns `hwnd`, triggering Stage Manager's flight-and-cloak path
     /// instead of Dock Genie. Returns `true` if Stage Manager accepted the request.
-    #[allow(dead_code)]
     pub(crate) fn request_minimize_window(&self, hwnd: isize) -> bool {
         if !self.is_enabled_and_should_handle_minimize(hwnd) {
             return false;

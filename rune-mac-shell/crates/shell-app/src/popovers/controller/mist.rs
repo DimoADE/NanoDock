@@ -188,6 +188,26 @@ impl Drop for CenterMist {
     }
 }
 
+/// Pure predicate deciding whether `CenterMist` (a near-fullscreen D2D1 backdrop window) should
+/// be suppressed to avoid triple-blur bandwidth exhaustion on iGPUs or unsupported Win10 hosts.
+#[inline]
+pub(super) const fn should_suppress_center_mist_for_env(
+    low_cost_igpu: bool,
+    host_backdrop_supported: bool,
+) -> bool {
+    low_cost_igpu || !host_backdrop_supported
+}
+
+/// Returns `true` when `CenterMist` should be skipped for the live runtime environment.
+#[inline]
+pub(super) fn should_suppress_center_mist(runtime: Option<&ShellRuntime>) -> bool {
+    let low_cost_igpu = runtime.is_some_and(ShellRuntime::is_low_cost_igpu);
+    should_suppress_center_mist_for_env(
+        low_cost_igpu,
+        shell_compositor::is_host_backdrop_supported(),
+    )
+}
+
 impl PopoverController {
     pub(super) fn sync_center_mist(
         &mut self,
@@ -196,6 +216,14 @@ impl PopoverController {
         runtime: Option<&ShellRuntime>,
         defer_show: bool,
     ) -> Result<(), String> {
+        if should_suppress_center_mist(runtime) {
+            self.mist = None;
+            self.pending_mist_reveal = false;
+            if let Some(rt) = runtime {
+                rt.set_center_mist_hwnd(0);
+            }
+            return Ok(());
+        }
         let bounds = mist_bounds_for_card(monitor, card);
         let style = resolve_center_mist_style(runtime);
         let recreated = self
@@ -268,6 +296,14 @@ pub(super) fn resolve_mist_lens_backdrop_tint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn center_mist_suppressed_on_igpu_or_unsupported_host_backdrop() {
+        assert!(!should_suppress_center_mist_for_env(false, true));
+        assert!(should_suppress_center_mist_for_env(true, true));
+        assert!(should_suppress_center_mist_for_env(false, false));
+        assert!(should_suppress_center_mist_for_env(true, false));
+    }
 
     #[test]
     fn mist_lens_tint_activates_whenever_center_mist_is_active() {

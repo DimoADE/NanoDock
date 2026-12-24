@@ -12,6 +12,7 @@ pub mod model;
 pub mod permissions;
 pub mod process_bridge;
 pub mod startup;
+pub mod system_tools;
 pub mod uninstall;
 
 pub use model::{

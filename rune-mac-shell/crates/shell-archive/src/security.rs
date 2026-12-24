@@ -6,8 +6,203 @@ use crate::model::{ArchiveError, ArchiveIndex, ArchiveResult, SecurityAlert};
 
 /// Uncompressed size threshold (10 GiB) above which extreme expansion ratios trigger a Zip Bomb alert.
 pub const ZIP_BOMB_SIZE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-/// Expansion ratio (`uncompressed / compressed`) threshold paired with [`ZIP_BOMB_SIZE_THRESHOLD_BYTES`].
+/// Expansion ratio (`uncompressed / compressed`) threshold for Zip Bomb detection.
 pub const ZIP_BOMB_RATIO_THRESHOLD: f64 = 100.0;
+/// Minimum uncompressed bytes (1 MiB) before the expansion-ratio rule activates,
+/// preventing false positives on small highly compressible files.
+pub const ZIP_BOMB_RATIO_MIN_BYTES: u64 = 1024 * 1024;
+
+/// Configurable policy enforced both pre-extraction and in real time during streaming writes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZipBombPolicy {
+    /// Hard upper bound on cumulative uncompressed bytes across an archive extraction.
+    pub max_total_uncompressed_bytes: u64,
+    /// Hard upper bound on uncompressed bytes written for any single entry.
+    pub max_single_file_bytes: u64,
+    /// Maximum allowed `uncompressed / compressed` ratio once output reaches
+    /// [`Self::ratio_min_uncompressed_bytes`].
+    pub max_expansion_ratio: f64,
+    /// Minimum uncompressed output bytes before the expansion-ratio check activates.
+    pub ratio_min_uncompressed_bytes: u64,
+}
+
+impl Default for ZipBombPolicy {
+    fn default() -> Self {
+        Self {
+            max_total_uncompressed_bytes: ZIP_BOMB_SIZE_THRESHOLD_BYTES,
+            max_single_file_bytes: ZIP_BOMB_SIZE_THRESHOLD_BYTES,
+            max_expansion_ratio: ZIP_BOMB_RATIO_THRESHOLD,
+            ratio_min_uncompressed_bytes: ZIP_BOMB_RATIO_MIN_BYTES,
+        }
+    }
+}
+
+/// Real-time streaming Zip Bomb quota tracker enforced on every read/write chunk.
+#[derive(Debug, Clone)]
+pub struct StreamBombGuard {
+    archive_path: PathBuf,
+    policy: ZipBombPolicy,
+    archive_compressed_bytes: u64,
+    available_disk_bytes: Option<u64>,
+    total_written_bytes: u64,
+    entry_written_bytes: u64,
+    entry_compressed_bytes: Option<u64>,
+}
+
+impl StreamBombGuard {
+    /// Creates a new streaming guard anchored to the real on-disk `archive_compressed_bytes`.
+    #[must_use]
+    pub fn new(
+        archive_path: impl AsRef<Path>,
+        archive_compressed_bytes: u64,
+        dest_dir: &Path,
+        policy: ZipBombPolicy,
+    ) -> Self {
+        Self {
+            archive_path: archive_path.as_ref().to_path_buf(),
+            policy,
+            archive_compressed_bytes: archive_compressed_bytes.max(1),
+            available_disk_bytes: available_disk_space(dest_dir),
+            total_written_bytes: 0,
+            entry_written_bytes: 0,
+            entry_compressed_bytes: None,
+        }
+    }
+
+    /// Creates a streaming guard using [`ZipBombPolicy::default`].
+    #[must_use]
+    pub fn with_default_policy(
+        archive_path: impl AsRef<Path>,
+        archive_compressed_bytes: u64,
+        dest_dir: &Path,
+    ) -> Self {
+        Self::new(
+            archive_path,
+            archive_compressed_bytes,
+            dest_dir,
+            ZipBombPolicy::default(),
+        )
+    }
+
+    /// Resets per-entry counters when starting a new archive entry stream.
+    pub fn begin_entry(&mut self, entry_compressed_bytes: Option<u64>) {
+        self.entry_written_bytes = 0;
+        self.entry_compressed_bytes = entry_compressed_bytes.filter(|&c| c > 0);
+    }
+
+    /// Cumulative uncompressed bytes accepted so far across all entries.
+    #[must_use]
+    pub const fn total_written_bytes(&self) -> u64 {
+        self.total_written_bytes
+    }
+
+    /// Uncompressed bytes accepted so far for the active entry.
+    #[must_use]
+    pub const fn entry_written_bytes(&self) -> u64 {
+        self.entry_written_bytes
+    }
+
+    /// Validates adding `chunk_bytes` against byte quotas, expansion ratio, and disk free space.
+    ///
+    /// Must be called **before** writing the chunk to disk so offending bytes are never persisted.
+    pub fn check_and_record(&mut self, chunk_bytes: u64) -> Result<(), SecurityAlert> {
+        let next_entry = self.entry_written_bytes.saturating_add(chunk_bytes);
+        let next_total = self.total_written_bytes.saturating_add(chunk_bytes);
+        let archive_ratio = next_total as f64 / self.archive_compressed_bytes as f64;
+
+        if next_entry > self.policy.max_single_file_bytes {
+            return Err(self.make_alert(
+                self.archive_compressed_bytes,
+                next_entry,
+                archive_ratio,
+                format!(
+                    "Single-file extraction quota exceeded: {next_entry} bytes > limit {} bytes",
+                    self.policy.max_single_file_bytes
+                ),
+            ));
+        }
+
+        if next_total > self.policy.max_total_uncompressed_bytes {
+            return Err(self.make_alert(
+                self.archive_compressed_bytes,
+                next_total,
+                archive_ratio,
+                format!(
+                    "Total extraction quota exceeded: {next_total} bytes > limit {} bytes",
+                    self.policy.max_total_uncompressed_bytes
+                ),
+            ));
+        }
+
+        if let Some(free) = self.available_disk_bytes
+            && next_total > free
+        {
+            return Err(self.make_alert(
+                self.archive_compressed_bytes,
+                next_total,
+                archive_ratio,
+                format!(
+                    "Extracted size ({next_total} bytes) exceeds available disk space ({free} bytes)"
+                ),
+            ));
+        }
+
+        if next_total >= self.policy.ratio_min_uncompressed_bytes
+            && archive_ratio > self.policy.max_expansion_ratio
+        {
+            return Err(self.make_alert(
+                self.archive_compressed_bytes,
+                next_total,
+                archive_ratio,
+                format!(
+                    "Zip Bomb detected during streaming extraction: {next_total} bytes from {} compressed bytes ({archive_ratio:.1}:1 > {:.1}:1)",
+                    self.archive_compressed_bytes, self.policy.max_expansion_ratio
+                ),
+            ));
+        }
+
+        if let Some(entry_comp) = self.entry_compressed_bytes {
+            let entry_denom = entry_comp.min(self.archive_compressed_bytes).max(1);
+            let entry_ratio = next_entry as f64 / entry_denom as f64;
+            if next_entry >= self.policy.ratio_min_uncompressed_bytes
+                && entry_ratio > self.policy.max_expansion_ratio
+            {
+                return Err(self.make_alert(
+                    entry_denom,
+                    next_entry,
+                    entry_ratio,
+                    format!(
+                        "Zip Bomb detected in entry stream: {next_entry} bytes from {entry_denom} compressed bytes ({entry_ratio:.1}:1 > {:.1}:1)",
+                        self.policy.max_expansion_ratio
+                    ),
+                ));
+            }
+        }
+
+        self.entry_written_bytes = next_entry;
+        self.total_written_bytes = next_total;
+        Ok(())
+    }
+
+    fn make_alert(
+        &self,
+        compressed_bytes: u64,
+        estimated_uncompressed_bytes: u64,
+        expansion_ratio: f64,
+        reason: String,
+    ) -> SecurityAlert {
+        SecurityAlert {
+            archive_path: self.archive_path.clone(),
+            compressed_bytes,
+            estimated_uncompressed_bytes,
+            expansion_ratio,
+            available_disk_bytes: self.available_disk_bytes,
+            unsafe_path_count: 0,
+            symlink_escape_count: 0,
+            reason,
+        }
+    }
+}
 
 const RESERVED_WIN_DEVICES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -93,25 +288,55 @@ pub fn resolve_safe_extract_path(dest_dir: &Path, raw: &str) -> ArchiveResult<Pa
     Ok(dest_dir.join(rel))
 }
 
-/// Checks an [`ArchiveIndex`] for Zip Bomb characteristics or insufficient destination disk space.
+/// Checks an [`ArchiveIndex`] for Zip Bomb characteristics or insufficient destination disk space
+/// using [`ZipBombPolicy::default`].
 pub fn check_zip_bomb(index: &ArchiveIndex, dest_dir: &Path) -> Result<(), SecurityAlert> {
+    check_zip_bomb_with_policy(index, dest_dir, ZipBombPolicy::default())
+}
+
+/// Checks an [`ArchiveIndex`] against a specific [`ZipBombPolicy`] and destination free disk space.
+pub fn check_zip_bomb_with_policy(
+    index: &ArchiveIndex,
+    dest_dir: &Path,
+    policy: ZipBombPolicy,
+) -> Result<(), SecurityAlert> {
     let uncompressed = index.stats.total_uncompressed_bytes;
     let compressed = index
         .stats
         .total_compressed_bytes
         .max(index.stats.archive_file_bytes);
     let ratio = index.stats.expansion_ratio();
+    let max_entry = index
+        .entries
+        .iter()
+        .map(|e| e.size_bytes)
+        .max()
+        .unwrap_or(0);
     let available = available_disk_space(dest_dir);
 
     let (unsafe_path_count, symlink_escape_count) = count_path_anomalies(index, dest_dir);
 
-    let is_bomb = uncompressed > ZIP_BOMB_SIZE_THRESHOLD_BYTES && ratio > ZIP_BOMB_RATIO_THRESHOLD;
+    let exceeds_single = max_entry > policy.max_single_file_bytes;
+    let exceeds_total = uncompressed > policy.max_total_uncompressed_bytes;
+    let exceeds_ratio = uncompressed >= policy.ratio_min_uncompressed_bytes
+        && ratio > policy.max_expansion_ratio;
     let exceeds_disk = available.is_some_and(|free| uncompressed > free);
 
-    if is_bomb || exceeds_disk {
-        let reason = if is_bomb {
+    if exceeds_single || exceeds_total || exceeds_ratio || exceeds_disk {
+        let reason = if exceeds_ratio {
             format!(
-                "Zip Bomb suspected: {uncompressed} uncompressed bytes ({ratio:.1}:1 expansion ratio)"
+                "Zip Bomb suspected: {uncompressed} uncompressed bytes ({ratio:.1}:1 expansion ratio > {:.1}:1)",
+                policy.max_expansion_ratio
+            )
+        } else if exceeds_single {
+            format!(
+                "Single entry size ({max_entry} bytes) exceeds extraction limit ({} bytes)",
+                policy.max_single_file_bytes
+            )
+        } else if exceeds_total {
+            format!(
+                "Total uncompressed size ({uncompressed} bytes) exceeds extraction limit ({} bytes)",
+                policy.max_total_uncompressed_bytes
             )
         } else {
             format!(

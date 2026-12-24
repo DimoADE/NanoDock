@@ -3,10 +3,12 @@
 
 mod actions;
 mod attach;
+mod optical_bridge;
 mod reposition;
 mod secondary;
-mod state;
+pub(crate) use optical_bridge::{OpticalBridgeHandle, TrackedOpticalCompositor};
 pub(crate) use secondary::SecondaryDocks;
+mod state;
 mod vsync_bridge;
 
 pub(crate) use self::actions::{execute_dock_app_click, execute_dock_app_middle_click};

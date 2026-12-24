@@ -319,18 +319,35 @@ impl PopoverController {
         }
         self.dpi_scale = get_hwnd_dpi_scale(hwnd);
 
-        match HostBackdropController::attach_with_style(hwnd, BackdropStyle::popover()) {
-            Ok(mut controller) => {
-                if !controller.uses_effect_brush() {
-                    eprintln!(
-                        "[shell-app] warning: Popover HostBackdrop fell back to raw HostBackdropBrush"
-                    );
+        if !shell_compositor::is_host_backdrop_supported() {
+            self.backdrop = None;
+            self.backdrop_attach_failed = true;
+        } else {
+            match HostBackdropController::attach_with_style(hwnd, BackdropStyle::popover()) {
+                Ok(mut controller) => {
+                    if !controller.uses_effect_brush() {
+                        eprintln!(
+                            "[shell-app] warning: Popover HostBackdrop fell back to raw HostBackdropBrush"
+                        );
+                    }
+                    let _ = controller.hide();
+                    self.backdrop = Some(controller);
+                    self.backdrop_attach_failed = false;
                 }
-                let _ = controller.hide();
-                self.backdrop = Some(controller);
+                Err(err) => {
+                    eprintln!("[shell-app] Popover HostBackdropController failed: {err}");
+                    self.backdrop = None;
+                    self.backdrop_attach_failed = true;
+                }
             }
-            Err(err) => eprintln!("[shell-app] Popover HostBackdropController failed: {err}"),
         }
+        let backdrop_unavailable =
+            !runtime.is_headless && (self.backdrop_attach_failed || self.backdrop.is_none());
+        let low_cost_igpu = runtime.is_low_cost_igpu();
+        runtime.popover_handle.update(move |st, _| {
+            st.set_low_cost_igpu(low_cost_igpu);
+            st.set_host_backdrop_unavailable(backdrop_unavailable);
+        });
 
         if let Some(pending) = self.pending_show.take()
             && pending.dismiss_generation == self.dismiss_generation
@@ -355,6 +372,7 @@ impl PopoverController {
         let old_hwnd = self.hwnd;
         self.dismiss_guard = None;
         self.backdrop = None;
+        self.backdrop_attach_failed = false;
         self.surface_subclass = None;
         self.hwnd = 0;
         self.window_handle = None;

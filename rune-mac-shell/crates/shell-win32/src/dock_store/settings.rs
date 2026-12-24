@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::monitor_topology::DockEdge;
 use crate::window_tracker::{SystemLocale, detect_system_locale};
 use crate::{Result, ShellWin32Error};
 
-use super::json::atomic_write_json_file;
+use super::json::DebouncedJsonWriter;
 use serde::{Deserialize, Serialize};
 
 pub const SHELL_SETTINGS_SCHEMA_VERSION: u32 = 8;
@@ -366,13 +368,24 @@ pub fn decode_settings_json(input: &str) -> Result<ShellSettings> {
 }
 
 /// Persistent settings store reading/writing `%APPDATA%\rune-mac-shell\settings.json` atomically.
+///
+/// Supports both immediate synchronous writes ([`Self::save`], [`Self::update`], single-field
+/// setters) and coalesced background writes ([`Self::save_debounced`], [`Self::update_debounced`])
+/// backed by [`DebouncedJsonWriter`]. Dropping the final store handle automatically flushes any
+/// pending debounced write to disk so configuration changes are never lost on process exit.
 #[derive(Debug, Clone)]
 pub struct ShellSettingsStore {
     path: PathBuf,
     settings: ShellSettings,
+    writer: Arc<DebouncedJsonWriter>,
+    unwritable_target: bool,
 }
 
 impl ShellSettingsStore {
+    /// Default background write-coalescing debounce window (`200 ms`) for interactive UI mutations
+    /// such as sliders, opacity tweaks, and layout drag updates.
+    pub const DEFAULT_SAVE_DEBOUNCE_MS: u64 = 200;
+
     /// Returns the default `%APPDATA%\rune-mac-shell\settings.json` storage path.
     pub fn default_path() -> Option<PathBuf> {
         let appdata = std::env::var_os("APPDATA")?;
@@ -395,6 +408,11 @@ impl ShellSettingsStore {
         Self::load_or_seed_at(path, ShellSettings::default)
     }
 
+    /// Loads settings from `path` using a custom debounce window for asynchronous writes.
+    pub fn load_or_default_with_debounce(path: PathBuf, debounce: Duration) -> Self {
+        Self::load_or_seed_with_debounce(path, ShellSettings::default, debounce)
+    }
+
     /// Loads settings from `path`, or runs `seed_fn` to initialize in memory.
     ///
     /// Only persists defaults on first-time initialization (`ErrorKind::NotFound`).
@@ -405,6 +423,23 @@ impl ShellSettingsStore {
     where
         F: FnOnce() -> ShellSettings,
     {
+        Self::load_or_seed_with_debounce(
+            path,
+            seed_fn,
+            Duration::from_millis(Self::DEFAULT_SAVE_DEBOUNCE_MS),
+        )
+    }
+
+    /// Loads settings from `path` with an explicit background debounce duration.
+    pub fn load_or_seed_with_debounce<F>(path: PathBuf, seed_fn: F, debounce: Duration) -> Self
+    where
+        F: FnOnce() -> ShellSettings,
+    {
+        let writer = Arc::new(DebouncedJsonWriter::new(
+            path.clone(),
+            "settings.json",
+            debounce,
+        ));
         match std::fs::read_to_string(&path) {
             Ok(text) => match decode_settings_json(&text) {
                 Ok(mut settings) => {
@@ -421,13 +456,22 @@ impl ShellSettingsStore {
                         }
                         settings.schema_version = SHELL_SETTINGS_SCHEMA_VERSION;
                         settings = settings.normalized();
-                        let store = Self { path, settings };
-                        let _ = store.save();
+                        let mut store = Self {
+                            path,
+                            settings,
+                            writer,
+                            unwritable_target: false,
+                        };
+                        if store.save().is_err() {
+                            store.unwritable_target = true;
+                        }
                         return store;
                     }
                     Self {
                         path,
                         settings: settings.normalized(),
+                        writer,
+                        unwritable_target: false,
                     }
                 }
                 Err(err) => {
@@ -439,13 +483,22 @@ impl ShellSettingsStore {
                     Self {
                         path,
                         settings: seed_fn().normalized(),
+                        writer,
+                        unwritable_target: false,
                     }
                 }
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let settings = seed_fn().normalized();
-                let store = Self { path, settings };
-                let _ = store.save();
+                let mut store = Self {
+                    path,
+                    settings,
+                    writer,
+                    unwritable_target: false,
+                };
+                if store.save().is_err() {
+                    store.unwritable_target = true;
+                }
                 store
             }
             Err(err) => {
@@ -456,6 +509,8 @@ impl ShellSettingsStore {
                 Self {
                     path,
                     settings: seed_fn().normalized(),
+                    writer,
+                    unwritable_target: true,
                 }
             }
         }
@@ -581,21 +636,57 @@ impl ShellSettingsStore {
         self.update(next)
     }
 
-    /// Replaces the entire [`ShellSettings`] struct (normalizing bounds) and atomically saves to disk.
+    /// Replaces the entire [`ShellSettings`] struct (normalizing bounds) and atomically saves to disk
+    /// synchronously, serialized through the store's [`DebouncedJsonWriter`] so queued background
+    /// writes can never overwrite a newer synchronous save.
     pub fn update(&mut self, settings: ShellSettings) -> Result<()> {
         let next = settings.normalized();
-        atomic_write_json_file(&self.path, &encode_settings_json(&next), "settings.json")?;
+        self.writer.save_now(encode_settings_json(&next))?;
         self.settings = next;
+        self.unwritable_target = false;
         Ok(())
     }
 
-    /// Atomically persists settings to disk via sibling temp write + `MoveFileExW`.
+    /// Replaces the entire [`ShellSettings`] struct (normalizing bounds) and schedules a debounced
+    /// background write (`200 ms` default), avoiding synchronous disk I/O on the calling thread.
+    ///
+    /// If the target path was previously observed to be unwritable (e.g., blocked by a directory
+    /// or prior I/O failure), falls back to [`Self::update`] so callers observe persistence errors
+    /// immediately without diverging memory from disk.
+    pub fn update_debounced(&mut self, settings: ShellSettings) -> Result<()> {
+        if self.unwritable_target || self.writer.last_error().is_some() {
+            return self.update(settings);
+        }
+        let next = settings.normalized();
+        let json = encode_settings_json(&next);
+        self.settings = next;
+        self.writer.schedule_write(json);
+        Ok(())
+    }
+
+    /// Schedules a debounced asynchronous atomic write of the current in-memory settings.
+    pub fn save_debounced(&self) {
+        self.writer.schedule_write(encode_settings_json(&self.settings));
+    }
+
+    /// Atomically persists settings to disk synchronously via sibling temp write + `MoveFileExW`.
     pub fn save(&self) -> Result<()> {
-        atomic_write_json_file(
-            &self.path,
-            &encode_settings_json(&self.settings),
-            "settings.json",
-        )
+        self.writer.save_now(encode_settings_json(&self.settings))
+    }
+
+    /// Alias for [`Self::save`] matching [`super::RecentAppStore::save_now`].
+    pub fn save_now(&self) -> Result<()> {
+        self.save()
+    }
+
+    /// Immediately flushes any pending debounced asynchronous write and waits for completion.
+    pub fn flush(&self) -> Result<()> {
+        self.writer.flush()
+    }
+
+    /// Returns `true` when an asynchronous write is still queued or in flight.
+    pub fn has_pending_write(&self) -> bool {
+        self.writer.has_pending_write()
     }
 
     /// Returns the backing JSON file path.

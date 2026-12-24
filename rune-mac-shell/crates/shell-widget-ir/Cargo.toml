@@ -8,3 +8,6 @@ description = "Pure declarative IR, Apple HIG widget geometry/modes, and Dev Mod
 
 [dependencies]
 serde = { workspace = true }
+
+[lints]
+workspace = true

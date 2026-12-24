@@ -219,6 +219,7 @@ pub(in crate::state) struct RuntimeCoreFlags {
     pub(in crate::state) apps_launcher_open: AtomicBool,
     pub(in crate::state) apps_launcher_idle_trim_due_ms: AtomicU64,
     pub(in crate::state) desktop_widgets_hwnd: AtomicIsize,
+    pub(in crate::state) is_low_cost_igpu: AtomicBool,
     pub(in crate::state) genie_client_slot: Mutex<Option<crate::genie_actor::GenieActorClient>>,
     pub(in crate::state) stage_manager_slot:
         Mutex<Option<crate::os_services::stage_manager::service::StageManagerHandle>>,
@@ -252,6 +253,7 @@ impl RuntimeCoreFlags {
             apps_launcher_open: AtomicBool::new(false),
             apps_launcher_idle_trim_due_ms: AtomicU64::new(0),
             desktop_widgets_hwnd: AtomicIsize::new(0),
+            is_low_cost_igpu: AtomicBool::new(false),
             genie_client_slot: Mutex::new(None),
             stage_manager_slot: Mutex::new(None),
         }

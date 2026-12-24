@@ -6,15 +6,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
 
-use crate::codecs::dispatch::{should_extract_entry, write_stream_checked};
+use crate::codecs::dispatch::{compute_stats, should_extract_entry, write_stream_checked};
 use crate::detect::{detect_archive_format, strip_archive_stem};
 use crate::model::{
-    ArchiveEntry, ArchiveError, ArchiveResult, ExternalCodecStatus, ExtractOptions,
-    ExtractSummary, TestIssue, TestReport,
+    ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveIndex, ArchiveResult, Codepage,
+    ConflictPolicy, ExternalCodecStatus, ExtractMode, ExtractOptions, ExtractSummary,
+    SecurityAlert, TaskKind, TestIssue, TestReport,
 };
 use crate::ops::queue::{CancelToken, PauseFlag, ProgressReporter};
-use crate::security::{resolve_safe_extract_path, sanitize_archive_rel_path};
+use crate::security::{
+    StreamBombGuard, check_zip_bomb, resolve_safe_extract_path, sanitize_archive_rel_path,
+};
 use crate::smart_extract::{ConflictResolution, resolve_conflict_path};
+use crate::volumes::MultiVolumeReader;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -108,47 +112,113 @@ pub fn list_with_external_7z(
     Ok(parse_7z_slt_output(&stdout))
 }
 
-/// Extracts an archive into `dest_dir` via isolated external `7z` after validating entry paths.
+/// Validates external `7z -slt` entries before spawning extraction: blocks Zip Slip paths
+/// and rejects any symbolic link or hard link entries.
+pub fn validate_external_7z_entries(
+    archive_path: &Path,
+    entries: &[ArchiveEntry],
+) -> ArchiveResult<()> {
+    let mut first_link_path: Option<&str> = None;
+    let mut link_count = 0usize;
+    for entry in entries {
+        sanitize_archive_rel_path(&entry.path)?;
+        if entry.is_symlink {
+            if first_link_path.is_none() {
+                first_link_path = Some(entry.path.as_str());
+            }
+            link_count += 1;
+        }
+    }
+    if link_count > 0 {
+        let sample = first_link_path.unwrap_or("<unknown>");
+        return Err(ArchiveError::SecurityBlocked(Box::new(SecurityAlert {
+            archive_path: archive_path.to_path_buf(),
+            compressed_bytes: 0,
+            estimated_uncompressed_bytes: 0,
+            expansion_ratio: 0.0,
+            available_disk_bytes: None,
+            unsafe_path_count: 0,
+            symlink_escape_count: link_count,
+            reason: format!(
+                "external 7z rejected {link_count} symlink/hardlink entry(s), e.g. `{sample}`"
+            ),
+        })));
+    }
+    Ok(())
+}
+
+/// Inspects every path component of `staged_path` beneath `staging_root` with `symlink_metadata`
+/// (and OS reparse-point / hard-link checks) to reject any symlink, junction, or hard link before
+/// promoting staged files into the user's target directory.
+pub fn verify_staged_entry_not_link(
+    archive_path: &Path,
+    staging_root: &Path,
+    staged_path: &Path,
+) -> ArchiveResult<Option<fs::Metadata>> {
+    let rel = staged_path.strip_prefix(staging_root).map_err(|_| {
+        ArchiveError::ZipSlipBlocked(format!(
+            "staged path escapes staging root: {}",
+            staged_path.display()
+        ))
+    })?;
+
+    let mut cur = staging_root.to_path_buf();
+    let mut last_meta = None;
+    for comp in rel.components() {
+        cur.push(comp);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(ArchiveError::Io(e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(staged_link_blocked_err(archive_path, &cur, "symbolic link"));
+        }
+        check_os_reparse_or_hardlink(archive_path, &cur, &meta)?;
+        last_meta = Some(meta);
+    }
+    Ok(last_meta)
+}
+
+/// Extracts an archive into `dest_dir` via isolated external `7z` using the full staged security
+/// pipeline (path validation, symlink/hardlink rejection, Zip Bomb quota, and MOTW propagation).
 pub fn extract_with_external_7z(
     exe: &Path,
     archive_path: &Path,
     dest_dir: &Path,
     password: Option<&str>,
 ) -> ArchiveResult<ExtractSummary> {
-    let entries = list_with_external_7z(exe, archive_path, password)?;
-    for entry in &entries {
-        sanitize_archive_rel_path(&entry.path)?;
-    }
-    fs::create_dir_all(dest_dir)?;
-
-    let mut cmd = build_isolated_command(exe);
-    cmd.arg("x").arg("-y").arg("-bb0");
-    push_password_arg(&mut cmd, password);
-    let mut out_arg = std::ffi::OsString::from("-o");
-    out_arg.push(dest_dir.as_os_str());
-    cmd.arg(out_arg).arg("--").arg(archive_path);
-
-    let had_password = password.is_some_and(|pw| !pw.is_empty());
-    let _ = run_checked_command(cmd, "extract", had_password)?;
-
-    let mut summary = ExtractSummary {
-        output_dir: dest_dir.to_path_buf(),
-        ..ExtractSummary::default()
+    let options = ExtractOptions {
+        mode: ExtractMode::Here,
+        dest_parent: dest_dir.to_path_buf(),
+        conflict_policy: ConflictPolicy::OverwriteAll,
+        codepage: Codepage::Auto,
+        password: password.map(str::to_string),
+        selected_entries: None,
+        strip_prefix: None,
+        ignore_os_junk: false,
+        zip_bomb_guard: true,
+        inherit_motw_zone: true,
+        external_7z_path: Some(exe.to_path_buf()),
     };
-    for e in &entries {
-        if e.is_dir {
-            summary.extracted_dirs += 1;
-        } else {
-            summary.extracted_files += 1;
-            summary.extracted_bytes = summary.extracted_bytes.saturating_add(e.size_bytes);
-        }
-    }
-    Ok(summary)
+    let cancel = CancelToken::new();
+    let pause = PauseFlag::new();
+    let mut progress = ProgressReporter::noop(TaskKind::Extract);
+    extract_with_external_7z_checked(
+        exe,
+        archive_path,
+        dest_dir,
+        &options,
+        &cancel,
+        &pause,
+        &mut progress,
+    )
 }
 
 /// Safely extracts an archive via external `7z.exe` into an isolated staging folder first, then
-/// applies NanoArchive's entry filtering, `strip_prefix`, Zip Slip path validation, conflict
-/// resolution, MOTW zone propagation, and cancel/pause hooks when moving into `target_dir`.
+/// applies NanoArchive's entry filtering, `strip_prefix`, Zip Slip path validation, symlink and
+/// hard-link rejection, Zip Bomb quotas, conflict resolution, MOTW zone propagation, and
+/// cancel/pause hooks when moving into `target_dir`.
 pub fn extract_with_external_7z_checked(
     exe: &Path,
     archive_path: &Path,
@@ -159,15 +229,31 @@ pub fn extract_with_external_7z_checked(
     progress: &mut ProgressReporter,
 ) -> ArchiveResult<ExtractSummary> {
     let entries = list_with_external_7z(exe, archive_path, options.password.as_deref())?;
-    for entry in &entries {
-        sanitize_archive_rel_path(&entry.path)?;
+    validate_external_7z_entries(archive_path, &entries)?;
+    let archive_file_bytes = query_archive_total_bytes(archive_path);
+    if options.zip_bomb_guard {
+        let stats = compute_stats(&entries, archive_file_bytes, false, false, 1);
+        let precheck_index = ArchiveIndex {
+            archive_path: archive_path.to_path_buf(),
+            format: detect_archive_format(archive_path).unwrap_or(ArchiveFormat::SevenZ),
+            detected_codepage: Codepage::Utf8,
+            active_codepage: Codepage::Utf8,
+            comment: None,
+            volume_paths: Vec::new(),
+            stats,
+            entries: entries.clone(),
+        };
+        check_zip_bomb(&precheck_index, target_dir)
+            .map_err(|a| ArchiveError::SecurityBlocked(Box::new(a)))?;
     }
+
     let staging_dir = make_external_staging_dir(target_dir, archive_path);
     fs::create_dir_all(&staging_dir)?;
 
     let res = run_external_7z_staged_copy(
         exe,
         archive_path,
+        archive_file_bytes,
         &staging_dir,
         target_dir,
         &entries,
@@ -184,6 +270,7 @@ pub fn extract_with_external_7z_checked(
 fn run_external_7z_staged_copy(
     exe: &Path,
     archive_path: &Path,
+    archive_file_bytes: u64,
     staging_dir: &Path,
     target_dir: &Path,
     entries: &[ArchiveEntry],
@@ -211,21 +298,37 @@ fn run_external_7z_staged_copy(
         ..ExtractSummary::default()
     };
     let mut buf = vec![0u8; 64 * 1024];
+    let mut bomb_guard = options
+        .zip_bomb_guard
+        .then(|| StreamBombGuard::with_default_policy(archive_path, archive_file_bytes, target_dir));
 
     for entry in entries {
         pause.wait_or_cancel(cancel)?;
+        if entry.is_symlink {
+            return Err(staged_link_blocked_err(
+                archive_path,
+                Path::new(&entry.path),
+                "symlink/hardlink archive entry",
+            ));
+        }
         let Some(rel_str) = should_extract_entry(&entry.path, options) else {
             continue;
         };
         let target = resolve_safe_extract_path(target_dir, &rel_str)?;
         let staged = resolve_safe_extract_path(staging_dir, &entry.path)?;
+        let Some(staged_meta) = verify_staged_entry_not_link(archive_path, staging_dir, &staged)?
+        else {
+            continue;
+        };
         if entry.is_dir {
-            fs::create_dir_all(&target)?;
-            summary.extracted_dirs += 1;
+            if staged_meta.file_type().is_dir() {
+                fs::create_dir_all(&target)?;
+                summary.extracted_dirs += 1;
+            }
             progress.advance_item(&rel_str);
             continue;
         }
-        if !staged.is_file() {
+        if !staged_meta.file_type().is_file() {
             continue;
         }
         let write_path =
@@ -238,12 +341,14 @@ fn run_external_7z_staged_copy(
                 }
             };
         let mut src = File::open(&staged)?;
-        write_stream_checked(
+        let _ = write_stream_checked(
             archive_path,
             &write_path,
             &mut src,
             &mut buf,
             options.inherit_motw_zone,
+            bomb_guard.as_mut(),
+            None,
             cancel,
             pause,
             progress,
@@ -252,6 +357,123 @@ fn run_external_7z_staged_copy(
         progress.advance_item(&rel_str);
     }
     Ok(summary)
+}
+
+fn query_archive_total_bytes(archive_path: &Path) -> u64 {
+    MultiVolumeReader::open_discovered(archive_path)
+        .map(|(r, _)| r.total_len())
+        .unwrap_or_else(|_| fs::metadata(archive_path).map_or(0, |m| m.len()))
+}
+
+fn staged_link_blocked_err(archive_path: &Path, path: &Path, kind: &str) -> ArchiveError {
+    ArchiveError::SecurityBlocked(Box::new(SecurityAlert {
+        archive_path: archive_path.to_path_buf(),
+        compressed_bytes: 0,
+        estimated_uncompressed_bytes: 0,
+        expansion_ratio: 0.0,
+        available_disk_bytes: None,
+        unsafe_path_count: 0,
+        symlink_escape_count: 1,
+        reason: format!("blocked {kind} during staged extraction: {}", path.display()),
+    }))
+}
+
+#[cfg(windows)]
+fn check_os_reparse_or_hardlink(
+    archive_path: &Path,
+    path: &Path,
+    meta: &fs::Metadata,
+) -> ArchiveResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    use windows::core::PCWSTR;
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Handle was opened by `CreateFileW` and is owned exclusively by this guard.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(staged_link_blocked_err(
+            archive_path,
+            path,
+            "reparse point / junction",
+        ));
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path; flags open without following reparse points.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| ArchiveError::Other(format!("CreateFileW failed for {}: {e}", path.display())))?;
+    let owned = OwnedHandle(handle);
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `owned.0` is a valid open file handle and `info` is a valid out pointer.
+    unsafe { GetFileInformationByHandle(owned.0, &mut info) }.map_err(|e| {
+        ArchiveError::Other(format!(
+            "GetFileInformationByHandle failed for {}: {e}",
+            path.display()
+        ))
+    })?;
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(staged_link_blocked_err(
+            archive_path,
+            path,
+            "reparse point / symlink",
+        ));
+    }
+    if !meta.file_type().is_dir() && info.nNumberOfLinks > 1 {
+        return Err(staged_link_blocked_err(archive_path, path, "hard link"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_os_reparse_or_hardlink(
+    archive_path: &Path,
+    path: &Path,
+    meta: &fs::Metadata,
+) -> ArchiveResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !meta.file_type().is_dir() && meta.nlink() > 1 {
+        return Err(staged_link_blocked_err(archive_path, path, "hard link"));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn check_os_reparse_or_hardlink(
+    _archive_path: &Path,
+    _path: &Path,
+    _meta: &fs::Metadata,
+) -> ArchiveResult<()> {
+    Ok(())
 }
 
 fn make_external_staging_dir(target_dir: &Path, archive_path: &Path) -> PathBuf {
@@ -304,6 +526,7 @@ pub fn test_with_external_7z(
 
     let tested_files = entries.iter().filter(|e| !e.is_dir).count();
     let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    let blocked_symlinks = entries.iter().filter(|e| e.is_symlink).count();
     Ok(TestReport {
         archive_path: archive_path.to_path_buf(),
         format: detect_archive_format(archive_path),
@@ -312,7 +535,7 @@ pub fn test_with_external_7z(
         total_bytes_verified: total_bytes,
         elapsed_ms: start.elapsed().as_millis() as u64,
         blocked_unsafe_paths: 0,
-        blocked_symlinks: 0,
+        blocked_symlinks,
         issues,
     })
 }
@@ -377,25 +600,22 @@ fn is_wrong_password_output(text: &str) -> bool {
         || lower.contains("enter password")
 }
 
-fn parse_7z_slt_output(stdout: &str) -> Vec<ArchiveEntry> {
-    let mut entries = Vec::new();
-    let mut cur_path: Option<String> = None;
-    let mut is_dir = false;
-    let mut size_bytes = 0u64;
-    let mut packed_bytes: Option<u64> = None;
-    let mut encrypted = false;
-    let mut crc32: Option<u32> = None;
-    let mut method = String::new();
+#[derive(Default)]
+struct SltEntryBuilder {
+    cur_path: Option<String>,
+    is_dir: bool,
+    is_symlink: bool,
+    symlink_target: Option<String>,
+    size_bytes: u64,
+    packed_bytes: Option<u64>,
+    encrypted: bool,
+    crc32: Option<u32>,
+    method: String,
+}
 
-    let flush = |entries: &mut Vec<ArchiveEntry>,
-                 cur_path: &mut Option<String>,
-                 is_dir: &mut bool,
-                 size_bytes: &mut u64,
-                 packed_bytes: &mut Option<u64>,
-                 encrypted: &mut bool,
-                 crc32: &mut Option<u32>,
-                 method: &mut String| {
-        if let Some(p) = cur_path.take() {
+impl SltEntryBuilder {
+    fn flush(&mut self, entries: &mut Vec<ArchiveEntry>) {
+        if let Some(p) = self.cur_path.take() {
             let norm = p.replace('\\', "/").trim_matches('/').to_string();
             if !norm.is_empty() {
                 let idx = entries.len();
@@ -404,63 +624,134 @@ fn parse_7z_slt_output(stdout: &str) -> Vec<ArchiveEntry> {
                     path: norm,
                     raw_name_bytes: Vec::new(),
                     name_is_utf8: true,
-                    is_dir: *is_dir,
-                    is_symlink: false,
-                    symlink_target: None,
-                    size_bytes: *size_bytes,
-                    compressed_bytes: *packed_bytes,
+                    is_dir: self.is_dir,
+                    is_symlink: self.is_symlink,
+                    symlink_target: self.symlink_target.take(),
+                    size_bytes: self.size_bytes,
+                    compressed_bytes: self.packed_bytes,
                     modified_unix_secs: 0,
-                    is_encrypted: *encrypted,
-                    crc32: *crc32,
-                    method: std::mem::take(method),
+                    is_encrypted: self.encrypted,
+                    crc32: self.crc32,
+                    method: std::mem::take(&mut self.method),
                 });
             }
         }
-        *is_dir = false;
-        *size_bytes = 0;
-        *packed_bytes = None;
-        *encrypted = false;
-        *crc32 = None;
-        method.clear();
-    };
+        *self = Self::default();
+    }
+}
+
+/// Parses `7z l -slt -ba` technical listing output into [`ArchiveEntry`] records, including
+/// symbolic link and hard link metadata (`Symbolic Link`, `Hard Link`, `Attributes`, `Mode`).
+#[must_use]
+pub fn parse_7z_slt_output(stdout: &str) -> Vec<ArchiveEntry> {
+    let mut entries = Vec::new();
+    let mut builder = SltEntryBuilder::default();
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            flush(
-                &mut entries,
-                &mut cur_path,
-                &mut is_dir,
-                &mut size_bytes,
-                &mut packed_bytes,
-                &mut encrypted,
-                &mut crc32,
-                &mut method,
-            );
+            builder.flush(&mut entries);
             continue;
         }
-        if let Some((k, v)) = line.split_once(" = ") {
-            match k {
-                "Path" => cur_path = Some(v.to_string()),
-                "Folder" => is_dir = v == "+",
-                "Size" => size_bytes = v.parse().unwrap_or(0),
-                "Packed Size" => packed_bytes = v.parse().ok(),
-                "Encrypted" => encrypted = v == "+",
-                "CRC" => crc32 = u32::from_str_radix(v, 16).ok(),
-                "Method" => method = v.to_string(),
+        if let Some((raw_k, raw_v)) = line.split_once('=') {
+            let key = raw_k.trim();
+            let val = raw_v.trim();
+            match key {
+                "Path" => builder.cur_path = Some(val.to_string()),
+                "Folder" => builder.is_dir = val == "+",
+                "Size" => builder.size_bytes = val.parse().unwrap_or(0),
+                "Packed Size" => builder.packed_bytes = val.parse().ok(),
+                "Encrypted" => builder.encrypted = val == "+",
+                "CRC" => builder.crc32 = u32::from_str_radix(val, 16).ok(),
+                "Method" => builder.method = val.to_string(),
+                "Symbolic Link" if !val.is_empty() => {
+                    builder.is_symlink = true;
+                    builder.symlink_target = Some(val.to_string());
+                }
+                "Hard Link" if !val.is_empty() => {
+                    builder.is_symlink = true;
+                    if builder.symlink_target.is_none() {
+                        builder.symlink_target = Some(val.to_string());
+                    }
+                }
+                "Attributes" if attributes_indicate_symlink(val) => {
+                    builder.is_symlink = true;
+                }
+                "Mode" if mode_indicates_symlink(val) => {
+                    builder.is_symlink = true;
+                }
                 _ => {}
             }
         }
     }
-    flush(
-        &mut entries,
-        &mut cur_path,
-        &mut is_dir,
-        &mut size_bytes,
-        &mut packed_bytes,
-        &mut encrypted,
-        &mut crc32,
-        &mut method,
-    );
+    builder.flush(&mut entries);
     entries
+}
+
+fn attributes_indicate_symlink(val: &str) -> bool {
+    val.split_whitespace().any(|token| {
+        mode_indicates_symlink(token)
+            || token
+                .split('_')
+                .filter(|part| !part.is_empty())
+                .any(|part| mode_indicates_symlink(part) || is_windows_reparse_attr_flags(part))
+    })
+}
+
+fn is_windows_reparse_attr_flags(token: &str) -> bool {
+    !token.is_empty()
+        && token.contains('L')
+        && token.bytes().all(|b| {
+            matches!(
+                b,
+                b'D' | b'R'
+                    | b'H'
+                    | b'S'
+                    | b'A'
+                    | b'I'
+                    | b'N'
+                    | b'T'
+                    | b'P'
+                    | b'L'
+                    | b'C'
+                    | b'O'
+                    | b'E'
+                    | b'.'
+            )
+        })
+}
+
+fn mode_indicates_symlink(val: &str) -> bool {
+    val.split_whitespace().any(|token| {
+        is_posix_symlink_perms(token)
+            || is_octal_symlink_mode(token)
+            || is_hex_symlink_mode(token)
+    })
+}
+
+fn is_posix_symlink_perms(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 10
+        && matches!(bytes[0], b'l' | b'L')
+        && bytes[1..].iter().all(|b| {
+            matches!(
+                b,
+                b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'
+            )
+        })
+}
+
+fn is_octal_symlink_mode(token: &str) -> bool {
+    (6..=7).contains(&token.len())
+        && token.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        && u32::from_str_radix(token, 8)
+            .is_ok_and(|mode| (mode & 0o170_000) == 0o120_000)
+}
+
+fn is_hex_symlink_mode(token: &str) -> bool {
+    token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .is_some_and(|mode| (mode & 0xF000) == 0xA000)
 }

@@ -138,10 +138,15 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `true` for `src/**/tests.rs` and anything under a `tests` directory inside `src`.
+/// `true` for `src/**/tests.rs`, `*_tests.rs`, `tests_*.rs`, and anything under a `tests`
+/// directory inside `src`.
 fn is_src_test_file(src_dir: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(src_dir).unwrap_or(path);
-    path.file_name().is_some_and(|n| n == "tests.rs")
+    let is_test_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "tests.rs" || n.ends_with("_tests.rs") || n.starts_with("tests_"));
+    is_test_name
         || rel
             .parent()
             .is_some_and(|p| p.components().any(|c| c.as_os_str() == "tests"))
@@ -687,6 +692,8 @@ fn size_budget_measures_each_limit_kind() {
     t.file("crates/demo/src/root/child.rs", "pub struct S;\n");
     t.file("crates/demo/src/thin.rs", "mod a;\n");
     t.file("crates/demo/src/thin/tests.rs", &lines(5));
+    t.file("crates/demo/src/thin/extra_tests.rs", &lines(1_200));
+    t.file("crates/demo/src/tests_extra.rs", &lines(1_200));
     t.file("crates/demo/src/decl/mod.rs", "mod x;\npub trait T {\n    fn f(&self);\n}\n");
     t.file("crates/demo/src/decl/x.rs", "pub struct X;\n");
     t.file("crates/demo/tests/long.rs", &lines(1_501));
@@ -807,4 +814,51 @@ fn size_budget_baseline_rejects_malformed_lines() {
     assert!(parse_baseline("bogus 1 crates/a.rs\n").is_err());
     assert!(parse_baseline("src x crates/a.rs\n").is_err());
     assert!(parse_baseline("src 1 crates/a/mod.rs\nsrc 2 crates/a.rs\n").is_err());
+}
+
+#[test]
+fn redline_all_workspace_crates_inherit_lints_and_too_many_lines() {
+    let root = workspace_root();
+    let mut missing_lints = Vec::new();
+    let mut missing_too_many_lines = Vec::new();
+
+    let mut crates: Vec<PathBuf> = fs::read_dir(root.join("crates"))
+        .expect("crates dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("Cargo.toml").is_file())
+        .collect();
+    crates.sort();
+
+    for crate_dir in crates {
+        let name = crate_dir.file_name().unwrap().to_string_lossy().into_owned();
+        let manifest = fs::read_to_string(crate_dir.join("Cargo.toml"))
+            .unwrap_or_else(|e| panic!("read {name}/Cargo.toml: {e}"));
+        let has_workspace_lints = manifest.lines().any(|l| l.trim() == "[lints]")
+            && manifest.lines().any(|l| l.trim() == "workspace = true");
+        if !has_workspace_lints {
+            missing_lints.push(name.clone());
+        }
+
+        let entry = [crate_dir.join("src/lib.rs"), crate_dir.join("src/main.rs")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("crate {name} has neither src/lib.rs nor src/main.rs"));
+        let src = fs::read_to_string(&entry)
+            .unwrap_or_else(|e| panic!("read {}: {e}", entry.display()));
+        if !src.contains("warn(clippy::too_many_lines)") {
+            missing_too_many_lines.push(name);
+        }
+    }
+
+    assert!(
+        missing_lints.is_empty(),
+        "REDLINE: every workspace crate must inherit `[lints] workspace = true`; missing in: {}",
+        missing_lints.join(", ")
+    );
+    assert!(
+        missing_too_many_lines.is_empty(),
+        "REDLINE: every workspace crate root must enable `warn(clippy::too_many_lines)` for non-test builds; missing in: {}",
+        missing_too_many_lines.join(", ")
+    );
 }

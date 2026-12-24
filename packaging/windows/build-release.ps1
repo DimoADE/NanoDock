@@ -173,7 +173,7 @@ if (-not $SkipBuild) {
             $commonArgs += @("--target", $slot.Triple)
         }
 
-        Write-Host "[1/4] Building tray-tap-dll..." -ForegroundColor Cyan
+        Write-Host "[1/6] Building tray-tap-dll..." -ForegroundColor Cyan
         & cargo @commonArgs -p tray-tap-dll
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build tray-tap-dll failed with exit code $LASTEXITCODE"
@@ -182,13 +182,19 @@ if (-not $SkipBuild) {
         $dllPath = (Resolve-Path (Join-Path $resolvedBinDir "tray_tap.dll")).Path
         $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = $dllPath
 
-        Write-Host "[2/5] Building nanosearch-svc.exe (privileged read-only NTFS/USN service)..." -ForegroundColor Cyan
+        Write-Host "[2/6] Building nanosearch-svc.exe (privileged read-only NTFS/USN service)..." -ForegroundColor Cyan
         & cargo @commonArgs -p nanosearch-svc
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build nanosearch-svc failed with exit code $LASTEXITCODE"
         }
 
-        Write-Host "[3/5] Building shell-app (NanoDock.exe, --no-default-features)..." -ForegroundColor Cyan
+        Write-Host "[3/6] Building nanodock-bridge.exe (NanoIsland AI/CLI hook bridge)..." -ForegroundColor Cyan
+        & cargo @commonArgs -p nanodock-bridge
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build nanodock-bridge failed with exit code $LASTEXITCODE"
+        }
+
+        Write-Host "[4/6] Building shell-app (NanoDock.exe, --no-default-features)..." -ForegroundColor Cyan
         & cargo @commonArgs -p shell-app --no-default-features
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build shell-app failed with exit code $LASTEXITCODE"
@@ -229,12 +235,17 @@ New-Item -ItemType Directory -Force -Path $absOutputDir | Out-Null
 $stageDir = Join-Path $absOutputDir "_stage_nanodock"
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-Write-Host "[4/5] Staging NanoDock payload (tray_tap.dll embedded + nanosearch-svc.exe)..." -ForegroundColor Cyan
+Write-Host "[5/6] Staging NanoDock payload (tray_tap.dll embedded + nanosearch-svc.exe + nanodock-bridge.exe)..." -ForegroundColor Cyan
 Copy-Item -Path $exeSrc -Destination (Join-Path $stageDir "NanoDock.exe") -Force
 $svcSrc = Join-Path $resolvedBinDir "nanosearch-svc.exe"
 if (Test-Path $svcSrc) {
     Copy-Item -Path $svcSrc -Destination (Join-Path $stageDir "nanosearch-svc.exe") -Force
 }
+$bridgeSrc = Join-Path $resolvedBinDir "nanodock-bridge.exe"
+if (-not (Test-Path $bridgeSrc)) {
+    throw "Missing compiled binary: $bridgeSrc"
+}
+Copy-Item -Path $bridgeSrc -Destination (Join-Path $stageDir "nanodock-bridge.exe") -Force
 foreach ($doc in @("README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE")) {
     $docSrc = Join-Path $RepoRoot $doc
     if (-not (Test-Path $docSrc)) {
@@ -257,7 +268,7 @@ if (-not $PortableOnly) {
     }
 
     $setupBase = "NanoDock-$safeLabel-x64-Setup"
-    Write-Host "[4/4] Compiling Windows installer ($setupBase.exe) with $iscc..." -ForegroundColor Cyan
+    Write-Host "[6/6] Compiling Windows installer ($setupBase.exe) with $iscc..." -ForegroundColor Cyan
     & $iscc `
         "/DMyAppVersion=$numericVersion" `
         "/DMyAppVersionLabel=$safeLabel" `

@@ -61,6 +61,7 @@ pub struct NanoIslandController {
     pub(super) last_compact_rect_px: Option<RectPx>,
     pub(super) last_hit_rects_dip: Vec<[f32; 4]>,
     pub(super) cached_compact_rect_dip: Option<[f32; 4]>,
+    pub(super) cached_expanded_rect_dip: Option<[f32; 4]>,
     pub(super) cached_wake_zone_px: Option<RectPx>,
     pub(super) last_im_wing_rect_dip: Option<[f32; 4]>,
     pub(super) last_alert_rect_dip: Option<[f32; 4]>,
@@ -109,6 +110,7 @@ impl NanoIslandController {
             last_compact_rect_px: None,
             last_hit_rects_dip: Vec::new(),
             cached_compact_rect_dip: None,
+            cached_expanded_rect_dip: None,
             cached_wake_zone_px: None,
             last_im_wing_rect_dip: None,
             last_alert_rect_dip: None,
@@ -305,6 +307,8 @@ impl NanoIslandController {
         let prev_show_network = self.prefs.show_network_speed;
 
         self.prefs = next.clone();
+        self.cached_compact_rect_dip = None;
+        self.cached_expanded_rect_dip = None;
         self.refresh_cached_appearance(runtime);
         self.module_hub.sync_preferences(&self.prefs);
 

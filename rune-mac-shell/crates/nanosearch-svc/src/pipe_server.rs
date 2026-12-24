@@ -7,23 +7,103 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use shell_search::ipc::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 use shell_search::usn::Usn;
+use windows::Win32::Foundation::{
+    ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
+    ERROR_PIPE_NOT_CONNECTED, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::Pipes::DisconnectNamedPipe;
-use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
 use crate::pipe_io::{
     AcceptOutcome, DEFAULT_IO_POLL_MS, PipeWriter, accept_client, read_client_frame_overlapped,
 };
 use crate::security::{
-    OwnedHandle, PipeSecurityDescriptor, create_manual_reset_event, create_secure_pipe_instance,
-    signal_event,
+    MAX_PIPE_INSTANCES, OwnedHandle, PipeSecurityDescriptor, create_manual_reset_event,
+    create_secure_pipe_instance, signal_event,
 };
 use crate::volume_actor::{ServiceVolumeSource, UsnPollOutcome};
+use crate::volume_whitelist::canonical_volume_key;
+
+/// Maximum concurrent USN subscriptions permitted per connected client session.
+pub const MAX_USN_SUBSCRIPTIONS_PER_CLIENT: usize = 32;
+
+/// Server error code returned when a client exceeds [`MAX_USN_SUBSCRIPTIONS_PER_CLIENT`]
+/// (matches Win32 `ERROR_NOT_ENOUGH_QUOTA`).
+pub const ERROR_SUBSCRIPTION_LIMIT_CODE: u32 = 1816;
+
+const ERROR_ACCESS_DENIED_CODE: u32 = 5;
+const ERROR_INVALID_PARAMETER_CODE: u32 = 87;
+const BUSY_BACKOFF_INITIAL_MS: u32 = 5;
+const BUSY_BACKOFF_MAX_MS: u32 = 50;
+const PERMIT_WAIT_SLICE_MS: u64 = 25;
+
+/// Bounded concurrency limiter protecting Named Pipe instance allocation from exceeding
+/// `MAX_PIPE_INSTANCES` and waking immediately on permit release or server stop.
+pub(crate) struct ConnectionLimiter {
+    max_connections: usize,
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+pub(crate) struct ConnectionPermit {
+    limiter: Arc<ConnectionLimiter>,
+}
+
+impl ConnectionLimiter {
+    pub(crate) fn new(max_connections: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_connections: max_connections.max(1),
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn acquire(self: &Arc<Self>, stop: &AtomicBool) -> Option<ConnectionPermit> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= self.max_connections {
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(active, Duration::from_millis(PERMIT_WAIT_SLICE_MS))
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+        }
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        *active += 1;
+        Some(ConnectionPermit {
+            limiter: Arc::clone(self),
+        })
+    }
+
+    pub(crate) fn notify_all(&self) {
+        let _guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut active = self.limiter.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.limiter.cv.notify_one();
+    }
+}
 
 struct ActiveSubscription {
     volume_guid: String,
@@ -47,6 +127,7 @@ pub struct PipeServer {
     stop: Arc<AtomicBool>,
     stop_event: Arc<OwnedHandle>,
     accept_poll_ms: u32,
+    limiter: Arc<ConnectionLimiter>,
     clients: ClientRegistry,
     next_client_id: AtomicU64,
 }
@@ -64,9 +145,18 @@ impl PipeServer {
             stop,
             stop_event: Arc::new(create_manual_reset_event()?),
             accept_poll_ms: DEFAULT_IO_POLL_MS,
+            limiter: ConnectionLimiter::new(MAX_PIPE_INSTANCES as usize),
             clients: Arc::new(Mutex::new(HashMap::new())),
             next_client_id: AtomicU64::new(1),
         })
+    }
+
+    /// Overrides the bounded concurrent session limit (tests only, e.g. to exercise real
+    /// kernel `ERROR_PIPE_BUSY` retry recovery).
+    #[cfg(test)]
+    pub fn with_max_concurrent_sessions(mut self, max: usize) -> Self {
+        self.limiter = ConnectionLimiter::new(max);
+        self
     }
 
     /// Configures the accept loop to sleep indefinitely on kernel events (0.0% idle CPU)
@@ -80,6 +170,7 @@ impl PipeServer {
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
         signal_event(self.stop_event.raw());
+        self.limiter.notify_all();
         self.cancel_all_clients();
         self.source.cancel_all();
     }
@@ -88,7 +179,7 @@ impl PipeServer {
     /// client currently subscribed to that volume.
     pub fn notify_volume_removed(&self, volume_guid: &str) {
         self.source.cancel_volume(volume_guid);
-        let key = volume_guid.to_ascii_lowercase();
+        let key = canonical_volume_key(volume_guid);
         let targets: Vec<(Arc<PipeWriter>, String)> = {
             let mut reg = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
@@ -133,15 +224,34 @@ impl PipeServer {
         let connect_event = create_manual_reset_event()?;
         let mut client_threads: Vec<JoinHandle<()>> = Vec::new();
         let mut first_instance = true;
+        let mut busy_backoff_ms = BUSY_BACKOFF_INITIAL_MS;
 
         while !self.stop.load(Ordering::Acquire) {
             reap_finished_threads(&mut client_threads);
-            let pipe = Arc::new(create_secure_pipe_instance(
-                &self.pipe_name,
-                &security,
-                first_instance,
-            )?);
-            first_instance = false;
+            let Some(permit) = self.limiter.acquire(&self.stop) else {
+                break;
+            };
+
+            let pipe = match create_secure_pipe_instance(&self.pipe_name, &security, first_instance)
+            {
+                Ok(handle) => {
+                    first_instance = false;
+                    busy_backoff_ms = BUSY_BACKOFF_INITIAL_MS;
+                    Arc::new(handle)
+                }
+                Err(err) if !first_instance && is_pipe_busy_error(&err) => {
+                    drop(permit);
+                    if wait_stop_or_backoff(self.stop_event.raw(), &self.stop, busy_backoff_ms) {
+                        break;
+                    }
+                    busy_backoff_ms = next_busy_backoff_ms(busy_backoff_ms);
+                    continue;
+                }
+                Err(err) => {
+                    drop(permit);
+                    return Err(err);
+                }
+            };
 
             match accept_client(
                 pipe.raw(),
@@ -149,12 +259,34 @@ impl PipeServer {
                 self.stop_event.raw(),
                 &self.stop,
                 self.accept_poll_ms,
-            )? {
-                AcceptOutcome::Stopped => break,
-                AcceptOutcome::Connected => {
-                    if let Ok(handle) = self.spawn_client_session(pipe) {
+            ) {
+                Ok(AcceptOutcome::Stopped) => {
+                    drop(pipe);
+                    drop(permit);
+                    break;
+                }
+                Ok(AcceptOutcome::Connected) => {
+                    if let Ok(handle) = self.spawn_client_session(pipe, permit) {
                         client_threads.push(handle);
                     }
+                }
+                Err(err) => {
+                    drop(pipe);
+                    drop(permit);
+                    if self.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if is_transient_accept_error(&err) {
+                        if wait_stop_or_backoff(
+                            self.stop_event.raw(),
+                            &self.stop,
+                            BUSY_BACKOFF_INITIAL_MS,
+                        ) {
+                            break;
+                        }
+                        continue;
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -167,9 +299,20 @@ impl PipeServer {
         Ok(())
     }
 
-    fn spawn_client_session(&self, pipe: Arc<OwnedHandle>) -> io::Result<JoinHandle<()>> {
+    fn spawn_client_session(
+        &self,
+        pipe: Arc<OwnedHandle>,
+        permit: ConnectionPermit,
+    ) -> io::Result<JoinHandle<()>> {
         let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
-        let writer = Arc::new(PipeWriter::new(Arc::clone(&pipe))?);
+        let writer = match PipeWriter::new(Arc::clone(&pipe)) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                drop(pipe);
+                drop(permit);
+                return Err(err);
+            }
+        };
         let client_cancel = Arc::new(AtomicBool::new(false));
 
         {
@@ -195,7 +338,7 @@ impl PipeServer {
             stop: Arc::clone(&self.stop),
             stop_event: Arc::clone(&self.stop_event),
         };
-        Ok(thread::spawn(move || run_client_session(ctx)))
+        Ok(thread::spawn(move || run_client_session(ctx, permit)))
     }
 
     fn cancel_all_clients(&self) {
@@ -222,7 +365,7 @@ struct ClientSessionCtx {
     stop_event: Arc<OwnedHandle>,
 }
 
-fn run_client_session(ctx: ClientSessionCtx) {
+fn run_client_session(ctx: ClientSessionCtx, permit: ConnectionPermit) {
     if let Ok(read_event) = create_manual_reset_event() {
         while !ctx.stop.load(Ordering::Acquire) && !ctx.client_cancel.load(Ordering::Acquire) {
             let frame = match read_client_frame_overlapped(
@@ -245,8 +388,12 @@ fn run_client_session(ctx: ClientSessionCtx) {
     for join_handle in sub_handles {
         let _ = join_handle.join();
     }
-    // SAFETY: Detach server pipe instance cleanly before dropping our `Arc<OwnedHandle>`.
+    // SAFETY: Detach server pipe instance cleanly before closing our `Arc<OwnedHandle>`.
     let _ = unsafe { DisconnectNamedPipe(ctx.pipe.raw()) };
+    // Close the Win32 pipe handle BEFORE releasing the concurrency permit so the accept loop
+    // does not race against kernel handle teardown.
+    drop(ctx);
+    drop(permit);
 }
 
 fn dispatch_client_frame(ctx: &ClientSessionCtx, frame: ClientFrame) -> io::Result<()> {
@@ -276,10 +423,7 @@ fn dispatch_client_frame(ctx: &ClientSessionCtx, frame: ClientFrame) -> io::Resu
             volume_guid,
             journal_id,
             start_usn,
-        } => {
-            start_usn_subscription(ctx, volume_guid, journal_id, start_usn);
-            Ok(())
-        }
+        } => handle_subscribe_usn(ctx, volume_guid, journal_id, start_usn),
         ClientFrame::Unsubscribe { volume_guid } => {
             cancel_single_subscription(&ctx.clients, ctx.client_id, &volume_guid);
             Ok(())
@@ -288,6 +432,9 @@ fn dispatch_client_frame(ctx: &ClientSessionCtx, frame: ClientFrame) -> io::Resu
 }
 
 fn handle_enum_mft(ctx: &ClientSessionCtx, volume_guid: &str) -> io::Result<()> {
+    if let Err(err) = ctx.source.authorize_volume(volume_guid) {
+        return send_io_error(&ctx.writer, &err);
+    }
     let mut send_err: Option<io::Error> = None;
     let res = ctx
         .source
@@ -327,6 +474,7 @@ struct UsnPumpArgs {
     clients: ClientRegistry,
     client_id: u64,
     volume_guid: String,
+    canonical_key: String,
     journal_id: u64,
     start_usn: Usn,
     sub_cancel: Arc<AtomicBool>,
@@ -334,22 +482,55 @@ struct UsnPumpArgs {
     stop: Arc<AtomicBool>,
 }
 
-fn start_usn_subscription(
+fn handle_subscribe_usn(
     ctx: &ClientSessionCtx,
     volume_guid: String,
     journal_id: u64,
     start_usn: Usn,
-) {
-    cancel_single_subscription(&ctx.clients, ctx.client_id, &volume_guid);
+) -> io::Result<()> {
+    let canonical_path = match ctx.source.authorize_volume(&volume_guid) {
+        Ok(path) => path,
+        Err(err) => return send_io_error(&ctx.writer, &err),
+    };
+    let canonical_key = canonical_path.to_ascii_lowercase();
+
+    // Deduplicate same-volume subscriptions without consuming extra quota, and enforce the
+    // per-client cap before spawning any new pump thread.
+    let previous = {
+        let mut reg = ctx.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = reg.get_mut(&ctx.client_id) else {
+            return Ok(());
+        };
+        if let Some(prev) = entry.subscriptions.remove(&canonical_key) {
+            Some(prev)
+        } else if entry.subscriptions.len() >= MAX_USN_SUBSCRIPTIONS_PER_CLIENT {
+            drop(reg);
+            return ctx.writer.send_frame(&ServerFrame::Error {
+                code: ERROR_SUBSCRIPTION_LIMIT_CODE,
+                message: format!(
+                    "USN subscription limit exceeded: maximum {MAX_USN_SUBSCRIPTIONS_PER_CLIENT} per client"
+                ),
+            });
+        } else {
+            None
+        }
+    };
+
+    if let Some(mut prev) = previous {
+        prev.cancel.store(true, Ordering::Release);
+        if let Some(join_handle) = prev.join_handle.take() {
+            let _ = join_handle.join();
+        }
+    }
 
     let sub_cancel = Arc::new(AtomicBool::new(false));
-    let key = volume_guid.to_ascii_lowercase();
     let args = UsnPumpArgs {
         source: Arc::clone(&ctx.source),
         writer: Arc::clone(&ctx.writer),
         clients: Arc::clone(&ctx.clients),
         client_id: ctx.client_id,
         volume_guid: volume_guid.clone(),
+        canonical_key: canonical_key.clone(),
         journal_id,
         start_usn,
         sub_cancel: Arc::clone(&sub_cancel),
@@ -361,7 +542,7 @@ fn start_usn_subscription(
     let mut reg = ctx.clients.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = reg.get_mut(&ctx.client_id) {
         entry.subscriptions.insert(
-            key,
+            canonical_key,
             ActiveSubscription {
                 volume_guid,
                 cancel: sub_cancel,
@@ -369,13 +550,14 @@ fn start_usn_subscription(
             },
         );
     } else {
+        drop(reg);
         sub_cancel.store(true, Ordering::Release);
         let _ = join_handle.join();
     }
+    Ok(())
 }
 
 fn run_usn_pump(args: UsnPumpArgs) {
-    let key = args.volume_guid.to_ascii_lowercase();
     let mut current_usn = args.start_usn;
     while !args.sub_cancel.load(Ordering::Acquire)
         && !args.client_cancel.load(Ordering::Acquire)
@@ -424,15 +606,15 @@ fn run_usn_pump(args: UsnPumpArgs) {
 
     let mut reg = args.clients.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = reg.get_mut(&args.client_id)
-        && let Some(sub) = entry.subscriptions.get(&key)
+        && let Some(sub) = entry.subscriptions.get(&args.canonical_key)
         && Arc::ptr_eq(&sub.cancel, &args.sub_cancel)
     {
-        entry.subscriptions.remove(&key);
+        entry.subscriptions.remove(&args.canonical_key);
     }
 }
 
 fn cancel_single_subscription(clients: &ClientRegistry, client_id: u64, volume_guid: &str) {
-    let key = volume_guid.to_ascii_lowercase();
+    let key = canonical_volume_key(volume_guid);
     let removed = {
         let mut reg = clients.lock().unwrap_or_else(|e| e.into_inner());
         reg.get_mut(&client_id)
@@ -464,11 +646,60 @@ fn remove_client_and_cancel_subs(clients: &ClientRegistry, client_id: u64) -> Ve
 }
 
 fn send_io_error(writer: &PipeWriter, err: &io::Error) -> io::Result<()> {
-    let code = err.raw_os_error().unwrap_or(1) as u32;
+    let code = match err.kind() {
+        io::ErrorKind::InvalidInput => ERROR_INVALID_PARAMETER_CODE,
+        io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED_CODE,
+        _ => err.raw_os_error().unwrap_or(1) as u32,
+    };
     writer.send_frame(&ServerFrame::Error {
         code,
         message: err.to_string(),
     })
+}
+
+pub(crate) fn is_pipe_busy_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code) if code == ERROR_PIPE_BUSY.0 as i32 || code == ERROR_PIPE_BUSY.to_hresult().0
+    )
+}
+
+pub(crate) fn next_busy_backoff_ms(current_ms: u32) -> u32 {
+    current_ms
+        .saturating_mul(2)
+        .clamp(BUSY_BACKOFF_INITIAL_MS, BUSY_BACKOFF_MAX_MS)
+}
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    ) {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == ERROR_PIPE_BUSY.0 as i32
+                || code == ERROR_PIPE_BUSY.to_hresult().0
+                || code == ERROR_NO_DATA.0 as i32
+                || code == ERROR_NO_DATA.to_hresult().0
+                || code == ERROR_BROKEN_PIPE.0 as i32
+                || code == ERROR_BROKEN_PIPE.to_hresult().0
+                || code == ERROR_PIPE_NOT_CONNECTED.0 as i32
+                || code == ERROR_PIPE_NOT_CONNECTED.to_hresult().0
+                || code == ERROR_OPERATION_ABORTED.0 as i32
+                || code == ERROR_OPERATION_ABORTED.to_hresult().0
+    )
+}
+
+fn wait_stop_or_backoff(stop_event: HANDLE, stop: &AtomicBool, backoff_ms: u32) -> bool {
+    if stop.load(Ordering::Acquire) {
+        return true;
+    }
+    // SAFETY: `stop_event` is a valid manual-reset event owned by `PipeServer`.
+    let rc = unsafe { WaitForSingleObject(stop_event, backoff_ms) };
+    rc == WAIT_OBJECT_0 || stop.load(Ordering::Acquire)
 }
 
 fn reap_finished_threads(threads: &mut Vec<JoinHandle<()>>) {

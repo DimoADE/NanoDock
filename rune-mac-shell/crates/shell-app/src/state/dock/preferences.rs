@@ -157,8 +157,13 @@ impl ShellRuntime {
         let global_blur_percent = p.blur;
         let glass_tinted = settings.glass_style == shell_win32::dock_store::GlassStyle::Tinted;
         let frosted = p.frosted;
+        let low_cost_igpu = self.is_low_cost_igpu();
+        let host_backdrop_unavailable =
+            !self.is_headless && !shell_compositor::is_host_backdrop_supported();
         let dock_surface_style =
-            shell_ui::GlobalSurfaceStyle::from_flags(frosted, glass_tinted, dock_blur_percent);
+            shell_ui::GlobalSurfaceStyle::from_flags(frosted, glass_tinted, dock_blur_percent)
+                .with_low_cost_igpu(low_cost_igpu)
+                .with_host_backdrop_unavailable(host_backdrop_unavailable);
         let launch = p.launch_bounce && p.animations;
         let attention = p.activity_bounce && p.animations;
         let font = match p.font {
@@ -171,6 +176,8 @@ impl ShellRuntime {
             s.blur_percent = dock_blur_percent;
             s.glass_tinted = glass_tinted;
             s.frosted = frosted;
+            s.low_cost_igpu = low_cost_igpu;
+            s.host_backdrop_unavailable |= host_backdrop_unavailable;
             s.launch_bounce = launch;
             s.activity_bounce = attention;
         });
@@ -179,6 +186,10 @@ impl ShellRuntime {
             s.blur_percent = global_blur_percent;
             s.glass_tinted = glass_tinted;
             s.frosted = frosted;
+            s.set_low_cost_igpu(low_cost_igpu);
+            if host_backdrop_unavailable {
+                s.set_host_backdrop_unavailable(true);
+            }
         });
         let tiled_sidebar = p.tiled_sidebar;
         if let Some(gallery) = std::sync::OnceLock::get(&self.widget_gallery) {

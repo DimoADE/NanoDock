@@ -113,6 +113,7 @@ pub struct DesktopWidgetsController {
     pub(crate) app_handle: Option<AppHandle<DesktopWidgetsState>>,
     pub(crate) surface_wake: DesktopWidgetsSurfaceWakeHandle,
     pub(crate) primary_backdrop_capture: Arc<Mutex<Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>>>,
+    pub(crate) primary_optical_bridge: crate::state::OpticalBridgeHandle,
     pub(crate) primary_monitor_id: isize,
     pub(crate) last_active_widget_monitor_id: isize,
     pub(crate) active_preview_monitor_id: Option<isize>,
@@ -179,6 +180,7 @@ impl DesktopWidgetsController {
             app_handle: None,
             surface_wake: DesktopWidgetsSurfaceWakeHandle::new(dpi_scale),
             primary_backdrop_capture: Arc::new(Mutex::new(None)),
+            primary_optical_bridge: crate::state::OpticalBridgeHandle::new(),
             primary_monitor_id: 0,
             last_active_widget_monitor_id: 0,
             active_preview_monitor_id: None,
@@ -759,32 +761,29 @@ impl DesktopWidgetsController {
         surface_slot: &Arc<Mutex<Option<DesktopWidgetsSurfaceController>>>,
         wake: &DesktopWidgetsSurfaceWakeHandle,
         capture_slot: &Arc<Mutex<Option<crate::os_services::live_window_capture::dock::worker::BackdropCapture>>>,
+        optical_bridge: Option<&crate::state::OpticalBridgeHandle>,
     ) {
         let _stage = crate::watchdog::enter_ui_stage(crate::watchdog::UiStage::BoundsSync);
-        if rt.state.dev_mode
-            && let Ok(mut ctrl) = controller.try_lock()
-        {
+        if rt.state.dev_mode && let Ok(mut ctrl) = controller.try_lock() {
             ctrl.audit_dev_mode_frame(rt);
         }
         let show_cards = !rt.state.cards.is_empty();
         let has_preview = rt.state.external_drag_preview.is_some();
-        let hit_rects = if show_cards {
-            rt.state.compute_hit_rects_dip()
-        } else {
-            Vec::new()
-        };
-        let backdrop_specs = if show_cards || has_preview {
-            rt.state.compute_backdrop_regions()
-        } else {
-            Vec::new()
-        };
+        let hit_rects = if show_cards { rt.state.compute_hit_rects_dip() } else { Vec::new() };
+        let backdrop_specs = if show_cards || has_preview { rt.state.compute_backdrop_regions() } else { Vec::new() };
+        let suppress_host_backdrop = rt.state.reduce_transparency
+            || (rt.state.card_style.is_liquid_glass()
+                && crate::state::should_hide_dock_host_backdrop_for_optical_lens(
+                    rt.state.reduce_transparency,
+                    rt.state.frosted,
+                    rt.state.blur_percent,
+                    optical_bridge.is_some_and(crate::state::OpticalBridgeHandle::has_live_lens_frame),
+                ));
         let dpi_scale = wake.cached_dpi_scale();
-        if let Ok(mut guard) = surface_slot.try_lock()
-            && let Some(surf) = guard.as_mut()
-        {
+        if let Ok(mut guard) = surface_slot.try_lock() && let Some(surf) = guard.as_mut() {
             surf.sync_blur_percent(rt.state.blur_percent);
             super::monitor_surfaces::sync_widget_backdrop_capture(&rt.state, surf, &backdrop_specs, dpi_scale, capture_slot);
-            if let Ok(true) = surf.sync_frame_drawn_ui(&hit_rects, &backdrop_specs, dpi_scale, rt.state.reduce_transparency) {
+            if let Ok(true) = surf.sync_frame_drawn_ui(&hit_rects, &backdrop_specs, dpi_scale, suppress_host_backdrop) {
                 let _ = wake.post_sync();
             }
         }

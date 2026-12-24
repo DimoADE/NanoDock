@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! Decoupled Calendar (Feishu/DingTalk/WeCom/CalDAV/EAS/ICS), Repeating Todos,
 //! and Health Rhythm (Water/Sedentary/Eye-Care) service crate for NanoIsland.
 

@@ -76,19 +76,72 @@ pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Normalizes a drive root (`"C:\\"` / `"C:"`) or volume GUID (`"\\\\?\\Volume{...}\\"`)
-/// into the Win32 device path accepted by `CreateFileW` (e.g. `"\\\\.\\C:"` or `"\\\\?\\Volume{...}"`).
-pub(crate) fn normalize_volume_device_path(volume_guid_or_mount: &str) -> String {
-    let trimmed = volume_guid_or_mount.trim().trim_end_matches('\\');
-    if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") {
-        trimmed.to_string()
-    } else if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-        format!(r"\\.\{trimmed}")
-    } else if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
-        format!(r"\\.\{trimmed}:")
-    } else {
-        trimmed.to_string()
+const VOLUME_GUID_PREFIX: &str = r"\\?\Volume{";
+const VOLUME_GUID_NO_SLASH_LEN: usize = 48;
+
+/// Strictly validates a Win32 volume GUID path (`\\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`,
+/// optionally followed by at most one trailing `\`) and returns the canonical `CreateFileW` device
+/// path without a trailing backslash.
+///
+/// Rejects UNC paths (`\\attacker\share\x`), raw physical devices (`\\.\PhysicalDrive0`),
+/// path traversal (`..`), trailing subpaths, extra backslashes, whitespace, and malformed GUIDs.
+pub fn validate_volume_guid_path(input: &str) -> io::Result<String> {
+    let without_slash = input.strip_suffix('\\').unwrap_or(input);
+    let bytes = without_slash.as_bytes();
+    if bytes.len() != VOLUME_GUID_NO_SLASH_LEN
+        || !without_slash.starts_with(VOLUME_GUID_PREFIX)
+        || bytes[VOLUME_GUID_NO_SLASH_LEN - 1] != b'}'
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            r"invalid volume GUID path: expected \\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}",
+        ));
     }
+
+    let guid = &bytes[VOLUME_GUID_PREFIX.len()..VOLUME_GUID_NO_SLASH_LEN - 1];
+    let valid_guid = guid.len() == 36
+        && guid[8] == b'-'
+        && guid[13] == b'-'
+        && guid[18] == b'-'
+        && guid[23] == b'-'
+        && guid
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+
+    if !valid_guid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid volume GUID format",
+        ));
+    }
+
+    Ok(without_slash.to_string())
+}
+
+/// Strictly validates and normalizes a local drive root (`"C:\\"`, `"C:"`, `"C"`, `"\\\\.\\C:"`)
+/// or exact volume GUID (`"\\\\?\\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}"` with optional
+/// single trailing `"\\"`) into the Win32 device path accepted by `CreateFileW`.
+pub(crate) fn normalize_volume_device_path(volume_guid_or_mount: &str) -> io::Result<String> {
+    if volume_guid_or_mount.starts_with(VOLUME_GUID_PREFIX) {
+        return validate_volume_guid_path(volume_guid_or_mount);
+    }
+
+    let bytes = volume_guid_or_mount.as_bytes();
+    let drive_letter = match bytes {
+        [d] if d.is_ascii_alphabetic() => *d as char,
+        [d, b':'] if d.is_ascii_alphabetic() => *d as char,
+        [d, b':', b'\\'] if d.is_ascii_alphabetic() => *d as char,
+        [b'\\', b'\\', b'.', b'\\', d, b':'] if d.is_ascii_alphabetic() => *d as char,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                r"invalid volume device path: expected \\?\Volume{GUID} or local drive root",
+            ));
+        }
+    };
+
+    Ok(format!(r"\\.\{drive_letter}:"))
 }
 
 /// Returns `true` when the current process token is elevated (Administrator).
@@ -235,7 +288,7 @@ unsafe impl Sync for VolumeHandle {}
 impl VolumeHandle {
     /// Opens a local NTFS/ReFS volume handle with `FILE_FLAG_OVERLAPPED` and read-only access.
     pub fn open_read_only(volume_guid_or_mount: &str) -> io::Result<Self> {
-        let device_path = normalize_volume_device_path(volume_guid_or_mount);
+        let device_path = normalize_volume_device_path(volume_guid_or_mount)?;
         let wide = to_wide_null(&device_path);
         let handle = unsafe {
             CreateFileW(

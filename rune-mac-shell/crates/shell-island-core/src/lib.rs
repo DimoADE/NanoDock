@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! Pure, zero-Win32 domain contracts for NanoIsland v2 modular architecture.
 //!
 //! All decoupled island domain service crates (`shell-island-shelf`, `shell-island-mail`,

@@ -118,6 +118,16 @@ impl DebouncedJsonWriter {
         }
         pending.last_error.clone().map_or(Ok(()), Err)
     }
+
+    pub(crate) fn has_pending_write(&self) -> bool {
+        let pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.json.is_some() || pending.written < pending.scheduled
+    }
+
+    pub(crate) fn last_error(&self) -> Option<ShellWin32Error> {
+        let pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.last_error.clone()
+    }
 }
 
 impl WriterState {

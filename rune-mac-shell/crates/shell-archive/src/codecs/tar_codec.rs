@@ -21,13 +21,13 @@ use crate::detect::strip_archive_stem;
 use crate::encoding::{detect_codepage, normalize_decoded_path, redecode_index};
 use crate::model::{
     ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveIndex, ArchiveResult, Codepage,
-    CompressFormat, CompressSpec, EditOperation, ExtractOptions, ExtractSummary, SecurityAlert,
-    TestIssue, TestReport,
+    CompressFormat, CompressSpec, EditOperation, ExtractOptions, ExtractSummary, TestIssue,
+    TestReport,
 };
 use crate::ops::queue::{CancelToken, PauseFlag, ProgressReporter};
 use crate::security::{
-    ZIP_BOMB_RATIO_THRESHOLD, ZIP_BOMB_SIZE_THRESHOLD_BYTES, available_disk_space,
-    check_zip_bomb, inherit_motw_zone, is_safe_symlink_target, resolve_safe_extract_path,
+    StreamBombGuard, check_zip_bomb, inherit_motw_zone, is_safe_symlink_target,
+    resolve_safe_extract_path,
 };
 use crate::smart_extract::{ConflictResolution, plan_smart_extract, resolve_conflict_path};
 use crate::volumes::MultiVolumeReader;
@@ -136,43 +136,6 @@ fn create_staging_dir(dest_parent: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn check_bomb_incremental(
-    archive_path: &Path,
-    archive_file_bytes: u64,
-    total_uncompressed: u64,
-    dest_parent: &Path,
-) -> ArchiveResult<()> {
-    let compressed = archive_file_bytes.max(1);
-    let ratio = total_uncompressed as f64 / compressed as f64;
-    let available = available_disk_space(dest_parent);
-    let is_bomb = total_uncompressed > ZIP_BOMB_SIZE_THRESHOLD_BYTES
-        && ratio > ZIP_BOMB_RATIO_THRESHOLD;
-    let exceeds_disk = available.is_some_and(|free| total_uncompressed > free);
-    if is_bomb || exceeds_disk {
-        let reason = if is_bomb {
-            format!(
-                "Zip Bomb suspected: {total_uncompressed} uncompressed bytes ({ratio:.1}:1 expansion ratio)"
-            )
-        } else {
-            format!(
-                "Uncompressed size ({total_uncompressed} bytes) exceeds available disk space ({} bytes)",
-                available.unwrap_or(0)
-            )
-        };
-        return Err(ArchiveError::SecurityBlocked(Box::new(SecurityAlert {
-            archive_path: archive_path.to_path_buf(),
-            compressed_bytes: compressed,
-            estimated_uncompressed_bytes: total_uncompressed,
-            expansion_ratio: ratio,
-            available_disk_bytes: available,
-            unsafe_path_count: 0,
-            symlink_escape_count: 0,
-            reason,
-        })));
-    }
-    Ok(())
-}
-
 /// Extracts a TAR archive or single-file stream with smart planning and 4-layer security guards.
 ///
 /// Container archives are decompressed exactly once: entries stream into a same-volume staging
@@ -225,7 +188,10 @@ fn stage_tar_entries(
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut items: Vec<StagedTarItem> = Vec::new();
     let mut buf = vec![0u8; COPY_BUF_SIZE];
-    let mut total_uncompressed = 0u64;
+    let mut bomb_guard = options.zip_bomb_guard.then(|| {
+        StreamBombGuard::with_default_policy(path, archive_file_bytes, &options.dest_parent)
+    });
+    let mut stage_summary = ExtractSummary::default();
     let mut next_staged_id = 0u64;
     let mut entry_index = 0usize;
 
@@ -261,10 +227,6 @@ fn stage_tar_entries(
             method: format.badge().to_string(),
         });
         entry_index += 1;
-        total_uncompressed = total_uncompressed.saturating_add(size_bytes);
-        if options.zip_bomb_guard {
-            check_bomb_incremental(path, archive_file_bytes, total_uncompressed, &options.dest_parent)?;
-        }
         if is_symlink || is_dir {
             items.push(StagedTarItem {
                 is_dir,
@@ -277,26 +239,32 @@ fn stage_tar_entries(
             continue;
         }
 
-        // Stream the file payload straight to a numbered staging file (never buffered in RAM).
+        // Stream the file payload straight to a numbered staging file under real-time Zip Bomb
+        // byte and expansion-ratio quotas (never buffered in RAM, never trusting header sizes).
         let staged_path = staging_dir.join(format!("{next_staged_id:016x}.bin"));
         next_staged_id += 1;
-        let mut out = File::create(&staged_path)?;
-        loop {
-            pause.wait_or_cancel(cancel)?;
-            let n = entry.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-            progress.add_bytes(n as u64);
+        let actual_size = write_stream_checked(
+            path,
+            &staged_path,
+            &mut entry,
+            &mut buf,
+            false,
+            bomb_guard.as_mut(),
+            None,
+            cancel,
+            pause,
+            progress,
+            &mut stage_summary,
+        )?;
+        if let Some(last_entry) = entries.last_mut() {
+            last_entry.size_bytes = actual_size;
         }
-        out.flush()?;
         items.push(StagedTarItem {
             is_dir: false,
             is_link: false,
             link_target: None,
             staged_file: Some(staged_path),
-            size_bytes,
+            size_bytes: actual_size,
             mtime,
         });
     }
@@ -592,18 +560,27 @@ fn rewrite_tar_to_temp(
 }
 
 fn open_decompressed_reader(path: &Path, format: ArchiveFormat) -> ArchiveResult<Box<dyn Read>> {
+    open_decompressed_reader_with_len(path, format).map(|(reader, _)| reader)
+}
+
+fn open_decompressed_reader_with_len(
+    path: &Path,
+    format: ArchiveFormat,
+) -> ArchiveResult<(Box<dyn Read>, u64)> {
     let (vol, _) = MultiVolumeReader::open_discovered(path)?;
+    let total_len = vol.total_len();
     let buf = BufReader::new(vol);
-    match format {
-        ArchiveFormat::Tar => Ok(Box::new(buf)),
-        ArchiveFormat::TarGz | ArchiveFormat::Gzip => Ok(Box::new(MultiGzDecoder::new(buf))),
-        ArchiveFormat::TarXz | ArchiveFormat::Xz => Ok(Box::new(XzReader::new(buf, true))),
-        ArchiveFormat::TarZst | ArchiveFormat::Zstd => Ok(Box::new(
+    let reader: Box<dyn Read> = match format {
+        ArchiveFormat::Tar => Box::new(buf),
+        ArchiveFormat::TarGz | ArchiveFormat::Gzip => Box::new(MultiGzDecoder::new(buf)),
+        ArchiveFormat::TarXz | ArchiveFormat::Xz => Box::new(XzReader::new(buf, true)),
+        ArchiveFormat::TarZst | ArchiveFormat::Zstd => Box::new(
             ZstdDecoder::new(buf).map_err(|e| ArchiveError::CorruptArchive(e.to_string()))?,
-        )),
-        ArchiveFormat::TarBz2 | ArchiveFormat::Bzip2 => Ok(Box::new(Bz2Decoder::new(buf))),
-        other => Err(ArchiveError::UnsupportedFormat(other.badge().to_string())),
-    }
+        ),
+        ArchiveFormat::TarBz2 | ArchiveFormat::Bzip2 => Box::new(Bz2Decoder::new(buf)),
+        other => return Err(ArchiveError::UnsupportedFormat(other.badge().to_string())),
+    };
+    Ok((reader, total_len))
 }
 
 fn extract_single_stream(
@@ -627,12 +604,25 @@ fn extract_single_stream(
             });
         }
     };
-    let mut reader = open_decompressed_reader(path, format)?;
+    let (mut reader, archive_file_bytes) = open_decompressed_reader_with_len(path, format)?;
     let mut summary = ExtractSummary { output_dir: options.dest_parent.clone(), ..ExtractSummary::default() };
     let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut bomb_guard = options.zip_bomb_guard.then(|| {
+        StreamBombGuard::with_default_policy(path, archive_file_bytes, &options.dest_parent)
+    });
     progress.set_totals(1, 0);
-    write_stream_checked(
-        path, &write_path, &mut reader, &mut buf, options.inherit_motw_zone, cancel, pause, progress, &mut summary,
+    let _ = write_stream_checked(
+        path,
+        &write_path,
+        &mut reader,
+        &mut buf,
+        options.inherit_motw_zone,
+        bomb_guard.as_mut(),
+        None,
+        cancel,
+        pause,
+        progress,
+        &mut summary,
     )?;
     progress.advance_item(&out_name);
     Ok(summary)

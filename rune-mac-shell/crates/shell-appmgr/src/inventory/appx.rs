@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use windows_registry::CURRENT_USER;
 
 use crate::model::{AppHealthFlags, AppKind, AppRecord, AppStorageBreakdown};
+use crate::system_tools::system32_tool_path;
 
 const APPX_REPO_SUBKEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
@@ -108,6 +109,12 @@ fn build_appx_record(full_name: &str, key: &windows_registry::Key) -> Option<App
         AppKind::AppxStore
     };
 
+    let ps_exe = system32_tool_path(r"WindowsPowerShell\v1.0\powershell.exe");
+    let uninstall_cmd = format!(
+        "\"{}\" -NoProfile -Command \"Remove-AppxPackage -Package '{full_name}'\"",
+        ps_exe.display()
+    );
+
     Some(AppRecord {
         id: format!("appx:{}", identity.family_name.to_ascii_lowercase()),
         name,
@@ -120,12 +127,8 @@ fn build_appx_record(full_name: &str, key: &windows_registry::Key) -> Option<App
         install_dir: root_folder,
         executable_path,
         display_icon_path,
-        uninstall_command: Some(format!(
-            "powershell -NoProfile -Command \"Remove-AppxPackage -Package '{full_name}'\""
-        )),
-        quiet_uninstall_command: Some(format!(
-            "powershell -NoProfile -Command \"Remove-AppxPackage -Package '{full_name}'\""
-        )),
+        uninstall_command: Some(uninstall_cmd.clone()),
+        quiet_uninstall_command: Some(uninstall_cmd),
         install_date: None,
         is_system_component,
         storage: AppStorageBreakdown::default(),

@@ -131,6 +131,11 @@ fn oklch_boost_srgb(c: vec3<f32>, dl: f32, chroma_gain: f32) -> vec3<f32> {
     let ch = lab.yz * (1.0 + chroma_gain);
     return oklab_to_srgb(vec3<f32>(l_out, ch));
 }
+fn fast_boost_srgb(c: vec3<f32>, dl: f32, chroma_gain: f32) -> vec3<f32> {
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sat = mix(vec3<f32>(luma), c, 1.0 + chroma_gain);
+    return clamp(sat + vec3<f32>(dl), vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 fn lum_w3c(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.30, 0.59, 0.11));
@@ -892,12 +897,20 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
                                 vec2<f32>(-5.0 * s), vec2<f32>(5.0 * s));
             let tangent = stretch * (vec2<f32>(1.0) - across) * pow(1.0 - u_bezel, 3.0);
             let ray = p + tangent + shift_g + fold * (mirrored - 1.45 * shift_g * across);
-            let red = textureSampleLevel(backdrop, smp, (ray + 0.5 * (shift_r - shift_g)) * uv_scale, 0.0);
-            let green = textureSampleLevel(backdrop, smp, ray * uv_scale, 0.0);
-            let blue = textureSampleLevel(backdrop, smp, (ray + 0.5 * (shift_b - shift_g)) * uv_scale, 0.0);
-            let rim = vec4<f32>(red.r, green.g, blue.b, green.a * 0.93);
+            var rim: vec4<f32>;
+            if (low_cost_igpu) {
+                let green = textureSampleLevel(backdrop, smp, ray * uv_scale, 0.0);
+                rim = vec4<f32>(green.rgb, green.a * 0.93);
+            } else {
+                let red = textureSampleLevel(backdrop, smp, (ray + 0.5 * (shift_r - shift_g)) * uv_scale, 0.0);
+                let green = textureSampleLevel(backdrop, smp, ray * uv_scale, 0.0);
+                let blue = textureSampleLevel(backdrop, smp, (ray + 0.5 * (shift_b - shift_g)) * uv_scale, 0.0);
+                rim = vec4<f32>(red.r, green.g, blue.b, green.a * 0.93);
+            }
             // Keep frost continuous to the silhouette, with a refracted highlight over it.
             glass = mix(rim, frost, mix(0.28, 1.0, smoothstep(0.0, 0.76, u_bezel)));
+        } else if (low_cost_igpu) {
+            glass = sample_backdrop_srgba(p + shift_g, false);
         } else {
             let sharp_r = sample_backdrop_srgba(p + shift_r, false);
             let sharp_g = sample_backdrop_srgba(p + shift_g, false);
@@ -907,10 +920,15 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
 
         let frost_mix = clamp(u.phys_surf.y, 0.0, 1.0);
         if (!desktop && has_blur && u.shape_params.z > 0.0 && frost_mix > 1e-4) {
-            let blur_r = sample_backdrop_srgba(p + shift_r, true);
-            let blur_g = sample_backdrop_srgba(p + shift_g, true);
-            let blur_b = sample_backdrop_srgba(p + shift_b, true);
-            let blur_col = vec4<f32>(blur_r.r, blur_g.g, blur_b.b, blur_g.a);
+            var blur_col: vec4<f32>;
+            if (low_cost_igpu) {
+                blur_col = sample_backdrop_srgba(p + shift_g, true);
+            } else {
+                let blur_r = sample_backdrop_srgba(p + shift_r, true);
+                let blur_g = sample_backdrop_srgba(p + shift_g, true);
+                let blur_b = sample_backdrop_srgba(p + shift_b, true);
+                blur_col = vec4<f32>(blur_r.r, blur_g.g, blur_b.b, blur_g.a);
+            }
             glass = mix(glass, blur_col, frost_mix * pres);
         }
         if (desktop && has_tinted_body) {
@@ -1017,6 +1035,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let disp = u.optics.z;
     let splay = u.optics.w;
     let lip_bezel = (flags & 128u) != 0u;
+    let low_cost_igpu = (flags & 16384u) != 0u;
     let half_min = min(u.rect_px.z, u.rect_px.w) * 0.5;
     let h_in = max(-d, 0.0);
 
@@ -1070,6 +1089,15 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     var glass: vec4<f32>;
     if (flat_interior) {
         glass = sample_backdrop_srgba(p, use_blur);
+    } else if (low_cost_igpu) {
+        if (use_blur) {
+            let sharp_g = sample_backdrop_srgba(p_g, false);
+            let blur_g = sample_backdrop_srgba(p_g, true);
+            let blur_mix = mix(1.0 - 0.68 * clamp(refr, 0.0, 1.0), 1.0, smoothstep(0.0, 0.45, u_bevel));
+            glass = mix(sharp_g, blur_g, blur_mix);
+        } else {
+            glass = sample_backdrop_srgba(p_g, false);
+        }
     } else if (use_blur) {
         // Dual-texture physical glass composition (`iyinchao/liquid-glass-studio` getTextureDispersion):
         // curved outer meniscus stays optically crisper (`blur_mix -> 0.18`), smoothly transitioning
@@ -1114,7 +1142,12 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let fres_geo = pow(clamp(1.0 - h_in / fres_range, 0.0, 1.0), 4.5);
         let fres_w = clamp(fres_geo * (0.28 + 0.55 * fres) * lint * 1.45 * u.shape_params.w, 0.0, 0.65);
         if (fres_w > 1e-4) {
-            let fres_col = oklch_boost_srgb(glass.rgb, select(0.16, 0.24, dark_mode), 0.12);
+            let dl_fres = select(0.16, 0.24, dark_mode);
+            let fres_col = select(
+                oklch_boost_srgb(glass.rgb, dl_fres, 0.12),
+                fast_boost_srgb(glass.rgb, dl_fres, 0.12),
+                low_cost_igpu,
+            );
             glass = vec4<f32>(mix(glass.rgb, fres_col, fres_w), clamp(glass.a + fres_w * 0.35 * (1.0 - glass.a), 0.0, 1.0));
         }
 
@@ -1129,7 +1162,13 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let glare_geo = pow(clamp(1.0 - h_in / glare_range, 0.0, 1.0), 3.6);
         let caustic_w = clamp(glare_ang_w * glare_geo * lint * 2.1 * u.shape_params.w, 0.0, 0.78);
         if (caustic_w > 1e-4) {
-            let caustic_col = oklch_boost_srgb(mix(refracted_rgb, glass.rgb, 0.35), select(0.32, 0.42, dark_mode), 0.30);
+            let dl_caustic = select(0.32, 0.42, dark_mode);
+            let base_c = mix(refracted_rgb, glass.rgb, 0.35);
+            let caustic_col = select(
+                oklch_boost_srgb(base_c, dl_caustic, 0.30),
+                fast_boost_srgb(base_c, dl_caustic, 0.30),
+                low_cost_igpu,
+            );
             let a_b = glass.a;
             let a_o = clamp(a_b + caustic_w * 0.45 * (1.0 - a_b), 0.0, 1.0);
             glass = vec4<f32>(mix(glass.rgb, caustic_col, caustic_w), a_o);
@@ -1163,7 +1202,11 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let dark_scale = select(1.0, 0.72, dark_mode);
         let lens_caustic = pow(1.0 - u_bevel, 3.2) * (0.28 * top_arc + 0.20 * bot_arc + 0.14 * fres) * dark_scale * u.shape_params.w;
         if (lens_caustic > 1e-4) {
-            let c_col = oklch_boost_srgb(refracted_rgb, 0.26, 0.24);
+            let c_col = select(
+                oklch_boost_srgb(refracted_rgb, 0.26, 0.24),
+                fast_boost_srgb(refracted_rgb, 0.26, 0.24),
+                low_cost_igpu,
+            );
             glass = vec4<f32>(mix(glass.rgb, c_col, clamp(lens_caustic, 0.0, 0.55)), glass.a);
         }
         let spec_band = clamp(

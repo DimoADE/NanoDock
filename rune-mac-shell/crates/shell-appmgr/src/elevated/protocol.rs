@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{AppMgrError, AppMgrResult, ElevatedOpRequest, ElevatedOpResult, LeftoverKind};
-use crate::uninstall::{is_protected_registry_path, is_protected_system_path};
+use crate::uninstall::is_protected_registry_path;
+use crate::uninstall::path_guard::{validate_absolute_clean_path, validate_clean_target_path};
 
 /// CLI flag passed to the elevated helper instance (`<exe> --appmgr-elevated <req.json> <res.json>`).
 pub const ELEVATED_CLI_FLAG: &str = "--appmgr-elevated";
@@ -109,24 +110,23 @@ pub fn cleanup_exchange_file(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Validates that `exe_path` is a safe absolute `.exe` path without control characters or quotes.
+/// Validates that `exe_path` is a safe absolute `.exe` path without control characters, quotes,
+/// or path traversal.
 pub fn validate_helper_exe_path(exe_path: &Path) -> AppMgrResult<()> {
-    let text = exe_path.to_str().ok_or_else(|| {
-        AppMgrError::InvalidInput("elevated helper executable path is not valid UTF-8".into())
-    })?;
-    if !exe_path.is_absolute()
-        || text.contains(['"', '\0', '\r', '\n'])
-        || !exe_path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    validate_absolute_clean_path("helper_exe", exe_path)?;
+    if !exe_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     {
         return Err(AppMgrError::InvalidInput(format!(
-            "invalid elevated helper executable path: {text}"
+            "invalid elevated helper executable path: {}",
+            exe_path.display()
         )));
     }
     if !exe_path.is_file() {
         return Err(AppMgrError::NotFound(format!(
-            "elevated helper executable does not exist: {text}"
+            "elevated helper executable does not exist: {}",
+            exe_path.display()
         )));
     }
     Ok(())
@@ -178,23 +178,12 @@ pub fn validate_elevated_request(req: &ElevatedOpRequest) -> AppMgrResult<()> {
         } => {
             validate_safe_identifier("app_id", app_id)?;
             validate_non_empty_no_ctrl("app_name", app_name)?;
-            validate_absolute_clean_path("quarantine_dir", quarantine_dir)?;
-            if is_protected_system_path(quarantine_dir) {
-                return Err(AppMgrError::ProtectedTarget(format!(
-                    "quarantine_dir targets protected system path: {}",
-                    quarantine_dir.display()
-                )));
-            }
+            validate_clean_target_path("quarantine_dir", quarantine_dir)?;
             for item in items.iter().filter(|i| !i.auto_skipped) {
                 validate_non_empty_no_ctrl("leftover.path", &item.path)?;
                 match item.kind {
                     LeftoverKind::Directory | LeftoverKind::File | LeftoverKind::Shortcut => {
-                        if is_protected_system_path(Path::new(&item.path)) {
-                            return Err(AppMgrError::ProtectedTarget(format!(
-                                "refusing elevated cleanup of protected path: {}",
-                                item.path
-                            )));
-                        }
+                        validate_clean_target_path("leftover.path", Path::new(&item.path))?;
                     }
                     LeftoverKind::RegistryKey => {
                         if is_protected_registry_path(&item.path) {
@@ -210,13 +199,7 @@ pub fn validate_elevated_request(req: &ElevatedOpRequest) -> AppMgrResult<()> {
             Ok(())
         }
         ElevatedOpRequest::RestoreQuarantine { batch_dir } => {
-            validate_absolute_clean_path("batch_dir", batch_dir)?;
-            if is_protected_system_path(batch_dir) {
-                return Err(AppMgrError::ProtectedTarget(format!(
-                    "batch_dir targets protected system path: {}",
-                    batch_dir.display()
-                )));
-            }
+            validate_clean_target_path("batch_dir", batch_dir)?;
             if batch_dir.parent().is_none() || batch_dir.file_name().is_none() {
                 return Err(AppMgrError::InvalidInput(
                     "batch_dir must specify a quarantine batch subdirectory".into(),
@@ -245,22 +228,6 @@ fn validate_exchange_file_path(path: &Path) -> AppMgrResult<()> {
         return Err(AppMgrError::InvalidInput(format!(
             "elevated exchange file must end with .json: {}",
             path.display()
-        )));
-    }
-    Ok(())
-}
-
-fn validate_absolute_clean_path(field: &str, path: &Path) -> AppMgrResult<()> {
-    let text = path.to_str().ok_or_else(|| {
-        AppMgrError::InvalidInput(format!("{field} is not valid UTF-8"))
-    })?;
-    if !path.is_absolute()
-        || text.is_empty()
-        || text.contains(['"', '\0', '\r', '\n'])
-        || text.contains("..")
-    {
-        return Err(AppMgrError::InvalidInput(format!(
-            "{field} must be a clean absolute path without quotes or traversal: {text}"
         )));
     }
     Ok(())

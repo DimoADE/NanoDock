@@ -217,3 +217,115 @@ fn execute_elevated_clean_and_restore_roundtrip_via_helper_files() {
     // Ensure elevation probe is callable without panicking.
     let _ = is_process_elevated();
 }
+
+struct JunctionGuard(PathBuf);
+
+impl Drop for JunctionGuard {
+    fn drop(&mut self) {
+        let _ = crate::data_mgr::remove_directory_junction(&self.0);
+    }
+}
+
+#[test]
+fn p0_clean_leftovers_rejects_traversal_short_names_reparse_points_and_sensitive_reg_keys() {
+    use crate::data_mgr::create_directory_junction;
+    use crate::system_tools::system32_dir;
+
+    let scratch = ScratchDir::new("p0_clean_leftovers");
+    let quarantine_dir = scratch.0.join("quarantine");
+
+    let make_clean_req = |kind: LeftoverKind, path: String| ElevatedOpRequest::CleanLeftovers {
+        app_id: "acme".into(),
+        app_name: "Acme".into(),
+        items: vec![LeftoverItem {
+            id: "0".into(),
+            kind,
+            path,
+            size_bytes: 0,
+            confidence: LeftoverConfidence::High,
+            reason: "test".into(),
+            default_selected: true,
+            auto_skipped: false,
+        }],
+        quarantine_dir: quarantine_dir.clone(),
+    };
+
+    // 1. Traversal, relative, device, and ADS paths -> InvalidInput
+    for bad in [
+        r"C:\Temp\..\Windows\System32",
+        r"relative\leftover",
+        r"\\.\C:\Windows\System32",
+        r"C:\Temp\data.txt:ads",
+    ] {
+        let req = make_clean_req(LeftoverKind::Directory, bad.into());
+        assert!(
+            matches!(validate_elevated_request(&req), Err(AppMgrError::InvalidInput(_))),
+            "expected InvalidInput for CleanLeftovers path '{bad}'"
+        );
+    }
+
+    // 2. 8.3 short-name aliases targeting protected system roots -> ProtectedTarget
+    for short_path in [r"C:\PROGRA~1", r"C:\PROGRA~2", r"C:\WINDOW~1\System32"] {
+        let req = make_clean_req(LeftoverKind::Directory, short_path.into());
+        assert!(
+            matches!(
+                validate_elevated_request(&req),
+                Err(AppMgrError::ProtectedTarget(_))
+            ),
+            "expected ProtectedTarget for 8.3 short path '{short_path}'"
+        );
+    }
+
+    // 3. NTFS Directory Junctions pointing to System32 or even benign targets -> ProtectedTarget
+    let sys_link = scratch.0.join("link_to_sys32");
+    create_directory_junction(&sys_link, system32_dir()).expect("create sys32 junction");
+    let _sys_guard = JunctionGuard(sys_link.clone());
+
+    let benign_dir = scratch.0.join("benign_dir");
+    std::fs::create_dir_all(&benign_dir).expect("create benign dir");
+    let benign_link = scratch.0.join("link_to_benign");
+    create_directory_junction(&benign_link, &benign_dir).expect("create benign junction");
+    let _benign_guard = JunctionGuard(benign_link.clone());
+
+    for link_case in [
+        sys_link.to_string_lossy().into_owned(),
+        sys_link.join("notepad.exe").to_string_lossy().into_owned(),
+        benign_link.to_string_lossy().into_owned(),
+    ] {
+        let req = make_clean_req(LeftoverKind::Directory, link_case.clone());
+        assert!(
+            matches!(
+                validate_elevated_request(&req),
+                Err(AppMgrError::ProtectedTarget(_))
+            ),
+            "expected ProtectedTarget for reparse-point target '{link_case}'"
+        );
+    }
+
+    // 4. Sensitive registry keys in CleanLeftovers & ForceRemoveRegistryEntry -> ProtectedTarget
+    for reg_key in [
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe",
+        r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        r"HKLM\SYSTEM\CurrentControlSet\Services\EvilSvc",
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Persist",
+    ] {
+        let clean_reg = make_clean_req(LeftoverKind::RegistryKey, reg_key.into());
+        assert!(
+            matches!(
+                validate_elevated_request(&clean_reg),
+                Err(AppMgrError::ProtectedTarget(_))
+            ),
+            "expected ProtectedTarget for CleanLeftovers registry key '{reg_key}'"
+        );
+        let force_reg = ElevatedOpRequest::ForceRemoveRegistryEntry {
+            registry_key_path: reg_key.into(),
+        };
+        assert!(
+            matches!(
+                validate_elevated_request(&force_reg),
+                Err(AppMgrError::ProtectedTarget(_))
+            ),
+            "expected ProtectedTarget for ForceRemoveRegistryEntry '{reg_key}'"
+        );
+    }
+}

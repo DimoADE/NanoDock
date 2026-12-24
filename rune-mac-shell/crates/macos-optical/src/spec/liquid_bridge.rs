@@ -263,6 +263,9 @@ impl LiquidBridgeSpec {
     }
 
     /// Encodes this specification into GPU uniform data for `liquid_bridge.wgsl`.
+    ///
+    /// Note: bit 14 (`OPTICAL_FLAG_LOW_COST_IGPU = 16384`) in `viewport_flags[3]` is reserved for
+    /// `OpticalPass` to inject dynamically under [`crate::OpticalQualityTier::IntegratedGpu`].
     #[inline]
     pub fn to_uniform(
         &self,

@@ -88,6 +88,7 @@ pub(super) fn stop_bootstrap_and_teardown_hosts(
         .ok()
         .and_then(|svc| svc.runtime.clone());
     if let Some(ref rt) = teardown_rt {
+        rt.flush_settings_store();
         rt.shutdown_nano_island();
         rt.shutdown_monitor_service();
         rt.shutdown_search_engine();

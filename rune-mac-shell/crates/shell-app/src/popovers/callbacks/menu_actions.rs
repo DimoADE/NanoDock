@@ -408,6 +408,13 @@ fn dispatch_window_action(action_id: &str, runtime: &Arc<ShellRuntime>) -> bool 
         "win:minimize" => {
             if let Some(hwnd) = runtime.active_foreground_target_hwnd() {
                 let _ = runtime.advance_focus_intent_gen();
+                if let Some(sm) = runtime
+                    .stage_manager_handle()
+                    .filter(|sm| sm.is_enabled_and_should_handle_minimize(hwnd))
+                    && sm.request_minimize_window(hwnd)
+                {
+                    return true;
+                }
                 let animations_disabled = runtime.are_window_animations_disabled();
                 if !animations_disabled && let Some(client) = runtime.genie_client() {
                     let icon_rect = runtime.dock_slot_screen_rect_px(None, hwnd);

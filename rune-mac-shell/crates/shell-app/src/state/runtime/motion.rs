@@ -546,6 +546,11 @@ impl ShellRuntime {
         let normalized = decoded.normalized();
         let previous = {
             let mut store = self.settings_store.lock().unwrap_or_else(|e| e.into_inner());
+            // Do not let an in-flight debounced write from a prior batch overwrite fresher
+            // in-memory preferences (e.g. while continuously dragging a settings slider).
+            if store.has_pending_write() {
+                return false;
+            }
             // A save may have replaced the file while we were decoding it.
             if file_metadata_sig(path) != Some(sig) {
                 return false;

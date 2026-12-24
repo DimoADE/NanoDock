@@ -30,8 +30,8 @@ pub fn describe_tool(tool: &str, input: &Value) -> ToolDescription {
     }
 }
 
-fn describe_raw(tool: &str, input: &Value) -> ToolDescription {
-    let text = |k: &str| match input.get(k) {
+fn input_text(input: &Value, key: &str) -> String {
+    match input.get(key) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(parts)) => parts
             .iter()
@@ -39,154 +39,75 @@ fn describe_raw(tool: &str, input: &Value) -> ToolDescription {
             .collect::<Vec<_>>()
             .join(" "),
         _ => String::new(),
-    };
-    let path = || {
-        [text("file_path"), text("filePath"), text("path")]
-            .into_iter()
-            .find(|p| !p.is_empty())
-            .unwrap_or_default()
-    };
-    let file = |p: &str| {
-        Path::new(p)
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.to_owned())
-    };
-    let folder = |p: &str| {
-        Path::new(p)
-            .parent()
-            .and_then(Path::file_name)
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
-    let description = || text("description");
-    let facts = |parts: &[&str]| {
-        parts
-            .iter()
-            .filter(|p| !p.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" · ")
-    };
+    }
+}
 
+fn input_path(input: &Value) -> String {
+    [
+        input_text(input, "file_path"),
+        input_text(input, "filePath"),
+        input_text(input, "path"),
+    ]
+    .into_iter()
+    .find(|p| !p.is_empty())
+    .unwrap_or_default()
+}
+
+fn file_name_or_raw(p: &str) -> String {
+    Path::new(p)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_owned())
+}
+
+fn parent_folder_name(p: &str) -> String {
+    Path::new(p)
+        .parent()
+        .and_then(Path::file_name)
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn join_facts(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .filter(|p| !p.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn describe_raw(tool: &str, input: &Value) -> ToolDescription {
     match tool.to_ascii_lowercase().as_str() {
         "bash" | "powershell" | "shell" | "local_shell" | "exec_command" => {
-            let cmd = text("command");
-            let trimmed = cmd.trim();
-            let first = trimmed
-                .lines()
-                .map(str::trim_end)
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or_default()
-                .to_owned();
-            let lines = trimmed.lines().count();
-            if lines <= 1 && first.chars().count() <= LONG_COMMAND_CHARS {
-                return ToolDescription {
-                    headline: if first.is_empty() {
-                        tool.to_owned()
-                    } else {
-                        first
-                    },
-                    detail: description(),
-                    body_preview: String::new(),
-                };
-            }
-            let shell = match tool.to_ascii_lowercase().as_str() {
-                "bash" => "Bash",
-                "powershell" => "PowerShell",
-                _ => "Shell",
-            };
-            let count = if lines > 1 {
-                format!("{lines} lines")
-            } else {
-                String::new()
-            };
-            let desc = description();
-            let (headline, detail) = if !desc.is_empty() {
-                (desc, facts(&[shell, &count]))
-            } else {
-                (shell.to_owned(), facts(&[&count]))
-            };
-            ToolDescription {
-                headline,
-                detail,
-                body_preview: first_lines(trimmed, MAX_BODY_LINES),
-            }
+            describe_shell_tool(tool, input)
         }
-        "edit" | "multiedit" => {
-            let p = path();
-            let edits: Vec<(String, String)> = match input.get("edits").and_then(Value::as_array) {
-                Some(items) => items
-                    .iter()
-                    .map(|e| (str_of(e, "old_string"), str_of(e, "new_string")))
-                    .collect(),
-                None => vec![(
-                    text("old_string") + &text("oldString"),
-                    text("new_string") + &text("newString"),
-                )],
-            };
-            let (diff, added, removed) = match input.get("diff").and_then(Value::as_str) {
-                Some(unified) => unified_lines(unified),
-                None => changed_lines(&edits),
-            };
-            let counts = if added + removed > 0 {
-                format!("+{added} \u{2212}{removed}")
-            } else {
-                String::new()
-            };
-            ToolDescription {
-                headline: file(&p),
-                detail: facts(&["Edit", &folder(&p), &counts]),
-                body_preview: first_lines(&diff, MAX_BODY_LINES),
-            }
-        }
-        "apply_patch" => {
-            let patch = text("input") + &text("patch") + &text("command");
-            let (files, body, added, removed) = patch_body(&patch);
-            let headline = files
-                .first()
-                .map(|p| file(p))
-                .unwrap_or_else(|| "Patch".to_owned());
-            let place = match files.len() {
-                0 => String::new(),
-                1 => folder(&files[0]),
-                n => format!("{n} files"),
-            };
-            let counts = if added + removed > 0 {
-                format!("+{added} \u{2212}{removed}")
-            } else {
-                String::new()
-            };
-            ToolDescription {
-                headline,
-                detail: facts(&["Patch", &place, &counts]),
-                body_preview: first_lines(&body, MAX_BODY_LINES),
-            }
-        }
+        "edit" | "multiedit" => describe_edit_tool(input),
+        "apply_patch" => describe_patch_tool(input),
         "write" => {
-            let p = path();
-            let content = text("content");
+            let p = input_path(input);
+            let content = input_text(input, "content");
             let lines = match content.lines().count() {
                 0 => String::new(),
                 1 => "1 line".to_owned(),
                 n => format!("{n} lines"),
             };
             ToolDescription {
-                headline: file(&p),
-                detail: facts(&["Write", &folder(&p), &lines]),
+                headline: file_name_or_raw(&p),
+                detail: join_facts(&["Write", &parent_folder_name(&p), &lines]),
                 body_preview: first_lines(&content, MAX_BODY_LINES),
             }
         }
         "read" => {
-            let p = path();
+            let p = input_path(input);
             ToolDescription {
-                headline: file(&p),
-                detail: facts(&["Read", &folder(&p)]),
+                headline: file_name_or_raw(&p),
+                detail: join_facts(&["Read", &parent_folder_name(&p)]),
                 body_preview: String::new(),
             }
         }
         "webfetch" => {
-            let url = text("url");
+            let url = input_text(input, "url");
             let host = url
                 .split("://")
                 .nth(1)
@@ -200,7 +121,7 @@ fn describe_raw(tool: &str, input: &Value) -> ToolDescription {
             }
         }
         "websearch" => ToolDescription {
-            headline: text("query"),
+            headline: input_text(input, "query"),
             detail: "Web search".to_owned(),
             body_preview: String::new(),
         },
@@ -208,7 +129,7 @@ fn describe_raw(tool: &str, input: &Value) -> ToolDescription {
             let name = tool.rsplit("__").next().unwrap_or(tool).to_owned();
             let detail = match tool.strip_prefix("mcp__").and_then(|r| r.split("__").next()) {
                 Some(server) => format!("{server} (MCP)"),
-                None => description(),
+                None => input_text(input, "description"),
             };
             ToolDescription {
                 headline: name,
@@ -216,6 +137,104 @@ fn describe_raw(tool: &str, input: &Value) -> ToolDescription {
                 body_preview: String::new(),
             }
         }
+    }
+}
+
+fn describe_shell_tool(tool: &str, input: &Value) -> ToolDescription {
+    let cmd = input_text(input, "command");
+    let trimmed = cmd.trim();
+    let first = trimmed
+        .lines()
+        .map(str::trim_end)
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    let lines = trimmed.lines().count();
+    let desc = input_text(input, "description");
+    if lines <= 1 && first.chars().count() <= LONG_COMMAND_CHARS {
+        return ToolDescription {
+            headline: if first.is_empty() {
+                tool.to_owned()
+            } else {
+                first
+            },
+            detail: desc,
+            body_preview: String::new(),
+        };
+    }
+    let shell = match tool.to_ascii_lowercase().as_str() {
+        "bash" => "Bash",
+        "powershell" => "PowerShell",
+        _ => "Shell",
+    };
+    let count = if lines > 1 {
+        format!("{lines} lines")
+    } else {
+        String::new()
+    };
+    let (headline, detail) = if !desc.is_empty() {
+        (desc, join_facts(&[shell, &count]))
+    } else {
+        (shell.to_owned(), join_facts(&[&count]))
+    };
+    ToolDescription {
+        headline,
+        detail,
+        body_preview: first_lines(trimmed, MAX_BODY_LINES),
+    }
+}
+
+fn describe_edit_tool(input: &Value) -> ToolDescription {
+    let p = input_path(input);
+    let edits: Vec<(String, String)> = match input.get("edits").and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .map(|e| (str_of(e, "old_string"), str_of(e, "new_string")))
+            .collect(),
+        None => vec![(
+            input_text(input, "old_string") + &input_text(input, "oldString"),
+            input_text(input, "new_string") + &input_text(input, "newString"),
+        )],
+    };
+    let (diff, added, removed) = match input.get("diff").and_then(Value::as_str) {
+        Some(unified) => unified_lines(unified),
+        None => changed_lines(&edits),
+    };
+    let counts = if added + removed > 0 {
+        format!("+{added} \u{2212}{removed}")
+    } else {
+        String::new()
+    };
+    ToolDescription {
+        headline: file_name_or_raw(&p),
+        detail: join_facts(&["Edit", &parent_folder_name(&p), &counts]),
+        body_preview: first_lines(&diff, MAX_BODY_LINES),
+    }
+}
+
+fn describe_patch_tool(input: &Value) -> ToolDescription {
+    let patch = input_text(input, "input")
+        + &input_text(input, "patch")
+        + &input_text(input, "command");
+    let (files, body, added, removed) = patch_body(&patch);
+    let headline = files
+        .first()
+        .map(|p| file_name_or_raw(p))
+        .unwrap_or_else(|| "Patch".to_owned());
+    let place = match files.len() {
+        0 => String::new(),
+        1 => parent_folder_name(&files[0]),
+        n => format!("{n} files"),
+    };
+    let counts = if added + removed > 0 {
+        format!("+{added} \u{2212}{removed}")
+    } else {
+        String::new()
+    };
+    ToolDescription {
+        headline,
+        detail: join_facts(&["Patch", &place, &counts]),
+        body_preview: first_lines(&body, MAX_BODY_LINES),
     }
 }
 

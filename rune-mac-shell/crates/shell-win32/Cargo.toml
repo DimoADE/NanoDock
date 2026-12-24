@@ -69,3 +69,6 @@ windows = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }
 rune = { workspace = true }
 shell-compositor = { workspace = true }
 shell-ui = { workspace = true }
+
+[lints]
+workspace = true

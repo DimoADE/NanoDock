@@ -531,6 +531,24 @@ impl OpticalPass {
     }
 
     #[cfg(test)]
+    pub(crate) fn prepared_lg_flags_for_test(&self) -> Vec<u32> {
+        self.batch
+            .lg_uniforms
+            .iter()
+            .map(|u| u.viewport_flags[3] as u32)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_lb_flags_for_test(&self) -> Vec<u32> {
+        self.batch
+            .lb_uniforms
+            .iter()
+            .map(|u| u.viewport_flags[3] as u32)
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn encode_lens_pyramid_for_test(
         &mut self,
         device: &wgpu::Device,

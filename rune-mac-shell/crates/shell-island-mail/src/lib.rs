@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! Decoupled Multi-Account IMAP IDLE Mail & OTP Verification Code service crate for NanoIsland.
 //!
 //! Responsibilities:

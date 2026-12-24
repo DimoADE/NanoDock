@@ -25,6 +25,7 @@ use crate::app::bootstrap::{
     popover_scene_menubar_network_wifi, popover_scene_menubar_network_wired,
     popover_scene_window_fan_dark, popover_scene_window_fan_light, popover_scene_window_fan_rt,
 };
+use crate::app::dock_compositor::{OpticalBridgeHandle, TrackedOpticalCompositor};
 use crate::popovers::{
     ToastBannerController, VolumeHudController, popover_scene_ime_dark, popover_scene_ime_light,
     popover_scene_ime_rt,
@@ -278,13 +279,17 @@ fn build_popover_app(
         optics = optics.with_lens_backdrop_tint(tint.clone());
     }
     let popover_app = App::new(popover_spec)
-        .compositor(optics)
+        .compositor(TrackedOpticalCompositor::new(
+            optics,
+            OpticalBridgeHandle::new(),
+        ))
         .frame_latency(1)
         .init(move || {
             let mut st = PopoverState::new(PopoverContent::default(), PopoverCallbacks::default());
             st.set_locale(initial_locale);
             if !is_headless {
                 st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
+                st.set_host_backdrop_unavailable(!shell_compositor::is_host_backdrop_supported());
             }
             st
         });
@@ -350,7 +355,10 @@ fn build_apps_launcher_app(
         optics = optics.with_lens_surface(surface.clone());
     }
     let apps_launcher_app = App::new(apps_launcher_spec)
-        .compositor(optics)
+        .compositor(TrackedOpticalCompositor::new(
+            optics,
+            OpticalBridgeHandle::new(),
+        ))
         .frame_latency(1)
         .init(move || {
             let mut st = AppsLauncherState::new(AppsLauncherCallbacks::default());
@@ -396,7 +404,10 @@ fn build_volume_hud_app_and_controller(
         )
     };
     let volume_hud_app = App::new(volume_hud_spec)
-        .compositor(macos_optical::OpticalCompositor::new())
+        .compositor(TrackedOpticalCompositor::new(
+            macos_optical::OpticalCompositor::new(),
+            OpticalBridgeHandle::new(),
+        ))
         .frame_latency(1)
         .init(move || {
             let mut st = PopoverState::new(
@@ -410,6 +421,8 @@ fn build_volume_hud_app_and_controller(
             st.set_locale(initial_locale);
             if !is_headless {
                 st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
+                st.set_host_backdrop_unavailable(!shell_compositor::is_host_backdrop_supported());
+                st.set_low_cost_igpu(crate::state::detected_low_cost_igpu().unwrap_or(false));
             }
             st
         });

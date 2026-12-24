@@ -59,3 +59,132 @@ fn push_hud_and_background_hooks_never_block_on_controller_mutex() {
     drop(held_guard);
     rt.shutdown_nano_island();
 }
+
+struct TestHwndGuard(windows::Win32::Foundation::HWND);
+
+impl TestHwndGuard {
+    fn create(title: &str) -> Self {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let title_w: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+        let hinst = unsafe { GetModuleHandleW(None) }.expect("module handle");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                -3200,
+                -3200,
+                320,
+                200,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }
+        .expect("create hidden test hwnd");
+        Self(hwnd)
+    }
+
+    fn raw(&self) -> isize {
+        self.0.0 as isize
+    }
+}
+
+impl Drop for TestHwndGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+        }
+    }
+}
+
+#[test]
+fn detached_pool_set_suppressed_restores_hit_regions_and_backdrop() {
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicBool, AtomicIsize};
+
+    use shell_compositor::island_surface::IslandSurfaceController;
+    use shell_compositor::{BackdropStyle, RectPx};
+    use shell_ui::island::IslandStyleMode;
+    use shell_win32::DetachedIslandSlot;
+
+    use super::detached_full_card::detached_card_hit_rect_px;
+    use super::detached_pool::{DetachedIslandPool, DetachedWindowEntry};
+
+    let hwnd_guard = TestHwndGuard::create("nanodock-test-detached-suppress");
+    let surf = IslandSurfaceController::attach(
+        hwnd_guard.raw(),
+        BackdropStyle::dock_liquid_glass(35),
+    )
+    .expect("attach detached test surface");
+    let surface_arc = Arc::new(Mutex::new(Some(surf)));
+    let card_rect = RectPx::new(-3000, -3000, -2540, -2732);
+
+    let entry = DetachedWindowEntry {
+        generation: 1,
+        slot: DetachedIslandSlot {
+            widget_id: "__media__".to_owned(),
+            monitor_id: "PRIMARY".to_owned(),
+            x_dip: -3000,
+            y_dip: -3000,
+            scale_percent: 100,
+            pinned: false,
+        },
+        app_handle: None,
+        window_handle: None,
+        surface: Arc::clone(&surface_arc),
+        hwnd: Arc::new(AtomicIsize::new(hwnd_guard.raw())),
+        live_hwnds: Arc::new(RwLock::new(vec![hwnd_guard.raw()])),
+        closing_intentionally: Arc::new(AtomicBool::new(false)),
+        released_or_failed: Arc::new(AtomicBool::new(false)),
+        suppressed: Arc::new(AtomicBool::new(false)),
+        pending_backdrop: Arc::new(Mutex::new(None)),
+        hidden_for_bridge: false,
+        drag_grab_offset_px: None,
+        dpi_scale: 1.0,
+        last_rect_px: card_rect,
+        style_mode: IslandStyleMode::LiquidGlass,
+        reduce_transparency: false,
+        blur_percent: 35,
+    };
+
+    let mut pool = DetachedIslandPool::default();
+    pool.insert_test_entry("__media__".to_owned(), entry);
+
+    pool.set_suppressed(true);
+    {
+        let g = surface_arc.lock().expect("lock surf");
+        let s = g.as_ref().expect("surf present");
+        assert!(!s.is_visible());
+        assert!(s.hit_regions().is_click_through_all());
+        assert!(s.hit_regions().regions().is_empty());
+    }
+
+    pool.set_suppressed(false);
+    {
+        let g = surface_arc.lock().expect("lock surf");
+        let s = g.as_ref().expect("surf present");
+        let expected_hit = detached_card_hit_rect_px(card_rect, 1.0);
+        assert!(s.is_visible(), "unsuppressed detached surface must be visible");
+        assert!(
+            !s.hit_regions().is_click_through_all(),
+            "unsuppressed detached surface must not remain click-through"
+        );
+        assert_eq!(s.hit_regions().regions(), vec![expected_hit]);
+        assert!(
+            s.is_backdrop_enabled(),
+            "unsuppressed detached LiquidGlass surface must restore HostBackdrop"
+        );
+    }
+
+    let _ = surface_arc.lock().expect("lock surf").take();
+}

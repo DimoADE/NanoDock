@@ -82,246 +82,249 @@ pub(super) fn build_interactive_moment(
     let input = event.get("tool_input").unwrap_or(&Value::Null);
 
     match event_name {
-        "PermissionRequest" => {
-            let described = describe_tool(tool, input);
-            let always_suggestion = event
-                .get("permission_suggestions")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .cloned();
-            let mut choices = vec![AgentApprovalChoice {
-                id: "allow".to_owned(),
-                label: "允许".to_owned(),
-                tone: 1,
-            }];
-            if always_suggestion.is_some() {
-                choices.push(AgentApprovalChoice {
-                    id: "always".to_owned(),
-                    label: "始终允许".to_owned(),
-                    tone: 0,
-                });
-            }
-            choices.push(AgentApprovalChoice {
-                id: "deny".to_owned(),
-                label: "拒绝".to_owned(),
-                tone: 2,
-            });
-            Some((
-                AgentApprovalCard {
-                    moment_id: String::new(),
-                    session_id: session_id.to_owned(),
-                    agent,
-                    kind: AgentApprovalKind::Permission,
-                    workspace_name: workspace.to_owned(),
-                    tool_name: if tool.is_empty() {
-                        "Permission".to_owned()
-                    } else {
-                        tool.to_owned()
-                    },
-                    headline: described.headline,
-                    detail: described.detail,
-                    body_preview: described.body_preview,
-                    choices,
-                    can_focus_terminal: false,
-                    created_unix_secs: now,
-                },
-                PendingPayload::Permission { always_suggestion },
-                HUB_PERMISSION_TIMEOUT,
-            ))
-        }
-        "PreToolUse" if tool == "ExitPlanMode" => {
-            let plan = input
-                .get("plan")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let headline = plan
-                .lines()
-                .map(|l| l.trim().trim_start_matches('#').trim())
-                .find(|l| !l.is_empty())
-                .unwrap_or("执行计划审批")
-                .to_owned();
-            let preview: String = plan.lines().take(12).collect::<Vec<_>>().join("\n");
-            Some((
-                AgentApprovalCard {
-                    moment_id: String::new(),
-                    session_id: session_id.to_owned(),
-                    agent,
-                    kind: AgentApprovalKind::Plan,
-                    workspace_name: workspace.to_owned(),
-                    tool_name: "Plan".to_owned(),
-                    headline: mask_secrets(&headline),
-                    detail: "审批计划后继续执行".to_owned(),
-                    body_preview: mask_secrets(&preview),
-                    choices: vec![
-                        AgentApprovalChoice {
-                            id: "allow".to_owned(),
-                            label: "批准计划".to_owned(),
-                            tone: 1,
-                        },
-                        AgentApprovalChoice {
-                            id: "deny".to_owned(),
-                            label: "退回修改".to_owned(),
-                            tone: 2,
-                        },
-                    ],
-                    can_focus_terminal: false,
-                    created_unix_secs: now,
-                },
-                PendingPayload::Plan {
-                    raw_input: input.clone(),
-                },
-                HUB_INTERACTIVE_TIMEOUT,
-            ))
-        }
+        "PermissionRequest" => Some(build_permission_moment(
+            agent, session_id, workspace, tool, input, event, now,
+        )),
+        "PreToolUse" if tool == "ExitPlanMode" => Some(build_plan_moment(
+            agent, session_id, workspace, input, now,
+        )),
         "PreToolUse" if tool == "AskUserQuestion" => {
-            let questions = input.get("questions").and_then(Value::as_array)?;
-            let first_q = questions.first()?;
-            let q_text = first_q
-                .get("question")
-                .and_then(Value::as_str)
-                .unwrap_or("Agent 提问")
-                .to_owned();
-            let option_labels: Vec<String> = first_q
-                .get("options")
-                .and_then(Value::as_array)
-                .map(|opts| {
-                    opts.iter()
-                        .filter_map(|o| o.get("label").and_then(Value::as_str).map(str::to_owned))
-                        .take(4)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let choices: Vec<AgentApprovalChoice> =
-                if questions.len() == 1 && !option_labels.is_empty() {
-                    option_labels
-                        .iter()
-                        .enumerate()
-                        .map(|(i, label)| AgentApprovalChoice {
-                            id: format!("opt:{i}"),
-                            label: label.clone(),
-                            tone: usize::from(i == 0) as u8,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            Some((
-                AgentApprovalCard {
-                    moment_id: String::new(),
-                    session_id: session_id.to_owned(),
-                    agent,
-                    kind: AgentApprovalKind::Question,
-                    workspace_name: workspace.to_owned(),
-                    tool_name: "Question".to_owned(),
-                    headline: mask_secrets(&q_text),
-                    detail: if questions.len() > 1 {
-                        format!("共 {} 个问题 · 建议切回终端回复", questions.len())
-                    } else {
-                        String::new()
-                    },
-                    body_preview: String::new(),
-                    choices,
-                    can_focus_terminal: false,
-                    created_unix_secs: now,
-                },
-                PendingPayload::ClaudeQuestion {
-                    raw_input: input.clone(),
-                    question_text: q_text,
-                    option_labels,
-                },
-                HUB_INTERACTIVE_TIMEOUT,
-            ))
+            build_question_moment(agent, session_id, workspace, input, true, now)
         }
-        "Question" => {
-            let questions = event.get("questions").and_then(Value::as_array)?;
-            let first_q = questions.first()?;
-            let q_text = first_q
-                .get("question")
-                .and_then(Value::as_str)
-                .unwrap_or("OpenCode 提问")
-                .to_owned();
-            let option_labels: Vec<String> = first_q
-                .get("options")
-                .and_then(Value::as_array)
-                .map(|opts| {
-                    opts.iter()
-                        .filter_map(|o| o.get("label").and_then(Value::as_str).map(str::to_owned))
-                        .take(4)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let choices: Vec<AgentApprovalChoice> =
-                if questions.len() == 1 && !option_labels.is_empty() {
-                    option_labels
-                        .iter()
-                        .enumerate()
-                        .map(|(i, label)| AgentApprovalChoice {
-                            id: format!("opt:{i}"),
-                            label: label.clone(),
-                            tone: usize::from(i == 0) as u8,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            Some((
-                AgentApprovalCard {
-                    moment_id: String::new(),
-                    session_id: session_id.to_owned(),
-                    agent,
-                    kind: AgentApprovalKind::Question,
-                    workspace_name: workspace.to_owned(),
-                    tool_name: "Question".to_owned(),
-                    headline: mask_secrets(&q_text),
-                    detail: String::new(),
-                    body_preview: String::new(),
-                    choices,
-                    can_focus_terminal: false,
-                    created_unix_secs: now,
-                },
-                PendingPayload::OpenCodeQuestion { option_labels },
-                HUB_INTERACTIVE_TIMEOUT,
-            ))
-        }
-        "Elicitation" => {
-            let message = event
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("MCP 请求确认");
-            let server = event
-                .get("mcp_server_name")
-                .and_then(Value::as_str)
-                .unwrap_or("MCP");
-            Some((
-                AgentApprovalCard {
-                    moment_id: String::new(),
-                    session_id: session_id.to_owned(),
-                    agent,
-                    kind: AgentApprovalKind::McpForm,
-                    workspace_name: workspace.to_owned(),
-                    tool_name: format!("{server} (MCP)"),
-                    headline: mask_secrets(message),
-                    detail: "MCP 交互请求".to_owned(),
-                    body_preview: String::new(),
-                    choices: vec![
-                        AgentApprovalChoice {
-                            id: "accept".to_owned(),
-                            label: "同意".to_owned(),
-                            tone: 1,
-                        },
-                        AgentApprovalChoice {
-                            id: "decline".to_owned(),
-                            label: "拒绝".to_owned(),
-                            tone: 2,
-                        },
-                    ],
-                    can_focus_terminal: false,
-                    created_unix_secs: now,
-                },
-                PendingPayload::Elicitation,
-                HUB_INTERACTIVE_TIMEOUT,
-            ))
-        }
+        "Question" => build_question_moment(agent, session_id, workspace, event, false, now),
+        "Elicitation" => Some(build_elicitation_moment(
+            agent, session_id, workspace, event, now,
+        )),
         _ => None,
     }
+}
+
+fn build_permission_moment(
+    agent: AiAgentKind,
+    session_id: &str,
+    workspace: &str,
+    tool: &str,
+    input: &Value,
+    event: &Value,
+    now: i64,
+) -> (AgentApprovalCard, PendingPayload, Duration) {
+    let described = describe_tool(tool, input);
+    let always_suggestion = event
+        .get("permission_suggestions")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .cloned();
+    let mut choices = vec![AgentApprovalChoice {
+        id: "allow".to_owned(),
+        label: "允许".to_owned(),
+        tone: 1,
+    }];
+    if always_suggestion.is_some() {
+        choices.push(AgentApprovalChoice {
+            id: "always".to_owned(),
+            label: "始终允许".to_owned(),
+            tone: 0,
+        });
+    }
+    choices.push(AgentApprovalChoice {
+        id: "deny".to_owned(),
+        label: "拒绝".to_owned(),
+        tone: 2,
+    });
+    (
+        AgentApprovalCard {
+            moment_id: String::new(),
+            session_id: session_id.to_owned(),
+            agent,
+            kind: AgentApprovalKind::Permission,
+            workspace_name: workspace.to_owned(),
+            tool_name: if tool.is_empty() {
+                "Permission".to_owned()
+            } else {
+                tool.to_owned()
+            },
+            headline: described.headline,
+            detail: described.detail,
+            body_preview: described.body_preview,
+            choices,
+            can_focus_terminal: false,
+            created_unix_secs: now,
+        },
+        PendingPayload::Permission { always_suggestion },
+        HUB_PERMISSION_TIMEOUT,
+    )
+}
+
+fn build_plan_moment(
+    agent: AiAgentKind,
+    session_id: &str,
+    workspace: &str,
+    input: &Value,
+    now: i64,
+) -> (AgentApprovalCard, PendingPayload, Duration) {
+    let plan = input
+        .get("plan")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let headline = plan
+        .lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("执行计划审批")
+        .to_owned();
+    let preview: String = plan.lines().take(12).collect::<Vec<_>>().join("\n");
+    (
+        AgentApprovalCard {
+            moment_id: String::new(),
+            session_id: session_id.to_owned(),
+            agent,
+            kind: AgentApprovalKind::Plan,
+            workspace_name: workspace.to_owned(),
+            tool_name: "Plan".to_owned(),
+            headline: mask_secrets(&headline),
+            detail: "审批计划后继续执行".to_owned(),
+            body_preview: mask_secrets(&preview),
+            choices: vec![
+                AgentApprovalChoice {
+                    id: "allow".to_owned(),
+                    label: "批准计划".to_owned(),
+                    tone: 1,
+                },
+                AgentApprovalChoice {
+                    id: "deny".to_owned(),
+                    label: "退回修改".to_owned(),
+                    tone: 2,
+                },
+            ],
+            can_focus_terminal: false,
+            created_unix_secs: now,
+        },
+        PendingPayload::Plan {
+            raw_input: input.clone(),
+        },
+        HUB_INTERACTIVE_TIMEOUT,
+    )
+}
+
+fn build_question_moment(
+    agent: AiAgentKind,
+    session_id: &str,
+    workspace: &str,
+    container: &Value,
+    is_claude: bool,
+    now: i64,
+) -> Option<(AgentApprovalCard, PendingPayload, Duration)> {
+    let questions = container.get("questions").and_then(Value::as_array)?;
+    let first_q = questions.first()?;
+    let fallback_title = if is_claude {
+        "Agent 提问"
+    } else {
+        "OpenCode 提问"
+    };
+    let q_text = first_q
+        .get("question")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_title)
+        .to_owned();
+    let option_labels: Vec<String> = first_q
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|opts| {
+            opts.iter()
+                .filter_map(|o| o.get("label").and_then(Value::as_str).map(str::to_owned))
+                .take(4)
+                .collect()
+        })
+        .unwrap_or_default();
+    let choices: Vec<AgentApprovalChoice> = if questions.len() == 1 && !option_labels.is_empty() {
+        option_labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| AgentApprovalChoice {
+                id: format!("opt:{i}"),
+                label: label.clone(),
+                tone: usize::from(i == 0) as u8,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let detail = if is_claude && questions.len() > 1 {
+        format!("共 {} 个问题 · 建议切回终端回复", questions.len())
+    } else {
+        String::new()
+    };
+    let payload = if is_claude {
+        PendingPayload::ClaudeQuestion {
+            raw_input: container.clone(),
+            question_text: q_text.clone(),
+            option_labels,
+        }
+    } else {
+        PendingPayload::OpenCodeQuestion { option_labels }
+    };
+    Some((
+        AgentApprovalCard {
+            moment_id: String::new(),
+            session_id: session_id.to_owned(),
+            agent,
+            kind: AgentApprovalKind::Question,
+            workspace_name: workspace.to_owned(),
+            tool_name: "Question".to_owned(),
+            headline: mask_secrets(&q_text),
+            detail,
+            body_preview: String::new(),
+            choices,
+            can_focus_terminal: false,
+            created_unix_secs: now,
+        },
+        payload,
+        HUB_INTERACTIVE_TIMEOUT,
+    ))
+}
+
+fn build_elicitation_moment(
+    agent: AiAgentKind,
+    session_id: &str,
+    workspace: &str,
+    event: &Value,
+    now: i64,
+) -> (AgentApprovalCard, PendingPayload, Duration) {
+    let message = event
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("MCP 请求确认");
+    let server = event
+        .get("mcp_server_name")
+        .and_then(Value::as_str)
+        .unwrap_or("MCP");
+    (
+        AgentApprovalCard {
+            moment_id: String::new(),
+            session_id: session_id.to_owned(),
+            agent,
+            kind: AgentApprovalKind::McpForm,
+            workspace_name: workspace.to_owned(),
+            tool_name: format!("{server} (MCP)"),
+            headline: mask_secrets(message),
+            detail: "MCP 交互请求".to_owned(),
+            body_preview: String::new(),
+            choices: vec![
+                AgentApprovalChoice {
+                    id: "accept".to_owned(),
+                    label: "同意".to_owned(),
+                    tone: 1,
+                },
+                AgentApprovalChoice {
+                    id: "decline".to_owned(),
+                    label: "拒绝".to_owned(),
+                    tone: 2,
+                },
+            ],
+            can_focus_terminal: false,
+            created_unix_secs: now,
+        },
+        PendingPayload::Elicitation,
+        HUB_INTERACTIVE_TIMEOUT,
+    )
 }

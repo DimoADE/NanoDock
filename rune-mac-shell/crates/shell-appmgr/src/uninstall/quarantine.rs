@@ -13,7 +13,9 @@ use crate::model::{
     RestoreResult,
 };
 use crate::uninstall::leftovers::compute_path_size_bounded;
-use crate::uninstall::path_guard::is_protected_system_path;
+use crate::uninstall::path_guard::{
+    is_path_reparse_point, resolve_confined_relative_path, validate_clean_target_path,
+};
 use crate::uninstall::reg_backup::{
     delete_registry_key_safely, export_registry_keys_to_reg_file, is_protected_registry_path,
     restore_reg_backup_file,
@@ -228,9 +230,19 @@ fn read_batch_manifest_with_recovery(batch_dir: &Path) -> Option<QuarantineBatch
 
 /// Restores all quarantined files/directories and registry backups from `batch_id` inside `root`.
 /// Removes the quarantine batch directory once restoration succeeds cleanly.
+///
+/// Pre-validates every manifest backup relative path (`Component::Normal`-only, confined within
+/// `batch_dir`, no reparse points) and every restoration target path (canonicalized, non-protected,
+/// non-reparse) before moving any file or importing any registry backup.
 pub fn restore_quarantine_batch_in(root: &Path, batch_id: &str) -> AppMgrResult<RestoreResult> {
     validate_batch_id(batch_id)?;
     let batch_dir = root.join(batch_id);
+    if is_path_reparse_point(&batch_dir) {
+        return Err(AppMgrError::ProtectedTarget(format!(
+            "refusing to restore from reparse point batch directory: {}",
+            batch_dir.display()
+        )));
+    }
     if !batch_dir.is_dir() {
         return Err(AppMgrError::NotFound(format!(
             "quarantine batch '{batch_id}' does not exist"
@@ -239,10 +251,8 @@ pub fn restore_quarantine_batch_in(root: &Path, batch_id: &str) -> AppMgrResult<
     let batch = read_batch_manifest_with_recovery(&batch_dir)
         .ok_or_else(|| AppMgrError::InvalidInput(format!("corrupt or missing quarantine manifest in '{batch_id}'")))?;
 
-    let mut restored_files = 0usize;
-    let mut restored_registry_keys = 0usize;
-    let mut warnings = Vec::new();
-
+    // Phase 1: pre-validate every file item and registry backup path before mutating disk/registry.
+    let mut validated_file_ops: Vec<(&QuarantineItemRecord, PathBuf)> = Vec::new();
     for item in &batch.items {
         if !matches!(
             item.kind,
@@ -250,15 +260,21 @@ pub fn restore_quarantine_batch_in(root: &Path, batch_id: &str) -> AppMgrResult<
         ) {
             continue;
         }
+        let stored = resolve_confined_relative_path(&batch_dir, &item.stored_relative_path)?;
+        validate_clean_target_path("restore.original_path", Path::new(&item.original_path))?;
+        validated_file_ops.push((item, stored));
+    }
+    let validated_reg_path = match batch.reg_backup_file.as_deref() {
+        Some(reg_name) => Some(resolve_confined_relative_path(&batch_dir, reg_name)?),
+        None => None,
+    };
+
+    let mut restored_files = 0usize;
+    let mut restored_registry_keys = 0usize;
+    let mut warnings = Vec::new();
+
+    for (item, stored) in validated_file_ops {
         let orig = Path::new(&item.original_path);
-        if is_protected_system_path(orig) {
-            warnings.push(format!(
-                "skipped restoring protected path: {}",
-                item.original_path
-            ));
-            continue;
-        }
-        let stored = batch_dir.join(&item.stored_relative_path);
         if !stored.exists() {
             warnings.push(format!(
                 "missing quarantined artifact for {}",
@@ -285,13 +301,13 @@ pub fn restore_quarantine_batch_in(root: &Path, batch_id: &str) -> AppMgrResult<
         }
     }
 
-    if let Some(ref reg_name) = batch.reg_backup_file {
-        let reg_path = batch_dir.join(reg_name);
-        if reg_path.is_file() {
-            match restore_reg_backup_file(&reg_path) {
-                Ok(count) => restored_registry_keys += count,
-                Err(err) => warnings.push(format!("registry backup restore warning: {err}")),
-            }
+    if let Some(reg_path) = validated_reg_path
+        && reg_path.is_file()
+    {
+        match restore_reg_backup_file(&reg_path) {
+            Ok(count) => restored_registry_keys += count,
+            Err(err @ AppMgrError::ProtectedTarget(_)) => return Err(err),
+            Err(err) => warnings.push(format!("registry backup restore warning: {err}")),
         }
     }
 
@@ -394,12 +410,7 @@ fn validate_quarantine_targets(items: &[&LeftoverItem]) -> AppMgrResult<()> {
     for item in items {
         match item.kind {
             LeftoverKind::Directory | LeftoverKind::File | LeftoverKind::Shortcut => {
-                if is_protected_system_path(Path::new(&item.path)) {
-                    return Err(AppMgrError::ProtectedTarget(format!(
-                        "refusing to quarantine protected system path: {}",
-                        item.path
-                    )));
-                }
+                validate_clean_target_path("quarantine.target", Path::new(&item.path))?;
             }
             LeftoverKind::RegistryKey => {
                 if is_protected_registry_path(&item.path) {
@@ -504,6 +515,22 @@ fn move_path_cross_volume(src: &Path, dest: &Path) -> AppMgrResult<()> {
     Ok(())
 }
 
+fn is_reparse_point_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT_BIT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_BIT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn copy_dir_recursive(src: &Path, dest: &Path) -> AppMgrResult<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {
@@ -511,7 +538,7 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> AppMgrResult<()> {
         let child_src = entry.path();
         let child_dest = dest.join(entry.file_name());
         let meta = std::fs::symlink_metadata(&child_src)?;
-        if meta.file_type().is_symlink() {
+        if is_reparse_point_meta(&meta) {
             continue;
         }
         if meta.is_dir() {

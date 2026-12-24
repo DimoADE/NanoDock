@@ -24,3 +24,6 @@ wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
 [dev-dependencies]
 image = { workspace = true }
 png = "0.18"
+
+[lints]
+workspace = true

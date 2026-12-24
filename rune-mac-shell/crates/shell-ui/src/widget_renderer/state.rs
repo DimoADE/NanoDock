@@ -195,6 +195,8 @@ pub struct DesktopWidgetsState {
     pub dark: bool,
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
+    pub low_cost_igpu: bool,
+    pub host_backdrop_unavailable: bool,
     pub aod_mode: bool,
     /// True when the desktop widgets canvas is completely covered by a foreground window,
     /// suspending continuous sweep clock ticks and skeleton shimmer (`0 fps`).
@@ -245,6 +247,8 @@ impl DesktopWidgetsState {
             dark,
             reduce_transparency,
             reduce_motion: false,
+            low_cost_igpu: false,
+            host_backdrop_unavailable: false,
             aod_mode: false,
             occluded: false,
             dev_mode: false,
@@ -305,6 +309,8 @@ impl DesktopWidgetsState {
             self.glass_tinted,
             self.blur_percent,
         )
+        .with_low_cost_igpu(self.low_cost_igpu)
+        .with_host_backdrop_unavailable(self.host_backdrop_unavailable)
     }
 
     /// Stores a decoded local photo texture in a bounded 24-entry LRU cache.

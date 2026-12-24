@@ -7,6 +7,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use shell_win32::{OwnedHandle, parse_uninstall_command};
@@ -21,9 +22,10 @@ use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, GetExitCodeProcess,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, WaitForSingleObject,
 };
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::model::{AppKind, AppMgrError, AppMgrResult, AppRecord, UninstallMode, UninstallPlan};
+use crate::system_tools::{resolve_known_system_executable, system32_tool_path};
 
 const UNINSTALL_TIMEOUT_SECS: u64 = 600;
 const JOB_POLL_INTERVAL_MS: u64 = 150;
@@ -94,9 +96,10 @@ pub fn resolve_uninstall_invocation(
             "uninstall executable contains forbidden control characters".into(),
         ));
     }
+    let resolved_exe = resolve_known_system_executable(&exe);
 
     Ok(Some(UninstallInvocation {
-        executable: exe,
+        executable: resolved_exe,
         arguments: args,
         hide_window: mode == UninstallMode::Quiet,
     }))
@@ -130,8 +133,11 @@ fn resolve_appx_invocation(app: &AppRecord) -> AppMgrResult<UninstallInvocation>
     let ps_cmd = format!(
         "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Remove-AppxPackage -Package '{pkg}' -ErrorAction Stop\""
     );
+    let ps_exe = system32_tool_path(r"WindowsPowerShell\v1.0\powershell.exe")
+        .to_string_lossy()
+        .into_owned();
     Ok(UninstallInvocation {
-        executable: "powershell.exe".into(),
+        executable: ps_exe,
         arguments: Some(ps_cmd),
         hide_window: true,
     })
@@ -151,7 +157,8 @@ fn resolve_quiet_command(app: &AppRecord) -> Option<String> {
     }
     let raw = non_empty(&app.uninstall_command)?;
     if let Some(guid) = extract_msi_product_guid(raw) {
-        return Some(format!("msiexec.exe /x {guid} /qn /norestart"));
+        let msiexec = system32_tool_path("msiexec.exe");
+        return Some(format!("\"{}\" /x {guid} /qn /norestart", msiexec.display()));
     }
     Some(raw.to_owned())
 }
@@ -189,6 +196,16 @@ fn build_command_line(invocation: &UninstallInvocation) -> String {
     }
 }
 
+fn encode_existing_abs_exe_wide(executable: &str) -> Option<Vec<u16>> {
+    let app_path = Path::new(executable);
+    (app_path.is_absolute() && app_path.is_file()).then(|| {
+        executable
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    })
+}
+
 fn run_invocation_in_job(invocation: &UninstallInvocation) -> AppMgrResult<()> {
     let job = unsafe { CreateJobObjectW(None, None) }
         .ok()
@@ -196,6 +213,10 @@ fn run_invocation_in_job(invocation: &UninstallInvocation) -> AppMgrResult<()> {
 
     let cmd_line = build_command_line(invocation);
     let mut wide_cmd: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_app = encode_existing_abs_exe_wide(&invocation.executable);
+    let lp_application_name = wide_app
+        .as_ref()
+        .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
 
     let mut flags = PROCESS_CREATION_FLAGS(CREATE_SUSPENDED.0);
     if invocation.hide_window {
@@ -210,7 +231,7 @@ fn run_invocation_in_job(invocation: &UninstallInvocation) -> AppMgrResult<()> {
 
     let create_res = unsafe {
         CreateProcessW(
-            None,
+            lp_application_name,
             Some(PWSTR(wide_cmd.as_mut_ptr())),
             None,
             None,

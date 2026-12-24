@@ -62,7 +62,9 @@ jobs:
             rune-mac-shell -> target
 
       - name: Run workspace clippy
-        run: cargo clippy --workspace --tests -- -D warnings
+        run: |
+          cargo clippy --workspace --tests -- -D warnings
+          cargo clippy --workspace --lib --bins --exclude shell-app -- -D warnings
 
       - name: Compile all workspace tests
         run: cargo test --workspace --no-run
@@ -81,6 +83,14 @@ jobs:
           cargo test -p shell-capture
           cargo test -p shell-appmgr
           cargo test -p shell-files
+          cargo test -p nanosearch-svc
+          cargo test -p nanodock-bridge
+          cargo test -p shell-island-core
+          cargo test -p shell-island-shelf
+          cargo test -p shell-island-mail
+          cargo test -p shell-island-daily
+          cargo test -p shell-island-ai
+          cargo test -p shell-island-sense
           cargo test -p shell-win32 --lib dock_store
           cargo test -p shell-win32 --lib replace_listener_tests
           cargo test -p shell-ui --lib
@@ -100,12 +110,14 @@ jobs:
         run: |
           cargo build --release -p tray-tap-dll
           cargo build --release -p nanosearch-svc
+          cargo build --release -p nanodock-bridge
           $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = (Resolve-Path "target/release/tray_tap.dll").Path
           cargo build --release --no-default-features -p shell-app
           foreach ($bin in @(
             "target/release/shell-app.exe",
             "target/release/tray_tap.dll",
-            "target/release/nanosearch-svc.exe"
+            "target/release/nanosearch-svc.exe",
+            "target/release/nanodock-bridge.exe"
           )) {
             if (-not (Test-Path $bin)) {
               throw "Expected release binary not found: $bin"

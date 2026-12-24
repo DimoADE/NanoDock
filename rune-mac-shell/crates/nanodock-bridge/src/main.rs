@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! `nanodock-bridge`: lightweight, zero-`tokio` hook & CLI bridge for NanoIsland.
 //!
 //! Always exits with code `0` on hook/finished/activity subcommands so coding agents and

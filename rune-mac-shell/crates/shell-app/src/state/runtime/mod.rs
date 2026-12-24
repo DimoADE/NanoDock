@@ -23,6 +23,7 @@ pub use motion::{
     persist_motion_config_at,
 };
 pub(crate) use types::ClosedAppPreview;
+pub(crate) use workers::{detected_low_cost_igpu, record_detected_low_cost_igpu};
 #[allow(unused_imports)]
 pub(super) use types::{
     AppsLauncherToggleFn, DockAttentionState, DockClickGuardState, DockDragRuntimeState,

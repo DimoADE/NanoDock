@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-use rune::{Env, Runtime, el, wgpu};
+use rune::{Color, Env, Runtime, el, wgpu};
 
 use crate::compositor::{
     OpticalPass, can_reuse_lens_pyramid, rect_contains_rect, shared_cache_for_compositor,
@@ -12,9 +12,9 @@ use crate::pyramid::{
 };
 use crate::quality::resolve_quality_tier;
 use crate::{
-    FigmaBlendMode, LiquidGlassSpec, MARK_LIQUID_GLASS, MacosOpticalElExt,
+    FigmaBlendMode, LiquidBridgeSpec, LiquidGlassSpec, MARK_LIQUID_GLASS, MacosOpticalElExt,
     OPTICAL_FLAG_LOW_COST_IGPU, OpticalCompositor, OpticalQualityTier, PhysicalOpticalParams,
-    precompiled_misses,
+    precompiled_misses, smooth_k_for_gap_dip,
 };
 
 fn px_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
@@ -424,6 +424,185 @@ fn igpu_low_cost_refraction_renders_clean_desktop_and_mist_glass_with_zero_dxbc_
             bezel[0] > 150 && bezel[1] > 110 && bezel[3] >= 230,
             "tier={tier:?} bezel must render smoothly without black artifacts, got {bezel:?}"
         );
+    }
+    assert_eq!(precompiled_misses(&gpu.device).unwrap_or(0), 0);
+}
+
+#[test]
+fn igpu_low_cost_legacy_liquid_glass_sets_flag_and_renders_cleanly() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (w, h) = (240u32, 140u32);
+    let legacy_spec = LiquidGlassSpec {
+        frost_radius: 14.0,
+        refraction: 0.85,
+        depth: 22.0,
+        dispersion: 0.15,
+        light_intensity: 0.45,
+        physical: None,
+        ..LiquidGlassSpec::default()
+    };
+
+    for tier in [OpticalQualityTier::Full, OpticalQualityTier::IntegratedGpu] {
+        let cache = shared_cache_for_compositor(&gpu.device);
+        let mut pass = OpticalPass::new_with_tier(&gpu.device, cache, tier);
+        let mut rt = Runtime::new(
+            legacy_spec,
+            |&spec, _| {
+                el().w_full()
+                    .h_full()
+                    .fill(Color {
+                        r: 0.20,
+                        g: 0.60,
+                        b: 0.90,
+                        a: 1.0,
+                    })
+                    .child(MacosOpticalElExt::liquid_glass(
+                        el().absolute(30.0, 24.0).size(180.0, 92.0).radius(18.0),
+                        spec,
+                    ))
+            },
+            (w as f32, h as f32),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, w, h);
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &mut rt.text.atlas,
+            &rt.instances,
+            (w, h),
+        );
+        let sites = renderer.effect_sites();
+        pass.prepare_sites(&gpu.device, &gpu.queue, &sites, (w, h));
+        let flags = pass.prepared_lg_flags_for_test();
+        assert_eq!(flags.len(), 1);
+        assert_eq!(
+            (flags[0] & OPTICAL_FLAG_LOW_COST_IGPU) != 0,
+            tier == OpticalQualityTier::IntegratedGpu,
+            "legacy LiquidGlass must toggle OPTICAL_FLAG_LOW_COST_IGPU according to tier={tier:?}"
+        );
+
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test legacy igpu draw"),
+            });
+        renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, site| {
+            pass.handle_phase(&gpu.device, phase, site);
+        });
+        target.copy(&mut encoder);
+        renderer.submit(&gpu.queue, encoder);
+        pass.end_frame();
+
+        let rgba = target.read(&gpu.device);
+        let center = px_at(&rgba, w, 120, 70);
+        let bezel = px_at(&rgba, w, 34, 70);
+        assert!(
+            center[2] > center[0] + 20 && center[3] >= 250,
+            "tier={tier:?} legacy glass center must transmit blue backdrop, got {center:?}"
+        );
+        assert!(
+            bezel[2] > 120 && bezel[3] >= 240,
+            "tier={tier:?} legacy glass bezel must render cleanly, got {bezel:?}"
+        );
+    }
+    assert_eq!(precompiled_misses(&gpu.device).unwrap_or(0), 0);
+}
+
+#[test]
+fn igpu_low_cost_liquid_bridge_sets_flag_and_renders_glass_and_frosted_cleanly() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (w, h) = (320u32, 140u32);
+    let rect_a = [40.0, 45.0, 110.0, 44.0];
+    let rect_b = [158.0, 45.0, 110.0, 44.0];
+    let k = smooth_k_for_gap_dip(8.0, false);
+
+    for (label, spec) in [
+        (
+            "liquid_glass",
+            LiquidBridgeSpec::liquid_glass(rect_a, 22.0, rect_b, 22.0, k, false, false),
+        ),
+        (
+            "frosted_glass",
+            LiquidBridgeSpec::frosted_glass(rect_a, 22.0, rect_b, 22.0, k, false, false),
+        ),
+    ] {
+        for tier in [OpticalQualityTier::Full, OpticalQualityTier::IntegratedGpu] {
+            let cache = shared_cache_for_compositor(&gpu.device);
+            let mut pass = OpticalPass::new_with_tier(&gpu.device, cache, tier);
+            let mut rt = Runtime::new(
+                spec,
+                |&spec, _| {
+                    el().w_full()
+                        .h_full()
+                        .fill(Color {
+                            r: 0.15,
+                            g: 0.55,
+                            b: 0.85,
+                            a: 1.0,
+                        })
+                        .child(MacosOpticalElExt::liquid_bridge(el().w_full().h_full(), spec))
+                },
+                (w as f32, h as f32),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let target = Offscreen::new(&gpu.device, w, h);
+            renderer.set_fade_stops(rt.fade_stops());
+            renderer.prepare(
+                &gpu.device,
+                &gpu.queue,
+                &mut rt.text.atlas,
+                &rt.instances,
+                (w, h),
+            );
+            let sites = renderer.effect_sites();
+            pass.prepare_sites(&gpu.device, &gpu.queue, &sites, (w, h));
+            let flags = pass.prepared_lb_flags_for_test();
+            assert_eq!(flags.len(), 1);
+            assert_eq!(
+                (flags[0] & OPTICAL_FLAG_LOW_COST_IGPU) != 0,
+                tier == OpticalQualityTier::IntegratedGpu,
+                "{label} LiquidBridge must toggle OPTICAL_FLAG_LOW_COST_IGPU for tier={tier:?}"
+            );
+
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("test bridge igpu draw"),
+                });
+            renderer.draw_with_backdrop(
+                &mut encoder,
+                &target.view,
+                [0.0; 4],
+                &mut |phase, site| {
+                    pass.handle_phase(&gpu.device, phase, site);
+                },
+            );
+            target.copy(&mut encoder);
+            renderer.submit(&gpu.queue, encoder);
+            pass.end_frame();
+
+            let rgba = target.read(&gpu.device);
+            let pill_a = px_at(&rgba, w, 95, 67);
+            let neck = px_at(&rgba, w, 154, 67);
+            assert!(
+                pill_a[2] > pill_a[0] + 8 && pill_a[3] >= 250,
+                "{label} tier={tier:?} pill must transmit blue backdrop, got {pill_a:?}"
+            );
+            assert!(
+                neck[3] >= 250,
+                "{label} tier={tier:?} bridge neck must stay filled, got {neck:?}"
+            );
+        }
     }
     assert_eq!(precompiled_misses(&gpu.device).unwrap_or(0), 0);
 }

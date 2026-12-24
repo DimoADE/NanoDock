@@ -22,7 +22,7 @@ use super::layout_store::monitor_key_for_descriptor;
 use super::monitor_surfaces::SecondaryWidgetSurfaceEntry;
 use super::popover_routing::build_desktop_widgets_callbacks_for_monitor;
 use super::window_wire::{
-    build_desktop_widgets_app_with_lens, shell_desktop_widgets_window_options,
+    build_desktop_widgets_app_with_lens_bridge, shell_desktop_widgets_window_options,
 };
 
 static SECONDARY_WIDGETS_WINDOW_GEN: AtomicU64 = AtomicU64::new(1);
@@ -179,13 +179,14 @@ impl SecondaryDesktopWidgetsHost {
         });
 
         let lens_surface = rune::NativeSurface::new();
-        let (mut sec_app, sec_handle) = build_desktop_widgets_app_with_lens(
-            dev_mode,
-            work_area_dip,
-            dark,
-            rt_trans,
-            Some(lens_surface.clone()),
-        );
+        let (mut sec_app, sec_handle, sec_optical_bridge) =
+            build_desktop_widgets_app_with_lens_bridge(
+                dev_mode,
+                work_area_dip,
+                dark,
+                rt_trans,
+                Some(lens_surface.clone()),
+            );
         let cbs = build_desktop_widgets_callbacks_for_monitor(
             Some(hmon),
             Arc::clone(runtime),
@@ -211,6 +212,7 @@ impl SecondaryDesktopWidgetsHost {
         let slot_drawn = Arc::clone(&surface_slot);
         let wake_drawn = surface_wake.clone();
         let cap_drawn = Arc::clone(&capture_slot);
+        let bridge_drawn = sec_optical_bridge;
         sec_app = sec_app.on_frame_drawn(move |rt| {
             DesktopWidgetsController::handle_desktop_widgets_frame_drawn(
                 rt,
@@ -218,6 +220,7 @@ impl SecondaryDesktopWidgetsHost {
                 &slot_drawn,
                 &wake_drawn,
                 &cap_drawn,
+                Some(&bridge_drawn),
             );
         });
 

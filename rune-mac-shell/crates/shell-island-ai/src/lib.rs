@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! Decoupled 14-provider AI Quota Monitor & Local AI Coding Agent Watcher crate for NanoIsland v2.
 
 pub mod account_store;

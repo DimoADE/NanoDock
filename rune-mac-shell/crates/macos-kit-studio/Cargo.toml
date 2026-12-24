@@ -11,3 +11,6 @@ shell-ui = { workspace = true }
 rune = { workspace = true, features = ["tooling"] }
 mimalloc = { workspace = true }
 png = "0.18"
+
+[lints]
+workspace = true

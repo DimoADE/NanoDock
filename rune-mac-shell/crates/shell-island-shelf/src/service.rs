@@ -1,7 +1,6 @@
 //! Thread-safe `ShelfService` implementing `IslandServiceProvider`, optional zero-CPU
 //! `GetClipboardSequenceNumber` polling, and NanoDock ecosystem bridge hooks.
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +17,8 @@ use crate::clipboard_win::{
     ClipboardBackend, ClipboardReadOutcome, Win32ClipboardBackend, image_file_to_dib,
 };
 use crate::store::{
-    ShelfStore, bytes_sha256_hex, default_clipboard_thumbs_dir, default_storage_path,
+    AsyncShelfPersister, PersistRequest, ShelfStore, bytes_sha256_hex,
+    default_clipboard_thumbs_dir, default_storage_path,
 };
 
 type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -71,6 +71,7 @@ struct ShelfServiceInner {
 /// Decoupled NanoIsland File Drop Shelf & Rich Clipboard History service.
 pub struct ShelfService {
     inner: Arc<Mutex<ShelfServiceInner>>,
+    persister: Arc<AsyncShelfPersister>,
     clipboard: Arc<dyn ClipboardBackend>,
     bridge: Arc<RwLock<Arc<dyn ShelfEcosystemBridge>>>,
     on_change: Arc<RwLock<Option<ChangeCallback>>>,
@@ -105,6 +106,22 @@ impl ShelfService {
         bridge: Arc<dyn ShelfEcosystemBridge>,
         poll_interval: Duration,
     ) -> Self {
+        Self::with_components_and_debounce(
+            storage_path,
+            clipboard,
+            bridge,
+            poll_interval,
+            AsyncShelfPersister::DEFAULT_DEBOUNCE,
+        )
+    }
+
+    fn with_components_and_debounce(
+        storage_path: Option<PathBuf>,
+        clipboard: Arc<dyn ClipboardBackend>,
+        bridge: Arc<dyn ShelfEcosystemBridge>,
+        poll_interval: Duration,
+        persist_debounce: Duration,
+    ) -> Self {
         let (store, healthy, status_message) = match &storage_path {
             Some(path) => match ShelfStore::load_from_file(path) {
                 Ok(loaded) => (loaded, true, "shelf store loaded".to_owned()),
@@ -118,16 +135,34 @@ impl ShelfService {
         };
 
         let initial_seq = clipboard.sequence_number();
-        let inner = ShelfServiceInner {
+        let inner = Arc::new(Mutex::new(ShelfServiceInner {
             store,
             storage_path,
             last_clip_seq: initial_seq,
             healthy,
             status_message,
-        };
+        }));
+        let status_inner = Arc::clone(&inner);
+        let persister = Arc::new(AsyncShelfPersister::new(
+            persist_debounce,
+            Arc::new(move |result| {
+                let mut st = status_inner.lock().unwrap_or_else(PoisonError::into_inner);
+                match result {
+                    Ok(()) => {
+                        st.healthy = true;
+                        st.status_message = "persisted".to_owned();
+                    }
+                    Err(err) => {
+                        st.healthy = false;
+                        st.status_message = err;
+                    }
+                }
+            }),
+        ));
 
         Self {
-            inner: Arc::new(Mutex::new(inner)),
+            inner,
+            persister,
             clipboard,
             bridge: Arc::new(RwLock::new(bridge)),
             on_change: Arc::new(RwLock::new(None)),
@@ -162,42 +197,55 @@ impl ShelfService {
         self.lock_inner().store.snapshot()
     }
 
-    /// Adds file or directory paths to the shelf, persisting changes atomically.
+    /// Adds file or directory paths to the shelf, scheduling asynchronous atomic persistence.
     pub fn add_files(&self, paths: Vec<String>) -> usize {
-        let mut inner = self.lock_inner();
-        let added = inner.store.add_files(paths);
-        if added > 0 {
-            inner.store.set_feedback(format!("已暂存 {added} 项文件"));
-            let _ = persist_locked(&mut inner);
-        } else {
-            inner.store.set_feedback("没有新增文件（已去重或路径为空）");
-        }
+        let (added, persist_req) = {
+            let mut inner = self.lock_inner();
+            let added = inner.store.add_files(paths);
+            let req = if added > 0 {
+                inner.store.set_feedback(format!("已暂存 {added} 项文件"));
+                prepare_persist_locked(&mut inner)
+            } else {
+                inner.store.set_feedback("没有新增文件（已去重或路径为空）");
+                None
+            };
+            (added, req)
+        };
+        self.enqueue_persist(persist_req);
         added
     }
 
     /// Removes a staged file entry by id or path without touching the file on disk.
     pub fn remove_file(&self, id_or_path: &str) -> bool {
-        let mut inner = self.lock_inner();
-        let removed = inner.store.remove_file(id_or_path);
-        if let Some(entry) = removed {
-            inner
-                .store
-                .set_feedback(format!("已移除暂存：{}", entry.display_name));
-            let _ = persist_locked(&mut inner);
-            true
-        } else {
-            false
-        }
+        let (removed_ok, persist_req) = {
+            let mut inner = self.lock_inner();
+            if let Some(entry) = inner.store.remove_file(id_or_path) {
+                inner
+                    .store
+                    .set_feedback(format!("已移除暂存：{}", entry.display_name));
+                (true, prepare_persist_locked(&mut inner))
+            } else {
+                (false, None)
+            }
+        };
+        self.enqueue_persist(persist_req);
+        removed_ok
     }
 
     /// Clears all staged file entries without deleting source files on disk.
     pub fn clear_files(&self) -> usize {
-        let mut inner = self.lock_inner();
-        let count = inner.store.clear_files();
-        if count > 0 {
-            inner.store.set_feedback(format!("已清空 {count} 项暂存记录"));
-            let _ = persist_locked(&mut inner);
-        }
+        let (count, persist_req) = {
+            let mut inner = self.lock_inner();
+            let count = inner.store.clear_files();
+            let req = if count > 0 {
+                inner.store.set_feedback(format!("已清空 {count} 项暂存记录"));
+                prepare_persist_locked(&mut inner)
+            } else {
+                None
+            };
+            (count, req)
+        };
+        self.enqueue_persist(persist_req);
         count
     }
 
@@ -206,26 +254,32 @@ impl ShelfService {
         self.lock_inner().store.export_drop_shelf_paths()
     }
 
-    /// Records a text entry into clipboard history and persists atomically.
+    /// Records a text entry into clipboard history and schedules asynchronous persistence.
     pub fn record_clipboard_text(&self, text: &str, source_app: &str) -> Option<ClipboardItem> {
-        let mut inner = self.lock_inner();
-        let item = inner.store.record_clipboard_text(text, source_app)?;
-        let _ = persist_locked(&mut inner);
+        let (item, persist_req) = {
+            let mut inner = self.lock_inner();
+            let item = inner.store.record_clipboard_text(text, source_app)?;
+            (item, prepare_persist_locked(&mut inner))
+        };
+        self.enqueue_persist(persist_req);
         Some(item)
     }
 
-    /// Records an image thumbnail entry into clipboard history and persists atomically.
+    /// Records an image thumbnail entry into clipboard history and schedules asynchronous persistence.
     pub fn record_clipboard_image(
         &self,
         image_path: &str,
         caption: &str,
         source_app: &str,
     ) -> Option<ClipboardItem> {
-        let mut inner = self.lock_inner();
-        let item = inner
-            .store
-            .record_clipboard_image(image_path, caption, source_app)?;
-        let _ = persist_locked(&mut inner);
+        let (item, persist_req) = {
+            let mut inner = self.lock_inner();
+            let item = inner
+                .store
+                .record_clipboard_image(image_path, caption, source_app)?;
+            (item, prepare_persist_locked(&mut inner))
+        };
+        self.enqueue_persist(persist_req);
         Some(item)
     }
 
@@ -235,15 +289,18 @@ impl ShelfService {
         paths: &[String],
         source_app: &str,
     ) -> Option<ClipboardItem> {
-        let mut inner = self.lock_inner();
-        let item = inner.store.record_clipboard_files(paths, source_app)?;
-        let _ = persist_locked(&mut inner);
+        let (item, persist_req) = {
+            let mut inner = self.lock_inner();
+            let item = inner.store.record_clipboard_files(paths, source_app)?;
+            (item, prepare_persist_locked(&mut inner))
+        };
+        self.enqueue_persist(persist_req);
         Some(item)
     }
 
     /// Enables or disables automatic clipboard history recording.
     pub fn set_clipboard_enabled(&self, enabled: bool) {
-        {
+        let persist_req = {
             let mut inner = self.lock_inner();
             inner.store.set_clipboard_enabled(enabled);
             if enabled {
@@ -255,8 +312,9 @@ impl ShelfService {
                 "剪贴板录制已暂停"
             };
             inner.store.set_feedback(msg);
-            let _ = persist_locked(&mut inner);
-        }
+            prepare_persist_locked(&mut inner)
+        };
+        self.enqueue_persist(persist_req);
         self.wake_cv.notify_all();
     }
 
@@ -268,19 +326,44 @@ impl ShelfService {
     /// Checks `GetClipboardSequenceNumber` once and captures new non-sensitive clipboard text or
     /// images. Returns `true` when a new item was recorded into history.
     pub fn poll_clipboard_once(&self) -> bool {
-        poll_clipboard_step(&self.inner, &self.clipboard, &self.on_change)
+        poll_clipboard_step(&self.inner, &self.persister, &self.clipboard, &self.on_change)
     }
 
     /// Forces an immediate clipboard capture pass regardless of `last_clip_seq`.
     /// Returns `true` when an item was recorded into history.
     pub fn capture_clipboard_now(&self) -> bool {
-        poll_clipboard_impl(&self.inner, &self.clipboard, &self.on_change, true)
+        poll_clipboard_impl(
+            &self.inner,
+            &self.persister,
+            &self.clipboard,
+            &self.on_change,
+            true,
+        )
+    }
+
+    /// Blocks until any queued asynchronous persistence writes (and orphan thumbnail GC) finish.
+    pub fn flush_persistence(&self) -> Result<(), String> {
+        self.persister.flush()
     }
 
     /// Explicitly persists the current store to disk (no-op when constructed in-memory).
     pub fn persist(&self) -> Result<(), String> {
-        let mut inner = self.lock_inner();
-        persist_locked(&mut inner)
+        let req = {
+            let mut inner = self.lock_inner();
+            prepare_persist_locked(&mut inner)
+        };
+        if let Some(request) = req {
+            self.persister.enqueue(request);
+            self.persister.flush()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn enqueue_persist(&self, req: Option<PersistRequest>) {
+        if let Some(request) = req {
+            self.persister.enqueue(request);
+        }
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, ShelfServiceInner> {
@@ -505,38 +588,53 @@ impl ShelfService {
                 }
             }
             ShelfAction::TogglePinClipItem(clip_id) => {
-                let mut inner = self.lock_inner();
-                match inner.store.toggle_pin_clip(clip_id) {
-                    Some(pinned) => {
-                        let msg = if pinned {
-                            "已固定剪贴板条目"
-                        } else {
-                            "已取消固定"
-                        };
-                        inner.store.set_feedback(msg);
-                        let _ = persist_locked(&mut inner);
+                let persist_req = {
+                    let mut inner = self.lock_inner();
+                    match inner.store.toggle_pin_clip(clip_id) {
+                        Some(pinned) => {
+                            let msg = if pinned {
+                                "已固定剪贴板条目"
+                            } else {
+                                "已取消固定"
+                            };
+                            inner.store.set_feedback(msg);
+                            prepare_persist_locked(&mut inner)
+                        }
+                        None => {
+                            inner.store.set_feedback("未找到对应剪贴板条目");
+                            None
+                        }
                     }
-                    None => inner.store.set_feedback("未找到对应剪贴板条目"),
-                }
+                };
+                self.enqueue_persist(persist_req);
             }
             ShelfAction::DeleteClipItem(clip_id) => {
-                let mut inner = self.lock_inner();
-                if inner.store.delete_clip(clip_id).is_some() {
-                    inner.store.set_feedback("已删除剪贴板条目");
-                    let _ = persist_locked(&mut inner);
-                } else {
-                    inner.store.set_feedback("未找到对应剪贴板条目");
-                }
+                let persist_req = {
+                    let mut inner = self.lock_inner();
+                    if inner.store.delete_clip(clip_id).is_some() {
+                        inner.store.set_feedback("已删除剪贴板条目");
+                        prepare_persist_locked(&mut inner)
+                    } else {
+                        inner.store.set_feedback("未找到对应剪贴板条目");
+                        None
+                    }
+                };
+                self.enqueue_persist(persist_req);
             }
             ShelfAction::ClearUnpinnedClips => {
-                let mut inner = self.lock_inner();
-                let removed = inner.store.clear_unpinned_clips();
-                inner
-                    .store
-                    .set_feedback(format!("已清空 {removed} 条未固定剪贴板记录"));
-                if removed > 0 {
-                    let _ = persist_locked(&mut inner);
-                }
+                let persist_req = {
+                    let mut inner = self.lock_inner();
+                    let removed = inner.store.clear_unpinned_clips();
+                    inner
+                        .store
+                        .set_feedback(format!("已清空 {removed} 条未固定剪贴板记录"));
+                    if removed > 0 {
+                        prepare_persist_locked(&mut inner)
+                    } else {
+                        None
+                    }
+                };
+                self.enqueue_persist(persist_req);
             }
             _ => {}
         }
@@ -566,6 +664,7 @@ impl IslandServiceProvider for ShelfService {
         }
 
         let inner = Arc::clone(&self.inner);
+        let persister = Arc::clone(&self.persister);
         let clipboard = Arc::clone(&self.clipboard);
         let on_change = Arc::clone(&self.on_change);
         let running = Arc::clone(&self.running);
@@ -591,7 +690,7 @@ impl IslandServiceProvider for ShelfService {
                         drop(wake_cv.wait(guard));
                         continue;
                     }
-                    let _ = poll_clipboard_step(&inner, &clipboard, &on_change);
+                    let _ = poll_clipboard_step(&inner, &persister, &clipboard, &on_change);
                     let guard = wake_mu.lock().unwrap_or_else(PoisonError::into_inner);
                     if !running.load(Ordering::Acquire) {
                         break;
@@ -624,6 +723,7 @@ impl IslandServiceProvider for ShelfService {
         if let Some(join_handle) = maybe_handle {
             let _ = join_handle.join();
         }
+        self.persister.shutdown_and_join();
     }
 
     fn status(&self) -> IslandServiceStatus {
@@ -650,60 +750,15 @@ impl Drop for ShelfService {
     }
 }
 
-fn persist_locked(inner: &mut ShelfServiceInner) -> Result<(), String> {
-    let Some(path) = inner.storage_path.clone() else {
-        return Ok(());
-    };
-    let result = inner.store.save_to_file(&path);
-    gc_orphan_clipboard_thumbs(Some(&path), &inner.store);
-    match result {
-        Ok(()) => {
-            inner.healthy = true;
-            inner.status_message = "persisted".to_owned();
-            Ok(())
-        }
-        Err(err) => {
-            inner.healthy = false;
-            inner.status_message = err.clone();
-            Err(err)
-        }
-    }
-}
-
-/// Removes unreferenced `clip_*.bmp` / `clip_*.png` files inside `clipboard_thumbs/` so evicted
-/// or deleted clipboard screenshots never leak unbounded disk space.
-fn gc_orphan_clipboard_thumbs(storage_path: Option<&Path>, store: &ShelfStore) {
-    let dir = storage_path
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|parent| parent.join("clipboard_thumbs"))
-        .unwrap_or_else(default_clipboard_thumbs_dir);
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
-    let referenced: HashSet<String> = store
-        .clipboard_items()
-        .into_iter()
-        .filter(|it| it.kind == ClipboardKind::ImageThumb)
-        .filter_map(|it| {
-            Path::new(&it.payload)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_ascii_lowercase)
-        })
-        .collect();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        let is_managed_thumb = lower.starts_with("clip_")
-            && (lower.ends_with(".bmp") || lower.ends_with(".png"));
-        if is_managed_thumb && !referenced.contains(&lower) {
-            let _ = fs::remove_file(&path);
-        }
-    }
+fn prepare_persist_locked(inner: &mut ShelfServiceInner) -> Option<PersistRequest> {
+    let path = inner.storage_path.clone()?;
+    let gc_thumbs = inner.store.take_image_thumb_gc_needed();
+    let snapshot = inner.store.persisted_snapshot();
+    Some(PersistRequest {
+        path,
+        snapshot,
+        gc_thumbs,
+    })
 }
 
 fn notify_on_change(on_change: &Arc<RwLock<Option<ChangeCallback>>>) {
@@ -748,14 +803,16 @@ fn save_clipboard_bmp_thumb(
 
 fn poll_clipboard_step(
     inner: &Arc<Mutex<ShelfServiceInner>>,
+    persister: &Arc<AsyncShelfPersister>,
     clipboard: &Arc<dyn ClipboardBackend>,
     on_change: &Arc<RwLock<Option<ChangeCallback>>>,
 ) -> bool {
-    poll_clipboard_impl(inner, clipboard, on_change, false)
+    poll_clipboard_impl(inner, persister, clipboard, on_change, false)
 }
 
 fn poll_clipboard_impl(
     inner: &Arc<Mutex<ShelfServiceInner>>,
+    persister: &Arc<AsyncShelfPersister>,
     clipboard: &Arc<dyn ClipboardBackend>,
     on_change: &Arc<RwLock<Option<ChangeCallback>>>,
     force: bool,
@@ -773,7 +830,7 @@ fn poll_clipboard_impl(
         state.storage_path.clone()
     };
 
-    let recorded = match clipboard.read_text() {
+    let (recorded, persist_req) = match clipboard.read_text() {
         ClipboardReadOutcome::Text { text, source_app } => {
             let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
             state.last_clip_seq = seq;
@@ -782,10 +839,9 @@ fn poll_clipboard_impl(
                 .record_clipboard_text(&text, &source_app)
                 .is_some()
             {
-                let _ = persist_locked(&mut state);
-                true
+                (true, prepare_persist_locked(&mut state))
             } else {
-                false
+                (false, None)
             }
         }
         ClipboardReadOutcome::Image {
@@ -804,17 +860,16 @@ fn poll_clipboard_impl(
                     .record_clipboard_image(&path_str, &caption, &source_app)
                     .is_some()
                 {
-                    let _ = persist_locked(&mut state);
-                    true
+                    (true, prepare_persist_locked(&mut state))
                 } else {
-                    false
+                    (false, None)
                 }
             }
             Err(err) => {
                 let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
                 state.last_clip_seq = seq;
                 state.status_message = err;
-                false
+                (false, None)
             }
         },
         ClipboardReadOutcome::Files { paths, source_app } => {
@@ -825,20 +880,22 @@ fn poll_clipboard_impl(
                 .record_clipboard_files(&paths, &source_app)
                 .is_some()
             {
-                let _ = persist_locked(&mut state);
-                true
+                (true, prepare_persist_locked(&mut state))
             } else {
-                false
+                (false, None)
             }
         }
         ClipboardReadOutcome::SensitiveSkipped | ClipboardReadOutcome::EmptyOrUnsupported => {
             let mut state = inner.lock().unwrap_or_else(PoisonError::into_inner);
             state.last_clip_seq = seq;
-            false
+            (false, None)
         }
-        ClipboardReadOutcome::Busy => false,
+        ClipboardReadOutcome::Busy => (false, None),
     };
 
+    if let Some(request) = persist_req {
+        persister.enqueue(request);
+    }
     if recorded {
         notify_on_change(on_change);
     }
@@ -871,5 +928,174 @@ fn extract_existing_file_paths(payload: &str) -> Option<Vec<String>> {
         Some(lines)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod async_persist_tests {
+    use super::*;
+    use crate::store::MAX_UNPINNED_CLIPS;
+    use uuid::Uuid;
+
+    struct DummyClipboard;
+
+    impl ClipboardBackend for DummyClipboard {
+        fn sequence_number(&self) -> u32 {
+            1
+        }
+        fn read_text(&self) -> ClipboardReadOutcome {
+            ClipboardReadOutcome::EmptyOrUnsupported
+        }
+        fn write_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_dib(&self, _dib_bytes: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_files(&self, _paths: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "nanodock-shelf-async-{label}-{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_service(store_path: PathBuf, debounce: Duration) -> ShelfService {
+        ShelfService::with_components_and_debounce(
+            Some(store_path),
+            Arc::new(DummyClipboard),
+            Arc::new(NoopShelfBridge),
+            Duration::from_millis(50),
+            debounce,
+        )
+    }
+
+    #[test]
+    fn shelf_service_async_persist_coalesces_and_flushes_on_stop_and_drop() {
+        let dir = TempDirGuard::new("flush-stop-drop");
+        let store_path = dir.0.join("island_shelf.json");
+        let sample_file = dir.0.join("doc.txt");
+        fs::write(&sample_file, b"hello").expect("write sample file");
+        let sample_str = sample_file.to_string_lossy().into_owned();
+
+        // 1. Long debounce window defers disk I/O off caller; `stop()` flushes deterministically.
+        let service = make_service(store_path.clone(), Duration::from_secs(5));
+        assert_eq!(service.add_files(vec![sample_str.clone()]), 1);
+        assert!(service.record_clipboard_text("alpha", "Editor").is_some());
+        assert!(service.record_clipboard_text("beta", "Editor").is_some());
+        assert!(
+            service.persister.has_pending(),
+            "mutations must enqueue asynchronously instead of blocking caller"
+        );
+        assert!(
+            !store_path.exists(),
+            "disk file must not be written synchronously during 5s debounce window"
+        );
+
+        service.stop();
+        assert!(!service.persister.has_pending());
+        let after_stop = ShelfStore::load_from_file(&store_path).expect("reload after stop");
+        assert_eq!(after_stop.files().len(), 1);
+        assert_eq!(after_stop.files()[0].path, sample_str);
+        assert_eq!(after_stop.clipboard_items().len(), 2);
+
+        // 2. Explicit `flush_persistence()` and `Drop` both flush pending writes cleanly.
+        {
+            let svc2 = make_service(store_path.clone(), Duration::from_secs(5));
+            assert!(svc2.record_clipboard_text("gamma", "Terminal").is_some());
+            svc2.flush_persistence().expect("explicit flush");
+            assert!(!svc2.persister.has_pending());
+            let after_flush = ShelfStore::load_from_file(&store_path).expect("reload after flush");
+            assert_eq!(after_flush.clipboard_items().len(), 3);
+
+            assert!(svc2.record_clipboard_text("delta", "Browser").is_some());
+            assert!(svc2.persister.has_pending());
+            // Dropping `svc2` must flush "delta" to disk before returning.
+        }
+        let after_drop = ShelfStore::load_from_file(&store_path).expect("reload after drop");
+        assert_eq!(after_drop.clipboard_items().len(), 4);
+        assert!(after_drop.clipboard_items().iter().any(|c| c.payload == "delta"));
+    }
+
+    #[test]
+    fn shelf_service_orphan_thumb_gc_runs_async_only_on_image_delete_or_eviction() {
+        let dir = TempDirGuard::new("thumb-gc");
+        let store_path = dir.0.join("island_shelf.json");
+        let thumbs_dir = dir.0.join("clipboard_thumbs");
+        fs::create_dir_all(&thumbs_dir).expect("create clipboard_thumbs");
+
+        let orphan = thumbs_dir.join("clip_orphan_stale.bmp");
+        let keep = thumbs_dir.join("clip_keep.bmp");
+        let to_delete = thumbs_dir.join("clip_delete.bmp");
+        let to_evict = thumbs_dir.join("clip_evict.bmp");
+        for p in [&orphan, &keep, &to_delete, &to_evict] {
+            fs::write(p, b"BM").expect("write dummy bmp");
+        }
+
+        let service = make_service(store_path.clone(), Duration::from_millis(10));
+        let keep_clip = service
+            .record_clipboard_image(&keep.to_string_lossy(), "Keep", "NanoShot")
+            .expect("record keep image");
+        let del_clip = service
+            .record_clipboard_image(&to_delete.to_string_lossy(), "Delete", "NanoShot")
+            .expect("record delete image");
+        assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::TogglePinClipItem(
+            keep_clip.id.clone()
+        ))));
+        let text_clip = service
+            .record_clipboard_text("plain text only", "Notepad")
+            .expect("record text");
+        assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::DeleteClipItem(
+            text_clip.id
+        ))));
+        service.flush_persistence().expect("flush text edits");
+
+        assert_eq!(
+            service.persister.gc_run_count(),
+            0,
+            "routine text/pin persistence must not scan clipboard_thumbs"
+        );
+        assert!(orphan.exists(), "orphan remains untouched until an image is deleted/evicted");
+
+        // Deleting an image clip triggers async orphan-thumb GC on the background writer.
+        assert!(service.handle_action(&IslandAction::Shelf(ShelfAction::DeleteClipItem(
+            del_clip.id
+        ))));
+        service.flush_persistence().expect("flush image delete");
+        assert_eq!(service.persister.gc_run_count(), 1);
+        assert!(!to_delete.exists(), "deleted image thumb must be removed");
+        assert!(!orphan.exists(), "stale orphan thumb must be cleaned during image GC");
+        assert!(keep.exists(), "pinned/referenced image thumb must remain intact");
+
+        // Evicting an unpinned image clip via MAX_UNPINNED_CLIPS cap also triggers async GC.
+        assert!(
+            service
+                .record_clipboard_image(&to_evict.to_string_lossy(), "Evict", "NanoShot")
+                .is_some()
+        );
+        for i in 0..MAX_UNPINNED_CLIPS {
+            assert!(service.record_clipboard_text(&format!("fill-{i}"), "Code").is_some());
+        }
+        service.flush_persistence().expect("flush image eviction");
+        assert_eq!(service.persister.gc_run_count(), 2);
+        assert!(!to_evict.exists(), "evicted image thumb must be cleaned asynchronously");
+        assert!(keep.exists(), "pinned image thumb must survive eviction GC");
     }
 }

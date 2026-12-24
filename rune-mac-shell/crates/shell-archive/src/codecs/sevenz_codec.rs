@@ -27,7 +27,9 @@ use crate::model::{
     TestIssue, TestReport,
 };
 use crate::ops::queue::{CancelToken, PauseFlag, ProgressReporter};
-use crate::security::{check_zip_bomb, resolve_safe_extract_path};
+use crate::security::{
+    StreamBombGuard, check_zip_bomb, is_safe_symlink_target, resolve_safe_extract_path,
+};
 use crate::smart_extract::{ConflictResolution, plan_smart_extract, resolve_conflict_path};
 use crate::volumes::{MultiVolumeReader, SplitWriter};
 
@@ -74,7 +76,7 @@ pub fn open_sevenz_with_external(
                 raw_name_bytes: Vec::new(),
                 name_is_utf8: true,
                 is_dir: f.is_directory,
-                is_symlink: false,
+                is_symlink: sevenz_entry_is_symlink(f),
                 symlink_target: None,
                 size_bytes: f.size,
                 compressed_bytes: Some(f.compressed_size),
@@ -250,6 +252,9 @@ fn extract_sevenz_native(
         ..ExtractSummary::default()
     };
     let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut bomb_guard = options.zip_bomb_guard.then(|| {
+        StreamBombGuard::with_default_policy(path, index.stats.archive_file_bytes, target_dir)
+    });
     let mut abort_err: Option<ArchiveError> = None;
 
     let res = sz.for_each_entries(|entry, stream| {
@@ -259,6 +264,19 @@ fn extract_sevenz_native(
             Ok(t) => t,
             Err(e) => { abort_err = Some(e); return Ok(false); }
         };
+        if sevenz_entry_is_symlink(entry) {
+            let mut target_buf = String::new();
+            let _ = stream.take(4096).read_to_string(&mut target_buf);
+            if !is_safe_symlink_target(
+                target_dir,
+                target.parent().unwrap_or(target_dir),
+                target_buf.trim(),
+            ) {
+                summary.blocked_symlinks += 1;
+            }
+            progress.advance_item(&rel_str);
+            return Ok(true);
+        }
         if entry.is_directory {
             if let Err(e) = fs::create_dir_all(&target) { abort_err = Some(ArchiveError::Io(e)); return Ok(false); }
             summary.extracted_dirs += 1;
@@ -273,8 +291,19 @@ fn extract_sevenz_native(
                 return Ok(true);
             }
         };
+        let entry_comp = (!index.stats.is_solid && entry.compressed_size > 0).then_some(entry.compressed_size);
         if let Err(e) = write_stream_checked(
-            path, &write_path, stream, &mut buf, options.inherit_motw_zone, cancel, pause, progress, &mut summary,
+            path,
+            &write_path,
+            stream,
+            &mut buf,
+            options.inherit_motw_zone,
+            bomb_guard.as_mut(),
+            entry_comp,
+            cancel,
+            pause,
+            progress,
+            &mut summary,
         ) {
             abort_err = Some(e);
             return Ok(false);
@@ -640,6 +669,19 @@ fn is_external_fallback_candidate(err: &SevenZError) -> bool {
         }
         _ => false,
     }
+}
+
+fn sevenz_entry_is_symlink(entry: &SzEntry) -> bool {
+    if !entry.has_windows_attributes {
+        return false;
+    }
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFLNK: u32 = 0o120_000;
+    let win_reparse = (entry.windows_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    let unix_mode = entry.windows_attributes >> 16;
+    let unix_symlink = (unix_mode & S_IFMT) == S_IFLNK;
+    win_reparse || unix_symlink
 }
 
 fn sz_entry_mtime(entry: &SzEntry) -> i64 {

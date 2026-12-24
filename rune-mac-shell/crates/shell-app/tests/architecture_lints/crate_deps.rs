@@ -1,7 +1,8 @@
 use crate::*;
 
-/// Stage 6 Gate 1: Pure UI & design-system crates (`shell-ui`, `macos-kit`, `macos-kit-studio`)
-/// must stay 100% free of direct `windows*` dependencies and retain `#![forbid(unsafe_code)]`.
+/// Stage 6 Gate 1: Pure UI, design-system, and contract crates (`shell-ui`, `macos-kit`,
+/// `macos-kit-studio`, `shell-widget-ir`, `shell-widgets`, `shell-island-core`) must stay 100%
+/// free of direct `windows*` dependencies and retain `#![forbid(unsafe_code)]`.
 #[test]
 fn redline_pure_ui_crates_have_zero_windows_dependencies() {
     let crates_dir = workspace_crates_dir();
@@ -11,6 +12,7 @@ fn redline_pure_ui_crates_have_zero_windows_dependencies() {
         ("macos-kit-studio", "src/main.rs"),
         ("shell-widget-ir", "src/lib.rs"),
         ("shell-widgets", "src/lib.rs"),
+        ("shell-island-core", "src/lib.rs"),
     ];
 
     let mut violations = Vec::new();
@@ -211,6 +213,11 @@ fn redline_workspace_windows_version_alignment_and_manifest_hygiene() {
     let root_patches = parse_patch_keys(&root_toml);
     assert!(!vendor_patches.is_empty(), "expected [patch.crates-io] in vendor/rune/Cargo.toml");
     for k in vendor_patches {
+        // Wayland-only crate pruned from Windows `rune` features (`default-features = false`);
+        // keeping it in root `[patch.crates-io]` triggers an unused-patch warning on Windows.
+        if k == "sctk-adwaita" {
+            continue;
+        }
         if !root_patches.contains(&k) {
             violations.push(format!(
                 "rune-mac-shell/Cargo.toml [patch.crates-io] missing mirrored vendor/rune entry `{k}`"
