@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use macos_kit::{MacTheme, chrome::MacSidebarItem, icons::MacIcon};
 use macos_optical::{MacosOpticalElExt, ProgressiveBlurSpec};
-use rune::{Color, El, Icon, Live, ScrollFade, ScrollSpec, col, el};
+use rune::{Color, Cx, El, HelpLook, Icon, Live, ScrollFade, ScrollSpec, Shadow, Side, TextStyle, col, el};
 use shell_widget_ir::{SfSymbol, WidgetCategory};
 
 use crate::{
@@ -318,4 +318,29 @@ pub(super) fn gallery_navigation(s: &Gallery, theme: &MacTheme) -> El {
     }
     let island = crate::win_controls::settings_floating_sidebar_surface(panel, theme, 14.);
     sidebar.padding(8.).child(island)
+}
+
+/// Configures the macOS-style hover tooltip look for Widget Gallery & embedded NanoIsland preview.
+pub(super) fn configure_gallery_help_look(cx: &mut Cx<Gallery>, theme: &MacTheme) {
+    let tip_ink = if theme.dark { Color::WHITE } else { Color::BLACK };
+    cx.help_look(
+        HelpLook::system(theme.dark)
+            .fill(theme.window_bg())
+            .ink(theme.palette().label_primary)
+            .font(TextStyle::new(11.5, 510.0))
+            .padding(8.0, 4.0)
+            .ring(theme.hairline_dip(), tip_ink.alpha(0.18))
+            .radius(6.0)
+            .side(Side::Bottom)
+            .arrow(0.0)
+            .gap(5.0)
+            .delay(0.32)
+            .skip_delay(0.35)
+            .shadows([Shadow::core_animation(
+                0.0,
+                2.0,
+                5.0,
+                Color::BLACK.alpha(0.14),
+            )]),
+    );
 }

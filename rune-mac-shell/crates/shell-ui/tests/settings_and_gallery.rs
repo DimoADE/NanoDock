@@ -1397,7 +1397,7 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
 #[test]
 fn gallery_island_interactive_preview_page_flip_reorder_and_poll_idle() {
     use shell_ui::island::{
-        ISLAND_PAGE_CALENDAR, ISLAND_PAGE_MESSAGES, IslandPhase, IslandStyleMode,
+        ISLAND_PAGE_CALENDAR, IslandPhase, IslandStyleMode,
     };
     use shell_ui::popover::gallery_island::{GalleryIslandAction, GalleryIslandState};
 
@@ -1424,12 +1424,12 @@ fn gallery_island_interactive_preview_page_flip_reorder_and_poll_idle() {
     assert!(rt.find("gallery-island-cancel").is_some() && rt.find("gallery-island-save").is_some());
     assert!(rt.find("gallery-island-cat-media-icon").is_some());
 
-    // Clicking the real IM side-wing capsule expands the live NanoIsland directly onto IM Messages.
+    // Preview suppresses the external IM side-wing capsule so it never occludes preview chrome;
+    // clicking the real compact capsule expands the live NanoIsland smoothly.
     assert_eq!(rt.state.island_studio.live_island.phase, IslandPhase::Compact);
-    assert!(rt.find("island-im-side-wing").is_some());
-    click(&mut rt, "island-im-side-wing");
+    assert!(rt.find("island-im-side-wing").is_none());
+    click(&mut rt, "island-primary-shell");
     assert_eq!(rt.state.island_studio.live_island.phase, IslandPhase::Expanded);
-    assert_eq!(rt.state.island_studio.active_preview_page_id(), ISLAND_PAGE_MESSAGES);
 
     let mut t = 0.05;
     let step_poll = |rt: &mut Runtime<Gallery>, t: &mut f64, n: usize| {

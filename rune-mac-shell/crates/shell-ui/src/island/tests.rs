@@ -1431,3 +1431,48 @@ fn daozai_edge_wake_leave_debounce_and_external_focus_loss() {
     assert!(s.collapse_from_external_focus_loss());
     assert_eq!(s.phase, IslandPhase::Compact);
 }
+
+#[test]
+fn preview_suppresses_im_wing_clamps_narrow_expand_morph_and_fits_compact_slots() {
+    use super::bridge_layer::{MorphFrame, compute_expanded_layer_geom};
+
+    let mut s = NanoIslandState::new(NanoIslandConfig {
+        dock_mode: IslandDockMode::TopMenubarFusion,
+        ..Default::default()
+    });
+    s.canvas_size_dip = (392.0, 420.0);
+    s.menubar_safe_width_dip = Some(360.0);
+    s.suppress_im_side_wing = true;
+    s.v2.show_im_side_wing = true;
+    s.hub = crate::popover::gallery_island::demo_island_hub_snapshot(UiLocale::ZhCn);
+    s.sync_compact_width_target(true);
+
+    // 1. Suppressing IM side-wing hides the satellite capsule without mutating v2.show_im_side_wing.
+    assert!(s.v2.show_im_side_wing);
+    assert!(s.im_wing_rect_dip(392.0, 420.0).is_none());
+
+    // 2. Compact capsule width respects the preview stage safe budget.
+    let (cw, _) = s.compact_size_dip();
+    assert!(cw <= 360.0 + 1e-3, "compact width {cw} exceeded preview safe budget 360");
+
+    // 3. Expanding inside a narrow preview canvas (392 < 460) clamps expanded content layer width
+    //    to canvas width throughout the morph so content never clips left/right then snaps.
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(0.85);
+    let rect_mid = s.current_capsule_rect_dip(392.0, 420.0);
+    let morph_mid = MorphFrame::compute(&s, rect_mid[2], rect_mid[3]);
+    let ([ex, _ey, ew, _eh], _) = compute_expanded_layer_geom(&s, morph_mid);
+    assert!(
+        ew <= 392.0 + 1e-3,
+        "expanded layer width {ew} must clamp to preview canvas width 392"
+    );
+    assert!(
+        rect_mid[2] < 392.0 - 1.0,
+        "at expand_t=0.85 capsule should still be smoothly approaching 392 (got {})",
+        rect_mid[2]
+    );
+    assert!(
+        ex >= -(ew - rect_mid[2]) * 0.5 - 0.5,
+        "expanded layer x offset {ex} must remain centered relative to clamped target width"
+    );
+}

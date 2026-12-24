@@ -269,8 +269,10 @@ impl NanoIslandState {
         } else {
             (ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP)
         };
-        let (compact_w, compact_h) = self.compact_size_dip();
-        let (exp_w, exp_h) = self.expanded_size_dip();
+        let (raw_compact_w, raw_compact_h) = self.compact_size_dip();
+        let (raw_exp_w, raw_exp_h) = self.expanded_size_dip();
+        let (compact_w, compact_h) = (raw_compact_w.min(cw), raw_compact_h.min(ch));
+        let (exp_w, exp_h) = (raw_exp_w.min(cw), raw_exp_h.min(ch));
         let base_w = lerp(strip_w, compact_w, reveal_raw);
         let base_h = lerp(strip_h, compact_h, reveal_raw);
         let t_raw = self.expand_progress.value().clamp(0.0, 1.08);

@@ -71,6 +71,16 @@ impl DesktopWidgetsController {
         });
     }
 
+    fn present_gallery_window(rt: &Arc<ShellRuntime>, handle: &rune::AppHandle<Gallery>) {
+        crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
+        if let Some(hwnd) = shell_win32::own_app_hwnds_for_id(shell_win32::OWN_APP_ID_WIDGETS)
+            .into_iter()
+            .next()
+        {
+            rt.notify_stage_manager_own_app_shown(hwnd);
+        }
+    }
+
     pub fn open_gallery(&self, rt: &Arc<ShellRuntime>, nc: bool) {
         let Some(handle) = std::sync::OnceLock::get(&rt.widget_gallery) else {
             return;
@@ -86,7 +96,7 @@ impl DesktopWidgetsController {
                 tx.wake_after(Duration::ZERO);
             });
         }
-        crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
+        Self::present_gallery_window(rt, handle);
     }
 
     /// Opens the Widget Gallery directly on the Workshop / DIY Studio tab (e.g. from NanoIsland).
@@ -106,7 +116,7 @@ impl DesktopWidgetsController {
                 tx.wake_after(Duration::ZERO);
             });
         }
-        crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
+        Self::present_gallery_window(rt, handle);
     }
 
     /// Opens the Widget Gallery directly on the NanoIsland WYSIWYG configuration studio tab.
@@ -126,7 +136,7 @@ impl DesktopWidgetsController {
                 tx.wake_after(Duration::ZERO);
             });
         }
-        crate::state::window_focus::present_own_app_window(handle, shell_win32::OWN_APP_ID_WIDGETS);
+        Self::present_gallery_window(rt, handle);
     }
 
     pub fn gallery_snapshot(&self, rt: &Arc<ShellRuntime>, nc: bool) -> Gallery {

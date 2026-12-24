@@ -736,6 +736,8 @@ pub(super) fn init_live_island(
 ) -> NanoIslandState {
     let mut island = NanoIslandState::new(build_island_config(cfg, canvas_size.0));
     island.actually_flush = true;
+    island.suppress_im_side_wing = true;
+    island.menubar_safe_width_dip = Some((canvas_size.0 - 32.0).max(180.0));
     island.phase = IslandPhase::Compact;
     island.expand_progress.snap(0.0);
     island.show_lyrics_panel = false;
@@ -753,6 +755,7 @@ pub(super) fn init_live_island(
     hub.devices = demo_devices_snapshot(locale, cfg);
     island.set_hub_snapshot(hub);
     apply_settings_to_live_island(&mut island, cfg, None, locale, dark, reduced, blur_percent, canvas_size);
+    island.sync_compact_width_target(true);
     island
 }
 
@@ -777,6 +780,8 @@ pub(super) fn apply_settings_to_live_island(
         force_preview_page_visible(&mut island.v2, page_id);
     }
     island.actually_flush = true;
+    island.suppress_im_side_wing = true;
+    island.menubar_safe_width_dip = Some((canvas_size.0 - 32.0).max(180.0));
     island.blur_percent = blur_percent;
     island.oled_shift_dip = if cfg.oled_pixel_shift {
         compute_oled_shift_dip(2, true)

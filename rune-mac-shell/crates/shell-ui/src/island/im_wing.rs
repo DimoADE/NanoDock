@@ -84,7 +84,8 @@ pub fn unread_im_apps(s: &NanoIslandState) -> Vec<(&'static str, [u8; 3], u32)> 
 /// Returns `true` when the external IM unread side-wing capsule should be active & hit-testable.
 #[inline]
 pub fn should_show_im_side_wing(s: &NanoIslandState) -> bool {
-    s.v2.show_im_side_wing
+    !s.suppress_im_side_wing
+        && s.v2.show_im_side_wing
         && total_im_unread(s) > 0
         && !matches!(
             s.phase,

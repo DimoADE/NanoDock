@@ -321,16 +321,15 @@ impl StageManagerHandle {
 
     /// Notifies Stage Manager immediately after an in-process NanoDock application window finishes
     /// registering via `shell_win32::register_own_app_window`, eliminating the creation race where
-    /// Win32 emits `EVENT_OBJECT_SHOW` before Rune's `.on_window` callback registers the HWND.
+    /// Win32 emits `EVENT_OBJECT_SHOW` before Rune's `.on_window` callback registers the HWND or
+    /// before `SetForegroundWindow` transfers focus from the previous active window (which would
+    /// otherwise misclassify the newly opened own app window as background and cloak it into the
+    /// Stage Manager sidebar).
     pub fn notify_own_app_window_shown(&self, hwnd: isize) {
         if hwnd == 0 || !self.is_enabled() {
             return;
         }
-        self.post_if_active(BusEvent::WinShow(hwnd));
-        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
-        if fg == hwnd {
-            self.post_if_active(BusEvent::WinForeground(hwnd));
-        }
+        self.post_if_active(BusEvent::WinForeground(hwnd));
     }
 
     /// Notifies Stage Manager immediately when an in-process NanoDock application window closes.

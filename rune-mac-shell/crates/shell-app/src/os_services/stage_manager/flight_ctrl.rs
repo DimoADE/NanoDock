@@ -34,6 +34,16 @@ pub(super) struct CustomCardFlightSpec {
 /// frame (strictly after `!IsIconic`) or at this safety ceiling (relaxed to `650 ms` for iGPUs).
 pub const NON_PREWARMABLE_HOLD_MAX_MS: u64 = 650;
 
+/// Maximum hold ceiling (`80 ms`, matching v0.2.6) once a restored incoming window has already
+/// transitioned out of `IsIconic` so static windows that emit no new WGC frame do not freeze the
+/// landed flight cover for `650 ms` and pop abruptly on timeout.
+pub const POST_RESTORE_FRESH_FRAME_MAX_MS: u64 = 80;
+
+/// Maximum brief pre-takeoff hold (`64 ms`) for an outgoing `MinimizedFallback` flight card while
+/// async `SW_SHOWMINNOACTIVE` / `SC_MINIMIZE` finishes hiding the real desktop window, preventing
+/// the real window from lingering visible behind the shrinking 3D card.
+pub const OUTGOING_CLOAK_HOLD_MAX_MS: u64 = 64;
+
 /// Minimum wall-clock hold time (`32 ms`, ~2 frames at 60 Hz) after standard flight landing
 /// commit so high-refresh displays or burst ticks never drop the landed flight cover before DWM
 /// latches the uncloaked real window.
@@ -96,6 +106,9 @@ pub(super) struct ActiveFlightWindow {
     pub(super) was_minimized_fallback: bool,
     /// Optional `MinAnimateSuppressor` held throughout async restore until the cover releases.
     pub(super) restore_min_anim_guard: Option<MinAnimateSuppressor>,
+    /// Brief pre-takeoff hold deadline for an outgoing `MinimizedFallback` card while waiting for
+    /// `IsIconic(hwnd) == true` so the real window vanishes before the 3D card shrinks away.
+    pub(super) outgoing_cloak_hold_until: Option<Instant>,
 }
 
 /// Evaluates all in-flight 3D proxy transitions on `T4` (velocity-preserving reversal + WGC hold).
@@ -163,16 +176,35 @@ impl ActiveFlightController {
     }
 
     /// Clears `awaiting_restore` when a landed incoming window restored synchronously during
-    /// `reveal_incoming_group_atomically`, recording `restored_at = Some(now)` immediately.
+    /// `reveal_incoming_group_atomically`, recording `restored_at = Some(now)` immediately and
+    /// tightening `hold_until` to [`POST_RESTORE_FRESH_FRAME_MAX_MS`] so static windows hand off
+    /// crisply without a 650 ms frozen cover pop.
     pub(super) fn mark_restored_immediately(&mut self, hwnd: isize, now: Instant) {
         if let Some(f) = self
             .flights
             .iter_mut()
             .find(|f| f.hwnd == hwnd && f.is_incoming && f.finished_committed)
-            && f.awaiting_restore
         {
             f.awaiting_restore = false;
             f.restored_at = Some(now);
+            if let Some(dl) = f.hold_until {
+                let capped = now + Duration::from_millis(POST_RESTORE_FRESH_FRAME_MAX_MS);
+                f.hold_until = Some(dl.min(capped));
+            }
+        }
+    }
+
+    /// Holds an outgoing `MinimizedFallback` flight card at `t = 0.0` briefly (capped at
+    /// [`OUTGOING_CLOAK_HOLD_MAX_MS`]) until the target process finishes minimizing (`IsIconic`),
+    /// preventing residual real-window bleed-through behind the shrinking 3D card.
+    pub(super) fn mark_outgoing_awaiting_cloak(&mut self, hwnd: isize, now: Instant) {
+        if let Some(f) = self
+            .flights
+            .iter_mut()
+            .find(|f| f.hwnd == hwnd && !f.is_incoming && !f.finished_committed)
+        {
+            f.outgoing_cloak_hold_until =
+                Some(now + Duration::from_millis(OUTGOING_CLOAK_HOLD_MAX_MS));
         }
     }
 
@@ -269,6 +301,7 @@ impl ActiveFlightController {
                 existing.needs_post_restore_activate = false;
                 existing.was_minimized_fallback = false;
                 existing.restore_min_anim_guard = None;
+                existing.outgoing_cloak_hold_until = None;
                 let sp = Spring1D::flight_for_preset(
                     existing.spring.value,
                     card.card_index,
@@ -320,6 +353,7 @@ impl ActiveFlightController {
                 needs_post_restore_activate: false,
                 was_minimized_fallback: false,
                 restore_min_anim_guard: None,
+                outgoing_cloak_hold_until: None,
             });
         }
     }
@@ -362,6 +396,16 @@ impl ActiveFlightController {
 
         let mut pending_incoming_mons: HashMap<String, bool> = HashMap::new();
         for f in &mut self.flights {
+            if !f.is_incoming
+                && !f.finished_committed
+                && let Some(hold_dl) = f.outgoing_cloak_hold_until
+            {
+                if is_iconic(f.hwnd) || now >= hold_dl {
+                    f.outgoing_cloak_hold_until = None;
+                } else {
+                    continue;
+                }
+            }
             let mut moving = f.spring.tick(dt, reduce_motion);
             if moving
                 && !reduce_motion
@@ -446,10 +490,13 @@ impl ActiveFlightController {
                     continue;
                 }
                 if f.awaiting_restore {
-                    // Transitioned `IsIconic -> !IsIconic`: record `restored_at` and let the
-                    // orchestrator unfreeze WGC before checking for post-restore fresh frames.
+                    // Transitioned `IsIconic -> !IsIconic`: record `restored_at`, tighten the
+                    // post-restore cover ceiling to `POST_RESTORE_FRESH_FRAME_MAX_MS` (80 ms) so
+                    // static windows do not stall for 650 ms, and let the orchestrator unfreeze WGC.
                     f.awaiting_restore = false;
                     f.restored_at = Some(now);
+                    let post_cap = now + Duration::from_millis(POST_RESTORE_FRESH_FRAME_MAX_MS);
+                    f.hold_until = Some(dl.min(post_cap));
                     restored_from_iconic.push(RestoredIncomingWindow {
                         monitor: f.monitor.clone(),
                         hwnd: f.hwnd,

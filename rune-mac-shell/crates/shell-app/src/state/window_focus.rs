@@ -3,6 +3,7 @@
 /// so we never trigger `winit::force_window_active`'s synthetic `VK_LMENU | KEYEVENTF_EXTENDEDKEY`
 /// `SendInput` pulse (which can race with `Win` / `Win+E` keyboard hooks).
 pub(crate) fn present_window_handle<S: 'static>(handle: &rune::AppHandle<S>, hwnd: isize) {
+    shell_win32::allow_set_foreground_window_any();
     if hwnd != 0 && shell_win32::is_live_window(hwnd) {
         let _ = shell_win32::restore_window_preserve_others(hwnd);
         handle.show();

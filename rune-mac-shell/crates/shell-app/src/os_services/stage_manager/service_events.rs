@@ -723,10 +723,7 @@ fn execute_begin_flight(
     }
 
     launch_flight_pair(st, monitor, incoming_slot, incoming_hwnds, outgoing_hwnds, &policies, reduce_motion);
-    if !outgoing_hwnds.is_empty() {
-        st.pending_cloak_after_frame0
-            .push((monitor.to_string(), outgoing_hwnds.to_vec(), Instant::now()));
-    }
+    let mut cloaked_immediately = false;
 
     // Cover-then-cloak (先盖后藏): paint Frame 0 on StageFlightCanvasWindow & hide sidebar slot NOW.
     if let Some(m) = st.topo.iter().find(|t| t.device == monitor).cloned() {
@@ -741,16 +738,25 @@ fn execute_begin_flight(
         let u2 = render_monitor_sidebar(st, &m, dark, reduce_transparency, anchors);
         if u1 || u2 {
             st.gpu.commit_dcomp();
-            if !outgoing_hwnds.is_empty() && !reduce_motion {
+            if !outgoing_hwnds.is_empty() && !reduce_motion && u1 {
                 // Ensure DWM has composited Frame 0 of the flight overlay onto the screen
-                // before any outgoing real window is cloaked (zero black/empty-frame gap).
+                // before cloaking outgoing real windows, then cloak immediately so the real
+                // window never lingers behind the shrinking 3D card.
                 unsafe {
                     let _ = DwmFlush();
                 }
                 let presented_at = Instant::now();
-                if let Some((_, _, armed_at)) = st.pending_cloak_after_frame0.last_mut() {
-                    *armed_at = presented_at;
+                for &h in outgoing_hwnds {
+                    if !st.engine.is_hwnd_in_active_stage(h) {
+                        let _ = cloak_and_freeze_if_minimized(st, h);
+                        if st.cloaks.is_minimized_fallback(h)
+                            && !unsafe { IsIconic(HWND(h as *mut c_void)).as_bool() }
+                        {
+                            st.flights.mark_outgoing_awaiting_cloak(h, presented_at);
+                        }
+                    }
                 }
+                cloaked_immediately = true;
             }
         }
     }
@@ -759,6 +765,9 @@ fn execute_begin_flight(
             let _ = cloak_and_freeze_if_minimized(st, h);
         }
         st.pending_cloak_after_frame0.retain(|(m, _, _)| m != monitor);
+    } else if !outgoing_hwnds.is_empty() && !cloaked_immediately {
+        st.pending_cloak_after_frame0
+            .push((monitor.to_string(), outgoing_hwnds.to_vec(), Instant::now()));
     }
     st.mark_monitor_dirty(monitor);
 }
@@ -853,10 +862,9 @@ fn handle_overlay_yield_changed(
     }
 }
 
-/// Minimum delay (`32 ms`, ~2 refresh cycles at 60 Hz) after Frame 0 presentation before
-/// cloaking outgoing real windows so integrated GPUs whose single-frame latency exceeds 16 ms
-/// never hide the real window before the flight overlay is visibly latched on screen.
-const FRAME0_CLOAK_DELAY: Duration = Duration::from_millis(32);
+/// Fallback delay (`16 ms`, matching v0.2.6) when Frame 0 did not synchronously render during
+/// `execute_begin_flight` before cloaking outgoing real windows.
+const FRAME0_CLOAK_DELAY: Duration = Duration::from_millis(16);
 
 pub(super) fn drain_pending_cloaks_after_frame0(st: &mut OrchestratorState, now: Instant) {
     if st.pending_cloak_after_frame0.is_empty() {

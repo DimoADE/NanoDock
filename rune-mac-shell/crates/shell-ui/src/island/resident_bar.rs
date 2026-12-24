@@ -90,14 +90,14 @@ fn estimate_horizontal_slot_width(s: &NanoIslandState, kind: IslandResidentKind)
             let n = usize::from(p.camera_active) + usize::from(p.mic_active) + usize::from(p.screen_share_active);
             (n > 0).then_some(8.0 + n as f32 * 10.5)
         }
-        IslandResidentKind::ImUnread => (!s.v2.show_im_side_wing && total_im_unread(s) > 0).then_some(38.0),
-        IslandResidentKind::LiveActivity => (s.v2.show_resident_live_activity && !s.hub.live_activities.is_empty()).then_some(62.0),
+        IslandResidentKind::ImUnread => (!s.v2.show_im_side_wing && total_im_unread(s) > 0).then_some(44.0),
+        IslandResidentKind::LiveActivity => (s.v2.show_resident_live_activity && !s.hub.live_activities.is_empty()).then_some(74.0),
         IslandResidentKind::MediaLyric => {
             if is_lyric_takeover_active(s) {
                 Some(LYRIC_TAKEOVER_SLOT_W_DIP)
             } else if s.v2.show_resident_music_wave && s.media.as_ref().is_some_and(|m| m.playing) {
                 let has_thumb = s.media.as_ref().is_some_and(|m| m.thumbnail.is_some());
-                Some(if has_thumb { 44.0 } else { 22.0 })
+                Some(if has_thumb { 46.0 } else { 24.0 })
             } else {
                 None
             }
@@ -108,31 +108,31 @@ fn estimate_horizontal_slot_width(s: &NanoIslandState, kind: IslandResidentKind)
             }
             let has_lunar = s.v2.show_resident_lunar
                 && (!s.hub.lunar_short.trim().is_empty() || !s.hub.daily.lunar.month_day_text.trim().is_empty());
-            Some(if has_lunar { 78.0 } else { 42.0 })
+            Some(if has_lunar { 94.0 } else { 44.0 })
         }
-        IslandResidentKind::Weather => (s.v2.show_resident_weather && !s.hub.weather_text.trim().is_empty()).then_some(42.0),
-        IslandResidentKind::Focus => (s.v2.show_resident_focus && !s.hub.focus_remaining_text.trim().is_empty()).then_some(46.0),
+        IslandResidentKind::Weather => (s.v2.show_resident_weather && !s.hub.weather_text.trim().is_empty()).then_some(48.0),
+        IslandResidentKind::Focus => (s.v2.show_resident_focus && !s.hub.focus_remaining_text.trim().is_empty()).then_some(58.0),
         IslandResidentKind::Performance => {
             if !s.v2.show_resident_performance {
                 return None;
             }
             let has_perf = s.v2.enable_performance || s.hub.perf.cpu_percent > 0.0;
             let has_net = s.config.show_network_speed && (s.network.is_some() || s.hub.perf.down_kbps > 0.0);
-            (has_perf || has_net).then_some(if has_perf && has_net { 88.0 } else { 54.0 })
+            (has_perf || has_net).then_some(if has_perf && has_net { 122.0 } else { 64.0 })
         }
         IslandResidentKind::AiQuota => {
             if !s.v2.show_resident_ai {
                 return None;
             }
             let n = s.hub.ai.quotas.iter().filter(|q| q.pin_on_resident_bar).take(3).count();
-            (n > 0).then_some(n as f32 * 34.0 + n.saturating_sub(1) as f32 * 4.0)
+            (n > 0).then_some(8.0 + n as f32 * 38.0 + n.saturating_sub(1) as f32 * 4.0)
         }
         IslandResidentKind::Bluetooth => {
             if !s.v2.show_resident_bluetooth {
                 return None;
             }
             let n = s.hub.devices.wireless_devices.iter().filter(|d| d.pin_on_resident_bar && d.connected).take(2).count();
-            (n > 0).then_some(n as f32 * 38.0 + n.saturating_sub(1) as f32 * 4.0)
+            (n > 0).then_some(8.0 + n as f32 * 40.0 + n.saturating_sub(1) as f32 * 4.0)
         }
     }
 }

@@ -2,9 +2,12 @@
 
 use macos_kit::MacIcon;
 use macos_optical::{LiquidBridgeSpec, MacosOpticalElExt, smooth_k_for_gap_dip_with_max};
-use rune::{Cx, El, KeyEvent, Spring, TextStyle, Transition, col, el, icon, row, text};
+use rune::{
+    Color, Cx, El, HelpLook, KeyEvent, Shadow, Side, Spring, TextStyle, Transition, col, el, icon,
+    row, text,
+};
 
-use crate::colors::{IslandPalette, island_palette_for_style_tinted};
+use crate::colors::{IslandPalette, island_palette_for_style_tinted, tooltip_fill};
 
 use super::capsule::{
     apply_skin_bridge_palette, is_liquid_bridge_covering_main,
@@ -487,7 +490,12 @@ pub(super) fn compute_compact_layer_geom(
     s: &NanoIslandState,
     m: MorphFrame,
 ) -> ([f32; 4], f32) {
-    let (target_cw, target_ch) = s.compact_size_dip();
+    let (canvas_w, canvas_h) = (
+        s.canvas_size_dip.0.max(1.0),
+        s.canvas_size_dip.1.max(1.0),
+    );
+    let (raw_cw, raw_ch) = s.compact_size_dip();
+    let (target_cw, target_ch) = (raw_cw.min(canvas_w), raw_ch.min(canvas_h));
     let (cw, ch) = if s.reduce_motion || (m.reveal_t >= 0.995 && m.expand_t <= 0.005) {
         (m.w, m.h)
     } else {
@@ -514,7 +522,15 @@ pub(super) fn compute_expanded_layer_geom(
     s: &NanoIslandState,
     m: MorphFrame,
 ) -> ([f32; 4], f32) {
-    let (target_ew, target_eh) = s.expanded_size_dip();
+    let (canvas_w, canvas_h) = (
+        s.canvas_size_dip.0.max(1.0),
+        s.canvas_size_dip.1.max(1.0),
+    );
+    let (raw_ew, raw_eh) = s.expanded_size_dip();
+    // Clamp the expanded content target to the same canvas ceiling as `current_capsule_rect_dip`
+    // so narrow preview hosts (e.g. Widget Gallery) never lay out a wider inner card during
+    // morphing and jump into place at `expand_t >= 0.995`.
+    let (target_ew, target_eh) = (raw_ew.min(canvas_w), raw_eh.min(canvas_h));
     let (ew, eh) = if s.reduce_motion || m.expand_t >= 0.995 {
         (m.w, m.h)
     } else {
@@ -701,7 +717,44 @@ fn render_unified_primary_shell(
     )
 }
 
+/// Configures the crisp tooltip look for NanoIsland header action icons and controls.
+fn configure_island_help_look(s: &NanoIslandState, cx: &mut Cx<NanoIslandState>) {
+    let dark = s.effective_dark();
+    let palette = island_palette_for_style_tinted(
+        dark,
+        s.config.style_mode,
+        s.reduce_transparency,
+        s.hub.album_accent_rgb,
+    );
+    let fill = if s.reduce_transparency {
+        palette.surface_bg
+    } else {
+        tooltip_fill(dark)
+    };
+    cx.help_look(
+        HelpLook::system(dark)
+            .fill(fill)
+            .ink(palette.text_primary)
+            .font(TextStyle::new(11.0, 540.0))
+            .padding(8.0, 4.0)
+            .ring(1.0, palette.surface_border)
+            .radius(6.0)
+            .side(Side::Bottom)
+            .arrow(0.0)
+            .gap(5.0)
+            .delay(0.32)
+            .skip_delay(0.35)
+            .shadows([Shadow::core_animation(
+                0.0,
+                2.0,
+                6.0,
+                Color::BLACK.alpha(if dark { 0.32 } else { 0.14 }),
+            )]),
+    );
+}
+
 /// Rune window entry adapter matching `fn(&NanoIslandState, &mut Cx<NanoIslandState>) -> El`.
-pub fn nano_island_window_view(s: &NanoIslandState, _cx: &mut Cx<NanoIslandState>) -> El {
+pub fn nano_island_window_view(s: &NanoIslandState, cx: &mut Cx<NanoIslandState>) -> El {
+    configure_island_help_look(s, cx);
     nano_island_view(s)
 }

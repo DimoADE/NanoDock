@@ -4,8 +4,11 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Shell::NOTIFYICON_VERSION_4;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_NULL,
@@ -16,11 +19,9 @@ use crate::tray_popup_detector::compute_tray_popup_anchor_origin;
 use crate::window_tracker::{ScreenRectPx, WindowFilterInput, focus_window_hwnd, is_taskbar_eligible_window};
 use crate::{Result, ShellWin32Error};
 
-use super::super::core::{probe_toolbar_metadata, relay_tray_click_via_explorer_toolbar};
+use super::super::core::relay_tray_click_via_explorer_toolbar;
 use super::super::enumerate::{
-    classify_tray_helper_window_meta, collect_process_windows, is_plumbing_window_class,
-    probe_notify_icon_hwnd_rect, read_hwnd_class, resolve_owner_from_candidates,
-    snapshot_running_processes,
+    collect_process_windows, is_plumbing_window_class, read_hwnd_class,
 };
 use super::super::popup_guard::{
     collect_tray_entry_tree_pids, enumerate_live_tray_popups_filtered, force_grant_tray_foreground,
@@ -30,16 +31,18 @@ use super::super::popup_guard::{
 };
 use super::super::types::{
     TrayClickKind, TrayIconEntry, classify_explorer_allowlisted_guid,
-    open_explorer_allowlisted_fallback, parse_guid_str, resolve_notify_icon_exe_path,
+    open_explorer_allowlisted_fallback,
 };
 use super::super::uia::try_invoke_tray_icon_uia;
 use super::callbacks::{
-    is_pid_uipi_restricted, lookup_learned_rect_query_owner, lookup_verified_tray_callback,
-    probe_uipi_tray_callback, record_forwarded_tray_target, record_verified_tray_callback,
+    is_pid_uipi_restricted, record_forwarded_tray_target, record_verified_tray_callback,
 };
 use super::protocol::{
-    normalize_tray_protocol_version, pack_tray_click_messages_with_anchor,
-    synthesize_click_anchor_rect,
+    pack_tray_click_messages_with_anchor, synthesize_click_anchor_rect,
+};
+use super::resolve::{
+    PreparedClickTarget, collect_pre_click_baseline_visible, resolve_click_target_entry,
+    supplement_live_owner_metadata,
 };
 
 /// Focuses an already-live main window belonging to `pids` without launching a new process.
@@ -221,208 +224,194 @@ pub(super) fn has_observable_tray_click_reaction(
     snapshot_tray_visible_hwnds_with_pids(tree_pids) != *baseline_visible
 }
 
-/// Resolves live tray callback metadata (`hwnd`, `uid`, `callback_message`, `version`, and
-/// `ToolbarWindow32` coordinates) without running a desktop-wide `TaskbarCreated` broadcast.
-fn resolve_live_tray_wake_target(item: &TrayIconEntry) -> (TrayIconEntry, bool, Vec<u32>, u32, bool) {
-    let resolved_exe = resolve_notify_icon_exe_path(&item.exe_name);
-    let parsed_guid = item.guid.as_deref().and_then(parse_guid_str);
-    let mut effective = item.clone();
-    if (effective.hwnd == 0
-        || !unsafe { IsWindow(Some(HWND(effective.hwnd as *mut c_void))) }.as_bool())
-        && let Some((learned_hwnd, learned_uid)) = lookup_learned_rect_query_owner(&effective.id)
-    {
-        effective.hwnd = learned_hwnd;
-        if effective.uid == 0 {
-            effective.uid = learned_uid;
+fn post_wake_click_messages(
+    hwnd: HWND,
+    effective: &TrayIconEntry,
+    kind: TrayClickKind,
+    cur_pt: (i32, i32),
+) -> (bool, bool) {
+    let messages = pack_tray_click_messages_with_anchor(effective, kind, cur_pt, cur_pt);
+    let mut all_ok = true;
+    let mut access_denied = false;
+    for msg in messages {
+        if let Err(err) = unsafe {
+            PostMessageW(
+                Some(hwnd),
+                msg.message,
+                WPARAM(msg.wparam),
+                LPARAM(msg.lparam),
+            )
+        } {
+            all_ok = false;
+            access_denied = err.code() == ERROR_ACCESS_DENIED.into();
+            break;
         }
     }
-
-    let mut callback_verified = false;
-    let mut version_verified = false;
-    if let Some((v_cb, v_ver, v_ver_ok)) = lookup_verified_tray_callback(&effective) {
-        effective.callback_message = v_cb;
-        if v_ver != 0 || v_ver_ok {
-            effective.version = v_ver;
-        }
-        callback_verified = true;
-        version_verified = v_ver_ok;
-    }
-    effective.version = normalize_tray_protocol_version(effective.version);
-    version_verified |= effective.version != 0;
-
-    let mut pids = Vec::new();
-    if !resolved_exe.as_os_str().is_empty() {
-        let proc_map = snapshot_running_processes();
-        pids = proc_map.find_pids(&resolved_exe);
-    }
-
-    let hwnd_alive = effective.hwnd != 0
-        && unsafe { IsWindow(Some(HWND(effective.hwnd as *mut c_void))) }.as_bool();
-    if !hwnd_alive && !pids.is_empty() && classify_explorer_allowlisted_guid(item.guid.as_deref()).is_none() {
-        let pid_set: HashSet<u32> = pids.iter().copied().collect();
-        let win_map = collect_process_windows(&pid_set);
-        let uid_probe = (effective.uid != 0).then_some(effective.uid);
-        if let Some(found) = resolve_owner_from_candidates(&pids, uid_probe, parsed_guid, &win_map) {
-            effective.hwnd = found.hwnd;
-            effective.uid = found.uid;
-            super::resolve::apply_helper_class_meta(
-                &mut effective,
-                callback_verified,
-                &mut version_verified,
-                found.callback_message,
-                found.version,
-                found.authoritative_class,
-            );
-        }
-    }
-
-    let mut target_pid: u32 = 0;
-    let mut target_uipi = false;
-    if effective.hwnd != 0
-        && unsafe { IsWindow(Some(HWND(effective.hwnd as *mut c_void))) }.as_bool()
-    {
-        let hwnd = HWND(effective.hwnd as *mut c_void);
-        if !callback_verified || !version_verified || effective.source_toolbar_hwnd == 0 {
-            if effective.uid == 0
-                && let Some(verified_uid) = probe_notify_icon_hwnd_rect(hwnd, None)
-            {
-                effective.uid = verified_uid;
-            }
-            if let Some(meta) = probe_toolbar_metadata(effective.hwnd, effective.uid) {
-                if meta.callback_message != 0 && !callback_verified {
-                    effective.callback_message = meta.callback_message;
-                    callback_verified = true;
-                }
-                if !version_verified {
-                    effective.version = normalize_tray_protocol_version(meta.version);
-                }
-                if meta.source_toolbar_hwnd != 0 && meta.toolbar_command_id != 0 {
-                    effective.source_toolbar_hwnd = meta.source_toolbar_hwnd;
-                    effective.toolbar_command_id = meta.toolbar_command_id;
-                }
-                if callback_verified {
-                    record_verified_tray_callback(
-                        &effective.id,
-                        effective.hwnd,
-                        effective.uid,
-                        effective.callback_message,
-                        effective.version,
-                        true,
-                    );
-                }
-            } else if !callback_verified {
-                let cls = read_hwnd_class(hwnd);
-                if let Some((_, cb_msg, def_ver, is_auth)) =
-                    classify_tray_helper_window_meta(&cls, false, false, 0, 0)
-                {
-                    super::resolve::apply_helper_class_meta(
-                        &mut effective,
-                        callback_verified,
-                        &mut version_verified,
-                        cb_msg,
-                        def_ver,
-                        is_auth,
-                    );
-                }
-            }
-        }
-
+    if all_ok {
         unsafe {
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
-        }
-        if target_pid != 0 && !pids.contains(&target_pid) {
-            pids.push(target_pid);
-        }
-        target_uipi = is_pid_uipi_restricted(target_pid);
-        if target_uipi
-            && !callback_verified
-            && let Some(cb) = probe_uipi_tray_callback(hwnd, effective.uid)
-        {
-            effective.callback_message = cb;
-            callback_verified = true;
-            record_verified_tray_callback(
-                &effective.id,
-                effective.hwnd,
-                effective.uid,
-                cb,
-                effective.version,
-                false,
-            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         }
     }
+    (all_ok, access_denied)
+}
 
-    (effective, callback_verified, pids, target_pid, target_uipi)
+fn wait_for_wake_click_reaction(
+    owner_hwnd: HWND,
+    initial_fg: HWND,
+    tree_pids: &HashSet<u32>,
+    baseline_visible: &HashSet<isize>,
+    steps_ms: &[u64],
+) -> bool {
+    for &ms in steps_ms {
+        thread::sleep(Duration::from_millis(ms));
+        if has_observable_tray_click_reaction(
+            owner_hwnd,
+            initial_fg,
+            tree_pids,
+            baseline_visible,
+            true,
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Sends a silent wake click (`LeftClick` or `DoubleClick`) to a running app's system tray icon
 /// without warping the physical mouse cursor (`SetCursorPos`) or spawning any new process.
 ///
-/// Honors `force_grant_tray_foreground`, V3/V4 `NIN_SELECT` packing, and automatic UIPI
-/// `ERROR_ACCESS_DENIED` relay via `explorer.exe`'s `ToolbarWindow32` (falling back to UIA on
-/// `LeftClick` when no `ToolbarWindow32` button exists). Returns `Ok(true)` when the wake signal
-/// was delivered.
+/// Mirrors the full target/callback resolution and protocol escalation of anchored tray clicks
+/// (`resolve_click_target_entry` + `supplement_live_owner_metadata`, `force_grant_tray_foreground`,
+/// V3/V4 `NIN_SELECT` packing with automatic unknown-version V4 replay, UIA `NotifyIconView`
+/// invocation, and Explorer `ToolbarWindow32` relay) so close-to-tray apps such as WeChat 4.x
+/// wake as reliably from the Dock as from clicking their tray icon directly.
 pub fn send_tray_wake_click(item: &TrayIconEntry, kind: TrayClickKind) -> Result<bool> {
     if !matches!(kind, TrayClickKind::LeftClick | TrayClickKind::DoubleClick) {
         return Err(ShellWin32Error::InvalidState(
             "send_tray_wake_click only supports LeftClick or DoubleClick".into(),
         ));
     }
-    let (effective, callback_verified, pids, target_pid, target_uipi) =
-        resolve_live_tray_wake_target(item);
+
+    let initial_fg = unsafe { GetForegroundWindow() };
+    let PreparedClickTarget {
+        mut effective,
+        mut pids,
+        mut callback_verified,
+        mut version_verified,
+        mut authoritative_class,
+        ..
+    } = resolve_click_target_entry(item);
 
     let hwnd_alive = effective.hwnd != 0
         && unsafe { IsWindow(Some(HWND(effective.hwnd as *mut c_void))) }.as_bool();
-    if hwnd_alive && effective.callback_message != 0 {
+
+    if hwnd_alive {
         let hwnd = HWND(effective.hwnd as *mut c_void);
+        let (target_pid, baseline_visible, target_uipi) = supplement_live_owner_metadata(
+            &mut effective,
+            hwnd,
+            &mut pids,
+            &mut callback_verified,
+            &mut version_verified,
+            &mut authoritative_class,
+        );
         let mut tree_pids = collect_tray_entry_tree_pids(&effective);
         for &p in &pids {
             if p != 0 {
                 tree_pids.insert(p);
             }
         }
-        let _ = force_grant_tray_foreground(hwnd, target_pid, &tree_pids);
-        record_forwarded_tray_target(effective.hwnd, &effective.id);
 
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
-        let cur_pt = (pt.x, pt.y);
-        let messages = pack_tray_click_messages_with_anchor(&effective, kind, cur_pt, cur_pt);
-        let mut all_ok = true;
-        let mut access_denied = false;
-        for msg in messages {
-            if let Err(err) = unsafe {
-                PostMessageW(
-                    Some(hwnd),
-                    msg.message,
-                    WPARAM(msg.wparam),
-                    LPARAM(msg.lparam),
-                )
-            } {
-                all_ok = false;
-                access_denied = err.code() == ERROR_ACCESS_DENIED.into();
-                break;
-            }
-        }
-        if all_ok {
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            }
+        // When the callback message is still unverified and either UIPI-restricted or not an
+        // authoritative framework helper class, prefer Explorer's UIA NotifyIconView on LeftClick
+        // (same priority as anchored tray clicks, since Explorer knows the exact callback & version).
+        if !callback_verified
+            && (target_uipi || !authoritative_class)
+            && kind == TrayClickKind::LeftClick
+            && try_invoke_tray_icon_uia(&effective, TrayClickKind::LeftClick)
+        {
             return Ok(true);
         }
-        if access_denied || target_uipi {
-            match relay_tray_click_via_explorer_toolbar(&effective, kind) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                Err(err) => {
-                    crate::logger::log_warn(format!(
-                        "tray wake UIPI relay failed id={} err={err}",
-                        effective.id
-                    ));
+
+        if effective.callback_message != 0 {
+            let _ = force_grant_tray_foreground(hwnd, target_pid, &tree_pids);
+            record_forwarded_tray_target(effective.hwnd, &effective.id);
+
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let cur_pt = (pt.x, pt.y);
+            let (all_ok, access_denied) = post_wake_click_messages(hwnd, &effective, kind, cur_pt);
+
+            if all_ok {
+                if wait_for_wake_click_reaction(
+                    hwnd,
+                    initial_fg,
+                    &tree_pids,
+                    &baseline_visible,
+                    &[25, 35],
+                ) {
+                    return Ok(true);
+                }
+
+                // Unknown `uVersion` (`!version_verified && version == 0`, common for Qt5/WeChat 4.x
+                // or Electron apps launched before NanoDock): replay once in V4 packing and persist
+                // V4 verification if the owner responds.
+                if !version_verified && effective.version == 0 {
+                    let mut v4_entry = effective.clone();
+                    v4_entry.version = NOTIFYICON_VERSION_4;
+                    let _ = force_grant_tray_foreground(hwnd, target_pid, &tree_pids);
+                    let (v4_ok, _) = post_wake_click_messages(hwnd, &v4_entry, kind, cur_pt);
+                    if v4_ok
+                        && wait_for_wake_click_reaction(
+                            hwnd,
+                            initial_fg,
+                            &tree_pids,
+                            &baseline_visible,
+                            &[30, 40],
+                        )
+                    {
+                        record_verified_tray_callback(
+                            &effective.id,
+                            effective.hwnd,
+                            effective.uid,
+                            effective.callback_message,
+                            NOTIFYICON_VERSION_4,
+                            true,
+                        );
+                        return Ok(true);
+                    }
+                }
+
+                // Direct callback produced no visible reaction: escalate to Explorer UIA / Toolbar
+                // relay (mirroring `forward_tray_click_with_anchor`) before reporting delivery.
+                if kind == TrayClickKind::LeftClick
+                    && try_invoke_tray_icon_uia(&effective, TrayClickKind::LeftClick)
+                {
+                    return Ok(true);
+                }
+                if let Ok(true) = relay_tray_click_via_explorer_toolbar(&effective, kind) {
+                    return Ok(true);
+                }
+                return Ok(true);
+            }
+
+            if access_denied || target_uipi {
+                match relay_tray_click_via_explorer_toolbar(&effective, kind) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(err) => {
+                        crate::logger::log_warn(format!(
+                            "tray wake UIPI relay failed id={} err={err}",
+                            effective.id
+                        ));
+                    }
                 }
             }
         }
+    } else {
+        let _ = collect_pre_click_baseline_visible(&effective, &pids);
     }
 
     if (kind == TrayClickKind::LeftClick || !callback_verified)

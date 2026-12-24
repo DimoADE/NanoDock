@@ -69,6 +69,9 @@ pub struct NanoIslandState {
     pub system_hud: Option<IslandSystemHudActivity>,
     pub mounted_cards: Vec<IslandPluginCard>,
     pub im_app_icons: HashMap<shell_island_core::ImAppKind, rune::Pixels>,
+    /// Suppresses the external IM side-wing capsule (used by the Widget Gallery preview stage so
+    /// the satellite pill never occludes preview chrome while keeping user settings intact).
+    pub suppress_im_side_wing: bool,
     pub bridge_drag: Option<IslandBridgeDragState>,
     pub waveform_phase: f32,
     pub canvas_size_dip: (f32, f32),
@@ -144,6 +147,7 @@ impl NanoIslandState {
             system_hud: None,
             mounted_cards: Vec::new(),
             im_app_icons: HashMap::new(),
+            suppress_im_side_wing: false,
             bridge_drag: None,
             waveform_phase: 0.0,
             canvas_size_dip: (420.0, 240.0),

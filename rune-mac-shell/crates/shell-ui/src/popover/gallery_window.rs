@@ -2,7 +2,7 @@
 pub use super::gallery_island_preview::gallery_poll;
 use super::{
     gallery_island::{GalleryIslandState, render_gallery_island_pane},
-    gallery_window_nav::{gallery_navigation, gallery_preview_stage_shell},
+    gallery_window_nav::{configure_gallery_help_look, gallery_navigation, gallery_preview_stage_shell},
     gallery_workshop::{WorkshopState, render_workshop_pane},
     widget_gallery::localized_size_label,
     widget_gallery_grid::render_widget_preview_card_styled,
@@ -940,6 +940,7 @@ pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
         reduce_transparency: s.reduced,
         ..Default::default()
     };
+    configure_gallery_help_look(cx, &theme);
     let strings = s.locale.strings();
     let content = if s.island_studio.active {
         render_gallery_island_pane(s, (width - SIDEBAR_W).max(320.), body_h, &theme)
