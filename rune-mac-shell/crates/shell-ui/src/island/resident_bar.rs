@@ -952,7 +952,7 @@ const fn slot_label(locale: UiLocale, kind: IslandResidentKind) -> &'static str 
         IslandResidentKind::Clock => ("时钟", "時鐘", "Clock"),
         IslandResidentKind::Weather => ("天气", "天氣", "Weather"),
         IslandResidentKind::AiQuota => ("AI 额度", "AI 額度", "AI Quota"),
-        IslandResidentKind::MediaLyric => ("媒体与歌词", "媒體與歌詞", "Media & Lyrics"),
+        IslandResidentKind::MediaLyric => ("媒体", "媒體", "Media"),
         IslandResidentKind::Focus => ("专注计时", "專注計時", "Focus Timer"),
         IslandResidentKind::Performance => ("性能监控", "效能監控", "Performance"),
         IslandResidentKind::Bluetooth => ("无线电量", "無線電量", "Wireless Battery"),

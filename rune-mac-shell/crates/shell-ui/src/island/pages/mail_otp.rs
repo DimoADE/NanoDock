@@ -15,7 +15,7 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-use super::press_hub_action;
+use super::{press_hub_action, wheel_scroll_list};
 
 const MAX_MAIL_ROWS: usize = 16;
 const MAX_DETAIL_PARAGRAPHS: usize = 16;
@@ -209,7 +209,9 @@ fn render_detail_view(detail: &MailDetail, locale: UiLocale, palette: &IslandPal
     let mut body_col = col()
         .key("island-mail-detail-body-scroll")
         .w_full().grow(1.0).min_h(0.0).px(4.0).gap(4.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .hit()
+        .on_wheel_handler(wheel_scroll_list("island-mail-detail-body-scroll"));
     if detail.paragraphs.is_empty() {
         body_col = body_col.child(
             text(loc4(locale, "暂无可显示的安全正文内容", "尚無可顯示的安全正文內容", "暫無可顯示的安全正文內容", "No safe text content available"))
@@ -381,6 +383,8 @@ fn render_mail_list_view(
         .min_w(0.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
+        .hit()
+        .on_wheel_handler(wheel_scroll_list("island-mail-list-scroll"))
         .child(list)
 }
 

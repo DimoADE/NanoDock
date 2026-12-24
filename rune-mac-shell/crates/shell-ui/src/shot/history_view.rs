@@ -23,6 +23,7 @@ use super::copy::shot_copy;
 use super::state::{
     ShotHistoryItemView, ShotHistoryState, apply_shot_history_surface_material, build_shot_theme,
 };
+use super::subwindow_state::{is_recording_history_item, split_history_media_badge};
 
 /// Outer continuous corner radius of the right-docked history rail (`20 - 8 = 12` concentric rows).
 pub const HISTORY_RAIL_RADIUS_DIP: f32 = 20.0;
@@ -351,7 +352,39 @@ fn build_thumbnail(
         );
     }
 
-    if show_flat_badge {
+    if let Some(media_badge) = split_history_media_badge(&item.resolution_label).1 {
+        thumb = thumb
+            .child(
+                el().key(format!("shot-hist-play-badge-{}", item.id))
+                    .pin(Some((h - 22.0) * 0.5), None, None, Some((w - 22.0) * 0.5))
+                    .size(22.0, 22.0)
+                    .radius(11.0)
+                    .center()
+                    .fill(pal.pin_hud_bg)
+                    .border(0.75, pal.selection_border)
+                    .a11y_hidden()
+                    .child(icon(&MacIcon::PLAY, 10.0).color(pal.pin_hud_fg)),
+            )
+            .child(
+                row()
+                    .key(format!("shot-hist-media-badge-{}", item.id))
+                    .pin(None, Some(4.0), Some(4.0), None)
+                    .h(16.0)
+                    .px(5.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(pal.pin_hud_bg)
+                    .a11y_hidden()
+                    .child(
+                        text(media_badge.to_owned())
+                            .font(
+                                MacTypography::single_line(MacTextRole::Caption2, true)
+                                    .tabular_nums(),
+                            )
+                            .color(pal.pin_hud_fg),
+                    ),
+            );
+    } else if show_flat_badge {
         thumb = thumb.child(
             row()
                 .key(format!("shot-hist-flat-badge-{}", item.id))
@@ -391,6 +424,7 @@ fn build_nested_annotated_row(
     let id_hover = child.id.clone();
     let id_select = child.id.clone();
     let id_ctx = child.id.clone();
+    let is_recording = is_recording_history_item(child);
 
     let label = format!("{}{}", copy.history_annotated_item_prefix, display_index);
 
@@ -415,6 +449,9 @@ fn build_nested_annotated_row(
         .on_press(move |st: &mut ShotHistoryState| {
             st.close_item_menu();
             st.selected_id = Some(id_select.clone());
+            if is_recording && let Some(cb) = &st.callbacks.on_edit {
+                cb(&id_select);
+            }
         })
         .on_secondary_press(
             move |st: &mut ShotHistoryState, press: PointerPress, _tx: &mut Tx| {
@@ -504,11 +541,19 @@ fn build_history_row_meta(
                 .color(pal.text_muted),
         );
 
+    let (clean_res, media_badge) = split_history_media_badge(&item.resolution_label);
     let mut sub_line = row().w_full().gap(6.0).center_y().child(
-        text(item.resolution_label.clone())
+        text(clean_res.to_owned())
             .font(MacTypography::single_line(MacTextRole::Caption2, false).tabular_nums())
             .color(pal.text_secondary),
     );
+    if let Some(badge) = media_badge {
+        sub_line = sub_line.child(
+            text(badge.to_owned())
+                .font(MacTypography::single_line(MacTextRole::Caption2, true).tabular_nums())
+                .color(pal.accent),
+        );
+    }
 
     if !state.show_annotated_directly && ann_children_count > 0 {
         let id_fold = item.id.clone();
@@ -576,6 +621,7 @@ fn build_history_row(item: &ShotHistoryItemView, state: &ShotHistoryState) -> El
     let id_hover = item.id.clone();
     let id_select = item.id.clone();
     let id_ctx = item.id.clone();
+    let is_recording = is_recording_history_item(item);
 
     let main_row = row()
         .key(format!("shot-hist-row-{}", item.id))
@@ -610,6 +656,9 @@ fn build_history_row(item: &ShotHistoryItemView, state: &ShotHistoryState) -> El
         .on_press(move |st: &mut ShotHistoryState| {
             st.close_item_menu();
             st.selected_id = Some(id_select.clone());
+            if is_recording && let Some(cb) = &st.callbacks.on_edit {
+                cb(&id_select);
+            }
         })
         .on_secondary_press(
             move |st: &mut ShotHistoryState, press: PointerPress, _tx: &mut Tx| {
@@ -642,6 +691,119 @@ fn build_history_row(item: &ShotHistoryItemView, state: &ShotHistoryState) -> El
     }
 }
 
+fn find_is_recording_by_id(state: &ShotHistoryState, target_id: &str) -> bool {
+    state.items.iter().any(|it| {
+        (it.id == target_id && is_recording_history_item(it))
+            || it
+                .annotated_children
+                .iter()
+                .any(|c| c.id == target_id && is_recording_history_item(c))
+    })
+}
+
+fn append_recording_menu_items(
+    menu: MacMenu,
+    target_id: &str,
+    copy: &'static super::copy::ShotCopy,
+) -> MacMenu {
+    let (id_open, id_reveal, id_copy, id_del) = (
+        target_id.to_owned(),
+        target_id.to_owned(),
+        target_id.to_owned(),
+        target_id.to_owned(),
+    );
+    menu.item(
+        MacMenuItem::new("open", copy.history_open_media)
+            .icon(&MacIcon::PLAY)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_edit { cb(&id_open); }
+            }),
+    )
+    .item(
+        MacMenuItem::new("reveal", copy.history_reveal_in_folder)
+            .icon(&MacIcon::FOLDER)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_save { cb(&id_reveal); }
+            }),
+    )
+    .item(
+        MacMenuItem::new("copy-path", copy.history_copy_path)
+            .icon(&MacIcon::COPY_DOC)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_copy { cb(&id_copy); }
+            }),
+    )
+    .separator()
+    .item(
+        MacMenuItem::new("delete", copy.history_remove_from_history)
+            .icon(&MacIcon::TRASH)
+            .destructive(true)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_delete { cb(&id_del); }
+            }),
+    )
+}
+
+fn append_image_menu_items(
+    menu: MacMenu,
+    target_id: &str,
+    copy: &'static super::copy::ShotCopy,
+) -> MacMenu {
+    let (id_edit, id_save, id_copy, id_pin, id_del) = (
+        target_id.to_owned(),
+        target_id.to_owned(),
+        target_id.to_owned(),
+        target_id.to_owned(),
+        target_id.to_owned(),
+    );
+    menu.item(
+        MacMenuItem::new("edit", copy.history_edit)
+            .icon(&MacIcon::PENCIL)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_edit { cb(&id_edit); }
+            }),
+    )
+    .item(
+        MacMenuItem::new("save", copy.history_save)
+            .icon(&MacIcon::FLOPPY_SAVE)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_save { cb(&id_save); }
+            }),
+    )
+    .item(
+        MacMenuItem::new("copy", copy.history_copy)
+            .icon(&MacIcon::CHECKMARK)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_copy { cb(&id_copy); }
+            }),
+    )
+    .item(
+        MacMenuItem::new("pin", copy.history_pin)
+            .icon(&MacIcon::PIN)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_pin { cb(&id_pin); }
+            }),
+    )
+    .separator()
+    .item(
+        MacMenuItem::new("delete", copy.history_delete)
+            .icon(&MacIcon::TRASH)
+            .destructive(true)
+            .on_select(move |st: &mut ShotHistoryState| {
+                st.close_item_menu();
+                if let Some(cb) = &st.callbacks.on_delete { cb(&id_del); }
+            }),
+    )
+}
+
 fn build_history_context_menu(
     state: &ShotHistoryState,
     target_id: &str,
@@ -656,13 +818,7 @@ fn build_history_context_menu(
     let mx = raw_x.clamp(HISTORY_MENU_MARGIN_DIP, max_x);
     let my = raw_y.clamp(HISTORY_MENU_MARGIN_DIP, max_y);
 
-    let id_edit = target_id.to_owned();
-    let id_save = target_id.to_owned();
-    let id_copy = target_id.to_owned();
-    let id_pin = target_id.to_owned();
-    let id_del = target_id.to_owned();
-
-    let menu = MacMenu::new()
+    let base_menu = MacMenu::new()
         .key("shot-history-context-menu")
         .item_key_prefix("shot-hist-ctx")
         .width(HISTORY_MENU_W_DIP)
@@ -670,60 +826,13 @@ fn build_history_context_menu(
         .max_width(HISTORY_MENU_W_DIP)
         .no_shadow_margin()
         .liquid_glass(!state.reduce_transparency && state.surface_style.is_liquid_glass())
-        .animated(false)
-        .item(
-            MacMenuItem::new("edit", copy.history_edit)
-                .icon(&MacIcon::PENCIL)
-                .on_select(move |st: &mut ShotHistoryState| {
-                    st.close_item_menu();
-                    if let Some(cb) = &st.callbacks.on_edit {
-                        cb(&id_edit);
-                    }
-                }),
-        )
-        .item(
-            MacMenuItem::new("save", copy.history_save)
-                .icon(&MacIcon::FLOPPY_SAVE)
-                .on_select(move |st: &mut ShotHistoryState| {
-                    st.close_item_menu();
-                    if let Some(cb) = &st.callbacks.on_save {
-                        cb(&id_save);
-                    }
-                }),
-        )
-        .item(
-            MacMenuItem::new("copy", copy.history_copy)
-                .icon(&MacIcon::CHECKMARK)
-                .on_select(move |st: &mut ShotHistoryState| {
-                    st.close_item_menu();
-                    if let Some(cb) = &st.callbacks.on_copy {
-                        cb(&id_copy);
-                    }
-                }),
-        )
-        .item(
-            MacMenuItem::new("pin", copy.history_pin)
-                .icon(&MacIcon::PIN)
-                .on_select(move |st: &mut ShotHistoryState| {
-                    st.close_item_menu();
-                    if let Some(cb) = &st.callbacks.on_pin {
-                        cb(&id_pin);
-                    }
-                }),
-        )
-        .separator()
-        .item(
-            MacMenuItem::new("delete", copy.history_delete)
-                .icon(&MacIcon::TRASH)
-                .destructive(true)
-                .on_select(move |st: &mut ShotHistoryState| {
-                    st.close_item_menu();
-                    if let Some(cb) = &st.callbacks.on_delete {
-                        cb(&id_del);
-                    }
-                }),
-        )
-        .build(theme);
+        .animated(false);
+    let menu = if find_is_recording_by_id(state, target_id) {
+        append_recording_menu_items(base_menu, target_id, copy)
+    } else {
+        append_image_menu_items(base_menu, target_id, copy)
+    }
+    .build(theme);
 
     let dismiss_backdrop = el()
         .key("shot-history-menu-backdrop")
@@ -869,4 +978,75 @@ pub fn shot_history_view(state: &ShotHistoryState) -> El {
     }
 
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::shot::{ShotHistoryCallbacks, format_recording_resolution_with_badge};
+
+    #[test]
+    fn recording_history_item_shows_play_and_media_badges_and_opens_on_click() {
+        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+        let o1 = Arc::clone(&opened);
+        let mut st = ShotHistoryState {
+            theme_dark: true,
+            panel_width_dip: 304.0,
+            panel_height_dip: 480.0,
+            use_external_backdrop: false,
+            menu_target_id: Some("rec_1".into()),
+            menu_pos_dip: (120.0, 80.0),
+            callbacks: ShotHistoryCallbacks {
+                on_edit: Some(Arc::new(move |id: &str| {
+                    o1.lock().unwrap().push(id.to_owned());
+                })),
+                ..ShotHistoryCallbacks::default()
+            },
+            ..ShotHistoryState::default()
+        };
+        st.items.push(ShotHistoryItemView {
+            id: "rec_1".into(),
+            source_app: "区域录屏".into(),
+            timestamp_label: "刚刚".into(),
+            resolution_label: format_recording_resolution_with_badge(1280, 720, false, 12.0),
+            ..ShotHistoryItemView::default()
+        });
+
+        let mut rt = Runtime::new(
+            st,
+            |s, _| shot_history_view(s),
+            (304.0, 480.0),
+            Env::new(true, 1.5),
+        );
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        assert!(keys.iter().any(|k| k == "shot-hist-play-badge-rec_1"));
+        assert!(keys.iter().any(|k| k == "shot-hist-media-badge-rec_1"));
+        assert!(keys.iter().any(|k| k == "shot-hist-ctx-item-open"));
+        assert!(keys.iter().any(|k| k == "shot-hist-ctx-item-reveal"));
+        assert!(keys.iter().any(|k| k == "shot-hist-ctx-item-copy-path"));
+        assert!(!keys.iter().any(|k| k == "shot-hist-ctx-item-pin"));
+
+        // Close menu, click recording row -> invokes `on_edit` (open in player).
+        rt.update(|s, _| s.close_item_menu());
+        rt.frame(0.016);
+        let row_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("shot-hist-row-rec_1"))
+            .expect("recording row");
+        let cx = row_el.rect[0] + 40.0;
+        let cy = row_el.rect[1] + row_el.rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.frame(0.016);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.016);
+        assert_eq!(opened.lock().unwrap().as_slice(), ["rec_1"]);
+    }
 }

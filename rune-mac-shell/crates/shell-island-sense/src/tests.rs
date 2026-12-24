@@ -949,6 +949,27 @@ fn im_per_client_switches_filter_windows_notifications_flashes_and_clear_all() {
 }
 
 #[test]
+fn im_notification_preview_combines_sender_and_body_with_otp_masking() {
+    let cfg = SenseServiceConfig {
+        enable_im_monitor: true,
+        im_show_preview: true,
+        enable_privacy_monitor: false,
+        enable_wireless_monitor: false,
+        enable_input_hud: false,
+        enable_online_lyrics: false,
+        ..SenseServiceConfig::default()
+    };
+    let svc = SenseService::new(cfg);
+    svc.ingest_im_notification_ex("QQ.exe", "QQ", "产品群", "新版本验证码 482910 已发布", true);
+    let entries = svc.snapshot().im_unreads;
+    assert_eq!(entries.len(), 1);
+    let preview = entries[0].preview_text.as_deref().unwrap_or("");
+    assert!(preview.contains("产品群："), "expected sender prefix in preview, got: {preview}");
+    assert!(!preview.contains("482910"), "OTP must remain masked: {preview}");
+    assert!(preview.contains("******"), "masked asterisks expected: {preview}");
+}
+
+#[test]
 fn im_wake_strategy_protects_wechat4_feishu_and_qq_in_tray() {
     // WeChat 4.x hidden in tray MUST NOT use SW_SHOW (anti-white-screen).
     assert_eq!(

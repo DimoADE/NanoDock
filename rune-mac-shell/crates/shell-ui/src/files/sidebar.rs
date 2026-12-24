@@ -14,7 +14,8 @@ use crate::colors::FilesColors;
 use crate::i18n::files::{FilesStrings, files_strings};
 
 use super::drag::{
-    OUTBOUND_DRAG_SOURCE_OPACITY, attach_shelf_item_drag, basename_of, is_outbound_dragging_path,
+    OUTBOUND_DRAG_SOURCE_OPACITY, attach_shelf_item_drag, basename_of, is_droppable_sidebar_dir,
+    is_outbound_dragging_path,
 };
 use super::entry_icon::{entry_glyph_and_color, sidebar_mac_icon};
 use super::model::{
@@ -33,6 +34,7 @@ const SIDEBAR_MORE_BTN_SIZE_DIP: f32 = 28.0;
 
 /// Builds the full-height NanoFiles sidebar.
 pub fn build_sidebar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesColors) -> El {
+    state.drop_bounds.begin_sidebar();
     let s = files_strings(state.locale);
     let active_path = state
         .active_tab()
@@ -76,21 +78,7 @@ pub fn build_sidebar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesCol
     sidebar = sidebar.child(el().h(8.0).a11y_hidden());
     let mut first = true;
     if state.show_quick_access && !state.quick_access.is_empty() {
-        let mut section = MacSidebarSection::new(s.quick_access)
-            .key("nanofiles-sec-quick").reveal_chevron(false);
-        for (idx, path) in state.quick_access.iter().take(5).enumerate() {
-            let target = path.clone();
-            section = section.item(
-                MacSidebarItem::new(format!("nanofiles-quick-{idx}"), basename_of(path))
-                    .icon(&MacIcon::FOLDER)
-                    .selected(paths_equal_ignore_case(active_path, path))
-                    .on_select(move |st: &mut NanoFilesState| {
-                        st.dismiss_popups();
-                        st.dispatch(FilesAction::Navigate(st.active_pane, target.clone()));
-                    }),
-            );
-        }
-        sidebar = sidebar.section(section);
+        sidebar = sidebar.section(build_quick_access_section(state, s.quick_access, active_path, theme));
         first = false;
     }
     if state.show_bookmarks_section
@@ -110,29 +98,15 @@ pub fn build_sidebar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesCol
     }
 
     for group in &state.custom_sidebar_groups {
-        let mut section = build_custom_group_section(group, active_path, state, first)
-            .window_active(state.window_active).build(theme);
-        let id = group.id.clone();
-        let hover_id = id.clone();
-        if state.group_hover.as_ref() == Some(&id) {
-            section = section.radius(8.0).fill(colors.shelf_drag_bg)
-                .border(1.5, colors.shelf_drag_border);
-        }
-        let target = id.clone();
-        section = section.on_drawn_layout_tx(move |st: &mut NanoFilesState, rect, tx| {
-            st.drop_bounds.set_group(&id, rect, tx.scale());
-            tx.live_only();
-        }).on_drop_hover(move |st: &mut NanoFilesState, hovered, _| {
-            st.group_hover = hovered.then(|| hover_id.clone());
-        }).on_drop_files(move |st: &mut NanoFilesState, paths, _| {
-            st.group_hover = None;
-            st.dispatch(FilesAction::PinFolders {
-                group: target.clone(),
-                paths: paths.iter().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).collect(),
-            });
-        });
+        sidebar = sidebar.child(build_custom_group_child(
+            group,
+            active_path,
+            state,
+            first,
+            theme,
+            colors,
+        ));
         first = false;
-        sidebar = sidebar.child(section);
     }
 
     let remaining: [(FilesSidebarSectionKind, &str, &str, bool); 3] = [
@@ -207,6 +181,7 @@ fn build_builtin_section(
         let mut item = MacSidebarItem::new(format!("nanofiles-sb-{}", entry.id), &entry.label)
             .icon(sidebar_mac_icon(entry.icon))
             .selected(selected)
+            .density(SidebarRowDensity::Medium)
             .window_active(state.window_active)
             .on_select(move |st: &mut NanoFilesState| {
                 st.dismiss_popups();
@@ -231,7 +206,8 @@ fn build_builtin_section(
         } else if let Some(badge) = &entry.badge {
             item = item.badge(badge.clone());
         }
-        section = section.item(item);
+        let built_item = wrap_droppable_sidebar_item(state, item.build(theme), &entry.path, theme);
+        section = section.child(built_item);
         if kind == FilesSidebarSectionKind::Locations
             && selected
             && let Some(usage) = &entry.disk_usage
@@ -333,11 +309,138 @@ fn sidebar_button(
         .child(icon(glyph, 11.0).a11y_hidden())
 }
 
+fn build_quick_access_section(
+    state: &NanoFilesState,
+    title: &str,
+    active_path: &str,
+    theme: &MacTheme,
+) -> MacSidebarSection {
+    let mut section = MacSidebarSection::new(title)
+        .key("nanofiles-sec-quick")
+        .reveal_chevron(false);
+    for (idx, path) in state.quick_access.iter().take(5).enumerate() {
+        let target = path.clone();
+        let item = MacSidebarItem::new(format!("nanofiles-quick-{idx}"), basename_of(path))
+            .icon(&MacIcon::FOLDER)
+            .selected(paths_equal_ignore_case(active_path, path))
+            .density(SidebarRowDensity::Medium)
+            .window_active(state.window_active)
+            .on_select(move |st: &mut NanoFilesState| {
+                st.dismiss_popups();
+                st.dispatch(FilesAction::Navigate(st.active_pane, target.clone()));
+            })
+            .build(theme);
+        section = section.child(wrap_droppable_sidebar_item(state, item, path, theme));
+    }
+    section
+}
+
+fn build_custom_group_child(
+    group: &FilesCustomSidebarGroup,
+    active_path: &str,
+    state: &NanoFilesState,
+    first: bool,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let mut section = build_custom_group_section(group, active_path, state, first, theme)
+        .window_active(state.window_active)
+        .build(theme);
+    let id = group.id.clone();
+    let hover_id = id.clone();
+    if state.group_hover.as_ref() == Some(&id) && state.sidebar_drop_hover_path.is_none() {
+        section = section
+            .radius(8.0)
+            .fill(colors.shelf_drag_bg)
+            .border(1.5, colors.shelf_drag_border);
+    }
+    let target = id.clone();
+    section
+        .on_drawn_layout_tx(move |st: &mut NanoFilesState, rect, tx| {
+            st.drop_bounds.set_group(&id, rect, tx.scale());
+            tx.live_only();
+        })
+        .on_drop_hover(move |st: &mut NanoFilesState, hovered, _| {
+            if hovered {
+                st.sidebar_drop_hover_path = None;
+                st.group_hover = Some(hover_id.clone());
+            } else if st.group_hover.as_deref() == Some(hover_id.as_str()) {
+                st.group_hover = None;
+            }
+        })
+        .on_drop_files(move |st: &mut NanoFilesState, paths, _| {
+            st.group_hover = None;
+            st.dispatch(FilesAction::PinFolders {
+                group: target.clone(),
+                paths: paths
+                    .iter()
+                    .filter(|p| p.is_dir())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            });
+        })
+}
+
+fn wrap_droppable_sidebar_item(
+    state: &NanoFilesState,
+    mut item_el: El,
+    path: &str,
+    theme: &MacTheme,
+) -> El {
+    if !is_droppable_sidebar_dir(path) {
+        return item_el;
+    }
+    let is_drop_hover = state
+        .sidebar_drop_hover_path
+        .as_deref()
+        .is_some_and(|p| paths_equal_ignore_case(p, path));
+    if is_drop_hover {
+        item_el = item_el
+            .radius(8.0)
+            .continuous_corners()
+            .fill(theme.accent_color().alpha(if theme.dark { 0.28 } else { 0.18 }))
+            .border(1.5, theme.accent_color());
+    }
+    let hover_path = path.to_owned();
+    let drop_path = path.to_owned();
+    let item_el = item_el
+        .on_drop_hover(move |st: &mut NanoFilesState, hovered, _| {
+            if hovered {
+                st.group_hover = None;
+                st.sidebar_drop_hover_path = Some(hover_path.clone());
+            } else if st
+                .sidebar_drop_hover_path
+                .as_deref()
+                .is_some_and(|p| paths_equal_ignore_case(p, &hover_path))
+            {
+                st.sidebar_drop_hover_path = None;
+            }
+        })
+        .on_drop_files(move |st: &mut NanoFilesState, paths, tx| {
+            st.sidebar_drop_hover_path = None;
+            st.group_hover = None;
+            let list: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if !list.is_empty() {
+                let mods = tx.mods();
+                st.dispatch(FilesAction::DropFilesIntoPath {
+                    target_path: drop_path.clone(),
+                    paths: list,
+                    is_move: mods.shift && !mods.ctrl,
+                });
+            }
+        });
+    state.drop_bounds.sidebar_folder(item_el, path)
+}
+
 fn build_custom_group_section(
     group: &FilesCustomSidebarGroup,
     active_path: &str,
     state: &NanoFilesState,
     first: bool,
+    theme: &MacTheme,
 ) -> MacSidebarSection {
     let s = files_strings(state.locale);
     let add_id = group.id.clone();
@@ -371,6 +474,7 @@ fn build_custom_group_section(
         let item = MacSidebarItem::new(format!("nanofiles-sb-cg-{}-{idx}", group.id), label)
             .icon(&MacIcon::FOLDER)
             .selected(selected)
+            .density(SidebarRowDensity::Medium)
             .window_active(state.window_active)
             .trailing(sidebar_button(
                 format!("nf-remove-{}-{idx}", group.id),
@@ -387,8 +491,9 @@ fn build_custom_group_section(
                 st.dismiss_popups();
                 let pane = st.active_pane;
                 st.dispatch(FilesAction::Navigate(pane, nav_path.clone()));
-            });
-        section = section.item(item);
+            })
+            .build(theme);
+        section = section.child(wrap_droppable_sidebar_item(state, item, path, theme));
     }
     section
 }

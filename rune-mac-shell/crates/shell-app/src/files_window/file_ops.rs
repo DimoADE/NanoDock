@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsWindow};
 use super::controller::FilesWindowController;
 use super::mapping::map_shelf_item;
 use super::routing::{default_initial_directory, map_terminal_kind, unique_archive_name};
+use super::transfer_sync::PendingSelect;
 use super::workspace::PendingConflict;
 
 impl FilesWindowController {
@@ -20,6 +21,7 @@ impl FilesWindowController {
         &mut self,
         action: &FilesAction,
         state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
     ) -> bool {
         match action {
             FilesAction::ShelfReadClipboard if self.prefs.show_drop_shelf => {
@@ -54,8 +56,8 @@ impl FilesWindowController {
                     state.shelf_items.clear();
                 }
             }
-            FilesAction::ShelfCopyToActive => self.execute_shelf_transfer(false, false),
-            FilesAction::ShelfMoveToActive => self.execute_shelf_transfer(true, false),
+            FilesAction::ShelfCopyToActive => self.execute_shelf_transfer(false, false, state, self_weak),
+            FilesAction::ShelfMoveToActive => self.execute_shelf_transfer(true, false, state, self_weak),
             FilesAction::ShelfZipToActive => {
                 let shelf_paths: Vec<PathBuf> = self
                     .engine
@@ -68,7 +70,7 @@ impl FilesWindowController {
                 {
                     rt.open_archive_compress_wizard(shelf_paths);
                 } else {
-                    self.execute_shelf_transfer(false, true);
+                    self.execute_shelf_transfer(false, true, state, self_weak);
                 }
             }
             FilesAction::CancelTransfer(task_id) => {
@@ -178,7 +180,7 @@ impl FilesWindowController {
                 if let (Some(dir), Some(eng)) = (self.active_local_dir(*pane), self.engine.as_ref())
                     && let Ok(created) = eng.create_directory(&dir, name.trim())
                 {
-                    self.pending_select_path = Some(created);
+                    self.pending_select = Some(PendingSelect::single(created));
                     self.reload_active_pane(*pane);
                 }
             }
@@ -200,18 +202,11 @@ impl FilesWindowController {
                 state.dialog = FilesDialogState::None;
             }
             FilesAction::ResolveConflict(choice) => self.resolve_conflict(*choice, state, self_weak),
-            FilesAction::DropFilesIntoPath { target_path, paths } => {
-                let sources: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-                if !sources.is_empty()
-                    && let Some(eng) = self.engine.as_ref()
-                {
-                    eng.copy_items_async(
-                        sources,
-                        PathBuf::from(target_path),
-                        ConflictPolicy::KeepBoth,
-                    );
-                }
-            }
+            FilesAction::DropFilesIntoPath {
+                target_path,
+                paths,
+                is_move,
+            } => self.handle_drop_files_into_path(target_path, paths, *is_move, state, self_weak),
             FilesAction::OutboundDragEnded { paths, moved, .. } => {
                 self.handle_outbound_drag_ended(paths, *moved, state);
             }
@@ -382,26 +377,43 @@ impl FilesWindowController {
             .and_then(|t| t.location.local_path().map(Path::to_path_buf))
     }
 
-    fn execute_shelf_transfer(&mut self, is_move: bool, as_zip: bool) {
+    fn execute_shelf_transfer(
+        &mut self,
+        is_move: bool,
+        as_zip: bool,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
         let Some(dest_dir) = self.active_local_dir(self.active_pane) else {
             return;
         };
-        let Some(eng) = self.engine.as_ref() else {
-            return;
+        let (plan_sources, plan_dest) = {
+            let Some(eng) = self.engine.as_ref() else {
+                return;
+            };
+            if eng.shelf().is_empty() {
+                return;
+            }
+            if as_zip {
+                let plan = eng.shelf().build_zip_plan(unique_archive_name(&dest_dir));
+                eng.create_zip_async(plan.sources, plan.destination);
+                return;
+            }
+            let plan = if is_move {
+                eng.shelf().build_move_plan(dest_dir)
+            } else {
+                eng.shelf().build_copy_plan(dest_dir)
+            };
+            (plan.sources, plan.destination)
         };
-        if eng.shelf().is_empty() {
-            return;
-        }
-        if as_zip {
-            let plan = eng.shelf().build_zip_plan(unique_archive_name(&dest_dir));
-            eng.create_zip_async(plan.sources, plan.destination);
-        } else if is_move {
-            let plan = eng.shelf().build_move_plan(dest_dir);
-            eng.move_items_async(plan.sources, plan.destination, ConflictPolicy::KeepBoth);
-        } else {
-            let plan = eng.shelf().build_copy_plan(dest_dir);
-            eng.copy_items_async(plan.sources, plan.destination, ConflictPolicy::KeepBoth);
-        }
+        self.start_transfer(
+            plan_sources,
+            plan_dest,
+            is_move,
+            ConflictPolicy::KeepBoth,
+            Some(state),
+            self_weak,
+        );
     }
 
     fn sync_clipboard_before_paste(&mut self) {
@@ -527,12 +539,17 @@ impl FilesWindowController {
         }
         let sources = self.clipboard_paths.clone();
         let is_move = self.clipboard_cut;
-        if let Some(eng) = self.engine.as_ref() {
+        if self.engine.is_some() {
+            self.start_transfer(
+                sources,
+                dest_dir,
+                is_move,
+                ConflictPolicy::KeepBoth,
+                Some(state),
+                self_weak,
+            );
             if is_move {
-                eng.move_items_async(sources, dest_dir, ConflictPolicy::KeepBoth);
                 self.finish_cut_commit(state, self_weak);
-            } else {
-                eng.copy_items_async(sources, dest_dir, ConflictPolicy::KeepBoth);
             }
         }
     }
@@ -552,12 +569,17 @@ impl FilesWindowController {
             1 => ConflictPolicy::Skip,
             _ => ConflictPolicy::KeepBoth,
         };
-        if let Some(eng) = self.engine.as_ref() {
+        if self.engine.is_some() {
+            self.start_transfer(
+                pending.sources,
+                pending.dest_dir,
+                pending.is_move,
+                policy,
+                Some(state),
+                self_weak,
+            );
             if pending.is_move {
-                eng.move_items_async(pending.sources, pending.dest_dir, policy);
                 self.finish_cut_commit(state, self_weak);
-            } else {
-                eng.copy_items_async(pending.sources, pending.dest_dir, policy);
             }
         }
     }
@@ -656,7 +678,7 @@ impl FilesWindowController {
         };
         match eng.create_new_file(dest_dir, label.to_owned(), extension.to_owned()) {
             Ok(created) => {
-                self.pending_select_path = Some(created);
+                self.pending_select = Some(PendingSelect::single(created));
                 self.reload_active_pane(pane);
             }
             Err(err) => {
@@ -690,10 +712,16 @@ impl FilesWindowController {
                     return;
                 }
                 if let Some(arc) = weak.upgrade()
-                    && let Ok(ctrl) = arc.lock()
-                    && let Some(eng) = ctrl.engine.as_ref()
+                    && let Ok(mut ctrl) = arc.lock()
                 {
-                    eng.move_items_async(sources, dest_dir, ConflictPolicy::KeepBoth);
+                    ctrl.start_transfer(
+                        sources,
+                        dest_dir,
+                        true,
+                        ConflictPolicy::KeepBoth,
+                        None,
+                        &weak,
+                    );
                 }
             });
     }
@@ -734,13 +762,38 @@ impl FilesWindowController {
         }
     }
 
+    fn handle_drop_files_into_path(
+        &mut self,
+        target_path: &str,
+        paths: &[String],
+        is_move: bool,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        let sources: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let dest_dir = PathBuf::from(target_path);
+        if !sources.is_empty()
+            && super::workspace::can_drop_paths_into_dir(&sources, &dest_dir)
+            && super::windows::valid_transfer(&sources, &dest_dir, is_move)
+        {
+            self.start_transfer(
+                sources,
+                dest_dir,
+                is_move,
+                ConflictPolicy::KeepBoth,
+                Some(state),
+                self_weak,
+            );
+        }
+    }
+
     fn handle_outbound_drag_ended(
         &mut self,
         paths: &[String],
         moved: bool,
         state: &mut NanoFilesState,
     ) {
-        self.set_shelf_hover(false);
+        self.clear_drop_hovers();
         if !moved {
             return;
         }

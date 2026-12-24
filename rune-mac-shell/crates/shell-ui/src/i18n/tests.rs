@@ -253,6 +253,8 @@ fn nanoshot_labels_and_strings_cover_all_four_locales_without_layout_units() {
         Label::ShotTranslatorKind,
         Label::ShotAiProtocol,
         Label::ShotRecordSection,
+        Label::ShotRecordSaveDirectory,
+        Label::ShotChooseRecordSaveDirectory,
         Label::ShotRecordFormat,
         Label::ShotRecordFps,
         Label::ShotRecordDelay,

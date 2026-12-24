@@ -48,6 +48,21 @@ impl MailProviderKind {
     pub const fn requires_oauth2(self) -> bool {
         matches!(self, Self::Outlook)
     }
+
+    /// Official webmail / security page URL where the user enables IMAP and generates an app
+    /// password or authorization code (aligned with Daozai's quick-jump onboarding links).
+    pub const fn setup_url(self) -> Option<&'static str> {
+        match self {
+            Self::Qq => Some("https://mail.qq.com/"),
+            Self::NetEase163 => Some("https://mail.163.com/"),
+            Self::NetEase126 => Some("https://mail.126.com/"),
+            Self::Gmail => Some("https://myaccount.google.com/apppasswords"),
+            Self::Outlook => Some("https://account.microsoft.com/security"),
+            Self::ICloud => Some("https://account.apple.com/"),
+            Self::TencentExmail => Some("https://exmail.qq.com/"),
+            Self::CustomImap => None,
+        }
+    }
 }
 
 /// Non-secret account view model rendered in the Component Library Mail configuration panel.

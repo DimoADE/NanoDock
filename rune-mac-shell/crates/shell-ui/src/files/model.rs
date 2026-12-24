@@ -452,6 +452,8 @@ pub struct FilesTabState {
     pub scroll_offset: f32,
     /// One-shot acknowledgement for an external folder request, keyed by navigation.
     pub pending_reveal: Option<(u64, std::sync::mpsc::SyncSender<bool>)>,
+    /// One-shot scroll-into-view request `(nonce, entry_index)` after moving/pasting/creating items.
+    pub pending_scroll_to: Option<(u64, usize)>,
     pub loading: bool,
     pub status_text: String,
     pub is_home: bool,
@@ -653,6 +655,7 @@ pub enum FilesAction {
     DropFilesIntoPath {
         target_path: String,
         paths: Vec<String>,
+        is_move: bool,
     },
     OutboundDragEnded {
         paths: Vec<String>,

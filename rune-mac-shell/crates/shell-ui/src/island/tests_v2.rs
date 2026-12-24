@@ -721,13 +721,22 @@ fn v3_figure2_media_split_lyrics_offset_volume_and_collapsed_single_line_mode() 
         rune::Env::new(true, 1.0),
     );
     rt.frame(0.0);
+    // Default Media view renders single-column with a clickable single-line lyric below cover & title.
     assert!(rt.find("island-media-left-pane").is_some());
-    assert!(rt.find("island-media-right-lyrics").is_some());
+    assert!(rt.find("island-media-inline-lyric").is_some());
+    assert!(rt.find("island-media-right-lyrics").is_none());
     assert!(rt.find("island-media-v2-lyric-text").is_some());
     assert!(rt.find("island-media-v2-seek-hit").is_some());
     assert!(rt.find("island-media-v2-lyrics-toggle").is_some());
     assert!(rt.find("island-media-v2-island-lyrics").is_some());
     assert!(rt.find("island-media-v2-volume-btn").is_some());
+
+    // Clicking the single-line lyric switches to the left-right split lyrics view.
+    rt.click("island-media-inline-lyric");
+    rt.frame(0.016);
+    assert!(rt.state.show_lyrics_panel);
+    assert!(rt.find("island-media-right-lyrics").is_some());
+    assert!(rt.find("island-media-v2-lyrics-stage").is_some());
 
     // Toggle inline volume bar open & offset +0.5s & toggle island lyrics.
     rt.click("island-media-v2-volume-btn");
@@ -738,6 +747,13 @@ fn v3_figure2_media_split_lyrics_offset_volume_and_collapsed_single_line_mode() 
     assert!(rt.find("island-media-inline-volume").is_some());
     assert_eq!(rt.state.config.media_lyric_offset_ms, 500);
     assert!(rt.state.v2.resident_lyric_takeover);
+
+    // Clicking the split lyrics stage returns to single-line mode.
+    rt.click("island-media-v2-lyrics-stage");
+    rt.frame(0.016);
+    assert!(!rt.state.show_lyrics_panel);
+    assert!(rt.find("island-media-inline-lyric").is_some());
+    assert!(rt.find("island-media-right-lyrics").is_none());
 
     // Collapse into Figure 2 single-line island lyrics capsule.
     rt.update(|st, _| {

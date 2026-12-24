@@ -43,7 +43,9 @@ fn make_test_controller(is_headless: bool) -> Arc<Mutex<FilesWindowController>> 
         false,
         is_headless,
     );
-    Arc::new(Mutex::new(ctrl))
+    let arc = Arc::new(Mutex::new(ctrl));
+    arc.lock().unwrap().self_weak = Arc::downgrade(&arc);
+    arc
 }
 
 #[test]
@@ -411,8 +413,11 @@ fn tab_reorder_preserves_selection_and_pending_select_highlights_target() {
                 false,
             ),
         ];
-        let consumed = tab.reconcile_selection(Some(&PathBuf::from(r"c:\temp\DEMO-NOTE.TXT")), false);
-        assert!(consumed);
+        let pending = super::transfer_sync::PendingSelect::single(PathBuf::from(
+            r"c:\temp\DEMO-NOTE.TXT",
+        ));
+        let outcome = tab.reconcile_selection(Some(&pending), false);
+        assert_eq!(outcome, super::transfer_sync::PendingSelectOutcome::Matched);
         assert_eq!(tab.selected_paths, vec![target]);
         assert_eq!(tab.last_anchor_index, Some(1));
     }
@@ -1095,9 +1100,18 @@ fn cut_click_directory_paste_moves_file_and_mutations_refresh_display_immediatel
         ctrl.handle_action(FilesAction::Paste(0), &mut state, &weak);
     }
 
+    // Optimistic removal drops alpha.txt from the source listing immediately on paste.
+    assert!(
+        state
+            .active_tab()
+            .is_some_and(|tab| !tab.entries.iter().any(|e| e.name == "alpha.txt")),
+        "cut source file must disappear immediately from source view"
+    );
     pump_until(&ctrl_arc, &mut state, &|st| {
-        st.active_tab()
-            .is_some_and(|tab| !tab.loading && !tab.entries.iter().any(|e| e.name == "alpha.txt"))
+        !file_a.exists()
+            && st.active_tab().is_some_and(|tab| {
+                !tab.loading && !tab.entries.iter().any(|e| e.name == "alpha.txt")
+            })
     });
     assert!(!file_a.exists(), "cut source file must be moved out of root");
     assert_eq!(
@@ -1124,9 +1138,17 @@ fn cut_click_directory_paste_moves_file_and_mutations_refresh_display_immediatel
             &weak,
         );
     }
+    assert!(
+        state
+            .active_tab()
+            .is_some_and(|tab| !tab.entries.iter().any(|e| e.name == "beta.txt")),
+        "context-menu cut source file must disappear immediately from source view"
+    );
     pump_until(&ctrl_arc, &mut state, &|st| {
-        st.active_tab()
-            .is_some_and(|tab| !tab.loading && !tab.entries.iter().any(|e| e.name == "beta.txt"))
+        !file_b.exists()
+            && st.active_tab().is_some_and(|tab| {
+                !tab.loading && !tab.entries.iter().any(|e| e.name == "beta.txt")
+            })
     });
     assert!(target_dir.join("beta.txt").is_file());
 

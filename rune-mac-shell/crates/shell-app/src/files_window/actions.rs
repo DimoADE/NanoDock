@@ -36,7 +36,7 @@ impl FilesWindowController {
         if self.handle_tabs_or_search_action(&action, state) {
             return;
         }
-        if self.handle_shelf_or_transfer_action(&action, state) {
+        if self.handle_shelf_or_transfer_action(&action, state, self_weak) {
             return;
         }
         if self.handle_file_mutation_action(&action, state, self_weak) {

@@ -9,7 +9,7 @@ use crate::i18n::UiLocale;
 use crate::surface_material::DEFAULT_SURFACE_BLUR_PERCENT;
 
 use super::state::{
-    ShotBoolCallback, ShotIndexCallback, ShotRectDip, ShotSimpleCallback,
+    ShotBoolCallback, ShotHistoryItemView, ShotIndexCallback, ShotRectDip, ShotSimpleCallback,
 };
 
 /// Scroll-stitching direction matching `shell_capture::StitchDirection`.
@@ -75,6 +75,77 @@ impl Default for ShotStitchState {
     }
 }
 
+/// View model for the standalone non-activating floating 4-icon scroll-stitch toolbar window.
+pub struct ShotStitchToolbarState {
+    /// Index (`0..4`) of the currently hovered toolbar icon button for tooltip presentation.
+    pub hovered_button: Option<usize>,
+    /// When `true`, renders the hover tooltip below the capsule (toolbar placed below selection);
+    /// otherwise renders it above the capsule (toolbar placed above selection / bottom edge).
+    pub tooltip_below: bool,
+    pub theme_dark: bool,
+    pub reduce_transparency: bool,
+    pub locale: UiLocale,
+    pub callbacks: ShotStitchCallbacks,
+}
+
+impl Default for ShotStitchToolbarState {
+    fn default() -> Self {
+        Self {
+            hovered_button: None,
+            tooltip_below: true,
+            theme_dark: true,
+            reduce_transparency: false,
+            locale: UiLocale::default(),
+            callbacks: ShotStitchCallbacks::default(),
+        }
+    }
+}
+
+/// Formats a recording media badge such as `"MP4 00:12"` or `"GIF 00:05"`.
+#[must_use]
+pub fn format_recording_media_badge(is_gif: bool, duration_secs: f32) -> String {
+    let total = duration_secs.max(0.0).round() as u32;
+    let mins = total / 60;
+    let secs = total % 60;
+    let fmt = if is_gif { "GIF" } else { "MP4" };
+    format!("{fmt} {mins:02}:{secs:02}")
+}
+
+/// Formats a recording history item's combined resolution + media badge label
+/// (`"1920 × 1080 · MP4 00:12"`).
+#[must_use]
+pub fn format_recording_resolution_with_badge(
+    width: u32,
+    height: u32,
+    is_gif: bool,
+    duration_secs: f32,
+) -> String {
+    let badge = format_recording_media_badge(is_gif, duration_secs);
+    format!("{width} × {height} · {badge}")
+}
+
+/// Splits a history item's `resolution_label` into `(clean_resolution, media_badge)` when it
+/// carries an encoded recording badge (`" · MP4 MM:SS"` or `" · GIF MM:SS"`).
+#[must_use]
+pub fn split_history_media_badge(resolution_label: &str) -> (&str, Option<&str>) {
+    if let Some((res, badge)) = resolution_label.rsplit_once(" · ") {
+        let trimmed = badge.trim();
+        if trimmed.starts_with("MP4 ") || trimmed.starts_with("GIF ") {
+            return (res.trim(), Some(trimmed));
+        }
+    }
+    (resolution_label, None)
+}
+
+/// Returns `true` when `item` represents a saved MP4/GIF screen recording in the history rail.
+#[must_use]
+pub fn is_recording_history_item(item: &ShotHistoryItemView) -> bool {
+    split_history_media_badge(&item.resolution_label)
+        .1
+        .is_some()
+        || item.id.starts_with("rec_")
+}
+
 /// Screen recording output container format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub enum ShotRecordFormat {
@@ -102,6 +173,7 @@ pub struct ShotRecordCallbacks {
     pub on_set_audio: Option<Arc<dyn Fn(ShotRecordAudio) + Send + Sync>>,
     pub on_toggle_cursor: Option<ShotBoolCallback>,
     pub on_toggle_hud: Option<ShotBoolCallback>,
+    pub on_choose_save_dir: Option<ShotSimpleCallback>,
     pub on_start_or_stop: Option<ShotSimpleCallback>,
     pub on_toggle_pause: Option<ShotSimpleCallback>,
     pub on_cancel: Option<ShotSimpleCallback>,
@@ -122,6 +194,8 @@ pub struct ShotRecordState {
     pub show_hud: bool,
     pub region_w: u32,
     pub region_h: u32,
+    pub save_dir_display: String,
+    pub save_dir_hovered: bool,
     pub status_text: String,
     pub theme_dark: bool,
     pub reduce_transparency: bool,
@@ -145,6 +219,8 @@ impl Default for ShotRecordState {
             show_hud: false,
             region_w: 0,
             region_h: 0,
+            save_dir_display: String::new(),
+            save_dir_hovered: false,
             status_text: String::new(),
             theme_dark: true,
             reduce_transparency: false,

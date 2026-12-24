@@ -21,7 +21,7 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-use super::{edit_calendar_draft, press_hub_action, submit_calendar_draft};
+use super::{edit_calendar_draft, press_hub_action, submit_calendar_draft, wheel_scroll_list};
 
 const WEEKDAY_HEADERS_ZH: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 const WEEKDAY_HEADERS_EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -780,6 +780,8 @@ fn render_agenda_view(s: &NanoIslandState, palette: &IslandPalette) -> El {
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
+            .hit()
+            .on_wheel_handler(wheel_scroll_list("island-cal-agenda-scroll"))
             .child(rows)
     };
 

@@ -1295,15 +1295,49 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
     click(&mut rt, "island-mail-acct-sync-0");
     click(&mut rt, "island-mail-acct-del-0");
 
-    // Calendar & AI Quota account onboarding forms emit typed actions cleanly.
+    // Mail quick-jump authorization link + Calendar & AI Quota onboarding forms emit typed actions.
+    rt.update(|g, _| {
+        g.select_island_category(Some(IslandCatalogCategory::Mail));
+        g.island_studio.mail_draft.apply_provider_preset(shell_island_core::MailProviderKind::Gmail);
+    });
+    rt.frame(0.016);
+    assert!(rt.find("island-mail-provider-guide").is_some() && rt.find("island-mail-auth-link-btn").is_some());
+    rt.update(|_, tx| tx.scroll_into_view("island-mail-auth-link-btn"));
+    for _ in 0..4 { rt.frame(0.05); }
+    click(&mut rt, "island-mail-auth-link-btn");
+    rt.update(|g, _| g.island_studio.mail_draft.apply_provider_preset(shell_island_core::MailProviderKind::CustomImap));
+    rt.frame(0.016);
+    assert!(rt.find("island-mail-auth-link-btn").is_none());
+
     rt.update(|g, _| {
         g.select_island_category(Some(IslandCatalogCategory::Calendar));
         g.island_studio.calendar_draft.username = rune::TextEdit::new("bob@feishu.cn");
         g.island_studio.calendar_draft.password = rune::TextEdit::new("cal-token");
         g.island_studio.submit_calendar_draft(UiLocale::ZhCn);
         g.select_island_category(Some(IslandCatalogCategory::AiQuota));
+    });
+    rt.frame(0.016);
+    assert!(rt.find("island-ai-input-endpoint").is_none() && rt.find("island-ai-input-key").is_none());
+    rt.update(|g, _| {
+        assert!(g.island_studio.submit_ai_draft(UiLocale::ZhCn));
+        g.island_studio.ai_draft.apply_connect_mode(shell_ui::popover::gallery_island::AiProviderConnectMode::OfficialApiKey);
+    });
+    rt.frame(0.016);
+    assert!(rt.find("island-ai-input-endpoint").is_none() && rt.find("island-ai-input-key").is_some());
+    rt.update(|g, _| {
+        assert!(!g.island_studio.submit_ai_draft(UiLocale::ZhCn));
         g.island_studio.ai_draft.api_key = rune::TextEdit::new("sk-test-key");
-        g.island_studio.submit_ai_draft(UiLocale::ZhCn);
+        assert!(g.island_studio.submit_ai_draft(UiLocale::ZhCn));
+        g.island_studio.ai_draft.apply_connect_mode(shell_ui::popover::gallery_island::AiProviderConnectMode::CustomRelay);
+    });
+    rt.frame(0.016);
+    assert!(rt.find("island-ai-input-endpoint").is_some() && rt.find("island-ai-input-key").is_some());
+    rt.update(|g, _| {
+        assert!(!g.island_studio.submit_ai_draft(UiLocale::ZhCn));
+        g.island_studio.ai_draft.endpoint_url = rune::TextEdit::new("https://relay.example.com");
+        assert!(!g.island_studio.submit_ai_draft(UiLocale::ZhCn));
+        g.island_studio.ai_draft.api_key = rune::TextEdit::new("sk-relay-key");
+        assert!(g.island_studio.submit_ai_draft(UiLocale::ZhCn));
     });
     rt.frame(0.016);
     click(&mut rt, "island-open-appearance-link");
@@ -1317,8 +1351,11 @@ fn gallery_island_fourteen_islands_config_and_account_forms_work_cleanly() {
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertMailAccount { config, .. } if config.email == "alice@outlook.com")));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::SyncMailNow)));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::DeleteMailAccount(id) if id == "mail:demo@qq.com")));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::OpenExternalUrl(url) if url == "https://myaccount.google.com/apppasswords")));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertCalendarAccount { username, .. } if username == "bob@feishu.cn")));
-    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertAiAccount { api_key, .. } if api_key == "sk-test-key")));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertAiAccount { provider: shell_island_core::AiProviderKind::Claude, endpoint_url, api_key, .. } if endpoint_url.is_empty() && api_key.is_empty())));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertAiAccount { provider: shell_island_core::AiProviderKind::GlmCodingPlan, endpoint_url, api_key, .. } if endpoint_url.is_empty() && api_key == "sk-test-key")));
+    assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::UpsertAiAccount { provider: shell_island_core::AiProviderKind::RelayCustom, endpoint_url, api_key, .. } if endpoint_url == "https://relay.example.com" && api_key == "sk-relay-key")));
     assert!(captured.iter().any(|a| matches!(a, GalleryIslandAction::OpenIslandSettings)));
 
     // Render overview and representative config panels cleanly across Light, Dark, and Reduce Transparency.

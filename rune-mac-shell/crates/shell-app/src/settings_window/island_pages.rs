@@ -63,6 +63,7 @@ impl ShellRuntime {
                 Step(isl.hover_expand_delay_ms.clamp(100, 800), 100, 800, 20),
             ));
         }
+        general_rows.push((IslandWheelSwitch, Switch(isl.wheel_switch_enabled)));
         general_rows.push((IslandAutoHide, Switch(isl.auto_hide)));
         if isl.auto_hide {
             general_rows.push((
@@ -208,6 +209,7 @@ pub(crate) fn apply_island_set_value(
         IslandMonitorPolicy => isl.monitor_policy = v.min(1),
         IslandExpandTrigger => isl.expand_trigger = v.min(1),
         IslandHoverExpandDelayMs => isl.hover_expand_delay_ms = v.clamp(100, 800),
+        IslandWheelSwitch => isl.wheel_switch_enabled = on,
         IslandAutoHide => isl.auto_hide = on,
         IslandAutoHideDelaySecs => isl.auto_hide_delay_secs = v.clamp(2, 30),
         IslandHideInFullscreen => isl.hide_in_fullscreen = on,
@@ -261,6 +263,7 @@ pub(crate) fn project_island_prefs_to_gallery(
         monitor_policy: island.monitor_policy,
         expand_trigger: island.expand_trigger,
         hover_expand_delay_ms: island.hover_expand_delay_ms,
+        wheel_switch_enabled: island.wheel_switch_enabled,
         auto_hide: island.auto_hide,
         auto_hide_delay_secs: island.auto_hide_delay_secs,
         hide_in_fullscreen: island.hide_in_fullscreen,
@@ -343,6 +346,7 @@ mod tests {
         assert!(apply_island_set_value(&mut isl, IslandMonitorPolicy, 1));
         assert!(apply_island_set_value(&mut isl, IslandExpandTrigger, 1));
         assert!(apply_island_set_value(&mut isl, IslandHoverExpandDelayMs, 360));
+        assert!(apply_island_set_value(&mut isl, IslandWheelSwitch, 1));
         assert!(apply_island_set_value(&mut isl, IslandAutoHide, 1));
         assert!(apply_island_set_value(&mut isl, IslandAutoHideDelaySecs, 12));
         assert!(apply_island_set_value(&mut isl, IslandHideInFullscreen, 0));
@@ -380,6 +384,7 @@ mod tests {
         assert_eq!(isl.monitor_policy, 1);
         assert_eq!(isl.expand_trigger, 1);
         assert_eq!(isl.hover_expand_delay_ms, 360);
+        assert!(isl.wheel_switch_enabled);
         assert!(isl.auto_hide);
         assert_eq!(isl.auto_hide_delay_secs, 12);
         assert!(!isl.hide_in_fullscreen);
@@ -414,6 +419,7 @@ mod tests {
         assert_eq!(def.style_mode, 1, "default material must be Classic (经典)");
         assert_eq!(def.color_scheme, 2, "default polarity must be Dark (暗色)");
         assert_eq!(def.dock_mode, 0, "default dock edge must be Top (顶部)");
+        assert!(!def.wheel_switch_enabled, "wheel_switch_enabled must default to false");
         assert!(def.hide_in_fullscreen, "hide_in_fullscreen must default to true");
 
         // 4 dock mode UI choices: 0=Top(0), 1=Left(2), 2=Right(3), 3=Bottom(4).

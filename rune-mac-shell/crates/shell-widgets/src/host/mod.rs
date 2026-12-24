@@ -14,6 +14,7 @@ pub mod telemetry;
 pub mod weather;
 mod weather_cities;
 mod weather_geo;
+mod weather_parse;
 
 pub use actions::{HostAction, install_action_modules, is_allowed_deep_link};
 pub use clipboard::{install_clipboard_module, sanitize_clipboard_summary};

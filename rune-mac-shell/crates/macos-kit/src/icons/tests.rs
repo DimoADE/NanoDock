@@ -363,7 +363,7 @@ fn nanoshot_18_icons_are_registered_monochrome_and_rasterize_cleanly() {
         ("mac-ellipsis-vertical", &MacIcon::ELLIPSIS_VERTICAL),
     ];
 
-    assert_eq!(MacIcon::ALL.len(), 129);
+    assert_eq!(MacIcon::ALL.len(), 131);
 
     let mut seen_names = std::collections::HashSet::new();
     for (label, ic) in MacIcon::ALL {
@@ -421,7 +421,7 @@ fn nanofiles_19_vector_icons_are_16pt_current_color_unique_and_rasterize() {
         ("ARCHIVE_BOX", &MacIcon::ARCHIVE_BOX),
     ];
     assert_eq!(nanofiles_icons.len(), 19);
-    assert_eq!(MacIcon::ALL.len(), 129);
+    assert_eq!(MacIcon::ALL.len(), 131);
 
     let mut seen_names = std::collections::HashSet::new();
     for (_, ic) in MacIcon::ALL {
@@ -463,7 +463,7 @@ fn nanoarchive_6_vector_icons_are_registered_and_rasterize_cleanly() {
         ("KEY_VAULT", &MacIcon::KEY_VAULT),
     ];
     assert_eq!(archive_icons.len(), 6);
-    assert_eq!(MacIcon::ALL.len(), 129);
+    assert_eq!(MacIcon::ALL.len(), 131);
 
     for (const_name, ic) in archive_icons {
         assert_eq!(ic.view, 16.0, "{const_name} must use 16.0 viewBox");
@@ -560,7 +560,7 @@ fn nanoisland_8_icons_are_registered_monochrome_and_rasterize_cleanly() {
         ("mac-store-bag", &MacIcon::STORE_BAG),
     ];
     assert_eq!(ISLAND_ICONS.len(), 22);
-    assert_eq!(MacIcon::ALL.len(), 129);
+    assert_eq!(MacIcon::ALL.len(), 131);
 
     let mut ts = rune::text::TextSystem::new(&[], ("sans-serif", "monospace"));
     for (_, ic) in ISLAND_ICONS {

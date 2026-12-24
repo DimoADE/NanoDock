@@ -17,7 +17,7 @@ use shell_win32::{
 };
 
 use super::annotation_draft::{
-    create_draft_item, hit_test_selection_handle, is_draft_item_meaningful,
+    SelectedStyleChange, create_draft_item, hit_test_selection_handle, is_draft_item_meaningful,
     tool_allows_direct_pick, update_draft_item,
 };
 use super::capture_bridge::{
@@ -301,6 +301,7 @@ impl ShotSessionState {
             {
                 self.selected_annotation_id = Some(hit_id);
                 self.hovered_annotation_id = Some(hit_id);
+                self.sync_style_from_selected_annotation(mon.scale);
                 self.pointer_op = PointerOp::MovingAnnotation {
                     item_id: hit_id,
                     last_local: local,
@@ -508,7 +509,8 @@ impl ShotSessionState {
             }
             return false;
         }
-        if self.phase == ShotPhase::Annotating && self.active_tool.uses_stroke_and_color() {
+        let prop_tool = self.selected_annotation_tool().unwrap_or(self.active_tool);
+        if self.phase == ShotPhase::Annotating && prop_tool.uses_stroke_and_color() {
             let next = if delta > 0.0 {
                 (self.stroke_width_idx + 1).min(2)
             } else {
@@ -516,6 +518,7 @@ impl ShotSessionState {
             };
             if next != self.stroke_width_idx {
                 self.stroke_width_idx = next;
+                let _ = self.apply_style_change_to_selected(SelectedStyleChange::StrokeWidth);
                 return true;
             }
         }
@@ -849,10 +852,12 @@ impl ShotSessionState {
 
     /// Clears stale selection/hover IDs after undo, redo, or clear.
     pub(crate) fn sync_selected_annotation_valid(&mut self) {
-        if let Some(id) = self.selected_annotation_id
-            && !self.doc.items().iter().any(|it| it.id() == id)
-        {
-            self.selected_annotation_id = None;
+        if let Some(id) = self.selected_annotation_id {
+            if self.doc.item_by_id(id).is_none() {
+                self.selected_annotation_id = None;
+            } else {
+                self.sync_style_from_selected_annotation(self.active_selection_dpi_scale());
+            }
         }
         if let Some(id) = self.hovered_annotation_id
             && !self.doc.items().iter().any(|it| it.id() == id)

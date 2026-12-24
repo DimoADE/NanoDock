@@ -43,7 +43,14 @@ pub use state::{
     ShotWheelCallback, ToolbarPlacement, compute_loupe_placement, compute_toolbar_placement,
 };
 pub use stitch_view::{
-    STITCH_PANEL_RADIUS_DIP, STITCH_PANEL_W_DIP, compute_stitch_preview_rect, shot_stitch_view,
+    STITCH_PANEL_RADIUS_DIP, STITCH_PANEL_W_DIP, STITCH_TOOLBAR_BAR_H_DIP,
+    STITCH_TOOLBAR_BAR_W_DIP, STITCH_TOOLBAR_WIN_H_DIP, STITCH_TOOLBAR_WIN_W_DIP,
+    StitchToolbarPlacement, compute_stitch_preview_rect, compute_stitch_toolbar_placement,
+    shot_stitch_toolbar_view, shot_stitch_view,
+};
+pub use subwindow_state::{
+    ShotStitchToolbarState, format_recording_media_badge, format_recording_resolution_with_badge,
+    is_recording_history_item, split_history_media_badge,
 };
 pub use toolbar::{
     SHOT_PRIMARY_TOOLBAR_H_DIP, SHOT_PRIMARY_TOOLBAR_W_DIP, SHOT_SECONDARY_TOOLBAR_H_DIP,

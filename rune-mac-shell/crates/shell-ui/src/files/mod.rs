@@ -31,6 +31,8 @@ mod context_menu_tests;
 #[cfg(test)]
 mod rename_tests;
 #[cfg(test)]
+mod sidebar_drop_tests;
+#[cfg(test)]
 mod tests;
 
 pub use content_list::list_row_height_dip;

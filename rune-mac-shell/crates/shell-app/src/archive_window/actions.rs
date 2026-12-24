@@ -14,12 +14,12 @@ use shell_ui::archive::{
     ProgressHudStatus,
 };
 use shell_ui::settings_window::PAGE_ARCHIVE_GENERAL;
-use shell_win32::{DEFAULT_ARCHIVE_EXTENSIONS, pick_folder_dialog};
+use shell_win32::pick_folder_dialog;
 
 use super::controller::{ArchiveWindowController, PendingPasswordOp};
 use super::projection::{
-    build_encryption_spec, next_free_archive_path, ui_to_compress_format, ui_to_engine_codepage,
-    ui_to_split_preset,
+    build_encryption_spec, next_free_archive_path, sanitize_output_stem, ui_to_compress_format,
+    ui_to_engine_codepage, ui_to_split_preset,
 };
 
 /// Handles a UI `ArchiveAction` emitted from `archive_view` or `progress_hud_view`.
@@ -527,9 +527,8 @@ fn start_compress_from_wizard_state(
     } else {
         PathBuf::from(wizard.output_dir.trim())
     };
-    let raw_name = wizard.output_name.text.trim();
-    let stem = if raw_name.is_empty() { "Archive" } else { raw_name };
-    let output_path = next_free_archive_path(&dir, stem, ext);
+    let stem = sanitize_output_stem(&wizard.output_name.text, ext);
+    let output_path = next_free_archive_path(&dir, &stem, ext);
     let encryption = build_encryption_spec(
         &wizard.password.text,
         ctrl.prefs.zip_use_aes256,
@@ -635,13 +634,14 @@ fn handle_toggle_assoc_ext(ctrl: &mut ArchiveWindowController, ext: &str) {
     } else {
         ctrl.prefs.associated_extensions.push(norm);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let exts = if ctrl.prefs.associated_extensions.is_empty() {
-            DEFAULT_ARCHIVE_EXTENSIONS.iter().map(|s| (*s).to_owned()).collect()
-        } else {
-            ctrl.prefs.associated_extensions.clone()
-        };
-        let _ = win_assoc::apply_associations(&exe, &exts, ctrl.prefs.register_explorer_menu);
+    if ctrl.prefs.associated_extensions.is_empty() {
+        let _ = win_assoc::restore_all_associations();
+    } else if let Ok(exe) = std::env::current_exe() {
+        let _ = win_assoc::apply_associations(
+            &exe,
+            &ctrl.prefs.associated_extensions,
+            ctrl.prefs.register_explorer_menu,
+        );
     }
     ctrl.refresh_vault_and_assoc();
 }

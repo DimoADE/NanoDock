@@ -161,8 +161,12 @@ fn nano_island_expanded_pages_render_past_legacy_scroll_caps() {
 }
 
 #[test]
-fn list_island_wheel_scrolls_list_while_header_dots_and_shift_flip_pages() {
+fn list_island_wheel_scrolls_list_while_non_list_zones_and_toggle_gate_page_flip() {
     let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    assert!(
+        !s.config.wheel_switch_enabled,
+        "wheel page switching must be disabled by default"
+    );
     s.v2 = NanoIslandV2Config::all_enabled();
     s.phase = IslandPhase::Expanded;
     s.expand_progress.snap(1.0);
@@ -184,40 +188,35 @@ fn list_island_wheel_scrolls_list_while_header_dots_and_shift_flip_pages() {
     rt.frame(0.0);
 
     let (scroll_x, scroll_y) = rt.find("island-clip-scroll").expect("clipboard scroll viewport");
+    let (top_bar_x, top_bar_y) = rt.find("island-clip-top-bar").expect("clipboard top bar");
+    let (hdr_x, hdr_y) = rt.find("island-expanded-header").expect("expanded header");
+    let (dots_x, dots_y) = rt.find("island-pagination-dots").expect("pagination dots");
     let before_top = rt.find("island-clip-row-0").expect("first clip row").1;
 
-    // 1. Plain vertical wheel inside the clipboard list runs through the real `on_wheel` chain,
-    //    declines page flipping, and scrolls the native clipboard list instead.
+    // --- Part A: Default (wheel_switch_enabled = false) ---
+    // 1. Plain vertical wheel inside the clipboard list scrolls the list and never flips.
     rt.wheel_xy(scroll_x, scroll_y, 0.0, -80.0);
     for _ in 0..12 {
         rt.frame(0.016);
     }
-    assert_eq!(
-        rt.state.active_page_id(),
-        ISLAND_PAGE_CLIPBOARD,
-        "vertical wheel inside clipboard list must scroll the list, not flip island pages"
-    );
+    assert_eq!(rt.state.active_page_id(), ISLAND_PAGE_CLIPBOARD);
     let after_top = rt.find("island-clip-row-0").expect("first clip row after scroll").1;
     assert!(
         after_top < before_top - 4.0,
-        "clipboard scroll list must actually move upward on wheel down: before={before_top}, after={after_top}"
+        "clipboard list must still scroll when wheel_switch_enabled is false: before={before_top}, after={after_top}"
     );
 
-    // Let Rune's 0.1s unphased wheel gesture end cleanly before starting the next gesture.
-    rt.frame(0.35);
-
-    // 2. Vertical wheel on the expanded header flips pages cleanly even on a list page.
-    let (hdr_x, hdr_y) = rt.find("island-expanded-header").expect("expanded header");
-    rt.wheel_xy(hdr_x, hdr_y, 0.0, -40.0);
-    rt.frame(0.016);
-    assert_ne!(
-        rt.state.active_page_id(),
-        ISLAND_PAGE_CLIPBOARD,
-        "wheel over expanded header must flip to the next island page"
-    );
-
-    // 3. Switch back to Clipboard and verify Shift + wheel and horizontal wheel flip pages anywhere.
-    rt.state.active_tab_widget_id = Some(ISLAND_PAGE_CLIPBOARD.to_owned());
+    // 2. When wheel_switch_enabled is false, wheel over top bar / header / dots / Shift+wheel never flips.
+    for (x, y) in [(top_bar_x, top_bar_y), (hdr_x, hdr_y), (dots_x, dots_y)] {
+        rt.frame(0.35);
+        rt.wheel_xy(x, y, 0.0, -40.0);
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.active_page_id(),
+            ISLAND_PAGE_CLIPBOARD,
+            "wheel switching disabled must block page flip at ({x}, {y})"
+        );
+    }
     rt.frame(0.35);
     let shift_mods = Mods {
         shift: true,
@@ -225,10 +224,63 @@ fn list_island_wheel_scrolls_list_while_header_dots_and_shift_flip_pages() {
     };
     rt.wheel_event(WheelEvent::new(0.0, -40.0).at(scroll_x, scroll_y).mods(shift_mods));
     rt.frame(0.016);
+    assert_eq!(
+        rt.state.active_page_id(),
+        ISLAND_PAGE_CLIPBOARD,
+        "Shift+wheel must not flip when wheel_switch_enabled is false"
+    );
+
+    // --- Part B: Enabled (wheel_switch_enabled = true) ---
+    rt.state.config.wheel_switch_enabled = true;
+    rt.frame(0.35);
+
+    // 3. Plain vertical wheel INSIDE the scroll list still scrolls the list and does NOT flip.
+    let mid_top = rt.find("island-clip-row-0").expect("clip row before second scroll").1;
+    rt.wheel_xy(scroll_x, scroll_y, 0.0, -80.0);
+    for _ in 0..12 {
+        rt.frame(0.016);
+    }
+    assert_eq!(
+        rt.state.active_page_id(),
+        ISLAND_PAGE_CLIPBOARD,
+        "vertical wheel inside clipboard scroll list must scroll instead of flipping even when wheel switching is enabled"
+    );
+    let mid_after = rt.find("island-clip-row-0").expect("clip row after second scroll").1;
+    assert!(
+        mid_after < mid_top - 2.0,
+        "clipboard scroll list must keep scrolling when wheel switching is enabled: before={mid_top}, after={mid_after}"
+    );
+
+    // 4. Vertical wheel OUTSIDE the list (top toolbar inside the list page body!) flips pages!
+    rt.frame(0.35);
+    rt.wheel_xy(top_bar_x, top_bar_y, 0.0, -40.0);
+    rt.frame(0.016);
     assert_ne!(
         rt.state.active_page_id(),
         ISLAND_PAGE_CLIPBOARD,
-        "Shift + wheel over list body must flip island pages"
+        "wheel over non-list top toolbar inside a list page must flip pages when enabled"
+    );
+
+    // 5. Vertical wheel on the expanded header flips pages cleanly.
+    rt.state.active_tab_widget_id = Some(ISLAND_PAGE_CLIPBOARD.to_owned());
+    rt.frame(0.35);
+    rt.wheel_xy(hdr_x, hdr_y, 0.0, -40.0);
+    rt.frame(0.016);
+    assert_ne!(
+        rt.state.active_page_id(),
+        ISLAND_PAGE_CLIPBOARD,
+        "wheel over expanded header must flip to the next island page when enabled"
+    );
+
+    // 6. Shift + wheel and horizontal wheel over the list body flip pages when enabled.
+    rt.state.active_tab_widget_id = Some(ISLAND_PAGE_CLIPBOARD.to_owned());
+    rt.frame(0.35);
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(scroll_x, scroll_y).mods(shift_mods));
+    rt.frame(0.016);
+    assert_ne!(
+        rt.state.active_page_id(),
+        ISLAND_PAGE_CLIPBOARD,
+        "Shift + wheel over list body must flip island pages when enabled"
     );
 
     rt.state.active_tab_widget_id = Some(ISLAND_PAGE_CLIPBOARD.to_owned());
@@ -238,10 +290,10 @@ fn list_island_wheel_scrolls_list_while_header_dots_and_shift_flip_pages() {
     assert_ne!(
         rt.state.active_page_id(),
         ISLAND_PAGE_CLIPBOARD,
-        "horizontal wheel over list body must flip island pages"
+        "horizontal wheel over list body must flip island pages when enabled"
     );
 
-    // 4. Plain vertical wheel on non-list Hardware Overview still flips pages.
+    // 7. Plain vertical wheel on non-list Hardware Overview flips pages when enabled.
     rt.state.active_tab_widget_id = Some(ISLAND_PAGE_PERFORMANCE.to_owned());
     rt.state.hub.perf.active_subtab = 0;
     rt.frame(0.35);

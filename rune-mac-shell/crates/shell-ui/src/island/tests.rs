@@ -482,7 +482,13 @@ fn wheel_arrows_dots_and_keyboard_switch_pages_with_cooldown_and_wrap() {
     );
     assert_eq!(s.active_page_index(), 0);
 
-    // Wheel down -> next page; rapid event inside 180ms cooldown ignored.
+    // Wheel switching is disabled by default: wheel never flips pages until opted in.
+    assert!(!s.config.wheel_switch_enabled);
+    assert!(!s.handle_wheel_page_flip(-1.0, 0.5));
+    assert_eq!(s.active_page_index(), 0);
+
+    // Enable wheel page switching: wheel down -> next page; rapid event inside 180ms cooldown ignored.
+    s.config.wheel_switch_enabled = true;
     assert!(s.handle_wheel_page_flip(-1.0, 1.0));
     assert_eq!(s.active_page_id(), ISLAND_PAGE_NETWORK);
     assert!(!s.handle_wheel_page_flip(-1.0, 1.05));

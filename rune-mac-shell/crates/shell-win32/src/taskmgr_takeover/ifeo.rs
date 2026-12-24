@@ -1,8 +1,9 @@
 //! Reversible IFEO `Debugger` takeover for `taskmgr.exe` with backup restoration, UAC `runas`
 //! helper elevation, and `DEBUG_ONLY_THIS_PROCESS` native Task Manager bypass launch.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
@@ -132,6 +133,112 @@ pub fn is_debugger_pointing_to_exe(value: &str, exe_path: &Path) -> bool {
         .any(|tok| tok.eq_ignore_ascii_case(OPEN_MONITOR_FLAG))
 }
 
+/// Returns `true` iff `value` points to any NanoDock shell executable (`shell-app.exe` or
+/// `NanoDock.exe`) with `--open-monitor`, preventing dev/release installs from backing up or
+/// restoring another NanoDock copy into `NanoDockPrevDebugger`.
+pub(super) fn is_any_nanodock_debugger_value(value: &str) -> bool {
+    let Some((candidate_exe, rest)) = split_debugger_exe_and_args(value) else {
+        return false;
+    };
+    let normalized = normalize_exe_for_compare(candidate_exe);
+    let file_name = Path::new(&normalized)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("");
+    let is_nanodock_exe = file_name == "shell-app.exe" || file_name == "nanodock.exe";
+    is_nanodock_exe
+        && rest
+            .split_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case(OPEN_MONITOR_FLAG))
+}
+
+fn is_taskmgr_target_arg(arg: &OsStr) -> bool {
+    let raw = arg.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let normalized = stripped.replace('/', r"\");
+    let leaf = Path::new(&normalized)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(normalized.as_str());
+    leaf.eq_ignore_ascii_case("taskmgr.exe") || leaf.eq_ignore_ascii_case("taskmgr")
+}
+
+/// Detects Windows IFEO `taskmgr.exe` debugger redirections:
+/// `<exe> --open-monitor "C:\Windows\System32\Taskmgr.exe" [extra_args...]`.
+///
+/// Returns `Some(extra_args)` when invoked by IFEO for `taskmgr.exe`, or `None` for explicit CLI
+/// invocations like `shell-app --open-monitor` (without a `taskmgr.exe` target).
+pub(super) fn parse_ifeo_taskmgr_redirect(args: &[OsString]) -> Option<Vec<OsString>> {
+    if args.iter().any(|a| a == RESTORE_TASKMGR_FLAG) {
+        return None;
+    }
+    let idx = args
+        .iter()
+        .position(|a| a.to_string_lossy().eq_ignore_ascii_case(OPEN_MONITOR_FLAG))?;
+    let target = args.get(idx + 1)?;
+    if !is_taskmgr_target_arg(target) {
+        return None;
+    }
+    Some(args[idx + 2..].to_vec())
+}
+
+fn append_windows_cmd_arg(out: &mut String, arg: &str) {
+    let needs_quotes = arg.is_empty() || arg.chars().any(|c| matches!(c, ' ' | '\t' | '"'));
+    if !needs_quotes {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+}
+
+/// Builds a mutable NUL-terminated UTF-16 command line forwarding `extra_args` (such as `/2` or
+/// `/4`) to native `Taskmgr.exe`, or `None` when no extra arguments were supplied.
+pub(super) fn build_taskmgr_command_line(
+    taskmgr_exe: &Path,
+    extra_args: &[OsString],
+) -> Option<Vec<u16>> {
+    if extra_args.is_empty() {
+        return None;
+    }
+    let mut cmd = String::new();
+    append_windows_cmd_arg(&mut cmd, &taskmgr_exe.to_string_lossy());
+    for arg in extra_args {
+        let s = arg.to_string_lossy();
+        if s.contains('\0') {
+            continue;
+        }
+        cmd.push(' ');
+        append_windows_cmd_arg(&mut cmd, &s);
+    }
+    Some(OsStr::new(&cmd).encode_wide().chain(std::iter::once(0)).collect())
+}
+
 pub(super) fn classify_debugger_value(
     raw_value: Option<&str>,
     exe_path: &Path,
@@ -200,7 +307,10 @@ pub fn install_taskmgr_ifeo_local() -> Result<()> {
         .map_err(|e| ShellWin32Error::win32("get_string(Debugger)", e))?
     {
         let trimmed = existing.trim();
-        if !trimmed.is_empty() && !is_debugger_pointing_to_exe(trimmed, &exe) {
+        if !trimmed.is_empty()
+            && !is_debugger_pointing_to_exe(trimmed, &exe)
+            && !is_any_nanodock_debugger_value(trimmed)
+        {
             key.set_string(TASKMGR_IFEO_BACKUP_VALUE, trimmed)
                 .map_err(|e| ShellWin32Error::win32("set_string(NanoDockPrevDebugger)", e))?;
         }
@@ -236,12 +346,19 @@ fn uninstall_taskmgr_ifeo_inner(force: bool) -> Result<()> {
         let _ = missing_reg(key.remove_value(TASKMGR_IFEO_BACKUP_VALUE));
         return Ok(());
     };
-    if !force && !is_debugger_pointing_to_exe(current_val, &exe) {
+    if !force
+        && !is_debugger_pointing_to_exe(current_val, &exe)
+        && !is_any_nanodock_debugger_value(current_val)
+    {
         return Ok(());
     }
     let backup = missing_reg(key.get_string(TASKMGR_IFEO_BACKUP_VALUE))
         .map_err(|e| ShellWin32Error::win32("get_string(NanoDockPrevDebugger)", e))?;
-    if let Some(prev) = backup.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(prev) = backup
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_any_nanodock_debugger_value(s))
+    {
         key.set_string(IFEO_DEBUGGER_VALUE, prev)
             .map_err(|e| ShellWin32Error::win32("restore Debugger backup", e))?;
     } else {
@@ -438,8 +555,13 @@ fn request_elevated_action(action: IfeoAction) -> Result<()> {
     }
 }
 
-/// Top-of-`main()` dispatcher for `--nanodock-taskmgr-ifeo install|uninstall <pid>` and
-/// `--restore-taskmgr`. Returns `Some(exit_code)` when handled and the process should exit.
+/// Top-of-`main()` dispatcher for `--nanodock-taskmgr-ifeo install|uninstall <pid>`,
+/// `--restore-taskmgr`, and Windows IFEO `taskmgr.exe` redirections
+/// (`--open-monitor "C:\Windows\System32\Taskmgr.exe" [args...]`).
+///
+/// When invoked by IFEO while NanoDock is NOT running (or already shutting down), transparently
+/// bypasses IFEO to launch native Windows `Taskmgr.exe` and exits instead of auto-restarting the
+/// NanoDock desktop shell. Returns `Some(exit_code)` when handled and the process should exit.
 pub fn dispatch_taskmgr_ifeo_helper() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some(request) = parse_ifeo_helper_request(&args) {
@@ -458,6 +580,20 @@ pub fn dispatch_taskmgr_ifeo_helper() -> Option<i32> {
             Err(_) => 1,
         });
     }
+    if let Some(extra_args) = parse_ifeo_taskmgr_redirect(&args) {
+        if super::wake::signal_open_monitor_in_running_instance() {
+            return Some(0);
+        }
+        return Some(match launch_native_taskmgr_bypass_local(&extra_args) {
+            Ok(()) => 0,
+            Err(err) => {
+                crate::log_warn(format!(
+                    "IFEO taskmgr bypass fallback failed while NanoDock is not running: {err}"
+                ));
+                1
+            }
+        });
+    }
     None
 }
 
@@ -465,7 +601,7 @@ fn run_elevated_action(action: IfeoAction) -> i32 {
     let outcome = match action {
         IfeoAction::Install => install_taskmgr_ifeo_local(),
         IfeoAction::Uninstall => uninstall_taskmgr_ifeo_local(),
-        IfeoAction::Bypass => launch_native_taskmgr_bypass_local(),
+        IfeoAction::Bypass => launch_native_taskmgr_bypass_local(&[]),
     };
     match outcome {
         Ok(()) => action.exit_code() as i32,
@@ -478,9 +614,11 @@ fn resolve_system_taskmgr_path() -> PathBuf {
     PathBuf::from(root).join("System32").join("Taskmgr.exe")
 }
 
-fn launch_native_taskmgr_bypass_local() -> Result<()> {
+fn launch_native_taskmgr_bypass_local(extra_args: &[OsString]) -> Result<()> {
     let taskmgr = resolve_system_taskmgr_path();
     let app = HSTRING::from(taskmgr.as_os_str());
+    let mut cmd_line_buf = build_taskmgr_command_line(&taskmgr, extra_args);
+    let cmd_line = cmd_line_buf.as_mut().map(|buf| PWSTR(buf.as_mut_ptr()));
     let si = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -489,7 +627,7 @@ fn launch_native_taskmgr_bypass_local() -> Result<()> {
     let created = unsafe {
         CreateProcessW(
             PCWSTR(app.as_ptr()),
-            None,
+            cmd_line,
             None,
             None,
             false,
@@ -525,5 +663,5 @@ pub fn launch_native_taskmgr_bypass() -> Result<()> {
     if query_taskmgr_ifeo_status() != TaskMgrTakeoverStatus::ActiveOurs {
         return crate::controls::open_task_manager();
     }
-    launch_native_taskmgr_bypass_local()
+    launch_native_taskmgr_bypass_local(&[])
 }

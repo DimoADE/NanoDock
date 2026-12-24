@@ -225,13 +225,27 @@ impl MacIcon {
     pub const PLAY: Icon = Icon {
         name: "mac-play",
         view: 16.0,
-        body: r#"<path d="M4.8 3.4l8 4.6-8 4.6V3.4z" fill="currentColor"/>"#,
+        body: r#"<path d="M4.6 3.0l8.4 5.0-8.4 5.0V3.0z" fill="currentColor"/>"#,
     };
 
     pub const PAUSE: Icon = Icon {
         name: "mac-pause",
         view: 16.0,
-        body: r#"<rect x="4.2" y="3.4" width="2.6" height="9.2" rx="0.9" fill="currentColor"/><rect x="9.2" y="3.4" width="2.6" height="9.2" rx="0.9" fill="currentColor"/>"#,
+        body: r#"<rect x="4.0" y="3.0" width="2.8" height="10.0" rx="0.8" fill="currentColor"/><rect x="9.2" y="3.0" width="2.8" height="10.0" rx="0.8" fill="currentColor"/>"#,
+    };
+
+    /// Solid double-left skip-previous transport glyph (`backward.fill`).
+    pub const BACKWARD_FILL: Icon = Icon {
+        name: "mac-backward-fill",
+        view: 16.0,
+        body: r#"<path d="M8.1 3.7a.55.55 0 0 0-.86-.45L1.55 7.55a.55.55 0 0 0 0 .9l5.69 4.3a.55.55 0 0 0 .86-.45V8.65l5.44 4.1a.55.55 0 0 0 .86-.45V3.7a.55.55 0 0 0-.86-.45L8.1 7.35V3.7z" fill="currentColor"/>"#,
+    };
+
+    /// Solid double-right skip-next transport glyph (`forward.fill`).
+    pub const FORWARD_FILL: Icon = Icon {
+        name: "mac-forward-fill",
+        view: 16.0,
+        body: r#"<path d="M7.9 3.7a.55.55 0 0 1 .86-.45l5.69 4.3a.55.55 0 0 1 0 .9l-5.69 4.3a.55.55 0 0 1-.86-.45V8.65l-5.44 4.1a.55.55 0 0 1-.86-.45V3.7a.55.55 0 0 1 .86-.45L7.9 7.35V3.7z" fill="currentColor"/>"#,
     };
 
     pub const SPEAKER_WAVE: Icon = Icon {
@@ -734,6 +748,8 @@ impl MacIcon {
         ("Heart", &Self::HEART),
         ("Play", &Self::PLAY),
         ("Pause", &Self::PAUSE),
+        ("Backward Fill", &Self::BACKWARD_FILL),
+        ("Forward Fill", &Self::FORWARD_FILL),
         ("Speaker Wave", &Self::SPEAKER_WAVE),
         ("Speaker Slash", &Self::SPEAKER_SLASH),
         ("Sidebar Left", &Self::SIDEBAR_LEFT),

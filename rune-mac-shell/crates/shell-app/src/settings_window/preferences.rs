@@ -269,21 +269,27 @@ impl ShellRuntime {
                 return Ok(());
             };
             Some(path)
-        } else if matches!(change, Change::Command(ShotChooseSaveDirectory)) {
+        } else if matches!(
+            change,
+            Change::Command(ShotChooseSaveDirectory | ShotChooseRecordSaveDirectory)
+        ) {
             if self.is_headless {
                 return Ok(());
             }
+            let is_record = matches!(change, Change::Command(ShotChooseRecordSaveDirectory));
             let current_dir = {
                 let store = self
                     .settings_store
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let raw = store.settings().preferences.shot.save_directory.trim();
-                if raw.is_empty() {
-                    Some(shell_capture::default_save_directory())
+                let shot = &store.settings().preferences.shot;
+                let raw = if is_record {
+                    shot.effective_record_save_dir()
                 } else {
-                    Some(std::path::PathBuf::from(raw))
-                }
+                    let s = shot.save_directory.trim();
+                    (!s.is_empty()).then_some(s)
+                };
+                Some(raw.map(std::path::PathBuf::from).unwrap_or_else(shell_capture::default_save_directory))
             };
             let Some(path) = pick_shot_save_directory_sta(current_dir) else {
                 return Ok(());
@@ -393,6 +399,12 @@ impl ShellRuntime {
             Change::Command(ShotChooseSaveDirectory) => {
                 if let Some(path) = chosen.as_ref() {
                     cfg.preferences.shot.save_directory = path.to_string_lossy().into_owned();
+                }
+            }
+            Change::Command(ShotChooseRecordSaveDirectory) => {
+                if let Some(path) = chosen.as_ref() {
+                    cfg.preferences.shot.record_save_directory =
+                        path.to_string_lossy().into_owned();
                 }
             }
             Change::Command(FilesAddBookmark) => {

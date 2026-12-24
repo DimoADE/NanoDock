@@ -25,11 +25,23 @@ pub fn probe_external_7z(override_path: Option<&Path>) -> ExternalCodecStatus {
 
 /// Opens an archive and returns its parsed in-memory [`ArchiveIndex`].
 pub fn open_archive(path: &Path, password: Option<&str>, preferred_locale: &str) -> ArchiveResult<ArchiveIndex> {
+    open_archive_with_external(path, password, preferred_locale, None)
+}
+
+/// Opens an archive with an optional user-configured external `7z.exe` fallback path.
+pub fn open_archive_with_external(
+    path: &Path,
+    password: Option<&str>,
+    preferred_locale: &str,
+    external_7z_path: Option<&Path>,
+) -> ArchiveResult<ArchiveIndex> {
     let format = detect_archive_format(path)
         .ok_or_else(|| ArchiveError::UnsupportedFormat(path.display().to_string()))?;
     match format {
         ArchiveFormat::Zip => zip_codec::open_zip(path, preferred_locale),
-        ArchiveFormat::SevenZ => sevenz_codec::open_sevenz(path, password),
+        ArchiveFormat::SevenZ => {
+            sevenz_codec::open_sevenz_with_external(path, password, external_7z_path)
+        }
         ArchiveFormat::Rar => rar_codec::open_rar(path, password, preferred_locale),
         _ => tar_codec::open_tar_or_stream(path, format, preferred_locale),
     }
@@ -121,7 +133,9 @@ pub fn test_archive(
         .ok_or_else(|| ArchiveError::UnsupportedFormat(path.display().to_string()))?;
     match format {
         ArchiveFormat::Zip => zip_codec::test_zip(path, password, cancel, pause, progress),
-        ArchiveFormat::SevenZ => sevenz_codec::test_sevenz(path, password, cancel, pause, progress),
+        ArchiveFormat::SevenZ => {
+            sevenz_codec::test_sevenz(path, password, external_7z_path, cancel, pause, progress)
+        }
         ArchiveFormat::Rar => rar_codec::test_rar(path, password, external_7z_path, cancel, pause, progress),
         _ => tar_codec::test_tar_or_stream(path, format, cancel, pause, progress),
     }

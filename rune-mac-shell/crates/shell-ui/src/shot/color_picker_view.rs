@@ -170,7 +170,7 @@ pub(crate) fn build_color_picker_popover(
     placement: ToolbarPlacement,
     theme: &MacTheme,
 ) -> Option<El> {
-    if !state.color_picker_open || !state.active_tool.uses_stroke_and_color() {
+    if !state.color_picker_open || !state.effective_property_tool().uses_stroke_and_color() {
         return None;
     }
     let copy = shot_copy(state.locale);

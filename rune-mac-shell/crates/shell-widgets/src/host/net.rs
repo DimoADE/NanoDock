@@ -494,6 +494,19 @@ impl SwrNetService {
         }
     }
 
+    /// Enqueues an immediate background refresh for `url` while preserving existing cached data
+    /// (stale-while-revalidate) so manual refresh buttons never flash blank skeletons.
+    pub(crate) fn trigger_refresh_for_instance(
+        &self,
+        instance_id: u64,
+        url: &str,
+        allow_domains: &[String],
+    ) {
+        if validate_fetch_url(url, allow_domains).is_ok() {
+            self.enqueue_refresh(url, instance_id);
+        }
+    }
+
     fn enqueue_refresh(&self, url: &str, instance_id: u64) {
         let tx_opt = self.tx.lock().ok().and_then(|g| g.clone());
         let Some(tx) = tx_opt else {

@@ -546,3 +546,75 @@ fn p0_02_overwrite_move_and_undo_restores_both_source_and_original_target() {
     assert_eq!(fs::read(&src_file).unwrap(), b"moved-v2");
     assert_eq!(fs::read(&dst_file).unwrap(), b"previous-v1");
 }
+
+#[test]
+fn transfer_progress_reports_source_dest_created_paths_and_skipped_flag() {
+    let tmp = TempDir::new("transfer-progress-meta");
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // Seed an existing colliding file in dst so KeepBoth renames the moved file.
+    fs::write(dst_dir.join("dup.txt"), b"existing").unwrap();
+    let src_dup = src_dir.join("dup.txt");
+    let src_new = src_dir.join("fresh.txt");
+    fs::write(&src_dup, b"incoming-dup").unwrap();
+    fs::write(&src_new, b"incoming-fresh").unwrap();
+
+    let mut events = Vec::new();
+    move_items(
+        301,
+        &[src_dup.clone(), src_new.clone()],
+        &dst_dir,
+        ConflictPolicy::KeepBoth,
+        &CancelToken::new(),
+        |p| events.push(p),
+    )
+    .expect("move with KeepBoth");
+
+    let final_move = events.last().expect("final move progress");
+    assert!(final_move.finished);
+    assert!(!final_move.failed_or_skipped);
+    assert_eq!(final_move.source_dirs, vec![src_dir.clone()]);
+    assert_eq!(final_move.dest_dir.as_ref(), Some(&dst_dir));
+    assert_eq!(final_move.created_paths.len(), 2);
+    assert_eq!(final_move.created_paths[0], dst_dir.join("dup (2).txt"));
+    assert_eq!(final_move.created_paths[1], dst_dir.join("fresh.txt"));
+
+    // Skip policy marks `failed_or_skipped = true` and omits skipped items from `created_paths`.
+    let src_skip = src_dir.join("dup.txt");
+    fs::write(&src_skip, b"will-skip").unwrap();
+    let mut skip_events = Vec::new();
+    move_items(
+        302,
+        std::slice::from_ref(&src_skip),
+        &dst_dir,
+        ConflictPolicy::Skip,
+        &CancelToken::new(),
+        |p| skip_events.push(p),
+    )
+    .expect("move with Skip");
+    let final_skip = skip_events.last().expect("final skip progress");
+    assert!(final_skip.finished);
+    assert!(final_skip.failed_or_skipped);
+    assert!(final_skip.created_paths.is_empty());
+    assert!(src_skip.exists(), "skipped source must stay in src_dir");
+
+    // Copy also reports dest_dir and actual KeepBoth created_paths.
+    let mut copy_events = Vec::new();
+    copy_items(
+        303,
+        std::slice::from_ref(&src_skip),
+        &dst_dir,
+        ConflictPolicy::KeepBoth,
+        &CancelToken::new(),
+        |p| copy_events.push(p),
+    )
+    .expect("copy with KeepBoth");
+    let final_copy = copy_events.last().expect("final copy progress");
+    assert!(final_copy.finished);
+    assert!(!final_copy.failed_or_skipped);
+    assert_eq!(final_copy.dest_dir.as_ref(), Some(&dst_dir));
+    assert_eq!(final_copy.created_paths, vec![dst_dir.join("dup (3).txt")]);
+}

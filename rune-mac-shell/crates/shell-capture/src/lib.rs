@@ -34,9 +34,9 @@ pub use history::{
 };
 pub use model::{
     AnnotationItem, AnnotationStyle, AnnotationTool, CapturedMonitor, ExportFormat, ExportOptions,
-    EyedropperSample, HistoryEntryMeta, HistoryRecord, MagnifierSample, OcrError, OcrLanguageInfo,
-    OcrLine, OcrResult, OcrWord, PointF, RectF, ResizeEdge, RgbaBuffer, RgbaColor, SelectionRect,
-    VirtualCanvas,
+    EyedropperSample, HistoryEntryMeta, HistoryMediaKind, HistoryRecord, MagnifierSample, OcrError,
+    OcrLanguageInfo, OcrLine, OcrResult, OcrWord, PointF, RectF, ResizeEdge, RgbaBuffer, RgbaColor,
+    SelectionRect, VirtualCanvas,
 };
 pub use ocr::{
     AiApiProtocol, AiTranslatorConfig, AiVisionOcrConfig, AiVisionOcrEngine, DetectedLocalOcr,

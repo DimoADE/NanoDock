@@ -471,3 +471,25 @@ pub(super) static TRANSLATIONS: [[&str; 4]; Label::RadialSearch as usize + 1] = 
     ["打开 NanoSearch 全局搜索", "開啟 NanoSearch 全域搜尋", "開啟 NanoSearch 全局搜尋", "Open NanoSearch Global Search"],
     ["NanoSearch 文件搜索", "NanoSearch 檔案搜尋", "NanoSearch 檔案搜尋", "NanoSearch File Search"],
 ];
+
+pub(super) fn extra_shot_label_text(
+    label: super::Label,
+    locale: super::UiLocale,
+) -> Option<&'static str> {
+    let row = match label {
+        super::Label::ShotRecordSaveDirectory => [
+            "录屏保存目录",
+            "錄影儲存目錄",
+            "錄影儲存目錄",
+            "Recording save folder",
+        ],
+        super::Label::ShotChooseRecordSaveDirectory => [
+            "选择录屏保存文件夹…",
+            "選擇錄影儲存資料夾…",
+            "選擇錄影儲存資料夾…",
+            "Choose recording folder…",
+        ],
+        _ => return None,
+    };
+    Some(row[locale.to_u8() as usize])
+}

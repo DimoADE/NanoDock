@@ -12,7 +12,7 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-use super::press_hub_action;
+use super::{press_hub_action, wheel_scroll_list};
 
 const SHELF_SLOTS_PER_ROW: usize = 4;
 const MAX_VISIBLE_SHELF_SLOTS: usize = 12;
@@ -295,6 +295,8 @@ pub fn render_shelf_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
+            .hit()
+            .on_wheel_handler(wheel_scroll_list("island-shelf-scroll"))
             .child(grid)
     };
 

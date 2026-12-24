@@ -15,7 +15,7 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-use super::{edit_todo_draft, press_hub_action, submit_todo_draft};
+use super::{edit_todo_draft, press_hub_action, submit_todo_draft, wheel_scroll_list};
 
 fn press_daily(action: DailyAction) -> TxHandler {
     press_hub_action(IslandAction::Daily(action))
@@ -387,6 +387,8 @@ pub fn render_todos_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
+            .hit()
+            .on_wheel_handler(wheel_scroll_list("island-todos-list-scroll"))
             .child(list)
     };
 

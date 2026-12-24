@@ -44,7 +44,7 @@ pub struct NanoArchivePreferences {
     pub zip_bomb_guard: bool,
 
     // Compression presets
-    /// Default archive creation format: `0`=ZIP, `1`=7z, `2`=TAR.ZST, `3`=TAR.GZ, `4`=TAR.XZ (`0..=4`, default `0`).
+    /// Default archive creation format: `0`=ZIP, `1`=7z, `2`=TAR.XZ, `3`=TAR.GZ, `4`=TAR (`0..=4`, default `0`).
     pub default_create_format: u32,
     /// Default compression level: `0`=Store, `1`=Fast, `2`=Normal, `3`=High, `4`=Ultra (`0..=4`, default `2`).
     pub default_compress_level: u32,

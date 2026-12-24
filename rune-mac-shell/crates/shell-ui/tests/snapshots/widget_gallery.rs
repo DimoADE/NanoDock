@@ -393,6 +393,11 @@ fn snapshot_settings_shot_record_border_modes() {
             (Label::ShotRecordShowCursor, Control::Switch(true)),
             (Label::ShotRecordShowHud, Control::Switch(true)),
             (Label::ShotRecordShowSelectionBorder, Control::Switch(true)),
+            (
+                Label::ShotRecordSaveDirectory,
+                Control::Detail(r"D:\Videos\NanoShot".into()),
+            ),
+            (Label::ShotChooseRecordSaveDirectory, Control::Command),
             (Label::ShotIntegrationSection, Control::Section),
             (Label::ShotShowCompletionToast, Control::Switch(true)),
         ];
@@ -410,5 +415,340 @@ fn snapshot_settings_shot_record_border_modes() {
         );
         let pixels = target.read(&gpu.device);
         write_png(&dir.join(filename), w, h, &pixels);
+    }
+}
+
+#[test]
+fn snapshot_stitch_toolbar_and_archive_7z_modes() {
+    use shell_ui::archive::{
+        ArchiveFormatPreset, CompressWizardWindowState, WizardSourceItem,
+        compress_wizard_window_view,
+    };
+    use shell_ui::shot::{
+        STITCH_TOOLBAR_WIN_H_DIP, STITCH_TOOLBAR_WIN_W_DIP, ShotStitchToolbarState,
+        shot_stitch_toolbar_view,
+    };
+
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("skipping stitch/archive snapshots: no headless GPU adapter");
+        return;
+    };
+    let dir = snapshot_output_dir("shell-ui-snapshots");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    for (tag, dark, reduced) in [
+        ("light", false, false),
+        ("dark", true, false),
+        ("rt", true, true),
+    ] {
+        let (sw, sh) = (
+            STITCH_TOOLBAR_WIN_W_DIP as u32,
+            STITCH_TOOLBAR_WIN_H_DIP as u32,
+        );
+        let st = ShotStitchToolbarState {
+            theme_dark: dark,
+            reduce_transparency: reduced,
+            locale: UiLocale::ZhCn,
+            tooltip_below: true,
+            hovered_button: Some(3),
+            ..ShotStitchToolbarState::default()
+        };
+        let mut rt = Runtime::new(
+            st,
+            |s, _| shot_stitch_toolbar_view(s),
+            (STITCH_TOOLBAR_WIN_W_DIP, STITCH_TOOLBAR_WIN_H_DIP),
+            Env::new(dark, 1.0),
+        );
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, sw, sh);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        write_png(
+            &dir.join(format!("stitch_toolbar_{tag}.png")),
+            sw,
+            sh,
+            &target.read(&gpu.device),
+        );
+
+        let wiz_size = (460.0f32, 420.0f32);
+        let mut wiz = CompressWizardWindowState {
+            dark,
+            reduce_transparency: reduced,
+            locale: UiLocale::ZhCn,
+            window_active: true,
+            ..CompressWizardWindowState::default()
+        };
+        wiz.wizard.format = ArchiveFormatPreset::SevenZ;
+        wiz.wizard.output_name = rune::TextEdit::new("Release_v0.2.7");
+        wiz.wizard.output_dir = r"D:\Exports".to_owned();
+        wiz.wizard.source_paths = vec![r"D:\Work\NanoDock".to_owned()];
+        wiz.wizard.source_total_bytes = 24 * 1024 * 1024;
+        wiz.wizard.preview_items = vec![WizardSourceItem {
+            path: r"D:\Work\NanoDock".to_owned(),
+            name: "NanoDock".to_owned(),
+            is_dir: true,
+            size_bytes: 24 * 1024 * 1024,
+        }];
+        let mut wrt = Runtime::new(wiz, compress_wizard_window_view, wiz_size, Env::new(dark, 1.0));
+        wrt.set_transparent(true);
+        wrt.frame(0.0);
+        let wtarget = Offscreen::new(&gpu.device, wiz_size.0 as u32, wiz_size.1 as u32);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &wtarget,
+            &mut wrt,
+        );
+        write_png(
+            &dir.join(format!("archive_wizard_7z_{tag}.png")),
+            wiz_size.0 as u32,
+            wiz_size.1 as u32,
+            &wtarget.read(&gpu.device),
+        );
+    }
+}
+
+#[test]
+fn snapshot_gallery_island_ai_quota_modes() {
+    use shell_ui::popover::gallery_island::AiProviderConnectMode;
+    use shell_ui::popover::gallery_island_catalog::IslandCatalogCategory;
+
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("skipping gallery_island_ai_quota snapshots: no headless GPU adapter");
+        return;
+    };
+    let dir = snapshot_output_dir("shell-ui-snapshots");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let size = gallery_window::SIZE;
+    let (w, h) = (size.0 as u32, size.1 as u32);
+
+    let variants = [
+        ("gallery_ai_quota_sub_light.png", false, false, AiProviderConnectMode::LocalSubscription),
+        ("gallery_ai_quota_sub_dark.png", true, false, AiProviderConnectMode::LocalSubscription),
+        ("gallery_ai_quota_sub_rt.png", true, true, AiProviderConnectMode::LocalSubscription),
+        ("gallery_ai_quota_official_dark.png", true, false, AiProviderConnectMode::OfficialApiKey),
+        ("gallery_ai_quota_relay_dark.png", true, false, AiProviderConnectMode::CustomRelay),
+    ];
+
+    for (filename, dark, reduced, mode) in variants {
+        let mut g = Gallery {
+            locale: UiLocale::ZhCn,
+            dark,
+            reduced,
+            ..Default::default()
+        };
+        g.select_island_category(Some(IslandCatalogCategory::AiQuota));
+        g.island_studio.ai_draft.apply_connect_mode(mode);
+
+        let mut rt = Runtime::new(g, gallery_window::view, size, Env::new(dark, 1.0));
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, w, h);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        write_png(&dir.join(filename), w, h, &target.read(&gpu.device));
+    }
+}
+
+#[test]
+fn snapshot_mail_guide_and_im_messages_modes() {
+    use shell_island_core::{ImAppKind, ImUnreadEntry, MailProviderKind};
+    use shell_ui::island::{
+        ISLAND_PAGE_MESSAGES, NanoIslandState, render_island_full_card,
+    };
+    use shell_ui::popover::gallery_island_catalog::IslandCatalogCategory;
+
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("skipping mail/im snapshots: no headless GPU adapter");
+        return;
+    };
+    let dir = snapshot_output_dir("shell-ui-snapshots");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let size = gallery_window::SIZE;
+    let (w, h) = (size.0 as u32, size.1 as u32);
+
+    // 1. Mail onboarding form with quick-jump authorization button across Light / Dark / RT.
+    for (tag, dark, reduced, provider) in [
+        ("light", false, false, MailProviderKind::Qq),
+        ("dark", true, false, MailProviderKind::Gmail),
+        ("rt", true, true, MailProviderKind::Qq),
+    ] {
+        let mut g = Gallery {
+            locale: UiLocale::ZhCn,
+            dark,
+            reduced,
+            ..Default::default()
+        };
+        g.select_island_category(Some(IslandCatalogCategory::Mail));
+        g.island_studio.mail_draft.apply_provider_preset(provider);
+
+        let mut rt = Runtime::new(g, gallery_window::view, size, Env::new(dark, 1.0));
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, w, h);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        write_png(
+            &dir.join(format!("gallery_mail_guide_{tag}.png")),
+            w,
+            h,
+            &target.read(&gpu.device),
+        );
+    }
+
+    // 2. IM Messages island card (multi-instance WeChat + QQ preview) across Light / Dark / RT.
+    const CARD_W: f32 = 460.0;
+    const CARD_H: f32 = 268.0;
+    let (cw, ch) = (CARD_W as u32, CARD_H as u32);
+    for (tag, dark, reduced) in [
+        ("light", false, false),
+        ("dark", true, false),
+        ("rt", true, true),
+    ] {
+        let mut island = NanoIslandState::default();
+        island.locale = UiLocale::ZhCn;
+        island.dark_mode = dark;
+        island.config.color_scheme = if dark {
+            shell_ui::island::IslandColorScheme::Dark
+        } else {
+            shell_ui::island::IslandColorScheme::Light
+        };
+        island.reduce_transparency = reduced;
+        island.hub.devices.im_unreads = vec![
+            ImUnreadEntry {
+                id: "wechat:1001".into(),
+                app: ImAppKind::WeChat,
+                account_label: "微信 #1".into(),
+                unread_count: 4,
+                preview_text: None,
+                target_hwnd: 1001,
+            },
+            ImUnreadEntry {
+                id: "wechat:1002".into(),
+                app: ImAppKind::WeChat,
+                account_label: "微信 #2".into(),
+                unread_count: 1,
+                preview_text: None,
+                target_hwnd: 1002,
+            },
+            ImUnreadEntry {
+                id: "qq:2001".into(),
+                app: ImAppKind::Qq,
+                account_label: "QQ".into(),
+                unread_count: 2,
+                preview_text: Some("产品群：新版本已发布，请验收".into()),
+                target_hwnd: 2001,
+            },
+        ];
+        let mut rt = Runtime::new(
+            island,
+            |s, _cx| render_island_full_card(s, ISLAND_PAGE_MESSAGES, CARD_W),
+            (CARD_W, CARD_H),
+            Env::new(dark, 1.0),
+        );
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, cw, ch);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        write_png(
+            &dir.join(format!("island_im_messages_{tag}.png")),
+            cw,
+            ch,
+            &target.read(&gpu.device),
+        );
+    }
+}
+
+#[test]
+fn snapshot_media_island_single_and_split_modes() {
+    use shell_ui::island::{
+        ISLAND_PAGE_MEDIA, IslandColorScheme, IslandMediaActivity, NanoIslandState,
+        render_island_full_card,
+    };
+
+    let Some(gpu) = Gpu::test_headless() else {
+        eprintln!("skipping media snapshots: no headless GPU adapter");
+        return;
+    };
+    let dir = snapshot_output_dir("shell-ui-snapshots");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    const CARD_W: f32 = 460.0;
+    const CARD_H: f32 = 268.0;
+    let (cw, ch) = (CARD_W as u32, CARD_H as u32);
+
+    let variants = [
+        ("island_media_single_dark.png", true, false, false),
+        ("island_media_single_light.png", false, false, false),
+        ("island_media_single_rt.png", true, true, false),
+        ("island_media_split_dark.png", true, false, true),
+    ];
+
+    for (filename, dark, reduced, split) in variants {
+        let mut island = NanoIslandState::default();
+        island.locale = UiLocale::ZhCn;
+        island.dark_mode = dark;
+        island.config.color_scheme = if dark {
+            IslandColorScheme::Dark
+        } else {
+            IslandColorScheme::Light
+        };
+        island.reduce_transparency = reduced;
+        island.show_lyrics_panel = split;
+        island.hub.clock_text = "16:50".into();
+        island.media = Some(IslandMediaActivity {
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+            album: "叶惠美".into(),
+            source_label: "网易云音乐".into(),
+            playing: true,
+            progress_01: 0.42,
+            elapsed_secs: 112,
+            duration_secs: 269,
+            lyric_prev_line: "故事的小黄花".into(),
+            lyric_line: "从出生那年就飘着".into(),
+            lyric_next_line: "童年的荡秋千 随记忆一直晃到现在".into(),
+            ..IslandMediaActivity::default()
+        });
+
+        let mut rt = Runtime::new(
+            island,
+            |s, _cx| render_island_full_card(s, ISLAND_PAGE_MEDIA, CARD_W),
+            (CARD_W, CARD_H),
+            Env::new(dark, 1.0),
+        );
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, cw, ch);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        write_png(&dir.join(filename), cw, ch, &target.read(&gpu.device));
     }
 }

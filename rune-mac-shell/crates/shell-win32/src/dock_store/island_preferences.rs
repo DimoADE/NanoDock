@@ -219,6 +219,9 @@ pub struct NanoIslandPreferences {
     pub expand_trigger: u32,
     /// Dwell delay before hover auto-expand in milliseconds (`100..=800`, default `220`).
     pub hover_expand_delay_ms: u32,
+    /// Allow mouse wheel gestures to switch between NanoIsland pages (`false` by default).
+    #[serde(default)]
+    pub wheel_switch_enabled: bool,
     /// Automatically hide the island when idle (`false`).
     pub auto_hide: bool,
     /// Inactivity delay before auto-hiding in seconds (`2..=30`, default `5`).
@@ -392,6 +395,7 @@ impl Default for NanoIslandPreferences {
             monitor_policy: 0,
             expand_trigger: 0,
             hover_expand_delay_ms: 220,
+            wheel_switch_enabled: false,
             auto_hide: false,
             auto_hide_delay_secs: 5,
             hide_in_fullscreen: true,

@@ -26,6 +26,7 @@ use super::routing::{
     default_initial_directory, map_new_file_templates, map_sort_field, map_view_mode,
     to_engine_sort,
 };
+use super::transfer_sync::PendingSelect;
 use super::workspace::{PaneMeta, PendingConflict, PendingOpen, TabMeta};
 
 /// Strictly lazy host controller for the NanoFiles window.
@@ -34,6 +35,7 @@ use super::workspace::{PaneMeta, PendingConflict, PendingOpen, TabMeta};
 /// and `drop_target` are all `None` (zero background threads, zero watchers, zero GPU).
 pub struct FilesWindowController {
     pub(super) handle: AppHandle<NanoFilesState>,
+    pub(super) self_weak: Weak<Mutex<Self>>,
     pub(super) runtime: Weak<ShellRuntime>,
     pub(super) is_headless: bool,
     pub(super) is_open: bool,
@@ -65,7 +67,8 @@ pub struct FilesWindowController {
     pub(super) clipboard_sequence: u32,
     pub(super) pending_conflict: Option<PendingConflict>,
     pub(super) pending_delete: Option<(Vec<PathBuf>, bool)>,
-    pub(super) pending_select_path: Option<PathBuf>,
+    pub(super) pending_select: Option<PendingSelect>,
+    pub(super) next_scroll_nonce: u64,
     pub(super) pending_open: Option<PendingOpen>,
     pub(super) join_active_stage_on_present: bool,
     pub(super) last_shell_open: Option<std::time::Instant>,
@@ -81,6 +84,8 @@ pub struct FilesWindowController {
     pub(super) visits: Vec<String>,
     pub(super) drop_bounds: shell_ui::files::FilesDropBounds,
     pub(super) shelf_hover: bool,
+    pub(super) sidebar_drop_hover_path: Option<String>,
+    pub(super) group_hover: Option<String>,
     pub(super) thumb_pixels: HashMap<PathBuf, (i64, Option<u64>, Pixels)>,
 }
 
@@ -106,6 +111,7 @@ impl FilesWindowController {
             .is_some_and(|rt| rt.archive_preferences().enabled);
         Self {
             handle,
+            self_weak: Weak::new(),
             runtime,
             is_headless,
             is_open: false,
@@ -138,7 +144,8 @@ impl FilesWindowController {
             clipboard_sequence: 0,
             pending_conflict: None,
             pending_delete: None,
-            pending_select_path: None,
+            pending_select: None,
+            next_scroll_nonce: 0,
             pending_open: None,
             join_active_stage_on_present: false,
             last_shell_open: None,
@@ -153,6 +160,8 @@ impl FilesWindowController {
             window_scale: 1.0,
             drop_bounds: shell_ui::files::FilesDropBounds::default(),
             shelf_hover: false,
+            sidebar_drop_hover_path: None,
+            group_hover: None,
             thumb_pixels: HashMap::new(),
         }
     }
@@ -352,7 +361,7 @@ impl FilesWindowController {
             self.next_tab_id += 1;
         }
         self.is_open = true;
-        self.pending_select_path = pending_select;
+        self.pending_select = pending_select.map(PendingSelect::single);
 
         let pane = self.active_pane;
         let navigating = target_loc.is_some();
@@ -414,12 +423,14 @@ impl FilesWindowController {
         self.is_open = false;
         self.join_active_stage_on_present = false;
         self.shelf_hover = false;
+        self.sidebar_drop_hover_path = None;
+        self.group_hover = None;
         self.drop_bounds.clear_outbound_drag();
         self.pending_conflict = None;
         self.pending_delete = None;
         self.pending_open = None;
         self.last_shell_open = None;
-        self.pending_select_path = None;
+        self.pending_select = None;
         self.quick_look_request_id = 0;
         self.quick_look_path = None;
         self.quick_look_stamp = None;
@@ -449,9 +460,13 @@ impl FilesWindowController {
                 tab.column_levels = Vec::new();
                 tab.column_preview = None;
                 tab.pending_reveal = None;
+                tab.pending_scroll_to = None;
                 tab.loading = false;
             }
             state.shelf_items.clear();
+            state.shelf_drag_hover = false;
+            state.sidebar_drop_hover_path = None;
+            state.group_hover = None;
             state.quick_look = shell_ui::files::FilesQuickLookState::default();
             state.inline_preview = None;
             state.recent_files.clear();

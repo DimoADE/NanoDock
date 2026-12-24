@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::annotate::composite_annotations;
-use crate::model::{AnnotationItem, HistoryEntryMeta, HistoryRecord, RgbaBuffer};
+use crate::model::{
+    AnnotationItem, HistoryEntryMeta, HistoryMediaKind, HistoryRecord, RgbaBuffer,
+};
 
 /// Maximum number of screenshot history entries retained in the ring store.
 pub const MAX_HISTORY_ENTRIES: usize = 20;
@@ -135,11 +137,83 @@ impl ShotHistoryStore {
             thumb_file,
             source_app: clean_app,
             parent_id: clean_parent,
+            media_kind: HistoryMediaKind::Image,
+            media_path: None,
+            duration_secs: 0.0,
         };
 
         let mut index = self.read_index_checked()?;
         index.insert(0, meta.clone());
+        self.evict_excess_entries(&mut index);
+        self.write_index(&index)?;
+        Ok(meta)
+    }
 
+    /// Saves a region screen recording (MP4 or GIF) reference into the history ring store.
+    ///
+    /// Only a lightweight `<= 240px` preview thumbnail (`{id}.thumb.png`) is written inside
+    /// `shot-history`; the external recording file at `media_path` is referenced by path and is
+    /// never duplicated or deleted during history eviction or removal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_recording_entry(
+        &self,
+        preview_frame: &RgbaBuffer,
+        media_path: &Path,
+        is_gif: bool,
+        width: u32,
+        height: u32,
+        duration_secs: f32,
+        source_app: Option<&str>,
+    ) -> Result<HistoryEntryMeta, String> {
+        if preview_frame.is_empty() {
+            return Err("cannot save recording history with empty preview frame".to_string());
+        }
+        let path_str = media_path.to_string_lossy().trim().to_owned();
+        if path_str.is_empty() {
+            return Err("cannot save recording history with empty media path".to_string());
+        }
+        let dir_lock = store_dir_lock(&self.root_dir);
+        let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
+        fs::create_dir_all(&self.root_dir)
+            .map_err(|e| format!("failed to create history dir: {e}"))?;
+
+        let now_ms = current_unix_ms();
+        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("rec_{now_ms}_{seq}");
+        let thumb_file = format!("{id}.thumb.png");
+
+        let thumb = downscale_thumbnail(preview_frame, THUMB_MAX_EDGE);
+        write_png_file(&self.root_dir.join(&thumb_file), &thumb)?;
+
+        let clean_app = source_app.map(str::trim).unwrap_or("").to_owned();
+        let meta = HistoryEntryMeta {
+            id,
+            created_unix_ms: now_ms,
+            width: width.max(1),
+            height: height.max(1),
+            annotation_count: 0,
+            image_file: String::new(),
+            annotations_file: String::new(),
+            thumb_file,
+            source_app: clean_app,
+            parent_id: None,
+            media_kind: if is_gif {
+                HistoryMediaKind::Gif
+            } else {
+                HistoryMediaKind::Video
+            },
+            media_path: Some(path_str),
+            duration_secs: duration_secs.max(0.0),
+        };
+
+        let mut index = self.read_index_checked()?;
+        index.insert(0, meta.clone());
+        self.evict_excess_entries(&mut index);
+        self.write_index(&index)?;
+        Ok(meta)
+    }
+
+    fn evict_excess_entries(&self, index: &mut Vec<HistoryEntryMeta>) {
         // Enforce ring capacity on root (non-derived) captures and cascade-evict their children.
         loop {
             let root_count = index.iter().filter(|m| m.parent_id.is_none()).count();
@@ -172,9 +246,6 @@ impl ShotHistoryStore {
                 self.remove_entry_files(&evicted);
             }
         }
-
-        self.write_index(&index)?;
-        Ok(meta)
     }
 
     /// Looks up persisted metadata for a single history entry without loading pixel buffers.
@@ -220,8 +291,16 @@ impl ShotHistoryStore {
         index
             .into_iter()
             .map(|meta| {
-                let annotations = self.read_annotations_file(&meta.annotations_file);
-                let thumbnail = read_png_file(&self.root_dir.join(&meta.thumb_file)).ok();
+                let annotations = if meta.annotations_file.is_empty() {
+                    Vec::new()
+                } else {
+                    self.read_annotations_file(&meta.annotations_file)
+                };
+                let thumbnail = if meta.thumb_file.is_empty() {
+                    None
+                } else {
+                    read_png_file(&self.root_dir.join(&meta.thumb_file)).ok()
+                };
                 HistoryRecord {
                     meta,
                     annotations,
@@ -237,8 +316,15 @@ impl ShotHistoryStore {
         let Some(meta) = index.into_iter().find(|m| m.id == id) else {
             return Err(format!("history entry `{id}` not found"));
         };
+        if meta.is_recording() || meta.image_file.is_empty() {
+            return Err(format!("history entry `{id}` is a recording, not an image"));
+        }
         let image = read_png_file(&self.root_dir.join(&meta.image_file))?;
-        let annotations = self.read_annotations_file(&meta.annotations_file);
+        let annotations = if meta.annotations_file.is_empty() {
+            Vec::new()
+        } else {
+            self.read_annotations_file(&meta.annotations_file)
+        };
         Ok((image, annotations))
     }
 
@@ -340,7 +426,8 @@ impl ShotHistoryStore {
                         if lower == INDEX_FILE_NAME || kept_files.contains(&lower) {
                             continue;
                         }
-                        let is_shot_artifact = (lower.starts_with("shot_")
+                        let is_shot_artifact = ((lower.starts_with("shot_")
+                            || lower.starts_with("rec_"))
                             && (lower.ends_with(".png") || lower.ends_with(".ann.json")))
                             || lower.ends_with(".tmp");
                         if !is_shot_artifact {
@@ -649,5 +736,80 @@ mod tests {
             downscale_thumbnail(&src, 240),
             naive_downscale_thumbnail(&src, 240)
         );
+    }
+
+    #[test]
+    fn recording_history_persists_thumbnail_preserves_video_file_on_eviction_and_keeps_legacy_index_compat()
+    {
+        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "nanoshot-rec-history-test-{}-{seq}",
+            std::process::id()
+        ));
+        let hist_dir = root.join("history");
+        let videos_dir = root.join("videos");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&videos_dir).expect("create videos dir");
+
+        let mp4_path = videos_dir.join("NanoShot_Record_1.mp4");
+        let gif_path = videos_dir.join("NanoShot_Record_2.gif");
+        fs::write(&mp4_path, b"fake-mp4-bytes").expect("write mp4");
+        fs::write(&gif_path, b"fake-gif-bytes").expect("write gif");
+
+        // 1. Legacy index.json without media_kind / media_path / duration_secs deserializes cleanly.
+        let legacy_json = r#"[{
+            "id": "shot_100_1",
+            "created_unix_ms": 1700000000000,
+            "width": 800,
+            "height": 600,
+            "annotation_count": 0,
+            "image_file": "shot_100_1.png",
+            "annotations_file": "shot_100_1.ann.json",
+            "thumb_file": "shot_100_1.thumb.png"
+        }]"#;
+        fs::create_dir_all(&hist_dir).expect("create hist dir");
+        fs::write(hist_dir.join(INDEX_FILE_NAME), legacy_json).expect("write legacy index");
+
+        let store = ShotHistoryStore::with_dir_and_limit(hist_dir.clone(), 2);
+        let legacy_entries = store.list_entries();
+        assert_eq!(legacy_entries.len(), 1);
+        assert_eq!(legacy_entries[0].meta.media_kind, HistoryMediaKind::Image);
+        assert_eq!(legacy_entries[0].meta.media_path, None);
+        assert_eq!(legacy_entries[0].meta.duration_secs, 0.0);
+
+        // 2. Save MP4 and GIF recording entries: thumbnails stored, videos NOT copied into hist_dir.
+        let frame = RgbaBuffer::new_filled(320, 180, [40, 120, 240, 255]);
+        let mp4_meta = store
+            .save_recording_entry(&frame, &mp4_path, false, 1280, 720, 12.4, None)
+            .expect("save mp4 recording");
+        assert_eq!(mp4_meta.media_kind, HistoryMediaKind::Video);
+        assert_eq!(
+            mp4_meta.media_path.as_deref(),
+            Some(mp4_path.to_string_lossy().as_ref())
+        );
+        assert!((mp4_meta.duration_secs - 12.4).abs() < 0.01);
+        assert!(hist_dir.join(&mp4_meta.thumb_file).is_file());
+        assert!(mp4_meta.image_file.is_empty());
+
+        let gif_meta = store
+            .save_recording_entry(&frame, &gif_path, true, 640, 360, 4.8, Some("Browser"))
+            .expect("save gif recording");
+        assert_eq!(gif_meta.media_kind, HistoryMediaKind::Gif);
+        assert_eq!(store.list_entries().len(), 2);
+
+        // 3. Evicting oldest recording removes its thumbnail but NEVER deletes user's MP4 file.
+        let img = RgbaBuffer::new_filled(64, 64, [255, 0, 0, 255]);
+        let _ = store.save_entry(&img, &[]).expect("save screenshot to trigger eviction");
+        assert!(!hist_dir.join(&mp4_meta.thumb_file).exists());
+        assert!(mp4_path.is_file(), "eviction must NOT delete external MP4 file");
+
+        // 4. Explicit delete_entry and clear_all also preserve user's GIF file.
+        store.delete_entry(&gif_meta.id).expect("delete gif entry");
+        assert!(!hist_dir.join(&gif_meta.thumb_file).exists());
+        assert!(gif_path.is_file(), "delete_entry must NOT delete external GIF file");
+        store.clear_all().expect("clear all");
+        assert!(gif_path.is_file(), "clear_all must NOT delete external GIF file");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

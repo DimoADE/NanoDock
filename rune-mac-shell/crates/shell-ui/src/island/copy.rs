@@ -235,13 +235,7 @@ pub(crate) const fn loc4(
 pub fn island_v2_page_title(page_id: &str, locale: UiLocale) -> &'static str {
     let copy = island_copy(locale);
     match page_id {
-        ISLAND_PAGE_MEDIA => loc4(
-            locale,
-            "媒体与歌词",
-            "媒體與歌詞",
-            "媒體與歌詞",
-            "Media & Lyrics",
-        ),
+        ISLAND_PAGE_MEDIA => loc4(locale, "媒体", "媒體", "媒體", "Media"),
         ISLAND_PAGE_CALENDAR => loc4(locale, "日程", "行程", "日程", "Calendar"),
         ISLAND_PAGE_TODOS => loc4(locale, "待办", "待辦", "待辦", "Todos"),
         ISLAND_PAGE_HEALTH => loc4(

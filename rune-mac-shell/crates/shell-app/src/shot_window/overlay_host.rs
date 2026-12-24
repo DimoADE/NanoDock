@@ -29,6 +29,7 @@ use crate::app::event_loop::set_internal_shot_active;
 use crate::os_services::thread_pool::submit_mta;
 use crate::state::ShellRuntime;
 
+use super::annotation_draft::SelectedStyleChange;
 use super::capture_bridge::{
     AnnotationLayerSurface, LoupeGridSurface, ShotExportPayload, ShotPinSelectionCallback,
 };
@@ -548,8 +549,9 @@ impl OverlaySessionHost {
         let Some(sess) = guard.as_mut() else {
             return;
         };
+        let had_selected = sess.state.selected_annotation_id.is_some();
         if sess.state.on_wheel(delta) {
-            sync_all_monitors_ui(sess, false, None);
+            sync_all_monitors_ui(sess, had_selected, None);
         }
     }
 
@@ -560,6 +562,14 @@ impl OverlaySessionHost {
         };
         let finished_poly = sess.state.active_tool != tool && sess.state.finish_active_polyline();
         sess.state.active_tool = tool;
+        if tool != ShotToolKind::Select
+            && sess
+                .state
+                .selected_annotation_tool()
+                .is_some_and(|sel_tool| sel_tool != tool)
+        {
+            sess.state.selected_annotation_id = None;
+        }
         if sess.state.phase == ShotPhase::Selecting && sess.state.selection.is_some() {
             sess.state.phase = ShotPhase::Annotating;
         }
@@ -573,6 +583,20 @@ impl OverlaySessionHost {
         };
         f(&mut sess.state);
         sync_all_monitors_ui(sess, false, None);
+    }
+
+    pub(super) fn update_annotation_style_param(
+        &self,
+        change: SelectedStyleChange,
+        f: impl FnOnce(&mut ShotSessionState),
+    ) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sess) = guard.as_mut() else {
+            return;
+        };
+        f(&mut sess.state);
+        let rerender = sess.state.apply_style_change_to_selected(change);
+        sync_all_monitors_ui(sess, rerender, None);
     }
 
     pub(super) fn handle_undo(&self) {

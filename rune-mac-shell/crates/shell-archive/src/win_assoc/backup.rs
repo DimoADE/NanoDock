@@ -37,6 +37,8 @@ pub struct AssocBackupSnapshot {
     pub extensions: Vec<String>,
     pub context_menu_registered: bool,
     pub previous_ext_defaults: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub previous_ext_perceived_types: BTreeMap<String, Option<String>>,
     pub previous_registered_app: Option<String>,
 }
 
@@ -164,6 +166,7 @@ pub fn apply_associations_under(
     save_backup_snapshot(backup_path, &snapshot)?;
 
     register_progids_under(classes_root, exe_path, &normalized)?;
+    restore_removed_ext_defaults(classes_root, &snapshot, &normalized)?;
     assign_unclaimed_ext_defaults(classes_root, &normalized)?;
     register_capabilities_under(software_base, &normalized)?;
 
@@ -232,6 +235,7 @@ fn prepare_backup_snapshot(
             extensions: Vec::new(),
             context_menu_registered: false,
             previous_ext_defaults: BTreeMap::new(),
+            previous_ext_perceived_types: BTreeMap::new(),
             previous_registered_app: prev_reg_app,
         }
     });
@@ -241,14 +245,22 @@ fn prepare_backup_snapshot(
     snapshot.context_menu_registered = context_menu_registered;
 
     for ext in extensions {
-        if snapshot.previous_ext_defaults.contains_key(ext) {
-            continue;
+        if !snapshot.previous_ext_defaults.contains_key(ext) {
+            let prev_val = optional_reg(classes_root.open(ext))
+                .map_err(|e| reg_err(&format!("open {ext} for backup"), e))?
+                .and_then(|k| k.get_string("").ok())
+                .filter(|val| !val.starts_with(PROGID_PREFIX));
+            snapshot.previous_ext_defaults.insert(ext.clone(), prev_val);
         }
-        let prev_val = optional_reg(classes_root.open(ext))
-            .map_err(|e| reg_err(&format!("open {ext} for backup"), e))?
-            .and_then(|k| k.get_string("").ok())
-            .filter(|val| !val.starts_with(PROGID_PREFIX));
-        snapshot.previous_ext_defaults.insert(ext.clone(), prev_val);
+        if !snapshot.previous_ext_perceived_types.contains_key(ext) {
+            let prev_pt = optional_reg(classes_root.open(ext))
+                .map_err(|e| reg_err(&format!("open {ext} PerceivedType for backup"), e))?
+                .and_then(|k| k.get_string("PerceivedType").ok())
+                .filter(|val| !val.trim().is_empty());
+            snapshot
+                .previous_ext_perceived_types
+                .insert(ext.clone(), prev_pt);
+        }
     }
 
     Ok(snapshot)
@@ -277,6 +289,32 @@ fn assign_unclaimed_ext_defaults(
                 .set_string("", info.prog_id)
                 .map_err(|e| reg_err(&format!("set {} default ProgId", info.extension), e))?;
         }
+        let current_pt = optional_reg(ext_key.get_string("PerceivedType"))
+            .map_err(|e| reg_err(&format!("read {} PerceivedType", info.extension), e))?;
+        if current_pt.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            ext_key
+                .set_string("PerceivedType", "compressed")
+                .map_err(|e| reg_err(&format!("set {} PerceivedType", info.extension), e))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restore_removed_ext_defaults(
+    classes_root: &windows_registry::Key,
+    snapshot: &AssocBackupSnapshot,
+    active_extensions: &[String],
+) -> ArchiveResult<()> {
+    for (ext, prev) in &snapshot.previous_ext_defaults {
+        if active_extensions.iter().any(|a| a.eq_ignore_ascii_case(ext)) {
+            continue;
+        }
+        let prev_pt = snapshot
+            .previous_ext_perceived_types
+            .get(ext)
+            .and_then(Option::as_deref);
+        let _ = restore_single_ext_entry(classes_root, ext, prev.as_deref(), prev_pt)?;
     }
     Ok(())
 }
@@ -288,20 +326,37 @@ fn restore_ext_defaults(
 ) -> ArchiveResult<bool> {
     let mut changed = false;
     for (ext, prev) in &snapshot.previous_ext_defaults {
-        let Some(ext_key) = optional_reg(classes_root.options().read().write().open(ext))
-            .map_err(|e| reg_err(&format!("open {ext} for restore"), e))?
-        else {
-            continue;
-        };
-        let current = optional_reg(ext_key.get_string(""))
-            .map_err(|e| reg_err(&format!("read {ext} during restore"), e))?;
-        if !current
-            .as_deref()
-            .is_some_and(|val| val.starts_with(PROGID_PREFIX))
-        {
-            continue;
+        let prev_pt = snapshot
+            .previous_ext_perceived_types
+            .get(ext)
+            .and_then(Option::as_deref);
+        if restore_single_ext_entry(classes_root, ext, prev.as_deref(), prev_pt)? {
+            changed = true;
         }
-        match prev {
+    }
+    Ok(changed)
+}
+
+#[cfg(windows)]
+fn restore_single_ext_entry(
+    classes_root: &windows_registry::Key,
+    ext: &str,
+    prev_default: Option<&str>,
+    prev_perceived_type: Option<&str>,
+) -> ArchiveResult<bool> {
+    let Some(ext_key) = optional_reg(classes_root.options().read().write().open(ext))
+        .map_err(|e| reg_err(&format!("open {ext} for restore"), e))?
+    else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    let current = optional_reg(ext_key.get_string(""))
+        .map_err(|e| reg_err(&format!("read {ext} during restore"), e))?;
+    if current
+        .as_deref()
+        .is_some_and(|val| val.starts_with(PROGID_PREFIX))
+    {
+        match prev_default {
             Some(original) => {
                 ext_key
                     .set_string("", original)
@@ -314,6 +369,27 @@ fn restore_ext_defaults(
         }
         changed = true;
     }
+
+    let current_pt = optional_reg(ext_key.get_string("PerceivedType"))
+        .map_err(|e| reg_err(&format!("read {ext} PerceivedType during restore"), e))?;
+    match prev_perceived_type {
+        Some(original_pt) if current_pt.as_deref() != Some(original_pt) => {
+            ext_key
+                .set_string("PerceivedType", original_pt)
+                .map_err(|e| reg_err(&format!("restore {ext} PerceivedType"), e))?;
+            changed = true;
+        }
+        None if current_pt
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("compressed")) =>
+        {
+            optional_reg(ext_key.remove_value("PerceivedType"))
+                .map_err(|e| reg_err(&format!("clear {ext} PerceivedType"), e))?;
+            changed = true;
+        }
+        _ => {}
+    }
+
     Ok(changed)
 }
 

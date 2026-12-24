@@ -1438,3 +1438,38 @@ fn nano_window_open_behavior_defaults_to_prefer_existing_and_roundtrips() {
         NanoWindowOpenBehavior::NewWindow
     );
 }
+
+#[test]
+fn nanoshot_record_save_directory_normalizes_roundtrips_and_falls_back() {
+    let mut prefs = NanoShotPreferences::default();
+    assert_eq!(prefs.effective_record_save_dir(), None);
+
+    prefs.save_directory = r"  D:\Shots  ".to_owned();
+    prefs.normalize();
+    assert_eq!(prefs.effective_record_save_dir(), Some(r"D:\Shots"));
+
+    prefs.record_save_directory = r"  E:\Videos\NanoShot  ".to_owned();
+    prefs.normalize();
+    assert_eq!(prefs.record_save_directory, r"E:\Videos\NanoShot");
+    assert_eq!(prefs.effective_record_save_dir(), Some(r"E:\Videos\NanoShot"));
+
+    // Legacy JSON without `record_save_directory` defaults to empty and falls back cleanly.
+    let legacy = decode_settings_json(
+        r#"{"schema_version":8,"preferences":{"shot":{"save_directory":"C:\\Caps"}}}"#,
+    )
+    .expect("decode legacy shot prefs");
+    assert!(legacy.preferences.shot.record_save_directory.is_empty());
+    assert_eq!(
+        legacy.preferences.shot.effective_record_save_dir(),
+        Some(r"C:\Caps")
+    );
+
+    let mut cfg = ShellSettings::default();
+    cfg.preferences.shot = prefs;
+    let decoded =
+        decode_settings_json(&encode_settings_json(&cfg)).expect("roundtrip record_save_directory");
+    assert_eq!(
+        decoded.preferences.shot.record_save_directory,
+        r"E:\Videos\NanoShot"
+    );
+}

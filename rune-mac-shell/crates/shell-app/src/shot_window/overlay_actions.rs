@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
 use crate::os_services::thread_pool::submit_mta;
 
-use super::annotation_draft::shortcut_char_to_tool;
+use super::annotation_draft::{SelectedStyleChange, shortcut_char_to_tool};
 use super::capture_bridge::{
     RenderCacheCleanupGuard, export_options_from_prefs, multi_ocr_config_from_prefs,
     translator_config_from_prefs,
@@ -553,7 +553,7 @@ fn build_canvas_callbacks(host: &Arc<OverlaySessionHost>, mon_idx: usize) -> Sho
         })),
         on_select_color: Some(Arc::new(move |idx| {
             if let Some(h) = w_color.upgrade() {
-                h.update_style_param(move |st| {
+                h.update_annotation_style_param(SelectedStyleChange::Color, move |st| {
                     st.color_idx = idx.min(7);
                     st.custom_color_active = false;
                 });
@@ -561,7 +561,7 @@ fn build_canvas_callbacks(host: &Arc<OverlaySessionHost>, mon_idx: usize) -> Sho
         })),
         on_select_custom_color: Some(Arc::new(move |rgba| {
             if let Some(h) = w_custom.upgrade() {
-                h.update_style_param(move |st| {
+                h.update_annotation_style_param(SelectedStyleChange::Color, move |st| {
                     st.custom_color_rgba = rgba;
                     st.custom_color_active = true;
                 });
@@ -569,37 +569,51 @@ fn build_canvas_callbacks(host: &Arc<OverlaySessionHost>, mon_idx: usize) -> Sho
         })),
         on_select_stroke: Some(Arc::new(move |idx| {
             if let Some(h) = w_stroke.upgrade() {
-                h.update_style_param(move |st| st.stroke_width_idx = idx.min(2));
+                h.update_annotation_style_param(SelectedStyleChange::StrokeWidth, move |st| {
+                    st.stroke_width_idx = idx.min(2);
+                });
             }
         })),
         on_toggle_fill: Some(Arc::new(move |filled| {
             if let Some(h) = w_fill.upgrade() {
-                h.update_style_param(move |st| st.filled = filled);
+                h.update_annotation_style_param(SelectedStyleChange::Filled, move |st| {
+                    st.filled = filled;
+                });
             }
         })),
         on_set_corner_radius: Some(Arc::new(move |radius| {
             if let Some(h) = w_radius.upgrade() {
-                h.update_style_param(move |st| st.corner_radius = radius.max(0.0));
+                h.update_annotation_style_param(SelectedStyleChange::CornerRadius, move |st| {
+                    st.corner_radius = radius.max(0.0);
+                });
             }
         })),
         on_select_arrow_style: Some(Arc::new(move |idx| {
             if let Some(h) = w_arrow.upgrade() {
-                h.update_style_param(move |st| st.arrow_style_idx = idx.min(6));
+                h.update_annotation_style_param(SelectedStyleChange::ArrowStyle, move |st| {
+                    st.arrow_style_idx = idx.min(6);
+                });
             }
         })),
         on_select_line_style: Some(Arc::new(move |idx| {
             if let Some(h) = w_line.upgrade() {
-                h.update_style_param(move |st| st.line_style_idx = idx.min(4));
+                h.update_annotation_style_param(SelectedStyleChange::LineStyle, move |st| {
+                    st.line_style_idx = idx.min(4);
+                });
             }
         })),
         on_select_marker_style: Some(Arc::new(move |idx| {
             if let Some(h) = w_marker.upgrade() {
-                h.update_style_param(move |st| st.marker_style_idx = idx.min(4));
+                h.update_annotation_style_param(SelectedStyleChange::MarkerStyle, move |st| {
+                    st.marker_style_idx = idx.min(4);
+                });
             }
         })),
         on_effect_strength: Some(Arc::new(move |v| {
             if let Some(h) = w_strength.upgrade() {
-                h.update_style_param(move |st| st.effect_strength = v.clamp(0.0, 1.0));
+                h.update_annotation_style_param(SelectedStyleChange::EffectStrength, move |st| {
+                    st.effect_strength = v.clamp(0.0, 1.0);
+                });
             }
         })),
         on_commit_text: Some(Arc::new(move |content: &str| {

@@ -91,6 +91,7 @@ impl NanoFilesState {
             can_go_up: true,
             scroll_offset: 0.0,
             pending_reveal: None,
+            pending_scroll_to: None,
             loading: false,
             status_text: format!("9 {} · 1 {}", s.items_unit, s.selected_unit),
             is_home: false,

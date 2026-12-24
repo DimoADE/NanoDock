@@ -14,6 +14,7 @@ use shell_win32::{FilesDropEffect, FilesDropEvent};
 use super::controller::FilesWindowController;
 use super::mapping::map_shelf_item;
 use super::routing::compute_drop_effect;
+use super::transfer_sync::{PendingSelect, PendingSelectOutcome};
 
 #[derive(Clone)]
 pub(super) struct PendingConflict {
@@ -95,37 +96,65 @@ impl TabMeta {
         self.loading = true;
     }
 
-    /// Reconciles selection after a directory snapshot arrives, applying `pending_select` (and
-    /// returning `true` if consumed) or pruning stale paths no longer in this tab.
+    /// Reconciles selection after a directory snapshot arrives, applying multi-path
+    /// `pending_select` when the loaded directory matches, or pruning stale paths no longer
+    /// present in this tab.
     pub(super) fn reconcile_selection(
         &mut self,
-        pending_select: Option<&Path>,
+        pending_select: Option<&PendingSelect>,
         is_search: bool,
-    ) -> bool {
-        if !is_search && let Some(target) = pending_select {
-            let target_str = target.to_string_lossy();
-            let target_key = normalize_win_path_key(target);
-            if let Some((idx, entry)) = self.raw_entries.iter().enumerate().find(|(_, e)| {
-                e.path == target
-                    || e.path.to_string_lossy().eq_ignore_ascii_case(&target_str)
-                    || (!target_key.is_empty() && normalize_win_path_key(&e.path) == target_key)
-            }) {
-                self.selected_paths = vec![entry.path.clone()];
-                self.last_anchor_index = Some(idx);
-                return true;
+    ) -> PendingSelectOutcome {
+        if !is_search
+            && let Some(pending) = pending_select
+            && !pending.paths.is_empty()
+        {
+            let tab_dir_key = self
+                .location
+                .local_path()
+                .map(normalize_win_path_key)
+                .unwrap_or_default();
+            let dir_matches = if pending.dir_key.is_empty() {
+                !tab_dir_key.is_empty()
+                    && pending.paths.iter().any(|p| {
+                        p.parent()
+                            .is_some_and(|parent| normalize_win_path_key(parent) == tab_dir_key)
+                    })
+            } else {
+                !tab_dir_key.is_empty() && tab_dir_key == pending.dir_key
+            };
+            if dir_matches {
+                let wanted: HashSet<String> = pending
+                    .paths
+                    .iter()
+                    .map(|p| normalize_win_path_key(p))
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                let mut matched_paths = Vec::with_capacity(wanted.len());
+                let mut first_idx = None;
+                for (idx, entry) in self.raw_entries.iter().enumerate() {
+                    let key = normalize_win_path_key(&entry.path);
+                    if wanted.contains(&key) {
+                        first_idx.get_or_insert(idx);
+                        matched_paths.push(entry.path.clone());
+                    }
+                }
+                if !matched_paths.is_empty() {
+                    self.selected_paths = matched_paths;
+                    self.last_anchor_index = first_idx;
+                    return PendingSelectOutcome::Matched;
+                }
+                if pending.confirmed {
+                    self.prune_stale_selection();
+                    return PendingSelectOutcome::ConsumedEmpty;
+                }
             }
-            if self.location.local_path().is_some_and(|dir| {
-                let dir_key = normalize_win_path_key(dir);
-                target.parent().is_some_and(|p| {
-                    p == dir
-                        || p.to_string_lossy()
-                            .eq_ignore_ascii_case(&dir.to_string_lossy())
-                        || (!dir_key.is_empty() && normalize_win_path_key(p) == dir_key)
-                })
-            }) {
-                return true;
-            }
-        } else if !self.selected_paths.is_empty() {
+        }
+        self.prune_stale_selection();
+        PendingSelectOutcome::Untouched
+    }
+
+    fn prune_stale_selection(&mut self) {
+        if !self.selected_paths.is_empty() {
             self.selected_paths.retain(|sel| {
                 self.raw_entries.iter().any(|e| &e.path == sel)
                     || self
@@ -134,7 +163,6 @@ impl TabMeta {
                         .any(|children| children.iter().any(|e| &e.path == sel))
             });
         }
-        false
     }
 
     pub(super) fn external_selection(
@@ -274,7 +302,7 @@ impl FilesWindowController {
                 None,
             ),
             FilesDropEvent::DragLeave => {
-                self.set_shelf_hover(false);
+                self.clear_drop_hovers();
                 return FilesDropEffect::None;
             }
             FilesDropEvent::Drop {
@@ -291,40 +319,158 @@ impl FilesWindowController {
             ),
         };
         let outbound = self.drop_bounds.outbound_drag_snapshot();
-        let over_shelf = self.prefs.show_drop_shelf && self.drop_bounds.over_shelf(point);
-        if over_shelf && outbound.as_ref().is_some_and(|d| d.from_shelf) {
-            self.set_shelf_hover(false);
+
+        // Priority 1: Drop Shelf card.
+        if self.prefs.show_drop_shelf && self.drop_bounds.over_shelf(point) {
+            return self.handle_ole_shelf_drop(keys, allowed_effects, files, outbound.as_ref());
+        }
+
+        // Priority 2: Concrete folder rows in the sidebar (custom groups, quick access, bookmarks,
+        // local volumes) take precedence over custom group containers so users can transfer files
+        // directly into pinned folders.
+        if let Some(folder_path) = self.drop_bounds.sidebar_folder_at(point) {
+            return self.handle_ole_sidebar_folder_drop(
+                folder_path,
+                keys,
+                allowed_effects,
+                files,
+                outbound.as_ref(),
+            );
+        }
+
+        // Priority 3: Custom sidebar group header / empty body pins dragged directories.
+        if let Some(group) = self.drop_bounds.group_at(point) {
+            return self.handle_ole_group_drop(group, keys, allowed_effects, files);
+        }
+
+        // Priority 4: Main content pane (folder row/tile or active directory).
+        self.handle_ole_pane_drop(point, keys, allowed_effects, files, outbound.as_ref())
+    }
+
+    fn handle_ole_shelf_drop(
+        &mut self,
+        keys: shell_win32::DropKeyState,
+        allowed_effects: u32,
+        files: Option<Vec<PathBuf>>,
+        outbound: Option<&shell_ui::files::OutboundDragSnapshot>,
+    ) -> FilesDropEffect {
+        if outbound.is_some_and(|d| d.from_shelf) {
+            self.clear_drop_hovers();
             return FilesDropEffect::None;
         }
-        let group = self.drop_bounds.group_at(point).filter(|_| !over_shelf);
-        let effect = compute_drop_effect(keys, allowed_effects, over_shelf || group.is_some());
-        if let Some(group) = group {
-            self.set_shelf_hover(false);
-            if effect == FilesDropEffect::None { return effect; }
-            if let Some(files) = files {
-                let paths: Vec<_> = files.into_iter().filter(|path| path.is_dir())
-                    .map(|p| p.to_string_lossy().into_owned()).collect();
-                if paths.is_empty() { return FilesDropEffect::None; }
-                self.handle.update(move |state, _| {
-                    state.dispatch(shell_ui::files::FilesAction::PinFolders { group, paths });
-                });
-            }
-            return effect;
-        }
-        self.set_shelf_hover(over_shelf && files.is_none() && effect != FilesDropEffect::None);
+        self.set_sidebar_drop_hover(None);
+        self.set_group_hover(None);
+        let effect = compute_drop_effect(keys, allowed_effects, true);
+        self.set_shelf_hover(files.is_none() && effect != FilesDropEffect::None);
         if effect == FilesDropEffect::None || files.as_ref().is_some_and(Vec::is_empty) {
             return FilesDropEffect::None;
         }
         let Some(eng) = self.engine.as_mut() else {
             return FilesDropEffect::None;
         };
-        if over_shelf {
-            if let Some(files) = files {
-                eng.shelf_mut().add_many(files);
-                let items = eng.shelf().items().iter().map(map_shelf_item).collect();
-                self.handle.update(move |st, _| st.shelf_items = items);
-            }
+        if let Some(files) = files {
+            eng.shelf_mut().add_many(files);
+            let items = eng.shelf().items().iter().map(map_shelf_item).collect();
+            self.handle.update(move |st, _| st.shelf_items = items);
+        }
+        effect
+    }
+
+    fn handle_ole_sidebar_folder_drop(
+        &mut self,
+        folder_path: String,
+        keys: shell_win32::DropKeyState,
+        allowed_effects: u32,
+        files: Option<Vec<PathBuf>>,
+        outbound: Option<&shell_ui::files::OutboundDragSnapshot>,
+    ) -> FilesDropEffect {
+        self.set_shelf_hover(false);
+        self.set_group_hover(None);
+        let effect = compute_drop_effect(keys, allowed_effects, false);
+        if effect == FilesDropEffect::None
+            || files.as_ref().is_some_and(Vec::is_empty)
+            || self.engine.is_none()
+        {
+            self.set_sidebar_drop_hover(None);
+            return FilesDropEffect::None;
+        }
+        let dest = PathBuf::from(&folder_path);
+        let moving = effect == FilesDropEffect::OptimizedMove;
+        let candidate_paths = files
+            .as_deref()
+            .or_else(|| outbound.map(|d| d.paths.as_slice()));
+        if let Some(paths) = candidate_paths
+            && (!can_drop_paths_into_dir(paths, &dest)
+                || !super::windows::valid_transfer(paths, &dest, moving))
+        {
+            self.set_sidebar_drop_hover(None);
+            return FilesDropEffect::None;
+        }
+        if let Some(files) = files {
+            self.set_sidebar_drop_hover(None);
+            let self_weak = self.self_weak.clone();
+            self.start_transfer(
+                files,
+                dest,
+                moving,
+                ConflictPolicy::KeepBoth,
+                None,
+                &self_weak,
+            );
+        } else {
+            self.set_sidebar_drop_hover(Some(folder_path));
+        }
+        effect
+    }
+
+    fn handle_ole_group_drop(
+        &mut self,
+        group: String,
+        keys: shell_win32::DropKeyState,
+        allowed_effects: u32,
+        files: Option<Vec<PathBuf>>,
+    ) -> FilesDropEffect {
+        self.set_shelf_hover(false);
+        self.set_sidebar_drop_hover(None);
+        let effect = compute_drop_effect(keys, allowed_effects, true);
+        if effect == FilesDropEffect::None {
+            self.set_group_hover(None);
             return effect;
+        }
+        if let Some(files) = files {
+            self.set_group_hover(None);
+            let paths: Vec<_> = files
+                .into_iter()
+                .filter(|path| path.is_dir())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if paths.is_empty() {
+                return FilesDropEffect::None;
+            }
+            self.handle.update(move |state, _| {
+                state.dispatch(shell_ui::files::FilesAction::PinFolders { group, paths });
+            });
+        } else {
+            self.set_group_hover(Some(group));
+        }
+        effect
+    }
+
+    fn handle_ole_pane_drop(
+        &mut self,
+        point: [f32; 2],
+        keys: shell_win32::DropKeyState,
+        allowed_effects: u32,
+        files: Option<Vec<PathBuf>>,
+        outbound: Option<&shell_ui::files::OutboundDragSnapshot>,
+    ) -> FilesDropEffect {
+        self.clear_drop_hovers();
+        let effect = compute_drop_effect(keys, allowed_effects, false);
+        if effect == FilesDropEffect::None
+            || files.as_ref().is_some_and(Vec::is_empty)
+            || self.engine.is_none()
+        {
+            return FilesDropEffect::None;
         }
 
         // Ignore sidebar whitespace, window controls and toolbars. Only actual pane surfaces
@@ -332,39 +478,45 @@ impl FilesWindowController {
         let Some(pane) = self.drop_bounds.pane_at(point) else {
             return FilesDropEffect::None;
         };
-        let Some(tab) = self.panes[pane].current() else {
-            return FilesDropEffect::None;
-        };
-        let folder = self.drop_bounds.folder_at(point).map(PathBuf::from);
-        let dest = match &tab.location {
-            BrowseLocation::Home | BrowseLocation::Network => folder.as_deref(),
-            BrowseLocation::Local(current) if shell_files::is_unc_server_root(current) => {
-                folder.as_deref()
+        let dest = {
+            let Some(tab) = self.panes[pane].current() else {
+                return FilesDropEffect::None;
+            };
+            let folder = self.drop_bounds.folder_at(point).map(PathBuf::from);
+            match &tab.location {
+                BrowseLocation::Home | BrowseLocation::Network => folder,
+                BrowseLocation::Local(current) if shell_files::is_unc_server_root(current) => {
+                    folder
+                }
+                BrowseLocation::Local(current) => Some(folder.unwrap_or_else(|| current.clone())),
+                _ => None,
             }
-            BrowseLocation::Local(current) => Some(folder.as_deref().unwrap_or(current)),
-            _ => None,
         };
         let Some(dest) = dest else {
             return FilesDropEffect::None;
         };
         let candidate_paths = files
             .as_deref()
-            .or_else(|| outbound.as_ref().map(|d| d.paths.as_slice()));
+            .or_else(|| outbound.map(|d| d.paths.as_slice()));
         if let Some(paths) = candidate_paths
-            && !can_drop_paths_into_dir(paths, dest)
+            && !can_drop_paths_into_dir(paths, &dest)
         {
             return FilesDropEffect::None;
         }
         if let Some(files) = files {
             let moving = effect == FilesDropEffect::OptimizedMove;
-            if !super::windows::valid_transfer(&files, dest, moving) {
+            if !super::windows::valid_transfer(&files, &dest, moving) {
                 return FilesDropEffect::None;
             }
-            if moving {
-                eng.move_items_async(files, dest.to_path_buf(), ConflictPolicy::KeepBoth);
-            } else {
-                eng.copy_items_async(files, dest.to_path_buf(), ConflictPolicy::KeepBoth);
-            }
+            let self_weak = self.self_weak.clone();
+            self.start_transfer(
+                files,
+                dest,
+                moving,
+                ConflictPolicy::KeepBoth,
+                None,
+                &self_weak,
+            );
         }
         effect
     }
@@ -375,6 +527,27 @@ impl FilesWindowController {
             self.handle
                 .update(move |st, _| st.shelf_drag_hover = hovered);
         }
+    }
+
+    pub(super) fn set_sidebar_drop_hover(&mut self, path: Option<String>) {
+        if self.sidebar_drop_hover_path != path {
+            self.sidebar_drop_hover_path.clone_from(&path);
+            self.handle
+                .update(move |st, _| st.sidebar_drop_hover_path = path);
+        }
+    }
+
+    pub(super) fn set_group_hover(&mut self, group: Option<String>) {
+        if self.group_hover != group {
+            self.group_hover.clone_from(&group);
+            self.handle.update(move |st, _| st.group_hover = group);
+        }
+    }
+
+    pub(super) fn clear_drop_hovers(&mut self) {
+        self.set_shelf_hover(false);
+        self.set_sidebar_drop_hover(None);
+        self.set_group_hover(None);
     }
 
     pub(super) fn toggle_quick_look(&mut self, pane_idx: usize, state: &mut NanoFilesState) {

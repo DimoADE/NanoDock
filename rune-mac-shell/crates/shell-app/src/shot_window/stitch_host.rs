@@ -12,19 +12,24 @@
 //! 3. Session-scoped Win32 `RegisterHotKey` bindings handle `Esc` (exit/cancel) and `Enter` (save)
 //!    reliably even while focus remains on the scrolling target app.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{App, AppHandle, AppSpec, Cx, El, WindowHandle, WindowOptions, WindowSpec};
 use shell_capture::{
-    GdiRegionCapturer, RgbaBuffer, ScrollStitcher, SelectionRect, StitchUpdate,
+    ExportFormat, GdiRegionCapturer, RgbaBuffer, ScrollStitcher, SelectionRect, StitchUpdate,
+    copy_image_to_clipboard, default_save_directory, encode_image, format_file_name,
     save_image_to_file,
 };
-use shell_compositor::{configure_hud_overlay_window, position_window_px};
+use shell_compositor::{
+    configure_home_indicator_window, configure_hud_overlay_window, position_window_px,
+};
 use shell_ui::shot::{
-    ShotRectDip, ShotStitchCallbacks, ShotStitchDirection, ShotStitchState, shot_stitch_view,
+    STITCH_TOOLBAR_WIN_H_DIP, STITCH_TOOLBAR_WIN_W_DIP, ShotRectDip, ShotStitchCallbacks,
+    ShotStitchDirection, ShotStitchState, ShotStitchToolbarState, compute_stitch_preview_rect,
+    compute_stitch_toolbar_placement, shot_stitch_toolbar_view, shot_stitch_view,
 };
 use shell_win32::{MonitorTopology, NanoShotPreferences};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -33,9 +38,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, MSG, PostThreadMessageW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos,
-    WDA_EXCLUDEFROMCAPTURE, WM_HOTKEY, WM_QUIT,
+    GetMessageW, HWND_TOPMOST, MSG, PostThreadMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
+    SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WM_HOTKEY, WM_QUIT,
 };
 
 use crate::app::bootstrap::extract_win32_hwnd;
@@ -59,9 +64,9 @@ static STITCH_WINDOW_GEN: AtomicU64 = AtomicU64::new(1);
 /// Host callbacks connecting scroll-stitching outputs to `NanoShotController`.
 #[derive(Clone)]
 pub(crate) struct StitchHostHooks {
-    #[allow(dead_code)]
     pub(crate) on_pin: ShotImageWithItemsCallback,
     pub(crate) on_export_done: Arc<dyn Fn(RgbaBuffer, bool, Option<PathBuf>) + Send + Sync>,
+    pub(crate) on_history_changed: Arc<dyn Fn() + Send + Sync>,
     pub(crate) read_prefs: Arc<dyn Fn() -> NanoShotPreferences + Send + Sync>,
 }
 
@@ -70,12 +75,16 @@ struct MonitorOverlayBounds {
     size_px: (u32, u32),
     viewport_dip: (f32, f32),
     selection_dip: ShotRectDip,
+    dpi_scale: f32,
 }
 
 struct ActiveStitchSession {
     hwnd: isize,
     window_handle: Option<WindowHandle>,
     app_handle: AppHandle<ShotStitchState>,
+    toolbar_hwnd: isize,
+    toolbar_window_handle: Option<WindowHandle>,
+    toolbar_app_handle: AppHandle<ShotStitchToolbarState>,
     hotkey_tid: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     stitcher: Arc<Mutex<Option<ScrollStitcher>>>,
@@ -140,6 +149,9 @@ impl StitchSessionHost {
             .frame_latency(1)
             .init(move || initial_state);
         let app_handle = app.handle();
+        let (toolbar_app, tb_origin_px, tb_size_px) =
+            self.build_toolbar_app(rect, &bounds, dark, reduce_tp, locale);
+        let toolbar_app_handle = toolbar_app.handle();
 
         let stop = Arc::new(AtomicBool::new(false));
         let hotkey_tid = Arc::new(AtomicU32::new(0));
@@ -151,17 +163,121 @@ impl StitchSessionHost {
                 hwnd: 0,
                 window_handle: None,
                 app_handle: app_handle.clone(),
+                toolbar_hwnd: 0,
+                toolbar_window_handle: None,
+                toolbar_app_handle,
                 hotkey_tid: Arc::clone(&hotkey_tid),
                 stop: Arc::clone(&stop),
                 stitcher: Arc::clone(&stitcher),
             });
         }
 
-        let weak_host = Arc::downgrade(self);
         let gen_id = STITCH_WINDOW_GEN.fetch_add(1, Ordering::Relaxed);
-        let origin_px = bounds.origin_px;
-        let size_px = bounds.size_px;
+        let Some(wh) = self.open_overlay_window(gen_id, app, bounds.origin_px, bounds.size_px)
+        else {
+            return;
+        };
+        let Some(tb_wh) = self.open_toolbar_window(gen_id, toolbar_app, tb_origin_px, tb_size_px)
+        else {
+            wh.close();
+            return;
+        };
+        let _ = (wh, tb_wh);
 
+        spawn_stitch_hotkey_listener(Arc::downgrade(self), Arc::clone(&stop), hotkey_tid);
+        spawn_stitch_worker(rect, stop, stitcher, app_handle);
+    }
+
+    fn build_toolbar_app(
+        self: &Arc<Self>,
+        rect: SelectionRect,
+        bounds: &MonitorOverlayBounds,
+        dark: bool,
+        reduce_tp: bool,
+        locale: shell_ui::UiLocale,
+    ) -> (App<ShotStitchToolbarState>, (i32, i32), (u32, u32)) {
+        let preview_rect = compute_stitch_preview_rect(
+            bounds.selection_dip,
+            bounds.viewport_dip.0,
+            bounds.viewport_dip.1,
+            rect.width().max(1),
+            rect.height().max(1),
+        );
+        let placement = compute_stitch_toolbar_placement(
+            bounds.selection_dip,
+            preview_rect,
+            bounds.viewport_dip.0,
+            bounds.viewport_dip.1,
+        );
+        let scale = bounds.dpi_scale.clamp(0.5, 4.0);
+        let tb_origin_px = (
+            bounds.origin_px.0 + (placement.x_dip * scale).round() as i32,
+            bounds.origin_px.1 + (placement.y_dip * scale).round() as i32,
+        );
+        let tb_size_px = (
+            (STITCH_TOOLBAR_WIN_W_DIP * scale).round().max(160.0) as u32,
+            (STITCH_TOOLBAR_WIN_H_DIP * scale).round().max(48.0) as u32,
+        );
+
+        let init_tb = ShotStitchToolbarState {
+            hovered_button: None,
+            tooltip_below: placement.tooltip_below,
+            theme_dark: dark,
+            reduce_transparency: reduce_tp,
+            locale,
+            callbacks: self.build_toolbar_callbacks(),
+        };
+        let tb_spec = AppSpec::new(
+            "NanoShot Scroll Stitch Toolbar",
+            (STITCH_TOOLBAR_WIN_W_DIP, STITCH_TOOLBAR_WIN_H_DIP),
+            ShotStitchToolbarState::default,
+            stitch_toolbar_host_view,
+        );
+        let tb_app = App::new(tb_spec)
+            .compositor(macos_optical::OpticalCompositor::new())
+            .frame_latency(1)
+            .init(move || init_tb);
+        (tb_app, tb_origin_px, tb_size_px)
+    }
+
+    fn build_toolbar_callbacks(self: &Arc<Self>) -> ShotStitchCallbacks {
+        let w_cancel = Arc::downgrade(self);
+        let w_save = Arc::downgrade(self);
+        let w_pin = Arc::downgrade(self);
+        let w_copy = Arc::downgrade(self);
+        ShotStitchCallbacks {
+            on_cancel: Some(Arc::new(move || {
+                if let Some(h) = w_cancel.upgrade() {
+                    h.close();
+                }
+            })),
+            on_save: Some(Arc::new(move || {
+                if let Some(h) = w_save.upgrade() {
+                    h.finish_and_save_as();
+                }
+            })),
+            on_pin: Some(Arc::new(move || {
+                if let Some(h) = w_pin.upgrade() {
+                    h.finish_and_pin();
+                }
+            })),
+            on_copy: Some(Arc::new(move || {
+                if let Some(h) = w_copy.upgrade() {
+                    h.finish_and_copy();
+                }
+            })),
+            ..ShotStitchCallbacks::default()
+        }
+    }
+
+    fn open_overlay_window(
+        self: &Arc<Self>,
+        gen_id: u64,
+        app: App<ShotStitchState>,
+        origin_px: (i32, i32),
+        size_px: (u32, u32),
+    ) -> Option<WindowHandle> {
+        let weak_host = Arc::downgrade(self);
         let opts = WindowOptions::default()
             .transparent(true)
             .borderless(true)
@@ -176,7 +292,6 @@ impl StitchSessionHost {
                     .no_activate(true)
                     .composition_topmost(true)
             });
-
         let win_spec = WindowSpec::from_app(format!("nanoshot_stitch_{gen_id}"), app)
             .options(opts)
             .on_created(move |wh| {
@@ -186,24 +301,59 @@ impl StitchSessionHost {
                     host.attach_overlay_hwnd(hwnd, origin_px, size_px);
                 }
             });
-
         let wh = rune::open_window(win_spec);
-        let should_close = {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sess) = guard.as_mut() {
-                sess.window_handle = Some(wh.clone());
-                false
-            } else {
-                true
-            }
-        };
-        if should_close {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.as_mut() {
+            sess.window_handle = Some(wh.clone());
+            Some(wh)
+        } else {
+            drop(guard);
             wh.close();
-            return;
+            None
         }
+    }
 
-        spawn_stitch_hotkey_listener(Arc::downgrade(self), Arc::clone(&stop), hotkey_tid);
-        spawn_stitch_worker(rect, stop, stitcher, app_handle);
+    fn open_toolbar_window(
+        self: &Arc<Self>,
+        gen_id: u64,
+        app: App<ShotStitchToolbarState>,
+        origin_px: (i32, i32),
+        size_px: (u32, u32),
+    ) -> Option<WindowHandle> {
+        let weak_host = Arc::downgrade(self);
+        let opts = WindowOptions::default()
+            .transparent(true)
+            .borderless(true)
+            .always_on_top(true)
+            .visible(true)
+            .resizable(false)
+            .position(origin_px)
+            .physical_size(size_px)
+            .min_size((0.0, 0.0))
+            .windows(|w| {
+                w.tool_window(true)
+                    .no_activate(true)
+                    .composition_topmost(true)
+            });
+        let win_spec = WindowSpec::from_app(format!("nanoshot_stitch_tb_{gen_id}"), app)
+            .options(opts)
+            .on_created(move |wh| {
+                if let Some(host) = weak_host.upgrade()
+                    && let Some(hwnd) = extract_win32_hwnd(&wh)
+                {
+                    host.attach_toolbar_hwnd(hwnd, origin_px, size_px);
+                }
+            });
+        let wh = rune::open_window(win_spec);
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.as_mut() {
+            sess.toolbar_window_handle = Some(wh.clone());
+            Some(wh)
+        } else {
+            drop(guard);
+            wh.close();
+            None
+        }
     }
 
     fn attach_overlay_hwnd(&self, hwnd: isize, origin_px: (i32, i32), size_px: (u32, u32)) {
@@ -232,26 +382,146 @@ impl StitchSessionHost {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             );
         }
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sess) = guard.as_mut() {
-            sess.hwnd = hwnd;
+        let tb_hwnd = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sess) = guard.as_mut() {
+                sess.hwnd = hwnd;
+                sess.toolbar_hwnd
+            } else {
+                0
+            }
+        };
+        if tb_hwnd != 0 {
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(tb_hwnd as *mut _),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
         }
     }
 
-    fn finish_and_save(&self) {
-        let image = self.take_final_image_and_close();
-        let Some(img) = image else {
+    fn attach_toolbar_hwnd(&self, hwnd: isize, origin_px: (i32, i32), size_px: (u32, u32)) {
+        self.runtime.register_own_hwnd(hwnd);
+        // Non-activating topmost clickable tool window (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW |
+        // WS_EX_TOPMOST`, NO `WS_EX_TRANSPARENT`) so the 4 icon buttons receive clicks without
+        // stealing focus from the scrolling app, while WDA_EXCLUDEFROMCAPTURE keeps it out of
+        // captured scroll frames.
+        let _ = configure_home_indicator_window(hwnd);
+        let _ = position_window_px(
+            hwnd,
+            origin_px.0,
+            origin_px.1,
+            size_px.0 as i32,
+            size_px.1 as i32,
+        );
+        unsafe {
+            let h = HWND(hwnd as *mut _);
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                origin_px.0,
+                origin_px.1,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            );
+        }
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.as_mut() {
+            sess.toolbar_hwnd = hwnd;
+        }
+    }
+
+    fn finish_and_copy(&self) {
+        let Some(img) = self.take_final_image_and_close() else {
             return;
         };
         let prefs = (self.hooks.read_prefs)();
         let on_done = Arc::clone(&self.hooks.on_export_done);
+        let on_hist = Arc::clone(&self.hooks.on_history_changed);
         submit_mta(move || {
+            let copied = copy_image_to_clipboard(&img).is_ok();
+            let saved_path = if prefs.copy_also_saves {
+                let opts = export_options_from_prefs(&prefs);
+                save_image_to_file(&img, &opts).ok()
+            } else {
+                None
+            };
             persist_history(&img, &[], None, "", prefs.history_limit);
-            let opts = export_options_from_prefs(&prefs);
-            if let Ok(path) = save_image_to_file(&img, &opts) {
-                on_done(img, false, Some(path));
+            on_hist();
+            if copied || saved_path.is_some() {
+                on_done(img, copied, saved_path);
             }
         });
+    }
+
+    fn finish_and_pin(&self) {
+        let Some(img) = self.take_final_image_and_close() else {
+            return;
+        };
+        let prefs = (self.hooks.read_prefs)();
+        let on_pin = Arc::clone(&self.hooks.on_pin);
+        let on_hist = Arc::clone(&self.hooks.on_history_changed);
+        let hist_img = img.clone();
+        submit_mta(move || {
+            persist_history(&hist_img, &[], None, "", prefs.history_limit);
+            on_hist();
+        });
+        on_pin(img, Vec::new(), None, None);
+    }
+
+    fn finish_and_save_as(&self) {
+        let Some(img) = self.take_final_image_and_close() else {
+            return;
+        };
+        let prefs = (self.hooks.read_prefs)();
+        let runtime = Arc::clone(&self.runtime);
+        let on_done = Arc::clone(&self.hooks.on_export_done);
+        let on_hist = Arc::clone(&self.hooks.on_history_changed);
+        let _ = std::thread::Builder::new()
+            .name("nanoshot-stitch-save-as".into())
+            .spawn(move || {
+                let initial_dir = if prefs.save_directory.trim().is_empty() {
+                    default_save_directory()
+                } else {
+                    PathBuf::from(prefs.save_directory.trim())
+                };
+                let unix_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let default_fmt = match prefs.image_format {
+                    1 => ExportFormat::Jpeg,
+                    2 => ExportFormat::WebP,
+                    _ => ExportFormat::Png,
+                };
+                let default_name =
+                    format_file_name("NanoShot_Scroll_{YYYYMMDD}_{HHMMSS}", unix_secs, default_fmt);
+                let Some(dest_path) =
+                    runtime.pick_shot_save_file(Some(initial_dir), &default_name, prefs.image_format)
+                else {
+                    return;
+                };
+                let fmt = export_format_from_path(&dest_path, default_fmt);
+                let Ok(bytes) = encode_image(&img, fmt, prefs.jpeg_quality.clamp(60, 100)) else {
+                    return;
+                };
+                if let Some(parent) = dest_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&dest_path, bytes).is_ok() {
+                    persist_history(&img, &[], None, "", prefs.history_limit);
+                    on_hist();
+                    on_done(img, false, Some(dest_path));
+                }
+            });
     }
 
     fn take_final_image_and_close(&self) -> Option<RgbaBuffer> {
@@ -287,6 +557,26 @@ impl StitchSessionHost {
     }
 }
 
+impl Drop for StitchSessionHost {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn export_format_from_path(path: &Path, fallback: ExportFormat) -> ExportFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => ExportFormat::Jpeg,
+        Some("webp") => ExportFormat::WebP,
+        Some("png") => ExportFormat::Png,
+        _ => fallback,
+    }
+}
+
 fn stop_hotkey_thread(tid_slot: &AtomicU32) {
     let tid = tid_slot.swap(0, Ordering::AcqRel);
     if tid != 0 {
@@ -300,11 +590,22 @@ fn close_stitch_session(runtime: &ShellRuntime, sess: &mut ActiveStitchSession) 
     sess.app_handle.update(|st, _| {
         st.thumbnail = None;
     });
+    sess.toolbar_app_handle.update(|st, _| {
+        st.hovered_button = None;
+    });
+    if let Some(tb_wh) = sess.toolbar_window_handle.take() {
+        tb_wh.close();
+    }
+    if sess.toolbar_hwnd != 0 {
+        runtime.unregister_own_hwnd(sess.toolbar_hwnd);
+        sess.toolbar_hwnd = 0;
+    }
     if let Some(wh) = sess.window_handle.take() {
         wh.close();
     }
     if sess.hwnd != 0 {
         runtime.unregister_own_hwnd(sess.hwnd);
+        sess.hwnd = 0;
     }
 }
 
@@ -349,7 +650,7 @@ fn spawn_stitch_hotkey_listener(
                     }
                     if id == HOTKEY_ID_ENTER {
                         if let Some(host) = weak_host.upgrade() {
-                            host.finish_and_save();
+                            host.finish_and_copy();
                         }
                         break;
                     }
@@ -477,6 +778,7 @@ fn compute_monitor_stitch_bounds_from_metrics(
         size_px: (mon_w_px as u32, mon_h_px as u32),
         viewport_dip: (vw, vh),
         selection_dip: ShotRectDip::new(sel_x, sel_y, sel_w, sel_h),
+        dpi_scale: scale,
     }
 }
 
@@ -501,6 +803,13 @@ fn compute_monitor_stitch_bounds(rect: SelectionRect) -> MonitorOverlayBounds {
 
 fn stitch_host_view(state: &ShotStitchState, _cx: &mut Cx<ShotStitchState>) -> El {
     shot_stitch_view(state)
+}
+
+fn stitch_toolbar_host_view(
+    state: &ShotStitchToolbarState,
+    _cx: &mut Cx<ShotStitchToolbarState>,
+) -> El {
+    shot_stitch_toolbar_view(state)
 }
 
 #[cfg(test)]

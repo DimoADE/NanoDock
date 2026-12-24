@@ -369,6 +369,10 @@ fn snapshot_to_transfer_progress(
         finished,
         cancelled,
         error: snap.error_message.clone(),
+        source_dirs: Vec::new(),
+        dest_dir: None,
+        created_paths: Vec::new(),
+        failed_or_skipped: cancelled || snap.state == TaskState::Failed,
     }
 }
 

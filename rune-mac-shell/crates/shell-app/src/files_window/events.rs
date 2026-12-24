@@ -8,7 +8,7 @@ use std::sync::{Mutex, Weak};
 
 use rune::Pixels;
 use shell_files::{
-    BrowseLocation, DirSnapshot, FileEntry, FilesEvent, PreviewContent,
+    BrowseLocation, DirSnapshot, FileEntry, FilesEvent, PreviewContent, TransferKind,
     fs_listing::{build_expanded_tree, list_directory},
 };
 use shell_ui::UiLocale;
@@ -26,6 +26,7 @@ use super::mapping::{
     map_preview_content, map_shelf_item, map_transfer_progress, tab_title_for_location,
 };
 use super::routing::{map_new_file_templates, to_engine_sort};
+use super::transfer_sync::PendingSelectOutcome;
 use super::workspace::{TabMeta, normalize_win_path_key};
 
 const THUMB_TARGET_LIST_PX: u32 = 48;
@@ -90,6 +91,7 @@ impl FilesWindowController {
             None => return,
         };
         let mut changed_dirs = Vec::new();
+        let mut completed_transfers: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
         let mut transfer_finished = false;
         for ev in events {
             match ev {
@@ -137,6 +139,17 @@ impl FilesWindowController {
                     }
                     if status.finished {
                         transfer_finished = true;
+                        for dir in &progress.source_dirs {
+                            changed_dirs.push(dir.clone());
+                        }
+                        if let Some(dest) = &progress.dest_dir {
+                            changed_dirs.push(dest.clone());
+                        }
+                        if matches!(progress.kind, TransferKind::Copy | TransferKind::Move)
+                            && let Some(dest) = progress.dest_dir.clone()
+                        {
+                            completed_transfers.push((dest, progress.created_paths.clone()));
+                        }
                     }
                 }
                 FilesEvent::VolumesRefreshed {
@@ -156,6 +169,9 @@ impl FilesWindowController {
                 }
                 FilesEvent::UndoStackChanged { .. } | FilesEvent::ActionError { .. } => {}
             }
+        }
+        if !completed_transfers.is_empty() {
+            self.handle_completed_transfers(completed_transfers, state, self_weak);
         }
         if transfer_finished || !changed_dirs.is_empty() {
             self.apply_directory_changes(
@@ -394,7 +410,7 @@ impl FilesWindowController {
         tab.last_anchor_index = anchor;
         self.is_open = true;
         self.last_shell_open = Some(request.deadline);
-        self.pending_select_path = None;
+        self.pending_select = None;
         Some(request.reply)
     }
 
@@ -418,8 +434,8 @@ impl FilesWindowController {
         let mut matched = None;
         let is_network = snap.is_network_path;
         let mut entries_opt = Some(snap.entries);
-        let pending_sel = self.pending_select_path.clone();
-        let mut consumed_pending = false;
+        let pending_sel = self.pending_select.clone();
+        let mut pending_outcome = PendingSelectOutcome::Untouched;
         for (pane_idx, pane) in self.panes.iter_mut().enumerate() {
             for (tab_idx, tab) in pane.tabs.iter_mut().enumerate() {
                 let gen_ok = if is_search {
@@ -447,7 +463,7 @@ impl FilesWindowController {
                     tab.is_network_path = is_network;
                     tab.loading = false;
                     if completion.is_none() {
-                        consumed_pending = tab.reconcile_selection(pending_sel.as_deref(), is_search);
+                        pending_outcome = tab.reconcile_selection(pending_sel.as_ref(), is_search);
                     }
                     matched = Some((pane_idx, tab_idx));
                     break;
@@ -457,8 +473,11 @@ impl FilesWindowController {
                 break;
             }
         }
-        if consumed_pending {
-            self.pending_select_path = None;
+        if matches!(
+            pending_outcome,
+            PendingSelectOutcome::Matched | PendingSelectOutcome::ConsumedEmpty
+        ) {
+            self.pending_select = None;
         }
         let Some((pane_idx, tab_idx)) = matched else {
             return;
@@ -488,12 +507,15 @@ impl FilesWindowController {
             }
         } else {
             self.sync_pane_tab_into_ui(pane_idx, tab_idx, state);
+            if pending_outcome == PendingSelectOutcome::Matched {
+                self.trigger_scroll_to_selection(pane_idx, tab_idx, state);
+            }
         }
         self.sync_quick_look_after_reload(state);
         self.sync_inline_preview(state);
     }
 
-    fn sync_quick_look_after_reload(&mut self, state: &mut NanoFilesState) {
+    pub(super) fn sync_quick_look_after_reload(&mut self, state: &mut NanoFilesState) {
         if !state.quick_look.visible {
             return;
         }
@@ -795,6 +817,7 @@ impl FilesWindowController {
             can_go_up: tab.can_go_up(),
             scroll_offset: 0.0,
             pending_reveal: None,
+            pending_scroll_to: None,
             loading: tab.loading,
             is_home: tab.location == BrowseLocation::Home,
             is_archive_view: matches!(tab.location, BrowseLocation::Archive(_)),
@@ -818,7 +841,7 @@ impl FilesWindowController {
         self.sync_pane_tab_into_ui(pane_idx, active_idx, state);
     }
 
-    fn sync_pane_tab_into_ui(
+    pub(super) fn sync_pane_tab_into_ui(
         &self,
         _pane_idx: usize,
         dirty_tab_idx: usize,
@@ -835,15 +858,19 @@ impl FilesWindowController {
                 .all(|(ui_tab, meta)| ui_tab.id == meta.id);
         if same_tab_ids {
             if let Some(meta) = p.tabs.get(dirty_tab_idx) {
-                let prev_scroll = target_pane
-                    .tabs
-                    .get(dirty_tab_idx)
-                    .map(|prev| (prev.path.clone(), prev.scroll_offset));
+                let prev = target_pane.tabs.get(dirty_tab_idx).map(|prev| {
+                    (
+                        prev.path.clone(),
+                        prev.scroll_offset,
+                        prev.pending_scroll_to,
+                    )
+                });
                 let mut next = self.build_ui_tab(meta);
-                if let Some((prev_path, offset)) = prev_scroll
+                if let Some((prev_path, offset, pending_scroll)) = prev
                     && prev_path.eq_ignore_ascii_case(&next.path)
                 {
                     next.scroll_offset = offset;
+                    next.pending_scroll_to = pending_scroll;
                 }
                 target_pane.tabs[dirty_tab_idx] = next;
             }

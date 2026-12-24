@@ -292,6 +292,15 @@ impl NanoShotController {
         self.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn set_record_save_directory(&self, dir: PathBuf) {
+        let trimmed = dir.to_string_lossy().trim().to_owned();
+        {
+            let mut guard = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record_save_directory = trimmed;
+        }
+        self.runtime.update_shot_record_save_directory(dir);
+    }
+
     fn start_capture_internal(self: &Arc<Self>, initial_selection: Option<SelectionRect>) {
         let prefs = self.current_prefs();
         if !prefs.enabled {
@@ -499,6 +508,7 @@ fn build_history_hooks(ctrl: &Arc<NanoShotController>) -> HistoryHostHooks {
 fn build_stitch_hooks(ctrl: &Arc<NanoShotController>) -> StitchHostHooks {
     let w_pin = Arc::downgrade(ctrl);
     let w_export = Arc::downgrade(ctrl);
+    let w_hist = Arc::downgrade(ctrl);
     let w_prefs = Arc::downgrade(ctrl);
     StitchHostHooks {
         on_pin: Arc::new(move |base, ann, hist_id, _source_app| {
@@ -509,6 +519,11 @@ fn build_stitch_hooks(ctrl: &Arc<NanoShotController>) -> StitchHostHooks {
         on_export_done: Arc::new(move |img, copied, path| {
             if let Some(c) = w_export.upgrade() {
                 c.notify_completion(&img, copied, path.as_ref());
+            }
+        }),
+        on_history_changed: Arc::new(move || {
+            if let Some(c) = w_hist.upgrade() {
+                c.refresh_history_if_open();
             }
         }),
         read_prefs: Arc::new(move || {
@@ -522,11 +537,23 @@ fn build_stitch_hooks(ctrl: &Arc<NanoShotController>) -> StitchHostHooks {
 
 fn build_record_hooks(ctrl: &Arc<NanoShotController>) -> RecordHostHooks {
     let w_saved = Arc::downgrade(ctrl);
+    let w_hist = Arc::downgrade(ctrl);
+    let w_dir = Arc::downgrade(ctrl);
     let w_prefs = Arc::downgrade(ctrl);
     RecordHostHooks {
         on_recording_saved: Arc::new(move |path, w, h, secs| {
             if let Some(c) = w_saved.upgrade() {
                 c.notify_recording_saved(&path, w, h, secs);
+            }
+        }),
+        on_history_changed: Arc::new(move || {
+            if let Some(c) = w_hist.upgrade() {
+                c.refresh_history_if_open();
+            }
+        }),
+        on_set_record_save_dir: Arc::new(move |dir| {
+            if let Some(c) = w_dir.upgrade() {
+                c.set_record_save_directory(dir);
             }
         }),
         read_prefs: Arc::new(move || {

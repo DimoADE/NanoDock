@@ -13,7 +13,7 @@ use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 
-use super::press_hub_action;
+use super::{press_hub_action, wheel_scroll_list};
 
 const MAX_VISIBLE_DEVICES: usize = 9;
 const CARDS_PER_ROW: usize = 3;
@@ -235,6 +235,8 @@ pub fn render_devices_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
+            .hit()
+            .on_wheel_handler(wheel_scroll_list("island-wireless-scroll"))
             .child(grid)
     };
 

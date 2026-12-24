@@ -512,6 +512,16 @@ fn build_island_action_callback(rt: &Arc<ShellRuntime>) -> GalleryIslandCallback
             GalleryIslandAction::OpenIslandSettings => {
                 rt.open_settings_page(shell_ui::settings_window::PAGE_ISLAND_GENERAL);
             }
+            GalleryIslandAction::OpenExternalUrl(url) => {
+                let trimmed = url.trim();
+                if trimmed
+                    .get(..8)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+                    && !rt.is_headless
+                {
+                    let _ = shell_win32::open_path_safely(std::path::Path::new(trimmed));
+                }
+            }
             account_action => {
                 dispatch_gallery_island_account_action(rt, account_action);
             }

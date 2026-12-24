@@ -743,3 +743,168 @@ fn shot_history_follows_global_surface_style_and_omits_header_divider() {
         }
     }
 }
+
+#[test]
+fn select_tool_shows_secondary_property_bar_for_selected_annotation_and_hides_on_deselect() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Select tool with no selected annotation must hide the secondary bar.
+    let idle_select = ShotOverlayState {
+        phase: ShotPhase::Annotating,
+        viewport_w_dip: 1280.0,
+        viewport_h_dip: 720.0,
+        selection: Some(ShotRectDip::new(160.0, 100.0, 620.0, 360.0)),
+        active_tool: ShotToolKind::Select,
+        selected_annotation_tool: None,
+        ..ShotOverlayState::default()
+    };
+    assert_eq!(idle_select.effective_property_tool(), ShotToolKind::Select);
+    let mut idle_rt = Runtime::new(
+        idle_select,
+        |s, _| shot_overlay_view(s),
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    idle_rt.frame(0.0);
+    assert!(
+        !idle_rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("shot-toolbar-secondary")),
+        "secondary bar must stay hidden under Select when no annotation is selected"
+    );
+
+    // Select tool with a selected Rectangle shows full rectangle property controls and color picker.
+    let last_color = Arc::new(AtomicUsize::new(usize::MAX));
+    let last_stroke = Arc::new(AtomicUsize::new(usize::MAX));
+    let fill_toggled = Arc::new(AtomicBool::new(false));
+    let lc = Arc::clone(&last_color);
+    let ls = Arc::clone(&last_stroke);
+    let ft = Arc::clone(&fill_toggled);
+
+    let mut sel_rect_state = ShotOverlayState {
+        phase: ShotPhase::Annotating,
+        viewport_w_dip: 1280.0,
+        viewport_h_dip: 720.0,
+        selection: Some(ShotRectDip::new(160.0, 100.0, 620.0, 360.0)),
+        selected_annotation_rect: Some(ShotRectDip::new(220.0, 150.0, 140.0, 90.0)),
+        selected_annotation_tool: Some(ShotToolKind::Rectangle),
+        active_tool: ShotToolKind::Select,
+        color_picker_open: true,
+        ..ShotOverlayState::default()
+    };
+    sel_rect_state.callbacks.on_select_color = Some(Arc::new(move |idx| {
+        lc.store(idx, Ordering::SeqCst);
+    }));
+    sel_rect_state.callbacks.on_select_stroke = Some(Arc::new(move |idx| {
+        ls.store(idx, Ordering::SeqCst);
+    }));
+    sel_rect_state.callbacks.on_toggle_fill = Some(Arc::new(move |filled| {
+        ft.store(filled, Ordering::SeqCst);
+    }));
+    assert_eq!(
+        sel_rect_state.effective_property_tool(),
+        ShotToolKind::Rectangle
+    );
+
+    let mut rect_rt = Runtime::new(
+        sel_rect_state,
+        |s, _| shot_overlay_view(s),
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rect_rt.frame(0.0);
+    let keys: Vec<String> = rect_rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .collect();
+    for expected in [
+        "shot-toolbar-secondary",
+        "shot-stroke-2",
+        "shot-color-4",
+        "shot-color-custom-btn",
+        "shot-fill-toggle",
+        "shot-corner-radius-strip",
+        "shot-line-style-strip",
+        "shot-color-picker-popover",
+    ] {
+        assert!(
+            keys.iter().any(|k| k == expected),
+            "expected key {expected} when Rectangle is selected under Select tool"
+        );
+    }
+
+    // Clicking color, stroke, and fill buttons dispatches callbacks while keeping Select active.
+    let mut t = 0.016;
+    for key in ["shot-color-4", "shot-stroke-2", "shot-fill-toggle"] {
+        let target = rect_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .expect("secondary property button should exist");
+        let cx = target.rect[0] + target.rect[2] * 0.5;
+        let cy = target.rect[1] + target.rect[3] * 0.5;
+        rect_rt.pointer_move(cx, cy);
+        t += 0.016;
+        rect_rt.frame(t);
+        rect_rt.pointer_down(cx, cy);
+        t += 0.016;
+        rect_rt.frame(t);
+        rect_rt.pointer_up(cx, cy);
+        t += 0.016;
+        rect_rt.frame(t);
+    }
+    assert_eq!(last_color.load(Ordering::SeqCst), 4);
+    assert_eq!(last_stroke.load(Ordering::SeqCst), 2);
+    assert!(fill_toggled.load(Ordering::SeqCst));
+    assert_eq!(rect_rt.state.active_tool, ShotToolKind::Select);
+
+    // Clearing selection restores secondary bar to hidden under Select.
+    rect_rt.update(|s, _| {
+        s.selected_annotation_tool = None;
+        s.selected_annotation_rect = None;
+    });
+    t += 1.0;
+    rect_rt.frame(t);
+    assert!(
+        !rect_rt
+            .elements()
+            .iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some("shot-toolbar-secondary")),
+        "secondary bar must hide again after deselecting annotation"
+    );
+
+    // Selected Arrow, StepMarker, Mosaic, Blur, and Watermark each expose matching controls.
+    for (tool, expected_key) in [
+        (ShotToolKind::Arrow, "shot-arrow-style-strip"),
+        (ShotToolKind::StepMarker, "shot-marker-style-strip"),
+        (ShotToolKind::Mosaic, "shot-effect-strength-row"),
+        (ShotToolKind::Blur, "shot-effect-strength-row"),
+        (ShotToolKind::Watermark, "shot-effect-strength-row"),
+    ] {
+        let st = ShotOverlayState {
+            phase: ShotPhase::Annotating,
+            viewport_w_dip: 1280.0,
+            viewport_h_dip: 720.0,
+            selection: Some(ShotRectDip::new(160.0, 100.0, 620.0, 360.0)),
+            active_tool: ShotToolKind::Select,
+            selected_annotation_tool: Some(tool),
+            ..ShotOverlayState::default()
+        };
+        let mut rt = Runtime::new(
+            st,
+            |s, _| shot_overlay_view(s),
+            (1280.0, 720.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(expected_key)),
+            "expected {expected_key} when {tool:?} annotation is selected"
+        );
+    }
+}

@@ -189,7 +189,8 @@ pub(crate) fn reg_err(context: &str, err: windows_core::Error) -> ArchiveError {
     ArchiveError::Other(format!("{context}: {err}"))
 }
 
-/// Registers NanoArchive ProgIds and `<ext>\OpenWithProgids` entries under `classes_root`
+/// Registers NanoArchive ProgIds, `<ext>\OpenWithProgids`, and `Applications\<exe_name>`
+/// (`FriendlyAppName`, `DefaultIcon`, `shell\open\command`, `SupportedTypes`) under `classes_root`
 /// (typically `HKCU\Software\Classes` or an isolated test subtree).
 #[cfg(windows)]
 pub fn register_progids_under(
@@ -199,11 +200,13 @@ pub fn register_progids_under(
 ) -> ArchiveResult<()> {
     let open_cmd = format!(r#""{}" --archive-open "%1""#, exe_path.display());
     let mut written_progids = HashSet::new();
+    let mut active_exts = HashSet::new();
 
     for raw_ext in extensions {
         let Some(info) = lookup_ext_info(raw_ext) else {
             continue;
         };
+        active_exts.insert(info.extension);
 
         if written_progids.insert(info.prog_id) {
             write_single_progid(classes_root, exe_path, &open_cmd, info)?;
@@ -216,6 +219,97 @@ pub fn register_progids_under(
         owp_key
             .set_string(info.prog_id, "")
             .map_err(|e| reg_err(&format!("set {owp_path}\\{}", info.prog_id), e))?;
+    }
+
+    // Remove stale NanoArchive OpenWithProgids values for extensions no longer selected.
+    for info in ASSOC_CATALOG {
+        if active_exts.contains(info.extension) {
+            continue;
+        }
+        let owp_path = format!(r"{}\OpenWithProgids", info.extension);
+        if let Some(owp_key) = optional_reg(classes_root.options().read().write().open(&owp_path))
+            .map_err(|e| reg_err(&format!("open {owp_path}"), e))?
+            && optional_reg(owp_key.get_value(info.prog_id))
+                .map_err(|e| reg_err("read stale OpenWithProgids value", e))?
+                .is_some()
+        {
+            optional_reg(owp_key.remove_value(info.prog_id))
+                .map_err(|e| reg_err("remove stale OpenWithProgids value", e))?;
+        }
+    }
+
+    write_application_registration(classes_root, exe_path, &open_cmd, extensions)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn resolve_app_exe_name(exe_path: &Path) -> String {
+    exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| "NanoDock.exe".to_owned(), str::to_owned)
+}
+
+#[cfg(windows)]
+fn write_application_registration(
+    classes_root: &windows_registry::Key,
+    exe_path: &Path,
+    open_cmd: &str,
+    extensions: &[String],
+) -> ArchiveResult<()> {
+    let exe_name = resolve_app_exe_name(exe_path);
+    let app_path = format!(r"Applications\{exe_name}");
+    let app_key = classes_root
+        .create(&app_path)
+        .map_err(|e| reg_err(&format!("create {app_path}"), e))?;
+    app_key
+        .set_string("FriendlyAppName", FRIENDLY_APP_NAME)
+        .map_err(|e| reg_err("set Applications FriendlyAppName", e))?;
+    app_key
+        .set_u32(OWNER_VALUE, 1)
+        .map_err(|e| reg_err("set Applications owner marker", e))?;
+
+    let icon_val = format!("{},0", exe_path.display());
+    app_key
+        .create("DefaultIcon")
+        .and_then(|k| k.set_string("", &icon_val))
+        .map_err(|e| reg_err("set Applications DefaultIcon", e))?;
+
+    let open_key = app_key
+        .create(r"shell\open")
+        .map_err(|e| reg_err("create Applications shell\\open", e))?;
+    open_key
+        .set_string("FriendlyAppName", FRIENDLY_APP_NAME)
+        .map_err(|e| reg_err("set Applications shell\\open FriendlyAppName", e))?;
+    open_key
+        .create("command")
+        .and_then(|k| k.set_string("", open_cmd))
+        .map_err(|e| reg_err("set Applications shell\\open\\command", e))?;
+
+    if optional_reg(app_key.open("SupportedTypes"))
+        .map_err(|e| reg_err("open Applications SupportedTypes", e))?
+        .is_some()
+    {
+        app_key
+            .remove_tree("SupportedTypes")
+            .map_err(|e| reg_err("clear old Applications SupportedTypes", e))?;
+    }
+    let supported_key = app_key
+        .create("SupportedTypes")
+        .map_err(|e| reg_err("create Applications SupportedTypes", e))?;
+    for raw_ext in extensions {
+        if let Some(info) = lookup_ext_info(raw_ext) {
+            supported_key
+                .set_string(info.extension, "")
+                .map_err(|e| {
+                    reg_err(
+                        &format!("set Applications SupportedTypes\\{}", info.extension),
+                        e,
+                    )
+                })?;
+        }
     }
 
     Ok(())
@@ -299,5 +393,42 @@ pub fn unregister_progids_under(classes_root: &windows_registry::Key) -> Archive
         }
     }
 
+    if remove_owned_applications_under(classes_root)? {
+        changed = true;
+    }
+
     Ok(changed)
+}
+
+#[cfg(windows)]
+fn remove_owned_applications_under(classes_root: &windows_registry::Key) -> ArchiveResult<bool> {
+    let Some(apps_key) = optional_reg(classes_root.options().read().write().open("Applications"))
+        .map_err(|e| reg_err("open Applications", e))?
+    else {
+        return Ok(false);
+    };
+
+    let subkeys: Vec<String> = apps_key
+        .keys()
+        .map_err(|e| reg_err("enumerate Applications subkeys", e))?
+        .collect();
+    let mut removed_any = false;
+    for subkey_name in subkeys {
+        let Some(entry) = optional_reg(apps_key.open(&subkey_name))
+            .map_err(|e| reg_err(&format!("open Applications\\{subkey_name}"), e))?
+        else {
+            continue;
+        };
+        let owned = optional_reg(entry.get_u32(OWNER_VALUE))
+            .map_err(|e| reg_err("read Applications owner marker", e))?
+            == Some(1);
+        drop(entry);
+        if owned {
+            apps_key
+                .remove_tree(&subkey_name)
+                .map_err(|e| reg_err(&format!("remove Applications\\{subkey_name}"), e))?;
+            removed_any = true;
+        }
+    }
+    Ok(removed_any)
 }

@@ -91,6 +91,29 @@ impl AnnotationDocument {
         true
     }
 
+    /// Returns a shared reference to the item matching `id`, if present.
+    #[must_use]
+    pub fn item_by_id(&self, id: u64) -> Option<&AnnotationItem> {
+        self.items.iter().find(|it| it.id() == id)
+    }
+
+    /// Applies an in-place mutation closure `f` to the item matching `id`.
+    ///
+    /// Records an undo snapshot only when `f` reports a change (`true`) and the mutated item
+    /// actually differs from its previous value, preventing no-op undo steps.
+    pub fn mutate_item(&mut self, id: u64, f: impl FnOnce(&mut AnnotationItem) -> bool) -> bool {
+        let Some(pos) = self.items.iter().position(|it| it.id() == id) else {
+            return false;
+        };
+        let mut candidate = self.items[pos].clone();
+        if !f(&mut candidate) || candidate == self.items[pos] {
+            return false;
+        }
+        self.history.record_before_mutation(self.items.clone());
+        self.items[pos] = candidate;
+        true
+    }
+
     /// Translates an existing annotation item by `(dx, dy)` in place, recording an undo snapshot.
     pub fn move_item(&mut self, id: u64, dx: f32, dy: f32) -> bool {
         let Some(pos) = self.items.iter().position(|it| it.id() == id) else {
@@ -651,5 +674,51 @@ mod tests {
 
         assert!(fast.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         assert_eq!(fast, slow);
+    }
+
+    #[test]
+    fn mutate_item_records_undo_only_on_actual_change_and_supports_redo() {
+        let mut doc = AnnotationDocument::new();
+        let id = doc.push_item(AnnotationItem::Rectangle {
+            id: 0,
+            rect: RectF::new(10.0, 10.0, 80.0, 50.0),
+            style: AnnotationStyle::default(),
+        });
+        doc.clear_history();
+
+        // No-op mutation (same color) must not push an undo snapshot.
+        assert!(!doc.mutate_item(id, |it| it.set_primary_color(RgbaColor::MACOS_RED)));
+        assert!(!doc.can_undo());
+
+        // Real mutations push undo snapshots and round-trip via undo/redo.
+        assert!(doc.mutate_item(id, |it| it.set_primary_color(RgbaColor::MACOS_GREEN)));
+        assert!(doc.mutate_item(id, |it| it.set_filled(true)));
+        assert_eq!(
+            doc.item_by_id(id).and_then(AnnotationItem::primary_color),
+            Some(RgbaColor::MACOS_GREEN)
+        );
+        assert!(doc.item_by_id(id).and_then(AnnotationItem::style).unwrap().filled);
+
+        assert!(doc.undo());
+        assert!(!doc.item_by_id(id).and_then(AnnotationItem::style).unwrap().filled);
+        assert_eq!(
+            doc.item_by_id(id).and_then(AnnotationItem::primary_color),
+            Some(RgbaColor::MACOS_GREEN)
+        );
+
+        assert!(doc.undo());
+        assert_eq!(
+            doc.item_by_id(id).and_then(AnnotationItem::primary_color),
+            Some(RgbaColor::MACOS_RED)
+        );
+
+        assert!(doc.redo());
+        assert!(doc.redo());
+        assert_eq!(
+            doc.item_by_id(id).and_then(AnnotationItem::primary_color),
+            Some(RgbaColor::MACOS_GREEN)
+        );
+        assert!(doc.item_by_id(id).and_then(AnnotationItem::style).unwrap().filled);
+        assert!(!doc.mutate_item(999, |it| it.set_filled(false)));
     }
 }

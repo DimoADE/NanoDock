@@ -137,6 +137,10 @@ pub(super) fn build_window(
     );
     controller.drop_bounds = initial_state.drop_bounds.clone();
     let controller = Arc::new(Mutex::new(controller));
+    controller
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .self_weak = Arc::downgrade(&controller);
 
     let source = Arc::downgrade(&controller);
     initial_state.on_window_drop = Some(Arc::new(move |point, paths, move_items| {

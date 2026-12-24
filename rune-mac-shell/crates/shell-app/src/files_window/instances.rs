@@ -107,6 +107,84 @@ pub(super) fn broadcast_clear_cut(exclude: &WindowRef) {
     }
 }
 
+/// Lock-free broadcast optimistically removing moved source paths from all other live NanoFiles
+/// windows so source folders reflect the move immediately without waiting for disk/watcher latency.
+pub(super) fn broadcast_optimistic_remove(exclude: &WindowRef, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let targets: Vec<(WindowRef, AppHandle<NanoFilesState>)> = {
+        let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        windows
+            .iter()
+            .filter(|(_, weak, _)| weak.strong_count() > 0 && !weak.ptr_eq(exclude))
+            .map(|(_, weak, handle)| (weak.clone(), handle.clone()))
+            .collect()
+    };
+    for (weak, handle) in targets {
+        let paths_clone = paths.clone();
+        handle.update(move |state, _| {
+            if let Some(arc) = weak.upgrade()
+                && let Ok(mut ctrl) = arc.lock()
+            {
+                ctrl.optimistically_remove_paths(&paths_clone, state);
+            }
+        });
+    }
+}
+
+/// Lock-free broadcast delivering target-directory highlight requests to all other live NanoFiles
+/// windows viewing `dest_dir`.
+pub(super) fn broadcast_pending_select(
+    exclude: &WindowRef,
+    dest_dir: PathBuf,
+    paths: Vec<PathBuf>,
+    confirmed: bool,
+) {
+    let targets: Vec<(WindowRef, AppHandle<NanoFilesState>)> = {
+        let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        windows
+            .iter()
+            .filter(|(_, weak, _)| weak.strong_count() > 0 && !weak.ptr_eq(exclude))
+            .map(|(_, weak, handle)| (weak.clone(), handle.clone()))
+            .collect()
+    };
+    for (weak, handle) in targets {
+        let dir_clone = dest_dir.clone();
+        let paths_clone = paths.clone();
+        handle.update(move |state, _| {
+            if let Some(arc) = weak.upgrade()
+                && let Ok(mut ctrl) = arc.lock()
+            {
+                ctrl.on_external_pending_select(&dir_clone, &paths_clone, confirmed, state);
+            }
+        });
+    }
+}
+
+/// Lock-free broadcast clearing an unconfirmed optimistic highlight request for `dest_dir` across
+/// sibling windows if a transfer produced no created items.
+pub(super) fn broadcast_clear_unconfirmed_pending_select(exclude: &WindowRef, dest_dir: PathBuf) {
+    let targets: Vec<(WindowRef, AppHandle<NanoFilesState>)> = {
+        let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        windows
+            .iter()
+            .filter(|(_, weak, _)| weak.strong_count() > 0 && !weak.ptr_eq(exclude))
+            .map(|(_, weak, handle)| (weak.clone(), handle.clone()))
+            .collect()
+    };
+    for (weak, handle) in targets {
+        let dir_clone = dest_dir.clone();
+        handle.update(move |_, _| {
+            if let Some(arc) = weak.upgrade()
+                && let Ok(mut ctrl) = arc.lock()
+            {
+                ctrl.clear_unconfirmed_pending_select_for_dir(&dir_clone);
+            }
+        });
+    }
+}
+
 /// Win+E owns a new window as soon as its UI task is queued. Waiting for
 /// first paint here used to turn a slow frame into an Explorer launch.
 pub(super) fn open_new(runtime: &Weak<ShellRuntime>) -> bool {

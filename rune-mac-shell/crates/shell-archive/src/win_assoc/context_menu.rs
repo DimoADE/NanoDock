@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::model::ArchiveResult;
 
-use super::progid::{OWNER_VALUE, all_progid_names, lookup_ext_info};
+use super::progid::{OWNER_VALUE, SUPPORTED_ASSOC_EXTENSIONS, all_progid_names, lookup_ext_info};
 
 #[cfg(windows)]
 use super::progid::{optional_reg, reg_err};
@@ -67,6 +67,8 @@ const ARCHIVE_SUBCOMMANDS: &[SubCommandSpec] = &[
 /// Registers static cascading `NanoArchive` context menus under `classes_root`:
 /// - `*\shell\NanoArchive` and `Directory\shell\NanoArchive` (compress actions)
 /// - `NanoDock.Archive.<family>\shell\NanoArchive` (extract / open / test actions)
+/// - `SystemFileAssociations\.<ext>\shell\NanoArchive` (extract / open / test actions even when
+///   another archiver currently holds the default `UserChoice` for `.<ext>`)
 #[cfg(windows)]
 pub fn register_context_menus_under(
     classes_root: &windows_registry::Key,
@@ -91,7 +93,7 @@ pub fn register_context_menus_under(
     )?;
 
     let prog_ids = target_progids_for_menus(extensions);
-    for prog_id in prog_ids {
+    for prog_id in &prog_ids {
         let menu_path = format!(r"{prog_id}\shell\{MENU_ROOT_NAME}");
         write_cascading_menu(
             classes_root,
@@ -100,6 +102,27 @@ pub fn register_context_menus_under(
             &icon_val,
             ARCHIVE_SUBCOMMANDS,
         )?;
+    }
+
+    let target_exts = target_extensions_for_menus(extensions);
+    let target_ext_set: HashSet<&'static str> = target_exts.iter().copied().collect();
+    for ext in &target_exts {
+        let menu_path = format!(r"SystemFileAssociations\{ext}\shell\{MENU_ROOT_NAME}");
+        write_cascading_menu(
+            classes_root,
+            &menu_path,
+            exe_path,
+            &icon_val,
+            ARCHIVE_SUBCOMMANDS,
+        )?;
+    }
+
+    // Remove stale NanoArchive SystemFileAssociations menus for unchecked extensions.
+    for ext in SUPPORTED_ASSOC_EXTENSIONS {
+        if !target_ext_set.contains(ext) {
+            let parent_shell = format!(r"SystemFileAssociations\{ext}\shell");
+            let _ = remove_owned_menu_under(classes_root, &parent_shell)?;
+        }
     }
 
     Ok(())
@@ -119,6 +142,13 @@ pub fn unregister_context_menus_under(classes_root: &windows_registry::Key) -> A
 
     for prog_id in all_progid_names() {
         let parent_shell = format!(r"{prog_id}\shell");
+        if remove_owned_menu_under(classes_root, &parent_shell)? {
+            changed = true;
+        }
+    }
+
+    for ext in SUPPORTED_ASSOC_EXTENSIONS {
+        let parent_shell = format!(r"SystemFileAssociations\{ext}\shell");
         if remove_owned_menu_under(classes_root, &parent_shell)? {
             changed = true;
         }
@@ -229,6 +259,23 @@ fn target_progids_for_menus(extensions: &[String]) -> Vec<&'static str> {
             && seen.insert(info.prog_id)
         {
             out.push(info.prog_id);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn target_extensions_for_menus(extensions: &[String]) -> Vec<&'static str> {
+    if extensions.is_empty() {
+        return SUPPORTED_ASSOC_EXTENSIONS.to_vec();
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw_ext in extensions {
+        if let Some(info) = lookup_ext_info(raw_ext)
+            && seen.insert(info.extension)
+        {
+            out.push(info.extension);
         }
     }
     out

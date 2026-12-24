@@ -337,3 +337,19 @@ pub(crate) fn press_select_ai_account(account_id: String) -> TxHandler {
         }
     })
 }
+
+/// Routes wheel gestures landing inside a scrollable island list directly to that list's
+/// `ScrollSpec` viewport (preventing propagation to the outer island page-flip handler), unless
+/// wheel page-switching is enabled and the user explicitly uses horizontal wheel or `Shift+Wheel`.
+pub(crate) fn wheel_scroll_list(list_key: &'static str) -> WheelHandler {
+    WheelHandler::from_erased(move |mut sa, ev: WheelEvent, tx: &mut Tx| {
+        if let Some(state) = sa.reborrow().cast::<NanoIslandState>()
+            && state.config.wheel_switch_enabled
+            && (ev.mods.shift || ev.dx.abs() > ev.dy.abs())
+        {
+            return false;
+        }
+        tx.forward_wheel_to(list_key);
+        false
+    })
+}

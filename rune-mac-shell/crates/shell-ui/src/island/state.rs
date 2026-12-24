@@ -133,7 +133,7 @@ impl NanoIslandState {
             pointer_inside: false,
             menubar_safe_width_dip: None,
             active_tab_widget_id: None,
-            show_lyrics_panel: true,
+            show_lyrics_panel: false,
             media_volume_open: false,
             show_agent_hooks_panel: false,
             live_audio_levels: None,
@@ -518,35 +518,40 @@ impl NanoIslandState {
         }
     }
 
-    /// Routes wheel gestures on the expanded island shell:
-    /// - Horizontal wheel / trackpad swipe (`|dx| > |dy|`) or `Shift + wheel` always flips pages.
-    /// - Plain vertical wheel on list/scrollable pages declines (`false`) so Rune's native inner
-    ///   `ScrollSpec` viewport scrolls smoothly.
-    /// - Plain vertical wheel on non-scrolling pages preserves convenient page flipping.
+    /// Routes wheel gestures reaching the expanded island shell (outside any inner scroll list, or
+    /// horizontal / `Shift + wheel` gestures bubbled from a scroll list):
+    /// - When `config.wheel_switch_enabled` is `false` (default), wheel gestures never flip pages.
+    /// - When `config.wheel_switch_enabled` is `true`, wheel gestures outside the list viewport
+    ///   (header, top toolbar, side margins, pagination dots, non-list pages) and explicit
+    ///   horizontal / `Shift + wheel` gestures flip pages cleanly.
     pub fn handle_expanded_shell_wheel(
         &mut self,
         dx: f32,
         dy: f32,
-        shift: bool,
+        _shift: bool,
         now: f64,
     ) -> bool {
-        let safe_dx = if dx.is_finite() { dx } else { 0.0 };
-        let safe_dy = if dy.is_finite() { dy } else { 0.0 };
-        if safe_dx.abs() > safe_dy.abs() && safe_dx.abs() >= 0.1 {
-            return self.handle_wheel_page_flip(safe_dx, now);
-        }
-        if shift && safe_dy.abs() >= 0.1 {
-            return self.handle_wheel_page_flip(safe_dy, now);
-        }
-        if self.active_page_has_scroll_list() {
+        if !self.config.wheel_switch_enabled {
             return false;
         }
-        self.handle_wheel_page_flip(safe_dy, now)
+        let safe_dx = if dx.is_finite() { dx } else { 0.0 };
+        let safe_dy = if dy.is_finite() { dy } else { 0.0 };
+        let delta = if safe_dx.abs() > safe_dy.abs() {
+            safe_dx
+        } else {
+            safe_dy
+        };
+        self.handle_wheel_page_flip(delta, now)
     }
 
-    /// Handles a mouse-wheel / precision-trackpad vertical scroll gesture (`dy`) to step pages
+    /// Handles a mouse-wheel / precision-trackpad scroll gesture (`delta_y`) to step pages
     /// with a `180 ms` cooldown preventing high-resolution trackpad multi-skips.
+    ///
+    /// Respects [`NanoIslandConfig::wheel_switch_enabled`]: returns `false` when disabled.
     pub fn handle_wheel_page_flip(&mut self, delta_y: f32, now: f64) -> bool {
+        if !self.config.wheel_switch_enabled {
+            return false;
+        }
         if !delta_y.is_finite() || delta_y.abs() < 0.1 {
             return false;
         }

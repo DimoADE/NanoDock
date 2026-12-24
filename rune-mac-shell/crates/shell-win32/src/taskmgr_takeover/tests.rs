@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG};
 
-use super::ifeo::{IfeoAction, classify_debugger_value, decode_helper_exit, parse_ifeo_helper_request};
+use super::ifeo::{
+    IfeoAction, build_taskmgr_command_line, classify_debugger_value, decode_helper_exit,
+    is_any_nanodock_debugger_value, parse_ifeo_helper_request, parse_ifeo_taskmgr_redirect,
+};
 use super::wake::signal_named_event;
 use super::*;
 
@@ -167,4 +170,83 @@ fn isolated_named_event_signal_returns_false_without_listener() {
         std::process::id()
     );
     assert!(!signal_named_event(&unique));
+}
+
+#[test]
+fn parse_ifeo_taskmgr_redirect_distinguishes_ifeo_from_explicit_cli() {
+    let os = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+
+    assert_eq!(
+        parse_ifeo_taskmgr_redirect(&os(&[
+            "--open-monitor",
+            r"C:\WINDOWS\System32\Taskmgr.exe",
+            "/2",
+        ])),
+        Some(os(&["/2"]))
+    );
+    assert_eq!(
+        parse_ifeo_taskmgr_redirect(&os(&[
+            "--OPEN-MONITOR",
+            r#""C:\Windows\SysWOW64\taskmgr.exe""#,
+        ])),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        parse_ifeo_taskmgr_redirect(&os(&["--open-monitor", "Taskmgr", "/4", "/7"])),
+        Some(os(&["/4", "/7"]))
+    );
+
+    // Explicit CLI invocations without a `taskmgr.exe` target (or with `--restore-taskmgr`)
+    // must NOT be treated as IFEO redirects.
+    assert!(parse_ifeo_taskmgr_redirect(&os(&["--open-monitor"])).is_none());
+    assert!(
+        parse_ifeo_taskmgr_redirect(&os(&[
+            "--open-monitor",
+            "--restore-taskmgr",
+            r"C:\WINDOWS\System32\Taskmgr.exe",
+        ]))
+        .is_none()
+    );
+    assert!(
+        parse_ifeo_taskmgr_redirect(&os(&["--open-monitor", r"C:\Tools\other.exe"])).is_none()
+    );
+}
+
+#[test]
+fn build_taskmgr_command_line_formats_and_quotes_extra_args() {
+    let taskmgr = Path::new(r"C:\Windows\System32\Taskmgr.exe");
+    assert!(build_taskmgr_command_line(taskmgr, &[]).is_none());
+
+    let wide = build_taskmgr_command_line(taskmgr, &[OsString::from("/2")]).expect("cmd line");
+    assert_eq!(wide.last(), Some(&0));
+    let text = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+    assert_eq!(text, r"C:\Windows\System32\Taskmgr.exe /2");
+
+    let spaced_exe = Path::new(r"C:\Program Files\Sys\Taskmgr.exe");
+    let wide_spaced = build_taskmgr_command_line(
+        spaced_exe,
+        &[OsString::from("/2"), OsString::from("with space")],
+    )
+    .expect("spaced cmd line");
+    let text_spaced = String::from_utf16_lossy(&wide_spaced[..wide_spaced.len() - 1]);
+    assert_eq!(
+        text_spaced,
+        r#""C:\Program Files\Sys\Taskmgr.exe" /2 "with space""#
+    );
+}
+
+#[test]
+fn is_any_nanodock_debugger_value_identifies_all_nanodock_installs_only() {
+    assert!(is_any_nanodock_debugger_value(
+        r#""C:\Program Files\NanoDock\NanoDock.exe" --open-monitor"#
+    ));
+    assert!(is_any_nanodock_debugger_value(
+        r#""C:\dev\target\release\shell-app.exe" --OPEN-MONITOR"#
+    ));
+    assert!(!is_any_nanodock_debugger_value(
+        r#""C:\Program Files\NanoDock\NanoDock.exe""#
+    ));
+    assert!(!is_any_nanodock_debugger_value(
+        r#""C:\Tools\ProcessExplorer\procexp64.exe" --open-monitor"#
+    ));
 }

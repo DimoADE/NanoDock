@@ -6,7 +6,7 @@
 //! chronological order when `NanoShotPreferences::history_show_annotated_directly` is enabled.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,9 +16,9 @@ use rune::{
     WindowSpec, el,
 };
 use shell_capture::{
-    ColorHistoryStore, HistoryRecord, RgbaBuffer, ShotHistoryStore, composite_annotations,
-    copy_image_to_clipboard, copy_text_to_clipboard, parse_hex_color, render_color_swatch_card,
-    run_custom_send_command, save_image_to_file,
+    ColorHistoryStore, HistoryMediaKind, HistoryRecord, RgbaBuffer, ShotHistoryStore,
+    composite_annotations, copy_image_to_clipboard, copy_text_to_clipboard, parse_hex_color,
+    render_color_swatch_card, run_custom_send_command, save_image_to_file,
 };
 use shell_compositor::{
     BackdropRegion, BackdropStyle, HostBackdropController, RectPx, configure_spotlight_window,
@@ -26,10 +26,13 @@ use shell_compositor::{
 };
 use shell_ui::shot::{
     HISTORY_RAIL_RADIUS_DIP, HISTORY_RAIL_WIDTH_DIP, ShotHistoryCallbacks, ShotHistoryItemView,
-    ShotHistoryState, shot_history_view,
+    ShotHistoryState, format_recording_resolution_with_badge, shot_copy, shot_history_view,
 };
 use shell_ui::{DOCK_BOTTOM_MARGIN_DIP, GlobalSurfaceStyle, MENUBAR_HEIGHT_DIP, UiLocale};
-use shell_win32::{MonitorTopology, NanoShotPreferences, get_cursor_pos_px};
+use shell_win32::{
+    MonitorTopology, NanoShotPreferences, allow_set_foreground_window_any, get_cursor_pos_px,
+    open_path_safely, reveal_in_explorer,
+};
 
 use crate::app::bootstrap::extract_win32_hwnd;
 use crate::os_services::live_window_capture::dock::worker::BackdropCapture;
@@ -590,12 +593,22 @@ impl HistoryPanelHost {
     }
 
     fn edit_entry_async(self: &Arc<Self>, id: String) {
-        self.close();
+        let weak_host = Arc::downgrade(self);
         let on_edit = Arc::clone(&self.hooks.on_edit);
         submit_mta(move || {
             let store = ShotHistoryStore::default_store();
-            let source_app = store
-                .load_entry_meta(&id)
+            let meta = store.load_entry_meta(&id);
+            if let Some(m) = meta.as_ref().filter(|m| m.is_recording()) {
+                if let Some(path) = m.media_path.as_deref() {
+                    allow_set_foreground_window_any();
+                    let _ = open_path_safely(Path::new(path));
+                }
+                return;
+            }
+            if let Some(host) = weak_host.upgrade() {
+                host.close();
+            }
+            let source_app = meta
                 .map(|m| m.source_app)
                 .filter(|s| !s.trim().is_empty());
             match store.load_full_image(&id) {
@@ -609,10 +622,17 @@ impl HistoryPanelHost {
 
     fn save_entry_async(self: &Arc<Self>, id: String) {
         let on_save_done = Arc::clone(&self.hooks.on_save_done);
+        let runtime = Arc::clone(&self.runtime);
         let prefs = (self.hooks.read_prefs)();
         submit_mta(move || {
-            let Ok((base, annotations)) = ShotHistoryStore::default_store().load_full_image(&id)
-            else {
+            let store = ShotHistoryStore::default_store();
+            if let Some(m) = store.load_entry_meta(&id).filter(|m| m.is_recording()) {
+                if let Some(path_str) = m.media_path.as_deref() {
+                    reveal_recording_in_folder(&runtime, Path::new(path_str));
+                }
+                return;
+            }
+            let Ok((base, annotations)) = store.load_full_image(&id) else {
                 return;
             };
             let _render_cache_guard = RenderCacheCleanupGuard;
@@ -643,8 +663,14 @@ impl HistoryPanelHost {
     fn copy_entry_async(self: &Arc<Self>, id: String) {
         let on_copy_done = Arc::clone(&self.hooks.on_copy_done);
         submit_mta(move || {
-            let Ok((base, annotations)) = ShotHistoryStore::default_store().load_full_image(&id)
-            else {
+            let store = ShotHistoryStore::default_store();
+            if let Some(m) = store.load_entry_meta(&id).filter(|m| m.is_recording()) {
+                if let Some(path_str) = m.media_path.as_deref() {
+                    let _ = copy_text_to_clipboard(path_str);
+                }
+                return;
+            }
+            let Ok((base, annotations)) = store.load_full_image(&id) else {
                 return;
             };
             let _render_cache_guard = RenderCacheCleanupGuard;
@@ -795,19 +821,56 @@ pub(crate) fn build_history_views(
     roots
 }
 
+fn reveal_recording_in_folder(runtime: &ShellRuntime, path: &Path) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from);
+    if runtime.files_preferences().enabled
+        && let Some(dir) = parent.clone()
+    {
+        let select = path.exists().then(|| path.to_path_buf());
+        if runtime.reveal_in_files(dir, select) {
+            return;
+        }
+    }
+    allow_set_foreground_window_any();
+    if path.exists() && reveal_in_explorer(path).is_ok() {
+        return;
+    }
+    if let Some(dir) = parent {
+        let _ = open_path_safely(&dir);
+    }
+}
+
 fn map_record_to_view(
     record: HistoryRecord,
     now_ms: u64,
     locale: UiLocale,
 ) -> ShotHistoryItemView {
-    let resolution_label = format!("{} × {}", record.meta.width, record.meta.height);
-    let timestamp_label = format_relative_age(now_ms, record.meta.created_unix_ms, locale);
+    let is_recording = record.meta.is_recording();
+    let resolution_label = if is_recording {
+        format_recording_resolution_with_badge(
+            record.meta.width,
+            record.meta.height,
+            record.meta.media_kind == HistoryMediaKind::Gif,
+            record.meta.duration_secs,
+        )
+    } else {
+        format!("{} × {}", record.meta.width, record.meta.height)
+    };
     let is_annotated_image = record.meta.is_annotated_image() || record.meta.annotation_count > 0;
+    let source_app = if is_recording && record.meta.source_app.trim().is_empty() {
+        shot_copy(locale).history_source_recording.to_owned()
+    } else {
+        record.meta.source_app
+    };
+    let timestamp_label = format_relative_age(now_ms, record.meta.created_unix_ms, locale);
     let thumbnail = record.thumbnail.as_ref().and_then(rgba_buffer_to_pixels);
     ShotHistoryItemView {
         id: record.meta.id,
         parent_id: record.meta.parent_id,
-        source_app: record.meta.source_app,
+        source_app,
         timestamp_label,
         resolution_label,
         annotation_count: record.meta.annotation_count,
@@ -860,10 +923,52 @@ mod tests {
                 thumb_file: format!("{id}.thumb.png"),
                 source_app: app.to_owned(),
                 parent_id: parent_id.map(str::to_owned),
+                media_kind: HistoryMediaKind::Image,
+                media_path: None,
+                duration_secs: 0.0,
             },
             annotations: Vec::new(),
             thumbnail: None,
         }
+    }
+
+    #[test]
+    fn build_history_views_maps_video_and_gif_recordings_with_badges() {
+        let mp4 = HistoryRecord {
+            meta: HistoryEntryMeta {
+                id: "rec_1".into(),
+                created_unix_ms: 1_700_000_000_000,
+                width: 1280,
+                height: 720,
+                annotation_count: 0,
+                image_file: String::new(),
+                annotations_file: String::new(),
+                thumb_file: "rec_1.thumb.png".into(),
+                source_app: String::new(),
+                parent_id: None,
+                media_kind: HistoryMediaKind::Video,
+                media_path: Some(r"D:\Videos\clip.mp4".into()),
+                duration_secs: 12.0,
+            },
+            annotations: Vec::new(),
+            thumbnail: None,
+        };
+        let gif = HistoryRecord {
+            meta: HistoryEntryMeta {
+                id: "rec_2".into(),
+                media_kind: HistoryMediaKind::Gif,
+                media_path: Some(r"D:\Videos\clip.gif".into()),
+                duration_secs: 5.0,
+                ..mp4.meta.clone()
+            },
+            annotations: Vec::new(),
+            thumbnail: None,
+        };
+        let views = build_history_views(vec![mp4, gif], false, 1_700_000_010_000, UiLocale::ZhCn);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].resolution_label, "1280 × 720 · MP4 00:12");
+        assert_eq!(views[0].source_app, "区域录屏");
+        assert_eq!(views[1].resolution_label, "1280 × 720 · GIF 00:05");
     }
 
     #[test]

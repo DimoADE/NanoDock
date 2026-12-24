@@ -429,4 +429,346 @@ impl AnnotationItem {
             }
         }
     }
+
+    /// Returns a shared reference to the item's [`AnnotationStyle`] when this variant carries one.
+    #[must_use]
+    pub fn style(&self) -> Option<&AnnotationStyle> {
+        match self {
+            Self::Arrow { style, .. }
+            | Self::Polyline { style, .. }
+            | Self::Freehand { style, .. }
+            | Self::Line { style, .. }
+            | Self::Rectangle { style, .. }
+            | Self::Ellipse { style, .. }
+            | Self::StepMarker { style, .. }
+            | Self::Text { style, .. }
+            | Self::Watermark { style, .. }
+            | Self::Highlighter { style, .. } => Some(style),
+            Self::Spotlight { .. }
+            | Self::Mosaic { .. }
+            | Self::Blur { .. }
+            | Self::SolidRedact { .. }
+            | Self::Magnifier { .. } => None,
+        }
+    }
+
+    /// Returns a mutable reference to the item's [`AnnotationStyle`] when this variant carries one.
+    pub fn style_mut(&mut self) -> Option<&mut AnnotationStyle> {
+        match self {
+            Self::Arrow { style, .. }
+            | Self::Polyline { style, .. }
+            | Self::Freehand { style, .. }
+            | Self::Line { style, .. }
+            | Self::Rectangle { style, .. }
+            | Self::Ellipse { style, .. }
+            | Self::StepMarker { style, .. }
+            | Self::Text { style, .. }
+            | Self::Watermark { style, .. }
+            | Self::Highlighter { style, .. } => Some(style),
+            Self::Spotlight { .. }
+            | Self::Mosaic { .. }
+            | Self::Blur { .. }
+            | Self::SolidRedact { .. }
+            | Self::Magnifier { .. } => None,
+        }
+    }
+
+    /// Returns the primary display color of this annotation when color editing applies.
+    #[must_use]
+    pub fn primary_color(&self) -> Option<RgbaColor> {
+        if let Some(style) = self.style() {
+            return Some(style.color);
+        }
+        match self {
+            Self::SolidRedact { color, .. } => Some(*color),
+            _ => None,
+        }
+    }
+
+    /// Updates the annotation's primary color while preserving variant-specific alpha semantics
+    /// (opaque redaction for `SolidRedact`; fill/highlighter/watermark opacity live in renderers).
+    pub fn set_primary_color(&mut self, color: RgbaColor) -> bool {
+        if let Some(style) = self.style_mut() {
+            if style.color == color {
+                return false;
+            }
+            style.color = color;
+            return true;
+        }
+        if let Self::SolidRedact { color: c, .. } = self {
+            let opaque = RgbaColor::rgb(color.r, color.g, color.b);
+            if *c == opaque {
+                return false;
+            }
+            *c = opaque;
+            return true;
+        }
+        false
+    }
+
+    /// Updates both physical `stroke_width` and `font_size` on styled annotations (covering vector
+    /// strokes, highlighter width, text font size, watermark size, and step-marker badge radius).
+    pub fn set_stroke_and_font_size(&mut self, stroke_width: f32, font_size: f32) -> bool {
+        let Some(style) = self.style_mut() else {
+            return false;
+        };
+        let next_sw = stroke_width.clamp(1.0, 64.0);
+        let next_fs = font_size.clamp(10.0, 96.0);
+        let changed = (style.stroke_width - next_sw).abs() > f32::EPSILON
+            || (style.font_size - next_fs).abs() > f32::EPSILON;
+        if changed {
+            style.stroke_width = next_sw;
+            style.font_size = next_fs;
+        }
+        changed
+    }
+
+    /// Toggles fill mode for closed shape annotations (`Rectangle` / `Ellipse`).
+    pub fn set_filled(&mut self, filled: bool) -> bool {
+        match self {
+            Self::Rectangle { style, .. } | Self::Ellipse { style, .. } => {
+                if style.filled == filled {
+                    return false;
+                }
+                style.filled = filled;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates the physical corner radius for `Rectangle` annotations.
+    pub fn set_corner_radius(&mut self, corner_radius: f32) -> bool {
+        let Self::Rectangle { style, .. } = self else {
+            return false;
+        };
+        let next = corner_radius.max(0.0);
+        if (style.corner_radius - next).abs() <= f32::EPSILON {
+            return false;
+        }
+        style.corner_radius = next;
+        true
+    }
+
+    /// Updates the head/shaft variant (`0..=6`) for `Arrow` annotations.
+    pub fn set_arrow_style(&mut self, arrow_style: u8) -> bool {
+        let Self::Arrow { style, .. } = self else {
+            return false;
+        };
+        let next = arrow_style.min(6);
+        if style.arrow_style == next {
+            return false;
+        }
+        style.arrow_style = next;
+        true
+    }
+
+    /// Updates the dash pattern (`0..=4`) for stroke-dashed shape/line annotations.
+    pub fn set_line_style(&mut self, line_style: u8) -> bool {
+        match self {
+            Self::Rectangle { style, .. }
+            | Self::Ellipse { style, .. }
+            | Self::Arrow { style, .. }
+            | Self::Line { style, .. }
+            | Self::Polyline { style, .. } => {
+                let next = line_style.min(4);
+                if style.line_style == next {
+                    return false;
+                }
+                style.line_style = next;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates the numbering format (`0..=4`) for `StepMarker` annotations.
+    pub fn set_marker_style(&mut self, marker_style: u8) -> bool {
+        let Self::StepMarker { style, .. } = self else {
+            return false;
+        };
+        let next = marker_style.min(4);
+        if style.marker_style == next {
+            return false;
+        }
+        style.marker_style = next;
+        true
+    }
+
+    /// Updates the effect-strength parameter appropriate for `Mosaic`, `Blur`, `Spotlight`,
+    /// `Magnifier`, or `Watermark` annotations.
+    pub fn set_effect_params(
+        &mut self,
+        mosaic_block: u32,
+        blur_radius: u32,
+        spotlight_dim: f32,
+        magnifier_zoom: f32,
+        watermark_opacity: f32,
+    ) -> bool {
+        match self {
+            Self::Mosaic { block_size, .. } => {
+                let next = mosaic_block.clamp(2, 128);
+                if *block_size == next {
+                    return false;
+                }
+                *block_size = next;
+                true
+            }
+            Self::Blur { radius, .. } => {
+                let next = blur_radius.clamp(2, 32);
+                if *radius == next {
+                    return false;
+                }
+                *radius = next;
+                true
+            }
+            Self::Spotlight { dim_opacity, .. } => {
+                let next = spotlight_dim.clamp(0.05, 0.92);
+                if (*dim_opacity - next).abs() <= f32::EPSILON {
+                    return false;
+                }
+                *dim_opacity = next;
+                true
+            }
+            Self::Magnifier { zoom, .. } => {
+                let next = magnifier_zoom.clamp(1.1, 12.0);
+                if (*zoom - next).abs() <= f32::EPSILON {
+                    return false;
+                }
+                *zoom = next;
+                true
+            }
+            Self::Watermark { style, .. } => {
+                let next = watermark_opacity.clamp(0.05, 0.90);
+                if (style.watermark_opacity - next).abs() <= f32::EPSILON {
+                    return false;
+                }
+                style.watermark_opacity = next;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_style_mutators_update_supported_variants_and_ignore_unsupported_ones() {
+        let mut rect = AnnotationItem::Rectangle {
+            id: 1,
+            rect: RectF::new(10.0, 20.0, 100.0, 60.0),
+            style: AnnotationStyle::default(),
+        };
+        assert_eq!(rect.primary_color(), Some(RgbaColor::MACOS_RED));
+        assert!(rect.set_primary_color(RgbaColor::MACOS_BLUE));
+        assert!(!rect.set_primary_color(RgbaColor::MACOS_BLUE));
+        assert!(rect.set_stroke_and_font_size(6.0, 26.0));
+        assert!(!rect.set_stroke_and_font_size(6.0, 26.0));
+        assert!(rect.set_filled(true));
+        assert!(rect.set_corner_radius(16.0));
+        assert!(rect.set_line_style(2));
+        assert!(!rect.set_arrow_style(3));
+        assert!(!rect.set_marker_style(2));
+        assert!(!rect.set_effect_params(16, 12, 0.6, 2.5, 0.5));
+        let st = rect.style().expect("rect has style");
+        assert_eq!(st.color, RgbaColor::MACOS_BLUE);
+        assert_eq!(st.stroke_width, 6.0);
+        assert!(st.filled);
+        assert_eq!(st.corner_radius, 16.0);
+        assert_eq!(st.line_style, 2);
+
+        let mut arrow = AnnotationItem::Arrow {
+            id: 2,
+            start: PointF::new(0.0, 0.0),
+            end: PointF::new(50.0, 50.0),
+            style: AnnotationStyle::default(),
+        };
+        assert!(arrow.set_arrow_style(4));
+        assert!(arrow.set_line_style(1));
+        assert!(!arrow.set_filled(true));
+        assert_eq!(arrow.style().unwrap().arrow_style, 4);
+        assert_eq!(arrow.style().unwrap().line_style, 1);
+
+        let mut step = AnnotationItem::StepMarker {
+            id: 3,
+            center: PointF::new(20.0, 20.0),
+            number: 1,
+            style: AnnotationStyle::default(),
+        };
+        assert!(step.set_marker_style(3));
+        assert!(step.set_stroke_and_font_size(6.0, 26.0));
+        assert_eq!(step.style().unwrap().marker_style, 3);
+        assert_eq!(step.style().unwrap().font_size, 26.0);
+
+        let mut redact = AnnotationItem::SolidRedact {
+            id: 4,
+            rect: RectF::new(0.0, 0.0, 40.0, 20.0),
+            color: RgbaColor::BLACK,
+        };
+        assert!(redact.set_primary_color(RgbaColor::rgba(10, 20, 30, 100)));
+        assert_eq!(redact.primary_color(), Some(RgbaColor::rgb(10, 20, 30)));
+        assert!(!redact.set_stroke_and_font_size(6.0, 26.0));
+    }
+
+    #[test]
+    fn effect_param_mutator_updates_all_effect_and_watermark_items() {
+        let mut mosaic = AnnotationItem::Mosaic {
+            id: 1,
+            rect: RectF::new(0.0, 0.0, 50.0, 50.0),
+            block_size: 12,
+        };
+        assert!(mosaic.set_effect_params(20, 14, 0.7, 3.0, 0.6));
+        assert_eq!(
+            mosaic,
+            AnnotationItem::Mosaic {
+                id: 1,
+                rect: RectF::new(0.0, 0.0, 50.0, 50.0),
+                block_size: 20,
+            }
+        );
+
+        let mut blur = AnnotationItem::Blur {
+            id: 2,
+            rect: RectF::new(0.0, 0.0, 50.0, 50.0),
+            radius: 10,
+        };
+        assert!(blur.set_effect_params(20, 18, 0.7, 3.0, 0.6));
+        assert!(matches!(blur, AnnotationItem::Blur { radius: 18, .. }));
+
+        let mut spot = AnnotationItem::Spotlight {
+            id: 3,
+            rect: RectF::new(0.0, 0.0, 50.0, 50.0),
+            dim_opacity: 0.55,
+        };
+        assert!(spot.set_effect_params(20, 18, 0.8, 3.0, 0.6));
+        assert!(matches!(
+            spot,
+            AnnotationItem::Spotlight { dim_opacity, .. } if (dim_opacity - 0.8).abs() < 1e-4
+        ));
+
+        let mut mag = AnnotationItem::Magnifier {
+            id: 4,
+            center: PointF::new(30.0, 30.0),
+            radius: 24.0,
+            zoom: 2.0,
+            source_offset: PointF::new(0.0, 0.0),
+        };
+        assert!(mag.set_effect_params(20, 18, 0.8, 3.5, 0.6));
+        assert!(matches!(
+            mag,
+            AnnotationItem::Magnifier { zoom, .. } if (zoom - 3.5).abs() < 1e-4
+        ));
+
+        let mut wm = AnnotationItem::Watermark {
+            id: 5,
+            text: "CONFIDENTIAL".to_owned(),
+            offset: PointF::new(0.0, 0.0),
+            style: AnnotationStyle::default(),
+        };
+        assert!(wm.set_effect_params(20, 18, 0.8, 3.5, 0.65));
+        assert!((wm.style().unwrap().watermark_opacity - 0.65).abs() < 1e-4);
+    }
 }

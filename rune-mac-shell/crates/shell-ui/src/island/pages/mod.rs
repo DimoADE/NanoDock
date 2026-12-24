@@ -9,6 +9,7 @@ mod handlers;
 pub mod health;
 pub mod mail_otp;
 pub mod media_lyrics;
+mod media_volume;
 pub mod messages;
 pub mod network;
 pub mod privacy;
@@ -25,7 +26,7 @@ pub(crate) use handlers::{
     drag_app_volume, drag_media_seek, drag_media_volume, edit_calendar_draft, edit_todo_draft,
     press_hub_action, press_media_next, press_media_play_pause, press_media_prev,
     press_toggle_lyrics, press_toggle_media_volume, submit_calendar_draft, submit_todo_draft,
-    wheel_app_volume, wheel_media_volume,
+    wheel_app_volume, wheel_media_volume, wheel_scroll_list,
 };
 pub use health::render_health_page;
 pub use mail_otp::render_mail_otp_page;

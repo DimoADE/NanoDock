@@ -74,6 +74,47 @@ pub(super) fn file_name_str(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Computes a clean default archive stem from a source path: preserves full directory names
+/// (e.g. `release.1.2`) and uses `file_stem` for regular files.
+pub(super) fn default_archive_stem_for_source(path: &Path) -> String {
+    let raw = if path.is_dir() {
+        path.file_name()
+    } else {
+        path.file_stem().or_else(|| path.file_name())
+    };
+    raw.map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Archive".to_owned())
+}
+
+/// Strips redundant archive extensions (such as `.7z`, `.zip`, `.tar.gz`, `.tar.xz`, `.tar`)
+/// from a user-typed output name so creating a `.7z` archive never produces `foo.7z.7z` or
+/// `foo.zip.7z`.
+pub(super) fn sanitize_output_stem(raw: &str, target_ext: &str) -> String {
+    let mut name = raw.trim().trim_end_matches(['.', ' ']).to_owned();
+    let target_suffix = format!(".{}", target_ext.trim_start_matches('.').to_ascii_lowercase());
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(&target_suffix) {
+        name.truncate(name.len() - target_suffix.len());
+    } else {
+        const KNOWN_CREATE_SUFFIXES: [&str; 7] = [
+            ".tar.xz", ".tar.gz", ".tar.zst", ".tar.bz2", ".zip", ".7z", ".tar",
+        ];
+        for suffix in KNOWN_CREATE_SUFFIXES {
+            if lower.ends_with(suffix) {
+                name.truncate(name.len() - suffix.len());
+                break;
+            }
+        }
+    }
+    let cleaned = name.trim().trim_end_matches('.');
+    if cleaned.is_empty() {
+        "Archive".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
 pub(super) fn next_free_archive_path(parent: &Path, stem: &str, ext: &str) -> PathBuf {
     let first = parent.join(format!("{stem}.{ext}"));
     if !first.exists() {

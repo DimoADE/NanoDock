@@ -93,6 +93,10 @@ pub struct NanoShotPreferences {
     /// `0` = Re-annotate, `1` = Close Pin, `2` = Copy Image.
     pub pin_double_click_action: u32,
     // 区域录屏
+    /// Custom directory for region screen recordings (MP4 / GIF). Empty falls back to
+    /// `save_directory` if configured, otherwise the default NanoShot directory.
+    #[serde(default)]
+    pub record_save_directory: String,
     /// `0` = MP4 (H.264), `1` = GIF.
     pub record_format: u32,
     pub record_fps: u32,
@@ -147,6 +151,7 @@ impl Default for NanoShotPreferences {
             pin_keep_shadow: true,
             pin_glow_style: 0,
             pin_double_click_action: 0,
+            record_save_directory: String::new(),
             record_format: 0,
             record_fps: 30,
             record_delay_secs: 0,
@@ -197,6 +202,7 @@ impl NanoShotPreferences {
         self.pin_default_opacity = self.pin_default_opacity.clamp(50, 100);
         self.pin_glow_style = self.pin_glow_style.min(1);
         self.pin_double_click_action = self.pin_double_click_action.min(2);
+        self.record_save_directory = self.record_save_directory.trim().to_owned();
         self.record_format = self.record_format.min(1);
         self.record_fps = match self.record_fps {
             ..=18 => 15,
@@ -207,6 +213,21 @@ impl NanoShotPreferences {
         self.record_delay_secs = self.record_delay_secs.min(10);
         self.record_audio_source = self.record_audio_source.min(3);
         self.custom_send_command = self.custom_send_command.trim().to_owned();
+    }
+
+    /// Resolves the preferred recording save directory string before OS default fallback:
+    /// uses `record_save_directory` when non-empty, otherwise falls back to `save_directory`.
+    #[must_use]
+    pub fn effective_record_save_dir(&self) -> Option<&str> {
+        let rec = self.record_save_directory.trim();
+        if !rec.is_empty() {
+            return Some(rec);
+        }
+        let shot = self.save_directory.trim();
+        if !shot.is_empty() {
+            return Some(shot);
+        }
+        None
     }
 }
 

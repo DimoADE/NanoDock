@@ -215,6 +215,9 @@ fn all_archive_views_render_cleanly_in_light_dark_and_reduce_transparency() {
         );
         wiz_simple_rt.frame(0.0);
         assert!(wiz_simple_rt.find("archive-wizard-standalone-shell").is_some());
+        assert!(wiz_simple_rt.find("archive-wiz-quick-format-bar").is_some());
+        assert!(wiz_simple_rt.find("archive-wiz-quick-fmt-ZIP").is_some());
+        assert!(wiz_simple_rt.find("archive-wiz-quick-fmt-7Z").is_some());
         assert!(wiz_simple_rt.find("archive-wiz-drawer-sep").is_none());
 
         let mut wiz_adv_rt = Runtime::new(

@@ -1,16 +1,20 @@
 //! Optional isolated external `7z.exe` probe and bridge for edge-case/compressed RAR archives.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
 
+use crate::codecs::dispatch::{should_extract_entry, write_stream_checked};
+use crate::detect::{detect_archive_format, strip_archive_stem};
 use crate::model::{
-    ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveResult, ExternalCodecStatus, ExtractSummary,
-    TestIssue, TestReport,
+    ArchiveEntry, ArchiveError, ArchiveResult, ExternalCodecStatus, ExtractOptions,
+    ExtractSummary, TestIssue, TestReport,
 };
-use crate::security::sanitize_archive_rel_path;
+use crate::ops::queue::{CancelToken, PauseFlag, ProgressReporter};
+use crate::security::{resolve_safe_extract_path, sanitize_archive_rel_path};
+use crate::smart_extract::{ConflictResolution, resolve_conflict_path};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -98,7 +102,8 @@ pub fn list_with_external_7z(
     push_password_arg(&mut cmd, password);
     cmd.arg("--").arg(archive_path);
 
-    let output = run_checked_command(cmd, "list")?;
+    let had_password = password.is_some_and(|pw| !pw.is_empty());
+    let output = run_checked_command(cmd, "list", had_password)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_7z_slt_output(&stdout))
 }
@@ -123,7 +128,8 @@ pub fn extract_with_external_7z(
     out_arg.push(dest_dir.as_os_str());
     cmd.arg(out_arg).arg("--").arg(archive_path);
 
-    let _ = run_checked_command(cmd, "extract")?;
+    let had_password = password.is_some_and(|pw| !pw.is_empty());
+    let _ = run_checked_command(cmd, "extract", had_password)?;
 
     let mut summary = ExtractSummary {
         output_dir: dest_dir.to_path_buf(),
@@ -138,6 +144,129 @@ pub fn extract_with_external_7z(
         }
     }
     Ok(summary)
+}
+
+/// Safely extracts an archive via external `7z.exe` into an isolated staging folder first, then
+/// applies NanoArchive's entry filtering, `strip_prefix`, Zip Slip path validation, conflict
+/// resolution, MOTW zone propagation, and cancel/pause hooks when moving into `target_dir`.
+pub fn extract_with_external_7z_checked(
+    exe: &Path,
+    archive_path: &Path,
+    target_dir: &Path,
+    options: &ExtractOptions,
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+    progress: &mut ProgressReporter,
+) -> ArchiveResult<ExtractSummary> {
+    let entries = list_with_external_7z(exe, archive_path, options.password.as_deref())?;
+    for entry in &entries {
+        sanitize_archive_rel_path(&entry.path)?;
+    }
+    let staging_dir = make_external_staging_dir(target_dir, archive_path);
+    fs::create_dir_all(&staging_dir)?;
+
+    let res = run_external_7z_staged_copy(
+        exe,
+        archive_path,
+        &staging_dir,
+        target_dir,
+        &entries,
+        options,
+        cancel,
+        pause,
+        progress,
+    );
+    let _ = fs::remove_dir_all(&staging_dir);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_external_7z_staged_copy(
+    exe: &Path,
+    archive_path: &Path,
+    staging_dir: &Path,
+    target_dir: &Path,
+    entries: &[ArchiveEntry],
+    options: &ExtractOptions,
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+    progress: &mut ProgressReporter,
+) -> ArchiveResult<ExtractSummary> {
+    pause.wait_or_cancel(cancel)?;
+    let mut cmd = build_isolated_command(exe);
+    cmd.arg("x").arg("-y").arg("-bb0");
+    push_password_arg(&mut cmd, options.password.as_deref());
+    let mut out_arg = std::ffi::OsString::from("-o");
+    out_arg.push(staging_dir.as_os_str());
+    cmd.arg(out_arg).arg("--").arg(archive_path);
+
+    let had_password = options.password.as_deref().is_some_and(|pw| !pw.is_empty());
+    let _ = run_checked_command(cmd, "extract", had_password)?;
+
+    fs::create_dir_all(target_dir)?;
+    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    progress.set_totals(entries.len(), total_bytes);
+    let mut summary = ExtractSummary {
+        output_dir: target_dir.to_path_buf(),
+        ..ExtractSummary::default()
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for entry in entries {
+        pause.wait_or_cancel(cancel)?;
+        let Some(rel_str) = should_extract_entry(&entry.path, options) else {
+            continue;
+        };
+        let target = resolve_safe_extract_path(target_dir, &rel_str)?;
+        let staged = resolve_safe_extract_path(staging_dir, &entry.path)?;
+        if entry.is_dir {
+            fs::create_dir_all(&target)?;
+            summary.extracted_dirs += 1;
+            progress.advance_item(&rel_str);
+            continue;
+        }
+        if !staged.is_file() {
+            continue;
+        }
+        let write_path =
+            match resolve_conflict_path(&target, options.conflict_policy, entry.modified_unix_secs) {
+                ConflictResolution::Write(p) => p,
+                ConflictResolution::Skip | ConflictResolution::AskUser => {
+                    summary.skipped_conflicts += 1;
+                    progress.advance_item(&rel_str);
+                    continue;
+                }
+            };
+        let mut src = File::open(&staged)?;
+        write_stream_checked(
+            archive_path,
+            &write_path,
+            &mut src,
+            &mut buf,
+            options.inherit_motw_zone,
+            cancel,
+            pause,
+            progress,
+            &mut summary,
+        )?;
+        progress.advance_item(&rel_str);
+    }
+    Ok(summary)
+}
+
+fn make_external_staging_dir(target_dir: &Path, archive_path: &Path) -> PathBuf {
+    let parent = target_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(env::temp_dir, Path::to_path_buf);
+    parent.join(format!(
+        ".nanoarchive-ext7z-{}-{}-{}",
+        std::process::id(),
+        strip_archive_stem(archive_path),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ))
 }
 
 /// Tests archive integrity using external `7z t`.
@@ -161,7 +290,7 @@ pub fn test_with_external_7z(
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let reason = if !stderr.is_empty() { stderr } else { stdout };
         if is_wrong_password_output(&reason) {
-            return Err(if password.is_some() {
+            return Err(if password.is_some_and(|pw| !pw.is_empty()) {
                 ArchiveError::WrongPassword
             } else {
                 ArchiveError::PasswordRequired
@@ -177,7 +306,7 @@ pub fn test_with_external_7z(
     let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
     Ok(TestReport {
         archive_path: archive_path.to_path_buf(),
-        format: Some(ArchiveFormat::Rar),
+        format: detect_archive_format(archive_path),
         total_entries: entries.len(),
         tested_files,
         total_bytes_verified: total_bytes,
@@ -220,7 +349,7 @@ fn probe_version_line(exe: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-fn run_checked_command(mut cmd: Command, verb: &str) -> ArchiveResult<Output> {
+fn run_checked_command(mut cmd: Command, verb: &str, had_password: bool) -> ArchiveResult<Output> {
     let output = cmd.output()?;
     if output.status.success() {
         return Ok(output);
@@ -229,7 +358,11 @@ fn run_checked_command(mut cmd: Command, verb: &str) -> ArchiveResult<Output> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let combined = format!("{stderr}\n{stdout}");
     if is_wrong_password_output(&combined) {
-        return Err(ArchiveError::WrongPassword);
+        return Err(if had_password {
+            ArchiveError::WrongPassword
+        } else {
+            ArchiveError::PasswordRequired
+        });
     }
     Err(ArchiveError::Other(format!(
         "external 7z {verb} failed: {}",

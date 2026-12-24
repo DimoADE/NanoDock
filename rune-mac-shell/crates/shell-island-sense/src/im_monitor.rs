@@ -370,7 +370,7 @@ impl ImMonitor {
             return None;
         }
         let preview = if self.config.show_preview {
-            sanitize_notification_preview(body)
+            format_notification_preview(app, app_name, title, body)
         } else {
             None
         };
@@ -380,7 +380,9 @@ impl ImMonitor {
             && let Some(tracked) = self.entries.get_mut(&id)
         {
             tracked.entry.unread_count = tracked.entry.unread_count.saturating_add(1);
-            tracked.entry.preview_text = preview;
+            if !self.config.show_preview || preview.is_some() {
+                tracked.entry.preview_text = preview;
+            }
             tracked.entry.clone()
         } else {
             let fallback_id = format!("{}:notif", app_key(app));
@@ -416,7 +418,9 @@ impl ImMonitor {
                     pinned_by_flash: false,
                 });
             tracked.entry.unread_count = tracked.entry.unread_count.saturating_add(1);
-            tracked.entry.preview_text = preview;
+            if !self.config.show_preview || preview.is_some() {
+                tracked.entry.preview_text = preview;
+            }
             tracked.entry.clone()
         };
 
@@ -660,5 +664,36 @@ impl ImMonitor {
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
+    }
+}
+
+/// Formats a WPN notification into a single sanitized preview line, combining sender `title`
+/// and message `body` (e.g. `"张三：下午三点开会"`) when `title` is not just the app name.
+fn format_notification_preview(
+    app: ImAppKind,
+    app_name: &str,
+    title: &str,
+    body: &str,
+) -> Option<String> {
+    let t = title.trim();
+    let b = body.trim();
+    let app_disp = app.display_name();
+    let app_n = app_name.trim();
+    let title_is_generic = t.is_empty()
+        || t.eq_ignore_ascii_case(app_disp)
+        || (!app_n.is_empty() && t.eq_ignore_ascii_case(app_n))
+        || matches!(
+            t.to_ascii_lowercase().as_str(),
+            "wechat" | "weixin" | "qq" | "feishu" | "lark" | "dingtalk" | "wecom" | "wxwork"
+        );
+    if !title_is_generic && !b.is_empty() {
+        let combined = format!("{t}：{b}");
+        sanitize_notification_preview(&combined)
+    } else if !b.is_empty() {
+        sanitize_notification_preview(b)
+    } else if !title_is_generic {
+        sanitize_notification_preview(t)
+    } else {
+        None
     }
 }

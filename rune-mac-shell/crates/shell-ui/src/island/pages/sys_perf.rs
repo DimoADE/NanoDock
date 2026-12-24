@@ -19,7 +19,7 @@ use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
 use crate::monitor::{format_bytes, format_percent, format_rate_bps};
 
-use super::press_hub_action;
+use super::{press_hub_action, wheel_scroll_list};
 
 const MAX_VISIBLE_PROCS: usize = 8;
 const MAX_VISIBLE_PORTS: usize = 8;
@@ -415,11 +415,7 @@ fn render_memory_unit(
         mpal.chart_track,
     );
     let footer_left = if has_bytes {
-        format!(
-            "{comp_lbl} {} · {cached_lbl} {}",
-            format_bytes(perf.mem_compressed_bytes),
-            format_bytes(perf.mem_cached_bytes)
-        )
+        format!("{comp_lbl} {}", format_bytes(perf.mem_compressed_bytes))
     } else {
         format!("{mem_lbl} {used_pct:.0}%")
     };
@@ -832,6 +828,8 @@ pub fn render_sys_perf_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
+            .hit()
+            .on_wheel_handler(wheel_scroll_list("island-perf-scroll-1"))
             .child(render_procs_ports_tab(&s.hub.perf, palette, locale)),
         _ => render_overview_tab(s, &s.hub.perf, palette, locale),
     };

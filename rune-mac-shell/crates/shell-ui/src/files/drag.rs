@@ -44,25 +44,73 @@ struct DropRects {
     pane: [f32; 4],
     scale: f32,
     folders: Vec<(String, rune::Live<[f32; 4]>)>,
+    sidebar_folders: Vec<(String, rune::Live<[f32; 4]>)>,
     groups: std::collections::HashMap<String, [f32; 4]>,
     outbound_drag: Option<OutboundDragSnapshot>,
 }
 
 impl FilesDropBounds {
     pub(super) fn set_shelf(&self, rect: [f32; 4], scale: f32) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).shelf = rect.map(|v| v * scale);
+        let mut bounds = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        bounds.shelf = rect.map(|v| v * scale);
+        if scale.is_finite() && scale > 0.0 {
+            bounds.scale = scale;
+        }
     }
 
     pub(super) fn set_pane(&self, rect: [f32; 4], scale: f32) {
         let mut bounds = self.0.lock().unwrap_or_else(|e| e.into_inner());
         bounds.pane = rect.map(|v| v * scale);
-        bounds.scale = scale;
+        if scale.is_finite() && scale > 0.0 {
+            bounds.scale = scale;
+        }
     }
 
     // Rebuild the hit list with the visible rows. Rune updates each rect through
     // scrolling and animations, even when the virtual list doesn't rebuild.
     pub(super) fn begin_content(&self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).folders.clear();
+    }
+
+    pub(super) fn begin_sidebar(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sidebar_folders
+            .clear();
+    }
+
+    pub(super) fn clear_sidebar(&self) {
+        let mut bounds = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        bounds.sidebar_folders.clear();
+        bounds.groups.clear();
+    }
+
+    pub(super) fn sidebar_folder(&self, element: El, path: &str) -> El {
+        if !is_droppable_sidebar_dir(path) {
+            return element;
+        }
+        let rect = rune::Live::new([0.0; 4]);
+        let element = element.drawn_rect_into(&rect);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sidebar_folders
+            .push((path.to_owned(), rect));
+        element
+    }
+
+    pub fn sidebar_folder_at(&self, point_px: [f32; 2]) -> Option<String> {
+        let bounds = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !bounds.scale.is_finite() || bounds.scale <= 0.0 {
+            return None;
+        }
+        let point = point_px.map(|v| v / bounds.scale);
+        bounds
+            .sidebar_folders
+            .iter()
+            .find(|(_, rect)| contains(rune::Live::get(rect), point))
+            .map(|(path, _)| path.clone())
     }
 
     pub(super) fn folder(&self, element: El, path: &str, is_dir: bool) -> El {
@@ -87,8 +135,11 @@ impl FilesDropBounds {
     }
 
     pub(super) fn set_group(&self, id: &str, rect: [f32; 4], scale: f32) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).groups
-            .insert(id.to_owned(), rect.map(|v| v * scale));
+        let mut bounds = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        bounds.groups.insert(id.to_owned(), rect.map(|v| v * scale));
+        if scale.is_finite() && scale > 0.0 {
+            bounds.scale = scale;
+        }
     }
 
     pub fn group_at(&self, point_px: [f32; 2]) -> Option<String> {
@@ -139,6 +190,24 @@ impl FilesDropBounds {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner()).scale;
         if s.is_finite() && s > 0.0 { s } else { 1.0 }
     }
+}
+
+/// Returns `true` when `path` is a real local/UNC share directory that can accept file drops in
+/// the sidebar (skipping virtual shell URIs like `shell:RecycleBinFolder` and bare UNC servers).
+pub(super) fn is_droppable_sidebar_dir(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("shell:") || lower.starts_with("nanofiles:") {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        return parts.next().is_some() && parts.next().is_some();
+    }
+    true
 }
 
 /// Normalizes a NanoFiles path string into a real Win32 filesystem `PathBuf` suitable for OLE
@@ -350,6 +419,7 @@ pub(super) fn attach_entry_drag(
         .on_drag_end(move |st: &mut NanoFilesState, outcome: DragOutcome, _| {
             st.drop_bounds.clear_outbound_drag();
             st.group_hover = None;
+            st.sidebar_drop_hover_path = None;
             st.shelf_drag_hover = false;
             let paths = if st.outbound_drag_paths.is_empty() {
                 collect_context_paths(st, pane_idx, &end_id, &end_path)
@@ -385,6 +455,7 @@ pub(super) fn attach_shelf_item_drag(el: El, item_path: String, is_dir: bool) ->
         .on_drag_end(move |st: &mut NanoFilesState, outcome: DragOutcome, _| {
             st.drop_bounds.clear_outbound_drag();
             st.group_hover = None;
+            st.sidebar_drop_hover_path = None;
             st.shelf_drag_hover = false;
             let paths = if st.outbound_drag_paths.is_empty() {
                 vec![end_path.clone()]
@@ -440,6 +511,7 @@ fn handle_drag(
 ) {
     if d.cancelled() {
         state.group_hover = None;
+        state.sidebar_drop_hover_path = None;
         state.internal_drag = None;
         state.shelf_drag_hover = false;
         return;
@@ -452,7 +524,16 @@ fn handle_drag(
     let [x, y] = d.window_point();
     let point = [x * tx.scale(), y * tx.scale()];
     let over_shelf = state.show_drop_shelf && state.drop_bounds.over_shelf(point);
-    let group = if is_dir && !over_shelf { state.drop_bounds.group_at(point) } else { None };
+    let sidebar_folder = if !over_shelf {
+        state.drop_bounds.sidebar_folder_at(point)
+    } else {
+        None
+    };
+    let group = if is_dir && !over_shelf && sidebar_folder.is_none() {
+        state.drop_bounds.group_at(point)
+    } else {
+        None
+    };
     if d.phase == Phase::Move {
         if let Some(drag) = &mut state.internal_drag {
             drag.pointer_x = x;
@@ -472,27 +553,41 @@ fn handle_drag(
                 pointer_y: y,
             });
         }
+        state.sidebar_drop_hover_path = sidebar_folder;
         state.group_hover = group;
         state.shelf_drag_hover = over_shelf;
         return;
     }
 
     state.shelf_drag_hover = false;
+    state.sidebar_drop_hover_path = None;
     state.group_hover = None;
     let Some(drag) = state.internal_drag.take() else {
         tx.live_only();
         return;
     };
     let mods = tx.mods();
+    let is_move = mods.shift && !mods.ctrl;
     if let Some(drop) = &state.on_window_drop
         && let Some(point) = d.screen_point()
         && (from_shelf || !state.active_tab().is_some_and(|tab| tab.is_archive_view))
-        && drop(point, &drag.paths, mods.shift && !mods.ctrl)
+        && drop(point, &drag.paths, is_move)
     {
         return;
     }
-    // Staging only changes references. Dropping onto a pane must never copy or move files.
-    if let Some(group) = group {
+    // Dropping onto a concrete sidebar directory transfers files into that directory;
+    // dropping onto a custom group header/empty body still pins dragged folders.
+    if let Some(target_path) = sidebar_folder {
+        if (drag.from_shelf || !state.active_tab().is_some_and(|tab| tab.is_archive_view))
+            && !drag.paths.is_empty()
+        {
+            state.dispatch(FilesAction::DropFilesIntoPath {
+                target_path,
+                paths: drag.paths,
+                is_move,
+            });
+        }
+    } else if let Some(group) = group {
         if state.are_folders(&drag.paths) {
             state.dispatch(FilesAction::PinFolders { group, paths: drag.paths });
         }

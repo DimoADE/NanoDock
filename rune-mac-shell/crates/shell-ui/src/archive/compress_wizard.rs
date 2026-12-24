@@ -387,57 +387,138 @@ fn build_simple_footer(
 ) -> El {
     let p = theme.palette();
     let has_sources = !state.wizard.source_paths.is_empty() || !state.wizard.preview_items.is_empty();
+    let fmt_row = build_quick_format_bar(state, s, theme, colors);
+
     col()
         .key("archive-wiz-footer")
         .w_full()
         .fill(colors.content_bg)
         .child(el().w_full().h(theme.hairline_dip()).fill(colors.hairline).a11y_hidden())
         .child(
-            row()
+            col()
                 .w_full()
                 .px(16.0)
-                .py(11.0)
-                .gap(10.0)
-                .center_y()
+                .py(10.0)
+                .gap(8.0)
+                .child(fmt_row)
                 .child(
                     row()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .h(30.0)
-                        .px(10.0)
-                        .gap(6.0)
-                        .radius(8.0)
+                        .w_full()
+                        .gap(10.0)
                         .center_y()
-                        .fill(colors.input_well_bg)
-                        .border(theme.hairline_dip(), colors.input_well_border)
                         .child(
-                            text_input(&state.wizard.output_name, TextStyle::new(12.5, 480.0))
-                                .key("archive-wizard-name-input")
-                                .label(s.wizard_output_name)
-                                .single_line()
+                            row()
                                 .grow(1.0)
                                 .shrink()
-                                .color(p.label_primary)
-                                .on_edit(|st: &mut CompressWizardWindowState| &mut st.wizard.output_name),
+                                .min_w(0.0)
+                                .h(30.0)
+                                .px(10.0)
+                                .gap(6.0)
+                                .radius(8.0)
+                                .center_y()
+                                .fill(colors.input_well_bg)
+                                .border(theme.hairline_dip(), colors.input_well_border)
+                                .child(
+                                    text_input(&state.wizard.output_name, TextStyle::new(12.5, 480.0))
+                                        .key("archive-wizard-name-input")
+                                        .label(s.wizard_output_name)
+                                        .single_line()
+                                        .grow(1.0)
+                                        .shrink()
+                                        .color(p.label_primary)
+                                        .on_edit(|st: &mut CompressWizardWindowState| &mut st.wizard.output_name),
+                                )
+                                .child(
+                                    text(state.wizard.format.ext())
+                                        .font(TextStyle::new(12.0, 620.0))
+                                        .color(format_preset_accent(state.wizard.format, theme)),
+                                ),
                         )
                         .child(
-                            text(state.wizard.format.ext())
-                                .font(TextStyle::new(12.0, 620.0))
-                                .color(theme.accent_color()),
+                            MacButton::new(s.wizard_compress_now)
+                                .key("archive-wizard-start")
+                                .icon(&MacIcon::ARCHIVE_COMPRESS)
+                                .role(ButtonRole::Prominent)
+                                .default_button(true)
+                                .disabled(!has_sources)
+                                .on_press(|st: &mut CompressWizardWindowState| st.emit(ArchiveAction::WizardStartCompress))
+                                .build(theme),
                         ),
-                )
-                .child(
-                    MacButton::new(s.wizard_compress_now)
-                        .key("archive-wizard-start")
-                        .icon(&MacIcon::ARCHIVE_COMPRESS)
-                        .role(ButtonRole::Prominent)
-                        .default_button(true)
-                        .disabled(!has_sources)
-                        .on_press(|st: &mut CompressWizardWindowState| st.emit(ArchiveAction::WizardStartCompress))
-                        .build(theme),
                 ),
         )
+}
+
+fn build_quick_format_bar(
+    state: &CompressWizardWindowState,
+    s: &ArchiveStrings,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let p = theme.palette();
+    let mut quick_fmts = row().key("archive-wiz-quick-format-bar").gap(5.0).center_y();
+    for fmt in ArchiveFormatPreset::ALL {
+        let active = state.wizard.format == fmt;
+        let accent = format_preset_accent(fmt, theme);
+        quick_fmts = quick_fmts.child(
+            row()
+                .key(format!("archive-wiz-quick-fmt-{}", fmt.badge()))
+                .role("radio")
+                .label(fmt.badge())
+                .h(22.0)
+                .px(8.0)
+                .radius(11.0)
+                .continuous_corners()
+                .center()
+                .fill(if active {
+                    accent.alpha(if theme.dark { 0.24 } else { 0.14 })
+                } else {
+                    p.fill_tertiary
+                })
+                .border(
+                    if active { 1.0 } else { theme.hairline_dip() },
+                    if active { accent } else { Color::TRANSPARENT },
+                )
+                .hover(colors.row_hover_bg)
+                .hit()
+                .on_press(move |st: &mut CompressWizardWindowState| {
+                    st.wizard.format = fmt;
+                    st.emit(ArchiveAction::WizardFormatChanged(fmt));
+                })
+                .child(
+                    text(fmt.badge())
+                        .font(TextStyle::new(11.0, if active { 640.0 } else { 500.0 }))
+                        .color(if active { accent } else { p.label_secondary }),
+                ),
+        );
+    }
+
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(s.wizard_format)
+                .font(TextStyle::new(11.5, 580.0))
+                .color(p.label_secondary),
+        )
+        .child(quick_fmts)
+        .child(spacer())
+        .child(
+            text(state.wizard.format.subtitle(state.locale))
+                .font(TextStyle::new(11.0, 440.0))
+                .color(p.label_tertiary)
+                .truncate()
+                .shrink(),
+        )
+}
+
+fn format_preset_accent(fmt: ArchiveFormatPreset, theme: &MacTheme) -> Color {
+    match fmt {
+        ArchiveFormatPreset::Zip => MacAccent::Blue.color(theme.dark, theme.high_contrast),
+        ArchiveFormatPreset::SevenZ => MacAccent::Purple.color(theme.dark, theme.high_contrast),
+        ArchiveFormatPreset::TarXz => MacAccent::Teal.color(theme.dark, theme.high_contrast),
+        ArchiveFormatPreset::TarGz => MacAccent::Orange.color(theme.dark, theme.high_contrast),
+    }
 }
 
 fn build_advanced_drawer(
@@ -457,12 +538,7 @@ fn build_advanced_drawer(
         let mut r = row().w_full().gap(6.0);
         for &fmt in pair {
             let active = wiz.format == fmt;
-            let accent = match fmt {
-                ArchiveFormatPreset::Zip => MacAccent::Blue.color(theme.dark, theme.high_contrast),
-                ArchiveFormatPreset::SevenZ => MacAccent::Purple.color(theme.dark, theme.high_contrast),
-                ArchiveFormatPreset::TarXz => MacAccent::Teal.color(theme.dark, theme.high_contrast),
-                ArchiveFormatPreset::TarGz => MacAccent::Orange.color(theme.dark, theme.high_contrast),
-            };
+            let accent = format_preset_accent(fmt, theme);
             r = r.child(
                 row()
                     .key(format!("archive-wiz-fmt-{}", fmt.badge()))

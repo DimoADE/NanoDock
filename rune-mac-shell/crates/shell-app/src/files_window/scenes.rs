@@ -176,6 +176,7 @@ fn make_extra_tab(spec: ExtraTabSpec<'_>) -> FilesTabState {
         can_go_up: true,
         scroll_offset: 0.0,
         pending_reveal: None,
+        pending_scroll_to: None,
         loading: false,
         status_text: format!("1 {}", spec.item_unit),
         is_home: false,

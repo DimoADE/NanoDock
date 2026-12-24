@@ -1214,4 +1214,91 @@ fn nano_island_v2_efficiency_plugins_actions_and_content() {
             assert!(r.trap.is_none(), "stocks_crypto `{slot}` trapped: {:?}", r.trap);
         }
     }
+
+    // 6. weather_air: NodeLane-aligned IslandExpanded hourly matrix, 6-day toggle, 8-metric details & refresh
+    {
+        let kv = Arc::new(WidgetKvStore::in_memory());
+        let logs = HostLogBuffer::new(true);
+        let src = shell_widgets::find_builtin_source("weather_air").expect("weather_air");
+        let compiled = compile_widget_source("weather_air.rn", "weather_air", src, true, Some(&logs))
+            .expect("compile weather_air");
+        let r_hourly = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4006,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: None,
+        });
+        assert!(r_hourly.trap.is_none(), "weather_air hourly trapped: {:?}", r_hourly.trap);
+        let dump_h = format!("{:?}", r_hourly.tree.expect("weather hourly tree").root);
+        assert!(
+            dump_h.contains("当地时间") && dump_h.contains("降水概率") && dump_h.contains("雨量 mm") && dump_h.contains("未来6天"),
+            "expected NodeLane hourly matrix in weather_air IslandExpanded: {dump_h}"
+        );
+
+        let r_daily = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4006,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: Some("toggle_daily"),
+        });
+        assert!(r_daily.trap.is_none(), "weather_air toggle_daily trapped: {:?}", r_daily.trap);
+        let dump_d = format!("{:?}", r_daily.tree.expect("weather daily tree").root);
+        assert!(
+            dump_d.contains("当地日期") && dump_d.contains("最低气温") && dump_d.contains("最高气温") && dump_d.contains("逐时预报"),
+            "expected NodeLane 6-day matrix after toggle_daily: {dump_d}"
+        );
+
+        let r_det = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4006,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: Some("toggle_details"),
+        });
+        assert!(r_det.trap.is_none(), "weather_air toggle_details trapped: {:?}", r_det.trap);
+        let dump_det = format!("{:?}", r_det.tree.expect("weather details tree").root);
+        assert!(
+            dump_det.contains("风向") && dump_det.contains("阵风") && dump_det.contains("紫外线") && dump_det.contains("能见度") && dump_det.contains("日出") && dump_det.contains("日落"),
+            "expected NodeLane 8-metric details grid after toggle_details: {dump_det}"
+        );
+
+        let r_ref = eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 4006,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: Some("refresh_weather"),
+        });
+        assert!(r_ref.trap.is_none(), "weather_air refresh_weather trapped: {:?}", r_ref.trap);
+    }
 }

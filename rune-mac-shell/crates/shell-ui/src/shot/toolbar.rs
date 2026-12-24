@@ -425,6 +425,13 @@ fn build_primary_capsule(state: &ShotOverlayState) -> El {
                     tool
                 };
                 st.active_tool = next_tool;
+                if next_tool != ShotToolKind::Select
+                    && st
+                        .selected_annotation_tool
+                        .is_some_and(|sel_tool| sel_tool != next_tool)
+                {
+                    st.selected_annotation_tool = None;
+                }
                 st.color_picker_open = false;
                 if st.phase == ShotPhase::Selecting {
                     st.phase = ShotPhase::Annotating;
@@ -777,10 +784,11 @@ fn build_marker_style_strip(state: &ShotOverlayState) -> El {
 fn build_effect_strength_control(state: &ShotOverlayState, theme: &MacTheme) -> El {
     let copy = shot_copy(state.locale);
     let pal = shot_palette(false, state.reduce_transparency);
-    let label = match state.active_tool {
+    let label = match state.effective_property_tool() {
         ShotToolKind::Spotlight => copy.prop_spotlight_dim,
         ShotToolKind::Magnifier => copy.prop_magnify_zoom,
         ShotToolKind::Blur => copy.prop_blur_radius,
+        ShotToolKind::Watermark => copy.prop_opacity,
         _ => copy.prop_mosaic_size,
     };
     let value = state.effect_strength.clamp(0.0, 1.0);
@@ -820,7 +828,8 @@ fn build_effect_strength_control(state: &ShotOverlayState, theme: &MacTheme) -> 
 }
 
 fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option<El> {
-    if !state.active_tool.shows_secondary_bar() {
+    let prop_tool = state.effective_property_tool();
+    if !prop_tool.shows_secondary_bar() {
         return None;
     }
     let pal = shot_palette(false, state.reduce_transparency);
@@ -833,7 +842,7 @@ fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option
         .radius(SHOT_SECONDARY_TOOLBAR_H_DIP * 0.5)
         .motion(Spring::NONE);
 
-    if state.active_tool.uses_stroke_and_color() {
+    if prop_tool.uses_stroke_and_color() {
         bar = bar
             .child(build_stroke_dots(state))
             .child(build_toolbar_separator(
@@ -841,7 +850,7 @@ fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option
                 pal.toolbar_divider,
             ))
             .child(build_color_swatches(state));
-        if state.active_tool.supports_fill_toggle() {
+        if prop_tool.supports_fill_toggle() {
             bar = bar
                 .child(build_toolbar_separator(
                     "shot-sec-sep-fill",
@@ -849,7 +858,7 @@ fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option
                 ))
                 .child(build_fill_toggle(state));
         }
-        if state.active_tool.supports_corner_radius() {
+        if prop_tool.supports_corner_radius() {
             bar = bar
                 .child(build_toolbar_separator(
                     "shot-sec-sep-radius",
@@ -857,7 +866,7 @@ fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option
                 ))
                 .child(build_corner_radius_strip(state));
         }
-        if state.active_tool.supports_arrow_style() {
+        if prop_tool.supports_arrow_style() {
             bar = bar
                 .child(build_toolbar_separator(
                     "shot-sec-sep-arrow",
@@ -865,7 +874,7 @@ fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option
                 ))
                 .child(build_arrow_style_strip(state));
         }
-        if state.active_tool.supports_line_style() && !state.active_tool.supports_arrow_style() {
+        if prop_tool.supports_line_style() && !prop_tool.supports_arrow_style() {
             bar = bar
                 .child(build_toolbar_separator(
                     "shot-sec-sep-line",
@@ -873,7 +882,7 @@ fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option
                 ))
                 .child(build_line_style_strip(state));
         }
-        if state.active_tool.supports_marker_style() {
+        if prop_tool.supports_marker_style() {
             bar = bar
                 .child(build_toolbar_separator(
                     "shot-sec-sep-marker",
@@ -881,7 +890,15 @@ fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option
                 ))
                 .child(build_marker_style_strip(state));
         }
-    } else if state.active_tool.uses_effect_strength() {
+        if prop_tool == ShotToolKind::Watermark {
+            bar = bar
+                .child(build_toolbar_separator(
+                    "shot-sec-sep-opacity",
+                    pal.toolbar_divider,
+                ))
+                .child(build_effect_strength_control(state, theme));
+        }
+    } else if prop_tool.uses_effect_strength() {
         bar = bar.child(build_effect_strength_control(state, theme));
     }
 
@@ -897,7 +914,7 @@ fn build_secondary_capsule(state: &ShotOverlayState, theme: &MacTheme) -> Option
 pub fn build_shot_toolbar(state: &ShotOverlayState, selection: ShotRectDip) -> (El, ToolbarPlacement) {
     let toolbar_theme = build_shot_theme(false, state.reduce_transparency, state.locale);
     let picker_theme = build_shot_theme(state.theme_dark, state.reduce_transparency, state.locale);
-    let show_secondary = state.active_tool.shows_secondary_bar();
+    let show_secondary = state.effective_property_tool().shows_secondary_bar();
     let placement = compute_toolbar_placement(
         selection,
         state.viewport_w_dip,

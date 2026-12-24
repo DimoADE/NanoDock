@@ -119,23 +119,29 @@ where
     validate_destination(sources, dest_dir, policy)?;
     let (items_total, bytes_total) = measure_sources(sources);
     let mut progress = TransferProgress::started(task_id, TransferKind::Copy, items_total, bytes_total);
+    progress.dest_dir = Some(dest_dir.to_path_buf());
     on_progress(progress.clone());
 
     let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
     let mut journal = CopyJournal::default();
+    let mut created_paths = Vec::with_capacity(sources.len());
 
     for src in sources {
         if cancel.is_cancelled() {
             progress.cancelled = true;
+            progress.failed_or_skipped = true;
+            progress.created_paths = created_paths;
             progress.finished = true;
             on_progress(progress);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
         }
         let Some(name) = src.file_name() else {
+            progress.failed_or_skipped = true;
             continue;
         };
         let desired = dest_dir.join(name);
         let Some(dest) = resolve_conflict_path(&desired, policy)? else {
+            progress.failed_or_skipped = true;
             continue;
         };
 
@@ -162,11 +168,13 @@ where
                 Some(&mut journal),
             )?;
         }
+        created_paths.push(dest.clone());
         if !existed_before {
             journal.created_top_level.push(dest);
         }
     }
 
+    progress.created_paths = created_paths;
     progress.finished = true;
     on_progress(progress);
     Ok(UndoRecord::Copy {
@@ -196,27 +204,35 @@ where
 {
     validate_destination(sources, dest_dir, policy)?;
     let mut progress = TransferProgress::started(task_id, TransferKind::Move, sources.len(), 0);
+    progress.source_dirs = collect_unique_parents(sources);
+    progress.dest_dir = Some(dest_dir.to_path_buf());
     on_progress(progress.clone());
 
     let mut copy_buf: Option<Vec<u8>> = None;
     let mut pairs = Vec::with_capacity(sources.len());
+    let mut created_paths = Vec::with_capacity(sources.len());
     let mut overwritten = Vec::new();
 
     for src in sources {
         if cancel.is_cancelled() {
             progress.cancelled = true;
+            progress.failed_or_skipped = true;
+            progress.created_paths = created_paths;
             progress.finished = true;
             on_progress(progress);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "move cancelled"));
         }
         let Some(name) = src.file_name() else {
+            progress.failed_or_skipped = true;
             continue;
         };
         let desired = dest_dir.join(name);
         if desired == *src {
+            progress.failed_or_skipped = true;
             continue;
         }
         let Some(dest) = resolve_conflict_path(&desired, policy)? else {
+            progress.failed_or_skipped = true;
             continue;
         };
         if let Some(parent) = dest.parent() {
@@ -237,12 +253,34 @@ where
         )? {
             overwritten.push(backup);
         }
+        created_paths.push(dest.clone());
         pairs.push((src.clone(), dest));
     }
 
+    progress.created_paths = created_paths;
     progress.finished = true;
     on_progress(progress);
     Ok(UndoRecord::Move { pairs, overwritten })
+}
+
+fn collect_unique_parents(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let key = parent
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(parent.to_path_buf());
+            }
+        }
+    }
+    out
 }
 
 /// Permanently deletes the provided files or directories (bypassing Recycle Bin).

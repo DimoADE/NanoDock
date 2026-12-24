@@ -616,3 +616,90 @@ fn ui_queue_cards_enforces_hard_cap_and_updates_existing_in_place() {
     assert_eq!(updated.status, ArchiveTaskStatus::Completed);
     assert!((updated.progress - 1.0).abs() < f32::EPSILON);
 }
+
+#[test]
+fn sevenz_cli_roundtrip_and_output_stem_sanitization() {
+    use super::projection::{default_archive_stem_for_source, sanitize_output_stem};
+
+    // Stem sanitization avoids duplicate extensions like `backup.7z.7z` or `backup.zip.7z`.
+    assert_eq!(sanitize_output_stem("backup.7z", "7z"), "backup");
+    assert_eq!(sanitize_output_stem("backup.ZIP", "7z"), "backup");
+    assert_eq!(sanitize_output_stem("release.tar.gz", "7z"), "release");
+    assert_eq!(sanitize_output_stem("  v1.2.3  ", "7z"), "v1.2.3");
+    assert_eq!(sanitize_output_stem("   ", "7z"), "Archive");
+
+    let dir = std::env::temp_dir().join(format!(
+        "nanoarchive_7z_cli_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let versioned_dir = dir.join("release.1.2");
+    fs::create_dir_all(&versioned_dir).expect("create versioned dir");
+    assert_eq!(default_archive_stem_for_source(&versioned_dir), "release.1.2");
+
+    let note_file = versioned_dir.join("说明.txt");
+    fs::write(&note_file, "7z CLI 加密往返验证").expect("write unicode note");
+    let empty_file = versioned_dir.join("empty.txt");
+    fs::write(&empty_file, b"").expect("write empty file");
+
+    let archive_7z = dir.join("release.7z");
+    let out_dir = dir.join("extracted");
+
+    let compress_args: Vec<String> = vec![
+        "compress".into(),
+        archive_7z.to_string_lossy().into_owned(),
+        versioned_dir.to_string_lossy().into_owned(),
+        "--format".into(),
+        "7z".into(),
+        "--level".into(),
+        "2".into(),
+        "--password".into(),
+        "7z-cli-pass".into(),
+        "--encrypt-names".into(),
+        "--json".into(),
+    ];
+    assert_eq!(run_headless_archive_cli(&compress_args), 0);
+    assert!(archive_7z.is_file());
+
+    let list_args: Vec<String> = vec![
+        "list".into(),
+        archive_7z.to_string_lossy().into_owned(),
+        "--password".into(),
+        "7z-cli-pass".into(),
+        "--json".into(),
+    ];
+    assert_eq!(run_headless_archive_cli(&list_args), 0);
+
+    let test_args: Vec<String> = vec![
+        "test".into(),
+        archive_7z.to_string_lossy().into_owned(),
+        "--password".into(),
+        "7z-cli-pass".into(),
+        "--json".into(),
+    ];
+    assert_eq!(run_headless_archive_cli(&test_args), 0);
+
+    let extract_args: Vec<String> = vec![
+        "extract".into(),
+        archive_7z.to_string_lossy().into_owned(),
+        "--smart".into(),
+        "--to".into(),
+        out_dir.to_string_lossy().into_owned(),
+        "--password".into(),
+        "7z-cli-pass".into(),
+        "--json".into(),
+    ];
+    assert_eq!(run_headless_archive_cli(&extract_args), 0);
+    assert_eq!(
+        fs::read_to_string(out_dir.join("release.1.2").join("说明.txt")).expect("read 7z note"),
+        "7z CLI 加密往返验证"
+    );
+    assert_eq!(
+        fs::read(out_dir.join("release.1.2").join("empty.txt")).expect("read 7z empty"),
+        b""
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

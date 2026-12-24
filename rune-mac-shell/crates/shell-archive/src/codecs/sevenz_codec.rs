@@ -16,6 +16,10 @@ use crate::codecs::dispatch::{
     ParsedEditPlan, SourceInput, atomic_replace_file, collect_source_inputs, compute_stats,
     make_temp_archive_path, should_extract_entry, write_stream_checked,
 };
+use crate::codecs::external_probe::{
+    extract_with_external_7z_checked, list_with_external_7z, probe_external_7z,
+    test_with_external_7z,
+};
 use crate::encoding::normalize_decoded_path;
 use crate::model::{
     ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveIndex, ArchiveResult, Codepage,
@@ -33,10 +37,30 @@ const TICKS_PER_SEC: i64 = 10_000_000;
 
 /// Opens a `.7z` archive (including multi-volume `.7z.001`) and parses its directory index.
 pub fn open_sevenz(path: &Path, password: Option<&str>) -> ArchiveResult<ArchiveIndex> {
+    open_sevenz_with_external(path, password, None)
+}
+
+/// Opens a `.7z` archive in pure Rust, transparently falling back to an external `7z.exe` if the
+/// archive uses an unsupported exotic coder/stream layout and `7z.exe` is available.
+pub fn open_sevenz_with_external(
+    path: &Path,
+    password: Option<&str>,
+    external_7z_path: Option<&Path>,
+) -> ArchiveResult<ArchiveIndex> {
     let (mut reader, volumes) = MultiVolumeReader::open_discovered(path)?;
     let archive_file_bytes = reader.total_len();
-    let archive = SevenZArchive::read(&mut reader, &make_password(password))
-        .map_err(|e| map_sevenz_err(e, password.is_some()))?;
+    let had_password = password.is_some_and(|pw| !pw.is_empty());
+    let archive = match SevenZArchive::read(&mut reader, &make_password(password)) {
+        Ok(arc) => arc,
+        Err(err) => {
+            if is_external_fallback_candidate(&err)
+                && let Some(exe) = probe_external_7z(external_7z_path).detected_path
+            {
+                return open_sevenz_via_external(&exe, path, password, volumes, archive_file_bytes);
+            }
+            return Err(map_sevenz_err(err, had_password));
+        }
+    };
 
     let entries: Vec<ArchiveEntry> = archive
         .files
@@ -57,12 +81,12 @@ pub fn open_sevenz(path: &Path, password: Option<&str>) -> ArchiveResult<Archive
                 modified_unix_secs: sz_entry_mtime(f),
                 is_encrypted,
                 crc32: f.has_crc.then_some(f.crc as u32),
-                method: if is_encrypted { "LZMA2+AES256".into() } else { "LZMA2".into() },
+                method: describe_entry_method(&archive, idx, is_encrypted),
             }
         })
         .collect();
 
-    let has_encrypted_headers = password.is_some()
+    let has_encrypted_headers = had_password
         && entries.iter().any(|e| e.is_encrypted)
         && SevenZArchive::read(&mut MultiVolumeReader::open(volumes.clone())?, &Password::empty())
             .is_err();
@@ -86,6 +110,35 @@ pub fn open_sevenz(path: &Path, password: Option<&str>) -> ArchiveResult<Archive
     })
 }
 
+fn open_sevenz_via_external(
+    exe: &Path,
+    path: &Path,
+    password: Option<&str>,
+    volumes: Vec<PathBuf>,
+    archive_file_bytes: u64,
+) -> ArchiveResult<ArchiveIndex> {
+    let entries = list_with_external_7z(exe, path, password)?;
+    let has_encrypted_headers = password.is_some_and(|pw| !pw.is_empty())
+        && list_with_external_7z(exe, path, None).is_err();
+    let stats = compute_stats(
+        &entries,
+        archive_file_bytes,
+        false,
+        has_encrypted_headers,
+        volumes.len(),
+    );
+    Ok(ArchiveIndex {
+        archive_path: path.to_path_buf(),
+        format: ArchiveFormat::SevenZ,
+        detected_codepage: Codepage::Utf8,
+        active_codepage: Codepage::Auto,
+        comment: None,
+        volume_paths: volumes,
+        stats,
+        entries,
+    })
+}
+
 /// Reads a single 7z entry into memory up to `max_bytes`.
 pub fn read_sevenz_entry_bytes(
     path: &Path,
@@ -94,24 +147,30 @@ pub fn read_sevenz_entry_bytes(
     max_bytes: usize,
 ) -> ArchiveResult<Vec<u8>> {
     let target = normalize_decoded_path(entry_path);
+    let had_password = password.is_some_and(|pw| !pw.is_empty());
     let (reader, _) = MultiVolumeReader::open_discovered(path)?;
     let mut sz = ArchiveReader::new(reader, make_password(password))
-        .map_err(|e| map_sevenz_err(e, password.is_some()))?;
+        .map_err(|e| map_sevenz_err(e, had_password))?;
     let mut found = None;
     sz.for_each_entries(|entry, stream| {
         if normalize_decoded_path(&entry.name) == target {
-            let mut out = Vec::with_capacity((entry.size as usize).min(max_bytes));
-            stream.take(max_bytes as u64).read_to_end(&mut out)?;
-            found = Some(out);
+            if !entry.has_stream || entry.size == 0 {
+                found = Some(Vec::new());
+            } else {
+                let mut out = Vec::with_capacity((entry.size as usize).min(max_bytes));
+                stream.take(max_bytes as u64).read_to_end(&mut out)?;
+                found = Some(out);
+            }
             return Ok(false);
         }
         Ok(true)
     })
-    .map_err(|e| map_sevenz_err(e, password.is_some()))?;
+    .map_err(|e| map_sevenz_err(e, had_password))?;
     found.ok_or_else(|| ArchiveError::Other(format!("7z entry not found: {target}")))
 }
 
-/// Extracts a 7z archive with smart planning, Zip Bomb / Zip Slip / MOTW guards, pause & cancel.
+/// Extracts a 7z archive with smart planning, Zip Bomb / Zip Slip / MOTW guards, pause & cancel,
+/// and transparent external `7z.exe` fallback for exotic coder combinations when available.
 pub fn extract_sevenz(
     path: &Path,
     options: &ExtractOptions,
@@ -119,27 +178,84 @@ pub fn extract_sevenz(
     pause: &PauseFlag,
     progress: &mut ProgressReporter,
 ) -> ArchiveResult<ExtractSummary> {
-    let index = open_sevenz(path, options.password.as_deref())?;
+    let index = open_sevenz_with_external(
+        path,
+        options.password.as_deref(),
+        options.external_7z_path.as_deref(),
+    )?;
     if options.zip_bomb_guard {
         check_zip_bomb(&index, &options.dest_parent)
             .map_err(|a| ArchiveError::SecurityBlocked(Box::new(a)))?;
     }
-    let plan = plan_smart_extract(path, &index.entries, options.mode, &options.dest_parent, options.ignore_os_junk);
+    let plan = plan_smart_extract(
+        path,
+        &index.entries,
+        options.mode,
+        &options.dest_parent,
+        options.ignore_os_junk,
+    );
     fs::create_dir_all(&plan.target_dir)?;
 
-    let (reader, _) = MultiVolumeReader::open_discovered(path)?;
-    let mut sz = ArchiveReader::new(reader, make_password(options.password.as_deref()))
-        .map_err(|e| map_sevenz_err(e, options.password.is_some()))?;
+    match extract_sevenz_native(path, &index, &plan.target_dir, options, cancel, pause, progress) {
+        Ok(summary) => Ok(summary),
+        Err(ExtractNativeError::FallbackEligible(err)) => {
+            if let Some(exe) = probe_external_7z(options.external_7z_path.as_deref()).detected_path
+            {
+                return extract_with_external_7z_checked(
+                    &exe,
+                    path,
+                    &plan.target_dir,
+                    options,
+                    cancel,
+                    pause,
+                    progress,
+                );
+            }
+            let had_password = options.password.as_deref().is_some_and(|pw| !pw.is_empty());
+            Err(map_sevenz_err(err, had_password))
+        }
+        Err(ExtractNativeError::Fatal(err)) => Err(err),
+    }
+}
+
+enum ExtractNativeError {
+    FallbackEligible(SevenZError),
+    Fatal(ArchiveError),
+}
+
+fn extract_sevenz_native(
+    path: &Path,
+    index: &ArchiveIndex,
+    target_dir: &Path,
+    options: &ExtractOptions,
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+    progress: &mut ProgressReporter,
+) -> Result<ExtractSummary, ExtractNativeError> {
+    let had_password = options.password.as_deref().is_some_and(|pw| !pw.is_empty());
+    let (reader, _) = MultiVolumeReader::open_discovered(path).map_err(ExtractNativeError::Fatal)?;
+    let mut sz = ArchiveReader::new(reader, make_password(options.password.as_deref())).map_err(
+        |err| {
+            if is_external_fallback_candidate(&err) {
+                ExtractNativeError::FallbackEligible(err)
+            } else {
+                ExtractNativeError::Fatal(map_sevenz_err(err, had_password))
+            }
+        },
+    )?;
     progress.set_totals(index.entries.len(), index.stats.total_uncompressed_bytes);
 
-    let mut summary = ExtractSummary { output_dir: plan.target_dir.clone(), ..ExtractSummary::default() };
+    let mut summary = ExtractSummary {
+        output_dir: target_dir.to_path_buf(),
+        ..ExtractSummary::default()
+    };
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut abort_err: Option<ArchiveError> = None;
 
     let res = sz.for_each_entries(|entry, stream| {
         if let Err(e) = pause.wait_or_cancel(cancel) { abort_err = Some(e); return Ok(false); }
         let Some(rel_str) = should_extract_entry(&entry.name, options) else { return Ok(true); };
-        let target = match resolve_safe_extract_path(&plan.target_dir, &rel_str) {
+        let target = match resolve_safe_extract_path(target_dir, &rel_str) {
             Ok(t) => t,
             Err(e) => { abort_err = Some(e); return Ok(false); }
         };
@@ -168,9 +284,15 @@ pub fn extract_sevenz(
     });
 
     if let Some(err) = abort_err {
-        return Err(err);
+        return Err(ExtractNativeError::Fatal(err));
     }
-    res.map_err(|e| map_sevenz_err(e, options.password.is_some()))?;
+    if let Err(err) = res {
+        return Err(if is_external_fallback_candidate(&err) {
+            ExtractNativeError::FallbackEligible(err)
+        } else {
+            ExtractNativeError::Fatal(map_sevenz_err(err, had_password))
+        });
+    }
     Ok(summary)
 }
 
@@ -191,7 +313,16 @@ pub fn create_sevenz(
         let mut writer = ArchiveWriter::new(SplitWriter::new(spec.output_path.clone(), part_size)?)
             .map_err(|e| map_sevenz_err(e, false))?;
         configure_sevenz_writer(&mut writer, spec.level, spec.encryption.as_ref());
-        write_sevenz_inputs(&mut writer, &inputs, cancel, pause, progress)?;
+        if let Err(err) = write_sevenz_inputs(&mut writer, &inputs, cancel, pause, progress) {
+            let cleanup_parts = writer
+                .finish()
+                .and_then(SplitWriter::finish)
+                .unwrap_or_default();
+            for p in cleanup_parts {
+                let _ = fs::remove_file(p);
+            }
+            return Err(err);
+        }
         Ok(writer.finish()?.finish()?)
     } else {
         let mut writer =
@@ -211,15 +342,26 @@ pub fn create_sevenz(
 pub fn test_sevenz(
     path: &Path,
     password: Option<&str>,
+    external_7z_path: Option<&Path>,
     cancel: &CancelToken,
     pause: &PauseFlag,
     progress: &mut ProgressReporter,
 ) -> ArchiveResult<TestReport> {
     let start = Instant::now();
-    let index = open_sevenz(path, password)?;
+    let had_password = password.is_some_and(|pw| !pw.is_empty());
+    let index = open_sevenz_with_external(path, password, external_7z_path)?;
     let (reader, _) = MultiVolumeReader::open_discovered(path)?;
-    let mut sz = ArchiveReader::new(reader, make_password(password))
-        .map_err(|e| map_sevenz_err(e, password.is_some()))?;
+    let mut sz = match ArchiveReader::new(reader, make_password(password)) {
+        Ok(reader) => reader,
+        Err(err) => {
+            if is_external_fallback_candidate(&err)
+                && let Some(exe) = probe_external_7z(external_7z_path).detected_path
+            {
+                return test_with_external_7z(&exe, path, password);
+            }
+            return Err(map_sevenz_err(err, had_password));
+        }
+    };
     progress.set_totals(index.entries.len(), index.stats.total_uncompressed_bytes);
 
     let mut report = TestReport {
@@ -269,7 +411,12 @@ pub fn test_sevenz(
         return Err(ArchiveError::Cancelled);
     }
     if let Err(err) = res {
-        match map_sevenz_err(err, password.is_some()) {
+        if is_external_fallback_candidate(&err)
+            && let Some(exe) = probe_external_7z(external_7z_path).detected_path
+        {
+            return test_with_external_7z(&exe, path, password);
+        }
+        match map_sevenz_err(err, had_password) {
             e @ (ArchiveError::PasswordRequired | ArchiveError::WrongPassword) => return Err(e),
             other => report.issues.push(TestIssue {
                 entry_path: path.to_string_lossy().into_owned(),
@@ -333,7 +480,17 @@ fn rewrite_sevenz_to_temp(
         }
         let out_name = plan.resolve_rename(&norm).unwrap_or(norm);
         if entry.is_directory {
-            let _ = writer.push_archive_entry(SzEntry::new_directory(&out_name), None::<Cursor<Vec<u8>>>);
+            if let Err(e) = writer.push_archive_entry(SzEntry::new_directory(&out_name), None::<Cursor<Vec<u8>>>) {
+                abort_err = Some(map_sevenz_err(e, false));
+                return Ok(false);
+            }
+        } else if !entry.has_stream || entry.size == 0 {
+            let mut empty_entry = SzEntry::new_file(&out_name);
+            empty_entry.has_stream = false;
+            if let Err(e) = writer.push_archive_entry(empty_entry, None::<Cursor<Vec<u8>>>) {
+                abort_err = Some(map_sevenz_err(e, false));
+                return Ok(false);
+            }
         } else {
             // Stream the decompressed entry straight into the 7z encoder (push_archive_entry reads
             // incrementally in 4 KiB chunks) instead of materializing multi-GB entries in RAM.
@@ -348,14 +505,13 @@ fn rewrite_sevenz_to_temp(
     if let Some(err) = abort_err {
         return Err(err);
     }
-    res.map_err(|e| map_sevenz_err(e, password.is_some()))?;
+    res.map_err(|e| map_sevenz_err(e, password.is_some_and(|pw| !pw.is_empty())))?;
     drop(sz);
 
     for (entry_path, disk_path) in &plan.updated {
         pause.wait_or_cancel(cancel)?;
-        writer
-            .push_archive_entry(SzEntry::from_path(disk_path, entry_path.clone()), Some(File::open(disk_path)?))
-            .map_err(|e| map_sevenz_err(e, false))?;
+        let size = fs::metadata(disk_path)?.len();
+        push_disk_file(&mut writer, disk_path, entry_path.clone(), size)?;
     }
     for dir in &plan.added_dirs {
         writer
@@ -394,19 +550,96 @@ fn write_sevenz_inputs<W: Write + Seek>(
     for input in inputs {
         pause.wait_or_cancel(cancel)?;
         if input.is_dir {
+            let mut dir_entry = SzEntry::from_path(&input.disk_path, input.archive_path.clone());
+            dir_entry.is_directory = true;
+            dir_entry.has_stream = false;
             writer
-                .push_archive_entry(SzEntry::new_directory(&input.archive_path), None::<File>)
+                .push_archive_entry(dir_entry, None::<File>)
                 .map_err(|e| map_sevenz_err(e, false))?;
         } else {
-            let entry = SzEntry::from_path(&input.disk_path, input.archive_path.clone());
-            writer
-                .push_archive_entry(entry, Some(File::open(&input.disk_path)?))
-                .map_err(|e| map_sevenz_err(e, false))?;
+            push_disk_file(
+                writer,
+                &input.disk_path,
+                input.archive_path.clone(),
+                input.size_bytes,
+            )?;
             progress.add_bytes(input.size_bytes);
         }
         progress.advance_item(&input.archive_path);
     }
     Ok(())
+}
+
+fn push_disk_file<W: Write + Seek>(
+    writer: &mut ArchiveWriter<W>,
+    disk_path: &Path,
+    archive_path: String,
+    size_bytes: u64,
+) -> ArchiveResult<()> {
+    let mut entry = SzEntry::from_path(disk_path, archive_path);
+    entry.is_directory = false;
+    if size_bytes == 0 {
+        // Per the 7z specification, 0-byte files are stored as empty-stream entries (`K_EMPTY_FILE`)
+        // with no pack stream or coder block, avoiding empty COPY/AES blocks rejected by strict decoders.
+        entry.has_stream = false;
+        writer
+            .push_archive_entry(entry, None::<File>)
+            .map_err(|e| map_sevenz_err(e, false))?;
+    } else {
+        entry.has_stream = true;
+        writer
+            .push_archive_entry(entry, Some(File::open(disk_path)?))
+            .map_err(|e| map_sevenz_err(e, false))?;
+    }
+    Ok(())
+}
+
+fn describe_entry_method(archive: &SevenZArchive, file_index: usize, is_encrypted: bool) -> String {
+    let Some(block_index) = archive
+        .stream_map
+        .file_block_index
+        .get(file_index)
+        .copied()
+        .flatten()
+    else {
+        return if is_encrypted { "AES256".into() } else { "Store".into() };
+    };
+    let Some(block) = archive.blocks.get(block_index) else {
+        return if is_encrypted { "LZMA2+AES256".into() } else { "LZMA2".into() };
+    };
+    let mut names: Vec<&str> = block
+        .coders
+        .iter()
+        .filter_map(|coder| {
+            let m = EncoderMethod::by_id(coder.encoder_method_id())?;
+            Some(if m.id() == EncoderMethod::ID_AES256_SHA256 {
+                "AES256"
+            } else {
+                m.name()
+            })
+        })
+        .collect();
+    if names.is_empty() {
+        return if is_encrypted { "LZMA2+AES256".into() } else { "LZMA2".into() };
+    }
+    names.reverse();
+    names.join("+")
+}
+
+fn is_external_fallback_candidate(err: &SevenZError) -> bool {
+    match err {
+        SevenZError::UnsupportedCompressionMethod(_)
+        | SevenZError::Unsupported(_)
+        | SevenZError::ExternalUnsupported
+        | SevenZError::UnsupportedVersion { .. } => true,
+        SevenZError::Other(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("unsupported")
+                || lower.contains("not yet supported")
+                || lower.contains("multi input/output")
+        }
+        _ => false,
+    }
 }
 
 fn sz_entry_mtime(entry: &SzEntry) -> i64 {

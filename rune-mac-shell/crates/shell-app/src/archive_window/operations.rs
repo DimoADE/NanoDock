@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use shell_archive::codecs::{open_archive, read_entry_bytes};
+use shell_archive::codecs::{open_archive_with_external, read_entry_bytes};
 use shell_archive::detect::strip_archive_stem;
 use shell_archive::ops::{
     CancelToken, PauseFlag, ProgressReporter, enqueue_compress, enqueue_convert, enqueue_edit,
@@ -22,8 +22,8 @@ use shell_ui::archive::{
 
 use super::controller::{ArchiveWindowController, PendingPasswordOp};
 use super::projection::{
-    build_quick_look_preview, file_name_str, guess_mime_label, is_image_ext,
-    next_free_archive_path, path_size_hint, pref_to_ui_format, ui_to_compress_format,
+    build_quick_look_preview, default_archive_stem_for_source, file_name_str, guess_mime_label,
+    is_image_ext, next_free_archive_path, path_size_hint, pref_to_ui_format, ui_to_compress_format,
 };
 
 const QUICK_LOOK_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -51,11 +51,7 @@ impl ArchiveWindowController {
                     .unwrap_or_else(|| r"C:\".to_owned())
             });
         let base_name = if sources.len() == 1 {
-            sources[0]
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Archive".to_owned())
+            default_archive_stem_for_source(&sources[0])
         } else {
             "Archive".to_owned()
         };
@@ -108,18 +104,40 @@ impl ArchiveWindowController {
             ExtractModeOption::Here => ExtractMode::Here,
         };
         let conflict_policy = ConflictPolicy::from_pref_index(panel.conflict.to_pref());
-        let inspected = if self.prefs.zip_bomb_guard {
-            match self.archive_index(&archive) {
-                Ok(index) => Some(index),
-                Err(_) => {
-                    self.open_archive(archive, None);
-                    return;
-                }
+        let inspected = match self.probe_index_with_vault(&archive) {
+            Ok(index) => Some(index),
+            Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword) => {
+                let options = ExtractOptions {
+                    mode,
+                    dest_parent,
+                    conflict_policy,
+                    codepage,
+                    password: None,
+                    selected_entries,
+                    strip_prefix: None,
+                    ignore_os_junk: self.prefs.exclude_os_junk_files,
+                    zip_bomb_guard: self.prefs.zip_bomb_guard,
+                    inherit_motw_zone: self.prefs.inherit_motw_zone,
+                    external_7z_path: self.prefs.external_7z_path.as_ref().map(PathBuf::from),
+                };
+                self.prompt_password(
+                    PendingPasswordOp::Extract {
+                        archive,
+                        options,
+                        show_hud: false,
+                    },
+                    false,
+                );
+                return;
             }
-        } else {
-            None
+            Err(_) if self.prefs.zip_bomb_guard => {
+                self.open_archive(archive, None);
+                return;
+            }
+            Err(_) => None,
         };
-        if let Some(idx) = inspected
+        if self.prefs.zip_bomb_guard
+            && let Some(idx) = inspected
             && let Err(alert) = check_zip_bomb(&idx, &dest_parent)
         {
             self.pending_bomb_archive = Some(archive.clone());
@@ -166,6 +184,31 @@ impl ArchiveWindowController {
         });
     }
 
+    fn probe_index_with_vault(
+        &mut self,
+        archive: &Path,
+    ) -> Result<Arc<shell_archive::ArchiveIndex>, ArchiveError> {
+        let mut open_probe = self.archive_index(archive);
+        if matches!(
+            open_probe,
+            Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword)
+        ) && !self.tab_passwords.contains_key(archive)
+            && self.prefs.auto_try_saved_passwords
+        {
+            let ext7z = self.prefs.external_7z_path.as_deref().map(Path::new);
+            for secret in self.vault.auto_try_secrets() {
+                if let Ok(idx) =
+                    open_archive_with_external(archive, Some(&secret), self.locale.code(), ext7z)
+                {
+                    self.tab_passwords.insert(archive.to_path_buf(), secret);
+                    open_probe = Ok(Arc::new(idx));
+                    break;
+                }
+            }
+        }
+        open_probe
+    }
+
     pub fn start_extract(
         &mut self,
         archive: PathBuf,
@@ -180,22 +223,7 @@ impl ArchiveWindowController {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
         });
-        let mut open_probe = self.archive_index(&archive);
-        if matches!(
-            open_probe,
-            Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword)
-        ) && !self.tab_passwords.contains_key(&archive)
-            && self.prefs.auto_try_saved_passwords
-        {
-            for secret in self.vault.auto_try_secrets() {
-                if let Ok(idx) = open_archive(&archive, Some(&secret), self.locale.code()) {
-                    self.tab_passwords.insert(archive.clone(), secret);
-                    open_probe = Ok(Arc::new(idx));
-                    break;
-                }
-            }
-        }
-        let cached_index = match open_probe {
+        let cached_index = match self.probe_index_with_vault(&archive) {
             Ok(idx) => Some(idx),
             Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword) => {
                 let options = ExtractOptions {
@@ -308,11 +336,7 @@ impl ArchiveWindowController {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let stem = sources[0]
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Archive".to_owned());
+        let stem = default_archive_stem_for_source(&sources[0]);
         let output_path = next_free_archive_path(&parent, &stem, ext);
         let spec = CompressSpec {
             sources,

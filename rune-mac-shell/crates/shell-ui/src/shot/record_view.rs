@@ -7,7 +7,7 @@ use macos_kit::materials::{ShadowElevation, apply_elevation_shadow_level, apply_
 use macos_kit::tokens::glass::GlassTier;
 use macos_kit::tokens::typography::{MacTextRole, MacTypography};
 use macos_kit::{ControlSize, MacTextStyleExt};
-use rune::{Color, El, Spring, col, el, icon, row, spacer, text};
+use rune::{Color, El, Spring, Tx, col, el, icon, row, spacer, text};
 
 use crate::colors::shot_palette;
 
@@ -79,6 +79,41 @@ fn build_record_pill(
     } else {
         el_btn
     }
+}
+
+fn build_record_save_dir_button(
+    state: &ShotRecordState,
+    pal: crate::colors::ShotPalette,
+) -> El {
+    let copy = shot_copy(state.locale);
+    let save_dir_label = if state.save_dir_display.trim().is_empty() {
+        copy.record_save_dir.to_owned()
+    } else {
+        format!("{}: {}", copy.record_save_dir, state.save_dir_display.trim())
+    };
+    el().key("shot-rec-save-dir")
+        .role("button")
+        .label(save_dir_label)
+        .size(24.0, 24.0)
+        .center()
+        .radius(12.0)
+        .fill(pal.toolbar_hover_bg)
+        .hover(pal.toolbar_active_bg.alpha(0.24))
+        .hit()
+        .token_motion(Spring::NONE)
+        .on_hover_change(|st: &mut ShotRecordState, inside: bool, _tx: &mut Tx| {
+            st.save_dir_hovered = inside;
+        })
+        .on_press(|st: &mut ShotRecordState| {
+            if let Some(cb) = &st.callbacks.on_choose_save_dir {
+                cb();
+            }
+        })
+        .child(
+            icon(&MacIcon::FOLDER, 13.0)
+                .color(pal.text_primary)
+                .a11y_hidden(),
+        )
 }
 
 fn build_record_option_pills(
@@ -187,7 +222,7 @@ fn build_record_option_pills(
         },
     );
 
-    row()
+    let mut pills = row()
         .gap(5.0)
         .center_y()
         .child(format_btn)
@@ -195,7 +230,47 @@ fn build_record_option_pills(
         .child(cd_btn)
         .child(audio_btn)
         .child(cursor_btn)
-        .child(hud_btn)
+        .child(hud_btn);
+
+    if !locked {
+        pills = pills.child(build_record_save_dir_button(state, pal));
+    }
+
+    pills
+}
+
+fn build_record_hint_pill(
+    banner_text: &str,
+    is_save_dir_hint: bool,
+    pal: crate::colors::ShotPalette,
+) -> El {
+    row()
+        .key("shot-rec-status-pill")
+        .h(20.0)
+        .px(10.0)
+        .gap(4.0)
+        .center()
+        .radius(10.0)
+        .fill(pal.pill_bg)
+        .border(1.0, pal.pill_border)
+        .child(
+            icon(
+                if is_save_dir_hint {
+                    &MacIcon::FOLDER
+                } else {
+                    &MacIcon::INFO_CIRCLE
+                },
+                11.0,
+            )
+            .color(pal.accent)
+            .a11y_hidden(),
+        )
+        .child(
+            text(banner_text.to_owned())
+                .font(MacTypography::single_line(MacTextRole::Caption2, false))
+                .color(pal.pill_fg)
+                .truncate(),
+        )
 }
 
 /// Renders the floating Nano Liquid Glass region screen-recording control capsule.
@@ -312,34 +387,26 @@ pub fn shot_record_view(state: &ShotRecordState) -> El {
         ShadowElevation::MenuPopover,
     );
 
-    if !state.status_text.is_empty() {
-        col()
-            .key("shot-record-root")
-            .gap(4.0)
-            .center()
-            .child(glass)
-            .child(
-                row()
-                    .h(20.0)
-                    .px(10.0)
-                    .center()
-                    .radius(10.0)
-                    .fill(pal.pill_bg)
-                    .border(1.0, pal.pill_border)
-                    .child(
-                        icon(&MacIcon::INFO_CIRCLE, 11.0)
-                            .color(pal.accent)
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(state.status_text.clone())
-                            .font(MacTypography::single_line(MacTextRole::Caption2, false))
-                            .color(pal.pill_fg),
-                    ),
-            )
+    let hint_text = if !state.status_text.is_empty() {
+        Some(state.status_text.as_str())
+    } else if !locked && state.save_dir_hovered && !state.save_dir_display.trim().is_empty() {
+        Some(state.save_dir_display.trim())
     } else {
-        glass
-    }
+        None
+    };
+
+    let hint_slot = if let Some(banner_text) = hint_text {
+        build_record_hint_pill(banner_text, state.status_text.is_empty(), pal)
+    } else {
+        el().h(20.0).a11y_hidden()
+    };
+
+    col()
+        .key("shot-record-root")
+        .gap(4.0)
+        .center()
+        .child(glass)
+        .child(hint_slot)
 }
 
 /// Renders the transparent click-through live Key/Mouse HUD overlay during region recording.
@@ -405,4 +472,61 @@ pub fn shot_record_hud_view(state: &ShotRecordHudState) -> El {
     }
 
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::shot::ShotRecordCallbacks;
+
+    #[test]
+    fn record_bar_idle_save_dir_button_hovers_and_dispatches_picker_callback() {
+        let picks = Arc::new(AtomicUsize::new(0));
+        let p = Arc::clone(&picks);
+        let st = ShotRecordState {
+            recording: false,
+            region_w: 1280,
+            region_h: 720,
+            save_dir_display: r"D:\Videos\NanoShot".to_owned(),
+            callbacks: ShotRecordCallbacks {
+                on_choose_save_dir: Some(Arc::new(move || {
+                    p.fetch_add(1, Ordering::SeqCst);
+                })),
+                ..ShotRecordCallbacks::default()
+            },
+            ..ShotRecordState::default()
+        };
+        let mut rt = Runtime::new(
+            st,
+            |s, _| el().w(680.0).h(74.0).center().child(shot_record_view(s)),
+            (680.0, 74.0),
+            Env::new(true, 1.5),
+        );
+        rt.frame(0.0);
+        let btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("shot-rec-save-dir"))
+            .expect("idle record bar should render folder picker button");
+        let cx = btn.rect[0] + btn.rect[2] * 0.5;
+        let cy = btn.rect[1] + btn.rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.frame(0.016);
+        assert!(rt.state.save_dir_hovered);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("shot-rec-status-pill"))
+        );
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.016);
+        assert_eq!(picks.load(Ordering::SeqCst), 1);
+    }
 }

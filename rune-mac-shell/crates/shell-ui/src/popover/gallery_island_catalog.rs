@@ -77,9 +77,9 @@ impl IslandCatalogCategory {
 
     pub const fn label(self, locale: UiLocale) -> &'static str {
         match (self, locale) {
-            (Self::Media, UiLocale::ZhCn) => "媒体与歌词",
-            (Self::Media, UiLocale::ZhTw | UiLocale::ZhHk) => "媒體與歌詞",
-            (Self::Media, UiLocale::EnUs) => "Media & Lyrics",
+            (Self::Media, UiLocale::ZhCn) => "媒体",
+            (Self::Media, UiLocale::ZhTw | UiLocale::ZhHk) => "媒體",
+            (Self::Media, UiLocale::EnUs) => "Media",
             (Self::Calendar, UiLocale::ZhCn) => "日程",
             (Self::Calendar, UiLocale::ZhTw) => "行程",
             (Self::Calendar, UiLocale::ZhHk) => "日程",

@@ -783,3 +783,114 @@ fn gallery_save_commits_both_targets_and_preserves_existing_settings() {
     assert_eq!(runtime.widget_summary_snapshot().accessory_items.len(),3);
     assert!(save(&gallery.draft).is_err(),"stale drafts must not replace a newer layout");
 }
+
+#[test]
+fn snapshot_weather_island_nodelane_views() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    use rune::{Env, Runtime};
+    use shell_ui::UiLocale;
+    use shell_ui::island::{IslandPluginCard, NanoIslandState, render_island_full_card};
+    use shell_widget_ir::WidgetSize;
+    use shell_widgets::{
+        HostLogBuffer, HostTelemetrySnapshot, SandboxEvalRequest, SwrNetService, WidgetKvStore,
+        compile_widget_source, eval_widget_sandboxed,
+    };
+
+    let Ok(out_dir) = std::env::var("SHELL_UI_SNAPSHOT_DIR") else {
+        return;
+    };
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(out_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    let src = shell_widgets::find_builtin_source("weather_air").expect("weather_air");
+    let compiled = compile_widget_source("weather_air.rn", "weather_air", src, true, None)
+        .expect("compile weather_air");
+    let net = Arc::new(SwrNetService::new_headless());
+    let tel = Arc::new(HostTelemetrySnapshot {
+        locale: "zh-CN".into(),
+        year: 2026,
+        month: 6,
+        day: 12,
+        hour: 14,
+        ..HostTelemetrySnapshot::default()
+    });
+    let kv = Arc::new(WidgetKvStore::in_memory());
+    let logs = HostLogBuffer::new(true);
+
+    let eval_mode = |action: Option<&'static str>| {
+        eval_widget_sandboxed(SandboxEvalRequest {
+            compiled: &compiled,
+            instance_id: 9001,
+            generation: 1,
+            size: WidgetSize::IslandExpanded,
+            dev_mode: true,
+            stress_once: None,
+            telemetry: Arc::clone(&tel),
+            settings: Arc::new(std::collections::BTreeMap::new()),
+            kv_store: Arc::clone(&kv),
+            net_service: Arc::clone(&net),
+            logs: logs.clone(),
+            action_slot: action,
+        })
+        .tree
+        .expect("weather tree")
+    };
+
+    let tree_hourly = eval_mode(None);
+    let tree_daily = eval_mode(Some("toggle_daily"));
+    let tree_details = eval_mode(Some("toggle_details"));
+
+    const CARD_W: f32 = 460.0;
+    const CARD_H: f32 = 268.0;
+    let variants = [
+        ("island_weather_hourly_dark.png", true, false, tree_hourly.clone()),
+        ("island_weather_hourly_light.png", false, false, tree_hourly.clone()),
+        ("island_weather_hourly_rt.png", true, true, tree_hourly),
+        ("island_weather_daily_dark.png", true, false, tree_daily),
+        ("island_weather_details_dark.png", true, false, tree_details),
+    ];
+    for (filename, dark, reduced, tree) in variants {
+        let mut s = NanoIslandState::default();
+        s.locale = UiLocale::ZhCn;
+        s.dark_mode = dark;
+        s.config.color_scheme = if dark {
+            shell_ui::island::IslandColorScheme::Dark
+        } else {
+            shell_ui::island::IslandColorScheme::Light
+        };
+        s.reduce_transparency = reduced;
+        s.mounted_cards = vec![IslandPluginCard {
+            widget_id: "weather_air".into(),
+            title: "天气".into(),
+            summary: "实时天气与空气".into(),
+            accent_rgb: [90, 200, 250],
+            tree_compact: None,
+            tree_expanded: Some(tree),
+            tree_vertical: None,
+            tree_detached: None,
+        }];
+        let mut rt = Runtime::new(
+            s,
+            |st, _cx| render_island_full_card(st, "weather_air", CARD_W),
+            (CARD_W, CARD_H),
+            Env::new(dark, 1.0),
+        );
+        rt.set_transparent(true);
+        rt.frame(0.0);
+        let target = Offscreen::new(&gpu.device, CARD_W as u32, CARD_H as u32);
+        macos_optical::render_runtime_to_offscreen(
+            &mut renderer,
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            &mut rt,
+        );
+        let pixels = target.read(&gpu.device);
+        let img = image::RgbaImage::from_raw(CARD_W as u32, CARD_H as u32, pixels).expect("rgba");
+        img.save(dir.join(filename)).expect("save weather png");
+    }
+}

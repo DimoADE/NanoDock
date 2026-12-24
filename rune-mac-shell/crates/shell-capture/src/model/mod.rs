@@ -8,5 +8,7 @@ pub use canvas::{
     CapturedMonitor, EyedropperSample, MagnifierSample, ResizeEdge, RgbaBuffer, SelectionRect,
     VirtualCanvas,
 };
-pub use history::{ExportFormat, ExportOptions, HistoryEntryMeta, HistoryRecord};
+pub use history::{
+    ExportFormat, ExportOptions, HistoryEntryMeta, HistoryMediaKind, HistoryRecord,
+};
 pub use ocr::{OcrError, OcrLanguageInfo, OcrLine, OcrResult, OcrWord};

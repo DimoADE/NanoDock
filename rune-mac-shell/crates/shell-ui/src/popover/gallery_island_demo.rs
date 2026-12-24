@@ -738,6 +738,7 @@ pub(super) fn build_preview_island_state(s: &Gallery, canvas_size: (f32, f32)) -
         scale_percent: preview_scale,
         expand_trigger: IslandExpandTrigger::from_pref(cfg.expand_trigger),
         hover_expand_delay_ms: cfg.hover_expand_delay_ms.clamp(100, 800),
+        wheel_switch_enabled: cfg.wheel_switch_enabled,
         auto_hide: false,
         auto_hide_delay_secs: cfg.auto_hide_delay_secs.clamp(2, 30),
         hide_in_fullscreen: cfg.hide_in_fullscreen,
@@ -826,7 +827,7 @@ pub(super) fn build_preview_island_state(s: &Gallery, canvas_size: (f32, f32)) -
             } else {
                 IslandPhase::Compact
             };
-            island.show_lyrics_panel = cfg.show_media_lyrics;
+            island.show_lyrics_panel = false;
         }
     }
     island
@@ -840,6 +841,6 @@ pub(super) fn build_full_card_island_state(s: &Gallery, card_w: f32) -> NanoIsla
     island.config.dock_mode = IslandDockMode::TopFloating;
     island.phase = IslandPhase::Expanded;
     island.expand_progress.snap(1.0);
-    island.show_lyrics_panel = s.island_studio.settings.show_media_lyrics;
+    island.show_lyrics_panel = false;
     island
 }

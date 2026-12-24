@@ -4,7 +4,7 @@ use super::UiLocale;
 use super::settings::Label;
 
 #[rustfmt::skip]
-static ISLAND_TRANSLATIONS: [[&str; 4]; 92] = [
+static ISLAND_TRANSLATIONS: [[&str; 4]; 93] = [
     ["灵动岛", "靈動島", "靈動島", "NanoIsland"],
     ["通用", "一般", "通用", "General"],
     ["模块与插件", "模組與外掛", "模組與插件", "Modules & Plugins"],
@@ -97,6 +97,7 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 92] = [
     ["未读消息侧翼胶囊", "未讀訊息側翼膠囊", "未讀訊息側翼膠囊", "IM Unread Side-Wing Capsule"],
     ["外观", "外觀", "外觀", "Appearance"],
     ["高级", "進階", "進階", "Advanced"],
+    ["使用鼠标滚轮切换灵动岛显示", "使用滑鼠滾輪切換靈動島顯示", "使用滑鼠滾輪切換靈動島顯示", "Switch Island Pages with Mouse Wheel"],
 ];
 
 const fn island_label_index(label: Label) -> Option<usize> {
@@ -193,6 +194,7 @@ const fn island_label_index(label: Label) -> Option<usize> {
         Label::IslandShowImSideWing => 89,
         Label::IslandAppearance => 90,
         Label::IslandAdvanced => 91,
+        Label::IslandWheelSwitch => 92,
         _ => return None,
     };
     Some(idx)
@@ -301,6 +303,7 @@ mod tests {
             Label::IslandShowImSideWing,
             Label::IslandAppearance,
             Label::IslandAdvanced,
+            Label::IslandWheelSwitch,
         ];
         assert_eq!(labels.len(), ISLAND_TRANSLATIONS.len());
         for lbl in labels {

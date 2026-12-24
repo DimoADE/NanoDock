@@ -418,7 +418,7 @@ pub(crate) fn plugin_metadata(widget_id: &str, locale: UiLocale) -> (String, Str
             [48, 209, 88],
         ),
         "__media__" | "media" => (
-            loc3(locale, "Media & Lyrics", "媒體與歌詞", "媒体与歌词"),
+            loc3(locale, "Media", "媒體", "媒体"),
             loc3(locale, "Now playing & synced lyrics", "正在播放與同步歌詞", "正在播放与同步歌词"),
             [255, 55, 95],
         ),

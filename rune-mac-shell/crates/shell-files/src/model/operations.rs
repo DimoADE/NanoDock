@@ -49,6 +49,18 @@ pub struct TransferProgress {
     pub finished: bool,
     pub cancelled: bool,
     pub error: Option<String>,
+    /// Source parent directories affected by this transfer (populated for moves/deletes).
+    #[serde(default)]
+    pub source_dirs: Vec<PathBuf>,
+    /// Target directory of this transfer (populated for copies/moves/extracts).
+    #[serde(default)]
+    pub dest_dir: Option<PathBuf>,
+    /// Actual destination paths written on disk (including `KeepBoth` renamed outputs).
+    #[serde(default)]
+    pub created_paths: Vec<PathBuf>,
+    /// True if any item failed, was skipped due to conflict policy, or the task was cancelled.
+    #[serde(default)]
+    pub failed_or_skipped: bool,
 }
 
 impl TransferProgress {
@@ -66,6 +78,10 @@ impl TransferProgress {
             finished: false,
             cancelled: false,
             error: None,
+            source_dirs: Vec::new(),
+            dest_dir: None,
+            created_paths: Vec::new(),
+            failed_or_skipped: false,
         }
     }
 }

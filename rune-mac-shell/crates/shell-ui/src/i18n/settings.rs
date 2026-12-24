@@ -546,7 +546,8 @@ pub enum Label {
     IslandShowResidentAi, IslandShowResidentFocus, IslandShowResidentPerformance,
     IslandShowResidentBluetooth, IslandShowResidentLiveActivity,
     IslandResidentOverflowRotate, IslandShowImSideWing,
-    IslandAppearance, IslandAdvanced,
+    IslandAppearance, IslandAdvanced, IslandWheelSwitch,
+    ShotRecordSaveDirectory, ShotChooseRecordSaveDirectory,
 }
 
 #[path = "settings_translations.rs"]
@@ -561,6 +562,7 @@ impl Label {
         settings_appmgr::appmgr_label_text(self, locale)
             .or_else(|| settings_updater::updater_label_text(self, locale))
             .or_else(|| settings_window_behavior::window_behavior_label_text(self, locale))
+            .or_else(|| settings_translations::extra_shot_label_text(self, locale))
             .or_else(|| super::settings_island::text(self, locale))
             .unwrap_or_else(|| settings_archive::archive_label_text(self, locale))
     }

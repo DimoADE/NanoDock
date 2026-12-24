@@ -205,15 +205,23 @@ mod windows_assoc_tests {
             .unwrap()
             .set_string("ThirdParty.Zip", "")
             .unwrap();
-        classes_root
-            .create(".rar")
-            .unwrap()
-            .set_string("", "ThirdParty.Rar")
-            .unwrap();
+        let rar_ext = classes_root.create(".rar").unwrap();
+        rar_ext.set_string("", "ThirdParty.Rar").unwrap();
+        rar_ext.set_string("PerceivedType", "custom-rar").unwrap();
         classes_root
             .create(r"*\shell\OtherTool\command")
             .unwrap()
             .set_string("", r#""other.exe" "%1""#)
+            .unwrap();
+        classes_root
+            .create(r"Applications\7zFM.exe\shell\open\command")
+            .unwrap()
+            .set_string("", r#""C:\Program Files\7-Zip\7zFM.exe" "%1""#)
+            .unwrap();
+        classes_root
+            .create(r"SystemFileAssociations\.7z\shell\Other7z\command")
+            .unwrap()
+            .set_string("", r#""C:\Program Files\7-Zip\7zFM.exe" "%1""#)
             .unwrap();
         CURRENT_USER
             .create(registered_apps_subkey_under(&reg_guard.base_subkey))
@@ -262,12 +270,44 @@ mod windows_assoc_tests {
         );
 
         let sevenz_prog = classes_root.open("NanoDock.Archive.7z").expect("7z ProgId");
+        assert_eq!(sevenz_prog.get_string("FriendlyTypeName").unwrap(), "7z 压缩归档");
         assert_eq!(
             sevenz_prog.open("DefaultIcon").unwrap().get_string("").unwrap(),
             format!("{},0", fake_exe.display())
         );
+        assert_eq!(
+            sevenz_prog
+                .open(r"shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            format!(r#""{}" --archive-open "%1""#, fake_exe.display())
+        );
 
-        // Verify OpenWithProgids and non-destructive extension default behavior.
+        // Verify Applications\<exe_name> registration and SupportedTypes\.7z.
+        let app_reg = classes_root
+            .open(r"Applications\NanoDock.exe")
+            .expect("Applications\\NanoDock.exe key");
+        assert_eq!(
+            app_reg.get_string("FriendlyAppName").unwrap(),
+            "NanoArchive (NanoDock)"
+        );
+        assert_eq!(app_reg.get_u32("NanoDock.Owner").unwrap(), 1);
+        assert_eq!(
+            app_reg
+                .open(r"shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            format!(r#""{}" --archive-open "%1""#, fake_exe.display())
+        );
+        let supported_types = app_reg.open("SupportedTypes").expect("SupportedTypes key");
+        assert_eq!(supported_types.get_string(".7z").unwrap(), "");
+        for ext in SUPPORTED_ASSOC_EXTENSIONS {
+            assert_eq!(supported_types.get_string(ext).unwrap(), "");
+        }
+
+        // Verify OpenWithProgids, PerceivedType, and non-destructive extension default behavior.
         for ext in SUPPORTED_ASSOC_EXTENSIONS {
             let info = lookup_ext_info(ext).unwrap();
             let owp = classes_root
@@ -280,8 +320,28 @@ mod windows_assoc_tests {
             "NanoDock.Archive.zip"
         );
         assert_eq!(
+            classes_root.open(".7z").unwrap().get_string("").unwrap(),
+            "NanoDock.Archive.7z"
+        );
+        assert_eq!(
+            classes_root
+                .open(".7z")
+                .unwrap()
+                .get_string("PerceivedType")
+                .unwrap(),
+            "compressed"
+        );
+        assert_eq!(
             classes_root.open(".rar").unwrap().get_string("").unwrap(),
             "ThirdParty.Rar"
+        );
+        assert_eq!(
+            classes_root
+                .open(".rar")
+                .unwrap()
+                .get_string("PerceivedType")
+                .unwrap(),
+            "custom-rar"
         );
 
         // Verify Capabilities & RegisteredApplications.
@@ -330,24 +390,32 @@ mod windows_assoc_tests {
             }
         }
 
-        // Verify cascading extract/open/test menus on archive ProgIds.
-        let zip_menu = classes_root
-            .open(r"NanoDock.Archive.zip\shell\NanoArchive")
-            .expect("archive ProgId cascading menu");
-        assert_eq!(zip_menu.get_string("SubCommands").unwrap(), "");
-        for (sub, flag) in [
-            ("01_extract_smart", "--archive-extract-smart"),
-            ("02_extract_here", "--archive-extract-here"),
-            ("03_extract_folder", "--archive-extract-folder"),
-            ("04_open", "--archive-open"),
-            ("05_test", "--archive-test"),
+        // Verify cascading extract/open/test menus on archive ProgIds AND SystemFileAssociations\.7z.
+        for menu_path in [
+            r"NanoDock.Archive.zip\shell\NanoArchive",
+            r"NanoDock.Archive.7z\shell\NanoArchive",
+            r"SystemFileAssociations\.7z\shell\NanoArchive",
+            r"SystemFileAssociations\.zip\shell\NanoArchive",
         ] {
-            let cmd = zip_menu
-                .open(format!(r"shell\{sub}\command"))
-                .unwrap()
-                .get_string("")
-                .unwrap();
-            assert_eq!(cmd, format!(r#""{}" {} "%1""#, fake_exe.display(), flag));
+            let menu = classes_root
+                .open(menu_path)
+                .unwrap_or_else(|e| panic!("missing archive cascading menu {menu_path}: {e}"));
+            assert_eq!(menu.get_string("SubCommands").unwrap(), "");
+            assert_eq!(menu.get_u32("NanoDock.Owner").unwrap(), 1);
+            for (sub, flag) in [
+                ("01_extract_smart", "--archive-extract-smart"),
+                ("02_extract_here", "--archive-extract-here"),
+                ("03_extract_folder", "--archive-extract-folder"),
+                ("04_open", "--archive-open"),
+                ("05_test", "--archive-test"),
+            ] {
+                let cmd = menu
+                    .open(format!(r"shell\{sub}\command"))
+                    .unwrap()
+                    .get_string("")
+                    .unwrap();
+                assert_eq!(cmd, format!(r#""{}" {} "%1""#, fake_exe.display(), flag));
+            }
         }
 
         // Verify status query and backup snapshot persistence.
@@ -379,7 +447,34 @@ mod windows_assoc_tests {
             Some(&Some("ThirdParty.Rar".to_string()))
         );
 
-        // 2. Toggle context menu off while preserving ProgIds.
+        // 2. Narrow extensions to `.7z` only -> `.zip` stale entries cleaned while `.7z` stays intact.
+        apply_associations_under(
+            &classes_root,
+            &reg_guard.base_subkey,
+            &backup_path,
+            &fake_exe,
+            &[".7z".to_string()],
+            true,
+        )
+        .expect("narrow associations to .7z only");
+        assert!(
+            classes_root
+                .open(r"Applications\NanoDock.exe\SupportedTypes")
+                .unwrap()
+                .get_string(".7z")
+                .is_ok()
+        );
+        assert!(
+            classes_root
+                .open(r"Applications\NanoDock.exe\SupportedTypes")
+                .unwrap()
+                .get_value(".zip")
+                .is_err()
+        );
+        assert!(classes_root.open(r"SystemFileAssociations\.7z\shell\NanoArchive").is_ok());
+        assert!(classes_root.open(r"SystemFileAssociations\.zip\shell\NanoArchive").is_err());
+
+        // Toggle context menu off while preserving ProgIds.
         apply_associations_under(
             &classes_root,
             &reg_guard.base_subkey,
@@ -390,7 +485,9 @@ mod windows_assoc_tests {
         )
         .expect("disable context menu only");
         assert!(classes_root.open(r"*\shell\NanoArchive").is_err());
+        assert!(classes_root.open(r"SystemFileAssociations\.7z\shell\NanoArchive").is_err());
         assert!(classes_root.open("NanoDock.Archive.zip").is_ok());
+        assert!(classes_root.open("NanoDock.Archive.7z").is_ok());
 
         // Re-enable context menu, then run full restore.
         apply_associations_under(
@@ -430,6 +527,8 @@ mod windows_assoc_tests {
         }
         assert!(classes_root.open(r"*\shell\NanoArchive").is_err());
         assert!(classes_root.open(r"Directory\shell\NanoArchive").is_err());
+        assert!(classes_root.open(r"Applications\NanoDock.exe").is_err());
+        assert!(classes_root.open(r"SystemFileAssociations\.7z\shell\NanoArchive").is_err());
         assert!(CURRENT_USER.open(&caps_path).is_err());
         assert!(
             CURRENT_USER
@@ -439,8 +538,10 @@ mod windows_assoc_tests {
                 .is_err()
         );
 
-        // Unclaimed .zip default cleared; pre-existing third-party values completely intact!
+        // Unclaimed .zip/.7z defaults and PerceivedType cleared; pre-existing third-party values intact!
         assert!(classes_root.open(".zip").unwrap().get_value("").is_err());
+        assert!(classes_root.open(".7z").unwrap().get_value("").is_err());
+        assert!(classes_root.open(".7z").unwrap().get_value("PerceivedType").is_err());
         assert_eq!(
             classes_root
                 .open(r".zip\OpenWithProgids")
@@ -452,6 +553,30 @@ mod windows_assoc_tests {
         assert_eq!(
             classes_root.open(".rar").unwrap().get_string("").unwrap(),
             "ThirdParty.Rar"
+        );
+        assert_eq!(
+            classes_root
+                .open(".rar")
+                .unwrap()
+                .get_string("PerceivedType")
+                .unwrap(),
+            "custom-rar"
+        );
+        assert_eq!(
+            classes_root
+                .open(r"Applications\7zFM.exe\shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            r#""C:\Program Files\7-Zip\7zFM.exe" "%1""#
+        );
+        assert_eq!(
+            classes_root
+                .open(r"SystemFileAssociations\.7z\shell\Other7z\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            r#""C:\Program Files\7-Zip\7zFM.exe" "%1""#
         );
         assert_eq!(
             classes_root

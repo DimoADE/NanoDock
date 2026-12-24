@@ -720,6 +720,220 @@ fn sevenz_aes256_encrypted_header_roundtrip() {
     );
 }
 
+#[test]
+fn sevenz_all_levels_empty_entries_unicode_readonly_and_partial_extract() {
+    let tmp = TempDir::new("sevenz-comprehensive");
+    let src_root = tmp.path().join("pkg");
+    let empty_dir = src_root.join("empty_folder");
+    fs::create_dir_all(&empty_dir).expect("create empty dir");
+    let empty_file = tmp.write_file("pkg/empty.txt", b"");
+    let deep_file = tmp.write_file("pkg/nested/a/b/c/deep.txt", b"Deep nested 7z payload!");
+    let unicode_file = tmp.write_file(
+        "pkg/文档/测试说明_日本語.txt",
+        "中文内容与 Unicode 路径测试 1234567890".as_bytes(),
+    );
+    let ro_file = tmp.write_file("pkg/readonly.txt", b"Read-only source content");
+    let mut perms = fs::metadata(&ro_file).expect("ro meta").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_file, perms).expect("set readonly");
+
+    let cancel = CancelToken::new();
+    let pause = PauseFlag::new();
+    let mut rep = ProgressReporter::noop(TaskKind::Compress);
+
+    for (level, tag, expected_method) in [
+        (CompressLevel::Store, "store", "COPY"),
+        (CompressLevel::Fast, "fast", "LZMA2"),
+        (CompressLevel::Normal, "normal", "LZMA2"),
+        (CompressLevel::High, "high", "LZMA2"),
+        (CompressLevel::Ultra, "ultra", "LZMA2"),
+    ] {
+        let out_7z = tmp.path().join(format!("levels_{tag}.7z"));
+        let mut spec = default_compress_spec(vec![src_root.clone()], out_7z.clone(), CompressFormat::SevenZ);
+        spec.level = level;
+        let parts = create_archive(&spec, &cancel, &pause, &mut rep)
+            .unwrap_or_else(|e| panic!("create 7z level={tag}: {e}"));
+        assert_eq!(parts, vec![out_7z.clone()]);
+
+        let idx = open_archive(&out_7z, None, "zh-CN")
+            .unwrap_or_else(|e| panic!("open 7z level={tag}: {e}"));
+        assert_eq!(idx.format, ArchiveFormat::SevenZ);
+        let paths: Vec<&str> = idx.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"pkg/empty.txt"), "level={tag} missing empty.txt: {paths:?}");
+        assert!(paths.contains(&"pkg/empty_folder"), "level={tag} missing empty_folder: {paths:?}");
+        assert!(paths.contains(&"pkg/nested/a/b/c/deep.txt"), "level={tag} missing deep.txt");
+        assert!(paths.contains(&"pkg/文档/测试说明_日本語.txt"), "level={tag} missing unicode file");
+        assert!(paths.contains(&"pkg/readonly.txt"), "level={tag} missing readonly.txt");
+
+        let deep_entry = idx
+            .entries
+            .iter()
+            .find(|e| e.path == "pkg/nested/a/b/c/deep.txt")
+            .unwrap();
+        assert!(
+            deep_entry.method.contains(expected_method),
+            "level={tag} expected method containing {expected_method}, got {}",
+            deep_entry.method
+        );
+
+        // Single-entry read preview including 0-byte empty file and truncated Unicode entry.
+        assert_eq!(
+            read_entry_bytes(&out_7z, "pkg/empty.txt", Codepage::Auto, None, 1024).unwrap(),
+            b""
+        );
+        assert_eq!(
+            read_entry_bytes(&out_7z, "pkg/nested/a/b/c/deep.txt", Codepage::Auto, None, 11).unwrap(),
+            b"Deep nested"
+        );
+        assert_eq!(
+            read_entry_bytes(&out_7z, "pkg/文档/测试说明_日本語.txt", Codepage::Auto, None, 1024).unwrap(),
+            "中文内容与 Unicode 路径测试 1234567890".as_bytes()
+        );
+
+        let report = test_archive(&out_7z, None, None, &cancel, &pause, &mut rep)
+            .unwrap_or_else(|e| panic!("test 7z level={tag}: {e}"));
+        assert!(report.is_ok(), "level={tag} issues: {:?}", report.issues);
+
+        let ext_dir = tmp.path().join(format!("ext_{tag}"));
+        let sum = extract_archive(&out_7z, &ExtractOptions::smart(&ext_dir), &cancel, &pause, &mut rep)
+            .unwrap_or_else(|e| panic!("extract 7z level={tag}: {e}"));
+        assert_eq!(sum.extracted_files, 4);
+        assert!(ext_dir.join("pkg/empty_folder").is_dir());
+        assert_eq!(fs::read(ext_dir.join("pkg/empty.txt")).unwrap(), b"");
+        assert_eq!(
+            fs::read(ext_dir.join("pkg/nested/a/b/c/deep.txt")).unwrap(),
+            b"Deep nested 7z payload!"
+        );
+        assert_eq!(
+            fs::read(ext_dir.join("pkg/文档/测试说明_日本語.txt")).unwrap(),
+            "中文内容与 Unicode 路径测试 1234567890".as_bytes()
+        );
+        assert_eq!(
+            fs::read(ext_dir.join("pkg/readonly.txt")).unwrap(),
+            b"Read-only source content"
+        );
+    }
+
+    // Partial extraction with selected_entries + strip_prefix on Normal 7z.
+    let normal_7z = tmp.path().join("levels_normal.7z");
+    let partial_dir = tmp.path().join("partial_7z");
+    let mut partial_opts = ExtractOptions::smart(&partial_dir);
+    partial_opts.mode = ExtractMode::Here;
+    partial_opts.selected_entries = Some(vec!["pkg/文档".to_string()]);
+    partial_opts.strip_prefix = Some("pkg".to_string());
+    let partial_sum =
+        extract_archive(&normal_7z, &partial_opts, &cancel, &pause, &mut rep).expect("partial 7z");
+    assert_eq!(partial_sum.extracted_files, 1);
+    assert_eq!(
+        fs::read(partial_dir.join("文档/测试说明_日本語.txt")).unwrap(),
+        "中文内容与 Unicode 路径测试 1234567890".as_bytes()
+    );
+    assert!(!partial_dir.join("readonly.txt").exists());
+
+    // Restore write permission so TempDir cleanup succeeds on Windows.
+    let mut clear_ro = fs::metadata(&ro_file).expect("ro meta").permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    clear_ro.set_readonly(false);
+    let _ = fs::set_permissions(&ro_file, clear_ro);
+    let _ = (empty_file, deep_file, unicode_file);
+}
+
+#[test]
+fn sevenz_codecs_split_volumes_unencrypted_header_and_corrupt_error() {
+    let tmp = TempDir::new("sevenz-codecs-split");
+    let cancel = CancelToken::new();
+    let pause = PauseFlag::new();
+    let mut rep = ProgressReporter::noop(TaskKind::Compress);
+
+    // 1. Encrypted payload with unencrypted filenames (encrypt_file_names = false) + 0-byte file.
+    let f_data = tmp.write_file("enc_plain_names/secret.txt", b"Secret payload visible name");
+    let f_empty = tmp.write_file("enc_plain_names/zero.txt", b"");
+    let enc_plain = tmp.path().join("plain_names.7z");
+    let mut spec = default_compress_spec(
+        vec![f_data.clone(), f_empty.clone()],
+        enc_plain.clone(),
+        CompressFormat::SevenZ,
+    );
+    spec.encryption = Some(EncryptionSpec {
+        password: "pw-plain-header".to_string(),
+        use_aes256: true,
+        encrypt_file_names: false,
+    });
+    create_archive(&spec, &cancel, &pause, &mut rep).expect("create 7z with visible names");
+    let idx_no_pw = open_archive(&enc_plain, None, "en-US").expect("unencrypted header opens");
+    assert!(!idx_no_pw.stats.has_encrypted_headers);
+    assert_eq!(idx_no_pw.entries.len(), 2);
+    assert!(matches!(
+        read_entry_bytes(&enc_plain, "secret.txt", Codepage::Auto, None, 1024),
+        Err(ArchiveError::PasswordRequired)
+    ));
+    assert_eq!(
+        read_entry_bytes(&enc_plain, "secret.txt", Codepage::Auto, Some("pw-plain-header"), 1024)
+            .expect("read encrypted payload"),
+        b"Secret payload visible name"
+    );
+
+    // 2. Multi-volume split `.7z.001` roundtrip.
+    let big_payload: Vec<u8> = (0..10_000u32).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+    let big_src = tmp.write_file("big_7z.bin", &big_payload);
+    let split_base = tmp.path().join("split_pkg.7z");
+    let mut split_spec =
+        default_compress_spec(vec![big_src], split_base.clone(), CompressFormat::SevenZ);
+    split_spec.level = CompressLevel::Store;
+    split_spec.split = SplitPreset::CustomBytes(3500);
+    let parts = create_archive(&split_spec, &cancel, &pause, &mut rep).expect("create split 7z");
+    assert!(parts.len() >= 3, "expected >= 3 7z split volumes, got {}", parts.len());
+    assert!(parts[0].to_string_lossy().ends_with("split_pkg.7z.001"));
+    let split_idx = open_archive(&parts[0], None, "en-US").expect("open split 7z");
+    assert!(split_idx.stats.is_multi_volume);
+    assert_eq!(split_idx.stats.volume_count, parts.len());
+    let split_out = tmp.path().join("split_7z_out");
+    let split_sum =
+        extract_archive(&parts[0], &ExtractOptions::smart(&split_out), &cancel, &pause, &mut rep)
+            .expect("extract split 7z");
+    assert_eq!(split_sum.extracted_files, 1);
+    assert_eq!(fs::read(split_out.join("big_7z.bin")).unwrap(), big_payload);
+
+    // 3. Full codec matrix decode verification: BZIP2, DEFLATE, PPMD, ZSTD, BROTLI.
+    let codec_payload = b"Repeated NanoArchive codec verification payload ".repeat(64);
+    let methods = [
+        ("bzip2", sevenz_rust2::EncoderMethod::BZIP2),
+        ("deflate", sevenz_rust2::EncoderMethod::DEFLATE),
+        ("ppmd", sevenz_rust2::EncoderMethod::PPMD),
+        ("zstd", sevenz_rust2::EncoderMethod::ZSTD),
+        ("brotli", sevenz_rust2::EncoderMethod::BROTLI),
+    ];
+    for (name, method) in methods {
+        let p = tmp.path().join(format!("codec_{name}.7z"));
+        {
+            let mut w = sevenz_rust2::ArchiveWriter::create(&p).expect("create codec 7z");
+            w.set_content_methods(vec![sevenz_rust2::EncoderConfiguration::new(method)]);
+            w.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("sample.txt"),
+                Some(Cursor::new(codec_payload.as_slice())),
+            )
+            .unwrap_or_else(|e| panic!("encode {name}: {e}"));
+            w.finish().expect("finish codec 7z");
+        }
+        let idx = open_archive(&p, None, "en-US").unwrap_or_else(|e| panic!("open {name}: {e}"));
+        assert_eq!(idx.entries.len(), 1);
+        let bytes = read_entry_bytes(&p, "sample.txt", Codepage::Auto, None, codec_payload.len() + 16)
+            .unwrap_or_else(|e| panic!("read {name}: {e}"));
+        assert_eq!(bytes, codec_payload, "codec {name} roundtrip mismatch");
+        let rep_test = test_archive(&p, None, None, &cancel, &pause, &mut rep)
+            .unwrap_or_else(|e| panic!("test {name}: {e}"));
+        assert!(rep_test.is_ok(), "codec {name} test issues: {:?}", rep_test.issues);
+    }
+
+    // 4. Corrupt `.7z` archive must fail cleanly with CorruptArchive.
+    let corrupt_path = tmp.write_file("broken.7z", b"7z\xBC\xAF\x27\x1C\x00\x04CORRUPT_HEADER_BYTES");
+    let err = open_archive(&corrupt_path, None, "en-US").expect_err("corrupt 7z must fail");
+    assert!(
+        matches!(err, ArchiveError::CorruptArchive(_) | ArchiveError::Io(_) | ArchiveError::Other(_)),
+        "unexpected error for corrupt 7z: {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 7. TAR / TAR.GZ / TAR.XZ roundtrip & format conversion
 // ---------------------------------------------------------------------------

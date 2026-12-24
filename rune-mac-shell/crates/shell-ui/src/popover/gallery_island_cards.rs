@@ -472,7 +472,7 @@ fn render_messages_config_sections(s: &Gallery, theme: &MacTheme) -> Vec<El> {
             .row(mac_switch_row(
                 "island-im-show-preview",
                 loc(locale, "卡片与通知显示正文预览", "卡片與通知顯示正文預覽", "Show Message Preview"),
-                Some(loc(locale, "关闭时仅展示应用与未读数，保护聊天隐私", "關閉時僅展示應用與未讀數，保護聊天隱私", "Hide message text for privacy when off")),
+                Some(loc(locale, "开启后显示 QQ 等系统通知的发送人与正文（自动遮罩验证码）；微信仅靠任务栏闪动提醒，不读取聊天正文", "開啟後顯示 QQ 等系統通知的傳送人與正文（自動遮罩驗證碼）；微信僅靠工作列閃動提醒，不讀取聊天正文", "Show sender & masked body for system toasts (e.g. QQ); WeChat never reads chat content")),
                 cfg.im_show_preview,
                 theme,
                 |g| { g.island_studio.settings.im_show_preview = !g.island_studio.settings.im_show_preview; g.island_studio.emit_update(); },

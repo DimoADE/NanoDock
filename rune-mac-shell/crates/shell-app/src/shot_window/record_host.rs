@@ -16,7 +16,7 @@ use rune::{
 };
 use shell_capture::{
     AudioSource, GdiRegionCapturer, GifRecorder, Mp4Recorder, RecordConfig, RecordFormat,
-    SelectionRect, default_save_directory,
+    RgbaBuffer, SelectionRect,
 };
 use shell_compositor::{configure_spotlight_window, position_window_px};
 use shell_ui::shot::{
@@ -38,6 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::bootstrap::extract_win32_hwnd;
 use crate::state::ShellRuntime;
 
+use super::overlay_sync::{
+    bgra_to_rgba_buffer, persist_recording_history, resolve_record_save_directory,
+};
 use super::record_border::{ActiveRecordBorder, RecordBorderVisualState};
 use super::record_hud::ActiveRecordHud;
 
@@ -51,6 +54,8 @@ static RECORD_WINDOW_GEN: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 pub(crate) struct RecordHostHooks {
     pub(crate) on_recording_saved: Arc<dyn Fn(PathBuf, u32, u32, f32) + Send + Sync>,
+    pub(crate) on_history_changed: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) on_set_record_save_dir: Arc<dyn Fn(PathBuf) + Send + Sync>,
     pub(crate) read_prefs: Arc<dyn Fn() -> NanoShotPreferences + Send + Sync>,
 }
 
@@ -70,6 +75,7 @@ struct ActiveRecordSession {
     include_cursor: bool,
     show_hud: bool,
     show_selection_border: bool,
+    save_dir_override: Option<PathBuf>,
     running_stop: Option<Arc<AtomicBool>>,
     running_save: Option<Arc<AtomicBool>>,
     running_paused: Option<Arc<AtomicBool>>,
@@ -119,6 +125,9 @@ impl RecordSessionHost {
         let include_cursor = prefs.record_show_cursor;
         let show_hud = prefs.record_show_input_hud;
         let show_selection_border = prefs.record_show_selection_border;
+        let save_dir_display = resolve_record_save_directory(&prefs)
+            .to_string_lossy()
+            .into_owned();
 
         let initial_state = ShotRecordState {
             recording: false,
@@ -134,6 +143,8 @@ impl RecordSessionHost {
             show_hud,
             region_w: rect.width(),
             region_h: rect.height(),
+            save_dir_display,
+            save_dir_hovered: false,
             status_text: String::new(),
             theme_dark: self.runtime.effective_dark_theme(),
             reduce_transparency: self.runtime.effective_reduce_transparency(),
@@ -173,6 +184,7 @@ impl RecordSessionHost {
                 include_cursor,
                 show_hud,
                 show_selection_border,
+                save_dir_override: None,
                 running_stop: None,
                 running_save: None,
                 running_paused: None,
@@ -293,21 +305,23 @@ impl RecordSessionHost {
     }
 
     fn build_callbacks(self: &Arc<Self>) -> ShotRecordCallbacks {
-        let w_fmt = Arc::downgrade(self);
-        let w_fps = Arc::downgrade(self);
-        let w_cd = Arc::downgrade(self);
-        let w_aud = Arc::downgrade(self);
-        let w_cur = Arc::downgrade(self);
-        let w_hud = Arc::downgrade(self);
-        let w_go = Arc::downgrade(self);
-        let w_pause = Arc::downgrade(self);
-        let w_cancel = Arc::downgrade(self);
-
+        let (w_fmt, w_fps, w_cd, w_aud) = (
+            Arc::downgrade(self),
+            Arc::downgrade(self),
+            Arc::downgrade(self),
+            Arc::downgrade(self),
+        );
+        let (w_cur, w_hud, w_dir, w_go, w_pause, w_cancel) = (
+            Arc::downgrade(self),
+            Arc::downgrade(self),
+            Arc::downgrade(self),
+            Arc::downgrade(self),
+            Arc::downgrade(self),
+            Arc::downgrade(self),
+        );
         ShotRecordCallbacks {
             on_set_format: Some(Arc::new(move |fmt| {
-                if let Some(h) = w_fmt.upgrade() {
-                    h.update_session(|s| s.format = fmt);
-                }
+                if let Some(h) = w_fmt.upgrade() { h.update_session(|s| s.format = fmt); }
             })),
             on_set_fps: Some(Arc::new(move |idx| {
                 if let Some(h) = w_fps.upgrade() {
@@ -316,42 +330,67 @@ impl RecordSessionHost {
             })),
             on_set_countdown: Some(Arc::new(move |idx| {
                 if let Some(h) = w_cd.upgrade() {
-                    h.update_session(|s| {
-                        s.countdown_idx = idx.min(SHOT_RECORD_COUNTDOWN_PRESETS.len() - 1)
-                    });
+                    h.update_session(|s| s.countdown_idx = idx.min(SHOT_RECORD_COUNTDOWN_PRESETS.len() - 1));
                 }
             })),
             on_set_audio: Some(Arc::new(move |audio| {
-                if let Some(h) = w_aud.upgrade() {
-                    h.update_session(|s| s.audio = audio);
-                }
+                if let Some(h) = w_aud.upgrade() { h.update_session(|s| s.audio = audio); }
             })),
             on_toggle_cursor: Some(Arc::new(move |enabled| {
-                if let Some(h) = w_cur.upgrade() {
-                    h.update_session(|s| s.include_cursor = enabled);
-                }
+                if let Some(h) = w_cur.upgrade() { h.update_session(|s| s.include_cursor = enabled); }
             })),
             on_toggle_hud: Some(Arc::new(move |enabled| {
-                if let Some(h) = w_hud.upgrade() {
-                    h.update_session(|s| s.show_hud = enabled);
-                }
+                if let Some(h) = w_hud.upgrade() { h.update_session(|s| s.show_hud = enabled); }
+            })),
+            on_choose_save_dir: Some(Arc::new(move || {
+                if let Some(h) = w_dir.upgrade() { h.choose_save_dir_async(); }
             })),
             on_start_or_stop: Some(Arc::new(move || {
-                if let Some(h) = w_go.upgrade() {
-                    h.toggle_start_or_stop();
-                }
+                if let Some(h) = w_go.upgrade() { h.toggle_start_or_stop(); }
             })),
             on_toggle_pause: Some(Arc::new(move || {
-                if let Some(h) = w_pause.upgrade() {
-                    h.toggle_pause();
-                }
+                if let Some(h) = w_pause.upgrade() { h.toggle_pause(); }
             })),
             on_cancel: Some(Arc::new(move || {
-                if let Some(h) = w_cancel.upgrade() {
-                    h.close();
-                }
+                if let Some(h) = w_cancel.upgrade() { h.close(); }
             })),
         }
+    }
+
+    fn choose_save_dir_async(self: &Arc<Self>) {
+        let initial_dir = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(sess) = guard.as_ref() else {
+                return;
+            };
+            if sess.running_stop.is_some() {
+                return;
+            }
+            sess.save_dir_override
+                .clone()
+                .unwrap_or_else(|| resolve_record_save_directory(&(self.hooks.read_prefs)()))
+        };
+        let weak_host = Arc::downgrade(self);
+        let runtime = Arc::clone(&self.runtime);
+        let on_set_dir = Arc::clone(&self.hooks.on_set_record_save_dir);
+        let _ = std::thread::Builder::new()
+            .name("nanoshot-record-dir-pick".into())
+            .spawn(move || {
+                let Some(picked) = runtime.pick_shot_record_directory(Some(initial_dir)) else {
+                    return;
+                };
+                let display = picked.to_string_lossy().into_owned();
+                if let Some(host) = weak_host.upgrade() {
+                    let mut guard = host.active.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(sess) = guard.as_mut() {
+                        sess.save_dir_override = Some(picked.clone());
+                        sess.app_handle.update(move |st, _| {
+                            st.save_dir_display = display;
+                        });
+                    }
+                }
+                on_set_dir(picked);
+            });
     }
 
     fn update_session(&self, f: impl FnOnce(&mut ActiveRecordSession)) {
@@ -375,12 +414,20 @@ impl RecordSessionHost {
     /// currently open recording session.
     pub(crate) fn sync_preferences(&self, prefs: &NanoShotPreferences) {
         let want_border = prefs.record_show_selection_border;
+        let next_dir_display = resolve_record_save_directory(prefs)
+            .to_string_lossy()
+            .into_owned();
         let mut dropped_border: Option<ActiveRecordBorder> = None;
         let mut spawn_args: Option<(SelectionRect, RecordBorderVisualState, isize)> = None;
         {
             let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sess) = guard.as_mut() {
                 sess.show_selection_border = want_border;
+                if sess.save_dir_override.is_none() {
+                    sess.app_handle.update(move |st, _| {
+                        st.save_dir_display = next_dir_display;
+                    });
+                }
                 if !want_border {
                     dropped_border = sess.border.take();
                 } else if sess.border.is_none() && sess.hwnd != 0 {
@@ -474,6 +521,7 @@ impl RecordSessionHost {
                     [sess.countdown_idx.min(SHOT_RECORD_COUNTDOWN_PRESETS.len() - 1)],
                 sess.audio,
                 sess.include_cursor,
+                sess.save_dir_override.clone(),
                 sess.app_handle.clone(),
                 stop,
                 save,
@@ -481,15 +529,24 @@ impl RecordSessionHost {
             )
         };
 
-        let (rect, fmt, fps, delay_secs, audio, include_cursor, app_handle, stop, save, paused) =
-            launch;
+        let (
+            rect,
+            fmt,
+            fps,
+            delay_secs,
+            audio,
+            include_cursor,
+            save_dir_override,
+            app_handle,
+            stop,
+            save,
+            paused,
+        ) = launch;
         let prefs = (self.hooks.read_prefs)();
         let on_saved = Arc::clone(&self.hooks.on_recording_saved);
-        let save_dir = if prefs.save_directory.trim().is_empty() {
-            default_save_directory()
-        } else {
-            PathBuf::from(prefs.save_directory.trim())
-        };
+        let on_history_changed = Arc::clone(&self.hooks.on_history_changed);
+        let save_dir = save_dir_override.unwrap_or_else(|| resolve_record_save_directory(&prefs));
+        let history_limit = prefs.history_limit;
 
         let weak_host = Arc::downgrade(self);
         let _ = std::thread::Builder::new()
@@ -504,8 +561,10 @@ impl RecordSessionHost {
                         audio,
                         include_cursor,
                         save_dir,
+                        history_limit,
                         app_handle,
                         on_saved,
+                        on_history_changed,
                         weak_host,
                     },
                     stop,
@@ -538,32 +597,15 @@ impl RecordSessionHost {
     }
 
     fn stop_and_save(&self) {
-        let taken = self
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(mut sess) = taken {
-            sess.hotkey_stop.store(true, Ordering::Release);
-            stop_record_hotkey_thread(&sess.hotkey_tid);
-            if let Some(save) = sess.running_save.take() {
-                save.store(true, Ordering::Release);
-            }
-            if let Some(stop) = sess.running_stop.take() {
-                stop.store(true, Ordering::Release);
-            }
-            if let Some(mut border) = sess.border.take() {
-                border.stop();
-            }
-            if let Some(hud) = sess.hud.take() {
-                hud.close();
-            }
-            close_record_window(&self.runtime, sess.hwnd, sess.window_handle);
-        }
+        self.finish_active_session(true);
     }
 
     /// Cancels any active recording session without saving and destroys its floating windows.
     pub(crate) fn close(&self) {
+        self.finish_active_session(false);
+    }
+
+    fn finish_active_session(&self, save_output: bool) {
         let taken = self
             .active
             .lock()
@@ -572,6 +614,9 @@ impl RecordSessionHost {
         if let Some(mut sess) = taken {
             sess.hotkey_stop.store(true, Ordering::Release);
             stop_record_hotkey_thread(&sess.hotkey_tid);
+            if save_output && let Some(save) = sess.running_save.take() {
+                save.store(true, Ordering::Release);
+            }
             if let Some(stop) = sess.running_stop.take() {
                 stop.store(true, Ordering::Release);
             }
@@ -594,8 +639,10 @@ struct RecordThreadArgs {
     audio: ShotRecordAudio,
     include_cursor: bool,
     save_dir: PathBuf,
+    history_limit: u32,
     app_handle: AppHandle<ShotRecordState>,
     on_saved: Arc<dyn Fn(PathBuf, u32, u32, f32) + Send + Sync>,
+    on_history_changed: Arc<dyn Fn() + Send + Sync>,
     weak_host: std::sync::Weak<RecordSessionHost>,
 }
 
@@ -604,13 +651,7 @@ enum ActiveEncoder {
     Gif(GifRecorder, PathBuf),
 }
 
-fn run_recording_thread(
-    args: RecordThreadArgs,
-    stop: Arc<AtomicBool>,
-    save_on_stop: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
-) {
-    // Countdown phase (50ms polling steps so Stop / Esc cancels immediately).
+fn run_countdown_phase(args: &RecordThreadArgs, stop: &AtomicBool) -> bool {
     if args.delay_secs > 0
         && let Some(host) = args.weak_host.upgrade()
     {
@@ -618,7 +659,7 @@ fn run_recording_thread(
     }
     for rem in (1..=args.delay_secs).rev() {
         if stop.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         args.app_handle.update(move |st, _| {
             st.countdown_remaining = rem;
@@ -627,12 +668,21 @@ fn run_recording_thread(
         let step_deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < step_deadline {
             if stop.load(Ordering::Acquire) {
-                return;
+                return false;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    if stop.load(Ordering::Acquire) {
+    !stop.load(Ordering::Acquire)
+}
+
+fn run_recording_thread(
+    args: RecordThreadArgs,
+    stop: Arc<AtomicBool>,
+    save_on_stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+) {
+    if !run_countdown_phase(&args, &stop) {
         return;
     }
 
@@ -647,10 +697,8 @@ fn run_recording_thread(
         ShotRecordAudio::Both => AudioSource::Both,
     };
     let out_path = build_recording_path(&args.save_dir, rec_fmt);
-    let src_w = args.rect.width();
-    let src_h = args.rect.height();
-    let rec_w = (src_w & !1).max(2);
-    let rec_h = (src_h & !1).max(2);
+    let (src_w, src_h) = (args.rect.width(), args.rect.height());
+    let (rec_w, rec_h) = ((src_w & !1).max(2), (src_h & !1).max(2));
     let config = RecordConfig {
         fps: args.fps.clamp(10, 60),
         delay_secs: u32::from(args.delay_secs),
@@ -667,20 +715,17 @@ fn run_recording_thread(
             return;
         }
     };
-
     let mut encoder = match rec_fmt {
-        RecordFormat::Mp4 => {
-            match Mp4Recorder::create(&out_path, rec_w, rec_h, config.fps, audio_src) {
-                Ok(enc) => ActiveEncoder::Mp4(enc, out_path),
-                Err(err) => {
-                    shell_win32::log_warn(format!("[nanoshot] Mp4Recorder init failed: {err}"));
-                    if let Some(host) = args.weak_host.upgrade() {
-                        host.abort_failed_start(format!("MP4 encoder failed: {err}"));
-                    }
-                    return;
+        RecordFormat::Mp4 => match Mp4Recorder::create(&out_path, rec_w, rec_h, config.fps, audio_src) {
+            Ok(enc) => ActiveEncoder::Mp4(enc, out_path),
+            Err(err) => {
+                shell_win32::log_warn(format!("[nanoshot] Mp4Recorder init failed: {err}"));
+                if let Some(host) = args.weak_host.upgrade() {
+                    host.abort_failed_start(format!("MP4 encoder failed: {err}"));
                 }
+                return;
             }
-        }
+        },
         RecordFormat::Gif => ActiveEncoder::Gif(GifRecorder::new(src_w, src_h, config), out_path),
     };
 
@@ -696,10 +741,10 @@ fn run_recording_thread(
 
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(args.fps.clamp(10, 60)));
     let delay_ms = (1000 / args.fps.clamp(10, 60)).max(16);
-    let mut elapsed_secs = 0.0f32;
-    let mut frame_count = 0u64;
+    let (mut elapsed_secs, mut frame_count) = (0.0f32, 0u64);
     let mut last_ui_tick = Instant::now();
     let mut bgra_buf = Vec::new();
+    let mut preview_frame: Option<RgbaBuffer> = None;
 
     while !stop.load(Ordering::Acquire) {
         let tick_start = Instant::now();
@@ -711,24 +756,23 @@ fn run_recording_thread(
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
-        if capturer
-            .capture_bgra_into(&mut bgra_buf, args.include_cursor)
-            .is_ok()
-        {
+        if capturer.capture_bgra_into(&mut bgra_buf, args.include_cursor).is_ok() {
+            if preview_frame.is_none() {
+                preview_frame = bgra_to_rgba_buffer(&bgra_buf, src_w, src_h);
+            }
             match &mut encoder {
                 ActiveEncoder::Mp4(enc, _) => {
                     let _ = enc.push_bgra_frame(&bgra_buf, src_w, src_h, delay_ms);
                 }
                 ActiveEncoder::Gif(enc, _) => {
-                    enc.push_bgra_frame(&bgra_buf, src_w, src_h, delay_ms);
+                    let _ = enc.push_bgra_frame(&bgra_buf, src_w, src_h, delay_ms);
                 }
             }
             frame_count = frame_count.saturating_add(1);
             elapsed_secs += frame_interval.as_secs_f32();
             if last_ui_tick.elapsed() >= Duration::from_millis(200) {
                 last_ui_tick = Instant::now();
-                let secs = elapsed_secs;
-                let frames = frame_count;
+                let (secs, frames) = (elapsed_secs, frame_count);
                 args.app_handle.update(move |st, _| {
                     st.elapsed_secs = secs;
                     st.frame_count = frames;
@@ -741,22 +785,49 @@ fn run_recording_thread(
     }
 
     let should_save = save_on_stop.load(Ordering::Acquire) && frame_count > 0;
-    match encoder {
+    finalize_recording_output(
+        encoder,
+        should_save,
+        (rec_w, rec_h),
+        (src_w, src_h),
+        elapsed_secs,
+        preview_frame.as_ref(),
+        &args,
+    );
+}
+
+fn finalize_recording_output(
+    encoder: ActiveEncoder,
+    should_save: bool,
+    mp4_dims: (u32, u32),
+    gif_dims: (u32, u32),
+    elapsed_secs: f32,
+    preview_frame: Option<&RgbaBuffer>,
+    args: &RecordThreadArgs,
+) {
+    let saved = match encoder {
         ActiveEncoder::Mp4(enc, path) => {
             if should_save {
-                if enc.finish().is_ok() {
-                    (args.on_saved)(path, rec_w, rec_h, elapsed_secs);
-                }
+                enc.finish().ok().map(|()| (path, false, mp4_dims.0, mp4_dims.1))
             } else {
                 drop(enc);
                 let _ = std::fs::remove_file(&path);
+                None
             }
         }
         ActiveEncoder::Gif(enc, path) => {
-            if should_save && enc.save_gif(&path).is_ok() {
-                (args.on_saved)(path, src_w, src_h, elapsed_secs);
+            if should_save {
+                enc.save_gif(&path).ok().map(|()| (path, true, gif_dims.0, gif_dims.1))
+            } else {
+                None
             }
         }
+    };
+    if let Some((path, is_gif, w, h)) = saved {
+        if persist_recording_history(preview_frame, &path, is_gif, w, h, elapsed_secs, args.history_limit) {
+            (args.on_history_changed)();
+        }
+        (args.on_saved)(path, w, h, elapsed_secs);
     }
 }
 
@@ -920,4 +991,36 @@ fn record_host_view(state: &ShotRecordState, _cx: &mut Cx<ShotRecordState>) -> E
             }
         })
         .child(shot_record_view(state))
+}
+
+#[cfg(test)]
+mod tests {
+    use shell_capture::default_save_directory;
+
+    use super::*;
+
+    #[test]
+    fn resolve_record_save_directory_prefers_record_dir_then_shot_dir_then_default() {
+        let mut prefs = NanoShotPreferences::default();
+        assert_eq!(resolve_record_save_directory(&prefs), default_save_directory());
+
+        prefs.save_directory = r"D:\Screenshots".to_owned();
+        assert_eq!(
+            resolve_record_save_directory(&prefs),
+            PathBuf::from(r"D:\Screenshots")
+        );
+
+        prefs.record_save_directory = r"E:\Videos\NanoShot".to_owned();
+        assert_eq!(
+            resolve_record_save_directory(&prefs),
+            PathBuf::from(r"E:\Videos\NanoShot")
+        );
+    }
+
+    #[test]
+    fn bgra_to_rgba_buffer_swaps_channels_with_opaque_alpha() {
+        let bgra = [30u8, 20, 10, 0, 60, 50, 40, 128];
+        let rgba = bgra_to_rgba_buffer(&bgra, 2, 1).expect("convert 2x1 bgra");
+        assert_eq!(rgba.pixels, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    }
 }

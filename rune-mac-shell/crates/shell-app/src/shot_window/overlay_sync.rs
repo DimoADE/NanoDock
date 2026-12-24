@@ -1,20 +1,21 @@
 //! Overlay UI state synchronization, incremental annotation rendering, history persistence,
 //! and synthetic re-edit canvas construction for `OverlaySessionHost`.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use rune::{AppHandle, TextEdit};
 use shell_capture::{
-    AnnotationItem, CapturedMonitor, ColorHistoryStore, EyedropperSample, RgbaBuffer,
-    SelectionRect, ShotHistoryStore, VirtualCanvas,
+    AnnotationItem, CapturedMonitor, ColorHistoryStore, EyedropperSample, MAX_HISTORY_ENTRIES,
+    RgbaBuffer, SelectionRect, ShotHistoryStore, VirtualCanvas, default_save_directory,
 };
 use shell_compositor::set_shell_overlay_fullscreen_hidden;
 use shell_ui::UiLocale;
 use shell_ui::shot::{
     ShotCallbacks, ShotLoupeState, ShotOcrState, ShotOverlayState, ShotPhase,
 };
-use shell_win32::DisplayDescriptor;
+use shell_win32::{DisplayDescriptor, NanoShotPreferences};
 
 use super::annotation_draft::local_rect_phys_to_monitor_dip;
 use super::capture_bridge::{
@@ -55,6 +56,7 @@ pub(crate) fn build_initial_overlay_state(
             .selection
             .zip(session_state.selected_annotation_bounds_local())
             .and_then(|(sel, local_r)| local_rect_phys_to_monitor_dip(local_r, sel, mon)),
+        selected_annotation_tool: session_state.selected_annotation_tool(),
         annotation_hovered: session_state.hovered_annotation_id.is_some(),
         annotation_dragging: session_state.is_dragging_annotation(),
         snap_rect: None,
@@ -136,6 +138,7 @@ pub(crate) fn sync_all_monitors_ui(
     let annotation_count = sess.state.doc.items().len();
     let selection_phys = sess.state.selection;
     let selected_ann_local = sess.state.selected_annotation_bounds_local();
+    let selected_annotation_tool = sess.state.selected_annotation_tool();
     let annotation_hovered = sess.state.hovered_annotation_id.is_some();
     let annotation_dragging = sess.state.is_dragging_annotation();
     let snap_hmon = sess.state.snap_monitor_hmon;
@@ -207,6 +210,7 @@ pub(crate) fn sync_all_monitors_ui(
             st.phase = phase;
             st.selection = mon_sel;
             st.selected_annotation_rect = mon_ann_sel;
+            st.selected_annotation_tool = selected_annotation_tool;
             st.annotation_hovered = annotation_hovered;
             st.annotation_dragging = annotation_dragging;
             st.snap_rect = mon_snap;
@@ -303,6 +307,66 @@ pub(crate) fn persist_history(
     } else if let Ok(orig) = store.save_entry_with_meta(base, &[], Some(source_app), None) {
         let _ = store.save_entry_with_meta(base, items, Some(source_app), Some(&orig.id));
     }
+}
+
+/// Persists a completed MP4/GIF screen recording entry (thumbnail + external path metadata) into
+/// `ShotHistoryStore`. Returns `true` when an entry was written.
+pub(crate) fn persist_recording_history(
+    preview_frame: Option<&RgbaBuffer>,
+    media_path: &Path,
+    is_gif: bool,
+    width: u32,
+    height: u32,
+    elapsed_secs: f32,
+    history_limit: u32,
+) -> bool {
+    if history_limit == 0 {
+        return false;
+    }
+    let fallback;
+    let frame = match preview_frame {
+        Some(f) if !f.is_empty() => f,
+        _ => {
+            fallback = RgbaBuffer::new_filled(4, 4, [24, 26, 34, 255]);
+            &fallback
+        }
+    };
+    let root = ShotHistoryStore::default_store().root_dir().to_path_buf();
+    let limit = history_limit.min(MAX_HISTORY_ENTRIES as u32) as usize;
+    let store = ShotHistoryStore::with_dir_and_limit(root, limit);
+    store
+        .save_recording_entry(frame, media_path, is_gif, width, height, elapsed_secs, None)
+        .is_ok()
+}
+
+/// Resolves the effective recording output directory from [`NanoShotPreferences`]:
+/// prefers `record_save_directory`, falls back to `save_directory`, then `default_save_directory()`.
+pub(crate) fn resolve_record_save_directory(prefs: &NanoShotPreferences) -> PathBuf {
+    prefs
+        .effective_record_save_dir()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_save_directory)
+}
+
+/// Converts a top-down BGRA frame buffer into an opaque RGBA [`RgbaBuffer`] for thumbnailing.
+pub(crate) fn bgra_to_rgba_buffer(bgra: &[u8], width: u32, height: u32) -> Option<RgbaBuffer> {
+    let need = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if need == 0 || bgra.len() < need {
+        return None;
+    }
+    let mut rgba = vec![0u8; need];
+    for (src, dst) in bgra[..need]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    RgbaBuffer::from_raw(width, height, rgba)
 }
 
 /// Builds a synthetic single-monitor [`VirtualCanvas`] centered around `base` so historical or

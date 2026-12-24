@@ -77,11 +77,18 @@ impl FilesEngine {
                 let res = copy_items(task_id, &sources, &dest_dir, policy, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
-                let ok = res.is_ok();
-                finish_transfer_task(task_id, TransferKind::Copy, res, &undo, &cancels, &tx, &wake);
-                if ok {
-                    emit_affected_dirs(affected, &tx, &wake);
-                }
+                finish_transfer_task(
+                    task_id,
+                    TransferKind::Copy,
+                    res,
+                    Vec::new(),
+                    Some(dest_dir),
+                    &undo,
+                    &cancels,
+                    &tx,
+                    &wake,
+                );
+                emit_affected_dirs(affected, &tx, &wake);
             });
         task_id
     }
@@ -99,7 +106,8 @@ impl FilesEngine {
         let undo = Arc::clone(&self.undo_stack);
         let cancels = Arc::clone(&self.task_cancels);
 
-        let mut affected = collect_parent_dirs(&sources);
+        let source_dirs = collect_parent_dirs(&sources);
+        let mut affected = source_dirs.clone();
         affected.push(dest_dir.clone());
         let _ = thread::Builder::new()
             .name("nanofiles-move".into())
@@ -108,11 +116,18 @@ impl FilesEngine {
                 let res = move_items(task_id, &sources, &dest_dir, policy, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
-                let ok = res.is_ok();
-                finish_transfer_task(task_id, TransferKind::Move, res, &undo, &cancels, &tx, &wake);
-                if ok {
-                    emit_affected_dirs(affected, &tx, &wake);
-                }
+                finish_transfer_task(
+                    task_id,
+                    TransferKind::Move,
+                    res,
+                    source_dirs,
+                    Some(dest_dir),
+                    &undo,
+                    &cancels,
+                    &tx,
+                    &wake,
+                );
+                emit_affected_dirs(affected, &tx, &wake);
             });
         task_id
     }
@@ -174,7 +189,15 @@ impl FilesEngine {
                 match res {
                     Ok(_) => emit_affected_dirs(affected, &tx, &wake),
                     Err(err) if err.kind() != io::ErrorKind::Interrupted => {
-                        emit_transfer_error(task_id, TransferKind::PermanentDelete, err, &tx, &wake);
+                        emit_transfer_error(
+                            task_id,
+                            TransferKind::PermanentDelete,
+                            err,
+                            affected,
+                            None,
+                            &tx,
+                            &wake,
+                        );
                     }
                     Err(_) => {}
                 }
@@ -203,7 +226,15 @@ impl FilesEngine {
                 match res {
                     Ok(_) => emit_affected_dirs(affected, &tx, &wake),
                     Err(err) if err.kind() != io::ErrorKind::Interrupted => {
-                        emit_transfer_error(task_id, TransferKind::ExtractArchive, err, &tx, &wake);
+                        emit_transfer_error(
+                            task_id,
+                            TransferKind::ExtractArchive,
+                            err,
+                            Vec::new(),
+                            Some(dest_dir),
+                            &tx,
+                            &wake,
+                        );
                     }
                     Err(_) => {}
                 }
@@ -232,7 +263,15 @@ impl FilesEngine {
                 match res {
                     Ok(_) => emit_affected_dirs(affected, &tx, &wake),
                     Err(err) if err.kind() != io::ErrorKind::Interrupted => {
-                        emit_transfer_error(task_id, TransferKind::CreateZip, err, &tx, &wake);
+                        emit_transfer_error(
+                            task_id,
+                            TransferKind::CreateZip,
+                            err,
+                            Vec::new(),
+                            output_zip.parent().map(Path::to_path_buf),
+                            &tx,
+                            &wake,
+                        );
                     }
                     Err(_) => {}
                 }
@@ -395,10 +434,13 @@ impl FilesEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_transfer_task(
     task_id: u64,
     kind: TransferKind,
     res: io::Result<UndoRecord>,
+    source_dirs: Vec<PathBuf>,
+    dest_dir: Option<PathBuf>,
     undo: &Arc<Mutex<UndoStack>>,
     cancels: &Arc<Mutex<HashMap<u64, CancelToken>>>,
     tx: &mpsc::Sender<FilesEvent>,
@@ -415,7 +457,7 @@ fn finish_transfer_task(
         }
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-        Err(err) => emit_transfer_error(task_id, kind, err, tx, wake),
+        Err(err) => emit_transfer_error(task_id, kind, err, source_dirs, dest_dir, tx, wake),
     }
     if let Ok(mut map) = cancels.lock() {
         map.remove(&task_id);
@@ -426,11 +468,16 @@ fn emit_transfer_error(
     task_id: u64,
     kind: TransferKind,
     err: io::Error,
+    source_dirs: Vec<PathBuf>,
+    dest_dir: Option<PathBuf>,
     tx: &mpsc::Sender<FilesEvent>,
     wake: &Option<FilesWakeCallback>,
 ) {
     let mut progress = TransferProgress::started(task_id, kind, 0, 0);
     progress.finished = true;
+    progress.failed_or_skipped = true;
+    progress.source_dirs = source_dirs;
+    progress.dest_dir = dest_dir;
     progress.error = Some(err.to_string());
     emit(tx, wake, FilesEvent::TransferUpdated(progress));
 }

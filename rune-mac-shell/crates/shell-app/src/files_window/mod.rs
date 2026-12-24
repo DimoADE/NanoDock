@@ -13,9 +13,12 @@ mod windows;
 mod routing;
 mod scenes;
 mod sidebar;
+mod transfer_sync;
 mod workspace;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transfer_sync_tests;
 
 pub use host::window_spec;

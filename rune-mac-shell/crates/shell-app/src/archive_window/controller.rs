@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rune::{AppHandle, WindowHandle};
-use shell_archive::codecs::open_archive;
+use shell_archive::codecs::open_archive_with_external;
 use shell_archive::crypto::DpapiPasswordVault;
 use shell_archive::encoding::redecode_index;
 use shell_archive::ops::ArchiveTaskQueue;
@@ -307,7 +307,8 @@ impl ArchiveWindowController {
             return Ok(index);
         }
         let password = self.tab_passwords.get(path).map(String::as_str);
-        open_archive(path, password, self.locale.code()).map(Arc::new)
+        let ext7z = self.prefs.external_7z_path.as_deref().map(Path::new);
+        open_archive_with_external(path, password, self.locale.code(), ext7z).map(Arc::new)
     }
 
     pub fn dispatch_host_command(&mut self, cmd: ArchiveHostCommand, self_weak: &Weak<Mutex<Self>>) {
@@ -482,9 +483,10 @@ impl ArchiveWindowController {
 
     pub fn open_archive(&mut self, path: PathBuf, explicit_password: Option<String>) {
         let locale_tag = self.locale.code();
+        let ext7z = self.prefs.external_7z_path.as_deref().map(Path::new);
         let initial_pw = explicit_password.or_else(|| self.tab_passwords.get(&path).cloned());
         let mut used_pw = initial_pw.clone();
-        let mut opened = open_archive(&path, initial_pw.as_deref(), locale_tag);
+        let mut opened = open_archive_with_external(&path, initial_pw.as_deref(), locale_tag, ext7z);
 
         if matches!(
             opened,
@@ -493,7 +495,7 @@ impl ArchiveWindowController {
             && self.prefs.auto_try_saved_passwords
         {
             for secret in self.vault.auto_try_secrets() {
-                if let Ok(idx) = open_archive(&path, Some(&secret), locale_tag) {
+                if let Ok(idx) = open_archive_with_external(&path, Some(&secret), locale_tag, ext7z) {
                     used_pw = Some(secret);
                     opened = Ok(idx);
                     break;
@@ -624,14 +626,15 @@ impl ArchiveWindowController {
                 use_count: 0,
             })
             .collect();
-        let exts = if self.prefs.associated_extensions.is_empty() {
-            DEFAULT_ARCHIVE_EXTENSIONS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect::<Vec<_>>()
-        } else {
-            self.prefs.associated_extensions.clone()
-        };
+        let mut exts: Vec<String> = DEFAULT_ARCHIVE_EXTENSIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        for ext in &self.prefs.associated_extensions {
+            if !exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                exts.push(ext.clone());
+            }
+        }
         let assoc_chips: Vec<AssocExtChip> = win_assoc::query_association_status(&exts)
             .into_iter()
             .map(|st| AssocExtChip {

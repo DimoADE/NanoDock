@@ -61,6 +61,7 @@ pub(crate) fn island_prefs_to_gallery_settings(
         monitor_policy: island.monitor_policy,
         expand_trigger: island.expand_trigger,
         hover_expand_delay_ms: island.hover_expand_delay_ms,
+        wheel_switch_enabled: island.wheel_switch_enabled,
         auto_hide: island.auto_hide,
         auto_hide_delay_secs: island.auto_hide_delay_secs,
         hide_in_fullscreen: island.hide_in_fullscreen,
@@ -143,6 +144,7 @@ pub(crate) fn apply_gallery_settings_to_island_prefs(
     island.monitor_policy = next.monitor_policy;
     island.expand_trigger = next.expand_trigger;
     island.hover_expand_delay_ms = next.hover_expand_delay_ms;
+    island.wheel_switch_enabled = next.wheel_switch_enabled;
     island.auto_hide = next.auto_hide;
     island.auto_hide_delay_secs = next.auto_hide_delay_secs;
     island.hide_in_fullscreen = next.hide_in_fullscreen;
@@ -448,6 +450,7 @@ mod tests {
             monitor_policy: 1,
             expand_trigger: 1,
             hover_expand_delay_ms: 420,
+            wheel_switch_enabled: true,
             auto_hide: true,
             auto_hide_delay_secs: 14,
             hide_in_fullscreen: false,

@@ -66,7 +66,12 @@ pub fn files_view(state: &NanoFilesState, cx: &mut Cx<NanoFilesState>) -> El {
     };
     let header_h = top_tabs_h + NANOFILES_TOOLBAR_HEIGHT_DIP + NANOFILES_COMMAND_BAR_HEIGHT_DIP;
 
-    let sidebar_el = (!state.sidebar_collapsed).then(|| build_sidebar(state, &theme, &colors));
+    let sidebar_el = if state.sidebar_collapsed {
+        state.drop_bounds.clear_sidebar();
+        None
+    } else {
+        Some(build_sidebar(state, &theme, &colors))
+    };
     let toolbar_el = build_toolbar(state, &theme, &colors);
     let show_commands = !state.active_tab().is_some_and(|t| t.is_home);
 
@@ -377,52 +382,101 @@ fn build_single_pane(
 
     if state.active_pane == pane_idx
         && let Some(tab) = state.active_tab()
-        && let Some((generation, _)) = tab.pending_reveal.as_ref()
     {
-        let generation = *generation;
-        let tab_id = tab.id;
-        let index = tab.focused_index.unwrap_or_default();
-        let (key, row, stride) = match state.view_mode {
-            FilesViewMode::List => (
-                format!("nanofiles-list-scroll-p{pane_idx}"),
-                index,
-                super::list_row_height_dip(state.compact_rows),
-            ),
-            FilesViewMode::Grid => (
-                format!("nanofiles-grid-scroll-p{pane_idx}"),
-                index / super::content_grid::grid_columns(pane_w),
-                super::content_grid::GRID_ROW_STRIDE_DIP,
-            ),
-            FilesViewMode::Columns => (
-                format!("nanofiles-col-p{pane_idx}-0"),
-                index,
-                super::content_columns::MILLER_ROW_STRIDE_DIP,
-            ),
-        };
-        let offset = (row as f32 * stride - (viewport_h - stride) / 2.0).max(0.0);
-        // The directory may finish loading before the first native window is ready.
-        // Only acknowledge after the matching pane has mounted.
-        pane_col = pane_col.child(
-            el().key(format!("nanofiles-reveal-{tab_id}-{generation}"))
-                .absolute(0.0, 0.0)
-                .size(0.0, 0.0)
-                .on_mount(move |st: &mut NanoFilesState, tx: &mut Tx| {
-                    if let Some(tab) = st.active_tab_mut()
-                        && tab.id == tab_id
-                        && let Some((id, reply)) = tab.pending_reveal.take()
-                    {
-                        if id == generation {
-                            tab.scroll_offset = offset;
-                            tx.scroll_to_instant(key.clone(), 0.0, offset);
-                            let _ = reply.try_send(true);
-                        } else {
-                            tab.pending_reveal = Some((id, reply));
+        if let Some((generation, _)) = tab.pending_reveal.as_ref() {
+            let generation = *generation;
+            let tab_id = tab.id;
+            let index = tab.focused_index.unwrap_or_default();
+            let (key, offset, _, _, _) =
+                scroll_target_for_index(state, pane_idx, tab, index, pane_w, viewport_h);
+            // The directory may finish loading before the first native window is ready.
+            // Only acknowledge after the matching pane has mounted.
+            pane_col = pane_col.child(
+                el().key(format!("nanofiles-reveal-{tab_id}-{generation}"))
+                    .absolute(0.0, 0.0)
+                    .size(0.0, 0.0)
+                    .on_mount(move |st: &mut NanoFilesState, tx: &mut Tx| {
+                        if let Some(tab) = st.active_tab_mut()
+                            && tab.id == tab_id
+                            && let Some((id, reply)) = tab.pending_reveal.take()
+                        {
+                            if id == generation {
+                                tab.scroll_offset = offset;
+                                tx.scroll_to_instant(key.clone(), 0.0, offset);
+                                let _ = reply.try_send(true);
+                            } else {
+                                tab.pending_reveal = Some((id, reply));
+                            }
                         }
-                    }
-                }),
-        );
+                    }),
+            );
+        } else if let Some((nonce, index)) = tab.pending_scroll_to {
+            let tab_id = tab.id;
+            let (key, centered, item_top, item_bottom, visible_h) =
+                scroll_target_for_index(state, pane_idx, tab, index, pane_w, viewport_h);
+            pane_col = pane_col.child(
+                el().key(format!("nanofiles-scroll-to-{tab_id}-{nonce}"))
+                    .absolute(0.0, 0.0)
+                    .size(0.0, 0.0)
+                    .on_mount(move |st: &mut NanoFilesState, tx: &mut Tx| {
+                        if let Some(tab) = st.active_tab_mut()
+                            && tab.id == tab_id
+                            && tab.pending_scroll_to == Some((nonce, index))
+                        {
+                            tab.pending_scroll_to = None;
+                            let cur_top = tab.scroll_offset.max(0.0);
+                            let cur_bottom = cur_top + visible_h;
+                            if item_top < cur_top || item_bottom > cur_bottom {
+                                tab.scroll_offset = centered;
+                                tx.scroll_to_instant(key.clone(), 0.0, centered);
+                            }
+                        }
+                    }),
+            );
+        }
     }
     pane_col.child(content)
+}
+
+fn scroll_target_for_index(
+    state: &NanoFilesState,
+    pane_idx: usize,
+    tab: &super::model::FilesTabState,
+    index: usize,
+    pane_w: f32,
+    viewport_h: f32,
+) -> (String, f32, f32, f32, f32) {
+    let (key, row, stride, visible_h) = match state.view_mode {
+        FilesViewMode::List => (
+            format!("nanofiles-list-scroll-p{pane_idx}"),
+            index,
+            super::list_row_height_dip(state.compact_rows),
+            (viewport_h - super::model::NANOFILES_LIST_HEADER_HEIGHT_DIP).max(1.0),
+        ),
+        FilesViewMode::Grid => (
+            format!("nanofiles-grid-scroll-p{pane_idx}"),
+            index / super::content_grid::grid_columns(pane_w),
+            super::content_grid::GRID_ROW_STRIDE_DIP,
+            viewport_h.max(1.0),
+        ),
+        FilesViewMode::Columns => {
+            let active_col = tab
+                .column_levels
+                .iter()
+                .position(|lvl| lvl.path.eq_ignore_ascii_case(&tab.path))
+                .unwrap_or(0);
+            (
+                format!("nanofiles-col-p{pane_idx}-{active_col}"),
+                index,
+                super::content_columns::MILLER_ROW_STRIDE_DIP,
+                viewport_h.max(1.0),
+            )
+        }
+    };
+    let item_top = row as f32 * stride;
+    let item_bottom = item_top + stride;
+    let centered = (item_top - (visible_h - stride) / 2.0).max(0.0);
+    (key, centered, item_top, item_bottom, visible_h)
 }
 
 /// Global keyboard shortcut handler for NanoFiles windows.
@@ -522,6 +576,7 @@ fn handle_escape_shortcut(state: &mut NanoFilesState, tx: &mut Tx) -> bool {
         tx.cancel_pointer();
         state.internal_drag = None;
         state.group_hover = None;
+        state.sidebar_drop_hover_path = None;
         state.shelf_drag_hover = false;
         return true;
     }

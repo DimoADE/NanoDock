@@ -5,8 +5,18 @@ use serde::{Deserialize, Serialize};
 use super::annotation::AnnotationItem;
 use super::canvas::RgbaBuffer;
 
-/// Metadata persisted in the shot history index for each saved screenshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Media kind persisted in a NanoShot history entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryMediaKind {
+    #[default]
+    Image,
+    Video,
+    Gif,
+}
+
+/// Metadata persisted in the shot history index for each saved screenshot or recording.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntryMeta {
     pub id: String,
     pub created_unix_ms: u64,
@@ -22,6 +32,15 @@ pub struct HistoryEntryMeta {
     /// Parent screenshot ID when this entry is an annotated image derived from a base capture.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// Media kind (`Image` by default for backward compatibility with existing `index.json`).
+    #[serde(default)]
+    pub media_kind: HistoryMediaKind,
+    /// External absolute path to the saved MP4/GIF recording file (`None` for screenshots).
+    #[serde(default)]
+    pub media_path: Option<String>,
+    /// Recording duration in seconds (`0.0` for static screenshots).
+    #[serde(default)]
+    pub duration_secs: f32,
 }
 
 impl HistoryEntryMeta {
@@ -29,6 +48,12 @@ impl HistoryEntryMeta {
     #[must_use]
     pub fn is_annotated_image(&self) -> bool {
         self.parent_id.is_some()
+    }
+
+    /// Returns `true` when this history entry represents a recorded MP4 video or GIF.
+    #[must_use]
+    pub const fn is_recording(&self) -> bool {
+        !matches!(self.media_kind, HistoryMediaKind::Image)
     }
 }
 

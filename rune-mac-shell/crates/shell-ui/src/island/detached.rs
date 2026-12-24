@@ -127,7 +127,7 @@ impl DetachedIslandState {
             hub_summary: None,
             hub: shell_island_core::IslandHubSnapshot::default(),
             enabled_catalog_cards: Vec::new(),
-            show_lyrics_panel: true,
+            show_lyrics_panel: false,
             media_volume_open: false,
             media_lyric_font_size: 12,
             media_lyric_offset_ms: 0,

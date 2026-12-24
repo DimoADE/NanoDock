@@ -34,6 +34,7 @@ pub(crate) fn prefs_to_ui_config(prefs: &NanoIslandPreferences) -> NanoIslandCon
         scale_percent: 100,
         expand_trigger: IslandExpandTrigger::from_pref(prefs.expand_trigger),
         hover_expand_delay_ms: prefs.hover_expand_delay_ms.clamp(100, 800),
+        wheel_switch_enabled: prefs.wheel_switch_enabled,
         auto_hide: prefs.auto_hide,
         auto_hide_delay_secs: prefs.auto_hide_delay_secs.clamp(2, 30),
         hide_in_fullscreen: prefs.hide_in_fullscreen,

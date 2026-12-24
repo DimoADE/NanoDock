@@ -23,7 +23,10 @@ use shell_island_core::{AiProviderKind, CalendarProviderKind, MailProviderKind};
 use crate::{UiLocale, colors::island_rgb_color};
 
 use super::{
-    gallery_island::{GalleryIslandAction, calendar_provider_name},
+    gallery_island::{
+        AiAccountDraft, AiProviderConnectMode, GalleryIslandAction, calendar_provider_name,
+    },
+    gallery_island_mail_help::render_mail_provider_guide_row,
     gallery_window::Gallery,
 };
 
@@ -183,7 +186,7 @@ pub(super) fn mac_preset_grid_row<T: Copy + PartialEq + 'static>(
                         .color(if active { Color::WHITE } else { pal.label_primary })
                         .truncate(),
                 );
-            if theme.high_contrast && !active {
+            if (theme.high_contrast || theme.reduce_transparency) && !active {
                 chip = chip.border(theme.hairline_dip(), pal.label_quaternary);
             }
             line = line.child(chip);
@@ -354,12 +357,13 @@ fn account_summary_form_row(
 }
 
 fn empty_accounts_custom_row(message: &str, theme: &MacTheme) -> El {
-    row()
+    col()
         .w_full()
         .px(FORM_HORIZONTAL_INSET_DIP)
         .py(10.0)
         .child(
             text(message.to_owned())
+                .w_full()
                 .font(MacTypography::style(MacTextRole::Subheadline, false))
                 .color(theme.palette().label_secondary)
                 .wrap(),
@@ -434,7 +438,7 @@ fn render_mail_connect_section(s: &Gallery, theme: &MacTheme) -> El {
         (loc(locale, "腾讯企业邮", "騰訊企業郵", "Exmail"), MailProviderKind::TencentExmail),
         (loc(locale, "自定义 IMAP", "自訂 IMAP", "Custom"), MailProviderKind::CustomImap),
     ];
-    let mut form = MacGroupedForm::new()
+    let form = MacGroupedForm::new()
         .key("island-mail-connect-card")
         .header(loc(locale, "快捷接入邮箱", "快速接入信箱", "Quick Connect Mailbox"))
         .custom_row(mac_preset_grid_row(
@@ -447,20 +451,8 @@ fn render_mail_connect_section(s: &Gallery, theme: &MacTheme) -> El {
             },
             theme,
             |g, p| g.island_studio.mail_draft.apply_provider_preset(p),
-        ));
-
-    if draft.provider.requires_oauth2() {
-        form = form.custom_row(
-            row().w_full().px(FORM_HORIZONTAL_INSET_DIP).py(8.0).child(config_info_card(
-                "island-mail-outlook-oauth-tip",
-                &MacIcon::EXCLAMATION_TRIANGLE,
-                catalog_accent_color([245, 158, 11], theme.dark),
-                loc(locale, "Outlook / Microsoft 365 接入说明", "Outlook / Microsoft 365 接入說明", "Outlook / Microsoft 365 Note"),
-                loc(locale, "微软个人与组织账号已停用基础密码登录；请在 Microsoft 账号安全中心开启应用密码或使用 OAuth2 令牌接入。", "微軟個人與組織帳號已停用基本密碼登入；請於 Microsoft 帳號安全中心啟用應用程式密碼或使用 OAuth2 權杖。", "Microsoft accounts require OAuth2 or an App Password instead of a regular sign-in password."),
-                theme,
-            )),
-        );
-    }
+        ))
+        .custom_row(render_mail_provider_guide_row(draft.provider, locale, theme));
 
     form.row(mac_text_field_row(
         TextFieldRowSpec { key: "island-mail-input-email", label: loc(locale, "邮箱地址", "信箱地址", "Email"), subtitle: None, edit: &draft.email, placeholder: "name@example.com", width: FIELD_WIDTH_DIP },
@@ -713,7 +705,12 @@ fn render_ai_accounts_section(s: &Gallery, theme: &MacTheme) -> El {
         ));
     if s.island_studio.ai_accounts.is_empty() {
         form = form.custom_row(empty_accounts_custom_row(
-            loc(locale, "已自动探测本地 Claude / Codex / Antigravity 缓存；也可在下方手动接入 API Key 或中转站。", "已自動偵測本機 Claude / Codex / Antigravity 快取；也可在下方手動接入 API Key 或中轉站。", "Local Claude/Codex/Antigravity caches are auto-detected; add manual API keys or relays below."),
+            loc(
+                locale,
+                "将自动探测本机 Claude / Codex / Antigravity / Kiro 订阅缓存；也可在下方按「本地订阅 / 官方套餐 / 中转站」手动添加。",
+                "將自動偵測本機 Claude / Codex / Antigravity / Kiro 訂閱快取；也可在下方依「本機訂閱 / 官方方案 / 中轉站」手動新增。",
+                "Local Claude / Codex / Antigravity / Kiro subscriptions are auto-detected; add subscriptions, official plans, or relays below.",
+            ),
             theme,
         ));
     } else {
@@ -741,48 +738,181 @@ fn render_ai_accounts_section(s: &Gallery, theme: &MacTheme) -> El {
     form.build(theme)
 }
 
+fn ai_provider_mode_hint(provider: AiProviderKind, locale: UiLocale) -> &'static str {
+    match AiAccountDraft::connect_mode(provider) {
+        AiProviderConnectMode::LocalSubscription => match provider {
+            AiProviderKind::Antigravity => loc(
+                locale,
+                "免填密钥：自动调用本机 Antigravity CLI 或只读状态缓存获取实时额度与重置倒计时。",
+                "免填金鑰：自動呼叫本機 Antigravity CLI 或唯讀狀態快取取得即時額度與重置倒數。",
+                "No API key needed: reads local Antigravity CLI status or cache automatically.",
+            ),
+            AiProviderKind::Kiro => loc(
+                locale,
+                "免填密钥：自动只读识别 Kiro 本地登录缓存与套餐/赠送点数明细。",
+                "免填金鑰：自動唯讀識別 Kiro 本機登入快取與方案/贈送點數明細。",
+                "No API key needed: reads local Kiro login cache and credit breakdown.",
+            ),
+            _ => loc(
+                locale,
+                "免填密钥与地址：自动只读本机客户端或 CLI 的订阅登录缓存，展示 5 小时/周限额与重置倒计时。",
+                "免填金鑰與位址：自動唯讀本機用戶端或 CLI 的訂閱登入快取，顯示 5 小時/週限額與重置倒數。",
+                "No API key or BaseURL needed: reads local desktop/CLI subscription cache automatically.",
+            ),
+        },
+        AiProviderConnectMode::OfficialApiKey => loc(
+            locale,
+            "使用官方接口查询套餐余量或账户余额，无需填写 BaseURL；密钥仅通过 Windows 凭据管理器加密保存。",
+            "使用官方介面查詢方案餘量或帳戶餘額，無需填寫 BaseURL；金鑰僅透過 Windows 憑證管理員加密儲存。",
+            "Queries the built-in official billing/plan endpoint — no BaseURL needed; key is stored encrypted.",
+        ),
+        AiProviderConnectMode::CustomRelay => loc(
+            locale,
+            "兼容 One API / New API / Sub2API 等中转站余额查询接口，请填写中转站地址与令牌。",
+            "相容 One API / New API / Sub2API 等中轉站餘額查詢介面，請填寫中轉站位址與權杖。",
+            "Supports One API / New API / Sub2API compatible relay balance endpoints.",
+        ),
+    }
+}
+
+fn render_ai_provider_grid_row(
+    mode: AiProviderConnectMode,
+    current: AiProviderKind,
+    locale: UiLocale,
+    theme: &MacTheme,
+) -> Option<El> {
+    match mode {
+        AiProviderConnectMode::LocalSubscription => {
+            let sub_providers: [(&'static str, AiProviderKind); 9] = [
+                ("Claude", AiProviderKind::Claude),
+                ("Codex", AiProviderKind::Codex),
+                ("Antigravity", AiProviderKind::Antigravity),
+                ("Kiro", AiProviderKind::Kiro),
+                ("Gemini", AiProviderKind::Gemini),
+                ("Kimi", AiProviderKind::Kimi),
+                ("WorkBuddy", AiProviderKind::WorkBuddy),
+                (loc(locale, "豆包", "豆包", "Doubao"), AiProviderKind::Doubao),
+                ("Grok", AiProviderKind::GrokBot),
+            ];
+            Some(mac_preset_grid_row(
+                PresetGridSpec {
+                    key_prefix: "island-ai-provider",
+                    title: loc(locale, "订阅服务", "訂閱服務", "Subscription"),
+                    options: &sub_providers,
+                    current,
+                    per_row: 3,
+                },
+                theme,
+                |g, p| g.island_studio.ai_draft.apply_provider_preset(p),
+            ))
+        }
+        AiProviderConnectMode::OfficialApiKey => {
+            let official_providers: [(&'static str, AiProviderKind); 4] = [
+                ("GLM Coding", AiProviderKind::GlmCodingPlan),
+                ("MiniMax Coding", AiProviderKind::MiniMaxCodingPlan),
+                ("DeepSeek", AiProviderKind::DeepSeek),
+                ("OpenCode Go", AiProviderKind::OpenCodeGo),
+            ];
+            Some(mac_preset_grid_row(
+                PresetGridSpec {
+                    key_prefix: "island-ai-provider",
+                    title: loc(locale, "官方服务商", "官方服務商", "Official Provider"),
+                    options: &official_providers,
+                    current,
+                    per_row: 2,
+                },
+                theme,
+                |g, p| g.island_studio.ai_draft.apply_provider_preset(p),
+            ))
+        }
+        AiProviderConnectMode::CustomRelay => None,
+    }
+}
+
 fn render_ai_connect_section(s: &Gallery, theme: &MacTheme) -> El {
     let draft = &s.island_studio.ai_draft;
     let locale = s.locale;
-    let providers: [(&'static str, AiProviderKind); 9] = [
-        ("Claude", AiProviderKind::Claude),
-        ("Codex", AiProviderKind::Codex),
-        ("Gemini", AiProviderKind::Gemini),
-        ("DeepSeek", AiProviderKind::DeepSeek),
-        ("Kimi", AiProviderKind::Kimi),
-        ("GLM", AiProviderKind::GlmCodingPlan),
-        ("MiniMax", AiProviderKind::MiniMaxCodingPlan),
-        ("Antigravity", AiProviderKind::Antigravity),
-        (loc(locale, "自定义中转站", "自訂中轉站", "Custom Relay"), AiProviderKind::RelayCustom),
+    let mode = draft.current_connect_mode();
+    let mode_options = [
+        (loc(locale, "本地订阅", "本機訂閱", "Subscription"), AiProviderConnectMode::LocalSubscription),
+        (loc(locale, "官方套餐", "官方方案", "Official Plan"), AiProviderConnectMode::OfficialApiKey),
+        (loc(locale, "中转站", "中轉站", "Relay"), AiProviderConnectMode::CustomRelay),
     ];
-    MacGroupedForm::new()
+
+    let mut form = MacGroupedForm::new()
         .key("island-ai-connect-card")
-        .header(loc(locale, "快捷接入 AI 账号", "快速接入 AI 帳號", "Quick Connect AI Account"))
-        .custom_row(mac_preset_grid_row(
-            PresetGridSpec {
-                key_prefix: "island-ai-provider",
-                title: loc(locale, "AI 服务商", "AI 服務商", "AI Provider"),
-                options: &providers,
-                current: draft.provider,
-                per_row: 3,
+        .header(loc(locale, "添加 AI 额度来源", "新增 AI 額度來源", "Add AI Quota Source"))
+        .row(mac_segmented_row(
+            SegmentedRowSpec {
+                key: "island-ai-mode-segment",
+                title: loc(locale, "接入方式", "接入方式", "Source Type"),
+                subtitle: None,
+                options: &mode_options,
+                current: mode,
             },
             theme,
-            |g, p| g.island_studio.ai_draft.apply_provider_preset(p),
+            |g, next_mode| g.island_studio.ai_draft.apply_connect_mode(next_mode),
+        ));
+
+    if let Some(grid_row) = render_ai_provider_grid_row(mode, draft.provider, locale, theme) {
+        form = form.custom_row(grid_row);
+    }
+
+    let label_placeholder = match mode {
+        AiProviderConnectMode::LocalSubscription => {
+            loc(locale, "例如：Claude Max 主号", "例如：Claude Max 主帳號", "e.g. Claude Max")
+        }
+        AiProviderConnectMode::OfficialApiKey => {
+            loc(locale, "例如：GLM Coding 套餐", "例如：GLM Coding 方案", "e.g. GLM Coding Plan")
+        }
+        AiProviderConnectMode::CustomRelay => {
+            loc(locale, "例如：主力中转站", "例如：主力中轉站", "e.g. Primary Relay")
+        }
+    };
+
+    form = form
+        .custom_row(empty_accounts_custom_row(
+            ai_provider_mode_hint(draft.provider, locale),
+            theme,
         ))
         .row(mac_text_field_row(
-            TextFieldRowSpec { key: "island-ai-input-label", label: loc(locale, "账号备注名", "帳號備註名", "Account Label"), subtitle: None, edit: &draft.label, placeholder: loc(locale, "例如：Claude Max 主号", "例如：Claude Max 主帳號", "e.g. Claude Max"), width: FIELD_WIDTH_DIP },
+            TextFieldRowSpec {
+                key: "island-ai-input-label",
+                label: loc(locale, "账号备注名", "帳號備註名", "Account Label"),
+                subtitle: None,
+                edit: &draft.label,
+                placeholder: label_placeholder,
+                width: FIELD_WIDTH_DIP,
+            },
             theme,
             |g| &mut g.island_studio.ai_draft.label,
-        ))
-        .row(mac_text_field_row(
-            TextFieldRowSpec { key: "island-ai-input-endpoint", label: loc(locale, "端点 URL", "端點 URL", "Endpoint URL"), subtitle: Some(loc(locale, "中转站 / 自托管可选", "中轉站 / 自託管選填", "Optional relay")), edit: &draft.endpoint_url, placeholder: "https://relay.example.com/v1/usage", width: FIELD_WIDTH_DIP },
+        ));
+
+    if mode == AiProviderConnectMode::CustomRelay {
+        form = form.row(mac_text_field_row(
+            TextFieldRowSpec {
+                key: "island-ai-input-endpoint",
+                label: loc(locale, "中转站 BaseURL", "中轉站 BaseURL", "Relay BaseURL"),
+                subtitle: Some(loc(locale, "One API / New API / Sub2API", "One API / New API / Sub2API", "One API / New API / Sub2API")),
+                edit: &draft.endpoint_url,
+                placeholder: "https://relay.example.com",
+                width: FIELD_WIDTH_DIP,
+            },
             theme,
             |g| &mut g.island_studio.ai_draft.endpoint_url,
-        ))
-        .row(mac_secure_field_row(
+        ));
+    }
+
+    if mode != AiProviderConnectMode::LocalSubscription {
+        let key_label = if mode == AiProviderConnectMode::OfficialApiKey {
+            loc(locale, "官方 API Key", "官方 API Key", "Official API Key")
+        } else {
+            loc(locale, "API Key / 令牌", "API Key / 權杖", "API Key / Token")
+        };
+        form = form.row(mac_secure_field_row(
             SecureFieldRowSpec {
                 key: "island-ai-input-key",
-                label: loc(locale, "API Key / 令牌", "API Key / 權杖", "API Key / Token"),
+                label: key_label,
                 edit: &draft.api_key,
                 placeholder: "sk-...",
                 revealed: draft.api_key_revealed,
@@ -790,19 +920,32 @@ fn render_ai_connect_section(s: &Gallery, theme: &MacTheme) -> El {
             theme,
             |g| &mut g.island_studio.ai_draft.api_key,
             |g| g.island_studio.ai_draft.toggle_api_key_revealed(),
-        ))
-        .row(mac_switch_row(
-            "island-ai-pin-switch",
-            loc(locale, "置顶到常驻胶囊栏", "釘選至常駐膠囊列", "Pin to Resident Bar"),
-            None,
-            draft.pin_on_resident_bar,
-            theme,
-            |g| g.island_studio.ai_draft.pin_on_resident_bar = !g.island_studio.ai_draft.pin_on_resident_bar,
-        ))
-        .custom_row(mac_submit_row("island-ai-submit-btn", loc(locale, "接入并刷新", "接入並重新整理", "Connect & Refresh"), theme, move |g| {
+        ));
+    }
+
+    let submit_label = if mode == AiProviderConnectMode::LocalSubscription {
+        loc(locale, "添加并自动探测", "新增並自動偵測", "Add & Detect")
+    } else {
+        loc(locale, "接入并刷新", "接入並重新整理", "Connect & Refresh")
+    };
+
+    form.row(mac_switch_row(
+        "island-ai-pin-switch",
+        loc(locale, "置顶到常驻胶囊栏", "釘選至常駐膠囊列", "Pin to Resident Bar"),
+        None,
+        draft.pin_on_resident_bar,
+        theme,
+        |g| g.island_studio.ai_draft.pin_on_resident_bar = !g.island_studio.ai_draft.pin_on_resident_bar,
+    ))
+    .custom_row(mac_submit_row(
+        "island-ai-submit-btn",
+        submit_label,
+        theme,
+        move |g| {
             g.island_studio.submit_ai_draft(locale);
-        }))
-        .build(theme)
+        },
+    ))
+    .build(theme)
 }
 
 /// Renders all left-pane sections for the **AI Quota** (`__ai_quota__`) island.

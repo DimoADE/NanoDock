@@ -67,6 +67,7 @@ pub struct GalleryIslandSettings {
     pub monitor_policy: u32,
     pub expand_trigger: u32,
     pub hover_expand_delay_ms: u32,
+    pub wheel_switch_enabled: bool,
     pub auto_hide: bool,
     pub auto_hide_delay_secs: u32,
     pub hide_in_fullscreen: bool,
@@ -157,6 +158,7 @@ impl Default for GalleryIslandSettings {
             monitor_policy: 0,
             expand_trigger: 0,
             hover_expand_delay_ms: 220,
+            wheel_switch_enabled: false,
             auto_hide: false,
             auto_hide_delay_secs: 5,
             hide_in_fullscreen: true,
@@ -281,6 +283,8 @@ pub enum GalleryIslandAction {
     RecallAllDetached,
     OpenIslandWorkshop,
     OpenIslandSettings,
+    /// Opens an HTTPS onboarding/authorization URL in the user's default browser.
+    OpenExternalUrl(String),
     UpsertMailAccount {
         config: MailAccountConfig,
         password: String,
@@ -408,6 +412,17 @@ impl CalendarAccountDraft {
     }
 }
 
+/// Connection strategy for an AI Quota provider, aligned with Daozai's 3-category setup flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiProviderConnectMode {
+    /// Local subscription / CLI cache (zero API Key, zero BaseURL).
+    LocalSubscription,
+    /// Official Coding Plan / API balance (official API Key only, built-in endpoint).
+    OfficialApiKey,
+    /// Custom Relay (One API / New API / Sub2API: requires BaseURL + API Key).
+    CustomRelay,
+}
+
 /// Interactive form draft for connecting an AI quota provider or custom relay endpoint.
 #[derive(Clone)]
 pub struct AiAccountDraft {
@@ -435,10 +450,44 @@ impl Default for AiAccountDraft {
 }
 
 impl AiAccountDraft {
+    /// Classifies `provider` into Local Subscription, Official API Key / Coding Plan, or Relay.
+    pub const fn connect_mode(provider: AiProviderKind) -> AiProviderConnectMode {
+        match provider {
+            AiProviderKind::RelayCustom => AiProviderConnectMode::CustomRelay,
+            AiProviderKind::DeepSeek
+            | AiProviderKind::GlmCodingPlan
+            | AiProviderKind::MiniMaxCodingPlan
+            | AiProviderKind::OpenCodeGo => AiProviderConnectMode::OfficialApiKey,
+            _ => AiProviderConnectMode::LocalSubscription,
+        }
+    }
+
+    pub fn current_connect_mode(&self) -> AiProviderConnectMode {
+        Self::connect_mode(self.provider)
+    }
+
+    pub fn apply_connect_mode(&mut self, mode: AiProviderConnectMode) {
+        if self.current_connect_mode() == mode {
+            return;
+        }
+        let default_provider = match mode {
+            AiProviderConnectMode::LocalSubscription => AiProviderKind::Claude,
+            AiProviderConnectMode::OfficialApiKey => AiProviderKind::GlmCodingPlan,
+            AiProviderConnectMode::CustomRelay => AiProviderKind::RelayCustom,
+        };
+        self.apply_provider_preset(default_provider);
+    }
+
     pub fn apply_provider_preset(&mut self, provider: AiProviderKind) {
         self.provider = provider;
-        if provider != AiProviderKind::RelayCustom {
+        let mode = Self::connect_mode(provider);
+        if mode != AiProviderConnectMode::CustomRelay {
             self.endpoint_url = rune::TextEdit::default();
+        }
+        if mode == AiProviderConnectMode::LocalSubscription {
+            self.api_key = rune::TextEdit::default();
+            self.api_key.set_secure(true);
+            self.api_key_revealed = false;
         }
     }
 
@@ -830,33 +879,40 @@ impl GalleryIslandState {
         true
     }
 
-    /// Validates `ai_draft` and dispatches [`GalleryIslandAction::UpsertAiAccount`].
+    /// Validates `ai_draft` according to its [`AiProviderConnectMode`] and dispatches
+    /// [`GalleryIslandAction::UpsertAiAccount`].
     pub fn submit_ai_draft(&mut self, locale: UiLocale) -> bool {
-        let api_key = self.ai_draft.api_key.text.trim().to_owned();
-        let endpoint_url = self.ai_draft.endpoint_url.text.trim().to_owned();
-        if api_key.is_empty() {
-            self.account_feedback = Some(
-                loc(
-                    locale,
-                    "请填写 API Key 或访问令牌",
-                    "請填寫 API Key 或存取權杖",
-                    "Please enter an API Key or access token",
-                )
-                .to_owned(),
-            );
-            return false;
-        }
-        let label = self.ai_draft.label.text.trim();
-        let label = if label.is_empty() {
-            self.ai_draft.provider.display_name().to_owned()
-        } else {
-            label.to_owned()
+        let mode = self.ai_draft.current_connect_mode();
+        let raw_key = self.ai_draft.api_key.text.trim().to_owned();
+        let raw_url = self.ai_draft.endpoint_url.text.trim().to_owned();
+        let (endpoint_url, api_key, ok_feedback) = match mode {
+            AiProviderConnectMode::LocalSubscription => (
+                String::new(),
+                String::new(),
+                loc(locale, "已添加本地订阅监控，正在探测额度…", "已新增本機訂閱監控，正在偵測額度…", "Subscription added — detecting local quota…"),
+            ),
+            AiProviderConnectMode::OfficialApiKey => {
+                if raw_key.is_empty() {
+                    self.account_feedback = Some(loc(locale, "请填写官方 API Key / 套餐密钥", "請填寫官方 API Key / 方案金鑰", "Please enter the official API Key").to_owned());
+                    return false;
+                }
+                (String::new(), raw_key, loc(locale, "已接入官方套餐，正在刷新额度…", "已接入官方方案，正在重新整理額度…", "Official plan connected — refreshing quota…"))
+            }
+            AiProviderConnectMode::CustomRelay => {
+                if raw_url.is_empty() {
+                    self.account_feedback = Some(loc(locale, "请填写中转站 BaseURL", "請填寫中轉站 BaseURL", "Please enter the relay BaseURL").to_owned());
+                    return false;
+                }
+                if raw_key.is_empty() {
+                    self.account_feedback = Some(loc(locale, "请填写中转站 API Key 或访问令牌", "請填寫中轉站 API Key 或存取權杖", "Please enter the relay API Key or token").to_owned());
+                    return false;
+                }
+                (raw_url, raw_key, loc(locale, "已接入中转站，正在刷新额度…", "已接入中轉站，正在重新整理額度…", "Custom relay connected — refreshing quota…"))
+            }
         };
-        let account_id = format!(
-            "ai:{:?}:{}",
-            self.ai_draft.provider,
-            label.to_ascii_lowercase().replace(' ', "_")
-        );
+        let trimmed = self.ai_draft.label.text.trim();
+        let label = if trimmed.is_empty() { self.ai_draft.provider.display_name().to_owned() } else { trimmed.to_owned() };
+        let account_id = format!("ai:{:?}:{}", self.ai_draft.provider, label.to_ascii_lowercase().replace(' ', "_"));
         self.emit_action(GalleryIslandAction::UpsertAiAccount {
             account_id,
             label,
@@ -868,15 +924,7 @@ impl GalleryIslandState {
         self.ai_draft.api_key = rune::TextEdit::default();
         self.ai_draft.api_key.set_secure(true);
         self.ai_draft.api_key_revealed = false;
-        self.account_feedback = Some(
-            loc(
-                locale,
-                "已提交 AI 账号，正在刷新额度…",
-                "已提交 AI 帳號，正在重新整理額度…",
-                "AI account saved — refreshing quota…",
-            )
-            .to_owned(),
-        );
+        self.account_feedback = Some(ok_feedback.to_owned());
         true
     }
 }

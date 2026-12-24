@@ -352,6 +352,7 @@ pub struct ShotOverlayState {
     pub annotation_layer_pixels: Option<Pixels>,
     pub selection: Option<ShotRectDip>,
     pub selected_annotation_rect: Option<ShotRectDip>,
+    pub selected_annotation_tool: Option<ShotToolKind>,
     pub annotation_hovered: bool,
     pub annotation_dragging: bool,
     pub snap_rect: Option<ShotRectDip>,
@@ -401,6 +402,7 @@ impl Default for ShotOverlayState {
             annotation_layer_pixels: None,
             selection: None,
             selected_annotation_rect: None,
+            selected_annotation_tool: None,
             annotation_hovered: false,
             annotation_dragging: false,
             snap_rect: None,
@@ -433,6 +435,22 @@ impl Default for ShotOverlayState {
             ocr: ShotOcrState::default(),
             status_hint: None,
             callbacks: ShotCallbacks::default(),
+        }
+    }
+}
+
+impl ShotOverlayState {
+    /// Returns the tool whose property controls should be displayed on the secondary toolbar.
+    ///
+    /// When an existing annotation is selected, its own tool kind takes precedence so users can
+    /// edit color, stroke width, fill, corner radius, arrow/line/marker styles, or effect strength
+    /// directly—even while `ShotToolKind::Select` is active.
+    #[inline]
+    #[must_use]
+    pub const fn effective_property_tool(&self) -> ShotToolKind {
+        match self.selected_annotation_tool {
+            Some(tool) => tool,
+            None => self.active_tool,
         }
     }
 }
