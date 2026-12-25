@@ -94,7 +94,34 @@ fn maps_file_entries_breadcrumbs_and_four_section_sidebar() {
     assert_eq!(ui_with_ext.display_name, "report.pdf");
     assert_eq!(ui_with_ext.kind_label, "PDF");
     assert_eq!(ui_with_ext.size_label, "3.4 MB");
-    assert_eq!(ui_with_ext.icon_kind, FilesEntryIconKind::Document);
+    assert_eq!(ui_with_ext.icon_kind, FilesEntryIconKind::Pdf);
+
+    // Rich semantic file icon categories across common document/code/media/system types.
+    for (filename, expected_icon) in [
+        ("spec.docx", FilesEntryIconKind::Word),
+        ("budget.xlsx", FilesEntryIconKind::Spreadsheet),
+        ("deck.pptx", FilesEntryIconKind::Presentation),
+        ("README.md", FilesEntryIconKind::Markdown),
+        ("notes.txt", FilesEntryIconKind::Text),
+        ("Cargo.toml", FilesEntryIconKind::Config),
+        ("main.rs", FilesEntryIconKind::Code),
+        ("index.html", FilesEntryIconKind::Web),
+        ("build.ps1", FilesEntryIconKind::Script),
+        ("app.sqlite", FilesEntryIconKind::Database),
+        ("Inter.ttf", FilesEntryIconKind::Font),
+        ("logo.svg", FilesEntryIconKind::Vector),
+        ("setup.msi", FilesEntryIconKind::Installer),
+        ("NanoDock.lnk", FilesEntryIconKind::Shortcut),
+        ("novel.epub", FilesEntryIconKind::Book),
+    ] {
+        let ext = filename.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+        let kind = shell_files::model::classify_extension(&ext);
+        assert_eq!(
+            super::mapping::map_entry_icon_kind(kind, &ext),
+            expected_icon,
+            "unexpected icon kind for {filename}"
+        );
+    }
 
     let ui_no_ext = map_file_entry(&entry_file, UiLocale::EnUs, false, None);
     assert_eq!(ui_no_ext.display_name, "report");
@@ -115,6 +142,16 @@ fn maps_file_entries_breadcrumbs_and_four_section_sidebar() {
     assert_eq!(ui_dmg.icon_kind, FilesEntryIconKind::DiskImage);
     assert_eq!(format_file_size(None), "--");
     assert_eq!(format_unix_timestamp(0), "--");
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (ly, lm, ld, lhh, lmm) = shell_win32::unix_secs_to_local_datetime(now_unix).unwrap();
+    assert_eq!(
+        format_unix_timestamp(now_unix),
+        format!("{ly:04}/{lm:02}/{ld:02} {lhh:02}:{lmm:02}"),
+        "format_unix_timestamp must render in local timezone rather than raw UTC"
+    );
 
     let local_crumbs = build_breadcrumbs(
         &BrowseLocation::Local(PathBuf::from(r"C:\Users\Alex\Downloads")),
@@ -1403,3 +1440,6 @@ fn shell_menu_mapping_preserves_nested_submenus_and_exceeds_old_12_item_cap() {
         &weak,
     );
 }
+
+#[path = "tests_refresh.rs"]
+mod tests_refresh;

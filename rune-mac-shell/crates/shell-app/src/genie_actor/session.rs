@@ -90,11 +90,12 @@ pub(super) struct GenieSessionControllerImpl {
 const PATH_B_MINIMIZE_COVER_HOLD_MAX_MS: u32 = 80;
 
 /// Fast handoff cover config for standard Path B (`Uncloakable` DComp/Chromium/Qt) restores that
-/// do NOT carry `WS_EX_NOREDIRECTIONBITMAP` (so they do not suffer Win11's ~267 ms Acrylic
-/// HostBackdrop re-attach gap and should never freeze a static cover for 300–450 ms).
+/// do NOT carry `WS_EX_NOREDIRECTIONBITMAP`: `min_cover_ms = 0` releases immediately as soon as
+/// WGC delivers a genuinely painted (non-blank, non-white-flash) frame, while `max_hold_ms = 450`
+/// covers Electron/Chromium swapchain re-compositing without exposing a transient white surface.
 const PATH_B_FAST_HANDOFF_HOLD: HandoffHoldConfig = HandoffHoldConfig {
     min_cover_ms: 0,
-    max_hold_ms: 80,
+    max_hold_ms: 450,
     dissolve_frames: 2,
 };
 

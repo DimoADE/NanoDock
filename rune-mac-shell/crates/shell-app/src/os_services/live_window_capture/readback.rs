@@ -109,6 +109,82 @@ pub(crate) fn bgra_buffer_has_visible_content(
     false
 }
 
+/// Pure helper distinguishing genuinely painted window frames from both empty/transparent/black
+/// frames AND uniform near-white unpainted restore flash frames (`WM_ERASEBKGND` `WHITE_BRUSH`
+/// or Chromium/Electron swapchain recreation before WebView content composites).
+pub(crate) fn bgra_buffer_has_painted_content(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: u32,
+) -> bool {
+    const NEAR_WHITE_THRESHOLD: u8 = 246;
+    const UNIFORM_LIGHT_MIN: u8 = 238;
+    const UNIFORM_CHANNEL_SPREAD: u8 = 3;
+
+    let Some(row_bytes) = (width as usize).checked_mul(4) else {
+        return false;
+    };
+    let pitch = row_pitch as usize;
+    if width == 0 || height == 0 || pitch < row_bytes {
+        return false;
+    }
+    let Some(min_len) = (height as usize)
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(pitch))
+        .and_then(|off| off.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    if bgra.len() < min_len {
+        return false;
+    }
+
+    let mut visible_count = 0usize;
+    let mut non_near_white_count = 0usize;
+    let mut min_b = u8::MAX;
+    let mut max_b = 0u8;
+    let mut min_g = u8::MAX;
+    let mut max_g = 0u8;
+    let mut min_r = u8::MAX;
+    let mut max_r = 0u8;
+
+    for y in 0..(height as usize) {
+        let row = &bgra[y * pitch..y * pitch + row_bytes];
+        for px in row.as_chunks::<4>().0 {
+            let [b, g, r, a] = *px;
+            if a == 0 || (b == 0 && g == 0 && r == 0) {
+                continue;
+            }
+            visible_count += 1;
+            if b < NEAR_WHITE_THRESHOLD || g < NEAR_WHITE_THRESHOLD || r < NEAR_WHITE_THRESHOLD {
+                non_near_white_count += 1;
+            }
+            min_b = min_b.min(b);
+            max_b = max_b.max(b);
+            min_g = min_g.min(g);
+            max_g = max_g.max(g);
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+        }
+    }
+
+    if visible_count == 0 {
+        return false;
+    }
+    if non_near_white_count == 0 {
+        return false;
+    }
+    let uniform_light_sheet = visible_count >= 64
+        && min_b >= UNIFORM_LIGHT_MIN
+        && min_g >= UNIFORM_LIGHT_MIN
+        && min_r >= UNIFORM_LIGHT_MIN
+        && max_b.saturating_sub(min_b) <= UNIFORM_CHANNEL_SPREAD
+        && max_g.saturating_sub(min_g) <= UNIFORM_CHANNEL_SPREAD
+        && max_r.saturating_sub(min_r) <= UNIFORM_CHANNEL_SPREAD;
+    !uniform_light_sheet
+}
+
 /// Pure helper returning `true` if any pixel in a tight BGRA8 buffer has non-zero alpha (`a > 0`).
 pub(super) fn bgra_buffer_has_any_alpha(bgra: &[u8]) -> bool {
     bgra.as_chunks::<4>().0.iter().any(|px| px[3] > 0)
@@ -160,6 +236,30 @@ pub fn check_frame_has_visible_content(
     tex: &ID3D11Texture2D,
     width: u32,
     height: u32,
+) -> bool {
+    probe_frame_interior_tiles(device, context, tex, width, height, bgra_buffer_has_visible_content)
+}
+
+/// Like [`check_frame_has_visible_content`], additionally rejecting uniform near-white restore
+/// flash frames so Chromium/Electron/Win32 windows stay covered by the crisp cached snapshot
+/// until actual UI content paints.
+pub fn check_frame_has_painted_content(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) -> bool {
+    probe_frame_interior_tiles(device, context, tex, width, height, bgra_buffer_has_painted_content)
+}
+
+fn probe_frame_interior_tiles(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    inspect: fn(&[u8], u32, u32, u32) -> bool,
 ) -> bool {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe {
@@ -256,7 +356,7 @@ pub fn check_frame_has_visible_content(
             Some(byte_len) if byte_len > 0 => {
                 let slice =
                     unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), byte_len) };
-                bgra_buffer_has_visible_content(slice, stage_w, stage_h, mapped.RowPitch)
+                inspect(slice, stage_w, stage_h, mapped.RowPitch)
             }
             _ => false,
         }

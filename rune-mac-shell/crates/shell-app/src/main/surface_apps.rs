@@ -643,6 +643,12 @@ fn build_menubar_app(
         scenes: &[
             ("battery-full-charging", menubar_scene_battery_full_charging),
             ("battery-80-on-battery", menubar_scene_battery_80_on_battery),
+            ("tray-island-skip-dark", crate::popovers::menubar_scene_tray_island_skip_dark),
+            ("tray-island-skip-light", crate::popovers::menubar_scene_tray_island_skip_light),
+            ("tray-island-skip-rt", crate::popovers::menubar_scene_tray_island_skip_rt),
+            ("tray-island-collection-dark", crate::popovers::menubar_scene_tray_island_collection_dark),
+            ("tray-island-collection-light", crate::popovers::menubar_scene_tray_island_collection_light),
+            ("tray-island-collection-rt", crate::popovers::menubar_scene_tray_island_collection_rt),
         ],
         poll: Some(menubar_poll),
         ..AppSpec::new(
@@ -765,8 +771,16 @@ fn create_and_bind_runtime(
     runtime.set_enforce_menubar_workarea(launch_cfg.enforce_menubar_workarea);
     runtime.set_hide_native_taskbars(launch_cfg.want_hide_taskbar);
     runtime.set_cli_hide_desktop_icons(launch_cfg.cli_hide_desktop_icons);
-    let cfg=runtime.stores.settings_store.lock().unwrap_or_else(|e|e.into_inner()).settings().clone();
-    runtime.apply_surface_preferences(&cfg);
+    if !is_headless || launch_cfg.targeted_scene.is_none() {
+        let cfg = runtime
+            .stores
+            .settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .clone();
+        runtime.apply_surface_preferences(&cfg);
+    }
 
     sync_initial_motion_and_toast_callbacks(
         is_headless,
@@ -812,9 +826,9 @@ fn sync_initial_motion_and_toast_callbacks(
         st.motion_config = cfg_m;
         if !is_headless {
             st.dark = init_dark;
+            st.reduce_motion = init_rm;
+            st.set_reduce_transparency(init_rt);
         }
-        st.reduce_motion = init_rm;
-        st.set_reduce_transparency(init_rt);
     });
     let cfg_p = init_cfg.clone();
     let init_igpu = runtime.is_low_cost_igpu();
@@ -934,27 +948,14 @@ fn bind_runtime_compositor_hooks(
         }
     });
     crate::app::core_hooks::set_dock_screenshot_sync(Arc::clone(&sync));
-    let allow = runtime
-        .stores.settings_store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .settings()
-        .dock_allow_screenshots;
+    let allow = runtime.stores.settings_store.lock().unwrap_or_else(|e| e.into_inner()).settings().dock_allow_screenshots;
     sync(allow);
     record_ui_heartbeat();
-    {
-        let mut tray_guard = runtime
-            .tray_entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *tray_guard = seeded_tray;
-    }
+    *runtime.tray_entries.write().unwrap_or_else(|e| e.into_inner()) = seeded_tray;
 
     let dock_comp_sync_weak = Arc::downgrade(&hosts.dock_compositor);
     runtime.set_dock_autohide_sync(Arc::new(move |hidden| {
-        if let Some(comp_arc) = dock_comp_sync_weak.upgrade()
-            && let Ok(mut comp) = comp_arc.lock()
-        {
+        if let Some(comp_arc) = dock_comp_sync_weak.upgrade() && let Ok(mut comp) = comp_arc.lock() {
             comp.set_auto_hidden(hidden);
         }
     }));
@@ -964,11 +965,7 @@ fn bind_runtime_compositor_hooks(
         if let Some(rt_live) = rt_reconf_weak.upgrade() {
             let dc_opt = dock_comp_reconf_weak.upgrade();
             enqueue_dock_reposition(
-                PendingDockReposition {
-                    layout: next_layout,
-                    preserve_zorder: false,
-                    post_action: None,
-                },
+                PendingDockReposition { layout: next_layout, preserve_zorder: false, post_action: None },
                 dc_opt.as_ref(),
                 &rt_live,
             );
@@ -976,18 +973,14 @@ fn bind_runtime_compositor_hooks(
     }));
     let dock_comp_weak = Arc::downgrade(&hosts.dock_compositor);
     runtime.set_dock_wake(Arc::new(move || {
-        if let Some(comp_arc) = dock_comp_weak.upgrade()
-            && let Ok(dc) = comp_arc.lock()
-        {
+        if let Some(comp_arc) = dock_comp_weak.upgrade() && let Ok(dc) = comp_arc.lock() {
             let _ = dc.post_state_updated();
         }
     }));
     let menu_comp_weak = Arc::downgrade(&hosts.menubar_compositor);
     let primary_mb_wake_handle = runtime.windows.menubar_handle.clone();
     runtime.set_menubar_wake(Arc::new(move || {
-        if let Some(comp_arc) = menu_comp_weak.upgrade()
-            && let Ok(mc) = comp_arc.lock()
-        {
+        if let Some(comp_arc) = menu_comp_weak.upgrade() && let Ok(mc) = comp_arc.lock() {
             let _ = mc.post_state_updated();
         }
         primary_mb_wake_handle.wake();

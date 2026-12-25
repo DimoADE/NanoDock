@@ -733,8 +733,10 @@ impl DesktopWidgetsSurfaceController {
         let needs_window_sync =
             (!has_visual_content && self.visible) || (has_visual_content && !self.visible);
 
+        let fs_suspended = self.is_fullscreen_suspended();
         if let Some(bd) = self.backdrop.as_mut() {
-            if !self.visible || reduce_transparency || backdrop_specs_dip.is_empty() {
+            if !self.visible || fs_suspended || reduce_transparency || backdrop_specs_dip.is_empty()
+            {
                 bd.atomic_clear_and_hide()?;
             } else {
                 widget_backdrop_specs_to_regions_into(
@@ -804,6 +806,11 @@ impl DesktopWidgetsSurfaceController {
     #[inline]
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    #[inline]
+    pub fn is_fullscreen_suspended(&self) -> bool {
+        self.subclass.state.wake.is_fullscreen_suspended()
     }
 
     #[inline]

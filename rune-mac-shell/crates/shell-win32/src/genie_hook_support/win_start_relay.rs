@@ -39,7 +39,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PWSTR};
 
-use super::win_start_state::{is_ignored_non_chord_vk, is_start_menu_open_state, is_win_vk};
+use super::win_start_state::{
+    MASK_IN_FLIGHT_MAX_MS, OPEN_PENDING_SWALLOW_MS, is_ignored_non_chord_vk,
+    is_start_menu_open_state, is_win_vk, send_masked_win_key_up,
+};
 use crate::raii::OwnedHandle;
 
 /// CLI flag used to launch the headless out-of-process `WH_KEYBOARD_LL` relay child.
@@ -62,6 +65,10 @@ const MOD_RALT: u8 = 1 << 5;
 struct WinStartRelayShm {
     magic: u32,
     start_menu_open: AtomicU32,
+    open_pending_active: AtomicU32,
+    open_pending_at_ms: AtomicU32,
+    mask_in_flight: AtomicU32,
+    mask_in_flight_at_ms: AtomicU32,
 }
 
 struct MappedRelayView(MEMORY_MAPPED_VIEW_ADDRESS);
@@ -87,10 +94,15 @@ static PARENT_STOP_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
 // Child-process hook state (used strictly inside `--win-key-relay <parent_pid>`).
 static CHILD_RELAY_SHM_PTR: AtomicUsize = AtomicUsize::new(0);
 static CHILD_TOGGLE_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
+static CHILD_MASK_TX: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::mpsc::Sender<u16>>>> =
+    std::sync::OnceLock::new();
 static CHILD_SWALLOWED_WIN_VK: AtomicU32 = AtomicU32::new(0);
 static CHILD_SWALLOWED_DIRTY: AtomicBool = AtomicBool::new(false);
 static CHILD_SWALLOWED_DOWN_AT: AtomicU32 = AtomicU32::new(0);
 static CHILD_SWALLOWED_LAST_AT: AtomicU32 = AtomicU32::new(0);
+static CHILD_PASSTHROUGH_WIN_VK: AtomicU32 = AtomicU32::new(0);
+static CHILD_PASSTHROUGH_DIRTY: AtomicBool = AtomicBool::new(false);
+static CHILD_PASSTHROUGH_LAST_AT: AtomicU32 = AtomicU32::new(0);
 static CHILD_OTHER_MODS: AtomicU8 = AtomicU8::new(0);
 static CHILD_OTHER_MODS_AT: AtomicU32 = AtomicU32::new(0);
 static CHILD_RENEWAL_OVERLAP: AtomicBool = AtomicBool::new(false);
@@ -102,6 +114,11 @@ pub(super) enum RelayWinAction {
     PassThrough,
     SwallowSilent,
     SwallowAndTrigger,
+    /// A physical `Win DOWN` passed through while closed, then Nano Start Menu opened before
+    /// `Win UP` (focus shifted to NanoDock's own overlay). Mask and release `win_vk` from the
+    /// out-of-process relay so Windows' native Start Menu can never leak if the parent's
+    /// in-process `WH_KEYBOARD_LL` hook is bypassed.
+    MaskAndRelease(u16),
 }
 
 fn shm_name(parent_pid: u32) -> String {
@@ -131,6 +148,36 @@ pub(super) fn publish_relay_start_menu_open(open: bool) {
         let shm = unsafe { &*(raw as *const WinStartRelayShm) };
         shm.start_menu_open
             .store(u32::from(open), Ordering::Release);
+    }
+}
+
+/// Mirrors the transient open-pending swallow window into the shared-memory relay page.
+#[inline]
+pub(super) fn publish_relay_open_pending(active: bool, timestamp: u32) {
+    let raw = PARENT_RELAY_SHM_PTR.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `PARENT_RELAY_SHM_PTR` points to a live `WinStartRelayShm` cleared before unmap.
+        let shm = unsafe { &*(raw as *const WinStartRelayShm) };
+        if active {
+            shm.open_pending_at_ms.store(timestamp, Ordering::Release);
+        }
+        shm.open_pending_active
+            .store(u32::from(active), Ordering::Release);
+    }
+}
+
+/// Mirrors whether the parent's `SendInput([mask, win_vk UP])` batch is currently in flight.
+#[inline]
+pub(super) fn publish_relay_mask_in_flight(in_flight: bool, timestamp: u32) {
+    let raw = PARENT_RELAY_SHM_PTR.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `PARENT_RELAY_SHM_PTR` points to a live `WinStartRelayShm` cleared before unmap.
+        let shm = unsafe { &*(raw as *const WinStartRelayShm) };
+        if in_flight {
+            shm.mask_in_flight_at_ms.store(timestamp, Ordering::Release);
+        }
+        shm.mask_in_flight
+            .store(u32::from(in_flight), Ordering::Release);
     }
 }
 
@@ -200,6 +247,10 @@ impl WinStartRelayGuard {
             shm.magic = RELAY_SHM_MAGIC;
             shm.start_menu_open
                 .store(u32::from(is_start_menu_open_state()), Ordering::Release);
+            shm.open_pending_active.store(0, Ordering::Release);
+            shm.open_pending_at_ms.store(0, Ordering::Release);
+            shm.mask_in_flight.store(0, Ordering::Release);
+            shm.mask_in_flight_at_ms.store(0, Ordering::Release);
         }
 
         let stop_event = unsafe { CreateEventW(None, true, false, &stop_w) }
@@ -373,23 +424,50 @@ pub(super) fn reset_relay_state_for_test() {
     CHILD_SWALLOWED_DIRTY.store(false, Ordering::SeqCst);
     CHILD_SWALLOWED_DOWN_AT.store(0, Ordering::SeqCst);
     CHILD_SWALLOWED_LAST_AT.store(0, Ordering::SeqCst);
+    CHILD_PASSTHROUGH_WIN_VK.store(0, Ordering::SeqCst);
+    CHILD_PASSTHROUGH_DIRTY.store(false, Ordering::SeqCst);
+    CHILD_PASSTHROUGH_LAST_AT.store(0, Ordering::SeqCst);
     CHILD_OTHER_MODS.store(0, Ordering::SeqCst);
     CHILD_OTHER_MODS_AT.store(0, Ordering::SeqCst);
 }
 
 /// Pure decision function for the out-of-process `WH_KEYBOARD_LL` relay.
 ///
-/// - When `start_menu_open == false` and no `Win DOWN` was swallowed: returns `PassThrough` so
-///   the parent process handles Press 1 and all system `Win+<key>` chords natively.
-/// - When `start_menu_open == true` (and no `Ctrl`/`Alt`/`Shift` is held): swallows physical
-///   `Win DOWN` (`SwallowSilent`) and matching `Win UP` (`SwallowAndTrigger`) directly with zero
+/// - When `start_menu_open == false` and no rapid-guard is active and no `Win DOWN` was
+///   swallowed: returns `PassThrough` so the parent process handles Press 1 and all system
+///   `Win+<key>` chords natively, while tracking whether a clean `Win DOWN` passed through.
+/// - When `start_menu_open == true` (or rapid open/mask guard is active) and no `Ctrl`/`Alt`/
+///   `Shift` is held: swallows physical `Win DOWN` (`SwallowSilent`) and matching `Win UP`
+///   (`SwallowAndTrigger` when open, `SwallowSilent` during rapid guard) directly with zero
 ///   `SendInput`, completely preventing Windows from observing a second `Win` press.
+/// - If a clean `Win DOWN` passed through right before `start_menu_open` flipped `true`, masks
+///   and releases `Win UP` from the out-of-process relay (`MaskAndRelease`) so focus shifts onto
+///   NanoDock's own window can never leak native Start Menu.
+#[cfg(test)]
 pub(super) fn evaluate_relay_win_event(
     msg: u32,
     vk_code: u32,
     other_mods_down: bool,
     timestamp: u32,
     start_menu_open: bool,
+) -> RelayWinAction {
+    evaluate_relay_win_event_with_guard(
+        msg,
+        vk_code,
+        other_mods_down,
+        timestamp,
+        start_menu_open,
+        false,
+    )
+}
+
+pub(super) fn evaluate_relay_win_event_with_guard(
+    msg: u32,
+    vk_code: u32,
+    other_mods_down: bool,
+    timestamp: u32,
+    start_menu_open: bool,
+    rapid_guard_active: bool,
 ) -> RelayWinAction {
     if is_ignored_non_chord_vk(vk_code) {
         return RelayWinAction::PassThrough;
@@ -398,9 +476,15 @@ pub(super) fn evaluate_relay_win_event(
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
     if !is_win_vk(vk_code) {
-        if is_down && CHILD_SWALLOWED_WIN_VK.load(Ordering::Acquire) != 0 {
-            CHILD_SWALLOWED_DIRTY.store(true, Ordering::Release);
-            CHILD_SWALLOWED_LAST_AT.store(timestamp, Ordering::Release);
+        if is_down {
+            if CHILD_SWALLOWED_WIN_VK.load(Ordering::Acquire) != 0 {
+                CHILD_SWALLOWED_DIRTY.store(true, Ordering::Release);
+                CHILD_SWALLOWED_LAST_AT.store(timestamp, Ordering::Release);
+            }
+            if CHILD_PASSTHROUGH_WIN_VK.load(Ordering::Acquire) != 0 {
+                CHILD_PASSTHROUGH_DIRTY.store(true, Ordering::Release);
+                CHILD_PASSTHROUGH_LAST_AT.store(timestamp, Ordering::Release);
+            }
         }
         return RelayWinAction::PassThrough;
     }
@@ -415,9 +499,29 @@ pub(super) fn evaluate_relay_win_event(
                 CHILD_SWALLOWED_WIN_VK.store(0, Ordering::Release);
                 CHILD_SWALLOWED_DIRTY.store(false, Ordering::Release);
             }
-            if !start_menu_open || other_mods_down {
+            let should_swallow = start_menu_open || rapid_guard_active;
+            if !should_swallow || other_mods_down {
+                if !other_mods_down {
+                    let pt = CHILD_PASSTHROUGH_WIN_VK.load(Ordering::Acquire);
+                    let pt_stale = pt != 0
+                        && timestamp
+                            .wrapping_sub(CHILD_PASSTHROUGH_LAST_AT.load(Ordering::Acquire))
+                            > RELAY_REPEAT_MAX_GAP_MS;
+                    if pt == 0 || pt_stale {
+                        CHILD_PASSTHROUGH_WIN_VK.store(vk_code, Ordering::Release);
+                        CHILD_PASSTHROUGH_DIRTY.store(false, Ordering::Release);
+                        CHILD_PASSTHROUGH_LAST_AT.store(timestamp, Ordering::Release);
+                    } else {
+                        CHILD_PASSTHROUGH_LAST_AT.store(timestamp, Ordering::Release);
+                        if pt != vk_code {
+                            CHILD_PASSTHROUGH_DIRTY.store(true, Ordering::Release);
+                        }
+                    }
+                }
                 return RelayWinAction::PassThrough;
             }
+            CHILD_PASSTHROUGH_WIN_VK.store(0, Ordering::Release);
+            CHILD_PASSTHROUGH_DIRTY.store(false, Ordering::Release);
             CHILD_SWALLOWED_WIN_VK.store(vk_code, Ordering::Release);
             CHILD_SWALLOWED_DIRTY.store(false, Ordering::Release);
             CHILD_SWALLOWED_DOWN_AT.store(timestamp, Ordering::Release);
@@ -437,33 +541,53 @@ pub(super) fn evaluate_relay_win_event(
     }
 
     let cur = CHILD_SWALLOWED_WIN_VK.load(Ordering::Acquire);
-    if cur == 0 || cur != vk_code {
-        return RelayWinAction::PassThrough;
-    }
-    let dirty = CHILD_SWALLOWED_DIRTY.swap(false, Ordering::AcqRel);
-    let down_at = CHILD_SWALLOWED_DOWN_AT.load(Ordering::Acquire);
-    CHILD_SWALLOWED_WIN_VK.store(0, Ordering::Release);
-    CHILD_SWALLOWED_DOWN_AT.store(0, Ordering::Release);
-    CHILD_SWALLOWED_LAST_AT.store(0, Ordering::Release);
+    if cur != 0 && cur == vk_code {
+        let dirty = CHILD_SWALLOWED_DIRTY.swap(false, Ordering::AcqRel);
+        let down_at = CHILD_SWALLOWED_DOWN_AT.load(Ordering::Acquire);
+        CHILD_SWALLOWED_WIN_VK.store(0, Ordering::Release);
+        CHILD_SWALLOWED_DOWN_AT.store(0, Ordering::Release);
+        CHILD_SWALLOWED_LAST_AT.store(0, Ordering::Release);
 
-    if dirty
-        || other_mods_down
-        || !start_menu_open
-        || timestamp.wrapping_sub(down_at) > RELAY_SOLO_MAX_HOLD_MS
-    {
-        return RelayWinAction::SwallowSilent;
+        if dirty
+            || other_mods_down
+            || !start_menu_open
+            || timestamp.wrapping_sub(down_at) > RELAY_SOLO_MAX_HOLD_MS
+        {
+            return RelayWinAction::SwallowSilent;
+        }
+        return RelayWinAction::SwallowAndTrigger;
     }
-    RelayWinAction::SwallowAndTrigger
+
+    let pt = CHILD_PASSTHROUGH_WIN_VK.load(Ordering::Acquire);
+    if pt != 0 && pt == vk_code {
+        let pt_dirty = CHILD_PASSTHROUGH_DIRTY.swap(false, Ordering::AcqRel);
+        CHILD_PASSTHROUGH_WIN_VK.store(0, Ordering::Release);
+        CHILD_PASSTHROUGH_LAST_AT.store(0, Ordering::Release);
+        if !pt_dirty && (start_menu_open || rapid_guard_active) {
+            return RelayWinAction::MaskAndRelease(vk_code as u16);
+        }
+    }
+    RelayWinAction::PassThrough
 }
 
 #[inline]
-fn child_is_start_menu_open() -> bool {
+fn child_relay_flags(now_ms: u32) -> (bool, bool) {
     let raw = CHILD_RELAY_SHM_PTR.load(Ordering::Acquire);
     if raw == 0 {
-        return false;
+        return (false, false);
     }
     let shm = unsafe { &*(raw as *const WinStartRelayShm) };
-    shm.magic == RELAY_SHM_MAGIC && shm.start_menu_open.load(Ordering::Acquire) != 0
+    if shm.magic != RELAY_SHM_MAGIC {
+        return (false, false);
+    }
+    let open = shm.start_menu_open.load(Ordering::Acquire) != 0;
+    let open_pending = shm.open_pending_active.load(Ordering::Acquire) != 0
+        && now_ms.wrapping_sub(shm.open_pending_at_ms.load(Ordering::Acquire))
+            <= OPEN_PENDING_SWALLOW_MS;
+    let mask_busy = shm.mask_in_flight.load(Ordering::Acquire) != 0
+        && now_ms.wrapping_sub(shm.mask_in_flight_at_ms.load(Ordering::Acquire))
+            <= MASK_IN_FLIGHT_MAX_MS;
+    (open, open_pending || mask_busy)
 }
 
 #[inline]
@@ -501,10 +625,13 @@ unsafe extern "system" fn relay_kbd_ll_proc(code: i32, wparam: WPARAM, lparam: L
 
     update_child_other_mods(msg, vk, kb.time);
 
-    let action = if is_win_vk(vk) || CHILD_SWALLOWED_WIN_VK.load(Ordering::Relaxed) != 0 {
+    let action = if is_win_vk(vk)
+        || CHILD_SWALLOWED_WIN_VK.load(Ordering::Relaxed) != 0
+        || CHILD_PASSTHROUGH_WIN_VK.load(Ordering::Relaxed) != 0
+    {
         let other = query_child_other_mods_down(kb.time);
-        let open = child_is_start_menu_open();
-        evaluate_relay_win_event(msg, vk, other, kb.time, open)
+        let (open, rapid_guard) = child_relay_flags(kb.time);
+        evaluate_relay_win_event_with_guard(msg, vk, other, kb.time, open, rapid_guard)
     } else {
         RelayWinAction::PassThrough
     };
@@ -521,6 +648,9 @@ unsafe extern "system" fn relay_kbd_ll_proc(code: i32, wparam: WPARAM, lparam: L
             }
             true
         }
+        RelayWinAction::MaskAndRelease(win_vk) => std::sync::OnceLock::get(&CHILD_MASK_TX)
+            .and_then(|slot| slot.try_lock().ok())
+            .is_some_and(|slot| slot.as_ref().is_some_and(|tx| tx.send(win_vk).is_ok())),
     };
 
     if renewal_overlap && sig != 0 {
@@ -604,12 +734,31 @@ fn run_win_key_relay_child(parent_pid: u32) {
     }
     let pump_tid = unsafe { GetCurrentThreadId() };
 
+    let (mask_tx, mask_rx) = std::sync::mpsc::channel::<u16>();
+    let mask_worker = std::thread::Builder::new()
+        .name("win-key-relay-mask".to_owned())
+        .spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            }
+            while let Ok(win_vk) = mask_rx.recv() {
+                let _ = send_masked_win_key_up(win_vk);
+            }
+        })
+        .ok();
+    let mask_slot = CHILD_MASK_TX.get_or_init(|| std::sync::Mutex::new(None));
+    *mask_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(mask_tx);
+
     CHILD_RELAY_SHM_PTR.store(shm_view.0.Value as usize, Ordering::Release);
     CHILD_TOGGLE_EVENT_RAW.store(toggle_ev.0.0 as usize, Ordering::Release);
 
     let Ok(mut hook) = super::install_low_level_keyboard_hook(Some(relay_kbd_ll_proc)) else {
         CHILD_RELAY_SHM_PTR.store(0, Ordering::Release);
         CHILD_TOGGLE_EVENT_RAW.store(0, Ordering::Release);
+        *mask_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(h) = mask_worker {
+            let _ = h.join();
+        }
         return;
     };
 
@@ -659,6 +808,10 @@ fn run_win_key_relay_child(parent_pid: u32) {
     }
     CHILD_RELAY_SHM_PTR.store(0, Ordering::Release);
     CHILD_TOGGLE_EVENT_RAW.store(0, Ordering::Release);
+    *mask_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(h) = mask_worker {
+        let _ = h.join();
+    }
     if let Some(h) = watcher {
         let _ = h.join();
     }

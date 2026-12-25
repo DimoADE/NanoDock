@@ -39,6 +39,7 @@ pub enum FilesNavAction {
     GoBack(usize),
     GoForward(usize),
     GoUp(usize),
+    Refresh(usize),
     OpenEntry(usize, String),
     ToggleExpand(usize, String),
     TriggerSearch(String),

@@ -88,13 +88,16 @@ fn color_to_bridge_rgba(c: Color) -> [f32; 4] {
     ]
 }
 
-/// Aligns `LiquidBridgeSpec` fill & rim colors with the active `IslandPalette` and optical
-/// `SurfaceMaterial` composite density so `EdgeNotch` and Liquid Bridge transitions match the
-/// normal capsule chrome with zero luminance pop.
+/// Aligns `LiquidBridgeSpec` fill, refraction, blur mix, and rim colors with the active
+/// `IslandPalette`, global Clear/Tinted Liquid Glass preference, and Dock-aligned blur strength
+/// so `EdgeNotch` and Liquid Bridge transitions showcase crisp Snell lens refraction rather than
+/// flat opaque fill.
 #[inline]
-pub(crate) fn apply_skin_bridge_palette(
-    spec: LiquidBridgeSpec,
+pub(crate) fn apply_skin_bridge_palette_styled(
+    mut spec: LiquidBridgeSpec,
     style: IslandStyleMode,
+    glass_tinted: bool,
+    blur_percent: u32,
     palette: &IslandPalette,
 ) -> LiquidBridgeSpec {
     if style.is_cream_warm() || style.is_floating_cloud() {
@@ -103,23 +106,36 @@ pub(crate) fn apply_skin_bridge_palette(
             color_to_bridge_rgba(palette.surface_border),
         );
     }
-    let mut fill = color_to_bridge_rgba(palette.surface_bg);
-    if style == IslandStyleMode::LiquidGlass && spec.dark_mode && !spec.reduce_transparency {
-        // Match the composite opacity of `SurfaceMaterial::card` + `palette.surface_bg` in dark
-        // Liquid Glass while keeping the tuned specular lens `rim_rgba`.
-        fill[3] = fill[3].max(0.71);
+    if style == IslandStyleMode::LiquidGlass && !spec.reduce_transparency {
+        let fill = match (spec.dark_mode, glass_tinted) {
+            (true, true) => [0.09, 0.10, 0.13, 0.44],
+            (true, false) => [0.08, 0.09, 0.12, 0.18],
+            (false, true) => [0.95, 0.96, 0.99, 0.36],
+            (false, false) => [0.96, 0.97, 0.99, 0.14],
+        };
+        spec.refract_strength = 1.45;
+        spec.blur_mix = if blur_percent == 0 {
+            0.0
+        } else {
+            (0.22 + 0.68 * (blur_percent.min(100) as f32 / 100.0)).clamp(0.0, 0.92)
+        };
+        return spec.with_palette(fill, spec.rim_rgba);
     }
+    let fill = color_to_bridge_rgba(palette.surface_bg);
     spec.with_palette(fill, spec.rim_rgba)
 }
 
 /// Renders the GPU concave-eared Edge Notch surface silhouette via [`LiquidBridgeSpec`].
-pub(crate) fn island_notch_background(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn island_notch_background_styled(
     size: (f32, f32),
     corner_r: f32,
     notch_edge: u8,
     style: IslandStyleMode,
     dark: bool,
     reduce_transparency: bool,
+    glass_tinted: bool,
+    blur_percent: u32,
     palette: &IslandPalette,
 ) -> El {
     let (w, h) = size;
@@ -155,7 +171,8 @@ pub(crate) fn island_notch_background(
             reduce_transparency,
         ),
     };
-    let spec = apply_skin_bridge_palette(spec, style, palette).with_notch_edge(notch_edge);
+    let spec = apply_skin_bridge_palette_styled(spec, style, glass_tinted, blur_percent, palette)
+        .with_notch_edge(notch_edge);
     el().key("island-edge-notch-bg")
         .absolute(0.0, 0.0)
         .size(w.max(1.0), h.max(1.0))
@@ -163,23 +180,49 @@ pub(crate) fn island_notch_background(
         .inert()
 }
 
-/// Applies matching Liquid Glass, Frosted Glass, Classic (Porcelain Light / Obsidian Dark),
-/// CreamWarm, FloatingCloud, or Reduce Transparency chrome with an explicit blur percentage.
-pub(crate) fn island_surface_chrome_with_blur(
+/// Applies matching Liquid Glass (identical to Dock's optical lens shader & Clear/Tinted mode),
+/// Frosted Glass, Classic, CreamWarm, FloatingCloud, or Reduce Transparency chrome.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn island_surface_chrome_styled(
     base: El,
     style: IslandStyleMode,
     dark: bool,
     reduce_transparency: bool,
+    glass_tinted: bool,
     blur_percent: Option<u32>,
+    low_cost_igpu: bool,
     radius: f32,
     palette: &IslandPalette,
 ) -> El {
     let shaped = base.radius(radius).continuous_corners();
     match style {
-        IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
+        IslandStyleMode::LiquidGlass => {
+            let blur = blur_percent.unwrap_or(DEFAULT_SURFACE_BLUR_PERCENT);
+            if reduce_transparency {
+                let mat = SurfaceMaterial::card(
+                    GlobalSurfaceStyle::from_flags(false, glass_tinted, blur),
+                    dark,
+                    true,
+                )
+                .with_shadow(SurfaceShadow::Card);
+                mat.apply(shaped.fill(palette.surface_bg))
+            } else {
+                // Match Dock's canonical `SurfaceMaterial::dock` Liquid Glass lens directly
+                // (zero opaque `.fill(palette.surface_bg)` smothering Snell bevel refraction).
+                let mat = SurfaceMaterial::dock(
+                    GlobalSurfaceStyle::from_flags(false, glass_tinted, blur)
+                        .with_low_cost_igpu(low_cost_igpu),
+                    dark,
+                    false,
+                )
+                .with_shadow(SurfaceShadow::Card);
+                mat.apply(shaped)
+            }
+        }
+        IslandStyleMode::FloatingCloud => {
             let blur = blur_percent.unwrap_or(DEFAULT_SURFACE_BLUR_PERCENT);
             let mat = SurfaceMaterial::card(
-                GlobalSurfaceStyle::from_flags(false, true, blur),
+                GlobalSurfaceStyle::from_flags(false, true, blur).with_low_cost_igpu(low_cost_igpu),
                 dark,
                 reduce_transparency,
             )
@@ -226,6 +269,30 @@ pub(crate) fn island_surface_chrome_with_blur(
                 }),
             )),
     }
+}
+
+/// Applies matching Liquid Glass, Frosted Glass, Classic (Porcelain Light / Obsidian Dark),
+/// CreamWarm, FloatingCloud, or Reduce Transparency chrome with an explicit blur percentage.
+pub(crate) fn island_surface_chrome_with_blur(
+    base: El,
+    style: IslandStyleMode,
+    dark: bool,
+    reduce_transparency: bool,
+    blur_percent: Option<u32>,
+    radius: f32,
+    palette: &IslandPalette,
+) -> El {
+    island_surface_chrome_styled(
+        base,
+        style,
+        dark,
+        reduce_transparency,
+        true,
+        blur_percent,
+        false,
+        radius,
+        palette,
+    )
 }
 
 /// Resolves the [`shell_widget_ir::WidgetBackground`] and effective dark-surface polarity matching
@@ -668,24 +735,28 @@ pub fn render_compact_capsule(
 
     if effective_notch {
         return base
-            .child(island_notch_background(
+            .child(island_notch_background_styled(
                 (w, h),
                 radius,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,
                 s.reduce_transparency,
+                s.glass_tinted,
+                s.blur_percent,
                 palette,
             ))
             .child(clipped_content);
     }
 
-    island_surface_chrome_with_blur(
+    island_surface_chrome_styled(
         base.child(clipped_content),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
+        s.glass_tinted,
         Some(s.blur_percent),
+        s.low_cost_igpu,
         radius,
         palette,
     )
@@ -823,24 +894,28 @@ pub fn render_vertical_capsule(
 
     if effective_notch {
         return base
-            .child(island_notch_background(
+            .child(island_notch_background_styled(
                 (w, h),
                 radius,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,
                 s.reduce_transparency,
+                s.glass_tinted,
+                s.blur_percent,
                 palette,
             ))
             .child(clipped_stack);
     }
 
-    island_surface_chrome_with_blur(
+    island_surface_chrome_styled(
         base.child(clipped_stack),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
+        s.glass_tinted,
         Some(s.blur_percent),
+        s.low_cost_igpu,
         radius,
         palette,
     )

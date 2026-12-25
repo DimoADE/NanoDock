@@ -116,7 +116,7 @@ pub use dock_store::{
     NanoArchivePreferences, NanoFilesNewItemTemplate, NanoFilesPreferences, NanoFilesSidebarGroup,
     NanoIslandPreferences, NanoMonitorPreferences, NanoSearchPreferences, NanoShotPreferences,
     NanoWindowOpenBehavior, ParsedShortcut, PinStore, Preferences,
-    ProcessRuleAction, ProcessRuleEntry, RADIAL_BUILTIN_APPMGR, RADIAL_BUILTIN_ARCHIVE,
+    ProcessRuleAction, ProcessRuleEntry, TrayIslandAvoidanceMode, RADIAL_BUILTIN_APPMGR, RADIAL_BUILTIN_ARCHIVE,
     RADIAL_BUILTIN_CONTROL, RADIAL_BUILTIN_EXPLORER, RADIAL_BUILTIN_IDS, RADIAL_BUILTIN_SEARCH,
     RADIAL_BUILTIN_SETTINGS, RADIAL_BUILTIN_TASKMGR, RADIAL_BUILTIN_TERMINAL, RADIAL_MAX_SLOTS,
     RECENT_STORE_SAVE_DEBOUNCE_MS, RadialCustomItem, RadialMenuConfig, RecentAppRecord,
@@ -422,7 +422,8 @@ pub use window_tracker::{
     set_tray_hover_winevent_watch, set_tray_hover_winevent_watch_with_pids,
     should_accept_winevent_entry, should_dispatch_tray_hover_winevent, squirrel_stub_matches,
     take_external_foreground_zorder_dirty, take_foreground_location_dirty,
-    take_pending_genie_recapture_hwnd, take_screenshot_overlay_dirty, usable_desktop_rect,
+    take_pending_genie_recapture_hwnd, take_screenshot_overlay_dirty, unix_secs_to_local_datetime,
+    usable_desktop_rect,
     usable_desktop_rect_for_monitor,
 };
 

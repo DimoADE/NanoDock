@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use nano_config::{DockEdge, NanoIslandPreferences};
 use nano_i18n::UiLocale;
 use rune::raw_window_handle::RawWindowHandle;
-use rune::{WindowHandle, WindowOptions};
+use rune::{App, NativeSurface, WindowHandle, WindowOptions};
 use shell_compositor::RectPx;
 use shell_island_core::ImAppKind;
 use shell_ui::RgbaImage;
 use shell_widget_ir::{CallbackToken, WidgetSize, WidgetTree};
 use shell_win32::{DisplayDescriptor, MonitorMetrics, MonitorTopology};
+
+use crate::ui::{DetachedIslandState, NanoIslandState};
 
 /// Dedicated non-colliding instance ID base for NanoIsland mounted plugin slots inside
 /// `WidgetRuntimeHandle` (matching `feat-widgets::island_widget_instance_id` without coupling).
@@ -221,6 +223,40 @@ pub struct NoopIslandAudioBackend;
 
 impl IslandAudioBackend for NoopIslandAudioBackend {}
 
+/// Read-only probe into the host window's GPU optical compositor (live desktop lens frame
+/// liveness & integrated-GPU tier detection).
+pub trait IslandOpticalLensProbe: Send + Sync {
+    fn has_live_lens_frame(&self) -> bool {
+        false
+    }
+
+    fn is_low_cost_igpu(&self) -> bool {
+        false
+    }
+}
+
+/// Zero-overhead no-op [`IslandOpticalLensProbe`] used in headless mode and unit tests.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct NoopIslandOpticalLensProbe;
+
+impl IslandOpticalLensProbe for NoopIslandOpticalLensProbe {}
+
+/// Live desktop lens capture handle bound to a Rune [`NativeSurface`] for real-time Snell bevel
+/// refraction on Liquid Glass NanoIsland surfaces.
+pub trait IslandBackdropCaptureHandle: Send + Sync {
+    fn sync_with_lens(
+        &mut self,
+        hwnd: isize,
+        origin_px: (i32, i32),
+        size_px: (i32, i32),
+        lens_rect: Option<[i32; 4]>,
+        active: bool,
+        allow_screenshots: bool,
+    );
+
+    fn stop(&mut self);
+}
+
 /// Non-blocking result of querying the host's cached `"weather_air"` widget tree.
 #[derive(Clone, Debug)]
 pub enum CachedWeatherLookup {
@@ -264,7 +300,67 @@ pub trait IslandHostBridge: Send + Sync + 'static {
     }
 
     fn blur_percent(&self) -> u32 {
-        100
+        shell_ui::DEFAULT_SURFACE_BLUR_PERCENT
+    }
+
+    fn glass_tinted(&self) -> bool {
+        true
+    }
+
+    fn allow_screenshots(&self) -> bool {
+        false
+    }
+
+    /// Synchronizes the live top-edge NanoIsland horizontal footprint `(hmonitor, [left_dip, right_dip])`
+    /// into the host MenuBar so tray icons avoid the island (`None` clears avoidance).
+    fn sync_menubar_avoidance(&self, _span: Option<(isize, [f32; 2])>) {}
+
+    /// Wakes an already-running tray-resident IM client (such as WeChat 4.x closed to tray) via
+    /// the host's non-spawning tray-click activator without launching a duplicate process.
+    fn wake_tray_resident_im(&self, _app: ImAppKind) -> bool {
+        false
+    }
+
+    /// Attaches a tracked optical compositor to the main NanoIsland Rune [`App`], wiring
+    /// `lens_surface` for live desktop Snell refraction when provided.
+    fn attach_island_compositor(
+        &self,
+        app: App<NanoIslandState>,
+        lens_surface: Option<NativeSurface>,
+    ) -> (App<NanoIslandState>, Arc<dyn IslandOpticalLensProbe>) {
+        let mut optics = macos_optical::OpticalCompositor::new();
+        if let Some(surface) = lens_surface {
+            optics = optics.with_lens_surface(surface);
+        }
+        (
+            app.compositor(optics),
+            Arc::new(NoopIslandOpticalLensProbe),
+        )
+    }
+
+    /// Attaches a tracked optical compositor to a standalone detached NanoIsland Rune [`App`].
+    fn attach_detached_compositor(
+        &self,
+        app: App<DetachedIslandState>,
+        lens_surface: Option<NativeSurface>,
+    ) -> (App<DetachedIslandState>, Arc<dyn IslandOpticalLensProbe>) {
+        let mut optics = macos_optical::OpticalCompositor::new();
+        if let Some(surface) = lens_surface {
+            optics = optics.with_lens_surface(surface);
+        }
+        (
+            app.compositor(optics),
+            Arc::new(NoopIslandOpticalLensProbe),
+        )
+    }
+
+    /// Starts live desktop lens capture feeding `lens_surface` and invoking `on_frame` on updates.
+    fn start_backdrop_capture(
+        &self,
+        _lens_surface: NativeSurface,
+        _on_frame: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn IslandBackdropCaptureHandle>> {
+        None
     }
 
     fn lyrics_dir(&self) -> Option<PathBuf> {
@@ -467,7 +563,7 @@ impl MockIslandHostBridge {
             dark_mode: AtomicBool::new(true),
             reduce_transparency: AtomicBool::new(false),
             reduce_motion: AtomicBool::new(false),
-            blur_percent: AtomicU32::new(100),
+            blur_percent: AtomicU32::new(shell_ui::DEFAULT_SURFACE_BLUR_PERCENT),
             island_hwnd: AtomicIsize::new(0),
             defer_ui_tasks: AtomicBool::new(false),
             deferred_ui_tasks: Mutex::new(Vec::new()),

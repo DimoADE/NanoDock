@@ -122,6 +122,8 @@ pub(crate) fn sync_widget_backdrop_capture(
     };
     let hwnd = surf.hwnd();
     let want_liquid = surf.is_visible()
+        && !state.occluded
+        && !surf.is_fullscreen_suspended()
         && !state.reduce_transparency
         && !state.frosted
         && state.card_style.is_liquid_glass()
@@ -142,13 +144,12 @@ pub(crate) fn sync_widget_backdrop_capture(
             size_px: [plan.capture_size_px.0 as u32, plan.capture_size_px.1 as u32],
         }),
     );
-    capture.sync_with_lens(
+    capture.sync_wallpaper_only_with_lens(
         hwnd,
         plan.capture_pos_px,
         plan.capture_size_px,
         Some(plan.lens_probe_px),
         true,
-        state.allow_screenshots,
     );
 }
 

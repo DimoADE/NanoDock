@@ -88,6 +88,23 @@ mod enabled {
             );
         }
 
+        fn sync_wallpaper_only_with_lens(
+            &mut self,
+            hwnd: isize,
+            origin_px: (i32, i32),
+            size_px: (i32, i32),
+            lens_rect: Option<[i32; 4]>,
+            active: bool,
+        ) {
+            self.0.sync_wallpaper_only_with_lens(
+                hwnd,
+                origin_px,
+                size_px,
+                lens_rect,
+                active,
+            );
+        }
+
         fn stop(&mut self) {
             self.0.stop();
         }
@@ -558,6 +575,7 @@ mod enabled {
                 .map(|d| WidgetBtDeviceSample {
                     name: d.name.clone(),
                     battery_percent: d.battery_percent,
+                    class_of_device: d.class_of_device,
                 })
                 .collect()
         }
@@ -849,6 +867,16 @@ mod enabled {
         (app, handle, host_handle)
     }
 
+    /// Pushes fresh desktop/Notification Center widget telemetry from a background MTA thread.
+    pub fn push_widgets_telemetry_from_background() {
+        if let Some(host) = active_widgets_handle() {
+            DesktopWidgetsController::push_telemetry_from_background(
+                host.controller(),
+                host.bridge().as_ref(),
+            );
+        }
+    }
+
     /// Reconciles live mounted/detached NanoIsland `.rn` plugin instances inside the widget
     /// worker against the latest persisted `Preferences.island`.
     pub fn sync_island_plugin_mounts_now() {
@@ -935,63 +963,18 @@ pub use enabled::{
     popover_scene_widget_gallery_drag_rt, popover_scene_widget_gallery_en,
     popover_scene_widget_gallery_light, popover_scene_widget_gallery_rt,
     popover_scene_widget_settings_dark, popover_scene_widget_settings_en,
-    popover_scene_widget_settings_light, popover_scene_widget_settings_rt, register_widgets_handle,
-    resolve_widgets_controller, run_widget_audit_cli, shutdown_widgets, start_widget_dev_hotkey,
-    sync_island_plugin_mounts_now,
+    popover_scene_widget_settings_light, popover_scene_widget_settings_rt,
+    push_widgets_telemetry_from_background, register_widgets_handle, resolve_widgets_controller,
+    run_widget_audit_cli, shutdown_widgets, start_widget_dev_hotkey, sync_island_plugin_mounts_now,
 };
 
 #[cfg(not(feature = "feat-widgets"))]
-mod disabled {
-    use shell_ui::widget_renderer::DesktopWidgetItemView;
-    use shell_widget_ir::{WidgetAppearancePolicy, WidgetCardStyle};
-
-    /// Lightweight mirror of `feat_widgets::WidgetRuntimeSummary` when `feat-widgets` is disabled.
-    #[derive(Clone, Debug, Default)]
-    pub struct WidgetRuntimeSummary {
-        pub appearance_policy: WidgetAppearancePolicy,
-        pub nc_card_style: WidgetCardStyle,
-        pub show_desktop_widgets: bool,
-        pub has_visible_desktop_widgets: bool,
-        pub dev_mode: bool,
-        pub aod_mode: bool,
-        pub accessory_items: Vec<DesktopWidgetItemView>,
-    }
-
-    /// Zero-sized placeholder when `feat-widgets` is compiled out.
-    #[derive(Default)]
-    pub struct SecondaryDesktopWidgetsHost;
-
-    impl SecondaryDesktopWidgetsHost {
-        pub fn shutdown(&mut self) {}
-    }
-
-    pub fn run_widget_audit_cli(_args: &[String]) -> i32 {
-        eprintln!("[shell-app] Desktop Widgets feature (`feat-widgets`) is disabled in this build.");
-        1
-    }
-
-    pub fn island_widget_instance_id(widget_id: &str, size: shell_widget_ir::WidgetSize) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in widget_id.trim().to_ascii_lowercase().as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let size_tag = match size {
-            shell_widget_ir::WidgetSize::IslandCompact => 1u64,
-            shell_widget_ir::WidgetSize::IslandExpanded => 2u64,
-            shell_widget_ir::WidgetSize::IslandVertical => 3u64,
-            shell_widget_ir::WidgetSize::IslandDetached => 4u64,
-            _ => 0u64,
-        };
-        0x4000_0000 | ((hash & 0x0fff_fff0) | size_tag)
-    }
-
-    pub fn shutdown_widgets() {}
-    pub fn sync_island_plugin_mounts_now() {}
-}
+#[path = "widgets_bridge_disabled.rs"]
+mod disabled;
 
 #[cfg(not(feature = "feat-widgets"))]
 pub use disabled::{
     SecondaryDesktopWidgetsHost, WidgetRuntimeSummary, island_widget_instance_id,
-    run_widget_audit_cli, shutdown_widgets, sync_island_plugin_mounts_now,
+    push_widgets_telemetry_from_background, run_widget_audit_cli, shutdown_widgets,
+    sync_island_plugin_mounts_now,
 };

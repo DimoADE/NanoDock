@@ -36,9 +36,14 @@ pub use crate::tokens::{
     MENUBAR_TRAY_TOOLTIP_DWELL_S, MENUBAR_TRAY_TOOLTIP_KNOWN_FLYOUT_S,
     MENUBAR_TRAY_TOOLTIP_SWITCH_S, MENUBAR_VOLUME_SCROLL_STEP,
 };
+use nano_config::TrayIslandAvoidanceMode;
 use crate::tray_strip::{
     TrayDragPhase, TrayDragPreviewLayout, TrayDragSession, compute_dual_zone_tray_geometry_ex,
     compute_tray_drag_preview_layout,
+};
+use crate::tray_strip_island::{
+    attach_icon_collection_button, compute_dual_zone_tray_geometry_avoiding_island,
+    split_tray_for_icon_collection,
 };
 
 #[path = "menubar_sections/clusters.rs"]
@@ -308,16 +313,155 @@ fn build_menubar_root(
         .child(bottom_line)
 }
 
+struct ResolvedTrayAvoidance<'a> {
+    visible_left: &'a [&'a TrayIconViewItem],
+    visible_pinned: &'a [&'a TrayIconViewItem],
+    collection_overflow_ids: Vec<String>,
+    tray_geom: crate::tray_strip::TrayStripGeometry,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_tray_avoidance<'a>(
+    s: &MenuBarState,
+    displayed_left_items: &'a [&'a TrayIconViewItem],
+    pinned_items: &'a [&'a TrayIconViewItem],
+    has_overflow_chevron: bool,
+    left_zone_progress: f32,
+    px_scale: f32,
+    is_full_expand_mode: bool,
+    tray_right_edge_in_bar: f32,
+    active_island_span: Option<[f32; 2]>,
+    drag_preview: Option<&TrayDragPreviewLayout>,
+) -> ResolvedTrayAvoidance<'a> {
+    if let Some(preview) = drag_preview {
+        return ResolvedTrayAvoidance {
+            visible_left: displayed_left_items,
+            visible_pinned: pinned_items,
+            collection_overflow_ids: Vec::new(),
+            tray_geom: preview.geometry.clone(),
+        };
+    }
+    if let Some([island_l, island_r]) = active_island_span {
+        match s.tray_island_avoidance {
+            TrayIslandAvoidanceMode::SkipIsland => {
+                let island_skip_rel = [
+                    island_l - tray_right_edge_in_bar,
+                    island_r - tray_right_edge_in_bar,
+                ];
+                let tray_geom = compute_dual_zone_tray_geometry_avoiding_island(
+                    0.0,
+                    pinned_items.len(),
+                    displayed_left_items.len(),
+                    has_overflow_chevron,
+                    left_zone_progress,
+                    px_scale,
+                    false,
+                    is_full_expand_mode,
+                    Some(island_skip_rel),
+                );
+                return ResolvedTrayAvoidance {
+                    visible_left: displayed_left_items,
+                    visible_pinned: pinned_items,
+                    collection_overflow_ids: Vec::new(),
+                    tray_geom,
+                };
+            }
+            TrayIslandAvoidanceMode::IconCollection => {
+                let avail_right_w = (tray_right_edge_in_bar - island_r).max(0.0);
+                let split = split_tray_for_icon_collection(
+                    avail_right_w,
+                    pinned_items.len(),
+                    displayed_left_items.len(),
+                    has_overflow_chevron,
+                    left_zone_progress,
+                    px_scale,
+                    is_full_expand_mode,
+                );
+                if split.show_collection_btn {
+                    let mut collection_overflow_ids =
+                        Vec::with_capacity(split.total_overflow_count());
+                    for item in &displayed_left_items[..split.overflow_left_count] {
+                        collection_overflow_ids.push(item.id.clone());
+                    }
+                    for item in &pinned_items[..split.overflow_pinned_count] {
+                        collection_overflow_ids.push(item.id.clone());
+                    }
+                    let visible_left = &displayed_left_items[split.overflow_left_count..];
+                    let visible_pinned = &pinned_items[split.overflow_pinned_count..];
+                    let base = compute_dual_zone_tray_geometry_ex(
+                        0.0,
+                        visible_pinned.len(),
+                        visible_left.len(),
+                        has_overflow_chevron,
+                        left_zone_progress,
+                        px_scale,
+                        false,
+                        is_full_expand_mode,
+                    );
+                    return ResolvedTrayAvoidance {
+                        visible_left,
+                        visible_pinned,
+                        collection_overflow_ids,
+                        tray_geom: attach_icon_collection_button(base),
+                    };
+                }
+            }
+        }
+    }
+    let tray_geom = compute_dual_zone_tray_geometry_ex(
+        0.0,
+        pinned_items.len(),
+        displayed_left_items.len(),
+        has_overflow_chevron,
+        left_zone_progress,
+        px_scale,
+        false,
+        is_full_expand_mode,
+    );
+    ResolvedTrayAvoidance {
+        visible_left: displayed_left_items,
+        visible_pinned: pinned_items,
+        collection_overflow_ids: Vec::new(),
+        tray_geom,
+    }
+}
+
+fn compute_max_expanded_tray(
+    effective_bar_w: f32,
+    skip_island_w: f32,
+    quick_launchers_w: f32,
+    has_battery: bool,
+) -> usize {
+    if skip_island_w > 0.0 {
+        let pitch = crate::tokens::MENUBAR_TRAY_ITEM_W_DIP + crate::tokens::tray_gap();
+        let chrome = crate::tokens::MENUBAR_TRAY_DIVIDER_SLOT_SPAN_DIP
+            + crate::tokens::MENUBAR_TRAY_CHEVRON_W_DIP
+            + crate::tokens::MENUBAR_TRAY_CHEVRON_GAP_DIP;
+        let status = if has_battery {
+            MENUBAR_STATUS_CLUSTER_WITH_BATTERY_W_DIP
+        } else {
+            MENUBAR_STATUS_CLUSTER_W_DIP
+        };
+        let reserved = crate::tokens::MENUBAR_LEFT_CLUSTER_MIN_W_DIP
+            + MENUBAR_SAFE_MARGIN_X_DIP * 2.0
+            + MENUBAR_RIGHT_GUTTER_DIP
+            + status
+            + chrome
+            + quick_launchers_w;
+        let avail = (effective_bar_w - skip_island_w - reserved).max(0.0);
+        return ((avail / pitch).floor() as usize).max(1);
+    }
+    MenuBarState::physical_tray_capacity_for_width(
+        (effective_bar_w - quick_launchers_w).max(0.0),
+        has_battery,
+    )
+}
+
 /// Declarative Rune view for the full-width `28 DIP` interactive macOS-style MenuBar.
 pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
     let motion_profile = ShellMotionProfile::from_config(&s.motion_config, s.reduce_motion);
     let theme = resolve_menubar_cluster_theme(s, motion_profile);
 
-    // Every live tray icon is laid out (no count cap); only a physical overflow bound clamps the
-    // strip when it cannot possibly fit, so core left items (`Apple`, `Window`, `Workspace`) + right
-    // status controls never overlap. `cx.layout_size("menubar-root")` settles synchronously on the
-    // very first frame, while `on_layout` on `menubar-root` mirrors the width into
-    // `state.window_width_dip`.
     let effective_bar_w = cx
         .layout_size("menubar-root")
         .map(|[w, _]| w)
@@ -327,8 +471,22 @@ pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
         } else {
             1440.0
         });
-    let max_expanded_tray = MenuBarState::physical_tray_capacity_for_width(
+    let quick_launcher_count = s.tray_launchers.len()
+        + usize::from(s.monitor_icon)
+        + usize::from(s.spotlight_icon)
+        + usize::from(s.brightness_icon);
+    let quick_launchers_w = quick_launcher_count as f32 * 24.0;
+    let active_island_span = s
+        .island_avoidance_span_dip
+        .filter(|&[l, r]| l.is_finite() && r.is_finite() && r - l > 0.5);
+    let skip_island_w = match (s.tray_island_avoidance, active_island_span) {
+        (TrayIslandAvoidanceMode::SkipIsland, Some([l, r])) => r - l,
+        _ => 0.0,
+    };
+    let max_expanded_tray = compute_max_expanded_tray(
         effective_bar_w,
+        skip_island_w,
+        quick_launchers_w,
         s.battery_percent.is_some(),
     );
     let tray_len = s.tray_items.len();
@@ -371,6 +529,30 @@ pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
             || auto_peek_active
             || active_drag_session.is_some()
             || s.tray_zones_explicit);
+    let status_cluster_w = (if s.battery_percent.is_some() {
+        MENUBAR_STATUS_CLUSTER_WITH_BATTERY_W_DIP
+    } else {
+        MENUBAR_STATUS_CLUSTER_W_DIP
+    } - if s.show_network { 0.0 } else { 26.0 }
+        - if s.show_controls { 0.0 } else { 28.0 }
+        - if s.show_clock { 0.0 } else { 136.0 })
+    .max(0.0);
+    let fallback_right_edge = (effective_bar_w
+        - MENUBAR_SAFE_MARGIN_X_DIP
+        - status_cluster_w
+        - MENUBAR_RIGHT_GUTTER_DIP)
+        .max(0.0);
+    let tray_right_edge_in_bar = s
+        .right_of_tray_width_dip
+        .filter(|&w| w > 0.5)
+        .map(|w| (effective_bar_w - w).max(0.0))
+        .or_else(|| {
+            s.tray_strip_rect
+                .filter(|r| r[2] > 0.5)
+                .map(|r| r[0] + r[2])
+        })
+        .unwrap_or(fallback_right_edge);
+
     let drag_preview: Option<TrayDragPreviewLayout> = active_drag_session.map(|sess| {
         compute_tray_drag_preview_layout(
             0.0,
@@ -380,46 +562,29 @@ pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
             cx.env().scale,
         )
     });
-    let tray_geom = if let Some(ref preview) = drag_preview {
-        preview.geometry.clone()
-    } else {
-        compute_dual_zone_tray_geometry_ex(
-            0.0,
-            pinned_items.len(),
-            displayed_left_items.len(),
-            has_overflow_chevron,
-            left_zone_progress,
-            cx.env().scale,
-            false,
-            is_full_expand_mode,
-        )
-    };
-    let quick_launcher_count = s.tray_launchers.len()
-        + usize::from(s.monitor_icon)
-        + usize::from(s.spotlight_icon)
-        + usize::from(s.brightness_icon);
-    let quick_launchers_w = quick_launcher_count as f32 * 24.0;
-    let status_cluster_w = if s.battery_percent.is_some() {
-        MENUBAR_STATUS_CLUSTER_WITH_BATTERY_W_DIP
-    } else {
-        MENUBAR_STATUS_CLUSTER_W_DIP
-    } - if s.show_network { 0.0 } else { 26.0 }
-        - if s.show_controls { 0.0 } else { 28.0 }
-        - if s.show_clock { 0.0 } else { 136.0 };
+    let resolved = resolve_tray_avoidance(
+        s,
+        displayed_left_items,
+        &pinned_items,
+        has_overflow_chevron,
+        left_zone_progress,
+        cx.env().scale,
+        is_full_expand_mode,
+        tray_right_edge_in_bar,
+        active_island_span,
+        drag_preview.as_ref(),
+    );
     let estimated_right_w = if tray_len == 0 {
         0.0
     } else {
-        tray_geom.total_w() + MENUBAR_RIGHT_GUTTER_DIP
+        resolved.tray_geom.total_w() + MENUBAR_RIGHT_GUTTER_DIP
     } + quick_launchers_w
-        + status_cluster_w.max(0.0);
+        + status_cluster_w;
     let spare = (effective_bar_w - estimated_right_w - MENUBAR_LEFT_CLUSTER_FULL_W_DIP).max(0.0);
     let menu_reserve = if s.application_menus.is_empty() { 0.0 } else { 160.0 };
     let (capsules, capsules_width) = finder::capsules(s, &theme, (spare - menu_reserve).max(0.0));
     let left_budget = effective_bar_w - estimated_right_w - capsules_width;
     let title_budget = (left_budget - MENUBAR_LEFT_CLUSTER_FULL_W_DIP).max(0.0);
-    // Adaptive de-escalation for very wide expanded tray strips (15–30+ icons): drop the window
-    // title first (budget above), then the App Name label, keeping `Apple` / `Window` / `Workspace` and
-    // every tray icon visible instead of truncating the strip.
     let show_app_name = left_budget >= MENUBAR_LEFT_CLUSTER_FULL_W_DIP;
 
     let left = build_left_cluster(s, show_app_name, title_budget, &theme);
@@ -427,10 +592,11 @@ pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
         s,
         capsules,
         tray_len,
-        displayed_left_items,
-        &pinned_items,
+        resolved.visible_left,
+        resolved.visible_pinned,
+        &resolved.collection_overflow_ids,
         left_zone_progress,
-        &tray_geom,
+        &resolved.tray_geom,
         active_drag_session,
         drag_preview.as_ref(),
         &theme,

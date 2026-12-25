@@ -785,7 +785,7 @@ fn slot_bluetooth(s: &NanoIslandState, palette: &IslandPalette) -> Option<El> {
         let (tint, pct) = bt_device_tint_pct(dev, palette);
         chip = chip.child(
             row().key(format!("island-slot-bt-item-{idx}")).gap(2.5).center_y()
-                .child(icon(&MacIcon::HEADPHONES_BT, 11.0).color(tint))
+                .child(icon(super::pages::devices::wireless_device_icon(dev), 11.0).color(tint))
                 .child(tnum_text(pct, 10.5, 600.0, tint)),
         );
     }

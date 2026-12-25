@@ -603,12 +603,12 @@ impl DesktopWidgetsController {
                 ctrl.sync_appearance_flags_when_idle(bridge);
                 return;
             }
-            ctrl.sync_active_worker_instances(nc_open);
             let active_any = (ctrl.layout.show_desktop_widgets
                 && ctrl.has_any_active_visible_cards())
                 || (nc_open && !ctrl.layout.accessory_slots.is_empty())
                 || !ctrl.island_plugins.mounted_instances.is_empty();
             if !active_any {
+                ctrl.sync_active_worker_instances(nc_open);
                 ctrl.sync_appearance_flags_when_idle(bridge);
                 return;
             }
@@ -620,7 +620,9 @@ impl DesktopWidgetsController {
             clip_hint.as_ref().map(|(seq, text)| (*seq, text.as_str())),
         );
         if let Ok(mut ctrl) = ctrl_arc.try_lock() {
+            // Send fresh telemetry before activating NC widgets so `clock_calendar` never renders stale time.
             ctrl.apply_telemetry_sample(sample, false);
+            ctrl.sync_active_worker_instances(nc_open);
         }
     }
 
@@ -830,6 +832,8 @@ impl DesktopWidgetsController {
             Vec::new()
         };
         let suppress_host_backdrop = rt.state.reduce_transparency
+            || rt.state.occluded
+            || wake.is_fullscreen_suspended()
             || (rt.state.card_style.is_liquid_glass()
                 && should_hide_host_backdrop_for_optical_lens(
                     rt.state.reduce_transparency,

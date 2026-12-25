@@ -116,6 +116,7 @@ pub use system_status::{
     format_macos_datetime_parts_for_locale, format_preferences_clock_text, get_system_status, get_system_status_for_locale,
     get_system_status_localized, local_timezone_city_label, local_utc_offset_secs,
     query_user_preferred_ui_languages, sample_fast_cpu_memory_battery, sample_memory_percent_only,
+    unix_secs_to_local_datetime,
 };
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use shell_island_core::{ImAppKind, IslandAction, SenseAction};
 use shell_ui::brand_icons::render_im_app_icon;
 use shell_ui::colors::IslandPalette;
 
-use super::capsule::island_surface_chrome_with_blur;
+use super::capsule::island_surface_chrome_styled;
 use super::host_handlers::{island_hover, island_press};
 use super::motion_effects::{apply_island_press, im_wing_transition};
 use nano_i18n::island::loc4;
@@ -339,12 +339,14 @@ pub fn render_im_side_wing(
         }))
         .child(inner);
 
-    island_surface_chrome_with_blur(
+    island_surface_chrome_styled(
         base,
         s.config.style_mode,
         s.effective_dark(),
         s.reduce_transparency,
+        s.glass_tinted,
         Some(s.blur_percent),
+        s.low_cost_igpu,
         radius,
         palette,
     )

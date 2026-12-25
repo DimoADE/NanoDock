@@ -1,4 +1,4 @@
-//! Deterministic headless `--snap` scene builders and the 60-scene table for
+//! Deterministic headless `--snap` scene builders and the 63-scene table for
 //! `--window nano-island --scene <name>`, gated behind `#[cfg(any(test, feature = "dev-tooling"))]`.
 
 use nano_i18n::UiLocale;
@@ -254,7 +254,7 @@ fn v2_agent_alert_scene(
     s.alert_hovered = hovered;
 }
 
-/// All 60 deterministic headless `--snap` scenes for window `"nano-island"`.
+/// All 63 deterministic headless `--snap` scenes for window `"nano-island"`.
 pub const ISLAND_SCENES: &[IslandSceneEntry] = &[
     ("compact-light", |s| {
         compact_scene(s, false, false, IslandStyleMode::LiquidGlass);
@@ -485,6 +485,20 @@ pub const ISLAND_SCENES: &[IslandSceneEntry] = &[
     ("v3-perf-rt", |s| {
         v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_PERFORMANCE);
         s.reduce_transparency = true;
+    }),
+    ("v3-shelf-drag-light", |s| {
+        v2_expanded_scene(s, false, IslandStyleMode::LiquidGlass, ISLAND_PAGE_SHELF);
+        s.file_drag_hovering = true;
+    }),
+    ("v3-shelf-drag-dark", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::Classic, ISLAND_PAGE_SHELF);
+        s.file_drag_hovering = true;
+    }),
+    ("v3-shelf-drag-rt", |s| {
+        v2_expanded_scene(s, true, IslandStyleMode::LiquidGlass, ISLAND_PAGE_SHELF);
+        s.reduce_transparency = true;
+        s.hub.shelf.files.clear();
+        s.file_drag_hovering = true;
     }),
     ("v2-expanded-agent-alert-light", |s| {
         v2_agent_alert_scene(s, false, false, IslandStyleMode::LiquidGlass, true);

@@ -242,6 +242,7 @@ impl AppsLauncherState {
     /// Opens a category folder in `Grouped` view with the exact Launchpad spring zoom animation
     /// originating from `origin_offset` relative to the "All Apps" viewport center.
     pub fn open_category_group(&mut self, cat: AppsLauncherCategory, origin_offset: [f32; 2]) {
+        self.category_group_title = TextEdit::new(self.category_group_display_name(cat));
         self.expanded_category_group = Some(cat);
         self.closing_category_group = None;
         self.floating_folder = None;
@@ -251,15 +252,49 @@ impl AppsLauncherState {
         self.context_menu_app_id = None;
         self.toolbar_menu_open = false;
         self.power_menu_open = false;
+        self.query.focused = false;
         self.group_folder_anim.snap(0.0);
         self.group_folder_anim
             .set_target_with_motion(1.0, self.reduce_motion);
         self.sync_group_folder_live();
     }
 
-    /// Closes the expanded category folder in `Grouped` view with Launchpad reverse-zoom animation.
+    /// Opens a category folder in `Grouped` view and focuses its inline title editor immediately.
+    pub fn open_category_group_for_rename(
+        &mut self,
+        cat: AppsLauncherCategory,
+        origin_offset: [f32; 2],
+    ) {
+        self.open_category_group(cat, origin_offset);
+        self.category_group_title.focused = true;
+    }
+
+    /// Commits the current inline title edit for `cat` (clearing custom name back to default when
+    /// blank or identical to the localized default) and notifies the host persistence callback.
+    pub fn commit_category_group_rename(&mut self, cat: AppsLauncherCategory) {
+        let trimmed = self.category_group_title.text.trim().to_owned();
+        let default_label = cat.label(self.locale);
+        let stored = if trimmed.is_empty() || trimmed == default_label {
+            self.category_group_names.remove(&cat);
+            String::new()
+        } else {
+            self.category_group_names.insert(cat, trimmed.clone());
+            trimmed
+        };
+        let resolved = self.category_group_display_name(cat);
+        self.category_group_title.replace_text(resolved);
+        self.category_group_title.focused = false;
+        if let Some(cb) = &self.callbacks.on_rename_category_group {
+            cb(cat, &stored);
+        }
+    }
+
+    /// Commits any title edit and closes the expanded category folder in `Grouped` view with
+    /// Launchpad reverse-zoom animation.
     pub fn close_category_group(&mut self) {
         if let Some(active) = self.expanded_category_group.take() {
+            self.commit_category_group_rename(active);
+            self.query.focused = true;
             self.last_group_folder_poll_at = None;
             if self.reduce_motion {
                 self.closing_category_group = None;

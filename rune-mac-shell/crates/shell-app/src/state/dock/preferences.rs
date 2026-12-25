@@ -237,11 +237,12 @@ impl ShellRuntime {
         let menubar_blur_percent = global_blur_percent.min(100);
         let launchers = self.tray_launchers(&p.tray_apps);
         let apple_icon = p.left_icon == 1;
-        let (network, controls, clock, collapse) = (
+        let (network, controls, clock, collapse, tray_island_avoidance) = (
             p.network,
             p.control_center,
             p.notification_center,
             p.collapse,
+            p.tray_island_avoidance,
         );
         self.broadcast_to_all_menubars_if_tx(move |s, tx| {
             tx.set_font_families(font, "Consolas");
@@ -257,6 +258,7 @@ impl ShellRuntime {
             s.show_controls = controls;
             s.show_clock = clock;
             s.collapse_tray = collapse;
+            s.tray_island_avoidance = tray_island_avoidance;
             true
         });
         self.wake_menubar_surface();

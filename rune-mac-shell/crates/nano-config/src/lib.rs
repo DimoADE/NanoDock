@@ -51,7 +51,9 @@ pub use island::{
     is_builtin_island_page_id,
 };
 pub use monitor::{NanoMonitorPreferences, ProcessRuleAction, ProcessRuleEntry};
-pub use preferences::{NanoWindowOpenBehavior, Preferences, ShellPreferences};
+pub use preferences::{
+    NanoWindowOpenBehavior, Preferences, ShellPreferences, TrayIslandAvoidanceMode,
+};
 pub use search::{NanoSearchPreferences, default_nanosearch_excluded_patterns};
 pub use settings::{
     AutostartMode, ControlTile, DEFAULT_DOCK_ICON_SIZE_DIP, DEFAULT_DOCK_MAGNIFY_PERCENT, DockEdge,

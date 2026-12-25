@@ -265,6 +265,7 @@ macro_rules! build_shell_runtime {
             is_battery_popover_open: AtomicBool::new(false),
             is_ime_popover_open: AtomicBool::new(false),
             is_window_fan_open: AtomicBool::new(false),
+            is_tray_overflow_open: AtomicBool::new(false),
             tooltip_release_deadline_ms: AtomicU64::new(0),
             dock_hit_regions: InteractiveHitRegions::new(),
             status_ui_pending: AtomicBool::new(false),
@@ -297,6 +298,9 @@ macro_rules! build_shell_runtime {
             widget_summary: RwLock::new(WidgetRuntimeSummary::default()),
             feature_registry: Arc::new(nano_shell_api::FeatureRegistry::new()),
             command_bus: crate::app::command_bus::AppCommandBus::new(),
+            island_menubar_avoidance: RwLock::new(None),
+            tray_collection_slots: RwLock::new(HashMap::new()),
+            tray_overflow_machine: Mutex::new(crate::state::TrayOverflowHoverMachine::new()),
         }
     };
 }

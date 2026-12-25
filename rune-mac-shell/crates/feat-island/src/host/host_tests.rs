@@ -346,11 +346,15 @@ fn detached_pool_set_suppressed_restores_hit_regions_and_backdrop() {
         app_handle: None,
         window_handle: None,
         surface: Arc::clone(&surface_arc),
+        capture: Arc::new(Mutex::new(None)),
+        optical_probe: Arc::new(super::bridge_api::NoopIslandOpticalLensProbe),
         hwnd: Arc::new(AtomicIsize::new(hwnd_guard.raw())),
         live_hwnds: Arc::new(RwLock::new(vec![hwnd_guard.raw()])),
         closing_intentionally: Arc::new(AtomicBool::new(false)),
         released_or_failed: Arc::new(AtomicBool::new(false)),
         suppressed: Arc::new(AtomicBool::new(false)),
+        last_win_rect_px: Arc::new(Mutex::new(card_rect)),
+        allow_screenshots_flag: Arc::new(AtomicBool::new(false)),
         pending_backdrop: Arc::new(Mutex::new(None)),
         hidden_for_bridge: false,
         drag_grab_offset_px: None,
@@ -359,6 +363,8 @@ fn detached_pool_set_suppressed_restores_hit_regions_and_backdrop() {
         style_mode: IslandStyleMode::LiquidGlass,
         reduce_transparency: false,
         blur_percent: 35,
+        exclude_from_capture: false,
+        allow_screenshots: false,
     };
 
     let mut pool = DetachedIslandPool::default();

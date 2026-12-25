@@ -26,8 +26,8 @@ pub use preferences::{
     DEFAULT_NANOSHOT_FILE_NAME_TEMPLATE, MAX_CUSTOM_SIDEBAR_GROUPS, MAX_NEW_FILE_TEMPLATES,
     NanoFilesNewItemTemplate, NanoFilesPreferences, NanoFilesSidebarGroup, NanoMonitorPreferences,
     NanoSearchPreferences, NanoShotPreferences, NanoWindowOpenBehavior, Preferences,
-    ProcessRuleAction, ProcessRuleEntry, default_nanosearch_excluded_patterns,
-    default_new_file_templates,
+    ProcessRuleAction, ProcessRuleEntry, TrayIslandAvoidanceMode,
+    default_nanosearch_excluded_patterns, default_new_file_templates,
 };
 mod recents;
 mod recycle_bin;

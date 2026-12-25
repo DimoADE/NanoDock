@@ -2,7 +2,7 @@
 
 use std::mem::size_of;
 
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, MonitorFromWindow,
@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW,
+    FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
@@ -30,14 +30,39 @@ use super::predicates::{
 };
 use super::screenshot_overlay::is_screenshot_overlay_window;
 
-/// Returns `true` if a Win32 native `#32768` popup context menu is currently visible on screen.
+/// Returns `true` if a visible, non-cloaked, non-empty Win32 native `#32768` popup context menu
+/// is currently on screen.
+///
+/// Iterates `#32768` top-level windows and rejects cloaked, iconic, zero-area, or off-screen
+/// sentinel menus so lingering ghost `#32768` handles can never wedge Dock auto-hide open.
 pub fn is_native_popup_menu_open() -> bool {
-    unsafe {
-        let Ok(hwnd) = FindWindowW(w!("#32768"), PCWSTR::null()) else {
-            return false;
+    let mut after: Option<HWND> = None;
+    for _ in 0..32 {
+        let Ok(hwnd) = (unsafe { FindWindowExW(None, after, w!("#32768"), PCWSTR::null()) })
+        else {
+            break;
         };
-        !hwnd.0.is_null() && IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool()
+        if hwnd.0.is_null() {
+            break;
+        }
+        after = Some(hwnd);
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() }
+            || !unsafe { IsWindowVisible(hwnd).as_bool() }
+            || unsafe { IsIconic(hwnd).as_bool() }
+            || read_dwm_cloaked(hwnd) != 0
+        {
+            continue;
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+            continue;
+        }
+        if rc.right - rc.left > 2 && rc.bottom - rc.top > 2 && rc.left > -16_000 && rc.top > -16_000
+        {
+            return true;
+        }
     }
+    false
 }
 
 /// Single-window read-only foreground mode probe (`0` `EnumWindows` calls!) invoked by the main

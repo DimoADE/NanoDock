@@ -75,6 +75,78 @@ impl ShellRuntime {
         island_bridge::top_edge_exclusion_x_px(monitor_hmon)
     }
 
+    /// Returns the current live top-edge NanoIsland MenuBar avoidance span `[left_dip, right_dip]`
+    /// for `monitor_hmon`, or `None` when NanoIsland is disabled, hidden, or on another display.
+    pub fn island_menubar_avoidance_for_monitor(&self, monitor_hmon: isize) -> Option<[f32; 2]> {
+        let current = *self
+            .island_menubar_avoidance
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let (target_hmon, span) = current?;
+        let primary = self.primary_monitor_id();
+        if target_hmon == monitor_hmon
+            || (target_hmon == 0 && (monitor_hmon == 0 || monitor_hmon == primary))
+            || (monitor_hmon == 0 && target_hmon == primary)
+        {
+            Some(span)
+        } else {
+            None
+        }
+    }
+
+    /// Updates the live top-edge NanoIsland MenuBar avoidance span and pushes it to the matching
+    /// monitor's `MenuBarState` (clearing all other monitors), skipping redundant broadcasts when
+    /// the span moved by `<= 0.75 DIP`.
+    pub fn sync_island_menubar_avoidance(&self, next: Option<(isize, [f32; 2])>) {
+        let changed = {
+            let mut guard = self
+                .island_menubar_avoidance
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let same = match (*guard, next) {
+                (None, None) => true,
+                (Some((pm, ps)), Some((nm, ns))) => {
+                    pm == nm && (ps[0] - ns[0]).abs() <= 0.75 && (ps[1] - ns[1]).abs() <= 0.75
+                }
+                _ => false,
+            };
+            if same {
+                false
+            } else {
+                *guard = next;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        let primary_id = self.primary_monitor_id();
+        let primary_span = next.and_then(|(hmon, span)| {
+            (hmon == 0 || primary_id == 0 || hmon == primary_id).then_some(span)
+        });
+        self.windows.menubar_handle.update_if(move |state, _| {
+            if state.island_avoidance_span_dip != primary_span {
+                state.island_avoidance_span_dip = primary_span;
+                true
+            } else {
+                false
+            }
+        });
+        self.wake_menubar_surface();
+        for (sec_hmon, handle, wake, _) in self.snapshot_secondary_menubar_handles() {
+            let sec_span = next.and_then(|(hmon, span)| (hmon == sec_hmon).then_some(span));
+            handle.update_if(move |state, _| {
+                if state.island_avoidance_span_dip != sec_span {
+                    state.island_avoidance_span_dip = sec_span;
+                    true
+                } else {
+                    false
+                }
+            });
+            wake();
+        }
+    }
+
     /// Toggles NanoIsland visibility/expansion from the global `ToggleIsland` shortcut.
     pub fn toggle_nano_island(&self) {
         island_bridge::toggle();

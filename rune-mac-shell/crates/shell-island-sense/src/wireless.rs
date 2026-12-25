@@ -460,46 +460,56 @@ const fn is_low_battery(connected: bool, battery_percent: Option<u8>, threshold:
 }
 
 /// Built-in pluggable compatibility rules for common Bluetooth & 2.4GHz peripherals.
+///
+/// Explicit device-type rules (`keyboard`, `mouse`, `gamepad`, `speaker`, `headset`) are ordered
+/// before generic transport/receiver keywords (`lightspeed`, `slipstream`, `2.4g`, etc.) so a
+/// multi-mode or 2.4GHz keyboard (e.g. `"G915 Lightspeed"`, `"2.4G Mechanical Keyboard"`) is
+/// never misclassified as a mouse or headset.
 pub fn default_compat_rules() -> Vec<DeviceCompatRule> {
     vec![
-        // 2.4GHz USB receivers & proprietary low-latency wireless dongles
-        DeviceCompatRule::new("lightspeed", "mouse", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("logi bolt", "mouse", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("unifying", "mouse", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("hyperspeed", "mouse", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("slipstream", "headset", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("2.4g keyboard", "keyboard", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("2.4g mouse", "mouse", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("2.4g headset", "headset", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("2.4g", "mouse", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("wireless receiver", "mouse", WirelessTransport::Receiver24Ghz),
-        DeviceCompatRule::new("dongle", "peripheral", WirelessTransport::Receiver24Ghz),
-        // Bluetooth headsets & earbuds
-        DeviceCompatRule::new("airpods", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("freebuds", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("wh-1000", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("wf-1000", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("buds", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("headphone", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("headset", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("earbud", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("beats", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("bose", "headset", WirelessTransport::Bluetooth),
-        DeviceCompatRule::new("耳机", "headset", WirelessTransport::Bluetooth),
-        // Keyboards
+        // Keyboards (checked before generic 2.4GHz receiver rules)
         DeviceCompatRule::new("keyboard", "keyboard", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("keychron", "keyboard", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("nuphy", "keyboard", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("hhkb", "keyboard", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("mx keys", "keyboard", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("mx mechanical", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("magic keyboard", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("k380", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("k580", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("k860", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("g915", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("g715", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("pro x tkl", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("blackwidow", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("huntsman", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("deathstalker", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("royal kludge", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("akko", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("lofree", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("iqunix", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("melgeek", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("filco", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("leopold", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("varmilo", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("realforce", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("wooting", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("anne pro", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("rainy75", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("aula", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("kbd", "keyboard", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("键盘", "keyboard", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("鍵盤", "keyboard", WirelessTransport::Bluetooth),
         // Mice & trackpads
         DeviceCompatRule::new("mouse", "mouse", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("trackpad", "mouse", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("mx master", "mouse", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("mx anywhere", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("deathadder", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("basilisk", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("superlight", "mouse", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("鼠标", "mouse", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("滑鼠", "mouse", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("触控板", "mouse", WirelessTransport::Bluetooth),
         // Gamepads
         DeviceCompatRule::new("xbox", "gamepad", WirelessTransport::Bluetooth),
@@ -512,8 +522,74 @@ pub fn default_compat_rules() -> Vec<DeviceCompatRule> {
         // Speakers
         DeviceCompatRule::new("speaker", "speaker", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("marshall", "speaker", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("soundlink", "speaker", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("homepod", "speaker", WirelessTransport::Bluetooth),
         DeviceCompatRule::new("音箱", "speaker", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("扬声器", "speaker", WirelessTransport::Bluetooth),
+        // Bluetooth headsets & earbuds
+        DeviceCompatRule::new("airpods", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("freebuds", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("wh-1000", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("wf-1000", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("buds", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("headphone", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("headset", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("earbud", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("earphone", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("beats", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("bose", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("耳机", "headset", WirelessTransport::Bluetooth),
+        DeviceCompatRule::new("耳機", "headset", WirelessTransport::Bluetooth),
+        // Generic 2.4GHz USB receivers & proprietary low-latency wireless dongles (fallback)
+        DeviceCompatRule::new("lightspeed", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("logi bolt", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("unifying", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("hyperspeed", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("slipstream", "headset", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("2.4g", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("wireless receiver", "mouse", WirelessTransport::Receiver24Ghz),
+        DeviceCompatRule::new("dongle", "peripheral", WirelessTransport::Receiver24Ghz),
     ]
+}
+
+fn looks_like_24ghz_transport(low: &str) -> bool {
+    low.contains("2.4g")
+        || low.contains("lightspeed")
+        || low.contains("logi bolt")
+        || low.contains("unifying")
+        || low.contains("hyperspeed")
+        || low.contains("slipstream")
+        || low.contains("receiver")
+        || low.contains("dongle")
+}
+
+fn classify_cod_category(class_of_device: u32) -> Option<&'static str> {
+    if class_of_device == 0 {
+        return None;
+    }
+    let major = (class_of_device >> 8) & 0x1F;
+    let minor = (class_of_device >> 2) & 0x3F;
+    match major {
+        0x04 => Some(if minor == 0x05 || minor == 0x08 {
+            "speaker"
+        } else {
+            "headset"
+        }),
+        0x05 => {
+            // Check keyboard bit (0x10) before pointing bit (0x20) so combo keyboard+trackpad
+            // peripherals (minor 0x30) classify as keyboard unless explicitly named otherwise.
+            if (minor & 0x10) != 0 {
+                Some("keyboard")
+            } else if (minor & 0x20) != 0 {
+                Some("mouse")
+            } else if (minor & 0x03) == 0x01 || (minor & 0x03) == 0x02 {
+                Some("gamepad")
+            } else {
+                Some("peripheral")
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Classifies a peripheral into `(category, transport)` using the pluggable rule table first,
@@ -524,6 +600,7 @@ pub fn classify_wireless_device(
     rules: &[DeviceCompatRule],
 ) -> (String, WirelessTransport) {
     let low = name.trim().to_ascii_lowercase();
+    let is_24g_name = looks_like_24ghz_transport(&low);
     for rule in rules {
         let trimmed = rule.name_pattern.trim();
         if trimmed.is_empty() {
@@ -535,36 +612,17 @@ pub fn classify_wireless_device(
             low.contains(&trimmed.to_ascii_lowercase())
         };
         if matched {
-            return (rule.category.clone(), rule.transport);
+            let transport = if rule.transport == WirelessTransport::Receiver24Ghz || is_24g_name {
+                WirelessTransport::Receiver24Ghz
+            } else {
+                rule.transport
+            };
+            return (rule.category.clone(), transport);
         }
     }
 
-    // Fallback to Bluetooth Major/Minor Class of Device bits.
-    let major = (class_of_device >> 8) & 0x1F;
-    let minor = (class_of_device >> 2) & 0x3F;
-    let category = match major {
-        0x04 => {
-            if minor == 0x05 || minor == 0x08 {
-                "speaker"
-            } else {
-                "headset"
-            }
-        }
-        0x05 => {
-            if (minor & 0x10) != 0 && (minor & 0x20) == 0 {
-                "keyboard"
-            } else if (minor & 0x20) != 0 {
-                "mouse"
-            } else if (minor & 0x03) == 0x01 || (minor & 0x03) == 0x02 {
-                "gamepad"
-            } else {
-                "peripheral"
-            }
-        }
-        _ => "peripheral",
-    };
-
-    let transport = if low.contains("2.4g") || low.contains("receiver") || low.contains("dongle") {
+    let category = classify_cod_category(class_of_device).unwrap_or("peripheral");
+    let transport = if is_24g_name {
         WirelessTransport::Receiver24Ghz
     } else {
         WirelessTransport::Bluetooth

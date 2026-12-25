@@ -135,17 +135,20 @@ pub(super) fn plan_wgc_tiers<'a>(
     active_stage_hwnds: impl IntoIterator<Item = isize>,
     sidebar_groups: impl IntoIterator<Item = (bool, &'a [isize])>,
     in_flight_hwnds: impl IntoIterator<Item = isize>,
+    live_thumbnails: bool,
 ) -> (HashMap<isize, WgcThrottleTier>, HashSet<isize>) {
     let mut tiers = HashMap::new();
     let mut full_res_retain = HashSet::new();
     for h in active_stage_hwnds {
-        // Keep active desktop windows gently warmed at 2fps (`VisibleSidebar`) so departing
-        // windows already have a fresh 1:1 GPU frame without blocking on PrintWindow.
-        tiers.insert(h, WgcThrottleTier::VisibleSidebar);
+        // Live mode warms active desktop windows at 2fps; static mode freezes streams until cloak.
+        let tier = if live_thumbnails { WgcThrottleTier::VisibleSidebar } else { WgcThrottleTier::Frozen };
+        tiers.insert(h, tier);
         full_res_retain.insert(h);
     }
     for (is_hovered, windows) in sidebar_groups {
-        let tier = if is_hovered {
+        let tier = if !live_thumbnails {
+            WgcThrottleTier::Frozen
+        } else if is_hovered {
             WgcThrottleTier::HoveredActive
         } else {
             WgcThrottleTier::VisibleSidebar
@@ -156,13 +159,22 @@ pub(super) fn plan_wgc_tiers<'a>(
         }
     }
     for h in in_flight_hwnds {
-        tiers.insert(h, WgcThrottleTier::HoveredActive);
+        tiers.insert(
+            h,
+            if live_thumbnails { WgcThrottleTier::HoveredActive } else { WgcThrottleTier::Frozen },
+        );
         full_res_retain.insert(h);
     }
     (tiers, full_res_retain)
 }
 
 pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
+    if !st.engine.config.show_thumbnails {
+        st.wgc.set_thumbnails_enabled(false);
+        st.thumb_backfill.clear();
+        return;
+    }
+    st.wgc.set_thumbnails_enabled(true);
     let mut active_stage_hwnds = Vec::new();
     let mut sidebar_groups: Vec<(bool, &[isize])> = Vec::new();
     for m in &st.topo {
@@ -185,10 +197,15 @@ pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
         }
     }
     let in_flight_hwnds = st.flights.flights.iter().map(|f| f.hwnd);
-    let (tiers, full_res_retain) =
-        plan_wgc_tiers(active_stage_hwnds, sidebar_groups, in_flight_hwnds);
+    let (tiers, full_res_retain) = plan_wgc_tiers(
+        active_stage_hwnds,
+        sidebar_groups,
+        in_flight_hwnds,
+        st.engine.config.live_thumbnails,
+    );
     st.wgc
         .sync_desired_windows(&st.gpu, &tiers, &full_res_retain, now);
+    super::thumb_fallback::schedule_missing_sidebar_thumbnails(st, now);
 }
 
 #[inline]
@@ -970,6 +987,7 @@ mod wgc_tier_plan_tests {
             active,
             [(false, sidebar_a.as_slice()), (true, sidebar_b.as_slice())],
             in_flight,
+            true,
         );
 
         // Active stage windows keep full_res at VisibleSidebar 2fps.
@@ -990,6 +1008,14 @@ mod wgc_tier_plan_tests {
         assert_eq!(tiers.get(&201), Some(&WgcThrottleTier::HoveredActive));
         assert_eq!(tiers.get(&401), Some(&WgcThrottleTier::HoveredActive));
         assert!(full_res.contains(&201) && full_res.contains(&401));
+
+        let (static_tiers, _) = plan_wgc_tiers(
+            active,
+            [(false, sidebar_a.as_slice()), (true, sidebar_b.as_slice())],
+            in_flight,
+            false,
+        );
+        assert!(static_tiers.values().all(|&t| t == WgcThrottleTier::Frozen));
     }
 
     #[test]

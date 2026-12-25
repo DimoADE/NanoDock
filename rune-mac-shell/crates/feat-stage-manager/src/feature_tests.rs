@@ -27,6 +27,7 @@ use crate::feature::{
     STAGE_MANAGER_VERB_DEVICE_LOST, STAGE_MANAGER_VERB_REVEAL_DESKTOP,
     STAGE_MANAGER_VERB_SET_ANIM_MODE, STAGE_MANAGER_VERB_SET_ENABLED,
     STAGE_MANAGER_VERB_SET_FORCE_LEFT, STAGE_MANAGER_VERB_SET_GROUP_SAME_APP,
+    STAGE_MANAGER_VERB_SET_LIVE_THUMBNAILS, STAGE_MANAGER_VERB_SET_SHOW_THUMBNAILS,
     STAGE_MANAGER_VERB_SET_SIDEBAR, STAGE_MANAGER_VERB_SET_SPRING_PRESET,
     STAGE_MANAGER_VERB_SET_WALLPAPER_REVEAL, STAGE_MANAGER_VERB_TOGGLE, StageManagerFeature,
     StageManagerHandledCommand,
@@ -432,6 +433,8 @@ fn shell_feature_lifecycle_commands_settings_and_topology_sync() {
         (STAGE_MANAGER_VERB_SET_FORCE_LEFT, "true"),
         (STAGE_MANAGER_VERB_SET_ANIM_MODE, "arc"),
         (STAGE_MANAGER_VERB_SET_SPRING_PRESET, "bouncy"),
+        (STAGE_MANAGER_VERB_SET_SHOW_THUMBNAILS, "false"),
+        (STAGE_MANAGER_VERB_SET_LIVE_THUMBNAILS, "false"),
     ] {
         assert_eq!(
             registry.dispatch_command(
@@ -453,6 +456,8 @@ fn shell_feature_lifecycle_commands_settings_and_topology_sync() {
     assert!(cfg.force_left_on_all_monitors);
     assert_eq!(cfg.anim_mode, StageAnimMode::Arc);
     assert_eq!(cfg.spring_preset, StageSpringPreset::Bouncy);
+    assert!(!cfg.show_thumbnails);
+    assert!(!cfg.live_thumbnails);
 
     // Invalid enum payloads and unknown verbs return Ignored cleanly.
     assert_eq!(

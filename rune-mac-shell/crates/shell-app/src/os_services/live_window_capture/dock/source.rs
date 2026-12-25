@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE, GetClassNameW,
-    GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
@@ -122,6 +122,34 @@ fn read_class_name(hwnd: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn read_window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Excludes NanoDock's own shell overlay surfaces (including lingering cross-PID or secondary
+/// instances) so the Dock Liquid Glass backdrop never captures another Dock surface and creates
+/// mirrored icon reflections.
+pub(super) fn is_nanodock_shell_overlay_title(title: &str) -> bool {
+    matches!(
+        title,
+        "NanoDock"
+            | "Rune Dock"
+            | "Rune MenuBar"
+            | "Rune Popover"
+            | "Rune Spotlight"
+            | "Rune Apps Launcher"
+            | "Rune Desktop Widgets"
+            | "Rune Volume HUD"
+            | "Rune Toast Banner"
+            | "NanoIsland"
+    )
 }
 
 fn is_non_occluding_transient_class(class_name: &str) -> bool {
@@ -373,6 +401,23 @@ impl Source {
     /// (single-window fast path, desktop wallpaper, or multi-window GPU composite) regardless of
     /// which window currently holds keyboard focus.
     pub(super) fn resolve(target: Target) -> Option<Self> {
+        if target.wallpaper_only {
+            // Desktop-layer surfaces (e.g. Desktop Widgets) sit strictly below all normal and
+            // fullscreen app windows. They must NEVER use `Source::Monitor` (which captures
+            // foreground/fullscreen app frames and leaves stale app ghosts on close) and never
+            // composite overlying application windows — only the desktop wallpaper (or yielding
+            // to DWM HostBackdrop when a live wallpaper engine owns the desktop).
+            let lens = effective_lens(target);
+            let progman = find_progman_hwnd();
+            let self_pid = std::process::id();
+            if detect_live_wallpaper_for_lens(progman, progman, lens, self_pid) {
+                return None;
+            }
+            return Some(Self::Composite {
+                wallpaper: progman.or(Some(target.hwnd)),
+                windows: Vec::new(),
+            });
+        }
         if !target.allow_screenshots {
             return Some(Self::Monitor);
         }
@@ -415,6 +460,9 @@ impl Source {
             }
             let class_name = read_class_name(hwnd);
             if is_non_occluding_transient_class(&class_name) {
+                continue;
+            }
+            if is_nanodock_shell_overlay_title(&read_window_title(hwnd)) {
                 continue;
             }
             let is_desktop = is_desktop_wallpaper_class(&class_name);
@@ -493,6 +541,7 @@ mod tests {
             hwnd: 1,
             active: true,
             allow_screenshots: true,
+            wallpaper_only: false,
             pos: (-1200, 900),
             size: (1000, 180),
             lens: [-1160, 1000, -240, 1070],

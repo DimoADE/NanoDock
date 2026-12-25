@@ -96,6 +96,7 @@ impl ShellRuntime {
             || before.cards != after.cards
             || previous.control_tiles != cfg.control_tiles
             || previous.glass_style != cfg.glass_style
+            || previous.dock_allow_screenshots != cfg.dock_allow_screenshots
             || previous.notification_frosted_cards != cfg.notification_frosted_cards
             || previous.hidden_notification_widgets != cfg.hidden_notification_widgets
         {

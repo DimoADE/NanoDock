@@ -13,7 +13,6 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use shell_win32::capture_window_bgra_with_max_width;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::{
@@ -26,9 +25,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
-use super::wgc_session::{
-    LiveWindowCapture, capture_single_bgra_frame_with_device, check_frame_has_visible_content,
-};
+use super::wgc_session::{LiveWindowCapture, check_frame_has_visible_content};
 use super::bus::{BusEvent, LockFreeShellBus};
 use super::overlay_scene::{
     CropUniforms, StageContextLockGuard, StageGpuShared, pod_as_bytes, upload_dynamic_bytes,
@@ -199,6 +196,7 @@ fn is_hwnd_dwm_cloaked(hwnd: isize) -> bool {
 /// Manages up to `64` live WGC capture sessions mapped to `512x384` mipmapped GPU thumbnails.
 pub(super) struct WgcCapturePool {
     bus: Arc<LockFreeShellBus>,
+    thumbnails_enabled: bool,
     slots: Vec<Option<CaptureSlotEntry>>,
     hwnd_to_slot: HashMap<isize, u8>,
     pending_dirty_mask: u64,
@@ -214,11 +212,19 @@ impl WgcCapturePool {
         }
         Self {
             bus,
+            thumbnails_enabled: true,
             slots,
             hwnd_to_slot: HashMap::new(),
             pending_dirty_mask: 0,
             dead_scratch: Vec::new(),
             candidate_scratch: Vec::new(),
+        }
+    }
+
+    pub(super) fn set_thumbnails_enabled(&mut self, enabled: bool) {
+        self.thumbnails_enabled = enabled;
+        if !enabled {
+            self.close_all();
         }
     }
 
@@ -459,6 +465,12 @@ impl WgcCapturePool {
                 entry.has_frame = true;
                 entry.last_blit_at = Some(now);
                 entry.last_valid_frame_at = Some(now);
+                if entry.tier == WgcThrottleTier::Frozen
+                    && (!entry.keep_full_res || entry.has_full_res)
+                    && let Some(mut cap) = entry.capture.take()
+                {
+                    cap.close();
+                }
                 updated_hwnds.push(entry.hwnd);
             }
         }
@@ -505,8 +517,11 @@ impl WgcCapturePool {
     /// Captures a fresh native-resolution `full_res_tex` + `512x384` mipmapped thumbnail right
     /// before Stage Manager cloaks `hwnd`, keeping flight expansion visuals razor sharp.
     pub(super) fn capture_fresh_before_cloak(&mut self, gpu: &StageGpuShared, hwnd: isize) -> bool {
-        if hwnd == 0 || unsafe { IsIconic(HWND(hwnd as *mut c_void)).as_bool() } {
-            return self.has_valid_thumbnail(hwnd);
+        if !self.thumbnails_enabled
+            || hwnd == 0
+            || unsafe { IsIconic(HWND(hwnd as *mut c_void)).as_bool() }
+        {
+            return self.thumbnails_enabled && self.has_valid_thumbnail(hwnd);
         }
         if is_hwnd_dwm_cloaked(hwnd) {
             return self.has_valid_thumbnail(hwnd);
@@ -543,14 +558,9 @@ impl WgcCapturePool {
             return true;
         }
 
-        let fallback_snap = shell_win32::is_own_app_window(hwnd)
-            .then(|| capture_single_bgra_frame_with_device(hwnd, Some(&gpu.device), Duration::from_millis(120)))
-            .flatten()
-            .or_else(|| capture_window_bgra_with_max_width(hwnd, STAGE_FULL_RES_MAX_EDGE_PX));
+        let fallback_snap =
+            super::thumb_fallback::capture_one_shot_bgra(gpu, hwnd, STAGE_FULL_RES_MAX_EDGE_PX);
         if let Some(snap) = fallback_snap
-            && snap.width > 0 && snap.height > 0
-            && snap.bgra.len() >= (snap.width as usize) * (snap.height as usize) * 4
-            && is_valid_non_black_capture(&snap.bgra, snap.width, snap.height)
             && upload_bgra_dual_tier(gpu, entry, &snap.bgra, snap.width, snap.height)
         {
             let now = Instant::now();
@@ -572,7 +582,8 @@ impl WgcCapturePool {
         width: u32,
         height: u32,
     ) -> bool {
-        if hwnd == 0
+        if !self.thumbnails_enabled
+            || hwnd == 0
             || width == 0
             || height == 0
             || bgra.len() < (width as usize).saturating_mul(height as usize).saturating_mul(4)
@@ -662,6 +673,9 @@ impl WgcCapturePool {
     /// has been blitted (otherwise callers render a frosted glass + icon fallback card).
     #[inline]
     pub(super) fn thumbnail_srv(&self, hwnd: isize) -> Option<ID3D11ShaderResourceView> {
+        if !self.thumbnails_enabled {
+            return None;
+        }
         let idx = *self.hwnd_to_slot.get(&hwnd)?;
         let entry = self.slots.get(idx as usize)?.as_ref()?;
         entry.has_frame.then(|| entry.srv_512.clone())
@@ -672,6 +686,9 @@ impl WgcCapturePool {
     /// Returns `(srv, is_full_res)`.
     #[inline]
     pub(super) fn flight_srv(&self, hwnd: isize) -> Option<(ID3D11ShaderResourceView, bool)> {
+        if !self.thumbnails_enabled {
+            return None;
+        }
         let idx = *self.hwnd_to_slot.get(&hwnd)?;
         let entry = self.slots.get(idx as usize)?.as_ref()?;
         match select_stage_texture_tier(true, entry.has_full_res, entry.has_frame) {

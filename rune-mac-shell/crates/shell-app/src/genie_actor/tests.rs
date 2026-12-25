@@ -967,7 +967,8 @@ fn genie_path_b_live_lease_streams_every_frame_but_only_fresh_visible_is_ready()
     assert_eq!(upd, Some((5u64, true)));
     assert_eq!(verdict, HandoffFrameVerdict::HistoricalFrame);
 
-    // Brand-new but blank: leased, NOT ready.
+    // Brand-new but blank (transparent or solid white flash): dropped so it never overwrites the
+    // crisp cached snapshot on the Genie sheet, and NOT ready.
     let (upd, verdict) = poll_fresh_visible_frame_lease(
         false,
         pre,
@@ -976,7 +977,7 @@ fn genie_path_b_live_lease_streams_every_frame_but_only_fresh_visible_is_ready()
         |f| f.1,
         Some,
     );
-    assert_eq!(upd, Some((6u64, false)));
+    assert_eq!(upd, None);
     assert_eq!(verdict, HandoffFrameVerdict::BlankFreshFrame);
 
     // Brand-new + visible: leased AND ready.

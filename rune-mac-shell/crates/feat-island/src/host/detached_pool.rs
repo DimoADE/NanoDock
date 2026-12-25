@@ -17,7 +17,13 @@ use crate::ui::{
     detached_island_window_view,
 };
 
-use super::bridge_api::{IslandHostBridge, extract_win32_hwnd, island_overlay_window_options};
+use super::bridge_api::{
+    IslandBackdropCaptureHandle, IslandHostBridge, IslandOpticalLensProbe,
+    NoopIslandOpticalLensProbe, extract_win32_hwnd, island_overlay_window_options,
+};
+use super::config::{
+    should_hide_island_host_backdrop_for_optical_lens, should_use_island_optical_lens,
+};
 use super::controller::NanoIslandController;
 use super::data_bridge::plugin_metadata;
 pub(crate) use super::detached_full_card::{
@@ -50,6 +56,8 @@ pub(crate) struct DetachedAppearance {
     pub(crate) reduce_transparency: bool,
     pub(crate) reduce_motion: bool,
     pub(crate) blur_percent: u32,
+    pub(crate) glass_tinted: bool,
+    pub(crate) allow_screenshots: bool,
     pub(crate) exclude_from_capture: bool,
     pub(crate) suppressed: bool,
     pub(crate) album_accent_rgb: Option<[u8; 3]>,
@@ -73,11 +81,15 @@ pub(crate) struct DetachedWindowEntry {
     pub(crate) app_handle: Option<AppHandle<DetachedIslandState>>,
     pub(crate) window_handle: Option<WindowHandle>,
     pub(crate) surface: Arc<Mutex<Option<IslandSurfaceController>>>,
+    pub(crate) capture: Arc<Mutex<Option<Box<dyn IslandBackdropCaptureHandle>>>>,
+    pub(crate) optical_probe: Arc<dyn IslandOpticalLensProbe>,
     pub(crate) hwnd: Arc<AtomicIsize>,
     pub(crate) live_hwnds: Arc<RwLock<Vec<isize>>>,
     pub(crate) closing_intentionally: Arc<AtomicBool>,
     pub(crate) released_or_failed: Arc<AtomicBool>,
     pub(crate) suppressed: Arc<AtomicBool>,
+    pub(crate) last_win_rect_px: Arc<Mutex<RectPx>>,
+    pub(crate) allow_screenshots_flag: Arc<AtomicBool>,
     pub(crate) pending_backdrop: Arc<Mutex<Option<PendingDetachedBackdrop>>>,
     pub(crate) hidden_for_bridge: bool,
     pub(crate) drag_grab_offset_px: Option<(i32, i32)>,
@@ -86,6 +98,8 @@ pub(crate) struct DetachedWindowEntry {
     pub(crate) style_mode: IslandStyleMode,
     pub(crate) reduce_transparency: bool,
     pub(crate) blur_percent: u32,
+    pub(crate) exclude_from_capture: bool,
+    pub(crate) allow_screenshots: bool,
 }
 
 impl DetachedWindowEntry {
@@ -175,47 +189,106 @@ impl DetachedIslandPool {
                 self.close_slot_key(&key, ctx.host.as_ref());
             }
             if let Some(entry) = self.entries.get_mut(&key) {
-                entry.slot = slot.clone();
-                entry.slot.scale_percent = 100;
-                entry.dpi_scale = mon_scale;
-                entry.last_rect_px = rect_px;
-                entry.style_mode = ctx.appearance.style_mode;
-                entry.reduce_transparency = ctx.appearance.reduce_transparency;
-                entry.blur_percent = ctx.appearance.blur_percent;
-                entry
-                    .suppressed
-                    .store(ctx.appearance.suppressed, Ordering::Release);
-                Self::push_state_update(entry, ctx, &hub_snap, &island_prefs);
-                if let Ok(mut surf_guard) = entry.surface.lock()
-                    && let Some(surf) = surf_guard.as_mut()
-                {
-                    clear_pending_backdrop(&entry.pending_backdrop);
-                    let _ = surf.set_exclude_from_capture(ctx.appearance.exclude_from_capture);
-                    surf.set_dpi_scale(mon_scale);
-                    surf.update_hit_regions(vec![detached_card_hit_rect_px(rect_px, mon_scale)]);
-                    if !entry.hidden_for_bridge {
-                        let s = mon_scale.max(0.5);
-                        let bd = PendingDetachedBackdrop {
-                            card_dip: (rect_px.width() as f32 / s, rect_px.height() as f32 / s),
-                            style_mode: ctx.appearance.style_mode,
-                            reduce_transparency: ctx.appearance.reduce_transparency,
-                            blur_percent: ctx.appearance.blur_percent,
-                            hidden: false,
-                        };
-                        apply_suppressed_to_surface(
-                            surf,
-                            rect_px,
-                            mon_scale,
-                            bd,
-                            ctx.appearance.suppressed,
-                        );
-                    }
-                }
+                Self::reconcile_existing_entry(
+                    entry,
+                    slot,
+                    rect_px,
+                    mon_scale,
+                    ctx,
+                    &hub_snap,
+                    &island_prefs,
+                );
                 continue;
             }
             let entry =
                 self.spawn_detached_entry(slot, rect_px, mon_scale, ctx, &hub_snap, &island_prefs);
             self.entries.insert(key, entry);
+        }
+    }
+
+    fn reconcile_existing_entry(
+        entry: &mut DetachedWindowEntry,
+        slot: &DetachedIslandSlot,
+        rect_px: RectPx,
+        mon_scale: f32,
+        ctx: &DetachedPoolContext<'_>,
+        hub_snap: &IslandHubSnapshot,
+        island_prefs: &NanoIslandPreferences,
+    ) {
+        entry.slot = slot.clone();
+        entry.slot.scale_percent = 100;
+        entry.dpi_scale = mon_scale;
+        entry.last_rect_px = rect_px;
+        entry.style_mode = ctx.appearance.style_mode;
+        entry.reduce_transparency = ctx.appearance.reduce_transparency;
+        entry.blur_percent = ctx.appearance.blur_percent;
+        entry.exclude_from_capture = ctx.appearance.exclude_from_capture;
+        entry.allow_screenshots = ctx.appearance.allow_screenshots;
+        entry.allow_screenshots_flag.store(
+            !ctx.appearance.exclude_from_capture && ctx.appearance.allow_screenshots,
+            Ordering::Release,
+        );
+        if let Ok(mut wr) = entry.last_win_rect_px.lock() {
+            *wr = card_rect_to_window_rect_px(rect_px, mon_scale);
+        }
+        entry
+            .suppressed
+            .store(ctx.appearance.suppressed, Ordering::Release);
+        Self::push_state_update(entry, ctx, hub_snap, island_prefs);
+        if let Ok(mut surf_guard) = entry.surface.lock()
+            && let Some(surf) = surf_guard.as_mut()
+        {
+            clear_pending_backdrop(&entry.pending_backdrop);
+            let _ = surf.set_exclude_from_capture(ctx.appearance.exclude_from_capture);
+            surf.set_dpi_scale(mon_scale);
+            surf.update_hit_regions(vec![detached_card_hit_rect_px(rect_px, mon_scale)]);
+            if !entry.hidden_for_bridge {
+                let s = mon_scale.max(0.5);
+                let hide_for_lens = should_hide_island_host_backdrop_for_optical_lens(
+                    ctx.appearance.style_mode,
+                    ctx.appearance.reduce_transparency,
+                    entry.optical_probe.has_live_lens_frame(),
+                );
+                let bd = PendingDetachedBackdrop {
+                    card_dip: (rect_px.width() as f32 / s, rect_px.height() as f32 / s),
+                    style_mode: ctx.appearance.style_mode,
+                    reduce_transparency: ctx.appearance.reduce_transparency,
+                    blur_percent: ctx.appearance.blur_percent,
+                    hidden: hide_for_lens,
+                };
+                apply_suppressed_to_surface(
+                    surf,
+                    rect_px,
+                    mon_scale,
+                    bd,
+                    ctx.appearance.suppressed,
+                );
+            }
+        }
+        if let Ok(mut cap_g) = entry.capture.lock()
+            && let Some(cap) = cap_g.as_mut()
+        {
+            let hwnd = entry.current_hwnd();
+            let want = !ctx.appearance.suppressed
+                && !entry.hidden_for_bridge
+                && hwnd != 0
+                && should_use_island_optical_lens(
+                    ctx.appearance.style_mode,
+                    ctx.appearance.reduce_transparency,
+                );
+            if want {
+                let w = card_rect_to_window_rect_px(rect_px, mon_scale);
+                cap.sync_with_lens(
+                    hwnd,
+                    (w.left, w.top),
+                    (w.width(), w.height()),
+                    Some([w.left, w.top, w.right, w.bottom]),
+                    true,
+                    !ctx.appearance.exclude_from_capture && ctx.appearance.allow_screenshots,
+                );
+            } else {
+                cap.stop();
+            }
         }
     }
 
@@ -244,6 +317,7 @@ impl DetachedIslandPool {
         let network_update = is_network_detached_key(&key)
             .then(|| show_network_speed.then_some(ctx.last_network).flatten());
         let pinned = entry.slot.pinned;
+        let low_cost_igpu = entry.optical_probe.is_low_cost_igpu();
         handle.update(move |st, _| {
             st.title = title;
             st.summary = summary;
@@ -254,6 +328,8 @@ impl DetachedIslandPool {
             st.reduce_transparency = appearance.reduce_transparency;
             st.reduce_motion = appearance.reduce_motion;
             st.blur_percent = appearance.blur_percent;
+            st.glass_tinted = appearance.glass_tinted;
+            st.low_cost_igpu = low_cost_igpu;
             st.album_accent_rgb = album_accent;
             st.hub_summary = hub_summary;
             st.hub = hub;
@@ -295,6 +371,129 @@ impl DetachedIslandPool {
         }
     }
 
+    fn build_detached_shared_state(
+        probe: &Arc<dyn IslandOpticalLensProbe>,
+        win_rect_init: RectPx,
+        appearance: DetachedAppearance,
+        live_hwnds: &Arc<RwLock<Vec<isize>>>,
+    ) -> DetachedSharedState {
+        let allow_ss_init = !appearance.exclude_from_capture && appearance.allow_screenshots;
+        DetachedSharedState {
+            surface: Arc::new(Mutex::new(None)),
+            capture: Arc::new(Mutex::new(None)),
+            optical_probe: Arc::clone(probe),
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            live_hwnds: Arc::clone(live_hwnds),
+            closing_intentionally: Arc::new(AtomicBool::new(false)),
+            released_or_failed: Arc::new(AtomicBool::new(false)),
+            suppressed: Arc::new(AtomicBool::new(appearance.suppressed)),
+            last_win_rect_px: Arc::new(Mutex::new(win_rect_init)),
+            allow_screenshots: Arc::new(AtomicBool::new(allow_ss_init)),
+            pending_backdrop: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_live_detached_window(
+        slot: &DetachedIslandSlot,
+        rect_px: RectPx,
+        win_rect_px: RectPx,
+        dpi_scale: f32,
+        generation: u64,
+        ctx: &DetachedPoolContext<'_>,
+        hub_snap: &IslandHubSnapshot,
+        island_prefs: &NanoIslandPreferences,
+    ) -> (
+        AppHandle<DetachedIslandState>,
+        WindowHandle,
+        DetachedSharedState,
+        Arc<dyn IslandOpticalLensProbe>,
+    ) {
+        let appearance = ctx.appearance;
+        let initial = build_initial_detached_state(slot, ctx, hub_snap, island_prefs);
+        let card_size_dip = initial.size_dip();
+        let spec = AppSpec::new(
+            "Rune NanoIsland Detached",
+            initial.window_size_dip(),
+            move || DetachedIslandState::new("", ""),
+            detached_island_window_view,
+        );
+        let lens_surface = rune::NativeSurface::new();
+        let (app, probe) = ctx.host.attach_detached_compositor(
+            App::new(spec).frame_latency(1).init(move || initial),
+            Some(lens_surface.clone()),
+        );
+        let shared =
+            Self::build_detached_shared_state(&probe, win_rect_px, appearance, ctx.live_hwnds);
+        let s_win = shared.clone();
+        let host_win = Arc::clone(ctx.host);
+        let s_drawn = shared.clone();
+        let first_frame = Arc::new(AtomicBool::new(false));
+        let host_drawn = Arc::clone(ctx.host);
+        let ctrl_drawn = Weak::clone(ctx.controller_weak);
+        let wid_drawn = slot.widget_id.clone();
+        let s_rel = shared.clone();
+        let host_rel = Arc::clone(ctx.host);
+        let ctrl_rel = Weak::clone(ctx.controller_weak);
+        let wid_rel = slot.widget_id.clone();
+
+        let app = app
+            .on_window(move |wh| {
+                if let Some(hwnd) = extract_win32_hwnd(wh) {
+                    handle_detached_window_attached(
+                        hwnd,
+                        &s_win,
+                        &host_win,
+                        appearance,
+                        dpi_scale,
+                        rect_px,
+                        card_size_dip,
+                    );
+                }
+            })
+            .on_frame_drawn(move |rt_frame| {
+                handle_detached_frame_drawn(
+                    &rt_frame.state,
+                    &s_drawn,
+                    &first_frame,
+                    &host_drawn,
+                    &ctrl_drawn,
+                    &wid_drawn,
+                );
+            })
+            .on_window_released(move |_| {
+                handle_detached_window_released(
+                    &s_rel,
+                    &host_rel,
+                    &ctrl_rel,
+                    &wid_rel,
+                    generation,
+                );
+            });
+        let handle = app.handle();
+        let wake_handle = handle.clone();
+        if let Ok(mut g) = shared.capture.lock() {
+            *g = ctx
+                .host
+                .start_backdrop_capture(lens_surface, Arc::new(move || wake_handle.wake()));
+        }
+        let opts = island_overlay_window_options(
+            (win_rect_px.left, win_rect_px.top),
+            Some((
+                win_rect_px.width().max(1) as u32,
+                win_rect_px.height().max(1) as u32,
+            )),
+            true,
+            !appearance.suppressed,
+        );
+        let win_spec = WindowSpec::from_app(
+            format!("nano-island-detached-{}", slot.widget_id),
+            app,
+        )
+        .options(opts);
+        (handle, rune::open_window(win_spec), shared, probe)
+    }
+
     fn spawn_detached_entry(
         &self,
         slot: &DetachedIslandSlot,
@@ -306,91 +505,24 @@ impl DetachedIslandPool {
     ) -> DetachedWindowEntry {
         let generation = NEXT_DETACHED_ENTRY_GEN.fetch_add(1, Ordering::Relaxed);
         let appearance = ctx.appearance;
-        let shared = DetachedSharedState {
-            surface: Arc::new(Mutex::new(None)),
-            hwnd: Arc::new(AtomicIsize::new(0)),
-            live_hwnds: Arc::clone(ctx.live_hwnds),
-            closing_intentionally: Arc::new(AtomicBool::new(false)),
-            released_or_failed: Arc::new(AtomicBool::new(false)),
-            suppressed: Arc::new(AtomicBool::new(appearance.suppressed)),
-            pending_backdrop: Arc::new(Mutex::new(None)),
-        };
-        let (app_handle, window_handle) = if ctx.is_headless {
-            (None, None)
+        let win_rect_init = card_rect_to_window_rect_px(rect_px, dpi_scale);
+        let (app_handle, window_handle, shared, optical_probe) = if ctx.is_headless {
+            let probe: Arc<dyn IslandOpticalLensProbe> = Arc::new(NoopIslandOpticalLensProbe);
+            let shared =
+                Self::build_detached_shared_state(&probe, win_rect_init, appearance, ctx.live_hwnds);
+            (None, None, shared, probe)
         } else {
-            let initial = build_initial_detached_state(slot, ctx, hub_snap, island_prefs);
-            let card_size_dip = initial.size_dip();
-            let win_rect_px = card_rect_to_window_rect_px(rect_px, dpi_scale);
-            let spec = AppSpec::new(
-                "Rune NanoIsland Detached",
-                initial.window_size_dip(),
-                move || DetachedIslandState::new("", ""),
-                detached_island_window_view,
+            let (h, wh, sh, probe) = Self::spawn_live_detached_window(
+                slot,
+                rect_px,
+                win_rect_init,
+                dpi_scale,
+                generation,
+                ctx,
+                hub_snap,
+                island_prefs,
             );
-            let s_win = shared.clone();
-            let host_win = Arc::clone(ctx.host);
-            let s_drawn = shared.clone();
-            let first_frame = Arc::new(AtomicBool::new(false));
-            let host_drawn = Arc::clone(ctx.host);
-            let ctrl_drawn = Weak::clone(ctx.controller_weak);
-            let wid_drawn = slot.widget_id.clone();
-            let s_rel = shared.clone();
-            let host_rel = Arc::clone(ctx.host);
-            let ctrl_rel = Weak::clone(ctx.controller_weak);
-            let wid_rel = slot.widget_id.clone();
-
-            let app = App::new(spec)
-                .compositor(macos_optical::OpticalCompositor::new())
-                .frame_latency(1)
-                .init(move || initial)
-                .on_window(move |wh| {
-                    if let Some(hwnd) = extract_win32_hwnd(wh) {
-                        handle_detached_window_attached(
-                            hwnd,
-                            &s_win,
-                            &host_win,
-                            appearance,
-                            dpi_scale,
-                            rect_px,
-                            card_size_dip,
-                        );
-                    }
-                })
-                .on_frame_drawn(move |rt_frame| {
-                    handle_detached_frame_drawn(
-                        &rt_frame.state,
-                        &s_drawn,
-                        &first_frame,
-                        &host_drawn,
-                        &ctrl_drawn,
-                        &wid_drawn,
-                    );
-                })
-                .on_window_released(move |_| {
-                    handle_detached_window_released(
-                        &s_rel,
-                        &host_rel,
-                        &ctrl_rel,
-                        &wid_rel,
-                        generation,
-                    );
-                });
-            let handle = app.handle();
-            let opts = island_overlay_window_options(
-                (win_rect_px.left, win_rect_px.top),
-                Some((
-                    win_rect_px.width().max(1) as u32,
-                    win_rect_px.height().max(1) as u32,
-                )),
-                true,
-                !appearance.suppressed,
-            );
-            let win_spec = WindowSpec::from_app(
-                format!("nano-island-detached-{}", slot.widget_id),
-                app,
-            )
-            .options(opts);
-            (Some(handle), Some(rune::open_window(win_spec)))
+            (Some(h), Some(wh), sh, probe)
         };
         let mut normalized_slot = slot.clone();
         normalized_slot.scale_percent = 100;
@@ -400,11 +532,15 @@ impl DetachedIslandPool {
             app_handle,
             window_handle,
             surface: shared.surface,
+            capture: shared.capture,
+            optical_probe,
             hwnd: shared.hwnd,
             live_hwnds: shared.live_hwnds,
             closing_intentionally: shared.closing_intentionally,
             released_or_failed: shared.released_or_failed,
             suppressed: shared.suppressed,
+            last_win_rect_px: shared.last_win_rect_px,
+            allow_screenshots_flag: shared.allow_screenshots,
             pending_backdrop: shared.pending_backdrop,
             hidden_for_bridge: false,
             drag_grab_offset_px: None,
@@ -413,6 +549,8 @@ impl DetachedIslandPool {
             style_mode: appearance.style_mode,
             reduce_transparency: appearance.reduce_transparency,
             blur_percent: appearance.blur_percent,
+            exclude_from_capture: appearance.exclude_from_capture,
+            allow_screenshots: appearance.allow_screenshots,
         }
     }
 
@@ -505,6 +643,11 @@ impl DetachedIslandPool {
                 entry.last_rect_px.height() as f32 / s,
             );
             if hidden {
+                if let Ok(mut g) = entry.capture.lock()
+                    && let Some(cap) = g.as_mut()
+                {
+                    cap.stop();
+                }
                 sync_detached_backdrop(
                     surf,
                     PendingDetachedBackdrop {
@@ -619,7 +762,31 @@ impl DetachedIslandPool {
             && let Some(surf) = g.as_ref()
         {
             let win_rect_px = card_rect_to_window_rect_px(card_rect_px, entry.dpi_scale);
+            if let Ok(mut wr) = entry.last_win_rect_px.lock() {
+                *wr = win_rect_px;
+            }
             let _ = surf.set_bounds_px(win_rect_px, true);
+            if let Ok(mut cg) = entry.capture.lock()
+                && let Some(cap) = cg.as_mut()
+                && !entry.hidden_for_bridge
+                && !entry.suppressed.load(Ordering::Acquire)
+                && should_use_island_optical_lens(entry.style_mode, entry.reduce_transparency)
+            {
+                let hwnd = entry.current_hwnd();
+                cap.sync_with_lens(
+                    hwnd,
+                    (win_rect_px.left, win_rect_px.top),
+                    (win_rect_px.width(), win_rect_px.height()),
+                    Some([
+                        win_rect_px.left,
+                        win_rect_px.top,
+                        win_rect_px.right,
+                        win_rect_px.bottom,
+                    ]),
+                    true,
+                    !entry.exclude_from_capture && entry.allow_screenshots,
+                );
+            }
         }
     }
 
@@ -627,6 +794,12 @@ impl DetachedIslandPool {
         for entry in self.entries.values_mut() {
             entry.suppressed.store(suppressed, Ordering::Release);
             clear_pending_backdrop(&entry.pending_backdrop);
+            if suppressed
+                && let Ok(mut cg) = entry.capture.lock()
+                && let Some(cap) = cg.as_mut()
+            {
+                cap.stop();
+            }
             if entry.hidden_for_bridge {
                 continue;
             }
@@ -696,6 +869,11 @@ impl DetachedIslandPool {
         if let Some(mut entry) = self.entries.remove(key) {
             entry.closing_intentionally.store(true, Ordering::Release);
             clear_pending_backdrop(&entry.pending_backdrop);
+            if let Ok(mut cg) = entry.capture.lock()
+                && let Some(cap) = cg.as_mut()
+            {
+                cap.stop();
+            }
             if let Ok(mut g) = entry.surface.lock()
                 && let Some(mut surf) = g.take()
             {

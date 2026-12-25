@@ -12,7 +12,7 @@ use nano_i18n::UiLocale;
 use shell_ui::motion::SPRING_ISLAND_DETACH;
 use shell_ui::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
-use super::capsule::{island_surface_chrome_with_blur, widget_background_for_island_style};
+use super::capsule::widget_background_for_island_style;
 use super::copy::island_copy;
 use super::expanded::{render_page_body, stable_widget_instance_id};
 pub use super::model::{ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_SHADOW_PAD_DIP};
@@ -83,6 +83,8 @@ pub struct DetachedIslandState {
     pub hidden_for_bridge: bool,
     pub scale_percent: u32,
     pub blur_percent: u32,
+    pub glass_tinted: bool,
+    pub low_cost_igpu: bool,
     pub instance_id: Option<u64>,
     pub album_accent_rgb: Option<[u8; 3]>,
     pub hub_summary: Option<String>,
@@ -120,7 +122,9 @@ impl DetachedIslandState {
             merging_proximity: false,
             hidden_for_bridge: false,
             scale_percent: 100,
-            blur_percent: 100,
+            blur_percent: shell_ui::surface_material::DEFAULT_SURFACE_BLUR_PERCENT,
+            glass_tinted: true,
+            low_cost_igpu: false,
             instance_id: None,
             album_accent_rgb: None,
             hub_summary: None,
@@ -402,6 +406,8 @@ fn build_detached_card_adapter(s: &DetachedIslandState) -> NanoIslandState {
     view.reduce_transparency = s.reduce_transparency;
     view.reduce_motion = s.reduce_motion;
     view.blur_percent = s.blur_percent;
+    view.glass_tinted = s.glass_tinted;
+    view.low_cost_igpu = s.low_cost_igpu;
     view.show_lyrics_panel = s.show_lyrics_panel;
     view.media_volume_open = s.media_volume_open;
     view.todo_draft = s.todo_draft.clone();
@@ -533,12 +539,14 @@ pub fn detached_island_view(s: &DetachedIslandState) -> El {
         .on_drag(dispatch_detached_drag)
         .child(inner);
 
-    let card = island_surface_chrome_with_blur(
+    let card = super::capsule::island_surface_chrome_styled(
         card_base,
         s.style_mode,
         s.dark_mode,
         s.reduce_transparency,
+        s.glass_tinted,
         Some(s.blur_percent),
+        s.low_cost_igpu,
         ISLAND_DETACHED_RADIUS_DIP,
         &palette,
     )

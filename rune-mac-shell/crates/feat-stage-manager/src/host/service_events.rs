@@ -158,8 +158,11 @@ pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
             st.mark_all_monitors_dirty();
         }
         BusEvent::PreMinimizeSnapshot { hwnd, bgra, width, height } => {
-            if st.engine.is_tracked(hwnd) {
-                let _ = st.wgc.upload_external_bgra(&st.gpu, hwnd, &bgra, width, height);
+            if st.engine.is_tracked(hwnd)
+                && st.wgc.upload_external_bgra(&st.gpu, hwnd, &bgra, width, height)
+                && let Some(mon) = st.engine.windows.get(&hwnd).map(|r| r.monitor_device.clone())
+            {
+                st.mark_monitor_dirty(&mon);
             }
         }
         BusEvent::WinMinimizeStart(hwnd) => handle_win_minimize_start(st, hwnd, now_ms),
@@ -374,6 +377,7 @@ pub(super) fn release_window_external_resources(
     rec_opt: Option<&StageWindowRecord>,
 ) {
     st.wgc.remove_window(hwnd);
+    st.thumb_backfill.remove_window(hwnd);
     if let Some(rec) = rec_opt {
         st.icons.release_ref(&rec.app_key);
         if rec.owner_pid != 0 {
@@ -562,6 +566,10 @@ fn apply_config_change(st: &mut OrchestratorState, new_cfg: StageManagerConfig, 
     let force_changed =
         st.engine.config.force_left_on_all_monitors != new_cfg.force_left_on_all_monitors;
     let live_eff = st.engine.apply_config_update(new_cfg.clone(), now_ms);
+    st.wgc.set_thumbnails_enabled(new_cfg.show_thumbnails);
+    if !new_cfg.show_thumbnails {
+        st.thumb_backfill.clear();
+    }
     if !new_cfg.anim_mode.expand_on_hover() {
         for anim in st.anim_states.values_mut() {
             anim.hovered_hwnd = None;
@@ -600,6 +608,7 @@ fn apply_config_change(st: &mut OrchestratorState, new_cfg: StageManagerConfig, 
         if st.overlays.hide_all(&st.gpu) {
             st.gpu.commit_dcomp();
         }
+        st.thumb_backfill.clear();
         st.wgc.close_all();
     } else {
         let reduce_motion = st.effective_reduce_motion();
@@ -945,5 +954,6 @@ pub(super) fn teardown_orchestrator(st: &mut OrchestratorState) {
     if st.overlays.hide_all(&st.gpu) {
         st.gpu.commit_dcomp();
     }
+    st.thumb_backfill.clear();
     st.wgc.close_all();
 }

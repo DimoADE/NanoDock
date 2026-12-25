@@ -52,6 +52,12 @@ pub const STAGE_MANAGER_VERB_SET_ANIM_MODE: &str = "set_anim_mode";
 /// Custom command verb selecting 2nd-order spring physics preset (`"apple"` | `"bouncy"` | `"smooth"`).
 pub const STAGE_MANAGER_VERB_SET_SPRING_PRESET: &str = "set_spring_preset";
 
+/// Custom command verb toggling or setting sidebar preview thumbnails (`"true"` / `"false"`).
+pub const STAGE_MANAGER_VERB_SET_SHOW_THUMBNAILS: &str = "set_show_thumbnails";
+
+/// Custom command verb toggling or setting live WGC sidebar thumbnails (`"true"` / `"false"`).
+pub const STAGE_MANAGER_VERB_SET_LIVE_THUMBNAILS: &str = "set_live_thumbnails";
+
 /// Custom command verb broadcasting GPU TDR / device-lost recovery to the 3D preview pipeline.
 pub const STAGE_MANAGER_VERB_DEVICE_LOST: &str = "device_lost";
 
@@ -69,6 +75,8 @@ pub enum StageManagerHandledCommand {
     SetForceLeft(bool),
     SetAnimMode(StageAnimMode),
     SetSpringPreset(StageSpringPreset),
+    SetShowThumbnails(bool),
+    SetLiveThumbnails(bool),
     MinimizeClaimed { hwnd: isize, source: MinimizeSource },
     MinimizeSuppressed { hwnd: isize, source: MinimizeSource },
     DeviceLost { epoch: u64 },
@@ -474,6 +482,18 @@ impl StageManagerFeature {
         !detached.own_hwnds.contains(&hwnd) && detached.managed_hwnds.contains(&hwnd)
     }
 
+    fn update_config_and_record(
+        &self,
+        mutate: impl FnOnce(&mut StageManagerConfig),
+        record: StageManagerHandledCommand,
+    ) -> CommandHandled {
+        let mut cfg = self.current_config();
+        mutate(&mut cfg);
+        self.update_config(cfg);
+        self.record_command(record);
+        CommandHandled::Handled
+    }
+
     fn handle_custom_command(&self, verb: &str, payload: &str) -> CommandHandled {
         match verb {
             STAGE_MANAGER_VERB_TOGGLE => {
@@ -485,63 +505,70 @@ impl StageManagerFeature {
             }
             STAGE_MANAGER_VERB_SET_ENABLED => {
                 let enabled = parse_bool_payload(payload).unwrap_or(true);
-                let mut cfg = self.current_config();
-                cfg.enabled = enabled;
-                self.update_config(cfg);
-                self.record_command(StageManagerHandledCommand::SetEnabled(enabled));
-                CommandHandled::Handled
+                self.update_config_and_record(
+                    |c| c.enabled = enabled,
+                    StageManagerHandledCommand::SetEnabled(enabled),
+                )
             }
             STAGE_MANAGER_VERB_SET_SIDEBAR => {
                 let show = parse_bool_payload(payload).unwrap_or(true);
-                let mut cfg = self.current_config();
-                cfg.show_recent_apps_sidebar = show;
-                self.update_config(cfg);
-                self.record_command(StageManagerHandledCommand::SetSidebar(show));
-                CommandHandled::Handled
+                self.update_config_and_record(
+                    |c| c.show_recent_apps_sidebar = show,
+                    StageManagerHandledCommand::SetSidebar(show),
+                )
             }
             STAGE_MANAGER_VERB_SET_WALLPAPER_REVEAL => {
                 let reveal = parse_bool_payload(payload).unwrap_or(true);
-                let mut cfg = self.current_config();
-                cfg.click_wallpaper_to_reveal_desktop = reveal;
-                self.update_config(cfg);
-                self.record_command(StageManagerHandledCommand::SetWallpaperReveal(reveal));
-                CommandHandled::Handled
+                self.update_config_and_record(
+                    |c| c.click_wallpaper_to_reveal_desktop = reveal,
+                    StageManagerHandledCommand::SetWallpaperReveal(reveal),
+                )
             }
             STAGE_MANAGER_VERB_SET_GROUP_SAME_APP => {
                 let group = parse_bool_payload(payload).unwrap_or(true);
-                let mut cfg = self.current_config();
-                cfg.group_same_app_windows_together = group;
-                self.update_config(cfg);
-                self.record_command(StageManagerHandledCommand::SetGroupSameApp(group));
-                CommandHandled::Handled
+                self.update_config_and_record(
+                    |c| c.group_same_app_windows_together = group,
+                    StageManagerHandledCommand::SetGroupSameApp(group),
+                )
             }
             STAGE_MANAGER_VERB_SET_FORCE_LEFT => {
                 let force_left = parse_bool_payload(payload).unwrap_or(false);
-                let mut cfg = self.current_config();
-                cfg.force_left_on_all_monitors = force_left;
-                self.update_config(cfg);
-                self.record_command(StageManagerHandledCommand::SetForceLeft(force_left));
-                CommandHandled::Handled
+                self.update_config_and_record(
+                    |c| c.force_left_on_all_monitors = force_left,
+                    StageManagerHandledCommand::SetForceLeft(force_left),
+                )
             }
             STAGE_MANAGER_VERB_SET_ANIM_MODE => {
                 let Some(mode) = parse_anim_mode(payload) else {
                     return CommandHandled::Ignored;
                 };
-                let mut cfg = self.current_config();
-                cfg.anim_mode = mode;
-                self.update_config(cfg);
-                self.record_command(StageManagerHandledCommand::SetAnimMode(mode));
-                CommandHandled::Handled
+                self.update_config_and_record(
+                    |c| c.anim_mode = mode,
+                    StageManagerHandledCommand::SetAnimMode(mode),
+                )
             }
             STAGE_MANAGER_VERB_SET_SPRING_PRESET => {
                 let Some(preset) = parse_spring_preset(payload) else {
                     return CommandHandled::Ignored;
                 };
-                let mut cfg = self.current_config();
-                cfg.spring_preset = preset;
-                self.update_config(cfg);
-                self.record_command(StageManagerHandledCommand::SetSpringPreset(preset));
-                CommandHandled::Handled
+                self.update_config_and_record(
+                    |c| c.spring_preset = preset,
+                    StageManagerHandledCommand::SetSpringPreset(preset),
+                )
+            }
+            STAGE_MANAGER_VERB_SET_SHOW_THUMBNAILS => {
+                let show = parse_bool_payload(payload).unwrap_or(true);
+                self.update_config_and_record(
+                    |c| c.show_thumbnails = show,
+                    StageManagerHandledCommand::SetShowThumbnails(show),
+                )
+            }
+            STAGE_MANAGER_VERB_SET_LIVE_THUMBNAILS => {
+                let live = parse_bool_payload(payload).unwrap_or(true);
+                self.update_config_and_record(
+                    |c| c.live_thumbnails = live,
+                    StageManagerHandledCommand::SetLiveThumbnails(live),
+                )
             }
             STAGE_MANAGER_VERB_DEVICE_LOST => {
                 let _ = self.notify_device_lost();

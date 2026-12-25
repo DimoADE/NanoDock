@@ -36,7 +36,7 @@ use super::win_start_state::{
     is_in_masked_win_up_settle_window, is_start_menu_open_state, is_win_dirty, is_win_pending,
     is_win_pending_clean, is_win_vk, mark_solo_win_consumed, mark_solo_win_dirty,
     record_mask_retry, reset_solo_win_tracking, retry_pending_mask_release_if_needed,
-    send_masked_win_key_up, set_start_menu_open_state,
+    send_masked_win_key_up, set_mask_in_flight, set_start_menu_open_state,
 };
 use crate::{Result, ShellWin32Error};
 
@@ -736,6 +736,7 @@ impl WinStartMenuHook {
                             trigger_toggle,
                         } => {
                             let released = send_masked_win_key_up(win_vk);
+                            set_mask_in_flight(false, 0);
                             if !released {
                                 record_mask_retry(win_vk);
                             }

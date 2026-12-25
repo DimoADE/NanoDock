@@ -324,7 +324,8 @@ impl PopoverActiveRuntime {
             | PopoverContent::SafelyRemove(_)
             | PopoverContent::AboutPc(_)
             | PopoverContent::VolumeHud { .. }
-            | PopoverContent::WidgetInspector(_) => Self::None,
+            | PopoverContent::WidgetInspector(_)
+            | PopoverContent::TrayOverflow { .. } => Self::None,
         }
     }
 
@@ -357,6 +358,7 @@ impl PopoverActiveRuntime {
                         | PopoverContent::AboutPc(_)
                         | PopoverContent::VolumeHud { .. }
                         | PopoverContent::WidgetInspector(_)
+                        | PopoverContent::TrayOverflow { .. }
                 )
         )
     }

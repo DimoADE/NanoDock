@@ -85,6 +85,18 @@ pub trait WidgetBackdropCaptureHandle: Send + Sync {
         allow_screenshots: bool,
     );
 
+    /// Updates a wallpaper-only desktop capture target for `hwnd` (never captures overlying windows).
+    fn sync_wallpaper_only_with_lens(
+        &mut self,
+        hwnd: isize,
+        origin_px: (i32, i32),
+        size_px: (i32, i32),
+        lens_rect: Option<[i32; 4]>,
+        active: bool,
+    ) {
+        self.sync_with_lens(hwnd, origin_px, size_px, lens_rect, active, true);
+    }
+
     /// Stops wallpaper capture cleanly when no liquid-glass widget cards are visible.
     fn stop(&mut self);
 }
@@ -124,6 +136,7 @@ pub const fn should_hide_host_backdrop_for_optical_lens(
 pub struct WidgetBtDeviceSample {
     pub name: String,
     pub battery_percent: Option<u8>,
+    pub class_of_device: u32,
 }
 
 /// Lightweight media playback snapshot decoupled from Layer 4 OS services.

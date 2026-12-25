@@ -2,13 +2,10 @@
 //! handlers, and show/hide operations for [`NanoIslandController`].
 
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 use rune::WindowHandle;
 use shell_compositor::island_surface::IslandSurfaceController;
-use shell_win32::{
-    DropTargetEvent, DropTargetHandler, DropZoneEffect, OleDropTargetGuard, log_warn,
-};
+use shell_win32::log_warn;
 
 use crate::ui::{IslandPhase, IslandStyleMode};
 
@@ -78,74 +75,11 @@ impl NanoIslandController {
         }
     }
 
-    /// Installs or revokes the Windows OLE `IDropTarget` (`OleDropTargetGuard`) on the main
-    /// NanoIsland HWND, falling back to `WM_DROPFILES` if OLE registration fails.
-    pub(super) fn sync_file_drop_target(&mut self) {
-        let enabled = self.prefs.enabled && self.prefs.enable_shelf_clip;
-        if !enabled || self.is_headless {
-            self.ole_drop_target = None;
-            if let Some(surf) = self.surface.as_mut() {
-                surf.set_file_drop_enabled(enabled);
-            }
-            return;
-        }
-        let Some(hwnd) = self.surface.as_ref().map(IslandSurfaceController::hwnd) else {
-            self.ole_drop_target = None;
-            return;
-        };
-        if hwnd == 0 || self.ole_drop_target.is_some() {
-            return;
-        }
-        if let Some(surf) = self.surface.as_mut() {
-            surf.set_file_drop_enabled(false);
-        }
-        let hub = Arc::clone(&self.module_hub);
-        let handle = self.island_handle.clone();
-        let handler: DropTargetHandler = Arc::new(move |ev: DropTargetEvent| match ev {
-            DropTargetEvent::DragEnter { .. } => {
-                hub.focus_shelf_tab_for_drop();
-                if let Some(ref h) = handle {
-                    h.update(|st, tx| {
-                        st.open_page_and_expand("__shelf_clip__");
-                        tx.wake_after(Duration::ZERO);
-                    });
-                }
-                DropZoneEffect::PinItem
-            }
-            DropTargetEvent::DragOver { .. } => DropZoneEffect::PinItem,
-            DropTargetEvent::DragLeave => DropZoneEffect::None,
-            DropTargetEvent::Drop { files, .. } => {
-                let paths: Vec<String> = files
-                    .into_iter()
-                    .filter_map(|p| {
-                        let s = p.to_string_lossy().into_owned();
-                        (!s.trim().is_empty()).then_some(s)
-                    })
-                    .collect();
-                if paths.is_empty() {
-                    return DropZoneEffect::None;
-                }
-                let _ = hub.add_dropped_files_and_focus_shelf(paths);
-                DropZoneEffect::PinItem
-            }
-        });
-        match OleDropTargetGuard::register(hwnd, handler) {
-            Ok(guard) => {
-                self.ole_drop_target = Some(guard);
-            }
-            Err(err) => {
-                log_warn(format!(
-                    "nano-island OleDropTargetGuard::register failed (falling back to WM_DROPFILES): {err}"
-                ));
-                if let Some(surf) = self.surface.as_mut() {
-                    surf.set_file_drop_enabled(true);
-                }
-            }
-        }
-    }
-
     /// Cleans up [`IslandSurfaceController`] and unregisters own HWND when Rune releases it.
     pub(crate) fn on_hwnd_released(&mut self, host: &dyn IslandHostBridge) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.stop();
+        }
         self.ole_drop_target = None;
         if let Some(surface) = self.surface.take() {
             let old_hwnd = surface.hwnd();
@@ -170,6 +104,7 @@ impl NanoIslandController {
                 .top_edge_exclusion
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+            host.sync_menubar_avoidance(None);
         }
     }
 
@@ -264,6 +199,9 @@ impl NanoIslandController {
     }
 
     pub(super) fn hide_main_surface(&mut self, release_gpu: bool) -> MainWindowOp {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.stop();
+        }
         self.pending_show = false;
         self.last_im_wing_rect_dip = None;
         self.last_alert_rect_dip = None;

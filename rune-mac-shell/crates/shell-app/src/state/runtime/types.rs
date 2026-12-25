@@ -22,7 +22,9 @@ use crate::state::dock::{DockLiveHitSnapshot, DockPressSnapshot, DockWindowSeqTr
 use crate::state::icons::UiIconStore;
 use crate::state::menubar::VolumeOverrideTracker;
 use crate::state::monitors::WorkAreaTopologySig;
-use crate::state::overlays::WindowFanHoverMachine;
+use crate::state::overlays::{
+    TrayCollectionSlotSnapshot, TrayOverflowHoverMachine, WindowFanHoverMachine,
+};
 use crate::state::tray::{TrayClickNotifyFn, TrayLocalLayoutSyncFn, TrayUiSlotSig};
 
 /// Callback hook invoked to ask `WindowTracker` to reload pins & refresh the Dock immediately.
@@ -461,6 +463,7 @@ pub struct ShellRuntime {
     pub is_battery_popover_open: AtomicBool,
     pub is_ime_popover_open: AtomicBool,
     pub is_window_fan_open: AtomicBool,
+    pub is_tray_overflow_open: AtomicBool,
     /// Monotonic deadline (ms) for debounced tray-tooltip GPU release (`0` = none scheduled).
     pub tooltip_release_deadline_ms: AtomicU64,
     /// Shared lock-free Dock hit regions read directly by `WM_NCHITTEST` and the autohide poller.
@@ -522,4 +525,7 @@ pub struct ShellRuntime {
     /// Layer 2 microkernel feature registry & bounded `AppCommand` bus (Wave 3).
     pub(crate) feature_registry: Arc<nano_shell_api::FeatureRegistry>,
     pub(crate) command_bus: crate::app::command_bus::AppCommandBus,
+    pub(crate) island_menubar_avoidance: RwLock<Option<(isize, [f32; 2])>>,
+    pub(crate) tray_collection_slots: RwLock<HashMap<isize, TrayCollectionSlotSnapshot>>,
+    pub(crate) tray_overflow_machine: Mutex<TrayOverflowHoverMachine>,
 }

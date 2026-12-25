@@ -10,7 +10,7 @@ use shell_ui::colors::{IslandPalette, island_palette_for_style_tinted, island_rg
 use shell_ui::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
 use super::capsule::{
-    hud_kind_icon, island_notch_background, island_surface_chrome_with_blur,
+    hud_kind_icon, island_notch_background_styled, island_surface_chrome_styled,
     widget_background_for_island_style,
 };
 use super::copy::{IslandCopy, island_copy, island_v2_page_title};
@@ -691,12 +691,14 @@ pub fn render_island_full_card(s: &NanoIslandState, page_id: &str, card_w: f32) 
         .motion(Spring::NONE)
         .child(content);
 
-    island_surface_chrome_with_blur(
+    island_surface_chrome_styled(
         shell,
         s.config.style_mode,
         dark,
         s.reduce_transparency,
+        s.glass_tinted,
         Some(s.blur_percent),
+        s.low_cost_igpu,
         ISLAND_DETACHED_RADIUS_DIP,
         &palette,
     )
@@ -713,7 +715,8 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
     let side_arrow_w = if multi_page { 44.0 } else { 0.0 };
     let inner_w = (w - 28.0 - side_arrow_w).max(120.0);
 
-    let body = if let Some(hud) = &s.system_hud
+    let body = if !s.file_drag_hovering
+        && let Some(hud) = &s.system_hud
         && s.config.show_system_hud
     {
         render_hud_body(hud, palette, copy, inner_w)
@@ -882,24 +885,28 @@ pub fn render_expanded_card(
 
     if s.is_effective_edge_notch() {
         return base
-            .child(island_notch_background(
+            .child(island_notch_background_styled(
                 (w, h),
                 corner_r,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,
                 s.reduce_transparency,
+                s.glass_tinted,
+                s.blur_percent,
                 palette,
             ))
             .child(clipped_content);
     }
 
-    island_surface_chrome_with_blur(
+    island_surface_chrome_styled(
         base.child(clipped_content),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
+        s.glass_tinted,
         Some(s.blur_percent),
+        s.low_cost_igpu,
         corner_r,
         palette,
     )

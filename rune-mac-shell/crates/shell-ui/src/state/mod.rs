@@ -25,9 +25,10 @@ pub use dock_motion::{dock_poll, dock_poll_with_cursor};
 pub use menubar::{
     MenuActionCallback, MenuBarBackdropMode, MenuBarCallbacks, MenuBarNetworkIconState,
     MenuBarState, MenuBarTriggerAnchors, NetworkHoverCallback, PopoverTriggerCallback,
-    TrayClickCallback, TrayDragCaptureCallback, TrayExpandCallback, TrayHoverCallback,
-    TrayPointerMoveCallback, TrayRectCallback, TrayReorderCallback, TrayTooltipHardHideCallback,
-    VolumeScrollCallback, menubar_poll, resolve_menubar_network_icon,
+    TrayClickCallback, TrayCollectionClickCallback, TrayCollectionRectCallback,
+    TrayDragCaptureCallback, TrayExpandCallback, TrayHoverCallback, TrayPointerMoveCallback,
+    TrayRectCallback, TrayReorderCallback, TrayTooltipHardHideCallback, VolumeScrollCallback,
+    menubar_poll, resolve_menubar_network_icon,
 };
 pub use tray::{
     BLANK_FRAME_HASH, MenuBarPopoverTrigger, MenuBarTriggerKind, ShellAction, TrayClickEvent,

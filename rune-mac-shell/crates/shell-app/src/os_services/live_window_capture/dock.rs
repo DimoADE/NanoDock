@@ -16,5 +16,6 @@ struct Target {
     size: (i32, i32),
     lens: [i32; 4],
     allow_screenshots: bool,
+    wallpaper_only: bool,
     active: bool,
 }

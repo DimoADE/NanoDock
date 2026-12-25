@@ -5,7 +5,7 @@ use std::sync::RwLock;
 
 use rune::AppHandle;
 use shell_compositor::island_surface::{
-    IslandDockEdge, IslandPlacementInput, compute_auto_hide_wake_zone_px,
+    IslandDockEdge, IslandPlacementInput, IslandSurfaceController, compute_auto_hide_wake_zone_px,
     compute_island_window_rect_px, compute_symmetric_safe_width_px,
     is_island_rect_flush_to_anchor_edge,
 };
@@ -16,9 +16,10 @@ use crate::ui::{ISLAND_DETACHED_RADIUS_DIP, IslandPhase, IslandStyleMode, NanoIs
 
 use super::bridge_api::IslandHostBridge;
 use super::config::{
-    align_to_compositor_align, apply_compact_oled_shift_for_edge_px,
+    align_to_compositor_align, apply_compact_oled_shift_for_edge_px, compute_island_lens_rect_px,
     compute_menubar_safe_center_gap_px, dock_edge_to_island_edge, dock_mode_to_compositor_edge,
     island_backdrop_style, prefs_to_ui_config, prefs_to_v2_config, should_enable_island_backdrop,
+    should_hide_island_host_backdrop_for_optical_lens, should_use_island_optical_lens,
 };
 use super::controller::NanoIslandController;
 use super::cursor_hit::point_inside_capsule_or_aux_px;
@@ -94,6 +95,29 @@ pub(crate) struct IslandFrameSnapshot {
     pub(crate) alert_rect_dip: Option<[f32; 4]>,
     pub(crate) im_wing_rect_dip: Option<[f32; 4]>,
     pub(crate) animating_bounds: bool,
+}
+
+impl IslandFrameSnapshot {
+    /// Captures a frame-locked snapshot of the active NanoIsland geometry and chrome flags.
+    pub(crate) fn from_state(st: &NanoIslandState) -> Self {
+        let rect = st.current_capsule_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1);
+        Self {
+            style_mode: st.config.style_mode,
+            reduce_transparency: st.reduce_transparency,
+            phase: st.phase,
+            edge_notch_active: st.is_effective_edge_notch(),
+            has_bridge_drag: st.bridge_drag.is_some(),
+            capsule_rect_dip: rect,
+            capsule_radius_dip: st.capsule_corner_radius_dip(rect),
+            detached_rect_dip: st
+                .bridge_drag
+                .as_ref()
+                .map(|d| d.rendered_detached_rect_dip()),
+            alert_rect_dip: st.alert_banner_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1),
+            im_wing_rect_dip: st.im_wing_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1),
+            animating_bounds: st.is_bounds_animating(),
+        }
+    }
 }
 
 /// Computes the outer canvas padding (DIP) around the capsule body for `(shape_style, edge, phase)`.
@@ -215,8 +239,15 @@ impl NanoIslandController {
         }
         self.sync_hit_regions(&hit_rects);
         self.sync_cursor_hit_cache_frame(snap);
+        self.sync_frame_optical_lens(snap);
 
-        let enable_bd = should_enable_island_backdrop(snap.style_mode, snap.reduce_transparency);
+        let hide_bd_for_lens = should_hide_island_host_backdrop_for_optical_lens(
+            snap.style_mode,
+            snap.reduce_transparency,
+            self.optical_probe.has_live_lens_frame(),
+        );
+        let enable_bd = should_enable_island_backdrop(snap.style_mode, snap.reduce_transparency)
+            && !hide_bd_for_lens;
         let style = island_backdrop_style(self.blur_percent, snap.style_mode);
         if let Some(surf) = self.surface.as_mut() {
             let _ = surf.sync_backdrop_regions(&backdrop_regions, style, enable_bd);
@@ -252,6 +283,44 @@ impl NanoIslandController {
 
         if self.bridge_session.is_none() && self.main_drag.is_none() && snap.phase != self.phase {
             self.on_phase_changed(snap.phase, host);
+        } else if !snap.animating_bounds && snap.phase == IslandPhase::Compact {
+            self.sync_menubar_avoidance(host);
+        }
+    }
+
+    fn sync_frame_optical_lens(&mut self, snap: &IslandFrameSnapshot) {
+        let want_lens = self.should_be_visible()
+            && should_use_island_optical_lens(snap.style_mode, snap.reduce_transparency)
+            && !self.is_headless;
+        let Some(capture) = self.capture.as_mut() else {
+            return;
+        };
+        let hwnd = self.surface.as_ref().map_or(0, IslandSurfaceController::hwnd);
+        if want_lens
+            && hwnd != 0
+            && let Some(win) = self.last_window_rect_px
+        {
+            let lens_rect = compute_island_lens_rect_px(
+                win,
+                self.active_dpi_scale,
+                snap.capsule_rect_dip,
+                &[
+                    snap.detached_rect_dip,
+                    snap.alert_rect_dip,
+                    snap.im_wing_rect_dip,
+                ],
+            );
+            let allow_ss = !self.prefs.exclude_from_capture && self.allow_screenshots;
+            capture.sync_with_lens(
+                hwnd,
+                (win.left, win.top),
+                (win.width(), win.height()),
+                Some(lens_rect),
+                true,
+                allow_ss,
+            );
+        } else {
+            capture.stop();
         }
     }
 
@@ -493,6 +562,7 @@ impl NanoIslandController {
             .top_edge_exclusion
             .write()
             .unwrap_or_else(|e| e.into_inner()) = next;
+        self.sync_menubar_avoidance(host);
     }
 
     pub(super) fn reposition_main_window(&mut self, host: &dyn IslandHostBridge, show: bool) {

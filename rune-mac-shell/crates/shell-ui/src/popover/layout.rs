@@ -27,6 +27,7 @@ use super::safely_remove::{
     SAFELY_REMOVE_POPOVER_WIDTH_DIP, compute_safely_remove_popover_height_dip,
 };
 use super::stack_editor::stack_editor_size_dip;
+use super::tray_overflow::compute_tray_overflow_size_dip;
 use super::widget_gallery::{WIDGET_GALLERY_HEIGHT_DIP, WIDGET_GALLERY_WIDTH_DIP};
 use super::widget_inspector::{WIDGET_INSPECTOR_HEIGHT_DIP, WIDGET_INSPECTOR_WIDTH_DIP};
 use super::widget_settings::{WIDGET_SETTINGS_HEIGHT_DIP, WIDGET_SETTINGS_WIDTH_DIP};
@@ -266,6 +267,7 @@ pub fn compute_popover_size_dip(content: &PopoverContent) -> (f32, f32) {
                 .clamp(48.0, 280.0);
             (width, 26.0)
         }
+        PopoverContent::TrayOverflow { items, .. } => compute_tray_overflow_size_dip(items.len()),
         PopoverContent::VolumeHud { .. } => (VOLUME_HUD_WIDTH_DIP, VOLUME_HUD_HEIGHT_DIP),
         PopoverContent::DownloadsStack { items, presentation, .. } => {
             let visible_rows = items.len().clamp(1, DOWNLOADS_STACK_MAX_ITEMS);

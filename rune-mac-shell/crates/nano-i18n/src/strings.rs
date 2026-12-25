@@ -15,6 +15,7 @@ pub struct I18nStrings {
     pub menubar_clock: &'static str,
     pub menubar_tray_expand: &'static str,
     pub menubar_tray_collapse: &'static str,
+    pub menubar_tray_collection: &'static str,
 
     // Control Center
     pub cc_network: &'static str,

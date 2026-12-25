@@ -24,6 +24,8 @@ pub(super) mod files_pages;
 pub(super) mod island_pages;
 #[path = "search_pages.rs"]
 pub(super) mod search_pages;
+#[path = "stage_pages.rs"]
+pub(crate) mod stage_pages;
 
 use Control::*;
 pub(super) type Pages = [Vec<(Label, Control)>; shell_ui::settings_window::PAGES.len()];
@@ -59,6 +61,7 @@ impl ShellRuntime {
         self.archive_settings(&cfg, &mut pages);
         self.appmgr_settings(&cfg, &mut pages);
         self.island_settings(&cfg, &mut pages);
+        self.stage_manager_settings(&mut pages);
         SettingsData {
             locale,
             tiled_sidebar: cfg.preferences.tiled_sidebar,
@@ -362,6 +365,13 @@ impl ShellRuntime {
             (TrayHeight, Step(prefs.tray_height, 22, 48, 1)),
             (TraySpacing, Step(prefs.tray_spacing, 0, 24, 1)),
             (Collapse, Switch(prefs.collapse)),
+            (
+                TrayIslandAvoidance,
+                choice(
+                    prefs.tray_island_avoidance.to_choice_index(),
+                    &[TrayAvoidSkipIsland, TrayAvoidIconCollection],
+                ),
+            ),
             (Colored, Switch(prefs.colored)),
             (
                 Background,

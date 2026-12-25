@@ -733,6 +733,10 @@ fn set_value(cfg: &mut ShellSettings, label: Label, v: u32) {
         TrayHeight => cfg.preferences.tray_height = v,
         TraySpacing => cfg.preferences.tray_spacing = v,
         Collapse => cfg.preferences.collapse = on,
+        TrayIslandAvoidance => {
+            cfg.preferences.tray_island_avoidance =
+                shell_win32::TrayIslandAvoidanceMode::from_choice_index(v);
+        }
         NetIcon => cfg.preferences.network = on,
         Controls => cfg.preferences.control_center = on,
         Notifications => cfg.preferences.notification_center = on,

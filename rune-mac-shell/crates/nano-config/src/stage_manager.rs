@@ -129,6 +129,12 @@ pub struct StageManagerConfig {
     pub anim_mode: StageAnimMode,
     /// 2nd-order damped spring physics preset (`Apple` / `Bouncy` / `Smooth`).
     pub spring_preset: StageSpringPreset,
+    /// Renders real window preview thumbnails on sidebar cards when `true`; when `false`,
+    /// skips WGC thumbnail capture to minimize memory usage and shows frosted icon cards.
+    pub show_thumbnails: bool,
+    /// Keeps live WGC thumbnail streams running for visible sidebar windows when `true`;
+    /// when `false`, freezes static snapshots after capture to save GPU/RAM.
+    pub live_thumbnails: bool,
 }
 
 impl Default for StageManagerConfig {
@@ -141,6 +147,8 @@ impl Default for StageManagerConfig {
             force_left_on_all_monitors: false,
             anim_mode: StageAnimMode::Native,
             spring_preset: StageSpringPreset::Apple,
+            show_thumbnails: true,
+            live_thumbnails: true,
         }
     }
 }

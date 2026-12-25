@@ -482,6 +482,7 @@ mod tests {
             size: (600, 140),
             lens: [-1480, 980, -920, 1080],
             allow_screenshots: true,
+            wallpaper_only: false,
             active: true,
         };
         assert_eq!(
@@ -504,6 +505,7 @@ mod tests {
             size: (4, 2),
             lens: [0, 2, 4, 4],
             allow_screenshots: true,
+            wallpaper_only: false,
             active: true,
         };
         // Top half red (RGBA), bottom half blue (RGBA).

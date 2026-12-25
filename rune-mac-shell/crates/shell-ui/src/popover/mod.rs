@@ -20,6 +20,7 @@ mod safely_remove;
 mod folder_stack;
 mod stack_editor;
 mod stack_editor_carousel;
+mod tray_overflow;
 mod widget_gallery;
 pub mod gallery_island;
 pub mod gallery_island_catalog;
@@ -127,6 +128,12 @@ pub use render::{build_volume_hud_tree, popover_poll, popover_view};
 pub use stack_editor::{
     STACK_EDITOR_HEIGHT_DIP, STACK_EDITOR_WIDTH_DIP, StackEditorAction, StackEditorEntryView,
     StackEditorState, stack_editor_size_dip,
+};
+pub use tray_overflow::{
+    TRAY_OVERFLOW_CORNER_RADIUS_DIP, TRAY_OVERFLOW_GAP_DIP, TRAY_OVERFLOW_MAX_PER_ROW,
+    TRAY_OVERFLOW_PAD_X_DIP, TRAY_OVERFLOW_PAD_Y_DIP, TRAY_OVERFLOW_SLOT_H_DIP,
+    TRAY_OVERFLOW_SLOT_W_DIP, TrayOverflowClickCallback, TrayOverflowItem,
+    compute_tray_overflow_size_dip, tray_overflow_slot_rect_dip,
 };
 pub use widget_gallery::{
     WIDGET_GALLERY_HEIGHT_DIP, WIDGET_GALLERY_WIDTH_DIP, WidgetGalleryActiveDrag,

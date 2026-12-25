@@ -102,13 +102,40 @@ fn normalize_watch_key(path: &Path) -> String {
     }
 }
 
+fn normalize_watch_target(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return PathBuf::from(format!("{trimmed}\\"));
+    }
+    path.to_path_buf()
+}
+
+fn watch_path_with_fallback(watcher: &mut RecommendedWatcher, dir: &Path) -> io::Result<PathBuf> {
+    match watcher.watch(dir, RecursiveMode::NonRecursive) {
+        Ok(()) => Ok(dir.to_path_buf()),
+        Err(first_err) => {
+            if let Ok(canon) = std::fs::canonicalize(dir)
+                && canon != dir
+                && watcher.watch(&canon, RecursiveMode::NonRecursive).is_ok()
+            {
+                return Ok(canon);
+            }
+            Err(io::Error::other(first_err.to_string()))
+        }
+    }
+}
+
 /// Dynamic debounced filesystem watcher reusing one OS watcher and one resident debounce thread
 /// across directory switches and optional expanded subdirectories.
 pub struct DebouncedDirWatcher {
     debounce: Duration,
     callback: Option<WatchCallback>,
     watched_dir: Option<PathBuf>,
+    watched_os_path: Option<PathBuf>,
     extra_dirs: Vec<PathBuf>,
+    extra_os_paths: HashMap<String, PathBuf>,
     active_watches: Arc<Mutex<ActiveWatches>>,
     watcher: Option<RecommendedWatcher>,
     tx: Option<mpsc::Sender<DebounceMsg>>,
@@ -129,7 +156,9 @@ impl DebouncedDirWatcher {
             debounce,
             callback: Some(callback),
             watched_dir: None,
+            watched_os_path: None,
             extra_dirs: Vec::new(),
+            extra_os_paths: HashMap::new(),
             active_watches: Arc::new(Mutex::new(ActiveWatches::default())),
             watcher: None,
             tx: None,
@@ -152,15 +181,39 @@ impl DebouncedDirWatcher {
     /// Dynamically switches the primary watched directory by unwatching the previous path and
     /// watching `dir` on the existing `RecommendedWatcher` without stopping the debounce thread.
     pub fn watch(&mut self, dir: PathBuf) -> io::Result<()> {
-        if self
-            .watched_dir
-            .as_ref()
-            .is_some_and(|prev| normalize_watch_key(prev) == normalize_watch_key(&dir))
+        let dir = normalize_watch_target(&dir);
+        if self.watcher.is_some()
+            && self
+                .watched_dir
+                .as_ref()
+                .is_some_and(|prev| normalize_watch_key(prev) == normalize_watch_key(&dir))
         {
             return Ok(());
         }
+        self.watch_inner(dir)
+    }
+
+    /// Forces the OS directory watch handle for `dir` to be re-registered (used by explicit
+    /// F5 / Refresh so any invalidated or missed directory handle is immediately recovered).
+    pub fn rewatch(&mut self, dir: PathBuf) -> io::Result<()> {
+        let dir = normalize_watch_target(&dir);
+        let prev_os = self.watched_os_path.take();
+        if let Some(prev) = self.watched_dir.take()
+            && let Some(w) = self.watcher.as_mut()
+        {
+            let target = prev_os.as_deref().unwrap_or(prev.as_path());
+            let _ = w.unwatch(target);
+        }
+        if let Ok(mut guard) = self.active_watches.lock() {
+            guard.primary = None;
+        }
+        self.watch_inner(dir)
+    }
+
+    fn watch_inner(&mut self, dir: PathBuf) -> io::Result<()> {
         self.ensure_initialized()?;
 
+        let prev_os = self.watched_os_path.take();
         if let Some(prev) = self.watched_dir.take() {
             let still_in_extras = self
                 .extra_dirs
@@ -169,7 +222,8 @@ impl DebouncedDirWatcher {
             if !still_in_extras
                 && let Some(w) = self.watcher.as_mut()
             {
-                let _ = w.unwatch(&prev);
+                let target = prev_os.as_deref().unwrap_or(prev.as_path());
+                let _ = w.unwatch(target);
             }
             if let Some(tx) = &self.tx {
                 let _ = tx.send(DebounceMsg::Clear(prev));
@@ -179,19 +233,25 @@ impl DebouncedDirWatcher {
             guard.primary = Some(dir.clone());
         }
 
+        let dir_key = normalize_watch_key(&dir);
         let already_in_extras = self
             .extra_dirs
             .iter()
-            .any(|p| normalize_watch_key(p) == normalize_watch_key(&dir));
-        if !already_in_extras {
+            .any(|p| normalize_watch_key(p) == dir_key);
+        if already_in_extras {
+            self.watched_os_path = self.extra_os_paths.get(&dir_key).cloned();
+        } else {
             let Some(w) = self.watcher.as_mut() else {
                 return Err(io::Error::other("watcher not initialized"));
             };
-            if let Err(err) = w.watch(&dir, RecursiveMode::NonRecursive) {
-                if let Ok(mut guard) = self.active_watches.lock() {
-                    guard.primary = None;
+            match watch_path_with_fallback(w, &dir) {
+                Ok(os_path) => self.watched_os_path = Some(os_path),
+                Err(err) => {
+                    if let Ok(mut guard) = self.active_watches.lock() {
+                        guard.primary = None;
+                    }
+                    return Err(err);
                 }
-                return Err(io::Error::other(err.to_string()));
             }
         }
         self.watched_dir = Some(dir);
@@ -205,6 +265,7 @@ impl DebouncedDirWatcher {
         let mut desired = Vec::new();
         let mut desired_keys = HashSet::new();
         for dir in dirs {
+            let dir = normalize_watch_target(&dir);
             let key = normalize_watch_key(&dir);
             if key.is_empty() || primary_key.as_deref() == Some(key.as_str()) {
                 continue;
@@ -229,10 +290,12 @@ impl DebouncedDirWatcher {
                 old_keys.insert(key);
                 self.extra_dirs.push(old);
             } else {
+                let os_path = self.extra_os_paths.remove(&key);
                 if primary_key.as_deref() != Some(key.as_str())
                     && let Some(w) = self.watcher.as_mut()
                 {
-                    let _ = w.unwatch(&old);
+                    let target = os_path.as_deref().unwrap_or(old.as_path());
+                    let _ = w.unwatch(target);
                 }
                 if let Some(tx) = &self.tx {
                     let _ = tx.send(DebounceMsg::Clear(old));
@@ -246,8 +309,9 @@ impl DebouncedDirWatcher {
                 continue;
             }
             if let Some(w) = self.watcher.as_mut()
-                && w.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+                && let Ok(os_path) = watch_path_with_fallback(w, &dir)
             {
+                self.extra_os_paths.insert(key, os_path);
                 self.extra_dirs.push(dir);
             }
         }
@@ -259,16 +323,22 @@ impl DebouncedDirWatcher {
 
     /// Immediately unregisters all watched OS directory handles without blocking on `join()`.
     pub fn stop(&mut self) {
+        let prev_os = self.watched_os_path.take();
         if let Some(prev) = self.watched_dir.take()
             && let Some(w) = self.watcher.as_mut()
         {
-            let _ = w.unwatch(&prev);
+            let target = prev_os.as_deref().unwrap_or(prev.as_path());
+            let _ = w.unwatch(target);
         }
         for extra in self.extra_dirs.drain(..) {
+            let key = normalize_watch_key(&extra);
+            let os_path = self.extra_os_paths.remove(&key);
             if let Some(w) = self.watcher.as_mut() {
-                let _ = w.unwatch(&extra);
+                let target = os_path.as_deref().unwrap_or(extra.as_path());
+                let _ = w.unwatch(target);
             }
         }
+        self.extra_os_paths.clear();
         if let Ok(mut guard) = self.active_watches.lock() {
             guard.primary = None;
             guard.extras.clear();

@@ -32,6 +32,7 @@ pub(super) fn same_capture_session(a: Target, b: Target) -> bool {
         && a.pos == b.pos
         && a.size == b.size
         && a.allow_screenshots == b.allow_screenshots
+        && a.wallpaper_only == b.wallpaper_only
         && a.active == b.active
 }
 

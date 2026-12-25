@@ -135,6 +135,7 @@ pub(crate) fn build_initial_detached_state(
     initial.pinned = slot.pinned;
     initial.scale_percent = 100;
     initial.blur_percent = appearance.blur_percent;
+    initial.glass_tinted = appearance.glass_tinted;
     initial.album_accent_rgb = hub_snap.album_accent_rgb.or(appearance.album_accent_rgb);
     initial.instance_id = Some(inst_id);
     initial.tree = tree;

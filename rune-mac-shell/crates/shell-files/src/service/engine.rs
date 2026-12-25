@@ -220,6 +220,26 @@ impl FilesEngine {
         sort: SortSpec,
         filter: FilterSpec,
     ) -> u64 {
+        self.navigate_with_options(location, sort, filter, false)
+    }
+
+    /// Forces a fresh directory enumeration and re-arms the OS directory watcher for `location`.
+    pub fn refresh(
+        &mut self,
+        location: BrowseLocation,
+        sort: SortSpec,
+        filter: FilterSpec,
+    ) -> u64 {
+        self.navigate_with_options(location, sort, filter, true)
+    }
+
+    fn navigate_with_options(
+        &mut self,
+        location: BrowseLocation,
+        sort: SortSpec,
+        filter: FilterSpec,
+        force_rewatch: bool,
+    ) -> u64 {
         if let Some(prev) = self.active_list_cancel.take() {
             prev.cancel();
         }
@@ -229,7 +249,17 @@ impl FilesEngine {
 
         match &location {
             BrowseLocation::Local(dir) if !crate::win_shell::is_unc_server_root(dir) => {
-                let _ = self.watcher.watch(dir.clone());
+                let res = if force_rewatch {
+                    self.watcher.rewatch(dir.clone())
+                } else {
+                    self.watcher.watch(dir.clone())
+                };
+                if let Err(err) = res {
+                    eprintln!(
+                        "[shell-files] watcher failed for '{}': {err}",
+                        dir.display()
+                    );
+                }
             }
             BrowseLocation::Local(_)
             | BrowseLocation::Home

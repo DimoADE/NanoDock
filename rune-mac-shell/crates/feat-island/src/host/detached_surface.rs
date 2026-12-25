@@ -14,8 +14,11 @@ use crate::ui::{
     ISLAND_DETACHED_SHADOW_PAD_DIP, ISLAND_DETACHED_W_DIP, IslandStyleMode,
 };
 
-use super::bridge_api::IslandHostBridge;
-use super::config::{island_backdrop_style, should_enable_island_backdrop};
+use super::bridge_api::{IslandBackdropCaptureHandle, IslandHostBridge, IslandOpticalLensProbe};
+use super::config::{
+    island_backdrop_style, should_enable_island_backdrop,
+    should_hide_island_host_backdrop_for_optical_lens, should_use_island_optical_lens,
+};
 use super::controller::NanoIslandController;
 use super::detached_full_card::{card_rect_to_window_rect_px, detached_card_hit_rect_px};
 use super::detached_pool::DetachedAppearance;
@@ -181,12 +184,50 @@ pub(super) fn apply_suppressed_to_surface<S: DetachedSurfaceOps>(
 #[derive(Clone)]
 pub(super) struct DetachedSharedState {
     pub(super) surface: Arc<Mutex<Option<IslandSurfaceController>>>,
+    pub(super) capture: Arc<Mutex<Option<Box<dyn IslandBackdropCaptureHandle>>>>,
+    pub(super) optical_probe: Arc<dyn IslandOpticalLensProbe>,
     pub(super) hwnd: Arc<AtomicIsize>,
     pub(super) live_hwnds: Arc<RwLock<Vec<isize>>>,
     pub(super) closing_intentionally: Arc<AtomicBool>,
     pub(super) released_or_failed: Arc<AtomicBool>,
     pub(super) suppressed: Arc<AtomicBool>,
+    pub(super) last_win_rect_px: Arc<Mutex<RectPx>>,
+    pub(super) allow_screenshots: Arc<AtomicBool>,
     pub(super) pending_backdrop: Arc<Mutex<Option<PendingDetachedBackdrop>>>,
+}
+
+fn sync_detached_capture_state(
+    shared: &DetachedSharedState,
+    style_mode: IslandStyleMode,
+    reduce_transparency: bool,
+    hidden: bool,
+) {
+    let Ok(mut g) = shared.capture.try_lock() else {
+        return;
+    };
+    let Some(cap) = g.as_mut() else {
+        return;
+    };
+    let hwnd = shared.hwnd.load(Ordering::Acquire);
+    let want = !hidden
+        && !shared.suppressed.load(Ordering::Acquire)
+        && hwnd != 0
+        && should_use_island_optical_lens(style_mode, reduce_transparency);
+    if want
+        && let Ok(win) = shared.last_win_rect_px.lock()
+    {
+        let allow_ss = shared.allow_screenshots.load(Ordering::Acquire);
+        cap.sync_with_lens(
+            hwnd,
+            (win.left, win.top),
+            (win.width(), win.height()),
+            Some([win.left, win.top, win.right, win.bottom]),
+            true,
+            allow_ss,
+        );
+    } else {
+        cap.stop();
+    }
 }
 
 pub(super) fn handle_detached_window_attached(
@@ -241,12 +282,23 @@ pub(super) fn handle_detached_frame_drawn(
     ctrl_weak: &Weak<Mutex<NanoIslandController>>,
     wid: &str,
 ) {
+    sync_detached_capture_state(
+        shared,
+        st.style_mode,
+        st.reduce_transparency,
+        st.hidden_for_bridge,
+    );
+    let hide_for_lens = should_hide_island_host_backdrop_for_optical_lens(
+        st.style_mode,
+        st.reduce_transparency,
+        shared.optical_probe.has_live_lens_frame(),
+    );
     let mut bd = PendingDetachedBackdrop {
         card_dip: st.size_dip(),
         style_mode: st.style_mode,
         reduce_transparency: st.reduce_transparency,
         blur_percent: st.blur_percent,
-        hidden: st.hidden_for_bridge,
+        hidden: st.hidden_for_bridge || hide_for_lens,
     };
     if let Ok(mut g) = shared.surface.try_lock() {
         clear_pending_backdrop(&shared.pending_backdrop);
@@ -292,6 +344,11 @@ pub(super) fn handle_detached_window_released(
 ) {
     let old = shared.hwnd.swap(0, Ordering::AcqRel);
     shared.released_or_failed.store(true, Ordering::Release);
+    if let Ok(mut g) = shared.capture.lock()
+        && let Some(cap) = g.as_mut()
+    {
+        cap.stop();
+    }
     if let Ok(mut g) = shared.surface.lock() {
         g.take();
     }

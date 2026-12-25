@@ -319,8 +319,12 @@ impl MenuBarState {
     /// [`Self::physical_tray_capacity_for_width`] for this MenuBar's live width / battery state.
     #[inline]
     pub fn tray_capacity(&self) -> usize {
+        let island_w = match (self.tray_island_avoidance, self.island_avoidance_span_dip) {
+            (nano_config::TrayIslandAvoidanceMode::SkipIsland, Some([l, r])) if r > l => r - l,
+            _ => 0.0,
+        };
         Self::physical_tray_capacity_for_width(
-            self.window_width_dip,
+            (self.window_width_dip - island_w).max(0.0),
             self.battery_percent.is_some(),
         )
     }

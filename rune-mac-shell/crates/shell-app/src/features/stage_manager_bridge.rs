@@ -10,6 +10,7 @@
 #[cfg(feature = "feat-stage-manager")]
 mod enabled {
     use std::sync::{Arc, Mutex, Weak};
+    use std::time::Duration;
 
     use feat_stage_manager::{
         STAGE_MANAGER_FEATURE_ID, StageManagerFeature, StageManagerHostBridge,
@@ -172,6 +173,22 @@ mod enabled {
         fn on_device_lost(&self) {
             let _ = feat_stage_manager::notify_preview_device_lost();
         }
+
+        fn capture_minimized_dwm_thumbnail_rgba(
+            &self,
+            hwnd: isize,
+            max_w: u32,
+            max_h: u32,
+            timeout: Duration,
+        ) -> Option<(u32, u32, Vec<u8>)> {
+            crate::os_services::live_window_capture::capture_minimized_dwm_thumbnail_rgba(
+                hwnd, max_w, max_h, timeout,
+            )
+        }
+
+        fn submit_background_mta(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+            crate::os_services::thread_pool::submit_mta(task);
+        }
     }
 
     fn register_stage_feature(registry: &FeatureRegistry, feature: &Arc<StageManagerFeature>) {
@@ -324,6 +341,12 @@ mod disabled {
             _fullscreen_monitor_rects: Vec<(i32, i32, i32, i32)>,
         ) {
         }
+        pub fn set_screenshot_yield_state(
+            &self,
+            _yielded: bool,
+            _non_topmost_target_hwnd: Option<isize>,
+        ) {
+        }
         pub fn update_config(&self, _cfg: nano_config::StageManagerConfig) {}
         pub fn current_config(&self) -> nano_config::StageManagerConfig {
             nano_config::StageManagerConfig::default()
@@ -348,8 +371,8 @@ mod disabled {
             _height: u32,
         ) {
         }
-        pub fn toggle_enabled(&self) -> bool {
-            false
+        pub fn toggle_enabled(&self) -> nano_config::StageManagerConfig {
+            nano_config::StageManagerConfig::default()
         }
     }
 

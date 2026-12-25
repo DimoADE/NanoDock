@@ -796,6 +796,8 @@ fn config_defaults_to_native_apple_and_decodes_legacy_json() {
     assert_eq!(def.anim_mode, StageAnimMode::Native);
     assert_eq!(def.spring_preset, StageSpringPreset::Apple);
     assert!(def.show_recent_apps_sidebar);
+    assert!(def.show_thumbnails);
+    assert!(def.live_thumbnails);
     assert_eq!(StageSpringPreset::Apple.stiffness_and_zeta(), (400.0, 0.90));
     assert_eq!(StageSpringPreset::Bouncy.stiffness_and_zeta(), (480.0, 0.54));
     assert_eq!(StageSpringPreset::Smooth.stiffness_and_zeta(), (190.0, 1.04));
@@ -804,6 +806,8 @@ fn config_defaults_to_native_apple_and_decodes_legacy_json() {
     let parsed: StageManagerConfig = serde_json::from_str(legacy_json).expect("legacy json");
     assert!(parsed.enabled);
     assert!(!parsed.show_recent_apps_sidebar);
+    assert!(parsed.show_thumbnails);
+    assert!(parsed.live_thumbnails);
     assert_eq!(parsed.anim_mode, StageAnimMode::Native);
     assert_eq!(parsed.spring_preset, StageSpringPreset::Apple);
 }

@@ -23,6 +23,7 @@ pub enum ActivePopoverSource {
     DockSettings,
     AboutPc,
     TrayTooltip(String),
+    TrayOverflow,
     TraySafelyRemove,
     WidgetGallery,
     WidgetStackEditor(u64),
@@ -74,6 +75,11 @@ impl ActivePopoverSource {
     }
 
     #[inline]
+    pub fn is_tray_overflow(&self) -> bool {
+        matches!(self, Self::TrayOverflow)
+    }
+
+    #[inline]
     pub fn menubar_trigger_kind(&self) -> Option<MenuBarTriggerKind> {
         match self {
             Self::MenuBar(kind) => Some(*kind),
@@ -86,6 +92,7 @@ impl ActivePopoverSource {
             | Self::DockRecycleBin
             | Self::DockSettings
             | Self::TrayTooltip(_)
+            | Self::TrayOverflow
             | Self::TraySafelyRemove
             | Self::WidgetGallery
             | Self::WidgetStackEditor(_)

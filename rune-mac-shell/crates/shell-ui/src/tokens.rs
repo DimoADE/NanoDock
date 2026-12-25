@@ -357,7 +357,9 @@ pub const BATTERY_POPOVER_BAR_HEIGHT_DIP: f32 = 6.0;
 pub const APPS_LAUNCHER_WIDTH_DIP: f32 = 698.0;
 /// Fixed logical height of the Nano Start Menu floating card in DIPs (includes the persistent
 /// `44 DIP` Start Menu footer + `8 DIP` gap while preserving the full app grid viewport).
-pub const APPS_LAUNCHER_HEIGHT_DIP: f32 = 592.0;
+/// Floating Nano Start Menu height in DIPs (sized so paged Grid mode fits 3 full rows cleanly
+/// even while the Recently Launched row is visible).
+pub const APPS_LAUNCHER_HEIGHT_DIP: f32 = 616.0;
 /// Persistent bottom footer bar height inside the Nano Start Menu card in DIPs.
 pub const START_MENU_FOOTER_HEIGHT_DIP: f32 = 44.0;
 /// Outer corner radius of the Apps Launcher glass card (`10 + 10 = 20 DIP`).
@@ -840,8 +842,11 @@ pub fn configure_spacing(dock:u32,tray:u32,offset:u32)->bool {
     TRAY_SPACING.store(tray.min(24),Relaxed);
     previous!=dock || old_offset!=offset
 }
+pub fn dock_offset_dip() -> f32 {
+    DOCK_OFFSET.load(std::sync::atomic::Ordering::Relaxed) as f32
+}
 pub fn dock_offset_px(scale:f64)->i32 {
-    (DOCK_OFFSET.load(std::sync::atomic::Ordering::Relaxed) as f64 * scale).round() as i32
+    (f64::from(dock_offset_dip()) * scale).round() as i32
 }
 pub(crate) fn tray_gap()->f32 {
     TRAY_SPACING.load(std::sync::atomic::Ordering::Relaxed) as f32

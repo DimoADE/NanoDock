@@ -67,6 +67,7 @@ impl FilesWindowController {
             FilesNavAction::GoBack(pane) => self.go_back(pane, state),
             FilesNavAction::GoForward(pane) => self.go_forward(pane, state),
             FilesNavAction::GoUp(pane) => self.go_up(pane, state),
+            FilesNavAction::Refresh(pane) => self.refresh_active_pane(pane, state, self_weak),
             FilesNavAction::OpenEntry(pane, raw_path) => self.open_entry(pane, &raw_path, state),
             FilesNavAction::ToggleExpand(pane, raw_path) => {
                 self.toggle_expand_dir(pane, &raw_path, state, self_weak);

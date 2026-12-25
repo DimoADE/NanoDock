@@ -11,6 +11,7 @@ mod os_hub;
 mod screenshot_yield;
 mod status_poller;
 mod device_alerts;
+mod tray_overflow_hover;
 mod window_ecology;
 mod window_fan_hover;
 

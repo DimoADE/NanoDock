@@ -802,4 +802,61 @@ impl FilesWindowController {
             self.navigate_pane_internal(pane, loc, false);
         }
     }
+
+    /// Forces an immediate fresh reload of the active pane (F5 / Ctrl+R / Refresh button):
+    /// re-registers the OS directory watcher, clears stale thumbnails and archive caches,
+    /// refreshes sidebar volumes, and reloads expanded outline folders or active search results.
+    pub(super) fn refresh_active_pane(
+        &mut self,
+        pane_idx: usize,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        let pane = pane_idx.min(self.panes.len() - 1);
+        self.pending_open = None;
+        let Some(loc) = self.panes[pane].current().map(|t| t.location.clone()) else {
+            return;
+        };
+
+        if let Some(dir) = loc.local_path() {
+            let dir_key = super::workspace::normalize_win_path_key(dir);
+            self.thumb_pixels.retain(|path, _| {
+                path.parent().is_none_or(|parent| {
+                    super::workspace::normalize_win_path_key(parent) != dir_key
+                })
+            });
+        }
+        if matches!(loc, BrowseLocation::Archive(_)) {
+            clear_archive_index_cache();
+        }
+        if let Some(eng) = self.engine.as_ref() {
+            eng.refresh_volumes();
+        }
+        if loc == BrowseLocation::Home {
+            super::windows::load_recent(&self.handle);
+            self.sync_pane_into_ui(pane, state);
+            return;
+        }
+        if state.search_active && !state.search_query.trim().is_empty() {
+            let query = state.search_query.clone();
+            self.trigger_search(&query, state);
+            return;
+        }
+
+        let sort = to_engine_sort(self.sort_field, self.sort_dir, self.folders_first);
+        let filter = self.current_filter();
+        let gen_id = self
+            .engine
+            .as_mut()
+            .map_or(0, |eng| eng.refresh(loc.clone(), sort, filter));
+        if let Some(tab) = self.panes[pane].current_mut() {
+            tab.search_generation = 0;
+            tab.generation = gen_id;
+            tab.listing_stale = false;
+            tab.loading = gen_id != 0;
+        }
+        self.sync_extra_watched_dirs(pane);
+        self.refresh_expanded_dirs(pane, None, self_weak);
+        self.sync_pane_into_ui(pane, state);
+    }
 }

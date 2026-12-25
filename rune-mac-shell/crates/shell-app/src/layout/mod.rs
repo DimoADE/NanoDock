@@ -206,7 +206,8 @@ impl ShellWindowLayout {
     pub fn dock_top_y_dip(&self) -> f32 {
         (self.monitor_height_dip()
             - self.dock_scale_metrics.pill_height_dip
-            - DOCK_BOTTOM_MARGIN_DIP)
+            - DOCK_BOTTOM_MARGIN_DIP
+            - shell_ui::tokens::dock_offset_dip())
             .max(0.0)
     }
 

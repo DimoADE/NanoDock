@@ -14,6 +14,7 @@ pub static EN_US_STRINGS: I18nStrings = I18nStrings {
     menubar_clock: "Clock",
     menubar_tray_expand: "Expand System Tray",
     menubar_tray_collapse: "Collapse System Tray",
+    menubar_tray_collection: "Tray Icon Collection",
 
     cc_network: "Network",
     cc_wired_network: "Wired",

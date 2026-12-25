@@ -61,6 +61,14 @@ pub(crate) enum ImWakeStrategy {
     QqTrayActivate,
 }
 
+/// Returns `true` for multi-instance IM clients (WeChat / Weixin, QQ / TIM) where spawning the
+/// executable while already running can open a duplicate login/chat window instead of waking the
+/// existing tray-resident instance.
+#[inline]
+pub(crate) fn is_relaunch_forbidden_multi_instance_im(app: ImAppKind) -> bool {
+    matches!(app, ImAppKind::WeChat | ImAppKind::Qq)
+}
+
 /// Decides the safe activation strategy for an IM window from its classification and visibility.
 pub(crate) fn choose_im_wake_strategy(
     app: Option<ImAppKind>,
@@ -165,29 +173,32 @@ pub fn focus_im_window(hwnd: isize) -> bool {
             if is_iconic {
                 let _ = unsafe { ShowWindowAsync(target, SW_RESTORE) };
             }
-            attach_and_focus_hwnd(target)
+            let focused = attach_and_focus_hwnd(target, pid);
+            // The window is already live and visible/restoring: do not report `false` on a
+            // transient Windows foreground lock, or callers could fall back to spawning a duplicate
+            // IM process (e.g. a second WeChat window).
+            focused || is_visible || is_iconic
         }
         ImWakeStrategy::ShowAndFocus => {
             let _ = unsafe { ShowWindowAsync(target, SW_SHOW) };
-            attach_and_focus_hwnd(target)
+            attach_and_focus_hwnd(target, pid)
         }
         ImWakeStrategy::WeChat4HiddenSafe => {
-            // Never call SW_SHOW on a hidden WeChat 4.x Qt*QWindowIcon (white screen).
-            // First focus an already-visible main WeChat window of the same PID; when hidden in
-            // tray, safely invoke single-instance relaunch of `Weixin.exe` / `WeChat.exe`.
+            // Never call SW_SHOW on a hidden WeChat 4.x Qt*QWindowIcon (white screen), and NEVER
+            // spawn `Weixin.exe` / `WeChat.exe` (causes duplicate WeChat windows). Focus an
+            // already-visible main WeChat window of the same PID if one exists; otherwise return
+            // `false` so the host wakes the existing tray-resident WeChat via tray click.
             if let Some(visible_main) = find_visible_main_window_of_pid(pid, ImAppKind::WeChat) {
                 if unsafe { IsIconic(visible_main).as_bool() } {
                     let _ = unsafe { ShowWindowAsync(visible_main, SW_RESTORE) };
                 }
-                return attach_and_focus_hwnd(visible_main);
+                let _ = attach_and_focus_hwnd(visible_main, pid);
+                return true;
             }
-            relaunch_single_instance_for_app(pid, ImAppKind::WeChat)
+            false
         }
         ImWakeStrategy::FeishuRelaunch => relaunch_single_instance_for_app(pid, ImAppKind::Feishu),
-        ImWakeStrategy::QqTrayActivate => {
-            activate_qq_from_tray(target, pid, &class_name)
-                || relaunch_single_instance_for_app(pid, ImAppKind::Qq)
-        }
+        ImWakeStrategy::QqTrayActivate => activate_qq_from_tray(target, pid, &class_name),
     }
 }
 
@@ -204,7 +215,11 @@ pub fn focus_im_app(app: ImAppKind, hwnd: isize) -> bool {
             return true;
         }
     }
-    // Last-resort single-instance activation via any running process matching `app`.
+    if is_relaunch_forbidden_multi_instance_im(app) {
+        return false;
+    }
+    // Last-resort single-instance activation via any running process matching `app` (strictly
+    // single-instance clients such as Feishu/WeCom/DingTalk; WeChat & QQ are woken via tray).
     let proc_map = snapshot_process_exe_map();
     for (pid, exe_name) in proc_map {
         if classify_im_exe_name(&exe_name) == Some(app)
@@ -216,7 +231,11 @@ pub fn focus_im_app(app: ImAppKind, hwnd: isize) -> bool {
     false
 }
 
-fn attach_and_focus_hwnd(target: HWND) -> bool {
+fn attach_and_focus_hwnd(target: HWND, target_pid: u32) -> bool {
+    shell_win32::allow_set_foreground_window_any();
+    if target_pid != 0 {
+        let _ = shell_win32::force_grant_window_foreground(target.0 as isize, target_pid);
+    }
     unsafe {
         if !IsWindow(Some(target)).as_bool() {
             return false;
@@ -251,6 +270,9 @@ fn attach_and_focus_hwnd(target: HWND) -> bool {
 }
 
 fn relaunch_single_instance_for_app(pid: u32, expected_app: ImAppKind) -> bool {
+    if is_relaunch_forbidden_multi_instance_im(expected_app) {
+        return false;
+    }
     let Some(exe_path) = query_process_image_path(pid) else {
         return false;
     };
@@ -278,9 +300,8 @@ fn activate_qq_from_tray(target: HWND, pid: u32, class_name: &str) -> bool {
         if unsafe { IsIconic(visible_main).as_bool() } {
             let _ = unsafe { ShowWindowAsync(visible_main, SW_RESTORE) };
         }
-        if attach_and_focus_hwnd(visible_main) {
-            return true;
-        }
+        let _ = attach_and_focus_hwnd(visible_main, pid);
+        return true;
     }
 
     let tray_host = if class_name == QQ_TRAY_HOST_CLASS {
@@ -322,7 +343,7 @@ fn activate_qq_from_tray(target: HWND, pid: u32, class_name: &str) -> bool {
     // Classic QQ (`TXGuiFoundation`) hidden main window fallback when no Electron tray host exists.
     if class_name == "TXGuiFoundation" {
         let _ = unsafe { ShowWindowAsync(target, SW_RESTORE) };
-        return attach_and_focus_hwnd(target);
+        return attach_and_focus_hwnd(target, pid);
     }
     false
 }

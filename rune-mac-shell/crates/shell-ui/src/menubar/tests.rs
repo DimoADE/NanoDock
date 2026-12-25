@@ -926,3 +926,115 @@ fn clock_text_live_updates_preserve_split_layout_without_rebuild() {
     assert_eq!(&*rune::LiveText::get(&rt.state.clock_time_live), "10:32");
     clear_menubar_trigger_rects_for_monitor(TEST_MON_ID);
 }
+
+#[test]
+fn menubar_tray_island_avoidance_skip_collection_and_hidden_island() {
+    let _guard = MENUBAR_RECTS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const TEST_MON_ID: isize = 0x7777_0043;
+    let items: Vec<TrayIconViewItem> = (0..14)
+        .map(|i| TrayIconViewItem::new(format!("t{i}"), format!("App {i}")).with_promoted(true))
+        .collect();
+    let collected = Arc::new(Mutex::new(Vec::<(Option<[f32; 4]>, Vec<String>)>::new()));
+    let collected_cb = Arc::clone(&collected);
+
+    let mut state = MenuBarState {
+        monitor_id: TEST_MON_ID,
+        window_width_dip: 1280.0,
+        active_app_name: "Finder".to_string(),
+        clock_text: "12月25日 周五 12:30".to_string(),
+        battery_percent: Some(86),
+        collapse_tray: false,
+        tray_zones_explicit: true,
+        tray_island_avoidance: nano_config::TrayIslandAvoidanceMode::SkipIsland,
+        island_avoidance_span_dip: Some([510.0, 770.0]),
+        callbacks: MenuBarCallbacks {
+            on_tray_collection_rect: Some(Arc::new(move |rect, ids| {
+                collected_cb.lock().unwrap().push((rect, ids.to_vec()));
+            })),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    state.set_tray_items_explicit(items);
+
+    let mut rt = Runtime::new(
+        state,
+        menubar_view,
+        (1280.0, MENUBAR_HEIGHT_DIP),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. SkipIsland: zero overlap with [510, 770], icons split across both sides, no [ ⊞ ].
+    assert!(rt.presented("menubar-tray-collection").is_none());
+    let mut left_count = 0usize;
+    let mut right_count = 0usize;
+    for i in 0..14 {
+        let r = rt
+            .presented(&format!("menubar-tray-item-t{i}"))
+            .expect("all 14 icons fit on 1280 DIP bar")
+            .0;
+        let overlaps = r[0] < 770.0 - 0.5 && r[0] + r[2] > 510.0 + 0.5;
+        assert!(
+            !overlaps,
+            "SkipIsland icon t{i} at [{}, {}] must not overlap island [510, 770]",
+            r[0],
+            r[0] + r[2]
+        );
+        if r[0] + r[2] <= 510.5 {
+            left_count += 1;
+        } else if r[0] >= 769.5 {
+            right_count += 1;
+        }
+    }
+    assert!(left_count > 0 && right_count > 0, "expected icons split on both sides of island");
+    let clock = rt.presented("menubar-clock").expect("clock").0;
+    assert!(
+        clock[0] + clock[2] <= 1280.5,
+        "clock must not overflow bar right edge: {:?}",
+        clock
+    );
+
+    // 2. IconCollection: [ ⊞ ] appears right of island, overflowing icons hidden into callback.
+    rt.update(|st, _| {
+        st.tray_island_avoidance = nano_config::TrayIslandAvoidanceMode::IconCollection;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let coll = rt
+        .presented("menubar-tray-collection")
+        .expect("collection button must appear in IconCollection mode")
+        .0;
+    assert!(
+        coll[0] >= 769.5,
+        "collection button must sit strictly right of island [510, 770]: {coll:?}"
+    );
+    let wifi = rt.presented("menubar-network").expect("wifi").0;
+    assert!(
+        coll[0] + coll[2] < wifi[0],
+        "collection button must sit in tray strip left of Wi-Fi"
+    );
+    let last_event = collected.lock().unwrap().last().cloned();
+    assert!(
+        matches!(last_event, Some((Some(_), ref ids)) if !ids.is_empty()),
+        "expected non-empty overflow IDs from collection callback, got {last_event:?}"
+    );
+
+    // 3. Hidden / disabled island (None): collection button disappears and callback clears.
+    rt.update(|st, _| {
+        st.island_avoidance_span_dip = None;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.presented("menubar-tray-collection").is_none(),
+        "collection button must hide when NanoIsland is hidden/disabled"
+    );
+    let cleared = collected.lock().unwrap().last().cloned();
+    assert_eq!(cleared, Some((None, Vec::new())));
+    clear_menubar_trigger_rects_for_monitor(TEST_MON_ID);
+}

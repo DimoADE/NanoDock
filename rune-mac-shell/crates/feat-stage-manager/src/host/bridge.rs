@@ -3,6 +3,7 @@
 //! `RenderRuntimeSignals`, shell overlay avoidance anchors, and settings sync callbacks).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use nano_core::RenderRuntimeSignals;
 use nano_shell_api::MinimizeSource;
@@ -89,6 +90,27 @@ pub trait StageManagerHostBridge: Send + Sync {
     /// transition via [`nano_shell_api::MinimizeArbitrator`].
     fn on_minimize_claimed(&self, hwnd: isize, source: MinimizeSource) {
         let _ = (hwnd, source);
+    }
+
+    /// Captures a bounded RGBA8 thumbnail (`<= max_w x max_h`) of an already-minimized window via
+    /// DWM thumbnail composition + one-shot WGC readback.
+    fn capture_minimized_dwm_thumbnail_rgba(
+        &self,
+        hwnd: isize,
+        max_w: u32,
+        max_h: u32,
+        timeout: Duration,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let _ = (hwnd, max_w, max_h, timeout);
+        None
+    }
+
+    /// Submits a background MTA work item onto the host thread pool (defaults to spawning a
+    /// short-lived OS worker thread when no host pool is injected).
+    fn submit_background_mta(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        let _ = std::thread::Builder::new()
+            .name("stage-thumb-backfill".into())
+            .spawn(task);
     }
 }
 

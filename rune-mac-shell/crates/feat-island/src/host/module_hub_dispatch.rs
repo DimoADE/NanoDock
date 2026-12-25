@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use nano_config::NanoIslandPreferences;
 use shell_island_core::{
-    HealthReminderConfig, IslandAction, IslandAlertBanner, IslandAlertKind, IslandServiceProvider,
-    SenseAction,
+    HealthReminderConfig, ImAppKind, IslandAction, IslandAlertBanner, IslandAlertKind,
+    IslandServiceProvider, SenseAction,
 };
 use shell_island_mail::OtpAutoHidePolicy;
-use shell_island_sense::SenseServiceConfig;
+use shell_island_sense::{
+    SenseServiceConfig, classify_hwnd_im_app, focus_im_app, focus_im_window,
+};
 use shell_sysmon::{SysmonSampler, terminate_process_safe};
 use shell_win32::{copy_text_to_clipboard, open_path_safely};
 
@@ -183,8 +185,32 @@ impl IslandModuleHub {
                 self.bridge_server.on_live_activity_cancelled(task_id);
                 self.live_activities.cancel_activity(task_id)
             }
+            SenseAction::FocusImWindow(hwnd) => self.focus_or_wake_im_app(None, *hwnd),
+            SenseAction::FocusImApp { app, hwnd } => self.focus_or_wake_im_app(Some(*app), *hwnd),
             _ => self.sense.handle_action(full),
         }
+    }
+
+    /// Safely focuses a live IM window or wakes a tray-resident IM client (such as WeChat 4.x
+    /// closed to tray) via `IslandHostBridge::wake_tray_resident_im` — never spawning a duplicate
+    /// `Weixin.exe` / `WeChat.exe` process.
+    fn focus_or_wake_im_app(&self, app: Option<ImAppKind>, hwnd: isize) -> bool {
+        if self.is_headless {
+            return true;
+        }
+        if hwnd != 0 && focus_im_window(hwnd) {
+            return true;
+        }
+        let resolved_app = app.or_else(|| classify_hwnd_im_app(hwnd).map(|(k, _)| k));
+        if let Some(kind) = resolved_app {
+            if focus_im_app(kind, hwnd) {
+                return true;
+            }
+            if let Some(host) = self.host_bridge() {
+                return host.wake_tray_resident_im(kind);
+            }
+        }
+        false
     }
 
     fn release_dev_port(&self, pid: u32, port: u16) {
@@ -314,6 +340,11 @@ impl IslandModuleHub {
                 });
             }
             return handled;
+        }
+        if let Some(raw_hwnd) = payload.strip_prefix("focus_im:")
+            && let Ok(hwnd) = raw_hwnd.parse::<isize>()
+        {
+            return self.focus_or_wake_im_app(None, hwnd);
         }
         let trimmed = payload.trim();
         if trimmed

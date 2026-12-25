@@ -99,7 +99,7 @@ pub fn build_context_menu_overlay(
             0,
         )
     } else if ctx.is_background {
-        (populate_background_context_menu(base, pane, s), 4, 2)
+        (populate_background_context_menu(base, pane, s), 5, 2)
     } else {
         // Windows supplies extension commands asynchronously. Keep the core rows anchored
         // under the pointer and let the extra rows scroll inside the remaining viewport.
@@ -149,6 +149,15 @@ fn populate_shelf_background_menu(menu: MacMenu, has_items: bool, s: &FilesStrin
 
 fn populate_background_context_menu(menu: MacMenu, pane: usize, s: &FilesStrings) -> MacMenu {
     menu.item(
+        MacMenuItem::new("refresh", s.nav_refresh)
+            .icon(&MacIcon::REFRESH)
+            .shortcut("F5")
+            .on_select(move |st: &mut NanoFilesState| {
+                st.dismiss_popups();
+                st.dispatch(FilesAction::Nav(FilesNavAction::Refresh(pane)));
+            }),
+    )
+    .item(
         MacMenuItem::new("new-folder", s.ctx_new_folder)
             .icon(&MacIcon::PLUS)
             .on_select(move |st: &mut NanoFilesState| {

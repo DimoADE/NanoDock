@@ -114,24 +114,21 @@ fn sync_menubar_active_trigger(
     runtime: &ShellRuntime,
     monitor_ctx: Option<PopoverMonitorContext>,
     menubar_trigger: Option<MenuBarTriggerKind>,
+    tray_overflow_open: bool,
 ) {
     let active_mon_id = monitor_ctx
         .map(|c| c.monitor_id)
         .unwrap_or_else(|| runtime.primary_monitor_id());
     runtime.broadcast_to_all_menubars_if(move |state| {
-        let desired = if state.monitor_id == active_mon_id
-            || (active_mon_id == 0 && state.monitor_id == 0)
-        {
-            menubar_trigger
-        } else {
-            None
-        };
-        if state.active_trigger != desired {
-            state.active_trigger = desired;
-            true
-        } else {
-            false
-        }
+        let on_mon =
+            state.monitor_id == active_mon_id || (active_mon_id == 0 && state.monitor_id == 0);
+        let desired = on_mon.then_some(menubar_trigger).flatten();
+        let desired_coll = on_mon && tray_overflow_open;
+        let changed =
+            state.active_trigger != desired || state.tray_collection_open != desired_coll;
+        state.active_trigger = desired;
+        state.tray_collection_open = desired_coll;
+        changed
     });
 }
 
@@ -143,9 +140,11 @@ fn resolve_present_monitor_context(
 ) -> (MonitorBoundsPx, f32, ShellWindowLayout, isize, isize, isize) {
     if let Some(ctx) = pending.monitor_ctx {
         let target_scale = ctx.dpi_scale();
+        let zoom = (shell_ui::tokens::shell_scale() as f32).max(0.5);
+        let os_scale = (target_scale / zoom).max(0.5);
         let current_scale = get_hwnd_dpi_scale(hwnd).max(0.5);
-        if (current_scale - target_scale).abs() > 1e-3 {
-            let _ = sync_window_dpi_scale(hwnd, ctx.monitor.dpi);
+        if (current_scale - os_scale).abs() > 1e-3 {
+            let _ = sync_window_dpi_scale(hwnd, (os_scale * 96.0).round() as u32);
         }
         *dpi_scale = target_scale;
         let mb_hwnd = if ctx.trigger_owner_hwnd != 0 && !pending.source.is_dock_popover() {
@@ -162,7 +161,8 @@ fn resolve_present_monitor_context(
             ctx.monitor_id,
         )
     } else {
-        let cur_scale = get_hwnd_dpi_scale(hwnd).max(0.5);
+        let zoom = (shell_ui::tokens::shell_scale() as f32).max(0.5);
+        let cur_scale = get_hwnd_dpi_scale(hwnd).max(0.5) * zoom;
         *dpi_scale = cur_scale;
         let default_layout = if pending.source.is_dock_popover() {
             runtime.current_dock_layout()
@@ -521,7 +521,8 @@ impl PopoverController {
             source.is_dock_context_menu(),
             backdrop_unavailable,
         );
-        sync_menubar_active_trigger(runtime, monitor_ctx, menubar_trigger);
+        let is_tray_overflow = source.is_tray_overflow();
+        sync_menubar_active_trigger(runtime, monitor_ctx, menubar_trigger, is_tray_overflow);
 
         let pending = PendingPopoverShow {
             source: source.clone(),
@@ -566,6 +567,7 @@ impl PopoverController {
         self.last_anchor = Some(anchor);
         self.last_monitor_ctx = monitor_ctx;
         runtime.set_popover_open(true, is_dock_popover);
+        if is_dock_popover { runtime.wake_dock_surface(); }
         runtime.set_menubar_popover_open(menubar_trigger.is_some());
         runtime.set_control_center_open(is_cc);
         runtime.set_network_menu_open(is_net_menu);
@@ -573,6 +575,7 @@ impl PopoverController {
         runtime.set_battery_popover_open(is_battery);
         runtime.set_ime_popover_open(is_ime);
         runtime.set_window_fan_open(is_window_fan);
+        runtime.set_tray_overflow_open(is_tray_overflow);
 
         if self.hwnd == 0 {
             let card_rect_px = compute_popover_rect_px(anchor, size_dip, pre_monitor, pre_scale);
@@ -663,8 +666,9 @@ impl PopoverController {
         );
         self.active_dismiss_target = Some(dismiss_target.clone());
 
-        let outer_w_dip = (outer_rect_px.width() as f32) / scale;
-        let outer_h_dip = (outer_rect_px.height() as f32) / scale;
+        let os_scale = (scale / (shell_ui::tokens::shell_scale() as f32).max(0.5)).max(0.5);
+        let outer_w_dip = (outer_rect_px.width() as f32) / os_scale;
+        let outer_h_dip = (outer_rect_px.height() as f32) / os_scale;
         let card_offset_dip = (
             (inner_card_client_rect_px.left as f32) / scale,
             (inner_card_client_rect_px.top as f32) / scale,

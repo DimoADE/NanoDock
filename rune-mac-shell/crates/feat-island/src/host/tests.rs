@@ -123,6 +123,52 @@ fn backdrop_enabled_for_liquid_and_frosted_glass_without_reduce_transparency() {
         island_backdrop_style(30, IslandStyleMode::CreamWarm),
         BackdropStyle::clear_glass()
     );
+
+    // Optical desktop lens capture & double-blur DWM HostBackdrop suppression match Dock.
+    assert!(super::config::should_use_island_optical_lens(
+        IslandStyleMode::LiquidGlass,
+        false
+    ));
+    assert!(!super::config::should_use_island_optical_lens(
+        IslandStyleMode::LiquidGlass,
+        true
+    ));
+    assert!(!super::config::should_use_island_optical_lens(
+        IslandStyleMode::Frosted,
+        false
+    ));
+    assert!(!super::config::should_use_island_optical_lens(
+        IslandStyleMode::Classic,
+        false
+    ));
+    assert!(
+        super::config::should_hide_island_host_backdrop_for_optical_lens(
+            IslandStyleMode::LiquidGlass,
+            false,
+            true
+        )
+    );
+    assert!(
+        !super::config::should_hide_island_host_backdrop_for_optical_lens(
+            IslandStyleMode::LiquidGlass,
+            false,
+            false
+        )
+    );
+    assert!(
+        !super::config::should_hide_island_host_backdrop_for_optical_lens(
+            IslandStyleMode::Frosted,
+            false,
+            true
+        )
+    );
+    let lens = super::config::compute_island_lens_rect_px(
+        RectPx::new(500, 0, 1420, 320),
+        1.0,
+        [300.0, 16.0, 260.0, 44.0],
+        &[Some([572.0, 16.0, 64.0, 44.0]), None],
+    );
+    assert_eq!(lens, [776, 0, 1160, 84]);
 }
 
 #[test]
@@ -176,8 +222,8 @@ fn detached_slots_clamp_cleanly_when_secondary_monitor_disconnects() {
 }
 
 #[test]
-fn all_sixty_headless_island_scenes_build_and_resolve_sizes() {
-    assert_eq!(ISLAND_SCENES.len(), 60);
+fn all_sixty_three_headless_island_scenes_build_and_resolve_sizes() {
+    assert_eq!(ISLAND_SCENES.len(), 63);
     for &(name, apply) in ISLAND_SCENES {
         let mut st = NanoIslandState::default();
         apply(&mut st);

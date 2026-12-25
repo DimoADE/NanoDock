@@ -239,8 +239,9 @@ fn open_display(
             let bounds = state.orientation.bounds(width, state.current_animated_bounds());
             let hit = state.orientation.bounds(width, state.current_pill_hit_rect());
             let scale = layout.scale as f32;
+            let popover_open = crate::state::is_dock_popover_open_global();
             live_regions.set_click_through_all(state.is_auto_hidden());
-            live_regions.set_single_region(compute_effective_dock_hit_rect_px(bounds, hit, false, scale));
+            live_regions.set_single_region(compute_effective_dock_hit_rect_px(bounds, hit, popover_open, scale));
             if let Ok(mut guard) = frame_resources.lock()
                 && let Some((_, Some(backdrop))) = guard.as_mut()
             {

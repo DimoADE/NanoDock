@@ -108,6 +108,34 @@ impl BackdropCapture {
         visible: bool,
         allow_screenshots: bool,
     ) {
+        self.sync_internal(hwnd, pos, size, lens, visible, allow_screenshots, false);
+    }
+
+    /// Synchronizes a wallpaper-only desktop surface (such as Desktop Widgets) that sits below
+    /// all normal/fullscreen windows: never uses `Source::Monitor` and never captures overlying
+    /// application windows.
+    pub(crate) fn sync_wallpaper_only_with_lens(
+        &mut self,
+        hwnd: isize,
+        pos: (i32, i32),
+        size: (i32, i32),
+        lens: Option<[i32; 4]>,
+        visible: bool,
+    ) {
+        self.sync_internal(hwnd, pos, size, lens, visible, true, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_internal(
+        &mut self,
+        hwnd: isize,
+        pos: (i32, i32),
+        size: (i32, i32),
+        lens: Option<[i32; 4]>,
+        visible: bool,
+        allow_screenshots: bool,
+        wallpaper_only: bool,
+    ) {
         let resolved_lens = lens.unwrap_or([
             pos.0,
             pos.1,
@@ -115,8 +143,8 @@ impl BackdropCapture {
             pos.1.saturating_add(size.1),
         ]);
         let active = visible && size.0 > 0 && size.1 > 0;
-        let effective_allow_screenshots = if allow_screenshots || !active || hwnd == 0 {
-            allow_screenshots
+        let effective_allow_screenshots = if wallpaper_only || allow_screenshots || !active || hwnd == 0 {
+            wallpaper_only || allow_screenshots
         } else {
             let on_virtual = monitor_uses_virtual_display_adapter_cached(pos, size);
             resolve_effective_allow_screenshots(allow_screenshots, on_virtual)
@@ -124,6 +152,7 @@ impl BackdropCapture {
         let target = (hwnd != 0).then_some(Target {
             active,
             allow_screenshots: effective_allow_screenshots,
+            wallpaper_only,
             hwnd,
             pos,
             size,
@@ -206,13 +235,29 @@ fn run_worker_loop(
         // Drain stale WinEvents before resolving Z-order so any change arriving during
         // `Source::resolve` or `Source::open` wakes the stream immediately.
         for _ in win_events.try_iter() {}
-        let effective_active = resolve_effective_target(active);
-        let candidate = Source::resolve(effective_active);
+        let mut effective_active = resolve_effective_target(active);
+        let mut candidate = Source::resolve(effective_active);
         if effective_active.allow_screenshots || candidate != Some(Source::Monitor) {
             // Release any prior `WDA_EXCLUDEFROMCAPTURE` immediately before idle/fallback retries
             // (e.g. when migrating onto a virtual display adapter whose desktop yields to DWM
             // `HostBackdropController`), so the window can never stay hidden.
             drop(exclusion.take());
+        }
+        if candidate == Some(Source::Monitor) {
+            let hwnd = HWND(effective_active.hwnd as *mut _);
+            if exclusion.as_ref().map(|e| e.0) != Some(hwnd) {
+                drop(exclusion.take());
+                match Exclusion::apply(hwnd) {
+                    Ok(guard) => exclusion = Some(guard),
+                    Err(err) => {
+                        eprintln!(
+                            "[Glass] WDA_EXCLUDEFROMCAPTURE unavailable ({err}); degrading to per-window backdrop capture to prevent self-reflection"
+                        );
+                        effective_active.allow_screenshots = true;
+                        candidate = Source::resolve(effective_active);
+                    }
+                }
+            }
         }
         if candidate.is_none() {
             failed_source = None;
@@ -229,22 +274,6 @@ fn run_worker_loop(
             next = wait_for_idle_retry(target, &updates, &win_events, probe_at);
             continue;
         };
-        let exclude = (source == Source::Monitor).then_some(HWND(effective_active.hwnd as *mut _));
-        if exclusion.as_ref().map(|e| e.0) != exclude {
-            drop(exclusion.take());
-            if let Some(hwnd) = exclude {
-                match Exclusion::apply(hwnd) {
-                    Ok(guard) => exclusion = Some(guard),
-                    Err(err) => {
-                        eprintln!("[Glass] cannot exclude window from screenshots: {err}");
-                        surface.clear();
-                        failed_source = Some((effective_active, source, Instant::now()));
-                        next = wait_for_idle_retry(target, &updates, &win_events, probe_at);
-                        continue;
-                    }
-                }
-            }
-        }
         failed_source = None;
         match stream(effective_active, source.clone(), &updates, &win_events, &surface) {
             Ok(StreamExit::Update(updated)) => {
@@ -287,6 +316,15 @@ impl Exclusion {
                 ));
             }
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+            let mut applied = 0;
+            if GetWindowDisplayAffinity(hwnd, &mut applied).is_err()
+                || applied != WDA_EXCLUDEFROMCAPTURE.0
+            {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                return Err(windows_core::Error::from(
+                    windows::Win32::Foundation::E_FAIL,
+                ));
+            }
         }
         Ok(Self(hwnd))
     }

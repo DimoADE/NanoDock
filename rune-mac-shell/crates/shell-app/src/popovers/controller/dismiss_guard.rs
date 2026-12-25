@@ -195,6 +195,35 @@ pub(crate) fn build_popover_dismiss_target(
 
     if let Some(kind) = source.menubar_trigger_kind() {
         build_menubar_dismiss_target(base, kind, trigger_monitor_id)
+    } else if matches!(source, ActivePopoverSource::TrayOverflow) {
+        let bar_h = base
+            .layout
+            .menubar_size_dip
+            .1
+            .max(shell_ui::MENUBAR_HEIGHT_DIP);
+        let anchor_x = match base.anchor {
+            PopoverAnchor::BelowMenuBar { anchor_x_dip, .. } => anchor_x_dip,
+            _ => 0.0,
+        };
+        let trigger_local_rects_dip = vec![[(anchor_x - 14.0).max(0.0), 0.0, 28.0, bar_h]];
+        let fallback_owner = RectPx::new(
+            base.layout.menubar_pos_px.0,
+            base.layout.menubar_pos_px.1,
+            base.layout.menubar_pos_px.0 + base.layout.menubar_size_px.0 as i32,
+            base.layout.menubar_pos_px.1 + base.layout.menubar_size_px.1 as i32,
+        );
+        let fallback_trigger_rects_px = trigger_local_rects_dip
+            .iter()
+            .map(|&r| local_dip_rect_to_screen_px(fallback_owner, r, base.scale))
+            .collect();
+        PopoverDismissTarget {
+            popover_hwnd: base.popover_hwnd,
+            fallback_popover_rect_px: base.fallback_popover_rect_px,
+            extra_popover_rects_px: Vec::new(),
+            trigger_owner_hwnd: base.trigger_owner_hwnd,
+            trigger_local_rects_dip,
+            fallback_trigger_rects_px,
+        }
     } else {
         build_dock_dismiss_target(base)
     }
@@ -406,6 +435,7 @@ impl PopoverController {
                 | ActivePopoverSource::DockSettings
                 | ActivePopoverSource::AboutPc
                 | ActivePopoverSource::TrayTooltip(_)
+                | ActivePopoverSource::TrayOverflow
                 | ActivePopoverSource::TraySafelyRemove
                 | ActivePopoverSource::WidgetGallery
                 | ActivePopoverSource::WidgetStackEditor(_)

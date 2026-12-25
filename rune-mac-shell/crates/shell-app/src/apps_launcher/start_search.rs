@@ -618,6 +618,40 @@ impl AppsLauncherController {
         });
     }
 
+    /// Persists a user-edited category group display name for Nano Start Menu `Grouped` mode.
+    pub fn handle_rename_category_group(
+        &self,
+        category: shell_ui::AppsLauncherCategory,
+        new_name: &str,
+        runtime: &Arc<ShellRuntime>,
+    ) {
+        if category == shell_ui::AppsLauncherCategory::All {
+            return;
+        }
+        let key = category.as_str().to_owned();
+        let trimmed = new_name.trim().to_owned();
+        let rt_save = Arc::clone(runtime);
+        crate::os_services::thread_pool::submit_mta(move || {
+            let mut store = rt_save
+                .stores
+                .settings_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let map = &mut store.settings_mut().preferences.start_menu_group_names;
+            let changed = if trimmed.is_empty() {
+                map.remove(&key).is_some()
+            } else if map.get(&key).map(String::as_str) != Some(trimmed.as_str()) {
+                map.insert(key, trimmed);
+                true
+            } else {
+                false
+            };
+            if changed && let Err(err) = store.save() {
+                log_warn(format!("Save start_menu_group_names failed: {err}"));
+            }
+        });
+    }
+
     /// Synchronous unified local search handler for the Nano Start Menu.
     pub fn run_start_search_sync(
         &mut self,

@@ -33,6 +33,7 @@ use super::notification::notification_center_body;
 use super::safely_remove::safely_remove_body;
 use super::folder_stack::downloads_stack_body;
 use super::stack_editor::stack_editor_body;
+use super::tray_overflow::tray_overflow_body;
 use super::widget_gallery::widget_gallery_body;
 use super::widget_inspector::widget_inspector_body;
 use super::widget_settings::widget_settings_body;
@@ -395,6 +396,11 @@ fn build_popover_body(
         PopoverContent::SafelyRemove(sr) => safely_remove_body(sr, dark, s.reduce_transparency),
         PopoverContent::AboutPc(about) => about_pc_body(about, dark),
         PopoverContent::Tooltip(label) => tooltip_body(label, dark),
+        PopoverContent::TrayOverflow {
+            items,
+            color_icons,
+            locale,
+        } => tray_overflow_body(s, items, *color_icons, *locale, dark, motion_profile),
         PopoverContent::VolumeHud {
             level,
             muted,
@@ -445,6 +451,7 @@ fn build_popover_body(
 /// Uses standard circular corners (`n = 2`) matching DirectComposition's `update_circular_rounded_region`
 /// plus a DPI-aware Dual-Hairline Bezel and an outer transparent shadow margin when `shadow_margin_dip > 0.0`.
 pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
+    cx.zoom(crate::tokens::shell_scale() as f32);
     let dark = super::floating_panels::effective_panel_dark(&s.content, s.dark);
     let scale = cx.env().scale.max(0.5);
     let radius = popover_corner_radius_dip(&s.content);

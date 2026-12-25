@@ -16,6 +16,7 @@ pub mod detached_full_card;
 pub mod detached_pool;
 pub mod detached_surface;
 pub mod ecosystem_bridge;
+pub mod file_drop;
 pub mod host_handle;
 pub mod host_wire;
 pub mod live_activity;
@@ -44,9 +45,10 @@ mod tests_bridge;
 
 pub use bridge_api::{
     CachedWeatherLookup, IslandAudioBackend, IslandAudioSessionSnapshot,
-    IslandAudioVisualizerHandle, IslandAudioWatcherHandle, IslandHostBridge, IslandLaunchOptions,
-    IslandMediaSnapshot, IslandNetworkStatus, IslandOverlayLayout, IslandPluginTreeSet,
-    IslandPowerSample, MockIslandHostBridge, NoopIslandAudioBackend, extract_win32_hwnd,
+    IslandAudioVisualizerHandle, IslandAudioWatcherHandle, IslandBackdropCaptureHandle,
+    IslandHostBridge, IslandLaunchOptions, IslandMediaSnapshot, IslandNetworkStatus,
+    IslandOpticalLensProbe, IslandOverlayLayout, IslandPluginTreeSet, IslandPowerSample,
+    MockIslandHostBridge, NoopIslandAudioBackend, NoopIslandOpticalLensProbe, extract_win32_hwnd,
     island_overlay_window_options, island_widget_instance_id,
 };
 pub use controller::NanoIslandController;

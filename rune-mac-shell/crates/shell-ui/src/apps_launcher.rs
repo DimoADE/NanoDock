@@ -49,9 +49,9 @@ pub use model::{
     AppsLauncherRenameCallback, AppsLauncherSimpleCallback, AppsLauncherStringCallback,
     AppsLauncherSyncQueryCallback, AppsLauncherToolbarCallback, AppsLauncherVisibleStartCallback,
     LauncherSortMode, LauncherToolbarAction, StartMenuAction, StartMenuActionCallback,
-    StartMenuSearchActionCallback, StartMenuSearchSyncCallback, StartMenuViewMode,
-    StartMenuViewModeCallback, StartSearchAction, StartSearchItem, StartSearchResultKind,
-    StartSearchScope,
+    StartMenuGroupRenameCallback, StartMenuSearchActionCallback, StartMenuSearchSyncCallback,
+    StartMenuViewMode, StartMenuViewModeCallback, StartSearchAction, StartSearchItem,
+    StartSearchResultKind, StartSearchScope,
 };
 pub use state::AppsLauncherState;
 
@@ -167,27 +167,52 @@ fn wrap_launcher_root(card: El, margin: f32) -> El {
                     }
                     true
                 }
-                Key::Left if !state.query.focused => {
+                Key::Left
+                    if !state.query.focused
+                        && state.renaming_app.is_none()
+                        && state.expanded_category_group.is_none()
+                        && state.floating_folder.is_none() =>
+                {
                     state.move_left();
                     reveal_selected_row(state, tx);
                     true
                 }
-                Key::Right if !state.query.focused => {
+                Key::Right
+                    if !state.query.focused
+                        && state.renaming_app.is_none()
+                        && state.expanded_category_group.is_none()
+                        && state.floating_folder.is_none() =>
+                {
                     state.move_right();
                     reveal_selected_row(state, tx);
                     true
                 }
-                Key::Up if !state.query.focused => {
+                Key::Up
+                    if !state.query.focused
+                        && state.renaming_app.is_none()
+                        && state.expanded_category_group.is_none()
+                        && state.floating_folder.is_none() =>
+                {
                     state.move_up();
                     reveal_selected_row(state, tx);
                     true
                 }
-                Key::Down if !state.query.focused => {
+                Key::Down
+                    if !state.query.focused
+                        && state.renaming_app.is_none()
+                        && state.expanded_category_group.is_none()
+                        && state.floating_folder.is_none() =>
+                {
                     state.move_down();
                     reveal_selected_row(state, tx);
                     true
                 }
-                Key::Enter if !state.query.focused => {
+                Key::Enter
+                    if !state.query.focused
+                        && state.renaming_app.is_none()
+                        && state.expanded_category_group.is_none()
+                        && state.floating_folder.is_none() =>
+                {
                     state.activate_selected();
                     true
                 }

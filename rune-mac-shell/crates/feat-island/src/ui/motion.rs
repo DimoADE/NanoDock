@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use macos_kit::Spring2D;
 use rune::{Live, Tx};
 use shell_island_core::IslandAlertKind;
 
@@ -12,8 +13,9 @@ use super::bridge_layer::{
 };
 use super::model::{
     ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP,
-    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_PAGE_MEDIA, ISLAND_RESIDENT_ROTATE_SECS,
-    IslandBridgeAutoAnim, IslandPhase, IslandStepResult, rect_edge_gap_dip_f32,
+    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_LEAVE_DELAY_SECS, ISLAND_PAGE_MEDIA,
+    ISLAND_PAGE_SHELF, ISLAND_RESIDENT_ROTATE_SECS, IslandBridgeAutoAnim, IslandBridgeDragState,
+    IslandPhase, IslandStepResult, rect_edge_gap_dip_f32,
 };
 use super::state::NanoIslandState;
 
@@ -208,6 +210,7 @@ impl NanoIslandState {
                 self.leave_delay_secs = None;
                 if self.phase == IslandPhase::Expanded
                     && !self.keep_expanded
+                    && !self.file_drag_hovering
                     && self.bridge_drag.is_none()
                 {
                     self.pointer_inside = false;
@@ -799,6 +802,105 @@ impl NanoIslandState {
             self.arm_auto_hide_if_enabled();
         }
         merged
+    }
+
+    /// Enters [`IslandPhase::BridgingMerge`] for `widget_id` starting at `start_rect_dip`.
+    pub fn begin_detach_drag(&mut self, widget_id: String, start_rect_dip: [f32; 4]) {
+        self.begin_detach_drag_anchored(widget_id, start_rect_dip, None);
+    }
+
+    /// Enters [`IslandPhase::BridgingMerge`] with an optional anchored `main_rect_dip` inside an
+    /// expanded cross-window bridge canvas so the main capsule stays pixel-locked.
+    pub fn begin_detach_drag_anchored(
+        &mut self,
+        widget_id: String,
+        start_rect_dip: [f32; 4],
+        main_rect_dip: Option<[f32; 4]>,
+    ) {
+        self.hover_timer_secs = None;
+        self.leave_delay_secs = None;
+        self.auto_hide_timer_secs = None;
+        self.return_to_hidden_after_wake = false;
+        self.wake_banner_timer_secs = None;
+        self.apply_hover_swell_target(0.0);
+        self.fx.page_turn.clear();
+        self.apply_expand_target(0.0);
+        self.apply_edge_reveal_target(1.0);
+        let spring = Spring2D::from_apple(
+            [start_rect_dip[0], start_rect_dip[1]],
+            ISLAND_DETACH_SPRING_RESPONSE_S,
+            ISLAND_DETACH_SPRING_DAMPING,
+        )
+        .dip();
+        self.bridge_drag = Some(IslandBridgeDragState {
+            widget_id,
+            detached_rect_dip: start_rect_dip,
+            main_rect_dip,
+            gap_dip: 0.0,
+            bridge_t: 1.0,
+            spring,
+            auto_anim: None,
+            detach_dispatched: false,
+            handoff_hold_secs: None,
+        });
+        self.set_phase(IslandPhase::BridgingMerge);
+        self.apply_bridge_opacity_target(1.0);
+    }
+
+    /// Handles an external OS file drag entering NanoIsland: strictly requires the Drop Shelf
+    /// component (`v2.enable_shelf`) to be enabled, records whether the drag auto-expanded the
+    /// island, activates drop-target highlight, and expands directly onto [`ISLAND_PAGE_SHELF`].
+    pub fn begin_file_drag_to_shelf(&mut self) -> bool {
+        if !self.v2.enable_shelf
+            || self.bridge_drag.is_some()
+            || matches!(
+                self.phase,
+                IslandPhase::DraggingDetach | IslandPhase::BridgingMerge
+            )
+        {
+            return false;
+        }
+        if !self.file_drag_hovering {
+            self.file_drag_auto_expanded = self.phase != IslandPhase::Expanded;
+        }
+        self.file_drag_hovering = true;
+        self.pointer_inside = true;
+        self.hover_timer_secs = None;
+        self.leave_delay_secs = None;
+        self.auto_hide_timer_secs = None;
+        self.return_to_hidden_after_wake = false;
+        self.wake_banner_timer_secs = None;
+        self.open_page_and_expand(ISLAND_PAGE_SHELF)
+    }
+
+    /// Finalizes an external OS file drag over NanoIsland:
+    /// - `dropped == true`: clears the hover highlight while keeping [`ISLAND_PAGE_SHELF`]
+    ///   expanded so the user immediately sees the staged files.
+    /// - `dropped == false` (`DragLeave`): clears the hover highlight and smoothly schedules
+    ///   collapse if this drag auto-expanded an unpinned island.
+    pub fn end_file_drag_to_shelf(&mut self, dropped: bool) -> bool {
+        let was_hovering = self.file_drag_hovering;
+        let was_auto = self.file_drag_auto_expanded;
+        self.file_drag_hovering = false;
+        self.file_drag_auto_expanded = false;
+        if dropped {
+            self.pointer_inside = true;
+            self.leave_delay_secs = None;
+            self.expand_grace_secs = 0.28;
+            if self.v2.enable_shelf {
+                let _ = self.open_page_and_expand(ISLAND_PAGE_SHELF);
+            }
+            return true;
+        }
+        if was_auto
+            && self.phase == IslandPhase::Expanded
+            && !self.keep_expanded
+            && self.bridge_drag.is_none()
+        {
+            self.leave_delay_secs = Some(ISLAND_LEAVE_DELAY_SECS);
+            return true;
+        }
+        was_hovering
     }
 }
 

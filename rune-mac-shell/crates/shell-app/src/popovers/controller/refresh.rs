@@ -135,6 +135,20 @@ impl PopoverController {
             ActivePopoverSource::TrayTooltip(_) => {
                 return;
             }
+            ActivePopoverSource::TrayOverflow => {
+                let mon_id = saved_monitor_ctx
+                    .map(|c| c.monitor_id)
+                    .unwrap_or_else(|| runtime.primary_monitor_id());
+                let Some(slot) = runtime.tray_collection_slot_for_monitor(mon_id) else {
+                    return;
+                };
+                let Some(content) =
+                    super::super::tray_overflow::build_tray_overflow_content(&slot.overflow_ids, runtime)
+                else {
+                    return;
+                };
+                content
+            }
         };
 
         self.show_content_on_monitor(

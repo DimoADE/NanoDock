@@ -33,6 +33,11 @@ pub type TrayDragCaptureCallback = Arc<dyn Fn(bool) + Send + Sync>;
 /// frame (cross-icon slide, external popup/menu preemption, or mouse button down), bypassing any
 /// close fade-out animation.
 pub type TrayTooltipHardHideCallback = Arc<dyn Fn() + Send + Sync>;
+/// Callback reporting the MenuBar-local DIP rect of the `[ ⊞ ]` Icon Collection button (or `None`
+/// when hidden) alongside the ordered overflow tray item IDs currently housed inside it.
+pub type TrayCollectionRectCallback = Arc<dyn Fn(Option<[f32; 4]>, &[String]) + Send + Sync>;
+/// Callback invoked when the user clicks the `[ ⊞ ]` Icon Collection button directly.
+pub type TrayCollectionClickCallback = Arc<dyn Fn([f32; 4], &[String]) + Send + Sync>;
 
 /// Action callbacks fired by [`menubar_view`](crate::menubar_view).
 #[derive(Clone, Default)]
@@ -56,6 +61,10 @@ pub struct MenuBarCallbacks {
     pub on_tray_pointer_move: Option<TrayPointerMoveCallback>,
     /// Layout rect callback for live tray icons (`Some(id)`) and chevron (`None`), in MenuBar DIPs.
     pub on_tray_rect: Option<TrayRectCallback>,
+    /// Layout rect & overflow-item list callback for the `[ ⊞ ]` Icon Collection button.
+    pub on_tray_collection_rect: Option<TrayCollectionRectCallback>,
+    /// Direct click callback for the `[ ⊞ ]` Icon Collection button (toggle/open overflow row).
+    pub on_tray_collection_click: Option<TrayCollectionClickCallback>,
     /// Callback invoked on drag drop when tray icon order or `Collapsible <-> Pinned` zone changes.
     pub on_tray_reorder: Option<TrayReorderCallback>,
     /// Callback invoked when the user explicitly toggles the tray strip expand/collapse state.

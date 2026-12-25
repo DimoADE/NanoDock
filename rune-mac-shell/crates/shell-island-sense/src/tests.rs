@@ -374,6 +374,48 @@ fn wireless_pinning_enforces_max_two_and_triggers_low_battery_alert() {
     assert!(re_alert[0].body.contains("18%"));
 }
 
+#[test]
+fn wireless_keyboard_classification_never_misidentifies_as_headset() {
+    let rules = default_compat_rules();
+    // 2.4G / Lightspeed / Slipstream / HyperSpeed keyboards stay `keyboard` with Receiver24Ghz.
+    assert_eq!(
+        classify_wireless_device("Logitech G915 LIGHTSPEED", 0, &rules),
+        ("keyboard".to_owned(), WirelessTransport::Receiver24Ghz)
+    );
+    assert_eq!(
+        classify_wireless_device("Corsair K70 Slipstream Keyboard", 0, &rules),
+        ("keyboard".to_owned(), WirelessTransport::Receiver24Ghz)
+    );
+    assert_eq!(
+        classify_wireless_device("2.4G 机械键盘", 0, &rules),
+        ("keyboard".to_owned(), WirelessTransport::Receiver24Ghz)
+    );
+    // Common wireless keyboard brands and models.
+    for name in [
+        "Keychron K8 Pro",
+        "Nuphy Air75 V2",
+        "Lofree Flow",
+        "Logi K380",
+        "Apple Magic Keyboard",
+        "RK Royal Kludge",
+        "Akko 3068B",
+        "HHKB Hybrid",
+        "AULA F75",
+    ] {
+        let (cat, _) = classify_wireless_device(name, 0, &rules);
+        assert_eq!(cat, "keyboard", "expected keyboard category for `{name}`");
+    }
+    // Unnamed BLE/Classic keyboard identified solely via CoD (Major 0x05, Minor 0x10 or combo 0x30).
+    assert_eq!(
+        classify_wireless_device("BT5.0 KB-75", (0x05 << 8) | (0x10 << 2), &rules),
+        ("keyboard".to_owned(), WirelessTransport::Bluetooth)
+    );
+    assert_eq!(
+        classify_wireless_device("Compact Combo", (0x05 << 8) | (0x30 << 2), &rules),
+        ("keyboard".to_owned(), WirelessTransport::Bluetooth)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 4. Input HUD: CapsLock & IME change transitions
 // ---------------------------------------------------------------------------
@@ -1068,9 +1110,19 @@ fn classify_hwnd_and_wechat4_hidden_focus_never_shows_hidden_qt_window() {
         let classified = classify_hwnd_im_app(raw);
         assert_eq!(classified.map(|(k, _)| k), Some(ImAppKind::WeChat));
 
-        // Hidden Qt*QWindowIcon MUST NOT be force-shown with SW_SHOW (anti-white-screen).
+        // Hidden Qt*QWindowIcon MUST NOT be force-shown with SW_SHOW (anti-white-screen) and
+        // multi-instance IM clients (WeChat/QQ) MUST NOT relaunch via executable spawn.
         assert!(!focus_im_window(raw));
         assert!(!IsWindowVisible(hwnd).as_bool());
+        assert!(crate::im_win32::is_relaunch_forbidden_multi_instance_im(
+            ImAppKind::WeChat
+        ));
+        assert!(crate::im_win32::is_relaunch_forbidden_multi_instance_im(
+            ImAppKind::Qq
+        ));
+        assert!(!crate::im_win32::is_relaunch_forbidden_multi_instance_im(
+            ImAppKind::Feishu
+        ));
 
         let _ = DestroyWindow(hwnd);
     }

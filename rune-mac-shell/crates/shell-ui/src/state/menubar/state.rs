@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use nano_config::TrayIslandAvoidanceMode;
 use rune::{Live, LiveText};
 
 use crate::i18n::UiLocale;
@@ -45,6 +46,18 @@ pub struct MenuBarState {
     pub show_clock: bool,
     pub collapse_tray: bool,
     pub tray_expanded: bool,
+    /// User-selected strategy for avoiding a visible top-edge NanoIsland (`SkipIsland` vs `IconCollection`).
+    pub tray_island_avoidance: TrayIslandAvoidanceMode,
+    /// Live MenuBar-local horizontal `[left_dip, right_dip]` span occupied by a visible top-edge
+    /// NanoIsland on this monitor (`None` when disabled, hidden, non-top, or on another display).
+    pub island_avoidance_span_dip: Option<[f32; 2]>,
+    /// Measured logical width (DIPs) to the right of `system_tray_strip` (separator + status cluster
+    /// + right margin), updated via layout so `tray_right_edge` stays exact across clock/battery changes.
+    pub right_of_tray_width_dip: Option<f32>,
+    /// Layout-measured MenuBar-local DIP rect of the `[ ⊞ ]` Icon Collection button when active.
+    pub tray_collection_rect: Option<[f32; 4]>,
+    /// `true` while the hover-expanded overflow tray row popover is currently open on this monitor.
+    pub tray_collection_open: bool,
     pub volume_percent: u8,
     pub is_muted: bool,
     pub battery_percent: Option<u8>,
@@ -180,6 +193,11 @@ impl Default for MenuBarState {
             show_clock: true,
             collapse_tray:true,
             tray_expanded: false,
+            tray_island_avoidance: TrayIslandAvoidanceMode::SkipIsland,
+            island_avoidance_span_dip: None,
+            right_of_tray_width_dip: None,
+            tray_collection_rect: None,
+            tray_collection_open: false,
             volume_percent: 0,
             is_muted: false,
             battery_percent: None,

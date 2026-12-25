@@ -89,6 +89,10 @@ pub struct AppsLauncherState {
     /// When browsing in `Grouped` view, optional expanded category folder showing all its apps.
     pub expanded_category_group: Option<AppsLauncherCategory>,
     pub(crate) closing_category_group: Option<AppsLauncherCategory>,
+    /// User-customized display titles for category folders in `Grouped` mode.
+    pub category_group_names: HashMap<AppsLauncherCategory, String>,
+    /// Live inline title editor for the currently expanded category folder in `Grouped` mode.
+    pub category_group_title: TextEdit,
     pub(crate) group_folder_anim: AnalyticSpring1D,
     pub(crate) group_folder_origin_offset: [f32; 2],
     pub(crate) last_group_folder_poll_at: Option<f64>,
@@ -184,6 +188,8 @@ impl AppsLauncherState {
             view_mode: StartMenuViewMode::Grid,
             expanded_category_group: None,
             closing_category_group: None,
+            category_group_names: HashMap::new(),
+            category_group_title: TextEdit::new(""),
             group_folder_anim: AnalyticSpring1D::normalized(0.0),
             group_folder_origin_offset: [0.0, 0.0],
             last_group_folder_poll_at: None,
@@ -276,6 +282,26 @@ impl AppsLauncherState {
     /// Updates the 3-tier [`MotionConfig`] controlling Reduce Motion opacity fade timing.
     pub fn set_motion_config(&mut self, cfg: MotionConfig) {
         self.motion_config = cfg;
+    }
+
+    /// Returns the display title for a `Grouped` category folder (custom name or localized default).
+    pub fn category_group_display_name(&self, cat: AppsLauncherCategory) -> String {
+        self.category_group_names
+            .get(&cat)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| cat.label(self.locale).to_owned(), str::to_owned)
+    }
+
+    /// Replaces user-customized category folder names loaded from persistent preferences.
+    pub fn set_category_group_names(&mut self, names: HashMap<AppsLauncherCategory, String>) {
+        self.category_group_names = names
+            .into_iter()
+            .filter_map(|(cat, raw)| {
+                let trimmed = raw.trim().to_owned();
+                (!trimmed.is_empty()).then_some((cat, trimmed))
+            })
+            .collect();
     }
 
     /// Returns the current search query text.

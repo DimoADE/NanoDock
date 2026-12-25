@@ -397,6 +397,9 @@ fn format_unix_date(secs: i64) -> String {
     if secs <= 0 {
         return String::new();
     }
+    if let Some((year, month, day, _, _)) = shell_win32::unix_secs_to_local_datetime(secs) {
+        return format!("{year:04}/{month:02}/{day:02}");
+    }
     let days = secs.div_euclid(86_400) + 719_468;
     let era = days.div_euclid(146_097);
     let doe = days - era * 146_097;

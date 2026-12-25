@@ -72,6 +72,8 @@ struct SecondarySpawnSnapshot<'a> {
     tray_background: u32,
     blur_percent: u32,
     monitor_icon: bool,
+    collapse_tray: bool,
+    tray_island_avoidance: shell_win32::TrayIslandAvoidanceMode,
     primary_mode: MonitorWindowMode,
 }
 
@@ -84,13 +86,19 @@ impl<'a> SecondarySpawnSnapshot<'a> {
         hover_session: &'a Arc<Mutex<TrayHoverSessionState>>,
     ) -> Self {
         let primary_hmon = shell_rt.primary_monitor_id();
-        let (tray_background, blur_percent, monitor_icon) = {
+        let (tray_background, blur_percent, monitor_icon, collapse_tray, tray_island_avoidance) = {
             let store = shell_rt
                 .stores.settings_store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let p = &store.settings().preferences;
-            (p.background, p.blur.min(100), p.monitor_icon)
+            (
+                p.background,
+                p.blur.min(100),
+                p.monitor_icon,
+                p.collapse,
+                p.tray_island_avoidance,
+            )
         };
         Self {
             shell_rt,
@@ -119,6 +127,8 @@ impl<'a> SecondarySpawnSnapshot<'a> {
             tray_background,
             blur_percent,
             monitor_icon,
+            collapse_tray,
+            tray_island_avoidance,
             primary_mode: shell_rt.monitor_window_mode(primary_hmon),
         }
     }
@@ -147,6 +157,11 @@ fn build_secondary_initial_state(
     init_mb_state.tray_background = shared.tray_background;
     init_mb_state.blur_percent = shared.blur_percent;
     init_mb_state.monitor_icon = shared.monitor_icon;
+    init_mb_state.collapse_tray = shared.collapse_tray;
+    init_mb_state.tray_island_avoidance = shared.tray_island_avoidance;
+    init_mb_state.island_avoidance_span_dip = shared
+        .shell_rt
+        .island_menubar_avoidance_for_monitor(desc.hmonitor);
     init_mb_state.do_not_disturb = shared.dnd;
     init_mb_state.option_alt_held = shared.alt_held;
     init_mb_state.light_wallpaper_top = shared.light_wp;

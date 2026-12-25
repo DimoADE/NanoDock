@@ -303,13 +303,15 @@ impl DesktopWidgetsSurfaceWakeHandle {
         self.fullscreen_suspended.load(Ordering::Acquire)
     }
 
-    /// Pauses or resumes desktop widget Z-order re-anchoring for a fullscreen app/game.
-    /// Resuming after suspension triggers a single clean asynchronous Z-order reconciliation.
-    pub fn set_fullscreen_suspended(&self, suspended: bool) {
+    /// Pauses or resumes desktop widget Z-order re-anchoring and Liquid Glass backdrop work for a
+    /// fullscreen app/game. Resuming after suspension triggers a single clean asynchronous Z-order
+    /// reconciliation. Returns `true` when the suspended state changed.
+    pub fn set_fullscreen_suspended(&self, suspended: bool) -> bool {
         let prev = self.fullscreen_suspended.swap(suspended, Ordering::AcqRel);
         if prev && !suspended {
             self.request_zorder_reanchor();
         }
+        prev != suspended
     }
 
     /// Marks desktop Z-order dirty and posts an asynchronous UI-thread reconciliation tick.
@@ -384,5 +386,22 @@ pub fn post_desktop_widgets_zorder_sync(hwnd: isize) -> bool {
             return false;
         }
         PostMessageW(Some(hwnd_win), WM_APP_DESKTOP_WIDGETS_SYNC, WPARAM(1), LPARAM(0)).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_fullscreen_suspended_reports_only_state_transitions() {
+        let wake = DesktopWidgetsSurfaceWakeHandle::new(1.0);
+        assert!(!wake.is_fullscreen_suspended());
+        assert!(!wake.set_fullscreen_suspended(false));
+        assert!(wake.set_fullscreen_suspended(true));
+        assert!(wake.is_fullscreen_suspended());
+        assert!(!wake.set_fullscreen_suspended(true));
+        assert!(wake.set_fullscreen_suspended(false));
+        assert!(!wake.is_fullscreen_suspended());
     }
 }

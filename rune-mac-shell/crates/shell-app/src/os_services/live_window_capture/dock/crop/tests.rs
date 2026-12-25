@@ -65,6 +65,7 @@ fn dock_target() -> Target {
         size: (1577, 280),
         lens: [1180, 2037, 2659, 2149],
         allow_screenshots: true,
+        wallpaper_only: false,
         active: true,
     }
 }
@@ -214,4 +215,15 @@ fn padded_copy_edge_clamps_all_four_borders_and_corners_on_gpu() {
         }
     }
     unsafe { context.Unmap(&rb_tex, 0) };
+}
+
+#[test]
+fn wallpaper_only_change_forces_new_capture_session_and_shell_titles_excluded() {
+    let a = dock_target();
+    let b = Target { wallpaper_only: true, ..a };
+    assert!(!same_capture_session(a, b));
+    assert!(same_capture_session(b, b));
+    assert!(super::super::source::is_nanodock_shell_overlay_title("NanoDock"));
+    assert!(super::super::source::is_nanodock_shell_overlay_title("Rune Dock"));
+    assert!(!super::super::source::is_nanodock_shell_overlay_title("Visual Studio Code"));
 }

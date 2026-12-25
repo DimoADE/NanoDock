@@ -18,15 +18,64 @@ use super::{press_hub_action, wheel_scroll_list};
 const MAX_VISIBLE_DEVICES: usize = 9;
 const CARDS_PER_ROW: usize = 3;
 
-fn device_icon(dev: &WirelessDeviceEntry) -> &'static Icon {
+const ICON_WIRELESS_KEYBOARD: Icon = Icon {
+    name: "island-wireless-keyboard",
+    view: 16.0,
+    body: r#"<rect x="1.5" y="4" width="13" height="8" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M3.8 6.6h1.2M6.4 6.6h1.2M9.0 6.6h1.2M11.6 6.6h0.8M3.8 9.2h1.2M6.0 9.2h4.0M11.2 9.2h1.2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
+};
+
+const ICON_WIRELESS_MOUSE: Icon = Icon {
+    name: "island-wireless-mouse",
+    view: 16.0,
+    body: r#"<rect x="4.2" y="1.8" width="7.6" height="12.4" rx="3.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M8 4.4v2.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
+const ICON_WIRELESS_GAMEPAD: Icon = Icon {
+    name: "island-wireless-gamepad",
+    view: 16.0,
+    body: r#"<path d="M4.2 5.0h7.6a2.6 2.6 0 0 1 2.5 2.0l0.6 2.8a1.9 1.9 0 0 1-3.2 1.7l-1.4-1.3H5.7l-1.4 1.3a1.9 1.9 0 0 1-3.2-1.7l0.6-2.8a2.6 2.6 0 0 1 2.5-2.0Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M5.2 6.8v2.2M4.1 7.9h2.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="10.8" cy="7.3" r="0.7" fill="currentColor"/><circle cx="11.9" cy="8.5" r="0.7" fill="currentColor"/>"#,
+};
+
+const ICON_WIRELESS_SPEAKER: Icon = Icon {
+    name: "island-wireless-speaker",
+    view: 16.0,
+    body: r#"<rect x="3.4" y="1.8" width="9.2" height="12.4" rx="2.0" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="5.1" r="1.0" fill="currentColor"/><circle cx="8" cy="10.0" r="2.2" fill="none" stroke="currentColor" stroke-width="1.25"/>"#,
+};
+
+/// Selects the semantic icon for a wireless peripheral across both the expanded Devices grid
+/// and the compact horizontal/vertical resident Dynamic Island bar.
+pub(crate) fn wireless_device_icon(dev: &WirelessDeviceEntry) -> &'static Icon {
     let cat = dev.category.to_ascii_lowercase();
-    if cat.contains("head") || cat.contains("audio") || cat.contains("ear") || cat.contains("bud") {
+    if cat.contains("keyboard") || cat.contains("键盘") || cat.contains("鍵盤") {
+        &ICON_WIRELESS_KEYBOARD
+    } else if cat.contains("mouse")
+        || cat.contains("trackpad")
+        || cat.contains("鼠标")
+        || cat.contains("滑鼠")
+        || cat.contains("触控板")
+    {
+        &ICON_WIRELESS_MOUSE
+    } else if cat.contains("gamepad") || cat.contains("controller") || cat.contains("手柄") {
+        &ICON_WIRELESS_GAMEPAD
+    } else if cat.contains("speaker") || cat.contains("音箱") || cat.contains("扬声器") {
+        &ICON_WIRELESS_SPEAKER
+    } else if cat.contains("head")
+        || cat.contains("audio")
+        || cat.contains("ear")
+        || cat.contains("bud")
+        || cat.contains("耳机")
+        || cat.contains("耳機")
+    {
         &MacIcon::HEADPHONES_BT
     } else if dev.transport == WirelessTransport::Receiver24Ghz {
         &MacIcon::BOLT_ECO
     } else {
         &MacIcon::BLUETOOTH
     }
+}
+
+fn device_icon(dev: &WirelessDeviceEntry) -> &'static Icon {
+    wireless_device_icon(dev)
 }
 
 fn battery_ring_visual(
@@ -249,4 +298,50 @@ pub fn render_devices_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
         .gap(6.0)
         .child(render_top_bar(s, palette, locale))
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dev(category: &str, transport: WirelessTransport) -> WirelessDeviceEntry {
+        WirelessDeviceEntry {
+            device_id: "id".into(),
+            name: "Device".into(),
+            category: category.into(),
+            transport,
+            connected: true,
+            battery_percent: Some(80),
+            low_battery: false,
+            pin_on_resident_bar: true,
+        }
+    }
+
+    #[test]
+    fn wireless_device_icon_distinguishes_keyboard_mouse_gamepad_speaker_and_headset() {
+        assert_eq!(
+            wireless_device_icon(&mk_dev("keyboard", WirelessTransport::Bluetooth)).name,
+            ICON_WIRELESS_KEYBOARD.name
+        );
+        assert_eq!(
+            wireless_device_icon(&mk_dev("keyboard", WirelessTransport::Receiver24Ghz)).name,
+            ICON_WIRELESS_KEYBOARD.name
+        );
+        assert_eq!(
+            wireless_device_icon(&mk_dev("mouse", WirelessTransport::Receiver24Ghz)).name,
+            ICON_WIRELESS_MOUSE.name
+        );
+        assert_eq!(
+            wireless_device_icon(&mk_dev("gamepad", WirelessTransport::Bluetooth)).name,
+            ICON_WIRELESS_GAMEPAD.name
+        );
+        assert_eq!(
+            wireless_device_icon(&mk_dev("speaker", WirelessTransport::Bluetooth)).name,
+            ICON_WIRELESS_SPEAKER.name
+        );
+        assert_eq!(
+            wireless_device_icon(&mk_dev("headset", WirelessTransport::Bluetooth)).name,
+            MacIcon::HEADPHONES_BT.name
+        );
+    }
 }

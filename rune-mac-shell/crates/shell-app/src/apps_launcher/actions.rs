@@ -594,6 +594,15 @@ pub fn build_apps_launcher_callbacks(
         }
     });
 
+    let rt_grename = Arc::clone(&runtime);
+    let ctrl_grename = Arc::clone(&controller);
+    let on_rename_category_group =
+        Arc::new(move |category: AppsLauncherCategory, new_name: &str| {
+            if let Ok(ctrl) = ctrl_grename.lock() {
+                ctrl.handle_rename_category_group(category, new_name, &rt_grename);
+            }
+        });
+
     let rt_launch = Arc::clone(&runtime);
     let ctrl_launch = Arc::clone(&controller);
     let on_launch_app = Arc::new(move |app_id: &str| {
@@ -632,6 +641,7 @@ pub fn build_apps_launcher_callbacks(
         on_start_search_sync: Some(on_start_search_sync),
         on_start_search_action: Some(on_start_search_action),
         on_view_mode_change: Some(on_view_mode_change),
+        on_rename_category_group: Some(on_rename_category_group),
         on_launch_app: Some(on_launch_app),
         on_toggle_pin_app: Some(on_toggle_pin_app),
         on_open_in_folder: None,

@@ -215,6 +215,7 @@ mod tests {
             connected,
             container_id: None,
             battery_percent: None,
+            class_of_device: 0,
         };
 
         // Initial scan establishes baseline without emitting toasts.

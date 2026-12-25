@@ -827,15 +827,27 @@ fn out_of_process_relay_passes_press1_and_swallows_press2_with_zero_sendinput() 
         RelayWinAction::SwallowSilent
     );
 
-    // 5. Win pressed while menu closed (0 -> 1 mid-hold): relay did NOT swallow Win DOWN, so it
-    //    passes Win UP through to parent for masked release.
+    // 5. Win pressed while menu closed (0 -> 1 mid-hold): relay did NOT swallow Win DOWN, so
+    //    when `start_menu_open` flips `true` before Win UP (rapid Press 2 race), the relay masks
+    //    and releases Win UP itself so native Start Menu can never leak even if parent focus shifted.
     assert_eq!(
         evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 4000, false),
         RelayWinAction::PassThrough
     );
     assert_eq!(
         evaluate_relay_win_event(WM_KEYUP, lwin, false, 4080, true),
-        RelayWinAction::PassThrough
+        RelayWinAction::MaskAndRelease(VK_LWIN.0)
+    );
+
+    // 5b. Rapid follow-up Win tap while `rapid_guard_active` is true (Press 1 mask in flight or
+    //     open_pending): relay swallows both DOWN and UP silently with zero SendInput.
+    assert_eq!(
+        super::win_start_relay::evaluate_relay_win_event_with_guard(WM_KEYDOWN, lwin, false, 4200, false, true),
+        RelayWinAction::SwallowSilent
+    );
+    assert_eq!(
+        super::win_start_relay::evaluate_relay_win_event_with_guard(WM_KEYUP, lwin, false, 4260, false, true),
+        RelayWinAction::SwallowSilent
     );
 
     // 6. Pre-held modifier (Ctrl+Win) passes through even when menu is open.

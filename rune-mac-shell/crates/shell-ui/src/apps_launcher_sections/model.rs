@@ -502,6 +502,9 @@ pub type StartMenuSearchSyncCallback = Arc<dyn Fn(&str) -> Vec<StartSearchItem> 
 pub type StartMenuSearchActionCallback = Arc<dyn Fn(&str, StartSearchAction) + Send + Sync>;
 /// Callback invoked when the user switches Start Menu view mode (`Grid` / `Grouped` / `List`).
 pub type StartMenuViewModeCallback = Arc<dyn Fn(StartMenuViewMode) + Send + Sync>;
+/// Callback invoked when the user renames a category group in Start Menu `Grouped` mode.
+pub type StartMenuGroupRenameCallback =
+    Arc<dyn Fn(AppsLauncherCategory, &str) + Send + Sync>;
 
 /// Callback receiving a string identifier (e.g. launched app ID).
 pub type AppsLauncherStringCallback = Arc<dyn Fn(&str) + Send + Sync>;
@@ -544,6 +547,8 @@ pub struct AppsLauncherCallbacks {
     pub on_start_search_action: Option<StartMenuSearchActionCallback>,
     /// Fired when the user switches Start Menu browsing mode (`Grid`, `Grouped`, `List`).
     pub on_view_mode_change: Option<StartMenuViewModeCallback>,
+    /// Fired when the user edits a category group name in Start Menu `Grouped` mode.
+    pub on_rename_category_group: Option<StartMenuGroupRenameCallback>,
     /// Fired with the activated application's `id` on click or `Enter`.
     pub on_launch_app: Option<AppsLauncherStringCallback>,
     /// Fired with `(app_id, should_pin)` when choosing "Pin to Dock" (`true`) or "Unpin from Dock"

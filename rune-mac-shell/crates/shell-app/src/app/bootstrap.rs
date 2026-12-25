@@ -583,6 +583,7 @@ fn apply_cc_stage_manager_scene(
         force_left_on_all_monitors: false,
         anim_mode: shell_ui::StageAnimMode::Strip,
         spring_preset: shell_ui::StageSpringPreset::Apple,
+        ..Default::default()
     });
     state.open(PopoverContent::ControlCenter(cc));
     state.snap_open_settled();

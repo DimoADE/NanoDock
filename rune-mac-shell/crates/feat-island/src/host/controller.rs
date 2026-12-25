@@ -21,9 +21,13 @@ use crate::ui::{
 };
 
 use super::bridge::BridgeSession;
-use super::bridge_api::{IslandAudioBackend, IslandHostBridge, NoopIslandAudioBackend};
+use super::bridge_api::{
+    IslandAudioBackend, IslandBackdropCaptureHandle, IslandHostBridge, IslandOpticalLensProbe,
+    NoopIslandAudioBackend, NoopIslandOpticalLensProbe,
+};
 use super::config::{
-    prefs_to_ui_config, prefs_to_v2_config, should_suppress_island_for_ecology,
+    compute_island_menubar_avoidance_dip, prefs_to_ui_config, prefs_to_v2_config,
+    should_suppress_island_for_ecology,
 };
 use super::cursor_hit::IslandCursorHitCache;
 use super::data_bridge::{ImAppIconCache, try_build_plugin_cards_and_ids};
@@ -40,6 +44,8 @@ pub struct NanoIslandController {
     pub(super) island_handle: Option<AppHandle<NanoIslandState>>,
     pub(super) window_handle: Option<WindowHandle>,
     pub(super) surface: Option<IslandSurfaceController>,
+    pub(super) capture: Option<Box<dyn IslandBackdropCaptureHandle>>,
+    pub(super) optical_probe: Arc<dyn IslandOpticalLensProbe>,
     pub(super) ole_drop_target: Option<shell_win32::OleDropTargetGuard>,
     pub(super) prefs: NanoIslandPreferences,
     pub(super) is_headless: bool,
@@ -47,6 +53,8 @@ pub struct NanoIslandController {
     reduce_transparency: bool,
     pub(super) reduce_motion: bool,
     pub(super) blur_percent: u32,
+    pub(super) glass_tinted: bool,
+    pub(super) allow_screenshots: bool,
     locale: UiLocale,
     pub(super) phase: IslandPhase,
     user_toggled_hidden: bool,
@@ -107,13 +115,17 @@ impl NanoIslandController {
             island_handle: None,
             window_handle: None,
             surface: None,
+            capture: None,
+            optical_probe: Arc::new(NoopIslandOpticalLensProbe),
             ole_drop_target: None,
             prefs: NanoIslandPreferences::default(),
             is_headless,
             dark_mode: true,
             reduce_transparency: false,
             reduce_motion: false,
-            blur_percent: 100,
+            blur_percent: shell_ui::DEFAULT_SURFACE_BLUR_PERCENT,
+            glass_tinted: true,
+            allow_screenshots: false,
             locale: UiLocale::ZhCn,
             phase: IslandPhase::Compact,
             user_toggled_hidden: false,
@@ -158,6 +170,17 @@ impl NanoIslandController {
     /// Binds the Rune [`AppHandle<NanoIslandState>`] after `App` creation.
     pub(crate) fn bind_handle(&mut self, handle: AppHandle<NanoIslandState>) {
         self.island_handle = Some(handle);
+    }
+
+    /// Binds the live desktop lens capture worker and optical probe created alongside the Rune
+    /// `OpticalCompositor` so Liquid Glass receives real desktop pixels for Snell refraction.
+    pub(crate) fn bind_optical_lens(
+        &mut self,
+        capture: Option<Box<dyn IslandBackdropCaptureHandle>>,
+        optical_probe: Arc<dyn IslandOpticalLensProbe>,
+    ) {
+        self.capture = capture;
+        self.optical_probe = optical_probe;
     }
 
     /// Returns a cloned [`AppHandle<NanoIslandState>`] so callers can run [`MainWindowOp::apply`]
@@ -250,6 +273,8 @@ impl NanoIslandController {
             reduce_transparency: self.reduce_transparency,
             reduce_motion: self.reduce_motion,
             blur_percent: self.blur_percent,
+            glass_tinted: self.glass_tinted,
+            allow_screenshots: self.allow_screenshots,
             exclude_from_capture: self.prefs.exclude_from_capture,
             suppressed: !self.should_be_visible(),
             album_accent_rgb,
@@ -351,6 +376,7 @@ impl NanoIslandController {
             }
             self.detached_pool.close_all(host.as_ref());
             self.sync_shared_hud_visibility();
+            host.sync_menubar_avoidance(None);
             return self.hide_main_surface(true);
         }
 
@@ -397,6 +423,7 @@ impl NanoIslandController {
         let op = if self.should_be_visible() {
             self.ensure_main_window_shown(host.as_ref())
         } else {
+            host.sync_menubar_avoidance(None);
             self.hide_main_surface(false)
         };
         self.reconcile_detached_pool(host, self_weak);
@@ -456,6 +483,7 @@ impl NanoIslandController {
                     tx.wake_after(Duration::ZERO);
                 });
                 self.detached_pool.set_suppressed(true);
+                host.sync_menubar_avoidance(None);
                 return self.hide_main_surface(false);
             }
             h.update(|st, tx| {
@@ -545,6 +573,8 @@ impl NanoIslandController {
         let rt_flag = self.reduce_transparency;
         let rm_flag = self.reduce_motion;
         let blur = self.blur_percent;
+        let glass_tinted = self.glass_tinted;
+        let low_cost_igpu = self.optical_probe.is_low_cost_igpu();
         let locale = self.locale;
         if let Some(h) = &self.island_handle {
             h.update(move |st, _| {
@@ -552,6 +582,8 @@ impl NanoIslandController {
                 st.reduce_transparency = rt_flag;
                 st.reduce_motion = rm_flag;
                 st.blur_percent = blur;
+                st.glass_tinted = glass_tinted;
+                st.low_cost_igpu = low_cost_igpu;
                 st.locale = locale;
             });
         }
@@ -727,6 +759,7 @@ impl NanoIslandController {
         if suppressed {
             self.abort_active_bridge_and_drag(host);
             self.detached_pool.set_suppressed(true);
+            host.sync_menubar_avoidance(None);
             self.hide_main_surface(false)
         } else {
             self.detached_pool.set_suppressed(false);
@@ -777,6 +810,7 @@ impl NanoIslandController {
             let _ = surf.end_pointer_drag_capture();
         }
         self.detached_pool.close_all(host);
+        host.sync_menubar_avoidance(None);
         self.hide_main_surface(true)
     }
 
@@ -786,6 +820,8 @@ impl NanoIslandController {
         self.reduce_motion = host.effective_reduce_motion();
         self.locale = host.locale();
         self.blur_percent = host.blur_percent();
+        self.glass_tinted = host.glass_tinted();
+        self.allow_screenshots = host.allow_screenshots();
     }
 
     /// Extracts and pushes newly seen real Win32 / Dock / Launcher icons for active IM unreads.
@@ -821,6 +857,8 @@ impl NanoIslandController {
         let rt_flag = self.reduce_transparency;
         let rm_flag = self.reduce_motion;
         let blur = self.blur_percent;
+        let glass_tinted = self.glass_tinted;
+        let low_cost_igpu = self.optical_probe.is_low_cost_igpu();
         let locale = self.locale;
         let cards_and_ids =
             try_build_plugin_cards_and_ids(&self.prefs.mounted_plugins, host, locale);
@@ -830,6 +868,8 @@ impl NanoIslandController {
                 st.reduce_transparency = rt_flag;
                 st.reduce_motion = rm_flag;
                 st.blur_percent = blur;
+                st.glass_tinted = glass_tinted;
+                st.low_cost_igpu = low_cost_igpu;
                 st.locale = locale;
                 st.apply_config(ui_cfg);
                 st.set_v2_config(v2_cfg);
@@ -850,6 +890,30 @@ impl NanoIslandController {
                 }
             });
         }
+    }
+
+    /// Synchronizes the live top-edge NanoIsland horizontal footprint into `MenuBarState` so tray
+    /// icons skip or collect around the island (and immediately clear when hidden/disabled).
+    pub(super) fn sync_menubar_avoidance(&self, host: &dyn IslandHostBridge) {
+        let cap_px = if self.phase == IslandPhase::Compact {
+            self.live_capsule_screen_rect_px()
+        } else {
+            self.main_capsule_screen_rect_px(IslandPhase::Compact)
+        };
+        let span = compute_island_menubar_avoidance_dip(
+            self.prefs.enabled,
+            self.should_be_visible(),
+            self.screenshot_yielded,
+            self.phase,
+            self.prefs.dock_mode,
+            self.prefs.shape_style == 1 && self.last_actually_flush,
+            self.active_monitor_hmon,
+            self.active_monitor_bounds_px,
+            self.active_dpi_scale,
+            cap_px,
+            self.im_wing_screen_rect_px(),
+        );
+        host.sync_menubar_avoidance(span);
     }
 
     #[cfg(test)]

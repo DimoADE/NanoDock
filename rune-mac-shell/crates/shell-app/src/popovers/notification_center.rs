@@ -101,7 +101,15 @@ pub(super) fn kickoff_notification_center_async_refresh(
     runtime: &Arc<ShellRuntime>,
     popovers: &Arc<Mutex<PopoverController>>,
 ) {
-    if runtime.is_headless || !runtime.notifications_enabled() {
+    if runtime.is_headless {
+        return;
+    }
+    // Immediately refresh Notification Center widget telemetry (especially `clock_calendar`) off
+    // the UI thread instead of waiting for the next 1-second background status poller tick.
+    crate::os_services::thread_pool::submit_mta(
+        crate::features::widgets_bridge::push_widgets_telemetry_from_background,
+    );
+    if !runtime.notifications_enabled() {
         return;
     }
     if let Some(hub) = runtime.os_services_hub() {

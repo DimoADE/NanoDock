@@ -311,7 +311,10 @@ impl ShellRuntime {
     #[inline]
     pub fn current_dock_top_y_dip(&self) -> f32 {
         let layout = self.current_dock_layout();
-        (layout.monitor_height_dip() - self.current_dock_pill_height_dip() - DOCK_BOTTOM_MARGIN_DIP)
+        (layout.monitor_height_dip()
+            - self.current_dock_pill_height_dip()
+            - DOCK_BOTTOM_MARGIN_DIP
+            - shell_ui::tokens::dock_offset_dip())
             .max(0.0)
     }
 

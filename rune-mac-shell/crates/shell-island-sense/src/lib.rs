@@ -20,7 +20,7 @@ mod tests;
 pub use im_monitor::{
     ImMonitor, ImMonitorConfig, ImWindowSample, classify_hwnd_im_app, classify_im_app_id,
     classify_im_window, classify_im_window_with_exe, extract_unread_count_from_title,
-    focus_im_window, focus_window, mask_verification_codes,
+    focus_im_app, focus_im_window, focus_window, mask_verification_codes,
 };
 pub use input_hud::{
     InputHudMonitor, langid_to_ime_label, poll_caps_lock_state, poll_foreground_ime_label,

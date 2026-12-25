@@ -12,6 +12,7 @@ use super::super::ime::ImePopoverState;
 use super::super::notification::NotificationCenterState;
 use super::super::safely_remove::SafelyRemoveState;
 use super::super::stack_editor::{StackEditorAction, StackEditorState};
+use super::super::tray_overflow::{TRAY_OVERFLOW_CORNER_RADIUS_DIP, TrayOverflowItem};
 use super::super::widget_gallery::WidgetGalleryState;
 use super::super::widget_inspector::WidgetDevInspectorState;
 use super::super::widget_settings::{WidgetSettingsAction, WidgetSettingsState};
@@ -170,6 +171,13 @@ pub enum PopoverContent {
     AboutPc(AboutPcState),
     /// Lightweight macOS-style floating tooltip bubble (e.g. MenuBar system tray hover tooltip).
     Tooltip(String),
+    /// Hover-expanded row of overflow tray icons collected inside the MenuBar `[ ⊞ ]` Icon
+    /// Collection button when avoiding a visible top-edge NanoIsland.
+    TrayOverflow {
+        items: Vec<TrayOverflowItem>,
+        color_icons: bool,
+        locale: UiLocale,
+    },
     /// Tahoe top-right mini Volume HUD capsule rendered directly beneath Control Center anchor.
     VolumeHud {
         level: u8,
@@ -222,6 +230,7 @@ pub fn popover_corner_radius_dip(content: &PopoverContent) -> f32 {
             POPOVER_MENU_CORNER_RADIUS_DIP
         }
         PopoverContent::Tooltip(_) => POPOVER_TOOLTIP_CORNER_RADIUS_DIP,
+        PopoverContent::TrayOverflow { .. } => TRAY_OVERFLOW_CORNER_RADIUS_DIP,
         PopoverContent::VolumeHud { .. } => VOLUME_HUD_CORNER_RADIUS_DIP,
         PopoverContent::WindowFan { .. } => WINDOW_FAN_CORNER_RADIUS_DIP,
         PopoverContent::ControlCenter(_)
@@ -433,6 +442,12 @@ pub enum PopoverAction {
     DownloadsStackOpenFolder { path: String },
     /// Switch the active display locale.
     SetLocale(UiLocale),
+    /// Click or right-click a tray icon inside the expanded MenuBar `[ ⊞ ]` Tray Overflow row.
+    TrayOverflowClick {
+        tray_id: String,
+        event: crate::state::TrayClickEvent,
+        slot_rect_dip: [f32; 4],
+    },
 }
 
 /// Unified strongly-typed action callback emitted by [`super::super::render::popover_view`].
@@ -532,6 +547,11 @@ mod action_tests {
                 path: "C:\\Users\\demo\\Downloads".to_string(),
             },
             PopoverAction::SetLocale(UiLocale::EnUs),
+            PopoverAction::TrayOverflowClick {
+                tray_id: "wechat".to_string(),
+                event: crate::state::TrayClickEvent::LeftClick,
+                slot_rect_dip: [8.0, 6.0, 28.0, 26.0],
+            },
         ];
 
         for action in &sample_actions {

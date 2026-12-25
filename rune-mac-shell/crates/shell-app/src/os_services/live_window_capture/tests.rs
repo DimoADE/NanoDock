@@ -173,6 +173,26 @@ fn bgra_visibility_probe_distinguishes_empty_black_and_visible_pixels() {
     padded[off + 2] = 0x1E;
     padded[off + 3] = 0xFF;
     assert!(bgra_buffer_has_visible_content(&padded, 4, 4, 32));
+    assert!(bgra_buffer_has_painted_content(&padded, 4, 4, 32));
+
+    // Uniform opaque pure-white blank flash frame (#FFFFFF) is visible but NOT painted content.
+    let pure_white = vec![0xFFu8; 16 * 16 * 4];
+    assert!(bgra_buffer_has_visible_content(&pure_white, 16, 16, 64));
+    assert!(!bgra_buffer_has_painted_content(&pure_white, 16, 16, 64));
+
+    // Uniform off-white flash frame (#F4F4F4) across >= 64 pixels is also rejected as blank flash.
+    let mut off_white = vec![0u8; 16 * 16 * 4];
+    for px in off_white.as_chunks_mut::<4>().0 {
+        *px = [244, 244, 244, 255];
+    }
+    assert!(!bgra_buffer_has_painted_content(&off_white, 16, 16, 64));
+
+    // Real light-mode app content (white background + dark text/chrome pixels) passes immediately.
+    off_white[0] = 0x2B;
+    off_white[1] = 0x2B;
+    off_white[2] = 0x2B;
+    off_white[3] = 0xFF;
+    assert!(bgra_buffer_has_painted_content(&off_white, 16, 16, 64));
 }
 
 #[test]

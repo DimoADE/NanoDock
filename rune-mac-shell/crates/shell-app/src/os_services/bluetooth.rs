@@ -25,7 +25,7 @@ use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
 use windows::Devices::Enumeration::{
     DeviceInformation, DeviceInformationUpdate, DevicePairingKinds,
     DevicePairingRequestedEventArgs, DevicePairingResultStatus, DeviceUnpairingResultStatus,
-    DeviceWatcher, DeviceWatcherStatus,
+    DeviceWatcher,
 };
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Foundation::{IPropertyValue, TypedEventHandler};
@@ -45,6 +45,10 @@ static BT_REFRESH_BUSY: AtomicBool = AtomicBool::new(false);
 
 const PROP_AEP_IS_CONNECTED: &str = "System.Devices.Aep.IsConnected";
 const PROP_AEP_CONTAINER_ID: &str = "System.Devices.Aep.ContainerId";
+const PROP_AEP_CATEGORY: &str = "System.Devices.Aep.Category";
+const PROP_AEP_BT_LE_APPEARANCE: &str = "System.Devices.Aep.Bluetooth.Le.Appearance";
+const PROP_AEP_BT_COD_MAJOR: &str = "System.Devices.Aep.Bluetooth.Cod.Major";
+const PROP_AEP_BT_COD_MINOR: &str = "System.Devices.Aep.Bluetooth.Cod.Minor";
 /// `DEVPKEY_Bluetooth_Battery` (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`, `0..=100`%).
 const PROP_BT_BATTERY_PERCENT: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
 
@@ -78,6 +82,9 @@ pub struct BluetoothDeviceEntry {
     pub connected: bool,
     pub container_id: Option<String>,
     pub battery_percent: Option<u8>,
+    /// Bluetooth Class of Device (24-bit Classic CoD, or synthesized from BLE GATT Appearance /
+    /// Windows AEP Category when the device is BLE-only so keyboards/mice are classified reliably).
+    pub class_of_device: u32,
 }
 
 /// Complete pure-Rust Bluetooth & Airplane Mode snapshot.
@@ -173,12 +180,18 @@ pub fn merge_and_sort_bluetooth_devices(
             }
             existing.connected |= entry.connected;
             existing.battery_percent = existing.battery_percent.or(entry.battery_percent);
+            if existing.class_of_device == 0 && entry.class_of_device != 0 {
+                existing.class_of_device = entry.class_of_device;
+            }
             continue;
         }
 
         if let Some(existing) = out.iter_mut().find(|d| d.id == entry.id) {
             existing.connected |= entry.connected;
             existing.battery_percent = existing.battery_percent.or(entry.battery_percent);
+            if existing.class_of_device == 0 && entry.class_of_device != 0 {
+                existing.class_of_device = entry.class_of_device;
+            }
             continue;
         }
 
@@ -192,6 +205,7 @@ pub fn merge_and_sort_bluetooth_devices(
             connected: entry.connected,
             container_id: normalized_container,
             battery_percent: entry.battery_percent.map(|p| p.min(100)),
+            class_of_device: entry.class_of_device,
         });
     }
 
@@ -261,6 +275,66 @@ fn extract_bt_battery_percent(info: &DeviceInformation) -> Option<u8> {
     None
 }
 
+fn extract_u32_prop(info: &DeviceInformation, prop_name: &str) -> Option<u32> {
+    let pv = info.Properties().ok()?.Lookup(&HSTRING::from(prop_name)).ok()?.cast::<IPropertyValue>().ok()?;
+    pv.GetUInt32().ok()
+        .or_else(|| pv.GetUInt16().ok().map(u32::from))
+        .or_else(|| pv.GetUInt8().ok().map(u32::from))
+        .or_else(|| pv.GetInt32().ok().and_then(|v| u32::try_from(v).ok()))
+}
+
+fn extract_aep_categories(info: &DeviceInformation) -> Vec<String> {
+    let Ok(pv) = info.Properties().and_then(|p| p.Lookup(&HSTRING::from(PROP_AEP_CATEGORY)))
+        .and_then(|v| v.cast::<IPropertyValue>()) else { return Vec::new(); };
+    let mut arr = windows::core::Array::<HSTRING>::new();
+    if pv.GetStringArray(&mut arr).is_ok() && !arr.is_empty() {
+        return arr.iter().map(|s| s.to_string()).collect();
+    }
+    pv.GetString().ok().map(|s| s.to_string()).filter(|s| !s.trim().is_empty()).into_iter().collect()
+}
+
+/// Maps Classic CoD Major/Minor, BLE GATT Appearance, and `System.Devices.Aep.Category` into a
+/// canonical 24-bit Bluetooth Class of Device value (`0` if unknown).
+pub(crate) fn synthesize_bt_class_of_device(
+    cod_major: Option<u32>,
+    cod_minor: Option<u32>,
+    ble_appearance: Option<u16>,
+    aep_categories: &[String],
+) -> u32 {
+    if let Some(major) = cod_major.filter(|&m| m != 0 && m <= 0x1F) {
+        return (major << 8) | ((cod_minor.unwrap_or(0) & 0x3F) << 2);
+    }
+    let app_cod = match ble_appearance.unwrap_or(0) {
+        0x03C1 => (0x05 << 8) | (0x10 << 2),
+        0x03C2 | 0x03C5 | 0x03C9 => (0x05 << 8) | (0x20 << 2),
+        0x03C3 | 0x03C4 => (0x05 << 8) | (0x02 << 2),
+        0x0840..=0x084F => (0x04 << 8) | (0x05 << 2),
+        0x0940..=0x094F => (0x04 << 8) | (0x01 << 2),
+        _ => 0,
+    };
+    if app_cod != 0 {
+        return app_cod;
+    }
+    for cat in aep_categories {
+        let low = cat.to_ascii_lowercase();
+        if low.contains("keyboard") { return (0x05 << 8) | (0x10 << 2); }
+        if low.contains("mouse") || low.contains("pointing") || low.contains("touchpad") { return (0x05 << 8) | (0x20 << 2); }
+        if low.contains("gaming") || low.contains("gamepad") || low.contains("joystick") { return (0x05 << 8) | (0x02 << 2); }
+        if low.contains("headset") || low.contains("headphone") || low.contains("earbud") { return (0x04 << 8) | (0x01 << 2); }
+        if low.contains("speaker") { return (0x04 << 8) | (0x05 << 2); }
+    }
+    0
+}
+
+fn extract_bt_class_of_device(info: &DeviceInformation) -> u32 {
+    synthesize_bt_class_of_device(
+        extract_u32_prop(info, PROP_AEP_BT_COD_MAJOR),
+        extract_u32_prop(info, PROP_AEP_BT_COD_MINOR),
+        extract_u32_prop(info, PROP_AEP_BT_LE_APPEARANCE).map(|v| v as u16),
+        &extract_aep_categories(info),
+    )
+}
+
 fn query_devices_batch_by_aqs(aqs: &HSTRING, additional: &IIterable<HSTRING>) -> Vec<BluetoothDeviceEntry> {
     let Ok(collection) =
         DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(aqs, additional)
@@ -284,12 +358,14 @@ fn query_devices_batch_by_aqs(aqs: &HSTRING, additional: &IIterable<HSTRING>) ->
         let connected = extract_aep_is_connected(&info);
         let container_id = extract_aep_container_id(&info);
         let battery_percent = extract_bt_battery_percent(&info);
+        let class_of_device = extract_bt_class_of_device(&info);
         entries.push(BluetoothDeviceEntry {
             id,
             name,
             connected,
             container_id,
             battery_percent,
+            class_of_device,
         });
     }
     entries
@@ -303,6 +379,10 @@ pub fn enumerate_bluetooth_devices_batch_on_mta(paired: bool) -> Vec<BluetoothDe
     let additional = IIterable::<HSTRING>::from(vec![
         HSTRING::from(PROP_AEP_IS_CONNECTED),
         HSTRING::from(PROP_AEP_CONTAINER_ID),
+        HSTRING::from(PROP_AEP_CATEGORY),
+        HSTRING::from(PROP_AEP_BT_LE_APPEARANCE),
+        HSTRING::from(PROP_AEP_BT_COD_MAJOR),
+        HSTRING::from(PROP_AEP_BT_COD_MINOR),
         HSTRING::from(PROP_BT_BATTERY_PERCENT),
     ]);
 
@@ -818,6 +898,7 @@ impl BluetoothNearbyScanner {
                                 connected: extract_aep_is_connected(info),
                                 container_id: extract_aep_container_id(info),
                                 battery_percent: extract_bt_battery_percent(info),
+                                class_of_device: extract_bt_class_of_device(info),
                             };
                             let merged = {
                                 let mut guard = st_add.lock().unwrap_or_else(|e| e.into_inner());
@@ -882,66 +963,11 @@ impl BluetoothNearbyScanner {
     }
 }
 
-/// Monitor paired endpoints without initiating a nearby-device scan.
-#[derive(Default)]
-pub(crate) struct BluetoothConnectionWatcher(Vec<DeviceWatcher>);
+#[path = "bluetooth_watcher.rs"]
+mod bluetooth_watcher;
 
-impl BluetoothConnectionWatcher {
-    pub(crate) fn start(hub: std::sync::Weak<super::OsServicesHub>) -> Self {
-        let mut watchers = Vec::new();
-        let fields = IIterable::<HSTRING>::from(vec![HSTRING::from(PROP_AEP_IS_CONNECTED)]);
-        for selector in [
-            BluetoothDevice::GetDeviceSelectorFromPairingState(true),
-            BluetoothLEDevice::GetDeviceSelectorFromPairingState(true),
-        ].into_iter().flatten() {
-            let Ok(watcher) = DeviceInformation::CreateWatcherAqsFilterAndAdditionalProperties(
-                &selector, &fields,
-            ) else { continue; };
-            let weak = hub.clone();
-            let _ = watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(|_, _| Ok(())));
-            let _ = watcher.Removed(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(|_, _| Ok(())));
-            let _ = watcher.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(
-                move |_, change: Ref<'_, DeviceInformationUpdate>| {
-                    if let Some(update) = change.as_ref()
-                        && update.Properties()?.HasKey(&HSTRING::from(PROP_AEP_IS_CONNECTED))?
-                        && let Some(hub) = weak.upgrade()
-                    {
-                        hub.refresh_bluetooth_devices_async();
-                    }
-                    Ok(())
-                },
-            ));
-            if watcher.Start().is_ok() {
-                watchers.push(watcher);
-            }
-        }
-        Self(watchers)
-    }
-}
-
-impl Drop for BluetoothConnectionWatcher {
-    fn drop(&mut self) {
-        stop_watchers(std::mem::take(&mut self.0));
-    }
-}
-
-fn stop_watchers(watchers: Vec<DeviceWatcher>) {
-    if is_process_shutting_down() {
-        return;
-    }
-    for w in watchers {
-        if let Ok(status) = w.Status()
-            && matches!(
-                status,
-                DeviceWatcherStatus::Started
-                    | DeviceWatcherStatus::EnumerationCompleted
-                    | DeviceWatcherStatus::Created
-            )
-        {
-            let _ = w.Stop();
-        }
-    }
-}
+pub(crate) use bluetooth_watcher::BluetoothConnectionWatcher;
+use bluetooth_watcher::stop_watchers;
 
 impl Drop for BluetoothNearbyScanner {
     fn drop(&mut self) {
@@ -1006,6 +1032,7 @@ mod tests {
                 connected: false,
                 container_id: Some("{11111111-2222-3333-4444-555555555555}".into()),
                 battery_percent: Some(78),
+                class_of_device: 0x0404,
             },
             BluetoothDeviceEntry {
                 id: "ble-1".into(),
@@ -1013,6 +1040,7 @@ mod tests {
                 connected: true,
                 container_id: Some("{11111111-2222-3333-4444-555555555555}".into()),
                 battery_percent: None,
+                class_of_device: 0,
             },
             BluetoothDeviceEntry {
                 id: "blank".into(),
@@ -1020,6 +1048,7 @@ mod tests {
                 connected: true,
                 container_id: None,
                 battery_percent: None,
+                class_of_device: 0,
             },
             BluetoothDeviceEntry {
                 id: "mouse".into(),
@@ -1027,6 +1056,7 @@ mod tests {
                 connected: false,
                 container_id: Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".into()),
                 battery_percent: Some(65),
+                class_of_device: 0x0580,
             },
         ];
 
@@ -1036,9 +1066,35 @@ mod tests {
         assert!(merged[0].connected);
         assert_eq!(merged[0].id, "ble-1");
         assert_eq!(merged[0].battery_percent, Some(78));
+        assert_eq!(merged[0].class_of_device, 0x0404);
         assert_eq!(merged[1].name, "MX Master 3S");
         assert!(!merged[1].connected);
         assert_eq!(merged[1].battery_percent, Some(65));
+        assert_eq!(merged[1].class_of_device, 0x0580);
+    }
+
+    #[test]
+    fn synthesize_bt_class_of_device_decodes_ble_keyboard_and_aep_categories() {
+        // BLE GATT Keyboard Appearance (0x03C1) -> Peripheral Keyboard CoD (0x0540).
+        assert_eq!(
+            synthesize_bt_class_of_device(None, None, Some(0x03C1), &[]),
+            (0x05 << 8) | (0x10 << 2)
+        );
+        // Windows AEP Category Input.Keyboard -> Peripheral Keyboard CoD (0x0540).
+        assert_eq!(
+            synthesize_bt_class_of_device(None, None, None, &["Input.Keyboard".into()]),
+            (0x05 << 8) | (0x10 << 2)
+        );
+        // Classic CoD Major=5, Minor=0x10 -> 0x0540.
+        assert_eq!(
+            synthesize_bt_class_of_device(Some(5), Some(0x10), None, &[]),
+            (0x05 << 8) | (0x10 << 2)
+        );
+        // BLE Wearable Audio (0x0941 Earbud) -> Audio Headset CoD.
+        assert_eq!(
+            synthesize_bt_class_of_device(None, None, Some(0x0941), &[]),
+            (0x04 << 8) | (0x01 << 2)
+        );
     }
 
     #[test]

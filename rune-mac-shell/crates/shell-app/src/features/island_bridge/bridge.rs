@@ -7,13 +7,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, Weak};
 
 use feat_island::{
-    CachedWeatherLookup, IslandAudioBackend, IslandAudioSessionSnapshot,
-    IslandAudioVisualizerHandle, IslandAudioWatcherHandle, IslandHostBridge, IslandNetworkStatus,
-    IslandOverlayLayout, IslandPluginTreeSet, IslandPowerSample, island_widget_instance_id,
+    CachedWeatherLookup, DetachedIslandState, IslandAudioBackend, IslandAudioSessionSnapshot,
+    IslandAudioVisualizerHandle, IslandAudioWatcherHandle, IslandBackdropCaptureHandle,
+    IslandHostBridge, IslandNetworkStatus, IslandOpticalLensProbe, IslandOverlayLayout,
+    IslandPluginTreeSet, IslandPowerSample, NanoIslandState, island_widget_instance_id,
     matches_im_app_text,
 };
 use nano_config::{DockEdge, NanoIslandPreferences};
 use nano_i18n::UiLocale;
+use rune::{App, NativeSurface};
 use shell_compositor::RectPx;
 use shell_island_core::ImAppKind;
 use shell_ui::RgbaImage;
@@ -23,9 +25,10 @@ use shell_win32::MonitorTopology;
 use crate::os_services::audio_mixer::{
     AudioSessionSnapshot, AudioSessionWatcher, ProcessAudioVisualizer, process_for_aumid,
 };
+use crate::os_services::live_window_capture::dock::worker::BackdropCapture;
 use crate::os_services::thread_pool::submit_mta;
 use crate::os_services::wpn::query_user_notification_state;
-use crate::state::{ShellRuntime, ShotTriggerAction};
+use crate::state::{OpticalBridgeHandle, ShellRuntime, ShotTriggerAction, TrackedOpticalCompositor};
 
 struct CoreAudioWatcherAdapter(AudioSessionWatcher);
 
@@ -60,6 +63,45 @@ impl IslandAudioVisualizerHandle for CoreAudioVisualizerAdapter {
 }
 
 struct CoreAudioIslandBackend;
+
+struct IslandOpticalLensProbeAdapter(OpticalBridgeHandle);
+
+impl IslandOpticalLensProbe for IslandOpticalLensProbeAdapter {
+    fn has_live_lens_frame(&self) -> bool {
+        self.0.has_live_lens_frame()
+    }
+
+    fn is_low_cost_igpu(&self) -> bool {
+        self.0.is_low_cost_igpu()
+    }
+}
+
+struct IslandBackdropCaptureAdapter(BackdropCapture);
+
+impl IslandBackdropCaptureHandle for IslandBackdropCaptureAdapter {
+    fn sync_with_lens(
+        &mut self,
+        hwnd: isize,
+        origin_px: (i32, i32),
+        size_px: (i32, i32),
+        lens_rect: Option<[i32; 4]>,
+        active: bool,
+        allow_screenshots: bool,
+    ) {
+        self.0.sync_with_lens(
+            hwnd,
+            origin_px,
+            size_px,
+            lens_rect,
+            active,
+            allow_screenshots,
+        );
+    }
+
+    fn stop(&mut self) {
+        self.0.stop();
+    }
+}
 
 #[must_use]
 pub(super) fn core_audio_backend() -> Arc<dyn IslandAudioBackend> {
@@ -171,9 +213,93 @@ impl IslandHostBridge for ShellRuntimeIslandBridge {
                     .unwrap_or_else(PoisonError::into_inner)
                     .settings()
                     .preferences
-                    .blur
+                    .effective_dock_blur()
             })
-            .unwrap_or(100)
+            .unwrap_or(shell_ui::DEFAULT_SURFACE_BLUR_PERCENT)
+    }
+
+    fn glass_tinted(&self) -> bool {
+        self.upgrade()
+            .map(|rt| {
+                rt.stores
+                    .settings_store
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .settings()
+                    .glass_style
+                    == shell_win32::dock_store::GlassStyle::Tinted
+            })
+            .unwrap_or(true)
+    }
+
+    fn allow_screenshots(&self) -> bool {
+        self.upgrade()
+            .map(|rt| {
+                rt.stores
+                    .settings_store
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .settings()
+                    .dock_allow_screenshots
+            })
+            .unwrap_or(false)
+    }
+
+    fn sync_menubar_avoidance(&self, span: Option<(isize, [f32; 2])>) {
+        if let Some(rt) = self.upgrade() {
+            rt.sync_island_menubar_avoidance(span);
+        }
+    }
+
+    fn wake_tray_resident_im(&self, app: ImAppKind) -> bool {
+        let Some(rt) = self.upgrade() else {
+            return false;
+        };
+        wake_tray_resident_im_via_runtime(&rt, app)
+    }
+
+    fn attach_island_compositor(
+        &self,
+        app: App<NanoIslandState>,
+        lens_surface: Option<NativeSurface>,
+    ) -> (App<NanoIslandState>, Arc<dyn IslandOpticalLensProbe>) {
+        let mut optics = macos_optical::OpticalCompositor::new();
+        if let Some(surface) = lens_surface {
+            optics = optics.with_lens_surface(surface);
+        }
+        let bridge = OpticalBridgeHandle::new();
+        let tracked = TrackedOpticalCompositor::new(optics, bridge.clone());
+        (
+            app.compositor(tracked),
+            Arc::new(IslandOpticalLensProbeAdapter(bridge)),
+        )
+    }
+
+    fn attach_detached_compositor(
+        &self,
+        app: App<DetachedIslandState>,
+        lens_surface: Option<NativeSurface>,
+    ) -> (App<DetachedIslandState>, Arc<dyn IslandOpticalLensProbe>) {
+        let mut optics = macos_optical::OpticalCompositor::new();
+        if let Some(surface) = lens_surface {
+            optics = optics.with_lens_surface(surface);
+        }
+        let bridge = OpticalBridgeHandle::new();
+        let tracked = TrackedOpticalCompositor::new(optics, bridge.clone());
+        (
+            app.compositor(tracked),
+            Arc::new(IslandOpticalLensProbeAdapter(bridge)),
+        )
+    }
+
+    fn start_backdrop_capture(
+        &self,
+        lens_surface: NativeSurface,
+        on_frame: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn IslandBackdropCaptureHandle>> {
+        BackdropCapture::start(lens_surface, move || on_frame()).map(|cap| {
+            Box::new(IslandBackdropCaptureAdapter(cap)) as Box<dyn IslandBackdropCaptureHandle>
+        })
     }
 
     fn lyrics_dir(&self) -> Option<PathBuf> {
@@ -645,4 +771,73 @@ impl IslandHostBridge for ShellRuntimeIslandBridge {
     fn audio_backend(&self) -> Arc<dyn IslandAudioBackend> {
         Arc::clone(&self.audio)
     }
+}
+
+/// Wakes an already-running tray-resident IM client (such as WeChat 4.x closed to tray) via
+/// `app_activator`'s non-spawning tray-click pipeline. Strictly requires a matching live process
+/// in the current session so clicking an IM alert never spawns a duplicate WeChat window.
+fn wake_tray_resident_im_via_runtime(rt: &Arc<ShellRuntime>, app: ImAppKind) -> bool {
+    use crate::os_services::app_activator::{
+        AppTargetSpec, activate_or_launch_from_runtime, snapshot_current_session_processes,
+    };
+
+    let (session_id, procs) = snapshot_current_session_processes();
+    let Some(proc_rec) = procs.iter().find(|p| {
+        p.session_id == session_id
+            && (matches_im_app_text(app, &p.exe_name)
+                || p.exe_path
+                    .as_deref()
+                    .is_some_and(|path| matches_im_app_text(app, &path.to_string_lossy())))
+    }) else {
+        return false;
+    };
+
+    let mut target = rt
+        .dock_entries
+        .try_read()
+        .ok()
+        .and_then(|entries| {
+            entries.iter().find_map(|entry| {
+                let exe_str = entry
+                    .exe_path
+                    .as_deref()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or_default();
+                let launch_str = entry
+                    .launch_path
+                    .as_deref()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or_default();
+                if matches_im_app_text(app, &entry.app_id)
+                    || matches_im_app_text(app, &entry.title)
+                    || matches_im_app_text(app, &exe_str)
+                    || matches_im_app_text(app, &launch_str)
+                {
+                    Some(AppTargetSpec::from_dock_fields(
+                        entry.app_id.clone(),
+                        entry.title.clone(),
+                        entry.exe_path.clone(),
+                        entry.launch_path.clone(),
+                        None,
+                    ))
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            AppTargetSpec::from_dock_fields(
+                proc_rec.exe_name.clone(),
+                app.display_name().to_owned(),
+                proc_rec.exe_path.clone(),
+                proc_rec.exe_path.clone(),
+                None,
+            )
+        });
+    if target.exe_path.is_none() {
+        target.exe_path = proc_rec.exe_path.clone();
+    }
+
+    activate_or_launch_from_runtime("island-im", Arc::clone(rt), target, false, None);
+    true
 }

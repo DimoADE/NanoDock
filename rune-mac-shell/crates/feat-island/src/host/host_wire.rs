@@ -105,6 +105,17 @@ pub fn build_island_window_spec(
         && launch_opts.targeted_window.as_deref() == Some("nano-island");
 
     let app = if !is_headless {
+        let lens_surface = rune::NativeSurface::new();
+        let (island_app, optical_probe) =
+            host.attach_island_compositor(island_app, Some(lens_surface.clone()));
+        let wake_handle = island_app.handle();
+        let capture = host.start_backdrop_capture(
+            lens_surface,
+            Arc::new(move || wake_handle.wake()),
+        );
+        if let Ok(mut ctrl) = controller.lock() {
+            ctrl.bind_optical_lens(capture, optical_probe);
+        }
         let ctrl_win = Arc::clone(controller);
         let host_win = Arc::clone(host);
         let ctrl_drawn = Arc::clone(controller);
@@ -129,30 +140,7 @@ pub fn build_island_window_spec(
                 }
             })
             .on_frame_drawn(move |rt_frame| {
-                let st = &rt_frame.state;
-                let rect = st.current_capsule_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1);
-                let capsule_radius_dip = st.capsule_corner_radius_dip(rect);
-                let detached_rect_dip = st
-                    .bridge_drag
-                    .as_ref()
-                    .map(|d| d.rendered_detached_rect_dip());
-                let alert_rect_dip =
-                    st.alert_banner_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1);
-                let im_wing_rect_dip =
-                    st.im_wing_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1);
-                let snap = IslandFrameSnapshot {
-                    style_mode: st.config.style_mode,
-                    reduce_transparency: st.reduce_transparency,
-                    phase: st.phase,
-                    edge_notch_active: st.is_effective_edge_notch(),
-                    has_bridge_drag: st.bridge_drag.is_some(),
-                    capsule_rect_dip: rect,
-                    capsule_radius_dip,
-                    detached_rect_dip,
-                    alert_rect_dip,
-                    im_wing_rect_dip,
-                    animating_bounds: st.is_bounds_animating(),
-                };
+                let snap = IslandFrameSnapshot::from_state(&rt_frame.state);
                 if let Ok(mut ctrl) = ctrl_drawn.try_lock() {
                     if let Ok(mut pending) = pending_frame_snap.lock() {
                         *pending = None;
@@ -267,6 +255,11 @@ pub fn wire_callbacks_and_hooks(
     let init_rm = host.effective_reduce_motion();
     let init_locale = host.locale();
     let init_blur = host.blur_percent();
+    let init_tinted = host.glass_tinted();
+    let init_low_cost_igpu = controller
+        .lock()
+        .map(|ctrl| ctrl.optical_probe.is_low_cost_igpu())
+        .unwrap_or(false);
     island_handle.update_if(move |st, _| {
         st.callbacks = callbacks;
         if !is_headless {
@@ -274,6 +267,8 @@ pub fn wire_callbacks_and_hooks(
             st.reduce_transparency = init_rt;
             st.reduce_motion = init_rm;
             st.blur_percent = init_blur;
+            st.glass_tinted = init_tinted;
+            st.low_cost_igpu = init_low_cost_igpu;
             st.locale = init_locale;
         }
         false

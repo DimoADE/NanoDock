@@ -52,6 +52,36 @@ impl NanoWindowOpenBehavior {
     }
 }
 
+/// How the top MenuBar system tray avoids overlapping a visible top-edge NanoIsland.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayIslandAvoidanceMode {
+    /// Push overflowing tray icons past the left edge of NanoIsland so icons visually skip around it.
+    #[default]
+    SkipIsland,
+    /// Collect tray icons approaching NanoIsland into an icon-collection button to the left of Wi-Fi,
+    /// expanding a row of tray icons beneath it on hover.
+    IconCollection,
+}
+
+impl TrayIslandAvoidanceMode {
+    #[must_use]
+    pub const fn to_choice_index(self) -> usize {
+        match self {
+            Self::SkipIsland => 0,
+            Self::IconCollection => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_choice_index(index: u32) -> Self {
+        match index {
+            1 => Self::IconCollection,
+            _ => Self::SkipIsland,
+        }
+    }
+}
+
 /// Options added after the original flat settings file. Older installations
 /// inherit defaults without changing their existing pins or display choices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +137,9 @@ pub struct Preferences {
     /// App IDs explicitly pinned to the Nano Start Menu top quick-launch bar.
     #[serde(default)]
     pub start_menu_pinned_ids: Vec<String>,
+    /// User-edited display names for Nano Start Menu category groups (`"productivity"` -> custom name).
+    #[serde(default)]
+    pub start_menu_group_names: std::collections::HashMap<String, String>,
     pub intercept_win_start_menu: bool,
     /// `false` on fresh install so the first-launch component onboarding window opens once;
     /// legacy `settings.json` files without this key deserialize as `true` to avoid re-prompting.
@@ -115,6 +148,8 @@ pub struct Preferences {
     pub tray_height: u32,
     pub tray_spacing: u32,
     pub collapse: bool,
+    #[serde(default)]
+    pub tray_island_avoidance: TrayIslandAvoidanceMode,
     pub network: bool,
     pub control_center: bool,
     pub notification_center: bool,
@@ -218,11 +253,13 @@ impl Default for Preferences {
             paging: 0,
             start_menu_view_mode: 0,
             start_menu_pinned_ids: Vec::new(),
+            start_menu_group_names: std::collections::HashMap::new(),
             intercept_win_start_menu: true,
             onboarding_completed: false,
             tray_height: 28,
             tray_spacing: 5,
             collapse: true,
+            tray_island_avoidance: TrayIslandAvoidanceMode::SkipIsland,
             network: true,
             control_center: true,
             notification_center: true,

@@ -41,16 +41,35 @@ pub fn classify_bt_peripheral_kind(name: &str) -> &'static str {
         || lower.contains("mx ")
         || lower.contains("keyboard")
         || lower.contains("keychron")
+        || lower.contains("nuphy")
+        || lower.contains("hhkb")
+        || lower.contains("lofree")
+        || lower.contains("akko")
+        || lower.contains("royal kludge")
+        || lower.contains("k380")
+        || lower.contains("k580")
+        || lower.contains("k860")
+        || lower.contains("g915")
         || lower.contains("deathadder")
         || lower.contains("viper")
+        || lower.contains("kbd")
         || name.contains("鼠标")
         || name.contains("键盘")
+        || name.contains("鍵盤")
         || name.contains("触控板")
     {
         "trackpad"
     } else {
         "airpods"
     }
+}
+
+fn classify_bt_entry_kind(entry: &WidgetBtDeviceSample) -> &'static str {
+    let major = (entry.class_of_device >> 8) & 0x1F;
+    if major == 0x05 {
+        return "trackpad";
+    }
+    classify_bt_peripheral_kind(&entry.name)
 }
 
 /// Lock-free pre-sampled OS telemetry & clipboard payload gathered outside widget controller Mutexes.
@@ -178,7 +197,7 @@ fn collect_battery_telemetry(
         });
     }
     for bt in bt_connected {
-        let kind = classify_bt_peripheral_kind(&bt.name).to_string();
+        let kind = classify_bt_entry_kind(&bt).to_string();
         batteries.push(BatteryDeviceTelemetry {
             name: bt.name,
             kind,

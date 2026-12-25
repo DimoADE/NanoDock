@@ -40,21 +40,37 @@ static CHEVRON_RIGHT_ICON: Icon = Icon {
     body: r#"<path d="M4.2 2.4L7.8 6l-3.6 3.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Rounded tray Icon Collection glyph (4 crisp circular icons inside a subtle rounded frame).
+static TRAY_COLLECTION_ICON: Icon = Icon {
+    name: "menubar-tray-collection",
+    view: 16.0,
+    body: r#"<rect x="1.6" y="1.6" width="12.8" height="12.8" rx="3.4" fill="none" stroke="currentColor" stroke-width="1.25" opacity="0.72"/><circle cx="5.6" cy="5.6" r="1.45" fill="currentColor"/><circle cx="10.4" cy="5.6" r="1.45" fill="currentColor"/><circle cx="5.6" cy="10.4" r="1.45" fill="currentColor"/><circle cx="10.4" cy="10.4" r="1.45" fill="currentColor"/>"#,
+};
+
 struct TrayThemeColors {
     light_blend: f32,
     fg_alpha: f32,
     reduce_motion: bool,
     press_motion: (Anim, Anim),
+    primary: Color,
     secondary: Color,
     monogram_bg: Color,
+    hover_bg: Color,
     press_bg: Color,
     press_border: Color,
+    active_bg: Color,
+    active_border: Color,
 }
 
 impl TrayThemeColors {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         light_blend: f32,
+        primary: Color,
         secondary: Color,
+        hover_bg: Color,
+        active_bg: Color,
+        active_border: Color,
         fg_alpha: f32,
         reduce_motion: bool,
         press_motion: (Anim, Anim),
@@ -64,6 +80,7 @@ impl TrayThemeColors {
             fg_alpha,
             reduce_motion,
             press_motion,
+            primary,
             secondary,
             monogram_bg: scale_color_alpha(
                 lerp_color(
@@ -73,6 +90,7 @@ impl TrayThemeColors {
                 ),
                 fg_alpha,
             ),
+            hover_bg,
             press_bg: lerp_color(
                 menubar_tray_press_fill(true),
                 menubar_tray_press_fill(false),
@@ -83,6 +101,8 @@ impl TrayThemeColors {
                 menubar_tray_press_border(false),
                 light_blend,
             ),
+            active_bg,
+            active_border,
         }
     }
 }
@@ -249,6 +269,97 @@ fn build_tray_chevron(
         )
 }
 
+fn build_tray_collection_button(
+    coll_rect: [f32; 4],
+    open: bool,
+    overflow_ids: Arc<[String]>,
+    strings: &'static I18nStrings,
+    geom: &TrayStripGeometry,
+    colors: &TrayThemeColors,
+) -> El {
+    let ids_layout = Arc::clone(&overflow_ids);
+    let ids_press = overflow_ids;
+    row()
+        .key("menubar-tray-collection")
+        .role("button")
+        .label(strings.menubar_tray_collection)
+        .size(coll_rect[2], coll_rect[3])
+        .absolute(coll_rect[0] - geom.left_edge, coll_rect[1])
+        .center()
+        .radius(MENUBAR_HIGHLIGHT_RADIUS_DIP)
+        .continuous_corners()
+        .fill(if open {
+            colors.active_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if open {
+            colors.active_bg
+        } else {
+            colors.hover_bg
+        })
+        .hover_scale(if colors.reduce_motion { 1.0 } else { 1.05 })
+        .press_fill(colors.press_bg)
+        .border(
+            1.0,
+            if open {
+                colors.active_border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .press_border(colors.press_border)
+        .press_scale(if colors.reduce_motion {
+            1.0
+        } else {
+            GLASS_PRESS_PILL_SCALE
+        })
+        .press_motion(colors.press_motion.0, colors.press_motion.1)
+        .no_focus_ring()
+        .on_layout_tx(move |state: &mut MenuBarState, rect: [f32; 4], tx: &mut Tx| {
+            if rect[2] > 0.0 {
+                state.tray_collection_rect = Some(rect);
+                if let Some(cb) = &state.callbacks.on_tray_collection_rect {
+                    cb(Some(rect), ids_layout.as_ref());
+                }
+            }
+            tx.live_only();
+        })
+        .on_press(move |state: &mut MenuBarState, tx: &mut Tx| {
+            tx.live_only();
+            if state.is_tray_dragging() {
+                return;
+            }
+            let _ = state.on_tray_mouse_button_down();
+            if let Some(rect) = state.tray_collection_rect
+                && let Some(cb) = &state.callbacks.on_tray_collection_click
+            {
+                cb(rect, ids_press.as_ref());
+            }
+        })
+        .on_hover_change(|state: &mut MenuBarState, hovered: bool, tx: &mut Tx| {
+            tx.live_only();
+            if hovered && !state.is_tray_dragging() {
+                if let Some(move_cb) = &state.callbacks.on_tray_pointer_move {
+                    move_cb(None);
+                }
+                if let Some(cmd) = state.tray_tooltip.leave_zone() {
+                    state.emit_tray_tooltip_hide_command(cmd);
+                }
+            }
+        })
+        .child(
+            icon(&TRAY_COLLECTION_ICON, 14.0)
+                .motion(Spring::NONE)
+                .transition(Transition::none())
+                .color(if open {
+                    colors.primary
+                } else {
+                    colors.secondary
+                }),
+        )
+}
+
 struct TrayStripRenderCtx<'a> {
     s: &'a MenuBarState,
     progress: f32,
@@ -335,6 +446,20 @@ fn build_collapsible_tray_viewport(
                     .opacity(0.0)
                     .transition(Transition::none()),
             );
+        }
+    } else if geom.island_skip_rel.is_some() {
+        for (item, r) in collapsible_items.iter().zip(geom.overflow.iter()) {
+            let local_x = r[0] - geom.viewport_x;
+            if local_x < -0.5 || local_x >= clip_w {
+                continue;
+            }
+            let mut btn = tray_item_button(item, colors)
+                .absolute(local_x, r[1])
+                .transition(Transition::none());
+            if progress < 1.0 {
+                btn = btn.opacity(progress);
+            }
+            coll_clip = coll_clip.child(btn);
         }
     } else {
         for (j, item) in collapsible_items.iter().enumerate() {
@@ -507,19 +632,35 @@ pub(super) fn system_tray_strip(
     s: &MenuBarState,
     collapsible_items: &[&TrayIconViewItem],
     pinned_items: &[&TrayIconViewItem],
+    collection_overflow_ids: &[String],
     progress: f32,
     geom: &TrayStripGeometry,
     active_drag: Option<&TrayDragSession>,
     drag_preview: Option<&TrayDragPreviewLayout>,
     strings: &'static I18nStrings,
     light_blend: f32,
+    primary: Color,
     secondary: Color,
+    hover_bg: Color,
+    active_bg: Color,
+    active_border: Color,
     fg_alpha: f32,
     reduce_motion: bool,
     press_motion: (Anim, Anim),
 ) -> El {
     let expanded = s.tray_expanded || active_drag.is_some();
-    let colors = TrayThemeColors::new(light_blend, secondary, fg_alpha, reduce_motion, press_motion);
+    let colors = TrayThemeColors::new(
+        light_blend,
+        primary,
+        secondary,
+        hover_bg,
+        active_bg,
+        active_border,
+        fg_alpha,
+        reduce_motion,
+        press_motion,
+    );
+    let has_collection_btn = geom.collection_btn.is_some();
     let total_w = geom.total_w();
     let mut strip = el()
         .key("menubar-tray-strip")
@@ -527,11 +668,32 @@ pub(super) fn system_tray_strip(
         .min_w(total_w)
         .h(MENUBAR_TRAY_ITEM_H_DIP)
         .instant_changes()
-        .on_layout_tx(|state: &mut MenuBarState, rect: [f32; 4], tx: &mut Tx| {
+        .on_layout_tx(move |state: &mut MenuBarState, rect: [f32; 4], tx: &mut Tx| {
+            let mut needs_relayout = false;
             if rect[2] > 0.0 {
                 state.tray_strip_rect = Some(rect);
+                if state.window_width_dip > 0.0 {
+                    let right_w = (state.window_width_dip - (rect[0] + rect[2])).max(0.0);
+                    if state
+                        .right_of_tray_width_dip
+                        .is_none_or(|prev| (prev - right_w).abs() > 0.5)
+                    {
+                        state.right_of_tray_width_dip = Some(right_w);
+                        if state.island_avoidance_span_dip.is_some() {
+                            needs_relayout = true;
+                        }
+                    }
+                }
             }
-            tx.live_only();
+            if !has_collection_btn
+                && state.tray_collection_rect.take().is_some()
+                && let Some(cb) = &state.callbacks.on_tray_collection_rect
+            {
+                cb(None, &[]);
+            }
+            if !needs_relayout {
+                tx.live_only();
+            }
         })
         .on_hover_change(|state: &mut MenuBarState, hovered: bool, tx: &mut Tx| {
             tx.live_only();
@@ -553,6 +715,18 @@ pub(super) fn system_tray_strip(
 
     if let Some(chev_rect) = geom.chevron {
         strip = strip.child(build_tray_chevron(chev_rect, expanded, strings, geom, &colors));
+    }
+
+    if let Some(coll_rect) = geom.collection_btn {
+        let overflow_arc: Arc<[String]> = Arc::from(collection_overflow_ids.to_vec());
+        strip = strip.child(build_tray_collection_button(
+            coll_rect,
+            s.tray_collection_open,
+            overflow_arc,
+            strings,
+            geom,
+            &colors,
+        ));
     }
 
     let items_by_id_map: Option<HashMap<&str, &TrayIconViewItem>> = active_drag.map(|_| {

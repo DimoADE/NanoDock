@@ -17,7 +17,7 @@ impl Default for SettingsData {
 
 pub(super) const NAVIGATION: [(Label, &[usize]); 11] = [
     (GlobalSettings, &[PAGE_COMPONENTS, 0, 9, 10, 17]),
-    (Dock, &[1, 4, 16, 3]),
+    (Dock, &[1, 4, 16, 3, PAGE_DOCK_STAGE_MANAGER]),
     (Menu, &[2, 11, 5, 12]),
     (
         NanoIslandGroup,
@@ -73,6 +73,7 @@ pub(super) fn navigation_sections(s: &SettingsState, mut list: El, theme: &MacTh
         &MacIcon::ISLAND_PILL,
         &MacIcon::SUN,
         &MacIcon::SLIDERS_HORIZONTAL,
+        &MacIcon::SIDEBAR_LEFT,
     ];
     let page = s.page.min(PAGES.len() - 1);
     let selected = parent(page).unwrap_or(page);

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use macos_kit::{Spring1D, Spring2D};
+use macos_kit::Spring1D;
 use rune::Key;
 
 use nano_i18n::UiLocale;
@@ -13,10 +13,10 @@ pub use super::motion::nano_island_poll;
 
 use super::motion::{
     ISLAND_ALERT_DRAG_DAMPING, ISLAND_ALERT_DRAG_RESPONSE_S, ISLAND_ALERT_REVEAL_DAMPING,
-    ISLAND_ALERT_REVEAL_RESPONSE_S, ISLAND_BRIDGE_RESPONSE_S, ISLAND_DETACH_SPRING_DAMPING,
-    ISLAND_DETACH_SPRING_RESPONSE_S, ISLAND_EXPAND_DAMPING, ISLAND_EXPAND_H_DAMPING,
-    ISLAND_EXPAND_H_RESPONSE_S, ISLAND_EXPAND_RESPONSE_S, ISLAND_REVEAL_DAMPING,
-    ISLAND_REVEAL_RESPONSE_S, ISLAND_SWELL_DAMPING, ISLAND_SWELL_RESPONSE_S, IslandLiveMotion,
+    ISLAND_ALERT_REVEAL_RESPONSE_S, ISLAND_BRIDGE_RESPONSE_S, ISLAND_EXPAND_DAMPING,
+    ISLAND_EXPAND_H_DAMPING, ISLAND_EXPAND_H_RESPONSE_S, ISLAND_EXPAND_RESPONSE_S,
+    ISLAND_REVEAL_DAMPING, ISLAND_REVEAL_RESPONSE_S, ISLAND_SWELL_DAMPING, ISLAND_SWELL_RESPONSE_S,
+    IslandLiveMotion,
 };
 use super::motion_effects::IslandMotionExtras;
 
@@ -39,8 +39,12 @@ pub struct NanoIslandState {
     pub dark_mode: bool,
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
-    /// Glass/Frosted surface blur percentage (default `100`), shared identically with detached windows.
+    /// Glass/Frosted surface blur percentage (default `25`, matching Dock), shared identically with detached windows.
     pub blur_percent: u32,
+    /// Global Liquid Glass tint style (`true` = Tinted, `false` = Clear), matching Dock.
+    pub glass_tinted: bool,
+    /// Integrated / low-bandwidth GPU hint propagated from `IslandOpticalLensProbe`.
+    pub low_cost_igpu: bool,
     pub phase: IslandPhase,
     pub expand_progress: Spring1D,
     /// Independent vertical expand spring (slightly softer than `expand_progress` on open for
@@ -66,6 +70,10 @@ pub struct NanoIslandState {
     pub wake_banner_timer_secs: Option<f32>,
     pub expand_grace_secs: f32,
     pub pointer_inside: bool,
+    /// True while an external OS file drag (`IDropTarget::DragEnter`..`DragLeave`/`Drop`) is
+    /// hovering NanoIsland with the Drop Shelf component enabled.
+    pub file_drag_hovering: bool,
+    pub(super) file_drag_auto_expanded: bool,
     pub menubar_safe_width_dip: Option<f32>,
     pub active_tab_widget_id: Option<String>,
     pub show_lyrics_panel: bool,
@@ -126,7 +134,9 @@ impl NanoIslandState {
             dark_mode: true,
             reduce_transparency: false,
             reduce_motion: false,
-            blur_percent: 100,
+            blur_percent: shell_ui::surface_material::DEFAULT_SURFACE_BLUR_PERCENT,
+            glass_tinted: true,
+            low_cost_igpu: false,
             phase: IslandPhase::Compact,
             expand_progress: Spring1D::from_apple(
                 0.0,
@@ -170,6 +180,8 @@ impl NanoIslandState {
             wake_banner_timer_secs: None,
             expand_grace_secs: 0.0,
             pointer_inside: false,
+            file_drag_hovering: false,
+            file_drag_auto_expanded: false,
             menubar_safe_width_dip: None,
             active_tab_widget_id: None,
             show_lyrics_panel: false,
@@ -278,6 +290,8 @@ impl NanoIslandState {
         self.wake_banner_timer_secs = None;
         self.expand_grace_secs = 0.0;
         self.pointer_inside = false;
+        self.file_drag_hovering = false;
+        self.file_drag_auto_expanded = false;
         self.keep_expanded = false;
         self.media = None;
         self.live_audio_levels = None;
@@ -346,18 +360,23 @@ impl NanoIslandState {
         }
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
+        let canonical = if page_id == ISLAND_PAGE_SHELF_CLIP {
+            ISLAND_PAGE_SHELF
+        } else {
+            page_id
+        };
         let pages = self.available_page_ids();
         let prev_page = self.active_page_id();
         let prev_idx = pages.iter().position(|id| id == &prev_page).unwrap_or(0);
-        let target_idx = pages.iter().position(|id| id == page_id);
+        let target_idx = pages.iter().position(|id| id == canonical);
         let matched = target_idx.is_some();
         if let Some(next_idx) = target_idx {
-            self.active_tab_widget_id = Some(page_id.to_owned());
-            if self.phase == IslandPhase::Expanded && prev_page != page_id {
+            self.active_tab_widget_id = Some(canonical.to_owned());
+            if self.phase == IslandPhase::Expanded && prev_page != canonical {
                 let dir = if next_idx >= prev_idx { 1.0 } else { -1.0 };
                 self.fx
                     .page_turn
-                    .start(prev_page, page_id, dir, self.reduce_motion);
+                    .start(prev_page, canonical, dir, self.reduce_motion);
             }
             self.fx
                 .pagination_dots
@@ -775,6 +794,7 @@ impl NanoIslandState {
     pub fn collapse_from_external_focus_loss(&mut self) -> bool {
         if self.phase != IslandPhase::Expanded
             || self.keep_expanded
+            || self.file_drag_hovering
             || self.bridge_drag.is_some()
         {
             return false;
@@ -791,6 +811,10 @@ impl NanoIslandState {
     pub fn sync_external_cursor_presence(&mut self, inside_island: bool, _now_secs: f64) -> bool {
         if self.bridge_drag.is_some() {
             return false;
+        }
+        if self.file_drag_hovering {
+            self.pointer_inside = true;
+            return self.leave_delay_secs.take().is_some();
         }
         match self.phase {
             IslandPhase::Expanded => {
@@ -839,6 +863,9 @@ impl NanoIslandState {
     /// notifications; when `Expanded`, routes through the 120ms leave debounce instead of
     /// collapsing immediately so brief boundary gaps never cause collapse/re-expand flicker.
     pub fn on_ui_hover_leave(&mut self) {
+        if self.file_drag_hovering {
+            return;
+        }
         if self.phase == IslandPhase::Expanded {
             if self.expand_grace_secs > 0.0 || self.keep_expanded {
                 return;
@@ -939,49 +966,6 @@ impl NanoIslandState {
         if self.config.show_system_hud {
             self.wake_temporarily(expires);
         }
-    }
-
-    /// Enters [`IslandPhase::BridgingMerge`] for `widget_id` starting at `start_rect_dip`.
-    pub fn begin_detach_drag(&mut self, widget_id: String, start_rect_dip: [f32; 4]) {
-        self.begin_detach_drag_anchored(widget_id, start_rect_dip, None);
-    }
-
-    /// Enters [`IslandPhase::BridgingMerge`] with an optional anchored `main_rect_dip` inside an
-    /// expanded cross-window bridge canvas so the main capsule stays pixel-locked.
-    pub fn begin_detach_drag_anchored(
-        &mut self,
-        widget_id: String,
-        start_rect_dip: [f32; 4],
-        main_rect_dip: Option<[f32; 4]>,
-    ) {
-        self.hover_timer_secs = None;
-        self.leave_delay_secs = None;
-        self.auto_hide_timer_secs = None;
-        self.return_to_hidden_after_wake = false;
-        self.wake_banner_timer_secs = None;
-        self.apply_hover_swell_target(0.0);
-        self.fx.page_turn.clear();
-        self.apply_expand_target(0.0);
-        self.apply_edge_reveal_target(1.0);
-        let spring = Spring2D::from_apple(
-            [start_rect_dip[0], start_rect_dip[1]],
-            ISLAND_DETACH_SPRING_RESPONSE_S,
-            ISLAND_DETACH_SPRING_DAMPING,
-        )
-        .dip();
-        self.bridge_drag = Some(IslandBridgeDragState {
-            widget_id,
-            detached_rect_dip: start_rect_dip,
-            main_rect_dip,
-            gap_dip: 0.0,
-            bridge_t: 1.0,
-            spring,
-            auto_anim: None,
-            detach_dispatched: false,
-            handoff_hold_secs: None,
-        });
-        self.set_phase(IslandPhase::BridgingMerge);
-        self.apply_bridge_opacity_target(1.0);
     }
 
     pub(super) fn arm_auto_hide_if_enabled(&mut self) {

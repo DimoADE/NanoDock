@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune::{Live, TextEdit, Tx};
+use rune::{Live, Pixels, TextEdit, Tx};
 
 use crate::i18n::UiLocale;
 use crate::motion::{
@@ -10,7 +11,7 @@ use crate::motion_config::MotionConfig;
 use crate::tokens::{WINDOW_FAN_ARC_DEFAULT_ASPECT, WINDOW_FAN_MAX_CARDS};
 
 use super::PopoverActiveRuntime;
-use super::state_textures::rgba_image_sig;
+use super::state_textures::{CachedTextureSig, rgba_image_sig};
 
 use super::super::battery::BatteryPopoverState;
 use super::super::hit_test::hit_test_window_fan_card_with_motion;
@@ -76,6 +77,8 @@ pub struct PopoverState {
     pub(crate) on_window_fan_maximize: Option<WindowFanSelectCallback>,
     pub(crate) on_window_fan_close: Option<WindowFanCloseCallback>,
     pub(crate) on_submenu_changed: Option<PopoverSubmenuChangedCallback>,
+    pub(crate) tray_overflow_icons: HashMap<String, Pixels>,
+    pub(crate) tray_overflow_icon_sigs: HashMap<String, CachedTextureSig>,
     pub(crate) sheet_live_offset: Live<[f32; 2]>,
     pub(crate) sheet_live_scale: Live<f32>,
     pub(crate) sheet_live_opacity: Live<f32>,
@@ -108,7 +111,8 @@ impl PopoverState {
             PopoverContent::WidgetSettings(ws) => ws.locale,
             PopoverContent::VolumeHud { locale, .. }
             | PopoverContent::DownloadsStack { locale, .. }
-            | PopoverContent::WindowFan { locale, .. } => *locale,
+            | PopoverContent::WindowFan { locale, .. }
+            | PopoverContent::TrayOverflow { locale, .. } => *locale,
             PopoverContent::Menu { .. } | PopoverContent::Tooltip(_) => UiLocale::default(),
         };
         let active_runtime = PopoverActiveRuntime::for_content(&content);
@@ -154,6 +158,8 @@ impl PopoverState {
             on_window_fan_maximize: None,
             on_window_fan_close: None,
             on_submenu_changed: None,
+            tray_overflow_icons: HashMap::new(),
+            tray_overflow_icon_sigs: HashMap::new(),
             sheet_live_offset: Live::new([0.0, 0.0]),
             sheet_live_scale: Live::new(1.0),
             sheet_live_opacity: Live::new(1.0),
@@ -165,6 +171,7 @@ impl PopoverState {
         st.sync_window_fan_motion_slots(false);
         st.sync_stack_editor_live_handles();
         st.sync_downloads_stack_icons();
+        st.sync_tray_overflow_icons();
         st.sync_notification_icons();
         st
     }
@@ -524,7 +531,8 @@ impl PopoverState {
             }
             PopoverContent::VolumeHud { locale, .. }
             | PopoverContent::DownloadsStack { locale, .. }
-            | PopoverContent::WindowFan { locale, .. } => self.locale = *locale,
+            | PopoverContent::WindowFan { locale, .. }
+            | PopoverContent::TrayOverflow { locale, .. } => self.locale = *locale,
             PopoverContent::Menu { .. } | PopoverContent::Tooltip(_) => {}
         }
     }
@@ -550,6 +558,7 @@ impl PopoverState {
         self.sync_window_fan_motion_slots(true);
         self.sync_stack_editor_live_handles();
         self.sync_downloads_stack_icons();
+        self.sync_tray_overflow_icons();
         self.sync_notification_icons();
         self.is_open = true;
         self.open_generation = self.open_generation.wrapping_add(1);
@@ -570,6 +579,7 @@ impl PopoverState {
                 | PopoverContent::WidgetSettings(_) => PANEL_POP_INITIAL_SCALE,
                 PopoverContent::Menu { .. }
                 | PopoverContent::Tooltip(_)
+                | PopoverContent::TrayOverflow { .. }
                 | PopoverContent::VolumeHud { .. }
                 | PopoverContent::DownloadsStack { .. }
                 | PopoverContent::WindowFan { .. } => 1.0,
@@ -625,6 +635,7 @@ impl PopoverState {
         self.sync_window_fan_motion_slots(true);
         self.sync_stack_editor_live_handles();
         self.sync_downloads_stack_icons();
+        self.sync_tray_overflow_icons();
         self.sync_notification_icons();
         self.is_open = true;
         self.enter_scale.snap(1.0);
@@ -708,6 +719,7 @@ impl PopoverState {
         }
         self.sync_window_fan_textures();
         self.sync_downloads_stack_icons();
+        self.sync_tray_overflow_icons();
         self.sync_notification_icons();
         self.is_open = true;
         self.confirm_flash = None;
@@ -804,7 +816,8 @@ impl PopoverState {
             PopoverContent::WidgetSettings(ws) => ws.locale = locale,
             PopoverContent::VolumeHud { locale: loc, .. }
             | PopoverContent::DownloadsStack { locale: loc, .. }
-            | PopoverContent::WindowFan { locale: loc, .. } => *loc = locale,
+            | PopoverContent::WindowFan { locale: loc, .. }
+            | PopoverContent::TrayOverflow { locale: loc, .. } => *loc = locale,
             PopoverContent::Menu { .. } | PopoverContent::Tooltip(_) => {}
         }
     }

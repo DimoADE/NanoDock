@@ -67,6 +67,9 @@ fn handle_tray_hover_enter(
     runtime: &Arc<ShellRuntime>,
     popovers: &Arc<Mutex<PopoverController>>,
 ) {
+    if runtime.is_tray_overflow_open() {
+        return;
+    }
     let ctx = monitor_ctx_provider();
     let layout = ctx.dock_layout;
     let scale = layout.scale.max(0.5) as f32;

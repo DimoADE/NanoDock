@@ -45,7 +45,7 @@ impl FloatingGridGeom {
         };
         let cell_w = APPS_LAUNCHER_TILE_WIDTH_DIP + APPS_LAUNCHER_TILE_GAP_DIP;
         let cell_h = APPS_LAUNCHER_TILE_HEIGHT_DIP + APPS_LAUNCHER_TILE_GAP_DIP;
-        let rows_per_page = ((h / cell_h).floor() as usize).max(1);
+        let rows_per_page = (((h + APPS_LAUNCHER_TILE_GAP_DIP) / cell_h).floor() as usize).max(1);
         Self {
             w,
             h,
@@ -808,5 +808,28 @@ fn floating_tile_key(entry: &Tile, index: usize) -> String {
                 index
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps_launcher::{AppsLauncherCategory, AppsLauncherItem};
+
+    #[test]
+    fn paged_grid_fits_three_rows_per_page_with_recent_section_visible() {
+        let mut s = AppsLauncherState {
+            scroll_mode: false,
+            ..Default::default()
+        };
+        s.set_recent_apps(vec![AppsLauncherItem::new(
+            "app:recent",
+            "Recent",
+            AppsLauncherCategory::Utilities,
+        )]);
+        assert!(s.should_show_recent_row());
+        let geom = FloatingGridGeom::for_state(&s);
+        assert_eq!(geom.rows_per_page, 3);
+        assert_eq!(geom.capacity(), APPS_LAUNCHER_GRID_COLUMNS * 3);
     }
 }

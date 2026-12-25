@@ -528,6 +528,7 @@ pub(super) struct OrchestratorState {
     pub(super) gpu: StageGpuShared,
     pub(super) icons: IconArrayGpuCache,
     pub(super) wgc: WgcCapturePool,
+    pub(super) thumb_backfill: super::thumb_fallback::MinimizedThumbBackfill,
     pub(super) overlays: OverlayHostSet,
     pub(super) cloaks: WindowCloakTable,
     pub(super) flights: ActiveFlightController,
@@ -618,8 +619,11 @@ fn run_t4_orchestrator(handle: StageManagerHandle, bus: Arc<LockFreeShellBus>) {
     bus.set_stage_enabled(initial_cfg.enabled);
     bus.set_reduce_motion_override(handle.reduce_motion_override());
     bus.set_screenshot_yielded(yield_snap.screenshot_yielded);
+    let mut wgc = WgcCapturePool::new(Arc::clone(&bus));
+    wgc.set_thumbnails_enabled(initial_cfg.show_thumbnails);
     let mut st = OrchestratorState {
-        wgc: WgcCapturePool::new(Arc::clone(&bus)),
+        wgc,
+        thumb_backfill: super::thumb_fallback::MinimizedThumbBackfill::default(),
         gpu,
         icons,
         overlays: OverlayHostSet::new(),

@@ -14,6 +14,7 @@ pub static ZH_TW_STRINGS: I18nStrings = I18nStrings {
     menubar_clock: "時鐘",
     menubar_tray_expand: "展開系統匣",
     menubar_tray_collapse: "收合系統匣",
+    menubar_tray_collection: "系統匣圖示集",
 
     cc_network: "網路",
     cc_wired_network: "有線網路",

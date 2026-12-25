@@ -185,6 +185,19 @@ fn dispatch_popover_action(
             let id = format!("{}{path}", shell_ui::DOWNLOADS_STACK_OPEN_FOLDER_PREFIX);
             handle_menu_action(&id, runtime, popovers, spotlight);
         }
+        PopoverAction::TrayOverflowClick {
+            tray_id,
+            event,
+            slot_rect_dip,
+        } => {
+            crate::popovers::handle_tray_overflow_click(
+                &tray_id,
+                event,
+                slot_rect_dip,
+                runtime,
+                popovers,
+            );
+        }
         #[cfg(feature = "feat-widgets")]
         PopoverAction::WidgetGalleryAdd { widget_id, size } => {
             handle_widget_gallery_add(widget_id, size, runtime, popovers);

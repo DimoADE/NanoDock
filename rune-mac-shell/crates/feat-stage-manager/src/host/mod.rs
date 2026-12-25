@@ -32,6 +32,7 @@ mod service_render;
 mod service_sidebar_input;
 pub mod shm_watchdog;
 mod sidebar_fan;
+mod thumb_fallback;
 pub mod topology;
 pub mod wgc_capture;
 mod wgc_session;

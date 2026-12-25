@@ -268,6 +268,8 @@ fn stage_manager_config_json_roundtrip_and_fallback() {
         force_left_on_all_monitors: true,
         anim_mode: StageAnimMode::Arc,
         spring_preset: StageSpringPreset::Bouncy,
+        show_thumbnails: true,
+        live_thumbnails: false,
     };
     let json = encode_stage_config_json(&cfg);
     assert_eq!(decode_stage_config_json(&json), cfg);

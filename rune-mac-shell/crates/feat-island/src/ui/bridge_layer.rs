@@ -10,8 +10,8 @@ use rune::{
 use shell_ui::colors::{IslandPalette, island_palette_for_style_tinted, tooltip_fill};
 
 use super::capsule::{
-    apply_skin_bridge_palette, is_liquid_bridge_covering_main,
-    island_notch_background, island_surface_chrome_with_blur, render_compact_inner,
+    apply_skin_bridge_palette_styled, is_liquid_bridge_covering_main,
+    island_notch_background_styled, island_surface_chrome_styled, render_compact_inner,
     render_hidden_edge_strip, render_vertical_inner,
 };
 use super::copy::{island_copy, island_v2_page_title};
@@ -93,7 +93,13 @@ pub fn build_liquid_bridge_spec(
             s.reduce_transparency,
         ),
     };
-    let spec = apply_skin_bridge_palette(spec, s.config.style_mode, &palette);
+    let spec = apply_skin_bridge_palette_styled(
+        spec,
+        s.config.style_mode,
+        s.glass_tinted,
+        s.blur_percent,
+        &palette,
+    );
     if is_notch {
         spec.with_notch_edge(s.config.dock_mode.notch_edge_code())
     } else {
@@ -722,24 +728,28 @@ fn render_unified_primary_shell(
 
     if effective_notch {
         return base
-            .child(island_notch_background(
+            .child(island_notch_background_styled(
                 (w, h),
                 corner_r,
                 s.config.dock_mode.notch_edge_code(),
                 s.config.style_mode,
                 dark,
                 s.reduce_transparency,
+                s.glass_tinted,
+                s.blur_percent,
                 palette,
             ))
             .child(content_clip);
     }
 
-    island_surface_chrome_with_blur(
+    island_surface_chrome_styled(
         base.child(content_clip),
         s.config.style_mode,
         dark,
         s.reduce_transparency,
+        s.glass_tinted,
         Some(s.blur_percent),
+        s.low_cost_igpu,
         corner_r,
         palette,
     )

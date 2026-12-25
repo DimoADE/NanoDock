@@ -20,20 +20,63 @@ use crate::ui::{
 /// Maps `FileKind` + lowercase extension onto a semantic UI icon category.
 #[must_use]
 pub fn map_entry_icon_kind(kind: FileKind, extension: &str) -> FilesEntryIconKind {
-    if matches!(extension, "dmg" | "iso" | "img" | "vhd" | "vhdx") {
-        return FilesEntryIconKind::DiskImage;
+    if kind == FileKind::Directory {
+        return FilesEntryIconKind::Folder;
     }
-    match kind {
-        FileKind::Directory => FilesEntryIconKind::Folder,
-        FileKind::Archive => FilesEntryIconKind::Archive,
-        FileKind::Code => FilesEntryIconKind::Code,
-        FileKind::Image => FilesEntryIconKind::Image,
-        FileKind::Audio => FilesEntryIconKind::Audio,
-        FileKind::Video => FilesEntryIconKind::Video,
-        FileKind::Application => FilesEntryIconKind::Executable,
-        FileKind::Document | FileKind::Regular | FileKind::Symlink | FileKind::Other => {
-            FilesEntryIconKind::Document
+    let ext = extension.to_ascii_lowercase();
+    match ext.as_str() {
+        "dmg" | "iso" | "img" | "vhd" | "vhdx" | "wim" | "esd" => FilesEntryIconKind::DiskImage,
+        "lnk" | "url" | "desktop" | "webloc" => FilesEntryIconKind::Shortcut,
+        "pdf" => FilesEntryIconKind::Pdf,
+        "doc" | "docx" | "docm" | "odt" | "rtf" | "pages" | "wps" => FilesEntryIconKind::Word,
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" | "csv" | "tsv" | "numbers" | "et" => {
+            FilesEntryIconKind::Spreadsheet
         }
+        "ppt" | "pptx" | "pptm" | "odp" | "key" | "dps" => FilesEntryIconKind::Presentation,
+        "md" | "mdx" | "markdown" | "rst" | "adoc" => FilesEntryIconKind::Markdown,
+        "txt" | "log" | "nfo" | "readme" | "license" | "srt" | "vtt" | "ass" | "sub" => {
+            FilesEntryIconKind::Text
+        }
+        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "env"
+        | "properties" | "plist" | "reg" | "editorconfig" | "gitignore" | "lock" => {
+            FilesEntryIconKind::Config
+        }
+        "html" | "htm" | "xhtml" | "css" | "scss" | "sass" | "less" | "xml" | "xsl" | "wasm" => {
+            FilesEntryIconKind::Web
+        }
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "psd1" | "bat" | "cmd" | "vbs"
+        | "awk" | "sed" => FilesEntryIconKind::Script,
+        "db" | "sqlite" | "sqlite3" | "sql" | "mdb" | "accdb" | "parquet" | "duckdb" => {
+            FilesEntryIconKind::Database
+        }
+        "ttf" | "otf" | "woff" | "woff2" | "eot" | "fon" => FilesEntryIconKind::Font,
+        "svg" | "ai" | "eps" | "fig" | "sketch" | "xd" | "cdr" | "psd" | "xcf" => {
+            FilesEntryIconKind::Vector
+        }
+        "msi" | "msix" | "msixbundle" | "appx" | "appxbundle" | "pkg" | "deb" | "rpm" | "apk"
+        | "ipa" | "nupkg" | "vsix" => FilesEntryIconKind::Installer,
+        "epub" | "mobi" | "azw" | "azw3" | "fb2" | "djvu" | "cbz" | "cbr" => {
+            FilesEntryIconKind::Book
+        }
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyw" | "go" | "c" | "h"
+        | "cpp" | "cc" | "cxx" | "hpp" | "hxx" | "cs" | "java" | "kt" | "kts" | "swift" | "rb"
+        | "php" | "lua" | "zig" | "dart" | "scala" | "r" | "m" | "mm" | "vue" | "svelte"
+        | "gradle" | "cmake" | "dockerfile" | "makefile" | "proto" | "graphql" | "gql" | "tf"
+        | "hcl" | "nix" | "ex" | "exs" | "erl" | "hs" | "ml" | "clj" | "groovy" | "perl"
+        | "pl" | "asm" | "s" => FilesEntryIconKind::Code,
+        _ => match kind {
+            FileKind::Directory => FilesEntryIconKind::Folder,
+            FileKind::Archive => FilesEntryIconKind::Archive,
+            FileKind::Code => FilesEntryIconKind::Code,
+            FileKind::Image => FilesEntryIconKind::Image,
+            FileKind::Audio => FilesEntryIconKind::Audio,
+            FileKind::Video => FilesEntryIconKind::Video,
+            FileKind::Application => FilesEntryIconKind::Executable,
+            FileKind::Symlink => FilesEntryIconKind::Shortcut,
+            FileKind::Document | FileKind::Regular | FileKind::Other => {
+                FilesEntryIconKind::Document
+            }
+        },
     }
 }
 
@@ -61,18 +104,24 @@ pub fn format_file_size(bytes: Option<u64>) -> String {
     }
 }
 
-/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) into `YYYY/MM/DD HH:MM`.
+/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) into local `YYYY/MM/DD HH:MM`.
 #[must_use]
 pub fn format_unix_timestamp(unix_secs: i64) -> String {
     if unix_secs <= 0 {
         return "--".to_owned();
     }
-    let secs_per_day: i64 = 86_400;
-    let days = unix_secs.div_euclid(secs_per_day);
-    let rem = unix_secs.rem_euclid(secs_per_day);
-    let hour = (rem / 3_600) as u32;
-    let min = ((rem % 3_600) / 60) as u32;
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day, hour, min) =
+        if let Some((y, m, d, hh, mm)) = shell_win32::unix_secs_to_local_datetime(unix_secs) {
+            (i64::from(y), u32::from(m), u32::from(d), u32::from(hh), u32::from(mm))
+        } else {
+            let secs_per_day: i64 = 86_400;
+            let days = unix_secs.div_euclid(secs_per_day);
+            let rem = unix_secs.rem_euclid(secs_per_day);
+            let hour = (rem / 3_600) as u32;
+            let min = ((rem % 3_600) / 60) as u32;
+            let (year, month, day) = civil_from_days(days);
+            (year, month, day, hour, min)
+        };
     if (0..=9999).contains(&year) {
         let y = year as u32;
         let buf = [
@@ -149,8 +198,8 @@ pub fn kind_label_for_entry(entry: &FileEntry, locale: UiLocale) -> String {
         }
         FileKind::Document => match ext {
             "pdf" => "PDF".to_owned(),
-            "md" => "Markdown".to_owned(),
-            _ => s.kind_document.to_owned(),
+            "md" | "markdown" | "mdx" => "Markdown".to_owned(),
+            _ => ext_or(ext, s.kind_document),
         },
         _ => ext_or(ext, s.kind_document),
     }

@@ -10,6 +10,7 @@ mod menu;
 mod notification_center;
 mod safely_remove;
 mod toast_banner;
+mod tray_overflow;
 mod volume_hud;
 mod window_fan;
 
@@ -60,6 +61,19 @@ pub use safely_remove::{
 pub use toast_banner::{
     ToastBannerController, allocate_tray_balloon_id, build_toast_banner_callbacks, build_toast_banner_input,
     convert_shell_tray_balloon_event, handle_incoming_tray_balloon, handle_incoming_wpn_event,
+};
+#[allow(unused_imports)]
+pub use tray_overflow::{
+    build_tray_overflow_content, handle_tray_overflow_click, open_tray_overflow_on_monitor,
+    toggle_tray_overflow_on_monitor,
+};
+#[allow(unused_imports)]
+pub(crate) use tray_overflow::{
+    menubar_scene_tray_island_collection_dark, menubar_scene_tray_island_collection_light,
+    menubar_scene_tray_island_collection_rt, menubar_scene_tray_island_skip_dark,
+    menubar_scene_tray_island_skip_light, menubar_scene_tray_island_skip_rt,
+    popover_scene_tray_overflow_dark, popover_scene_tray_overflow_light,
+    popover_scene_tray_overflow_rt,
 };
 #[allow(unused_imports)]
 pub use volume_hud::VolumeHudController;

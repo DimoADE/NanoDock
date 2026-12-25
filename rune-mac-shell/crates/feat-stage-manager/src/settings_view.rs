@@ -106,58 +106,7 @@ pub(crate) fn render_stage_manager_settings_page(
         toggle_btn,
         &theme,
     );
-
-    let rows = vec![
-        settings_info_row(
-            "feat-stage-manager-row-enabled",
-            row_copy[0].0,
-            row_copy[0].1,
-            bool_label(cfg.enabled, ctx.locale),
-            &theme,
-        ),
-        settings_info_row(
-            "feat-stage-manager-row-sidebar",
-            row_copy[1].0,
-            row_copy[1].1,
-            bool_label(cfg.show_recent_apps_sidebar, ctx.locale),
-            &theme,
-        ),
-        settings_info_row(
-            "feat-stage-manager-row-wallpaper",
-            row_copy[2].0,
-            row_copy[2].1,
-            bool_label(cfg.click_wallpaper_to_reveal_desktop, ctx.locale),
-            &theme,
-        ),
-        settings_info_row(
-            "feat-stage-manager-row-grouping",
-            row_copy[3].0,
-            row_copy[3].1,
-            grouping_label(cfg.group_same_app_windows_together, ctx.locale),
-            &theme,
-        ),
-        settings_info_row(
-            "feat-stage-manager-row-anim-mode",
-            row_copy[4].0,
-            row_copy[4].1,
-            anim_mode_label(cfg.anim_mode, ctx.locale),
-            &theme,
-        ),
-        settings_info_row(
-            "feat-stage-manager-row-spring",
-            row_copy[5].0,
-            row_copy[5].1,
-            spring_preset_label(cfg.spring_preset, ctx.locale),
-            &theme,
-        ),
-        settings_info_row(
-            "feat-stage-manager-row-optical-tier",
-            row_copy[6].0,
-            row_copy[6].1,
-            optical_tier_label(quality_tier, ctx.locale),
-            &theme,
-        ),
-    ];
+    let rows = build_settings_rows(ctx, cfg, quality_tier, &row_copy, &theme);
 
     col()
         .key("feat-stage-manager-settings-general-page")
@@ -173,6 +122,85 @@ pub(crate) fn render_stage_manager_settings_page(
         ))
 }
 
+fn build_settings_rows(
+    ctx: &SettingsRenderCtx,
+    cfg: &StageManagerConfig,
+    quality_tier: OpticalQualityTier,
+    row_copy: &[(&str, &str); 9],
+    theme: &MacTheme,
+) -> Vec<El> {
+    let mut rows = vec![
+        settings_info_row(
+            "feat-stage-manager-row-enabled",
+            row_copy[0].0,
+            row_copy[0].1,
+            bool_label(cfg.enabled, ctx.locale),
+            theme,
+        ),
+        settings_info_row(
+            "feat-stage-manager-row-show-thumbnails",
+            row_copy[1].0,
+            row_copy[1].1,
+            bool_label(cfg.show_thumbnails, ctx.locale),
+            theme,
+        ),
+    ];
+    if cfg.show_thumbnails {
+        rows.push(settings_info_row(
+            "feat-stage-manager-row-live-thumbnails",
+            row_copy[2].0,
+            row_copy[2].1,
+            bool_label(cfg.live_thumbnails, ctx.locale),
+            theme,
+        ));
+    }
+    rows.extend([
+        settings_info_row(
+            "feat-stage-manager-row-sidebar",
+            row_copy[3].0,
+            row_copy[3].1,
+            bool_label(cfg.show_recent_apps_sidebar, ctx.locale),
+            theme,
+        ),
+        settings_info_row(
+            "feat-stage-manager-row-wallpaper",
+            row_copy[4].0,
+            row_copy[4].1,
+            bool_label(cfg.click_wallpaper_to_reveal_desktop, ctx.locale),
+            theme,
+        ),
+        settings_info_row(
+            "feat-stage-manager-row-grouping",
+            row_copy[5].0,
+            row_copy[5].1,
+            grouping_label(cfg.group_same_app_windows_together, ctx.locale),
+            theme,
+        ),
+        settings_info_row(
+            "feat-stage-manager-row-anim-mode",
+            row_copy[6].0,
+            row_copy[6].1,
+            anim_mode_label(cfg.anim_mode, ctx.locale),
+            theme,
+        ),
+        settings_info_row(
+            "feat-stage-manager-row-spring",
+            row_copy[7].0,
+            row_copy[7].1,
+            spring_preset_label(cfg.spring_preset, ctx.locale),
+            theme,
+        ),
+        settings_info_row(
+            "feat-stage-manager-row-optical-tier",
+            row_copy[8].0,
+            row_copy[8].1,
+            optical_tier_label(quality_tier, ctx.locale),
+            theme,
+        ),
+    ]);
+    rows
+}
+
 fn page_copy(
     locale: UiLocale,
     enabled: bool,
@@ -180,7 +208,7 @@ fn page_copy(
     &'static str,
     &'static str,
     &'static str,
-    [(&'static str, &'static str); 7],
+    [(&'static str, &'static str); 9],
 ) {
     match locale {
         UiLocale::ZhCn => (
@@ -189,6 +217,8 @@ fn page_copy(
             if enabled { "关闭台前调度" } else { "开启台前调度" },
             [
                 ("台前调度状态", "接管桌面窗口分组与最小化仲裁，避免重复 Dock 磁贴"),
+                ("侧栏窗口缩略图", "在侧栏卡片上渲染窗口画面预览，关闭后仅显示磨砂图标以节省内存"),
+                ("实时刷新缩略图", "持续更新可见侧栏窗口预览；关闭后在收起时保留静态快照以降低显存与功耗"),
                 ("显示最近使用的 App 侧栏", "在显示器外侧显示 3D 透视最近窗口组"),
                 ("点击壁纸显示桌面", "轻点空白桌面临时收起当前舞台并展示桌面图标"),
                 ("同应用窗口分组", "控制同一应用的新窗口是合并到同组还是逐个展示"),
@@ -203,6 +233,8 @@ fn page_copy(
             if enabled { "關閉幕前調度" } else { "開啟幕前調度" },
             [
                 ("幕前調度狀態", "接管桌面視窗分組與最小化仲裁，避免重複 Dock 磚塊"),
+                ("側欄視窗縮圖", "在側欄卡片上算繪視窗畫面預覽，關閉後僅顯示霧面圖示以節省記憶體"),
+                ("即時更新縮圖", "持續更新可見側欄視窗預覽；關閉後於收起時保留靜態快照以降低顯存與耗電"),
                 ("顯示最近使用的 App 側欄", "在螢幕外側顯示 3D 透視最近視窗組"),
                 ("點擊背景顯示桌面", "輕點空白桌面暫時收起目前舞台並顯示桌面圖示"),
                 ("同應用程式視窗分組", "控制同一應用程式的新視窗是一併顯示或逐個顯示"),
@@ -223,6 +255,14 @@ fn page_copy(
                 (
                     "Stage Manager Status",
                     "Arbitrates window minimize flights and suppresses duplicate Dock tiles",
+                ),
+                (
+                    "Sidebar Window Thumbnails",
+                    "Render real window previews on sidebar cards; disable for frosted icon cards",
+                ),
+                (
+                    "Live Thumbnail Updates",
+                    "Keep live WGC capture running for visible sidebar cards instead of static snapshots",
                 ),
                 (
                     "Recent Apps Sidebar",

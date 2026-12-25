@@ -498,7 +498,27 @@ pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: 
     }
 
     if state.context_menu.open {
+        if ev.key == Key::Function(5) && !ctrl && !alt && !shift {
+            state.dismiss_popups();
+            state.dispatch(FilesAction::FileOp(FilesFileOpAction::CloseContextMenu));
+            state.dispatch(FilesAction::Nav(FilesNavAction::Refresh(pane)));
+            return true;
+        }
         return handle_context_shortcut(state, ev);
+    }
+
+    // `F5` refreshes the active pane unless a modal dialog, path editor, or inline rename is active.
+    if ev.key == Key::Function(5)
+        && !ctrl
+        && !alt
+        && !shift
+        && !state.path_bar_editing
+        && state.inline_rename_path.is_none()
+        && matches!(state.dialog, FilesDialogState::None)
+    {
+        state.dismiss_popups();
+        state.dispatch(FilesAction::Nav(FilesNavAction::Refresh(pane)));
+        return true;
     }
 
     // Do not hijack typing keys when a text input is focused.
@@ -546,6 +566,11 @@ pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: 
                 return true;
             }
             false
+        }
+        Key::Function(5) => {
+            state.dismiss_popups();
+            state.dispatch(FilesAction::Nav(FilesNavAction::Refresh(pane)));
+            true
         }
         Key::Delete => {
             state.dispatch(FilesAction::FileOp(FilesFileOpAction::DeleteSelected {
@@ -749,6 +774,11 @@ fn handle_ctrl_shortcut(
         }
         'v' => {
             state.dispatch(FilesAction::FileOp(FilesFileOpAction::Paste(pane)));
+            true
+        }
+        'r' if !shift => {
+            state.dismiss_popups();
+            state.dispatch(FilesAction::Nav(FilesNavAction::Refresh(pane)));
             true
         }
         'f' => {

@@ -28,6 +28,7 @@ pub mod surface_material;
 pub mod toast_banner;
 pub mod tokens;
 pub mod tray_strip;
+pub mod tray_strip_island;
 pub mod update_prompt;
 pub mod widget_renderer;
 pub mod win_controls;
@@ -47,7 +48,7 @@ pub use apps_launcher::{
     LauncherToolbarAction,
     START_MENU_FOOTER_HEIGHT_DIP, StartMenuAction, StartMenuActionCallback,
     StartMenuSearchActionCallback, StartMenuSearchSyncCallback, StartMenuViewMode,
-    StartMenuViewModeCallback, StartSearchAction, StartSearchItem, StartSearchResultKind,
+    StartMenuGroupRenameCallback, StartMenuViewModeCallback, StartSearchAction, StartSearchItem, StartSearchResultKind,
     StartSearchScope, apps_launcher_view,
 };
 pub use dock::{
@@ -176,6 +177,10 @@ pub use popover::{
     PopoverSubmenuChangedCallback, PopoverWidgetDragEvent, PopoverWidgetDragSource, RgbaImage,
     STACK_EDITOR_HEIGHT_DIP, STACK_EDITOR_WIDTH_DIP, StackEditorAction, StackEditorEntryView,
     StackEditorState, StageManagerCcState, NC_ACCESSORY_STRIP_HEIGHT_DIP,
+    TRAY_OVERFLOW_CORNER_RADIUS_DIP, TRAY_OVERFLOW_GAP_DIP, TRAY_OVERFLOW_MAX_PER_ROW,
+    TRAY_OVERFLOW_PAD_X_DIP, TRAY_OVERFLOW_PAD_Y_DIP, TRAY_OVERFLOW_SLOT_H_DIP,
+    TRAY_OVERFLOW_SLOT_W_DIP, TrayOverflowClickCallback, TrayOverflowItem,
+    compute_tray_overflow_size_dip, tray_overflow_slot_rect_dip,
     WIDGET_GALLERY_HEIGHT_DIP, WIDGET_GALLERY_WIDTH_DIP, WIDGET_INSPECTOR_HEIGHT_DIP,
     WIDGET_INSPECTOR_WIDTH_DIP, WIDGET_SETTINGS_HEIGHT_DIP, WIDGET_SETTINGS_WIDTH_DIP,
     WIFI_BARS_1_ICON, WIFI_BARS_2_ICON, WIFI_BARS_3_ICON, WIFI_OFF_SLASH_ICON,
@@ -214,7 +219,8 @@ pub use state::{
     MenuBarCallbacks, MenuBarNetworkIconState, MenuBarPopoverTrigger, MenuBarState,
     MenuBarTriggerAnchors, MenuBarTriggerKind, NetworkHoverCallback, PopoverTriggerCallback,
     RecycleBinClickCallback,
-    RecycleBinViewState, ShellAction, TrayClickCallback, TrayClickEvent, TrayDragCaptureCallback,
+    RecycleBinViewState, ShellAction, TrayClickCallback, TrayClickEvent,
+    TrayCollectionClickCallback, TrayCollectionRectCallback, TrayDragCaptureCallback,
     TrayExpandCallback, TrayHoverCallback, TrayIconViewItem, TrayPixelCache,
     TrayPointerMoveCallback, TrayRectCallback, TrayReorderCallback, TrayRuntimeKey,
     TraySlotCacheKey, TrayTooltipHardHideCallback, VolumeHudState, VolumeScrollCallback, dock_poll,
@@ -315,3 +321,9 @@ pub use tray_strip::{
     compute_tray_drag_preview_layout, compute_tray_drag_target, compute_tray_strip_geometry,
     should_activate_tray_drag,
 };
+pub use tray_strip_island::{
+    TrayCollectionSplit, attach_icon_collection_button,
+    compute_dual_zone_tray_geometry_avoiding_island, place_slot_skipping_island,
+    split_tray_for_icon_collection,
+};
+pub use nano_config::TrayIslandAvoidanceMode;

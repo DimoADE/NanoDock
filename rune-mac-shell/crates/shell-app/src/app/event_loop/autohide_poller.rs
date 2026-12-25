@@ -34,6 +34,7 @@ use super::fullscreen_peek::{
     tick_primary_menubar_fullscreen, tick_secondary_menubars_fullscreen,
 };
 use super::screenshot_yield::ScreenshotYieldController;
+use super::tray_overflow_hover::{TrayOverflowTickCtx, tick_tray_overflow_hover};
 use super::window_ecology::WindowEcologyState;
 use super::window_fan_hover::{WindowFanTickCtx, tick_window_fan_hover};
 
@@ -514,6 +515,13 @@ fn tick_dock_and_overlay_surfaces(
         popovers: &svc.popovers,
     });
 
+    let tray_overflow_active = tick_tray_overflow_hover(&TrayOverflowTickCtx {
+        now_ms,
+        cursor_opt: frame.cursor_opt,
+        runtime: &svc.runtime,
+        popovers: &svc.popovers,
+    });
+
     state.last_cursor = frame.cursor_opt;
     let any_active_motion =
         is_migrating || mb_fs_active || dock_res.active_motion || sec_active;
@@ -529,6 +537,7 @@ fn tick_dock_and_overlay_surfaces(
         || dock_res.dock_drag_active
         || dock_res.dock_hold_visible
         || fan_hover_active
+        || tray_overflow_active
         || pending_mm_reconcile
         || state.dock_state.pointer_monitor.is_some()
         || state.corners.is_armed();
@@ -575,7 +584,18 @@ fn sync_desktop_widgets_click_through(
     for (surf_key, wake, handle_opt) in surfaces {
         let monitor_fs =
             fullscreen_monitors.contains(&surf_key) || game_monitor == Some(surf_key);
-        wake.set_fullscreen_suspended(monitor_fs);
+        let fs_changed = wake.set_fullscreen_suspended(monitor_fs);
+        if fs_changed
+            && let Some(ref handle) = handle_opt
+        {
+            handle.update_if(move |st, tx| {
+                let changed = st.set_occluded(monitor_fs);
+                if changed {
+                    tx.wake_after(Duration::ZERO);
+                }
+                changed
+            });
+        }
         let hitting = wake.sync_click_through_from_live_cursor(
             cursor_opt,
             mouse_button_down,

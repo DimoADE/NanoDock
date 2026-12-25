@@ -570,6 +570,11 @@ fn handle_update_telemetry_tick(
     let locale_or_appearance_changed = prev.locale != tel.locale
         || prev.dark_mode != tel.dark_mode
         || prev.reduce_transparency != tel.reduce_transparency;
+    let minute_changed = prev.year != tel.year
+        || prev.month != tel.month
+        || prev.day != tel.day
+        || prev.hour != tel.hour
+        || prev.minute != tel.minute;
     let media_changed = prev.media_title != tel.media_title
         || prev.media_artist != tel.media_artist
         || prev.media_playing != tel.media_playing;
@@ -590,13 +595,22 @@ fn handle_update_telemetry_tick(
             }
             continue;
         }
-        if !active {
-            continue;
-        }
         let Some(compiled) = slot.compiled.as_ref() else {
             continue;
         };
         let perms = &compiled.manifest.permissions;
+        let has_time = perms.iter().any(|p| p == "time");
+        if minute_changed && has_time {
+            if active {
+                ids_to_tick.push(id);
+            } else {
+                slot.dirty_eval = true;
+            }
+            continue;
+        }
+        if !active {
+            continue;
+        }
         let has_media = perms.iter().any(|p| p == "media.control");
         let has_audio = perms.iter().any(|p| p == "audio.control");
         let has_clip = perms.iter().any(|p| p == "clipboard.summary");
@@ -611,7 +625,7 @@ fn handle_update_telemetry_tick(
             || has_audio
             || has_clip
             || perms.iter().any(|p| p == "sys.metrics")
-            || (slot.last_refresh_secs <= 2 && perms.iter().any(|p| p == "time"));
+            || (slot.last_refresh_secs <= 2 && has_time);
         let cadence = Duration::from_secs(slot.last_refresh_secs.max(1));
         let cadence = if slot.last_refresh_secs <= 5 {
             cadence.saturating_sub(Duration::from_millis(120))
@@ -1022,5 +1036,68 @@ mod tests {
             Instant::now() - Duration::from_secs(600);
         handle_update_telemetry_tick(&mut state, tel, &mut batch);
         assert_ne!(state.instances[&1].wake_seq, first_wake);
+    }
+
+    #[test]
+    fn clock_calendar_updates_immediately_when_telemetry_minute_advances() {
+        let mut state = WorkerState::new(
+            Arc::new(SwrNetService::new_headless()),
+            Arc::new(WidgetKvStore::in_memory()),
+            false,
+            Arc::new(|_| {}),
+        );
+        let initial_tel = Arc::new(HostTelemetrySnapshot {
+            year: 2026,
+            month: 12,
+            day: 25,
+            hour: 16,
+            minute: 27,
+            second: 10,
+            ..HostTelemetrySnapshot::default()
+        });
+        state.telemetry = Arc::clone(&initial_tel);
+        state.active_instances = Some(HashSet::from([10]));
+        let mut batch = Vec::new();
+        mount_instance(
+            &mut state,
+            WidgetMountSpec {
+                instance_id: 10,
+                widget_id: "clock_calendar".into(),
+                script_path: PathBuf::new(),
+                size: WidgetSize::AccRect,
+                settings: BTreeMap::new(),
+            },
+            &mut batch,
+        );
+        assert!(!batch.is_empty());
+        assert_eq!(state.instances[&10].last_refresh_secs, 60);
+
+        // Same minute tick does NOT re-evaluate a 60s minute clock.
+        batch.clear();
+        let same_minute = Arc::new(HostTelemetrySnapshot {
+            second: 25,
+            ..(*initial_tel).clone()
+        });
+        handle_update_telemetry_tick(&mut state, same_minute, &mut batch);
+        assert!(batch.is_empty());
+
+        // Minute rollover (or reopening NC after being closed) MUST immediately re-evaluate.
+        let next_minute = Arc::new(HostTelemetrySnapshot {
+            hour: 17,
+            minute: 12,
+            second: 0,
+            ..(*initial_tel).clone()
+        });
+        handle_update_telemetry_tick(&mut state, next_minute, &mut batch);
+        assert_eq!(
+            batch.len(),
+            1,
+            "clock_calendar must re-evaluate immediately on minute change instead of waiting 60s"
+        );
+        let rendered = format!("{:?}", batch[0].tree);
+        assert!(
+            rendered.contains("17:12"),
+            "expected updated time 17:12 in clock tree, got: {rendered}"
+        );
     }
 }

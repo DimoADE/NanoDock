@@ -7,7 +7,7 @@ use shell_win32::is_window_minimized;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 
 use crate::os_services::live_window_capture::{
-    AcquiredWgcFrame, LiveWindowCapture, check_frame_has_visible_content,
+    AcquiredWgcFrame, LiveWindowCapture, check_frame_has_painted_content,
 };
 use crate::os_services::thread_pool::submit_mta;
 
@@ -152,6 +152,10 @@ pub(super) fn poll_fresh_visible_frame_lease<F, T>(
     } else {
         HandoffFrameVerdict::FreshVisible
     };
+    if verdict == HandoffFrameVerdict::BlankFreshFrame {
+        drop(frame);
+        return (None, verdict);
+    }
     (lease(frame), verdict)
 }
 
@@ -323,7 +327,7 @@ impl LiveCaptureSlot {
             |frame| {
                 frame.texture().ok().is_some_and(|tex| {
                     let (w, h) = frame.content_size();
-                    check_frame_has_visible_content(device, ctx, &tex, w, h)
+                    check_frame_has_painted_content(device, ctx, &tex, w, h)
                 })
             },
             |frame| {
@@ -363,7 +367,7 @@ impl LiveCaptureSlot {
             |frame| {
                 frame.texture().ok().is_some_and(|tex| {
                     let (w, h) = frame.content_size();
-                    check_frame_has_visible_content(device, ctx, &tex, w, h)
+                    check_frame_has_painted_content(device, ctx, &tex, w, h)
                 })
             },
         )
@@ -400,7 +404,7 @@ impl LiveCaptureSlot {
                 }
                 frame.texture().ok().is_some_and(|tex| {
                     let (w, h) = frame.content_size();
-                    check_frame_has_visible_content(device, ctx, &tex, w, h)
+                    check_frame_has_painted_content(device, ctx, &tex, w, h)
                 })
             },
             |frame| {

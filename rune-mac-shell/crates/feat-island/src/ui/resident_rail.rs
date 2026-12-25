@@ -286,7 +286,7 @@ fn vslot_bluetooth(s: &NanoIslandState, lbl: &'static str, palette: &IslandPalet
         vslot_badge(
             "island-vslot-bt",
             lbl,
-            icon(&MacIcon::HEADPHONES_BT, 11.5).color(tint),
+            icon(super::pages::devices::wireless_device_icon(dev), 11.5).color(tint),
             tnum_text(pct, 10.5, 600.0, tint),
             palette,
         )

@@ -48,12 +48,12 @@ fn handle_change(
                 apply_locale_everywhere(*locale, rt, pop, spot);
             }
         }
-        Change::Set(Label::Stage, v) => {
-            if let Some(stage) = rt.stage_manager_handle()
-                && stage.is_enabled() != (v != 0)
-            {
-                stage.toggle_enabled();
-            }
+        Change::Set(label, v)
+            if crate::state::settings_pages::stage_pages::is_stage_manager_setting(label) =>
+        {
+            crate::state::settings_pages::stage_pages::handle_stage_manager_setting_change(
+                label, v, rt,
+            );
         }
         Change::ToggleTray(id, on) => {
             rt.set_tray_pinned(&id, on);
@@ -222,11 +222,15 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
 fn handled_by_window(change: &Change) -> bool {
     matches!(
         change,
-        Change::Set(
-            Label::Language | Label::Stage | Label::WidgetMono | Label::Widgets
-                | Label::MonitorAdminAuthorization,
-            _
-        ) | Change::ToggleTray(..)
+        Change::Set(label, _)
+            if matches!(
+                label,
+                Label::Language | Label::WidgetMono | Label::Widgets
+                    | Label::MonitorAdminAuthorization
+            ) || crate::state::settings_pages::stage_pages::is_stage_manager_setting(*label)
+    ) || matches!(
+        change,
+        Change::ToggleTray(..)
             | Change::ConfigureAccessory(_)
             | Change::Command(
                 Label::NotificationSettings
@@ -320,6 +324,21 @@ const SETTINGS_SCENES: &[SettingsScene] = &[
         s.query = rune::TextEdit::new("模糊");
     }),
     ("settings-dock-menu", |s: &mut SettingsState| s.page = 16),
+    ("settings-stage-manager-light", |s| {
+        s.page = settings_window::PAGE_DOCK_STAGE_MANAGER;
+        s.data.dark = false;
+        s.data.reduce_transparency = false;
+    }),
+    ("settings-stage-manager-dark", |s| {
+        s.page = settings_window::PAGE_DOCK_STAGE_MANAGER;
+        s.data.dark = true;
+        s.data.reduce_transparency = false;
+    }),
+    ("settings-stage-manager-rt", |s| {
+        s.page = settings_window::PAGE_DOCK_STAGE_MANAGER;
+        s.data.dark = true;
+        s.data.reduce_transparency = true;
+    }),
     ("settings-menu", |s: &mut SettingsState| s.page = 2),
     ("settings-launcher", |s: &mut SettingsState| s.page = 3),
     ("settings-corners", |s: &mut SettingsState| s.page = 4),

@@ -94,6 +94,8 @@ impl PopoverState {
     /// `self.content` variant identity.
     pub fn clear_cached_textures(&mut self) {
         self.active_runtime.clear_cached_textures();
+        self.tray_overflow_icons.clear();
+        self.tray_overflow_icon_sigs.clear();
         if let PopoverContent::WidgetGallery(gal) = &mut self.content {
             gal.preview_cache.clear();
             gal.active_drag = None;
@@ -286,6 +288,52 @@ impl PopoverState {
             } else {
                 rt.icons.remove(&item.full_path);
                 rt.icon_sigs.remove(&item.full_path);
+            }
+        }
+    }
+
+    pub(crate) fn sync_tray_overflow_icons(&mut self) {
+        let PopoverContent::TrayOverflow { ref items, .. } = self.content else {
+            self.tray_overflow_icons.clear();
+            self.tray_overflow_icon_sigs.clear();
+            return;
+        };
+        let mut live_ids: HashSet<&str> = HashSet::with_capacity(items.len());
+        for item in items {
+            if !item.is_blank_frame && item.icon.as_ref().is_some_and(RgbaImage::is_valid) {
+                live_ids.insert(item.id.as_str());
+            }
+        }
+        self.tray_overflow_icons
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.tray_overflow_icon_sigs
+            .retain(|k, _| live_ids.contains(k.as_str()));
+
+        for item in items {
+            if item.is_blank_frame {
+                continue;
+            }
+            let Some(ref img) = item.icon else {
+                continue;
+            };
+            if !img.is_valid() {
+                continue;
+            }
+            let sig = rgba_image_sig(img);
+            if self.tray_overflow_icon_sigs.get(&item.id) == Some(&sig)
+                && self.tray_overflow_icons.contains_key(&item.id)
+            {
+                continue;
+            }
+            let px = self
+                .tray_overflow_icons
+                .entry(item.id.clone())
+                .or_default();
+            if load_straight_rgba(px, img.width, img.height, img.rgba.clone()) {
+                self.tray_overflow_icon_sigs.insert(item.id.clone(), sig);
+            } else {
+                self.tray_overflow_icons.remove(&item.id);
+                self.tray_overflow_icon_sigs.remove(&item.id);
             }
         }
     }

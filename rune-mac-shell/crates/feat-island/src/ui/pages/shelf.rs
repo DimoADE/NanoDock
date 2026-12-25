@@ -234,44 +234,101 @@ fn render_shelf_file_card(
         .child(render_shelf_card_actions(idx, entry, locale, palette))
 }
 
-/// Renders the dedicated NanoIsland v3 File Drop Shelf page.
-pub fn render_shelf_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
-    let snap = &s.hub.shelf;
-    let locale = s.locale;
-
-    let body = if snap.files.is_empty() {
-        col()
-            .key("island-shelf-empty")
-            .w_full()
-            .grow(1.0)
-            .px(12.0)
-            .py(12.0)
-            .gap(5.0)
-            .center()
-            .child(icon(&MacIcon::SHELF_TRAY, 20.0).color(palette.accent_hud))
-            .child(
-                text(loc4(
+fn render_shelf_empty_state(
+    locale: UiLocale,
+    drag_hover: bool,
+    palette: &IslandPalette,
+) -> El {
+    let mut empty = col()
+        .key("island-shelf-empty")
+        .w_full()
+        .grow(1.0)
+        .px(12.0)
+        .py(12.0)
+        .gap(5.0)
+        .radius(12.0)
+        .continuous_corners()
+        .center();
+    if drag_hover {
+        empty = empty
+            .fill(palette.accent_hud.alpha(0.14))
+            .border(1.5, palette.accent_hud.alpha(0.75));
+    }
+    empty
+        .child(icon(&MacIcon::SHELF_TRAY, 20.0).color(palette.accent_hud))
+        .child(
+            text(if drag_hover {
+                loc4(
+                    locale,
+                    "松开即可暂存到暂存架",
+                    "放開即可暫存至暫存架",
+                    "放開即可暫存至暫存架",
+                    "Release to stage in Drop Shelf",
+                )
+            } else {
+                loc4(
                     locale,
                     "将文件拖入灵动岛即可暂存",
                     "將檔案拖入動態島即可暫存",
                     "將檔案拖入動態島即可暫存",
                     "Drop files into NanoIsland to stage",
-                ))
-                .font(TextStyle::new(11.5, 600.0))
-                .color(palette.text_primary),
-            )
-            .child(
-                text(loc4(
-                    locale,
-                    "移除暂存不删源文件 · 支持打包 ZIP / OCR / 桌面贴图",
-                    "移除暫存不刪來源檔 · 支援 ZIP / OCR / 桌面釘圖",
-                    "移除暫存不刪原檔 · 支援 ZIP / OCR / 桌面貼圖",
-                    "Removing keeps originals · ZIP, OCR & Pin ready",
-                ))
-                .font(TextStyle::new(10.0, 480.0))
-                .color(palette.text_muted)
-                .truncate(),
-            )
+                )
+            })
+            .font(TextStyle::new(11.5, 600.0))
+            .color(if drag_hover {
+                palette.accent_hud
+            } else {
+                palette.text_primary
+            }),
+        )
+        .child(
+            text(loc4(
+                locale,
+                "移除暂存不删源文件 · 支持打包 ZIP / OCR / 桌面贴图",
+                "移除暫存不刪來源檔 · 支援 ZIP / OCR / 桌面釘圖",
+                "移除暫存不刪原檔 · 支援 ZIP / OCR / 桌面貼圖",
+                "Removing keeps originals · ZIP, OCR & Pin ready",
+            ))
+            .font(TextStyle::new(10.0, 480.0))
+            .color(palette.text_muted)
+            .truncate(),
+        )
+}
+
+fn render_shelf_drop_banner(locale: UiLocale, palette: &IslandPalette) -> El {
+    row()
+        .key("island-shelf-drop-banner")
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(5.0)
+        .radius(8.0)
+        .continuous_corners()
+        .fill(palette.accent_hud.alpha(0.14))
+        .border(1.0, palette.accent_hud.alpha(0.72))
+        .center()
+        .child(icon(&MacIcon::SHELF_TRAY, 12.0).color(palette.accent_hud))
+        .child(
+            text(loc4(
+                locale,
+                "松开即可添加到暂存架",
+                "放開即可加入暫存架",
+                "放開即可加入暫存架",
+                "Release to add to Drop Shelf",
+            ))
+            .font(TextStyle::new(10.5, 600.0))
+            .color(palette.accent_hud),
+        )
+}
+
+/// Renders the dedicated NanoIsland v3 File Drop Shelf page.
+pub fn render_shelf_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
+    let snap = &s.hub.shelf;
+    let locale = s.locale;
+    let drag_hover = s.file_drag_hovering;
+
+    let body = if snap.files.is_empty() {
+        render_shelf_empty_state(locale, drag_hover, palette)
     } else {
         let visible: Vec<&ShelfFileEntry> = snap.files.iter().take(MAX_VISIBLE_SHELF_SLOTS).collect();
         let mut grid = col().key("island-shelf-slots").w_full().gap(4.0);
@@ -307,8 +364,13 @@ pub fn render_shelf_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(6.0)
-        .child(render_top_bar(snap, locale, palette))
-        .child(body);
+        .child(render_top_bar(snap, locale, palette));
+
+    if drag_hover && !snap.files.is_empty() {
+        root = root.child(render_shelf_drop_banner(locale, palette));
+    }
+
+    root = root.child(body);
 
     if let Some(feedback) = snap.last_feedback.as_deref().map(str::trim)
         && !feedback.is_empty()

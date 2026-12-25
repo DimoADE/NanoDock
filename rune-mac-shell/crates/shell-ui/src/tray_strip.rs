@@ -128,6 +128,12 @@ pub struct TrayStripGeometry {
     pub empty_collapsible_zone: Option<[f32; 4]>,
     /// Guaranteed `22.0 DIP` empty drop-target rect on the right of `│` when pinned has `0` items.
     pub empty_pinned_zone: Option<[f32; 4]>,
+    /// Optional `[ ⊞ ]` Icon Collection button rect when `TrayIslandAvoidanceMode::IconCollection`
+    /// collects overflowing tray icons near NanoIsland.
+    pub collection_btn: Option<[f32; 4]>,
+    /// Relative `[left, right]` horizontal exclusion span of NanoIsland (`tray_right_edge = 0.0`)
+    /// when `TrayIslandAvoidanceMode::SkipIsland` actively skipped across the island.
+    pub island_skip_rel: Option<[f32; 2]>,
     pub chevron: Option<[f32; 4]>,
     pub pinned: Vec<[f32; 4]>,
     pub overflow: Vec<[f32; 4]>,
@@ -304,6 +310,8 @@ pub fn compute_dual_zone_tray_geometry_ex(
         divider_slot,
         empty_collapsible_zone,
         empty_pinned_zone,
+        collection_btn: None,
+        island_skip_rel: None,
         chevron,
         pinned,
         overflow,

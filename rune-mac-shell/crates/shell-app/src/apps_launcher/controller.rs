@@ -406,6 +406,15 @@ impl AppsLauncherController {
             state.sort_mode = sort_mode;
             state.scroll_mode = scroll_mode;
             state.view_mode = shell_ui::StartMenuViewMode::from_pref(preferences.start_menu_view_mode);
+            let group_names = preferences
+                .start_menu_group_names
+                .iter()
+                .filter_map(|(k, v)| {
+                    let cat = AppsLauncherCategory::from_str_lossy(k);
+                    (cat != AppsLauncherCategory::All).then(|| (cat, v.clone()))
+                })
+                .collect();
+            state.set_category_group_names(group_names);
             state.classic = classic_state;
             if let Some((tiles, edit)) = floating_layout {
                 state.set_floating_layout(tiles, Some(edit));

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use rune::{Anim, Color, El, ScrollFade, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Anim, Color, El, ScrollFade, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
 
 use crate::apps_launcher_classic::{LaunchpadGlassRole, launchpad_glass};
 use crate::colors::{accent_blue, accent_blue_for};
@@ -135,7 +135,7 @@ fn build_launchpad_category_folder_tile(
     slot_idx: usize,
     ctx: &LauncherThemeCtx,
 ) -> El {
-    let cat_label = cat.label(s.locale);
+    let cat_label = s.category_group_display_name(cat);
     let col_idx = slot_idx % GROUPED_FOLDER_COLS;
     let row_idx = slot_idx / GROUPED_FOLDER_COLS;
     let vp_w = APPS_LAUNCHER_WIDTH_DIP - APPS_LAUNCHER_PADDING_DIP * 2.0;
@@ -147,7 +147,7 @@ fn build_launchpad_category_folder_tile(
     col()
         .key(format!("start-cat-folder-{}", cat.as_str()))
         .role("button")
-        .label(cat_label)
+        .label(cat_label.clone())
         .size(GROUPED_TILE_W, GROUPED_TILE_H)
         .py(6.0)
         .gap(6.0)
@@ -158,6 +158,10 @@ fn build_launchpad_category_folder_tile(
         .hit()
         .on_press(move |state: &mut AppsLauncherState, tx: &mut Tx| {
             state.open_category_group(cat, origin_offset);
+            tx.wake_after(Duration::ZERO);
+        })
+        .on_secondary_press(move |state: &mut AppsLauncherState, _, tx: &mut Tx| {
+            state.open_category_group_for_rename(cat, origin_offset);
             tx.wake_after(Duration::ZERO);
         })
         .child(launchpad_style_folder_preview(
@@ -365,6 +369,37 @@ pub(super) fn build_grouped_folder_overlay(
         ctx,
     );
 
+    let title_w = (panel_w - PAD * 2.0).min(280.0);
+    let title_bg = if s.category_group_title.focused {
+        if ctx.dark {
+            Color::WHITE.alpha(0.10)
+        } else {
+            Color::BLACK.alpha(0.06)
+        }
+    } else {
+        Color::TRANSPARENT
+    };
+    let caret_blue = accent_blue_for(ctx.dark);
+    let title_input = text_input(&s.category_group_title, TextStyle::new(17.0, 620.0))
+        .key("start-group-folder-name")
+        .label(cat.label(s.locale))
+        .single_line()
+        .w(title_w)
+        .h(28.0)
+        .px(10.0)
+        .radius(8.0)
+        .continuous_corners()
+        .fill(title_bg)
+        .hover(ctx.hover_bg)
+        .align(rune::Align::Center)
+        .color(ctx.primary)
+        .caret(caret_blue, caret_blue.alpha(0.32))
+        .placeholder(cat.label(s.locale), ctx.muted)
+        .on_edit(|state: &mut AppsLauncherState| &mut state.category_group_title)
+        .on_submit(move |state: &mut AppsLauncherState, _| {
+            state.commit_category_group_rename(cat);
+        });
+
     let panel_body = launchpad_glass(
         col()
             .key("start-group-folder-panel")
@@ -372,19 +407,13 @@ pub(super) fn build_grouped_folder_overlay(
             .size(panel_w, panel_h)
             .padding(PAD)
             .gap(10.0)
-            .radius(24.0),
+            .radius(24.0)
+            .hit(),
         s,
         ctx.scale,
         LaunchpadGlassRole::FolderPanel,
     )
-    .child(
-        row().w_full().h(28.0).center().child(
-            text(cat.label(s.locale))
-                .font(TextStyle::new(17.0, 620.0))
-                .align(rune::Align::Center)
-                .color(ctx.primary),
-        ),
-    )
+    .child(row().w_full().h(28.0).center().child(title_input))
     .child(
         el().key("start-group-folder-scroll")
             .w_full()
@@ -442,6 +471,55 @@ fn bucket_letter_for_title(title: &str) -> char {
     }
 }
 
+fn build_list_right_index_rail(
+    bucket_offsets: Vec<(char, f32)>,
+    vp_h: f32,
+    ctx: &LauncherThemeCtx,
+) -> El {
+    let count = bucket_offsets.len().max(1);
+    let rail_inner_h = (vp_h - 12.0).max(120.0);
+    let pill_h = (rail_inner_h / count as f32).clamp(10.5, 17.0);
+    let letter_font = if pill_h < 13.0 { 9.0 } else { 10.0 };
+    let rail_bg = if ctx.dark {
+        Color::WHITE.alpha(0.05)
+    } else {
+        Color::BLACK.alpha(0.04)
+    };
+    let mut jump_bar = col()
+        .key("start-list-jump-bar")
+        .w(22.0)
+        .h_full()
+        .py(4.0)
+        .center()
+        .radius(11.0)
+        .continuous_corners()
+        .fill(rail_bg)
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT);
+    for (letter, target_y) in bucket_offsets {
+        let label = letter.to_string();
+        let pill = row()
+            .key(format!("start-list-jump-{letter}"))
+            .role("button")
+            .label(label.clone())
+            .w(18.0)
+            .h(pill_h)
+            .center()
+            .radius(4.5)
+            .hover(ctx.hover_bg)
+            .hit()
+            .on_press(move |_state: &mut AppsLauncherState, tx: &mut Tx| {
+                tx.scroll_to_instant(START_LIST_SCROLL_KEY, 0.0, target_y);
+            })
+            .child(
+                text(label)
+                    .font(TextStyle::new(letter_font, 640.0))
+                    .color(accent_blue_for(ctx.dark)),
+            );
+        jump_bar = jump_bar.child(pill);
+    }
+    jump_bar
+}
+
 /// Renders the A–Z / alphabetical single-column List view for Nano Start Menu.
 pub(super) fn build_list_view(s: &AppsLauncherState, ctx: &LauncherThemeCtx) -> El {
     let visible = s.visible_apps();
@@ -474,38 +552,22 @@ pub(super) fn build_list_view(s: &AppsLauncherState, ctx: &LauncherThemeCtx) -> 
         }
     }
 
-    let mut jump_bar = row()
-        .key("start-list-jump-bar")
-        .w_full()
-        .h(22.0)
-        .gap(2.0)
-        .center_y()
-        .hover_motion_within(Anim::INSTANT, Anim::INSTANT);
-    for &(letter, _) in &buckets {
-        let target_key = format!("start-list-sec-{letter}");
-        let pill = row()
-            .key(format!("start-list-jump-{letter}"))
-            .role("button")
-            .h(20.0)
-            .px(5.0)
-            .center()
-            .radius(5.0)
-            .hover(ctx.hover_bg)
-            .hit()
-            .on_press(move |_state: &mut AppsLauncherState, tx: &mut Tx| {
-                tx.scroll_into_view_in(START_LIST_SCROLL_KEY, target_key.clone());
-            })
-            .child(
-                text(letter.to_string())
-                    .font(TextStyle::new(10.5, 620.0))
-                    .color(accent_blue_for(ctx.dark)),
-            );
-        jump_bar = jump_bar.child(pill);
+    const LIST_SECTION_H: f32 = 22.0;
+    const LIST_ROW_H: f32 = 36.0;
+    const LIST_GAP: f32 = 2.0;
+
+    let mut bucket_offsets: Vec<(char, f32)> = Vec::with_capacity(buckets.len());
+    let mut running_y = 0.0_f32;
+    for (letter, items) in &buckets {
+        bucket_offsets.push((*letter, running_y));
+        running_y += LIST_SECTION_H + LIST_GAP;
+        running_y += items.len() as f32 * (LIST_ROW_H + LIST_GAP);
     }
+    let jump_bar = build_list_right_index_rail(bucket_offsets, s.grid_viewport_height_dip(), ctx);
 
     let mut list_col = col()
         .w_full()
-        .gap(2.0)
+        .gap(LIST_GAP)
         .pb(6.0)
         .hover_motion_within(Anim::INSTANT, Anim::INSTANT);
     for (letter, items) in buckets {
@@ -521,7 +583,7 @@ pub(super) fn build_list_view(s: &AppsLauncherState, ctx: &LauncherThemeCtx) -> 
             row()
                 .key(format!("start-list-sec-{letter}"))
                 .w_full()
-                .h(22.0)
+                .h(LIST_SECTION_H)
                 .px(6.0)
                 .center_y()
                 .child(
@@ -539,7 +601,7 @@ pub(super) fn build_list_view(s: &AppsLauncherState, ctx: &LauncherThemeCtx) -> 
                 .role("button")
                 .label(item.title.clone())
                 .w_full()
-                .h(36.0)
+                .h(LIST_ROW_H)
                 .px(8.0)
                 .gap(10.0)
                 .center_y()
@@ -578,20 +640,20 @@ pub(super) fn build_list_view(s: &AppsLauncherState, ctx: &LauncherThemeCtx) -> 
         }
     }
 
-    col()
+    row()
         .key("start-menu-list-viewport")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(4.0)
-        .child(jump_bar)
         .child(
             el().key(START_LIST_SCROLL_KEY)
-                .w_full()
                 .grow(1.0)
-                .min_h(0.0)
+                .min_w(0.0)
+                .h_full()
                 .scroll(ScrollSpec::default())
                 .scroll_fade(ScrollFade::feather(14.0))
                 .child(list_col),
         )
+        .child(jump_bar)
 }

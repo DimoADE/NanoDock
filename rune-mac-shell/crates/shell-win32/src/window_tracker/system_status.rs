@@ -574,6 +574,39 @@ pub fn local_utc_offset_secs() -> i32 {
     systemtime_utc_offset_secs(local, utc)
 }
 
+/// Converts a Unix timestamp (seconds since 1970-01-01 00:00:00 UTC) into local civil
+/// `(year, month, day, hour, minute)` using the OS timezone and historical DST rules
+/// (`FileTimeToSystemTime` + `SystemTimeToTzSpecificLocalTime`), matching Windows Explorer.
+pub fn unix_secs_to_local_datetime(unix_secs: i64) -> Option<(u16, u16, u16, u16, u16)> {
+    const WINDOWS_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    let win_secs = u64::try_from(unix_secs.checked_add(WINDOWS_EPOCH_OFFSET_SECS)?).ok()?;
+    let ticks = win_secs.checked_mul(TICKS_PER_SEC)?;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_st = windows::Win32::Foundation::SYSTEMTIME::default();
+    let mut local_st = windows::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: `ft`, `utc_st`, and `local_st` are stack-allocated Win32 structs.
+    unsafe {
+        windows::Win32::System::Time::FileTimeToSystemTime(&ft, &mut utc_st).ok()?;
+        windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime(
+            None,
+            &utc_st,
+            &mut local_st,
+        )
+        .ok()?;
+    }
+    Some((
+        local_st.wYear,
+        local_st.wMonth,
+        local_st.wDay,
+        local_st.wHour,
+        local_st.wMinute,
+    ))
+}
+
 /// Maps local UTC offset (`GetLocalTime` - `GetSystemTime`) to a clean regional city label.
 pub fn local_timezone_city_label() -> &'static str {
     let diff_mins = local_utc_offset_secs() / 60;
@@ -674,6 +707,26 @@ mod tests {
         assert_eq!(
             systemtime_utc_offset_secs(local_minus_10, new_year_utc),
             -10 * 3600
+        );
+    }
+
+    #[test]
+    fn unix_secs_to_local_datetime_matches_os_local_clock_now() {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_secs() as i64;
+        let local_now = unsafe { GetLocalTime() };
+        let (y, m, d, hh, mm) = unix_secs_to_local_datetime(now_unix).expect("valid local time");
+        assert_eq!((y, m, d), (local_now.wYear, local_now.wMonth, local_now.wDay));
+        let converted_mins = i32::from(hh) * 60 + i32::from(mm);
+        let os_mins = i32::from(local_now.wHour) * 60 + i32::from(local_now.wMinute);
+        let delta = (converted_mins - os_mins).abs().min(1440 - (converted_mins - os_mins).abs());
+        assert!(
+            delta <= 1,
+            "converted local time {hh:02}:{mm:02} must match GetLocalTime {:02}:{:02}",
+            local_now.wHour,
+            local_now.wMinute
         );
     }
 }

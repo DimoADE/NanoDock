@@ -484,7 +484,7 @@ fn sync_bt_devices_to_island(
         .map(|d| shell_island_sense::RawWirelessDevice {
             device_id: d.id.clone(),
             name: d.name.clone(),
-            class_of_device: 0,
+            class_of_device: d.class_of_device,
             connected: d.connected,
             battery_percent: d.battery_percent,
             transport_hint: Some(shell_island_core::WirelessTransport::Bluetooth),

@@ -332,6 +332,7 @@ fn page_brand_alias(page: usize) -> &'static str {
         PAGE_ARCHIVE_GENERAL | PAGE_ARCHIVE_ASSOCIATION => "nanoarchive",
         PAGE_APPMGR_GENERAL => "nanoappmanager",
         PAGE_ISLAND_GENERAL | PAGE_ISLAND_APPEARANCE | PAGE_ISLAND_ADVANCED => "nanoisland",
+        PAGE_DOCK_STAGE_MANAGER => "stagemanager stage manager 台前调度",
         _ => "",
     }
 }
@@ -364,6 +365,9 @@ pub(super) fn page_name(page: usize, locale: UiLocale) -> String {
                 NanoIslandGroup.text(locale),
                 PAGES[page].text(locale)
             )
+        }
+        PAGE_DOCK_STAGE_MANAGER => {
+            format!("{} · {}", Dock.text(locale), PAGES[page].text(locale))
         }
         _ => PAGES[page].text(locale).to_owned(),
     }

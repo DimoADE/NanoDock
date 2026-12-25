@@ -30,10 +30,11 @@ pub use host::{
     ISLAND_EXPANDED_SCENE_SIZE_DIP, ISLAND_SCENES, ISLAND_V2_AGENT_ALERT_SCENE_SIZE_DIP,
     ISLAND_V2_EXPANDED_SCENE_SIZE_DIP, ISLAND_VERTICAL_SCENE_SIZE_DIP, IslandAudioBackend,
     IslandAudioSessionSnapshot, IslandAudioVisualizerHandle, IslandAudioWatcherHandle,
-    IslandHostBridge, IslandHostHandle, IslandLaunchOptions, IslandMediaSnapshot, IslandModuleHub,
-    IslandNetworkStatus, IslandOverlayLayout, IslandPluginTreeSet, IslandPowerSample,
-    IslandSceneEntry, LiveActivityBus, MockIslandHostBridge, NanoIslandController,
-    NoopIslandAudioBackend, build_island_app, build_island_window_spec, extract_win32_hwnd,
+    IslandBackdropCaptureHandle, IslandHostBridge, IslandHostHandle, IslandLaunchOptions,
+    IslandMediaSnapshot, IslandModuleHub, IslandNetworkStatus, IslandOpticalLensProbe,
+    IslandOverlayLayout, IslandPluginTreeSet, IslandPowerSample, IslandSceneEntry, LiveActivityBus,
+    MockIslandHostBridge, NanoIslandController, NoopIslandAudioBackend,
+    NoopIslandOpticalLensProbe, build_island_app, build_island_window_spec, extract_win32_hwnd,
     format_volume_hud_payload, island_overlay_window_options, island_widget_instance_id,
     matches_im_app_text, resolve_headless_island_size_dip, wire_callbacks_and_hooks,
 };
@@ -50,6 +51,6 @@ pub use plugins::{
 #[cfg(any(test, feature = "dev-tooling"))]
 pub use ui::populate_demo_island_hub;
 pub use ui::{
-    IslandHudKind, IslandMediaActivity, IslandPhase, IslandSystemHudActivity, NanoIslandState,
-    demo_island_hub_snapshot, register_gallery_island_ui,
+    DetachedIslandState, IslandHudKind, IslandMediaActivity, IslandPhase, IslandSystemHudActivity,
+    NanoIslandState, demo_island_hub_snapshot, register_gallery_island_ui,
 };

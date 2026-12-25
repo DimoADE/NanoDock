@@ -14,16 +14,13 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use nano_config::NanoIslandPreferences;
 use rune::AppHandle;
-use shell_compositor::island_surface::drop_event_paths_as_strings;
-use shell_compositor::{DockSurfaceEvent, DockSurfaceEventHook};
 use shell_island_ai::AiHubService;
 use shell_island_core::{
-    IslandAction, IslandAlertBanner, IslandHubSnapshot, IslandServiceProvider, LiveActivityEntry,
-    ShelfAction, ShelfSubTab, SysPerfSnapshot,
+    IslandAction, IslandAlertBanner, IslandHubSnapshot, LiveActivityEntry, SysPerfSnapshot,
 };
 use shell_island_daily::DailyService;
 use shell_island_mail::MailService;
@@ -56,6 +53,7 @@ pub(super) struct ActiveFlags {
     pub(super) enabled: bool,
     pub(super) media: bool,
     pub(super) shelf: bool,
+    pub(super) shelf_files: bool,
     pub(super) mail: bool,
     pub(super) daily: bool,
     pub(super) ai: bool,
@@ -74,6 +72,7 @@ impl ActiveFlags {
             enabled: on,
             media: on && prefs.show_media_lyrics,
             shelf: on && (prefs.enable_shelf || prefs.enable_clipboard),
+            shelf_files: on && prefs.enable_shelf,
             mail: on && prefs.enable_mail,
             daily: on && (prefs.enable_calendar || prefs.enable_todos || prefs.enable_health),
             ai: on && (prefs.enable_ai_quota || prefs.enable_ai_agents),
@@ -643,86 +642,6 @@ impl IslandModuleHub {
         self.push_snapshot_to_ui();
     }
 
-    /// Switches the Shelf/Clipboard page to the File Drop Shelf tab only if not already active.
-    pub(crate) fn focus_shelf_tab_for_drop(&self) {
-        if self.shelf.snapshot().active_tab != ShelfSubTab::Shelf {
-            let _ = self
-                .shelf
-                .handle_action(&IslandAction::Shelf(ShelfAction::SwitchTab(
-                    ShelfSubTab::Shelf,
-                )));
-            let _ = self.builtin_plugins.shelf.notify_changed();
-            self.push_snapshot_to_ui();
-        }
-    }
-
-    /// Adds dropped file/folder paths into the File Drop Shelf and pushes the refreshed snapshot.
-    pub(crate) fn add_dropped_files(&self, paths: Vec<String>) -> usize {
-        if paths.is_empty() {
-            return 0;
-        }
-        if self.shelf.snapshot().active_tab != ShelfSubTab::Shelf {
-            let _ = self
-                .shelf
-                .handle_action(&IslandAction::Shelf(ShelfAction::SwitchTab(
-                    ShelfSubTab::Shelf,
-                )));
-        }
-        let added = self.shelf.add_files(paths);
-        if added > 0 {
-            let _ = self.builtin_plugins.shelf.notify_changed();
-        }
-        self.push_snapshot_to_ui();
-        added
-    }
-
-    /// Adds dropped paths, opens the Shelf tab, expands NanoIsland, and pushes the snapshot.
-    pub(crate) fn add_dropped_files_and_focus_shelf(&self, paths: Vec<String>) -> usize {
-        let added = self.add_dropped_files(paths);
-        let handle = self
-            .island_handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(h) = handle {
-            h.update(|st, tx| {
-                st.open_page_and_expand("__shelf__");
-                tx.wake_after(Duration::ZERO);
-            });
-        }
-        added
-    }
-
-    /// Builds the `DockSurfaceEventHook` for `IslandSurfaceController`.
-    pub(crate) fn build_surface_event_hook(
-        self: &Arc<Self>,
-        handle: Option<AppHandle<NanoIslandState>>,
-    ) -> DockSurfaceEventHook {
-        let hub = Arc::clone(self);
-        Arc::new(move |ev| match ev {
-            DockSurfaceEvent::PointerLeave => {
-                if let Some(ref h) = handle {
-                    h.update(|st, tx| {
-                        if st.phase == IslandPhase::Expanded {
-                            if st.sync_external_cursor_presence(false, 0.0) {
-                                tx.wake_after(Duration::ZERO);
-                            }
-                        } else {
-                            st.on_ui_hover_leave();
-                        }
-                    });
-                }
-            }
-            DockSurfaceEvent::DropFiles(drop_ev) => {
-                let paths = drop_event_paths_as_strings(&drop_ev);
-                if !paths.is_empty() {
-                    let _ = hub.add_dropped_files_and_focus_shelf(paths);
-                }
-            }
-            _ => {}
-        })
-    }
-
     /// Upserts an external Live Activity ring.
     pub fn push_live_activity(&self, entry: LiveActivityEntry) {
         self.live_activities.upsert_activity(entry);
@@ -838,6 +757,7 @@ impl IslandModuleHub {
 
     #[cfg(test)]
     pub(crate) fn service_running_flags(&self) -> [bool; 5] {
+        use shell_island_core::IslandServiceProvider;
         [
             self.shelf.status().running,
             self.mail.status().running,

@@ -413,36 +413,61 @@ fn start_menu_three_view_modes_and_unified_local_search_render_cleanly() {
     rt.update(|s, _| s.toolbar_menu_open = false);
     rt.frame(1.0 / 60.0);
 
-    // 1. Switch to Grouped (Category) view -> verify Launchpad-style folder tiles + zoom overlay.
+    // 1. Switch to Grouped (Category) view -> verify Launchpad-style folder tiles, zoom overlay,
+    //    and inline editable group title.
     rt.update(|s, _| s.set_view_mode(StartMenuViewMode::Grouped));
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("start-menu-grouped-scroll").is_some());
     assert!(rt.presented("start-cat-folder-system").is_some());
 
     rt.update(|s, _| {
-        s.open_category_group(AppsLauncherCategory::System, [-120.0, 40.0]);
+        s.open_category_group_for_rename(AppsLauncherCategory::System, [-120.0, 40.0]);
         s.snap_open_settled();
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("start-group-folder-overlay").is_some());
     assert!(rt.presented("start-group-folder-panel").is_some());
-    rt.update(|s, _| s.close_category_group());
+    assert!(rt.presented("start-group-folder-name").is_some());
+    rt.update(|s, _| {
+        s.category_group_title.replace_text("系统工具箱");
+        s.close_category_group();
+    });
     rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.category_group_display_name(AppsLauncherCategory::System),
+        "系统工具箱"
+    );
     assert!(rt.presented("start-group-folder-overlay").is_some());
 
-    // 2. Switch to List view -> verify A-Z jump bar and rows.
+    // 2. Switch to List view -> verify right-side A-Z + 中 jump rail and click-to-jump.
     rt.update(|s, _| s.set_view_mode(StartMenuViewMode::List));
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("start-menu-list-viewport").is_some());
-    assert!(rt.presented("start-list-jump-bar").is_some());
+    let list_scroll_pt = rt.find("start-menu-list-scroll").expect("list scroll");
+    let jump_bar_pt = rt.find("start-list-jump-bar").expect("right jump bar");
+    assert!(
+        jump_bar_pt.0 > list_scroll_pt.0,
+        "A-Z/中 jump bar must sit to the right of the list scroll area: {jump_bar_pt:?} vs {list_scroll_pt:?}"
+    );
+    assert!(rt.presented("start-list-jump-中").is_some());
     assert!(rt.presented("start-list-row-app:vscode").is_some());
 
-    // 3. Enter unified local search -> verify scope tabs, left results, right detail pane, keyboard nav.
+    // 3. Enter unified local search -> verify scope tabs, left results, right detail pane,
+    //    hovering another row does NOT hijack Enter from the first result, and keyboard nav works.
     rt.update(|s, _| s.set_query("16gb to mb"));
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("start-search-view").is_some());
     assert!(rt.presented("start-search-scope-tabs").is_some());
     assert!(rt.presented("start-search-detail-pane").is_some());
+    let third_row_pt = rt
+        .find("start-search-row-2-app:vscode")
+        .expect("third search result row");
+    rt.pointer_move(third_row_pt.0, third_row_pt.1);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        rt.state.start_search_selected, 0,
+        "hovering another search row must NOT hijack Enter away from the first result"
+    );
 
     rt.update(|s, _| {
         s.activate_selected();

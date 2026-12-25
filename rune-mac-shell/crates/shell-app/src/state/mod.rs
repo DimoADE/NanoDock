@@ -15,7 +15,7 @@ mod settings_live;
 #[path = "../settings_window/services.rs"]
 mod settings_services;
 #[path = "../settings_window/pages.rs"]
-mod settings_pages;
+pub(crate) mod settings_pages;
 #[path = "../settings_window/shot_settings.rs"]
 mod settings_shot;
 #[path = "../settings_window/data.rs"]
@@ -65,8 +65,10 @@ pub(crate) use optical_bridge::{
 pub(crate) use overlays::{bump_launchpad_layout_cache_epoch, launchpad_layout_cache_epoch};
 #[allow(unused_imports)]
 pub use overlays::{
-    WINDOW_FAN_SEAM_GRACE_MS, WindowFanAction, WindowFanCorridorGeometry, WindowFanHoverMachine,
-    WindowFanHoveredSlot, WindowFanTickInput,
+    TRAY_OVERFLOW_OPEN_DWELL_MS, TRAY_OVERFLOW_SEAM_GRACE_MS, TrayCollectionSlotSnapshot,
+    TrayOverflowAction, TrayOverflowCorridorGeometry, TrayOverflowHoverMachine,
+    TrayOverflowTickInput, WINDOW_FAN_SEAM_GRACE_MS, WindowFanAction, WindowFanCorridorGeometry,
+    WindowFanHoverMachine, WindowFanHoveredSlot, WindowFanTickInput,
 };
 #[allow(unused_imports)]
 pub(crate) use runtime::{detected_low_cost_igpu, record_detected_low_cost_igpu};

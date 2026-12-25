@@ -70,6 +70,7 @@ define_files_strings! {
     nav_back => ("返回", "返回", "返回", "Back"),
     nav_forward => ("前进", "前進", "前進", "Forward"),
     nav_up => ("上级目录", "上層資料夾", "上一層資料夾", "Enclosing Folder"),
+    nav_refresh => ("刷新", "重新整理", "重新整理", "Refresh"),
     open_terminal => ("在终端中打开", "在終端機中開啟", "在終端機中開啟", "Open in Terminal"),
     view_grid => ("图标视图", "圖像檢視", "圖像檢視", "Icon View"),
     view_list => ("列表视图", "列表檢視", "列表檢視", "List View"),
@@ -217,7 +218,7 @@ define_files_strings! {
     kind_archive => ("归档文件", "封存檔", "封存檔", "Archive"),
     kind_document => ("文稿", "文件", "文件", "Document"),
     kind_image => ("图像", "影像", "影像", "Image"),
-    kind_code => ("配置文件", "設定檔", "設定檔", "Config File"),
+    kind_code => ("代码", "程式碼", "程式碼", "Code"),
 }
 
 /// Returns the static localized copy table for `locale`.

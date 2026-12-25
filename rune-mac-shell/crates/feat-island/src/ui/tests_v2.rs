@@ -1174,3 +1174,125 @@ fn edge_sweep_light_uses_wall_clock_cooldown_across_zero_fps_idle() {
         sweep.strength()
     );
 }
+
+#[test]
+fn liquid_glass_bridge_spec_preserves_snell_refraction_and_tinted_vs_clear() {
+    let mut s = NanoIslandState::new(NanoIslandConfig {
+        shape_style: IslandShapeStyle::EdgeNotch,
+        dock_mode: IslandDockMode::TopMenubarFusion,
+        horizontal_align: IslandAlign::Center,
+        style_mode: IslandStyleMode::LiquidGlass,
+        ..Default::default()
+    });
+    s.actually_flush = true;
+    s.dark_mode = true;
+    s.glass_tinted = true;
+    s.blur_percent = 25;
+    let lg_tinted = build_liquid_bridge_spec(&s, [4.0, 0.0, 260.0, 44.0], [0.0; 4], 0.0);
+    assert!(
+        lg_tinted.refract_strength >= 1.4 && lg_tinted.fill_rgba[3] <= 0.48,
+        "Liquid Glass EdgeNotch/Bridge must preserve crisp Snell lens refraction (fill_a={}, refract={})",
+        lg_tinted.fill_rgba[3],
+        lg_tinted.refract_strength
+    );
+    s.glass_tinted = false;
+    let lg_clear = build_liquid_bridge_spec(&s, [4.0, 0.0, 260.0, 44.0], [0.0; 4], 0.0);
+    assert!(
+        lg_clear.fill_rgba[3] < lg_tinted.fill_rgba[3],
+        "Clear Liquid Glass must be lighter than Tinted ({} vs {})",
+        lg_clear.fill_rgba[3],
+        lg_tinted.fill_rgba[3]
+    );
+}
+
+#[test]
+fn file_drag_auto_expands_shelf_only_when_enabled_and_handles_leave_vs_drop() {
+    let cfg = NanoIslandConfig {
+        // Even with ClickOnly expand trigger, dragging a file must auto-expand the Shelf.
+        expand_trigger: IslandExpandTrigger::ClickOnly,
+        ..Default::default()
+    };
+    let mut s = NanoIslandState::new(cfg);
+    s.v2 = NanoIslandV2Config::all_enabled();
+    s.active_tab_widget_id = Some(ISLAND_PAGE_MEDIA.into());
+    s.system_hud = Some(IslandSystemHudActivity {
+        kind: IslandHudKind::Volume,
+        title: "Volume".into(),
+        level_01: Some(0.5),
+        detail: "50%".into(),
+        expires_in_secs: 3.0,
+    });
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+
+    // 1. Disabled Shelf (even with Clipboard enabled) must NOT expand on file drag.
+    s.v2.enable_shelf = false;
+    s.v2.enable_clipboard = true;
+    assert!(!s.begin_file_drag_to_shelf());
+    assert_eq!(s.phase, IslandPhase::Compact);
+    assert!(!s.file_drag_hovering);
+
+    // 2. Enabled Shelf: DragEnter switches directly to `__shelf__`, expands, and renders Shelf
+    //    (bypassing transient HUD) with drop-hover highlight.
+    s.v2.enable_shelf = true;
+    assert!(s.begin_file_drag_to_shelf());
+    assert_eq!(s.phase, IslandPhase::Expanded);
+    assert_eq!(s.active_page_id(), ISLAND_PAGE_SHELF);
+    assert!(s.file_drag_hovering);
+
+    // Spurious hover-leave / focus-loss while OLE drag is active must NOT collapse.
+    assert!(!s.collapse_from_external_focus_loss());
+    assert!(!s.sync_external_cursor_presence(false, 1.0));
+    s.on_ui_hover_leave();
+    assert_eq!(s.phase, IslandPhase::Expanded);
+    assert!((s.expand_progress.target - 1.0).abs() < 1e-4);
+    for _ in 0..45 {
+        let _ = s.step(1.0 / 60.0);
+    }
+
+    // Render check: empty Shelf displays drop-target state, and non-empty Shelf displays banner.
+    let mut rt = rune::Runtime::new(
+        s,
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("island-page-shelf").is_some());
+    assert!(rt.find("island-shelf-empty").is_some());
+
+    rt.update(|st, _| {
+        st.hub.shelf.files.push(shell_island_core::ShelfFileEntry {
+            id: "f1".into(),
+            path: "C:\\demo.txt".into(),
+            display_name: "demo.txt".into(),
+            extension: "txt".into(),
+            size_bytes: 128,
+            is_dir: false,
+            is_image: false,
+            added_unix_secs: 0,
+        });
+    });
+    rt.frame(0.016);
+    assert!(rt.find("island-shelf-drop-banner").is_some());
+
+    // 3. DragLeave on an auto-expanded unpinned island clears highlight and collapses after debounce.
+    rt.update(|st, _| {
+        assert!(st.end_file_drag_to_shelf(false));
+        assert!(!st.file_drag_hovering);
+        assert!(st.leave_delay_secs.is_some());
+        let _ = st.step(ISLAND_LEAVE_DELAY_SECS + 0.05);
+        assert_eq!(st.phase, IslandPhase::Compact);
+    });
+
+    // 4. DragEnter -> Drop keeps Shelf expanded so user sees staged files.
+    rt.update(|st, _| {
+        assert!(st.begin_file_drag_to_shelf());
+        assert_eq!(st.phase, IslandPhase::Expanded);
+        assert!(st.end_file_drag_to_shelf(true));
+        assert!(!st.file_drag_hovering);
+        assert_eq!(st.phase, IslandPhase::Expanded);
+        assert_eq!(st.active_page_id(), ISLAND_PAGE_SHELF);
+        assert!(st.leave_delay_secs.is_none());
+    });
+}

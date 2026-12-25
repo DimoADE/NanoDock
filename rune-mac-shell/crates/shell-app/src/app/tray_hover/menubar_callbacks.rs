@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use shell_ui::{
     MENUBAR_HEIGHT_DIP, MenuActionCallback, MenuBarCallbacks, NetworkHoverCallback,
-    PopoverTriggerCallback, TrayDragCaptureCallback, TrayExpandCallback, TrayReorderCallback,
-    TrayReorderCommit, TrayTooltipHardHideCallback, VolumeScrollCallback,
+    PopoverTriggerCallback, TrayCollectionClickCallback, TrayCollectionRectCallback,
+    TrayDragCaptureCallback, TrayExpandCallback, TrayReorderCallback, TrayReorderCommit,
+    TrayTooltipHardHideCallback, VolumeScrollCallback,
 };
 use shell_win32::{ScreenRectPx, cancel_previous_tray_menu_owner, get_cursor_pos_px};
 
@@ -69,6 +70,15 @@ pub(crate) fn build_live_menubar_callbacks(
         Arc::clone(&local_tray_rects),
         Arc::clone(&runtime),
     );
+    let on_tray_collection_rect = build_tray_collection_rect_callback(
+        Arc::clone(&monitor_ctx_provider),
+        Arc::clone(&runtime),
+    );
+    let on_tray_collection_click = build_tray_collection_click_callback(
+        Arc::clone(&monitor_ctx_provider),
+        Arc::clone(&runtime),
+        Arc::clone(&popovers),
+    );
     let on_tray_click = build_tray_click_callback(
         is_primary,
         Arc::clone(&monitor_ctx_provider),
@@ -98,6 +108,8 @@ pub(crate) fn build_live_menubar_callbacks(
         on_tray_pointer_move: Some(on_tray_pointer_move),
         on_tray_click: Some(on_tray_click),
         on_tray_rect: Some(on_tray_rect),
+        on_tray_collection_rect: Some(on_tray_collection_rect),
+        on_tray_collection_click: Some(on_tray_collection_click),
         on_tray_reorder: Some(on_tray_reorder),
         on_tray_expand_changed: Some(on_tray_expand_changed),
         on_tray_drag_capture_changed: Some(drag_capture_cb),
@@ -128,6 +140,62 @@ fn build_tray_tooltip_hard_hide_callback(
 ) -> TrayTooltipHardHideCallback {
     Arc::new(move || {
         hard_hide_tray_tooltip_bubble(&runtime, &popovers);
+    })
+}
+
+fn build_tray_collection_rect_callback(
+    monitor_ctx_provider: Arc<dyn Fn() -> PopoverMonitorContext + Send + Sync>,
+    runtime: Arc<ShellRuntime>,
+) -> TrayCollectionRectCallback {
+    Arc::new(move |rect_dip: Option<[f32; 4]>, overflow_ids: &[String]| {
+        let ctx = monitor_ctx_provider();
+        let mon_id = ctx.monitor_id;
+        let Some(r) = rect_dip.filter(|r| r[2] > 0.5 && r[3] > 0.5 && !overflow_ids.is_empty())
+        else {
+            runtime.update_tray_collection_slot(mon_id, None);
+            return;
+        };
+        let layout = ctx.dock_layout;
+        let scale = layout.scale.max(0.5) as f32;
+        let ox = layout.menubar_pos_px.0 as f32;
+        let left = (ox + r[0] * scale).round() as i32;
+        let right = (ox + (r[0] + r[2]) * scale).round() as i32;
+        let top = layout.menubar_pos_px.1;
+        let bottom = layout.menubar_pos_px.1 + layout.menubar_size_px.1 as i32;
+        let anchor_x_dip = r[0] + r[2] * 0.5;
+        runtime.update_tray_collection_slot(
+            mon_id,
+            Some(crate::state::TrayCollectionSlotSnapshot {
+                monitor_id: mon_id,
+                rect_px: ScreenRectPx::new(left, top, right, bottom),
+                anchor_x_dip,
+                overflow_ids: overflow_ids.to_vec(),
+            }),
+        );
+    })
+}
+
+fn build_tray_collection_click_callback(
+    monitor_ctx_provider: Arc<dyn Fn() -> PopoverMonitorContext + Send + Sync>,
+    runtime: Arc<ShellRuntime>,
+    popovers: Arc<Mutex<PopoverController>>,
+) -> TrayCollectionClickCallback {
+    Arc::new(move |rect_dip: [f32; 4], overflow_ids: &[String]| {
+        let ctx = monitor_ctx_provider();
+        let mon_id = ctx.monitor_id;
+        if overflow_ids.is_empty() {
+            return;
+        }
+        let anchor_x_dip = rect_dip[0] + rect_dip[2] * 0.5;
+        runtime.set_active_focus_monitor(mon_id);
+        cancel_previous_tray_menu_owner();
+        crate::popovers::toggle_tray_overflow_on_monitor(
+            mon_id,
+            anchor_x_dip,
+            ctx,
+            &runtime,
+            &popovers,
+        );
     })
 }
 

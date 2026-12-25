@@ -14,11 +14,77 @@ use shell_ui::menubar::{
 };
 
 use crate::ui::{
-    IslandStyleMode, NanoIslandConfig, NanoIslandV2Config, compute_oled_shift_dip,
+    IslandPhase, IslandStyleMode, NanoIslandConfig, NanoIslandV2Config, compute_oled_shift_dip,
 };
 
 /// Minimum breathing margin (DIP) kept between MenuBar menus/tray icons and a fused NanoIsland.
 const MENUBAR_FUSION_CLEARANCE_DIP: f32 = 12.0;
+/// Breathing clearance (DIP) added on each side of a floating compact NanoIsland capsule when
+/// top-bar tray icons avoid it.
+const TRAY_AVOID_CAPSULE_CLEARANCE_DIP: f32 = 8.0;
+/// Breathing clearance (DIP) added on each side of a flush EdgeNotch NanoIsland (clearing concave ears).
+const TRAY_AVOID_NOTCH_CLEARANCE_DIP: f32 = 14.0;
+
+/// Computes the MenuBar-local horizontal avoidance span `[left_dip, right_dip]` on `monitor_hmon`
+/// occupied by a visible top-edge NanoIsland, or `None` when NanoIsland is disabled, hidden
+/// (`HiddenEdge`, user-hidden, ecology-suppressed, screenshot-yielded), or docked off the top edge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_island_menubar_avoidance_dip(
+    enabled: bool,
+    visible: bool,
+    screenshot_yielded: bool,
+    phase: IslandPhase,
+    dock_mode: u32,
+    edge_notch_flush: bool,
+    monitor_hmon: isize,
+    monitor_bounds_px: RectPx,
+    dpi_scale: f32,
+    compact_capsule_px: Option<RectPx>,
+    im_wing_px: Option<RectPx>,
+) -> Option<(isize, [f32; 2])> {
+    if !enabled
+        || !visible
+        || screenshot_yielded
+        || phase == IslandPhase::HiddenEdge
+    {
+        return None;
+    }
+    let edge = dock_mode_to_compositor_edge(dock_mode);
+    if !matches!(
+        edge,
+        IslandDockEdge::TopMenubarFusion | IslandDockEdge::TopFloating
+    ) {
+        return None;
+    }
+    let cap = compact_capsule_px?;
+    if cap.is_empty() || monitor_bounds_px.is_empty() {
+        return None;
+    }
+    let mut left_px = cap.left;
+    let mut right_px = cap.right;
+    if let Some(wing) = im_wing_px
+        && !wing.is_empty()
+    {
+        left_px = left_px.min(wing.left);
+        right_px = right_px.max(wing.right);
+    }
+    let dpi = if dpi_scale.is_finite() && dpi_scale >= 0.5 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let clearance = if edge_notch_flush {
+        TRAY_AVOID_NOTCH_CLEARANCE_DIP
+    } else {
+        TRAY_AVOID_CAPSULE_CLEARANCE_DIP
+    };
+    let bar_w_dip = (monitor_bounds_px.width() as f32) / dpi;
+    let left_dip =
+        (((left_px - monitor_bounds_px.left) as f32) / dpi - clearance).clamp(0.0, bar_w_dip);
+    let right_dip =
+        (((right_px - monitor_bounds_px.left) as f32) / dpi + clearance).clamp(0.0, bar_w_dip);
+    (right_dip - left_dip > 1.0).then_some((monitor_hmon, [left_dip, right_dip]))
+}
 
 /// Converts persistent [`NanoIslandPreferences`] into pure-UI [`NanoIslandConfig`].
 #[inline]
@@ -188,6 +254,70 @@ pub(crate) const fn should_enable_island_backdrop(
         style_mode,
         IslandStyleMode::LiquidGlass | IslandStyleMode::Frosted | IslandStyleMode::FloatingCloud
     ) && !reduce_transparency
+}
+
+/// Returns `true` when NanoIsland should stream live desktop pixels into `OpticalCompositor`'s
+/// `lens_source` (`BackdropCapture`) for real-time Snell bevel refraction and chromatic dispersion.
+#[inline]
+pub(crate) const fn should_use_island_optical_lens(
+    style_mode: IslandStyleMode,
+    reduce_transparency: bool,
+) -> bool {
+    matches!(
+        style_mode,
+        IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud
+    ) && !reduce_transparency
+}
+
+/// Returns `true` when DWM `HostBackdrop` should be suppressed because the live GPU optical lens
+/// is already supplying Liquid Glass blur + refraction (eliminating DWM + Optical double blur),
+/// matching Dock's `should_hide_dock_host_backdrop_for_optical_lens`.
+#[inline]
+pub(crate) const fn should_hide_island_host_backdrop_for_optical_lens(
+    style_mode: IslandStyleMode,
+    reduce_transparency: bool,
+    has_live_lens_frame: bool,
+) -> bool {
+    should_use_island_optical_lens(style_mode, reduce_transparency) && has_live_lens_frame
+}
+
+/// Computes the screen-space physical-pixel lens capture rect `[left, top, right, bottom]`
+/// covering the primary island capsule and any visible companion surfaces (detached bridge pill,
+/// alert banner, IM side-wing), padded with a `24 DIP` bleed cushion for Snell refraction sampling.
+pub(crate) fn compute_island_lens_rect_px(
+    win_rect_px: RectPx,
+    dpi_scale: f32,
+    primary_dip: [f32; 4],
+    extras_dip: &[Option<[f32; 4]>],
+) -> [i32; 4] {
+    let scale = dpi_scale.max(0.5);
+    let mut x0 = primary_dip[0];
+    let mut y0 = primary_dip[1];
+    let mut x1 = primary_dip[0] + primary_dip[2].max(0.0);
+    let mut y1 = primary_dip[1] + primary_dip[3].max(0.0);
+    for extra in extras_dip.iter().flatten() {
+        if extra[2] > 0.5 && extra[3] > 0.5 {
+            x0 = x0.min(extra[0]);
+            y0 = y0.min(extra[1]);
+            x1 = x1.max(extra[0] + extra[2]);
+            y1 = y1.max(extra[1] + extra[3]);
+        }
+    }
+    let bleed_px = (24.0 * scale).ceil() as i32;
+    let l = (win_rect_px.left + (x0 * scale).floor() as i32 - bleed_px).max(win_rect_px.left);
+    let t = (win_rect_px.top + (y0 * scale).floor() as i32 - bleed_px).max(win_rect_px.top);
+    let r = (win_rect_px.left + (x1 * scale).ceil() as i32 + bleed_px).min(win_rect_px.right);
+    let b = (win_rect_px.top + (y1 * scale).ceil() as i32 + bleed_px).min(win_rect_px.bottom);
+    if r > l && b > t {
+        [l, t, r, b]
+    } else {
+        [
+            win_rect_px.left,
+            win_rect_px.top,
+            win_rect_px.right,
+            win_rect_px.bottom,
+        ]
+    }
 }
 
 /// Returns `true` when Windows `SHQueryUserNotificationState` reports exclusive D3D fullscreen
@@ -360,5 +490,77 @@ pub(super) fn compute_static_bridge_envelope_px(
         )
     } else {
         Some(clamped)
+    }
+}
+
+#[cfg(test)]
+mod avoidance_tests {
+    use super::*;
+
+    #[test]
+    fn menubar_avoidance_only_active_when_enabled_visible_top_and_not_hidden_edge() {
+        let mon = RectPx::new(0, 0, 1920, 1080);
+        let cap = Some(RectPx::new(820, 0, 1100, 32));
+        let active = compute_island_menubar_avoidance_dip(
+            true,
+            true,
+            false,
+            IslandPhase::Compact,
+            0,
+            false,
+            42,
+            mon,
+            1.0,
+            cap,
+            None,
+        );
+        assert_eq!(active, Some((42, [812.0, 1108.0])));
+
+        // EdgeNotch adds wider concave-ear clearance.
+        let notch = compute_island_menubar_avoidance_dip(
+            true,
+            true,
+            false,
+            IslandPhase::Compact,
+            0,
+            true,
+            42,
+            mon,
+            1.0,
+            cap,
+            None,
+        );
+        assert_eq!(notch, Some((42, [806.0, 1114.0])));
+
+        // Disabled -> None.
+        assert_eq!(
+            compute_island_menubar_avoidance_dip(
+                false, true, false, IslandPhase::Compact, 0, false, 42, mon, 1.0, cap, None
+            ),
+            None
+        );
+        // HiddenEdge (auto-hidden) -> None.
+        assert_eq!(
+            compute_island_menubar_avoidance_dip(
+                true, true, false, IslandPhase::HiddenEdge, 0, false, 42, mon, 1.0, cap, None
+            ),
+            None
+        );
+        // User hidden / ecology suppressed -> None.
+        assert_eq!(
+            compute_island_menubar_avoidance_dip(
+                true, false, false, IslandPhase::Compact, 0, false, 42, mon, 1.0, cap, None
+            ),
+            None
+        );
+        // Docked to left/right/bottom -> None.
+        for dock_mode in [2, 3, 4] {
+            assert_eq!(
+                compute_island_menubar_avoidance_dip(
+                    true, true, false, IslandPhase::Compact, dock_mode, false, 42, mon, 1.0, cap, None
+                ),
+                None
+            );
+        }
     }
 }

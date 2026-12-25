@@ -435,6 +435,7 @@ mod tests {
             hwnd: 1,
             active: true,
             allow_screenshots: true,
+            wallpaper_only: false,
             pos: (-1440, 860),
             size: (900, 220),
             lens: [-1400, 960, -580, 1070],

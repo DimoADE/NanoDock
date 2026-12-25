@@ -288,6 +288,21 @@ impl PopoverController {
             .is_some_and(ActivePopoverSource::is_window_fan)
     }
 
+    /// Returns `true` while the MenuBar `[ ⊞ ]` [`ActivePopoverSource::TrayOverflow`] row is visible.
+    pub fn is_tray_overflow_open(&self) -> bool {
+        self.active_source
+            .as_ref()
+            .is_some_and(ActivePopoverSource::is_tray_overflow)
+    }
+
+    /// Returns `true` when any popover other than a lightweight tooltip or `TrayOverflow` itself
+    /// is open (so hovering `[ ⊞ ]` never overrides open menus, Control Center, or Dock popovers).
+    pub fn is_blocking_tray_overflow(&self) -> bool {
+        self.active_source
+            .as_ref()
+            .is_some_and(|s| !s.is_tooltip() && !s.is_tray_overflow())
+    }
+
     /// Returns `true` when any non-Window-Fan, non-tooltip popover (context menu, Control Center,
     /// Downloads Stack, etc.) is currently open.
     #[allow(dead_code)]
@@ -323,6 +338,13 @@ impl PopoverController {
     #[allow(dead_code)]
     pub fn close_window_fan_only(&mut self, runtime: &crate::state::ShellRuntime) {
         if self.is_window_fan_open() {
+            self.close(runtime);
+        }
+    }
+
+    /// Closes the popover only when it is currently displaying [`ActivePopoverSource::TrayOverflow`].
+    pub fn close_tray_overflow_only(&mut self, runtime: &crate::state::ShellRuntime) {
+        if self.is_tray_overflow_open() {
             self.close(runtime);
         }
     }

@@ -45,6 +45,13 @@ const SOLO_WIN_REPEAT_MAX_GAP_MS: u32 = 900;
 /// flight so `Win+E` does not misread transiently-stale `GetAsyncKeyState(VK_LWIN)` on a plain
 /// `'E'` keystroke typed immediately after releasing `Win`.
 const MASKED_WIN_UP_SETTLE_MS: u32 = 80;
+/// Bounded window after a solo `Win UP` triggers opening Nano Start Menu during which rapid
+/// follow-up `Win` presses are swallowed directly (until `set_start_menu_open_state(true)` takes
+/// over), eliminating the race where a rapid second `Win DOWN` passes through before the UI
+/// thread publishes `start_menu_open = true` and then loses its `Win UP` across focus transition.
+pub(super) const OPEN_PENDING_SWALLOW_MS: u32 = 350;
+/// Bounded safety cap for `mask_in_flight` so a stalled worker can never wedge `Win` swallowing.
+pub(super) const MASK_IN_FLIGHT_MAX_MS: u32 = 250;
 /// Deterministic post-`SendInput` settle pause before toggling (opening/closing) Nano Start Menu
 /// so `win32k` finishes draining `[mask DOWN, mask UP, win_vk UP]` against the still-stable
 /// foreground window before focus shifts or NanoCenter hides.
@@ -56,6 +63,10 @@ pub(super) const MASK_RETRY_POLL_MS: u64 = 25;
 static PENDING_WIN_VK: AtomicU32 = AtomicU32::new(0);
 static WIN_SWALLOWED_DOWN: AtomicBool = AtomicBool::new(false);
 static START_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static OPEN_PENDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OPEN_PENDING_AT: AtomicU32 = AtomicU32::new(0);
+static MASK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static MASK_IN_FLIGHT_AT: AtomicU32 = AtomicU32::new(0);
 static WIN_DIRTY: AtomicBool = AtomicBool::new(false);
 static WIN_CHORD_CONSUMED: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN_AT: AtomicU32 = AtomicU32::new(0);
@@ -97,6 +108,10 @@ pub(super) enum SoloWinAction {
 
 pub(super) fn set_start_menu_open_state(open: bool) {
     START_MENU_OPEN.store(open, Ordering::Release);
+    // Once the UI thread publishes the real open/closed state, clear any transient open-pending
+    // guard so normal closed-state `Win+<key>` chords stay 100% hardware-native.
+    OPEN_PENDING_ACTIVE.store(false, Ordering::Release);
+    super::win_start_relay::publish_relay_open_pending(false, 0);
     super::win_start_relay::publish_relay_start_menu_open(open);
 }
 
@@ -105,15 +120,46 @@ pub(super) fn is_start_menu_open_state() -> bool {
     START_MENU_OPEN.load(Ordering::Acquire)
 }
 
+#[inline]
+pub(super) fn arm_open_pending_swallow(timestamp: u32) {
+    OPEN_PENDING_AT.store(timestamp, Ordering::Release);
+    OPEN_PENDING_ACTIVE.store(true, Ordering::Release);
+    super::win_start_relay::publish_relay_open_pending(true, timestamp);
+}
+
+#[inline]
+pub(super) fn set_mask_in_flight(in_flight: bool, timestamp: u32) {
+    if in_flight {
+        MASK_IN_FLIGHT_AT.store(timestamp, Ordering::Release);
+    }
+    MASK_IN_FLIGHT.store(in_flight, Ordering::Release);
+    super::win_start_relay::publish_relay_mask_in_flight(in_flight, timestamp);
+}
+
+#[inline]
+pub(super) fn is_rapid_swallow_guard_active(now_ms: u32) -> bool {
+    let open_pending = OPEN_PENDING_ACTIVE.load(Ordering::Acquire)
+        && now_ms.wrapping_sub(OPEN_PENDING_AT.load(Ordering::Acquire)) <= OPEN_PENDING_SWALLOW_MS;
+    let mask_busy = MASK_IN_FLIGHT.load(Ordering::Acquire)
+        && now_ms.wrapping_sub(MASK_IN_FLIGHT_AT.load(Ordering::Acquire)) <= MASK_IN_FLIGHT_MAX_MS;
+    open_pending || mask_busy
+}
+
 pub(super) fn reset_solo_win_tracking() {
     PENDING_WIN_VK.store(0, Ordering::Release);
     WIN_SWALLOWED_DOWN.store(false, Ordering::Release);
+    OPEN_PENDING_ACTIVE.store(false, Ordering::Release);
+    OPEN_PENDING_AT.store(0, Ordering::Release);
+    MASK_IN_FLIGHT.store(false, Ordering::Release);
+    MASK_IN_FLIGHT_AT.store(0, Ordering::Release);
     WIN_DIRTY.store(false, Ordering::Release);
     WIN_CHORD_CONSUMED.store(false, Ordering::Release);
     WIN_DOWN_AT.store(0, Ordering::Release);
     WIN_LAST_EVENT_AT.store(0, Ordering::Release);
     WIN_DOWN_FG_HWND.store(0, Ordering::Release);
     HAS_MASKED_WIN_UP.store(false, Ordering::Release);
+    super::win_start_relay::publish_relay_open_pending(false, 0);
+    super::win_start_relay::publish_relay_mask_in_flight(false, 0);
 }
 
 #[inline]
@@ -337,7 +383,7 @@ pub(super) fn evaluate_solo_win_event_with_open(
             if other_mods_down {
                 return SoloWinAction::PassThrough;
             }
-            let swallow_down = start_menu_open;
+            let swallow_down = start_menu_open || is_rapid_swallow_guard_active(timestamp);
             PENDING_WIN_VK.store(vk_code, Ordering::Release);
             WIN_SWALLOWED_DOWN.store(swallow_down, Ordering::Release);
             WIN_DIRTY.store(false, Ordering::Release);
@@ -408,7 +454,12 @@ pub(super) fn evaluate_solo_win_event_with_open(
 
     let win_vk = vk_code as u16;
     if consumed || other_mods_down || timestamp.wrapping_sub(down_at) > SOLO_WIN_MAX_HOLD_MS {
+        set_mask_in_flight(true, timestamp);
         return SoloWinAction::MaskOnly(win_vk);
+    }
+    set_mask_in_flight(true, timestamp);
+    if !start_menu_open {
+        arm_open_pending_swallow(timestamp);
     }
     SoloWinAction::MaskAndTrigger(win_vk)
 }
@@ -452,8 +503,22 @@ mod tests {
         assert!(is_in_masked_win_up_settle_window(1520));
         assert!(!is_in_masked_win_up_settle_window(1600));
 
-        // Immediate second tap while Nano Start Menu (`apps_launcher`) has foreground focus
-        // MUST also return `MaskAndTrigger` (never leaking native Start Menu).
+        // Immediate second tap while Nano Start Menu (`apps_launcher`) is still opening
+        // (`open_pending` / `mask_in_flight` guard active) swallows both `Win DOWN` and `Win UP`
+        // cleanly so rapid repeated taps can never leak Windows' native Start Menu.
+        assert_eq!(
+            evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x200, 1550),
+            SoloWinAction::SwallowSilent
+        );
+        assert_eq!(
+            evaluate_solo_win_event(WM_KEYUP, lwin, false, 0x200, 1590),
+            SoloWinAction::SwallowSilent
+        );
+
+        // Once the open/mask settle completes and Nano Start Menu closes again, a fresh tap
+        // returns `MaskAndTrigger` cleanly.
+        set_mask_in_flight(false, 1600);
+        set_start_menu_open_state(false);
         assert_eq!(
             evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x200, 1800),
             SoloWinAction::PassThrough
@@ -578,21 +643,8 @@ mod tests {
         clear_all_state_for_test();
         let lwin = u32::from(VK_LWIN.0);
         let ignored = [
-            0x00,
-            0x01,
-            0x04,
-            0x15,
-            0x16,
-            0x19,
-            0x1A,
-            0x1C,
-            0x1D,
-            0x1F,
-            0xE5,
-            0xE7,
-            u32::from(VK_MASKED_START_SUPPRESS),
-            0xF5,
-            0xFF,
+            0x00, 0x01, 0x04, 0x15, 0x16, 0x19, 0x1A, 0x1C, 0x1D, 0x1F,
+            0xE5, 0xE7, u32::from(VK_MASKED_START_SUPPRESS), 0xF5, 0xFF,
         ];
 
         for ignored_vk in ignored {

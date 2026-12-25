@@ -448,6 +448,10 @@ impl PopoverController {
             .active_source
             .as_ref()
             .is_some_and(ActivePopoverSource::is_window_fan);
+        let was_tray_overflow = self
+            .active_source
+            .as_ref()
+            .is_some_and(ActivePopoverSource::is_tray_overflow);
         let was_tooltip_only = self
             .active_source
             .as_ref()
@@ -481,6 +485,7 @@ impl PopoverController {
         runtime.set_battery_popover_open(false);
         runtime.set_ime_popover_open(false);
         runtime.set_window_fan_open(false);
+        runtime.set_tray_overflow_open(false);
         runtime.set_cc_floating_sheet_open(false);
         runtime.clear_cc_transient_sheet_state();
         if let Some(hub) = runtime.os_services_hub() {
@@ -492,6 +497,9 @@ impl PopoverController {
         self.set_keyboard_focusable(false);
         if was_window_fan {
             runtime.window_fan_closed();
+        }
+        if was_tray_overflow {
+            runtime.dismiss_tray_overflow_visit();
         }
         #[cfg(feature = "feat-widgets")]
         if was_widget_drag_source
@@ -520,12 +528,16 @@ impl PopoverController {
             }
         }
         runtime.broadcast_to_all_menubars_if(|state| {
+            let mut changed = false;
             if state.active_trigger.is_some() {
                 state.active_trigger = None;
-                true
-            } else {
-                false
+                changed = true;
             }
+            if state.tray_collection_open {
+                state.tray_collection_open = false;
+                changed = true;
+            }
+            changed
         });
     }
 
@@ -629,6 +641,10 @@ impl PopoverController {
             .active_source
             .as_ref()
             .is_some_and(ActivePopoverSource::is_window_fan);
+        let was_tray_overflow = self
+            .active_source
+            .as_ref()
+            .is_some_and(ActivePopoverSource::is_tray_overflow);
         let was_widget_drag_source = matches!(
             self.active_source,
             Some(ActivePopoverSource::WidgetGallery | ActivePopoverSource::WidgetStackEditor(_))
@@ -659,6 +675,7 @@ impl PopoverController {
         runtime.set_battery_popover_open(false);
         runtime.set_ime_popover_open(false);
         runtime.set_window_fan_open(false);
+        runtime.set_tray_overflow_open(false);
         runtime.set_cc_floating_sheet_open(false);
         runtime.clear_cc_transient_sheet_state();
         if let Some(hub) = runtime.os_services_hub() {
@@ -670,6 +687,9 @@ impl PopoverController {
         self.set_keyboard_focusable(false);
         if was_window_fan {
             runtime.window_fan_closed();
+        }
+        if was_tray_overflow {
+            runtime.dismiss_tray_overflow_visit();
         }
         #[cfg(feature = "feat-widgets")]
         if was_widget_drag_source
@@ -687,12 +707,16 @@ impl PopoverController {
         self.hide_and_release_native(runtime, false);
         state.close();
         runtime.broadcast_to_all_menubars_if(|mb_state| {
+            let mut changed = false;
             if mb_state.active_trigger.is_some() {
                 mb_state.active_trigger = None;
-                true
-            } else {
-                false
+                changed = true;
             }
+            if mb_state.tray_collection_open {
+                mb_state.tray_collection_open = false;
+                changed = true;
+            }
+            changed
         });
     }
 }

@@ -7,7 +7,7 @@ pub mod files;
 mod menus;
 pub mod settings;
 mod settings_island;
-
+mod settings_stage;
 pub use menus::{
     build_apple_menu_items, build_apple_menu_items_with_search_hotkey,
     build_apps_launcher_dock_menu, build_dock_settings_menu, build_dock_settings_menu_full,

@@ -43,8 +43,9 @@ pub const PAGE_COMPONENTS: usize = 30;
 pub const PAGE_ISLAND_GENERAL: usize = 31;
 pub const PAGE_ISLAND_APPEARANCE: usize = 32;
 pub const PAGE_ISLAND_ADVANCED: usize = 33;
+pub const PAGE_DOCK_STAGE_MANAGER: usize = 34;
 // Keep the original scene and deep-link indices stable.
-pub const PAGES: [Label; 34] = [
+pub const PAGES: [Label; 35] = [
     General,
     Common,
     Common,
@@ -79,6 +80,7 @@ pub const PAGES: [Label; 34] = [
     IslandGeneral,
     IslandAppearance,
     IslandAdvanced,
+    Stage,
 ];
 
 fn parent(page: usize) -> Option<usize> {
@@ -965,7 +967,7 @@ mod tests {
 
     #[test]
     fn nanoshot_pages_preserve_existing_indices_and_support_choice_owned() {
-        assert_eq!(PAGES.len(), 34);
+        assert_eq!(PAGES.len(), 35);
         assert_eq!(PAGES[0], Label::General);
         assert_eq!(PAGES[17], Label::Shortcuts);
         assert_eq!(PAGES[18], Label::FilesGeneral);
@@ -982,6 +984,7 @@ mod tests {
         assert_eq!(PAGES[PAGE_ISLAND_GENERAL], Label::IslandGeneral);
         assert_eq!(PAGES[PAGE_ISLAND_APPEARANCE], Label::IslandAppearance);
         assert_eq!(PAGES[PAGE_ISLAND_ADVANCED], Label::IslandAdvanced);
+        assert_eq!(PAGES[PAGE_DOCK_STAGE_MANAGER], Label::Stage);
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&events);
@@ -1081,5 +1084,25 @@ mod tests {
             matches!(log.get(1), Some(Change::Command(Label::ShotClearHistory))),
             "{log:?}"
         );
+    }
+
+    #[test]
+    fn dock_stage_manager_page_tab_and_four_locale_labels() {
+        for &locale in UiLocale::ALL {
+            for label in [
+                Label::StageSectionThumbnails, Label::StageShowThumbnails, Label::StageLiveThumbnails,
+                Label::StageSectionAnimation, Label::StageAnimMode, Label::StageSpringPreset,
+                Label::StageSectionBehavior, Label::StageShowRecentApps, Label::StageClickWallpaperDesktop,
+                Label::StageWindowGrouping, Label::StageForceLeftMonitors,
+            ] {
+                assert!(!label.text(locale).trim().is_empty(), "{label:?} empty for {locale:?}");
+            }
+        }
+        let mut state = SettingsState { page: PAGE_DOCK_STAGE_MANAGER, ..Default::default() };
+        state.data.pages[PAGE_DOCK_STAGE_MANAGER] = vec![(Label::Stage, Control::Switch(true))];
+        let mut rt = Runtime::new(state, view, SIZE, Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("settings-tab-34").is_some());
+        assert!(rt.find("settings-Stage-0-switch").is_some());
     }
 }

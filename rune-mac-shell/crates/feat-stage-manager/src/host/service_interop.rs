@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
 };
 
 use crate::ui::StageManagerConfig;

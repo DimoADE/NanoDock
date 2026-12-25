@@ -54,6 +54,7 @@ fn mutate_stage_manager(
     }
     let next_cc = build_control_center_state(runtime);
     push_control_center_if_changed(runtime, next_cc);
+    runtime.refresh_settings_window();
 }
 
 fn toggle_desktop_icons(runtime: &Arc<ShellRuntime>) {

@@ -99,6 +99,17 @@ fn build_nav_group(
         },
         theme,
     );
+    let refresh_btn = toolbar_nav_btn(
+        "nanofiles-tb-refresh",
+        &MacIcon::REFRESH,
+        s.nav_refresh,
+        true,
+        move |st: &mut NanoFilesState, _tx: &mut Tx| {
+            st.dismiss_popups();
+            st.dispatch(FilesAction::Nav(FilesNavAction::Refresh(active_pane)));
+        },
+        theme,
+    );
 
     capsule(
         MacToolbarGroup::new()
@@ -107,7 +118,9 @@ fn build_nav_group(
             .separator()
             .item(forward_btn)
             .separator()
-            .item(up_btn),
+            .item(up_btn)
+            .separator()
+            .item(refresh_btn),
         theme,
     )
 }

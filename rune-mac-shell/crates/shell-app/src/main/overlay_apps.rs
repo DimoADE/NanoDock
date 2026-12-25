@@ -156,6 +156,9 @@ const POPOVER_SCENES: &[PopoverSceneEntry] = &[
     ("ime-dark", popover_scene_ime_dark),
     ("ime-light", popover_scene_ime_light),
     ("ime-rt", popover_scene_ime_rt),
+    ("tray-overflow-dark", crate::popovers::popover_scene_tray_overflow_dark),
+    ("tray-overflow-light", crate::popovers::popover_scene_tray_overflow_light),
+    ("tray-overflow-rt", crate::popovers::popover_scene_tray_overflow_rt),
     #[cfg(feature = "feat-widgets")]
     ("nc-widgets-dark", popover_scene_nc_widgets_dark),
     #[cfg(feature = "feat-widgets")]
@@ -381,6 +384,7 @@ fn build_apps_launcher_app(
     // near-zero reopen latency). Initialized at fullscreen display size in ClassicFullscreen mode
     // to avoid a cold double SwapChain resize on Frame 0.
     let apps_launcher_spec = AppSpec {
+        scenes: APPS_LAUNCHER_SCENES,
         poll: Some(shell_ui::apps_launcher_classic::launcher_poll),
         ..AppSpec::new(
             "Rune Apps Launcher",
@@ -420,6 +424,76 @@ fn build_apps_launcher_app(
             );
     }
     (apps_launcher_app, apps_launcher_handle)
+}
+
+type AppsLauncherScene = (&'static str, fn(&mut AppsLauncherState));
+
+const APPS_LAUNCHER_SCENES: &[AppsLauncherScene] = &[
+    ("start-grid-light", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::Grid, false, false, false)),
+    ("start-grid-dark", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::Grid, true, false, false)),
+    ("start-grid-rt", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::Grid, true, true, false)),
+    ("start-grouped-light", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::Grouped, false, false, true)),
+    ("start-grouped-dark", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::Grouped, true, false, true)),
+    ("start-grouped-rt", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::Grouped, true, true, true)),
+    ("start-list-light", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::List, false, false, false)),
+    ("start-list-dark", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::List, true, false, false)),
+    ("start-list-rt", |s| start_menu_snap_scene(s, shell_ui::StartMenuViewMode::List, true, true, false)),
+];
+
+fn start_menu_snap_scene(
+    s: &mut AppsLauncherState,
+    mode: shell_ui::StartMenuViewMode,
+    dark: bool,
+    rt: bool,
+    open_group_rename: bool,
+) {
+    use shell_ui::{AppsLauncherCategory as Cat, AppsLauncherItem};
+    use shell_ui::apps_launcher_classic::Tile;
+
+    s.dark = dark;
+    s.set_reduce_transparency(rt);
+    s.set_locale(UiLocale::ZhCn);
+    s.set_shadow_margin_dip(0.0);
+    let specs: &[(&str, &str, Cat)] = &[
+        ("app:arc", "Arc Browser", Cat::Productivity),
+        ("app:blender", "Blender", Cat::Media),
+        ("app:chrome", "Chrome", Cat::Productivity),
+        ("app:cursor", "Cursor", Cat::Developer),
+        ("app:discord", "Discord", Cat::Social),
+        ("app:edge", "Edge", Cat::Productivity),
+        ("app:figma", "Figma", Cat::Media),
+        ("app:git", "GitHub Desktop", Cat::Developer),
+        ("app:idea", "IntelliJ IDEA", Cat::Developer),
+        ("app:kdenlive", "Kdenlive", Cat::Media),
+        ("app:linear", "Linear", Cat::Productivity),
+        ("app:mail", "Mail", Cat::Social),
+        ("app:notion", "Notion", Cat::Productivity),
+        ("app:obs", "OBS Studio", Cat::Media),
+        ("app:postman", "Postman", Cat::Developer),
+        ("app:qq", "QQ", Cat::Social),
+        ("app:rust", "RustRover", Cat::Developer),
+        ("app:steam", "Steam", Cat::Games),
+        ("app:terminal", "Terminal", Cat::Utilities),
+        ("app:vscode", "VS Code", Cat::Developer),
+        ("app:wechat", "微信", Cat::Social),
+        ("app:feishu", "飞书", Cat::Social),
+        ("app:music", "网易云音乐", Cat::Media),
+        ("app:calc", "计算器", Cat::Utilities),
+    ];
+    let items: Vec<AppsLauncherItem> = specs
+        .iter()
+        .map(|(id, title, cat)| AppsLauncherItem::new(*id, *title, *cat))
+        .collect();
+    let tiles: Vec<Tile> = items.iter().map(|i| Tile::App(i.id.clone())).collect();
+    s.set_recent_apps(items.iter().take(6).cloned().collect());
+    s.set_all_apps(items);
+    s.scroll_mode = false;
+    s.set_floating_layout(tiles, None);
+    s.set_view_mode(mode);
+    if open_group_rename {
+        s.open_category_group_for_rename(Cat::Developer, [-120.0, 20.0]);
+    }
+    s.snap_open_settled();
 }
 
 #[allow(clippy::type_complexity)]

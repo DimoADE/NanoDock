@@ -536,11 +536,6 @@ fn build_search_result_row(
             ctx.hover_bg
         })
         .hit()
-        .on_hover(move |state: &mut AppsLauncherState| {
-            if state.start_search_selected != vis_idx {
-                state.start_search_selected = vis_idx;
-            }
-        })
         .on_press(move |state: &mut AppsLauncherState| {
             state.start_search_selected = vis_idx;
             if let Some(cb) = &state.callbacks.on_start_search_action {

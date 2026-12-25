@@ -31,7 +31,7 @@ mod session;
 
 pub use frame::{AcquiredWgcFrame, compute_visible_crop};
 pub use minimized_dwm::capture_minimized_dwm_thumbnail_rgba;
-pub use readback::check_frame_has_visible_content;
+pub use readback::{check_frame_has_painted_content, check_frame_has_visible_content};
 pub use session::{
     LiveWindowCapture, capture_single_bgra_frame, capture_single_bgra_frame_with_device,
 };
@@ -43,7 +43,7 @@ use d3d11::create_bgra_d3d11_device;
 #[cfg(test)]
 use mailbox::LatestFrameMailbox;
 #[cfg(test)]
-use readback::bgra_buffer_has_visible_content;
+use readback::{bgra_buffer_has_painted_content, bgra_buffer_has_visible_content};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 #[cfg(test)]

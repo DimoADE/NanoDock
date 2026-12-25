@@ -1,6 +1,7 @@
 use super::UiLocale;
 
 #[path = "settings_appmgr.rs"] mod settings_appmgr; #[path = "settings_archive.rs"] mod settings_archive;
+#[path = "settings_tray_island.rs"] mod settings_tray_island;
 #[path = "settings_updater.rs"] mod settings_updater; #[path = "settings_window_behavior.rs"] mod settings_window_behavior;
 
 #[rustfmt::skip]
@@ -548,6 +549,12 @@ pub enum Label {
     IslandResidentOverflowRotate, IslandShowImSideWing,
     IslandAppearance, IslandAdvanced, IslandWheelSwitch, IslandShowResidentPet,
     ShotRecordSaveDirectory, ShotChooseRecordSaveDirectory,
+    StageSectionThumbnails, StageShowThumbnails, StageLiveThumbnails,
+    StageSectionAnimation, StageAnimMode, StageAnimNative, StageAnimStrip, StageAnimArc,
+    StageSpringPreset, StageSpringApple, StageSpringBouncy, StageSpringSmooth,
+    StageSectionBehavior, StageShowRecentApps, StageClickWallpaperDesktop,
+    StageWindowGrouping, StageGroupAllAtOnce, StageGroupOneAtATime, StageForceLeftMonitors,
+    TrayIslandAvoidance, TrayAvoidSkipIsland, TrayAvoidIconCollection,
 }
 
 #[path = "settings_translations.rs"]
@@ -562,8 +569,10 @@ impl Label {
         settings_appmgr::appmgr_label_text(self, locale)
             .or_else(|| settings_updater::updater_label_text(self, locale))
             .or_else(|| settings_window_behavior::window_behavior_label_text(self, locale))
+            .or_else(|| settings_tray_island::tray_island_label_text(self, locale))
             .or_else(|| settings_translations::extra_shot_label_text(self, locale))
             .or_else(|| super::settings_island::text(self, locale))
+            .or_else(|| super::settings_stage::text(self, locale))
             .unwrap_or_else(|| settings_archive::archive_label_text(self, locale))
     }
 }
