@@ -547,9 +547,21 @@ pub fn activate_or_launch_from_runtime_with_tx(
                 AppExemption::None => {
                     let (session_id, procs) = snapshot_current_session_processes();
                     let tray_entries = rt_worker.tray_entries_snapshot();
-                    let (tray_opt, tray_pids) =
+                    let (mut tray_opt, mut tray_pids) =
                         resolve_matching_tray_and_pids(&enriched, &procs, &tray_entries);
-                    let pids = match_running_app_pids(&enriched, &procs, session_id, &tray_pids);
+                    let mut pids = match_running_app_pids(&enriched, &procs, session_id, &tray_pids);
+                    if tray_opt.is_none() && !pids.is_empty() {
+                        // On-demand fallback scan when the MenuBar tray cache is disabled or stale
+                        // (e.g. WeChat / tray-resident apps closed to system tray).
+                        let live_trays = shell_win32::enumerate_notify_icon_settings();
+                        let (fresh_tray, fresh_tray_pids) =
+                            resolve_matching_tray_and_pids(&enriched, &procs, &live_trays);
+                        if fresh_tray.is_some() {
+                            tray_opt = fresh_tray;
+                            tray_pids.extend(fresh_tray_pids);
+                            pids = match_running_app_pids(&enriched, &procs, session_id, &tray_pids);
+                        }
+                    }
                     (pids, tray_opt)
                 }
                 _ => (Vec::new(), None),

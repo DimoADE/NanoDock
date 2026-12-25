@@ -19,9 +19,9 @@ use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, 
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowThreadProcessId, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
-    IsWindow, LWA_ALPHA, PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    GetWindowThreadProcessId, GWL_STYLE, HWND_BOTTOM, HWND_TOP, IsIconic, IsWindow, LWA_ALPHA,
+    PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_SYSMENU,
 };
@@ -309,7 +309,11 @@ impl WindowCloakTable {
 }
 
 /// Breaks Windows foreground lock reliably (`AllowSetForegroundWindow` + temporary
-/// `AttachThreadInput` + non-topmost `TOPMOST -> NOTOPMOST` Z-bump + `BringWindowToTop`).
+/// `AttachThreadInput` + `HWND_TOP` Z-raise + `BringWindowToTop` + `SetForegroundWindow`).
+///
+/// Deliberately avoids pulsing `HWND_TOPMOST -> HWND_NOTOPMOST` on normal windows because raising
+/// a non-topmost window into the topmost band briefly pierces the active `StageFlightCanvasWindow`
+/// cover overlay and produces a visible post-landing flicker/jitter.
 pub fn force_activate_stage_leader(raw_hwnd: isize) {
     if raw_hwnd == 0 {
         return;
@@ -321,7 +325,7 @@ pub fn force_activate_stage_leader(raw_hwnd: isize) {
     allow_set_foreground_window_any();
     if unsafe { IsIconic(hwnd).as_bool() } {
         // Async `SC_RESTORE` / `SW_SHOWMAXIMIZED` is still queued on the target thread: never
-        // attach input threads or fire synchronous `SetWindowPos(TOPMOST/NOTOPMOST)` ahead of it.
+        // attach input threads or fire synchronous `SetWindowPos` ahead of it.
         return;
     }
     let cur_tid = unsafe { GetCurrentThreadId() };
@@ -346,8 +350,7 @@ pub fn force_activate_stage_leader(raw_hwnd: isize) {
     if !was_topmost {
         let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags);
-            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_flags);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, z_flags);
         }
     }
     unsafe {

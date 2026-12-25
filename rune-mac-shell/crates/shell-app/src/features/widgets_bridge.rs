@@ -532,6 +532,13 @@ mod enabled {
                     handle,
                     shell_win32::OWN_APP_ID_WIDGETS,
                 );
+                if let Some(hwnd) =
+                    shell_win32::own_app_hwnds_for_id(shell_win32::OWN_APP_ID_WIDGETS)
+                        .into_iter()
+                        .next()
+                {
+                    self.runtime.notify_stage_manager_own_app_shown(hwnd);
+                }
             }
         }
 

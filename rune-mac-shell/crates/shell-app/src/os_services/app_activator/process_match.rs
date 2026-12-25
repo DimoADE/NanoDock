@@ -343,23 +343,36 @@ pub(super) fn resolve_matching_tray_and_pids(
         .and_then(|s| s.trim().rsplit(['\\', '/']).next())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let is_squirrel_wrapper = target_leaves.iter().any(|l| l == "update.exe");
+    let install_dirs: Vec<String> = if is_squirrel_wrapper {
+        Vec::new()
+    } else {
+        target_paths
+            .iter()
+            .flat_map(|p| extract_app_install_dirs(&normalize_path_key(p)))
+            .collect()
+    };
 
     let proc_by_pid: HashMap<u32, &ProcessRecord> = processes.iter().map(|p| (p.pid, p)).collect();
     let mut tray_pids = HashSet::new();
-    let mut best_tray: Option<(bool, TrayWakeTarget)> = None;
+    // Priority tuple: `(is_visible, is_blinking, has_live_hwnd)` so visible/blinking entries win
+    // while hidden/overflow tray items still serve as a valid wake fallback.
+    let mut best_tray: Option<((bool, bool, bool), TrayWakeTarget)> = None;
 
     for entry in tray_entries {
-        if !entry.is_visible {
-            continue;
-        }
         let mut owner_pid = 0u32;
+        let mut has_live_hwnd = false;
         if entry.hwnd != 0 {
             let h = HWND(entry.hwnd as *mut c_void);
             if unsafe { IsWindow(Some(h)) }.as_bool() {
+                has_live_hwnd = true;
                 unsafe {
                     let _ = GetWindowThreadProcessId(h, Some(&mut owner_pid));
                 }
             }
+        }
+        if !entry.is_visible && !has_live_hwnd {
+            continue;
         }
 
         let resolved_tray_exe = shell_win32::resolve_notify_icon_exe_path(&entry.exe_name);
@@ -374,6 +387,15 @@ pub(super) fn resolve_matching_tray_and_pids(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
+        let dir_matches = |norm: &str| -> bool {
+            !install_dirs.is_empty()
+                && install_dirs.iter().any(|dir| {
+                    norm.len() > dir.len()
+                        && norm.starts_with(dir.as_str())
+                        && matches!(norm.as_bytes().get(dir.len()).copied(), Some(b'\\' | b'/'))
+                })
+        };
+
         // Check owner PID's process path (when alive in our session) or tray exe_name match.
         let pid_matches_target = owner_pid != 0
             && proc_by_pid.get(&owner_pid).is_some_and(|p| {
@@ -382,7 +404,10 @@ pub(super) fn resolve_matching_tray_and_pids(
                     .as_deref()
                     .and_then(leaf_file_name_lower)
                     .unwrap_or_else(|| p.exe_name.to_ascii_lowercase());
-                let exact_or_sq = p.exe_path.as_deref().is_some_and(|ep| {
+                if is_excluded_auxiliary_exe(&p_leaf, squirrel_leaf.as_deref()) {
+                    return false;
+                }
+                let exact_or_sq_or_dir = p.exe_path.as_deref().is_some_and(|ep| {
                     let ep_norm = normalize_path_key(ep);
                     target_norm_paths.contains(&ep_norm)
                         || target_paths.iter().any(|pin_exe| {
@@ -392,13 +417,15 @@ pub(super) fn resolve_matching_tray_and_pids(
                                 ep,
                             )
                         })
+                        || dir_matches(&ep_norm)
                 });
-                exact_or_sq
+                exact_or_sq_or_dir
                     || squirrel_leaf.as_deref() == Some(p_leaf.as_str())
                     || matches_tray_leaf(&target_leaves, &p_leaf)
             });
 
         let exe_matches_target = !tray_norm.is_empty()
+            && !is_excluded_auxiliary_exe(&tray_leaf, squirrel_leaf.as_deref())
             && (target_norm_paths.contains(&tray_norm)
                 || target_paths.iter().any(|pin_exe| {
                     shell_win32::squirrel_stub_matches(
@@ -407,9 +434,11 @@ pub(super) fn resolve_matching_tray_and_pids(
                         Path::new(&tray_norm),
                     )
                 })
+                || dir_matches(&tray_norm)
                 || (!tray_leaf.is_empty()
                     && (squirrel_leaf.as_deref() == Some(tray_leaf.as_str())
-                        || (matches_tray_leaf(&target_leaves, &tray_leaf) && tray_leaf != "update.exe"))));
+                        || (matches_tray_leaf(&target_leaves, &tray_leaf)
+                            && tray_leaf != "update.exe"))));
 
         if pid_matches_target || exe_matches_target {
             if owner_pid != 0 {
@@ -433,11 +462,9 @@ pub(super) fn resolve_matching_tray_and_pids(
                 is_blinking: entry.is_blinking,
                 raw_entry: entry.clone(),
             };
-            if best_tray
-                .as_ref()
-                .is_none_or(|(was_blinking, _)| !*was_blinking && cand.is_blinking)
-            {
-                best_tray = Some((cand.is_blinking, cand));
+            let rank = (entry.is_visible, cand.is_blinking, has_live_hwnd);
+            if best_tray.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+                best_tray = Some((rank, cand));
             }
         }
     }

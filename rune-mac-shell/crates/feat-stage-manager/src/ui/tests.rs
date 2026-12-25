@@ -1462,3 +1462,31 @@ fn upsert_window_joining_active_stage_keeps_active_app_and_pulls_from_sidebar() 
     assert_eq!(ws.groups[&ws.sidebar_lru[0]].windows, vec![10]);
     assert!(eng.is_disjoint_invariant_valid("MON1"));
 }
+
+#[test]
+fn closing_last_active_window_leaves_desktop_empty_without_auto_opening_sidebar() {
+    let cfg = StageManagerConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let mut eng = StageManagerEngine::new(cfg);
+    let r = Rect2D::from_xywh(160.0, 80.0, 960.0, 680.0);
+
+    let _ = eng.upsert_window(win_rec(100, "MON1", "app_a", r));
+    let _ = eng.upsert_window(win_rec(200, "MON1", "app_b", r));
+    assert_eq!(eng.workspaces["MON1"].sidebar_lru.len(), 1);
+    let active_before = eng.workspaces["MON1"].active_stage.unwrap();
+    assert_eq!(eng.workspaces["MON1"].groups[&active_before].windows, vec![200]);
+
+    // Closing the last active window on desktop must NOT auto-open any sidebar stage.
+    let eff = eng.remove_window(200);
+    assert!(
+        eff.is_empty(),
+        "closing last desktop window must not emit stage-switch flight effects: {eff:?}"
+    );
+    let ws = &eng.workspaces["MON1"];
+    assert_eq!(ws.active_stage, None);
+    assert_eq!(ws.sidebar_lru.len(), 1);
+    assert_eq!(ws.groups[&ws.sidebar_lru[0]].windows, vec![100]);
+    assert!(eng.is_disjoint_invariant_valid("MON1"));
+}

@@ -650,7 +650,8 @@ impl StageManagerEngine {
         sid
     }
 
-    /// Removes a destroyed window cleanly from its monitor group and restores fallback focus.
+    /// Removes a destroyed window cleanly from its monitor group without auto-popping background
+    /// sidebar stages when the last active desktop window closes.
     pub fn remove_window(&mut self, hwnd: isize) -> Vec<StageEffect> {
         let Some(rec) = self.windows.remove(&hwnd) else {
             return Vec::new();
@@ -664,21 +665,15 @@ impl StageManagerEngine {
             return Vec::new();
         };
         let mut group_emptied = false;
-        let was_active = ws.active_stage == Some(gid);
         if let Some(g) = ws.groups.get_mut(&gid) {
             g.windows.retain(|&h| h != hwnd);
             group_emptied = g.is_empty();
         }
         self.refresh_group_app_keys(&rec.monitor_device, gid);
-        if let Some(ws) = self.workspaces.get_mut(&rec.monitor_device) {
-            if group_emptied {
-                ws.remove_empty_group(gid);
-            }
-            if was_active && ws.active_stage.is_none()
-                && let Some(next_id) = ws.sidebar_lru.pop_front()
-            {
-                return self.switch_monitor_to_stage(&rec.monitor_device, next_id, Some(0), false);
-            }
+        if let Some(ws) = self.workspaces.get_mut(&rec.monitor_device)
+            && group_emptied
+        {
+            ws.remove_empty_group(gid);
         }
         Vec::new()
     }

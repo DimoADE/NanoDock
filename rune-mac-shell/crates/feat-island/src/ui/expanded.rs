@@ -44,6 +44,7 @@ fn header_action_button(
         .key(key)
         .role("button")
         .label(label)
+        .help(label)
         .size(24.0, 24.0)
         .radius(8.0)
         .hover(palette.pill_button_bg)
@@ -124,6 +125,7 @@ fn page_arrow_button(
         .key(key)
         .role("button")
         .label(label)
+        .help(label)
         .size(20.0, 44.0)
         .radius(8.0)
         .hover(palette.pill_button_bg)
@@ -175,7 +177,8 @@ fn render_pagination_dots(
         let pill = el()
             .key(format!("island-page-dot-{idx}"))
             .role("tab")
-            .label(title)
+            .label(title.clone())
+            .help(title)
             .size(dot_w + 6.0, 14.0)
             .radius(7.0)
             .hover(palette.pill_button_bg)
@@ -270,10 +273,16 @@ fn render_expanded_header_actions(
     palette: &IslandPalette,
     copy: &'static IslandCopy,
 ) -> El {
+    let pin_tip = if s.keep_expanded {
+        copy.unpin_module
+    } else {
+        copy.keep_expanded
+    };
     let pin_btn = apply_island_press(
         el().key("island-action-keep-expanded")
             .role("button")
             .label(copy.keep_expanded)
+            .help(pin_tip)
             .size(24.0, 24.0)
             .radius(8.0)
             .fill(if s.keep_expanded {
@@ -300,6 +309,7 @@ fn render_expanded_header_actions(
         el().key("island-action-workshop")
             .role("button")
             .label(copy.widget_workshop)
+            .help(copy.widget_workshop)
             .size(24.0, 24.0)
             .radius(8.0)
             .hover(palette.pill_button_bg)
@@ -322,6 +332,7 @@ fn render_expanded_header_actions(
         el().key("island-action-settings")
             .role("button")
             .label(copy.island_settings)
+            .help(copy.island_settings)
             .size(24.0, 24.0)
             .radius(8.0)
             .hover(palette.pill_button_bg)

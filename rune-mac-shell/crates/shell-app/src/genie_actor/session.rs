@@ -14,7 +14,8 @@ use shell_compositor::{
 };
 use shell_win32::{
     GENIE_SETTLE_EPS_U, GenieCloakPath, GenieHandoffPlanner, GeniePhase, GenieRegistry,
-    GenieSnapshotCache, GenieTarget, GenieWin32Command, LayeredRestoreToken, MinAnimateSuppressor,
+    GenieSnapshotCache, GenieTarget, GenieWin32Command, LayeredRestoreToken, LayeredWindowOps,
+    MinAnimateSuppressor, WS_EX_NOREDIRECTIONBITMAP_BIT, Win32LayeredWindowOps,
     WindowBgraSnapshot, global_focus_intent_clock, is_live_window, is_window_minimized,
     minimize_window, restore_minimized_window_atomic, try_cloak_via_layered_alpha,
 };
@@ -77,8 +78,25 @@ pub(super) struct GenieSessionControllerImpl {
     pub(super) is_explicit: Cell<bool>,
     /// Tracks whether a passive minimize session ever observed `IsIconic(hwnd) == true`.
     pub(super) saw_iconic_for_passive_minimize: Cell<bool>,
+    /// Brief non-blocking cover hold deadline (ms since `session_started`, `0` = inactive) on
+    /// Path B (`Uncloakable`) minimize while waiting for async `SC_MINIMIZE` to hide the real
+    /// window (`IsIconic`), preventing residual desktop ghosting.
+    pub(super) path_b_minimize_cover_deadline_ms: Cell<u32>,
     pub(super) session_started: Instant,
 }
+
+/// Maximum pre-takeoff cover hold (`80 ms`) for Path B (`Uncloakable`) minimize while waiting for
+/// the target process to honor async `SC_MINIMIZE` and disappear from the desktop.
+const PATH_B_MINIMIZE_COVER_HOLD_MAX_MS: u32 = 80;
+
+/// Fast handoff cover config for standard Path B (`Uncloakable` DComp/Chromium/Qt) restores that
+/// do NOT carry `WS_EX_NOREDIRECTIONBITMAP` (so they do not suffer Win11's ~267 ms Acrylic
+/// HostBackdrop re-attach gap and should never freeze a static cover for 300–450 ms).
+const PATH_B_FAST_HANDOFF_HOLD: HandoffHoldConfig = HandoffHoldConfig {
+    min_cover_ms: 0,
+    max_hold_ms: 80,
+    dissolve_frames: 2,
+};
 
 impl GenieSessionControllerImpl {
     #[allow(clippy::too_many_arguments)]
@@ -130,6 +148,7 @@ impl GenieSessionControllerImpl {
             final_target: Cell::new(None),
             is_explicit: Cell::new(is_explicit),
             saw_iconic_for_passive_minimize: Cell::new(is_iconic),
+            path_b_minimize_cover_deadline_ms: Cell::new(0),
             session_started: now,
         }
     }
@@ -229,6 +248,15 @@ impl GenieSessionControllerImpl {
         self.is_explicit.set(true);
     }
 
+    fn arm_path_b_minimize_cover_hold(&self) {
+        let elapsed_ms = Instant::now()
+            .saturating_duration_since(self.session_started)
+            .as_millis()
+            .min(u128::from(u32::MAX - PATH_B_MINIMIZE_COVER_HOLD_MAX_MS)) as u32;
+        self.path_b_minimize_cover_deadline_ms
+            .set(elapsed_ms.saturating_add(PATH_B_MINIMIZE_COVER_HOLD_MAX_MS).max(1));
+    }
+
     fn handle_minimize_primary_now(&mut self, leaving_hold: bool) {
         self.hold_fsm.borrow_mut().take();
         self.hold_started.set(None);
@@ -239,9 +267,16 @@ impl GenieSessionControllerImpl {
             self.acquire_hold_min_anim();
             let _ = minimize_window(self.hwnd);
             self.planner.set_iconic(true);
+            if self.planner.path() == GenieCloakPath::Uncloakable
+                && !is_window_minimized(self.hwnd)
+            {
+                self.arm_path_b_minimize_cover_hold();
+            }
         } else if is_window_minimized(self.hwnd) {
             self.saw_iconic_for_passive_minimize.set(true);
             self.planner.set_iconic(true);
+        } else if self.planner.path() == GenieCloakPath::Uncloakable {
+            self.arm_path_b_minimize_cover_hold();
         }
     }
 
@@ -399,7 +434,15 @@ impl GenieSessionControllerImpl {
                 GenieWin32Command::PathBSettleMinimized => self.settle_minimized(false),
                 GenieWin32Command::PathBSettleRestored => {
                     self.registry.enter_hold(self.hwnd);
-                    let mut fsm = HandoffHoldFsm::new(HandoffHoldConfig::default());
+                    let needs_acrylic_cover = Win32LayeredWindowOps
+                        .get_ex_style(self.hwnd)
+                        .is_some_and(|ex| (ex & WS_EX_NOREDIRECTIONBITMAP_BIT) != 0);
+                    let hold_cfg = if needs_acrylic_cover {
+                        HandoffHoldConfig::default()
+                    } else {
+                        PATH_B_FAST_HANDOFF_HOLD
+                    };
+                    let mut fsm = HandoffHoldFsm::new(hold_cfg);
                     fsm.begin_hold();
                     *self.hold_fsm.borrow_mut() = Some(fsm);
                     self.hold_started.set(Some(Instant::now()));
@@ -433,6 +476,7 @@ impl GenieSessionControllerImpl {
         self.minimize_settle_deadline.set(None);
         self.restore_settle_deadline.set(None);
         self.restore_pending_path_a_uncloak.set(false);
+        self.path_b_minimize_cover_deadline_ms.set(0);
         self.finish_flush_gate.borrow_mut().clear();
         let settled_target = if target == GenieTarget::Minimized
             && !self.is_explicit()
@@ -639,6 +683,30 @@ impl GenieSessionControllerImpl {
                 if target == GenieTarget::Minimized && !self.check_passive_minimize_alive(now) {
                     return self.abort_passive_minimize(now);
                 }
+                let cover_dl_ms = Cell::get(&self.path_b_minimize_cover_deadline_ms);
+                if target == GenieTarget::Minimized && cover_dl_ms > 0 {
+                    let elapsed_ms = now
+                        .saturating_duration_since(self.session_started)
+                        .as_millis()
+                        .min(u128::from(u32::MAX)) as u32;
+                    if is_window_minimized(self.hwnd) {
+                        self.saw_iconic_for_passive_minimize.set(true);
+                        self.planner.set_iconic(true);
+                        self.path_b_minimize_cover_deadline_ms.set(0);
+                        self.last_tick.set(now);
+                    } else if elapsed_ms >= cover_dl_ms {
+                        self.path_b_minimize_cover_deadline_ms.set(0);
+                        self.last_tick.set(now);
+                    } else {
+                        self.last_tick.set(now);
+                        return GenieSessionStep::Render {
+                            u: self.start_u,
+                            opacity: 1.0,
+                        };
+                    }
+                } else if cover_dl_ms > 0 {
+                    self.path_b_minimize_cover_deadline_ms.set(0);
+                }
                 let dt = now
                     .saturating_duration_since(self.last_tick.replace(now))
                     .as_secs_f32();
@@ -679,6 +747,7 @@ impl GenieSessionControllerImpl {
         self.minimize_settle_deadline.set(None);
         self.restore_settle_deadline.set(None);
         self.restore_pending_path_a_uncloak.set(false);
+        self.path_b_minimize_cover_deadline_ms.set(0);
         self.finish_flush_gate.borrow_mut().clear();
     }
 
@@ -690,6 +759,7 @@ impl GenieSessionControllerImpl {
         self.minimize_settle_deadline.set(None);
         self.restore_settle_deadline.set(None);
         self.restore_pending_path_a_uncloak.set(false);
+        self.path_b_minimize_cover_deadline_ms.set(0);
         self.finish_flush_gate.borrow_mut().clear();
         self.capture_slot.borrow_mut().close();
         self.hold_min_anim.borrow_mut().take();

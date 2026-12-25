@@ -9,9 +9,7 @@ use feat_island::ui::gallery::{
     apply_ai_connect_mode, apply_mail_provider_preset, ensure_gallery_live_preview_mut,
     gallery_live_preview_ref, submit_ai_draft, submit_calendar_draft,
 };
-use feat_island::ui::{
-    ISLAND_PAGE_CALENDAR, ISLAND_PAGE_MESSAGES, IslandPhase, IslandStyleMode,
-};
+use feat_island::ui::{ISLAND_PAGE_CALENDAR, IslandPhase, IslandStyleMode};
 use nano_i18n::UiLocale;
 use rune::{Env, Runtime};
 use shell_island_core::{
@@ -372,16 +370,16 @@ fn gallery_island_interactive_preview_page_flip_reorder_and_poll_idle() {
     assert!(rt.find("gallery-island-cancel").is_some() && rt.find("gallery-island-save").is_some());
     assert!(rt.find("gallery-island-cat-media-icon").is_some());
 
-    // Clicking the real IM side-wing capsule expands the live NanoIsland directly onto IM Messages.
+    // Preview suppresses the external IM side-wing capsule so it never occludes preview chrome;
+    // clicking the real compact capsule expands the live NanoIsland smoothly.
     assert_eq!(
         ensure_gallery_live_preview_mut(&mut rt.state).live_island.phase,
         IslandPhase::Compact
     );
-    assert!(rt.find("island-im-side-wing").is_some());
-    click(&mut rt, "island-im-side-wing");
+    assert!(rt.find("island-im-side-wing").is_none());
+    click(&mut rt, "island-primary-shell");
     let live = gallery_live_preview_ref(&rt.state).expect("live preview");
     assert_eq!(live.live_island.phase, IslandPhase::Expanded);
-    assert_eq!(live.live_island.active_page_id(), ISLAND_PAGE_MESSAGES);
 
     let mut t = 0.05;
     let step_poll = |rt: &mut Runtime<Gallery>, t: &mut f64, n: usize| {

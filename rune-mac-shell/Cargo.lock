@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "feat-appmgr"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "macos-kit",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "feat-archive"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "macos-kit",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "feat-capture"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "macos-kit",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "feat-files"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "macos-kit",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "feat-island"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "macos-kit",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "feat-search"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "macos-kit",
  "macos-optical",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "feat-stage-manager"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "bytemuck",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "feat-sysmon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "macos-kit",
  "nano-config",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "feat-widgets"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "macos-kit",
  "macos-optical",
@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "macos-kit"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "macos-optical",
  "png",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "macos-kit-studio"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "feat-capture",
  "feat-island",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "macos-optical"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -2514,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "nano-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2522,15 +2522,15 @@ dependencies = [
 
 [[package]]
 name = "nano-core"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "nano-i18n"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "nano-shell-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nano-config",
  "nano-core",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "nano-shell-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "crossbeam-channel",
  "nano-config",
@@ -2551,7 +2551,7 @@ dependencies = [
 
 [[package]]
 name = "nanodock-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "mimalloc",
  "nano-shell-core",
@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "nanodock-bridge"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2583,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "nanosearch-svc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "shell-search",
  "windows",
@@ -4416,7 +4416,7 @@ dependencies = [
 
 [[package]]
 name = "shell-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -4468,7 +4468,7 @@ dependencies = [
 
 [[package]]
 name = "shell-appmgr"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4481,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "shell-archive"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bzip2-rs",
  "encoding_rs",
@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "shell-capture"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "png",
@@ -4515,7 +4515,7 @@ dependencies = [
 
 [[package]]
 name = "shell-compositor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "shell-win32",
  "windows",
@@ -4526,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "shell-files"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "notify",
  "serde",
@@ -4537,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "shell-gpu-preview"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "image",
@@ -4552,7 +4552,7 @@ dependencies = [
 
 [[package]]
 name = "shell-island-ai"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4567,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "shell-island-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4575,7 +4575,7 @@ dependencies = [
 
 [[package]]
 name = "shell-island-daily"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "roxmltree",
@@ -4591,7 +4591,7 @@ dependencies = [
 
 [[package]]
 name = "shell-island-mail"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "native-tls",
@@ -4603,7 +4603,7 @@ dependencies = [
 
 [[package]]
 name = "shell-island-sense"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -4617,7 +4617,7 @@ dependencies = [
 
 [[package]]
 name = "shell-island-shelf"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "serde",
@@ -4631,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "shell-search"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "nano-core",
@@ -4645,7 +4645,7 @@ dependencies = [
 
 [[package]]
 name = "shell-sysmon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4656,7 +4656,7 @@ dependencies = [
 
 [[package]]
 name = "shell-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "macos-kit",
@@ -4674,14 +4674,14 @@ dependencies = [
 
 [[package]]
 name = "shell-widget-ir"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "shell-widgets"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nano-i18n",
  "notify",
@@ -4696,7 +4696,7 @@ dependencies = [
 
 [[package]]
 name = "shell-win32"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "nano-config",
@@ -5254,7 +5254,7 @@ dependencies = [
 
 [[package]]
 name = "tray-tap-dll"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "windows",
 ]
