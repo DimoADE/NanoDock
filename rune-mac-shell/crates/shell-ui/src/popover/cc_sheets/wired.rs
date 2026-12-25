@@ -74,9 +74,9 @@ fn render_wired_ipv4_row(
         .hover(if is_copied { emerald.alpha(0.24) } else { hover_bg })
         .hit()
         .on_press(move |state: &mut PopoverState, tx: &mut Tx| {
-            if let Some(cb) = &state.callbacks.on_copy_ip {
-                cb(&ip_clone);
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::CopyIp(ip_clone.clone()));
             let expiry = state.clock_now + 1.4;
             if let Some(rt) = state.cc_runtime_mut() {
                 rt.copied_ip_flash = Some((ip_clone.clone(), expiry));

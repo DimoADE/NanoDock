@@ -251,9 +251,9 @@ fn render_sound_outputs_button(strings: &I18nStrings, ctx: &CcThemeContext) -> E
                 return;
             }
             state.open_cc_floating_sheet(ControlCenterSheetKind::Sound, Some(tx));
-            if let Some(cb) = &state.callbacks.on_toggle_sound_outputs {
-                cb();
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::ToggleSoundOutputs);
         })
         .child(
             icon(&CC_CHEVRON_RIGHT_ICON, 12.5)

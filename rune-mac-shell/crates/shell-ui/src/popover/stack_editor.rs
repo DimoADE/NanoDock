@@ -269,9 +269,8 @@ fn render_stack_editor_header(
                 .hover(accent)
                 .hit()
                 .on_press(|st: &mut PopoverState| {
-                    if let Some(cb) = &st.callbacks.on_dismiss {
-                        cb();
-                    }
+                    st.callbacks
+                        .emit_action(crate::popover::PopoverAction::Dismiss);
                 })
                 .motion(Spring::NONE)
                 .child(
@@ -328,13 +327,14 @@ fn render_stack_action_bar(
                 .hover(hover_bg)
                 .hit()
                 .on_press(move |st: &mut PopoverState| {
-                    if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                        cb(StackEditorAction::DetachEntry {
-                            card_id,
-                            instance_id: active_inst,
-                            screen_px: None,
-                        });
-                    }
+                    st.callbacks
+                        .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                            StackEditorAction::DetachEntry {
+                                card_id,
+                                instance_id: active_inst,
+                                screen_px: None,
+                            },
+                        ));
                 })
                 .motion(Spring::NONE)
                 .child(icon(icon_for_sf_symbol(SfSymbol::ExternalLink), 11.5).color(pri))
@@ -389,13 +389,14 @@ fn render_stack_action_bar(
                     {
                         e.enabled = next_enabled;
                     }
-                    if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                        cb(StackEditorAction::ToggleEntryEnabled {
-                            card_id,
-                            instance_id: active_inst,
-                            enabled: next_enabled,
-                        });
-                    }
+                    st.callbacks
+                        .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                            StackEditorAction::ToggleEntryEnabled {
+                                card_id,
+                                instance_id: active_inst,
+                                enabled: next_enabled,
+                            },
+                        ));
                 })
                 .motion(Spring::NONE)
                 .child(if active_enabled {
@@ -446,13 +447,14 @@ fn render_stack_reorder_button(
                     inner.entries.swap(active_idx, target_idx);
                     inner.active_index = target_idx;
                 }
-                if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                    cb(StackEditorAction::MoveEntry {
-                        card_id,
-                        instance_id: active_inst,
-                        delta,
-                    });
-                }
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                        StackEditorAction::MoveEntry {
+                            card_id,
+                            instance_id: active_inst,
+                            delta,
+                        },
+                    ));
             }
         })
         .motion(Spring::NONE)
@@ -490,9 +492,10 @@ fn render_smart_rotate_switch(
             if let PopoverContent::StackEditor(inner) = &mut st.content {
                 inner.smart_rotate = next_rotate;
             }
-            if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                cb(StackEditorAction::ToggleSmartRotate(card_id, next_rotate));
-            }
+            st.callbacks
+                .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                    StackEditorAction::ToggleSmartRotate(card_id, next_rotate),
+                ));
         })
         .motion(Spring::NONE)
         .child(
@@ -563,12 +566,14 @@ fn render_add_2x5_grid(
                             0
                         };
                         st.retarget_stack_editor_scroll(next_idx as f32);
-                        if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                            cb(StackEditorAction::AddWidget {
-                                card_id,
-                                widget_id: wid.clone(),
-                            });
-                        }
+                        st.callbacks.emit_action(
+                            crate::popover::PopoverAction::StackEditorAction(
+                                StackEditorAction::AddWidget {
+                                    card_id,
+                                    widget_id: wid.clone(),
+                                },
+                            ),
+                        );
                     })
                     .motion(Spring::NONE)
                     .child(icon(icon_for_sf_symbol(SfSymbol::Plus), 14.0).color(pri))

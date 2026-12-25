@@ -72,9 +72,13 @@ fn render_bt_paired_device_row(
             {
                 item.is_connecting = true;
             }
-            if let Some(cb) = &state.callbacks.on_bt_toggle_device {
-                cb(&dev_id, container_id.as_deref(), is_connected);
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::BluetoothToggleDevice {
+                    device_id: dev_id.clone(),
+                    container_id: container_id.clone(),
+                    currently_connected: is_connected,
+                });
         })
         .child(
             el().size(28.0, 28.0)
@@ -152,9 +156,11 @@ fn render_bt_nearby_device_row(
             {
                 item.is_connecting = true;
             }
-            if let Some(cb) = &state.callbacks.on_bt_pair_device {
-                cb(&dev_id);
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::BluetoothPairDevice(
+                    dev_id.clone(),
+                ));
         })
         .child(
             el().size(26.0, 26.0)

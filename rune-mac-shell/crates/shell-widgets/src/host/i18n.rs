@@ -7,81 +7,15 @@ use rune_script::{ContextError, Module, ToValue};
 use crate::host::context::{HostExecSlot, current_exec_ctx};
 use crate::host::weather_cities::localize_city_name;
 
-/// Supported widget host display locales aligned with `shell_ui::UiLocale`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum WidgetLocale {
-    #[default]
-    ZhCn,
-    ZhTw,
-    ZhHk,
-    EnUs,
-}
-
-impl WidgetLocale {
-    /// Parses a BCP 47 tag (`"en-US"`, `"zh-TW"`, `"zh-HK"`, `"zh-CN"`, etc.) case-insensitively.
-    #[inline]
-    pub fn from_tag(tag: &str) -> Self {
-        let lower = tag.trim().to_ascii_lowercase().replace('_', "-");
-        if lower.starts_with("en") {
-            Self::EnUs
-        } else if matches!(
-            lower.as_str(),
-            "zh-hk" | "zh-mo" | "zh-hant-hk" | "zh-hant-mo"
-        ) || lower.contains("-hk")
-            || lower.contains("-mo")
-        {
-            Self::ZhHk
-        } else if lower == "zh-tw" || lower.starts_with("zh-hant") || lower.contains("-tw") {
-            Self::ZhTw
-        } else {
-            Self::ZhCn
-        }
-    }
-
-    /// Canonical BCP 47 code string.
-    #[inline]
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::ZhCn => "zh-CN",
-            Self::ZhTw => "zh-TW",
-            Self::ZhHk => "zh-HK",
-            Self::EnUs => "en-US",
-        }
-    }
-
-    /// Returns `true` for Simplified (`ZhCn`) or Traditional Chinese (`ZhTw` / `ZhHk`).
-    #[inline]
-    pub const fn is_chinese(self) -> bool {
-        !matches!(self, Self::EnUs)
-    }
-}
+/// Supported widget host display locales, directly aliasing [`nano_i18n::UiLocale`] so widget
+/// runtime modules share one four-locale source of truth without tag round-tripping.
+pub type WidgetLocale = nano_i18n::UiLocale;
 
 /// Picks `cn` for `ZhCn`, `tw` for `ZhTw`/`ZhHk`, and `en` for `EnUs`.
-#[inline]
-pub fn pick3<'a>(loc: WidgetLocale, cn: &'a str, tw: &'a str, en: &'a str) -> &'a str {
-    match loc {
-        WidgetLocale::ZhCn => cn,
-        WidgetLocale::ZhTw | WidgetLocale::ZhHk => tw,
-        WidgetLocale::EnUs => en,
-    }
-}
+pub use nano_i18n::loc3 as pick3;
 
 /// Picks across all 4 variants explicitly (`ZhCn`, `ZhTw`, `ZhHk`, `EnUs`).
-#[inline]
-pub fn pick4<'a>(
-    loc: WidgetLocale,
-    cn: &'a str,
-    tw: &'a str,
-    hk: &'a str,
-    en: &'a str,
-) -> &'a str {
-    match loc {
-        WidgetLocale::ZhCn => cn,
-        WidgetLocale::ZhTw => tw,
-        WidgetLocale::ZhHk => hk,
-        WidgetLocale::EnUs => en,
-    }
-}
+pub use nano_i18n::loc4 as pick4;
 
 /// Formats month + day (`"12月10日"` for Chinese; `"Dec 10"` for `EnUs`).
 pub fn format_date_label(loc: WidgetLocale, month: u8, day: u8) -> String {

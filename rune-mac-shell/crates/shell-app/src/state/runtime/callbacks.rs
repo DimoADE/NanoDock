@@ -15,68 +15,36 @@ use super::types::{
 use crate::state::tray::{TrayClickNotifyFn, TrayLocalLayoutSyncFn};
 
 impl ShellRuntime {
-    /// Registers the `NanoShotController` action trigger callback.
-    pub fn set_shot_trigger_callback(&self, cb: Arc<dyn Fn(ShotTriggerAction) + Send + Sync>) {
-        let _ = self.hooks.shot_trigger_cb.set(cb);
-    }
-
     /// Dispatches a NanoShot action to the mounted `NanoShotController`, if wired.
     pub fn trigger_shot_action(&self, action: ShotTriggerAction) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shot_trigger_cb) {
-            cb(action);
-        }
-    }
-
-    /// Registers a callback notified whenever persistent `NanoShotPreferences` change.
-    pub fn set_shot_prefs_changed_callback(
-        &self,
-        cb: Arc<dyn Fn(shell_win32::NanoShotPreferences) + Send + Sync>,
-    ) {
-        let _ = self.hooks.shot_prefs_changed_cb.set(cb);
+        crate::features::capture_bridge::trigger_shot_action(action);
     }
 
     /// Notifies the mounted `NanoShotController` that `NanoShotPreferences` were updated.
     pub fn notify_shot_prefs_changed(&self, prefs: shell_win32::NanoShotPreferences) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shot_prefs_changed_cb) {
-            cb(prefs);
-        }
-    }
-
-    /// Registers a callback notified whenever global surface material, theme, Reduce Transparency,
-    /// or locale changes so open NanoShot surfaces (such as the History rail) stay in sync.
-    pub fn set_shot_appearance_sync_callback(&self, cb: SurfaceWakeFn) {
-        let _ = self.hooks.shot_appearance_sync_cb.set(cb);
+        crate::features::capture_bridge::sync_preferences(prefs);
     }
 
     /// Synchronizes global surface material, theme, Reduce Transparency, and locale into NanoShot.
     pub fn sync_shot_appearance(&self) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shot_appearance_sync_cb) {
-            cb();
-        }
-    }
-
-    /// Registers a click interceptor for NanoShot completion toast banners.
-    pub fn set_shot_toast_click_callback(&self, cb: Arc<dyn Fn(u32) -> bool + Send + Sync>) {
-        let _ = self.hooks.shot_toast_click_cb.set(cb);
+        crate::features::capture_bridge::sync_appearance();
     }
 
     /// Attempts to handle a toast banner click belonging to NanoShot.
     pub fn try_handle_shot_toast_click(&self, id: u32) -> bool {
-        std::sync::OnceLock::get(&self.hooks.shot_toast_click_cb).is_some_and(|cb| cb(id))
+        crate::features::capture_bridge::try_handle_toast_click(id)
     }
 
     /// Registers the live `ExplorerGuard` taskbar visibility synchronization callback.
     pub fn set_taskbar_visibility_sync(&self, cb: Arc<dyn Fn(bool) + Send + Sync>) {
-        let _ = self.hooks.taskbar_visibility_sync.set(cb);
+        crate::app::core_hooks::set_taskbar_visibility_sync(cb);
     }
 
     /// Dynamically hides or restores native Windows taskbars at runtime via `ExplorerGuard`
     /// and updates the workarea taskbar-hiding flag.
     pub fn sync_taskbar_visibility(&self, hide: bool) {
         self.set_hide_native_taskbars(hide);
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.taskbar_visibility_sync) {
-            cb(hide);
-        }
+        crate::app::core_hooks::sync_taskbar_visibility(hide);
     }
 
     /// Installs the `DockCompositorState::set_auto_hidden` synchronization hook.

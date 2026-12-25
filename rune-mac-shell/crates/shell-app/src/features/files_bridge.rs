@@ -76,9 +76,7 @@ mod enabled {
         }
 
         fn broadcast_files_preferences(&self, prefs: &NanoFilesPreferences) {
-            if let Some(cb) = std::sync::OnceLock::get(&self.0.hooks.files_prefs_sync_cb) {
-                cb(prefs);
-            }
+            sync_files_preferences(prefs);
         }
 
         fn refresh_settings_window(&self) {
@@ -327,57 +325,84 @@ mod enabled {
         );
     }
 
-    fn wire_legacy_runtime_hooks(runtime: &Arc<ShellRuntime>, host: &FilesHostHandle) {
-        let h_open = host.clone();
-        let _ = runtime.hooks.open_files_cb.set(Arc::new(move |path| {
-            h_open.open_files(path);
-        }));
-
-        let h_new = host.clone();
-        let _ = runtime.hooks.open_new_files_cb.set(Arc::new(move |path| {
-            h_new.open_new_files(path);
-        }));
-
-        let h_reveal = host.clone();
-        let _ = runtime
-            .hooks
-            .reveal_files_cb
-            .set(Arc::new(move |dir, select| {
-                h_reveal.reveal_in_files(dir, select);
-            }));
-
-        let h_folder = host.clone();
-        let _ = runtime
-            .hooks
-            .open_shell_folder_cb
-            .set(Arc::new(move |req| h_folder.open_shell_folder(req)));
-
-        let h_prefs = host.clone();
-        let _ = runtime
-            .hooks
-            .files_prefs_sync_cb
-            .set(Arc::new(move |prefs| {
-                h_prefs.apply_preferences(prefs);
-            }));
-
-        let h_arch = host.clone();
-        let _ = runtime
-            .hooks
-            .files_archive_enabled_sync_cb
-            .set(Arc::new(move |enabled| {
-                h_arch.apply_archive_enabled(enabled);
-            }));
-
-        let h_app = host.clone();
-        let _ = runtime.hooks.files_appearance_sync_cb.set(Arc::new(
-            move |dark, reduce_tp, locale, tiled| {
-                h_app.sync_appearance(dark, reduce_tp, locale, tiled);
-            },
-        ));
+    fn active_files_host() -> Option<FilesHostHandle> {
+        ACTIVE_FILES_HOST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    /// Builds the lazy `"files"` Rune [`AnyWindowSpec`], wires legacy `ShellRuntime` callbacks,
-    /// and registers [`FilesFeature`] onto `runtime.feature_registry`.
+    /// Opens or focuses NanoFiles at `initial_path`, returning `Err(initial_path)` when unmounted.
+    pub fn try_open_files(initial_path: Option<PathBuf>) -> Result<(), Option<PathBuf>> {
+        #[cfg(test)]
+        if super::test_hooks::try_open_files(&initial_path) {
+            return Ok(());
+        }
+        if let Some(host) = active_files_host() {
+            host.open_files(initial_path);
+            Ok(())
+        } else {
+            Err(initial_path)
+        }
+    }
+
+    /// Explicitly opens a new NanoFiles window, returning `Err(initial_path)` when unmounted.
+    pub fn try_open_new_files(initial_path: Option<PathBuf>) -> Result<(), Option<PathBuf>> {
+        if let Some(host) = active_files_host() {
+            host.open_new_files(initial_path);
+            Ok(())
+        } else {
+            Err(initial_path)
+        }
+    }
+
+    /// Reveals `select` inside `dir` in NanoFiles asynchronously, returning `true` if handled.
+    pub fn reveal_in_files(dir: PathBuf, select: Option<PathBuf>) -> bool {
+        if let Some(host) = active_files_host() {
+            host.reveal_in_files(dir, select);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dispatches a Windows shell folder open request into NanoFiles, returning `true` if handled.
+    pub fn open_shell_folder(req: shell_win32::folder_handler::FolderOpen) -> bool {
+        active_files_host().is_some_and(|host| host.open_shell_folder(req))
+    }
+
+    /// Returns a cloned folder-handler callback bound to the live [`FilesHostHandle`], if mounted.
+    pub fn open_shell_folder_callback()
+    -> Option<Arc<dyn Fn(shell_win32::folder_handler::FolderOpen) -> bool + Send + Sync>> {
+        let host = active_files_host()?;
+        Some(Arc::new(move |req| host.open_shell_folder(req)))
+    }
+
+    /// Broadcasts updated [`NanoFilesPreferences`] to all mounted NanoFiles windows.
+    pub fn sync_files_preferences(prefs: &NanoFilesPreferences) {
+        #[cfg(test)]
+        super::test_hooks::notify_prefs_sync(prefs);
+        if let Some(host) = active_files_host() {
+            host.apply_preferences(prefs);
+        }
+    }
+
+    /// Broadcasts NanoArchive enabled state to all mounted NanoFiles windows.
+    pub fn sync_files_archive_enabled(enabled: bool) {
+        if let Some(host) = active_files_host() {
+            host.apply_archive_enabled(enabled);
+        }
+    }
+
+    /// Synchronizes theme, Reduce Transparency, locale, and sidebar layout into NanoFiles.
+    pub fn sync_files_appearance(dark: bool, reduce_tp: bool, locale: UiLocale, tiled: bool) {
+        if let Some(host) = active_files_host() {
+            host.sync_appearance(dark, reduce_tp, locale, tiled);
+        }
+    }
+
+    /// Builds the lazy `"files"` Rune [`AnyWindowSpec`], stores the strongly-typed
+    /// [`FilesHostHandle`], and registers [`FilesFeature`] onto `runtime.feature_registry`.
     pub fn build_files_window(
         runtime: &Arc<ShellRuntime>,
         initially_visible: bool,
@@ -397,7 +422,6 @@ mod enabled {
             },
         );
         let feature = Arc::new(FilesFeature::new(host.clone()));
-        wire_legacy_runtime_hooks(runtime, &host);
         register_files_feature(&runtime.feature_registry, &feature);
         if let Ok(mut slot) = ACTIVE_FILES_HOST.lock() {
             *slot = Some(host);
@@ -424,13 +448,20 @@ mod enabled {
 }
 
 #[cfg(feature = "feat-files")]
-pub use enabled::{ShellRuntimeFilesBridge, build_files_window, shutdown_files};
+pub use enabled::{
+    ShellRuntimeFilesBridge, build_files_window, open_shell_folder, open_shell_folder_callback,
+    reveal_in_files, shutdown_files, sync_files_appearance, sync_files_archive_enabled,
+    sync_files_preferences, try_open_files, try_open_new_files,
+};
 
 #[cfg(not(feature = "feat-files"))]
 mod disabled {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use rune::AnyWindowSpec;
+    use shell_ui::UiLocale;
+    use shell_win32::NanoFilesPreferences;
 
     use crate::state::ShellRuntime;
 
@@ -446,9 +477,119 @@ mod disabled {
         None
     }
 
+    pub fn try_open_files(initial_path: Option<PathBuf>) -> Result<(), Option<PathBuf>> {
+        #[cfg(test)]
+        if super::test_hooks::try_open_files(&initial_path) {
+            return Ok(());
+        }
+        Err(initial_path)
+    }
+
+    pub fn try_open_new_files(initial_path: Option<PathBuf>) -> Result<(), Option<PathBuf>> {
+        Err(initial_path)
+    }
+
+    pub fn reveal_in_files(_dir: PathBuf, _select: Option<PathBuf>) -> bool {
+        false
+    }
+
+    pub fn open_shell_folder(_req: shell_win32::folder_handler::FolderOpen) -> bool {
+        false
+    }
+
+    pub fn open_shell_folder_callback()
+    -> Option<Arc<dyn Fn(shell_win32::folder_handler::FolderOpen) -> bool + Send + Sync>> {
+        None
+    }
+
+    pub fn sync_files_preferences(prefs: &NanoFilesPreferences) {
+        #[cfg(test)]
+        super::test_hooks::notify_prefs_sync(prefs);
+        let _ = prefs;
+    }
+
+    pub fn sync_files_archive_enabled(_enabled: bool) {}
+
+    pub fn sync_files_appearance(_dark: bool, _reduce_tp: bool, _locale: UiLocale, _tiled: bool) {}
+
     /// No-op teardown when `feat-files` is compiled out.
     pub fn shutdown_files() {}
 }
 
 #[cfg(not(feature = "feat-files"))]
-pub use disabled::{build_files_window, shutdown_files};
+pub use disabled::{
+    build_files_window, open_shell_folder, open_shell_folder_callback, reveal_in_files,
+    shutdown_files, sync_files_appearance, sync_files_archive_enabled, sync_files_preferences,
+    try_open_files, try_open_new_files,
+};
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+    use shell_win32::NanoFilesPreferences;
+
+    type PrefsSyncFn = Arc<dyn Fn(&NanoFilesPreferences) + Send + Sync>;
+    type OpenFilesFn = Arc<dyn Fn(Option<PathBuf>) + Send + Sync>;
+
+    struct FilesTestHooks {
+        prefs_sync: Option<PrefsSyncFn>,
+        open_files: Option<OpenFilesFn>,
+    }
+
+    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+    static TEST_HOOKS: RwLock<FilesTestHooks> = RwLock::new(FilesTestHooks {
+        prefs_sync: None,
+        open_files: None,
+    });
+
+    pub(crate) struct FilesTestHooksGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for FilesTestHooksGuard {
+        fn drop(&mut self) {
+            let mut guard = TEST_HOOKS.write().unwrap_or_else(|e| e.into_inner());
+            guard.prefs_sync = None;
+            guard.open_files = None;
+        }
+    }
+
+    pub(crate) fn install_test_hooks(
+        prefs_sync: Option<PrefsSyncFn>,
+        open_files: Option<OpenFilesFn>,
+    ) -> FilesTestHooksGuard {
+        let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = TEST_HOOKS.write().unwrap_or_else(|e| e.into_inner());
+        guard.prefs_sync = prefs_sync;
+        guard.open_files = open_files;
+        drop(guard);
+        FilesTestHooksGuard { _lock: lock }
+    }
+
+    pub(super) fn notify_prefs_sync(prefs: &NanoFilesPreferences) {
+        let cb = TEST_HOOKS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .prefs_sync
+            .clone();
+        if let Some(cb) = cb {
+            cb(prefs);
+        }
+    }
+
+    pub(super) fn try_open_files(path: &Option<PathBuf>) -> bool {
+        let cb = TEST_HOOKS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_files
+            .clone();
+        if let Some(cb) = cb {
+            cb(path.clone());
+            true
+        } else {
+            false
+        }
+    }
+}

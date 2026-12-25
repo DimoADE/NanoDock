@@ -41,9 +41,9 @@ fn render_wifi_disconnect_button(idx: usize, strings: &I18nStrings, p: &WifiShee
                     item.connected = false;
                 }
             }
-            if let Some(cb) = &state.callbacks.on_wifi_disconnect {
-                cb();
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::WifiDisconnect);
         })
         .child(
             text(strings.cc_disconnect)
@@ -240,11 +240,22 @@ fn render_wifi_network_row(
                     inner.wifi_status_error = None;
                 }
                 if has_profile {
-                    if let Some(cb) = &state.callbacks.on_wifi_connect_saved {
-                        cb(&ssid_click, guid_click);
-                    }
-                } else if let Some(cb) = &state.callbacks.on_wifi_connect_password {
-                    cb(&ssid_click, &[], &sec_click, &cipher_click, guid_click);
+                    state
+                        .callbacks
+                        .emit_action(crate::popover::PopoverAction::WifiConnectSaved {
+                            ssid: ssid_click.clone(),
+                            interface_guid_u128: guid_click,
+                        });
+                } else {
+                    state
+                        .callbacks
+                        .emit_action(crate::popover::PopoverAction::WifiConnectPassword {
+                            ssid: ssid_click.clone(),
+                            password_bytes: Vec::new(),
+                            security_tag: sec_click.clone(),
+                            cipher_tag: cipher_click.clone(),
+                            interface_guid_u128: guid_click,
+                        });
                 }
             } else {
                 state.open_wifi_password_for(

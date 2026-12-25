@@ -114,8 +114,8 @@ impl LiveServices {
     ) -> Option<shell_win32::folder_handler::FolderHandler> {
         use shell_win32::folder_handler::{FolderHandler, restore, update};
 
-        let callback = std::sync::OnceLock::get(&runtime.hooks.open_shell_folder_cb)?;
-        let handler = match FolderHandler::start(Arc::clone(callback)) {
+        let callback = crate::features::files_bridge::open_shell_folder_callback()?;
+        let handler = match FolderHandler::start(callback) {
             Ok(handler) => handler,
             Err(err) => {
                 shell_win32::log_warn(format!("NanoFiles folder receiver failed: {err}"));

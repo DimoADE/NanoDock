@@ -15,6 +15,7 @@ use macos_kit::{
         typography::{FONT_WEIGHT_MEDIUM, MacTextRole, MacTypography},
     },
 };
+use nano_i18n::loc3 as loc;
 use rune::{El, Icon, ScrollFade, ScrollSpec, TextStyle, Tx, col, icon, row, text};
 use shell_ui::popover::gallery_island::GalleryIslandAction;
 use shell_ui::popover::gallery_window::Gallery;
@@ -25,7 +26,7 @@ use super::{
         normalized_builtin_page_order, toggle_builtin_page,
     },
     forms::{
-        PresetGridSpec, SegmentedRowSpec, catalog_accent_color, config_info_card, loc3 as loc,
+        PresetGridSpec, SegmentedRowSpec, catalog_accent_color, config_info_card,
         mac_preset_grid_row, mac_segmented_row, mac_switch_row, render_calendar_config_sections,
         render_mail_config_sections,
     },

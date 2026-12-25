@@ -156,9 +156,11 @@ pub fn compute_safely_remove_popover_height_dip(sr: &SafelyRemoveState) -> f32 {
 }
 
 fn emit_action(state: &mut PopoverState, action_id: &str) {
-    if let Some(cb) = &state.callbacks.on_menu_action {
-        cb(action_id);
-    }
+    state
+        .callbacks
+        .emit_action(crate::popover::PopoverAction::MenuAction(
+            action_id.to_string(),
+        ));
 }
 
 struct Palette {
@@ -562,9 +564,9 @@ fn render_footer(locale: UiLocale, p: &Palette) -> El {
         .hit()
         .on_press(|state: &mut PopoverState| {
             emit_action(state, SAFELY_REMOVE_ACTION_OPEN_DEVICES);
-            if let Some(dismiss) = &state.callbacks.on_dismiss {
-                dismiss();
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::Dismiss);
         })
         .child(
             text(label)

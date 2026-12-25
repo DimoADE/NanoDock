@@ -1,7 +1,7 @@
 //! Runtime action triggers for the 5 global shortcuts (Dock, Tray, Launcher, Notifications, Radial Menu).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shell_compositor::inject_alt_menu_mask_keyup;
@@ -15,16 +15,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::popovers::{PopoverController, toggle_notification_center_from_hotkey};
-use crate::radial_menu::RadialMenuController;
+use crate::radial_menu::active_radial_controller;
 use crate::spotlight::SpotlightController;
 use crate::state::{ShellRuntime, ShotTriggerAction};
-
-fn resolve_radial_controller(
-    runtime: &ShellRuntime,
-) -> Option<&Mutex<RadialMenuController>> {
-    OnceLock::get(&runtime.hooks.radial_menu_controller)?
-        .downcast_ref::<Mutex<RadialMenuController>>()
-}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -167,11 +160,9 @@ fn trigger_open_spotlight(
 }
 
 fn trigger_open_files(runtime: &Arc<ShellRuntime>) {
-    if runtime.files_preferences().enabled
-        && let Some(cb) = OnceLock::get(&runtime.hooks.open_files_cb)
+    if !runtime.files_preferences().enabled
+        || crate::features::files_bridge::try_open_files(None).is_err()
     {
-        cb(None);
-    } else {
         crate::os_services::thread_pool::submit_mta(|| {
             if let Err(err) = shell_win32::open_file_explorer() {
                 eprintln!("[shell-app] Shortcut OpenFiles fallback open_file_explorer failed: {err}");
@@ -198,7 +189,7 @@ pub(crate) fn begin_radial_hold_session(
     }
 
     let cursor_px = get_cursor_pos_px().unwrap_or((960, 540));
-    if let Some(ctrl_arc) = resolve_radial_controller(runtime)
+    if let Some(ctrl_arc) = active_radial_controller()
         && let Ok(mut ctrl) = ctrl_arc.lock()
     {
         ctrl.open_at_cursor(cursor_px, runtime);
@@ -222,7 +213,7 @@ pub(crate) fn begin_radial_hold_session(
                     break;
                 }
                 if let Some(pos) = get_cursor_pos_px()
-                    && let Some(ctrl_arc) = resolve_radial_controller(&rt)
+                    && let Some(ctrl_arc) = active_radial_controller()
                     && let Ok(mut ctrl) = ctrl_arc.lock()
                 {
                     ctrl.update_cursor_px(pos);
@@ -243,7 +234,7 @@ pub(crate) fn begin_radial_hold_session(
                     break;
                 }
             }
-            if let Some(ctrl_arc) = resolve_radial_controller(&rt)
+            if let Some(ctrl_arc) = active_radial_controller()
                 && let Ok(mut ctrl) = ctrl_arc.lock()
             {
                 ctrl.finish(commit, &rt);
@@ -251,7 +242,7 @@ pub(crate) fn begin_radial_hold_session(
             active_flag.store(false, Ordering::Release);
         });
     if spawn_res.is_err() {
-        if let Some(ctrl_arc) = resolve_radial_controller(runtime)
+        if let Some(ctrl_arc) = active_radial_controller()
             && let Ok(mut ctrl) = ctrl_arc.lock()
         {
             ctrl.finish(false, runtime);

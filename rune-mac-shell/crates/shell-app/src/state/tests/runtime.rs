@@ -144,14 +144,20 @@ fn quit_shell_is_idempotent_wakes_both_primary_surfaces_and_guards_confirm_reent
 
     let archive_shutdowns = Arc::new(AtomicUsize::new(0));
     let as_cnt = Arc::clone(&archive_shutdowns);
-    let _ = runtime.hooks.archive_shutdown_cb.set(Arc::new(move || {
-        as_cnt.fetch_add(1, Ordering::AcqRel);
-    }));
+    let _archive_shutdown_guard =
+        crate::features::archive_bridge::test_hooks::install_test_shutdown_hook(Arc::new(
+            move || {
+                as_cnt.fetch_add(1, Ordering::AcqRel);
+            },
+        ));
     let appmgr_shutdowns = Arc::new(AtomicUsize::new(0));
     let am_cnt = Arc::clone(&appmgr_shutdowns);
-    let _ = runtime.hooks.appmgr_shutdown_cb.set(Arc::new(move || {
-        am_cnt.fetch_add(1, Ordering::AcqRel);
-    }));
+    let _appmgr_shutdown_guard =
+        crate::features::appmgr_bridge::test_hooks::install_test_shutdown_hook(Arc::new(
+            move || {
+                am_cnt.fetch_add(1, Ordering::AcqRel);
+            },
+        ));
 
     runtime
         .workarea_state

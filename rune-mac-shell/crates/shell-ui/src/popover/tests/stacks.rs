@@ -56,15 +56,13 @@ fn downloads_stack_popover_caps_15_items_handles_empty_and_dispatches_clicks() {
     let dismissed_cb = Arc::clone(&dismissed);
     let mut st = PopoverState::new(
         full_content,
-        PopoverCallbacks {
-            on_menu_action: Some(Arc::new(move |id| {
-                actions_cb.lock().unwrap().push(id.to_string());
-            })),
-            on_dismiss: Some(Arc::new(move || {
+        PopoverCallbacks::from_action(move |action| match action {
+            PopoverAction::MenuAction(id) => actions_cb.lock().unwrap().push(id),
+            PopoverAction::Dismiss => {
                 dismissed_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        },
+            }
+            _ => {}
+        }),
     );
     st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
     st.snap_open_settled();
@@ -120,15 +118,13 @@ fn downloads_stack_popover_caps_15_items_handles_empty_and_dispatches_clicks() {
     let empty_dismisses_cb = Arc::clone(&empty_dismisses);
     let mut empty_st = PopoverState::new(
         empty_content,
-        PopoverCallbacks {
-            on_menu_action: Some(Arc::new(move |id| {
-                empty_actions_cb.lock().unwrap().push(id.to_string());
-            })),
-            on_dismiss: Some(Arc::new(move || {
+        PopoverCallbacks::from_action(move |action| match action {
+            PopoverAction::MenuAction(id) => empty_actions_cb.lock().unwrap().push(id),
+            PopoverAction::Dismiss => {
                 empty_dismisses_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..PopoverCallbacks::default()
-        },
+            }
+            _ => {}
+        }),
     );
     empty_st.snap_open_settled();
     let esz = empty_st.window_size_dip();
@@ -227,12 +223,11 @@ fn window_fan_popover_caps_8_cards_hit_tests_hydrates_thumbnails_and_dispatches_
 
     let mut st = PopoverState::new(
         fan_3,
-        PopoverCallbacks {
-            on_dismiss: Some(Arc::new(move || {
+        PopoverCallbacks::from_action(move |action| {
+            if matches!(action, PopoverAction::Dismiss) {
                 dismissed_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        },
+            }
+        }),
     );
     st.set_on_window_fan_select(Some(Arc::new(move |hwnd, is_min| {
         selected_cb.lock().unwrap().push((hwnd, is_min));
@@ -477,15 +472,13 @@ fn ime_popover_renders_themes_and_emits_all_actions() {
         let dismissed = Arc::new(AtomicUsize::new(0));
         let emitted_cb = Arc::clone(&emitted);
         let dismissed_cb = Arc::clone(&dismissed);
-        let callbacks = PopoverCallbacks {
-            on_menu_action: Some(Arc::new(move |id| {
-                emitted_cb.lock().unwrap().push(id.to_string());
-            })),
-            on_dismiss: Some(Arc::new(move || {
+        let callbacks = PopoverCallbacks::from_action(move |action| match action {
+            PopoverAction::MenuAction(id) => emitted_cb.lock().unwrap().push(id),
+            PopoverAction::Dismiss => {
                 dismissed_cb.fetch_add(1, Ordering::Relaxed);
-            })),
-            ..Default::default()
-        };
+            }
+            _ => {}
+        });
         let mut st = PopoverState::new(content.clone(), callbacks);
         st.dark = dark;
         st.set_reduce_transparency(rt_flag);
@@ -577,12 +570,11 @@ fn widget_settings_popover_renders_themes_and_emits_weather_and_reminder_actions
         (WIDGET_SETTINGS_WIDTH_DIP, WIDGET_SETTINGS_HEIGHT_DIP)
     );
 
-    let cbs = PopoverCallbacks {
-        on_widget_settings_action: Some(Arc::new(move |act| {
+    let cbs = PopoverCallbacks::from_action(move |action| {
+        if let PopoverAction::WidgetSettingsAction(act) = action {
             captured.lock().unwrap().push(act);
-        })),
-        ..PopoverCallbacks::default()
-    };
+        }
+    });
 
     for (dark, rt_flag) in [(true, false), (false, false), (true, true)] {
         let mut st = PopoverState::new(content.clone(), cbs.clone());
@@ -698,15 +690,13 @@ fn safely_remove_popover_renders_themes_and_dispatches_all_actions() {
     let actions_cb = Arc::clone(&actions);
     let dismissed = Arc::new(AtomicUsize::new(0));
     let dismissed_cb = Arc::clone(&dismissed);
-    let cbs = PopoverCallbacks {
-        on_menu_action: Some(Arc::new(move |id| {
-            actions_cb.lock().unwrap().push(id.to_string());
-        })),
-        on_dismiss: Some(Arc::new(move || {
+    let cbs = PopoverCallbacks::from_action(move |action| match action {
+        PopoverAction::MenuAction(id) => actions_cb.lock().unwrap().push(id),
+        PopoverAction::Dismiss => {
             dismissed_cb.fetch_add(1, Ordering::SeqCst);
-        })),
-        ..Default::default()
-    };
+        }
+        _ => {}
+    });
 
     for (dark, frosted, reduced) in [
         (false, false, false),

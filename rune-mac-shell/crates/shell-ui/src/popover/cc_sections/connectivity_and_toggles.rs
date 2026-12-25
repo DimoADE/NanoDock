@@ -519,17 +519,9 @@ fn build_screenshot_shortcut(title: &'static str, ctx: &CcThemeContext) -> El {
         false,
         ctx,
         |s| {
-            if let Some(cb) = &s.callbacks.on_dismiss {
-                cb();
-            }
-            if let Some(cb) = s
-                .callbacks
-                .on_shot_region
-                .as_ref()
-                .or(s.callbacks.on_fullscreen_capture.as_ref())
-            {
-                cb();
-            }
+            s.callbacks.emit_action(crate::popover::PopoverAction::Dismiss);
+            s.callbacks
+                .emit_action(crate::popover::PopoverAction::ShotRegion);
         },
     )
     .on_layout_tx(|s: &mut PopoverState, rect: [f32; 4], tx: &mut Tx| {
@@ -586,9 +578,8 @@ pub(super) fn build_bento_row2(cc: &ControlCenterState, ctx: &CcThemeContext) ->
             if let Some(inner) = s.control_center_mut() {
                 inner.do_not_disturb = !inner.do_not_disturb;
             }
-            if let Some(cb) = &s.callbacks.on_toggle_do_not_disturb {
-                cb();
-            }
+            s.callbacks
+                .emit_action(crate::popover::PopoverAction::ToggleDoNotDisturb);
         },
     );
     let power = shortcut(
@@ -601,9 +592,8 @@ pub(super) fn build_bento_row2(cc: &ControlCenterState, ctx: &CcThemeContext) ->
             if let Some(inner) = s.control_center_mut() {
                 inner.energy_saver_enabled = Some(!inner.energy_saver_enabled.unwrap_or(false));
             }
-            if let Some(cb) = &s.callbacks.on_toggle_energy_saver {
-                cb();
-            }
+            s.callbacks
+                .emit_action(crate::popover::PopoverAction::ToggleEnergySaver);
         },
     );
     let stage = shortcut(
@@ -619,9 +609,8 @@ pub(super) fn build_bento_row2(cc: &ControlCenterState, ctx: &CcThemeContext) ->
             {
                 sm.enabled = !sm.enabled;
             }
-            if let Some(cb) = &s.callbacks.on_toggle_stage_manager {
-                cb();
-            }
+            s.callbacks
+                .emit_action(crate::popover::PopoverAction::ToggleStageManager);
         },
     )
     .on_layout_tx(|s: &mut PopoverState, rect: [f32; 4], tx: &mut Tx| {
@@ -651,9 +640,8 @@ pub(super) fn build_bento_row2(cc: &ControlCenterState, ctx: &CcThemeContext) ->
         ctx.dark,
         ctx,
         |s| {
-            if let Some(cb) = &s.callbacks.on_toggle_theme {
-                cb();
-            }
+            s.callbacks
+                .emit_action(crate::popover::PopoverAction::ToggleTheme);
         },
     );
     let capture = build_screenshot_shortcut(strings.cc_shot_title, ctx);
@@ -669,12 +657,9 @@ pub(super) fn build_bento_row2(cc: &ControlCenterState, ctx: &CcThemeContext) ->
         false,
         ctx,
         |s| {
-            if let Some(cb) = &s.callbacks.on_dismiss {
-                cb();
-            }
-            if let Some(cb) = &s.callbacks.on_open_system_settings {
-                cb();
-            }
+            s.callbacks.emit_action(crate::popover::PopoverAction::Dismiss);
+            s.callbacks
+                .emit_action(crate::popover::PopoverAction::OpenSystemSettings);
         },
     );
     row()
@@ -718,9 +703,9 @@ fn build_night_light_card(
         {
             inner.night_light_enabled = Some(!cur);
         }
-        if let Some(cb) = &state.callbacks.on_toggle_night_light {
-            cb();
-        }
+        state
+            .callbacks
+            .emit_action(crate::popover::PopoverAction::ToggleNightLight);
     })
 }
 

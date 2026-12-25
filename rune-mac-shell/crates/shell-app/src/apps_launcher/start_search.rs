@@ -757,11 +757,9 @@ impl AppsLauncherController {
             StartSearchAction::OpenLocation => {
                 self.close(runtime);
                 let target_dir = path.parent().map(PathBuf::from);
-                if runtime.files_preferences().enabled
-                    && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
+                if !runtime.files_preferences().enabled
+                    || crate::features::files_bridge::try_open_files(target_dir).is_err()
                 {
-                    cb(target_dir);
-                } else {
                     crate::os_services::thread_pool::submit_mta(move || {
                         allow_set_foreground_window_any();
                         let _ = reveal_in_explorer(&path);
@@ -770,12 +768,10 @@ impl AppsLauncherController {
             }
             _ => {
                 self.close(runtime);
-                if is_dir
+                let handled = is_dir
                     && runtime.files_preferences().enabled
-                    && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
-                {
-                    cb(Some(path));
-                } else {
+                    && crate::features::files_bridge::try_open_files(Some(path.clone())).is_ok();
+                if !handled {
                     crate::os_services::thread_pool::submit_mta(move || {
                         allow_set_foreground_window_any();
                         let _ = open_path_safely(&path);

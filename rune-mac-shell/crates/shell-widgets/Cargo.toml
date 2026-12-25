@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Sandboxed crates.io Rune 0.14 desktop widget runtime with single-thread wake scheduler, SWR HTTPS networking, hot-reload, and Dev Mode diagnostics."
 
 [dependencies]
+nano-i18n = { workspace = true }
 notify = { workspace = true }
 rune-script = { workspace = true }
 rune-script-modules = { workspace = true }

@@ -365,3 +365,40 @@ fn island_i18n_covers_all_14_categories_and_common_labels_without_simplified_lea
         "私隱守護"
     );
 }
+
+#[test]
+fn top_level_loc_primitives_and_from_tag_cover_all_four_locales() {
+    assert_eq!(UiLocale::from_tag("en-US"), UiLocale::EnUs);
+    assert_eq!(UiLocale::from_tag("zh_HK"), UiLocale::ZhHk);
+    assert_eq!(UiLocale::from_tag("zh-Hant-TW"), UiLocale::ZhTw);
+    assert_eq!(UiLocale::from_tag("zh-CN"), UiLocale::ZhCn);
+    assert_eq!(UiLocale::from_tag("unknown-tag"), UiLocale::ZhCn);
+
+    assert_eq!(loc4(UiLocale::ZhCn, "简", "台", "港", "EN"), "简");
+    assert_eq!(loc4(UiLocale::ZhTw, "简", "台", "港", "EN"), "台");
+    assert_eq!(loc4(UiLocale::ZhHk, "简", "台", "港", "EN"), "港");
+    assert_eq!(loc4(UiLocale::EnUs, "简", "台", "港", "EN"), "EN");
+    assert_eq!(island::loc4(UiLocale::ZhHk, "简", "台", "港", "EN"), "港");
+
+    let owned_cn = String::from("已启用");
+    let owned_tw = String::from("已啟用");
+    let owned_en = String::from("Enabled");
+    assert_eq!(loc3(UiLocale::ZhCn, &owned_cn, &owned_tw, &owned_en), "已启用");
+    assert_eq!(loc3(UiLocale::ZhTw, &owned_cn, &owned_tw, &owned_en), "已啟用");
+    assert_eq!(loc3(UiLocale::ZhHk, &owned_cn, &owned_tw, &owned_en), "已啟用");
+    assert_eq!(loc3(UiLocale::EnUs, &owned_cn, &owned_tw, &owned_en), "Enabled");
+
+    for &locale in UiLocale::ALL {
+        for enabled in [true, false] {
+            let label = localized_on_off(locale, enabled);
+            assert!(!label.is_empty());
+            match locale {
+                UiLocale::EnUs => assert!(!contains_cjk_or_fullwidth(label)),
+                UiLocale::ZhTw | UiLocale::ZhHk => {
+                    assert!(!contains_simplified_only_hanzi(label));
+                }
+                UiLocale::ZhCn => {}
+            }
+        }
+    }
+}

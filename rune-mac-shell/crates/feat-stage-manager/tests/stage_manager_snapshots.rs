@@ -168,33 +168,27 @@ fn control_center_stage_manager_tile_and_sheet_state_transitions() {
     let sidebar_hits = Arc::new(AtomicUsize::new(0));
     let anim_hits = Arc::new(AtomicUsize::new(0));
     let spring_hits = Arc::new(AtomicUsize::new(0));
-    let callbacks = PopoverCallbacks {
-        on_toggle_stage_manager: Some({
-            let toggle_hits = Arc::clone(&toggle_hits);
-            Arc::new(move || {
+    let callbacks = PopoverCallbacks::from_action({
+        let toggle_hits = Arc::clone(&toggle_hits);
+        let sidebar_hits = Arc::clone(&sidebar_hits);
+        let anim_hits = Arc::clone(&anim_hits);
+        let spring_hits = Arc::clone(&spring_hits);
+        move |action| match action {
+            shell_ui::PopoverAction::ToggleStageManager => {
                 toggle_hits.fetch_add(1, Ordering::Relaxed);
-            })
-        }),
-        on_toggle_stage_sidebar: Some({
-            let sidebar_hits = Arc::clone(&sidebar_hits);
-            Arc::new(move || {
+            }
+            shell_ui::PopoverAction::ToggleStageSidebar => {
                 sidebar_hits.fetch_add(1, Ordering::Relaxed);
-            })
-        }),
-        on_set_stage_anim_mode: Some({
-            let anim_hits = Arc::clone(&anim_hits);
-            Arc::new(move |_| {
+            }
+            shell_ui::PopoverAction::SetStageAnimMode(_) => {
                 anim_hits.fetch_add(1, Ordering::Relaxed);
-            })
-        }),
-        on_set_stage_spring_preset: Some({
-            let spring_hits = Arc::clone(&spring_hits);
-            Arc::new(move |_| {
+            }
+            shell_ui::PopoverAction::SetStageSpringPreset(_) => {
                 spring_hits.fetch_add(1, Ordering::Relaxed);
-            })
-        }),
-        ..Default::default()
-    };
+            }
+            _ => {}
+        }
+    });
 
     let content = PopoverContent::ControlCenter(cc_demo_state(false));
     let size = compute_popover_size_dip(&content);

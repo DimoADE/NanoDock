@@ -372,9 +372,11 @@ fn render_notification_group_header(
                     inner.collapsed_groups.retain(|k| k != &toggle_key);
                 }
             }
-            if let Some(cb) = &state.callbacks.on_toggle_notification_group {
-                cb(&toggle_key);
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::ToggleNotificationGroup(
+                    toggle_key.clone(),
+                ));
         })
         .child(app_icon_el)
         .child(
@@ -418,9 +420,11 @@ fn render_notification_group_header(
                     });
                     inner.collapsed_groups.retain(|k| k != &clear_group_key);
                 }
-                if let Some(cb) = &state.callbacks.on_dismiss_notification_group {
-                    cb(&clear_group_key);
-                }
+                state
+                    .callbacks
+                    .emit_action(crate::popover::PopoverAction::DismissNotificationGroup(
+                        clear_group_key.clone(),
+                    ));
             })
             .child(
                 icon(&NC_DISMISS_X_ICON, 16.0)
@@ -453,9 +457,9 @@ fn render_notification_card_top_row(
             if let PopoverContent::NotificationCenter(inner) = &mut state.content {
                 inner.items.retain(|n| n.id != notif_id);
             }
-            if let Some(cb) = &state.callbacks.on_dismiss_notification {
-                cb(notif_id);
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::DismissNotification(notif_id));
         })
         .child(
             icon(&NC_DISMISS_X_ICON, 16.0)
@@ -570,9 +574,9 @@ fn render_notification_card(
         .radius(6.0)
         .hit()
         .on_press(move |state: &mut PopoverState| {
-            if let Some(cb) = &state.callbacks.on_activate_notification {
-                cb(notif_id);
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::ActivateNotification(notif_id));
         });
     if let Some(badge) = inline_icon {
         body_click_row = body_click_row.child(badge);
@@ -829,9 +833,9 @@ fn render_notification_list_section(
 }
 
 pub(super) fn edit_widgets(state: &mut PopoverState) {
-    if let Some(cb) = &state.callbacks.on_edit_widgets {
-        cb();
-    }
+    state
+        .callbacks
+        .emit_action(crate::popover::PopoverAction::EditWidgets);
 }
 
 fn render_notification_footer(
@@ -891,9 +895,9 @@ fn render_notification_footer(
                     inner.items.clear();
                     inner.collapsed_groups.clear();
                 }
-                if let Some(cb) = &state.callbacks.on_clear_all_notifications {
-                    cb();
-                }
+                state
+                    .callbacks
+                    .emit_action(crate::popover::PopoverAction::ClearAllNotifications);
             })
             .child(icon(&NC_DISMISS_X_ICON, 22.0).color(p.primary));
         footer = footer.child(clear_button);

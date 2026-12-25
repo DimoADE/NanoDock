@@ -373,3 +373,35 @@ fn nav_apps_renamed_and_permissions_and_drive_picker_work() {
             if app_id == "wechat"
     )));
 }
+
+#[test]
+fn app_mgr_strings_four_locales_have_no_simplified_or_cjk_leakage() {
+    const SIMPLIFIED_ONLY: &[char] = &[
+        '蓝', '备', '对', '码', '开', '统', '设', '败', '无', '发', '断', '连', '线', '离',
+        '显', '变', '请', '组', '选', '邮', '账', '号', '历', '编', '译', '错', '误', '预',
+        '检', '远', '脚', '录', '创', '装', '删', '关', '闭', '启', '暂', '贴', '图', '读',
+        '网', '络', '项', '执', '绪', '储', '触', '额', '热', '载', '击', '诊', '资', '复',
+        '写', '识', '键', '顶', '简', '体', '国', '该', '为', '传', '异', '态', '仅', '进',
+        '点', '并', '经', '从', '后', '动', '这', '个', '还', '没', '现', '应', '权', '残',
+        '盘', '护', '软', '迁',
+    ];
+    let en_dump = format!("{:?}", app_mgr_strings(UiLocale::EnUs));
+    assert!(
+        !en_dump.chars().any(|c| matches!(
+            c as u32,
+            0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        )),
+        "EnUs AppMgrStrings leaked CJK characters"
+    );
+    for locale in [UiLocale::ZhTw, UiLocale::ZhHk] {
+        let dump = format!("{:?}", app_mgr_strings(locale));
+        let leaked: Vec<char> = dump
+            .chars()
+            .filter(|c| SIMPLIFIED_ONLY.contains(c))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "{locale:?} AppMgrStrings leaked Simplified Hanzi: {leaked:?}"
+        );
+    }
+}

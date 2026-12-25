@@ -36,7 +36,7 @@ export const MESSAGES = {
     bento: {
       title: "原生为 Windows 11 而生",
       subtitle:
-        "不是叠加在桌面上的沉重 WebView 套壳。17 个纯 Rust Crate 构成完整的硬件光学合成、临界阻尼物理弹簧、沙盒小组件与无损桌面守护体系。",
+        "不是叠加在桌面上的沉重 WebView 套壳。38 个纯 Rust Crate 组成 Tier 0..4 微内核与 9 个可插拔垂直功能箱，构成完整的硬件光学合成、临界阻尼物理弹簧、沙盒小组件与无损桌面守护体系。",
     },
     compare: {
       title: "NanoDock 与传统桌面美化方案对比",
@@ -123,7 +123,7 @@ export const MESSAGES = {
     bento: {
       title: "Engineered natively for Windows 11.",
       subtitle:
-        "Not another heavy WebView overlay. 17 modular Rust crates power hardware optical shaders, critically damped spring physics, sandboxed widgets, and reversible shell integration.",
+        "Not another heavy WebView overlay. 38 modular Rust crates organized as a Tier 0..4 microkernel with 9 optional vertical feature crates power hardware optical shaders, critically damped spring physics, sandboxed widgets, and reversible shell integration.",
     },
     compare: {
       title: "NanoDock vs. Traditional Shell Mods",

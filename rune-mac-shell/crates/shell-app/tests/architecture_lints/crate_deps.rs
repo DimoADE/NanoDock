@@ -463,7 +463,7 @@ fn redline_dead_code_allow_ratchet() {
         ("nanosearch-svc", 1),
         ("shell-ui", 2),
         ("shell-win32", 6),
-        ("shell-app", 226),
+        ("shell-app", 178),
     ];
 
     let mut violations = Vec::new();
@@ -696,13 +696,13 @@ fn extract_struct_body(src: &str, struct_header: &str) -> String {
     panic!("unclosed struct body for `{struct_header}`");
 }
 
-/// Wave 3 Gate (T3.6): `ShellRuntime`'s `LegacyLateHooks` compartment is strictly ratcheted so
-/// `OnceLock` callback hooks and `dyn Any` type-erased slots can only shrink over time, and new
-/// `OnceLock`/`dyn Any` fields cannot sneak back onto top-level `ShellRuntime`.
+/// Wave 8 Gate (T8.1): `ShellRuntime`'s `LegacyLateHooks` compartment is locked permanently to 0
+/// `OnceLock` callback hooks and 0 `dyn Any` type-erased slots, and new `OnceLock`/`dyn Any`
+/// fields cannot sneak back onto top-level `ShellRuntime`.
 #[test]
 fn redline_legacy_late_hooks_ratchet_only_shrinks() {
-    const LEGACY_ONCE_LOCK_CEILING: usize = 37;
-    const LEGACY_DYN_ANY_CEILING: usize = 1;
+    const LEGACY_ONCE_LOCK_CEILING: usize = 0;
+    const LEGACY_DYN_ANY_CEILING: usize = 0;
     const RUNTIME_TOP_ONCE_LOCK_CEILING: usize = 0;
     const RUNTIME_TOP_DYN_ANY_CEILING: usize = 0;
 
@@ -732,12 +732,12 @@ fn redline_legacy_late_hooks_ratchet_only_shrinks() {
     let mut violations = Vec::new();
     if hooks_once_locks > LEGACY_ONCE_LOCK_CEILING {
         violations.push(format!(
-            "LegacyLateHooks OnceLock count {hooks_once_locks} exceeds Wave 3 ratchet ceiling {LEGACY_ONCE_LOCK_CEILING}; use FeatureRegistry/AppCommand instead"
+            "LegacyLateHooks OnceLock count {hooks_once_locks} exceeds Wave 8 ratchet ceiling {LEGACY_ONCE_LOCK_CEILING}; use FeatureRegistry/AppCommand or typed bridge slots instead"
         ));
     }
     if hooks_dyn_any > LEGACY_DYN_ANY_CEILING {
         violations.push(format!(
-            "LegacyLateHooks dyn Any count {hooks_dyn_any} exceeds Wave 3 ratchet ceiling {LEGACY_DYN_ANY_CEILING}; use typed traits instead"
+            "LegacyLateHooks dyn Any count {hooks_dyn_any} exceeds Wave 8 ratchet ceiling {LEGACY_DYN_ANY_CEILING}; use typed traits instead"
         ));
     }
     if runtime_once_locks > RUNTIME_TOP_ONCE_LOCK_CEILING {
@@ -754,6 +754,41 @@ fn redline_legacy_late_hooks_ratchet_only_shrinks() {
     assert!(
         violations.is_empty(),
         "LegacyLateHooks / ShellRuntime ratchet violated: {violations:?}"
+    );
+}
+
+/// Wave 8 Gate (T8.1): `PopoverCallbacks` in `shell-ui` must expose only the single unified
+/// `on_action` channel so legacy flat popover callback fields can never regress back.
+#[test]
+fn redline_popover_callbacks_single_on_action_channel() {
+    let content_path = workspace_crates_dir()
+        .join("shell-ui")
+        .join("src")
+        .join("popover")
+        .join("model")
+        .join("content.rs");
+    let content_src = strip_comments_and_inline_tests(
+        &fs::read_to_string(&content_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", content_path.display())),
+    );
+    let body = extract_struct_body(&content_src, "pub struct PopoverCallbacks");
+    let inner = body.trim().trim_start_matches('{').trim_end_matches('}');
+    let fields: Vec<String> = inner
+        .split(',')
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let before_colon = trimmed.split(':').next()?.trim();
+            let ident = before_colon.split_whitespace().last()?.trim();
+            (!ident.is_empty()).then(|| ident.to_string())
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec!["on_action".to_string()],
+        "PopoverCallbacks must contain only the single `on_action` field, found: {fields:?}"
     );
 }
 

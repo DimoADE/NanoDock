@@ -111,12 +111,13 @@ pub(super) fn render_carousel_row(
             if let PopoverContent::StackEditor(inner) = &mut st.content {
                 inner.active_index = next_idx;
             }
-            if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                cb(StackEditorAction::SelectActive {
-                    card_id,
-                    index: next_idx,
-                });
-            }
+            st.callbacks
+                .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                    StackEditorAction::SelectActive {
+                        card_id,
+                        index: next_idx,
+                    },
+                ));
             tx.wake_after(std::time::Duration::ZERO);
             true
         })
@@ -140,9 +141,10 @@ pub(super) fn render_carousel_row(
                     if let PopoverContent::StackEditor(inner) = &mut st.content {
                         inner.active_index = idx;
                     }
-                    if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                        cb(StackEditorAction::SelectActive { card_id, index: idx });
-                    }
+                    st.callbacks
+                        .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                            StackEditorAction::SelectActive { card_id, index: idx },
+                        ));
                 })
                 .motion(Spring::NONE)
                 .child(
@@ -258,9 +260,10 @@ fn render_carousel_slot(
                 if let PopoverContent::StackEditor(inner) = &mut st.content {
                     inner.active_index = idx;
                 }
-                if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                    cb(StackEditorAction::SelectActive { card_id, index: idx });
-                }
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                        StackEditorAction::SelectActive { card_id, index: idx },
+                    ));
             })
             .motion(Spring::NONE)
             .child(face)
@@ -321,12 +324,13 @@ fn render_carousel_slot(
                         let target = inner.active_index as f32;
                         st.retarget_stack_editor_scroll(target);
                     }
-                    if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                        cb(StackEditorAction::RemoveEntry {
-                            card_id,
-                            instance_id: inst_id,
-                        });
-                    }
+                    st.callbacks
+                        .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                            StackEditorAction::RemoveEntry {
+                                card_id,
+                                instance_id: inst_id,
+                            },
+                        ));
                 })
                 .motion(Spring::NONE)
                 .child(icon(icon_for_sf_symbol(SfSymbol::Minus), 11.0).color(badge_fg)),
@@ -367,19 +371,22 @@ fn handle_carousel_card_drag(
             }
             if can_remove
                 && let Some(screen_px) = d.screen_point()
-                && let Some(cb) = &st.callbacks.on_widget_drag_event
+                && st.callbacks.on_action.is_some()
             {
-                cb(PopoverWidgetDragEvent::Move {
-                    source: PopoverWidgetDragSource::StackEditor {
-                        card_id,
-                        instance_id: inst_id,
-                    },
-                    widget_id: wid_drag.to_string(),
-                    display_name: name_drag.to_string(),
-                    size: sz_drag,
-                    tree: tree_drag.clone().map(Box::new),
-                    screen_px,
-                });
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::WidgetDragEvent(Box::new(
+                        PopoverWidgetDragEvent::Move {
+                            source: PopoverWidgetDragSource::StackEditor {
+                                card_id,
+                                instance_id: inst_id,
+                            },
+                            widget_id: wid_drag.to_string(),
+                            display_name: name_drag.to_string(),
+                            size: sz_drag,
+                            tree: tree_drag.clone().map(Box::new),
+                            screen_px,
+                        },
+                    )));
             }
             tx.wake_after(std::time::Duration::ZERO);
         }
@@ -393,30 +400,35 @@ fn handle_carousel_card_drag(
                 inner.drag_outside = false;
             }
             if !d.cancelled() && moved && outside && can_remove {
-                if let Some(screen_px) = d.screen_point()
-                    && let Some(cb) = &st.callbacks.on_widget_drag_event
-                {
-                    cb(PopoverWidgetDragEvent::Drop {
-                        source: PopoverWidgetDragSource::StackEditor {
-                            card_id,
-                            instance_id: inst_id,
-                        },
-                        widget_id: wid_drag.to_string(),
-                        size: sz_drag,
-                        screen_px,
-                    });
-                } else if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                    cb(StackEditorAction::DetachEntry {
-                        card_id,
-                        instance_id: inst_id,
-                        screen_px: d.screen_point(),
-                    });
+                if let Some(screen_px) = d.screen_point() {
+                    st.callbacks
+                        .emit_action(crate::popover::PopoverAction::WidgetDragEvent(Box::new(
+                            PopoverWidgetDragEvent::Drop {
+                                source: PopoverWidgetDragSource::StackEditor {
+                                    card_id,
+                                    instance_id: inst_id,
+                                },
+                                widget_id: wid_drag.to_string(),
+                                size: sz_drag,
+                                screen_px,
+                            },
+                        )));
+                } else {
+                    st.callbacks
+                        .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                            StackEditorAction::DetachEntry {
+                                card_id,
+                                instance_id: inst_id,
+                                screen_px: None,
+                            },
+                        ));
                 }
                 return;
             }
-            if let Some(cb) = &st.callbacks.on_widget_drag_event {
-                cb(PopoverWidgetDragEvent::Cancel);
-            }
+            st.callbacks
+                .emit_action(crate::popover::PopoverAction::WidgetDragEvent(Box::new(
+                    PopoverWidgetDragEvent::Cancel,
+                )));
             if !d.cancelled() && moved && d.dy.abs() > 42.0 && total > 1 {
                 let delta_page = if d.dy < 0.0 { 1 } else { -1 };
                 let next_idx = ((idx as isize + delta_page).rem_euclid(total as isize)) as usize;
@@ -424,12 +436,13 @@ fn handle_carousel_card_drag(
                 if let PopoverContent::StackEditor(inner) = &mut st.content {
                     inner.active_index = next_idx;
                 }
-                if let Some(cb) = &st.callbacks.on_stack_editor_action {
-                    cb(StackEditorAction::SelectActive {
-                        card_id,
-                        index: next_idx,
-                    });
-                }
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::StackEditorAction(
+                        StackEditorAction::SelectActive {
+                            card_id,
+                            index: next_idx,
+                        },
+                    ));
             }
         }
     }

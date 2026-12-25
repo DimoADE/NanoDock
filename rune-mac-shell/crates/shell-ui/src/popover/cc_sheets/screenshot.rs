@@ -5,7 +5,7 @@ use crate::colors::{fg_muted, fg_primary, fg_secondary, popover_separator};
 use crate::i18n::I18nStrings;
 
 use super::super::icons::CC_CHEVRON_RIGHT_ICON;
-use super::super::model::{ControlCenterState, PopoverSimpleCallback, PopoverState};
+use super::super::model::{ControlCenterState, PopoverAction, PopoverState};
 
 struct ScreenshotActionSpec {
     key: &'static str,
@@ -13,7 +13,7 @@ struct ScreenshotActionSpec {
     glyph: &'static Icon,
     accent: bool,
     chevron: bool,
-    get_cb: fn(&PopoverState) -> Option<PopoverSimpleCallback>,
+    action: PopoverAction,
 }
 
 #[derive(Clone, Copy)]
@@ -28,7 +28,7 @@ struct ScreenshotSheetStyle {
 }
 
 fn render_action_row(spec: ScreenshotActionSpec, style: ScreenshotSheetStyle) -> El {
-    let get_cb = spec.get_cb;
+    let action = spec.action;
     let icon_bg = if spec.accent {
         style.medallion_blue
     } else {
@@ -54,12 +54,8 @@ fn render_action_row(spec: ScreenshotActionSpec, style: ScreenshotSheetStyle) ->
         .hover(style.hover_bg)
         .hit()
         .on_press(move |state: &mut PopoverState| {
-            if let Some(dismiss) = &state.callbacks.on_dismiss {
-                dismiss();
-            }
-            if let Some(cb) = get_cb(state) {
-                cb();
-            }
+            state.callbacks.emit_action(PopoverAction::Dismiss);
+            state.callbacks.emit_action(action.clone());
         })
         .child(
             el().size(24.0, 24.0)
@@ -108,12 +104,7 @@ pub(in crate::popover) fn build_screenshot_sheet_content(
             glyph: &MacIcon::OCR_TEXT_VIEWFINDER,
             accent: true,
             chevron: false,
-            get_cb: |st| {
-                st.callbacks
-                    .on_shot_region
-                    .clone()
-                    .or_else(|| st.callbacks.on_fullscreen_capture.clone())
-            },
+            action: PopoverAction::ShotRegion,
         },
         ScreenshotActionSpec {
             key: "cc-shot-opt-pin-clipboard",
@@ -121,7 +112,7 @@ pub(in crate::popover) fn build_screenshot_sheet_content(
             glyph: &MacIcon::PIN,
             accent: false,
             chevron: false,
-            get_cb: |st| st.callbacks.on_shot_pin_clipboard.clone(),
+            action: PopoverAction::ShotPinClipboard,
         },
         ScreenshotActionSpec {
             key: "cc-shot-opt-toggle-pins",
@@ -129,7 +120,7 @@ pub(in crate::popover) fn build_screenshot_sheet_content(
             glyph: &MacIcon::EYE,
             accent: false,
             chevron: false,
-            get_cb: |st| st.callbacks.on_shot_toggle_pins.clone(),
+            action: PopoverAction::ShotTogglePins,
         },
         ScreenshotActionSpec {
             key: "cc-shot-opt-history",
@@ -137,7 +128,7 @@ pub(in crate::popover) fn build_screenshot_sheet_content(
             glyph: &MacIcon::HISTORY_CLOCK,
             accent: false,
             chevron: true,
-            get_cb: |st| st.callbacks.on_shot_open_history.clone(),
+            action: PopoverAction::ShotOpenHistory,
         },
     ];
 
@@ -147,7 +138,7 @@ pub(in crate::popover) fn build_screenshot_sheet_content(
         glyph: &MacIcon::GEAR,
         accent: false,
         chevron: true,
-        get_cb: |st| st.callbacks.on_shot_open_settings.clone(),
+        action: PopoverAction::ShotOpenSettings,
     };
 
     let mut list = col().key("cc-shot-sheet-body").w_full().gap(5.0).py(2.0);

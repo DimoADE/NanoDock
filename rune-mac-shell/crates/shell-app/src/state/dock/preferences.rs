@@ -201,9 +201,7 @@ impl ShellRuntime {
                 s.tiled_sidebar = tiled_sidebar;
             });
         }
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.surface_style_sync_cb) {
-            cb(dock_surface_style);
-        }
+        crate::app::core_hooks::sync_surface_style(dock_surface_style);
         self.sync_shot_appearance();
         if let Some(cb) = self
             .core_callbacks
@@ -350,9 +348,7 @@ impl ShellRuntime {
             self.wake_all_menubar_surfaces();
         }
         if previous.is_none_or(|old| old.dock_allow_screenshots != norm.dock_allow_screenshots) {
-            if let Some(sync) = std::sync::OnceLock::get(&self.hooks.dock_screenshot_sync) {
-                sync(norm.dock_allow_screenshots);
-            }
+            crate::app::core_hooks::sync_dock_screenshots(norm.dock_allow_screenshots);
             self.sync_shot_appearance();
         }
         if !norm.dock_progress {

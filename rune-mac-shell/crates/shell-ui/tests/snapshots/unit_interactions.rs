@@ -723,16 +723,18 @@ fn popover_bento_control_center_geometry_slider_and_shortcuts() {
     let f2 = flags.clone();
     let f3 = flags.clone();
 
-    let callbacks = PopoverCallbacks {
-        on_menu_action: Some(Arc::new(move |id| m_cb.lock().unwrap().push(id.to_string()))),
-        on_volume_change: Some(Arc::new(move |v| v_cb.lock().unwrap().push(v))),
-        on_toggle_theme: Some(Arc::new(move || f1.lock().unwrap().push("theme"))),
-        on_fullscreen_capture: Some(Arc::new(move || capture.lock().unwrap().push("capture"))),
-        on_open_system_settings: Some(Arc::new(move || settings.lock().unwrap().push("settings"))),
-        on_media_play_pause: Some(Arc::new(move || f2.lock().unwrap().push("play_pause"))),
-        on_dismiss: Some(Arc::new(move || f3.lock().unwrap().push("dismiss"))),
-        ..Default::default()
-    };
+    let callbacks = PopoverCallbacks::from_action(move |action| match action {
+        shell_ui::PopoverAction::MenuAction(id) => m_cb.lock().unwrap().push(id),
+        shell_ui::PopoverAction::SetVolume(v) => v_cb.lock().unwrap().push(v),
+        shell_ui::PopoverAction::ToggleTheme => f1.lock().unwrap().push("theme"),
+        shell_ui::PopoverAction::ShotRegion | shell_ui::PopoverAction::FullscreenCapture => {
+            capture.lock().unwrap().push("capture");
+        }
+        shell_ui::PopoverAction::OpenSystemSettings => settings.lock().unwrap().push("settings"),
+        shell_ui::PopoverAction::MediaPlayPause => f2.lock().unwrap().push("play_pause"),
+        shell_ui::PopoverAction::Dismiss => f3.lock().unwrap().push("dismiss"),
+        _ => {}
+    });
 
     let cc_content = PopoverContent::ControlCenter(ControlCenterState {
         volume_percent: 0,

@@ -2,7 +2,6 @@
 //! `feat-appmgr`, `feat-capture`, `feat-sysmon`, `feat-search`, ...) to `ShellRuntime` and
 //! the Layer 2 `FeatureRegistry`.
 
-#[cfg(feature = "feat-appmgr")]
 pub mod appmgr_bridge;
 pub mod archive_bridge;
 pub mod capture_bridge;

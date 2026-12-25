@@ -7,7 +7,7 @@ use crate::state::load_straight_rgba;
 use crate::tokens::{DOWNLOADS_STACK_MAX_ITEMS, WINDOW_FAN_MAX_CARDS};
 
 use super::PopoverActiveRuntime;
-use super::content::{PopoverContent, RgbaImage};
+use super::content::{PopoverAction, PopoverContent, RgbaImage};
 use super::state::PopoverState;
 
 /// Cached texture entry storing `(width, height, content_hash)` alongside the uploaded [`Pixels`]
@@ -187,31 +187,27 @@ impl PopoverState {
     pub(crate) fn emit_window_fan_maximize(&self, hwnd: isize, is_minimized: bool) {
         if let Some(cb) = &self.on_window_fan_maximize {
             cb(hwnd, is_minimized);
-        } else if let Some(cb) = &self.callbacks.on_menu_action {
+        } else {
             let id = format!(
                 "{}{hwnd}:{}",
                 super::super::window_fan::WINDOW_FAN_MAXIMIZE_PREFIX,
                 u8::from(is_minimized)
             );
-            cb(&id);
+            self.callbacks.emit_action(PopoverAction::MenuAction(id));
         }
-        if let Some(cb) = &self.callbacks.on_dismiss {
-            cb();
-        }
+        self.callbacks.emit_action(PopoverAction::Dismiss);
     }
 
     pub(crate) fn emit_window_fan_close(&mut self, hwnd: isize) {
         let remaining = self.remove_window_fan_card(hwnd);
         if let Some(cb) = &self.on_window_fan_close {
             cb(hwnd);
-        } else if let Some(cb) = &self.callbacks.on_menu_action {
+        } else {
             let id = format!("{}{hwnd}", super::super::window_fan::WINDOW_FAN_CLOSE_PREFIX);
-            cb(&id);
+            self.callbacks.emit_action(PopoverAction::MenuAction(id));
         }
-        if remaining == 0
-            && let Some(cb) = &self.callbacks.on_dismiss
-        {
-            cb();
+        if remaining == 0 {
+            self.callbacks.emit_action(PopoverAction::Dismiss);
         }
     }
 

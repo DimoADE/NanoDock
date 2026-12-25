@@ -25,15 +25,13 @@ fn popover_ignores_window_focus_loss_and_dismisses_only_on_escape_or_explicit_ac
             volume_percent: 40,
             ..Default::default()
         }),
-        PopoverCallbacks {
-            on_dismiss: Some(Arc::new(move || {
+        PopoverCallbacks::from_action(move |action| match action {
+            PopoverAction::Dismiss => {
                 d_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_volume_change: Some(Arc::new(move |v| {
-                v_cb.lock().unwrap().push(v);
-            })),
-            ..Default::default()
-        },
+            }
+            PopoverAction::SetVolume(v) => v_cb.lock().unwrap().push(v),
+            _ => {}
+        }),
     );
     state.snap_open_settled();
 
@@ -81,12 +79,11 @@ fn menu_click_executes_2_pulse_flash_and_fadeout_before_action() {
             title: None,
             items: vec![PopoverMenuItem::action("about", "About")],
         },
-        PopoverCallbacks {
-            on_menu_action: Some(Arc::new(move |id| {
-                fired_cb.lock().unwrap().push(id.to_string());
-            })),
-            ..Default::default()
-        },
+        PopoverCallbacks::from_action(move |action| {
+            if let PopoverAction::MenuAction(id) = action {
+                fired_cb.lock().unwrap().push(id);
+            }
+        }),
     );
     st.snap_open_settled();
     // Simulate an idle 0-FPS gap: `clock_now` stayed at 1.0 while the click lands at 5.0.
@@ -244,15 +241,15 @@ fn control_center_row2_toggles_and_volume_hud_render_cleanly() {
     let dnd_cb = Arc::clone(&dnd_hits);
     let mut st = PopoverState::new(
         PopoverContent::ControlCenter(ControlCenterState::default()),
-        PopoverCallbacks {
-            on_toggle_theme: Some(Arc::new(move || {
+        PopoverCallbacks::from_action(move |action| match action {
+            PopoverAction::ToggleTheme => {
                 theme_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_toggle_do_not_disturb: Some(Arc::new(move || {
+            }
+            PopoverAction::ToggleDoNotDisturb => {
                 dnd_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        },
+            }
+            _ => {}
+        }),
     );
     st.snap_open_settled();
     let size = st.size_dip();
@@ -329,15 +326,15 @@ fn shadow_margin_offsets_menu_hit_test_card_bounds_and_slider_lock() {
     let dt_cb = Arc::clone(&desktop_hits);
     let mut cc_st = PopoverState::new(
         PopoverContent::ControlCenter(ControlCenterState::default()),
-        PopoverCallbacks {
-            on_toggle_do_not_disturb: Some(Arc::new(move || {
+        PopoverCallbacks::from_action(move |action| match action {
+            PopoverAction::ToggleDoNotDisturb => {
                 focus_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_toggle_desktop_icons: Some(Arc::new(move || {
+            }
+            PopoverAction::ToggleDesktopIcons => {
                 dt_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        },
+            }
+            _ => {}
+        }),
     );
     cc_st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
     cc_st.snap_open_settled();
@@ -404,12 +401,11 @@ fn shadow_margin_offsets_menu_hit_test_card_bounds_and_slider_lock() {
     let bright_cb = Arc::clone(&bright_reported);
     let mut bright_st = PopoverState::new(
         with_brightness,
-        PopoverCallbacks {
-            on_brightness_change: Some(Arc::new(move |pct| {
+        PopoverCallbacks::from_action(move |action| {
+            if let PopoverAction::SetBrightness(pct) = action {
                 bright_cb.store(usize::from(pct), Ordering::SeqCst);
-            })),
-            ..Default::default()
-        },
+            }
+        }),
     );
     bright_st.apply_brightness_from_fraction(0.5);
     assert_eq!(bright_reported.load(Ordering::SeqCst), 50);

@@ -22,7 +22,7 @@ use super::super::window_fan::{
 };
 use super::super::window_fan_layout::{compute_window_fan_arc_layout, hover_card_at};
 use super::content::{
-    PopoverCallbacks, PopoverContent, PopoverMenuActionCallback, RgbaImage,
+    PopoverAction, PopoverCallbacks, PopoverContent, PopoverMenuActionCallback, RgbaImage,
     popover_corner_radius_dip,
 };
 use super::control_center::{ControlCenterSheetKind, ControlCenterState};
@@ -216,27 +216,24 @@ impl PopoverState {
     pub(crate) fn emit_downloads_stack_action(&self, action_id: &str) {
         if let Some(cb) = &self.on_downloads_stack_action {
             cb(action_id);
-        } else if let Some(cb) = &self.callbacks.on_menu_action {
-            cb(action_id);
+        } else {
+            self.callbacks
+                .emit_action(PopoverAction::MenuAction(action_id.to_string()));
         }
-        if let Some(cb) = &self.callbacks.on_dismiss {
-            cb();
-        }
+        self.callbacks.emit_action(PopoverAction::Dismiss);
     }
 
     pub(crate) fn emit_window_fan_select(&self, hwnd: isize, is_minimized: bool) {
         if let Some(cb) = &self.on_window_fan_select {
             cb(hwnd, is_minimized);
-        } else if let Some(cb) = &self.callbacks.on_menu_action {
+        } else {
             let id = format!(
                 "{WINDOW_FAN_SELECT_PREFIX}{hwnd}:{}",
                 u8::from(is_minimized)
             );
-            cb(&id);
+            self.callbacks.emit_action(PopoverAction::MenuAction(id));
         }
-        if let Some(cb) = &self.callbacks.on_dismiss {
-            cb();
-        }
+        self.callbacks.emit_action(PopoverAction::Dismiss);
     }
 
     /// Hydrates or replaces a single Window Fan card's thumbnail texture in place (zero reopen

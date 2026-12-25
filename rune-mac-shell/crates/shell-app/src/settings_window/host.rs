@@ -9,7 +9,32 @@ use shell_ui::{
     UiLocale,
     settings_window::{self, Change, Label, SettingsState},
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+
+type OpenSettingsWindowFn = Arc<dyn Fn(Option<usize>) + Send + Sync>;
+
+static OPEN_SETTINGS_WINDOW_HOOK: Mutex<Option<OpenSettingsWindowFn>> = Mutex::new(None);
+
+/// Opens a new standalone NanoDock Settings window at `page`, returning `true` when wired.
+pub fn open_settings_window_now(page: Option<usize>) -> bool {
+    let cb = OPEN_SETTINGS_WINDOW_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(open) = cb {
+        open(page);
+        true
+    } else {
+        false
+    }
+}
+
+/// Clears the Settings window factory hook on shell teardown.
+pub fn clear_settings_window_hook() {
+    *OPEN_SETTINGS_WINDOW_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 fn handle_change(
     change: Change,
@@ -525,7 +550,9 @@ pub fn window_spec(
     let weak = Arc::downgrade(runtime);
     let pop_ref = Arc::downgrade(pop);
     let spot_ref = Arc::downgrade(spot);
-    let _ = runtime.hooks.new_settings_cb.set(Arc::new(move |page| {
+    *OPEN_SETTINGS_WINDOW_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |page| {
         let (Some(rt), Some(pop), Some(spot)) = (weak.upgrade(), pop_ref.upgrade(), spot_ref.upgrade())
             else { return };
         let ui = rt.windows.menubar_handle.clone();
@@ -589,7 +616,6 @@ fn build_initial_settings_state(
     let pop = Arc::downgrade(pop);
     let spot = Arc::downgrade(spot);
     let preview = rt.clone();
-    let rec_rt = rt.clone();
     let data = runtime.settings_data();
     let first_run_locked = !data.onboarding_completed && !runtime.is_headless;
     let archive_recommend_prompt = if first_run_locked {
@@ -612,12 +638,8 @@ fn build_initial_settings_state(
         first_run_setup_locked: first_run_locked,
         data,
         archive_recommend_prompt,
-        on_recording_changed: Some(Arc::new(move |action| {
-            if let Some(rt) = rec_rt.upgrade()
-                && let Some(cb) = OnceLock::get(&rt.hooks.shortcut_recording_cb)
-            {
-                cb(action);
-            }
+        on_recording_changed: Some(Arc::new(|action| {
+            crate::shortcuts::set_shortcut_recording_now(action);
         })),
         on_preview: Some(Arc::new(move |label, value| {
             if let Some(rt) = preview.upgrade()
@@ -722,9 +744,7 @@ fn settings_spec(
                     if let Some(rt) = rt_rel.upgrade() {
                         rt.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).remove(&prev);
                         rt.notify_stage_manager_own_app_closed(prev);
-                        if let Some(cb) = OnceLock::get(&rt.hooks.shortcut_recording_cb) {
-                            cb(None);
-                        }
+                        crate::shortcuts::set_shortcut_recording_now(None);
                         if !rt.is_onboarding_completed() {
                             let rt_done = Arc::clone(&rt);
                             crate::os_services::thread_pool::submit_mta(move || {

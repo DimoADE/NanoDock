@@ -4,7 +4,9 @@ use crate::colors::{fg_muted, fg_primary};
 use crate::i18n::I18nStrings;
 use crate::{StageAnimMode, StageSpringPreset};
 
-use super::super::model::{ControlCenterState, PopoverContent, PopoverState, StageManagerCcState};
+use super::super::model::{
+    ControlCenterState, PopoverAction, PopoverContent, PopoverState, StageManagerCcState,
+};
 use super::palette;
 
 struct StageSwitchRowSpec {
@@ -12,7 +14,7 @@ struct StageSwitchRowSpec {
     label: &'static str,
     checked: bool,
     apply_local: fn(&mut StageManagerCcState),
-    get_cb: fn(&PopoverState) -> Option<crate::popover::PopoverSimpleCallback>,
+    action: PopoverAction,
 }
 
 struct SegmentItem<T: Copy> {
@@ -188,9 +190,7 @@ fn render_anim_mode_card(
         theme,
         |cfg, v| cfg.anim_mode = v,
         |st, v| {
-            if let Some(ref cb) = st.callbacks.on_set_stage_anim_mode {
-                cb(v);
-            }
+            st.callbacks.emit_action(PopoverAction::SetStageAnimMode(v));
         },
     )
 }
@@ -224,16 +224,15 @@ fn render_spring_preset_card(
         theme,
         |cfg, v| cfg.spring_preset = v,
         |st, v| {
-            if let Some(ref cb) = st.callbacks.on_set_stage_spring_preset {
-                cb(v);
-            }
+            st.callbacks
+                .emit_action(PopoverAction::SetStageSpringPreset(v));
         },
     )
 }
 
 fn render_switch_row(spec: StageSwitchRowSpec, theme: StageSheetTheme) -> El {
     let apply_local = spec.apply_local;
-    let get_cb = spec.get_cb;
+    let action = spec.action;
     let row_bg = if spec.checked && !theme.reduce_transparency {
         theme.item_card_bg
     } else {
@@ -259,9 +258,7 @@ fn render_switch_row(spec: StageSwitchRowSpec, theme: StageSheetTheme) -> El {
             {
                 apply_local(cfg);
             }
-            if let Some(cb) = get_cb(state) {
-                cb();
-            }
+            state.callbacks.emit_action(action.clone());
         })
         .child(
             text(spec.label)
@@ -303,7 +300,7 @@ pub(in crate::popover) fn build_stage_manager_sheet_content(
             label: strings.cc_stage_show_sidebar,
             checked: sm.show_recent_apps_sidebar,
             apply_local: |cfg| cfg.show_recent_apps_sidebar = !cfg.show_recent_apps_sidebar,
-            get_cb: |st| st.callbacks.on_toggle_stage_sidebar.clone(),
+            action: PopoverAction::ToggleStageSidebar,
         },
         StageSwitchRowSpec {
             key: "cc-sm-opt-wallpaper",
@@ -312,7 +309,7 @@ pub(in crate::popover) fn build_stage_manager_sheet_content(
             apply_local: |cfg| {
                 cfg.click_wallpaper_to_reveal_desktop = !cfg.click_wallpaper_to_reveal_desktop;
             },
-            get_cb: |st| st.callbacks.on_toggle_stage_wallpaper_reveal.clone(),
+            action: PopoverAction::ToggleStageWallpaperReveal,
         },
         StageSwitchRowSpec {
             key: "cc-sm-opt-group-app",
@@ -321,14 +318,14 @@ pub(in crate::popover) fn build_stage_manager_sheet_content(
             apply_local: |cfg| {
                 cfg.group_same_app_windows_together = !cfg.group_same_app_windows_together;
             },
-            get_cb: |st| st.callbacks.on_toggle_stage_group_same_app.clone(),
+            action: PopoverAction::ToggleStageGroupSameApp,
         },
         StageSwitchRowSpec {
             key: "cc-sm-opt-force-left",
             label: strings.cc_stage_force_left_all,
             checked: sm.force_left_on_all_monitors,
             apply_local: |cfg| cfg.force_left_on_all_monitors = !cfg.force_left_on_all_monitors,
-            get_cb: |st| st.callbacks.on_toggle_stage_force_left_all.clone(),
+            action: PopoverAction::ToggleStageForceLeftAll,
         },
     ];
 

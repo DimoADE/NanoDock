@@ -15,11 +15,8 @@ impl ShellRuntime {
     pub fn apply_service_settings(&self, previous: &ShellSettings, cfg: &ShellSettings) {
         let before = &previous.preferences;
         let after = &cfg.preferences;
-        if !before.auto_widgets
-            && after.auto_widgets
-            && let Some(populate) = std::sync::OnceLock::get(&self.hooks.populate_empty_desktop)
-        {
-            populate();
+        if !before.auto_widgets && after.auto_widgets {
+            crate::app::core_hooks::populate_empty_desktop();
         }
         let island_media_after = after.island.enabled && after.island.show_media_lyrics;
         if before.media != after.media {
@@ -52,10 +49,8 @@ impl ShellRuntime {
         if before.hardware != after.hardware || before.media != after.media {
             self.notify_status_worker();
         }
-        if before.notifications != after.notifications
-            && let Some(sync) = std::sync::OnceLock::get(&self.hooks.notification_service_sync)
-        {
-            sync();
+        if before.notifications != after.notifications {
+            crate::app::core_hooks::sync_notification_service();
         }
         let filters_changed = before.notifications != after.notifications
             || before.notification_block != after.notification_block
@@ -91,7 +86,7 @@ impl ShellRuntime {
                 hub.refresh_notifications_async();
             }
         }
-        if (filters_changed
+        if filters_changed
             || before.hardware != after.hardware
             || before.media != after.media
             || before.theme != after.theme
@@ -102,10 +97,9 @@ impl ShellRuntime {
             || previous.control_tiles != cfg.control_tiles
             || previous.glass_style != cfg.glass_style
             || previous.notification_frosted_cards != cfg.notification_frosted_cards
-            || previous.hidden_notification_widgets != cfg.hidden_notification_widgets)
-            && let Some(refresh) = std::sync::OnceLock::get(&self.hooks.refresh_service_panels)
+            || previous.hidden_notification_widgets != cfg.hidden_notification_widgets
         {
-            refresh();
+            crate::app::core_hooks::refresh_service_panels();
         }
     }
 }

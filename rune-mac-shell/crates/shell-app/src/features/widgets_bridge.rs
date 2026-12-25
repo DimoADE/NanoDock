@@ -823,6 +823,18 @@ mod enabled {
             bridge,
         );
         register_widgets_handle(&host_handle);
+        let style_weak = host_handle.downgrade();
+        crate::app::core_hooks::set_surface_style_sync(Arc::new(move |style| {
+            if let Some(h) = style_weak.upgrade() {
+                h.set_surface_style(style);
+            }
+        }));
+        let pop_weak = host_handle.downgrade();
+        crate::app::core_hooks::set_populate_empty_desktop(Arc::new(move || {
+            if let Some(h) = pop_weak.upgrade() {
+                h.populate_empty_desktop();
+            }
+        }));
         let feature = Arc::new(WidgetsFeature::new(host_handle.clone()));
         register_widgets_feature(&runtime.feature_registry, &feature);
         if let Ok(mut slot) = ACTIVE_WIDGETS_FEATURE.lock() {

@@ -4,10 +4,10 @@
 //! - [`PersistenceStores`]: on-disk stores, lock-free settings snapshot, and visit caches.
 //! - [`OsTelemetryStore`]: cached OS/hardware telemetry snapshots and Control Center scan state.
 //! - [`WindowRegistry`]: primary/secondary Rune `AppHandle`s and registered top-level HWNDs.
-//! - [`LegacyLateHooks`]: late-bound `OnceLock` callback slots and type-erased `dyn Any` handles.
+//! - [`LegacyLateHooks`]: retired zero-field placeholder retained solely for architecture ratchet
+//!   verification (all 37 legacy `OnceLock` slots and `dyn Any` handles have been eliminated).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -20,13 +20,7 @@ use shell_win32::{
     initial_recycle_bin_status,
 };
 
-use super::types::{
-    AppMgrAppearanceSyncFn, AppMgrOpenFn, AppMgrPrefsSyncFn, ArchiveAppearanceSyncFn,
-    ArchiveCompressWizardFn, ArchiveExtractFn, ArchiveOpenFn, ArchivePrefsSyncFn,
-    ArchiveQuickCompressFn, ArchiveTestFn, FilesAppearanceSyncFn, FilesPrefsSyncFn,
-    OpenFilesFn, OpenShellFolderFn, RevealFilesFn, SecondaryMenuBarHandleEntry, ShotTriggerAction,
-    SurfaceWakeFn,
-};
+use super::types::SecondaryMenuBarHandleEntry;
 #[cfg(feature = "feat-widgets")]
 use super::types::SecondaryDesktopWidgetsSurfaceEntry;
 use crate::os_services::{
@@ -213,55 +207,9 @@ impl WindowRegistry {
     }
 }
 
-/// Consolidated legacy late-bound `OnceLock` callback hooks and `dyn Any` controller slots.
+/// Retired legacy late-bound hook compartment (0 `OnceLock` fields, 0 `dyn Any` fields).
 ///
-/// New cross-subsystem integrations should prefer typed command buses or trait hooks rather than
-/// adding slots here.
+/// Locked to zero fields by `redline_legacy_late_hooks_ratchet_only_shrinks`; all cross-subsystem
+/// integrations now live in strongly-typed vertical feature bridges or `app::core_hooks`.
 #[derive(Default)]
-pub struct LegacyLateHooks {
-    pub shortcut_reload_cb: OnceLock<SurfaceWakeFn>,
-    pub shortcut_statuses_cb: OnceLock<
-        Arc<
-            dyn Fn() -> [shell_ui::settings_window::ShortcutStatus;
-                    shell_win32::SHORTCUT_ACTION_COUNT]
-                + Send
-                + Sync,
-        >,
-    >,
-    pub shortcut_recording_cb: OnceLock<Arc<dyn Fn(Option<usize>) + Send + Sync>>,
-    pub new_settings_cb: OnceLock<Arc<dyn Fn(Option<usize>) + Send + Sync>>,
-    pub files_prefs_sync_cb: OnceLock<FilesPrefsSyncFn>,
-    pub files_archive_enabled_sync_cb: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub files_appearance_sync_cb: OnceLock<FilesAppearanceSyncFn>,
-    pub open_files_cb: OnceLock<OpenFilesFn>,
-    pub open_new_files_cb: OnceLock<OpenFilesFn>,
-    pub reveal_files_cb: OnceLock<RevealFilesFn>,
-    pub open_shell_folder_cb: OnceLock<OpenShellFolderFn>,
-    pub archive_prefs_sync_cb: OnceLock<ArchivePrefsSyncFn>,
-    pub archive_appearance_sync_cb: OnceLock<ArchiveAppearanceSyncFn>,
-    pub archive_open_cb: OnceLock<ArchiveOpenFn>,
-    pub archive_smart_extract_cb: OnceLock<Arc<dyn Fn(PathBuf) + Send + Sync>>,
-    pub archive_compress_wizard_cb: OnceLock<ArchiveCompressWizardFn>,
-    pub archive_extract_cb: OnceLock<ArchiveExtractFn>,
-    pub archive_quick_compress_cb: OnceLock<ArchiveQuickCompressFn>,
-    pub archive_test_cb: OnceLock<ArchiveTestFn>,
-    pub archive_shutdown_cb: OnceLock<SurfaceWakeFn>,
-    pub appmgr_open_cb: OnceLock<AppMgrOpenFn>,
-    pub appmgr_prefs_sync_cb: OnceLock<AppMgrPrefsSyncFn>,
-    pub appmgr_appearance_sync_cb: OnceLock<AppMgrAppearanceSyncFn>,
-    pub appmgr_shutdown_cb: OnceLock<SurfaceWakeFn>,
-    pub shot_trigger_cb: OnceLock<Arc<dyn Fn(ShotTriggerAction) + Send + Sync>>,
-    pub shot_prefs_changed_cb:
-        OnceLock<Arc<dyn Fn(shell_win32::NanoShotPreferences) + Send + Sync>>,
-    pub shot_appearance_sync_cb: OnceLock<SurfaceWakeFn>,
-    pub shot_toast_click_cb: OnceLock<Arc<dyn Fn(u32) -> bool + Send + Sync>>,
-    pub radial_backdrop_sync_cb: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub surface_style_sync_cb:
-        OnceLock<Arc<dyn Fn(shell_ui::GlobalSurfaceStyle) + Send + Sync>>,
-    pub radial_menu_controller: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
-    pub notification_service_sync: OnceLock<SurfaceWakeFn>,
-    pub refresh_service_panels: OnceLock<SurfaceWakeFn>,
-    pub populate_empty_desktop: OnceLock<SurfaceWakeFn>,
-    pub dock_screenshot_sync: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub taskbar_visibility_sync: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-}
+pub struct LegacyLateHooks {}

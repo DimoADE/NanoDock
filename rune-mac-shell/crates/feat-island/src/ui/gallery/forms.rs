@@ -17,8 +17,7 @@ use macos_kit::{
         typography::{FONT_WEIGHT_MEDIUM, MacTextRole, MacTypography},
     },
 };
-use nano_i18n::UiLocale;
-use nano_i18n::island::loc4;
+use nano_i18n::{UiLocale, loc3 as loc};
 use rune::{Color, El, Icon, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use shell_island_core::{CalendarProviderKind, MailProviderKind};
 use shell_ui::colors::island_rgb_color;
@@ -36,26 +35,6 @@ use super::{
 
 pub(super) const FIELD_WIDTH_DIP: f32 = 196.0;
 const PORT_FIELD_WIDTH_DIP: f32 = 88.0;
-
-#[inline]
-pub(super) const fn loc3(
-    locale: UiLocale,
-    zh_cn: &'static str,
-    zh_hant: &'static str,
-    en: &'static str,
-) -> &'static str {
-    loc4(locale, zh_cn, zh_hant, zh_hant, en)
-}
-
-#[inline]
-const fn loc(
-    locale: UiLocale,
-    zh_cn: &'static str,
-    zh_hant: &'static str,
-    en: &'static str,
-) -> &'static str {
-    loc3(locale, zh_cn, zh_hant, en)
-}
 
 pub(super) fn catalog_accent_color(rgb: [u8; 3], dark: bool) -> Color {
     if dark {

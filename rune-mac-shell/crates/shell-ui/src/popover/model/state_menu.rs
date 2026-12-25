@@ -2,7 +2,7 @@ use crate::motion::POPOVER_DISMISS_CONTENT_LEAD_RATIO;
 
 use super::super::hit_test::hit_test_menu_with_submenu_at;
 use super::super::layout::compute_menu_submenu_layout_dip;
-use super::content::PopoverContent;
+use super::content::{PopoverAction, PopoverContent};
 use super::menu_items::{
     MenuConfirmFlash, MenuConfirmFlashPhase, MenuItemHit, MenuSubmenuLayoutDip, MenuSubmenuSide,
     PopoverMenuItem,
@@ -154,9 +154,8 @@ impl PopoverState {
         };
         self.enter_opacity.snap(0.0);
         self.content_opacity.snap(0.0);
-        if let Some(cb) = &self.callbacks.on_menu_action {
-            cb(&flash.action_id);
-        }
+        self.callbacks
+            .emit_action(PopoverAction::MenuAction(flash.action_id));
         true
     }
 
@@ -191,9 +190,8 @@ impl PopoverState {
             self.confirm_flash = None;
             self.enter_opacity.snap(0.0);
             self.content_opacity.snap(0.0);
-            if let Some(cb) = &self.callbacks.on_menu_action {
-                cb(&action_id);
-            }
+            self.callbacks
+                .emit_action(PopoverAction::MenuAction(action_id));
             return false;
         }
 
@@ -229,9 +227,8 @@ impl PopoverState {
             self.confirm_flash = None;
             self.enter_opacity.snap(0.0);
             self.content_opacity.snap(0.0);
-            if let Some(cb) = &self.callbacks.on_menu_action {
-                cb(&action_id);
-            }
+            self.callbacks
+                .emit_action(PopoverAction::MenuAction(action_id));
             false
         }
     }

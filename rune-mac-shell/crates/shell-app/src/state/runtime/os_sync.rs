@@ -146,21 +146,19 @@ impl ShellRuntime {
     /// Synchronizes theme, Reduce Transparency, locale, and sidebar presentation into NanoFiles.
     pub fn sync_files_appearance(&self) {
         shell_win32::set_files_binds_to_explorer_pin(self.should_route_dock_finder_to_files());
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.files_appearance_sync_cb) {
-            let tiled = self
-                .stores.settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .settings()
-                .preferences
-                .tiled_sidebar;
-            cb(
-                self.effective_dark_theme(),
-                self.effective_reduce_transparency(),
-                self.locale(),
-                tiled,
-            );
-        }
+        let tiled = self
+            .stores.settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .tiled_sidebar;
+        crate::features::files_bridge::sync_files_appearance(
+            self.effective_dark_theme(),
+            self.effective_reduce_transparency(),
+            self.locale(),
+            tiled,
+        );
     }
 
     /// Returns the user-configured default open behavior for Nano component windows.
@@ -198,21 +196,20 @@ impl ShellRuntime {
 
     /// Opens or focuses NanoFiles at `initial_path`, falling back to Windows File Explorer.
     pub fn open_files(&self, initial_path: Option<std::path::PathBuf>) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.open_files_cb) {
-            cb(initial_path);
-        } else if let Some(path) = initial_path {
-            let _ = shell_win32::open_path_safely(&path);
-        } else {
-            let _ = shell_win32::open_file_explorer();
+        if let Err(fallback_path) = crate::features::files_bridge::try_open_files(initial_path) {
+            if let Some(path) = fallback_path {
+                let _ = shell_win32::open_path_safely(&path);
+            } else {
+                let _ = shell_win32::open_file_explorer();
+            }
         }
     }
 
     /// Explicitly opens a new NanoFiles window regardless of the default reuse preference.
     pub fn open_new_files(&self, initial_path: Option<std::path::PathBuf>) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.open_new_files_cb) {
-            cb(initial_path);
-        } else {
-            self.open_files(initial_path);
+        if let Err(fallback_path) = crate::features::files_bridge::try_open_new_files(initial_path)
+        {
+            self.open_files(fallback_path);
         }
     }
 
@@ -223,12 +220,7 @@ impl ShellRuntime {
         dir: std::path::PathBuf,
         select: Option<std::path::PathBuf>,
     ) -> bool {
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.reveal_files_cb) {
-            cb(dir, select);
-            true
-        } else {
-            false
-        }
+        crate::features::files_bridge::reveal_in_files(dir, select)
     }
 
     /// Opens a Nano component window using the configured default open behavior.

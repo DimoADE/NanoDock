@@ -161,33 +161,27 @@ fn control_center_sound_outputs_switcher_and_power_night_tiles_work_optimistical
     let night_hits = Arc::new(AtomicUsize::new(0));
     let saver_hits = Arc::new(AtomicUsize::new(0));
 
-    let callbacks = PopoverCallbacks {
-        on_toggle_sound_outputs: Some(Arc::new({
-            let c = Arc::clone(&toggle_outputs_hits);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+    let callbacks = PopoverCallbacks::from_action({
+        let tog = Arc::clone(&toggle_outputs_hits);
+        let sel = Arc::clone(&selected_device);
+        let night = Arc::clone(&night_hits);
+        let saver = Arc::clone(&saver_hits);
+        move |action| match action {
+            PopoverAction::ToggleSoundOutputs => {
+                tog.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_select_audio_output: Some(Arc::new({
-            let sel = Arc::clone(&selected_device);
-            move |id: &str| {
-                *sel.lock().unwrap() = Some(id.to_string());
+            PopoverAction::SelectAudioOutput(id) => {
+                *sel.lock().unwrap() = Some(id);
             }
-        })),
-        on_toggle_night_light: Some(Arc::new({
-            let c = Arc::clone(&night_hits);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::ToggleNightLight => {
+                night.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_toggle_energy_saver: Some(Arc::new({
-            let c = Arc::clone(&saver_hits);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::ToggleEnergySaver => {
+                saver.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        ..Default::default()
-    };
+            _ => {}
+        }
+    });
 
     let cc = ControlCenterState {
         volume_percent: 64,
@@ -280,37 +274,27 @@ fn notification_center_toggles_groups_dismisses_and_opens_widget_settings() {
     let cleared_hits = Arc::new(AtomicUsize::new(0));
     let settings_hits = Arc::new(AtomicUsize::new(0));
 
-    let callbacks = PopoverCallbacks {
-        on_activate_notification: Some({
-            let ids = Arc::clone(&activated_ids);
-            Arc::new(move |id| ids.lock().unwrap().push(id))
-        }),
-        on_dismiss_notification: Some({
-            let ids = Arc::clone(&dismissed_ids);
-            Arc::new(move |id| ids.lock().unwrap().push(id))
-        }),
-        on_dismiss_notification_group: Some({
-            let gs = Arc::clone(&dismissed_groups);
-            Arc::new(move |g| gs.lock().unwrap().push(g.to_string()))
-        }),
-        on_toggle_notification_group: Some({
-            let gs = Arc::clone(&toggled_groups);
-            Arc::new(move |g| gs.lock().unwrap().push(g.to_string()))
-        }),
-        on_clear_all_notifications: Some({
-            let c = Arc::clone(&cleared_hits);
-            Arc::new(move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            })
-        }),
-        on_edit_widgets: Some({
-            let c = Arc::clone(&settings_hits);
-            Arc::new(move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            })
-        }),
-        ..Default::default()
-    };
+    let callbacks = PopoverCallbacks::from_action({
+        let act_ids = Arc::clone(&activated_ids);
+        let dis_ids = Arc::clone(&dismissed_ids);
+        let dis_gs = Arc::clone(&dismissed_groups);
+        let tog_gs = Arc::clone(&toggled_groups);
+        let clr = Arc::clone(&cleared_hits);
+        let set = Arc::clone(&settings_hits);
+        move |action| match action {
+            PopoverAction::ActivateNotification(id) => act_ids.lock().unwrap().push(id),
+            PopoverAction::DismissNotification(id) => dis_ids.lock().unwrap().push(id),
+            PopoverAction::DismissNotificationGroup(g) => dis_gs.lock().unwrap().push(g),
+            PopoverAction::ToggleNotificationGroup(g) => tog_gs.lock().unwrap().push(g),
+            PopoverAction::ClearAllNotifications => {
+                clr.fetch_add(1, Ordering::SeqCst);
+            }
+            PopoverAction::EditWidgets => {
+                set.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    });
 
     let sample_icon = RgbaImage::new(2, 2, vec![255; 16]);
     let nc = NotificationCenterState {
@@ -534,35 +518,34 @@ fn standalone_menubar_network_menu_supports_tab_switch_wifi_connect_password_and
     assert_eq!(sz, (NETWORK_POPOVER_WIDTH_DIP, NETWORK_POPOVER_HEIGHT_DIP));
     assert_eq!(popover_corner_radius_dip(&content), crate::tokens::CC_PANEL_RADIUS_DIP);
 
-    let callbacks = PopoverCallbacks {
-        on_wifi_connect_saved: Some(Arc::new(move |ssid, _| {
-            sc.lock().unwrap().push(ssid.to_string());
-        })),
-        on_wifi_connect_password: Some(Arc::new(move |ssid, pw, _, _, _| {
-            pc.lock()
-                .unwrap()
-                .push((ssid.to_string(), String::from_utf8_lossy(pw).into_owned()));
-        })),
-        on_wifi_disconnect: Some(Arc::new(move || {
+    let callbacks = PopoverCallbacks::from_action(move |action| match action {
+        PopoverAction::WifiConnectSaved { ssid, .. } => sc.lock().unwrap().push(ssid),
+        PopoverAction::WifiConnectPassword {
+            ssid,
+            password_bytes,
+            ..
+        } => {
+            pc.lock().unwrap().push((
+                ssid,
+                String::from_utf8_lossy(&password_bytes).into_owned(),
+            ));
+        }
+        PopoverAction::WifiDisconnect => {
             dc.fetch_add(1, Ordering::SeqCst);
-        })),
-        on_toggle_wifi: Some(Arc::new(move || {
+        }
+        PopoverAction::ToggleWifi => {
             wt.fetch_add(1, Ordering::SeqCst);
-        })),
-        on_copy_ip: Some(Arc::new(move |ip| {
-            ci.lock().unwrap().push(ip.to_string());
-        })),
-        on_cc_sheet_changed: Some(Arc::new(move |kind| {
-            sh.lock().unwrap().push(kind);
-        })),
-        on_open_wifi_settings: Some(Arc::new(move || {
+        }
+        PopoverAction::CopyIp(ip) => ci.lock().unwrap().push(ip),
+        PopoverAction::ControlCenterSheetChanged(kind) => sh.lock().unwrap().push(kind),
+        PopoverAction::OpenWifiSettings => {
             ws.fetch_add(1, Ordering::SeqCst);
-        })),
-        on_open_ethernet_settings: Some(Arc::new(move || {
+        }
+        PopoverAction::OpenEthernetSettings => {
             es.fetch_add(1, Ordering::SeqCst);
-        })),
-        ..Default::default()
-    };
+        }
+        _ => {}
+    });
 
     let mut st = PopoverState::new(content, callbacks);
     st.snap_open_settled();
@@ -672,15 +655,15 @@ fn notification_center_bento_accessory_widgets_do_not_overlap_and_are_interactiv
 
     let menu_hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let edit_hits = Arc::new(AtomicUsize::new(0));
-    let mut callbacks = PopoverCallbacks::default();
     let mh = Arc::clone(&menu_hits);
-    callbacks.on_menu_action = Some(Arc::new(move |act: &str| {
-        mh.lock().unwrap().push(act.to_string());
-    }));
     let edits = Arc::clone(&edit_hits);
-    callbacks.on_edit_widgets = Some(Arc::new(move || {
-        edits.fetch_add(1, Ordering::SeqCst);
-    }));
+    let callbacks = PopoverCallbacks::from_action(move |action| match action {
+        PopoverAction::MenuAction(act) => mh.lock().unwrap().push(act),
+        PopoverAction::EditWidgets => {
+            edits.fetch_add(1, Ordering::SeqCst);
+        }
+        _ => {}
+    });
 
     let make_acc = |id: u64, wid: &str, title: &str| crate::widget_renderer::DesktopWidgetItemView {
         instance_id: id,

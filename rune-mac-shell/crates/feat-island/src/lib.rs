@@ -47,7 +47,9 @@ pub use plugins::{
     SENSE_PLUGIN_ID, SENSE_PLUGIN_KEY, SHELF_PLUGIN_ID, SHELF_PLUGIN_KEY, SensePlugin, ShelfPlugin,
     register_builtin_service_plugins,
 };
+#[cfg(any(test, feature = "dev-tooling"))]
+pub use ui::populate_demo_island_hub;
 pub use ui::{
     IslandHudKind, IslandMediaActivity, IslandPhase, IslandSystemHudActivity, NanoIslandState,
-    demo_island_hub_snapshot, populate_demo_island_hub, register_gallery_island_ui,
+    demo_island_hub_snapshot, register_gallery_island_ui,
 };

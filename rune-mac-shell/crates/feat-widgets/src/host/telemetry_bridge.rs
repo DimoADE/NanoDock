@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nano_i18n::UiLocale;
+use nano_i18n::{UiLocale, loc3};
 use shell_widgets::{
-    BatteryDeviceTelemetry, HostAction, HostTelemetrySnapshot, WidgetLocale, format_date_label,
+    BatteryDeviceTelemetry, HostAction, HostTelemetrySnapshot, format_date_label,
     format_weekday_label, is_allowed_deep_link, localize_city_name, sanitize_clipboard_summary,
 };
 use shell_win32::{
@@ -149,7 +149,7 @@ fn format_hhmm(hour: u8, minute: u8) -> String {
 }
 
 fn collect_battery_telemetry(
-    wloc: WidgetLocale,
+    locale: UiLocale,
     fast: &FastTelemetrySample,
     sys: &SystemStatus,
     bt_connected: Vec<WidgetBtDeviceSample>,
@@ -164,24 +164,14 @@ fn collect_battery_telemetry(
     let mut batteries = Vec::with_capacity(1 + bt_connected.len());
     if has_battery {
         batteries.push(BatteryDeviceTelemetry {
-            name: match wloc {
-                WidgetLocale::ZhCn => "本机电池",
-                WidgetLocale::ZhTw | WidgetLocale::ZhHk => "本機電池",
-                WidgetLocale::EnUs => "Battery",
-            }
-            .to_string(),
+            name: loc3(locale, "本机电池", "本機電池", "Battery").to_string(),
             kind: "laptop".to_string(),
             percent: bat_pct,
             charging: bat_charging,
         });
     } else {
         batteries.push(BatteryDeviceTelemetry {
-            name: match wloc {
-                WidgetLocale::ZhCn => "工作站电源",
-                WidgetLocale::ZhTw | WidgetLocale::ZhHk => "工作站電源",
-                WidgetLocale::EnUs => "AC Power",
-            }
-            .to_string(),
+            name: loc3(locale, "工作站电源", "工作站電源", "AC Power").to_string(),
             kind: "laptop".to_string(),
             percent: 100,
             charging: true,
@@ -206,9 +196,9 @@ pub fn assemble_telemetry_snapshot(
     last_clip: &mut String,
     cpu_history: &mut Vec<u8>,
 ) -> HostTelemetrySnapshot {
-    let wloc = WidgetLocale::from_tag(sample.locale.code());
-    let weekday_label = format_weekday_label(wloc, sample.weekday_sun0);
-    let date_label = format_date_label(wloc, sample.month, sample.day);
+    let locale = sample.locale;
+    let weekday_label = format_weekday_label(locale, sample.weekday_sun0);
+    let date_label = format_date_label(locale, sample.month, sample.day);
 
     if sample.sanitized_clip != *last_clip {
         last_clip.clone_from(&sample.sanitized_clip);
@@ -218,7 +208,7 @@ pub fn assemble_telemetry_snapshot(
     let fast = sample.fast;
     let sys = sample.sys;
     let media = sample.media;
-    let batteries = collect_battery_telemetry(wloc, &fast, &sys, sample.bt_connected);
+    let batteries = collect_battery_telemetry(locale, &fast, &sys, sample.bt_connected);
 
     let cpu_percent = fast
         .cpu_usage_percent
@@ -306,7 +296,7 @@ pub fn assemble_telemetry_snapshot(
         },
         clipboard_seq: *clipboard_seq,
         desktop_focused: sample.desktop_focused,
-        location_name: localize_city_name(local_timezone_city_label(), wloc),
+        location_name: localize_city_name(local_timezone_city_label(), locale),
         dark_mode: sample.dark,
         reduce_transparency: sample.reduce_transparency,
     }

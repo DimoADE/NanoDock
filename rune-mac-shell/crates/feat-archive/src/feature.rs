@@ -8,7 +8,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use macos_kit::icons::MacIcon;
 use macos_kit::{MacTextStyleExt, MacTheme};
 use nano_config::{NanoArchivePreferences, ShellSettings};
-use nano_i18n::UiLocale;
+use nano_i18n::{UiLocale, localized_on_off};
 use nano_shell_api::{
     AppCommand, CommandHandled, FeatureError, FeatureId, FeatureInitCtx, FeatureRuntimeCtx,
     SettingsContributor, SettingsGroup, SettingsNavItem, SettingsRenderCtx, ShellFeature,
@@ -514,17 +514,6 @@ fn settings_kv_row(label: &str, value: &str, theme: &MacTheme) -> El {
                 .color(p.label_secondary)
                 .truncate(),
         )
-}
-
-fn localized_on_off(locale: UiLocale, enabled: bool) -> &'static str {
-    match (locale, enabled) {
-        (UiLocale::EnUs, true) => "Enabled",
-        (UiLocale::EnUs, false) => "Disabled",
-        (UiLocale::ZhTw | UiLocale::ZhHk, true) => "已啟用",
-        (UiLocale::ZhTw | UiLocale::ZhHk, false) => "已停用",
-        (UiLocale::ZhCn, true) => "已启用",
-        (UiLocale::ZhCn, false) => "已停用",
-    }
 }
 
 struct ParsedExtractPayload {

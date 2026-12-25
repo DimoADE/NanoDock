@@ -16,7 +16,7 @@ use super::super::widget_gallery::WidgetGalleryState;
 use super::super::widget_inspector::WidgetDevInspectorState;
 use super::super::widget_settings::{WidgetSettingsAction, WidgetSettingsState};
 use super::super::window_fan::WindowFanCard;
-use super::control_center::{ControlCenterSheetKind, ControlCenterState, NetworkMenuState};
+use super::control_center::{ControlCenterSheetKind, ControlCenterState, ControlTile, NetworkMenuState};
 use super::menu_items::PopoverMenuItem;
 
 /// Hardware & OS summary rendered inside the About This PC popover card.
@@ -238,51 +238,9 @@ pub fn popover_corner_radius_dip(content: &PopoverContent) -> f32 {
     }
 }
 
-/// Callback receiving a string identifier (e.g., menu action id).
+/// Callback receiving a string identifier (retained for MenuBar tray launcher, Settings window,
+/// and dedicated Downloads Stack hooks).
 pub type PopoverMenuActionCallback = Arc<dyn Fn(&str) + Send + Sync>;
-/// Callback receiving a `0..=100` volume percentage.
-pub type PopoverVolumeCallback = Arc<dyn Fn(u8) + Send + Sync>;
-/// Callback receiving the newly selected [`UiLocale`].
-pub type PopoverLocaleCallback = Arc<dyn Fn(UiLocale) + Send + Sync>;
-/// Callback receiving a `u32` notification identifier to dismiss.
-pub type PopoverNotificationIdCallback = Arc<dyn Fn(u32) + Send + Sync>;
-/// Zero-argument popover action callback.
-pub type PopoverSimpleCallback = Arc<dyn Fn() + Send + Sync>;
-
-/// Callback receiving `(interface_index, enable)` for Wired Ethernet adapter toggle.
-pub type PopoverWiredToggleCallback = Arc<dyn Fn(u32, bool) + Send + Sync>;
-/// Callback notifying `shell-app` whenever the active Control Center floating sheet changes.
-pub type PopoverSheetChangedCallback =
-    Arc<dyn Fn(Option<ControlCenterSheetKind>) + Send + Sync>;
-/// Callback receiving `(ssid, interface_guid_u128)` to connect to a saved Wi-Fi profile.
-pub type PopoverWifiConnectSavedCallback = Arc<dyn Fn(&str, u128) + Send + Sync>;
-/// Callback receiving `(ssid, password_bytes, security_tag, cipher_tag, interface_guid_u128)`
-/// to connect to a secured/open Wi-Fi network.
-pub type PopoverWifiConnectPasswordCallback =
-    Arc<dyn Fn(&str, &[u8], &str, &str, u128) + Send + Sync>;
-/// Callback notifying `shell-app` whether the inline Wi-Fi password input needs keyboard focus.
-pub type PopoverBoolCallback = Arc<dyn Fn(bool) + Send + Sync>;
-/// Callback selecting Stage Manager sidebar group expansion animation mode.
-pub type PopoverStageAnimModeCallback = Arc<dyn Fn(crate::StageAnimMode) + Send + Sync>;
-/// Callback selecting Stage Manager 2nd-order spring physics preset.
-pub type PopoverStageSpringPresetCallback = Arc<dyn Fn(crate::StageSpringPreset) + Send + Sync>;
-/// Callback mounting or previewing a widget template from the Widget Gallery.
-pub type PopoverWidgetAddCallback = Arc<dyn Fn(&str, shell_widget_ir::WidgetSize) + Send + Sync>;
-/// Callback filtering categories in the Widget Gallery sidebar.
-pub type PopoverWidgetCategoryCallback =
-    Arc<dyn Fn(Option<shell_widget_ir::WidgetCategory>) + Send + Sync>;
-/// Callback mutating Smart Stack slots or Smart Rotate toggle inside [`StackEditorState`].
-pub type PopoverStackEditorCallback = Arc<dyn Fn(StackEditorAction) + Send + Sync>;
-/// Callback dispatching [`shell_widget_ir::WidgetDevAction`] diagnostics/stress/reload actions.
-pub type PopoverWidgetDevCallback = Arc<dyn Fn(shell_widget_ir::WidgetDevAction) + Send + Sync>;
-/// Callback dispatching an interactive control token inside Notification Center Accessory slots.
-pub type PopoverWidgetNodeCallback = Arc<dyn Fn(shell_widget_ir::CallbackToken) + Send + Sync>;
-/// Callback mutating per-widget independent settings inside [`WidgetSettingsState`].
-pub type PopoverWidgetSettingsCallback = Arc<dyn Fn(WidgetSettingsAction) + Send + Sync>;
-
-/// Callback requesting background evaluation of visible Widget Gallery preview cards.
-pub type PopoverWidgetPreviewRequestCallback =
-    Arc<dyn Fn(Vec<(String, shell_widget_ir::WidgetSize)>) + Send + Sync>;
 
 /// Origin panel initiating a cross-window drag-out onto the desktop canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,40 +269,89 @@ pub enum PopoverWidgetDragEvent {
     Cancel,
 }
 
-/// Callback reporting cross-window widget drag handoff gestures to `shell-app`.
-pub type PopoverWidgetDragCallback = Arc<dyn Fn(PopoverWidgetDragEvent) + Send + Sync>;
-
-/// Callback receiving `(device_id, container_id, currently_connected)` to connect/disconnect a
-/// paired Bluetooth device.
-pub type PopoverBtToggleDeviceCallback =
-    Arc<dyn Fn(&str, Option<&str>, bool) + Send + Sync>;
-
-/// Strongly-typed unified action emitted by popover UI surfaces via
+/// Strongly-typed unified action emitted by all popover UI surfaces via
 /// [`PopoverCallbacks::on_action`].
-///
-/// Covers representative high-frequency popover interactions so callers can progressively route
-/// popover events into the host command bus while keeping all 66 legacy callback fields intact.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PopoverAction {
     /// Dismiss the active popover surface.
     Dismiss,
     /// Open NanoDock or system settings, optionally targeting a specific settings page ID.
     OpenSettings { page: Option<String> },
+    /// Open Windows System Settings (`ms-settings:`).
+    OpenSystemSettings,
+    /// Open Windows Ethernet Settings (`ms-settings:network-ethernet`).
+    OpenEthernetSettings,
+    /// Open Windows Wi-Fi Settings (`ms-settings:network-wifi`).
+    OpenWifiSettings,
+    /// Open Windows Bluetooth Settings (`ms-settings:bluetooth`).
+    OpenBluetoothSettings,
+    /// Open Windows Sound Settings (`ms-settings:sound`).
+    OpenSoundSettings,
+    /// Persist Control Center tile order and/or toggle tile editing mode.
+    UpdateControlLayout {
+        tiles: Option<Vec<ControlTile>>,
+        editing: bool,
+    },
     /// Toggle global light/dark theme.
     ToggleTheme,
     /// Toggle Do Not Disturb / Focus mode.
     ToggleDoNotDisturb,
+    /// Toggle Windows Night Light.
+    ToggleNightLight,
+    /// Toggle Windows Energy Saver.
+    ToggleEnergySaver,
+    /// Toggle Dock auto-hide.
+    ToggleAutoHide,
+    /// Toggle Windows desktop icons visibility.
+    ToggleDesktopIcons,
+    /// Toggle Reduce Motion override.
+    ToggleReduceMotion,
     /// Toggle Bluetooth radio state.
     ToggleBluetooth,
     /// Toggle Wi-Fi radio state.
     ToggleWifi,
+    /// Enable or disable a Wired Ethernet adapter by interface index.
+    ToggleWired { interface_index: u32, enable: bool },
+    /// Copy an IP address string to the system clipboard.
+    CopyIp(String),
+    /// Notify the host whenever the active Control Center floating sheet changes.
+    ControlCenterSheetChanged(Option<ControlCenterSheetKind>),
+    /// Connect to a saved Wi-Fi profile on the specified adapter GUID.
+    WifiConnectSaved {
+        ssid: String,
+        interface_guid_u128: u128,
+    },
+    /// Connect to a secured or open Wi-Fi network with inline credentials.
+    WifiConnectPassword {
+        ssid: String,
+        password_bytes: Vec<u8>,
+        security_tag: String,
+        cipher_tag: String,
+        interface_guid_u128: u128,
+    },
+    /// Disconnect the active Wi-Fi session.
+    WifiDisconnect,
+    /// Notify the host whether the inline Wi-Fi password field needs keyboard focus.
+    WifiPasswordFocusChanged(bool),
+    /// Connect or disconnect a paired Bluetooth device.
+    BluetoothToggleDevice {
+        device_id: String,
+        container_id: Option<String>,
+        currently_connected: bool,
+    },
+    /// Pair a nearby Bluetooth device by device ID.
+    BluetoothPairDevice(String),
     /// Set master output volume percentage (`0..=100`).
     SetVolume(u8),
     /// Toggle master audio mute.
     ToggleMute,
+    /// Refresh available audio output devices when expanding the Sound sheet.
+    ToggleSoundOutputs,
+    /// Select the default audio output device by endpoint ID.
+    SelectAudioOutput(String),
     /// Set primary display brightness percentage (`0..=100`).
     SetBrightness(u8),
-    /// Execute a named dropdown menu action identifier.
+    /// Execute a named dropdown menu / IME / Safely Remove / accessory action identifier.
     MenuAction(String),
     /// Media transport: skip to previous track.
     MediaPrev,
@@ -352,6 +359,70 @@ pub enum PopoverAction {
     MediaPlayPause,
     /// Media transport: skip to next track.
     MediaNext,
+    /// Legacy full-screen screenshot trigger.
+    FullscreenCapture,
+    /// NanoShot region/interactive capture trigger.
+    ShotRegion,
+    /// Pin the current clipboard image as a floating screenshot.
+    ShotPinClipboard,
+    /// Toggle visibility of pinned screenshots.
+    ShotTogglePins,
+    /// Open NanoShot capture history.
+    ShotOpenHistory,
+    /// Open NanoShot settings page.
+    ShotOpenSettings,
+    /// Toggle Stage Manager enabled state.
+    ToggleStageManager,
+    /// Toggle Stage Manager recent apps sidebar visibility.
+    ToggleStageSidebar,
+    /// Toggle Stage Manager click-wallpaper-to-reveal-desktop option.
+    ToggleStageWallpaperReveal,
+    /// Toggle Stage Manager group-same-app-windows option.
+    ToggleStageGroupSameApp,
+    /// Toggle Stage Manager force-left-on-all-monitors option.
+    ToggleStageForceLeftAll,
+    /// Set Stage Manager sidebar animation mode.
+    SetStageAnimMode(crate::StageAnimMode),
+    /// Set Stage Manager spring physics preset.
+    SetStageSpringPreset(crate::StageSpringPreset),
+    /// Activate (focus/open) a Windows notification by ID.
+    ActivateNotification(u32),
+    /// Dismiss a single Windows notification by ID.
+    DismissNotification(u32),
+    /// Dismiss all notifications belonging to a group key.
+    DismissNotificationGroup(String),
+    /// Expand or collapse a notification group by key.
+    ToggleNotificationGroup(String),
+    /// Clear all active notifications.
+    ClearAllNotifications,
+    /// Open the Widget Gallery / Edit Widgets flow from Notification Center.
+    EditWidgets,
+    /// Mount a widget template from the Widget Gallery.
+    WidgetGalleryAdd {
+        widget_id: String,
+        size: shell_widget_ir::WidgetSize,
+    },
+    /// Filter categories in the Widget Gallery sidebar.
+    WidgetGallerySelectCategory(Option<shell_widget_ir::WidgetCategory>),
+    /// Select a widget preview size in the Widget Gallery.
+    WidgetGallerySelectSize {
+        widget_id: String,
+        size: shell_widget_ir::WidgetSize,
+    },
+    /// Request background evaluation of visible Widget Gallery preview cards.
+    WidgetGalleryRequestPreviews(Vec<(String, shell_widget_ir::WidgetSize)>),
+    /// Report a cross-window widget drag handoff event out of Gallery or Stack Editor.
+    WidgetDragEvent(Box<PopoverWidgetDragEvent>),
+    /// Mutate Smart Stack slots or Smart Rotate inside [`StackEditorState`].
+    StackEditorAction(StackEditorAction),
+    /// Dispatch a live Widget Dev Inspector diagnostic/stress/reload action.
+    WidgetDevAction(shell_widget_ir::WidgetDevAction),
+    /// Dispatch an interactive control token inside Notification Center Accessory widgets.
+    WidgetNodeAction(shell_widget_ir::CallbackToken),
+    /// Mutate per-widget independent settings inside [`WidgetSettingsState`].
+    WidgetSettingsAction(WidgetSettingsAction),
+    /// Notify the host whether a Widget Settings text input needs keyboard focus.
+    WidgetSettingsFocusChanged(bool),
     /// Select and focus a window card inside the Dock Window Fan flyout.
     WindowFanSelect { hwnd: isize },
     /// Close a window card inside the Dock Window Fan flyout.
@@ -367,86 +438,21 @@ pub enum PopoverAction {
 /// Unified strongly-typed action callback emitted by [`super::super::render::popover_view`].
 pub type PopoverActionCallback = Arc<dyn Fn(PopoverAction) + Send + Sync>;
 
-/// Action callbacks emitted by [`super::super::render::popover_view`].
+/// Unified action dispatcher emitted by [`super::super::render::popover_view`].
 #[derive(Clone, Default)]
 pub struct PopoverCallbacks {
-    pub on_control_layout: Option<super::ControlLayoutCallback>,
-    pub on_menu_action: Option<PopoverMenuActionCallback>,
-    pub on_volume_change: Option<PopoverVolumeCallback>,
-    pub on_brightness_change: Option<PopoverVolumeCallback>,
-    pub on_toggle_mute: Option<PopoverSimpleCallback>,
-    pub on_toggle_sound_outputs: Option<PopoverSimpleCallback>,
-    pub on_select_audio_output: Option<PopoverMenuActionCallback>,
-    pub on_media_prev: Option<PopoverSimpleCallback>,
-    pub on_media_play_pause: Option<PopoverSimpleCallback>,
-    pub on_media_next: Option<PopoverSimpleCallback>,
-    pub on_toggle_autohide: Option<PopoverSimpleCallback>,
-    pub on_toggle_desktop_icons: Option<PopoverSimpleCallback>,
-    pub on_toggle_reduce_motion: Option<PopoverSimpleCallback>,
-    pub on_toggle_do_not_disturb: Option<PopoverSimpleCallback>,
-    pub on_toggle_night_light: Option<PopoverSimpleCallback>,
-    pub on_toggle_theme: Option<PopoverSimpleCallback>,
-    pub on_fullscreen_capture: Option<PopoverSimpleCallback>,
-    pub on_shot_region: Option<PopoverSimpleCallback>,
-    pub on_shot_pin_clipboard: Option<PopoverSimpleCallback>,
-    pub on_shot_toggle_pins: Option<PopoverSimpleCallback>,
-    pub on_shot_open_history: Option<PopoverSimpleCallback>,
-    pub on_shot_open_settings: Option<PopoverSimpleCallback>,
-    pub on_open_system_settings: Option<PopoverSimpleCallback>,
-    pub on_toggle_energy_saver: Option<PopoverSimpleCallback>,
-    pub on_toggle_stage_manager: Option<PopoverSimpleCallback>,
-    pub on_toggle_stage_sidebar: Option<PopoverSimpleCallback>,
-    pub on_toggle_stage_wallpaper_reveal: Option<PopoverSimpleCallback>,
-    pub on_toggle_stage_group_same_app: Option<PopoverSimpleCallback>,
-    pub on_toggle_stage_force_left_all: Option<PopoverSimpleCallback>,
-    pub on_set_stage_anim_mode: Option<PopoverStageAnimModeCallback>,
-    pub on_set_stage_spring_preset: Option<PopoverStageSpringPresetCallback>,
-    pub on_toggle_wired: Option<PopoverWiredToggleCallback>,
-    pub on_copy_ip: Option<PopoverMenuActionCallback>,
-    pub on_toggle_wifi: Option<PopoverSimpleCallback>,
-    pub on_toggle_bluetooth: Option<PopoverSimpleCallback>,
-    /// Legacy unused field retained for struct-literal compatibility; primary grid NEVER invokes it.
-    pub on_open_bluetooth: Option<PopoverSimpleCallback>,
-    /// Legacy unused field retained for struct-literal compatibility; primary grid NEVER invokes it.
-    pub on_open_network: Option<PopoverSimpleCallback>,
-    pub on_cc_sheet_changed: Option<PopoverSheetChangedCallback>,
-    pub on_wifi_connect_saved: Option<PopoverWifiConnectSavedCallback>,
-    pub on_wifi_connect_password: Option<PopoverWifiConnectPasswordCallback>,
-    pub on_wifi_disconnect: Option<PopoverSimpleCallback>,
-    pub on_wifi_password_focus_changed: Option<PopoverBoolCallback>,
-    pub on_bt_toggle_device: Option<PopoverBtToggleDeviceCallback>,
-    pub on_bt_pair_device: Option<PopoverMenuActionCallback>,
-    /// Floating-sheet bottom footer ONLY (`ms-settings:network-ethernet`).
-    pub on_open_ethernet_settings: Option<PopoverSimpleCallback>,
-    /// Floating-sheet bottom footer ONLY (`ms-settings:network-wifi`).
-    pub on_open_wifi_settings: Option<PopoverSimpleCallback>,
-    /// Floating-sheet bottom footer ONLY (`ms-settings:bluetooth`).
-    pub on_open_bluetooth_settings: Option<PopoverSimpleCallback>,
-    /// Floating-sheet bottom footer ONLY (`ms-settings:sound`).
-    pub on_open_sound_settings: Option<PopoverSimpleCallback>,
-    pub on_activate_notification: Option<PopoverNotificationIdCallback>,
-    pub on_dismiss_notification: Option<PopoverNotificationIdCallback>,
-    pub on_dismiss_notification_group: Option<PopoverMenuActionCallback>,
-    pub on_toggle_notification_group: Option<PopoverMenuActionCallback>,
-    pub on_clear_all_notifications: Option<PopoverSimpleCallback>,
-    pub on_edit_widgets: Option<PopoverSimpleCallback>,
-    pub on_set_locale: Option<PopoverLocaleCallback>,
-    pub on_dismiss: Option<PopoverSimpleCallback>,
-    pub on_widget_gallery_add: Option<PopoverWidgetAddCallback>,
-    pub on_widget_gallery_select_category: Option<PopoverWidgetCategoryCallback>,
-    pub on_widget_gallery_select_size: Option<PopoverWidgetAddCallback>,
-    pub on_widget_gallery_request_previews: Option<PopoverWidgetPreviewRequestCallback>,
-    pub on_widget_drag_event: Option<PopoverWidgetDragCallback>,
-    pub on_stack_editor_action: Option<PopoverStackEditorCallback>,
-    pub on_widget_dev_action: Option<PopoverWidgetDevCallback>,
-    pub on_widget_node_action: Option<PopoverWidgetNodeCallback>,
-    pub on_widget_settings_action: Option<PopoverWidgetSettingsCallback>,
-    pub on_widget_settings_focus_changed: Option<PopoverBoolCallback>,
-    /// Unified strongly-typed action dispatcher (coexists with all 66 legacy callback fields).
+    /// Unified strongly-typed action dispatcher for all popover surfaces.
     pub on_action: Option<PopoverActionCallback>,
 }
 
 impl PopoverCallbacks {
+    /// Constructs a [`PopoverCallbacks`] wired to a single strongly-typed action handler.
+    pub fn from_action(cb: impl Fn(PopoverAction) + Send + Sync + 'static) -> Self {
+        Self {
+            on_action: Some(Arc::new(cb)),
+        }
+    }
+
     /// Emits a strongly-typed [`PopoverAction`] via [`Self::on_action`] when wired.
     ///
     /// Returns `true` if `on_action` was present and invoked, or `false` otherwise.
@@ -465,9 +471,7 @@ impl fmt::Debug for PopoverCallbacks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PopoverCallbacks")
             .field("has_on_action", &self.on_action.is_some())
-            .field("has_on_menu_action", &self.on_menu_action.is_some())
-            .field("has_on_dismiss", &self.on_dismiss.is_some())
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -475,30 +479,67 @@ impl fmt::Debug for PopoverCallbacks {
 mod action_tests {
     use std::sync::{Arc, Mutex};
 
-    use super::{PopoverAction, PopoverCallbacks};
+    use super::{
+        ControlCenterSheetKind, ControlTile, PopoverAction, PopoverCallbacks,
+        PopoverWidgetDragEvent, PopoverWidgetDragSource, StackEditorAction, UiLocale,
+        WidgetSettingsAction,
+    };
 
     #[test]
-    fn popover_callbacks_emit_action_and_debug_format() {
+    fn popover_callbacks_from_action_emit_action_and_debug_format() {
         let empty = PopoverCallbacks::default();
         assert!(!empty.emit_action(PopoverAction::Dismiss));
         assert!(format!("{empty:?}").contains("has_on_action: false"));
 
         let captured = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&captured);
-        let callbacks = PopoverCallbacks {
-            on_action: Some(Arc::new(move |action| {
-                sink.lock().unwrap().push(action);
-            })),
-            ..Default::default()
-        };
+        let callbacks = PopoverCallbacks::from_action(move |action| {
+            sink.lock().unwrap().push(action);
+        });
 
-        assert!(callbacks.emit_action(PopoverAction::SetVolume(65)));
-        assert!(callbacks.emit_action(PopoverAction::MenuAction("apple:about".to_string())));
-        assert!(callbacks.emit_action(PopoverAction::WindowFanSelect { hwnd: 42 }));
-        assert!(callbacks.emit_action(PopoverAction::DownloadsStackOpenFolder {
-            path: "C:\\Users\\demo\\Downloads".to_string(),
-        }));
+        let sample_actions = vec![
+            PopoverAction::Dismiss,
+            PopoverAction::SetVolume(65),
+            PopoverAction::SetBrightness(80),
+            PopoverAction::ToggleMute,
+            PopoverAction::ToggleTheme,
+            PopoverAction::ToggleDoNotDisturb,
+            PopoverAction::ToggleWifi,
+            PopoverAction::ToggleBluetooth,
+            PopoverAction::ToggleWired {
+                interface_index: 7,
+                enable: false,
+            },
+            PopoverAction::ControlCenterSheetChanged(Some(ControlCenterSheetKind::Wifi)),
+            PopoverAction::UpdateControlLayout {
+                tiles: Some(vec![ControlTile::Connectivity, ControlTile::Sound]),
+                editing: true,
+            },
+            PopoverAction::ShotRegion,
+            PopoverAction::SetStageAnimMode(crate::StageAnimMode::Arc),
+            PopoverAction::SetStageSpringPreset(crate::StageSpringPreset::Apple),
+            PopoverAction::MenuAction("apple:about".to_string()),
+            PopoverAction::ActivateNotification(42),
+            PopoverAction::WidgetDragEvent(Box::new(PopoverWidgetDragEvent::Cancel)),
+            PopoverAction::StackEditorAction(StackEditorAction::ToggleSmartRotate(1, true)),
+            PopoverAction::WidgetSettingsAction(WidgetSettingsAction::Close),
+            PopoverAction::WidgetGalleryAdd {
+                widget_id: "clock".to_string(),
+                size: shell_widget_ir::WidgetSize::Small,
+            },
+            PopoverAction::WindowFanSelect { hwnd: 42 },
+            PopoverAction::DownloadsStackOpenFolder {
+                path: "C:\\Users\\demo\\Downloads".to_string(),
+            },
+            PopoverAction::SetLocale(UiLocale::EnUs),
+        ];
+
+        for action in &sample_actions {
+            assert!(callbacks.emit_action(action.clone()));
+        }
         assert!(format!("{callbacks:?}").contains("has_on_action: true"));
-        assert_eq!(captured.lock().unwrap().len(), 4);
+        assert_eq!(*captured.lock().unwrap(), sample_actions);
+
+        let _ = PopoverWidgetDragSource::Gallery;
     }
 }

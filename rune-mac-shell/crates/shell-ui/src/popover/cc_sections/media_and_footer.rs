@@ -117,9 +117,9 @@ pub(super) fn build_media_card(cc: &ControlCenterState, ctx: &CcThemeContext, pa
                     ) {
                         return;
                     }
-                    if let Some(cb) = &state.callbacks.on_media_prev {
-                        cb();
-                    }
+                    state
+                        .callbacks
+                        .emit_action(crate::popover::PopoverAction::MediaPrev);
                 },
                 ctx,
             );
@@ -143,9 +143,9 @@ pub(super) fn build_media_card(cc: &ControlCenterState, ctx: &CcThemeContext, pa
                     if let PopoverContent::ControlCenter(inner) = &mut state.content {
                         inner.media_is_playing = !inner.media_is_playing;
                     }
-                    if let Some(cb) = &state.callbacks.on_media_play_pause {
-                        cb();
-                    }
+                    state
+                        .callbacks
+                        .emit_action(crate::popover::PopoverAction::MediaPlayPause);
                 },
                 ctx,
             );
@@ -164,9 +164,9 @@ pub(super) fn build_media_card(cc: &ControlCenterState, ctx: &CcThemeContext, pa
                     ) {
                         return;
                     }
-                    if let Some(cb) = &state.callbacks.on_media_next {
-                        cb();
-                    }
+                    state
+                        .callbacks
+                        .emit_action(crate::popover::PopoverAction::MediaNext);
                 },
                 ctx,
             );
@@ -361,9 +361,8 @@ pub(super) fn build_footer_row(cc: &ControlCenterState, ctx: &CcThemeContext) ->
                 if let Some(cc) = s.control_center_mut() {
                     cc.desktop_icons_visible = !cc.desktop_icons_visible;
                 }
-                if let Some(cb) = &s.callbacks.on_toggle_desktop_icons {
-                    cb();
-                }
+                s.callbacks
+                    .emit_action(crate::popover::PopoverAction::ToggleDesktopIcons);
             });
             row()
                 .key("cc-footer-row")

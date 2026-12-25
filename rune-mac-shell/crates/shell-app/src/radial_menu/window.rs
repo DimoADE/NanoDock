@@ -1,6 +1,6 @@
 //! Rune `WindowSpec` builder and `--snap` preview scenes for the radial quick-menu overlay.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use rune::{AnyWindowSpec, App, AppSpec, WindowSpec};
 use shell_ui::{RADIAL_CANVAS_SIZE_DIP, RadialMenuState, radial_menu_view};
@@ -10,8 +10,29 @@ use crate::state::ShellRuntime;
 
 use super::controller::RadialMenuController;
 
-/// Builds the windowless `"radial_menu"` overlay `WindowSpec` and binds its controller onto
-/// `runtime`.
+static ACTIVE_RADIAL_MENU: Mutex<Option<Weak<Mutex<RadialMenuController>>>> = Mutex::new(None);
+
+/// Returns the live strongly-typed [`RadialMenuController`] without any `dyn Any` downcasting.
+#[must_use]
+pub fn active_radial_controller() -> Option<Arc<Mutex<RadialMenuController>>> {
+    ACTIVE_RADIAL_MENU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade)
+}
+
+/// Synchronizes Reduce Transparency backdrop state onto the mounted radial quick-menu overlay.
+pub fn sync_radial_backdrop(rt_flag: bool) {
+    if let Some(ctrl_arc) = active_radial_controller()
+        && let Ok(mut ctrl) = ctrl_arc.lock()
+    {
+        ctrl.sync_reduce_transparency_backdrop(rt_flag);
+    }
+}
+
+/// Builds the windowless `"radial_menu"` overlay `WindowSpec` and registers its strongly-typed
+/// controller slot.
 pub fn radial_menu_window_spec(
     runtime: &Arc<ShellRuntime>,
     is_headless: bool,
@@ -45,17 +66,9 @@ pub fn radial_menu_window_spec(
         .compositor(macos_optical::OpticalCompositor::new());
     let handle = app.handle();
     let controller = Arc::new(Mutex::new(RadialMenuController::new(handle, !is_headless)));
-    let _ = runtime
-        .hooks.radial_menu_controller
-        .set(Arc::clone(&controller) as Arc<dyn std::any::Any + Send + Sync>);
-    let ctrl_rt = Arc::downgrade(&controller);
-    let _ = runtime.hooks.radial_backdrop_sync_cb.set(Arc::new(move |rt_flag| {
-        if let Some(ctrl_arc) = ctrl_rt.upgrade()
-            && let Ok(mut ctrl) = ctrl_arc.lock()
-        {
-            ctrl.sync_reduce_transparency_backdrop(rt_flag);
-        }
-    }));
+    *ACTIVE_RADIAL_MENU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&controller));
 
     if !is_headless {
         let ctrl_open = Arc::clone(&controller);

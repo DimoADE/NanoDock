@@ -23,6 +23,9 @@ mod imp {
     use crate::os_services::thread_pool::submit_mta;
     use crate::state::{AppMgrFocusTarget, ShellRuntime};
 
+    static ACTIVE_APPMGR_CONTROLLER: Mutex<Option<Weak<Mutex<AppMgrWindowController>>>> =
+        Mutex::new(None);
+
     /// Thin adapter exposing [`ShellRuntime`] to `feat-appmgr` via [`AppMgrHostBridge`].
     #[derive(Clone)]
     pub struct ShellRuntimeAppMgrBridge(pub Arc<ShellRuntime>);
@@ -166,7 +169,9 @@ mod imp {
         let (app, controller) = build_app_and_controller(Some(bridge), config);
         let app = app.compositor(macos_optical::OpticalCompositor::new());
 
-        wire_runtime_hooks(runtime, &controller);
+        *ACTIVE_APPMGR_CONTROLLER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&controller));
         let _ = register_appmgr_feature(&runtime.feature_registry, Some(Arc::downgrade(&controller)));
 
         WindowSpec::from_app("app_manager", app)
@@ -191,56 +196,143 @@ mod imp {
         build_appmgr_window(runtime, visible, headless, initial_scene)
     }
 
-    fn wire_runtime_hooks(
-        runtime: &Arc<ShellRuntime>,
-        controller: &Arc<Mutex<AppMgrWindowController>>,
+    fn active_controller_weak() -> Option<Weak<Mutex<AppMgrWindowController>>> {
+        ACTIVE_APPMGR_CONTROLLER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Opens or focuses NanoAppManager, returning `true` when the controller is mounted.
+    pub fn open_app_manager(target: Option<AppMgrFocusTarget>, start_uninstall: bool) -> bool {
+        let Some(weak) = active_controller_weak() else {
+            return false;
+        };
+        let Some(arc) = weak.upgrade() else {
+            return false;
+        };
+        let focus_req = target.map(focus_request_from_target);
+        if let Ok(mut ctrl) = arc.lock() {
+            ctrl.open_window(focus_req, start_uninstall, &weak);
+        }
+        true
+    }
+
+    /// Pushes updated [`NanoAppManagerPreferences`] into the mounted NanoAppManager controller.
+    pub fn sync_appmgr_prefs(prefs: &NanoAppManagerPreferences) {
+        if let Some(weak) = active_controller_weak()
+            && let Some(arc) = weak.upgrade()
+            && let Ok(mut ctrl) = arc.lock()
+        {
+            ctrl.apply_preferences(prefs, &weak);
+        }
+    }
+
+    /// Synchronizes theme, Reduce Transparency, Reduce Motion, locale, and sidebar layout.
+    pub fn sync_appmgr_appearance(
+        dark: bool,
+        reduce_tp: bool,
+        reduce_motion: bool,
+        locale: UiLocale,
+        tiled: bool,
     ) {
-        let weak_open = Arc::downgrade(controller);
-        let _ = runtime
-            .hooks
-            .appmgr_open_cb
-            .set(Arc::new(move |focus_app, start_uninstall| {
-                let focus_req = focus_app.map(focus_request_from_target);
-                if let Some(arc) = weak_open.upgrade()
-                    && let Ok(mut ctrl) = arc.lock()
-                {
-                    ctrl.open_window(focus_req, start_uninstall, &weak_open);
-                }
-            }));
+        if let Some(weak) = active_controller_weak()
+            && let Some(arc) = weak.upgrade()
+            && let Ok(mut ctrl) = arc.lock()
+        {
+            ctrl.sync_appearance(dark, reduce_tp, reduce_motion, locale, tiled);
+        }
+    }
 
-        let weak_prefs = Arc::downgrade(controller);
-        let _ = runtime.hooks.appmgr_prefs_sync_cb.set(Arc::new(move |prefs| {
-            if let Some(arc) = weak_prefs.upgrade()
-                && let Ok(mut ctrl) = arc.lock()
-            {
-                ctrl.apply_preferences(prefs, &weak_prefs);
-            }
-        }));
-
-        let weak_app = Arc::downgrade(controller);
-        let _ = runtime.hooks.appmgr_appearance_sync_cb.set(Arc::new(
-            move |dark, reduce_tp, reduce_motion, locale, tiled| {
-                if let Some(arc) = weak_app.upgrade()
-                    && let Ok(mut ctrl) = arc.lock()
-                {
-                    ctrl.sync_appearance(dark, reduce_tp, reduce_motion, locale, tiled);
-                }
-            },
-        ));
-
-        let weak_shut = Arc::downgrade(controller);
-        let _ = runtime.hooks.appmgr_shutdown_cb.set(Arc::new(move || {
-            if let Some(arc) = weak_shut.upgrade()
-                && let Ok(mut ctrl) = arc.lock()
-            {
-                ctrl.shutdown();
-            }
-        }));
+    /// Stops any active NanoAppManager backdrop/resources cleanly on shell shutdown.
+    pub fn shutdown_appmgr_services() {
+        #[cfg(test)]
+        super::test_hooks::notify_shutdown();
+        let weak = ACTIVE_APPMGR_CONTROLLER
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(weak) = weak
+            && let Some(arc) = weak.upgrade()
+            && let Ok(mut ctrl) = arc.lock()
+        {
+            ctrl.shutdown();
+        }
     }
 }
 
 #[cfg(feature = "feat-appmgr")]
 pub use imp::{
-    ShellRuntimeAppMgrBridge, build_appmgr_window, focus_request_from_target,
-    register_appmgr_feature, window_spec,
+    ShellRuntimeAppMgrBridge, build_appmgr_window, focus_request_from_target, open_app_manager,
+    register_appmgr_feature, shutdown_appmgr_services, sync_appmgr_appearance, sync_appmgr_prefs,
+    window_spec,
 };
+
+#[cfg(not(feature = "feat-appmgr"))]
+mod disabled {
+    use shell_ui::UiLocale;
+    use shell_win32::NanoAppManagerPreferences;
+
+    use crate::state::AppMgrFocusTarget;
+
+    pub fn open_app_manager(_target: Option<AppMgrFocusTarget>, _start_uninstall: bool) -> bool {
+        false
+    }
+
+    pub fn sync_appmgr_prefs(_prefs: &NanoAppManagerPreferences) {}
+
+    pub fn sync_appmgr_appearance(
+        _dark: bool,
+        _reduce_tp: bool,
+        _reduce_motion: bool,
+        _locale: UiLocale,
+        _tiled: bool,
+    ) {
+    }
+
+    pub fn shutdown_appmgr_services() {
+        #[cfg(test)]
+        super::test_hooks::notify_shutdown();
+    }
+}
+
+#[cfg(not(feature = "feat-appmgr"))]
+pub use disabled::{
+    open_app_manager, shutdown_appmgr_services, sync_appmgr_appearance, sync_appmgr_prefs,
+};
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+    type ShutdownFn = Arc<dyn Fn() + Send + Sync>;
+
+    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+    static TEST_SHUTDOWN: RwLock<Option<ShutdownFn>> = RwLock::new(None);
+
+    pub(crate) struct AppMgrTestShutdownGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for AppMgrTestShutdownGuard {
+        fn drop(&mut self) {
+            *TEST_SHUTDOWN.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(crate) fn install_test_shutdown_hook(cb: ShutdownFn) -> AppMgrTestShutdownGuard {
+        let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        *TEST_SHUTDOWN.write().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        AppMgrTestShutdownGuard { _lock: lock }
+    }
+
+    pub(super) fn notify_shutdown() {
+        let cb = TEST_SHUTDOWN
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}

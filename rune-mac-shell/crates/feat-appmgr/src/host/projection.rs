@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nano_config::NanoAppManagerPreferences;
-use nano_i18n::UiLocale;
+use nano_i18n::{UiLocale, loc3};
 use rune::Pixels;
 use shell_appmgr::{
     AppDataPath as EngineDataPath, AppDataPathKind, AppId, AppKind, AppPrivacyEntry,
@@ -424,13 +424,13 @@ fn project_privacy_entry(
 }
 
 fn privacy_status_label(state: PrivacyAccessState, locale: UiLocale) -> &'static str {
-    let (en, tw, cn) = match state {
-        PrivacyAccessState::InUse => ("In Use", "使用中", "使用中"),
-        PrivacyAccessState::Allowed => ("Allowed", "已允許", "已允许"),
-        PrivacyAccessState::Denied => ("Denied", "已拒絕", "已拒绝"),
-        PrivacyAccessState::Unknown => ("System Managed", "系統管理", "系统管理"),
+    let (cn, tw, en) = match state {
+        PrivacyAccessState::InUse => ("使用中", "使用中", "In Use"),
+        PrivacyAccessState::Allowed => ("已允许", "已允許", "Allowed"),
+        PrivacyAccessState::Denied => ("已拒绝", "已拒絕", "Denied"),
+        PrivacyAccessState::Unknown => ("系统管理", "系統管理", "System Managed"),
     };
-    pick_locale_str(locale, cn, tw, en)
+    loc3(locale, cn, tw, en)
 }
 
 fn project_process_entry(proc_entry: &EngineProcessEntry) -> AppProcessEntry {
@@ -445,18 +445,26 @@ fn project_process_entry(proc_entry: &EngineProcessEntry) -> AppProcessEntry {
 }
 
 fn app_kind_labels(kind: AppKind, locale: UiLocale) -> (&'static str, &'static str) {
-    let en = matches!(locale, UiLocale::EnUs);
     match kind {
-        AppKind::Win32Registry => (if en { "Desktop App" } else { "桌面应用" }, "Win32 Installer"),
-        AppKind::Msi => (if en { "Windows Installer" } else { "MSI 安装包" }, "MSI Package"),
-        AppKind::AppxStore => (if en { "Store / MSIX" } else { "商店应用 (MSIX)" }, "AppX / MSIX"),
+        AppKind::Win32Registry => (
+            loc3(locale, "桌面应用", "桌面應用程式", "Desktop App"),
+            "Win32 Installer",
+        ),
+        AppKind::Msi => (
+            loc3(locale, "MSI 安装包", "MSI 安裝套件", "Windows Installer"),
+            "MSI Package",
+        ),
+        AppKind::AppxStore => (
+            loc3(locale, "商店应用 (MSIX)", "商店應用程式 (MSIX)", "Store / MSIX"),
+            "AppX / MSIX",
+        ),
         AppKind::Portable => (
-            if en { "Portable App" } else { "绿色便携应用" },
-            if en { "Portable" } else { "免安装" },
+            loc3(locale, "绿色便携应用", "綠色可攜應用程式", "Portable App"),
+            loc3(locale, "免安装", "免安裝", "Portable"),
         ),
         AppKind::Broken => (
-            if en { "Broken Entry" } else { "失效残留项" },
-            if en { "Missing Files" } else { "安装目录已缺失" },
+            loc3(locale, "失效残留项", "失效殘留項目", "Broken Entry"),
+            loc3(locale, "安装目录已缺失", "安裝目錄已遺失", "Missing Files"),
         ),
     }
 }
@@ -466,16 +474,7 @@ fn permission_label(kind: PermissionKind, locale: UiLocale) -> &'static str {
 }
 
 fn unknown_publisher_label(locale: UiLocale) -> &'static str {
-    pick_locale_str(locale, "未知发布商", "未知發行商", "Unknown Publisher")
-}
-
-#[inline]
-const fn pick_locale_str(locale: UiLocale, cn: &'static str, tw: &'static str, en: &'static str) -> &'static str {
-    match locale {
-        UiLocale::EnUs => en,
-        UiLocale::ZhTw | UiLocale::ZhHk => tw,
-        UiLocale::ZhCn => cn,
-    }
+    loc3(locale, "未知发布商", "未知發行商", "Unknown Publisher")
 }
 
 fn build_search_keywords(app: &AppRecord) -> String {
@@ -491,18 +490,18 @@ fn build_search_keywords(app: &AppRecord) -> String {
 
 fn format_relative_time(elapsed_secs: u64, locale: UiLocale) -> String {
     if elapsed_secs < 120 {
-        return pick_locale_str(locale, "刚刚", "剛剛", "Just now").to_owned();
+        return loc3(locale, "刚刚", "剛剛", "Just now").to_owned();
     }
     if elapsed_secs < 3600 {
         let m = elapsed_secs / 60;
-        return format!("{m}{}", pick_locale_str(locale, " 分钟前", " 分鐘前", "m ago"));
+        return format!("{m}{}", loc3(locale, " 分钟前", " 分鐘前", "m ago"));
     }
     if elapsed_secs < SECS_PER_DAY {
         let h = elapsed_secs / 3600;
-        return format!("{h}{}", pick_locale_str(locale, " 小时前", " 小時前", "h ago"));
+        return format!("{h}{}", loc3(locale, " 小时前", " 小時前", "h ago"));
     }
     let d = elapsed_secs / SECS_PER_DAY;
-    format!("{d}{}", pick_locale_str(locale, " 天前", " 天前", "d ago"))
+    format!("{d}{}", loc3(locale, " 天前", " 天前", "d ago"))
 }
 
 fn current_unix_secs() -> u64 {

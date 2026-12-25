@@ -145,9 +145,10 @@ fn render_accessory_slot(
         .hit()
         .on_secondary_press(|st: &mut PopoverState, _, _| super::notification::edit_widgets(st))
         .on_press(move |st: &mut PopoverState| {
-            if let Some(cb) = &st.callbacks.on_menu_action {
-                cb(&format!("widgets:nc_tap:{widget_id}"));
-            }
+            st.callbacks
+                .emit_action(crate::popover::PopoverAction::MenuAction(format!(
+                    "widgets:nc_tap:{widget_id}"
+                )));
         })
         .motion(Spring::NONE);
 

@@ -214,15 +214,13 @@ fn menu_anti_flash_close_slider_capture_hover_switch_and_outside_dismiss() {
             volume_percent: 40,
             ..Default::default()
         }),
-        PopoverCallbacks {
-            on_dismiss: Some(Arc::new(move || {
+        PopoverCallbacks::from_action(move |action| match action {
+            shell_ui::PopoverAction::Dismiss => {
                 d_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_volume_change: Some(Arc::new(move |v| {
-                v_cb.lock().unwrap().push(v);
-            })),
-            ..Default::default()
-        },
+            }
+            shell_ui::PopoverAction::SetVolume(v) => v_cb.lock().unwrap().push(v),
+            _ => {}
+        }),
     );
     cc_state.snap_open_settled();
     let cc_size = cc_state.size_dip();

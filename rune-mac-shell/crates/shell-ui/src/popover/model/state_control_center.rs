@@ -6,7 +6,7 @@ use crate::tokens::{CC_GESTURE_CLICK_SLOP_DIP, CC_PULL_DOWN_OPEN_THRESHOLD_DIP};
 
 use super::ControlCenterRuntime;
 use super::super::layout::default_cc_sheet_origin_rect;
-use super::content::PopoverContent;
+use super::content::{PopoverAction, PopoverContent};
 use super::control_center::{
     CcRowGestureState, ControlCenterHitZone, ControlCenterSheetKind, ControlCenterSliderKind,
     ControlCenterState, NetworkMenuTab,
@@ -80,8 +80,8 @@ impl PopoverState {
                 cc.is_muted = vol == 0;
             }
         }
-        if changed && let Some(cb) = &self.callbacks.on_volume_change {
-            cb(vol);
+        if changed {
+            self.callbacks.emit_action(PopoverAction::SetVolume(vol));
         }
     }
 
@@ -95,8 +95,9 @@ impl PopoverState {
                 cc.brightness_percent = Some(pct);
             }
         }
-        if changed && let Some(cb) = &self.callbacks.on_brightness_change {
-            cb(pct);
+        if changed {
+            self.callbacks
+                .emit_action(PopoverAction::SetBrightness(pct));
         }
     }
 
@@ -111,11 +112,13 @@ impl PopoverState {
         self.sheet_last_step_now = 0.0;
         self.sheet_push_up_dy = 0.0;
         if notify_callbacks {
-            if had_pw && let Some(cb) = &self.callbacks.on_wifi_password_focus_changed {
-                cb(false);
+            if had_pw {
+                self.callbacks
+                    .emit_action(PopoverAction::WifiPasswordFocusChanged(false));
             }
-            if had_sheet && let Some(cb) = &self.callbacks.on_cc_sheet_changed {
-                cb(None);
+            if had_sheet {
+                self.callbacks
+                    .emit_action(PopoverAction::ControlCenterSheetChanged(None));
             }
         }
     }
@@ -154,10 +157,9 @@ impl PopoverState {
             t.instant();
             t.wake_after(Duration::ZERO);
         }
-        if prev != Some(kind)
-            && let Some(cb) = &self.callbacks.on_cc_sheet_changed
-        {
-            cb(Some(kind));
+        if prev != Some(kind) {
+            self.callbacks
+                .emit_action(PopoverAction::ControlCenterSheetChanged(Some(kind)));
         }
     }
 
@@ -181,10 +183,9 @@ impl PopoverState {
             if kind != ControlCenterSheetKind::Wifi {
                 self.close_wifi_password(true);
             }
-            if changed
-                && let Some(cb) = &self.callbacks.on_cc_sheet_changed
-            {
-                cb(Some(kind));
+            if changed {
+                self.callbacks
+                    .emit_action(PopoverAction::ControlCenterSheetChanged(Some(kind)));
             }
             return;
         }
@@ -200,10 +201,9 @@ impl PopoverState {
         if kind != ControlCenterSheetKind::Wifi {
             self.close_wifi_password(true);
         }
-        if prev != Some(kind)
-            && let Some(cb) = &self.callbacks.on_cc_sheet_changed
-        {
-            cb(Some(kind));
+        if prev != Some(kind) {
+            self.callbacks
+                .emit_action(PopoverAction::ControlCenterSheetChanged(Some(kind)));
         }
     }
 
@@ -221,10 +221,9 @@ impl PopoverState {
             t.instant();
             t.wake_after(Duration::ZERO);
         }
-        if prev.is_some()
-            && let Some(cb) = &self.callbacks.on_cc_sheet_changed
-        {
-            cb(None);
+        if prev.is_some() {
+            self.callbacks
+                .emit_action(PopoverAction::ControlCenterSheetChanged(None));
         }
     }
 
@@ -264,9 +263,8 @@ impl PopoverState {
         if let Some(t) = tx {
             t.focus("cc-wifi-password-input", true);
         }
-        if let Some(cb) = &self.callbacks.on_wifi_password_focus_changed {
-            cb(true);
-        }
+        self.callbacks
+            .emit_action(PopoverAction::WifiPasswordFocusChanged(true));
     }
 
     /// Pre-populates the inline Wi-Fi password drawer for deterministic `--snap` snapshots.
@@ -295,11 +293,9 @@ impl PopoverState {
         let was_open = self
             .cc_runtime_mut()
             .is_some_and(ControlCenterRuntime::clear_wifi_password);
-        if notify_focus
-            && was_open
-            && let Some(cb) = &self.callbacks.on_wifi_password_focus_changed
-        {
-            cb(false);
+        if notify_focus && was_open {
+            self.callbacks
+                .emit_action(PopoverAction::WifiPasswordFocusChanged(false));
         }
     }
 
@@ -332,10 +328,18 @@ impl PopoverState {
             inner.wifi_connecting_ssid = Some(ssid.clone());
             inner.wifi_status_error = None;
         }
-        if let Some(cb) = &self.callbacks.on_wifi_connect_password {
-            cb(&ssid, &pw_bytes, &security, &cipher, guid);
+        if self.callbacks.on_action.is_some() {
+            self.callbacks
+                .emit_action(PopoverAction::WifiConnectPassword {
+                    ssid,
+                    password_bytes: pw_bytes,
+                    security_tag: security,
+                    cipher_tag: cipher,
+                    interface_guid_u128: guid,
+                });
+        } else {
+            pw_bytes.fill(0);
         }
-        pw_bytes.fill(0);
         self.close_wifi_password(true);
     }
 
@@ -355,9 +359,10 @@ impl PopoverState {
             }
             None => return,
         };
-        if let Some(cb) = &self.callbacks.on_toggle_wired {
-            cb(if_index, target_enable);
-        } else {
+        if !self.callbacks.emit_action(PopoverAction::ToggleWired {
+            interface_index: if_index,
+            enable: target_enable,
+        }) {
             // Standard-user or unit fallback without elevated toggle callback:
             // show admin hint inside the Wired view (never jump directly to Settings!).
             if let Some(inner) = self.control_center_mut() {
@@ -388,9 +393,7 @@ impl PopoverState {
                 inner.wifi_connecting_ssid = None;
             }
         }
-        if let Some(cb) = &self.callbacks.on_toggle_wifi {
-            cb();
-        }
+        self.callbacks.emit_action(PopoverAction::ToggleWifi);
     }
 
     pub(crate) fn trigger_bluetooth_circle_toggle(&mut self) {
@@ -410,9 +413,7 @@ impl PopoverState {
                 }
             }
         }
-        if let Some(cb) = &self.callbacks.on_toggle_bluetooth {
-            cb();
-        }
+        self.callbacks.emit_action(PopoverAction::ToggleBluetooth);
     }
 
     pub(crate) fn handle_cc_row_drag(
@@ -511,9 +512,7 @@ impl PopoverState {
                                 if let PopoverContent::ControlCenter(inner) = &mut self.content {
                                     inner.is_muted = !inner.is_muted;
                                 }
-                                if let Some(cb) = &self.callbacks.on_toggle_mute {
-                                    cb();
-                                }
+                                self.callbacks.emit_action(PopoverAction::ToggleMute);
                             }
                             ControlCenterSheetKind::StageManager => {
                                 if let PopoverContent::ControlCenter(inner) = &mut self.content
@@ -521,22 +520,12 @@ impl PopoverState {
                                 {
                                     cfg.enabled = !cfg.enabled;
                                 }
-                                if let Some(cb) = &self.callbacks.on_toggle_stage_manager {
-                                    cb();
-                                }
+                                self.callbacks
+                                    .emit_action(PopoverAction::ToggleStageManager);
                             }
                             ControlCenterSheetKind::Screenshot => {
-                                if let Some(cb) = &self.callbacks.on_dismiss {
-                                    cb();
-                                }
-                                if let Some(cb) = self
-                                    .callbacks
-                                    .on_shot_region
-                                    .as_ref()
-                                    .or(self.callbacks.on_fullscreen_capture.as_ref())
-                                {
-                                    cb();
-                                }
+                                self.callbacks.emit_action(PopoverAction::Dismiss);
+                                self.callbacks.emit_action(PopoverAction::ShotRegion);
                             }
                         },
                         ControlCenterHitZone::OuterExpandZone => {

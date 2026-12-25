@@ -14,7 +14,9 @@ pub use catalog::{
     IslandCatalogCategory, is_builtin_page_enabled, move_builtin_page,
     normalized_builtin_page_order, set_builtin_page_enabled, toggle_builtin_page,
 };
-pub use demo::{demo_island_hub_snapshot, populate_demo_island_hub};
+pub use demo::demo_island_hub_snapshot;
+#[cfg(any(test, feature = "dev-tooling"))]
+pub use demo::populate_demo_island_hub;
 pub use pane::{
     GalleryIslandLivePreview, PreviewDetachedCard, ai_connect_mode, apply_ai_connect_mode,
     apply_ai_provider_preset, apply_calendar_provider_preset, apply_mail_provider_preset,

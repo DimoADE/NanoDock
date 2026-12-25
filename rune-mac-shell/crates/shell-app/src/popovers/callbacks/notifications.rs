@@ -1,79 +1,60 @@
-//! Notification Center activation, dismissal, group expand/collapse, and settings callbacks.
+//! Notification Center activation, dismissal, group expand/collapse, and Edit Widgets dispatch.
 
 use std::sync::{Arc, Mutex};
 
-use shell_ui::PopoverCallbacks;
+use shell_ui::PopoverAction;
 
 use crate::state::ShellRuntime;
 
 use super::super::controller::PopoverController;
 
-pub(super) fn wire_notification_callbacks(
-    callbacks: &mut PopoverCallbacks,
+pub(super) fn handle_notification_action(
+    action: PopoverAction,
     runtime: &Arc<ShellRuntime>,
     popovers: &Arc<Mutex<PopoverController>>,
-) {
-    let rt_nc_activate = Arc::clone(runtime);
-    let pop_nc_activate = Arc::clone(popovers);
-    callbacks.on_activate_notification = Some(Arc::new(move |id: u32| {
-        let _ = rt_nc_activate.advance_focus_intent_gen();
-        if let Ok(mut ctrl) = pop_nc_activate.lock() {
-            ctrl.close(&rt_nc_activate);
+) -> Result<(), PopoverAction> {
+    match action {
+        PopoverAction::ActivateNotification(id) => {
+            let _ = runtime.advance_focus_intent_gen();
+            if let Ok(mut ctrl) = popovers.lock() {
+                ctrl.close(runtime);
+            }
+            runtime.activate_notification(id);
         }
-        rt_nc_activate.activate_notification(id);
-    }));
-
-    let rt_nc_dismiss = Arc::clone(runtime);
-    let pop_nc_dismiss = Arc::clone(popovers);
-    callbacks.on_dismiss_notification = Some(Arc::new(move |id: u32| {
-        rt_nc_dismiss.dismiss_notification(id);
-        if let Ok(mut ctrl) = pop_nc_dismiss.lock() {
-            ctrl.refresh_open_notification_center_in_place(&rt_nc_dismiss, &pop_nc_dismiss);
+        PopoverAction::DismissNotification(id) => {
+            runtime.dismiss_notification(id);
+            if let Ok(mut ctrl) = popovers.lock() {
+                ctrl.refresh_open_notification_center_in_place(runtime, popovers);
+            }
         }
-    }));
-
-    let rt_nc_dismiss_group = Arc::clone(runtime);
-    let pop_nc_dismiss_group = Arc::clone(popovers);
-    callbacks.on_dismiss_notification_group = Some(Arc::new(move |group_key: &str| {
-        rt_nc_dismiss_group.dismiss_notification_group(group_key);
-        if let Ok(mut ctrl) = pop_nc_dismiss_group.lock() {
-            ctrl.refresh_open_notification_center_in_place(
-                &rt_nc_dismiss_group,
-                &pop_nc_dismiss_group,
-            );
+        PopoverAction::DismissNotificationGroup(group_key) => {
+            runtime.dismiss_notification_group(&group_key);
+            if let Ok(mut ctrl) = popovers.lock() {
+                ctrl.refresh_open_notification_center_in_place(runtime, popovers);
+            }
         }
-    }));
-
-    let rt_nc_toggle_group = Arc::clone(runtime);
-    let pop_nc_toggle_group = Arc::clone(popovers);
-    callbacks.on_toggle_notification_group = Some(Arc::new(move |group_key: &str| {
-        rt_nc_toggle_group.toggle_notification_group_expanded(group_key);
-        if let Ok(mut ctrl) = pop_nc_toggle_group.lock() {
-            ctrl.refresh_open_notification_center_in_place(
-                &rt_nc_toggle_group,
-                &pop_nc_toggle_group,
-            );
+        PopoverAction::ToggleNotificationGroup(group_key) => {
+            runtime.toggle_notification_group_expanded(&group_key);
+            if let Ok(mut ctrl) = popovers.lock() {
+                ctrl.refresh_open_notification_center_in_place(runtime, popovers);
+            }
         }
-    }));
-
-    let rt_nc_clear = Arc::clone(runtime);
-    let pop_nc_clear = Arc::clone(popovers);
-    callbacks.on_clear_all_notifications = Some(Arc::new(move || {
-        rt_nc_clear.clear_all_notifications();
-        if let Ok(mut ctrl) = pop_nc_clear.lock() {
-            ctrl.refresh_open_notification_center_in_place(&rt_nc_clear, &pop_nc_clear);
+        PopoverAction::ClearAllNotifications => {
+            runtime.clear_all_notifications();
+            if let Ok(mut ctrl) = popovers.lock() {
+                ctrl.refresh_open_notification_center_in_place(runtime, popovers);
+            }
         }
-    }));
-
-    let rt_nc_settings = Arc::clone(runtime);
-    let pop_nc_settings = Arc::clone(popovers);
-    callbacks.on_edit_widgets = Some(Arc::new(move || {
-        if let Ok(mut ctrl) = pop_nc_settings.lock() {
-            ctrl.close(&rt_nc_settings);
+        PopoverAction::EditWidgets => {
+            if let Ok(mut ctrl) = popovers.lock() {
+                ctrl.close(runtime);
+            }
+            #[cfg(feature = "feat-widgets")]
+            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+                host.open_gallery(true);
+            }
         }
-        #[cfg(feature = "feat-widgets")]
-        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
-            host.open_gallery(true);
-        }
-    }));
+        other => return Err(other),
+    }
+    Ok(())
 }

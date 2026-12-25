@@ -133,9 +133,9 @@ fn handle_sheet_master_toggle(
             if let PopoverContent::ControlCenter(inner) = &mut state.content {
                 inner.is_muted = !inner.is_muted;
             }
-            if let Some(cb) = &state.callbacks.on_toggle_mute {
-                cb();
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::ToggleMute);
         }
         ControlCenterSheetKind::StageManager => {
             if let PopoverContent::ControlCenter(inner) = &mut state.content
@@ -143,22 +143,17 @@ fn handle_sheet_master_toggle(
             {
                 sm.enabled = !sm.enabled;
             }
-            if let Some(cb) = &state.callbacks.on_toggle_stage_manager {
-                cb();
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::ToggleStageManager);
         }
         ControlCenterSheetKind::Screenshot => {
-            if let Some(cb) = &state.callbacks.on_dismiss {
-                cb();
-            }
-            if let Some(cb) = state
+            state
                 .callbacks
-                .on_shot_region
-                .as_ref()
-                .or(state.callbacks.on_fullscreen_capture.as_ref())
-            {
-                cb();
-            }
+                .emit_action(crate::popover::PopoverAction::Dismiss);
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::ShotRegion);
         }
     }
 }
@@ -363,22 +358,30 @@ fn render_sheet_settings_footer(
                 .hover(hover_bg)
                 .hit()
                 .on_press(move |state: &mut PopoverState| {
-                    let cb = match kind {
-                        ControlCenterSheetKind::Wired => &state.callbacks.on_open_ethernet_settings,
-                        ControlCenterSheetKind::Wifi => &state.callbacks.on_open_wifi_settings,
-                        ControlCenterSheetKind::Bluetooth => {
-                            &state.callbacks.on_open_bluetooth_settings
+                    let action = match kind {
+                        ControlCenterSheetKind::Wired => {
+                            Some(crate::popover::PopoverAction::OpenEthernetSettings)
                         }
-                        ControlCenterSheetKind::Sound => &state.callbacks.on_open_sound_settings,
-                        ControlCenterSheetKind::StageManager => &None,
-                        ControlCenterSheetKind::Screenshot => &state.callbacks.on_shot_open_settings,
+                        ControlCenterSheetKind::Wifi => {
+                            Some(crate::popover::PopoverAction::OpenWifiSettings)
+                        }
+                        ControlCenterSheetKind::Bluetooth => {
+                            Some(crate::popover::PopoverAction::OpenBluetoothSettings)
+                        }
+                        ControlCenterSheetKind::Sound => {
+                            Some(crate::popover::PopoverAction::OpenSoundSettings)
+                        }
+                        ControlCenterSheetKind::StageManager => None,
+                        ControlCenterSheetKind::Screenshot => {
+                            Some(crate::popover::PopoverAction::ShotOpenSettings)
+                        }
                     };
-                    if let Some(f) = cb {
-                        f();
+                    if let Some(act) = action {
+                        state.callbacks.emit_action(act);
                     }
-                    if let Some(dismiss) = &state.callbacks.on_dismiss {
-                        dismiss();
-                    }
+                    state
+                        .callbacks
+                        .emit_action(crate::popover::PopoverAction::Dismiss);
                 })
                 .child(
                     text(footer_label)

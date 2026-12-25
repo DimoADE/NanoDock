@@ -17,34 +17,24 @@ pub(in crate::popover) fn show_standard(tile: ControlTile, styles: &[u8; 14]) ->
 }
 
 fn activate(state: &mut PopoverState, index: usize) {
-    let cb = &state.callbacks;
-    let simple = match index {
-        0 => &cb.on_open_ethernet_settings,
-        1 => &cb.on_open_wifi_settings,
-        2 => &cb.on_open_bluetooth_settings,
-        3 => &cb.on_toggle_do_not_disturb,
-        4 => &cb.on_toggle_energy_saver,
-        5 => &cb.on_toggle_stage_manager,
-        7 => &cb.on_open_sound_settings,
-        _ => {
-            let action = match index {
-                6 => "cc:display",
-                8 => "cc:media",
-                9 => "cc:monitor",
-                10 => "cc:panel",
-                11 => "cc:security",
-                12 => "apps:open",
-                _ => "ws:spotlight",
-            };
-            if let Some(callback) = &cb.on_menu_action {
-                callback(action);
-            }
-            return;
-        }
+    use crate::popover::PopoverAction;
+    let action = match index {
+        0 => PopoverAction::OpenEthernetSettings,
+        1 => PopoverAction::OpenWifiSettings,
+        2 => PopoverAction::OpenBluetoothSettings,
+        3 => PopoverAction::ToggleDoNotDisturb,
+        4 => PopoverAction::ToggleEnergySaver,
+        5 => PopoverAction::ToggleStageManager,
+        6 => PopoverAction::MenuAction("cc:display".to_string()),
+        7 => PopoverAction::OpenSoundSettings,
+        8 => PopoverAction::MenuAction("cc:media".to_string()),
+        9 => PopoverAction::MenuAction("cc:monitor".to_string()),
+        10 => PopoverAction::MenuAction("cc:panel".to_string()),
+        11 => PopoverAction::MenuAction("cc:security".to_string()),
+        12 => PopoverAction::MenuAction("apps:open".to_string()),
+        _ => PopoverAction::MenuAction("ws:spotlight".to_string()),
     };
-    if let Some(action) = simple {
-        action();
-    }
+    state.callbacks.emit_action(action);
 }
 
 const CELL: f32 = (CC_BENTO_COL_W_DIP - 2.0 * CC_GAP_DIP) / 3.0;

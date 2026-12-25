@@ -2,24 +2,7 @@
 //! action strings shared by `feat-island` and host settings views.
 
 use crate::UiLocale;
-
-/// Selects the localized string literal for `locale` across all four supported NanoDock locales.
-#[inline]
-#[must_use]
-pub const fn loc4(
-    locale: UiLocale,
-    zh_cn: &'static str,
-    zh_tw: &'static str,
-    zh_hk: &'static str,
-    en_us: &'static str,
-) -> &'static str {
-    match locale {
-        UiLocale::ZhCn => zh_cn,
-        UiLocale::ZhTw => zh_tw,
-        UiLocale::ZhHk => zh_hk,
-        UiLocale::EnUs => en_us,
-    }
-}
+pub use crate::loc4;
 
 /// Canonical 14 built-in NanoIsland v3 card/gallery categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

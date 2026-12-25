@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use nano_i18n::UiLocale;
+use nano_i18n::{UiLocale, loc3};
 use shell_island_core::{ImAppKind, ImUnreadEntry};
 use shell_ui::RgbaImage;
 use shell_widget_ir::{CallbackToken, KeyedWidgetNode, WidgetNode, WidgetSize, WidgetTree};
@@ -13,16 +13,6 @@ use crate::ui::IslandPluginCard;
 
 use super::bridge_api::{CachedWeatherLookup, IslandHostBridge, island_widget_instance_id};
 use super::media_bridge::has_ascii_token;
-
-#[inline]
-fn loc3(locale: UiLocale, en: &'static str, tw: &'static str, cn: &'static str) -> String {
-    match locale {
-        UiLocale::EnUs => en,
-        UiLocale::ZhTw | UiLocale::ZhHk => tw,
-        UiLocale::ZhCn => cn,
-    }
-    .to_owned()
-}
 
 struct PluginMetaSpec {
     keys: &'static [&'static str],
@@ -162,14 +152,14 @@ pub(crate) fn plugin_metadata(widget_id: &str, locale: UiLocale) -> (String, Str
         .find(|s| s.keys.contains(&key.as_str()))
     {
         return (
-            loc3(locale, spec.title.0, spec.title.1, spec.title.2),
-            loc3(locale, spec.summary.0, spec.summary.1, spec.summary.2),
+            loc3(locale, spec.title.2, spec.title.1, spec.title.0).to_owned(),
+            loc3(locale, spec.summary.2, spec.summary.1, spec.summary.0).to_owned(),
             spec.accent,
         );
     }
     (
         key.trim_matches('_').replace('_', " "),
-        loc3(locale, "Custom plugin", "自訂小元件", "自定义小组件"),
+        loc3(locale, "自定义小组件", "自訂小元件", "Custom plugin").to_owned(),
         [191, 90, 242],
     )
 }

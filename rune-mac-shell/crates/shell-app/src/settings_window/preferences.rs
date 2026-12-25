@@ -152,8 +152,7 @@ impl ShellRuntime {
                 crate::state::window_focus::present_window_handle(&target, hwnd);
                 return;
             }
-            if let Some(open) = std::sync::OnceLock::get(&self.hooks.new_settings_cb) {
-                open(page);
+            if crate::settings_window::open_settings_window_now(page) {
                 return;
             }
         }
@@ -280,9 +279,7 @@ impl ShellRuntime {
                 Some(Ok(()))
             }
             Change::Command(CheckShortcutConflicts) => {
-                if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shortcut_reload_cb) {
-                    cb();
-                }
+                crate::shortcuts::reload_shortcuts_now();
                 self.refresh_settings_window();
                 Some(Ok(()))
             }
@@ -595,9 +592,7 @@ impl ShellRuntime {
         if !should_reload_shortcuts_for_module_toggle(previous, saved) {
             return;
         }
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.shortcut_reload_cb) {
-            cb();
-        }
+        crate::shortcuts::reload_shortcuts_now();
         self.refresh_settings_window();
     }
 }

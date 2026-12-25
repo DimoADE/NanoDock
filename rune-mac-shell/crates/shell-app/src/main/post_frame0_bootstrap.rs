@@ -832,7 +832,7 @@ fn start_os_services_and_wpn(ctx: &BootstrapContext, services_arc: &Arc<Mutex<Li
                 }
             });
         });
-        let _ = ctx.rt_boot.hooks.notification_service_sync.set(Arc::clone(&sync));
+        crate::app::core_hooks::set_notification_service_sync(Arc::clone(&sync));
         crate::os_services::wpn::wpndb::install_badges_db_hooks();
         sync();
     }

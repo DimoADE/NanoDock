@@ -2,7 +2,7 @@ import Link from "next/link";
 import { BrandMark } from "@/components/BrandMark";
 import { t } from "@/i18n/messages";
 import type { Locale } from "@/lib/locale";
-import { SITE } from "@/lib/site";
+import { SITE, WORKSPACE_CRATES } from "@/lib/site";
 
 export function Footer({ locale }: { locale: Locale }) {
   const copy = t(locale);
@@ -60,7 +60,9 @@ export function Footer({ locale }: { locale: Locale }) {
             </li>
             <li>
               <Link href="/docs#architecture" className="hover:text-ink">
-                {isZh ? "17 Crate 工作区架构" : "17-Crate Architecture"}
+                {isZh
+                  ? `${WORKSPACE_CRATES.length} Crate 工作区架构`
+                  : `${WORKSPACE_CRATES.length}-Crate Architecture`}
               </Link>
             </li>
             <li>

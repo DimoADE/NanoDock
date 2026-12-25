@@ -4658,6 +4658,7 @@ dependencies = [
 name = "shell-widgets"
 version = "0.3.0"
 dependencies = [
+ "nano-i18n",
  "notify",
  "rune 0.14.2",
  "rune-modules",

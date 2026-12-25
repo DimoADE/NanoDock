@@ -38,12 +38,11 @@ fn dock_context_menu_click_and_mid_flash_dismiss_still_dispatch_hide_close_and_q
 
     let mut st = PopoverState::new(
         make_menu(app_id),
-        PopoverCallbacks {
-            on_menu_action: Some(Arc::new(move |id| {
-                dispatched_cb.lock().unwrap().push(id.to_string());
-            })),
-            ..Default::default()
-        },
+        PopoverCallbacks::from_action(move |action| {
+            if let PopoverAction::MenuAction(id) = action {
+                dispatched_cb.lock().unwrap().push(id);
+            }
+        }),
     );
     st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
     st.snap_open_settled();
@@ -276,15 +275,15 @@ fn dnd_moon_icon_is_centered_24x24_and_cc_circular_buttons_settle_monotonically(
             volume_percent: 50,
             ..Default::default()
         }),
-        PopoverCallbacks {
-            on_media_play_pause: Some(Arc::new(move || {
+        PopoverCallbacks::from_action(move |action| match action {
+            PopoverAction::MediaPlayPause => {
                 p_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_toggle_mute: Some(Arc::new(move || {
+            }
+            PopoverAction::ToggleMute => {
                 m_cb.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        },
+            }
+            _ => {}
+        }),
     );
     st.snap_open_settled();
     let sz = st.size_dip();
@@ -434,75 +433,47 @@ fn control_center_hotzones_pull_down_title_return_and_push_up() {
     let prev_clicks = Arc::new(AtomicUsize::new(0));
     let next_clicks = Arc::new(AtomicUsize::new(0));
 
-    let callbacks = PopoverCallbacks {
-        on_toggle_wired: Some(Arc::new({
-            let c = Arc::clone(&wired_toggles);
-            move |_, _| {
-                c.fetch_add(1, Ordering::SeqCst);
+    let callbacks = PopoverCallbacks::from_action({
+        let wt = Arc::clone(&wired_toggles);
+        let wf = Arc::clone(&wifi_toggles);
+        let bt = Arc::clone(&bt_toggles);
+        let es = Arc::clone(&eth_settings_opens);
+        let ws = Arc::clone(&wifi_settings_opens);
+        let bs = Arc::clone(&bt_settings_opens);
+        let ss = Arc::clone(&sound_settings_opens);
+        let pc = Arc::clone(&prev_clicks);
+        let nc = Arc::clone(&next_clicks);
+        move |action| match action {
+            PopoverAction::ToggleWired { .. } => {
+                wt.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_toggle_wifi: Some(Arc::new({
-            let c = Arc::clone(&wifi_toggles);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::ToggleWifi => {
+                wf.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_toggle_bluetooth: Some(Arc::new({
-            let c = Arc::clone(&bt_toggles);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::ToggleBluetooth => {
+                bt.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_open_network: Some(Arc::new({
-            let c = Arc::clone(&legacy_net_opens);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::OpenEthernetSettings => {
+                es.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_open_bluetooth: Some(Arc::new({
-            let c = Arc::clone(&legacy_bt_opens);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::OpenWifiSettings => {
+                ws.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_open_ethernet_settings: Some(Arc::new({
-            let c = Arc::clone(&eth_settings_opens);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::OpenBluetoothSettings => {
+                bs.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_open_wifi_settings: Some(Arc::new({
-            let c = Arc::clone(&wifi_settings_opens);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::OpenSoundSettings => {
+                ss.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_open_bluetooth_settings: Some(Arc::new({
-            let c = Arc::clone(&bt_settings_opens);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::MediaPrev => {
+                pc.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_open_sound_settings: Some(Arc::new({
-            let c = Arc::clone(&sound_settings_opens);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
+            PopoverAction::MediaNext => {
+                nc.fetch_add(1, Ordering::SeqCst);
             }
-        })),
-        on_media_prev: Some(Arc::new({
-            let c = Arc::clone(&prev_clicks);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            }
-        })),
-        on_media_next: Some(Arc::new({
-            let c = Arc::clone(&next_clicks);
-            move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            }
-        })),
-        ..Default::default()
-    };
+            _ => {}
+        }
+    });
 
     let mut st = PopoverState::new(
         PopoverContent::ControlCenter(ControlCenterState {
@@ -818,26 +789,28 @@ fn stage_manager_registers_icon_anchor_and_opens_options_on_secondary_press() {
 #[test]
 fn screenshot_button_triggers_region_or_fallback_and_opens_nanoshot_sheet() {
     let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-    let push = |tag: &'static str| {
-        let log = Arc::clone(&calls);
-        Some(Arc::new(move || log.lock().unwrap().push(tag)) as PopoverSimpleCallback)
-    };
 
-    // 1. Left-click triggers on_shot_region + dismiss when configured.
+    // 1. Left-click triggers Dismiss + ShotRegion when configured.
     let cc = ControlCenterState {
         locale: UiLocale::ZhCn,
         night_light_enabled: None,
         ..Default::default()
     };
-    let callbacks = PopoverCallbacks {
-        on_dismiss: push("dismiss"),
-        on_shot_region: push("region"),
-        on_shot_pin_clipboard: push("pin_clipboard"),
-        on_shot_toggle_pins: push("toggle_pins"),
-        on_shot_open_history: push("history"),
-        on_shot_open_settings: push("settings"),
-        ..Default::default()
-    };
+    let callbacks = PopoverCallbacks::from_action({
+        let log = Arc::clone(&calls);
+        move |action| {
+            let tag = match action {
+                PopoverAction::Dismiss => "dismiss",
+                PopoverAction::ShotRegion => "region",
+                PopoverAction::ShotPinClipboard => "pin_clipboard",
+                PopoverAction::ShotTogglePins => "toggle_pins",
+                PopoverAction::ShotOpenHistory => "history",
+                PopoverAction::ShotOpenSettings => "settings",
+                _ => return,
+            };
+            log.lock().unwrap().push(tag);
+        }
+    });
     let mut st = PopoverState::new(PopoverContent::ControlCenter(cc.clone()), callbacks);
     st.dark = true;
     st.snap_open_settled();
@@ -889,12 +862,15 @@ fn screenshot_button_triggers_region_or_fallback_and_opens_nanoshot_sheet() {
         calls.lock().unwrap().clear();
     }
 
-    // 3. Fallback: without on_shot_region, left-click falls back to on_fullscreen_capture.
-    let fb_callbacks = PopoverCallbacks {
-        on_dismiss: push("dismiss"),
-        on_fullscreen_capture: push("fullscreen"),
-        ..Default::default()
-    };
+    // 3. Light theme also dispatches Dismiss + ShotRegion cleanly via unified on_action.
+    let fb_callbacks = PopoverCallbacks::from_action({
+        let log = Arc::clone(&calls);
+        move |action| match action {
+            PopoverAction::Dismiss => log.lock().unwrap().push("dismiss"),
+            PopoverAction::ShotRegion => log.lock().unwrap().push("region"),
+            _ => {}
+        }
+    });
     let mut fb_st = PopoverState::new(PopoverContent::ControlCenter(cc), fb_callbacks);
     fb_st.snap_open_settled();
     let mut fb_rt = Runtime::new(fb_st, popover_view, sz, Env::new(false, 1.0));
@@ -904,6 +880,6 @@ fn screenshot_button_triggers_region_or_fallback_and_opens_nanoshot_sheet() {
     fb_rt.pointer_down(fx, fy);
     fb_rt.pointer_up(fx, fy);
     fb_rt.frame(1.0 / 60.0);
-    assert_eq!(*calls.lock().unwrap(), vec!["dismiss", "fullscreen"]);
+    assert_eq!(*calls.lock().unwrap(), vec!["dismiss", "region"]);
 }
 

@@ -183,11 +183,14 @@ fn dispatch_activated_spotlight_entry(
         SpotlightItemKind::Folder => {
             SpotlightController::close_arc(spotlight, runtime);
             let path = entry.launch_path;
-            if runtime.files_preferences().enabled
-                && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
-            {
-                cb(path);
-            } else if let Some(dir) = path {
+            let fallback = if runtime.files_preferences().enabled {
+                crate::features::files_bridge::try_open_files(path)
+                    .err()
+                    .flatten()
+            } else {
+                path
+            };
+            if let Some(dir) = fallback {
                 crate::os_services::thread_pool::submit_mta(move || {
                     allow_set_foreground_window_any();
                     if let Err(err) = shell_win32::open_path_safely(&dir) {
@@ -201,11 +204,14 @@ fn dispatch_activated_spotlight_entry(
             SpotlightController::close_arc(spotlight, runtime);
             if let Some(file_path) = entry.launch_path {
                 if shift_held {
-                    if runtime.files_preferences().enabled
-                        && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
-                    {
-                        cb(Some(file_path));
+                    let fallback = if runtime.files_preferences().enabled {
+                        crate::features::files_bridge::try_open_files(Some(file_path))
+                            .err()
+                            .flatten()
                     } else {
+                        Some(file_path)
+                    };
+                    if let Some(file_path) = fallback {
                         crate::os_services::thread_pool::submit_mta(move || {
                             allow_set_foreground_window_any();
                             if let Err(err) = shell_win32::reveal_in_explorer(&file_path) {

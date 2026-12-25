@@ -19,7 +19,7 @@ pub use format::{
     format_duration, format_menubar_network_tooltip, format_relative_file_time,
     format_wifi_join_error,
 };
-pub use locale::{UiLocale, format_localized_clock};
+pub use locale::{UiLocale, format_localized_clock, loc3, loc4, localized_on_off};
 pub use strings::I18nStrings;
 pub use zh_cn::ZH_CN_STRINGS;
 pub use zh_hk::ZH_HK_STRINGS;

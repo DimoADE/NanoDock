@@ -5,9 +5,7 @@ use shell_win32::{NanoFilesPreferences, ShellSettings};
 
 impl ShellRuntime {
     pub fn notify_files_preferences_changed(&self, prefs: &NanoFilesPreferences) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.files_prefs_sync_cb) {
-            cb(prefs);
-        }
+        crate::features::files_bridge::sync_files_preferences(prefs);
     }
 
     pub(crate) fn apply_settings_changes(&self, previous: &ShellSettings, cfg: &ShellSettings) {
@@ -46,9 +44,7 @@ impl ShellRuntime {
         if before.theme != after.theme {
             self.apply_personalize_snapshot(self.personalize_snapshot());
             self.sync_search_appearance();
-            if let Some(cb) = std::sync::OnceLock::get(&self.hooks.radial_backdrop_sync_cb) {
-                cb(self.effective_reduce_transparency());
-            }
+            crate::radial_menu::sync_radial_backdrop(self.effective_reduce_transparency());
         }
         if before.tiled_sidebar != after.tiled_sidebar {
             self.sync_files_appearance();
@@ -98,13 +94,12 @@ impl ShellRuntime {
         {
             self.notify_status_worker();
         }
-        if (before.shortcuts != after.shortcuts
+        if before.shortcuts != after.shortcuts
             || before.intercept_win_start_menu != after.intercept_win_start_menu
             || before.files.enabled != after.files.enabled
-            || before.files.intercept_win_e != after.files.intercept_win_e)
-            && let Some(cb) = std::sync::OnceLock::get(&self.hooks.shortcut_reload_cb)
+            || before.files.intercept_win_e != after.files.intercept_win_e
         {
-            cb();
+            crate::shortcuts::reload_shortcuts_now();
         }
         if before.files != after.files {
             if !self.is_headless && let Err(err) = shell_win32::folder_handler::update(&after.files) {

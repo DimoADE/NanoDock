@@ -1,7 +1,7 @@
 //! Localized NanoIsland v3 demo snapshots and WYSIWYG preview state builders for `gallery_window`.
 #![forbid(unsafe_code)]
 
-use nano_i18n::UiLocale;
+use nano_i18n::{UiLocale, loc3 as loc};
 use shell_island_core::{
     AiAgentEntry, AiAgentKind, AiAgentStatus, AiHubSnapshot, AiProviderKind, AiQuotaBar,
     AiQuotaEntry, CalendarEvent, CalendarProviderKind, ClipboardItem, ClipboardKind,
@@ -24,7 +24,6 @@ use crate::ui::{
 };
 
 use super::catalog::gallery_settings_to_v2_config;
-use super::forms::loc3 as loc;
 use super::pane::{gallery_live_preview_ref, media_source_label};
 
 fn demo_shelf_snapshot(locale: UiLocale) -> ShelfClipSnapshot {
@@ -580,6 +579,7 @@ pub fn demo_island_hub_snapshot(locale: UiLocale) -> IslandHubSnapshot {
 
 /// Populates `island.hub` with realistic localized NanoIsland v3 demo data (usable from crates
 /// like `macos-kit-studio` without requiring a direct dependency on `shell-island-core`).
+#[cfg(any(test, feature = "dev-tooling"))]
 pub fn populate_demo_island_hub(island: &mut NanoIslandState, locale: UiLocale) {
     island.set_hub_snapshot(demo_island_hub_snapshot(locale));
 }

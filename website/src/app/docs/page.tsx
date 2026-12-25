@@ -18,8 +18,8 @@ export default async function DocsPage() {
         </h1>
         <p className="mt-4 text-base leading-relaxed text-ink-muted sm:text-lg">
           {isZh
-            ? "涵盖全局快捷键、命令行安全启动参数、ExplorerGuard 无损桌面守护机制、本地配置文件路径与 17 个 Rust Crate 职责划分。"
-            : "Global hotkeys, safe CLI startup flags, ExplorerGuard reversible desktop integration, local data paths, and the 17-crate Rust workspace."}
+            ? `涵盖全局快捷键、命令行安全启动参数、ExplorerGuard 无损桌面守护机制、本地配置文件路径与 ${WORKSPACE_CRATES.length} 个 Rust Crate 的 Tier 0..4 微内核架构划分。`
+            : `Global hotkeys, safe CLI startup flags, ExplorerGuard reversible desktop integration, local data paths, and the ${WORKSPACE_CRATES.length}-crate Tier 0..4 microkernel workspace.`}
         </p>
       </div>
 
@@ -106,17 +106,19 @@ export default async function DocsPage() {
         </div>
       </section>
 
-      {/* 17-Crate Workspace Architecture */}
+      {/* Workspace Architecture */}
       <section id="architecture" className="mt-16 border-t border-[color:var(--line)] pt-14">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <h2 className="text-2xl font-semibold tracking-tight text-ink sm:text-3xl">
-              {isZh ? "17 Crate 纯 Rust 工作区架构" : "17-Crate Pure-Rust Workspace"}
+              {isZh
+                ? `${WORKSPACE_CRATES.length} Crate 纯 Rust 微内核工作区架构`
+                : `${WORKSPACE_CRATES.length}-Crate Pure-Rust Microkernel Workspace`}
             </h2>
             <p className="mt-2 text-sm text-ink-muted">
               {isZh
-                ? "全部源码位于 rune-mac-shell/crates/，视图层 shell-ui 强制执行 #![forbid(unsafe_code)] 与零 Win32 直接依赖。"
-                : "Located under rune-mac-shell/crates/ with #![forbid(unsafe_code)] enforced on shell-ui."}
+                ? "全部源码位于 rune-mac-shell/crates/，采用 Tier 0..4 无环微内核 + 9 个可选垂直功能箱（支持 Full / Lite 双形态构建），视图层 shell-ui 强制执行 #![forbid(unsafe_code)] 与零 Win32/wgpu 直接依赖。"
+                : "Located under rune-mac-shell/crates/ as an acyclic Tier 0..4 microkernel + 9 optional vertical feature crates (Full/Lite builds), with #![forbid(unsafe_code)] and zero Win32/wgpu deps on shell-ui."}
             </p>
           </div>
           <Link

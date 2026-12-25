@@ -906,35 +906,34 @@ fn bind_runtime_compositor_hooks(
     let popovers = Arc::downgrade(&hosts.popover_controller);
     let launcher = Arc::downgrade(&hosts.apps_launcher_controller);
     let rt_weak = Arc::downgrade(runtime);
-    let sync = runtime.hooks.dock_screenshot_sync.get_or_init(|| {
-        Arc::new(move |allow| {
-            if let Some(host) = dock.upgrade()
-                && let Ok(mut host) = host.lock()
-            {
-                host.set_allow_screenshots(allow);
-            }
-            let rt_opt = rt_weak.upgrade();
-            if let Some(pop) = popovers.upgrade()
-                && let Ok(mut pop) = pop.lock()
-            {
-                let reduce_transparency = rt_opt
-                    .as_deref()
-                    .is_some_and(ShellRuntime::effective_reduce_transparency);
-                pop.set_allow_screenshots(allow, reduce_transparency, rt_opt.as_deref());
-            }
-            if let Some(apps) = launcher.upgrade()
-                && let Ok(mut apps) = apps.lock()
-            {
-                apps.set_allow_screenshots(allow, rt_opt.as_deref());
-            }
-            #[cfg(feature = "feat-widgets")]
-            if let Some(widgets_arc) = crate::features::widgets_bridge::resolve_widgets_controller()
-                && let Ok(mut widgets) = widgets_arc.lock()
-            {
-                widgets.set_allow_screenshots(allow);
-            }
-        })
+    let sync: crate::app::core_hooks::BoolSyncFn = Arc::new(move |allow| {
+        if let Some(host) = dock.upgrade()
+            && let Ok(mut host) = host.lock()
+        {
+            host.set_allow_screenshots(allow);
+        }
+        let rt_opt = rt_weak.upgrade();
+        if let Some(pop) = popovers.upgrade()
+            && let Ok(mut pop) = pop.lock()
+        {
+            let reduce_transparency = rt_opt
+                .as_deref()
+                .is_some_and(ShellRuntime::effective_reduce_transparency);
+            pop.set_allow_screenshots(allow, reduce_transparency, rt_opt.as_deref());
+        }
+        if let Some(apps) = launcher.upgrade()
+            && let Ok(mut apps) = apps.lock()
+        {
+            apps.set_allow_screenshots(allow, rt_opt.as_deref());
+        }
+        #[cfg(feature = "feat-widgets")]
+        if let Some(widgets_arc) = crate::features::widgets_bridge::resolve_widgets_controller()
+            && let Ok(mut widgets) = widgets_arc.lock()
+        {
+            widgets.set_allow_screenshots(allow);
+        }
     });
+    crate::app::core_hooks::set_dock_screenshot_sync(Arc::clone(&sync));
     let allow = runtime
         .stores.settings_store
         .lock()

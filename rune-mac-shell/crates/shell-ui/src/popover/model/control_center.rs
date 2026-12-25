@@ -239,8 +239,6 @@ impl ControlTile {
     ];
 }
 
-pub type ControlLayoutCallback = std::sync::Arc<dyn Fn(Option<Vec<ControlTile>>, bool) + Send + Sync>;
-
 /// Formats the independent Wired Ethernet row subtitle (`已连接 · 2.5 Gbps` / `已连接 · 1 Gbps` /
 /// `已连接` / `未插网线` / `已禁用`).
 pub fn format_wired_subtitle(cc: &ControlCenterState) -> String {

@@ -403,10 +403,10 @@ fn render_browse_header(
                         inner.active_drag = None;
                         req = collect_missing_previews(inner, &query_now, 0, 3);
                     }
-                    if !req.is_empty()
-                        && let Some(cb) = &st.callbacks.on_widget_gallery_request_previews
-                    {
-                        cb(req);
+                    if !req.is_empty() {
+                        st.callbacks.emit_action(
+                            crate::popover::PopoverAction::WidgetGalleryRequestPreviews(req),
+                        );
                     }
                 })
                 .motion(Spring::NONE)
@@ -575,10 +575,10 @@ fn render_virtual_scroll_grid(
             };
             if !changed {
                 tx.live_only();
-            } else if !req.is_empty()
-                && let Some(cb) = &st.callbacks.on_widget_gallery_request_previews
-            {
-                cb(req);
+            } else if !req.is_empty() {
+                st.callbacks.emit_action(
+                    crate::popover::PopoverAction::WidgetGalleryRequestPreviews(req),
+                );
             }
         }))
 }
@@ -651,9 +651,11 @@ fn render_gallery_showcase_tile(
         .hover(accent.alpha(0.32))
         .hit()
         .on_press(move |st: &mut PopoverState| {
-            if let Some(cb) = &st.callbacks.on_widget_gallery_add {
-                cb(&add_wid, display_sz);
-            }
+            st.callbacks
+                .emit_action(crate::popover::PopoverAction::WidgetGalleryAdd {
+                    widget_id: add_wid.clone(),
+                    size: display_sz,
+                });
         })
         .motion(Spring::NONE)
         .child(icon(icon_for_sf_symbol(SfSymbol::Plus), 12.0).color(accent));
@@ -801,21 +803,24 @@ pub(super) fn handle_gallery_card_drag(
                 }
             }
             if let Some(screen_px) = d.screen_point()
-                && let Some(cb) = &st.callbacks.on_widget_drag_event
+                && st.callbacks.on_action.is_some()
             {
                 // Avoid deep-cloning `WidgetTree` on every WM_MOUSEMOVE: inside the gallery the
                 // host ignores `tree`, and outside it caches by `(widget_id, size)` after handoff.
                 let handoff_tree = entered_outside
                     .then(|| st.widget_gallery_runtime().and_then(|rt| rt.drag_tree.as_deref().cloned().map(Box::new)))
                     .flatten();
-                cb(PopoverWidgetDragEvent::Move {
-                    source: PopoverWidgetDragSource::Gallery,
-                    widget_id: wid_drag.to_string(),
-                    display_name: name_drag.to_string(),
-                    size: sz_drag,
-                    tree: handoff_tree,
-                    screen_px,
-                });
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::WidgetDragEvent(Box::new(
+                        PopoverWidgetDragEvent::Move {
+                            source: PopoverWidgetDragSource::Gallery,
+                            widget_id: wid_drag.to_string(),
+                            display_name: name_drag.to_string(),
+                            size: sz_drag,
+                            tree: handoff_tree,
+                            screen_px,
+                        },
+                    )));
             }
             if !started_or_crossed {
                 tx.live_only();
@@ -832,9 +837,10 @@ pub(super) fn handle_gallery_card_drag(
                 inner.active_drag = None;
             }
             if open_detail_on_click && !d.cancelled() && !moved {
-                if let Some(cb) = &st.callbacks.on_widget_drag_event {
-                    cb(PopoverWidgetDragEvent::Cancel);
-                }
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::WidgetDragEvent(Box::new(
+                        PopoverWidgetDragEvent::Cancel,
+                    )));
                 if let PopoverContent::WidgetGallery(inner) = &mut st.content {
                     inner.selected_widget_id = wid_drag.to_string();
                     inner.selected_size = sz_drag;
@@ -844,9 +850,11 @@ pub(super) fn handle_gallery_card_drag(
                         .cloned();
                     inner.mode = WidgetGalleryMode::Detail;
                 }
-                if let Some(cb) = &st.callbacks.on_widget_gallery_select_size {
-                    cb(wid_drag, sz_drag);
-                }
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::WidgetGallerySelectSize {
+                        widget_id: wid_drag.to_string(),
+                        size: sz_drag,
+                    });
                 return;
             }
             if !d.cancelled()
@@ -855,16 +863,20 @@ pub(super) fn handle_gallery_card_drag(
                 && !sz_drag.is_island()
                 && let Some(screen_px) = d.screen_point()
             {
-                if let Some(cb) = &st.callbacks.on_widget_drag_event {
-                    cb(PopoverWidgetDragEvent::Drop {
-                        source: PopoverWidgetDragSource::Gallery,
-                        widget_id: wid_drag.to_string(),
-                        size: sz_drag,
-                        screen_px,
-                    });
-                }
-            } else if let Some(cb) = &st.callbacks.on_widget_drag_event {
-                cb(PopoverWidgetDragEvent::Cancel);
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::WidgetDragEvent(Box::new(
+                        PopoverWidgetDragEvent::Drop {
+                            source: PopoverWidgetDragSource::Gallery,
+                            widget_id: wid_drag.to_string(),
+                            size: sz_drag,
+                            screen_px,
+                        },
+                    )));
+            } else {
+                st.callbacks
+                    .emit_action(crate::popover::PopoverAction::WidgetDragEvent(Box::new(
+                        PopoverWidgetDragEvent::Cancel,
+                    )));
             }
         }
     }

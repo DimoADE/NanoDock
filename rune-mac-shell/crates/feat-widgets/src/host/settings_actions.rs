@@ -4,14 +4,14 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use nano_i18n::UiLocale;
+use nano_i18n::{UiLocale, loc3};
 use shell_ui::{
     PopoverContent, WIDGET_SETTINGS_WIDTH_DIP, WidgetSettingsAction, WidgetSettingsCityItem,
     WidgetSettingsState,
 };
 use shell_widget_ir::WidgetSize;
 use shell_widgets::{
-    WidgetCommand, WidgetLocale, detect_current_location_for_locale, localize_city_name,
+    WidgetCommand, detect_current_location_for_locale, localize_city_name,
     search_weather_cities_for_locale, timezone_city_coords,
 };
 
@@ -661,22 +661,22 @@ fn spawn_weather_location_detection(
     let ctrl_weak = Arc::downgrade(controller_arc);
     let b_bg = Arc::clone(bridge);
     let loc = bridge.locale();
-    let wloc = WidgetLocale::from_tag(loc.code());
-    let fallback_city = localize_city_name(shell_win32::local_timezone_city_label(), wloc);
+    let fallback_city = localize_city_name(shell_win32::local_timezone_city_label(), loc);
     std::thread::spawn(move || {
-        let detected_msg = match loc {
-            UiLocale::ZhCn => "已通过网络自动识别当前位置",
-            UiLocale::ZhTw | UiLocale::ZhHk => "已透過網路自動偵測目前位置",
-            UiLocale::EnUs => "Location auto-detected via network",
-        };
+        let detected_msg = loc3(
+            loc,
+            "已通过网络自动识别当前位置",
+            "已透過網路自動偵測目前位置",
+            "Location auto-detected via network",
+        );
         let resolved = match detect_current_location_for_locale(&fallback_city, loc.code()) {
             Ok(mut c) => {
-                c.name = localize_city_name(&c.name, wloc);
+                c.name = localize_city_name(&c.name, loc);
                 (c, Some(detected_msg.to_string()))
             }
             Err(err_hint) => {
                 let mut c = timezone_city_coords(&fallback_city);
-                c.name = localize_city_name(&c.name, wloc);
+                c.name = localize_city_name(&c.name, loc);
                 (c, Some(err_hint))
             }
         };

@@ -550,8 +550,7 @@ impl ShellRuntime {
     fn shortcuts_settings(&self, cfg: &ShellSettings, pages: &mut Pages) {
         let locale = self.locale();
         let sc = &cfg.preferences.shortcuts;
-        let statuses = std::sync::OnceLock::get(&self.hooks.shortcut_statuses_cb)
-            .map(|cb| cb())
+        let statuses = crate::shortcuts::shortcut_statuses_now()
             .unwrap_or_else(|| offline_shortcut_statuses(self, sc));
         let mid_token = middle_hold_token_text(locale);
         let action_rows = [

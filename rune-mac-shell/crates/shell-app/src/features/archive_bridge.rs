@@ -28,6 +28,7 @@ mod enabled {
     use crate::cli::{ArchiveCliAction, ShellCliArgs};
     use crate::state::ShellRuntime;
 
+    static ACTIVE_ARCHIVE_HOST: Mutex<Option<ArchiveHostHandle>> = Mutex::new(None);
     static ACTIVE_ARCHIVE_FEATURE: Mutex<Option<Arc<ArchiveFeature>>> = Mutex::new(None);
 
     /// Adapts `Arc<ShellRuntime>` to [`ArchiveHostBridge`] for in-shell NanoArchive windows.
@@ -172,78 +173,90 @@ mod enabled {
         }
     }
 
-    fn wire_legacy_runtime_hooks(
-        runtime: &Arc<ShellRuntime>,
-        handle: &ArchiveHostHandle,
-        feature: &Arc<ArchiveFeature>,
+    fn active_archive_host() -> Option<ArchiveHostHandle> {
+        ACTIVE_ARCHIVE_HOST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Opens NanoArchive Hub (`None`) or a specific archive file (`Some`).
+    pub fn open_archive_window(initial_path: Option<PathBuf>) {
+        if let Some(handle) = active_archive_host() {
+            match initial_path {
+                Some(p) => handle.open_archive(p),
+                None => handle.open_hub(),
+            }
+        }
+    }
+
+    /// Opens NanoArchive loaded with `archive_path` and the Smart Extract drawer open.
+    pub fn open_archive_smart_extract(archive_path: PathBuf) {
+        if let Some(handle) = active_archive_host() {
+            handle.open_archive_smart_extract(archive_path);
+        }
+    }
+
+    /// Opens the NanoArchive Compress Wizard prefilled with `sources`.
+    pub fn open_archive_compress_wizard(sources: Vec<PathBuf>) {
+        if let Some(handle) = active_archive_host() {
+            handle.open_compress_wizard(sources);
+        }
+    }
+
+    /// Triggers archive extraction with an explicit [`shell_archive::ExtractMode`] and optional dest.
+    pub fn trigger_archive_extract_mode(
+        archive_path: PathBuf,
+        mode: shell_archive::ExtractMode,
+        dest: Option<PathBuf>,
     ) {
-        let h_open = handle.clone();
-        let _ = runtime.hooks.archive_open_cb.set(Arc::new(move |path| {
-            match path {
-                Some(p) => h_open.open_archive(p),
-                None => h_open.open_hub(),
-            }
-        }));
+        if let Some(handle) = active_archive_host() {
+            handle.start_extract(archive_path, mode, dest);
+        }
+    }
 
-        let h_smart = handle.clone();
-        let _ = runtime
-            .hooks
-            .archive_smart_extract_cb
-            .set(Arc::new(move |path| {
-                h_smart.open_archive_smart_extract(path);
-            }));
+    /// Triggers quick one-click compression (`ZIP` or `7z`).
+    pub fn trigger_archive_quick_compress(sources: Vec<PathBuf>, use_7z: bool) {
+        if let Some(handle) = active_archive_host() {
+            handle.start_quick_compress(sources, use_7z);
+        }
+    }
 
-        let h_wiz = handle.clone();
-        let _ = runtime
-            .hooks
-            .archive_compress_wizard_cb
-            .set(Arc::new(move |sources| {
-                h_wiz.open_compress_wizard(sources);
-            }));
+    /// Triggers full archive integrity verification.
+    pub fn trigger_archive_test(archive_path: PathBuf) {
+        if let Some(handle) = active_archive_host() {
+            handle.start_test(archive_path);
+        }
+    }
 
-        let h_ext = handle.clone();
-        let _ = runtime
-            .hooks
-            .archive_extract_cb
-            .set(Arc::new(move |archive, mode, dest| {
-                h_ext.start_extract(archive, mode, dest);
-            }));
+    /// Pushes updated [`NanoArchivePreferences`] into the mounted NanoArchive controller.
+    pub fn sync_archive_prefs(prefs: &NanoArchivePreferences) {
+        if let Some(handle) = active_archive_host() {
+            handle.apply_preferences(prefs);
+        }
+    }
 
-        let h_qcomp = handle.clone();
-        let _ = runtime
-            .hooks
-            .archive_quick_compress_cb
-            .set(Arc::new(move |sources, use_7z| {
-                h_qcomp.start_quick_compress(sources, use_7z);
-            }));
+    /// Synchronizes theme, Reduce Transparency, locale, and sidebar style into NanoArchive.
+    pub fn sync_archive_appearance(dark: bool, reduce_tp: bool, locale: UiLocale, tiled: bool) {
+        if let Some(handle) = active_archive_host() {
+            handle.sync_appearance(dark, reduce_tp, locale, tiled);
+        }
+    }
 
-        let h_test = handle.clone();
-        let _ = runtime.hooks.archive_test_cb.set(Arc::new(move |archive| {
-            h_test.start_test(archive);
-        }));
-
-        let h_prefs = handle.clone();
-        let _ = runtime
-            .hooks
-            .archive_prefs_sync_cb
-            .set(Arc::new(move |prefs| {
-                h_prefs.apply_preferences(prefs);
-            }));
-
-        let h_app = handle.clone();
-        let _ = runtime.hooks.archive_appearance_sync_cb.set(Arc::new(
-            move |dark, reduce_tp, locale, tiled| {
-                h_app.sync_appearance(dark, reduce_tp, locale, tiled);
-            },
-        ));
-
-        let feat_shut = Arc::clone(feature);
-        let _ = runtime.hooks.archive_shutdown_cb.set(Arc::new(move || {
-            if let Ok(mut slot) = ACTIVE_ARCHIVE_FEATURE.lock() {
-                slot.take();
-            }
-            feat_shut.shutdown();
-        }));
+    /// Stops NanoArchive background services and clears mounted static handles cleanly.
+    pub fn shutdown_archive_services() {
+        #[cfg(test)]
+        super::test_hooks::notify_shutdown();
+        if let Ok(mut slot) = ACTIVE_ARCHIVE_HOST.lock() {
+            slot.take();
+        }
+        let feature = ACTIVE_ARCHIVE_FEATURE
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(feat) = feature {
+            feat.shutdown();
+        }
     }
 
     /// Builds the NanoArchive window trio and returns the mounted [`ArchiveFeature`] for
@@ -269,7 +282,9 @@ mod enabled {
             },
         );
         let feature = Arc::new(ArchiveFeature::new(handle.clone()));
-        wire_legacy_runtime_hooks(runtime, &handle, &feature);
+        if let Ok(mut slot) = ACTIVE_ARCHIVE_HOST.lock() {
+            *slot = Some(handle);
+        }
         if let Ok(mut slot) = ACTIVE_ARCHIVE_FEATURE.lock() {
             *slot = Some(Arc::clone(&feature));
         }
@@ -350,7 +365,10 @@ mod enabled {
 pub use enabled::{
     ShellRuntimeArchiveBridge, active_archive_feature,
     build_archive_windows_for_shell as build_archive_windows, build_archive_windows_with_feature,
-    run_headless_archive_cli, run_standalone_archive, start_live_ipc_server,
+    open_archive_compress_wizard, open_archive_smart_extract, open_archive_window,
+    run_headless_archive_cli, run_standalone_archive, shutdown_archive_services,
+    start_live_ipc_server, sync_archive_appearance, sync_archive_prefs,
+    trigger_archive_extract_mode, trigger_archive_quick_compress, trigger_archive_test,
     try_forward_archive_gui_command,
 };
 
@@ -362,9 +380,12 @@ pub use enabled::{
 
 #[cfg(not(feature = "feat-archive"))]
 mod disabled {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use rune::AnyWindowSpec;
+    use shell_ui::UiLocale;
+    use shell_win32::NanoArchivePreferences;
 
     use crate::cli::{ArchiveCliAction, ShellCliArgs};
     use crate::state::ShellRuntime;
@@ -378,6 +399,25 @@ mod disabled {
         _initial_scene: Option<&str>,
     ) -> Vec<AnyWindowSpec> {
         Vec::new()
+    }
+
+    pub fn open_archive_window(_initial_path: Option<PathBuf>) {}
+    pub fn open_archive_smart_extract(_archive_path: PathBuf) {}
+    pub fn open_archive_compress_wizard(_sources: Vec<PathBuf>) {}
+    pub fn trigger_archive_extract_mode(
+        _archive_path: PathBuf,
+        _mode: shell_archive::ExtractMode,
+        _dest: Option<PathBuf>,
+    ) {
+    }
+    pub fn trigger_archive_quick_compress(_sources: Vec<PathBuf>, _use_7z: bool) {}
+    pub fn trigger_archive_test(_archive_path: PathBuf) {}
+    pub fn sync_archive_prefs(_prefs: &NanoArchivePreferences) {}
+    pub fn sync_archive_appearance(_dark: bool, _reduce_tp: bool, _locale: UiLocale, _tiled: bool) {}
+
+    pub fn shutdown_archive_services() {
+        #[cfg(test)]
+        super::test_hooks::notify_shutdown();
     }
 
     pub fn start_live_ipc_server(_runtime: &Arc<ShellRuntime>) {}
@@ -399,6 +439,45 @@ mod disabled {
 
 #[cfg(not(feature = "feat-archive"))]
 pub use disabled::{
-    build_archive_windows, run_headless_archive_cli, run_standalone_archive, start_live_ipc_server,
+    build_archive_windows, open_archive_compress_wizard, open_archive_smart_extract,
+    open_archive_window, run_headless_archive_cli, run_standalone_archive,
+    shutdown_archive_services, start_live_ipc_server, sync_archive_appearance, sync_archive_prefs,
+    trigger_archive_extract_mode, trigger_archive_quick_compress, trigger_archive_test,
     try_forward_archive_gui_command,
 };
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+    type ShutdownFn = Arc<dyn Fn() + Send + Sync>;
+
+    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+    static TEST_SHUTDOWN: RwLock<Option<ShutdownFn>> = RwLock::new(None);
+
+    pub(crate) struct ArchiveTestShutdownGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for ArchiveTestShutdownGuard {
+        fn drop(&mut self) {
+            *TEST_SHUTDOWN.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(crate) fn install_test_shutdown_hook(cb: ShutdownFn) -> ArchiveTestShutdownGuard {
+        let lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        *TEST_SHUTDOWN.write().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        ArchiveTestShutdownGuard { _lock: lock }
+    }
+
+    pub(super) fn notify_shutdown() {
+        let cb = TEST_SHUTDOWN
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}

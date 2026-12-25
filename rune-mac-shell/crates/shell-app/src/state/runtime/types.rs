@@ -40,36 +40,12 @@ pub struct MonitorAdminAuthorization {
     pub enabled: bool,
     pub pending: bool,
 }
-/// Callback invoked whenever persisted NanoFiles preferences change so open NanoFiles windows refresh.
-pub type FilesPrefsSyncFn = Arc<dyn Fn(&shell_win32::NanoFilesPreferences) + Send + Sync>;
-/// Callback invoked to open or focus a NanoFiles window at an optional initial directory path.
-pub type OpenFilesFn = Arc<dyn Fn(Option<PathBuf>) + Send + Sync>;
-/// Non-blocking callback invoked to open or focus NanoFiles at `dir` and select an optional item.
-pub type RevealFilesFn = Arc<dyn Fn(PathBuf, Option<PathBuf>) + Send + Sync>;
-pub type OpenShellFolderFn = Arc<dyn Fn(shell_win32::folder_handler::FolderOpen) -> bool + Send + Sync>;
-/// Callback synchronizing NanoFiles window appearance `(dark, reduce_transparency, locale, tiled_sidebar)`.
-pub type FilesAppearanceSyncFn = Arc<dyn Fn(bool, bool, UiLocale, bool) + Send + Sync>;
 /// Callback invoked to open or focus the NanoSearch window with an optional pre-filled query.
 pub type OpenSearchFn = Arc<dyn Fn(Option<String>) + Send + Sync>;
 /// Callback pushing updated `NanoSearchPreferences` into the background `SearchEngine` and UI.
 pub type SearchPrefsSyncFn = Arc<dyn Fn(&shell_win32::NanoSearchPreferences) + Send + Sync>;
 /// Callback synchronizing NanoSearch window appearance `(dark, reduce_transparency, locale)`.
 pub type SearchAppearanceSyncFn = Arc<dyn Fn(bool, bool, UiLocale) + Send + Sync>;
-/// Callback pushing updated `NanoArchivePreferences` into the mounted NanoArchive controller.
-pub type ArchivePrefsSyncFn = Arc<dyn Fn(&shell_win32::NanoArchivePreferences) + Send + Sync>;
-/// Callback synchronizing NanoArchive window appearance `(dark, reduce_transparency, locale, tiled_sidebar)`.
-pub type ArchiveAppearanceSyncFn = Arc<dyn Fn(bool, bool, UiLocale, bool) + Send + Sync>;
-/// Callback opening NanoArchive Hub (`None`) or a specific archive path (`Some`).
-pub type ArchiveOpenFn = Arc<dyn Fn(Option<PathBuf>) + Send + Sync>;
-/// Callback opening the NanoArchive Compress Wizard prefilled with source paths.
-pub type ArchiveCompressWizardFn = Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>;
-/// Callback triggering archive extraction (`path`, `mode`, `optional_dest`).
-pub type ArchiveExtractFn =
-    Arc<dyn Fn(PathBuf, shell_archive::ExtractMode, Option<PathBuf>) + Send + Sync>;
-/// Callback triggering quick one-click compression (`sources`, `use_7z`).
-pub type ArchiveQuickCompressFn = Arc<dyn Fn(Vec<PathBuf>, bool) + Send + Sync>;
-/// Callback triggering archive integrity verification (`path`).
-pub type ArchiveTestFn = Arc<dyn Fn(PathBuf) + Send + Sync>;
 /// Multi-signal focus/uninstall target handed from Launchpad / Dock / Spotlight to NanoAppManager.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppMgrFocusTarget {
@@ -78,13 +54,6 @@ pub struct AppMgrFocusTarget {
     pub exe_path: Option<PathBuf>,
     pub aumid: Option<String>,
 }
-
-/// Callback opening NanoAppManager with optional `(focus_target, start_uninstall)`.
-pub type AppMgrOpenFn = Arc<dyn Fn(Option<AppMgrFocusTarget>, bool) + Send + Sync>;
-/// Callback pushing updated `NanoAppManagerPreferences` into the mounted NanoAppManager controller.
-pub type AppMgrPrefsSyncFn = Arc<dyn Fn(&shell_win32::NanoAppManagerPreferences) + Send + Sync>;
-/// Callback synchronizing NanoAppManager appearance `(dark, reduce_transparency, reduce_motion, locale, tiled_sidebar)`.
-pub type AppMgrAppearanceSyncFn = Arc<dyn Fn(bool, bool, bool, UiLocale, bool) + Send + Sync>;
 
 pub(in crate::state) type PendingDockUiItems = (
     Option<ShellWindowLayout>,

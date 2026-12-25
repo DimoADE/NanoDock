@@ -236,10 +236,10 @@ fn render_gallery_search_box(
                 inner.active_drag = None;
                 req = collect_missing_previews(inner, &q, 0, 3);
             }
-            if !req.is_empty()
-                && let Some(cb) = &st.callbacks.on_widget_gallery_request_previews
-            {
-                cb(req);
+            if !req.is_empty() {
+                st.callbacks.emit_action(
+                    crate::popover::PopoverAction::WidgetGalleryRequestPreviews(req),
+                );
             }
         });
 
@@ -344,13 +344,13 @@ fn render_category_sidebar(
                         }
                         req = collect_missing_previews(inner, &q, 0, 3);
                     }
-                    if let Some(cb) = &st.callbacks.on_widget_gallery_select_category {
-                        cb(cat);
-                    }
-                    if !req.is_empty()
-                        && let Some(cb) = &st.callbacks.on_widget_gallery_request_previews
-                    {
-                        cb(req);
+                    st.callbacks.emit_action(
+                        crate::popover::PopoverAction::WidgetGallerySelectCategory(cat),
+                    );
+                    if !req.is_empty() {
+                        st.callbacks.emit_action(
+                            crate::popover::PopoverAction::WidgetGalleryRequestPreviews(req),
+                        );
                     }
                 })
                 .motion(Spring::NONE)
@@ -554,9 +554,12 @@ fn render_gallery_detail(
                         .hover(accent)
                         .hit()
                         .on_press(move |st: &mut PopoverState| {
-                            if let Some(cb) = &st.callbacks.on_widget_gallery_add {
-                                cb(&add_wid, add_sz);
-                            }
+                            st.callbacks.emit_action(
+                                crate::popover::PopoverAction::WidgetGalleryAdd {
+                                    widget_id: add_wid.clone(),
+                                    size: add_sz,
+                                },
+                            );
                         })
                         .motion(Spring::NONE)
                         .child(
@@ -675,9 +678,12 @@ fn render_size_selector(
                         inner.selected_size = sz;
                         inner.preview_tree = inner.preview_cache.get(&(wid.clone(), sz)).cloned();
                     }
-                    if let Some(cb) = &st.callbacks.on_widget_gallery_select_size {
-                        cb(&wid, sz);
-                    }
+                    st.callbacks.emit_action(
+                        crate::popover::PopoverAction::WidgetGallerySelectSize {
+                            widget_id: wid.clone(),
+                            size: sz,
+                        },
+                    );
                 })
                 .motion(Spring::NONE)
                 .child(

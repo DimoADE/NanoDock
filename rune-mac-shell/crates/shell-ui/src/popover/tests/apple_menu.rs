@@ -127,12 +127,11 @@ fn cascading_submenu_layout_hit_test_hover_flash_and_layered_escape() {
 
     let mut st = PopoverState::new(
         PopoverContent::Menu { title: None, items },
-        PopoverCallbacks {
-            on_menu_action: Some(Arc::new(move |id| {
-                fired_cb.lock().unwrap().push(id.to_string());
-            })),
-            ..Default::default()
-        },
+        PopoverCallbacks::from_action(move |action| {
+            if let PopoverAction::MenuAction(id) = action {
+                fired_cb.lock().unwrap().push(id);
+            }
+        }),
     );
     st.set_shadow_margin_dip(20.0);
     st.set_on_submenu_changed(Some(Arc::new(move |idx| {

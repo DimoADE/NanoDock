@@ -85,7 +85,8 @@ ureq = { version = "3", default-features = false, features = ["native-tls", "gzi
 sha2 = "0.11"
 notify = { version = "8", default-features = false }
 
-# Vendored Rune crate (`anomalyco/rune` branch `dev`, zero local patches).
+# Vendored Rune crate (`anomalyco/rune` branch `dev`), governed by root `vendor-rune-perf.patch`
+# (applied via `scripts/prepare-rune-submodule.ps1` and verified by `architecture_lints::frozen_assets`).
 # Prune non-Windows/unused default features (dbus, hunspell, jspi, macos-media, metal-backend,
 # wayland-csd-*, web-video, x11, rune-media/default); keep accessibility, embedded-fonts, png, svg.
 rune = { path = "vendor/rune/crates/rune", default-features = false, features = ["accessibility", "embedded-fonts", "png", "svg"] }

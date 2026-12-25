@@ -282,17 +282,13 @@ mod tests {
     #[test]
     fn nanofiles_settings_pages_persist_broadcast_and_reset_bookmarks() {
         let (runtime, cleanup) = build_headless_runtime("persist");
-        let synced: Arc<Mutex<Vec<NanoFilesPreferences>>> = Arc::new(Mutex::new(Vec::new()));
-        let synced_cb = Arc::clone(&synced);
-        let _ = runtime.hooks.files_prefs_sync_cb.set(Arc::new(move |prefs| {
-            synced_cb.lock().unwrap().push(prefs.clone());
-        }));
-
-        let opened: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
-        let opened_cb = Arc::clone(&opened);
-        let _ = runtime.hooks.open_files_cb.set(Arc::new(move |path| {
-            opened_cb.lock().unwrap().push(path);
-        }));
+        let synced = Arc::new(Mutex::new(Vec::<NanoFilesPreferences>::new()));
+        let opened = Arc::new(Mutex::new(Vec::<Option<PathBuf>>::new()));
+        let (synced_cb, opened_cb) = (Arc::clone(&synced), Arc::clone(&opened));
+        let _guard = crate::features::files_bridge::test_hooks::install_test_hooks(
+            Some(Arc::new(move |p| synced_cb.lock().unwrap().push(p.clone()))),
+            Some(Arc::new(move |p| opened_cb.lock().unwrap().push(p))),
+        );
 
         // Initial pages 18..=20 and 7th shortcut OpenFiles exist with default values.
         let data = runtime.settings_data();

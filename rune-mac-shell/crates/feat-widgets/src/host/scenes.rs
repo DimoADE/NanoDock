@@ -1,230 +1,41 @@
-//! Deterministic headless snapshot scenes and sample telemetry shared across `feat-widgets`
-//! (`desktop_widgets` scenes, popover scenes, Smart Stack previews, and `--widget-audit` CLI).
+//! Sample preview telemetry and headless snapshot scene facade for `feat-widgets`.
+//!
+//! [`sample_scene_telemetry_for_locale`] remains always compiled because runtime Gallery, Smart
+//! Stack, and Workshop previews evaluate built-in/custom `.rn` widgets against it. The heavy
+//! offline `--snap` / `--desktop` scene constructors live in `scenes_dev` and are gated behind
+//! `#[cfg(any(test, feature = "dev-tooling"))]` so Release builds strip them cleanly while keeping
+//! `shell-app` bridge signatures intact.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use nano_i18n::UiLocale;
-use shell_ui::{
-    NotificationCenterState, NotificationItemView, PopoverContent, PopoverState,
-    StackEditorEntryView, StackEditorState, WidgetGalleryActiveDrag, WidgetGalleryMode,
-    WidgetGallerySizeFilter, WidgetGalleryState, WidgetSettingsCityItem, WidgetSettingsState,
-};
-use shell_widget_ir::{WidgetHealthState, WidgetSize, WidgetTree};
+use nano_i18n::{UiLocale, loc3};
 use shell_widgets::{
-    BatteryDeviceTelemetry, CompiledWidget, HostLogBuffer, HostTelemetrySnapshot,
-    SandboxEvalRequest, SwrNetService, WidgetKvStore, WidgetLocale, builtin_widgets,
-    compile_widget_source, eval_widget_sandboxed, find_builtin_source, format_date_label,
-    format_weekday_label, localize_builtin_widget_meta, localize_city_name,
+    BatteryDeviceTelemetry, HostTelemetrySnapshot, format_date_label, format_weekday_label,
+    localize_city_name,
 };
 
-use crate::ui::{
-    DesktopWidgetCardView, DesktopWidgetItemView, DesktopWidgetsState, WidgetGalleryTemplate,
-    desktop_widgets_view,
-};
-
-use super::display_helpers::{default_item_view_with_locale, localized_widget_display_name};
-use super::layout_store::default_first_boot_layout;
+use crate::ui::DesktopWidgetsState;
 
 /// Named headless desktop widget scene descriptor (`(name, initializer)`).
 pub type DesktopWidgetSceneEntry = (&'static str, fn(&mut DesktopWidgetsState));
 
-/// Desktop widget scene descriptors registered on `AppSpec::scenes`.
-pub const DESKTOP_WIDGET_SCENES: &[DesktopWidgetSceneEntry] = &[
-    ("dark", scene_dark),
-    ("light", scene_light),
-    ("reduce_transparency", scene_reduce_transparency),
-    ("dark-en", scene_dark_en),
-    ("dev_wireframe", scene_dev_wireframe),
-    ("skeleton_dark", scene_skeleton_dark),
-    ("skeleton_light", scene_skeleton_light),
-    ("skeleton_rt", scene_skeleton_rt),
-];
+#[cfg(any(test, feature = "dev-tooling"))]
+pub(super) use super::scenes_dev::{
+    build_scene_accessory_items_on_worker, build_scene_cards_on_worker,
+};
+#[cfg(any(test, feature = "dev-tooling"))]
+pub use super::scenes_dev::{
+    DESKTOP_WIDGET_SCENES, popover_scene_nc_widgets_dark, popover_scene_nc_widgets_light,
+    popover_scene_nc_widgets_rt, popover_scene_stack_editor_dark,
+    popover_scene_stack_editor_light, popover_scene_stack_editor_rt,
+    popover_scene_widget_gallery_dark, popover_scene_widget_gallery_drag_dark,
+    popover_scene_widget_gallery_drag_light, popover_scene_widget_gallery_drag_rt,
+    popover_scene_widget_gallery_en, popover_scene_widget_gallery_light,
+    popover_scene_widget_gallery_rt, popover_scene_widget_settings_dark,
+    popover_scene_widget_settings_en, popover_scene_widget_settings_light,
+    popover_scene_widget_settings_rt,
+};
 
-fn scene_dark(st: &mut DesktopWidgetsState) {
-    populate_scene_state(st, true, false, false, false, UiLocale::ZhCn);
-}
-
-fn scene_light(st: &mut DesktopWidgetsState) {
-    populate_scene_state(st, false, false, false, false, UiLocale::ZhCn);
-}
-
-fn scene_reduce_transparency(st: &mut DesktopWidgetsState) {
-    populate_scene_state(st, true, true, false, false, UiLocale::ZhCn);
-}
-
-fn scene_dark_en(st: &mut DesktopWidgetsState) {
-    populate_scene_state(st, true, false, false, false, UiLocale::EnUs);
-}
-
-fn scene_dev_wireframe(st: &mut DesktopWidgetsState) {
-    populate_scene_state(st, true, false, true, true, UiLocale::ZhCn);
-}
-
-fn scene_skeleton_dark(st: &mut DesktopWidgetsState) {
-    populate_skeleton_scene_state(st, true, false);
-}
-
-fn scene_skeleton_light(st: &mut DesktopWidgetsState) {
-    populate_skeleton_scene_state(st, false, false);
-}
-
-fn scene_skeleton_rt(st: &mut DesktopWidgetsState) {
-    populate_skeleton_scene_state(st, true, true);
-}
-
-fn populate_skeleton_scene_state(
-    st: &mut DesktopWidgetsState,
-    dark: bool,
-    reduce_transparency: bool,
-) {
-    st.dark = dark;
-    st.reduce_transparency = reduce_transparency;
-    st.desktop_focused = true;
-    st.work_area = [0.0, 0.0, 800.0, 440.0];
-    st.now_s = 0.4;
-    let layout = default_first_boot_layout();
-    st.cards = layout
-        .cards
-        .into_iter()
-        .map(|card| {
-            let entries = card
-                .entries
-                .into_iter()
-                .map(|item| {
-                    default_item_view_with_locale(item.instance_id, &item.widget_id, st.locale)
-                })
-                .collect();
-            DesktopWidgetCardView {
-                card_id: card.card_id,
-                x_dip: card.x_dip,
-                y_dip: card.y_dip,
-                size: card.size,
-                mode_override: None,
-                smart_rotate_enabled: card.smart_rotate_enabled,
-                active_index: card.active_index,
-                entries,
-            }
-        })
-        .collect();
-}
-
-fn populate_scene_state(
-    st: &mut DesktopWidgetsState,
-    dark: bool,
-    reduce_transparency: bool,
-    dev_mode: bool,
-    wireframe_on: bool,
-    locale: UiLocale,
-) {
-    st.dark = dark;
-    st.reduce_transparency = reduce_transparency;
-    st.dev_mode = dev_mode;
-    st.wireframe_on = wireframe_on;
-    st.locale = locale;
-    st.desktop_focused = true;
-    st.work_area = [0.0, 0.0, 800.0, 440.0];
-    st.now_s = 1.0;
-
-    let (cards, elements) = std::thread::Builder::new()
-        .name("widget-scene-eval".to_string())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let cards = build_scene_cards_on_worker(dev_mode, locale);
-            let els = if wireframe_on {
-                let mut probe = DesktopWidgetsState::new(
-                    [0.0, 0.0, 800.0, 440.0],
-                    dark,
-                    reduce_transparency,
-                );
-                probe.locale = locale;
-                probe.desktop_focused = true;
-                probe.cards = cards.clone();
-                let mut rt = rune::Runtime::new(
-                    probe,
-                    |s: &DesktopWidgetsState, cx: &mut rune::Cx<DesktopWidgetsState>| {
-                        desktop_widgets_view(s, cx)
-                    },
-                    (800.0, 440.0),
-                    rune::Env::new(dark, 1.0),
-                );
-                rt.frame(0.0);
-                rt.elements()
-            } else {
-                Vec::new()
-            };
-            (cards, els)
-        })
-        .ok()
-        .and_then(|join_handle| join_handle.join().ok())
-        .unwrap_or_default();
-    st.cards = cards;
-    st.last_elements = elements;
-}
-
-/// Evaluates first-boot desktop widget cards deterministically on a worker thread.
-pub(super) fn build_scene_cards_on_worker(
-    dev_mode: bool,
-    locale: UiLocale,
-) -> Vec<DesktopWidgetCardView> {
-    let layout = default_first_boot_layout();
-    let kv = Arc::new(WidgetKvStore::in_memory());
-    let net = Arc::new(SwrNetService::new_headless());
-    let tel = Arc::new(sample_scene_telemetry_for_locale(locale));
-    let log_buf = HostLogBuffer::new(false);
-
-    let mut cards = Vec::with_capacity(layout.cards.len());
-    for card in layout.cards {
-        let mut entries: Vec<DesktopWidgetItemView> = Vec::with_capacity(card.entries.len());
-        for item in card.entries {
-            let mut view = default_item_view_with_locale(item.instance_id, &item.widget_id, locale);
-            if let Some(src) = find_builtin_source(&item.widget_id)
-                && let Ok(compiled) = compile_widget_source(
-                    &item.widget_id,
-                    &item.widget_id,
-                    src,
-                    dev_mode,
-                    Some(&log_buf),
-                )
-            {
-                let res = eval_widget_sandboxed(SandboxEvalRequest {
-                    compiled: &compiled,
-                    instance_id: item.instance_id,
-                    generation: 1,
-                    size: card.size,
-                    dev_mode,
-                    stress_once: None,
-                    telemetry: Arc::clone(&tel),
-                    settings: Arc::new(BTreeMap::new()),
-                    kv_store: Arc::clone(&kv),
-                    net_service: Arc::clone(&net),
-                    logs: log_buf.clone(),
-                    action_slot: None,
-                });
-                view.tree = res.tree;
-                view.health = WidgetHealthState::Ok {
-                    render_us: res.render_us,
-                };
-            }
-            entries.push(view);
-        }
-        cards.push(DesktopWidgetCardView {
-            card_id: card.card_id,
-            x_dip: card.x_dip,
-            y_dip: card.y_dip,
-            size: card.size,
-            mode_override: None,
-            smart_rotate_enabled: card.smart_rotate_enabled,
-            active_index: card.active_index,
-            entries,
-        });
-    }
-    cards
-}
-
-/// Sample host telemetry localized for `locale` across offline snapshots and `--widget-audit`.
+/// Sample host telemetry localized for `locale` across runtime widget previews and `--widget-audit`.
 pub fn sample_scene_telemetry_for_locale(locale: UiLocale) -> HostTelemetrySnapshot {
-    let wloc = WidgetLocale::from_tag(locale.code());
     HostTelemetrySnapshot {
         year: 2026,
         month: 12,
@@ -233,8 +44,8 @@ pub fn sample_scene_telemetry_for_locale(locale: UiLocale) -> HostTelemetrySnaps
         hour: 10,
         minute: 30,
         second: 37,
-        date_label: format_date_label(wloc, 12, 10),
-        weekday_label: format_weekday_label(wloc, 4).to_string(),
+        date_label: format_date_label(locale, 12, 10),
+        weekday_label: format_weekday_label(locale, 4).to_string(),
         time_label: "10:30".to_string(),
         locale: locale.code().to_string(),
         unix_secs: 1_796_902_060,
@@ -250,12 +61,7 @@ pub fn sample_scene_telemetry_for_locale(locale: UiLocale) -> HostTelemetrySnaps
         net_up_kbps: 480,
         batteries: vec![
             BatteryDeviceTelemetry {
-                name: match wloc {
-                    WidgetLocale::ZhCn => "工作站笔记本",
-                    WidgetLocale::ZhTw | WidgetLocale::ZhHk => "工作站筆電",
-                    WidgetLocale::EnUs => "Studio Laptop",
-                }
-                .to_string(),
+                name: loc3(locale, "工作站笔记本", "工作站筆電", "Studio Laptop").to_string(),
                 kind: "laptop".to_string(),
                 percent: 88,
                 charging: true,
@@ -279,483 +85,69 @@ pub fn sample_scene_telemetry_for_locale(locale: UiLocale) -> HostTelemetrySnaps
         clipboard_mime: "text/plain".to_string(),
         clipboard_seq: 1,
         desktop_focused: true,
-        location_name: localize_city_name("上海", wloc),
+        location_name: localize_city_name("上海", locale),
         dark_mode: true,
         reduce_transparency: false,
     }
 }
 
-/// Evaluates Notification Center accessory items deterministically on an 8 MiB worker stack.
-pub(super) fn build_scene_accessory_items_on_worker(
-    locale: UiLocale,
-) -> Vec<DesktopWidgetItemView> {
-    std::thread::Builder::new()
-        .name("nc-widget-scene-eval".to_string())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let layout = default_first_boot_layout();
-            let kv = Arc::new(WidgetKvStore::in_memory());
-            let net = Arc::new(SwrNetService::new_headless());
-            let tel = Arc::new(sample_scene_telemetry_for_locale(locale));
-            let log_buf = HostLogBuffer::new(false);
-            let mut out = Vec::with_capacity(layout.accessory_slots.len());
-            for slot in layout.accessory_slots {
-                let mut view =
-                    default_item_view_with_locale(slot.instance_id, &slot.widget_id, locale);
-                if let Some(src) = find_builtin_source(&slot.widget_id)
-                    && let Ok(compiled) = compile_widget_source(
-                        &slot.widget_id,
-                        &slot.widget_id,
-                        src,
-                        false,
-                        Some(&log_buf),
-                    )
-                {
-                    let res = eval_widget_sandboxed(SandboxEvalRequest {
-                        compiled: &compiled,
-                        instance_id: slot.instance_id,
-                        generation: 1,
-                        size: WidgetSize::AccRect,
-                        dev_mode: false,
-                        stress_once: None,
-                        telemetry: Arc::clone(&tel),
-                        kv_store: Arc::clone(&kv),
-                        net_service: Arc::clone(&net),
-                        logs: log_buf.clone(),
-                        action_slot: None,
-                        settings: Arc::default(),
-                    });
-                    view.tree = res.tree;
-                    view.health = WidgetHealthState::Ok {
-                        render_us: res.render_us,
-                    };
-                }
-                out.push(view);
-            }
-            out
-        })
-        .ok()
-        .and_then(|join_handle| join_handle.join().ok())
-        .unwrap_or_default()
+#[cfg(not(any(test, feature = "dev-tooling")))]
+mod release_stubs {
+    use nano_i18n::UiLocale;
+    use shell_ui::PopoverState;
+
+    use crate::ui::{DesktopWidgetCardView, DesktopWidgetItemView};
+
+    use super::DesktopWidgetSceneEntry;
+
+    /// Empty desktop widget scene slice when `dev-tooling` is disabled in Release builds.
+    pub const DESKTOP_WIDGET_SCENES: &[DesktopWidgetSceneEntry] = &[];
+
+    pub(in crate::host) fn build_scene_cards_on_worker(
+        _dev_mode: bool,
+        _locale: UiLocale,
+    ) -> Vec<DesktopWidgetCardView> {
+        Vec::new()
+    }
+
+    pub(in crate::host) fn build_scene_accessory_items_on_worker(
+        _locale: UiLocale,
+    ) -> Vec<DesktopWidgetItemView> {
+        Vec::new()
+    }
+
+    pub fn popover_scene_nc_widgets_dark(_state: &mut PopoverState) {}
+    pub fn popover_scene_nc_widgets_light(_state: &mut PopoverState) {}
+    pub fn popover_scene_nc_widgets_rt(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_settings_dark(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_settings_light(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_settings_rt(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_settings_en(_state: &mut PopoverState) {}
+    pub fn popover_scene_stack_editor_dark(_state: &mut PopoverState) {}
+    pub fn popover_scene_stack_editor_light(_state: &mut PopoverState) {}
+    pub fn popover_scene_stack_editor_rt(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_gallery_dark(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_gallery_light(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_gallery_rt(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_gallery_en(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_gallery_drag_dark(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_gallery_drag_light(_state: &mut PopoverState) {}
+    pub fn popover_scene_widget_gallery_drag_rt(_state: &mut PopoverState) {}
 }
 
-fn apply_nc_widgets_scene(
-    state: &mut PopoverState,
-    dark: bool,
-    reduce_transparency: bool,
-    locale: UiLocale,
-) {
-    state.dark = dark;
-    state.set_reduce_transparency(reduce_transparency);
-    state.set_locale(locale);
-    state.set_shadow_margin_dip(0.0);
-    let nc = NotificationCenterState {
-        glass_tinted: false,
-        frosted_cards: false,
-        widget_card_style: shell_widget_ir::WidgetCardStyle::LiquidGlass,
-        items: vec![
-            NotificationItemView {
-                id: 101,
-                group_key: "electron.app.antigravity".to_string(),
-                app_name: "Antigravity".to_string(),
-                attribution: String::new(),
-                title: "Antigravity".to_string(),
-                body: "Agent finished: Rune Mac Shell Plan".to_string(),
-                relative_time: "5 分钟前".to_string(),
-                icon_key: "app:antigravity".to_string(),
-                icon: None,
-            },
-            NotificationItemView {
-                id: 102,
-                group_key: "electron.app.antigravity".to_string(),
-                app_name: "Antigravity".to_string(),
-                attribution: String::new(),
-                title: "Antigravity".to_string(),
-                body: "Builds & HIG checks ready".to_string(),
-                relative_time: "25 分钟前".to_string(),
-                icon_key: "app:antigravity".to_string(),
-                icon: None,
-            },
-        ],
-        collapsed_groups: Vec::new(),
-        do_not_disturb: false,
-        accessory_widgets: build_scene_accessory_items_on_worker(locale),
-        aod_mode: false,
-        locale,
-    };
-    state.open(PopoverContent::NotificationCenter(nc));
-    state.snap_open_settled();
-}
-
-pub fn popover_scene_nc_widgets_dark(state: &mut PopoverState) {
-    apply_nc_widgets_scene(state, true, false, UiLocale::ZhCn);
-}
-
-pub fn popover_scene_nc_widgets_light(state: &mut PopoverState) {
-    apply_nc_widgets_scene(state, false, false, UiLocale::ZhCn);
-}
-
-pub fn popover_scene_nc_widgets_rt(state: &mut PopoverState) {
-    apply_nc_widgets_scene(state, true, true, UiLocale::ZhCn);
-}
-
-fn apply_widget_settings_scene(
-    state: &mut PopoverState,
-    dark: bool,
-    reduce_transparency: bool,
-    locale: UiLocale,
-) {
-    let wloc = WidgetLocale::from_tag(locale.code());
-    state.dark = dark;
-    state.set_reduce_transparency(reduce_transparency);
-    state.set_locale(locale);
-    state.set_shadow_margin_dip(0.0);
-    let mut cfg = BTreeMap::new();
-    let city_local = localize_city_name("上海", wloc);
-    cfg.insert("location_mode".to_string(), "auto".to_string());
-    cfg.insert("city".to_string(), city_local.clone());
-    cfg.insert("lat".to_string(), "31.2304".to_string());
-    cfg.insert("lon".to_string(), "121.4737".to_string());
-    cfg.insert("unit".to_string(), "c".to_string());
-    cfg.insert("show_details".to_string(), "true".to_string());
-    let (display_name, status_hint, res1, res2) = match locale {
-        UiLocale::EnUs => (
-            "Weather & Air",
-            format!("Auto-located: {city_local} (31.23, 121.47)"),
-            ("Hangzhou", "Zhejiang · China"),
-            ("Tokyo", "Tokyo · Japan"),
-        ),
-        UiLocale::ZhTw | UiLocale::ZhHk => (
-            "天氣與空氣",
-            format!("已自動偵測目前位置：{city_local} (31.23, 121.47)"),
-            ("杭州", "浙江省 · 中國"),
-            ("東京", "東京都 · 日本"),
-        ),
-        UiLocale::ZhCn => (
-            "天气与空气",
-            format!("已自动识别当前定位：{city_local} (31.23, 121.47)"),
-            ("杭州", "浙江省 · 中国"),
-            ("东京", "东京都 · 日本"),
-        ),
-    };
-    state.open(PopoverContent::WidgetSettings(WidgetSettingsState {
-        card_id: Some(2),
-        instance_id: 103,
-        widget_id: "weather_air".to_string(),
-        display_name: localized_widget_display_name("weather_air", Some(display_name), locale),
-        current_size: WidgetSize::Medium,
-        supported_sizes: vec![WidgetSize::Small, WidgetSize::Medium, WidgetSize::Large],
-        settings: cfg,
-        weather_detecting: false,
-        weather_searching: false,
-        weather_status_hint: Some(status_hint),
-        weather_search_results: vec![
-            WidgetSettingsCityItem {
-                name: res1.0.to_string(),
-                subtitle: res1.1.to_string(),
-                lat: 30.2741,
-                lon: 120.1551,
-            },
-            WidgetSettingsCityItem {
-                name: res2.0.to_string(),
-                subtitle: res2.1.to_string(),
-                lat: 35.6762,
-                lon: 139.6503,
-            },
-        ],
-        locale,
-    }));
-    state.snap_open_settled();
-}
-
-pub fn popover_scene_widget_settings_dark(state: &mut PopoverState) {
-    apply_widget_settings_scene(state, true, false, UiLocale::ZhCn);
-}
-
-pub fn popover_scene_widget_settings_light(state: &mut PopoverState) {
-    apply_widget_settings_scene(state, false, false, UiLocale::ZhCn);
-}
-
-pub fn popover_scene_widget_settings_rt(state: &mut PopoverState) {
-    apply_widget_settings_scene(state, true, true, UiLocale::ZhCn);
-}
-
-pub fn popover_scene_widget_settings_en(state: &mut PopoverState) {
-    apply_widget_settings_scene(state, true, false, UiLocale::EnUs);
-}
-
-struct ScenePopoverWidgetData {
-    templates: Vec<WidgetGalleryTemplate>,
-    preview_cache: BTreeMap<(String, WidgetSize), WidgetTree>,
-    stack_entries: Vec<StackEditorEntryView>,
-}
-
-fn eval_scene_tree(
-    compiled: &CompiledWidget,
-    instance_id: u64,
-    size: WidgetSize,
-    tel: &Arc<HostTelemetrySnapshot>,
-    kv: &Arc<WidgetKvStore>,
-    net: &Arc<SwrNetService>,
-    logs: &HostLogBuffer,
-) -> Option<WidgetTree> {
-    eval_widget_sandboxed(SandboxEvalRequest {
-        compiled,
-        instance_id,
-        generation: 1,
-        size,
-        dev_mode: false,
-        stress_once: None,
-        telemetry: Arc::clone(tel),
-        kv_store: Arc::clone(kv),
-        net_service: Arc::clone(net),
-        logs: logs.clone(),
-        action_slot: None,
-        settings: Arc::default(),
-    })
-    .tree
-}
-
-fn build_scene_popover_widget_data(
-    preview_limit: usize,
-    locale: UiLocale,
-) -> ScenePopoverWidgetData {
-    std::thread::Builder::new()
-        .name("widget-popover-scene-eval".to_string())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let kv = Arc::new(WidgetKvStore::in_memory());
-            let net = Arc::new(SwrNetService::new_headless());
-            let tel = Arc::new(sample_scene_telemetry_for_locale(locale));
-            let log_buf = HostLogBuffer::new(false);
-
-            let mut templates = Vec::new();
-            let mut preview_cache = BTreeMap::new();
-            let mut compiled_map = BTreeMap::new();
-
-            for (idx, spec) in builtin_widgets().iter().enumerate() {
-                let Ok(compiled) = compile_widget_source(
-                    spec.id,
-                    spec.filename,
-                    spec.source,
-                    false,
-                    Some(&log_buf),
-                ) else {
-                    continue;
-                };
-                let desktop_sz = compiled
-                    .manifest
-                    .supported_sizes
-                    .iter()
-                    .copied()
-                    .find(|s| !s.is_accessory())
-                    .unwrap_or(spec.default_size);
-                let (display_name, description) =
-                    match localize_builtin_widget_meta(spec.id, locale.code()) {
-                        Some((n, d)) => (n.to_string(), d.to_string()),
-                        None => (
-                            compiled.manifest.name.clone(),
-                            compiled.manifest.description.clone(),
-                        ),
-                    };
-                templates.push(WidgetGalleryTemplate {
-                    widget_id: spec.id.to_string(),
-                    display_name,
-                    description,
-                    category: compiled.manifest.category,
-                    supported_sizes: compiled.manifest.supported_sizes.clone(),
-                    default_size: spec.default_size,
-                    builtin: true,
-                });
-                if idx < preview_limit
-                    && let Some(tree) = eval_scene_tree(
-                        &compiled,
-                        400 + idx as u64,
-                        desktop_sz,
-                        &tel,
-                        &kv,
-                        &net,
-                        &log_buf,
-                    )
-                {
-                    preview_cache.insert((spec.id.to_string(), desktop_sz), tree);
-                }
-                compiled_map.insert(spec.id, compiled);
-            }
-
-            let stack_specs = [
-                (201_u64, "weather_air"),
-                (202_u64, "clock_calendar"),
-                (203_u64, "notes_quick"),
-            ];
-            let mut stack_entries = Vec::with_capacity(stack_specs.len());
-            for (inst_id, wid) in stack_specs {
-                let tree = compiled_map.get(wid).and_then(|compiled| {
-                    eval_scene_tree(
-                        compiled,
-                        inst_id,
-                        WidgetSize::Small,
-                        &tel,
-                        &kv,
-                        &net,
-                        &log_buf,
-                    )
-                });
-                let manifest_name = compiled_map.get(wid).map(|c| c.manifest.name.as_str());
-                stack_entries.push(StackEditorEntryView {
-                    instance_id: inst_id,
-                    widget_id: wid.to_string(),
-                    display_name: localized_widget_display_name(wid, manifest_name, locale),
-                    enabled: true,
-                    tree,
-                });
-            }
-
-            ScenePopoverWidgetData {
-                templates,
-                preview_cache,
-                stack_entries,
-            }
-        })
-        .ok()
-        .and_then(|join_handle| join_handle.join().ok())
-        .unwrap_or(ScenePopoverWidgetData {
-            templates: Vec::new(),
-            preview_cache: BTreeMap::new(),
-            stack_entries: Vec::new(),
-        })
-}
-
-fn apply_stack_editor_scene(state: &mut PopoverState, dark: bool, reduce_transparency: bool) {
-    let data = build_scene_popover_widget_data(0, UiLocale::ZhCn);
-    let available_templates = data
-        .templates
-        .into_iter()
-        .filter(|t| t.supported_sizes.contains(&WidgetSize::Small))
-        .collect();
-    state.dark = dark;
-    state.set_reduce_transparency(reduce_transparency);
-    state.set_locale(UiLocale::ZhCn);
-    state.set_shadow_margin_dip(0.0);
-    state.open(PopoverContent::StackEditor(StackEditorState {
-        card_id: 1,
-        size: WidgetSize::Small,
-        smart_rotate: true,
-        active_index: 0,
-        entries: data.stack_entries,
-        available_templates,
-        show_add_grid: false,
-        drag_active_instance: None,
-        drag_offset_dip: [0.0, 0.0],
-        drag_outside: false,
-        locale: UiLocale::ZhCn,
-    }));
-    state.snap_stack_editor_scroll(0.0);
-    state.snap_open_settled();
-}
-
-pub fn popover_scene_stack_editor_dark(state: &mut PopoverState) {
-    apply_stack_editor_scene(state, true, false);
-}
-
-pub fn popover_scene_stack_editor_light(state: &mut PopoverState) {
-    apply_stack_editor_scene(state, false, false);
-}
-
-pub fn popover_scene_stack_editor_rt(state: &mut PopoverState) {
-    apply_stack_editor_scene(state, true, true);
-}
-
-fn apply_widget_gallery_scene(
-    state: &mut PopoverState,
-    dark: bool,
-    reduce_transparency: bool,
-    locale: UiLocale,
-) {
-    let data = build_scene_popover_widget_data(6, locale);
-    state.dark = dark;
-    state.set_reduce_transparency(reduce_transparency);
-    state.set_locale(locale);
-    state.set_shadow_margin_dip(0.0);
-    state.open(PopoverContent::WidgetGallery(WidgetGalleryState {
-        templates: data.templates,
-        selected_category: None,
-        selected_widget_id: "clock_calendar".to_string(),
-        selected_size: WidgetSize::Small,
-        preview_tree: None,
-        mode: WidgetGalleryMode::BrowseGrid,
-        size_filter: WidgetGallerySizeFilter::AllDesktop,
-        search_query: String::new(),
-        visible_row_range: (0, 2),
-        preview_cache: data.preview_cache,
-        active_drag: None,
-        locale,
-    }));
-    state.snap_open_settled();
-}
-
-pub fn popover_scene_widget_gallery_dark(state: &mut PopoverState) {
-    apply_widget_gallery_scene(state, true, false, UiLocale::ZhCn);
-}
-
-pub fn popover_scene_widget_gallery_light(state: &mut PopoverState) {
-    apply_widget_gallery_scene(state, false, false, UiLocale::ZhCn);
-}
-
-pub fn popover_scene_widget_gallery_rt(state: &mut PopoverState) {
-    apply_widget_gallery_scene(state, true, true, UiLocale::ZhCn);
-}
-
-pub fn popover_scene_widget_gallery_en(state: &mut PopoverState) {
-    apply_widget_gallery_scene(state, true, false, UiLocale::EnUs);
-}
-
-fn apply_widget_gallery_drag_scene(
-    state: &mut PopoverState,
-    dark: bool,
-    reduce_transparency: bool,
-) {
-    let data = build_scene_popover_widget_data(6, UiLocale::ZhCn);
-    let weather_tree = data
-        .preview_cache
-        .get(&("weather_air".to_string(), WidgetSize::Small))
-        .cloned();
-    state.dark = dark;
-    state.set_reduce_transparency(reduce_transparency);
-    state.set_locale(UiLocale::ZhCn);
-    state.set_shadow_margin_dip(0.0);
-    state.open(PopoverContent::WidgetGallery(WidgetGalleryState {
-        templates: data.templates,
-        selected_category: None,
-        selected_widget_id: "weather_air".to_string(),
-        selected_size: WidgetSize::Small,
-        preview_tree: None,
-        mode: WidgetGalleryMode::BrowseGrid,
-        size_filter: WidgetGallerySizeFilter::AllDesktop,
-        search_query: String::new(),
-        visible_row_range: (0, 2),
-        preview_cache: data.preview_cache,
-        active_drag: Some(WidgetGalleryActiveDrag {
-            widget_id: "weather_air".to_string(),
-            display_name: localized_widget_display_name("weather_air", None, UiLocale::ZhCn),
-            size: WidgetSize::Small,
-            tree: weather_tree,
-            pointer_window_dip: [490.0, 260.0],
-            outside: false,
-        }),
-        locale: UiLocale::ZhCn,
-    }));
-    state.snap_open_settled();
-}
-
-pub fn popover_scene_widget_gallery_drag_dark(state: &mut PopoverState) {
-    apply_widget_gallery_drag_scene(state, true, false);
-}
-
-pub fn popover_scene_widget_gallery_drag_light(state: &mut PopoverState) {
-    apply_widget_gallery_drag_scene(state, false, false);
-}
-
-pub fn popover_scene_widget_gallery_drag_rt(state: &mut PopoverState) {
-    apply_widget_gallery_drag_scene(state, true, true);
-}
+#[cfg(not(any(test, feature = "dev-tooling")))]
+pub(super) use release_stubs::{
+    build_scene_accessory_items_on_worker, build_scene_cards_on_worker,
+};
+#[cfg(not(any(test, feature = "dev-tooling")))]
+pub use release_stubs::{
+    DESKTOP_WIDGET_SCENES, popover_scene_nc_widgets_dark, popover_scene_nc_widgets_light,
+    popover_scene_nc_widgets_rt, popover_scene_stack_editor_dark,
+    popover_scene_stack_editor_light, popover_scene_stack_editor_rt,
+    popover_scene_widget_gallery_dark, popover_scene_widget_gallery_drag_dark,
+    popover_scene_widget_gallery_drag_light, popover_scene_widget_gallery_drag_rt,
+    popover_scene_widget_gallery_en, popover_scene_widget_gallery_light,
+    popover_scene_widget_gallery_rt, popover_scene_widget_settings_dark,
+    popover_scene_widget_settings_en, popover_scene_widget_settings_light,
+    popover_scene_widget_settings_rt,
+};

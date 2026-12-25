@@ -415,30 +415,6 @@ mod enabled {
             .unwrap_or_else(|e| e.into_inner()) = Some(controller);
     }
 
-    fn wire_legacy_runtime_hooks(runtime: &Arc<ShellRuntime>, controller: &Arc<NanoShotController>) {
-        let trigger_ctrl = Arc::clone(controller);
-        runtime.set_shot_trigger_callback(Arc::new(move |action| {
-            dispatch_shot_action(&trigger_ctrl, action);
-        }));
-
-        let prefs_ctrl = Arc::clone(controller);
-        runtime.set_shot_prefs_changed_callback(Arc::new(move |prefs| {
-            prefs_ctrl.sync_preferences(prefs);
-        }));
-
-        let appearance_ctrl = Arc::clone(controller);
-        runtime.set_shot_appearance_sync_callback(Arc::new(move || {
-            appearance_ctrl.sync_appearance();
-        }));
-
-        let toast_ctrl = Arc::clone(controller);
-        runtime.set_shot_toast_click_callback(Arc::new(move |id| {
-            crate_handle_nanoshot_toast_click(id, &|| {
-                toast_ctrl.open_history_panel();
-            })
-        }));
-    }
-
     fn dispatch_shot_action(ctrl: &Arc<NanoShotController>, action: ShotTriggerAction) {
         match action {
             ShotTriggerAction::Capture => ctrl.start_region_capture(),
@@ -452,7 +428,7 @@ mod enabled {
     }
 
     /// Constructs [`NanoShotController`] and [`CaptureFeature`], registers the feature onto
-    /// `runtime.feature_registry`, and wires legacy `ShellRuntime` shot callbacks.
+    /// `runtime.feature_registry`, and mounts the strongly-typed static controller slot.
     pub fn mount_capture_feature(
         runtime: &Arc<ShellRuntime>,
         toast_controller: Option<Arc<Mutex<ToastBannerController>>>,
@@ -467,7 +443,6 @@ mod enabled {
         let feature = Arc::new(CaptureFeature::new(Arc::clone(&controller)));
 
         register_capture_feature(&runtime.feature_registry, &feature);
-        wire_legacy_runtime_hooks(runtime, &controller);
 
         *ACTIVE_CAPTURE_CONTROLLER
             .lock()
@@ -557,11 +532,30 @@ mod enabled {
         }
     }
 
-    /// Dispatches a [`ShotTriggerAction`] onto the mounted NanoShot controller.
-    pub fn trigger_shot_action(action: ShotTriggerAction) {
+    /// Dispatches a [`ShotTriggerAction`] onto the mounted NanoShot controller, returning `true`
+    /// when a live controller handled the action.
+    pub fn try_trigger_shot_action(action: ShotTriggerAction) -> bool {
         if let Some(ctrl) = active_capture_controller() {
             dispatch_shot_action(&ctrl, action);
+            true
+        } else {
+            false
         }
+    }
+
+    /// Dispatches a [`ShotTriggerAction`] onto the mounted NanoShot controller.
+    pub fn trigger_shot_action(action: ShotTriggerAction) {
+        let _ = try_trigger_shot_action(action);
+    }
+
+    /// Attempts to handle a Toast Banner click belonging to NanoShot.
+    pub fn try_handle_toast_click(id: u32) -> bool {
+        let Some(ctrl) = active_capture_controller() else {
+            return false;
+        };
+        crate_handle_nanoshot_toast_click(id, &|| {
+            ctrl.open_history_panel();
+        })
     }
 
     /// Synchronizes live [`NanoShotPreferences`] into the mounted NanoShot controller.
@@ -615,7 +609,8 @@ pub use enabled::{
     attach_toast_controller, build_ui_dispatcher, clear_history, close_history_panel,
     close_overlay, handle_nanoshot_toast_click, mount_capture_feature, open_history_panel,
     register_capture_feature, shutdown_capture, start_region_capture, sync_appearance,
-    sync_preferences, toggle_history_panel, trigger_shot_action, wire_capture_controller,
+    sync_preferences, toggle_history_panel, trigger_shot_action, try_handle_toast_click,
+    try_trigger_shot_action, wire_capture_controller,
 };
 #[cfg(feature = "feat-capture")]
 pub use feat_capture::{CAPTURE_FEATURE_ID, CaptureFeature, NanoShotController, UiDispatcher};
@@ -682,7 +677,13 @@ mod disabled {
     pub fn toggle_history_panel() {}
     pub fn close_history_panel() {}
     pub fn clear_history() {}
+    pub fn try_trigger_shot_action(_action: ShotTriggerAction) -> bool {
+        false
+    }
     pub fn trigger_shot_action(_action: ShotTriggerAction) {}
+    pub fn try_handle_toast_click(_id: u32) -> bool {
+        false
+    }
     pub fn sync_preferences(_prefs: NanoShotPreferences) {}
     pub fn sync_appearance() {}
     pub fn shutdown_capture() {}
@@ -694,5 +695,5 @@ pub use disabled::{
     build_ui_dispatcher, clear_history, close_history_panel, close_overlay,
     handle_nanoshot_toast_click, open_history_panel, shutdown_capture, start_region_capture,
     sync_appearance, sync_preferences, toggle_history_panel, trigger_shot_action,
-    wire_capture_controller,
+    try_handle_toast_click, try_trigger_shot_action, wire_capture_controller,
 };

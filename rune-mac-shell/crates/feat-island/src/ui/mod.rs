@@ -36,7 +36,9 @@ pub use detached::{
     detached_island_window_view,
 };
 pub use expanded::{render_expanded_card, render_island_full_card};
-pub use gallery::{demo_island_hub_snapshot, populate_demo_island_hub, register_gallery_island_ui};
+pub use gallery::{demo_island_hub_snapshot, register_gallery_island_ui};
+#[cfg(any(test, feature = "dev-tooling"))]
+pub use gallery::populate_demo_island_hub;
 pub use im_wing::{
     render_im_side_wing, should_show_im_side_wing, total_im_unread, unread_im_apps,
 };

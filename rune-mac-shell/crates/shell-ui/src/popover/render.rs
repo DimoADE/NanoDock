@@ -369,6 +369,12 @@ fn build_popover_body(
         PopoverContent::NotificationCenter(nc) => {
             let empty_icons = std::collections::HashMap::new();
             let icons = s.notification_runtime().map_or(&empty_icons, |rt| &rt.icons);
+            let on_widget_node_action = s.callbacks.on_action.as_ref().map(|cb| {
+                let cb = std::sync::Arc::clone(cb);
+                std::sync::Arc::new(move |token| {
+                    cb(super::model::PopoverAction::WidgetNodeAction(token));
+                }) as crate::widget_renderer::WidgetNodeActionCallback
+            });
             notification_center_body(
                 s,
                 nc,
@@ -377,7 +383,7 @@ fn build_popover_body(
                 s.surface_style(),
                 s.reduce_transparency,
                 motion_profile,
-                s.callbacks.on_widget_node_action.clone(),
+                on_widget_node_action,
             )
         }
         PopoverContent::Battery(bat) => {
@@ -508,9 +514,9 @@ pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
                 if state.handle_escape_key(Some(tx)) {
                     return true;
                 }
-                if let Some(cb) = &state.callbacks.on_dismiss {
-                    cb();
-                }
+                state
+                    .callbacks
+                    .emit_action(super::model::PopoverAction::Dismiss);
                 return true;
             }
             false
@@ -779,9 +785,9 @@ fn about_pc_body(about: &AboutPcState, dark: bool) -> El {
                 .fill(Color::WHITE.alpha(0.12))
                 .hover(hover_bg)
                 .on_press(|state: &mut PopoverState| {
-                    if let Some(cb) = &state.callbacks.on_dismiss {
-                        cb();
-                    }
+                    state
+                        .callbacks
+                        .emit_action(super::model::PopoverAction::Dismiss);
                 })
                 .child(
                     text(strings.about_done)

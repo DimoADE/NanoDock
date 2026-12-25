@@ -4,6 +4,8 @@
 
 mod actions;
 pub mod audit_cli;
+#[cfg(any(test, feature = "dev-tooling"))]
+mod audit_cli_dev;
 mod backdrop_crop;
 pub mod bridge;
 pub mod controller;
@@ -18,6 +20,8 @@ pub mod monitor_surfaces;
 pub mod multi_monitor_host;
 pub mod popover_routing;
 pub mod scenes;
+#[cfg(any(test, feature = "dev-tooling"))]
+mod scenes_dev;
 mod settings_actions;
 pub mod smart_stack;
 pub mod telemetry_bridge;

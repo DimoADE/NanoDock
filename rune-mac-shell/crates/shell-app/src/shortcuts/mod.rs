@@ -5,4 +5,7 @@ mod manager;
 #[cfg(test)]
 mod tests;
 
-pub use manager::{ShortcutManager, bootstrap_shortcuts};
+pub use manager::{
+    ShortcutManager, bootstrap_shortcuts, clear_shortcut_hooks, reload_shortcuts_now,
+    set_shortcut_recording_now, shortcut_statuses_now,
+};

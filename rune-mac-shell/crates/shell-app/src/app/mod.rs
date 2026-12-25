@@ -4,6 +4,7 @@
 
 pub(crate) mod bootstrap;
 pub(crate) mod command_bus;
+pub(crate) mod core_hooks;
 pub(crate) mod dock_compositor;
 pub(crate) mod event_loop;
 pub(crate) mod home_indicator_host;

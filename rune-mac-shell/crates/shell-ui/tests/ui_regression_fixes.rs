@@ -715,12 +715,11 @@ fn popover_confirm_flash_flushes_on_switch_or_close_and_apps_launcher_virtualize
             title: None,
             items: vec![PopoverMenuItem::action("cmd:one", "One")],
         },
-        PopoverCallbacks {
-            on_menu_action: Some(Arc::new(move |id| {
-                fired_cb.lock().unwrap().push(id.to_string());
-            })),
-            ..Default::default()
-        },
+        PopoverCallbacks::from_action(move |action| {
+            if let shell_ui::PopoverAction::MenuAction(id) = action {
+                fired_cb.lock().unwrap().push(id);
+            }
+        }),
     );
     pop.open(PopoverContent::Menu {
         title: None,

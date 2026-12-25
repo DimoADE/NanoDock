@@ -1,7 +1,6 @@
 //! NanoArchive runtime bridge: preferences snapshot, command dispatch, appearance sync, and IPC lifecycle.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use shell_archive::ExtractMode;
 
@@ -22,9 +21,7 @@ impl ShellRuntime {
     /// Opens NanoArchive with an optional initial archive path (or Hub when `None`).
     #[allow(dead_code)]
     pub fn open_archive_window(&self, initial_path: Option<PathBuf>) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_open_cb) {
-            cb(initial_path);
-        }
+        crate::features::archive_bridge::open_archive_window(initial_path);
     }
 
     /// Opens the NanoArchive Hub workspace window.
@@ -36,19 +33,13 @@ impl ShellRuntime {
     /// so users can preview archive entries, adjust destination/options, and watch live progress.
     #[allow(dead_code)]
     pub fn open_archive_smart_extract(&self, archive_path: PathBuf) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_smart_extract_cb) {
-            cb(archive_path);
-        } else {
-            self.open_archive_window(Some(archive_path));
-        }
+        crate::features::archive_bridge::open_archive_smart_extract(archive_path);
     }
 
     /// Opens the NanoArchive "New / Add to Archive" wizard prefilled with `sources`.
     #[allow(dead_code)]
     pub fn open_archive_compress_wizard(&self, sources: Vec<PathBuf>) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_compress_wizard_cb) {
-            cb(sources);
-        }
+        crate::features::archive_bridge::open_archive_compress_wizard(sources);
     }
 
     /// Triggers Smart Extract on `archive_path` with the compact Silent Operation HUD.
@@ -65,61 +56,47 @@ impl ShellRuntime {
         mode: ExtractMode,
         dest: Option<PathBuf>,
     ) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_extract_cb) {
-            cb(archive_path, mode, dest);
-        }
+        crate::features::archive_bridge::trigger_archive_extract_mode(archive_path, mode, dest);
     }
 
     /// Triggers quick one-click compression (`ZIP` or `7z`) with the compact Silent Operation HUD.
     #[allow(dead_code)]
     pub fn trigger_archive_quick_compress(&self, sources: Vec<PathBuf>, use_7z: bool) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_quick_compress_cb) {
-            cb(sources, use_7z);
-        }
+        crate::features::archive_bridge::trigger_archive_quick_compress(sources, use_7z);
     }
 
     /// Triggers full archive integrity verification and displays the Test Report sheet.
     #[allow(dead_code)]
     pub fn trigger_archive_test(&self, archive_path: PathBuf) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_test_cb) {
-            cb(archive_path);
-        }
+        crate::features::archive_bridge::trigger_archive_test(archive_path);
     }
 
     /// Pushes updated `NanoArchivePreferences` to the mounted NanoArchive controller and
     /// broadcasts the enabled state to all live NanoFiles windows.
     pub fn sync_archive_prefs(&self, prefs: &shell_win32::NanoArchivePreferences) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_prefs_sync_cb) {
-            cb(prefs);
-        }
-        if let Some(cb) = OnceLock::get(&self.hooks.files_archive_enabled_sync_cb) {
-            cb(prefs.enabled);
-        }
+        crate::features::archive_bridge::sync_archive_prefs(prefs);
+        crate::features::files_bridge::sync_files_archive_enabled(prefs.enabled);
     }
 
     /// Synchronizes theme, Reduce Transparency, locale, and sidebar presentation into NanoArchive.
     pub fn sync_archive_appearance(&self) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_appearance_sync_cb) {
-            let tiled = self
-                .stores.settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .settings()
-                .preferences
-                .tiled_sidebar;
-            cb(
-                self.effective_dark_theme(),
-                self.effective_reduce_transparency(),
-                self.locale(),
-                tiled,
-            );
-        }
+        let tiled = self
+            .stores.settings_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings()
+            .preferences
+            .tiled_sidebar;
+        crate::features::archive_bridge::sync_archive_appearance(
+            self.effective_dark_theme(),
+            self.effective_reduce_transparency(),
+            self.locale(),
+            tiled,
+        );
     }
 
     /// Stops NanoArchive background services and active temp-edit watchers cleanly.
     pub fn shutdown_archive_services(&self) {
-        if let Some(cb) = OnceLock::get(&self.hooks.archive_shutdown_cb) {
-            cb();
-        }
+        crate::features::archive_bridge::shutdown_archive_services();
     }
 }

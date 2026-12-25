@@ -246,9 +246,8 @@ pub(super) fn widget_settings_body(
                 .hit()
                 .on_press(|st: &mut PopoverState| {
                     emit_action(st, WidgetSettingsAction::Close);
-                    if let Some(cb) = &st.callbacks.on_dismiss {
-                        cb();
-                    }
+                    st.callbacks
+                        .emit_action(crate::popover::PopoverAction::Dismiss);
                 })
                 .motion(Spring::NONE)
                 .child(
@@ -713,9 +712,8 @@ pub(crate) fn emit_action(st: &mut PopoverState, act: WidgetSettingsAction) {
             _ => {}
         }
     }
-    if let Some(cb) = &st.callbacks.on_widget_settings_action {
-        cb(act);
-    }
+    st.callbacks
+        .emit_action(crate::popover::PopoverAction::WidgetSettingsAction(act));
 }
 
 pub(super) fn setting_or<'a>(ws: &'a WidgetSettingsState, key: &str, default: &'a str) -> &'a str {

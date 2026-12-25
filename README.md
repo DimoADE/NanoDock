@@ -224,26 +224,64 @@ Every Nano utility shares NanoDock's pure-Rust `Rune` + `macos-kit` Liquid Glass
 
 ## Workspace Architecture
 
-All 17 Rust crates live under `rune-mac-shell/crates/`:
+All 38 Rust crates live under `rune-mac-shell/crates/`, organized as a strictly acyclic **Tier 0..4 microkernel + 9 optional vertical feature crates** architecture (enforced by `architecture_lints`):
+
+### Tier 0 & Tier 2 — Pure Microkernel Contracts (`#![forbid(unsafe_code)]`, zero Win32/GPU)
+
+| Crate | Tier | Responsibility |
+|---|---|---|
+| `nano-core` | Tier 0 | Pure-Rust shared contracts, runtime signals, formatting, and Pinyin utilities |
+| `nano-config` | Tier 0 | Pure-data configuration schema Single Source of Truth (SSOT) across shell and features |
+| `nano-i18n` | Tier 0 | Four-locale i18n kernel (`zh-CN` / `zh-TW` / `zh-HK` / `en`) and structured user-error translation |
+| `nano-shell-api` | Tier 2 | Microkernel extension trait contracts, typed `AppCommand` bus, and `FeatureRegistry` |
+
+### Tier 1 — Platform Foundation, Optical Engine, Pure UI, Widgets, Island & Domain Engines
 
 | Crate | Responsibility |
 |---|---|
-| `shell-app` | Main executable (`shell-app.exe`), multi-window event loop, OS service hub, icon caches, and CLI |
-| `shell-ui` | Pure declarative Rune UI (`#![forbid(unsafe_code)]`, zero `windows*` dependencies), tokens, springs, and four-locale i18n |
+| `shell-ui` | Pure declarative Rune UI (`#![forbid(unsafe_code)]`, zero `windows*` / `wgpu` deps), tokens, and springs |
+| `shell-gpu-preview` | Offscreen `wgpu` preview renderer for the Optical Lab 2-Pass pipeline decoupled from `shell-ui` |
 | `macos-kit` | Design-system tokens, SF-style vector icons, and reusable Liquid Glass Rune UI components |
 | `macos-optical` | Liquid Glass, Progressive Blur, Conic Wheel, Squircle Icon, and Analytic Dot shaders (`WGSL` + `DXBC`) |
 | `shell-compositor` | DirectComposition `HostBackdrop` glass surfaces, `WM_NCHITTEST` hit-testing, and overlay window styling |
 | `shell-win32` | `ExplorerGuard`, AppBar reservation, window tracking, tray state fusion, icon extraction, and `RNICON01` disk cache |
-| `tray-tap-dll` | Minimal single-thread strictly read-only `Shell_TrayWnd` tap DLL (`tray_tap.dll`) |
 | `shell-widget-ir` | Pure declarative desktop widget IR schema, grid layout types, appearance modes, and boundary sanitization |
 | `shell-widgets` | Sandboxed `rune-script` widget runtime, 11 built-in `.rn` widgets, atomic KV store, and Open-Meteo client |
 | `shell-files` | **NanoFiles** asynchronous filesystem engine, Drop Shelf, file operations queue, and Shell context integration |
 | `shell-search` | **NanoSearch** NTFS/ReFS MFT & USN incremental index, query DSL, Pinyin matcher, and `NSIDX01` snapshots |
-| `nanosearch-svc` | Optional lightweight read-only Windows Service for elevated NTFS/ReFS USN streaming over ACL-protected Named Pipes |
 | `shell-sysmon` | **NanoMonitor** kernel process/hardware sampler, DXGI GPU & port telemetry, inspector, and user-mode governor |
 | `shell-capture` | **NanoShot** multi-monitor DXGI/WGC freeze capture, `tiny-skia` vector annotation, Pin-on-Top, history, and WinRT OCR |
 | `shell-archive` | **NanoArchive** pure-Rust multi-format archive engine, smart extract, codepage detection, AES-256 vault, and Per-User associations |
 | `shell-appmgr` | **NanoAppManager** multi-source app inventory, leftover scanner, quarantine recovery, storage migration, startup, and privacy control |
+| `shell-island-core` | **NanoIsland** v2 pure zero-Win32 domain contracts, event bus, snapshots, alerts, and card provider traits |
+| `shell-island-shelf` | **NanoIsland** File Drop Shelf and persistent rich clipboard history service |
+| `shell-island-mail` | **NanoIsland** multi-account IMAPS IDLE mail monitor, OTP extraction, and Windows Credential Vault |
+| `shell-island-daily` | **NanoIsland** calendar (Feishu/DingTalk/WeCom/CalDAV/EAS/ICS), recurring todos, and health rhythm service |
+| `shell-island-ai` | **NanoIsland** 14-provider AI quota monitor and local AI coding agent watcher |
+| `shell-island-sense` | **NanoIsland** IM micro-alerts, mic/camera privacy indicator, wireless battery, input HUD, and online lyrics service |
+
+### Tier 3 — 9 Vertical Feature Crates (Zero Horizontal Coupling, Optional via Cargo Features)
+
+| Crate | Responsibility |
+|---|---|
+| `feat-archive` | **NanoArchive** vertical feature crate (UI, host controller, IPC, settings contributor, and codec facade) |
+| `feat-appmgr` | **NanoAppManager** vertical feature crate (UI, host controller, settings contributor, and elevated worker facade) |
+| `feat-capture` | **NanoShot** vertical feature crate (capture/recording/stitching/OCR/pin UI, host controllers, and L2 yield events) |
+| `feat-sysmon` | **NanoMonitor** vertical feature crate (telemetry UI, host service, MenuBar telemetry pill provider, and snapshot publisher) |
+| `feat-search` | **NanoSearch** vertical feature crate (search UI, indexer host, `SpotlightProvider`, and directory search service) |
+| `feat-files` | **NanoFiles** vertical feature crate (file manager UI, host controller, hierarchical actions, and L2 command integration) |
+| `feat-widgets` | **Desktop Widgets** vertical feature crate (sandbox runtime host, desktop canvas UI, Smart Stack, and Workshop) |
+| `feat-stage-manager` | **Stage Manager** vertical feature crate (3D perspective FSM, WGC capture, DComp/wgpu overlay, and `MinimizeArbitrator`) |
+| `feat-island` | **NanoIsland** vertical feature crate (`IslandCardPlugin` registry, revision-diff cache, and service plugin adapters) |
+
+### Tier 4 — Thin Assembly Binaries, Services & Bridges
+
+| Crate | Responsibility |
+|---|---|
+| `shell-app` | Main thin assembly executable (`shell-app.exe`), multi-window event loop, OS service hub, and Full/Lite feature wiring |
+| `tray-tap-dll` | Minimal single-thread strictly read-only `Shell_TrayWnd` tap DLL (`tray_tap.dll`) |
+| `nanosearch-svc` | Optional lightweight read-only Windows Service for elevated NTFS/ReFS USN streaming over ACL-protected Named Pipes |
+| `nanodock-bridge` | Lightweight CLI bridge streaming Claude Code / Codex / OpenCode hooks and long-command live activities to NanoIsland |
 | `macos-kit-studio` | Interactive component workbench and optical shader lab (`publish = false`) |
 
 ---
@@ -296,14 +334,23 @@ git submodule update --init --recursive
 Prepare the `rune` submodule and apply the local performance patch (same idempotent script used by CI and Release):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\prepare-rune-submodule.ps1 -InitSubmodules
+powershell -ExecutionPolicy Bypass -File ..\scripts\prepare-rune-submodule.ps1 -InitSubmodules
 ```
 
-Build the release executable (compiles and embeds `tray_tap.dll` automatically):
+Build in **Full** or **Lite** mode (automatically compiles and embeds `tray_tap.dll`):
 
 ```powershell
+# NanoDock Full (default developer build: all 9 vertical feature crates + dev-tooling)
 cargo build --release -p shell-app
+
+# NanoDock Full (end-user release: all 9 vertical feature crates without dev-tooling, trims ~3.5 MB)
+cargo build --release -p shell-app --no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager,feat-island
+
+# NanoDock Lite (lean Liquid Glass desktop shell only: Dock, MenuBar, Control/Notification Center, Launchpad & Spotlight)
+cargo build --release -p shell-app --no-default-features
 ```
+
+You can also compose custom builds with any subset of the 9 `feat-*` Cargo features (for example `--no-default-features --features feat-search,feat-capture`).
 
 Output binary:
 

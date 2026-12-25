@@ -774,19 +774,19 @@ fn emit_dev_action(st: &mut PopoverState, action: WidgetDevAction) {
     {
         inner.wireframe_on = !inner.wireframe_on;
     }
-    if let Some(cb) = &st.callbacks.on_widget_dev_action {
-        cb(action);
-    }
+    st.callbacks
+        .emit_action(crate::popover::PopoverAction::WidgetDevAction(action));
 }
 
 fn emit_override(st: &mut PopoverState, instance_id: u64, ov: WidgetDevOverride) {
     if let PopoverContent::WidgetInspector(inner) = &mut st.content {
         inner.snapshot.active_override = ov.clone();
     }
-    if let Some(cb) = &st.callbacks.on_widget_dev_action {
-        cb(WidgetDevAction::SetOverride {
-            instance_id,
-            override_cfg: ov,
-        });
-    }
+    st.callbacks
+        .emit_action(crate::popover::PopoverAction::WidgetDevAction(
+            WidgetDevAction::SetOverride {
+                instance_id,
+                override_cfg: ov,
+            },
+        ));
 }

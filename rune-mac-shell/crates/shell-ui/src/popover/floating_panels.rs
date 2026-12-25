@@ -249,18 +249,17 @@ mod tests {
 
     #[test]
     fn editor_clicks_persist_only_changed_layouts() {
-        use crate::popover::{PopoverCallbacks, PopoverState, popover_view};
+        use crate::popover::{PopoverAction, PopoverCallbacks, PopoverState, popover_view};
         use rune::{Env, Runtime};
         use std::sync::{Arc, Mutex};
 
         let saves = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&saves);
-        let callbacks = PopoverCallbacks {
-            on_control_layout: Some(Arc::new(move |layout, editing| {
-                sink.lock().unwrap().push((layout, editing));
-            })),
-            ..Default::default()
-        };
+        let callbacks = PopoverCallbacks::from_action(move |action| {
+            if let PopoverAction::UpdateControlLayout { tiles, editing } = action {
+                sink.lock().unwrap().push((tiles, editing));
+            }
+        });
         let mut state =
             PopoverState::new(PopoverContent::ControlCenter(Default::default()), callbacks);
         state.snap_open_settled();

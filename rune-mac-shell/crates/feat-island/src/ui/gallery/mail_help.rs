@@ -14,11 +14,11 @@ use macos_kit::{
 use rune::{El, TextStyle, Tx, col, icon, row, text};
 use shell_island_core::MailProviderKind;
 
-use nano_i18n::UiLocale;
+use nano_i18n::{UiLocale, loc3 as loc};
 use shell_ui::popover::gallery_island::GalleryIslandAction;
 use shell_ui::popover::gallery_window::Gallery;
 
-use super::forms::{catalog_accent_color, loc3 as loc};
+use super::forms::catalog_accent_color;
 
 struct MailSetupGuide {
     title: &'static str,

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { t } from "@/i18n/messages";
 import type { Locale } from "@/lib/locale";
 import { formatStarCount } from "@/lib/releases";
-import { SITE } from "@/lib/site";
+import { SITE, WORKSPACE_CRATES } from "@/lib/site";
 
 export function CommunityStrip({
   locale,
@@ -16,8 +16,8 @@ export function CommunityStrip({
 
   const stats = [
     {
-      value: "17 Crates",
-      label: isZh ? "模块化纯 Rust 工作区架构" : "Modular pure-Rust workspace",
+      value: `${WORKSPACE_CRATES.length} Crates`,
+      label: isZh ? "Tier 0..4 微内核纯 Rust 工作区架构" : "Tier 0..4 microkernel Rust workspace",
     },
     {
       value: "0 fps",

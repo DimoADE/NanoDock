@@ -176,12 +176,11 @@ fn spec_fixed_disabled_items_live_option_alternates_and_shell_actions() {
             title: None,
             items: disabled_items,
         },
-        PopoverCallbacks {
-            on_menu_action: Some(Arc::new(move |id| {
-                fired_cb.lock().unwrap().push(id.to_string());
-            })),
-            ..Default::default()
-        },
+        PopoverCallbacks::from_action(move |action| {
+            if let shell_ui::PopoverAction::MenuAction(id) = action {
+                fired_cb.lock().unwrap().push(id);
+            }
+        }),
     );
     pop.snap_open_settled();
 
@@ -210,13 +209,14 @@ fn spec_fixed_disabled_items_live_option_alternates_and_shell_actions() {
             title: None,
             items: apple_items,
         },
-        PopoverCallbacks {
-            on_menu_action: Some(Arc::new({
-                let f = Arc::clone(&fired);
-                move |id| f.lock().unwrap().push(id.to_string())
-            })),
-            ..Default::default()
-        },
+        PopoverCallbacks::from_action({
+            let f = Arc::clone(&fired);
+            move |action| {
+                if let shell_ui::PopoverAction::MenuAction(id) = action {
+                    f.lock().unwrap().push(id);
+                }
+            }
+        }),
     );
     apple_pop.snap_open_settled();
     let hit_no_alt = apple_pop.hit_test_menu_item_at(40.0, 20.0).expect("row 0");

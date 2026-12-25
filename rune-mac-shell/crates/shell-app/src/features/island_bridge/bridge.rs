@@ -362,15 +362,10 @@ impl IslandHostBridge for ShellRuntimeIslandBridge {
     }
 
     fn trigger_shot_pin_clipboard(&self) -> bool {
-        let Some(rt) = self.upgrade() else {
+        if self.upgrade().is_none() {
             return false;
-        };
-        if let Some(cb) = std::sync::OnceLock::get(&rt.hooks.shot_trigger_cb) {
-            cb(ShotTriggerAction::PinClipboard);
-            true
-        } else {
-            false
         }
+        crate::features::capture_bridge::try_trigger_shot_action(ShotTriggerAction::PinClipboard)
     }
 
     fn refresh_settings_window(&self) {
@@ -392,10 +387,8 @@ impl IslandHostBridge for ShellRuntimeIslandBridge {
     }
 
     fn reload_shortcuts(&self) {
-        if let Some(rt) = self.upgrade()
-            && let Some(cb) = std::sync::OnceLock::get(&rt.hooks.shortcut_reload_cb)
-        {
-            cb();
+        if self.upgrade().is_some() {
+            crate::shortcuts::reload_shortcuts_now();
         }
     }
 

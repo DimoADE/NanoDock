@@ -135,9 +135,11 @@ fn render_sound_output_row(
                     item.is_default = item.id == dev_id;
                 }
             }
-            if let Some(cb) = &state.callbacks.on_select_audio_output {
-                cb(&dev_id);
-            }
+            state
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::SelectAudioOutput(
+                    dev_id.clone(),
+                ));
         })
         .child(
             el().size(24.0, 24.0)

@@ -6,7 +6,7 @@ use macos_kit::icons::MacIcon;
 use macos_kit::tokens::ControlSize;
 use macos_kit::{MacTextStyleExt, MacTheme};
 use nano_config::NanoMonitorPreferences;
-use nano_i18n::UiLocale;
+use nano_i18n::{UiLocale, loc3 as localized_field, localized_on_off};
 use nano_shell_api::{
     AppCommand, SettingsGroup, SettingsNavItem, SettingsRenderCtx, WindowSurfaceKind,
 };
@@ -474,34 +474,6 @@ fn settings_kv_row(label: &str, value: &str, theme: &MacTheme) -> El {
         )
 }
 
-fn localized_on_off(locale: UiLocale, enabled: bool) -> &'static str {
-    match (locale, enabled) {
-        (UiLocale::EnUs, true) => "Enabled",
-        (UiLocale::EnUs, false) => "Disabled",
-        (UiLocale::ZhTw | UiLocale::ZhHk, true) => "已啟用",
-        (UiLocale::ZhTw | UiLocale::ZhHk, false) => "已停用",
-        (UiLocale::ZhCn, true) => "已启用",
-        (UiLocale::ZhCn, false) => "已停用",
-    }
-}
-
 fn localized_pending(locale: UiLocale) -> &'static str {
-    match locale {
-        UiLocale::EnUs => "Updating…",
-        UiLocale::ZhTw | UiLocale::ZhHk => "更新中…",
-        UiLocale::ZhCn => "更新中…",
-    }
-}
-
-fn localized_field(
-    locale: UiLocale,
-    zh_cn: &'static str,
-    zh_hant: &'static str,
-    en_us: &'static str,
-) -> &'static str {
-    match locale {
-        UiLocale::ZhCn => zh_cn,
-        UiLocale::ZhTw | UiLocale::ZhHk => zh_hant,
-        UiLocale::EnUs => en_us,
-    }
+    localized_field(locale, "更新中…", "更新中…", "Updating…")
 }

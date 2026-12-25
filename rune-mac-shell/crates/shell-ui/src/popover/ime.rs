@@ -113,9 +113,11 @@ fn localized(locale: UiLocale, zh_cn: &'static str, zh_tw: &'static str, en: &'s
 }
 
 fn emit_ime_action(state: &mut PopoverState, action_id: &str) {
-    if let Some(cb) = &state.callbacks.on_menu_action {
-        cb(action_id);
-    }
+    state
+        .callbacks
+        .emit_action(crate::popover::PopoverAction::MenuAction(
+            action_id.to_string(),
+        ));
 }
 
 fn render_header(ime: &ImePopoverState, dark: bool, reduce_transparency: bool) -> El {
@@ -489,9 +491,9 @@ fn render_footer(locale: UiLocale, dark: bool) -> El {
                 .hit()
                 .on_press(|state: &mut PopoverState| {
                     emit_ime_action(state, IME_ACTION_OPEN_SETTINGS);
-                    if let Some(dismiss) = &state.callbacks.on_dismiss {
-                        dismiss();
-                    }
+                    state
+                        .callbacks
+                        .emit_action(crate::popover::PopoverAction::Dismiss);
                 })
                 .child(
                     text(label)

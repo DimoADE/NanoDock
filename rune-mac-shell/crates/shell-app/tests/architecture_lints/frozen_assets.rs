@@ -177,3 +177,254 @@ fn redline_vendor_rune_uber_shader_wgsl_unchanged() {
     }
 }
 
+/// Normalizes a unified `git diff` into `(sorted_files, canonical_lf_body)`:
+/// - Normalizes `\r\n` -> `\n` and trims trailing blank lines.
+/// - Canonicalizes `index <old>..<new>[ <mode>]` lines to `index <abbrev>[ <mode>]` so
+///   environment-dependent `core.abbrev` lengths (9 vs 10 hex digits) never cause false positives,
+///   while every `diff --git`, header, hunk range, context line, and `+/-` line is compared verbatim.
+fn normalize_unified_diff(raw: &str) -> (Vec<String>, String) {
+    let lf = raw.replace("\r\n", "\n");
+    let trimmed = lf.trim_end_matches('\n');
+    let mut files = Vec::new();
+    let mut normalized = Vec::new();
+
+    for line in trimmed.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/")
+            && let Some((rel_path, _)) = rest.split_once(" b/")
+        {
+            files.push(rel_path.to_string());
+        }
+
+        if let Some(rest) = line.strip_prefix("index ")
+            && rest.contains("..")
+        {
+            let mut parts = rest.split_whitespace();
+            let _hashes = parts.next();
+            if let Some(mode) = parts.next() {
+                normalized.push(format!("index <abbrev> {mode}"));
+            } else {
+                normalized.push("index <abbrev>".to_string());
+            }
+        } else {
+            normalized.push(line.to_string());
+        }
+    }
+
+    files.sort();
+    files.dedup();
+    (files, normalized.join("\n"))
+}
+
+/// Gate 13: Local changes in `vendor/rune` must stay 100% governed by and identical to root
+/// `vendor-rune-perf.patch` (zero untracked files, identical modified file set, and matching
+/// LF-normalized SHA-256 over all diff headers and hunks).
+#[test]
+fn redline_vendor_rune_diff_matches_perf_patch() {
+    let workspace_root = workspace_crates_dir()
+        .parent()
+        .expect("cargo workspace root")
+        .to_path_buf();
+    let repo_root = workspace_root
+        .parent()
+        .expect("repository root")
+        .to_path_buf();
+
+    let patch_path = repo_root.join("vendor-rune-perf.patch");
+    assert!(
+        patch_path.is_file(),
+        "missing root vendor-rune-perf.patch at {}",
+        patch_path.display()
+    );
+    let patch_raw = fs::read_to_string(&patch_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", patch_path.display()));
+    assert!(
+        !patch_raw.trim().is_empty(),
+        "vendor-rune-perf.patch must be non-empty"
+    );
+    let (patch_files, patch_norm) = normalize_unified_diff(&patch_raw);
+    assert!(
+        !patch_files.is_empty(),
+        "vendor-rune-perf.patch contains no `diff --git` file entries"
+    );
+
+    let vendor_rune = workspace_root.join("vendor").join("rune");
+    let is_git_repo = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&vendor_rune)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
+    if !is_git_repo {
+        return;
+    }
+
+    let status_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&vendor_rune)
+        .args(["status", "--porcelain"])
+        .output()
+        .expect("run git status --porcelain on vendor/rune");
+    assert!(
+        status_out.status.success(),
+        "git status on vendor/rune failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let untracked: Vec<&str> = std::str::from_utf8(&status_out.stdout)
+        .expect("utf-8 git status")
+        .lines()
+        .filter(|l| l.starts_with("?? "))
+        .collect();
+    assert!(
+        untracked.is_empty(),
+        "vendor/rune contains unexpected untracked files: {untracked:?}"
+    );
+
+    let names_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&vendor_rune)
+        .args(["diff", "--name-only"])
+        .output()
+        .expect("run git diff --name-only on vendor/rune");
+    assert!(
+        names_out.status.success(),
+        "git diff --name-only on vendor/rune failed: {}",
+        String::from_utf8_lossy(&names_out.stderr)
+    );
+    let mut actual_files: Vec<String> = String::from_utf8_lossy(&names_out.stdout)
+        .lines()
+        .map(|l| l.trim().replace('\\', "/"))
+        .filter(|l| !l.is_empty())
+        .collect();
+    actual_files.sort();
+    actual_files.dedup();
+    assert_eq!(
+        actual_files, patch_files,
+        "vendor/rune modified files diverge from vendor-rune-perf.patch"
+    );
+
+    let diff_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&vendor_rune)
+        .args(["diff"])
+        .output()
+        .expect("run git diff on vendor/rune");
+    assert!(
+        diff_out.status.success(),
+        "git diff on vendor/rune failed: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let actual_raw = String::from_utf8_lossy(&diff_out.stdout);
+    let (_, actual_norm) = normalize_unified_diff(&actual_raw);
+
+    let actual_sha = lf_normalized_sha256_hex(actual_norm.as_bytes());
+    let patch_sha = lf_normalized_sha256_hex(patch_norm.as_bytes());
+    if actual_sha != patch_sha {
+        let first_diff = actual_norm
+            .lines()
+            .zip(patch_norm.lines())
+            .enumerate()
+            .find(|(_, (a, p))| a != p)
+            .map(|(idx, (a, p))| format!("line {}: actual=`{a}` vs patch=`{p}`", idx + 1))
+            .unwrap_or_else(|| {
+                format!(
+                    "line count mismatch: actual={} vs patch={}",
+                    actual_norm.lines().count(),
+                    patch_norm.lines().count()
+                )
+            });
+        panic!(
+            "vendor/rune diff does not match vendor-rune-perf.patch!\n\
+             actual sha256={actual_sha}\n\
+             patch  sha256={patch_sha}\n\
+             first difference: {first_diff}"
+        );
+    }
+}
+
+/// Gate 14: Workspace version in `rune-mac-shell/Cargo.toml` (`[workspace.package] version`)
+/// must strictly match `website/package.json` (`"version"`) and `website/src/lib/site.ts`
+/// (`fallbackVersion: "v<version>"`).
+#[test]
+fn redline_workspace_and_website_versions_match() {
+    let workspace_root = workspace_crates_dir()
+        .parent()
+        .expect("cargo workspace root")
+        .to_path_buf();
+    let repo_root = workspace_root
+        .parent()
+        .expect("repository root")
+        .to_path_buf();
+
+    let cargo_toml_path = workspace_root.join("Cargo.toml");
+    let cargo_toml = strip_toml_comments(
+        &fs::read_to_string(&cargo_toml_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", cargo_toml_path.display())),
+    );
+    let mut in_workspace_pkg = false;
+    let mut workspace_version: Option<String> = None;
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_workspace_pkg = line == "[workspace.package]";
+            continue;
+        }
+        if in_workspace_pkg
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "version"
+        {
+            workspace_version = Some(val.trim().trim_matches('"').trim_matches('\'').to_string());
+            break;
+        }
+    }
+    let workspace_version = workspace_version
+        .filter(|v| !v.is_empty())
+        .expect("expected non-empty `[workspace.package] version` in rune-mac-shell/Cargo.toml");
+
+    let pkg_json_path = repo_root.join("website").join("package.json");
+    let pkg_json_raw = fs::read_to_string(&pkg_json_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", pkg_json_path.display()));
+    let pkg_json: serde_json::Value = serde_json::from_str(&pkg_json_raw)
+        .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", pkg_json_path.display()));
+    let website_version = pkg_json
+        .get("version")
+        .and_then(|v| v.as_str())
+        .expect("expected string `version` in website/package.json");
+    assert_eq!(
+        website_version, workspace_version,
+        "website/package.json version `{website_version}` != workspace version `{workspace_version}`"
+    );
+
+    let site_ts_path = repo_root
+        .join("website")
+        .join("src")
+        .join("lib")
+        .join("site.ts");
+    let site_ts = fs::read_to_string(&site_ts_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", site_ts_path.display()));
+    let fallback_version = site_ts
+        .lines()
+        .find_map(|raw_line| {
+            let line = raw_line.trim();
+            let rest = line.strip_prefix("fallbackVersion")?;
+            let (_, val) = rest.split_once(':')?;
+            let cleaned = val
+                .trim()
+                .trim_end_matches(',')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned.to_string())
+            }
+        })
+        .expect("expected `fallbackVersion` string in website/src/lib/site.ts");
+
+    let expected_fallback = format!("v{workspace_version}");
+    assert_eq!(
+        fallback_version, expected_fallback,
+        "website/src/lib/site.ts fallbackVersion `{fallback_version}` != `{expected_fallback}`"
+    );
+}
+

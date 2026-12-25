@@ -20,12 +20,11 @@ fn edit(state: &mut PopoverState, change: impl FnOnce(&mut ControlCenterState)) 
     };
     let previous = cc.control_tiles.clone();
     change(cc);
-    if let Some(cb) = &state.callbacks.on_control_layout {
-        cb(
-            (previous != cc.control_tiles).then(|| cc.control_tiles.clone()),
-            cc.editing_controls,
-        );
-    }
+    let tiles = (previous != cc.control_tiles).then(|| cc.control_tiles.clone());
+    let editing = cc.editing_controls;
+    state
+        .callbacks
+        .emit_action(crate::popover::PopoverAction::UpdateControlLayout { tiles, editing });
 }
 
 pub(super) fn edit_button(cc: &ControlCenterState, ctx: &CcThemeContext) -> El {

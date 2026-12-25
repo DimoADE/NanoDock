@@ -122,6 +122,9 @@ pub(super) fn stop_bootstrap_and_teardown_hosts(
             host.detach_all(rt);
         }
     }
+    crate::app::core_hooks::clear_all();
+    crate::shortcuts::clear_shortcut_hooks();
+    crate::settings_window::clear_settings_window_hook();
     drop(teardown_rt);
     drop(hosts);
     replace_listener

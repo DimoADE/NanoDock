@@ -163,6 +163,14 @@ impl UiLocale {
         }
     }
 
+    /// Parses a BCP 47 tag, legacy short code, or endonym case-insensitively, falling back to
+    /// [`UiLocale::ZhCn`] when unrecognized.
+    #[inline]
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Self {
+        Self::from_code(tag).unwrap_or_default()
+    }
+
     /// Negotiates the highest-priority supported [`UiLocale`] from an ordered BCP 47 list
     /// following RFC 4647 preference-list lookup.
     pub fn negotiate_bcp47_list<S: AsRef<str>>(preferred: &[S]) -> Option<Self> {
@@ -317,6 +325,48 @@ impl UiLocale {
                 }
             }
         }
+    }
+}
+
+/// Selects a localized string across all four supported NanoDock locales
+/// (`zh-CN`, `zh-TW`, `zh-HK`, `en-US`).
+#[inline]
+#[must_use]
+pub const fn loc4<'a>(
+    locale: UiLocale,
+    zh_cn: &'a str,
+    zh_tw: &'a str,
+    zh_hk: &'a str,
+    en_us: &'a str,
+) -> &'a str {
+    match locale {
+        UiLocale::ZhCn => zh_cn,
+        UiLocale::ZhTw => zh_tw,
+        UiLocale::ZhHk => zh_hk,
+        UiLocale::EnUs => en_us,
+    }
+}
+
+/// Selects a localized string with shared Traditional Chinese copy (`zh-TW` / `zh-HK`).
+#[inline]
+#[must_use]
+pub const fn loc3<'a>(
+    locale: UiLocale,
+    zh_cn: &'a str,
+    zh_hant: &'a str,
+    en_us: &'a str,
+) -> &'a str {
+    loc4(locale, zh_cn, zh_hant, zh_hant, en_us)
+}
+
+/// Returns the shared localized `"已启用"` / `"已停用"` (`"Enabled"` / `"Disabled"`) status label.
+#[inline]
+#[must_use]
+pub const fn localized_on_off(locale: UiLocale, enabled: bool) -> &'static str {
+    if enabled {
+        loc3(locale, "已启用", "已啟用", "Enabled")
+    } else {
+        loc3(locale, "已停用", "已停用", "Disabled")
     }
 }
 

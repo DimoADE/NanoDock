@@ -381,11 +381,9 @@ impl AppsLauncherController {
         self.close(runtime);
         match action {
             StartMenuAction::OpenFiles => {
-                if runtime.files_preferences().enabled
-                    && let Some(cb) = std::sync::OnceLock::get(&runtime.hooks.open_files_cb)
+                if !runtime.files_preferences().enabled
+                    || crate::features::files_bridge::try_open_files(None).is_err()
                 {
-                    cb(None);
-                } else {
                     crate::os_services::thread_pool::submit_mta(|| {
                         if let Err(err) = shell_win32::open_file_explorer() {
                             log_warn(format!("StartMenu open_file_explorer failed: {err}"));

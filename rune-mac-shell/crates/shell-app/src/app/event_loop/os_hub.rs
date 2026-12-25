@@ -44,7 +44,7 @@ pub(crate) fn start_os_services_hub(
     runtime.set_os_services_hub(Some(Arc::clone(&hub)));
     let weak_runtime = Arc::downgrade(&runtime);
     let weak_pop = Arc::downgrade(&popovers);
-    let _ = runtime.hooks.refresh_service_panels.set(Arc::new(move || {
+    crate::app::core_hooks::set_refresh_service_panels(Arc::new(move || {
         if let (Some(rt), Some(pop)) = (weak_runtime.upgrade(), weak_pop.upgrade()) {
             push_control_center_update_if_open(&rt, &pop);
             push_notification_center_update_if_open(&rt, &pop);

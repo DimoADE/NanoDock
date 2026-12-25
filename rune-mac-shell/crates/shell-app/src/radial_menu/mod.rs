@@ -4,5 +4,4 @@ mod controller;
 mod launch;
 mod window;
 
-pub use controller::RadialMenuController;
-pub use window::radial_menu_window_spec;
+pub use window::{active_radial_controller, radial_menu_window_spec, sync_radial_backdrop};

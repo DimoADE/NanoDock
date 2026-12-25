@@ -222,26 +222,64 @@
 
 ## 工作区架构
 
-全部 17 个 Rust crate 位于 `rune-mac-shell/crates/`：
+全部 38 个 Rust crate 位于 `rune-mac-shell/crates/`，采用严格无环的 **Tier 0..4 微内核 + 9 个可选垂直功能箱** 架构（由 `architecture_lints` 自动红线门禁强制校验）：
+
+### Tier 0 & Tier 2 — 纯微内核契约层（`#![forbid(unsafe_code)]`，零 Win32/GPU 依赖）
+
+| Crate | 层级 | 职责 |
+|---|---|---|
+| `nano-core` | Tier 0 | 纯 Rust 共享契约、运行时信号、格式化与拼音工具 |
+| `nano-config` | Tier 0 | 纯数据配置 Schema 单一真相源（SSOT），统一桌面壳与全部功能箱设置 |
+| `nano-i18n` | Tier 0 | 四语国际化内核（简 / 台 / 港 / EN）与结构化用户错误翻译 |
+| `nano-shell-api` | Tier 2 | 微内核扩展 Trait 契约、强类型 `AppCommand` 指令总线与 `FeatureRegistry` 注册表 |
+
+### Tier 1 — 平台基础设施、光学引擎、纯声明式 UI、小组件、灵动岛与领域引擎
 
 | Crate | 职责 |
 |---|---|
-| `shell-app` | 主程序（`shell-app.exe`）、多窗口事件循环、系统服务总线、图标缓存与命令行入口 |
-| `shell-ui` | 纯声明式 Rune UI 视图层（`#![forbid(unsafe_code)]`，零 `windows*` 依赖）、设计 Token、物理弹簧与四语国际化 |
+| `shell-ui` | 纯声明式 Rune UI 视图层（`#![forbid(unsafe_code)]`，零 `windows*` / `wgpu` 依赖）、设计 Token 与物理弹簧 |
+| `shell-gpu-preview` | 离屏 `wgpu` 光学实验室双通道预览渲染器，与纯 `shell-ui` 彻底解耦 |
 | `macos-kit` | 设计系统 Token、SF 风格矢量图标与可复用 Liquid Glass Rune UI 控件库 |
 | `macos-optical` | Liquid Glass、渐进模糊、圆锥色轮、Squircle 图标与解析圆点着色器（`WGSL` + `DXBC`） |
 | `shell-compositor` | DirectComposition `HostBackdrop` 玻璃表面、`WM_NCHITTEST` 命中测试与浮层窗口样式 |
 | `shell-win32` | `ExplorerGuard`、AppBar 工作区预留、窗口追踪、托盘状态融合、高 DPI 图标提取与 `RNICON01` 磁盘缓存 |
-| `tray-tap-dll` | 极简单线程严格只读 `Shell_TrayWnd` 托盘监听 DLL（`tray_tap.dll`） |
 | `shell-widget-ir` | 纯声明式桌面小组件 IR 模型、布局网格类型、外观模式与边界消毒 |
 | `shell-widgets` | `rune-script` 沙盒小组件运行时、11 款内置 `.rn` 脚本、原子 KV 存储与 Open-Meteo 客户端 |
 | `shell-files` | **NanoFiles** 异步文件系统引擎、暂存架、文件操作队列与系统 Shell 菜单集成 |
 | `shell-search` | **NanoSearch** NTFS/ReFS MFT 与 USN 增量索引、查询 DSL、拼音匹配与 `NSIDX01` 快照 |
-| `nanosearch-svc` | 可选极简只读提权 Windows 服务，通过带严格 ACL 的本地 Named Pipe 流式推送 USN 变更 |
 | `shell-sysmon` | **NanoMonitor** 内核级进程/硬件遥测采样器、DXGI GPU 与端口查询、进程检视器与用户态调度器 |
 | `shell-capture` | **NanoShot** 多屏 DXGI/WGC 冻结抓屏、`tiny-skia` 矢量标注、置顶贴图、编辑历史与 WinRT 离线 OCR |
 | `shell-archive` | **NanoArchive** 纯 Rust 多格式归档内核、智能解压、防乱码检测、AES-256 密码本与系统关联 |
 | `shell-appmgr` | **NanoAppManager** 多源应用图谱、卸载残余扫描、隔离区回滚、数据搬家、自启与隐私权限治理 |
+| `shell-island-core` | **NanoIsland** v2 纯零 Win32 领域契约、事件总线、快照、微提醒与卡片提供者 Trait |
+| `shell-island-shelf` | **NanoIsland** 拖拽暂存架与富剪贴板历史持久化服务 |
+| `shell-island-mail` | **NanoIsland** 多账号 IMAPS IDLE 邮件监听、中英文验证码提取与 Windows 凭据保管库 |
+| `shell-island-daily` | **NanoIsland** 日程（飞书/钉钉/企微/CalDAV/EAS/ICS）、重复待办与健康节律提醒服务 |
+| `shell-island-ai` | **NanoIsland** 14 平台 AI 额度监控与本地 AI 编程 Agent 状态感知服务 |
+| `shell-island-sense` | **NanoIsland** IM 微提醒、麦克风/摄像头隐私指示器、外设电量、输入法 HUD 与在线歌词服务 |
+
+### Tier 3 — 9 个垂直功能箱（零横向耦合，通过 Cargo Features 自由插拔）
+
+| Crate | 职责 |
+|---|---|
+| `feat-archive` | **NanoArchive** 垂直功能箱（UI、宿主控制器、IPC、设置贡献者与编解码门面） |
+| `feat-appmgr` | **NanoAppManager** 垂直功能箱（UI、宿主控制器、设置贡献者与提权清理门面） |
+| `feat-capture` | **NanoShot** 垂直功能箱（截图/录屏/长图/OCR/贴图 UI、宿主控制器与 L2 避让事件） |
+| `feat-sysmon` | **NanoMonitor** 垂直功能箱（遥测 UI、宿主服务、菜单栏遥测胶囊提供者与快照发布器） |
+| `feat-search` | **NanoSearch** 垂直功能箱（搜索 UI、索引宿主、`SpotlightProvider` 与目录检索服务） |
+| `feat-files` | **NanoFiles** 垂直功能箱（文件管理器 UI、宿主控制器、分层操作与 L2 压缩/搜索联动） |
+| `feat-widgets` | **桌面小组件** 垂直功能箱（沙盒运行时宿主、桌面画布 UI、智能叠放与创意工坊） |
+| `feat-stage-manager` | **台前调度** 垂直功能箱（3D 透视状态机、WGC 捕获、DComp/wgpu 浮层宿主与 `MinimizeArbitrator`） |
+| `feat-island` | **NanoIsland** 垂直功能箱（`IslandCardPlugin` 注册表、差分快照缓存与内置服务插件适配器） |
+
+### Tier 4 — 薄装配主程序、系统服务与桥接工具
+
+| Crate | 职责 |
+|---|---|
+| `shell-app` | 主程序薄装配层（`shell-app.exe`）、多窗口事件循环、系统服务总线与 Full / Lite 双形态装配 |
+| `tray-tap-dll` | 极简单线程严格只读 `Shell_TrayWnd` 托盘监听 DLL（`tray_tap.dll`） |
+| `nanosearch-svc` | 可选极简只读提权 Windows 服务，通过带严格 ACL 的本地 Named Pipe 流式推送 USN 变更 |
+| `nanodock-bridge` | 轻量 CLI 桥接工具，将 Claude Code / Codex / OpenCode 钩子与长命令实时活动推送至 NanoIsland |
 | `macos-kit-studio` | 交互式组件工作台与光学着色器实验室（`publish = false`） |
 
 ---
@@ -294,14 +332,23 @@ git submodule update --init --recursive
 准备 `rune` 子模块与应用本地性能补丁（与 CI / Release 流程保持一致，支持重复执行）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\prepare-rune-submodule.ps1 -InitSubmodules
+powershell -ExecutionPolicy Bypass -File ..\scripts\prepare-rune-submodule.ps1 -InitSubmodules
 ```
 
-编译 Release 主程序（自动编译并内嵌 `tray_tap.dll`）：
+支持 **Full 全功能版** 与 **Lite 极简桌面壳版** 双形态构建（自动编译并内嵌 `tray_tap.dll`）：
 
 ```powershell
+# NanoDock Full（默认开发构建：全部 9 个垂直功能箱 + dev-tooling）
 cargo build --release -p shell-app
+
+# NanoDock Full（面向最终用户的 Release 构建：全部 9 个垂直功能箱，剔除 dev-tooling，体积缩减约 3.5 MB）
+cargo build --release -p shell-app --no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager,feat-island
+
+# NanoDock Lite（极简 Liquid Glass 桌面壳：仅保留 Dock、菜单栏、控制/通知中心、启动台与 Spotlight）
+cargo build --release -p shell-app --no-default-features
 ```
+
+亦可按需自由组合任意 `feat-*` 功能箱（例如 `--no-default-features --features feat-search,feat-capture`）。
 
 构建产物位置：
 

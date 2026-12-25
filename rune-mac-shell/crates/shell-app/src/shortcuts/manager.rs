@@ -1,7 +1,7 @@
 //! Global shortcut registration, conflict/occupancy detection, and middle-wheel hold capture.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use shell_compositor::{
     CompositorHotkeySpec, GlobalHotkeyGuard, HOTKEY_MOD_NOREPEAT,
@@ -500,13 +500,13 @@ impl ShortcutManager {
             if rec_slot.load(Ordering::Acquire) != RECORDING_NONE {
                 return;
             }
-            if let Some(rt) = rt_w.upgrade() {
+            if rt_w.upgrade().is_some() {
                 shell_win32::log_info("[NanoFiles] Win+E dispatched");
                 allow_set_foreground_window_any();
-                if !shell_win32::folder_handler::queue_win_e()
-                    && let Some(open) = std::sync::OnceLock::get(&rt.hooks.open_shell_folder_cb)
-                {
-                    open(shell_win32::folder_handler::FolderOpen::NewWindow);
+                if !shell_win32::folder_handler::queue_win_e() {
+                    let _ = crate::features::files_bridge::open_shell_folder(
+                        shell_win32::folder_handler::FolderOpen::NewWindow,
+                    );
                 }
             }
         })) {
@@ -627,7 +627,66 @@ impl ShortcutManager {
     }
 }
 
-/// Bootstraps the global shortcut manager after Frame 0 and attaches its callbacks onto `runtime`.
+type ShortcutStatusesFn =
+    Arc<dyn Fn() -> Option<[ShortcutStatus; SHORTCUT_ACTION_COUNT]> + Send + Sync>;
+type ShortcutRecordingFn = Arc<dyn Fn(Option<usize>) + Send + Sync>;
+
+struct ShortcutHooks {
+    reload: Option<crate::state::SurfaceWakeFn>,
+    statuses: Option<ShortcutStatusesFn>,
+    recording: Option<ShortcutRecordingFn>,
+}
+
+static SHORTCUT_HOOKS: RwLock<ShortcutHooks> = RwLock::new(ShortcutHooks {
+    reload: None,
+    statuses: None,
+    recording: None,
+});
+
+/// Reloads live global shortcut registrations from the persisted `ShellSettingsStore`.
+pub fn reload_shortcuts_now() {
+    let cb = SHORTCUT_HOOKS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .reload
+        .clone();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+/// Queries live global shortcut registration statuses if `ShortcutManager` is currently active.
+#[must_use]
+pub fn shortcut_statuses_now() -> Option<[ShortcutStatus; SHORTCUT_ACTION_COUNT]> {
+    let cb = SHORTCUT_HOOKS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .statuses
+        .clone()?;
+    cb()
+}
+
+/// Notifies `ShortcutManager` whether Settings is actively recording a shortcut binding.
+pub fn set_shortcut_recording_now(action: Option<usize>) {
+    let cb = SHORTCUT_HOOKS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .recording
+        .clone();
+    if let Some(cb) = cb {
+        cb(action);
+    }
+}
+
+/// Clears global shortcut hooks on deterministic shell teardown.
+pub fn clear_shortcut_hooks() {
+    let mut guard = SHORTCUT_HOOKS.write().unwrap_or_else(|e| e.into_inner());
+    guard.reload = None;
+    guard.statuses = None;
+    guard.recording = None;
+}
+
+/// Bootstraps the global shortcut manager after Frame 0 and registers its strongly-typed hooks.
 pub fn bootstrap_shortcuts(
     runtime: &Arc<ShellRuntime>,
     popovers: &Arc<Mutex<PopoverController>>,
@@ -639,24 +698,24 @@ pub fn bootstrap_shortcuts(
     }
     let mgr = ShortcutManager::start(runtime, popovers, spotlight);
     let mgr_reload = Arc::downgrade(&mgr);
-    let _ = runtime.hooks.shortcut_reload_cb.set(Arc::new(move || {
-        if let Some(m) = mgr_reload.upgrade() {
-            m.reload_from_runtime();
-        }
-    }));
     let mgr_status = Arc::downgrade(&mgr);
-    let _ = runtime.hooks.shortcut_statuses_cb.set(Arc::new(move || {
-        mgr_status
-            .upgrade()
-            .map(|m| m.statuses_snapshot())
-            .unwrap_or_else(empty_statuses)
-    }));
     let mgr_rec = Arc::downgrade(&mgr);
-    let _ = runtime.hooks.shortcut_recording_cb.set(Arc::new(move |action| {
-        if let Some(m) = mgr_rec.upgrade() {
-            m.set_recording_action(action);
-        }
-    }));
+    {
+        let mut guard = SHORTCUT_HOOKS.write().unwrap_or_else(|e| e.into_inner());
+        guard.reload = Some(Arc::new(move || {
+            if let Some(m) = mgr_reload.upgrade() {
+                m.reload_from_runtime();
+            }
+        }));
+        guard.statuses = Some(Arc::new(move || {
+            mgr_status.upgrade().map(|m| m.statuses_snapshot())
+        }));
+        guard.recording = Some(Arc::new(move |action| {
+            if let Some(m) = mgr_rec.upgrade() {
+                m.set_recording_action(action);
+            }
+        }));
+    }
     runtime.refresh_settings_window();
     mgr
 }
