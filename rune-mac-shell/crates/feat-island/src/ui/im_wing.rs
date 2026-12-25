@@ -17,6 +17,7 @@ use shell_ui::colors::IslandPalette;
 
 use super::capsule::island_surface_chrome_with_blur;
 use super::host_handlers::{island_hover, island_press};
+use super::motion_effects::{apply_island_press, im_wing_transition};
 use nano_i18n::island::loc4;
 use super::model::{
     ISLAND_IM_WING_EXPANDED_W_DIP, ISLAND_IM_WING_GAP_DIP, ISLAND_PAGE_MESSAGES, IslandAlign,
@@ -118,7 +119,7 @@ pub(crate) fn compute_im_wing_rect_dip(
         return Some([x, y, w, h]);
     }
 
-    let expanded = s.phase == IslandPhase::Expanded || s.expand_progress.value() > 0.35;
+    let (_, _, expanded) = im_wing_transition(s, false)?;
     let on_left = s.config.horizontal_align == IslandAlign::Right;
 
     if expanded {
@@ -178,28 +179,28 @@ fn render_compact_wing_inner(
     let mut icons = row().gap(3.0).center_y();
     for (idx, &(kind, _, _, hwnd)) in apps.iter().take(2).enumerate() {
         let btn_label = format!("{open_prefix} {}", kind.display_name());
-        icons = icons.child(
-            el().key(format!("island-im-wing-icon-{idx}"))
-                .role("button")
-                .label(btn_label)
-                .size(18.0, 18.0)
-                .radius(5.0)
-                .hover(palette.pill_button_bg)
-                .center()
-                .hit()
-                .on_press(island_press(move |state, tx| {
-                    if state.callbacks.on_hub_action.is_none() {
-                        let _ = state.expand_to_page(ISLAND_PAGE_MESSAGES);
-                    } else {
-                        state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
-                            app: kind,
-                            hwnd,
-                        }));
-                    }
-                    tx.wake_after(Duration::ZERO);
-                }))
-                .child(render_im_app_icon(kind, s.im_app_icons.get(&kind), 16.0, 4.5)),
-        );
+        let btn = el()
+            .key(format!("island-im-wing-icon-{idx}"))
+            .role("button")
+            .label(btn_label)
+            .size(18.0, 18.0)
+            .radius(5.0)
+            .hover(palette.pill_button_bg)
+            .center()
+            .hit()
+            .on_press(island_press(move |state, tx| {
+                if state.callbacks.on_hub_action.is_none() {
+                    let _ = state.expand_to_page(ISLAND_PAGE_MESSAGES);
+                } else {
+                    state.dispatch_hub_action(IslandAction::Sense(SenseAction::FocusImApp {
+                        app: kind,
+                        hwnd,
+                    }));
+                }
+                tx.wake_after(Duration::ZERO);
+            }))
+            .child(render_im_app_icon(kind, s.im_app_icons.get(&kind), 16.0, 4.5));
+        icons = icons.child(apply_island_press(btn, s));
     }
     row()
         .key("island-im-wing-compact-inner")
@@ -274,7 +275,7 @@ fn render_vertical_wing_inner(
                     .color(palette.text_primary)
                     .motion(Spring::NONE),
             );
-        stack = stack.child(item);
+        stack = stack.child(apply_island_press(item, s));
     }
     stack
 }
@@ -288,8 +289,12 @@ pub fn render_im_side_wing(
     let [x, y, w, h] = wing_rect;
     let apps = unread_im_app_entries(s);
     let total = total_im_unread(s);
-    let is_vertical_wing =
-        s.config.dock_mode.is_vertical() || s.phase == IslandPhase::Expanded || h > w * 1.1;
+    let (wing_opacity, wing_scale, is_vertical_wing) =
+        im_wing_transition(s, s.config.dock_mode.is_vertical()).unwrap_or((
+            1.0,
+            1.0,
+            s.config.dock_mode.is_vertical() || s.phase == IslandPhase::Expanded || h > w * 1.1,
+        ));
     let radius = if is_vertical_wing {
         (w * 0.5).min(16.0)
     } else {
@@ -314,6 +319,9 @@ pub fn render_im_side_wing(
         .label(a11y_label)
         .absolute(x, y)
         .size(w.max(1.0), h.max(1.0))
+        .origin(0.5, 0.5)
+        .scale(wing_scale)
+        .opacity(wing_opacity)
         .motion(Spring::NONE)
         .hit()
         .on_hover_change_handler(island_hover(|state, inside, tx| {

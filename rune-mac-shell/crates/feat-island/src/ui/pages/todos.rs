@@ -13,6 +13,7 @@ use shell_island_core::{DailyAction, IslandAction, TodoItem, TodoRepeatRule};
 use shell_ui::colors::IslandPalette;
 use nano_i18n::UiLocale;
 use nano_i18n::island::loc4;
+use crate::ui::motion_effects::apply_island_press;
 use crate::ui::state::NanoIslandState;
 
 use super::{edit_todo_draft, press_hub_action, submit_todo_draft, wheel_scroll_list};
@@ -154,10 +155,15 @@ fn render_top_summary_bar(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let locale = s.locale;
     let total = snap.todos.len();
     let done = snap.todos.iter().filter(|t| t.completed).count();
-    let ratio = if total > 0 {
+    let raw_ratio = if total > 0 {
         (done as f32 / total as f32).clamp(0.0, 1.0)
     } else {
         0.0
+    };
+    let ratio = if !s.reduce_motion && s.fx.todo_ratio_initialized {
+        s.fx.todo_ratio_spring.value().clamp(0.0, 1.0)
+    } else {
+        raw_ratio
     };
 
     row()
@@ -188,10 +194,9 @@ fn render_top_summary_bar(s: &NanoIslandState, palette: &IslandPalette) -> El {
         .child(render_progress_bar(ratio, palette))
         .child(spacer())
         .child(render_sort_pills(snap.todo_sort_mode, locale, palette))
-        .child(render_focus_dnd_toggle(
-            snap.health.focus_dnd_active,
-            locale,
-            palette,
+        .child(apply_island_press(
+            render_focus_dnd_toggle(snap.health.focus_dnd_active, locale, palette),
+            s,
         ))
 }
 

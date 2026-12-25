@@ -16,6 +16,7 @@ use shell_ui::colors::IslandPalette;
 use nano_i18n::UiLocale;
 
 use super::host_handlers::{island_drag, island_hover, island_press};
+use super::motion_effects::apply_island_press;
 use super::state::{IslandPhase, NanoIslandState};
 
 /// Returns `true` when `s.hub.active_alert` holds a high-priority banner (such as an OTP
@@ -147,10 +148,12 @@ fn attach_floating_alert_gestures(shell: El, s: &NanoIslandState, alert_id: Stri
             match d.phase {
                 Phase::Down => {
                     state.alert_drag_offset_x = 0.0;
+                    state.alert_drag_spring.snap(0.0);
                 }
                 Phase::Move => {
                     state.alert_drag_offset_x =
                         (state.alert_drag_offset_x + d.dx).clamp(-180.0, 180.0);
+                    state.alert_drag_spring.snap(state.alert_drag_offset_x);
                     tx.wake_after(std::time::Duration::ZERO);
                 }
                 Phase::Up => {
@@ -158,8 +161,12 @@ fn attach_floating_alert_gestures(shell: El, s: &NanoIslandState, alert_id: Stri
                         && state.alert_drag_offset_x.abs() >= ISLAND_ALERT_SWIPE_DISMISS_DIP
                     {
                         state.dispatch_hub_action(IslandAction::DismissAlert(alert_id.clone()));
-                    } else {
+                    } else if state.reduce_motion {
                         state.alert_drag_offset_x = 0.0;
+                        state.alert_drag_spring.snap(0.0);
+                    } else {
+                        state.alert_drag_spring.snap(state.alert_drag_offset_x);
+                        state.alert_drag_spring.set_target(0.0);
                     }
                     tx.wake_after(std::time::Duration::ZERO);
                 }
@@ -167,15 +174,27 @@ fn attach_floating_alert_gestures(shell: El, s: &NanoIslandState, alert_id: Stri
         }))
 }
 
-fn dismiss_button(alert_id: String, locale: UiLocale, palette: &IslandPalette) -> El {
-    el().key("island-alert-dismiss").role("button").label(copy_label(locale, 0))
-        .size(22.0, 22.0).radius(11.0).hover(palette.pill_button_bg)
-        .center().hit()
+fn dismiss_button(
+    s: &NanoIslandState,
+    alert_id: String,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
+    let btn = el()
+        .key("island-alert-dismiss")
+        .role("button")
+        .label(copy_label(locale, 0))
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .hover(palette.pill_button_bg)
+        .center()
+        .hit()
         .on_press(island_press(move |state, tx| {
             state.dispatch_hub_action(IslandAction::DismissAlert(alert_id.clone()));
             tx.wake_after(std::time::Duration::ZERO);
         }))
-        .child(icon(&MacIcon::XMARK, 11.0).color(palette.text_secondary))
+        .child(icon(&MacIcon::XMARK, 11.0).color(palette.text_secondary));
+    apply_island_press(btn, s)
 }
 
 fn action_cue(label: String, glyph: Option<&'static Icon>, accent: Color) -> El {
@@ -289,8 +308,8 @@ fn render_otp_banner(
 
     let embedded = s.phase == IslandPhase::Expanded;
     banner_shell("island-banner-otp", embedded, accent.alpha(0.65), 18.0, effective_surface_dark(s), palette)
-        .child(clickable_body)
-        .child(dismiss_button(alert.id.clone(), s.locale, palette))
+        .child(apply_island_press(clickable_body, s))
+        .child(dismiss_button(s, alert.id.clone(), s.locale, palette))
 }
 
 /// Concise CapsLock / IME micro-capsule HUD.
@@ -330,7 +349,7 @@ fn render_input_hud_pill(
                     .truncate().motion(Spring::NONE),
             );
     }
-    pill.child(dismiss_button(alert.id.clone(), s.locale, palette))
+    pill.child(dismiss_button(s, alert.id.clone(), s.locale, palette))
 }
 
 struct AlertVisual {
@@ -373,7 +392,7 @@ fn render_standard_alert(
 ) -> El {
     let vis = alert_visual(s, alert.kind, palette);
     let pulse_a = if vis.pulse_lamp && !s.reduce_motion {
-        0.50 + 0.50 * (s.waveform_phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0)
+        0.50 + 0.50 * (s.alert_pulse_phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0)
     } else {
         1.0
     };
@@ -431,7 +450,7 @@ fn render_standard_alert(
     }
 
     if embedded {
-        shell.child(dismiss_button(alert.id.clone(), s.locale, palette))
+        shell.child(dismiss_button(s, alert.id.clone(), s.locale, palette))
     } else {
         let host = el()
             .key("island-alert-floating-host")

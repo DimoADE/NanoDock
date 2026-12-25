@@ -13,6 +13,7 @@ pub(crate) mod host_handlers;
 pub mod im_wing;
 pub mod model;
 mod motion;
+pub(crate) mod motion_effects;
 pub mod overlays;
 pub mod pages;
 pub mod resident_bar;

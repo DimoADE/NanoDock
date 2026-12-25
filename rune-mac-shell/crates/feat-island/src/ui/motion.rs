@@ -59,50 +59,100 @@ impl std::fmt::Debug for IslandLiveMotion {
     }
 }
 
-pub(super) const ISLAND_EXPAND_RESPONSE_S: f32 = 0.34;
-pub(super) const ISLAND_EXPAND_DAMPING: f32 = 0.78;
-pub(super) const ISLAND_COLLAPSE_RESPONSE_S: f32 = 0.24;
-pub(super) const ISLAND_COLLAPSE_DAMPING: f32 = 0.92;
+pub(super) const ISLAND_EXPAND_RESPONSE_S: f32 = 0.30;
+pub(super) const ISLAND_EXPAND_DAMPING: f32 = 0.72;
+pub(super) const ISLAND_EXPAND_H_RESPONSE_S: f32 = 0.37;
+pub(super) const ISLAND_EXPAND_H_DAMPING: f32 = 0.75;
+pub(super) const ISLAND_COLLAPSE_RESPONSE_S: f32 = 0.19;
+pub(super) const ISLAND_COLLAPSE_DAMPING: f32 = 1.00;
+pub(super) const ISLAND_SWELL_RESPONSE_S: f32 = 0.22;
+pub(super) const ISLAND_SWELL_DAMPING: f32 = 0.80;
+pub(super) const ISLAND_ALERT_REVEAL_RESPONSE_S: f32 = 0.26;
+pub(super) const ISLAND_ALERT_REVEAL_DAMPING: f32 = 0.80;
+pub(super) const ISLAND_ALERT_DRAG_RESPONSE_S: f32 = 0.22;
+pub(super) const ISLAND_ALERT_DRAG_DAMPING: f32 = 0.82;
 pub(super) const ISLAND_REVEAL_RESPONSE_S: f32 = 0.30;
 pub(super) const ISLAND_REVEAL_DAMPING: f32 = 0.78;
-pub(super) const ISLAND_HIDE_RESPONSE_S: f32 = 0.24;
-pub(super) const ISLAND_HIDE_DAMPING: f32 = 0.94;
+pub(super) const ISLAND_HIDE_RESPONSE_S: f32 = 0.22;
+pub(super) const ISLAND_HIDE_DAMPING: f32 = 1.00;
 pub(super) const ISLAND_BRIDGE_RESPONSE_S: f32 = 0.16;
 pub(super) const ISLAND_REDUCE_MOTION_FADE_RESPONSE_S: f32 = 0.024;
 pub(super) const ISLAND_DETACH_SPRING_RESPONSE_S: f32 = 0.34;
 pub(super) const ISLAND_DETACH_SPRING_DAMPING: f32 = 0.86;
 
 impl NanoIslandState {
-    /// Returns `true` while expand/collapse, edge-reveal, or elastic compact-width springs are in motion.
+    /// Returns `true` while expand/collapse, hover-swell, edge-reveal, drag-physics, or elastic
+    /// compact-width springs are in motion.
     #[inline]
     pub fn is_bounds_animating(&self) -> bool {
         self.expand_progress.is_animating()
+            || self.expand_height_progress.is_animating()
+            || self.hover_swell.is_animating()
             || self.edge_reveal.is_animating()
             || self.compact_width_spring.is_animating()
+            || self.fx.drag_physics.is_animating()
     }
 
     #[inline]
     pub(super) fn has_animating_springs(&self) -> bool {
-        self.expand_progress.is_animating()
-            || self.edge_reveal.is_animating()
+        self.is_bounds_animating()
             || self.bridge_opacity.is_animating()
-            || self.compact_width_spring.is_animating()
+            || self.alert_reveal.is_animating()
+            || self.alert_drag_spring.is_animating()
+            || self.fx.is_animating()
             || self
                 .bridge_drag
                 .as_ref()
                 .is_some_and(|d| d.spring.x.is_animating() || d.spring.y.is_animating())
     }
 
+    /// Returns the effective vertical expand progress, keeping full backwards compatibility when
+    /// tests or headless scene builders snap `expand_progress` directly without touching
+    /// `expand_height_progress`.
+    #[inline]
+    pub(crate) fn effective_expand_height_t(&self) -> f32 {
+        if !self.expand_progress.is_animating()
+            && !self.expand_height_progress.is_animating()
+            && (self.expand_progress.value() - self.expand_height_progress.value()).abs() > 0.01
+        {
+            return self.expand_progress.value();
+        }
+        self.expand_height_progress.value()
+    }
+
     pub(super) fn apply_expand_target(&mut self, target: f32) {
+        // Keep height spring aligned if external code snapped `expand_progress` directly.
+        if !self.expand_progress.is_animating()
+            && !self.expand_height_progress.is_animating()
+            && (self.expand_progress.value() - self.expand_height_progress.value()).abs() > 0.01
+        {
+            self.expand_height_progress.snap(self.expand_progress.value());
+        }
         if target > 0.5 {
             self.expand_progress
                 .set_apple_params(ISLAND_EXPAND_RESPONSE_S, ISLAND_EXPAND_DAMPING);
+            self.expand_height_progress
+                .set_apple_params(ISLAND_EXPAND_H_RESPONSE_S, ISLAND_EXPAND_H_DAMPING);
         } else {
             self.expand_progress
+                .set_apple_params(ISLAND_COLLAPSE_RESPONSE_S, ISLAND_COLLAPSE_DAMPING);
+            self.expand_height_progress
                 .set_apple_params(ISLAND_COLLAPSE_RESPONSE_S, ISLAND_COLLAPSE_DAMPING);
         }
         self.expand_progress
             .set_target_with_motion(target, self.reduce_motion);
+        self.expand_height_progress
+            .set_target_with_motion(target, self.reduce_motion);
+    }
+
+    pub(super) fn apply_hover_swell_target(&mut self, target: f32) {
+        self.hover_swell
+            .set_apple_params(ISLAND_SWELL_RESPONSE_S, ISLAND_SWELL_DAMPING);
+        if self.reduce_motion {
+            self.hover_swell.snap(0.0);
+        } else {
+            self.hover_swell.set_target(target.clamp(0.0, 1.0));
+        }
     }
 
     pub(super) fn apply_edge_reveal_target(&mut self, target: f32) {
@@ -141,7 +191,13 @@ impl NanoIslandState {
                     && self.bridge_drag.is_none()
                 {
                     self.expand_grace_secs = 0.28;
+                    self.apply_hover_swell_target(0.0);
                     structure_changed |= self.set_phase(IslandPhase::Expanded);
+                    let pages = self.available_page_ids();
+                    let active_idx = self.active_page_index();
+                    self.fx
+                        .pagination_dots
+                        .sync_targets(pages.len(), active_idx, true);
                     self.apply_expand_target(1.0);
                 }
             }
@@ -242,6 +298,7 @@ impl NanoIslandState {
                     if *rem <= 0.0 {
                         self.resident_rotation_epoch =
                             self.resident_rotation_epoch.wrapping_add(1);
+                        self.fx.resident_rotate_fade.trigger(self.reduce_motion);
                         *rem = ISLAND_RESIDENT_ROTATE_SECS;
                         return true;
                     }
@@ -377,8 +434,11 @@ impl NanoIslandState {
         let prev_rect = self.current_capsule_rect_dip(cw, ch);
         let prev_hidden = is_hidden_edge_strip_active(self);
         let prev_topo = MorphTopology::of(self, prev_rect[2], prev_rect[3]);
-        let prev_morph_animating =
-            self.expand_progress.is_animating() || self.edge_reveal.is_animating();
+        let prev_morph_animating = self.expand_progress.is_animating()
+            || self.expand_height_progress.is_animating()
+            || self.hover_swell.is_animating()
+            || self.edge_reveal.is_animating()
+            || self.fx.drag_physics.is_animating();
 
         let mut morph_moved = false;
         if self.expand_progress.is_animating() {
@@ -387,6 +447,21 @@ impl NanoIslandState {
             morph_moved |= (self.expand_progress.value() - prev).abs() > 1e-4;
             needs_frame |= self.expand_progress.is_animating();
         }
+        if self.expand_height_progress.is_animating() {
+            let prev = self.expand_height_progress.value();
+            self.expand_height_progress.step_with_motion(dt, rm);
+            morph_moved |= (self.expand_height_progress.value() - prev).abs() > 1e-4;
+            needs_frame |= self.expand_height_progress.is_animating();
+        }
+        if self.hover_swell.is_animating() {
+            let prev = self.hover_swell.value();
+            self.hover_swell.step_with_motion(dt, rm);
+            morph_moved |= (self.hover_swell.value() - prev).abs() > 1e-4;
+            needs_frame |= self.hover_swell.is_animating();
+        }
+        let (drag_anim, drag_moved) = self.fx.drag_physics.step(dt, rm);
+        morph_moved |= drag_moved;
+        needs_frame |= drag_anim;
         if self.edge_reveal.is_animating() {
             let prev = self.edge_reveal.value();
             self.edge_reveal.step_with_motion(dt, rm);
@@ -399,6 +474,9 @@ impl NanoIslandState {
             structure_changed |= (self.bridge_opacity.value() - prev).abs() > 1e-4;
             needs_frame |= self.bridge_opacity.is_animating();
         }
+        let (fx_frame, fx_changed) = self.step_secondary_effects(dt, rm);
+        needs_frame |= fx_frame;
+        structure_changed |= fx_changed;
         let desired_w = super::resident_bar::desired_compact_width_dip(self);
         if (self.compact_width_spring.target - desired_w).abs() > 0.25 {
             self.compact_width_spring
@@ -419,8 +497,11 @@ impl NanoIslandState {
             let next_hidden = is_hidden_edge_strip_active(self);
             let next_topo = MorphTopology::of(self, next_rect[2], next_rect[3]);
             let next_corner_r = self.capsule_corner_radius_dip(next_rect);
-            let next_morph_animating =
-                self.expand_progress.is_animating() || self.edge_reveal.is_animating();
+            let next_morph_animating = self.expand_progress.is_animating()
+                || self.expand_height_progress.is_animating()
+                || self.hover_swell.is_animating()
+                || self.edge_reveal.is_animating()
+                || self.fx.drag_physics.is_animating();
             let radius_step = (next_corner_r - self.live_motion.last_built_corner_r).abs() >= 1.25;
             let needs_morph_rebuild = prev_hidden != next_hidden
                 || prev_topo != next_topo
@@ -439,6 +520,26 @@ impl NanoIslandState {
 
         let (b_frame, b_changed) = self.step_bridge_auto_anim(dt, rm);
         (needs_frame || b_frame, structure_changed || b_changed)
+    }
+
+    fn step_secondary_effects(&mut self, dt: f32, rm: bool) -> (bool, bool) {
+        let mut needs_frame = false;
+        let mut changed = false;
+        if self.alert_reveal.is_animating() {
+            let prev = self.alert_reveal.value();
+            self.alert_reveal.step_with_motion(dt, rm);
+            changed |= (self.alert_reveal.value() - prev).abs() > 1e-4;
+            needs_frame |= self.alert_reveal.is_animating();
+        }
+        if self.alert_drag_spring.is_animating() {
+            let prev = self.alert_drag_spring.value();
+            self.alert_drag_spring.step_with_motion(dt, rm);
+            self.alert_drag_offset_x = self.alert_drag_spring.value();
+            changed |= (self.alert_drag_offset_x - prev).abs() > 0.05;
+            needs_frame |= self.alert_drag_spring.is_animating();
+        }
+        let (fx_anim, fx_changed) = self.fx.step_secondary(dt, rm, self.live_audio_levels);
+        (needs_frame || fx_anim, changed || fx_changed)
     }
 
     /// Advances already-moving springs by `spring_dt` and timers by wall-clock `timer_dt` so
@@ -557,6 +658,7 @@ impl NanoIslandState {
         let start_rect = [start_x, start_y, detached_size_dip.0, detached_size_dip.1];
         self.begin_detach_drag_anchored(widget_id, start_rect, Some(main_rect_dip));
         self.expand_progress.snap(0.0);
+        self.expand_height_progress.snap(0.0);
         if self.reduce_motion || !self.config.enable_liquid_bridge {
             let final_rect = [
                 target_xy_dip[0],

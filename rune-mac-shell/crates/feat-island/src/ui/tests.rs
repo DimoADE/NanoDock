@@ -42,21 +42,33 @@ fn hover_delay_reports_exact_next_wake_and_auto_expands() {
         hover_expand_delay_ms: 250,
         ..Default::default()
     };
+    // Under Reduce Motion, hover delay stays strictly 0-FPS idle and reports exact next_wake_secs.
+    let mut rm_state = NanoIslandState::new(cfg.clone());
+    rm_state.reduce_motion = true;
+    rm_state.on_pointer_enter();
+    let rm_first = rm_state.step(0.05);
+    assert!(!rm_first.needs_frame);
+    let rem = rm_first.next_wake_secs.expect("pending hover timer wake");
+    assert!((rem - 0.20).abs() < 1e-4, "expected 0.20s remaining, got {rem}");
+
+    // With motion enabled, hovering activates anticipatory hover-swell while counting down to expand.
     let mut s = NanoIslandState::new(cfg);
+    let base_rect = s.current_capsule_rect_dip(480.0, 260.0);
     s.on_pointer_enter();
     assert_eq!(s.phase, IslandPhase::Compact);
 
     let first = s.step(0.05);
-    assert!(!first.needs_frame);
-    let rem = first.next_wake_secs.expect("pending hover timer wake");
-    assert!((rem - 0.20).abs() < 1e-4, "expected 0.20s remaining, got {rem}");
+    assert!(first.needs_frame, "hover swell spring should animate smoothly during hover wait");
+    assert!(s.hover_swell.value() > 0.0);
+    let swelled_rect = s.current_capsule_rect_dip(480.0, 260.0);
+    assert!(swelled_rect[2] > base_rect[2] && swelled_rect[3] > base_rect[3]);
 
     let trigger = s.step(0.21);
     assert_eq!(s.phase, IslandPhase::Expanded);
     assert!(trigger.structure_changed);
-    assert!(trigger.needs_frame, "expand spring should animate");
+    assert!(trigger.needs_frame, "expand springs should animate");
 
-    // Step until settled and verify 0-fps idle afterward.
+    // Step until settled and verify strict 0-fps idle afterward.
     for _ in 0..120 {
         if !s.step(1.0 / 60.0).needs_frame {
             break;
@@ -962,6 +974,7 @@ fn bug09_bug13_safe_bridge_cancel_disable_wake_guard_hysteresis_and_alert_pulse(
     // Alert pulse drives alert_pulse_phase & waveform_phase at 30 Hz without media playing.
     s.collapse();
     s.expand_progress.snap(0.0);
+    s.expand_height_progress.snap(0.0);
     s.edge_reveal.snap(1.0);
     s.media = None;
     s.hub.active_alert = Some(shell_island_core::IslandAlertBanner {

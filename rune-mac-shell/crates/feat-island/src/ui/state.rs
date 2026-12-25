@@ -12,10 +12,13 @@ pub use super::model::*;
 pub use super::motion::nano_island_poll;
 
 use super::motion::{
-    ISLAND_BRIDGE_RESPONSE_S, ISLAND_DETACH_SPRING_DAMPING, ISLAND_DETACH_SPRING_RESPONSE_S,
-    ISLAND_EXPAND_DAMPING, ISLAND_EXPAND_RESPONSE_S, ISLAND_REVEAL_DAMPING,
-    ISLAND_REVEAL_RESPONSE_S, IslandLiveMotion,
+    ISLAND_ALERT_DRAG_DAMPING, ISLAND_ALERT_DRAG_RESPONSE_S, ISLAND_ALERT_REVEAL_DAMPING,
+    ISLAND_ALERT_REVEAL_RESPONSE_S, ISLAND_BRIDGE_RESPONSE_S, ISLAND_DETACH_SPRING_DAMPING,
+    ISLAND_DETACH_SPRING_RESPONSE_S, ISLAND_EXPAND_DAMPING, ISLAND_EXPAND_H_DAMPING,
+    ISLAND_EXPAND_H_RESPONSE_S, ISLAND_EXPAND_RESPONSE_S, ISLAND_REVEAL_DAMPING,
+    ISLAND_REVEAL_RESPONSE_S, ISLAND_SWELL_DAMPING, ISLAND_SWELL_RESPONSE_S, IslandLiveMotion,
 };
+use super::motion_effects::IslandMotionExtras;
 
 /// Complete declarative state for the main NanoIsland surface.
 #[derive(Clone, Debug)]
@@ -40,9 +43,20 @@ pub struct NanoIslandState {
     pub blur_percent: u32,
     pub phase: IslandPhase,
     pub expand_progress: Spring1D,
+    /// Independent vertical expand spring (slightly softer than `expand_progress` on open for
+    /// organic drop-down elasticity; critically damped in lockstep on collapse).
+    pub expand_height_progress: Spring1D,
+    /// Anticipatory hover-swell spring (`0.0 -> 1.0`) while hovering a compact Hover-trigger pill.
+    pub hover_swell: Spring1D,
     pub edge_reveal: Spring1D,
     pub bridge_opacity: Spring1D,
     pub compact_width_spring: Spring1D,
+    /// Entrance spring (`0.0 -> 1.0`) for floating external alert banners.
+    pub alert_reveal: Spring1D,
+    /// Horizontal swipe-dismiss spring returning released sub-threshold alert drags smoothly to `0`.
+    pub alert_drag_spring: Spring1D,
+    /// Whether the pointer currently hovers the expanded media progress seek bar.
+    pub seek_bar_hovered: bool,
     pub resident_rotation_epoch: usize,
     pub resident_rotation_timer_secs: Option<f32>,
     pub hover_timer_secs: Option<f32>,
@@ -77,6 +91,7 @@ pub struct NanoIslandState {
     last_wheel_flip_at: Option<f64>,
     pub(super) return_to_hidden_after_wake: bool,
     pub(super) live_motion: IslandLiveMotion,
+    pub(crate) fx: IslandMotionExtras,
 }
 
 impl Default for NanoIslandState {
@@ -115,6 +130,16 @@ impl NanoIslandState {
                 ISLAND_EXPAND_RESPONSE_S,
                 ISLAND_EXPAND_DAMPING,
             ),
+            expand_height_progress: Spring1D::from_apple(
+                0.0,
+                ISLAND_EXPAND_H_RESPONSE_S,
+                ISLAND_EXPAND_H_DAMPING,
+            ),
+            hover_swell: Spring1D::from_apple(
+                0.0,
+                ISLAND_SWELL_RESPONSE_S,
+                ISLAND_SWELL_DAMPING,
+            ),
             edge_reveal: Spring1D::from_apple(
                 1.0,
                 ISLAND_REVEAL_RESPONSE_S,
@@ -122,6 +147,18 @@ impl NanoIslandState {
             ),
             bridge_opacity: Spring1D::critically_damped(0.0, ISLAND_BRIDGE_RESPONSE_S),
             compact_width_spring: Spring1D::from_apple(ISLAND_COMPACT_W_DIP, 0.30, 0.86).dip(),
+            alert_reveal: Spring1D::from_apple(
+                1.0,
+                ISLAND_ALERT_REVEAL_RESPONSE_S,
+                ISLAND_ALERT_REVEAL_DAMPING,
+            ),
+            alert_drag_spring: Spring1D::from_apple(
+                0.0,
+                ISLAND_ALERT_DRAG_RESPONSE_S,
+                ISLAND_ALERT_DRAG_DAMPING,
+            )
+            .dip(),
+            seek_bar_hovered: false,
             resident_rotation_epoch: 0,
             resident_rotation_timer_secs: None,
             hover_timer_secs: None,
@@ -152,6 +189,7 @@ impl NanoIslandState {
             last_wheel_flip_at: None,
             return_to_hidden_after_wake: false,
             live_motion: IslandLiveMotion::default(),
+            fx: IslandMotionExtras::default(),
         }
     }
 
@@ -250,9 +288,15 @@ impl NanoIslandState {
         self.alert_hovered = false;
         self.phase = IslandPhase::Compact;
         self.expand_progress.snap(0.0);
+        self.expand_height_progress.snap(0.0);
+        self.hover_swell.snap(0.0);
         self.edge_reveal.snap(1.0);
         self.bridge_opacity.snap(0.0);
         self.compact_width_spring.snap(ISLAND_COMPACT_W_DIP);
+        self.alert_reveal.snap(1.0);
+        self.alert_drag_spring.snap(0.0);
+        self.seek_bar_hovered = false;
+        self.fx.reset();
         self.resident_rotation_epoch = 0;
         self.resident_rotation_timer_secs = None;
     }
@@ -260,9 +304,11 @@ impl NanoIslandState {
     /// Pauses hover-expand and auto-hide timers during an active main-island edge drag, and
     /// re-arms auto-hide cleanly when the drag finishes.
     pub fn set_main_dragging(&mut self, dragging: bool) {
+        self.fx.drag_physics.set_dragging(dragging, self.reduce_motion);
         if dragging {
             self.hover_timer_secs = None;
             self.auto_hide_timer_secs = None;
+            self.apply_hover_swell_target(0.0);
         } else if !self.pointer_inside && !self.keep_expanded {
             self.arm_auto_hide_if_enabled();
         }
@@ -292,9 +338,21 @@ impl NanoIslandState {
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
         let pages = self.available_page_ids();
-        let matched = pages.iter().any(|id| id == page_id);
-        if matched {
+        let prev_page = self.active_page_id();
+        let prev_idx = pages.iter().position(|id| id == &prev_page).unwrap_or(0);
+        let target_idx = pages.iter().position(|id| id == page_id);
+        let matched = target_idx.is_some();
+        if let Some(next_idx) = target_idx {
             self.active_tab_widget_id = Some(page_id.to_owned());
+            if self.phase == IslandPhase::Expanded && prev_page != page_id {
+                let dir = if next_idx >= prev_idx { 1.0 } else { -1.0 };
+                self.fx
+                    .page_turn
+                    .start(prev_page, page_id, dir, self.reduce_motion);
+            }
+            self.fx
+                .pagination_dots
+                .sync_targets(pages.len(), next_idx, self.reduce_motion);
         }
         if self.phase != IslandPhase::Expanded {
             self.toggle_expand();
@@ -317,18 +375,58 @@ impl NanoIslandState {
         };
         if changed {
             self.live_audio_levels = next;
+            if next.is_none() {
+                self.fx.fft_filter.reset();
+            } else {
+                self.fx
+                    .fft_filter
+                    .update(next, 1.0 / 30.0, self.reduce_motion);
+            }
         }
         changed
     }
 
     /// Replaces the live aggregated v2 snapshot pushed from `shell-app`'s `ModuleHub`.
     pub fn set_hub_snapshot(&mut self, snapshot: shell_island_core::IslandHubSnapshot) {
-        let prev_alert_id = self.hub.active_alert.as_ref().map(|a| a.id.as_str());
-        let next_alert_id = snapshot.active_alert.as_ref().map(|a| a.id.as_str());
+        let prev_alert_id = self.hub.active_alert.as_ref().map(|a| a.id.clone());
+        let next_alert_id = snapshot.active_alert.as_ref().map(|a| a.id.clone());
         if prev_alert_id != next_alert_id {
             self.alert_drag_offset_x = 0.0;
+            self.alert_drag_spring.snap(0.0);
             self.alert_hovered = false;
+            self.fx.last_alert_id_for_reveal = next_alert_id.clone();
+            if next_alert_id.is_some() {
+                if self.reduce_motion {
+                    self.alert_reveal.snap(1.0);
+                } else {
+                    self.alert_reveal.snap(0.0);
+                    self.alert_reveal.set_target(1.0);
+                }
+            } else {
+                self.alert_reveal.snap(0.0);
+            }
         }
+        let im_total: u32 = snapshot
+            .devices
+            .im_unreads
+            .iter()
+            .fold(0u32, |acc, item| acc.saturating_add(item.unread_count));
+        let latest_im = snapshot
+            .devices
+            .im_unreads
+            .iter()
+            .find(|e| e.unread_count > 0)
+            .map(|e| e.app);
+        self.fx.edge_sweep.observe_snapshot(
+            snapshot.active_alert.as_ref(),
+            im_total,
+            latest_im,
+            self.reduce_motion,
+        );
+        self.fx
+            .accent_fade
+            .set_target(snapshot.album_accent_rgb, self.reduce_motion);
+        self.fx.sync_daily_metrics(&snapshot, self.reduce_motion);
         self.hub = snapshot;
         self.sync_compact_width_target(self.reduce_motion);
     }
@@ -462,12 +560,13 @@ impl NanoIslandState {
     /// Selects a carousel page directly by its 0-based index. Returns `true` when changed.
     pub fn select_page_by_index(&mut self, index: usize) -> bool {
         let pages = self.available_page_ids();
-        let Some(target) = pages.get(index) else {
+        let Some(target) = pages.get(index).cloned() else {
             return false;
         };
-        let changed = self.active_tab_widget_id.as_deref() != Some(target.as_str());
-        self.active_tab_widget_id = Some(target.clone());
-        changed
+        let prev_page = self.active_page_id();
+        let prev_idx = pages.iter().position(|id| id == &prev_page).unwrap_or(0);
+        let dir = if index >= prev_idx { 1.0 } else { -1.0 };
+        self.select_page_with_dir(pages.len(), index, prev_page, target, dir)
     }
 
     /// Steps the active carousel page by `delta` (wrapping cleanly across both ends).
@@ -477,9 +576,35 @@ impl NanoIslandState {
             return false;
         }
         let len = pages.len() as isize;
-        let cur = self.active_page_index() as isize;
+        let prev_page = self.active_page_id();
+        let cur = pages.iter().position(|id| id == &prev_page).unwrap_or(0) as isize;
         let next = ((cur + delta).rem_euclid(len)) as usize;
-        self.select_page_by_index(next)
+        let Some(target) = pages.get(next).cloned() else {
+            return false;
+        };
+        let dir = if delta > 0 { 1.0 } else { -1.0 };
+        self.select_page_with_dir(pages.len(), next, prev_page, target, dir)
+    }
+
+    fn select_page_with_dir(
+        &mut self,
+        page_count: usize,
+        next_idx: usize,
+        prev_page: String,
+        target: String,
+        dir: f32,
+    ) -> bool {
+        let changed = self.active_tab_widget_id.as_deref() != Some(target.as_str());
+        self.active_tab_widget_id = Some(target.clone());
+        if changed && self.phase == IslandPhase::Expanded && prev_page != target {
+            self.fx
+                .page_turn
+                .start(prev_page, &target, dir, self.reduce_motion);
+        }
+        self.fx
+            .pagination_dots
+            .sync_targets(page_count, next_idx, self.reduce_motion);
+        changed
     }
 
     /// Returns `true` when the currently active expanded page hosts an internal vertical scroll
@@ -610,6 +735,7 @@ impl NanoIslandState {
         {
             let delay = self.config.hover_expand_delay_ms.clamp(100, 800) as f32 / 1000.0;
             self.hover_timer_secs = Some(delay);
+            self.apply_hover_swell_target(1.0);
         }
     }
 
@@ -627,6 +753,7 @@ impl NanoIslandState {
         if self.config.expand_trigger == IslandExpandTrigger::Hover {
             let delay = self.config.hover_expand_delay_ms.clamp(100, 800) as f32 / 1000.0;
             self.hover_timer_secs = Some(delay);
+            self.apply_hover_swell_target(1.0);
         }
         true
     }
@@ -716,6 +843,7 @@ impl NanoIslandState {
         self.hover_timer_secs = None;
         self.leave_delay_secs = None;
         self.expand_grace_secs = 0.0;
+        self.apply_hover_swell_target(0.0);
         if self.phase == IslandPhase::Expanded && !self.keep_expanded {
             self.collapse();
         }
@@ -739,6 +867,7 @@ impl NanoIslandState {
         self.leave_delay_secs = None;
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
+        self.apply_hover_swell_target(0.0);
         if self.phase == IslandPhase::Expanded {
             self.collapse();
             return;
@@ -747,6 +876,11 @@ impl NanoIslandState {
         self.expand_grace_secs = 0.28;
         self.apply_edge_reveal_target(1.0);
         self.set_phase(IslandPhase::Expanded);
+        let pages = self.available_page_ids();
+        let active_idx = self.active_page_index();
+        self.fx
+            .pagination_dots
+            .sync_targets(pages.len(), active_idx, true);
         self.apply_expand_target(1.0);
     }
 
@@ -754,6 +888,8 @@ impl NanoIslandState {
     pub fn collapse(&mut self) {
         self.hover_timer_secs = None;
         self.leave_delay_secs = None;
+        self.apply_hover_swell_target(0.0);
+        self.fx.page_turn.clear();
         if self.phase == IslandPhase::Expanded {
             self.set_phase(IslandPhase::Compact);
         }
@@ -811,6 +947,8 @@ impl NanoIslandState {
         self.auto_hide_timer_secs = None;
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
+        self.apply_hover_swell_target(0.0);
+        self.fx.page_turn.clear();
         self.apply_expand_target(0.0);
         self.apply_edge_reveal_target(1.0);
         let spring = Spring2D::from_apple(

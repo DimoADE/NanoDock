@@ -255,10 +255,14 @@ fn resident_overflow_rotation_advances_epoch_at_8s_with_zero_fps_idle() {
 
     let rotated = s.step(5.05);
     assert!(rotated.structure_changed);
-    assert!(!rotated.needs_frame);
+    assert!(rotated.needs_frame, "rotation triggers brief 200ms micro-lift fade");
     assert_eq!(s.resident_rotation_epoch, 1);
     let page1 = resident_bar::select_visible_horizontal_slots(&s, 170.0);
     assert_ne!(page0, page1, "overflow rotation must cycle to next slot page");
+
+    let settled = s.step(0.25);
+    assert!(!settled.needs_frame, "micro-lift settles back to strict 0-FPS idle");
+    assert!(settled.next_wake_secs.is_some());
 }
 
 #[test]
@@ -560,13 +564,19 @@ fn ai_agent_done_alert_floats_outside_without_focus_button_and_supports_swipe_or
         rt.frame(0.0);
         let (cx, cy) = rt.find("island-alert-floating-host").expect("floating host");
 
-        // Short drag (20 DIP) snaps back.
+        // Short drag (20 DIP) rebounds smoothly back to 0 via alert_drag_spring without dismissing.
         rt.pointer_down(cx, cy);
         rt.pointer_move(cx + 20.0, cy);
         rt.pointer_up(cx + 20.0, cy);
         rt.frame(0.016);
         assert!(rt.state.hub.active_alert.is_some());
-        assert_eq!(rt.state.alert_drag_offset_x, 0.0);
+        assert_eq!(rt.state.alert_drag_spring.target(), 0.0);
+        for _ in 0..60 {
+            if !rt.state.step(1.0 / 60.0).needs_frame {
+                break;
+            }
+        }
+        assert!(rt.state.alert_drag_offset_x.abs() < 0.1);
 
         // Full left/right swipe dismisses cleanly.
         rt.pointer_down(cx, cy);
@@ -941,4 +951,134 @@ fn capsule_expand_spring_runs_live_only_on_intermediate_non_boundary_frames() {
         live_only_frames > rebuild_frames,
         "most intermediate expand frames should use live_only (live_only={live_only_frames}, rebuild={rebuild_frames})"
     );
+}
+
+#[test]
+fn full_motion_upgrade_dual_axis_page_turn_sweep_accent_fft_and_drag_settle_to_zero_fps() {
+    use shell_island_core::{ImAppKind, ImUnreadEntry, IslandAlertBanner, IslandAlertKind};
+
+    let mut s = NanoIslandState::new(NanoIslandConfig {
+        shape_style: IslandShapeStyle::Capsule,
+        ..Default::default()
+    });
+    s.set_v2_config(NanoIslandV2Config::all_enabled());
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+
+    // 1. Dual-axis async expand: width responds crisply ahead of softer height, and collapse is critically damped.
+    s.toggle_expand();
+    let _ = s.step(0.06);
+    assert!(
+        s.expand_progress.value() > s.expand_height_progress.value(),
+        "width spring ({}) should lead softer height spring ({}) during opening",
+        s.expand_progress.value(),
+        s.expand_height_progress.value()
+    );
+    for _ in 0..100 {
+        if !s.step(1.0 / 60.0).needs_frame {
+            break;
+        }
+    }
+    assert!((s.expand_progress.value() - 1.0).abs() < 1e-3);
+    assert!((s.expand_height_progress.value() - 1.0).abs() < 1e-3);
+
+    // 2. Directional page turn with anti-ghosting header + elastic pagination dot springs.
+    let first_page = s.active_page_id();
+    assert!(s.step_page(1));
+    assert!(s.fx.page_turn.is_active());
+    let _ = s.step(0.04);
+    assert!(s.fx.page_turn.outgoing_title_opacity() > 0.0);
+    assert_eq!(s.fx.page_turn.incoming_title_opacity(), 0.0);
+    let _ = s.step(0.12);
+    assert_eq!(s.fx.page_turn.outgoing_title_opacity(), 0.0);
+    assert!(s.fx.page_turn.incoming_title_opacity() > 0.0);
+    // Mid-flight reversal back to previous page remains smooth and renders cleanly.
+    assert!(s.step_page(-1));
+    assert_eq!(s.active_page_id(), first_page);
+    let _ = nano_island_view(&s);
+    for _ in 0..40 {
+        if !s.step(1.0 / 60.0).needs_frame {
+            break;
+        }
+    }
+    assert!(!s.fx.page_turn.is_active());
+
+    // 3. Critically damped collapse never overshoots below 0.
+    s.collapse();
+    for _ in 0..60 {
+        let _ = s.step(1.0 / 60.0);
+        assert!(s.expand_progress.value() >= -1e-4);
+        assert!(s.expand_height_progress.value() >= -1e-4);
+    }
+
+    // 4. Edge Sweep Light + smooth album accent crossfade + alert entrance reveal.
+    let mut hub = demo_island_hub_snapshot(nano_i18n::UiLocale::ZhCn);
+    hub.album_accent_rgb = Some([255, 40, 40]);
+    hub.active_alert = Some(IslandAlertBanner {
+        id: "sweep-1".into(),
+        kind: IslandAlertKind::OtpVerification,
+        title: "GitHub".into(),
+        body: "123456".into(),
+        action_label: Some("Copy".into()),
+        action_payload: Some("123456".into()),
+        ttl_secs: 15,
+    });
+    hub.devices.im_unreads.push(ImUnreadEntry {
+        id: "wx-motion".into(),
+        app: ImAppKind::WeChat,
+        account_label: "WeChat".into(),
+        unread_count: 2,
+        preview_text: Some("Hi".into()),
+        target_hwnd: 1,
+    });
+    s.set_hub_snapshot(hub.clone());
+    assert!(s.fx.edge_sweep.is_active());
+    assert_eq!(s.alert_reveal.value(), 0.0);
+    let _ = s.step(0.15);
+    assert!(s.alert_reveal.value() > 0.2);
+    let _ = nano_island_view(&s);
+    // Switch album accent to blue and verify smooth intermediate RGB blend.
+    hub.album_accent_rgb = Some([40, 80, 255]);
+    s.set_hub_snapshot(hub);
+    let _ = s.step(0.12);
+    let mid_rgb = s.fx.accent_fade.current_rgb(None).expect("blended accent");
+    assert!(mid_rgb[0] > 40 && mid_rgb[0] < 255 && mid_rgb[2] > 40 && mid_rgb[2] < 255);
+
+    // 5. Lyric line advance triggers micro-lift fade, and FFT filter tracks live levels smoothly.
+    let mut m = IslandMediaActivity {
+        playing: true,
+        title: "Track".into(),
+        lyric_line: "Line A".into(),
+        ..Default::default()
+    };
+    s.set_media(Some(m.clone()));
+    m.lyric_line = "Line B".into();
+    s.set_media(Some(m));
+    assert!(s.fx.lyric_fade.is_animating());
+    assert!(s.set_live_audio_levels(Some([0.9, 0.7, 0.5, 0.3])));
+    assert!(s.set_live_audio_levels(Some([0.1, 0.1, 0.1, 0.1])));
+    let filtered = s.fx.fft_filter.levels([0.0; 4]);
+    assert!(filtered[0] > 0.1 && filtered[0] < 0.9, "FFT decay should be smooth: {filtered:?}");
+
+    // 6. Main-island drag pickup lift + arrival squish.
+    let rest_rect = s.current_capsule_rect_dip(cw, ch);
+    s.set_main_dragging(true);
+    let _ = s.step(0.08);
+    let lifted_rect = s.current_capsule_rect_dip(cw, ch);
+    assert!(lifted_rect[2] > rest_rect[2] && lifted_rect[3] > rest_rect[3]);
+    s.set_main_dragging(false);
+    let _ = s.step(0.02);
+    assert!(s.fx.drag_physics.is_animating());
+
+    // 7. Everything settles back to strict 0-FPS idle once media/alert clear.
+    s.set_media(None);
+    s.set_live_audio_levels(None);
+    s.hub.active_alert = None;
+    for _ in 0..180 {
+        if !s.step(1.0 / 60.0).needs_frame {
+            break;
+        }
+    }
+    let idle = s.step(1.0 / 60.0);
+    assert!(!idle.needs_frame, "all motion extras must settle strictly to 0 FPS");
 }

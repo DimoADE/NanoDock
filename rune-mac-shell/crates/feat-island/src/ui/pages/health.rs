@@ -12,6 +12,7 @@ use shell_ui::charts::{ProgressRingParams, render_progress_ring};
 use shell_ui::colors::IslandPalette;
 use nano_i18n::UiLocale;
 use nano_i18n::island::loc4;
+use crate::ui::motion_effects::apply_island_press;
 use crate::ui::state::NanoIslandState;
 
 use super::press_hub_action;
@@ -88,35 +89,54 @@ fn render_progress_bar(ratio: f32, accent: Color, palette: &IslandPalette) -> El
     track
 }
 
-fn render_water_actions(cup: u32, locale: UiLocale, palette: &IslandPalette) -> El {
+fn render_water_actions(
+    s: &NanoIslandState,
+    cup: u32,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     let add_text = format!("{} +{cup}ml", loc4(locale, "喝一口", "喝一杯", "飲一杯", "Drink"));
+    let add_btn = apply_island_press(
+        row()
+            .key("island-health-water-add").role("button").label(add_text.clone())
+            .px(9.0).py(4.5).gap(4.0).radius(8.0)
+            .fill(palette.accent_health.alpha(0.20)).hover(palette.accent_health.alpha(0.32))
+            .center_y().hit().on_press(press_daily(DailyAction::LogWater(cup)))
+            .child(icon(&MacIcon::PLUS, 11.0).color(palette.accent_health))
+            .child(text(add_text).font(TextStyle::new(11.0, 640.0).tabular_nums()).color(palette.accent_health)),
+        s,
+    );
+    let undo_btn = apply_island_press(
+        row()
+            .key("island-health-water-undo").role("button")
+            .label(loc4(locale, "撤销最近一次饮水记录", "復原最近一次飲水紀錄", "還原最近一次飲水記錄", "Undo water"))
+            .px(7.0).py(4.5).gap(3.0).radius(8.0).hover(palette.pill_button_bg)
+            .center_y().hit().on_press(press_daily(DailyAction::UndoWater))
+            .child(icon(&MacIcon::UNDO, 10.5).color(palette.text_muted))
+            .child(text(loc4(locale, "撤销", "復原", "還原", "Undo")).font(TextStyle::new(10.5, 520.0)).color(palette.text_secondary)),
+        s,
+    );
     row()
         .w_full().gap(8.0).center_y()
-        .child(
-            row()
-                .key("island-health-water-add").role("button").label(add_text.clone())
-                .px(9.0).py(4.5).gap(4.0).radius(8.0)
-                .fill(palette.accent_health.alpha(0.20)).hover(palette.accent_health.alpha(0.32))
-                .center_y().hit().on_press(press_daily(DailyAction::LogWater(cup)))
-                .child(icon(&MacIcon::PLUS, 11.0).color(palette.accent_health))
-                .child(text(add_text).font(TextStyle::new(11.0, 640.0).tabular_nums()).color(palette.accent_health)),
-        )
-        .child(
-            row()
-                .key("island-health-water-undo").role("button")
-                .label(loc4(locale, "撤销最近一次饮水记录", "復原最近一次飲水紀錄", "還原最近一次飲水記錄", "Undo water"))
-                .px(7.0).py(4.5).gap(3.0).radius(8.0).hover(palette.pill_button_bg)
-                .center_y().hit().on_press(press_daily(DailyAction::UndoWater))
-                .child(icon(&MacIcon::UNDO, 10.5).color(palette.text_muted))
-                .child(text(loc4(locale, "撤销", "復原", "還原", "Undo")).font(TextStyle::new(10.5, 520.0)).color(palette.text_secondary)),
-        )
+        .child(add_btn)
+        .child(undo_btn)
 }
 
-fn render_water_body(health: &HealthState, locale: UiLocale, palette: &IslandPalette) -> El {
+fn render_water_body(
+    s: &NanoIslandState,
+    health: &HealthState,
+    locale: UiLocale,
+    palette: &IslandPalette,
+) -> El {
     let goal = if health.water_goal_ml > 0 { health.water_goal_ml } else { 2000 };
     let cup = if health.water_cup_ml > 0 { health.water_cup_ml } else { 250 };
-    let ratio = (health.water_drank_ml as f32 / goal as f32).clamp(0.0, 1.0);
-    let pct_str = format!("{}%", (ratio * 100.0).round() as u32);
+    let raw_ratio = (health.water_drank_ml as f32 / goal as f32).clamp(0.0, 1.0);
+    let ratio = if !s.reduce_motion && s.fx.health_ring_initialized {
+        s.fx.health_ring_spring.value().clamp(0.0, 1.0)
+    } else {
+        raw_ratio
+    };
+    let pct_str = format!("{}%", (raw_ratio * 100.0).round() as u32);
 
     let left = col()
         .key("island-health-water-card")
@@ -128,7 +148,7 @@ fn render_water_body(health: &HealthState, locale: UiLocale, palette: &IslandPal
                 .child(text(format!("/ {goal} ml")).font(TextStyle::new(12.0, 540.0).tabular_nums()).color(palette.text_muted)),
         )
         .child(render_progress_bar(ratio, palette.accent_health, palette))
-        .child(render_water_actions(cup, locale, palette));
+        .child(render_water_actions(s, cup, locale, palette));
 
     let ring = col()
         .key("island-health-water-ring-col")
@@ -161,6 +181,7 @@ struct TimerHealthSpec {
 }
 
 fn render_timer_health_body(
+    s: &NanoIslandState,
     spec: TimerHealthSpec,
     locale: UiLocale,
     palette: &IslandPalette,
@@ -207,7 +228,7 @@ fn render_timer_health_body(
                 .color(palette.text_primary),
         )
         .child(render_progress_bar(ratio, accent, palette))
-        .child(
+        .child(apply_island_press(
             row()
                 .key(format!("island-health-ack-{kind:?}"))
                 .role("button")
@@ -227,7 +248,8 @@ fn render_timer_health_body(
                         .font(TextStyle::new(11.0, 640.0))
                         .color(accent),
                 ),
-        );
+            s,
+        ));
 
     let ring = col()
         .w(108.0)
@@ -286,8 +308,9 @@ pub fn render_health_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let locale = s.locale;
     let kind = snap.health_kind;
     let body = match kind {
-        HealthKind::Water => render_water_body(&snap.health, locale, palette),
+        HealthKind::Water => render_water_body(s, &snap.health, locale, palette),
         HealthKind::Sedentary => render_timer_health_body(
+            s,
             TimerHealthSpec {
                 kind: HealthKind::Sedentary,
                 mins: snap.health.next_sedentary_mins,
@@ -301,6 +324,7 @@ pub fn render_health_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
             palette,
         ),
         HealthKind::EyeCare => render_timer_health_body(
+            s,
             TimerHealthSpec {
                 kind: HealthKind::EyeCare,
                 mins: snap.health.next_eye_care_mins,

@@ -15,6 +15,7 @@ use super::copy::{island_copy, island_v2_page_title};
 use super::expanded::{page_meta, render_expanded_inner, render_page_body};
 use super::host_handlers::{island_hover, island_key, island_main_drag, island_press, island_wheel};
 use super::im_wing::render_im_side_wing;
+use super::motion_effects::render_edge_sweep_light;
 use super::overlays::render_alert_banner_sized;
 use super::state::{
     ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_DETACHED_RADIUS_DIP, ISLAND_PAGE_AI,
@@ -47,11 +48,12 @@ pub fn build_liquid_bridge_spec(
     let radius_b = ISLAND_DETACHED_RADIUS_DIP.min(detached_rect[2].min(detached_rect[3]) * 0.5);
 
     let dark = s.effective_dark();
+    let accent_rgb = s.fx.accent_fade.current_rgb(s.hub.album_accent_rgb);
     let palette = island_palette_for_style_tinted(
         dark,
         s.config.style_mode,
         s.reduce_transparency,
-        s.hub.album_accent_rgb,
+        accent_rgb,
     );
     let spec = match s.config.style_mode {
         IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
@@ -144,13 +146,15 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         s.canvas_size_dip.1.max(1.0),
     );
     let dark = s.effective_dark();
+    let accent_rgb = s.fx.accent_fade.current_rgb(s.hub.album_accent_rgb);
     let palette = island_palette_for_style_tinted(
         dark,
         s.config.style_mode,
         s.reduce_transparency,
-        s.hub.album_accent_rgb,
+        accent_rgb,
     );
     let rect = s.current_capsule_rect_dip(canvas_w, canvas_h);
+    let corner_r = s.capsule_corner_radius_dip(rect);
 
     let mut root = el()
         .key("nano-island-root")
@@ -179,6 +183,13 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
     root = root.child(primary);
 
     if !is_liquid_bridge_covering_main(s)
+        && !is_hidden_edge_strip_active(s)
+        && let Some(sweep) = render_edge_sweep_light(s, &palette, rect, corner_r)
+    {
+        root = root.child(sweep);
+    }
+
+    if !is_liquid_bridge_covering_main(s)
         && let Some(wing_rect) = s.im_wing_rect_dip(canvas_w, canvas_h)
     {
         root = root.child(render_im_side_wing(s, &palette, wing_rect));
@@ -188,10 +199,27 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         && let Some(banner_rect) = s.alert_banner_rect_dip(canvas_w, canvas_h)
         && let Some(alert) = &s.hub.active_alert
     {
+        let tracked = s.fx.last_alert_id_for_reveal.as_deref() == Some(alert.id.as_str());
+        let reveal_t = if s.reduce_motion || !tracked {
+            1.0
+        } else {
+            s.alert_reveal.value().clamp(0.0, 1.05)
+        };
+        let reveal_alpha = reveal_t.clamp(0.0, 1.0);
+        let reveal_scale = 0.94 + 0.06 * reveal_t;
+        let reveal_dy = match s.config.dock_mode {
+            super::state::IslandDockMode::BottomEdge => (1.0 - reveal_t) * 8.0,
+            _ => (1.0 - reveal_t) * -8.0,
+        };
         root = root.child(
             el().key("island-piercing-alert-wrap")
                 .absolute(banner_rect[0], banner_rect[1])
                 .w(banner_rect[2])
+                .offset(0.0, reveal_dy)
+                .origin(0.5, 0.0)
+                .scale(reveal_scale)
+                .opacity(reveal_alpha)
+                .motion(Spring::NONE)
                 .child(render_alert_banner_sized(
                     s,
                     alert,

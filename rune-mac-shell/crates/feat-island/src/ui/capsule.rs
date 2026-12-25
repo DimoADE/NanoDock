@@ -498,7 +498,7 @@ fn compact_trailing_cluster(s: &NanoIslandState, palette: &IslandPalette, width:
         && let Some(media) = &s.media
     {
         let (levels, real_fft) = match s.live_audio_levels {
-            Some(real) if media.playing => (real, true),
+            Some(real) if media.playing => (s.fx.fft_filter.levels(real), true),
             _ => (media.audio_levels, false),
         };
         cluster = cluster.child(render_waveform_bars_ex(

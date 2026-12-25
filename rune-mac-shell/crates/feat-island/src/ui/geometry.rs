@@ -55,8 +55,21 @@ impl NanoIslandState {
         self.sync_compact_width_target(self.reduce_motion);
     }
 
-    /// Replaces active media telemetry and updates the elastic compact-width spring target.
+    /// Replaces active media telemetry, triggers synced lyric micro-lift when the active lyric
+    /// line advances, and updates the elastic compact-width spring target.
     pub fn set_media(&mut self, media: Option<IslandMediaActivity>) {
+        let next_line = media
+            .as_ref()
+            .map(|m| m.lyric_line.trim())
+            .unwrap_or_default();
+        if !next_line.is_empty()
+            && !self.fx.last_lyric_line_seen.is_empty()
+            && next_line != self.fx.last_lyric_line_seen
+        {
+            self.fx.lyric_fade.trigger(self.reduce_motion);
+        }
+        self.fx.last_lyric_line_seen.clear();
+        self.fx.last_lyric_line_seen.push_str(next_line);
         self.media = media;
         self.sync_compact_width_target(self.reduce_motion);
     }
@@ -271,14 +284,42 @@ impl NanoIslandState {
         };
         let (compact_w, compact_h) = self.compact_size_dip();
         let (exp_w, exp_h) = self.expanded_size_dip();
-        let base_w = lerp(strip_w, compact_w, reveal_raw);
-        let base_h = lerp(strip_h, compact_h, reveal_raw);
-        let t_raw = self.expand_progress.value().clamp(0.0, 1.08);
+        let t_w_raw = self.expand_progress.value().clamp(0.0, 1.08);
+        let t_h_raw = self.effective_expand_height_t().clamp(0.0, 1.08);
+        let swell = if self.reduce_motion {
+            0.0
+        } else {
+            self.hover_swell.value().clamp(0.0, 1.15) * (1.0 - t_w_raw.clamp(0.0, 1.0))
+        };
+        let (swell_w, swell_h) = if self.config.dock_mode.is_vertical() {
+            (1.0 + 0.115 * swell, 1.0 + 0.055 * swell)
+        } else {
+            (1.0 + 0.055 * swell, 1.0 + 0.115 * swell)
+        };
+        let base_w = lerp(strip_w, compact_w * swell_w, reveal_raw);
+        let base_h = lerp(strip_h, compact_h * swell_h, reveal_raw);
         let min_w = strip_w.min(compact_w).min(cw);
         let min_h = strip_h.min(compact_h).min(ch);
+        // When a wide resident bar expands into a narrower card, couple width narrowing to height
+        // progress with an ease-out curve so no awkward wide-and-tall box flashes mid-transition.
+        let raw_w = if !self.config.dock_mode.is_vertical()
+            && base_w > exp_w + 1.0
+            && (t_w_raw > 0.005 || t_h_raw > 0.005)
+        {
+            let k = t_h_raw.clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - k) * (1.0 - k);
+            lerp(base_w, exp_w, ease)
+        } else {
+            lerp(base_w, exp_w, t_w_raw)
+        };
+        let raw_h = lerp(base_h, exp_h, t_h_raw);
+        let (drag_sw, drag_sh) = self
+            .fx
+            .drag_physics
+            .scale_wh(self.config.dock_mode.is_vertical(), self.reduce_motion);
         let (w, h) = (
-            lerp(base_w, exp_w, t_raw).clamp(min_w, cw),
-            lerp(base_h, exp_h, t_raw).clamp(min_h, ch),
+            (raw_w * drag_sw).clamp(min_w, cw),
+            (raw_h * drag_sh).clamp(min_h, ch),
         );
 
         let pad_in = ISLAND_MAIN_CANVAS_PAD_DIP
