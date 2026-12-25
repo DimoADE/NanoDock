@@ -16,7 +16,7 @@ use macos_kit::tokens::typography::{MacTextRole, MacTextStyleExt, MacTypography}
 use macos_kit::{ControlSize, MacLanguage};
 use macos_optical::smooth_k_for_gap_dip;
 use rune::{Color, El, Pixels, Spring, Transition, col, el, row, text};
-use shell_ui::island::{
+use feat_island::ui::{
     DetachedIslandState, ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_DETACHED_H_DIP,
     ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR,
     ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL,
@@ -24,8 +24,8 @@ use shell_ui::island::{
     ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, IslandDockMode,
     IslandMediaActivity, IslandNetworkActivity, IslandPhase, IslandPluginCard, IslandStyleMode,
     NanoIslandConfig, NanoIslandState, NanoIslandV2Config, detached_island_view, nano_island_view,
+    populate_demo_island_hub,
 };
-use shell_ui::popover::gallery_island::populate_demo_island_hub;
 use shell_ui::{UiLocale, load_straight_rgba};
 
 use crate::stage::{header_badge_theme, page_header, stage_card};

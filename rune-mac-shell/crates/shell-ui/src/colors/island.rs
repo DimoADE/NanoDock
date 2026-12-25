@@ -2,13 +2,14 @@
 //! (`LiquidGlass`, `Classic`, `Frosted`, `CreamWarm`, `FloatingCloud`), Light & Dark polarity,
 //! and `reduce_transparency` high-contrast matte fallbacks.
 //!
-//! All `srgb_rgba(...)` literals for NanoIsland live here so `shell-ui/src/island/` satisfies
+//! All `srgb_rgba(...)` literals for NanoIsland live here so `feat-island/src/ui/` satisfies
 //! `architecture_lints` Gate 20 with zero inline color literals.
 
 use rune::Color;
 
+use nano_config::IslandStyleMode;
+
 use super::{frosted_surface_fill, srgb_rgba};
-use crate::island::IslandStyleMode;
 
 /// Complete semantic color palette for NanoIsland capsules, expanded cards, HUD alerts,
 /// waveform equalizers, modular v2 pages, privacy lamps, and detached floating modules.

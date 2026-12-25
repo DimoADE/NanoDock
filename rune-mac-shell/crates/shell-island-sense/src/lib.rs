@@ -10,6 +10,7 @@ mod lyrics_providers;
 pub mod online_lyrics;
 pub mod privacy;
 pub mod service;
+mod tray_icon_cache;
 pub mod wireless;
 pub mod wpn_fallback;
 

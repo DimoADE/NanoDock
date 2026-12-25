@@ -206,6 +206,36 @@ fn build_plan_moment(
     )
 }
 
+fn extract_question_choices(
+    first_q: &Value,
+    question_count: usize,
+) -> (Vec<String>, Vec<AgentApprovalChoice>) {
+    let option_labels: Vec<String> = first_q
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|opts| {
+            opts.iter()
+                .filter_map(|o| o.get("label").and_then(Value::as_str).map(str::to_owned))
+                .take(4)
+                .collect()
+        })
+        .unwrap_or_default();
+    let choices: Vec<AgentApprovalChoice> = if question_count == 1 && !option_labels.is_empty() {
+        option_labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| AgentApprovalChoice {
+                id: format!("opt:{i}"),
+                label: label.clone(),
+                tone: usize::from(i == 0) as u8,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (option_labels, choices)
+}
+
 fn build_question_moment(
     agent: AiAgentKind,
     session_id: &str,
@@ -226,29 +256,7 @@ fn build_question_moment(
         .and_then(Value::as_str)
         .unwrap_or(fallback_title)
         .to_owned();
-    let option_labels: Vec<String> = first_q
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|opts| {
-            opts.iter()
-                .filter_map(|o| o.get("label").and_then(Value::as_str).map(str::to_owned))
-                .take(4)
-                .collect()
-        })
-        .unwrap_or_default();
-    let choices: Vec<AgentApprovalChoice> = if questions.len() == 1 && !option_labels.is_empty() {
-        option_labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| AgentApprovalChoice {
-                id: format!("opt:{i}"),
-                label: label.clone(),
-                tone: usize::from(i == 0) as u8,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let (option_labels, choices) = extract_question_choices(first_q, questions.len());
     let detail = if is_claude && questions.len() > 1 {
         format!("共 {} 个问题 · 建议切回终端回复", questions.len())
     } else {

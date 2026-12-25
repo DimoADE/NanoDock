@@ -346,5 +346,97 @@ fn legacy_json_with_enabled_catalog_cards_is_ignored_cleanly() {
     prefs.normalize();
     assert!(prefs.enabled);
     assert!(!prefs.enable_mail);
+    assert!(!prefs.is_card_enabled("mail"));
+    assert_eq!(prefs.card_enabled.get("mail"), Some(&false));
     assert_eq!(prefs.page_order.len(), DEFAULT_ISLAND_PAGE_ORDER.len());
+}
+
+#[test]
+fn island_style_mode_pref_mapping_and_predicates_match_legacy_contract() {
+    assert_eq!(IslandStyleMode::default(), IslandStyleMode::LiquidGlass);
+    assert_eq!(IslandStyleMode::from_pref(0), IslandStyleMode::LiquidGlass);
+    assert_eq!(IslandStyleMode::from_pref(1), IslandStyleMode::Classic);
+    assert_eq!(IslandStyleMode::from_pref(2), IslandStyleMode::Frosted);
+    assert_eq!(IslandStyleMode::from_pref(99), IslandStyleMode::Classic);
+
+    assert!(IslandStyleMode::LiquidGlass.is_liquid_glass());
+    assert!(IslandStyleMode::Classic.is_classic());
+    assert!(IslandStyleMode::Classic.is_obsidian());
+    assert!(IslandStyleMode::Frosted.is_frosted());
+    assert!(IslandStyleMode::CreamWarm.is_cream_warm());
+    assert!(IslandStyleMode::FloatingCloud.is_floating_cloud());
+    assert!(!IslandStyleMode::Frosted.is_obsidian());
+
+    let encoded = serde_json::to_string(&IslandStyleMode::Frosted).expect("encode style mode");
+    let decoded: IslandStyleMode = serde_json::from_str(&encoded).expect("decode style mode");
+    assert_eq!(decoded, IslandStyleMode::Frosted);
+}
+
+#[test]
+fn card_enabled_map_migrates_legacy_booleans_and_supports_custom_plugins() {
+    let legacy_json = r#"{
+        "show_media_lyrics": false,
+        "enable_shelf": false,
+        "enable_clipboard": true,
+        "enable_mail": false,
+        "enable_calendar": false,
+        "enable_todos": true,
+        "enable_health": false,
+        "enable_ai_quota": false,
+        "enable_ai_agents": true,
+        "enable_performance": false,
+        "enable_devices": false,
+        "enable_network": true,
+        "enable_messages": false,
+        "enable_privacy": false
+    }"#;
+    let mut prefs: NanoIslandPreferences =
+        serde_json::from_str(legacy_json).expect("deserialize legacy toggles");
+    assert!(prefs.card_enabled.is_empty());
+
+    // Fallback works even before explicit migration.
+    assert!(!prefs.is_card_enabled("media"));
+    assert!(!prefs.is_card_enabled("media_lyrics"));
+    assert!(!prefs.is_card_enabled("__mail__"));
+    assert!(prefs.is_card_enabled("clipboard"));
+    assert!(prefs.is_card_enabled("unknown.third_party.plugin"));
+
+    // Explicit card_enabled overrides legacy boolean and survives migration.
+    prefs.card_enabled.insert("mail".to_owned(), true);
+    prefs
+        .card_enabled
+        .insert("third_party.stock_ticker".to_owned(), false);
+    prefs.migrate_legacy_toggles_into_card_map();
+
+    assert!(prefs.is_card_enabled("mail"));
+    assert!(prefs.enable_mail, "explicit card_enabled must sync back to legacy toggle");
+    assert!(!prefs.is_card_enabled("media"));
+    assert!(!prefs.is_card_enabled("shelf"));
+    assert!(prefs.is_card_enabled("clipboard"));
+    assert!(!prefs.is_card_enabled("calendar"));
+    assert!(prefs.is_card_enabled("todos"));
+    assert!(!prefs.is_card_enabled("health"));
+    assert!(!prefs.is_card_enabled("ai_quota"));
+    assert!(prefs.is_card_enabled("ai_agents"));
+    assert!(!prefs.is_card_enabled("performance"));
+    assert!(!prefs.is_card_enabled("devices"));
+    assert!(prefs.is_card_enabled("network"));
+    assert!(!prefs.is_card_enabled("messages"));
+    assert!(!prefs.is_card_enabled("privacy"));
+    assert!(!prefs.is_card_enabled("third_party.stock_ticker"));
+    assert!(prefs.is_card_enabled("third_party.new_plugin"));
+
+    // Bidirectional writes update both map and legacy toggles (including derived group switches).
+    prefs.set_card_enabled("media_lyrics", true);
+    assert!(prefs.show_media_lyrics);
+    assert!(prefs.is_card_enabled("media"));
+
+    prefs.set_card_enabled("ai_agents", false);
+    assert!(!prefs.enable_ai_agents);
+    assert!(!prefs.enable_ai);
+
+    prefs.set_card_enabled("custom.pomodoro", false);
+    assert!(!prefs.is_card_enabled("custom.pomodoro"));
+    prefs.set_card_enabled("custom.pomodoro", true);
+    assert!(prefs.is_card_enabled("custom.pomodoro"));
 }

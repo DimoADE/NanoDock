@@ -42,18 +42,22 @@ pub fn capture_origin() -> BridgeProcessOrigin {
     }
 }
 
+/// Resolves the lower-cased parent executable stem for `pid` from a `(pid, parent_pid, exe)` table.
+pub(crate) fn resolve_parent_stem(table: &[(u32, u32, String)], pid: u32) -> Option<String> {
+    let parent = table.iter().find(|(entry_pid, _, _)| *entry_pid == pid)?.1;
+    let exe = table
+        .iter()
+        .find(|(entry_pid, _, _)| *entry_pid == parent)?
+        .2
+        .to_ascii_lowercase();
+    Some(exe.strip_suffix(".exe").unwrap_or(&exe).to_owned())
+}
+
 /// Returns the lower-cased parent executable stem (e.g. `"pwsh"`, `"python"`) as default
 /// activity source when a script omits `--source`.
 pub fn parent_process_stem() -> Option<String> {
     let table = named_processes();
-    let me = std::process::id();
-    let parent = table.iter().find(|(pid, _, _)| *pid == me)?.1;
-    let exe = table
-        .iter()
-        .find(|(pid, _, _)| *pid == parent)?
-        .2
-        .to_ascii_lowercase();
-    Some(exe.strip_suffix(".exe").unwrap_or(&exe).to_owned())
+    resolve_parent_stem(&table, std::process::id())
 }
 
 fn visible_console_hwnd() -> isize {

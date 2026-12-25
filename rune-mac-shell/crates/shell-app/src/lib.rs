@@ -8,7 +8,6 @@ pub mod apps_launcher;
 pub mod cli;
 pub mod features;
 pub mod genie_actor;
-mod island_window;
 pub mod layout;
 #[path = "main/desktop_sync.rs"]
 mod desktop_sync;

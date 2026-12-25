@@ -99,7 +99,7 @@ pub fn parse_duration_ms(raw: &str) -> Option<u64> {
         .map(|v| v.saturating_mul(1000).min(60_000))
 }
 
-fn parse_phase(raw: &str) -> CliActivityPhase {
+pub(crate) fn parse_phase(raw: &str) -> CliActivityPhase {
     match raw.trim().to_ascii_lowercase().as_str() {
         "done" | "ok" | "success" | "finished" => CliActivityPhase::Done,
         "failed" | "fail" | "error" => CliActivityPhase::Failed,
@@ -107,7 +107,7 @@ fn parse_phase(raw: &str) -> CliActivityPhase {
     }
 }
 
-fn parse_kind(raw: &str) -> Option<LiveActivityKind> {
+pub(crate) fn parse_kind(raw: &str) -> Option<LiveActivityKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "build" | "compile" | "test" | "cargo" => Some(LiveActivityKind::Build),
         "archive" | "zip" => Some(LiveActivityKind::Archive),

@@ -701,9 +701,9 @@ fn extract_struct_body(src: &str, struct_header: &str) -> String {
 /// `OnceLock`/`dyn Any` fields cannot sneak back onto top-level `ShellRuntime`.
 #[test]
 fn redline_legacy_late_hooks_ratchet_only_shrinks() {
-    const LEGACY_ONCE_LOCK_CEILING: usize = 38;
-    const LEGACY_DYN_ANY_CEILING: usize = 2;
-    const RUNTIME_TOP_ONCE_LOCK_CEILING: usize = 1;
+    const LEGACY_ONCE_LOCK_CEILING: usize = 37;
+    const LEGACY_DYN_ANY_CEILING: usize = 1;
+    const RUNTIME_TOP_ONCE_LOCK_CEILING: usize = 0;
     const RUNTIME_TOP_DYN_ANY_CEILING: usize = 0;
 
     let runtime_dir = workspace_crates_dir()

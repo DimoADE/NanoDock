@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use rune::AppHandle;
 use shell_compositor::InteractiveHitRegions;
@@ -295,7 +295,6 @@ macro_rules! build_shell_runtime {
             click_guards: DockClickGuardState::default(),
             home_indicator: HomeIndicatorRuntimeState::default(),
             widget_summary: RwLock::new(WidgetRuntimeSummary::default()),
-            island_hooks: OnceLock::new(),
             feature_registry: Arc::new(nano_shell_api::FeatureRegistry::new()),
             command_bus: crate::app::command_bus::AppCommandBus::new(),
         }

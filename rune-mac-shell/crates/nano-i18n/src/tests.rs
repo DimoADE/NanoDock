@@ -253,3 +253,115 @@ fn app_user_errors_cover_all_four_locales_without_simplified_leakage() {
         "腳本預檢失敗"
     );
 }
+
+#[test]
+fn island_i18n_covers_all_14_categories_and_common_labels_without_simplified_leakage() {
+    use crate::island::{
+        IslandCardCategory, card_description, card_label, card_short_label, common_labels, loc4,
+    };
+
+    assert_eq!(loc4(UiLocale::ZhCn, "简", "繁", "港", "En"), "简");
+    assert_eq!(loc4(UiLocale::ZhTw, "简", "繁", "港", "En"), "繁");
+    assert_eq!(loc4(UiLocale::ZhHk, "简", "繁", "港", "En"), "港");
+    assert_eq!(loc4(UiLocale::EnUs, "简", "繁", "港", "En"), "En");
+
+    assert_eq!(IslandCardCategory::ALL.len(), 14);
+    for cat in IslandCardCategory::ALL {
+        let key = cat.card_id();
+        assert_eq!(IslandCardCategory::from_key(key), Some(cat));
+        assert_eq!(
+            IslandCardCategory::from_key(&format!("__{key}__")),
+            Some(cat)
+        );
+
+        for &locale in UiLocale::ALL {
+            let label = cat.label(locale);
+            let short = cat.short_label(locale);
+            let desc = cat.description(locale);
+            assert_eq!(card_label(locale, key), Some(label));
+            assert_eq!(card_short_label(locale, key), Some(short));
+            assert_eq!(card_description(locale, key), Some(desc));
+
+            for text in [label, short, desc] {
+                assert!(!text.trim().is_empty(), "empty text for {cat:?} {locale:?}");
+                match locale {
+                    UiLocale::EnUs => assert!(
+                        !contains_cjk_or_fullwidth(text),
+                        "EnUs leaked CJK for {cat:?}: `{text}`"
+                    ),
+                    UiLocale::ZhTw | UiLocale::ZhHk => assert!(
+                        !contains_simplified_only_hanzi(text),
+                        "{locale:?} leaked Simplified Hanzi for {cat:?}: `{text}`"
+                    ),
+                    UiLocale::ZhCn => {}
+                }
+            }
+        }
+    }
+
+    for &locale in UiLocale::ALL {
+        let c = common_labels(locale);
+        let all = [
+            c.island_title,
+            c.island_subtitle,
+            c.gallery_title,
+            c.back,
+            c.refresh,
+            c.save,
+            c.cancel,
+            c.settings,
+            c.close,
+            c.enabled,
+            c.disabled,
+            c.not_configured,
+            c.open,
+            c.copy,
+            c.copied,
+            c.clear,
+            c.delete,
+            c.pin,
+            c.unpin,
+            c.loading,
+            c.empty,
+            c.retry,
+            c.detach,
+            c.merge_back,
+            c.active,
+            c.idle,
+        ];
+        for text in all {
+            assert!(!text.trim().is_empty(), "empty common label for {locale:?}");
+            match locale {
+                UiLocale::EnUs => assert!(
+                    !contains_cjk_or_fullwidth(text),
+                    "EnUs common label leaked CJK: `{text}`"
+                ),
+                UiLocale::ZhTw | UiLocale::ZhHk => assert!(
+                    !contains_simplified_only_hanzi(text),
+                    "{locale:?} common label leaked Simplified Hanzi: `{text}`"
+                ),
+                UiLocale::ZhCn => {}
+            }
+        }
+    }
+
+    // Spot-check TW vs HK regional terminology.
+    assert_eq!(IslandCardCategory::Calendar.label(UiLocale::ZhTw), "行程");
+    assert_eq!(IslandCardCategory::Calendar.label(UiLocale::ZhHk), "日程");
+    assert_eq!(
+        IslandCardCategory::Mail.label(UiLocale::ZhTw),
+        "信箱與驗證碼"
+    );
+    assert_eq!(
+        IslandCardCategory::Mail.label(UiLocale::ZhHk),
+        "電郵與驗證碼"
+    );
+    assert_eq!(
+        IslandCardCategory::Privacy.label(UiLocale::ZhTw),
+        "隱私守護"
+    );
+    assert_eq!(
+        IslandCardCategory::Privacy.label(UiLocale::ZhHk),
+        "私隱守護"
+    );
+}

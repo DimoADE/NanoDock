@@ -792,12 +792,15 @@ fn gallery_save_commits_both_targets_and_preserves_existing_settings() {
     assert!(save(&gallery.draft).is_err(),"stale drafts must not replace a newer layout");
 }
 
+#[cfg(feature = "feat-island")]
 #[test]
 fn snapshot_weather_island_nodelane_views() {
+    use feat_island::ui::{
+        IslandColorScheme, IslandPluginCard, NanoIslandState, render_island_full_card,
+    };
     use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
     use rune::{Env, Runtime};
     use shell_ui::UiLocale;
-    use shell_ui::island::{IslandPluginCard, NanoIslandState, render_island_full_card};
     use shell_widget_ir::WidgetSize;
     use shell_widgets::{
         HostLogBuffer, HostTelemetrySnapshot, SandboxEvalRequest, SwrNetService, WidgetKvStore,
@@ -866,9 +869,9 @@ fn snapshot_weather_island_nodelane_views() {
         s.locale = UiLocale::ZhCn;
         s.dark_mode = dark;
         s.config.color_scheme = if dark {
-            shell_ui::island::IslandColorScheme::Dark
+            IslandColorScheme::Dark
         } else {
-            shell_ui::island::IslandColorScheme::Light
+            IslandColorScheme::Light
         };
         s.reduce_transparency = reduced;
         s.mounted_cards = vec![IslandPluginCard {

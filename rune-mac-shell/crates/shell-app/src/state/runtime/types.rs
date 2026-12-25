@@ -550,7 +550,6 @@ pub struct ShellRuntime {
     pub(in crate::state) core_flags: RuntimeCoreFlags,
     pub(in crate::state) home_indicator: HomeIndicatorRuntimeState,
     pub(crate) widget_summary: RwLock<WidgetRuntimeSummary>,
-    pub(in crate::state) island_hooks: OnceLock<Arc<dyn super::island::IslandRuntimeHooks>>,
     /// Layer 2 microkernel feature registry & bounded `AppCommand` bus (Wave 3).
     pub(crate) feature_registry: Arc<nano_shell_api::FeatureRegistry>,
     pub(crate) command_bus: crate::app::command_bus::AppCommandBus,

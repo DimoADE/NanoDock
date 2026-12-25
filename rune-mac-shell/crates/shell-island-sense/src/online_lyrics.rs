@@ -378,13 +378,15 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
             let prefix: String = frac.chars().take(3).collect();
             let raw_val: u64 = prefix.parse().ok()?;
             match prefix.len() {
-                1 => raw_val * 100,
-                2 => raw_val * 10,
+                1 => raw_val.checked_mul(100)?,
+                2 => raw_val.checked_mul(10)?,
                 _ => raw_val,
             }
         }
     };
-    Some(minutes * 60_000 + seconds * 1_000 + millis)
+    let min_ms = minutes.checked_mul(60_000)?;
+    let sec_ms = seconds.checked_mul(1_000)?;
+    min_ms.checked_add(sec_ms)?.checked_add(millis)
 }
 
 fn apply_offset_ms(timestamp_ms: u64, offset_ms: i64) -> u64 {

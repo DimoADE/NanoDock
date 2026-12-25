@@ -167,7 +167,7 @@ pub struct DailyHealthSnapshot {
 
 /// User actions emitted by the Calendar / Todo / Health UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", content = "payload", rename_all = "snake_case")]
 pub enum DailyAction {
     SetSubTab(u8),
     SetCalendarViewMode(u8),

@@ -72,7 +72,7 @@ pub use overlays::{
 pub(crate) use runtime::{detected_low_cost_igpu, record_detected_low_cost_igpu};
 #[allow(unused_imports)]
 pub use runtime::{
-    AppMgrFocusTarget, DockAutoHideSyncFn, DockLayoutReconfigureFn, IslandRuntimeHooks,
+    AppMgrFocusTarget, DockAutoHideSyncFn, DockLayoutReconfigureFn,
     LegacyLateHooks, OsTelemetryStore, PersistenceStores, RefreshTrackerFn, ShellRuntime,
     ShotTriggerAction, SurfaceWakeFn, WidgetRuntimeSummary, WindowRegistry,
     compute_window_animations_disabled, default_motion_config_path, load_or_init_motion_config_at,

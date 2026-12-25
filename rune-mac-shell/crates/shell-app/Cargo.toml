@@ -17,9 +17,10 @@ default = [
     "feat-files",
     "feat-widgets",
     "feat-stage-manager",
+    "feat-island",
 ]
 # Enables Rune's release-mode headless agent tooling (`--snap`, `--tree`, `--desktop`, `--script`,
-# etc.). End-user release packaging builds with `--no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager`
+# etc.). End-user release packaging builds with `--no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager,feat-island`
 # to trim ~3.5 MB from NanoDock.exe; `--no-default-features` also builds a lean shell without
 # vertical feature crates.
 dev-tooling = [
@@ -32,6 +33,7 @@ dev-tooling = [
     "feat-files?/dev-tooling",
     "feat-widgets?/dev-tooling",
     "feat-stage-manager?/dev-tooling",
+    "feat-island?/dev-tooling",
 ]
 feat-archive = ["dep:feat-archive"]
 feat-appmgr = ["dep:feat-appmgr"]
@@ -41,6 +43,7 @@ feat-search = ["dep:feat-search"]
 feat-files = ["dep:feat-files"]
 feat-widgets = ["dep:feat-widgets"]
 feat-stage-manager = ["dep:feat-stage-manager"]
+feat-island = ["dep:feat-island"]
 
 [dependencies]
 arc-swap = "1"
@@ -49,6 +52,7 @@ feat-appmgr = { workspace = true, optional = true }
 feat-archive = { workspace = true, optional = true }
 feat-capture = { workspace = true, optional = true }
 feat-files = { workspace = true, optional = true }
+feat-island = { workspace = true, optional = true }
 feat-search = { workspace = true, optional = true }
 feat-stage-manager = { workspace = true, optional = true }
 feat-sysmon = { workspace = true, optional = true }
@@ -71,17 +75,12 @@ shell-archive = { workspace = true }
 shell-capture = { workspace = true }
 shell-compositor = { workspace = true }
 shell-files = { workspace = true }
-shell-island-ai = { workspace = true }
 shell-island-core = { workspace = true }
-shell-island-daily = { workspace = true }
-shell-island-mail = { workspace = true }
 shell-island-sense = { workspace = true }
-shell-island-shelf = { workspace = true }
 shell-search = { workspace = true, features = ["engine"] }
 shell-sysmon = { workspace = true }
 shell-ui = { workspace = true }
 shell-widget-ir = { workspace = true }
-shell-widgets = { workspace = true }
 shell-win32 = { workspace = true }
 ureq = { workspace = true }
 windows = { workspace = true, features = [
@@ -166,6 +165,9 @@ windows-link = { workspace = true }
 windows-registry = { workspace = true }
 windows-threading = { workspace = true }
 windows-version = { workspace = true }
+
+[dev-dependencies]
+shell-widgets = { workspace = true }
 
 [lints]
 workspace = true

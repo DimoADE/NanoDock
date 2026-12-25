@@ -250,7 +250,7 @@ pub struct AiHubSnapshot {
 
 /// User actions emitted by the AI Hub UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", content = "payload", rename_all = "snake_case")]
 pub enum AiAction {
     SetSubTab(u8),
     RefreshAll,

@@ -203,7 +203,7 @@ fn handle_audio_changed(
     let changed = prev_audio.0 != Some(evt.volume_percent) || prev_audio.1 != evt.muted;
     if prev_audio.0.is_some() && changed && !rt.is_control_center_open() {
         let handled_by_island = if rt.is_island_hud_active() {
-            let hud_act = crate::island_window::data_bridge::format_volume_hud_payload(
+            let hud_act = crate::features::island_bridge::format_volume_hud_payload(
                 evt.volume_percent,
                 evt.muted,
                 rt.locale(),

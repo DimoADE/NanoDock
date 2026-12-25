@@ -189,7 +189,7 @@ pub struct MailSnapshot {
 
 /// User actions emitted by the Mail & OTP UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", content = "payload", rename_all = "snake_case")]
 pub enum MailAction {
     RefreshAll,
     SetFilter(MailFilterMode),

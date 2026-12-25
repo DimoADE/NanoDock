@@ -284,14 +284,23 @@ pub(super) fn build_all_window_specs(
         &desktop_widgets_host,
         extract_win32_hwnd,
     ));
-    windows.push(crate::island_window::build_island_window_spec(
-        surface.island_app,
-        is_headless,
-        launch_cfg,
-        surface.island_size_dip,
-        &runtime,
-        &hosts.island_controller,
-    ));
+    #[cfg(feature = "feat-island")]
+    {
+        let island_opts = feat_island::IslandLaunchOptions {
+            is_virtual_desktop: launch_cfg.is_virtual_desktop,
+            targeted_window: launch_cfg.targeted_window.clone(),
+            targeted_scene: launch_cfg.targeted_scene.clone(),
+            requested_size_dip: launch_cfg.requested_size_dip,
+        };
+        windows.push(crate::features::island_bridge::build_island_window_spec(
+            surface.island_app,
+            is_headless,
+            &island_opts,
+            surface.island_size_dip,
+            &runtime,
+            &hosts.island_controller,
+        ));
+    }
     if is_headless {
         windows.push(build_headless_home_indicator_window(launch_cfg, &runtime));
     }

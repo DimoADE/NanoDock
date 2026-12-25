@@ -15,7 +15,6 @@ pub mod colors;
 pub mod dock;
 pub mod home_indicator;
 pub mod i18n;
-pub mod island;
 pub mod settings_window;
 pub mod menubar;
 pub mod motion;
@@ -298,24 +297,6 @@ pub use colors::{
     shot_palette, shot_parse_hex_color, shot_swatch_color, toast_banner_body_hover_fill,
     toast_banner_close_pill_border, toast_banner_close_pill_fill,
     toast_banner_close_pill_hover_fill, warning_amber_for,
-};
-pub use island::{
-    DetachedDragCallback, DetachedDragPhaseCallback, DetachedIslandCallbacks, DetachedIslandState,
-    DetachedMergeCallback, DetachedPinCallback, DetachedWidgetActionCallback,
-    ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_COMPACT_H_DIP,
-    ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP, ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP,
-    ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP,
-    ISLAND_EXPANDED_W_DIP, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP, IslandAlign,
-    IslandBridgeAutoAnim, IslandBridgeDragState, IslandCallbacks, IslandColorScheme, IslandCopy,
-    IslandDetachCallback, IslandDockMode, IslandDragPhase, IslandExpandTrigger,
-    IslandHitRectsCallback, IslandHudKind, IslandMainDragCallback, IslandMediaActivity,
-    IslandNetworkActivity, IslandPhase, IslandPhaseCallback, IslandPluginCard, IslandPointCallback,
-    IslandShapeStyle, IslandSimpleCallback, IslandStepResult, IslandStringCallback,
-    IslandStyleMode, IslandSystemHudActivity, IslandWidgetActionCallback, NanoIslandConfig,
-    NanoIslandState, build_liquid_bridge_spec, detached_island_view, detached_island_window_view,
-    format_media_time, format_network_rate, island_copy, nano_island_poll, nano_island_view,
-    nano_island_window_view, rect_edge_gap_dip_f32, render_bridge_layer, render_compact_capsule,
-    render_expanded_card, render_hidden_edge_strip, render_vertical_capsule,
 };
 pub use home_indicator::{
     HomeIndicatorPhase, HomeIndicatorState, HomeIndicatorTickResult, home_indicator_poll,

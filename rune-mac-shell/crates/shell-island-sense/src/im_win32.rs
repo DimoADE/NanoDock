@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use shell_island_core::ImAppKind;
 use shell_win32::raii::OwnedHandle;
@@ -35,6 +36,7 @@ use crate::im_classify::{
     classify_im_exe_name, classify_im_window, classify_im_window_with_exe,
 };
 use crate::im_monitor::ImWindowSample;
+pub use crate::tray_icon_cache::{DEFAULT_TRAY_ICON_CACHE_TTL, TrayIconIdCache};
 
 const MIN_MAIN_WINDOW_PX: i32 = 300;
 const DINGTALK_FRAME_CLASS: &str = "StandardFrame_DingTalk";
@@ -286,34 +288,35 @@ fn activate_qq_from_tray(target: HWND, pid: u32, class_name: &str) -> bool {
     } else {
         find_tray_host_of_pid(pid, QQ_TRAY_HOST_CLASS)
     };
-    if let Some(host) = tray_host {
-        let icons = discover_tray_host_icon_ids(host);
-        if let [icon_id] = icons.as_slice() {
-            let mut posted = true;
-            for event in [
-                WM_LBUTTONDOWN,
-                WM_LBUTTONUP,
-                WM_LBUTTONDBLCLK,
-                WM_LBUTTONUP,
-            ] {
-                if unsafe {
-                    PostMessageW(
-                        Some(host),
-                        WM_APP + 1,
-                        WPARAM(*icon_id as usize),
-                        LPARAM(event as isize),
-                    )
-                }
-                .is_err()
-                {
-                    posted = false;
-                    break;
-                }
+    if let Some(host) = tray_host
+        && let Some(icons) = try_get_cached_or_trigger_async_probe(host)
+        && let [icon_id] = icons.as_slice()
+    {
+        let mut posted = true;
+        for event in [
+            WM_LBUTTONDOWN,
+            WM_LBUTTONUP,
+            WM_LBUTTONDBLCLK,
+            WM_LBUTTONUP,
+        ] {
+            if unsafe {
+                PostMessageW(
+                    Some(host),
+                    WM_APP + 1,
+                    WPARAM(*icon_id as usize),
+                    LPARAM(event as isize),
+                )
             }
-            if posted {
-                return true;
+            .is_err()
+            {
+                posted = false;
+                break;
             }
         }
+        if posted {
+            return true;
+        }
+        tray_icon_cache().invalidate(host.0 as isize);
     }
 
     // Classic QQ (`TXGuiFoundation`) hidden main window fallback when no Electron tray host exists.
@@ -324,7 +327,25 @@ fn activate_qq_from_tray(target: HWND, pid: u32, class_name: &str) -> bool {
     false
 }
 
-fn discover_tray_host_icon_ids(host: HWND) -> Vec<u32> {
+static TRAY_ICON_ID_CACHE: OnceLock<TrayIconIdCache> = OnceLock::new();
+
+fn tray_icon_cache() -> &'static TrayIconIdCache {
+    TRAY_ICON_ID_CACHE.get_or_init(|| TrayIconIdCache::new(DEFAULT_TRAY_ICON_CACHE_TTL))
+}
+
+/// Returns cached tray icon IDs for `host` in O(1), or triggers a deduplicated background probe
+/// without blocking the caller on 257 synchronous `Shell_NotifyIconGetRect` RPC calls.
+fn try_get_cached_or_trigger_async_probe(host: HWND) -> Option<Vec<u32>> {
+    let raw_hwnd = host.0 as isize;
+    tray_icon_cache().try_get_cached_or_trigger_async_probe(raw_hwnd, |hwnd_val| {
+        discover_tray_host_icon_ids_blocking(HWND(hwnd_val as *mut c_void))
+    })
+}
+
+fn discover_tray_host_icon_ids_blocking(host: HWND) -> Vec<u32> {
+    if host.0.is_null() || !unsafe { IsWindow(Some(host)).as_bool() } {
+        return Vec::new();
+    }
     let mut ids = Vec::new();
     for id in 0..=256u32 {
         let ident = NOTIFYICONIDENTIFIER {

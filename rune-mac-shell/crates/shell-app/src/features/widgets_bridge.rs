@@ -823,9 +823,6 @@ mod enabled {
             bridge,
         );
         register_widgets_handle(&host_handle);
-        crate::state::ShellRuntime::register_island_plugin_mounts_sync_fn(
-            sync_island_plugin_mounts_for_shell,
-        );
         let feature = Arc::new(WidgetsFeature::new(host_handle.clone()));
         register_widgets_feature(&runtime.feature_registry, &feature);
         if let Ok(mut slot) = ACTIVE_WIDGETS_FEATURE.lock() {
@@ -834,7 +831,9 @@ mod enabled {
         (app, handle, host_handle)
     }
 
-    fn sync_island_plugin_mounts_for_shell(_rt: &ShellRuntime) {
+    /// Reconciles live mounted/detached NanoIsland `.rn` plugin instances inside the widget
+    /// worker against the latest persisted `Preferences.island`.
+    pub fn sync_island_plugin_mounts_now() {
         if let Some(host) = active_widgets_handle() {
             let prefs = host.bridge().island_preferences();
             let detached: Vec<String> = prefs
@@ -920,6 +919,7 @@ pub use enabled::{
     popover_scene_widget_settings_dark, popover_scene_widget_settings_en,
     popover_scene_widget_settings_light, popover_scene_widget_settings_rt, register_widgets_handle,
     resolve_widgets_controller, run_widget_audit_cli, shutdown_widgets, start_widget_dev_hotkey,
+    sync_island_plugin_mounts_now,
 };
 
 #[cfg(not(feature = "feat-widgets"))]
@@ -969,10 +969,11 @@ mod disabled {
     }
 
     pub fn shutdown_widgets() {}
+    pub fn sync_island_plugin_mounts_now() {}
 }
 
 #[cfg(not(feature = "feat-widgets"))]
 pub use disabled::{
     SecondaryDesktopWidgetsHost, WidgetRuntimeSummary, island_widget_instance_id,
-    run_widget_audit_cli, shutdown_widgets,
+    run_widget_audit_cli, shutdown_widgets, sync_island_plugin_mounts_now,
 };

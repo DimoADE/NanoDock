@@ -1290,6 +1290,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "feat-island"
+version = "0.3.0"
+dependencies = [
+ "image",
+ "macos-kit",
+ "macos-optical",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "png",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-archive",
+ "shell-capture",
+ "shell-compositor",
+ "shell-island-ai",
+ "shell-island-core",
+ "shell-island-daily",
+ "shell-island-mail",
+ "shell-island-sense",
+ "shell-island-shelf",
+ "shell-sysmon",
+ "shell-ui",
+ "shell-widget-ir",
+ "shell-win32",
+ "ureq",
+ "windows",
+ "windows-registry",
+]
+
+[[package]]
 name = "feat-search"
 version = "0.3.0"
 dependencies = [
@@ -2298,6 +2331,7 @@ name = "macos-kit-studio"
 version = "0.3.0"
 dependencies = [
  "feat-capture",
+ "feat-island",
  "feat-sysmon",
  "macos-kit",
  "macos-optical",
@@ -4367,6 +4401,7 @@ dependencies = [
  "feat-archive",
  "feat-capture",
  "feat-files",
+ "feat-island",
  "feat-search",
  "feat-stage-manager",
  "feat-sysmon",
@@ -4389,12 +4424,8 @@ dependencies = [
  "shell-capture",
  "shell-compositor",
  "shell-files",
- "shell-island-ai",
  "shell-island-core",
- "shell-island-daily",
- "shell-island-mail",
  "shell-island-sense",
- "shell-island-shelf",
  "shell-search",
  "shell-sysmon",
  "shell-ui",

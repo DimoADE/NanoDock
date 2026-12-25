@@ -1,8 +1,67 @@
 //! Persistent preferences for the built-in NanoIsland dynamic top-bar & desktop-widget suite.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+
+/// Optical material theme for NanoIsland surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IslandStyleMode {
+    #[default]
+    LiquidGlass,
+    Classic,
+    Frosted,
+    CreamWarm,
+    FloatingCloud,
+}
+
+impl IslandStyleMode {
+    #[inline]
+    #[must_use]
+    pub const fn from_pref(raw: u32) -> Self {
+        match raw {
+            0 => Self::LiquidGlass,
+            2 => Self::Frosted,
+            _ => Self::Classic,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_classic(self) -> bool {
+        matches!(self, Self::Classic)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_frosted(self) -> bool {
+        matches!(self, Self::Frosted)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_liquid_glass(self) -> bool {
+        matches!(self, Self::LiquidGlass)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_cream_warm(self) -> bool {
+        matches!(self, Self::CreamWarm)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_floating_cloud(self) -> bool {
+        matches!(self, Self::FloatingCloud)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_obsidian(self) -> bool {
+        self.is_classic()
+    }
+}
 
 /// Default built-in `.rn` plugin identifiers mounted on NanoIsland (empty by default so all
 /// 14 dedicated built-in islands map 1:1 with the Component Library without duplicate `desk_hub`).
@@ -100,6 +159,50 @@ pub fn is_builtin_island_page_id(id: &str) -> bool {
     trimmed.starts_with("__")
         || trimmed.eq_ignore_ascii_case("media")
         || trimmed.eq_ignore_ascii_case("network")
+}
+
+type LegacyToggleGetter = fn(&NanoIslandPreferences) -> bool;
+
+const LEGACY_CARD_TOGGLES: &[(&str, LegacyToggleGetter)] = &[
+    ("media", |p| p.show_media_lyrics),
+    ("calendar", |p| p.enable_calendar),
+    ("todos", |p| p.enable_todos),
+    ("health", |p| p.enable_health),
+    ("shelf", |p| p.enable_shelf),
+    ("clipboard", |p| p.enable_clipboard),
+    ("mail", |p| p.enable_mail),
+    ("ai_quota", |p| p.enable_ai_quota),
+    ("ai_agents", |p| p.enable_ai_agents),
+    ("performance", |p| p.enable_performance),
+    ("devices", |p| p.enable_devices),
+    ("network", |p| p.enable_network),
+    ("messages", |p| p.enable_messages),
+    ("privacy", |p| p.enable_privacy),
+];
+
+fn canonical_builtin_card_id(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("__")
+        .and_then(|s| s.strip_suffix("__"))
+        .unwrap_or(trimmed);
+    match stripped.to_ascii_lowercase().as_str() {
+        "media" | "media_lyrics" | "media-lyrics" => Some("media"),
+        "calendar" => Some("calendar"),
+        "todos" => Some("todos"),
+        "health" => Some("health"),
+        "shelf" => Some("shelf"),
+        "clipboard" => Some("clipboard"),
+        "mail" => Some("mail"),
+        "ai_quota" | "ai-quota" => Some("ai_quota"),
+        "ai_agents" | "ai-agents" => Some("ai_agents"),
+        "performance" => Some("performance"),
+        "devices" => Some("devices"),
+        "network" => Some("network"),
+        "messages" => Some("messages"),
+        "privacy" => Some("privacy"),
+        _ => None,
+    }
 }
 
 /// Persistent placement and state of a NanoIsland plugin detached onto the desktop.
@@ -295,6 +398,13 @@ pub struct NanoIslandPreferences {
     /// Enable the dedicated Privacy Guard island (`__privacy__`, `true`).
     #[serde(default = "default_true")]
     pub enable_privacy: bool,
+    /// Data-driven per-card enable map keyed by canonical card/plugin ID (e.g. `"media"`,
+    /// `"mail"`, `"ai_quota"`, or custom third-party plugin keys).
+    ///
+    /// Overrides the legacy boolean toggle fields when an entry is present; missing entries fall
+    /// back to legacy booleans for built-in cards and default to `true` for custom plugins.
+    #[serde(default)]
+    pub card_enabled: BTreeMap<String, bool>,
     /// Ordered expanded-panel page keys (deduplicated, non-empty fallback to 14 built-in pages).
     pub page_order: Vec<String>,
     /// Ordered compact-bar resident slot keys (deduplicated, non-empty fallback to 10 slots).
@@ -410,6 +520,7 @@ impl Default for NanoIslandPreferences {
             enable_network: true,
             enable_messages: true,
             enable_privacy: true,
+            card_enabled: BTreeMap::new(),
             page_order: default_string_list(DEFAULT_ISLAND_PAGE_ORDER),
             resident_order: default_string_list(DEFAULT_ISLAND_RESIDENT_ORDER),
             media_source_mode: 0,
@@ -550,6 +661,7 @@ impl NanoIslandPreferences {
     pub fn normalize(&mut self) {
         self.normalize_appearance_and_plugins();
         self.normalize_pages_and_module_options();
+        self.migrate_legacy_toggles_into_card_map();
     }
 
     fn normalize_appearance_and_plugins(&mut self) {
@@ -641,6 +753,123 @@ impl NanoIslandPreferences {
         self.enable_shelf_clip = self.enable_shelf || self.enable_clipboard;
         self.enable_daily = self.enable_calendar || self.enable_todos || self.enable_health;
         self.enable_ai = self.enable_ai_quota || self.enable_ai_agents;
+    }
+
+    /// Returns whether the island card identified by `card_id` is enabled.
+    ///
+    /// Lookup order:
+    /// 1. Explicit entry in [`Self::card_enabled`] (checking both the trimmed raw ID and its
+    ///    canonical built-in key, such as `"__mail__"` -> `"mail"` or `"media_lyrics"` -> `"media"`).
+    /// 2. Legacy boolean field fallback for the 14 built-in cards.
+    /// 3. Defaults to `true` for unknown custom third-party plugin IDs.
+    #[must_use]
+    pub fn is_card_enabled(&self, card_id: &str) -> bool {
+        let trimmed = card_id.trim();
+        if let Some(&explicit) = self.card_enabled.get(trimmed) {
+            return explicit;
+        }
+        if let Some(canonical) = canonical_builtin_card_id(trimmed) {
+            if let Some(&explicit) = self.card_enabled.get(canonical) {
+                return explicit;
+            }
+            return self.legacy_toggle_for_canonical(canonical).unwrap_or(true);
+        }
+        true
+    }
+
+    /// Sets the enabled state of `card_id`, writing into [`Self::card_enabled`] and synchronizing
+    /// the corresponding legacy boolean switch (plus derived legacy group switches) for built-in
+    /// cards.
+    pub fn set_card_enabled(&mut self, card_id: &str, enabled: bool) {
+        let trimmed = card_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(canonical) = canonical_builtin_card_id(trimmed) {
+            if trimmed != canonical {
+                self.card_enabled.remove(trimmed);
+            }
+            self.card_enabled.insert(canonical.to_owned(), enabled);
+            self.set_legacy_toggle_for_canonical(canonical, enabled);
+            self.sync_derived_switches();
+        } else {
+            self.card_enabled.insert(trimmed.to_owned(), enabled);
+        }
+    }
+
+    /// Migrates all legacy boolean toggle fields into [`Self::card_enabled`], preserving any
+    /// explicit overrides already recorded in [`Self::card_enabled`] and reconciling legacy
+    /// boolean fields to match explicit overrides.
+    pub fn migrate_legacy_toggles_into_card_map(&mut self) {
+        let existing = std::mem::take(&mut self.card_enabled);
+        for (raw_key, enabled) in existing {
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(canonical) = canonical_builtin_card_id(trimmed) {
+                // Prefer already-canonical key if both alias and canonical were present.
+                if trimmed == canonical {
+                    self.card_enabled.insert(canonical.to_owned(), enabled);
+                } else {
+                    self.card_enabled
+                        .entry(canonical.to_owned())
+                        .or_insert(enabled);
+                }
+            } else {
+                self.card_enabled.insert(trimmed.to_owned(), enabled);
+            }
+        }
+
+        for &(canonical, getter) in LEGACY_CARD_TOGGLES {
+            if let Some(&explicit) = self.card_enabled.get(canonical) {
+                self.set_legacy_toggle_for_canonical(canonical, explicit);
+            } else {
+                self.card_enabled
+                    .insert(canonical.to_owned(), getter(self));
+            }
+        }
+        self.sync_derived_switches();
+    }
+
+    fn legacy_toggle_for_canonical(&self, canonical: &str) -> Option<bool> {
+        match canonical {
+            "media" => Some(self.show_media_lyrics),
+            "calendar" => Some(self.enable_calendar),
+            "todos" => Some(self.enable_todos),
+            "health" => Some(self.enable_health),
+            "shelf" => Some(self.enable_shelf),
+            "clipboard" => Some(self.enable_clipboard),
+            "mail" => Some(self.enable_mail),
+            "ai_quota" => Some(self.enable_ai_quota),
+            "ai_agents" => Some(self.enable_ai_agents),
+            "performance" => Some(self.enable_performance),
+            "devices" => Some(self.enable_devices),
+            "network" => Some(self.enable_network),
+            "messages" => Some(self.enable_messages),
+            "privacy" => Some(self.enable_privacy),
+            _ => None,
+        }
+    }
+
+    fn set_legacy_toggle_for_canonical(&mut self, canonical: &str, enabled: bool) {
+        match canonical {
+            "media" => self.show_media_lyrics = enabled,
+            "calendar" => self.enable_calendar = enabled,
+            "todos" => self.enable_todos = enabled,
+            "health" => self.enable_health = enabled,
+            "shelf" => self.enable_shelf = enabled,
+            "clipboard" => self.enable_clipboard = enabled,
+            "mail" => self.enable_mail = enabled,
+            "ai_quota" => self.enable_ai_quota = enabled,
+            "ai_agents" => self.enable_ai_agents = enabled,
+            "performance" => self.enable_performance = enabled,
+            "devices" => self.enable_devices = enabled,
+            "network" => self.enable_network = enabled,
+            "messages" => self.enable_messages = enabled,
+            "privacy" => self.enable_privacy = enabled,
+            _ => {}
+        }
     }
 
     /// Ensures every detached slot lies inside a visible monitor work area (`[left, top, right, bottom]`).

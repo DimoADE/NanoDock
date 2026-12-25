@@ -168,7 +168,6 @@ pub struct WindowRegistry {
     #[cfg(feature = "feat-widgets")]
     pub(crate) secondary_desktop_widgets_surfaces:
         RwLock<HashMap<isize, SecondaryDesktopWidgetsSurfaceEntry>>,
-    pub island_handle: OnceLock<AppHandle<shell_ui::island::NanoIslandState>>,
     /// Live top MenuBar window `HWND` (registered on window creation).
     pub menubar_hwnd: AtomicIsize,
     /// Live bottom Dock window `HWND` (registered on window creation).
@@ -204,7 +203,6 @@ impl WindowRegistry {
             desktop_widgets_handle: OnceLock::new(),
             #[cfg(feature = "feat-widgets")]
             secondary_desktop_widgets_surfaces: RwLock::new(HashMap::new()),
-            island_handle: OnceLock::new(),
             menubar_hwnd: AtomicIsize::new(0),
             dock_hwnd: AtomicIsize::new(0),
             popover_hwnd: AtomicIsize::new(0),
@@ -266,5 +264,4 @@ pub struct LegacyLateHooks {
     pub populate_empty_desktop: OnceLock<SurfaceWakeFn>,
     pub dock_screenshot_sync: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
     pub taskbar_visibility_sync: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub island_controller: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }

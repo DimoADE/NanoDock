@@ -58,7 +58,8 @@ pub(super) fn wire_all_ui_callbacks(
         Arc::new(Mutex::new(TrayHoverSessionState::default()));
 
     wire_overlay_and_launcher_callbacks(surface, hosts);
-    crate::island_window::wire_island_callbacks_and_hooks(
+    #[cfg(feature = "feat-island")]
+    let _ = crate::features::island_bridge::wire_island_callbacks_and_hooks(
         is_headless,
         &surface.runtime,
         &surface.island_handle,

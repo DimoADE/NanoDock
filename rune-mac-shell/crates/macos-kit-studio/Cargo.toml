@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 feat-capture = { workspace = true, features = ["dev-tooling"] }
+feat-island = { workspace = true, features = ["dev-tooling"] }
 feat-sysmon = { workspace = true, features = ["dev-tooling"] }
 macos-kit = { workspace = true }
 macos-optical = { workspace = true }

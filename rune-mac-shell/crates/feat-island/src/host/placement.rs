@@ -1,0 +1,655 @@
+//! Multi-edge physical-pixel placement, auto-hide probe alignment, EdgeNotch flush detection,
+//! and frame-locked `HostBackdrop` / `WM_NCHITTEST` sync for [`NanoIslandController`].
+
+use std::sync::RwLock;
+
+use rune::AppHandle;
+use shell_compositor::island_surface::{
+    IslandDockEdge, IslandPlacementInput, compute_auto_hide_wake_zone_px,
+    compute_island_window_rect_px, compute_symmetric_safe_width_px,
+    is_island_rect_flush_to_anchor_edge,
+};
+use shell_compositor::{BackdropRegion, RectPx};
+use shell_win32::{DisplayDescriptor, get_cursor_pos_px};
+
+use crate::ui::{ISLAND_DETACHED_RADIUS_DIP, IslandPhase, IslandStyleMode, NanoIslandState};
+
+use super::bridge_api::IslandHostBridge;
+use super::config::{
+    align_to_compositor_align, apply_compact_oled_shift_for_edge_px,
+    compute_menubar_safe_center_gap_px, dock_edge_to_island_edge, dock_mode_to_compositor_edge,
+    island_backdrop_style, prefs_to_ui_config, prefs_to_v2_config, should_enable_island_backdrop,
+};
+use super::controller::NanoIslandController;
+use super::cursor_hit::point_inside_capsule_or_aux_px;
+
+/// Deferred main-window visibility command returned from locked [`NanoIslandController`]
+/// methods and executed *after* dropping the controller mutex so synchronous Rune `on_window`
+/// / `on_window_released` callbacks can never self-deadlock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MainWindowOp {
+    #[default]
+    None,
+    ShowAt(i32, i32),
+    Show,
+    Hide,
+}
+
+impl MainWindowOp {
+    pub(crate) fn apply(self, handle: Option<&AppHandle<NanoIslandState>>) {
+        let Some(h) = handle else {
+            return;
+        };
+        match self {
+            Self::None => {}
+            Self::ShowAt(x, y) => {
+                h.set_position((x, y));
+                h.show();
+            }
+            Self::Show => h.show(),
+            Self::Hide => h.hide(),
+        }
+    }
+}
+
+/// Inserts a live non-zero HWND into the shared lock-free registry read by `all_island_hwnds()`.
+pub(crate) fn register_live_hwnd(live_hwnds: &RwLock<Vec<isize>>, hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let mut guard = live_hwnds.write().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains(&hwnd) {
+        guard.push(hwnd);
+    }
+}
+
+/// Removes a closed HWND from the shared lock-free registry.
+pub(crate) fn unregister_live_hwnd(live_hwnds: &RwLock<Vec<isize>>, hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let mut guard = live_hwnds.write().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|&h| h != hwnd);
+}
+
+/// Outer shadow breathing margin (DIP) around the compact/expanded capsule inside the main window.
+#[cfg(test)]
+pub(crate) const MAIN_WINDOW_SHADOW_PAD_DIP: f32 = 16.0;
+
+/// Minimum outer padding (DIP) in `EdgeNotch` mode so concave shoulder ears never clip.
+#[cfg(test)]
+pub(crate) const EDGE_NOTCH_MIN_PAD_DIP: f32 = 18.0;
+
+/// Per-frame visual state snapshot read in `.on_frame_drawn` without re-locking Rune state.
+#[derive(Clone, Debug)]
+pub(crate) struct IslandFrameSnapshot {
+    pub(crate) style_mode: IslandStyleMode,
+    pub(crate) reduce_transparency: bool,
+    pub(crate) phase: IslandPhase,
+    pub(crate) edge_notch_active: bool,
+    pub(crate) has_bridge_drag: bool,
+    pub(crate) capsule_rect_dip: [f32; 4],
+    pub(crate) capsule_radius_dip: f32,
+    pub(crate) detached_rect_dip: Option<[f32; 4]>,
+    pub(crate) alert_rect_dip: Option<[f32; 4]>,
+    pub(crate) im_wing_rect_dip: Option<[f32; 4]>,
+    pub(crate) animating_bounds: bool,
+}
+
+/// Computes the outer canvas padding (DIP) around the capsule body for `(shape_style, edge, phase)`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn compute_surface_pad_dip(
+    shape_style: u32,
+    edge: IslandDockEdge,
+    phase: IslandPhase,
+) -> f32 {
+    if shape_style == 1 {
+        MAIN_WINDOW_SHADOW_PAD_DIP.max(EDGE_NOTCH_MIN_PAD_DIP)
+    } else if edge == IslandDockEdge::TopMenubarFusion && phase == IslandPhase::Compact {
+        8.0
+    } else {
+        MAIN_WINDOW_SHADOW_PAD_DIP
+    }
+}
+
+/// Builds client-local interactive hit-test rectangles and DirectComposition `HostBackdrop`
+/// regions for a drawn frame snapshot.
+pub(crate) fn build_frame_hit_and_backdrop_regions(
+    snap: &IslandFrameSnapshot,
+    expanded_target_rect_dip: Option<[f32; 4]>,
+) -> (Vec<[f32; 4]>, Vec<BackdropRegion>) {
+    let mut hit_rects = Vec::with_capacity(4);
+    let mut primary_hit = snap.capsule_rect_dip;
+    if let Some(target_rect) = expanded_target_rect_dip {
+        primary_hit = union_rect_dip(primary_hit, target_rect);
+    }
+    hit_rects.push(primary_hit);
+
+    let mut backdrop_regions = Vec::with_capacity(4);
+    let min_extent = snap.capsule_rect_dip[2].min(snap.capsule_rect_dip[3]);
+    let skip_primary_backdrop = min_extent <= 10.0;
+    if !skip_primary_backdrop {
+        let cap_r = snap.capsule_radius_dip.max(1.0).min(min_extent * 0.5);
+        if snap.edge_notch_active {
+            let x = snap.capsule_rect_dip[0] + 1.0;
+            let y = snap.capsule_rect_dip[1] + 1.0;
+            let w = (snap.capsule_rect_dip[2] - 2.0).max(1.0);
+            let h = (snap.capsule_rect_dip[3] - 2.0).max(1.0);
+            let r = (cap_r - 1.0).max(1.0).min(w.min(h) * 0.5);
+            backdrop_regions.push(BackdropRegion::new(x, y, w, h, r));
+        } else {
+            backdrop_regions.push(BackdropRegion::new(
+                snap.capsule_rect_dip[0],
+                snap.capsule_rect_dip[1],
+                snap.capsule_rect_dip[2],
+                snap.capsule_rect_dip[3],
+                cap_r,
+            ));
+        }
+    }
+    if let Some(det) = snap.detached_rect_dip {
+        hit_rects.push(det);
+        let det_r = ISLAND_DETACHED_RADIUS_DIP
+            .min(det[2].min(det[3]) * 0.5)
+            .max(1.0);
+        backdrop_regions.push(BackdropRegion::new(det[0], det[1], det[2], det[3], det_r));
+    }
+    if let Some(alert) = snap.alert_rect_dip {
+        hit_rects.push(alert);
+        let alert_r = 16.0_f32.min(alert[2].min(alert[3]) * 0.5).max(1.0);
+        backdrop_regions.push(BackdropRegion::new(
+            alert[0], alert[1], alert[2], alert[3], alert_r,
+        ));
+    }
+    if let Some(wing) = snap.im_wing_rect_dip {
+        hit_rects.push(wing);
+        let wing_r = (wing[2].min(wing[3]) * 0.5).clamp(1.0, 16.0);
+        backdrop_regions.push(BackdropRegion::new(
+            wing[0], wing[1], wing[2], wing[3], wing_r,
+        ));
+    }
+    (hit_rects, backdrop_regions)
+}
+
+#[inline]
+pub(super) fn union_rect_dip(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = a[0].min(b[0]);
+    let y0 = a[1].min(b[1]);
+    let x1 = (a[0] + a[2]).max(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).max(b[1] + b[3]);
+    [x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0)]
+}
+
+impl NanoIslandController {
+    /// Frame-locked `HostBackdrop` & precision `WM_NCHITTEST` hit-region sync invoked from
+    /// Rune's `.on_frame_drawn`.
+    pub(crate) fn sync_frame_backdrop(
+        &mut self,
+        snap: &IslandFrameSnapshot,
+        host: &dyn IslandHostBridge,
+    ) {
+        if !self.prefs.enabled {
+            return;
+        }
+        if snap.phase == IslandPhase::Compact && !snap.animating_bounds {
+            self.cached_compact_rect_dip = Some(snap.capsule_rect_dip);
+        } else if snap.phase == IslandPhase::Expanded && !snap.animating_bounds {
+            self.cached_expanded_rect_dip = Some(snap.capsule_rect_dip);
+        }
+        let expanded_target = if snap.phase == IslandPhase::Expanded && snap.animating_bounds {
+            let target = self
+                .cached_expanded_rect_dip
+                .unwrap_or_else(|| self.target_capsule_rect_dip_for_phase(IslandPhase::Expanded));
+            self.cached_expanded_rect_dip = Some(target);
+            Some(target)
+        } else {
+            None
+        };
+        let (hit_rects, backdrop_regions) =
+            build_frame_hit_and_backdrop_regions(snap, expanded_target);
+        self.last_im_wing_rect_dip = snap.im_wing_rect_dip;
+        self.last_alert_rect_dip = snap.alert_rect_dip;
+        if let Some(surf) = self.surface.as_mut() {
+            surf.set_animating(snap.animating_bounds);
+        }
+        self.sync_hit_regions(&hit_rects);
+        self.sync_cursor_hit_cache_frame(snap);
+
+        let enable_bd = should_enable_island_backdrop(snap.style_mode, snap.reduce_transparency);
+        let style = island_backdrop_style(self.blur_percent, snap.style_mode);
+        if let Some(surf) = self.surface.as_mut() {
+            let _ = surf.sync_backdrop_regions(&backdrop_regions, style, enable_bd);
+        }
+
+        if snap.has_bridge_drag
+            && let Some(sess) = self.bridge_session.as_mut()
+            && sess.pending_hide_detached
+        {
+            sess.pending_hide_detached = false;
+            let wid = sess.widget_id.clone();
+            self.detached_pool.set_window_hidden_for_bridge(&wid, true);
+        }
+
+        if self
+            .bridge_session
+            .as_ref()
+            .is_some_and(|s| s.awaiting_detached_ready)
+            && !snap.has_bridge_drag
+        {
+            let was_expanded = self
+                .bridge_session
+                .take()
+                .is_some_and(|s| s.canvas_expanded_for_bridge);
+            self.phase = IslandPhase::Compact;
+            self.set_polled_cursor_inside(None);
+            self.sync_cursor_hit_cache_active();
+            if was_expanded {
+                self.reposition_main_window(host, self.should_be_visible());
+            }
+            return;
+        }
+
+        if self.bridge_session.is_none() && self.main_drag.is_none() && snap.phase != self.phase {
+            self.on_phase_changed(snap.phase, host);
+        }
+    }
+
+    /// Forwards exact client-local DIP interactive hit rects in physical pixels to
+    /// [`shell_compositor::island_surface::IslandSurfaceController::update_hit_regions`].
+    pub(crate) fn sync_hit_regions(&mut self, rects_dip: &[[f32; 4]]) {
+        if self.last_hit_rects_dip.as_slice() == rects_dip {
+            return;
+        }
+        self.last_hit_rects_dip = rects_dip.to_vec();
+        let Some(surf) = self.surface.as_ref() else {
+            return;
+        };
+        let scale = self.active_dpi_scale.max(0.5);
+        let rects_px: Vec<RectPx> = rects_dip
+            .iter()
+            .filter(|r| r[2] > 0.5 && r[3] > 0.5)
+            .map(|r| RectPx::from_dip(r[0], r[1], r[2], r[3], scale))
+            .collect();
+        surf.update_hit_regions(rects_px);
+    }
+
+    pub(super) fn apply_main_bounds_px(&mut self, rect_px: RectPx, show: bool) {
+        self.last_window_rect_px = Some(rect_px);
+        if let Some(surf) = self.surface.as_mut() {
+            surf.set_dpi_scale(self.active_dpi_scale);
+            let _ = surf.set_bounds_px(rect_px, show);
+        }
+    }
+
+    pub(super) fn target_capsule_rect_dip_for_phase(&self, phase: IslandPhase) -> [f32; 4] {
+        let dpi = self.active_dpi_scale.max(0.5);
+        let Some(rect_px) = self.last_window_rect_px else {
+            return [0.0, 0.0, 260.0, 44.0];
+        };
+        if phase == IslandPhase::Compact
+            && let Some(cached) = self.cached_compact_rect_dip
+        {
+            return cached;
+        }
+        if phase == IslandPhase::Expanded
+            && let Some(cached) = self.cached_expanded_rect_dip
+        {
+            return cached;
+        }
+        let canvas_w = (rect_px.width() as f32 / dpi).max(1.0);
+        let canvas_h = (rect_px.height() as f32 / dpi).max(1.0);
+        let mut probe = NanoIslandState::new(prefs_to_ui_config(&self.prefs));
+        probe.set_v2_config(prefs_to_v2_config(&self.prefs));
+        probe.config.scale_percent = self.effective_scale_percent();
+        probe.menubar_safe_width_dip = self.last_safe_width_dip;
+        probe.actually_flush = self.last_actually_flush;
+        if phase == IslandPhase::Compact {
+            probe.hub = self.module_hub.snapshot_cached();
+            probe.media = self.last_media.clone();
+            probe.sync_compact_width_target(true);
+        }
+        probe.phase = phase;
+        match phase {
+            IslandPhase::HiddenEdge => {
+                probe.edge_reveal.snap(0.0);
+                probe.expand_progress.snap(0.0);
+            }
+            IslandPhase::Expanded => {
+                probe.edge_reveal.snap(1.0);
+                probe.expand_progress.snap(1.0);
+            }
+            _ => {
+                probe.edge_reveal.snap(1.0);
+                probe.expand_progress.snap(0.0);
+            }
+        }
+        probe.current_capsule_rect_dip(canvas_w, canvas_h)
+    }
+
+    pub(super) fn main_capsule_screen_rect_px(&self, phase: IslandPhase) -> Option<RectPx> {
+        let win = self.last_window_rect_px?;
+        let cap = self.target_capsule_rect_dip_for_phase(phase);
+        let dpi = self.active_dpi_scale.max(0.5);
+        let local = RectPx::from_dip(cap[0], cap[1], cap[2], cap[3], dpi);
+        Some(RectPx::new(
+            win.left.saturating_add(local.left),
+            win.top.saturating_add(local.top),
+            win.left.saturating_add(local.right),
+            win.top.saturating_add(local.bottom),
+        ))
+    }
+
+    pub(super) fn live_capsule_screen_rect_px(&self) -> Option<RectPx> {
+        let win = self.last_window_rect_px?;
+        let Some(cap) = self.last_hit_rects_dip.first().copied() else {
+            return self.main_capsule_screen_rect_px(self.phase);
+        };
+        if cap[2] <= 0.5 || cap[3] <= 0.5 {
+            return self.main_capsule_screen_rect_px(self.phase);
+        }
+        let dpi = self.active_dpi_scale.max(0.5);
+        let local = RectPx::from_dip(cap[0], cap[1], cap[2], cap[3], dpi);
+        Some(RectPx::new(
+            win.left.saturating_add(local.left),
+            win.top.saturating_add(local.top),
+            win.left.saturating_add(local.right),
+            win.top.saturating_add(local.bottom),
+        ))
+    }
+
+    pub(super) fn im_wing_screen_rect_px(&self) -> Option<RectPx> {
+        self.client_dip_rect_to_screen_px(self.last_im_wing_rect_dip?)
+    }
+
+    pub(super) fn alert_screen_rect_px(&self) -> Option<RectPx> {
+        self.client_dip_rect_to_screen_px(self.last_alert_rect_dip?)
+    }
+
+    pub(super) fn client_dip_rect_to_screen_px(&self, rect: [f32; 4]) -> Option<RectPx> {
+        let win = self.last_window_rect_px?;
+        if rect[2] <= 0.5 || rect[3] <= 0.5 {
+            return None;
+        }
+        let dpi = self.active_dpi_scale.max(0.5);
+        let local = RectPx::from_dip(rect[0], rect[1], rect[2], rect[3], dpi);
+        Some(RectPx::new(
+            win.left.saturating_add(local.left),
+            win.top.saturating_add(local.top),
+            win.left.saturating_add(local.right),
+            win.top.saturating_add(local.bottom),
+        ))
+    }
+
+    pub(super) fn cursor_inside_island_or_im_wing_px(
+        &self,
+        cap_rect: RectPx,
+        cx: i32,
+        cy: i32,
+        tol_px: i32,
+        include_alert: bool,
+    ) -> bool {
+        point_inside_capsule_or_aux_px(
+            cap_rect,
+            self.im_wing_screen_rect_px(),
+            if include_alert {
+                self.alert_screen_rect_px()
+            } else {
+                None
+            },
+            cx,
+            cy,
+            tol_px,
+        )
+    }
+
+    pub(super) fn compute_wake_zone_screen_rect_px(&self, host: &dyn IslandHostBridge) -> RectPx {
+        let mon = self.resolve_target_monitor(host);
+        let (hmon, is_primary, mon_bounds, work_area, dpi_scale) = match mon {
+            Some(desc) => {
+                let (l, t, r, b) = desc.metrics.monitor_rect_px();
+                let (wl, wt, wr, wb) = desc.work_rect_px();
+                (
+                    desc.hmonitor,
+                    desc.is_primary,
+                    RectPx::new(l, t, r, b),
+                    RectPx::new(wl, wt, wr, wb),
+                    desc.metrics.scale.max(0.5),
+                )
+            }
+            None => (
+                self.active_monitor_hmon,
+                true,
+                self.active_monitor_bounds_px,
+                self.active_monitor_bounds_px,
+                self.active_dpi_scale.max(0.5),
+            ),
+        };
+        let edge = dock_mode_to_compositor_edge(self.prefs.dock_mode);
+        let align = align_to_compositor_align(self.prefs.horizontal_align);
+        let menubar_h_px =
+            if edge == IslandDockEdge::TopFloating && host.tray_hidden_on_monitor(hmon) {
+                0
+            } else {
+                host.current_overlay_layout().menubar_height_px
+            };
+        let safe_gap_px = if edge == IslandDockEdge::TopMenubarFusion {
+            compute_menubar_safe_center_gap_px(hmon, is_primary, mon_bounds, dpi_scale)
+        } else {
+            None
+        };
+        let (dock_edge, dock_rect_px) = match host.dock_geometry_on_monitor(hmon) {
+            Some((de, dr)) => (Some(dock_edge_to_island_edge(de)), Some(dr)),
+            None => (None, None),
+        };
+        compute_auto_hide_wake_zone_px(&IslandPlacementInput {
+            monitor_bounds_px: mon_bounds,
+            work_area_px: work_area,
+            menubar_height_px: menubar_h_px,
+            menubar_safe_center_gap_px: safe_gap_px,
+            dock_edge,
+            dock_rect_px,
+            surface_size_px: (1, 1),
+            island_edge: edge,
+            align,
+            scale_factor: dpi_scale,
+            flush_to_edge: self.prefs.shape_style == 1,
+        })
+    }
+
+    pub(super) fn sync_top_edge_exclusion(&self, host: &dyn IslandHostBridge) {
+        let edge = dock_mode_to_compositor_edge(self.prefs.dock_mode);
+        let is_top_edge = matches!(
+            edge,
+            IslandDockEdge::TopMenubarFusion | IslandDockEdge::TopFloating
+        );
+        let next = if self.should_be_visible() && is_top_edge {
+            let wake = self.compute_wake_zone_screen_rect_px(host);
+            let mut left = wake.left;
+            let mut right = wake.right;
+            if let Some(cap) = self.main_capsule_screen_rect_px(IslandPhase::Compact) {
+                left = left.min(cap.left);
+                right = right.max(cap.right);
+            }
+            if self.phase == IslandPhase::Expanded
+                && let Some(exp) = self.main_capsule_screen_rect_px(IslandPhase::Expanded)
+            {
+                left = left.min(exp.left);
+                right = right.max(exp.right);
+            }
+            if let Some(wing) = self.im_wing_screen_rect_px() {
+                left = left.min(wing.left);
+                right = right.max(wing.right);
+            }
+            let pad = (12.0 * self.active_dpi_scale.max(0.5)).round() as i32;
+            let mon = self.active_monitor_bounds_px;
+            let ex_left = left.saturating_sub(pad).max(mon.left);
+            let ex_right = right.saturating_add(pad).min(mon.right);
+            (ex_right > ex_left).then_some((self.active_monitor_hmon, ex_left, ex_right))
+        } else {
+            None
+        };
+        *self
+            .top_edge_exclusion
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    pub(super) fn reposition_main_window(&mut self, host: &dyn IslandHostBridge, show: bool) {
+        let (base_rect_px, safe_width_dip, actually_flush) =
+            self.compute_main_rect_px(host, self.phase);
+        self.last_actually_flush = actually_flush;
+        self.last_safe_width_dip = safe_width_dip;
+        let dpi = self.active_dpi_scale.max(0.5);
+        let edge = dock_mode_to_compositor_edge(self.prefs.dock_mode);
+        let flush_to_edge = self.prefs.shape_style == 1 && actually_flush;
+        let (rect_px, oled_dip) = apply_compact_oled_shift_for_edge_px(
+            base_rect_px,
+            self.active_monitor_bounds_px,
+            dpi,
+            edge,
+            flush_to_edge,
+            self.prefs.oled_pixel_shift && self.phase == IslandPhase::Compact,
+        );
+        if self.phase == IslandPhase::Compact {
+            self.last_compact_rect_px = Some(rect_px);
+        }
+        let canvas_dip = (rect_px.width() as f32 / dpi, rect_px.height() as f32 / dpi);
+        self.last_window_rect_px = Some(rect_px);
+        self.cached_compact_rect_dip = None;
+        self.cached_expanded_rect_dip = None;
+        if show {
+            let target_hit = self.target_capsule_rect_dip_for_phase(self.phase);
+            if self.phase == IslandPhase::Compact {
+                self.cached_compact_rect_dip = Some(target_hit);
+            } else if self.phase == IslandPhase::Expanded {
+                self.cached_expanded_rect_dip = Some(target_hit);
+            }
+            self.sync_hit_regions(&[target_hit]);
+        }
+        if let Some(h) = &self.island_handle {
+            h.update(move |st, _| {
+                st.canvas_size_dip = canvas_dip;
+                st.menubar_safe_width_dip = safe_width_dip;
+                st.oled_shift_dip = oled_dip;
+                st.actually_flush = actually_flush;
+                st.sync_compact_width_target(false);
+            });
+        }
+        self.apply_main_bounds_px(rect_px, show);
+        self.sync_top_edge_exclusion(host);
+        self.refresh_cursor_hit_cache(host);
+    }
+
+    pub(super) fn resolve_target_monitor(
+        &self,
+        host: &dyn IslandHostBridge,
+    ) -> Option<DisplayDescriptor> {
+        let topo = host.current_monitor_topology();
+        if self.prefs.monitor_policy == 1
+            && let Some((cx, cy)) = get_cursor_pos_px()
+            && let Some(&desc) = topo.monitor_at_point(cx, cy)
+        {
+            return Some(desc);
+        }
+        topo.primary()
+            .copied()
+            .or_else(|| topo.monitors().first().copied())
+    }
+
+    /// Computes `(window_rect_px, menubar_safe_width_dip, actually_flush)` for the fixed generous
+    /// transparent main canvas on the resolved target monitor.
+    pub(crate) fn compute_main_rect_px(
+        &mut self,
+        host: &dyn IslandHostBridge,
+        _phase: IslandPhase,
+    ) -> (RectPx, Option<f32>, bool) {
+        let mon = self.resolve_target_monitor(host);
+        let (hmon, is_primary, mon_bounds, work_area, dpi_scale) = match mon {
+            Some(desc) => {
+                let (l, t, r, b) = desc.metrics.monitor_rect_px();
+                let (wl, wt, wr, wb) = desc.work_rect_px();
+                (
+                    desc.hmonitor,
+                    desc.is_primary,
+                    RectPx::new(l, t, r, b),
+                    RectPx::new(wl, wt, wr, wb),
+                    desc.metrics.scale.max(0.5),
+                )
+            }
+            None => (
+                0,
+                true,
+                self.active_monitor_bounds_px,
+                self.active_monitor_bounds_px,
+                self.active_dpi_scale.max(0.5),
+            ),
+        };
+        self.active_monitor_hmon = hmon;
+        self.active_monitor_bounds_px = mon_bounds;
+        self.active_dpi_scale = dpi_scale;
+
+        let edge = dock_mode_to_compositor_edge(self.prefs.dock_mode);
+        let align = align_to_compositor_align(self.prefs.horizontal_align);
+        let menubar_h_px = host.current_overlay_layout().menubar_height_px;
+        let safe_gap_px = if edge == IslandDockEdge::TopMenubarFusion {
+            compute_menubar_safe_center_gap_px(hmon, is_primary, mon_bounds, dpi_scale)
+        } else {
+            None
+        };
+        let safe_width_dip = compute_symmetric_safe_width_px(mon_bounds, safe_gap_px)
+            .map(|w_px| (w_px.max(0) as f32) / dpi_scale);
+
+        let (dock_edge, dock_rect_px) = match host.dock_geometry_on_monitor(hmon) {
+            Some((de, dr)) => (Some(dock_edge_to_island_edge(de)), Some(dr)),
+            None => (None, None),
+        };
+
+        let want_flush = self.prefs.shape_style == 1;
+        let mut probe_state = NanoIslandState::new(prefs_to_ui_config(&self.prefs));
+        probe_state.set_v2_config(prefs_to_v2_config(&self.prefs));
+        probe_state.config.scale_percent = self.effective_scale_percent();
+        probe_state.menubar_safe_width_dip = safe_width_dip;
+        probe_state.actually_flush = want_flush;
+        probe_state.sync_compact_width_target(true);
+
+        let canvas_size_px = |st: &NanoIslandState| -> (i32, i32) {
+            let (canvas_w_dip, canvas_h_dip) = st.fixed_canvas_size_dip();
+            let surf_w_px = ((canvas_w_dip * dpi_scale).ceil().max(1.0) as i32)
+                .min(mon_bounds.width().max(1));
+            let surf_h_px = ((canvas_h_dip * dpi_scale).ceil().max(1.0) as i32)
+                .min(mon_bounds.height().max(1));
+            (surf_w_px, surf_h_px)
+        };
+
+        let mut input = IslandPlacementInput {
+            monitor_bounds_px: mon_bounds,
+            work_area_px: work_area,
+            menubar_height_px: menubar_h_px,
+            menubar_safe_center_gap_px: safe_gap_px,
+            dock_edge,
+            dock_rect_px,
+            surface_size_px: canvas_size_px(&probe_state),
+            island_edge: edge,
+            align,
+            scale_factor: dpi_scale,
+            flush_to_edge: want_flush,
+        };
+        let mut rect = compute_island_window_rect_px(&input);
+        let actually_flush = is_island_rect_flush_to_anchor_edge(
+            rect,
+            mon_bounds,
+            edge,
+            menubar_h_px,
+            dock_edge,
+            dock_rect_px,
+        );
+        if want_flush && !actually_flush {
+            probe_state.actually_flush = false;
+            input.flush_to_edge = false;
+            input.surface_size_px = canvas_size_px(&probe_state);
+            rect = compute_island_window_rect_px(&input);
+        }
+        (rect, safe_width_dip, actually_flush)
+    }
+}

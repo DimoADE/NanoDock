@@ -84,6 +84,7 @@ jobs:
           cargo test -p feat-files
           cargo test -p feat-widgets
           cargo test -p feat-stage-manager
+          cargo test -p feat-island
           cargo test -p shell-app --lib updater::
           cargo test -p shell-app --lib state::tests::runtime::
 

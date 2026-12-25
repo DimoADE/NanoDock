@@ -6,6 +6,7 @@
 mod en_us;
 mod error;
 mod format;
+pub mod island;
 mod locale;
 mod strings;
 mod zh_cn;

@@ -27,6 +27,7 @@ feat-archive = { path = "crates/feat-archive" }
 feat-appmgr = { path = "crates/feat-appmgr" }
 feat-capture = { path = "crates/feat-capture" }
 feat-files = { path = "crates/feat-files" }
+feat-island = { path = "crates/feat-island" }
 feat-search = { path = "crates/feat-search" }
 feat-stage-manager = { path = "crates/feat-stage-manager" }
 feat-sysmon = { path = "crates/feat-sysmon" }

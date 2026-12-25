@@ -5,6 +5,8 @@
 
 pub mod answer;
 mod card_builder;
+#[cfg(test)]
+mod card_builder_tests;
 pub mod describe;
 pub mod install;
 pub mod queue;

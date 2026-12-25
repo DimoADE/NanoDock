@@ -7,6 +7,7 @@ pub mod appmgr_bridge;
 pub mod archive_bridge;
 pub mod capture_bridge;
 pub mod files_bridge;
+pub mod island_bridge;
 pub mod search_bridge;
 pub mod stage_manager_bridge;
 pub mod sysmon_bridge;

@@ -335,7 +335,10 @@ mod tests {
 
         let mut prefs = NanoIslandPreferences::default();
         merge_gallery_island_prefs(&mut prefs, &input);
-        assert_eq!(prefs, input);
+        let mut expected = input.clone();
+        expected.sync_derived_switches();
+        expected.normalize();
+        assert_eq!(prefs, expected);
     }
 
     #[test]

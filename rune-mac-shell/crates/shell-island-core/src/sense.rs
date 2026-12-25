@@ -277,7 +277,7 @@ pub struct SenseDevicesSnapshot {
 
 /// User actions emitted by Performance, Wireless, IM, Privacy, and Live Activity views.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", content = "payload", rename_all = "snake_case")]
 pub enum SenseAction {
     SetPerfSubTab(u8),
     SetDevicesSubTab(u8),

@@ -14,6 +14,7 @@ use crate::{
     widget_renderer::icon_for_sf_symbol,
 };
 
+use super::gallery_island::is_gallery_island_registered;
 use super::gallery_island_catalog::IslandCatalogCategory;
 use super::gallery_window::{Gallery, SIDEBAR_TOP_INSET, SIDEBAR_W};
 
@@ -250,8 +251,10 @@ pub(super) fn gallery_navigation(s: &Gallery, theme: &MacTheme) -> El {
             .on_select(|g: &mut Gallery| g.select_workshop())
             .build(theme),
     );
-    list = list.child(el().h(10.));
-    list = build_island_sidebar_group(s, list, theme);
+    if is_gallery_island_registered() || s.island_studio.active {
+        list = list.child(el().h(10.));
+        list = build_island_sidebar_group(s, list, theme);
+    }
 
     let stops = if theme.reduce_transparency {
         [(0.72, 0.), (0.82, 0.04), (0.90, 0.62)]

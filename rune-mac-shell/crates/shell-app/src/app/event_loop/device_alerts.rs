@@ -113,7 +113,7 @@ impl ConnectionAlerts {
                     let detail = format!("{letter}:");
                     if runtime.is_island_hud_active() {
                         let _ = runtime.push_island_hud(
-                            shell_ui::island::IslandHudKind::DriveInserted,
+                            crate::features::island_bridge::IslandHudKind::DriveInserted,
                             title.to_owned(),
                             detail.clone(),
                             None,
@@ -168,7 +168,7 @@ impl ConnectionAlerts {
             };
             if runtime.is_island_hud_active() {
                 let _ = runtime.push_island_hud(
-                    shell_ui::island::IslandHudKind::BluetoothBattery,
+                    crate::features::island_bridge::IslandHudKind::BluetoothBattery,
                     title.to_owned(),
                     name.clone(),
                     None,

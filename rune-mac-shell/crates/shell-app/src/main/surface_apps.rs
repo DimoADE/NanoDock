@@ -36,13 +36,9 @@ use crate::popovers::{ToastBannerController, VolumeHudController, build_toast_ba
 use crate::startup_metrics;
 use crate::state::{ShellRuntime, UiIconStore, sync_apps_launcher_pin};
 use crate::watchdog::{UiStage, enter_ui_stage, record_ui_heartbeat};
+use super::{host_bundle::ShellHostBundle, overlay_apps::{OverlayAppsBundle, build_secondary_overlay_apps}, startup::StartupLaunchConfig};
 
-use super::host_bundle::ShellHostBundle;
-use super::overlay_apps::{OverlayAppsBundle, build_secondary_overlay_apps};
-use super::startup::StartupLaunchConfig;
-
-/// Constructed Rune window apps, handles, secondary controllers, and `ShellRuntime` ready
-/// for callback wiring and `WindowSpec` assembly.
+/// Constructed Rune window apps, handles, secondary controllers, and `ShellRuntime`.
 pub(super) struct ShellSurfaceApps {
     pub(super) layout: ShellWindowLayout,
     pub(super) icon_store: Arc<UiIconStore>,
@@ -62,15 +58,12 @@ pub(super) struct ShellSurfaceApps {
     pub(super) volume_hud_visible: Arc<AtomicBool>,
     pub(super) toast_banner_app: Option<App<ToastBannerState>>,
     pub(super) toast_banner_controller: Option<Arc<Mutex<ToastBannerController>>>,
-    pub(super) island_app: App<shell_ui::island::NanoIslandState>,
-    pub(super) island_handle: AppHandle<shell_ui::island::NanoIslandState>,
-    pub(super) island_size_dip: (f32, f32),
-    #[cfg(feature = "feat-widgets")]
-    pub(super) desktop_widgets_app: App<crate::features::widgets_bridge::DesktopWidgetsState>,
-    #[cfg(feature = "feat-widgets")]
-    pub(super) desktop_widgets_handle: AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>,
-    #[cfg(feature = "feat-widgets")]
-    pub(super) desktop_widgets_host: crate::features::widgets_bridge::WidgetsHostHandle,
+    #[cfg(feature = "feat-island")] pub(super) island_app: App<crate::features::island_bridge::NanoIslandState>,
+    #[cfg(feature = "feat-island")] pub(super) island_handle: AppHandle<crate::features::island_bridge::NanoIslandState>,
+    #[cfg(feature = "feat-island")] pub(super) island_size_dip: (f32, f32),
+    #[cfg(feature = "feat-widgets")] pub(super) desktop_widgets_app: App<crate::features::widgets_bridge::DesktopWidgetsState>,
+    #[cfg(feature = "feat-widgets")] pub(super) desktop_widgets_handle: AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>,
+    #[cfg(feature = "feat-widgets")] pub(super) desktop_widgets_host: crate::features::widgets_bridge::WidgetsHostHandle,
     pub(super) runtime: Arc<ShellRuntime>,
 }
 
@@ -247,8 +240,11 @@ pub(super) fn build_shell_surface_apps(
         volume_hud_visible: overlays.volume_hud_visible,
         toast_banner_app: overlays.toast_banner_app.map(|app| app.ambient_fps(fps)),
         toast_banner_controller: overlays.toast_banner_controller,
+        #[cfg(feature = "feat-island")]
         island_app: overlays.island_app.ambient_fps(fps),
+        #[cfg(feature = "feat-island")]
         island_handle: overlays.island_handle,
+        #[cfg(feature = "feat-island")]
         island_size_dip: overlays.island_size_dip,
         #[cfg(feature = "feat-widgets")]
         desktop_widgets_app: desktop_widgets_app.ambient_fps(fps),
