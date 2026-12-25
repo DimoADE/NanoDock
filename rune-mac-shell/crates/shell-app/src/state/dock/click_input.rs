@@ -605,6 +605,18 @@ impl ShellRuntime {
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// Peeks at a still-valid pending [`DockPressSnapshot`] without consuming it (used to decide
+    /// whether an unrelated suppressed click may clear the snapshot).
+    #[allow(dead_code)] // production callers only compile with the live-dock feature set
+    pub fn peek_dock_press_snapshot(&self) -> Option<DockPressSnapshot> {
+        self.click_guards
+            .pending_dock_press
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|snap| snap.is_valid_at(Instant::now()))
+    }
+
     /// Atomically consumes any non-expired [`DockPressSnapshot`] captured at `PointerDown`.
     pub fn take_dock_press_snapshot(&self) -> Option<DockPressSnapshot> {
         self.take_dock_press_snapshot_at(Instant::now())
