@@ -26,7 +26,9 @@ pub use copy::{
     ShotCopy, format_annotation_count_badge, format_history_count_badge, format_tool_tooltip,
     shot_copy, shot_tool_label,
 };
-pub use history_view::{HISTORY_RAIL_RADIUS_DIP, HISTORY_RAIL_WIDTH_DIP, shot_history_view};
+pub use history_view::{
+    HISTORY_RAIL_RADIUS_DIP, HISTORY_RAIL_WIDTH_DIP, shot_history_specimen_view, shot_history_view,
+};
 pub use ocr_view::build_ocr_overlay;
 pub use overlay::shot_overlay_view;
 pub use pin_view::shot_pin_view;

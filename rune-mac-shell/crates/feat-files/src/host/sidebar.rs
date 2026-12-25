@@ -70,16 +70,15 @@ impl FilesWindowController {
             return;
         }
         let visits = self.visits.clone();
-        match self.bridge.commit_files_preferences(Box::new(move |prefs| {
-            prefs.recent_directories = visits;
-        })) {
-            Ok(_) => {
-                self.prefs.recent_directories.clone_from(&self.visits);
-            }
-            Err(error) => {
-                eprintln!("[NanoFiles] Failed to save recent directories: {error}");
-            }
-        }
+        self.prefs.recent_directories.clone_from(&visits);
+        self.queue_pref_commit(
+            Box::new(move |prefs| {
+                prefs.recent_directories = visits;
+            }),
+            false,
+            false,
+            "recent directories",
+        );
     }
 
     pub(super) fn handle_sidebar_action(
@@ -123,26 +122,16 @@ impl FilesWindowController {
             .and_then(|tab| tab.location.local_path().map(Path::to_path_buf));
         let action_clone = action.clone();
         let current_clone = current.clone();
-        if self.is_headless {
-            update_sidebar(&mut self.prefs, &action_clone, current_clone.as_deref());
-        } else {
-            let saved = match self.bridge.commit_files_preferences(Box::new(move |prefs| {
-                update_sidebar(prefs, &action_clone, current_clone.as_deref());
-            })) {
-                Ok((saved_prefs, changed)) => {
-                    self.prefs = saved_prefs;
-                    changed
-                }
-                Err(error) => {
-                    eprintln!("[NanoFiles] Failed to save sidebar preferences: {error}");
-                    self.prefs = self.bridge.files_preferences();
-                    false
-                }
-            };
-            if saved {
-                self.bridge.broadcast_files_preferences(&self.prefs);
-            }
-            self.bridge.refresh_settings_window();
+        update_sidebar(&mut self.prefs, &action_clone, current_clone.as_deref());
+        if !self.is_headless {
+            self.queue_pref_commit(
+                Box::new(move |prefs| {
+                    update_sidebar(prefs, &action_clone, current_clone.as_deref());
+                }),
+                true,
+                true,
+                "sidebar preferences",
+            );
         }
         sync_sidebar(&self.prefs, state);
         if matches!(action, FilesAction::View(FilesViewAction::ToggleHiddenFiles)) {

@@ -396,22 +396,15 @@ impl ShellRuntime {
         pick_shot_save_directory_sta(initial_dir)
     }
 
-    /// Persists a newly chosen recording save directory into `settings.json` and refreshes open
-    /// Settings windows.
+    /// Persists a newly chosen recording save directory into `settings.json`, syncs the
+    /// `ArcSwap` cache and `CaptureFeature`, and refreshes open Settings windows.
     pub(crate) fn update_shot_record_save_directory(&self, dir: PathBuf) {
         let dir_str = dir.to_string_lossy().trim().to_owned();
-        let mut store = self
-            .stores.settings_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut cfg = store.settings().clone();
-        if cfg.preferences.shot.record_save_directory == dir_str {
-            return;
-        }
-        cfg.preferences.shot.record_save_directory = dir_str;
-        if store.update(cfg).is_ok() {
-            drop(store);
-            self.record_self_settings_write();
+        if let Ok(commit) = self.commit_settings(|cfg| {
+            cfg.preferences.shot.record_save_directory = dir_str;
+        }) && commit.changed
+        {
+            self.notify_shot_prefs_changed(commit.saved.preferences.shot);
             self.refresh_settings_window();
         }
     }

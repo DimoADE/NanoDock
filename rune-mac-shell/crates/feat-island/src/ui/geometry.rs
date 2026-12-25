@@ -36,6 +36,8 @@ impl NanoIslandState {
         let target = super::resident_bar::desired_compact_width_dip(self);
         if snap {
             self.compact_width_spring.snap(target);
+            let pet_ctx = super::pet_face::pet_context_for(self);
+            self.fx.pet.snap_to_context(pet_ctx);
         } else {
             self.compact_width_spring
                 .set_target_with_motion(target, self.reduce_motion);

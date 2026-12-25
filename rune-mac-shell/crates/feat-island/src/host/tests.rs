@@ -532,3 +532,53 @@ fn module_hub_cached_snapshot_never_blocks_and_tracks_updates() {
     assert_eq!(hub.snapshot_cached().shelf.files.len(), 1);
     hub.shutdown();
 }
+
+#[test]
+fn fullscreen_avoidance_wakes_immediately_on_newly_arrived_piercing_service_alert() {
+    let host = build_test_host();
+    let mut ctrl = NanoIslandController::new(true);
+    let prefs = NanoIslandPreferences {
+        enabled: true,
+        hide_in_fullscreen: true,
+        enable_mail: true,
+        ..NanoIslandPreferences::default()
+    };
+    ctrl.set_test_prefs(prefs.clone());
+    ctrl.active_monitor_hmon = 1;
+    ctrl.module_hub().sync_preferences(&prefs);
+
+    // Suppress under fullscreen on monitor 1.
+    let _ = ctrl.sync_ecology_state(&[1], &[], host.as_ref());
+    assert!(
+        !ctrl.should_be_visible(),
+        "island must be suppressed while monitor 1 is fullscreen"
+    );
+
+    // Deliver a fresh OTP mail alert directly to MailService WITHOUT calling snapshot() first.
+    let otp_mail = concat!(
+        "From: security@github.com\r\n",
+        "Subject: GitHub verification code\r\n",
+        "\r\n",
+        "Your verification code is 654321.\r\n"
+    );
+    let _ = ctrl
+        .module_hub()
+        .mail_service()
+        .ingest_raw_message("acc1", "GitHub", 42, true, otp_mail.as_bytes());
+
+    // Piercing check + ecology re-sync must drain service alerts and immediately lift avoidance.
+    let _ = ctrl.sync_ecology_state(&[1], &[], host.as_ref());
+    assert!(
+        ctrl.module_hub().has_active_compact_alert(),
+        "newly arrived OTP mail must be collected into active_alert"
+    );
+    assert!(
+        ctrl.module_hub().has_piercing_alert(),
+        "OTP alert must pierce fullscreen avoidance"
+    );
+    assert!(
+        ctrl.should_be_visible(),
+        "fullscreen avoidance must wake up immediately when a piercing service alert arrives"
+    );
+    ctrl.module_hub().shutdown();
+}

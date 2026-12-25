@@ -543,6 +543,7 @@ pub struct NanoIslandV2Config {
     pub enable_ai: bool,
     pub oled_pixel_shift: bool,
     pub exclude_from_capture: bool,
+    pub show_resident_pet: bool,
     pub show_resident_clock: bool,
     pub show_resident_lunar: bool,
     pub show_resident_weather: bool,
@@ -571,6 +572,11 @@ impl NanoIslandV2Config {
             .collect();
         if resident_order.is_empty() {
             resident_order = shell_island_core::DEFAULT_RESIDENT_ORDER.to_vec();
+        } else if prefs.show_resident_pet
+            && resident_order.len() + 1 == shell_island_core::DEFAULT_RESIDENT_ORDER.len()
+            && !resident_order.contains(&shell_island_core::IslandResidentKind::Pet)
+        {
+            resident_order.insert(0, shell_island_core::IslandResidentKind::Pet);
         }
         let enable_shelf_clip = prefs.enable_shelf || prefs.enable_clipboard;
         let enable_daily = prefs.enable_calendar || prefs.enable_todos || prefs.enable_health;
@@ -594,6 +600,7 @@ impl NanoIslandV2Config {
             enable_ai,
             oled_pixel_shift: prefs.oled_pixel_shift,
             exclude_from_capture: prefs.exclude_from_capture,
+            show_resident_pet: prefs.show_resident_pet,
             show_resident_clock: prefs.show_resident_clock,
             show_resident_lunar: prefs.show_resident_lunar,
             show_resident_weather: prefs.show_resident_weather,
@@ -633,6 +640,7 @@ impl Default for NanoIslandV2Config {
             enable_ai: false,
             oled_pixel_shift: false,
             exclude_from_capture: false,
+            show_resident_pet: true,
             show_resident_clock: true,
             show_resident_lunar: false,
             show_resident_weather: true,

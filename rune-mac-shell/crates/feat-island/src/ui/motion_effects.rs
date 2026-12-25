@@ -8,6 +8,8 @@
 //! - Main-island drag lift & magnetic-edge arrival squish physics
 //! - Unified WWDC25 tactile press energize helper (`macos_kit::apply_glass_press_energize`)
 
+use std::time::{Duration, Instant};
+
 use macos_kit::{
     MacTheme, Spring1D, apply_glass_press_energize,
     motion::{GLASS_PRESS_BUTTON_SCALE, GLASS_PRESS_PILL_SCALE},
@@ -17,6 +19,7 @@ use shell_island_core::{ImAppKind, IslandAlertBanner, IslandAlertKind};
 use shell_ui::colors::IslandPalette;
 
 use super::model::{IslandDockMode, IslandStyleMode};
+use super::pet_face::PetFaceState;
 use super::state::NanoIslandState;
 
 /// Directional page-turn slide distance in DIP.
@@ -38,8 +41,8 @@ const PAGINATION_DOT_DAMPING: f32 = 0.84;
 
 /// Single-shot Edge Sweep Light total duration (seconds).
 pub(crate) const EDGE_SWEEP_DURATION_SECS: f32 = 1.45;
-/// Cooldown window (seconds) during which subsequent alerts play at attenuated strength.
-const EDGE_SWEEP_FOLLOWUP_WINDOW_SECS: f64 = 6.0;
+/// Cooldown window during which subsequent alerts play at attenuated strength.
+const EDGE_SWEEP_FOLLOWUP_WINDOW: Duration = Duration::from_secs(6);
 const EDGE_SWEEP_FOLLOWUP_STRENGTH: f32 = 0.45;
 
 /// Album accent crossfade duration (seconds).
@@ -521,8 +524,7 @@ pub(crate) struct EdgeSweepLight {
     running: bool,
     strength: f32,
     accent: Option<SweepAccent>,
-    last_trigger_clock: f64,
-    clock_secs: f64,
+    last_trigger_at: Option<Instant>,
     seen_alert_id: Option<String>,
     last_im_total: u32,
 }
@@ -565,9 +567,11 @@ impl EdgeSweepLight {
         if let Some(accent) = trigger_accent
             && !reduce_motion
         {
-            let follow_up = self.last_trigger_clock > 0.0
-                && (self.clock_secs - self.last_trigger_clock) < EDGE_SWEEP_FOLLOWUP_WINDOW_SECS;
-            self.last_trigger_clock = self.clock_secs.max(0.001);
+            let now = Instant::now();
+            let follow_up = self.last_trigger_at.is_some_and(|prev| {
+                now.saturating_duration_since(prev) < EDGE_SWEEP_FOLLOWUP_WINDOW
+            });
+            self.last_trigger_at = Some(now);
             self.strength = if follow_up {
                 EDGE_SWEEP_FOLLOWUP_STRENGTH
             } else {
@@ -579,13 +583,22 @@ impl EdgeSweepLight {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn strength(&self) -> f32 {
+        self.strength
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_last_trigger(&mut self, ago: Duration) {
+        self.last_trigger_at = Instant::now().checked_sub(ago);
+    }
+
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
         self.running && self.active_elapsed < EDGE_SWEEP_DURATION_SECS
     }
 
     pub(crate) fn step(&mut self, dt: f32, reduce_motion: bool) -> bool {
-        self.clock_secs += f64::from(dt.max(0.0));
         if !self.running {
             return false;
         }
@@ -635,6 +648,7 @@ pub(crate) struct IslandMotionExtras {
     pub todo_ratio_initialized: bool,
     pub last_alert_id_for_reveal: Option<String>,
     pub last_lyric_line_seen: String,
+    pub pet: PetFaceState,
 }
 
 impl Default for IslandMotionExtras {
@@ -654,6 +668,7 @@ impl Default for IslandMotionExtras {
             todo_ratio_initialized: false,
             last_alert_id_for_reveal: None,
             last_lyric_line_seen: String::new(),
+            pet: PetFaceState::default(),
         }
     }
 }
@@ -670,6 +685,7 @@ impl IslandMotionExtras {
             || self.drag_physics.is_animating()
             || self.health_ring_spring.is_animating()
             || self.todo_ratio_spring.is_animating()
+            || self.pet.is_animating()
     }
 
     pub(crate) fn reset(&mut self) {

@@ -436,3 +436,34 @@ fn telemetry_bus_and_headless_host_handle_publish_and_shutdown_cleanly() {
     assert_eq!(host.latest_telemetry().cpu_percent, 48.0);
     host.shutdown();
 }
+
+#[test]
+fn shutdown_clears_static_focus_bridge_slot() {
+    use super::bridge::SysmonHostBridge;
+    use super::window::{has_focus_bridge, install_test_focus_bridge};
+
+    let bridge: Arc<dyn SysmonHostBridge> = Arc::new(HeadlessSysmonBridge);
+    let weak = Arc::downgrade(&bridge);
+    let (_spec, host) = build_monitor_window(
+        Arc::clone(&bridge),
+        SysmonWindowBuildOptions {
+            visible: false,
+            open_on_start: false,
+        },
+    );
+    install_test_focus_bridge(Arc::clone(&bridge));
+    assert!(has_focus_bridge());
+    drop(bridge);
+
+    host.shutdown();
+    assert!(
+        !has_focus_bridge(),
+        "SysmonHostHandle::shutdown must clear static FOCUS_BRIDGE"
+    );
+    drop(_spec);
+    drop(host);
+    assert!(
+        weak.upgrade().is_none(),
+        "SysmonHostBridge must be released once host shuts down and drops"
+    );
+}

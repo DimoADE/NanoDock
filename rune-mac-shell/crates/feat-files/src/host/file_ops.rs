@@ -668,20 +668,14 @@ impl FilesWindowController {
         if self.is_headless {
             return;
         }
-        match self.bridge.commit_files_preferences(Box::new(|prefs| {
-            prefs.confirm_permanent_delete = false;
-        })) {
-            Ok((saved, changed)) => {
-                self.prefs = saved;
-                if changed {
-                    self.bridge.broadcast_files_preferences(&self.prefs);
-                }
-                self.bridge.refresh_settings_window();
-            }
-            Err(err) => {
-                eprintln!("[NanoFiles] Failed to save confirm_permanent_delete: {err}");
-            }
-        }
+        self.queue_pref_commit(
+            Box::new(|prefs| {
+                prefs.confirm_permanent_delete = false;
+            }),
+            true,
+            true,
+            "confirm_permanent_delete",
+        );
     }
 
     fn create_new_file_in_pane(&mut self, pane_idx: usize, label: &str, extension: &str) {

@@ -429,7 +429,8 @@ fn expand_legacy_page_order_v2_vs_v3_split_semantics() {
 
 #[test]
 fn resident_kinds_skin_presets_and_page_meta() {
-    assert_eq!(DEFAULT_RESIDENT_ORDER.len(), 10);
+    assert_eq!(DEFAULT_RESIDENT_ORDER.len(), 11);
+    assert_eq!(DEFAULT_RESIDENT_ORDER[0], IslandResidentKind::Pet);
     let mut keys = HashSet::new();
     for &kind in DEFAULT_RESIDENT_ORDER {
         let key = kind.key();

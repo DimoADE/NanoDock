@@ -196,6 +196,32 @@ impl StageManagerHandle {
         }
     }
 
+    /// Updates screenshot-yield state and optional non-topmost target HWND while preserving any
+    /// previously published `fullscreen_monitor_rects`.
+    pub fn set_screenshot_yield_state(
+        &self,
+        yielded: bool,
+        non_topmost_target_hwnd: Option<isize>,
+    ) {
+        let mut preserved_rects = Vec::new();
+        self.overlay_yield.rcu(|current| {
+            preserved_rects = current.fullscreen_monitor_rects.clone();
+            Arc::new(OverlayYieldSnapshot {
+                screenshot_yielded: yielded,
+                non_topmost_target_hwnd,
+                fullscreen_monitor_rects: current.fullscreen_monitor_rects.clone(),
+            })
+        });
+        if let Some(bus) = self.active_bus.load().as_ref() {
+            bus.set_screenshot_yielded(yielded);
+            bus.post(BusEvent::OverlayYieldChanged {
+                screenshot_yielded: yielded,
+                non_topmost_target_hwnd,
+                fullscreen_monitor_rects: preserved_rects,
+            });
+        }
+    }
+
     /// Records visible shell overlay HWNDs (MenuBars, Dock, Popover) whose own pointer handlers
     /// and `OutsideClickDismissGuard` manage popover toggling/switching, so `ExternalPointerDown`
     /// never races ahead of them and causes a close-then-reopen flash.

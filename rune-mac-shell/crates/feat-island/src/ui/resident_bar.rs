@@ -20,6 +20,7 @@ use super::host_handlers::{island_main_drag, island_press};
 use super::im_wing::total_im_unread;
 use super::motion_effects::{apply_island_pill_press, apply_island_press};
 use super::pages::press_media_play_pause;
+use super::pet_face::{is_pet_slot_enabled, render_pet_face_slot};
 pub use super::resident_rail::render_vertical_resident_slots;
 use super::state::{
     ISLAND_COMPACT_MAX_W_DIP, ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP,
@@ -73,21 +74,23 @@ pub(crate) fn compact_max_width_dip(s: &NanoIslandState) -> f32 {
 #[inline]
 const fn resident_priority(kind: IslandResidentKind) -> u8 {
     match kind {
-        IslandResidentKind::Privacy => 0,
-        IslandResidentKind::ImUnread => 1,
-        IslandResidentKind::LiveActivity => 2,
-        IslandResidentKind::MediaLyric => 3,
-        IslandResidentKind::Clock => 4,
-        IslandResidentKind::Weather => 5,
-        IslandResidentKind::Focus => 6,
-        IslandResidentKind::Performance => 7,
-        IslandResidentKind::AiQuota => 8,
-        IslandResidentKind::Bluetooth => 9,
+        IslandResidentKind::Pet => 0,
+        IslandResidentKind::Privacy => 1,
+        IslandResidentKind::ImUnread => 2,
+        IslandResidentKind::LiveActivity => 3,
+        IslandResidentKind::MediaLyric => 4,
+        IslandResidentKind::Clock => 5,
+        IslandResidentKind::Weather => 6,
+        IslandResidentKind::Focus => 7,
+        IslandResidentKind::Performance => 8,
+        IslandResidentKind::AiQuota => 9,
+        IslandResidentKind::Bluetooth => 10,
     }
 }
 
 fn estimate_horizontal_slot_width(s: &NanoIslandState, kind: IslandResidentKind) -> Option<f32> {
     match kind {
+        IslandResidentKind::Pet => is_pet_slot_enabled(s).then_some(30.0),
         IslandResidentKind::Privacy => {
             let p = &s.hub.devices.privacy;
             let n = usize::from(p.camera_active) + usize::from(p.mic_active) + usize::from(p.screen_share_active);
@@ -248,7 +251,7 @@ fn paginate_horizontal_slots(
     let mut pinned: Vec<(IslandResidentKind, f32)> = Vec::new();
     let mut rotatable: Vec<(IslandResidentKind, f32)> = Vec::new();
     for (kind, w) in by_prio {
-        if kind == IslandResidentKind::Privacy {
+        if matches!(kind, IslandResidentKind::Pet | IslandResidentKind::Privacy) {
             pinned.push((kind, w));
         } else {
             rotatable.push((kind, w));
@@ -289,6 +292,7 @@ pub fn resident_bar_has_overflow(s: &NanoIslandState, available_w: f32) -> bool 
 
 fn estimate_vertical_slot_height(s: &NanoIslandState, kind: IslandResidentKind) -> Option<f32> {
     match kind {
+        IslandResidentKind::Pet => (s.v2.show_resident_pet && s.has_any_v2_module()).then_some(26.0),
         IslandResidentKind::Privacy => s.hub.devices.privacy.any_active().then_some(18.0),
         IslandResidentKind::ImUnread => (!s.v2.show_im_side_wing && total_im_unread(s) > 0).then_some(32.0),
         IslandResidentKind::LiveActivity => (s.v2.show_resident_live_activity && !s.hub.live_activities.is_empty()).then_some(32.0),
@@ -419,6 +423,7 @@ fn deduped_order(order: &[IslandResidentKind]) -> Vec<IslandResidentKind> {
             IslandResidentKind::ImUnread => 7,
             IslandResidentKind::Privacy => 8,
             IslandResidentKind::LiveActivity => 9,
+            IslandResidentKind::Pet => 10,
         };
         if (seen & bit) == 0 {
             seen |= bit;
@@ -503,6 +508,8 @@ fn render_horizontal_slot(
     palette: &IslandPalette,
 ) -> Option<El> {
     match kind {
+        IslandResidentKind::Pet => is_pet_slot_enabled(s)
+            .then(|| render_pet_face_slot(s, slot_label(s.locale, kind), palette, false)),
         IslandResidentKind::Privacy => slot_privacy(s, palette),
         IslandResidentKind::ImUnread => slot_im_unread(s, palette),
         IslandResidentKind::Clock => slot_clock(s, palette),
@@ -813,6 +820,7 @@ fn slot_live_activity(s: &NanoIslandState, palette: &IslandPalette) -> Option<El
 
 pub(super) const fn slot_label(locale: UiLocale, kind: IslandResidentKind) -> &'static str {
     match kind {
+        IslandResidentKind::Pet => loc4(locale, "灵动表情", "靈動表情", "靈動表情", "Nano Face"),
         IslandResidentKind::Privacy => loc4(locale, "隐私指示灯", "隱私指示燈", "私隱指示燈", "Privacy Indicators"),
         IslandResidentKind::ImUnread => loc4(locale, "未读消息", "未讀訊息", "未讀訊息", "IM Unread"),
         IslandResidentKind::Clock => loc4(locale, "时钟", "時鐘", "時鐘", "Clock"),

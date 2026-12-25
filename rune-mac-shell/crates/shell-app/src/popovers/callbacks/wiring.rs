@@ -93,27 +93,68 @@ fn dispatch_popover_action(
     popovers: &Arc<Mutex<PopoverController>>,
     spotlight: &Arc<Mutex<SpotlightController>>,
 ) {
-    let action = match handle_audio_media_action(action, runtime) {
-        Ok(()) => return,
-        Err(a) => a,
-    };
-    let action = match handle_nanoshot_and_stage_action(action, runtime) {
-        Ok(()) => return,
-        Err(a) => a,
-    };
-    let action = match handle_system_toggle_action(action, runtime, popovers, spotlight) {
-        Ok(()) => return,
-        Err(a) => a,
-    };
-    let action = match handle_network_bluetooth_action(action, runtime, popovers) {
-        Ok(()) => return,
-        Err(a) => a,
-    };
-    let action = match handle_notification_action(action, runtime, popovers) {
-        Ok(()) => return,
-        Err(a) => a,
-    };
     match action {
+        act @ (PopoverAction::SetVolume(_)
+        | PopoverAction::SetBrightness(_)
+        | PopoverAction::ToggleMute
+        | PopoverAction::ToggleSoundOutputs
+        | PopoverAction::SelectAudioOutput(_)
+        | PopoverAction::MediaPrev
+        | PopoverAction::MediaPlayPause
+        | PopoverAction::MediaNext) => {
+            let _ = handle_audio_media_action(act, runtime);
+        }
+        act @ (PopoverAction::ShotRegion
+        | PopoverAction::FullscreenCapture
+        | PopoverAction::ShotPinClipboard
+        | PopoverAction::ShotTogglePins
+        | PopoverAction::ShotOpenHistory
+        | PopoverAction::ShotOpenSettings
+        | PopoverAction::ToggleStageManager
+        | PopoverAction::ToggleStageSidebar
+        | PopoverAction::ToggleStageWallpaperReveal
+        | PopoverAction::ToggleStageGroupSameApp
+        | PopoverAction::ToggleStageForceLeftAll
+        | PopoverAction::SetStageAnimMode(_)
+        | PopoverAction::SetStageSpringPreset(_)) => {
+            let _ = handle_nanoshot_and_stage_action(act, runtime);
+        }
+        act @ (PopoverAction::ToggleTheme
+        | PopoverAction::OpenSystemSettings
+        | PopoverAction::ToggleAutoHide
+        | PopoverAction::ToggleDesktopIcons
+        | PopoverAction::SetLocale(_)
+        | PopoverAction::ToggleReduceMotion
+        | PopoverAction::ToggleDoNotDisturb
+        | PopoverAction::ToggleNightLight
+        | PopoverAction::ToggleEnergySaver) => {
+            let _ = handle_system_toggle_action(act, runtime, popovers, spotlight);
+        }
+        act @ (PopoverAction::ToggleWired { .. }
+        | PopoverAction::CopyIp(_)
+        | PopoverAction::ToggleWifi
+        | PopoverAction::WifiConnectSaved { .. }
+        | PopoverAction::WifiConnectPassword { .. }
+        | PopoverAction::WifiDisconnect
+        | PopoverAction::WifiPasswordFocusChanged(_)
+        | PopoverAction::ToggleBluetooth
+        | PopoverAction::BluetoothToggleDevice { .. }
+        | PopoverAction::BluetoothPairDevice(_)
+        | PopoverAction::ControlCenterSheetChanged(_)
+        | PopoverAction::OpenEthernetSettings
+        | PopoverAction::OpenWifiSettings
+        | PopoverAction::OpenBluetoothSettings
+        | PopoverAction::OpenSoundSettings) => {
+            let _ = handle_network_bluetooth_action(act, runtime, popovers);
+        }
+        act @ (PopoverAction::ActivateNotification(_)
+        | PopoverAction::DismissNotification(_)
+        | PopoverAction::DismissNotificationGroup(_)
+        | PopoverAction::ToggleNotificationGroup(_)
+        | PopoverAction::ClearAllNotifications
+        | PopoverAction::EditWidgets) => {
+            let _ = handle_notification_action(act, runtime, popovers);
+        }
         PopoverAction::MenuAction(id) => handle_menu_action(&id, runtime, popovers, spotlight),
         PopoverAction::Dismiss => {
             if let Ok(mut ctrl) = popovers.lock() {
@@ -144,7 +185,49 @@ fn dispatch_popover_action(
             let id = format!("{}{path}", shell_ui::DOWNLOADS_STACK_OPEN_FOLDER_PREFIX);
             handle_menu_action(&id, runtime, popovers, spotlight);
         }
-        other => handle_widget_popover_action(other, runtime, popovers),
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetGalleryAdd { widget_id, size } => {
+            handle_widget_gallery_add(widget_id, size, runtime, popovers);
+        }
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetGallerySelectCategory(cat) => {
+            handle_widget_gallery_select_category(cat, runtime);
+        }
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetGallerySelectSize { widget_id, size } => {
+            handle_widget_gallery_select_size(widget_id, size, runtime);
+        }
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetGalleryRequestPreviews(reqs) => {
+            handle_widget_gallery_request_previews(reqs, runtime);
+        }
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetDragEvent(ev) => handle_widget_drag_event(*ev),
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::StackEditorAction(act) => {
+            handle_stack_editor_action(act, runtime, popovers);
+        }
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetDevAction(act) => handle_widget_dev_action(act, runtime),
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetNodeAction(token) => handle_widget_node_action(token),
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetSettingsAction(act) => handle_widget_settings_action(act),
+        #[cfg(feature = "feat-widgets")]
+        PopoverAction::WidgetSettingsFocusChanged(wants_focus) => {
+            handle_widget_settings_focus_changed(wants_focus, popovers);
+        }
+        #[cfg(not(feature = "feat-widgets"))]
+        PopoverAction::WidgetGalleryAdd { .. }
+        | PopoverAction::WidgetGallerySelectCategory(_)
+        | PopoverAction::WidgetGallerySelectSize { .. }
+        | PopoverAction::WidgetGalleryRequestPreviews(_)
+        | PopoverAction::WidgetDragEvent(_)
+        | PopoverAction::StackEditorAction(_)
+        | PopoverAction::WidgetDevAction(_)
+        | PopoverAction::WidgetNodeAction(_)
+        | PopoverAction::WidgetSettingsAction(_)
+        | PopoverAction::WidgetSettingsFocusChanged(_) => {}
     }
 }
 
@@ -160,71 +243,57 @@ pub fn build_popover_callbacks(
     })
 }
 
-#[cfg(not(feature = "feat-widgets"))]
-fn handle_widget_popover_action(
-    _action: PopoverAction,
-    _runtime: &Arc<ShellRuntime>,
-    _popovers: &Arc<Mutex<PopoverController>>,
-) {
-}
-
 #[cfg(feature = "feat-widgets")]
-fn handle_widget_popover_action(
-    action: PopoverAction,
+fn handle_widget_gallery_add(
+    widget_id: String,
+    size: shell_widget_ir::WidgetSize,
     runtime: &Arc<ShellRuntime>,
     popovers: &Arc<Mutex<PopoverController>>,
 ) {
-    match action {
-        PopoverAction::WidgetGalleryAdd { widget_id, size } => {
-            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
-                host.lock()
-                    .mount_new_widget(&widget_id, size, host.bridge().as_ref());
-            }
-            if !size.is_accessory()
-                && let Ok(mut p) = popovers.try_lock()
-            {
-                p.close(runtime);
-            }
-        }
-        PopoverAction::WidgetGallerySelectCategory(cat) => {
-            handle_widget_gallery_select_category(cat, runtime);
-        }
-        PopoverAction::WidgetGallerySelectSize { widget_id, size } => {
-            handle_widget_gallery_select_size(widget_id, size, runtime);
-        }
-        PopoverAction::WidgetGalleryRequestPreviews(reqs) => {
-            handle_widget_gallery_request_previews(reqs, runtime);
-        }
-        PopoverAction::WidgetDragEvent(ev) => {
-            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
-                crate::features::widgets_bridge::handle_popover_widget_drag_event(
-                    *ev,
-                    host.controller(),
-                    host.bridge().as_ref(),
-                );
-            }
-        }
-        PopoverAction::StackEditorAction(act) => {
-            handle_stack_editor_action(act, runtime, popovers);
-        }
-        PopoverAction::WidgetDevAction(act) => handle_widget_dev_action(act, runtime),
-        PopoverAction::WidgetNodeAction(token) => {
-            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
-                host.invoke_callback(token);
-            }
-        }
-        PopoverAction::WidgetSettingsAction(act) => {
-            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
-                host.lock()
-                    .apply_widget_settings_action(host.controller(), act, host.bridge());
-            }
-        }
-        PopoverAction::WidgetSettingsFocusChanged(wants_focus) => {
-            if let Ok(ctrl) = popovers.lock() {
-                ctrl.set_keyboard_focusable(wants_focus);
-            }
-        }
-        _ => {}
+    if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+        host.lock()
+            .mount_new_widget(&widget_id, size, host.bridge().as_ref());
+    }
+    if !size.is_accessory()
+        && let Ok(mut p) = popovers.try_lock()
+    {
+        p.close(runtime);
+    }
+}
+
+#[cfg(feature = "feat-widgets")]
+fn handle_widget_drag_event(ev: shell_ui::PopoverWidgetDragEvent) {
+    if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+        crate::features::widgets_bridge::handle_popover_widget_drag_event(
+            ev,
+            host.controller(),
+            host.bridge().as_ref(),
+        );
+    }
+}
+
+#[cfg(feature = "feat-widgets")]
+fn handle_widget_node_action(token: shell_widget_ir::CallbackToken) {
+    if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+        host.invoke_callback(token);
+    }
+}
+
+#[cfg(feature = "feat-widgets")]
+fn handle_widget_settings_action(act: shell_ui::WidgetSettingsAction) {
+    if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+        host.lock()
+            .apply_widget_settings_action(host.controller(), act, host.bridge());
+    }
+}
+
+#[cfg(feature = "feat-widgets")]
+fn handle_widget_settings_focus_changed(
+    wants_focus: bool,
+    popovers: &Arc<Mutex<PopoverController>>,
+) {
+    if let Ok(ctrl) = popovers.lock() {
+        ctrl.set_keyboard_focusable(wants_focus);
     }
 }
 

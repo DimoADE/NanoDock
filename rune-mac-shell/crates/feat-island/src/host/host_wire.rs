@@ -247,6 +247,7 @@ pub fn wire_callbacks_and_hooks(
         pending_widget_trees: Arc::new(AtomicBool::new(false)),
         pending_ecology: Arc::new(Mutex::new(None)),
         pending_cursor_tick: Arc::new(Mutex::new(None)),
+        shutdown_done: AtomicBool::new(false),
     });
 
     let handle_weak_media = Arc::downgrade(&handle);

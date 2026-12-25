@@ -152,6 +152,16 @@ pub fn build_app_and_controller(
 
     if !config.headless {
         app = attach_live_lifecycle(app, &controller, bridge);
+    } else {
+        // Keep the controller alive for the lifetime of the headless `App` so `Weak`
+        // callback references inside `initial_state` never dangle if the caller drops
+        // the returned controller handle.
+        let ctrl_keepalive = Arc::clone(&controller);
+        app = app.on_window_released(move |_wh| {
+            if let Ok(mut ctrl) = ctrl_keepalive.lock() {
+                ctrl.on_window_released();
+            }
+        });
     }
 
     (app, controller)

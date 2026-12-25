@@ -1207,3 +1207,40 @@ fn query_lyric_window_slices_prev_curr_next_with_offset_and_negative_cache_retry
     svc.retry_online_lyrics("NoArtist", "NoLyricsSong", 200);
     assert!(!svc.lyrics_engine().clear_negative_cache(&neg_query));
 }
+
+#[test]
+fn online_lyrics_in_flight_guard_cleans_up_on_completion_and_panic() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    use crate::online_lyrics::InFlightGuard;
+
+    let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+    {
+        let _guard = InFlightGuard::acquire(&in_flight, "artist|song".to_owned())
+            .expect("first acquire must succeed");
+        assert!(
+            InFlightGuard::acquire(&in_flight, "artist|song".to_owned()).is_none(),
+            "duplicate acquire while in-flight must be deduplicated"
+        );
+        assert!(in_flight.lock().unwrap().contains("artist|song"));
+    }
+    assert!(
+        !in_flight.lock().unwrap().contains("artist|song"),
+        "guard must remove key after normal completion"
+    );
+
+    let in_flight_panic = Arc::clone(&in_flight);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = InFlightGuard::acquire(&in_flight_panic, "artist|panic".to_owned())
+            .expect("panic acquire");
+        assert!(in_flight_panic.lock().unwrap().contains("artist|panic"));
+        panic!("simulated fetch panic");
+    }));
+    assert!(res.is_err());
+    assert!(
+        !in_flight.lock().unwrap().contains("artist|panic"),
+        "RAII InFlightGuard must remove key on panic unwind"
+    );
+}

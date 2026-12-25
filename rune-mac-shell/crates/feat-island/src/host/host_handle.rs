@@ -52,6 +52,7 @@ pub struct IslandHostHandle {
     pub(super) pending_widget_trees: Arc<AtomicBool>,
     pub(super) pending_ecology: Arc<Mutex<Option<PendingEcologyBatch>>>,
     pub(super) pending_cursor_tick: Arc<Mutex<Option<PendingCursorTick>>>,
+    pub(super) shutdown_done: AtomicBool,
 }
 
 impl IslandHostHandle {
@@ -571,7 +572,11 @@ impl IslandHostHandle {
     }
 
     /// Cleanly tears down main and detached NanoIsland windows and stops all hub workers.
+    /// Idempotent across repeated calls.
     pub fn shutdown(&self) {
+        if self.shutdown_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let (handle_opt, op) = if let Ok(mut ctrl) = self.controller.lock() {
             let op = ctrl.shutdown(self.host.as_ref());
             (ctrl.app_handle_clone(), op)

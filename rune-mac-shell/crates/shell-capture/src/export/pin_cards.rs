@@ -6,8 +6,7 @@ use std::mem::size_of;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW,
+    GetClipboardData, IsClipboardFormatAvailable, RegisterClipboardFormatW,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
@@ -57,22 +56,11 @@ pub fn parse_hex_color(raw: &str) -> Option<(String, [u8; 4])> {
     Some((canonical, rgba))
 }
 
-struct ReadClipGuard;
-
-impl Drop for ReadClipGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseClipboard();
-        }
-    }
-}
-
 /// Reads the current Windows clipboard as an image, HEX color swatch, or plain text card.
 #[must_use]
 pub fn read_clipboard_pin_content() -> Option<ClipboardPinContent> {
     let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    unsafe { OpenClipboard(None) }.ok()?;
-    let _guard = ReadClipGuard;
+    let _guard = shell_win32::foundation::ClipboardGuard::open(None)?;
 
     if png_fmt != 0
         && unsafe { IsClipboardFormatAvailable(png_fmt) }.is_ok()

@@ -18,10 +18,10 @@ mod enabled {
         run_standalone_archive_mode_with_bridge, try_forward_to_running_instance,
     };
     use feat_archive::ui::{CompressWizardWindowState, NanoArchiveState, ProgressHudState};
-    use feat_archive::ArchiveFeature;
+    use feat_archive::{ARCHIVE_FEATURE_ID, ArchiveFeature};
     use nano_config::NanoArchivePreferences;
     use nano_i18n::UiLocale;
-    use nano_shell_api::ShellFeature;
+    use nano_shell_api::{SettingsContributor, ShellFeature};
     use rune::{AnyWindowSpec, App};
     use shell_ui::settings_window::PAGE_ARCHIVE_GENERAL;
 
@@ -247,20 +247,21 @@ mod enabled {
     pub fn shutdown_archive_services() {
         #[cfg(test)]
         super::test_hooks::notify_shutdown();
-        if let Ok(mut slot) = ACTIVE_ARCHIVE_HOST.lock() {
-            slot.take();
-        }
+        ACTIVE_ARCHIVE_HOST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let feature = ACTIVE_ARCHIVE_FEATURE
             .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(feat) = feature {
             feat.shutdown();
         }
     }
 
-    /// Builds the NanoArchive window trio and returns the mounted [`ArchiveFeature`] for
-    /// optional registration into `FeatureRegistry` (as `ShellFeature` + `SettingsContributor`).
+    /// Builds the NanoArchive window trio and returns the mounted [`ArchiveFeature`] after
+    /// registering it on `runtime.feature_registry` (as `ShellFeature` + `SettingsContributor`).
     pub fn build_archive_windows_with_feature(
         runtime: &Arc<ShellRuntime>,
         archive_visible: bool,
@@ -282,12 +283,19 @@ mod enabled {
             },
         );
         let feature = Arc::new(ArchiveFeature::new(handle.clone()));
-        if let Ok(mut slot) = ACTIVE_ARCHIVE_HOST.lock() {
-            *slot = Some(handle);
-        }
-        if let Ok(mut slot) = ACTIVE_ARCHIVE_FEATURE.lock() {
-            *slot = Some(Arc::clone(&feature));
-        }
+        let _ = runtime
+            .feature_registry
+            .register_feature(Arc::clone(&feature) as Arc<dyn ShellFeature>);
+        let _ = runtime.feature_registry.register_settings_contributor(
+            ARCHIVE_FEATURE_ID,
+            Arc::clone(&feature) as Arc<dyn SettingsContributor>,
+        );
+        *ACTIVE_ARCHIVE_HOST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *ACTIVE_ARCHIVE_FEATURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&feature));
         (specs, feature)
     }
 

@@ -478,6 +478,16 @@ fn build_history_row(item: &ShotHistoryItemView, state: &ShotHistoryState) -> El
 
 /// Renders the narrow floating Liquid Glass right-docked NanoShot history panel.
 pub fn shot_history_view(state: &ShotHistoryState) -> El {
+    render_shot_history_view(state, true)
+}
+
+/// Renders a static specimen of the NanoShot history panel safe to embed inside a host window
+/// with a different Rune state type (e.g. `macos-kit-studio`).
+pub fn shot_history_specimen_view(state: &ShotHistoryState) -> El {
+    render_shot_history_view(state, false)
+}
+
+fn render_shot_history_view(state: &ShotHistoryState, attach_virtual_scroll_handlers: bool) -> El {
     let theme = build_shot_theme(state.theme_dark, state.reduce_transparency, state.locale);
 
     let scroll_body = if state.items.is_empty() {
@@ -517,24 +527,29 @@ pub fn shot_history_view(state: &ShotHistoryState) -> El {
                     .a11y_hidden(),
             );
         }
-        list.on_mount(|_st: &mut ShotHistoryState, tx: &mut Tx| {
-            HISTORY_VIRTUAL_SCROLL.with(|c| c.set((0.0, 0.0, 0, 0)));
-            tx.live_only();
-        })
-        .on_layout_tx(|st: &mut ShotHistoryState, _rect, tx: &mut Tx| {
-            let (cur_y, cur_vh, prev_start, prev_end) = HISTORY_VIRTUAL_SCROLL.with(Cell::get);
-            let eff_vh = if cur_vh > 40.0 {
-                cur_vh
-            } else {
-                (st.panel_height_dip - 48.0).max(240.0)
-            };
-            let (next_start, next_end, _, _) = compute_history_virtual_window(st, cur_y, eff_vh);
-            if (next_start, next_end) != (prev_start, prev_end) {
-                HISTORY_VIRTUAL_SCROLL.with(|c| c.set((cur_y, eff_vh, next_start, next_end)));
-            } else {
+        if attach_virtual_scroll_handlers {
+            list.on_mount(|_st: &mut ShotHistoryState, tx: &mut Tx| {
+                HISTORY_VIRTUAL_SCROLL.with(|c| c.set((0.0, 0.0, 0, 0)));
                 tx.live_only();
-            }
-        })
+            })
+            .on_layout_tx(|st: &mut ShotHistoryState, _rect, tx: &mut Tx| {
+                let (cur_y, cur_vh, prev_start, prev_end) = HISTORY_VIRTUAL_SCROLL.with(Cell::get);
+                let eff_vh = if cur_vh > 40.0 {
+                    cur_vh
+                } else {
+                    (st.panel_height_dip - 48.0).max(240.0)
+                };
+                let (next_start, next_end, _, _) =
+                    compute_history_virtual_window(st, cur_y, eff_vh);
+                if (next_start, next_end) != (prev_start, prev_end) {
+                    HISTORY_VIRTUAL_SCROLL.with(|c| c.set((cur_y, eff_vh, next_start, next_end)));
+                } else {
+                    tx.live_only();
+                }
+            })
+        } else {
+            list
+        }
     };
 
     let scrollable = MacScrollArea::new("shot-history-scroll", scroll_body)

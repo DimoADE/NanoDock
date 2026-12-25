@@ -6,12 +6,7 @@ use shell_ui::popover::gallery_island::GalleryIslandSettings;
 
 pub use shell_ui::popover::gallery_island_catalog::IslandCatalogCategory;
 
-use crate::ui::{
-    ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD,
-    ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
-    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY,
-    ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, NanoIslandV2Config,
-};
+use crate::ui::NanoIslandV2Config;
 
 /// Projects all 14 island switches, resident slots, and normalized ordering from
 /// [`GalleryIslandSettings`] into [`NanoIslandV2Config`].
@@ -43,49 +38,20 @@ pub fn normalized_builtin_page_order(settings: &GalleryIslandSettings) -> Vec<St
 
 /// Returns `true` when the given dedicated NanoIsland page is currently enabled in `settings`.
 pub fn is_builtin_page_enabled(settings: &GalleryIslandSettings, page_id: &str) -> bool {
-    match page_id {
-        ISLAND_PAGE_MEDIA => settings.show_media_lyrics,
-        ISLAND_PAGE_CALENDAR => settings.enable_calendar,
-        ISLAND_PAGE_TODOS => settings.enable_todos,
-        ISLAND_PAGE_HEALTH => settings.enable_health,
-        ISLAND_PAGE_SHELF => settings.enable_shelf,
-        ISLAND_PAGE_CLIPBOARD => settings.enable_clipboard,
-        ISLAND_PAGE_MAIL => settings.enable_mail,
-        ISLAND_PAGE_AI_QUOTA => settings.enable_ai_quota,
-        ISLAND_PAGE_AI_AGENTS => settings.enable_ai_agents,
-        ISLAND_PAGE_PERFORMANCE => settings.enable_performance,
-        ISLAND_PAGE_DEVICES => settings.enable_devices,
-        ISLAND_PAGE_NETWORK => settings.enable_network,
-        ISLAND_PAGE_MESSAGES => settings.enable_messages,
-        ISLAND_PAGE_PRIVACY => settings.enable_privacy,
-        _ => false,
-    }
+    IslandCatalogCategory::from_page_id(page_id).is_some() && settings.is_card_enabled(page_id)
 }
 
-/// Sets a dedicated NanoIsland page enabled/disabled and synchronizes legacy derived flags.
+/// Sets a dedicated NanoIsland page enabled/disabled, synchronizing `card_enabled`, legacy
+/// boolean switches, and derived compatibility flags.
 pub fn set_builtin_page_enabled(
     settings: &mut GalleryIslandSettings,
     page_id: &str,
     enabled: bool,
 ) -> bool {
-    match page_id {
-        ISLAND_PAGE_MEDIA => settings.show_media_lyrics = enabled,
-        ISLAND_PAGE_CALENDAR => settings.enable_calendar = enabled,
-        ISLAND_PAGE_TODOS => settings.enable_todos = enabled,
-        ISLAND_PAGE_HEALTH => settings.enable_health = enabled,
-        ISLAND_PAGE_SHELF => settings.enable_shelf = enabled,
-        ISLAND_PAGE_CLIPBOARD => settings.enable_clipboard = enabled,
-        ISLAND_PAGE_MAIL => settings.enable_mail = enabled,
-        ISLAND_PAGE_AI_QUOTA => settings.enable_ai_quota = enabled,
-        ISLAND_PAGE_AI_AGENTS => settings.enable_ai_agents = enabled,
-        ISLAND_PAGE_PERFORMANCE => settings.enable_performance = enabled,
-        ISLAND_PAGE_DEVICES => settings.enable_devices = enabled,
-        ISLAND_PAGE_NETWORK => settings.enable_network = enabled,
-        ISLAND_PAGE_MESSAGES => settings.enable_messages = enabled,
-        ISLAND_PAGE_PRIVACY => settings.enable_privacy = enabled,
-        _ => return false,
+    if IslandCatalogCategory::from_page_id(page_id).is_none() {
+        return false;
     }
-    settings.sync_derived_switches();
+    settings.set_card_enabled(page_id, enabled);
     enabled
 }
 
@@ -125,6 +91,11 @@ pub(super) fn active_enabled_pages(settings: &GalleryIslandSettings) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::{
+        ISLAND_PAGE_CALENDAR, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
+        ISLAND_PAGE_TODOS,
+    };
+    use nano_config::NanoIslandPreferences;
     use nano_i18n::UiLocale;
 
     #[test]
@@ -162,5 +133,24 @@ mod tests {
         assert!(move_builtin_page(&mut settings, ISLAND_PAGE_CALENDAR, -1));
         assert_eq!(settings.page_order[0], ISLAND_PAGE_CALENDAR);
         assert_eq!(settings.page_order[1], ISLAND_PAGE_MEDIA);
+    }
+
+    #[test]
+    fn toggling_mail_and_media_off_survives_normalize() {
+        let mut settings = NanoIslandPreferences::default();
+        settings.normalize();
+        assert!(is_builtin_page_enabled(&settings, ISLAND_PAGE_MAIL));
+        assert!(is_builtin_page_enabled(&settings, ISLAND_PAGE_MEDIA));
+
+        assert!(!toggle_builtin_page(&mut settings, ISLAND_PAGE_MAIL));
+        assert!(!toggle_builtin_page(&mut settings, ISLAND_PAGE_MEDIA));
+        settings.normalize();
+
+        assert!(!settings.enable_mail);
+        assert!(!settings.show_media_lyrics);
+        assert!(!settings.is_card_enabled(ISLAND_PAGE_MAIL));
+        assert!(!settings.is_card_enabled(ISLAND_PAGE_MEDIA));
+        assert!(!is_builtin_page_enabled(&settings, ISLAND_PAGE_MAIL));
+        assert!(!is_builtin_page_enabled(&settings, ISLAND_PAGE_MEDIA));
     }
 }

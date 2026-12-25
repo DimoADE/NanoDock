@@ -16,6 +16,7 @@ mod motion;
 pub(crate) mod motion_effects;
 pub mod overlays;
 pub mod pages;
+pub(crate) mod pet_face;
 pub mod resident_bar;
 mod resident_rail;
 pub mod state;
@@ -47,6 +48,7 @@ pub use overlays::{
     ISLAND_ALERT_SWIPE_DISMISS_DIP, render_alert_banner, render_alert_banner_sized,
     should_render_piercing_banner,
 };
+pub use pet_face::PetMood;
 pub use resident_bar::{
     compute_oled_shift_dip, desired_compact_width_dip, render_resident_slots,
     render_vertical_resident_slots, resident_bar_has_overflow,

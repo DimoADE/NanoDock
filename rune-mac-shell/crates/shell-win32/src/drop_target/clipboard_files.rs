@@ -4,15 +4,17 @@
 use std::collections::HashSet;
 use std::mem::size_of;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
+use crate::foundation::ClipboardGuard;
 use crate::{normalize_path_key, utf16_slice_to_string};
 
 /// Defensive cap (2 MiB of UTF-16 code units) when reading `CF_UNICODETEXT` handles.
@@ -20,26 +22,12 @@ const MAX_UNICODE_TEXT_U16: usize = 1_048_576;
 const OPEN_CLIPBOARD_ATTEMPTS: usize = 5;
 const OPEN_CLIPBOARD_RETRY_MS: u64 = 4;
 
-fn open_clipboard_with_retry(owner: Option<HWND>) -> bool {
-    for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
-        if unsafe { OpenClipboard(owner) }.is_ok() {
-            return true;
-        }
-        if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
-            std::thread::sleep(std::time::Duration::from_millis(OPEN_CLIPBOARD_RETRY_MS));
-        }
-    }
-    false
-}
-
-struct ClipboardGuard;
-
-impl Drop for ClipboardGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseClipboard();
-        }
-    }
+fn open_clipboard_with_retry(owner: Option<HWND>) -> Option<ClipboardGuard> {
+    ClipboardGuard::open_with_retry(
+        owner,
+        OPEN_CLIPBOARD_ATTEMPTS,
+        Duration::from_millis(OPEN_CLIPBOARD_RETRY_MS),
+    )
 }
 
 struct GlobalLockGuard {
@@ -145,10 +133,9 @@ pub fn read_clipboard_file_paths() -> Vec<PathBuf> {
 
 /// Read the paths and their preferred move effect under one clipboard lock.
 pub fn read_clipboard_file_transfer() -> (Vec<PathBuf>, bool) {
-    if !open_clipboard_with_retry(None) {
+    let Some(clip_guard) = open_clipboard_with_retry(None) else {
         return (Vec::new(), false);
-    }
-    let clip_guard = ClipboardGuard;
+    };
 
     if let Ok(handle) = unsafe { GetClipboardData(CF_HDROP.0 as u32) } {
         let paths = read_hdrop_paths(HDROP(handle.0));
@@ -222,10 +209,12 @@ pub fn write_clipboard_file_paths(hwnd: isize, paths: &[PathBuf], cut: bool) -> 
     // clearing the clipboard. Only successful SetClipboardData calls transfer ownership.
     unsafe {
         let format = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-        if hwnd == 0 || format == 0 || !open_clipboard_with_retry(Some(HWND(hwnd as *mut _))) {
+        if hwnd == 0 || format == 0 {
             return false;
         }
-        let _guard = ClipboardGuard;
+        let Some(_guard) = open_clipboard_with_retry(Some(HWND(hwnd as *mut _))) else {
+            return false;
+        };
         if EmptyClipboard().is_err()
             || SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(files.handle().0))).is_err() {
             return false;
@@ -249,10 +238,9 @@ pub fn clear_clipboard_if_sequence(hwnd: isize, expected_sequence: u32) -> bool 
         if GetClipboardSequenceNumber() != expected_sequence {
             return false;
         }
-        if !open_clipboard_with_retry(Some(HWND(hwnd as *mut _))) {
+        let Some(_guard) = open_clipboard_with_retry(Some(HWND(hwnd as *mut _))) else {
             return false;
-        }
-        let _guard = ClipboardGuard;
+        };
         if GetClipboardSequenceNumber() != expected_sequence {
             return false;
         }

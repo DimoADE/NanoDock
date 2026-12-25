@@ -542,12 +542,23 @@ fn build_optical_matrix_card(
     )
 }
 
+fn style_mode_for_idx(idx: usize) -> IslandStyleMode {
+    match idx {
+        0 => IslandStyleMode::LiquidGlass,
+        1 => IslandStyleMode::Classic,
+        2 => IslandStyleMode::Frosted,
+        3 => IslandStyleMode::CreamWarm,
+        4 => IslandStyleMode::FloatingCloud,
+        _ => IslandStyleMode::LiquidGlass,
+    }
+}
+
 /// Builds the complete `StudioPageId::NanoIsland` specimen page.
 pub fn build(state: &StudioState) -> El {
     let theme = &state.theme;
     let effective_rm = theme.reduce_motion || state.island_reduce_motion;
     let style_idx = resolve_style_mode_idx(state);
-    let style_mode = IslandStyleMode::from_pref(style_idx as u32);
+    let style_mode = style_mode_for_idx(style_idx);
     let v2_page_idx = active_v2_page_idx();
     let mode_label = match style_mode {
         IslandStyleMode::Classic => theme.tr("Obsidian OLED", "曜石黑 OLED"),
@@ -574,4 +585,18 @@ pub fn build(state: &StudioState) -> El {
         .child(build_control_bar(state, style_idx, v2_page_idx, effective_rm))
         .child(build_live_stage_card(state, style_mode, v2_page_idx, effective_rm, art.clone()))
         .child(build_optical_matrix_card(state, v2_page_idx, effective_rm, art))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_skin_selector_maps_all_five_styles_distinctly() {
+        assert_eq!(style_mode_for_idx(0), IslandStyleMode::LiquidGlass);
+        assert_eq!(style_mode_for_idx(1), IslandStyleMode::Classic);
+        assert_eq!(style_mode_for_idx(2), IslandStyleMode::Frosted);
+        assert_eq!(style_mode_for_idx(3), IslandStyleMode::CreamWarm);
+        assert_eq!(style_mode_for_idx(4), IslandStyleMode::FloatingCloud);
+    }
 }

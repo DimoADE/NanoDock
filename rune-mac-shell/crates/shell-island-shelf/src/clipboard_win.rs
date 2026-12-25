@@ -10,9 +10,8 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, SetClipboardData,
+    EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -672,12 +671,13 @@ pub fn write_clipboard_hdrop(paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-struct ClipboardGuard;
+struct ClipboardGuard {
+    _inner: shell_win32::foundation::ClipboardGuard,
+}
 
 impl ClipboardGuard {
     fn try_open_once() -> Option<Self> {
-        // SAFETY: Passing `None` associates clipboard ownership with the current task.
-        unsafe { OpenClipboard(None) }.ok().map(|()| Self)
+        shell_win32::foundation::ClipboardGuard::open(None).map(|inner| Self { _inner: inner })
     }
 
     fn open_with_retry() -> Result<Self, String> {
@@ -690,15 +690,6 @@ impl ClipboardGuard {
             }
         }
         Err("OpenClipboard failed after exponential-backoff retries".to_owned())
-    }
-}
-
-impl Drop for ClipboardGuard {
-    fn drop(&mut self) {
-        // SAFETY: Only constructed after a matching `OpenClipboard` succeeded.
-        unsafe {
-            let _ = CloseClipboard();
-        }
     }
 }
 

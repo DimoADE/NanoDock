@@ -441,8 +441,10 @@ impl SysmonHostHandle {
         spawn_export_audit(self);
     }
 
-    /// Deterministically shuts down background telemetry/icon workers and takeover hooks.
+    /// Deterministically shuts down background telemetry/icon workers and takeover hooks,
+    /// and clears the static focus-bridge slot so shutdown does not retain `SysmonHostBridge`.
     pub fn shutdown(&self) {
+        *FOCUS_BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.inner.service.shutdown();
     }
 }
@@ -510,6 +512,19 @@ fn build_window_spec_internal(
 }
 
 static FOCUS_BRIDGE: Mutex<Option<Arc<dyn SysmonHostBridge>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn install_test_focus_bridge(bridge: Arc<dyn SysmonHostBridge>) {
+    *FOCUS_BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge);
+}
+
+#[cfg(test)]
+pub(super) fn has_focus_bridge() -> bool {
+    FOCUS_BRIDGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
 
 fn record_monitor_focus(_state: &mut NanoMonitorState, focused: bool, tx: &mut rune::Tx) {
     if focused

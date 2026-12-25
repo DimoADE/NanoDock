@@ -563,8 +563,10 @@ impl NanoIslandState {
             .is_some_and(|d| d.handoff_hold_secs.is_some());
         let (springs_need_frame, spring_changed) = self.step_springs(spring_dt);
         let timer_changed = self.step_timers(timer_dt, had_handoff_before);
-        let needs_frame = springs_need_frame || self.has_animating_springs();
-        let mut structure_changed = timer_changed || spring_changed;
+        let pet_ctx = super::pet_face::pet_context_for(self);
+        let (pet_needs_frame, pet_changed) = self.fx.pet.step(pet_ctx, timer_dt, spring_dt);
+        let needs_frame = springs_need_frame || pet_needs_frame || self.has_animating_springs();
+        let mut structure_changed = timer_changed || spring_changed || pet_changed;
 
         let waveform_visible = match self.phase {
             IslandPhase::HiddenEdge => false,
@@ -626,6 +628,7 @@ impl NanoIslandState {
                 self.system_hud.as_ref().map(|h| h.expires_in_secs),
                 ambient_wake_secs,
                 handoff_hold_secs,
+                self.fx.pet.next_wake_secs(),
             ])
         };
         IslandStepResult {

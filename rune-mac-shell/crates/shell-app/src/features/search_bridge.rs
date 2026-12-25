@@ -265,8 +265,9 @@ mod enabled {
         Some(Arc::new(adapter))
     }
 
-    /// Tears down the mounted [`SearchFeature`] and releases cached static handles.
-    pub fn shutdown_search(runtime: &ShellRuntime) {
+    /// Tears down the mounted [`SearchFeature`] and releases cached static slots without
+    /// requiring a [`ShellRuntime`] reference (safe for headless or early-exit teardown).
+    pub fn shutdown_search_slots() {
         if let Some(feature) = ACTIVE_SEARCH_FEATURE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -274,9 +275,16 @@ mod enabled {
         {
             feature.shutdown();
         }
-        if let Ok(mut slot) = ACTIVE_SEARCH_HOST.lock() {
-            slot.take();
-        }
+        ACTIVE_SEARCH_HOST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Tears down the mounted [`SearchFeature`], releases cached static handles, and stops the
+    /// runtime-owned `SearchEngine`.
+    pub fn shutdown_search(runtime: &ShellRuntime) {
+        shutdown_search_slots();
         runtime.shutdown_search_engine();
     }
 
@@ -310,7 +318,8 @@ mod enabled {
 pub use enabled::{
     ShellRuntimeSearchBridge, active_search_feature, active_search_host, build_search_window,
     directory_search_service, files_index_search_provider, query_spotlight,
-    register_search_feature, shutdown_search, spotlight_provider, start_indexing,
+    register_search_feature, shutdown_search, shutdown_search_slots, spotlight_provider,
+    start_indexing,
 };
 
 #[cfg(all(feature = "feat-search", feature = "dev-tooling"))]
@@ -367,6 +376,9 @@ mod disabled {
         None
     }
 
+    /// No-op static slot teardown when `feat-search` is compiled out.
+    pub fn shutdown_search_slots() {}
+
     /// No-op teardown when `feat-search` is compiled out.
     pub fn shutdown_search(_runtime: &ShellRuntime) {}
 }
@@ -374,5 +386,5 @@ mod disabled {
 #[cfg(not(feature = "feat-search"))]
 pub use disabled::{
     build_search_window, directory_search_service, files_index_search_provider, query_spotlight,
-    shutdown_search, spotlight_provider, start_indexing,
+    shutdown_search, shutdown_search_slots, spotlight_provider, start_indexing,
 };

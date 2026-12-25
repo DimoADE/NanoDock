@@ -375,3 +375,171 @@ fn files_bridge_routes_archive_and_directory_search_via_layer2_contracts() {
     feature.shutdown();
     assert!(feature.is_shutdown());
 }
+
+#[test]
+fn reentrant_settings_commit_from_visits_sidebar_and_delete_confirm_never_deadlocks() {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{OnceLock, Weak};
+
+    use nano_config::NanoFilesPreferences;
+
+    use crate::host::FilesWindowController;
+    use crate::ui::{FilesAction, FilesDialogAction, FilesViewAction, NanoFilesState};
+
+    struct ReentrantFilesBridge {
+        settings: Mutex<ShellSettings>,
+        feature: OnceLock<Weak<FilesFeature>>,
+        commit_calls: AtomicUsize,
+        broadcast_calls: AtomicUsize,
+        settings_refresh_calls: AtomicUsize,
+        reentrant_callbacks: AtomicUsize,
+    }
+
+    impl ReentrantFilesBridge {
+        fn new() -> Self {
+            Self {
+                settings: Mutex::new(ShellSettings::default()),
+                feature: OnceLock::new(),
+                commit_calls: AtomicUsize::new(0),
+                broadcast_calls: AtomicUsize::new(0),
+                settings_refresh_calls: AtomicUsize::new(0),
+                reentrant_callbacks: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl FilesHostBridge for ReentrantFilesBridge {
+        fn is_headless(&self) -> bool {
+            false
+        }
+
+        fn files_preferences(&self) -> NanoFilesPreferences {
+            self.settings.lock().unwrap().preferences.files.clone()
+        }
+
+        fn commit_files_preferences(
+            &self,
+            mutate: Box<dyn FnOnce(&mut NanoFilesPreferences) + Send>,
+        ) -> Result<(NanoFilesPreferences, bool), String> {
+            self.commit_calls.fetch_add(1, Ordering::AcqRel);
+            let (snapshot, saved_files, changed) = {
+                let mut guard = self.settings.lock().unwrap();
+                let before = guard.preferences.files.clone();
+                mutate(&mut guard.preferences.files);
+                guard.preferences.files.normalize();
+                let changed = guard.preferences.files != before;
+                (
+                    Arc::new(guard.clone()),
+                    guard.preferences.files.clone(),
+                    changed,
+                )
+            };
+            // Synchronously replicate `commit_settings -> broadcast_settings -> FilesFeature::on_settings_changed`.
+            if let Some(feat) = OnceLock::get(&self.feature).and_then(Weak::upgrade) {
+                self.reentrant_callbacks.fetch_add(1, Ordering::AcqRel);
+                feat.on_settings_changed(&snapshot);
+            }
+            Ok((saved_files, changed))
+        }
+
+        fn broadcast_files_preferences(&self, prefs: &NanoFilesPreferences) {
+            self.broadcast_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(feat) = OnceLock::get(&self.feature).and_then(Weak::upgrade)
+                && let Some(host) = feat.host()
+            {
+                host.apply_preferences(prefs);
+            }
+        }
+
+        fn refresh_settings_window(&self) {
+            self.settings_refresh_calls.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let bridge = Arc::new(ReentrantFilesBridge::new());
+    let (_spec, host_handle) = build_files_window(
+        Arc::clone(&bridge) as Arc<dyn FilesHostBridge>,
+        FilesWindowBuildOptions {
+            headless: false,
+            ..Default::default()
+        },
+    );
+    let feature = Arc::new(FilesFeature::new(host_handle.clone()));
+    let _ = bridge.feature.set(Arc::downgrade(&feature));
+
+    let primary = Arc::clone(host_handle.primary_controller());
+    let mut state = NanoFilesState::default();
+
+    // 1. Sidebar preference toggle (`handle_sidebar_action`) commits & broadcasts without deadlock.
+    let initial_hidden = bridge.files_preferences().show_hidden_files;
+    FilesWindowController::dispatch_action_and_flush(
+        &primary,
+        FilesAction::View(FilesViewAction::ToggleHiddenFiles),
+        &mut state,
+    );
+    assert_eq!(bridge.files_preferences().show_hidden_files, !initial_hidden);
+    assert_eq!(primary.lock().unwrap().prefs.show_hidden_files, !initial_hidden);
+    assert!(bridge.commit_calls.load(Ordering::Acquire) >= 1);
+    assert!(bridge.broadcast_calls.load(Ordering::Acquire) >= 1);
+    assert!(bridge.reentrant_callbacks.load(Ordering::Acquire) >= 1);
+
+    // 2. Permanent delete "don't ask again" (`disable_permanent_delete_confirmation`) commits without deadlock.
+    {
+        let mut ctrl = primary.lock().unwrap();
+        assert!(ctrl.prefs.confirm_permanent_delete);
+        ctrl.pending_delete = Some((vec![PathBuf::from(r"C:\Temp\sample.txt")], true));
+    }
+    FilesWindowController::dispatch_action_and_flush(
+        &primary,
+        FilesAction::Dialog(FilesDialogAction::ConfirmDelete {
+            dont_ask_again: true,
+        }),
+        &mut state,
+    );
+    assert!(!bridge.files_preferences().confirm_permanent_delete);
+    assert!(!primary.lock().unwrap().prefs.confirm_permanent_delete);
+
+    // 3. Window close (`save_visits`) persists visit history without deadlocking when commit re-enters `on_settings_changed`.
+    {
+        let mut ctrl = primary.lock().unwrap();
+        ctrl.is_open = true;
+        ctrl.visits = vec![r"C:\Projects".to_owned(), r"D:\Archive".to_owned()];
+    }
+    host_handle.close_window();
+    assert_eq!(
+        bridge.files_preferences().recent_directories,
+        vec![r"C:\Projects".to_owned(), r"D:\Archive".to_owned()]
+    );
+
+    // 4. Direct lock-held re-entrancy into `FilesHostHandle::apply_preferences` / `apply_archive_enabled` / `sync_appearance`
+    //    must never deadlock on the same thread and must apply once the guard is released.
+    let mut custom_prefs = bridge.files_preferences();
+    custom_prefs.compact_rows = true;
+    {
+        let _held = primary.lock().unwrap();
+        host_handle.apply_preferences(&custom_prefs);
+        host_handle.apply_archive_enabled(true);
+        host_handle.sync_appearance(true, true, UiLocale::EnUs, true);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        {
+            let ctrl = primary.lock().unwrap();
+            if ctrl.prefs.compact_rows
+                && ctrl.archive_enabled
+                && ctrl.dark
+                && ctrl.reduce_transparency
+                && ctrl.locale == UiLocale::EnUs
+                && ctrl.tiled_sidebar
+            {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "deferred re-entrant updates did not land after unlocking controller"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

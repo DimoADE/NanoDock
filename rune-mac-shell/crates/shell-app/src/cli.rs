@@ -32,6 +32,32 @@ pub const DEFAULT_LAUNCHER_HOTKEY: &str = "Alt+Space";
 /// an explicit millisecond value.
 pub const DEFAULT_BENCHMARK_SETTLE_MS: u64 = 1_000;
 
+/// Attaches the parent terminal console on demand when standard output is not already redirected
+/// to a pipe or disk file (avoiding clobbering redirected stdout handles in `windows_subsystem =
+/// "windows"` Release binaries when invoked as `nanodock-app --print-profile | ...` or `> out.txt`).
+#[inline]
+pub fn attach_parent_console_on_demand() {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: `GetStdHandle` and `GetFileType` perform read-only process handle inspection;
+    // `AttachConsole(ATTACH_PARENT_PROCESS)` harmlessly returns an error when no parent console
+    // is present.
+    unsafe {
+        let stdout_redirected = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(handle) if !handle.is_invalid() && handle != INVALID_HANDLE_VALUE => {
+                matches!(GetFileType(handle), FILE_TYPE_PIPE | FILE_TYPE_DISK)
+            }
+            _ => false,
+        };
+        if !stdout_redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 /// Returns `true` when raw CLI arguments request terminal/diagnostic output (help, version,
 /// headless tooling flags such as `--snap`/`--tree`/`--list-windows`/`--desktop`/`--script`,
 /// `--startup-metrics`, `--benchmark-startup`, or `--debug-log`).

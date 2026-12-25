@@ -131,6 +131,7 @@ fn island_appearance_page(
     rows.extend([
         (IslandEnableLiquidBridge, Switch(isl.enable_liquid_bridge)),
         (IslandSectionResidentBar, Section),
+        (IslandShowResidentPet, Switch(isl.show_resident_pet)),
         (IslandShowResidentClock, Switch(isl.show_resident_clock)),
         (IslandShowResidentLunar, Switch(isl.show_resident_lunar)),
         (IslandShowResidentWeather, Switch(isl.show_resident_weather)),
@@ -236,6 +237,7 @@ pub(crate) fn apply_island_set_value(
         IslandEnableLiquidBridge => isl.enable_liquid_bridge = on,
         IslandExcludeFromCapture => isl.exclude_from_capture = on,
         IslandOledPixelShift => isl.oled_pixel_shift = on,
+        IslandShowResidentPet => isl.show_resident_pet = on,
         IslandShowResidentClock => isl.show_resident_clock = on,
         IslandShowResidentLunar => isl.show_resident_lunar = on,
         IslandShowResidentWeather => isl.show_resident_weather = on,

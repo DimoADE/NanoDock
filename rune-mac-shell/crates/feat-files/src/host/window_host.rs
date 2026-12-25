@@ -2,7 +2,7 @@
 //! [`FilesHostHandle`] lifecycle entrypoint for NanoFiles.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 
 use nano_config::{NanoFilesPreferences, NanoWindowOpenBehavior};
 use nano_i18n::UiLocale;
@@ -171,11 +171,78 @@ impl FilesHostHandle {
     /// Closes and hides all open NanoFiles windows cleanly.
     pub fn close_window(&self) {
         instances::close_all();
-        if let Ok(mut ctrl) = self.primary.lock()
+        let pending = if let Ok(mut ctrl) = self.primary.lock()
             && ctrl.is_open
         {
             ctrl.handle.hide();
             ctrl.on_window_closed();
+            ctrl.take_pending_pref_commits()
+        } else {
+            None
+        };
+        if let Some((bridge, commits)) = pending {
+            FilesWindowController::flush_pending_pref_commits(
+                &Arc::downgrade(&self.primary),
+                &bridge,
+                commits,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn primary_controller(&self) -> &Controller {
+        &self.primary
+    }
+
+    fn for_each_controller_reentrant_safe<F>(&self, apply: F)
+    where
+        F: Fn(&mut FilesWindowController) + Send + Sync + 'static,
+    {
+        let apply = Arc::new(apply);
+        let mut applied_primary = false;
+        let mut deferred = Vec::new();
+        for arc in instances::live() {
+            if Arc::ptr_eq(&arc, &self.primary) {
+                applied_primary = true;
+            }
+            match arc.try_lock() {
+                Ok(mut ctrl) => apply(&mut ctrl),
+                Err(TryLockError::Poisoned(e)) => apply(&mut e.into_inner()),
+                Err(TryLockError::WouldBlock) => deferred.push(Arc::downgrade(&arc)),
+            }
+        }
+        if !applied_primary {
+            match self.primary.try_lock() {
+                Ok(mut ctrl) => apply(&mut ctrl),
+                Err(TryLockError::Poisoned(e)) => apply(&mut e.into_inner()),
+                Err(TryLockError::WouldBlock) => deferred.push(Arc::downgrade(&self.primary)),
+            }
+        }
+        if !deferred.is_empty() {
+            let bridge = Arc::clone(&self.bridge);
+            self.bridge.dispatch_on_ui_thread(Box::new(move || {
+                let mut still_locked = Vec::new();
+                for weak in deferred {
+                    let Some(arc) = weak.upgrade() else {
+                        continue;
+                    };
+                    match arc.try_lock() {
+                        Ok(mut ctrl) => apply(&mut ctrl),
+                        Err(TryLockError::Poisoned(e)) => apply(&mut e.into_inner()),
+                        Err(TryLockError::WouldBlock) => still_locked.push(weak),
+                    }
+                }
+                if !still_locked.is_empty() {
+                    bridge.submit_background(Box::new(move || {
+                        for weak in still_locked {
+                            if let Some(arc) = weak.upgrade() {
+                                let mut ctrl = arc.lock().unwrap_or_else(|e| e.into_inner());
+                                apply(&mut ctrl);
+                            }
+                        }
+                    }));
+                }
+            }));
         }
     }
 
@@ -190,34 +257,13 @@ impl FilesHostHandle {
 
     /// Pushes updated [`NanoFilesPreferences`] to all live NanoFiles windows and the primary host.
     pub fn apply_preferences(&self, prefs: &NanoFilesPreferences) {
-        let mut applied_primary = false;
-        for arc in instances::live() {
-            if Arc::ptr_eq(&arc, &self.primary) {
-                applied_primary = true;
-            }
-            if let Ok(mut ctrl) = arc.lock() {
-                ctrl.apply_preferences(prefs);
-            }
-        }
-        if !applied_primary && let Ok(mut ctrl) = self.primary.lock() {
-            ctrl.apply_preferences(prefs);
-        }
+        let prefs = prefs.clone();
+        self.for_each_controller_reentrant_safe(move |ctrl| ctrl.apply_preferences(&prefs));
     }
 
     /// Broadcasts NanoArchive enabled state to all live NanoFiles windows and the primary host.
     pub fn apply_archive_enabled(&self, enabled: bool) {
-        let mut applied_primary = false;
-        for arc in instances::live() {
-            if Arc::ptr_eq(&arc, &self.primary) {
-                applied_primary = true;
-            }
-            if let Ok(mut ctrl) = arc.lock() {
-                ctrl.apply_archive_enabled(enabled);
-            }
-        }
-        if !applied_primary && let Ok(mut ctrl) = self.primary.lock() {
-            ctrl.apply_archive_enabled(enabled);
-        }
+        self.for_each_controller_reentrant_safe(move |ctrl| ctrl.apply_archive_enabled(enabled));
     }
 
     /// Synchronizes theme, Reduce Transparency, locale, and sidebar layout across all windows.
@@ -228,18 +274,9 @@ impl FilesHostHandle {
         locale: UiLocale,
         tiled_sidebar: bool,
     ) {
-        let mut applied_primary = false;
-        for arc in instances::live() {
-            if Arc::ptr_eq(&arc, &self.primary) {
-                applied_primary = true;
-            }
-            if let Ok(mut ctrl) = arc.lock() {
-                ctrl.sync_appearance(dark, reduce_transparency, locale, tiled_sidebar);
-            }
-        }
-        if !applied_primary && let Ok(mut ctrl) = self.primary.lock() {
+        self.for_each_controller_reentrant_safe(move |ctrl| {
             ctrl.sync_appearance(dark, reduce_transparency, locale, tiled_sidebar);
-        }
+        });
     }
 
     /// Tears down all NanoFiles controllers, directory watchers, and thumbnail workers.
@@ -366,10 +403,8 @@ pub(super) fn build_window(
     initial_state.on_action = Some(Arc::new(move |action| {
         let weak_ui = Weak::clone(&ctrl_act);
         handle_act.update(move |state, _| {
-            if let Some(arc) = weak_ui.upgrade()
-                && let Ok(mut ctrl) = arc.lock()
-            {
-                ctrl.handle_action(action, state, &weak_ui);
+            if let Some(arc) = weak_ui.upgrade() {
+                FilesWindowController::dispatch_action_and_flush(&arc, action, state);
             }
         });
     }));
@@ -407,8 +442,18 @@ pub(super) fn build_window(
             })
             .on_window_released(move |wh| {
                 instances::unregister(wh.key());
-                if let Ok(mut ctrl) = ctrl_rel.lock() {
+                let pending = if let Ok(mut ctrl) = ctrl_rel.lock() {
                     ctrl.on_window_released();
+                    ctrl.take_pending_pref_commits()
+                } else {
+                    None
+                };
+                if let Some((bridge, commits)) = pending {
+                    FilesWindowController::flush_pending_pref_commits(
+                        &Arc::downgrade(&ctrl_rel),
+                        &bridge,
+                        commits,
+                    );
                 }
             });
     }
@@ -507,18 +552,29 @@ pub(super) fn open_shell_folder(
         return false;
     }
     if acknowledgement.is_err() {
-        let Ok(mut ctrl) = arc.lock() else {
-            return false;
+        let mut rejected = false;
+        let pending = {
+            let Ok(mut ctrl) = arc.lock() else {
+                return false;
+            };
+            if ctrl
+                .pending_open
+                .as_ref()
+                .is_some_and(|r| r.deadline == deadline)
+            {
+                ctrl.reject_shell_folder();
+                rejected = true;
+                ctrl.take_pending_pref_commits()
+            } else if ctrl.last_shell_open != Some(deadline) || !ctrl.is_open {
+                return false;
+            } else {
+                None
+            }
         };
-        if ctrl
-            .pending_open
-            .as_ref()
-            .is_some_and(|r| r.deadline == deadline)
-        {
-            ctrl.reject_shell_folder();
-            return false;
+        if let Some((bridge, commits)) = pending {
+            FilesWindowController::flush_pending_pref_commits(external, &bridge, commits);
         }
-        if ctrl.last_shell_open != Some(deadline) || !ctrl.is_open {
+        if rejected {
             return false;
         }
     }

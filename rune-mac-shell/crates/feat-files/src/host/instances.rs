@@ -66,9 +66,19 @@ pub(super) fn preferred(primary: &WindowRef) -> WindowRef {
 pub(super) fn close_all() {
     let active = live();
     for ctrl in active {
-        if let Ok(mut guard) = ctrl.lock() {
+        let pending = if let Ok(mut guard) = ctrl.lock() {
             guard.handle.hide();
             guard.on_window_closed();
+            guard.take_pending_pref_commits()
+        } else {
+            None
+        };
+        if let Some((bridge, commits)) = pending {
+            FilesWindowController::flush_pending_pref_commits(
+                &Arc::downgrade(&ctrl),
+                &bridge,
+                commits,
+            );
         }
     }
 }

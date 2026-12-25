@@ -54,10 +54,16 @@ impl ShellBuildProfile {
         dev_tooling: bool,
         enabled_features: Vec<&'static str>,
     ) -> Self {
+        let mut deduped = Vec::with_capacity(enabled_features.len());
+        for feature in enabled_features {
+            if !deduped.contains(&feature) {
+                deduped.push(feature);
+            }
+        }
         Self {
             version,
             dev_tooling,
-            enabled_features,
+            enabled_features: deduped,
         }
     }
 
@@ -254,6 +260,30 @@ mod tests {
         assert_eq!(full.mode(), ShellBuildMode::Full);
         assert!(full.is_full());
         assert!(full.summary_line().contains("mode=full"));
+    }
+
+    #[test]
+    fn build_profile_deduplicates_enabled_features_before_mode_classification() {
+        let duped = ShellBuildProfile::new(
+            "0.3.0",
+            false,
+            vec![
+                "feat-island",
+                "feat-island",
+                "feat-island",
+                "feat-island",
+                "feat-island",
+                "feat-island",
+                "feat-island",
+                "feat-island",
+                "feat-island",
+                "feat-search",
+                "feat-island",
+            ],
+        );
+        assert_eq!(duped.enabled_features, vec!["feat-island", "feat-search"]);
+        assert_eq!(duped.mode(), ShellBuildMode::Custom);
+        assert!(!duped.is_full());
     }
 
     #[test]

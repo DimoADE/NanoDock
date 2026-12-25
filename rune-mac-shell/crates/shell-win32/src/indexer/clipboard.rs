@@ -1,9 +1,10 @@
 use std::mem::size_of;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -11,6 +12,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::core::HSTRING;
 
+use crate::foundation::ClipboardGuard;
 use crate::raii::OwnedHGlobal;
 use crate::{Result, ShellWin32Error};
 
@@ -18,23 +20,18 @@ use crate::{Result, ShellWin32Error};
 // Win32 Unicode Clipboard (`copy_text_to_clipboard`)
 // ---------------------------------------------------------------------------
 
-struct ClipboardGuard;
-impl Drop for ClipboardGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseClipboard();
-        }
-    }
-}
-
 /// Copies UTF-8 `text` to the Windows system clipboard as `CF_UNICODETEXT`.
 pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     let wide_h = HSTRING::from(text);
     let wide: &[u16] = &wide_h;
     let byte_len = (wide.len() + 1) * size_of::<u16>();
 
-    unsafe { OpenClipboard(None) }.map_err(|e| ShellWin32Error::win32("OpenClipboard", e))?;
-    let _clip_guard = ClipboardGuard;
+    let _clip_guard = ClipboardGuard::open_with_retry(None, 5, Duration::from_millis(4))
+        .ok_or_else(|| {
+            ShellWin32Error::InvalidState(
+                "OpenClipboard failed after retry (clipboard busy)".into(),
+            )
+        })?;
 
     unsafe { EmptyClipboard() }.map_err(|e| ShellWin32Error::win32("EmptyClipboard", e))?;
 
@@ -81,15 +78,10 @@ pub fn try_read_clipboard_text_preview(max_chars: usize) -> Option<String> {
     if max_chars == 0 {
         return None;
     }
-    unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
-            return None;
-        }
-        if OpenClipboard(None).is_err() {
-            return None;
-        }
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
+        return None;
     }
-    let _clip_guard = ClipboardGuard;
+    let _clip_guard = ClipboardGuard::open(None)?;
     unsafe {
         let Ok(handle) = GetClipboardData(CF_UNICODETEXT.0 as u32) else {
             return None;

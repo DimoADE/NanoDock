@@ -314,6 +314,11 @@ impl NanoIslandState {
         }
     }
 
+    /// Triggers an interactive happy smile & bounce reaction on the compact Nano Pet face.
+    pub fn poke_pet_face(&mut self) {
+        self.fx.pet.trigger_happy(self.reduce_motion);
+    }
+
     /// Toggles the Daozai-style "keep expanded" pin so moving the pointer away keeps the card open.
     pub fn toggle_keep_expanded(&mut self) {
         self.return_to_hidden_after_wake = false;
@@ -508,6 +513,9 @@ impl NanoIslandState {
             }
             IslandAction::Daily(DailyAction::SelectHealthKind(kind)) => {
                 self.hub.daily.health_kind = *kind;
+            }
+            IslandAction::Daily(DailyAction::LogWater(_)) => {
+                self.fx.pet.trigger_happy(self.reduce_motion);
             }
             IslandAction::Ai(AiAction::SetSubTab(tab)) => self.hub.ai.active_subtab = *tab,
             IslandAction::Sense(SenseAction::SetPerfSubTab(tab)) => {

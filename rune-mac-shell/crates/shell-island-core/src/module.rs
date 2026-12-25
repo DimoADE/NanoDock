@@ -169,6 +169,7 @@ pub fn expand_legacy_page_order(raw: &[String]) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IslandResidentKind {
+    Pet,
     Clock,
     Weather,
     AiQuota,
@@ -184,6 +185,7 @@ pub enum IslandResidentKind {
 impl IslandResidentKind {
     pub const fn key(self) -> &'static str {
         match self {
+            Self::Pet => "pet",
             Self::Clock => "clock",
             Self::Weather => "weather",
             Self::AiQuota => "ai_quota",
@@ -199,6 +201,7 @@ impl IslandResidentKind {
 
     pub fn from_key(raw: &str) -> Option<Self> {
         match raw.trim() {
+            "pet" => Some(Self::Pet),
             "clock" => Some(Self::Clock),
             "weather" => Some(Self::Weather),
             "ai_quota" => Some(Self::AiQuota),
@@ -216,6 +219,7 @@ impl IslandResidentKind {
 
 /// Default compact-bar slot sequence.
 pub const DEFAULT_RESIDENT_ORDER: &[IslandResidentKind] = &[
+    IslandResidentKind::Pet,
     IslandResidentKind::Privacy,
     IslandResidentKind::ImUnread,
     IslandResidentKind::Clock,

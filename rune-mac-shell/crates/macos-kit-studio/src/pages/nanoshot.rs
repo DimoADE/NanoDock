@@ -11,7 +11,7 @@ use rune::{El, Pixels, Spring, SurfaceFit, TextEdit, col, el, row};
 use feat_capture::ui::{
     ShotHistoryItemView, ShotHistoryState, ShotHudRipple, ShotOcrLineView, ShotOverlayState,
     ShotPhase, ShotPinState, ShotRecordHudState, ShotRecordState, ShotRectDip, ShotStitchState,
-    ShotToolKind, ShotToolbarTooltip, shot_history_view, shot_overlay_view, shot_pin_view,
+    ShotToolKind, ShotToolbarTooltip, shot_history_specimen_view, shot_overlay_view, shot_pin_view,
     shot_record_hud_view, shot_record_view, shot_stitch_view,
 };
 use shell_ui::{UiLocale, load_straight_rgba};
@@ -303,6 +303,7 @@ fn build_selection_and_toolbar_specimen(
         .continuous_corners()
         .clip_rounded(14.0)
         .motion(Spring::NONE)
+        .inert()
         .child(shot_overlay_view(&overlay));
 
     stage_card(
@@ -390,6 +391,7 @@ fn build_ocr_specimen(state: &StudioState, tex: &NanoShotSpecimenTextures) -> El
         .continuous_corners()
         .clip_rounded(14.0)
         .motion(Spring::NONE)
+        .inert()
         .child(shot_overlay_view(&overlay));
 
     stage_card(
@@ -587,6 +589,7 @@ fn build_pro_specimen_row(
         .radius(12.0)
         .continuous_corners()
         .clip_rounded(12.0)
+        .inert()
         .child(
             el().absolute(0.0, 0.0)
                 .size(520.0, 320.0)
@@ -605,6 +608,7 @@ fn build_pro_specimen_row(
         .child(
             col()
                 .gap(12.0)
+                .inert()
                 .child(shot_record_view(&rec_state))
                 .child(
                     el().key("nanoshot-specimen-hud-box")
@@ -666,8 +670,8 @@ fn build_pin_and_history_specimen(state: &StudioState, tex: &NanoShotSpecimenTex
         .gap(32.0)
         .flex_wrap()
         .items_start()
-        .child(el().key("nanoshot-pin-hover-slot").child(shot_pin_view(&pin_hover)))
-        .child(el().key("nanoshot-pin-menu-slot").child(shot_pin_view(&pin_with_menu)));
+        .child(el().key("nanoshot-pin-hover-slot").inert().child(shot_pin_view(&pin_hover)))
+        .child(el().key("nanoshot-pin-menu-slot").inert().child(shot_pin_view(&pin_with_menu)));
 
     let (history_nested, history_flat) = build_history_specimen_states(state, locale, tex);
     let pro_row = build_pro_specimen_row(state, locale, tex);
@@ -701,12 +705,14 @@ fn build_pin_and_history_specimen(state: &StudioState, tex: &NanoShotSpecimenTex
                         .child(
                             el().key("nanoshot-history-nested-slot")
                                 .size(304.0, 480.0)
-                                .child(shot_history_view(&history_nested)),
+                                .inert()
+                                .child(shot_history_specimen_view(&history_nested)),
                         )
                         .child(
                             el().key("nanoshot-history-flat-slot")
                                 .size(304.0, 480.0)
-                                .child(shot_history_view(&history_flat)),
+                                .inert()
+                                .child(shot_history_specimen_view(&history_flat)),
                         ),
                 ),
         );

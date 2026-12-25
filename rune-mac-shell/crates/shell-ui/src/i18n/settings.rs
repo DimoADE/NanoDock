@@ -546,7 +546,7 @@ pub enum Label {
     IslandShowResidentAi, IslandShowResidentFocus, IslandShowResidentPerformance,
     IslandShowResidentBluetooth, IslandShowResidentLiveActivity,
     IslandResidentOverflowRotate, IslandShowImSideWing,
-    IslandAppearance, IslandAdvanced, IslandWheelSwitch,
+    IslandAppearance, IslandAdvanced, IslandWheelSwitch, IslandShowResidentPet,
     ShotRecordSaveDirectory, ShotChooseRecordSaveDirectory,
 }
 

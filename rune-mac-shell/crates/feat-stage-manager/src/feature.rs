@@ -216,6 +216,19 @@ impl StageManagerFeature {
         }
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = cfg;
         *self.bridge.write().unwrap_or_else(PoisonError::into_inner) = bridge;
+        let cached_rects = self
+            .fullscreen_monitor_rects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !cached_rects.is_empty() {
+            let snap = handle.overlay_yield_snapshot();
+            handle.set_overlay_yield_state(
+                snap.screenshot_yielded,
+                snap.non_topmost_target_hwnd,
+                cached_rects,
+            );
+        }
         *self.handle.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 
@@ -385,7 +398,15 @@ impl StageManagerFeature {
         *self
             .fullscreen_monitor_rects
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = rects;
+            .unwrap_or_else(PoisonError::into_inner) = rects.clone();
+        if let Some(handle) = self.handle() {
+            let snap = handle.overlay_yield_snapshot();
+            handle.set_overlay_yield_state(
+                snap.screenshot_yielded,
+                snap.non_topmost_target_hwnd,
+                rects,
+            );
+        }
     }
 
     #[cfg(test)]
@@ -574,13 +595,8 @@ impl ShellFeature for StageManagerFeature {
                 active,
                 target_hwnd,
             } => {
-                let rects = self
-                    .fullscreen_monitor_rects
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
                 if let Some(handle) = self.handle() {
-                    handle.set_overlay_yield_state(*active, *target_hwnd, rects);
+                    handle.set_screenshot_yield_state(*active, *target_hwnd);
                 }
                 self.record_command(StageManagerHandledCommand::ScreenshotYield {
                     active: *active,
@@ -623,7 +639,15 @@ impl ShellFeature for StageManagerFeature {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::clone(settings);
         if let Some(handle) = self.handle() {
-            handle.set_reduce_motion_override(!settings.preferences.animations);
+            let reduce_motion = self
+                .bridge
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|b| b.is_reduce_motion_enabled())
+                .or_else(|| handle.bridge_reduce_motion_enabled())
+                .unwrap_or(!settings.preferences.animations);
+            handle.set_reduce_motion_override(reduce_motion);
             handle.notify_theme_changed();
         }
     }

@@ -1082,3 +1082,95 @@ fn full_motion_upgrade_dual_axis_page_turn_sweep_accent_fft_and_drag_settle_to_z
     let idle = s.step(1.0 / 60.0);
     assert!(!idle.needs_frame, "all motion extras must settle strictly to 0 FPS");
 }
+
+#[test]
+fn resident_pet_face_renders_on_left_and_reacts_to_moods_poke_and_blink() {
+    use shell_island_core::IslandResidentKind;
+
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.set_v2_config(NanoIslandV2Config::all_enabled());
+    s.hub.clock_text = "14:28".into();
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+
+    // Pet appears first (leftmost) in compact resident bar.
+    let visible = resident_bar::select_visible_horizontal_slots(&s, cw);
+    assert_eq!(visible.first(), Some(&IslandResidentKind::Pet));
+
+    // Curious on hover, Music when playing, Focused on timer, Worried on privacy/high CPU, Happy on poke.
+    s.pointer_inside = true;
+    let _ = s.step(0.05);
+    assert_eq!(s.fx.pet.mood, PetMood::Curious);
+
+    s.pointer_inside = false;
+    s.set_media(Some(IslandMediaActivity {
+        playing: true,
+        title: "Groove".into(),
+        ..Default::default()
+    }));
+    let _ = s.step(0.05);
+    assert_eq!(s.fx.pet.mood, PetMood::Music);
+    let _ = nano_island_view(&s);
+
+    s.set_media(None);
+    s.hub.focus_remaining_text = "24:00".into();
+    let _ = s.step(0.05);
+    assert_eq!(s.fx.pet.mood, PetMood::Focused);
+
+    s.hub.perf.cpu_percent = 92.0;
+    let _ = s.step(0.05);
+    assert_eq!(s.fx.pet.mood, PetMood::Worried);
+
+    // Poking triggers Happy smile + blush and renders cleanly via Rune runtime.
+    s.poke_pet_face();
+    let _ = s.step(0.05);
+    assert_eq!(s.fx.pet.mood, PetMood::Happy);
+    let mut rt = rune::Runtime::new(
+        s,
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("island-slot-pet").is_some());
+    assert!(rt.find("island-pet-smile-l").is_some());
+    assert!(rt.find("island-pet-blush-l").is_some());
+}
+
+#[test]
+fn edge_sweep_light_uses_wall_clock_cooldown_across_zero_fps_idle() {
+    use std::time::Duration;
+    use shell_island_core::{IslandAlertBanner, IslandAlertKind};
+    use super::motion_effects::EdgeSweepLight;
+
+    let mut sweep = EdgeSweepLight::default();
+    let make_alert = |id: &str| IslandAlertBanner {
+        id: id.into(),
+        kind: IslandAlertKind::OtpVerification,
+        title: "OTP".into(),
+        body: "123456".into(),
+        action_label: None,
+        action_payload: None,
+        ttl_secs: 15,
+    };
+
+    let a1 = make_alert("alert-1");
+    sweep.observe_snapshot(Some(&a1), 0, None, false);
+    assert!(sweep.is_active());
+    assert!((sweep.strength() - 1.0).abs() < 1e-4);
+
+    // Rapid follow-up within 6 s is attenuated to 45%.
+    let a2 = make_alert("alert-2");
+    sweep.observe_snapshot(Some(&a2), 0, None, false);
+    assert!((sweep.strength() - 0.45).abs() < 1e-4);
+
+    // After > 6 s wall-clock idle (with ZERO step() calls), full 100% strength recovers.
+    sweep.backdate_last_trigger(Duration::from_secs(7));
+    let a3 = make_alert("alert-3");
+    sweep.observe_snapshot(Some(&a3), 0, None, false);
+    assert!(
+        (sweep.strength() - 1.0).abs() < 1e-4,
+        "after 6 s wall-clock idle, sweep strength must recover to 1.0, got {}",
+        sweep.strength()
+    );
+}

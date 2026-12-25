@@ -334,9 +334,12 @@ fn render_media_lyrics_card(s: &Gallery, theme: &MacTheme) -> El {
             "island-media-show-lyrics",
             loc(locale, "展开态显示分栏歌词", "展開態顯示分欄歌詞", "Show Split Lyrics Panel"),
             Some(loc(locale, "右侧展示多行滚动同步歌词", "右側展示多行捲動同步歌詞", "Multi-line synced lyrics beside playback controls")),
-            cfg.show_media_lyrics,
+            is_builtin_page_enabled(cfg, crate::ui::ISLAND_PAGE_MEDIA),
             theme,
-            |g| { g.island_studio.settings.show_media_lyrics = !g.island_studio.settings.show_media_lyrics; g.island_studio.mark_draft_changed(); },
+            |g| {
+                toggle_builtin_page(&mut g.island_studio.settings, crate::ui::ISLAND_PAGE_MEDIA);
+                g.island_studio.mark_draft_changed();
+            },
         ))
         .row(mac_switch_row(
             "island-media-island-lyrics",

@@ -85,8 +85,9 @@ pub const DEFAULT_ISLAND_PAGE_ORDER: &[&str] = &[
     "__privacy__",
 ];
 
-/// Default ordered 10 compact-bar resident slot keys.
+/// Default ordered 11 compact-bar resident slot keys.
 pub const DEFAULT_ISLAND_RESIDENT_ORDER: &[&str] = &[
+    "pet",
     "privacy",
     "im_unread",
     "clock",
@@ -323,6 +324,9 @@ pub struct NanoIslandPreferences {
     pub oled_pixel_shift: bool,
     /// Hide the island surface from screen recordings/screenshots (`WDA_EXCLUDEFROMCAPTURE`, `false`).
     pub exclude_from_capture: bool,
+    /// Show the animated vector Nano Pet expression on the left of the compact island (`true`).
+    #[serde(default = "default_true")]
+    pub show_resident_pet: bool,
     /// Show the compact resident clock capsule (`true`).
     pub show_resident_clock: bool,
     /// Show Chinese lunar date alongside the resident clock (`false`).
@@ -403,7 +407,9 @@ pub struct NanoIslandPreferences {
     ///
     /// Overrides the legacy boolean toggle fields when an entry is present; missing entries fall
     /// back to legacy booleans for built-in cards and default to `true` for custom plugins.
-    #[serde(default)]
+    /// Deserializes empty when absent in legacy JSON so [`Self::normalize`] migrates legacy
+    /// `enable_*` booleans accurately without overwriting explicit `false` values.
+    #[serde(default = "BTreeMap::new")]
     pub card_enabled: BTreeMap<String, bool>,
     /// Ordered expanded-panel page keys (deduplicated, non-empty fallback to 14 built-in pages).
     pub page_order: Vec<String>,
@@ -466,6 +472,13 @@ fn default_string_list(items: &[&str]) -> Vec<String> {
     items.iter().map(|id| (*id).to_owned()).collect()
 }
 
+fn default_card_enabled_map() -> BTreeMap<String, bool> {
+    LEGACY_CARD_TOGGLES
+        .iter()
+        .map(|&(canonical, _)| (canonical.to_owned(), true))
+        .collect()
+}
+
 impl Default for NanoIslandPreferences {
     fn default() -> Self {
         Self {
@@ -492,6 +505,7 @@ impl Default for NanoIslandPreferences {
             detached_plugins: Vec::new(),
             oled_pixel_shift: false,
             exclude_from_capture: false,
+            show_resident_pet: true,
             show_resident_clock: true,
             show_resident_lunar: false,
             show_resident_weather: true,
@@ -520,7 +534,7 @@ impl Default for NanoIslandPreferences {
             enable_network: true,
             enable_messages: true,
             enable_privacy: true,
-            card_enabled: BTreeMap::new(),
+            card_enabled: default_card_enabled_map(),
             page_order: default_string_list(DEFAULT_ISLAND_PAGE_ORDER),
             resident_order: default_string_list(DEFAULT_ISLAND_RESIDENT_ORDER),
             media_source_mode: 0,

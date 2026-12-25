@@ -37,7 +37,9 @@ fn defaults_and_legacy_json_without_v2_fields_are_100pct_compatible() {
             && def.enable_privacy
             && def.mail_otp_enabled
     );
-    assert_eq!((def.page_order.len(), def.resident_order.len()), (14, 10));
+    assert!(def.show_resident_pet);
+    assert_eq!(def.resident_order.first().map(String::as_str), Some("pet"));
+    assert_eq!((def.page_order.len(), def.resident_order.len()), (14, 11));
     assert_eq!(
         (
             def.media_source_mode,
@@ -47,8 +49,21 @@ fn defaults_and_legacy_json_without_v2_fields_are_100pct_compatible() {
         (0, 12, 0)
     );
     assert!(def.mounted_plugins.is_empty() && def.detached_plugins.is_empty());
+    assert_eq!(def.card_enabled.len(), 14);
 
-    let empty_json: NanoIslandPreferences = serde_json::from_str("{}").expect("empty json");
+    let mut normalized_def = def.clone();
+    normalized_def.normalize();
+    assert_eq!(
+        normalized_def, def,
+        "NanoIslandPreferences::default() must be 100% idempotent under normalize()"
+    );
+
+    let mut empty_json: NanoIslandPreferences = serde_json::from_str("{}").expect("empty json");
+    assert!(
+        empty_json.card_enabled.is_empty(),
+        "missing card_enabled in legacy JSON must deserialize empty so normalize() migrates legacy booleans"
+    );
+    empty_json.normalize();
     assert_eq!(empty_json, def);
     let legacy_prefs: Preferences =
         serde_json::from_str(r#"{"scale":125,"theme":1}"#).expect("legacy prefs without island");

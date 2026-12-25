@@ -617,8 +617,7 @@ mod enabled {
 
         fn apply_gallery_island_update(&self, next: NanoIslandPreferences) {
             let _ = self.runtime.commit_settings(|cfg| {
-                cfg.preferences.island = next;
-                cfg.preferences.island.normalize();
+                feat_widgets::merge_gallery_island_prefs(&mut cfg.preferences.island, &next);
             });
             self.runtime.sync_island_preferences();
             self.runtime.sync_island_plugin_mounts();

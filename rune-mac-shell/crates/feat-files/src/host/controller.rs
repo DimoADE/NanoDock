@@ -30,6 +30,13 @@ use super::routing::{
 use super::transfer_sync::PendingSelect;
 use super::workspace::{PaneMeta, PendingConflict, PendingOpen, TabMeta};
 
+pub(super) struct PendingFilesPrefCommit {
+    pub(super) mutate: Box<dyn FnOnce(&mut NanoFilesPreferences) + Send>,
+    pub(super) broadcast: bool,
+    pub(super) refresh_settings: bool,
+    pub(super) error_context: &'static str,
+}
+
 /// Strictly lazy host controller for a NanoFiles window.
 ///
 /// Before `open_window()` is called for the first time, `engine`, `thumb_loader`, `sta_shell`,
@@ -39,7 +46,7 @@ pub struct FilesWindowController {
     pub(super) self_weak: Weak<Mutex<Self>>,
     pub(super) bridge: Arc<dyn FilesHostBridge>,
     pub(super) is_headless: bool,
-    pub(super) is_open: bool,
+    pub(crate) is_open: bool,
     pub(super) hwnd: isize,
     pub(super) window_handle: Option<WindowHandle>,
     pub(super) drop_target: Option<OleDropTargetGuard>,
@@ -48,12 +55,12 @@ pub struct FilesWindowController {
     pub(super) sta_shell: Option<Arc<StaShellWorker>>,
     pub(super) event_drain_scheduled: Arc<AtomicBool>,
     pub(super) thumb_drain_scheduled: Arc<AtomicBool>,
-    pub(super) prefs: NanoFilesPreferences,
-    pub(super) archive_enabled: bool,
-    pub(super) locale: UiLocale,
-    pub(super) dark: bool,
-    pub(super) reduce_transparency: bool,
-    pub(super) tiled_sidebar: bool,
+    pub(crate) prefs: NanoFilesPreferences,
+    pub(crate) archive_enabled: bool,
+    pub(crate) locale: UiLocale,
+    pub(crate) dark: bool,
+    pub(crate) reduce_transparency: bool,
+    pub(crate) tiled_sidebar: bool,
     pub(super) view_mode: FilesViewMode,
     pub(super) sort_field: FilesSortField,
     pub(super) sort_dir: FilesSortDir,
@@ -67,7 +74,7 @@ pub struct FilesWindowController {
     pub(super) clipboard_cut: bool,
     pub(super) clipboard_sequence: u32,
     pub(super) pending_conflict: Option<PendingConflict>,
-    pub(super) pending_delete: Option<(Vec<PathBuf>, bool)>,
+    pub(crate) pending_delete: Option<(Vec<PathBuf>, bool)>,
     pub(super) pending_select: Option<PendingSelect>,
     pub(super) next_scroll_nonce: u64,
     pub(super) pending_open: Option<PendingOpen>,
@@ -82,12 +89,13 @@ pub struct FilesWindowController {
     pub(super) context_menu_target: Option<PathBuf>,
     pub(super) window_size_dip: (f32, f32),
     pub(super) window_scale: f32,
-    pub(super) visits: Vec<String>,
+    pub(crate) visits: Vec<String>,
     pub(super) drop_bounds: FilesDropBounds,
     pub(super) shelf_hover: bool,
     pub(super) sidebar_drop_hover_path: Option<String>,
     pub(super) group_hover: Option<String>,
     pub(super) thumb_pixels: HashMap<PathBuf, (i64, Option<u64>, Pixels)>,
+    pub(super) pending_pref_commits: Vec<PendingFilesPrefCommit>,
 }
 
 impl FilesWindowController {
@@ -162,6 +170,92 @@ impl FilesWindowController {
             sidebar_drop_hover_path: None,
             group_hover: None,
             thumb_pixels: HashMap::new(),
+            pending_pref_commits: Vec::new(),
+        }
+    }
+
+    pub(super) fn queue_pref_commit(
+        &mut self,
+        mutate: Box<dyn FnOnce(&mut NanoFilesPreferences) + Send>,
+        broadcast: bool,
+        refresh_settings: bool,
+        error_context: &'static str,
+    ) {
+        self.pending_pref_commits.push(PendingFilesPrefCommit {
+            mutate,
+            broadcast,
+            refresh_settings,
+            error_context,
+        });
+    }
+
+    pub(super) fn take_pending_pref_commits(
+        &mut self,
+    ) -> Option<(Arc<dyn FilesHostBridge>, Vec<PendingFilesPrefCommit>)> {
+        if self.pending_pref_commits.is_empty() {
+            return None;
+        }
+        let commits = std::mem::take(&mut self.pending_pref_commits);
+        Some((Arc::clone(&self.bridge), commits))
+    }
+
+    /// Dispatches a UI action under the controller lock and flushes any queued preference
+    /// commits strictly **after** releasing the mutex so synchronous settings broadcasts never
+    /// re-enter a held lock.
+    pub(crate) fn dispatch_action_and_flush(
+        arc: &Arc<Mutex<Self>>,
+        action: crate::ui::FilesAction,
+        state: &mut NanoFilesState,
+    ) {
+        let weak = Arc::downgrade(arc);
+        let pending = if let Ok(mut ctrl) = arc.lock() {
+            ctrl.handle_action(action, state, &weak);
+            ctrl.take_pending_pref_commits()
+        } else {
+            None
+        };
+        if let Some((bridge, commits)) = pending {
+            Self::flush_pending_pref_commits(&weak, &bridge, commits);
+        }
+    }
+
+    /// Flushes queued preference commits **after** releasing the [`FilesWindowController`] mutex.
+    pub(super) fn flush_pending_pref_commits(
+        weak: &Weak<Mutex<Self>>,
+        bridge: &Arc<dyn FilesHostBridge>,
+        commits: Vec<PendingFilesPrefCommit>,
+    ) {
+        for commit in commits {
+            match bridge.commit_files_preferences(commit.mutate) {
+                Ok((saved_prefs, changed)) => {
+                    if let Some(arc) = weak.upgrade()
+                        && let Ok(mut ctrl) = arc.lock()
+                    {
+                        ctrl.prefs = saved_prefs.clone();
+                    }
+                    if commit.broadcast && changed {
+                        bridge.broadcast_files_preferences(&saved_prefs);
+                    }
+                    if commit.refresh_settings {
+                        bridge.refresh_settings_window();
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[NanoFiles] Failed to save {}: {error}",
+                        commit.error_context
+                    );
+                    let latest = bridge.files_preferences();
+                    if let Some(arc) = weak.upgrade()
+                        && let Ok(mut ctrl) = arc.lock()
+                    {
+                        ctrl.apply_preferences(&latest);
+                    }
+                    if commit.refresh_settings {
+                        bridge.refresh_settings_window();
+                    }
+                }
+            }
         }
     }
 

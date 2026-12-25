@@ -145,4 +145,5 @@ pub fn upsert_ai_account(
 }
 pub fn delete_ai_account(_account_id: &str) {}
 pub fn sync_ai_now() {}
+pub fn rebind_audio_default_endpoint() {}
 pub fn shutdown() {}

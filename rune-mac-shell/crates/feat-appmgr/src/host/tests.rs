@@ -411,3 +411,27 @@ fn release_enrichment_clears_heavy_caches_and_resets_loaded_flag() {
     assert!(ctrl.cache.icons.is_empty());
     assert!(ctrl.cache.quarantine.is_empty());
 }
+
+#[test]
+fn headless_app_keeps_controller_alive_after_dropping_returned_arc() {
+    let (app, controller) = build_app_and_controller(
+        None,
+        AppMgrLaunchConfig {
+            dark: true,
+            headless: true,
+            initial_scene: Some("appmgr-main-dark".into()),
+            ..Default::default()
+        },
+    );
+    let weak = Arc::downgrade(&controller);
+    drop(controller);
+    assert!(
+        weak.upgrade().is_some(),
+        "headless App must retain controller so Weak UI callbacks do not dangle"
+    );
+    drop(app);
+    assert!(
+        weak.upgrade().is_none(),
+        "dropping headless App must release controller without leaking"
+    );
+}

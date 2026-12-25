@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -132,7 +132,8 @@ pub struct IslandModuleHub {
     pub(super) plugin_registry: Arc<IslandPluginRegistry>,
     pub(super) snapshot_cache: Arc<IslandSnapshotCache>,
     pub(super) builtin_plugins: BuiltinIslandPlugins,
-    pub(super) host_revision: AtomicU64,
+    pub(super) host_revision: Arc<AtomicU64>,
+    pub(super) self_weak: RwLock<Weak<Self>>,
     pub(super) live_activities: Arc<LiveActivityBus>,
     pub(super) audio_bridge: Arc<IslandAudioBridge>,
     pub(super) bridge_server: Arc<IslandBridgeServer>,
@@ -257,7 +258,8 @@ impl IslandModuleHub {
             plugin_registry,
             snapshot_cache,
             builtin_plugins,
-            host_revision: AtomicU64::new(1),
+            host_revision: Arc::new(AtomicU64::new(1)),
+            self_weak: RwLock::new(Weak::new()),
             live_activities,
             audio_bridge,
             bridge_server,
@@ -303,6 +305,10 @@ impl IslandModuleHub {
         handle: AppHandle<NanoIslandState>,
         on_media_activity: Option<MediaActivityPushCallback>,
     ) {
+        *self
+            .self_weak
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(self);
         *self.host.write().unwrap_or_else(PoisonError::into_inner) = Some(host);
         *self
             .island_handle
@@ -392,6 +398,10 @@ impl IslandModuleHub {
 
     /// Lazily starts enabled module services and stops disabled ones (zero threads when off).
     pub(crate) fn sync_preferences(self: &Arc<Self>, prefs: &NanoIslandPreferences) {
+        *self
+            .self_weak
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(self);
         let target_flags = ActiveFlags::from_prefs(prefs);
         {
             let mut st = self.lock_state();
@@ -595,12 +605,14 @@ impl IslandModuleHub {
     /// Returns `true` when an unexpired alert banner is currently active for compact display.
     pub(crate) fn has_active_compact_alert(&self) -> bool {
         self.expire_active_alert_if_due();
+        self.collect_service_alerts();
         self.lock_state().active_alert.is_some()
     }
 
     /// Returns `true` when an unexpired alert should pierce fullscreen/maximized auto-avoidance.
     pub(crate) fn has_piercing_alert(&self) -> bool {
         self.expire_active_alert_if_due();
+        self.collect_service_alerts();
         self.lock_state()
             .active_alert
             .as_ref()

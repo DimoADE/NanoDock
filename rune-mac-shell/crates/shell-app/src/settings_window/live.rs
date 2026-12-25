@@ -116,6 +116,9 @@ impl ShellRuntime {
         if before.search != after.search {
             self.notify_search_preferences_changed(&after.search);
         }
+        if before.archive != after.archive {
+            self.sync_archive_prefs(&after.archive);
+        }
         if before.app_manager != after.app_manager {
             self.sync_appmgr_prefs(&after.app_manager);
         }

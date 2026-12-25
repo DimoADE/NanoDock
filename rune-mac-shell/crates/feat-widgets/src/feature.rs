@@ -2,7 +2,7 @@
 //! [`nano_shell_api::ShellFeature`] and [`nano_shell_api::SettingsContributor`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 use nano_config::ShellSettings;
 use nano_i18n::UiLocale;
@@ -76,6 +76,8 @@ pub struct WidgetsFeature {
     detached_summary: RwLock<WidgetRuntimeSummary>,
     latest_settings: RwLock<Arc<ShellSettings>>,
     latest_topology: RwLock<DisplayTopology>,
+    settings_synced: AtomicBool,
+    screenshot_yield_active: AtomicBool,
     initialized: AtomicBool,
     shutdown_called: AtomicBool,
     last_command: Mutex<Option<WidgetsHandledCommand>>,
@@ -97,6 +99,8 @@ impl WidgetsFeature {
             detached_summary: RwLock::new(summary),
             latest_settings: RwLock::new(Arc::new(ShellSettings::default())),
             latest_topology: RwLock::new(DisplayTopology::default()),
+            settings_synced: AtomicBool::new(false),
+            screenshot_yield_active: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             shutdown_called: AtomicBool::new(false),
             last_command: Mutex::new(None),
@@ -115,6 +119,8 @@ impl WidgetsFeature {
             }),
             latest_settings: RwLock::new(Arc::new(ShellSettings::default())),
             latest_topology: RwLock::new(DisplayTopology::default()),
+            settings_synced: AtomicBool::new(false),
+            screenshot_yield_active: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             shutdown_called: AtomicBool::new(false),
             last_command: Mutex::new(None),
@@ -330,8 +336,9 @@ impl ShellFeature for WidgetsFeature {
                 CommandHandled::Ignored
             }
             AppCommand::ScreenshotYield { active, .. } => {
+                self.screenshot_yield_active.store(*active, Ordering::Release);
                 if let Some(h) = self.host() {
-                    h.set_allow_screenshots(!*active);
+                    h.set_allow_screenshots(!*active && h.bridge().allow_screenshots());
                 }
                 self.record_command(WidgetsHandledCommand::ScreenshotYield { active: *active });
                 CommandHandled::Ignored
@@ -358,13 +365,65 @@ impl ShellFeature for WidgetsFeature {
     }
 
     fn on_settings_changed(&self, settings: &Arc<ShellSettings>) {
-        *self
-            .latest_settings
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::clone(settings);
-        if let Some(h) = self.host() {
-            h.set_allow_screenshots(settings.dock_allow_screenshots);
-            h.sync_island_plugin_mounts_from_bridge();
+        let prev = {
+            let mut guard = self
+                .latest_settings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *guard, Arc::clone(settings))
+        };
+        let first_sync = !self.settings_synced.swap(true, Ordering::AcqRel);
+        let allow_changed =
+            first_sync || prev.dock_allow_screenshots != settings.dock_allow_screenshots;
+        let island_changed = first_sync
+            || prev.preferences.island.enabled != settings.preferences.island.enabled
+            || prev.preferences.island.mounted_plugins
+                != settings.preferences.island.mounted_plugins
+            || prev.preferences.island.detached_plugins
+                != settings.preferences.island.detached_plugins;
+        if !allow_changed && !island_changed {
+            return;
+        }
+        let Some(h) = self.host() else {
+            return;
+        };
+        let allow_screenshots = settings.dock_allow_screenshots
+            && !self.screenshot_yield_active.load(Ordering::Acquire);
+        let apply = move |ctrl: &mut crate::host::DesktopWidgetsController,
+                          bridge: &dyn crate::host::WidgetsHostBridge| {
+            if allow_changed {
+                ctrl.set_allow_screenshots(allow_screenshots);
+            }
+            if island_changed {
+                ctrl.sync_island_plugin_mounts_from_bridge(bridge);
+            }
+        };
+        match h.try_lock() {
+            Ok(mut ctrl) => apply(&mut ctrl, h.bridge().as_ref()),
+            Err(TryLockError::Poisoned(e)) => apply(&mut e.into_inner(), h.bridge().as_ref()),
+            Err(TryLockError::WouldBlock) => {
+                let weak = h.downgrade();
+                h.bridge().run_on_ui_thread(Box::new(move || {
+                    let Some(host) = weak.upgrade() else {
+                        return;
+                    };
+                    match host.try_lock() {
+                        Ok(mut ctrl) => apply(&mut ctrl, host.bridge().as_ref()),
+                        Err(TryLockError::Poisoned(e)) => {
+                            apply(&mut e.into_inner(), host.bridge().as_ref());
+                        }
+                        Err(TryLockError::WouldBlock) => {
+                            let weak_bg = host.downgrade();
+                            host.bridge().submit_mta(Box::new(move || {
+                                if let Some(host_bg) = weak_bg.upgrade() {
+                                    let mut ctrl = host_bg.lock();
+                                    apply(&mut ctrl, host_bg.bridge().as_ref());
+                                }
+                            }));
+                        }
+                    }
+                }));
+            }
         }
     }
 

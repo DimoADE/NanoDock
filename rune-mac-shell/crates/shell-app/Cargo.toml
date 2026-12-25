@@ -19,6 +19,18 @@ default = [
     "feat-stage-manager",
     "feat-island",
 ]
+# Production Full Suite profile without offline dev-tooling scenes/samples.
+full = [
+    "feat-archive",
+    "feat-appmgr",
+    "feat-capture",
+    "feat-sysmon",
+    "feat-search",
+    "feat-files",
+    "feat-widgets",
+    "feat-stage-manager",
+    "feat-island",
+]
 # Enables Rune's release-mode headless agent tooling (`--snap`, `--tree`, `--desktop`, `--script`,
 # etc.). End-user release packaging builds with `--no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager,feat-island`
 # to trim ~3.5 MB from NanoDock.exe; `--no-default-features` also builds a lean shell without

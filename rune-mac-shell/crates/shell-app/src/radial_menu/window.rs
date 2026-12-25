@@ -1,6 +1,6 @@
 //! Rune `WindowSpec` builder and `--snap` preview scenes for the radial quick-menu overlay.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use rune::{AnyWindowSpec, App, AppSpec, WindowSpec};
 use shell_ui::{RADIAL_CANVAS_SIZE_DIP, RadialMenuState, radial_menu_view};
@@ -10,7 +10,7 @@ use crate::state::ShellRuntime;
 
 use super::controller::RadialMenuController;
 
-static ACTIVE_RADIAL_MENU: Mutex<Option<Weak<Mutex<RadialMenuController>>>> = Mutex::new(None);
+static ACTIVE_RADIAL_MENU: Mutex<Option<Arc<Mutex<RadialMenuController>>>> = Mutex::new(None);
 
 /// Returns the live strongly-typed [`RadialMenuController`] without any `dyn Any` downcasting.
 #[must_use]
@@ -18,8 +18,15 @@ pub fn active_radial_controller() -> Option<Arc<Mutex<RadialMenuController>>> {
     ACTIVE_RADIAL_MENU
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(Weak::upgrade)
+        .clone()
+}
+
+/// Releases the static [`RadialMenuController`] slot during shell teardown so neither live nor
+/// headless sessions retain stale controller state across restarts.
+pub fn clear_radial_controller() {
+    *ACTIVE_RADIAL_MENU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Synchronizes Reduce Transparency backdrop state onto the mounted radial quick-menu overlay.
@@ -68,7 +75,7 @@ pub fn radial_menu_window_spec(
     let controller = Arc::new(Mutex::new(RadialMenuController::new(handle, !is_headless)));
     *ACTIVE_RADIAL_MENU
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&controller));
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&controller));
 
     if !is_headless {
         let ctrl_open = Arc::clone(&controller);

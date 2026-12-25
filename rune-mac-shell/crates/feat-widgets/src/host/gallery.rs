@@ -2,7 +2,8 @@
 //! routing decoupled through [`WidgetsHostBridge`].
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use nano_i18n::{AppUserError, UiLocale};
@@ -194,25 +195,22 @@ impl DesktopWidgetsController {
             let widgets = weak_ctrl.upgrade().ok_or_else(|| {
                 AppUserError::WorkshopControllerUninitialized.localize(b.locale())
             })?;
-            {
-                let mut ctrl = widgets.lock().unwrap_or_else(|e| e.into_inner());
-                ctrl.commit_gallery(&base, draft, &target, b.as_ref())?;
-            }
+            commit_gallery_unlocked(&widgets, &base, draft, &target, b.as_ref())?;
             b.refresh_settings_window();
             Ok(())
         }));
         gallery
     }
 
-    fn commit_gallery(
+    fn prepare_gallery_commit(
         &mut self,
         base: &Draft,
         draft: &Draft,
         target: &WidgetMonitorTarget,
         bridge: &dyn WidgetsHostBridge,
-    ) -> Result<(), String> {
+    ) -> Result<Option<PreparedGalleryCommit>, String> {
         if base == draft {
-            return Ok(());
+            return Ok(None);
         }
         let locale = bridge.locale();
         let old_hidden = bridge.hidden_notification_widgets();
@@ -287,22 +285,12 @@ impl DesktopWidgetsController {
             );
         }
 
-        let hidden_changed = next_hidden != old_hidden;
-        let prev_hidden = if hidden_changed {
-            Some(bridge.commit_hidden_notification_widgets(next_hidden)?)
-        } else {
-            None
-        };
-        if let Err(err) = save_layout_atomic(&self.layout_path, &next) {
-            if let Some(prev) = prev_hidden {
-                bridge
-                    .rollback_hidden_notification_widgets(prev)
-                    .map_err(|e| format!("{err} · {e}"))?;
-            }
-            return Err(err.to_string());
-        }
-        self.apply_gallery(next, bridge);
-        Ok(())
+        let hidden_update = (next_hidden != old_hidden).then_some((old_hidden, next_hidden));
+        Ok(Some(PreparedGalleryCommit {
+            layout_path: self.layout_path.clone(),
+            next_layout: next,
+            hidden_update,
+        }))
     }
 
     fn pack_desktop(
@@ -362,7 +350,7 @@ impl DesktopWidgetsController {
         Ok(result)
     }
 
-    fn apply_gallery(&mut self, next: WidgetsLayoutFile, bridge: &dyn WidgetsHostBridge) {
+    fn apply_gallery(&mut self, next: WidgetsLayoutFile, bridge: &dyn WidgetsHostBridge) -> bool {
         if let Some(handle) = &self.runtime_handle {
             let old = instances(&self.layout);
             let new = instances(&next);
@@ -399,9 +387,7 @@ impl DesktopWidgetsController {
         self.sync_active_worker_instances(bridge.is_notification_center_open());
         self.sync_runtime_summary(bridge);
         self.sync_ui_and_surface();
-        if bridge.is_notification_center_open() {
-            bridge.refresh_notification_center();
-        }
+        bridge.is_notification_center_open()
     }
 
     fn build_island_studio_state(&self, bridge: &Arc<dyn WidgetsHostBridge>) -> GalleryIslandState {
@@ -424,6 +410,53 @@ impl DesktopWidgetsController {
         );
         studio
     }
+}
+
+struct PreparedGalleryCommit {
+    layout_path: PathBuf,
+    next_layout: WidgetsLayoutFile,
+    hidden_update: Option<(Vec<String>, Vec<String>)>,
+}
+
+/// Two-phase gallery draft commit that strictly drops the [`DesktopWidgetsController`] mutex
+/// before invoking `commit_hidden_notification_widgets` / `rollback_hidden_notification_widgets`
+/// so synchronous `commit_settings -> broadcast_settings -> WidgetsFeature::on_settings_changed`
+/// callbacks can never re-enter a held lock.
+fn commit_gallery_unlocked(
+    widgets: &Arc<Mutex<DesktopWidgetsController>>,
+    base: &Draft,
+    draft: &Draft,
+    target: &WidgetMonitorTarget,
+    bridge: &dyn WidgetsHostBridge,
+) -> Result<(), String> {
+    let prepared = {
+        let mut ctrl = widgets.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.prepare_gallery_commit(base, draft, target, bridge)?
+    };
+    let Some(prepared) = prepared else {
+        return Ok(());
+    };
+    let prev_hidden = if let Some((_old_hidden, next_hidden)) = prepared.hidden_update {
+        Some(bridge.commit_hidden_notification_widgets(next_hidden)?)
+    } else {
+        None
+    };
+    if let Err(err) = save_layout_atomic(&prepared.layout_path, &prepared.next_layout) {
+        if let Some(prev) = prev_hidden {
+            bridge
+                .rollback_hidden_notification_widgets(prev)
+                .map_err(|e| format!("{err} · {e}"))?;
+        }
+        return Err(err.to_string());
+    }
+    let should_refresh_nc = {
+        let mut ctrl = widgets.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.apply_gallery(prepared.next_layout, bridge)
+    };
+    if should_refresh_nc {
+        bridge.refresh_notification_center();
+    }
+    Ok(())
 }
 
 fn build_island_action_callback(

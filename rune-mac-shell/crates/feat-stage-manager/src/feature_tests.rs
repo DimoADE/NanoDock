@@ -709,3 +709,128 @@ fn preview_runtime_tracks_render_signals_quality_tier_and_tdr_device_lost_broadc
         Some(StageManagerHandledCommand::DeviceLost { epoch: 1 })
     );
 }
+
+#[test]
+fn screenshot_yield_preserves_existing_fullscreen_monitor_rects() {
+    let svc = StageManagerService::start_in_memory(
+        StageManagerConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("start dormant in-memory StageManagerService");
+    let handle = svc.handle();
+    let rects = vec![(0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+    handle.set_overlay_yield_state(false, None, rects.clone());
+
+    let feature = StageManagerFeature::from_service(svc, None);
+    let ctx = runtime_ctx();
+
+    assert_eq!(
+        feature.handle_command(
+            &AppCommand::ScreenshotYield {
+                active: true,
+                target_hwnd: Some(0xBEEF),
+            },
+            &ctx,
+        ),
+        CommandHandled::Ignored
+    );
+    let snap = handle.overlay_yield_snapshot();
+    assert!(snap.screenshot_yielded);
+    assert_eq!(snap.non_topmost_target_hwnd, Some(0xBEEF));
+    assert_eq!(
+        snap.fullscreen_monitor_rects, rects,
+        "ScreenshotYield(true) must preserve fullscreen_monitor_rects"
+    );
+
+    assert_eq!(
+        feature.handle_command(
+            &AppCommand::ScreenshotYield {
+                active: false,
+                target_hwnd: None,
+            },
+            &ctx,
+        ),
+        CommandHandled::Ignored
+    );
+    let snap_after = handle.overlay_yield_snapshot();
+    assert!(!snap_after.screenshot_yielded);
+    assert_eq!(snap_after.non_topmost_target_hwnd, None);
+    assert_eq!(
+        snap_after.fullscreen_monitor_rects, rects,
+        "ScreenshotYield(false) must preserve fullscreen_monitor_rects"
+    );
+    feature.shutdown();
+}
+
+#[test]
+fn on_settings_changed_prefers_bridge_reduce_motion_over_animations_flag() {
+    use std::sync::atomic::AtomicBool;
+
+    struct ReduceMotionBridge {
+        reduce_motion: AtomicBool,
+    }
+
+    impl StageManagerHostBridge for ReduceMotionBridge {
+        fn is_reduce_motion_enabled(&self) -> bool {
+            self.reduce_motion.load(Ordering::Acquire)
+        }
+    }
+
+    // 1. With a bridge reporting OS Reduce Motion == true, settings.preferences.animations == true
+    //    must NOT overwrite reduce_motion_override back to false.
+    let bridge = Arc::new(ReduceMotionBridge {
+        reduce_motion: AtomicBool::new(true),
+    });
+    let svc = StageManagerService::start_in_memory(
+        StageManagerConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        Some(Arc::clone(&bridge) as Arc<dyn StageManagerHostBridge>),
+    )
+    .expect("start dormant in-memory StageManagerService");
+    let handle = svc.handle();
+    let feature = StageManagerFeature::from_service(
+        svc,
+        Some(Arc::clone(&bridge) as Arc<dyn StageManagerHostBridge>),
+    );
+
+    let mut settings = ShellSettings::default();
+    settings.preferences.animations = true;
+    feature.on_settings_changed(&Arc::new(settings.clone()));
+    assert!(
+        handle.reduce_motion_override(),
+        "bridge.is_reduce_motion_enabled() == true must take precedence over animations == true"
+    );
+
+    bridge.reduce_motion.store(false, Ordering::Release);
+    feature.on_settings_changed(&Arc::new(settings));
+    assert!(!handle.reduce_motion_override());
+    feature.shutdown();
+
+    // 2. Without a bridge, on_settings_changed falls back cleanly to `!settings.preferences.animations`.
+    let svc_no_bridge = StageManagerService::start_in_memory(
+        StageManagerConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("start dormant in-memory StageManagerService without bridge");
+    let handle_no_bridge = svc_no_bridge.handle();
+    let feature_no_bridge = StageManagerFeature::from_service(svc_no_bridge, None);
+
+    let mut anim_off = ShellSettings::default();
+    anim_off.preferences.animations = false;
+    feature_no_bridge.on_settings_changed(&Arc::new(anim_off));
+    assert!(handle_no_bridge.reduce_motion_override());
+
+    let mut anim_on = ShellSettings::default();
+    anim_on.preferences.animations = true;
+    feature_no_bridge.on_settings_changed(&Arc::new(anim_on));
+    assert!(!handle_no_bridge.reduce_motion_override());
+    feature_no_bridge.shutdown();
+}

@@ -8,28 +8,17 @@
 #![cfg_attr(not(test), warn(clippy::too_many_lines))]
 
 use mimalloc::MiMalloc;
-use shell_app::cli::should_attach_parent_console;
+use shell_app::cli::{attach_parent_console_on_demand, should_attach_parent_console};
 use shell_app::os_services;
 use shell_app::startup_metrics;
 use shell_compositor::release_thread_backdrop_state;
 use shell_win32::{OleThreadGuard, release_thread_tray_uia};
-use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
 /// Use Microsoft's `mimalloc` (v3) as the process-wide Rust global allocator for lower
 /// lock contention across UI, compositor, and background Win32 polling threads and faster
 /// small/medium frame allocations.
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
-
-/// Attaches the parent terminal console on demand when CLI/diagnostic flags (`--help`, `--snap`,
-/// `--benchmark-startup`, etc.) are passed to the Release `windows_subsystem = "windows"` binary.
-#[inline]
-fn attach_parent_console_on_demand() {
-    // SAFETY: `ATTACH_PARENT_PROCESS` attaches standard handles to an invoking terminal if one
-    // exists, and harmlessly returns an error when launched without a parent console or when
-    // stdout/stderr are already redirected to pipes.
-    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-}
 
 fn main() {
     let dpi_v2_ok = shell_win32::dpi::enable_process_per_monitor_dpi_v2();

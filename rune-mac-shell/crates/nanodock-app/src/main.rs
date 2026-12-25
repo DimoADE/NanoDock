@@ -10,21 +10,34 @@
 
 mod profile;
 
+use std::io::Write;
+
 use mimalloc::MiMalloc;
-use shell_app::cli::should_attach_parent_console;
+use shell_app::cli::{attach_parent_console_on_demand, should_attach_parent_console};
 use shell_app::{os_services, startup_metrics};
 use shell_compositor::release_thread_backdrop_state;
 use shell_win32::{OleThreadGuard, release_thread_tray_uia};
-use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-#[inline]
-fn attach_parent_console_on_demand() {
-    // SAFETY: `ATTACH_PARENT_PROCESS` attaches standard handles to an invoking terminal if one
-    // exists and harmlessly returns an error when launched without a parent console.
-    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+/// Returns `true` when `--print-profile` should be handled directly as an early diagnostic exit:
+/// either as the very first CLI argument, or when `--archive-cli`, `--widget-audit`, and
+/// `-h`/`--help` are not present.
+#[must_use]
+fn should_print_profile(args: &[String]) -> bool {
+    if args.first().is_some_and(|a| a == "--print-profile") {
+        return true;
+    }
+    let mut saw_print_profile = false;
+    for arg in args {
+        match arg.as_str() {
+            "--archive-cli" | "--widget-audit" | "-h" | "--help" => return false,
+            "--print-profile" => saw_print_profile = true,
+            _ => {}
+        }
+    }
+    saw_print_profile
 }
 
 fn dispatch_early_helpers(early_args: &[String]) -> Option<i32> {
@@ -60,9 +73,10 @@ fn main() {
     }
     startup_metrics::mark_process_start();
 
-    if raw_args.iter().any(|a| a == "--print-profile") {
+    if should_print_profile(&raw_args) {
         attach_parent_console_on_demand();
         println!("{}", profile::compiled_shell_profile().summary_line());
+        let _ = std::io::stdout().flush();
         return;
     }
 
@@ -105,9 +119,39 @@ fn main() {
     }
 
     let is_headless = cli.is_headless();
-    if !is_headless {
-        shell_app::run_shell_session(dpi_v2_ok, cli, false);
-    } else {
-        shell_app::run_shell_session(dpi_v2_ok, cli, true);
+    shell_app::run_shell_session(dpi_v2_ok, cli, is_headless);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_print_profile;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn print_profile_triggers_as_first_arg_or_without_conflicting_subcommands() {
+        assert!(should_print_profile(&args(&["--print-profile"])));
+        assert!(should_print_profile(&args(&[
+            "--print-profile",
+            "--extra"
+        ])));
+        assert!(should_print_profile(&args(&[
+            "--lang",
+            "en-US",
+            "--print-profile"
+        ])));
+        assert!(!should_print_profile(&args(&[
+            "--archive-cli",
+            "list",
+            "--print-profile"
+        ])));
+        assert!(!should_print_profile(&args(&[
+            "--help",
+            "--print-profile"
+        ])));
+        assert!(!should_print_profile(&args(&["-h", "--print-profile"])));
+        assert!(!should_print_profile(&args(&["--keep-taskbar"])));
     }
 }

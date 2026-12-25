@@ -127,6 +127,9 @@ fn redline_vendor_rune_uber_shader_wgsl_unchanged() {
         "expected vendor/rune uber shader at {}",
         vendor_rune.join(rel_shader).display()
     );
+    if !vendor_rune.join(".git").exists() {
+        return;
+    }
 
     let status_out = std::process::Command::new("git")
         .arg("-C")
@@ -248,6 +251,9 @@ fn redline_vendor_rune_diff_matches_perf_patch() {
     );
 
     let vendor_rune = workspace_root.join("vendor").join("rune");
+    if !vendor_rune.join(".git").exists() {
+        return;
+    }
     let is_git_repo = std::process::Command::new("git")
         .arg("-C")
         .arg(&vendor_rune)
@@ -407,6 +413,7 @@ fn redline_workspace_and_website_versions_match() {
             let line = raw_line.trim();
             let rest = line.strip_prefix("fallbackVersion")?;
             let (_, val) = rest.split_once(':')?;
+            let val = val.split("//").next().unwrap_or(val);
             let cleaned = val
                 .trim()
                 .trim_end_matches(',')

@@ -167,6 +167,12 @@ impl ShellRuntime {
         }
     }
 
+    /// Broadcasts the latest committed [`ShellSettings`] snapshot to all registered features.
+    pub(crate) fn broadcast_feature_settings(&self) {
+        let pure_cfg = Arc::new(self.settings_arc().to_pure_config());
+        self.feature_registry.broadcast_settings(&pure_cfg);
+    }
+
     /// Shuts down all registered microkernel features in strict reverse registration order.
     pub(crate) fn shutdown_feature_registry(&self) {
         self.feature_registry.shutdown_all();

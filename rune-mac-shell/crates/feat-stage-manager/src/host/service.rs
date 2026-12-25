@@ -351,12 +351,19 @@ impl StageManagerHandle {
     }
 
     #[inline]
-    pub(super) fn reduce_motion_override(&self) -> bool {
+    pub(crate) fn reduce_motion_override(&self) -> bool {
         self.reduce_motion_override.load(Ordering::Acquire)
     }
 
     #[inline]
-    pub(super) fn overlay_yield_snapshot(&self) -> OverlayYieldSnapshot {
+    pub(crate) fn bridge_reduce_motion_enabled(&self) -> Option<bool> {
+        self.bridge
+            .as_ref()
+            .map(|b| b.is_reduce_motion_enabled())
+    }
+
+    #[inline]
+    pub(crate) fn overlay_yield_snapshot(&self) -> OverlayYieldSnapshot {
         OverlayYieldSnapshot::clone(&self.overlay_yield.load())
     }
 

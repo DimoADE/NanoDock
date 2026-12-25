@@ -174,6 +174,7 @@ fn start_desktop_widgets_service(ctx: &BootstrapContext, services_arc: &Arc<Mute
     let folder_handler = LiveServices::start_folder_handler(&ctx.rt_boot);
     let shortcuts = crate::shortcuts::bootstrap_shortcuts(&ctx.rt_boot, &ctx.pop_boot, &ctx.sp_boot, &ctx.spotlight_hotkey.label);
     crate::features::archive_bridge::start_live_ipc_server(&ctx.rt_boot);
+    if !ctx.rt_boot.is_headless { ctx.rt_boot.broadcast_feature_settings(); }
     if let Ok(mut svc) = services_arc.lock() {
         svc.folder_handler = folder_handler;
         svc._settings_hotkey = settings;

@@ -76,11 +76,13 @@ pub(crate) fn build_desktop_widgets_app_with_lens_bridge(
     };
     let host_backdrop_unavailable = !shell_compositor::is_host_backdrop_supported();
     let low_cost_igpu = bridge.detected_low_cost_igpu().unwrap_or(false);
+    let allow_screenshots = bridge.allow_screenshots();
     let raw_app = App::new(app_spec).frame_latency(1).init(move || {
         let mut st = DesktopWidgetsState::new(work_area_dip, dark, reduce_transparency);
         st.dev_mode = dev_mode;
         st.host_backdrop_unavailable = host_backdrop_unavailable;
         st.low_cost_igpu = low_cost_igpu;
+        st.allow_screenshots = allow_screenshots;
         st
     });
     let (app, lens_probe) = bridge.attach_widgets_compositor(raw_app, lens_surface);
@@ -186,6 +188,7 @@ pub fn init_desktop_widgets_surface(
     ];
     let dark = bridge.effective_dark_theme();
     let rt_trans = bridge.effective_reduce_transparency();
+    let allow_screenshots = bridge.allow_screenshots();
     let ctrl = DesktopWidgetsController::new_shared(
         is_headless,
         dev_mode,
@@ -195,6 +198,9 @@ pub fn init_desktop_widgets_surface(
         dark,
         rt_trans,
     );
+    if let Ok(mut c) = ctrl.lock() {
+        c.allow_screenshots = allow_screenshots;
+    }
     let lens_surface = (!is_headless).then(NativeSurface::new);
     let (app, handle, optical_lens) = build_desktop_widgets_app_with_lens_bridge(
         dev_mode,

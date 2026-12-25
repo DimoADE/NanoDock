@@ -607,6 +607,26 @@ struct NegativeCacheEntry {
     error: Option<String>,
 }
 
+pub(crate) struct InFlightGuard {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl InFlightGuard {
+    pub(crate) fn acquire(in_flight: &Arc<Mutex<HashSet<String>>>, key: String) -> Option<Self> {
+        if !in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+            return None;
+        }
+        Some(Self { in_flight: Arc::clone(in_flight), key })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
+}
+
 type LyricsOnChange = Arc<dyn Fn() + Send + Sync>;
 
 /// Thread-safe, non-blocking online lyrics engine with LRU + disk cache and negative cache.
@@ -797,45 +817,43 @@ impl OnlineLyricsEngine {
         if key == "|" || self.lookup_negative_cache(&key).is_some() {
             return None;
         }
-        {
-            let mut active = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if !active.insert(key.clone()) {
-                return None;
-            }
-        }
-
+        let guard = InFlightGuard::acquire(&self.in_flight, key.clone())?;
         let cache = Arc::clone(&self.cache);
         let in_flight = Arc::clone(&self.in_flight);
         let negative_cache = Arc::clone(&self.negative_cache);
         let on_change = Arc::clone(&self.on_change);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("sense-lyrics".to_owned())
             .spawn(move || {
+                let guard = guard;
                 match fetch_best_online_lyrics(&query) {
                     Some((raw, parsed)) if !parsed.is_empty() => {
                         negative_cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .remove(&key);
+                            .remove(&guard.key);
                         cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(key.clone(), Some(&raw), parsed);
+                            .insert(guard.key.clone(), Some(&raw), parsed);
                     }
                     _ => {
                         insert_negative_entry(
                             &negative_cache,
-                            key.clone(),
+                            guard.key.clone(),
                             Some("未找到在线歌词".to_owned()),
                         );
                     }
                 }
-                in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                drop(guard);
                 let cb = on_change.read().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(cb) = cb {
                     cb();
                 }
             });
+        if spawned.is_err() {
+            in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
         None
     }
 

@@ -258,6 +258,7 @@ fn v2_agent_alert_scene(
 pub const ISLAND_SCENES: &[IslandSceneEntry] = &[
     ("compact-light", |s| {
         compact_scene(s, false, false, IslandStyleMode::LiquidGlass);
+        s.config.color_scheme = IslandColorScheme::Light;
     }),
     ("compact-dark", |s| {
         compact_scene(s, true, false, IslandStyleMode::LiquidGlass);

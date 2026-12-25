@@ -492,6 +492,12 @@ impl IslandModuleHub {
             .unwrap_or(true);
         let state_arc = Arc::clone(&self.state);
         let rtt_arc = Arc::clone(&self.network_rtt);
+        let host_rev_arc = Arc::clone(&self.host_revision);
+        let weak_hub = self
+            .self_weak
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let handle_arc = Arc::clone(&self.island_handle);
         self.network_rtt
             .maybe_trigger_async(is_online, tun_active, force, move || {
@@ -515,16 +521,20 @@ impl IslandModuleHub {
                         }
                     }
                 };
-                if let Some(proxy) = updated_proxy
-                    && let Some(h) = handle_arc
+                if let Some(proxy) = updated_proxy {
+                    host_rev_arc.fetch_add(1, Ordering::AcqRel);
+                    if let Some(hub) = weak_hub.upgrade() {
+                        hub.push_snapshot_to_ui();
+                    } else if let Some(h) = handle_arc
                         .read()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone()
-                {
-                    h.update(move |ui_state, tx| {
-                        ui_state.hub.perf.proxy = proxy;
-                        tx.wake_after(Duration::ZERO);
-                    });
+                    {
+                        h.update(move |ui_state, tx| {
+                            ui_state.hub.perf.proxy = proxy;
+                            tx.wake_after(Duration::ZERO);
+                        });
+                    }
                 }
             });
     }

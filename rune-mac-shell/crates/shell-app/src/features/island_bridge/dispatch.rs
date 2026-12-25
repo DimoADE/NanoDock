@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use feat_island::{
     ISLAND_FEATURE_ID, IslandFeature, IslandHostBridge, IslandHostHandle, IslandLaunchOptions,
-    IslandMediaSnapshot, NanoIslandController, build_island_app as crate_build_island_app,
+    IslandMediaSnapshot, IslandPluginRegistry, IslandSnapshotCache, NanoIslandController,
+    build_island_app as crate_build_island_app,
     build_island_window_spec as crate_build_island_window_spec, register_gallery_island_ui,
     wire_callbacks_and_hooks as crate_wire_callbacks_and_hooks,
 };
@@ -26,7 +27,7 @@ use shell_island_sense::RawWirelessDevice;
 use crate::os_services::MediaPlaybackSnapshot;
 use crate::state::ShellRuntime;
 
-use super::bridge::ShellRuntimeIslandBridge;
+use super::bridge::{ShellRuntimeIslandBridge, core_audio_backend};
 
 static ACTIVE_ISLAND_HANDLE: Mutex<Option<Weak<IslandHostHandle>>> = Mutex::new(None);
 static ACTIVE_ISLAND_FEATURE: Mutex<Option<Arc<IslandFeature>>> = Mutex::new(None);
@@ -36,7 +37,17 @@ pub type IslandControllerHandle = Arc<Mutex<NanoIslandController>>;
 
 #[must_use]
 pub fn new_island_controller(is_headless: bool) -> IslandControllerHandle {
-    Arc::new(Mutex::new(NanoIslandController::new(is_headless)))
+    let controller = if is_headless {
+        NanoIslandController::new(true)
+    } else {
+        NanoIslandController::new_with_backends(
+            false,
+            core_audio_backend(),
+            Arc::new(IslandPluginRegistry::new()),
+            Arc::new(IslandSnapshotCache::new()),
+        )
+    };
+    Arc::new(Mutex::new(controller))
 }
 
 /// Resolves the live strongly-typed [`IslandHostHandle`], if initialized.
@@ -103,7 +114,10 @@ pub fn wire_island_callbacks_and_hooks(
     if let Ok(mut slot) = ACTIVE_ISLAND_HANDLE.lock() {
         *slot = Some(Arc::downgrade(&host_handle));
     }
-    let feature = Arc::new(IslandFeature::new());
+    let feature = Arc::new(IslandFeature::with_registry(
+        host_handle.plugin_registry(),
+        host_handle.snapshot_cache(),
+    ));
     feature.bind_host_handle(Arc::clone(&host_handle));
     register_island_feature(&runtime.feature_registry, &feature);
     if let Ok(mut slot) = ACTIVE_ISLAND_FEATURE.lock() {
@@ -411,6 +425,12 @@ pub fn delete_ai_account(account_id: &str) {
 pub fn sync_ai_now() {
     if let Some(h) = active_island_handle() {
         h.sync_ai_now();
+    }
+}
+
+pub fn rebind_audio_default_endpoint() {
+    if let Some(h) = active_island_handle() {
+        h.rebind_audio_default_endpoint();
     }
 }
 

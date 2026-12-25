@@ -61,6 +61,11 @@ impl IslandAudioVisualizerHandle for CoreAudioVisualizerAdapter {
 
 struct CoreAudioIslandBackend;
 
+#[must_use]
+pub(super) fn core_audio_backend() -> Arc<dyn IslandAudioBackend> {
+    Arc::new(CoreAudioIslandBackend)
+}
+
 impl IslandAudioBackend for CoreAudioIslandBackend {
     fn start_session_watcher(
         &self,
@@ -104,7 +109,7 @@ impl ShellRuntimeIslandBridge {
     pub fn new(runtime: &Arc<ShellRuntime>) -> Self {
         Self {
             runtime: Arc::downgrade(runtime),
-            audio: Arc::new(CoreAudioIslandBackend),
+            audio: core_audio_backend(),
         }
     }
 
@@ -347,7 +352,7 @@ impl IslandHostBridge for ShellRuntimeIslandBridge {
     }
 
     fn open_monitor_window(&self) {
-        crate::features::sysmon_bridge::open_monitor_window(None);
+        crate::features::sysmon_bridge::open_monitor_window_by_index(None, false);
     }
 
     fn open_files(&self, dir: Option<PathBuf>) {
